@@ -23,5 +23,5 @@ notebooks.
 
 | Input | Found | Problem | Status |
 |---|---|---|---|
-| `import_section/crash-21a1cac5…` | 2026-12-03, first CI run | panic in `onenote_parser` 2.1.0 and main `0f4c841` `onestore/desktop/common/file_chunk_reference.rs:22` (`stp + cb` overflows) | importer catches it (`ImportError::ParserPanic`, test `parser_panic_becomes_an_error`); fuzzing still aborts on it (libfuzzer turns panics into aborts) until upstream uses a checked add |
+| `import_section/crash-21a1cac5…` | 2026-12-03, first CI run | panic in `onenote_parser` 2.1.0 and master `0f4c841` `onestore/desktop/common/file_chunk_reference.rs:22` (`stp + cb` overflows) | importer catches it (`ImportError::ParserPanic`, test `parser_panic_becomes_an_error`); fuzzing still aborts on it (libfuzzer turns panics into aborts) until upstream merges the checked add (msiemens/onenote.rs#57) |
 
