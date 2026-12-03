@@ -67,6 +67,11 @@ OfficeIMO; one Englisch page orders its paragraphs differently in OfficeIMO. The
 not in the export (Wirtschaft Recht, Religion, Sport Theorie, Physik LK): OneNote and oxnote hide them, OfficeIMO lists
 them empty.
 
+A second export, the section "Physik LK" as a single `.one` (566 MB, exported from OneNote): OneNote reads 105 pages,
+247 paragraphs, 1 table, 457 images, 18 files, about 179,000 ink objects. **oxnote fails** ("Unknown node consumed more
+bytes than declared size. Node type: 0x2, consumed: 4, declared: 0"), **OfficeIMO fails** ("The object declaration
+limit was exceeded"). A good importer test: private, so it stays local.
+
 Writing it back: OfficeIMO **refuses** both the unchanged re-save and the edit. Its own write validator reports "The
 generated OneNote section changed validated public-model semantics at .../stroke[0]/point[0]" (ink is not
 reproduced). OfficeIMO also needed its 512 MB input limit lifted to read the file at all.
