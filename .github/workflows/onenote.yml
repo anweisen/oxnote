@@ -1,0 +1,29 @@
+name: OneNote oracle
+
+# Full harness tier: real desktop OneNote as the reference. Needs a self-hosted runner on a Windows machine with
+# OneNote installed, running interactively in a signed-in desktop session (OneNote's COM server does not work from a
+# service account), labelled `onenote`. Setup: tools/onenote-harness/README.md. Started by hand only, so nothing
+# queues while that machine is off.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  onenote:
+    runs-on: [self-hosted, windows, onenote]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: build oxnote
+        shell: powershell
+        run: cargo build -p oxnote-cli
+      - name: cases against OneNote
+        shell: powershell
+        run: dotnet run --project tools/onenote-harness -- run --onenote --work "$env:RUNNER_TEMP\harness"
+      - name: real notebooks from testdata against OneNote
+        if: always()
+        shell: powershell
+        run: dotnet run --project tools/onenote-harness -- real "testdata/onenote-rs/New Section Group" --onenote --work "$env:RUNNER_TEMP\harness"

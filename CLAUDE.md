@@ -26,7 +26,8 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 
 - **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec in `docs/superpowers/specs/` -> writing-plans -> subagent-driven-development, one plan per milestone.
 - Dependencies need the user's OK. Approved: onenote_parser, serde, serde_json, clap, uuid, thiserror, anyhow. wgpu/GPUI: ask at M3. Test tooling only (not shipped): OfficeIMO.OneNote in `tools/onenote-harness` (2026-12-03).
-- **`.one` interfaces are tested by `tools/onenote-harness`** (user 2026-12-03): every change to the importer or a `.one` writer runs `dotnet run -- run` there; new features get a case in `cases/`, and on Windows `--onenote` checks them against real OneNote.
+- **Keep tests current with every change** (user 2026-12-03): a change ships with its tests, and fixing a known gap removes its `tools/onenote-harness/known-failures.json` entry in the same commit. `.one` interfaces are tested by `tools/onenote-harness`: every change to the importer or a `.one` writer runs `dotnet run -- run` there; new features get a case in `cases/`, and on Windows `--onenote` checks them against real OneNote. CI: `.github/workflows/ci.yml` (hosted), `onenote.yml` (self-hosted OneNote runner, manual).
+- **Push every commit right away** (user 2026-12-03).
 - Commits: Conventional Commits, subject line, then the `Co-Authored-By:` and `Claude-Session:` trailers from the session's attribution guidance (user 2026-12-03; earlier commits were rewritten to carry them).
 - Style: `.editorconfig` + `rustfmt.toml` (2 spaces, 120 columns), no em dashes, minimal comments.
 
@@ -42,6 +43,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 
 ## Gotchas
 
-- `onenote_parser` rejects sections whose outline elements lack an original author (OfficeIMO writes none; OneNote accepts them).
+- `onenote_parser` 2.1.0 (latest) rejects sections whose outline elements lack an original author (OfficeIMO writes none; OneNote accepts them), and fails on 4 of 7 real sections tried (2026-12-03: "Unexpected end of file", unknown node types `0x2a5` and `0x2` with declared size 0). Its upstream CI: insta debug snapshots, MSRV/stable/beta/nightly, wasm32 lib build, Windows job, cargo-deny, large samples in Git LFS; no fuzzing.
+- A directory whose sections all fail to parse imports as "unsupported input" instead of reporting the parse errors.
 - Ink from `onenote_parser` has only x/y per point (no pressure, tilt, timing), in page coordinates (container offsets were 0 in every sample).
 - Some `.onetoc2` files list no readable sections; the importer then reads the section files next to them and warns.

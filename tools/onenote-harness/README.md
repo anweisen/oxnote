@@ -23,6 +23,29 @@ Two tiers:
 | fast: `run` without `--onenote` | .NET 10 SDK, a built `oxnote` | every change (change correctness); runs on any OS |
 | full: `run --onenote`, `real --onenote` | Windows, desktop OneNote | developing importer/writer features (development correctness), format decisions |
 
+## Known failures
+
+`known-failures.json` lists accepted failures with their reason, keyed `case/reader` (e.g. `08-table/onenote`) or
+`real:<notebook>/<column>`, with `@onenote` appended for results that depend on OneNote being the reference. They
+show as `xfail`. Any other failure fails the run, and so does a listed failure that now passes (`XPASS`): fixing a
+gap means deleting its entry in the same commit. `--all-failures` ignores the list.
+
+## CI
+
+| Workflow | Runner | Runs |
+|---|---|---|
+| `.github/workflows/ci.yml` | GitHub-hosted | every push to `main` and PR: fmt, clippy, tests on Linux/Windows/macOS (macOS not on PRs), MSRV 1.85, harness fast tier (`run`, `real` on `testdata/onenote-rs/New Section Group`); results uploaded on failure |
+| `.github/workflows/onenote.yml` | self-hosted `[self-hosted, windows, onenote]` | by hand (`workflow_dispatch`): `run --onenote`, `real --onenote` |
+
+GitHub-hosted runners have no OneNote (no Office install, no signed-in desktop), so the OneNote tier needs a
+self-hosted runner: a Windows machine with desktop OneNote, the .NET 10 SDK and Rust with the MSVC tools. Register it
+under the repo's Settings > Actions > Runners with the extra label `onenote` and start it with `run.cmd` in the
+signed-in user session (not as a service: OneNote's COM server needs the interactive desktop). Only for this private
+repository: a self-hosted runner executes whatever a workflow on the repo asks for.
+
+The user's own notebooks never go into the repo, CI or artifacts. Publishable fixtures come from small notebooks the
+user creates for that purpose.
+
 ## Commands
 
 ```sh

@@ -19,6 +19,7 @@
   <ItemGroup>
     <None Include="cases/**" CopyToOutputDirectory="PreserveNewest" />
     <None Include="oracle.ps1" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="known-failures.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

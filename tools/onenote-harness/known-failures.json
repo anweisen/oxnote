@@ -1,0 +1,20 @@
+{
+  "01-text/oxnote": "onenote_parser rejects OfficeIMO sections: outline element has no original author",
+  "02-structure/oxnote": "same (no original author)",
+  "03-lists-tables/oxnote": "same (no original author)",
+  "04-ink/oxnote": "same (no original author)",
+  "05-mixed/oxnote": "same (no original author)",
+  "06-bullets/oxnote": "same (no original author)",
+  "07-numbered/oxnote": "same (no original author)",
+  "08-table/oxnote": "same (no original author)",
+  "09-image/oxnote": "same (no original author)",
+  "10-text-ink/oxnote": "same (no original author)",
+  "11-image-ink/oxnote": "same (no original author)",
+  "12-text-image/oxnote": "same (no original author)",
+  "03-lists-tables/onenote": "OfficeIMO tables crash OneNote 16.0.20625",
+  "08-table/onenote": "OfficeIMO tables crash OneNote 16.0.20625",
+  "05-mixed/onenote": "OneNote drops image and ink when OfficeIMO writes both on one page",
+  "11-image-ink/onenote": "OneNote drops image and ink when OfficeIMO writes both on one page",
+  "real:New Section Group/resave@onenote": "OneNote discards the .onetoc2 re-saved by OfficeIMO (notebook opens empty)",
+  "real:New Section Group/edit@onenote": "same as resave"
+}

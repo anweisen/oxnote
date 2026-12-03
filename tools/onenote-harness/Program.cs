@@ -15,6 +15,9 @@ public static class Program {
       probe    <officeimo|oxnote|onenote> <path> [--work DIR] [--oxnote EXE]
                Print one reader's probe as JSON.
 
+    known-failures.json lists failures that are known and accepted ("case/reader" or "real:<notebook>/<column>[@onenote]"):
+    they show as xfail. Exit code 1 on any other failure, and on a known failure that now passes (XPASS), so the
+    list stays current. --all-failures ignores the list.
     Exit code 1 when any comparison fails. OneNote is only used with --onenote and only on copies in the work dir.
     """;
 
@@ -113,8 +116,9 @@ public static class Program {
         Json.Write(Path.Combine(dir, $"{reader}.json"), probe);
         File.WriteAllLines(Path.Combine(dir, $"{reader}.diff.txt"), diff);
         var rewrote = probe.Notes.Count(n => n.StartsWith("onenote rewrote"));
-        row.Add(diff.Count == 0 ? (rewrote > 0 ? $"ok ({rewrote} rewritten)" : "ok") : $"FAIL {diff.Count}");
-        if (diff.Count > 0) ok = false;
+        var (cell, good) = o.Known.Verdict($"{spec.Name}/{reader}", diff.Count);
+        row.Add(rewrote > 0 && diff.Count == 0 ? $"{cell} ({rewrote} rewritten)" : cell);
+        ok &= good;
       }
       rows.Add(row.ToArray());
     }
@@ -152,8 +156,9 @@ public static class Program {
         var diff = Compare.Diff(reference, probe);
         Json.Write(Path.Combine(dir, $"{reader}.json"), probe);
         File.WriteAllLines(Path.Combine(dir, $"{reader}.diff.txt"), diff);
-        row.Add(diff.Count == 0 ? "ok" : $"FAIL {diff.Count}");
-        if (diff.Count > 0) ok = false;
+        var (cell, good) = o.Known.Verdict($"real:{name}/{reader}{Tier(o)}", diff.Count);
+        row.Add(cell);
+        ok &= good;
       }
 
       foreach (var mode in new[] { "resave", "edit" }) {
@@ -176,8 +181,9 @@ public static class Program {
           OneNoteNotebookWriter.Write(nb, outDir);
         } catch (Exception e) {
           File.WriteAllText(Path.Combine(dir, $"{mode}-error.txt"), e.ToString());
-          row.Add("WRITE ERROR");
-          ok = false;
+          var (errCell, errGood) = o.Known.Verdict($"real:{name}/{mode}{Tier(o)}", 1);
+          row.Add(errCell == "xfail" ? "xfail (write error)" : "WRITE ERROR");
+          ok &= errGood;
           continue;
         }
         var check = o.OneNote
@@ -186,8 +192,9 @@ public static class Program {
         var d = Compare.Diff(expected, check);
         Json.Write(Path.Combine(dir, $"{mode}.json"), check);
         File.WriteAllLines(Path.Combine(dir, $"{mode}.diff.txt"), d);
-        row.Add(d.Count == 0 ? "ok" : $"FAIL {d.Count}");
-        if (d.Count > 0) ok = false;
+        var (cell, good) = o.Known.Verdict($"real:{name}/{mode}{Tier(o)}", d.Count);
+        row.Add(cell);
+        ok &= good;
       }
       rows.Add(row.ToArray());
     }
@@ -195,6 +202,9 @@ public static class Program {
     Console.WriteLine($"\ndetails: {Path.Combine(o.Work, "real")}");
     return ok ? 0 : 1;
   }
+
+  // Real-notebook results depend on the reference, so their known-failure keys carry the tier.
+  static string Tier(Options o) => o.OneNote ? "@onenote" : "";
 
   static OneNoteSection? FirstSectionWithPages(OneNoteNotebook nb) =>
     nb.Sections.FirstOrDefault(s => s.Pages.Count > 0)
@@ -243,9 +253,11 @@ public sealed class Options {
   public string Work { get; set; } = Path.Combine(Path.GetTempPath(), "oxnote-harness");
   public string? Oxnote { get; set; }
   public bool OneNote { get; set; }
+  bool IgnoreKnown { get; set; }
   // Seconds OneNote may take to load all sections of a notebook.
   public int Timeout { get; set; } = 30;
   public string? Only { get; set; }
+  public KnownFailures Known { get; set; } = KnownFailures.None;
 
   public static Options Parse(string[] args) {
     var o = new Options();
@@ -257,10 +269,12 @@ public sealed class Options {
         case "--onenote": o.OneNote = true; break;
         case "--timeout": o.Timeout = int.Parse(args[++i]); break;
         case "--only": o.Only = args[++i]; break;
+        case "--all-failures": o.Known = KnownFailures.None; o.IgnoreKnown = true; break;
         default: o.Positional.Add(args[i]); break;
       }
     }
     o.Work = Path.GetFullPath(o.Work);
+    if (!o.IgnoreKnown) o.Known = KnownFailures.Load(Path.Combine(AppContext.BaseDirectory, "known-failures.json"));
     o.Oxnote ??= DefaultOxnote();
     return o;
   }
