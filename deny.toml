@@ -30,3 +30,5 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# onenote_parser is pinned to an upstream commit for unreleased fixes (see Cargo.toml)
+allow-git = ["https://github.com/msiemens/onenote.rs"]

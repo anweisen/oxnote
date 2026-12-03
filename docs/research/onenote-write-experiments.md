@@ -55,9 +55,9 @@ Per section (pages, paragraphs, images, ink objects), OneNote as reference:
 
 | Section | OneNote | OfficeIMO | oxnote |
 |---|---|---|---|
-| A | 18, 336, 128, 11437 | 0 pages: "An embedded OneNote asset exceeds the configured materialization limits" | **fails**: `onenote_parser` "Unexpected end of file" |
-| B | 7, 155, 66, 13490 | same | **fails**: "Unexpected end of file" |
-| C | 63, 5, 323, 70290 | same | **fails**: "Unknown node consumed more bytes than declared size. Node type: 0x2a5" |
+| A | 18, 336, 128, 11437 | 0 pages: "An embedded OneNote asset exceeds the configured materialization limits" | matches (fails on `onenote_parser` 2.1.0: "Unexpected end of file") |
+| B | 7, 155, 66, 13490 | same | matches (2.1.0: "Unexpected end of file") |
+| C | 63, 5, 323, 70290 | same | matches (2.1.0: "Unknown node consumed more bytes than declared size. Node type: 0x2a5") |
 | D | 3, 312, 0, 0 | same | same |
 | E | 11, 19, 19, 11225 | same | same |
 | F | 10, 66, 43, 3102 | same | same |
@@ -68,8 +68,9 @@ not in the export: OneNote and oxnote hide them, OfficeIMO lists
 them empty.
 
 Section P2, a single `.one` exported from OneNote (566 MB): OneNote reads 105 pages,
-247 paragraphs, 1 table, 457 images, 18 files, about 179,000 ink objects. **oxnote fails** ("Unknown node consumed more
-bytes than declared size. Node type: 0x2, consumed: 4, declared: 0"), **OfficeIMO fails** ("The object declaration
+247 paragraphs, 1 table, 457 images, 18 files, about 179,000 ink objects. **oxnote matches** these counts with
+`onenote_parser` at upstream commit `0f4c841` (2026-12-03; 2.1.0 failed with "Unknown node consumed more bytes than
+declared size. Node type: 0x2, consumed: 4, declared: 0"), **OfficeIMO fails** ("The object declaration
 limit was exceeded"). A good importer test: private, so it stays local.
 
 Writing it back: OfficeIMO **refuses** both the unchanged re-save and the edit. Its own write validator reports "The
@@ -86,10 +87,11 @@ reproduced). OfficeIMO also needed its 512 MB input limit lifted to read the fil
 - A way back into OneNote, if wanted, is an export feature with its own writer, and every feature it emits must pass
   `run --onenote` first. OfficeIMO is useful as a reference implementation and as a second reader, not as a
   dependency.
-- **Importer gaps** (oxnote's own work, independent of the format decision): `onenote_parser` fails on 3 of 6
-  sections of the real notebook (truncated-read "Unexpected end of file" on the two largest, unknown node `0x2a5` in
-  C) and rejects OfficeIMO's files for lacking the original-author property, which OneNote does not require.
-  Where it reads a section, it matches OneNote exactly in pages, paragraphs, images and ink objects.
+- **Importer** (independent of the format decision): with `onenote_parser` pinned to upstream commit `0f4c841`
+  (unreleased fixes from 2026-11-24), oxnote reads every section of both real notebooks and matches OneNote exactly
+  in pages, paragraphs, images and ink objects. Release 2.1.0 failed on 4 of 7 (truncated-read "Unexpected end of
+  file" on A and B, unknown nodes `0x2a5` in C and `0x2` in P2). Still open: it rejects OfficeIMO's files for lacking
+  the original-author property, which OneNote does not require.
 
 ## Not tested yet
 
