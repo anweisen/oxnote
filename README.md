@@ -74,3 +74,9 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 `testdata/` holds a few vendored OneNote files from onenote.rs, Microsoft's Interop-TestSuites and Joplin, each under
 its own license; see [testdata/README.md](testdata/README.md).
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in oxnote, as defined in
+the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
