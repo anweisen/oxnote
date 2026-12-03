@@ -15,3 +15,13 @@ cargo +nightly fuzz run import_section fuzz/corpus/import_section -- -max_total_
 CI: `.github/workflows/fuzz.yml`, weekly and by hand. A crash leaves its input in `fuzz/artifacts/<target>/`
 (uploaded as a workflow artifact); turn it into a regression test before fixing it. Never seed the corpus with private
 notebooks.
+
+## Open findings
+
+`regressions/<target>/` keeps crash inputs found by CI (mutations of the vendored samples, same licenses as
+`testdata/`). Reproduce with `cargo +nightly fuzz run <target> regressions/<target>/<file>`.
+
+| Input | Found | Problem | Status |
+|---|---|---|---|
+| `import_section/crash-21a1cac5…` | 2026-12-03, first CI run | panic in `onenote_parser` 2.1.0 `onestore/desktop/common/file_chunk_reference.rs:22` | open: importer should not panic on untrusted input (catch or fix upstream), then add a regression test |
+
