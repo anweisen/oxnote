@@ -1,0 +1,25 @@
+[package]
+name = "oxnote-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+oxnote-import-one = { path = "../crates/oxnote-import-one" }
+oxnote-export = { path = "../crates/oxnote-export" }
+
+# Separate workspace: cargo-fuzz needs nightly and sanitizer flags the main workspace must not inherit.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "import_section"
+path = "fuzz_targets/import_section.rs"
+test = false
+doc = false
+bench = false

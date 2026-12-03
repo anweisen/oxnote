@@ -1,0 +1,45 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Fuzzing time per target in seconds
+        default: "600"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [import_section]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - name: seed corpus from testdata
+        run: |
+          mkdir -p fuzz/corpus/${{ matrix.target }}
+          find testdata -name '*.one' -size -20M -exec cp {} fuzz/corpus/${{ matrix.target }}/ \;
+      - name: fuzz
+        run: >
+          cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} --
+          -max_total_time=${{ inputs.seconds || '600' }} -rss_limit_mb=4096 -timeout=30
+      - name: upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts
+          retention-days: 30

@@ -1,0 +1,28 @@
+---
+source: crates/oxnote-cli/tests/probe_snapshots.rs
+expression: "probe(\"interop/OneWithFileData.one\")"
+---
+{
+  "errors": [],
+  "notes": [],
+  "reader": "oxnote",
+  "sections": [
+    {
+      "pages": [
+        {
+          "files": 1,
+          "images": 0,
+          "ink_objects": 0,
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "Untitled"
+        }
+      ],
+      "path": [
+        "OneWithFileData"
+      ]
+    }
+  ]
+}

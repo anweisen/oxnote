@@ -12,5 +12,9 @@ serde.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 
+# The web target (wasm32 in a browser) has no OS randomness; uuid takes it from JS (crypto.getRandomValues).
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 serde_json.workspace = true

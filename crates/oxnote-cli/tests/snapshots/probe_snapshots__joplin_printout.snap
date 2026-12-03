@@ -1,0 +1,28 @@
+---
+source: crates/oxnote-cli/tests/probe_snapshots.rs
+expression: "probe(\"joplin-converter/Printout.one\")"
+---
+{
+  "errors": [],
+  "notes": [],
+  "reader": "oxnote",
+  "sections": [
+    {
+      "pages": [
+        {
+          "files": 1,
+          "images": 1,
+          "ink_objects": 0,
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "Test"
+        }
+      ],
+      "path": [
+        "Printout"
+      ]
+    }
+  ]
+}

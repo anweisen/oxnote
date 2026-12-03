@@ -166,6 +166,23 @@ fn is_kind(path: &Path, ext: &str) -> bool {
   path.is_file() && extension(path).as_deref() == Some(ext)
 }
 
+/// Import a `.one` section from memory (no file system: fuzzing, the web target). `file_name` names the section
+/// (its stem) and appears in errors. Sections in the OneDrive packaging and the desktop revision store both work;
+/// external attachments (`<section>_onefiles/`) cannot be resolved this way.
+pub fn import_section_bytes(data: &[u8], file_name: &str) -> Result<Import, ImportError> {
+  let section = Parser::new()
+    .parse_section_buffer(data, file_name.as_bytes().into())
+    .map_err(|source| ImportError::Parse {
+      path: PathBuf::from(file_name),
+      source,
+    })?;
+  let name = file_stem(Path::new(file_name));
+  let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
+  let s = imp.section(&section);
+  imp.notebook.entries.push(SectionEntry::Section(s));
+  Ok(imp.finish())
+}
+
 fn parse_section(path: &Path) -> Result<OneSection, ImportError> {
   Parser::new()
     .parse_section(path_bytes(path)?.into())

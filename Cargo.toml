@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 license = "MIT OR Apache-2.0"
 
@@ -20,3 +20,4 @@ clap = { version = "4", features = ["derive"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 thiserror = "2"
 anyhow = "1"
+insta = { version = "1.49", features = ["json"] }

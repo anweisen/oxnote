@@ -16,7 +16,7 @@ jobs:
     runs-on: [self-hosted, windows, onenote]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: build oxnote
         shell: powershell
         run: cargo build -p oxnote-cli

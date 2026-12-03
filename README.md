@@ -52,7 +52,7 @@ Known gaps:
 
 ## Commands
 
-Rust 1.85 or newer (edition 2024). On rdev: `export PATH=$HOME/.cargo/bin:$PATH`.
+Rust 1.88 or newer (edition 2024).
 
 ```sh
 cargo build
@@ -73,6 +73,17 @@ OfficeIMO and real OneNote.
 `convert --to` takes `json`, `md` or `html`. The output directory gets `index.<ext>`, one file per page under
 `<group>/<section>/`, and `assets/` with the referenced files named `<sha256>.<ext>`. HTML pages position blocks
 absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
+
+## Tests and CI
+
+| What | Where | Runs |
+|---|---|---|
+| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.88 |
+| snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
+| OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
+| fuzzing the importer and exporters | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
+| web target compiles (`oxnote-core`, `oxnote-export`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 
 ## Test data
 

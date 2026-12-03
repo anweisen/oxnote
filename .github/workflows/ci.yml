@@ -28,7 +28,7 @@ jobs:
           - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -42,26 +42,47 @@ jobs:
         run: cargo test --workspace
 
   msrv:
-    name: rust 1.85 (MSRV)
+    name: rust 1.88 (MSRV)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv
       - run: cargo test --workspace
 
+  wasm:
+    name: wasm32 (web target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: wasm
+      # The importer reads files through onenote_parser's native file system and is not built for the web yet.
+      - run: cargo build -p oxnote-core -p oxnote-export --target wasm32-unknown-unknown
+
+  deny:
+    name: cargo deny (licenses, advisories, sources)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
   harness:
     name: onenote harness (fast tier)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: harness
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: "10.0.x"
       - name: build oxnote
@@ -72,7 +93,7 @@ jobs:
         run: dotnet run --project tools/onenote-harness -- real "testdata/onenote-rs/New Section Group" --work "$RUNNER_TEMP/harness"
       - name: upload results
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: harness-results
           path: ${{ runner.temp }}/harness

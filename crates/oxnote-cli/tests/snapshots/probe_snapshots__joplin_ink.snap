@@ -1,0 +1,33 @@
+---
+source: crates/oxnote-cli/tests/probe_snapshots.rs
+expression: "probe(\"joplin-converter/ink.one\")"
+---
+{
+  "errors": [],
+  "notes": [
+    "warning: ink/Testing…: parser: missing style for text run formatting: ExGuid {{1AF2B46F-4F45-4ADA-BEA7-FF128667ECBD}, 0}",
+    "warning: ink/Testing…: parser: Ink stroke node has no ink bias, defaulting to `Both`"
+  ],
+  "reader": "oxnote",
+  "sections": [
+    {
+      "pages": [
+        {
+          "files": 0,
+          "images": 0,
+          "ink_objects": 34,
+          "ink_strokes": 34,
+          "level": 0,
+          "tables": [],
+          "texts": [
+            "Link to page: Page 2"
+          ],
+          "title": "Testing…"
+        }
+      ],
+      "path": [
+        "ink"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+# cargo-deny: dependency licenses (must fit oxnote's MIT OR Apache-2.0), security advisories, duplicate crates and
+# sources. Run locally with `cargo deny check`; CI runs it on every push.
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories; unmaintained crates are reported, not failed.
+unmaintained = "workspace"
+
+[licenses]
+confidence-threshold = 0.9
+# Permissive licenses plus MPL-2.0 (file-level copyleft, onenote_parser): all compatible with distributing oxnote
+# under MIT OR Apache-2.0. Anything else needs a decision first.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-3-Clause",
+  "Zlib",
+  "Unicode-3.0",
+  "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside the workspace have no version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

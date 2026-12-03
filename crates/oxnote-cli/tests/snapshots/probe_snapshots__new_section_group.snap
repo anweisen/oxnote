@@ -1,0 +1,58 @@
+---
+source: crates/oxnote-cli/tests/probe_snapshots.rs
+expression: "probe(\"onenote-rs/New Section Group\")"
+---
+{
+  "errors": [],
+  "notes": [],
+  "reader": "oxnote",
+  "sections": [
+    {
+      "pages": [
+        {
+          "files": 0,
+          "images": 0,
+          "ink_objects": 0,
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [
+            "Test 1",
+            "Test 2"
+          ],
+          "title": "Test Page 2"
+        }
+      ],
+      "path": [
+        "New Section 1"
+      ]
+    },
+    {
+      "pages": [
+        {
+          "files": 0,
+          "images": 1,
+          "ink_objects": 0,
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "Test Page 3"
+        },
+        {
+          "files": 1,
+          "images": 0,
+          "ink_objects": 0,
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "Test Page 4"
+        }
+      ],
+      "path": [
+        "New Section 2"
+      ]
+    }
+  ]
+}

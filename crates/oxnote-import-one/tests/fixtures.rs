@@ -337,3 +337,20 @@ fn multi_page_printout() {
   let page = imp.notebook.pages().next().unwrap();
   assert_eq!(page.block_counts().pdf_page, 8);
 }
+
+#[test]
+fn section_from_bytes_matches_section_from_file() {
+  for rel in [
+    "onenote-rs/New Section 1.one",
+    "onenote-rs/handwriting_recognition.one",
+    "interop/OneWithFileData.one",
+    "joplin-converter/ink.one",
+  ] {
+    let path = testdata(rel);
+    let from_file = import(rel);
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let from_bytes = oxnote_import_one::import_section_bytes(&std::fs::read(&path).unwrap(), name).unwrap();
+    assert_eq!(from_file.notebook, from_bytes.notebook, "{rel}");
+    assert_eq!(from_file.warnings.len(), from_bytes.warnings.len(), "{rel}");
+  }
+}
