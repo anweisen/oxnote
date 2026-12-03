@@ -35,7 +35,7 @@ shells: GPUI on desktop, SwiftUI on iPad, WASM on the web.
 
 Input: a `.onetoc2` notebook, a single `.one` section, or a directory (its `.onetoc2`, otherwise all `.one` files and
 subdirectories). Ids are derived from OneNote's own GUIDs, so importing the same file twice gives the same ids.
-Anything that cannot be mapped becomes a warning (`oxnote info --warnings`), never a panic.
+Anything that cannot be mapped becomes a warning (`oxnote info --warnings`), never a panic; a panic inside `onenote_parser` on a corrupt file becomes an error, and a directory whose sections all fail reports their parse errors.
 
 Known gaps:
 - No ink pressure, tilt or timing: `onenote_parser` exposes only x and y per point.

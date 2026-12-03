@@ -354,3 +354,33 @@ fn section_from_bytes_matches_section_from_file() {
     assert_eq!(from_file.warnings.len(), from_bytes.warnings.len(), "{rel}");
   }
 }
+
+#[test]
+fn parser_panic_becomes_an_error() {
+  // fuzz crash input: overflows a chunk offset inside onenote_parser 2.1.0
+  let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("../../fuzz/regressions/import_section/crash-21a1cac5802b9c22d83220c56bd506466787aa1d");
+  let err = oxnote_import_one::import_section_bytes(&std::fs::read(&path).unwrap(), "crash.one")
+    .err()
+    .expect("corrupt input must not import");
+  assert!(
+    matches!(err, oxnote_import_one::ImportError::ParserPanic { .. }),
+    "{err}"
+  );
+  assert!(err.to_string().starts_with("crash.one: "), "{err}");
+}
+
+#[test]
+fn dir_with_only_unreadable_sections_reports_their_errors() {
+  let dir = temp_dir("unreadable");
+  std::fs::write(dir.join("broken.one"), b"not a onenote section").unwrap();
+  let err = import_path(&dir).err().expect("nothing readable");
+  let msg = err.to_string();
+  assert!(
+    matches!(err, oxnote_import_one::ImportError::NoReadableSections { .. }),
+    "{msg}"
+  );
+  assert!(msg.contains("broken.one"), "{msg}");
+  assert!(!msg.contains("unsupported input"), "{msg}");
+  let _ = std::fs::remove_dir_all(&dir);
+}

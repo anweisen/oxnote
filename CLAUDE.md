@@ -45,6 +45,5 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 ## Gotchas
 
 - `onenote_parser` 2.1.0 (latest) rejects sections whose outline elements lack an original author (OfficeIMO writes none; OneNote accepts them), and fails on 4 of 7 real sections tried (2026-12-03: "Unexpected end of file", unknown node types `0x2a5` and `0x2` with declared size 0). Its upstream CI: insta debug snapshots, MSRV/stable/beta/nightly, wasm32 lib build, Windows job, cargo-deny, large samples in Git LFS; no fuzzing.
-- A directory whose sections all fail to parse imports as "unsupported input" instead of reporting the parse errors.
 - Ink from `onenote_parser` has only x/y per point (no pressure, tilt, timing), in page coordinates (container offsets were 0 in every sample).
 - Some `.onetoc2` files list no readable sections; the importer then reads the section files next to them and warns.

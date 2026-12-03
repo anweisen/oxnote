@@ -39,12 +39,38 @@ pub enum ImportError {
     #[source]
     source: onenote_parser::errors::Error,
   },
+  /// `onenote_parser` panicked on malformed input; the importer turns that into an error.
+  #[error("{path}: parser crashed: {message}")]
+  ParserPanic { path: PathBuf, message: String },
+  /// A directory or notebook had section files, but none of them could be read.
+  #[error("{path}: no section could be read: {}", join(.failures))]
+  NoReadableSections { path: PathBuf, failures: Vec<ImportError> },
   #[error("{0}: unsupported input (expected a .one, .onetoc2 or a directory containing them)")]
   Unsupported(PathBuf),
   #[error("{0}: path is not valid UTF-8")]
   NonUtf8Path(PathBuf),
   #[error("{0}: {1}")]
   Io(PathBuf, #[source] std::io::Error),
+}
+
+fn join(errors: &[ImportError]) -> String {
+  errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
+}
+
+/// Runs `f`, turning a panic inside `onenote_parser` into [`ImportError::ParserPanic`]. The parser panics on some
+/// corrupt files (found by fuzzing); an importer of untrusted files must not.
+fn guarded<T>(path: &Path, f: impl FnOnce() -> Result<T, ImportError>) -> Result<T, ImportError> {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|payload| {
+    let message = payload
+      .downcast_ref::<&str>()
+      .map(|s| (*s).to_owned())
+      .or_else(|| payload.downcast_ref::<String>().cloned())
+      .unwrap_or_else(|| "unknown panic".into());
+    Err(ImportError::ParserPanic {
+      path: path.to_path_buf(),
+      message,
+    })
+  })
 }
 
 /// Something the importer skipped or approximated.
@@ -81,6 +107,10 @@ pub fn import_path(path: &Path) -> Result<Import, ImportError> {
 
 /// Import a notebook from its `.onetoc2` file.
 pub fn import_notebook(toc: &Path) -> Result<Import, ImportError> {
+  guarded(toc, || import_notebook_unguarded(toc))
+}
+
+fn import_notebook_unguarded(toc: &Path) -> Result<Import, ImportError> {
   let parsed = Parser::new()
     .parse_notebook(path_bytes(toc)?.into())
     .map_err(|source| ImportError::Parse {
@@ -114,18 +144,26 @@ pub fn import_notebook(toc: &Path) -> Result<Import, ImportError> {
       );
     }
   }
+  if entries.is_empty() && !imp.failures.is_empty() {
+    return Err(ImportError::NoReadableSections {
+      path: toc.to_path_buf(),
+      failures: imp.failures,
+    });
+  }
   imp.notebook.entries = entries;
   Ok(imp.finish())
 }
 
 /// Import a single `.one` section as a notebook containing just that section.
 pub fn import_section(path: &Path) -> Result<Import, ImportError> {
-  let section = parse_section(path)?;
-  let name = file_stem(path);
-  let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
-  let s = imp.section(&section);
-  imp.notebook.entries.push(SectionEntry::Section(s));
-  Ok(imp.finish())
+  guarded(path, || {
+    let section = parse_section(path)?;
+    let name = file_stem(path);
+    let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
+    let s = imp.section(&section);
+    imp.notebook.entries.push(SectionEntry::Section(s));
+    Ok(imp.finish())
+  })
 }
 
 fn import_dir(dir: &Path) -> Result<Import, ImportError> {
@@ -144,7 +182,13 @@ fn import_dir(dir: &Path) -> Result<Import, ImportError> {
   let ns = imp.notebook.id.0;
   imp.notebook.entries = imp.scan_dir(dir, ns)?;
   if imp.notebook.entries.is_empty() {
-    return Err(ImportError::Unsupported(dir.to_path_buf()));
+    if imp.failures.is_empty() {
+      return Err(ImportError::Unsupported(dir.to_path_buf()));
+    }
+    return Err(ImportError::NoReadableSections {
+      path: dir.to_path_buf(),
+      failures: imp.failures,
+    });
   }
   Ok(imp.finish())
 }
@@ -170,17 +214,19 @@ fn is_kind(path: &Path, ext: &str) -> bool {
 /// (its stem) and appears in errors. Sections in the OneDrive packaging and the desktop revision store both work;
 /// external attachments (`<section>_onefiles/`) cannot be resolved this way.
 pub fn import_section_bytes(data: &[u8], file_name: &str) -> Result<Import, ImportError> {
-  let section = Parser::new()
-    .parse_section_buffer(data, file_name.as_bytes().into())
-    .map_err(|source| ImportError::Parse {
-      path: PathBuf::from(file_name),
-      source,
-    })?;
-  let name = file_stem(Path::new(file_name));
-  let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
-  let s = imp.section(&section);
-  imp.notebook.entries.push(SectionEntry::Section(s));
-  Ok(imp.finish())
+  guarded(Path::new(file_name), || {
+    let section = Parser::new()
+      .parse_section_buffer(data, file_name.as_bytes().into())
+      .map_err(|source| ImportError::Parse {
+        path: PathBuf::from(file_name),
+        source,
+      })?;
+    let name = file_stem(Path::new(file_name));
+    let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
+    let s = imp.section(&section);
+    imp.notebook.entries.push(SectionEntry::Section(s));
+    Ok(imp.finish())
+  })
 }
 
 fn parse_section(path: &Path) -> Result<OneSection, ImportError> {
@@ -240,6 +286,8 @@ pub(crate) struct Importer {
   pub notebook: Notebook,
   pub store: MemoryAssetStore,
   pub warnings: Vec<Warning>,
+  /// Section files that could not be read, kept to report them when nothing else was readable.
+  failures: Vec<ImportError>,
 }
 
 impl Importer {
@@ -250,6 +298,7 @@ impl Importer {
       notebook,
       store: MemoryAssetStore::new(),
       warnings: Vec::new(),
+      failures: Vec::new(),
     }
   }
 
@@ -352,9 +401,12 @@ impl Importer {
     let mut out = Vec::new();
     for path in list_dir(dir)? {
       if is_kind(&path, "one") {
-        match parse_section(&path) {
-          Ok(section) => out.push(SectionEntry::Section(self.section(&section))),
-          Err(e) => self.warn(&path.display().to_string(), format!("skipped section: {e}")),
+        match guarded(&path, || parse_section(&path).map(|s| self.section(&s))) {
+          Ok(section) => out.push(SectionEntry::Section(section)),
+          Err(e) => {
+            self.warn(&path.display().to_string(), format!("skipped section: {e}"));
+            self.failures.push(e);
+          }
         }
       } else if path.is_dir() {
         let name = path
