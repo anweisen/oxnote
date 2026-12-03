@@ -34,7 +34,7 @@ gap means deleting its entry in the same commit. `--all-failures` ignores the li
 
 | Workflow | Runner | Runs |
 |---|---|---|
-| `.github/workflows/ci.yml` | GitHub-hosted | every push to `main` and PR: fmt, clippy, tests on Linux/Windows/macOS (macOS not on PRs), MSRV 1.85, harness fast tier (`run`, `real` on `testdata/onenote-rs/New Section Group`); results uploaded on failure |
+| `.github/workflows/ci.yml` | GitHub-hosted | every push to `main` and PR: fmt, clippy, tests on Linux/Windows/macOS (macOS not on PRs), MSRV 1.88, harness fast tier (`run`, `real` on `testdata/onenote-rs/New Section Group`); results uploaded on failure |
 | `.github/workflows/onenote.yml` | self-hosted `[self-hosted, windows, onenote]` | by hand (`workflow_dispatch`): `run --onenote`, `real --onenote` |
 
 GitHub-hosted runners have no OneNote (no Office install, no signed-in desktop), so the OneNote tier needs a
@@ -43,8 +43,8 @@ under the repo's Settings > Actions > Runners with the extra label `onenote` and
 signed-in user session (not as a service: OneNote's COM server needs the interactive desktop). Only for this private
 repository: a self-hosted runner executes whatever a workflow on the repo asks for.
 
-The user's own notebooks never go into the repo, CI or artifacts. Publishable fixtures come from small notebooks the
-user creates for that purpose.
+Private notebooks used for testing never go into the repo, CI or artifacts. Publishable fixtures come from small
+notebooks made for that purpose.
 
 ## Commands
 
@@ -89,7 +89,7 @@ paragraph (`edit`) and checks that OneNote still shows the same content.
 
 ## Safety
 
-The OneNote oracle opens notebooks in the user's running OneNote, next to their real (OneDrive) notebooks. It refuses
+The OneNote oracle opens notebooks in the running OneNote, next to whatever notebooks are open there. It refuses
 any folder outside the work dir and always works on copies; each opened notebook is closed again.
 
 ## Gotchas
