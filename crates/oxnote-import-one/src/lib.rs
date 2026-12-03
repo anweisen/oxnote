@@ -1,0 +1,360 @@
+//! Import OneNote files into the oxnote model, using `onenote_parser`.
+//!
+//! Supported inputs: a notebook table of contents (`.onetoc2`, sections and section groups next to it), a single
+//! section (`.one`), or a directory (its `.onetoc2`, else every `.one` in it). Anything the converter cannot map is
+//! reported as a [`Warning`]; the import never panics on odd input.
+//!
+//! Ids are derived (uuid v5) from OneNote's own file and page GUIDs, so importing the same file twice yields the
+//! same ids.
+
+mod content;
+mod ink;
+mod printout;
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use onenote_parser::Parser;
+use onenote_parser::section::{Section as OneSection, SectionEntry as OneEntry};
+use oxnote_core::asset::sniff_media_type;
+use oxnote_core::{
+  AssetId, AssetStore, Color, MemoryAssetStore, Notebook, NotebookId, Page, PageId, Section, SectionEntry,
+  SectionGroup, SectionGroupId, SectionId,
+};
+use uuid::Uuid;
+
+/// One-time namespace for all ids derived by this importer.
+const NAMESPACE: Uuid = Uuid::from_u128(0x6f78_6e6f_7465_4000_8000_6f6e_656e_6f74);
+
+/// OneNote layout values are in half-inch units.
+pub(crate) const PT_PER_HALF_INCH: f32 = 36.0;
+/// OneNote ink values are in 0.01 mm.
+pub(crate) const PT_PER_INK_UNIT: f32 = 72.0 / 2540.0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+  #[error("{path}: {source}")]
+  Parse {
+    path: PathBuf,
+    #[source]
+    source: onenote_parser::errors::Error,
+  },
+  #[error("{0}: unsupported input (expected a .one, .onetoc2 or a directory containing them)")]
+  Unsupported(PathBuf),
+  #[error("{0}: path is not valid UTF-8")]
+  NonUtf8Path(PathBuf),
+  #[error("{0}: {1}")]
+  Io(PathBuf, #[source] std::io::Error),
+}
+
+/// Something the importer skipped or approximated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+  /// `section/page` path, or the file when no page applies.
+  pub location: String,
+  pub message: String,
+}
+
+impl fmt::Display for Warning {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}: {}", self.location, self.message)
+  }
+}
+
+pub struct Import {
+  pub notebook: Notebook,
+  pub assets: MemoryAssetStore,
+  pub warnings: Vec<Warning>,
+}
+
+/// Import whatever `path` points at, see the crate docs.
+pub fn import_path(path: &Path) -> Result<Import, ImportError> {
+  if path.is_dir() {
+    return import_dir(path);
+  }
+  match extension(path).as_deref() {
+    Some("onetoc2") => import_notebook(path),
+    Some("one") => import_section(path),
+    _ => Err(ImportError::Unsupported(path.to_path_buf())),
+  }
+}
+
+/// Import a notebook from its `.onetoc2` file.
+pub fn import_notebook(toc: &Path) -> Result<Import, ImportError> {
+  let parsed = Parser::new()
+    .parse_notebook(path_bytes(toc)?.into())
+    .map_err(|source| ImportError::Parse {
+      path: toc.to_path_buf(),
+      source,
+    })?;
+  let name = toc
+    .parent()
+    .and_then(Path::file_name)
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_else(|| file_stem(toc));
+
+  let mut imp = Importer::new(&name, uuid_of(&parsed.file_identity().to_string(), &name));
+  imp.notebook.color = parsed
+    .color()
+    .map(|c| Color::rgba(c.r(), c.g(), c.b(), opaque_alpha(c.alpha())));
+  for w in parsed.report().warnings() {
+    imp.warn(&name, format!("parser: {}", w.message()));
+  }
+  let ns = imp.notebook.id.0;
+  let mut entries = imp.entries(parsed.entries(), ns);
+  if entries.is_empty()
+    && let Some(dir) = toc.parent()
+  {
+    // Some OneDrive downloads carry a TOC that lists nothing (or names that do not exist); fall back to the files.
+    entries = imp.scan_dir(dir, ns)?;
+    if !entries.is_empty() {
+      imp.warn(
+        &name,
+        "table of contents lists no readable sections; imported the section files found next to it",
+      );
+    }
+  }
+  imp.notebook.entries = entries;
+  Ok(imp.finish())
+}
+
+/// Import a single `.one` section as a notebook containing just that section.
+pub fn import_section(path: &Path) -> Result<Import, ImportError> {
+  let section = parse_section(path)?;
+  let name = file_stem(path);
+  let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
+  let s = imp.section(&section);
+  imp.notebook.entries.push(SectionEntry::Section(s));
+  Ok(imp.finish())
+}
+
+fn import_dir(dir: &Path) -> Result<Import, ImportError> {
+  let files = list_dir(dir)?;
+  // prefer a named TOC over the bare `.onetoc2` some OneDrive downloads carry next to it
+  let mut tocs: Vec<&PathBuf> = files.iter().filter(|p| is_kind(p, "onetoc2")).collect();
+  tocs.sort_by_key(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+  if let Some(toc) = tocs.first() {
+    return import_notebook(toc);
+  }
+  let name = dir
+    .file_name()
+    .map(|n| n.to_string_lossy().into_owned())
+    .unwrap_or_else(|| "Notebook".into());
+  let mut imp = Importer::new(&name, Uuid::new_v5(&NAMESPACE, name.as_bytes()));
+  let ns = imp.notebook.id.0;
+  imp.notebook.entries = imp.scan_dir(dir, ns)?;
+  if imp.notebook.entries.is_empty() {
+    return Err(ImportError::Unsupported(dir.to_path_buf()));
+  }
+  Ok(imp.finish())
+}
+
+fn list_dir(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
+  let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+    .map_err(|e| ImportError::Io(dir.to_path_buf(), e))?
+    .filter_map(|e| e.ok().map(|e| e.path()))
+    .filter(|p| {
+      !p.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("OneNote_"))
+    })
+    .collect();
+  entries.sort();
+  Ok(entries)
+}
+
+fn is_kind(path: &Path, ext: &str) -> bool {
+  path.is_file() && extension(path).as_deref() == Some(ext)
+}
+
+fn parse_section(path: &Path) -> Result<OneSection, ImportError> {
+  Parser::new()
+    .parse_section(path_bytes(path)?.into())
+    .map_err(|source| ImportError::Parse {
+      path: path.to_path_buf(),
+      source,
+    })
+}
+
+// onenote_parser takes `typed_path::TypedPath` without re-exporting it; `.into()` from bytes avoids a direct
+// typed-path dependency.
+#[cfg(unix)]
+fn path_bytes(path: &Path) -> Result<&[u8], ImportError> {
+  use std::os::unix::ffi::OsStrExt;
+  Ok(path.as_os_str().as_bytes())
+}
+
+#[cfg(not(unix))]
+fn path_bytes(path: &Path) -> Result<&[u8], ImportError> {
+  Ok(
+    path
+      .to_str()
+      .ok_or_else(|| ImportError::NonUtf8Path(path.to_path_buf()))?
+      .as_bytes(),
+  )
+}
+
+/// Lower-case extension; unlike `Path::extension` this also treats `.onetoc2` (a bare dotfile, which OneDrive
+/// downloads contain) as having one.
+fn extension(path: &Path) -> Option<String> {
+  let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+  name
+    .rsplit_once('.')
+    .map(|(_, ext)| ext.to_string())
+    .filter(|e| !e.is_empty())
+}
+
+fn file_stem(path: &Path) -> String {
+  path
+    .file_stem()
+    .map(|s| s.to_string_lossy().into_owned())
+    .unwrap_or_default()
+}
+
+fn uuid_of(guid: &str, fallback: &str) -> Uuid {
+  Uuid::parse_str(guid).unwrap_or_else(|_| Uuid::new_v5(&NAMESPACE, fallback.as_bytes()))
+}
+
+/// OneNote section colours often carry alpha 0 although they render opaque.
+fn opaque_alpha(a: u8) -> u8 {
+  if a == 0 { 255 } else { a }
+}
+
+pub(crate) struct Importer {
+  pub notebook: Notebook,
+  pub store: MemoryAssetStore,
+  pub warnings: Vec<Warning>,
+}
+
+impl Importer {
+  fn new(name: &str, id: Uuid) -> Self {
+    let mut notebook = Notebook::new(name);
+    notebook.id = NotebookId(id);
+    Self {
+      notebook,
+      store: MemoryAssetStore::new(),
+      warnings: Vec::new(),
+    }
+  }
+
+  fn finish(self) -> Import {
+    Import {
+      notebook: self.notebook,
+      assets: self.store,
+      warnings: self.warnings,
+    }
+  }
+
+  pub(crate) fn warn(&mut self, location: &str, message: impl Into<String>) {
+    self.warnings.push(Warning {
+      location: location.to_string(),
+      message: message.into(),
+    });
+  }
+
+  pub(crate) fn store_asset(&mut self, data: Vec<u8>, file_name: Option<String>) -> AssetId {
+    let media_type = sniff_media_type(&data, file_name.as_deref());
+    let size = data.len() as u64;
+    let hash = self.store.put(data);
+    self.notebook.add_asset(hash, size, media_type, file_name)
+  }
+
+  fn entries(&mut self, entries: &[OneEntry], parent_ns: Uuid) -> Vec<SectionEntry> {
+    entries
+      .iter()
+      .map(|entry| match entry {
+        OneEntry::Section(s) => SectionEntry::Section(self.section(s)),
+        OneEntry::SectionGroup(g) => {
+          let id = uuid_of(&g.file_identity().to_string(), g.display_name());
+          let id = Uuid::new_v5(&parent_ns, id.as_bytes());
+          SectionEntry::Group(SectionGroup {
+            id: SectionGroupId(id),
+            name: g.display_name().to_string(),
+            entries: self.entries(g.entries(), id),
+          })
+        }
+      })
+      .collect()
+  }
+
+  fn section(&mut self, section: &OneSection) -> Section {
+    let name = section.display_name().to_string();
+    let ns = Uuid::new_v5(
+      &NAMESPACE,
+      uuid_of(&section.file_identity().to_string(), &name).as_bytes(),
+    );
+    for w in section.report().warnings() {
+      let page = w
+        .page()
+        .map(|(_, title)| format!("{name}/{title}"))
+        .unwrap_or_else(|| name.clone());
+      self.warn(&page, format!("parser: {}", w.message()));
+    }
+
+    let pages: Vec<_> = section.page_series().iter().flat_map(|s| s.pages()).collect();
+    let min_level = pages.iter().map(|p| p.level()).min().unwrap_or(0);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::with_capacity(pages.len());
+    for (index, page) in pages.into_iter().enumerate() {
+      let title = page
+        .title_text()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Untitled")
+        .to_string();
+      let mut key = page.link_target_id().to_string();
+      if !seen.insert(key.clone()) {
+        key = format!("{key}#{index}");
+      }
+      let page_id = Uuid::new_v5(&ns, key.as_bytes());
+      let mut p = Page::new(title.clone());
+      p.id = PageId(page_id);
+      p.level = (page.level() - min_level).clamp(0, u8::MAX as i32) as u8;
+      p.created_ms = Some(page.created_time().unix_timestamp() * 1000);
+      p.modified_ms = Some(page.updated_time().unix_timestamp() * 1000);
+      p.author = page.author().map(str::to_string);
+
+      let mut ctx = content::PageCtx::new(self, page_id, format!("{name}/{title}"));
+      ctx.page(page, &mut p);
+      out.push(p);
+    }
+
+    Section {
+      id: SectionId(ns),
+      name,
+      color: section
+        .color()
+        .map(|c| Color::rgba(c.r(), c.g(), c.b(), opaque_alpha(c.alpha()))),
+      pages: out,
+    }
+  }
+}
+
+impl Importer {
+  /// Sections from `.one` files in `dir`, section groups from its subdirectories.
+  fn scan_dir(&mut self, dir: &Path, ns: Uuid) -> Result<Vec<SectionEntry>, ImportError> {
+    let mut out = Vec::new();
+    for path in list_dir(dir)? {
+      if is_kind(&path, "one") {
+        match parse_section(&path) {
+          Ok(section) => out.push(SectionEntry::Section(self.section(&section))),
+          Err(e) => self.warn(&path.display().to_string(), format!("skipped section: {e}")),
+        }
+      } else if path.is_dir() {
+        let name = path
+          .file_name()
+          .map(|n| n.to_string_lossy().into_owned())
+          .unwrap_or_default();
+        let id = Uuid::new_v5(&ns, name.as_bytes());
+        let entries = self.scan_dir(&path, id)?;
+        if !entries.is_empty() {
+          out.push(SectionEntry::Group(SectionGroup {
+            id: SectionGroupId(id),
+            name,
+            entries,
+          }));
+        }
+      }
+    }
+    Ok(out)
+  }
+}

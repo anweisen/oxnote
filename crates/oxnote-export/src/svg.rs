@@ -1,0 +1,158 @@
+use std::fmt::Write;
+
+use oxnote_core::{InkContent, InkTool, Stroke};
+
+/// Render ink as a standalone SVG. Coordinates stay in points; the SVG is sized to the ink's extent plus the
+/// largest stroke width so round caps are not clipped.
+pub fn ink_svg(ink: &InkContent) -> String {
+  let bounds = ink.bounds().unwrap_or_default();
+  let pad = ink.strokes.iter().map(|s| s.width).fold(0.0f32, f32::max) / 2.0;
+  let (x, y) = (bounds.origin.x - pad, bounds.origin.y - pad);
+  let (w, h) = (bounds.size.width + 2.0 * pad, bounds.size.height + 2.0 * pad);
+  let mut out = format!(
+    r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}pt" height="{}pt" viewBox="{} {} {} {}" fill="none" stroke-linecap="round" stroke-linejoin="round">"#,
+    num(w.max(1.0)),
+    num(h.max(1.0)),
+    num(x),
+    num(y),
+    num(w.max(1.0)),
+    num(h.max(1.0))
+  );
+  // highlighters go below pen strokes
+  for s in ink.strokes.iter().filter(|s| s.tool == InkTool::Highlighter) {
+    stroke_svg(s, &mut out);
+  }
+  for s in ink.strokes.iter().filter(|s| s.tool != InkTool::Highlighter) {
+    stroke_svg(s, &mut out);
+  }
+  out.push_str("</svg>");
+  out
+}
+
+/// Without pressure a stroke is one path; with pressure every segment is its own line whose width follows the
+/// average pressure of its two endpoints.
+fn stroke_svg(stroke: &Stroke, out: &mut String) {
+  let color = stroke.color.hex_rgb();
+  let opacity = stroke.color.opacity();
+  let opacity_attr = if opacity < 1.0 {
+    format!(r#" stroke-opacity="{}""#, num(opacity))
+  } else {
+    String::new()
+  };
+  let cap = if stroke.tool == InkTool::Highlighter {
+    r#" stroke-linecap="square""#
+  } else {
+    ""
+  };
+  let pts = &stroke.points;
+  if !stroke.has_pressure() || pts.len() < 2 {
+    let mut d = String::new();
+    for (i, p) in pts.iter().enumerate() {
+      let _ = write!(d, "{}{} {}", if i == 0 { "M" } else { " L" }, num(p.x), num(p.y));
+    }
+    if pts.len() == 1 {
+      // a dot: zero-length segment so the round cap is drawn
+      let _ = write!(d, " l0 0");
+    }
+    let _ = write!(
+      out,
+      r#"<path d="{d}" stroke="{color}" stroke-width="{}"{opacity_attr}{cap}/>"#,
+      num(stroke.width)
+    );
+    return;
+  }
+  let _ = write!(out, r#"<g stroke="{color}"{opacity_attr}{cap}>"#);
+  for pair in pts.windows(2) {
+    let pressure = (pair[0].pressure.unwrap_or(1.0) + pair[1].pressure.unwrap_or(1.0)) / 2.0;
+    let _ = write!(
+      out,
+      r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke-width="{}"/>"#,
+      num(pair[0].x),
+      num(pair[0].y),
+      num(pair[1].x),
+      num(pair[1].y),
+      num((stroke.width * pressure).max(0.1))
+    );
+  }
+  out.push_str("</g>");
+}
+
+/// Short decimal: at most two fractional digits, no trailing zeros.
+pub(crate) fn num(v: f32) -> String {
+  let s = format!("{v:.2}");
+  let s = s.trim_end_matches('0').trim_end_matches('.');
+  if s == "-0" { "0".into() } else { s.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use oxnote_core::{Color, InkPoint, StrokeId};
+
+  fn stroke(points: Vec<InkPoint>, tool: InkTool) -> Stroke {
+    Stroke {
+      id: StrokeId::new(),
+      tool,
+      color: Color::rgb(0, 0, 255),
+      width: 2.0,
+      points,
+    }
+  }
+
+  #[test]
+  fn number_format() {
+    assert_eq!(num(1.0), "1");
+    assert_eq!(num(1.256), "1.26");
+    assert_eq!(num(-0.001), "0");
+  }
+
+  #[test]
+  fn path_without_pressure() {
+    let ink = InkContent {
+      strokes: vec![stroke(
+        vec![InkPoint::new(0.0, 0.0), InkPoint::new(10.0, 5.0)],
+        InkTool::Pen,
+      )],
+    };
+    let svg = ink_svg(&ink);
+    assert!(
+      svg.contains(r##"<path d="M0 0 L10 5" stroke="#0000ff" stroke-width="2"/>"##),
+      "{svg}"
+    );
+    assert!(svg.contains(r#"viewBox="-1 -1 12 7""#), "{svg}");
+  }
+
+  #[test]
+  fn pressure_varies_width() {
+    let ink = InkContent {
+      strokes: vec![stroke(
+        vec![
+          InkPoint::with_pressure(0.0, 0.0, 0.2),
+          InkPoint::with_pressure(5.0, 0.0, 0.4),
+          InkPoint::with_pressure(10.0, 0.0, 1.0),
+        ],
+        InkTool::Pen,
+      )],
+    };
+    let svg = ink_svg(&ink);
+    assert!(svg.contains(r#"stroke-width="0.6""#), "{svg}");
+    assert!(svg.contains(r#"stroke-width="1.4""#), "{svg}");
+    assert_eq!(svg.matches("<line").count(), 2);
+  }
+
+  #[test]
+  fn highlighter_first_and_translucent() {
+    let mut hl = stroke(
+      vec![InkPoint::new(0.0, 0.0), InkPoint::new(1.0, 1.0)],
+      InkTool::Highlighter,
+    );
+    hl.color = Color::rgba(255, 255, 0, 128);
+    let pen = stroke(vec![InkPoint::new(0.0, 0.0)], InkTool::Pen);
+    let svg = ink_svg(&InkContent { strokes: vec![pen, hl] });
+    let hl_pos = svg.find("#ffff00").unwrap();
+    let pen_pos = svg.find("#0000ff").unwrap();
+    assert!(hl_pos < pen_pos);
+    assert!(svg.contains(r#"stroke-opacity="0.5""#));
+    assert!(svg.contains("l0 0"));
+  }
+}

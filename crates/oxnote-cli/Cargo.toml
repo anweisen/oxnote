@@ -1,0 +1,18 @@
+[package]
+name = "oxnote-cli"
+description = "Command-line tool for oxnote: inspect and convert OneNote notebooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "oxnote"
+path = "src/main.rs"
+
+[dependencies]
+oxnote-core.workspace = true
+oxnote-import-one.workspace = true
+oxnote-export.workspace = true
+clap.workspace = true
+anyhow.workspace = true

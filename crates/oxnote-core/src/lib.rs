@@ -1,0 +1,27 @@
+//! The oxnote data model, independent of any import format or renderer.
+//!
+//! A [`Notebook`] holds sections (optionally nested in section groups), sections hold [`Page`]s, and a page is an
+//! unbounded canvas of positioned [`Block`]s. Everything that a user can create or edit carries a stable uuid so
+//! that an operation-based sync can address it. Lengths are points (1/72 inch), see [`geom`].
+
+pub mod asset;
+pub mod block;
+pub mod geom;
+pub mod hash;
+pub mod id;
+pub mod ink;
+pub mod notebook;
+pub mod pdf;
+pub mod text;
+
+pub use asset::{Asset, AssetStore, ContentHash, MemoryAssetStore};
+pub use block::{Anchor, Block, BlockContent, FileContent, ImageContent, PdfPageContent};
+pub use geom::{Color, Point, Rect, Size};
+pub use id::*;
+pub use ink::{InkContent, InkPoint, InkTool, Stroke};
+pub use notebook::{BlockCounts, FORMAT_VERSION, Notebook, Page, Section, SectionEntry, SectionGroup};
+pub use pdf::{PdfDocument, PdfPage, PdfPageRef};
+pub use text::{
+  Alignment, ListKind, ListMarker, Paragraph, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun,
+  TextStyle,
+};

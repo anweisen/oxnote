@@ -1,0 +1,328 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::asset::{Asset, ContentHash};
+use crate::block::{Block, BlockContent};
+use crate::geom::Color;
+use crate::id::{AssetId, DocumentId, NotebookId, PageId, SectionGroupId, SectionId};
+use crate::pdf::{PdfDocument, PdfPageRef};
+use crate::text::TextItem;
+
+/// Version of the serialized model; bump on incompatible changes.
+pub const FORMAT_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notebook {
+  pub format: u32,
+  pub id: NotebookId,
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub color: Option<Color>,
+  pub entries: Vec<SectionEntry>,
+  #[serde(default)]
+  pub assets: BTreeMap<AssetId, Asset>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub documents: Vec<PdfDocument>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SectionEntry {
+  Section(Section),
+  Group(SectionGroup),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SectionGroup {
+  pub id: SectionGroupId,
+  pub name: String,
+  pub entries: Vec<SectionEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+  pub id: SectionId,
+  pub name: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub color: Option<Color>,
+  pub pages: Vec<Page>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Page {
+  pub id: PageId,
+  pub title: String,
+  /// Sub-page depth: 0 for a top-level page, 1 for its sub-pages, and so on.
+  #[serde(default)]
+  pub level: u8,
+  /// Unix time in milliseconds.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub created_ms: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub modified_ms: Option<i64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub author: Option<String>,
+  pub blocks: Vec<Block>,
+}
+
+impl Notebook {
+  pub fn new(name: impl Into<String>) -> Self {
+    Self {
+      format: FORMAT_VERSION,
+      id: NotebookId::new(),
+      name: name.into(),
+      color: None,
+      entries: Vec::new(),
+      assets: BTreeMap::new(),
+      documents: Vec::new(),
+    }
+  }
+
+  /// Register asset metadata for content with `hash`; returns the existing id if the content is already known.
+  pub fn add_asset(&mut self, hash: ContentHash, size: u64, media_type: String, file_name: Option<String>) -> AssetId {
+    let id = AssetId::for_hash(&hash);
+    self.assets.entry(id).or_insert(Asset {
+      id,
+      hash,
+      size,
+      media_type,
+      file_name,
+    });
+    id
+  }
+
+  pub fn asset(&self, id: AssetId) -> Option<&Asset> {
+    self.assets.get(&id)
+  }
+
+  pub fn document(&self, id: DocumentId) -> Option<&PdfDocument> {
+    self.documents.iter().find(|d| d.id == id)
+  }
+
+  /// Resolve a page reference to its document and current source index.
+  pub fn resolve_pdf_page(&self, r: PdfPageRef) -> Option<(&PdfDocument, u32)> {
+    let doc = self.document(r.document)?;
+    Some((doc, doc.page(r.page)?.source_index))
+  }
+
+  /// All sections depth-first, each with the names of the groups containing it.
+  pub fn sections(&self) -> Vec<(Vec<&str>, &Section)> {
+    let mut out = Vec::new();
+    collect_sections(&self.entries, &mut Vec::new(), &mut out);
+    out
+  }
+
+  pub fn pages(&self) -> impl Iterator<Item = &Page> {
+    self.sections().into_iter().flat_map(|(_, s)| s.pages.iter())
+  }
+}
+
+fn collect_sections<'a>(
+  entries: &'a [SectionEntry],
+  path: &mut Vec<&'a str>,
+  out: &mut Vec<(Vec<&'a str>, &'a Section)>,
+) {
+  for entry in entries {
+    match entry {
+      SectionEntry::Section(s) => out.push((path.clone(), s)),
+      SectionEntry::Group(g) => {
+        path.push(&g.name);
+        collect_sections(&g.entries, path, out);
+        path.pop();
+      }
+    }
+  }
+}
+
+/// Number of blocks per kind on a page; nested items inside text blocks are counted separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BlockCounts {
+  pub text: usize,
+  pub image: usize,
+  pub ink: usize,
+  pub file: usize,
+  pub pdf_page: usize,
+  pub paragraphs: usize,
+  pub tables: usize,
+  pub strokes: usize,
+}
+
+impl std::ops::AddAssign for BlockCounts {
+  fn add_assign(&mut self, o: Self) {
+    self.text += o.text;
+    self.image += o.image;
+    self.ink += o.ink;
+    self.file += o.file;
+    self.pdf_page += o.pdf_page;
+    self.paragraphs += o.paragraphs;
+    self.tables += o.tables;
+    self.strokes += o.strokes;
+  }
+}
+
+impl Page {
+  pub fn new(title: impl Into<String>) -> Self {
+    Self {
+      id: PageId::new(),
+      title: title.into(),
+      level: 0,
+      created_ms: None,
+      modified_ms: None,
+      author: None,
+      blocks: Vec::new(),
+    }
+  }
+
+  pub fn block_counts(&self) -> BlockCounts {
+    let mut c = BlockCounts::default();
+    for block in &self.blocks {
+      match &block.content {
+        BlockContent::Text(t) => {
+          c.text += 1;
+          t.walk(&mut |item| match item {
+            TextItem::Paragraph(_) => c.paragraphs += 1,
+            TextItem::Table(_) => c.tables += 1,
+            TextItem::Image(_) => c.image += 1,
+            TextItem::Ink(i) => {
+              c.ink += 1;
+              c.strokes += i.strokes.len();
+            }
+            TextItem::File(_) => c.file += 1,
+          });
+        }
+        BlockContent::Image(_) => c.image += 1,
+        BlockContent::Ink(i) => {
+          c.ink += 1;
+          c.strokes += i.strokes.len();
+        }
+        BlockContent::File(_) => c.file += 1,
+        BlockContent::PdfPage(_) => c.pdf_page += 1,
+      }
+    }
+    c
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::StrokeId;
+  use crate::block::{Anchor, ImageContent, PdfPageContent};
+  use crate::geom::Point;
+  use crate::ink::{InkContent, InkPoint, InkTool, Stroke};
+  use crate::text::{Paragraph, TextContent, TextRun};
+
+  fn sample() -> Notebook {
+    let mut nb = Notebook::new("Uni");
+    let pdf = nb.add_asset(
+      ContentHash::of(b"%PDF-1.7"),
+      8,
+      "application/pdf".into(),
+      Some("lecture.pdf".into()),
+    );
+    let doc = PdfDocument::new(pdf, 3);
+    let page_ref = doc.page_ref(1).unwrap();
+    nb.documents.push(doc);
+
+    let mut page = Page::new("Week 1");
+    page.blocks.push(Block::new(
+      Point::new(36.0, 72.0),
+      BlockContent::Text(TextContent {
+        items: vec![TextItem::Paragraph(Paragraph {
+          runs: vec![TextRun::plain("Hi")],
+          ..Default::default()
+        })],
+      }),
+    ));
+    page.blocks.push(Block::new(
+      Point::ZERO,
+      BlockContent::PdfPage(PdfPageContent {
+        page: page_ref,
+        size: None,
+        preview: None,
+        text: None,
+      }),
+    ));
+    let mut ink = Block::new(
+      Point::new(10.0, 10.0),
+      BlockContent::Ink(InkContent {
+        strokes: vec![Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Highlighter,
+          color: Color::rgba(255, 255, 0, 128),
+          width: 8.0,
+          points: vec![
+            InkPoint::with_pressure(0.0, 0.0, 0.3),
+            InkPoint::with_pressure(5.0, 1.0, 0.9),
+          ],
+        }],
+      }),
+    );
+    ink.anchor = Some(Anchor::PdfPage { page: page_ref });
+    page.blocks.push(ink);
+    page.blocks.push(Block::new(
+      Point::ZERO,
+      BlockContent::Image(ImageContent {
+        asset: Some(pdf),
+        ..Default::default()
+      }),
+    ));
+
+    nb.entries.push(SectionEntry::Group(SectionGroup {
+      id: SectionGroupId::new(),
+      name: "Semester 1".into(),
+      entries: vec![SectionEntry::Section(Section {
+        id: SectionId::new(),
+        name: "Analysis".into(),
+        color: None,
+        pages: vec![page],
+      })],
+    }));
+    nb
+  }
+
+  #[test]
+  fn json_roundtrip() {
+    let nb = sample();
+    let json = serde_json::to_string_pretty(&nb).unwrap();
+    let back: Notebook = serde_json::from_str(&json).unwrap();
+    assert_eq!(nb, back);
+    assert!(json.contains(r#""kind": "pdf_page""#));
+    assert!(json.contains(r#""type": "pdf_page""#));
+  }
+
+  #[test]
+  fn traversal_and_counts() {
+    let nb = sample();
+    let sections = nb.sections();
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].0, vec!["Semester 1"]);
+    let counts = nb.pages().next().unwrap().block_counts();
+    assert_eq!(
+      (
+        counts.text,
+        counts.paragraphs,
+        counts.ink,
+        counts.strokes,
+        counts.pdf_page
+      ),
+      (1, 1, 1, 1, 1)
+    );
+  }
+
+  #[test]
+  fn assets_dedupe_and_resolve() {
+    let mut nb = sample();
+    let before = nb.assets.len();
+    nb.add_asset(ContentHash::of(b"%PDF-1.7"), 8, "application/pdf".into(), None);
+    assert_eq!(nb.assets.len(), before);
+    let page = nb.pages().next().unwrap();
+    let BlockContent::PdfPage(p) = &page.blocks[1].content else {
+      panic!()
+    };
+    let (doc, index) = nb.resolve_pdf_page(p.page).unwrap();
+    assert_eq!(index, 1);
+    assert_eq!(nb.asset(doc.asset).unwrap().file_name.as_deref(), Some("lecture.pdf"));
+  }
+}

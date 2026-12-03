@@ -1,0 +1,412 @@
+use std::io::Read;
+
+use onenote_parser::contents::{
+  Content, EmbeddedFile, EmbeddedObject, FileDataStatus, Image, OutlineElement, OutlineItem, ParagraphStyling,
+  RichText, Table as OneTable,
+};
+use onenote_parser::page::{Page as OnePage, PageContent};
+use onenote_parser::property::common::ColorRef;
+use onenote_parser::property::rich_text::ParagraphAlignment;
+use oxnote_core::{
+  Alignment, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, ListKind, ListMarker, NodeId,
+  Page, Paragraph, Point, Size, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
+};
+use uuid::Uuid;
+
+use crate::printout::PrintoutCandidate;
+use crate::{Importer, PT_PER_HALF_INCH};
+
+/// Per-page conversion state: deterministic id generation and the page's warning location.
+pub(crate) struct PageCtx<'a> {
+  pub imp: &'a mut Importer,
+  ns: Uuid,
+  counter: u64,
+  pub location: String,
+  pub printouts: Vec<PrintoutCandidate>,
+  pub pdf_files: Vec<(String, AssetId)>,
+}
+
+fn half_inch(v: f32) -> f32 {
+  v * PT_PER_HALF_INCH
+}
+
+impl<'a> PageCtx<'a> {
+  pub fn new(imp: &'a mut Importer, ns: Uuid, location: String) -> Self {
+    Self {
+      imp,
+      ns,
+      counter: 0,
+      location,
+      printouts: Vec::new(),
+      pdf_files: Vec::new(),
+    }
+  }
+
+  pub fn next_id(&mut self) -> Uuid {
+    self.counter += 1;
+    Uuid::new_v5(&self.ns, &self.counter.to_le_bytes())
+  }
+
+  pub fn warn(&mut self, message: impl Into<String>) {
+    let location = self.location.clone();
+    self.imp.warn(&location, message);
+  }
+
+  pub fn page(&mut self, page: &OnePage, out: &mut Page) {
+    for content in page.contents() {
+      let block = match content {
+        PageContent::Outline(outline) => {
+          let mut items = Vec::new();
+          self.outline_items(outline.items(), 0, &mut items);
+          let position = Point::new(
+            half_inch(outline.offset_horizontal().unwrap_or(0.0)),
+            half_inch(outline.offset_vertical().unwrap_or(0.0)),
+          );
+          let mut block = self.block(position, BlockContent::Text(TextContent { items }));
+          block.size = outline.layout_max_width().map(|w| Size::new(half_inch(w), 0.0));
+          block
+        }
+        PageContent::Image(image) => {
+          let position = Point::new(
+            half_inch(image.offset_horizontal().unwrap_or(0.0)),
+            half_inch(image.offset_vertical().unwrap_or(0.0)),
+          );
+          let content = self.image(image);
+          let block = self.block(position, BlockContent::Image(content));
+          self.note_printout(block.id, image);
+          block
+        }
+        PageContent::EmbeddedFile(file) => {
+          let position = Point::new(
+            half_inch(file.offset_horizontal().unwrap_or(0.0)),
+            half_inch(file.offset_vertical().unwrap_or(0.0)),
+          );
+          let content = self.file(file);
+          self.block(position, BlockContent::File(content))
+        }
+        PageContent::Ink(ink) => {
+          let (content, bounds) = self.ink(ink);
+          if content.strokes.is_empty() {
+            continue;
+          }
+          // Stroke coordinates are already page-relative (observed: container offsets are 0 on every fixture), so
+          // the block sits at offset + stroke bounds.
+          let origin = bounds.map(|b| b.origin).unwrap_or(Point::ZERO);
+          let position = Point::new(
+            half_inch(ink.offset_horizontal().unwrap_or(0.0)) + origin.x,
+            half_inch(ink.offset_vertical().unwrap_or(0.0)) + origin.y,
+          );
+          self.block(position, BlockContent::Ink(content))
+        }
+        PageContent::Unknown => {
+          self.warn("skipped page element of unknown type");
+          continue;
+        }
+      };
+      out.blocks.push(block);
+    }
+    self.resolve_printouts(out);
+  }
+
+  fn block(&mut self, position: Point, content: BlockContent) -> Block {
+    let mut block = Block::new(position, content);
+    block.id = BlockId(self.next_id());
+    block
+  }
+
+  fn outline_items(&mut self, items: &[OutlineItem], level: u8, out: &mut Vec<TextItem>) {
+    for item in items {
+      match item {
+        OutlineItem::Element(e) => self.element(e, level, out),
+        OutlineItem::Group(g) => self.outline_items(g.outlines(), level, out),
+      }
+    }
+  }
+
+  fn element(&mut self, element: &OutlineElement, level: u8, out: &mut Vec<TextItem>) {
+    let list = element
+      .list_contents()
+      .first()
+      .map(|l| list_marker(l.list_format(), l.list_restart()));
+    for content in element.contents() {
+      match content {
+        Content::RichText(text) => {
+          let paragraph = self.paragraph(text, level, list.clone());
+          out.push(TextItem::Paragraph(paragraph));
+          for object in text.embedded_objects() {
+            if let EmbeddedObject::Ink(container) = object {
+              let (ink, _) = self.ink(container.ink());
+              if !ink.strokes.is_empty() {
+                out.push(TextItem::Ink(ink));
+              }
+            }
+          }
+          if !text.math_inline_objects().is_empty() {
+            self.warn("inline math imported as plain text");
+          }
+        }
+        Content::Table(table) => {
+          let t = self.table(table);
+          out.push(TextItem::Table(t));
+        }
+        Content::Image(image) => {
+          let i = self.image(image);
+          out.push(TextItem::Image(i));
+        }
+        Content::EmbeddedFile(file) => {
+          let f = self.file(file);
+          out.push(TextItem::File(f));
+        }
+        Content::Ink(ink) => {
+          let (i, _) = self.ink(ink);
+          if !i.strokes.is_empty() {
+            out.push(TextItem::Ink(i));
+          }
+        }
+        Content::Unknown => self.warn("skipped outline content of unknown type"),
+      }
+    }
+    self.outline_items(element.children(), level.saturating_add(1), out);
+  }
+
+  fn paragraph(&mut self, text: &RichText, level: u8, list: Option<ListMarker>) -> Paragraph {
+    Paragraph {
+      id: NodeId(self.next_id()),
+      level,
+      list,
+      alignment: match text.paragraph_alignment() {
+        ParagraphAlignment::Center => Alignment::Center,
+        ParagraphAlignment::Right => Alignment::Right,
+        _ => Alignment::Left,
+      },
+      runs: runs(text),
+      tags: text
+        .note_tags()
+        .iter()
+        .filter_map(|tag| {
+          let def = tag.definition()?;
+          let checkbox = format!("{:?}", def.shape()).contains("CheckBox");
+          Some(Tag {
+            label: def.label().to_string(),
+            checked: checkbox.then(|| tag.item_status().completed()),
+          })
+        })
+        .collect(),
+    }
+  }
+
+  fn table(&mut self, table: &OneTable) -> Table {
+    let id = NodeId(self.next_id());
+    let rows = table
+      .contents()
+      .iter()
+      .map(|row| {
+        let id = NodeId(self.next_id());
+        let cells = row
+          .contents()
+          .iter()
+          .map(|cell| {
+            let id = NodeId(self.next_id());
+            let mut items = Vec::new();
+            for element in cell.contents() {
+              self.element(element, 0, &mut items);
+            }
+            TableCell {
+              id,
+              items,
+              background: cell.background_color().map(|c| Color::rgb(c.r(), c.g(), c.b())),
+            }
+          })
+          .collect();
+        TableRow { id, cells }
+      })
+      .collect();
+    Table {
+      id,
+      column_widths: table.col_widths().iter().map(|w| half_inch(*w)).collect(),
+      borders: table.borders_visible(),
+      rows,
+    }
+  }
+
+  fn image(&mut self, image: &Image) -> ImageContent {
+    let primary = match image.data_status() {
+      FileDataStatus::Available => image.read().and_then(|r| self.read_all(r, "image")),
+      status => {
+        self.warn(format!("image without data ({status:?})"));
+        None
+      }
+    };
+    let mut ext = image
+      .extension()
+      .map(|e| e.trim_start_matches('.').to_ascii_lowercase());
+    let mut data = primary;
+    // EMF/WMF/TIFF do not display in browsers; OneNote may store a PNG fallback next to them.
+    let needs_fallback = matches!(ext.as_deref(), Some("emf" | "wmf" | "tif" | "tiff")) || data.is_none();
+    if needs_fallback
+      && let Some(web) = image.web_picture()
+      && web.data_status() == FileDataStatus::Available
+      && let Some(bytes) = self.read_all(web.read(), "image fallback")
+    {
+      data = Some(bytes);
+      ext = web.extension().map(|e| e.trim_start_matches('.').to_ascii_lowercase());
+    }
+    if !image.embeds().is_empty() {
+      self.warn("embedded web content (iframe) on image not imported");
+    }
+    let file_name = image
+      .image_filename()
+      .map(str::to_string)
+      .or_else(|| ext.as_ref().map(|e| format!("image.{e}")));
+    let asset = data.map(|d| self.imp.store_asset(d, file_name));
+    let size = match (image.picture_width(), image.picture_height()) {
+      (Some(w), Some(h)) => Some(Size::new(half_inch(w), half_inch(h))),
+      _ => match (image.layout_max_width(), image.layout_max_height()) {
+        (Some(w), Some(h)) => Some(Size::new(half_inch(w), half_inch(h))),
+        _ => None,
+      },
+    };
+    ImageContent {
+      asset,
+      size,
+      alt_text: image
+        .alt_text()
+        .or(image.text())
+        .map(str::to_string)
+        .filter(|s| !s.trim().is_empty()),
+      link: image.hyperlink_url().map(str::to_string),
+      background: image.is_background(),
+    }
+  }
+
+  fn file(&mut self, file: &EmbeddedFile) -> FileContent {
+    let name = file.filename().to_string();
+    let asset = match file.data_status() {
+      FileDataStatus::Available => self.read_all(file.read(), "attachment").map(|d| {
+        let is_pdf = d.starts_with(b"%PDF-");
+        let id = self.imp.store_asset(d, Some(name.clone()));
+        if is_pdf {
+          self.pdf_files.push((name.clone(), id));
+        }
+        id
+      }),
+      status => {
+        self.warn(format!(
+          "attachment {name:?} without data ({status:?}), possibly stored in a _onefiles folder"
+        ));
+        None
+      }
+    };
+    FileContent { asset, file_name: name }
+  }
+
+  fn read_all(&mut self, mut reader: Box<dyn Read>, what: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    match reader.read_to_end(&mut buf) {
+      Ok(_) => Some(buf),
+      Err(e) => {
+        self.warn(format!("failed to read {what}: {e}"));
+        None
+      }
+    }
+  }
+}
+
+fn list_marker(format: &[char], restart: Option<i32>) -> ListMarker {
+  // MS-ONE 2.3.20: U+FFFD marks where the item number is substituted, so its presence means an ordered list
+  let ordered = format.contains(&'\u{fffd}');
+  let text: String = format.iter().filter(|c| **c != '\u{fffd}' && !c.is_control()).collect();
+  ListMarker {
+    kind: if ordered { ListKind::Ordered } else { ListKind::Bullet },
+    format: (!text.is_empty()).then_some(text),
+    start: restart,
+  }
+}
+
+fn color(c: Option<ColorRef>) -> Option<Color> {
+  match c? {
+    ColorRef::Manual { r, g, b } => Some(Color::rgb(r, g, b)),
+    ColorRef::Auto => None,
+  }
+}
+
+fn style(s: &ParagraphStyling) -> TextStyle {
+  TextStyle {
+    bold: s.bold(),
+    italic: s.italic(),
+    underline: s.underline(),
+    strikethrough: s.strikethrough(),
+    superscript: s.superscript(),
+    subscript: s.subscript(),
+    font: s.font().map(str::to_string),
+    size: s.font_size().map(|half_points| half_points as f32 / 2.0),
+    color: color(s.font_color()),
+    highlight: color(s.highlight()),
+  }
+}
+
+/// Split the paragraph text at the UTF-16 run boundaries OneNote stores, drop hidden hyperlink markers and attach
+/// link targets to the visible runs.
+fn runs(text: &RichText) -> Vec<TextRun> {
+  let s = text.text();
+  // byte offset of every UTF-16 code unit, plus the end
+  let mut offsets = Vec::with_capacity(s.len() + 1);
+  for (byte, ch) in s.char_indices() {
+    for _ in 0..ch.len_utf16() {
+      offsets.push(byte);
+    }
+  }
+  offsets.push(s.len());
+  let total = (offsets.len() - 1) as u32;
+  let byte_at = |unit: u32| offsets[(unit.min(total)) as usize];
+
+  let formatting = text.text_run_formatting();
+  let indices = text.text_run_indices();
+  let links = text.hyperlinks();
+
+  let mut spans: Vec<(u32, u32, Option<&ParagraphStyling>)> = Vec::new();
+  if formatting.is_empty() {
+    spans.push((0, total, None));
+  } else {
+    let mut start = 0;
+    for (i, f) in formatting.iter().enumerate() {
+      let end = indices.get(i).copied().unwrap_or(total).clamp(start, total);
+      spans.push((start, end, Some(f)));
+      start = end;
+    }
+    if start < total {
+      spans.push((start, total, formatting.last()));
+    }
+  }
+
+  let base = style(text.paragraph_style());
+  let mut out: Vec<TextRun> = Vec::new();
+  for (start, end, f) in spans {
+    if start >= end || f.is_some_and(|f| f.hidden()) {
+      continue;
+    }
+    let raw = &s[byte_at(start)..byte_at(end)];
+    if raw.starts_with('\u{fddf}') {
+      // unmarked hyperlink field code; the visible text follows in its own run
+      continue;
+    }
+    let chunk = raw.replace('\u{fddf}', "").replace('\u{000b}', "\n");
+    if chunk.is_empty() {
+      continue;
+    }
+    let style = f.map(style).unwrap_or_else(|| base.clone());
+    let link = links
+      .iter()
+      .find(|l| l.start() <= start && start < l.end())
+      .map(|l| l.target().to_string());
+    match out.last_mut() {
+      Some(prev) if prev.style == style && prev.link == link => prev.text.push_str(&chunk),
+      _ => out.push(TextRun {
+        text: chunk,
+        style,
+        link,
+      }),
+    }
+  }
+  out
+}

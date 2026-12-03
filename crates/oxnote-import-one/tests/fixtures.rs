@@ -1,0 +1,339 @@
+//! Integration tests on real OneNote files from `testdata/` (see `testdata/README.md`).
+
+use std::path::{Path, PathBuf};
+
+use oxnote_core::{AssetStore, BlockContent, InkTool, Notebook, SectionEntry, TextItem};
+use oxnote_export::{Format, Selection};
+use oxnote_import_one::{Import, import_path};
+
+fn testdata(rel: &str) -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(rel)
+}
+
+fn import(rel: &str) -> Import {
+  let path = testdata(rel);
+  import_path(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn paragraphs(nb: &Notebook) -> Vec<&oxnote_core::Paragraph> {
+  let mut out = Vec::new();
+  for page in nb.pages() {
+    for block in &page.blocks {
+      if let BlockContent::Text(t) = &block.content {
+        t.walk(&mut |item| {
+          if let TextItem::Paragraph(p) = item {
+            out.push(p);
+          }
+        });
+      }
+    }
+  }
+  out
+}
+
+/// A fresh, empty directory under the system temp dir.
+fn temp_dir(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir().join(format!("oxnote-test-{}-{name}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  dir
+}
+
+#[test]
+fn rich_text_section() {
+  let imp = import("onenote-rs/New Section 1.one");
+  let page = imp.notebook.pages().next().unwrap();
+  assert_eq!(page.title, "Test Page");
+  let counts = page.block_counts();
+  assert_eq!((counts.text, counts.tables, counts.image, counts.ink), (2, 2, 1, 1));
+  assert!(counts.paragraphs >= 40);
+
+  let paras = paragraphs(&imp.notebook);
+  let runs: Vec<_> = paras.iter().flat_map(|p| &p.runs).collect();
+  assert!(runs.iter().any(|r| r.style.bold && r.text == "Lorem"));
+  assert!(runs.iter().any(|r| r.style.strikethrough));
+  assert!(runs.iter().any(|r| r.style.superscript) && runs.iter().any(|r| r.style.subscript));
+  assert!(
+    runs
+      .iter()
+      .any(|r| r.link.as_deref() == Some("https://example.com") && r.text == "magna")
+  );
+  // the hidden HYPERLINK field code must not leak into visible text
+  assert!(
+    runs
+      .iter()
+      .all(|r| !r.text.contains("HYPERLINK") && !r.text.contains('\u{fddf}'))
+  );
+  assert!(runs.iter().any(|r| r.style.highlight.is_some()));
+  let checks: Vec<_> = paras.iter().flat_map(|p| &p.tags).filter_map(|t| t.checked).collect();
+  assert_eq!(checks, vec![false, true]);
+  assert!(paras.iter().any(|p| {
+    p.list
+      .as_ref()
+      .is_some_and(|l| l.kind == oxnote_core::ListKind::Ordered)
+  }));
+  assert!(
+    paras
+      .iter()
+      .any(|p| p.list.as_ref().is_some_and(|l| l.kind == oxnote_core::ListKind::Bullet))
+  );
+
+  let (_, image) = imp.notebook.assets.iter().next().unwrap();
+  assert_eq!(image.media_type, "image/jpeg");
+  assert_eq!(imp.assets.get(&image.hash).unwrap().len() as u64, image.size);
+}
+
+#[test]
+fn ids_are_deterministic() {
+  let a = serde_json::to_string(&import("onenote-rs/New Section 1.one").notebook).unwrap();
+  let b = serde_json::to_string(&import("onenote-rs/New Section 1.one").notebook).unwrap();
+  assert_eq!(a, b);
+}
+
+#[test]
+fn handwriting_is_spread_over_the_page() {
+  let imp = import("onenote-rs/handwriting_recognition.one");
+  let page = imp.notebook.pages().next().unwrap();
+  assert_eq!(page.block_counts().strokes, 62);
+  let mut positions: Vec<(i32, i32)> = page
+    .blocks
+    .iter()
+    .filter(|b| matches!(b.content, BlockContent::Ink(_)))
+    .map(|b| (b.position.x as i32, b.position.y as i32))
+    .collect();
+  positions.sort();
+  positions.dedup();
+  assert!(
+    positions.len() > 50,
+    "ink blocks collapsed onto {} positions",
+    positions.len()
+  );
+  for block in &page.blocks {
+    if let BlockContent::Ink(ink) = &block.content {
+      let b = ink.bounds().unwrap();
+      assert!(
+        b.origin.x.abs() < 0.01 && b.origin.y.abs() < 0.01,
+        "strokes must be block-relative"
+      );
+      assert!(ink.strokes.iter().all(|s| s.width > 0.0 && s.tool == InkTool::Pen));
+    }
+  }
+}
+
+#[test]
+fn ink_colors() {
+  let imp = import("joplin-converter/ink.one");
+  let colors: std::collections::HashSet<_> = imp
+    .notebook
+    .pages()
+    .flat_map(|p| &p.blocks)
+    .filter_map(|b| match &b.content {
+      BlockContent::Ink(i) => Some(
+        i.strokes
+          .iter()
+          .map(|s| (s.color.r > 150, s.color.g > 100, s.color.b > 150)),
+      ),
+      _ => None,
+    })
+    .flatten()
+    .collect();
+  // black, red and green handwriting
+  assert!(colors.contains(&(false, false, false)));
+  assert!(colors.contains(&(true, false, false)));
+  assert!(colors.contains(&(false, true, false)));
+}
+
+#[test]
+fn notebook_with_section_group() {
+  let imp = import("onenote-rs/New Section Group/Open Notebook.onetoc2");
+  let nb = &imp.notebook;
+  assert_eq!(nb.name, "New Section Group");
+  let names: Vec<_> = nb.sections().iter().map(|(_, s)| s.name.clone()).collect();
+  assert_eq!(names, vec!["New Section 1", "New Section 2"]);
+  assert_eq!(nb.pages().count(), 3);
+  assert!(nb.entries.iter().all(|e| matches!(e, SectionEntry::Section(_))));
+  // the directory form resolves to the same notebook
+  let via_dir = import("onenote-rs/New Section Group");
+  assert_eq!(via_dir.notebook, imp.notebook);
+}
+
+#[test]
+fn embedded_file() {
+  let imp = import("interop/OneWithFileData.one");
+  let file = imp
+    .notebook
+    .pages()
+    .flat_map(|p| &p.blocks)
+    .find_map(|b| match &b.content {
+      BlockContent::Text(t) => t.items.iter().find_map(|i| match i {
+        TextItem::File(f) => Some(f.clone()),
+        _ => None,
+      }),
+      BlockContent::File(f) => Some(f.clone()),
+      _ => None,
+    })
+    .expect("attachment");
+  let asset = imp.notebook.asset(file.asset.unwrap()).unwrap();
+  assert!(asset.size > 0);
+  assert_eq!(imp.assets.get(&asset.hash).unwrap().len() as u64, asset.size);
+}
+
+#[test]
+fn printout_becomes_pdf_document() {
+  let imp = import("joplin-converter/Printout.one");
+  let nb = &imp.notebook;
+  assert_eq!(nb.documents.len(), 1);
+  let doc = &nb.documents[0];
+  assert_eq!(doc.title.as_deref(), Some("test4.pdf"));
+  let pdf = nb.asset(doc.asset).unwrap();
+  assert_eq!(pdf.media_type, "application/pdf");
+  assert!(imp.assets.get(&pdf.hash).unwrap().starts_with(b"%PDF-"));
+
+  let page = nb.pages().next().unwrap();
+  let pdf_page = page
+    .blocks
+    .iter()
+    .find_map(|b| match &b.content {
+      BlockContent::PdfPage(p) => Some(p),
+      _ => None,
+    })
+    .expect("printout page block");
+  let (resolved, index) = nb.resolve_pdf_page(pdf_page.page).unwrap();
+  assert_eq!((resolved.id, index), (doc.id, 0));
+  assert_eq!(nb.asset(pdf_page.preview.unwrap()).unwrap().media_type, "image/png");
+  assert!(pdf_page.text.as_deref().unwrap().contains("Test"));
+  assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
+}
+
+#[test]
+fn export_all_formats() {
+  for (rel, expect_svg) in [
+    ("onenote-rs/New Section 1.one", true),
+    ("onenote-rs/handwriting_recognition.one", true),
+    ("onenote-rs/New Section Group/Open Notebook.onetoc2", false),
+    ("interop/OneWithFileData.one", false),
+    ("joplin-converter/Printout.one", false),
+    ("joplin-converter/ink.one", true),
+  ] {
+    let imp = import(rel);
+    let name = rel.replace(['/', ' '], "_");
+
+    let dir = temp_dir(&format!("{name}-json"));
+    oxnote_export::export(&imp.notebook, &imp.assets, Selection::Notebook, Format::Json, &dir).unwrap();
+    let back: Notebook = serde_json::from_slice(&std::fs::read(dir.join("notebook.json")).unwrap()).unwrap();
+    assert_eq!(back, imp.notebook, "{rel}: JSON roundtrip");
+    for asset in imp.notebook.assets.values() {
+      assert!(
+        dir.join("assets").join(asset.stored_file_name()).is_file(),
+        "{rel}: asset file"
+      );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let dir = temp_dir(&format!("{name}-html"));
+    let summary = oxnote_export::export(&imp.notebook, &imp.assets, Selection::Notebook, Format::Html, &dir).unwrap();
+    assert!(summary.missing_assets.is_empty());
+    let pages: Vec<String> = summary
+      .files
+      .iter()
+      .filter(|f| f.extension().is_some_and(|e| e == "html") && !f.ends_with("index.html"))
+      .map(|f| std::fs::read_to_string(f).unwrap())
+      .collect();
+    assert_eq!(pages.len(), imp.notebook.pages().count(), "{rel}");
+    assert_eq!(
+      pages.iter().any(|p| p.contains("<svg")),
+      expect_svg,
+      "{rel}: inline ink"
+    );
+    assert!(
+      std::fs::read_to_string(dir.join("index.html"))
+        .unwrap()
+        .contains("<a href=")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let dir = temp_dir(&format!("{name}-md"));
+    oxnote_export::export(&imp.notebook, &imp.assets, Selection::Notebook, Format::Markdown, &dir).unwrap();
+    let svgs = std::fs::read_dir(dir.join("assets"))
+      .map(|d| {
+        d.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("ink-"))
+          .count()
+      })
+      .unwrap_or(0);
+    assert_eq!(svgs > 0, expect_svg, "{rel}: ink svg files");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+}
+
+#[test]
+fn export_single_page_and_section() {
+  let imp = import("onenote-rs/New Section Group/Open Notebook.onetoc2");
+  let section = imp.notebook.sections()[1].1.clone();
+  let page = &section.pages[1];
+  let selected = oxnote_export::select(&imp.notebook, Selection::Page(page.id)).unwrap();
+  assert_eq!(selected.pages().count(), 1);
+  // only the attachment on that page survives, not the image on its sibling page
+  assert_eq!(selected.assets.len(), 1);
+  let selected = oxnote_export::select(&imp.notebook, Selection::Section(section.id)).unwrap();
+  assert_eq!(selected.pages().count(), 2);
+  assert_eq!(selected.assets.len(), 2);
+  assert!(oxnote_export::select(&imp.notebook, Selection::Page(oxnote_core::PageId::new())).is_err());
+}
+
+/// Every fetched fixture (see `scripts/fetch-testdata.sh`) imports and exports without error.
+#[test]
+fn fetched_fixtures() {
+  let root = testdata("fetched");
+  if !root.is_dir() {
+    eprintln!("skipping: {} missing, run scripts/fetch-testdata.sh", root.display());
+    return;
+  }
+  let mut files = Vec::new();
+  collect(&root, &mut files);
+  assert!(!files.is_empty());
+  for path in files {
+    let imp = import_path(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let dir = temp_dir("fetched");
+    oxnote_export::export(&imp.notebook, &imp.assets, Selection::Notebook, Format::Html, &dir)
+      .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+  for entry in std::fs::read_dir(dir).unwrap() {
+    let path = entry.unwrap().path();
+    if path.is_dir() {
+      collect(&path, out);
+    } else if path.file_name().is_some_and(|n| {
+      let n = n.to_string_lossy();
+      n.ends_with(".one") || n.ends_with(".onetoc2")
+    }) {
+      out.push(path);
+    }
+  }
+}
+
+/// An 8-page PDF printout (needs `scripts/fetch-testdata.sh --large`).
+#[test]
+fn multi_page_printout() {
+  let path = testdata("fetched/large/Large Desktop.one");
+  if !path.is_file() {
+    eprintln!(
+      "skipping: {} missing, run scripts/fetch-testdata.sh --large",
+      path.display()
+    );
+    return;
+  }
+  let imp = import_path(&path).unwrap();
+  let doc = imp
+    .notebook
+    .documents
+    .iter()
+    .find(|d| d.title.as_deref() == Some("image_heavy.pdf"))
+    .unwrap();
+  let indices: Vec<u32> = doc.pages.iter().map(|p| p.source_index).collect();
+  assert_eq!(indices, (0..8).collect::<Vec<_>>());
+  let page = imp.notebook.pages().next().unwrap();
+  assert_eq!(page.block_counts().pdf_page, 8);
+}

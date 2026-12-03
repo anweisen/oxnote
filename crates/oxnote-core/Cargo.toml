@@ -1,0 +1,15 @@
+[package]
+name = "oxnote-core"
+description = "oxnote data model: notebooks, sections, pages, positioned blocks, ink, assets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+uuid.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

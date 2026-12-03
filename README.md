@@ -1,0 +1,76 @@
+# oxnote
+
+A handwriting-first note app in Rust, meant to replace OneNote: notebooks with sections and pages, where every page
+is an unbounded canvas of positioned text, images, ink, attachments and PDF pages. It reads existing OneNote
+notebooks. The GPU canvas and the app shells come later; this repository currently holds the data model, the OneNote
+importer, exporters and a command-line tool.
+
+## Crates
+
+| Crate | What it does |
+|---|---|
+| `crates/oxnote-core` | The data model, independent of OneNote. Notebook, section groups, sections, pages, positioned blocks (rich text with lists and tables, images, ink, attachments, PDF pages), content-addressed assets, PDF documents. Every notebook, section, page, block, text node and stroke has a uuid for a later operation-based sync. Everything is serde-serializable. |
+| `crates/oxnote-import-one` | Converts [`onenote_parser`](https://crates.io/crates/onenote_parser) output into the core model. All OneNote-specific code lives here. |
+| `crates/oxnote-export` | Writes a notebook, section or page as JSON (the core model), Markdown, or HTML. |
+| `crates/oxnote-cli` | The `oxnote` binary: `info` and `convert`. |
+
+Planned: `store` (persistence and sync), `ink` (stroke smoothing, hit testing, eraser), `canvas` (wgpu renderer), and
+shells: GPUI on desktop, SwiftUI on iPad, WASM on the web.
+
+## Model notes
+
+- **Units:** points (1/72 inch) as `f32`, origin at the page's top left, y grows downwards. OneNote's half-inch layout
+  values are multiplied by 36, its ink units (0.01 mm) by 72/2540.
+- **Assets** (images, attachments, PDFs) are stored once per content hash (SHA-256). Blocks refer to an `AssetId`,
+  which is derived from the hash, so equal bytes get the same id everywhere. Bytes live in an `AssetStore`.
+- **PDFs** are one `PdfDocument` (one asset) with a list of logical pages. A `PdfPage` block places one page by
+  `PdfPageRef { document, page }`, where `page` is a stable page id and not an index. Replacing the PDF with a new
+  version (`replace_asset`) or deleting page ranges (`retain_pages`) only changes the id-to-index mapping, so blocks
+  and annotations keep pointing at the same page. Ink and other blocks can be anchored to a PDF page
+  (`Anchor::PdfPage`), which makes their position relative to that page.
+- **Ink points** carry x, y and optional pressure, tilt, azimuth and timestamp. Strokes have a tool (pen, pencil,
+  highlighter), colour and nominal width.
+
+## OneNote import
+
+Input: a `.onetoc2` notebook, a single `.one` section, or a directory (its `.onetoc2`, otherwise all `.one` files and
+subdirectories). Ids are derived from OneNote's own GUIDs, so importing the same file twice gives the same ids.
+Anything that cannot be mapped becomes a warning (`oxnote info --warnings`), never a panic.
+
+Known gaps:
+- No ink pressure, tilt or timing: `onenote_parser` exposes only x and y per point.
+- Highlighter detection relies on OneNote's rectangular pen tip; it matches the yellow marker strokes in onenote.rs's
+  `Schnelle Notizen.one` and Joplin's `aaa` fixture, no other highlighter colours were seen.
+- Z-order is OneNote's page content order; ink drawn next to an image can end up below it.
+- Attachments stored outside the section (`<section>_onefiles/*.onebin`) are not loaded; they show up as missing.
+- Inline math is imported as plain text; handwriting recognition text, page title layout, iframes and `.onepkg`
+  archives are not imported.
+- PDF printouts are recognised by file name only (`doc_1.pdf` image next to an attached `doc.pdf`); a printout without
+  the attached PDF stays a plain image.
+- Some OneDrive `.onetoc2` files list no readable sections; the importer then falls back to the `.one` files next to
+  them and warns.
+
+## Commands
+
+Rust 1.85 or newer (edition 2024). On rdev: `export PATH=$HOME/.cargo/bin:$PATH`.
+
+```sh
+cargo build
+cargo test                                   # unit tests plus integration tests on testdata/
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+
+sh scripts/fetch-testdata.sh                 # optional: more samples into testdata/fetched/ (add --large for 270 MB)
+
+cargo run -p oxnote-cli -- info "testdata/onenote-rs/New Section Group/Open Notebook.onetoc2"
+cargo run -p oxnote-cli -- convert testdata/onenote-rs/handwriting_recognition.one --to html --out /tmp/oxnote-html
+```
+
+`convert --to` takes `json`, `md` or `html`. The output directory gets `index.<ext>`, one file per page under
+`<group>/<section>/`, and `assets/` with the referenced files named `<sha256>.<ext>`. HTML pages position blocks
+absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
+
+## Test data
+
+`testdata/` holds a few vendored OneNote files from onenote.rs, Microsoft's Interop-TestSuites and Joplin, each under
+its own license; see [testdata/README.md](testdata/README.md).
