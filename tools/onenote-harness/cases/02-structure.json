@@ -1,0 +1,16 @@
+{
+  "name": "02-structure",
+  "description": "Several sections, a section group, sub-pages, empty page",
+  "notebook": "Harness Structure",
+  "sections": [
+    { "name": "First", "pages": [
+      { "title": "Parent", "content": [ { "type": "outline", "paragraphs": ["parent body"] } ] },
+      { "title": "Child", "level": 1, "content": [ { "type": "outline", "paragraphs": ["child body"] } ] },
+      { "title": "Empty page", "content": [] }
+    ] },
+    { "name": "Second", "pages": [ { "title": "Only page", "content": [ { "type": "outline", "paragraphs": ["second"] } ] } ] },
+    { "name": "Inside group", "groups": ["Group A"], "pages": [
+      { "title": "Grouped", "content": [ { "type": "outline", "paragraphs": ["in a group"] } ] }
+    ] }
+  ]
+}

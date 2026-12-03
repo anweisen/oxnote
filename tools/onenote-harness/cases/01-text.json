@@ -1,0 +1,12 @@
+{
+  "name": "01-text",
+  "description": "One section, one page, plain paragraphs incl. umlauts",
+  "notebook": "Harness Text",
+  "sections": [
+    { "name": "Alpha", "pages": [
+      { "title": "Hello", "content": [
+        { "type": "outline", "x": 1, "y": 2, "paragraphs": ["Hello world", "Zweite Zeile mit Umlauten: äöü ß", "Third line"] }
+      ] }
+    ] }
+  ]
+}

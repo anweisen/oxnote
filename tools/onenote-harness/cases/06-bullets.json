@@ -1,0 +1,3 @@
+{ "name": "06-bullets", "description": "Bullet list only", "notebook": "Harness Bullets",
+  "sections": [ { "name": "S", "pages": [ { "title": "Bullets", "content": [
+    { "type": "list", "paragraphs": ["bullet one", "bullet two"] } ] } ] } ] }

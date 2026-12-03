@@ -1,0 +1,4 @@
+{ "name": "10-text-ink", "description": "Outline plus ink (no image)", "notebook": "Harness Text Ink",
+  "sections": [ { "name": "S", "pages": [ { "title": "Text and ink", "content": [
+    { "type": "outline", "paragraphs": ["text"] },
+    { "type": "ink", "x": 6, "y": 4, "strokes": [ { "color": "#000000", "points": [[0, 0, 0.5], [1, 1, 0.5]] } ] } ] } ] } ] }

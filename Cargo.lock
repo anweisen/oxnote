@@ -350,6 +350,8 @@ dependencies = [
  "oxnote-core",
  "oxnote-export",
  "oxnote-import-one",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

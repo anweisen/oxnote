@@ -1,0 +1,38 @@
+namespace OneNoteHarness;
+
+public static class Compare {
+  // Differences between a reader's probe and the reference. Empty means equal.
+  public static List<string> Diff(Probe reference, Probe actual) {
+    var d = new List<string>();
+    foreach (var e in actual.Errors) d.Add($"error: {e}");
+    var refPaths = reference.Sections.Select(s => string.Join("/", s.Path)).ToList();
+    var actPaths = actual.Sections.Select(s => string.Join("/", s.Path)).ToList();
+    if (!refPaths.SequenceEqual(actPaths)) d.Add($"sections: expected [{string.Join(", ", refPaths)}], got [{string.Join(", ", actPaths)}]");
+
+    foreach (var rs in reference.Sections) {
+      var key = string.Join("/", rs.Path);
+      var s = actual.Sections.FirstOrDefault(x => string.Join("/", x.Path) == key);
+      if (s is null) continue;
+      if (rs.Pages.Count != s.Pages.Count) d.Add($"{key}: {rs.Pages.Count} pages expected, got {s.Pages.Count}");
+      for (int i = 0; i < Math.Min(rs.Pages.Count, s.Pages.Count); i++) Page(d, $"{key}#{i}", rs.Pages[i], s.Pages[i]);
+    }
+    return d;
+  }
+
+  static void Page(List<string> d, string at, ProbePage r, ProbePage a) {
+    if (r.Title != a.Title) d.Add($"{at} title: expected '{r.Title}', got '{a.Title}'");
+    if (r.Level != a.Level) d.Add($"{at} level: expected {r.Level}, got {a.Level}");
+    if (!r.Texts.SequenceEqual(a.Texts)) d.Add($"{at} texts: expected {Show(r.Texts)}, got {Show(a.Texts)}");
+    var rt = r.Tables.Select(TableKey).ToList();
+    var atb = a.Tables.Select(TableKey).ToList();
+    if (!rt.SequenceEqual(atb)) d.Add($"{at} tables: expected {Show(rt)}, got {Show(atb)}");
+    if (r.Images != a.Images) d.Add($"{at} images: expected {r.Images}, got {a.Images}");
+    if (r.Files != a.Files) d.Add($"{at} files: expected {r.Files}, got {a.Files}");
+    if ((r.InkObjects > 0) != (a.InkObjects > 0)) d.Add($"{at} ink: expected {r.InkObjects} objects, got {a.InkObjects}");
+    if (r.InkStrokes is { } rs && a.InkStrokes is { } st && rs != st) d.Add($"{at} ink strokes: expected {rs}, got {st}");
+  }
+
+  static string TableKey(List<List<string>> t) => string.Join(" / ", t.Select(r => string.Join(" | ", r)));
+
+  static string Show(IEnumerable<string> xs) => "[" + string.Join(", ", xs.Select(x => $"'{x}'")) + "]";
+}

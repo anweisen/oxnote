@@ -1,0 +1,4 @@
+{ "name": "12-text-image", "description": "Outline plus image", "notebook": "Harness Text Image",
+  "sections": [ { "name": "S", "pages": [ { "title": "Text and image", "content": [
+    { "type": "outline", "paragraphs": ["caption"] },
+    { "type": "image", "x": 1, "y": 4, "file": "assets/red-96x48.png" } ] } ] } ] }

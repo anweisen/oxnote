@@ -1,0 +1,81 @@
+# OneNote test harness
+
+Automatic tests for every `.one` interface: oxnote's importer today, any `.one` writer (OfficeIMO now, oxnote's own
+export later), and round trips through real OneNote. Results of the first runs:
+[docs/research/onenote-write-experiments.md](../../docs/research/onenote-write-experiments.md).
+
+## How it works
+
+- **Cases** (`cases/*.json`) describe a notebook writer-neutrally: sections, groups, pages, outlines, lists, tables,
+  ink, images. From a case the harness derives the **expected probe**.
+- **Writers** turn a case into a notebook folder (`.onetoc2` + `.one`). Today: OfficeIMO.OneNote (NuGet, MIT).
+- **Readers** each produce a **probe**, a reader-neutral JSON summary (below):
+  - `oxnote`: `target/debug/oxnote probe <path>` (the Rust importer, `crates/oxnote-cli/src/probe.rs`);
+  - `officeimo`: OfficeIMO's reader, in process;
+  - `onenote`: desktop OneNote through its COM API, the reference. Opens a copy, exports hierarchy and page XML,
+    closes it again, and reports files OneNote rewrote, created or removed.
+- The harness diffs each probe against the expected one (cases) or against OneNote's probe (real notebooks).
+
+Two tiers:
+
+| Tier | Needs | Use |
+|---|---|---|
+| fast: `run` without `--onenote` | .NET 10 SDK, a built `oxnote` | every change (change correctness); runs on any OS |
+| full: `run --onenote`, `real --onenote` | Windows, desktop OneNote | developing importer/writer features (development correctness), format decisions |
+
+## Commands
+
+```sh
+cargo build -p oxnote-cli                                    # the oxnote reader
+cd tools/onenote-harness
+dotnet run -- run                                            # cases, without OneNote
+dotnet run -- run --onenote                                  # cases, with OneNote as oracle
+dotnet run -- run --onenote --only 08-table                  # one case
+dotnet run -- real <notebook dir>... --onenote               # real notebooks: read, re-save, edit
+dotnet run -- probe <oxnote|officeimo|onenote> <path>        # one reader's probe
+```
+
+Output goes to `%TEMP%/oxnote-harness` (`--work DIR`): per case `expected.json`, `<reader>.json`,
+`<reader>.diff.txt`, OneNote's raw XML in `onenote-xml/`. Exit code 1 if any comparison fails.
+
+`real` copies each notebook into the work dir, takes OneNote's view of a pristine copy as the reference, compares
+oxnote and OfficeIMO with it, then lets OfficeIMO re-save the notebook unchanged (`resave`) and with one added
+paragraph (`edit`) and checks that OneNote still shows the same content.
+
+## Probe schema
+
+```json
+{
+  "reader": "oxnote", "source": "<path>",
+  "sections": [ { "path": ["Group", "Section"], "pages": [ {
+    "title": "...", "level": 0,
+    "texts": ["paragraph text, normalized", "..."],
+    "tables": [ [ ["cell", "cell"], ["cell", "cell"] ] ],
+    "images": 1, "files": 0, "ink_objects": 1, "ink_strokes": 3
+  } ] } ],
+  "errors": [], "notes": []
+}
+```
+
+- Sections in hierarchy order, sections of a level before its groups; recycle bin excluded.
+- `texts`: non-empty paragraphs outside tables, in document order, whitespace collapsed, NBSP to space, NFC.
+  Table cells join their paragraphs with a space.
+- `files` counts attachments and audio/video recordings. PDF printout pages count as images.
+- `ink_strokes` is null when the reader cannot count strokes (OneNote's page XML has one `InkDrawing` per ink object),
+  so ink is compared by presence plus stroke count where both sides know it.
+
+## Safety
+
+The OneNote oracle opens notebooks in the user's running OneNote, next to their real (OneDrive) notebooks. It refuses
+any folder outside the work dir and always works on copies; each opened notebook is closed again.
+
+## Gotchas
+
+- OneNote's COM type library is registered for Win32 only, so 64-bit .NET cannot late-bind its out parameters
+  (`TYPE_E_LIBNOTREGISTERED`; `dynamic` gives `E_FAIL`). The COM calls therefore live in `oracle.ps1` (Windows
+  PowerShell), which dumps XML that `OneNoteOracle.cs` parses.
+- OneNote loads sections a few seconds after `OpenHierarchy`; the oracle polls the hierarchy until every `.one` file
+  shows up (30 s limit). In PowerShell, `-Filter *.one` also matches `.onetoc2`.
+- OneNote names the TOC it creates in the UI language (`Notizbuch öffnen.onetoc2` on German Windows).
+- OneNote crashing (RPC errors `0x800706BE` / `0x800706BA`) shows up as an oracle error for that case; the next case
+  starts a fresh OneNote.

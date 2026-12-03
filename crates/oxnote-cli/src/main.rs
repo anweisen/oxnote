@@ -1,3 +1,5 @@
+mod probe;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -37,6 +39,8 @@ enum Command {
     #[arg(long)]
     out: PathBuf,
   },
+  /// Print a reader-neutral JSON summary for the OneNote test harness (tools/onenote-harness).
+  Probe { path: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -95,6 +99,9 @@ fn run(cli: Cli) -> Result<()> {
         eprintln!("warning: asset {id} missing from store");
       }
       println!("wrote {} files to {}", summary.files.len(), out.display());
+    }
+    Command::Probe { path } => {
+      println!("{}", serde_json::to_string_pretty(&probe::probe(&path))?);
     }
   }
   Ok(())

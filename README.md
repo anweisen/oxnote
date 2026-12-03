@@ -66,6 +66,10 @@ cargo run -p oxnote-cli -- info "testdata/onenote-rs/New Section Group/Open Note
 cargo run -p oxnote-cli -- convert testdata/onenote-rs/handwriting_recognition.one --to html --out /tmp/oxnote-html
 ```
 
+`oxnote probe <path>` prints a reader-neutral JSON summary used by the OneNote test harness
+([tools/onenote-harness](tools/onenote-harness/README.md)), which checks every `.one` reader and writer against
+OfficeIMO and real OneNote.
+
 `convert --to` takes `json`, `md` or `html`. The output directory gets `index.<ext>`, one file per page under
 `<group>/<section>/`, and `assets/` with the referenced files named `<sha256>.<ext>`. HTML pages position blocks
 absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.

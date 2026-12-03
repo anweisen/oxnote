@@ -1,0 +1,3 @@
+{ "name": "08-table", "description": "Table only", "notebook": "Harness Table",
+  "sections": [ { "name": "S", "pages": [ { "title": "Table", "content": [
+    { "type": "table", "rows": [["a", "b"], ["1", "2"]] } ] } ] } ] }

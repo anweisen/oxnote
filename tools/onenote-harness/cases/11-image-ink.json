@@ -1,0 +1,4 @@
+{ "name": "11-image-ink", "description": "Image plus ink, no text", "notebook": "Harness Image Ink",
+  "sections": [ { "name": "S", "pages": [ { "title": "Image and ink", "content": [
+    { "type": "image", "x": 1, "y": 4, "file": "assets/red-96x48.png" },
+    { "type": "ink", "x": 6, "y": 4, "strokes": [ { "color": "#000000", "points": [[0, 0, 0.5], [1, 1, 0.5]] } ] } ] } ] } ] }

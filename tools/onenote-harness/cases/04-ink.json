@@ -1,0 +1,16 @@
+{
+  "name": "04-ink",
+  "description": "Ink strokes with pressure, two colours, a highlighter",
+  "notebook": "Harness Ink",
+  "sections": [
+    { "name": "Ink", "pages": [
+      { "title": "Strokes", "content": [
+        { "type": "ink", "x": 1, "y": 2, "strokes": [
+          { "color": "#1F4E79", "width": 0.04, "points": [[0, 0, 0.3], [0.5, 0.2, 0.6], [1.0, 0.1, 1.0], [1.5, 0.4, 0.8]] },
+          { "color": "#C00000", "width": 0.06, "points": [[0, 1, 0.5], [1, 1.5, 0.5], [2, 1, 0.5]] },
+          { "color": "#FFFF00", "width": 0.3, "highlighter": true, "points": [[0, 2], [2, 2]] }
+        ] }
+      ] }
+    ] }
+  ]
+}

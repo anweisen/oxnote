@@ -1,0 +1,3 @@
+{ "name": "07-numbered", "description": "Numbered list only", "notebook": "Harness Numbered",
+  "sections": [ { "name": "S", "pages": [ { "title": "Numbered", "content": [
+    { "type": "list", "ordered": true, "paragraphs": ["first", "second"] } ] } ] } ] }

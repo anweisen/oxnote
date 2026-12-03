@@ -1,0 +1,14 @@
+{
+  "name": "03-lists-tables",
+  "description": "Bullet and numbered lists, a 2x3 table",
+  "notebook": "Harness Lists",
+  "sections": [
+    { "name": "Lists", "pages": [
+      { "title": "Lists and tables", "content": [
+        { "type": "list", "x": 1, "y": 2, "paragraphs": ["bullet one", "bullet two"] },
+        { "type": "list", "ordered": true, "x": 1, "y": 5, "paragraphs": ["first", "second", "third"] },
+        { "type": "table", "x": 1, "y": 9, "rows": [["a", "b", "c"], ["1", "2", "3"]] }
+      ] }
+    ] }
+  ]
+}

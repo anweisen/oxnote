@@ -1,0 +1,14 @@
+{
+  "name": "05-mixed",
+  "description": "Text, image and ink on one page",
+  "notebook": "Harness Mixed",
+  "sections": [
+    { "name": "Mixed", "pages": [
+      { "title": "Everything", "content": [
+        { "type": "outline", "x": 1, "y": 2, "paragraphs": ["caption above the image"] },
+        { "type": "image", "x": 1, "y": 4, "file": "assets/red-96x48.png" },
+        { "type": "ink", "x": 6, "y": 4, "strokes": [ { "color": "#000000", "points": [[0, 0, 0.5], [1, 1, 0.5]] } ] }
+      ] }
+    ] }
+  ]
+}

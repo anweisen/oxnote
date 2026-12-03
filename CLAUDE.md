@@ -15,6 +15,8 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 | `README.md` | building, crate layout, CLI usage |
 | `docs/research/onenote-format.md` | touching the importer, OneNote packaging, onenote_parser, PDF printouts, storage-format decision |
 | `docs/research/onenote-wayback.md` | export back to OneNote, Microsoft Graph, storage-format decision |
+| `docs/research/onenote-write-experiments.md` | storage-format decision, writing `.one`, OfficeIMO, OneNote compatibility results |
+| `tools/onenote-harness/README.md` | testing anything that reads or writes `.one` (importer, export), the probe format, running OneNote as oracle |
 | `docs/research/ui-rendering.md` | GPUI, wgpu, winit, pen input, iPad shell, web target |
 | `docs/research/tooling-legal-naming.md` | xtool/iOS builds, legal basis, the name, latency figures |
 | `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone |
@@ -23,7 +25,8 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 ## Workflow
 
 - **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec in `docs/superpowers/specs/` -> writing-plans -> subagent-driven-development, one plan per milestone.
-- Dependencies need the user's OK. Approved: onenote_parser, serde, serde_json, clap, uuid, thiserror, anyhow. wgpu/GPUI: ask at M3.
+- Dependencies need the user's OK. Approved: onenote_parser, serde, serde_json, clap, uuid, thiserror, anyhow. wgpu/GPUI: ask at M3. Test tooling only (not shipped): OfficeIMO.OneNote in `tools/onenote-harness` (2026-12-03).
+- **`.one` interfaces are tested by `tools/onenote-harness`** (user 2026-12-03): every change to the importer or a `.one` writer runs `dotnet run -- run` there; new features get a case in `cases/`, and on Windows `--onenote` checks them against real OneNote.
 - Commits: Conventional Commits, subject line, then the `Co-Authored-By:` and `Claude-Session:` trailers from the session's attribution guidance (user 2026-12-03; earlier commits were rewritten to carry them).
 - Style: `.editorconfig` + `rustfmt.toml` (2 spaces, 120 columns), no em dashes, minimal comments.
 
@@ -35,9 +38,10 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 - (2026-12-03) Importer builds on `onenote_parser` 2.1.0: reads both packagings (desktop revision store and OneDrive FSSHTTPB, detected per file by the GUID at offset 48) and `.onepkg` (feature `onepkg`, not enabled yet). It does not load external `<file>` attachments (`<section>_onefiles/*.onebin`): oxnote needs its own resolver. MS-FSSHTTPB is not under the Open Specifications Promise (MS-ONE and MS-ONESTORE are).
 - (2026-12-03) License: `MIT OR Apache-2.0` (Rust convention, permissive, Apache adds a patent grant). New dependencies must be compatible; MPL-2.0 (onenote_parser) is fine as a dependency.
 - (2026-12-03) Sync is decentralized and self-hostable, no oxnote server or account: notebooks live in a plain folder that any sync tool can carry (OneDrive, iCloud Drive, Nextcloud, Syncthing, network share). Sync clients do not merge files, so each device writes only its own append-only operation logs and assets are immutable files named by hash; every device merges all logs (CRDT on stable IDs). This constrains the M2 store layout. A self-hosted relay may come later but is never required.
-- Storage format (own vs native `.one` vs hybrid): **open**, M2, decided by the rule: native/hybrid only if write experiments pass on 3 real notebooks without repair prompts or data loss, else own format. Evidence: web importer deprecated (2025-06); Graph cannot create ink per current docs; `.one` writers exist (OfficeIMO.OneNote, MIT, .NET, claims OneNote-tested, unconfirmed; Aspose.Note commercial); OneNote has no PDF link or layer concept, so PDF features would be flattened on export back.
+- Storage format (own vs native `.one` vs hybrid): **open**, M2, decided by the rule: native/hybrid only if write experiments pass on 3 real notebooks without repair prompts or data loss, else own format. First harness runs (2026-12-03, `docs/research/onenote-write-experiments.md`): OfficeIMO output crashes OneNote on tables, loses image + ink, is rewritten by OneNote on open, re-saved TOCs are discarded, and OfficeIMO cannot read current OneNote files. Real-notebook runs still pending. Evidence: web importer deprecated (2025-06); Graph cannot create ink per current docs; `.one` writers exist (OfficeIMO.OneNote, MIT, .NET, claims OneNote-tested, unconfirmed; Aspose.Note commercial); OneNote has no PDF link or layer concept, so PDF features would be flattened on export back.
 
 ## Gotchas
 
+- `onenote_parser` rejects sections whose outline elements lack an original author (OfficeIMO writes none; OneNote accepts them).
 - Ink from `onenote_parser` has only x/y per point (no pressure, tilt, timing), in page coordinates (container offsets were 0 in every sample).
 - Some `.onetoc2` files list no readable sections; the importer then reads the section files next to them and warns.
