@@ -9,7 +9,7 @@ public static class Program {
 
       run      [--cases DIR] [--work DIR] [--oxnote EXE] [--onenote] [--only NAME]
                Write every case with OfficeIMO, read it back with every reader, compare with the case.
-      real     <notebook dir>... [--work DIR] [--oxnote EXE] [--onenote]
+      real     <notebook dir>... [--work DIR] [--oxnote EXE] [--onenote] [--timeout SECONDS]
                Copy real notebooks into the work dir; compare readers against OneNote, then write them back
                with OfficeIMO (unchanged and with one added paragraph) and check that OneNote still reads them.
       probe    <officeimo|oxnote|onenote> <path> [--work DIR] [--oxnote EXE]
@@ -53,7 +53,7 @@ public static class Program {
   static Probe Read(string reader, string path, Options o, string? dump = null) => reader switch {
     "officeimo" => OfficeImoReader.Read(path),
     "oxnote" => OxnoteProbe(path, o),
-    "onenote" => OneNoteOracle.Read(path, o.Work, dump),
+    "onenote" => OneNoteOracle.Read(path, o.Work, dump, o.Timeout),
     _ => throw new ArgumentException($"unknown reader {reader}"),
   };
 
@@ -140,7 +140,7 @@ public static class Program {
       if (o.OneNote) {
         var copy = Path.Combine(dir, "onenote-original", name);
         CopyDir(src, copy);
-        reference = OneNoteOracle.Read(copy, o.Work, Path.Combine(dir, "xml-original"));
+        reference = OneNoteOracle.Read(copy, o.Work, Path.Combine(dir, "xml-original"), o.Timeout);
       } else {
         reference = OfficeImoReader.Read(original);
       }
@@ -161,7 +161,7 @@ public static class Program {
         var expected = System.Text.Json.JsonSerializer.Deserialize<Probe>(
           System.Text.Json.JsonSerializer.Serialize(reference, Json.Options), Json.Options)!;
         try {
-          var nb = OneNoteNotebookReader.Read(OfficeImoReader.TocPath(original));
+          var nb = OneNoteNotebookReader.Read(OfficeImoReader.TocPath(original), OfficeImoReader.Unbounded());
           if (mode == "edit") {
             const string added = "oxnote harness edit";
             var section = FirstSectionWithPages(nb) ?? throw new InvalidDataException("no page to edit");
@@ -181,7 +181,7 @@ public static class Program {
           continue;
         }
         var check = o.OneNote
-          ? OneNoteOracle.Read(outDir, o.Work, Path.Combine(dir, $"xml-{mode}"))
+          ? OneNoteOracle.Read(outDir, o.Work, Path.Combine(dir, $"xml-{mode}"), o.Timeout)
           : OfficeImoReader.Read(outDir);
         var d = Compare.Diff(expected, check);
         Json.Write(Path.Combine(dir, $"{mode}.json"), check);
@@ -243,6 +243,8 @@ public sealed class Options {
   public string Work { get; set; } = Path.Combine(Path.GetTempPath(), "oxnote-harness");
   public string? Oxnote { get; set; }
   public bool OneNote { get; set; }
+  // Seconds OneNote may take to load all sections of a notebook.
+  public int Timeout { get; set; } = 30;
   public string? Only { get; set; }
 
   public static Options Parse(string[] args) {
@@ -253,6 +255,7 @@ public sealed class Options {
         case "--work": o.Work = args[++i]; break;
         case "--oxnote": o.Oxnote = args[++i]; break;
         case "--onenote": o.OneNote = true; break;
+        case "--timeout": o.Timeout = int.Parse(args[++i]); break;
         case "--only": o.Only = args[++i]; break;
         default: o.Positional.Add(args[i]); break;
       }

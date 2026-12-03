@@ -121,11 +121,11 @@ public static class OfficeImoReader {
       OneNoteNotebook nb;
       if (File.Exists(path) && path.EndsWith(".one", StringComparison.OrdinalIgnoreCase)) {
         nb = new OneNoteNotebook { Name = Path.GetFileNameWithoutExtension(path) };
-        nb.Sections.Add(OneNoteSection.Load(path));
+        nb.Sections.Add(OneNoteSection.Load(path, Unbounded().OneNoteOptions));
       } else if (path.EndsWith(".onepkg", StringComparison.OrdinalIgnoreCase)) {
-        nb = OneNotePackageReader.Read(path);
+        nb = OneNotePackageReader.Read(path, Unbounded());
       } else {
-        nb = OneNoteNotebookReader.Read(TocPath(path));
+        nb = OneNoteNotebookReader.Read(TocPath(path), Unbounded());
       }
       foreach (var d in nb.Diagnostics) probe.Notes.Add($"diagnostic: {d}");
       Walk(probe, new List<string>(), nb.Sections, nb.SectionGroups);
@@ -134,6 +134,10 @@ public static class OfficeImoReader {
     }
     return probe;
   }
+
+  // Real notebooks exceed OfficeIMO's 512 MB default input limit (a 1.5 GB section of images).
+  public static OneNoteNotebookReaderOptions Unbounded() =>
+    new() { OneNoteOptions = new OneNoteLoadOptions { MaxInputBytes = null } };
 
   // The root table of contents of a notebook directory (or the file itself).
   public static string TocPath(string path) {

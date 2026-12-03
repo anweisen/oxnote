@@ -27,8 +27,10 @@ try {
   while ($true) {
     $on.GetHierarchy($id, 4, [ref]$xml, 2)
     $seen = ([regex]::Matches($xml, '<one:Section ') | Where-Object { $_ }).Count
-    if ($seen -ge $files -or $sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
+    $partial = ([regex]::Matches($xml, 'areAllPagesAvailable="false"')).Count
+    if (($seen -ge $files -and $partial -eq 0) -or $sw.Elapsed.TotalSeconds -gt $TimeoutSec) {
       if ($seen -lt $files) { Add-Content -Path $notes -Value "only $seen of $files sections loaded after ${TimeoutSec}s" -Encoding UTF8 }
+      if ($partial -gt 0) { Add-Content -Path $notes -Value "$partial sections still loading pages after ${TimeoutSec}s" -Encoding UTF8 }
       break
     }
     Start-Sleep -Milliseconds 500

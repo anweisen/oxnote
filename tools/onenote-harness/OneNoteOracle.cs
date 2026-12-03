@@ -14,13 +14,12 @@ public static class OneNoteOracle {
   static readonly XNamespace One = "http://schemas.microsoft.com/office/onenote/2013/onenote";
   static readonly Regex Tags = new("<[^>]+>", RegexOptions.Compiled);
 
-  const int LoadTimeoutSec = 30;
 
   [System.Runtime.Versioning.SupportedOSPlatformGuard("windows")]
   public static bool Available() =>
     OperatingSystem.IsWindows() && Type.GetTypeFromProgID("OneNote.Application") is not null;
 
-  public static Probe Read(string notebookDir, string workRoot, string? dumpDir = null) {
+  public static Probe Read(string notebookDir, string workRoot, string? dumpDir = null, int timeoutSec = 30) {
     var probe = new Probe { Reader = "onenote", Source = notebookDir };
     var full = Path.GetFullPath(notebookDir);
     var root = Path.GetFullPath(workRoot).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
@@ -39,7 +38,7 @@ public static class OneNoteOracle {
 
     var psi = new ProcessStartInfo("powershell.exe") { RedirectStandardOutput = true, RedirectStandardError = true };
     foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", Script,
-               "-Notebook", full, "-Dump", dump, "-TimeoutSec", LoadTimeoutSec.ToString() })
+               "-Notebook", full, "-Dump", dump, "-TimeoutSec", timeoutSec.ToString() })
       psi.ArgumentList.Add(a);
     using (var p = Process.Start(psi)!) {
       var stdout = p.StandardOutput.ReadToEndAsync();
