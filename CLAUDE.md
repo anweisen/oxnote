@@ -22,7 +22,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 
 ## Workflow
 
-- **superpowers** plugin at project scope (`.claude/settings.json`): brainstorming -> spec in `docs/superpowers/specs/` -> writing-plans -> subagent-driven-development, one plan per milestone.
+- **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec in `docs/superpowers/specs/` -> writing-plans -> subagent-driven-development, one plan per milestone.
 - Dependencies need the user's OK. Approved: onenote_parser, serde, serde_json, clap, uuid, thiserror, anyhow. wgpu/GPUI: ask at M3.
 - Commits: Conventional Commits, subject line only, no Claude trailers.
 - Style: `.editorconfig` + `rustfmt.toml` (2 spaces, 120 columns), no em dashes, minimal comments.
