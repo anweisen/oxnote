@@ -32,9 +32,10 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
           find testdata -name '*.one' -size -20M -exec cp {} fuzz/corpus/${{ matrix.target }}/ \;
+      # The prebuilt cargo-fuzz is a musl binary and would default to the musl target, which sanitizers reject.
       - name: fuzz
         run: >
-          cargo fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} --
+          cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} fuzz/corpus/${{ matrix.target }} --
           -max_total_time=${{ inputs.seconds || '600' }} -rss_limit_mb=4096 -timeout=30
       - name: upload crash inputs
         if: failure()
