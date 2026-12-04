@@ -185,7 +185,10 @@ previous page stays visible until the new one is ready, and a page the user alre
 - Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %). Ctrl+0 or "Fit width" fits the page width again.
 - Editing (notebook folders only; a OneNote file opened directly is read-only, import it with `oxnote import`
   first): Hand (left drag pans), Pen, Marker, Eraser (removes whole strokes), Lasso (draw around strokes and blocks,
-  drag inside the frame to move them, Delete removes them), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
+  drag inside the frame to move them, Delete removes them), Text (click to start a box or to place the caret in one;
+  typing, Enter, Backspace, Delete, arrows incl. up/down through the canvas layout, Home/End, Shift to select,
+  Ctrl+B/I, Ctrl+C/X/V, Escape closes the box; stored half a second after typing stops), Insert... or dropping files
+  on the canvas (images, and PDFs as stacked pages), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
   written to the notebook's log at once as this installation's device (`oxnote_store::local::device_id`, shared with
   the CLI). Strokes reach the canvas incrementally (`add_strokes`, `remove_strokes`, `set_wet`); a new or changed
   block prepares the page again in the background, and strokes drawn meanwhile are replayed onto it.
