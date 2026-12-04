@@ -1,5 +1,6 @@
 //! `oxnote probe`: a reader-neutral summary of an imported notebook for the OneNote test harness
-//! (`tools/onenote-harness`), which compares it with what OfficeIMO and OneNote itself report.
+//! (`tools/onenote-harness`), which compares it with what OfficeIMO and OneNote itself report. Also reads oxnote
+//! notebook folders, so a store can be compared with the OneNote file it was imported from.
 
 use std::path::Path;
 
@@ -42,6 +43,16 @@ pub fn probe(path: &Path) -> Probe {
     errors: Vec::new(),
     notes: Vec::new(),
   };
+  if crate::source::is_store(path) {
+    match crate::source::load(path) {
+      Ok(loaded) => {
+        probe.notes = loaded.warnings.iter().map(|w| format!("warning: {w}")).collect();
+        walk(&loaded.notebook.entries, &mut Vec::new(), &mut probe.sections);
+      }
+      Err(e) => probe.errors.push(format!("{e:#}")),
+    }
+    return probe;
+  }
   match import_path(path) {
     Ok(import) => {
       probe.notes = import.warnings.iter().map(|w| format!("warning: {w}")).collect();

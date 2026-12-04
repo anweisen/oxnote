@@ -410,8 +410,10 @@ dependencies = [
  "oxnote-core",
  "oxnote-export",
  "oxnote-import-one",
+ "oxnote-store",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]

@@ -1,0 +1,117 @@
+//! `oxnote import` and reading the resulting notebook folder with `info`, `probe` and `convert`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn testdata(rel: &str) -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(rel)
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir().join(format!("oxnote-cli-{}-{name}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  dir
+}
+
+/// Runs the CLI with its config directory redirected into `home` on every platform.
+fn oxnote(home: &Path, args: &[&dyn AsRef<std::ffi::OsStr>]) -> Output {
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxnote"));
+  cmd
+    .env("HOME", home)
+    .env("XDG_CONFIG_HOME", home.join("xdg"))
+    .env("APPDATA", home.join("appdata"));
+  for a in args {
+    cmd.arg(a);
+  }
+  cmd.output().unwrap()
+}
+
+fn ok(out: Output) -> String {
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+  String::from_utf8(out.stdout).unwrap()
+}
+
+fn device_file(home: &Path) -> PathBuf {
+  if cfg!(windows) {
+    home.join("appdata/oxnote/device-id")
+  } else if cfg!(target_os = "macos") {
+    home.join("Library/Application Support/oxnote/device-id")
+  } else {
+    home.join("xdg/oxnote/device-id")
+  }
+}
+
+#[test]
+fn import_then_read_the_notebook_folder() {
+  let home = temp_dir("import");
+  let source = testdata("onenote-rs/New Section Group");
+  let store = home.join("Notes.oxnote");
+  let summary = ok(oxnote(&home, &[&"import", &source, &store]));
+  assert!(summary.starts_with("imported "), "{summary}");
+
+  // the device id was created on first use and names the log folder
+  let device = std::fs::read_to_string(device_file(&home)).unwrap();
+  let device = device.trim();
+  assert!(store.join("log").join(device).join("00000000.jsonl").is_file());
+  assert!(store.join("oxnote.json").is_file());
+  assert!(store.join("snapshots").join(format!("{device}.json")).is_file());
+
+  // the folder reads back exactly like the OneNote original
+  assert_eq!(
+    ok(oxnote(&home, &[&"info", &store])),
+    ok(oxnote(&home, &[&"info", &source]))
+  );
+  let probe = |p: &Path| {
+    let mut v: serde_json::Value = serde_json::from_str(&ok(oxnote(&home, &[&"probe", &p]))).unwrap();
+    v.as_object_mut().unwrap().remove("source");
+    v
+  };
+  assert_eq!(probe(&store), probe(&source));
+
+  // without the snapshot (another device's view), still the same
+  std::fs::remove_dir_all(store.join("snapshots")).unwrap();
+  assert_eq!(
+    ok(oxnote(&home, &[&"info", &store])),
+    ok(oxnote(&home, &[&"info", &source]))
+  );
+
+  // export reads assets from the folder
+  let html = home.join("html");
+  ok(oxnote(&home, &[&"convert", &store, &"--to", &"html", &"--out", &html]));
+  assert!(html.join("index.html").is_file());
+
+  // never imports over an existing notebook
+  let again = oxnote(&home, &[&"import", &source, &store]);
+  assert!(!again.status.success());
+  assert!(String::from_utf8_lossy(&again.stderr).contains("not an empty folder"));
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn import_with_explicit_device_and_assets() {
+  let home = temp_dir("device");
+  let device = "6f786e6f-7465-4000-8000-000000000001";
+  let source = testdata("interop/OneWithFileData.one");
+  let store = home.join("empty-dir");
+  std::fs::create_dir_all(&store).unwrap();
+  ok(oxnote(&home, &[&"import", &source, &store, &"--device", &device]));
+  assert!(store.join("log").join(device).is_dir());
+  assert!(!device_file(&home).exists());
+  let assets: Vec<_> = std::fs::read_dir(store.join("assets")).unwrap().collect();
+  assert!(!assets.is_empty());
+  let json = home.join("json");
+  ok(oxnote(&home, &[&"convert", &store, &"--to", &"json", &"--out", &json]));
+  let from_source = home.join("json-source");
+  ok(oxnote(
+    &home,
+    &[&"convert", &source, &"--to", &"json", &"--out", &from_source],
+  ));
+  assert_eq!(
+    std::fs::read(json.join("notebook.json")).unwrap(),
+    std::fs::read(from_source.join("notebook.json")).unwrap()
+  );
+  let count = |d: &Path| std::fs::read_dir(d.join("assets")).unwrap().count();
+  assert_eq!(count(&json), count(&from_source));
+  std::fs::remove_dir_all(&home).unwrap();
+}

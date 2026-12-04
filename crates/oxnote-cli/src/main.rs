@@ -1,19 +1,24 @@
+mod device;
 mod probe;
+mod source;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use oxnote_core::{BlockCounts, Notebook, SectionEntry};
+use oxnote_core::{AssetStore, BlockCounts, Notebook, SectionEntry};
 use oxnote_export::{Format, Selection};
-use oxnote_import_one::{Import, import_path};
+use oxnote_import_one::import_path;
+use oxnote_store::{FsStorage, Store, ops_for_notebook};
+use uuid::Uuid;
 
 #[derive(Parser)]
 #[command(
   name = "oxnote",
   version,
-  about = "Inspect and convert OneNote notebooks with oxnote"
+  about = "Import, inspect and convert notebooks with oxnote"
 )]
 struct Cli {
   #[command(subcommand)]
@@ -24,7 +29,7 @@ struct Cli {
 enum Command {
   /// Print the notebook / section / page tree with block counts.
   Info {
-    /// A .onetoc2 notebook, a .one section, or a directory containing them.
+    /// A .onetoc2 notebook, a .one section, a directory containing them, or an oxnote notebook folder.
     path: PathBuf,
     /// Also list every import warning.
     #[arg(long)]
@@ -41,6 +46,16 @@ enum Command {
   },
   /// Print a reader-neutral JSON summary for the OneNote test harness (tools/onenote-harness).
   Probe { path: PathBuf },
+  /// Import a OneNote notebook or section into a new oxnote notebook folder.
+  Import {
+    /// A .onetoc2 notebook, a .one section, or a directory containing them.
+    source: PathBuf,
+    /// The notebook folder to create, e.g. `Physics.oxnote`; must not exist or be empty.
+    out: PathBuf,
+    /// Device id to write as; default: the one in the config directory, created on first use.
+    #[arg(long)]
+    device: Option<Uuid>,
+  },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -60,32 +75,28 @@ fn main() -> ExitCode {
   }
 }
 
-fn load(path: &Path) -> Result<Import> {
-  import_path(path).with_context(|| format!("importing {}", path.display()))
-}
-
 fn run(cli: Cli) -> Result<()> {
   match cli.command {
     Command::Info { path, warnings } => {
-      let import = load(&path)?;
-      print_tree(&import.notebook);
+      let loaded = source::load(&path)?;
+      print_tree(&loaded.notebook);
       println!(
         "\n{} assets, {} PDF documents, {} warnings",
-        import.notebook.assets.len(),
-        import.notebook.documents.len(),
-        import.warnings.len()
+        loaded.notebook.assets.len(),
+        loaded.notebook.documents.len(),
+        loaded.warnings.len()
       );
       if warnings {
-        for w in &import.warnings {
+        for w in &loaded.warnings {
           println!("  warning: {w}");
         }
-      } else if !import.warnings.is_empty() {
+      } else if !loaded.warnings.is_empty() {
         println!("(run with --warnings to list them)");
       }
     }
     Command::Convert { path, to, out } => {
-      let import = load(&path)?;
-      for w in &import.warnings {
+      let loaded = source::load(&path)?;
+      for w in &loaded.warnings {
         eprintln!("warning: {w}");
       }
       let format = match to {
@@ -93,7 +104,7 @@ fn run(cli: Cli) -> Result<()> {
         To::Md => Format::Markdown,
         To::Html => Format::Html,
       };
-      let summary = oxnote_export::export(&import.notebook, &import.assets, Selection::Notebook, format, &out)
+      let summary = oxnote_export::export(&loaded.notebook, &*loaded.assets, Selection::Notebook, format, &out)
         .with_context(|| format!("exporting to {}", out.display()))?;
       for id in &summary.missing_assets {
         eprintln!("warning: asset {id} missing from store");
@@ -103,7 +114,49 @@ fn run(cli: Cli) -> Result<()> {
     Command::Probe { path } => {
       println!("{}", serde_json::to_string_pretty(&probe::probe(&path))?);
     }
+    Command::Import { source, out, device } => import(&source, &out, device)?,
   }
+  Ok(())
+}
+
+fn import(source: &Path, out: &Path, device: Option<Uuid>) -> Result<()> {
+  if out.exists() && (!out.is_dir() || std::fs::read_dir(out)?.next().is_some()) {
+    bail!("{} exists and is not an empty folder", out.display());
+  }
+  let device = device::device_id(device)?;
+  let started = Instant::now();
+  let import = import_path(source).with_context(|| format!("importing {}", source.display()))?;
+  for w in &import.warnings {
+    eprintln!("warning: {w}");
+  }
+  let parsed = started.elapsed();
+  let nb = &import.notebook;
+  let mut store =
+    Store::create(FsStorage::new(out), nb.id, device).with_context(|| format!("creating {}", out.display()))?;
+  let mut missing = 0;
+  for asset in nb.assets.values() {
+    match import.assets.get(&asset.hash) {
+      Some(data) => {
+        store.put_asset(data)?;
+      }
+      None => missing += 1,
+    }
+  }
+  let ops = ops_for_notebook(nb);
+  let op_count = ops.len();
+  let now = SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map_or(0, |d| d.as_millis() as i64);
+  store.apply(ops, now)?;
+  store.write_snapshot()?;
+  println!(
+    "imported {} pages and {} assets ({missing} missing) as {op_count} operations into {} (read {:.1?}, write {:.1?})",
+    nb.pages().count(),
+    nb.assets.len(),
+    out.display(),
+    parsed,
+    started.elapsed() - parsed
+  );
   Ok(())
 }
 
