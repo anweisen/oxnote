@@ -11,7 +11,11 @@ publish = false
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4.80"
+web-sys = "0.3.107"
 oxnote-core = { path = "crates/oxnote-core" }
+oxnote-web = { path = "crates/oxnote-web" }
 oxnote-import-one = { path = "crates/oxnote-import-one" }
 oxnote-export = { path = "crates/oxnote-export" }
 oxnote-store = { path = "crates/oxnote-store" }

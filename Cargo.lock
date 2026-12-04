@@ -3985,6 +3985,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxnote-web"
+version = "0.1.0"
+dependencies = [
+ "oxnote-canvas",
+ "oxnote-core",
+ "oxnote-import-one",
+ "oxnote-pdf",
+ "oxnote-store",
+ "serde",
+ "serde_json",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu 30.0.2",
+]
+
+[[package]]
 name = "parking"
 version = "2.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6084,7 +6102,7 @@ dependencies = [
  "wgpu-core-deps-apple 30.0.0",
  "wgpu-core-deps-emscripten 30.0.0",
  "wgpu-core-deps-linux-android-bsd",
- "wgpu-core-deps-wasm",
+ "wgpu-core-deps-wasm 30.0.0",
  "wgpu-core-deps-windows",
  "wgpu-hal 30.0.0",
  "wgpu-naga-bridge 30.0.0",
@@ -6120,6 +6138,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple 30.0.2",
  "wgpu-core-deps-emscripten 30.0.2",
+ "wgpu-core-deps-wasm 30.0.2",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal 30.0.2",
  "wgpu-naga-bridge 30.0.2",
@@ -6174,6 +6193,15 @@ version = "30.0.0"
 source = "git+https://github.com/gfx-rs/wgpu?rev=40f4aac8ab1a6c7830f869a4eefd643322a897d5#40f4aac8ab1a6c7830f869a4eefd643322a897d5"
 dependencies = [
  "wgpu-hal 30.0.0",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "30.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
+dependencies = [
+ "wgpu-hal 30.0.2",
 ]
 
 [[package]]

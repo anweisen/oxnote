@@ -6,3 +6,4 @@
 /tools/onenote-harness/obj/
 /spikes/*/target/
 /spikes/*/build.log
+/web/pkg/

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>oxnote</title>
+<style>
+  :root { color-scheme: dark; --bg: #1e2127; --line: #30343c; --fg: #e6e6e6; --dim: #9aa0aa; --sel: #3d5a80; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  header label, header button { background: #2b2f36; color: var(--fg); border: 0; border-radius: 6px; padding: 6px 10px;
+    cursor: pointer; font: inherit; }
+  header input { display: none; }
+  #status { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  main { flex: 1; display: flex; min-height: 0; }
+  nav { width: 260px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); padding: 4px 0; }
+  nav div { padding: 3px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  nav .group { color: var(--dim); }
+  nav .section { font-weight: 600; }
+  nav .page { cursor: pointer; }
+  nav .page:hover { background: #2e3440; }
+  nav .page.selected { background: var(--sel); }
+  #stage { flex: 1; position: relative; min-width: 0; touch-action: none; }
+  #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #hint[hidden] { display: none; }
+  #hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); pointer-events: none;
+    text-align: center; padding: 24px; }
+  @media (max-width: 640px) { nav { width: 40%; } }
+</style>
+</head>
+<body>
+<header>
+  <label>Open folder<input id="pick-folder" type="file" webkitdirectory multiple></label>
+  <label>Open files<input id="pick-files" type="file" multiple accept=".one,.onetoc2,.json,.jsonl"></label>
+  <button id="fit">Fit width</button>
+  <span id="status">loading...</span>
+</header>
+<main>
+  <nav id="tree"></nav>
+  <div id="stage">
+    <canvas id="canvas"></canvas>
+    <div id="hint">Open or drop an oxnote notebook folder, a OneNote notebook folder or .one files.<br>
+      Nothing leaves this browser.</div>
+  </div>
+</main>
+<script type="module" src="main.js"></script>
+</body>
+</html>

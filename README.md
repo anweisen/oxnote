@@ -213,6 +213,21 @@ built with Zed's toolchain (Rust 1.100 at that commit); the rest of the workspac
 Without a display (CI, a container), the Linux build runs under Xvfb with Mesa's software Vulkan driver; `xdotool`
 drives it and `import -window root` takes screenshots. That is how the editing above was checked.
 
+## Web viewer
+
+```sh
+sh scripts/build-web.sh                      # release build of crates/oxnote-web into web/pkg (wasm-bindgen-cli needed)
+cd web && <any static file server>           # then open index.html; add ?webgl to force WebGL2
+```
+
+The page opens an oxnote notebook folder or OneNote files (`.one`, `.onetoc2`, a folder of them) picked with "Open
+folder" / "Open files" or dropped on the canvas; everything stays in the browser. It shows the tree and draws pages
+with `oxnote-canvas` on WebGPU (WebGL2 where the browser has none), PDF pages included (rendered with `oxnote-pdf` in
+the page, about 8 ms of tiles per frame). Drag or scroll to pan, Ctrl+wheel to zoom. Read-only for now. The wasm side
+is `crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/m8-web.md`.
+`wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock` (`cargo install wasm-bindgen-cli --version
+<version> --locked`).
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

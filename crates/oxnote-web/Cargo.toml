@@ -1,0 +1,27 @@
+[package]
+name = "oxnote-web"
+description = "The oxnote web viewer: notebooks and OneNote files in the browser on the wgpu canvas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oxnote-core.workspace = true
+oxnote-store.workspace = true
+oxnote-import-one.workspace = true
+oxnote-canvas.workspace = true
+oxnote-pdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgl"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["HtmlCanvasElement", "Window", "Performance", "console"] }
