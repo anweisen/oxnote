@@ -42,7 +42,10 @@ fn pen_events(f: impl Fn(f32) -> (f32, f32, f32), n: u32) -> Vec<Vec<Sample>> {
 #[test]
 fn pen_line_with_pressure_ramp() {
   let events = pen_events(|t| (10.0 + t * 200.0, 20.0 + t * 50.0, (t * 2.0).min(1.0)), 120);
-  insta::assert_json_snapshot!(build(InkStyle::pen(), PointerKind::Pen, &events));
+  snapshot(
+    "pen_line_with_pressure_ramp",
+    build(InkStyle::pen(), PointerKind::Pen, &events),
+  );
 }
 
 #[test]
@@ -54,7 +57,7 @@ fn pen_loop() {
     },
     160,
   );
-  insta::assert_json_snapshot!(build(InkStyle::pencil(), PointerKind::Pen, &events));
+  snapshot("pen_loop", build(InkStyle::pencil(), PointerKind::Pen, &events));
 }
 
 #[test]
@@ -66,7 +69,10 @@ fn mouse_zigzag_in_whole_pixels() {
       vec![Sample::new(x, y, i * 8)]
     })
     .collect();
-  insta::assert_json_snapshot!(build(InkStyle::highlighter(), PointerKind::Mouse, &events));
+  snapshot(
+    "mouse_zigzag_in_whole_pixels",
+    build(InkStyle::highlighter(), PointerKind::Mouse, &events),
+  );
 }
 
 #[test]
@@ -75,5 +81,12 @@ fn tap_is_a_dot() {
     vec![Sample::with_pressure(3.3, 4.4, 0.5, 7)],
     vec![Sample::with_pressure(3.3, 4.4, 0.5, 9)],
   ];
-  insta::assert_json_snapshot!(build(InkStyle::pen(), PointerKind::Pen, &events));
+  snapshot("tap_is_a_dot", build(InkStyle::pen(), PointerKind::Pen, &events));
+}
+
+/// Sorted: serde_json's `preserve_order` may be on through feature unification (GPUI in oxnote-desktop).
+fn snapshot(name: &str, v: serde_json::Value) {
+  insta::with_settings!({ sort_maps => true }, {
+    insta::assert_json_snapshot!(name, v);
+  });
 }
