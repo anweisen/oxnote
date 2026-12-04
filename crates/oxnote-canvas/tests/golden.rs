@@ -32,7 +32,10 @@ fn gpu() -> Option<MutexGuard<'static, Gpu>> {
   static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
   let gpu = GPU.get_or_init(|| init_gpu().map(Mutex::new)).as_ref();
   let required = std::env::var("OXNOTE_REQUIRE_GPU").is_ok_and(|v| v == "1");
-  assert!(gpu.is_some() || !required, "OXNOTE_REQUIRE_GPU=1 but no llvmpipe device");
+  assert!(
+    gpu.is_some() || !required,
+    "OXNOTE_REQUIRE_GPU=1 but no llvmpipe device"
+  );
   Some(gpu?.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
