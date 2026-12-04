@@ -238,7 +238,19 @@ impl State {
         self.stroke_ids.0.remove(&id);
         self.deleted.insert(id.0);
       }
-      Op::AddStrokes { block, strokes, after } => {
+      Op::AddStrokes {
+        block,
+        mut strokes,
+        after,
+        revive,
+      } => {
+        if revive {
+          strokes.iter().for_each(|s| {
+            self.deleted.remove(&s.id.0);
+          });
+        } else {
+          strokes.retain(|s| !self.deleted.contains(&s.id.0));
+        }
         if let Some(BlockState {
           block: Block {
             content: BlockContent::Ink(ink),
@@ -256,6 +268,7 @@ impl State {
         }
       }
       Op::RemoveStrokes { block, ids } => {
+        self.deleted.extend(ids.iter().map(|id| id.0));
         if let Some(BlockState {
           block: Block {
             content: BlockContent::Ink(ink),

@@ -138,7 +138,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `create_block {page, pos, block}` | full `Block` (z-order = `pos`, later is on top) |
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
-| `add_strokes {block, strokes, after?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
+| `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
 
@@ -155,8 +155,12 @@ Conflict rules, all following from replay order:
 - `add_strokes` with a stroke id that is already on the block replaces that stroke in place (same list position), so
   undo/redo, moving strokes and re-sent ops never duplicate a stroke (M4, 2026-12-04). New ids go after the stroke
   named by `after` (absent: at the end; `null`: at the start; an id not on the block: at the end), which lets an undo
-  of an erase put strokes back at their old z-order. A stroke removed concurrently with a later replace comes back
-  (strokes have no tombstones).
+  of an erase put strokes back at their old z-order.
+- Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries
+  `revive: true`, which only an intentional restore sets (undo of an erase, redo, a new stroke). So a stroke moved
+  (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does
+  not bring back what the user erased. Test: `a_stroke_moved_while_erased_elsewhere_stays_erased` (a mutation that
+  ignores the tombstone fails it).
 - Text content is replaced as a whole per block in M2. Character-level merging of concurrent text edits needs a
   sequence CRDT and is part of the M6 Automerge/Loro evaluation.
 

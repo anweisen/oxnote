@@ -105,7 +105,8 @@ reports.
   the applied items become the redo (undo) step. A recreated block gets a new id and every step, the selection and
   the ink-layer map are remapped.
 - Moving strokes uses `add_strokes` with the same ids (replace in place, one op, ids and z-order kept) instead of
-  remove + add; undoing an erase puts strokes back with `add_strokes.after` at their old place. Removal steps anchor
+  remove + add; undoing an erase puts strokes back with `add_strokes.after` at their old place and `revive: true`
+  (removed strokes are tombstoned, so a concurrent move on another device cannot bring an erased stroke back). Removal steps anchor
   each stroke to its nearest neighbour that stays, so restoring in reverse order rebuilds the old order.
 - The ink layer is one block at (0, 0) on top of the page, created in the first stroke's undo step (undoing that
   stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step.

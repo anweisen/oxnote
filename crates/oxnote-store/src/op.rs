@@ -118,6 +118,10 @@ pub enum Op {
     strokes: Vec<Stroke>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
     after: Patch<StrokeId>,
+    /// Bring back strokes that were removed (undo, redo). Without it a removed id stays removed, so a stroke moved on
+    /// one device while another device erased it stays erased.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    revive: bool,
   },
   RemoveStrokes {
     block: BlockId,

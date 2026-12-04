@@ -82,6 +82,7 @@ fn entries(list: Vec<SectionEntry>, parent: Option<oxnote_core::SectionGroupId>,
                 block: id,
                 strokes: std::mem::replace(&mut rest, tail),
                 after: None,
+                revive: false,
               });
             }
           }

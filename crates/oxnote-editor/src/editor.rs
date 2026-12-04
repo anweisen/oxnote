@@ -604,6 +604,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             block,
             strokes: vec![t.clone()],
             after: None,
+            revive: false,
           }),
         },
         (None, Some(t)) => match ops.last_mut() {
@@ -618,10 +619,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             after: Some(_),
             ..
           }) if strokes.last().map(|s| s.id) == anchor => strokes.push(t.clone()),
+          // new strokes, and removed ones coming back (undo, redo)
           _ => ops.push(Op::AddStrokes {
             block,
             strokes: vec![t.clone()],
             after: Some(anchor),
+            revive: true,
           }),
         },
       }

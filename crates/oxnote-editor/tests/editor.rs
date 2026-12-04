@@ -360,6 +360,7 @@ fn undo_after_a_remote_edit_is_a_no_op_for_that_item() {
         block: layer,
         strokes: vec![moved.clone()],
         after: None,
+        revive: false,
       }],
       5,
     )

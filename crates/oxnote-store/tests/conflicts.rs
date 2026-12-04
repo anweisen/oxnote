@@ -240,6 +240,7 @@ fn concurrent_strokes_all_survive() {
       block: id,
       strokes: vec![sa.clone()],
       after: None,
+      revive: false,
     }],
     3,
   )
@@ -250,6 +251,7 @@ fn concurrent_strokes_all_survive() {
         block: id,
         strokes: vec![sb.clone()],
         after: None,
+        revive: false,
       },
       Op::RemoveStrokes {
         block: id,
@@ -316,6 +318,13 @@ fn adding_a_known_stroke_id_replaces_it() {
     block: id,
     strokes,
     after,
+    revive: false,
+  };
+  let revive = |strokes: Vec<_>, after| Op::AddStrokes {
+    block: id,
+    strokes,
+    after,
+    revive: true,
   };
   a.apply(vec![add(vec![moved.clone()], None), add(vec![moved.clone()], None)], 3)
     .unwrap();
@@ -335,8 +344,8 @@ fn adding_a_known_stroke_id_replaces_it() {
         block: id,
         ids: vec![s1.id, s0.id],
       },
-      add(vec![s1.clone()], Some(Some(s2.id))),
-      add(vec![s0.clone()], Some(None)),
+      revive(vec![s1.clone()], Some(Some(s2.id))),
+      revive(vec![s0.clone()], Some(None)),
     ],
     4,
   )
@@ -348,4 +357,50 @@ fn adding_a_known_stroke_id_replaces_it() {
   assert_eq!(ink_ids(&a), [s0.id, s2.id, s1.id, s3.id]);
   exchange(&mut a, &mut b);
   assert_eq!(restart(&a).notebook(), a.notebook());
+}
+
+#[test]
+fn a_stroke_moved_while_erased_elsewhere_stays_erased() {
+  let (mut a, mut b, _, p) = pair();
+  let (s0, s1) = (stroke(0.0), stroke(1.0));
+  let block = ink_block(vec![s0.clone(), s1.clone()]);
+  let id = block.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block,
+    }],
+    2,
+  )
+  .unwrap();
+  sync(&a, &mut b);
+  let mut moved = s0.clone();
+  moved.points[0].x += 30.0;
+  let add = |s: &oxnote_core::Stroke, revive| Op::AddStrokes {
+    block: id,
+    strokes: vec![s.clone()],
+    after: None,
+    revive,
+  };
+  // concurrent: a moves s0, b erases it; whichever sorts first, s0 ends erased
+  a.apply(vec![add(&moved, false)], 3).unwrap();
+  b.apply(
+    vec![Op::RemoveStrokes {
+      block: id,
+      ids: vec![s0.id],
+    }],
+    3,
+  )
+  .unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(ink_ids(&a), [s1.id]);
+  assert_eq!(ink_ids(&b), [s1.id]);
+  // a plain re-add is ignored too; only an explicit restore (undo, redo) brings it back
+  a.apply(vec![add(&s0, false)], 4).unwrap();
+  assert_eq!(ink_ids(&a), [s1.id]);
+  a.apply(vec![add(&s0, true)], 5).unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(ink_ids(&b), [s1.id, s0.id]);
+  assert_eq!(restart(&b).notebook(), b.notebook());
 }
