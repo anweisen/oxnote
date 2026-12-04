@@ -1,4 +1,6 @@
 //! oxnote desktop viewer (M3): browse a notebook and see its pages on the wgpu canvas.
+// without a GUI the app modules are only compiled and unit-tested
+#![cfg_attr(not(gui), allow(dead_code))]
 
 #[cfg(gui)]
 mod app;

@@ -3,6 +3,8 @@
 use anyhow::{Context, Result};
 
 pub struct Gpu {
+  // surface capabilities, only the Windows child window host has a surface
+  #[cfg_attr(not(windows), allow(dead_code))]
   pub adapter: wgpu::Adapter,
   pub device: wgpu::Device,
   pub queue: wgpu::Queue,
