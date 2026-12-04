@@ -1,0 +1,307 @@
+//! Where a notebook folder lives. Paths are relative, `/`-separated, and never contain `..`.
+
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
+
+/// File access the store needs. Writers only ever append to their own logs, create new files or atomically replace
+/// their own snapshot, so any sync tool can carry the folder.
+pub trait Storage {
+  /// Names of the direct children (files and folders) of `dir`; empty if it does not exist.
+  fn list(&self, dir: &str) -> io::Result<Vec<String>>;
+  /// The whole file, `None` if it does not exist.
+  fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
+    self.read_from(path, 0)
+  }
+  /// The file from byte `offset` on (empty if it is shorter), `None` if it does not exist.
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>>;
+  /// File size, `None` if it does not exist.
+  fn len(&self, path: &str) -> io::Result<Option<u64>>;
+  /// Append to `path`, creating it (and its folders) if needed.
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
+  /// Create `path` with `data`; fails with [`ErrorKind::AlreadyExists`] if it exists.
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
+  /// Atomically replace (or create) `path`. Only for files no other device writes.
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
+  /// Move a file, replacing `to` if it exists.
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()>;
+  /// Delete a file; deleting a missing file is not an error.
+  fn remove(&mut self, path: &str) -> io::Result<()>;
+}
+
+fn check(path: &str) -> io::Result<()> {
+  if path.is_empty() || path.starts_with('/') || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+    return Err(io::Error::new(
+      ErrorKind::InvalidInput,
+      format!("bad storage path {path:?}"),
+    ));
+  }
+  Ok(())
+}
+
+/// Everything in memory: tests, and the web target until it has a persistent backend.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemoryStorage {
+  files: BTreeMap<String, Vec<u8>>,
+}
+
+impl MemoryStorage {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  /// All files with their contents, sorted by path.
+  pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+    &self.files
+  }
+
+  /// Put a file as a sync client would: create it or overwrite it with whatever version arrived.
+  pub fn put(&mut self, path: &str, data: Vec<u8>) {
+    self.files.insert(path.to_string(), data);
+  }
+
+  pub fn delete(&mut self, path: &str) {
+    self.files.remove(path);
+  }
+}
+
+impl Storage for MemoryStorage {
+  fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    let prefix = if dir.is_empty() {
+      String::new()
+    } else {
+      format!("{dir}/")
+    };
+    let mut out: Vec<String> = Vec::new();
+    for path in self.files.range(prefix.clone()..).map(|(k, _)| k) {
+      let Some(rest) = path.strip_prefix(&prefix) else { break };
+      let name = rest.split('/').next().unwrap_or(rest);
+      if out.last().map(String::as_str) != Some(name) {
+        out.push(name.to_string());
+      }
+    }
+    Ok(out)
+  }
+
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    Ok(
+      self
+        .files
+        .get(path)
+        .map(|d| d.get(offset as usize..).unwrap_or(&[]).to_vec()),
+    )
+  }
+
+  fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    Ok(self.files.get(path).map(|d| d.len() as u64))
+  }
+
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    check(path)?;
+    self.files.entry(path.to_string()).or_default().extend_from_slice(data);
+    Ok(())
+  }
+
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    check(path)?;
+    if self.files.contains_key(path) {
+      return Err(io::Error::new(ErrorKind::AlreadyExists, path.to_string()));
+    }
+    self.files.insert(path.to_string(), data.to_vec());
+    Ok(())
+  }
+
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    check(path)?;
+    self.files.insert(path.to_string(), data.to_vec());
+    Ok(())
+  }
+
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+    check(to)?;
+    let data = self
+      .files
+      .remove(from)
+      .ok_or_else(|| io::Error::new(ErrorKind::NotFound, from.to_string()))?;
+    self.files.insert(to.to_string(), data);
+    Ok(())
+  }
+
+  fn remove(&mut self, path: &str) -> io::Result<()> {
+    self.files.remove(path);
+    Ok(())
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use fs::FsStorage;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod fs {
+  use std::fs::{self, File, OpenOptions};
+  use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+  use std::path::{Path, PathBuf};
+
+  use super::{Storage, check};
+
+  /// A notebook folder on the local file system (or a synced/network folder).
+  #[derive(Clone, Debug)]
+  pub struct FsStorage {
+    root: PathBuf,
+  }
+
+  impl FsStorage {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+      Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+      &self.root
+    }
+
+    fn path(&self, rel: &str) -> io::Result<PathBuf> {
+      if !rel.is_empty() {
+        check(rel)?;
+      }
+      let mut p = self.root.clone();
+      p.extend(rel.split('/').filter(|c| !c.is_empty()));
+      Ok(p)
+    }
+
+    fn parent_dirs(path: &Path) -> io::Result<()> {
+      match path.parent() {
+        Some(parent) => fs::create_dir_all(parent),
+        None => Ok(()),
+      }
+    }
+  }
+
+  fn none_if_missing<T>(r: io::Result<T>) -> io::Result<Option<T>> {
+    match r {
+      Ok(v) => Ok(Some(v)),
+      Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+      Err(e) => Err(e),
+    }
+  }
+
+  impl Storage for FsStorage {
+    fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+      let Some(entries) = none_if_missing(fs::read_dir(self.path(dir)?))? else {
+        return Ok(Vec::new());
+      };
+      let mut out = Vec::new();
+      for entry in entries {
+        if let Ok(name) = entry?.file_name().into_string() {
+          out.push(name);
+        }
+      }
+      out.sort();
+      Ok(out)
+    }
+
+    fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+      let Some(mut file) = none_if_missing(File::open(self.path(path)?))? else {
+        return Ok(None);
+      };
+      let len = file.metadata()?.len();
+      let mut out = Vec::with_capacity(len.saturating_sub(offset) as usize);
+      if offset < len {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_to_end(&mut out)?;
+      }
+      Ok(Some(out))
+    }
+
+    fn len(&self, path: &str) -> io::Result<Option<u64>> {
+      Ok(none_if_missing(fs::metadata(self.path(path)?))?.map(|m| m.len()))
+    }
+
+    fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+      let path = self.path(path)?;
+      Self::parent_dirs(&path)?;
+      OpenOptions::new().create(true).append(true).open(path)?.write_all(data)
+    }
+
+    fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+      let path = self.path(path)?;
+      Self::parent_dirs(&path)?;
+      let mut file = OpenOptions::new().write(true).create_new(true).open(&path)?;
+      file.write_all(data)?;
+      file.sync_all()
+    }
+
+    fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+      let target = self.path(path)?;
+      Self::parent_dirs(&target)?;
+      let mut tmp = target.clone().into_os_string();
+      tmp.push(".tmp");
+      let tmp = PathBuf::from(tmp);
+      let mut file = File::create(&tmp)?;
+      file.write_all(data)?;
+      file.sync_all()?;
+      drop(file);
+      fs::rename(&tmp, &target)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+      let to = self.path(to)?;
+      Self::parent_dirs(&to)?;
+      fs::rename(self.path(from)?, to)
+    }
+
+    fn remove(&mut self, path: &str) -> io::Result<()> {
+      none_if_missing(fs::remove_file(self.path(path)?)).map(|_| ())
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn exercise(s: &mut dyn Storage) {
+    assert!(s.list("").unwrap().is_empty());
+    assert!(s.list("log/x").unwrap().is_empty());
+    assert_eq!(s.read("a.json").unwrap(), None);
+    s.create_new("a.json", b"{}").unwrap();
+    assert_eq!(
+      s.create_new("a.json", b"[]").unwrap_err().kind(),
+      ErrorKind::AlreadyExists
+    );
+    s.append("log/d/00000000.jsonl", b"one\n").unwrap();
+    s.append("log/d/00000000.jsonl", b"two\n").unwrap();
+    assert_eq!(s.read("log/d/00000000.jsonl").unwrap().unwrap(), b"one\ntwo\n");
+    assert_eq!(s.read_from("log/d/00000000.jsonl", 4).unwrap().unwrap(), b"two\n");
+    assert_eq!(s.read_from("log/d/00000000.jsonl", 99).unwrap().unwrap(), b"");
+    assert_eq!(s.len("log/d/00000000.jsonl").unwrap(), Some(8));
+    assert_eq!(s.len("nope").unwrap(), None);
+    s.replace("snapshots/d.json", b"1").unwrap();
+    s.replace("snapshots/d.json", b"2").unwrap();
+    assert_eq!(s.read("snapshots/d.json").unwrap().unwrap(), b"2");
+    s.create_new("log/d/x.tmp", b"bytes").unwrap();
+    s.rename("log/d/x.tmp", "assets/ab/abcd").unwrap();
+    assert_eq!(s.read("log/d/x.tmp").unwrap(), None);
+    assert_eq!(s.read("assets/ab/abcd").unwrap().unwrap(), b"bytes");
+    let mut root = s.list("").unwrap();
+    root.retain(|n| !n.starts_with('.'));
+    assert_eq!(root, vec!["a.json", "assets", "log", "snapshots"]);
+    assert_eq!(s.list("snapshots").unwrap(), vec!["d.json"]);
+    s.remove("a.json").unwrap();
+    s.remove("a.json").unwrap();
+    assert!(s.append("../x", b"").is_err());
+    assert!(s.append("a//b", b"").is_err());
+  }
+
+  #[test]
+  fn memory_storage() {
+    exercise(&mut MemoryStorage::new());
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
+  fn fs_storage() {
+    let dir = std::env::temp_dir().join(format!("oxnote-storage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    exercise(&mut FsStorage::new(&dir));
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+}

@@ -1,0 +1,210 @@
+//! The operation vocabulary written to the logs, see `docs/superpowers/specs/m2-store.md`.
+
+use oxnote_core::{
+  Anchor, Asset, Block, BlockContent, BlockId, Color, PageId, PdfDocument, Point, SectionGroupId, SectionId, Size,
+  Stroke, StrokeId,
+};
+use serde::{Deserialize, Deserializer, Serialize};
+use uuid::Uuid;
+
+/// A field that can be kept (`None`, absent in JSON), cleared (`Some(None)`, `null`) or set.
+pub type Patch<T> = Option<Option<T>>;
+
+fn patch<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Patch<T>, D::Error> {
+  Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Op {
+  SetNotebook {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    color: Patch<Color>,
+  },
+  CreateGroup {
+    id: SectionGroupId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<SectionGroupId>,
+    pos: String,
+    name: String,
+  },
+  CreateSection {
+    id: SectionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<SectionGroupId>,
+    pos: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    color: Option<Color>,
+  },
+  /// Applies to a group or a section; `parent: null` moves to the top level.
+  UpdateEntry {
+    id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    color: Patch<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    parent: Patch<SectionGroupId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pos: Option<String>,
+  },
+  DeleteEntry {
+    id: Uuid,
+  },
+  CreatePage {
+    id: PageId,
+    section: SectionId,
+    pos: String,
+    title: String,
+    #[serde(default)]
+    level: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+  },
+  UpdatePage {
+    id: PageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    section: Option<SectionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified_ms: Option<i64>,
+  },
+  DeletePage {
+    id: PageId,
+  },
+  CreateBlock {
+    page: PageId,
+    pos: String,
+    block: Block,
+  },
+  UpdateBlock {
+    id: BlockId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<Point>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    size: Patch<Size>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    anchor: Patch<Anchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pos: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<BlockContent>,
+  },
+  DeleteBlock {
+    id: BlockId,
+  },
+  AddStrokes {
+    block: BlockId,
+    strokes: Vec<Stroke>,
+  },
+  RemoveStrokes {
+    block: BlockId,
+    ids: Vec<StrokeId>,
+  },
+  AddAsset {
+    asset: Asset,
+  },
+  PutDocument {
+    document: PdfDocument,
+  },
+}
+
+/// One line of a log segment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+  pub seq: u64,
+  pub clock: u64,
+  /// Wall clock in ms; informational, never used for ordering.
+  pub time: i64,
+  pub op: Op,
+}
+
+/// Total order of all operations: Lamport clock, then device, then the device's sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OrderKey {
+  pub clock: u64,
+  pub device: Uuid,
+  pub seq: u64,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::json;
+
+  #[test]
+  fn wire_format() {
+    let id = Uuid::from_u128(1);
+    let op = Op::UpdateEntry {
+      id,
+      name: Some("Math".into()),
+      color: Some(None),
+      parent: None,
+      pos: None,
+    };
+    let v = serde_json::to_value(&op).unwrap();
+    assert_eq!(
+      v,
+      json!({"type": "update_entry", "id": "00000000-0000-0000-0000-000000000001", "name": "Math", "color": null})
+    );
+    assert_eq!(serde_json::from_value::<Op>(v).unwrap(), op);
+
+    let set = Op::UpdateEntry {
+      id,
+      name: None,
+      color: Some(Some(Color::rgb(1, 2, 3))),
+      parent: Some(Some(SectionGroupId(id))),
+      pos: Some("a0".into()),
+    };
+    let v = serde_json::to_value(&set).unwrap();
+    assert_eq!(v["color"], json!({"r": 1, "g": 2, "b": 3, "a": 255}));
+    assert_eq!(serde_json::from_value::<Op>(v).unwrap(), set);
+
+    let env = Envelope {
+      seq: 12,
+      clock: 40,
+      time: 1_764_845_000_000,
+      op: Op::DeletePage { id: PageId(id) },
+    };
+    assert_eq!(
+      serde_json::to_string(&env).unwrap(),
+      r#"{"seq":12,"clock":40,"time":1764845000000,"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000001"}}"#
+    );
+  }
+
+  #[test]
+  fn floats_survive_the_round_trip() {
+    let block = Block::new(Point::new(0.1, 1.0 / 3.0), BlockContent::Ink(Default::default()));
+    let op = Op::CreateBlock {
+      page: PageId::new(),
+      pos: "a0".into(),
+      block,
+    };
+    let back: Op = serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+    assert_eq!(back, op);
+  }
+
+  #[test]
+  fn order_key_sorts_clock_first() {
+    let k = |clock, device, seq| OrderKey {
+      clock,
+      device: Uuid::from_u128(device),
+      seq,
+    };
+    let mut keys = vec![k(2, 1, 1), k(1, 2, 5), k(1, 1, 9), k(1, 2, 4)];
+    keys.sort();
+    assert_eq!(keys, vec![k(1, 1, 9), k(1, 2, 4), k(1, 2, 5), k(2, 1, 1)]);
+  }
+}

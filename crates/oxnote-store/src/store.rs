@@ -1,0 +1,588 @@
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::io;
+
+use oxnote_core::{AssetSource, ContentHash, Notebook, NotebookId};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::op::{Envelope, Op, OrderKey};
+use crate::segment::parse_segment;
+use crate::state::State;
+use crate::storage::Storage;
+
+/// Version of the folder layout in `oxnote.json`.
+pub const FOLDER_FORMAT: u32 = 1;
+/// A device starts a new log segment once its current one reaches this size.
+pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
+const HEADER: &str = "oxnote.json";
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+  #[error("{path}: {source}")]
+  Io {
+    path: String,
+    #[source]
+    source: io::Error,
+  },
+  #[error("not an oxnote notebook folder (no oxnote.json)")]
+  NotANotebook,
+  #[error("oxnote.json: {0}")]
+  BadHeader(String),
+  #[error("notebook folder format {0} is not supported")]
+  UnsupportedFormat(u32),
+  #[error("there already is a notebook here")]
+  AlreadyExists,
+  #[error("operation cannot be stored: {0}")]
+  InvalidOp(String),
+  #[error(transparent)]
+  Json(#[from] serde_json::Error),
+}
+
+fn io_err(path: &str) -> impl FnOnce(io::Error) -> StoreError + '_ {
+  move |source| StoreError::Io {
+    path: path.to_string(),
+    source,
+  }
+}
+
+/// Something in the folder that was skipped or is incomplete; the rest of the notebook still loads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+  pub path: String,
+  pub message: String,
+}
+
+impl fmt::Display for Warning {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}: {}", self.path, self.message)
+  }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Header {
+  format: u32,
+  notebook: NotebookId,
+}
+
+/// Sequence numbers seen from one device, as sorted inclusive ranges.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SeqSet(Vec<(u64, u64)>);
+
+impl SeqSet {
+  pub fn contains(&self, seq: u64) -> bool {
+    let i = self.0.partition_point(|r| r.1 < seq);
+    self.0.get(i).is_some_and(|r| r.0 <= seq)
+  }
+
+  /// Adds `seq`; false if it was present.
+  pub fn insert(&mut self, seq: u64) -> bool {
+    let i = self.0.partition_point(|r| r.1 < seq);
+    if self.0.get(i).is_some_and(|r| r.0 <= seq) {
+      return false;
+    }
+    let joins_prev = i > 0 && self.0[i - 1].1 + 1 == seq;
+    let joins_next = self.0.get(i).is_some_and(|r| r.0 == seq + 1);
+    match (joins_prev, joins_next) {
+      (true, true) => {
+        self.0[i - 1].1 = self.0[i].1;
+        self.0.remove(i);
+      }
+      (true, false) => self.0[i - 1].1 = seq,
+      (false, true) => self.0[i].0 = seq,
+      (false, false) => self.0.insert(i, (seq, seq)),
+    }
+    true
+  }
+
+  pub fn max(&self) -> Option<u64> {
+    self.0.last().map(|r| r.1)
+  }
+
+  /// Missing ranges between 1 and the highest seq.
+  pub fn gaps(&self) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut next = 1;
+    for &(a, b) in &self.0 {
+      if a > next {
+        out.push((next, a - 1));
+      }
+      next = b.saturating_add(1);
+    }
+    out
+  }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct SegmentRead {
+  offset: u64,
+  lines: usize,
+  #[serde(skip)]
+  torn: bool,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  broken: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+  format: u32,
+  notebook: NotebookId,
+  last: Option<OrderKey>,
+  clock: u64,
+  applied: BTreeMap<Uuid, SeqSet>,
+  segments: BTreeMap<String, SegmentRead>,
+  state: State,
+}
+
+fn segment_path(device: Uuid, n: u32) -> String {
+  format!("log/{device}/{n:08}.jsonl")
+}
+
+fn segment_number(name: &str) -> Option<u32> {
+  let digits = name.strip_suffix(".jsonl")?;
+  (digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()))
+    .then(|| digits.parse().ok())
+    .flatten()
+}
+
+/// `assets/<first two hex digits>/<64 hex digits>`.
+pub fn asset_path(hash: &ContentHash) -> String {
+  let hex = hash.hex();
+  format!("assets/{}/{hex}", &hex[..2])
+}
+
+/// A notebook folder opened by one device. See `docs/superpowers/specs/m2-store.md`.
+pub struct Store<S: Storage> {
+  storage: S,
+  device: Uuid,
+  notebook: NotebookId,
+  state: State,
+  last: Option<OrderKey>,
+  clock: u64,
+  applied: BTreeMap<Uuid, SeqSet>,
+  segments: BTreeMap<String, SegmentRead>,
+  own_segment: u32,
+  own_size: u64,
+  next_seq: u64,
+  segment_limit: u64,
+  events: Vec<Warning>,
+}
+
+type NewOp = (OrderKey, Option<Op>);
+
+impl<S: Storage> Store<S> {
+  /// Start a new, empty notebook in `storage`. Fails if it already holds one.
+  pub fn create(mut storage: S, notebook: NotebookId, device: Uuid) -> Result<Self, StoreError> {
+    let header = serde_json::to_vec(&Header {
+      format: FOLDER_FORMAT,
+      notebook,
+    })?;
+    storage.create_new(HEADER, &header).map_err(|e| match e.kind() {
+      io::ErrorKind::AlreadyExists => StoreError::AlreadyExists,
+      _ => io_err(HEADER)(e),
+    })?;
+    Ok(Self::empty(storage, notebook, device))
+  }
+
+  /// Open an existing notebook as `device` (the device whose log new operations go to). Reads every log, or the
+  /// newest usable snapshot plus what came after it.
+  pub fn open(storage: S, device: Uuid) -> Result<Self, StoreError> {
+    let bytes = storage
+      .read(HEADER)
+      .map_err(io_err(HEADER))?
+      .ok_or(StoreError::NotANotebook)?;
+    let header: Header = serde_json::from_slice(&bytes).map_err(|e| StoreError::BadHeader(e.to_string()))?;
+    if header.format != FOLDER_FORMAT {
+      return Err(StoreError::UnsupportedFormat(header.format));
+    }
+    let mut store = Self::empty(storage, header.notebook, device);
+    let from_snapshot = store.load_snapshot()?;
+    let new = store.read_new()?;
+    if from_snapshot && new.iter().any(|(k, _)| store.last.is_some_and(|last| *k <= last)) {
+      store.replay_all()?;
+    } else {
+      store.apply_sorted(new);
+    }
+    store.init_own_log()?;
+    Ok(store)
+  }
+
+  fn empty(storage: S, notebook: NotebookId, device: Uuid) -> Self {
+    Self {
+      storage,
+      device,
+      notebook,
+      state: State::default(),
+      last: None,
+      clock: 0,
+      applied: BTreeMap::new(),
+      segments: BTreeMap::new(),
+      own_segment: 0,
+      own_size: 0,
+      next_seq: 1,
+      segment_limit: DEFAULT_SEGMENT_LIMIT,
+      events: Vec::new(),
+    }
+  }
+
+  /// Segment size limit in bytes (tests use small ones).
+  pub fn set_segment_limit(&mut self, bytes: u64) {
+    self.segment_limit = bytes.max(1);
+  }
+
+  pub fn device(&self) -> Uuid {
+    self.device
+  }
+
+  pub fn notebook_id(&self) -> NotebookId {
+    self.notebook
+  }
+
+  pub fn storage(&self) -> &S {
+    &self.storage
+  }
+
+  pub fn storage_mut(&mut self) -> &mut S {
+    &mut self.storage
+  }
+
+  pub fn into_storage(self) -> S {
+    self.storage
+  }
+
+  /// The replay state (items with order keys and tombstones).
+  pub fn state(&self) -> &State {
+    &self.state
+  }
+
+  /// Order key of a group, section, page or block, for computing a neighbour's key with [`crate::key_between`].
+  pub fn pos(&self, id: Uuid) -> Option<&str> {
+    self.state.pos(id)
+  }
+
+  /// The notebook as of all operations applied so far.
+  pub fn notebook(&self) -> Notebook {
+    self.state.materialize(self.notebook)
+  }
+
+  /// Number of operations applied (including skipped unknown ones).
+  pub fn op_count(&self) -> u64 {
+    self
+      .applied
+      .values()
+      .flat_map(|s| s.0.iter())
+      .map(|r| r.1 - r.0 + 1)
+      .sum()
+  }
+
+  /// Everything currently skipped or incomplete: torn tails, broken segments, missing sequence ranges, plus
+  /// one-off events such as an unusable snapshot.
+  pub fn warnings(&self) -> Vec<Warning> {
+    let mut out = self.events.clone();
+    for (path, seg) in &self.segments {
+      if let Some(b) = &seg.broken {
+        out.push(Warning {
+          path: path.clone(),
+          message: format!("unreadable, rest of the segment skipped: {b}"),
+        });
+      } else if seg.torn {
+        out.push(Warning {
+          path: path.clone(),
+          message: "last line incomplete (still syncing?)".into(),
+        });
+      }
+    }
+    for (device, seqs) in &self.applied {
+      for (a, b) in seqs.gaps() {
+        out.push(Warning {
+          path: format!("log/{device}"),
+          message: format!("operations {a} to {b} missing (segment not synced yet?)"),
+        });
+      }
+    }
+    out
+  }
+
+  /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
+  pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
+    let mut buf = Vec::new();
+    let mut pending: Vec<NewOp> = Vec::new();
+    for op in ops {
+      let key = OrderKey {
+        clock: self.clock + 1,
+        device: self.device,
+        seq: self.next_seq,
+      };
+      let env = Envelope {
+        seq: key.seq,
+        clock: key.clock,
+        time: now_ms,
+        op,
+      };
+      let mut line = serde_json::to_vec(&env)?;
+      check_round_trip(&line, &env)?;
+      line.push(b'\n');
+      if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit {
+        self.flush(&mut buf, &mut pending)?;
+      }
+      if buf.is_empty() && self.own_size >= self.segment_limit {
+        self.own_segment += 1;
+        self.own_size = 0;
+      }
+      buf.extend_from_slice(&line);
+      self.clock = key.clock;
+      self.next_seq += 1;
+      pending.push((key, Some(env.op)));
+    }
+    self.flush(&mut buf, &mut pending)
+  }
+
+  fn flush(&mut self, buf: &mut Vec<u8>, pending: &mut Vec<NewOp>) -> Result<(), StoreError> {
+    if buf.is_empty() {
+      return Ok(());
+    }
+    let path = segment_path(self.device, self.own_segment);
+    self.storage.append(&path, buf).map_err(io_err(&path))?;
+    self.own_size += buf.len() as u64;
+    let seg = self.segments.entry(path).or_default();
+    seg.offset += buf.len() as u64;
+    seg.lines += pending.len();
+    buf.clear();
+    self.apply_sorted(std::mem::take(pending));
+    Ok(())
+  }
+
+  /// Read what other devices wrote since the last read. Returns the number of new operations. Incremental while
+  /// they all sort after what is applied, a full replay otherwise.
+  pub fn refresh(&mut self) -> Result<usize, StoreError> {
+    let new = self.read_new()?;
+    let n = new.len();
+    if new.iter().any(|(k, _)| self.last.is_some_and(|last| *k <= last)) {
+      self.replay_all()?;
+    } else {
+      self.apply_sorted(new);
+    }
+    Ok(n)
+  }
+
+  /// Store asset bytes under their hash (no-op if present) and return the hash. Register the metadata with an
+  /// [`Op::AddAsset`].
+  pub fn put_asset(&mut self, data: &[u8]) -> Result<ContentHash, StoreError> {
+    let hash = ContentHash::of(data);
+    let dest = asset_path(&hash);
+    if self.storage.len(&dest).map_err(io_err(&dest))? == Some(data.len() as u64) {
+      return Ok(hash);
+    }
+    let tmp = format!("log/{}/{}.tmp", self.device, hash.hex());
+    self.storage.remove(&tmp).map_err(io_err(&tmp))?;
+    self.storage.create_new(&tmp, data).map_err(io_err(&tmp))?;
+    self.storage.rename(&tmp, &dest).map_err(io_err(&dest))?;
+    Ok(hash)
+  }
+
+  /// Asset bytes, `None` if they have not arrived (or are incomplete).
+  pub fn asset_bytes(&self, hash: &ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
+    let path = asset_path(hash);
+    let data = self.storage.read(&path).map_err(io_err(&path))?;
+    Ok(data.filter(|d| ContentHash::of(d) == *hash))
+  }
+
+  /// Write this device's snapshot (a cache for faster opening; never the source of truth).
+  pub fn write_snapshot(&mut self) -> Result<(), StoreError> {
+    let snap = Snapshot {
+      format: FOLDER_FORMAT,
+      notebook: self.notebook,
+      last: self.last,
+      clock: self.clock,
+      applied: self.applied.clone(),
+      segments: self.segments.clone(),
+      state: self.state.clone(),
+    };
+    let path = format!("snapshots/{}.json", self.device);
+    let data = serde_json::to_vec(&snap)?;
+    self.storage.replace(&path, &data).map_err(io_err(&path))
+  }
+
+  fn load_snapshot(&mut self) -> Result<bool, StoreError> {
+    let own = format!("{}.json", self.device);
+    let mut names = self.storage.list("snapshots").map_err(io_err("snapshots"))?;
+    names.retain(|n| n.ends_with(".json") && n.len() == 41);
+    names.sort_by_key(|n| *n != own);
+    for name in names {
+      let path = format!("snapshots/{name}");
+      let Some(data) = self.storage.read(&path).map_err(io_err(&path))? else {
+        continue;
+      };
+      match serde_json::from_slice::<Snapshot>(&data) {
+        Ok(s) if s.format == FOLDER_FORMAT && s.notebook == self.notebook => {
+          self.state = s.state;
+          self.last = s.last;
+          self.clock = s.clock;
+          self.applied = s.applied;
+          self.segments = s.segments;
+          return Ok(true);
+        }
+        Ok(_) => self.event(&path, "snapshot of another notebook or format, ignored"),
+        Err(e) => self.event(&path, &format!("unreadable snapshot ignored: {e}")),
+      }
+    }
+    Ok(false)
+  }
+
+  fn event(&mut self, path: &str, message: &str) {
+    let w = Warning {
+      path: path.into(),
+      message: message.into(),
+    };
+    if !self.events.contains(&w) {
+      self.events.push(w);
+    }
+  }
+
+  fn replay_all(&mut self) -> Result<(), StoreError> {
+    self.state = State::default();
+    self.last = None;
+    self.applied.clear();
+    self.segments.clear();
+    let new = self.read_new()?;
+    self.apply_sorted(new);
+    Ok(())
+  }
+
+  /// Every complete line not read yet, from all devices' segments.
+  fn read_new(&mut self) -> Result<Vec<NewOp>, StoreError> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(Uuid, u64)> = HashSet::new();
+    for dir in self.storage.list("log").map_err(io_err("log"))? {
+      let Ok(device) = Uuid::parse_str(&dir) else { continue };
+      if device.to_string() != dir {
+        continue;
+      }
+      let dir_path = format!("log/{dir}");
+      let mut names: Vec<(u32, String)> = self
+        .storage
+        .list(&dir_path)
+        .map_err(io_err(&dir_path))?
+        .into_iter()
+        .filter_map(|n| Some((segment_number(&n)?, n)))
+        .collect();
+      names.sort();
+      for (_, name) in names {
+        let path = format!("{dir_path}/{name}");
+        self.read_segment(device, &path, &mut out, &mut seen)?;
+      }
+    }
+    out.sort_by_key(|(k, _)| *k);
+    Ok(out)
+  }
+
+  fn read_segment(
+    &mut self,
+    device: Uuid,
+    path: &str,
+    out: &mut Vec<NewOp>,
+    seen: &mut HashSet<(Uuid, u64)>,
+  ) -> Result<(), StoreError> {
+    let seg = self.segments.get(path).cloned().unwrap_or_default();
+    if seg.broken.is_some() {
+      return Ok(());
+    }
+    let len = self.storage.len(path).map_err(io_err(path))?.unwrap_or(0);
+    if len < seg.offset {
+      self.event(path, "segment shrank (replaced by an older copy?), not read again");
+      return Ok(());
+    }
+    if len == seg.offset {
+      return Ok(());
+    }
+    let Some(data) = self.storage.read_from(path, seg.offset).map_err(io_err(path))? else {
+      return Ok(());
+    };
+    let parsed = parse_segment(&data, seg.lines + 1);
+    let lines = data[..parsed.consumed].iter().filter(|&&b| b == b'\n').count();
+    self.segments.insert(
+      path.to_string(),
+      SegmentRead {
+        offset: seg.offset + parsed.consumed as u64,
+        lines: seg.lines + lines,
+        torn: parsed.torn,
+        broken: parsed.broken.map(|(line, e)| format!("line {line}: {e}")),
+      },
+    );
+    for s in &parsed.skipped {
+      self.event(path, &format!("line {}: operation skipped: {}", s.line, s.error));
+    }
+    let all = parsed.ops.into_iter().map(|e| (e.seq, e.clock, Some(e.op)));
+    let all = all.chain(parsed.skipped.into_iter().map(|s| (s.seq, s.clock, None)));
+    for (seq, clock, op) in all {
+      if self.applied.get(&device).is_some_and(|s| s.contains(seq)) || !seen.insert((device, seq)) {
+        self.event(
+          path,
+          &format!("operation {seq} appears twice (device id shared?), copy ignored"),
+        );
+        continue;
+      }
+      self.clock = self.clock.max(clock);
+      out.push((OrderKey { clock, device, seq }, op));
+    }
+    Ok(())
+  }
+
+  fn apply_sorted(&mut self, ops: Vec<NewOp>) {
+    for (key, op) in ops {
+      if let Some(op) = op {
+        self.state.apply(&op);
+      }
+      self.applied.entry(key.device).or_default().insert(key.seq);
+      self.clock = self.clock.max(key.clock);
+      self.last = Some(self.last.map_or(key, |l| l.max(key)));
+    }
+  }
+
+  fn init_own_log(&mut self) -> Result<(), StoreError> {
+    let dir = format!("log/{}", self.device);
+    let last = self
+      .storage
+      .list(&dir)
+      .map_err(io_err(&dir))?
+      .iter()
+      .filter_map(|n| segment_number(n))
+      .max();
+    self.next_seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0) + 1;
+    let Some(n) = last else { return Ok(()) };
+    let path = segment_path(self.device, n);
+    let size = self.storage.len(&path).map_err(io_err(&path))?.unwrap_or(0);
+    let seg = self.segments.get(&path);
+    // after a crash mid-write the last line is torn; appending to it would corrupt the next line too
+    let damaged = seg.is_none_or(|s| s.torn || s.broken.is_some() || s.offset != size);
+    if (damaged && size > 0) || size >= self.segment_limit {
+      self.own_segment = n + 1;
+      self.own_size = 0;
+    } else {
+      self.own_segment = n;
+      self.own_size = size;
+    }
+    Ok(())
+  }
+}
+
+/// serde_json writes non-finite floats as `null`, which would not read back; such ops are refused up front.
+fn check_round_trip(line: &[u8], env: &Envelope) -> Result<(), StoreError> {
+  if line.windows(4).any(|w| w == b"null") {
+    let back: Envelope = serde_json::from_slice(line).map_err(|e| StoreError::InvalidOp(e.to_string()))?;
+    if back != *env {
+      return Err(StoreError::InvalidOp(
+        "does not survive serialization (NaN or infinite number?)".into(),
+      ));
+    }
+  }
+  Ok(())
+}
+
+impl<S: Storage> AssetSource for Store<S> {
+  fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
+    Store::asset_bytes(self, hash).ok().flatten().map(Cow::Owned)
+  }
+}

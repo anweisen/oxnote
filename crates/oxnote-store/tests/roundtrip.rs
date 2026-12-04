@@ -1,0 +1,110 @@
+//! Every importable OneNote sample under `testdata/` -> store -> reopen gives the imported notebook back.
+
+use std::path::{Path, PathBuf};
+
+use oxnote_core::{AssetStore, Notebook};
+use oxnote_import_one::{Import, import_path};
+use oxnote_store::{FsStorage, MemoryStorage, Storage, Store, ops_for_notebook};
+use uuid::Uuid;
+
+const DEVICE: Uuid = Uuid::from_u128(0xd1);
+
+fn testdata() -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata")
+}
+
+fn samples() -> Vec<PathBuf> {
+  let root = testdata();
+  let mut out: Vec<PathBuf> = [
+    "onenote-rs/New Section 1.one",
+    "onenote-rs/handwriting_recognition.one",
+    "onenote-rs/New Section Group",
+    "interop/OneWithFileData.one",
+    "joplin-converter/Printout.one",
+    "joplin-converter/ink.one",
+  ]
+  .iter()
+  .map(|r| root.join(r))
+  .collect();
+  collect(&root.join("fetched"), &mut out);
+  out
+}
+
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) {
+  let Ok(entries) = std::fs::read_dir(dir) else { return };
+  let mut paths: Vec<PathBuf> = entries.map(|e| e.unwrap().path()).collect();
+  paths.sort();
+  for path in paths {
+    if path.is_dir() {
+      collect(&path, out);
+    } else if path.extension().is_some_and(|e| e == "one" || e == "onetoc2") {
+      out.push(path);
+    }
+  }
+}
+
+fn import_into<S: Storage>(storage: S, imp: &Import) -> Store<S> {
+  let mut store = Store::create(storage, imp.notebook.id, DEVICE).unwrap();
+  store.set_segment_limit(64 * 1024);
+  for asset in imp.notebook.assets.values() {
+    if let Some(data) = imp.assets.get(&asset.hash) {
+      assert_eq!(store.put_asset(data).unwrap(), asset.hash);
+    }
+  }
+  store.apply(ops_for_notebook(&imp.notebook), 1_000).unwrap();
+  store
+}
+
+fn check(path: &Path, imp: &Import, store: &Store<impl Storage>, what: &str) {
+  let nb: Notebook = store.notebook();
+  assert!(nb == imp.notebook, "{}: {what} differs from the import", path.display());
+  assert!(
+    store.warnings().is_empty(),
+    "{}: {:?}",
+    path.display(),
+    store.warnings()
+  );
+  for asset in imp.notebook.assets.values() {
+    let expected = imp.assets.get(&asset.hash);
+    let got = store.asset_bytes(&asset.hash).unwrap();
+    assert_eq!(got.as_deref(), expected, "{}: asset {}", path.display(), asset.hash);
+  }
+}
+
+#[test]
+fn memory_storage_round_trip() {
+  for path in samples() {
+    let imp = import_path(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let store = import_into(MemoryStorage::new(), &imp);
+    check(&path, &imp, &store, "applied state");
+    let reopened = Store::open(store.into_storage(), DEVICE).unwrap();
+    check(&path, &imp, &reopened, "reopened store");
+  }
+}
+
+#[test]
+fn fs_storage_round_trip_with_snapshot() {
+  let base = std::env::temp_dir().join(format!("oxnote-store-roundtrip-{}", std::process::id()));
+  for (i, path) in samples().iter().enumerate() {
+    let imp = import_path(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let dir = base.join(format!("{i}.oxnote"));
+    let mut store = import_into(FsStorage::new(&dir), &imp);
+    // reopen from the logs, as another device that has no snapshot
+    let other = Store::open(FsStorage::new(&dir), Uuid::from_u128(0xd2)).unwrap();
+    check(path, &imp, &other, "log replay");
+    store.write_snapshot().unwrap();
+    let from_snapshot = Store::open(FsStorage::new(&dir), DEVICE).unwrap();
+    check(path, &imp, &from_snapshot, "snapshot");
+    assert_eq!(from_snapshot.op_count(), other.op_count());
+  }
+  std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn reimport_is_idempotent() {
+  let path = testdata().join("onenote-rs/New Section Group");
+  let imp = import_path(&path).unwrap();
+  let mut store = import_into(MemoryStorage::new(), &imp);
+  store.apply(ops_for_notebook(&imp.notebook), 2_000).unwrap();
+  check(&path, &imp, &store, "second import");
+}

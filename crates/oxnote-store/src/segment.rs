@@ -1,0 +1,143 @@
+//! Parsing one log segment (JSON Lines), tolerant of a tail that is still being synced.
+
+use serde::Deserialize;
+use serde::de::IgnoredAny;
+
+use crate::op::Envelope;
+
+/// A line whose envelope parsed but whose operation did not (an unknown type from a newer version, or a bad
+/// field): its `seq` still counts, the operation is skipped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkippedOp {
+  pub seq: u64,
+  pub clock: u64,
+  pub line: usize,
+  pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedSegment {
+  pub ops: Vec<Envelope>,
+  pub skipped: Vec<SkippedOp>,
+  /// Bytes up to the end of the last line that was taken; a later read continues here.
+  pub consumed: usize,
+  /// The rest after `consumed` is an unterminated or unreadable last line, probably still uploading.
+  pub torn: bool,
+  /// A line in the middle did not parse: the segment is broken from there on (1-based line number, error).
+  pub broken: Option<(usize, String)>,
+}
+
+#[derive(Deserialize)]
+struct RawEnvelope {
+  seq: u64,
+  clock: u64,
+  #[allow(dead_code)]
+  time: i64,
+  #[allow(dead_code)]
+  op: IgnoredAny,
+}
+
+/// Parses `data`, the part of a segment after `first_line - 1` lines that were already read.
+pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
+  let mut out = ParsedSegment::default();
+  let mut start = 0;
+  let mut line_no = first_line;
+  while start < data.len() {
+    let Some(len) = data[start..].iter().position(|&b| b == b'\n') else {
+      out.torn = true;
+      break;
+    };
+    let line = &data[start..start + len];
+    let end = start + len + 1;
+    let line_trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+    if line_trimmed.iter().all(u8::is_ascii_whitespace) {
+      start = end;
+      out.consumed = end;
+      line_no += 1;
+      continue;
+    }
+    match serde_json::from_slice::<Envelope>(line_trimmed) {
+      Ok(env) => out.ops.push(env),
+      Err(op_error) => match serde_json::from_slice::<RawEnvelope>(line_trimmed) {
+        Ok(raw) => out.skipped.push(SkippedOp {
+          seq: raw.seq,
+          clock: raw.clock,
+          line: line_no,
+          error: op_error.to_string(),
+        }),
+        Err(e) => {
+          if end == data.len() {
+            out.torn = true;
+          } else {
+            out.broken = Some((line_no, e.to_string()));
+          }
+          break;
+        }
+      },
+    }
+    start = end;
+    out.consumed = end;
+    line_no += 1;
+  }
+  out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const A: &str =
+    r#"{"seq":1,"clock":1,"time":0,"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000001"}}"#;
+  const B: &str =
+    r#"{"seq":2,"clock":5,"time":0,"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000002"}}"#;
+
+  #[test]
+  fn complete_lines() {
+    let data = format!("{A}\n\n{B}\n");
+    let p = parse_segment(data.as_bytes(), 1);
+    assert_eq!(p.ops.len(), 2);
+    assert_eq!(p.consumed, data.len());
+    assert!(!p.torn && p.broken.is_none());
+  }
+
+  #[test]
+  fn torn_tail_is_not_consumed() {
+    let data = format!("{A}\n{}", &B[..30]);
+    let p = parse_segment(data.as_bytes(), 1);
+    assert_eq!(p.ops.len(), 1);
+    assert_eq!(p.consumed, A.len() + 1);
+    assert!(p.torn);
+    // a complete but unreadable last line is treated the same (zero-filled upload)
+    let data = format!("{A}\n\0\0\0\n");
+    let p = parse_segment(data.as_bytes(), 1);
+    assert_eq!((p.ops.len(), p.consumed, p.torn), (1, A.len() + 1, true));
+  }
+
+  #[test]
+  fn bad_line_in_the_middle_breaks_the_segment() {
+    let data = format!("{A}\nnot json\n{B}\n");
+    let p = parse_segment(data.as_bytes(), 1);
+    assert_eq!(p.ops.len(), 1);
+    assert_eq!(p.broken.as_ref().map(|b| b.0), Some(2));
+    assert!(!p.torn);
+  }
+
+  #[test]
+  fn unknown_op_is_skipped_but_counted() {
+    let data = format!(
+      "{A}\n{}\n{B}\n",
+      r#"{"seq":7,"clock":3,"time":0,"op":{"type":"teleport"}}"#
+    );
+    let p = parse_segment(data.as_bytes(), 10);
+    assert_eq!(p.ops.len(), 2);
+    assert_eq!(p.skipped.len(), 1);
+    assert_eq!((p.skipped[0].seq, p.skipped[0].line), (7, 11));
+    assert_eq!(p.consumed, data.len());
+  }
+
+  #[test]
+  fn crlf_lines() {
+    let data = format!("{A}\r\n{B}\r\n");
+    assert_eq!(parse_segment(data.as_bytes(), 1).ops.len(), 2);
+  }
+}

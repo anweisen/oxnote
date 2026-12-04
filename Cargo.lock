@@ -447,6 +447,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxnote-store"
+version = "0.1.0"
+dependencies = [
+ "oxnote-core",
+ "oxnote-import-one",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
