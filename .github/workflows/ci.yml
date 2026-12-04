@@ -63,8 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: wasm
-      # The importer reads files through onenote_parser's native file system and is not built for the web yet.
-      - run: cargo build -p oxnote-core -p oxnote-export --target wasm32-unknown-unknown
+      - run: cargo build -p oxnote-core -p oxnote-export -p oxnote-import-one --target wasm32-unknown-unknown
 
   deny:
     name: cargo deny (licenses, advisories, sources)
