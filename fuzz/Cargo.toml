@@ -12,6 +12,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 oxnote-import-one = { path = "../crates/oxnote-import-one" }
 oxnote-export = { path = "../crates/oxnote-export" }
+oxnote-store = { path = "../crates/oxnote-store" }
+uuid = "1"
 
 # Separate workspace: cargo-fuzz needs nightly and sanitizer flags the main workspace must not inherit.
 [workspace]
@@ -27,6 +29,13 @@ bench = false
 [[bin]]
 name = "import_notebook"
 path = "fuzz_targets/import_notebook.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_segment"
+path = "fuzz_targets/replay_segment.rs"
 test = false
 doc = false
 bench = false

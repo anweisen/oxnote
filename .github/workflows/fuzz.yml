@@ -23,6 +23,8 @@ jobs:
             seeds: "*.one"
           - target: import_notebook
             seeds: "*.onetoc2"
+          - target: replay_segment
+            seeds: "*.jsonl"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -36,6 +38,15 @@ jobs:
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
           find testdata -name '${{ matrix.seeds }}' -size -20M -exec cp {} fuzz/corpus/${{ matrix.target }}/ \;
+      - name: seed corpus from notebook folders
+        if: matrix.target == 'replay_segment'
+        run: |
+          mkdir -p fuzz/corpus/replay_segment
+          for f in "testdata/onenote-rs/New Section Group" testdata/joplin-converter/ink.one testdata/interop/OneWithFileData.one; do
+            out="$RUNNER_TEMP/seed-$(basename "$f" | tr ' ' _).oxnote"
+            cargo run -q -p oxnote-cli -- import "$f" "$out" --device 6f786e6f-7465-4000-8000-000000000001
+            for seg in "$out"/log/*/*.jsonl; do cp "$seg" "fuzz/corpus/replay_segment/$(basename "$out")-$(basename "$seg")"; done
+          done
       # The prebuilt cargo-fuzz is a musl binary and would default to the musl target, which sanitizers reject.
       - name: fuzz
         run: >
