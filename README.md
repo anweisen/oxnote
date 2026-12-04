@@ -2,8 +2,8 @@
 
 A handwriting-first note app in Rust, meant to replace OneNote: notebooks with sections and pages, where every page
 is an unbounded canvas of positioned text, images, ink, attachments and PDF pages. It reads existing OneNote
-notebooks. The GPU canvas and the app shells come later; this repository currently holds the data model, the OneNote
-importer, the notebook folder store, exporters and a command-line tool.
+notebooks. This repository holds the data model, the OneNote importer, the notebook folder store, exporters, the
+wgpu page renderer and a command-line tool; the app shells come next.
 
 ## Crates
 
@@ -13,10 +13,11 @@ importer, the notebook folder store, exporters and a command-line tool.
 | `crates/oxnote-import-one` | Converts [`onenote_parser`](https://crates.io/crates/onenote_parser) output into the core model. All OneNote-specific code lives here. |
 | `crates/oxnote-export` | Writes a notebook, section or page as JSON (the core model), Markdown, or HTML. |
 | `crates/oxnote-store` | The notebook folder: per-device append-only operation logs, content-addressed assets, a deterministic merge of all devices' logs, compact ink encoding, snapshots in a local cache. Works on any synced folder; builds for the web (in-memory storage). |
-| `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert` and `probe`. |
+| `crates/oxnote-canvas` | Renders one page with wgpu: ink (instanced segments, round caps, pressure width, translucent highlighter layer), rich text (cosmic-text/glyphon: runs, lists, tags, tables), images and PDF previews as textures, attachments, placeholders for missing assets, pan and zoom. No windowing; hosts pass a device, queue and target. Builds for the web. |
+| `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 
-Planned: `ink` (stroke smoothing, hit testing, eraser), `canvas` (wgpu renderer), and
-shells: GPUI on desktop, SwiftUI on iPad, WASM on the web.
+Planned: `oxnote-desktop` (GPUI shell, M3), `ink` (stroke smoothing, hit testing, eraser), and shells: SwiftUI on
+iPad, WASM on the web.
 
 ## Model notes
 
@@ -73,7 +74,7 @@ Known gaps:
 
 ## Commands
 
-Rust 1.88 or newer (edition 2024).
+Rust 1.89 or newer (edition 2024).
 
 ```sh
 cargo build
@@ -87,11 +88,19 @@ cargo run -p oxnote-cli -- info "testdata/onenote-rs/New Section Group/Open Note
 cargo run -p oxnote-cli -- convert testdata/onenote-rs/handwriting_recognition.one --to html --out /tmp/oxnote-html
 
 cargo run -p oxnote-cli -- import "testdata/onenote-rs/New Section Group" /tmp/Notes.oxnote
-cargo run -p oxnote-cli -- info /tmp/Notes.oxnote         # info, convert and probe read notebook folders too
+cargo run -p oxnote-cli -- info /tmp/Notes.oxnote         # info, convert, probe and render read notebook folders too
+cargo run -p oxnote-cli -- render testdata/joplin-converter/ink.one --page 1 --out /tmp/page.png --zoom 2
 ```
 
 `oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
 exist or be empty. It writes a snapshot into the cache; `info`, `convert` and `probe` read it if it fits the folder.
+
+`oxnote render <input> --page <n or title> --out page.png [--zoom 1] [--margin 18] [--bundled-font]` draws one
+page with the canvas, headless, and prints upload and frame times. The page is a 1-based number in `info` order or a
+title (exact, else a unique case-insensitive substring). Zoom 1 is 96 dpi; pages larger than the GPU's texture limit
+are scaled down. `--bundled-font` ignores installed fonts, so the output is the same on every machine. It needs a GPU
+adapter: any Vulkan, Metal, DX12 or GL device, or a software one such as Mesa llvmpipe (`mesa-vulkan-drivers`);
+`WGPU_BACKEND=vulkan` picks a backend.
 
 `oxnote probe <path>` prints a reader-neutral JSON summary used by the OneNote test harness
 ([tools/onenote-harness](tools/onenote-harness/README.md)), which checks every `.one` reader and writer against
@@ -105,20 +114,38 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 | What | Where | Runs |
 |---|---|---|
-| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.88 |
+| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.89 |
 | snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | store: OneNote samples round trip, conflict rules, torn/missing segments, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
 | `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
 | fuzzing the importer, exporters, store log replay and the compact stroke decoder | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| canvas geometry: segment expansion, anchors, view transform, text layout boxes, tables, image downscale | `crates/oxnote-canvas/src` | `cargo test`, no GPU |
+| canvas golden images (ink, rich text, table, images/files/PDF previews, anchors + zoom, a `testdata/` page) | `crates/oxnote-canvas/tests/golden.rs`, PNGs in `tests/golden/` | `cargo test` with Mesa llvmpipe, else skipped; CI Linux installs lavapipe and sets `OXNOTE_REQUIRE_GPU=1`; `OXNOTE_UPDATE_GOLDEN=1` rewrites them |
+| `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
-| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 
 ## Test data
 
 `testdata/` holds a few vendored OneNote files from onenote.rs, Microsoft's Interop-TestSuites and Joplin, each under
 its own license; see [testdata/README.md](testdata/README.md).
+
+## Canvas
+
+`oxnote-canvas` draws a page in this order: background, highlighter ink (its own layer, so overlapping highlighter
+strokes do not darken each other), then every block in page order (later blocks on top). Page content is uploaded once
+per `set_page`; a frame only re-lays glyphs for the visible text. Lengths stay in points; `View { size_px, scale, zoom,
+origin, background }` maps them to pixels (`scale` = display scale * 96/72). Text uses fonts a page names if they are
+installed, otherwise the bundled Noto Sans; checkbox tags draw as a box, other tags as a dot, a bullet glyph no font
+has (Wingdings) as U+2022. Images are decoded on `set_page` with the `image` crate (PNG, JPEG, GIF, BMP, TIFF,
+WebP), downscaled to 4096 px and mipmapped; EMF/WMF and missing assets draw a grey placeholder. PDF pages draw their
+preview image or a labelled placeholder (no PDF rasterizer yet). `render_to_rgba` does not work on the web (it blocks
+on the readback).
+
+The bundled font is Noto Sans (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1, `fonts/OFL.txt`). The
+OFL allows bundling the font with software under any license; the font files themselves stay under the OFL.
 
 ## License
 

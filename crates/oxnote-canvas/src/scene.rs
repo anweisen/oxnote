@@ -1,0 +1,943 @@
+//! Turns a page into draw lists, GPU-free: resolved block positions, ink segments, rectangles, laid-out text and
+//! image quads, in drawing order. Everything is in page points.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use glyphon::cosmic_text::Align;
+use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
+use oxnote_core::{
+  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, ListKind, Notebook, Page,
+  Paragraph, Point, Rect, Size, Table, Tag, TextItem,
+};
+
+use crate::fonts::Fonts;
+use crate::shape::{self, Shape, rgba};
+
+pub const DEFAULT_FONT_SIZE: f32 = 11.0;
+pub const LINE_HEIGHT: f32 = 1.2;
+pub const PARAGRAPH_GAP: f32 = 2.0;
+pub const INDENT: f32 = 18.0;
+pub const MARKER_WIDTH: f32 = 18.0;
+pub const TAG_WIDTH: f32 = 15.0;
+pub const CELL_PADDING: f32 = 4.0;
+pub const BORDER_WIDTH: f32 = 0.75;
+/// Column width of a table without stored widths in a block without a wrap width.
+pub const DEFAULT_COLUMN: f32 = 120.0;
+pub const FILE_BOX_HEIGHT: f32 = 26.0;
+/// Size of a PDF page whose size is unknown (US Letter).
+pub const DEFAULT_PDF_PAGE: Size = Size {
+  width: 612.0,
+  height: 792.0,
+};
+/// Size of a missing image without a stored size.
+pub const PLACEHOLDER_IMAGE: Size = Size {
+  width: 96.0,
+  height: 72.0,
+};
+/// Points per image pixel when an image has no display size (96 dpi).
+pub const PT_PER_IMAGE_PX: f32 = 0.75;
+
+const TEXT_COLOR: Color = Color::rgb(0, 0, 0);
+const LINK_COLOR: Color = Color::rgb(5, 99, 193);
+const FRAME: Color = Color::rgb(170, 170, 170);
+const PLACEHOLDER_FILL: Color = Color::rgb(236, 236, 236);
+const PLACEHOLDER_MARK: Color = Color::rgb(190, 190, 190);
+const FILE_FILL: Color = Color::rgb(245, 245, 245);
+const TAG_COLOR: Color = Color::rgb(230, 140, 20);
+const CHECK_COLOR: Color = Color::rgb(40, 120, 60);
+
+/// A decoded image: its texture index and pixel size.
+#[derive(Clone, Copy, Debug)]
+pub struct ImageInfo {
+  pub texture: usize,
+  pub size_px: (u32, u32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cmd {
+  Shapes(Range<u32>),
+  Image(usize),
+  Text(Range<usize>),
+}
+
+pub struct TextBox {
+  pub buffer: Buffer,
+  pub origin: Point,
+  pub size: Size,
+}
+
+impl TextBox {
+  pub fn rect(&self) -> Rect {
+    Rect {
+      origin: self.origin,
+      size: self.size,
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageQuad {
+  pub rect: Rect,
+  pub texture: usize,
+}
+
+#[derive(Default)]
+pub struct Scene {
+  pub shapes: Vec<Shape>,
+  /// Highlighter ink, drawn first into its own layer.
+  pub highlighter: Vec<Shape>,
+  pub texts: Vec<TextBox>,
+  pub images: Vec<ImageQuad>,
+  pub cmds: Vec<Cmd>,
+  pub bounds: Option<Rect>,
+  /// Resolved page rectangle of every top-level block.
+  pub blocks: HashMap<BlockId, Rect>,
+}
+
+/// Absolute origin of every block: its position, plus the origin of what it is anchored to.
+pub fn resolve_origins(page: &Page) -> HashMap<BlockId, Point> {
+  let by_id: HashMap<BlockId, &Block> = page.blocks.iter().map(|b| (b.id, b)).collect();
+  let mut out = HashMap::new();
+  for block in &page.blocks {
+    resolve(block, &by_id, page, &mut out, 0);
+  }
+  out
+}
+
+fn resolve(
+  block: &Block,
+  by_id: &HashMap<BlockId, &Block>,
+  page: &Page,
+  out: &mut HashMap<BlockId, Point>,
+  depth: usize,
+) -> Point {
+  if let Some(p) = out.get(&block.id) {
+    return *p;
+  }
+  let target = match block.anchor {
+    _ if depth > 32 => None,
+    None => None,
+    Some(Anchor::Block { block: id }) => by_id.get(&id).copied().filter(|b| b.id != block.id),
+    Some(Anchor::PdfPage { page: r }) => page
+      .blocks
+      .iter()
+      .find(|b| matches!(&b.content, BlockContent::PdfPage(p) if p.page == r) && b.id != block.id),
+  };
+  let base = target.map_or(Point::ZERO, |t| resolve(t, by_id, page, out, depth + 1));
+  let p = Point::new(base.x + block.position.x, base.y + block.position.y);
+  out.insert(block.id, p);
+  p
+}
+
+fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
+  if !(b.origin.x.is_finite() && b.origin.y.is_finite() && b.size.width.is_finite() && b.size.height.is_finite()) {
+    return a;
+  }
+  Some(a.map_or(b, |a| a.union(&b)))
+}
+
+pub struct Builder<'a> {
+  fonts: &'a mut Fonts,
+  images: &'a HashMap<AssetId, ImageInfo>,
+  notebook: &'a Notebook,
+  scene: Scene,
+}
+
+impl Scene {
+  pub fn build(page: &Page, notebook: &Notebook, fonts: &mut Fonts, images: &HashMap<AssetId, ImageInfo>) -> Scene {
+    let origins = resolve_origins(page);
+    let mut b = Builder {
+      fonts,
+      images,
+      notebook,
+      scene: Scene::default(),
+    };
+    for block in &page.blocks {
+      let origin = origins.get(&block.id).copied().unwrap_or(block.position);
+      let rect = b.block(block, origin);
+      b.scene.blocks.insert(block.id, rect);
+    }
+    b.scene
+  }
+}
+
+impl Builder<'_> {
+  fn shape(&mut self, s: Shape) {
+    self.scene.bounds = union(self.scene.bounds, s.bounds());
+    let i = self.scene.shapes.len() as u32;
+    self.scene.shapes.push(s);
+    match self.scene.cmds.last_mut() {
+      Some(Cmd::Shapes(r)) if r.end == i => r.end += 1,
+      _ => self.scene.cmds.push(Cmd::Shapes(i..i + 1)),
+    }
+  }
+
+  /// A shape slot filled in later with [`Self::fill`], to draw something below content laid out after it.
+  fn reserve(&mut self) -> usize {
+    self.shape(Shape::rect(Rect::new(0.0, 0.0, 0.0, 0.0), [0.0; 4]));
+    self.scene.shapes.len() - 1
+  }
+
+  fn fill(&mut self, slot: usize, s: Shape) {
+    self.scene.bounds = union(self.scene.bounds, s.bounds());
+    self.scene.shapes[slot] = s;
+  }
+
+  fn text(&mut self, buffer: Buffer, origin: Point, size: Size) {
+    let tb = TextBox { buffer, origin, size };
+    self.scene.bounds = union(self.scene.bounds, tb.rect());
+    let i = self.scene.texts.len();
+    self.scene.texts.push(tb);
+    match self.scene.cmds.last_mut() {
+      Some(Cmd::Text(r)) if r.end == i => r.end += 1,
+      _ => self.scene.cmds.push(Cmd::Text(i..i + 1)),
+    }
+  }
+
+  fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point) {
+    let (mut pen, mut hl) = (Vec::new(), Vec::new());
+    shape::expand_ink(ink, offset, &mut pen, &mut hl);
+    for s in hl {
+      self.scene.bounds = union(self.scene.bounds, s.bounds());
+      self.scene.highlighter.push(s);
+    }
+    for s in pen {
+      self.shape(s);
+    }
+  }
+
+  fn block(&mut self, block: &Block, origin: Point) -> Rect {
+    match &block.content {
+      BlockContent::Text(t) => {
+        let width = block.size.map(|s| s.width).filter(|w| *w > 0.0);
+        let size = self.items(&t.items, origin, width);
+        Rect { origin, size }
+      }
+      BlockContent::Image(img) => {
+        let size = self.image_size(img, block.size, None);
+        let rect = Rect { origin, size };
+        self.image(img.asset, rect);
+        rect
+      }
+      BlockContent::Ink(ink) => {
+        self.ink(ink, origin);
+        let b = ink.bounds().unwrap_or_default();
+        Rect::new(
+          origin.x + b.origin.x,
+          origin.y + b.origin.y,
+          b.size.width,
+          b.size.height,
+        )
+      }
+      BlockContent::File(f) => self.file(f, origin),
+      BlockContent::PdfPage(p) => {
+        let resolved = self.notebook.resolve_pdf_page(p.page);
+        let size = p
+          .size
+          .or(block.size)
+          .or_else(|| resolved.and_then(|(doc, _)| doc.page(p.page.page)?.size))
+          .unwrap_or(DEFAULT_PDF_PAGE);
+        let rect = Rect { origin, size };
+        match p.preview.and_then(|a| self.images.get(&a)) {
+          Some(info) => {
+            self.image_quad(rect, info.texture);
+            let mut frame = Vec::new();
+            Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
+            frame.into_iter().for_each(|s| self.shape(s));
+          }
+          None => {
+            let label = match resolved {
+              Some((doc, index)) => match &doc.title {
+                Some(t) => format!("{t}, page {}", index + 1),
+                None => format!("PDF page {}", index + 1),
+              },
+              None => "PDF page (missing)".to_string(),
+            };
+            self.placeholder(rect, Some(&label));
+          }
+        }
+        rect
+      }
+    }
+  }
+
+  fn image_size(&self, img: &ImageContent, block_size: Option<Size>, max_width: Option<f32>) -> Size {
+    let intrinsic = img.asset.and_then(|a| self.images.get(&a)).map(|i| {
+      Size::new(
+        i.size_px.0 as f32 * PT_PER_IMAGE_PX,
+        i.size_px.1 as f32 * PT_PER_IMAGE_PX,
+      )
+    });
+    let mut size = img
+      .size
+      .or(block_size)
+      .filter(|s| s.width > 0.0 && s.height > 0.0)
+      .or(intrinsic)
+      .unwrap_or(PLACEHOLDER_IMAGE);
+    if let Some(max) = max_width.filter(|m| *m > 0.0 && size.width > *m) {
+      size = Size::new(max, size.height * max / size.width);
+    }
+    size
+  }
+
+  fn image(&mut self, asset: Option<AssetId>, rect: Rect) {
+    match asset.and_then(|a| self.images.get(&a)) {
+      Some(info) => self.image_quad(rect, info.texture),
+      None => self.placeholder(rect, None),
+    }
+  }
+
+  fn image_quad(&mut self, rect: Rect, texture: usize) {
+    self.scene.bounds = union(self.scene.bounds, rect);
+    self.scene.images.push(ImageQuad { rect, texture });
+    self.scene.cmds.push(Cmd::Image(self.scene.images.len() - 1));
+  }
+
+  /// A grey box with a cross, or with `label` in its corner.
+  fn placeholder(&mut self, rect: Rect, label: Option<&str>) {
+    self.shape(Shape::rect(rect, rgba(PLACEHOLDER_FILL)));
+    let mut frame = Vec::new();
+    Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
+    frame.into_iter().for_each(|s| self.shape(s));
+    let (x0, y0, x1, y1) = (rect.origin.x, rect.origin.y, rect.right(), rect.bottom());
+    let mark = rgba(PLACEHOLDER_MARK);
+    self.shape(Shape::segment(Point::new(x0, y0), Point::new(x1, y1), 1.0, mark));
+    self.shape(Shape::segment(Point::new(x1, y0), Point::new(x0, y1), 1.0, mark));
+    if let Some(label) = label {
+      let (buffer, size) = self.plain(label, DEFAULT_FONT_SIZE, Some(rect.size.width - 16.0));
+      let o = Point::new(x0 + 8.0, y0 + 8.0);
+      self.shape(Shape::rect(
+        Rect::new(o.x - 3.0, o.y - 2.0, size.width + 6.0, size.height + 4.0),
+        rgba(PLACEHOLDER_FILL),
+      ));
+      self.text(buffer, o, size);
+    }
+  }
+
+  /// An attachment: a box with a document icon and the file name.
+  fn file(&mut self, f: &FileContent, origin: Point) -> Rect {
+    let name = if f.file_name.is_empty() {
+      "attachment"
+    } else {
+      &f.file_name
+    };
+    let (buffer, text) = self.plain(name, DEFAULT_FONT_SIZE, None);
+    let h = FILE_BOX_HEIGHT.max(text.height + 8.0);
+    let rect = Rect::new(origin.x, origin.y, 8.0 + 12.0 + 6.0 + text.width + 8.0, h);
+    self.shape(Shape::rect(rect, rgba(FILE_FILL)));
+    let mut frame = Vec::new();
+    Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
+    // the icon: a page with a folded corner
+    let (ix, iy) = (origin.x + 8.0, origin.y + (h - 15.0) * 0.5);
+    let line = |a: (f32, f32), b: (f32, f32)| {
+      Shape::segment(
+        Point::new(ix + a.0, iy + a.1),
+        Point::new(ix + b.0, iy + b.1),
+        1.0,
+        rgba(Color::rgb(90, 90, 90)),
+      )
+    };
+    frame.extend([
+      line((0.0, 0.0), (8.0, 0.0)),
+      line((8.0, 0.0), (12.0, 4.0)),
+      line((12.0, 4.0), (12.0, 15.0)),
+      line((12.0, 15.0), (0.0, 15.0)),
+      line((0.0, 15.0), (0.0, 0.0)),
+      line((8.0, 0.0), (8.0, 4.0)),
+      line((8.0, 4.0), (12.0, 4.0)),
+    ]);
+    frame.into_iter().for_each(|s| self.shape(s));
+    self.text(buffer, Point::new(ix + 18.0, origin.y + (h - text.height) * 0.5), text);
+    rect
+  }
+
+  /// One line or paragraph of plain text in the default style.
+  fn plain(&mut self, text: &str, size: f32, width: Option<f32>) -> (Buffer, Size) {
+    let fs = &mut self.fonts.system;
+    let mut buffer = Buffer::new(fs, Metrics::new(size, size * LINE_HEIGHT));
+    buffer.set_wrap(Wrap::WordOrGlyph);
+    buffer.set_size(width.map(|w| w.max(1.0)), None);
+    let attrs = Attrs::new().color(text_color(TEXT_COLOR));
+    buffer.set_text(text, &attrs, Shaping::Advanced, None);
+    buffer.shape_until_scroll(fs, false);
+    let size = measure(&buffer, size * LINE_HEIGHT);
+    (buffer, size)
+  }
+
+  /// Lays out a flow of text items at `origin`; returns the size used.
+  fn items(&mut self, items: &[TextItem], origin: Point, width: Option<f32>) -> Size {
+    let mut y = origin.y;
+    let mut used_width: f32 = 0.0;
+    let mut numbers: HashMap<u8, i32> = HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+      if i > 0 {
+        y += PARAGRAPH_GAP;
+      }
+      let size = match item {
+        TextItem::Paragraph(p) => {
+          let marker = marker_text(p, &mut numbers);
+          self.paragraph(p, marker.as_deref(), Point::new(origin.x, y), width)
+        }
+        TextItem::Table(t) => {
+          numbers.clear();
+          self.table(t, Point::new(origin.x, y), width)
+        }
+        TextItem::Image(img) => {
+          let size = self.image_size(img, None, width);
+          self.image(img.asset, Rect::new(origin.x, y, size.width, size.height));
+          size
+        }
+        TextItem::Ink(ink) => {
+          self.ink(ink, Point::new(origin.x, y));
+          let b = ink.bounds().unwrap_or_default();
+          Size::new(b.right().max(0.0), b.bottom().max(0.0))
+        }
+        TextItem::File(f) => self.file(f, Point::new(origin.x, y)).size,
+      };
+      used_width = used_width.max(size.width);
+      y += size.height;
+    }
+    Size::new(width.unwrap_or(used_width), y - origin.y)
+  }
+
+  fn paragraph(&mut self, p: &Paragraph, marker: Option<&str>, origin: Point, width: Option<f32>) -> Size {
+    let x_indent = p.level as f32 * INDENT;
+    let x_marker = x_indent + p.tags.len() as f32 * TAG_WIDTH;
+    let x_text = x_marker + if marker.is_some() { MARKER_WIDTH } else { 0.0 };
+    let text_width = width.map(|w| (w - x_text).max(8.0));
+    let first_size = p
+      .runs
+      .first()
+      .and_then(|r| r.style.size)
+      .filter(|s| *s > 0.0)
+      .unwrap_or(DEFAULT_FONT_SIZE);
+
+    let families: Vec<Option<String>> = p
+      .runs
+      .iter()
+      .map(|r| self.fonts.installed(r.style.font.as_deref()))
+      .collect();
+    let fs = &mut self.fonts.system;
+    let mut buffer = Buffer::new(fs, Metrics::new(first_size, first_size * LINE_HEIGHT));
+    buffer.set_wrap(Wrap::WordOrGlyph);
+    buffer.set_size(text_width, None);
+    let spans = p.runs.iter().enumerate().map(|(i, run)| {
+      let s = &run.style;
+      let mut size = s
+        .size
+        .filter(|v| *v > 0.0 && v.is_finite())
+        .unwrap_or(DEFAULT_FONT_SIZE);
+      if s.superscript || s.subscript {
+        size *= 0.65;
+      }
+      let color = s.color.or(run.link.as_ref().map(|_| LINK_COLOR)).unwrap_or(TEXT_COLOR);
+      let mut attrs = Attrs::new()
+        .metrics(Metrics::new(size, size * LINE_HEIGHT))
+        .color(text_color(color))
+        .metadata(i)
+        .weight(if s.bold { Weight::BOLD } else { Weight::NORMAL })
+        .style(if s.italic { Style::Italic } else { Style::Normal });
+      if let Some(name) = &families[i] {
+        attrs = attrs.family(Family::Name(name));
+      }
+      if s.underline || run.link.is_some() {
+        attrs = attrs.underline(glyphon::cosmic_text::UnderlineStyle::Single);
+      }
+      if s.strikethrough {
+        attrs = attrs.strikethrough();
+      }
+      (run.text.as_str(), attrs)
+    });
+    let align = match p.alignment {
+      Alignment::Left => Align::Left,
+      Alignment::Center => Align::Center,
+      Alignment::Right => Align::Right,
+      Alignment::Justify => Align::Justified,
+    };
+    let default = Attrs::new().color(text_color(TEXT_COLOR));
+    buffer.set_rich_text(spans, &default, Shaping::Advanced, Some(align));
+    buffer.shape_until_scroll(fs, false);
+    let mut size = measure(&buffer, first_size * LINE_HEIGHT);
+    if let Some(w) = text_width {
+      size.width = w;
+    }
+    let text_origin = Point::new(origin.x + x_text, origin.y);
+    let first_baseline = buffer.layout_runs().next().map_or(first_size, |r| r.line_y);
+
+    // highlights below the text, decorations on top
+    let mut highlights = Vec::new();
+    let mut decorations = Vec::new();
+    for run in buffer.layout_runs() {
+      let mut i = 0;
+      while i < run.glyphs.len() {
+        let meta = run.glyphs[i].metadata;
+        let mut j = i;
+        while j < run.glyphs.len() && run.glyphs[j].metadata == meta {
+          j += 1;
+        }
+        if let Some(hl) = p.runs.get(meta).and_then(|r| r.style.highlight) {
+          let x0 = run.glyphs[i..j].iter().map(|g| g.x).fold(f32::MAX, f32::min);
+          let x1 = run.glyphs[i..j].iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max);
+          highlights.push(Shape::rect(
+            Rect::new(
+              text_origin.x + x0,
+              text_origin.y + run.line_top,
+              x1 - x0,
+              run.line_height,
+            ),
+            rgba(hl),
+          ));
+        }
+        i = j;
+      }
+      for d in run.decorations {
+        let glyphs = &run.glyphs[d.glyph_range.clone()];
+        if glyphs.is_empty() {
+          continue;
+        }
+        let x0 = glyphs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+        let x1 = glyphs.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max);
+        let base = glyphon::Color::rgb(0, 0, 0);
+        let color = |c: Option<glyphon::Color>| {
+          let c = c.or(d.color_opt).unwrap_or(base);
+          [
+            c.r() as f32 / 255.0,
+            c.g() as f32 / 255.0,
+            c.b() as f32 / 255.0,
+            c.a() as f32 / 255.0,
+          ]
+        };
+        let td = &d.data.text_decoration;
+        let mut line = |m: &glyphon::cosmic_text::DecorationMetrics, c: [f32; 4]| {
+          let thickness = (m.thickness * d.font_size).max(0.5);
+          let y = text_origin.y + run.line_y - m.offset * d.font_size;
+          decorations.push(Shape::rect(
+            Rect::new(text_origin.x + x0, y - thickness * 0.5, x1 - x0, thickness),
+            c,
+          ));
+        };
+        if td.underline != glyphon::cosmic_text::UnderlineStyle::None {
+          line(&d.data.underline_metrics, color(td.underline_color_opt));
+        }
+        if td.strikethrough {
+          line(&d.data.strikethrough_metrics, color(td.strikethrough_color_opt));
+        }
+      }
+    }
+    for s in highlights {
+      self.shape(s);
+    }
+
+    for (i, tag) in p.tags.iter().enumerate() {
+      let x = origin.x + x_indent + i as f32 * TAG_WIDTH;
+      self.tag(tag, Point::new(x, origin.y + first_baseline), first_size);
+    }
+    if let Some(marker) = marker {
+      let (mut mbuf, mut msize) = self.plain(marker, first_size, None);
+      if has_missing_glyph(&mbuf) {
+        (mbuf, msize) = self.plain("\u{2022}", first_size, None);
+      }
+      let m_baseline = mbuf.layout_runs().next().map_or(first_size, |r| r.line_y);
+      let mo = Point::new(origin.x + x_marker, origin.y + first_baseline - m_baseline);
+      self.text(mbuf, mo, msize);
+    }
+    self.text(buffer, text_origin, size);
+    for s in decorations {
+      self.shape(s);
+    }
+    Size::new(x_text + size.width, size.height)
+  }
+
+  /// A tag in front of a paragraph: a checkbox for to-do tags, a dot otherwise. `baseline` is the first line's.
+  fn tag(&mut self, tag: &Tag, baseline: Point, font_size: f32) {
+    let side = (font_size * 0.8).max(6.0);
+    let rect = Rect::new(baseline.x + 1.0, baseline.y - side, side, side);
+    match tag.checked {
+      Some(checked) => {
+        let mut frame = Vec::new();
+        Shape::outline(rect, 1.0, rgba(Color::rgb(80, 80, 80)), &mut frame);
+        frame.into_iter().for_each(|s| self.shape(s));
+        if checked {
+          let (x, y, s) = (rect.origin.x, rect.origin.y, side);
+          let c = rgba(CHECK_COLOR);
+          let a = Point::new(x + 0.2 * s, y + 0.55 * s);
+          let m = Point::new(x + 0.42 * s, y + 0.8 * s);
+          let b = Point::new(x + 0.85 * s, y + 0.2 * s);
+          self.shape(Shape::segment(a, m, 1.6, c));
+          self.shape(Shape::segment(m, b, 1.6, c));
+        }
+      }
+      None => {
+        let c = Point::new(rect.origin.x + side * 0.5, rect.origin.y + side * 0.5);
+        self.shape(Shape::dot(c, side * 0.4, rgba(TAG_COLOR)));
+      }
+    }
+  }
+
+  fn table(&mut self, t: &Table, origin: Point, width: Option<f32>) -> Size {
+    let cols = t.rows.iter().map(|r| r.cells.len()).max().unwrap_or(0);
+    if cols == 0 {
+      return Size::default();
+    }
+    let widths: Vec<f32> = if t.column_widths.len() >= cols && t.column_widths.iter().all(|w| *w > 0.0) {
+      t.column_widths[..cols].to_vec()
+    } else {
+      match width {
+        Some(w) => vec![(w / cols as f32).max(2.0 * CELL_PADDING + 8.0); cols],
+        None => vec![DEFAULT_COLUMN; cols],
+      }
+    };
+    let total: f32 = widths.iter().sum();
+    let mut y = origin.y;
+    let mut row_tops = vec![y];
+    for row in &t.rows {
+      let mut x = origin.x;
+      let mut height: f32 = 0.0;
+      let mut backgrounds = Vec::new();
+      for (c, cell) in row.cells.iter().enumerate() {
+        let w = widths[c];
+        if let Some(bg) = cell.background {
+          backgrounds.push((self.reserve(), x, w, bg));
+        }
+        let inner = (w - 2.0 * CELL_PADDING).max(1.0);
+        let size = self.items(&cell.items, Point::new(x + CELL_PADDING, y + CELL_PADDING), Some(inner));
+        height = height.max(size.height + 2.0 * CELL_PADDING);
+        x += w;
+      }
+      let height = height.max(DEFAULT_FONT_SIZE * LINE_HEIGHT + 2.0 * CELL_PADDING);
+      for (slot, x, w, bg) in backgrounds {
+        self.fill(slot, Shape::rect(Rect::new(x, y, w, height), rgba(bg)));
+      }
+      y += height;
+      row_tops.push(y);
+    }
+    if t.borders {
+      let c = rgba(FRAME);
+      for &ry in &row_tops {
+        self.shape(Shape::segment(
+          Point::new(origin.x, ry),
+          Point::new(origin.x + total, ry),
+          BORDER_WIDTH,
+          c,
+        ));
+      }
+      let mut x = origin.x;
+      for w in std::iter::once(0.0).chain(widths.iter().copied()) {
+        x += w;
+        self.shape(Shape::segment(
+          Point::new(x, origin.y),
+          Point::new(x, y),
+          BORDER_WIDTH,
+          c,
+        ));
+      }
+    }
+    Size::new(total, y - origin.y)
+  }
+}
+
+/// Size of laid-out text: widest line, bottom of the last line (at least one line).
+pub fn measure(buffer: &Buffer, min_height: f32) -> Size {
+  let mut w: f32 = 0.0;
+  let mut h: f32 = 0.0;
+  for run in buffer.layout_runs() {
+    w = w.max(run.line_w);
+    h = h.max(run.line_top + run.line_height);
+  }
+  Size::new(w, h.max(min_height))
+}
+
+fn text_color(c: Color) -> glyphon::Color {
+  glyphon::Color::rgba(c.r, c.g, c.b, c.a)
+}
+
+/// The list marker of a paragraph, numbering ordered lists per level like the HTML export.
+fn marker_text(p: &Paragraph, numbers: &mut HashMap<u8, i32>) -> Option<String> {
+  match &p.list {
+    Some(list) if list.kind == ListKind::Ordered => {
+      let n = numbers.entry(p.level).or_insert(0);
+      if let Some(start) = list.start {
+        *n = start - 1;
+      }
+      *n += 1;
+      let n = *n;
+      numbers.retain(|level, _| *level <= p.level);
+      Some(format!("{n}."))
+    }
+    Some(list) => {
+      numbers.retain(|level, _| *level < p.level);
+      let glyph = list
+        .format
+        .as_deref()
+        .filter(|f| !f.is_empty() && f.chars().all(|c| !c.is_control()))
+        .filter(|f| !f.chars().any(|c| ('\u{e000}'..='\u{f8ff}').contains(&c)))
+        .unwrap_or("\u{2022}");
+      Some(glyph.to_string())
+    }
+    None => {
+      numbers.clear();
+      None
+    }
+  }
+}
+
+/// True if some glyph is in no installed font (drawn as a box), e.g. a Wingdings bullet without Wingdings.
+fn has_missing_glyph(buffer: &Buffer) -> bool {
+  buffer.layout_runs().any(|r| r.glyphs.iter().any(|g| g.glyph_id == 0))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use oxnote_core::{
+    InkContent, InkPoint, InkTool, ListMarker, PageId, PdfDocument, PdfPageContent, Stroke, StrokeId, TableCell,
+    TableRow, TextContent, TextRun,
+  };
+
+  fn page(blocks: Vec<Block>) -> Page {
+    Page {
+      id: PageId::new(),
+      title: String::new(),
+      level: 0,
+      created_ms: None,
+      modified_ms: None,
+      author: None,
+      blocks,
+    }
+  }
+
+  fn para(text: &str) -> TextItem {
+    TextItem::Paragraph(Paragraph {
+      runs: vec![TextRun::plain(text)],
+      ..Default::default()
+    })
+  }
+
+  fn text_block(x: f32, y: f32, width: Option<f32>, items: Vec<TextItem>) -> Block {
+    let mut b = Block::new(Point::new(x, y), BlockContent::Text(TextContent { items }));
+    b.size = width.map(|w| Size::new(w, 0.0));
+    b
+  }
+
+  fn build(page: &Page, nb: &Notebook) -> Scene {
+    Scene::build(page, nb, &mut Fonts::new(false), &HashMap::new())
+  }
+
+  #[test]
+  fn anchors_resolve_to_block_and_pdf_page() {
+    let mut nb = Notebook::new("t");
+    let doc = PdfDocument::new(AssetId::new(), 1);
+    let r = doc.page_ref(0).unwrap();
+    nb.documents.push(doc);
+    let pdf = Block::new(
+      Point::new(100.0, 200.0),
+      BlockContent::PdfPage(PdfPageContent {
+        page: r,
+        size: None,
+        preview: None,
+        text: None,
+      }),
+    );
+    let mut on_pdf = Block::new(Point::new(5.0, 6.0), BlockContent::Ink(InkContent::default()));
+    on_pdf.anchor = Some(Anchor::PdfPage { page: r });
+    let mut chained = Block::new(Point::new(1.0, 1.0), BlockContent::Ink(InkContent::default()));
+    chained.anchor = Some(Anchor::Block { block: on_pdf.id });
+    let mut dangling = Block::new(Point::new(7.0, 8.0), BlockContent::Ink(InkContent::default()));
+    dangling.anchor = Some(Anchor::Block {
+      block: oxnote_core::BlockId::new(),
+    });
+    let mut a = Block::new(Point::new(1.0, 0.0), BlockContent::Ink(InkContent::default()));
+    let mut b = Block::new(Point::new(0.0, 1.0), BlockContent::Ink(InkContent::default()));
+    a.anchor = Some(Anchor::Block { block: b.id });
+    b.anchor = Some(Anchor::Block { block: a.id });
+    let ids = [pdf.id, on_pdf.id, chained.id, dangling.id];
+    let p = page(vec![chained, on_pdf, pdf, dangling, a, b]);
+    let o = resolve_origins(&p);
+    assert_eq!(o[&ids[0]], Point::new(100.0, 200.0));
+    assert_eq!(o[&ids[1]], Point::new(105.0, 206.0));
+    assert_eq!(o[&ids[2]], Point::new(106.0, 207.0));
+    assert_eq!(o[&ids[3]], Point::new(7.0, 8.0));
+    assert_eq!(o.len(), 6, "a cycle still resolves");
+
+    let scene = build(&p, &nb);
+    assert_eq!(scene.blocks[&ids[0]], Rect::new(100.0, 200.0, 612.0, 792.0));
+  }
+
+  #[test]
+  fn paragraph_wraps_at_block_width() {
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(4);
+    let narrow = build(
+      &page(vec![text_block(0.0, 0.0, Some(100.0), vec![para(&text)])]),
+      &Notebook::new("t"),
+    );
+    let wide = build(
+      &page(vec![text_block(0.0, 0.0, Some(400.0), vec![para(&text)])]),
+      &Notebook::new("t"),
+    );
+    let (n, w) = (&narrow.texts[0], &wide.texts[0]);
+    assert_eq!(n.size.width, 100.0);
+    assert!(n.size.height > 2.0 * w.size.height, "{:?} vs {:?}", n.size, w.size);
+    let one_line = DEFAULT_FONT_SIZE * LINE_HEIGHT;
+    assert!((w.size.height - 3.0 * one_line).abs() < 0.5, "{:?}", w.size);
+    let free = build(
+      &page(vec![text_block(0.0, 0.0, None, vec![para("short")])]),
+      &Notebook::new("t"),
+    );
+    assert!((free.texts[0].size.height - one_line).abs() < 0.01);
+    assert!(free.texts[0].size.width > 10.0 && free.texts[0].size.width < 40.0);
+  }
+
+  #[test]
+  fn list_markers_indent_and_number() {
+    let item = |level: u8, kind: ListKind, start: Option<i32>, format: Option<&str>| {
+      TextItem::Paragraph(Paragraph {
+        level,
+        list: Some(ListMarker {
+          kind,
+          format: format.map(String::from),
+          start,
+        }),
+        runs: vec![TextRun::plain("x")],
+        ..Default::default()
+      })
+    };
+    let items = vec![
+      item(0, ListKind::Ordered, None, None),
+      item(1, ListKind::Ordered, None, None),
+      item(0, ListKind::Ordered, None, None),
+      item(0, ListKind::Ordered, Some(7), None),
+      item(1, ListKind::Bullet, None, Some("\u{25cb}")),
+    ];
+    let mut numbers = HashMap::new();
+    let markers: Vec<_> = items
+      .iter()
+      .map(|i| match i {
+        TextItem::Paragraph(p) => marker_text(p, &mut numbers),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(
+      markers.iter().map(|m| m.as_deref().unwrap()).collect::<Vec<_>>(),
+      ["1.", "1.", "2.", "7.", "\u{25cb}"]
+    );
+    let scene = build(
+      &page(vec![text_block(10.0, 20.0, Some(300.0), items)]),
+      &Notebook::new("t"),
+    );
+    // marker then content per paragraph
+    assert_eq!(scene.texts.len(), 10);
+    let (marker, content) = (&scene.texts[2], &scene.texts[3]);
+    assert_eq!(marker.origin.x, 10.0 + INDENT);
+    assert_eq!(content.origin.x, 10.0 + INDENT + MARKER_WIDTH);
+    assert!(content.origin.y > scene.texts[1].origin.y);
+    // a bullet the fonts cannot draw falls back to U+2022
+    assert!(!has_missing_glyph(&scene.texts[8].buffer));
+  }
+
+  #[test]
+  fn table_cells_and_borders() {
+    let cell = |t: &str| TableCell {
+      items: vec![para(t)],
+      ..Default::default()
+    };
+    let table = Table {
+      borders: true,
+      column_widths: vec![50.0, 80.0],
+      rows: vec![
+        TableRow {
+          cells: vec![cell("a"), cell("b")],
+          ..Default::default()
+        },
+        TableRow {
+          cells: vec![
+            TableCell {
+              background: Some(Color::rgb(255, 0, 0)),
+              ..cell("c")
+            },
+            cell("d"),
+          ],
+          ..Default::default()
+        },
+      ],
+      ..Default::default()
+    };
+    let scene = build(
+      &page(vec![text_block(0.0, 0.0, Some(400.0), vec![TextItem::Table(table)])]),
+      &Notebook::new("t"),
+    );
+    let origins: Vec<Point> = scene.texts.iter().map(|t| t.origin).collect();
+    let row = DEFAULT_FONT_SIZE * LINE_HEIGHT + 2.0 * CELL_PADDING;
+    assert_eq!(origins[0], Point::new(CELL_PADDING, CELL_PADDING));
+    assert_eq!(origins[1], Point::new(50.0 + CELL_PADDING, CELL_PADDING));
+    assert!((origins[2].y - (row + CELL_PADDING)).abs() < 0.01);
+    let bg = scene
+      .shapes
+      .iter()
+      .find(|s| s.color == [1.0, 0.0, 0.0, 1.0])
+      .expect("cell background");
+    assert_eq!(bg.kind, crate::shape::KIND_BOX);
+    // 3 horizontal and 3 vertical rules
+    let rules = scene.shapes.iter().filter(|s| s.ra == BORDER_WIDTH * 0.5).count();
+    assert_eq!(rules, 6);
+    let b = scene.bounds.unwrap();
+    assert!(
+      (b.size.width - 130.0).abs() < 1.0 && (b.size.height - 2.0 * row).abs() < 1.0,
+      "{b:?}"
+    );
+  }
+
+  #[test]
+  fn highlighter_goes_to_its_own_layer_and_bounds_cover_ink() {
+    let ink = InkContent {
+      strokes: vec![
+        Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Highlighter,
+          color: Color::rgb(255, 255, 0),
+          width: 10.0,
+          points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(50.0, 0.0)],
+        },
+        Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Pen,
+          color: Color::BLACK,
+          width: 2.0,
+          points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(10.0, 30.0)],
+        },
+      ],
+    };
+    let scene = build(
+      &page(vec![Block::new(Point::new(20.0, 20.0), BlockContent::Ink(ink))]),
+      &Notebook::new("t"),
+    );
+    assert_eq!((scene.shapes.len(), scene.highlighter.len()), (1, 1));
+    assert_eq!(scene.cmds, vec![Cmd::Shapes(0..1)]);
+    assert_eq!(scene.bounds, Some(Rect::new(15.0, 15.0, 60.0, 36.0)));
+  }
+
+  #[test]
+  fn missing_image_and_file_box() {
+    let img = Block::new(
+      Point::new(0.0, 0.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(AssetId::new()),
+        ..Default::default()
+      }),
+    );
+    let file = Block::new(
+      Point::new(0.0, 100.0),
+      BlockContent::File(FileContent {
+        asset: None,
+        file_name: "a.pdf".into(),
+      }),
+    );
+    let (ii, fi) = (img.id, file.id);
+    let scene = build(&page(vec![img, file]), &Notebook::new("t"));
+    assert_eq!(scene.blocks[&ii].size, PLACEHOLDER_IMAGE);
+    assert!(scene.images.is_empty());
+    let f = scene.blocks[&fi];
+    assert_eq!(f.size.height, FILE_BOX_HEIGHT);
+    assert!(f.size.width > 40.0);
+  }
+}

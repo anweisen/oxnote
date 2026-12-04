@@ -1,6 +1,6 @@
 [package]
 name = "oxnote-cli"
-description = "Command-line tool for oxnote: import, inspect and convert notebooks"
+description = "Command-line tool for oxnote: import, inspect, convert and render notebooks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,6 +16,10 @@ oxnote-core.workspace = true
 oxnote-import-one.workspace = true
 oxnote-export.workspace = true
 oxnote-store.workspace = true
+oxnote-canvas.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+image.workspace = true
 uuid.workspace = true
 clap.workspace = true
 anyhow.workspace = true
@@ -23,5 +27,6 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+image.workspace = true
 insta.workspace = true
 serde_json.workspace = true

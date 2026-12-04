@@ -58,6 +58,13 @@ pub struct View {
 pub fn render_to_rgba(device, queue, canvas: &mut Canvas, view: &View) -> Vec<u8>;
 ```
 
+Additions in the implementation (2026-12-04, nothing above changed): `Canvas::with_options(.., CanvasOptions {
+system_fonts })` (off = bundled font only, identical output everywhere; `new` turns system fonts on except on the web),
+`Canvas::clear_page`, `Canvas::format`, `View::new(size_px, display_scale)` (zoom 1, origin 0, white), and view helpers
+`px_per_pt`, `to_px`, `to_page`, `visible`, `zoom_at(factor, anchor_px)`, `pan_px`, `fit_width(bounds, margin_pt)`.
+`render` records and submits its own command buffer. `render_to_rgba` needs an 8-bit RGBA or BGRA canvas format and
+blocks on the readback (not on the web). CLI: `oxnote render <input> --page <n or title> --out page.png [--zoom]`.
+
 - **Ink:** static geometry uploaded once per page (not per frame). One instance per segment, expanded in the vertex
   shader to a quad with round caps (signed distance in the fragment shader), width from pressure, anti-aliased by
   coverage. Highlighter strokes drawn first, translucent. Anchored blocks resolved to page coordinates.

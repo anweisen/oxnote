@@ -33,6 +33,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # Mesa llvmpipe (lavapipe): a software Vulkan adapter, so the canvas golden-image tests run here
+      - name: install lavapipe
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers
       - name: cargo fmt
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
@@ -40,13 +44,24 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+        env:
+          # fail instead of skipping the golden tests if lavapipe is missing
+          OXNOTE_REQUIRE_GPU: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+      - name: upload golden-test failures
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: canvas-golden-${{ matrix.os }}
+          path: target/tmp/*.png
+          if-no-files-found: ignore
+          retention-days: 7
 
   msrv:
-    name: rust 1.88 (MSRV)
+    name: rust 1.89 (MSRV)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.88
+      - uses: dtolnay/rust-toolchain@1.89
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv
@@ -63,7 +78,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: wasm
-      - run: cargo build -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store --target wasm32-unknown-unknown
+      - run: cargo build -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-canvas --target wasm32-unknown-unknown
 
   deny:
     name: cargo deny (licenses, advisories, sources)

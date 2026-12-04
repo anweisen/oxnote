@@ -1,0 +1,19 @@
+[package]
+name = "oxnote-canvas"
+description = "wgpu renderer for oxnote pages: ink, text, images, attachments, PDF previews"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+oxnote-core.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+glyphon.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
+oxnote-import-one.workspace = true

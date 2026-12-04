@@ -1,5 +1,6 @@
 mod device;
 mod probe;
+mod render;
 mod source;
 
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use uuid::Uuid;
 #[command(
   name = "oxnote",
   version,
-  about = "Import, inspect and convert notebooks with oxnote"
+  about = "Import, inspect, convert and render notebooks with oxnote"
 )]
 struct Cli {
   #[command(subcommand)]
@@ -58,6 +59,25 @@ enum Command {
     /// Device id to write as; default: the one in the config directory, created on first use.
     #[arg(long)]
     device: Option<Uuid>,
+  },
+  /// Render one page to a PNG with the GPU canvas (headless; needs a GPU or a software rasterizer).
+  Render {
+    /// Anything `info` reads: a OneNote file or folder, or an oxnote notebook folder.
+    input: PathBuf,
+    /// Page number (1-based, in `info` order) or title.
+    #[arg(long)]
+    page: String,
+    #[arg(long)]
+    out: PathBuf,
+    /// 1 = 96 dpi.
+    #[arg(long, default_value_t = 1.0)]
+    zoom: f32,
+    /// Margin around the content in points.
+    #[arg(long, default_value_t = render::DEFAULT_MARGIN)]
+    margin: f32,
+    /// Only the bundled font, no installed fonts: the same output on every machine.
+    #[arg(long)]
+    bundled_font: bool,
   },
 }
 
@@ -119,6 +139,24 @@ fn run(cli: Cli) -> Result<()> {
       println!("{}", serde_json::to_string_pretty(&probe::probe(&path, cache))?);
     }
     Command::Import { source, out, device } => import(&source, &out, device, cache)?,
+    Command::Render {
+      input,
+      page,
+      out,
+      zoom,
+      margin,
+      bundled_font,
+    } => render::render(
+      &input,
+      &render::Options {
+        page: &page,
+        out: &out,
+        zoom,
+        margin,
+        bundled_font,
+      },
+      cache,
+    )?,
   }
   Ok(())
 }

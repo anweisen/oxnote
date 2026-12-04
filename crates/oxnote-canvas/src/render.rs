@@ -1,0 +1,596 @@
+//! GPU side: pipelines, per-page buffers and textures, and the frame.
+
+use bytemuck::{Pod, Zeroable};
+use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
+use wgpu::util::DeviceExt;
+
+use crate::fonts::Fonts;
+use crate::images::Decoded;
+use crate::scene::{Cmd, Scene};
+use crate::shape::Shape;
+use crate::view::View;
+
+const COMMON: &str = include_str!("shaders/common.wgsl");
+const HIGHLIGHTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Uniforms {
+  size: [f32; 2],
+  origin: [f32; 2],
+  k: f32,
+  linear: f32,
+  _pad: [f32; 2],
+}
+
+pub struct Renderer {
+  format: wgpu::TextureFormat,
+  uniforms: wgpu::Buffer,
+  uniform_group: wgpu::BindGroup,
+  shapes: wgpu::RenderPipeline,
+  highlighter: wgpu::RenderPipeline,
+  images: wgpu::RenderPipeline,
+  image_layout: wgpu::BindGroupLayout,
+  sampler: wgpu::Sampler,
+  composite: wgpu::RenderPipeline,
+  composite_layout: wgpu::BindGroupLayout,
+  /// Highlighter layer and its bind group, sized to the last view.
+  layer: Option<(wgpu::Texture, wgpu::BindGroup, (u32, u32))>,
+  atlas: TextAtlas,
+  viewport: Viewport,
+  text: Vec<TextRenderer>,
+  swash: SwashCache,
+  page: Option<PageGpu>,
+}
+
+/// Static per-page data, uploaded on `set_page`.
+struct PageGpu {
+  shapes: Option<wgpu::Buffer>,
+  /// Highlighter shapes start here in `shapes`.
+  highlighter_start: u32,
+  highlighter_end: u32,
+  quads: Option<wgpu::Buffer>,
+  textures: Vec<wgpu::BindGroup>,
+}
+
+fn shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
+  device.create_shader_module(wgpu::ShaderModuleDescriptor {
+    label: Some(label),
+    source: wgpu::ShaderSource::Wgsl(src.into()),
+  })
+}
+
+fn pipeline(
+  device: &wgpu::Device,
+  label: &str,
+  layouts: &[&wgpu::BindGroupLayout],
+  module: &wgpu::ShaderModule,
+  buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+  format: wgpu::TextureFormat,
+  blend: wgpu::BlendState,
+) -> wgpu::RenderPipeline {
+  let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
+  let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+    label: Some(label),
+    bind_group_layouts: &layouts,
+    ..Default::default()
+  });
+  device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    label: Some(label),
+    layout: Some(&layout),
+    vertex: wgpu::VertexState {
+      module,
+      entry_point: Some("vs"),
+      compilation_options: Default::default(),
+      buffers,
+    },
+    fragment: Some(wgpu::FragmentState {
+      module,
+      entry_point: Some("fs"),
+      compilation_options: Default::default(),
+      targets: &[Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(blend),
+        write_mask: wgpu::ColorWrites::ALL,
+      })],
+    }),
+    primitive: wgpu::PrimitiveState::default(),
+    depth_stencil: None,
+    multisample: wgpu::MultisampleState::default(),
+    multiview_mask: None,
+    cache: None,
+  })
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+  wgpu::BindGroupLayoutEntry {
+    binding,
+    visibility: wgpu::ShaderStages::FRAGMENT,
+    ty: wgpu::BindingType::Texture {
+      sample_type: wgpu::TextureSampleType::Float { filterable: true },
+      view_dimension: wgpu::TextureViewDimension::D2,
+      multisampled: false,
+    },
+    count: None,
+  }
+}
+
+impl Renderer {
+  pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+    let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+      label: Some("oxnote uniforms"),
+      size: std::mem::size_of::<Uniforms>() as u64,
+      usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+      mapped_at_creation: false,
+    });
+    let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("oxnote uniforms"),
+      entries: &[wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+          ty: wgpu::BufferBindingType::Uniform,
+          has_dynamic_offset: false,
+          min_binding_size: None,
+        },
+        count: None,
+      }],
+    });
+    let uniform_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("oxnote uniforms"),
+      layout: &uniform_layout,
+      entries: &[wgpu::BindGroupEntry {
+        binding: 0,
+        resource: uniforms.as_entire_binding(),
+      }],
+    });
+
+    let shapes_module = shader(
+      device,
+      "oxnote shapes",
+      &format!("{COMMON}\n{}", include_str!("shaders/shapes.wgsl")),
+    );
+    let shape_attrs = wgpu::vertex_attr_array![
+      0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Float32x4
+    ];
+    let shape_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: std::mem::size_of::<Shape>() as u64,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &[
+        shape_attrs[0],
+        shape_attrs[1],
+        shape_attrs[2],
+        shape_attrs[3],
+        wgpu::VertexAttribute {
+          format: wgpu::VertexFormat::Float32x4,
+          offset: 32,
+          shader_location: 4,
+        },
+      ],
+    })];
+    let shapes = pipeline(
+      device,
+      "oxnote shapes",
+      &[&uniform_layout],
+      &shapes_module,
+      &shape_buffers,
+      format,
+      wgpu::BlendState::ALPHA_BLENDING,
+    );
+    let max = wgpu::BlendComponent {
+      src_factor: wgpu::BlendFactor::One,
+      dst_factor: wgpu::BlendFactor::One,
+      operation: wgpu::BlendOperation::Max,
+    };
+    let highlighter = pipeline(
+      device,
+      "oxnote highlighter",
+      &[&uniform_layout],
+      &shapes_module,
+      &shape_buffers,
+      HIGHLIGHTER_FORMAT,
+      wgpu::BlendState { color: max, alpha: max },
+    );
+
+    let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("oxnote image"),
+      entries: &[
+        texture_entry(0),
+        wgpu::BindGroupLayoutEntry {
+          binding: 1,
+          visibility: wgpu::ShaderStages::FRAGMENT,
+          ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+          count: None,
+        },
+      ],
+    });
+    let image_module = shader(
+      device,
+      "oxnote image",
+      &format!("{COMMON}\n{}", include_str!("shaders/image.wgsl")),
+    );
+    let images = pipeline(
+      device,
+      "oxnote images",
+      &[&uniform_layout, &image_layout],
+      &image_module,
+      &[Some(wgpu::VertexBufferLayout {
+        array_stride: 16,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+      })],
+      format,
+      wgpu::BlendState::ALPHA_BLENDING,
+    );
+    let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+      label: Some("oxnote image"),
+      mag_filter: wgpu::FilterMode::Linear,
+      min_filter: wgpu::FilterMode::Linear,
+      mipmap_filter: wgpu::MipmapFilterMode::Linear,
+      ..Default::default()
+    });
+
+    let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("oxnote highlighter layer"),
+      entries: &[texture_entry(0)],
+    });
+    let composite_module = shader(device, "oxnote composite", include_str!("shaders/composite.wgsl"));
+    let composite = pipeline(
+      device,
+      "oxnote composite",
+      &[&composite_layout],
+      &composite_module,
+      &[],
+      format,
+      wgpu::BlendState::ALPHA_BLENDING,
+    );
+
+    let cache = Cache::new(device);
+    let mode = if format.is_srgb() {
+      ColorMode::Accurate
+    } else {
+      ColorMode::Web
+    };
+    let atlas = TextAtlas::with_color_mode(device, queue, &cache, format, mode);
+    let viewport = Viewport::new(device, &cache);
+    Self {
+      format,
+      uniforms,
+      uniform_group,
+      shapes,
+      highlighter,
+      images,
+      image_layout,
+      sampler,
+      composite,
+      composite_layout,
+      layer: None,
+      atlas,
+      viewport,
+      text: Vec::new(),
+      swash: SwashCache::new(),
+      page: None,
+    }
+  }
+
+  pub fn format(&self) -> wgpu::TextureFormat {
+    self.format
+  }
+
+  pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, decoded: &[Decoded]) {
+    let mut all: Vec<Shape> = Vec::with_capacity(scene.shapes.len() + scene.highlighter.len());
+    all.extend_from_slice(&scene.shapes);
+    all.extend_from_slice(&scene.highlighter);
+    let shapes = (!all.is_empty()).then(|| {
+      device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("oxnote shapes"),
+        contents: bytemuck::cast_slice(&all),
+        usage: wgpu::BufferUsages::VERTEX,
+      })
+    });
+    let rects: Vec<[f32; 4]> = scene
+      .images
+      .iter()
+      .map(|q| [q.rect.origin.x, q.rect.origin.y, q.rect.size.width, q.rect.size.height])
+      .collect();
+    let quads = (!rects.is_empty()).then(|| {
+      device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("oxnote image quads"),
+        contents: bytemuck::cast_slice(&rects),
+        usage: wgpu::BufferUsages::VERTEX,
+      })
+    });
+    let format = if self.format.is_srgb() {
+      wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+      wgpu::TextureFormat::Rgba8Unorm
+    };
+    let textures = decoded
+      .iter()
+      .map(|d| {
+        let (w, h) = d.levels[0].dimensions();
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+          label: Some("oxnote image"),
+          size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+          },
+          mip_level_count: d.levels.len() as u32,
+          sample_count: 1,
+          dimension: wgpu::TextureDimension::D2,
+          format,
+          usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+          view_formats: &[],
+        });
+        for (level, img) in d.levels.iter().enumerate() {
+          let (lw, lh) = img.dimensions();
+          queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+              texture: &texture,
+              mip_level: level as u32,
+              origin: wgpu::Origin3d::ZERO,
+              aspect: wgpu::TextureAspect::All,
+            },
+            img.as_raw(),
+            wgpu::TexelCopyBufferLayout {
+              offset: 0,
+              bytes_per_row: Some(4 * lw),
+              rows_per_image: Some(lh),
+            },
+            wgpu::Extent3d {
+              width: lw,
+              height: lh,
+              depth_or_array_layers: 1,
+            },
+          );
+        }
+        let view = texture.create_view(&Default::default());
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+          label: Some("oxnote image"),
+          layout: &self.image_layout,
+          entries: &[
+            wgpu::BindGroupEntry {
+              binding: 0,
+              resource: wgpu::BindingResource::TextureView(&view),
+            },
+            wgpu::BindGroupEntry {
+              binding: 1,
+              resource: wgpu::BindingResource::Sampler(&self.sampler),
+            },
+          ],
+        })
+      })
+      .collect();
+    self.page = Some(PageGpu {
+      shapes,
+      highlighter_start: scene.shapes.len() as u32,
+      highlighter_end: all.len() as u32,
+      quads,
+      textures,
+    });
+  }
+
+  fn layer(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+    if self.layer.as_ref().is_none_or(|l| l.2 != size) {
+      let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("oxnote highlighter layer"),
+        size: wgpu::Extent3d {
+          width: size.0,
+          height: size.1,
+          depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: HIGHLIGHTER_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+      });
+      let view = texture.create_view(&Default::default());
+      let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("oxnote highlighter layer"),
+        layout: &self.composite_layout,
+        entries: &[wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&view),
+        }],
+      });
+      self.layer = Some((texture, group, size));
+    }
+    self.layer.as_ref().expect("layer").0.create_view(&Default::default())
+  }
+
+  pub fn render(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target: &wgpu::TextureView,
+    view: &View,
+    scene: Option<&Scene>,
+    fonts: &mut Fonts,
+  ) {
+    let size = (view.size_px.0.max(1), view.size_px.1.max(1));
+    let k = view.px_per_pt();
+    let linear = self.format.is_srgb();
+    queue.write_buffer(
+      &self.uniforms,
+      0,
+      bytemuck::bytes_of(&Uniforms {
+        size: [size.0 as f32, size.1 as f32],
+        origin: [view.origin.x, view.origin.y],
+        k,
+        linear: if linear { 1.0 } else { 0.0 },
+        _pad: [0.0; 2],
+      }),
+    );
+    self.viewport.update(
+      queue,
+      Resolution {
+        width: size.0,
+        height: size.1,
+      },
+    );
+
+    // glyphon prepares per batch; one renderer per text command keeps the page's z-order
+    let mut text_batches = 0;
+    if let Some(scene) = scene {
+      let visible = view.visible();
+      for cmd in &scene.cmds {
+        let Cmd::Text(range) = cmd else { continue };
+        if self.text.len() <= text_batches {
+          self.text.push(TextRenderer::new(
+            &mut self.atlas,
+            device,
+            wgpu::MultisampleState::default(),
+            None,
+          ));
+        }
+        let areas = scene.texts[range.clone()]
+          .iter()
+          .filter(|t| intersects(t.rect(), visible))
+          .map(|t| TextArea {
+            buffer: &t.buffer,
+            left: (t.origin.x - view.origin.x) * k,
+            top: (t.origin.y - view.origin.y) * k,
+            scale: k,
+            bounds: TextBounds {
+              left: 0,
+              top: 0,
+              right: size.0 as i32,
+              bottom: size.1 as i32,
+            },
+            default_color: glyphon::Color::rgb(0, 0, 0),
+            custom_glyphs: &[],
+          });
+        if let Err(e) = self.text[text_batches].prepare(
+          device,
+          queue,
+          &mut fonts.system,
+          &mut self.atlas,
+          &self.viewport,
+          areas,
+          &mut self.swash,
+        ) {
+          log_error(&format!("text prepare failed: {e}"));
+        }
+        text_batches += 1;
+      }
+    }
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+      label: Some("oxnote canvas"),
+    });
+    let page = self.page.as_ref().filter(|_| scene.is_some());
+    let has_highlighter = page.is_some_and(|p| p.highlighter_end > p.highlighter_start);
+    if has_highlighter {
+      let layer = self.layer(device, size);
+      let page = self.page.as_ref().expect("page");
+      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("oxnote highlighter"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view: &layer,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      pass.set_pipeline(&self.highlighter);
+      pass.set_bind_group(0, &self.uniform_group, &[]);
+      pass.set_vertex_buffer(0, page.shapes.as_ref().expect("shapes").slice(..));
+      pass.draw(0..6, page.highlighter_start..page.highlighter_end);
+    }
+    {
+      let bg = view.background;
+      let bg = [bg.r, bg.g, bg.b].map(|c| {
+        let c = c as f64 / 255.0;
+        if linear {
+          if c <= 0.04045 {
+            c / 12.92
+          } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+          }
+        } else {
+          c
+        }
+      });
+      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("oxnote page"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view: target,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color {
+              r: bg[0],
+              g: bg[1],
+              b: bg[2],
+              a: view.background.opacity() as f64,
+            }),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      if let (Some(scene), Some(page)) = (scene, self.page.as_ref()) {
+        if has_highlighter {
+          pass.set_pipeline(&self.composite);
+          pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
+          pass.draw(0..3, 0..1);
+        }
+        let mut batch = 0;
+        for cmd in &scene.cmds {
+          match cmd {
+            Cmd::Shapes(range) => {
+              let Some(buffer) = &page.shapes else { continue };
+              pass.set_pipeline(&self.shapes);
+              pass.set_bind_group(0, &self.uniform_group, &[]);
+              pass.set_vertex_buffer(0, buffer.slice(..));
+              pass.draw(0..6, range.clone());
+            }
+            Cmd::Image(i) => {
+              let (Some(quads), Some(texture)) = (&page.quads, page.textures.get(scene.images[*i].texture)) else {
+                continue;
+              };
+              pass.set_pipeline(&self.images);
+              pass.set_bind_group(0, &self.uniform_group, &[]);
+              pass.set_bind_group(1, texture, &[]);
+              pass.set_vertex_buffer(0, quads.slice(..));
+              let i = *i as u32;
+              pass.draw(0..6, i..i + 1);
+            }
+            Cmd::Text(_) => {
+              if let Err(e) = self.text[batch].render(&self.atlas, &self.viewport, &mut pass) {
+                log_error(&format!("text render failed: {e}"));
+              }
+              batch += 1;
+            }
+          }
+        }
+      }
+    }
+    queue.submit([encoder.finish()]);
+    self.atlas.trim();
+  }
+}
+
+fn intersects(a: oxnote_core::Rect, b: oxnote_core::Rect) -> bool {
+  a.origin.x <= b.right() && b.origin.x <= a.right() && a.origin.y <= b.bottom() && b.origin.y <= a.bottom()
+}
+
+fn log_error(msg: &str) {
+  #[cfg(not(target_arch = "wasm32"))]
+  eprintln!("oxnote-canvas: {msg}");
+  #[cfg(target_arch = "wasm32")]
+  let _ = msg;
+}

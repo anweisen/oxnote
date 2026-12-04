@@ -1,0 +1,519 @@
+//! Golden-image tests: scenes built in code and pages from `testdata/`, rendered through `render_to_rgba` on Mesa's
+//! software rasterizer (llvmpipe/lavapipe) and compared with PNGs in `tests/golden/` with a per-pixel tolerance.
+//!
+//! Without llvmpipe the tests skip, unless `OXNOTE_REQUIRE_GPU=1` (CI), which turns a missing adapter into a
+//! failure. `OXNOTE_UPDATE_GOLDEN=1` rewrites the PNGs. On a mismatch, the actual image and a diff are written next
+//! to the test binary's temp dir and the path is printed.
+
+use std::path::{Path, PathBuf};
+
+use oxnote_canvas::{Canvas, CanvasOptions, View, render_to_rgba};
+use oxnote_core::{
+  Alignment, Anchor, AssetStore, Block, BlockContent, Color, FileContent, ImageContent, InkContent, InkPoint, InkTool,
+  ListKind, ListMarker, MemoryAssetStore, Notebook, Page, Paragraph, PdfDocument, PdfPageContent, Point, Section,
+  SectionEntry, Size, Stroke, StrokeId, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
+};
+
+const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// A channel may differ by this much without counting as a mismatch.
+const CHANNEL_TOLERANCE: u8 = 24;
+/// Share of pixels allowed to exceed the channel tolerance.
+const MAX_MISMATCH: f64 = 0.002;
+
+struct Gpu {
+  device: wgpu::Device,
+  queue: wgpu::Queue,
+}
+
+fn gpu() -> Option<Gpu> {
+  let required = std::env::var("OXNOTE_REQUIRE_GPU").is_ok_and(|v| v == "1");
+  let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+    backends: wgpu::Backends::VULKAN,
+    ..wgpu::InstanceDescriptor::new_without_display_handle()
+  });
+  let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+  let names: Vec<String> = adapters.iter().map(|a| a.get_info().name).collect();
+  let Some(adapter) = adapters.into_iter().find(|a| a.get_info().driver == "llvmpipe") else {
+    assert!(
+      !required,
+      "OXNOTE_REQUIRE_GPU=1 but no llvmpipe adapter (found {names:?})"
+    );
+    eprintln!("skipping golden test: no llvmpipe adapter (found {names:?})");
+    return None;
+  };
+  let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+  Some(Gpu { device, queue })
+}
+
+fn golden_dir() -> PathBuf {
+  Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden")
+}
+
+fn render(gpu: &Gpu, page: &Page, nb: &Notebook, assets: &MemoryAssetStore, view: View) -> Vec<u8> {
+  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  canvas.set_page(&gpu.device, &gpu.queue, page, nb, assets);
+  render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view)
+}
+
+fn check(name: &str, size: (u32, u32), rgba: &[u8]) {
+  let path = golden_dir().join(format!("{name}.png"));
+  let actual = image::RgbaImage::from_raw(size.0, size.1, rgba.to_vec()).expect("image size");
+  if std::env::var("OXNOTE_UPDATE_GOLDEN").is_ok_and(|v| v == "1") || !path.exists() {
+    actual.save(&path).expect("write golden");
+    eprintln!("wrote {}", path.display());
+    return;
+  }
+  let expected = image::open(&path).expect("read golden").into_rgba8();
+  assert_eq!(expected.dimensions(), actual.dimensions(), "{name}: size changed");
+  let mut bad = 0usize;
+  let mut diff = image::RgbaImage::new(size.0, size.1);
+  for ((e, a), d) in expected.pixels().zip(actual.pixels()).zip(diff.pixels_mut()) {
+    let m = e.0.iter().zip(a.0).map(|(x, y)| x.abs_diff(y)).max().unwrap_or(0);
+    if m > CHANNEL_TOLERANCE {
+      bad += 1;
+      *d = image::Rgba([255, 0, 0, 255]);
+    } else {
+      *d = image::Rgba([m * 4, m * 4, m * 4, 255]);
+    }
+  }
+  let share = bad as f64 / (size.0 * size.1) as f64;
+  if share > MAX_MISMATCH {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    actual.save(dir.join(format!("{name}.actual.png"))).ok();
+    diff.save(dir.join(format!("{name}.diff.png"))).ok();
+    panic!(
+      "{name}: {bad} pixels ({:.3} %) differ from {}; actual and diff in {}",
+      share * 100.0,
+      path.display(),
+      dir.display()
+    );
+  }
+}
+
+fn view(size: (u32, u32), zoom: f32, origin: Point) -> View {
+  View {
+    zoom,
+    origin,
+    ..View::new(size, 1.0)
+  }
+}
+
+fn stroke(tool: InkTool, color: Color, width: f32, points: Vec<InkPoint>) -> Stroke {
+  Stroke {
+    id: StrokeId::new(),
+    tool,
+    color,
+    width,
+    points,
+  }
+}
+
+fn wave(x0: f32, y0: f32, n: usize, pressure: bool) -> Vec<InkPoint> {
+  (0..n)
+    .map(|i| {
+      let t = i as f32 / (n - 1) as f32;
+      let (x, y) = (x0 + t * 160.0, y0 + (t * 12.0).sin() * 12.0);
+      if pressure {
+        InkPoint::with_pressure(x, y, (t * std::f32::consts::PI).sin())
+      } else {
+        InkPoint::new(x, y)
+      }
+    })
+    .collect()
+}
+
+fn page(blocks: Vec<Block>) -> Page {
+  Page {
+    id: oxnote_core::PageId::new(),
+    title: "test".into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+    blocks,
+  }
+}
+
+fn run(text: &str, f: impl FnOnce(&mut TextStyle)) -> TextRun {
+  let mut r = TextRun::plain(text);
+  f(&mut r.style);
+  r
+}
+
+fn para(runs: Vec<TextRun>) -> Paragraph {
+  Paragraph {
+    runs,
+    ..Default::default()
+  }
+}
+
+fn text_block(x: f32, y: f32, width: f32, items: Vec<TextItem>) -> Block {
+  let mut b = Block::new(Point::new(x, y), BlockContent::Text(TextContent { items }));
+  b.size = Some(Size::new(width, 0.0));
+  b
+}
+
+/// A 64x48 gradient with a transparent corner.
+fn test_png() -> Vec<u8> {
+  let img = image::RgbaImage::from_fn(64, 48, |x, y| {
+    let a = if x > 48 && y < 12 { 0 } else { 255 };
+    image::Rgba([(x * 4) as u8, (y * 5) as u8, 160, a])
+  });
+  let mut out = Vec::new();
+  img
+    .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+    .unwrap();
+  out
+}
+
+fn add_png(nb: &mut Notebook, store: &mut MemoryAssetStore) -> oxnote_core::AssetId {
+  let data = test_png();
+  let size = data.len() as u64;
+  let hash = store.put(data);
+  nb.add_asset(hash, size, "image/png".into(), Some("test.png".into()))
+}
+
+#[test]
+fn ink() {
+  let Some(gpu) = gpu() else { return };
+  let ink = InkContent {
+    strokes: vec![
+      stroke(
+        InkTool::Highlighter,
+        Color::rgb(255, 230, 0),
+        14.0,
+        wave(10.0, 30.0, 40, false),
+      ),
+      stroke(
+        InkTool::Highlighter,
+        Color::rgb(255, 230, 0),
+        14.0,
+        wave(40.0, 40.0, 40, false),
+      ),
+      stroke(InkTool::Pen, Color::rgb(20, 40, 160), 5.0, wave(10.0, 30.0, 60, true)),
+      stroke(InkTool::Pen, Color::rgb(200, 30, 30), 1.0, wave(10.0, 70.0, 30, false)),
+      stroke(
+        InkTool::Pencil,
+        Color::rgb(60, 60, 60),
+        0.3,
+        wave(10.0, 95.0, 30, false),
+      ),
+      stroke(
+        InkTool::Pen,
+        Color::rgb(0, 120, 0),
+        8.0,
+        vec![InkPoint::new(190.0, 20.0)],
+      ),
+      stroke(
+        InkTool::Pen,
+        Color::rgba(0, 0, 0, 128),
+        3.0,
+        vec![InkPoint::new(180.0, 40.0), InkPoint::new(180.0, 110.0)],
+      ),
+    ],
+  };
+  let p = page(vec![Block::new(Point::new(10.0, 10.0), BlockContent::Ink(ink))]);
+  let size = (320, 200);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.0, Point::ZERO),
+  );
+  check("ink", size, &rgba);
+}
+
+#[test]
+fn rich_text() {
+  let Some(gpu) = gpu() else { return };
+  let bullet = |level: u8, text: &str| {
+    TextItem::Paragraph(Paragraph {
+      level,
+      list: Some(ListMarker {
+        kind: ListKind::Bullet,
+        format: None,
+        start: None,
+      }),
+      ..para(vec![TextRun::plain(text)])
+    })
+  };
+  let numbered = |text: &str| {
+    TextItem::Paragraph(Paragraph {
+      list: Some(ListMarker {
+        kind: ListKind::Ordered,
+        format: None,
+        start: None,
+      }),
+      ..para(vec![TextRun::plain(text)])
+    })
+  };
+  let items = vec![
+    TextItem::Paragraph(para(vec![run("Heading", |s| {
+      s.size = Some(18.0);
+      s.bold = true;
+    })])),
+    TextItem::Paragraph(para(vec![
+      TextRun::plain("Plain, "),
+      run("bold", |s| s.bold = true),
+      TextRun::plain(", "),
+      run("italic", |s| s.italic = true),
+      TextRun::plain(", "),
+      run("underlined", |s| s.underline = true),
+      TextRun::plain(", "),
+      run("struck", |s| s.strikethrough = true),
+      TextRun::plain(", "),
+      run("red", |s| s.color = Some(Color::rgb(220, 0, 0))),
+      TextRun::plain(" and "),
+      run("highlighted", |s| s.highlight = Some(Color::rgb(255, 240, 0))),
+      TextRun::plain(" text that wraps at the block width, with a "),
+      TextRun {
+        link: Some("https://example.com".into()),
+        ..TextRun::plain("link")
+      },
+      TextRun::plain("."),
+    ])),
+    bullet(0, "First bullet"),
+    bullet(1, "Nested bullet"),
+    numbered("One"),
+    numbered("Two"),
+    TextItem::Paragraph(Paragraph {
+      tags: vec![Tag {
+        label: "To Do".into(),
+        checked: Some(true),
+      }],
+      ..para(vec![TextRun::plain("Done task")])
+    }),
+    TextItem::Paragraph(Paragraph {
+      tags: vec![
+        Tag {
+          label: "To Do".into(),
+          checked: Some(false),
+        },
+        Tag {
+          label: "Important".into(),
+          checked: None,
+        },
+      ],
+      ..para(vec![TextRun::plain("Open, important task")])
+    }),
+    TextItem::Paragraph(Paragraph {
+      alignment: Alignment::Center,
+      ..para(vec![TextRun::plain("centred")])
+    }),
+  ];
+  let p = page(vec![text_block(10.0, 10.0, 260.0, items)]);
+  let size = (400, 420);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.0, Point::ZERO),
+  );
+  check("rich_text", size, &rgba);
+}
+
+#[test]
+fn table() {
+  let Some(gpu) = gpu() else { return };
+  let cell = |text: &str, bg: Option<Color>| TableCell {
+    items: vec![TextItem::Paragraph(para(vec![TextRun::plain(text)]))],
+    background: bg,
+    ..Default::default()
+  };
+  let table = Table {
+    borders: true,
+    column_widths: vec![70.0, 140.0],
+    rows: vec![
+      TableRow {
+        cells: vec![
+          cell("Name", Some(Color::rgb(220, 230, 245))),
+          cell("Value", Some(Color::rgb(220, 230, 245))),
+        ],
+        ..Default::default()
+      },
+      TableRow {
+        cells: vec![
+          cell("alpha", None),
+          cell("a longer cell that wraps onto two lines", None),
+        ],
+        ..Default::default()
+      },
+      TableRow {
+        cells: vec![cell("beta", None), cell("2", Some(Color::rgb(255, 235, 235)))],
+        ..Default::default()
+      },
+    ],
+    ..Default::default()
+  };
+  let items = vec![
+    TextItem::Paragraph(para(vec![TextRun::plain("Above the table")])),
+    TextItem::Table(table),
+    TextItem::Paragraph(para(vec![TextRun::plain("Below the table")])),
+  ];
+  let p = page(vec![text_block(10.0, 10.0, 240.0, items)]);
+  let size = (360, 220);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.0, Point::ZERO),
+  );
+  check("table", size, &rgba);
+}
+
+#[test]
+fn images_files_pdf() {
+  let Some(gpu) = gpu() else { return };
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let png = add_png(&mut nb, &mut store);
+  let missing = nb.add_asset(oxnote_core::ContentHash::of(b"gone"), 4, "image/png".into(), None);
+  let pdf_asset = nb.add_asset(oxnote_core::ContentHash::of(b"%PDF"), 4, "application/pdf".into(), None);
+  let doc = PdfDocument::new(pdf_asset, 2);
+  let (page0, page1) = (doc.page_ref(0).unwrap(), doc.page_ref(1).unwrap());
+  nb.documents.push(doc);
+  let image = |asset, size| {
+    BlockContent::Image(ImageContent {
+      asset: Some(asset),
+      size,
+      ..Default::default()
+    })
+  };
+  let pdf = |page, preview| {
+    BlockContent::PdfPage(PdfPageContent {
+      page,
+      size: Some(Size::new(85.0, 110.0)),
+      preview,
+      text: None,
+    })
+  };
+  let p = page(vec![
+    Block::new(Point::new(10.0, 10.0), image(png, None)),
+    Block::new(Point::new(70.0, 10.0), image(png, Some(Size::new(96.0, 36.0)))),
+    Block::new(Point::new(180.0, 10.0), image(missing, Some(Size::new(48.0, 36.0)))),
+    Block::new(
+      Point::new(10.0, 60.0),
+      BlockContent::File(FileContent {
+        asset: None,
+        file_name: "lecture notes.pdf".into(),
+      }),
+    ),
+    Block::new(Point::new(10.0, 100.0), pdf(page0, Some(png))),
+    Block::new(Point::new(110.0, 100.0), pdf(page1, None)),
+  ]);
+  let size = (340, 320);
+  let rgba = render(&gpu, &p, &nb, &store, view(size, 1.0, Point::ZERO));
+  check("images_files_pdf", size, &rgba);
+}
+
+#[test]
+fn anchored_and_zoomed() {
+  let Some(gpu) = gpu() else { return };
+  let mut nb = Notebook::new("t");
+  let pdf_asset = nb.add_asset(oxnote_core::ContentHash::of(b"%PDF"), 4, "application/pdf".into(), None);
+  let doc = PdfDocument::new(pdf_asset, 1);
+  let page_ref = doc.page_ref(0).unwrap();
+  nb.documents.push(doc);
+  let pdf = Block::new(
+    Point::new(40.0, 30.0),
+    BlockContent::PdfPage(PdfPageContent {
+      page: page_ref,
+      size: Some(Size::new(120.0, 90.0)),
+      preview: None,
+      text: None,
+    }),
+  );
+  let mut ink = Block::new(
+    Point::new(10.0, 40.0),
+    BlockContent::Ink(InkContent {
+      strokes: vec![stroke(
+        InkTool::Pen,
+        Color::rgb(200, 0, 0),
+        2.0,
+        wave(0.0, 0.0, 30, true),
+      )],
+    }),
+  );
+  ink.anchor = Some(Anchor::PdfPage { page: page_ref });
+  let mut note = text_block(
+    0.0,
+    95.0,
+    120.0,
+    vec![TextItem::Paragraph(para(vec![TextRun::plain("anchored below")]))],
+  );
+  note.anchor = Some(Anchor::Block { block: pdf.id });
+  let p = page(vec![pdf, ink, note]);
+  let size = (300, 260);
+  let rgba = render(
+    &gpu,
+    &p,
+    &nb,
+    &MemoryAssetStore::new(),
+    view(size, 2.0, Point::new(25.0, 20.0)),
+  );
+  check("anchored_zoomed", size, &rgba);
+}
+
+fn fixture(path: &str) -> (Notebook, MemoryAssetStore) {
+  let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path);
+  let import = oxnote_import_one::import_path(&path).expect("import fixture");
+  (import.notebook, import.assets)
+}
+
+fn first_page(nb: &Notebook) -> &Page {
+  nb.entries
+    .iter()
+    .find_map(|e| match e {
+      SectionEntry::Section(Section { pages, .. }) => pages.first(),
+      SectionEntry::Group(_) => None,
+    })
+    .expect("a page")
+}
+
+#[test]
+fn fixture_page() {
+  let Some(gpu) = gpu() else { return };
+  let (nb, assets) = fixture("testdata/onenote-rs/New Section 1.one");
+  let page = first_page(&nb);
+  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  canvas.set_page(&gpu.device, &gpu.queue, page, &nb, &assets);
+  let size = (480, 960);
+  let mut v = View::new(size, 1.0);
+  v.fit_width(canvas.page_bounds().expect("bounds"), 12.0);
+  let rgba = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &v);
+  check("fixture_new_section_1", size, &rgba);
+}
+
+#[test]
+fn srgb_and_bgra_targets_match() {
+  let Some(gpu) = gpu() else { return };
+  let p = page(vec![text_block(
+    5.0,
+    5.0,
+    150.0,
+    vec![TextItem::Paragraph(para(vec![run("sRGB            .", |s| {
+      s.highlight = Some(Color::rgb(120, 200, 255))
+    })]))],
+  )]);
+  let size = (160, 40);
+  let nb = Notebook::new("t");
+  let assets = MemoryAssetStore::new();
+  let mut out = Vec::new();
+  for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb] {
+    let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, format, CanvasOptions { system_fonts: false });
+    canvas.set_page(&gpu.device, &gpu.queue, &p, &nb, &assets);
+    out.push(render_to_rgba(
+      &gpu.device,
+      &gpu.queue,
+      &mut canvas,
+      &view(size, 1.0, Point::ZERO),
+    ));
+  }
+  // the highlight colour survives the sRGB round trip; text edges blend differently (linear vs sRGB space)
+  let px = |buf: &[u8]| buf[(15 * size.0 as usize + 55) * 4..][..4].to_vec();
+  let (a, b) = (px(&out[0]), px(&out[1]));
+  assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 2), "{a:?} vs {b:?}");
+}
