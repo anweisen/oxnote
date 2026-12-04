@@ -63,7 +63,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: wasm
-      - run: cargo build -p oxnote-core -p oxnote-export -p oxnote-import-one --target wasm32-unknown-unknown
+      - run: cargo build -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store --target wasm32-unknown-unknown
 
   deny:
     name: cargo deny (licenses, advisories, sources)

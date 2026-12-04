@@ -3,7 +3,7 @@
 A handwriting-first note app in Rust, meant to replace OneNote: notebooks with sections and pages, where every page
 is an unbounded canvas of positioned text, images, ink, attachments and PDF pages. It reads existing OneNote
 notebooks. The GPU canvas and the app shells come later; this repository currently holds the data model, the OneNote
-importer, exporters and a command-line tool.
+importer, the notebook folder store, exporters and a command-line tool.
 
 ## Crates
 
@@ -12,9 +12,10 @@ importer, exporters and a command-line tool.
 | `crates/oxnote-core` | The data model, independent of OneNote. Notebook, section groups, sections, pages, positioned blocks (rich text with lists and tables, images, ink, attachments, PDF pages), content-addressed assets, PDF documents. Every notebook, section, page, block, text node and stroke has a uuid for a later operation-based sync. Everything is serde-serializable. |
 | `crates/oxnote-import-one` | Converts [`onenote_parser`](https://crates.io/crates/onenote_parser) output into the core model. All OneNote-specific code lives here. |
 | `crates/oxnote-export` | Writes a notebook, section or page as JSON (the core model), Markdown, or HTML. |
-| `crates/oxnote-cli` | The `oxnote` binary: `info` and `convert`. |
+| `crates/oxnote-store` | The notebook folder: per-device append-only operation logs, content-addressed assets, a deterministic merge of all devices' logs, snapshots. Works on any synced folder; builds for the web (in-memory storage). |
+| `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert` and `probe`. |
 
-Planned: `store` (persistence and sync), `ink` (stroke smoothing, hit testing, eraser), `canvas` (wgpu renderer), and
+Planned: `ink` (stroke smoothing, hit testing, eraser), `canvas` (wgpu renderer), and
 shells: GPUI on desktop, SwiftUI on iPad, WASM on the web.
 
 ## Model notes
@@ -30,6 +31,19 @@ shells: GPUI on desktop, SwiftUI on iPad, WASM on the web.
   (`Anchor::PdfPage`), which makes their position relative to that page.
 - **Ink points** carry x, y and optional pressure, tilt, azimuth and timestamp. Strokes have a tool (pen, pencil,
   highlighter), colour and nominal width.
+
+## Notebook folder
+
+oxnote keeps a notebook in a plain folder (`<name>.oxnote/`) that any sync tool can carry (OneDrive, iCloud Drive,
+Nextcloud, Syncthing, a network share). No file is written by two devices: each device appends operations to its own
+log under `log/<device>/`, assets are immutable files under `assets/` named by their SHA-256, and every device replays
+all logs in one total order (Lamport clock, device, sequence number), so devices that have the same files see the same
+notebook. Half-synced files (a torn last line, a missing segment, an asset still uploading) are skipped with a warning
+and picked up once they arrive. Format, operations and conflict rules:
+[docs/superpowers/specs/m2-store.md](docs/superpowers/specs/m2-store.md).
+
+The device id comes from `oxnote/device-id` in the config directory (`%APPDATA%`, `~/Library/Application Support`,
+`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`.
 
 ## OneNote import
 
@@ -69,7 +83,13 @@ sh scripts/fetch-testdata.sh                 # optional: more samples into testd
 
 cargo run -p oxnote-cli -- info "testdata/onenote-rs/New Section Group/Open Notebook.onetoc2"
 cargo run -p oxnote-cli -- convert testdata/onenote-rs/handwriting_recognition.one --to html --out /tmp/oxnote-html
+
+cargo run -p oxnote-cli -- import "testdata/onenote-rs/New Section Group" /tmp/Notes.oxnote
+cargo run -p oxnote-cli -- info /tmp/Notes.oxnote         # info, convert and probe read notebook folders too
 ```
+
+`oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
+exist or be empty.
 
 `oxnote probe <path>` prints a reader-neutral JSON summary used by the OneNote test harness
 ([tools/onenote-harness](tools/onenote-harness/README.md)), which checks every `.one` reader and writer against
@@ -86,9 +106,11 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.88 |
 | snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
-| fuzzing the importer and exporters | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| store: OneNote samples round trip, conflict rules, torn/missing segments, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
+| `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
+| fuzzing the importer, exporters and store log replay | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
-| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 
 ## Test data
