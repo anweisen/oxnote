@@ -29,6 +29,11 @@ impl TextContent {
     out.trim_end_matches('\n').to_string()
   }
 
+  /// Snaps inline ink, also in table cells, onto the stored grid, see [`crate::InkPoint::canonical`].
+  pub fn canonicalize_ink(&mut self) {
+    canonicalize_items(&mut self.items);
+  }
+
   /// Depth-first walk over all items, including those nested in table cells.
   pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a TextItem)) {
     walk_items(&self.items, f);
@@ -42,6 +47,20 @@ fn walk_items<'a>(items: &'a [TextItem], f: &mut impl FnMut(&'a TextItem)) {
       for cell in t.rows.iter().flat_map(|r| &r.cells) {
         walk_items(&cell.items, f);
       }
+    }
+  }
+}
+
+fn canonicalize_items(items: &mut [TextItem]) {
+  for item in items {
+    match item {
+      TextItem::Ink(ink) => ink.canonicalize(),
+      TextItem::Table(t) => {
+        for cell in t.rows.iter_mut().flat_map(|r| &mut r.cells) {
+          canonicalize_items(&mut cell.items);
+        }
+      }
+      TextItem::Paragraph(_) | TextItem::Image(_) | TextItem::File(_) => {}
     }
   }
 }

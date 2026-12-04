@@ -63,6 +63,15 @@ impl BlockContent {
     }
   }
 
+  /// Snaps all ink (also inline ink in text) onto the stored grid, see [`crate::InkPoint::canonical`].
+  pub fn canonicalize_ink(&mut self) {
+    match self {
+      BlockContent::Ink(ink) => ink.canonicalize(),
+      BlockContent::Text(text) => text.canonicalize_ink(),
+      BlockContent::Image(_) | BlockContent::File(_) | BlockContent::PdfPage(_) => {}
+    }
+  }
+
   /// Every asset this content refers to, including those nested in text.
   pub fn asset_refs(&self) -> Vec<AssetId> {
     let mut out = Vec::new();

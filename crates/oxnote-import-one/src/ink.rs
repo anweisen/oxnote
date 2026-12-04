@@ -10,6 +10,7 @@ const PEN_TIP_RECTANGLE: u8 = 1;
 impl PageCtx<'_> {
   /// Convert ink to strokes relative to their own bounding box; returns the box (in points, page space) too.
   /// onenote_parser exposes only x/y per point, so pressure, tilt and timing stay `None`.
+  /// Points are canonical ([`oxnote_core::InkPoint::canonical`]), as the store keeps them.
   pub fn ink(&mut self, ink: &Ink) -> (InkContent, Option<Rect>) {
     let mut strokes = Vec::new();
     self.collect(ink, &mut strokes);
@@ -18,6 +19,7 @@ impl PageCtx<'_> {
     if let Some(b) = bounds {
       content.translate(-b.origin.x, -b.origin.y);
     }
+    content.canonicalize();
     (content, bounds)
   }
 
