@@ -1,5 +1,6 @@
 //! The GPUI window: notebook tree on the left, canvas on the right.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +16,7 @@ use oxnote_editor::{EditorError, Motion, PdfInsert, PointerKind, Sample, TextCar
 
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, NotebookEditor, load};
-use crate::pdf_tiles::PdfTiles;
+use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::stats::Samples;
 use crate::tree::{self, PageRef, Row, RowKind};
 use crate::view::ViewState;
@@ -100,6 +101,8 @@ struct Viewer {
   /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
   since_prepare: Vec<StrokeEvent>,
   tick_scheduled: bool,
+  /// Bumped per opened notebook; an older folder watch stops.
+  watch: u64,
 }
 
 /// Physical pixels per point at zoom 1.
@@ -189,6 +192,7 @@ impl Viewer {
       editor,
     });
     self.select(first, cx);
+    self.watch_folder(cx);
   }
 
   /// Shows `page` once it is prepared; the current page stays visible until then.
@@ -310,6 +314,7 @@ impl Viewer {
     if let Some((page, took)) = self.ready.take() {
       self.page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
+      self.redraw = true;
       let events = std::mem::take(&mut self.since_prepare);
       let mut wet = self
         .doc
@@ -397,24 +402,43 @@ impl Viewer {
     if requests.is_empty() {
       return;
     }
+    // hashes from the notebook as it is now: another device may have added the PDF since it was opened
+    let state = &doc.editor.state().assets;
+    let hashes: HashMap<_, _> = requests
+      .iter()
+      .filter_map(|r| Some((r.asset, state.get(&r.asset)?.hash)))
+      .collect();
     let (loaded, tiles) = (doc.loaded.clone(), self.pdf_tiles.clone());
     let job = cx
       .background_executor()
-      .spawn(async move { tiles.render(&requests, &loaded.notebook, loaded.assets.as_ref()) });
+      .spawn(async move { tiles.render(&requests, &hashes, loaded.assets.as_ref()) });
     cx.spawn(async move |this, cx| {
       let rendered = job.await;
+      let mut waiting = false;
       let _ = this.update(cx, |this, cx| {
         this.host.with_canvas(&mut |device, queue, canvas| {
-          for (key, result) in &rendered {
-            match result {
-              Ok(b) => canvas.set_pdf_tile(device, queue, *key, (b.width, b.height), &b.rgba),
-              Err(_) => canvas.pdf_tile_failed(*key),
+          for (key, tile) in &rendered {
+            match tile {
+              Tile::Rendered(b) => canvas.set_pdf_tile(device, queue, *key, (b.width, b.height), &b.rgba),
+              Tile::Unavailable => {
+                canvas.pdf_tile_unavailable(*key);
+                waiting = true;
+              }
+              Tile::Failed => canvas.pdf_tile_failed(*key),
             }
           }
         });
         this.redraw = true;
         cx.notify();
       });
+      if waiting {
+        // look again once the sync client had time to deliver the file
+        cx.background_executor().timer(Duration::from_secs(2)).await;
+        let _ = this.update(cx, |this, cx| {
+          this.redraw = true;
+          cx.notify();
+        });
+      }
     })
     .detach();
   }
@@ -675,6 +699,44 @@ impl Viewer {
       e.insert_image(bytes, dims, at, visible * 0.8, name.as_deref())
         .map(|_| ())
     });
+  }
+
+  /// Reads what other devices wrote into the notebook folder (a sync client delivers their logs), every 2 s while
+  /// this notebook is open; changes show like local ones.
+  fn watch_folder(&mut self, cx: &mut Context<Self>) {
+    self.watch += 1;
+    let id = self.watch;
+    cx.spawn(async move |this, cx| {
+      loop {
+        cx.background_executor().timer(Duration::from_secs(2)).await;
+        let keep = this.update(cx, |this, cx| {
+          if this.watch != id {
+            return false;
+          }
+          let Some(doc) = &mut this.doc else { return false };
+          if doc.editor.is_read_only() {
+            return false;
+          }
+          // a gesture in progress finishes first; its stroke is not lost, the next round picks the changes up
+          if this.inking {
+            return true;
+          }
+          match doc.editor.refresh() {
+            Ok(0) => {}
+            Ok(n) => {
+              this.status = format!("{n} changes from other devices");
+              this.apply_delta(cx);
+            }
+            Err(e) => this.status = e.to_string(),
+          }
+          true
+        });
+        if !matches!(keep, Ok(true)) {
+          break;
+        }
+      }
+    })
+    .detach();
   }
 
   fn tool_button(
@@ -1057,6 +1119,7 @@ pub fn run(opts: Options) {
               refit: false,
               since_prepare: Vec::new(),
               tick_scheduled: false,
+              watch: 0,
               page_bounds: None,
             };
             if let Some(path) = opts.path.clone() {

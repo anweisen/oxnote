@@ -208,6 +208,11 @@ impl<T> TileCache<T> {
     self.bytes += bytes;
   }
 
+  /// Ask for `key` again in a later frame.
+  pub fn retry(&mut self, key: PdfTileKey) {
+    self.pending.remove(&key);
+  }
+
   pub fn fail(&mut self, key: PdfTileKey) {
     self.pending.remove(&key);
     self.failed.insert(key);

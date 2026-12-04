@@ -345,6 +345,12 @@ impl Canvas {
     self.renderer.upload_tile(device, queue, key, size, rgba);
   }
 
+  /// The PDF's bytes are not there yet (a sync client is still delivering them): the tile is requested again in a
+  /// later frame.
+  pub fn pdf_tile_unavailable(&mut self, key: PdfTileKey) {
+    self.renderer.pdf_tiles.retry(key);
+  }
+
   /// The host could not render this tile; it is not requested again.
   pub fn pdf_tile_failed(&mut self, key: PdfTileKey) {
     self.renderer.pdf_tiles.fail(key);
