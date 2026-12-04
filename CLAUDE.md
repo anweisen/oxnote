@@ -21,6 +21,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 | `docs/research/gpui-wgpu-embedding.md` | hosting the wgpu canvas in GPUI on Windows (M3), canvas latency, pen input on Windows, `spikes/gpui-wgpu` |
 | `docs/research/tooling-legal-naming.md` | xtool/iOS builds, legal basis, the name, latency figures |
 | `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone; `specs/m2-store.md` for anything in `oxnote-store`, the notebook folder format or sync |
+| `docs/superpowers/specs/m4-editor.md` | touching `oxnote-ink` or `oxnote-editor` (stroke building, smoothing measurements, hit testing, undo, text boxes), wet ink or editing in the canvas or desktop |
 | `testdata/README.md` | adding or fetching OneNote sample files |
 
 ## Workflow

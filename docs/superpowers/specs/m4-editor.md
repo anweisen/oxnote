@@ -1,6 +1,7 @@
 # M4: ink and editor
 
-Status: planned 2026-12-04. Milestone M4 ("Ink + editor"). Builds on M2 (`oxnote-store`) and M3 (`oxnote-canvas`,
+Status: planned 2026-12-04; store rule, `oxnote-ink` and `oxnote-editor` implemented 2026-12-04, canvas and desktop
+integration next. Milestone M4 ("Ink + editor"). Builds on M2 (`oxnote-store`) and M3 (`oxnote-canvas`,
 `oxnote-desktop`).
 
 ## Goal
@@ -93,6 +94,34 @@ reports.
   scaled to at most the visible width.
 - Editing a OneNote file: it is imported into a new `.oxnote` folder first (the host asks where); OneNote files are
   never written.
+
+#### Implemented (2026-12-04)
+
+- `Editor<S, C>::new(store)`; `Editor::read_only(&notebook)` for a notebook without a store (state built from
+  `ops_for_notebook`): viewing and selecting work, every edit returns `EditorError::ReadOnly`.
+- Time is an input: `tick(now_ms)` before events and from a timer while `needs_tick()`; no clock inside.
+- Undo steps are lists of changes (`from`/`to` of one block or one stroke). Undo and redo apply the inverse of a
+  step item by item and skip an item whose current state is not the step's `to` (changed by another device since);
+  the applied items become the redo (undo) step. A recreated block gets a new id and every step, the selection and
+  the ink-layer map are remapped.
+- Moving strokes uses `add_strokes` with the same ids (replace in place, one op, ids and z-order kept) instead of
+  remove + add; undoing an erase puts strokes back with `add_strokes.after` at their old place. Removal steps anchor
+  each stroke to its nearest neighbour that stays, so restoring in reverse order rebuilds the old order.
+- The ink layer is one block at (0, 0) on top of the page, created in the first stroke's undo step (undoing that
+  stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step.
+- Lasso: strokes of any ink block (imported pages have one block per stroke) by the 0.6 point fraction, other blocks
+  when 6 of 9 sample points of their rectangle are inside; a tap selects the topmost stroke within 3 pt, else the
+  topmost block; dragging inside the selection moves it at pointer up (`drag_offset` for the preview). Block
+  rectangles come from the host (`set_block_bounds`, the canvas scene has them) or an estimate.
+- Text: the open box is a copy of the block's content; `page()`/`block()` show it, `PageDelta.changed_blocks` names it
+  per keystroke. Written as one `create_block`/`update_block` per 500 ms pause or on blur (`text_blur`, tool change,
+  page change, undo); a new box left empty is never written, an existing box left empty is deleted. Caret positions
+  are (top-level paragraph, char offset); up/down and line-wise home/end need the layout, so the host sends
+  `text_set_caret`.
+- Images: `insert_image(bytes, pixel_size, at, max_width, file_name)`: the host passes the pixel size (decoding stays
+  in the canvas), 96 dpi scaled down to `max_width`.
+- Undo is per session, not per page; a step on another page changes the store but reports no delta for the open
+  page.
 
 ### `oxnote-canvas` additions
 
