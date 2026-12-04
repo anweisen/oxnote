@@ -57,6 +57,7 @@ Static files in `web/` (`index.html`, `main.js`); `sh scripts/build-web.sh` buil
 
 - CI builds `oxnote-web` for wasm32 and runs `wasm-bindgen` on it.
 - Rust unit tests for the platform-independent parts (tree JSON, file classification, view math) run natively.
-- Browser check: headless Chromium (Playwright) loads the page, feeds a fixture folder through the file input, waits
-  for the first frame and takes a screenshot; run by hand on rdev for now (the Playwright Docker image), a CI job once
-  it is stable.
+- CI job `web` (Playwright, user-approved test tooling): builds the viewer, makes a notebook folder with the CLI
+  (import + `insert-pdf`) and runs `web/test/smoke.js` in headless Chromium (WebGL2 on SwiftShader): both notebook
+  kinds open and draw, a pen stroke shows and lands in this browser's log, no page errors. Pixels are measured on
+  screenshots (a WebGL canvas cannot be read back after present).

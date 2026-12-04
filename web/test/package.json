@@ -1,0 +1,8 @@
+{
+  "name": "oxnote-web-test",
+  "private": true,
+  "description": "Browser smoke test of the web viewer (test tooling, not shipped)",
+  "devDependencies": {
+    "playwright": "1.65.0"
+  }
+}

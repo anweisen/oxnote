@@ -102,6 +102,33 @@ jobs:
           shared-key: wasm
       - run: cargo build -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
 
+  web:
+    name: web viewer (headless Chromium)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: web
+      - name: wasm-bindgen-cli matching Cargo.lock
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - run: PROFILE=release sh scripts/build-web.sh
+      - name: a notebook folder with a PDF for the test
+        run: |
+          d=00000000-0000-4000-8000-000000000001
+          cargo run -p oxnote-cli -- --no-cache import "testdata/onenote-rs/New Section 1.one" target/webtest/smoke.oxnote --device $d
+          cargo run -p oxnote-cli -- --no-cache insert-pdf target/webtest/smoke.oxnote testdata/pdf/lecture-v1.pdf --page 1 --at 700,40 --device $d
+      - working-directory: web/test
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          node smoke.js "$GITHUB_WORKSPACE" target/webtest/smoke.oxnote
+
   deny:
     name: cargo deny (licenses, advisories, sources)
     runs-on: ubuntu-latest
