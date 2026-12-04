@@ -39,7 +39,10 @@ macro_rules! sample {
   ($name:ident, $rel:expr) => {
     #[test]
     fn $name() {
-      insta::assert_json_snapshot!(probe($rel));
+      // sorted: serde_json's `preserve_order` may be on through feature unification (GPUI in oxnote-desktop)
+      insta::with_settings!({ sort_maps => true }, {
+        insta::assert_json_snapshot!(probe($rel));
+      });
     }
   };
 }
