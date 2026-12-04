@@ -1,7 +1,7 @@
 //! Shape instances: line segments with round caps (ink, rules, dots) and filled rectangles, in page points.
 
 use bytemuck::{Pod, Zeroable};
-use oxnote_core::{Color, InkContent, InkTool, Point, Rect, Stroke};
+use oxnote_core::{Color, InkTool, Point, Rect, Stroke};
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
@@ -116,18 +116,6 @@ pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
   c
 }
 
-/// Expand ink placed at `offset` into segments: highlighter strokes go to `highlighter`, everything else to `ink`.
-pub fn expand_ink(content: &InkContent, offset: Point, ink: &mut Vec<Shape>, highlighter: &mut Vec<Shape>) {
-  for stroke in &content.strokes {
-    let out = if stroke.tool == InkTool::Highlighter {
-      &mut *highlighter
-    } else {
-      &mut *ink
-    };
-    expand_stroke(stroke, offset, out);
-  }
-}
-
 pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
   let color = stroke_color(stroke);
   let pt = |i: usize| {
@@ -213,20 +201,12 @@ mod tests {
   }
 
   #[test]
-  fn highlighter_is_separate_and_translucent() {
-    let ink = InkContent {
-      strokes: vec![
-        stroke(
-          InkTool::Highlighter,
-          vec![InkPoint::new(0.0, 0.0), InkPoint::new(5.0, 0.0)],
-        ),
-        stroke(InkTool::Pen, vec![InkPoint::new(0.0, 0.0), InkPoint::new(5.0, 0.0)]),
-      ],
-    };
-    let (mut pen, mut hl) = (Vec::new(), Vec::new());
-    expand_ink(&ink, Point::ZERO, &mut pen, &mut hl);
-    assert_eq!((pen.len(), hl.len()), (1, 1));
-    assert!((hl[0].color[3] - HIGHLIGHTER_OPACITY).abs() < 1e-6);
+  fn highlighter_is_translucent() {
+    let points = vec![InkPoint::new(0.0, 0.0), InkPoint::new(5.0, 0.0)];
+    let hl = stroke(InkTool::Highlighter, points.clone());
+    let pen = stroke(InkTool::Pen, points);
+    assert!((stroke_color(&hl)[3] - HIGHLIGHTER_OPACITY).abs() < 1e-6);
+    assert_eq!(stroke_color(&pen)[3], 1.0);
   }
 
   #[test]

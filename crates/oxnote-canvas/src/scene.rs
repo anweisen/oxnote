@@ -7,8 +7,8 @@ use std::ops::Range;
 use glyphon::cosmic_text::Align;
 use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
-  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, ListKind, Notebook, Page,
-  Paragraph, Point, Rect, Size, Table, Tag, TextItem,
+  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkTool, ListKind,
+  Notebook, Page, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
 
 use crate::fonts::{Fonts, is_math_font};
@@ -98,6 +98,17 @@ pub struct Scene {
   pub bounds: Option<Rect>,
   /// Resolved page rectangle of every top-level block.
   pub blocks: HashMap<BlockId, Rect>,
+  /// Origin of every top-level ink block, for strokes added later in block coordinates.
+  pub ink_origins: HashMap<BlockId, Point>,
+  /// Instances of every stroke of a top-level ink block, so it can be hidden without a rebuild.
+  pub strokes: HashMap<(BlockId, StrokeId), StrokeShapes>,
+}
+
+/// Where a stroke's instances are: in `Scene::highlighter` or in `Scene::shapes`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrokeShapes {
+  pub highlighter: bool,
+  pub range: Range<u32>,
 }
 
 /// Absolute origin of every block: its position, plus the origin of what it is anchored to.
@@ -200,15 +211,29 @@ impl Builder<'_> {
     }
   }
 
-  fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point) {
-    let (mut pen, mut hl) = (Vec::new(), Vec::new());
-    shape::expand_ink(ink, offset, &mut pen, &mut hl);
-    for s in hl {
-      self.scene.bounds = union(self.scene.bounds, s.bounds());
-      self.scene.highlighter.push(s);
-    }
-    for s in pen {
-      self.shape(s);
+  fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point, block: Option<BlockId>) {
+    let mut out = Vec::new();
+    for stroke in &ink.strokes {
+      out.clear();
+      shape::expand_stroke(stroke, offset, &mut out);
+      let highlighter = stroke.tool == InkTool::Highlighter;
+      let len = |s: &Scene| if highlighter { s.highlighter.len() } else { s.shapes.len() } as u32;
+      let start = len(&self.scene);
+      for s in out.drain(..) {
+        if highlighter {
+          self.scene.bounds = union(self.scene.bounds, s.bounds());
+          self.scene.highlighter.push(s);
+        } else {
+          self.shape(s);
+        }
+      }
+      if let Some(block) = block {
+        let range = start..len(&self.scene);
+        self
+          .scene
+          .strokes
+          .insert((block, stroke.id), StrokeShapes { highlighter, range });
+      }
     }
   }
 
@@ -226,7 +251,8 @@ impl Builder<'_> {
         rect
       }
       BlockContent::Ink(ink) => {
-        self.ink(ink, origin);
+        self.ink(ink, origin, Some(block.id));
+        self.scene.ink_origins.insert(block.id, origin);
         let b = ink.bounds().unwrap_or_default();
         Rect::new(
           origin.x + b.origin.x,
@@ -394,7 +420,7 @@ impl Builder<'_> {
           size
         }
         TextItem::Ink(ink) => {
-          self.ink(ink, Point::new(origin.x, y));
+          self.ink(ink, Point::new(origin.x, y), None);
           let b = ink.bounds().unwrap_or_default();
           Size::new(b.right().max(0.0), b.bottom().max(0.0))
         }
@@ -1048,6 +1074,52 @@ mod tests {
     assert_eq!((scene.shapes.len(), scene.highlighter.len()), (1, 1));
     assert_eq!(scene.cmds, vec![Cmd::Shapes(0..1)]);
     assert_eq!(scene.bounds, Some(Rect::new(15.0, 15.0, 60.0, 36.0)));
+  }
+
+  #[test]
+  fn stroke_ranges_point_at_their_instances() {
+    let s = |tool, n: usize| Stroke {
+      id: StrokeId::new(),
+      tool,
+      color: Color::BLACK,
+      width: 2.0,
+      points: (0..n).map(|i| InkPoint::new(i as f32, 0.0)).collect(),
+    };
+    let strokes = vec![s(InkTool::Pen, 4), s(InkTool::Highlighter, 3), s(InkTool::Pen, 1)];
+    let block = Block::new(
+      Point::new(7.0, 9.0),
+      BlockContent::Ink(InkContent {
+        strokes: strokes.clone(),
+      }),
+    );
+    let id = block.id;
+    let scene = build(&page(vec![block]), &Notebook::new("t"));
+    let r = |i: usize| scene.strokes[&(id, strokes[i].id)].clone();
+    assert_eq!(
+      r(0),
+      StrokeShapes {
+        highlighter: false,
+        range: 0..3
+      }
+    );
+    assert_eq!(
+      r(1),
+      StrokeShapes {
+        highlighter: true,
+        range: 0..2
+      }
+    );
+    assert_eq!(
+      r(2),
+      StrokeShapes {
+        highlighter: false,
+        range: 3..4
+      }
+    );
+    assert_eq!(scene.ink_origins[&id], Point::new(7.0, 9.0));
+    let mut expected = Vec::new();
+    shape::expand_stroke(&strokes[2], Point::new(7.0, 9.0), &mut expected);
+    assert_eq!(scene.shapes[3..4], expected[..]);
   }
 
   #[test]

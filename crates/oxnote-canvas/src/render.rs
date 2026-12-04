@@ -6,7 +6,7 @@ use wgpu::util::DeviceExt;
 
 use crate::fonts::Fonts;
 use crate::images::Decoded;
-use crate::scene::{Cmd, Scene};
+use crate::scene::{Cmd, Scene, StrokeShapes};
 use crate::shape::Shape;
 use crate::view::View;
 
@@ -41,6 +41,7 @@ pub struct Renderer {
   text: Vec<TextRenderer>,
   swash: SwashCache,
   page: Option<PageGpu>,
+  overlay: Overlay,
 }
 
 /// Static per-page data, uploaded on `set_page`.
@@ -51,6 +52,59 @@ struct PageGpu {
   highlighter_end: u32,
   quads: Option<wgpu::Buffer>,
   textures: Vec<wgpu::BindGroup>,
+}
+
+/// Instances that change while a page is shown (strokes added since `set_page`, wet ink), rewritten as a whole.
+#[derive(Default)]
+struct Dynamic {
+  buffer: Option<wgpu::Buffer>,
+  len: u32,
+}
+
+impl Dynamic {
+  fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, shapes: &[Shape]) {
+    self.len = shapes.len() as u32;
+    if shapes.is_empty() {
+      return;
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(shapes);
+    if self.buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+      // doubling keeps a growing wet stroke from reallocating on every input event
+      let size = (bytes.len() as u64)
+        .next_power_of_two()
+        .max(64 * std::mem::size_of::<Shape>() as u64);
+      self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("oxnote dynamic shapes"),
+        size,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+      }));
+    }
+    queue.write_buffer(self.buffer.as_ref().expect("buffer"), 0, bytes);
+  }
+
+  fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    if let Some(buffer) = self.buffer.as_ref().filter(|_| self.len > 0) {
+      pass.set_vertex_buffer(0, buffer.slice(..));
+      pass.draw(0..6, 0..self.len);
+    }
+  }
+}
+
+/// Strokes drawn on top of the uploaded page: added since `set_page` (`delta`) and in progress (`wet`), each split
+/// into ordinary ink and highlighter.
+#[derive(Default)]
+struct Overlay {
+  delta: Dynamic,
+  delta_highlighter: Dynamic,
+  wet: Dynamic,
+  wet_highlighter: Dynamic,
+}
+
+impl Overlay {
+  fn has_highlighter(&self) -> bool {
+    self.delta_highlighter.len > 0 || self.wet_highlighter.len > 0
+  }
 }
 
 fn shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
@@ -271,6 +325,7 @@ impl Renderer {
       text: Vec::new(),
       swash: SwashCache::new(),
       page: None,
+      overlay: Overlay::default(),
     }
   }
 
@@ -286,7 +341,7 @@ impl Renderer {
       device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("oxnote shapes"),
         contents: bytemuck::cast_slice(&all),
-        usage: wgpu::BufferUsages::VERTEX,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
       })
     });
     let rects: Vec<[f32; 4]> = scene
@@ -370,6 +425,34 @@ impl Renderer {
       quads,
       textures,
     });
+    self.overlay.delta.len = 0;
+    self.overlay.delta_highlighter.len = 0;
+  }
+
+  /// Overwrite instances of the uploaded page with empty ones, which draw nothing.
+  pub fn hide(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes]) {
+    let Some(page) = &self.page else { return };
+    let Some(buffer) = &page.shapes else { return };
+    for r in ranges {
+      let offset = if r.highlighter { page.highlighter_start } else { 0 };
+      let (start, end) = (r.range.start + offset, r.range.end + offset);
+      if start >= end || end > page.highlighter_end {
+        continue;
+      }
+      let empty = vec![Shape::zeroed(); (end - start) as usize];
+      let at = start as u64 * std::mem::size_of::<Shape>() as u64;
+      queue.write_buffer(buffer, at, bytemuck::cast_slice(&empty));
+    }
+  }
+
+  pub fn set_delta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &[Shape], highlighter: &[Shape]) {
+    self.overlay.delta.write(device, queue, ink);
+    self.overlay.delta_highlighter.write(device, queue, highlighter);
+  }
+
+  pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &[Shape], highlighter: &[Shape]) {
+    self.overlay.wet.write(device, queue, ink);
+    self.overlay.wet_highlighter.write(device, queue, highlighter);
   }
 
   fn layer(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
@@ -483,7 +566,8 @@ impl Renderer {
       label: Some("oxnote canvas"),
     });
     let page = self.page.as_ref().filter(|_| scene.is_some());
-    let has_highlighter = page.is_some_and(|p| p.highlighter_end > p.highlighter_start);
+    let has_highlighter =
+      page.is_some_and(|p| p.highlighter_end > p.highlighter_start || self.overlay.has_highlighter());
     if has_highlighter {
       let layer = self.layer(device, size);
       let page = self.page.as_ref().expect("page");
@@ -505,8 +589,16 @@ impl Renderer {
       });
       pass.set_pipeline(&self.highlighter);
       pass.set_bind_group(0, &self.uniform_group, &[]);
-      pass.set_vertex_buffer(0, page.shapes.as_ref().expect("shapes").slice(..));
-      pass.draw(0..6, page.highlighter_start..page.highlighter_end);
+      if let Some(shapes) = page
+        .shapes
+        .as_ref()
+        .filter(|_| page.highlighter_end > page.highlighter_start)
+      {
+        pass.set_vertex_buffer(0, shapes.slice(..));
+        pass.draw(0..6, page.highlighter_start..page.highlighter_end);
+      }
+      self.overlay.delta_highlighter.draw(&mut pass);
+      self.overlay.wet_highlighter.draw(&mut pass);
     }
     {
       let bg = view.background;
@@ -578,6 +670,10 @@ impl Renderer {
             }
           }
         }
+        pass.set_pipeline(&self.shapes);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        self.overlay.delta.draw(&mut pass);
+        self.overlay.wet.draw(&mut pass);
       }
     }
     queue.submit([encoder.finish()]);

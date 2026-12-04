@@ -125,10 +125,22 @@ reports.
 
 ### `oxnote-canvas` additions
 
-- Wet layer: `set_wet(&[WetStroke])` drawn on top, rebuilt per input event from the active builder (only the active
-  stroke's segments are uploaded, the dry page stays as is).
-- Incremental dry updates from `PageDelta`: append and remove strokes without re-preparing the page (free-list or
-  rebuild of one ink block's instance range).
+- Wet layer (done 2026-12-04): `Canvas::set_wet(device, queue, &[Stroke])`, strokes in page coordinates (hosts map
+  `WetStroke` points into a core `Stroke`), drawn above everything and replaced on every call; only these instances are
+  written (one growable buffer, doubled on growth), the uploaded page is untouched. Highlighter wet strokes go into
+  the highlighter layer like dry ones.
+- Incremental dry updates (done 2026-12-04), fed from `PageDelta`:
+  - `remove_strokes(device, queue, &[(BlockId, StrokeId)])` overwrites the stroke's instances in the page buffer with
+    empty ones (the scene records each stroke's instance range per top-level ink block).
+  - `add_strokes(device, queue, block, origin, &[Stroke])` (block coordinates; `origin` = the block's page position
+    from the editor) draws them from a second buffer above everything until the next `set_page`/`set_prepared`;
+    adding an id that is shown replaces it, so the editor's remove + add for a replaced stroke works either way.
+  - `added_strokes()` counts strokes drawn that way: hosts prepare the page again in the background (with
+    `PagePreparer`) when it grows or when `changed_blocks` is non-empty, then `set_prepared` restores exact z-order.
+  - `block_rects()` returns the laid-out rect of every top-level block, for `Editor::set_block_bounds`.
+  - Tests: a GPU-free test of the recorded instance ranges; goldens on llvmpipe check that remove + add renders like a
+    fresh page with the final strokes and that wet strokes render like dry ones (a mutation that skips hiding fails
+    with 24 % of pixels different).
 - Selection overlay (lasso path, selection bounds with handles), text caret and selection highlight, hover cursor
   hints are drawn by the canvas so they share its present.
 

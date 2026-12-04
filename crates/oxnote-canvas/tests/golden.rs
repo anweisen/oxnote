@@ -697,3 +697,135 @@ fn math_text() {
   );
   check("math_text", size, &rgba);
 }
+
+fn mismatch(a: &[u8], b: &[u8]) -> f64 {
+  let bad = a
+    .chunks(4)
+    .zip(b.chunks(4))
+    .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > CHANNEL_TOLERANCE))
+    .count();
+  bad as f64 / (a.len() / 4) as f64
+}
+
+fn incremental_scene() -> (Block, Stroke, Stroke, Stroke, Stroke) {
+  let pen = stroke(InkTool::Pen, Color::rgb(20, 40, 160), 3.0, wave(10.0, 20.0, 40, true));
+  let hl = stroke(
+    InkTool::Highlighter,
+    Color::rgb(255, 230, 0),
+    12.0,
+    wave(10.0, 60.0, 20, false),
+  );
+  let added = stroke(InkTool::Pen, Color::rgb(200, 30, 30), 2.0, wave(20.0, 40.0, 30, true));
+  let added_hl = stroke(
+    InkTool::Highlighter,
+    Color::rgb(0, 220, 120),
+    10.0,
+    wave(30.0, 70.0, 20, false),
+  );
+  let ink = Block::new(
+    Point::new(5.0, 5.0),
+    BlockContent::Ink(InkContent {
+      strokes: vec![pen.clone(), hl.clone()],
+    }),
+  );
+  (ink, pen, hl, added, added_hl)
+}
+
+#[test]
+fn incremental_strokes_match_a_fresh_page() {
+  let Some(gpu) = gpu() else { return };
+  let nb = Notebook::new("t");
+  let store = MemoryAssetStore::new();
+  let (ink, _, _, added, added_hl) = incremental_scene();
+  let text = text_block(
+    10.0,
+    90.0,
+    150.0,
+    vec![TextItem::Paragraph(para(vec![TextRun::plain("below the ink")]))],
+  );
+  let doomed = stroke(InkTool::Pen, Color::BLACK, 6.0, wave(10.0, 30.0, 25, false));
+  let doomed_hl = stroke(
+    InkTool::Highlighter,
+    Color::rgb(255, 0, 255),
+    14.0,
+    wave(10.0, 50.0, 15, false),
+  );
+
+  let mut final_ink = ink.clone();
+  let BlockContent::Ink(c) = &mut final_ink.content else {
+    unreachable!()
+  };
+  c.strokes.extend([added.clone(), added_hl.clone()]);
+  let size = (190, 120);
+  let v = view(size, 1.0, Point::ZERO);
+  let fresh = render(&gpu, &page(vec![text.clone(), final_ink]), &nb, &store, v);
+
+  let mut start_ink = ink.clone();
+  let BlockContent::Ink(c) = &mut start_ink.content else {
+    unreachable!()
+  };
+  c.strokes.extend([doomed.clone(), doomed_hl.clone()]);
+  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  canvas.set_page(&gpu.device, &gpu.queue, &page(vec![text, start_ink]), &nb, &store);
+  let (d, q) = (&gpu.device, &gpu.queue);
+  canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&doomed));
+  canvas.remove_strokes(d, q, &[(ink.id, doomed.id), (ink.id, doomed_hl.id)]);
+  canvas.add_strokes(d, q, ink.id, ink.position, &[added.clone(), added_hl.clone()]);
+  // replacing an already added stroke keeps one copy
+  canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&added));
+  assert_eq!(canvas.added_strokes(), 2);
+  let incremental = render_to_rgba(d, q, &mut canvas, &v);
+  let share = mismatch(&fresh, &incremental);
+  assert!(
+    share <= MAX_MISMATCH,
+    "incremental differs from fresh in {:.3} % of pixels",
+    share * 100.0
+  );
+
+  canvas.set_page(d, q, &page(vec![]), &nb, &store);
+  assert_eq!(canvas.added_strokes(), 0, "a new page drops added strokes");
+}
+
+#[test]
+fn wet_strokes_draw_like_dry_ones() {
+  let Some(gpu) = gpu() else { return };
+  let nb = Notebook::new("t");
+  let store = MemoryAssetStore::new();
+  let (_, pen, hl, _, _) = incremental_scene();
+  let size = (190, 100);
+  let v = view(size, 1.0, Point::ZERO);
+  let dry = render(
+    &gpu,
+    &page(vec![Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent {
+        strokes: vec![pen.clone(), hl.clone()],
+      }),
+    )]),
+    &nb,
+    &store,
+    v,
+  );
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut canvas = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  canvas.set_page(d, q, &page(vec![]), &nb, &store);
+  // a growing stroke: the buffer is rewritten on every call
+  for n in [2, 10, pen.points.len()] {
+    let mut partial = pen.clone();
+    partial.points.truncate(n);
+    canvas.set_wet(d, q, &[partial, hl.clone()]);
+  }
+  let wet = render_to_rgba(d, q, &mut canvas, &v);
+  let share = mismatch(&dry, &wet);
+  assert!(
+    share <= MAX_MISMATCH,
+    "wet differs from dry in {:.3} % of pixels",
+    share * 100.0
+  );
+  canvas.set_wet(d, q, &[]);
+  let cleared = render_to_rgba(d, q, &mut canvas, &v);
+  assert!(
+    cleared.chunks(4).all(|p| p == [255, 255, 255, 255]),
+    "cleared wet layer leaves a blank page"
+  );
+}

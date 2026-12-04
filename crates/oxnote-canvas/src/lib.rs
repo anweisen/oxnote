@@ -14,7 +14,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use oxnote_core::{AssetId, AssetSource, BlockContent, Notebook, Page, Rect, TextItem};
+use oxnote_core::{
+  AssetId, AssetSource, BlockContent, BlockId, InkTool, Notebook, Page, Point, Rect, Stroke, StrokeId, TextItem,
+};
 
 pub use images::MAX_TEXTURE_SIDE;
 pub use view::{PX_PER_PT, View};
@@ -23,6 +25,7 @@ use crate::fonts::Fonts;
 use crate::images::Decoded;
 use crate::render::{Renderer, log_error};
 use crate::scene::{ImageInfo, Scene};
+use crate::shape::Shape;
 
 /// Options for [`Canvas::with_options`].
 #[derive(Clone, Copy, Debug)]
@@ -45,8 +48,16 @@ pub struct Canvas {
   fonts: Fonts,
   max_texture_side: u32,
   scene: Option<Scene>,
+  /// Strokes added since the page was uploaded, in insertion order.
+  added: Vec<Added>,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
+}
+
+struct Added {
+  key: (BlockId, StrokeId),
+  highlighter: bool,
+  shapes: Vec<Shape>,
 }
 
 struct Readback {
@@ -72,6 +83,7 @@ impl Canvas {
       fonts: Fonts::new(options.system_fonts),
       max_texture_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
       scene: None,
+      added: Vec::new(),
       readback: None,
     }
   }
@@ -115,16 +127,105 @@ impl Canvas {
     }
     self.renderer.upload(device, queue, &prepared.scene, &prepared.decoded);
     self.scene = Some(prepared.scene);
+    self.added.clear();
   }
 
   /// Drop the current page; `render` then only clears to the background.
   pub fn clear_page(&mut self) {
     self.scene = None;
+    self.added.clear();
   }
 
   /// Content bounds of the current page in points.
   pub fn page_bounds(&self) -> Option<Rect> {
     self.scene.as_ref()?.bounds
+  }
+
+  /// Page rectangle of every top-level block of the current page, as laid out (text height included).
+  pub fn block_rects(&self) -> Option<&HashMap<BlockId, Rect>> {
+    Some(&self.scene.as_ref()?.blocks)
+  }
+
+  /// Stop drawing strokes of the current page without preparing it again.
+  pub fn remove_strokes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[(BlockId, StrokeId)]) {
+    let Some(scene) = &mut self.scene else { return };
+    let mut hidden = Vec::new();
+    let before = self.added.len();
+    for key in strokes {
+      hidden.extend(scene.strokes.remove(key));
+      self.added.retain(|a| a.key != *key);
+    }
+    self.renderer.hide(queue, &hidden);
+    if self.added.len() != before {
+      self.upload_added(device, queue);
+    }
+  }
+
+  /// Draw strokes of ink block `block` (block coordinates, block origin `origin` on the page) without preparing the
+  /// page again. They draw above everything already on the page until the next `set_page`/`set_prepared`; a stroke
+  /// id that is already shown is replaced.
+  pub fn add_strokes(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    block: BlockId,
+    origin: Point,
+    strokes: &[Stroke],
+  ) {
+    if self.scene.is_none() || strokes.is_empty() {
+      return;
+    }
+    let keys: Vec<_> = strokes.iter().map(|s| (block, s.id)).collect();
+    self.remove_strokes(device, queue, &keys);
+    let scene = self.scene.as_mut().expect("scene");
+    scene.ink_origins.entry(block).or_insert(origin);
+    for stroke in strokes {
+      let mut shapes = Vec::new();
+      shape::expand_stroke(stroke, origin, &mut shapes);
+      for s in &shapes {
+        let b = s.bounds();
+        scene.bounds = Some(scene.bounds.map_or(b, |r| r.union(&b)));
+      }
+      self.added.push(Added {
+        key: (block, stroke.id),
+        highlighter: stroke.tool == InkTool::Highlighter,
+        shapes,
+      });
+    }
+    self.upload_added(device, queue);
+  }
+
+  /// Number of strokes drawn on top of the page since it was uploaded. Hosts prepare the page again in the
+  /// background when this grows, so z-order and memory stay exact.
+  pub fn added_strokes(&self) -> usize {
+    self.added.len()
+  }
+
+  /// Strokes in progress, in page coordinates, drawn above everything; replaces the previous wet strokes. Only these
+  /// are uploaded, so calling it on every input event is cheap.
+  pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[Stroke]) {
+    let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
+    for stroke in strokes {
+      let out = if stroke.tool == InkTool::Highlighter {
+        &mut highlighter
+      } else {
+        &mut ink
+      };
+      shape::expand_stroke(stroke, Point::ZERO, out);
+    }
+    self.renderer.set_wet(device, queue, &ink, &highlighter);
+  }
+
+  fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
+    for a in &self.added {
+      if a.highlighter {
+        highlighter.extend_from_slice(&a.shapes);
+      } else {
+        ink.extend_from_slice(&a.shapes);
+      }
+    }
+    self.renderer.set_delta(device, queue, &ink, &highlighter);
   }
 
   pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, view: &View) {
