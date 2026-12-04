@@ -45,6 +45,8 @@ pub struct Renderer {
   overlay: Overlay,
   pub pdf_tiles: TileCache<wgpu::BindGroup>,
   pdf_quads: Dynamic,
+  /// Decoded images of the current page not uploaded yet, by texture index.
+  pending_images: Vec<(usize, Decoded)>,
 }
 
 /// Static per-page data, uploaded on `set_page`.
@@ -54,7 +56,8 @@ struct PageGpu {
   highlighter_start: u32,
   highlighter_end: u32,
   quads: Option<wgpu::Buffer>,
-  textures: Vec<wgpu::BindGroup>,
+  /// `None` until uploaded.
+  textures: Vec<Option<wgpu::BindGroup>>,
 }
 
 /// Instances that change while a page is shown (strokes added since `set_page`, wet ink), rewritten as a whole.
@@ -329,6 +332,7 @@ impl Renderer {
       overlay: Overlay::default(),
       pdf_tiles: TileCache::default(),
       pdf_quads: Dynamic::default(),
+      pending_images: Vec::new(),
     }
   }
 
@@ -336,7 +340,8 @@ impl Renderer {
     self.format
   }
 
-  pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, decoded: &[Decoded]) {
+  /// Uploads geometry now; image textures follow in [`Self::upload_images`], a few per frame.
+  pub fn upload(&mut self, device: &wgpu::Device, scene: &Scene, decoded: Vec<Decoded>) {
     let mut all: Vec<Shape> = Vec::with_capacity(scene.shapes.len() + scene.highlighter.len());
     all.extend_from_slice(&scene.shapes);
     all.extend_from_slice(&scene.highlighter);
@@ -359,68 +364,8 @@ impl Renderer {
         usage: wgpu::BufferUsages::VERTEX,
       })
     });
-    let format = if self.format.is_srgb() {
-      wgpu::TextureFormat::Rgba8UnormSrgb
-    } else {
-      wgpu::TextureFormat::Rgba8Unorm
-    };
-    let textures = decoded
-      .iter()
-      .map(|d| {
-        let (w, h) = d.levels[0].dimensions();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-          label: Some("oxnote image"),
-          size: wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-          },
-          mip_level_count: d.levels.len() as u32,
-          sample_count: 1,
-          dimension: wgpu::TextureDimension::D2,
-          format,
-          usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-          view_formats: &[],
-        });
-        for (level, img) in d.levels.iter().enumerate() {
-          let (lw, lh) = img.dimensions();
-          queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-              texture: &texture,
-              mip_level: level as u32,
-              origin: wgpu::Origin3d::ZERO,
-              aspect: wgpu::TextureAspect::All,
-            },
-            img.as_raw(),
-            wgpu::TexelCopyBufferLayout {
-              offset: 0,
-              bytes_per_row: Some(4 * lw),
-              rows_per_image: Some(lh),
-            },
-            wgpu::Extent3d {
-              width: lw,
-              height: lh,
-              depth_or_array_layers: 1,
-            },
-          );
-        }
-        let view = texture.create_view(&Default::default());
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-          label: Some("oxnote image"),
-          layout: &self.image_layout,
-          entries: &[
-            wgpu::BindGroupEntry {
-              binding: 0,
-              resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-              binding: 1,
-              resource: wgpu::BindingResource::Sampler(&self.sampler),
-            },
-          ],
-        })
-      })
-      .collect();
+    let textures = vec![None; decoded.len()];
+    self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
       shapes,
       highlighter_start: scene.shapes.len() as u32,
@@ -430,6 +375,98 @@ impl Renderer {
     });
     self.overlay.delta.len = 0;
     self.overlay.delta_highlighter.len = 0;
+  }
+
+  /// Uploads waiting image textures, those in `first` before the rest, until about `budget` bytes went to the GPU
+  /// (at least one image). Returns whether some are still waiting.
+  pub fn upload_images(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    budget: u64,
+    first: &std::collections::HashSet<usize>,
+  ) -> bool {
+    if self.pending_images.is_empty() || self.page.is_none() {
+      return false;
+    }
+    // stable: visible images first, page order otherwise; taken from the end
+    self
+      .pending_images
+      .sort_by_key(|(i, _)| std::cmp::Reverse((!first.contains(i), *i)));
+    let mut sent = 0u64;
+    while sent < budget.max(1) {
+      let Some((i, d)) = self.pending_images.pop() else { break };
+      sent += d.levels.iter().map(|l| l.as_raw().len() as u64).sum::<u64>();
+      let group = self.image_texture(device, queue, &d);
+      if let Some(slot) = self.page.as_mut().and_then(|p| p.textures.get_mut(i)) {
+        *slot = Some(group);
+      }
+    }
+    !self.pending_images.is_empty()
+  }
+
+  pub fn images_pending(&self) -> bool {
+    !self.pending_images.is_empty()
+  }
+
+  fn image_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, d: &Decoded) -> wgpu::BindGroup {
+    let format = if self.format.is_srgb() {
+      wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+      wgpu::TextureFormat::Rgba8Unorm
+    };
+    let (w, h) = d.levels[0].dimensions();
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("oxnote image"),
+      size: wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: d.levels.len() as u32,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format,
+      usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+      view_formats: &[],
+    });
+    for (level, img) in d.levels.iter().enumerate() {
+      let (lw, lh) = img.dimensions();
+      queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+          texture: &texture,
+          mip_level: level as u32,
+          origin: wgpu::Origin3d::ZERO,
+          aspect: wgpu::TextureAspect::All,
+        },
+        img.as_raw(),
+        wgpu::TexelCopyBufferLayout {
+          offset: 0,
+          bytes_per_row: Some(4 * lw),
+          rows_per_image: Some(lh),
+        },
+        wgpu::Extent3d {
+          width: lw,
+          height: lh,
+          depth_or_array_layers: 1,
+        },
+      );
+    }
+    let view = texture.create_view(&Default::default());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("oxnote image"),
+      layout: &self.image_layout,
+      entries: &[
+        wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&view),
+        },
+        wgpu::BindGroupEntry {
+          binding: 1,
+          resource: wgpu::BindingResource::Sampler(&self.sampler),
+        },
+      ],
+    })
   }
 
   /// Overwrite instances of the uploaded page with empty ones, which draw nothing.
@@ -735,7 +772,10 @@ impl Renderer {
               pass.draw(0..6, range.clone());
             }
             Cmd::Image(i) => {
-              let (Some(quads), Some(texture)) = (&page.quads, page.textures.get(scene.images[*i].texture)) else {
+              let (Some(quads), Some(texture)) = (
+                &page.quads,
+                page.textures.get(scene.images[*i].texture).and_then(Option::as_ref),
+              ) else {
                 continue;
               };
               pass.set_pipeline(&self.images);
@@ -778,7 +818,7 @@ impl Renderer {
   }
 }
 
-fn intersects(a: oxnote_core::Rect, b: oxnote_core::Rect) -> bool {
+pub(crate) fn intersects(a: oxnote_core::Rect, b: oxnote_core::Rect) -> bool {
   a.origin.x <= b.right() && b.origin.x <= a.right() && a.origin.y <= b.bottom() && b.origin.y <= a.bottom()
 }
 

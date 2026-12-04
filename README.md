@@ -155,7 +155,7 @@ origin, background }` maps them to pixels (`scale` = display scale * 96/72). Tex
 installed, otherwise the bundled Noto Sans, and Noto Sans Math for equations (Cambria Math runs, math alphanumerics and
 operators); sub- and superscripts are shifted off the baseline; checkbox tags draw as a box, other tags as a dot, a
 bullet glyph no font has (Wingdings) as U+2022. Images are decoded with the `image` crate (PNG, JPEG, GIF, BMP, TIFF,
-WebP), in parallel on native targets, downscaled to 4096 px, premultiplied and mipmapped; EMF/WMF and missing assets
+WebP), in parallel on native targets, downscaled to 4096 px, premultiplied and mipmapped, and uploaded progressively: `set_prepared` sends about 32 MB (`set_upload_budget`), every `render` the next 32 MB with visible images first, and `is_loading()` tells the host to keep drawing (`render_to_rgba` always uploads everything); EMF/WMF and missing assets
 draw a grey placeholder. PDF pages draw from tiles the host renders with `oxnote-pdf` (`take_pdf_requests`, `set_pdf_tile`; 512 px tiles at a power-of-two scale, a 1/4x thumbnail until they arrive, an LRU with a byte budget); before that, their preview image or a labelled placeholder. Pages hidden by a PDF replace or delete and everything anchored to them are not drawn. Strokes can be added, removed (`add_strokes`, `remove_strokes`) and drawn while in progress (`set_wet`) without preparing the page again.
 `render_to_rgba` does not work on the web (it blocks on the readback).
 `cargo run --release -p oxnote-canvas --example bench -- <file> [page|all] [zoom]` prints upload, frame and readback

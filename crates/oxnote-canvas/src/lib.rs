@@ -45,6 +45,9 @@ impl Default for CanvasOptions {
   }
 }
 
+/// Image texture bytes a frame uploads by default: about 10 ms of copying on a laptop iGPU.
+pub const DEFAULT_UPLOAD_BUDGET: u64 = 32 * 1024 * 1024;
+
 pub struct Canvas {
   renderer: Renderer,
   fonts: Fonts,
@@ -52,6 +55,8 @@ pub struct Canvas {
   scene: Option<Scene>,
   /// Strokes added since the page was uploaded, in insertion order.
   added: Vec<Added>,
+  /// Image bytes uploaded per frame, see [`Canvas::set_upload_budget`].
+  upload_budget: u64,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
 }
@@ -87,6 +92,7 @@ impl Canvas {
       scene: None,
       added: Vec::new(),
       readback: None,
+      upload_budget: DEFAULT_UPLOAD_BUDGET,
     }
   }
 
@@ -127,7 +133,11 @@ impl Canvas {
     if prepared.fonts_key != self.fonts.key {
       log_error("set_prepared: page was prepared with another canvas's preparer");
     }
-    self.renderer.upload(device, queue, &prepared.scene, &prepared.decoded);
+    self.renderer.upload(device, &prepared.scene, prepared.decoded);
+    // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
+    self
+      .renderer
+      .upload_images(device, queue, self.upload_budget, &HashSet::new());
     self.scene = Some(prepared.scene);
     self.added.clear();
   }
@@ -197,6 +207,18 @@ impl Canvas {
     self.upload_added(device, queue);
   }
 
+  /// Whether images of the page are still being uploaded (a few per frame, visible ones first); until then they draw
+  /// nothing. Hosts keep requesting frames while this is true.
+  pub fn is_loading(&self) -> bool {
+    self.renderer.images_pending()
+  }
+
+  /// Image bytes uploaded per `render` (at least one image), so `set_prepared` of an image-heavy page does not block
+  /// the UI thread. Default [`DEFAULT_UPLOAD_BUDGET`]; `u64::MAX` uploads everything in the next frame.
+  pub fn set_upload_budget(&mut self, bytes: u64) {
+    self.upload_budget = bytes;
+  }
+
   /// Number of strokes drawn on top of the page since it was uploaded. Hosts prepare the page again in the
   /// background when this grows, so z-order and memory stay exact.
   pub fn added_strokes(&self) -> usize {
@@ -233,6 +255,18 @@ impl Canvas {
   /// Draw the page. PDF pages draw from tiles the host renders: after a frame, [`Canvas::take_pdf_requests`] lists
   /// missing ones; until they arrive a page shows its thumbnail, preview or placeholder.
   pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, view: &View) {
+    if let Some(scene) = &self.scene
+      && self.renderer.images_pending()
+    {
+      let visible = view.visible();
+      let first: HashSet<usize> = scene
+        .images
+        .iter()
+        .filter(|q| render::intersects(q.rect, visible))
+        .map(|q| q.texture)
+        .collect();
+      self.renderer.upload_images(device, queue, self.upload_budget, &first);
+    }
     let tiles = &mut self.renderer.pdf_tiles;
     tiles.begin_frame();
     let mut draws = Vec::new();
@@ -453,6 +487,11 @@ fn image_assets(page: &Page) -> Vec<AssetId> {
 /// Offscreen helper for tests and the readback host: renders `view` and returns tightly packed RGBA8 rows
 /// (`size_px.0 * size_px.1 * 4` bytes). The canvas format must be an 8-bit RGBA or BGRA format.
 pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
+  // headless callers want the finished page, not the first frame of a progressive load
+  let budget = std::mem::replace(&mut canvas.upload_budget, u64::MAX);
+  let first = HashSet::new();
+  while canvas.renderer.upload_images(device, queue, u64::MAX, &first) {}
+  canvas.upload_budget = budget;
   use wgpu::TextureFormat as F;
   let format = canvas.format();
   let bgra = match format {

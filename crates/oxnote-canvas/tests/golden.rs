@@ -959,3 +959,60 @@ fn pdf_pages_render_from_tiles() {
     "tiles not drawn in the last frame are evicted beyond the budget"
   );
 }
+
+#[test]
+fn image_uploads_spread_over_frames() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let png = add_png(&mut nb, &mut store);
+  let disc = {
+    let bytes = disc_png();
+    let hash = store.put(bytes.clone());
+    nb.add_asset(hash, bytes.len() as u64, "image/png".into(), None)
+  };
+  let image = |x: f32, asset| {
+    Block::new(
+      Point::new(x, 10.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(asset),
+        ..Default::default()
+      }),
+    )
+  };
+  let p = page(vec![image(10.0, png), image(90.0, disc)]);
+  let size = (200, 100);
+  let v = view(size, 1.0, Point::ZERO);
+  let complete = render(&gpu, &p, &nb, &store, v);
+
+  let mut canvas = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  canvas.set_upload_budget(1);
+  canvas.set_page(d, q, &p, &nb, &store);
+  assert!(canvas.is_loading(), "one image per frame: the second waits");
+  let target = d.create_texture(&wgpu::TextureDescriptor {
+    label: None,
+    size: wgpu::Extent3d {
+      width: size.0,
+      height: size.1,
+      depth_or_array_layers: 1,
+    },
+    mip_level_count: 1,
+    sample_count: 1,
+    dimension: wgpu::TextureDimension::D2,
+    format: FORMAT,
+    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    view_formats: &[],
+  });
+  let target = target.create_view(&Default::default());
+  canvas.render(d, q, &target, &v);
+  assert!(!canvas.is_loading(), "the next frame uploads the rest");
+  assert!(render_to_rgba(d, q, &mut canvas, &v) == complete);
+
+  // headless rendering never shows a half-loaded page
+  let mut headless = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  headless.set_upload_budget(1);
+  headless.set_page(d, q, &p, &nb, &store);
+  assert!(render_to_rgba(d, q, &mut headless, &v) == complete);
+  assert!(!headless.is_loading());
+}
