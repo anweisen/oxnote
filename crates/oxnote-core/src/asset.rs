@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
@@ -178,6 +179,12 @@ pub fn sniff_media_type(data: &[u8], file_name: Option<&str>) -> String {
     .to_string()
 }
 
+/// Read access to asset bytes by hash. Implemented by in-memory stores and by stores that read on demand (the
+/// notebook folder in `oxnote-store`), hence the owned-or-borrowed result.
+pub trait AssetSource {
+  fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>>;
+}
+
 /// Where asset bytes live. Content-addressed: putting the same bytes twice stores them once.
 pub trait AssetStore {
   fn put(&mut self, data: Vec<u8>) -> ContentHash;
@@ -215,6 +222,12 @@ impl AssetStore for MemoryAssetStore {
   }
 }
 
+impl AssetSource for MemoryAssetStore {
+  fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
+    self.get(hash).map(Cow::Borrowed)
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -245,6 +258,8 @@ mod tests {
     assert_eq!(a, b);
     assert_eq!(store.len(), 1);
     assert_eq!(store.get(&a), Some(&b"same"[..]));
+    assert_eq!(store.asset_bytes(&a).as_deref(), Some(&b"same"[..]));
+    assert!(store.asset_bytes(&ContentHash::of(b"other")).is_none());
   }
 
   #[test]

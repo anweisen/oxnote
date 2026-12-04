@@ -14,7 +14,7 @@ pub mod notebook;
 pub mod pdf;
 pub mod text;
 
-pub use asset::{Asset, AssetStore, ContentHash, MemoryAssetStore};
+pub use asset::{Asset, AssetSource, AssetStore, ContentHash, MemoryAssetStore};
 pub use block::{Anchor, Block, BlockContent, FileContent, ImageContent, PdfPageContent};
 pub use geom::{Color, Point, Rect, Size};
 pub use id::*;

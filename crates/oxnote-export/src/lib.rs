@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use oxnote_core::{
-  Anchor, AssetId, AssetStore, Block, BlockContent, BlockId, Notebook, Page, PageId, Point, Section, SectionEntry,
+  Anchor, AssetId, AssetSource, Block, BlockContent, BlockId, Notebook, Page, PageId, Point, Section, SectionEntry,
   SectionId,
 };
 
@@ -116,7 +116,7 @@ pub fn select(nb: &Notebook, selection: Selection) -> Result<Notebook, ExportErr
 /// Export `selection` of `nb` in `format` into `out_dir` (created if needed).
 pub fn export(
   nb: &Notebook,
-  store: &dyn AssetStore,
+  store: &dyn AssetSource,
   selection: Selection,
   format: Format,
   out_dir: &Path,
@@ -154,10 +154,10 @@ impl Writer<'_> {
     Ok(())
   }
 
-  fn assets(&mut self, nb: &Notebook, store: &dyn AssetStore) -> Result<(), ExportError> {
+  fn assets(&mut self, nb: &Notebook, store: &dyn AssetSource) -> Result<(), ExportError> {
     for asset in nb.assets.values() {
-      match store.get(&asset.hash) {
-        Some(data) => self.write(&Path::new("assets").join(asset.stored_file_name()), data)?,
+      match store.asset_bytes(&asset.hash) {
+        Some(data) => self.write(&Path::new("assets").join(asset.stored_file_name()), &data)?,
         None => self.summary.missing_assets.push(asset.id),
       }
     }
