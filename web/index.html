@@ -9,10 +9,13 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px system-ui, sans-serif; }
   body { display: flex; flex-direction: column; }
-  header { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
-  header label, header button { background: #2b2f36; color: var(--fg); border: 0; border-radius: 6px; padding: 6px 10px;
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  header label, header button { white-space: nowrap; background: #2b2f36; color: var(--fg); border: 0; border-radius: 6px; padding: 6px 10px;
     cursor: pointer; font: inherit; }
   header input { display: none; }
+  header button.on { background: var(--sel); }
+  header button:disabled { opacity: 0.45; cursor: default; }
+  .tools { display: inline-flex; gap: 4px; }
   #status { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   main { flex: 1; display: flex; min-height: 0; }
   nav { width: 260px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); padding: 4px 0; }
@@ -35,6 +38,10 @@
   <label>Open folder<input id="pick-folder" type="file" webkitdirectory multiple></label>
   <label>Open files<input id="pick-files" type="file" multiple accept=".one,.onetoc2,.json,.jsonl"></label>
   <button id="fit">Fit width</button>
+  <span class="tools"><button id="t-hand" class="on">Hand</button><button id="t-pen">Pen</button><button id="t-marker">Marker</button><button id="t-eraser">Eraser</button><button id="t-lasso">Lasso</button></span>
+  <button id="undo">Undo</button>
+  <button id="redo">Redo</button>
+  <button id="save" disabled>Save</button>
   <span id="status">loading...</span>
 </header>
 <main>

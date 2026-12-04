@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 
 use oxnote_canvas::{Canvas, CanvasOptions, View};
-use oxnote_core::{AssetId, Point, Rect};
+use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
+use oxnote_editor::{Editor, EditorError, PointerKind, Sample, Tool};
 use oxnote_pdf::{PdfFile, RenderRequest};
+use oxnote_store::MemoryStorage;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -32,11 +34,15 @@ pub struct Viewer {
   view: View,
   backend: String,
   files: Vec<(String, Vec<u8>)>,
+  device_id: uuid::Uuid,
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
   bounds: Option<Rect>,
   /// `None`: not a PDF the renderer reads.
   pdf: HashMap<AssetId, Option<Box<dyn PdfFile>>>,
+  /// `None`: the hand.
+  tool: Option<Tool>,
+  error: Option<String>,
 }
 
 #[wasm_bindgen]
@@ -103,10 +109,13 @@ impl Viewer {
       view: View::new((w, h), 1.0),
       backend: format!("{:?} ({})", info.backend, info.name),
       files: Vec::new(),
+      device_id: uuid::Uuid::nil(),
       opened: None,
       pages: Vec::new(),
       bounds: None,
       pdf: HashMap::new(),
+      tool: None,
+      error: None,
     })
   }
 
@@ -120,10 +129,16 @@ impl Viewer {
     self.files.push((path, bytes));
   }
 
+  /// This browser's device id (kept in `localStorage` by the page): edits to a notebook folder are written as it.
+  pub fn set_device(&mut self, id: &str) -> Result<(), JsValue> {
+    self.device_id = uuid::Uuid::parse_str(id).map_err(js_err)?;
+    Ok(())
+  }
+
   /// Opens the added files and shows the first page; returns the tree as JSON (`[{depth, label, page}]`).
   pub fn open(&mut self) -> Result<String, JsValue> {
-    let opened = open_files(std::mem::take(&mut self.files)).map_err(js_err)?;
-    let (rows, pages) = tree(&opened.notebook);
+    let opened = open_files(std::mem::take(&mut self.files), self.device_id).map_err(js_err)?;
+    let (rows, pages) = tree(&opened.editor.notebook());
     self.opened = Some(opened);
     self.pages = pages;
     self.pdf.clear();
@@ -138,21 +153,91 @@ impl Viewer {
   }
 
   pub fn show_page(&mut self, index: usize) {
-    let (Some(opened), Some(id)) = (&self.opened, self.pages.get(index)) else {
+    let (Some(opened), Some(id)) = (&mut self.opened, self.pages.get(index)) else {
       return;
     };
-    let Some(page) = opened.notebook.pages().find(|p| p.id == *id) else {
+    if opened.editor.open_page(*id).is_err() {
       return;
-    };
-    self.canvas.set_page(
-      &self.device,
-      &self.queue,
-      page,
-      &opened.notebook,
-      opened.assets.as_ref(),
-    );
-    self.bounds = self.canvas.page_bounds();
+    }
+    self.prepare();
     self.fit_width();
+  }
+
+  /// Whether the open notebook can be edited (a notebook folder, not OneNote files).
+  pub fn editable(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| !o.editor.is_read_only())
+  }
+
+  /// `hand`, `pen`, `marker`, `eraser`, `lasso`; anything else is the hand (input pans).
+  pub fn set_tool(&mut self, name: &str) {
+    let tool = match name {
+      "pen" => Some(Tool::Pen),
+      "marker" => Some(Tool::Highlighter),
+      "eraser" => Some(Tool::Eraser),
+      "lasso" => Some(Tool::Lasso),
+      _ => None,
+    };
+    self.tool = tool;
+    if let (Some(t), Some(o)) = (tool, &mut self.opened) {
+      let _ = o.editor.set_tool(t);
+    }
+  }
+
+  /// Whether pointer input goes to the editor (a tool other than the hand on an editable notebook).
+  pub fn inking(&self) -> bool {
+    self.tool.is_some() && self.editable()
+  }
+
+  /// A pointer goes down at canvas pixel (`x`, `y`). `kind`: `pen`, `eraser`, `touch` or `mouse`; pressure 0..1 (or
+  /// negative for none), tilt and azimuth in radians (NaN for none), `t_ms` from `performance.now()`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn pointer_down(&mut self, kind: &str, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
+    let kind = match kind {
+      "pen" => PointerKind::Pen,
+      "eraser" => PointerKind::Eraser,
+      "touch" => PointerKind::Touch,
+      _ => PointerKind::Mouse,
+    };
+    let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
+    self.edit(|e| e.pointer_down(kind, s));
+  }
+
+  /// One pointer move; coalesced samples come as separate calls in order.
+  pub fn pointer_move(&mut self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
+    let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
+    self.edit(|e| e.pointer_move(&[s]));
+  }
+
+  pub fn pointer_up(&mut self) {
+    self.edit(|e| e.pointer_up());
+  }
+
+  pub fn undo(&mut self) {
+    self.edit(|e| e.undo().map(|_| ()));
+  }
+
+  pub fn redo(&mut self) {
+    self.edit(|e| e.redo().map(|_| ()));
+  }
+
+  pub fn delete_selection(&mut self) {
+    self.edit(|e| e.delete_selection());
+  }
+
+  /// Files to write back into the picked folder (paths as picked): this device's log and new assets.
+  pub fn changed_files(&self) -> Vec<String> {
+    self.opened.as_ref().map_or_else(Vec::new, |o| o.changed_files())
+  }
+
+  /// The page wrote every file `changed_files` listed back into the folder.
+  pub fn mark_saved(&mut self) {
+    if let Some(o) = &mut self.opened {
+      o.mark_saved();
+    }
+  }
+
+  pub fn file_bytes(&self, path: &str) -> Option<Vec<u8>> {
+    self.opened.as_ref()?.file(path)
   }
 
   /// The canvas element's size in device pixels and the device pixel ratio.
@@ -184,6 +269,11 @@ impl Viewer {
     self.view.zoom
   }
 
+  /// The last editing error, if any (cleared when read).
+  pub fn take_error(&mut self) -> Option<String> {
+    self.error.take()
+  }
+
   /// Draws a frame. Returns true while it wants another one (PDF tiles or images still coming).
   pub fn frame(&mut self) -> bool {
     let frame = match self.surface.get_current_texture() {
@@ -202,6 +292,99 @@ impl Viewer {
 }
 
 impl Viewer {
+  fn sample(&self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) -> Sample {
+    let p = self.view.to_page(Point::new(x, y));
+    let mut s = Sample::new(p.x, p.y, t_ms as u32);
+    s.pressure = (pressure >= 0.0).then_some(pressure.min(1.0));
+    s.tilt = tilt.is_finite().then_some(tilt);
+    s.azimuth = azimuth.is_finite().then_some(azimuth);
+    s
+  }
+
+  /// Uploads the open page as the editor has it.
+  fn prepare(&mut self) {
+    let Some(opened) = &self.opened else { return };
+    let Some(page) = opened.editor.page() else { return };
+    let context = opened.page_context();
+    self
+      .canvas
+      .set_page(&self.device, &self.queue, &page, &context, opened.assets());
+    self.bounds = self.canvas.page_bounds();
+    if let Some(rects) = self.canvas.block_rects().cloned()
+      && let Some(o) = &mut self.opened
+    {
+      o.editor.set_block_bounds(rects);
+    }
+  }
+
+  /// Runs an editor command and shows what changed: strokes directly on the canvas, changed blocks by preparing the
+  /// page again (synchronous here: the browser has one thread for us).
+  fn edit(&mut self, f: impl FnOnce(&mut Editor<MemoryStorage>) -> Result<(), EditorError>) {
+    let Some(opened) = &mut self.opened else { return };
+    let now = now_ms() as i64;
+    if let Err(e) = opened.editor.tick(now).and_then(|_| f(&mut opened.editor)) {
+      self.error = Some(e.to_string());
+    }
+    let delta = opened.editor.take_delta();
+    let wet = overlay(&mut opened.editor);
+    if delta.reload || !delta.changed_blocks.is_empty() {
+      self.prepare();
+    } else {
+      let origins: Vec<Point> = delta
+        .added_strokes
+        .iter()
+        .map(|(b, _)| opened.editor.block(*b).map_or(Point::ZERO, |b| b.position))
+        .collect();
+      self
+        .canvas
+        .remove_strokes(&self.device, &self.queue, &delta.removed_strokes);
+      for ((block, stroke), origin) in delta.added_strokes.iter().zip(origins) {
+        self
+          .canvas
+          .add_strokes(&self.device, &self.queue, *block, origin, std::slice::from_ref(stroke));
+      }
+    }
+    self.canvas.set_wet(&self.device, &self.queue, &wet);
+  }
+}
+
+/// The stroke in progress, the lasso path and the selection frame, drawn on top.
+fn overlay(editor: &mut Editor<MemoryStorage>) -> Vec<Stroke> {
+  let guide = |points: Vec<InkPoint>| Stroke {
+    id: StrokeId(uuid::Uuid::nil()),
+    tool: InkTool::Pen,
+    color: Color::rgba(60, 110, 210, 220),
+    width: 1.0,
+    points,
+  };
+  let mut out = Vec::new();
+  if let Some(w) = editor.wet() {
+    out.push(Stroke {
+      id: StrokeId(uuid::Uuid::nil()),
+      tool: w.style.tool,
+      color: w.style.color,
+      width: w.style.width,
+      points: w.points.clone(),
+    });
+  }
+  if let Some(path) = editor.lasso_path() {
+    out.push(guide(path.iter().map(|p| InkPoint::new(p.x, p.y)).collect()));
+  }
+  if let Ok(Some(r)) = editor.selection_bounds() {
+    let d = editor.drag_offset().unwrap_or(Point::ZERO);
+    let (x0, y0, x1, y1) = (
+      r.origin.x + d.x - 3.0,
+      r.origin.y + d.y - 3.0,
+      r.right() + d.x + 3.0,
+      r.bottom() + d.y + 3.0,
+    );
+    let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)];
+    out.push(guide(corners.into_iter().map(|(x, y)| InkPoint::new(x, y)).collect()));
+  }
+  out
+}
+
+impl Viewer {
   /// Renders the tiles the last frame asked for until the time budget is used; returns whether some wait.
   fn render_pdf_tiles(&mut self) -> bool {
     let requests = self.canvas.take_pdf_requests();
@@ -217,8 +400,8 @@ impl Viewer {
         continue;
       }
       let file = self.pdf.entry(r.asset).or_insert_with(|| {
-        let hash = opened.notebook.asset(r.asset)?.hash;
-        let bytes = opened.assets.asset_bytes(&hash)?;
+        let hash = opened.editor.state().assets.get(&r.asset)?.hash;
+        let bytes = opened.assets().asset_bytes(&hash)?;
         oxnote_pdf::open(bytes.into_owned()).ok()
       });
       let request = RenderRequest {

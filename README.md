@@ -223,7 +223,11 @@ cd web && <any static file server>           # then open index.html; add ?webgl 
 The page opens an oxnote notebook folder or OneNote files (`.one`, `.onetoc2`, a folder of them) picked with "Open
 folder" / "Open files" or dropped on the canvas; everything stays in the browser. It shows the tree and draws pages
 with `oxnote-canvas` on WebGPU (WebGL2 where the browser has none), PDF pages included (rendered with `oxnote-pdf` in
-the page, about 8 ms of tiles per frame). Drag or scroll to pan, Ctrl+wheel to zoom. Read-only for now. The wasm side
+the page, about 8 ms of tiles per frame). Drag or scroll to pan, Ctrl+wheel to zoom. Notebook folders can be edited with
+Pen, Marker, Eraser and Lasso (pen pressure and tilt from the browser's pointer events), Undo/Redo (Ctrl+Z, Ctrl+Y),
+Delete; Save (Ctrl+S) writes this browser's log and new assets back into the folder where the browser can write to
+folders ("Open folder" through the File System Access API: Chrome, Edge), elsewhere edits stay in the page. Each
+browser is its own device (id in `localStorage`). OneNote files are read-only. The wasm side
 is `crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/m8-web.md`.
 `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock` (`cargo install wasm-bindgen-cli --version
 <version> --locked`).

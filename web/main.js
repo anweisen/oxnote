@@ -9,6 +9,8 @@ const status = (text) => ($("status").textContent = text);
 let viewer = null;
 let selected = -1;
 let pending = false;
+// the folder picked with showDirectoryPicker, which saving writes into
+let folder = null;
 
 function size() {
   const dpr = window.devicePixelRatio || 1;
@@ -102,21 +104,112 @@ async function fromDrop(items) {
   return out;
 }
 
+// canvas pixel position, pressure (-1: none), tilt and azimuth (NaN: none), time
+function sample(e) {
+  const dpr = window.devicePixelRatio || 1;
+  const r = canvas.getBoundingClientRect();
+  const pressure = e.pointerType === "mouse" ? -1 : e.pressure;
+  const pen = e.pointerType === "pen" && e.altitudeAngle !== undefined;
+  const tilt = pen ? Math.PI / 2 - e.altitudeAngle : NaN;
+  const azimuth = pen ? e.azimuthAngle : NaN;
+  return [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr, pressure, tilt, azimuth, e.timeStamp];
+}
+
+// this browser's device id: its edits go to its own log in the notebook folder
+function deviceId() {
+  try {
+    let id = localStorage.getItem("oxnote-device");
+    if (!id) localStorage.setItem("oxnote-device", (id = crypto.randomUUID()));
+    return id;
+  } catch {
+    return crypto.randomUUID();
+  }
+}
+
+function setTool(tool) {
+  viewer?.set_tool(tool);
+  for (const t of ["hand", "pen", "marker", "eraser", "lasso"]) $(`t-${t}`).classList.toggle("on", t === tool);
+  $("stage").style.cursor = tool === "hand" ? "grab" : "crosshair";
+}
+
+function afterEdit() {
+  const err = viewer.take_error();
+  if (err) status(err);
+  const n = viewer.changed_files().length;
+  $("save").textContent = n ? `Save (${n})` : "Save";
+  $("save").disabled = !n || !folder;
+  redraw();
+}
+
+async function fromDirectory(dir, prefix = `${dir.name}/`) {
+  const out = [];
+  for await (const [name, handle] of dir.entries()) {
+    if (handle.kind === "file") out.push({ path: prefix + name, file: await handle.getFile() });
+    else out.push(...(await fromDirectory(handle, `${prefix}${name}/`)));
+  }
+  return out;
+}
+
+// writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker
+async function save() {
+  if (!viewer || !folder) return;
+  const paths = viewer.changed_files();
+  try {
+    for (const path of paths) {
+      const parts = path.split("/").slice(1); // the first part is the picked folder itself
+      let dir = folder;
+      for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });
+      const file = await dir.getFileHandle(parts.at(-1), { create: true });
+      const w = await file.createWritable();
+      await w.write(viewer.file_bytes(path));
+      await w.close();
+    }
+    viewer.mark_saved();
+    status(`saved ${paths.length} files`);
+  } catch (e) {
+    status(`saving failed: ${e}`);
+  }
+  afterEdit();
+}
+
 function input() {
   const stage = $("stage");
   let drag = null;
+  let inking = false;
   stage.addEventListener("pointerdown", (e) => {
-    drag = { x: e.clientX, y: e.clientY };
     stage.setPointerCapture(e.pointerId);
+    if (viewer?.inking() && e.button === 0 && !e.altKey) {
+      inking = true;
+      const kind = e.pointerType === "pen" && e.buttons & 32 ? "eraser" : e.pointerType;
+      viewer.pointer_down(kind, ...sample(e));
+      afterEdit();
+      return;
+    }
+    drag = { x: e.clientX, y: e.clientY };
   });
   stage.addEventListener("pointermove", (e) => {
-    if (!drag || !viewer) return;
+    if (!viewer) return;
+    if (inking) {
+      for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
+      afterEdit();
+      return;
+    }
+    if (!drag) return;
     const dpr = window.devicePixelRatio || 1;
     viewer.pan((e.clientX - drag.x) * dpr, (e.clientY - drag.y) * dpr);
     drag = { x: e.clientX, y: e.clientY };
     redraw();
   });
-  stage.addEventListener("pointerup", () => (drag = null));
+  const up = () => {
+    drag = null;
+    if (inking) {
+      inking = false;
+      viewer.pointer_up();
+      afterEdit();
+    }
+  };
+  stage.addEventListener("pointerup", up);
+  stage.addEventListener("pointercancel", up);
   stage.addEventListener(
     "wheel",
     (e) => {
@@ -139,6 +232,37 @@ function input() {
     open(await fromDrop([...e.dataTransfer.items]));
   });
   $("pick-folder").onchange = (e) => open(fromInput(e.target));
+  if (window.showDirectoryPicker) {
+    // a folder picked this way can be written back (Chrome, Edge); the input above stays the fallback
+    $("pick-folder").parentElement.onclick = async (e) => {
+      e.preventDefault();
+      try {
+        const dir = await window.showDirectoryPicker({ mode: "readwrite" });
+        const files = await fromDirectory(dir);
+        folder = dir;
+        open(files);
+      } catch (err) {
+        if (err.name !== "AbortError") status(String(err));
+      }
+    };
+  }
+  for (const tool of ["hand", "pen", "marker", "eraser", "lasso"]) {
+    $(`t-${tool}`).onclick = () => setTool(tool);
+  }
+  $("undo").onclick = () => (viewer.undo(), afterEdit());
+  $("redo").onclick = () => (viewer.redo(), afterEdit());
+  $("save").onclick = save;
+  window.addEventListener("keydown", (e) => {
+    if (!viewer || e.target instanceof HTMLInputElement) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "z") viewer[e.shiftKey ? "redo" : "undo"]();
+    else if (mod && e.key.toLowerCase() === "y") viewer.redo();
+    else if (mod && e.key.toLowerCase() === "s") save();
+    else if (e.key === "Delete" || e.key === "Backspace") viewer.delete_selection();
+    else return;
+    e.preventDefault();
+    afterEdit();
+  });
   $("pick-files").onchange = (e) => open(fromInput(e.target));
   $("fit").onclick = () => {
     viewer?.fit_width();
@@ -163,10 +287,11 @@ async function main() {
     return;
   }
   viewer.resize(canvas.width, canvas.height, window.devicePixelRatio || 1);
+  viewer.set_device(deviceId());
   status(`ready | ${viewer.backend()}`);
   input();
   // the page's own hook for tests: window.oxnote.open([{path, file}])
-  window.oxnote = { open, viewer: () => viewer };
+  window.oxnote = { open, viewer: () => viewer, setTool };
 }
 
 main();

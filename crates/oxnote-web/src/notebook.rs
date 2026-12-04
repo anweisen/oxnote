@@ -1,20 +1,81 @@
 //! Opening what the browser hands over (every file of a picked folder, or single files) and the page tree. No
 //! browser APIs here, so it is tested natively.
 
+use std::collections::HashMap;
+
 use oxnote_core::{AssetSource, Notebook, PageId, SectionEntry};
+use oxnote_editor::Editor;
 use oxnote_import_one::MemoryFiles;
-use oxnote_store::{MemoryStorage, Store};
+use oxnote_store::{MemoryStorage, Storage, Store};
 use serde::Serialize;
 
 pub struct Opened {
-  pub notebook: Notebook,
-  pub assets: Box<dyn AssetSource>,
+  /// Writable for a notebook folder (as `device`), read-only for OneNote files.
+  pub editor: Editor<MemoryStorage>,
+  /// The importer's assets for OneNote files; a notebook folder's come from its store.
+  imported: Option<Box<dyn AssetSource>>,
   pub warnings: Vec<String>,
+  /// Folder prefix of the notebook in the picked paths, and each file's size when it was opened.
+  root: String,
+  baseline: HashMap<String, usize>,
+}
+
+impl Opened {
+  pub fn assets(&self) -> &dyn AssetSource {
+    match &self.imported {
+      Some(a) => a.as_ref(),
+      None => self.editor.store().expect("a notebook folder has a store"),
+    }
+  }
+
+  /// A notebook with what preparing a page reads besides the page: assets and PDF documents.
+  pub fn page_context(&self) -> Notebook {
+    let state = self.editor.state();
+    let mut nb = Notebook::new(state.name.clone());
+    nb.assets = state.assets.clone();
+    nb.documents = state.documents.clone();
+    nb
+  }
+
+  /// Files written since the notebook was opened (this device's log, new assets), as paths in the picked folder.
+  pub fn changed_files(&self) -> Vec<String> {
+    let Some(store) = self.editor.store() else {
+      return Vec::new();
+    };
+    let mut out: Vec<String> = store
+      .storage()
+      .files()
+      .iter()
+      .filter(|(p, b)| self.baseline.get(*p) != Some(&b.len()))
+      .map(|(p, _)| format!("{}{p}", self.root))
+      .collect();
+    out.sort();
+    out
+  }
+
+  /// After the changed files were written back: they count as unchanged from now on.
+  pub fn mark_saved(&mut self) {
+    if let Some(store) = self.editor.store() {
+      self.baseline = store
+        .storage()
+        .files()
+        .iter()
+        .map(|(p, b)| (p.clone(), b.len()))
+        .collect();
+    }
+  }
+
+  /// Bytes of a file named by [`Opened::changed_files`].
+  pub fn file(&self, path: &str) -> Option<Vec<u8>> {
+    let rel = path.strip_prefix(&self.root)?;
+    self.editor.store()?.storage().read(rel).ok().flatten()
+  }
 }
 
 /// An oxnote notebook folder if an `oxnote.json` is among the files (its folder is the notebook's root), else OneNote
-/// files for the importer. Paths use `/`, as browsers report them (`webkitRelativePath`).
-pub fn open_files(files: Vec<(String, Vec<u8>)>) -> Result<Opened, String> {
+/// files for the importer. Paths use `/`, as browsers report them (`webkitRelativePath`). Edits to a notebook folder
+/// are written as `device`.
+pub fn open_files(files: Vec<(String, Vec<u8>)>, device: uuid::Uuid) -> Result<Opened, String> {
   if files.is_empty() {
     return Err("no files".into());
   }
@@ -31,12 +92,14 @@ pub fn open_files(files: Vec<(String, Vec<u8>)>) -> Result<Opened, String> {
         storage.put(rel, bytes);
       }
     }
-    // a viewer never writes, so it needs no device id
-    let store = Store::open(storage, uuid::Uuid::nil()).map_err(|e| e.to_string())?;
+    let baseline = storage.files().iter().map(|(p, b)| (p.clone(), b.len())).collect();
+    let store = Store::open(storage, device).map_err(|e| e.to_string())?;
     return Ok(Opened {
-      notebook: store.notebook(),
       warnings: store.warnings().iter().map(ToString::to_string).collect(),
-      assets: Box::new(store),
+      editor: Editor::new(store),
+      imported: None,
+      root,
+      baseline,
     });
   }
   let mut set = MemoryFiles::new();
@@ -45,9 +108,11 @@ pub fn open_files(files: Vec<(String, Vec<u8>)>) -> Result<Opened, String> {
   }
   let import = oxnote_import_one::import_files(&set).map_err(|e| e.to_string())?;
   Ok(Opened {
-    notebook: import.notebook,
+    editor: Editor::without_store(&import.notebook),
     warnings: import.warnings.iter().map(ToString::to_string).collect(),
-    assets: Box::new(import.assets),
+    imported: Some(Box::new(import.assets)),
+    root: String::new(),
+    baseline: HashMap::new(),
   })
 }
 
@@ -127,24 +192,27 @@ mod tests {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(rel)
   }
 
+  const DEVICE: uuid::Uuid = uuid::Uuid::from_u128(7);
+
   #[test]
   fn onenote_folder_opens_through_the_importer() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let opened = open_files(files).unwrap();
+    let opened = open_files(files, DEVICE).unwrap();
     let native = oxnote_import_one::import_path(&testdata("onenote-rs/New Section Group")).unwrap();
-    assert_eq!(opened.notebook, native.notebook);
-    let (rows, pages) = tree(&opened.notebook);
-    assert_eq!(pages.len(), opened.notebook.pages().count());
+    let nb = opened.editor.notebook();
+    assert_eq!(nb.pages().count(), native.notebook.pages().count());
+    assert!(opened.editor.is_read_only(), "OneNote files are not written");
+    let (rows, pages) = tree(&nb);
+    assert_eq!(pages.len(), nb.pages().count());
     assert!(rows.iter().any(|r| r.page.is_none()), "sections are rows too");
     let json = serde_json::to_string(&rows).unwrap();
     assert!(json.contains("\"page\":0"));
+    assert!(opened.changed_files().is_empty());
   }
 
-  #[test]
-  fn notebook_folder_opens_as_a_store_wherever_it_sits() {
+  fn notebook_folder(prefix: &str) -> (Vec<(String, Vec<u8>)>, Notebook) {
     let import = oxnote_import_one::import_path(&testdata("onenote-rs/New Section 1.one")).unwrap();
-    let mut storage = MemoryStorage::new();
-    let mut store = Store::create(storage, import.notebook.id, uuid::Uuid::new_v4()).unwrap();
+    let mut store = Store::create(MemoryStorage::new(), import.notebook.id, uuid::Uuid::new_v4()).unwrap();
     for asset in import.notebook.assets.values() {
       let bytes = oxnote_core::AssetStore::get(&import.assets, &asset.hash)
         .unwrap()
@@ -152,21 +220,56 @@ mod tests {
       store.put_asset(&bytes).unwrap();
     }
     store.apply(oxnote_store::into_ops(import.notebook.clone()), 1).unwrap();
-    storage = store.into_storage();
-    let files: Vec<_> = storage
+    let files = store
+      .into_storage()
       .files()
       .iter()
-      .map(|(p, b)| (format!("picked/Notes.oxnote/{p}"), b.clone()))
+      .map(|(p, b)| (format!("{prefix}{p}"), b.clone()))
       .collect();
-    let opened = open_files(files).unwrap();
-    assert_eq!(opened.notebook, import.notebook);
-    let hash = &import.notebook.assets.values().next().unwrap().hash;
-    assert!(opened.assets.asset_bytes(hash).is_some());
+    (files, import.notebook)
+  }
+
+  #[test]
+  fn notebook_folder_opens_as_a_store_wherever_it_sits() {
+    let (files, original) = notebook_folder("picked/Notes.oxnote/");
+    let opened = open_files(files, DEVICE).unwrap();
+    assert_eq!(opened.editor.notebook(), original);
+    let hash = &original.assets.values().next().unwrap().hash;
+    assert!(opened.assets().asset_bytes(hash).is_some());
+    assert!(opened.changed_files().is_empty());
+  }
+
+  #[test]
+  fn edits_show_up_as_changed_files_to_save() {
+    let (files, original) = notebook_folder("Notes.oxnote/");
+    let mut opened = open_files(files, DEVICE).unwrap();
+    let page = original.pages().next().unwrap().id;
+    let ed = &mut opened.editor;
+    ed.open_page(page).unwrap();
+    ed.set_tool(oxnote_editor::Tool::Pen).unwrap();
+    ed.pointer_down(
+      oxnote_editor::PointerKind::Mouse,
+      oxnote_editor::Sample::new(10.0, 10.0, 0),
+    )
+    .unwrap();
+    ed.pointer_move(&[oxnote_editor::Sample::new(40.0, 30.0, 16)]).unwrap();
+    ed.pointer_up().unwrap();
+    let changed = opened.changed_files();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(
+      changed[0].starts_with(&format!("Notes.oxnote/log/{DEVICE}/")),
+      "{changed:?}"
+    );
+    let log = String::from_utf8(opened.file(&changed[0]).unwrap()).unwrap();
+    assert!(log.contains("add_strokes"));
+    assert!(opened.file("elsewhere/log").is_none());
+    opened.mark_saved();
+    assert!(opened.changed_files().is_empty(), "saved files are not listed again");
   }
 
   #[test]
   fn nothing_readable_is_an_error() {
-    assert!(open_files(Vec::new()).is_err());
-    assert!(open_files(vec![("notes.txt".into(), b"hi".to_vec())]).is_err());
+    assert!(open_files(Vec::new(), DEVICE).is_err());
+    assert!(open_files(vec![("notes.txt".into(), b"hi".to_vec())], DEVICE).is_err());
   }
 }

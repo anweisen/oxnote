@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 oxnote-core.workspace = true
 oxnote-store.workspace = true
+oxnote-editor.workspace = true
 oxnote-import-one.workspace = true
 oxnote-canvas.workspace = true
 oxnote-pdf.workspace = true

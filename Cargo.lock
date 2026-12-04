@@ -3990,6 +3990,7 @@ version = "0.1.0"
 dependencies = [
  "oxnote-canvas",
  "oxnote-core",
+ "oxnote-editor",
  "oxnote-import-one",
  "oxnote-pdf",
  "oxnote-store",

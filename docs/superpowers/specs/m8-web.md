@@ -7,8 +7,12 @@ Status: started 2026-12-04. Milestone M8 ("Web viewer"). Dependencies approved b
 
 Open a notebook in a browser and look at it: an oxnote notebook folder or OneNote files (`.one`, `.onetoc2`, a folder
 of them) picked with a folder/file dialog or dropped on the page, a tree of sections and pages, every page drawn by
-`oxnote-canvas` (WebGPU, WebGL2 fallback) with pan and zoom, PDF pages from `oxnote-pdf`. Read-only first; light
-editing (the `oxnote-editor` session already builds for wasm32) comes after.
+`oxnote-canvas` (WebGPU, WebGL2 fallback) with pan and zoom, PDF pages from `oxnote-pdf`. Light editing (2026-12-04): the `oxnote-editor` session runs in the page over the in-memory store; pen, marker,
+eraser, lasso, undo/redo; pointer events give pressure and tilt (`altitudeAngle`, `azimuthAngle`), coalesced samples
+included. Saving writes `changed_files()` (this device's log segments and new assets, compared with the sizes at
+open) back through the File System Access API; browsers without it keep edits in the page. Each browser has its own
+device id (`localStorage`), so its log never collides with another device's. Not in the web app yet: text boxes,
+inserting files, PDF replace.
 
 ## Decisions
 
