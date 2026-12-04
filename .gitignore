@@ -4,3 +4,5 @@
 /.claude/
 /tools/onenote-harness/bin/
 /tools/onenote-harness/obj/
+/spikes/*/target/
+/spikes/*/build.log
