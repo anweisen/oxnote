@@ -1,0 +1,34 @@
+//! wgpu device setup shared by the hosts.
+
+use anyhow::{Context, Result};
+
+pub struct Gpu {
+  pub adapter: wgpu::Adapter,
+  pub device: wgpu::Device,
+  pub queue: wgpu::Queue,
+}
+
+pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
+  wgpu::Instance::new(wgpu::InstanceDescriptor {
+    backends,
+    ..wgpu::InstanceDescriptor::new_without_display_handle()
+  })
+}
+
+impl Gpu {
+  pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+      power_preference: wgpu::PowerPreference::HighPerformance,
+      compatible_surface: surface,
+      force_fallback_adapter: false,
+      apply_limit_buckets: false,
+    }))
+    .context("no GPU adapter")?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).context("no GPU device")?;
+    Ok(Self { adapter, device, queue })
+  }
+
+  pub fn wait(&self) {
+    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+  }
+}

@@ -1,0 +1,86 @@
+//! Offscreen render, copied back into a GPUI image. Composes with all GPUI UI; about 15 ms slower than a surface.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{Bounds, Corners, Pixels, RenderImage, Window};
+use oxnote_core::{AssetSource, Notebook, Page, Rect};
+
+use super::{Host, physical};
+use crate::gpu::{self, Gpu};
+use oxnote_canvas::{Canvas, View, render_to_rgba};
+
+#[derive(Default)]
+pub struct ReadbackHost {
+  gpu: Option<(Gpu, Canvas)>,
+  image: Option<Arc<RenderImage>>,
+  size: (u32, u32),
+}
+
+impl ReadbackHost {
+  fn ensure(&mut self) -> &mut (Gpu, Canvas) {
+    self.gpu.get_or_insert_with(|| {
+      let gpu = Gpu::new(&gpu::instance(wgpu::Backends::PRIMARY), None).expect("GPU for the canvas");
+      let canvas = Canvas::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
+      (gpu, canvas)
+    })
+  }
+}
+
+impl Host for ReadbackHost {
+  fn name(&self) -> &'static str {
+    "readback"
+  }
+
+  fn set_page(&mut self, _: &mut Window, page: &Page, notebook: &Notebook, assets: &dyn AssetSource) -> Option<Rect> {
+    let (gpu, canvas) = self.ensure();
+    canvas.set_page(&gpu.device, &gpu.queue, page, notebook, assets);
+    canvas.page_bounds()
+  }
+
+  fn paint(
+    &mut self,
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    view: &View,
+    _: &[Bounds<Pixels>],
+    redraw: bool,
+  ) -> Option<Duration> {
+    let phys = physical(bounds, window.scale_factor());
+    let size = (phys[2].max(1) as u32, phys[3].max(1) as u32);
+    let mut took = None;
+    if redraw || size != self.size || self.image.is_none() {
+      let t = Instant::now();
+      let (gpu, canvas) = self.ensure();
+      let mut bytes = render_to_rgba(&gpu.device, &gpu.queue, canvas, view);
+      // GPUI images are BGRA
+      for px in bytes.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+      }
+      let frame = image::Frame::new(image::RgbaImage::from_raw(view.size_px.0, view.size_px.1, bytes)?);
+      let image = Arc::new(RenderImage::new(vec![frame]));
+      if let Some(old) = self.image.replace(image) {
+        let _ = window.drop_image(old);
+      }
+      self.size = size;
+      took = Some(t.elapsed());
+    }
+    if let Some(image) = &self.image {
+      let _ = window.paint_image(bounds, bounds, Corners::default(), image.clone(), 0, false);
+    }
+    took
+  }
+
+  fn wait_gpu(&self) {
+    if let Some((gpu, _)) = &self.gpu {
+      gpu.wait();
+    }
+  }
+
+  fn shutdown(&mut self, window: &mut Window) {
+    if let Some(old) = self.image.take() {
+      let _ = window.drop_image(old);
+    }
+    self.gpu = None;
+  }
+}

@@ -1,0 +1,65 @@
+//! Where the canvas is shown inside the GPUI window.
+
+#[cfg(windows)]
+mod child;
+mod readback;
+
+use std::time::Duration;
+
+use gpui::{Bounds, Pixels, Window};
+use oxnote_core::{AssetSource, Notebook, Page, Rect};
+
+#[cfg(windows)]
+pub use child::ChildWindowHost;
+use oxnote_canvas::View;
+pub use readback::ReadbackHost;
+
+pub trait Host {
+  fn name(&self) -> &'static str;
+  /// Uploads a page and returns its content bounds in points.
+  fn set_page(
+    &mut self,
+    window: &mut Window,
+    page: &Page,
+    notebook: &Notebook,
+    assets: &dyn AssetSource,
+  ) -> Option<Rect>;
+  /// Shows the canvas at `bounds` (GPUI window coordinates), re-rendering when `redraw` is set or the size changed.
+  /// `overlays` are GPUI elements painted over the canvas. Returns the render time when it rendered.
+  fn paint(
+    &mut self,
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    view: &View,
+    overlays: &[Bounds<Pixels>],
+    redraw: bool,
+  ) -> Option<Duration>;
+  /// Blocks until the GPU finished the submitted work (for measurements).
+  fn wait_gpu(&self);
+  /// Releases the GPU resources, then any native window, before GPUI shuts down.
+  fn shutdown(&mut self, window: &mut Window);
+}
+
+/// `bounds` in physical pixels: x, y, width, height.
+pub fn physical(bounds: Bounds<Pixels>, scale: f32) -> [i32; 4] {
+  [
+    (f32::from(bounds.origin.x) * scale).round() as i32,
+    (f32::from(bounds.origin.y) * scale).round() as i32,
+    (f32::from(bounds.size.width) * scale).round() as i32,
+    (f32::from(bounds.size.height) * scale).round() as i32,
+  ]
+}
+
+#[cfg(windows)]
+pub fn default_host(readback: bool) -> Box<dyn Host> {
+  if readback {
+    Box::new(ReadbackHost::default())
+  } else {
+    Box::new(ChildWindowHost::default())
+  }
+}
+
+#[cfg(not(windows))]
+pub fn default_host(_readback: bool) -> Box<dyn Host> {
+  Box::new(ReadbackHost::default())
+}

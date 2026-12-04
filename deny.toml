@@ -21,6 +21,10 @@ allow = [
   # libloading (wgpu loads Vulkan/GL at runtime); permissive like MIT
   "ISC",
   "MPL-2.0",
+  # arrayref (GPUI on macOS, via tiny-skia); permissive like BSD-3-Clause
+  "BSD-2-Clause",
+  # tiny-keccak (GPUI on Linux); public domain dedication
+  "CC0-1.0",
 ]
 
 [bans]
@@ -33,4 +37,12 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 # onenote_parser is pinned to an upstream commit for unreleased fixes (see Cargo.toml)
-allow-git = ["https://github.com/msiemens/onenote.rs"]
+# GPUI comes from Zed by git commit (oxnote-desktop); it pulls Zed's forks and a wgpu git revision on Linux
+allow-git = [
+  "https://github.com/msiemens/onenote.rs",
+  "https://github.com/zed-industries/zed",
+  "https://github.com/zed-industries/font-kit",
+  "https://github.com/zed-industries/oo7",
+  "https://github.com/zed-industries/xim-rs.git",
+  "https://github.com/gfx-rs/wgpu",
+]

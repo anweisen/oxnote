@@ -65,7 +65,29 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv
+      # on Linux this builds the oxnote-desktop stub; the GUI build needs Zed's (newer) toolchain
       - run: cargo test --workspace
+
+  # Without `linux-gui` the desktop crate builds a stub on Linux, so the rust job needs no GUI libraries.
+  # This job builds the real app with the libraries GPUI links on Linux.
+  desktop-linux:
+    name: oxnote-desktop (Linux GUI)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-linux
+      - name: install GPUI build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev
+          libvulkan1 pkg-config
+      - run: cargo clippy -p oxnote-desktop --features linux-gui --all-targets -- -D warnings
+      - run: cargo test -p oxnote-desktop --features linux-gui
 
   wasm:
     name: wasm32 (web target)

@@ -1,0 +1,42 @@
+[package]
+name = "oxnote-desktop"
+description = "oxnote desktop app (GPUI shell around the wgpu canvas)"
+version.workspace = true
+edition.workspace = true
+# no rust-version: the GUI build follows Zed's toolchain (1.100 at the pinned commit, Zed declares none), while
+# the Linux stub without `linux-gui` builds with the workspace MSRV
+publish.workspace = true
+license.workspace = true
+
+[features]
+# GPUI on Linux needs wayland/x11/xkbcommon/fontconfig dev libraries, so it is opt-in there;
+# Windows and macOS always build the app
+linux-gui = ["dep:gpui", "dep:gpui_platform", "gpui_platform/wayland", "gpui_platform/x11"]
+
+[dependencies]
+oxnote-core.workspace = true
+oxnote-canvas.workspace = true
+oxnote-store.workspace = true
+oxnote-import-one.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+image.workspace = true
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", optional = true }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+  "Win32_UI_WindowsAndMessaging",
+] }

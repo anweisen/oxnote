@@ -14,6 +14,7 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-export` | Writes a notebook, section or page as JSON (the core model), Markdown, or HTML. |
 | `crates/oxnote-store` | The notebook folder: per-device append-only operation logs, content-addressed assets, a deterministic merge of all devices' logs, compact ink encoding, snapshots in a local cache. Works on any synced folder; builds for the web (in-memory storage). |
 | `crates/oxnote-canvas` | Renders one page with wgpu: ink (instanced segments, round caps, pressure width, translucent highlighter layer), rich text (cosmic-text/glyphon: runs, lists, tags, tables), images and PDF previews as textures, attachments, placeholders for missing assets, pan and zoom. No windowing; hosts pass a device, queue and target. Builds for the web. |
+| `crates/oxnote-desktop` | The `oxnote-desktop` viewer (GPUI): notebook tree on the left, the canvas on the right, pan and zoom. Read only in M3. See [Desktop app](#desktop-app). |
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 
 Planned: `oxnote-desktop` (GPUI shell, M3), `ink` (stroke smoothing, hit testing, eraser), and shells: SwiftUI on
@@ -125,6 +126,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 
 ## Test data
@@ -148,6 +150,35 @@ times of a page in a 1920x1080 view; `--example adapters` lists the GPU adapters
 
 The bundled font is Noto Sans (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1, `fonts/OFL.txt`). The
 OFL allows bundling the font with software under any license; the font files themselves stay under the OFL.
+
+## Desktop app
+
+```sh
+cargo run --release -p oxnote-desktop -- path/to/Notes.oxnote
+cargo run --release -p oxnote-desktop -- "testdata/onenote-rs/New Section Group/Open Notebook.onetoc2"
+cargo run --release -p oxnote-desktop -- --bench path/to/notebook     # page switch and frame times, then quits
+```
+
+`oxnote-desktop [--readback] [--largest] [--bench] [PATH]` opens a notebook folder or imports a OneNote `.one`,
+`.onetoc2` or folder in memory; without `PATH` use "Open file" / "Open folder" (Ctrl+O, Ctrl+Shift+O). The tree lists
+section groups, sections and pages (sub-pages indented); a page opens fitted to the canvas width (never above 100 %).
+
+- Pan: scroll wheel or touchpad, drag with the middle button, or hold space and drag.
+- Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %). Ctrl+0 or "Fit width" fits the page width again.
+- `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
+  frames and prints percentiles.
+
+How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
+(Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,
+and mouse input passes through to GPUI. Teardown order matters: wgpu surface and device, then the child window, then
+GPUI (otherwise the process hangs in the driver). Everywhere else, and on Windows with `--readback`, the canvas
+renders offscreen and is copied into a GPUI image. Background: `docs/research/gpui-wgpu-embedding.md`.
+
+Builds: Windows and macOS always build the app. On Linux GPUI needs the Wayland/X11 development libraries
+(`libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev`), so the app is
+behind the `linux-gui` feature (`cargo run -p oxnote-desktop --features linux-gui`); without it the crate builds a
+stub binary, which keeps `cargo test --workspace` working on machines without them. GPUI is pinned to a Zed commit and
+built with Zed's toolchain (Rust 1.100 at that commit); the rest of the workspace keeps MSRV 1.89.
 
 ## License
 
