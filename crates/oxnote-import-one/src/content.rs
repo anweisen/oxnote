@@ -259,13 +259,10 @@ impl<'a> PageCtx<'a> {
       .map(str::to_string)
       .or_else(|| ext.as_ref().map(|e| format!("image.{e}")));
     let asset = data.map(|d| self.imp.store_asset(d, file_name));
-    let size = match (image.picture_width(), image.picture_height()) {
-      (Some(w), Some(h)) => Some(Size::new(half_inch(w), half_inch(h))),
-      _ => match (image.layout_max_width(), image.layout_max_height()) {
-        (Some(w), Some(h)) => Some(Size::new(half_inch(w), half_inch(h))),
-        _ => None,
-      },
-    };
+    let size = display_size(
+      image.picture_width().zip(image.picture_height()),
+      image.layout_max_width().zip(image.layout_max_height()),
+    );
     ImageContent {
       asset,
       size,
@@ -409,4 +406,47 @@ fn runs(text: &RichText) -> Vec<TextRun> {
     }
   }
   out
+}
+
+/// Size an image is shown at, from OneNote's half-inch values. `picture` is the picture's natural size (its pixels at
+/// 96 dpi); `layout` is the box the user resized it to, which OneNote fits the picture into with its aspect ratio.
+/// Measured on real notebooks: `picture` x 48 is the pixel size, `layout` is smaller in both axes by the same factor
+/// when the user shrank the picture.
+fn display_size(picture: Option<(f32, f32)>, layout: Option<(f32, f32)>) -> Option<Size> {
+  let ok = |(w, h): (f32, f32)| (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
+  let (w, h) = match (picture.and_then(ok), layout.and_then(ok)) {
+    (Some((pw, ph)), Some((lw, lh))) => {
+      let k = (lw / pw).min(lh / ph).min(1.0);
+      (pw * k, ph * k)
+    }
+    (Some(p), None) => p,
+    (None, Some(l)) => l,
+    (None, None) => return None,
+  };
+  Some(Size::new(half_inch(w), half_inch(h)))
+}
+
+#[cfg(test)]
+mod size_tests {
+  use super::*;
+
+  #[test]
+  fn resized_pictures_fit_their_layout_box() {
+    // a picture the user shrank to two thirds (values from a real notebook)
+    let s = display_size(Some((18.583334, 26.291666)), Some((12.4025, 17.539999))).unwrap();
+    assert!(
+      (s.width - 12.4025 * 36.0).abs() < 0.5 && (s.height - 17.54 * 36.0).abs() < 0.5,
+      "{s:?}"
+    );
+    // an unresized one keeps its natural size, also if the box is a little larger
+    let s = display_size(Some((16.52314, 23.378263)), Some((16.536667, 23.386665))).unwrap();
+    assert!((s.width - 16.52314 * 36.0).abs() < 0.01, "{s:?}");
+    // only one of them, or nothing usable
+    assert_eq!(display_size(None, Some((2.0, 1.0))), Some(Size::new(72.0, 36.0)));
+    assert_eq!(
+      display_size(Some((2.0, 1.0)), Some((f32::NAN, 1.0))),
+      Some(Size::new(72.0, 36.0))
+    );
+    assert_eq!(display_size(Some((0.0, 1.0)), None), None);
+  }
 }
