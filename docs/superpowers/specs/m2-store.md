@@ -139,6 +139,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
+| `text_update {block, update}` | Yrs update of a text block's text (M6): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
 
@@ -161,7 +162,16 @@ Conflict rules, all following from replay order:
   (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does
   not bring back what the user erased. Test: `a_stroke_moved_while_erased_elsewhere_stays_erased` (a mutation that
   ignores the tombstone fails it).
-- Text content is replaced as a whole per block in M2. Character-level merging of concurrent text edits needs a
+- Text merges per character since 2026-12-04 (M6, `crates/oxnote-store/src/text.rs`, choice in
+  `docs/research/text-crdt.md`): a text block whose items are all paragraphs gets a Yrs document with the first
+  `text_update`; its base is built from the block's content by a client id derived from block id and generation, so
+  every device builds the identical base. Run styles travel as the attribute `s` on characters, paragraph fields as
+  `p` on each paragraph's `\n`. Replacing the content as a whole (`update_block` with content, re-creating the block)
+  starts a new generation, so updates against the old text no longer apply (whole replacements stay last writer
+  wins). Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored
+  (yrs can panic on them: caught on native targets, the document is restored; wasm32 aborts) and can be slow to
+  reject (about 20 ms each).
+- Before M6: text content was replaced as a whole per block. Character-level merging of concurrent text edits needs a
   sequence CRDT and is part of the M6 Automerge/Loro evaluation.
 
 ## Loading and applying

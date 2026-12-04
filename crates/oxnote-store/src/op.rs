@@ -127,6 +127,12 @@ pub enum Op {
     block: BlockId,
     ids: Vec<StrokeId>,
   },
+  /// A Yrs update of a text block's text (M6): concurrent typing merges per character. See [`crate::text`].
+  TextUpdate {
+    block: BlockId,
+    #[serde(with = "crate::points::bytes64")]
+    update: Vec<u8>,
+  },
   AddAsset {
     asset: Asset,
   },

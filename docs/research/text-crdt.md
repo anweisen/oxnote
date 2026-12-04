@@ -40,6 +40,13 @@ For scale: the web viewer is 13.9 MB (5.1 MB gzip) today; ink costs about 4 byte
 - **Automerge** merges correctly but replays 2,000 single-key changes in 278 ms (70x Yrs) and writes the most bytes;
   it also needs extra configuration for wasm.
 
+## Outcome
+
+The user approved `yrs` (2026-12-04); implemented in `crates/oxnote-store/src/text.rs` as described below. Tests:
+`crates/oxnote-store/tests/text_merge.rs` (two replicas, concurrent typing, independent bases, whole replacement,
+style round trip), `two_devices_typing_in_one_box_both_keep_their_text` in the editor tests, and a garbage-input test
+(yrs panics on some malformed updates; caught).
+
 ## Recommendation
 
 Adopt **Yrs** for text inside text blocks only; keep the own op log for structure, ink, assets and PDFs. Plan for the

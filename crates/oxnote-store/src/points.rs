@@ -467,3 +467,24 @@ mod tests {
     assert!(decode("not base64!").is_err());
   }
 }
+
+/// Base64url without padding, for other binary values in log lines (text updates).
+pub(crate) fn base64(data: &[u8]) -> String {
+  base64_encode(data)
+}
+
+pub(crate) fn unbase64(s: &str) -> Option<Vec<u8>> {
+  base64_decode(s).ok()
+}
+
+/// Serde for binary fields as [`base64`] strings.
+pub(crate) mod bytes64 {
+  pub fn serialize<S: serde::Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&super::base64(data))
+  }
+
+  pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    let s: String = serde::Deserialize::deserialize(d)?;
+    super::unbase64(&s).ok_or_else(|| serde::de::Error::custom("invalid base64"))
+  }
+}

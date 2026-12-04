@@ -568,3 +568,57 @@ fn random_undo_redo_returns_to_the_exact_earlier_page() {
     assert_eq!(reopen(&ed), ed.notebook(), "seed {seed}");
   }
 }
+
+#[test]
+fn two_devices_typing_in_one_box_both_keep_their_text() {
+  // device A writes a box, device B gets it, then both type into it at the same time
+  let (store, page) = new_store(DEVICE);
+  let mut a = Editor::new(store);
+  a.open_page(page).unwrap();
+  a.set_tool(Tool::Text).unwrap();
+  a.tick(1000).unwrap();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert("shared note").unwrap();
+  a.text_blur().unwrap();
+  let block = a.page().unwrap().blocks[0].id;
+
+  let other = Uuid::from_u128(0xbbbb);
+  let b_store = Store::open(a.store().unwrap().storage().clone(), other).unwrap();
+  let mut b = Editor::new(b_store);
+  b.open_page(page).unwrap();
+  b.set_tool(Tool::Text).unwrap();
+  b.tick(1000).unwrap();
+
+  // A appends at the end, B inserts at the start
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_move(Motion::End, false).unwrap();
+  a.text_insert(" from A").unwrap();
+  a.text_blur().unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_set_caret(TextPos::new(0, 0), false).unwrap();
+  b.text_insert("B: ").unwrap();
+  b.text_blur().unwrap();
+
+  let log = |ed: &Editor<MemoryStorage>| {
+    ed.store()
+      .unwrap()
+      .storage()
+      .files()
+      .values()
+      .map(|b| String::from_utf8_lossy(b).into_owned())
+      .collect::<String>()
+  };
+  assert!(
+    log(&b).contains("text_update"),
+    "typing into an existing box merges per character"
+  );
+
+  sync(b.store().unwrap(), &mut a);
+  sync(a.store().unwrap(), &mut b);
+  let text = |ed: &Editor<MemoryStorage>| match &ed.block(block).unwrap().content {
+    BlockContent::Text(t) => t.plain_text(),
+    _ => panic!(),
+  };
+  assert_eq!(text(&a), "B: shared note from A");
+  assert_eq!(text(&b), text(&a));
+}

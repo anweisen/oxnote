@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, Color, FORMAT_VERSION, Notebook, NotebookId, Page, PageId, PdfDocument,
-  Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId,
+  Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -64,6 +64,22 @@ pub struct State {
   /// Stroke ids per ink block, built on first use, so `add_strokes` finds replacements without scanning.
   #[serde(skip)]
   stroke_ids: StrokeIds,
+  /// Yrs documents of text blocks that received a `text_update`.
+  #[serde(default, with = "saved_texts")]
+  pub(crate) texts: crate::text::TextDocs,
+}
+
+mod saved_texts {
+  use crate::text::{SavedTextDocs, TextDocs};
+
+  pub fn serialize<S: serde::Serializer>(t: &TextDocs, s: S) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&t.to_saved(), s)
+  }
+
+  pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextDocs, D::Error> {
+    let saved: SavedTextDocs = serde::Deserialize::deserialize(d)?;
+    Ok(TextDocs::from_saved(saved))
+  }
 }
 
 /// A cache, so it never makes two states unequal.
@@ -77,6 +93,17 @@ impl PartialEq for StrokeIds {
 }
 
 impl State {
+  /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`
+  /// ([`crate::text::device_client`]); `None` when the block or `new` cannot merge per character (then replace the
+  /// content with `update_block`) or nothing changed.
+  pub fn text_update(&self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
+    let BlockContent::Text(old) = &self.blocks.get(&block)?.block.content else {
+      return None;
+    };
+    let update = self.texts.update(block, old, new, client)?;
+    Some(Op::TextUpdate { block, update })
+  }
+
   pub fn apply(&mut self, op: Op) {
     match op {
       Op::SetNotebook { name, color } => {
@@ -204,6 +231,7 @@ impl State {
       Op::CreateBlock { page, pos, block } => {
         if !self.deleted.contains(&block.id.0) {
           self.stroke_ids.0.remove(&block.id);
+          self.texts.replaced(block.id);
           self.blocks.insert(block.id, BlockState { page, pos, block });
         }
       }
@@ -231,6 +259,7 @@ impl State {
         if let Some(v) = content {
           b.block.content = v;
           self.stroke_ids.0.remove(&id);
+          self.texts.replaced(id);
         }
       }
       Op::DeleteBlock { id } => {
@@ -282,6 +311,14 @@ impl State {
           if let Some(known) = self.stroke_ids.0.get_mut(&block) {
             known.retain(|id| !ids.contains(id));
           }
+        }
+      }
+      Op::TextUpdate { block, update } => {
+        if let Some(b) = self.blocks.get_mut(&block)
+          && let BlockContent::Text(t) = &b.block.content
+          && let Some(merged) = self.texts.apply(block, t, &update)
+        {
+          b.block.content = BlockContent::Text(merged);
         }
       }
       Op::AddAsset { asset } => {

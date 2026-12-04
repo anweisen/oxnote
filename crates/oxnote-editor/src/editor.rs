@@ -518,7 +518,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let (op, id, to) = match (&cur, to) {
       (None, None) => return Ok(()),
-      (Some(_), None) => (Op::DeleteBlock { id }, id, None),
+      (Some(_), None) => (vec![Op::DeleteBlock { id }], id, None),
       (None, Some(mut t)) => {
         let new = match self.state().deleted.contains(&id.0) {
           true => BlockId::new(),
@@ -533,23 +533,46 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           pos: t.pos.clone(),
           block: t.block.clone(),
         };
-        (op, new, Some(t))
+        (vec![op], new, Some(t))
       }
       (Some(c), Some(mut t)) => {
         t.block.id = id;
         let (cb, tb) = (&c.block, &t.block);
+        // text changes merge per character with other devices' typing where the text allows it (M6)
+        let text = match (&cb.content, &tb.content, self.store()) {
+          (BlockContent::Text(_), BlockContent::Text(new), Some(store)) if cb.content != tb.content => self
+            .state()
+            .text_update(id, new, oxnote_store::text::device_client(store.device())),
+          _ => None,
+        };
         let op = Op::UpdateBlock {
           id,
           position: (cb.position != tb.position).then_some(tb.position),
           size: (cb.size != tb.size).then_some(tb.size),
           anchor: (cb.anchor != tb.anchor).then_some(tb.anchor),
           pos: (c.pos != t.pos).then(|| t.pos.clone()),
-          content: (cb.content != tb.content).then(|| tb.content.clone()),
+          content: (cb.content != tb.content && text.is_none()).then(|| tb.content.clone()),
         };
-        (op, id, Some(t))
+        let only_text = matches!(
+          &op,
+          Op::UpdateBlock {
+            position: None,
+            size: None,
+            anchor: None,
+            pos: None,
+            content: None,
+            ..
+          }
+        );
+        let ops = match text {
+          Some(text) if only_text => vec![text],
+          Some(text) => vec![op, text],
+          None => vec![op],
+        };
+        (ops, id, Some(t))
       }
     };
-    self.apply_ops(vec![op])?;
+    self.apply_ops(op)?;
     let to = to.map(|_| self.placed(id).expect("just written"));
     let is_ink = |p: &Option<Placed>| matches!(p, Some(p) if matches!(p.block.content, BlockContent::Ink(_)));
     let moved = match (&cur, &to) {

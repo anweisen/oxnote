@@ -21,6 +21,7 @@ pub mod segment;
 pub mod state;
 mod storage;
 mod store;
+pub mod text;
 
 pub use import::{into_ops, ops_for_notebook};
 pub use key::{KeyError, key_between, keys_between};
