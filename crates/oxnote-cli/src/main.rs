@@ -1,4 +1,5 @@
 mod device;
+mod edit;
 mod probe;
 mod render;
 mod source;
@@ -57,6 +58,21 @@ enum Command {
     /// The notebook folder to create, e.g. `Physics.oxnote`; must not exist or be empty.
     out: PathBuf,
     /// Device id to write as; default: the one in the config directory, created on first use.
+    #[arg(long)]
+    device: Option<Uuid>,
+  },
+  /// Place the pages of a PDF on a page of an oxnote notebook folder, stacked downwards (one undo step in the app).
+  InsertPdf {
+    /// The oxnote notebook folder.
+    notebook: PathBuf,
+    pdf: PathBuf,
+    /// Page number (1-based, in `info` order) or title.
+    #[arg(long)]
+    page: String,
+    /// Top-left corner of the first PDF page, in points: `x,y`.
+    #[arg(long, default_value = "36,36", value_parser = parse_point)]
+    at: oxnote_core::Point,
+    /// Device id to write as; default: the one in the config directory.
     #[arg(long)]
     device: Option<Uuid>,
   },
@@ -139,6 +155,13 @@ fn run(cli: Cli) -> Result<()> {
       println!("{}", serde_json::to_string_pretty(&probe::probe(&path, cache))?);
     }
     Command::Import { source, out, device } => import(&source, &out, device, cache)?,
+    Command::InsertPdf {
+      notebook,
+      pdf,
+      page,
+      at,
+      device,
+    } => edit::insert_pdf(&notebook, &pdf, &page, at, device)?,
     Command::Render {
       input,
       page,
@@ -159,6 +182,15 @@ fn run(cli: Cli) -> Result<()> {
     )?,
   }
   Ok(())
+}
+
+fn parse_point(s: &str) -> Result<oxnote_core::Point, String> {
+  let (x, y) = s.split_once(',').ok_or("expected x,y")?;
+  let n = |v: &str| v.trim().parse::<f32>().ok().filter(|f| f.is_finite());
+  match (n(x), n(y)) {
+    (Some(x), Some(y)) => Ok(oxnote_core::Point::new(x, y)),
+    _ => Err(format!("not a point: {s}")),
+  }
 }
 
 fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> Result<()> {

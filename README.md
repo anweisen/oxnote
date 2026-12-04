@@ -104,6 +104,10 @@ title (exact, else a unique case-insensitive substring). Zoom 1 is 96 dpi; pages
 are scaled down. `--bundled-font` ignores installed fonts, so the output is the same on every machine. It needs a GPU
 adapter: any Vulkan, Metal, DX12 or GL device, or a software one such as Mesa llvmpipe (`mesa-vulkan-drivers`);
 `WGPU_BACKEND=vulkan` picks a backend.
+PDF pages are rendered with `oxnote-pdf` while the page is drawn.
+
+`oxnote insert-pdf <folder> <file.pdf> --page <n or title> [--at x,y]` places the pages of a PDF on a page of a
+notebook folder, stacked downwards from `x,y` (points, default `36,36`), with their text for search.
 
 `oxnote probe <path>` prints a reader-neutral JSON summary used by the OneNote test harness
 ([tools/onenote-harness](tools/onenote-harness/README.md)), which checks every `.one` reader and writer against
@@ -129,6 +133,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | canvas geometry: segment expansion, anchors, view transform, text layout boxes, tables, image downscale | `crates/oxnote-canvas/src` | `cargo test`, no GPU |
 | canvas golden images (ink, rich text, table, images/files/PDF previews, anchors + zoom, a `testdata/` page) | `crates/oxnote-canvas/tests/golden.rs`, PNGs in `tests/golden/` | `cargo test` with Mesa llvmpipe, else skipped; CI Linux installs lavapipe and sets `OXNOTE_REQUIRE_GPU=1`; `OXNOTE_UPDATE_GOLDEN=1` rewrites them |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
+| `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
@@ -151,7 +156,7 @@ installed, otherwise the bundled Noto Sans, and Noto Sans Math for equations (Ca
 operators); sub- and superscripts are shifted off the baseline; checkbox tags draw as a box, other tags as a dot, a
 bullet glyph no font has (Wingdings) as U+2022. Images are decoded with the `image` crate (PNG, JPEG, GIF, BMP, TIFF,
 WebP), in parallel on native targets, downscaled to 4096 px, premultiplied and mipmapped; EMF/WMF and missing assets
-draw a grey placeholder. PDF pages draw their preview image or a labelled placeholder (no PDF rasterizer yet).
+draw a grey placeholder. PDF pages draw from tiles the host renders with `oxnote-pdf` (`take_pdf_requests`, `set_pdf_tile`; 512 px tiles at a power-of-two scale, a 1/4x thumbnail until they arrive, an LRU with a byte budget); before that, their preview image or a labelled placeholder. Pages hidden by a PDF replace or delete and everything anchored to them are not drawn. Strokes can be added, removed (`add_strokes`, `remove_strokes`) and drawn while in progress (`set_wet`) without preparing the page again.
 `render_to_rgba` does not work on the web (it blocks on the readback).
 `cargo run --release -p oxnote-canvas --example bench -- <file> [page|all] [zoom]` prints upload, frame and readback
 times of a page in a 1920x1080 view (`all`: the slowest page loads, split into prepare and upload); `--example

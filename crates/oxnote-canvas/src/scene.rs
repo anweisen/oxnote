@@ -1,7 +1,7 @@
 //! Turns a page into draw lists, GPU-free: resolved block positions, ink segments, rectangles, laid-out text and
 //! image quads, in drawing order. Everything is in page points.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use glyphon::cosmic_text::Align;
@@ -12,6 +12,7 @@ use oxnote_core::{
 };
 
 use crate::fonts::{Fonts, is_math_font};
+use crate::pdf::PdfSlot;
 use crate::shape::{self, Shape, rgba};
 
 pub const DEFAULT_FONT_SIZE: f32 = 11.0;
@@ -64,6 +65,8 @@ pub enum Cmd {
   Shapes(Range<u32>),
   Image(usize),
   Text(Range<usize>),
+  /// Rendered tiles of `Scene::pdf[i]`, drawn over its preview or placeholder.
+  Pdf(usize),
 }
 
 pub struct TextBox {
@@ -102,6 +105,8 @@ pub struct Scene {
   pub ink_origins: HashMap<BlockId, Point>,
   /// Instances of every stroke of a top-level ink block, so it can be hidden without a rebuild.
   pub strokes: HashMap<(BlockId, StrokeId), StrokeShapes>,
+  /// PDF page blocks whose document is known, rendered from tiles the host supplies.
+  pub pdf: Vec<PdfSlot>,
 }
 
 /// Where a stroke's instances are: in `Scene::highlighter` or in `Scene::shapes`.
@@ -146,6 +151,42 @@ fn resolve(
   p
 }
 
+/// Blocks not shown: PDF pages hidden by a replace or delete (`PdfDocument::removed`) and everything anchored to them,
+/// directly or through other blocks.
+pub fn hidden_blocks(page: &Page, notebook: &Notebook) -> HashSet<BlockId> {
+  let by_id: HashMap<BlockId, &Block> = page.blocks.iter().map(|b| (b.id, b)).collect();
+  let mut memo = HashMap::new();
+  page
+    .blocks
+    .iter()
+    .filter(|b| is_hidden(b, &by_id, notebook, &mut memo, 0))
+    .map(|b| b.id)
+    .collect()
+}
+
+fn is_hidden(
+  block: &Block,
+  by_id: &HashMap<BlockId, &Block>,
+  notebook: &Notebook,
+  memo: &mut HashMap<BlockId, bool>,
+  depth: usize,
+) -> bool {
+  if let Some(&h) = memo.get(&block.id) {
+    return h;
+  }
+  let hidden = match (&block.content, block.anchor) {
+    (BlockContent::PdfPage(p), _) if notebook.is_pdf_page_removed(p.page) => true,
+    (_, Some(Anchor::PdfPage { page })) => notebook.is_pdf_page_removed(page),
+    // anchor cycles are cut off like in `resolve_origins`
+    (_, Some(Anchor::Block { block: target })) if depth < 64 => by_id
+      .get(&target)
+      .is_some_and(|t| is_hidden(t, by_id, notebook, memo, depth + 1)),
+    _ => false,
+  };
+  memo.insert(block.id, hidden);
+  hidden
+}
+
 fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
   if !(b.origin.x.is_finite() && b.origin.y.is_finite() && b.size.width.is_finite() && b.size.height.is_finite()) {
     return a;
@@ -169,7 +210,8 @@ impl Scene {
       notebook,
       scene: Scene::default(),
     };
-    for block in &page.blocks {
+    let hidden = hidden_blocks(page, notebook);
+    for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
       let origin = origins.get(&block.id).copied().unwrap_or(block.position);
       let rect = b.block(block, origin);
       b.scene.blocks.insert(block.id, rect);
@@ -270,9 +312,22 @@ impl Builder<'_> {
           .or_else(|| resolved.and_then(|(doc, _)| doc.page(p.page.page)?.size))
           .unwrap_or(DEFAULT_PDF_PAGE);
         let rect = Rect { origin, size };
+        let tiles = resolved.map(|(doc, index)| PdfSlot {
+          rect,
+          asset: doc.asset,
+          index,
+          pdf_size: doc.page(p.page.page).and_then(|pg| pg.size).unwrap_or(size),
+        });
+        let slot = |b: &mut Self| {
+          if let Some(t) = tiles {
+            b.scene.pdf.push(t);
+            b.scene.cmds.push(Cmd::Pdf(b.scene.pdf.len() - 1));
+          }
+        };
         match p.preview.and_then(|a| self.images.get(&a)) {
           Some(info) => {
             self.image_quad(rect, info.texture);
+            slot(self);
             let mut frame = Vec::new();
             Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
             frame.into_iter().for_each(|s| self.shape(s));
@@ -286,6 +341,7 @@ impl Builder<'_> {
               None => "PDF page (missing)".to_string(),
             };
             self.placeholder(rect, Some(&label));
+            slot(self);
           }
         }
         rect

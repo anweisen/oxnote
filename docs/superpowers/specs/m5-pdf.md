@@ -1,7 +1,7 @@
 # M5: PDF documents
 
-Status: planned 2026-12-04; `oxnote-pdf` and the editor commands implemented 2026-12-04, canvas rendering is the next
-step (see [Canvas integration](#canvas-integration-next-step)). Milestone M5 ("PDF documents"). Builds on the M1 model
+Status: planned 2026-12-04; `oxnote-pdf` and the editor commands implemented 2026-12-04, canvas rendering implemented
+2026-12-04 (see [Canvas integration](#canvas-integration)); the desktop worker pool is open. Milestone M5 ("PDF documents"). Builds on the M1 model
 (`PdfDocument`, stable `PdfPageId`s, `Anchor::PdfPage`), M2 (`put_document`) and M4 (`oxnote-editor`). Library choice
 and measurements: `docs/research/pdf-rendering.md`.
 
@@ -26,7 +26,7 @@ host that wants a subset passes `pages: Some(range)`.
 
 What makes 1000 pages work is the canvas: only pages that intersect the viewport (plus a margin) are rendered, as
 textures in an LRU cache with a byte budget, as tiles at deep zoom, and never on the UI thread (see
-[Canvas integration](#canvas-integration-next-step)). 1000 pages at 1x would be 1.9 GB of RGBA; the cache holds tens.
+[Canvas integration](#canvas-integration)). 1000 pages at 1x would be 1.9 GB of RGBA; the cache holds tens.
 
 ### Annotations are anchored to their PDF page
 
@@ -171,27 +171,36 @@ error variants `Pdf`, `NoSuchDocument`, `MissingAsset`, `StalePlan`).
 - Reflow moves `PdfPage` blocks of the document on the same oxnote page by the events above them: minus height + gap
   per newly hidden page, plus height + gap per inserted page. Blocks hidden earlier stay where they are.
 
-## Canvas integration (next step)
+## Canvas integration
 
-For the session or agent that does the canvas and desktop side; nothing of this is implemented yet.
+Done 2026-12-04 in `oxnote-canvas` (desktop worker pool still open, see the end of this section). The canvas does not
+depend on hayro: it asks the host for tiles and the host renders them with `oxnote-pdf`.
 
-- `oxnote-canvas` gets PDF pages through a trait it owns, so the canvas does not depend on hayro:
-  `trait PdfPages: Send + Sync { fn page_size(&self, asset, index) -> Option<Size>; fn render(&self, asset, index,
-  &RenderRequest) -> Result<Bitmap, _>; }`, implemented by the host over `oxnote_pdf::PdfFile`s it opened from the
-  store's assets (one open file per asset, kept while a page shows it).
-- Per frame the canvas computes the wanted tiles of visible PDF page blocks (resolved through
-  `Notebook::resolve_pdf_page`; blocks of removed pages and blocks anchored to them are skipped):
-  key `(asset, source_index, scale bucket, tile x, tile y)`, scale bucket = the next power of two of
-  `zoom * display scale` (0.25x to 8x), tiles of 512 x 512 px; a page smaller than one tile at its bucket is one
-  "tile". Plus a 0.25x thumbnail per visible page, kept longer.
-- Missing tiles are requested from the host (`canvas.take_pdf_requests()`), which renders them on a worker pool
-  (native: a few `std::thread`s with a channel, newest requests first, stale ones dropped; web: a Web Worker) and
-  hands results back (`canvas.set_pdf_tile(key, bitmap)`), then requests a redraw. Until a tile arrives the canvas
-  draws the best texture it has for that area (a lower bucket or the thumbnail, scaled), else the existing
-  placeholder.
-- Textures live in an LRU with a byte budget (default 256 MB on desktop, less on iPad/web), evicting tiles not drawn
-  in the last frames first; thumbnails count against a separate small budget.
-- The preview image of imported printouts stays the fallback when no PDF renderer is available.
+- Scene: every `PdfPage` block whose document resolves becomes a `PdfSlot` (page rect on the oxnote page, asset,
+  source index, the PDF page's own size) and a `Cmd::Pdf` entry right after its preview or placeholder, so tiles keep
+  the block's z-order and annotations anchored to the page draw above them. Blocks of hidden pages
+  (`Notebook::is_pdf_page_removed`) and every block anchored to them, directly or through other blocks, are skipped.
+- Per frame (`Canvas::render`): scale bucket = next power of two of the view's pixels per point, clamped to 1/4x..8x;
+  tiles of 512 x 512 px (`TILE_PX`) that intersect the view. A page whose sharp tiles are not all there also draws
+  its 1/4x thumbnail underneath. Key: `PdfTileKey (asset, source index, pixels per PDF point, tile x, tile y)`, so the
+  same PDF page shown at two sizes gets separate tiles.
+- Host loop: `canvas.take_pdf_requests()` after a frame lists missing tiles (thumbnails first) with `index`, `scale`
+  (pixels per PDF point) and `region` (PDF points); render each with `PdfFile::render(index, &RenderRequest { scale,
+  region: Some(region), .. })` off the UI thread and return it with `canvas.set_pdf_tile(device, queue, key, (w, h),
+  &rgba)` or `canvas.pdf_tile_failed(key)`, then redraw. Requests handed out are not repeated; failed ones are never
+  asked again.
+- Textures: an LRU with a byte budget (`set_pdf_budget`, default 256 MB, `pdf_cache_bytes` reports usage); after
+  each frame the least recently drawn tiles beyond the budget are dropped, tiles drawn in that frame never are.
+- Tests: GPU-free tile math and cache tests (`src/pdf.rs`); golden `pdf_tiles` on llvmpipe renders a generated PDF in
+  a scaled block, checks that the first frame shows the placeholder and asks for exactly the tile and the thumbnail,
+  that an anchored annotation draws above the tile, that a hidden page and its annotation draw nothing (a mutation
+  that skips hiding fails the golden), that zooming in shows the thumbnail until sharp tiles arrive, and eviction.
+- CLI: `oxnote insert-pdf <notebook.oxnote> <file.pdf> --page <n|title> [--at x,y]` places a PDF through the editor;
+  `oxnote render` fulfils tile requests inline, so it renders PDF pages (a 12-page PDF at 0.5x: 60 tiles in 1.1 s,
+  debug build).
+- Open: the desktop host (`oxnote-desktop`) needs a worker pool that keeps one open `PdfFile` per asset and serves
+  requests newest first; the web host a Web Worker. Pages drawn before their tiles arrive show the thumbnail scaled
+  up, there are no mipmaps for tiles (a tile is drawn at most 2x smaller than rendered).
 
 ## Measurements
 

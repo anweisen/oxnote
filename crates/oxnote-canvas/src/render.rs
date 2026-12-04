@@ -6,6 +6,7 @@ use wgpu::util::DeviceExt;
 
 use crate::fonts::Fonts;
 use crate::images::Decoded;
+use crate::pdf::{PdfTileKey, TileCache};
 use crate::scene::{Cmd, Scene, StrokeShapes};
 use crate::shape::Shape;
 use crate::view::View;
@@ -42,6 +43,8 @@ pub struct Renderer {
   swash: SwashCache,
   page: Option<PageGpu>,
   overlay: Overlay,
+  pub pdf_tiles: TileCache<wgpu::BindGroup>,
+  pdf_quads: Dynamic,
 }
 
 /// Static per-page data, uploaded on `set_page`.
@@ -62,17 +65,15 @@ struct Dynamic {
 }
 
 impl Dynamic {
-  fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, shapes: &[Shape]) {
-    self.len = shapes.len() as u32;
-    if shapes.is_empty() {
+  fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[T]) {
+    self.len = items.len() as u32;
+    if items.is_empty() {
       return;
     }
-    let bytes: &[u8] = bytemuck::cast_slice(shapes);
+    let bytes: &[u8] = bytemuck::cast_slice(items);
     if self.buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
       // doubling keeps a growing wet stroke from reallocating on every input event
-      let size = (bytes.len() as u64)
-        .next_power_of_two()
-        .max(64 * std::mem::size_of::<Shape>() as u64);
+      let size = (bytes.len() as u64).next_power_of_two().max(4096);
       self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("oxnote dynamic shapes"),
         size,
@@ -326,6 +327,8 @@ impl Renderer {
       swash: SwashCache::new(),
       page: None,
       overlay: Overlay::default(),
+      pdf_tiles: TileCache::default(),
+      pdf_quads: Dynamic::default(),
     }
   }
 
@@ -485,6 +488,74 @@ impl Renderer {
     self.layer.as_ref().expect("layer").0.create_view(&Default::default())
   }
 
+  /// Upload a rendered PDF tile (premultiplied RGBA8) into the tile cache.
+  pub fn upload_tile(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    key: PdfTileKey,
+    size: (u32, u32),
+    rgba: &[u8],
+  ) {
+    let (w, h) = size;
+    let format = if self.format.is_srgb() {
+      wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+      wgpu::TextureFormat::Rgba8Unorm
+    };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("oxnote pdf tile"),
+      size: wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format,
+      usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+      view_formats: &[],
+    });
+    queue.write_texture(
+      wgpu::TexelCopyTextureInfo {
+        texture: &texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d::ZERO,
+        aspect: wgpu::TextureAspect::All,
+      },
+      rgba,
+      wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(4 * w),
+        rows_per_image: Some(h),
+      },
+      wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+      },
+    );
+    let view = texture.create_view(&Default::default());
+    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("oxnote pdf tile"),
+      layout: &self.image_layout,
+      entries: &[
+        wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&view),
+        },
+        wgpu::BindGroupEntry {
+          binding: 1,
+          resource: wgpu::BindingResource::Sampler(&self.sampler),
+        },
+      ],
+    });
+    self.pdf_tiles.insert(key, group, u64::from(w) * u64::from(h) * 4);
+  }
+
+  /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers.
+  #[allow(clippy::too_many_arguments)]
   pub fn render(
     &mut self,
     device: &wgpu::Device,
@@ -493,7 +564,19 @@ impl Renderer {
     view: &View,
     scene: Option<&Scene>,
     fonts: &mut Fonts,
+    pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
   ) {
+    let mut pdf_start = Vec::with_capacity(pdf.len());
+    let mut quads: Vec<[f32; 4]> = Vec::new();
+    for tiles in pdf {
+      pdf_start.push(quads.len() as u32);
+      quads.extend(
+        tiles
+          .iter()
+          .map(|(r, _)| [r.origin.x, r.origin.y, r.size.width, r.size.height]),
+      );
+    }
+    self.pdf_quads.write(device, queue, &quads);
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
     let linear = self.format.is_srgb();
@@ -661,6 +744,20 @@ impl Renderer {
               pass.set_vertex_buffer(0, quads.slice(..));
               let i = *i as u32;
               pass.draw(0..6, i..i + 1);
+            }
+            Cmd::Pdf(i) => {
+              let (Some(tiles), Some(buffer)) = (pdf.get(*i), &self.pdf_quads.buffer) else {
+                continue;
+              };
+              pass.set_pipeline(&self.images);
+              pass.set_bind_group(0, &self.uniform_group, &[]);
+              pass.set_vertex_buffer(0, buffer.slice(..));
+              for (j, (_, key)) in tiles.iter().enumerate() {
+                let Some(group) = self.pdf_tiles.get(key) else { continue };
+                pass.set_bind_group(1, group, &[]);
+                let n = pdf_start[*i] + j as u32;
+                pass.draw(0..6, n..n + 1);
+              }
             }
             Cmd::Text(_) => {
               if let Err(e) = self.text[batch].render(&self.atlas, &self.viewport, &mut pass) {

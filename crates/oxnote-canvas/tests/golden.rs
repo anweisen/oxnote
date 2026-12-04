@@ -829,3 +829,133 @@ fn wet_strokes_draw_like_dry_ones() {
     "cleared wet layer leaves a blank page"
   );
 }
+
+/// Renders every requested PDF tile with `oxnote-pdf`, like a host would on its workers; returns how many.
+fn fulfill_pdf(gpu: &Gpu, canvas: &mut Canvas, file: &dyn oxnote_pdf::PdfFile) -> usize {
+  let requests = canvas.take_pdf_requests();
+  for r in &requests {
+    let request = oxnote_pdf::RenderRequest {
+      scale: r.scale,
+      region: Some(r.region),
+      background: [255, 255, 255, 255],
+    };
+    match file.render(r.index, &request) {
+      Ok(b) => canvas.set_pdf_tile(&gpu.device, &gpu.queue, r.key, (b.width, b.height), &b.rgba),
+      Err(_) => canvas.pdf_tile_failed(r.key),
+    }
+  }
+  requests.len()
+}
+
+fn pdf_notebook() -> (Notebook, MemoryAssetStore, Page, Vec<u8>) {
+  use oxnote_pdf::testpdf::{TestPage, build, rect, text_lines};
+  let lines = |s: &str| vec![s.to_string(), "second line of text".to_string()];
+  let bytes = build(&[
+    TestPage::a4(format!(
+      "{}{}",
+      rect(60.0, 500.0, 300.0, 200.0, 0.3),
+      text_lines("F1", &lines("Page one"), 60.0, 780.0, 28.0)
+    )),
+    TestPage::a4(text_lines("F1", &lines("Hidden page"), 60.0, 780.0, 28.0)),
+  ]);
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let hash = store.put(bytes.clone());
+  let asset = nb.add_asset(hash, bytes.len() as u64, "application/pdf".into(), Some("t.pdf".into()));
+  let mut doc = PdfDocument::new(asset, 2);
+  for p in &mut doc.pages {
+    p.size = Some(Size::new(595.0, 842.0));
+  }
+  let (first, second) = (doc.page_ref(0).unwrap(), doc.page_ref(1).unwrap());
+  doc.hide_pages(oxnote_core::RemovedReason::Deleted, |p| p.source_index != 1);
+  nb.documents.push(doc);
+  let shown = Size::new(150.0, 212.25);
+  let block = |x: f32, page| {
+    Block::new(
+      Point::new(x, 10.0),
+      BlockContent::PdfPage(PdfPageContent {
+        page,
+        size: Some(shown),
+        preview: None,
+        text: None,
+      }),
+    )
+  };
+  let annotation = |page| {
+    let mut b = Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent {
+        strokes: vec![stroke(
+          InkTool::Pen,
+          Color::rgb(220, 20, 20),
+          3.0,
+          wave(10.0, 100.0, 30, true),
+        )],
+      }),
+    );
+    b.anchor = Some(Anchor::PdfPage { page });
+    b
+  };
+  let p = page(vec![
+    block(10.0, first),
+    annotation(first),
+    block(190.0, second),
+    annotation(second),
+  ]);
+  (nb, store, p, bytes)
+}
+
+#[test]
+fn pdf_pages_render_from_tiles() {
+  let Some(gpu) = gpu() else { return };
+  let (nb, store, p, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut canvas = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  canvas.set_page(d, q, &p, &nb, &store);
+  let size = (360, 240);
+  let v = view(size, 1.0, Point::ZERO);
+  let before = render_to_rgba(d, q, &mut canvas, &v);
+  // the visible page wants its sharp tile (1x) and its thumbnail; the hidden page wants nothing
+  assert_eq!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()), 2);
+  let after = render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(
+    fulfill_pdf(&gpu, &mut canvas, file.as_ref()),
+    0,
+    "everything visible is uploaded"
+  );
+  assert!(mismatch(&before, &after) > 0.01, "tiles replace the placeholder");
+  check("pdf_tiles", size, &after);
+  // the hidden page block covers x 190..340, y 10..222 in points
+  let k = v.px_per_pt();
+  let (x0, x1, y1) = (
+    (190.0 * k) as u32,
+    ((340.0 * k) as u32).min(size.0),
+    ((222.0 * k) as u32).min(size.1),
+  );
+  let hidden_area = (0..y1).flat_map(|y| (x0..x1).map(move |x| (y * size.0 + x) as usize * 4));
+  assert!(
+    hidden_area.into_iter().all(|i| after[i..i + 4] == [255, 255, 255, 255]),
+    "a hidden page and its annotation draw nothing"
+  );
+  assert!(canvas.pdf_cache_bytes() > 0);
+
+  // zoomed in, the new tiles are missing: the thumbnail fills in until they arrive
+  let zoomed = view(size, 4.0, Point::new(20.0, 20.0));
+  let blurry = render_to_rgba(d, q, &mut canvas, &zoomed);
+  assert!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()) >= 1);
+  let sharp = render_to_rgba(d, q, &mut canvas, &zoomed);
+  assert!(mismatch(&blurry, &sharp) > 0.0, "sharp tiles replace the thumbnail");
+  assert!(
+    blurry.chunks(4).any(|px| px[0] < 200),
+    "the thumbnail shows page content before tiles arrive"
+  );
+
+  canvas.set_pdf_budget(0);
+  render_to_rgba(d, q, &mut canvas, &v);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert!(
+    canvas.pdf_cache_bytes() < 4 * 1024 * 1024,
+    "tiles not drawn in the last frame are evicted beyond the budget"
+  );
+}

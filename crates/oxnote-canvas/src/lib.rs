@@ -5,6 +5,7 @@
 
 mod fonts;
 mod images;
+mod pdf;
 mod render;
 mod scene;
 mod shape;
@@ -19,6 +20,7 @@ use oxnote_core::{
 };
 
 pub use images::MAX_TEXTURE_SIDE;
+pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use view::{PX_PER_PT, View};
 
 use crate::fonts::Fonts;
@@ -228,10 +230,89 @@ impl Canvas {
     self.renderer.set_delta(device, queue, &ink, &highlighter);
   }
 
+  /// Draw the page. PDF pages draw from tiles the host renders: after a frame, [`Canvas::take_pdf_requests`] lists
+  /// missing ones; until they arrive a page shows its thumbnail, preview or placeholder.
   pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, view: &View) {
-    self
-      .renderer
-      .render(device, queue, target, view, self.scene.as_ref(), &mut self.fonts);
+    let tiles = &mut self.renderer.pdf_tiles;
+    tiles.begin_frame();
+    let mut draws = Vec::new();
+    if let Some(scene) = &self.scene {
+      let visible = view.visible();
+      let bucket = pdf::bucket_for(view.px_per_pt());
+      for slot in &scene.pdf {
+        let mut list = Vec::new();
+        let sharp = pdf::tiles(slot, bucket, visible);
+        if sharp.is_empty() {
+          draws.push(list);
+          continue;
+        }
+        let mut complete = true;
+        for (req, rect) in &sharp {
+          complete &= tiles.want(req).is_some();
+          list.push((*rect, req.key));
+        }
+        if !complete && bucket != pdf::THUMB_BUCKET {
+          // the thumbnail covers what is still missing; it goes below the sharp tiles
+          let thumbs = pdf::tiles(slot, pdf::THUMB_BUCKET, slot.rect);
+          let have: Vec<_> = thumbs
+            .iter()
+            .filter(|(req, _)| tiles.want(req).is_some())
+            .map(|(req, rect)| (*rect, req.key))
+            .collect();
+          list.splice(0..0, have);
+        }
+        draws.push(list);
+      }
+    }
+    self.renderer.render(
+      device,
+      queue,
+      target,
+      view,
+      self.scene.as_ref(),
+      &mut self.fonts,
+      &draws,
+    );
+    self.renderer.pdf_tiles.evict();
+  }
+
+  /// PDF tiles the last `render` was missing, thumbnails first. Render each with the host's PDF library
+  /// (`oxnote_pdf::PdfFile::render(index, RenderRequest { scale, region: Some(region), .. })`), off the UI thread,
+  /// and hand it back with [`Canvas::set_pdf_tile`] or [`Canvas::pdf_tile_failed`]; requests taken are not repeated.
+  pub fn take_pdf_requests(&mut self) -> Vec<PdfTileRequest> {
+    self.renderer.pdf_tiles.take_requests()
+  }
+
+  /// A rendered tile: premultiplied RGBA8 rows of `size` pixels. Ask for a redraw afterwards.
+  pub fn set_pdf_tile(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    key: PdfTileKey,
+    size: (u32, u32),
+    rgba: &[u8],
+  ) {
+    if size.0 == 0 || size.1 == 0 || rgba.len() as u64 != u64::from(size.0) * u64::from(size.1) * 4 {
+      log_error("set_pdf_tile: bitmap size does not match its pixels");
+      self.renderer.pdf_tiles.fail(key);
+      return;
+    }
+    self.renderer.upload_tile(device, queue, key, size, rgba);
+  }
+
+  /// The host could not render this tile; it is not requested again.
+  pub fn pdf_tile_failed(&mut self, key: PdfTileKey) {
+    self.renderer.pdf_tiles.fail(key);
+  }
+
+  /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default 256 MB.
+  pub fn set_pdf_budget(&mut self, bytes: u64) {
+    self.renderer.pdf_tiles.budget = bytes;
+  }
+
+  /// Bytes of PDF tiles currently uploaded.
+  pub fn pdf_cache_bytes(&self) -> u64 {
+    self.renderer.pdf_tiles.bytes()
   }
 }
 

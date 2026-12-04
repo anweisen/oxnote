@@ -1,5 +1,6 @@
 //! `oxnote render`: one page to a PNG through the wgpu canvas, headless.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -82,6 +83,11 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
   let t1 = Instant::now();
   let first = render_to_rgba(&device, &queue, &mut canvas, &view);
   let t_first = t1.elapsed();
+  let tp = Instant::now();
+  let tiles = render_pdf_tiles(&device, &queue, &mut canvas, &loaded.notebook, &*loaded.assets);
+  if tiles > 0 {
+    eprintln!("rendered {tiles} PDF tiles in {:.1?}", tp.elapsed());
+  }
   let t2 = Instant::now();
   let rgba = render_to_rgba(&device, &queue, &mut canvas, &view);
   let t_second = t2.elapsed();
@@ -102,6 +108,36 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
     t_second
   );
   Ok(())
+}
+
+/// Does what an app does on its worker threads, here inline: renders the PDF tiles the last frame asked for.
+fn render_pdf_tiles(
+  device: &wgpu::Device,
+  queue: &wgpu::Queue,
+  canvas: &mut Canvas,
+  nb: &Notebook,
+  assets: &dyn oxnote_core::AssetSource,
+) -> usize {
+  let requests = canvas.take_pdf_requests();
+  let mut files: HashMap<oxnote_core::AssetId, Option<Box<dyn oxnote_pdf::PdfFile>>> = HashMap::new();
+  for r in &requests {
+    let file = files.entry(r.asset).or_insert_with(|| {
+      let bytes = assets.asset_bytes(&nb.asset(r.asset)?.hash)?;
+      oxnote_pdf::open(bytes.into_owned())
+        .inspect_err(|e| eprintln!("warning: PDF asset {}: {e}", r.asset))
+        .ok()
+    });
+    let request = oxnote_pdf::RenderRequest {
+      scale: r.scale,
+      region: Some(r.region),
+      background: [255, 255, 255, 255],
+    };
+    match file.as_ref().map(|f| f.render(r.index, &request)) {
+      Some(Ok(b)) => canvas.set_pdf_tile(device, queue, r.key, (b.width, b.height), &b.rgba),
+      _ => canvas.pdf_tile_failed(r.key),
+    }
+  }
+  requests.len()
 }
 
 /// A page by 1-based number in notebook order, or by title (exact first, then a unique case-insensitive match).

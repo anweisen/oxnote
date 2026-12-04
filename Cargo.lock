@@ -3859,6 +3859,7 @@ dependencies = [
  "image",
  "oxnote-core",
  "oxnote-import-one",
+ "oxnote-pdf",
  "pollster",
  "wgpu 30.0.2",
 ]
@@ -3873,8 +3874,10 @@ dependencies = [
  "insta",
  "oxnote-canvas",
  "oxnote-core",
+ "oxnote-editor",
  "oxnote-export",
  "oxnote-import-one",
+ "oxnote-pdf",
  "oxnote-store",
  "pollster",
  "serde",

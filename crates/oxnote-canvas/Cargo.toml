@@ -16,4 +16,5 @@ image.workspace = true
 
 [dev-dependencies]
 pollster.workspace = true
+oxnote-pdf.workspace = true
 oxnote-import-one.workspace = true
