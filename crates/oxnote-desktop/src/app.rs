@@ -35,6 +35,8 @@ pub struct Options {
 
 struct Doc {
   loaded: Arc<Loaded>,
+  /// The notebook the tree shows: as loaded, then as other devices changed it.
+  notebook: Notebook,
   rows: Vec<Row>,
   editor: NotebookEditor,
 }
@@ -188,6 +190,7 @@ impl Viewer {
     self.pdf_tiles = PdfTiles::default();
     self.doc = Some(Doc {
       rows: tree::rows(&loaded.notebook),
+      notebook: loaded.notebook.clone(),
       loaded: Arc::new(loaded),
       editor,
     });
@@ -201,7 +204,7 @@ impl Viewer {
     self.refit = true;
     self.since_prepare.clear();
     if let (Some(doc), Some(r)) = (&mut self.doc, &self.selected)
-      && let Some(id) = tree::page(&doc.loaded.notebook, r).map(|p| p.id)
+      && let Some(id) = tree::page(&doc.notebook, r).map(|p| p.id)
       && let Err(e) = doc.editor.open_page(id)
     {
       self.status = e.to_string();
@@ -725,6 +728,7 @@ impl Viewer {
             Ok(0) => {}
             Ok(n) => {
               this.status = format!("{n} changes from other devices");
+              this.rebuild_tree();
               this.apply_delta(cx);
             }
             Err(e) => this.status = e.to_string(),
@@ -737,6 +741,24 @@ impl Viewer {
       }
     })
     .detach();
+  }
+
+  /// The tree after other devices added, renamed or removed pages; the selected page stays selected by id.
+  fn rebuild_tree(&mut self) {
+    let Some(doc) = &mut self.doc else { return };
+    let selected = self
+      .selected
+      .as_ref()
+      .and_then(|r| tree::page(&doc.notebook, r))
+      .map(|p| p.id);
+    doc.notebook = doc.editor.notebook();
+    doc.rows = tree::rows(&doc.notebook);
+    let notebook = &doc.notebook;
+    self.selected = selected.and_then(|id| {
+      tree::pages(notebook)
+        .into_iter()
+        .find(|r| tree::page(notebook, r).is_some_and(|p| p.id == id))
+    });
   }
 
   fn tool_button(
