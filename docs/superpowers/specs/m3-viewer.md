@@ -19,7 +19,7 @@ with pan and zoom. Nothing is edited yet (M4).
 - Vulkan is not used for the canvas on Windows (UI thread blocks, no Mailbox on the tested iGPU).
 - Later: a Zed PR porting `NativeView` to Windows on DirectComposition removes the cutout workaround; the host is
   behind a small trait so this does not touch rendering.
-- **Dependencies** (proposed 2026-12-04, **pending the user's OK**; check licenses with `cargo deny`): `wgpu`
+- **Dependencies** (approved by the user 2026-12-04; check licenses with `cargo deny`): `wgpu`
   (30), `bytemuck`, `pollster` (tests and hosts), a text stack for the canvas (`glyphon` if it supports wgpu 30, else
   `cosmic-text` with an own glyph atlas), `image` (decode PNG, JPEG, GIF, BMP, TIFF, WebP; no default features),
   GPUI + `gpui_platform` by git (Zed `2b74b9c`, bump on purpose), `windows` (Win32 child window, `WM_POINTER`),
