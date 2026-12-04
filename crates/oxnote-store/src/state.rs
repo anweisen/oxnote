@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, Color, FORMAT_VERSION, Notebook, NotebookId, Page, PageId, PdfDocument,
-  Section, SectionEntry, SectionGroup, SectionGroupId, SectionId,
+  Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::op::Op;
+use crate::op::{Op, Patch};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 const MAX_DEPTH: usize = 64;
@@ -61,6 +61,19 @@ pub struct State {
   pub documents: Vec<PdfDocument>,
   /// Ids of deleted groups, sections, pages and blocks; any later operation on them is ignored.
   pub deleted: HashSet<Uuid>,
+  /// Stroke ids per ink block, built on first use, so `add_strokes` finds replacements without scanning.
+  #[serde(skip)]
+  stroke_ids: StrokeIds,
+}
+
+/// A cache, so it never makes two states unequal.
+#[derive(Clone, Debug, Default)]
+struct StrokeIds(HashMap<BlockId, HashSet<StrokeId>>);
+
+impl PartialEq for StrokeIds {
+  fn eq(&self, _: &Self) -> bool {
+    true
+  }
 }
 
 impl State {
@@ -190,6 +203,7 @@ impl State {
       }
       Op::CreateBlock { page, pos, block } => {
         if !self.deleted.contains(&block.id.0) {
+          self.stroke_ids.0.remove(&block.id);
           self.blocks.insert(block.id, BlockState { page, pos, block });
         }
       }
@@ -216,13 +230,15 @@ impl State {
         }
         if let Some(v) = content {
           b.block.content = v;
+          self.stroke_ids.0.remove(&id);
         }
       }
       Op::DeleteBlock { id } => {
         self.blocks.remove(&id);
+        self.stroke_ids.0.remove(&id);
         self.deleted.insert(id.0);
       }
-      Op::AddStrokes { block, strokes } => {
+      Op::AddStrokes { block, strokes, after } => {
         if let Some(BlockState {
           block: Block {
             content: BlockContent::Ink(ink),
@@ -231,7 +247,12 @@ impl State {
           ..
         }) = self.blocks.get_mut(&block)
         {
-          ink.strokes.extend(strokes);
+          let known = self
+            .stroke_ids
+            .0
+            .entry(block)
+            .or_insert_with(|| ink.strokes.iter().map(|s| s.id).collect());
+          add_strokes(&mut ink.strokes, known, strokes, after);
         }
       }
       Op::RemoveStrokes { block, ids } => {
@@ -243,8 +264,11 @@ impl State {
           ..
         }) = self.blocks.get_mut(&block)
         {
-          let ids: HashSet<_> = ids.iter().collect();
+          let ids: HashSet<_> = ids.into_iter().collect();
           ink.strokes.retain(|s| !ids.contains(&s.id));
+          if let Some(known) = self.stroke_ids.0.get_mut(&block) {
+            known.retain(|id| !ids.contains(id));
+          }
         }
       }
       Op::AddAsset { asset } => {
@@ -256,7 +280,41 @@ impl State {
       },
     }
   }
+}
 
+/// See [`Op::AddStrokes`]: known ids are replaced in place, new ones inserted after `after` in the given order.
+fn add_strokes(list: &mut Vec<Stroke>, known: &mut HashSet<StrokeId>, strokes: Vec<Stroke>, after: Patch<StrokeId>) {
+  let mut fresh = Vec::new();
+  let mut replace = HashMap::new();
+  for s in strokes {
+    if known.contains(&s.id) {
+      replace.insert(s.id, s);
+    } else if let Some(i) = fresh.iter().position(|f: &Stroke| f.id == s.id) {
+      fresh[i] = s;
+    } else {
+      fresh.push(s);
+    }
+  }
+  if !replace.is_empty() {
+    for s in list.iter_mut() {
+      if let Some(r) = replace.remove(&s.id) {
+        *s = r;
+      }
+    }
+  }
+  if fresh.is_empty() {
+    return;
+  }
+  known.extend(fresh.iter().map(|s| s.id));
+  let at = match after {
+    None => list.len(),
+    Some(None) => 0,
+    Some(Some(id)) => list.iter().position(|s| s.id == id).map_or(list.len(), |i| i + 1),
+  };
+  list.splice(at..at, fresh);
+}
+
+impl State {
   /// A create for an existing id replaces its fields (re-imports are idempotent); deleted ids stay deleted.
   fn create_entry(&mut self, id: Uuid, mut entry: EntryState) {
     if self.deleted.contains(&id) {

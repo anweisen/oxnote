@@ -239,6 +239,7 @@ fn concurrent_strokes_all_survive() {
     vec![Op::AddStrokes {
       block: id,
       strokes: vec![sa.clone()],
+      after: None,
     }],
     3,
   )
@@ -248,6 +249,7 @@ fn concurrent_strokes_all_survive() {
       Op::AddStrokes {
         block: id,
         strokes: vec![sb.clone()],
+        after: None,
       },
       Op::RemoveStrokes {
         block: id,
@@ -281,4 +283,69 @@ fn siblings_order_by_key_then_id() {
   let mut expected = [p1, p2];
   expected.sort();
   assert_eq!(a.notebook().pages().map(|p| p.id).collect::<Vec<_>>(), expected);
+}
+
+fn ink_ids(store: &Store<MemoryStorage>) -> Vec<oxnote_core::StrokeId> {
+  let nb = store.notebook();
+  let BlockContent::Ink(ink) = &nb.pages().next().unwrap().blocks[0].content else {
+    panic!()
+  };
+  ink.strokes.iter().map(|s| s.id).collect()
+}
+
+#[test]
+fn adding_a_known_stroke_id_replaces_it() {
+  let (mut a, mut b, _, p) = pair();
+  let (s0, s1, s2) = (stroke(0.0), stroke(1.0), stroke(2.0));
+  let block = ink_block(vec![s0.clone(), s1.clone()]);
+  let id = block.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block,
+    }],
+    2,
+  )
+  .unwrap();
+  sync(&a, &mut b);
+  let mut moved = s0.clone();
+  moved.points[0].x = 50.0;
+  // replaced in place (order kept), sent twice: still no duplicate
+  let add = |strokes: Vec<_>, after| Op::AddStrokes {
+    block: id,
+    strokes,
+    after,
+  };
+  a.apply(vec![add(vec![moved.clone()], None), add(vec![moved.clone()], None)], 3)
+    .unwrap();
+  b.apply(vec![add(vec![s2.clone()], None)], 3).unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(ink_ids(&a), [s0.id, s1.id, s2.id]);
+  let nb = a.notebook();
+  let BlockContent::Ink(ink) = &nb.pages().next().unwrap().blocks[0].content else {
+    panic!()
+  };
+  assert_eq!(ink.strokes[0].points[0].x, 50.0);
+
+  // re-adding a removed stroke after its old neighbour restores its place; `null` = front, unknown anchor = end
+  a.apply(
+    vec![
+      Op::RemoveStrokes {
+        block: id,
+        ids: vec![s1.id, s0.id],
+      },
+      add(vec![s1.clone()], Some(Some(s2.id))),
+      add(vec![s0.clone()], Some(None)),
+    ],
+    4,
+  )
+  .unwrap();
+  assert_eq!(ink_ids(&a), [s0.id, s2.id, s1.id]);
+  let s3 = stroke(3.0);
+  a.apply(vec![add(vec![s3.clone()], Some(Some(oxnote_core::StrokeId::new())))], 5)
+    .unwrap();
+  assert_eq!(ink_ids(&a), [s0.id, s2.id, s1.id, s3.id]);
+  exchange(&mut a, &mut b);
+  assert_eq!(restart(&a).notebook(), a.notebook());
 }

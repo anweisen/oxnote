@@ -138,7 +138,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `create_block {page, pos, block}` | full `Block` (z-order = `pos`, later is on top) |
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
-| `add_strokes {block, strokes}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive |
+| `add_strokes {block, strokes, after?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
 
@@ -152,6 +152,11 @@ Conflict rules, all following from replay order:
 - Delete wins: ops on a tombstoned item are ignored, also if they come later. Undo of a delete is a new create.
 - A move that would put a group inside itself or its descendants is ignored.
 - An item whose parent is missing or deleted is hidden, not lost: it reappears if the parent appears.
+- `add_strokes` with a stroke id that is already on the block replaces that stroke in place (same list position), so
+  undo/redo, moving strokes and re-sent ops never duplicate a stroke (M4, 2026-12-04). New ids go after the stroke
+  named by `after` (absent: at the end; `null`: at the start; an id not on the block: at the end), which lets an undo
+  of an erase put strokes back at their old z-order. A stroke removed concurrently with a later replace comes back
+  (strokes have no tombstones).
 - Text content is replaced as a whole per block in M2. Character-level merging of concurrent text edits needs a
   sequence CRDT and is part of the M6 Automerge/Loro evaluation.
 
@@ -210,7 +215,7 @@ write); `--no-cache` does neither.
 - Round trip: every importable fixture under `testdata/` -> store -> reopen gives the same `Notebook` as the import.
 - Convergence: 3 simulated devices (separate `MemoryStorage` replicas) make seeded random edits, exchange files in
   random order and partial states (torn tails, missing segments); after full exchange all materialize equal notebooks.
-- Conflict rules above, one test each. Snapshot load equals full replay, also with late ops sorting before the
+- Conflict rules above, one test each (incl. `add_strokes` replacing a known id and placing new ones after `after`). Snapshot load equals full replay, also with late ops sorting before the
   snapshot; snapshots go to the cache only, a snapshot of another copy and a `snapshots/` folder in the notebook are
   ignored; no cache writes nothing. CLI: `import` writes the snapshot to the cache dir, `--no-cache` writes none.
 - Compact strokes: seeded property tests (random strokes with extreme values, empty and single-point strokes, every

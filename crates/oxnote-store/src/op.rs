@@ -110,10 +110,14 @@ pub enum Op {
   DeleteBlock {
     id: BlockId,
   },
+  /// Strokes whose id is already on the block replace it in place; new ones go after `after` (absent: at the end,
+  /// `null`: at the start, an id not on the block: at the end).
   AddStrokes {
     block: BlockId,
     #[serde(with = "crate::compact::strokes")]
     strokes: Vec<Stroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    after: Patch<StrokeId>,
   },
   RemoveStrokes {
     block: BlockId,

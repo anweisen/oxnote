@@ -188,6 +188,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
       Some(block) => Op::AddStrokes {
         block,
         strokes: (0..1 + rng.below(3)).map(|i| stroke(i as f32)).collect(),
+        after: if rng.chance(30) { Some(None) } else { None },
       },
       None => Op::SetNotebook {
         name: None,

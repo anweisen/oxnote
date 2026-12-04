@@ -77,7 +77,9 @@ reports.
 
 - `add_strokes` with an id that already exists on that block replaces the stroke (no duplicates), so undo/redo and
   re-sent ops are idempotent.
-- Spec text and conflict tests updated with it.
+- `add_strokes` gets an optional `after` (stroke id or `null` for the front), so undoing an erase restores the old
+  z-order of the strokes.
+- Spec text and conflict tests updated with it (done 2026-12-04).
 
 ## Tests
 

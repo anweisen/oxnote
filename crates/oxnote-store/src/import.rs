@@ -81,6 +81,7 @@ fn entries(list: Vec<SectionEntry>, parent: Option<oxnote_core::SectionGroupId>,
               ops.push(Op::AddStrokes {
                 block: id,
                 strokes: std::mem::replace(&mut rest, tail),
+                after: None,
               });
             }
           }
