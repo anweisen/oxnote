@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glyphon::{FontSystem, fontdb};
 
@@ -11,12 +12,16 @@ const BUNDLED: [&[u8]; 4] = [
   include_bytes!("../fonts/NotoSans-BoldItalic.ttf"),
 ];
 pub const FALLBACK_FAMILY: &str = "Noto Sans";
+const LOCALE: &str = "en-US";
 
 /// Font database and shaping state for text layout.
 pub struct Fonts {
   pub system: FontSystem,
   /// Lower-case family name -> name as installed.
   families: HashMap<String, String>,
+  /// Identifies the font database: text shaped with one `Fonts` refers to fonts by database IDs, so it can only be
+  /// drawn with a `Fonts` of the same key (this one or a fork).
+  pub key: u64,
 }
 
 impl Fonts {
@@ -37,9 +42,21 @@ impl Fonts {
       .faces()
       .flat_map(|f| f.families.iter().map(|(name, _)| (name.to_lowercase(), name.clone())))
       .collect();
+    static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
     Self {
-      system: FontSystem::new_with_locale_and_db("en-US".into(), db),
+      system: FontSystem::new_with_locale_and_db(LOCALE.into(), db),
       families,
+      key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
+    }
+  }
+
+  /// A second shaping state over a copy of the same database: font IDs stay valid between the two, so text shaped
+  /// with the fork on another thread draws with this one.
+  pub fn fork(&self) -> Self {
+    Self {
+      system: FontSystem::new_with_locale_and_db(LOCALE.into(), self.system.db().clone()),
+      families: self.families.clone(),
+      key: self.key,
     }
   }
 

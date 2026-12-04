@@ -10,7 +10,9 @@ mod scene;
 mod shape;
 mod view;
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxnote_core::{AssetId, AssetSource, BlockContent, Notebook, Page, Rect, TextItem};
 
@@ -18,7 +20,8 @@ pub use images::MAX_TEXTURE_SIDE;
 pub use view::{PX_PER_PT, View};
 
 use crate::fonts::Fonts;
-use crate::render::Renderer;
+use crate::images::Decoded;
+use crate::render::{Renderer, log_error};
 use crate::scene::{ImageInfo, Scene};
 
 /// Options for [`Canvas::with_options`].
@@ -40,6 +43,7 @@ impl Default for CanvasOptions {
 pub struct Canvas {
   renderer: Renderer,
   fonts: Fonts,
+  max_texture_side: u32,
   scene: Option<Scene>,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
@@ -66,6 +70,7 @@ impl Canvas {
     Self {
       renderer: Renderer::new(device, queue, format),
       fonts: Fonts::new(options.system_fonts),
+      max_texture_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
       scene: None,
       readback: None,
     }
@@ -76,7 +81,8 @@ impl Canvas {
     self.renderer.format()
   }
 
-  /// Upload a page: geometry and textures stay on the GPU until the next `set_page`.
+  /// Upload a page: geometry and textures stay on the GPU until the next `set_page`. Decodes images and shapes text
+  /// on the calling thread; [`Canvas::preparer`] and [`Canvas::set_prepared`] move that work to another thread.
   pub fn set_page(
     &mut self,
     device: &wgpu::Device,
@@ -85,32 +91,28 @@ impl Canvas {
     notebook: &Notebook,
     assets: &dyn AssetSource,
   ) {
-    let max_side = MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d);
-    let mut decoded = Vec::new();
-    let mut infos = HashMap::new();
-    for id in image_assets(page) {
-      if infos.contains_key(&id) {
-        continue;
-      }
-      let Some(asset) = notebook.asset(id) else { continue };
-      let Some(bytes) = assets.asset_bytes(&asset.hash) else {
-        continue;
-      };
-      let Some(d) = images::decode(&bytes, max_side) else {
-        continue;
-      };
-      infos.insert(
-        id,
-        ImageInfo {
-          texture: decoded.len(),
-          size_px: d.source_size,
-        },
-      );
-      decoded.push(d);
+    let prepared = prepare(&mut self.fonts, self.max_texture_side, page, notebook, assets);
+    self.set_prepared(device, queue, prepared);
+  }
+
+  /// A [`PagePreparer`] for this canvas, to run the CPU half of `set_page` on a worker thread.
+  pub fn preparer(&self) -> PagePreparer {
+    PagePreparer {
+      fonts: self.fonts.fork(),
+      max_texture_side: self.max_texture_side,
     }
-    let scene = Scene::build(page, notebook, &mut self.fonts, &infos);
-    self.renderer.upload(device, queue, &scene, &decoded);
-    self.scene = Some(scene);
+  }
+
+  /// Upload a page prepared by this canvas's [`PagePreparer`]; only creates buffers and textures.
+  ///
+  /// A page prepared for another canvas still uploads, but its text may draw with the wrong fonts: an error is
+  /// logged.
+  pub fn set_prepared(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, prepared: PreparedPage) {
+    if prepared.fonts_key != self.fonts.key {
+      log_error("set_prepared: page was prepared with another canvas's preparer");
+    }
+    self.renderer.upload(device, queue, &prepared.scene, &prepared.decoded);
+    self.scene = Some(prepared.scene);
   }
 
   /// Drop the current page; `render` then only clears to the background.
@@ -128,6 +130,113 @@ impl Canvas {
       .renderer
       .render(device, queue, target, view, self.scene.as_ref(), &mut self.fonts);
   }
+}
+
+/// The CPU half of [`Canvas::set_page`] (image decoding, text shaping, geometry), for a worker thread. Get one from
+/// [`Canvas::preparer`] and keep it: it holds a copy of the canvas's font state, so later pages shape faster.
+pub struct PagePreparer {
+  fonts: Fonts,
+  max_texture_side: u32,
+}
+
+impl PagePreparer {
+  /// Decodes the page's images (in parallel on native targets) and lays out its content.
+  pub fn prepare(&mut self, page: &Page, notebook: &Notebook, assets: &dyn AssetSource) -> PreparedPage {
+    prepare(&mut self.fonts, self.max_texture_side, page, notebook, assets)
+  }
+}
+
+/// A page ready for [`Canvas::set_prepared`]: decoded images and laid-out content, no GPU resources.
+pub struct PreparedPage {
+  scene: Scene,
+  decoded: Vec<Decoded>,
+  fonts_key: u64,
+}
+
+impl PreparedPage {
+  /// Content bounds in points, as [`Canvas::page_bounds`] reports them after upload.
+  pub fn bounds(&self) -> Option<Rect> {
+    self.scene.bounds
+  }
+}
+
+fn prepare(
+  fonts: &mut Fonts,
+  max_side: u32,
+  page: &Page,
+  notebook: &Notebook,
+  assets: &dyn AssetSource,
+) -> PreparedPage {
+  let mut sources = Vec::new();
+  let mut seen = HashSet::new();
+  for id in image_assets(page) {
+    if !seen.insert(id) {
+      continue;
+    }
+    let Some(asset) = notebook.asset(id) else { continue };
+    if let Some(bytes) = assets.asset_bytes(&asset.hash) {
+      sources.push((id, bytes));
+    }
+  }
+  let mut decoded = Vec::new();
+  let mut infos = HashMap::new();
+  for ((id, _), d) in sources.iter().zip(decode_all(&sources, max_side)) {
+    let Some(d) = d else { continue };
+    infos.insert(
+      *id,
+      ImageInfo {
+        texture: decoded.len(),
+        size_px: d.source_size,
+      },
+    );
+    decoded.push(d);
+  }
+  let scene = Scene::build(page, notebook, fonts, &infos);
+  PreparedPage {
+    scene,
+    decoded,
+    fonts_key: fonts.key,
+  }
+}
+
+/// Decodes every source, on up to 8 threads on native targets (largest first, so one big photo does not finish last).
+fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32) -> Vec<Option<Decoded>> {
+  let threads = if cfg!(target_arch = "wasm32") {
+    1
+  } else {
+    std::thread::available_parallelism()
+      .map_or(1, |n| n.get())
+      .min(8)
+      .min(sources.len())
+  };
+  if threads <= 1 {
+    return sources.iter().map(|(_, b)| images::decode(b, max_side)).collect();
+  }
+  let mut order: Vec<usize> = (0..sources.len()).collect();
+  order.sort_by_key(|&i| std::cmp::Reverse(sources[i].1.len()));
+  let next = AtomicUsize::new(0);
+  let mut out: Vec<Option<Decoded>> = (0..sources.len()).map(|_| None).collect();
+  std::thread::scope(|s| {
+    let workers: Vec<_> = (0..threads)
+      .map(|_| {
+        s.spawn(|| {
+          let mut done = Vec::new();
+          loop {
+            let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
+              break done;
+            };
+            done.push((i, images::decode(&sources[i].1, max_side)));
+          }
+        })
+      })
+      .collect();
+    for w in workers {
+      for (i, d) in w.join().expect("image decode thread") {
+        out[i] = d;
+      }
+    }
+  });
+  out
 }
 
 /// Every asset of a page that is drawn as an image: image blocks, inline images, PDF page previews.

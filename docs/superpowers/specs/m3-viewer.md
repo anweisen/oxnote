@@ -65,11 +65,18 @@ system_fonts })` (off = bundled font only, identical output everywhere; `new` tu
 `render` records and submits its own command buffer. `render_to_rgba` needs an 8-bit RGBA or BGRA canvas format and
 blocks on the readback (not on the web). CLI: `oxnote render <input> --page <n or title> --out page.png [--zoom]`.
 
+Loading a page off the UI thread (2026-12-04, additive): `Canvas::preparer() -> PagePreparer` (`Send`, holds a fork
+of the canvas's font database so font IDs stay valid), `PagePreparer::prepare(&mut self, page, notebook, assets) ->
+PreparedPage` (`Send`: decodes images on up to 8 threads, shapes text, builds geometry), `PreparedPage::bounds()`, and
+`Canvas::set_prepared(device, queue, prepared)`, which only creates buffers and textures. `set_page` is prepare plus
+`set_prepared` on the calling thread. A host keeps one preparer on a worker thread and sends the `PreparedPage` back.
+A page prepared by another canvas's preparer still uploads but logs an error (its text may use the wrong fonts).
+
 - **Ink:** static geometry uploaded once per page (not per frame). One instance per segment, expanded in the vertex
   shader to a quad with round caps (signed distance in the fragment shader), width from pressure, anti-aliased by
   coverage. Highlighter strokes drawn first, translucent. Anchored blocks resolved to page coordinates.
-- **Images and PDF previews:** decoded on `set_page`, one texture each (downscaled above 4096 px), drawn as quads.
-  Missing assets draw a placeholder box.
+- **Images and PDF previews:** decoded when a page is prepared, one texture each (downscaled above 4096 px by area
+  averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box.
 - **Text:** paragraphs laid out at the block's wrap width with runs (bold, italic, underline, strikethrough, size,
   colour, highlight), list markers, tags as a prefix glyph, tables with borders. Fonts: a bundled open font as
   fallback (license compatible) plus system fonts where available.
@@ -78,9 +85,12 @@ blocks on the readback (not on the web). CLI: `oxnote render <input> --page <n o
   real page misses 60 Hz.
 - Measured (2026-12-04, an Intel iGPU, Mesa Vulkan, 1920x1080, release, `--example bench`): the largest real page
   seen (609k ink segments, 6k blocks) renders in 3.1 ms p50 per frame (render + GPU wait), 3.9 ms zoomed out to the
-  whole page; upload 23 ms (decoding large images can add 0.5 s). `render_to_rgba` at 1920x1080 costs 37 ms, of which
-  34 ms is the CPU reading the mapped buffer (uncached memory on this driver), so the readback host stays near the
-  spike's 34 ms.
+  whole page; upload 23 ms. Image-heavy pages (`--example bench -- <input> all`): the worst real page (14 camera
+  photos of 24 MP) took 20.9 s in `set_page` with filtered resizes; with area averaging, box-filter mips and parallel
+  decoding it takes 2.3 s in `prepare` (worker thread) plus 0.65 s in `set_prepared` (texture upload, about 900 MB
+  with mips). Two real notebooks (217 pages) went from 57.9 s to 14.1 s in total, the `Large Desktop.one` fixture
+  from 116 to 36 ms. `render_to_rgba` at 1920x1080 costs 37 ms, of which 34 ms is the CPU reading the mapped buffer
+  (uncached memory on this driver), so the readback host stays near the spike's 34 ms.
 - Tests: golden-image tests through `render_to_rgba` with a tolerance, skipped when no adapter is available; CI
   installs Mesa lavapipe on Linux so they run there. Geometry and layout code is unit-tested without a GPU.
 

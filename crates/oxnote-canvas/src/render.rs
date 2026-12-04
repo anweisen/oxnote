@@ -588,7 +588,7 @@ fn intersects(a: oxnote_core::Rect, b: oxnote_core::Rect) -> bool {
   a.origin.x <= b.right() && b.origin.x <= a.right() && a.origin.y <= b.bottom() && b.origin.y <= a.bottom()
 }
 
-fn log_error(msg: &str) {
+pub(crate) fn log_error(msg: &str) {
   #[cfg(not(target_arch = "wasm32"))]
   eprintln!("oxnote-canvas: {msg}");
   #[cfg(target_arch = "wasm32")]

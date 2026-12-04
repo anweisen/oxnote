@@ -531,3 +531,40 @@ fn srgb_and_bgra_targets_match() {
   let (a, b) = (px(&out[0]), px(&out[1]));
   assert!(a.iter().zip(&b).all(|(x, y)| x.abs_diff(*y) <= 2), "{a:?} vs {b:?}");
 }
+
+#[test]
+fn prepared_on_a_worker_thread_matches_set_page() {
+  fn send<T: Send>(_: &T) {}
+  let Some(gpu) = gpu() else { return };
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let png = add_png(&mut nb, &mut store);
+  let p = page(vec![
+    Block::new(
+      Point::new(10.0, 10.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(png),
+        ..Default::default()
+      }),
+    ),
+    text_block(
+      10.0,
+      70.0,
+      150.0,
+      vec![TextItem::Paragraph(para(vec![TextRun::plain("shaped elsewhere")]))],
+    ),
+  ]);
+  let size = (180, 100);
+  let v = view(size, 1.0, Point::ZERO);
+  let direct = render(&gpu, &p, &nb, &store, v);
+
+  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  let mut preparer = canvas.preparer();
+  send(&preparer);
+  let prepared = std::thread::scope(|s| s.spawn(|| preparer.prepare(&p, &nb, &store)).join().unwrap());
+  send(&prepared);
+  let bounds = prepared.bounds();
+  canvas.set_prepared(&gpu.device, &gpu.queue, prepared);
+  assert_eq!(canvas.page_bounds(), bounds);
+  assert!(direct == render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &v));
+}
