@@ -11,7 +11,12 @@ license.workspace = true
 oxnote-core.workspace = true
 thiserror.workspace = true
 onenote_parser.workspace = true
+typed-path.workspace = true
 uuid.workspace = true
+
+# onenote_parser's native file system only builds on Unix and Windows; the web target imports from memory.
+[target.'cfg(any(unix, windows))'.dependencies]
+onenote_parser = { workspace = true, features = ["native-fs"] }
 
 [dev-dependencies]
 oxnote-export.workspace = true

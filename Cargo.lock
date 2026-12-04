@@ -442,6 +442,7 @@ dependencies = [
  "oxnote-export",
  "serde_json",
  "thiserror",
+ "typed-path",
  "uuid",
 ]
 

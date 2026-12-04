@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use oxnote_core::{AssetStore, BlockContent, InkTool, Notebook, SectionEntry, TextItem};
 use oxnote_export::{Format, Selection};
-use oxnote_import_one::{Import, import_path};
+use oxnote_import_one::{Import, ImportError, MemoryFiles, import_files, import_path};
 
 fn testdata(rel: &str) -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata").join(rel)
@@ -383,4 +383,72 @@ fn dir_with_only_unreadable_sections_reports_their_errors() {
   assert!(msg.contains("broken.one"), "{msg}");
   assert!(!msg.contains("unsupported input"), "{msg}");
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The files under `testdata/<rel>`, keyed as a browser folder pick names them (`<rel's last part>/...`).
+fn memory_files(rel: &str) -> MemoryFiles {
+  fn add(files: &mut MemoryFiles, dir: &Path, prefix: &str) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+      let path = entry.unwrap().path();
+      let name = format!("{prefix}/{}", path.file_name().unwrap().to_str().unwrap());
+      if path.is_dir() {
+        add(files, &path, &name);
+      } else {
+        files.insert(&name, std::fs::read(&path).unwrap()).unwrap();
+      }
+    }
+  }
+  let dir = testdata(rel);
+  let mut files = MemoryFiles::new();
+  add(&mut files, &dir, dir.file_name().unwrap().to_str().unwrap());
+  files
+}
+
+#[test]
+fn notebook_from_memory_matches_notebook_from_disk() {
+  // a notebook with its TOC, and a folder of sections plus a subfolder (no TOC: scanned)
+  for rel in ["onenote-rs/New Section Group", "onenote-rs"] {
+    let from_disk = import(rel);
+    let from_memory = import_files(&memory_files(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    assert_eq!(from_disk.notebook, from_memory.notebook, "{rel}");
+    assert_eq!(from_disk.warnings, from_memory.warnings, "{rel}");
+    for asset in from_disk.notebook.assets.values() {
+      assert_eq!(
+        from_disk.assets.get(&asset.hash),
+        from_memory.assets.get(&asset.hash),
+        "{rel}"
+      );
+    }
+  }
+}
+
+#[test]
+fn memory_set_without_notebook_files_is_unsupported() {
+  let mut files = MemoryFiles::new();
+  files.insert("Nb/readme.txt", b"hi".to_vec()).unwrap();
+  let err = import_files(&files).err().expect("nothing to import");
+  assert!(matches!(err, ImportError::Unsupported(_)), "{err}");
+  assert!(matches!(
+    import_files(&MemoryFiles::new()),
+    Err(ImportError::Unsupported(_))
+  ));
+}
+
+#[test]
+fn toc_entry_cannot_leave_the_memory_set() {
+  // rename the TOC's entry `New Section 1.one` to `..\ Section 1.one`
+  let mut toc = std::fs::read(testdata("onenote-rs/New Section Group/Open Notebook.onetoc2")).unwrap();
+  let name: Vec<u8> = "New Section 1".encode_utf16().flat_map(u16::to_le_bytes).collect();
+  let at = toc.windows(name.len()).position(|w| w == name).unwrap();
+  let evil: Vec<u8> = "..\\".encode_utf16().flat_map(u16::to_le_bytes).collect();
+  toc[at..at + evil.len()].copy_from_slice(&evil);
+
+  let mut files = MemoryFiles::new();
+  files.insert("Open Notebook.onetoc2", toc).unwrap();
+  files.insert("New Section 2.one", Vec::new()).unwrap();
+  let err = import_files(&files)
+    .err()
+    .expect("a TOC entry with `..` must not import");
+  assert!(matches!(err, ImportError::Parse { .. }), "{err}");
+  assert!(err.to_string().contains("invalid path components"), "{err}");
 }

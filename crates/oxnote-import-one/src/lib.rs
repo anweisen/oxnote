@@ -4,10 +4,15 @@
 //! section (`.one`), or a directory (its `.onetoc2`, else every `.one` in it). Anything the converter cannot map is
 //! reported as a [`Warning`]; the import never panics on odd input.
 //!
+//! Without a file system (the web target) the same inputs come from memory: [`import_files`] reads a notebook from
+//! a [`MemoryFiles`] set, [`import_section_bytes`] a single section. The path-based functions exist on Unix and
+//! Windows only.
+//!
 //! Ids are derived (uuid v5) from OneNote's own file and page GUIDs, so importing the same file twice yields the
 //! same ids.
 
 mod content;
+mod files;
 mod ink;
 mod printout;
 
@@ -15,6 +20,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use onenote_parser::Parser;
+use onenote_parser::notebook::Notebook as OneNotebook;
 use onenote_parser::section::{Section as OneSection, SectionEntry as OneEntry};
 use oxnote_core::asset::sniff_media_type;
 use oxnote_core::{
@@ -22,6 +28,8 @@ use oxnote_core::{
   SectionGroup, SectionGroupId, SectionId,
 };
 use uuid::Uuid;
+
+pub use files::MemoryFiles;
 
 /// One-time namespace for all ids derived by this importer.
 const NAMESPACE: Uuid = Uuid::from_u128(0x6f78_6e6f_7465_4000_8000_6f6e_656e_6f74);
@@ -49,6 +57,9 @@ pub enum ImportError {
   Unsupported(PathBuf),
   #[error("{0}: path is not valid UTF-8")]
   NonUtf8Path(PathBuf),
+  /// A path given to [`MemoryFiles::insert`] that could name something outside the set.
+  #[error("{path}: invalid path in the file set: {reason}")]
+  InvalidPath { path: String, reason: &'static str },
   #[error("{0}: {1}")]
   Io(PathBuf, #[source] std::io::Error),
 }
@@ -93,10 +104,85 @@ pub struct Import {
   pub warnings: Vec<Warning>,
 }
 
+/// Where the importer reads files from: the native file system or a [`MemoryFiles`] set. The input rules (which
+/// TOC wins, the fallback to section files, section groups from subdirectories) live once, generic over this.
+trait Tree {
+  fn is_dir(&self, path: &Path) -> bool;
+  fn is_file(&self, path: &Path) -> bool;
+  /// Entries directly in `dir`, in any order.
+  fn read_dir(&self, dir: &Path) -> Result<Vec<PathBuf>, ImportError>;
+  fn parse_notebook(&self, toc: &Path) -> Result<OneNotebook, ImportError>;
+  fn parse_section(&self, path: &Path) -> Result<OneSection, ImportError>;
+}
+
+#[cfg(any(unix, windows))]
+struct NativeFs;
+
+#[cfg(any(unix, windows))]
+impl Tree for NativeFs {
+  fn is_dir(&self, path: &Path) -> bool {
+    path.is_dir()
+  }
+
+  fn is_file(&self, path: &Path) -> bool {
+    path.is_file()
+  }
+
+  fn read_dir(&self, dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
+    Ok(
+      std::fs::read_dir(dir)
+        .map_err(|e| ImportError::Io(dir.to_path_buf(), e))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .collect(),
+    )
+  }
+
+  fn parse_notebook(&self, toc: &Path) -> Result<OneNotebook, ImportError> {
+    Parser::new()
+      .parse_notebook(path_bytes(toc)?.into())
+      .map_err(parse_error(toc))
+  }
+
+  fn parse_section(&self, path: &Path) -> Result<OneSection, ImportError> {
+    Parser::new()
+      .parse_section(path_bytes(path)?.into())
+      .map_err(parse_error(path))
+  }
+}
+
+impl Tree for MemoryFiles {
+  fn is_dir(&self, path: &Path) -> bool {
+    MemoryFiles::is_dir(self, path)
+  }
+
+  fn is_file(&self, path: &Path) -> bool {
+    MemoryFiles::is_file(self, path)
+  }
+
+  fn read_dir(&self, dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
+    Ok(MemoryFiles::read_dir(self, dir))
+  }
+
+  fn parse_notebook(&self, toc: &Path) -> Result<OneNotebook, ImportError> {
+    let key = files::typed(&files::path_key(toc).unwrap_or_default());
+    Parser::new_with_fs(self)
+      .parse_notebook(key.to_path())
+      .map_err(parse_error(toc))
+  }
+
+  fn parse_section(&self, path: &Path) -> Result<OneSection, ImportError> {
+    let key = files::typed(&files::path_key(path).unwrap_or_default());
+    Parser::new_with_fs(self)
+      .parse_section(key.to_path())
+      .map_err(parse_error(path))
+  }
+}
+
 /// Import whatever `path` points at, see the crate docs.
+#[cfg(any(unix, windows))]
 pub fn import_path(path: &Path) -> Result<Import, ImportError> {
   if path.is_dir() {
-    return import_dir(path);
+    return import_dir(&NativeFs, path);
   }
   match extension(path).as_deref() {
     Some("onetoc2") => import_notebook(path),
@@ -106,17 +192,30 @@ pub fn import_path(path: &Path) -> Result<Import, ImportError> {
 }
 
 /// Import a notebook from its `.onetoc2` file.
+#[cfg(any(unix, windows))]
 pub fn import_notebook(toc: &Path) -> Result<Import, ImportError> {
-  guarded(toc, || import_notebook_unguarded(toc))
+  import_notebook_in(&NativeFs, toc)
 }
 
-fn import_notebook_unguarded(toc: &Path) -> Result<Import, ImportError> {
-  let parsed = Parser::new()
-    .parse_notebook(path_bytes(toc)?.into())
-    .map_err(|source| ImportError::Parse {
-      path: toc.to_path_buf(),
-      source,
-    })?;
+/// Import a set of files held in memory, by the same rules as [`import_path`] on a directory: its `.onetoc2` with
+/// the sections and section groups it lists, else every `.one` file (subdirectories become section groups). A set
+/// whose only entry is one directory (a picked notebook folder) is imported as that directory.
+pub fn import_files(files: &MemoryFiles) -> Result<Import, ImportError> {
+  let mut root = PathBuf::new();
+  if let [only] = list_dir(files, &root)?.as_slice()
+    && files.is_dir(only)
+  {
+    root = only.clone();
+  }
+  guarded(&root, || import_dir(files, &root))
+}
+
+fn import_notebook_in(tree: &impl Tree, toc: &Path) -> Result<Import, ImportError> {
+  guarded(toc, || import_notebook_unguarded(tree, toc))
+}
+
+fn import_notebook_unguarded(tree: &impl Tree, toc: &Path) -> Result<Import, ImportError> {
+  let parsed = tree.parse_notebook(toc)?;
   let name = toc
     .parent()
     .and_then(Path::file_name)
@@ -136,7 +235,7 @@ fn import_notebook_unguarded(toc: &Path) -> Result<Import, ImportError> {
     && let Some(dir) = toc.parent()
   {
     // Some OneDrive downloads carry a TOC that lists nothing (or names that do not exist); fall back to the files.
-    entries = imp.scan_dir(dir, ns)?;
+    entries = imp.scan_dir(tree, dir, ns)?;
     if !entries.is_empty() {
       imp.warn(
         &name,
@@ -155,9 +254,10 @@ fn import_notebook_unguarded(toc: &Path) -> Result<Import, ImportError> {
 }
 
 /// Import a single `.one` section as a notebook containing just that section.
+#[cfg(any(unix, windows))]
 pub fn import_section(path: &Path) -> Result<Import, ImportError> {
   guarded(path, || {
-    let section = parse_section(path)?;
+    let section = NativeFs.parse_section(path)?;
     let name = file_stem(path);
     let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
     let s = imp.section(&section);
@@ -166,13 +266,13 @@ pub fn import_section(path: &Path) -> Result<Import, ImportError> {
   })
 }
 
-fn import_dir(dir: &Path) -> Result<Import, ImportError> {
-  let files = list_dir(dir)?;
+fn import_dir(tree: &impl Tree, dir: &Path) -> Result<Import, ImportError> {
+  let files = list_dir(tree, dir)?;
   // prefer a named TOC over the bare `.onetoc2` some OneDrive downloads carry next to it
-  let mut tocs: Vec<&PathBuf> = files.iter().filter(|p| is_kind(p, "onetoc2")).collect();
+  let mut tocs: Vec<&PathBuf> = files.iter().filter(|p| is_kind(tree, p, "onetoc2")).collect();
   tocs.sort_by_key(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
   if let Some(toc) = tocs.first() {
-    return import_notebook(toc);
+    return import_notebook_in(tree, toc);
   }
   let name = dir
     .file_name()
@@ -180,7 +280,7 @@ fn import_dir(dir: &Path) -> Result<Import, ImportError> {
     .unwrap_or_else(|| "Notebook".into());
   let mut imp = Importer::new(&name, Uuid::new_v5(&NAMESPACE, name.as_bytes()));
   let ns = imp.notebook.id.0;
-  imp.notebook.entries = imp.scan_dir(dir, ns)?;
+  imp.notebook.entries = imp.scan_dir(tree, dir, ns)?;
   if imp.notebook.entries.is_empty() {
     if imp.failures.is_empty() {
       return Err(ImportError::Unsupported(dir.to_path_buf()));
@@ -193,10 +293,10 @@ fn import_dir(dir: &Path) -> Result<Import, ImportError> {
   Ok(imp.finish())
 }
 
-fn list_dir(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
-  let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-    .map_err(|e| ImportError::Io(dir.to_path_buf(), e))?
-    .filter_map(|e| e.ok().map(|e| e.path()))
+fn list_dir(tree: &impl Tree, dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
+  let mut entries: Vec<PathBuf> = tree
+    .read_dir(dir)?
+    .into_iter()
     .filter(|p| {
       !p.file_name()
         .is_some_and(|n| n.to_string_lossy().starts_with("OneNote_"))
@@ -206,8 +306,8 @@ fn list_dir(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
   Ok(entries)
 }
 
-fn is_kind(path: &Path, ext: &str) -> bool {
-  path.is_file() && extension(path).as_deref() == Some(ext)
+fn is_kind(tree: &impl Tree, path: &Path, ext: &str) -> bool {
+  tree.is_file(path) && extension(path).as_deref() == Some(ext)
 }
 
 /// Import a `.one` section from memory (no file system: fuzzing, the web target). `file_name` names the section
@@ -215,7 +315,7 @@ fn is_kind(path: &Path, ext: &str) -> bool {
 /// external attachments (`<section>_onefiles/`) cannot be resolved this way.
 pub fn import_section_bytes(data: &[u8], file_name: &str) -> Result<Import, ImportError> {
   guarded(Path::new(file_name), || {
-    let section = Parser::new()
+    let section = Parser::new_with_fs(&MemoryFiles::new())
       .parse_section_buffer(data, file_name.as_bytes().into())
       .map_err(|source| ImportError::Parse {
         path: PathBuf::from(file_name),
@@ -229,24 +329,19 @@ pub fn import_section_bytes(data: &[u8], file_name: &str) -> Result<Import, Impo
   })
 }
 
-fn parse_section(path: &Path) -> Result<OneSection, ImportError> {
-  Parser::new()
-    .parse_section(path_bytes(path)?.into())
-    .map_err(|source| ImportError::Parse {
-      path: path.to_path_buf(),
-      source,
-    })
+fn parse_error(path: &Path) -> impl FnOnce(onenote_parser::errors::Error) -> ImportError {
+  let path = path.to_path_buf();
+  |source| ImportError::Parse { path, source }
 }
 
-// onenote_parser takes `typed_path::TypedPath` without re-exporting it; `.into()` from bytes avoids a direct
-// typed-path dependency.
+// onenote_parser takes `typed_path::TypedPath`; `.into()` from bytes derives the host's encoding.
 #[cfg(unix)]
 fn path_bytes(path: &Path) -> Result<&[u8], ImportError> {
   use std::os::unix::ffi::OsStrExt;
   Ok(path.as_os_str().as_bytes())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn path_bytes(path: &Path) -> Result<&[u8], ImportError> {
   Ok(
     path
@@ -394,27 +489,26 @@ impl Importer {
     }
   }
 }
-
 impl Importer {
   /// Sections from `.one` files in `dir`, section groups from its subdirectories.
-  fn scan_dir(&mut self, dir: &Path, ns: Uuid) -> Result<Vec<SectionEntry>, ImportError> {
+  fn scan_dir(&mut self, tree: &impl Tree, dir: &Path, ns: Uuid) -> Result<Vec<SectionEntry>, ImportError> {
     let mut out = Vec::new();
-    for path in list_dir(dir)? {
-      if is_kind(&path, "one") {
-        match guarded(&path, || parse_section(&path).map(|s| self.section(&s))) {
+    for path in list_dir(tree, dir)? {
+      if is_kind(tree, &path, "one") {
+        match guarded(&path, || tree.parse_section(&path).map(|s| self.section(&s))) {
           Ok(section) => out.push(SectionEntry::Section(section)),
           Err(e) => {
             self.warn(&path.display().to_string(), format!("skipped section: {e}"));
             self.failures.push(e);
           }
         }
-      } else if path.is_dir() {
+      } else if tree.is_dir(&path) {
         let name = path
           .file_name()
           .map(|n| n.to_string_lossy().into_owned())
           .unwrap_or_default();
         let id = Uuid::new_v5(&ns, name.as_bytes());
-        let entries = self.scan_dir(&path, id)?;
+        let entries = self.scan_dir(tree, &path, id)?;
         if !entries.is_empty() {
           out.push(SectionEntry::Group(SectionGroup {
             id: SectionGroupId(id),

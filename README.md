@@ -37,6 +37,11 @@ Input: a `.onetoc2` notebook, a single `.one` section, or a directory (its `.one
 subdirectories). Ids are derived from OneNote's own GUIDs, so importing the same file twice gives the same ids.
 Anything that cannot be mapped becomes a warning (`oxnote info --warnings`), never a panic; a panic inside `onenote_parser` on a corrupt file becomes an error, and a directory whose sections all fail reports their parse errors.
 
+Without a file system (the web target) the same rules apply to files held in memory: `import_files` takes a
+`MemoryFiles` set (paths like `Notebook/Group/Section.one`, as a browser folder pick names them) and
+`import_section_bytes` a single section. The set rejects absolute paths and `..`, so a `.onetoc2` entry cannot name a
+file outside it. `onenote_parser`'s native file system (`native-fs`) is enabled on Unix and Windows only.
+
 Known gaps:
 - No ink pressure, tilt or timing: `onenote_parser` exposes only x and y per point.
 - Highlighter detection relies on OneNote's rectangular pen tip; it matches the yellow marker strokes in onenote.rs's
@@ -83,7 +88,8 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | fuzzing the importer and exporters | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
-| web target compiles (`oxnote-core`, `oxnote-export`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 
 ## Test data
 
