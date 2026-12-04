@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockContent, BlockId, InkTool, Notebook, Page, Point, Rect, Stroke, StrokeId, TextItem,
+  AssetId, AssetSource, BlockContent, BlockId, InkTool, Notebook, Page, Point, Rect, Size, Stroke, StrokeId, TextItem,
 };
 
 pub use images::MAX_TEXTURE_SIDE;
@@ -44,6 +44,10 @@ impl Default for CanvasOptions {
     }
   }
 }
+
+/// Images are decoded at most this many pixels per point of the size they are shown at: sharp up to about 150 % zoom on
+/// a 2x display, and a 24 MP photo shown 400 pt wide costs 1600 px instead of 4096.
+pub const DECODE_PX_PER_PT: f32 = 4.0;
 
 /// Image texture bytes a frame uploads by default: about 10 ms of copying on a laptop iGPU.
 pub const DEFAULT_UPLOAD_BUDGET: u64 = 32 * 1024 * 1024;
@@ -411,20 +415,25 @@ fn prepare(
   notebook: &Notebook,
   assets: &dyn AssetSource,
 ) -> PreparedPage {
-  let mut sources = Vec::new();
-  let mut seen = HashSet::new();
-  for id in image_assets(page) {
-    if !seen.insert(id) {
-      continue;
+  // per asset the largest side it is shown at; `None` once any use has no known size
+  let mut shown: Vec<(AssetId, Option<f32>)> = Vec::new();
+  for (id, side) in image_assets(page) {
+    match shown.iter_mut().find(|(a, _)| *a == id) {
+      Some((_, s)) => *s = s.zip(side).map(|(a, b)| a.max(b)),
+      None => shown.push((id, side)),
     }
+  }
+  let mut sources = Vec::new();
+  for (id, side) in shown {
     let Some(asset) = notebook.asset(id) else { continue };
     if let Some(bytes) = assets.asset_bytes(&asset.hash) {
-      sources.push((id, bytes));
+      let cap = side.map_or(max_side, |s| ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, max_side));
+      sources.push((id, bytes, cap));
     }
   }
   let mut decoded = Vec::new();
   let mut infos = HashMap::new();
-  for ((id, _), d) in sources.iter().zip(decode_all(&sources, max_side, srgb)) {
+  for ((id, _, _), d) in sources.iter().zip(decode_all(&sources, srgb)) {
     let Some(d) = d else { continue };
     infos.insert(
       *id,
@@ -444,7 +453,7 @@ fn prepare(
 }
 
 /// Decodes every source, on up to 8 threads on native targets (largest first, so one big photo does not finish last).
-fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32, srgb: bool) -> Vec<Option<Decoded>> {
+fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>, u32)], srgb: bool) -> Vec<Option<Decoded>> {
   let threads = if cfg!(target_arch = "wasm32") {
     1
   } else {
@@ -454,7 +463,10 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32, srgb: bool) -
       .min(sources.len())
   };
   if threads <= 1 {
-    return sources.iter().map(|(_, b)| images::decode(b, max_side, srgb)).collect();
+    return sources
+      .iter()
+      .map(|(_, b, side)| images::decode(b, *side, srgb))
+      .collect();
   }
   let mut order: Vec<usize> = (0..sources.len()).collect();
   order.sort_by_key(|&i| std::cmp::Reverse(sources[i].1.len()));
@@ -469,7 +481,7 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32, srgb: bool) -
             let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
               break done;
             };
-            done.push((i, images::decode(&sources[i].1, max_side, srgb)));
+            done.push((i, images::decode(&sources[i].1, sources[i].2, srgb)));
           }
         })
       })
@@ -484,17 +496,32 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32, srgb: bool) -
 }
 
 /// Every asset of a page that is drawn as an image: image blocks, inline images, PDF page previews.
-fn image_assets(page: &Page) -> Vec<AssetId> {
+/// Every image asset of a page with the longest side it is shown at in points, if known: the image's or the block's
+/// size, inline images at most the wrap width of their text block (as the scene lays them out).
+fn image_assets(page: &Page) -> Vec<(AssetId, Option<f32>)> {
+  let longest = |s: Option<Size>| {
+    s.filter(|s| s.width > 0.0 && s.height > 0.0)
+      .map(|s| s.width.max(s.height))
+  };
   let mut out = Vec::new();
   for block in &page.blocks {
     match &block.content {
-      BlockContent::Image(i) => out.extend(i.asset),
-      BlockContent::PdfPage(p) => out.extend(p.preview),
-      BlockContent::Text(t) => t.walk(&mut |item| {
-        if let TextItem::Image(i) = item {
-          out.extend(i.asset);
-        }
-      }),
+      BlockContent::Image(i) => out.extend(i.asset.map(|a| (a, longest(i.size.or(block.size))))),
+      BlockContent::PdfPage(p) => out.extend(p.preview.map(|a| (a, longest(p.size.or(block.size))))),
+      BlockContent::Text(t) => {
+        let wrap = block.size.map(|s| s.width).filter(|w| *w > 0.0);
+        t.walk(&mut |item| {
+          if let TextItem::Image(i) = item
+            && let Some(a) = i.asset
+          {
+            let side = match (i.size.filter(|s| s.width > 0.0 && s.height > 0.0), wrap) {
+              (Some(s), Some(w)) if s.width > w => Some(w.max(s.height * w / s.width)),
+              (s, _) => longest(s),
+            };
+            out.push((a, side));
+          }
+        })
+      }
       BlockContent::Ink(_) | BlockContent::File(_) => {}
     }
   }
@@ -590,4 +617,42 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
     }
   }
   out
+}
+
+#[cfg(test)]
+mod decode_cap_tests {
+  use super::*;
+  use oxnote_core::{Block, ImageContent, Paragraph, TextContent};
+
+  #[test]
+  fn shown_sizes_cap_decoding() {
+    let (a, b, c) = (AssetId::new(), AssetId::new(), AssetId::new());
+    let image = |asset, size| ImageContent {
+      asset: Some(asset),
+      size,
+      ..Default::default()
+    };
+    let mut page = Page::new("t");
+    page.blocks.push(Block::new(
+      Point::ZERO,
+      BlockContent::Image(image(a, Some(Size::new(100.0, 50.0)))),
+    ));
+    page
+      .blocks
+      .push(Block::new(Point::ZERO, BlockContent::Image(image(c, None))));
+    let mut text = Block::new(
+      Point::ZERO,
+      BlockContent::Text(TextContent {
+        items: vec![
+          TextItem::Paragraph(Paragraph::default()),
+          TextItem::Image(image(b, Some(Size::new(400.0, 300.0)))),
+        ],
+      }),
+    );
+    text.size = Some(Size::new(200.0, 0.0));
+    page.blocks.push(text);
+    let got = image_assets(&page);
+    // a sized block; an inline image shrunk to its text block's width; an image of unknown size is not capped
+    assert_eq!(got, vec![(a, Some(100.0)), (c, None), (b, Some(200.0))]);
+  }
 }

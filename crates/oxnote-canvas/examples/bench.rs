@@ -46,6 +46,9 @@ fn main() {
       let prepared = preparer.prepare(page, &nb, &import.assets);
       let prepare = t.elapsed();
       canvas.set_prepared(&device, &queue, prepared);
+      // write_texture data stays staged until a submit; without one it piles up across pages (out of GPU memory
+      // on an iGPU after 16 pages); real hosts submit with every render
+      queue.submit([]);
       let _ = device.poll(wgpu::PollType::wait_indefinitely());
       times.push((t.elapsed(), i + 1, page, prepare));
     }
