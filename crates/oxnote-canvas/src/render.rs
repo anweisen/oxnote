@@ -220,7 +220,8 @@ impl Renderer {
         attributes: &wgpu::vertex_attr_array![0 => Float32x4],
       })],
       format,
-      wgpu::BlendState::ALPHA_BLENDING,
+      // textures hold premultiplied colour (images::premultiply)
+      wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
     );
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
       label: Some("oxnote image"),

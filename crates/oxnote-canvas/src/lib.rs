@@ -91,7 +91,8 @@ impl Canvas {
     notebook: &Notebook,
     assets: &dyn AssetSource,
   ) {
-    let prepared = prepare(&mut self.fonts, self.max_texture_side, page, notebook, assets);
+    let srgb = self.format().is_srgb();
+    let prepared = prepare(&mut self.fonts, self.max_texture_side, srgb, page, notebook, assets);
     self.set_prepared(device, queue, prepared);
   }
 
@@ -100,6 +101,7 @@ impl Canvas {
     PagePreparer {
       fonts: self.fonts.fork(),
       max_texture_side: self.max_texture_side,
+      srgb: self.format().is_srgb(),
     }
   }
 
@@ -137,12 +139,20 @@ impl Canvas {
 pub struct PagePreparer {
   fonts: Fonts,
   max_texture_side: u32,
+  srgb: bool,
 }
 
 impl PagePreparer {
   /// Decodes the page's images (in parallel on native targets) and lays out its content.
   pub fn prepare(&mut self, page: &Page, notebook: &Notebook, assets: &dyn AssetSource) -> PreparedPage {
-    prepare(&mut self.fonts, self.max_texture_side, page, notebook, assets)
+    prepare(
+      &mut self.fonts,
+      self.max_texture_side,
+      self.srgb,
+      page,
+      notebook,
+      assets,
+    )
   }
 }
 
@@ -163,6 +173,7 @@ impl PreparedPage {
 fn prepare(
   fonts: &mut Fonts,
   max_side: u32,
+  srgb: bool,
   page: &Page,
   notebook: &Notebook,
   assets: &dyn AssetSource,
@@ -180,7 +191,7 @@ fn prepare(
   }
   let mut decoded = Vec::new();
   let mut infos = HashMap::new();
-  for ((id, _), d) in sources.iter().zip(decode_all(&sources, max_side)) {
+  for ((id, _), d) in sources.iter().zip(decode_all(&sources, max_side, srgb)) {
     let Some(d) = d else { continue };
     infos.insert(
       *id,
@@ -200,7 +211,7 @@ fn prepare(
 }
 
 /// Decodes every source, on up to 8 threads on native targets (largest first, so one big photo does not finish last).
-fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32) -> Vec<Option<Decoded>> {
+fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32, srgb: bool) -> Vec<Option<Decoded>> {
   let threads = if cfg!(target_arch = "wasm32") {
     1
   } else {
@@ -210,7 +221,7 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32) -> Vec<Option
       .min(sources.len())
   };
   if threads <= 1 {
-    return sources.iter().map(|(_, b)| images::decode(b, max_side)).collect();
+    return sources.iter().map(|(_, b)| images::decode(b, max_side, srgb)).collect();
   }
   let mut order: Vec<usize> = (0..sources.len()).collect();
   order.sort_by_key(|&i| std::cmp::Reverse(sources[i].1.len()));
@@ -225,7 +236,7 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>)], max_side: u32) -> Vec<Option
             let Some(&i) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
               break done;
             };
-            done.push((i, images::decode(&sources[i].1, max_side)));
+            done.push((i, images::decode(&sources[i].1, max_side, srgb)));
           }
         })
       })

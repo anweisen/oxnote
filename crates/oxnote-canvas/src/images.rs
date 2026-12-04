@@ -1,6 +1,8 @@
 //! Image decoding for textures: decode, downscale above the texture limit, build a mip chain.
 
-use image::{GenericImageView, RgbaImage};
+use std::sync::OnceLock;
+
+use image::{GenericImageView, ImageBuffer, Pixel, Rgba, RgbaImage};
 
 /// Largest texture side; bigger images are downscaled on load.
 pub const MAX_TEXTURE_SIDE: u32 = 4096;
@@ -12,22 +14,93 @@ pub struct Decoded {
   pub levels: Vec<RgbaImage>,
 }
 
-pub fn decode(bytes: &[u8], max_side: u32) -> Option<Decoded> {
+/// Decodes `bytes` into premultiplied RGBA levels. With `srgb` (the texture is sampled as sRGB) images with alpha are
+/// premultiplied, downscaled and mipmapped in linear light, then stored sRGB-encoded.
+pub fn decode(bytes: &[u8], max_side: u32, srgb: bool) -> Option<Decoded> {
   let img = image::load_from_memory(bytes).ok()?;
   let source_size = img.dimensions();
   if source_size.0 == 0 || source_size.1 == 0 {
     return None;
   }
   let (w, h) = fit(source_size, max_side.max(1));
+  let alpha = img.color().has_alpha();
   let mut base = img.into_rgba8();
-  if (w, h) != source_size {
-    // area averaging: several times faster than a filtered resize on camera photos, and as good for downscaling
-    base = image::imageops::thumbnail(&base, w, h);
+  // area averaging: several times faster than a filtered resize on camera photos, and as good for downscaling
+  let levels = if alpha && srgb {
+    let mut lin = to_linear(&base);
+    if (w, h) != source_size {
+      lin = image::imageops::thumbnail(&lin, w, h);
+    }
+    mips(lin).iter().map(to_srgb).collect()
+  } else {
+    if alpha {
+      premultiply(&mut base);
+    }
+    if (w, h) != source_size {
+      base = image::imageops::thumbnail(&base, w, h);
+    }
+    mips(base)
+  };
+  Some(Decoded { source_size, levels })
+}
+
+/// Multiplies colour by alpha as stored, so filtering and blending do not pull in the colour of transparent pixels.
+fn premultiply(img: &mut RgbaImage) {
+  for px in img.as_chunks_mut::<4>().0 {
+    let a = px[3] as u32;
+    if a < 255 {
+      for c in &mut px[..3] {
+        *c = ((*c as u32 * a + 127) / 255) as u8;
+      }
+    }
   }
-  Some(Decoded {
-    source_size,
-    levels: mips(base),
-  })
+}
+
+type Rgba16 = ImageBuffer<Rgba<u16>, Vec<u16>>;
+
+/// sRGB to linear light, premultiplied, 16 bits per channel.
+fn to_linear(img: &RgbaImage) -> Rgba16 {
+  let lin: Vec<f32> = (0..256)
+    .map(|c| {
+      let c = c as f32 / 255.0;
+      if c <= 0.04045 {
+        c / 12.92
+      } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+      }
+    })
+    .collect();
+  let mut out = Vec::with_capacity(img.as_raw().len());
+  for px in img.as_raw().as_chunks::<4>().0 {
+    let a = px[3] as f32 / 255.0;
+    out.extend(px[..3].iter().map(|&c| (lin[c as usize] * a * 65535.0).round() as u16));
+    out.push(px[3] as u16 * 257);
+  }
+  Rgba16::from_raw(img.width(), img.height(), out).expect("same size")
+}
+
+/// Linear 16-bit back to sRGB-encoded 8-bit, alpha unchanged.
+fn to_srgb(img: &Rgba16) -> RgbaImage {
+  static TABLE: OnceLock<Vec<u8>> = OnceLock::new();
+  let table = TABLE.get_or_init(|| {
+    (0..=u16::MAX)
+      .map(|v| {
+        let v = v as f32 / 65535.0;
+        let s = if v <= 0.003_130_8 {
+          v * 12.92
+        } else {
+          1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round() as u8
+      })
+      .collect()
+  });
+  let mut out = Vec::with_capacity(img.as_raw().len());
+  for px in img.as_raw().as_chunks::<4>().0 {
+    out.extend(px[..3].iter().map(|&v| table[v as usize]));
+    out.push(((px[3] as u32 + 128) / 257) as u8);
+  }
+  RgbaImage::from_raw(img.width(), img.height(), out).expect("same size")
 }
 
 /// `size` scaled down to fit `max` on both sides, keeping the aspect ratio; never upscaled, never 0.
@@ -43,7 +116,10 @@ pub fn fit(size: (u32, u32), max: u32) -> (u32, u32) {
   )
 }
 
-fn mips(base: RgbaImage) -> Vec<RgbaImage> {
+fn mips<S: Channel>(base: ImageBuffer<Rgba<S>, Vec<S>>) -> Vec<ImageBuffer<Rgba<S>, Vec<S>>>
+where
+  Rgba<S>: Pixel<Subpixel = S>,
+{
   let mut levels = vec![base];
   loop {
     let last = levels.last().expect("base level");
@@ -57,13 +133,20 @@ fn mips(base: RgbaImage) -> Vec<RgbaImage> {
   levels
 }
 
+trait Channel: image::Primitive + Into<u32> + TryFrom<u32> {}
+impl Channel for u8 {}
+impl Channel for u16 {}
+
 /// The next mip level: each pixel the mean of a 2x2 block; an odd last row or column is dropped.
-fn half(src: &RgbaImage) -> RgbaImage {
+fn half<S: Channel>(src: &ImageBuffer<Rgba<S>, Vec<S>>) -> ImageBuffer<Rgba<S>, Vec<S>>
+where
+  Rgba<S>: Pixel<Subpixel = S>,
+{
   let (w, h) = src.dimensions();
   let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
   let raw = src.as_raw();
   let stride = w as usize * 4;
-  let mut out = vec![0u8; nw as usize * nh as usize * 4];
+  let mut out = vec![S::DEFAULT_MIN_VALUE; nw as usize * nh as usize * 4];
   for (y, row) in out.chunks_exact_mut(nw as usize * 4).enumerate() {
     let y0 = (2 * y).min(h as usize - 1);
     let y1 = (2 * y + 1).min(h as usize - 1);
@@ -72,12 +155,12 @@ fn half(src: &RgbaImage) -> RgbaImage {
       let x0 = (2 * x).min(w as usize - 1) * 4;
       let x1 = (2 * x + 1).min(w as usize - 1) * 4;
       for c in 0..4 {
-        let sum = r0[x0 + c] as u32 + r0[x1 + c] as u32 + r1[x0 + c] as u32 + r1[x1 + c] as u32;
-        px[c] = ((sum + 2) / 4) as u8;
+        let sum: u32 = r0[x0 + c].into() + r0[x1 + c].into() + r1[x0 + c].into() + r1[x1 + c].into();
+        px[c] = S::try_from((sum + 2) / 4).unwrap_or(S::DEFAULT_MAX_VALUE);
       }
     }
   }
-  RgbaImage::from_raw(nw, nh, out).expect("mip size")
+  ImageBuffer::from_raw(nw, nh, out).expect("mip size")
 }
 
 #[cfg(test)]
@@ -98,11 +181,11 @@ mod tests {
     img
       .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
       .unwrap();
-    let d = decode(&png, MAX_TEXTURE_SIDE).unwrap();
+    let d = decode(&png, MAX_TEXTURE_SIDE, false).unwrap();
     assert_eq!(d.source_size, (5, 3));
     let sizes: Vec<_> = d.levels.iter().map(|l| l.dimensions()).collect();
     assert_eq!(sizes, vec![(5, 3), (2, 1), (1, 1)]);
-    assert!(decode(b"not an image", MAX_TEXTURE_SIDE).is_none());
+    assert!(decode(b"not an image", MAX_TEXTURE_SIDE, false).is_none());
   }
 
   #[test]
@@ -112,7 +195,7 @@ mod tests {
     img
       .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
       .unwrap();
-    let d = decode(&png, 4).unwrap();
+    let d = decode(&png, 4, false).unwrap();
     assert_eq!(d.source_size, (10, 6));
     assert_eq!(d.levels[0].dimensions(), (4, 2));
     assert_eq!(d.levels[0].get_pixel(0, 0)[0], 0);
@@ -130,5 +213,19 @@ mod tests {
     let h = half(&src);
     assert_eq!(h.dimensions(), (1, 1));
     assert_eq!(h.get_pixel(0, 0).0, [50, 0, 0, 255]);
+  }
+  #[test]
+  fn premultiplies_as_stored_or_in_linear_light() {
+    let px = |img: &RgbaImage| img.get_pixel(0, 0).0;
+    let src = RgbaImage::from_raw(2, 1, vec![255, 128, 0, 128, 10, 20, 30, 0]).unwrap();
+    let mut stored = src.clone();
+    premultiply(&mut stored);
+    assert_eq!(px(&stored), [128, 64, 0, 128]);
+    assert_eq!(stored.get_pixel(1, 0).0, [0, 0, 0, 0]);
+    // half of full red in linear light is sRGB 188
+    let lin = to_srgb(&to_linear(&src));
+    assert_eq!(px(&lin), [188, 93, 0, 128]);
+    let opaque = RgbaImage::from_fn(16, 1, |x, _| image::Rgba([x as u8 * 17, 3, 250, 255]));
+    assert_eq!(to_srgb(&to_linear(&opaque)), opaque, "round trip is lossless");
   }
 }

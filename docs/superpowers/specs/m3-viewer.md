@@ -76,7 +76,9 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   shader to a quad with round caps (signed distance in the fragment shader), width from pressure, anti-aliased by
   coverage. Highlighter strokes drawn first, translucent. Anchored blocks resolved to page coordinates.
 - **Images and PDF previews:** decoded when a page is prepared, one texture each (downscaled above 4096 px by area
-  averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box.
+  averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box. Textures hold
+  premultiplied alpha (drawn with premultiplied blending), so transparent edges get no dark fringe; for sRGB canvas
+  formats images with alpha are premultiplied, downscaled and mipmapped in linear light.
 - **Text:** paragraphs laid out at the block's wrap width with runs (bold, italic, underline, strikethrough, size,
   colour, highlight, sub- and superscript), list markers, tags as a prefix glyph, tables with borders. Fonts: a
   bundled open font as fallback (license compatible) plus system fonts where available. Sub- and superscripts are

@@ -613,3 +613,54 @@ fn sub_superscript() {
   );
   check("sub_superscript", size, &rgba);
 }
+
+/// A red disc on transparent black with a half-transparent band, as a 32x32 PNG.
+fn disc_png() -> Vec<u8> {
+  let img = image::RgbaImage::from_fn(32, 32, |x, y| {
+    let d = ((x as f32 - 15.5).powi(2) + (y as f32 - 15.5).powi(2)).sqrt();
+    match d {
+      d if d < 9.0 => image::Rgba([255, 20, 20, 255]),
+      d if d < 13.0 => image::Rgba([255, 20, 20, 128]),
+      _ => image::Rgba([0, 0, 0, 0]),
+    }
+  });
+  let mut out = Vec::new();
+  img
+    .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+    .unwrap();
+  out
+}
+
+#[test]
+fn transparent_image_edges() {
+  let Some(gpu) = gpu() else { return };
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let data = disc_png();
+  let len = data.len() as u64;
+  let disc = nb.add_asset(store.put(data), len, "image/png".into(), None);
+  let image = |x: f32, side: f32| {
+    Block::new(
+      Point::new(x, 10.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(disc),
+        size: Some(Size::new(side, side)),
+        ..Default::default()
+      }),
+    )
+  };
+  // magnified (bilinear between opaque and transparent texels) and minified (mips)
+  let p = page(vec![image(10.0, 120.0), image(140.0, 12.0)]);
+  let size = (220, 140);
+  for format in [FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb] {
+    let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, format, CanvasOptions { system_fonts: false });
+    canvas.set_page(&gpu.device, &gpu.queue, &p, &nb, &store);
+    let rgba = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view(size, 1.0, Point::ZERO));
+    // red over white: red stays near full, no dark fringe where the edge filters towards transparent texels
+    let darkest = rgba.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap();
+    assert!(darkest >= 250, "{format:?}: dark fringe, red down to {darkest}");
+    if format == FORMAT {
+      check("transparent_image", size, &rgba);
+    }
+  }
+}
