@@ -183,12 +183,19 @@ previous page stays visible until the new one is ready, and a page the user alre
 
 - Pan: scroll wheel or touchpad, drag with the middle button, or hold space and drag.
 - Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %). Ctrl+0 or "Fit width" fits the page width again.
+- Editing (notebook folders only; a OneNote file opened directly is read-only, import it with `oxnote import`
+  first): Hand (left drag pans), Pen, Marker, Eraser (removes whole strokes), Lasso (draw around strokes and blocks,
+  drag inside the frame to move them, Delete removes them), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
+  written to the notebook's log at once as this installation's device (`oxnote_store::local::device_id`, shared with
+  the CLI). Strokes reach the canvas incrementally (`add_strokes`, `remove_strokes`, `set_wet`); a new or changed
+  block prepares the page again in the background, and strokes drawn meanwhile are replayed onto it.
+- PDF pages render from tiles that `oxnote-pdf` draws on the background executor (one open file per PDF).
 - `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
   frames and prints percentiles plus the time from start to the first painted window and the first page.
 
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,
-and mouse input passes through to GPUI. Teardown order matters: wgpu surface and device, then the child window, then
+and mouse input passes through to GPUI (pen input via `WM_POINTER` in the child window is next). Teardown order matters: wgpu surface and device, then the child window, then
 GPUI (otherwise the process hangs in the driver). Everywhere else, and on Windows with `--readback`, the canvas
 renders offscreen and is copied into a GPUI image. Background: `docs/research/gpui-wgpu-embedding.md`.
 
@@ -197,6 +204,9 @@ Builds: Windows and macOS always build the app. On Linux GPUI needs the Wayland/
 behind the `linux-gui` feature (`cargo run -p oxnote-desktop --features linux-gui`); without it the crate builds a
 stub binary, which keeps `cargo test --workspace` working on machines without them. GPUI is pinned to a Zed commit and
 built with Zed's toolchain (Rust 1.100 at that commit); the rest of the workspace keeps MSRV 1.92.
+
+Without a display (CI, a container), the Linux build runs under Xvfb with Mesa's software Vulkan driver; `xdotool`
+drives it and `import -window root` takes screenshots. That is how the editing above was checked.
 
 ## License
 
