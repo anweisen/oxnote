@@ -174,7 +174,7 @@ cargo run --release -p oxnote-desktop -- "testdata/onenote-rs/New Section Group/
 cargo run --release -p oxnote-desktop -- --bench path/to/notebook     # page switch and frame times, then quits
 ```
 
-`oxnote-desktop [--readback] [--largest] [--bench] [PATH]` opens a notebook folder or imports a OneNote `.one`,
+`oxnote-desktop [--readback] [--largest] [--bench] [--pen] [PATH]` opens a notebook folder or imports a OneNote `.one`,
 `.onetoc2` or folder in memory; without `PATH` use "Open file" / "Open folder" (Ctrl+O, Ctrl+Shift+O). The tree lists
 section groups, sections and pages (sub-pages indented); a page opens fitted to the canvas width (never above 100 %).
 The notebook loads on a background thread (the window shows "Loading..." meanwhile). Pages are prepared on a worker
@@ -196,11 +196,16 @@ previous page stays visible until the new one is ready, and a page the user alre
   block prepares the page again in the background, and strokes drawn meanwhile are replayed onto it.
 - PDF pages render from tiles that `oxnote-pdf` draws on the background executor (one open file per PDF).
 - `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
-  frames and prints percentiles plus the time from start to the first painted window and the first page.
+  frames and prints percentiles plus the time from start to the first painted window and the first page; `--pen`
+  starts with the Pen tool selected (for pen tests).
 
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,
-and mouse input passes through to GPUI (pen input via `WM_POINTER` in the child window is next). Teardown order matters: wgpu surface and device, then the child window, then
+and mouse and wheel input is forwarded to GPUI. Pen input comes from `WM_POINTER` in the child window (coalesced
+history, pressure, tilt, eraser end and barrel button as eraser) while Pen, Marker, Eraser or Lasso is active; the window procedure
+queues it for the editor (`src/pen.rs`) and draws the stroke in progress itself, so ink does not wait for a GPUI
+frame (14.7 ms p50, 23 ms p95 from injected pen input to DWM present on an Iris Xe laptop). With the Hand or Text tool
+the pen is promoted to mouse input. Teardown order matters: wgpu surface and device, then the child window, then
 GPUI (otherwise the process hangs in the driver). Everywhere else, and on Windows with `--readback`, the canvas
 renders offscreen and is copied into a GPUI image. Background: `docs/research/gpui-wgpu-embedding.md`.
 

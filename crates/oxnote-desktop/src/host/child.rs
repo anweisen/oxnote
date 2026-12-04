@@ -1,20 +1,35 @@
 //! Windows: a child HWND of the GPUI window with its own DX12 surface (Mailbox), placed at the canvas bounds.
-//! GPUI elements over the canvas are cut out of the child's window region. Input passes through to GPUI in M3.
+//! GPUI elements over the canvas are cut out of the child's window region.
+//!
+//! The child owns input over the canvas. Pen contacts (`WM_POINTER`, with the coalesced history) go to the editor
+//! through [`PenInput`] while a drawing tool is active, and the stroke in progress is drawn and presented right in the
+//! window procedure, without waiting for GPUI. Mouse messages, and the pen acting as a mouse otherwise, are posted to
+//! the GPUI window with its coordinates.
 
+use std::cell::{RefCell, RefMut};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Window};
 use oxnote_core::Rect;
+use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+  ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, MapWindowPoints, RGN_DIFF, SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::Pointer::{
+  GetPointerDeviceRects, GetPointerPenInfoHistory, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
 use super::{Host, physical};
 use crate::gpu::{self, Gpu};
+use crate::pen::{PenEvent, PenInput};
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
 
 /// Field order is drop order: the surface and device go before the window they draw into.
@@ -25,12 +40,43 @@ struct Surface {
   gpu: Gpu,
 }
 
-#[derive(Default)]
+/// What the window procedure reaches: the surface (shared with the host, which holds it except during its own calls)
+/// and the pen queue.
+struct Shared {
+  surface: RefCell<Option<Surface>>,
+  pen: Rc<PenInput>,
+  parent: std::cell::Cell<Option<HWND>>,
+  /// A pen contact is going to the editor.
+  inking: std::cell::Cell<bool>,
+}
+
+thread_local! {
+  static SHARED: RefCell<Option<Rc<Shared>>> = const { RefCell::new(None) };
+}
+
 pub struct ChildWindowHost {
-  surface: Option<Surface>,
+  shared: Rc<Shared>,
   hwnd: Option<HWND>,
   pos: [i32; 4],
   holes: Vec<[i32; 4]>,
+}
+
+impl Default for ChildWindowHost {
+  fn default() -> Self {
+    let shared = Rc::new(Shared {
+      surface: RefCell::new(None),
+      pen: Rc::new(PenInput::default()),
+      parent: Default::default(),
+      inking: Default::default(),
+    });
+    SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
+    Self {
+      shared,
+      hwnd: None,
+      pos: [0; 4],
+      holes: Vec::new(),
+    }
+  }
 }
 
 impl Drop for ChildWindowHost {
@@ -40,16 +86,171 @@ impl Drop for ChildWindowHost {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-  match msg {
-    // HTTRANSPARENT: GPUI gets the mouse over the canvas
-    WM_NCHITTEST => LRESULT(-1),
-    _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+  let shared = SHARED.with(|s| s.borrow().clone());
+  if let Some(shared) = shared {
+    match msg {
+      WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if pen(&shared, hwnd, msg, wparam) => return LRESULT(0),
+      WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
+      | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+        forward(&shared, hwnd, msg, wparam, lparam);
+        return LRESULT(0);
+      }
+      _ => {}
+    }
   }
+  unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Posts a mouse message to the GPUI window as if it happened there.
+fn forward(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+  let Some(parent) = shared.parent.get() else { return };
+  unsafe {
+    // keep getting the drag outside the child, like GPUI's own window would
+    match msg {
+      WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+        SetCapture(hwnd);
+      }
+      WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+        let _ = ReleaseCapture();
+      }
+      _ => {}
+    }
+    let lparam = if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
+      lparam // screen coordinates already
+    } else {
+      let mut p = POINT {
+        x: (lparam.0 & 0xffff) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+      };
+      MapWindowPoints(Some(hwnd), Some(parent), std::slice::from_mut(&mut p));
+      LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)
+    };
+    let _ = PostMessageW(Some(parent), msg, wparam, lparam);
+  }
+}
+
+/// Handles a pen pointer message; false lets Windows turn it into mouse messages (pen used as a mouse).
+fn pen(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
+  let id = (wparam.0 & 0xffff) as u32;
+  let mut ty = POINTER_INPUT_TYPE::default();
+  if unsafe { windows::Win32::UI::Input::Pointer::GetPointerType(id, &mut ty) }.is_err() || ty != PT_PEN {
+    return false;
+  }
+  let inking = shared.inking.get();
+  if !inking && (msg != WM_POINTERDOWN || !shared.pen.routed()) {
+    return false;
+  }
+  let Some(view) = shared.pen.view() else { return false };
+  // coalesced samples since the last message, newest first
+  let mut n = 0u32;
+  let mut history = Vec::new();
+  unsafe {
+    if GetPointerPenInfoHistory(id, &mut n, None).is_ok() && n > 0 {
+      history.resize(n as usize, POINTER_PEN_INFO::default());
+      if GetPointerPenInfoHistory(id, &mut n, Some(history.as_mut_ptr())).is_err() {
+        history.clear();
+      }
+      history.truncate(n as usize);
+    }
+  }
+  if history.is_empty() {
+    let mut info = POINTER_PEN_INFO::default();
+    if unsafe { windows::Win32::UI::Input::Pointer::GetPointerPenInfo(id, &mut info) }.is_err() {
+      return false;
+    }
+    history.push(info);
+  }
+  history.reverse();
+  let latest = *history.last().expect("one sample");
+  let mut origin = POINT::default();
+  let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
+  let samples: Vec<Sample> = history.iter().map(|i| sample(i, origin, &view)).collect();
+  let flags = latest.pointerInfo.pointerFlags;
+  let kind = if latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED | PEN_FLAG_BARREL) != 0 {
+    PointerKind::Eraser
+  } else {
+    PointerKind::Pen
+  };
+  match msg {
+    WM_POINTERDOWN => {
+      shared.inking.set(true);
+      shared.pen.push(PenEvent::Down(kind, samples[0]));
+      if samples.len() > 1 {
+        shared.pen.push(PenEvent::Move(samples[1..].to_vec()));
+      }
+    }
+    WM_POINTERUPDATE if flags.contains(POINTER_FLAG_CANCELED) => {
+      shared.inking.set(false);
+      shared.pen.push(PenEvent::Cancel);
+    }
+    WM_POINTERUPDATE if flags.contains(POINTER_FLAG_INCONTACT) => shared.pen.push(PenEvent::Move(samples)),
+    WM_POINTERUPDATE => return true,
+    _ => {
+      shared.inking.set(false);
+      shared.pen.push(if flags.contains(POINTER_FLAG_CANCELED) {
+        PenEvent::Cancel
+      } else {
+        PenEvent::Up
+      });
+      return true;
+    }
+  }
+  render_wet(shared, &view);
+  true
+}
+
+/// Pen sample in page points, sub-pixel from the himetric position where the device reports its rectangles.
+fn sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
+  let p = &info.pointerInfo;
+  let (mut dev, mut disp) = (RECT::default(), RECT::default());
+  let (x, y) = if unsafe { GetPointerDeviceRects(p.sourceDevice, &mut dev, &mut disp) }.is_ok()
+    && dev.right > dev.left
+    && dev.bottom > dev.top
+  {
+    let fx = (disp.right - disp.left) as f32 / (dev.right - dev.left) as f32;
+    let fy = (disp.bottom - disp.top) as f32 / (dev.bottom - dev.top) as f32;
+    (
+      disp.left as f32 + (p.ptHimetricLocation.x - dev.left) as f32 * fx,
+      disp.top as f32 + (p.ptHimetricLocation.y - dev.top) as f32 * fy,
+    )
+  } else {
+    (p.ptPixelLocation.x as f32, p.ptPixelLocation.y as f32)
+  };
+  let at = view.to_page(oxnote_core::Point::new(x - client.x as f32, y - client.y as f32));
+  let (tx, ty) = (info.tiltX as f32, info.tiltY as f32);
+  let tilted = tx != 0.0 || ty != 0.0;
+  Sample {
+    pressure: (info.penMask & PEN_MASK_PRESSURE != 0).then_some(info.pressure as f32 / 1024.0),
+    tilt: tilted.then(|| (tx.to_radians().tan().hypot(ty.to_radians().tan())).atan()),
+    azimuth: tilted.then(|| ty.atan2(tx)),
+    ..Sample::new(at.x, at.y, p.dwTime)
+  }
+}
+
+/// Draws the page with the stroke in progress and presents it, right from the window procedure.
+fn render_wet(shared: &Shared, view: &View) {
+  let Some(stroke) = shared.pen.wet() else { return };
+  let Ok(mut s) = shared.surface.try_borrow_mut() else {
+    return;
+  };
+  let Some(s) = s.as_mut() else { return };
+  if (s.config.width, s.config.height) != view.size_px {
+    return;
+  }
+  let frame = match s.surface.get_current_texture() {
+    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+    _ => return,
+  };
+  s.canvas
+    .set_wet(&s.gpu.device, &s.gpu.queue, std::slice::from_ref(&stroke));
+  let target = frame.texture.create_view(&Default::default());
+  s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, view);
+  s.gpu.queue.present(frame);
 }
 
 impl ChildWindowHost {
   fn teardown(&mut self) {
-    self.surface = None;
+    *self.shared.surface.borrow_mut() = None;
     if let Some(hwnd) = self.hwnd.take() {
       unsafe {
         let _ = DestroyWindow(hwnd);
@@ -57,8 +258,8 @@ impl ChildWindowHost {
     }
   }
 
-  fn ensure(&mut self, window: &Window, rect: [i32; 4]) -> Result<&mut Surface> {
-    if self.surface.is_none() {
+  fn ensure(&mut self, window: &Window, rect: [i32; 4]) -> Result<RefMut<'_, Surface>> {
+    if self.shared.surface.borrow().is_none() {
       let RawWindowHandle::Win32(parent) = HasWindowHandle::window_handle(window)
         .context("window handle")?
         .as_raw()
@@ -66,6 +267,7 @@ impl ChildWindowHost {
         anyhow::bail!("not a Win32 window");
       };
       let parent = HWND(parent.hwnd.get() as *mut _);
+      self.shared.parent.set(Some(parent));
       let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
       let hwnd = unsafe {
         let hinst = GetModuleHandleW(None)?;
@@ -131,14 +333,16 @@ impl ChildWindowHost {
       };
       surface.configure(&gpu.device, &config);
       let canvas = Canvas::new(&gpu.device, &gpu.queue, format);
-      self.surface = Some(Surface {
+      *self.shared.surface.borrow_mut() = Some(Surface {
         surface,
         config,
         canvas,
         gpu,
       });
     }
-    Ok(self.surface.as_mut().unwrap())
+    Ok(RefMut::map(self.shared.surface.borrow_mut(), |s| {
+      s.as_mut().expect("surface")
+    }))
   }
 
   /// Moves the child to `rect` (physical pixels in the parent's client area); true if the size changed.
@@ -162,7 +366,7 @@ impl ChildWindowHost {
         );
       }
     }
-    if resized && let Some(s) = &mut self.surface {
+    if resized && let Some(s) = self.shared.surface.borrow_mut().as_mut() {
       s.config.width = rect[2] as u32;
       s.config.height = rect[3] as u32;
       s.surface.configure(&s.gpu.device, &s.config);
@@ -206,7 +410,8 @@ impl Host for ChildWindowHost {
 
   fn set_prepared(&mut self, window: &mut Window, page: PreparedPage) -> Option<Rect> {
     let pos = self.pos;
-    let s = self.ensure(window, pos).expect("canvas surface");
+    let mut guard = self.ensure(window, pos).expect("canvas surface");
+    let s = &mut *guard;
     s.canvas.set_prepared(&s.gpu.device, &s.gpu.queue, page);
     s.canvas.page_bounds()
   }
@@ -221,8 +426,9 @@ impl Host for ChildWindowHost {
   ) -> Option<Duration> {
     let scale = window.scale_factor();
     let rect = physical(bounds, scale);
-    let fresh = self.surface.is_none();
-    self.ensure(window, rect).expect("canvas surface");
+    let fresh = self.shared.surface.borrow().is_none();
+    drop(self.ensure(window, rect).expect("canvas surface"));
+    self.shared.pen.set_view(*view);
     let resized = self.place(rect);
     let holes = overlays
       .iter()
@@ -240,7 +446,8 @@ impl Host for ChildWindowHost {
       return None;
     }
     let t = Instant::now();
-    let s = self.surface.as_mut()?;
+    let mut s = self.shared.surface.borrow_mut();
+    let s = s.as_mut()?;
     let frame = match s.surface.get_current_texture() {
       wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
       _ => {
@@ -255,13 +462,17 @@ impl Host for ChildWindowHost {
   }
 
   fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas)) {
-    if let Some(s) = &mut self.surface {
+    if let Some(s) = self.shared.surface.borrow_mut().as_mut() {
       f(&s.gpu.device, &s.gpu.queue, &mut s.canvas);
     }
   }
 
+  fn pen_input(&self) -> Option<Rc<PenInput>> {
+    Some(self.shared.pen.clone())
+  }
+
   fn wait_gpu(&self) {
-    if let Some(s) = &self.surface {
+    if let Some(s) = self.shared.surface.borrow().as_ref() {
       s.gpu.wait();
     }
   }

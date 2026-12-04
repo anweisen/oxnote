@@ -17,6 +17,7 @@ use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, T
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
+use crate::pen::PenEvent;
 use crate::stats::Samples;
 use crate::tree::{self, PageRef, Row, RowKind};
 use crate::view::ViewState;
@@ -29,6 +30,8 @@ pub struct Options {
   pub largest: bool,
   /// Measure page switches and pan/zoom frames on the largest page, print the results and quit.
   pub bench: bool,
+  /// Start with the pen tool instead of the hand.
+  pub pen: bool,
   /// Process start, for the time to the first page.
   pub started: Instant,
 }
@@ -353,6 +356,7 @@ impl Viewer {
       origin: self.view.origin,
       background: Color::rgb(0xff, 0xff, 0xff),
     };
+    self.sync_pen();
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
     let rendered = self.host.paint(window, bounds, &view, &overlays, redraw);
@@ -540,6 +544,44 @@ impl Viewer {
     if std::mem::take(&mut self.inking) {
       self.edit(cx, |ed| ed.pointer_up());
     }
+  }
+
+  /// Pen input the host received outside GPUI (Windows `WM_POINTER`), fed to the editor like the mouse.
+  fn drain_pen(&mut self, cx: &mut Context<Self>) {
+    let Some(pen) = self.host.pen_input() else { return };
+    for e in pen.drain() {
+      match e {
+        PenEvent::Down(kind, sample) => {
+          self.inking = true;
+          self.edit(cx, |ed| ed.pointer_down(kind, sample));
+        }
+        PenEvent::Move(samples) => self.edit(cx, |ed| ed.pointer_move(&samples)),
+        PenEvent::Up => {
+          self.inking = false;
+          self.edit(cx, |ed| ed.pointer_up());
+        }
+        PenEvent::Cancel => {
+          self.inking = false;
+          self.edit(cx, |ed| ed.pointer_cancel());
+        }
+      }
+    }
+  }
+
+  /// Tells the host's pen input what the pen does now and how ink looks.
+  fn sync_pen(&self) {
+    let Some(pen) = self.host.pen_input() else { return };
+    let routed = !self.space && self.tool.is_some_and(|t| t != Tool::Text);
+    let style = self.doc.as_ref().and_then(|d| {
+      let ink = match self.tool? {
+        Tool::Pen => InkTool::Pen,
+        Tool::Pencil => InkTool::Pencil,
+        Tool::Highlighter => InkTool::Highlighter,
+        _ => return None,
+      };
+      Some(d.editor.style(ink))
+    });
+    pen.set_tool(routed, style);
   }
 
   /// Keys while a text box is open; returns whether the key was used.
@@ -1240,7 +1282,7 @@ pub fn run(opts: Options) {
               first_page_ms: None,
               bench: None,
               pdf_tiles: PdfTiles::default(),
-              tool: None,
+              tool: opts.pen.then_some(Tool::Pen),
               inking: false,
               refit: false,
               since_prepare: Vec::new(),
@@ -1250,6 +1292,17 @@ pub fn run(opts: Options) {
             };
             if let Some(path) = opts.path.clone() {
               v.open(path, cx);
+            }
+            if let Some(pen) = v.host.pen_input() {
+              cx.spawn(async move |this, cx| {
+                loop {
+                  pen.wait().await;
+                  if this.update(cx, |this, cx| this.drain_pen(cx)).is_err() {
+                    break;
+                  }
+                }
+              })
+              .detach();
             }
             window.focus(&v.focus, cx);
             v

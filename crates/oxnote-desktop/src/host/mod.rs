@@ -34,6 +34,10 @@ pub trait Host {
   ) -> Option<Duration>;
   /// Runs `f` with the canvas and its GPU, if they exist yet.
   fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas));
+  /// Pen input this host receives outside GPUI, if any (Windows child window).
+  fn pen_input(&self) -> Option<std::rc::Rc<crate::pen::PenInput>> {
+    None
+  }
   /// Blocks until the GPU finished the submitted work (for measurements).
   fn wait_gpu(&self);
   /// Releases the GPU resources, then any native window, before GPUI shuts down.

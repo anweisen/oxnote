@@ -11,16 +11,20 @@ mod host;
 mod load;
 #[cfg(gui)]
 mod pdf_tiles;
+// fed by the Windows child window only
+#[cfg_attr(not(windows), allow(dead_code))]
+mod pen;
 mod stats;
 mod tree;
 mod view;
 
-const USAGE: &str = "usage: oxnote-desktop [--readback] [--largest] [--bench] [PATH]
+const USAGE: &str = "usage: oxnote-desktop [--readback] [--largest] [--bench] [--pen] [PATH]
 
 PATH is a notebook folder (.oxnote) or a OneNote .one/.onetoc2 file or folder, imported in memory.
   --readback  render offscreen and copy into the window (default on Windows: a child window surface)
   --largest   open the page with the most ink
-  --bench     measure page switches and pan/zoom frames on the largest page, print them and quit";
+  --bench     measure page switches and pan/zoom frames on the largest page, print them and quit
+  --pen       start with the pen tool (pen input latency runs)";
 
 #[cfg(gui)]
 fn main() {
@@ -29,6 +33,7 @@ fn main() {
     readback: false,
     largest: false,
     bench: false,
+    pen: false,
     started: std::time::Instant::now(),
   };
   for arg in std::env::args_os().skip(1) {
@@ -36,6 +41,7 @@ fn main() {
       Some("--readback") => opts.readback = true,
       Some("--largest") => opts.largest = true,
       Some("--bench") => opts.bench = true,
+      Some("--pen") => opts.pen = true,
       Some("-h" | "--help") => {
         println!("{USAGE}");
         return;

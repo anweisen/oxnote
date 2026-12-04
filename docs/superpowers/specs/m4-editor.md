@@ -149,8 +149,9 @@ reports.
 
 - Pen and touch from `WM_POINTER` in the child window (`GetPointerPenInfo`, `GetPointerPenInfoHistory` for coalesced
   samples, eraser end flag, barrel button), rendered directly from the child's message handler (M3 spike: approach A,
-  render on input). Mouse and touch fall back to the same path. The child now owns input over the canvas; GPUI keeps
-  the toolbar and tree.
+  render on input). Done: the window procedure queues pen samples for the editor (same `pointer_*` calls as the mouse
+  path) and presents the wet stroke itself, 14.7 ms p50 / 23 ms p95 input to present (`spikes/gpui-wgpu` latency
+  probe, injected pen). Mouse and wheel are forwarded to GPUI; with Hand or Text the pen falls back to mouse input.
 - Toolbar: pen, highlighter, eraser, lasso, text, image; colour palette and width presets; undo/redo (Ctrl+Z,
   Ctrl+Y / Ctrl+Shift+Z).
 - Readback host: mouse input through GPUI events into the same editor.
