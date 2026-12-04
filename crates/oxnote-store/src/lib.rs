@@ -13,6 +13,8 @@
 mod compact;
 mod import;
 pub mod key;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod local;
 pub mod op;
 pub mod points;
 pub mod segment;

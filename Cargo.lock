@@ -3906,6 +3906,7 @@ dependencies = [
  "image",
  "oxnote-canvas",
  "oxnote-core",
+ "oxnote-editor",
  "oxnote-import-one",
  "oxnote-pdf",
  "oxnote-store",

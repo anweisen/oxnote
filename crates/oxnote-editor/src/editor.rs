@@ -1414,6 +1414,14 @@ impl Editor<MemoryStorage> {
   /// A notebook that has no store (a OneNote file opened directly): pages can be viewed and selected, every edit
   /// fails with [`EditorError::ReadOnly`].
   pub fn read_only(notebook: &Notebook) -> Self {
+    Self::without_store(notebook)
+  }
+}
+
+impl<S: Storage, C: Storage> Editor<S, C> {
+  /// [`Editor::read_only`] for an editor type that otherwise holds a store of type `S`, so a host can keep one
+  /// editor type for notebook folders and for OneNote files.
+  pub fn without_store(notebook: &Notebook) -> Self {
     let mut state = State::default();
     for op in ops_for_notebook(notebook) {
       state.apply(op);

@@ -10,10 +10,11 @@ use gpui::{
   MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div,
   prelude::*, px, rgb, size,
 };
-use oxnote_core::Color;
+use oxnote_core::{BlockId, Color, InkPoint, InkTool, Notebook, Stroke, StrokeId};
+use oxnote_editor::{EditorError, PointerKind, Sample, Tool};
 
 use crate::host::{Host, default_host};
-use crate::load::{Loaded, load};
+use crate::load::{Loaded, NotebookEditor, load};
 use crate::pdf_tiles::PdfTiles;
 use crate::stats::Samples;
 use crate::tree::{self, PageRef, Row, RowKind};
@@ -34,6 +35,7 @@ pub struct Options {
 struct Doc {
   loaded: Arc<Loaded>,
   rows: Vec<Row>,
+  editor: NotebookEditor,
 }
 
 struct Bench {
@@ -89,6 +91,14 @@ struct Viewer {
   bench: Option<Bench>,
   /// Open PDFs of the notebook, rendering tiles on the background executor.
   pdf_tiles: PdfTiles,
+  /// `None`: the hand (left drag pans).
+  tool: Option<Tool>,
+  /// A left-button gesture is going to the editor.
+  inking: bool,
+  /// Fit the page to the width when the prepared page arrives (page switch, not an edit).
+  refit: bool,
+  /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
+  since_prepare: Vec<StrokeEvent>,
 }
 
 /// Physical pixels per point at zoom 1.
@@ -129,10 +139,10 @@ impl Viewer {
     .detach();
   }
 
-  fn loaded(&mut self, result: anyhow::Result<Loaded>, took: Duration, cx: &mut Context<Self>) {
+  fn loaded(&mut self, result: anyhow::Result<(Loaded, NotebookEditor)>, took: Duration, cx: &mut Context<Self>) {
     self.loading = None;
-    let loaded = match result {
-      Ok(loaded) => loaded,
+    let (loaded, editor) = match result {
+      Ok(opened) => opened,
       Err(e) => {
         self.status = format!("{e:#}");
         eprintln!("{e:#}");
@@ -175,6 +185,7 @@ impl Viewer {
     self.doc = Some(Doc {
       rows: tree::rows(&loaded.notebook),
       loaded: Arc::new(loaded),
+      editor,
     });
     self.select(first, cx);
   }
@@ -182,6 +193,14 @@ impl Viewer {
   /// Shows `page` once it is prepared; the current page stays visible until then.
   fn select(&mut self, page: Option<PageRef>, cx: &mut Context<Self>) {
     self.selected = page;
+    self.refit = true;
+    self.since_prepare.clear();
+    if let (Some(doc), Some(r)) = (&mut self.doc, &self.selected)
+      && let Some(id) = tree::page(&doc.loaded.notebook, r).map(|p| p.id)
+      && let Err(e) = doc.editor.open_page(id)
+    {
+      self.status = e.to_string();
+    }
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
     self.ready = None;
@@ -195,11 +214,16 @@ impl Viewer {
     if self.requested == self.generation {
       return;
     }
-    let (Some(doc), Some(page)) = (&self.doc, self.selected.clone()) else {
-      return;
-    };
+    let Some(doc) = &self.doc else { return };
+    let Some(page) = doc.editor.page() else { return };
+    // the page as edited, with only what preparing it reads from the notebook
+    let state = doc.editor.state();
+    let mut notebook = Notebook::new(state.name.clone());
+    notebook.assets = state.assets.clone();
+    notebook.documents = state.documents.clone();
     let loaded = doc.loaded.clone();
     self.requested = self.generation;
+    self.since_prepare.clear();
     let preparer = match &self.preparer {
       Some(p) => p.clone(),
       None => self
@@ -212,14 +236,13 @@ impl Viewer {
       if wanted.load(Ordering::Relaxed) != generation {
         return None;
       }
-      let page = tree::page(&loaded.notebook, &page)?;
       let mut preparer = preparer.lock().unwrap_or_else(|e| e.into_inner());
       // the user may have moved on while this waited for the preparer
       if wanted.load(Ordering::Relaxed) != generation {
         return None;
       }
       let t = Instant::now();
-      let prepared = preparer.prepare(page, &loaded.notebook, loaded.assets.as_ref());
+      let prepared = preparer.prepare(&page, &notebook, loaded.assets.as_ref());
       Some((prepared, t.elapsed()))
     });
     cx.spawn(async move |this, cx| {
@@ -286,7 +309,25 @@ impl Viewer {
     if let Some((page, took)) = self.ready.take() {
       self.page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
-      self.fit_width(window);
+      let events = std::mem::take(&mut self.since_prepare);
+      let wet = self
+        .doc
+        .as_mut()
+        .map(|d| wet_strokes(&mut d.editor))
+        .unwrap_or_default();
+      let mut rects = None;
+      self.host.with_canvas(&mut |device, queue, canvas| {
+        replay(&events, device, queue, canvas);
+        canvas.set_wet(device, queue, &wet);
+        rects = canvas.block_rects().cloned();
+      });
+      self.since_prepare = events;
+      if let (Some(doc), Some(rects)) = (&mut self.doc, rects) {
+        doc.editor.set_block_bounds(rects);
+      }
+      if std::mem::take(&mut self.refit) {
+        self.fit_width(window);
+      }
     } else if resized && self.view == ViewState::default() {
       self.fit_width(window);
     }
@@ -373,6 +414,95 @@ impl Viewer {
       });
     })
     .detach();
+  }
+
+  // ---- editing
+
+  fn now_ms(&self) -> i64 {
+    self.started.elapsed().as_millis() as i64
+  }
+
+  fn sample(&self, p: gpui::Point<Pixels>, window: &Window) -> Sample {
+    let (x, y) = self.to_canvas(p, window);
+    let k = points_scale(window) * self.view.zoom;
+    let t = self.started.elapsed().as_millis() as u32;
+    Sample::new(self.view.origin.x + x / k, self.view.origin.y + y / k, t)
+  }
+
+  /// Runs an editor command, then shows what it changed; errors go to the status line.
+  fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
+    let now = self.now_ms();
+    let Some(doc) = &mut self.doc else { return };
+    let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
+    if let Err(e) = result {
+      self.status = e.to_string();
+    }
+    self.apply_delta(cx);
+  }
+
+  /// Hands the editor's changes to the canvas: strokes directly, changed blocks by preparing the page again.
+  fn apply_delta(&mut self, cx: &mut Context<Self>) {
+    let Some(doc) = &mut self.doc else { return };
+    let delta = doc.editor.take_delta();
+    let wet = wet_strokes(&mut doc.editor);
+    let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
+    for (block, stroke) in delta.added_strokes {
+      let origin = doc.editor.block(block).map_or(oxnote_core::Point::ZERO, |b| b.position);
+      events.push(StrokeEvent::Add(block, origin, stroke));
+    }
+    self.host.with_canvas(&mut |device, queue, canvas| {
+      replay(&events, device, queue, canvas);
+      canvas.set_wet(device, queue, &wet);
+    });
+    self.since_prepare.extend(events);
+    if delta.reload || !delta.changed_blocks.is_empty() {
+      // a new or changed block is laid out by preparing the page again, in the background
+      self.generation += 1;
+      self.wanted.store(self.generation, Ordering::Relaxed);
+    }
+    self.redraw = true;
+    cx.notify();
+  }
+
+  fn set_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+    self.tool = tool;
+    if let Some(t) = tool {
+      self.edit(cx, |e| e.set_tool(t));
+    } else {
+      cx.notify();
+    }
+  }
+
+  fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    let sample = self.sample(e.position, window);
+    self.inking = true;
+    self.edit(cx, |ed| ed.pointer_down(PointerKind::Mouse, sample));
+  }
+
+  fn pointer_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    if e.pressed_button != Some(MouseButton::Left) {
+      return;
+    }
+    let sample = self.sample(e.position, window);
+    self.edit(cx, |ed| ed.pointer_move(&[sample]));
+  }
+
+  fn pointer_up(&mut self, cx: &mut Context<Self>) {
+    if std::mem::take(&mut self.inking) {
+      self.edit(cx, |ed| ed.pointer_up());
+    }
+  }
+
+  fn tool_button(
+    &self,
+    id: &'static str,
+    label: &'static str,
+    tool: Option<Tool>,
+    cx: &mut Context<Self>,
+  ) -> impl IntoElement {
+    button(id, label)
+      .when(self.tool == tool, |b| b.bg(rgb(0x3d5a80)))
+      .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
 
   fn bench_step(&mut self, t0: Instant, rendered: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
@@ -526,6 +656,10 @@ impl Render for Viewer {
             this.fit_width(window);
             cx.notify();
           }
+          ("z", true) if k.modifiers.shift => this.edit(cx, |e| e.redo().map(|_| ())),
+          ("z", true) => this.edit(cx, |e| e.undo().map(|_| ())),
+          ("y", true) => this.edit(cx, |e| e.redo().map(|_| ())),
+          ("delete" | "backspace", false) => this.edit(cx, |e| e.delete_selection()),
           _ => {}
         }
       }))
@@ -552,6 +686,13 @@ impl Render for Viewer {
             this.fit_width(window);
             cx.notify();
           })))
+          .child(self.tool_button("t-hand", "Hand", None, cx))
+          .child(self.tool_button("t-pen", "Pen", Some(Tool::Pen), cx))
+          .child(self.tool_button("t-marker", "Marker", Some(Tool::Highlighter), cx))
+          .child(self.tool_button("t-eraser", "Eraser", Some(Tool::Eraser), cx))
+          .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
+          .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.undo().map(|_| ())))))
+          .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.redo().map(|_| ())))))
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
       )
       .child(
@@ -618,12 +759,18 @@ impl Render for Viewer {
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, window, cx| {
                   window.focus(&this.focus, cx);
-                  if this.space {
+                  if this.space || this.tool.is_none() {
                     this.drag = Some(e.position);
+                  } else {
+                    this.pointer_down(e, window, cx);
                   }
                 }),
               )
               .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                if this.inking {
+                  this.pointer_move(e, window, cx);
+                  return;
+                }
                 let Some(last) = this.drag else { return };
                 if e.pressed_button.is_none() {
                   this.drag = None;
@@ -645,7 +792,10 @@ impl Render for Viewer {
               )
               .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.drag = None),
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                  this.drag = None;
+                  this.pointer_up(cx);
+                }),
               )
               .child(
                 canvas(
@@ -712,6 +862,10 @@ pub fn run(opts: Options) {
               first_page_ms: None,
               bench: None,
               pdf_tiles: PdfTiles::default(),
+              tool: None,
+              inking: false,
+              refit: false,
+              since_prepare: Vec::new(),
               page_bounds: None,
             };
             if let Some(path) = opts.path.clone() {
@@ -734,4 +888,59 @@ pub fn run(opts: Options) {
     });
     cx.activate(true);
   });
+}
+
+type EditResult = Result<(), EditorError>;
+
+/// A stroke change already shown on the canvas, kept until a prepared page that includes it is uploaded.
+enum StrokeEvent {
+  Remove((BlockId, StrokeId)),
+  Add(BlockId, oxnote_core::Point, Stroke),
+}
+
+fn replay(events: &[StrokeEvent], device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut oxnote_canvas::Canvas) {
+  for e in events {
+    match e {
+      StrokeEvent::Remove(key) => canvas.remove_strokes(device, queue, std::slice::from_ref(key)),
+      StrokeEvent::Add(block, origin, stroke) => {
+        canvas.add_strokes(device, queue, *block, *origin, std::slice::from_ref(stroke))
+      }
+    }
+  }
+}
+
+/// What the canvas draws on top while a gesture runs: the stroke in progress, the lasso path, the selection frame.
+fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
+  let guide = |points: Vec<InkPoint>| Stroke {
+    id: StrokeId(uuid::Uuid::nil()),
+    tool: InkTool::Pen,
+    color: Color::rgba(60, 110, 210, 220),
+    width: 1.0,
+    points,
+  };
+  let mut out = Vec::new();
+  if let Some(w) = editor.wet() {
+    out.push(Stroke {
+      id: StrokeId(uuid::Uuid::nil()),
+      tool: w.style.tool,
+      color: w.style.color,
+      width: w.style.width,
+      points: w.points.clone(),
+    });
+  }
+  if let Some(path) = editor.lasso_path() {
+    out.push(guide(path.iter().map(|p| InkPoint::new(p.x, p.y)).collect()));
+  }
+  if let Ok(Some(r)) = editor.selection_bounds() {
+    let d = editor.drag_offset().unwrap_or(oxnote_core::Point::ZERO);
+    let (x0, y0) = (r.origin.x + d.x - 3.0, r.origin.y + d.y - 3.0);
+    let (x1, y1) = (r.right() + d.x + 3.0, r.bottom() + d.y + 3.0);
+    out.push(guide(
+      [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+        .into_iter()
+        .map(|(x, y)| InkPoint::new(x, y))
+        .collect(),
+    ));
+  }
+  out
 }
