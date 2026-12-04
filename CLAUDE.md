@@ -18,6 +18,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 | `docs/research/onenote-write-experiments.md` | storage-format decision, writing `.one`, OfficeIMO, OneNote compatibility results |
 | `tools/onenote-harness/README.md` | testing anything that reads or writes `.one` (importer, export), the probe format, running OneNote as oracle |
 | `docs/research/ui-rendering.md` | GPUI, wgpu, winit, pen input, iPad shell, web target |
+| `docs/research/gpui-wgpu-embedding.md` | hosting the wgpu canvas in GPUI on Windows (M3), canvas latency, pen input on Windows, `spikes/gpui-wgpu` |
 | `docs/research/tooling-legal-naming.md` | xtool/iOS builds, legal basis, the name, latency figures |
 | `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone; `specs/m2-store.md` for anything in `oxnote-store`, the notebook folder format or sync |
 | `testdata/README.md` | adding or fetching OneNote sample files |

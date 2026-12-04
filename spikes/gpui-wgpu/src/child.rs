@@ -44,8 +44,20 @@ thread_local! {
 
 pub struct Child {
   pub hwnd: HWND,
-  pub state: Rc<RefCell<ChildState>>,
+  pub state: std::mem::ManuallyDrop<Rc<RefCell<ChildState>>>,
   pub pos: [i32; 4],
+  holes: Vec<[i32; 4]>,
+}
+
+impl Drop for Child {
+  fn drop(&mut self) {
+    STATE.with(|s| *s.borrow_mut() = None);
+    // the last reference: drops the surface and device while the HWND still exists
+    unsafe {
+      std::mem::ManuallyDrop::drop(&mut self.state);
+      let _ = DestroyWindow(self.hwnd);
+    }
+  }
 }
 
 impl Child {
@@ -110,7 +122,36 @@ impl Child {
         render_on_input: std::env::var("SPIKE_RENDER_ON_INPUT").is_ok(),
       }));
       STATE.with(|s| *s.borrow_mut() = Some(state.clone()));
-      Self { hwnd, state, pos: rect }
+      Self {
+        hwnd,
+        state: std::mem::ManuallyDrop::new(state),
+        pos: rect,
+        holes: Vec::new(),
+      }
+    }
+  }
+
+  /// Excludes `holes` (child client pixels) from the child's window region, so GPUI content
+  /// painted there (popups, overlays) shows instead of the canvas.
+  pub fn cut_out(&mut self, holes: &[[i32; 4]]) {
+    if holes == self.holes.as_slice() {
+      return;
+    }
+    self.holes = holes.to_vec();
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
+    unsafe {
+      if holes.is_empty() {
+        SetWindowRgn(self.hwnd, None, true);
+        return;
+      }
+      let rgn = CreateRectRgn(0, 0, self.pos[2], self.pos[3]);
+      for h in holes {
+        let hole = CreateRectRgn(h[0], h[1], h[0] + h[2], h[1] + h[3]);
+        CombineRgn(Some(rgn), Some(rgn), Some(hole), RGN_DIFF);
+        let _ = DeleteObject(hole.into());
+      }
+      // the system owns the region afterwards
+      SetWindowRgn(self.hwnd, Some(rgn), true);
     }
   }
 

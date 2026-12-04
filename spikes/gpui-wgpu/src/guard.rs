@@ -4,9 +4,7 @@ use windows::Win32::Foundation::{CloseHandle, POINT};
 use windows::Win32::System::Threading::{
   OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-  GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint};
 use windows::core::PWSTR;
 
 const ALLOWED: &[&str] = &["gpui_canvas.exe", "winit_baseline.exe"];
@@ -30,11 +28,10 @@ fn exe_of(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
   }
 }
 
-/// True if the window under `p` and the foreground window both belong to a spike binary.
+/// True if the top-level window under `p`, which is where injected input lands, belongs to a spike binary.
 pub fn safe_target(p: (i32, i32)) -> bool {
   unsafe {
     let under = GetAncestor(WindowFromPoint(POINT { x: p.0, y: p.1 }), GA_ROOT);
-    let fg = GetForegroundWindow();
-    under == fg && exe_of(under).is_some_and(|e| ALLOWED.contains(&e.as_str()))
+    exe_of(under).is_some_and(|e| ALLOWED.contains(&e.as_str()))
   }
 }

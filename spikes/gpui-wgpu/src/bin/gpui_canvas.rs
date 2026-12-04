@@ -34,6 +34,8 @@ struct Inner {
   last_paint: Option<Instant>,
   fixed_size: Option<[u32; 2]>,
   gpui_events: u64,
+  /// Bounds of GPUI elements painted over the canvas in the last frame (for the child's window region).
+  overlays: Vec<Bounds<Pixels>>,
 }
 
 impl Inner {
@@ -59,6 +61,16 @@ impl Inner {
       f(&mut sc.canvas, &mut sc.pending);
     }
   }
+}
+
+/// Records the bounds of the element it fills, so the child HWND can leave that area to GPUI.
+fn overlay_probe(inner: &Rc<RefCell<Inner>>) -> impl IntoElement {
+  let inner = inner.clone();
+  canvas(move |b, _, _| inner.borrow_mut().overlays.push(b), |_, _, _, _| {})
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
 }
 
 struct Spike {
@@ -174,6 +186,7 @@ impl Render for Spike {
               .p_2()
               .bg(rgb(0x2b6cb0))
               .rounded_md()
+              .child(overlay_probe(&self.inner))
               .child(format!("GPUI element over the canvas ({mode:?})")),
           ),
       )
@@ -188,6 +201,7 @@ impl Render for Spike {
               .border_1()
               .border_color(rgb(0x888888))
               .shadow_lg()
+              .child(overlay_probe(&self.inner))
               .child("Popup menu")
               .child("Item one")
               .child("Item two (overlaps canvas)"),
@@ -213,6 +227,7 @@ fn paint(inner: &Rc<RefCell<Inner>>, bounds: Bounds<Pixels>, window: &mut Window
   ];
   match i.mode {
     Mode::Readback => {
+      i.overlays.clear();
       let size = i.fixed_size.unwrap_or([phys[2] as u32, phys[3] as u32]);
       let Inner { readback, stats, .. } = &mut *i;
       let bytes = readback.get_or_insert_with(Readback::new).render(size, stats);
@@ -246,6 +261,23 @@ fn paint(inner: &Rc<RefCell<Inner>>, bounds: Bounds<Pixels>, window: &mut Window
       }
       let child = i.child.as_mut().unwrap();
       child.place(phys);
+      let overlays = std::mem::take(&mut i.overlays);
+      if std::env::var("SPIKE_CUTOUT").is_ok() {
+        let scale = i.scale;
+        let holes: Vec<[i32; 4]> = overlays
+          .iter()
+          .map(|b| {
+            [
+              (f32::from(b.origin.x) * scale).floor() as i32 - phys[0],
+              (f32::from(b.origin.y) * scale).floor() as i32 - phys[1],
+              (f32::from(b.size.width) * scale).ceil() as i32 + 1,
+              (f32::from(b.size.height) * scale).ceil() as i32 + 1,
+            ]
+          })
+          .collect();
+        i.child.as_mut().unwrap().cut_out(&holes);
+      }
+      let child = i.child.as_mut().unwrap();
       let state = child.state.clone();
       let mut s = state.borrow_mut();
       if !s.render_on_input {
@@ -269,6 +301,13 @@ fn paint(inner: &Rc<RefCell<Inner>>, bounds: Bounds<Pixels>, window: &mut Window
       );
       s.stats.finish();
     }
+    // explicit teardown: wgpu surface and device first, then the child HWND, then GPUI
+    if let Some(old) = i.last_image.take() {
+      let _ = window.drop_image(old);
+    }
+    i.child = None;
+    i.readback = None;
+    eprintln!("teardown done");
     cx.quit();
   }
 }
@@ -311,6 +350,7 @@ fn main() {
             last_paint: None,
             fixed_size,
             gpui_events: 0,
+            overlays: Vec::new(),
           })),
           popup: false,
         })
