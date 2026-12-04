@@ -357,16 +357,19 @@ fn section_from_bytes_matches_section_from_file() {
 
 #[test]
 fn parser_panic_becomes_an_error() {
-  // fuzz crash input: overflows a chunk offset inside onenote_parser 2.1.0
+  // fuzz crash input: overflows a chunk offset inside onenote_parser. The overflow panics only with debug
+  // assertions; release builds wrap and fail with a parse error instead.
   let path = Path::new(env!("CARGO_MANIFEST_DIR"))
     .join("../../fuzz/regressions/import_section/crash-21a1cac5802b9c22d83220c56bd506466787aa1d");
   let err = oxnote_import_one::import_section_bytes(&std::fs::read(&path).unwrap(), "crash.one")
     .err()
     .expect("corrupt input must not import");
-  assert!(
-    matches!(err, oxnote_import_one::ImportError::ParserPanic { .. }),
-    "{err}"
-  );
+  if cfg!(debug_assertions) {
+    assert!(
+      matches!(err, oxnote_import_one::ImportError::ParserPanic { .. }),
+      "{err}"
+    );
+  }
   assert!(err.to_string().starts_with("crash.one: "), "{err}");
 }
 
