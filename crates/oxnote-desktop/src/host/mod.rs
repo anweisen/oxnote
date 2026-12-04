@@ -7,7 +7,8 @@ mod readback;
 use std::time::Duration;
 
 use gpui::{Bounds, Pixels, Window};
-use oxnote_core::{AssetSource, Notebook, Page, Rect};
+use oxnote_canvas::{PagePreparer, PreparedPage};
+use oxnote_core::Rect;
 
 #[cfg(windows)]
 pub use child::ChildWindowHost;
@@ -16,14 +17,11 @@ pub use readback::ReadbackHost;
 
 pub trait Host {
   fn name(&self) -> &'static str;
-  /// Uploads a page and returns its content bounds in points.
-  fn set_page(
-    &mut self,
-    window: &mut Window,
-    page: &Page,
-    notebook: &Notebook,
-    assets: &dyn AssetSource,
-  ) -> Option<Rect>;
+  /// A preparer for this host's canvas (creates the GPU resources on first use). Pages it prepares on another
+  /// thread go to [`Host::set_prepared`].
+  fn preparer(&mut self, window: &mut Window) -> PagePreparer;
+  /// Uploads a prepared page and returns its content bounds in points.
+  fn set_prepared(&mut self, window: &mut Window, page: PreparedPage) -> Option<Rect>;
   /// Shows the canvas at `bounds` (GPUI window coordinates), re-rendering when `redraw` is set or the size changed.
   /// `overlays` are GPUI elements painted over the canvas. Returns the render time when it rendered.
   fn paint(

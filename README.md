@@ -167,11 +167,14 @@ cargo run --release -p oxnote-desktop -- --bench path/to/notebook     # page swi
 `oxnote-desktop [--readback] [--largest] [--bench] [PATH]` opens a notebook folder or imports a OneNote `.one`,
 `.onetoc2` or folder in memory; without `PATH` use "Open file" / "Open folder" (Ctrl+O, Ctrl+Shift+O). The tree lists
 section groups, sections and pages (sub-pages indented); a page opens fitted to the canvas width (never above 100 %).
+The notebook loads on a background thread (the window shows "Loading..." meanwhile). Pages are prepared on a worker
+(`PagePreparer`: image decode, text shaping, geometry) and uploaded with `Canvas::set_prepared` on the UI thread; the
+previous page stays visible until the new one is ready, and a page the user already clicked away from is dropped.
 
 - Pan: scroll wheel or touchpad, drag with the middle button, or hold space and drag.
 - Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %). Ctrl+0 or "Fit width" fits the page width again.
 - `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
-  frames and prints percentiles.
+  frames and prints percentiles plus the time from start to the first painted window and the first page.
 
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,

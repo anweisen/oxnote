@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 pub struct Loaded {
   pub notebook: Notebook,
-  pub assets: Box<dyn AssetSource>,
+  /// Shared with the page-prepare worker.
+  pub assets: Box<dyn AssetSource + Send + Sync>,
   pub warnings: Vec<String>,
 }
 

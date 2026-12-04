@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Window};
-use oxnote_core::{AssetSource, Notebook, Page, Rect};
+use oxnote_core::Rect;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, RGN_DIFF, SetWindowRgn};
@@ -15,7 +15,7 @@ use windows::core::w;
 
 use super::{Host, physical};
 use crate::gpu::{self, Gpu};
-use oxnote_canvas::{Canvas, View};
+use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
 
 /// Field order is drop order: the surface and device go before the window they draw into.
 struct Surface {
@@ -199,16 +199,15 @@ impl Host for ChildWindowHost {
     "child window"
   }
 
-  fn set_page(
-    &mut self,
-    window: &mut Window,
-    page: &Page,
-    notebook: &Notebook,
-    assets: &dyn AssetSource,
-  ) -> Option<Rect> {
+  fn preparer(&mut self, window: &mut Window) -> PagePreparer {
+    let pos = self.pos;
+    self.ensure(window, pos).expect("canvas surface").canvas.preparer()
+  }
+
+  fn set_prepared(&mut self, window: &mut Window, page: PreparedPage) -> Option<Rect> {
     let pos = self.pos;
     let s = self.ensure(window, pos).expect("canvas surface");
-    s.canvas.set_page(&s.gpu.device, &s.gpu.queue, page, notebook, assets);
+    s.canvas.set_prepared(&s.gpu.device, &s.gpu.queue, page);
     s.canvas.page_bounds()
   }
 

@@ -27,6 +27,7 @@ fn main() {
     readback: false,
     largest: false,
     bench: false,
+    started: std::time::Instant::now(),
   };
   for arg in std::env::args_os().skip(1) {
     match arg.to_str() {

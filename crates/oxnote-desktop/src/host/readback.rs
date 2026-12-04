@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window};
-use oxnote_core::{AssetSource, Notebook, Page, Rect};
+use oxnote_core::Rect;
 
 use super::{Host, physical};
 use crate::gpu::{self, Gpu};
-use oxnote_canvas::{Canvas, View, render_to_rgba};
+use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_to_rgba};
 
 #[derive(Default)]
 pub struct ReadbackHost {
@@ -32,9 +32,13 @@ impl Host for ReadbackHost {
     "readback"
   }
 
-  fn set_page(&mut self, _: &mut Window, page: &Page, notebook: &Notebook, assets: &dyn AssetSource) -> Option<Rect> {
+  fn preparer(&mut self, _: &mut Window) -> PagePreparer {
+    self.ensure().1.preparer()
+  }
+
+  fn set_prepared(&mut self, _: &mut Window, page: PreparedPage) -> Option<Rect> {
     let (gpu, canvas) = self.ensure();
-    canvas.set_page(&gpu.device, &gpu.queue, page, notebook, assets);
+    canvas.set_prepared(&gpu.device, &gpu.queue, page);
     canvas.page_bounds()
   }
 
