@@ -143,6 +143,8 @@ has (Wingdings) as U+2022. Images are decoded on `set_page` with the `image` cra
 WebP), downscaled to 4096 px and mipmapped; EMF/WMF and missing assets draw a grey placeholder. PDF pages draw their
 preview image or a labelled placeholder (no PDF rasterizer yet). `render_to_rgba` does not work on the web (it blocks
 on the readback).
+`cargo run --release -p oxnote-canvas --example bench -- <file> [page] [zoom]` prints upload, frame and readback
+times of a page in a 1920x1080 view; `--example adapters` lists the GPU adapters wgpu finds.
 
 The bundled font is Noto Sans (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1, `fonts/OFL.txt`). The
 OFL allows bundling the font with software under any license; the font files themselves stay under the OFL.

@@ -41,6 +41,15 @@ pub struct Canvas {
   renderer: Renderer,
   fonts: Fonts,
   scene: Option<Scene>,
+  /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
+  readback: Option<Readback>,
+}
+
+struct Readback {
+  texture: wgpu::Texture,
+  buffer: wgpu::Buffer,
+  size: (u32, u32),
+  row: u32,
 }
 
 impl Canvas {
@@ -58,6 +67,7 @@ impl Canvas {
       renderer: Renderer::new(device, queue, format),
       fonts: Fonts::new(options.system_fonts),
       scene: None,
+      readback: None,
     }
   }
 
@@ -153,33 +163,43 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
     size_px: (w, h),
     ..*view
   };
-  let texture = device.create_texture(&wgpu::TextureDescriptor {
-    label: Some("oxnote offscreen"),
-    size: wgpu::Extent3d {
-      width: w,
-      height: h,
-      depth_or_array_layers: 1,
-    },
-    mip_level_count: 1,
-    sample_count: 1,
-    dimension: wgpu::TextureDimension::D2,
-    format,
-    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-    view_formats: &[],
-  });
-  canvas.render(device, queue, &texture.create_view(&Default::default()), &view);
-  let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-  let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-    label: Some("oxnote readback"),
-    size: (row * h) as u64,
-    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-    mapped_at_creation: false,
-  });
+  if canvas.readback.as_ref().is_none_or(|r| r.size != (w, h)) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("oxnote offscreen"),
+      size: wgpu::Extent3d {
+        width: w,
+        height: h,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+      view_formats: &[],
+    });
+    let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+      label: Some("oxnote readback"),
+      size: (row * h) as u64,
+      usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+      mapped_at_creation: false,
+    });
+    canvas.readback = Some(Readback {
+      texture,
+      buffer,
+      size: (w, h),
+      row,
+    });
+  }
+  let rb = canvas.readback.take().expect("readback resources");
+  canvas.render(device, queue, &rb.texture.create_view(&Default::default()), &view);
+  let (texture, buffer, row) = (&rb.texture, &rb.buffer, rb.row);
   let mut encoder = device.create_command_encoder(&Default::default());
   encoder.copy_texture_to_buffer(
     texture.as_image_copy(),
     wgpu::TexelCopyBufferInfo {
-      buffer: &buffer,
+      buffer,
       layout: wgpu::TexelCopyBufferLayout {
         offset: 0,
         bytes_per_row: Some(row),
@@ -205,6 +225,7 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
     }
   }
   buffer.unmap();
+  canvas.readback = Some(rb);
   if bgra {
     for px in out.as_chunks_mut::<4>().0 {
       px.swap(0, 2);

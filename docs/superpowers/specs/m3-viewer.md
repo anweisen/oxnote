@@ -76,6 +76,11 @@ blocks on the readback (not on the web). CLI: `oxnote render <input> --page <n o
 - **Files:** an icon box with the file name.
 - No tile cache in M3: measured 200k segments in 3.8 ms GPU on an iGPU, re-rendered only on view change. Revisit if a
   real page misses 60 Hz.
+- Measured (2026-12-04, an Intel iGPU, Mesa Vulkan, 1920x1080, release, `--example bench`): the largest real page
+  seen (609k ink segments, 6k blocks) renders in 3.1 ms p50 per frame (render + GPU wait), 3.9 ms zoomed out to the
+  whole page; upload 23 ms (decoding large images can add 0.5 s). `render_to_rgba` at 1920x1080 costs 37 ms, of which
+  34 ms is the CPU reading the mapped buffer (uncached memory on this driver), so the readback host stays near the
+  spike's 34 ms.
 - Tests: golden-image tests through `render_to_rgba` with a tolerance, skipped when no adapter is available; CI
   installs Mesa lavapipe on Linux so they run there. Geometry and layout code is unit-tested without a GPU.
 
