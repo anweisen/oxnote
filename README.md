@@ -76,7 +76,7 @@ Known gaps:
 
 ## Commands
 
-Rust 1.89 or newer (edition 2024).
+Rust 1.92 or newer (edition 2024).
 
 ```sh
 cargo build
@@ -116,7 +116,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 
 | What | Where | Runs |
 |---|---|---|
-| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.89 |
+| unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.92 |
 | snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | store: OneNote samples round trip, conflict rules, torn/missing segments, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
@@ -189,7 +189,7 @@ Builds: Windows and macOS always build the app. On Linux GPUI needs the Wayland/
 (`libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev`), so the app is
 behind the `linux-gui` feature (`cargo run -p oxnote-desktop --features linux-gui`); without it the crate builds a
 stub binary, which keeps `cargo test --workspace` working on machines without them. GPUI is pinned to a Zed commit and
-built with Zed's toolchain (Rust 1.100 at that commit); the rest of the workspace keeps MSRV 1.89.
+built with Zed's toolchain (Rust 1.100 at that commit); the rest of the workspace keeps MSRV 1.92.
 
 ## License
 

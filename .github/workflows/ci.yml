@@ -57,11 +57,11 @@ jobs:
           retention-days: 7
 
   msrv:
-    name: rust 1.89 (MSRV)
+    name: rust 1.92 (MSRV)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@1.92
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: msrv

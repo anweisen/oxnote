@@ -1,0 +1,195 @@
+# M5: PDF documents
+
+Status: planned 2026-12-04; `oxnote-pdf` and the editor commands implemented on rdev, canvas rendering is the next
+step (see [Canvas integration](#canvas-integration-next-step)). Milestone M5 ("PDF documents"). Builds on the M1 model
+(`PdfDocument`, stable `PdfPageId`s, `Anchor::PdfPage`), M2 (`put_document`) and M4 (`oxnote-editor`). Library choice
+and measurements: `docs/research/pdf-rendering.md`.
+
+## Goal
+
+Insert a lecture PDF (up to about 1000 pages) into a page, write on its pages, replace it with an updated version
+during the semester without losing annotations, delete page ranges, and search its text. The PDF file is stored once
+as an immutable asset and never rewritten (user 2026-12-04: no `lopdf`); everything else is the `PdfDocument` page
+mapping.
+
+## Decisions
+
+### Placement: one oxnote page, pages stacked
+
+`insert_pdf` places the PDF's pages on the **current oxnote page, stacked vertically** from the insertion point with a
+gap of 12 pt, at their own size in points (A4 = 595 x 842 pt), one `PdfPage` block per PDF page, like a OneNote
+printout. One page per N PDF pages was rejected: a lecture is one document the user scrolls through, annotations and
+search are per document anyway, and splitting would multiply oxnote pages without solving the real limit, which is
+rendering, not block count. A 1000-page PDF is a column of about 854,000 pt; `f32` resolves 1/16 pt there, and ink on
+a page is stored relative to the page (anchored layers, below), so precision does not degrade with the page number. A
+host that wants a subset passes `pages: Some(range)`.
+
+What makes 1000 pages work is the canvas: only pages that intersect the viewport (plus a margin) are rendered, as
+textures in an LRU cache with a byte budget, as tiles at deep zoom, and never on the UI thread (see
+[Canvas integration](#canvas-integration-next-step)). 1000 pages at 1x would be 1.9 GB of RGBA; the cache holds tens.
+
+### Annotations are anchored to their PDF page
+
+A stroke whose first point lies on a (visible) PDF page block goes into that page's **annotation layer**: one ink
+block per PDF page with `anchor: PdfPage { page }` and position (0, 0), created on first use, stroke points relative
+to the page's top left. So annotations move with the page when pages are reflowed, survive a replace (the page id is
+kept) and are hidden with the page. Ink elsewhere still goes to the page-wide ink layer (M4).
+
+Unanchored content that lies completely inside a PDF page block (OneNote printouts import their ink this way, and
+content from before M5) is **adopted** before a replace or delete reflows pages: strokes of unanchored ink blocks move
+into the page's annotation layer, unanchored image, text and file blocks get `Anchor::PdfPage` with a relative
+position. Adoption is part of the same undo step.
+
+### Hidden, not deleted: `PdfDocument.removed`
+
+A page dropped by a replace (not in the new version) or deleted by the user is moved from `PdfDocument.pages` to
+`PdfDocument.removed: Vec<RemovedPdfPage { page, asset, reason }>`, recording the asset version it came from (assets
+are immutable, so it can still be rendered from there). Its `PdfPage` block and everything anchored to it stay in
+the store unchanged; renderers and hit testing skip them (`Notebook::is_pdf_page_removed`, `PdfDocument::is_removed`).
+Nothing is lost: undo puts the page back, a later UI can list removed pages with their annotations. The field is
+additive (`serde(default)`, omitted when empty), so older logs read unchanged, and the core `retain_pages` /
+`replace_asset` (which drop entries) stay for callers that want that. `removed` pages keep their id, so a later
+replace never reuses them.
+
+After hiding, the blocks of the same document below the hidden page on the same oxnote page move up by its height
+plus the gap (reflow), so the column has no hole; new pages from a replace are inserted after their predecessor and
+push the rest down. Reflow moves only `PdfPage` blocks of that document (their anchored annotations follow).
+
+### Page signatures are computed, not stored
+
+The replace alignment needs per-page signatures of the old and the new version. They are **recomputed from both
+assets** when a replace is planned, not stored in `PdfPage` or a sidecar asset:
+
+- the old asset is still in the store (immutable, content-addressed), so nothing is lost by not storing them;
+- shingle sets are hundreds of hashes per page: in `PdfPage` that would put megabytes into every `put_document` line
+  of a 1000-page document (the op replaces the whole document), and a sidecar asset would be one more synced file
+  per version for a value that is cheap to derive;
+- the cost is a one-time pass when the user replaces a PDF (measured below: text + dHash for both versions of a
+  1000-page PDF in about 1 to 2 s on a worker, shown with progress).
+
+If replaces become frequent, a local cache (outside the synced folder, like snapshots) keyed by asset hash can be
+added without a format change.
+
+A `PageSignature` is: page size (pt), word count, sorted 64-bit FNV-1a hashes of word bigrams (single words when a
+page has one word), a hash of the decoded content stream, and a 64-bit dHash of a 9x8 greyscale render.
+
+### Text for search
+
+`insert_pdf` extracts each page's text (`oxnote-pdf`: a `hayro_interpret::Device` that collects glyphs with
+`as_unicode()`, inserting spaces at gaps wider than 0.15 em and line breaks when the baseline moves) and stores it in
+`PdfPageContent.text` (`None` when empty). A replace updates the text of kept and changed pages. Search over it is
+M7; the text is already in the log, so every device has it.
+
+### Replace flow
+
+1. `Editor::replace_pdf_plan(document, new_bytes)` opens the old asset and the new bytes, computes signatures of all
+   old source pages and all new pages, aligns them and returns a `PdfReplacePlan` (no store change). The old side is
+   the whole old asset, not only the visible pages, so pages the user deleted are matched too and stay deleted
+   instead of coming back as "new".
+2. Alignment (`oxnote_pdf::align`): monotone sequence alignment (Needleman-Wunsch) maximizing the sum of
+   `similarity - 0.35` over matched pairs, gaps free, computed in a band around the diagonal of width
+   `|n - m| + 64` (1000 x 1000 pages = 130k similarities instead of 1M). Similarity: 1 for equal content hashes and
+   sizes; otherwise the Jaccard index of the bigram sets, and for pages with fewer than 20 words the mean of that and
+   the dHash similarity (`1 - hamming / 64`; dHash alone when one side has no text); times 0.8 when the page sizes
+   differ by more than 2 pt. Afterwards unmatched old and new pages with a similarity of at least 0.9 are paired
+   globally (moved pages).
+3. Plan entries in new order, removed ones at their old position: `Unchanged { old, new }` (similarity >= 0.9),
+   `Changed { old, new, similarity }` (matched below 0.9; flag for the user), `Inserted { new }`, `Removed { old }`.
+4. `Editor::apply_replace(plan, insert_new)` writes the new asset, then one undo step: adopt loose content, one
+   `put_document` (new asset, matched pages keep their ids with remapped `source_index`, size and text updated, removed
+   ones to `removed`, inserted ones get fresh ids when `insert_new`), the text and size changes of existing page
+   blocks, new blocks for inserted pages, and the reflow moves. With `insert_new = false` new pages are not added
+   (they stay unreferenced pages of the asset, as the model already allows).
+
+### Delete page ranges
+
+`Editor::delete_pdf_pages(document, range)` takes source indices of the current asset (what the UI labels as page
+numbers): matching logical pages move to `removed` with reason `Deleted`, blocks below move up; one undo step.
+
+## Crate `oxnote-pdf` (new, wasm32)
+
+Depends on `oxnote-core` and `hayro` (which brings `hayro-syntax` and `hayro-interpret`; nothing else).
+
+```rust
+pub trait PdfBackend: Send + Sync {
+  fn open(&self, bytes: Vec<u8>) -> Result<Box<dyn PdfFile>, PdfError>;
+}
+pub trait PdfFile: Send + Sync {
+  fn page_count(&self) -> u32;
+  fn page_size(&self, index: u32) -> Result<Size, PdfError>;          // points, after rotation and crop box
+  fn render(&self, index: u32, request: &RenderRequest) -> Result<Bitmap, PdfError>;
+  fn text(&self, index: u32) -> Result<String, PdfError>;
+  fn content_hash(&self, index: u32) -> Result<u64, PdfError>;
+}
+pub struct Hayro;                                                       // the default backend
+pub fn open(bytes: Vec<u8>) -> Result<Box<dyn PdfFile>, PdfError>;      // Hayro
+pub struct RenderRequest { pub scale: f32, pub region: Option<Rect>, pub background: [u8; 4] }
+pub struct Bitmap { pub width: u32, pub height: u32, pub rgba: Vec<u8> }  // premultiplied RGBA8, tightly packed
+```
+
+- `region` is a rectangle of the page in points (y down, origin top left); the bitmap covers it at `scale` pixels per
+  point (`ceil`), which is how tiles are rendered. Bitmaps larger than 16384 px on a side or 64 Mpx are refused
+  (`PdfError::TooLarge`) instead of allocating.
+- Errors are values: `Invalid`, `Encrypted`, `NoSuchPage`, `TooLarge`, `Panicked`. hayro forbids unsafe code but can
+  panic on malformed input (indexing, arithmetic), so every call into it runs under `catch_unwind` on native targets.
+  On wasm32 a panic aborts the module (as with the importer); the web host should run `oxnote-pdf` in a worker.
+- A `PdfFile` is `Send + Sync`: the host opens it once and renders from worker threads. hayro's `RenderCache` is not
+  `Send` and borrows the document, so each call builds its own (font parsing is repeated per call; measured below).
+- `signature::{PageSignature, signature, signatures, similarity}`, `align::{align, ReplacePlan, PlanEntry}`, and
+  `ReplacePlan::apply(&PdfDocument, new_asset, new_sizes, insert_new) -> Applied { document, inserted }`.
+- A pdfium backend can implement `PdfBackend` later on desktop if real PDFs show hayro gaps; nothing above it changes.
+- No cancellation inside hayro: a host drops results of renders it no longer needs; time budgets are an open issue.
+
+## Editor (additive)
+
+- `insert_pdf(bytes, at, PdfInsert { file_name, title, pages }) -> PdfInserted { document, blocks }`: asset,
+  `put_document`, one `PdfPage` block per page with its text, one undo step (undo deletes the blocks; the document
+  record stays, unreferenced, as the store has no delete for documents).
+- `replace_pdf_plan(document, new_bytes) -> PdfReplacePlan` and `apply_replace(plan, insert_new)`.
+- `delete_pdf_pages(document, range)`.
+- Strokes on a PDF page go to its annotation layer (see above); eraser, lasso and selection skip removed pages and
+  what is anchored to them.
+- Undo: a new internal change kind for documents (`put_document` with the previous version), checked like blocks:
+  if another device changed the document since, undo leaves it alone.
+
+## Canvas integration (next step)
+
+For the session or agent that does the canvas and desktop side; nothing of this is implemented yet.
+
+- `oxnote-canvas` gets PDF pages through a trait it owns, so the canvas does not depend on hayro:
+  `trait PdfPages: Send + Sync { fn page_size(&self, asset, index) -> Option<Size>; fn render(&self, asset, index,
+  &RenderRequest) -> Result<Bitmap, _>; }`, implemented by the host over `oxnote_pdf::PdfFile`s it opened from the
+  store's assets (one open file per asset, kept while a page shows it).
+- Per frame the canvas computes the wanted tiles of visible PDF page blocks (resolved through
+  `Notebook::resolve_pdf_page`; blocks of removed pages and blocks anchored to them are skipped):
+  key `(asset, source_index, scale bucket, tile x, tile y)`, scale bucket = the next power of two of
+  `zoom * display scale` (0.25x to 8x), tiles of 512 x 512 px; a page smaller than one tile at its bucket is one
+  "tile". Plus a 0.25x thumbnail per visible page, kept longer.
+- Missing tiles are requested from the host (`canvas.take_pdf_requests()`), which renders them on a worker pool
+  (native: a few `std::thread`s with a channel, newest requests first, stale ones dropped; web: a Web Worker) and
+  hands results back (`canvas.set_pdf_tile(key, bitmap)`), then requests a redraw. Until a tile arrives the canvas
+  draws the best texture it has for that area (a lower bucket or the thumbnail, scaled), else the existing
+  placeholder.
+- Textures live in an LRU with a byte budget (default 256 MB on desktop, less on iPad/web), evicting tiles not drawn
+  in the last frames first; thumbnails count against a separate small budget.
+- The preview image of imported printouts stays the fallback when no PDF renderer is available.
+
+## Measurements
+
+See the commits of `oxnote-pdf` and its examples; numbers are filled in as measured (`cargo run --release -p
+oxnote-pdf --example pdf_bench -- <file.pdf>`).
+
+## Tests
+
+- Fixtures are generated by a small PDF writer in the tests (`oxnote_pdf::testpdf`, hidden from docs) and committed
+  under `testdata/pdf/` (own work, CC0, see `testdata/README.md`); a test checks the committed files equal the
+  generator output. A v1/v2 lecture pair has inserted, changed, removed and recompiled (renamed font resources)
+  pages, so content hashes differ on every page as with LaTeX.
+- `oxnote-pdf`: page count and sizes (rotation, crop box), render non-blank at the expected size, region render
+  equals the matching crop of a full render, text extraction (spaces from gaps and from `TJ` offsets, line breaks),
+  signatures, alignment on the fixture pair and on seeded random edit sequences of synthetic signatures (expected
+  alignment known), malformed and truncated input return errors.
+- Editor: insert -> store -> reopen equality, annotation layer per page, replace (plan contents, kept annotations,
+  hidden removed pages, inserted blocks, reflow), delete ranges, undo/redo of each, reopen equality.
+- Fuzz target `pdf_open`: arbitrary bytes through open, page sizes and text never panic.
+- CI: the wasm32 job builds `oxnote-pdf`; MSRV job on 1.92.
