@@ -216,7 +216,7 @@ drives it and `import -window root` takes screenshots. That is how the editing a
 ## Web viewer
 
 ```sh
-sh scripts/build-web.sh                      # release build of crates/oxnote-web into web/pkg (wasm-bindgen-cli needed)
+sh scripts/build-web.sh                      # crates/oxnote-web into web/pkg (profile `web`: size, LTO; wasm-bindgen-cli needed)
 cd web && <any static file server>           # then open index.html; add ?webgl to force WebGL2
 ```
 

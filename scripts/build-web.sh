@@ -4,7 +4,7 @@
 #   cargo install wasm-bindgen-cli --version <version> --locked
 set -eu
 cd "$(dirname "$0")/.."
-profile=${PROFILE:-release}
+profile=${PROFILE:-web}
 cargo build -p oxnote-web --target wasm32-unknown-unknown --profile "$profile"
 dir=$profile
 [ "$profile" = dev ] && dir=debug

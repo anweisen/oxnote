@@ -45,3 +45,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 git = "https://github.com/msiemens/onenote.rs"
 rev = "0f4c8417c8b0c1773096ca241918910157abbfe3"
 default-features = false
+
+# the web viewer's wasm: smaller download, slower build (scripts/build-web.sh)
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
