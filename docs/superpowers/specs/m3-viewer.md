@@ -127,15 +127,20 @@ memory from OneNote: 6093 blocks, 615k ink points. Each frame re-renders the who
 
 | | child window (DX12, Mailbox) | `--readback` |
 |---|---|---|
-| page switch to the largest page (`set_page` + first frame, GPU idle), p50 / p95 | 102 / 197 ms | 93 / 98 ms |
-| frame while panning and zooming (view change + render + GPU idle), p50 / p95 | 12.3 / 18.4 ms | 19.6 / 22.3 ms |
-| frame interval while animating, p50 / p95 | 16.8 / 21.5 ms | 22.3 / 25.4 ms |
-| first page after start (GPU and font setup) | 0.5 s warm, up to 6 s cold | 0.6 s warm |
+| page switch to the largest page (click to first frame showing it, GPU idle), p50 / p95 | 105 / 158 ms | 107 / 143 ms |
+| of which `PagePreparer::prepare` on the worker, p50 | 50 ms | 55 ms |
+| frame while panning and zooming (view change + render + GPU idle), p50 / p95 | 12.4 / 17.9 ms | 18.6 / 20.9 ms |
+| frame interval while animating, p50 / p95 | 16.8 / 19.9 ms | 21.5 / 23.8 ms |
+| from process start: window painted | 79 ms | 416 ms (GPU setup in the first paint) |
+| from process start: first page shown (incl. import) | 19.8 s | 19.7 s |
 
 - The largest page holds 60 Hz with the child window host and misses it slightly with readback (copy and BGRA
   swizzle on the CPU); no tile cache needed for M3.
-- Importing that notebook (`.onetoc2`, 1.8 GB folder with media) takes 21 to 28 s before the window shows; a
-  notebook folder (`oxnote-store`) or a background import would fix this, not M3.
+- Loading and page preparation run off the UI thread (2026-12-04): the window paints in under 0.5 s and stays
+  responsive during the 18 to 28 s import of that notebook (`.onetoc2`, 1.8 GB folder with media; a notebook folder
+  opens faster). The UI thread still runs `set_prepared` (buffer and texture upload) and the first render, about
+  half of a page switch on this page. The previous page stays visible until the new one is uploaded; requests the user
+  already clicked away from are skipped on the worker or dropped when they arrive.
 - Checked by hand: tree with groups, sections and indented sub-pages; ink and text pages from the repo fixtures and the
   real notebook; wheel pan; the zoom badge drawn by GPUI over the child window (cutout); closing the window tears down
   surface, child and GPUI without hanging.
