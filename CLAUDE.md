@@ -19,7 +19,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 | `tools/onenote-harness/README.md` | testing anything that reads or writes `.one` (importer, export), the probe format, running OneNote as oracle |
 | `docs/research/ui-rendering.md` | GPUI, wgpu, winit, pen input, iPad shell, web target |
 | `docs/research/tooling-legal-naming.md` | xtool/iOS builds, legal basis, the name, latency figures |
-| `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone |
+| `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone; `specs/m2-store.md` for anything in `oxnote-store`, the notebook folder format or sync |
 | `testdata/README.md` | adding or fetching OneNote sample files |
 
 ## Workflow
@@ -40,7 +40,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 - (2026-12-03) MSRV 1.88 (let chains; CI caught the old 1.85 claim). `cargo-deny` enforces dependency licenses (`deny.toml`).
 - (2026-12-03) License: `MIT OR Apache-2.0` (Rust convention, permissive, Apache adds a patent grant). New dependencies must be compatible; MPL-2.0 (onenote_parser) is fine as a dependency.
 - (2026-12-03) Sync is decentralized and self-hostable, no oxnote server or account: notebooks live in a plain folder that any sync tool can carry (OneDrive, iCloud Drive, Nextcloud, Syncthing, network share). Sync clients do not merge files, so each device writes only its own append-only operation logs and assets are immutable files named by hash; every device merges all logs (CRDT on stable IDs). This constrains the M2 store layout. A self-hosted relay may come later but is never required.
-- Storage format (own vs native `.one` vs hybrid): **open**, M2, decided by the rule: native/hybrid only if write experiments pass on 3 real notebooks without repair prompts or data loss, else own format. First harness runs (2026-12-03, `docs/research/onenote-write-experiments.md`): OfficeIMO output crashes OneNote on tables, loses image + ink, is rewritten by OneNote on open, re-saved TOCs are discarded, and OfficeIMO cannot read current OneNote files. One real notebook (1.75 GB): OfficeIMO refuses to re-save it (ink not reproducible); `onenote_parser` 2.1.0 failed on 3 of 6 sections; upstream `0f4c841` reads all and matches OneNote exactly. Two more real notebooks pending. Evidence: web importer deprecated (2025-06); Graph cannot create ink per current docs; `.one` writers exist (OfficeIMO.OneNote, MIT, .NET, claims OneNote-tested, unconfirmed; Aspose.Note commercial); OneNote has no PDF link or layer concept, so PDF features would be flattened on export back.
+- (2026-12-04) **Storage format: own folder format, `.one` is import-only** (M2). Rule was: native/hybrid only if `.one` writing passes on 3 real notebooks without repair or data loss. It cannot: the only open writer (OfficeIMO) crashes OneNote on tables, loses image + ink, breaks re-saved notebooks and refuses to re-save a real one; an own writer means MS-ONESTORE + FSSHTTPB writing; Graph cannot create ink; OneNote has no PDF-document or anchor concept. Evidence: `docs/research/onenote-write-experiments.md`. Layout, op log and merge rules: `docs/superpowers/specs/m2-store.md` (per-device append-only JSONL logs, hash-named assets, replay in Lamport order = deterministic LWW; per-character text merge deferred to M6).
 
 ## Gotchas
 
