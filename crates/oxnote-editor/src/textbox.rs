@@ -1,0 +1,438 @@
+//! The text box being typed into: an in-memory copy of its content with caret and selection. Only top-level
+//! paragraphs take the caret; tables and inline objects between them are kept (and removed by a selection that spans
+//! them).
+
+use oxnote_core::{BlockId, PageId, Paragraph, Point, TextContent, TextItem, TextStyle};
+
+use crate::text;
+
+/// Caret position: index of a paragraph in the block's top-level items, and a character offset in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextPos {
+  pub item: usize,
+  pub offset: usize,
+}
+
+impl TextPos {
+  pub fn new(item: usize, offset: usize) -> Self {
+    Self { item, offset }
+  }
+}
+
+/// Caret movements the editor handles itself. Up/down and line-wise home/end need the layout: the host computes the
+/// target and calls [`crate::Editor::text_set_caret`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Motion {
+  Left,
+  Right,
+  /// Start of the paragraph.
+  Home,
+  /// End of the paragraph.
+  End,
+  DocStart,
+  DocEnd,
+}
+
+/// What the host draws for the active text box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextCaret {
+  pub block: BlockId,
+  pub caret: TextPos,
+  /// The other end of the selection, if any.
+  pub anchor: Option<TextPos>,
+  /// Style that typed text gets (toolbar state).
+  pub style: TextStyle,
+}
+
+#[derive(Clone, Debug)]
+pub struct TextBox {
+  pub block: BlockId,
+  pub page: PageId,
+  /// Whether the block exists in the store (false for a box clicked into existence and not written yet).
+  pub stored: bool,
+  pub pos: String,
+  pub position: Point,
+  pub content: TextContent,
+  pub caret: TextPos,
+  pub anchor: Option<TextPos>,
+  /// Style toggled with nothing selected, for the next typed text; reset when the caret moves.
+  pub typing: Option<TextStyle>,
+  pub dirty: bool,
+  pub last_edit: i64,
+}
+
+impl TextBox {
+  pub fn new(block: BlockId, page: PageId, stored: bool, pos: String, position: Point, content: TextContent) -> Self {
+    let mut t = Self {
+      block,
+      page,
+      stored,
+      pos,
+      position,
+      content,
+      caret: TextPos::default(),
+      anchor: None,
+      typing: None,
+      dirty: false,
+      last_edit: 0,
+    };
+    if !t.content.items.iter().any(|i| matches!(i, TextItem::Paragraph(_))) {
+      t.content.items.push(TextItem::Paragraph(Paragraph::default()));
+    }
+    t.motion(Motion::DocEnd, false);
+    t
+  }
+
+  fn is_para(&self, i: usize) -> bool {
+    matches!(self.content.items.get(i), Some(TextItem::Paragraph(_)))
+  }
+
+  fn para(&self, i: usize) -> &Paragraph {
+    match &self.content.items[i] {
+      TextItem::Paragraph(p) => p,
+      _ => unreachable!("caret positions are on paragraphs"),
+    }
+  }
+
+  fn para_mut(&mut self, i: usize) -> &mut Paragraph {
+    match &mut self.content.items[i] {
+      TextItem::Paragraph(p) => p,
+      _ => unreachable!("caret positions are on paragraphs"),
+    }
+  }
+
+  fn prev_para(&self, i: usize) -> Option<usize> {
+    (0..i).rev().find(|&j| self.is_para(j))
+  }
+
+  fn next_para(&self, i: usize) -> Option<usize> {
+    (i + 1..self.content.items.len()).find(|&j| self.is_para(j))
+  }
+
+  /// `pos` moved onto the nearest paragraph and into its text.
+  pub fn clamp(&self, pos: TextPos) -> TextPos {
+    let item = if self.is_para(pos.item) {
+      pos.item
+    } else {
+      self
+        .prev_para(pos.item.min(self.content.items.len()))
+        .or_else(|| self.next_para(pos.item))
+        .unwrap_or(0)
+    };
+    TextPos::new(item, pos.offset.min(text::len(self.para(item))))
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.content.items.iter().all(|i| match i {
+      TextItem::Paragraph(p) => p.runs.iter().all(|r| r.text.is_empty()),
+      _ => false,
+    })
+  }
+
+  /// The selected range, ordered, if it is not empty.
+  pub fn selection(&self) -> Option<(TextPos, TextPos)> {
+    let a = self.anchor?;
+    (a != self.caret).then(|| (a.min(self.caret), a.max(self.caret)))
+  }
+
+  pub fn caret_style(&self) -> TextStyle {
+    self
+      .typing
+      .clone()
+      .unwrap_or_else(|| text::style_at(self.para(self.caret.item), self.caret.offset))
+  }
+
+  pub fn set_caret(&mut self, pos: TextPos, extend: bool) {
+    let pos = self.clamp(pos);
+    if extend {
+      self.anchor.get_or_insert(self.caret);
+    } else {
+      self.anchor = None;
+    }
+    self.caret = pos;
+    self.typing = None;
+  }
+
+  pub fn motion(&mut self, m: Motion, extend: bool) {
+    if !extend
+      && matches!(m, Motion::Left | Motion::Right)
+      && let Some((a, b)) = self.selection()
+    {
+      self.set_caret(if m == Motion::Left { a } else { b }, false);
+      return;
+    }
+    let c = self.caret;
+    let len = text::len(self.para(c.item));
+    let target = match m {
+      Motion::Left if c.offset > 0 => TextPos::new(c.item, c.offset - 1),
+      Motion::Left => self
+        .prev_para(c.item)
+        .map_or(c, |p| TextPos::new(p, text::len(self.para(p)))),
+      Motion::Right if c.offset < len => TextPos::new(c.item, c.offset + 1),
+      Motion::Right => self.next_para(c.item).map_or(c, |n| TextPos::new(n, 0)),
+      Motion::Home => TextPos::new(c.item, 0),
+      Motion::End => TextPos::new(c.item, len),
+      Motion::DocStart => TextPos::new(self.first_para().unwrap_or(0), 0),
+      Motion::DocEnd => {
+        let last = self.prev_para(self.content.items.len()).unwrap_or(0);
+        TextPos::new(last, usize::MAX)
+      }
+    };
+    self.set_caret(target, extend);
+  }
+
+  fn first_para(&self) -> Option<usize> {
+    (0..self.content.items.len()).find(|&j| self.is_para(j))
+  }
+
+  /// Removes the selection; false if there was none.
+  pub fn delete_selection(&mut self) -> bool {
+    let Some((a, b)) = self.selection() else {
+      self.anchor = None;
+      return false;
+    };
+    if a.item == b.item {
+      text::delete(self.para_mut(a.item), a.offset, b.offset);
+    } else {
+      let tail = text::split_off(self.para_mut(b.item), b.offset);
+      let first = self.para_mut(a.item);
+      text::split_off(first, a.offset);
+      text::append(first, tail);
+      self.content.items.drain(a.item + 1..=b.item);
+    }
+    self.caret = a;
+    self.anchor = None;
+    true
+  }
+
+  pub fn insert(&mut self, s: &str) {
+    self.delete_selection();
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    for (i, line) in s.split('\n').enumerate() {
+      if i > 0 {
+        self.enter();
+      }
+      let line: String = line.chars().filter(|c| !c.is_control() || *c == '\t').collect();
+      if line.is_empty() {
+        continue;
+      }
+      let style = self.caret_style();
+      let c = self.caret;
+      text::insert(self.para_mut(c.item), c.offset, &line, &style);
+      self.caret.offset += line.chars().count();
+    }
+  }
+
+  pub fn enter(&mut self) {
+    self.delete_selection();
+    let c = self.caret;
+    let style = self.typing.take();
+    let p = self.para_mut(c.item);
+    let mut next = text::successor(p);
+    next.runs = text::split_off(p, c.offset);
+    self.content.items.insert(c.item + 1, TextItem::Paragraph(next));
+    self.caret = TextPos::new(c.item + 1, 0);
+    self.typing = style;
+  }
+
+  pub fn backspace(&mut self) {
+    if self.delete_selection() {
+      return;
+    }
+    let c = self.caret;
+    if c.offset > 0 {
+      text::delete(self.para_mut(c.item), c.offset - 1, c.offset);
+      self.caret.offset -= 1;
+    } else if c.item > 0 && self.is_para(c.item - 1) {
+      self.join(c.item - 1);
+    }
+    self.typing = None;
+  }
+
+  pub fn delete_forward(&mut self) {
+    if self.delete_selection() {
+      return;
+    }
+    let c = self.caret;
+    if c.offset < text::len(self.para(c.item)) {
+      text::delete(self.para_mut(c.item), c.offset, c.offset + 1);
+    } else if self.is_para(c.item + 1) {
+      self.join(c.item);
+    }
+    self.typing = None;
+  }
+
+  /// Appends paragraph `i + 1` to paragraph `i`; the caret goes to the seam.
+  fn join(&mut self, i: usize) {
+    let TextItem::Paragraph(next) = self.content.items.remove(i + 1) else {
+      unreachable!("checked by the callers")
+    };
+    let p = self.para_mut(i);
+    let seam = text::len(p);
+    text::append(p, next.runs);
+    self.caret = TextPos::new(i, seam);
+    self.anchor = None;
+  }
+
+  pub fn selected_text(&self) -> Option<String> {
+    let (a, b) = self.selection()?;
+    let mut out = String::new();
+    for i in a.item..=b.item {
+      if !self.is_para(i) {
+        continue;
+      }
+      let p = self.para(i);
+      let from = if i == a.item { a.offset } else { 0 };
+      let to = if i == b.item { b.offset } else { text::len(p) };
+      if i != a.item {
+        out.push('\n');
+      }
+      out.push_str(&text::slice(p, from, to));
+    }
+    Some(out)
+  }
+
+  /// Bold or italic: on the selection (all set -> clear, else set), or for the next typed text.
+  pub fn toggle(&mut self, get: fn(&TextStyle) -> bool, set: fn(&mut TextStyle, bool)) {
+    let Some((a, b)) = self.selection() else {
+      let mut s = self.caret_style();
+      let v = !get(&s);
+      set(&mut s, v);
+      self.typing = Some(s);
+      return;
+    };
+    let range = |i: usize, p: &Paragraph| {
+      (
+        if i == a.item { a.offset } else { 0 },
+        if i == b.item { b.offset } else { text::len(p) },
+      )
+    };
+    let paras: Vec<usize> = (a.item..=b.item).filter(|&i| self.is_para(i)).collect();
+    let all_set = paras.iter().all(|&i| {
+      let p = self.para(i);
+      let (x, y) = range(i, p);
+      x >= y || text::all(p, x, y, get)
+    });
+    for i in paras {
+      let (x, y) = range(i, self.para(i));
+      text::restyle(self.para_mut(i), x, y, &|s| set(s, !all_set));
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use oxnote_core::TextRun;
+
+  fn tb(paras: &[&str]) -> TextBox {
+    let items = paras
+      .iter()
+      .map(|t| {
+        TextItem::Paragraph(Paragraph {
+          runs: vec![TextRun::plain(*t)],
+          ..Default::default()
+        })
+      })
+      .collect();
+    TextBox::new(
+      BlockId::new(),
+      PageId::new(),
+      true,
+      "a0".into(),
+      Point::ZERO,
+      TextContent { items },
+    )
+  }
+
+  fn texts(t: &TextBox) -> Vec<String> {
+    t.content
+      .items
+      .iter()
+      .map(|i| match i {
+        TextItem::Paragraph(p) => p.plain_text(),
+        _ => "#".into(),
+      })
+      .collect()
+  }
+
+  #[test]
+  fn typing_enter_backspace() {
+    let mut t = tb(&[]);
+    assert_eq!(t.caret, TextPos::new(0, 0));
+    t.insert("hello");
+    t.enter();
+    t.insert("world");
+    assert_eq!(texts(&t), ["hello", "world"]);
+    t.motion(Motion::Home, false);
+    t.backspace();
+    assert_eq!(texts(&t), ["helloworld"]);
+    assert_eq!(t.caret, TextPos::new(0, 5));
+    t.insert("\r\na\nb");
+    assert_eq!(texts(&t), ["hello", "a", "bworld"]);
+    t.motion(Motion::DocStart, false);
+    t.motion(Motion::End, false);
+    t.delete_forward();
+    assert_eq!(texts(&t), ["helloa", "bworld"]);
+  }
+
+  #[test]
+  fn selection_across_paragraphs_and_objects() {
+    let mut t = tb(&["one", "two", "three"]);
+    t.content.items.insert(2, TextItem::Image(Default::default()));
+    t.set_caret(TextPos::new(0, 1), false);
+    t.set_caret(TextPos::new(3, 2), true);
+    assert_eq!(t.selected_text().as_deref(), Some("ne\ntwo\nth"));
+    t.insert("X");
+    assert_eq!(texts(&t), ["oXree"]);
+    t.motion(Motion::DocEnd, false);
+    t.motion(Motion::Left, true);
+    t.motion(Motion::Left, true);
+    assert_eq!(t.selected_text().as_deref(), Some("ee"));
+    t.motion(Motion::Left, false);
+    assert_eq!((t.caret, t.anchor), (TextPos::new(0, 3), None));
+  }
+
+  #[test]
+  fn arrows_cross_paragraphs() {
+    let mut t = tb(&["ab", "c"]);
+    t.set_caret(TextPos::new(0, 2), false);
+    t.motion(Motion::Right, false);
+    assert_eq!(t.caret, TextPos::new(1, 0));
+    t.motion(Motion::Left, false);
+    assert_eq!(t.caret, TextPos::new(0, 2));
+    t.motion(Motion::DocEnd, false);
+    t.motion(Motion::Right, false);
+    assert_eq!(t.caret, TextPos::new(1, 1));
+    assert_eq!(t.clamp(TextPos::new(9, 9)), TextPos::new(1, 1));
+  }
+
+  #[test]
+  fn bold_toggles() {
+    let mut t = tb(&["hello"]);
+    t.set_caret(TextPos::new(0, 1), false);
+    t.set_caret(TextPos::new(0, 3), true);
+    let get: fn(&TextStyle) -> bool = |s| s.bold;
+    let set: fn(&mut TextStyle, bool) = |s, v| s.bold = v;
+    t.toggle(get, set);
+    let TextItem::Paragraph(p) = &t.content.items[0] else {
+      panic!()
+    };
+    assert_eq!(p.runs.len(), 3);
+    assert!(p.runs[1].style.bold && p.runs[1].text == "el");
+    t.toggle(get, set);
+    let TextItem::Paragraph(p) = &t.content.items[0] else {
+      panic!()
+    };
+    assert_eq!(p.runs.len(), 1);
+    t.motion(Motion::End, false);
+    t.toggle(get, set);
+    t.insert("!");
+    t.insert("?");
+    let TextItem::Paragraph(p) = &t.content.items[0] else {
+      panic!()
+    };
+    assert_eq!(p.runs[1].text, "!?");
+    assert!(p.runs[1].style.bold);
+  }
+}

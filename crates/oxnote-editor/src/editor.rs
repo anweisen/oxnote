@@ -1,0 +1,1398 @@
+use std::collections::{HashMap, HashSet};
+
+use oxnote_core::{
+  Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, Page, PageId,
+  Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
+};
+use oxnote_ink::{InkStyle, PointerKind, Sample, StrokeBuilder, StrokeIndex, WetStroke, lasso_selects};
+use oxnote_store::state::State;
+use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, key_between, ops_for_notebook};
+
+use crate::TEXT_COMMIT_MS;
+use crate::change::{Change, Placed, inverse};
+use crate::geom;
+use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
+
+/// Points per image pixel at 96 dpi, the size an inserted image gets before it is scaled to fit.
+const PT_PER_PX: f32 = 0.75;
+/// Radius around a tap that selects a stroke, points.
+const TAP_RADIUS: f32 = 3.0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum EditorError {
+  #[error(
+    "this notebook is open read-only (a OneNote file opened directly); import it into an .oxnote folder to edit it"
+  )]
+  ReadOnly,
+  #[error("no page is open")]
+  NoPage,
+  #[error("page {0} does not exist")]
+  NoSuchPage(PageId),
+  #[error("no text box is being edited")]
+  NoText,
+  #[error(transparent)]
+  Store(#[from] StoreError),
+  #[error(transparent)]
+  Key(#[from] KeyError),
+}
+
+/// What the pointer does. The eraser end of a pen always erases.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tool {
+  #[default]
+  Pen,
+  Pencil,
+  Highlighter,
+  /// Removes every stroke it touches.
+  Eraser,
+  /// Draw around strokes and blocks to select them, tap one to select it, drag inside the selection to move it.
+  Lasso,
+  /// Click to create a text box or to edit one.
+  Text,
+}
+
+impl Tool {
+  fn ink(self) -> Option<InkTool> {
+    match self {
+      Tool::Pen => Some(InkTool::Pen),
+      Tool::Pencil => Some(InkTool::Pencil),
+      Tool::Highlighter => Some(InkTool::Highlighter),
+      Tool::Eraser | Tool::Lasso | Tool::Text => None,
+    }
+  }
+}
+
+/// A selected thing: a whole block, or one stroke of an ink block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Item {
+  Block(BlockId),
+  Stroke(BlockId, StrokeId),
+}
+
+/// What changed on the open page since the last [`Editor::take_delta`], so the canvas can update incrementally.
+/// A replaced stroke (moved, undone move) shows up as removed and added.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageDelta {
+  /// Prepare the whole page again (page switched, remote changes arrived).
+  pub reload: bool,
+  /// Strokes in block coordinates (add the block's origin).
+  pub added_strokes: Vec<(BlockId, Stroke)>,
+  pub removed_strokes: Vec<(BlockId, StrokeId)>,
+  /// Blocks created, changed or deleted, also the text box being typed into ([`Editor::block`] has the current
+  /// content). Changes of ink blocks' strokes are reported as strokes only.
+  pub changed_blocks: Vec<BlockId>,
+}
+
+impl PageDelta {
+  pub fn is_empty(&self) -> bool {
+    *self == PageDelta::default()
+  }
+}
+
+enum Source<S: Storage, C: Storage> {
+  Store(Box<Store<S, C>>),
+  ReadOnly { state: Box<State>, notebook: NotebookId },
+}
+
+enum Gesture {
+  Ink(StrokeBuilder),
+  Erase(Point),
+  Lasso(Vec<Point>),
+  Drag { start: Point, offset: Point },
+}
+
+/// Blocks of the open page in drawing order with their page origins.
+struct PageCache {
+  order: Vec<BlockId>,
+  origins: HashMap<BlockId, Point>,
+}
+
+/// One editing session over a notebook. Time is an input: call [`Editor::tick`] with a monotonic clock in ms before
+/// forwarding events and from a timer while [`Editor::needs_tick`] (text is written after a 500 ms pause).
+pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
+  source: Source<S, C>,
+  page: Option<PageId>,
+  tool: Tool,
+  styles: HashMap<InkTool, InkStyle>,
+  eraser_radius: f32,
+  now: i64,
+  undo: Vec<Vec<Change>>,
+  redo: Vec<Vec<Change>>,
+  /// Changes of the eraser gesture in progress, one undo step at pointer up.
+  pending: Vec<Change>,
+  ink_layers: HashMap<PageId, BlockId>,
+  cache: Option<PageCache>,
+  index: Option<StrokeIndex<(BlockId, StrokeId)>>,
+  gesture: Option<Gesture>,
+  selection: Vec<Item>,
+  text: Option<TextBox>,
+  delta: PageDelta,
+  bounds: HashMap<BlockId, Rect>,
+}
+
+impl<S: Storage, C: Storage> Editor<S, C> {
+  pub fn new(store: Store<S, C>) -> Self {
+    Self::with_source(Source::Store(Box::new(store)))
+  }
+
+  fn with_source(source: Source<S, C>) -> Self {
+    Self {
+      source,
+      page: None,
+      tool: Tool::Pen,
+      styles: HashMap::new(),
+      eraser_radius: 4.0,
+      now: 0,
+      undo: Vec::new(),
+      redo: Vec::new(),
+      pending: Vec::new(),
+      ink_layers: HashMap::new(),
+      cache: None,
+      index: None,
+      gesture: None,
+      selection: Vec::new(),
+      text: None,
+      delta: PageDelta::default(),
+      bounds: HashMap::new(),
+    }
+  }
+
+  pub fn is_read_only(&self) -> bool {
+    matches!(self.source, Source::ReadOnly { .. })
+  }
+
+  pub fn store(&self) -> Option<&Store<S, C>> {
+    match &self.source {
+      Source::Store(s) => Some(s),
+      Source::ReadOnly { .. } => None,
+    }
+  }
+
+  /// The store, e.g. to write a snapshot. Edits made through it bypass the undo history: call [`Editor::refresh`]
+  /// afterwards.
+  pub fn store_mut(&mut self) -> Option<&mut Store<S, C>> {
+    match &mut self.source {
+      Source::Store(s) => Some(s),
+      Source::ReadOnly { .. } => None,
+    }
+  }
+
+  /// Ends the session: pending text is written first.
+  pub fn into_store(mut self) -> Result<Option<Store<S, C>>, EditorError> {
+    self.text_blur()?;
+    Ok(match self.source {
+      Source::Store(s) => Some(*s),
+      Source::ReadOnly { .. } => None,
+    })
+  }
+
+  pub fn state(&self) -> &State {
+    match &self.source {
+      Source::Store(s) => s.state(),
+      Source::ReadOnly { state, .. } => state,
+    }
+  }
+
+  /// The whole notebook as stored (without unwritten text; see [`Editor::page`]).
+  pub fn notebook(&self) -> Notebook {
+    match &self.source {
+      Source::Store(s) => s.notebook(),
+      Source::ReadOnly { state, notebook } => state.materialize(*notebook),
+    }
+  }
+
+  fn writable(&self) -> Result<(), EditorError> {
+    match self.is_read_only() {
+      true => Err(EditorError::ReadOnly),
+      false => Ok(()),
+    }
+  }
+
+  fn apply_ops(&mut self, ops: Vec<Op>) -> Result<(), EditorError> {
+    if ops.is_empty() {
+      return Ok(());
+    }
+    match &mut self.source {
+      Source::Store(s) => Ok(s.apply(ops, self.now)?),
+      Source::ReadOnly { .. } => Err(EditorError::ReadOnly),
+    }
+  }
+
+  // ---- clock, page, tools
+
+  /// Advance the clock (ms, monotonic); writes the text box once typing paused for [`TEXT_COMMIT_MS`].
+  pub fn tick(&mut self, now_ms: i64) -> Result<(), EditorError> {
+    self.now = now_ms;
+    if let Some(t) = &self.text
+      && t.dirty
+      && now_ms - t.last_edit >= TEXT_COMMIT_MS
+    {
+      self.commit_text(false)?;
+    }
+    Ok(())
+  }
+
+  /// Whether text waits to be written, so the host should keep calling [`Editor::tick`].
+  pub fn needs_tick(&self) -> bool {
+    self.text.as_ref().is_some_and(|t| t.dirty)
+  }
+
+  pub fn page_id(&self) -> Option<PageId> {
+    self.page
+  }
+
+  /// Switch to a page: text is written, the selection and any gesture dropped, the delta asks for a reload.
+  pub fn open_page(&mut self, page: PageId) -> Result<(), EditorError> {
+    if !self.state().pages.contains_key(&page) {
+      return Err(EditorError::NoSuchPage(page));
+    }
+    self.text_blur()?;
+    self.pointer_cancel()?;
+    self.page = Some(page);
+    self.selection.clear();
+    self.invalidate(true);
+    self.delta = PageDelta {
+      reload: true,
+      ..Default::default()
+    };
+    Ok(())
+  }
+
+  /// The open page as it is now, including text typed but not yet written.
+  pub fn page(&self) -> Option<Page> {
+    let id = self.page?;
+    let ps = self.state().pages.get(&id)?;
+    let mut order = self.order(id);
+    if let Some(t) = self.text.as_ref().filter(|t| !t.stored && t.page == id) {
+      order.push((t.pos.as_str(), t.block));
+      order.sort_unstable();
+    }
+    Some(Page {
+      id,
+      title: ps.title.clone(),
+      level: ps.level,
+      created_ms: ps.created_ms,
+      modified_ms: ps.modified_ms,
+      author: ps.author.clone(),
+      blocks: order.into_iter().filter_map(|(_, b)| self.block(b)).collect(),
+    })
+  }
+
+  /// A block as it is now (with unwritten text).
+  pub fn block(&self, id: BlockId) -> Option<Block> {
+    if let Some(t) = self.text.as_ref().filter(|t| t.block == id) {
+      let mut b = match self.state().blocks.get(&id) {
+        Some(s) => s.block.clone(),
+        None => Block::new(t.position, BlockContent::Text(TextContent::default())),
+      };
+      b.id = id;
+      b.content = BlockContent::Text(t.content.clone());
+      return Some(b);
+    }
+    self.state().blocks.get(&id).map(|b| b.block.clone())
+  }
+
+  fn order(&self, page: PageId) -> Vec<(&str, BlockId)> {
+    let mut order: Vec<(&str, BlockId)> = self
+      .state()
+      .blocks
+      .iter()
+      .filter(|(_, b)| b.page == page)
+      .map(|(id, b)| (b.pos.as_str(), *id))
+      .collect();
+    order.sort_unstable();
+    order
+  }
+
+  pub fn tool(&self) -> Tool {
+    self.tool
+  }
+
+  /// Leaving the text tool writes and closes the text box.
+  pub fn set_tool(&mut self, tool: Tool) -> Result<(), EditorError> {
+    if tool != Tool::Text {
+      self.text_blur()?;
+    }
+    self.tool = tool;
+    Ok(())
+  }
+
+  pub fn style(&self, tool: InkTool) -> InkStyle {
+    self
+      .styles
+      .get(&tool)
+      .copied()
+      .unwrap_or_else(|| InkStyle::for_tool(tool))
+  }
+
+  /// Colour and width for new strokes of `style.tool`.
+  pub fn set_style(&mut self, style: InkStyle) {
+    self.styles.insert(style.tool, style);
+  }
+
+  pub fn set_eraser_radius(&mut self, radius_pt: f32) {
+    self.eraser_radius = radius_pt.max(0.0);
+  }
+
+  /// Laid-out page rectangles of blocks (the canvas knows text heights); used for clicks and the lasso. Blocks
+  /// without an entry use an estimate.
+  pub fn set_block_bounds(&mut self, bounds: HashMap<BlockId, Rect>) {
+    self.bounds = bounds;
+  }
+
+  pub fn take_delta(&mut self) -> PageDelta {
+    std::mem::take(&mut self.delta)
+  }
+
+  /// Read what other devices wrote; returns the number of new operations. The page is reloaded, and a text box or
+  /// selection whose block disappeared is dropped.
+  pub fn refresh(&mut self) -> Result<usize, EditorError> {
+    let n = match &mut self.source {
+      Source::Store(s) => s.refresh()?,
+      Source::ReadOnly { .. } => 0,
+    };
+    if n > 0 {
+      self.invalidate(true);
+      self.delta.reload = true;
+      if let Some(t) = &self.text
+        && t.stored
+        && !self.state().blocks.contains_key(&t.block)
+      {
+        self.text = None;
+      }
+      self.prune_selection();
+    }
+    Ok(n)
+  }
+
+  fn invalidate(&mut self, index: bool) {
+    self.cache = None;
+    if index {
+      self.index = None;
+    }
+  }
+
+  fn cache(&mut self) -> Result<&PageCache, EditorError> {
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    if self.cache.is_none() {
+      let order: Vec<BlockId> = self.order(page).into_iter().map(|(_, b)| b).collect();
+      let state = self.state();
+      let blocks: Vec<&Block> = order.iter().map(|b| &state.blocks[b].block).collect();
+      let origins = geom::origins(&blocks);
+      self.cache = Some(PageCache { order, origins });
+    }
+    Ok(self.cache.as_ref().expect("just built"))
+  }
+
+  fn origin(&mut self, block: BlockId) -> Result<Point, EditorError> {
+    Ok(self.cache()?.origins.get(&block).copied().unwrap_or(Point::ZERO))
+  }
+
+  fn ensure_index(&mut self) -> Result<(), EditorError> {
+    if self.index.is_some() {
+      return Ok(());
+    }
+    self.cache()?;
+    let cache = self.cache.as_ref().expect("built above");
+    let mut index = StrokeIndex::new();
+    let state = match &self.source {
+      Source::Store(s) => s.state(),
+      Source::ReadOnly { state, .. } => state,
+    };
+    for id in &cache.order {
+      if let BlockContent::Ink(ink) = &state.blocks[id].block.content {
+        let origin = cache.origins[id];
+        for s in &ink.strokes {
+          index.insert((*id, s.id), s, origin);
+        }
+      }
+    }
+    self.index = Some(index);
+    Ok(())
+  }
+
+  fn placed(&self, id: BlockId) -> Option<Placed> {
+    self.state().blocks.get(&id).map(|b| Placed {
+      pos: b.pos.clone(),
+      block: b.block.clone(),
+    })
+  }
+
+  /// A stroke and the id of the stroke before it in its block.
+  fn stroke_of(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &Stroke)> {
+    let BlockContent::Ink(ink) = &self.state().blocks.get(&block)?.block.content else {
+      return None;
+    };
+    let i = ink.strokes.iter().position(|s| s.id == id)?;
+    Some((i.checked_sub(1).map(|j| ink.strokes[j].id), &ink.strokes[i]))
+  }
+
+  /// Order key after the topmost block of the open page.
+  fn key_on_top(&mut self) -> Result<String, EditorError> {
+    let last = self.cache()?.order.last().copied();
+    let last = last.and_then(|b| self.state().blocks.get(&b)).map(|b| b.pos.clone());
+    Ok(key_between(last.as_deref(), None)?)
+  }
+
+  fn block_rect(&mut self, id: BlockId) -> Result<Option<Rect>, EditorError> {
+    if let Some(r) = self.bounds.get(&id) {
+      return Ok(Some(*r));
+    }
+    let origin = self.origin(id)?;
+    Ok(self.block(id).map(|b| geom::estimate(&b, origin)))
+  }
+
+  // ---- applying changes
+
+  /// Applies `changes` in order. With `check`, an item whose current state differs from the change's `from` (edited
+  /// elsewhere since) is left alone. Returns the changes as applied: with current `from`, new ids for recreated
+  /// blocks (a deleted id stays deleted), skipped ones left out.
+  fn run(&mut self, changes: Vec<Change>, check: bool) -> Result<Vec<Change>, EditorError> {
+    let mut applied = Vec::new();
+    let mut remap = HashMap::new();
+    let mut changes = changes.into_iter().peekable();
+    while let Some(mut c) = changes.next() {
+      c.remap(&remap);
+      match c {
+        Change::Block { id, page, from, to } => self.run_block(id, page, from, to, check, &mut remap, &mut applied)?,
+        Change::Stroke { block, .. } => {
+          let mut batch = vec![c];
+          while let Some(next) = changes.peek() {
+            let mut next = next.clone();
+            next.remap(&remap);
+            match next {
+              Change::Stroke { block: b, .. } if b == block => {
+                batch.push(next);
+                changes.next();
+              }
+              _ => break,
+            }
+          }
+          self.run_strokes(block, batch, check, &mut applied)?;
+        }
+      }
+    }
+    if !remap.is_empty() {
+      self.remap_all(&remap);
+    }
+    Ok(applied)
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  fn run_block(
+    &mut self,
+    id: BlockId,
+    page: PageId,
+    from: Option<Placed>,
+    to: Option<Placed>,
+    check: bool,
+    remap: &mut HashMap<BlockId, BlockId>,
+    applied: &mut Vec<Change>,
+  ) -> Result<(), EditorError> {
+    let cur = self.placed(id);
+    if check && cur != from {
+      return Ok(());
+    }
+    let (op, id, to) = match (&cur, to) {
+      (None, None) => return Ok(()),
+      (Some(_), None) => (Op::DeleteBlock { id }, id, None),
+      (None, Some(mut t)) => {
+        let new = match self.state().deleted.contains(&id.0) {
+          true => BlockId::new(),
+          false => id,
+        };
+        if new != id {
+          remap.insert(id, new);
+        }
+        t.block.id = new;
+        let op = Op::CreateBlock {
+          page,
+          pos: t.pos.clone(),
+          block: t.block.clone(),
+        };
+        (op, new, Some(t))
+      }
+      (Some(c), Some(mut t)) => {
+        t.block.id = id;
+        let (cb, tb) = (&c.block, &t.block);
+        let op = Op::UpdateBlock {
+          id,
+          position: (cb.position != tb.position).then_some(tb.position),
+          size: (cb.size != tb.size).then_some(tb.size),
+          anchor: (cb.anchor != tb.anchor).then_some(tb.anchor),
+          pos: (c.pos != t.pos).then(|| t.pos.clone()),
+          content: (cb.content != tb.content).then(|| tb.content.clone()),
+        };
+        (op, id, Some(t))
+      }
+    };
+    self.apply_ops(vec![op])?;
+    let to = to.map(|_| self.placed(id).expect("just written"));
+    let is_ink = |p: &Option<Placed>| matches!(p, Some(p) if matches!(p.block.content, BlockContent::Ink(_)));
+    let moved = match (&cur, &to) {
+      (Some(a), Some(b)) => a.block.position != b.block.position || a.block.anchor != b.block.anchor,
+      _ => true,
+    };
+    self.invalidate(is_ink(&cur) || is_ink(&to) || moved);
+    self.bounds.remove(&id);
+    if Some(page) == self.page {
+      self.delta.changed_blocks.push(id);
+    }
+    applied.push(Change::Block {
+      id,
+      page,
+      from: cur,
+      to,
+    });
+    Ok(())
+  }
+
+  fn run_strokes(
+    &mut self,
+    block: BlockId,
+    batch: Vec<Change>,
+    check: bool,
+    applied: &mut Vec<Change>,
+  ) -> Result<(), EditorError> {
+    let mut ops: Vec<Op> = Vec::new();
+    let mut done = Vec::new();
+    for c in batch {
+      let Change::Stroke {
+        id, from, to, anchor, ..
+      } = c
+      else {
+        unreachable!("batches hold strokes only")
+      };
+      let cur = self.stroke_of(block, id).map(|(_, s)| s.clone());
+      if check && cur != from {
+        continue;
+      }
+      match (&cur, &to) {
+        (None, None) => continue,
+        (Some(_), None) => match ops.last_mut() {
+          Some(Op::RemoveStrokes { ids, .. }) => ids.push(id),
+          _ => ops.push(Op::RemoveStrokes { block, ids: vec![id] }),
+        },
+        (Some(_), Some(t)) => match ops.last_mut() {
+          Some(Op::AddStrokes {
+            strokes, after: None, ..
+          }) => strokes.push(t.clone()),
+          _ => ops.push(Op::AddStrokes {
+            block,
+            strokes: vec![t.clone()],
+            after: None,
+          }),
+        },
+        (None, Some(t)) => match ops.last_mut() {
+          // a run of strokes going back after the same neighbour comes in reverse (inverse of a batch removal)
+          Some(Op::AddStrokes {
+            strokes,
+            after: Some(a),
+            ..
+          }) if *a == anchor => strokes.insert(0, t.clone()),
+          Some(Op::AddStrokes {
+            strokes,
+            after: Some(_),
+            ..
+          }) if strokes.last().map(|s| s.id) == anchor => strokes.push(t.clone()),
+          _ => ops.push(Op::AddStrokes {
+            block,
+            strokes: vec![t.clone()],
+            after: Some(anchor),
+          }),
+        },
+      }
+      done.push((id, cur, to, anchor));
+    }
+    if done.is_empty() {
+      return Ok(());
+    }
+    self.apply_ops(ops)?;
+    let page = self.state().blocks.get(&block).map(|b| b.page);
+    let origin = if page.is_some() && page == self.page {
+      Some(self.origin(block)?)
+    } else {
+      None
+    };
+    for (id, from, to, anchor) in done {
+      if let Some(origin) = origin {
+        if from.is_some() {
+          self.delta.removed_strokes.push((block, id));
+        }
+        if let Some(t) = &to {
+          self.delta.added_strokes.push((block, t.clone()));
+        }
+        if let Some(index) = &mut self.index {
+          index.remove((block, id));
+          if let Some(t) = &to {
+            index.insert((block, id), t, origin);
+          }
+        }
+      }
+      applied.push(Change::Stroke {
+        block,
+        id,
+        from,
+        to,
+        anchor,
+      });
+    }
+    Ok(())
+  }
+
+  fn remap_all(&mut self, map: &HashMap<BlockId, BlockId>) {
+    for c in self
+      .undo
+      .iter_mut()
+      .chain(&mut self.redo)
+      .flatten()
+      .chain(&mut self.pending)
+    {
+      c.remap(map);
+    }
+    for b in self.ink_layers.values_mut() {
+      if let Some(n) = map.get(b) {
+        *b = *n;
+      }
+    }
+    for item in &mut self.selection {
+      match item {
+        Item::Block(b) | Item::Stroke(b, _) => {
+          if let Some(n) = map.get(b) {
+            *b = *n;
+          }
+        }
+      }
+    }
+  }
+
+  /// One undo step; redo history ends here.
+  fn commit(&mut self, changes: Vec<Change>) -> Result<(), EditorError> {
+    let applied = self.run(changes, false)?;
+    self.record(applied);
+    Ok(())
+  }
+
+  fn record(&mut self, applied: Vec<Change>) {
+    if !applied.is_empty() {
+      self.undo.push(applied);
+      self.redo.clear();
+    }
+  }
+
+  // ---- undo
+
+  pub fn can_undo(&self) -> bool {
+    !self.undo.is_empty() || self.text.as_ref().is_some_and(|t| t.dirty)
+  }
+
+  pub fn can_redo(&self) -> bool {
+    !self.redo.is_empty()
+  }
+
+  /// Reverts the latest step of this session (pending text is written and closed first). Items changed by another
+  /// device since are left as they are. Returns whether anything changed.
+  pub fn undo(&mut self) -> Result<bool, EditorError> {
+    self.step(true)
+  }
+
+  pub fn redo(&mut self) -> Result<bool, EditorError> {
+    self.step(false)
+  }
+
+  fn step(&mut self, undo: bool) -> Result<bool, EditorError> {
+    self.writable()?;
+    self.text_blur()?;
+    self.pointer_cancel()?;
+    let group = match undo {
+      true => self.undo.pop(),
+      false => self.redo.pop(),
+    };
+    let Some(group) = group else { return Ok(false) };
+    let applied = self.run(inverse(&group), true)?;
+    let changed = !applied.is_empty();
+    if changed {
+      match undo {
+        true => self.redo.push(applied),
+        false => self.undo.push(applied),
+      }
+    }
+    self.prune_selection();
+    Ok(changed)
+  }
+
+  // ---- pointer
+
+  /// Starts a gesture with the current tool (or the eraser for [`PointerKind::Eraser`]).
+  pub fn pointer_down(&mut self, kind: PointerKind, sample: Sample) -> Result<(), EditorError> {
+    self.pointer_cancel()?;
+    self.page.ok_or(EditorError::NoPage)?;
+    let p = Point::new(sample.x, sample.y);
+    let tool = if kind == PointerKind::Eraser {
+      Tool::Eraser
+    } else {
+      self.tool
+    };
+    if tool != Tool::Text {
+      self.text_blur()?;
+    }
+    match tool {
+      Tool::Pen | Tool::Pencil | Tool::Highlighter => {
+        self.writable()?;
+        let style = self.style(tool.ink().expect("ink tools"));
+        let mut b = StrokeBuilder::new(style, kind);
+        b.push(&[sample]);
+        self.gesture = Some(Gesture::Ink(b));
+      }
+      Tool::Eraser => {
+        self.writable()?;
+        self.gesture = Some(Gesture::Erase(p));
+        self.erase(p, p)?;
+      }
+      Tool::Lasso => {
+        if !self.selection.is_empty() && self.selection_bounds()?.is_some_and(|r| geom::contains(&r, p)) {
+          self.gesture = Some(Gesture::Drag {
+            start: p,
+            offset: Point::ZERO,
+          });
+        } else {
+          self.selection.clear();
+          self.gesture = Some(Gesture::Lasso(vec![p]));
+        }
+      }
+      Tool::Text => {
+        self.text_click(p)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Samples of one move event (coalesced ones in order, predicted ones last).
+  pub fn pointer_move(&mut self, samples: &[Sample]) -> Result<(), EditorError> {
+    match &mut self.gesture {
+      None => {}
+      Some(Gesture::Ink(b)) => b.push(samples),
+      Some(Gesture::Erase(_)) => {
+        for s in samples.iter().filter(|s| !s.predicted) {
+          let Some(Gesture::Erase(last)) = self.gesture else {
+            break;
+          };
+          let p = Point::new(s.x, s.y);
+          self.gesture = Some(Gesture::Erase(p));
+          self.erase(last, p)?;
+        }
+      }
+      Some(Gesture::Lasso(path)) => path.extend(samples.iter().filter(|s| !s.predicted).map(|s| Point::new(s.x, s.y))),
+      Some(Gesture::Drag { start, offset }) => {
+        if let Some(s) = samples.iter().rev().find(|s| !s.predicted) {
+          *offset = Point::new(s.x - start.x, s.y - start.y);
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Ends the gesture: stores the stroke, closes the erase step, selects what the lasso holds, moves a dragged
+  /// selection.
+  pub fn pointer_up(&mut self) -> Result<(), EditorError> {
+    match self.gesture.take() {
+      None => Ok(()),
+      Some(Gesture::Ink(b)) => match b.finish(StrokeId::new()) {
+        Some(stroke) => self.add_stroke(stroke),
+        None => Ok(()),
+      },
+      Some(Gesture::Erase(_)) => {
+        let pending = std::mem::take(&mut self.pending);
+        self.record(pending);
+        Ok(())
+      }
+      Some(Gesture::Lasso(path)) => self.lasso(&path),
+      Some(Gesture::Drag { offset, .. }) => match offset == Point::ZERO {
+        true => Ok(()),
+        false => self.move_selection(offset.x, offset.y),
+      },
+    }
+  }
+
+  /// Drops the gesture without effect (what an eraser already removed stays removed, as one undo step).
+  pub fn pointer_cancel(&mut self) -> Result<(), EditorError> {
+    if let Some(Gesture::Erase(_)) = self.gesture {
+      let pending = std::mem::take(&mut self.pending);
+      self.record(pending);
+    }
+    self.gesture = None;
+    Ok(())
+  }
+
+  /// The stroke being drawn, in page coordinates.
+  pub fn wet(&self) -> Option<&WetStroke> {
+    match &self.gesture {
+      Some(Gesture::Ink(b)) => Some(b.wet()),
+      _ => None,
+    }
+  }
+
+  pub fn lasso_path(&self) -> Option<&[Point]> {
+    match &self.gesture {
+      Some(Gesture::Lasso(p)) => Some(p),
+      _ => None,
+    }
+  }
+
+  /// How far the selection is being dragged (draw it moved by this; it is stored at pointer up).
+  pub fn drag_offset(&self) -> Option<Point> {
+    match &self.gesture {
+      Some(Gesture::Drag { offset, .. }) => Some(*offset),
+      _ => None,
+    }
+  }
+
+  /// Stores a finished stroke (page coordinates) in the page's ink layer, creating the layer on first use.
+  pub fn add_stroke(&mut self, mut stroke: Stroke) -> Result<(), EditorError> {
+    self.writable()?;
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    let mut changes = Vec::new();
+    let layer = self
+      .ink_layers
+      .get(&page)
+      .copied()
+      .filter(|b| matches!(self.state().blocks.get(b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))));
+    let (layer, last) = match layer {
+      Some(id) => {
+        let last = match &self.state().blocks[&id].block.content {
+          BlockContent::Ink(ink) => ink.strokes.last().map(|s| s.id),
+          _ => None,
+        };
+        (id, last)
+      }
+      None => {
+        let block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+        let id = block.id;
+        changes.push(Change::Block {
+          id,
+          page,
+          from: None,
+          to: Some(Placed {
+            pos: self.key_on_top()?,
+            block,
+          }),
+        });
+        self.ink_layers.insert(page, id);
+        (id, None)
+      }
+    };
+    let origin = match changes.is_empty() {
+      true => self.origin(layer)?,
+      false => Point::ZERO,
+    };
+    for p in &mut stroke.points {
+      p.x -= origin.x;
+      p.y -= origin.y;
+    }
+    stroke.canonicalize();
+    changes.push(Change::Stroke {
+      block: layer,
+      id: stroke.id,
+      from: None,
+      to: Some(stroke),
+      anchor: last,
+    });
+    self.commit(changes)
+  }
+
+  fn erase(&mut self, a: Point, b: Point) -> Result<(), EditorError> {
+    self.ensure_index()?;
+    let hits = self
+      .index
+      .as_ref()
+      .expect("built")
+      .hit_segment(a, b, self.eraser_radius);
+    if hits.is_empty() {
+      return Ok(());
+    }
+    let changes = self.removals(&hits.into_iter().collect::<Vec<_>>());
+    let applied = self.run(changes, false)?;
+    self.pending.extend(applied);
+    Ok(())
+  }
+
+  /// Removal changes for `strokes`, per block in list order, each anchored to its nearest neighbour that stays.
+  fn removals(&self, strokes: &[(BlockId, StrokeId)]) -> Vec<Change> {
+    let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
+    for (b, s) in strokes {
+      by_block.entry(*b).or_default().insert(*s);
+    }
+    let mut blocks: Vec<BlockId> = by_block.keys().copied().collect();
+    blocks.sort();
+    let mut out = Vec::new();
+    for b in blocks {
+      let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
+        continue;
+      };
+      let gone = &by_block[&b];
+      let mut anchor = None;
+      for s in &ink.strokes {
+        if gone.contains(&s.id) {
+          out.push(Change::Stroke {
+            block: b,
+            id: s.id,
+            from: Some(s.clone()),
+            to: None,
+            anchor,
+          });
+        } else {
+          anchor = Some(s.id);
+        }
+      }
+    }
+    out
+  }
+
+  // ---- selection
+
+  pub fn selection(&self) -> &[Item] {
+    &self.selection
+  }
+
+  pub fn clear_selection(&mut self) {
+    self.selection.clear();
+  }
+
+  pub fn select(&mut self, items: Vec<Item>) {
+    self.selection = items;
+    self.prune_selection();
+  }
+
+  fn prune_selection(&mut self) {
+    let items = std::mem::take(&mut self.selection);
+    self.selection = items
+      .into_iter()
+      .filter(|i| match *i {
+        Item::Block(b) => self.state().blocks.get(&b).is_some_and(|s| Some(s.page) == self.page),
+        Item::Stroke(b, s) => self.stroke_of(b, s).is_some(),
+      })
+      .collect();
+  }
+
+  /// Page rectangle around the selection.
+  pub fn selection_bounds(&mut self) -> Result<Option<Rect>, EditorError> {
+    let mut out: Option<Rect> = None;
+    for item in self.selection.clone() {
+      let r = match item {
+        Item::Block(b) => self.block_rect(b)?,
+        Item::Stroke(b, s) => {
+          let origin = self.origin(b)?;
+          self.stroke_of(b, s).and_then(|(_, s)| {
+            let r = s.bounds()?;
+            let m = s.width / 2.0;
+            Some(Rect::new(
+              r.origin.x + origin.x - m,
+              r.origin.y + origin.y - m,
+              r.size.width + 2.0 * m,
+              r.size.height + 2.0 * m,
+            ))
+          })
+        }
+      };
+      if let Some(r) = r {
+        out = Some(out.map_or(r, |o| o.union(&r)));
+      }
+    }
+    Ok(out)
+  }
+
+  fn lasso(&mut self, path: &[Point]) -> Result<(), EditorError> {
+    let Some(bounds) = Rect::bounding(path.iter().copied()) else {
+      return Ok(());
+    };
+    if bounds.size.width < 2.0 && bounds.size.height < 2.0 {
+      return self.tap_select(path[0]);
+    }
+    self.ensure_index()?;
+    let mut items = Vec::new();
+    for (b, s) in self.index.as_ref().expect("built").in_rect(bounds) {
+      let origin = self.origin(b)?;
+      if let Some((_, stroke)) = self.stroke_of(b, s)
+        && lasso_selects(path, stroke, origin)
+      {
+        items.push(Item::Stroke(b, s));
+      }
+    }
+    for b in self.cache()?.order.clone() {
+      if matches!(self.state().blocks[&b].block.content, BlockContent::Ink(_)) {
+        continue;
+      }
+      let Some(r) = self.block_rect(b)? else { continue };
+      let inside = (0..9)
+        .filter(|i| {
+          let (fx, fy) = ((i % 3) as f32 / 2.0, (i / 3) as f32 / 2.0);
+          let p = Point::new(r.origin.x + fx * r.size.width, r.origin.y + fy * r.size.height);
+          oxnote_ink::point_in_polygon(path, p)
+        })
+        .count();
+      if inside as f32 >= oxnote_ink::hit::LASSO_FRACTION * 9.0 {
+        items.push(Item::Block(b));
+      }
+    }
+    items.sort();
+    self.selection = items;
+    Ok(())
+  }
+
+  /// Selects the topmost stroke or block under `p`, or nothing.
+  pub fn tap_select(&mut self, p: Point) -> Result<(), EditorError> {
+    self.ensure_index()?;
+    let hits = self.index.as_ref().expect("built").hit_point(p, TAP_RADIUS);
+    let order = self.cache()?.order.clone();
+    let rank: HashMap<BlockId, usize> = order.iter().enumerate().map(|(i, b)| (*b, i)).collect();
+    if let Some((b, s)) = hits.into_iter().max_by_key(|(b, _)| rank.get(b).copied()) {
+      self.selection = vec![Item::Stroke(b, s)];
+      return Ok(());
+    }
+    self.selection.clear();
+    for b in order.into_iter().rev() {
+      if matches!(self.state().blocks[&b].block.content, BlockContent::Ink(_)) {
+        continue;
+      }
+      if self.block_rect(b)?.is_some_and(|r| geom::contains(&r, p)) {
+        self.selection = vec![Item::Block(b)];
+        break;
+      }
+    }
+    Ok(())
+  }
+
+  /// Moves the selection by (`dx`, `dy`) points: blocks through their position, strokes by replacing them with
+  /// moved copies (same ids, same place in their block).
+  pub fn move_selection(&mut self, dx: f32, dy: f32) -> Result<(), EditorError> {
+    self.writable()?;
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    let selected: HashSet<BlockId> = self
+      .selection
+      .iter()
+      .filter_map(|i| match i {
+        Item::Block(b) => Some(*b),
+        Item::Stroke(..) => None,
+      })
+      .collect();
+    let mut changes = Vec::new();
+    for item in self.selection.clone() {
+      match item {
+        Item::Block(b) => {
+          let Some(cur) = self.placed(b) else { continue };
+          if let Some(oxnote_core::Anchor::Block { block }) = cur.block.anchor
+            && selected.contains(&block)
+          {
+            continue;
+          }
+          let mut to = cur.clone();
+          to.block.position = Point::new(cur.block.position.x + dx, cur.block.position.y + dy);
+          changes.push(Change::Block {
+            id: b,
+            page,
+            from: Some(cur),
+            to: Some(to),
+          });
+        }
+        Item::Stroke(b, s) => {
+          let Some((anchor, cur)) = self.stroke_of(b, s) else {
+            continue;
+          };
+          let mut to = cur.clone();
+          for p in &mut to.points {
+            p.x += dx;
+            p.y += dy;
+          }
+          to.canonicalize();
+          changes.push(Change::Stroke {
+            block: b,
+            id: s,
+            from: Some(cur.clone()),
+            to: Some(to),
+            anchor,
+          });
+        }
+      }
+    }
+    self.commit(changes)
+  }
+
+  pub fn delete_selection(&mut self) -> Result<(), EditorError> {
+    self.writable()?;
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    let strokes: Vec<(BlockId, StrokeId)> = self
+      .selection
+      .iter()
+      .filter_map(|i| match i {
+        Item::Stroke(b, s) => Some((*b, *s)),
+        Item::Block(_) => None,
+      })
+      .collect();
+    let mut changes = self.removals(&strokes);
+    for item in std::mem::take(&mut self.selection) {
+      if let Item::Block(b) = item
+        && let Some(cur) = self.placed(b)
+      {
+        changes.push(Change::Block {
+          id: b,
+          page,
+          from: Some(cur),
+          to: None,
+        });
+      }
+    }
+    self.commit(changes)
+  }
+
+  // ---- images
+
+  /// Inserts an image at `at` (page points, top left): the bytes become an asset, the block is `pixels` at 96 dpi,
+  /// scaled down to `max_width` points. The host decodes the pixel size (the canvas has the decoder). Returns the
+  /// new block.
+  pub fn insert_image(
+    &mut self,
+    bytes: &[u8],
+    pixels: (u32, u32),
+    at: Point,
+    max_width: f32,
+    file_name: Option<&str>,
+  ) -> Result<BlockId, EditorError> {
+    self.writable()?;
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    self.text_blur()?;
+    let Source::Store(store) = &mut self.source else {
+      return Err(EditorError::ReadOnly);
+    };
+    let hash = store.put_asset(bytes)?;
+    let asset = Asset {
+      id: AssetId::for_hash(&hash),
+      hash,
+      size: bytes.len() as u64,
+      media_type: sniff_media_type(bytes, file_name),
+      file_name: file_name.map(str::to_string),
+    };
+    let asset_id = asset.id;
+    if !self.state().assets.contains_key(&asset_id) {
+      self.apply_ops(vec![Op::AddAsset { asset }])?;
+    }
+    let (mut w, mut h) = (pixels.0 as f32 * PT_PER_PX, pixels.1 as f32 * PT_PER_PX);
+    if max_width > 0.0 && w > max_width {
+      h *= max_width / w;
+      w = max_width;
+    }
+    let block = Block::new(
+      at,
+      BlockContent::Image(ImageContent {
+        asset: Some(asset_id),
+        size: Some(Size::new(w, h)),
+        ..Default::default()
+      }),
+    );
+    let id = block.id;
+    let pos = self.key_on_top()?;
+    self.commit(vec![Change::Block {
+      id,
+      page,
+      from: None,
+      to: Some(Placed { pos, block }),
+    }])?;
+    self.selection = vec![Item::Block(id)];
+    Ok(id)
+  }
+
+  // ---- text
+
+  /// Text tool click: keeps the open box if `p` is inside it (the host then places the caret with
+  /// [`Editor::text_set_caret`]), opens the topmost text block under `p` with the caret at its end, or starts a new
+  /// box at `p` (written to the store with its first pause in typing; an empty new box is never written).
+  pub fn text_click(&mut self, p: Point) -> Result<(), EditorError> {
+    self.writable()?;
+    let page = self.page.ok_or(EditorError::NoPage)?;
+    if let Some(id) = self.text.as_ref().map(|t| t.block)
+      && self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p))
+    {
+      return Ok(());
+    }
+    self.text_blur()?;
+    let mut hit = None;
+    for b in self.cache()?.order.clone().into_iter().rev() {
+      if matches!(self.state().blocks[&b].block.content, BlockContent::Text(_))
+        && self.block_rect(b)?.is_some_and(|r| geom::contains(&r, p))
+      {
+        hit = Some(b);
+        break;
+      }
+    }
+    let tb = match hit.and_then(|b| self.placed(b)) {
+      Some(Placed { pos, block }) => {
+        let BlockContent::Text(content) = block.content else {
+          unreachable!("checked above")
+        };
+        TextBox::new(block.id, page, true, pos, block.position, content)
+      }
+      None => TextBox::new(
+        BlockId::new(),
+        page,
+        false,
+        self.key_on_top()?,
+        p,
+        TextContent::default(),
+      ),
+    };
+    self.delta.changed_blocks.push(tb.block);
+    self.text = Some(tb);
+    Ok(())
+  }
+
+  /// Caret, selection and typing style of the open text box.
+  pub fn text_caret(&self) -> Option<TextCaret> {
+    self.text.as_ref().map(|t| TextCaret {
+      block: t.block,
+      caret: t.caret,
+      anchor: t.anchor,
+      style: t.caret_style(),
+    })
+  }
+
+  fn edit_text(&mut self, f: impl FnOnce(&mut TextBox)) -> Result<(), EditorError> {
+    let now = self.now;
+    let t = self.text.as_mut().ok_or(EditorError::NoText)?;
+    f(t);
+    t.dirty = true;
+    t.last_edit = now;
+    self.delta.changed_blocks.push(t.block);
+    Ok(())
+  }
+
+  fn with_text<R>(&mut self, f: impl FnOnce(&mut TextBox) -> R) -> Result<R, EditorError> {
+    let t = self.text.as_mut().ok_or(EditorError::NoText)?;
+    Ok(f(t))
+  }
+
+  /// Typed or IME-committed text; `\n` starts a new paragraph.
+  pub fn text_insert(&mut self, s: &str) -> Result<(), EditorError> {
+    self.edit_text(|t| t.insert(s))
+  }
+
+  pub fn text_enter(&mut self) -> Result<(), EditorError> {
+    self.edit_text(TextBox::enter)
+  }
+
+  pub fn text_backspace(&mut self) -> Result<(), EditorError> {
+    self.edit_text(TextBox::backspace)
+  }
+
+  pub fn text_delete(&mut self) -> Result<(), EditorError> {
+    self.edit_text(TextBox::delete_forward)
+  }
+
+  /// Arrow keys, Home/End (paragraph-wise), Ctrl+Home/End; `extend` = Shift.
+  pub fn text_move(&mut self, motion: Motion, extend: bool) -> Result<(), EditorError> {
+    self.with_text(|t| t.motion(motion, extend))
+  }
+
+  /// Caret from a click or from up/down/line-wise keys computed by the host's layout.
+  pub fn text_set_caret(&mut self, pos: TextPos, extend: bool) -> Result<(), EditorError> {
+    self.with_text(|t| t.set_caret(pos, extend))
+  }
+
+  /// The selected text, paragraphs separated by `\n`.
+  pub fn text_copy(&self) -> Option<String> {
+    self.text.as_ref()?.selected_text()
+  }
+
+  pub fn text_cut(&mut self) -> Result<Option<String>, EditorError> {
+    let s = self.text_copy();
+    if s.is_some() {
+      self.edit_text(|t| {
+        t.delete_selection();
+      })?;
+    }
+    Ok(s)
+  }
+
+  pub fn text_paste(&mut self, s: &str) -> Result<(), EditorError> {
+    self.text_insert(s)
+  }
+
+  pub fn text_toggle_bold(&mut self) -> Result<(), EditorError> {
+    self.edit_text(|t| t.toggle(|s: &TextStyle| s.bold, |s, v| s.bold = v))
+  }
+
+  pub fn text_toggle_italic(&mut self) -> Result<(), EditorError> {
+    self.edit_text(|t| t.toggle(|s: &TextStyle| s.italic, |s, v| s.italic = v))
+  }
+
+  /// The text box loses focus: pending edits are written; a box left empty is deleted.
+  pub fn text_blur(&mut self) -> Result<(), EditorError> {
+    self.commit_text(true)
+  }
+
+  fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
+    let Some(t) = &self.text else { return Ok(()) };
+    let (id, page) = (t.block, t.page);
+    let cur = self.placed(id);
+    if t.stored && cur.is_none() {
+      // deleted by another device meanwhile
+      self.text = None;
+      self.delta.changed_blocks.push(id);
+      return Ok(());
+    }
+    if t.dirty || (closing && t.is_empty()) {
+      let to = match closing && t.is_empty() {
+        true => None,
+        false => Some(match &cur {
+          Some(c) => Placed {
+            pos: c.pos.clone(),
+            block: Block {
+              content: BlockContent::Text(t.content.clone()),
+              ..c.block.clone()
+            },
+          },
+          None => Placed {
+            pos: t.pos.clone(),
+            block: Block {
+              id,
+              position: t.position,
+              size: None,
+              anchor: None,
+              content: BlockContent::Text(t.content.clone()),
+            },
+          },
+        }),
+      };
+      if cur != to {
+        self.commit(vec![Change::Block {
+          id,
+          page,
+          from: cur,
+          to: to.clone(),
+        }])?;
+      }
+      if let Some(t) = &mut self.text {
+        t.stored = to.is_some();
+        t.dirty = false;
+      }
+    }
+    if closing {
+      self.text = None;
+      self.delta.changed_blocks.push(id);
+    }
+    Ok(())
+  }
+}
+
+impl Editor<MemoryStorage> {
+  /// A notebook that has no store (a OneNote file opened directly): pages can be viewed and selected, every edit
+  /// fails with [`EditorError::ReadOnly`].
+  pub fn read_only(notebook: &Notebook) -> Self {
+    let mut state = State::default();
+    for op in ops_for_notebook(notebook) {
+      state.apply(op);
+    }
+    Self::with_source(Source::ReadOnly {
+      state: Box::new(state),
+      notebook: notebook.id,
+    })
+  }
+}

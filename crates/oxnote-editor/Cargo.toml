@@ -1,0 +1,21 @@
+[package]
+name = "oxnote-editor"
+description = "oxnote editing session: ink, eraser, lasso, text boxes, images, undo/redo over a notebook store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+oxnote-core.workspace = true
+oxnote-store.workspace = true
+oxnote-ink.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+uuid.workspace = true

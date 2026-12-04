@@ -1,0 +1,569 @@
+//! The editing session through the store: commands -> ops -> reopen, undo/redo, remote edits, text, images.
+
+use std::collections::HashMap;
+
+use oxnote_core::{
+  Block, BlockContent, BlockId, InkTool, Notebook, NotebookId, Page, PageId, Point, SectionId, Stroke, TextItem,
+};
+use oxnote_editor::{Editor, EditorError, Item, Motion, PointerKind, Sample, TextPos, Tool};
+use oxnote_store::{MemoryStorage, Op, Store};
+use uuid::Uuid;
+
+const DEVICE: Uuid = Uuid::from_u128(1);
+
+fn new_store(device: Uuid) -> (Store<MemoryStorage>, PageId) {
+  let mut store = Store::create(MemoryStorage::new(), NotebookId(Uuid::from_u128(0xb00c)), device).unwrap();
+  let (s, p) = (SectionId::new(), PageId::new());
+  store
+    .apply(
+      vec![
+        Op::CreateSection {
+          id: s,
+          parent: None,
+          pos: "a0".into(),
+          name: "S".into(),
+          color: None,
+        },
+        Op::CreatePage {
+          id: p,
+          section: s,
+          pos: "a0".into(),
+          title: "P".into(),
+          level: 0,
+          created_ms: None,
+          modified_ms: None,
+          author: None,
+        },
+      ],
+      0,
+    )
+    .unwrap();
+  (store, p)
+}
+
+fn editor() -> Editor<MemoryStorage> {
+  let (store, page) = new_store(DEVICE);
+  let mut ed = Editor::new(store);
+  ed.open_page(page).unwrap();
+  ed.take_delta();
+  ed
+}
+
+fn draw(ed: &mut Editor<MemoryStorage>, pts: &[(f32, f32)]) {
+  let s = |i: usize| Sample::with_pressure(pts[i].0, pts[i].1, 0.5, i as u32 * 4);
+  ed.pointer_down(PointerKind::Pen, s(0)).unwrap();
+  let rest: Vec<Sample> = (1..pts.len()).map(s).collect();
+  ed.pointer_move(&rest).unwrap();
+  ed.pointer_up().unwrap();
+}
+
+fn gesture(ed: &mut Editor<MemoryStorage>, kind: PointerKind, pts: &[(f32, f32)]) {
+  ed.pointer_down(kind, Sample::new(pts[0].0, pts[0].1, 0)).unwrap();
+  for (i, p) in pts.iter().enumerate().skip(1) {
+    ed.pointer_move(&[Sample::new(p.0, p.1, i as u32)]).unwrap();
+  }
+  ed.pointer_up().unwrap();
+}
+
+fn rect_lasso(x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<(f32, f32)> {
+  vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+}
+
+fn strokes(page: &Page) -> Vec<&Stroke> {
+  page
+    .blocks
+    .iter()
+    .filter_map(|b| match &b.content {
+      BlockContent::Ink(i) => Some(i.strokes.iter()),
+      _ => None,
+    })
+    .flatten()
+    .collect()
+}
+
+/// The page with block ids replaced by their index (undo of a delete recreates a block under a new id).
+fn normalized(page: &Page) -> Page {
+  let map: HashMap<BlockId, BlockId> = page
+    .blocks
+    .iter()
+    .enumerate()
+    .map(|(i, b)| (b.id, BlockId(Uuid::from_u128(i as u128 + 1))))
+    .collect();
+  let mut p = page.clone();
+  for b in &mut p.blocks {
+    b.id = map[&b.id];
+    if let Some(oxnote_core::Anchor::Block { block }) = &mut b.anchor {
+      *block = map.get(block).copied().unwrap_or(*block);
+    }
+  }
+  p
+}
+
+fn reopen(ed: &Editor<MemoryStorage>) -> Notebook {
+  let store = ed.store().unwrap();
+  Store::open(store.storage().clone(), DEVICE).unwrap().notebook()
+}
+
+#[test]
+fn strokes_go_into_one_ink_layer_and_survive_reopen() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (20.0, 15.0), (30.0, 10.0)]);
+  let d = ed.take_delta();
+  assert_eq!((d.added_strokes.len(), d.changed_blocks.len()), (1, 1));
+  assert!(ed.wet().is_none());
+  draw(&mut ed, &[(10.0, 50.0), (40.0, 50.0)]);
+  let page = ed.page().unwrap();
+  assert_eq!(page.blocks.len(), 1, "one ink layer per page");
+  assert_eq!(strokes(&page).len(), 2);
+  assert_eq!(strokes(&page)[1].points.len(), 2, "straight run thinned");
+  assert_eq!(reopen(&ed), ed.notebook());
+}
+
+#[test]
+fn wet_stroke_while_drawing() {
+  let mut ed = editor();
+  ed.set_style(oxnote_editor::InkStyle {
+    width: 3.0,
+    ..oxnote_editor::InkStyle::pen()
+  });
+  ed.pointer_down(PointerKind::Pen, Sample::new(0.0, 0.0, 0)).unwrap();
+  let mut predicted = Sample::new(9.0, 0.0, 3);
+  predicted.predicted = true;
+  ed.pointer_move(&[Sample::new(1.0, 0.0, 1), Sample::new(2.0, 1.0, 2), predicted])
+    .unwrap();
+  let wet = ed.wet().unwrap();
+  assert_eq!((wet.points.len(), wet.committed, wet.style.width), (4, 3, 3.0));
+  assert!(ed.page().unwrap().blocks.is_empty(), "nothing stored before pen up");
+  ed.pointer_cancel().unwrap();
+  assert!(ed.wet().is_none() && ed.page().unwrap().blocks.is_empty());
+}
+
+#[test]
+fn erase_then_undo_restores_order() {
+  let mut ed = editor();
+  for y in [10.0, 20.0, 30.0, 40.0] {
+    draw(&mut ed, &[(0.0, y), (50.0, y)]);
+  }
+  let before = ed.page().unwrap();
+  ed.take_delta();
+  ed.set_tool(Tool::Eraser).unwrap();
+  // one gesture across the 2nd and 3rd stroke
+  gesture(&mut ed, PointerKind::Pen, &[(25.0, 18.0), (25.0, 25.0), (25.0, 32.0)]);
+  let d = ed.take_delta();
+  assert_eq!(d.removed_strokes.len(), 2);
+  let ids = |p: &Page| strokes(p).iter().map(|s| s.id).collect::<Vec<_>>();
+  assert_eq!(ids(&ed.page().unwrap()), [ids(&before)[0], ids(&before)[3]]);
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap(), before);
+  assert!(ed.redo().unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 2);
+  // the eraser end of a pen erases with any tool
+  ed.set_tool(Tool::Pen).unwrap();
+  gesture(&mut ed, PointerKind::Eraser, &[(25.0, 5.0), (25.0, 45.0)]);
+  assert!(strokes(&ed.page().unwrap()).is_empty());
+  assert_eq!(reopen(&ed), ed.notebook());
+}
+
+#[test]
+fn lasso_drag_moves_strokes_and_blocks() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (20.0, 20.0)]);
+  draw(&mut ed, &[(100.0, 100.0), (120.0, 100.0)]);
+  ed.set_tool(Tool::Text).unwrap();
+  ed.pointer_down(PointerKind::Mouse, Sample::new(12.0, 40.0, 0)).unwrap();
+  ed.text_insert("hi").unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
+  let before = ed.page().unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(0.0, 0.0, 60.0, 70.0));
+  assert_eq!(ed.selection().len(), 2, "{:?}", ed.selection());
+  assert!(matches!(ed.selection()[0], Item::Block(_)) || matches!(ed.selection()[1], Item::Block(_)));
+  ed.take_delta();
+  // drag from inside the selection
+  ed.pointer_down(PointerKind::Mouse, Sample::new(15.0, 15.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(25.0, 20.0, 1)]).unwrap();
+  assert_eq!(ed.drag_offset(), Some(Point::new(10.0, 5.0)));
+  ed.pointer_up().unwrap();
+  let d = ed.take_delta();
+  assert_eq!((d.removed_strokes.len(), d.added_strokes.len()), (1, 1));
+  let page = ed.page().unwrap();
+  let s = strokes(&page);
+  assert_eq!((s[0].points[0].x, s[0].points[0].y), (20.0, 15.0));
+  assert_eq!(s[1].points[0].x, 100.0, "unselected stroke stays");
+  assert_eq!(s[0].id, strokes(&before)[0].id, "moved strokes keep their id");
+  let text = page
+    .blocks
+    .iter()
+    .find(|b| matches!(b.content, BlockContent::Text(_)))
+    .unwrap();
+  assert_eq!(text.position, Point::new(22.0, 45.0));
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap(), before);
+  assert_eq!(reopen(&ed), ed.notebook());
+}
+
+#[test]
+fn tap_selects_and_delete_undo_recreates() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (50.0, 10.0)]);
+  let id = ed
+    .insert_image(
+      b"\x89PNG\r\n\x1a\nxx",
+      (100, 100),
+      Point::new(200.0, 200.0),
+      500.0,
+      None,
+    )
+    .unwrap();
+  let before = ed.page().unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &[(30.0, 11.0)]);
+  assert!(matches!(ed.selection(), [Item::Stroke(..)]));
+  ed.select(vec![ed.selection()[0], Item::Block(id)]);
+  ed.delete_selection().unwrap();
+  assert_eq!(ed.page().unwrap().blocks.len(), 1, "image gone, empty layer stays");
+  assert!(ed.undo().unwrap());
+  let after = ed.page().unwrap();
+  assert_ne!(after, before, "the image came back under a new id");
+  assert_eq!(normalized(&after), normalized(&before));
+  assert!(ed.redo().unwrap());
+  assert!(ed.undo().unwrap());
+  assert_eq!(normalized(&ed.page().unwrap()), normalized(&before));
+  assert_eq!(reopen(&ed), ed.notebook());
+}
+
+#[test]
+fn text_is_written_after_a_pause_or_on_blur() {
+  let mut ed = editor();
+  ed.set_tool(Tool::Text).unwrap();
+  ed.tick(1000).unwrap();
+  ed.text_click(Point::new(30.0, 30.0)).unwrap();
+  let ops = |ed: &Editor<MemoryStorage>| ed.store().unwrap().op_count();
+  let start = ops(&ed);
+  ed.text_insert("Hello").unwrap();
+  ed.tick(1200).unwrap();
+  ed.text_insert(" world").unwrap();
+  ed.tick(1600).unwrap();
+  assert_eq!(ops(&ed), start, "still typing");
+  assert!(ed.needs_tick());
+  assert_eq!(ed.page().unwrap().blocks.len(), 1, "page shows unwritten text");
+  ed.tick(1700).unwrap();
+  assert_eq!(ops(&ed), start + 1, "one op after the pause");
+  assert!(!ed.needs_tick());
+  ed.text_enter().unwrap();
+  ed.text_insert("line 2").unwrap();
+  ed.text_move(Motion::Home, false).unwrap();
+  ed.text_move(Motion::End, true).unwrap();
+  assert_eq!(ed.text_copy().as_deref(), Some("line 2"));
+  ed.text_toggle_bold().unwrap();
+  ed.text_set_caret(TextPos::new(0, 0), false).unwrap();
+  ed.text_set_caret(TextPos::new(1, 4), true).unwrap();
+  assert_eq!(ed.text_cut().unwrap().as_deref(), Some("Hello world\nline"));
+  ed.text_paste("A\nB").unwrap();
+  ed.text_blur().unwrap();
+  assert_eq!(ops(&ed), start + 2);
+  let page = ed.page().unwrap();
+  let BlockContent::Text(t) = &page.blocks[0].content else {
+    panic!()
+  };
+  assert_eq!(t.plain_text(), "A\nB 2");
+  let TextItem::Paragraph(p) = &t.items[1] else { panic!() };
+  assert!(p.runs.iter().all(|r| r.style.bold), "{p:?}");
+  assert_eq!(reopen(&ed), ed.notebook());
+  // undo per written step
+  assert!(ed.undo().unwrap());
+  let BlockContent::Text(t) = &ed.page().unwrap().blocks[0].content else {
+    panic!()
+  };
+  assert_eq!(t.plain_text(), "Hello world");
+  assert!(ed.undo().unwrap());
+  assert!(ed.page().unwrap().blocks.is_empty());
+}
+
+#[test]
+fn empty_boxes_are_not_kept() {
+  let mut ed = editor();
+  ed.set_tool(Tool::Text).unwrap();
+  ed.text_click(Point::new(30.0, 30.0)).unwrap();
+  ed.text_blur().unwrap();
+  assert!(ed.page().unwrap().blocks.is_empty());
+  assert!(!ed.can_undo());
+  ed.text_click(Point::new(30.0, 30.0)).unwrap();
+  ed.text_insert("x").unwrap();
+  ed.text_blur().unwrap();
+  assert_eq!(ed.page().unwrap().blocks.len(), 1);
+  // clicking into it opens it; emptied and left, it is deleted
+  ed.text_click(Point::new(32.0, 35.0)).unwrap();
+  assert_eq!(ed.text_caret().unwrap().caret, TextPos::new(0, 1));
+  ed.text_backspace().unwrap();
+  ed.set_tool(Tool::Pen).unwrap();
+  assert!(ed.page().unwrap().blocks.is_empty());
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap().blocks.len(), 1);
+}
+
+#[test]
+fn image_insert_scales_to_the_width() {
+  let mut ed = editor();
+  let png = b"\x89PNG\r\n\x1a\n0123456789";
+  let id = ed
+    .insert_image(png, (800, 600), Point::new(5.0, 6.0), 300.0, Some("a.png"))
+    .unwrap();
+  let page = ed.page().unwrap();
+  let BlockContent::Image(img) = &page.blocks[0].content else {
+    panic!()
+  };
+  assert_eq!(img.size, Some(oxnote_core::Size::new(300.0, 225.0)));
+  let nb = ed.notebook();
+  let asset = &nb.assets[&img.asset.unwrap()];
+  assert_eq!((asset.media_type.as_str(), asset.size), ("image/png", png.len() as u64));
+  let bytes = ed.store().unwrap().asset_bytes(&asset.hash).unwrap();
+  assert_eq!(bytes.as_deref(), Some(&png[..]));
+  assert_eq!(ed.selection(), [Item::Block(id)]);
+  // small images keep 96 dpi
+  ed.insert_image(png, (40, 20), Point::ZERO, 300.0, None).unwrap();
+  let page = ed.page().unwrap();
+  let BlockContent::Image(img) = &page.blocks[1].content else {
+    panic!()
+  };
+  assert_eq!(img.size, Some(oxnote_core::Size::new(30.0, 15.0)));
+  assert_eq!(reopen(&ed), ed.notebook());
+}
+
+/// Copies every log the other replica lacks and refreshes, like a sync client.
+fn sync(from: &Store<MemoryStorage>, to: &mut Editor<MemoryStorage>) {
+  let target = to.store_mut().unwrap().storage_mut();
+  for (path, data) in from.storage().files() {
+    if target.files().get(path).is_none_or(|d| d.len() < data.len()) {
+      target.put(path, data.clone());
+    }
+  }
+  to.refresh().unwrap();
+}
+
+#[test]
+fn undo_after_a_remote_edit_is_a_no_op_for_that_item() {
+  let mut ed = editor();
+  draw(&mut ed, &[(0.0, 0.0), (10.0, 0.0)]);
+  draw(&mut ed, &[(0.0, 20.0), (10.0, 20.0)]);
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(-5.0, -5.0, 20.0, 30.0));
+  ed.move_selection(100.0, 0.0).unwrap();
+  // another device moves the first stroke again
+  let mut other = Store::open(ed.store().unwrap().storage().clone(), Uuid::from_u128(2)).unwrap();
+  let page = ed.page().unwrap();
+  let (layer, s0) = (page.blocks[0].id, strokes(&page)[0].clone());
+  let mut moved = s0.clone();
+  moved.points.iter_mut().for_each(|p| p.y += 50.0);
+  other
+    .apply(
+      vec![Op::AddStrokes {
+        block: layer,
+        strokes: vec![moved.clone()],
+        after: None,
+      }],
+      5,
+    )
+    .unwrap();
+  sync(&other, &mut ed);
+  assert!(ed.take_delta().reload);
+  // undo of the move: the remotely moved stroke stays where the other device put it, the other one goes back
+  assert!(ed.undo().unwrap());
+  let page = ed.page().unwrap();
+  let s = strokes(&page);
+  assert_eq!(s[0].points, moved.points);
+  assert_eq!(s[1].points[0].x, 0.0);
+  // the second stroke's draw is undone normally, the first one's draw finds it changed remotely and keeps it
+  assert!(ed.undo().unwrap());
+  assert!(!ed.undo().unwrap(), "remote change: nothing to undo");
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+#[test]
+fn remote_delete_of_the_text_box_drops_the_session() {
+  let mut ed = editor();
+  ed.text_click(Point::new(10.0, 10.0)).unwrap();
+  ed.text_insert("a").unwrap();
+  ed.text_blur().unwrap();
+  let id = ed.page().unwrap().blocks[0].id;
+  ed.text_click(Point::new(11.0, 12.0)).unwrap();
+  ed.text_insert("b").unwrap();
+  let mut other = Store::open(ed.store().unwrap().storage().clone(), Uuid::from_u128(2)).unwrap();
+  other.apply(vec![Op::DeleteBlock { id }], 9).unwrap();
+  sync(&other, &mut ed);
+  assert!(ed.text_caret().is_none());
+  assert!(ed.page().unwrap().blocks.is_empty());
+  assert!(!ed.undo().unwrap(), "the deleted box is not brought back by undo");
+}
+
+#[test]
+fn read_only_rejects_edits() {
+  let (mut store, page) = new_store(DEVICE);
+  let stroke = Stroke {
+    id: oxnote_core::StrokeId::new(),
+    tool: InkTool::Pen,
+    color: oxnote_core::Color::BLACK,
+    width: 2.0,
+    points: vec![
+      oxnote_core::InkPoint::new(0.0, 0.0),
+      oxnote_core::InkPoint::new(10.0, 0.0),
+    ],
+  };
+  store
+    .apply(
+      vec![Op::CreateBlock {
+        page,
+        pos: "a0".into(),
+        block: Block::new(
+          Point::new(5.0, 5.0),
+          BlockContent::Ink(oxnote_core::InkContent { strokes: vec![stroke] }),
+        ),
+      }],
+      0,
+    )
+    .unwrap();
+  let nb = store.notebook();
+  let mut ed = Editor::read_only(&nb);
+  assert!(ed.is_read_only());
+  ed.open_page(page).unwrap();
+  assert_eq!(ed.page().unwrap(), nb.pages().next().unwrap().clone());
+  let err = ed.pointer_down(PointerKind::Pen, Sample::new(1.0, 1.0, 0)).unwrap_err();
+  assert!(matches!(err, EditorError::ReadOnly), "{err}");
+  assert!(err.to_string().contains("read-only"));
+  assert!(matches!(ed.text_click(Point::ZERO), Err(EditorError::ReadOnly)));
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &[(10.0, 5.0)]);
+  assert_eq!(ed.selection().len(), 1, "anchored at the block origin");
+  assert!(matches!(ed.delete_selection(), Err(EditorError::ReadOnly)));
+  assert!(matches!(ed.undo(), Err(EditorError::ReadOnly)));
+  assert!(matches!(ed.open_page(PageId::new()), Err(EditorError::NoSuchPage(_))));
+}
+
+struct Rng(u64);
+
+impl Rng {
+  fn next(&mut self) -> u64 {
+    self.0 ^= self.0 << 13;
+    self.0 ^= self.0 >> 7;
+    self.0 ^= self.0 << 17;
+    self.0
+  }
+
+  fn below(&mut self, n: u64) -> u64 {
+    self.next() % n
+  }
+
+  fn f(&mut self, lo: f32, hi: f32) -> f32 {
+    lo + (self.next() >> 40) as f32 / (1u64 << 24) as f32 * (hi - lo)
+  }
+}
+
+/// One random edit; returns false if it changed nothing.
+fn random_edit(ed: &mut Editor<MemoryStorage>, rng: &mut Rng, now: &mut i64) -> bool {
+  let before = ed.page().unwrap();
+  match rng.below(7) {
+    0..=1 => {
+      let (x, y) = (rng.f(0.0, 300.0), rng.f(0.0, 300.0));
+      let pts: Vec<(f32, f32)> = (0..2 + rng.below(6))
+        .map(|i| (x + i as f32 * rng.f(1.0, 8.0), y + rng.f(-5.0, 5.0)))
+        .collect();
+      ed.set_tool([Tool::Pen, Tool::Pencil, Tool::Highlighter][rng.below(3) as usize])
+        .unwrap();
+      draw(ed, &pts);
+    }
+    2 => {
+      ed.set_tool(Tool::Eraser).unwrap();
+      let (x, y) = (rng.f(0.0, 300.0), rng.f(0.0, 300.0));
+      gesture(
+        ed,
+        PointerKind::Pen,
+        &[(x, y), (x + rng.f(-60.0, 60.0), y + rng.f(-60.0, 60.0))],
+      );
+    }
+    3 => {
+      ed.set_tool(Tool::Lasso).unwrap();
+      let (x, y) = (rng.f(-20.0, 250.0), rng.f(-20.0, 250.0));
+      gesture(ed, PointerKind::Mouse, &rect_lasso(x, y, x + 120.0, y + 120.0));
+      if !ed.selection().is_empty() {
+        match rng.below(2) {
+          0 => ed.move_selection(rng.f(-30.0, 30.0), rng.f(-30.0, 30.0)).unwrap(),
+          _ => ed.delete_selection().unwrap(),
+        }
+      }
+    }
+    4 => {
+      ed.set_tool(Tool::Text).unwrap();
+      ed.text_click(Point::new(rng.f(400.0, 900.0), rng.f(0.0, 900.0)))
+        .unwrap();
+      ed.text_insert(&format!("t{}", rng.below(100))).unwrap();
+      if rng.below(2) == 0 {
+        ed.text_enter().unwrap();
+        ed.text_insert("more").unwrap();
+      }
+      *now += 600;
+      ed.tick(*now).unwrap();
+      ed.set_tool(Tool::Pen).unwrap();
+    }
+    5 => {
+      let w = 1 + rng.below(500) as u32;
+      ed.insert_image(
+        &rng.next().to_le_bytes(),
+        (w, 50),
+        Point::new(rng.f(0.0, 300.0), 0.0),
+        200.0,
+        None,
+      )
+      .unwrap();
+      ed.clear_selection();
+    }
+    _ => {
+      ed.set_tool(Tool::Lasso).unwrap();
+      let page = ed.page().unwrap();
+      if let Some(b) = page.blocks.get(rng.below(page.blocks.len().max(1) as u64) as usize)
+        && !matches!(b.content, BlockContent::Ink(_))
+      {
+        ed.select(vec![Item::Block(b.id)]);
+        ed.move_selection(rng.f(-10.0, 10.0), 7.0).unwrap();
+      }
+    }
+  }
+  ed.page().unwrap() != before
+}
+
+#[test]
+fn random_undo_redo_returns_to_the_exact_earlier_page() {
+  for seed in 1..=12u64 {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let mut ed = editor();
+    let mut now = 0;
+    let mut history = vec![normalized(&ed.page().unwrap())];
+    let mut at = 0;
+    for step in 0..120 {
+      match rng.below(10) {
+        0..=5 => {
+          if random_edit(&mut ed, &mut rng, &mut now) {
+            history.truncate(at + 1);
+            history.push(normalized(&ed.page().unwrap()));
+            at += 1;
+          }
+        }
+        6..=7 => {
+          let changed = ed.undo().unwrap();
+          assert_eq!(changed, at > 0, "seed {seed} step {step}");
+          at = at.saturating_sub(1);
+        }
+        _ => {
+          let changed = ed.redo().unwrap();
+          assert_eq!(changed, at + 1 < history.len(), "seed {seed} step {step}");
+          if changed {
+            at += 1;
+          }
+        }
+      }
+      assert_eq!(normalized(&ed.page().unwrap()), history[at], "seed {seed} step {step}");
+    }
+    assert!(history.len() > 15, "seed {seed}: only {} edits", history.len());
+    while ed.undo().unwrap() {}
+    assert!(ed.page().unwrap().blocks.is_empty(), "seed {seed}");
+    assert_eq!(reopen(&ed), ed.notebook(), "seed {seed}");
+  }
+}

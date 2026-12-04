@@ -1,0 +1,84 @@
+//! Block placement on a page: anchors resolved to page coordinates, and estimated bounds when the host has not
+//! reported the laid-out ones.
+
+use std::collections::HashMap;
+
+use oxnote_core::{Anchor, Block, BlockContent, BlockId, Point, Rect, TextItem};
+
+/// Page origin of every block: its position plus the origin of what it is anchored to (as the canvas resolves it).
+pub fn origins(blocks: &[&Block]) -> HashMap<BlockId, Point> {
+  let by_id: HashMap<BlockId, &Block> = blocks.iter().map(|b| (b.id, *b)).collect();
+  let mut out = HashMap::new();
+  for b in blocks {
+    resolve(b, &by_id, blocks, &mut out, 0);
+  }
+  out
+}
+
+fn resolve(
+  block: &Block,
+  by_id: &HashMap<BlockId, &Block>,
+  blocks: &[&Block],
+  out: &mut HashMap<BlockId, Point>,
+  depth: usize,
+) -> Point {
+  if let Some(p) = out.get(&block.id) {
+    return *p;
+  }
+  let target = match block.anchor {
+    _ if depth > 32 => None,
+    None => None,
+    Some(Anchor::Block { block: id }) => by_id.get(&id).copied().filter(|b| b.id != block.id),
+    Some(Anchor::PdfPage { page: r }) => blocks
+      .iter()
+      .copied()
+      .find(|b| matches!(&b.content, BlockContent::PdfPage(p) if p.page == r) && b.id != block.id),
+  };
+  let base = target.map_or(Point::ZERO, |t| resolve(t, by_id, blocks, out, depth + 1));
+  let p = Point::new(base.x + block.position.x, base.y + block.position.y);
+  out.insert(block.id, p);
+  p
+}
+
+/// Rough bounds of a block at `origin`, for hit testing until the host reports real ones.
+pub fn estimate(block: &Block, origin: Point) -> Rect {
+  let at = |w: f32, h: f32| Rect::new(origin.x, origin.y, w.max(1.0), h.max(1.0));
+  match &block.content {
+    BlockContent::Ink(ink) => match ink.bounds() {
+      Some(r) => {
+        let m = ink.strokes.iter().map(|s| s.width).fold(0.0, f32::max) / 2.0;
+        Rect::new(
+          r.origin.x + origin.x - m,
+          r.origin.y + origin.y - m,
+          r.size.width + 2.0 * m,
+          r.size.height + 2.0 * m,
+        )
+      }
+      None => at(0.0, 0.0),
+    },
+    BlockContent::Image(i) => {
+      let s = i.size.or(block.size);
+      at(s.map_or(100.0, |s| s.width), s.map_or(100.0, |s| s.height))
+    }
+    BlockContent::Text(t) => {
+      let (mut lines, mut chars) = (0usize, 0usize);
+      t.walk(&mut |item| {
+        if let TextItem::Paragraph(p) = item {
+          lines += 1;
+          chars = chars.max(p.plain_text().chars().count());
+        }
+      });
+      let width = block.size.map_or(chars as f32 * 6.5 + 8.0, |s| s.width).max(20.0);
+      at(width, lines.max(1) as f32 * 17.0)
+    }
+    BlockContent::File(_) => at(160.0, 24.0),
+    BlockContent::PdfPage(p) => {
+      let s = p.size.or(block.size);
+      at(s.map_or(612.0, |s| s.width), s.map_or(792.0, |s| s.height))
+    }
+  }
+}
+
+pub fn contains(r: &Rect, p: Point) -> bool {
+  p.x >= r.origin.x && p.x <= r.right() && p.y >= r.origin.y && p.y <= r.bottom()
+}

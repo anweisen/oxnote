@@ -3717,6 +3717,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxnote-editor"
+version = "0.1.0"
+dependencies = [
+ "oxnote-core",
+ "oxnote-ink",
+ "oxnote-store",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "oxnote-export"
 version = "0.1.0"
 dependencies = [

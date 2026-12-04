@@ -1,0 +1,19 @@
+//! The platform-independent editing session of oxnote: a [`Editor`] owns a notebook [`Store`] (or a read-only
+//! notebook), the open page, the tool, the selection and the undo history. Hosts feed pointer samples, keys and the
+//! clock; the editor turns them into store operations and reports what to redraw as [`PageDelta`]s.
+//! Design: `docs/superpowers/specs/m4-editor.md`.
+//!
+//! [`Store`]: oxnote_store::Store
+
+mod change;
+mod editor;
+mod geom;
+mod text;
+mod textbox;
+
+pub use editor::{Editor, EditorError, Item, PageDelta, Tool};
+pub use oxnote_ink::{InkStyle, PointerKind, Sample, WetStroke};
+pub use textbox::{Motion, TextCaret, TextPos};
+
+/// Typing pause after which a text box's edits are written to the store.
+pub const TEXT_COMMIT_MS: i64 = 500;
