@@ -1,0 +1,22 @@
+---
+source: crates/oxnote-ink/tests/golden.rs
+expression: "build(InkStyle::pen(), PointerKind::Pen, &events)"
+---
+{
+  "color": {
+    "a": 255,
+    "b": 0,
+    "g": 0,
+    "r": 0
+  },
+  "points": [
+    {
+      "pressure": 0.5,
+      "t_ms": 0,
+      "x": 3.30078125,
+      "y": 4.3984375
+    }
+  ],
+  "tool": "pen",
+  "width": 1.5
+}

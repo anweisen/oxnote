@@ -1,0 +1,144 @@
+//! Hit testing against stroke capsules (round-capped segments whose radius follows pressure, as drawn) and lasso
+//! polygons.
+
+use oxnote_core::{Point, Stroke};
+
+use crate::style::radius;
+
+/// A lasso selects a stroke when at least this fraction of its points lies inside.
+pub const LASSO_FRACTION: f32 = 0.6;
+
+type P = (f32, f32);
+
+fn sub(a: P, b: P) -> P {
+  (a.0 - b.0, a.1 - b.1)
+}
+
+fn dot(a: P, b: P) -> f32 {
+  a.0 * b.0 + a.1 * b.1
+}
+
+pub fn point_segment_distance(p: P, a: P, b: P) -> f32 {
+  let ab = sub(b, a);
+  let len2 = dot(ab, ab);
+  let t = if len2 > 0.0 {
+    (dot(sub(p, a), ab) / len2).clamp(0.0, 1.0)
+  } else {
+    0.0
+  };
+  let d = sub(p, (a.0 + t * ab.0, a.1 + t * ab.1));
+  dot(d, d).sqrt()
+}
+
+/// Closest points of segments `p0..p1` and `q0..q1`: (distance, parameter on p, parameter on q).
+pub fn segment_segment(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
+  let d1 = sub(p1, p0);
+  let d2 = sub(q1, q0);
+  let r = sub(p0, q0);
+  let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+  let eps = 1e-12;
+  let (s, t) = if a <= eps && e <= eps {
+    (0.0, 0.0)
+  } else if a <= eps {
+    (0.0, (f / e).clamp(0.0, 1.0))
+  } else {
+    let c = dot(d1, r);
+    if e <= eps {
+      ((-c / a).clamp(0.0, 1.0), 0.0)
+    } else {
+      let b = dot(d1, d2);
+      let denom = a * e - b * b;
+      let mut s = if denom > eps {
+        ((b * f - c * e) / denom).clamp(0.0, 1.0)
+      } else {
+        0.0
+      };
+      let mut t = (b * s + f) / e;
+      if t < 0.0 {
+        t = 0.0;
+        s = (-c / a).clamp(0.0, 1.0);
+      } else if t > 1.0 {
+        t = 1.0;
+        s = ((b - c) / a).clamp(0.0, 1.0);
+      }
+      (s, t)
+    }
+  };
+  let cp = (p0.0 + d1.0 * s, p0.1 + d1.1 * s);
+  let cq = (q0.0 + d2.0 * t, q0.1 + d2.1 * t);
+  let d = sub(cp, cq);
+  (dot(d, d).sqrt(), s, t)
+}
+
+/// Whether a capsule of `radius` around `a..b` (page points) touches `stroke` drawn at `origin`.
+pub fn stroke_hits_segment(stroke: &Stroke, origin: Point, a: Point, b: Point, radius_pt: f32) -> bool {
+  let pts = &stroke.points;
+  let (a, b) = ((a.x - origin.x, a.y - origin.y), (b.x - origin.x, b.y - origin.y));
+  let n = pts.len();
+  (0..n.saturating_sub(1).max(usize::from(n > 0))).any(|i| {
+    let (p, q) = (&pts[i], &pts[(i + 1).min(n - 1)]);
+    let (d, s, _) = segment_segment((p.x, p.y), (q.x, q.y), a, b);
+    let (rp, rq) = (radius(stroke.width, p.pressure), radius(stroke.width, q.pressure));
+    d <= rp + s * (rq - rp) + radius_pt
+  })
+}
+
+pub fn stroke_hits_point(stroke: &Stroke, origin: Point, p: Point, radius_pt: f32) -> bool {
+  stroke_hits_segment(stroke, origin, p, p, radius_pt)
+}
+
+/// Even-odd rule; the polygon closes itself.
+pub fn point_in_polygon(polygon: &[Point], p: Point) -> bool {
+  let mut inside = false;
+  let n = polygon.len();
+  let mut j = n.wrapping_sub(1);
+  for i in 0..n {
+    let (a, b) = (polygon[i], polygon[j]);
+    if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+      inside = !inside;
+    }
+    j = i;
+  }
+  inside
+}
+
+/// Whether the lasso `polygon` (page points) selects `stroke` drawn at `origin`: [`LASSO_FRACTION`] of its points
+/// inside.
+pub fn lasso_selects(polygon: &[Point], stroke: &Stroke, origin: Point) -> bool {
+  if stroke.points.is_empty() || polygon.len() < 3 {
+    return false;
+  }
+  let inside = stroke
+    .points
+    .iter()
+    .filter(|p| point_in_polygon(polygon, Point::new(p.x + origin.x, p.y + origin.y)))
+    .count();
+  inside as f32 >= LASSO_FRACTION * stroke.points.len() as f32
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn segment_distances() {
+    assert_eq!(point_segment_distance((0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)), 1.0);
+    assert_eq!(point_segment_distance((3.0, 4.0), (0.0, 0.0), (0.0, 0.0)), 5.0);
+    let (d, s, t) = segment_segment((0.0, 0.0), (2.0, 0.0), (1.0, 1.0), (1.0, 3.0));
+    assert_eq!((d, s, t), (1.0, 0.5, 0.0));
+    assert_eq!(segment_segment((0.0, 0.0), (2.0, 2.0), (0.0, 2.0), (2.0, 0.0)).0, 0.0);
+  }
+
+  #[test]
+  fn polygon() {
+    let sq = [
+      Point::new(0.0, 0.0),
+      Point::new(10.0, 0.0),
+      Point::new(10.0, 10.0),
+      Point::new(0.0, 10.0),
+    ];
+    assert!(point_in_polygon(&sq, Point::new(5.0, 5.0)));
+    assert!(!point_in_polygon(&sq, Point::new(15.0, 5.0)));
+    assert!(!point_in_polygon(&[], Point::new(0.0, 0.0)));
+  }
+}

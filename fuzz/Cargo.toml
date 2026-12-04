@@ -13,6 +13,8 @@ libfuzzer-sys = "0.4"
 oxnote-import-one = { path = "../crates/oxnote-import-one" }
 oxnote-export = { path = "../crates/oxnote-export" }
 oxnote-store = { path = "../crates/oxnote-store" }
+oxnote-ink = { path = "../crates/oxnote-ink" }
+oxnote-core = { path = "../crates/oxnote-core" }
 uuid = "1"
 
 # Separate workspace: cargo-fuzz needs nightly and sanitizer flags the main workspace must not inherit.
@@ -43,6 +45,13 @@ bench = false
 [[bin]]
 name = "stroke_points"
 path = "fuzz_targets/stroke_points.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stroke_builder"
+path = "fuzz_targets/stroke_builder.rs"
 test = false
 doc = false
 bench = false

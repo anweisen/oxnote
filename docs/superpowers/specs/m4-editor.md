@@ -28,6 +28,47 @@ path.
 - Hit testing: point/segment vs stroke capsule distance with pressure width; lasso polygon vs stroke (fraction of
   points inside, threshold 0.6); a coarse grid or BVH per ink block so erasing on a 600k-segment page stays below 1 ms.
 
+#### Implemented (2026-12-04)
+
+- `StrokeBuilder::new(style, pointer_kind)`, `push(&[Sample])` per input event (coalesced samples in order, predicted
+  ones last; predictions of the previous event are dropped), `wet() -> &WetStroke { style, points, committed }`
+  (`points[..committed]` will be stored, the rest are predictions), `finish(id) -> Option<Stroke>`. Consecutive
+  duplicate samples are skipped, non-finite values become 0 or `None`, coordinates are clamped to the grid range.
+- Lag bound: every smoothed point lies at most as far from its raw sample as that sample is from the previous one,
+  and `finish` moves the last point onto the last raw sample, so a stroke ends where the pen lifted.
+- Thinning (`thin`): Douglas-Peucker over position (0.1 pt = 0.035 mm), pressure (0.01) and tilt/azimuth
+  (0.02 rad); a straight run with constant pressure keeps its two ends. Then `InkPoint::canonical` and dropping of
+  points that became equal on the grid.
+- Hit testing uses the canvas's radius rule (`radius(width, pressure)`, 0.2 to 1.0 of half the nominal width),
+  interpolated along the segment at the closest point; an eraser sample is a capsule from the previous sample to the
+  current one, so fast swipes do not skip strokes.
+- `StrokeIndex<K>`: a uniform 16 pt grid of segments, generic over the key, so the editor keeps one index per page
+  keyed by (block, stroke) instead of one per ink block (imported pages have one ink block per stroke). Removal
+  leaves stale cell entries that are compacted once more than half of the entries are dead.
+
+#### Smoothing (measured 2026-12-04, `examples/smoothing.rs`)
+
+Synthetic 240 Hz streams of known curves (slow and fast loops, a line, small letters) with Gaussian noise, and a
+mouse case with positions rounded to whole pixels at 100 % (0.75 pt). Per filter: RMS distance to the true curve
+(shape error) and mean distance to the true position at sample time (noise + lag), in pt, worst path:
+
+| Input | none | EMA 0.5 | one-euro (1 to 15 Hz, beta 0.05 to 0.1) |
+|---|---|---|---|
+| noise 0.02 pt (good digitizer) | 0.025 / 0.03 | 0.119 / 1.12 | 0.116 to 0.127 / 1.10 to 1.16 |
+| noise 0.1 pt | 0.123 / 0.13 | 0.123 / 1.09 | 0.122 to 0.131 / 1.09 to 1.16 |
+| mouse, whole pixels | 0.370 / 0.38 | 0.195 / 1.10 | 0.185 to 0.209 / 1.09 to 1.24 |
+
+Decision: pens are not smoothed (digitizers filter already, the remaining jitter is below 0.2 px at 100 % and any
+filter cuts corners of fast writing and adds up to one sample of lag); mouse and touch get an EMA of 0.5, which
+halves the staircase of whole-pixel positions. Under the one-sample lag bound a one-euro filter gains nothing over the
+EMA (the bound clamps it most of the time) and needs three parameters, so it is not used (`Smoothing::OneEuro` stays
+for experiments).
+
+#### Eraser benchmark (release, rdev, `examples/erase_bench.rs`)
+
+20 000 handwriting-sized strokes of 30 segments (600 000 segments): index built in 40 ms; eraser sample (4 pt
+capsule from the previous sample) p50 1.2 us, p99 3.0 us, max 115 us; brute force 3.0 ms per sample.
+
 ### `oxnote-editor` (new, no GPU, wasm32)
 
 The platform-independent editing session: owns a `Store` (or a read-only notebook for OneNote files opened without

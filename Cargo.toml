@@ -15,6 +15,7 @@ oxnote-core = { path = "crates/oxnote-core" }
 oxnote-import-one = { path = "crates/oxnote-import-one" }
 oxnote-export = { path = "crates/oxnote-export" }
 oxnote-store = { path = "crates/oxnote-store" }
+oxnote-ink = { path = "crates/oxnote-ink" }
 # onenote_parser's path type; keep on the version it uses
 typed-path = "0.12"
 serde = { version = "1", features = ["derive"] }

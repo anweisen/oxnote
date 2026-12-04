@@ -1,0 +1,15 @@
+//! Ink input without a GPU: turning pointer samples into strokes ([`StrokeBuilder`]), tool presets ([`InkStyle`]),
+//! hit testing with pressure width ([`hit`]), lasso selection and a uniform-grid [`StrokeIndex`] for fast erasing.
+//! All coordinates are page points. Design and measurements: `docs/superpowers/specs/m4-editor.md`.
+
+pub mod builder;
+pub mod hit;
+pub mod index;
+pub mod sample;
+pub mod style;
+
+pub use builder::{Smoothing, StrokeBuilder, THIN_TOLERANCE, WetStroke, thin};
+pub use hit::{lasso_selects, point_in_polygon, stroke_hits_point, stroke_hits_segment};
+pub use index::StrokeIndex;
+pub use sample::{PointerKind, Sample};
+pub use style::{InkStyle, MIN_PRESSURE_WIDTH, radius};

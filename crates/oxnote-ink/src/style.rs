@@ -1,0 +1,64 @@
+use oxnote_core::{Color, InkTool};
+use serde::{Deserialize, Serialize};
+
+/// Width factor at pressure 0; pressure 1 draws the nominal width. Same as the canvas, so hits match what is drawn.
+pub const MIN_PRESSURE_WIDTH: f32 = 0.2;
+
+/// Radius of a stroke of nominal `width` at a point with `pressure` (as the canvas draws it).
+pub fn radius(width: f32, pressure: Option<f32>) -> f32 {
+  let factor = match pressure {
+    Some(p) if p.is_finite() => MIN_PRESSURE_WIDTH + (1.0 - MIN_PRESSURE_WIDTH) * p.clamp(0.0, 1.0),
+    _ => 1.0,
+  };
+  (width.max(0.0) * 0.5 * factor).max(0.01)
+}
+
+/// Tool, colour and nominal width of new strokes.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InkStyle {
+  pub tool: InkTool,
+  pub color: Color,
+  /// Points at pressure 1.
+  pub width: f32,
+}
+
+impl InkStyle {
+  pub const fn pen() -> Self {
+    Self {
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 1.5,
+    }
+  }
+
+  pub const fn pencil() -> Self {
+    Self {
+      tool: InkTool::Pencil,
+      color: Color::rgb(64, 64, 64),
+      width: 1.0,
+    }
+  }
+
+  /// Yellow; the canvas draws highlighters translucent and below other ink.
+  pub const fn highlighter() -> Self {
+    Self {
+      tool: InkTool::Highlighter,
+      color: Color::rgb(255, 235, 0),
+      width: 12.0,
+    }
+  }
+
+  pub fn for_tool(tool: InkTool) -> Self {
+    match tool {
+      InkTool::Pen => Self::pen(),
+      InkTool::Pencil => Self::pencil(),
+      InkTool::Highlighter => Self::highlighter(),
+    }
+  }
+}
+
+impl Default for InkStyle {
+  fn default() -> Self {
+    Self::pen()
+  }
+}

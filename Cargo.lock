@@ -3739,6 +3739,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxnote-ink"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "oxnote-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oxnote-store"
 version = "0.1.0"
 dependencies = [

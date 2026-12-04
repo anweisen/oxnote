@@ -13,12 +13,12 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-import-one` | Converts [`onenote_parser`](https://crates.io/crates/onenote_parser) output into the core model. All OneNote-specific code lives here. |
 | `crates/oxnote-export` | Writes a notebook, section or page as JSON (the core model), Markdown, or HTML. |
 | `crates/oxnote-store` | The notebook folder: per-device append-only operation logs, content-addressed assets, a deterministic merge of all devices' logs, compact ink encoding, snapshots in a local cache. Works on any synced folder; builds for the web (in-memory storage). |
+| `crates/oxnote-ink` | Ink input without a GPU: builds strokes from pen, mouse or touch samples (coalesced and predicted samples, smoothing for mouse and touch, thinning of straight runs, canonical grid), tool presets, hit testing with pressure width, lasso selection, and a grid index that keeps erasing on a 600k-segment page in microseconds. Builds for the web. |
 | `crates/oxnote-canvas` | Renders one page with wgpu: ink (instanced segments, round caps, pressure width, translucent highlighter layer), rich text (cosmic-text/glyphon: runs, lists, tags, tables), images and PDF previews as textures, attachments, placeholders for missing assets, pan and zoom. No windowing; hosts pass a device, queue and target. Builds for the web. |
 | `crates/oxnote-desktop` | The `oxnote-desktop` viewer (GPUI): notebook tree on the left, the canvas on the right, pan and zoom. Read only in M3. See [Desktop app](#desktop-app). |
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 
-Planned: `oxnote-desktop` (GPUI shell, M3), `ink` (stroke smoothing, hit testing, eraser), and shells: SwiftUI on
-iPad, WASM on the web.
+Planned: shells for SwiftUI on iPad and WASM on the web.
 
 ## Model notes
 
@@ -120,12 +120,13 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | store: OneNote samples round trip, conflict rules, torn/missing segments, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
 | `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
-| fuzzing the importer, exporters, store log replay and the compact stroke decoder | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| fuzzing the importer, exporters, store log replay, the compact stroke decoder and the stroke builder | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| ink: builder output for synthetic pen, mouse and tap streams (JSON snapshots), lag bound, thinning error bound, index and lasso against brute force | `crates/oxnote-ink/src`, `crates/oxnote-ink/tests` | `cargo test`; `cargo run --release -p oxnote-ink --example erase_bench` (eraser timing), `--example smoothing` (filter comparison) |
 | canvas geometry: segment expansion, anchors, view transform, text layout boxes, tables, image downscale | `crates/oxnote-canvas/src` | `cargo test`, no GPU |
 | canvas golden images (ink, rich text, table, images/files/PDF previews, anchors + zoom, a `testdata/` page) | `crates/oxnote-canvas/tests/golden.rs`, PNGs in `tests/golden/` | `cargo test` with Mesa llvmpipe, else skipped; CI Linux installs lavapipe and sets `OXNOTE_REQUIRE_GPU=1`; `OXNOTE_UPDATE_GOLDEN=1` rewrites them |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
-| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 
