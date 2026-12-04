@@ -254,6 +254,12 @@ impl Host for ChildWindowHost {
     Some(t.elapsed())
   }
 
+  fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas)) {
+    if let Some(s) = &mut self.surface {
+      f(&s.gpu.device, &s.gpu.queue, &mut s.canvas);
+    }
+  }
+
   fn wait_gpu(&self) {
     if let Some(s) = &self.surface {
       s.gpu.wait();

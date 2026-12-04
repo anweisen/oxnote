@@ -14,6 +14,7 @@ use oxnote_core::Color;
 
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, load};
+use crate::pdf_tiles::PdfTiles;
 use crate::stats::Samples;
 use crate::tree::{self, PageRef, Row, RowKind};
 use crate::view::ViewState;
@@ -86,6 +87,8 @@ struct Viewer {
   window_ms: Option<f64>,
   first_page_ms: Option<f64>,
   bench: Option<Bench>,
+  /// Open PDFs of the notebook, rendering tiles on the background executor.
+  pdf_tiles: PdfTiles,
 }
 
 /// Physical pixels per point at zoom 1.
@@ -168,6 +171,7 @@ impl Viewer {
       });
     }
     self.title = Some(format!("{} - oxnote", loaded.notebook.name));
+    self.pdf_tiles = PdfTiles::default();
     self.doc = Some(Doc {
       rows: tree::rows(&loaded.notebook),
       loaded: Arc::new(loaded),
@@ -300,6 +304,7 @@ impl Viewer {
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
     let rendered = self.host.paint(window, bounds, &view, &overlays, redraw);
+    self.after_paint(window, cx);
     if let Some(took) = prepare
       && let Some(start) = self.page_switch.take()
     {
@@ -331,6 +336,43 @@ impl Viewer {
     if self.bench.as_ref().is_some_and(|b| b.switches >= BENCH_SWITCHES * 2) && self.page_switch.is_none() {
       self.bench_step(t0, rendered, window, cx);
     }
+  }
+
+  /// Hands missing PDF tiles to the background executor and keeps frames coming while images still upload.
+  fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    let (mut requests, mut loading) = (Vec::new(), false);
+    self.host.with_canvas(&mut |_, _, canvas| {
+      requests = canvas.take_pdf_requests();
+      loading = canvas.is_loading();
+    });
+    if loading {
+      self.redraw = true;
+      window.request_animation_frame();
+    }
+    let Some(doc) = &self.doc else { return };
+    if requests.is_empty() {
+      return;
+    }
+    let (loaded, tiles) = (doc.loaded.clone(), self.pdf_tiles.clone());
+    let job = cx
+      .background_executor()
+      .spawn(async move { tiles.render(&requests, &loaded.notebook, loaded.assets.as_ref()) });
+    cx.spawn(async move |this, cx| {
+      let rendered = job.await;
+      let _ = this.update(cx, |this, cx| {
+        this.host.with_canvas(&mut |device, queue, canvas| {
+          for (key, result) in &rendered {
+            match result {
+              Ok(b) => canvas.set_pdf_tile(device, queue, *key, (b.width, b.height), &b.rgba),
+              Err(_) => canvas.pdf_tile_failed(*key),
+            }
+          }
+        });
+        this.redraw = true;
+        cx.notify();
+      });
+    })
+    .detach();
   }
 
   fn bench_step(&mut self, t0: Instant, rendered: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
@@ -669,6 +711,7 @@ pub fn run(opts: Options) {
               window_ms: None,
               first_page_ms: None,
               bench: None,
+              pdf_tiles: PdfTiles::default(),
               page_bounds: None,
             };
             if let Some(path) = opts.path.clone() {

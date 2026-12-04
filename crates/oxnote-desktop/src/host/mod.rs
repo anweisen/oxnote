@@ -7,7 +7,7 @@ mod readback;
 use std::time::Duration;
 
 use gpui::{Bounds, Pixels, Window};
-use oxnote_canvas::{PagePreparer, PreparedPage};
+use oxnote_canvas::{Canvas, PagePreparer, PreparedPage};
 use oxnote_core::Rect;
 
 #[cfg(windows)]
@@ -32,6 +32,8 @@ pub trait Host {
     overlays: &[Bounds<Pixels>],
     redraw: bool,
   ) -> Option<Duration>;
+  /// Runs `f` with the canvas and its GPU, if they exist yet.
+  fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas));
   /// Blocks until the GPU finished the submitted work (for measurements).
   fn wait_gpu(&self);
   /// Releases the GPU resources, then any native window, before GPUI shuts down.

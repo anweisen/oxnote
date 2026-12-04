@@ -9,6 +9,8 @@ mod gpu;
 #[cfg(gui)]
 mod host;
 mod load;
+#[cfg(gui)]
+mod pdf_tiles;
 mod stats;
 mod tree;
 mod view;

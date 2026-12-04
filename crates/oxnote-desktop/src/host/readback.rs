@@ -75,6 +75,12 @@ impl Host for ReadbackHost {
     took
   }
 
+  fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas)) {
+    if let Some((gpu, canvas)) = &mut self.gpu {
+      f(&gpu.device, &gpu.queue, canvas);
+    }
+  }
+
   fn wait_gpu(&self) {
     if let Some((gpu, _)) = &self.gpu {
       gpu.wait();
