@@ -23,3 +23,10 @@ path = "fuzz_targets/import_section.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "import_notebook"
+path = "fuzz_targets/import_notebook.rs"
+test = false
+doc = false
+bench = false

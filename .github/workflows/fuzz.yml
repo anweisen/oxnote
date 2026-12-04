@@ -18,7 +18,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [import_section]
+        include:
+          - target: import_section
+            seeds: "*.one"
+          - target: import_notebook
+            seeds: "*.onetoc2"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -31,7 +35,7 @@ jobs:
       - name: seed corpus from testdata
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
-          find testdata -name '*.one' -size -20M -exec cp {} fuzz/corpus/${{ matrix.target }}/ \;
+          find testdata -name '${{ matrix.seeds }}' -size -20M -exec cp {} fuzz/corpus/${{ matrix.target }}/ \;
       # The prebuilt cargo-fuzz is a musl binary and would default to the musl target, which sanitizers reject.
       - name: fuzz
         run: >
