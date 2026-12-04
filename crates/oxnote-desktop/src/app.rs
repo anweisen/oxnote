@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-  App, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
-  MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window, WindowBounds,
-  WindowOptions, canvas, div, prelude::*, px, rgb, size,
+  App, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
+  MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window,
+  WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
 use oxnote_core::{BlockId, Color, InkPoint, InkTool, Notebook, Stroke, StrokeId};
-use oxnote_editor::{EditorError, Motion, PointerKind, Sample, TextCaret, TextPos, Tool};
+use oxnote_editor::{EditorError, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
 
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, NotebookEditor, load};
@@ -609,6 +609,74 @@ impl Viewer {
     .detach();
   }
 
+  /// Asks for an image or a PDF and places it at the top left of the visible area.
+  fn prompt_insert(&mut self, cx: &mut Context<Self>) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+      files: true,
+      directories: false,
+      multiple: true,
+      prompt: None,
+    });
+    cx.spawn(async move |this, cx| {
+      let Ok(Ok(Some(paths))) = paths.await else { return };
+      let _ = this.update(cx, |this, cx| this.insert_files(paths, cx));
+    })
+    .detach();
+  }
+
+  /// Reads `paths` in the background and inserts each: PDFs as stacked pages, everything else as an image.
+  fn insert_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    let read = cx.background_executor().spawn(async move {
+      paths
+        .into_iter()
+        .map(|p| {
+          let bytes = std::fs::read(&p);
+          (p, bytes)
+        })
+        .collect::<Vec<_>>()
+    });
+    cx.spawn(async move |this, cx| {
+      let files = read.await;
+      let _ = this.update(cx, |this, cx| {
+        for (path, bytes) in files {
+          match bytes {
+            Ok(bytes) => this.insert_file(&path, &bytes, cx),
+            Err(e) => this.status = format!("{}: {e}", path.display()),
+          }
+        }
+        cx.notify();
+      });
+    })
+    .detach();
+  }
+
+  fn insert_file(&mut self, path: &std::path::Path, bytes: &[u8], cx: &mut Context<Self>) {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let at = oxnote_core::Point::new(self.view.origin.x + 24.0, self.view.origin.y + 24.0);
+    if bytes.starts_with(b"%PDF") {
+      let options = PdfInsert {
+        file_name: name,
+        ..Default::default()
+      };
+      self.edit(cx, |e| e.insert_pdf(bytes, at, options).map(|_| ()));
+      return;
+    }
+    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
+      .with_guessed_format()
+      .ok()
+      .and_then(|r| r.into_dimensions().ok());
+    let Some(dims) = dims else {
+      self.status = format!("{}: not an image or PDF", path.display());
+      return;
+    };
+    // at most 80 % of the visible width
+    let visible = f32::from(self.canvas_bounds.size.width) / (oxnote_canvas::PX_PER_PT * self.view.zoom.max(0.01));
+    self.edit(cx, |e| {
+      e.insert_image(bytes, dims, at, visible * 0.8, name.as_deref())
+        .map(|_| ())
+    });
+  }
+
   fn tool_button(
     &self,
     id: &'static str,
@@ -811,6 +879,7 @@ impl Render for Viewer {
           .child(self.tool_button("t-eraser", "Eraser", Some(Tool::Eraser), cx))
           .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
           .child(self.tool_button("t-text", "Text", Some(Tool::Text), cx))
+          .child(button("insert", "Insert...").on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))))
           .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.undo().map(|_| ())))))
           .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.redo().map(|_| ())))))
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
@@ -846,6 +915,7 @@ impl Render for Viewer {
           .child(
             div()
               .id("canvas")
+              .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| this.insert_files(paths.paths().to_vec(), cx)))
               .flex_1()
               .h_full()
               .relative()
