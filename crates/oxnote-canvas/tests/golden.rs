@@ -568,3 +568,48 @@ fn prepared_on_a_worker_thread_matches_set_page() {
   assert_eq!(canvas.page_bounds(), bounds);
   assert!(direct == render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &v));
 }
+
+#[test]
+fn sub_superscript() {
+  let Some(gpu) = gpu() else { return };
+  let sup = |t: &str| run(t, |s| s.superscript = true);
+  let sub = |t: &str| run(t, |s| s.subscript = true);
+  let items = vec![
+    TextItem::Paragraph(para(vec![
+      TextRun::plain("E = mc"),
+      sup("2"),
+      TextRun::plain(", H"),
+      sub("2"),
+      TextRun::plain("O, x"),
+      sub("i"),
+      sup("n+1"),
+      TextRun::plain(" and 1"),
+      sup("st"),
+      TextRun::plain(" place"),
+    ])),
+    TextItem::Paragraph(para(vec![
+      run("Large ", |s| s.size = Some(20.0)),
+      run("a", |s| {
+        s.size = Some(20.0);
+        s.color = Some(Color::rgb(200, 0, 0));
+        s.superscript = true;
+      }),
+      run(" b", |s| s.size = Some(20.0)),
+      run("k", |s| {
+        s.size = Some(20.0);
+        s.subscript = true;
+        s.underline = true;
+      }),
+    ])),
+  ];
+  let p = page(vec![text_block(10.0, 10.0, 260.0, items)]);
+  let size = (560, 140);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 2.0, Point::ZERO),
+  );
+  check("sub_superscript", size, &rgba);
+}

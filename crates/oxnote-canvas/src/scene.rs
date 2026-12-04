@@ -37,6 +37,11 @@ pub const PLACEHOLDER_IMAGE: Size = Size {
 };
 /// Points per image pixel when an image has no display size (96 dpi).
 pub const PT_PER_IMAGE_PX: f32 = 0.75;
+/// Font size of sub- and superscript runs relative to their stored size.
+pub const SCRIPT_SCALE: f32 = 0.65;
+/// Baseline shift of superscripts (up) and subscripts (down) in units of the run's stored size.
+pub const SUPERSCRIPT_RISE: f32 = 0.35;
+pub const SUBSCRIPT_DROP: f32 = 0.15;
 
 const TEXT_COLOR: Color = Color::rgb(0, 0, 0);
 const LINK_COLOR: Color = Color::rgb(5, 99, 193);
@@ -422,32 +427,37 @@ impl Builder<'_> {
     let mut buffer = Buffer::new(fs, Metrics::new(first_size, first_size * LINE_HEIGHT));
     buffer.set_wrap(Wrap::WordOrGlyph);
     buffer.set_size(text_width, None);
-    let spans = p.runs.iter().enumerate().map(|(i, run)| {
-      let s = &run.style;
-      let mut size = s
-        .size
-        .filter(|v| *v > 0.0 && v.is_finite())
-        .unwrap_or(DEFAULT_FONT_SIZE);
-      if s.superscript || s.subscript {
-        size *= 0.65;
-      }
-      let color = s.color.or(run.link.as_ref().map(|_| LINK_COLOR)).unwrap_or(TEXT_COLOR);
+    let colors: Vec<Color> = p.runs.iter().map(run_color).collect();
+    let attrs = |i: usize| {
+      let s = &p.runs[i].style;
+      let size = run_size(s) * if script_shift(s, 1.0) != 0.0 { SCRIPT_SCALE } else { 1.0 };
       let mut attrs = Attrs::new()
         .metrics(Metrics::new(size, size * LINE_HEIGHT))
-        .color(text_color(color))
+        .color(text_color(colors[i]))
         .metadata(i)
         .weight(if s.bold { Weight::BOLD } else { Weight::NORMAL })
         .style(if s.italic { Style::Italic } else { Style::Normal });
       if let Some(name) = &families[i] {
         attrs = attrs.family(Family::Name(name));
       }
+      attrs
+    };
+    // sub- and superscripts take their place in the line but are invisible there; they are drawn again, shifted,
+    // as separate text (cosmic-text has no baseline shift)
+    let spans = p.runs.iter().enumerate().map(|(i, run)| {
+      let s = &run.style;
+      let mut a = attrs(i);
+      if script_shift(s, 1.0) != 0.0 {
+        let c = colors[i];
+        a = a.color(glyphon::Color::rgba(c.r, c.g, c.b, 0));
+      }
       if s.underline || run.link.is_some() {
-        attrs = attrs.underline(glyphon::cosmic_text::UnderlineStyle::Single);
+        a = a.underline(glyphon::cosmic_text::UnderlineStyle::Single);
       }
       if s.strikethrough {
-        attrs = attrs.strikethrough();
+        a = a.strikethrough();
       }
-      (run.text.as_str(), attrs)
+      (run.text.as_str(), a)
     });
     let align = match p.alignment {
       Alignment::Left => Align::Left,
@@ -468,6 +478,7 @@ impl Builder<'_> {
     // highlights below the text, decorations on top
     let mut highlights = Vec::new();
     let mut decorations = Vec::new();
+    let mut scripts = Vec::new();
     for run in buffer.layout_runs() {
       let mut i = 0;
       while i < run.glyphs.len() {
@@ -489,6 +500,16 @@ impl Builder<'_> {
             rgba(hl),
           ));
         }
+        if let Some(r) = p.runs.get(meta)
+          && script_shift(&r.style, 1.0) != 0.0
+        {
+          let g = &run.glyphs[i..j];
+          let start = g.iter().map(|g| g.start).min().unwrap_or(0);
+          let end = g.iter().map(|g| g.end).max().unwrap_or(0);
+          let x0 = g.iter().map(|g| g.x).fold(f32::MAX, f32::min);
+          let baseline = run.line_y - script_shift(&r.style, run_size(&r.style));
+          scripts.push((meta, run.text[start..end].to_string(), Point::new(x0, baseline)));
+        }
         i = j;
       }
       for d in run.decorations {
@@ -498,9 +519,11 @@ impl Builder<'_> {
         }
         let x0 = glyphs.iter().map(|g| g.x).fold(f32::MAX, f32::min);
         let x1 = glyphs.iter().map(|g| g.x + g.w).fold(f32::MIN, f32::max);
-        let base = glyphon::Color::rgb(0, 0, 0);
+        let first = p.runs.get(glyphs[0].metadata);
+        let shift = first.map_or(0.0, |r| script_shift(&r.style, run_size(&r.style)));
+        let run_color = text_color(first.map_or(TEXT_COLOR, run_color));
         let color = |c: Option<glyphon::Color>| {
-          let c = c.or(d.color_opt).unwrap_or(base);
+          let c = c.unwrap_or(run_color);
           [
             c.r() as f32 / 255.0,
             c.g() as f32 / 255.0,
@@ -511,7 +534,7 @@ impl Builder<'_> {
         let td = &d.data.text_decoration;
         let mut line = |m: &glyphon::cosmic_text::DecorationMetrics, c: [f32; 4]| {
           let thickness = (m.thickness * d.font_size).max(0.5);
-          let y = text_origin.y + run.line_y - m.offset * d.font_size;
+          let y = text_origin.y + run.line_y - shift - m.offset * d.font_size;
           decorations.push(Shape::rect(
             Rect::new(text_origin.x + x0, y - thickness * 0.5, x1 - x0, thickness),
             c,
@@ -543,6 +566,21 @@ impl Builder<'_> {
       self.text(mbuf, mo, msize);
     }
     self.text(buffer, text_origin, size);
+    for (i, text, at) in scripts {
+      let fs = &mut self.fonts.system;
+      let a = attrs(i);
+      let size = run_size(&p.runs[i].style) * SCRIPT_SCALE;
+      let mut b = Buffer::new(fs, Metrics::new(size, size * LINE_HEIGHT));
+      b.set_text(&text, &a, Shaping::Advanced, None);
+      b.shape_until_scroll(fs, false);
+      let own_baseline = b.layout_runs().next().map_or(0.0, |r| r.line_y);
+      let s = measure(&b, 0.0);
+      self.text(
+        b,
+        Point::new(text_origin.x + at.x, text_origin.y + at.y - own_baseline),
+        s,
+      );
+    }
     for s in decorations {
       self.shape(s);
     }
@@ -646,6 +684,32 @@ pub fn measure(buffer: &Buffer, min_height: f32) -> Size {
     h = h.max(run.line_top + run.line_height);
   }
   Size::new(w, h.max(min_height))
+}
+
+/// Stored font size of a run, or the default.
+fn run_size(s: &oxnote_core::TextStyle) -> f32 {
+  s.size
+    .filter(|v| *v > 0.0 && v.is_finite())
+    .unwrap_or(DEFAULT_FONT_SIZE)
+}
+
+/// How far a run's baseline moves up (positive) or down for a font size of `size`; 0 for normal text.
+fn script_shift(s: &oxnote_core::TextStyle, size: f32) -> f32 {
+  if s.superscript {
+    SUPERSCRIPT_RISE * size
+  } else if s.subscript {
+    -SUBSCRIPT_DROP * size
+  } else {
+    0.0
+  }
+}
+
+fn run_color(run: &oxnote_core::TextRun) -> Color {
+  run
+    .style
+    .color
+    .or(run.link.as_ref().map(|_| LINK_COLOR))
+    .unwrap_or(TEXT_COLOR)
 }
 
 fn text_color(c: Color) -> glyphon::Color {
@@ -885,6 +949,50 @@ mod tests {
       (b.size.width - 130.0).abs() < 1.0 && (b.size.height - 2.0 * row).abs() < 1.0,
       "{b:?}"
     );
+  }
+
+  #[test]
+  fn scripts_shift_their_baseline() {
+    let script = |text: &str, sup: bool| TextRun {
+      style: oxnote_core::TextStyle {
+        superscript: sup,
+        subscript: !sup,
+        ..Default::default()
+      },
+      ..TextRun::plain(text)
+    };
+    let p = Paragraph {
+      runs: vec![
+        TextRun::plain("x"),
+        script("2", true),
+        TextRun::plain(" + y"),
+        script("i", false),
+      ],
+      ..Default::default()
+    };
+    let scene = build(
+      &page(vec![text_block(0.0, 0.0, Some(200.0), vec![TextItem::Paragraph(p)])]),
+      &Notebook::new("t"),
+    );
+    assert_eq!(scene.texts.len(), 3, "the line plus one overlay per script run");
+    let baseline = |t: &TextBox| t.origin.y + t.buffer.layout_runs().next().unwrap().line_y;
+    let (line, sup, sub) = (&scene.texts[0], &scene.texts[1], &scene.texts[2]);
+    let size = DEFAULT_FONT_SIZE;
+    assert!((baseline(line) - baseline(sup) - SUPERSCRIPT_RISE * size).abs() < 0.01);
+    assert!((baseline(sub) - baseline(line) - SUBSCRIPT_DROP * size).abs() < 0.01);
+    assert!(sup.origin.x > 4.0 && sub.origin.x > sup.origin.x + 10.0);
+    // the line keeps the script glyphs' space but draws them transparent
+    let hidden: Vec<_> = line
+      .buffer
+      .layout_runs()
+      .map(|r| {
+        r.glyphs
+          .iter()
+          .filter(|g| g.color_opt.is_some_and(|c| c.a() == 0))
+          .count()
+      })
+      .collect();
+    assert_eq!(hidden, vec![2]);
   }
 
   #[test]

@@ -78,8 +78,10 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
 - **Images and PDF previews:** decoded when a page is prepared, one texture each (downscaled above 4096 px by area
   averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box.
 - **Text:** paragraphs laid out at the block's wrap width with runs (bold, italic, underline, strikethrough, size,
-  colour, highlight), list markers, tags as a prefix glyph, tables with borders. Fonts: a bundled open font as
-  fallback (license compatible) plus system fonts where available.
+  colour, highlight, sub- and superscript), list markers, tags as a prefix glyph, tables with borders. Fonts: a
+  bundled open font as fallback (license compatible) plus system fonts where available. Sub- and superscripts are
+  65 % size with the baseline moved 0.15 em down or 0.35 em up (of the run's size): cosmic-text has no baseline
+  shift, so they keep their place in the line as transparent glyphs and are drawn again as separate shifted text.
 - **Files:** an icon box with the file name.
 - No tile cache in M3: measured 200k segments in 3.8 ms GPU on an iGPU, re-rendered only on view change. Revisit if a
   real page misses 60 Hz.
