@@ -84,6 +84,11 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   bundled open font as fallback (license compatible) plus system fonts where available. Sub- and superscripts are
   65 % size with the baseline moved 0.15 em down or 0.35 em up (of the run's size): cosmic-text has no baseline
   shift, so they keep their place in the line as transparent glyphs and are drawn again as separate shifted text.
+  Equations: OneNote inline math imports as plain text in Cambria Math with math alphanumerics (U+1D400 block) and
+  operators that Noto Sans lacks (tofu). Noto Sans Math (OFL, unhinted, 657 KB, unmodified: no font subsetter in the
+  approved tooling) is bundled; a math font name that is not installed maps to it, and math runs get no synthetic
+  italic (the letters carry their own style). It covered every math codepoint in the fixtures and two real notebooks;
+  still uncovered there: emoji, Tamil and Hangul (no fallback font bundled for those).
 - **Files:** an icon box with the file name.
 - No tile cache in M3: measured 200k segments in 3.8 ms GPU on an iGPU, re-rendered only on view change. Revisit if a
   real page misses 60 Hz.

@@ -138,18 +138,23 @@ its own license; see [testdata/README.md](testdata/README.md).
 
 `oxnote-canvas` draws a page in this order: background, highlighter ink (its own layer, so overlapping highlighter
 strokes do not darken each other), then every block in page order (later blocks on top). Page content is uploaded once
-per `set_page`; a frame only re-lays glyphs for the visible text. Lengths stay in points; `View { size_px, scale, zoom,
+per `set_page`; a frame only re-lays glyphs for the visible text. A host that must not block can split `set_page`:
+`canvas.preparer()` gives a `Send` `PagePreparer` whose `prepare(page, notebook, assets)` decodes images and lays out
+text on a worker thread, and `set_prepared` uploads the result. Lengths stay in points; `View { size_px, scale, zoom,
 origin, background }` maps them to pixels (`scale` = display scale * 96/72). Text uses fonts a page names if they are
-installed, otherwise the bundled Noto Sans; checkbox tags draw as a box, other tags as a dot, a bullet glyph no font
-has (Wingdings) as U+2022. Images are decoded on `set_page` with the `image` crate (PNG, JPEG, GIF, BMP, TIFF,
-WebP), downscaled to 4096 px and mipmapped; EMF/WMF and missing assets draw a grey placeholder. PDF pages draw their
-preview image or a labelled placeholder (no PDF rasterizer yet). `render_to_rgba` does not work on the web (it blocks
-on the readback).
-`cargo run --release -p oxnote-canvas --example bench -- <file> [page] [zoom]` prints upload, frame and readback
-times of a page in a 1920x1080 view; `--example adapters` lists the GPU adapters wgpu finds.
+installed, otherwise the bundled Noto Sans, and Noto Sans Math for equations (Cambria Math runs, math alphanumerics and
+operators); sub- and superscripts are shifted off the baseline; checkbox tags draw as a box, other tags as a dot, a
+bullet glyph no font has (Wingdings) as U+2022. Images are decoded with the `image` crate (PNG, JPEG, GIF, BMP, TIFF,
+WebP), in parallel on native targets, downscaled to 4096 px, premultiplied and mipmapped; EMF/WMF and missing assets
+draw a grey placeholder. PDF pages draw their preview image or a labelled placeholder (no PDF rasterizer yet).
+`render_to_rgba` does not work on the web (it blocks on the readback).
+`cargo run --release -p oxnote-canvas --example bench -- <file> [page|all] [zoom]` prints upload, frame and readback
+times of a page in a 1920x1080 view (`all`: the slowest page loads, split into prepare and upload); `--example
+adapters` lists the GPU adapters wgpu finds.
 
-The bundled font is Noto Sans (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1, `fonts/OFL.txt`). The
-OFL allows bundling the font with software under any license; the font files themselves stay under the OFL.
+The bundled fonts are Noto Sans and Noto Sans Math (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1,
+`fonts/OFL.txt`; together about 2.4 MB). The OFL allows bundling the fonts with software under any license; the font
+files themselves stay under the OFL.
 
 ## Desktop app
 

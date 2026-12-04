@@ -664,3 +664,36 @@ fn transparent_image_edges() {
     }
   }
 }
+
+#[test]
+fn math_text() {
+  let Some(gpu) = gpu() else { return };
+  let math = |t: &str| {
+    run(t, |s| {
+      s.italic = true;
+      s.font = Some("Cambria Math".into());
+    })
+  };
+  let items = vec![
+    // the inline equation of testdata/onenote-rs/handwriting_recognition.one
+    TextItem::Paragraph(para(vec![math("\u{1d44e}=\u{1d44f}")])),
+    TextItem::Paragraph(para(vec![
+      TextRun::plain("Sum "),
+      math("\u{2211}_(\u{1d456}=1)^\u{1d45b} \u{1d465}_\u{1d456} \u{2264} \u{221e}"),
+      TextRun::plain(", root "),
+      math("\u{221a}(\u{1d44e}^2+\u{1d44f}^2)"),
+      TextRun::plain(", integral "),
+      math("\u{222b}_0^1 \u{1d453}(\u{1d461}) \u{1d451}\u{1d461}"),
+    ])),
+  ];
+  let p = page(vec![text_block(10.0, 10.0, 300.0, items)]);
+  let size = (640, 120);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.5, Point::ZERO),
+  );
+  check("math_text", size, &rgba);
+}

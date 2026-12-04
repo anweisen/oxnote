@@ -11,7 +11,7 @@ use oxnote_core::{
   Paragraph, Point, Rect, Size, Table, Tag, TextItem,
 };
 
-use crate::fonts::Fonts;
+use crate::fonts::{Fonts, is_math_font};
 use crate::shape::{self, Shape, rgba};
 
 pub const DEFAULT_FONT_SIZE: f32 = 11.0;
@@ -436,7 +436,11 @@ impl Builder<'_> {
         .color(text_color(colors[i]))
         .metadata(i)
         .weight(if s.bold { Weight::BOLD } else { Weight::NORMAL })
-        .style(if s.italic { Style::Italic } else { Style::Normal });
+        .style(if s.italic && !s.font.as_deref().is_some_and(is_math_font) {
+          Style::Italic
+        } else {
+          Style::Normal
+        });
       if let Some(name) = &families[i] {
         attrs = attrs.family(Family::Name(name));
       }
@@ -993,6 +997,28 @@ mod tests {
       })
       .collect();
     assert_eq!(hidden, vec![2]);
+  }
+
+  #[test]
+  fn math_symbols_have_glyphs() {
+    // what OneNote equations import as: math italic letters and operators in a Cambria Math run
+    let run = TextRun {
+      style: oxnote_core::TextStyle {
+        italic: true,
+        font: Some("Cambria Math".into()),
+        ..Default::default()
+      },
+      ..TextRun::plain("\u{1d44e}=\u{1d44f} \u{2211}\u{222b}\u{221a}\u{2264}\u{221e} \u{210f}\u{1d7d9}")
+    };
+    let p = Paragraph {
+      runs: vec![run],
+      ..Default::default()
+    };
+    let scene = build(
+      &page(vec![text_block(0.0, 0.0, None, vec![TextItem::Paragraph(p)])]),
+      &Notebook::new("t"),
+    );
+    assert!(!has_missing_glyph(&scene.texts[0].buffer));
   }
 
   #[test]

@@ -4,14 +4,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use glyphon::{FontSystem, fontdb};
 
-/// Noto Sans (SIL Open Font License 1.1, see `fonts/OFL.txt`), the fallback for every family not installed.
-const BUNDLED: [&[u8]; 4] = [
+/// Noto Sans (SIL Open Font License 1.1, see `fonts/OFL.txt`), the fallback for every family not installed, and Noto
+/// Sans Math for the math alphanumerics and operators OneNote equations import as.
+const BUNDLED: [&[u8]; 5] = [
   include_bytes!("../fonts/NotoSans-Regular.ttf"),
   include_bytes!("../fonts/NotoSans-Bold.ttf"),
   include_bytes!("../fonts/NotoSans-Italic.ttf"),
   include_bytes!("../fonts/NotoSans-BoldItalic.ttf"),
+  include_bytes!("../fonts/NotoSansMath-Regular.ttf"),
 ];
 pub const FALLBACK_FAMILY: &str = "Noto Sans";
+pub const MATH_FAMILY: &str = "Noto Sans Math";
 const LOCALE: &str = "en-US";
 
 /// Font database and shaping state for text layout.
@@ -60,10 +63,21 @@ impl Fonts {
     }
   }
 
-  /// `name` if installed, else the fallback, so layout never depends on cosmic-text's platform fallback lists.
+  /// `name` if installed, else the fallback, so layout never depends on cosmic-text's platform fallback lists. A
+  /// missing math font (Cambria Math) maps to the bundled Noto Sans Math.
   pub fn installed(&self, name: Option<&str>) -> Option<String> {
-    name.and_then(|n| self.families.get(&n.trim().to_lowercase())).cloned()
+    let name = name?;
+    self
+      .families
+      .get(&name.trim().to_lowercase())
+      .cloned()
+      .or_else(|| is_math_font(name).then(|| MATH_FAMILY.to_string()))
   }
+}
+
+/// A font name like Cambria Math, used for equations; their letters are math alphanumerics with their own style.
+pub fn is_math_font(name: &str) -> bool {
+  name.to_lowercase().split_whitespace().any(|w| w == "math")
 }
 
 #[cfg(test)]
@@ -76,5 +90,7 @@ mod tests {
     assert_eq!(fonts.installed(Some("noto sans")).as_deref(), Some("Noto Sans"));
     assert_eq!(fonts.installed(Some("Calibri")), None);
     assert_eq!(fonts.installed(None), None);
+    assert_eq!(fonts.installed(Some("Cambria Math")).as_deref(), Some(MATH_FAMILY));
+    assert!(!is_math_font("Mathematica Sans"));
   }
 }
