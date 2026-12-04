@@ -1,0 +1,301 @@
+//! Segments, partially synced folders and snapshots.
+
+mod common;
+
+use common::*;
+use oxnote_core::{PageId, SectionId};
+use oxnote_store::{MemoryStorage, Op, Storage, Store, StoreError};
+
+fn pages(n: usize, s: SectionId) -> Vec<Op> {
+  let keys = oxnote_store::keys_between(None, None, n).unwrap();
+  keys
+    .iter()
+    .enumerate()
+    .map(|(i, k)| create_page(PageId::new(), s, k, &format!("page {i}")))
+    .collect()
+}
+
+fn segments(store: &Store<MemoryStorage>) -> Vec<String> {
+  let dev = store.device();
+  store
+    .storage()
+    .files()
+    .keys()
+    .filter(|p| p.starts_with(&format!("log/{dev}/")))
+    .cloned()
+    .collect()
+}
+
+fn titles(store: &Store<MemoryStorage>) -> Vec<String> {
+  store.notebook().pages().map(|p| p.title.clone()).collect()
+}
+
+#[test]
+fn segments_rotate_at_the_limit() {
+  let mut a = replica(device(1));
+  a.set_segment_limit(1000);
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  a.apply(pages(40, s), 2).unwrap();
+  for _ in 0..5 {
+    a.apply(pages(3, s), 3).unwrap();
+  }
+  let segs = segments(&a);
+  assert!(segs.len() > 5, "{segs:?}");
+  for (i, path) in segs.iter().enumerate() {
+    assert!(path.ends_with(&format!("/{i:08}.jsonl")), "{path}");
+    let len = a.storage().files()[path].len();
+    // a segment ends once it reaches the limit, so it overshoots by at most one line
+    assert!(len < 1000 + 300, "{path}: {len}");
+  }
+  let reopened = Store::open(a.storage().clone(), device(1)).unwrap();
+  assert_eq!(reopened.notebook(), a.notebook());
+  assert!(reopened.warnings().is_empty());
+  assert_eq!(reopened.op_count(), 56);
+}
+
+#[test]
+fn torn_tail_waits_for_the_rest() {
+  let mut a = replica(device(1));
+  let mut b = replica(device(2));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  a.apply(pages(3, s), 2).unwrap();
+  let path = segments(&a).pop().unwrap();
+  let full = a.storage().files()[&path].clone();
+  // the last line is only half uploaded
+  let cut = full.len() - 40;
+  b.storage_mut()
+    .put("oxnote.json", a.storage().files()["oxnote.json"].clone());
+  b.storage_mut().put(&path, full[..cut].to_vec());
+  b.refresh().unwrap();
+  assert_eq!(titles(&b), ["page 0", "page 1"]);
+  let w = b.warnings();
+  assert_eq!(w.len(), 1, "{w:?}");
+  assert!(w[0].message.contains("incomplete"));
+  b.storage_mut().put(&path, full);
+  assert_eq!(b.refresh().unwrap(), 1);
+  assert_eq!(titles(&b), ["page 0", "page 1", "page 2"]);
+  assert!(b.warnings().is_empty());
+}
+
+#[test]
+fn missing_segment_is_a_gap_and_later_ops_still_apply() {
+  let mut a = replica(device(1));
+  a.set_segment_limit(100);
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  for k in ["a1", "a2", "a3"] {
+    a.apply(vec![create_page(PageId::new(), s, k, k)], 2).unwrap();
+  }
+  let segs = segments(&a);
+  assert_eq!(segs.len(), 4);
+  let mut storage = a.storage().clone();
+  let missing = storage.files()[&segs[2]].clone();
+  storage.delete(&segs[2]);
+  let mut b = Store::open(storage, device(2)).unwrap();
+  assert_eq!(titles(&b), ["a1", "a3"]);
+  let w = b.warnings();
+  assert!(
+    w.iter().any(|w| w.message.contains("operations 3 to 3 missing")),
+    "{w:?}"
+  );
+  b.storage_mut().put(&segs[2], missing);
+  b.refresh().unwrap();
+  assert_eq!(titles(&b), ["a1", "a2", "a3"]);
+  assert!(b.warnings().is_empty());
+}
+
+#[test]
+fn broken_line_skips_the_rest_of_its_segment_only() {
+  let mut a = replica(device(1));
+  let mut c = replica(device(3));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  a.apply(pages(3, s), 2).unwrap();
+  c.apply(vec![create_page(PageId::new(), s, "b", "from c")], 1).unwrap();
+  let path = segments(&a).pop().unwrap();
+  let text = String::from_utf8(a.storage().files()[&path].clone()).unwrap();
+  let mut lines: Vec<&str> = text.lines().collect();
+  lines[2] = "{garbage";
+  let mut storage = a.storage().clone();
+  storage.put(&path, format!("{}\n", lines.join("\n")).into_bytes());
+  copy_files(c.storage(), &mut storage);
+  let b = Store::open(storage, device(2)).unwrap();
+  assert_eq!(titles(&b), ["page 0", "from c"]);
+  let w = b.warnings();
+  assert!(w.iter().any(|w| w.message.contains("line 3")), "{w:?}");
+}
+
+#[test]
+fn unknown_operations_are_skipped() {
+  let mut storage = replica(device(1)).into_storage();
+  let dev = device(9);
+  let line = |seq: u64, op: &str| format!(r#"{{"seq":{seq},"clock":{seq},"time":0,"op":{op}}}"#);
+  let s = SectionId::new();
+  let create = serde_json::to_string(&create_section(s, "a0", "s")).unwrap();
+  let data = [
+    line(1, &create),
+    line(2, r#"{"type":"teleport","to":"mars"}"#),
+    line(3, r#"{"type":"update_entry","id":5}"#),
+  ]
+  .join("\n");
+  storage.put(&format!("log/{dev}/00000000.jsonl"), format!("{data}\n").into_bytes());
+  let store = Store::open(storage, device(1)).unwrap();
+  assert_eq!(store.notebook().sections().len(), 1);
+  assert_eq!(store.op_count(), 3);
+  assert_eq!(store.warnings().len(), 2, "{:?}", store.warnings());
+}
+
+#[test]
+fn own_torn_segment_starts_a_new_one() {
+  let mut a = replica(device(1));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  a.apply(pages(2, s), 2).unwrap();
+  let mut storage = a.into_storage();
+  // crash in the middle of writing a line
+  storage
+    .append(&format!("log/{}/00000000.jsonl", device(1)), b"{\"seq\":4,")
+    .unwrap();
+  let mut a = Store::open(storage, device(1)).unwrap();
+  a.apply(pages(1, s), 3).unwrap();
+  assert_eq!(segments(&a).len(), 2);
+  let b = Store::open(a.storage().clone(), device(2)).unwrap();
+  assert_eq!(b.notebook().pages().count(), 3);
+  assert_eq!(b.notebook(), a.notebook());
+}
+
+#[test]
+fn create_refuses_an_existing_notebook_and_open_needs_one() {
+  let a = replica(device(1));
+  let storage = a.into_storage();
+  assert!(matches!(
+    Store::create(storage, NOTEBOOK, device(1)),
+    Err(StoreError::AlreadyExists)
+  ));
+  assert!(matches!(
+    Store::open(MemoryStorage::new(), device(1)),
+    Err(StoreError::NotANotebook)
+  ));
+}
+
+#[test]
+fn nan_is_refused() {
+  let mut a = replica(device(1));
+  let p = PageId::new();
+  let mut block = ink_block(vec![stroke(f32::NAN)]);
+  block.position.x = 1.0;
+  let err = a
+    .apply(
+      vec![Op::CreateBlock {
+        page: p,
+        pos: "a0".into(),
+        block,
+      }],
+      1,
+    )
+    .unwrap_err();
+  assert!(matches!(err, StoreError::InvalidOp(_)), "{err}");
+  assert_eq!(a.op_count(), 0);
+}
+
+#[test]
+fn assets_are_content_addressed() {
+  let mut a = replica(device(1));
+  let h = a.put_asset(b"png bytes").unwrap();
+  assert_eq!(a.put_asset(b"png bytes").unwrap(), h);
+  let path = oxnote_store::asset_path(&h);
+  assert!(path.starts_with(&format!("assets/{}/", &h.hex()[..2])));
+  assert_eq!(a.asset_bytes(&h).unwrap().as_deref(), Some(&b"png bytes"[..]));
+  // no temp file left behind
+  assert!(a.storage().files().keys().all(|k| !k.ends_with(".tmp")));
+  // a partially synced asset does not count
+  a.storage_mut().put(&path, b"png".to_vec());
+  assert_eq!(a.asset_bytes(&h).unwrap(), None);
+  let missing = oxnote_core::ContentHash::of(b"other");
+  assert_eq!(a.asset_bytes(&missing).unwrap(), None);
+}
+
+mod snapshots {
+  use super::*;
+
+  #[test]
+  fn snapshot_plus_later_ops_equals_full_replay() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+    a.apply(pages(5, s), 2).unwrap();
+    a.write_snapshot().unwrap();
+    a.apply(pages(2, s), 3).unwrap();
+    let from_snapshot = Store::open(a.storage().clone(), device(1)).unwrap();
+    let mut no_snapshot = a.storage().clone();
+    no_snapshot.delete(&format!("snapshots/{}.json", device(1)));
+    let full = Store::open(no_snapshot, device(1)).unwrap();
+    assert_eq!(from_snapshot.notebook(), full.notebook());
+    assert_eq!(from_snapshot.notebook().pages().count(), 7);
+    assert_eq!(from_snapshot.op_count(), full.op_count());
+    // and it keeps writing where the log ended
+    let mut a2 = from_snapshot;
+    a2.apply(pages(1, s), 4).unwrap();
+    let again = Store::open(a2.storage().clone(), device(2)).unwrap();
+    assert_eq!(again.notebook().pages().count(), 8);
+    assert!(again.warnings().is_empty(), "{:?}", again.warnings());
+  }
+
+  #[test]
+  fn late_ops_sorting_before_the_snapshot_force_a_replay() {
+    let mut a = replica(device(1));
+    let mut b = replica(device(2));
+    let s = SectionId::new();
+    a.apply(vec![create_section(s, "a0", "first")], 1).unwrap();
+    sync(&a, &mut b);
+    // b renames while offline (clock 2), a renames twice later (clocks 2, 3) and snapshots
+    b.apply(
+      vec![Op::UpdateEntry {
+        id: s.0,
+        name: Some("b's name".into()),
+        color: None,
+        parent: None,
+        pos: None,
+      }],
+      2,
+    )
+    .unwrap();
+    let rename = |n: &str| Op::UpdateEntry {
+      id: s.0,
+      name: Some(n.into()),
+      color: None,
+      parent: None,
+      pos: Some("a1".into()),
+    };
+    a.apply(vec![rename("a's name"), rename("a's final name")], 2).unwrap();
+    a.write_snapshot().unwrap();
+    // b's op arrives at a, sorts before a's snapshot position
+    let mut storage = a.storage().clone();
+    copy_files(b.storage(), &mut storage);
+    let reopened = Store::open(storage.clone(), device(1)).unwrap();
+    let mut fresh = storage;
+    fresh.delete(&format!("snapshots/{}.json", device(1)));
+    let fresh = Store::open(fresh, device(3)).unwrap();
+    assert_eq!(reopened.notebook(), fresh.notebook());
+    assert_eq!(reopened.notebook().sections()[0].1.name, "a's final name");
+    assert_eq!(reopened.op_count(), 4);
+  }
+
+  #[test]
+  fn another_devices_snapshot_is_used_and_a_bad_one_ignored() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+    a.apply(pages(3, s), 2).unwrap();
+    a.write_snapshot().unwrap();
+    let mut storage = a.storage().clone();
+    let b = Store::open(storage.clone(), device(2)).unwrap();
+    assert_eq!(b.notebook(), a.notebook());
+    storage.put(&format!("snapshots/{}.json", device(2)), b"{not json".to_vec());
+    let b = Store::open(storage, device(2)).unwrap();
+    assert_eq!(b.notebook(), a.notebook());
+    assert_eq!(b.warnings().len(), 1, "{:?}", b.warnings());
+  }
+}

@@ -1,0 +1,87 @@
+#![allow(dead_code)]
+
+use oxnote_core::{
+  Block, BlockContent, Color, InkContent, InkPoint, InkTool, NotebookId, PageId, Paragraph, Point, SectionId, Stroke,
+  StrokeId, TextContent, TextItem, TextRun,
+};
+use oxnote_store::{MemoryStorage, Op, Store};
+use uuid::Uuid;
+
+pub const NOTEBOOK: NotebookId = NotebookId(Uuid::from_u128(0xb00c));
+
+pub fn device(n: u128) -> Uuid {
+  Uuid::from_u128(n)
+}
+
+/// A fresh replica of the shared notebook for `device`.
+pub fn replica(device: Uuid) -> Store<MemoryStorage> {
+  let mut storage = MemoryStorage::new();
+  storage.put(
+    "oxnote.json",
+    format!(r#"{{"format":1,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
+  );
+  Store::open(storage, device).unwrap()
+}
+
+/// What a sync client does: copy every file `to` lacks or has a shorter version of. Temp files stay local.
+pub fn copy_files(from: &MemoryStorage, to: &mut MemoryStorage) {
+  for (path, data) in from.files() {
+    if path.ends_with(".tmp") || path.starts_with("snapshots/") {
+      continue;
+    }
+    if to.files().get(path).is_none_or(|d| d.len() < data.len()) {
+      to.put(path, data.clone());
+    }
+  }
+}
+
+pub fn sync(from: &Store<MemoryStorage>, to: &mut Store<MemoryStorage>) {
+  copy_files(from.storage(), to.storage_mut());
+  to.refresh().unwrap();
+}
+
+pub fn text(s: &str) -> BlockContent {
+  BlockContent::Text(TextContent {
+    items: vec![TextItem::Paragraph(Paragraph {
+      runs: vec![TextRun::plain(s)],
+      ..Default::default()
+    })],
+  })
+}
+
+pub fn stroke(x: f32) -> Stroke {
+  Stroke {
+    id: StrokeId::new(),
+    tool: InkTool::Pen,
+    color: Color::BLACK,
+    width: 1.5,
+    points: vec![InkPoint::new(x, 0.0), InkPoint::with_pressure(x + 1.0, 2.0, 0.5)],
+  }
+}
+
+pub fn ink_block(strokes: Vec<Stroke>) -> Block {
+  Block::new(Point::new(1.0, 2.0), BlockContent::Ink(InkContent { strokes }))
+}
+
+pub fn create_section(id: SectionId, pos: &str, name: &str) -> Op {
+  Op::CreateSection {
+    id,
+    parent: None,
+    pos: pos.into(),
+    name: name.into(),
+    color: None,
+  }
+}
+
+pub fn create_page(id: PageId, section: SectionId, pos: &str, title: &str) -> Op {
+  Op::CreatePage {
+    id,
+    section,
+    pos: pos.into(),
+    title: title.into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+  }
+}
