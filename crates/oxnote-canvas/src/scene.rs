@@ -107,6 +107,8 @@ pub struct Scene {
   pub strokes: HashMap<(BlockId, StrokeId), StrokeShapes>,
   /// PDF page blocks whose document is known, rendered from tiles the host supplies.
   pub pdf: Vec<PdfSlot>,
+  /// Main buffer (`texts` index) of every top-level paragraph: (text block, item index).
+  pub paragraphs: HashMap<(BlockId, usize), usize>,
 }
 
 /// Where a stroke's instances are: in `Scene::highlighter` or in `Scene::shapes`.
@@ -149,6 +151,60 @@ fn resolve(
   let p = Point::new(base.x + block.position.x, base.y + block.position.y);
   out.insert(block.id, p);
   p
+}
+
+impl Scene {
+  /// The caret before character `offset` of top-level paragraph `item` of text block `block`, as a zero-width line in
+  /// page points (x, top, height). At a soft line break it sits at the start of the next line.
+  pub fn caret_rect(&self, block: BlockId, item: usize, offset: usize) -> Option<Rect> {
+    let tb = &self.texts[*self.paragraphs.get(&(block, item))?];
+    let text = tb.buffer.lines.first().map_or("", |l| l.text());
+    let byte = text.char_indices().nth(offset).map_or(text.len(), |(b, _)| b);
+    let mut found: Option<(f32, f32, f32)> = None;
+    let mut first_line = None;
+    for run in tb.buffer.layout_runs() {
+      first_line.get_or_insert((run.line_top, run.line_height));
+      for (k, g) in run.glyphs.iter().enumerate() {
+        if g.start <= byte && byte < g.end || g.start == byte {
+          let x = if run.rtl { g.x + g.w } else { g.x };
+          return Some(caret(tb, x, run.line_top, run.line_height));
+        }
+        if g.end == byte && k + 1 == run.glyphs.len() {
+          found = Some((g.x + g.w, run.line_top, run.line_height));
+        }
+      }
+    }
+    let (x, top, height) = found.unwrap_or_else(|| {
+      let (top, height) = first_line.unwrap_or((0.0, tb.buffer.metrics().line_height));
+      (0.0, top, height)
+    });
+    Some(caret(tb, x, top, height))
+  }
+
+  /// The top-level paragraph of text block `block` nearest to page point `p`, and the character offset in it.
+  pub fn text_hit(&self, block: BlockId, p: Point) -> Option<(usize, usize)> {
+    let (item, tb) = self
+      .paragraphs
+      .iter()
+      .filter(|((b, _), _)| *b == block)
+      .map(|((_, item), t)| (*item, &self.texts[*t]))
+      .min_by(|(_, a), (_, b)| {
+        // vertical distance from the paragraph's box, 0 inside it
+        let d = |t: &TextBox| (t.origin.y - p.y).max(p.y - (t.origin.y + t.size.height)).max(0.0);
+        d(a).total_cmp(&d(b))
+      })?;
+    let text = tb.buffer.lines.first().map_or("", |l| l.text());
+    let y = (p.y - tb.origin.y).clamp(0.0, (tb.size.height - 0.01).max(0.0));
+    let byte = match tb.buffer.hit(p.x - tb.origin.x, y) {
+      Some(c) => c.index.min(text.len()),
+      None => text.len(),
+    };
+    Some((item, text[..byte].chars().count()))
+  }
+}
+
+fn caret(tb: &TextBox, x: f32, top: f32, height: f32) -> Rect {
+  Rect::new(tb.origin.x + x, tb.origin.y + top, 0.0, height)
 }
 
 /// Blocks not shown: PDF pages hidden by a replace or delete (`PdfDocument::removed`) and everything anchored to them,
@@ -199,6 +255,10 @@ pub struct Builder<'a> {
   images: &'a HashMap<AssetId, ImageInfo>,
   notebook: &'a Notebook,
   scene: Scene,
+  /// The top-level text block whose paragraphs are being laid out (not inside a table).
+  text_block: Option<BlockId>,
+  /// Index in `Scene::texts` of the last paragraph's main buffer.
+  last_paragraph: Option<usize>,
 }
 
 impl Scene {
@@ -209,6 +269,8 @@ impl Scene {
       images,
       notebook,
       scene: Scene::default(),
+      text_block: None,
+      last_paragraph: None,
     };
     let hidden = hidden_blocks(page, notebook);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
@@ -283,7 +345,9 @@ impl Builder<'_> {
     match &block.content {
       BlockContent::Text(t) => {
         let width = block.size.map(|s| s.width).filter(|w| *w > 0.0);
+        self.text_block = Some(block.id);
         let size = self.items(&t.items, origin, width);
+        self.text_block = None;
         Rect { origin, size }
       }
       BlockContent::Image(img) => {
@@ -464,11 +528,18 @@ impl Builder<'_> {
       let size = match item {
         TextItem::Paragraph(p) => {
           let marker = marker_text(p, &mut numbers);
-          self.paragraph(p, marker.as_deref(), Point::new(origin.x, y), width)
+          let size = self.paragraph(p, marker.as_deref(), Point::new(origin.x, y), width);
+          if let (Some(block), Some(t)) = (self.text_block, self.last_paragraph.take()) {
+            self.scene.paragraphs.insert((block, i), t);
+          }
+          size
         }
         TextItem::Table(t) => {
           numbers.clear();
-          self.table(t, Point::new(origin.x, y), width)
+          let block = self.text_block.take();
+          let size = self.table(t, Point::new(origin.x, y), width);
+          self.text_block = block;
+          size
         }
         TextItem::Image(img) => {
           let size = self.image_size(img, None, width);
@@ -651,6 +722,7 @@ impl Builder<'_> {
       let mo = Point::new(origin.x + x_marker, origin.y + first_baseline - m_baseline);
       self.text(mbuf, mo, msize);
     }
+    self.last_paragraph = Some(self.scene.texts.len());
     self.text(buffer, text_origin, size);
     for (i, text, at) in scripts {
       let fs = &mut self.fonts.system;
@@ -912,6 +984,41 @@ mod tests {
 
     let scene = build(&p, &nb);
     assert_eq!(scene.blocks[&ids[0]], Rect::new(100.0, 200.0, 612.0, 792.0));
+  }
+
+  #[test]
+  fn caret_and_hit_follow_the_layout() {
+    let long = "the quick brown fox jumps over the lazy dog ".repeat(3);
+    let block = text_block(
+      10.0,
+      20.0,
+      Some(120.0),
+      vec![para("Hello wörld"), para(&long), para("")],
+    );
+    let id = block.id;
+    let scene = build(&page(vec![block]), &Notebook::new("t"));
+    let c = |item, off| scene.caret_rect(id, item, off).unwrap();
+    // left to right within a line, the end of "Hello wörld" after its last glyph
+    let xs: Vec<f32> = (0..=11).map(|o| c(0, o).origin.x).collect();
+    assert!(xs.windows(2).all(|w| w[1] > w[0]), "{xs:?}");
+    assert!((xs[0] - 10.0).abs() < 0.5, "{xs:?}");
+    assert!(c(0, 99).origin.x >= xs[11], "an offset past the end clamps to the end");
+    assert!(c(0, 0).size.height > 10.0);
+    // the long paragraph wraps: a later offset sits on a lower line, further left
+    let (a, b) = (c(1, 2), c(1, long.chars().count() - 2));
+    assert!(b.origin.y > a.origin.y + 10.0, "{a:?} {b:?}");
+    // an empty paragraph still has a caret, below the others
+    assert!(c(2, 0).origin.y > b.origin.y);
+    assert!(scene.caret_rect(id, 7, 0).is_none());
+    // hit testing inverts caret placement
+    for (item, off) in [(0, 0), (0, 4), (0, 11), (1, 5), (1, 60), (2, 0)] {
+      let r = c(item, off);
+      let p = Point::new(r.origin.x + 0.4, r.origin.y + r.size.height / 2.0);
+      assert_eq!(scene.text_hit(id, p), Some((item, off)), "{item} {off}");
+    }
+    // far below or above picks the nearest paragraph
+    assert_eq!(scene.text_hit(id, Point::new(15.0, 5000.0)).map(|h| h.0), Some(2));
+    assert_eq!(scene.text_hit(id, Point::new(10.5, -50.0)), Some((0, 0)));
   }
 
   #[test]

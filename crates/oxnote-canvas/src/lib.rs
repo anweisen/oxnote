@@ -153,6 +153,17 @@ impl Canvas {
     self.scene.as_ref()?.bounds
   }
 
+  /// The text caret before character `offset` of top-level paragraph `item` of text block `block`: a zero-width
+  /// rectangle in page points, as laid out by the last prepared page.
+  pub fn caret_rect(&self, block: BlockId, item: usize, offset: usize) -> Option<Rect> {
+    self.scene.as_ref()?.caret_rect(block, item, offset)
+  }
+
+  /// Paragraph (top-level item index) and character offset of text block `block` nearest to page point `p`.
+  pub fn text_hit(&self, block: BlockId, p: Point) -> Option<(usize, usize)> {
+    self.scene.as_ref()?.text_hit(block, p)
+  }
+
   /// Page rectangle of every top-level block of the current page, as laid out (text height included).
   pub fn block_rects(&self) -> Option<&HashMap<BlockId, Rect>> {
     Some(&self.scene.as_ref()?.blocks)

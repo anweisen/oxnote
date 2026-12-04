@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-  App, Bounds, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-  MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div,
-  prelude::*, px, rgb, size,
+  App, Bounds, ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+  MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window, WindowBounds,
+  WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
 use oxnote_core::{BlockId, Color, InkPoint, InkTool, Notebook, Stroke, StrokeId};
-use oxnote_editor::{EditorError, PointerKind, Sample, Tool};
+use oxnote_editor::{EditorError, Motion, PointerKind, Sample, TextCaret, TextPos, Tool};
 
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, NotebookEditor, load};
@@ -99,6 +99,7 @@ struct Viewer {
   refit: bool,
   /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
   since_prepare: Vec<StrokeEvent>,
+  tick_scheduled: bool,
 }
 
 /// Physical pixels per point at zoom 1.
@@ -310,14 +311,16 @@ impl Viewer {
       self.page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
       let events = std::mem::take(&mut self.since_prepare);
-      let wet = self
+      let mut wet = self
         .doc
         .as_mut()
         .map(|d| wet_strokes(&mut d.editor))
         .unwrap_or_default();
+      let caret = self.doc.as_ref().and_then(|d| d.editor.text_caret());
       let mut rects = None;
       self.host.with_canvas(&mut |device, queue, canvas| {
         replay(&events, device, queue, canvas);
+        wet.extend(caret_stroke(caret.as_ref(), canvas));
         canvas.set_wet(device, queue, &wet);
         rects = canvas.block_rects().cloned();
       });
@@ -438,13 +441,15 @@ impl Viewer {
       self.status = e.to_string();
     }
     self.apply_delta(cx);
+    self.schedule_tick(cx);
   }
 
   /// Hands the editor's changes to the canvas: strokes directly, changed blocks by preparing the page again.
   fn apply_delta(&mut self, cx: &mut Context<Self>) {
     let Some(doc) = &mut self.doc else { return };
     let delta = doc.editor.take_delta();
-    let wet = wet_strokes(&mut doc.editor);
+    let mut wet = wet_strokes(&mut doc.editor);
+    let caret = doc.editor.text_caret();
     let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
     for (block, stroke) in delta.added_strokes {
       let origin = doc.editor.block(block).map_or(oxnote_core::Point::ZERO, |b| b.position);
@@ -452,6 +457,7 @@ impl Viewer {
     }
     self.host.with_canvas(&mut |device, queue, canvas| {
       replay(&events, device, queue, canvas);
+      wet.extend(caret_stroke(caret.as_ref(), canvas));
       canvas.set_wet(device, queue, &wet);
     });
     self.since_prepare.extend(events);
@@ -475,6 +481,22 @@ impl Viewer {
 
   fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
     let sample = self.sample(e.position, window);
+    if self.tool == Some(Tool::Text) {
+      let p = oxnote_core::Point::new(sample.x, sample.y);
+      self.edit(cx, |ed| ed.text_click(p));
+      // an existing box opens with the caret at its end; put it where the click was
+      let Some(tc) = self.doc.as_ref().and_then(|d| d.editor.text_caret()) else {
+        return;
+      };
+      let mut hit = None;
+      self
+        .host
+        .with_canvas(&mut |_, _, canvas| hit = canvas.text_hit(tc.block, p));
+      if let Some((item, offset)) = hit {
+        self.edit(cx, |ed| ed.text_set_caret(TextPos::new(item, offset), false));
+      }
+      return;
+    }
     self.inking = true;
     self.edit(cx, |ed| ed.pointer_down(PointerKind::Mouse, sample));
   }
@@ -491,6 +513,100 @@ impl Viewer {
     if std::mem::take(&mut self.inking) {
       self.edit(cx, |ed| ed.pointer_up());
     }
+  }
+
+  /// Keys while a text box is open; returns whether the key was used.
+  fn text_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    let Some(doc) = &self.doc else { return false };
+    if doc.editor.text_caret().is_none() {
+      return false;
+    }
+    let k = &e.keystroke;
+    let (ctrl, shift) = (k.modifiers.control || k.modifiers.platform, k.modifiers.shift);
+    match (k.key.as_str(), ctrl) {
+      ("enter", false) => self.edit(cx, |e| e.text_enter()),
+      // GPUI reports space without a key_char on some platforms
+      ("space", false) => self.edit(cx, |e| e.text_insert(" ")),
+      ("backspace", false) => self.edit(cx, |e| e.text_backspace()),
+      ("delete", false) => self.edit(cx, |e| e.text_delete()),
+      ("left", _) => self.edit(cx, |e| e.text_move(Motion::Left, shift)),
+      ("right", _) => self.edit(cx, |e| e.text_move(Motion::Right, shift)),
+      ("home", _) => self.edit(cx, |e| e.text_move(Motion::Home, shift)),
+      ("end", _) => self.edit(cx, |e| e.text_move(Motion::End, shift)),
+      ("up", false) => self.text_vertical(false, shift, cx),
+      ("down", false) => self.text_vertical(true, shift, cx),
+      ("escape", _) => self.edit(cx, |e| e.text_blur()),
+      ("b", true) => self.edit(cx, |e| e.text_toggle_bold()),
+      ("i", true) => self.edit(cx, |e| e.text_toggle_italic()),
+      ("c", true) => {
+        if let Some(s) = doc.editor.text_copy() {
+          cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+      }
+      ("x", true) => {
+        let mut cut = None;
+        self.edit(cx, |e| {
+          cut = e.text_cut()?;
+          Ok(())
+        });
+        if let Some(s) = cut {
+          cx.write_to_clipboard(ClipboardItem::new_string(s));
+        }
+      }
+      ("v", true) => {
+        if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
+          self.edit(cx, |e| e.text_paste(&s));
+        }
+      }
+      (_, false) => match k.key_char.as_deref() {
+        Some(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
+          let s = s.to_string();
+          self.edit(cx, |e| e.text_insert(&s));
+        }
+        _ => return false,
+      },
+      _ => return false,
+    }
+    true
+  }
+
+  /// Up and down need the layout, which only the canvas has: the caret moves to the point one line above or below.
+  fn text_vertical(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+    let Some(tc) = self.doc.as_ref().and_then(|d| d.editor.text_caret()) else {
+      return;
+    };
+    let mut target = None;
+    self.host.with_canvas(&mut |_, _, canvas| {
+      let Some(r) = canvas.caret_rect(tc.block, tc.caret.item, tc.caret.offset) else {
+        return;
+      };
+      let y = if down {
+        r.origin.y + r.size.height * 1.5
+      } else {
+        r.origin.y - r.size.height * 0.5
+      };
+      target = canvas.text_hit(tc.block, oxnote_core::Point::new(r.origin.x, y));
+    });
+    if let Some((item, offset)) = target {
+      self.edit(cx, |e| e.text_set_caret(TextPos::new(item, offset), extend));
+    }
+  }
+
+  /// The editor stores a text box after a pause; it needs its clock advanced until then.
+  fn schedule_tick(&mut self, cx: &mut Context<Self>) {
+    let needs = self.doc.as_ref().is_some_and(|d| d.editor.needs_tick());
+    if !needs || self.tick_scheduled {
+      return;
+    }
+    self.tick_scheduled = true;
+    cx.spawn(async move |this, cx| {
+      cx.background_executor().timer(Duration::from_millis(250)).await;
+      let _ = this.update(cx, |this, cx| {
+        this.tick_scheduled = false;
+        this.edit(cx, |_| Ok(()));
+      });
+    })
+    .detach();
   }
 
   fn tool_button(
@@ -648,6 +764,9 @@ impl Render for Viewer {
       .text_color(rgb(0xe6e6e6))
       .text_sm()
       .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+        if this.text_key(e, cx) {
+          return;
+        }
         let k = &e.keystroke;
         match (k.key.as_str(), k.modifiers.control || k.modifiers.platform) {
           ("space", false) => this.space = true,
@@ -691,6 +810,7 @@ impl Render for Viewer {
           .child(self.tool_button("t-marker", "Marker", Some(Tool::Highlighter), cx))
           .child(self.tool_button("t-eraser", "Eraser", Some(Tool::Eraser), cx))
           .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
+          .child(self.tool_button("t-text", "Text", Some(Tool::Text), cx))
           .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.undo().map(|_| ())))))
           .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.redo().map(|_| ())))))
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
@@ -866,6 +986,7 @@ pub fn run(opts: Options) {
               inking: false,
               refit: false,
               since_prepare: Vec::new(),
+              tick_scheduled: false,
               page_bounds: None,
             };
             if let Some(path) = opts.path.clone() {
@@ -943,4 +1064,20 @@ fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
     ));
   }
   out
+}
+
+/// The text caret as a thin stroke, placed by the canvas's layout of the box.
+fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Option<Stroke> {
+  let c = caret?;
+  let r = canvas.caret_rect(c.block, c.caret.item, c.caret.offset)?;
+  Some(Stroke {
+    id: StrokeId(uuid::Uuid::nil()),
+    tool: InkTool::Pen,
+    color: Color::rgb(20, 20, 20),
+    width: 1.2,
+    points: vec![
+      InkPoint::new(r.origin.x, r.origin.y),
+      InkPoint::new(r.origin.x, r.origin.y + r.size.height),
+    ],
+  })
 }
