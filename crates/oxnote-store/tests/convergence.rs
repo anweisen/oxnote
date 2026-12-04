@@ -131,7 +131,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
       Some(id) => Op::UpdatePage {
         id,
         title: rng.chance(60).then_some(name),
-        level: rng.chance(20).then(|| (n % 3) as u8),
+        level: rng.chance(20).then_some((n % 3) as u8),
         section: if rng.chance(30) { rng.pick(&sections) } else { None },
         pos: rng.chance(30).then_some(pos),
         modified_ms: Some(n as i64 % 10_000),
