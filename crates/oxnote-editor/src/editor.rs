@@ -13,6 +13,9 @@ use crate::change::{Change, Placed, inverse};
 use crate::geom;
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 
+mod pdf;
+pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
+
 /// Points per image pixel at 96 dpi, the size an inserted image gets before it is scaled to fit.
 const PT_PER_PX: f32 = 0.75;
 /// Radius around a tap that selects a stroke, points.
@@ -34,6 +37,14 @@ pub enum EditorError {
   Store(#[from] StoreError),
   #[error(transparent)]
   Key(#[from] KeyError),
+  #[error(transparent)]
+  Pdf(#[from] oxnote_pdf::PdfError),
+  #[error("PDF document {0} does not exist")]
+  NoSuchDocument(oxnote_core::DocumentId),
+  #[error("asset {0} is missing (not synced yet?)")]
+  MissingAsset(AssetId),
+  #[error("the PDF document changed since the replace was planned")]
+  StalePlan,
 }
 
 /// What the pointer does. The eraser end of a pen always erases.
@@ -262,6 +273,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn page(&self) -> Option<Page> {
     let id = self.page?;
     let ps = self.state().pages.get(&id)?;
+    let hidden = self.hidden_blocks(id);
     let mut order = self.order(id);
     if let Some(t) = self.text.as_ref().filter(|t| !t.stored && t.page == id) {
       order.push((t.pos.as_str(), t.block));
@@ -274,7 +286,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       created_ms: ps.created_ms,
       modified_ms: ps.modified_ms,
       author: ps.author.clone(),
-      blocks: order.into_iter().filter_map(|(_, b)| self.block(b)).collect(),
+      blocks: order
+        .into_iter()
+        .filter(|(_, b)| !hidden.contains(b))
+        .filter_map(|(_, b)| self.block(b))
+        .collect(),
     })
   }
 
@@ -375,7 +391,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn cache(&mut self) -> Result<&PageCache, EditorError> {
     let page = self.page.ok_or(EditorError::NoPage)?;
     if self.cache.is_none() {
-      let order: Vec<BlockId> = self.order(page).into_iter().map(|(_, b)| b).collect();
+      let hidden = self.hidden_blocks(page);
+      let order: Vec<BlockId> = self
+        .order(page)
+        .into_iter()
+        .map(|(_, b)| b)
+        .filter(|b| !hidden.contains(b))
+        .collect();
       let state = self.state();
       let blocks: Vec<&Block> = order.iter().map(|b| &state.blocks[b].block).collect();
       let origins = geom::origins(&blocks);
@@ -455,6 +477,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       c.remap(&remap);
       match c {
         Change::Block { id, page, from, to } => self.run_block(id, page, from, to, check, &mut remap, &mut applied)?,
+        Change::Document { id, from, to } => self.run_document(id, from, to, check, &mut applied)?,
         Change::Stroke { block, .. } => {
           let mut batch = vec![c];
           while let Some(next) = changes.peek() {
@@ -851,6 +874,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn add_stroke(&mut self, mut stroke: Stroke) -> Result<(), EditorError> {
     self.writable()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
+    if let Some(first) = stroke.points.first()
+      && let Some((target, page_ref)) = self.pdf_page_at(Point::new(first.x, first.y))?
+    {
+      return self.add_annotation_stroke(target, page_ref, stroke);
+    }
     let mut changes = Vec::new();
     let layer = self
       .ink_layers

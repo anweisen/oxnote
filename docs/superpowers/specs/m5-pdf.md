@@ -1,6 +1,6 @@
 # M5: PDF documents
 
-Status: planned 2026-12-04; `oxnote-pdf` and the editor commands implemented on rdev, canvas rendering is the next
+Status: planned 2026-12-04; `oxnote-pdf` and the editor commands implemented 2026-12-04, canvas rendering is the next
 step (see [Canvas integration](#canvas-integration-next-step)). Milestone M5 ("PDF documents"). Builds on the M1 model
 (`PdfDocument`, stable `PdfPageId`s, `Anchor::PdfPage`), M2 (`put_document`) and M4 (`oxnote-editor`). Library choice
 and measurements: `docs/research/pdf-rendering.md`.
@@ -147,15 +147,29 @@ pub struct Bitmap { pub width: u32, pub height: u32, pub rgba: Vec<u8> }  // pre
 
 ## Editor (additive)
 
-- `insert_pdf(bytes, at, PdfInsert { file_name, title, pages }) -> PdfInserted { document, blocks }`: asset,
-  `put_document`, one `PdfPage` block per page with its text, one undo step (undo deletes the blocks; the document
-  record stays, unreferenced, as the store has no delete for documents).
-- `replace_pdf_plan(document, new_bytes) -> PdfReplacePlan` and `apply_replace(plan, insert_new)`.
-- `delete_pdf_pages(document, range)`.
-- Strokes on a PDF page go to its annotation layer (see above); eraser, lasso and selection skip removed pages and
-  what is anchored to them.
-- Undo: a new internal change kind for documents (`put_document` with the previous version), checked like blocks:
-  if another device changed the document since, undo leaves it alone.
+Implemented in `crates/oxnote-editor/src/editor/pdf.rs` (2026-12-04); `editor.rs` only got the hooks (a `Document`
+undo change, the annotation-layer branch in `add_stroke`, hidden blocks left out of `page()` and hit testing, new
+error variants `Pdf`, `NoSuchDocument`, `MissingAsset`, `StalePlan`).
+
+- `insert_pdf(bytes, at, PdfInsert { file_name, title, pages }) -> PdfInserted { document, blocks }`: asset (media
+  type `application/pdf`, file name kept), `put_document` with page sizes, one `PdfPage` block per page with
+  `size: Some(page size)` and its text, stacked from `at` with `PDF_PAGE_GAP` (12 pt). Title defaults to the file
+  name's stem. One undo step (undo deletes the blocks; the document record stays, unreferenced, as the store has no
+  delete for documents).
+- `replace_pdf_plan(document, new_bytes) -> PdfReplacePlan { document, plan, base, new_sizes, new_texts }` reads the
+  old asset from the store (`MissingAsset` if it has not synced yet), computes both signature sets and the
+  alignment; nothing is written. `apply_replace(&plan, insert_new)` fails with `StalePlan` if the document changed
+  since; otherwise it writes the new asset and one undo step: adoption, `put_document`, text and size of every kept
+  page block, blocks for inserted pages (with text) after their predecessor, reflow.
+- `delete_pdf_pages(document, source_range)`: hides the pages (reason `Deleted`), closes the gap; one undo step; a
+  range with no visible page is a no-op.
+- `add_stroke` sends a stroke whose first point lies on a visible PDF page block into that page's annotation layer.
+- `page()`, the eraser, lasso and taps skip hidden blocks, so a host that draws `editor.page()` already hides
+  removed pages; a host that draws the materialized notebook must skip them itself (`is_pdf_page_removed`).
+- Undo: `Change::Document` puts the previous version back, checked like blocks (if another device changed the
+  document since, undo leaves it alone).
+- Reflow moves `PdfPage` blocks of the document on the same oxnote page by the events above them: minus height + gap
+  per newly hidden page, plus height + gap per inserted page. Blocks hidden earlier stay where they are.
 
 ## Canvas integration (next step)
 

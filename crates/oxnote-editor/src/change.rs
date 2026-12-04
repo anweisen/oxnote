@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oxnote_core::{Block, BlockId, PageId, Stroke, StrokeId};
+use oxnote_core::{Block, BlockId, DocumentId, PageId, PdfDocument, Stroke, StrokeId};
 
 /// A block with its order key, as the store keeps it.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,6 +28,12 @@ pub enum Change {
     /// The stroke before it in its block (`None`: first), where it goes back when it is added again.
     anchor: Option<StrokeId>,
   },
+  /// A PDF document; documents cannot be deleted, so `to: None` (undo of an insert) leaves it in place.
+  Document {
+    id: DocumentId,
+    from: Option<PdfDocument>,
+    to: Option<PdfDocument>,
+  },
 }
 
 impl Change {
@@ -52,6 +58,7 @@ impl Change {
         to: from,
         anchor,
       },
+      Change::Document { id, from, to } => Change::Document { id, from: to, to: from },
     }
   }
 
@@ -69,6 +76,7 @@ impl Change {
         }
       }
       Change::Stroke { block, .. } => fix(block),
+      Change::Document { .. } => {}
     }
   }
 }

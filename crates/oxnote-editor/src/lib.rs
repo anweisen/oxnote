@@ -11,7 +11,7 @@ mod geom;
 mod text;
 mod textbox;
 
-pub use editor::{Editor, EditorError, Item, PageDelta, Tool};
+pub use editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PdfInsert, PdfInserted, PdfReplacePlan, Tool};
 pub use oxnote_ink::{InkStyle, PointerKind, Sample, WetStroke};
 pub use textbox::{Motion, TextCaret, TextPos};
 

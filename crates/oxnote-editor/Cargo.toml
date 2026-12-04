@@ -11,6 +11,7 @@ license.workspace = true
 oxnote-core.workspace = true
 oxnote-store.workspace = true
 oxnote-ink.workspace = true
+oxnote-pdf.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

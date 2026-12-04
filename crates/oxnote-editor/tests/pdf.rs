@@ -1,0 +1,338 @@
+//! PDF documents in the editing session: insert, annotation layers, replace with a newer version, delete page
+//! ranges, undo/redo, and reopen through the store.
+
+use oxnote_core::{
+  Anchor, Block, BlockContent, DocumentId, NotebookId, Page, PageId, PdfPageRef, Point, SectionId, Size,
+};
+use oxnote_editor::{Editor, EditorError, PDF_PAGE_GAP, PdfInsert, PointerKind, Sample};
+use oxnote_pdf::testpdf;
+use oxnote_store::{MemoryStorage, Op, Store};
+use uuid::Uuid;
+
+const DEVICE: Uuid = Uuid::from_u128(1);
+const STEP: f32 = 842.0 + PDF_PAGE_GAP;
+
+fn editor() -> Editor<MemoryStorage> {
+  let mut store = Store::create(MemoryStorage::new(), NotebookId(Uuid::from_u128(0xb00c)), DEVICE).unwrap();
+  let (s, p) = (SectionId::new(), PageId::new());
+  store
+    .apply(
+      vec![
+        Op::CreateSection {
+          id: s,
+          parent: None,
+          pos: "a0".into(),
+          name: "S".into(),
+          color: None,
+        },
+        Op::CreatePage {
+          id: p,
+          section: s,
+          pos: "a0".into(),
+          title: "P".into(),
+          level: 0,
+          created_ms: None,
+          modified_ms: None,
+          author: None,
+        },
+      ],
+      0,
+    )
+    .unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(p).unwrap();
+  ed
+}
+
+fn draw(ed: &mut Editor<MemoryStorage>, pts: &[(f32, f32)]) {
+  let s = |i: usize| Sample::with_pressure(pts[i].0, pts[i].1, 0.5, i as u32 * 4);
+  ed.pointer_down(PointerKind::Pen, s(0)).unwrap();
+  let rest: Vec<Sample> = (1..pts.len()).map(s).collect();
+  ed.pointer_move(&rest).unwrap();
+  ed.pointer_up().unwrap();
+}
+
+fn reopen_equal(ed: &Editor<MemoryStorage>) {
+  let store = ed.store().unwrap();
+  assert_eq!(
+    Store::open(store.storage().clone(), DEVICE).unwrap().notebook(),
+    ed.notebook()
+  );
+}
+
+fn insert_v1(ed: &mut Editor<MemoryStorage>) -> DocumentId {
+  let opts = PdfInsert {
+    file_name: Some("analysis.pdf".into()),
+    ..Default::default()
+  };
+  ed.insert_pdf(&testpdf::lecture_v1(), Point::new(20.0, 30.0), opts)
+    .unwrap()
+    .document
+}
+
+/// Visible PDF page blocks of the open page: (source index, y, text starts with).
+fn pdf_pages(ed: &Editor<MemoryStorage>) -> Vec<(u32, f32, String)> {
+  let nb = ed.notebook();
+  let mut out: Vec<(u32, f32, String)> = ed
+    .page()
+    .unwrap()
+    .blocks
+    .iter()
+    .filter_map(|b| match &b.content {
+      BlockContent::PdfPage(p) => {
+        let (_, src) = nb.resolve_pdf_page(p.page)?;
+        let first = p.text.as_deref().unwrap_or("").lines().next().unwrap_or("").to_string();
+        Some((src, b.position.y, first))
+      }
+      _ => None,
+    })
+    .collect();
+  out.sort_by(|a, b| a.1.total_cmp(&b.1));
+  out
+}
+
+fn block_of(page: &Page, src: u32, ed: &Editor<MemoryStorage>) -> Block {
+  let nb = ed.notebook();
+  page
+    .blocks
+    .iter()
+    .find(|b| matches!(&b.content, BlockContent::PdfPage(p) if nb.resolve_pdf_page(p.page).map(|r| r.1) == Some(src)))
+    .unwrap()
+    .clone()
+}
+
+fn annotations(page: &Page, r: PdfPageRef) -> usize {
+  page
+    .blocks
+    .iter()
+    .filter(|b| b.anchor == Some(Anchor::PdfPage { page: r }))
+    .map(|b| match &b.content {
+      BlockContent::Ink(i) => i.strokes.len(),
+      _ => 1,
+    })
+    .sum()
+}
+
+fn page_ref(b: &Block) -> PdfPageRef {
+  match &b.content {
+    BlockContent::PdfPage(p) => p.page,
+    _ => panic!("not a pdf page"),
+  }
+}
+
+#[test]
+fn insert_stacks_pages_with_text() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let pages = pdf_pages(&ed);
+  assert_eq!(pages.len(), 12);
+  for (k, (src, y, _)) in pages.iter().enumerate() {
+    assert_eq!(*src, k as u32);
+    assert_eq!(*y, 30.0 + k as f32 * STEP);
+  }
+  assert_eq!(pages[0].2, "Analysis I");
+  assert_eq!(pages[3].2, "Section 3");
+  let nb = ed.notebook();
+  let d = nb.document(doc).unwrap();
+  assert_eq!(d.title.as_deref(), Some("analysis"));
+  assert_eq!(d.pages[0].size, Some(Size::new(595.0, 842.0)));
+  assert_eq!(nb.asset(d.asset).unwrap().media_type, "application/pdf");
+  reopen_equal(&ed);
+
+  assert!(ed.undo().unwrap());
+  assert!(pdf_pages(&ed).is_empty());
+  assert!(ed.redo().unwrap());
+  assert_eq!(pdf_pages(&ed).len(), 12);
+  reopen_equal(&ed);
+}
+
+#[test]
+fn insert_a_page_range() {
+  let mut ed = editor();
+  let opts = PdfInsert {
+    pages: Some(3..5),
+    ..Default::default()
+  };
+  ed.insert_pdf(&testpdf::lecture_v1(), Point::ZERO, opts).unwrap();
+  let pages = pdf_pages(&ed);
+  assert_eq!(pages.iter().map(|p| p.0).collect::<Vec<_>>(), vec![3, 4]);
+}
+
+#[test]
+fn strokes_on_a_pdf_page_go_into_its_annotation_layer() {
+  let mut ed = editor();
+  insert_v1(&mut ed);
+  let y = 30.0 + 2.0 * STEP + 100.0;
+  draw(&mut ed, &[(100.0, y), (150.0, y + 10.0), (200.0, y)]);
+  draw(&mut ed, &[(100.0, y + 50.0), (200.0, y + 50.0)]);
+  draw(&mut ed, &[(700.0, 10.0), (750.0, 20.0)]);
+  let page = ed.page().unwrap();
+  let b2 = block_of(&page, 2, &ed);
+  assert_eq!(annotations(&page, page_ref(&b2)), 2);
+  let layer = page
+    .blocks
+    .iter()
+    .find(|b| b.anchor == Some(Anchor::PdfPage { page: page_ref(&b2) }))
+    .unwrap();
+  let BlockContent::Ink(ink) = &layer.content else {
+    panic!()
+  };
+  // relative to the PDF page's top left
+  assert_eq!((ink.strokes[0].points[0].x, ink.strokes[0].points[0].y), (80.0, 100.0));
+  let loose = page
+    .blocks
+    .iter()
+    .filter(|b| b.anchor.is_none() && matches!(b.content, BlockContent::Ink(_)));
+  assert_eq!(loose.count(), 1, "the stroke beside the pages stays in the page layer");
+  reopen_equal(&ed);
+}
+
+#[test]
+fn replace_keeps_annotations_hides_removed_and_inserts_new() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  for src in [4u32, 5, 8, 9] {
+    let y = 30.0 + src as f32 * STEP + 200.0;
+    draw(&mut ed, &[(100.0, y), (300.0, y + 5.0)]);
+  }
+  let before = ed.page().unwrap();
+  let refs: Vec<PdfPageRef> = [4, 5, 8, 9]
+    .iter()
+    .map(|s| page_ref(&block_of(&before, *s, &ed)))
+    .collect();
+
+  let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+  assert_eq!(plan.plan.counts(), (10, 1, 2, 1));
+  ed.apply_replace(&plan, true).unwrap();
+
+  let pages = pdf_pages(&ed);
+  let srcs: Vec<u32> = pages.iter().map(|p| p.0).collect();
+  assert_eq!(srcs, (0..13).collect::<Vec<_>>());
+  for (k, (_, y, _)) in pages.iter().enumerate() {
+    assert_eq!(*y, 30.0 + k as f32 * STEP, "page {k} reflowed");
+  }
+  assert_eq!(pages[4].2, "Section 3b", "inserted pages get their text");
+  assert_eq!(pages[5].2, "Section 4");
+  let page = ed.page().unwrap();
+  let nb = ed.notebook();
+  // annotations moved with their pages, the removed page's are hidden with it
+  assert_eq!(annotations(&page, refs[0]), 1);
+  assert_eq!(nb.resolve_pdf_page(refs[0]).unwrap().1, 5);
+  assert_eq!(nb.resolve_pdf_page(refs[1]).unwrap().1, 6);
+  assert_eq!(annotations(&page, refs[2]), 0);
+  assert!(nb.is_pdf_page_removed(refs[2]));
+  assert_eq!(annotations(&page, refs[3]), 1);
+  assert_eq!(nb.resolve_pdf_page(refs[3]).unwrap().1, 9);
+  let changed = block_of(&page, 6, &ed);
+  let BlockContent::PdfPage(c) = &changed.content else {
+    panic!()
+  };
+  assert!(c.text.as_deref().unwrap().starts_with("Section 5\n"));
+  reopen_equal(&ed);
+
+  // the whole replace is one undo step
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap(), before);
+  assert_eq!(pdf_pages(&ed).len(), 12);
+  assert!(ed.redo().unwrap());
+  assert_eq!(pdf_pages(&ed).len(), 13);
+  reopen_equal(&ed);
+}
+
+#[test]
+fn replace_without_new_pages_and_stale_plans() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+  ed.delete_pdf_pages(doc, 0..1).unwrap();
+  assert!(matches!(ed.apply_replace(&plan, true), Err(EditorError::StalePlan)));
+  let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+  ed.apply_replace(&plan, false).unwrap();
+  // page 0 stays deleted, page 8 removed, no inserted pages
+  let srcs: Vec<u32> = pdf_pages(&ed).iter().map(|p| p.0).collect();
+  assert_eq!(srcs, vec![1, 2, 3, 5, 6, 7, 8, 9, 10, 11]);
+  assert_eq!(pdf_pages(&ed)[0].1, 30.0, "the column closes the gaps");
+  reopen_equal(&ed);
+}
+
+#[test]
+fn delete_ranges_hide_pages_and_close_the_gap() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let y = 30.0 + 3.0 * STEP + 50.0;
+  draw(&mut ed, &[(100.0, y), (200.0, y)]);
+  let before = ed.page().unwrap();
+  ed.delete_pdf_pages(doc, 2..5).unwrap();
+  let pages = pdf_pages(&ed);
+  assert_eq!(
+    pages.iter().map(|p| p.0).collect::<Vec<_>>(),
+    vec![0, 1, 5, 6, 7, 8, 9, 10, 11]
+  );
+  for (k, (_, y, _)) in pages.iter().enumerate() {
+    assert_eq!(*y, 30.0 + k as f32 * STEP);
+  }
+  let page = ed.page().unwrap();
+  assert!(
+    page.blocks.iter().all(|b| !matches!(&b.content, BlockContent::Ink(_))),
+    "annotation hidden"
+  );
+  // erasing where the hidden annotation was finds nothing
+  ed.set_tool(oxnote_editor::Tool::Eraser).unwrap();
+  draw(&mut ed, &[(150.0, y - 5.0), (150.0, y + 5.0)]);
+  ed.set_tool(oxnote_editor::Tool::Pen).unwrap();
+  assert!(!ed.notebook().documents[0].removed.is_empty());
+  ed.delete_pdf_pages(doc, 2..5).unwrap();
+  reopen_equal(&ed);
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.page().unwrap(), before);
+  reopen_equal(&ed);
+}
+
+#[test]
+fn loose_ink_on_a_page_is_adopted_before_reflow() {
+  let mut ed = editor();
+  // ink drawn before the PDF existed lies in the page layer
+  let y = 30.0 + STEP + 300.0;
+  draw(&mut ed, &[(100.0, y), (200.0, y + 20.0)]);
+  let doc = insert_v1(&mut ed);
+  ed.delete_pdf_pages(doc, 0..1).unwrap();
+  let page = ed.page().unwrap();
+  let b1 = block_of(&page, 1, &ed);
+  assert_eq!(b1.position.y, 30.0);
+  assert_eq!(
+    annotations(&page, page_ref(&b1)),
+    1,
+    "adopted into page 1's layer and moved with it"
+  );
+  let loose: usize = page
+    .blocks
+    .iter()
+    .filter(|b| b.anchor.is_none())
+    .map(|b| match &b.content {
+      BlockContent::Ink(i) => i.strokes.len(),
+      _ => 0,
+    })
+    .sum();
+  assert_eq!(loose, 0);
+  reopen_equal(&ed);
+}
+
+#[test]
+fn errors() {
+  let mut ed = editor();
+  assert!(matches!(
+    ed.insert_pdf(b"not a pdf", Point::ZERO, PdfInsert::default()),
+    Err(EditorError::Pdf(_))
+  ));
+  assert!(matches!(
+    ed.delete_pdf_pages(DocumentId::new(), 0..1),
+    Err(EditorError::NoSuchDocument(_))
+  ));
+  let nb = ed.notebook();
+  let mut ro = Editor::read_only(&nb);
+  ro.open_page(nb.sections()[0].1.pages[0].id).unwrap();
+  assert!(matches!(
+    ro.insert_pdf(&testpdf::shapes(), Point::ZERO, PdfInsert::default()),
+    Err(EditorError::ReadOnly)
+  ));
+}
