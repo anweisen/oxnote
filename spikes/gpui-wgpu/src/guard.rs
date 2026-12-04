@@ -7,7 +7,7 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint};
 use windows::core::PWSTR;
 
-const ALLOWED: &[&str] = &["gpui_canvas.exe", "winit_baseline.exe"];
+const ALLOWED: &[&str] = &["gpui_canvas.exe", "winit_baseline.exe", "oxnote-desktop.exe"];
 
 fn exe_of(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
   unsafe {

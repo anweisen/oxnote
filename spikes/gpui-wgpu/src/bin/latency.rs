@@ -3,7 +3,8 @@
 //! latency is the duplicated frame's `LastPresentTime` (QPC of the DWM present that first
 //! contains the ink) minus the QPC right before injection. Scan-out to the panel is not included.
 //!
-//! `latency <mouse|pen> <x0> <y0> <width> <height> [trials]` (physical screen pixels of a canvas area)
+//! `latency <mouse|pen> <x0> <y0> <width> <height> [trials] [red|dark]` (physical screen pixels of a canvas area;
+//! `dark`: ink is any dark pixel on a light page, as with oxnote-desktop's default black pen)
 
 use std::time::{Duration, Instant};
 
@@ -216,7 +217,10 @@ impl Wgc {
   }
 }
 
-fn is_ink(px: [u8; 4]) -> bool {
+fn is_ink(px: [u8; 4], dark: bool) -> bool {
+  if dark {
+    return px[0] < 110 && px[1] < 110 && px[2] < 110;
+  }
   // BGRA; ink is (0.85, 0.1, 0.1)
   px[2] > 170 && px[1] < 90 && px[0] < 90
 }
@@ -296,6 +300,7 @@ fn main() {
   let a: Vec<String> = std::env::args().collect();
   let n = |i: usize, d: i32| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
   let (x0, y0, w, h, trials) = (n(2, 100), n(3, 150), n(4, 1200), n(5, 750), n(6, 80));
+  let dark = a.get(7).is_some_and(|v| v == "dark");
   let input = match a.get(1).map(String::as_str) {
     Some("pen") => Input::Pen(unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT).unwrap() }),
     _ => Input::Mouse,
@@ -341,7 +346,7 @@ fn main() {
     let mut hit = None;
     while Instant::now() < deadline {
       if let Some((t, px)) = dup.next(p, 50) {
-        if t >= t_send && is_ink(px) {
+        if t >= t_send && is_ink(px, dark) {
           hit = Some(t);
           break;
         }
