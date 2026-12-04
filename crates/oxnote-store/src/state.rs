@@ -63,14 +63,14 @@ pub struct State {
 }
 
 impl State {
-  pub fn apply(&mut self, op: &Op) {
+  pub fn apply(&mut self, op: Op) {
     match op {
       Op::SetNotebook { name, color } => {
         if let Some(name) = name {
-          self.name = name.clone();
+          self.name = name;
         }
         if let Some(color) = color {
-          self.color = *color;
+          self.color = color;
         }
       }
       Op::CreateGroup { id, parent, pos, name } => self.create_entry(
@@ -78,8 +78,8 @@ impl State {
         EntryState {
           kind: EntryKind::Group,
           parent: parent.map(|p| p.0),
-          pos: pos.clone(),
-          name: name.clone(),
+          pos,
+          name,
           color: None,
         },
       ),
@@ -94,9 +94,9 @@ impl State {
         EntryState {
           kind: EntryKind::Section,
           parent: parent.map(|p| p.0),
-          pos: pos.clone(),
-          name: name.clone(),
-          color: *color,
+          pos,
+          name,
+          color,
         },
       ),
       Op::UpdateEntry {
@@ -106,32 +106,32 @@ impl State {
         parent,
         pos,
       } => {
-        if self.deleted.contains(id) {
+        if self.deleted.contains(&id) {
           return;
         }
         let cycle = match parent {
-          Some(Some(p)) => self.would_cycle(*id, p.0),
+          Some(Some(p)) => self.would_cycle(id, p.0),
           _ => false,
         };
-        let Some(e) = self.entries.get_mut(id) else { return };
+        let Some(e) = self.entries.get_mut(&id) else { return };
         if let Some(name) = name {
-          e.name = name.clone();
+          e.name = name;
         }
         if let Some(color) = color {
-          e.color = *color;
+          e.color = color;
         }
         if !cycle {
           if let Some(parent) = parent {
             e.parent = parent.map(|p| p.0);
           }
           if let Some(pos) = pos {
-            e.pos = pos.clone();
+            e.pos = pos;
           }
         }
       }
       Op::DeleteEntry { id } => {
-        self.entries.remove(id);
-        self.deleted.insert(*id);
+        self.entries.remove(&id);
+        self.deleted.insert(id);
       }
       Op::CreatePage {
         id,
@@ -145,15 +145,15 @@ impl State {
       } => {
         if !self.deleted.contains(&id.0) {
           self.pages.insert(
-            *id,
+            id,
             PageState {
-              section: *section,
-              pos: pos.clone(),
-              title: title.clone(),
-              level: *level,
-              created_ms: *created_ms,
-              modified_ms: *modified_ms,
-              author: author.clone(),
+              section,
+              pos,
+              title,
+              level,
+              created_ms,
+              modified_ms,
+              author,
             },
           );
         }
@@ -166,37 +166,30 @@ impl State {
         pos,
         modified_ms,
       } => {
-        let Some(p) = self.pages.get_mut(id) else { return };
+        let Some(p) = self.pages.get_mut(&id) else { return };
         if let Some(v) = title {
-          p.title = v.clone();
+          p.title = v;
         }
         if let Some(v) = level {
-          p.level = *v;
+          p.level = v;
         }
         if let Some(v) = section {
-          p.section = *v;
+          p.section = v;
         }
         if let Some(v) = pos {
-          p.pos = v.clone();
+          p.pos = v;
         }
         if let Some(v) = modified_ms {
-          p.modified_ms = Some(*v);
+          p.modified_ms = Some(v);
         }
       }
       Op::DeletePage { id } => {
-        self.pages.remove(id);
+        self.pages.remove(&id);
         self.deleted.insert(id.0);
       }
       Op::CreateBlock { page, pos, block } => {
         if !self.deleted.contains(&block.id.0) {
-          self.blocks.insert(
-            block.id,
-            BlockState {
-              page: *page,
-              pos: pos.clone(),
-              block: block.clone(),
-            },
-          );
+          self.blocks.insert(block.id, BlockState { page, pos, block });
         }
       }
       Op::UpdateBlock {
@@ -207,25 +200,25 @@ impl State {
         pos,
         content,
       } => {
-        let Some(b) = self.blocks.get_mut(id) else { return };
+        let Some(b) = self.blocks.get_mut(&id) else { return };
         if let Some(v) = position {
-          b.block.position = *v;
+          b.block.position = v;
         }
         if let Some(v) = size {
-          b.block.size = *v;
+          b.block.size = v;
         }
         if let Some(v) = anchor {
-          b.block.anchor = *v;
+          b.block.anchor = v;
         }
         if let Some(v) = pos {
-          b.pos = v.clone();
+          b.pos = v;
         }
         if let Some(v) = content {
-          b.block.content = v.clone();
+          b.block.content = v;
         }
       }
       Op::DeleteBlock { id } => {
-        self.blocks.remove(id);
+        self.blocks.remove(&id);
         self.deleted.insert(id.0);
       }
       Op::AddStrokes { block, strokes } => {
@@ -235,9 +228,9 @@ impl State {
             ..
           },
           ..
-        }) = self.blocks.get_mut(block)
+        }) = self.blocks.get_mut(&block)
         {
-          ink.strokes.extend(strokes.iter().cloned());
+          ink.strokes.extend(strokes);
         }
       }
       Op::RemoveStrokes { block, ids } => {
@@ -247,18 +240,18 @@ impl State {
             ..
           },
           ..
-        }) = self.blocks.get_mut(block)
+        }) = self.blocks.get_mut(&block)
         {
           let ids: HashSet<_> = ids.iter().collect();
           ink.strokes.retain(|s| !ids.contains(&s.id));
         }
       }
       Op::AddAsset { asset } => {
-        self.assets.insert(asset.id, asset.clone());
+        self.assets.insert(asset.id, asset);
       }
       Op::PutDocument { document } => match self.documents.iter_mut().find(|d| d.id == document.id) {
-        Some(d) => *d = document.clone(),
-        None => self.documents.push(document.clone()),
+        Some(d) => *d = document,
+        None => self.documents.push(document),
       },
     }
   }

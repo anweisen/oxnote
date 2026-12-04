@@ -533,7 +533,7 @@ impl<S: Storage> Store<S> {
   fn apply_sorted(&mut self, ops: Vec<NewOp>) {
     for (key, op) in ops {
       if let Some(op) = op {
-        self.state.apply(&op);
+        self.state.apply(op);
       }
       self.applied.entry(key.device).or_default().insert(key.seq);
       self.clock = self.clock.max(key.clock);
