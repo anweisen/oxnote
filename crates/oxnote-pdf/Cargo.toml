@@ -1,0 +1,16 @@
+[package]
+name = "oxnote-pdf"
+description = "oxnote PDF pages: open, page sizes, CPU rendering, text, page signatures and version alignment (hayro)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+oxnote-core.workspace = true
+hayro.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }

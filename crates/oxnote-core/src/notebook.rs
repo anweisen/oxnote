@@ -106,6 +106,11 @@ impl Notebook {
     Some((doc, doc.page(r.page)?.source_index))
   }
 
+  /// Whether `r` names a removed (hidden) page; its block and everything anchored to it are not shown.
+  pub fn is_pdf_page_removed(&self, r: PdfPageRef) -> bool {
+    self.document(r.document).is_some_and(|d| d.is_removed(r.page))
+  }
+
   /// All sections depth-first, each with the names of the groups containing it.
   pub fn sections(&self) -> Vec<(Vec<&str>, &Section)> {
     let mut out = Vec::new();

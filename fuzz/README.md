@@ -15,6 +15,7 @@ mkdir -p fuzz/corpus/import_notebook && cp testdata/**/*.onetoc2 fuzz/corpus/imp
 | `import_notebook` | bytes as a `.onetoc2` in a `MemoryFiles` set next to two real sections, through `import_files` |
 | `replay_segment` | bytes as a log segment of a notebook folder (from two devices, read in two steps) through `oxnote_store::Store`: open, refresh, materialize, and a snapshot must reopen to the same notebook; seeds are segments of fresh imports |
 | `stroke_builder` | bytes as pen, mouse or touch events (coalesced and predicted samples, NaN and huge values) through `oxnote_ink::StrokeBuilder`: no panic, finite wet points, canonical stored stroke |
+| `pdf_open` | bytes as a PDF through `oxnote_pdf::open`: page sizes, text, content hash and a tiny render of the first pages; seeds are `testdata/pdf/*.pdf` |
 
 CI: `.github/workflows/fuzz.yml`, weekly and by hand. A crash leaves its input in `fuzz/artifacts/<target>/`
 (uploaded as a workflow artifact); turn it into a regression test before fixing it. Never seed the corpus with private

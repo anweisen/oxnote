@@ -25,6 +25,26 @@ pub struct PdfDocument {
   /// Logical pages in reading order. Pages deleted by the user are removed from this list; pages of the asset
   /// that no entry points at are hidden.
   pub pages: Vec<PdfPage>,
+  /// Logical pages taken out of `pages` (deleted by the user, or not in a newer version). Their blocks and
+  /// annotations stay in the notebook but are hidden; `asset` is the version the page was last shown from.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub removed: Vec<RemovedPdfPage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemovedPdfPage {
+  pub page: PdfPage,
+  pub asset: AssetId,
+  pub reason: RemovedReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovedReason {
+  /// Deleted by the user.
+  Deleted,
+  /// The page has no counterpart in the version that replaced it.
+  NotInNewVersion,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +64,7 @@ impl PdfDocument {
       id: DocumentId::new(),
       asset,
       title: None,
+      removed: Vec::new(),
       pages: (0..page_count)
         .map(|i| PdfPage {
           id: PdfPageId::new(),
@@ -56,6 +77,28 @@ impl PdfDocument {
 
   pub fn page(&self, id: PdfPageId) -> Option<&PdfPage> {
     self.pages.iter().find(|p| p.id == id)
+  }
+
+  /// Whether `id` is a removed (hidden) page of this document.
+  pub fn is_removed(&self, id: PdfPageId) -> bool {
+    self.removed.iter().any(|r| r.page.id == id)
+  }
+
+  /// Move every logical page for which `keep` returns false to `removed`; returns their ids.
+  pub fn hide_pages(&mut self, reason: RemovedReason, mut keep: impl FnMut(&PdfPage) -> bool) -> Vec<PdfPageId> {
+    let asset = self.asset;
+    let mut hidden = Vec::new();
+    let mut kept = Vec::with_capacity(self.pages.len());
+    for p in std::mem::take(&mut self.pages) {
+      if keep(&p) {
+        kept.push(p);
+      } else {
+        hidden.push(p.id);
+        self.removed.push(RemovedPdfPage { page: p, asset, reason });
+      }
+    }
+    self.pages = kept;
+    hidden
   }
 
   /// Reference to the page currently at `source_index`.
@@ -162,5 +205,22 @@ mod tests {
     assert_eq!(doc.page_ref_or_insert(4), b);
     assert_eq!(doc.pages.iter().map(|p| p.source_index).collect::<Vec<_>>(), vec![1, 4]);
     assert_ne!(a, b);
+  }
+
+  #[test]
+  fn hidden_pages_keep_id_and_asset() {
+    let mut doc = PdfDocument::new(AssetId::new(), 5);
+    let r3 = doc.page_ref(3).unwrap();
+    let hidden = doc.hide_pages(RemovedReason::Deleted, |p| p.source_index != 3);
+    assert_eq!(hidden, vec![r3.page]);
+    assert!(doc.is_removed(r3.page));
+    assert!(doc.page(r3.page).is_none());
+    assert_eq!(doc.removed[0].asset, doc.asset);
+    let json = serde_json::to_string(&doc).unwrap();
+    assert!(json.contains("\"reason\":\"deleted\""));
+    assert_eq!(serde_json::from_str::<PdfDocument>(&json).unwrap(), doc);
+    let mut plain = PdfDocument::new(AssetId::new(), 1);
+    plain.removed.clear();
+    assert!(!serde_json::to_string(&plain).unwrap().contains("removed"));
   }
 }

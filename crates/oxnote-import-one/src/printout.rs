@@ -83,6 +83,7 @@ impl PageCtx<'_> {
           asset,
           title: Some(title),
           pages: Vec::new(),
+          removed: Vec::new(),
         });
         docs.last_mut().expect("just pushed")
       }

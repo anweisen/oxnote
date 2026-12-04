@@ -15,6 +15,7 @@ oxnote-export = { path = "../crates/oxnote-export" }
 oxnote-store = { path = "../crates/oxnote-store" }
 oxnote-ink = { path = "../crates/oxnote-ink" }
 oxnote-core = { path = "../crates/oxnote-core" }
+oxnote-pdf = { path = "../crates/oxnote-pdf" }
 uuid = "1"
 
 # Separate workspace: cargo-fuzz needs nightly and sanitizer flags the main workspace must not inherit.
@@ -52,6 +53,13 @@ bench = false
 [[bin]]
 name = "stroke_builder"
 path = "fuzz_targets/stroke_builder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pdf_open"
+path = "fuzz_targets/pdf_open.rs"
 test = false
 doc = false
 bench = false

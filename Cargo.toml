@@ -17,6 +17,7 @@ oxnote-export = { path = "crates/oxnote-export" }
 oxnote-store = { path = "crates/oxnote-store" }
 oxnote-ink = { path = "crates/oxnote-ink" }
 oxnote-editor = { path = "crates/oxnote-editor" }
+oxnote-pdf = { path = "crates/oxnote-pdf" }
 # onenote_parser's path type; keep on the version it uses
 typed-path = "0.12"
 serde = { version = "1", features = ["derive"] }
@@ -31,6 +32,7 @@ wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 glyphon = "0.12"
+hayro = "0.9"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "tiff", "webp"] }
 
 # unreleased fixes on upstream master (2026-11-24); move the pin on purpose, back to crates.io once released.

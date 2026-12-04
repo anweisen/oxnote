@@ -88,7 +88,9 @@ M7; the text is already in the log, so every device has it.
    instead of coming back as "new".
 2. Alignment (`oxnote_pdf::align`): monotone sequence alignment (Needleman-Wunsch) maximizing the sum of
    `similarity - 0.35` over matched pairs, gaps free, computed in a band around the diagonal of width
-   `|n - m| + 64` (1000 x 1000 pages = 130k similarities instead of 1M). Similarity: 1 for equal content hashes and
+   `|n - m| + 64` (1000 x 1000 pages = 130k similarities instead of 1M). Between two matched pages, leftover removed
+   and inserted pages are aligned again with a threshold of 0.12, so a page whose text only reflowed (similarity 0.17
+   to 0.34 on a real pair) is "changed" instead of "removed + inserted". Similarity: 1 for equal content hashes and
    sizes; otherwise the Jaccard index of the bigram sets, and for pages with fewer than 20 words the mean of that and
    the dHash similarity (`1 - hamming / 64`; dHash alone when one side has no text); times 0.8 when the page sizes
    differ by more than 2 pt. Afterwards unmatched old and new pages with a similarity of at least 0.9 are paired
@@ -120,11 +122,14 @@ pub trait PdfFile: Send + Sync {
   fn render(&self, index: u32, request: &RenderRequest) -> Result<Bitmap, PdfError>;
   fn text(&self, index: u32) -> Result<String, PdfError>;
   fn content_hash(&self, index: u32) -> Result<u64, PdfError>;
+  fn render_batch(&self, jobs: &[(u32, RenderRequest)]) -> Vec<Result<Bitmap, PdfError>>; // shared caches
+  fn text_batch(&self, pages: Range<u32>) -> Vec<Result<String, PdfError>>;
 }
 pub struct Hayro;                                                       // the default backend
 pub fn open(bytes: Vec<u8>) -> Result<Box<dyn PdfFile>, PdfError>;      // Hayro
 pub struct RenderRequest { pub scale: f32, pub region: Option<Rect>, pub background: [u8; 4] }
 pub struct Bitmap { pub width: u32, pub height: u32, pub rgba: Vec<u8> }  // premultiplied RGBA8, tightly packed
+// background: straight RGBA
 ```
 
 - `region` is a rectangle of the page in points (y down, origin top left); the bitmap covers it at `scale` pixels per
@@ -134,7 +139,7 @@ pub struct Bitmap { pub width: u32, pub height: u32, pub rgba: Vec<u8> }  // pre
   panic on malformed input (indexing, arithmetic), so every call into it runs under `catch_unwind` on native targets.
   On wasm32 a panic aborts the module (as with the importer); the web host should run `oxnote-pdf` in a worker.
 - A `PdfFile` is `Send + Sync`: the host opens it once and renders from worker threads. hayro's `RenderCache` is not
-  `Send` and borrows the document, so each call builds its own (font parsing is repeated per call; measured below).
+  `Send` and borrows the document, so each call builds its own; `render_batch` and `text_batch` share one across their jobs (measured below).
 - `signature::{PageSignature, signature, signatures, similarity}`, `align::{align, ReplacePlan, PlanEntry}`, and
   `ReplacePlan::apply(&PdfDocument, new_asset, new_sizes, insert_new) -> Applied { document, inserted }`.
 - A pdfium backend can implement `PdfBackend` later on desktop if real PDFs show hayro gaps; nothing above it changes.
@@ -176,8 +181,38 @@ For the session or agent that does the canvas and desktop side; nothing of this 
 
 ## Measurements
 
-See the commits of `oxnote-pdf` and its examples; numbers are filled in as measured (`cargo run --release -p
-oxnote-pdf --example pdf_bench -- <file.pdf>`).
+Release build on rdev (Intel Core Ultra 7 255H, 10 threads available to the container), 2026-12-04.
+`cargo run --release -p oxnote-pdf --example pdf_bench -- <file.pdf> [pages]` and `--example pdf_replace -- <old>
+<new>`. Documents: a 1048-page discrete-math lecture script (13 MB, CC BY-SA, the research's 1000-page case) and two
+arXiv version pairs (downloaded for the run, not committed).
+
+| What (1048 pages) | Time |
+|---|---|
+| open | 4.7 ms |
+| all page sizes | < 0.1 ms |
+| text of every page, one call per page | 1195 ms (1.7 MB of text) |
+| text of every page, `text_batch` (shared font cache) | 268 ms |
+| signatures of every page (batched text + content hash + 0.08x thumbnail for the dHash) | 1209 ms |
+| alignment of 1048 against 1048 pages (banded) | 218 ms |
+| render 1x, one call per page | p50 2.6 / p90 3.0 / max 27 ms, 376 pages/s |
+| render 1x, `render_batch` of 16 | 698 pages/s |
+| render 1x, one call per page on 10 threads | 2526 pages/s |
+
+A single `render` builds hayro's caches per call (fonts, glyph outlines), which costs about 1.5 ms per page against a
+shared cache (research: 0.9 ms p50 with one cache); hosts render the tiles of a page, or runs of thumbnails, with
+`render_batch`. So a replace of a 1000-page lecture costs about 2.5 s of signatures (both versions) plus 0.2 s of
+alignment on a worker: acceptable for a user action with a progress indicator, no stored signatures needed.
+
+Replace on real version pairs:
+
+| Pair | Plan (unchanged / changed / inserted / removed) | Notes |
+|---|---|---|
+| arXiv 2005.14165 v1 -> v4, 72 -> 75 pages | 34 / 37 / 4 / 1 | text reflowed after inserted pages; without the reflow pass 10 reflowed pages (similarity 0.17 to 0.34) came out as removed + inserted, with it they pair as changed |
+| arXiv 1706.03762 v5 -> v7, 15 pages | 3 / 12 / 0 / 0 | every page matched in order; edited pages 0.51 to 0.88 |
+| fixture `lecture-v1.pdf` -> `lecture-v2.pdf` | 10 / 1 / 2 / 1 | exactly the generated edits, although every content stream changed |
+
+Text quality: lines, word spaces from `TJ` offsets and kerning, hyphenation and Unicode quotes come out as in the
+PDF; ligatures stay as ligature code points (U+FB01), which search should normalize (NFKC) later.
 
 ## Tests
 

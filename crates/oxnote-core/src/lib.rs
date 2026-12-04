@@ -20,7 +20,7 @@ pub use geom::{Color, Point, Rect, Size};
 pub use id::*;
 pub use ink::{InkContent, InkPoint, InkTool, Stroke};
 pub use notebook::{BlockCounts, FORMAT_VERSION, Notebook, Page, Section, SectionEntry, SectionGroup};
-pub use pdf::{PdfDocument, PdfPage, PdfPageRef};
+pub use pdf::{PdfDocument, PdfPage, PdfPageRef, RemovedPdfPage, RemovedReason};
 pub use text::{
   Alignment, ListKind, ListMarker, Paragraph, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun,
   TextStyle,

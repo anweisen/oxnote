@@ -29,6 +29,8 @@ jobs:
             seeds: "*.points"
           - target: stroke_builder
             seeds: "*.samples"
+          - target: pdf_open
+            seeds: "*.pdf"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
