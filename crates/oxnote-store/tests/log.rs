@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use oxnote_core::{PageId, SectionId};
+use oxnote_core::{BlockContent, InkContent, PageId, SectionId};
 use oxnote_store::{MemoryStorage, Op, Storage, Store, StoreError};
 
 fn pages(n: usize, s: SectionId) -> Vec<Op> {
@@ -184,8 +184,8 @@ fn create_refuses_an_existing_notebook_and_open_needs_one() {
 fn nan_is_refused() {
   let mut a = replica(device(1));
   let p = PageId::new();
-  let mut block = ink_block(vec![stroke(f32::NAN)]);
-  block.position.x = 1.0;
+  let mut block = ink_block(vec![stroke(1.0)]);
+  block.position.x = f32::NAN;
   let err = a
     .apply(
       vec![Op::CreateBlock {
@@ -198,6 +198,31 @@ fn nan_is_refused() {
     .unwrap_err();
   assert!(matches!(err, StoreError::InvalidOp(_)), "{err}");
   assert_eq!(a.op_count(), 0);
+}
+
+#[test]
+fn ink_is_stored_canonical() {
+  let mut a = replica(device(1));
+  let p = PageId::new();
+  let mut s = stroke(f32::NAN);
+  s.points[1].x = 1.0 / 3.0;
+  let block = ink_block(vec![s.clone()]);
+  let id = block.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block,
+    }],
+    1,
+  )
+  .unwrap();
+  s.canonicalize();
+  assert_eq!((s.points[0].x, s.points[1].x), (0.0, 85.0 / 256.0));
+  let ink = |st: &Store<MemoryStorage>| st.state().blocks[&id].block.content.clone();
+  assert_eq!(ink(&a), BlockContent::Ink(InkContent { strokes: vec![s] }));
+  let reopened = Store::open(a.storage().clone(), device(2)).unwrap();
+  assert_eq!(ink(&reopened), ink(&a));
 }
 
 #[test]
@@ -226,12 +251,13 @@ mod snapshots {
     let s = SectionId::new();
     a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
     a.apply(pages(5, s), 2).unwrap();
-    a.write_snapshot().unwrap();
+    assert!(a.write_snapshot().unwrap());
     a.apply(pages(2, s), 3).unwrap();
-    let from_snapshot = Store::open(a.storage().clone(), device(1)).unwrap();
-    let mut no_snapshot = a.storage().clone();
-    no_snapshot.delete(&format!("snapshots/{}.json", device(1)));
-    let full = Store::open(no_snapshot, device(1)).unwrap();
+    // the snapshot lives in the cache, never in the notebook folder
+    assert_eq!(a.cache().unwrap().list("").unwrap(), [format!("{}.json", device(1))]);
+    assert!(a.storage().files().keys().all(|k| !k.starts_with("snapshots")));
+    let from_snapshot = restart(&a);
+    let full = Store::open(a.storage().clone(), device(1)).unwrap();
     assert_eq!(from_snapshot.notebook(), full.notebook());
     assert_eq!(from_snapshot.notebook().pages().count(), 7);
     assert_eq!(from_snapshot.op_count(), full.op_count());
@@ -241,6 +267,15 @@ mod snapshots {
     let again = Store::open(a2.storage().clone(), device(2)).unwrap();
     assert_eq!(again.notebook().pages().count(), 8);
     assert!(again.warnings().is_empty(), "{:?}", again.warnings());
+  }
+
+  #[test]
+  fn without_a_cache_nothing_is_written() {
+    let mut a = Store::open(replica(device(1)).into_storage(), device(1)).unwrap();
+    a.apply(vec![create_section(SectionId::new(), "a0", "s")], 1).unwrap();
+    let before = a.storage().clone();
+    assert!(!a.write_snapshot().unwrap());
+    assert_eq!(*a.storage(), before);
   }
 
   #[test]
@@ -272,12 +307,9 @@ mod snapshots {
     a.apply(vec![rename("a's name"), rename("a's final name")], 2).unwrap();
     a.write_snapshot().unwrap();
     // b's op arrives at a, sorts before a's snapshot position
-    let mut storage = a.storage().clone();
-    copy_files(b.storage(), &mut storage);
-    let reopened = Store::open(storage.clone(), device(1)).unwrap();
-    let mut fresh = storage;
-    fresh.delete(&format!("snapshots/{}.json", device(1)));
-    let fresh = Store::open(fresh, device(3)).unwrap();
+    copy_files(b.storage(), a.storage_mut());
+    let reopened = restart(&a);
+    let fresh = Store::open(a.storage().clone(), device(3)).unwrap();
     assert_eq!(reopened.notebook(), fresh.notebook());
     assert_eq!(reopened.notebook().sections()[0].1.name, "a's final name");
     assert_eq!(reopened.op_count(), 4);
@@ -290,12 +322,45 @@ mod snapshots {
     a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
     a.apply(pages(3, s), 2).unwrap();
     a.write_snapshot().unwrap();
-    let mut storage = a.storage().clone();
-    let b = Store::open(storage.clone(), device(2)).unwrap();
+    let mut cache = a.cache().unwrap().clone();
+    let b = Store::open_with_cache(a.storage().clone(), cache.clone(), device(2)).unwrap();
     assert_eq!(b.notebook(), a.notebook());
-    storage.put(&format!("snapshots/{}.json", device(2)), b"{not json".to_vec());
-    let b = Store::open(storage, device(2)).unwrap();
+    assert_eq!(b.op_count(), a.op_count());
+    cache.put(&format!("{}.json", device(2)), b"{not json".to_vec());
+    cache.put("notes.txt", b"ignored".to_vec());
+    let b = Store::open_with_cache(a.storage().clone(), cache, device(2)).unwrap();
     assert_eq!(b.notebook(), a.notebook());
     assert_eq!(b.warnings().len(), 1, "{:?}", b.warnings());
+  }
+
+  #[test]
+  fn snapshot_of_another_copy_is_ignored() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+    let older_copy = a.storage().clone();
+    a.apply(pages(3, s), 2).unwrap();
+    a.write_snapshot().unwrap();
+    // same notebook id, but this folder has less than the snapshot read
+    let b = Store::open_with_cache(older_copy.clone(), a.cache().unwrap().clone(), device(1)).unwrap();
+    assert_eq!(b.notebook(), Store::open(older_copy, device(1)).unwrap().notebook());
+    let w = b.warnings();
+    assert!(w.len() == 1 && w[0].message.contains("does not match"), "{w:?}");
+  }
+
+  #[test]
+  fn snapshots_in_the_notebook_folder_are_ignored() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+    // what an older version wrote into the synced folder
+    let mut other = replica(device(2));
+    other.apply(pages(2, SectionId::new()), 1).unwrap();
+    other.write_snapshot().unwrap();
+    let stale = other.cache().unwrap().files().values().next().unwrap().clone();
+    a.storage_mut().put(&format!("snapshots/{}.json", device(1)), stale);
+    let b = Store::open_with_cache(a.storage().clone(), MemoryStorage::new(), device(1)).unwrap();
+    assert_eq!(b.notebook(), a.notebook());
+    assert!(b.warnings().is_empty());
   }
 }

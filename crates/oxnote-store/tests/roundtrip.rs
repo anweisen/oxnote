@@ -55,7 +55,7 @@ fn import_into<S: Storage>(storage: S, imp: &Import) -> Store<S> {
   store
 }
 
-fn check(path: &Path, imp: &Import, store: &Store<impl Storage>, what: &str) {
+fn check<S: Storage, C: Storage>(path: &Path, imp: &Import, store: &Store<S, C>, what: &str) {
   let nb: Notebook = store.notebook();
   assert!(nb == imp.notebook, "{}: {what} differs from the import", path.display());
   assert!(
@@ -88,12 +88,14 @@ fn fs_storage_round_trip_with_snapshot() {
   for (i, path) in samples().iter().enumerate() {
     let imp = import_path(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let dir = base.join(format!("{i}.oxnote"));
-    let mut store = import_into(FsStorage::new(&dir), &imp);
+    let cache = base.join(format!("{i}.cache"));
+    let mut store = import_into(FsStorage::new(&dir), &imp).with_cache(FsStorage::new(&cache));
     // reopen from the logs, as another device that has no snapshot
     let other = Store::open(FsStorage::new(&dir), Uuid::from_u128(0xd2)).unwrap();
     check(path, &imp, &other, "log replay");
-    store.write_snapshot().unwrap();
-    let from_snapshot = Store::open(FsStorage::new(&dir), DEVICE).unwrap();
+    assert!(store.write_snapshot().unwrap());
+    assert!(cache.join(format!("{DEVICE}.json")).is_file() && !dir.join("snapshots").exists());
+    let from_snapshot = Store::open_with_cache(FsStorage::new(&dir), FsStorage::new(&cache), DEVICE).unwrap();
     check(path, &imp, &from_snapshot, "snapshot");
     assert_eq!(from_snapshot.op_count(), other.op_count());
   }

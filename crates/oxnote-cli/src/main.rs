@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use oxnote_core::{AssetStore, BlockCounts, Notebook, SectionEntry};
 use oxnote_export::{Format, Selection};
 use oxnote_import_one::import_path;
-use oxnote_store::{FsStorage, Store, ops_for_notebook};
+use oxnote_store::{FsStorage, Store, into_ops};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -23,6 +23,9 @@ use uuid::Uuid;
 struct Cli {
   #[command(subcommand)]
   command: Command,
+  /// Neither read nor write snapshots in the snapshot cache (opening then replays every log).
+  #[arg(long, global = true)]
+  no_cache: bool,
 }
 
 #[derive(Subcommand)]
@@ -76,9 +79,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+  let cache = !cli.no_cache;
   match cli.command {
     Command::Info { path, warnings } => {
-      let loaded = source::load(&path)?;
+      let loaded = source::load(&path, cache)?;
       print_tree(&loaded.notebook);
       println!(
         "\n{} assets, {} PDF documents, {} warnings",
@@ -95,7 +99,7 @@ fn run(cli: Cli) -> Result<()> {
       }
     }
     Command::Convert { path, to, out } => {
-      let loaded = source::load(&path)?;
+      let loaded = source::load(&path, cache)?;
       for w in &loaded.warnings {
         eprintln!("warning: {w}");
       }
@@ -112,14 +116,14 @@ fn run(cli: Cli) -> Result<()> {
       println!("wrote {} files to {}", summary.files.len(), out.display());
     }
     Command::Probe { path } => {
-      println!("{}", serde_json::to_string_pretty(&probe::probe(&path))?);
+      println!("{}", serde_json::to_string_pretty(&probe::probe(&path, cache))?);
     }
-    Command::Import { source, out, device } => import(&source, &out, device)?,
+    Command::Import { source, out, device } => import(&source, &out, device, cache)?,
   }
   Ok(())
 }
 
-fn import(source: &Path, out: &Path, device: Option<Uuid>) -> Result<()> {
+fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> Result<()> {
   if out.exists() && (!out.is_dir() || std::fs::read_dir(out)?.next().is_some()) {
     bail!("{} exists and is not an empty folder", out.display());
   }
@@ -130,29 +134,37 @@ fn import(source: &Path, out: &Path, device: Option<Uuid>) -> Result<()> {
     eprintln!("warning: {w}");
   }
   let parsed = started.elapsed();
-  let nb = &import.notebook;
+  let oxnote_import_one::Import {
+    notebook: nb, assets, ..
+  } = import;
   let mut store =
     Store::create(FsStorage::new(out), nb.id, device).with_context(|| format!("creating {}", out.display()))?;
   let mut missing = 0;
   for asset in nb.assets.values() {
-    match import.assets.get(&asset.hash) {
+    match assets.get(&asset.hash) {
       Some(data) => {
         store.put_asset(data)?;
       }
       None => missing += 1,
     }
   }
-  let ops = ops_for_notebook(nb);
+  drop(assets);
+  let (pages, asset_count) = (nb.pages().count(), nb.assets.len());
+  let snapshot_dir = device::snapshot_dir(nb.id).filter(|_| cache);
+  let ops = into_ops(nb);
   let op_count = ops.len();
   let now = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map_or(0, |d| d.as_millis() as i64);
   store.apply(ops, now)?;
-  store.write_snapshot()?;
+  if let Some(dir) = snapshot_dir {
+    let mut store = store.with_cache(FsStorage::new(&dir));
+    store
+      .write_snapshot()
+      .with_context(|| format!("writing a snapshot to {}", dir.display()))?;
+  }
   println!(
-    "imported {} pages and {} assets ({missing} missing) as {op_count} operations into {} (read {:.1?}, write {:.1?})",
-    nb.pages().count(),
-    nb.assets.len(),
+    "imported {pages} pages and {asset_count} assets ({missing} missing) as {op_count} operations into {} (read {:.1?}, write {:.1?})",
     out.display(),
     parsed,
     started.elapsed() - parsed

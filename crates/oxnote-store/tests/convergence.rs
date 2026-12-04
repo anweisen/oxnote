@@ -257,8 +257,7 @@ fn run(seed: u64, steps: usize) {
       if rng.chance(50) {
         replicas[i].write_snapshot().unwrap();
       }
-      let storage = replicas[i].storage().clone();
-      replicas[i] = Store::open(storage, device(i as u128 + 1)).unwrap();
+      replicas[i] = restart(&replicas[i]);
       replicas[i].set_segment_limit(1500);
     }
   }
@@ -291,7 +290,7 @@ fn run(seed: u64, steps: usize) {
   let fresh = Store::open(replicas[1].storage().clone(), device(99)).unwrap();
   assert!(fresh.notebook() == expected, "seed {seed}: fresh reader diverged");
   replicas[2].write_snapshot().unwrap();
-  let from_snapshot = Store::open(replicas[2].storage().clone(), device(3)).unwrap();
+  let from_snapshot = restart(&replicas[2]);
   assert!(from_snapshot.notebook() == expected, "seed {seed}: snapshot diverged");
 }
 

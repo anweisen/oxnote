@@ -1,13 +1,18 @@
-//! This installation's device id: names its log folder in every notebook, so it lives outside the notebooks.
+//! Per-installation state kept outside the notebooks: the device id (it names this device's log folder in every
+//! notebook) and the snapshot cache.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use oxnote_core::NotebookId;
 use uuid::Uuid;
+
+fn var(name: &str) -> Option<PathBuf> {
+  std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
 
 /// `oxnote/device-id` under the platform config directory.
 pub fn config_file() -> Result<PathBuf> {
-  let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
   let base = if cfg!(windows) {
     var("APPDATA")
   } else if cfg!(target_os = "macos") {
@@ -19,6 +24,19 @@ pub fn config_file() -> Result<PathBuf> {
     Some(base) => Ok(base.join("oxnote").join("device-id")),
     None => bail!("no config directory (set HOME, or pass --device <uuid>)"),
   }
+}
+
+/// `oxnote/snapshots/<notebook>` under the platform cache directory, where `<device>.json` snapshots live. `None`
+/// if there is no cache directory.
+pub fn snapshot_dir(notebook: NotebookId) -> Option<PathBuf> {
+  let base = if cfg!(windows) {
+    var("LOCALAPPDATA")
+  } else if cfg!(target_os = "macos") {
+    var("HOME").map(|h| h.join("Library/Caches"))
+  } else {
+    var("XDG_CACHE_HOME").or_else(|| var("HOME").map(|h| h.join(".cache")))
+  };
+  Some(base?.join("oxnote").join("snapshots").join(notebook.0.to_string()))
 }
 
 /// `--device` if given, else the stored id, created on first use.

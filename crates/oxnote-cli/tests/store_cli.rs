@@ -20,7 +20,9 @@ fn oxnote(home: &Path, args: &[&dyn AsRef<std::ffi::OsStr>]) -> Output {
   cmd
     .env("HOME", home)
     .env("XDG_CONFIG_HOME", home.join("xdg"))
-    .env("APPDATA", home.join("appdata"));
+    .env("APPDATA", home.join("appdata"))
+    .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+    .env("LOCALAPPDATA", home.join("localappdata"));
   for a in args {
     cmd.arg(a);
   }
@@ -42,6 +44,19 @@ fn device_file(home: &Path) -> PathBuf {
   }
 }
 
+/// The snapshot cache folder of the notebook in `store`.
+fn snapshot_dir(home: &Path, store: &Path) -> PathBuf {
+  let header: serde_json::Value = serde_json::from_slice(&std::fs::read(store.join("oxnote.json")).unwrap()).unwrap();
+  let base = if cfg!(windows) {
+    home.join("localappdata")
+  } else if cfg!(target_os = "macos") {
+    home.join("Library/Caches")
+  } else {
+    home.join("xdg-cache")
+  };
+  base.join("oxnote/snapshots").join(header["notebook"].as_str().unwrap())
+}
+
 #[test]
 fn import_then_read_the_notebook_folder() {
   let home = temp_dir("import");
@@ -55,7 +70,10 @@ fn import_then_read_the_notebook_folder() {
   let device = device.trim();
   assert!(store.join("log").join(device).join("00000000.jsonl").is_file());
   assert!(store.join("oxnote.json").is_file());
-  assert!(store.join("snapshots").join(format!("{device}.json")).is_file());
+  // the snapshot goes to the local cache, not into the synced folder
+  let snapshots = snapshot_dir(&home, &store);
+  assert!(snapshots.join(format!("{device}.json")).is_file());
+  assert!(!store.join("snapshots").exists());
 
   // the folder reads back exactly like the OneNote original
   assert_eq!(
@@ -70,7 +88,11 @@ fn import_then_read_the_notebook_folder() {
   assert_eq!(probe(&store), probe(&source));
 
   // without the snapshot (another device's view), still the same
-  std::fs::remove_dir_all(store.join("snapshots")).unwrap();
+  assert_eq!(
+    ok(oxnote(&home, &[&"info", &store, &"--no-cache"])),
+    ok(oxnote(&home, &[&"info", &source]))
+  );
+  std::fs::remove_dir_all(&snapshots).unwrap();
   assert_eq!(
     ok(oxnote(&home, &[&"info", &store])),
     ok(oxnote(&home, &[&"info", &source]))
@@ -113,5 +135,25 @@ fn import_with_explicit_device_and_assets() {
   );
   let count = |d: &Path| std::fs::read_dir(d.join("assets")).unwrap().count();
   assert_eq!(count(&json), count(&from_source));
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn no_cache_writes_no_snapshot() {
+  let home = temp_dir("no-cache");
+  let source = testdata("joplin-converter/ink.one");
+  let store = home.join("Ink.oxnote");
+  ok(oxnote(&home, &[&"--no-cache", &"import", &source, &store]));
+  assert!(!snapshot_dir(&home, &store).exists());
+  assert!(!store.join("snapshots").exists());
+  // ink survives the compact encoding exactly
+  let a = home.join("a");
+  let b = home.join("b");
+  ok(oxnote(&home, &[&"convert", &store, &"--to", &"json", &"--out", &a]));
+  ok(oxnote(&home, &[&"convert", &source, &"--to", &"json", &"--out", &b]));
+  assert_eq!(
+    std::fs::read(a.join("notebook.json")).unwrap(),
+    std::fs::read(b.join("notebook.json")).unwrap()
+  );
   std::fs::remove_dir_all(&home).unwrap();
 }

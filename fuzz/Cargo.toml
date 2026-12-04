@@ -39,3 +39,10 @@ path = "fuzz_targets/replay_segment.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "stroke_points"
+path = "fuzz_targets/stroke_points.rs"
+test = false
+doc = false
+bench = false

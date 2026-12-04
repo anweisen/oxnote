@@ -6,22 +6,25 @@
 //!   oxnote.json                  {"format":1,"notebook":"<uuid>"}
 //!   log/<device>/<n>.jsonl       operations of one device, 8-digit segment counter
 //!   assets/<h0h1>/<sha256 hex>   asset bytes
-//!   snapshots/<device>.json      optional cache
 //! ```
+//!
+//! Snapshots (a cache for faster opening) live outside the folder, in a second [`Storage`] the caller provides.
 
+mod compact;
 mod import;
 pub mod key;
 pub mod op;
+pub mod points;
 pub mod segment;
 pub mod state;
 mod storage;
 mod store;
 
-pub use import::ops_for_notebook;
+pub use import::{into_ops, ops_for_notebook};
 pub use key::{KeyError, key_between, keys_between};
 pub use op::{Envelope, Op, OrderKey, Patch};
 pub use segment::{ParsedSegment, parse_segment};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FsStorage;
 pub use storage::{MemoryStorage, Storage};
-pub use store::{DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, SeqSet, Store, StoreError, Warning, asset_path};
+pub use store::{DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, SeqSet, Store, StoreError, Warning, asset_path, notebook_id_in};

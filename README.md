@@ -12,7 +12,7 @@ importer, the notebook folder store, exporters and a command-line tool.
 | `crates/oxnote-core` | The data model, independent of OneNote. Notebook, section groups, sections, pages, positioned blocks (rich text with lists and tables, images, ink, attachments, PDF pages), content-addressed assets, PDF documents. Every notebook, section, page, block, text node and stroke has a uuid for a later operation-based sync. Everything is serde-serializable. |
 | `crates/oxnote-import-one` | Converts [`onenote_parser`](https://crates.io/crates/onenote_parser) output into the core model. All OneNote-specific code lives here. |
 | `crates/oxnote-export` | Writes a notebook, section or page as JSON (the core model), Markdown, or HTML. |
-| `crates/oxnote-store` | The notebook folder: per-device append-only operation logs, content-addressed assets, a deterministic merge of all devices' logs, snapshots. Works on any synced folder; builds for the web (in-memory storage). |
+| `crates/oxnote-store` | The notebook folder: per-device append-only operation logs, content-addressed assets, a deterministic merge of all devices' logs, compact ink encoding, snapshots in a local cache. Works on any synced folder; builds for the web (in-memory storage). |
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert` and `probe`. |
 
 Planned: `ink` (stroke smoothing, hit testing, eraser), `canvas` (wgpu renderer), and
@@ -43,7 +43,9 @@ and picked up once they arrive. Format, operations and conflict rules:
 [docs/superpowers/specs/m2-store.md](docs/superpowers/specs/m2-store.md).
 
 The device id comes from `oxnote/device-id` in the config directory (`%APPDATA%`, `~/Library/Application Support`,
-`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`.
+`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`. Snapshots (a cache for faster
+opening, never synced) live in `oxnote/snapshots/<notebook>/<device>.json` under the cache directory (`%LOCALAPPDATA%`,
+`~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`); `--no-cache` neither reads nor writes them.
 
 ## OneNote import
 
@@ -89,7 +91,7 @@ cargo run -p oxnote-cli -- info /tmp/Notes.oxnote         # info, convert and pr
 ```
 
 `oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
-exist or be empty.
+exist or be empty. It writes a snapshot into the cache; `info`, `convert` and `probe` read it if it fits the folder.
 
 `oxnote probe <path>` prints a reader-neutral JSON summary used by the OneNote test harness
 ([tools/onenote-harness](tools/onenote-harness/README.md)), which checks every `.one` reader and writer against
@@ -108,7 +110,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | store: OneNote samples round trip, conflict rules, torn/missing segments, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
 | `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
-| fuzzing the importer, exporters and store log replay | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| fuzzing the importer, exporters, store log replay and the compact stroke decoder | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |

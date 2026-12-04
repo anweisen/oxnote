@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::op::{Envelope, Op, OrderKey};
 use crate::segment::parse_segment;
 use crate::state::State;
-use crate::storage::Storage;
+use crate::storage::{MemoryStorage, Storage};
 
 /// Version of the folder layout in `oxnote.json`.
 pub const FOLDER_FORMAT: u32 = 1;
@@ -125,7 +125,7 @@ struct SegmentRead {
   broken: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Snapshot {
   format: u32,
   notebook: NotebookId,
@@ -134,6 +134,17 @@ struct Snapshot {
   applied: BTreeMap<Uuid, SeqSet>,
   segments: BTreeMap<String, SegmentRead>,
   state: State,
+}
+
+#[derive(Serialize)]
+struct SnapshotRef<'a> {
+  format: u32,
+  notebook: NotebookId,
+  last: Option<OrderKey>,
+  clock: u64,
+  applied: &'a BTreeMap<Uuid, SeqSet>,
+  segments: &'a BTreeMap<String, SegmentRead>,
+  state: &'a State,
 }
 
 fn segment_path(device: Uuid, n: u32) -> String {
@@ -153,9 +164,26 @@ pub fn asset_path(hash: &ContentHash) -> String {
   format!("assets/{}/{hex}", &hex[..2])
 }
 
+/// The id of the notebook in a folder, from its `oxnote.json` (e.g. to find its snapshot cache before opening).
+pub fn notebook_id_in<S: Storage>(storage: &S) -> Result<NotebookId, StoreError> {
+  let bytes = storage
+    .read(HEADER)
+    .map_err(io_err(HEADER))?
+    .ok_or(StoreError::NotANotebook)?;
+  let header: Header = serde_json::from_slice(&bytes).map_err(|e| StoreError::BadHeader(e.to_string()))?;
+  if header.format != FOLDER_FORMAT {
+    return Err(StoreError::UnsupportedFormat(header.format));
+  }
+  Ok(header.notebook)
+}
+
 /// A notebook folder opened by one device. See `docs/superpowers/specs/m2-store.md`.
-pub struct Store<S: Storage> {
+///
+/// `C` is the optional snapshot cache: a local, unsynced place such as a cache directory (snapshots never go into
+/// the notebook folder, where every device would sync every other device's copy).
+pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   storage: S,
+  cache: Option<C>,
   device: Uuid,
   notebook: NotebookId,
   state: State,
@@ -173,7 +201,8 @@ pub struct Store<S: Storage> {
 type NewOp = (OrderKey, Option<Op>);
 
 impl<S: Storage> Store<S> {
-  /// Start a new, empty notebook in `storage`. Fails if it already holds one.
+  /// Start a new, empty notebook in `storage`. Fails if it already holds one. Add a snapshot cache with
+  /// [`Store::with_cache`].
   pub fn create(mut storage: S, notebook: NotebookId, device: Uuid) -> Result<Self, StoreError> {
     let header = serde_json::to_vec(&Header {
       format: FOLDER_FORMAT,
@@ -183,21 +212,25 @@ impl<S: Storage> Store<S> {
       io::ErrorKind::AlreadyExists => StoreError::AlreadyExists,
       _ => io_err(HEADER)(e),
     })?;
-    Ok(Self::empty(storage, notebook, device))
+    Ok(Self::empty(storage, None, notebook, device))
   }
 
-  /// Open an existing notebook as `device` (the device whose log new operations go to). Reads every log, or the
-  /// newest usable snapshot plus what came after it.
+  /// Open an existing notebook as `device` (the device whose log new operations go to) by replaying every log.
   pub fn open(storage: S, device: Uuid) -> Result<Self, StoreError> {
-    let bytes = storage
-      .read(HEADER)
-      .map_err(io_err(HEADER))?
-      .ok_or(StoreError::NotANotebook)?;
-    let header: Header = serde_json::from_slice(&bytes).map_err(|e| StoreError::BadHeader(e.to_string()))?;
-    if header.format != FOLDER_FORMAT {
-      return Err(StoreError::UnsupportedFormat(header.format));
-    }
-    let mut store = Self::empty(storage, header.notebook, device);
+    Self::open_inner(storage, None, device)
+  }
+}
+
+impl<S: Storage, C: Storage> Store<S, C> {
+  /// [`Store::open`] with a snapshot cache: starts from a usable snapshot in `cache` (this device's first) and
+  /// applies what came after it.
+  pub fn open_with_cache(storage: S, cache: C, device: Uuid) -> Result<Self, StoreError> {
+    Self::open_inner(storage, Some(cache), device)
+  }
+
+  fn open_inner(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
+    let notebook = notebook_id_in(&storage)?;
+    let mut store = Self::empty(storage, cache, notebook, device);
     let from_snapshot = store.load_snapshot()?;
     let new = store.read_new()?;
     if from_snapshot && new.iter().any(|(k, _)| store.last.is_some_and(|last| *k <= last)) {
@@ -209,9 +242,38 @@ impl<S: Storage> Store<S> {
     Ok(store)
   }
 
-  fn empty(storage: S, notebook: NotebookId, device: Uuid) -> Self {
+  /// Use `cache` for snapshots from now on (e.g. right after [`Store::create`]).
+  pub fn with_cache<C2: Storage>(self, cache: C2) -> Store<S, C2> {
+    Store {
+      storage: self.storage,
+      cache: Some(cache),
+      device: self.device,
+      notebook: self.notebook,
+      state: self.state,
+      last: self.last,
+      clock: self.clock,
+      applied: self.applied,
+      segments: self.segments,
+      own_segment: self.own_segment,
+      own_size: self.own_size,
+      next_seq: self.next_seq,
+      segment_limit: self.segment_limit,
+      events: self.events,
+    }
+  }
+
+  pub fn cache(&self) -> Option<&C> {
+    self.cache.as_ref()
+  }
+
+  pub fn cache_mut(&mut self) -> Option<&mut C> {
+    self.cache.as_mut()
+  }
+
+  fn empty(storage: S, cache: Option<C>, notebook: NotebookId, device: Uuid) -> Self {
     Self {
       storage,
+      cache,
       device,
       notebook,
       state: State::default(),
@@ -306,10 +368,12 @@ impl<S: Storage> Store<S> {
   }
 
   /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
+  /// Ink is canonicalized first ([`Op::canonicalize_ink`]): the store keeps points on a fixed grid.
   pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
     let mut buf = Vec::new();
     let mut pending: Vec<NewOp> = Vec::new();
-    for op in ops {
+    for mut op in ops {
+      op.canonicalize_ink();
       let key = OrderKey {
         clock: self.clock + 1,
         device: self.device,
@@ -389,34 +453,48 @@ impl<S: Storage> Store<S> {
     Ok(data.filter(|d| ContentHash::of(d) == *hash))
   }
 
-  /// Write this device's snapshot (a cache for faster opening; never the source of truth).
-  pub fn write_snapshot(&mut self) -> Result<(), StoreError> {
-    let snap = Snapshot {
+  /// Write this device's snapshot into the cache (for faster opening; never the source of truth). Returns false
+  /// when the store has no cache.
+  pub fn write_snapshot(&mut self) -> Result<bool, StoreError> {
+    let Some(cache) = &mut self.cache else {
+      return Ok(false);
+    };
+    let snap = SnapshotRef {
       format: FOLDER_FORMAT,
       notebook: self.notebook,
       last: self.last,
       clock: self.clock,
-      applied: self.applied.clone(),
-      segments: self.segments.clone(),
-      state: self.state.clone(),
+      applied: &self.applied,
+      segments: &self.segments,
+      state: &self.state,
     };
-    let path = format!("snapshots/{}.json", self.device);
+    let path = format!("{}.json", self.device);
     let data = serde_json::to_vec(&snap)?;
-    self.storage.replace(&path, &data).map_err(io_err(&path))
+    cache.replace(&path, &data).map_err(io_err(&path))?;
+    Ok(true)
   }
 
   fn load_snapshot(&mut self) -> Result<bool, StoreError> {
+    let Some(cache) = &self.cache else {
+      return Ok(false);
+    };
     let own = format!("{}.json", self.device);
-    let mut names = self.storage.list("snapshots").map_err(io_err("snapshots"))?;
-    names.retain(|n| n.ends_with(".json") && n.len() == 41);
+    let mut names = cache.list("").map_err(io_err("snapshot cache"))?;
+    names.retain(|n| n.len() == 41 && n.strip_suffix(".json").is_some_and(|id| Uuid::parse_str(id).is_ok()));
     names.sort_by_key(|n| *n != own);
     for name in names {
-      let path = format!("snapshots/{name}");
-      let Some(data) = self.storage.read(&path).map_err(io_err(&path))? else {
+      let path = format!("snapshot cache: {name}");
+      let Some(cache) = &self.cache else { break };
+      let Some(data) = cache.read(&name).map_err(io_err(&path))? else {
         continue;
       };
       match serde_json::from_slice::<Snapshot>(&data) {
         Ok(s) if s.format == FOLDER_FORMAT && s.notebook == self.notebook => {
+          // a snapshot of a different copy of this notebook (or of a folder that lost data) does not fit
+          if let Some(seg) = self.first_unfit_segment(&s.segments)? {
+            self.event(&path, &format!("does not match {seg} in this folder, ignored"));
+            continue;
+          }
           self.state = s.state;
           self.last = s.last;
           self.clock = s.clock;
@@ -429,6 +507,17 @@ impl<S: Storage> Store<S> {
       }
     }
     Ok(false)
+  }
+
+  /// A segment the snapshot has read that is now missing or shorter than what was read.
+  fn first_unfit_segment(&self, segments: &BTreeMap<String, SegmentRead>) -> Result<Option<String>, StoreError> {
+    for (path, seg) in segments {
+      let len = self.storage.len(path).map_err(io_err(path))?;
+      if len.is_none_or(|l| l < seg.offset) {
+        return Ok(Some(path.clone()));
+      }
+    }
+    Ok(None)
   }
 
   fn event(&mut self, path: &str, message: &str) {
@@ -581,7 +670,7 @@ fn check_round_trip(line: &[u8], env: &Envelope) -> Result<(), StoreError> {
   Ok(())
 }
 
-impl<S: Storage> AssetSource for Store<S> {
+impl<S: Storage, C: Storage> AssetSource for Store<S, C> {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
     Store::asset_bytes(self, hash).ok().flatten().map(Cow::Owned)
   }

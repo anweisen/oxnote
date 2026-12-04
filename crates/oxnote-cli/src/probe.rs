@@ -35,7 +35,7 @@ struct ProbePage {
   ink_strokes: Option<u32>,
 }
 
-pub fn probe(path: &Path) -> Probe {
+pub fn probe(path: &Path, cache: bool) -> Probe {
   let mut probe = Probe {
     reader: "oxnote",
     source: path.display().to_string(),
@@ -44,7 +44,7 @@ pub fn probe(path: &Path) -> Probe {
     notes: Vec::new(),
   };
   if crate::source::is_store(path) {
-    match crate::source::load(path) {
+    match crate::source::load(path, cache) {
       Ok(loaded) => {
         probe.notes = loaded.warnings.iter().map(|w| format!("warning: {w}")).collect();
         walk(&loaded.notebook.entries, &mut Vec::new(), &mut probe.sections);

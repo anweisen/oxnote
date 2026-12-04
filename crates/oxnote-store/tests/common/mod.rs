@@ -20,13 +20,18 @@ pub fn replica(device: Uuid) -> Store<MemoryStorage> {
     "oxnote.json",
     format!(r#"{{"format":1,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
   );
-  Store::open(storage, device).unwrap()
+  Store::open_with_cache(storage, MemoryStorage::new(), device).unwrap()
+}
+
+/// `store` restarted: reopened from its folder and its snapshot cache.
+pub fn restart(store: &Store<MemoryStorage>) -> Store<MemoryStorage> {
+  Store::open_with_cache(store.storage().clone(), store.cache().unwrap().clone(), store.device()).unwrap()
 }
 
 /// What a sync client does: copy every file `to` lacks or has a shorter version of. Temp files stay local.
 pub fn copy_files(from: &MemoryStorage, to: &mut MemoryStorage) {
   for (path, data) in from.files() {
-    if path.ends_with(".tmp") || path.starts_with("snapshots/") {
+    if path.ends_with(".tmp") {
       continue;
     }
     if to.files().get(path).is_none_or(|d| d.len() < data.len()) {

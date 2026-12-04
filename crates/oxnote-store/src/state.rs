@@ -45,6 +45,7 @@ pub struct PageState {
 pub struct BlockState {
   pub page: PageId,
   pub pos: String,
+  #[serde(with = "crate::compact::BlockDef")]
   pub block: Block,
 }
 

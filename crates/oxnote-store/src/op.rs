@@ -87,6 +87,7 @@ pub enum Op {
   CreateBlock {
     page: PageId,
     pos: String,
+    #[serde(with = "crate::compact::BlockDef")]
     block: Block,
   },
   UpdateBlock {
@@ -99,7 +100,11 @@ pub enum Op {
     anchor: Patch<Anchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pos: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+      default,
+      skip_serializing_if = "Option::is_none",
+      with = "crate::compact::content_opt"
+    )]
     content: Option<BlockContent>,
   },
   DeleteBlock {
@@ -107,6 +112,7 @@ pub enum Op {
   },
   AddStrokes {
     block: BlockId,
+    #[serde(with = "crate::compact::strokes")]
     strokes: Vec<Stroke>,
   },
   RemoveStrokes {
@@ -119,6 +125,19 @@ pub enum Op {
   PutDocument {
     document: PdfDocument,
   },
+}
+
+impl Op {
+  /// Snaps the ink this operation carries onto the stored grid ([`oxnote_core::InkPoint::canonical`]), so that the
+  /// applied operation equals the one read back from the log.
+  pub fn canonicalize_ink(&mut self) {
+    match self {
+      Op::CreateBlock { block, .. } => block.content.canonicalize_ink(),
+      Op::UpdateBlock { content: Some(c), .. } => c.canonicalize_ink(),
+      Op::AddStrokes { strokes, .. } => strokes.iter_mut().for_each(Stroke::canonicalize),
+      _ => {}
+    }
+  }
 }
 
 /// One line of a log segment.

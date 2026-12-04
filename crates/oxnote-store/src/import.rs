@@ -9,53 +9,61 @@ const STROKES_PER_OP: usize = 200;
 /// Create operations that rebuild `nb` in an empty store, keeping its ids and order. Asset bytes are not included:
 /// store them with [`crate::Store::put_asset`].
 pub fn ops_for_notebook(nb: &Notebook) -> Vec<Op> {
+  into_ops(nb.clone())
+}
+
+/// [`ops_for_notebook`] without a copy: the notebook's content moves into the operations (and from there into the
+/// store's state on [`crate::Store::apply`]), which keeps the peak memory of a large import at about one notebook.
+pub fn into_ops(nb: Notebook) -> Vec<Op> {
   let mut ops = vec![Op::SetNotebook {
-    name: Some(nb.name.clone()),
+    name: Some(nb.name),
     color: nb.color.map(Some),
   }];
-  ops.extend(nb.assets.values().map(|a| Op::AddAsset { asset: a.clone() }));
-  ops.extend(nb.documents.iter().map(|d| Op::PutDocument { document: d.clone() }));
-  entries(&nb.entries, None, &mut ops);
+  ops.extend(nb.assets.into_values().map(|asset| Op::AddAsset { asset }));
+  ops.extend(nb.documents.into_iter().map(|document| Op::PutDocument { document }));
+  entries(nb.entries, None, &mut ops);
   ops
 }
 
-fn keys(n: usize) -> Vec<String> {
+fn fresh_keys(n: usize) -> Vec<String> {
   keys_between(None, None, n).expect("keys from scratch are always valid")
 }
 
-fn entries(list: &[SectionEntry], parent: Option<oxnote_core::SectionGroupId>, ops: &mut Vec<Op>) {
-  for (entry, pos) in list.iter().zip(keys(list.len())) {
+fn entries(list: Vec<SectionEntry>, parent: Option<oxnote_core::SectionGroupId>, ops: &mut Vec<Op>) {
+  let keys = fresh_keys(list.len());
+  for (entry, pos) in list.into_iter().zip(keys) {
     match entry {
       SectionEntry::Group(g) => {
         ops.push(Op::CreateGroup {
           id: g.id,
           parent,
           pos,
-          name: g.name.clone(),
+          name: g.name,
         });
-        entries(&g.entries, Some(g.id), ops);
+        entries(g.entries, Some(g.id), ops);
       }
       SectionEntry::Section(s) => {
         ops.push(Op::CreateSection {
           id: s.id,
           parent,
           pos,
-          name: s.name.clone(),
+          name: s.name,
           color: s.color,
         });
-        for (page, pos) in s.pages.iter().zip(keys(s.pages.len())) {
+        let keys = fresh_keys(s.pages.len());
+        for (page, pos) in s.pages.into_iter().zip(keys) {
           ops.push(Op::CreatePage {
             id: page.id,
             section: s.id,
             pos,
-            title: page.title.clone(),
+            title: page.title,
             level: page.level,
             created_ms: page.created_ms,
             modified_ms: page.modified_ms,
-            author: page.author.clone(),
+            author: page.author,
           });
-          for (block, pos) in page.blocks.iter().zip(keys(page.blocks.len())) {
-            let mut block = block.clone();
+          let keys = fresh_keys(page.blocks.len());
+          for (mut block, pos) in page.blocks.into_iter().zip(keys) {
             let mut rest = Vec::new();
             if let BlockContent::Ink(ink) = &mut block.content
               && ink.strokes.len() > STROKES_PER_OP

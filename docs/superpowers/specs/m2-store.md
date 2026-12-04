@@ -39,7 +39,6 @@ real OneNote first.
   oxnote.json                       {"format":1,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
-  snapshots/<device>.json           optional state cache written by that device only (atomic replace)
 ```
 
 - `<device>` is a uuid kept outside the notebook (per installation, e.g. the CLI's config directory), so a copied
@@ -49,7 +48,7 @@ real OneNote first.
   mid-write), the device starts a new segment instead of appending to it.
 - Assets are written to `log/<device>/<hex>.tmp` (the device's own folder) and renamed into `assets/`;
   readers ignore names that are not 64 hex digits. Writing an existing hash is a no-op.
-- Snapshots are a cache, never the source of truth; deleting `snapshots/` loses nothing.
+- No snapshots or other caches in the folder: a `snapshots/` folder (written by early M2 builds) is ignored.
 - Unknown files and folders are ignored (sync clients add their own).
 
 ## Operation log
@@ -73,7 +72,53 @@ One JSON object per line:
   skipped with a warning; its `seq` still counts as seen.
 - A gap in a device's `seq` (missing segment) is a warning; ops after it are still applied.
 - A `(device, seq)` seen twice (two installations sharing a device id) keeps the first copy read and warns.
-- An op that would not read back the same (NaN or infinite numbers, which JSON cannot hold) is refused by `apply`.
+- An op that would not read back the same (NaN or infinite numbers outside ink points, which JSON cannot hold) is
+  refused by `apply`.
+
+### Compact strokes
+
+Ink dominates real notebooks (an ink-heavy 540 MB OneNote section is 180k strokes), so a stroke's points are not a
+JSON object per point but one string per stroke. Everything else in a block or stroke (`id`, `tool`, `color`,
+`width`) is the core model's JSON; inline ink in text and table cells uses the same form, in log lines and snapshots.
+
+```json
+{"id":"...","tool":"pen","color":{"r":0,"g":0,"b":0,"a":255},"width":1.417323,"points":"AHG0AwAAAB0NHQ..."}
+```
+
+Fixed-point grid (`oxnote_core::ink::quant`), one integer step count per value:
+
+| Channel | Step | Range (clamped) | Why |
+|---|---|---|---|
+| `x`, `y` | 1/256 pt = 0.0014 mm | +-2^23 pt (about 3 km) | OneNote stores 0.01 mm (0.028 pt, 20x coarser); the finest pen digitizers report about 0.005 mm |
+| `pressure` | 1/16384 | 0..=1 | pens report at most 8192 levels |
+| `tilt` | 1/4096 rad = 0.014 degrees | 0..=pi/2 | digitizers report tilt in whole degrees |
+| `azimuth` | 1/4096 rad | -2pi..=2pi | same; both 0..2pi and -pi..pi conventions fit |
+| `t_ms` | 1 ms | u32 | already an integer |
+
+Steps are powers of two, so a value on the grid is exact in `f32` and snapping twice changes nothing. NaN becomes 0.
+Ink is kept on this grid in the model itself: `InkPoint::canonical` (and `Stroke`/`InkContent::canonicalize`,
+`BlockContent::canonicalize_ink`) is applied by the OneNote importer and by `Store::apply` on every op it records
+(`Op::canonicalize_ink`), so the store reads back exactly what was applied and `import == store reopen` holds with
+plain equality.
+
+String layout, before base64url (RFC 4648 section 5, no padding, so nothing needs escaping in JSON, file names or
+URLs):
+
+1. one flags byte: 2 bits per optional channel, from the low bits: pressure, tilt, azimuth, `t_ms`. `0` = on no
+   point, `1` = on every point, `2` = on some points, `3` is invalid.
+2. point count `n` as varint.
+3. `x` of all points, then `y` of all points: each the zigzag varint of the difference to the previous point's step
+   count (the first to 0).
+4. per optional channel in flag order: for mode `2` a presence bitmap of `ceil(n/8)` bytes (bit `i % 8` of byte
+   `i / 8` = point `i`), then the deltas of the points that have it, as in 3.
+
+Varints are LEB128 (at most 10 bytes). Decoding is strict, so a decoded string always encodes back to itself: no
+overlong varints, no step outside the grid range, no flags for `n = 0`, no mode `2` with all or no bits set, no stray
+bitmap or base64 bits, no trailing bytes. A string that fails is a parse error of its op, which is skipped with a
+warning like an unknown op (never a panic); fuzz target `stroke_points`.
+
+Effect (release, rdev): the ink-heavy 540 MB section went from a 579 MB log to 127 MB (points 56 MB of it; the rest is
+per-op and per-stroke JSON, one block per stroke in that notebook); a 1.8 GB notebook from 284 MB to 72 MB.
 
 ### Operations
 
@@ -116,32 +161,49 @@ Conflict rules, all following from replay order:
   (maps by id with `pos`, tombstones), materialize a core `Notebook` on demand.
 - Snapshot: the state, the last applied order key, the seqs applied per device (as ranges, since a segment may have
   been missing) and the byte offset read per segment, so only bytes after those offsets are parsed. On open, if all
-  ops the snapshot does not cover sort after its last key, apply them on top; otherwise replay everything. The own
-  device's snapshot is preferred; any device's can be read, an unreadable one is skipped with a warning.
+  ops the snapshot does not cover sort after its last key, apply them on top; otherwise replay everything.
+- Snapshots live in a **local cache outside the notebook folder**, never in it: in the folder, every device's copy
+  would be synced to every other device (a full notebook-sized file per device, rewritten on every save). The caller
+  hands the store a second, optional `Storage` (`Store::open_with_cache`, `with_cache`); it holds `<device>.json`
+  files of one notebook. The own device's snapshot is preferred; any device's can be read. One is skipped with a
+  warning when unreadable, of another notebook or format, or when a segment it has read is now missing or shorter
+  (a different copy of the same notebook, e.g. a backup next to the synced folder). Without a cache the store
+  replays every log and `write_snapshot` does nothing.
+- Snapshots stay in M2 (2026-12-04, measured in release on rdev): with compact strokes a snapshot of a freshly imported
+  notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s; 1.8 GB notebook: 0.67 s vs
+  0.73 s), because both parse the same amount of JSON. Their value grows with edit history, which replay has to redo
+  and a snapshot does not: 100k text edits on 1000 blocks are a 48 MB log replayed in 200 ms vs a 0.6 MB snapshot
+  loaded in 5 ms. Out of the synced folder they cost no sync traffic, so they stay, as a cache only.
 - Local edits: `Store::apply(ops, now_ms)` assigns seq and clock, appends to the own log, applies. Applying stays
   incremental while new ops sort after everything applied; a remote op that sorts earlier triggers a full replay
   (all logs are read again; M2 keeps no op history in memory).
 - `Store::refresh()` reads what arrived from other devices since the last read (per segment: byte offset of the last
   complete line).
-- Import: `ops_for_notebook(&Notebook)` turns any core notebook (e.g. from the OneNote importer) into create ops,
-  keeping order and ids; assets go through `put_asset`. Re-importing the same OneNote file gives the same ids. Ink
-  blocks with more than 200 strokes become a `create_block` plus `add_strokes` ops of 200 strokes each, so no log
-  line gets huge.
+- Import: `ops_for_notebook(&Notebook)` (or `into_ops(Notebook)`, which moves the content instead of copying it and
+  keeps a large import at about one notebook in memory) turns any core notebook (e.g. from the OneNote importer) into
+  create ops, keeping order and ids; assets go through `put_asset`. Re-importing the same OneNote file gives the same
+  ids. Ink blocks with more than 200 strokes become a `create_block` plus `add_strokes` ops of 200 strokes each, so no
+  log line gets huge.
 
 ## Crate `oxnote-store`
 
 - `Storage` trait with `list`, `read`, `read_from` (offset), `len`, `append`, `create_new` (fails if present),
   `replace` (atomic, own files only), `rename`, `remove`; `FsStorage` (std, not on wasm32) and `MemoryStorage`
   (tests, web).
-- `Store`: `create`, `open`, `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`,
-  `warnings()`, plus `pos(id)` (a sibling's key, for `key_between`) and `set_segment_limit` (tests). It implements
-  `oxnote_core::AssetSource`, so `oxnote-export` reads assets straight from a folder. `asset_bytes` checks the hash,
-  so a partially synced asset counts as missing.
+- `Store<S, C = MemoryStorage>` (`C` = snapshot cache): `create`, `open`, `open_with_cache`, `with_cache`,
+  `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`, `warnings()`, plus `pos(id)` (a
+  sibling's key, for `key_between`) and `set_segment_limit` (tests); `notebook_id_in(&storage)` reads a folder's id
+  before opening (to find its cache). It implements `oxnote_core::AssetSource`, so `oxnote-export` reads assets
+  straight from a folder. `asset_bytes` checks the hash, so a partially synced asset counts as missing.
+- `points::{encode, decode}`: the compact stroke codec, public for the fuzz target.
 - Dependencies: `oxnote-core`, `serde`, `serde_json`, `uuid`, `thiserror` (all approved). Builds for wasm32.
 
 CLI: `oxnote import <onenote path> <dir.oxnote>`, and `info`, `convert`, `probe` accept a `.oxnote` folder. The device
 id lives in `oxnote/device-id` under the platform config directory (`%APPDATA%`, `~/Library/Application Support`,
-`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or `--device <uuid>`.
+`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or `--device <uuid>`. The snapshot cache is
+`oxnote/snapshots/<notebook>/` under the platform cache directory (`%LOCALAPPDATA%`, `~/Library/Caches`,
+`$XDG_CACHE_HOME` or `~/.cache`): `import` writes a snapshot there, `info`, `convert` and `probe` read one (they never
+write); `--no-cache` does neither.
 
 ## Tests
 
@@ -149,8 +211,13 @@ id lives in `oxnote/device-id` under the platform config directory (`%APPDATA%`,
 - Convergence: 3 simulated devices (separate `MemoryStorage` replicas) make seeded random edits, exchange files in
   random order and partial states (torn tails, missing segments); after full exchange all materialize equal notebooks.
 - Conflict rules above, one test each. Snapshot load equals full replay, also with late ops sorting before the
-  snapshot.
-- Fuzz target `replay_segment`: arbitrary bytes as a segment never panic, and a snapshot reopens to the same notebook.
+  snapshot; snapshots go to the cache only, a snapshot of another copy and a `snapshots/` folder in the notebook are
+  ignored; no cache writes nothing. CLI: `import` writes the snapshot to the cache dir, `--no-cache` writes none.
+- Compact strokes: seeded property tests (random strokes with extreme values, empty and single-point strokes, every
+  channel combination) for `decode(encode(p)) == canonical(p)` and `encode(decode(s)) == s`; mutated and corrupt
+  strings fail cleanly; canonicalization is idempotent and on the grid (`oxnote-core`).
+- Fuzz targets `replay_segment` (arbitrary bytes as a segment never panic, and a snapshot reopens to the same
+  notebook) and `stroke_points` (arbitrary strings never panic, what decodes is canonical and re-encodes to itself).
 - CI: wasm32 job builds `oxnote-store`.
 
 ## Out of scope for M2

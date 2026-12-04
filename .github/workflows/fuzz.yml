@@ -25,6 +25,8 @@ jobs:
             seeds: "*.onetoc2"
           - target: replay_segment
             seeds: "*.jsonl"
+          - target: stroke_points
+            seeds: "*.points"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
