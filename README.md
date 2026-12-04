@@ -188,7 +188,9 @@ previous page stays visible until the new one is ready, and a page the user alre
   drag inside the frame to move them, Delete removes them), Text (click to start a box or to place the caret in one;
   typing, Enter, Backspace, Delete, arrows incl. up/down through the canvas layout, Home/End, Shift to select,
   Ctrl+B/I, Ctrl+C/X/V, Escape closes the box; stored half a second after typing stops), Insert... or dropping files
-  on the canvas (images, and PDFs as stacked pages), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
+  on the canvas (images, and PDFs as stacked pages; Delete on selected PDF pages hides them with their annotations and
+  closes the gap, "Replace PDF..." swaps the selected page's PDF for a newer version, keeping annotations on matched
+  pages and inserting new ones), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
   written to the notebook's log at once as this installation's device (`oxnote_store::local::device_id`, shared with
   the CLI). Strokes reach the canvas incrementally (`add_strokes`, `remove_strokes`, `set_wet`); a new or changed
   block prepares the page again in the background, and strokes drawn meanwhile are replayed onto it.

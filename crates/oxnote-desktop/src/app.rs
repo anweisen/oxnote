@@ -11,8 +11,8 @@ use gpui::{
   MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window,
   WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
-use oxnote_core::{BlockId, Color, InkPoint, InkTool, Notebook, Stroke, StrokeId};
-use oxnote_editor::{EditorError, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
+use oxnote_core::{BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, Notebook, Stroke, StrokeId};
+use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
 
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, NotebookEditor, load};
@@ -761,6 +761,107 @@ impl Viewer {
     });
   }
 
+  /// The selected PDF pages as (document, source index), and the rest of the selection.
+  fn split_selection(&self) -> (Vec<(DocumentId, u32)>, Vec<Item>) {
+    let Some(doc) = &self.doc else {
+      return (Vec::new(), Vec::new());
+    };
+    let state = doc.editor.state();
+    let mut pages = Vec::new();
+    let mut rest = Vec::new();
+    for item in doc.editor.selection() {
+      let page = match item {
+        Item::Block(b) => doc.editor.block(*b).and_then(|b| match b.content {
+          BlockContent::PdfPage(p) => Some(p.page),
+          _ => None,
+        }),
+        Item::Stroke(..) => None,
+      };
+      let index = page.and_then(|r| {
+        let d = state.documents.iter().find(|d| d.id == r.document)?;
+        Some((d.id, d.page(r.page)?.source_index))
+      });
+      match index {
+        Some(p) => pages.push(p),
+        None => rest.push(*item),
+      }
+    }
+    (pages, rest)
+  }
+
+  /// Delete: PDF pages are hidden with their annotations (undo shows them again), everything else is deleted.
+  fn delete_selected(&mut self, cx: &mut Context<Self>) {
+    let (mut pages, rest) = self.split_selection();
+    pages.sort();
+    // consecutive pages of one document become one range
+    let mut ranges: Vec<(DocumentId, std::ops::Range<u32>)> = Vec::new();
+    for (d, i) in pages {
+      match ranges.last_mut() {
+        Some((ld, r)) if *ld == d && r.end == i => r.end += 1,
+        _ => ranges.push((d, i..i + 1)),
+      }
+    }
+    self.edit(cx, |e| {
+      e.clear_selection();
+      for (d, r) in ranges {
+        e.delete_pdf_pages(d, r)?;
+      }
+      if rest.is_empty() {
+        return Ok(());
+      }
+      e.select(rest);
+      e.delete_selection()
+    });
+  }
+
+  /// Replaces the PDF of the selected PDF page with a newer version: matched pages keep their annotations, removed
+  /// ones are hidden, new ones are inserted after their predecessor.
+  fn prompt_replace_pdf(&mut self, cx: &mut Context<Self>) {
+    let Some((document, _)) = self.split_selection().0.first().copied() else {
+      self.status = "select a PDF page (Lasso) to replace its PDF".into();
+      cx.notify();
+      return;
+    };
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+      files: true,
+      directories: false,
+      multiple: false,
+      prompt: None,
+    });
+    cx.spawn(async move |this, cx| {
+      let Ok(Ok(Some(mut paths))) = paths.await else { return };
+      let Some(path) = paths.pop() else { return };
+      let bytes = cx
+        .background_executor()
+        .spawn(async move { std::fs::read(&path) })
+        .await;
+      let _ = this.update(cx, |this, cx| match bytes {
+        Ok(bytes) => this.replace_pdf(document, bytes, cx),
+        Err(e) => {
+          this.status = e.to_string();
+          cx.notify();
+        }
+      });
+    })
+    .detach();
+  }
+
+  fn replace_pdf(&mut self, document: DocumentId, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    let Some(doc) = &self.doc else { return };
+    // the plan reads both PDFs' text; fine for lecture-sized files on the UI thread, a worker later for huge ones
+    let plan = match doc.editor.replace_pdf_plan(document, bytes) {
+      Ok(plan) => plan,
+      Err(e) => {
+        self.status = e.to_string();
+        cx.notify();
+        return;
+      }
+    };
+    let (same, changed, new, removed) = plan.plan.counts();
+    self.edit(cx, |e| e.apply_replace(&plan, true));
+    self.status = format!("PDF replaced: {same} unchanged, {changed} changed, {new} new, {removed} hidden pages");
+  }
+
   fn tool_button(
     &self,
     id: &'static str,
@@ -930,7 +1031,7 @@ impl Render for Viewer {
           ("z", true) if k.modifiers.shift => this.edit(cx, |e| e.redo().map(|_| ())),
           ("z", true) => this.edit(cx, |e| e.undo().map(|_| ())),
           ("y", true) => this.edit(cx, |e| e.redo().map(|_| ())),
-          ("delete" | "backspace", false) => this.edit(cx, |e| e.delete_selection()),
+          ("delete" | "backspace", false) => this.delete_selected(cx),
           _ => {}
         }
       }))
@@ -964,6 +1065,9 @@ impl Render for Viewer {
           .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
           .child(self.tool_button("t-text", "Text", Some(Tool::Text), cx))
           .child(button("insert", "Insert...").on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))))
+          .child(
+            button("replace-pdf", "Replace PDF...").on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
+          )
           .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.undo().map(|_| ())))))
           .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.redo().map(|_| ())))))
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
