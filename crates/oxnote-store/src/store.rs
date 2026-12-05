@@ -36,6 +36,8 @@ pub enum StoreError {
   AlreadyExists,
   #[error("operation cannot be stored: {0}")]
   InvalidOp(String),
+  #[error("this device's log cannot be read right now, edits are paused until it can")]
+  OwnLogUnreadable,
   #[error(transparent)]
   Json(#[from] serde_json::Error),
 }
@@ -395,6 +397,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
   /// Ink is canonicalized first ([`Op::canonicalize_ink`]): the store keeps points on a fixed grid.
   pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
+    if !self.writable() {
+      return Err(StoreError::OwnLogUnreadable);
+    }
     let mut buf = Vec::new();
     let mut pending: Vec<NewOp> = Vec::new();
     for mut op in ops {
@@ -446,12 +451,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Read what other devices wrote since the last read. Returns the number of new operations. Incremental while
   /// they all sort after what is applied, a full replay otherwise.
   pub fn refresh(&mut self) -> Result<usize, StoreError> {
+    let was_writable = self.writable();
     let new = self.read_new()?;
     let n = new.len();
     if new.iter().any(|(k, _)| self.last.is_some_and(|last| *k <= last)) {
       self.replay_all()?;
     } else {
       self.apply_sorted(new);
+    }
+    if !was_writable {
+      self.init_own_log()?;
     }
     Ok(n)
   }
@@ -694,35 +703,36 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
-  fn init_own_log(&mut self) -> Result<(), StoreError> {
+  /// Whether this device can write: false while the `log` folder, this device's log folder or one of its segments
+  /// is unreadable or a cloud placeholder (its sequence numbers are unknown until it reads).
+  pub fn writable(&self) -> bool {
     let dir = format!("log/{}", self.device);
-    let prefix = format!("{dir}/");
-    // placeholders count: writing a segment where a stub waits for the real file would clash with it
-    let known =
-      |paths: &mut dyn Iterator<Item = &String>| paths.filter_map(|p| segment_number(p.strip_prefix(&prefix)?)).max();
-    let last = match self.storage.list(&dir) {
-      Ok(names) => names
-        .iter()
-        .filter_map(|n| segment_number(n).or_else(|| segment_number(&placeholder_target(&dir, n)?[prefix.len()..])))
-        .max(),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-      Err(_) => known(&mut self.segments.keys()).max(known(&mut self.unreadable.keys())),
+    let own = |p: &String| *p == "log" || *p == dir || p.strip_prefix(&dir).is_some_and(|r| r.starts_with('/'));
+    !self.unreadable.keys().any(own) && !self.placeholders.iter().any(own)
+  }
+
+  fn init_own_log(&mut self) -> Result<(), StoreError> {
+    if !self.writable() {
+      return Ok(());
+    }
+    let dir = format!("log/{}", self.device);
+    let listed = self.storage.list(&dir);
+    let Some(names) = self.readable(&dir, listed) else {
+      return Ok(());
     };
+    let last = names.iter().filter_map(|n| segment_number(n)).max();
     self.next_seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0) + 1;
     let Some(n) = last else { return Ok(()) };
     let path = segment_path(self.device, n);
-    let (size, unreadable) = match self.storage.len(&path) {
-      Ok(len) => (
-        len.unwrap_or(0),
-        self.placeholders.contains(&path) || self.unreadable.contains_key(&path),
-      ),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => (0, self.placeholders.contains(&path)),
-      Err(_) => (0, true),
+    let len = self.storage.len(&path);
+    let Some(len) = self.readable(&path, len) else {
+      return Ok(());
     };
+    let size = len.unwrap_or(0);
     let seg = self.segments.get(&path);
     // after a crash mid-write the last line is torn; appending to it would corrupt the next line too
     let damaged = seg.is_none_or(|s| s.torn || s.broken.is_some() || s.offset != size);
-    if unreadable || (damaged && size > 0) || size >= self.segment_limit {
+    if (damaged && size > 0) || size >= self.segment_limit {
       self.own_segment = n + 1;
       self.own_size = 0;
     } else {

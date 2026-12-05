@@ -35,6 +35,12 @@ Gaps:
 - **Unreadable files never fail open or refresh.** A segment or log folder that errors is recorded as unreadable,
   skipped and tried again on the next refresh; once it reads, the entry goes away. `oxnote.json` itself still fails
   open (nothing can be done without it).
+- **Edits pause while this device's own log cannot be read** (changed during Task 1, replaces "start the next
+  segment"). While the `log` folder, this device's log folder or one of its own segments is unreadable or a
+  placeholder, its own sequence numbers are unknown: writing would reuse them and the copies would be dropped as
+  duplicates once the old segment reads. `Store::apply` then fails with `StoreError::OwnLogUnreadable`
+  ("this device's log cannot be read right now, edits are paused until it can") and `Store::writable()` is false;
+  the refresh that reads them recomputes the next seq and segment and writing resumes.
 - **Placeholders:** in `log/<device>/`, a name `.<segment>.icloud` (segment = 8 digits + `.jsonl`) with no
   `<segment>` file is a placeholder for that segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset.
   They are reported, never read or written. Other dot files stay ignored.

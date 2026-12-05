@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use oxnote_core::{ContentHash, Notebook, SectionId};
-use oxnote_store::{MemoryStorage, Op, Store, Warning};
+use oxnote_store::{MemoryStorage, Op, Store, StoreError, Warning};
 use uuid::Uuid;
 
 fn rename(id: SectionId, name: &str) -> Op {
@@ -143,19 +143,79 @@ fn asset_placeholder_is_not_an_asset() {
   assert!(for_path(&store.warnings(), &stub).is_empty());
 }
 
-#[test]
-fn own_log_unreadable_starts_a_new_segment() {
+/// Device 1's log (two ops in segment 0) opened without a snapshot cache, with `fail` unreadable.
+fn own_log_with(fail: &[&str]) -> (Store<Flaky>, MemoryStorage) {
   let mut a = replica(device(1));
   a.apply(vec![create_section(SectionId::new(), "a0", "a")], 1).unwrap();
-  let own = seg(device(1), 0);
-  let before = a.storage().files()[&own].clone();
+  a.apply(vec![create_section(SectionId::new(), "a1", "b")], 2).unwrap();
+  let folder = a.storage().clone();
+  (Store::open(flaky(folder.clone(), fail), device(1)).unwrap(), folder)
+}
 
-  let mut store = Store::open(flaky(a.storage().clone(), &[&own]), device(1)).unwrap();
+fn assert_refuses(store: &mut Store<Flaky>, folder: &MemoryStorage) {
+  assert!(!store.writable());
+  let err = store
+    .apply(vec![create_section(SectionId::new(), "a2", "c")], 3)
+    .unwrap_err();
+  assert!(matches!(err, StoreError::OwnLogUnreadable), "{err}");
+  assert_eq!(store.storage().inner, *folder, "nothing may be written");
+}
+
+#[test]
+fn own_log_unreadable_refuses_edits() {
+  let own = seg(device(1), 0);
+  let (mut store, folder) = own_log_with(&[&own]);
   assert_eq!(for_path(&store.warnings(), &own).len(), 1);
+  assert_refuses(&mut store, &folder);
+}
+
+#[test]
+fn own_log_folder_unreadable_refuses_edits() {
+  let dir = format!("log/{}", device(1));
+  let (mut store, folder) = own_log_with(&[&dir]);
+  assert_eq!(for_path(&store.warnings(), &dir).len(), 1);
+  assert_refuses(&mut store, &folder);
+}
+
+#[test]
+fn log_root_unreadable_refuses_edits() {
+  let (mut store, folder) = own_log_with(&["log"]);
+  assert!(store.notebook().sections().is_empty());
+  let w = store.warnings();
+  assert_eq!(w.len(), 1, "{w:?}");
+  assert_eq!(w[0].path, "log");
+  assert_refuses(&mut store, &folder);
+}
+
+#[test]
+fn own_placeholder_refuses_edits() {
+  let mut a = replica(device(1));
+  a.apply(vec![create_section(SectionId::new(), "a0", "a")], 1).unwrap();
+  let mut folder = a.storage().clone();
+  folder.put(
+    &format!("log/{}/.00000001.jsonl.icloud", device(1)),
+    b"bplist00".to_vec(),
+  );
+  let mut store = Store::open(flaky(folder.clone(), &[]), device(1)).unwrap();
+  assert_refuses(&mut store, &folder);
+}
+
+#[test]
+fn writing_resumes_after_own_log_heals() {
+  let own = seg(device(1), 0);
+  let (mut store, folder) = own_log_with(&[&own]);
+  assert_refuses(&mut store, &folder);
+  store.storage_mut().fail.clear();
+  assert_eq!(store.refresh().unwrap(), 2);
+  assert!(store.writable());
   store
-    .apply(vec![create_section(SectionId::new(), "b0", "b")], 2)
+    .apply(vec![create_section(SectionId::new(), "a2", "c")], 3)
     .unwrap();
-  let files = store.storage().inner.files();
-  assert_eq!(files[&own], before, "the unreadable segment was appended to");
-  assert!(files.contains_key(&seg(device(1), 1)), "{:?}", files.keys());
+  assert_eq!(store.op_count(), 3);
+  // a fresh open reads all three ops: no seq was reused, nothing dropped as a duplicate
+  let fresh = Store::open(store.storage().inner.clone(), device(1)).unwrap();
+  assert_eq!(fresh.op_count(), 3);
+  assert_eq!(section_names(&fresh.notebook()), ["a", "b", "c"]);
+  assert!(fresh.warnings().is_empty(), "{:?}", fresh.warnings());
+  assert_eq!(fresh.notebook(), store.notebook());
 }
