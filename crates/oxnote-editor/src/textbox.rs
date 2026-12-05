@@ -201,6 +201,7 @@ impl TextBox {
     }
     self.caret = self.pos_at(caret);
     self.anchor = anchor.map(|p| self.pos_at(p)).filter(|p| *p != self.caret);
+    self.typing = None;
   }
 
   fn linear(&self, pos: TextPos) -> usize {
@@ -219,7 +220,13 @@ impl TextBox {
       match item {
         TextItem::Paragraph(p) if at <= text::len(p) => return TextPos::new(i, at),
         TextItem::Paragraph(p) => at -= text::len(p) + 1,
-        _ => at = at.saturating_sub(1),
+        _ if at == 0 => {
+          return match self.next_para(i) {
+            Some(n) => TextPos::new(n, 0),
+            None => self.clamp(TextPos::new(i, usize::MAX)),
+          };
+        }
+        _ => at -= 1,
       }
     }
     self.clamp(TextPos::new(self.content.items.len(), usize::MAX))
@@ -495,6 +502,22 @@ mod tests {
     assert_eq!(t.caret, TextPos::new(1, 0));
     t.rebase(TextContent::default());
     assert_eq!((texts(&t), t.caret), (vec![String::new()], TextPos::new(0, 0)));
+  }
+
+  #[test]
+  fn rebase_next_to_objects_and_drops_the_typing_style() {
+    let mut t = tb(&["ab", "cd"]);
+    t.content.items.insert(1, TextItem::Image(Default::default()));
+    t.content.items.push(TextItem::Image(Default::default()));
+    // right before an object: the next paragraph's start, or the previous paragraph's end when none follows
+    assert_eq!(t.pos_at(3), TextPos::new(2, 0));
+    assert_eq!(t.pos_at(7), TextPos::new(2, 2));
+    t.set_caret(TextPos::new(0, 1), false);
+    t.toggle(|s: &TextStyle| s.bold, |s, v| s.bold = v);
+    assert!(t.typing.is_some());
+    let content = t.content.clone();
+    t.rebase(content);
+    assert_eq!((t.caret, t.typing.clone()), (TextPos::new(0, 1), None));
   }
 
   #[test]

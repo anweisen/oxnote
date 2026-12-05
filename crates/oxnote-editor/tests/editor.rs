@@ -700,3 +700,110 @@ fn an_open_box_shows_remote_text_and_types_where_the_caret_was() {
   assert_eq!(block_text(&a, block), "B: sha_red!");
   assert_eq!(block_text(&b, block), "B: sha_red!");
 }
+
+#[test]
+fn undo_after_a_rebase_never_removes_remote_text() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert(" A1").unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_insert(" B1").unwrap();
+  b.text_blur().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  a.text_insert(" A2").unwrap();
+  a.text_blur().unwrap();
+  let merged = block_text(&a, block);
+
+  // the step written after the refresh undoes cleanly; the one written before it (" A1", against the text without
+  // B's edit) no longer matches the block and is skipped, as for any item another device changed
+  assert!(a.undo().unwrap());
+  assert_eq!(block_text(&a, block), merged.replace(" A2", ""));
+  assert!(!a.undo().unwrap());
+  assert!(!a.undo().unwrap());
+  sync(a.store().unwrap(), &mut b);
+  for ed in [&a, &b] {
+    let text = block_text(ed, block);
+    assert!(
+      text.contains(" A1") && text.contains(" B1") && !text.contains("A2"),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+fn rebase_keeps_the_caret_next_to_non_ascii_text() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert(&format!(" \u{fc}{family}")).unwrap();
+  a.text_blur().unwrap();
+  sync(a.store().unwrap(), &mut b);
+
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert("\u{e4}").unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_set_caret(TextPos::new(0, 0), false).unwrap();
+  b.text_insert("\u{20ac}").unwrap();
+  b.text_blur().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  a.text_insert("\u{df}").unwrap();
+  a.text_blur().unwrap();
+  sync(a.store().unwrap(), &mut b);
+  let want = format!("\u{20ac}shared \u{fc}{family}\u{e4}\u{df}");
+  assert_eq!(block_text(&a, block), want);
+  assert_eq!(block_text(&b, block), want);
+}
+
+#[test]
+fn a_box_deleted_remotely_while_typing_closes() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert(" A1").unwrap();
+  b.select(vec![Item::Block(block)]);
+  b.delete_selection().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  assert_eq!(a.text_caret(), None);
+  assert!(a.page().unwrap().blocks.is_empty());
+  assert!(matches!(a.text_insert("x"), Err(EditorError::NoText)));
+  sync(a.store().unwrap(), &mut b);
+  assert!(b.page().unwrap().blocks.is_empty());
+}
+
+#[test]
+fn a_selection_spans_text_inserted_remotely_inside_it() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_set_caret(TextPos::new(0, 1), false).unwrap();
+  a.text_set_caret(TextPos::new(0, 5), true).unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_set_caret(TextPos::new(0, 3), false).unwrap();
+  b.text_insert("XX").unwrap();
+  b.text_blur().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  assert_eq!(block_text(&a, block), "shaXXred");
+  assert_eq!(a.text_copy().as_deref(), Some("haXXre"));
+}
+
+#[test]
+fn a_box_whose_block_stops_being_text_remotely_closes() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.store_mut()
+    .unwrap()
+    .apply(
+      vec![Op::UpdateBlock {
+        id: block,
+        position: None,
+        size: None,
+        anchor: None,
+        pos: None,
+        content: Some(BlockContent::Ink(Default::default())),
+      }],
+      2000,
+    )
+    .unwrap();
+  sync(b.store().unwrap(), &mut a);
+  assert_eq!(a.text_caret(), None);
+  a.text_blur().unwrap();
+  assert!(matches!(a.block(block).unwrap().content, BlockContent::Ink(_)));
+}

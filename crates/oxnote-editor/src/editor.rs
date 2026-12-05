@@ -387,7 +387,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             }
             self.delta.changed_blocks.push(id);
           }
-          _ => {}
+          Some(BlockContent::Text(_)) => {}
+          Some(_) => {
+            // no longer text: a stale copy would overwrite the other device's content as a whole
+            self.text = None;
+            self.delta.changed_blocks.push(id);
+          }
         }
       }
       self.prune_selection();
