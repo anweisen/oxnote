@@ -349,6 +349,28 @@ mod snapshots {
   }
 
   #[test]
+  fn snapshot_of_another_copy_with_a_longer_log_is_ignored() {
+    // the same notebook imported twice (same notebook id, same device, e.g. by an older and a newer importer): the
+    // second folder's log is longer than what the first one's snapshot read, so lengths alone cannot tell them apart
+    let mut first = replica(device(1));
+    let s = SectionId::new();
+    first.apply(vec![create_section(s, "a0", "first")], 1).unwrap();
+    first.apply(pages(2, s), 2).unwrap();
+    first.write_snapshot().unwrap();
+    let mut second = replica(device(1));
+    let t = SectionId::new();
+    second.apply(vec![create_section(t, "a0", "second")], 1).unwrap();
+    second.apply(pages(4, t), 2).unwrap();
+    let opened = Store::open_with_cache(second.storage().clone(), first.cache().unwrap().clone(), device(1)).unwrap();
+    assert_eq!(
+      opened.notebook(),
+      Store::open(second.storage().clone(), device(1)).unwrap().notebook()
+    );
+    let w = opened.warnings();
+    assert!(w.len() == 1 && w[0].message.contains("does not match"), "{w:?}");
+  }
+
+  #[test]
   fn snapshots_in_the_notebook_folder_are_ignored() {
     let mut a = replica(device(1));
     let s = SectionId::new();

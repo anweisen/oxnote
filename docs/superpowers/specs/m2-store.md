@@ -201,8 +201,9 @@ Conflict rules, all following from replay order:
   would be synced to every other device (a full notebook-sized file per device, rewritten on every save). The caller
   hands the store a second, optional `Storage` (`Store::open_with_cache`, `with_cache`); it holds `<device>.json`
   files of one notebook. The own device's snapshot is preferred; any device's can be read. One is skipped with a
-  warning when unreadable, of another notebook or format, or when a segment it has read is now missing or shorter
-  (a different copy of the same notebook, e.g. a backup next to the synced folder). Without a cache the store
+  warning when unreadable, of another notebook or format, or when a segment it has read is now missing, shorter or
+  differs in the last 256 bytes it read (hash kept per segment; a different copy of the same notebook, e.g. a backup
+  next to the synced folder or the same `.one` imported again). Snapshots without these hashes are not used. Without a cache the store
   replays every log and `write_snapshot` does nothing.
 - Snapshots stay in M2 (2026-12-04, measured in release on rdev): with compact strokes a snapshot of a freshly imported
   notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s; 1.8 GB notebook: 0.67 s vs

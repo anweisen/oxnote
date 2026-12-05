@@ -132,6 +132,22 @@ pub(crate) struct SegmentRead {
   /// `line <n>: <error>`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub(crate) broken: Option<String>,
+  /// Snapshots only: hash of the last [`TAIL_BYTES`] bytes before `offset`, so a different copy of the notebook whose
+  /// segment is at least as long (the same notebook imported again) does not pass for the one the snapshot read.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  tail: Option<String>,
+}
+
+const TAIL_BYTES: u64 = 256;
+
+/// Hex hash of the bytes of `path` in `[offset - TAIL_BYTES, offset)`; `None` if the file is missing or shorter.
+fn segment_tail<S: Storage>(storage: &S, path: &str, offset: u64) -> io::Result<Option<String>> {
+  let start = offset.saturating_sub(TAIL_BYTES);
+  let Some(bytes) = storage.read_from(path, start)? else {
+    return Ok(None);
+  };
+  let n = (offset - start) as usize;
+  Ok((bytes.len() >= n).then(|| ContentHash::of(&bytes[..n]).hex()))
 }
 
 impl SegmentRead {
@@ -537,6 +553,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Write this device's snapshot into the cache (for faster opening; never the source of truth). Returns false
   /// when the store has no cache.
   pub fn write_snapshot(&mut self) -> Result<bool, StoreError> {
+    if self.cache.is_none() {
+      return Ok(false);
+    }
+    let mut segments = self.segments.clone();
+    for (path, seg) in &mut segments {
+      // an unreadable segment gets no tail, so the snapshot is not used until it is written again
+      seg.tail = segment_tail(&self.storage, path, seg.offset).ok().flatten();
+    }
     let Some(cache) = &mut self.cache else {
       return Ok(false);
     };
@@ -546,7 +570,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       last: self.last,
       clock: self.clock,
       applied: &self.applied,
-      segments: &self.segments,
+      segments: &segments,
       latest: &self.latest,
       conflicts: &self.conflicts,
       state: &self.state,
@@ -594,7 +618,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(false)
   }
 
-  /// A segment the snapshot has read that is now missing or shorter than what was read.
+  /// A segment the snapshot has read that is now missing, shorter than what was read or different in its last bytes
+  /// read. Snapshots written before tails existed have none and do not fit.
   fn first_unfit_segment(&self, segments: &BTreeMap<String, SegmentRead>) -> Result<Option<String>, StoreError> {
     for (path, seg) in segments {
       // an unreadable segment cannot be checked; reading resumes at the snapshot's offset once it heals
@@ -603,6 +628,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
         r => r.map_err(io_err(path))?,
       };
       if len.is_none_or(|l| l < seg.offset) {
+        return Ok(Some(path.clone()));
+      }
+      if seg.offset == 0 {
+        continue;
+      }
+      let tail = match segment_tail(&self.storage, path, seg.offset) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
+        r => r.map_err(io_err(path))?,
+      };
+      if seg.tail.is_none() || tail != seg.tail {
         return Ok(Some(path.clone()));
       }
     }
@@ -724,6 +759,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         lines: seg.lines + lines,
         torn: parsed.torn,
         broken: parsed.broken.map(|(line, e)| format!("line {line}: {e}")),
+        tail: None,
       },
     );
     for s in &parsed.skipped {
