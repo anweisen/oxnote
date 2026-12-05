@@ -343,10 +343,10 @@ impl Viewer {
     self.opened.as_ref().map_or_else(Vec::new, |o| o.changed_files())
   }
 
-  /// The page wrote every file `changed_files` listed back into the folder.
-  pub fn mark_saved(&mut self) {
+  /// The page wrote the first `len` bytes of `path` (from `changed_files`, bytes from `file_bytes`) into the folder.
+  pub fn mark_saved(&mut self, path: &str, len: usize) {
     if let Some(o) = &mut self.opened {
-      o.mark_saved();
+      o.mark_saved(path, len);
     }
   }
 

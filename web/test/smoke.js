@@ -2,8 +2,10 @@
 // Chromium, opens a OneNote fixture folder and a notebook folder (through a stubbed directory picker, fs-stub.js),
 // checks that pages render, that PDF tiles come from the worker (compared with ?pdf=inline, also under a zoom flood
 // and a notebook switch), draws a stroke, saves it and checks that the saved log brings it back, types into a text
-// box (Backspace and Ctrl+Z edit the text, Save takes it), inserts images and a PDF. The notebook
-// folder on disk is never written. Needs `sh scripts/build-web.sh` first.
+// box (Backspace and Ctrl+Z edit the text, Save takes it), inserts images and a PDF, checks where Save writes
+// (only the folder the open notebook came from, edits during a save stay unsaved) and that a crashing PDF worker is
+// restarted without a resend loop. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh`
+// first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const fs = require("fs");
@@ -12,13 +14,25 @@ const { chromium } = require("playwright");
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm" };
+// while set, the PDF worker is served with a trap in render, as a panic in the PDF renderer traps the wasm instance
+let trapWorker = false;
+const trap = 'if (data.type === "render") throw new WebAssembly.RuntimeError("unreachable");';
 const server = http.createServer((req, res) => {
   const p = path.join(repo, decodeURIComponent(new URL(req.url, "http://x").pathname));
   if (!p.startsWith(repo) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) {
     res.writeHead(404);
     return res.end();
   }
-  res.writeHead(200, { "content-type": types[path.extname(p)] || "application/octet-stream" });
+  res.writeHead(200, {
+    "content-type": types[path.extname(p)] || "application/octet-stream",
+    "cache-control": "no-store",
+  });
+  if (trapWorker && p.endsWith("pdf-worker.js")) {
+    const src = fs.readFileSync(p, "utf8");
+    const patched = src.replace("function handle(renderer, data) {", `function handle(renderer, data) {\n  ${trap}`);
+    check(patched !== src, "the PDF worker can be patched to trap");
+    return res.end(patched);
+  }
   fs.createReadStream(p).pipe(res);
 });
 const walk = (d) =>
@@ -32,12 +46,12 @@ function check(ok, what) {
 }
 
 // opens the files under dir as dropped; with pendingTiles, zooms into the PDF first (ctrl + wheel) and opens at the
-// first frame that has PDF tiles with the worker
-async function open(page, dir, pendingTiles = false) {
+// first frame that has PDF tiles with the worker; name: the folder's name as dropped (default its own)
+async function open(page, dir, pendingTiles = false, name = path.basename(dir)) {
   const base = path.join(repo, dir);
   const files = walk(base).map((f) => ({
     url: `/${path.relative(repo, f)}`,
-    path: `${path.basename(base)}/${path.relative(base, f)}`,
+    path: `${name}/${path.relative(base, f)}`,
   }));
   await page.evaluate(
     async ([files, pendingTiles]) => {
@@ -85,6 +99,7 @@ async function pickFolder(page, dir) {
 
 // presses Save and returns what it wrote as {path relative to the picked folder: text}, then forgets it
 async function saveAndRead(page) {
+  await page.evaluate(() => (document.getElementById("status").textContent = ""));
   await page.click("#save");
   await page.waitForFunction(() => /^sav(ed \d+ files|ing failed)/.test(document.getElementById("status").textContent));
   const status = await page.textContent("#status");
@@ -123,6 +138,18 @@ async function dropFile(page, name, buffer) {
   );
   await page.waitForTimeout(1000);
   return page.textContent("#status");
+}
+
+// a pen stroke across the canvas from a share (fx, fy) of it
+async function penStroke(page, fx, fy) {
+  await page.evaluate(() => window.oxnote.setTool("pen"));
+  const box = await page.locator("#canvas").boundingBox();
+  const [x, y] = [box.x + box.width * fx, box.y + box.height * fy];
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  for (let i = 1; i <= 12; i++) await page.mouse.move(x + i * 8, y + (i % 2) * 20);
+  await page.mouse.up();
+  await page.waitForTimeout(200);
 }
 
 const pageCount = (page) => page.evaluate(() => document.querySelectorAll("#tree .page").length);
@@ -424,6 +451,96 @@ server.listen(0, async () => {
     );
 
     if (shots) await page.screenshot({ path: path.join(shots, "smoke.png") });
+
+    // Save writes only into the folder the open notebook was picked from: a notebook opened another way (here a copy
+    // under another name, as dropped) has no save folder, even right after a folder was picked
+    await pickFolder(page, notebook);
+    const folderName = path.basename(notebook);
+    await open(page, notebook, false, "Copy.oxnote");
+    await penStroke(page, 0.5, 0.3);
+    const copyChanged = await page.evaluate(() => window.oxnote.viewer().changed_files());
+    check(copyChanged.length === 1 && copyChanged[0].startsWith("Copy.oxnote/"), `the copy has an edit: ${copyChanged}`);
+    check(await page.isDisabled("#save"), "a notebook opened without the folder picker has nowhere to save");
+    await page.keyboard.press("Control+s");
+    await page.waitForTimeout(300);
+    const strayWrites = await page.evaluate(() => Object.keys(window.__oxnoteFs.written));
+    check(strayWrites.length === 0, `Ctrl+S writes nothing for it: ${strayWrites}`);
+
+    // a picked folder that does not open leaves the open notebook and its save folder as they were
+    await pickFolder(page, notebook);
+    const savedBefore = await page.evaluate(
+      (name) => window.__oxnoteFs.files(name).filter((f) => /\/log\//.test(f.path)).length,
+      folderName,
+    );
+    await penStroke(page, 0.5, 0.3);
+    await page.evaluate(() => {
+      window.__oxnoteFs.reset();
+      window.__oxnoteFs.seed([{ path: "Empty/readme.txt", bytes: new TextEncoder().encode("no notebook") }]);
+      document.getElementById("status").textContent = "";
+    });
+    await page.click("label:has(#pick-folder)");
+    await page.waitForFunction(() => {
+      const s = document.getElementById("status").textContent;
+      return s && !/^reading/.test(s);
+    });
+    const notOpened = await page.textContent("#status");
+    check(!/pages/.test(notOpened), `a folder without a notebook does not open: ${notOpened}`);
+    check(!(await page.isDisabled("#save")), "the notebook still open can still be saved");
+
+    // edits made while Save writes stay unsaved and are written by the next Save
+    await page.evaluate(() => (window.__oxnoteFs.delayMs = 2000));
+    await page.click("#save");
+    await penStroke(page, 0.5, 0.6);
+    const during = await page.textContent("#status");
+    check(!/^saved/.test(during), `the stroke was drawn while saving (${during})`);
+    await page.waitForFunction(() => /^sav(ed|ing failed)/.test(document.getElementById("status").textContent));
+    await page.evaluate(() => (window.__oxnoteFs.delayMs = 0));
+    const firstSave = await page.evaluate(() => {
+      const out = {};
+      for (const [p, bytes] of Object.entries(window.__oxnoteFs.written)) {
+        out[p] = new TextDecoder().decode(bytes);
+        delete window.__oxnoteFs.written[p];
+      }
+      return out;
+    });
+    const intoEmpty = await page.evaluate(() => window.__oxnoteFs.files("Empty").map((f) => f.path));
+    check(intoEmpty.length === 1, `nothing is written into the folder that did not open: ${intoEmpty}`);
+    const logs = await page.evaluate(
+      (name) => window.__oxnoteFs.files(name).filter((f) => /\/log\//.test(f.path)).length,
+      folderName,
+    );
+    check(Object.keys(firstSave).length === 1 && logs >= savedBefore, `Save wrote into the notebook's folder`);
+    const left = await page.evaluate(() => window.oxnote.viewer().changed_files());
+    check(left.length === 1 && logPath.test(left[0]), `the stroke drawn while saving is still to save: ${left}`);
+    check(!(await page.isDisabled("#save")), "save stays enabled for it");
+    const firstLog = Object.values(firstSave)[0] ?? "";
+    const secondSave = await saveAndRead(page);
+    const secondLog = secondSave[Object.keys(firstSave)[0]] ?? "";
+    check(
+      secondLog.startsWith(firstLog) && secondLog.length > firstLog.length,
+      `the next Save writes it (${firstLog.length} -> ${secondLog.length} bytes)`,
+    );
+
+    // a PDF that traps the worker's wasm: the worker restarts, the PDF stays blank, nothing is sent again in a loop
+    trapWorker = true;
+    const trapErrors = [];
+    const trapPage = await start(browser, trapErrors);
+    await pickFolder(trapPage, notebook);
+    await zoomToPdf(trapPage);
+    const restarts = await trapPage.evaluate(() => window.oxnote.workerRestarts());
+    check(restarts === 1, `the worker restarts once after the trap (${restarts})`);
+    check((await trapPage.evaluate(() => window.oxnote.pdfMode())) === "worker", "PDF tiles stay with the worker");
+    for (let i = 0; i < 4; i++) await wheelZoom(trapPage, 0.7, 0.3, i % 2 ? 120 : -120);
+    await trapPage.waitForTimeout(1500);
+    const later = await trapPage.evaluate(() => window.oxnote.workerRestarts());
+    const inFlight = await trapPage.evaluate(() => window.oxnote.tilesInFlight());
+    check(later === restarts && inFlight === 0, `the trapped PDF is not sent again (${later} restarts, ${inFlight})`);
+    const trapInline = await trapPage.evaluate(() => window.oxnote.viewer().tiles_rendered_inline());
+    check(trapInline === 0, `the trapped PDF is never rendered on the main thread (${trapInline})`);
+    check(trapErrors.length === 0, `no page errors after the trap${trapErrors.length ? `: ${trapErrors}` : ""}`);
+    trapWorker = false;
+    await trapPage.close();
+
     check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
   } finally {
     await browser.close();

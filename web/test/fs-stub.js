@@ -2,10 +2,15 @@
 // window.__oxnoteFs.seed([{path, bytes}]) adds files to the folder (paths start with the folder's name, as the app's
 // own paths do; files already there stay, so a second pick sees what was saved). showDirectoryPicker returns that
 // folder; every write lands in it and in __oxnoteFs.written under the path relative to the picked folder.
+// reset() starts another, empty folder for the next pick (the earlier one keeps its files and handles);
+// files(name) lists a folder by name, the current one without; delayMs slows down every write (saves in progress).
 (() => {
   const error = (name, message) => new DOMException(message, name);
+  const roots = new Map();
   let root = { name: "picked", children: new Map() };
+  roots.set(root.name, root);
   const written = {};
+  const fs = { seed, written, files, reset, delayMs: 0 };
 
   function dirHandle(node, rel) {
     return {
@@ -52,6 +57,7 @@
             chunks.push(new Uint8Array(await blob.arrayBuffer()));
           },
           async close() {
+            if (fs.delayMs) await new Promise((ok) => setTimeout(ok, fs.delayMs));
             const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
             node.bytes = bytes;
             written[rel] = bytes;
@@ -64,7 +70,11 @@
   function seed(files) {
     for (const { path, bytes } of files) {
       const parts = path.split("/");
-      if (root.children.size === 0) root.name = parts[0];
+      if (root.children.size === 0) {
+        roots.delete(root.name);
+        root.name = parts[0];
+        roots.set(root.name, root);
+      }
       let node = root;
       for (const p of parts.slice(1, -1)) {
         if (!node.children.has(p)) node.children.set(p, { name: p, children: new Map() });
@@ -74,19 +84,25 @@
     }
   }
 
-  function files() {
+  function reset() {
+    root = { name: "picked", children: new Map() };
+    roots.set(root.name, root);
+  }
+
+  function files(name) {
+    const top = name === undefined ? root : roots.get(name);
     const out = [];
     const walk = (node, prefix) => {
-      for (const [name, child] of node.children) {
-        if (child.children) walk(child, `${prefix}${name}/`);
-        else out.push({ path: prefix + name, bytes: child.bytes });
+      for (const [n, child] of node.children) {
+        if (child.children) walk(child, `${prefix}${n}/`);
+        else out.push({ path: prefix + n, bytes: child.bytes });
       }
     };
-    walk(root, `${root.name}/`);
+    if (top) walk(top, `${top.name}/`);
     return out;
   }
 
-  window.__oxnoteFs = { seed, written, files };
+  window.__oxnoteFs = fs;
   window.showDirectoryPicker = async () => dirHandle(root, "");
   window.showSaveFilePicker = async () => {
     throw error("AbortError", "showSaveFilePicker is stubbed in tests");

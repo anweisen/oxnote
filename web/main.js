@@ -9,13 +9,17 @@ const status = (text) => ($("status").textContent = text);
 let viewer = null;
 let selected = -1;
 let pending = false;
-// the folder picked with showDirectoryPicker, which saving writes into
+// the folder the open notebook was picked from with showDirectoryPicker, which saving writes into; null for a
+// notebook opened any other way (dropped, file inputs), which has nowhere to save
 let folder = null;
 // renders PDF tiles off this thread (null: inline in frame()); assets it has for the open notebook; tickets sent
 let worker = null;
 const workerAssets = new Set();
 const workerTickets = new Map();
+// PDFs whose rendering trapped the worker's wasm: their tiles fail from now on, they are never sent again
+const failedAssets = new Set();
 let workerTiles = 0;
+let workerRestarts = 0;
 // tickets still with the worker when another notebook opened (tests)
 let ticketsDropped = 0;
 
@@ -42,6 +46,10 @@ function redraw() {
 // hands the tiles the last frame was missing to the worker, with each PDF once per notebook
 function sendTiles() {
   for (const t of JSON.parse(viewer.take_tile_requests())) {
+    if (failedAssets.has(t.asset)) {
+      viewer.tile_failed(t.ticket);
+      continue;
+    }
     if (!workerAssets.has(t.asset)) {
       const bytes = viewer.pdf_bytes(t.asset);
       if (!bytes) {
@@ -57,6 +65,7 @@ function sendTiles() {
 }
 
 function tileDone({ data }) {
+  if (data.fatal) return workerTrapped(data.asset);
   const asset = workerTickets.get(data.ticket);
   workerTickets.delete(data.ticket);
   if (data.rgba) {
@@ -78,6 +87,26 @@ function workerFailed(e) {
   viewer.set_pdf_worker(false);
   for (const ticket of workerTickets.keys()) viewer.tile_unavailable(ticket);
   workerTickets.clear();
+  redraw();
+}
+
+// the worker's wasm trapped (a panic in the PDF renderer) on `asset`: that instance is unusable, so a new worker
+// takes over; the PDF fails from now on (inline it would take the page down), other tiles are asked for again
+function workerTrapped(asset) {
+  if (!worker) return;
+  console.warn("PDF worker crashed on a PDF, restarting it; the PDF stays blank", asset);
+  if (asset) failedAssets.add(asset);
+  worker.terminate();
+  worker = null;
+  workerRestarts++;
+  workerAssets.clear();
+  for (const [ticket, a] of workerTickets) {
+    if (failedAssets.has(a)) viewer.tile_failed(ticket);
+    else viewer.tile_unavailable(ticket);
+  }
+  workerTickets.clear();
+  startWorker();
+  if (!worker) viewer.set_pdf_worker(false);
   redraw();
 }
 
@@ -121,8 +150,9 @@ function showTree(rows) {
   }
 }
 
-// files: [{path, file}] with paths relative to what was picked or dropped
-async function open(files) {
+// files: [{path, file}] with paths relative to what was picked or dropped; dir: the folder handle they came from
+// (showDirectoryPicker), which becomes the save target only if they open
+async function open(files, dir = null) {
   if (!viewer || files.length === 0) return;
   status(`reading ${files.length} files...`);
   const t0 = performance.now();
@@ -131,8 +161,10 @@ async function open(files) {
   }
   try {
     const rows = JSON.parse(viewer.open());
+    folder = dir;
     // a new notebook: the worker gets its PDFs again, replies to old tickets are ignored by the viewer
     workerAssets.clear();
+    failedAssets.clear();
     ticketsDropped += workerTickets.size;
     workerTickets.clear();
     showTree(rows);
@@ -148,6 +180,7 @@ async function open(files) {
   const editable = viewer.editable();
   $("insert-file").disabled = !editable;
   $("insert").classList.toggle("off", !editable);
+  afterEdit();
 }
 
 const insertable = /\.(png|jpe?g|gif|bmp|tiff?|webp|pdf)$/i;
@@ -328,11 +361,13 @@ async function save() {
       let dir = folder;
       for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });
       const file = await dir.getFileHandle(parts.at(-1), { create: true });
+      // edits made while this writes stay unsaved: only these bytes count as saved
+      const bytes = viewer.file_bytes(path) ?? new Uint8Array(0);
       const w = await file.createWritable();
-      await w.write(viewer.file_bytes(path));
+      await w.write(bytes);
       await w.close();
+      viewer.mark_saved(path, bytes.length);
     }
-    viewer.mark_saved();
     status(`saved ${paths.length} files`);
   } catch (e) {
     status(`saving failed: ${e}`);
@@ -421,9 +456,7 @@ function input() {
       e.preventDefault();
       try {
         const dir = await window.showDirectoryPicker({ mode: "readwrite" });
-        const files = await fromDirectory(dir);
-        folder = dir;
-        open(files);
+        await open(await fromDirectory(dir), dir);
       } catch (err) {
         if (err.name !== "AbortError") status(String(err));
       }
@@ -487,6 +520,7 @@ async function main() {
     pdfMode: () => (worker ? "worker" : "inline"),
     tilesInFlight: () => workerTickets.size,
     tilesFromWorker: () => workerTiles,
+    workerRestarts: () => workerRestarts,
     ticketsDropped: () => ticketsDropped,
   };
 }

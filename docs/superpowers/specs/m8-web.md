@@ -11,8 +11,9 @@ of them) picked with a folder/file dialog or dropped on the page, a tree of sect
 the `oxnote-editor` session runs in the page over the in-memory store; pen, marker, eraser, lasso, text boxes,
 undo/redo; pointer events give pressure and tilt (`altitudeAngle`, `azimuthAngle`), coalesced samples included. Images
 and PDFs can be inserted (the Insert button or a drop on the page). Saving writes `changed_files()` (this device's log
-segments and new assets, compared with the sizes at open) back through the File System Access API; browsers without
-it keep edits in the page. Each browser has its own device id (`localStorage`), so its log never collides with
+segments and new assets, compared with the sizes last saved) back through the File System Access API into the
+folder the open notebook was picked from; a notebook opened any other way (dropped, file inputs) and browsers without
+the API keep edits in the page. Each browser has its own device id (`localStorage`), so its log never collides with
 another device's. Not in the web app yet: PDF replace.
 
 ## Decisions
@@ -36,6 +37,16 @@ another device's. Not in the web app yet: PDF replace.
   queue tiles for zoom levels no longer shown. `open()` clears the tickets, so replies for the previous notebook are
   ignored. Without a worker (it fails to load, or `?pdf=inline`) each frame renders tiles inline until about 8 ms are
   used, the rest wait for the next frame (`pdf_tile_unavailable`). Both paths render through `tiles::TileRenderer`.
+- **A trap in the worker restarts it (2026-12-05):** a panic in the PDF renderer traps the worker's wasm instance,
+  which is unusable afterwards (wasm-bindgen's borrow flags stay set). The worker catches any exception of a message
+  handler, answers `{fatal: true, asset}` and ignores everything after; the page then terminates it, starts a new one,
+  marks that PDF failed (its outstanding and future tiles get `tile_failed`, it is never sent again and never rendered
+  inline, where the same panic would abort the page) and returns the other outstanding tiles as unavailable. Opening a
+  notebook forgets the failed PDFs.
+- **Save target (2026-12-05):** the save folder is set together with a successful open: the folder picked with
+  `showDirectoryPicker` when its files open, none for any other open. A picked folder that does not open leaves the
+  open notebook and its save folder as they were. Save marks exactly the bytes it wrote (`mark_saved(path, len)`, read
+  with `file_bytes` before the write), so edits made while it writes stay listed by `changed_files` for the next Save.
 - **Text input through an off-screen textarea:** while a text box is open (`editing_text`), the page focuses a hidden
   `<textarea id="text-input">`. Its keydown goes to `text_key` (Enter, Backspace, Delete, arrows, Home/End, Escape,
   Ctrl+B/I; the mapping is `keys.rs`, as on desktop), its `input` event (and `compositionend` for IME) to `text_input`,
@@ -45,10 +56,22 @@ another device's. Not in the web app yet: PDF replace.
   pause in typing, so the page calls `tick` every 100 ms while `needs_tick`; Save calls `text_blur` first, so text typed
   right before Save is saved.
 - **Insert rules (as desktop):** `insert_file` treats bytes starting with `%PDF` as a PDF (stacked pages), anything
-  else must decode as an image (`oxnote_canvas::image_size`), else an error. It goes to the top left of the visible
-  area plus 24 pt, images at most 80 % of the visible width. Insert is only enabled on an editable notebook. A drop
-  of images and PDFs only (by extension) on an editable notebook inserts them; any other drop, or a drop with no
-  notebook or a read-only OneNote import, opens the files as a notebook.
+  else must decode as an image (`oxnote_canvas::image_size`), else an error. Images over
+  `oxnote_canvas::MAX_IMAGE_PIXELS` (64 Mpx, 8192 x 8192; a 50 MP photo fits) are refused with
+  `<name>: image too large (W x H pixels, at most 64 megapixels)`, checked from the header before anything is
+  decoded. It goes to the top left of the visible area plus 24 pt, images at most 80 % of the visible width. Insert
+  is only enabled on an editable notebook. A drop of images and PDFs only (by extension) on an editable notebook
+  inserts them; any other drop, or a drop with no notebook or a read-only OneNote import, opens the files as a
+  notebook.
+- **Image memory on wasm (2026-12-05):** a failed allocation aborts the module with every unsaved edit, so on wasm32
+  `oxnote_canvas` decodes no image over 64 Mpx and lets the decoder allocate at most 256 MiB (`image::Limits`): such
+  images, already in a notebook, draw as missing instead. Peak memory of an allowed decode is still a few times the
+  RGBA size (about 0.8 GiB for 64 Mpx with alpha), so a phone may still fail on images near the cap. Native targets
+  are unchanged.
+- **Decoded-image cache (2026-12-05):** `oxnote_canvas` keeps the decoded images of the last prepared page (in the
+  `Canvas` for `set_page`, in each `PagePreparer`), keyed by content hash and decode size, so preparing the same page
+  again (every text edit on the web, where `prepare` runs on the main thread per key) does not decode its images
+  again. Images the next page does not use are dropped. Desktop shares the cache through its `PagePreparer`.
 - **Download size:** the `web` profile (`opt-level = "z"`) ships, 5.09 MB gzipped; `wasm-opt` is measured and not used.
   Numbers below.
 - **No clock from std:** `std::time::Instant` panics on wasm32-unknown-unknown; time comes from
@@ -90,7 +113,7 @@ impl Viewer {
   pub fn tick(&mut self) -> bool;
   // saving
   pub fn changed_files(&self) -> Vec<String>; // paths as picked: this device's log and new assets
-  pub fn mark_saved(&mut self);
+  pub fn mark_saved(&mut self, path: &str, len: usize); // the first len bytes of path were written
   pub fn file_bytes(&self, path: &str) -> Option<Vec<u8>>;
   // view
   pub fn resize(&mut self, width_px: u32, height_px: u32, device_pixel_ratio: f32);
@@ -160,7 +183,8 @@ the release dependencies under a key that does not change with the profile and s
 
 - CI builds `oxnote-web` for wasm32 and runs `wasm-bindgen` on it.
 - Rust unit tests for the platform-independent parts run natively: tree JSON, file classification, view math,
-  changed files and saving (`notebook.rs`), inserting images and PDFs and rejecting other files (`notebook.rs`), PDF
+  changed files and saving, also edits during a save (`notebook.rs`), inserting images and PDFs and rejecting other
+  files and images over the pixel cap (`notebook.rs`), decode limits and the decoded-image cache (`oxnote-canvas`), PDF
   tiles and tickets (`tiles.rs`), text box keys (`keys.rs`).
 - CI job `web` (Playwright, user-approved test tooling): builds the viewer, makes a notebook folder with the CLI
   (import + `insert-pdf`) and runs `web/test/smoke.js` in headless Chromium (WebGL2 on SwiftShader). The folder is
@@ -173,6 +197,11 @@ the release dependencies under a key that does not change with the profile and s
     ignored;
   - stroke and save: a pen stroke shows and lands in this browser's log; Save writes exactly that log, Save is then
     off, and reopening the saved folder brings the stroke back;
+  - save target: a copy of the notebook opened after a pick (as dropped) has Save off and Ctrl+S writes nothing; a
+    picked folder without a notebook does not open and gets nothing written, the open notebook saves into its own
+    folder; a stroke drawn while Save writes (slowed down in the stub) stays to save and the next Save writes it;
+  - worker trap: with the worker served so that rendering traps, it restarts once, the PDF is never sent again or
+    rendered inline, and the page shows no errors;
   - text: a click with the text tool opens a focused box, typed text is drawn, Backspace edits the text and deletes no
     selected stroke, Save right after typing keeps the text, Escape closes the box, Ctrl+Z undoes the text, and Ctrl+Z
     with the box open closes it and undoes the text, not the stroke before it;

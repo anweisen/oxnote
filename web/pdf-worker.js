@@ -1,6 +1,8 @@
 // Renders PDF tiles off the page's thread with its own copy of the wasm module (main.js talks to it).
 // In: {type: "open", asset, bytes}, {type: "render", ticket, asset, index, scale, x, y, w, h}.
-// Out: {ticket, width, height, rgba} (rgba transferred) or {ticket, error: "not open" | "failed"}.
+// Out: {ticket, width, height, rgba} (rgba transferred) or {ticket, error: "not open" | "failed"}, or
+// {fatal: true, asset} once the wasm instance trapped (a panic in the PDF renderer): it is unusable after that, the
+// page terminates this worker and starts another.
 import init, { PdfRenderer } from "./pkg/oxnote_web.js";
 
 const ready = init().then(
@@ -14,8 +16,9 @@ const ready = init().then(
   },
 );
 
-self.onmessage = async ({ data }) => {
-  const renderer = await ready;
+let trapped = false;
+
+function handle(renderer, data) {
   if (data.type === "open") {
     renderer.open(data.asset, data.bytes);
     return;
@@ -25,6 +28,7 @@ self.onmessage = async ({ data }) => {
   try {
     tile = renderer.render(data.asset, data.index, data.scale, data.x, data.y, data.w, data.h);
   } catch (e) {
+    if (e instanceof WebAssembly.RuntimeError) throw e;
     self.postMessage({ ticket: data.ticket, error: String(e) === "not open" ? "not open" : "failed" });
     return;
   }
@@ -32,4 +36,16 @@ self.onmessage = async ({ data }) => {
   const out = { ticket: data.ticket, width: tile.width(), height: tile.height(), rgba };
   tile.free();
   self.postMessage(out, [rgba.buffer]);
+}
+
+self.onmessage = async ({ data }) => {
+  const renderer = await ready;
+  if (trapped) return;
+  try {
+    handle(renderer, data);
+  } catch (e) {
+    // a trap leaves the instance half-dead (borrow flags stay set): nothing more is answered here
+    trapped = true;
+    self.postMessage({ fatal: true, asset: data.asset, error: String(e) });
+  }
 };

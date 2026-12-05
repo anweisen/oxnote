@@ -53,15 +53,11 @@ impl Opened {
     out
   }
 
-  /// After the changed files were written back: they count as unchanged from now on.
-  pub fn mark_saved(&mut self) {
-    if let Some(store) = self.editor.store() {
-      self.baseline = store
-        .storage()
-        .files()
-        .iter()
-        .map(|(p, b)| (p.clone(), b.len()))
-        .collect();
+  /// The first `len` bytes of `path` (as [`Opened::changed_files`] names it) were written back. Only what was written
+  /// counts as saved: edits made while the page was writing keep the file changed.
+  pub fn mark_saved(&mut self, path: &str, len: usize) {
+    if let Some(rel) = path.strip_prefix(&self.root) {
+      self.baseline.insert(rel.to_string(), len);
     }
   }
 
@@ -86,6 +82,15 @@ impl Opened {
         .map_err(|e| e.to_string());
     }
     let pixels = oxnote_canvas::image_size(bytes).ok_or_else(|| format!("{name}: not an image or PDF"))?;
+    // decoding more could fail to allocate, which aborts the module with every unsaved edit
+    if u64::from(pixels.0) * u64::from(pixels.1) > oxnote_canvas::MAX_IMAGE_PIXELS {
+      return Err(format!(
+        "{name}: image too large ({} x {} pixels, at most {} megapixels)",
+        pixels.0,
+        pixels.1,
+        oxnote_canvas::MAX_IMAGE_PIXELS >> 20
+      ));
+    }
     self
       .editor
       .insert_image(bytes, pixels, at, max_width, Some(name))
@@ -293,8 +298,37 @@ mod tests {
     let log = String::from_utf8(opened.file(&changed[0]).unwrap()).unwrap();
     assert!(log.contains("add_strokes"));
     assert!(opened.file("elsewhere/log").is_none());
-    opened.mark_saved();
+    opened.mark_saved(&changed[0], log.len());
     assert!(opened.changed_files().is_empty(), "saved files are not listed again");
+  }
+
+  fn stroke(ed: &mut Editor<MemoryStorage>, y: f32) {
+    use oxnote_editor::{PointerKind, Sample, Tool};
+    ed.set_tool(Tool::Pen).unwrap();
+    ed.pointer_down(PointerKind::Mouse, Sample::new(10.0, y, 0)).unwrap();
+    ed.pointer_move(&[Sample::new(40.0, y + 20.0, 16)]).unwrap();
+    ed.pointer_up().unwrap();
+  }
+
+  #[test]
+  fn edits_while_saving_stay_unsaved() {
+    let mut opened = opened_notebook();
+    stroke(&mut opened.editor, 10.0);
+    let changed = opened.changed_files();
+    let written = opened.file(&changed[0]).unwrap();
+    // the page writes those bytes; meanwhile another stroke lands in the log
+    stroke(&mut opened.editor, 60.0);
+    opened.mark_saved(&changed[0], written.len());
+    assert_eq!(opened.changed_files(), changed, "the second stroke still needs saving");
+    let now = opened.file(&changed[0]).unwrap();
+    assert!(now.len() > written.len());
+    opened.mark_saved(&changed[0], now.len());
+    assert!(opened.changed_files().is_empty());
+    opened.mark_saved("elsewhere/log", 3);
+    assert!(
+      opened.changed_files().is_empty(),
+      "paths outside the notebook are ignored"
+    );
   }
 
   fn png(w: u32, h: u32) -> Vec<u8> {
@@ -366,6 +400,34 @@ mod tests {
       .insert_file("notes.txt", b"hello", Point::new(0.0, 0.0), 400.0)
       .unwrap_err();
     assert_eq!(err, "notes.txt: not an image or PDF");
+    assert!(opened.changed_files().is_empty());
+  }
+
+  /// A BMP header only (no pixel data) of `w` x `h` pixels.
+  fn bmp_header(w: i32, h: i32) -> Vec<u8> {
+    let mut out = b"BM".to_vec();
+    for v in [0u32, 0, 54, 40] {
+      out.extend(v.to_le_bytes());
+    }
+    out.extend(w.to_le_bytes());
+    out.extend(h.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(24u16.to_le_bytes());
+    out.extend([0u8; 24]);
+    out
+  }
+
+  #[test]
+  fn inserting_a_huge_image_is_refused_before_decoding() {
+    assert_eq!(oxnote_canvas::image_size(&bmp_header(9000, 8000)), Some((9000, 8000)));
+    let mut opened = opened_notebook();
+    let err = opened
+      .insert_file("huge.bmp", &bmp_header(9000, 8000), Point::new(0.0, 0.0), 400.0)
+      .unwrap_err();
+    assert_eq!(
+      err,
+      "huge.bmp: image too large (9000 x 8000 pixels, at most 64 megapixels)"
+    );
     assert!(opened.changed_files().is_empty());
   }
 
