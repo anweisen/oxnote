@@ -730,11 +730,7 @@ impl Viewer {
       self.edit(cx, |e| e.insert_pdf(bytes, at, options).map(|_| ()));
       return;
     }
-    let dims = image::ImageReader::new(std::io::Cursor::new(bytes))
-      .with_guessed_format()
-      .ok()
-      .and_then(|r| r.into_dimensions().ok());
-    let Some(dims) = dims else {
+    let Some(dims) = oxnote_canvas::image_size(bytes) else {
       self.status = format!("{}: not an image or PDF", path.display());
       return;
     };

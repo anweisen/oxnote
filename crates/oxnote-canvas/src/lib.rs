@@ -19,7 +19,7 @@ use oxnote_core::{
   AssetId, AssetSource, BlockContent, BlockId, InkTool, Notebook, Page, Point, Rect, Size, Stroke, StrokeId, TextItem,
 };
 
-pub use images::MAX_TEXTURE_SIDE;
+pub use images::{MAX_TEXTURE_SIDE, image_size};
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use view::{PX_PER_PT, View};
 

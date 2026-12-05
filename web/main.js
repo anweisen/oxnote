@@ -145,6 +145,25 @@ async function open(files) {
   } catch (e) {
     status(String(e));
   }
+  const editable = viewer.editable();
+  $("insert-file").disabled = !editable;
+  $("insert").classList.toggle("off", !editable);
+}
+
+const insertable = /\.(png|jpe?g|gif|bmp|tiff?|webp|pdf)$/i;
+
+// places images and PDFs on the open page of an editable notebook
+async function insert(files) {
+  if (!viewer?.editable()) return;
+  for (const file of files) {
+    try {
+      viewer.insert_file(file.name, new Uint8Array(await file.arrayBuffer()));
+      status(`inserted ${file.name}`);
+    } catch (e) {
+      status(String(e));
+    }
+  }
+  afterEdit();
 }
 
 const fromInput = (input) =>
@@ -298,8 +317,19 @@ function input() {
   stage.addEventListener("dragover", (e) => e.preventDefault());
   stage.addEventListener("drop", async (e) => {
     e.preventDefault();
+    // images and PDFs dropped on an editable notebook go onto the page; anything else opens as a notebook
+    const files = [...e.dataTransfer.files];
+    if (viewer?.editable() && files.length > 0 && files.every((f) => insertable.test(f.name))) {
+      insert(files);
+      return;
+    }
     open(await fromDrop([...e.dataTransfer.items]));
   });
+  $("insert-file").onchange = (e) => {
+    const files = [...e.target.files];
+    e.target.value = "";
+    insert(files);
+  };
   $("pick-folder").onchange = (e) => open(fromInput(e.target));
   if (window.showDirectoryPicker) {
     // a folder picked this way can be written back (Chrome, Edge); the input above stays the fallback

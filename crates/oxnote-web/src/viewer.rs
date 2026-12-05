@@ -7,7 +7,7 @@ use oxnote_store::MemoryStorage;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
-use crate::notebook::{Opened, open_files, tree};
+use crate::notebook::{Inserted, Opened, open_files, tree};
 use crate::tiles::{TicketBook, TileRenderer};
 
 /// Time per frame for rendering PDF tiles on the main thread; the rest waits for the next frame.
@@ -233,6 +233,24 @@ impl Viewer {
 
   pub fn delete_selection(&mut self) {
     self.edit(|e| e.delete_selection());
+  }
+
+  /// Inserts an image or a PDF on the open page at the top left of the visible area, images at most 80 % of its
+  /// width; returns `pdf` or `image`.
+  pub fn insert_file(&mut self, name: String, bytes: Vec<u8>) -> Result<String, JsValue> {
+    let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?;
+    let left = self.view.to_page(Point::ZERO);
+    let right = self.view.to_page(Point::new(self.view.size_px.0 as f32, 0.0));
+    let at = Point::new(left.x + 24.0, left.y + 24.0);
+    let inserted = opened.insert_file(&name, &bytes, at, (right.x - left.x) * 0.8);
+    let _ = opened.editor.take_delta();
+    let wet = overlay(&mut opened.editor);
+    self.prepare();
+    self.canvas.set_wet(&self.device, &self.queue, &wet);
+    match inserted.map_err(js_err)? {
+      Inserted::Pdf(_) => Ok("pdf".into()),
+      Inserted::Image(_) => Ok("image".into()),
+    }
   }
 
   /// Files to write back into the picked folder (paths as picked): this device's log and new assets.

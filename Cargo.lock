@@ -4015,6 +4015,7 @@ dependencies = [
 name = "oxnote-web"
 version = "0.1.0"
 dependencies = [
+ "image",
  "oxnote-canvas",
  "oxnote-core",
  "oxnote-editor",

@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use oxnote_core::{AssetSource, Notebook, PageId, SectionEntry};
-use oxnote_editor::Editor;
+use oxnote_core::{AssetSource, BlockId, Notebook, PageId, Point, SectionEntry};
+use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
 use oxnote_store::{MemoryStorage, Storage, Store};
 use serde::Serialize;
@@ -70,6 +70,35 @@ impl Opened {
     let rel = path.strip_prefix(&self.root)?;
     self.editor.store()?.storage().read(rel).ok().flatten()
   }
+
+  /// Inserts a dropped or picked file on the open page: a PDF (by its `%PDF` header) as stacked pages, anything else
+  /// as an image if it decodes as one, at most `max_width` points wide. `at` is the top left in page points.
+  pub fn insert_file(&mut self, name: &str, bytes: &[u8], at: Point, max_width: f32) -> Result<Inserted, String> {
+    if bytes.starts_with(b"%PDF") {
+      let options = PdfInsert {
+        file_name: Some(name.to_string()),
+        ..Default::default()
+      };
+      return self
+        .editor
+        .insert_pdf(bytes, at, options)
+        .map(Inserted::Pdf)
+        .map_err(|e| e.to_string());
+    }
+    let pixels = oxnote_canvas::image_size(bytes).ok_or_else(|| format!("{name}: not an image or PDF"))?;
+    self
+      .editor
+      .insert_image(bytes, pixels, at, max_width, Some(name))
+      .map(Inserted::Image)
+      .map_err(|e| e.to_string())
+  }
+}
+
+/// What [`Opened::insert_file`] placed.
+#[derive(Debug)]
+pub enum Inserted {
+  Pdf(PdfInserted),
+  Image(BlockId),
 }
 
 /// An oxnote notebook folder if an `oxnote.json` is among the files (its folder is the notebook's root), else OneNote
@@ -169,6 +198,7 @@ fn walk(entries: &[SectionEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut
 #[cfg(test)]
 mod tests {
   use super::*;
+  use oxnote_core::{BlockContent, Size};
   use std::path::Path;
 
   fn folder(dir: &Path, prefix: &str) -> Vec<(String, Vec<u8>)> {
@@ -265,6 +295,90 @@ mod tests {
     assert!(opened.file("elsewhere/log").is_none());
     opened.mark_saved();
     assert!(opened.changed_files().is_empty(), "saved files are not listed again");
+  }
+
+  fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]))
+      .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+      .unwrap();
+    out
+  }
+
+  fn opened_notebook() -> Opened {
+    let (files, original) = notebook_folder("Notes.oxnote/");
+    let mut opened = open_files(files, DEVICE).unwrap();
+    opened.editor.open_page(original.pages().next().unwrap().id).unwrap();
+    opened
+  }
+
+  #[test]
+  fn inserting_an_image_writes_an_asset_and_a_block() {
+    let mut opened = opened_notebook();
+    let inserted = opened
+      .insert_file("dot.png", &png(200, 100), Point::new(10.0, 20.0), 50.0)
+      .unwrap();
+    let Inserted::Image(id) = inserted else {
+      panic!("{inserted:?}")
+    };
+    let block = opened.editor.block(id).unwrap();
+    assert_eq!(block.position, Point::new(10.0, 20.0));
+    let BlockContent::Image(img) = &block.content else {
+      panic!("{:?}", block.content)
+    };
+    assert_eq!(img.size, Some(Size::new(50.0, 25.0)));
+    assert!(opened.editor.page().unwrap().blocks.iter().any(|b| b.id == id));
+    let changed = opened.changed_files();
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    let asset = changed
+      .iter()
+      .find_map(|p| p.strip_prefix("Notes.oxnote/assets/"))
+      .expect("an asset");
+    let (dir, name) = asset.split_once('/').unwrap();
+    let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    assert!(hex(dir, 2) && hex(name, 64), "{asset}");
+    assert!(
+      changed
+        .iter()
+        .any(|p| p.starts_with(&format!("Notes.oxnote/log/{DEVICE}/")))
+    );
+  }
+
+  #[test]
+  fn inserting_a_pdf_stacks_its_pages() {
+    let mut opened = opened_notebook();
+    let bytes = std::fs::read(testdata("pdf/lecture-v1.pdf")).unwrap();
+    let pages = oxnote_pdf::open(bytes.clone()).unwrap().page_count();
+    let inserted = opened
+      .insert_file("lecture.pdf", &bytes, Point::new(0.0, 0.0), 400.0)
+      .unwrap();
+    let Inserted::Pdf(pdf) = inserted else {
+      panic!("{inserted:?}")
+    };
+    assert_eq!(pdf.blocks.len(), pages as usize);
+    assert!(pages > 1);
+  }
+
+  #[test]
+  fn inserting_text_is_refused() {
+    let mut opened = opened_notebook();
+    let err = opened
+      .insert_file("notes.txt", b"hello", Point::new(0.0, 0.0), 400.0)
+      .unwrap_err();
+    assert_eq!(err, "notes.txt: not an image or PDF");
+    assert!(opened.changed_files().is_empty());
+  }
+
+  #[test]
+  fn inserting_into_onenote_import_is_read_only() {
+    let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
+    let mut opened = open_files(files, DEVICE).unwrap();
+    let page = opened.editor.notebook().pages().next().unwrap().id;
+    opened.editor.open_page(page).unwrap();
+    let err = opened
+      .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 400.0)
+      .unwrap_err();
+    assert_eq!(err, oxnote_editor::EditorError::ReadOnly.to_string());
   }
 
   #[test]

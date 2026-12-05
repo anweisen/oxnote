@@ -15,6 +15,7 @@
   header input { display: none; }
   header button.on { background: var(--sel); }
   header button:disabled { opacity: 0.45; cursor: default; }
+  header label.off { opacity: 0.45; cursor: default; }
   .tools { display: inline-flex; gap: 4px; }
   #status { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   main { flex: 1; display: flex; min-height: 0; }
@@ -41,6 +42,8 @@
   <span class="tools"><button id="t-hand" class="on">Hand</button><button id="t-pen">Pen</button><button id="t-marker">Marker</button><button id="t-eraser">Eraser</button><button id="t-lasso">Lasso</button></span>
   <button id="undo">Undo</button>
   <button id="redo">Redo</button>
+  <label id="insert" class="off">Insert...<input id="insert-file" type="file" multiple accept="image/*,.pdf"
+    disabled></label>
   <button id="save" disabled>Save</button>
   <span id="status">loading...</span>
 </header>

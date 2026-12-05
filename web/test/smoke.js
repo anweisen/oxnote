@@ -98,6 +98,34 @@ async function saveAndRead(page) {
   });
 }
 
+// a black square PNG made in the page, 64 x 64 unless told otherwise
+async function blackPng(page, side = 64) {
+  const bytes = await page.evaluate(async (side) => {
+    const c = new OffscreenCanvas(side, side);
+    const ctx = c.getContext("2d");
+    ctx.fillRect(0, 0, side, side);
+    return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+  }, side);
+  return Buffer.from(bytes);
+}
+
+// drops a file on the canvas area as a user drags it from the desktop; returns the status line afterwards
+async function dropFile(page, name, buffer) {
+  await page.evaluate(
+    async ([name, bytes]) => {
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array(bytes)], name));
+      const drop = new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true });
+      document.getElementById("stage").dispatchEvent(drop);
+    },
+    [name, [...buffer]],
+  );
+  await page.waitForTimeout(1000);
+  return page.textContent("#status");
+}
+
+const pageCount = (page) => page.evaluate(() => document.querySelectorAll("#tree .page").length);
+
 // share of canvas pixels that are not white, from a screenshot (a WebGL canvas cannot be read back after present)
 async function inked(page) {
   const png = (await page.locator("#canvas").screenshot()).toString("base64");
@@ -160,11 +188,25 @@ server.listen(0, async () => {
     const ready = await page.textContent("#status");
     check(ready.startsWith("ready"), `viewer starts: ${ready}`);
 
+    const png = await blackPng(page);
+    check(await page.isDisabled("#insert-file"), "insert is disabled with no notebook");
+    const noNotebook = await dropFile(page, "dot.png", png);
+    check(
+      !/inserted/.test(noNotebook) && (await pageCount(page)) === 0,
+      `an image dropped on no notebook is not inserted: ${noNotebook}`,
+    );
+
     await open(page, "testdata/onenote-rs/New Section Group");
     const status = await page.textContent("#status");
     check(/^3 pages/.test(status), `OneNote folder opens: ${status}`);
     const onenote = await inked(page);
     check(onenote > 0.0003, `first OneNote page is drawn (${(onenote * 100).toFixed(2)} % inked)`);
+    check(await page.isDisabled("#insert-file"), "insert is disabled on a OneNote import");
+    const readOnly = await dropFile(page, "dot.png", png);
+    check(
+      !/inserted/.test(readOnly) && (await pageCount(page)) === 3,
+      `an image dropped on a OneNote import is not inserted: ${readOnly}`,
+    );
 
     await pickFolder(page, notebook);
     check(/pages/.test(await page.textContent("#status")), "notebook folder opens");
@@ -217,6 +259,51 @@ server.listen(0, async () => {
     const reopened = await inked(page);
     check(reopened >= after * 0.9, "the saved stroke is there after reopening the folder");
     check(reopened > before, `reopened page has more ink than before the stroke (${(reopened * 100).toFixed(2)} %)`);
+
+    // Insert...: a PDF and an image become assets plus ops in this browser's log; they land at the top left of the
+    // view, so the view moves down first, away from the text and the stroke (inserted files cover what is under them)
+    check(!(await page.isDisabled("#insert-file")), "insert is enabled on a notebook folder");
+    const pages = await pageCount(page);
+    const canvasBox = await page.locator("#canvas").boundingBox();
+    await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2);
+    await page.mouse.wheel(0, 2000);
+    await page.waitForTimeout(500);
+    const blank = await inked(page);
+    const pdf = fs.readFileSync(path.join(repo, "testdata/pdf/shapes.pdf"));
+    await page.setInputFiles("#insert-file", [
+      { name: "shapes.pdf", mimeType: "application/pdf", buffer: pdf },
+      { name: "black.png", mimeType: "image/png", buffer: png },
+    ]);
+    await page.waitForFunction(() => /inserted black\.png/.test(document.getElementById("status").textContent));
+    await settle(page);
+    const assetPath = /\/assets\/[0-9a-f]{2}\/[0-9a-f]{64}$/;
+    const pending = await page.evaluate(() => window.oxnote.viewer().changed_files());
+    check(
+      pending.length === 3 &&
+        pending.filter((p) => assetPath.test(p)).length === 2 &&
+        pending.some((p) => logPath.test(p)),
+      `inserting writes two assets and the log: ${pending}`,
+    );
+    const inserted = await inked(page);
+    if (shots) await page.screenshot({ path: path.join(shots, "insert.png") });
+    const pct2 = (v) => (v * 100).toFixed(2);
+    check(inserted > blank + 0.001, `the inserted files are drawn (${pct2(blank)} -> ${pct2(inserted)} % inked)`);
+    const savedInsert = Object.keys(await saveAndRead(page));
+    check(
+      savedInsert.length === 3 && savedInsert.filter((p) => /^assets\//.test(p)).length === 2,
+      `save writes the inserted assets and the log: ${savedInsert}`,
+    );
+
+    // an image dropped on an editable notebook is inserted, the notebook stays open
+    // another image than the inserted one, so its asset is new
+    const dropStatus = await dropFile(page, "dot.png", await blackPng(page, 32));
+    const afterDrop = await page.evaluate(() => window.oxnote.viewer().changed_files());
+    check(
+      dropStatus === "inserted dot.png" && (await pageCount(page)) === pages,
+      `a dropped image is inserted into the open notebook: ${dropStatus}`,
+    );
+    check(afterDrop.filter((p) => assetPath.test(p)).length === 1, `the dropped image is one more asset: ${afterDrop}`);
+    await page.click("#fit");
 
     // zooming fast floods the worker: tiles in flight stay capped, the page keeps answering, the PDF is drawn after
     await zoomToPdf(page);

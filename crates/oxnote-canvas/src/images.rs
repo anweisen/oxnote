@@ -103,6 +103,17 @@ fn to_srgb(img: &Rgba16) -> RgbaImage {
   RgbaImage::from_raw(img.width(), img.height(), out).expect("same size")
 }
 
+/// Pixel size of an image from its header (format guessed from the bytes, nothing decoded); `None` for anything that
+/// is not a readable image or has no pixels.
+pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+  let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+    .with_guessed_format()
+    .ok()?
+    .into_dimensions()
+    .ok()?;
+  (w > 0 && h > 0).then_some((w, h))
+}
+
 /// `size` scaled down to fit `max` on both sides, keeping the aspect ratio; never upscaled, never 0.
 pub fn fit(size: (u32, u32), max: u32) -> (u32, u32) {
   let (w, h) = size;
@@ -172,6 +183,17 @@ mod tests {
     assert_eq!(fit((100, 50), 4096), (100, 50));
     assert_eq!(fit((8192, 4096), 4096), (4096, 2048));
     assert_eq!(fit((10000, 3), 4096), (4096, 1));
+  }
+
+  #[test]
+  fn image_size_reads_the_header() {
+    let mut png = Vec::new();
+    RgbaImage::from_pixel(3, 2, image::Rgba([0, 0, 0, 255]))
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .unwrap();
+    assert_eq!(image_size(&png), Some((3, 2)));
+    assert_eq!(image_size(b"%PDF-1.7"), None);
+    assert_eq!(image_size(b""), None);
   }
 
   #[test]
