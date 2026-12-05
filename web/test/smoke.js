@@ -459,7 +459,8 @@ server.listen(0, async () => {
     await open(page, notebook, false, "Copy.oxnote");
     await penStroke(page, 0.5, 0.3);
     const copyChanged = await page.evaluate(() => window.oxnote.viewer().changed_files());
-    check(copyChanged.length === 1 && copyChanged[0].startsWith("Copy.oxnote/"), `the copy has an edit: ${copyChanged}`);
+    const copyOk = copyChanged.length === 1 && copyChanged[0].startsWith("Copy.oxnote/");
+    check(copyOk, `the copy has an edit: ${copyChanged}`);
     check(await page.isDisabled("#save"), "a notebook opened without the folder picker has nowhere to save");
     await page.keyboard.press("Control+s");
     await page.waitForTimeout(300);
@@ -520,6 +521,56 @@ server.listen(0, async () => {
       secondLog.startsWith(firstLog) && secondLog.length > firstLog.length,
       `the next Save writes it (${firstLog.length} -> ${secondLog.length} bytes)`,
     );
+
+    // another folder picked while Save writes: the save stops, nothing of the first notebook lands in the second
+    const twoFiles = await dropFile(page, "late.png", await blackPng(page, 40));
+    const pendingTwo = await page.evaluate(() => window.oxnote.viewer().changed_files());
+    check(pendingTwo.length === 2, `an inserted image leaves two files to save (${twoFiles}): ${pendingTwo}`);
+    await page.evaluate(() => (window.__oxnoteFs.delayMs = 4000));
+    await page.click("#save");
+    const otherFiles = walk(path.join(repo, notebook)).map((f) => ({
+      url: `/${path.relative(repo, f)}`,
+      path: `Other.oxnote/${path.relative(path.join(repo, notebook), f)}`,
+    }));
+    const otherBefore = await page.evaluate(async (files) => {
+      const list = [];
+      for (const f of files) {
+        list.push({ path: f.path, bytes: new Uint8Array(await (await fetch(f.url)).arrayBuffer()) });
+      }
+      window.__oxnoteFs.reset();
+      window.__oxnoteFs.seed(list);
+      document.getElementById("status").textContent = "";
+      return window.__oxnoteFs.files("Other.oxnote").map((f) => `${f.path}:${f.bytes.length}`);
+    }, otherFiles);
+    await page.click("label:has(#pick-folder)");
+    await page.waitForFunction(() => /pages/.test(document.getElementById("status").textContent), null, {
+      timeout: 30000,
+    });
+    await page.waitForFunction(() => /^save/.test(document.getElementById("status").textContent), null, {
+      timeout: 30000,
+    });
+    await page.evaluate(() => (window.__oxnoteFs.delayMs = 0));
+    const stopped = await page.textContent("#status");
+    check(/^save stopped/.test(stopped), `a save cut short by another notebook stops: ${stopped}`);
+    const otherAfter = await page.evaluate(() =>
+      window.__oxnoteFs.files("Other.oxnote").map((f) => `${f.path}:${f.bytes.length}`),
+    );
+    check(
+      JSON.stringify(otherAfter) === JSON.stringify(otherBefore),
+      `the folder picked during the save is untouched (${otherBefore.length} -> ${otherAfter.length} files)`,
+    );
+    const lateWrites = await page.evaluate(() =>
+      Object.entries(window.__oxnoteFs.written).map(([p, b]) => `${p}:${b.length}`),
+    );
+    check(
+      lateWrites.length === 1 && /^assets\/.*:[1-9]/.test(lateWrites[0]),
+      `only the file in progress was written, into the first folder: ${lateWrites}`,
+    );
+    const otherChanged = await page.evaluate(() => window.oxnote.viewer().changed_files());
+    check(otherChanged.length === 0, `the new notebook has nothing marked or pending: ${otherChanged}`);
+    await page.evaluate(() => {
+      for (const p of Object.keys(window.__oxnoteFs.written)) delete window.__oxnoteFs.written[p];
+    });
 
     // a PDF that traps the worker's wasm: the worker restarts, the PDF stays blank, nothing is sent again in a loop
     trapWorker = true;

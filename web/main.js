@@ -12,6 +12,8 @@ let pending = false;
 // the folder the open notebook was picked from with showDirectoryPicker, which saving writes into; null for a
 // notebook opened any other way (dropped, file inputs), which has nowhere to save
 let folder = null;
+// notebooks opened so far: a save in progress stops when this changes
+let opens = 0;
 // renders PDF tiles off this thread (null: inline in frame()); assets it has for the open notebook; tickets sent
 let worker = null;
 const workerAssets = new Set();
@@ -162,6 +164,7 @@ async function open(files, dir = null) {
   try {
     const rows = JSON.parse(viewer.open());
     folder = dir;
+    opens++;
     // a new notebook: the worker gets its PDFs again, replies to old tickets are ignored by the viewer
     workerAssets.clear();
     failedAssets.clear();
@@ -355,20 +358,30 @@ async function save() {
   // what was typed into an open text box goes into the log first
   viewer.text_blur();
   const paths = viewer.changed_files();
+  // the notebook and folder this save is for: another one opened meanwhile gets nothing of it
+  const target = folder;
+  const notebook = opens;
+  const moved = () => opens !== notebook;
+  let saved = 0;
   try {
     for (const path of paths) {
+      if (moved()) break;
       const parts = path.split("/").slice(1); // the first part is the picked folder itself
-      let dir = folder;
+      let dir = target;
       for (const p of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(p, { create: true });
       const file = await dir.getFileHandle(parts.at(-1), { create: true });
+      if (moved()) break;
       // edits made while this writes stay unsaved: only these bytes count as saved
-      const bytes = viewer.file_bytes(path) ?? new Uint8Array(0);
+      const bytes = viewer.file_bytes(path);
+      if (!bytes) continue;
       const w = await file.createWritable();
       await w.write(bytes);
       await w.close();
+      if (moved()) break;
       viewer.mark_saved(path, bytes.length);
+      saved++;
     }
-    status(`saved ${paths.length} files`);
+    status(moved() ? "save stopped: another notebook was opened" : `saved ${saved} files`);
   } catch (e) {
     status(`saving failed: ${e}`);
   }

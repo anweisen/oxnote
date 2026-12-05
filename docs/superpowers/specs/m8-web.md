@@ -47,6 +47,8 @@ another device's. Not in the web app yet: PDF replace.
   `showDirectoryPicker` when its files open, none for any other open. A picked folder that does not open leaves the
   open notebook and its save folder as they were. Save marks exactly the bytes it wrote (`mark_saved(path, len)`, read
   with `file_bytes` before the write), so edits made while it writes stay listed by `changed_files` for the next Save.
+  The folder is taken when Save starts; a notebook opened while it writes stops it (status `save stopped`), nothing
+  more is written or marked saved, and a file whose bytes are gone is skipped, never written empty.
 - **Text input through an off-screen textarea:** while a text box is open (`editing_text`), the page focuses a hidden
   `<textarea id="text-input">`. Its keydown goes to `text_key` (Enter, Backspace, Delete, arrows, Home/End, Escape,
   Ctrl+B/I; the mapping is `keys.rs`, as on desktop), its `input` event (and `compositionend` for IME) to `text_input`,
@@ -200,6 +202,7 @@ the release dependencies under a key that does not change with the profile and s
   - save target: a copy of the notebook opened after a pick (as dropped) has Save off and Ctrl+S writes nothing; a
     picked folder without a notebook does not open and gets nothing written, the open notebook saves into its own
     folder; a stroke drawn while Save writes (slowed down in the stub) stays to save and the next Save writes it;
+    another folder picked while Save writes stops it, that folder stays untouched and nothing is written empty;
   - worker trap: with the worker served so that rendering traps, it restarts once, the PDF is never sent again or
     rendered inline, and the page shows no errors;
   - text: a click with the text tool opens a focused box, typed text is drawn, Backspace edits the text and deletes no
