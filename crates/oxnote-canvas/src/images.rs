@@ -1,23 +1,68 @@
 //! Image decoding for textures: decode, downscale above the texture limit, build a mip chain.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use image::{GenericImageView, ImageBuffer, Pixel, Rgba, RgbaImage};
 
 /// Largest texture side; bigger images are downscaled on load.
 pub const MAX_TEXTURE_SIDE: u32 = 4096;
 
+/// Most pixels of an image the web decodes or inserts (64 Mpx, 8192 x 8192): a 50 MP photo still fits.
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Most bytes the image decoder may allocate on the web: a failed allocation aborts a wasm module, so bigger
+/// decodes fail before they start (64 Mpx of RGBA8; 16-bit images over 32 Mpx).
+const WASM_MAX_ALLOC: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone)]
 pub struct Decoded {
   /// Size of the source image in pixels before any downscale.
   pub source_size: (u32, u32),
-  /// Mip levels, the first one at most `max_side` on each side.
-  pub levels: Vec<RgbaImage>,
+  /// Mip levels, the first one at most `max_side` on each side; shared with the decode cache.
+  pub levels: Arc<Vec<RgbaImage>>,
 }
 
+/// Limits for [`decode`] where memory is short: images over `pixels` are not decoded, the decoder allocates at most
+/// `alloc` bytes.
+#[derive(Clone, Copy)]
+struct Limits {
+  pixels: u64,
+  alloc: u64,
+}
+
+const LIMITS: Option<Limits> = if cfg!(target_arch = "wasm32") {
+  Some(Limits {
+    pixels: MAX_IMAGE_PIXELS,
+    alloc: WASM_MAX_ALLOC,
+  })
+} else {
+  None
+};
+
 /// Decodes `bytes` into premultiplied RGBA levels. With `srgb` (the texture is sampled as sRGB) images with alpha are
-/// premultiplied, downscaled and mipmapped in linear light, then stored sRGB-encoded.
+/// premultiplied, downscaled and mipmapped in linear light, then stored sRGB-encoded. On wasm32 images over
+/// [`MAX_IMAGE_PIXELS`] or needing more than 256 MiB to decode are not decoded (they draw as missing).
 pub fn decode(bytes: &[u8], max_side: u32, srgb: bool) -> Option<Decoded> {
-  let img = image::load_from_memory(bytes).ok()?;
+  decode_limited(bytes, max_side, srgb, LIMITS)
+}
+
+fn decode_limited(bytes: &[u8], max_side: u32, srgb: bool, limits: Option<Limits>) -> Option<Decoded> {
+  let img = match limits {
+    None => image::load_from_memory(bytes).ok()?,
+    Some(l) => {
+      let (w, h) = image_size(bytes)?;
+      if u64::from(w) * u64::from(h) > l.pixels {
+        return None;
+      }
+      let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+      let mut limits = image::Limits::default();
+      limits.max_alloc = Some(l.alloc);
+      reader.limits(limits);
+      reader.decode().ok()?
+    }
+  };
   let source_size = img.dimensions();
   if source_size.0 == 0 || source_size.1 == 0 {
     return None;
@@ -41,7 +86,10 @@ pub fn decode(bytes: &[u8], max_side: u32, srgb: bool) -> Option<Decoded> {
     }
     mips(base)
   };
-  Some(Decoded { source_size, levels })
+  Some(Decoded {
+    source_size,
+    levels: Arc::new(levels),
+  })
 }
 
 /// Multiplies colour by alpha as stored, so filtering and blending do not pull in the colour of transparent pixels.
@@ -208,6 +256,23 @@ mod tests {
     let sizes: Vec<_> = d.levels.iter().map(|l| l.dimensions()).collect();
     assert_eq!(sizes, vec![(5, 3), (2, 1), (1, 1)]);
     assert!(decode(b"not an image", MAX_TEXTURE_SIDE, false).is_none());
+  }
+
+  #[test]
+  fn limits_refuse_big_images_before_decoding() {
+    let mut png = Vec::new();
+    RgbaImage::from_pixel(40, 30, image::Rgba([1, 2, 3, 255]))
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .unwrap();
+    let roomy = Limits {
+      pixels: 1200,
+      alloc: 1 << 20,
+    };
+    assert!(decode_limited(&png, MAX_TEXTURE_SIDE, true, Some(roomy)).is_some());
+    let few_pixels = Limits { pixels: 1199, ..roomy };
+    assert!(decode_limited(&png, MAX_TEXTURE_SIDE, true, Some(few_pixels)).is_none());
+    let little_memory = Limits { alloc: 1000, ..roomy };
+    assert!(decode_limited(&png, MAX_TEXTURE_SIDE, true, Some(little_memory)).is_none());
   }
 
   #[test]

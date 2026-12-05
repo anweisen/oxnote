@@ -16,10 +16,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockContent, BlockId, InkTool, Notebook, Page, Point, Rect, Size, Stroke, StrokeId, TextItem,
+  AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Notebook, Page, Point, Rect, Size, Stroke,
+  StrokeId, TextItem,
 };
 
-pub use images::{MAX_TEXTURE_SIDE, image_size};
+pub use images::{MAX_IMAGE_PIXELS, MAX_TEXTURE_SIDE, image_size};
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use view::{PX_PER_PT, View};
 
@@ -63,6 +64,8 @@ pub struct Canvas {
   upload_budget: u64,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
+  /// Decoded images of the last page `set_page` prepared.
+  images: ImageCache,
 }
 
 struct Added {
@@ -97,6 +100,7 @@ impl Canvas {
       added: Vec::new(),
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
+      images: ImageCache::default(),
     }
   }
 
@@ -116,7 +120,15 @@ impl Canvas {
     assets: &dyn AssetSource,
   ) {
     let srgb = self.format().is_srgb();
-    let prepared = prepare(&mut self.fonts, self.max_texture_side, srgb, page, notebook, assets);
+    let prepared = prepare(
+      &mut self.fonts,
+      self.max_texture_side,
+      srgb,
+      page,
+      notebook,
+      assets,
+      &mut self.images,
+    );
     self.set_prepared(device, queue, prepared);
   }
 
@@ -126,6 +138,7 @@ impl Canvas {
       fonts: self.fonts.fork(),
       max_texture_side: self.max_texture_side,
       srgb: self.format().is_srgb(),
+      images: ImageCache::default(),
     }
   }
 
@@ -372,11 +385,13 @@ impl Canvas {
 }
 
 /// The CPU half of [`Canvas::set_page`] (image decoding, text shaping, geometry), for a worker thread. Get one from
-/// [`Canvas::preparer`] and keep it: it holds a copy of the canvas's font state, so later pages shape faster.
+/// [`Canvas::preparer`] and keep it: it holds a copy of the canvas's font state, so later pages shape faster, and the
+/// decoded images of the last page, so preparing it again after an edit does not decode them again.
 pub struct PagePreparer {
   fonts: Fonts,
   max_texture_side: u32,
   srgb: bool,
+  images: ImageCache,
 }
 
 impl PagePreparer {
@@ -389,9 +404,15 @@ impl PagePreparer {
       page,
       notebook,
       assets,
+      &mut self.images,
     )
   }
 }
+
+/// Decoded images (or failed decodes) of the last prepared page by content and decode size. Assets are immutable
+/// files named by their hash, so a hit is always current; what the next page does not use is dropped.
+#[derive(Default)]
+struct ImageCache(HashMap<(ContentHash, u32), Option<Decoded>>);
 
 /// A page ready for [`Canvas::set_prepared`]: decoded images and laid-out content, no GPU resources.
 pub struct PreparedPage {
@@ -414,6 +435,7 @@ fn prepare(
   page: &Page,
   notebook: &Notebook,
   assets: &dyn AssetSource,
+  cache: &mut ImageCache,
 ) -> PreparedPage {
   // per asset the largest side it is shown at; `None` once any use has no known size
   let mut shown: Vec<(AssetId, Option<f32>)> = Vec::new();
@@ -423,26 +445,39 @@ fn prepare(
       None => shown.push((id, side)),
     }
   }
+  let mut used = Vec::new();
+  let mut kept = HashMap::new();
   let mut sources = Vec::new();
+  let mut source_keys = Vec::new();
   for (id, side) in shown {
     let Some(asset) = notebook.asset(id) else { continue };
-    if let Some(bytes) = assets.asset_bytes(&asset.hash) {
-      let cap = side.map_or(max_side, |s| ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, max_side));
+    let cap = side.map_or(max_side, |s| ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, max_side));
+    let key = (asset.hash, cap);
+    if let Some(d) = cache.0.remove(&key) {
+      kept.insert(key, d);
+    } else if !kept.contains_key(&key) && !source_keys.contains(&key) {
+      let Some(bytes) = assets.asset_bytes(&asset.hash) else {
+        continue;
+      };
       sources.push((id, bytes, cap));
+      source_keys.push(key);
     }
+    used.push((id, key));
   }
+  kept.extend(source_keys.into_iter().zip(decode_all(&sources, srgb)));
+  cache.0 = kept;
   let mut decoded = Vec::new();
   let mut infos = HashMap::new();
-  for ((id, _, _), d) in sources.iter().zip(decode_all(&sources, srgb)) {
-    let Some(d) = d else { continue };
+  for (id, key) in used {
+    let Some(Some(d)) = cache.0.get(&key) else { continue };
     infos.insert(
-      *id,
+      id,
       ImageInfo {
         texture: decoded.len(),
         size_px: d.source_size,
       },
     );
-    decoded.push(d);
+    decoded.push(d.clone());
   }
   let scene = Scene::build(page, notebook, fonts, &infos);
   PreparedPage {
@@ -654,5 +689,69 @@ mod decode_cap_tests {
     let got = image_assets(&page);
     // a sized block; an inline image shrunk to its text block's width; an image of unknown size is not capped
     assert_eq!(got, vec![(a, Some(100.0)), (c, None), (b, Some(200.0))]);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use oxnote_core::{AssetStore, Block, ImageContent, MemoryAssetStore, PageId};
+  use std::sync::Arc;
+
+  fn image_page(nb: &mut Notebook, store: &mut MemoryAssetStore, side: u32) -> Page {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(side, side, image::Rgba([0, 0, 0, 255]))
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .unwrap();
+    let size = png.len() as u64;
+    let asset = nb.add_asset(store.put(png), size, "image/png".into(), None);
+    let block = Block::new(
+      Point::new(0.0, 0.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(asset),
+        size: Some(Size::new(side as f32, side as f32)),
+        ..Default::default()
+      }),
+    );
+    Page {
+      id: PageId::new(),
+      title: String::new(),
+      level: 0,
+      created_ms: None,
+      modified_ms: None,
+      author: None,
+      blocks: vec![block],
+    }
+  }
+
+  fn prepare_with(
+    fonts: &mut Fonts,
+    cache: &mut ImageCache,
+    page: &Page,
+    nb: &Notebook,
+    store: &MemoryAssetStore,
+  ) -> PreparedPage {
+    prepare(fonts, MAX_TEXTURE_SIDE, true, page, nb, store, cache)
+  }
+
+  #[test]
+  fn preparing_a_page_again_reuses_its_decoded_images() {
+    let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+    let page = image_page(&mut nb, &mut store, 8);
+    let other = image_page(&mut nb, &mut store, 9);
+    let (mut fonts, mut cache) = (Fonts::new(false), ImageCache::default());
+    let first = prepare_with(&mut fonts, &mut cache, &page, &nb, &store);
+    let again = prepare_with(&mut fonts, &mut cache, &page, &nb, &store);
+    assert_eq!(first.decoded.len(), 1);
+    assert!(
+      Arc::ptr_eq(&first.decoded[0].levels, &again.decoded[0].levels),
+      "decoded once"
+    );
+    let switched = prepare_with(&mut fonts, &mut cache, &other, &nb, &store);
+    assert_eq!(switched.decoded[0].source_size, (9, 9));
+    assert_eq!(cache.0.len(), 1, "images of the previous page are dropped");
+    let back = prepare_with(&mut fonts, &mut cache, &page, &nb, &store);
+    assert!(!Arc::ptr_eq(&first.decoded[0].levels, &back.decoded[0].levels));
+    assert_eq!(back.decoded[0].levels[0], first.decoded[0].levels[0]);
   }
 }
