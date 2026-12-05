@@ -1,6 +1,7 @@
 // Browser smoke test of the web viewer (CI and by hand): serves the repo, opens web/index.html?webgl in headless
 // Chromium, opens a OneNote fixture folder and a notebook folder (through a stubbed directory picker, fs-stub.js),
-// checks that pages render, draws a stroke, saves it and checks that the saved log brings it back. The notebook
+// checks that pages render, that PDF tiles come from the worker (compared with ?pdf=inline, also under a zoom flood
+// and a notebook switch), draws a stroke, saves it and checks that the saved log brings it back. The notebook
 // folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
@@ -20,27 +21,43 @@ const server = http.createServer((req, res) => {
   fs.createReadStream(p).pipe(res);
 });
 const walk = (d) =>
-  fs.readdirSync(d, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+  fs
+    .readdirSync(d, { withFileTypes: true })
+    .flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
 
 function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
   if (!ok) process.exitCode = 1;
 }
 
-async function open(page, dir) {
+// opens the files under dir as dropped; with pendingTiles, zooms into the PDF first (ctrl + wheel) and opens at the
+// first frame that has PDF tiles with the worker
+async function open(page, dir, pendingTiles = false) {
   const base = path.join(repo, dir);
   const files = walk(base).map((f) => ({
     url: `/${path.relative(repo, f)}`,
     path: `${path.basename(base)}/${path.relative(base, f)}`,
   }));
-  await page.evaluate(async (files) => {
-    const list = [];
-    for (const f of files) {
-      const buf = await (await fetch(f.url)).arrayBuffer();
-      list.push({ path: f.path, file: new File([buf], f.path.split("/").pop()) });
-    }
-    await window.oxnote.open(list);
-  }, files);
+  await page.evaluate(
+    async ([files, pendingTiles]) => {
+      const list = [];
+      for (const f of files) {
+        const buf = await (await fetch(f.url)).arrayBuffer();
+        list.push({ path: f.path, file: new File([buf], f.path.split("/").pop()) });
+      }
+      if (pendingTiles) {
+        const r = document.getElementById("canvas").getBoundingClientRect();
+        const [clientX, clientY] = [r.left + r.width * 0.78, r.top + r.height * 0.2];
+        const wheel = { deltaY: -500, ctrlKey: true, clientX, clientY, cancelable: true, bubbles: true };
+        document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
+      }
+      for (let i = 0; pendingTiles && i < 300 && window.oxnote.tilesInFlight() === 0; i++) {
+        await new Promise(requestAnimationFrame);
+      }
+      await window.oxnote.open(list);
+    },
+    [files, pendingTiles],
+  );
   await page.waitForTimeout(2000);
 }
 
@@ -99,18 +116,47 @@ async function inked(page) {
   }, png);
 }
 
+// a fresh page of the viewer with the stubbed picker; page and console errors land in errors
+async function start(browser, errors, query = "") {
+  const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+  await page.addInitScript({ path: path.join(__dirname, "fs-stub.js") });
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl${query}`);
+  await page.waitForFunction(() => /ready|no WebGPU/.test(document.getElementById("status").textContent), null, {
+    timeout: 60000,
+  });
+  return page;
+}
+
+// ctrl + wheel at a share (fx, fy) of the canvas, as a user zooms
+async function wheelZoom(page, fx, fy, deltaY) {
+  const box = await page.locator("#canvas").boundingBox();
+  await page.mouse.move(box.x + box.width * fx, box.y + box.height * fy);
+  await page.keyboard.down("Control");
+  await page.mouse.wheel(0, deltaY);
+  await page.keyboard.up("Control");
+}
+
+// waits until no PDF tile is with the worker and the last replies are drawn
+async function settle(page) {
+  await page.waitForTimeout(500);
+  await page.waitForFunction(() => window.oxnote.tilesInFlight() === 0, null, { timeout: 30000 });
+  await page.waitForTimeout(1000);
+}
+
+// zooms into the top PDF page of the test notebook (inserted at 700,40, right of the text); its inked share then
+async function zoomToPdf(page) {
+  await wheelZoom(page, 0.78, 0.2, -300);
+  await settle(page);
+  return inked(page);
+}
+
 server.listen(0, async () => {
   const browser = await chromium.launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
   try {
-    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
-    await page.addInitScript({ path: path.join(__dirname, "fs-stub.js") });
     const errors = [];
-    page.on("pageerror", (e) => errors.push(e.message));
-    page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
-    await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl`);
-    await page.waitForFunction(() => /ready|no WebGPU/.test(document.getElementById("status").textContent), null, {
-      timeout: 60000,
-    });
+    const page = await start(browser, errors);
     const ready = await page.textContent("#status");
     check(ready.startsWith("ready"), `viewer starts: ${ready}`);
 
@@ -122,6 +168,28 @@ server.listen(0, async () => {
 
     await pickFolder(page, notebook);
     check(/pages/.test(await page.textContent("#status")), "notebook folder opens");
+
+    // PDF tiles come from the worker, and the PDF page looks as with inline tiles
+    check((await page.evaluate(() => window.oxnote.pdfMode())) === "worker", "PDF tiles render in a worker");
+    const workerShare = await zoomToPdf(page);
+    const onMain = await page.evaluate(() => window.oxnote.viewer().tiles_rendered_inline());
+    check(onMain === 0, `no PDF tile rendered on the main thread (${onMain})`);
+    const fromWorker = await page.evaluate(() => window.oxnote.tilesFromWorker());
+    check(fromWorker > 0, `the worker rendered ${fromWorker} PDF tiles`);
+    const inlinePage = await start(browser, errors, "&pdf=inline");
+    await pickFolder(inlinePage, notebook);
+    check((await inlinePage.evaluate(() => window.oxnote.pdfMode())) === "inline", "?pdf=inline renders inline");
+    const inlineShare = await zoomToPdf(inlinePage);
+    const inlineTiles = await inlinePage.evaluate(() => window.oxnote.viewer().tiles_rendered_inline());
+    check(inlineTiles > 0, `inline mode renders PDF tiles on the main thread (${inlineTiles})`);
+    const pct = (v) => (v * 100).toFixed(2);
+    check(
+      workerShare > inlineShare * 0.9,
+      `PDF page from the worker as inline (${pct(workerShare)} vs ${pct(inlineShare)} % inked)`,
+    );
+    await inlinePage.close();
+    await page.click("#fit");
+    await page.waitForTimeout(500);
     const before = await inked(page);
     await page.evaluate(() => window.oxnote.setTool("pen"));
     const box = await page.locator("#canvas").boundingBox();
@@ -134,11 +202,13 @@ server.listen(0, async () => {
     const after = await inked(page);
     check(after > before, `the stroke is drawn (${(before * 100).toFixed(2)} -> ${(after * 100).toFixed(2)} % inked)`);
     const changed = await page.evaluate(() => window.oxnote.viewer().changed_files());
-    check(changed.length === 1 && /\/log\/[0-9a-f-]{36}\/\d+\.jsonl$/.test(changed[0]), `edit is in this browser's log: ${changed}`);
+    const logPath = /\/log\/[0-9a-f-]{36}\/\d+\.jsonl$/;
+    check(changed.length === 1 && logPath.test(changed[0]), `edit is in this browser's log: ${changed}`);
 
     const written = await saveAndRead(page);
     const paths = Object.keys(written);
-    check(paths.length === 1 && /^log\/[0-9a-f-]{36}\/00000000\.jsonl$/.test(paths[0]), `save writes this browser's log: ${paths}`);
+    const firstSegment = /^log\/[0-9a-f-]{36}\/00000000\.jsonl$/;
+    check(paths.length === 1 && firstSegment.test(paths[0]), `save writes this browser's log: ${paths}`);
     const ops = written[paths[0]].trim().split("\n").map((l) => JSON.parse(l).op.type);
     check(ops.includes("add_strokes") || ops.includes("create_block"), `the saved log holds the stroke: ${ops}`);
     check(await page.isDisabled("#save"), "save is disabled after saving");
@@ -147,6 +217,33 @@ server.listen(0, async () => {
     const reopened = await inked(page);
     check(reopened >= after * 0.9, "the saved stroke is there after reopening the folder");
     check(reopened > before, `reopened page has more ink than before the stroke (${(reopened * 100).toFixed(2)} %)`);
+
+    // zooming fast floods the worker: tiles in flight stay capped, the page keeps answering, the PDF is drawn after
+    await zoomToPdf(page);
+    let most = 0;
+    for (let i = 0; i < 12; i++) {
+      await wheelZoom(page, 0.3 + 0.04 * i, 0.5, i % 2 ? 150 : -220);
+      most = Math.max(most, await page.evaluate(() => window.oxnote.tilesInFlight()));
+    }
+    check(most > 0 && most <= 16, `PDF tiles in flight stay capped while zooming (at most ${most})`);
+    const t0 = Date.now();
+    await page.evaluate(() => window.oxnote.viewer().zoom());
+    const answer = Date.now() - t0;
+    check(answer < 1000, `the page answers while the worker renders (${answer} ms)`);
+    await settle(page);
+    await page.click("#fit");
+    const zoomed = await zoomToPdf(page);
+    check(zoomed > 0.001, `the zoomed PDF page ends up drawn (${(zoomed * 100).toFixed(2)} % inked)`);
+
+    // another notebook opens while tiles are pending: their replies are ignored, the new page looks as before
+    await open(page, "testdata/onenote-rs/New Section Group", true);
+    const dropped = await page.evaluate(() => window.oxnote.ticketsDropped());
+    check(dropped > 0, `tiles were pending when the next notebook opened (${dropped})`);
+    const switched = await inked(page);
+    check(
+      Math.abs(switched - onenote) <= onenote * 0.1,
+      `stale PDF tiles stay off the next notebook (${(switched * 100).toFixed(2)} vs ${(onenote * 100).toFixed(2)} %)`,
+    );
 
     if (shots) await page.screenshot({ path: path.join(shots, "smoke.png") });
     check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);

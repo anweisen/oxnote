@@ -2,8 +2,9 @@
 //! Rust and tested natively; the `Viewer` that `web/main.js` drives exists on wasm32 only.
 
 pub mod notebook;
+pub mod tiles;
 #[cfg(target_arch = "wasm32")]
 mod viewer;
 
 #[cfg(target_arch = "wasm32")]
-pub use viewer::Viewer;
+pub use viewer::{PdfRenderer, RenderedTile, Viewer};

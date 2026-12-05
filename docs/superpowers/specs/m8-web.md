@@ -27,8 +27,14 @@ inserting files, PDF replace.
 - **Files in memory:** the browser hands over every file of the picked folder; an `oxnote.json` among them makes it a
   notebook folder (a `Store` over `MemoryStorage`, read-only), otherwise the OneNote importer's `import_files`. Nothing
   is uploaded anywhere.
-- **PDF tiles inline with a time budget:** each frame renders requested tiles until about 8 ms are used, the rest wait
-  for the next frame (`pdf_tile_unavailable`). A Web Worker pool can replace this later without touching the canvas.
+- **PDF tiles in a worker, inline as fallback:** `web/pdf-worker.js` (a module worker with its own copy of the wasm
+  module, `PdfRenderer`) renders tiles off the page's thread. After each frame the page takes the missing tiles
+  (`take_tile_requests`, JSON with a ticket each), sends every PDF once per notebook (`pdf_bytes`) and the render
+  jobs, and hands replies back (`set_tile`, `tile_failed`, `tile_unavailable`). At most 16 tiles are in flight; the
+  rest go back to the canvas as unavailable and are asked for again while still visible, so zooming fast does not
+  queue tiles for zoom levels no longer shown. `open()` clears the tickets, so replies for the previous notebook are
+  ignored. Without a worker (it fails to load, or `?pdf=inline`) each frame renders tiles inline until about 8 ms are
+  used, the rest wait for the next frame (`pdf_tile_unavailable`). Both paths render through `tiles::TileRenderer`.
 - **No clock from std:** `std::time::Instant` panics on wasm32-unknown-unknown; time comes from
   `performance.now()`.
 
@@ -46,6 +52,13 @@ impl Viewer {
   pub fn zoom_at(&mut self, factor: f32, x_px: f32, y_px: f32);
   pub fn fit_width(&mut self);
   pub fn frame(&mut self) -> bool; // draws; true while it wants another frame (PDF tiles, image uploads)
+  // PDF tiles in the worker
+  pub fn set_pdf_worker(&mut self, on: bool);
+  pub fn take_tile_requests(&mut self) -> String; // [{ticket, asset, index, scale, x, y, w, h}]
+  pub fn pdf_bytes(&self, asset: &str) -> Option<Vec<u8>>;
+  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: Vec<u8>);
+  pub fn tile_failed(&mut self, ticket: u32);
+  pub fn tile_unavailable(&mut self, ticket: u32);
 }
 ```
 
@@ -56,8 +69,10 @@ Static files in `web/` (`index.html`, `main.js`); `sh scripts/build-web.sh` buil
 ## Tests
 
 - CI builds `oxnote-web` for wasm32 and runs `wasm-bindgen` on it.
-- Rust unit tests for the platform-independent parts (tree JSON, file classification, view math) run natively.
+- Rust unit tests for the platform-independent parts (tree JSON, file classification, view math, PDF tiles and
+  tickets in `tiles.rs`) run natively.
 - CI job `web` (Playwright, user-approved test tooling): builds the viewer, makes a notebook folder with the CLI
   (import + `insert-pdf`) and runs `web/test/smoke.js` in headless Chromium (WebGL2 on SwiftShader): both notebook
-  kinds open and draw, a pen stroke shows and lands in this browser's log, no page errors. Pixels are measured on
-  screenshots (a WebGL canvas cannot be read back after present).
+  kinds open and draw, PDF tiles come from the worker and look as with `?pdf=inline`, tiles in flight stay capped
+  under a zoom flood, replies for a notebook opened before are ignored, a pen stroke shows and lands in this
+  browser's log, no page errors. Pixels are measured on screenshots (a WebGL canvas cannot be read back after present).

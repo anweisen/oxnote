@@ -1,19 +1,19 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
-use std::collections::HashMap;
-
 use oxnote_canvas::{Canvas, CanvasOptions, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, Tool};
-use oxnote_pdf::{PdfFile, RenderRequest};
 use oxnote_store::MemoryStorage;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
 use crate::notebook::{Opened, open_files, tree};
+use crate::tiles::{TicketBook, TileRenderer};
 
 /// Time per frame for rendering PDF tiles on the main thread; the rest waits for the next frame.
 const PDF_BUDGET_MS: f64 = 8.0;
+/// Tiles handed to the PDF worker and not answered yet; more wait in the canvas.
+const MAX_TILES_IN_FLIGHT: usize = 16;
 const FIT_MARGIN_PT: f32 = 18.0;
 
 fn now_ms() -> f64 {
@@ -38,8 +38,12 @@ pub struct Viewer {
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
   bounds: Option<Rect>,
-  /// `None`: not a PDF the renderer reads.
-  pdf: HashMap<AssetId, Option<Box<dyn PdfFile>>>,
+  /// PDFs opened for inline tiles, by asset id.
+  pdf: TileRenderer,
+  /// Tiles the PDF worker renders (`set_pdf_worker(true)`), by ticket.
+  tickets: TicketBook,
+  pdf_worker: bool,
+  tiles_inline: u32,
   /// `None`: the hand.
   tool: Option<Tool>,
   error: Option<String>,
@@ -113,7 +117,10 @@ impl Viewer {
       opened: None,
       pages: Vec::new(),
       bounds: None,
-      pdf: HashMap::new(),
+      pdf: TileRenderer::default(),
+      tickets: TicketBook::default(),
+      pdf_worker: false,
+      tiles_inline: 0,
       tool: None,
       error: None,
     })
@@ -141,7 +148,8 @@ impl Viewer {
     let (rows, pages) = tree(&opened.editor.notebook());
     self.opened = Some(opened);
     self.pages = pages;
-    self.pdf.clear();
+    self.pdf = TileRenderer::default();
+    self.tickets.clear();
     if !self.pages.is_empty() {
       self.show_page(0);
     }
@@ -286,6 +294,9 @@ impl Viewer {
     let target = frame.texture.create_view(&Default::default());
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
     self.queue.present(frame);
+    if self.pdf_worker {
+      return self.canvas.is_loading();
+    }
     let more_tiles = self.render_pdf_tiles();
     more_tiles || self.canvas.is_loading()
   }
@@ -384,6 +395,88 @@ fn overlay(editor: &mut Editor<MemoryStorage>) -> Vec<Stroke> {
   out
 }
 
+/// One tile for the PDF worker (`take_tile_requests`).
+#[derive(serde::Serialize)]
+struct TileJob {
+  ticket: u32,
+  asset: String,
+  index: u32,
+  scale: f32,
+  x: f32,
+  y: f32,
+  w: f32,
+  h: f32,
+}
+
+/// PDF tiles: inline within a time budget per frame, or handed to a Web Worker (`web/pdf-worker.js`) by ticket.
+#[wasm_bindgen]
+impl Viewer {
+  /// Whether PDF tiles go to the page's worker (`take_tile_requests`) instead of being rendered in `frame`.
+  pub fn set_pdf_worker(&mut self, on: bool) {
+    self.pdf_worker = on;
+  }
+
+  /// Tiles the last frame was missing, as JSON `[{ticket, asset, index, scale, x, y, w, h}]`, at most
+  /// `MAX_TILES_IN_FLIGHT` unanswered at a time; the rest are asked for again in a later frame.
+  pub fn take_tile_requests(&mut self) -> String {
+    let requests = self.canvas.take_pdf_requests();
+    let mut jobs = Vec::new();
+    for r in requests {
+      if self.tickets.in_flight() >= MAX_TILES_IN_FLIGHT {
+        self.canvas.pdf_tile_unavailable(r.key);
+        continue;
+      }
+      jobs.push(TileJob {
+        ticket: self.tickets.issue(r.key),
+        asset: r.asset.to_string(),
+        index: r.index,
+        scale: r.scale,
+        x: r.region.origin.x,
+        y: r.region.origin.y,
+        w: r.region.size.width,
+        h: r.region.size.height,
+      });
+    }
+    serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".into())
+  }
+
+  /// The bytes of asset `asset` (a uuid) of the open notebook, if it has them.
+  pub fn pdf_bytes(&self, asset: &str) -> Option<Vec<u8>> {
+    let id = AssetId(uuid::Uuid::parse_str(asset).ok()?);
+    let opened = self.opened.as_ref()?;
+    let hash = opened.editor.state().assets.get(&id)?.hash;
+    Some(opened.assets().asset_bytes(&hash)?.into_owned())
+  }
+
+  /// The worker rendered `ticket`: RGBA8 rows of `width` x `height` pixels. Unknown tickets are ignored.
+  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: Vec<u8>) {
+    if let Some(key) = self.tickets.take(ticket) {
+      self
+        .canvas
+        .set_pdf_tile(&self.device, &self.queue, key, (width, height), &rgba);
+    }
+  }
+
+  /// The worker could not render `ticket`; the tile is not asked for again.
+  pub fn tile_failed(&mut self, ticket: u32) {
+    if let Some(key) = self.tickets.take(ticket) {
+      self.canvas.pdf_tile_failed(key);
+    }
+  }
+
+  /// `ticket` could not be rendered yet (its PDF is missing); the tile is asked for again in a later frame.
+  pub fn tile_unavailable(&mut self, ticket: u32) {
+    if let Some(key) = self.tickets.take(ticket) {
+      self.canvas.pdf_tile_unavailable(key);
+    }
+  }
+
+  /// Tiles rendered on the main thread so far (tests).
+  pub fn tiles_rendered_inline(&self) -> u32 {
+    self.tiles_inline
+  }
+}
+
 impl Viewer {
   /// Renders the tiles the last frame asked for until the time budget is used; returns whether some wait.
   fn render_pdf_tiles(&mut self) -> bool {
@@ -391,7 +484,6 @@ impl Viewer {
     if requests.is_empty() {
       return false;
     }
-    let Some(opened) = &self.opened else { return false };
     let start = now_ms();
     let mut rendered_any = false;
     for r in &requests {
@@ -399,26 +491,85 @@ impl Viewer {
         self.canvas.pdf_tile_unavailable(r.key);
         continue;
       }
-      let file = self.pdf.entry(r.asset).or_insert_with(|| {
-        let hash = opened.editor.state().assets.get(&r.asset)?.hash;
-        let bytes = opened.assets().asset_bytes(&hash)?;
-        oxnote_pdf::open(bytes.into_owned()).ok()
-      });
-      let request = RenderRequest {
-        scale: r.scale,
-        region: Some(r.region),
-        background: [255, 255, 255, 255],
-      };
-      match file.as_ref().map(|f| f.render(r.index, &request)) {
-        Some(Ok(b)) => {
+      let asset = r.asset.to_string();
+      if !self.pdf.has(&asset) {
+        let Some(bytes) = self.pdf_bytes(&asset) else {
+          self.canvas.pdf_tile_failed(r.key);
+          continue;
+        };
+        self.pdf.open(&asset, bytes);
+      }
+      match self.pdf.render(&asset, r.index, r.scale, r.region) {
+        Ok(b) => {
           self
             .canvas
             .set_pdf_tile(&self.device, &self.queue, r.key, (b.width, b.height), &b.rgba);
+          self.tiles_inline = self.tiles_inline.wrapping_add(1);
           rendered_any = true;
         }
-        _ => self.canvas.pdf_tile_failed(r.key),
+        Err(_) => self.canvas.pdf_tile_failed(r.key),
       }
     }
     true
+  }
+}
+
+/// Renders PDF tiles off the main thread: `web/pdf-worker.js` holds one.
+#[wasm_bindgen]
+pub struct PdfRenderer(TileRenderer);
+
+#[wasm_bindgen]
+pub struct RenderedTile(oxnote_pdf::Bitmap);
+
+#[wasm_bindgen]
+impl RenderedTile {
+  pub fn width(&self) -> u32 {
+    self.0.width
+  }
+
+  pub fn height(&self) -> u32 {
+    self.0.height
+  }
+
+  pub fn rgba(&self) -> Vec<u8> {
+    self.0.rgba.clone()
+  }
+}
+
+#[wasm_bindgen]
+impl PdfRenderer {
+  #[wasm_bindgen(constructor)]
+  #[allow(clippy::new_without_default)]
+  pub fn new() -> PdfRenderer {
+    PdfRenderer(TileRenderer::default())
+  }
+
+  /// Opens `bytes` as the PDF of `asset`; false if they are not readable.
+  pub fn open(&mut self, asset: &str, bytes: Vec<u8>) -> bool {
+    self.0.open(asset, bytes)
+  }
+
+  pub fn has(&self, asset: &str) -> bool {
+    self.0.has(asset)
+  }
+
+  /// Page `index` of `asset`, the PDF-point region (`x`, `y`, `w`, `h`) at `scale` pixels per point. Errors are
+  /// `not open` or `failed`.
+  #[allow(clippy::too_many_arguments)]
+  pub fn render(
+    &self,
+    asset: &str,
+    index: u32,
+    scale: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+  ) -> Result<RenderedTile, JsValue> {
+    self
+      .0
+      .render(asset, index, scale, Rect::new(x, y, w, h))
+      .map(RenderedTile)
+      .map_err(|e| JsValue::from_str(e.as_str()))
   }
 }

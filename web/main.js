@@ -11,6 +11,13 @@ let selected = -1;
 let pending = false;
 // the folder picked with showDirectoryPicker, which saving writes into
 let folder = null;
+// renders PDF tiles off this thread (null: inline in frame()); assets it has for the open notebook; tickets sent
+let worker = null;
+const workerAssets = new Set();
+const workerTickets = new Map();
+let workerTiles = 0;
+// tickets still with the worker when another notebook opened (tests)
+let ticketsDropped = 0;
 
 function size() {
   const dpr = window.devicePixelRatio || 1;
@@ -26,8 +33,65 @@ function redraw() {
   pending = true;
   requestAnimationFrame(() => {
     pending = false;
-    if (viewer.frame()) redraw();
+    const more = viewer.frame();
+    if (worker) sendTiles();
+    if (more) redraw();
   });
+}
+
+// hands the tiles the last frame was missing to the worker, with each PDF once per notebook
+function sendTiles() {
+  for (const t of JSON.parse(viewer.take_tile_requests())) {
+    if (!workerAssets.has(t.asset)) {
+      const bytes = viewer.pdf_bytes(t.asset);
+      if (!bytes) {
+        viewer.tile_unavailable(t.ticket);
+        continue;
+      }
+      worker.postMessage({ type: "open", asset: t.asset, bytes }, [bytes.buffer]);
+      workerAssets.add(t.asset);
+    }
+    workerTickets.set(t.ticket, t.asset);
+    worker.postMessage({ type: "render", ...t });
+  }
+}
+
+function tileDone({ data }) {
+  const asset = workerTickets.get(data.ticket);
+  workerTickets.delete(data.ticket);
+  if (data.rgba) {
+    workerTiles++;
+    viewer.set_tile(data.ticket, data.width, data.height, data.rgba);
+  } else if (data.error === "not open") {
+    workerAssets.delete(asset);
+    viewer.tile_unavailable(data.ticket);
+  } else viewer.tile_failed(data.ticket);
+  redraw();
+}
+
+// the worker did not load or died: tiles render inline from now on, the ones it had are asked for again
+function workerFailed(e) {
+  if (!worker) return;
+  console.warn("PDF worker failed, rendering PDF tiles inline", e.message ?? e);
+  worker.terminate();
+  worker = null;
+  viewer.set_pdf_worker(false);
+  for (const ticket of workerTickets.keys()) viewer.tile_unavailable(ticket);
+  workerTickets.clear();
+  redraw();
+}
+
+function startWorker() {
+  if (new URLSearchParams(location.search).get("pdf") === "inline") return;
+  try {
+    worker = new Worker(new URL("./pdf-worker.js", import.meta.url), { type: "module" });
+  } catch (e) {
+    console.warn("no PDF worker, rendering PDF tiles inline", e);
+    return;
+  }
+  worker.onmessage = tileDone;
+  worker.onerror = workerFailed;
+  viewer.set_pdf_worker(true);
 }
 
 function select(index) {
@@ -67,10 +131,15 @@ async function open(files) {
   }
   try {
     const rows = JSON.parse(viewer.open());
+    // a new notebook: the worker gets its PDFs again, replies to old tickets are ignored by the viewer
+    workerAssets.clear();
+    ticketsDropped += workerTickets.size;
+    workerTickets.clear();
     showTree(rows);
     $("hint").hidden = true;
     const pages = rows.filter((r) => r.page !== null).length;
-    status(`${pages} pages, ${viewer.warnings()} warnings, opened in ${Math.round(performance.now() - t0)} ms | ${viewer.backend()}`);
+    const ms = Math.round(performance.now() - t0);
+    status(`${pages} pages, ${viewer.warnings()} warnings, opened in ${ms} ms | ${viewer.backend()}`);
     selected = pages > 0 ? 0 : -1;
     if (selected >= 0) select(0);
   } catch (e) {
@@ -289,9 +358,18 @@ async function main() {
   viewer.resize(canvas.width, canvas.height, window.devicePixelRatio || 1);
   viewer.set_device(deviceId());
   status(`ready | ${viewer.backend()}`);
+  startWorker();
   input();
   // the page's own hook for tests: window.oxnote.open([{path, file}])
-  window.oxnote = { open, viewer: () => viewer, setTool };
+  window.oxnote = {
+    open,
+    viewer: () => viewer,
+    setTool,
+    pdfMode: () => (worker ? "worker" : "inline"),
+    tilesInFlight: () => workerTickets.size,
+    tilesFromWorker: () => workerTiles,
+    ticketsDropped: () => ticketsDropped,
+  };
 }
 
 main();
