@@ -67,7 +67,7 @@ The crates.io 0.2.2 release still has the old layout: its dependencies list `bla
 
 **Verdict: CONFIRMED** that it runs GPUI on iOS and Android; early and without Pencil data.
 
-- crates.io: `gpui-mobile` **0.1.0, published 2026-03-03**, the only release. Repo https://github.com/itsbalamurali/gpui-mobile (578 stars, last push 2026-11-30, not archived), description "Mobile platform support for GPUI — iOS (wgpu/Metal) and Android (wgpu/Vulkan)".
+- crates.io: `gpui-mobile` **0.1.0, published 2026-03-03**, the only release. Repo https://github.com/itsbalamurali/gpui-mobile (578 stars, last push 2026-11-30, not archived), described as mobile platform support for GPUI on iOS (wgpu/Metal) and Android (wgpu/Vulkan).
 - README: "Implements the `gpui::Platform` trait for mobile targets"; iOS "Metal via wgpu", CoreText; Android "Vulkan/GL via wgpu", cosmic-text; iOS 13.0+, Android API 26+ arm64 (armv7/x86_64 "Untested").
 - Builds against `gpui = { package = "gpui-pre", version = "=0.3.12" }`, i.e. the third-party snapshot, not official `gpui`.
 - Maturity: `TODO.md` lists open basics (API UX, assistive technologies, navigation, assets).
