@@ -90,8 +90,9 @@ One JSON object per line:
   `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*` or `set_notebook` field,
   named as in the op JSON, whose value came from a concurrent op; one per field; bookkeeping timestamps such as
   `update_page.modified_ms` and creates are not tracked),
-  `delete_won` (an op on an item deleted by a concurrent delete, or a delete of an item whose last update or
-  `text_update` was concurrent; the winner is the delete), `text_merged` (a `text_update` on a block whose previous
+  `delete_won` (an op on an item deleted by a concurrent delete, or a delete of an item whose last update,
+  `text_update`, stroke op or block create was concurrent; ops on the blocks of a deleted page count for the page;
+  the winner is the delete), `text_merged` (a `text_update` on a block whose previous
   `text_update` was concurrent). Item = the id the op names (the notebook id for `set_notebook`); otherwise the winner
   is the later op in total order. The newest 200 are kept plus a total count; a full replay starts over. Snapshots
   carry the last writers and the `seen` maps but not the list, so conflicts among ops a snapshot covers are not

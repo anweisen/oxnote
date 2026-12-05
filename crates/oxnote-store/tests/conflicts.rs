@@ -537,6 +537,134 @@ fn edit_on_concurrently_deleted_page_is_delete_won() {
   }
 }
 
+fn add_strokes(block: oxnote_core::BlockId) -> Op {
+  Op::AddStrokes {
+    block,
+    strokes: vec![stroke(5.0)],
+    after: None,
+    revive: false,
+  }
+}
+
+/// `pair()` plus an ink block on the page, created by `a` (seq 3, clock 3) and synced to `b`.
+fn pair_with_ink() -> (Store<MemoryStorage>, Store<MemoryStorage>, PageId, oxnote_core::BlockId) {
+  let (mut a, mut b, _, p) = pair();
+  let block = ink_block(vec![stroke(0.0)]);
+  let id = block.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block,
+    }],
+    2,
+  )
+  .unwrap();
+  sync(&a, &mut b);
+  (a, b, p, id)
+}
+
+/// Seq of the next op on `store` in the pair: `a` (device 1) wrote `written` ops, `b` none.
+fn next_seq(store: &Store<MemoryStorage>, written: u64) -> u64 {
+  if store.device() == device(1) { written + 1 } else { 1 }
+}
+
+#[test]
+fn strokes_on_concurrently_deleted_block_are_delete_won() {
+  // a's op sorts first at equal clocks: a draws and b deletes, then the reverse
+  for delete_first in [false, true] {
+    let (mut a, mut b, _, id) = pair_with_ink();
+    let (editor, deleter) = if delete_first {
+      (&mut b, &mut a)
+    } else {
+      (&mut a, &mut b)
+    };
+    editor.apply(vec![add_strokes(id)], 3).unwrap();
+    deleter.apply(vec![Op::DeleteBlock { id }], 3).unwrap();
+    let edit = key(4, editor.device(), next_seq(editor, 3));
+    let delete = key(4, deleter.device(), next_seq(deleter, 3));
+    exchange(&mut a, &mut b);
+    let expected = vec![Conflict {
+      kind: ConflictKind::DeleteWon,
+      item: id.0,
+      field: None,
+      winner: delete,
+      loser: edit,
+    }];
+    assert_eq!(conflicts(&a), expected, "delete first: {delete_first}");
+    assert_eq!(conflicts(&b), expected, "delete first: {delete_first}");
+  }
+}
+
+#[test]
+fn strokes_on_concurrently_deleted_page_are_delete_won() {
+  for delete_first in [false, true] {
+    let (mut a, mut b, p, id) = pair_with_ink();
+    let (editor, deleter) = if delete_first {
+      (&mut b, &mut a)
+    } else {
+      (&mut a, &mut b)
+    };
+    editor.apply(vec![add_strokes(id)], 3).unwrap();
+    deleter.apply(vec![Op::DeletePage { id: p }], 3).unwrap();
+    let edit = key(4, editor.device(), next_seq(editor, 3));
+    let delete = key(4, deleter.device(), next_seq(deleter, 3));
+    exchange(&mut a, &mut b);
+    let expected = vec![Conflict {
+      kind: ConflictKind::DeleteWon,
+      item: p.0,
+      field: None,
+      winner: delete,
+      loser: edit,
+    }];
+    assert_eq!(conflicts(&a), expected, "delete first: {delete_first}");
+    assert_eq!(conflicts(&b), expected, "delete first: {delete_first}");
+  }
+}
+
+#[test]
+fn new_ink_on_concurrently_deleted_page_is_delete_won() {
+  // drawing on an empty spot creates a new ink block
+  for delete_first in [false, true] {
+    let (mut a, mut b, _, p) = pair();
+    let (editor, deleter) = if delete_first {
+      (&mut b, &mut a)
+    } else {
+      (&mut a, &mut b)
+    };
+    let create = Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block: ink_block(vec![stroke(0.0)]),
+    };
+    editor.apply(vec![create], 2).unwrap();
+    deleter.apply(vec![Op::DeletePage { id: p }], 2).unwrap();
+    let edit = key(3, editor.device(), next_seq(editor, 2));
+    let delete = key(3, deleter.device(), next_seq(deleter, 2));
+    exchange(&mut a, &mut b);
+    let expected = vec![Conflict {
+      kind: ConflictKind::DeleteWon,
+      item: p.0,
+      field: None,
+      winner: delete,
+      loser: edit,
+    }];
+    assert_eq!(conflicts(&a), expected, "delete first: {delete_first}");
+    assert_eq!(conflicts(&b), expected, "delete first: {delete_first}");
+  }
+}
+
+#[test]
+fn strokes_after_a_known_delete_are_no_conflict() {
+  let (mut a, mut b, p, id) = pair_with_ink();
+  a.apply(vec![add_strokes(id)], 3).unwrap();
+  sync(&a, &mut b);
+  b.apply(vec![Op::DeletePage { id: p }], 3).unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(conflicts(&a), []);
+  assert_eq!(conflicts(&b), []);
+}
+
 #[test]
 fn concurrent_typing_is_text_merged() {
   let (mut a, mut b, _, p) = pair();

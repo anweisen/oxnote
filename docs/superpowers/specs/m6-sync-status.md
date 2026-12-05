@@ -63,6 +63,9 @@ Gaps:
     during Task 3: every edit bumps them, so they would flood the list).
   - `delete_won`: an op on a deleted item is ignored and the delete was concurrent to it, or a delete removes an item
     whose last update was concurrent to the delete. The delete is named the winner in both orders (Task 3).
+    Stroke ops and block creates count as writes of their block here (they never overwrite each other, strokes
+    merge). The content of a page counts as part of the page: a block create, update, stroke or text op on a page
+    deleted concurrently is reported on the page, in both orders (fix wave after the final review).
   - `text_merged`: a `text_update` applied to a block whose previous `text_update` came from a concurrent op (both
     kept, merged per character).
 - Conflicts are what this store instance saw while replaying (at open and on refresh), newest first, at most 200 kept

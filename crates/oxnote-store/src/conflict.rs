@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use oxnote_core::BlockContent;
+use oxnote_core::{BlockContent, BlockId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -28,6 +28,9 @@ pub(crate) struct ConflictTracker {
   /// Last `text_update` of a block.
   #[serde(default)]
   texts: HashMap<Uuid, OrderKey>,
+  /// Last create or stroke op of a block: these never overwrite each other but lose to a concurrent delete.
+  #[serde(default)]
+  writes: HashMap<Uuid, OrderKey>,
   /// First delete of an item.
   #[serde(default)]
   deletes: HashMap<Uuid, OrderKey>,
@@ -136,23 +139,46 @@ impl ConflictTracker {
         anchor,
         pos,
         content,
-      } => self.update(
-        key,
-        id.0,
-        state.blocks.contains_key(id),
-        &[
-          ("position", position.is_some()),
-          ("size", size.is_some()),
-          ("anchor", anchor.is_some()),
-          ("pos", pos.is_some()),
-          ("content", content.is_some()),
-        ],
-      ),
+      } => {
+        if self.page_lost(key, *id, state) {
+          return;
+        }
+        self.update(
+          key,
+          id.0,
+          state.blocks.contains_key(id),
+          &[
+            ("position", position.is_some()),
+            ("size", size.is_some()),
+            ("anchor", anchor.is_some()),
+            ("pos", pos.is_some()),
+            ("content", content.is_some()),
+          ],
+        )
+      }
       Op::DeleteEntry { id } => self.delete(key, *id, state.entries.contains_key(id)),
-      Op::DeletePage { id } => self.delete(key, id.0, state.pages.contains_key(id)),
+      Op::DeletePage { id } => {
+        // ink and text on the page are lost with it: their last write counts as an edit of the page
+        let blocks: Vec<_> = state
+          .blocks
+          .iter()
+          .filter(|(_, b)| b.page == *id)
+          .map(|(b, _)| b.0)
+          .collect();
+        let last = blocks.iter().filter_map(|b| self.last_write(*b)).max();
+        for b in blocks {
+          self.forget(b);
+        }
+        self.delete_with(key, id.0, state.pages.contains_key(id), last);
+      }
       Op::DeleteBlock { id } => self.delete(key, id.0, state.blocks.contains_key(id)),
+      Op::CreateBlock { page, block, .. } => {
+        if !self.lost_to_delete(key, page.0) && !self.deletes.contains_key(&block.id.0) {
+          self.writes.insert(block.id.0, key);
+        }
+      }
       Op::TextUpdate { block, .. } => {
-        if self.lost_to_delete(key, block.0) {
+        if self.lost_to_delete(key, block.0) || self.page_lost(key, *block, state) {
           return;
         }
         let is_text = state
@@ -163,9 +189,7 @@ impl ConflictTracker {
           self.report(ConflictKind::TextMerged, block.0, None, key, prev);
         }
       }
-      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
-        self.lost_to_delete(key, block.0);
-      }
+      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => self.strokes(key, *block, state),
       _ => {}
     }
   }
@@ -227,14 +251,46 @@ impl ConflictTracker {
     }
   }
 
+  /// True if `block` lies on a deleted page (the op only changes hidden content); reports it on the page when the
+  /// delete was concurrent to the op.
+  fn page_lost(&mut self, key: OrderKey, block: BlockId, state: &State) -> bool {
+    state
+      .blocks
+      .get(&block)
+      .is_some_and(|b| self.lost_to_delete(key, b.page.0))
+  }
+
+  fn strokes(&mut self, key: OrderKey, block: BlockId, state: &State) {
+    if !self.lost_to_delete(key, block.0) && !self.page_lost(key, block, state) && state.blocks.contains_key(&block) {
+      self.writes.insert(block.0, key);
+    }
+  }
+
+  fn forget(&mut self, item: Uuid) {
+    self.fields.remove(&item);
+    self.texts.remove(&item);
+    self.writes.remove(&item);
+  }
+
+  /// The last write of any kind to `item`.
+  fn last_write(&self, item: Uuid) -> Option<OrderKey> {
+    let fields = self.fields.get(&item).into_iter().flat_map(|f| f.values().copied());
+    fields
+      .chain(self.texts.get(&item).copied())
+      .chain(self.writes.get(&item).copied())
+      .max()
+  }
+
   fn delete(&mut self, key: OrderKey, item: Uuid, exists: bool) {
-    let fields = self.fields.remove(&item);
-    let text = self.texts.remove(&item);
-    if exists {
-      let last = fields.iter().flat_map(|f| f.values().copied()).chain(text).max();
-      if let Some(last) = last {
-        self.report(ConflictKind::DeleteWon, item, None, key, last);
-      }
+    self.delete_with(key, item, exists, None);
+  }
+
+  /// `also`: a last write that counts as an edit of `item` (the content of a page).
+  fn delete_with(&mut self, key: OrderKey, item: Uuid, exists: bool, also: Option<OrderKey>) {
+    let last = self.last_write(item).max(also);
+    self.forget(item);
+    if exists && let Some(last) = last {
+      self.report(ConflictKind::DeleteWon, item, None, key, last);
     }
     self.deletes.entry(item).or_insert(key);
   }
