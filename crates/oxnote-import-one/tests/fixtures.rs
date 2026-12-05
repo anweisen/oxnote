@@ -221,6 +221,20 @@ fn printout_becomes_pdf_document() {
   assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
 }
 
+/// The canvas scales a PDF page into its block by the page's own size; without it the page was drawn at 1 pt per
+/// point, larger than the printout image and the ink on it whenever OneNote shows the printout smaller (issue #1).
+#[test]
+fn printout_pages_carry_the_pdf_page_size() {
+  let imp = import("joplin-converter/Printout.one");
+  let doc = &imp.notebook.documents[0];
+  let bytes = imp.assets.get(&imp.notebook.asset(doc.asset).unwrap().hash).unwrap();
+  let file = oxnote_pdf::open(bytes.to_vec()).unwrap();
+  let sizes: Vec<_> = doc.pages.iter().map(|p| p.size).collect();
+  let expected: Vec<_> = doc.pages.iter().map(|p| file.page_size(p.source_index).ok()).collect();
+  assert!(expected.iter().all(Option::is_some), "{expected:?}");
+  assert_eq!(sizes, expected);
+}
+
 #[test]
 fn export_all_formats() {
   for (rel, expect_svg) in [

@@ -3972,6 +3972,7 @@ dependencies = [
  "onenote_parser",
  "oxnote-core",
  "oxnote-export",
+ "oxnote-pdf",
  "serde_json",
  "thiserror 2.0.21",
  "typed-path",

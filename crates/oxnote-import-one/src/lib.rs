@@ -16,6 +16,7 @@ mod files;
 mod ink;
 mod printout;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +26,7 @@ use onenote_parser::section::{Section as OneSection, SectionEntry as OneEntry};
 use oxnote_core::asset::sniff_media_type;
 use oxnote_core::{
   AssetId, AssetStore, Color, MemoryAssetStore, Notebook, NotebookId, Page, PageId, Section, SectionEntry,
-  SectionGroup, SectionGroupId, SectionId,
+  SectionGroup, SectionGroupId, SectionId, Size,
 };
 use uuid::Uuid;
 
@@ -383,6 +384,8 @@ pub(crate) struct Importer {
   pub warnings: Vec<Warning>,
   /// Section files that could not be read, kept to report them when nothing else was readable.
   failures: Vec<ImportError>,
+  /// Page sizes of attached PDFs (empty for an unreadable one), read once per PDF.
+  pdf_sizes: HashMap<AssetId, Vec<Option<Size>>>,
 }
 
 impl Importer {
@@ -394,7 +397,20 @@ impl Importer {
       store: MemoryAssetStore::new(),
       warnings: Vec::new(),
       failures: Vec::new(),
+      pdf_sizes: HashMap::new(),
     }
+  }
+
+  /// The page sizes of the PDF `asset`, in points.
+  pub(crate) fn pdf_page_sizes(&mut self, asset: AssetId) -> &[Option<Size>] {
+    let (notebook, store) = (&self.notebook, &self.store);
+    self.pdf_sizes.entry(asset).or_insert_with(|| {
+      let bytes = notebook.asset(asset).and_then(|a| store.get(&a.hash));
+      match bytes.map(|b| oxnote_pdf::open(b.to_vec())) {
+        Some(Ok(file)) => (0..file.page_count()).map(|i| file.page_size(i).ok()).collect(),
+        _ => Vec::new(),
+      }
+    })
   }
 
   fn finish(self) -> Import {

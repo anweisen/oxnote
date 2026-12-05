@@ -91,6 +91,10 @@ impl PageCtx<'_> {
     if let Some(r) = doc.page_ref(index) {
       return r;
     }
+    // the canvas fits the PDF page into the printout's box by the page's own size
+    let size = self.imp.pdf_page_sizes(asset).get(index as usize).copied().flatten();
+    let docs = &mut self.imp.notebook.documents;
+    let doc = docs.iter_mut().find(|d| d.asset == asset).expect("found above");
     let id = PdfPageId::derived(doc.id.0, &index.to_le_bytes());
     let pos = doc.pages.partition_point(|p| p.source_index < index);
     doc.pages.insert(
@@ -98,7 +102,7 @@ impl PageCtx<'_> {
       PdfPage {
         id,
         source_index: index,
-        size: None,
+        size,
       },
     );
     PdfPageRef {
