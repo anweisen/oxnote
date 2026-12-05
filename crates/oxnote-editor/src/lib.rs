@@ -8,6 +8,7 @@
 mod change;
 mod editor;
 mod geom;
+pub mod route;
 mod text;
 mod textbox;
 

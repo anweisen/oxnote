@@ -12,6 +12,7 @@ use gpui::{
   WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
 };
 use oxnote_core::{BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, Notebook, Stroke, StrokeId};
+use oxnote_editor::route::TouchMode;
 use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
 use oxnote_store::{StoreError, SyncStatus};
 
@@ -610,8 +611,33 @@ impl Viewer {
           self.inking = false;
           self.edit(cx, |ed| ed.pointer_cancel());
         }
+        PenEvent::View { dx, dy, factor, at } => {
+          let scale = pen.view().map_or(oxnote_canvas::PX_PER_PT, |v| v.scale);
+          self.view.pan(dx, dy, scale);
+          self.view.zoom_at(factor, at, scale);
+          self.redraw = true;
+          cx.notify();
+        }
+        PenEvent::PenSeen => {
+          crate::pen::save_touch(&pen.router.borrow());
+          cx.notify();
+        }
       }
     }
+  }
+
+  /// Flips between touch drawing and touch panning, remembered on this device.
+  fn toggle_touch(&mut self, cx: &mut Context<Self>) {
+    let Some(pen) = self.host.pen_input() else { return };
+    let mut router = pen.router.borrow_mut();
+    let mode = if router.touch_draws() {
+      TouchMode::Pan
+    } else {
+      TouchMode::Draw
+    };
+    router.set_mode(mode);
+    crate::pen::save_touch(&router);
+    cx.notify();
   }
 
   /// Tells the host's pen input what the pen does now and how ink looks.
@@ -629,7 +655,7 @@ impl Viewer {
       };
       Some(d.editor.style(ink))
     });
-    pen.set_tool(routed, style);
+    pen.set_tool(routed, self.tool.is_some(), style);
   }
 
   /// Keys while a text box is open; returns whether the key was used.
@@ -1208,6 +1234,14 @@ impl Render for Viewer {
           .child(self.tool_button("t-eraser", "Eraser", Some(Tool::Eraser), cx))
           .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
           .child(self.tool_button("t-text", "Text", Some(Tool::Text), cx))
+          .when_some(self.host.pen_input(), |d, pen| {
+            let draws = pen.router.borrow().touch_draws();
+            d.child(
+              button("touch", if draws { "Touch: draw" } else { "Touch: pan" })
+                .when(draws, |b| b.bg(rgb(0x3d5a80)))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
+            )
+          })
           .child(button("insert", "Insert...").on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))))
           .child(
             button("replace-pdf", "Replace PDF...").on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
@@ -1421,6 +1455,8 @@ pub fn run(opts: Options) {
               v.open(path, cx);
             }
             if let Some(pen) = v.host.pen_input() {
+              let (mode, pen_seen) = crate::pen::load_touch();
+              pen.set_touch(mode, pen_seen);
               cx.spawn(async move |this, cx| {
                 loop {
                   pen.wait().await;

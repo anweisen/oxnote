@@ -1,10 +1,13 @@
 //! Windows: a child HWND of the GPUI window with its own DX12 surface (Mailbox), placed at the canvas bounds.
 //! GPUI elements over the canvas are cut out of the child's window region.
 //!
-//! The child owns input over the canvas. Pen contacts (`WM_POINTER`, with the coalesced history) go to the editor
-//! through [`PenInput`] while a drawing tool is active, and the stroke in progress is drawn and presented right in the
-//! window procedure, without waiting for GPUI. Mouse messages, and the pen acting as a mouse otherwise, are posted to
-//! the GPUI window with its coordinates.
+//! The child owns input over the canvas. Pen and touch (`WM_POINTER`) are routed by the [`InputRouter`] in
+//! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Contacts that draw go
+//! to the editor (with the coalesced history) while a drawing tool is active, and the stroke in progress is drawn and
+//! presented right in the window procedure, without waiting for GPUI. Mouse messages, and pen or touch acting as a
+//! mouse otherwise (the hand and text tools), are posted to the GPUI window with its coordinates.
+//!
+//! [`InputRouter`]: oxnote_editor::route::InputRouter
 
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Window};
 use oxnote_core::Rect;
+use oxnote_editor::route::{Device, Route};
 use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -22,7 +26,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Input::Pointer::{
-  GetPointerDeviceRects, GetPointerPenInfoHistory, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_PEN_INFO,
+  GetPointerDeviceRects, GetPointerInfo, GetPointerInfoHistory, GetPointerPenInfo, GetPointerPenInfoHistory,
+  GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -46,8 +51,8 @@ struct Shared {
   surface: RefCell<Option<Surface>>,
   pen: Rc<PenInput>,
   parent: std::cell::Cell<Option<HWND>>,
-  /// A pen contact is going to the editor.
-  inking: std::cell::Cell<bool>,
+  /// The pointer whose contact is going to the editor.
+  inking: std::cell::Cell<Option<u32>>,
 }
 
 thread_local! {
@@ -89,7 +94,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
   let shared = SHARED.with(|s| s.borrow().clone());
   if let Some(shared) = shared {
     match msg {
-      WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP if pen(&shared, hwnd, msg, wparam) => return LRESULT(0),
+      WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE if pointer(&shared, hwnd, msg, wparam) => {
+        return LRESULT(0);
+      }
       WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
       | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
         forward(&shared, hwnd, msg, wparam, lparam);
@@ -129,18 +136,76 @@ fn forward(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
   }
 }
 
-/// Handles a pen pointer message; false lets Windows turn it into mouse messages (pen used as a mouse).
-fn pen(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
+/// Handles a pointer message; false lets Windows turn it into mouse messages (pen or touch used as a mouse).
+fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
   let id = (wparam.0 & 0xffff) as u32;
   let mut ty = POINTER_INPUT_TYPE::default();
-  if unsafe { windows::Win32::UI::Input::Pointer::GetPointerType(id, &mut ty) }.is_err() || ty != PT_PEN {
+  if unsafe { GetPointerType(id, &mut ty) }.is_err() {
     return false;
   }
-  let inking = shared.inking.get();
-  if !inking && (msg != WM_POINTERDOWN || !shared.pen.routed()) {
+  match ty {
+    PT_PEN => pen(shared, hwnd, msg, id),
+    PT_TOUCH => touch(shared, hwnd, msg, id),
+    _ => false,
+  }
+}
+
+/// Client pixel position of a pointer.
+fn client_px(p: &POINTER_INFO, hwnd: HWND) -> (f32, f32) {
+  let mut origin = POINT::default();
+  let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
+  (
+    (p.ptPixelLocation.x - origin.x) as f32,
+    (p.ptPixelLocation.y - origin.y) as f32,
+  )
+}
+
+fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
+  let pen = &shared.pen;
+  if msg == WM_POINTERLEAVE {
+    pen.router.borrow_mut().pen_leave();
     return false;
   }
-  let Some(view) = shared.pen.view() else { return false };
+  let mut latest = POINTER_PEN_INFO::default();
+  if unsafe { GetPointerPenInfo(id, &mut latest) }.is_err() {
+    return false;
+  }
+  let info = latest.pointerInfo;
+  let flags = info.pointerFlags;
+  let t = info.dwTime as f64;
+  let first = !pen.router.borrow().pen_seen();
+  let route = match msg {
+    WM_POINTERDOWN => pen
+      .router
+      .borrow_mut()
+      .down(id, Device::Pen, client_px(&info, hwnd), t, pen.tool()),
+    WM_POINTERUPDATE if flags.contains(POINTER_FLAG_INCONTACT) && !flags.contains(POINTER_FLAG_CANCELED) => {
+      pen.router.borrow_mut().moved(id, client_px(&info, hwnd))
+    }
+    WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => {
+      pen.router.borrow_mut().pen_hover(t);
+      Route::Ignore
+    }
+    _ => pen.router.borrow_mut().up(id),
+  };
+  if first && pen.router.borrow().pen_seen() {
+    pen.push(PenEvent::PenSeen);
+  }
+  let inking = shared.inking.get() == Some(id);
+  match route {
+    // hovering: a stroke in progress keeps the messages, otherwise they move the mouse; a second pen is swallowed
+    Route::Ignore | Route::Gesture | Route::View { .. } => return inking || msg == WM_POINTERDOWN,
+    // a palm stroke that landed before the pen
+    Route::CancelThenPointer if shared.inking.get().is_some() => {
+      shared.inking.set(None);
+      pen.push(PenEvent::Cancel);
+    }
+    _ => {}
+  }
+  if !inking && (msg != WM_POINTERDOWN || !pen.routed()) {
+    return false;
+  }
+  let Some(view) = pen.view() else { return false };
   // coalesced samples since the last message, newest first
   let mut n = 0u32;
   let mut history = Vec::new();
@@ -154,39 +219,97 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
     }
   }
   if history.is_empty() {
-    let mut info = POINTER_PEN_INFO::default();
-    if unsafe { windows::Win32::UI::Input::Pointer::GetPointerPenInfo(id, &mut info) }.is_err() {
-      return false;
-    }
-    history.push(info);
+    history.push(latest);
   }
   history.reverse();
-  let latest = *history.last().expect("one sample");
   let mut origin = POINT::default();
   let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
-  let samples: Vec<Sample> = history.iter().map(|i| sample(i, origin, &view)).collect();
-  let flags = latest.pointerInfo.pointerFlags;
+  let samples: Vec<Sample> = history.iter().map(|i| pen_sample(i, origin, &view)).collect();
   let kind = if latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED | PEN_FLAG_BARREL) != 0 {
     PointerKind::Eraser
   } else {
     PointerKind::Pen
   };
+  ink(shared, &view, msg, id, kind, flags, samples)
+}
+
+/// A finger: pans and zooms, or draws like the pen, or acts as the mouse (returns false), as the router says.
+fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
+  let pen = &shared.pen;
+  let mut info = POINTER_INFO::default();
+  if msg == WM_POINTERLEAVE || unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+    return false;
+  }
+  let flags = info.pointerFlags;
+  let at = client_px(&info, hwnd);
+  let route = match msg {
+    WM_POINTERDOWN => pen
+      .router
+      .borrow_mut()
+      .down(id, Device::Touch, at, info.dwTime as f64, pen.tool()),
+    WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => pen.router.borrow_mut().moved(id, at),
+    _ => pen.router.borrow_mut().up(id),
+  };
+  match route {
+    Route::Ignore | Route::Gesture => return true,
+    Route::View { dx, dy, factor, at } => {
+      pen.push(PenEvent::View { dx, dy, factor, at });
+      return true;
+    }
+    _ => {}
+  }
+  let inking = shared.inking.get() == Some(id);
+  if !inking && (msg != WM_POINTERDOWN || !pen.routed()) {
+    return false;
+  }
+  let Some(view) = pen.view() else { return false };
+  let mut n = 0u32;
+  let mut history = Vec::new();
+  unsafe {
+    if GetPointerInfoHistory(id, &mut n, None).is_ok() && n > 0 {
+      history.resize(n as usize, POINTER_INFO::default());
+      if GetPointerInfoHistory(id, &mut n, Some(history.as_mut_ptr())).is_err() {
+        history.clear();
+      }
+      history.truncate(n as usize);
+    }
+  }
+  if history.is_empty() {
+    history.push(info);
+  }
+  history.reverse();
+  let mut origin = POINT::default();
+  let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
+  let samples = history.iter().map(|p| sample(p, origin, &view)).collect();
+  ink(shared, &view, msg, id, PointerKind::Touch, flags, samples)
+}
+
+/// Feeds a drawing contact to the editor and draws the stroke in progress.
+fn ink(
+  shared: &Shared,
+  view: &View,
+  msg: u32,
+  id: u32,
+  kind: PointerKind,
+  flags: POINTER_FLAGS,
+  samples: Vec<Sample>,
+) -> bool {
   match msg {
     WM_POINTERDOWN => {
-      shared.inking.set(true);
+      shared.inking.set(Some(id));
       shared.pen.push(PenEvent::Down(kind, samples[0]));
       if samples.len() > 1 {
         shared.pen.push(PenEvent::Move(samples[1..].to_vec()));
       }
     }
     WM_POINTERUPDATE if flags.contains(POINTER_FLAG_CANCELED) => {
-      shared.inking.set(false);
+      shared.inking.set(None);
       shared.pen.push(PenEvent::Cancel);
     }
     WM_POINTERUPDATE if flags.contains(POINTER_FLAG_INCONTACT) => shared.pen.push(PenEvent::Move(samples)),
     WM_POINTERUPDATE => return true,
     _ => {
-      shared.inking.set(false);
+      shared.inking.set(None);
       shared.pen.push(if flags.contains(POINTER_FLAG_CANCELED) {
         PenEvent::Cancel
       } else {
@@ -195,13 +318,12 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
       return true;
     }
   }
-  render_wet(shared, &view);
+  render_wet(shared, view);
   true
 }
 
-/// Pen sample in page points, sub-pixel from the himetric position where the device reports its rectangles.
-fn sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
-  let p = &info.pointerInfo;
+/// Sample in page points, sub-pixel from the himetric position where the device reports its rectangles.
+fn sample(p: &POINTER_INFO, client: POINT, view: &View) -> Sample {
   let (mut dev, mut disp) = (RECT::default(), RECT::default());
   let (x, y) = if unsafe { GetPointerDeviceRects(p.sourceDevice, &mut dev, &mut disp) }.is_ok()
     && dev.right > dev.left
@@ -217,13 +339,18 @@ fn sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
     (p.ptPixelLocation.x as f32, p.ptPixelLocation.y as f32)
   };
   let at = view.to_page(oxnote_core::Point::new(x - client.x as f32, y - client.y as f32));
+  Sample::new(at.x, at.y, p.dwTime)
+}
+
+/// Pen sample with pressure and tilt.
+fn pen_sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
   let (tx, ty) = (info.tiltX as f32, info.tiltY as f32);
   let tilted = tx != 0.0 || ty != 0.0;
   Sample {
     pressure: (info.penMask & PEN_MASK_PRESSURE != 0).then_some(info.pressure as f32 / 1024.0),
     tilt: tilted.then(|| (tx.to_radians().tan().hypot(ty.to_radians().tan())).atan()),
     azimuth: tilted.then(|| ty.atan2(tx)),
-    ..Sample::new(at.x, at.y, p.dwTime)
+    ..sample(&info.pointerInfo, client, view)
   }
 }
 
