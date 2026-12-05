@@ -129,7 +129,9 @@ All public types derive `Clone, Debug, PartialEq, Serialize` (the web passes the
 
 - Desktop: a `Sync` button in the header shows `summary()`; it opens a panel beside the canvas (a column, not an
   overlay, so the Windows child window needs no cut-out) listing `lines()`. Status is recomputed on open, after a
-  refresh that brought ops, on every poll while the panel is open or edits are paused, and after a refused edit.
+  refresh that brought ops or failed, on every poll while the panel is open or the status shows a problem (paused
+  edits included, so a late asset clears the label), when `writable()` differs from the shown status, and after a
+  refused edit.
 - Web: the same button and panel from `Viewer::sync_status()` (JSON). Files the browser fails to read at open are
   passed in as unreadable instead of aborting the open: the store reads through a `PageStorage` wrapper
   (`crates/oxnote-web/src/notebook.rs`) that answers them with an I/O error, so they are reported like unreadable

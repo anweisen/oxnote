@@ -883,6 +883,8 @@ impl Viewer {
           }
           let refreshed = doc.editor.refresh();
           let changed = matches!(refreshed, Ok(n) if n > 0);
+          let failed = refreshed.is_err();
+          let writable = doc.editor.store().map(|s| s.writable());
           match refreshed {
             Ok(0) => {}
             Ok(n) => {
@@ -892,8 +894,7 @@ impl Viewer {
             }
             Err(e) => this.status = e.to_string(),
           }
-          // while edits are paused, polling notices when this device's log can be read again
-          if changed || this.sync_open || this.sync.as_ref().is_some_and(|s| !s.writable) {
+          if sync_panel::needs_update(this.sync.as_ref(), writable, changed, failed, this.sync_open) {
             this.update_sync();
             cx.notify();
           }

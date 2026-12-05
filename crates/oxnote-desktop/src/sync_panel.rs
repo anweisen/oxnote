@@ -42,6 +42,23 @@ pub fn edit_refusal<S: Storage, C: Storage>(store: Option<&Store<S, C>>) -> Opti
     .map(|_| StoreError::OwnLogUnreadable.to_string())
 }
 
+/// Whether a folder poll recomputes the cached status. `writable`: the store's `writable()` now (`None` without a
+/// store).
+pub fn needs_update(
+  cached: Option<&SyncStatus>,
+  writable: Option<bool>,
+  changed: bool,
+  refresh_failed: bool,
+  panel_open: bool,
+) -> bool {
+  // a shown problem can resolve, or the own log turn unreadable, without new ops; paused edits are a problem too
+  let stale = match cached {
+    Some(s) => s.problems() > 0 || writable != Some(s.writable),
+    None => writable.is_some(),
+  };
+  changed || refresh_failed || panel_open || stale
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -106,6 +123,26 @@ mod tests {
     assert_eq!(rows[1].text, "edits paused: this device's log cannot be read");
     assert_eq!(rows[1].color, 0xe5a50a);
     assert_eq!(label(Some(&s)), "Sync: 1 sync problem");
+  }
+
+  #[test]
+  fn poll_recomputes_while_a_problem_shows() {
+    let clean = status(vec![device(true)]);
+    let mut problem = clean.clone();
+    problem.unreadable.push(Unreadable {
+      path: "assets/ab/x".into(),
+      error: "denied".into(),
+    });
+    // nothing changed and the panel is closed: a clean status stays cached
+    assert!(!needs_update(Some(&clean), Some(true), false, false, false));
+    // a shown problem may resolve without new ops (an asset arrives later)
+    assert!(needs_update(Some(&problem), Some(true), false, false, false));
+    // the own log turned unreadable while the panel was closed
+    assert!(needs_update(Some(&clean), Some(false), false, false, false));
+    // a failed refresh
+    assert!(needs_update(Some(&clean), Some(true), false, true, false));
+    assert!(needs_update(Some(&clean), Some(true), true, false, false));
+    assert!(needs_update(Some(&clean), Some(true), false, false, true));
   }
 
   fn store(storage: MemoryStorage, device: Uuid) -> Store<MemoryStorage> {
