@@ -12,8 +12,12 @@ use uuid::Uuid;
 
 /// Two replicas that share a section with one page and exchanged everything.
 fn pair() -> (Store<MemoryStorage>, Store<MemoryStorage>, SectionId, PageId) {
-  let mut a = replica(device(1));
-  let mut b = replica(device(2));
+  pair_of(device(1), device(2))
+}
+
+fn pair_of(da: Uuid, db: Uuid) -> (Store<MemoryStorage>, Store<MemoryStorage>, SectionId, PageId) {
+  let mut a = replica(da);
+  let mut b = replica(db);
   let s = SectionId::new();
   let p = PageId::new();
   a.apply(
@@ -447,7 +451,9 @@ fn seen_written(store: &Store<MemoryStorage>) -> Vec<Option<BTreeMap<Uuid, u64>>
 
 #[test]
 fn concurrent_title_edits_report_one_overwrite() {
-  let (mut a, mut b, _, p) = pair();
+  // ids that differ in their first 8 hex digits, so the Info line tells winner from loser
+  let (d1, d2) = (Uuid::from_u128(1 << 96 | 1), Uuid::from_u128(2 << 96 | 2));
+  let (mut a, mut b, _, p) = pair_of(d1, d2);
   a.apply(vec![retitle(p, "from a")], 2).unwrap();
   b.apply(vec![retitle(p, "from b")], 2).unwrap();
   exchange(&mut a, &mut b);
@@ -455,8 +461,8 @@ fn concurrent_title_edits_report_one_overwrite() {
     kind: ConflictKind::Overwritten,
     item: p.0,
     field: Some("title".into()),
-    winner: key(3, device(2), 1),
-    loser: key(3, device(1), 3),
+    winner: key(3, d2, 1),
+    loser: key(3, d1, 3),
   }];
   assert_eq!(conflicts(&a), expected);
   assert_eq!(conflicts(&b), expected);
@@ -466,7 +472,7 @@ fn concurrent_title_edits_report_one_overwrite() {
   let short = &p.0.simple().to_string()[..8];
   assert_eq!(
     info[0].text,
-    format!("edited on two devices, later edit kept on {short} title: device 00000000 over device 00000000")
+    format!("edited on two devices, later edit kept on {short} title: device 00000002 over device 00000001")
   );
 }
 
