@@ -29,7 +29,7 @@ tracker: read this file instead, and change it in the same commit as the work.
 | M3 Read-only viewer | closed 2026-12-04 | `specs/m3-viewer.md` |
 | M4 Ink + editor | closed 2026-12-05 | `specs/m4-editor.md` |
 | M5 PDF documents | closed 2026-12-04 | `specs/m5-pdf.md` |
-| M6 Sync | final review pending | `specs/m6-sync-status.md`, `plans/m6-sync-status.md` |
+| M6 Sync | closed 2026-12-05 | `specs/m6-sync-status.md`, `plans/m6-sync-status.md` |
 | M7 iPad app | not started, needs a Mac | none yet |
 | M8 Web viewer | closed 2026-12-05 | `specs/m8-web.md`, `plans/m8-web-finish.md` |
 | M9 Import fidelity | open | none yet (items below) |
@@ -38,7 +38,7 @@ tracker: read this file instead, and change it in the same commit as the work.
 | M12 Sync follow-ups | open | none yet (items below) |
 | M13 Import coverage | open, after M9 | none yet (items below) |
 
-Suggested order: finish M6, then M11 (small; makes every later tester build traceable), M9 and M10 (both driven by
+Suggested order: M11 (small; makes every later tester build traceable), M9 and M10 (both driven by
 user feedback on real devices), M12, M13; M7 when a Mac is available. M9 has more items than one milestone holds:
 its plan splits it (look first: M9-2, M9-3, M9-5, M9-6).
 
@@ -55,32 +55,17 @@ its plan splits it (look first: M9-2, M9-3, M9-5, M9-6).
   WM_POINTER pen on Windows (injected pen-to-present p50 14.7 ms, p95 23.1 ms).
 - **M5 PDF documents:** one PDF asset with page refs, replace keeps annotations on their pages, page ranges removed
   (hidden, never deleted), `oxnote-pdf` on hayro.
+- **M6 Sync:** per-character text merge with Yrs; partially synced folders and cloud placeholders are skipped and
+  reported, edits pause while this device's own log is unreadable; `SyncStatus`, `oxnote status`, sync panels in
+  desktop and web; conflicts (overwritten, delete won, text merged) reported via the optional `seen` field
+  (`specs/m6-sync-status.md`). Follow-ups in M12; iOS file coordination belongs to M7, an optional relay is
+  unscheduled. Deferred minor: the desktop sync panel redraws on every poll while a problem persists.
 - **M8 Web viewer:** canvas on wasm (WebGPU, WebGL2 fallback), plain JS page, light editing, Save through the File
   System Access API, PDF tiles in a Web Worker, text tool, insert image/PDF; `gpui_web` evaluated and not used.
   Deferred minors (accepted by the final review, fix only if they show up):
   - browser test check `ticketsDropped > 0` is timing dependent (possible CI flake);
-  - a missing `pdf_bytes` makes the worker path retry forever while the inline path gives up;
   - `RenderedTile::rgba` copies each tile once more than needed;
   - a worker crash inside `renderer.open` makes the page re-send the PDF in a loop.
-
-## M6 Sync
-
-Status: implementation done and pushed (CI green on `5fdadc7`), final review pending.
-
-Goal: decentralized, self-hostable sync through any folder the user already syncs (OneDrive, iCloud Drive, Nextcloud,
-Syncthing, a network share); no oxnote server, no account. A self-hosted relay may come later and is never required.
-
-Done: per-character text merge with Yrs (`3b3dfdb`, `docs/research/text-crdt.md` answers Automerge vs Loro);
-partially synced folders and cloud placeholders, edits paused while this device's log is unreadable; `SyncStatus`,
-`oxnote status`, sync panels in desktop and web; conflict reporting via the optional `seen` field (spec
-`specs/m6-sync-status.md`).
-
-To close:
-1. Task review of `8185e84..5fdadc7`, then the final whole-branch review of the M6 commits (list and deferred minors
-   in the plan's SDD ledger if it still exists on this machine, else `git log --grep` over `de9972a` and earlier).
-2. One fix wave, scoped re-review, CI green, status line `closed`.
-
-Not in M6 (later, unscheduled): iOS file coordination (with M7), the optional relay.
 
 ## M7 iPad app
 
@@ -433,6 +418,19 @@ Expected:
 Verify: a store test per pattern with ops only in the copy (they appear exactly once); a two-device convergence test
 reading the copy in both orders; a cloned-installation test where the clone switches device id before its first
 write.
+
+### M12-2 Concurrent deletes: report every lost edit
+
+Status: open (from the M6 final review).
+
+Problem: a delete reports `delete_won` only against the newest write to the deleted item, so a write of the deleting
+device itself can hide another device's concurrent edit (edit-first order only; the delete-first order reports it).
+Edits under a concurrently deleted section or section group are not reported at all.
+
+Expected: a delete is reported against every concurrent write of another device (newest per device), in both orders,
+for blocks, pages, sections and section groups. Reporting only; the merge result does not change.
+
+Verify: store tests for both orders per level, including the case where the deleting device wrote last.
 
 ## M13 Import coverage
 
