@@ -139,7 +139,7 @@ fn wave(x0: f32, y0: f32, n: usize, pressure: bool) -> Vec<InkPoint> {
 fn page(blocks: Vec<Block>) -> Page {
   Page {
     id: oxnote_core::PageId::new(),
-    title: "test".into(),
+    title: String::new(),
     level: 0,
     created_ms: None,
     modified_ms: None,
@@ -1015,4 +1015,28 @@ fn image_uploads_spread_over_frames() {
   headless.set_page(d, q, &p, &nb, &store);
   assert!(render_to_rgba(d, q, &mut headless, &v) == complete);
   assert!(!headless.is_loading());
+}
+
+#[test]
+fn page_header() {
+  let Some(gpu) = gpu() else { return };
+  let mut p = page(vec![text_block(
+    36.0,
+    80.0,
+    300.0,
+    vec![TextItem::Paragraph(para(vec![TextRun::plain(
+      "Content below the header",
+    )]))],
+  )]);
+  p.title = "1.1 Electrons as quantum objects".into();
+  p.created_ms = Some(1_758_012_645_000);
+  let size = (560, 140);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.0, Point::ZERO),
+  );
+  check("page_header", size, &rgba);
 }

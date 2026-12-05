@@ -90,6 +90,16 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   italic (the letters carry their own style). It covered every math codepoint in the fixtures and two real notebooks;
   still uncovered there: emoji, Tamil and Hangul (no fallback font bundled for those).
 - **Files:** an icon box with the file name.
+- **Page header** (2026-12-05, issue #1, `oxnote-canvas/src/header.rs`): every page with a non-empty title gets
+  OneNote's header, drawn by the canvas from `Page::title` and `Page::created_ms`, not stored as a block and not
+  editable. Measured on a OneNote render of an imported page (title offset 0 half inches, the default; 1 cm grid =
+  37 px gave 1.31 px/pt): title in 20 pt Calibri Light (bundled Noto Sans when not installed), black, left edge at
+  36 pt (0.5 in, the default outline margin), line box top 12 pt (baseline about 32 pt); a 0.75 pt (1 px) rule
+  `#8A8886` at y 40 pt from 10 pt left of the title to 43 pt past its end, at least 162 pt wide (OneNote's minimum
+  title outline width, 4.5 half inches); the created date in 10 pt Calibri `#767676`, line box top 41 pt. Imported
+  content starts below this area (about 77 pt on real pages), so nothing moves. Date format `YYYY-MM-DD HH:MM` in
+  UTC: locale- and time-zone-independent, so golden tests are deterministic; OneNote shows a localized long date and
+  local time, which is later work. The header counts in the page bounds (`oxnote render`, fit to page).
 - No tile cache in M3: measured 200k segments in 3.8 ms GPU on an iGPU, re-rendered only on view change. Revisit if a
   real page misses 60 Hz.
 - Measured (2026-12-04, an Intel iGPU, Mesa Vulkan, 1920x1080, release, `--example bench`): the largest real page

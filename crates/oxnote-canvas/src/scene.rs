@@ -12,6 +12,7 @@ use oxnote_core::{
 };
 
 use crate::fonts::{Fonts, is_math_font};
+use crate::header;
 use crate::pdf::PdfSlot;
 use crate::shape::{self, Shape, rgba};
 
@@ -272,6 +273,7 @@ impl Scene {
       text_block: None,
       last_paragraph: None,
     };
+    b.header(page);
     let hidden = hidden_blocks(page, notebook);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
       let origin = origins.get(&block.id).copied().unwrap_or(block.position);
@@ -283,6 +285,34 @@ impl Scene {
 }
 
 impl Builder<'_> {
+  /// The title, a rule under it and the created date (see [`header`]); nothing for a page without a title.
+  fn header(&mut self, page: &Page) {
+    let title = page.title.trim();
+    if title.is_empty() {
+      return;
+    }
+    let (buffer, size) = self.styled(
+      title,
+      header::TITLE_SIZE,
+      None,
+      Some(header::TITLE_FONT),
+      header::TITLE_COLOR,
+    );
+    let l = header::layout(size.width);
+    self.text(buffer, l.title, size);
+    self.shape(Shape::rect(l.rule, rgba(header::RULE_COLOR)));
+    if let Some(ms) = page.created_ms {
+      let (buffer, size) = self.styled(
+        &header::format_date(ms),
+        header::DATE_SIZE,
+        None,
+        Some(header::DATE_FONT),
+        header::DATE_COLOR,
+      );
+      self.text(buffer, l.date, size);
+    }
+  }
+
   fn shape(&mut self, s: Shape) {
     self.scene.bounds = union(self.scene.bounds, s.bounds());
     let i = self.scene.shapes.len() as u32;
@@ -505,11 +535,27 @@ impl Builder<'_> {
 
   /// One line or paragraph of plain text in the default style.
   fn plain(&mut self, text: &str, size: f32, width: Option<f32>) -> (Buffer, Size) {
+    self.styled(text, size, width, None, TEXT_COLOR)
+  }
+
+  /// Like [`Self::plain`], in font `family` if installed and color `color`.
+  fn styled(
+    &mut self,
+    text: &str,
+    size: f32,
+    width: Option<f32>,
+    family: Option<&str>,
+    color: Color,
+  ) -> (Buffer, Size) {
+    let family = self.fonts.installed(family);
     let fs = &mut self.fonts.system;
     let mut buffer = Buffer::new(fs, Metrics::new(size, size * LINE_HEIGHT));
     buffer.set_wrap(Wrap::WordOrGlyph);
     buffer.set_size(width.map(|w| w.max(1.0)), None);
-    let attrs = Attrs::new().color(text_color(TEXT_COLOR));
+    let mut attrs = Attrs::new().color(text_color(color));
+    if let Some(name) = family.as_deref() {
+      attrs = attrs.family(Family::Name(name));
+    }
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fs, false);
     let size = measure(&buffer, size * LINE_HEIGHT);
@@ -944,6 +990,35 @@ mod tests {
 
   fn build(page: &Page, nb: &Notebook) -> Scene {
     Scene::build(page, nb, &mut Fonts::new(false), &HashMap::new())
+  }
+
+  #[test]
+  fn titled_page_gets_a_header_above_its_content() {
+    let nb = Notebook::new("t");
+    let block = text_block(36.0, 80.0, Some(200.0), vec![para("body")]);
+    let id = block.id;
+    let mut p = page(vec![block]);
+    p.title = "A page title".into();
+    p.created_ms = Some(1_758_012_645_000);
+    let scene = build(&p, &nb);
+    let title = &scene.texts[0];
+    assert_eq!(title.origin, Point::new(header::LEFT, header::TITLE_TOP));
+    assert_eq!(title.buffer.lines[0].text(), "A page title");
+    let date = &scene.texts[1];
+    assert_eq!(date.origin, Point::new(header::LEFT, header::DATE_TOP));
+    assert_eq!(date.buffer.lines[0].text(), "2025-09-16 08:50");
+    assert_eq!(scene.shapes[0].bounds(), header::layout(title.size.width).rule);
+    assert!(date.rect().bottom() < 80.0, "header ends above the content");
+    // the content stays where the page puts it
+    assert_eq!(scene.blocks[&id].origin, Point::new(36.0, 80.0));
+    assert_eq!(scene.bounds.unwrap().origin.y, header::TITLE_TOP);
+
+    // no created time: title and rule only; no title: no header at all
+    p.created_ms = None;
+    assert_eq!(build(&p, &nb).texts.len(), 2);
+    p.title = "  ".into();
+    let scene = build(&p, &nb);
+    assert_eq!((scene.texts.len(), scene.shapes.len()), (1, 0));
   }
 
   #[test]

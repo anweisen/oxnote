@@ -4,6 +4,7 @@
 //! [`Canvas::set_page`]; [`Canvas::render`] only updates the view transform and text glyphs.
 
 mod fonts;
+mod header;
 mod images;
 mod pdf;
 mod render;

@@ -44,6 +44,9 @@ fn rich_text_section() {
   let imp = import("onenote-rs/New Section 1.one");
   let page = imp.notebook.pages().next().unwrap();
   assert_eq!(page.title, "Test Page");
+  // 2020-10-27 10:47:23 UTC, shown in the canvas page header
+  assert_eq!(page.created_ms, Some(1_603_795_643_000));
+  assert_eq!(page.modified_ms, Some(1_603_795_959_000));
   let counts = page.block_counts();
   assert_eq!((counts.text, counts.tables, counts.image, counts.ink), (2, 2, 1, 1));
   assert!(counts.paragraphs >= 40);
