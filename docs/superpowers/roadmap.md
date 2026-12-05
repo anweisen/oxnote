@@ -34,9 +34,13 @@ tracker: read this file instead, and change it in the same commit as the work.
 | M8 Web viewer | closed 2026-12-05 | `specs/m8-web.md`, `plans/m8-web-finish.md` |
 | M9 Import fidelity | open | none yet (items below) |
 | M10 Canvas UX | open | none yet (items below) |
+| M11 Tooling | open | none yet (items below) |
+| M12 Sync follow-ups | open | none yet (items below) |
+| M13 Import coverage | open, after M9 | none yet (items below) |
 
-Suggested order: finish M6, then M9 and M10 (both driven by user feedback on real devices), M7 when a Mac is
-available.
+Suggested order: finish M6, then M11 (small; makes every later tester build traceable), M9 and M10 (both driven by
+user feedback on real devices), M12, M13; M7 when a Mac is available. M9 has more items than one milestone holds:
+its plan splits it (look first: M9-2, M9-3, M9-5, M9-6).
 
 ## Closed milestones
 
@@ -143,7 +147,20 @@ Scope:
 - Anti-aliasing in the stroke shader (MSAA or analytic AA); pressure-to-width mapping for imported and new ink.
 - Tests: golden for thin anti-aliased strokes at low zoom; a test for the imported pressure-to-width mapping.
 - Note: `onenote_parser` gives x/y only for imported ink (no pressure; see `CLAUDE.md` Gotchas), so imported width
-  comes from the stroke's drawing attributes.
+  comes from the stroke's drawing attributes until M9-6.
+- Joint darkening (found 2026-12-05): each stroke is drawn as overlapping capsules with normal alpha blending, so
+  wherever coverage or alpha is below 1 (thin ink at low zoom, translucent pens) every joint is blended twice and the
+  line looks beaded. Expected: each pixel gets the coverage of a stroke once (max within a stroke, normal blending
+  between strokes), e.g. a per-stroke stencil or depth test, or one tessellated ribbon per stroke with an analytic AA
+  fringe. Pick by measurement on the M10-4 large page; keep instancing.
+- Blending space: compare sRGB and linear blending of the AA edge against OneNote (it changes the perceived weight of
+  thin strokes); match the oracle.
+- Pressure curve: one function (floor, gamma) shared by live and imported ink, desktop and web, fitted to pressure
+  ramps written in OneNote and decoded via M9-6; raw device ranges from the M10-5 log checked first, since a driver
+  can compress them. A user sensitivity setting can follow in M10.
+- Tests: goldens of a long thin curved stroke at 25 % zoom and a 50 %-alpha stroke that measure alpha along the centre
+  line (near constant) instead of relying on the per-channel tolerance; a unit test that width is monotonic and finite
+  at pressures 0, 0.1, 0.25, 0.5, 0.75, 1.
 
 ### M9-4 Images not matched by position against OneNote
 
@@ -170,6 +187,43 @@ does not look like OneNote:
 
 Done when: the same page at the same zoom matches OneNote's header (font, size, date format, rule) and scale, checked
 side by side on Windows; a golden test for the header.
+
+### M9-6 Imported ink keeps pressure and OneNote's stroke flags
+
+Status: open.
+
+Problem: OneNote stores per-point pressure (and on some pens tilt) as extra dimensions of the ink path, plus per-stroke
+flags: fit to curve, anti-aliased, ignore pressure, raster operation. `onenote_parser` parses the flags and the
+dimension list but exposes only x/y, so imported handwriting has a constant width, no taper and no smoothing hint.
+
+Expected:
+- Upstream first (importer decision in `CLAUDE.md`): a PR to `onenote_parser` that exposes every path dimension
+  generically (id, unit, resolution, lower and upper limit, values), not only pressure, plus the four flags; then
+  move the pin. A narrow fork only if upstream stalls.
+- Imported strokes use the same ink model as live ink: raw pressure normalised by the dimension's limits, absent when
+  the stroke ignores pressure; units from the dimension record. Width is computed at render time from the style and
+  pressure (never baked into the points), so tuning the curve (M9-3) needs no re-import.
+- Fit-to-curve strokes are drawn as a smooth curve through the stored points at render time (centripetal
+  Catmull-Rom or an equivalent: no cusps, no overshoot loops on sharp turns); the stored points stay raw.
+- Folder format: new fields optional, older folders load unchanged (`specs/m2-store.md` rules).
+
+Verify: parser and importer unit tests on synthetic paths (3 dimensions, ignore-pressure, unknown extra dimension);
+a property test that the fitted curve passes through every stored point and stays inside a small band around the
+polyline; a probe snapshot with pressure on a public sample with ink; the harness oracle on Windows at 100 % and
+400 % on a page written with a pressure pen.
+
+### M9-7 Stroke width of resized ink drawings
+
+Status: open.
+
+Problem: when an ink drawing was resized in OneNote, its points are scaled on import but its pen width is not, so
+resized handwriting looks too thin or too thick.
+
+Expected: widths match OneNote. The rule (uniform factor, geometric mean of x and y scale, or no width scaling at all)
+is measured with the oracle, not assumed; non-uniform scaling is covered.
+
+Verify: oracle on drawings resized to 50 %, 200 % and non-uniformly (2:1), plus the fetched scaled-ink sample; an
+importer test asserting the measured width ratio.
 
 ## M10 Canvas UX
 
@@ -243,3 +297,167 @@ Status: needs check (with the user at the Windows machine).
 Open questions from the real-pen session: does the pen's eraser end erase (the log of that session had
 `remove_strokes`, so probably yes), and does tilt change anything visible? Decode the pressure/tilt values recorded in
 that session's log and compare them with what the pen reports.
+
+### M10-7 Kinetic scrolling after a pan
+
+Status: open (low priority).
+
+Problem: a one-finger pan or touchpad swipe stops dead when the finger lifts. Expected: the page keeps moving and
+slows down like other touch apps.
+
+Expected detail: velocity from the last ~100 ms of samples, exponential decay that is independent of frame rate,
+stopped by the next touch or pen contact, clamped by the M10-2 bounds. Where the platform already delivers momentum
+(precision touchpads, macOS trackpads in browsers) it is not applied twice. Off when the web page reports
+`prefers-reduced-motion`.
+
+Verify: unit test of the decay (distance and stop time independent of frame rate); CDP touch fling in
+`web/test/smoke.js`; injected touch on Windows.
+
+## M11 Tooling
+
+Status: open. Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo
+rules (style, private names, crate layers) are checked by machines instead of remembered. No new dependencies without
+the user's OK (Dependabot and GitHub attestations are GitHub features, not crates).
+
+### M11-1 Release builds from main that say which commit they are
+
+Status: open.
+
+Problem: testers run whatever build is lying around; a stale debug build already produced a false bug report (M9-1).
+
+Expected: every binary and the web bundle show version, short commit, `-dirty` flag and profile (About/title bar,
+`oxnote --version`, web footer), so a stale build is visible on screen. A manual workflow (optionally nightly) builds
+release `oxnote-desktop` and `oxnote` for Windows and Linux plus the web bundle with `--locked`, names artifacts with
+the commit, attaches SHA-256 sums and a build provenance attestation, and a release step publishes exactly those
+artifacts without rebuilding. Windows code signing later (needs a certificate).
+
+Verify: run the workflow once; the Windows build started on the test machine shows the same commit as the workflow
+run; `gh attestation verify` passes on a downloaded artifact.
+
+### M11-2 Reproducible toolchain and hardened CI
+
+Status: open.
+
+Problem: CI follows floating stable, so a new lint can fail a commit that changed nothing; actions run by mutable tags;
+jobs have no time limit; superseded pushes keep running.
+
+Expected: `rust-toolchain.toml` pins the toolchain (plus clippy, rustfmt, wasm32 target), the MSRV job stays as the
+floor; actions pinned by commit SHA with the tag in a comment; Dependabot bumps actions and grouped cargo updates
+weekly (toolchain bumps in their own commit); `timeout-minutes` on every job; `concurrency` cancels superseded runs on
+the same ref; workflow `permissions` least privilege (`contents: read` by default); `--locked` on every cargo call;
+Rust jobs skipped when only prose changed.
+
+Verify: CI green; a deliberately new-lint toolchain bump on a branch fails only that commit.
+
+### M11-3 One gate for CI, hooks and agents
+
+Status: open.
+
+Problem: style and privacy rules live in `CLAUDE.md` and are checked by memory (one em dash already slipped into
+`docs/research/`), crate layering is a convention, and parsing crates may `unwrap` on untrusted bytes.
+
+Expected: one entry point (`cargo xtask ci`, plain Rust, no new dependency) that CI, the git hooks and agents run:
+- fmt, clippy, tests (as today);
+- text check on tracked text files: no em dash, BOM, curly quotes or CRLF;
+- private-names check whose patterns come from a gitignored local file or a CI secret, never from the repo;
+- layering check via `cargo metadata`: core crates (model, store, ink, editor, canvas, import-one, pdf) never depend
+  on gpui, windows, web-sys or winit; the canvas is the only core crate with wgpu;
+- workspace `[lints]`: `unsafe_code` denied except where a crate needs it (allowed per crate with a reason);
+  `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied in code that reads untrusted bytes
+  (importer, store log reader, PDF wrapper), with tests exempt.
+- Opt-in hooks in `.githooks/` (`core.hooksPath`): pre-commit runs only the fast checks (fmt, text, private names),
+  commit-msg checks the Conventional Commits subject; CI stays the authority.
+
+Verify: each check fails on a planted violation in a test and passes on `main`.
+
+### M11-4 Golden tests that cannot pass by accident
+
+Status: open.
+
+Problem: goldens compare with a per-channel tolerance of 24, which can hide anti-aliasing regressions (M9-3).
+
+Expected: every golden family also renders a deliberately wrong variant (aliased, shifted by 1 px, wrong width) that
+must fail the comparison; AA-sensitive goldens use a tighter tolerance or measure a line profile.
+
+Verify: negative controls fail and real goldens pass on llvmpipe in CI.
+
+### M11-5 Automation channel for the desktop app
+
+Status: open.
+
+Problem: real-app checks on Windows (latency, input routing, UX) need a person or ad-hoc injection code.
+
+Expected: an opt-in control channel in `oxnote-desktop`, off by default: loopback only, a random token in a file only
+the user can read, JSON lines; commands reuse the CLI/editor command layer (open notebook, inject pen/touch samples
+with pressure and tilt, switch tool, screenshot, read frame and latency stats). Used by the M10 tests on Windows and by
+the M10-4 benchmark.
+
+Verify: a CI test (Linux, Xvfb) that starts the app with the channel, draws a stroke and checks the store; a test that
+a wrong token is refused.
+
+Optional, needs the user's OK (new tools): line coverage with `cargo-llvm-cov` (reported, not gated); a spelling check.
+
+## M12 Sync follow-ups
+
+Status: open. Goal: no edit is ever lost silently, also when sync clients or copied installations misbehave.
+
+### M12-1 Conflict copies of log segments and cloned device ids
+
+Status: open.
+
+Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
+`00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so
+the ops in such a copy are lost without a word. Two installations sharing a device id (copied profile, restored
+backup, cloned VM) produce exactly this.
+
+Expected:
+- Copies are read, not only reported: every op carries its own device and seq, so an identical op is deduplicated;
+  different content for the same (device, seq) is a device id clash: both ops are kept in a deterministic order (so
+  every device converges), and it is reported in `SyncStatus` and `oxnote status` with the device named.
+- Prevention: each installation keeps an install id outside the synced folder and writes it into its segments
+  (optional envelope field, format stays 1); an installation that finds its device id used by another install id
+  takes a new device id before writing.
+- Patterns covered: OneDrive host suffix, ` (N)`, Syncthing `sync-conflict`, Nextcloud/Dropbox `conflicted copy`.
+
+Verify: a store test per pattern with ops only in the copy (they appear exactly once); a two-device convergence test
+reading the copy in both orders; a cloned-installation test where the clone switches device id before its first
+write.
+
+## M13 Import coverage
+
+Status: open (after M9). Goal: everything a OneNote user has can be imported or is clearly reported.
+
+### M13-1 OneNote feature parity table
+
+Status: open.
+
+Expected: `docs/onenote-parity.md`, one row per OneNote content and page feature (ink kinds, highlighter, page
+backgrounds, tags, tables, equations, audio, attachments, printouts, links, protected sections, ...) with status
+(imported / reported / missing) and the test that covers it. Used to pick M9 and M13 items. Real-file deviations from
+the spec that we meet get one section in `docs/research/onenote-format.md`.
+
+### M13-2 Highlighter recognised like OneNote
+
+Status: open.
+
+Problem: highlighter strokes are recognised by pen tip only. Expected: the rule OneNote uses (pen tip, raster
+operation, transparency), confirmed with the oracle before it is adopted. Verify: a page with every OneNote highlighter
+colour and width.
+
+### M13-3 Import from OneNote's local backup folder
+
+Status: open.
+
+Problem: for notebooks that live only in the cloud, OneNote's local backup folder is often the only local copy; it
+holds dated section copies without a `.onetoc2`, which the importer does not understand.
+
+Expected: dated copies are grouped per section and the newest by content (latest revision, not the file name) is
+taken, or the user picks a date; folders become section groups; the backup folder is only read. Verify: a synthetic
+folder of renamed public samples.
+
+### M13-4 Password-protected sections reported
+
+Status: open.
+
+Problem: a password-protected section is not recognised. Expected: it is reported by name in the CLI, desktop and web
+and the rest of the notebook imports; no attempt to decrypt. Verify: a self-made protected sample (publishable).
