@@ -47,10 +47,10 @@ git = "https://github.com/msiemens/onenote.rs"
 rev = "0f4c8417c8b0c1773096ca241918910157abbfe3"
 default-features = false
 
-# the web viewer's wasm: smaller download, slower build (scripts/build-web.sh)
+# the web viewer's wasm (scripts/build-web.sh, CI): smallest gzipped download, see docs/superpowers/specs/m8-web.md
 [profile.web]
 inherits = "release"
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true

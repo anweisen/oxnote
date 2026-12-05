@@ -62,9 +62,31 @@ impl Viewer {
 }
 ```
 
-Static files in `web/` (`index.html`, `main.js`); `sh scripts/build-web.sh` builds the crate in release, runs
-`wasm-bindgen --target web` into `web/pkg/` (gitignored) and leaves a folder any static server can serve.
+Static files in `web/` (`index.html`, `main.js`); `sh scripts/build-web.sh` builds the crate with the `web` profile,
+runs `wasm-bindgen --target web` into `web/pkg/` (gitignored) and leaves a folder any static server can serve.
 `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock`.
+
+## Download size (2026-12-05)
+
+The `web` profile (`opt-level = "z"`, fat LTO, one codegen unit, stripped) is what CI tests and what ships;
+`panic = "abort"` is already the wasm32 default. Measured on rdev (16 cores, Rust 1.98.1, fresh target dir, `gzip -9`
+of `oxnote_web_bg.wasm` after `wasm-bindgen`; about 4.5 MB of it is data, mostly embedded fonts):
+
+| Build | raw | gzipped | vs `web` "s" | cargo build |
+|---|---|---|---|---|
+| `release` (CI until now) | 19.5 MB | 6.55 MB | +22.2 % | 51 s |
+| `web`, `opt-level = "s"` | 14.6 MB | 5.36 MB | | 41 s |
+| `web`, `opt-level = "z"` (kept) | 14.0 MB | 5.09 MB | -5.0 % | 37 s |
+| `web` "s" + `wasm-opt -Oz` | 13.3 MB | 5.46 MB | +1.9 % | +14 s |
+| `web` "s" + `wasm-opt -O1` | 14.0 MB | 5.32 MB | -0.6 % | +1 s |
+| `web` "z" + `wasm-opt -Oz` | 12.7 MB | 5.22 MB | -2.5 % | +19 s |
+| `web` "z" + `wasm-opt -O1` (best of -O1/-O2/-O3/-Os/-Oz) | 13.5 MB | 5.05 MB | -5.7 % (-0.7 % vs "z") | +1 s |
+
+`wasm-opt` (binaryen version_133, user-approved 2026-12-05) shrinks the raw code section but the gzipped file barely
+moves or grows, so it is not in the build (rule: keep a step only for at least 5 % gzipped). It needs
+`--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals
+--enable-multivalue --enable-reference-types` to validate rustc's output. The browser test passes with the `web`
+profile.
 
 ## Tests
 
