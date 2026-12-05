@@ -690,3 +690,27 @@ fn shared_device_id_with_different_seen_keeps_first() {
     assert!(store.warnings().iter().any(|w| w.message.contains("appears twice")));
   }
 }
+
+#[test]
+fn modified_time_is_not_a_conflict() {
+  let (mut a, mut b, _, p) = pair();
+  let touch = |ms, title: Option<&str>| Op::UpdatePage {
+    id: p,
+    title: title.map(str::to_string),
+    level: None,
+    section: None,
+    pos: None,
+    modified_ms: Some(ms),
+  };
+  a.apply(vec![touch(10, None)], 2).unwrap();
+  b.apply(vec![touch(20, None)], 2).unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(conflicts(&a), []);
+  assert_eq!(conflicts(&b), []);
+  // a title edit that also bumps the time reports the title only
+  a.apply(vec![touch(30, Some("from a"))], 3).unwrap();
+  b.apply(vec![touch(40, Some("from b"))], 3).unwrap();
+  exchange(&mut a, &mut b);
+  let fields: Vec<_> = conflicts(&a).into_iter().map(|c| c.field).collect();
+  assert_eq!(fields, [Some("title".to_string())]);
+}

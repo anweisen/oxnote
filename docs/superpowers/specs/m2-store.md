@@ -81,7 +81,8 @@ One JSON object per line:
   an op applies, the store checks it against the last writer of what it touches. Op B did not know an earlier op A
   of another device if B's `seen` has no entry for A's device or one below A's seq; without any `seen` for B, only if
   `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*` or `set_notebook` field,
-  named as in the op JSON, whose value came from a concurrent op; one per field; creates are not tracked),
+  named as in the op JSON, whose value came from a concurrent op; one per field; bookkeeping timestamps such as
+  `update_page.modified_ms` and creates are not tracked),
   `delete_won` (an op on an item deleted by a concurrent delete, or a delete of an item whose last update or
   `text_update` was concurrent; the winner is the delete), `text_merged` (a `text_update` on a block whose previous
   `text_update` was concurrent). Item = the id the op names (the notebook id for `set_notebook`); otherwise the winner

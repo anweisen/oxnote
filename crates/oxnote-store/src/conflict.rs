@@ -117,7 +117,7 @@ impl ConflictTracker {
         level,
         section,
         pos,
-        modified_ms,
+        modified_ms: _,
       } => self.update(
         key,
         id.0,
@@ -127,7 +127,6 @@ impl ConflictTracker {
           ("level", level.is_some()),
           ("section", section.is_some()),
           ("pos", pos.is_some()),
-          ("modified_ms", modified_ms.is_some()),
         ],
       ),
       Op::UpdateBlock {
