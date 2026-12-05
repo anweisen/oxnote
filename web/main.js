@@ -392,11 +392,19 @@ function input() {
   const stage = $("stage");
   let drag = null;
   let inking = false;
+  // the pointer that started the stroke or pan: events of other pointers (a palm, the mouse) are ignored until it lifts
+  let active = null;
   // a click on the page would take the focus off the text box's input
   stage.addEventListener("mousedown", (e) => {
     if (viewer?.editing_text()) e.preventDefault();
   });
   stage.addEventListener("pointerdown", (e) => {
+    if (active) {
+      // only a pen takes over, from a mouse or touch stroke (a palm that landed first); the old stroke ends there
+      if (!(inking && e.pointerType === "pen" && active.type !== "pen")) return;
+      end();
+    }
+    active = { id: e.pointerId, type: e.pointerType };
     stage.setPointerCapture(e.pointerId);
     if (viewer?.inking() && e.button === 0 && !e.altKey) {
       inking = true;
@@ -408,7 +416,7 @@ function input() {
     drag = { x: e.clientX, y: e.clientY };
   });
   stage.addEventListener("pointermove", (e) => {
-    if (!viewer) return;
+    if (!viewer || e.pointerId !== active?.id) return;
     if (inking) {
       for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
       afterEdit();
@@ -420,7 +428,8 @@ function input() {
     drag = { x: e.clientX, y: e.clientY };
     redraw();
   });
-  const up = () => {
+  const end = () => {
+    active = null;
     drag = null;
     if (inking) {
       inking = false;
@@ -428,8 +437,13 @@ function input() {
       afterEdit();
     }
   };
+  const up = (e) => {
+    if (e.pointerId === active?.id) end();
+  };
   stage.addEventListener("pointerup", up);
   stage.addEventListener("pointercancel", up);
+  // a pointer that lost its capture without an up (a capture that failed) must not keep the others out
+  stage.addEventListener("lostpointercapture", up);
   stage.addEventListener(
     "wheel",
     (e) => {

@@ -39,6 +39,8 @@ const walk = (d) =>
   fs
     .readdirSync(d, { withFileTypes: true })
     .flatMap((e) => (e.isDirectory() ? walk(path.join(d, e.name)) : [path.join(d, e.name)]));
+// a relative path with / on every OS: URLs and the app's file paths
+const rel = (from, to) => path.relative(from, to).split(path.sep).join("/");
 
 function check(ok, what) {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}`);
@@ -50,8 +52,8 @@ function check(ok, what) {
 async function open(page, dir, pendingTiles = false, name = path.basename(dir)) {
   const base = path.join(repo, dir);
   const files = walk(base).map((f) => ({
-    url: `/${path.relative(repo, f)}`,
-    path: `${name}/${path.relative(base, f)}`,
+    url: `/${rel(repo, f)}`,
+    path: `${name}/${rel(base, f)}`,
   }));
   await page.evaluate(
     async ([files, pendingTiles]) => {
@@ -81,8 +83,8 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
 async function pickFolder(page, dir) {
   const base = path.join(repo, dir);
   const files = walk(base).map((f) => ({
-    url: `/${path.relative(repo, f)}`,
-    path: `${path.basename(base)}/${path.relative(base, f)}`,
+    url: `/${rel(repo, f)}`,
+    path: `${path.basename(base)}/${rel(base, f)}`,
   }));
   await page.evaluate(async (files) => {
     const list = [];
@@ -209,7 +211,8 @@ async function zoomToPdf(page) {
 }
 
 server.listen(0, async () => {
-  const browser = await chromium.launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+  // PW_CHANNEL=msedge or chrome runs an installed browser instead of Playwright's own (local runs)
+  const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args:["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
   try {
     const errors = [];
     const page = await start(browser, errors);
@@ -529,8 +532,8 @@ server.listen(0, async () => {
     await page.evaluate(() => (window.__oxnoteFs.delayMs = 4000));
     await page.click("#save");
     const otherFiles = walk(path.join(repo, notebook)).map((f) => ({
-      url: `/${path.relative(repo, f)}`,
-      path: `Other.oxnote/${path.relative(path.join(repo, notebook), f)}`,
+      url: `/${rel(repo, f)}`,
+      path: `Other.oxnote/${rel(path.join(repo, notebook), f)}`,
     }));
     const otherBefore = await page.evaluate(async (files) => {
       const list = [];
@@ -571,6 +574,59 @@ server.listen(0, async () => {
     await page.evaluate(() => {
       for (const p of Object.keys(window.__oxnoteFs.written)) delete window.__oxnoteFs.written[p];
     });
+
+    // a second pointer (the mouse, a palm) during a pen stroke neither adds to the stroke nor ends it
+    const multi = await start(browser, errors);
+    await pickFolder(multi, notebook);
+    await multi.evaluate(() => {
+      window.oxnote.setTool("pen");
+      const v = window.oxnote.viewer();
+      window.__calls = [];
+      window.__mouseMoves = 0;
+      document.getElementById("stage").addEventListener("pointermove", (e) => {
+        if (e.pointerType === "mouse") window.__mouseMoves++;
+      });
+      for (const name of ["pointer_down", "pointer_move", "pointer_up"]) {
+        const f = v[name].bind(v);
+        v[name] = (...a) => (window.__calls.push([name, name === "pointer_down" ? a[1] : a[0]]), f(...a));
+      }
+    });
+    const cdp = await multi.context().newCDPSession(multi);
+    const mb = await multi.locator("#canvas").boundingBox();
+    const dpr = await multi.evaluate(() => window.devicePixelRatio || 1);
+    const input = (type, x, y, pointerType, pressed) =>
+      cdp.send("Input.dispatchMouseEvent", {
+        type,
+        x,
+        y,
+        button: pressed || type !== "mouseMoved" ? "left" : "none",
+        buttons: pressed ? 1 : 0,
+        clickCount: 1,
+        pointerType,
+        force: pointerType === "pen" ? 0.5 : 0,
+      });
+    const [px, py, farX] = [mb.x + mb.width * 0.3, mb.y + mb.height * 0.5, mb.x + mb.width * 0.9];
+    await input("mousePressed", px, py, "pen", true);
+    for (let i = 1; i <= 20; i++) {
+      await input("mouseMoved", px + i * 8, py + (i % 2) * 10, "pen", true);
+      if (i % 4 === 0) await input("mouseMoved", farX, py - 100 + i, "mouse", false);
+      if (i === 10) {
+        await input("mousePressed", farX, py - 50, "mouse", true);
+        await input("mouseReleased", farX, py - 50, "mouse", false);
+      }
+    }
+    await input("mouseReleased", px + 168, py, "pen", false);
+    await multi.waitForTimeout(300);
+    const calls = await multi.evaluate(() => window.__calls);
+    const mouseMoves = await multi.evaluate(() => window.__mouseMoves);
+    const count = (n) => calls.filter((c) => c[0] === n).length;
+    const stray = calls.filter((c) => c[0] === "pointer_move" && c[1] > mb.width * 0.7 * dpr);
+    check(mouseMoves > 0, `the mouse moved over the page during the pen stroke (${mouseMoves} events)`);
+    const [downs, ups] = [count("pointer_down"), count("pointer_up")];
+    check(downs === 1 && ups === 1, `one stroke, ended once (${downs} down, ${ups} up)`);
+    check(calls.at(-1)?.[0] === "pointer_up", "the stroke ends with the pen's up, not the mouse's");
+    check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_move")})`);
+    await multi.close();
 
     // a PDF that traps the worker's wasm: the worker restarts, the PDF stays blank, nothing is sent again in a loop
     trapWorker = true;
