@@ -89,6 +89,12 @@ impl<K> TicketBook<K> {
     self.open.remove(&ticket)
   }
 
+  /// Forgets every open ticket and returns their keys, so the caller can ask for those tiles again; the counter keeps
+  /// going.
+  pub fn drain(&mut self) -> Vec<K> {
+    self.open.drain().map(|(_, k)| k).collect()
+  }
+
   /// Forgets every open ticket; the counter keeps going.
   pub fn clear(&mut self) {
     self.open.clear();
@@ -151,5 +157,18 @@ mod tests {
     let c = book.issue("c");
     assert!(c != a && c != b);
     assert_eq!(book.take(c), Some("c"));
+  }
+
+  #[test]
+  fn drain_returns_open_keys_and_forgets_their_tickets() {
+    let mut book = TicketBook::<&str>::default();
+    let a = book.issue("a");
+    let b = book.issue("b");
+    book.take(a);
+    assert_eq!(book.drain(), vec!["b"]);
+    assert_eq!(book.in_flight(), 0);
+    assert_eq!(book.take(b), None);
+    assert!(book.drain().is_empty());
+    assert!(book.issue("c") > b);
   }
 }

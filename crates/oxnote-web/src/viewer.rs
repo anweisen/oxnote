@@ -149,7 +149,10 @@ impl Viewer {
     self.opened = Some(opened);
     self.pages = pages;
     self.pdf = TileRenderer::default();
-    self.tickets.clear();
+    // tiles still with the worker: the canvas asks for them again (the same folder reopened has the same keys)
+    for key in self.tickets.drain() {
+      self.canvas.pdf_tile_unavailable(key);
+    }
     if !self.pages.is_empty() {
       self.show_page(0);
     }
