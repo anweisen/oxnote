@@ -389,6 +389,15 @@ fn status_counts_gaps_torn_and_unreadable() {
 }
 
 #[test]
+fn status_summary_of_one_problem_is_singular() {
+  let mut folder = two_devices();
+  folder.append(&seg(device(2), 0), b"{").unwrap();
+  let status = Store::open(folder, device(1)).unwrap().sync_status();
+  assert_eq!(status.problems(), 1);
+  assert_eq!(status.summary(), "1 sync problem");
+}
+
+#[test]
 fn status_reports_placeholders_and_broken_segments() {
   let mut folder = two_devices();
   folder.put(

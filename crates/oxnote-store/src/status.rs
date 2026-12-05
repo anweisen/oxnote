@@ -122,11 +122,12 @@ impl SyncStatus {
     self.missing_assets.len() + self.unreadable.len() + per_device + usize::from(!self.writable)
   }
 
-  /// `in sync (2 devices)` or `3 sync problems`, plus `, M merged` with conflicts.
+  /// `in sync (2 devices)`, `1 sync problem` or `3 sync problems`, plus `, M merged` with conflicts.
   pub fn summary(&self) -> String {
     let mut out = match self.problems() {
       0 if self.devices.len() == 1 => "in sync (1 device)".to_string(),
       0 => format!("in sync ({} devices)", self.devices.len()),
+      1 => "1 sync problem".to_string(),
       n => format!("{n} sync problems"),
     };
     if self.conflict_count > 0 {

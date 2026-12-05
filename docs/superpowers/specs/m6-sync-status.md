@@ -67,6 +67,13 @@ Gaps:
 - Conflicts are what this store instance saw while replaying (at open and on refresh), newest first, at most 200 kept
   plus a total count. With a snapshot from the cache, conflicts among the ops the snapshot covers are not listed.
   Equal op sets replayed from scratch give equal conflict lists on every device.
+- **Status details** (accepted during Task 2): `problems()` counts missing assets, unreadable files, placeholders,
+  seq gaps, torn and broken segments, plus 1 while edits are paused (`writable` false, Problem line
+  `edits paused: this device's log cannot be read` right after the device lines). Summary `in sync (1 device)` /
+  `in sync (N devices)`, `1 sync problem`, `N sync problems`. A nil device id (CLI and other read-only openers) is
+  not listed as this device unless it has ops. Per device the store keeps the envelope with the highest seq read
+  (`seq`, `clock`, `time`) and saves it in the snapshot as an optional `latest` map; snapshots without it still load,
+  last clock and time are then unknown until new ops arrive.
 - **Display text lives in the store** (`SyncStatus::summary`, `SyncStatus::lines`), so desktop, web and CLI show the
   same words.
 - **Out of scope:** the relay (optional, later), iOS file coordination (`NSFileCoordinator`, M7, needs a Mac),
@@ -83,13 +90,15 @@ pub struct SyncStatus {
   pub conflicts: Vec<Conflict>,            // newest first, at most 200
   pub conflict_count: u64,
   pub warnings: Vec<Warning>,              // Store::warnings()
+  pub writable: bool,                      // Store::writable(); false adds the edits-paused line
 }
 pub struct DeviceStatus {
   pub device: Uuid, pub this_device: bool, pub ops: u64,
   pub last_seq: Option<u64>, pub last_clock: Option<u64>, pub last_time_ms: Option<i64>,
   pub missing: Vec<(u64, u64)>,            // seq gaps
   pub placeholders: Vec<String>,           // segment paths that are cloud placeholders
-  pub torn: Vec<String>, pub broken: Vec<String>, // segment paths
+  pub torn: Vec<String>,                   // segment paths
+  pub broken: Vec<(String, u64)>,          // segment path, 1-based line it stops being readable at
 }
 pub struct MissingAsset { pub asset: AssetId, pub path: String, pub problem: AssetProblem }
 pub enum AssetProblem { Absent, Placeholder, Incomplete { have: u64, want: u64 }, Unreadable(String) }
