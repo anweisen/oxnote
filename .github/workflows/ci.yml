@@ -117,7 +117,7 @@ jobs:
         run: |
           v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           cargo install wasm-bindgen-cli --version "$v" --locked
-      - run: sh scripts/build-web.sh
+      - run: PROFILE=release sh scripts/build-web.sh
       - name: a notebook folder with a PDF for the test
         run: |
           # rust-cache restores target/, including the folder from the last run

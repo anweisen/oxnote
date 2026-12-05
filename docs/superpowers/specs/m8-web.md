@@ -68,13 +68,14 @@ runs `wasm-bindgen --target web` into `web/pkg/` (gitignored) and leaves a folde
 
 ## Download size (2026-12-05)
 
-The `web` profile (`opt-level = "z"`, fat LTO, one codegen unit, stripped) is what CI tests and what ships;
-`panic = "abort"` is already the wasm32 default. Measured on rdev (16 cores, Rust 1.98.1, fresh target dir, `gzip -9`
-of `oxnote_web_bg.wasm` after `wasm-bindgen`; about 4.5 MB of it is data, mostly embedded fonts):
+The `web` profile (`opt-level = "z"`, fat LTO, one codegen unit, stripped) is what `build-web.sh` builds by default
+and what ships; `panic = "abort"` is already the wasm32 default. Measured on a 16-core dev machine (Rust 1.98.1,
+fresh target dir, `gzip -9` of `oxnote_web_bg.wasm` after `wasm-bindgen`; about 4.5 MB of it is data, mostly embedded
+fonts):
 
 | Build | raw | gzipped | vs `web` "s" | cargo build |
 |---|---|---|---|---|
-| `release` (CI until now) | 19.5 MB | 6.55 MB | +22.2 % | 51 s |
+| `release` (CI) | 19.5 MB | 6.55 MB | +22.2 % | 51 s |
 | `web`, `opt-level = "s"` | 14.6 MB | 5.36 MB | | 41 s |
 | `web`, `opt-level = "z"` (kept) | 14.0 MB | 5.09 MB | -5.0 % | 37 s |
 | `web` "s" + `wasm-opt -Oz` | 13.3 MB | 5.46 MB | +1.9 % | +14 s |
@@ -87,6 +88,11 @@ moves or grows, so it is not in the build (rule: keep a step only for at least 5
 `--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals
 --enable-multivalue --enable-reference-types` to validate rustc's output. The browser test passes with the `web`
 profile.
+
+CI's `web` job stays on `PROFILE=release`: there the `web` profile's build step took 2 min 15 s (212 crates compiled,
+run 47485778005) against 22 s for `release` (17 crates, run 47484453465), over the 1.5x limit. `rust-cache` restores
+the release dependencies under a key that does not change with the profile and saves nothing on an exact hit, so the
+`web` profile would compile cold on every run.
 
 ## Tests
 
