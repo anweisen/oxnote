@@ -1,17 +1,100 @@
 //! Opening what the browser hands over (every file of a picked folder, or single files) and the page tree. No
 //! browser APIs here, so it is tested natively.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
 
 use oxnote_core::{AssetSource, BlockId, Notebook, PageId, Point, SectionEntry};
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
-use oxnote_store::{MemoryStorage, Storage, Store};
+use oxnote_store::{MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable};
 use serde::Serialize;
+
+/// The picked files in memory, plus the ones the browser could not read (a cloud file not downloaded): those fail as
+/// they would on a file system, so the store skips them, reports them and pauses edits if one is this device's log.
+#[derive(Clone, Debug, Default)]
+pub struct PageStorage {
+  files: MemoryStorage,
+  unreadable: BTreeMap<String, String>,
+}
+
+impl PageStorage {
+  /// All readable files with their contents, sorted by path.
+  pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+    self.files.files()
+  }
+
+  /// Files the browser could not read and why, by path.
+  pub fn unreadable(&self) -> &BTreeMap<String, String> {
+    &self.unreadable
+  }
+
+  fn check(&self, path: &str) -> io::Result<()> {
+    match self.unreadable.get(path) {
+      Some(error) => Err(io::Error::other(error.clone())),
+      None => Ok(()),
+    }
+  }
+}
+
+impl Storage for PageStorage {
+  fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    let mut names = self.files.list(dir)?;
+    let prefix = if dir.is_empty() {
+      String::new()
+    } else {
+      format!("{dir}/")
+    };
+    for path in self.unreadable.keys() {
+      if let Some(rest) = path.strip_prefix(&prefix) {
+        names.push(rest.split('/').next().unwrap_or(rest).to_string());
+      }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+  }
+
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    self.check(path)?;
+    self.files.read_from(path, offset)
+  }
+
+  fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    self.check(path)?;
+    self.files.len(path)
+  }
+
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.check(path)?;
+    self.files.append(path, data)
+  }
+
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.check(path)?;
+    self.files.create_new(path, data)
+  }
+
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.check(path)?;
+    self.files.replace(path, data)
+  }
+
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+    self.check(from)?;
+    self.check(to)?;
+    self.files.rename(from, to)
+  }
+
+  fn remove(&mut self, path: &str) -> io::Result<()> {
+    self.check(path)?;
+    self.files.remove(path)
+  }
+}
 
 pub struct Opened {
   /// Writable for a notebook folder (as `device`), read-only for OneNote files.
-  pub editor: Editor<MemoryStorage>,
+  pub editor: Editor<PageStorage>,
   /// The importer's assets for OneNote files; a notebook folder's come from its store.
   imported: Option<Box<dyn AssetSource>>,
   pub warnings: Vec<String>,
@@ -61,6 +144,35 @@ impl Opened {
     }
   }
 
+  /// What is missing, unreadable or merged in a notebook folder; `None` for OneNote files, which have no folder to
+  /// sync. Files the browser could not read are listed even where the store never looks.
+  pub fn sync_status(&self) -> Option<SyncStatus> {
+    let store = self.editor.store()?;
+    let mut status = store.sync_status();
+    for (path, error) in store.storage().unreadable() {
+      let listed =
+        status.unreadable.iter().any(|u| u.path == *path) || status.missing_assets.iter().any(|a| a.path == *path);
+      if !listed {
+        status.unreadable.push(Unreadable {
+          path: path.clone(),
+          error: error.clone(),
+        });
+      }
+    }
+    status.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(status)
+  }
+
+  /// Why an edit may not start: this device's own log cannot be read, so it could not be saved. `None` when edits
+  /// may start (OneNote files are refused by the editor itself).
+  pub fn edit_refusal(&self) -> Option<String> {
+    self
+      .editor
+      .store()
+      .filter(|s| !s.writable())
+      .map(|_| StoreError::OwnLogUnreadable.to_string())
+  }
+
   /// Bytes of a file named by [`Opened::changed_files`].
   pub fn file(&self, path: &str) -> Option<Vec<u8>> {
     let rel = path.strip_prefix(&self.root)?;
@@ -70,6 +182,10 @@ impl Opened {
   /// Inserts a dropped or picked file on the open page: a PDF (by its `%PDF` header) as stacked pages, anything else
   /// as an image if it decodes as one, at most `max_width` points wide. `at` is the top left in page points.
   pub fn insert_file(&mut self, name: &str, bytes: &[u8], at: Point, max_width: f32) -> Result<Inserted, String> {
+    // the asset would be written before the edit is refused
+    if let Some(why) = self.edit_refusal() {
+      return Err(why);
+    }
     if bytes.starts_with(b"%PDF") {
       let options = PdfInsert {
         file_name: Some(name.to_string()),
@@ -108,22 +224,33 @@ pub enum Inserted {
 
 /// An oxnote notebook folder if an `oxnote.json` is among the files (its folder is the notebook's root), else OneNote
 /// files for the importer. Paths use `/`, as browsers report them (`webkitRelativePath`). Edits to a notebook folder
-/// are written as `device`.
-pub fn open_files(files: Vec<(String, Vec<u8>)>, device: uuid::Uuid) -> Result<Opened, String> {
-  if files.is_empty() {
+/// are written as `device`. `unreadable`: files the browser could not read, with the error (path, error).
+pub fn open_files(
+  files: Vec<(String, Vec<u8>)>,
+  unreadable: Vec<(String, String)>,
+  device: uuid::Uuid,
+) -> Result<Opened, String> {
+  if files.is_empty() && unreadable.is_empty() {
     return Err("no files".into());
   }
   let root = files
     .iter()
-    .filter_map(|(p, _)| p.strip_suffix("oxnote.json"))
+    .map(|(p, _)| p)
+    .chain(unreadable.iter().map(|(p, _)| p))
+    .filter_map(|p| p.strip_suffix("oxnote.json"))
     .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
     .min_by_key(|prefix| prefix.len())
     .map(str::to_owned);
   if let Some(root) = root {
-    let mut storage = MemoryStorage::new();
+    let mut storage = PageStorage::default();
     for (path, bytes) in files {
       if let Some(rel) = path.strip_prefix(&root) {
-        storage.put(rel, bytes);
+        storage.files.put(rel, bytes);
+      }
+    }
+    for (path, error) in unreadable {
+      if let Some(rel) = path.strip_prefix(&root) {
+        storage.unreadable.insert(rel.to_string(), error);
       }
     }
     let baseline = storage.files().iter().map(|(p, b)| (p.clone(), b.len())).collect();
@@ -141,9 +268,14 @@ pub fn open_files(files: Vec<(String, Vec<u8>)>, device: uuid::Uuid) -> Result<O
     set.insert(&path, bytes).map_err(|e| e.to_string())?;
   }
   let import = oxnote_import_one::import_files(&set).map_err(|e| e.to_string())?;
+  let mut warnings: Vec<String> = unreadable
+    .iter()
+    .map(|(p, e)| format!("{p}: cannot be read: {e}"))
+    .collect();
+  warnings.extend(import.warnings.iter().map(ToString::to_string));
   Ok(Opened {
     editor: Editor::without_store(&import.notebook),
-    warnings: import.warnings.iter().map(ToString::to_string).collect(),
+    warnings,
     imported: Some(Box::new(import.assets)),
     root: String::new(),
     baseline: HashMap::new(),
@@ -228,7 +360,7 @@ mod tests {
   #[test]
   fn onenote_folder_opens_through_the_importer() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let opened = open_files(files, DEVICE).unwrap();
+    let opened = open_files(files, Vec::new(), DEVICE).unwrap();
     let native = oxnote_import_one::import_path(&testdata("onenote-rs/New Section Group")).unwrap();
     let nb = opened.editor.notebook();
     assert_eq!(nb.pages().count(), native.notebook.pages().count());
@@ -263,7 +395,7 @@ mod tests {
   #[test]
   fn notebook_folder_opens_as_a_store_wherever_it_sits() {
     let (files, original) = notebook_folder("picked/Notes.oxnote/");
-    let opened = open_files(files, DEVICE).unwrap();
+    let opened = open_files(files, Vec::new(), DEVICE).unwrap();
     assert_eq!(opened.editor.notebook(), original);
     let hash = &original.assets.values().next().unwrap().hash;
     assert!(opened.assets().asset_bytes(hash).is_some());
@@ -273,7 +405,7 @@ mod tests {
   #[test]
   fn edits_show_up_as_changed_files_to_save() {
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut opened = open_files(files, DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
     let page = original.pages().next().unwrap().id;
     let ed = &mut opened.editor;
     ed.open_page(page).unwrap();
@@ -298,7 +430,7 @@ mod tests {
     assert!(opened.changed_files().is_empty(), "saved files are not listed again");
   }
 
-  fn stroke(ed: &mut Editor<MemoryStorage>, y: f32) {
+  fn stroke(ed: &mut Editor<PageStorage>, y: f32) {
     use oxnote_editor::{PointerKind, Sample, Tool};
     ed.set_tool(Tool::Pen).unwrap();
     ed.pointer_down(PointerKind::Mouse, Sample::new(10.0, y, 0)).unwrap();
@@ -337,7 +469,7 @@ mod tests {
 
   fn opened_notebook() -> Opened {
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut opened = open_files(files, DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
     opened.editor.open_page(original.pages().next().unwrap().id).unwrap();
     opened
   }
@@ -430,7 +562,7 @@ mod tests {
   #[test]
   fn inserting_into_onenote_import_is_read_only() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let mut opened = open_files(files, DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
     let page = opened.editor.notebook().pages().next().unwrap().id;
     opened.editor.open_page(page).unwrap();
     let err = opened
@@ -439,9 +571,129 @@ mod tests {
     assert_eq!(err, oxnote_editor::EditorError::ReadOnly.to_string());
   }
 
+  fn problem_lines(status: &SyncStatus) -> Vec<String> {
+    status
+      .lines()
+      .into_iter()
+      .filter(|l| l.level == oxnote_store::Level::Problem)
+      .map(|l| l.text)
+      .collect()
+  }
+
+  #[test]
+  fn sync_status_of_a_folder_with_a_missing_asset() {
+    let (mut files, _) = notebook_folder("Notes.oxnote/");
+    let at = files.iter().position(|(p, _)| p.contains("/assets/")).unwrap();
+    let (gone, _) = files.remove(at);
+    let opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let status = opened.sync_status().unwrap();
+    assert_eq!(status.problems(), 1, "{:?}", status.lines());
+    assert_eq!(status.summary(), "1 sync problem");
+    let rel = gone.strip_prefix("Notes.oxnote/").unwrap();
+    assert_eq!(problem_lines(&status), [format!("asset {rel}: missing")]);
+    assert!(opened.edit_refusal().is_none());
+  }
+
+  #[test]
+  fn unreadable_files_from_the_page_are_listed() {
+    let (files, _) = notebook_folder("picked/Notes.oxnote/");
+    let other = uuid::Uuid::from_u128(9);
+    let asset = files
+      .iter()
+      .find_map(|(p, _)| {
+        p.strip_prefix("picked/Notes.oxnote/")
+          .filter(|r| r.starts_with("assets/"))
+      })
+      .unwrap()
+      .to_string();
+    let files: Vec<_> = files.into_iter().filter(|(p, _)| !p.ends_with(&asset)).collect();
+    let unreadable = vec![
+      (
+        format!("picked/Notes.oxnote/log/{other}/00000000.jsonl"),
+        "not downloaded".to_string(),
+      ),
+      ("picked/Notes.oxnote/notes.txt".to_string(), "locked".to_string()),
+      (format!("picked/Notes.oxnote/{asset}"), "not downloaded".to_string()),
+      ("picked/elsewhere.txt".to_string(), "locked".to_string()),
+    ];
+    let opened = open_files(files, unreadable, DEVICE).unwrap();
+    let status = opened.sync_status().unwrap();
+    let paths: Vec<_> = status.unreadable.iter().map(|u| u.path.as_str()).collect();
+    let segment = format!("log/{other}/00000000.jsonl");
+    assert_eq!(
+      paths,
+      [segment.as_str(), "notes.txt"],
+      "the asset is listed once, as an asset"
+    );
+    assert_eq!(status.problems(), 3, "{:?}", status.lines());
+    let lines = problem_lines(&status);
+    assert!(
+      lines.contains(&format!("{segment}: cannot be read: not downloaded")),
+      "{lines:?}"
+    );
+    assert!(
+      lines.contains(&"notes.txt: cannot be read: locked".to_string()),
+      "{lines:?}"
+    );
+    assert!(
+      lines.contains(&format!("asset {asset}: cannot be read: not downloaded")),
+      "{lines:?}"
+    );
+    assert!(
+      opened.warnings.iter().any(|w| w.contains(&segment)),
+      "{:?}",
+      opened.warnings
+    );
+    assert!(
+      opened.edit_refusal().is_none(),
+      "another device's log does not pause edits"
+    );
+  }
+
+  #[test]
+  fn edits_pause_while_this_devices_log_is_unreadable() {
+    let (files, original) = notebook_folder("Notes.oxnote/");
+    let own = format!("Notes.oxnote/log/{DEVICE}/00000000.jsonl");
+    let mut opened = open_files(files, vec![(own, "not downloaded".into())], DEVICE).unwrap();
+    assert_eq!(
+      opened.edit_refusal().as_deref(),
+      Some("this device's log cannot be read right now, edits are paused until it can")
+    );
+    let status = opened.sync_status().unwrap();
+    assert!(!status.writable);
+    assert!(
+      problem_lines(&status).contains(&"edits paused: this device's log cannot be read".to_string()),
+      "{:?}",
+      status.lines()
+    );
+    opened.editor.open_page(original.pages().next().unwrap().id).unwrap();
+    let err = opened
+      .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 400.0)
+      .unwrap_err();
+    assert_eq!(err, StoreError::OwnLogUnreadable.to_string());
+    assert!(
+      opened.changed_files().is_empty(),
+      "nothing is written into the unreadable log"
+    );
+  }
+
+  #[test]
+  fn onenote_import_has_no_sync_status() {
+    let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
+    let opened = open_files(files, vec![("New Section Group/x.one".into(), "locked".into())], DEVICE).unwrap();
+    assert!(opened.sync_status().is_none());
+    assert!(opened.edit_refusal().is_none());
+    assert!(
+      opened
+        .warnings
+        .iter()
+        .any(|w| w == "New Section Group/x.one: cannot be read: locked")
+    );
+  }
+
   #[test]
   fn nothing_readable_is_an_error() {
-    assert!(open_files(Vec::new(), DEVICE).is_err());
-    assert!(open_files(vec![("notes.txt".into(), b"hi".to_vec())], DEVICE).is_err());
+    assert!(open_files(Vec::new(), Vec::new(), DEVICE).is_err());
+    assert!(open_files(vec![("notes.txt".into(), b"hi".to_vec())], Vec::new(), DEVICE).is_err());
   }
 }

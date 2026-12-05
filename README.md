@@ -144,7 +144,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
-| web viewer in headless Chromium (WebGL2): both notebook kinds open and draw, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, no page errors | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
+| web viewer in headless Chromium (WebGL2): both notebook kinds open and draw, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), no page errors | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
 
 ## Test data
 

@@ -3,12 +3,11 @@
 use oxnote_canvas::{Canvas, CanvasOptions, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
-use oxnote_store::MemoryStorage;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
 use crate::keys::{TextKey, text_key};
-use crate::notebook::{Inserted, Opened, open_files, tree};
+use crate::notebook::{Inserted, Opened, PageStorage, open_files, tree};
 use crate::tiles::{TicketBook, TileRenderer};
 
 /// Time per frame for rendering PDF tiles on the main thread; the rest waits for the next frame.
@@ -56,6 +55,7 @@ pub struct Viewer {
   view: View,
   backend: String,
   files: Vec<(String, Vec<u8>)>,
+  unreadable: Vec<(String, String)>,
   device_id: uuid::Uuid,
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
@@ -143,6 +143,7 @@ impl Viewer {
       view: View::new((w, h), 1.0),
       backend: format!("{:?} ({})", info.backend, info.name),
       files: Vec::new(),
+      unreadable: Vec::new(),
       device_id: uuid::Uuid::nil(),
       opened: None,
       pages: Vec::new(),
@@ -166,6 +167,11 @@ impl Viewer {
     self.files.push((path, bytes));
   }
 
+  /// A file the browser could not read (`File.arrayBuffer` failed, a cloud file not downloaded), with the error.
+  pub fn add_unreadable(&mut self, path: String, error: String) {
+    self.unreadable.push((path, error));
+  }
+
   /// This browser's device id (kept in `localStorage` by the page): edits to a notebook folder are written as it.
   pub fn set_device(&mut self, id: &str) -> Result<(), JsValue> {
     self.device_id = uuid::Uuid::parse_str(id).map_err(js_err)?;
@@ -174,7 +180,8 @@ impl Viewer {
 
   /// Opens the added files and shows the first page; returns the tree as JSON (`[{depth, label, page}]`).
   pub fn open(&mut self) -> Result<String, JsValue> {
-    let opened = open_files(std::mem::take(&mut self.files), self.device_id).map_err(js_err)?;
+    let files = std::mem::take(&mut self.files);
+    let opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id).map_err(js_err)?;
     let (rows, pages) = tree(&opened.editor.notebook());
     self.opened = Some(opened);
     self.pages = pages;
@@ -202,6 +209,23 @@ impl Viewer {
     }
     self.prepare();
     self.fit_width();
+  }
+
+  /// The sync status of a notebook folder as JSON `{summary, problems, lines: [{level, text}]}` (`level`: `ok`,
+  /// `info`, `problem`); `None` for OneNote files.
+  pub fn sync_status(&self) -> Option<String> {
+    let status = self.opened.as_ref()?.sync_status()?;
+    let json = serde_json::json!({
+      "summary": status.summary(),
+      "problems": status.problems(),
+      "lines": status.lines(),
+    });
+    Some(json.to_string())
+  }
+
+  /// Why edits are refused before they start (this device's log cannot be read), `None` while they may start.
+  pub fn paused(&self) -> Option<String> {
+    self.opened.as_ref()?.edit_refusal()
   }
 
   /// Whether the open notebook can be edited (a notebook folder, not OneNote files).
@@ -244,6 +268,9 @@ impl Viewer {
       "touch" => PointerKind::Touch,
       _ => PointerKind::Mouse,
     };
+    if self.refuse_paused() {
+      return;
+    }
     let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
     if self.tool == Some(Tool::Text) && kind != PointerKind::Eraser {
       self.text_down(Point::new(s.x, s.y));
@@ -263,14 +290,23 @@ impl Viewer {
   }
 
   pub fn undo(&mut self) {
+    if self.refuse_paused() {
+      return;
+    }
     self.edit(|e| e.undo().map(|_| ()));
   }
 
   pub fn redo(&mut self) {
+    if self.refuse_paused() {
+      return;
+    }
     self.edit(|e| e.redo().map(|_| ()));
   }
 
   pub fn delete_selection(&mut self) {
+    if self.refuse_paused() {
+      return;
+    }
     self.edit(|e| e.delete_selection());
   }
 
@@ -304,6 +340,10 @@ impl Viewer {
     let Some(k) = text_key(key, ctrl, shift) else {
       return false;
     };
+    let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
+    if writes && self.refuse_paused() {
+      return true;
+    }
     match k {
       TextKey::Enter => self.edit(|e| e.text_enter()),
       TextKey::Backspace => self.edit(|e| e.text_backspace()),
@@ -320,7 +360,7 @@ impl Viewer {
   /// Typed or IME-committed text for the open text box.
   pub fn text_input(&mut self, s: &str) {
     let s: String = s.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
-    if !s.is_empty() && self.editing_text() {
+    if !s.is_empty() && self.editing_text() && !self.refuse_paused() {
       self.edit(|e| e.text_insert(&s));
     }
   }
@@ -333,6 +373,9 @@ impl Viewer {
   /// Removes the selected text of the open box and returns it, for the clipboard.
   pub fn text_cut(&mut self) -> Option<String> {
     let mut cut = None;
+    if self.refuse_paused() {
+      return None;
+    }
     self.edit(|e| {
       cut = e.text_cut()?;
       Ok(())
@@ -342,7 +385,7 @@ impl Viewer {
 
   pub fn text_paste(&mut self, s: &str) {
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
-    if !s.is_empty() && self.editing_text() {
+    if !s.is_empty() && self.editing_text() && !self.refuse_paused() {
       self.edit(|e| e.text_paste(&s));
     }
   }
@@ -438,6 +481,13 @@ impl Viewer {
 }
 
 impl Viewer {
+  /// True (and the reason is the next `take_error`) while edits are paused: an edit started now could not be saved.
+  fn refuse_paused(&mut self) -> bool {
+    let Some(why) = self.paused() else { return false };
+    self.error = Some(why);
+    true
+  }
+
   fn sample(&self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) -> Sample {
     let p = self.view.to_page(Point::new(x, y));
     let mut s = Sample::new(p.x, p.y, t_ms as u32);
@@ -465,7 +515,7 @@ impl Viewer {
 
   /// Runs an editor command and shows what changed: strokes directly on the canvas, changed blocks by preparing the
   /// page again (synchronous here: the browser has one thread for us).
-  fn edit(&mut self, f: impl FnOnce(&mut Editor<MemoryStorage>) -> Result<(), EditorError>) {
+  fn edit(&mut self, f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>) {
     let Some(opened) = &mut self.opened else { return };
     let now = wall_ms();
     if let Err(e) = opened.editor.tick(now).and_then(|_| f(&mut opened.editor)) {
@@ -533,7 +583,7 @@ impl Viewer {
 }
 
 /// The stroke in progress, the lasso path and the selection frame, drawn on top.
-fn overlay(editor: &mut Editor<MemoryStorage>) -> Vec<Stroke> {
+fn overlay(editor: &mut Editor<PageStorage>) -> Vec<Stroke> {
   let guide = |points: Vec<InkPoint>| Stroke {
     id: StrokeId(uuid::Uuid::nil()),
     tool: InkTool::Pen,

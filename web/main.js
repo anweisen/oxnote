@@ -152,14 +152,61 @@ function showTree(rows) {
   }
 }
 
-// files: [{path, file}] with paths relative to what was picked or dropped; dir: the folder handle they came from
-// (showDirectoryPicker), which becomes the save target only if they open
+// the sync status of the open notebook folder: the header button's label and, while open, the side panel's lines
+// (none for OneNote files)
+function updateSync() {
+  const json = viewer?.sync_status();
+  const button = $("sync-button");
+  button.hidden = !json;
+  if (!json) {
+    $("sync").hidden = true;
+    return;
+  }
+  const s = JSON.parse(json);
+  button.textContent = `Sync: ${s.summary}`;
+  button.classList.toggle("warn", s.problems > 0);
+  if ($("sync").hidden) return;
+  $("sync-lines").replaceChildren(
+    ...s.lines.map((line) => {
+      const el = document.createElement("div");
+      el.className = line.level;
+      el.textContent = line.text;
+      return el;
+    }),
+  );
+}
+
+function showSync(open) {
+  $("sync").hidden = !open;
+  $("sync-button").classList.toggle("on", open);
+  updateSync();
+}
+
+// true (and says why, with the sync panel open) while this device's log cannot be read: an edit started now could
+// not be saved, so it is refused before it starts
+function paused() {
+  const why = viewer?.paused();
+  if (!why) return false;
+  status(why);
+  showSync(true);
+  return true;
+}
+
+// files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
+// be opened; dir: the folder handle they came from (showDirectoryPicker), which becomes the save target only if they
+// open
 async function open(files, dir = null) {
   if (!viewer || files.length === 0) return;
   status(`reading ${files.length} files...`);
   const t0 = performance.now();
-  for (const { path, file } of files) {
-    viewer.add_file(path, new Uint8Array(await file.arrayBuffer()));
+  for (const { path, file, error } of files) {
+    // a file that cannot be read (a cloud file not downloaded yet) is reported, the rest still opens
+    try {
+      if (error) throw new Error(error);
+      viewer.add_file(path, new Uint8Array(await file.arrayBuffer()));
+    } catch (e) {
+      viewer.add_unreadable(path, e?.message || String(e));
+    }
   }
   try {
     const rows = JSON.parse(viewer.open());
@@ -183,6 +230,7 @@ async function open(files, dir = null) {
   const editable = viewer.editable();
   $("insert-file").disabled = !editable;
   $("insert").classList.toggle("off", !editable);
+  updateSync();
   afterEdit();
 }
 
@@ -190,7 +238,7 @@ const insertable = /\.(png|jpe?g|gif|bmp|tiff?|webp|pdf)$/i;
 
 // places images and PDFs on the open page of an editable notebook
 async function insert(files) {
-  if (!viewer?.editable()) return;
+  if (!viewer?.editable() || paused()) return;
   for (const file of files) {
     try {
       viewer.insert_file(file.name, new Uint8Array(await file.arrayBuffer()));
@@ -265,6 +313,8 @@ function afterEdit() {
   if (!viewer) return;
   const err = viewer.take_error();
   if (err) status(err);
+  if (err && viewer.paused()) showSync(true);
+  else if (!$("sync").hidden) updateSync();
   const n = viewer.changed_files().length;
   $("save").textContent = n ? `Save (${n})` : "Save";
   $("save").disabled = !n || !folder;
@@ -346,8 +396,13 @@ function textInput() {
 async function fromDirectory(dir, prefix = `${dir.name}/`) {
   const out = [];
   for await (const [name, handle] of dir.entries()) {
-    if (handle.kind === "file") out.push({ path: prefix + name, file: await handle.getFile() });
-    else out.push(...(await fromDirectory(handle, `${prefix}${name}/`)));
+    if (handle.kind === "file") {
+      try {
+        out.push({ path: prefix + name, file: await handle.getFile() });
+      } catch (e) {
+        out.push({ path: prefix + name, error: e?.message || String(e) });
+      }
+    } else out.push(...(await fromDirectory(handle, `${prefix}${name}/`)));
   }
   return out;
 }
@@ -382,6 +437,7 @@ async function save() {
       saved++;
     }
     status(moved() ? "save stopped: another notebook was opened" : `saved ${saved} files`);
+    updateSync();
   } catch (e) {
     status(`saving failed: ${e}`);
   }
@@ -404,6 +460,7 @@ function input() {
       if (!(inking && e.pointerType === "pen" && active.type !== "pen")) return;
       end();
     }
+    if (viewer?.inking() && e.button === 0 && !e.altKey && paused()) return;
     active = { id: e.pointerId, type: e.pointerType };
     stage.setPointerCapture(e.pointerId);
     if (viewer?.inking() && e.button === 0 && !e.altKey) {
@@ -495,6 +552,7 @@ function input() {
   $("undo").onclick = () => (viewer.undo(), afterEdit());
   $("redo").onclick = () => (viewer.redo(), afterEdit());
   $("save").onclick = save;
+  $("sync-button").onclick = () => showSync($("sync").hidden);
   window.addEventListener("keydown", (e) => {
     // the text box's textarea handles its own keys
     if (!viewer || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;

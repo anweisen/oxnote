@@ -4,8 +4,9 @@
 // and a notebook switch), draws a stroke, saves it and checks that the saved log brings it back, types into a text
 // box (Backspace and Ctrl+Z edit the text, Save takes it), inserts images and a PDF, checks where Save writes
 // (only the folder the open notebook came from, edits during a save stay unsaved) and that a crashing PDF worker is
-// restarted without a resend loop. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh`
-// first.
+// restarted without a resend loop, and that the Sync button and panel list sync problems (a missing asset, a cloud
+// placeholder, a file that cannot be read) and refuse edits while this browser's own log cannot be read. The notebook
+// folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const fs = require("fs");
@@ -78,20 +79,27 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
   await page.waitForTimeout(2000);
 }
 
-// seeds the stubbed directory picker with every file under dir (files saved earlier stay), then opens it the way a
+// seeds the stubbed directory picker with every file under dir (files saved earlier stay) but those in leaveOut, plus
+// extra files ([{path, bytes, fail}], paths in the folder; fail: the file cannot be read), then opens it the way a
 // user does: the Open folder button, showDirectoryPicker, read-write so Save works
-async function pickFolder(page, dir) {
+async function pickFolder(page, dir, { leaveOut = [], extra = [] } = {}) {
   const base = path.join(repo, dir);
-  const files = walk(base).map((f) => ({
-    url: `/${rel(repo, f)}`,
-    path: `${path.basename(base)}/${rel(base, f)}`,
-  }));
-  await page.evaluate(async (files) => {
-    const list = [];
-    for (const f of files) list.push({ path: f.path, bytes: new Uint8Array(await (await fetch(f.url)).arrayBuffer()) });
-    window.__oxnoteFs.seed(list);
-    document.getElementById("status").textContent = "";
-  }, files);
+  const name = path.basename(base);
+  const files = walk(base)
+    .filter((f) => !leaveOut.includes(rel(base, f)))
+    .map((f) => ({ url: `/${rel(repo, f)}`, path: `${name}/${rel(base, f)}` }));
+  const more = extra.map((f) => ({ path: `${name}/${f.path}`, bytes: f.bytes ?? [], fail: f.fail }));
+  await page.evaluate(
+    async ([files, more]) => {
+      const list = [];
+      for (const f of files) {
+        list.push({ path: f.path, bytes: new Uint8Array(await (await fetch(f.url)).arrayBuffer()) });
+      }
+      window.__oxnoteFs.seed([...list, ...more]);
+      document.getElementById("status").textContent = "";
+    },
+    [files, more],
+  );
   await page.click("label:has(#pick-folder)");
   await page.waitForFunction(() => /pages/.test(document.getElementById("status").textContent), null, {
     timeout: 30000,
@@ -578,6 +586,94 @@ server.listen(0, async () => {
     await page.evaluate(() => {
       for (const p of Object.keys(window.__oxnoteFs.written)) delete window.__oxnoteFs.written[p];
     });
+
+    // sync status: a copy of the notebook with its image left out, a cloud placeholder for the next segment of its log
+    // and another device's log that cannot be read
+    const nbDir = path.join(repo, notebook);
+    const nbFiles = walk(nbDir).map((f) => rel(nbDir, f));
+    const image = nbFiles.find(
+      (p) => p.startsWith("assets/") && !fs.readFileSync(path.join(nbDir, p)).subarray(0, 4).equals(Buffer.from("%PDF")),
+    );
+    const nbDevice = nbFiles.find((p) => p.startsWith("log/")).split("/")[1];
+    const otherLog = "log/00000000-0000-4000-8000-0000000000ff/00000000.jsonl";
+    const syncPage = await start(browser, errors);
+    await pickFolder(syncPage, notebook, {
+      leaveOut: [image],
+      extra: [
+        { path: `log/${nbDevice}/.00000001.jsonl.icloud` },
+        { path: otherLog, bytes: [123], fail: "not downloaded yet" },
+      ],
+    });
+    const syncOpened = await syncPage.textContent("#status");
+    check(/^\d+ pages/.test(syncOpened), `a notebook with sync problems opens: ${syncOpened}`);
+    const syncLabel = await syncPage.textContent("#sync-button");
+    check(syncLabel === "Sync: 3 sync problems", `the Sync button shows the summary: ${syncLabel}`);
+    check(await syncPage.isHidden("#sync"), "the sync panel starts closed");
+    await syncPage.click("#sync-button");
+    check(await syncPage.isVisible("#sync"), "the Sync button opens the panel");
+    const problems = await syncPage.$$eval("#sync-lines .problem", (els) => els.map((e) => e.textContent));
+    const listed = [image, `log/${nbDevice}/00000001.jsonl`, otherLog].every((p) => problems.some((t) => t.includes(p)));
+    check(problems.length === 3 && listed, `the panel lists the three paths: ${problems.join(" | ")}`);
+    const warnColor = await syncPage.$eval("#sync-lines .problem", (e) => getComputedStyle(e).color);
+    const okColor = await syncPage.$eval("#sync-lines .ok", (e) => getComputedStyle(e).color);
+    check(warnColor !== okColor, `problem lines have a warning color (${warnColor}, others ${okColor})`);
+    await syncPage.click("#sync-button");
+    check(await syncPage.isHidden("#sync"), "the Sync button closes the panel");
+    await syncPage.close();
+
+    // this browser's own log cannot be read: edits are refused before they start
+    const pausedPage = await start(browser, errors);
+    const me = await pausedPage.evaluate(() => localStorage.getItem("oxnote-device"));
+    await pickFolder(pausedPage, notebook, {
+      extra: [{ path: `log/${me}/00000000.jsonl`, bytes: [123], fail: "not downloaded yet" }],
+    });
+    const refusal = "this device's log cannot be read right now, edits are paused until it can";
+    const pausedLabel = await pausedPage.textContent("#sync-button");
+    check(pausedLabel === "Sync: 2 sync problems", `paused edits are a sync problem: ${pausedLabel}`);
+    // the panel narrows the canvas: open it first, then close it, so the refusal is what opens it again
+    await pausedPage.click("#sync-button");
+    await pausedPage.waitForTimeout(500);
+    const pausedBefore = await inked(pausedPage);
+    await pausedPage.click("#sync-button");
+    await penStroke(pausedPage, 0.3, 0.6);
+    await pausedPage.waitForTimeout(500);
+    const pausedStatus = await pausedPage.textContent("#status");
+    check(pausedStatus === refusal, `a pen stroke is refused at pointer-down: ${pausedStatus}`);
+    const pausedAfter = await inked(pausedPage);
+    check(Math.abs(pausedAfter - pausedBefore) < 1e-6, `no ink is drawn (${pausedBefore} -> ${pausedAfter})`);
+    check(await pausedPage.isVisible("#sync"), "the refusal opens the sync panel");
+    const pausedLines = await pausedPage.$$eval("#sync-lines .problem", (els) => els.map((e) => e.textContent));
+    check(
+      pausedLines.includes("edits paused: this device's log cannot be read"),
+      `the panel says edits are paused: ${pausedLines.join(" | ")}`,
+    );
+    const pausedTries = [];
+    for (const tool of ["eraser", "lasso", "text"]) {
+      await pausedPage.evaluate((tool) => {
+        window.oxnote.setTool(tool);
+        document.getElementById("status").textContent = "";
+      }, tool);
+      const box = await pausedPage.locator("#canvas").boundingBox();
+      await pausedPage.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.4);
+      pausedTries.push([tool, await pausedPage.textContent("#status")]);
+    }
+    for (const [label, action] of [
+      ["undo", () => pausedPage.click("#undo")],
+      ["redo", () => pausedPage.click("#redo")],
+      ["insert", async () => dropFile(pausedPage, "dot.png", png)],
+    ]) {
+      await pausedPage.evaluate(() => (document.getElementById("status").textContent = ""));
+      await action();
+      await pausedPage.waitForTimeout(200);
+      pausedTries.push([label, await pausedPage.textContent("#status")]);
+    }
+    const notRefused = pausedTries.filter(([, s]) => s !== refusal);
+    check(notRefused.length === 0, `eraser, lasso, text, undo, redo and insert are refused: ${notRefused.join(" | ")}`);
+    const editing = await pausedPage.evaluate(() => window.oxnote.viewer().editing_text());
+    check(!editing, "no text box opens while edits are paused");
+    const pausedChanged = await pausedPage.evaluate(() => window.oxnote.viewer().changed_files());
+    check(pausedChanged.length === 0, `nothing is left to save: ${pausedChanged}`);
+    await pausedPage.close();
 
     // a second pointer (the mouse, a palm) during a pen stroke neither adds to the stroke nor ends it
     const multi = await start(browser, errors);

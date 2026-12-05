@@ -4,6 +4,8 @@
 // folder; every write lands in it and in __oxnoteFs.written under the path relative to the picked folder.
 // reset() starts another, empty folder for the next pick (the earlier one keeps its files and handles);
 // files(name) lists a folder by name, the current one without; delayMs slows down every write (saves in progress).
+// A seeded file with `fail: "message"` cannot be read: its File's arrayBuffer() rejects, as a cloud file that is not
+// downloaded does.
 (() => {
   const error = (name, message) => new DOMException(message, name);
   const roots = new Map();
@@ -42,11 +44,22 @@
     };
   }
 
+  class UnreadableFile extends File {
+    constructor(bytes, name, message) {
+      super([bytes], name);
+      this.message = message;
+    }
+    arrayBuffer() {
+      return Promise.reject(error("NotReadableError", this.message));
+    }
+  }
+
   function fileHandle(node, rel) {
     return {
       kind: "file",
       name: node.name,
       async getFile() {
+        if (node.fail) return new UnreadableFile(node.bytes, node.name, node.fail);
         return new File([node.bytes], node.name);
       },
       async createWritable() {
@@ -68,7 +81,7 @@
   }
 
   function seed(files) {
-    for (const { path, bytes } of files) {
+    for (const { path, bytes, fail } of files) {
       const parts = path.split("/");
       if (root.children.size === 0) {
         roots.delete(root.name);
@@ -80,7 +93,7 @@
         if (!node.children.has(p)) node.children.set(p, { name: p, children: new Map() });
         node = node.children.get(p);
       }
-      node.children.set(parts.at(-1), { name: parts.at(-1), bytes: new Uint8Array(bytes) });
+      node.children.set(parts.at(-1), { name: parts.at(-1), bytes: new Uint8Array(bytes), fail });
     }
   }
 

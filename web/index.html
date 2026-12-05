@@ -33,6 +33,13 @@
   #hint[hidden] { display: none; }
   #hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); pointer-events: none;
     text-align: center; padding: 24px; }
+  #sync-button.warn { color: #e5a50a; }
+  aside { width: 320px; flex: none; overflow-y: auto; border-left: 1px solid var(--line); padding: 6px 0; }
+  aside[hidden] { display: none; }
+  aside h2 { font-size: 13px; margin: 0; padding: 3px 10px 6px; color: var(--dim); font-weight: 600; }
+  aside div { padding: 3px 10px; overflow-wrap: anywhere; }
+  aside .ok { color: var(--dim); }
+  aside .problem { color: #e5a50a; }
   @media (max-width: 640px) { nav { width: 40%; } }
 </style>
 </head>
@@ -47,6 +54,7 @@
   <label id="insert" class="off">Insert...<input id="insert-file" type="file" multiple accept="image/*,.pdf"
     disabled></label>
   <button id="save" disabled>Save</button>
+  <button id="sync-button" hidden>Sync</button>
   <span id="status">loading...</span>
 </header>
 <main>
@@ -57,6 +65,7 @@
     <div id="hint">Open or drop an oxnote notebook folder, a OneNote notebook folder or .one files.<br>
       Nothing leaves this browser.</div>
   </div>
+  <aside id="sync" hidden><h2>Sync</h2><div id="sync-lines"></div></aside>
 </main>
 <script type="module" src="main.js"></script>
 </body>
