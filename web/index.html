@@ -17,7 +17,9 @@
   header button:disabled { opacity: 0.45; cursor: default; }
   header label.off { opacity: 0.45; cursor: default; }
   .tools { display: inline-flex; gap: 4px; }
-  #status { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* the status takes the space left and is cut, so a long status or Sync label never wraps the header */
+  #status { flex: 1 1 0; min-width: 0; color: var(--dim); white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
   main { flex: 1; display: flex; min-height: 0; }
   nav { width: 260px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); padding: 4px 0; }
   nav div { padding: 3px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
