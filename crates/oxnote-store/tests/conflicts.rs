@@ -700,6 +700,55 @@ fn concurrent_typing_is_text_merged() {
   assert_eq!(conflicts(&b), expected);
 }
 
+#[test]
+fn repeated_conflicts_on_one_item_are_one_entry() {
+  let (mut a, mut b, _, p) = pair();
+  let blocks: Vec<_> = (0..2)
+    .map(|_| oxnote_core::Block::new(oxnote_core::Point::ZERO, text("hello")))
+    .collect();
+  let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
+  let creates = blocks
+    .into_iter()
+    .map(|block| Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block,
+    })
+    .collect();
+  a.apply(creates, 2).unwrap();
+  sync(&a, &mut b);
+  // both devices offline, ten commits each: typing in two blocks and retitling the page
+  for round in 0..10 {
+    for (store, tag) in [(&mut a, "a"), (&mut b, "b")] {
+      let client = device_client(store.device());
+      let mut ops: Vec<Op> = ids
+        .iter()
+        .map(|&id| {
+          let BlockContent::Text(new) = text(&format!("hello {tag}{round}")) else {
+            unreachable!()
+          };
+          store.state().text_update(id, &new, client).unwrap()
+        })
+        .collect();
+      ops.push(retitle(p, &format!("{tag}{round}")));
+      store.apply(ops, 3 + round).unwrap();
+    }
+  }
+  exchange(&mut a, &mut b);
+  let found = conflicts(&a);
+  assert_eq!(found, conflicts(&b));
+  let mut items: Vec<_> = found.iter().map(|c| (c.item, c.field.clone())).collect();
+  items.sort();
+  let mut want = vec![(ids[0].0, None), (ids[1].0, None), (p.0, Some("title".to_string()))];
+  want.sort();
+  assert_eq!(items, want, "{found:?}");
+  assert_eq!(a.sync_status().summary(), "in sync (2 devices), 3 merged");
+  // the entry is the newest of its repeats
+  let title = found.iter().find(|c| c.item == p.0).unwrap();
+  assert_eq!((title.winner.device, title.loser.device), (device(2), device(1)));
+  assert_eq!(title.winner.seq, 30);
+}
+
 /// A folder with hand-written segments: `(device, segment number, lines)`.
 fn folder(segments: &[(Uuid, u32, Vec<String>)]) -> MemoryStorage {
   let mut storage = MemoryStorage::new();

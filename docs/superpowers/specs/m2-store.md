@@ -94,9 +94,10 @@ One JSON object per line:
   `text_update`, stroke op or block create was concurrent; ops on the blocks of a deleted page count for the page;
   the winner is the delete), `text_merged` (a `text_update` on a block whose previous
   `text_update` was concurrent). Item = the id the op names (the notebook id for `set_notebook`); otherwise the winner
-  is the later op in total order. The newest 200 are kept plus a total count; a full replay starts over. Snapshots
-  carry the last writers and the `seen` maps but not the list, so conflicts among ops a snapshot covers are not
-  listed while later ops are still checked against them.
+  is the later op in total order. Repeats of one kind, item and field between the same two devices are one entry, the
+  newest. The newest 200 are kept plus a total count; a full replay starts over. Snapshots carry the last writers and
+  the `seen` maps but not the list, so conflicts among ops a snapshot covers are not listed while later ops are still
+  checked against them.
 - An op that would not read back the same (NaN or infinite numbers outside ink points, which JSON cannot hold) is
   refused by `apply`.
 

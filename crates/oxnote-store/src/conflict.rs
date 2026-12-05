@@ -216,15 +216,29 @@ impl ConflictTracker {
     if !self.concurrent(later, earlier) {
       return;
     }
-    self.conflicts.push_front(Conflict {
+    let conflict = Conflict {
       kind,
       item,
       field: field.map(str::to_string),
       winner,
       loser,
+    };
+    // repeats of one conflict between the same two devices (typing back and forth) are one entry, the newest
+    let pair = |c: &Conflict| {
+      let (x, y) = (c.winner.device, c.loser.device);
+      (x.min(y), x.max(y))
+    };
+    let repeat = self.conflicts.iter().position(|c| {
+      c.kind == conflict.kind && c.item == conflict.item && c.field == conflict.field && pair(c) == pair(&conflict)
     });
+    match repeat {
+      Some(i) => {
+        self.conflicts.remove(i);
+      }
+      None => self.count += 1,
+    }
+    self.conflicts.push_front(conflict);
     self.conflicts.truncate(KEPT);
-    self.count += 1;
   }
 
   /// True if `item` is deleted (the op is ignored); reports it when the delete was concurrent to the op.
@@ -315,14 +329,33 @@ mod tests {
       name: Some(format!("n{n}")),
       color: None,
     };
-    for n in 0..250 {
-      // two devices, equal clocks, no `seen`: concurrent under the Lamport rule
-      t.observe(key(n + 1, 1, n + 1), None, &rename(n), &State::default());
-      t.observe(key(n + 1, 2, n + 1), None, &rename(n), &State::default());
+    for n in 0..250u64 {
+      // a new pair of devices each round (repeats within one pair are one entry); equal clocks, no `seen`:
+      // concurrent under the Lamport rule
+      let d = u128::from(n) * 2;
+      t.observe(key(n + 1, d + 1, 1), None, &rename(n), &State::default());
+      t.observe(key(n + 1, d + 2, 1), None, &rename(n), &State::default());
     }
     assert_eq!(t.count(), 250);
     assert_eq!(t.conflicts().len(), KEPT);
-    assert_eq!(t.conflicts()[0].winner, key(250, 2, 250));
+    assert_eq!(t.conflicts()[0].winner, key(250, 500, 1));
+  }
+
+  #[test]
+  fn repeats_between_one_pair_are_one_entry() {
+    let mut t = ConflictTracker::new(Uuid::from_u128(9));
+    let rename = Op::SetNotebook {
+      name: Some("n".into()),
+      color: None,
+    };
+    for n in 1..=5 {
+      t.observe(key(n, 1, n), None, &rename, &State::default());
+      t.observe(key(n, 2, n), None, &rename, &State::default());
+    }
+    t.observe(key(5, 3, 1), None, &rename, &State::default());
+    assert_eq!(t.count(), 2);
+    let pairs: Vec<_> = t.conflicts().iter().map(|c| (c.winner, c.loser)).collect();
+    assert_eq!(pairs, [(key(5, 3, 1), key(5, 2, 5)), (key(5, 2, 5), key(5, 1, 5))]);
   }
 
   #[test]

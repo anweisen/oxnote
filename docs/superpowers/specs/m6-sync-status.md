@@ -69,9 +69,11 @@ Gaps:
   - `text_merged`: a `text_update` applied to a block whose previous `text_update` came from a concurrent op (both
     kept, merged per character).
 - Conflicts are what this store instance saw while replaying (at open and on refresh), newest first, at most 200 kept
-  plus a total count. With a snapshot from the cache, conflicts among the ops the snapshot covers are not listed;
-  snapshots written before the conflict tracker existed load with an empty one, so later ops are not checked
-  against the ops such a snapshot covers.
+  plus a total count. Repeats of one conflict (same kind, item and field between the same two devices, in either
+  role, such as two devices typing in one block by turns) are one entry: the newest replaces the older one and the
+  count does not grow (fix wave after the final review). With a snapshot from the cache, conflicts among the ops the
+  snapshot covers are not listed; snapshots written before the conflict tracker existed load with an empty one, so
+  later ops are not checked against the ops such a snapshot covers.
   Equal op sets replayed from scratch give equal conflict lists on every device.
 - **Status details** (accepted during Task 2): `problems()` counts missing assets, unreadable files, placeholders,
   seq gaps, torn and broken segments, plus 1 while edits are paused (`writable` false, Problem line
