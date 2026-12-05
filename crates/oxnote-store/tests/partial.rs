@@ -134,6 +134,47 @@ fn placeholder_beside_real_file_is_ignored() {
 }
 
 #[test]
+fn placeholder_for_middle_segment_is_reported_and_heals() {
+  let mut a = replica(device(1));
+  let mut b = replica(device(2));
+  a.apply(vec![create_section(SectionId::new(), "a0", "a")], 1).unwrap();
+  b.set_segment_limit(1);
+  for i in 0..3 {
+    b.apply(
+      vec![create_section(SectionId::new(), &format!("b{i}"), &format!("b{i}"))],
+      1,
+    )
+    .unwrap();
+  }
+  let mut folder = a.storage().clone();
+  copy_files(b.storage(), &mut folder);
+  let middle = seg(device(2), 1);
+  let bytes = folder.files()[&middle].clone();
+  folder.remove(&middle).unwrap();
+  let stub = format!("log/{}/.00000001.jsonl.icloud", device(2));
+  folder.put(&stub, b"bplist00".to_vec());
+
+  let mut store = Store::open(flaky(folder, &[&stub]), device(3)).unwrap();
+  assert_eq!(section_names(&store.notebook()), ["a", "b0", "b2"]);
+  let w = store.warnings();
+  let at_middle = for_path(&w, &middle);
+  assert_eq!(at_middle.len(), 1, "{w:?}");
+  assert_eq!(at_middle[0].message, "not downloaded yet (cloud placeholder)");
+  let status = store.sync_status();
+  assert!(
+    problem_texts(&status).contains(&format!("{middle}: not downloaded yet")),
+    "{:?}",
+    problem_texts(&status)
+  );
+
+  store.storage_mut().inner.put(&middle, bytes);
+  store.storage_mut().inner.remove(&stub).unwrap();
+  store.refresh().unwrap();
+  assert_eq!(section_names(&store.notebook()), ["a", "b0", "b1", "b2"]);
+  assert!(store.warnings().is_empty(), "{:?}", store.warnings());
+}
+
+#[test]
 fn asset_placeholder_is_not_an_asset() {
   let mut folder = two_devices();
   let hash = ContentHash::of(b"picture");
