@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use oxnote_core::{Asset, AssetId, ContentHash, Notebook, SectionId};
 use oxnote_store::{
-  AssetProblem, Level, MemoryStorage, Op, Storage, Store, StoreError, SyncStatus, Warning, asset_path,
+  AssetProblem, Level, MemoryStorage, Op, Storage, Store, StoreError, SyncStatus, Warning, asset_path, parse_segment,
 };
 use uuid::Uuid;
 
@@ -256,6 +256,40 @@ fn writing_resumes_after_own_log_heals() {
     .unwrap();
   assert_eq!(store.op_count(), 3);
   // a fresh open reads all three ops: no seq was reused, nothing dropped as a duplicate
+  let fresh = Store::open(store.storage().inner.clone(), device(1)).unwrap();
+  assert_eq!(fresh.op_count(), 3);
+  assert_eq!(section_names(&fresh.notebook()), ["a", "b", "c"]);
+  assert!(fresh.warnings().is_empty(), "{:?}", fresh.warnings());
+  assert_eq!(fresh.notebook(), store.notebook());
+}
+
+#[test]
+fn own_segment_unreadable_with_snapshot_resumes_at_next_seq() {
+  let mut a = replica(device(1));
+  a.apply(vec![create_section(SectionId::new(), "a0", "a")], 1).unwrap();
+  a.apply(vec![create_section(SectionId::new(), "a1", "b")], 2).unwrap();
+  assert!(a.write_snapshot().unwrap());
+  let folder = a.storage().clone();
+  let own = seg(device(1), 0);
+  // the desktop's path: the snapshot cache covers the unreadable segment, so the notebook still shows
+  let mut store =
+    Store::open_with_cache(flaky(folder.clone(), &[&own]), a.cache().unwrap().clone(), device(1)).unwrap();
+  assert_eq!(section_names(&store.notebook()), ["a", "b"]);
+  assert_eq!(for_path(&store.warnings(), &own).len(), 1);
+  assert_refuses(&mut store, &folder);
+
+  store.storage_mut().fail.clear();
+  store.refresh().unwrap();
+  assert!(store.writable());
+  store
+    .apply(vec![create_section(SectionId::new(), "a2", "c")], 3)
+    .unwrap();
+  let seqs: Vec<u64> = parse_segment(&store.storage().inner.files()[&own], 1)
+    .ops
+    .iter()
+    .map(|e| e.seq)
+    .collect();
+  assert_eq!(seqs, [1, 2, 3]);
   let fresh = Store::open(store.storage().inner.clone(), device(1)).unwrap();
   assert_eq!(fresh.op_count(), 3);
   assert_eq!(section_names(&fresh.notebook()), ["a", "b", "c"]);
