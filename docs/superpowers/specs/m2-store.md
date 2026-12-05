@@ -50,6 +50,13 @@ real OneNote first.
   readers ignore names that are not 64 hex digits. Writing an existing hash is a no-op.
 - No snapshots or other caches in the folder: a `snapshots/` folder (written by early M2 builds) is ignored.
 - Unknown files and folders are ignored (sync clients add their own).
+- Cloud placeholders (M6): iCloud Drive leaves `.<name>.icloud` where a file is not downloaded yet. In
+  `log/<device>/`, `.<segment>.icloud` (segment = 8 digits + `.jsonl`) with no `<segment>` next to it stands for that
+  segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset. They are never read or written, only
+  reported (warning and sync status; a placeholder in this device's own log pauses edits); once the real file is
+  there the placeholder is ignored. Other dot files stay ignored. A file that exists but cannot be read (any I/O error
+  but not found) is skipped the same way and read again on the next refresh; only `oxnote.json` fails the open. Rules:
+  `docs/superpowers/specs/m6-sync-status.md`.
 
 ## Operation log
 
@@ -134,8 +141,9 @@ overlong varints, no step outside the grid range, no flags for `n = 0`, no mode 
 bitmap or base64 bits, no trailing bytes. A string that fails is a parse error of its op, which is skipped with a
 warning like an unknown op (never a panic); fuzz target `stroke_points`.
 
-Effect (release, rdev): the ink-heavy 540 MB section went from a 579 MB log to 127 MB (points 56 MB of it; the rest is
-per-op and per-stroke JSON, one block per stroke in that notebook); a 1.8 GB notebook from 284 MB to 72 MB.
+Effect (release, Linux x86_64 dev machine): the ink-heavy 540 MB section went from a 579 MB log to 127 MB (points
+56 MB of it; the rest is per-op and per-stroke JSON, one block per stroke in that notebook); a 1.8 GB notebook from
+284 MB to 72 MB.
 
 ### Operations
 
@@ -204,13 +212,17 @@ Conflict rules, all following from replay order:
   files of one notebook. The own device's snapshot is preferred; any device's can be read. One is skipped with a
   warning when unreadable, of another notebook or format, or when a segment it has read is now missing, shorter or
   differs in the last 256 bytes it read (hash kept per segment; a different copy of the same notebook, e.g. a backup
-  next to the synced folder or the same `.one` imported again). Snapshots without these hashes are not used. Without a cache the store
-  replays every log and `write_snapshot` does nothing.
-- Snapshots stay in M2 (2026-12-04, measured in release on rdev): with compact strokes a snapshot of a freshly imported
-  notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s; 1.8 GB notebook: 0.67 s vs
-  0.73 s), because both parse the same amount of JSON. Their value grows with edit history, which replay has to redo
-  and a snapshot does not: 100k text edits on 1000 blocks are a 48 MB log replayed in 200 ms vs a 0.6 MB snapshot
-  loaded in 5 ms. Out of the synced folder they cost no sync traffic, so they stay, as a cache only.
+  next to the synced folder or the same `.one` imported again). Snapshots without these hashes are not used.
+  Snapshots written before M6 lack the conflict tracker (last writers, `seen` maps) and the per-device `latest`
+  envelope; they still load, with both empty: conflicts with the ops they cover are not found, and a device's last
+  clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
+  does nothing.
+- Snapshots stay in M2 (2026-12-04, measured in release on a Linux x86_64 dev machine): with compact strokes a
+  snapshot of a freshly imported notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s;
+  1.8 GB notebook: 0.67 s vs 0.73 s), because both parse the same amount of JSON. Their value grows with edit
+  history, which replay has to redo and a snapshot does not: 100k text edits on 1000 blocks are a 48 MB log replayed
+  in 200 ms vs a 0.6 MB snapshot loaded in 5 ms. Out of the synced folder they cost no sync traffic, so they stay, as
+  a cache only.
 - Local edits: `Store::apply(ops, now_ms)` assigns seq and clock, appends to the own log, applies. Applying stays
   incremental while new ops sort after everything applied; a remote op that sorts earlier triggers a full replay
   (all logs are read again; M2 keeps no op history in memory).
@@ -228,10 +240,11 @@ Conflict rules, all following from replay order:
   `replace` (atomic, own files only), `rename`, `remove`; `FsStorage` (std, not on wasm32) and `MemoryStorage`
   (tests, web).
 - `Store<S, C = MemoryStorage>` (`C` = snapshot cache): `create`, `open`, `open_with_cache`, `with_cache`,
-  `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`, `warnings()`, plus `pos(id)` (a
-  sibling's key, for `key_between`) and `set_segment_limit` (tests); `notebook_id_in(&storage)` reads a folder's id
-  before opening (to find its cache). It implements `oxnote_core::AssetSource`, so `oxnote-export` reads assets
-  straight from a folder. `asset_bytes` checks the hash, so a partially synced asset counts as missing.
+  `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`, `warnings()`, `sync_status()` and
+  `writable()` (M6), plus `pos(id)` (a sibling's key, for `key_between`) and `set_segment_limit` (tests);
+  `notebook_id_in(&storage)` reads a folder's id before opening (to find its cache). It implements
+  `oxnote_core::AssetSource`, so `oxnote-export` reads assets straight from a folder. `asset_bytes` checks the hash,
+  so a partially synced asset counts as missing.
 - `points::{encode, decode}`: the compact stroke codec, public for the fuzz target.
 - Dependencies: `oxnote-core`, `serde`, `serde_json`, `uuid`, `thiserror` (all approved). Builds for wasm32.
 
@@ -260,4 +273,6 @@ write); `--no-cache` does neither.
 ## Out of scope for M2
 
 Garbage collection of logs and unreferenced assets, encryption, per-character text merging, file watching (the shells
-call `refresh`), and a relay. Those belong to M6.
+call `refresh`), and a relay. Per-character text merging (Yrs, `docs/research/text-crdt.md`), partially synced folders
+and the sync status came in M6: `docs/superpowers/specs/m6-sync-status.md`, which also lists what is still out of
+scope (garbage collection, encryption, the relay, iOS file coordination).

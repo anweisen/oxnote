@@ -1,8 +1,8 @@
 # Text merging for M6: Automerge vs Loro vs Yrs
 
-Measured 2026-12-04 on rdev (release builds, x86_64; wasm32 sizes with `opt-level = "s"`, LTO, stripped). Versions
-from crates.io that day: `automerge` 0.12.0, `loro` 1.20.0, `yrs` 0.28.2 (the Rust port of Yjs). All three are MIT
-licensed, which `deny.toml` allows. The throwaway benchmark is not in the repo.
+Measured 2026-12-04 on a Linux x86_64 dev machine (release builds; wasm32 sizes with `opt-level = "s"`, LTO,
+stripped). Versions from crates.io that day: `automerge` 0.12.0, `loro` 1.20.0, `yrs` 0.28.2 (the Rust port of Yjs).
+All three are MIT licensed, which `deny.toml` allows. The throwaway benchmark is not in the repo.
 
 ## What oxnote needs
 

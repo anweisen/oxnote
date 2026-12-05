@@ -65,7 +65,7 @@ halves the staircase of whole-pixel positions. Under the one-sample lag bound a 
 EMA (the bound clamps it most of the time) and needs three parameters, so it is not used (`Smoothing::OneEuro` stays
 for experiments).
 
-#### Eraser benchmark (release, rdev, `examples/erase_bench.rs`)
+#### Eraser benchmark (release, Linux x86_64 dev machine, `examples/erase_bench.rs`)
 
 20 000 handwriting-sized strokes of 30 segments (600 000 segments): index built in 40 ms; eraser sample (4 pt
 capsule from the previous sample) p50 1.2 us, p99 3.0 us, max 115 us; brute force 3.0 ms per sample.

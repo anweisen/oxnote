@@ -204,7 +204,7 @@ depend on hayro: it asks the host for tiles and the host renders them with `oxno
 
 ## Measurements
 
-Release build on rdev (Intel Core Ultra 7 255H, 10 threads available to the container), 2026-12-04.
+Release build on a Linux dev machine (Intel Core Ultra 7 255H, 10 threads available to the container), 2026-12-04.
 `cargo run --release -p oxnote-pdf --example pdf_bench -- <file.pdf> [pages]` and `--example pdf_replace -- <old>
 <new>`. Documents: a 1048-page discrete-math lecture script (13 MB, CC BY-SA, the research's 1000-page case) and two
 arXiv version pairs (downloaded for the run, not committed).

@@ -1,6 +1,6 @@
 # M6: partially synced folders and sync status
 
-Status: planned 2026-12-05. Milestone M6 ("Sync"). Builds on the folder format and merge rules in
+Status: done 2026-12-05 (planned the same day). Milestone M6 ("Sync"). Builds on the folder format and merge rules in
 `docs/superpowers/specs/m2-store.md`; per-character text merge (Yrs) is done (`docs/research/text-crdt.md`). Plan:
 `docs/superpowers/plans/m6-sync-status.md`. No new dependencies.
 
@@ -59,13 +59,16 @@ Gaps:
   another device:
   - `overwritten`: an `update_*` or `set_notebook` op sets a field whose current value came from a concurrent
     `update_*`/`set_notebook` op (last writer wins: the earlier one lost). Creates are not tracked (a device can only
-    update what it has seen created).
+    update what it has seen created), nor are bookkeeping timestamps such as `update_page.modified_ms` (changed
+    during Task 3: every edit bumps them, so they would flood the list).
   - `delete_won`: an op on a deleted item is ignored and the delete was concurrent to it, or a delete removes an item
-    whose last update was concurrent to the delete.
+    whose last update was concurrent to the delete. The delete is named the winner in both orders (Task 3).
   - `text_merged`: a `text_update` applied to a block whose previous `text_update` came from a concurrent op (both
     kept, merged per character).
 - Conflicts are what this store instance saw while replaying (at open and on refresh), newest first, at most 200 kept
-  plus a total count. With a snapshot from the cache, conflicts among the ops the snapshot covers are not listed.
+  plus a total count. With a snapshot from the cache, conflicts among the ops the snapshot covers are not listed;
+  snapshots written before the conflict tracker existed load with an empty one, so later ops are not checked
+  against the ops such a snapshot covers.
   Equal op sets replayed from scratch give equal conflict lists on every device.
 - **Status details** (accepted during Task 2): `problems()` counts missing assets, unreadable files, placeholders,
   seq gaps, torn and broken segments, plus 1 while edits are paused (`writable` false, Problem line
@@ -75,7 +78,10 @@ Gaps:
   (`seq`, `clock`, `time`) and saves it in the snapshot as an optional `latest` map; snapshots without it still load,
   last clock and time are then unknown until new ops arrive.
 - **Display text lives in the store** (`SyncStatus::summary`, `SyncStatus::lines`), so desktop, web and CLI show the
-  same words.
+  same words. The summary appends `, M merged` when there are conflicts (`in sync (2 devices), 3 merged`).
+- **Edits are refused before they start while paused** (Task 4 and 5): desktop and web check `Store::writable()` at
+  pointer-down (pen, eraser, lasso, text tool) and show the paused message and the sync panel instead of letting the
+  user draw a stroke that cannot be saved.
 - **Out of scope:** the relay (optional, later), iOS file coordination (`NSFileCoordinator`, M7, needs a Mac),
   garbage collection of logs and assets, encryption, file watching beyond the desktop's 2 s poll, refresh on the web
   (the browser gets a copy of the files at open).
@@ -118,9 +124,11 @@ All public types derive `Clone, Debug, PartialEq, Serialize` (the web passes the
 
 - Desktop: a `Sync` button in the header shows `summary()`; it opens a panel beside the canvas (a column, not an
   overlay, so the Windows child window needs no cut-out) listing `lines()`. Status is recomputed on open, after a
-  refresh that brought ops, and on every poll while the panel is open.
+  refresh that brought ops, on every poll while the panel is open or edits are paused, and after a refused edit.
 - Web: the same button and panel from `Viewer::sync_status()` (JSON). Files the browser fails to read at open are
-  passed in as unreadable instead of aborting the open.
+  passed in as unreadable instead of aborting the open: the store reads through a `PageStorage` wrapper
+  (`crates/oxnote-web/src/notebook.rs`) that answers them with an I/O error, so they are reported like unreadable
+  files on disk and pause edits when one is this browser's own log.
 - CLI: `oxnote status <dir.oxnote>` prints `summary()` and `lines()`.
 
 ## Tests
@@ -131,5 +139,6 @@ All public types derive `Clone, Debug, PartialEq, Serialize` (the web passes the
   conflict for sequential edits across devices; the 3-replica convergence test also checks equal conflict lists after
   a fresh open.
 - CLI `status` on a folder with a removed asset and a torn segment.
-- Desktop: under Xvfb, the panel lists a missing asset and a torn segment.
+- Desktop: under Xvfb, the panel lists a missing asset and a torn segment (checked by hand with screenshots during
+  Task 4, as all desktop GUI checks; rows and label are unit tests in `crates/oxnote-desktop/src/sync_panel.rs`).
 - Web: Playwright opens a folder with a missing asset, a placeholder and an unreadable file; the panel lists them.

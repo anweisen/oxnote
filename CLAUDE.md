@@ -25,6 +25,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 | `docs/superpowers/specs/m8-web.md` | the web viewer (`crates/oxnote-web`, `web/`, the browser test `web/test`), wasm builds and download size |
 | `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone; `specs/m2-store.md` for anything in `oxnote-store`, the notebook folder format or sync |
 | `docs/superpowers/specs/m4-editor.md` | touching `oxnote-ink` or `oxnote-editor` (stroke building, smoothing measurements, hit testing, undo, text boxes), wet ink or editing in the canvas or desktop |
+| `docs/superpowers/specs/m6-sync-status.md` | touching sync status (`SyncStatus`, `oxnote status`, the desktop and web sync panels), partially synced folders, unreadable files, cloud placeholders, conflict reporting, edits paused while this device's log is unreadable |
 | `docs/superpowers/specs/m5-pdf.md` | touching `oxnote-pdf`, PDF insert/replace/delete in the editor, PDF annotation layers, rendering PDF pages in the canvas (integration plan) |
 | `testdata/README.md` | adding or fetching OneNote sample files |
 
@@ -53,6 +54,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 - (2026-12-04) M5 PDFs: pages stacked on one oxnote page; strokes on a PDF page go to an ink layer anchored to that page; removed or deleted pages move to `PdfDocument.removed` (hidden, never deleted); replace signatures are recomputed from both assets, not stored; `oxnote-pdf` wraps hayro behind `PdfBackend`. Spec `docs/superpowers/specs/m5-pdf.md`.
 
 - (2026-12-05) Page title and created date are drawn by the canvas as a OneNote-style header (title, rule, date), not imported as a text block: no duplicate of `Page::title` in the model and it works for every page. Not editable yet; date `YYYY-MM-DD HH:MM` in the host's time zone (UTC on Linux, macOS and `oxnote render` for now). Untitled pages keep an empty title in the model; lists and exports show "Untitled". Numbers: `specs/m3-viewer.md` (page header).
+- (2026-12-05) M6 sync status: unreadable files and iCloud placeholders never fail open (skipped, reported, retried on refresh); edits pause while this device's own log cannot be read (`Store::writable()`). Conflicts are reported, not changed: the log envelope gets an optional `seen` map (highest seq applied per other device, written once per change), format stays 1, older logs fall back to the Lamport rule; kinds `overwritten`, `delete_won`, `text_merged`. Spec `docs/superpowers/specs/m6-sync-status.md`.
 - (2026-12-04) M6 text merging: Yrs (`yrs` 0.28, user-approved) per text block, carried as `text_update` ops in the own log; structure, ink, assets and PDFs stay on the own op log. Measurements: `docs/research/text-crdt.md`; rules: `docs/superpowers/specs/m2-store.md` (conflict rules).
 
 ## Gotchas
