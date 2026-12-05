@@ -3,10 +3,11 @@
 // checks that pages render, that PDF tiles come from the worker (compared with ?pdf=inline, also under a zoom flood
 // and a notebook switch), draws a stroke, saves it and checks that the saved log brings it back, types into a text
 // box (Backspace and Ctrl+Z edit the text, Save takes it), inserts images and a PDF, checks where Save writes
-// (only the folder the open notebook came from, edits during a save stay unsaved) and that a crashing PDF worker is
-// restarted without a resend loop, and that the Sync button and panel list sync problems (a missing asset, a cloud
-// placeholder, a file that cannot be read) and refuse edits while this browser's own log cannot be read. The notebook
-// folder on disk is never written. Needs `sh scripts/build-web.sh` first.
+// (only the folder the open notebook came from, edits during a save stay unsaved), that a crashing PDF worker is
+// restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
+// Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
+// refuse edits while this browser's own log cannot be read. The notebook folder on disk is never written. Needs
+// `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const fs = require("fs");
@@ -747,6 +748,44 @@ server.listen(0, async () => {
     check(trapErrors.length === 0, `no page errors after the trap${trapErrors.length ? `: ${trapErrors}` : ""}`);
     trapWorker = false;
     await trapPage.close();
+
+    // a copy without its PDF asset: the page opens, the worker gets nothing and the tiles are not asked for forever
+    const pdfAsset = nbFiles.find(
+      (p) => p.startsWith("assets/") && fs.readFileSync(path.join(nbDir, p)).subarray(0, 4).equals(Buffer.from("%PDF")),
+    );
+    check(pdfAsset !== undefined, "the test notebook has a PDF asset");
+    const noPdfPage = await start(browser, errors);
+    await pickFolder(noPdfPage, notebook, { leaveOut: [pdfAsset] });
+    check(/^\d+ pages/.test(await noPdfPage.textContent("#status")), "a notebook without its PDF opens");
+    await noPdfPage.evaluate(() => {
+      const v = window.oxnote.viewer();
+      const take = v.take_tile_requests.bind(v);
+      window.__tileAsks = 0;
+      v.take_tile_requests = () => {
+        const asks = take();
+        if (asks !== "[]") window.__tileAsks++;
+        return asks;
+      };
+    });
+    await zoomToPdf(noPdfPage);
+    const asksBefore = await noPdfPage.evaluate(() => window.__tileAsks);
+    // later frames of the same view (a wheel without delta pans by nothing and redraws)
+    await noPdfPage.evaluate(async () => {
+      for (let i = 0; i < 10; i++) {
+        const wheel = { deltaX: 0, deltaY: 0, cancelable: true, bubbles: true };
+        document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
+        for (let f = 0; f < 3; f++) await new Promise(requestAnimationFrame);
+      }
+    });
+    await noPdfPage.waitForTimeout(500);
+    const asksAfter = await noPdfPage.evaluate(() => window.__tileAsks);
+    const noPdfInFlight = await noPdfPage.evaluate(() => window.oxnote.tilesInFlight());
+    check(asksBefore > 0, `the missing PDF's tiles were asked for (${asksBefore} frames)`);
+    check(
+      asksAfter === asksBefore && noPdfInFlight === 0,
+      `a missing PDF is not asked for again (${asksBefore} -> ${asksAfter} frames, ${noPdfInFlight} in flight)`,
+    );
+    await noPdfPage.close();
 
     check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
   } finally {

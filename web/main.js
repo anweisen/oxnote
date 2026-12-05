@@ -54,8 +54,9 @@ function sendTiles() {
     }
     if (!workerAssets.has(t.asset)) {
       const bytes = viewer.pdf_bytes(t.asset);
+      // the PDF is not in the folder: its tiles fail as inline, instead of being asked for again every frame
       if (!bytes) {
-        viewer.tile_unavailable(t.ticket);
+        viewer.tile_failed(t.ticket);
         continue;
       }
       worker.postMessage({ type: "open", asset: t.asset, bytes }, [bytes.buffer]);
