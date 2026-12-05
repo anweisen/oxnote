@@ -782,7 +782,8 @@ impl Viewer {
     }
   }
 
-  /// `ticket` could not be rendered yet (its PDF is missing); the tile is asked for again in a later frame.
+  /// `ticket` could not be rendered yet (the worker does not have its PDF open, or it was reset or replaced); the tile
+  /// is asked for again in a later frame.
   pub fn tile_unavailable(&mut self, ticket: u32) {
     if let Some(key) = self.tickets.take(ticket) {
       self.canvas.pdf_tile_unavailable(key);
