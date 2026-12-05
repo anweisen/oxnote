@@ -13,6 +13,7 @@ use gpui::{
 };
 use oxnote_core::{BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, Notebook, Stroke, StrokeId};
 use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
+use oxnote_store::{StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
@@ -20,6 +21,7 @@ use crate::load::{Loaded, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
+use crate::sync_panel;
 use crate::tree::{self, PageRef, Row, RowKind};
 use crate::view::ViewState;
 use oxnote_canvas::{PagePreparer, PreparedPage, View};
@@ -110,6 +112,9 @@ struct Viewer {
   tick_scheduled: bool,
   /// Bumped per opened notebook; an older folder watch stops.
   watch: u64,
+  /// Sync status of the open notebook folder; `None` for a OneNote import.
+  sync: Option<SyncStatus>,
+  sync_open: bool,
 }
 
 /// Physical pixels per point at zoom 1.
@@ -199,6 +204,7 @@ impl Viewer {
       loaded: Arc::new(loaded),
       editor,
     });
+    self.update_sync();
     self.select(first, cx);
     self.watch_folder(cx);
   }
@@ -471,7 +477,13 @@ impl Viewer {
     let Some(doc) = &mut self.doc else { return };
     let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
     if let Err(e) = result {
+      // the header has little room for the status line: a refused edit opens the sync panel, which says why
+      if matches!(e, EditorError::Store(StoreError::OwnLogUnreadable)) {
+        self.sync_open = true;
+        self.redraw = true;
+      }
       self.status = e.to_string();
+      self.update_sync();
     }
     self.apply_delta(cx);
     self.schedule_tick(cx);
@@ -744,6 +756,45 @@ impl Viewer {
     });
   }
 
+  fn update_sync(&mut self) {
+    self.sync = self
+      .doc
+      .as_ref()
+      .and_then(|d| d.editor.store())
+      .map(|s| s.sync_status());
+  }
+
+  fn toggle_sync(&mut self, cx: &mut Context<Self>) {
+    self.sync_open = !self.sync_open;
+    if self.sync_open {
+      self.update_sync();
+    }
+    self.redraw = true;
+    cx.notify();
+  }
+
+  fn sync_panel(&self) -> impl IntoElement {
+    let rows = self.sync.as_ref().map(sync_panel::rows).unwrap_or_default();
+    let summary = self.sync.as_ref().map_or_else(
+      || "This notebook is imported from OneNote and is not synced.".to_string(),
+      |s| s.summary(),
+    );
+    div()
+      .id("sync-panel")
+      .w(px(320.0))
+      .flex_none()
+      .h_full()
+      .overflow_y_scroll()
+      .border_l_1()
+      .border_color(rgb(0x30343c))
+      .p_2()
+      .flex()
+      .flex_col()
+      .gap_1()
+      .child(div().pb_1().child(summary))
+      .children(rows.into_iter().map(|r| div().text_color(rgb(r.color)).child(r.text)))
+  }
+
   /// Reads what other devices wrote into the notebook folder (a sync client delivers their logs), every 2 s while
   /// this notebook is open; changes show like local ones.
   fn watch_folder(&mut self, cx: &mut Context<Self>) {
@@ -764,7 +815,9 @@ impl Viewer {
           if this.inking {
             return true;
           }
-          match doc.editor.refresh() {
+          let refreshed = doc.editor.refresh();
+          let changed = matches!(refreshed, Ok(n) if n > 0);
+          match refreshed {
             Ok(0) => {}
             Ok(n) => {
               this.status = format!("{n} changes from other devices");
@@ -772,6 +825,11 @@ impl Viewer {
               this.apply_delta(cx);
             }
             Err(e) => this.status = e.to_string(),
+          }
+          // while edits are paused, polling notices when this device's log can be read again
+          if changed || this.sync_open || this.sync.as_ref().is_some_and(|s| !s.writable) {
+            this.update_sync();
+            cx.notify();
           }
           true
         });
@@ -1110,6 +1168,23 @@ impl Render for Viewer {
           )
           .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.undo().map(|_| ())))))
           .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.redo().map(|_| ())))))
+          .when(self.doc.is_some(), |d| {
+            let problems = self.sync.as_ref().is_some_and(|s| s.problems() > 0);
+            d.child(
+              div()
+                .id("sync")
+                .flex_none()
+                .px_3()
+                .py_1()
+                .bg(rgb(if self.sync_open { 0x3d5a80 } else { 0x3a3f4b }))
+                .hover(|s| s.bg(rgb(0x50586a)))
+                .rounded_md()
+                .cursor_pointer()
+                .when(problems, |b| b.text_color(rgb(0xe5a50a)))
+                .child(sync_panel::label(self.sync.as_ref()))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sync(cx))),
+            )
+          })
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
       )
       .child(
@@ -1236,7 +1311,8 @@ impl Render for Viewer {
                   .child(overlay_probe(entity))
                   .child(format!("{:.0}%", self.view.zoom * 100.0)),
               ),
-          ),
+          )
+          .when(self.sync_open && self.doc.is_some(), |d| d.child(self.sync_panel())),
       )
   }
 }
@@ -1287,6 +1363,8 @@ pub fn run(opts: Options) {
               since_prepare: Vec::new(),
               tick_scheduled: false,
               watch: 0,
+              sync: None,
+              sync_open: false,
               page_bounds: None,
             };
             if let Some(path) = opts.path.clone() {

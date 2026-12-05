@@ -19,6 +19,7 @@ mod pdf_tiles;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pen;
 mod stats;
+mod sync_panel;
 mod tree;
 mod view;
 
