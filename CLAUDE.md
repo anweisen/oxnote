@@ -57,6 +57,6 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 ## Gotchas
 
 - `onenote_parser` rejects sections whose outline elements lack an original author (OfficeIMO writes none; OneNote accepts them). Release 2.1.0 also failed on 4 of 7 real sections ("Unexpected end of file", unknown node types `0x2a5`, `0x2`); upstream `0f4c841` fixes all 4 (2026-12-03). Its upstream CI: insta debug snapshots, MSRV/stable/beta/nightly, wasm32 lib build, Windows job, cargo-deny, large samples in Git LFS; no fuzzing.
-- Ink from `onenote_parser` has only x/y per point (no pressure, tilt, timing), in page coordinates (container offsets were 0 in every sample).
+- Ink from `onenote_parser` has only x/y per point (no pressure, tilt, timing). Strokes are page-relative when the ink container offset is 0 (most pages, incl. private samples) and container-relative otherwise (fetched Joplin `desktop_missing_ink.one`, `scaled_ink.one`, a recycle-bin section); the importer places the block at offset + stroke bounds either way.
 - Some `.onetoc2` files list no readable sections; the importer then reads the section files next to them and warns.
 - wasm32-unknown-unknown aborts on panic, so `guarded` (catch_unwind around `onenote_parser`) only protects native builds; a parser panic on the web takes the module down.

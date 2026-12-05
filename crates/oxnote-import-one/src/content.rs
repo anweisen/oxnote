@@ -9,7 +9,7 @@ use onenote_parser::property::common::ColorRef;
 use onenote_parser::property::rich_text::ParagraphAlignment;
 use oxnote_core::{
   Alignment, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, ListKind, ListMarker, NodeId,
-  Page, Paragraph, Point, Size, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
+  Page, Paragraph, Point, Rect, Size, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
 };
 use uuid::Uuid;
 
@@ -28,6 +28,17 @@ pub(crate) struct PageCtx<'a> {
 
 fn half_inch(v: f32) -> f32 {
   v * PT_PER_HALF_INCH
+}
+
+/// Page position of a top-level ink block: the container offset (half inches) plus the stroke bounds (points, from
+/// [`PageCtx::ink`]). Strokes are page-relative when the offset is 0 (most pages) and container-relative otherwise
+/// (seen in `desktop_missing_ink.one`, `scaled_ink.one` and a recycle-bin section of the fetched Joplin samples).
+fn ink_position(offset_h: Option<f32>, offset_v: Option<f32>, stroke_bounds: Option<Rect>) -> Point {
+  let origin = stroke_bounds.map(|b| b.origin).unwrap_or(Point::ZERO);
+  Point::new(
+    half_inch(offset_h.unwrap_or(0.0)) + origin.x,
+    half_inch(offset_v.unwrap_or(0.0)) + origin.y,
+  )
 }
 
 impl<'a> PageCtx<'a> {
@@ -89,13 +100,7 @@ impl<'a> PageCtx<'a> {
           if content.strokes.is_empty() {
             continue;
           }
-          // Stroke coordinates are already page-relative (observed: container offsets are 0 on every fixture), so
-          // the block sits at offset + stroke bounds.
-          let origin = bounds.map(|b| b.origin).unwrap_or(Point::ZERO);
-          let position = Point::new(
-            half_inch(ink.offset_horizontal().unwrap_or(0.0)) + origin.x,
-            half_inch(ink.offset_vertical().unwrap_or(0.0)) + origin.y,
-          );
+          let position = ink_position(ink.offset_horizontal(), ink.offset_vertical(), bounds);
           self.block(position, BlockContent::Ink(content))
         }
         PageContent::Unknown => {
@@ -448,5 +453,30 @@ mod size_tests {
       Some(Size::new(72.0, 36.0))
     );
     assert_eq!(display_size(Some((0.0, 1.0)), None), None);
+  }
+}
+
+#[cfg(test)]
+mod ink_position_tests {
+  use super::*;
+
+  #[test]
+  fn page_relative_strokes_sit_at_their_bounds() {
+    let b = Rect::new(120.0, 900.0, 40.0, 10.0);
+    assert_eq!(ink_position(Some(0.0), Some(0.0), Some(b)), Point::new(120.0, 900.0));
+    assert_eq!(ink_position(None, None, Some(b)), Point::new(120.0, 900.0));
+  }
+
+  #[test]
+  fn container_offsets_move_container_relative_strokes() {
+    // values from the fetched desktop_missing_ink.one: offset in half inches, strokes start at 50 ink units
+    let first = 50.0 * crate::PT_PER_INK_UNIT;
+    let b = Rect::new(first, first, 30.0, 5.0);
+    let p = ink_position(Some(7.986877), Some(42.38321), Some(b));
+    assert!((p.x - 288.95).abs() < 0.05 && (p.y - 1527.21).abs() < 0.05, "{p:?}");
+    // a negative offset (scaled_ink.one) lifts page-far strokes back up
+    let b = Rect::new(97.6, 796.4, 10.0, 10.0);
+    let p = ink_position(Some(0.0), Some(-19.033731), Some(b));
+    assert!((p.y - 111.2).abs() < 0.1, "{p:?}");
   }
 }

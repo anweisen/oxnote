@@ -280,6 +280,74 @@ fn export_single_page_and_section() {
   assert!(oxnote_export::select(&imp.notebook, Selection::Page(oxnote_core::PageId::new())).is_err());
 }
 
+/// Ink containers with a nonzero offset hold container-relative strokes; the block lands at offset + stroke bounds,
+/// next to the outlines it annotates (fetched fixture, skipped without `scripts/fetch-testdata.sh`).
+#[test]
+fn container_offsets_place_ink() {
+  let path = testdata("fetched/joplin/desktop_missing_ink.one");
+  if !path.is_file() {
+    eprintln!("skipping: {} missing, run scripts/fetch-testdata.sh", path.display());
+    return;
+  }
+  let imp = import_path(&path).unwrap();
+  let page = imp.notebook.pages().next().unwrap();
+  let ink: Vec<_> = page
+    .blocks
+    .iter()
+    .filter_map(|b| match &b.content {
+      BlockContent::Ink(i) => Some((b.position, i.strokes.len())),
+      _ => None,
+    })
+    .collect();
+  let near = |x: f32, y: f32, n: usize| {
+    ink
+      .iter()
+      .any(|(p, s)| *s == n && (p.x - x).abs() < 0.5 && (p.y - y).abs() < 0.5)
+  };
+  // offsets (5.333, 37.675) and (7.987, 42.383) half inches, strokes from 50 ink units
+  assert!(near(193.4, 1357.7, 13) && near(288.9, 1527.2, 1), "{ink:?}");
+}
+
+/// Local check on private sample P2 (never in CI or the repo): `OXNOTE_PRIVATE_P2=<section.one>` and optionally
+/// `OXNOTE_PRIVATE_P2_PAGE` (1-based in `oxnote info` order, default 2). The page has a title, images and ink spread
+/// over the page, not bunched at the origin.
+#[test]
+fn private_sample_p2() {
+  let Some(path) = std::env::var_os("OXNOTE_PRIVATE_P2") else {
+    eprintln!("skipping: OXNOTE_PRIVATE_P2 not set");
+    return;
+  };
+  let n: usize = std::env::var("OXNOTE_PRIVATE_P2_PAGE").map_or(2, |v| v.parse().unwrap());
+  let imp = import_path(Path::new(&path)).unwrap();
+  let page = imp.notebook.pages().nth(n - 1).unwrap();
+  assert!(!page.title.trim().is_empty());
+  let counts = page.block_counts();
+  assert!(counts.image > 0, "{counts:?}");
+  let ink: Vec<_> = page
+    .blocks
+    .iter()
+    .filter(|b| matches!(b.content, BlockContent::Ink(_)))
+    .map(|b| b.position)
+    .collect();
+  assert!(ink.len() > 10, "{counts:?}");
+  let (min_x, max_x) = ink
+    .iter()
+    .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+  let (min_y, max_y) = ink
+    .iter()
+    .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+  assert!(
+    max_x - min_x > 200.0 && max_y - min_y > 400.0,
+    "ink spans only {min_x}..{max_x} x {min_y}..{max_y}"
+  );
+  let at_origin = ink.iter().filter(|p| p.x < 30.0 && p.y < 30.0).count();
+  assert!(
+    at_origin * 20 < ink.len(),
+    "{at_origin} of {} ink blocks at the origin",
+    ink.len()
+  );
+}
+
 /// Every fetched fixture (see `scripts/fetch-testdata.sh`) imports and exports without error.
 #[test]
 fn fetched_fixtures() {
