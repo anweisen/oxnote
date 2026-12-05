@@ -120,6 +120,8 @@ jobs:
       - run: PROFILE=release sh scripts/build-web.sh
       - name: a notebook folder with a PDF for the test
         run: |
+          # rust-cache restores target/, including the folder from the last run
+          rm -rf target/webtest/smoke.oxnote
           d=00000000-0000-4000-8000-000000000001
           cargo run -p oxnote-cli -- --no-cache import "testdata/onenote-rs/New Section 1.one" target/webtest/smoke.oxnote --device $d
           cargo run -p oxnote-cli -- --no-cache insert-pdf target/webtest/smoke.oxnote testdata/pdf/lecture-v1.pdf --page 1 --at 700,40 --device $d
