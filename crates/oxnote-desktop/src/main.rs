@@ -4,6 +4,8 @@
 
 #[cfg(gui)]
 mod app;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod clock;
 #[cfg(gui)]
 mod gpu;
 #[cfg(gui)]

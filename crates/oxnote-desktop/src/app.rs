@@ -14,6 +14,7 @@ use gpui::{
 use oxnote_core::{BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, Notebook, Stroke, StrokeId};
 use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
 
+use crate::clock::EditClock;
 use crate::host::{Host, default_host};
 use crate::load::{Loaded, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
@@ -62,6 +63,7 @@ const BENCH_FRAMES: u32 = 300;
 struct Viewer {
   focus: FocusHandle,
   started: Instant,
+  clock: EditClock,
   /// Open the page with the most ink when a notebook finishes loading.
   largest: bool,
   bench_requested: bool,
@@ -453,7 +455,7 @@ impl Viewer {
   // ---- editing
 
   fn now_ms(&self) -> i64 {
-    self.started.elapsed().as_millis() as i64
+    self.clock.now_ms()
   }
 
   fn sample(&self, p: gpui::Point<Pixels>, window: &Window) -> Sample {
@@ -1253,6 +1255,7 @@ pub fn run(opts: Options) {
             let mut v = Viewer {
               focus: cx.focus_handle(),
               started: opts.started,
+              clock: EditClock::new(opts.started),
               largest: opts.largest || opts.bench,
               bench_requested: opts.bench,
               doc: None,

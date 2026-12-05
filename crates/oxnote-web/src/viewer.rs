@@ -21,6 +21,13 @@ fn now_ms() -> f64 {
   web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
 }
 
+/// The editor's clock: wall-clock ms (the log's `time`), monotonic within the page.
+fn wall_ms() -> i64 {
+  web_sys::window()
+    .and_then(|w| w.performance())
+    .map_or(0.0, |p| p.time_origin() + p.now()) as i64
+}
+
 #[wasm_bindgen]
 extern "C" {
   type Date;
@@ -460,7 +467,7 @@ impl Viewer {
   /// page again (synchronous here: the browser has one thread for us).
   fn edit(&mut self, f: impl FnOnce(&mut Editor<MemoryStorage>) -> Result<(), EditorError>) {
     let Some(opened) = &mut self.opened else { return };
-    let now = now_ms() as i64;
+    let now = wall_ms();
     if let Err(e) = opened.editor.tick(now).and_then(|_| f(&mut opened.editor)) {
       self.error = Some(e.to_string());
     }

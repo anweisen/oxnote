@@ -284,6 +284,10 @@ server.listen(0, async () => {
     check(paths.length === 1 && firstSegment.test(paths[0]), `save writes this browser's log: ${paths}`);
     const ops = written[paths[0]].trim().split("\n").map((l) => JSON.parse(l).op.type);
     check(ops.includes("add_strokes") || ops.includes("create_block"), `the saved log holds the stroke: ${ops}`);
+    // the log's time is wall-clock ms (spec m2-store), not ms since the page loaded
+    const times = written[paths[0]].trim().split("\n").map((l) => JSON.parse(l).time);
+    const wall = (t) => t > Date.UTC(2020, 0, 1) && t < Date.now() + 86400000;
+    check(times.every(wall), `the saved ops carry wall-clock times: ${times}`);
     check(await page.isDisabled("#save"), "save is disabled after saving");
     check((await page.evaluate(() => window.oxnote.viewer().changed_files())).length === 0, "nothing left to save");
     await pickFolder(page, notebook); // the stub folder now holds the saved log
