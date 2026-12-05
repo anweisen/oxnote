@@ -37,12 +37,23 @@ pub struct CanvasOptions {
   /// Use installed fonts for families a page names. Without, all text uses the bundled Noto Sans, which makes
   /// rendering identical on every machine (golden tests). Always off on the web.
   pub system_fonts: bool,
+  /// Minutes to add to UTC to get local time at a given Unix time in ms, for the page header's date. Hosts that know
+  /// the time zone set it; the default is UTC.
+  pub utc_offset: UtcOffset,
+}
+
+/// Local time offset from UTC in minutes at Unix time `unix_ms`, so daylight saving follows the date shown.
+pub type UtcOffset = fn(unix_ms: i64) -> i32;
+
+fn utc(_: i64) -> i32 {
+  0
 }
 
 impl Default for CanvasOptions {
   fn default() -> Self {
     Self {
       system_fonts: !cfg!(target_arch = "wasm32"),
+      utc_offset: utc,
     }
   }
 }
@@ -57,7 +68,7 @@ pub const DEFAULT_UPLOAD_BUDGET: u64 = 32 * 1024 * 1024;
 pub struct Canvas {
   renderer: Renderer,
   fonts: Fonts,
-  max_texture_side: u32,
+  prep: Prep,
   scene: Option<Scene>,
   /// Strokes added since the page was uploaded, in insertion order.
   added: Vec<Added>,
@@ -96,7 +107,11 @@ impl Canvas {
     Self {
       renderer: Renderer::new(device, queue, format),
       fonts: Fonts::new(options.system_fonts),
-      max_texture_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
+      prep: Prep {
+        max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
+        srgb: format.is_srgb(),
+        utc_offset: options.utc_offset,
+      },
       scene: None,
       added: Vec::new(),
       readback: None,
@@ -120,16 +135,7 @@ impl Canvas {
     notebook: &Notebook,
     assets: &dyn AssetSource,
   ) {
-    let srgb = self.format().is_srgb();
-    let prepared = prepare(
-      &mut self.fonts,
-      self.max_texture_side,
-      srgb,
-      page,
-      notebook,
-      assets,
-      &mut self.images,
-    );
+    let prepared = prepare(&mut self.fonts, self.prep, page, notebook, assets, &mut self.images);
     self.set_prepared(device, queue, prepared);
   }
 
@@ -137,8 +143,7 @@ impl Canvas {
   pub fn preparer(&self) -> PagePreparer {
     PagePreparer {
       fonts: self.fonts.fork(),
-      max_texture_side: self.max_texture_side,
-      srgb: self.format().is_srgb(),
+      prep: self.prep,
       images: ImageCache::default(),
     }
   }
@@ -390,23 +395,14 @@ impl Canvas {
 /// decoded images of the last page, so preparing it again after an edit does not decode them again.
 pub struct PagePreparer {
   fonts: Fonts,
-  max_texture_side: u32,
-  srgb: bool,
+  prep: Prep,
   images: ImageCache,
 }
 
 impl PagePreparer {
   /// Decodes the page's images (in parallel on native targets) and lays out its content.
   pub fn prepare(&mut self, page: &Page, notebook: &Notebook, assets: &dyn AssetSource) -> PreparedPage {
-    prepare(
-      &mut self.fonts,
-      self.max_texture_side,
-      self.srgb,
-      page,
-      notebook,
-      assets,
-      &mut self.images,
-    )
+    prepare(&mut self.fonts, self.prep, page, notebook, assets, &mut self.images)
   }
 }
 
@@ -429,10 +425,17 @@ impl PreparedPage {
   }
 }
 
-fn prepare(
-  fonts: &mut Fonts,
+/// Settings of a canvas that page preparation needs.
+#[derive(Clone, Copy)]
+struct Prep {
   max_side: u32,
   srgb: bool,
+  utc_offset: UtcOffset,
+}
+
+fn prepare(
+  fonts: &mut Fonts,
+  prep: Prep,
   page: &Page,
   notebook: &Notebook,
   assets: &dyn AssetSource,
@@ -452,7 +455,9 @@ fn prepare(
   let mut source_keys = Vec::new();
   for (id, side) in shown {
     let Some(asset) = notebook.asset(id) else { continue };
-    let cap = side.map_or(max_side, |s| ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, max_side));
+    let cap = side.map_or(prep.max_side, |s| {
+      ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, prep.max_side)
+    });
     let key = (asset.hash, cap);
     if let Some(d) = cache.0.remove(&key) {
       kept.insert(key, d);
@@ -465,7 +470,7 @@ fn prepare(
     }
     used.push((id, key));
   }
-  kept.extend(source_keys.into_iter().zip(decode_all(&sources, srgb)));
+  kept.extend(source_keys.into_iter().zip(decode_all(&sources, prep.srgb)));
   cache.0 = kept;
   let mut decoded = Vec::new();
   let mut infos = HashMap::new();
@@ -480,7 +485,7 @@ fn prepare(
     );
     decoded.push(d.clone());
   }
-  let scene = Scene::build(page, notebook, fonts, &infos);
+  let scene = Scene::build(page, notebook, fonts, &infos, prep.utc_offset);
   PreparedPage {
     scene,
     decoded,
@@ -732,7 +737,12 @@ mod tests {
     nb: &Notebook,
     store: &MemoryAssetStore,
   ) -> PreparedPage {
-    prepare(fonts, MAX_TEXTURE_SIDE, true, page, nb, store, cache)
+    let prep = Prep {
+      max_side: MAX_TEXTURE_SIDE,
+      srgb: true,
+      utc_offset: utc,
+    };
+    prepare(fonts, prep, page, nb, store, cache)
   }
 
   #[test]

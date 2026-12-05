@@ -11,6 +11,7 @@ use oxnote_core::{
   Notebook, Page, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
 
+use crate::UtcOffset;
 use crate::fonts::{Fonts, is_math_font};
 use crate::header;
 use crate::pdf::PdfSlot;
@@ -263,7 +264,13 @@ pub struct Builder<'a> {
 }
 
 impl Scene {
-  pub fn build(page: &Page, notebook: &Notebook, fonts: &mut Fonts, images: &HashMap<AssetId, ImageInfo>) -> Scene {
+  pub fn build(
+    page: &Page,
+    notebook: &Notebook,
+    fonts: &mut Fonts,
+    images: &HashMap<AssetId, ImageInfo>,
+    utc_offset: UtcOffset,
+  ) -> Scene {
     let origins = resolve_origins(page);
     let mut b = Builder {
       fonts,
@@ -273,7 +280,7 @@ impl Scene {
       text_block: None,
       last_paragraph: None,
     };
-    b.header(page);
+    b.header(page, utc_offset);
     let hidden = hidden_blocks(page, notebook);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
       let origin = origins.get(&block.id).copied().unwrap_or(block.position);
@@ -286,7 +293,7 @@ impl Scene {
 
 impl Builder<'_> {
   /// The title, a rule under it and the created date (see [`header`]); nothing for a page without a title.
-  fn header(&mut self, page: &Page) {
+  fn header(&mut self, page: &Page, utc_offset: UtcOffset) {
     let title = page.title.trim();
     if title.is_empty() {
       return;
@@ -303,7 +310,7 @@ impl Builder<'_> {
     self.shape(Shape::rect(l.rule, rgba(header::RULE_COLOR)));
     if let Some(ms) = page.created_ms {
       let (buffer, size) = self.styled(
-        &header::format_date(ms),
+        &header::format_date(ms, utc_offset(ms)),
         header::DATE_SIZE,
         None,
         Some(header::DATE_FONT),
@@ -989,7 +996,7 @@ mod tests {
   }
 
   fn build(page: &Page, nb: &Notebook) -> Scene {
-    Scene::build(page, nb, &mut Fonts::new(false), &HashMap::new())
+    Scene::build(page, nb, &mut Fonts::new(false), &HashMap::new(), |_| 0)
   }
 
   #[test]
@@ -1012,6 +1019,12 @@ mod tests {
     // the content stays where the page puts it
     assert_eq!(scene.blocks[&id].origin, Point::new(36.0, 80.0));
     assert_eq!(scene.bounds.unwrap().origin.y, header::TITLE_TOP);
+
+    // the host's time zone, here UTC+2 at the page's date
+    let local = Scene::build(&p, &nb, &mut Fonts::new(false), &HashMap::new(), |ms| {
+      if ms == 1_758_012_645_000 { 120 } else { 0 }
+    });
+    assert_eq!(local.texts[1].buffer.lines[0].text(), "2025-09-16 10:50");
 
     // no created time: title and rule only; no title: no header at all
     p.created_ms = None;

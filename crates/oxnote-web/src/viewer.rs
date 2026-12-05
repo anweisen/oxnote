@@ -21,6 +21,20 @@ fn now_ms() -> f64 {
   web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
 }
 
+#[wasm_bindgen]
+extern "C" {
+  type Date;
+  #[wasm_bindgen(constructor)]
+  fn new(ms: f64) -> Date;
+  #[wasm_bindgen(method, js_name = getTimezoneOffset)]
+  fn timezone_offset(this: &Date) -> f64;
+}
+
+/// The browser's offset from UTC at `unix_ms` in minutes (JS counts the other way round), daylight saving included.
+fn local_offset(unix_ms: i64) -> i32 {
+  -Date::new(unix_ms as f64).timezone_offset() as i32
+}
+
 fn js_err(e: impl std::fmt::Display) -> JsValue {
   JsValue::from_str(&e.to_string())
 }
@@ -104,7 +118,15 @@ impl Viewer {
       .get_default_config(&adapter, w, h)
       .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?;
     surface.configure(&device, &config);
-    let canvas = Canvas::with_options(&device, &queue, config.format, CanvasOptions { system_fonts: false });
+    let canvas = Canvas::with_options(
+      &device,
+      &queue,
+      config.format,
+      CanvasOptions {
+        system_fonts: false,
+        utc_offset: local_offset,
+      },
+    );
     Ok(Viewer {
       surface,
       device,

@@ -181,6 +181,19 @@ fn embedded_file() {
   assert_eq!(imp.assets.get(&asset.hash).unwrap().len() as u64, asset.size);
 }
 
+/// A page without a title keeps an empty title in the model (no header on the canvas); lists and exports say "Untitled".
+#[test]
+fn untitled_page_keeps_an_empty_title() {
+  let imp = import("interop/OneWithFileData.one");
+  let page = imp.notebook.pages().next().unwrap();
+  assert_eq!(page.title, "");
+  assert_eq!(page.display_title(), "Untitled");
+  assert!(page.created_ms.is_some());
+  let (md, _) = oxnote_export::page_markdown(&imp.notebook, page, "assets");
+  assert!(md.starts_with("# Untitled\n"), "{md}");
+  assert!(oxnote_export::page_html(&imp.notebook, page, "assets").contains("<title>Untitled</title>"));
+}
+
 #[test]
 fn printout_becomes_pdf_document() {
   let imp = import("joplin-converter/Printout.one");

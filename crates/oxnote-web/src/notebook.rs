@@ -186,11 +186,7 @@ fn walk(entries: &[SectionEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut
         for p in &s.pages {
           rows.push(Row {
             depth: depth + 1 + p.level as usize,
-            label: if p.title.is_empty() {
-              "Untitled".into()
-            } else {
-              p.title.clone()
-            },
+            label: p.display_title().to_string(),
             page: Some(pages.len()),
           });
           pages.push(p.id);

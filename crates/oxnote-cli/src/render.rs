@@ -48,6 +48,7 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
 
   let options = CanvasOptions {
     system_fonts: !opts.bundled_font,
+    ..Default::default()
   };
   let mut canvas = Canvas::with_options(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, options);
   let t0 = Instant::now();
@@ -99,7 +100,7 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
     .with_context(|| format!("writing {}", opts.out.display()))?;
   println!(
     "rendered {:?} ({}x{} px) to {} (upload {:.1?}, first frame {:.1?}, next frame {:.1?}, readback included)",
-    page.title,
+    page.display_title(),
     view.size_px.0,
     view.size_px.1,
     opts.out.display(),
@@ -162,7 +163,7 @@ pub fn find_page<'a>(nb: &'a Notebook, query: &str) -> Result<&'a Page> {
       many.len(),
       many
         .iter()
-        .map(|p| format!("{:?}", p.title))
+        .map(|p| format!("{:?}", p.display_title()))
         .collect::<Vec<_>>()
         .join(", ")
     ),

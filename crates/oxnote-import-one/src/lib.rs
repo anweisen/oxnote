@@ -456,25 +456,21 @@ impl Importer {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(pages.len());
     for (index, page) in pages.into_iter().enumerate() {
-      let title = page
-        .title_text()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or("Untitled")
-        .to_string();
+      let title = page.title_text().map_or(String::new(), |t| t.trim().to_string());
       let mut key = page.link_target_id().to_string();
       if !seen.insert(key.clone()) {
         key = format!("{key}#{index}");
       }
       let page_id = Uuid::new_v5(&ns, key.as_bytes());
-      let mut p = Page::new(title.clone());
+      let mut p = Page::new(title);
       p.id = PageId(page_id);
       p.level = (page.level() - min_level).clamp(0, u8::MAX as i32) as u8;
       p.created_ms = Some(page.created_time().unix_timestamp() * 1000);
       p.modified_ms = Some(page.updated_time().unix_timestamp() * 1000);
       p.author = page.author().map(str::to_string);
 
-      let mut ctx = content::PageCtx::new(self, page_id, format!("{name}/{title}"));
+      let at = format!("{name}/{}", p.display_title());
+      let mut ctx = content::PageCtx::new(self, page_id, at);
       ctx.page(page, &mut p);
       out.push(p);
     }

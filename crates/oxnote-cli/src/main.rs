@@ -268,7 +268,11 @@ fn print_entries(entries: &[SectionEntry], depth: usize) {
         );
         for p in &s.pages {
           let sub = "  ".repeat(p.level as usize);
-          println!("{indent}  {sub}page {:?}: {}", p.title, counts(&p.block_counts()));
+          println!(
+            "{indent}  {sub}page {:?}: {}",
+            p.display_title(),
+            counts(&p.block_counts())
+          );
         }
       }
     }

@@ -22,7 +22,7 @@ pub(crate) fn render(nb: &Notebook, page: &Page, assets_prefix: &str) -> (String
     extra: Vec::new(),
     ink_count: 0,
   };
-  r.out.push_str(&format!("# {}\n\n", escape(&page.title)));
+  r.out.push_str(&format!("# {}\n\n", escape(page.display_title())));
   for (block, _) in reading_order(page) {
     let id = block.id.to_string();
     match &block.content {
@@ -285,7 +285,11 @@ pub(crate) fn index_markdown(nb: &Notebook, index: &[IndexEntry]) -> String {
     out.push_str(&format!("## {}\n\n", heading.join(" / ")));
     for (page, path) in pages {
       let indent = "  ".repeat(page.level as usize);
-      out.push_str(&format!("{indent}- [{}]({})\n", escape(&page.title), url_path(path)));
+      out.push_str(&format!(
+        "{indent}- [{}]({})\n",
+        escape(page.display_title()),
+        url_path(path)
+      ));
     }
     out.push('\n');
   }

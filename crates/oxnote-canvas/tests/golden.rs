@@ -64,7 +64,15 @@ fn golden_dir() -> PathBuf {
 }
 
 fn render(gpu: &Gpu, page: &Page, nb: &Notebook, assets: &MemoryAssetStore, view: View) -> Vec<u8> {
-  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   canvas.set_page(&gpu.device, &gpu.queue, page, nb, assets);
   render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view)
 }
@@ -492,7 +500,15 @@ fn fixture_page() {
   let Some(gpu) = gpu() else { return };
   let (nb, assets) = fixture("testdata/onenote-rs/New Section 1.one");
   let page = first_page(&nb);
-  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   canvas.set_page(&gpu.device, &gpu.queue, page, &nb, &assets);
   let size = (480, 960);
   let mut v = View::new(size, 1.0);
@@ -517,7 +533,15 @@ fn srgb_and_bgra_targets_match() {
   let assets = MemoryAssetStore::new();
   let mut out = Vec::new();
   for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8UnormSrgb] {
-    let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, format, CanvasOptions { system_fonts: false });
+    let mut canvas = Canvas::with_options(
+      &gpu.device,
+      &gpu.queue,
+      format,
+      CanvasOptions {
+        system_fonts: false,
+        ..Default::default()
+      },
+    );
     canvas.set_page(&gpu.device, &gpu.queue, &p, &nb, &assets);
     out.push(render_to_rgba(
       &gpu.device,
@@ -558,7 +582,15 @@ fn prepared_on_a_worker_thread_matches_set_page() {
   let v = view(size, 1.0, Point::ZERO);
   let direct = render(&gpu, &p, &nb, &store, v);
 
-  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   let mut preparer = canvas.preparer();
   send(&preparer);
   let prepared = std::thread::scope(|s| s.spawn(|| preparer.prepare(&p, &nb, &store)).join().unwrap());
@@ -653,7 +685,15 @@ fn transparent_image_edges() {
   let p = page(vec![image(10.0, 120.0), image(140.0, 12.0)]);
   let size = (220, 140);
   for format in [FORMAT, wgpu::TextureFormat::Rgba8UnormSrgb] {
-    let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, format, CanvasOptions { system_fonts: false });
+    let mut canvas = Canvas::with_options(
+      &gpu.device,
+      &gpu.queue,
+      format,
+      CanvasOptions {
+        system_fonts: false,
+        ..Default::default()
+      },
+    );
     canvas.set_page(&gpu.device, &gpu.queue, &p, &nb, &store);
     let rgba = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view(size, 1.0, Point::ZERO));
     // red over white: red stays near full, no dark fringe where the edge filters towards transparent texels
@@ -765,7 +805,15 @@ fn incremental_strokes_match_a_fresh_page() {
     unreachable!()
   };
   c.strokes.extend([doomed.clone(), doomed_hl.clone()]);
-  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   canvas.set_page(&gpu.device, &gpu.queue, &page(vec![text, start_ink]), &nb, &store);
   let (d, q) = (&gpu.device, &gpu.queue);
   canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&doomed));
@@ -807,7 +855,15 @@ fn wet_strokes_draw_like_dry_ones() {
     v,
   );
   let (d, q) = (&gpu.device, &gpu.queue);
-  let mut canvas = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    d,
+    q,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   canvas.set_page(d, q, &page(vec![]), &nb, &store);
   // a growing stroke: the buffer is rewritten on every call
   for n in [2, 10, pen.points.len()] {
@@ -911,7 +967,15 @@ fn pdf_pages_render_from_tiles() {
   let (nb, store, p, bytes) = pdf_notebook();
   let file = oxnote_pdf::open(bytes).expect("test pdf");
   let (d, q) = (&gpu.device, &gpu.queue);
-  let mut canvas = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    d,
+    q,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   canvas.set_page(d, q, &p, &nb, &store);
   let size = (360, 240);
   let v = view(size, 1.0, Point::ZERO);
@@ -986,7 +1050,15 @@ fn image_uploads_spread_over_frames() {
   let v = view(size, 1.0, Point::ZERO);
   let complete = render(&gpu, &p, &nb, &store, v);
 
-  let mut canvas = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  let mut canvas = Canvas::with_options(
+    d,
+    q,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   canvas.set_upload_budget(1);
   canvas.set_page(d, q, &p, &nb, &store);
   assert!(canvas.is_loading(), "one image per frame: the second waits");
@@ -1010,7 +1082,15 @@ fn image_uploads_spread_over_frames() {
   assert!(render_to_rgba(d, q, &mut canvas, &v) == complete);
 
   // headless rendering never shows a half-loaded page
-  let mut headless = Canvas::with_options(d, q, FORMAT, CanvasOptions { system_fonts: false });
+  let mut headless = Canvas::with_options(
+    d,
+    q,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
   headless.set_upload_budget(1);
   headless.set_page(d, q, &p, &nb, &store);
   assert!(render_to_rgba(d, q, &mut headless, &v) == complete);

@@ -97,9 +97,14 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   36 pt (0.5 in, the default outline margin), line box top 12 pt (baseline about 32 pt); a 0.75 pt (1 px) rule
   `#8A8886` at y 40 pt from 10 pt left of the title to 43 pt past its end, at least 162 pt wide (OneNote's minimum
   title outline width, 4.5 half inches); the created date in 10 pt Calibri `#767676`, line box top 41 pt. Imported
-  content starts below this area (about 77 pt on real pages), so nothing moves. Date format `YYYY-MM-DD HH:MM` in
-  UTC: locale- and time-zone-independent, so golden tests are deterministic; OneNote shows a localized long date and
-  local time, which is later work. The header counts in the page bounds (`oxnote render`, fit to page).
+  content starts below this area (about 77 pt on real pages), so nothing moves. Date format `YYYY-MM-DD HH:MM`,
+  locale-independent (OneNote shows a localized long date; later work), in local time from
+  `CanvasOptions::utc_offset` (`fn(unix_ms) -> minutes`, default UTC, so golden tests are deterministic): the web
+  viewer asks the browser (`Date.getTimezoneOffset` at the page's date), the Windows desktop asks Windows
+  (`SystemTimeToTzSpecificLocalTime`, daylight saving of the page's date). Known gap: the Linux and macOS desktop and
+  `oxnote render` show UTC (no time zone source without a new dependency). Pages without a title keep an empty
+  `Page::title` (the importer stores no placeholder) and draw no header; lists and exports show
+  `Page::display_title()`, "Untitled". The header counts in the page bounds (`oxnote render`, fit to page).
 - No tile cache in M3: measured 200k segments in 3.8 ms GPU on an iGPU, re-rendered only on view change. Revisit if a
   real page misses 60 Hz.
 - Measured (2026-12-04, an Intel iGPU, Mesa Vulkan, 1920x1080, release, `--example bench`): the largest real page

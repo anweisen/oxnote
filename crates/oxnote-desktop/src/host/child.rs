@@ -27,7 +27,7 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use super::{Host, physical};
+use super::{Host, canvas_options, physical};
 use crate::gpu::{self, Gpu};
 use crate::pen::{PenEvent, PenInput};
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
@@ -332,7 +332,7 @@ impl ChildWindowHost {
         color_space: wgpu::SurfaceColorSpace::Auto,
       };
       surface.configure(&gpu.device, &config);
-      let canvas = Canvas::new(&gpu.device, &gpu.queue, format);
+      let canvas = Canvas::with_options(&gpu.device, &gpu.queue, format, canvas_options());
       *self.shared.surface.borrow_mut() = Some(Surface {
         surface,
         config,

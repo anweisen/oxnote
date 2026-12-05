@@ -7,13 +7,21 @@ mod readback;
 use std::time::Duration;
 
 use gpui::{Bounds, Pixels, Window};
-use oxnote_canvas::{Canvas, PagePreparer, PreparedPage};
+use oxnote_canvas::{Canvas, CanvasOptions, PagePreparer, PreparedPage};
 use oxnote_core::Rect;
 
 #[cfg(windows)]
 pub use child::ChildWindowHost;
 use oxnote_canvas::View;
 pub use readback::ReadbackHost;
+
+/// Canvas options of every host: system fonts and the local time zone for the page header.
+fn canvas_options() -> CanvasOptions {
+  CanvasOptions {
+    utc_offset: crate::local_time::utc_offset,
+    ..Default::default()
+  }
+}
 
 pub trait Host {
   fn name(&self) -> &'static str;

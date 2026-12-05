@@ -81,7 +81,7 @@ pub fn page_html(nb: &Notebook, page: &Page, assets_prefix: &str) -> String {
   }
   format!(
     "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{title}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n<header><h1>{title}</h1><div class=\"meta\">{meta}</div></header>\n<main class=\"canvas\" style=\"width:{w}pt;height:{h}pt\">\n{body}</main>\n<script>{FIT}</script>\n</body>\n</html>\n",
-    title = escape(&page.title),
+    title = escape(page.display_title()),
     meta = meta.join(" · "),
     w = num(max_x + margin),
     h = num(max_y + margin * 4.0),
@@ -359,7 +359,7 @@ pub(crate) fn index_html(nb: &Notebook, index: &[IndexEntry]) -> String {
         r#"<li style="margin-left:{}pt"><a href="{}">{}</a> <small>({} blocks, {} strokes)</small></li>"#,
         page.level as u32 * 18,
         url_path(path),
-        escape(&page.title),
+        escape(page.display_title()),
         page.blocks.len(),
         counts.strokes
       );

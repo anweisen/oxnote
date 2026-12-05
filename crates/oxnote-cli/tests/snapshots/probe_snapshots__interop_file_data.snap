@@ -17,7 +17,7 @@ expression: "probe(\"interop/OneWithFileData.one\")"
           "level": 0,
           "tables": [],
           "texts": [],
-          "title": "Untitled"
+          "title": ""
         }
       ],
       "path": [

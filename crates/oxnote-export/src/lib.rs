@@ -178,7 +178,7 @@ impl Writer<'_> {
       let mut used = HashSet::new();
       for (i, page) in section.pages.iter().enumerate() {
         let name = unique(
-          PathBuf::from(format!("{:02} {}.{ext}", i + 1, safe_name(&page.title))),
+          PathBuf::from(format!("{:02} {}.{ext}", i + 1, safe_name(page.display_title()))),
           &mut used,
         );
         let rel = dir.join(&name);

@@ -179,6 +179,12 @@ impl Page {
     }
   }
 
+  /// The title, or "Untitled" for a page without one, for lists and exports.
+  pub fn display_title(&self) -> &str {
+    let t = self.title.trim();
+    if t.is_empty() { "Untitled" } else { &self.title }
+  }
+
   pub fn block_counts(&self) -> BlockCounts {
     let mut c = BlockCounts::default();
     for block in &self.blocks {

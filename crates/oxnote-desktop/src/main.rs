@@ -9,6 +9,8 @@ mod gpu;
 #[cfg(gui)]
 mod host;
 mod load;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod local_time;
 #[cfg(gui)]
 mod pdf_tiles;
 // fed by the Windows child window only

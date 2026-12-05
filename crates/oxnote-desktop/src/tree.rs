@@ -50,11 +50,7 @@ fn walk(entries: &[SectionEntry], depth: usize, path: &mut Vec<usize>, out: &mut
         for (p, page) in s.pages.iter().enumerate() {
           out.push(Row {
             depth: depth + 1 + page.level as usize,
-            label: if page.title.trim().is_empty() {
-              "Untitled page".into()
-            } else {
-              page.title.clone()
-            },
+            label: page.display_title().to_string(),
             kind: RowKind::Page(PageRef {
               entries: path.clone(),
               page: p,
@@ -132,7 +128,7 @@ mod tests {
         (0, "Top"),
         (1, "p"),
         (2, "sub"),
-        (1, "Untitled page"),
+        (1, "Untitled"),
         (0, "Group"),
         (1, "Inner"),
         (2, "a")

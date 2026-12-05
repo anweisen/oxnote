@@ -48,9 +48,9 @@ pub fn layout(title_width: f32) -> HeaderLayout {
   }
 }
 
-/// `YYYY-MM-DD HH:MM` in UTC: locale- and time-zone-independent until the header is localized.
-pub fn format_date(unix_ms: i64) -> String {
-  let secs = unix_ms.div_euclid(1000);
+/// `YYYY-MM-DD HH:MM` at `offset_minutes` from UTC: locale-independent until the header is localized.
+pub fn format_date(unix_ms: i64, offset_minutes: i32) -> String {
+  let secs = unix_ms.div_euclid(1000) + i64::from(offset_minutes) * 60;
   let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
   let (y, m, d) = civil_from_days(days);
   format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
@@ -91,10 +91,14 @@ mod tests {
 
   #[test]
   fn dates() {
-    assert_eq!(format_date(0), "1970-01-01 00:00");
+    assert_eq!(format_date(0, 0), "1970-01-01 00:00");
     // a sample page created on 16 Sep 2025, 10:50 CEST
-    assert_eq!(format_date(1_758_012_645_000), "2025-09-16 08:50");
-    assert_eq!(format_date(951_782_400_000), "2000-02-29 00:00");
-    assert_eq!(format_date(-1), "1969-12-31 23:59");
+    assert_eq!(format_date(1_758_012_645_000, 0), "2025-09-16 08:50");
+    assert_eq!(format_date(951_782_400_000, 0), "2000-02-29 00:00");
+    assert_eq!(format_date(-1, 0), "1969-12-31 23:59");
+    // the same page in CEST (UTC+2), as OneNote shows it; offsets carry across midnight both ways
+    assert_eq!(format_date(1_758_012_645_000, 120), "2025-09-16 10:50");
+    assert_eq!(format_date(0, -90), "1969-12-31 22:30");
+    assert_eq!(format_date(1_758_065_400_000, 60), "2025-09-17 00:30");
   }
 }
