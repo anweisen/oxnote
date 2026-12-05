@@ -622,3 +622,81 @@ fn two_devices_typing_in_one_box_both_keep_their_text() {
   assert_eq!(text(&a), "B: shared note from A");
   assert_eq!(text(&b), text(&a));
 }
+
+/// Device A with a written text box at (30, 30) holding "shared", and device B on the same folder.
+fn two_devices_with_a_box() -> (Editor<MemoryStorage>, Editor<MemoryStorage>, BlockId) {
+  let (store, page) = new_store(DEVICE);
+  let mut a = Editor::new(store);
+  a.open_page(page).unwrap();
+  a.set_tool(Tool::Text).unwrap();
+  a.tick(1000).unwrap();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert("shared").unwrap();
+  a.text_blur().unwrap();
+  let block = a.page().unwrap().blocks[0].id;
+  let b_store = Store::open(a.store().unwrap().storage().clone(), Uuid::from_u128(0xbbbb)).unwrap();
+  let mut b = Editor::new(b_store);
+  b.open_page(page).unwrap();
+  b.set_tool(Tool::Text).unwrap();
+  b.tick(1000).unwrap();
+  (a, b, block)
+}
+
+fn block_text(ed: &Editor<MemoryStorage>, block: BlockId) -> String {
+  match &ed.block(block).unwrap().content {
+    BlockContent::Text(t) => t.plain_text(),
+    _ => panic!(),
+  }
+}
+
+#[test]
+fn an_open_box_takes_remote_text_while_typing_and_keeps_both() {
+  // A types into the box and keeps it open, B appends meanwhile, A refreshes and types on
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert(" A1").unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_insert(" B1").unwrap();
+  b.text_blur().unwrap();
+
+  a.take_delta();
+  sync(b.store().unwrap(), &mut a);
+  assert!(a.take_delta().changed_blocks.contains(&block));
+  let shown = block_text(&a, block);
+  assert!(shown.contains(" A1") && shown.contains(" B1"), "{shown}");
+  assert!(a.text_caret().is_some(), "the box stays open");
+
+  a.text_insert(" A2").unwrap();
+  a.text_blur().unwrap();
+  sync(a.store().unwrap(), &mut b);
+  let text = block_text(&a, block);
+  assert!(
+    text.starts_with("shared") && text.contains(" A1 A2") && text.contains(" B1"),
+    "{text}"
+  );
+  assert_eq!(text.len(), "shared A1 A2 B1".len(), "{text}");
+  assert_eq!(block_text(&b, block), text);
+  assert_eq!(reopen(&a), a.notebook());
+}
+
+#[test]
+fn an_open_box_shows_remote_text_and_types_where_the_caret_was() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_set_caret(TextPos::new(0, 3), false).unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_set_caret(TextPos::new(0, 0), false).unwrap();
+  b.text_insert("B: ").unwrap();
+  b.text_move(Motion::End, false).unwrap();
+  b.text_insert("!").unwrap();
+  b.text_blur().unwrap();
+
+  sync(b.store().unwrap(), &mut a);
+  assert_eq!(block_text(&a, block), "B: shared!");
+  assert_eq!(a.text_caret().unwrap().caret, TextPos::new(0, 6));
+  a.text_insert("_").unwrap();
+  a.text_blur().unwrap();
+  sync(a.store().unwrap(), &mut b);
+  assert_eq!(block_text(&a, block), "B: sha_red!");
+  assert_eq!(block_text(&b, block), "B: sha_red!");
+}

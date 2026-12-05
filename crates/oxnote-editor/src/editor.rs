@@ -361,8 +361,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Read what other devices wrote; returns the number of new operations. The page is reloaded, and a text box or
-  /// selection whose block disappeared is dropped.
+  /// selection whose block disappeared is dropped. The open text box writes its pending edits first and then shows
+  /// the merged text, so typing on never overwrites what other devices wrote.
   pub fn refresh(&mut self) -> Result<usize, EditorError> {
+    if self.text.as_ref().is_some_and(|t| t.stored && t.dirty) {
+      self.commit_text(false)?;
+    }
     let n = match &mut self.source {
       Source::Store(s) => s.refresh()?,
       Source::ReadOnly { .. } => 0,
@@ -372,9 +376,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.delta.reload = true;
       if let Some(t) = &self.text
         && t.stored
-        && !self.state().blocks.contains_key(&t.block)
       {
-        self.text = None;
+        let id = t.block;
+        match self.state().blocks.get(&id).map(|b| &b.block.content) {
+          None => self.text = None,
+          Some(BlockContent::Text(merged)) if *merged != t.content => {
+            let merged = merged.clone();
+            if let Some(t) = &mut self.text {
+              t.rebase(merged);
+            }
+            self.delta.changed_blocks.push(id);
+          }
+          _ => {}
+        }
       }
       self.prune_selection();
     }

@@ -185,6 +185,46 @@ impl TextBox {
     (0..self.content.items.len()).find(|&j| self.is_para(j))
   }
 
+  /// Shows `content` (the box's text merged with other devices' edits); caret and selection keep their place in the
+  /// text around them. Call only with nothing unwritten.
+  pub fn rebase(&mut self, content: TextContent) {
+    let pairs = matching(&tokens(&self.content), &tokens(&content));
+    // a position follows the last kept character before it
+    let map = |off: usize| match pairs.partition_point(|(i, _)| *i < off) {
+      0 => 0,
+      n => pairs[n - 1].1 + 1,
+    };
+    let (caret, anchor) = (map(self.linear(self.caret)), self.anchor.map(|p| map(self.linear(p))));
+    self.content = content;
+    if !self.content.items.iter().any(|i| matches!(i, TextItem::Paragraph(_))) {
+      self.content.items.push(TextItem::Paragraph(Paragraph::default()));
+    }
+    self.caret = self.pos_at(caret);
+    self.anchor = anchor.map(|p| self.pos_at(p)).filter(|p| *p != self.caret);
+  }
+
+  fn linear(&self, pos: TextPos) -> usize {
+    let before: usize = self.content.items[..pos.item]
+      .iter()
+      .map(|i| match i {
+        TextItem::Paragraph(p) => text::len(p) + 1,
+        _ => 1,
+      })
+      .sum();
+    before + pos.offset
+  }
+
+  fn pos_at(&self, mut at: usize) -> TextPos {
+    for (i, item) in self.content.items.iter().enumerate() {
+      match item {
+        TextItem::Paragraph(p) if at <= text::len(p) => return TextPos::new(i, at),
+        TextItem::Paragraph(p) => at -= text::len(p) + 1,
+        _ => at = at.saturating_sub(1),
+      }
+    }
+    self.clamp(TextPos::new(self.content.items.len(), usize::MAX))
+  }
+
   /// Removes the selection; false if there was none.
   pub fn delete_selection(&mut self) -> bool {
     let Some((a, b)) = self.selection() else {
@@ -320,6 +360,86 @@ impl TextBox {
   }
 }
 
+/// The content as characters, one token per paragraph end and per object between paragraphs.
+fn tokens(content: &TextContent) -> Vec<Option<char>> {
+  let mut out = Vec::new();
+  for item in &content.items {
+    if let TextItem::Paragraph(p) = item {
+      out.extend(p.runs.iter().flat_map(|r| r.text.chars()).map(Some));
+    }
+    out.push(None);
+  }
+  out
+}
+
+/// Edits longer than this keep only the common prefix and suffix as matches.
+const MAX_DIFF: usize = 512;
+
+/// Index pairs of the tokens `a` and `b` have in common, ascending (Myers' diff).
+fn matching<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
+  let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+  let suffix = a[prefix..]
+    .iter()
+    .rev()
+    .zip(b[prefix..].iter().rev())
+    .take_while(|(x, y)| x == y)
+    .count();
+  let (ma, mb) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+  let mut out: Vec<(usize, usize)> = (0..prefix).map(|i| (i, i)).collect();
+  out.extend(
+    myers(ma, mb)
+      .into_iter()
+      .flatten()
+      .map(|(i, j)| (prefix + i, prefix + j)),
+  );
+  out.extend((0..suffix).map(|s| (a.len() - suffix + s, b.len() - suffix + s)));
+  out
+}
+
+fn myers<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<(usize, usize)>> {
+  let (n, m) = (a.len() as isize, b.len() as isize);
+  let off = MAX_DIFF as isize + 1;
+  let mut v = vec![0isize; 2 * MAX_DIFF + 3];
+  let mut trace = Vec::new();
+  let down =
+    |v: &[isize], k: isize, d: isize| k == -d || (k != d && v[(k - 1 + off) as usize] < v[(k + 1 + off) as usize]);
+  for d in 0..=MAX_DIFF as isize {
+    trace.push(v.clone());
+    for k in (-d..=d).step_by(2) {
+      let mut x = match down(&v, k, d) {
+        true => v[(k + 1 + off) as usize],
+        false => v[(k - 1 + off) as usize] + 1,
+      };
+      let mut y = x - k;
+      while x < n && y < m && a[x as usize] == b[y as usize] {
+        x += 1;
+        y += 1;
+      }
+      v[(k + off) as usize] = x;
+      if x >= n && y >= m {
+        let mut pairs = Vec::new();
+        let (mut x, mut y) = (n, m);
+        for d in (0..=d).rev() {
+          let v = &trace[d as usize];
+          let k = x - y;
+          let pk = if down(v, k, d) { k + 1 } else { k - 1 };
+          let px = v[(pk + off) as usize];
+          let py = px - pk;
+          while x > px && y > py {
+            x -= 1;
+            y -= 1;
+            pairs.push((x as usize, y as usize));
+          }
+          (x, y) = (px, py);
+        }
+        pairs.reverse();
+        return Some(pairs);
+      }
+    }
+  }
+  None
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -354,6 +474,37 @@ mod tests {
         _ => "#".into(),
       })
       .collect()
+  }
+
+  #[test]
+  fn rebase_keeps_caret_and_selection_in_their_text() {
+    let mut t = tb(&["hello world", "end"]);
+    t.set_caret(TextPos::new(0, 6), false);
+    t.set_caret(TextPos::new(0, 11), true);
+    // text inserted before the selection, a new paragraph after it
+    t.rebase(tb(&["oh hello world", "new", "end"]).content);
+    assert_eq!(texts(&t), ["oh hello world", "new", "end"]);
+    assert_eq!(t.selection(), Some((TextPos::new(0, 9), TextPos::new(0, 14))));
+    t.insert("there");
+    assert_eq!(texts(&t), ["oh hello there", "new", "end"]);
+
+    // the caret's own paragraph removed: it lands where the removed text was
+    let mut t = tb(&["a", "bcd", "e"]);
+    t.set_caret(TextPos::new(1, 2), false);
+    t.rebase(tb(&["a", "e"]).content);
+    assert_eq!(t.caret, TextPos::new(1, 0));
+    t.rebase(TextContent::default());
+    assert_eq!((texts(&t), t.caret), (vec![String::new()], TextPos::new(0, 0)));
+  }
+
+  #[test]
+  fn matching_finds_separate_edits_and_gives_up_on_huge_ones() {
+    let (a, b): (Vec<char>, Vec<char>) = ("abcdef".chars().collect(), "xabdeyf".chars().collect());
+    assert_eq!(matching(&a, &b), [(0, 1), (1, 2), (3, 3), (4, 4), (5, 6)]);
+    let a: Vec<u32> = (0..3000).collect();
+    let b: Vec<u32> = (0..3000).map(|i| if i % 2 == 0 { i } else { i + 10_000 }).collect();
+    let pairs = matching(&a, &b);
+    assert!(pairs.iter().all(|(i, j)| a[*i] == b[*j]));
   }
 
   #[test]
