@@ -90,7 +90,7 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   italic (the letters carry their own style). It covered every math codepoint in the fixtures and two real notebooks;
   still uncovered there: emoji, Tamil and Hangul (no fallback font bundled for those).
 - **Files:** an icon box with the file name.
-- **Page header** (2026-12-05, issue #1, `oxnote-canvas/src/header.rs`): every page with a non-empty title gets
+- **Page header** (2026-12-05, M9-1, `oxnote-canvas/src/header.rs`): every page with a non-empty title gets
   OneNote's header, drawn by the canvas from `Page::title` and `Page::created_ms`, not stored as a block and not
   editable. Measured on a OneNote render of an imported page (title offset 0 half inches, the default; 1 cm grid =
   37 px gave 1.31 px/pt): title in 20 pt Calibri Light (bundled Noto Sans when not installed), black, left edge at

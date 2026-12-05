@@ -251,8 +251,7 @@ Linux dev machine).
   main --limit 5`); every spec Tests bullet has a test; milestone text items are covered or listed as out of scope
   (relay, iOS file coordination in M7).
 - [ ] **Step 3: Commit and push.** `docs(store): close m6`
-- [ ] **Step 4:** Close milestone 6 after CI is green: `gh api -X PATCH repos/anweisen/oxnote/milestones/6 -f
-  state=closed`. The milestone text names "Evaluate Automerge vs Loro": answered by `docs/research/text-crdt.md`
+- [ ] **Step 4:** Close milestone 6 after CI is green: set M6 to `closed` in `docs/superpowers/roadmap.md`. The milestone goal names "Evaluate Automerge vs Loro": answered by `docs/research/text-crdt.md`
   (Yrs chosen); say so in the closing report.
 
 ## Needs user approval

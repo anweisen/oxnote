@@ -6,13 +6,14 @@ Repo-level guide for agents. Only facts about the code and the project's decisio
 
 GPU-accelerated handwriting + text note app in Rust, replacing OneNote. OneNote-style notebooks -> sections -> infinite free-form pages; handwriting first; reads existing OneNote notebooks. Desktop first (Windows, Linux, macOS), later iPad (native SwiftUI shell), web (WASM), Android optional. One shared Rust core and canvas, thin per-platform shells, maintained largely by AI agents.
 
-Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
+Roadmap, milestones and work items (bugs, requests, follow-ups): `docs/superpowers/roadmap.md`. No external issue tracker.
 
 ## Files
 
 | File | Read when |
 |---|---|
 | `README.md` | building, crate layout, CLI usage |
+| `docs/superpowers/roadmap.md` | starting a session, picking or finishing work, a user report or new bug to record, closing a milestone |
 | `docs/research/onenote-format.md` | touching the importer, OneNote packaging, onenote_parser, PDF printouts, storage-format decision |
 | `docs/research/onenote-wayback.md` | export back to OneNote, Microsoft Graph, storage-format decision |
 | `docs/research/onenote-write-experiments.md` | storage-format decision, writing `.one`, OfficeIMO, OneNote compatibility results |
@@ -31,7 +32,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 
 ## Workflow
 
-- **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec in `docs/superpowers/specs/` -> writing-plans -> subagent-driven-development, one plan per milestone. Use subagent-driven-development, not executing-plans: the supervisor only coordinates (reads plan, spec and subagent reports, never source, full diffs or test logs) and implementers run on Opus. Keep a milestone to 5-10 tasks so one fresh session can run it.
+- **superpowers** plugin at project scope (local `.claude/settings.json`, gitignored): brainstorming -> spec in `docs/superpowers/specs/` -> writing-plans -> subagent-driven-development, one plan per milestone; status and items in `docs/superpowers/roadmap.md`, updated in the commit that changes them. Use subagent-driven-development, not executing-plans: the supervisor only coordinates (reads plan, spec and subagent reports, never source, full diffs or test logs) and implementers run on Opus. Keep a milestone to 5-10 tasks so one fresh session can run it.
 - Dependencies need the user's OK. Approved: onenote_parser, serde, serde_json, clap, uuid, thiserror, anyhow; for M3 (user 2026-12-04): wgpu, bytemuck, pollster, glyphon or cosmic-text, image, GPUI + gpui_platform (git), windows, raw-window-handle; for M5 (user 2026-12-04): hayro (PDF rendering; raises MSRV to 1.92); for M8 (user 2026-12-04): wasm-bindgen, web-sys, wasm-bindgen-futures (web viewer). For M6 (user 2026-12-04): yrs (per-character text merge in text blocks). Test tooling only (not shipped): OfficeIMO.OneNote in `tools/onenote-harness`, `insta` (dev), `libfuzzer-sys` (`fuzz/`), Playwright (`web/test`, browser smoke test; user 2026-12-04) (user 2026-12-03: "add all best practice tests"). Build tooling only: binaryen `wasm-opt` (user 2026-12-05; measured, not in the build, see `specs/m8-web.md`). uuid's `js` feature on wasm32 only.
 - **Keep tests current with every change** (user 2026-12-03): a change ships with its tests, and fixing a known gap removes its `tools/onenote-harness/known-failures.json` entry in the same commit. `.one` interfaces are tested by `tools/onenote-harness`: every change to the importer or a `.one` writer runs `dotnet run -- run` there; new features get a case in `cases/`, and on Windows `--onenote` checks them against real OneNote. CI: `.github/workflows/ci.yml` (hosted: fmt, clippy, tests on 3 OS, MSRV, wasm32, cargo-deny, harness fast tier), `fuzz.yml` (weekly), `onenote.yml` (self-hosted OneNote runner, manual). Test map: README "Tests and CI". New parsing code gets a fuzz target; a new sample gets a probe snapshot.
 - **Push every commit right away** (user 2026-12-03).
@@ -40,6 +41,7 @@ Roadmap: GitHub milestones M1 to M8 (`gh api repos/anweisen/oxnote/milestones`).
 
 ## Decisions
 
+- (2026-12-05) Milestones and work items live in `docs/superpowers/roadmap.md`, not in GitHub milestones or issues: agents read and update them with the code in one commit, and every machine sees the same state with the checkout.
 - (2026-12-03) Name `oxnote`. Free on crates.io, npm, PyPI, App Store; GitHub user `oxnote` and oxnote.com are taken (unrelated); trademarks unchecked.
 - (2026-12-03) Architecture: Rust core + own wgpu canvas behind a `GpuBackend` trait, GPUI desktop shell, native SwiftUI iPad shell. GPUI renders with Metal (macOS) / D3D11 (Windows) / wgpu (Linux), so embedding the wgpu canvas needs an early prototype (M3); GPUI has no pen tilt, so pen input comes from native hooks or winit 0.31 `TabletTool`; GPUI has a web target (`gpui_web`); crates.io `gpui` is stale, pin Zed by git commit.
 - (2026-12-03) PDFs are one document asset with page references, not stacked images (1000-page lecture PDFs, selected pages replaced during the semester, page ranges deleted). Model support in M1 (`replace_asset`, `retain_pages`), UI in M5.

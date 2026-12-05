@@ -437,7 +437,7 @@ mod size_tests {
       "{s:?}"
     );
     // a box larger than the natural size enlarges the picture: a 127.7 dpi printout scan whose natural size is its
-    // pixels at that dpi, shown by OneNote at its 96 dpi size (OneNote's page XML: 596.8 x 843.4 pt, issue #1)
+    // pixels at that dpi, shown by OneNote at its 96 dpi size (OneNote's page XML: 596.8 x 843.4 pt, M9-1)
     let s = display_size(Some((12.376587, 17.530886)), Some((16.536667, 23.386635))).unwrap();
     assert!(
       (s.width - 16.536667 * 36.0).abs() < 0.5 && (s.height - 23.386635 * 36.0).abs() < 0.5,

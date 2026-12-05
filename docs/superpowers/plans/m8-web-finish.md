@@ -290,8 +290,7 @@ approval".
   (`gh run list --branch main --limit 5`), the browser test covers open (both kinds), stroke, save, insert, text and
   worker tiles; spec matches the code (`Viewer` API block lists the current methods).
 - [ ] **Step 3: Commit and push.** `docs(web): close m8`
-- [ ] **Step 4:** Close milestone 8 only after CI is green:
-  `gh api -X PATCH repos/anweisen/oxnote/milestones/8 -f state=closed`.
+- [ ] **Step 4:** Close milestone 8 only after CI is green: set M8 to `closed` in `docs/superpowers/roadmap.md`.
 
 ## Needs user approval
 

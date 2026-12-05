@@ -222,7 +222,7 @@ fn printout_becomes_pdf_document() {
 }
 
 /// The canvas scales a PDF page into its block by the page's own size; without it the page was drawn at 1 pt per
-/// point, larger than the printout image and the ink on it whenever OneNote shows the printout smaller (issue #1).
+/// point, larger than the printout image and the ink on it whenever OneNote shows the printout smaller (M9-1).
 #[test]
 fn printout_pages_carry_the_pdf_page_size() {
   let imp = import("joplin-converter/Printout.one");
