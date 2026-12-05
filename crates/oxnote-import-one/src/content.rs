@@ -413,21 +413,14 @@ fn runs(text: &RichText) -> Vec<TextRun> {
   out
 }
 
-/// Size an image is shown at, from OneNote's half-inch values. `picture` is the picture's natural size (its pixels at
-/// 96 dpi); `layout` is the box the user resized it to, which OneNote fits the picture into with its aspect ratio.
-/// Measured on real notebooks: `picture` x 48 is the pixel size, `layout` is smaller in both axes by the same factor
-/// when the user shrank the picture.
+/// Size an image is shown at, from OneNote's half-inch values: the `layout` box when there is one, else the
+/// picture's natural size (its pixels at the image's dpi, or at 96 dpi). Checked against OneNote's page XML on a real
+/// notebook (all 343 images within 1 %; fitting `picture` into the box without enlarging it matched 300): the box is
+/// what OneNote shows, smaller than `picture` (resized pictures, 144 dpi printout scans), larger (127.7 dpi scans) or
+/// stretched to another aspect.
 fn display_size(picture: Option<(f32, f32)>, layout: Option<(f32, f32)>) -> Option<Size> {
   let ok = |(w, h): (f32, f32)| (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
-  let (w, h) = match (picture.and_then(ok), layout.and_then(ok)) {
-    (Some((pw, ph)), Some((lw, lh))) => {
-      let k = (lw / pw).min(lh / ph).min(1.0);
-      (pw * k, ph * k)
-    }
-    (Some(p), None) => p,
-    (None, Some(l)) => l,
-    (None, None) => return None,
-  };
+  let (w, h) = layout.and_then(ok).or(picture.and_then(ok))?;
   Some(Size::new(half_inch(w), half_inch(h)))
 }
 
@@ -443,9 +436,13 @@ mod size_tests {
       (s.width - 12.4025 * 36.0).abs() < 0.5 && (s.height - 17.54 * 36.0).abs() < 0.5,
       "{s:?}"
     );
-    // an unresized one keeps its natural size, also if the box is a little larger
-    let s = display_size(Some((16.52314, 23.378263)), Some((16.536667, 23.386665))).unwrap();
-    assert!((s.width - 16.52314 * 36.0).abs() < 0.01, "{s:?}");
+    // a box larger than the natural size enlarges the picture: a 127.7 dpi printout scan whose natural size is its
+    // pixels at that dpi, shown by OneNote at its 96 dpi size (OneNote's page XML: 596.8 x 843.4 pt, issue #1)
+    let s = display_size(Some((12.376587, 17.530886)), Some((16.536667, 23.386635))).unwrap();
+    assert!(
+      (s.width - 16.536667 * 36.0).abs() < 0.5 && (s.height - 23.386635 * 36.0).abs() < 0.5,
+      "{s:?}"
+    );
     // only one of them, or nothing usable
     assert_eq!(display_size(None, Some((2.0, 1.0))), Some(Size::new(72.0, 36.0)));
     assert_eq!(
