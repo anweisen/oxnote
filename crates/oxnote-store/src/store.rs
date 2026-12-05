@@ -7,6 +7,7 @@ use oxnote_core::{AssetSource, ContentHash, Notebook, NotebookId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::conflict::ConflictTracker;
 use crate::op::{Envelope, Op, OrderKey};
 use crate::segment::parse_segment;
 use crate::state::State;
@@ -159,6 +160,8 @@ struct Snapshot {
   segments: BTreeMap<String, SegmentRead>,
   #[serde(default)]
   latest: BTreeMap<Uuid, Latest>,
+  #[serde(default)]
+  conflicts: ConflictTracker,
   state: State,
 }
 
@@ -171,6 +174,7 @@ struct SnapshotRef<'a> {
   applied: &'a BTreeMap<Uuid, SeqSet>,
   segments: &'a BTreeMap<String, SegmentRead>,
   latest: &'a BTreeMap<Uuid, Latest>,
+  conflicts: &'a ConflictTracker,
   state: &'a State,
 }
 
@@ -226,6 +230,7 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   pub(crate) applied: BTreeMap<Uuid, SeqSet>,
   pub(crate) segments: BTreeMap<String, SegmentRead>,
   pub(crate) latest: BTreeMap<Uuid, Latest>,
+  pub(crate) conflicts: ConflictTracker,
   own_segment: u32,
   own_size: u64,
   next_seq: u64,
@@ -235,7 +240,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   pub(crate) placeholders: BTreeSet<String>,
 }
 
-type NewOp = (OrderKey, Option<Op>);
+/// An op read or written, with the `seen` of its envelope; `None` for an op that was skipped.
+type NewOp = (OrderKey, Option<BTreeMap<Uuid, u64>>, Option<Op>);
 
 impl<S: Storage> Store<S> {
   /// Start a new, empty notebook in `storage`. Fails if it already holds one. Add a snapshot cache with
@@ -270,7 +276,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut store = Self::empty(storage, cache, notebook, device);
     let from_snapshot = store.load_snapshot()?;
     let new = store.read_new()?;
-    if from_snapshot && new.iter().any(|(k, _)| store.last.is_some_and(|last| *k <= last)) {
+    if from_snapshot && new.iter().any(|(k, _, _)| store.last.is_some_and(|last| *k <= last)) {
       store.replay_all()?;
     } else {
       store.apply_sorted(new);
@@ -292,6 +298,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       applied: self.applied,
       segments: self.segments,
       latest: self.latest,
+      conflicts: self.conflicts,
       own_segment: self.own_segment,
       own_size: self.own_size,
       next_seq: self.next_seq,
@@ -322,6 +329,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       applied: BTreeMap::new(),
       segments: BTreeMap::new(),
       latest: BTreeMap::new(),
+      conflicts: ConflictTracker::new(notebook.0),
       own_segment: 0,
       own_size: 0,
       next_seq: 1,
@@ -425,6 +433,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     let mut buf = Vec::new();
     let mut pending: Vec<NewOp> = Vec::new();
+    let frontier: BTreeMap<Uuid, u64> = self
+      .applied
+      .iter()
+      .filter(|(d, _)| **d != self.device)
+      .filter_map(|(d, seqs)| Some((*d, seqs.max()?)))
+      .collect();
+    let mut seen = (self.conflicts.last_seen_of(self.device) != Some(&frontier)).then_some(frontier);
     for mut op in ops {
       op.canonicalize_ink();
       let key = OrderKey {
@@ -436,6 +451,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         seq: key.seq,
         clock: key.clock,
         time: now_ms,
+        seen: seen.take(),
         op,
       };
       let mut line = serde_json::to_vec(&env)?;
@@ -451,7 +467,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       buf.extend_from_slice(&line);
       self.clock = key.clock;
       self.next_seq += 1;
-      pending.push((key, Some(env.op)));
+      pending.push((key, env.seen, Some(env.op)));
       self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
     self.flush(&mut buf, &mut pending)
@@ -485,7 +501,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let was_writable = self.writable();
     let new = self.read_new()?;
     let n = new.len();
-    if new.iter().any(|(k, _)| self.last.is_some_and(|last| *k <= last)) {
+    if new.iter().any(|(k, _, _)| self.last.is_some_and(|last| *k <= last)) {
       self.replay_all()?;
     } else {
       self.apply_sorted(new);
@@ -532,6 +548,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       applied: &self.applied,
       segments: &self.segments,
       latest: &self.latest,
+      conflicts: &self.conflicts,
       state: &self.state,
     };
     let path = format!("{}.json", self.device);
@@ -567,6 +584,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           self.applied = s.applied;
           self.segments = s.segments;
           self.latest = s.latest;
+          self.conflicts = s.conflicts.with_notebook(self.notebook.0);
           return Ok(true);
         }
         Ok(_) => self.event(&path, "snapshot of another notebook or format, ignored"),
@@ -607,6 +625,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.applied.clear();
     self.segments.clear();
     self.latest.clear();
+    self.conflicts.reset();
     let new = self.read_new()?;
     self.apply_sorted(new);
     Ok(())
@@ -665,7 +684,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         self.read_segment(device, &path, &mut out, &mut seen)?;
       }
     }
-    out.sort_by_key(|(k, _)| *k);
+    out.sort_by_key(|(k, _, _)| *k);
     Ok(out)
   }
 
@@ -710,9 +729,17 @@ impl<S: Storage, C: Storage> Store<S, C> {
     for s in &parsed.skipped {
       self.event(path, &format!("line {}: operation skipped: {}", s.line, s.error));
     }
-    let all = parsed.ops.into_iter().map(|e| (e.seq, e.clock, e.time, Some(e.op)));
-    let all = all.chain(parsed.skipped.into_iter().map(|s| (s.seq, s.clock, s.time, None)));
-    for (seq, clock, time, op) in all {
+    let all = parsed
+      .ops
+      .into_iter()
+      .map(|e| (e.seq, e.clock, e.time, e.seen, Some(e.op)));
+    let all = all.chain(
+      parsed
+        .skipped
+        .into_iter()
+        .map(|s| (s.seq, s.clock, s.time, s.seen, None)),
+    );
+    for (seq, clock, time, frontier, op) in all {
       if self.applied.get(&device).is_some_and(|s| s.contains(seq)) || !seen.insert((device, seq)) {
         self.event(
           path,
@@ -722,15 +749,19 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       self.clock = self.clock.max(clock);
       self.note_latest(device, seq, clock, time);
-      out.push((OrderKey { clock, device, seq }, op));
+      out.push((OrderKey { clock, device, seq }, frontier, op));
     }
     Ok(())
   }
 
   fn apply_sorted(&mut self, ops: Vec<NewOp>) {
-    for (key, op) in ops {
-      if let Some(op) = op {
-        self.state.apply(op);
+    for (key, seen, op) in ops {
+      match op {
+        Some(op) => {
+          self.conflicts.observe(key, seen.as_ref(), &op, &self.state);
+          self.state.apply(op);
+        }
+        None => self.conflicts.note_seen(key, seen.as_ref()),
       }
       self.applied.entry(key.device).or_default().insert(key.seq);
       self.clock = self.clock.max(key.clock);

@@ -136,7 +136,7 @@ impl SyncStatus {
     out
   }
 
-  /// One line per device, then one per problem.
+  /// One line per device, then one per problem, then one per conflict.
   pub fn lines(&self) -> Vec<StatusLine> {
     let mut out = Vec::new();
     let mut push = |level, text: String| out.push(StatusLine { level, text });
@@ -189,6 +189,27 @@ impl SyncStatus {
         AssetProblem::Unreadable(e) => format!("cannot be read: {e}"),
       };
       push(Level::Problem, format!("asset {}: {what}", a.path));
+    }
+    for c in &self.conflicts {
+      let kind = match c.kind {
+        ConflictKind::Overwritten => "edited on two devices, later edit kept",
+        ConflictKind::DeleteWon => "edit lost to a delete",
+        ConflictKind::TextMerged => "typed on two devices, merged",
+      };
+      let field = c.field.as_ref().map(|f| format!(" {f}")).unwrap_or_default();
+      push(
+        Level::Info,
+        format!(
+          "{kind} on {}{field}: device {} over device {}",
+          short(c.item),
+          short(c.winner.device),
+          short(c.loser.device)
+        ),
+      );
+    }
+    let earlier = self.conflict_count.saturating_sub(self.conflicts.len() as u64);
+    if earlier > 0 {
+      push(Level::Info, format!("and {earlier} earlier"));
     }
     out
   }
@@ -258,8 +279,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
           error: error.clone(),
         })
         .collect(),
-      conflicts: Vec::new(),
-      conflict_count: 0,
+      conflicts: self.conflicts.conflicts().iter().cloned().collect(),
+      conflict_count: self.conflicts.count(),
       warnings: self.warnings(),
       writable: self.writable(),
     }
@@ -292,5 +313,51 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Ok(Some(_)) => AssetProblem::Placeholder,
       _ => AssetProblem::Absent,
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn conflict_lines() {
+    let key = |device: u128| OrderKey {
+      clock: 1,
+      device: Uuid::from_u128(device << 96),
+      seq: 1,
+    };
+    let conflict = |kind, field: Option<&str>| Conflict {
+      kind,
+      item: Uuid::from_u128(0xabcdef12 << 96),
+      field: field.map(str::to_string),
+      winner: key(0x22),
+      loser: key(0x11),
+    };
+    let status = SyncStatus {
+      devices: Vec::new(),
+      missing_assets: Vec::new(),
+      unreadable: Vec::new(),
+      conflicts: vec![
+        conflict(ConflictKind::Overwritten, Some("title")),
+        conflict(ConflictKind::DeleteWon, None),
+        conflict(ConflictKind::TextMerged, None),
+      ],
+      conflict_count: 250,
+      warnings: Vec::new(),
+      writable: true,
+    };
+    let lines: Vec<_> = status.lines().into_iter().map(|l| (l.level, l.text)).collect();
+    let info = |t: &str| (Level::Info, t.to_string());
+    assert_eq!(
+      lines,
+      [
+        info("edited on two devices, later edit kept on abcdef12 title: device 00000022 over device 00000011"),
+        info("edit lost to a delete on abcdef12: device 00000022 over device 00000011"),
+        info("typed on two devices, merged on abcdef12: device 00000022 over device 00000011"),
+        info("and 247 earlier"),
+      ]
+    );
+    assert_eq!(status.summary(), "in sync (0 devices), 250 merged");
   }
 }

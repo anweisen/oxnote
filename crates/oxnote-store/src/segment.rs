@@ -1,7 +1,10 @@
 //! Parsing one log segment (JSON Lines), tolerant of a tail that is still being synced.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde::de::IgnoredAny;
+use uuid::Uuid;
 
 use crate::op::Envelope;
 
@@ -12,6 +15,7 @@ pub struct SkippedOp {
   pub seq: u64,
   pub clock: u64,
   pub time: i64,
+  pub seen: Option<BTreeMap<Uuid, u64>>,
   pub line: usize,
   pub error: String,
 }
@@ -33,6 +37,8 @@ struct RawEnvelope {
   seq: u64,
   clock: u64,
   time: i64,
+  #[serde(default)]
+  seen: Option<BTreeMap<Uuid, u64>>,
   #[allow(dead_code)]
   op: IgnoredAny,
 }
@@ -63,6 +69,7 @@ pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
           seq: raw.seq,
           clock: raw.clock,
           time: raw.time,
+          seen: raw.seen,
           line: line_no,
           error: op_error.to_string(),
         }),

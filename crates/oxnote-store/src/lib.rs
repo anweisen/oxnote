@@ -11,6 +11,7 @@
 //! Snapshots (a cache for faster opening) live outside the folder, in a second [`Storage`] the caller provides.
 
 mod compact;
+mod conflict;
 mod import;
 pub mod key;
 #[cfg(not(target_arch = "wasm32"))]

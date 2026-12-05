@@ -4,6 +4,8 @@ use oxnote_core::{
   Anchor, Asset, Block, BlockContent, BlockId, Color, PageId, PdfDocument, Point, SectionGroupId, SectionId, Size,
   Stroke, StrokeId,
 };
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -161,6 +163,10 @@ pub struct Envelope {
   pub clock: u64,
   /// Wall clock in ms; informational, never used for ordering.
   pub time: i64,
+  /// The highest seq the writer had applied from each other device; written on the first op of a batch when it
+  /// changed since the last one this device wrote.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub seen: Option<BTreeMap<Uuid, u64>>,
   pub op: Op,
 }
 
@@ -209,12 +215,20 @@ mod tests {
       seq: 12,
       clock: 40,
       time: 1_764_845_000_000,
+      seen: None,
       op: Op::DeletePage { id: PageId(id) },
     };
     assert_eq!(
       serde_json::to_string(&env).unwrap(),
       r#"{"seq":12,"clock":40,"time":1764845000000,"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000001"}}"#
     );
+    let env = Envelope {
+      seen: Some(BTreeMap::from([(Uuid::from_u128(2), 7)])),
+      ..env
+    };
+    let line = r#"{"seq":12,"clock":40,"time":1764845000000,"seen":{"00000000-0000-0000-0000-000000000002":7},"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000001"}}"#;
+    assert_eq!(serde_json::to_string(&env).unwrap(), line);
+    assert_eq!(serde_json::from_str::<Envelope>(line).unwrap(), env);
   }
 
   #[test]

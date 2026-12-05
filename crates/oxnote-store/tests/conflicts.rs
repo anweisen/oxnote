@@ -4,7 +4,11 @@ mod common;
 
 use common::*;
 use oxnote_core::{BlockContent, Notebook, PageId, SectionEntry, SectionGroupId, SectionId};
-use oxnote_store::{MemoryStorage, Op, Store};
+use std::collections::BTreeMap;
+
+use oxnote_store::text::device_client;
+use oxnote_store::{Conflict, ConflictKind, Level, MemoryStorage, Op, OrderKey, Store, parse_segment};
+use uuid::Uuid;
 
 /// Two replicas that share a section with one page and exchanged everything.
 fn pair() -> (Store<MemoryStorage>, Store<MemoryStorage>, SectionId, PageId) {
@@ -403,4 +407,286 @@ fn a_stroke_moved_while_erased_elsewhere_stays_erased() {
   exchange(&mut a, &mut b);
   assert_eq!(ink_ids(&b), [s1.id, s0.id]);
   assert_eq!(restart(&b).notebook(), b.notebook());
+}
+
+// Conflicts reported in the sync status (M6, `docs/superpowers/specs/m6-sync-status.md`).
+
+fn retitle(id: PageId, title: &str) -> Op {
+  Op::UpdatePage {
+    id,
+    title: Some(title.into()),
+    level: None,
+    section: None,
+    pos: None,
+    modified_ms: None,
+  }
+}
+
+fn conflicts(store: &Store<MemoryStorage>) -> Vec<Conflict> {
+  let status = store.sync_status();
+  assert_eq!(status.conflict_count, status.conflicts.len() as u64);
+  status.conflicts
+}
+
+fn key(clock: u64, device: Uuid, seq: u64) -> OrderKey {
+  OrderKey { clock, device, seq }
+}
+
+/// The `seen` of every line this device wrote, in seq order.
+fn seen_written(store: &Store<MemoryStorage>) -> Vec<Option<BTreeMap<Uuid, u64>>> {
+  let prefix = format!("log/{}/", store.device());
+  let mut out = Vec::new();
+  for (path, data) in store.storage().files() {
+    if path.starts_with(&prefix) && path.ends_with(".jsonl") {
+      out.extend(parse_segment(data, 1).ops.into_iter().map(|e| (e.seq, e.seen)));
+    }
+  }
+  out.sort_by_key(|(seq, _)| *seq);
+  out.into_iter().map(|(_, seen)| seen).collect()
+}
+
+#[test]
+fn concurrent_title_edits_report_one_overwrite() {
+  let (mut a, mut b, _, p) = pair();
+  a.apply(vec![retitle(p, "from a")], 2).unwrap();
+  b.apply(vec![retitle(p, "from b")], 2).unwrap();
+  exchange(&mut a, &mut b);
+  let expected = vec![Conflict {
+    kind: ConflictKind::Overwritten,
+    item: p.0,
+    field: Some("title".into()),
+    winner: key(3, device(2), 1),
+    loser: key(3, device(1), 3),
+  }];
+  assert_eq!(conflicts(&a), expected);
+  assert_eq!(conflicts(&b), expected);
+  let status = a.sync_status();
+  assert_eq!(status.summary(), "in sync (2 devices), 1 merged");
+  let info: Vec<_> = status.lines().into_iter().filter(|l| l.level == Level::Info).collect();
+  let short = &p.0.simple().to_string()[..8];
+  assert_eq!(
+    info[0].text,
+    format!("edited on two devices, later edit kept on {short} title: device 00000000 over device 00000000")
+  );
+}
+
+#[test]
+fn sequential_edits_across_devices_are_no_conflict() {
+  let (mut a, mut b, _, p) = pair();
+  a.apply(vec![retitle(p, "from a")], 2).unwrap();
+  sync(&a, &mut b);
+  b.apply(vec![retitle(p, "from b")], 3).unwrap();
+  sync(&b, &mut a);
+  assert_eq!(a.notebook().pages().next().unwrap().title, "from b");
+  assert_eq!(conflicts(&a), []);
+  assert_eq!(conflicts(&b), []);
+}
+
+#[test]
+fn offline_device_with_higher_clock_still_conflicts() {
+  let rename = |name: &str| Op::SetNotebook {
+    name: Some(name.into()),
+    color: None,
+  };
+  let mut a = replica(device(1));
+  let mut b = replica(device(2));
+  a.apply(vec![rename("from a")], 1).unwrap();
+  // b never refreshed: its clock runs far ahead of a's, but it has seen nothing of a
+  let others = (0..50)
+    .map(|i| create_section(SectionId::new(), &format!("a{i}"), "x"))
+    .collect();
+  b.apply(others, 1).unwrap();
+  b.apply(vec![rename("from b")], 2).unwrap();
+  assert_eq!(seen_written(&b)[0], Some(BTreeMap::new()));
+  exchange(&mut a, &mut b);
+  let expected = vec![Conflict {
+    kind: ConflictKind::Overwritten,
+    item: NOTEBOOK.0,
+    field: Some("name".into()),
+    winner: key(51, device(2), 51),
+    loser: key(1, device(1), 1),
+  }];
+  assert_eq!(conflicts(&a), expected);
+  assert_eq!(conflicts(&b), expected);
+}
+
+#[test]
+fn edit_on_concurrently_deleted_page_is_delete_won() {
+  // the delete sorts after the edit (it removes an item edited concurrently), then before it (the edit is ignored)
+  for delete_first in [false, true] {
+    let (mut a, mut b, _, p) = pair();
+    let (editor, deleter) = if delete_first {
+      (&mut b, &mut a)
+    } else {
+      (&mut a, &mut b)
+    };
+    editor.apply(vec![retitle(p, "edited")], 2).unwrap();
+    deleter.apply(vec![Op::DeletePage { id: p }], 2).unwrap();
+    let edit = key(3, editor.device(), 3 - 2 * u64::from(delete_first));
+    let delete = key(3, deleter.device(), 1 + 2 * u64::from(delete_first));
+    exchange(&mut a, &mut b);
+    let expected = vec![Conflict {
+      kind: ConflictKind::DeleteWon,
+      item: p.0,
+      field: None,
+      winner: delete,
+      loser: edit,
+    }];
+    assert_eq!(conflicts(&a), expected, "delete first: {delete_first}");
+    assert_eq!(conflicts(&b), expected, "delete first: {delete_first}");
+  }
+}
+
+#[test]
+fn concurrent_typing_is_text_merged() {
+  let (mut a, mut b, _, p) = pair();
+  let block = oxnote_core::Block::new(oxnote_core::Point::ZERO, text("hello"));
+  let id = block.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a0".into(),
+      block,
+    }],
+    2,
+  )
+  .unwrap();
+  sync(&a, &mut b);
+  for (store, new) in [(&mut a, "hello you"), (&mut b, "oh hello")] {
+    let BlockContent::Text(new) = text(new) else {
+      unreachable!()
+    };
+    let client = device_client(store.device());
+    let op = store.state().text_update(id, &new, client).unwrap();
+    store.apply(vec![op], 3).unwrap();
+  }
+  exchange(&mut a, &mut b);
+  let expected = vec![Conflict {
+    kind: ConflictKind::TextMerged,
+    item: id.0,
+    field: None,
+    winner: key(4, device(2), 1),
+    loser: key(4, device(1), 4),
+  }];
+  assert_eq!(conflicts(&a), expected);
+  assert_eq!(conflicts(&b), expected);
+}
+
+/// A folder with hand-written segments: `(device, segment number, lines)`.
+fn folder(segments: &[(Uuid, u32, Vec<String>)]) -> MemoryStorage {
+  let mut storage = MemoryStorage::new();
+  storage.put(
+    "oxnote.json",
+    format!(r#"{{"format":1,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
+  );
+  for (device, n, lines) in segments {
+    let data: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    storage.put(&format!("log/{device}/{n:08}.jsonl"), data.into_bytes());
+  }
+  storage
+}
+
+/// Section and page by device 1 (seqs 1, 2), then device 1 retitles the page at clock 3 (seq 3).
+fn base_lines(s: Uuid, p: Uuid) -> Vec<String> {
+  vec![
+    format!(r#"{{"seq":1,"clock":1,"time":0,"op":{{"type":"create_section","id":"{s}","pos":"a0","name":"S"}}}}"#),
+    format!(
+      r#"{{"seq":2,"clock":2,"time":0,"op":{{"type":"create_page","id":"{p}","section":"{s}","pos":"a0","title":"t","level":0}}}}"#
+    ),
+    format!(r#"{{"seq":3,"clock":3,"time":0,"op":{{"type":"update_page","id":"{p}","title":"a"}}}}"#),
+  ]
+}
+
+fn retitle_line(seq: u64, clock: u64, seen: &str, p: Uuid, title: &str) -> String {
+  format!(
+    r#"{{"seq":{seq},"clock":{clock},"time":0,{seen}"op":{{"type":"update_page","id":"{p}","title":"{title}"}}}}"#
+  )
+}
+
+#[test]
+fn old_logs_without_seen_use_the_lamport_rule() {
+  let (s, p) = (Uuid::from_u128(10), Uuid::from_u128(11));
+  // equal clocks: certainly concurrent
+  let equal = folder(&[
+    (device(1), 0, base_lines(s, p)),
+    (device(2), 0, vec![retitle_line(1, 3, "", p, "b")]),
+  ]);
+  let store = Store::open(equal, device(9)).unwrap();
+  assert_eq!(
+    conflicts(&store),
+    [Conflict {
+      kind: ConflictKind::Overwritten,
+      item: p,
+      field: Some("title".into()),
+      winner: key(3, device(2), 1),
+      loser: key(3, device(1), 3),
+    }]
+  );
+  // a higher clock may have seen the earlier edit: not reported
+  let higher = folder(&[
+    (device(1), 0, base_lines(s, p)),
+    (device(2), 0, vec![retitle_line(1, 4, "", p, "b")]),
+  ]);
+  assert_eq!(conflicts(&Store::open(higher, device(9)).unwrap()), []);
+}
+
+#[test]
+fn seen_is_written_once_per_change() {
+  let mut a = replica(device(1));
+  let mut b = replica(device(2));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "S"), rename(s, "x")], 1).unwrap();
+  a.apply(vec![rename(s, "y")], 2).unwrap();
+  assert_eq!(seen_written(&a), [Some(BTreeMap::new()), None, None]);
+
+  b.apply(vec![create_section(SectionId::new(), "b0", "T")], 2).unwrap();
+  b.apply(vec![create_section(SectionId::new(), "b1", "U")], 2).unwrap();
+  sync(&b, &mut a);
+  a.apply(vec![rename(s, "z"), rename(s, "zz")], 3).unwrap();
+  a.apply(vec![rename(s, "zzz")], 3).unwrap();
+  let after_refresh = Some(BTreeMap::from([(device(2), 2)]));
+  assert_eq!(seen_written(&a)[3..], [after_refresh.clone(), None, None]);
+
+  // what was written last survives a restart, from the logs and from a snapshot
+  let mut from_logs = Store::open(a.storage().clone(), a.device()).unwrap();
+  from_logs.apply(vec![rename(s, "logs")], 4).unwrap();
+  assert_eq!(seen_written(&from_logs).last(), Some(&None));
+  a.write_snapshot().unwrap();
+  let mut from_snapshot = restart(&a);
+  from_snapshot.apply(vec![rename(s, "snapshot")], 4).unwrap();
+  assert_eq!(seen_written(&from_snapshot).last(), Some(&None));
+}
+
+#[test]
+fn conflicts_after_a_snapshot_are_reported() {
+  let (mut a, mut b, _, p) = pair();
+  a.apply(vec![retitle(p, "from a")], 2).unwrap();
+  b.apply(vec![retitle(p, "from b")], 2).unwrap();
+  a.write_snapshot().unwrap();
+  let mut a = restart(&a);
+  // b's edit sorts after the snapshot; a's edit it overwrites is inside it
+  sync(&b, &mut a);
+  assert_eq!(conflicts(&a).len(), 1);
+  // conflicts among ops a snapshot covers are not listed
+  sync(&a, &mut b);
+  b.write_snapshot().unwrap();
+  assert_eq!(conflicts(&restart(&b)), []);
+}
+
+#[test]
+fn shared_device_id_with_different_seen_keeps_first() {
+  let (s, p) = (Uuid::from_u128(10), Uuid::from_u128(11));
+  let knew = retitle_line(1, 4, &format!(r#""seen":{{"{}":3}},"#, device(1)), p, "knew");
+  let blind = retitle_line(1, 4, r#""seen":{},"#, p, "blind");
+  // two installations of device 2 wrote seq 1 with different `seen`; segment 0 is read first
+  for (first, second, reported) in [(&knew, &blind, 0), (&blind, &knew, 1)] {
+    let storage = folder(&[
+      (device(1), 0, base_lines(s, p)),
+      (device(2), 0, vec![first.clone()]),
+      (device(2), 1, vec![second.clone()]),
+    ]);
+    let store = Store::open(storage, device(9)).unwrap();
+    assert_eq!(conflicts(&store).len(), reported);
+    assert!(store.warnings().iter().any(|w| w.message.contains("appears twice")));
+  }
 }

@@ -62,6 +62,11 @@ One JSON object per line:
 - `seq`: per-device counter starting at 1, contiguous across segments. Op id = (device, seq).
 - `clock`: Lamport clock: one more than the largest clock this device had seen (own or remote) when it wrote the op.
 - `time`: wall clock in ms, informational only (never used for ordering).
+- `seen` (optional, M6): `{"<device>": seq, ...}`, the highest seq the writer had applied from each other device.
+  Written on the first op of an `apply` batch when it differs from the last `seen` this device wrote (so once after a
+  refresh that brought ops, and `{}` on a device's first batch); absent otherwise and in logs written before M6. The
+  `seen` for an op is the latest one its device wrote at or before its seq. Readers that do not know it ignore it, so
+  the format stays 1. It is only used for the conflict report below, never for ordering or merging.
 - Total order of all ops: (`clock`, `device`, `seq`). Every device replays all ops it has in this order, so equal op
   sets give equal state. That makes the whole log a deterministic last-writer-wins CRDT: no op needs to commute.
 - A line that does not parse is skipped with a warning when it is the last line of a segment (upload in progress);
@@ -72,6 +77,17 @@ One JSON object per line:
   skipped with a warning; its `seq` still counts as seen.
 - A gap in a device's `seq` (missing segment) is a warning; ops after it are still applied.
 - A `(device, seq)` seen twice (two installations sharing a device id) keeps the first copy read and warns.
+- Conflict report (M6, `crates/oxnote-store/src/conflict.rs`, shown by `Store::sync_status`): during replay, before
+  an op applies, the store checks it against the last writer of what it touches. Op B did not know an earlier op A
+  of another device if B's `seen` has no entry for A's device or one below A's seq; without any `seen` for B, only if
+  `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*` or `set_notebook` field,
+  named as in the op JSON, whose value came from a concurrent op; one per field; creates are not tracked),
+  `delete_won` (an op on an item deleted by a concurrent delete, or a delete of an item whose last update or
+  `text_update` was concurrent; the winner is the delete), `text_merged` (a `text_update` on a block whose previous
+  `text_update` was concurrent). Item = the id the op names (the notebook id for `set_notebook`); otherwise the winner
+  is the later op in total order. The newest 200 are kept plus a total count; a full replay starts over. Snapshots
+  carry the last writers and the `seen` maps but not the list, so conflicts among ops a snapshot covers are not
+  listed while later ops are still checked against them.
 - An op that would not read back the same (NaN or infinite numbers outside ink points, which JSON cannot hold) is
   refused by `apply`.
 

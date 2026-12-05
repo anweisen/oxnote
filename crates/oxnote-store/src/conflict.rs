@@ -1,0 +1,286 @@
+//! Which ops lost to, or were merged with, a concurrent op from another device, found during replay. Rules:
+//! `docs/superpowers/specs/m6-sync-status.md` (Decisions) and `docs/superpowers/specs/m2-store.md` (Operation log).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+
+use oxnote_core::BlockContent;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::op::{Op, OrderKey};
+use crate::state::State;
+use crate::status::{Conflict, ConflictKind};
+
+/// Conflicts kept for the status; older ones are only counted.
+pub(crate) const KEPT: usize = 200;
+
+/// Saved in the snapshot without the conflict list, so ops after a snapshot still meet the writers before it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct ConflictTracker {
+  #[serde(skip)]
+  notebook: Uuid,
+  /// Per device, the `seen` maps it wrote, by the seq of the op that carried them.
+  #[serde(default)]
+  seen: BTreeMap<Uuid, BTreeMap<u64, BTreeMap<Uuid, u64>>>,
+  /// Last writer of each field of an item (the notebook's fields under its id).
+  #[serde(default)]
+  fields: HashMap<Uuid, BTreeMap<String, OrderKey>>,
+  /// Last `text_update` of a block.
+  #[serde(default)]
+  texts: HashMap<Uuid, OrderKey>,
+  /// First delete of an item.
+  #[serde(default)]
+  deletes: HashMap<Uuid, OrderKey>,
+  #[serde(skip)]
+  conflicts: VecDeque<Conflict>,
+  #[serde(skip)]
+  count: u64,
+}
+
+impl ConflictTracker {
+  pub(crate) fn new(notebook: Uuid) -> Self {
+    Self {
+      notebook,
+      ..Self::default()
+    }
+  }
+
+  /// A tracker read from a snapshot, for `notebook`.
+  pub(crate) fn with_notebook(self, notebook: Uuid) -> Self {
+    Self { notebook, ..self }
+  }
+
+  /// Forget everything (before a full replay).
+  pub(crate) fn reset(&mut self) {
+    *self = Self::new(self.notebook);
+  }
+
+  /// Newest first, at most [`KEPT`].
+  pub(crate) fn conflicts(&self) -> &VecDeque<Conflict> {
+    &self.conflicts
+  }
+
+  /// All conflicts seen, also those no longer kept.
+  pub(crate) fn count(&self) -> u64 {
+    self.count
+  }
+
+  /// The `seen` map `device` wrote last (with the highest seq).
+  pub(crate) fn last_seen_of(&self, device: Uuid) -> Option<&BTreeMap<Uuid, u64>> {
+    self.seen.get(&device)?.values().next_back()
+  }
+
+  /// Remember the `seen` an op carried (also for ops that are skipped).
+  pub(crate) fn note_seen(&mut self, key: OrderKey, seen: Option<&BTreeMap<Uuid, u64>>) {
+    if let Some(seen) = seen {
+      self
+        .seen
+        .entry(key.device)
+        .or_default()
+        .entry(key.seq)
+        .or_insert_with(|| seen.clone());
+    }
+  }
+
+  /// Called with each op in total order, before `state` applies it.
+  pub(crate) fn observe(&mut self, key: OrderKey, seen: Option<&BTreeMap<Uuid, u64>>, op: &Op, state: &State) {
+    self.note_seen(key, seen);
+    match op {
+      Op::SetNotebook { name, color } => {
+        self.update(
+          key,
+          self.notebook,
+          true,
+          &[("name", name.is_some()), ("color", color.is_some())],
+        );
+      }
+      Op::UpdateEntry {
+        id,
+        name,
+        color,
+        parent,
+        pos,
+      } => self.update(
+        key,
+        *id,
+        state.entries.contains_key(id),
+        &[
+          ("name", name.is_some()),
+          ("color", color.is_some()),
+          ("parent", parent.is_some()),
+          ("pos", pos.is_some()),
+        ],
+      ),
+      Op::UpdatePage {
+        id,
+        title,
+        level,
+        section,
+        pos,
+        modified_ms,
+      } => self.update(
+        key,
+        id.0,
+        state.pages.contains_key(id),
+        &[
+          ("title", title.is_some()),
+          ("level", level.is_some()),
+          ("section", section.is_some()),
+          ("pos", pos.is_some()),
+          ("modified_ms", modified_ms.is_some()),
+        ],
+      ),
+      Op::UpdateBlock {
+        id,
+        position,
+        size,
+        anchor,
+        pos,
+        content,
+      } => self.update(
+        key,
+        id.0,
+        state.blocks.contains_key(id),
+        &[
+          ("position", position.is_some()),
+          ("size", size.is_some()),
+          ("anchor", anchor.is_some()),
+          ("pos", pos.is_some()),
+          ("content", content.is_some()),
+        ],
+      ),
+      Op::DeleteEntry { id } => self.delete(key, *id, state.entries.contains_key(id)),
+      Op::DeletePage { id } => self.delete(key, id.0, state.pages.contains_key(id)),
+      Op::DeleteBlock { id } => self.delete(key, id.0, state.blocks.contains_key(id)),
+      Op::TextUpdate { block, .. } => {
+        if self.lost_to_delete(key, block.0) {
+          return;
+        }
+        let is_text = state
+          .blocks
+          .get(block)
+          .is_some_and(|b| matches!(b.block.content, BlockContent::Text(_)));
+        if is_text && let Some(prev) = self.texts.insert(block.0, key) {
+          self.report(ConflictKind::TextMerged, block.0, None, key, prev);
+        }
+      }
+      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
+        self.lost_to_delete(key, block.0);
+      }
+      _ => {}
+    }
+  }
+
+  /// Whether `b` was written without knowing `a` (`a` sorts before `b`).
+  fn concurrent(&self, b: OrderKey, a: OrderKey) -> bool {
+    if a.device == b.device {
+      return false;
+    }
+    match self.seen.get(&b.device).and_then(|m| m.range(..=b.seq).next_back()) {
+      Some((_, seen)) => seen.get(&a.device).is_none_or(|&s| s < a.seq),
+      // certain under Lamport clocks; a higher clock may or may not have seen `a`, so it is not reported
+      None => b.clock <= a.clock,
+    }
+  }
+
+  /// Records a conflict if `winner` did not know `loser`.
+  fn report(&mut self, kind: ConflictKind, item: Uuid, field: Option<&str>, winner: OrderKey, loser: OrderKey) {
+    let (later, earlier) = if winner > loser {
+      (winner, loser)
+    } else {
+      (loser, winner)
+    };
+    if !self.concurrent(later, earlier) {
+      return;
+    }
+    self.conflicts.push_front(Conflict {
+      kind,
+      item,
+      field: field.map(str::to_string),
+      winner,
+      loser,
+    });
+    self.conflicts.truncate(KEPT);
+    self.count += 1;
+  }
+
+  /// True if `item` is deleted (the op is ignored); reports it when the delete was concurrent to the op.
+  fn lost_to_delete(&mut self, key: OrderKey, item: Uuid) -> bool {
+    let Some(&delete) = self.deletes.get(&item) else {
+      return false;
+    };
+    self.report(ConflictKind::DeleteWon, item, None, delete, key);
+    true
+  }
+
+  fn update(&mut self, key: OrderKey, item: Uuid, exists: bool, fields: &[(&str, bool)]) {
+    if self.lost_to_delete(key, item) || !exists {
+      return;
+    }
+    for &(field, set) in fields {
+      if !set {
+        continue;
+      }
+      let prev = self.fields.entry(item).or_default().insert(field.to_string(), key);
+      if let Some(prev) = prev {
+        self.report(ConflictKind::Overwritten, item, Some(field), key, prev);
+      }
+    }
+  }
+
+  fn delete(&mut self, key: OrderKey, item: Uuid, exists: bool) {
+    let fields = self.fields.remove(&item);
+    let text = self.texts.remove(&item);
+    if exists {
+      let last = fields.iter().flat_map(|f| f.values().copied()).chain(text).max();
+      if let Some(last) = last {
+        self.report(ConflictKind::DeleteWon, item, None, key, last);
+      }
+    }
+    self.deletes.entry(item).or_insert(key);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn key(clock: u64, device: u128, seq: u64) -> OrderKey {
+    OrderKey {
+      clock,
+      device: Uuid::from_u128(device),
+      seq,
+    }
+  }
+
+  #[test]
+  fn keeps_the_newest_200_and_counts_all() {
+    let mut t = ConflictTracker::new(Uuid::from_u128(9));
+    let rename = |n: u64| Op::SetNotebook {
+      name: Some(format!("n{n}")),
+      color: None,
+    };
+    for n in 0..250 {
+      // two devices, equal clocks, no `seen`: concurrent under the Lamport rule
+      t.observe(key(n + 1, 1, n + 1), None, &rename(n), &State::default());
+      t.observe(key(n + 1, 2, n + 1), None, &rename(n), &State::default());
+    }
+    assert_eq!(t.count(), 250);
+    assert_eq!(t.conflicts().len(), KEPT);
+    assert_eq!(t.conflicts()[0].winner, key(250, 2, 250));
+  }
+
+  #[test]
+  fn seen_decides_over_the_clock() {
+    let mut t = ConflictTracker::new(Uuid::nil());
+    let a = key(1, 1, 1);
+    let b = key(5, 2, 3);
+    t.note_seen(key(2, 2, 1), Some(&BTreeMap::new()));
+    assert!(t.concurrent(b, a));
+    t.note_seen(key(4, 2, 3), Some(&BTreeMap::from([(a.device, 1)])));
+    assert!(!t.concurrent(b, a));
+    // a `seen` written after b does not count for b
+    assert!(t.concurrent(key(3, 2, 2), a));
+    assert_eq!(t.last_seen_of(b.device), Some(&BTreeMap::from([(a.device, 1)])));
+  }
+}

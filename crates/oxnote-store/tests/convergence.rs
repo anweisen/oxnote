@@ -235,7 +235,7 @@ fn partial_copy(rng: &mut Rng, from: &MemoryStorage, to: &mut MemoryStorage) {
   }
 }
 
-fn run(seed: u64, steps: usize) {
+fn run(seed: u64, steps: usize) -> u64 {
   let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
   let mut replicas: Vec<_> = (1..=3).map(|d| replica(device(d))).collect();
   for r in &mut replicas {
@@ -294,11 +294,26 @@ fn run(seed: u64, steps: usize) {
   replicas[2].write_snapshot().unwrap();
   let from_snapshot = restart(&replicas[2]);
   assert!(from_snapshot.notebook() == expected, "seed {seed}: snapshot diverged");
+  // equal op sets replayed from scratch give equal conflicts on every device
+  let conflicts = |i: usize| {
+    let status = Store::open(replicas[i].storage().clone(), replicas[i].device())
+      .unwrap()
+      .sync_status();
+    (status.conflicts, status.conflict_count)
+  };
+  let expected = conflicts(0);
+  for i in 1..3 {
+    assert_eq!(
+      conflicts(i),
+      expected,
+      "seed {seed}: replica {i} reports other conflicts"
+    );
+  }
+  expected.1
 }
 
 #[test]
 fn replicas_converge() {
-  for seed in 0..40 {
-    run(seed, 300);
-  }
+  let conflicts: u64 = (0..40).map(|seed| run(seed, 300)).sum();
+  assert!(conflicts > 0);
 }
