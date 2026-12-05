@@ -275,9 +275,20 @@ finger; having to pick hand or a pen tool explicitly when using an S Pen or Appl
 intuitive as GoodNotes (OneNote's way is close, but the user does not fully like it): the pen always writes with the
 current writing tool, fingers navigate, without switching tools.
 
-To decide: what the hand tool means then (finger/mouse only?), what the mouse does, the default tool, how the
-"Touch: draw/pan" toggle and M10-3's "fingers draw until a pen is seen" rule fit in, and what about OneNote's model the
-user dislikes. Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
+User decisions (2026-12-05):
+- GoodNotes is the model: the pen always writes with the current writing tool, one finger scrolls, two fingers zoom;
+  fingers draw only when the user switches that on.
+- The hand tool stays: without a pen the finger must be able to draw and pan, without touch the mouse must.
+
+Proposed start mode (asked by the user, not yet confirmed): pen mode (GoodNotes rules) when the platform says a pen is
+expected or this device has seen a pen before (the persisted flag from M10-3); otherwise finger and mouse draw with
+the selected tool and the hand pans. Platform signals: Windows `GetSystemMetrics(SM_DIGITIZER)` has
+`NID_INTEGRATED_PEN`/`NID_EXTERNAL_PEN` (the test laptop reports `0xC5`: integrated pen + touch, 10 touch points;
+hardware support only, a device sold without its pen also reports it); iPadOS `UIPencilInteraction.prefersPencilOnlyDrawing`
+(the system's "Only Draw with Apple Pencil" setting, M7); the web has no pen signal before the first pen event. The
+first pen event (hover or contact) always switches to pen mode; an explicit choice in the toggle beats every signal.
+The hand tool then applies to finger and mouse only, never to the pen.
+Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
 
 
 ### M10-4 Pen latency and frame time on huge pages
