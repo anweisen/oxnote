@@ -2,11 +2,12 @@
 
 use oxnote_canvas::{Canvas, CanvasOptions, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
-use oxnote_editor::{Editor, EditorError, PointerKind, Sample, Tool};
+use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
 use oxnote_store::MemoryStorage;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
+use crate::keys::{TextKey, text_key};
 use crate::notebook::{Inserted, Opened, open_files, tree};
 use crate::tiles::{TicketBook, TileRenderer};
 
@@ -179,18 +180,23 @@ impl Viewer {
     self.opened.as_ref().is_some_and(|o| !o.editor.is_read_only())
   }
 
-  /// `hand`, `pen`, `marker`, `eraser`, `lasso`; anything else is the hand (input pans).
+  /// `hand`, `pen`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (input pans).
   pub fn set_tool(&mut self, name: &str) {
     let tool = match name {
       "pen" => Some(Tool::Pen),
       "marker" => Some(Tool::Highlighter),
       "eraser" => Some(Tool::Eraser),
       "lasso" => Some(Tool::Lasso),
+      "text" => Some(Tool::Text),
       _ => None,
     };
     self.tool = tool;
-    if let (Some(t), Some(o)) = (tool, &mut self.opened) {
-      let _ = o.editor.set_tool(t);
+    if self.editable() {
+      match tool {
+        Some(t) => self.edit(|e| e.set_tool(t)),
+        // the hand closes an open text box, as every tool but the text tool does
+        None => self.edit(|e| e.text_blur()),
+      }
     }
   }
 
@@ -210,6 +216,10 @@ impl Viewer {
       _ => PointerKind::Mouse,
     };
     let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
+    if self.tool == Some(Tool::Text) && kind != PointerKind::Eraser {
+      self.text_down(Point::new(s.x, s.y));
+      return;
+    }
     self.edit(|e| e.pointer_down(kind, s));
   }
 
@@ -244,13 +254,88 @@ impl Viewer {
     let at = Point::new(left.x + 24.0, left.y + 24.0);
     let inserted = opened.insert_file(&name, &bytes, at, (right.x - left.x) * 0.8);
     let _ = opened.editor.take_delta();
-    let wet = overlay(&mut opened.editor);
     self.prepare();
-    self.canvas.set_wet(&self.device, &self.queue, &wet);
+    self.show_wet();
     match inserted.map_err(js_err)? {
       Inserted::Pdf(_) => Ok("pdf".into()),
       Inserted::Image(_) => Ok("image".into()),
     }
+  }
+
+  /// Whether a text box is open (the page then sends keys and typed text to `text_key` and `text_input`).
+  pub fn editing_text(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.editor.text_caret().is_some())
+  }
+
+  /// A key (`KeyboardEvent.key`) while a text box is open; `ctrl`: Ctrl or Cmd. Returns whether it was used.
+  pub fn text_key(&mut self, key: &str, ctrl: bool, shift: bool) -> bool {
+    if !self.editing_text() {
+      return false;
+    }
+    let Some(k) = text_key(key, ctrl, shift) else {
+      return false;
+    };
+    match k {
+      TextKey::Enter => self.edit(|e| e.text_enter()),
+      TextKey::Backspace => self.edit(|e| e.text_backspace()),
+      TextKey::Delete => self.edit(|e| e.text_delete()),
+      TextKey::Move(m, extend) => self.edit(|e| e.text_move(m, extend)),
+      TextKey::Vertical { down, extend } => self.text_vertical(down, extend),
+      TextKey::Blur => self.edit(|e| e.text_blur()),
+      TextKey::Bold => self.edit(|e| e.text_toggle_bold()),
+      TextKey::Italic => self.edit(|e| e.text_toggle_italic()),
+    }
+    true
+  }
+
+  /// Typed or IME-committed text for the open text box.
+  pub fn text_input(&mut self, s: &str) {
+    let s: String = s.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    if !s.is_empty() && self.editing_text() {
+      self.edit(|e| e.text_insert(&s));
+    }
+  }
+
+  /// The selected text of the open box, for the clipboard.
+  pub fn text_copy(&self) -> Option<String> {
+    self.opened.as_ref()?.editor.text_copy()
+  }
+
+  /// Removes the selected text of the open box and returns it, for the clipboard.
+  pub fn text_cut(&mut self) -> Option<String> {
+    let mut cut = None;
+    self.edit(|e| {
+      cut = e.text_cut()?;
+      Ok(())
+    });
+    cut
+  }
+
+  pub fn text_paste(&mut self, s: &str) {
+    let s = s.replace("\r\n", "\n").replace('\r', "\n");
+    if !s.is_empty() && self.editing_text() {
+      self.edit(|e| e.text_paste(&s));
+    }
+  }
+
+  /// Closes the open text box, writing what was typed (Save does this first).
+  pub fn text_blur(&mut self) {
+    if self.editing_text() {
+      self.edit(|e| e.text_blur());
+    }
+  }
+
+  /// Whether typed text waits to be written: the page then calls `tick` until it does not.
+  pub fn needs_tick(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.editor.needs_tick())
+  }
+
+  /// Advances the editor clock (text is written after a pause in typing); returns `needs_tick`.
+  pub fn tick(&mut self) -> bool {
+    if self.needs_tick() {
+      self.edit(|_| Ok(()));
+    }
+    self.needs_tick()
   }
 
   /// Files to write back into the picked folder (paths as picked): this device's log and new assets.
@@ -358,7 +443,6 @@ impl Viewer {
       self.error = Some(e.to_string());
     }
     let delta = opened.editor.take_delta();
-    let wet = overlay(&mut opened.editor);
     if delta.reload || !delta.changed_blocks.is_empty() {
       self.prepare();
     } else {
@@ -376,7 +460,46 @@ impl Viewer {
           .add_strokes(&self.device, &self.queue, *block, origin, std::slice::from_ref(stroke));
       }
     }
+    self.show_wet();
+  }
+
+  /// The overlay on top of the page: the stroke in progress, lasso, selection frame and the text caret.
+  fn show_wet(&mut self) {
+    let Some(opened) = &mut self.opened else { return };
+    let mut wet = overlay(&mut opened.editor);
+    let caret = opened.editor.text_caret();
+    wet.extend(caret_stroke(caret.as_ref(), &self.canvas));
     self.canvas.set_wet(&self.device, &self.queue, &wet);
+  }
+
+  /// Text tool click: opens or starts a box, then puts the caret where the click was (an existing box opens with
+  /// the caret at its end).
+  fn text_down(&mut self, p: Point) {
+    self.edit(|e| e.text_click(p));
+    let Some(tc) = self.opened.as_ref().and_then(|o| o.editor.text_caret()) else {
+      return;
+    };
+    if let Some((item, offset)) = self.canvas.text_hit(tc.block, p) {
+      self.edit(|e| e.text_set_caret(TextPos::new(item, offset), false));
+    }
+  }
+
+  /// Up and down need the layout: the caret moves to the point one line above or below.
+  fn text_vertical(&mut self, down: bool, extend: bool) {
+    let Some(tc) = self.opened.as_ref().and_then(|o| o.editor.text_caret()) else {
+      return;
+    };
+    let Some(r) = self.canvas.caret_rect(tc.block, tc.caret.item, tc.caret.offset) else {
+      return;
+    };
+    let y = if down {
+      r.origin.y + r.size.height * 1.5
+    } else {
+      r.origin.y - r.size.height * 0.5
+    };
+    if let Some((item, offset)) = self.canvas.text_hit(tc.block, Point::new(r.origin.x, y)) {
+      self.edit(|e| e.text_set_caret(TextPos::new(item, offset), extend));
+    }
   }
 }
 
@@ -414,6 +537,22 @@ fn overlay(editor: &mut Editor<MemoryStorage>) -> Vec<Stroke> {
     out.push(guide(corners.into_iter().map(|(x, y)| InkPoint::new(x, y)).collect()));
   }
   out
+}
+
+/// The text caret as a thin dark stroke, placed by the canvas's layout of the box.
+fn caret_stroke(caret: Option<&TextCaret>, canvas: &Canvas) -> Option<Stroke> {
+  let c = caret?;
+  let r = canvas.caret_rect(c.block, c.caret.item, c.caret.offset)?;
+  Some(Stroke {
+    id: StrokeId(uuid::Uuid::nil()),
+    tool: InkTool::Pen,
+    color: Color::rgb(20, 20, 20),
+    width: 1.2,
+    points: vec![
+      InkPoint::new(r.origin.x, r.origin.y),
+      InkPoint::new(r.origin.x, r.origin.y + r.size.height),
+    ],
+  })
 }
 
 /// One tile for the PDF worker (`take_tile_requests`).

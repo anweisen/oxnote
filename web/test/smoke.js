@@ -1,7 +1,8 @@
 // Browser smoke test of the web viewer (CI and by hand): serves the repo, opens web/index.html?webgl in headless
 // Chromium, opens a OneNote fixture folder and a notebook folder (through a stubbed directory picker, fs-stub.js),
 // checks that pages render, that PDF tiles come from the worker (compared with ?pdf=inline, also under a zoom flood
-// and a notebook switch), draws a stroke, saves it and checks that the saved log brings it back. The notebook
+// and a notebook switch), draws a stroke, saves it and checks that the saved log brings it back, types into a text
+// box (Backspace and Ctrl+Z edit the text, Save takes it), inserts images and a PDF. The notebook
 // folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
@@ -259,6 +260,96 @@ server.listen(0, async () => {
     const reopened = await inked(page);
     check(reopened >= after * 0.9, "the saved stroke is there after reopening the folder");
     check(reopened > before, `reopened page has more ink than before the stroke (${(reopened * 100).toFixed(2)} %)`);
+
+    // Text tool: with a selected stroke on the page, typing, Backspace and Ctrl+Z edit the open text box, never the
+    // selection or the stroke; Save right after typing takes what was typed
+    const savedLines = written[paths[0]].trim().split("\n").length;
+    const textAt = async (fx, fy) => {
+      const b = await page.locator("#canvas").boundingBox();
+      await page.mouse.click(b.x + b.width * fx, b.y + b.height * fy);
+      await page.waitForTimeout(300);
+    };
+    const editingText = () => page.evaluate(() => window.oxnote.viewer().editing_text());
+    // the status line can wrap and resize the canvas; ink is compared under the same one-line status
+    const steadyInk = async () => {
+      await page.evaluate(() => (document.getElementById("status").textContent = "text"));
+      await page.waitForTimeout(300);
+      return inked(page);
+    };
+    await page.click("#t-pen");
+    const noStroke = await steadyInk();
+    const [sx, sy] = [box.x + box.width * 0.4, box.y + box.height * 0.75];
+    await page.mouse.move(sx, sy);
+    await page.mouse.down();
+    for (let i = 1; i <= 16; i++) await page.mouse.move(sx + i * 6, sy + (i % 2) * 20);
+    await page.mouse.up();
+    const stroked = await steadyInk();
+    await page.click("#t-lasso");
+    const loop = [
+      [sx - 20, sy - 20],
+      [sx + 120, sy - 20],
+      [sx + 120, sy + 40],
+      [sx - 20, sy + 40],
+      [sx - 20, sy - 18],
+    ];
+    await page.mouse.move(...loop[0]);
+    await page.mouse.down();
+    for (const p of loop.slice(1)) await page.mouse.move(...p, { steps: 8 });
+    await page.mouse.up();
+    await page.waitForTimeout(300);
+    await page.click("#t-text");
+    const noText = await steadyInk();
+    check(noText > stroked, "the lasso selects the new stroke (its frame is drawn)");
+    await textAt(0.4, 0.45);
+    check(await editingText(), "a click with the text tool opens a text box");
+    check(await page.evaluate(() => document.activeElement?.id === "text-input"), "the text input has the focus");
+    await page.keyboard.type("Hello web");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("äö");
+    await page.waitForTimeout(300);
+    const typed = await steadyInk();
+    check(typed > noText, `the typed text is drawn (${pct(noText)} -> ${pct(typed)} % inked)`);
+    if (shots) await page.screenshot({ path: path.join(shots, "text.png") });
+    const savedText = await saveAndRead(page);
+    const newLines = (savedText[paths[0]] ?? "").trim().split("\n").slice(savedLines);
+    const textLine = newLines.find((l) => l.includes("Hello weäö"));
+    const textOp = textLine && JSON.parse(textLine).op.type;
+    check(
+      textOp === "create_block" || textOp === "text_update",
+      `save right after typing writes the text (${textOp}): ${newLines.map((l) => JSON.parse(l).op.type)}`,
+    );
+    const removed = newLines.filter((l) => /remove|delete/.test(JSON.parse(l).op.type));
+    check(removed.length === 0, `Backspace in the text box deleted no selected stroke (${removed.length} removals)`);
+    check(!(await editingText()), "save closes the text box");
+    await textAt(0.405, 0.455);
+    check(await editingText(), "a click on the text opens its box again");
+    await page.keyboard.press("Escape");
+    check(!(await editingText()), "Escape closes the text box");
+    await page.keyboard.press("Control+z");
+    await page.waitForTimeout(500);
+    const undone = await steadyInk();
+    // the same state draws the same pixels: half the text's ink tells text from no text
+    const textInk = typed - noText;
+    const pct3 = (v) => (v * 100).toFixed(3);
+    check(
+      Math.abs(undone - noText) < textInk / 2,
+      `Ctrl+Z after closing undoes the text (${pct3(typed)} -> ${pct3(undone)} vs ${pct3(noText)} % inked)`,
+    );
+    await textAt(0.4, 0.45);
+    await page.keyboard.type("Hello again");
+    check(await editingText(), "typing keeps the box open");
+    const typedAgain = await steadyInk();
+    check(typedAgain - noText > textInk / 2, `the second text is drawn (${pct3(typedAgain)} % inked)`);
+    await page.keyboard.press("Control+z");
+    await page.waitForTimeout(500);
+    const undoneOpen = await steadyInk();
+    check(!(await editingText()), "Ctrl+Z with the box open closes it");
+    check(
+      Math.abs(undoneOpen - noText) < textInk / 2 && noText - noStroke > textInk,
+      `Ctrl+Z with the box open undoes the text, not the stroke (${pct3(undoneOpen)} vs ${pct3(noText)}, ` +
+        `${pct3(noStroke)} without the stroke)`,
+    );
+    await page.click("#t-hand");
 
     // Insert...: a PDF and an image become assets plus ops in this browser's log; they land at the top left of the
     // view, so the view moves down first, away from the text and the stroke (inserted files cover what is under them)

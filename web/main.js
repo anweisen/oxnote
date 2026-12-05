@@ -214,19 +214,97 @@ function deviceId() {
   }
 }
 
+const tools = ["hand", "pen", "marker", "eraser", "lasso", "text"];
+
 function setTool(tool) {
   viewer?.set_tool(tool);
-  for (const t of ["hand", "pen", "marker", "eraser", "lasso"]) $(`t-${t}`).classList.toggle("on", t === tool);
-  $("stage").style.cursor = tool === "hand" ? "grab" : "crosshair";
+  for (const t of tools) $(`t-${t}`).classList.toggle("on", t === tool);
+  $("stage").style.cursor = tool === "hand" ? "grab" : tool === "text" ? "text" : "crosshair";
+  afterEdit();
 }
 
+let tickTimer = null;
+
 function afterEdit() {
+  if (!viewer) return;
   const err = viewer.take_error();
   if (err) status(err);
   const n = viewer.changed_files().length;
   $("save").textContent = n ? `Save (${n})` : "Save";
   $("save").disabled = !n || !folder;
+  // keys and IME input reach an open text box through the off-screen textarea
+  const text = $("text-input");
+  if (viewer.editing_text()) {
+    if (document.activeElement !== text) text.focus({ preventScroll: true });
+  } else if (document.activeElement === text) text.blur();
+  // typed text is written after a pause in typing, which needs the editor clock to move
+  if (viewer.needs_tick() && !tickTimer) {
+    tickTimer = setTimeout(() => {
+      tickTimer = null;
+      viewer.tick();
+      afterEdit();
+    }, 100);
+  }
   redraw();
+}
+
+// shortcuts that work everywhere, also in an open text box (undo closes the box first)
+function shortcut(e) {
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === "z") viewer[e.shiftKey ? "redo" : "undo"]();
+  else if (mod && key === "y") viewer.redo();
+  else if (mod && key === "s") save();
+  else return false;
+  e.preventDefault();
+  afterEdit();
+  return true;
+}
+
+function textKey(e) {
+  if (!viewer || e.isComposing || shortcut(e)) return;
+  if (viewer.text_key(e.key, e.ctrlKey || e.metaKey, e.shiftKey)) {
+    e.preventDefault();
+    afterEdit();
+  }
+}
+
+// the open text box: keys go to text_key, typed and IME-committed text to text_input, then the textarea is cleared
+function textInput() {
+  const text = $("text-input");
+  let composing = false;
+  const take = (s) => {
+    text.value = "";
+    if (s) viewer.text_input(s);
+    afterEdit();
+  };
+  text.addEventListener("keydown", textKey);
+  text.addEventListener("compositionstart", () => (composing = true));
+  text.addEventListener("compositionend", (e) => {
+    composing = false;
+    take(e.data);
+  });
+  text.addEventListener("input", (e) => {
+    if (!composing && !e.isComposing) take(text.value);
+  });
+  text.addEventListener("copy", (e) => {
+    const s = viewer?.text_copy();
+    if (s == null) return;
+    e.clipboardData.setData("text/plain", s);
+    e.preventDefault();
+  });
+  text.addEventListener("cut", (e) => {
+    const s = viewer?.text_cut();
+    if (s == null) return;
+    e.clipboardData.setData("text/plain", s);
+    e.preventDefault();
+    afterEdit();
+  });
+  text.addEventListener("paste", (e) => {
+    e.preventDefault();
+    viewer?.text_paste(e.clipboardData.getData("text/plain"));
+    afterEdit();
+  });
 }
 
 async function fromDirectory(dir, prefix = `${dir.name}/`) {
@@ -241,6 +319,8 @@ async function fromDirectory(dir, prefix = `${dir.name}/`) {
 // writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker
 async function save() {
   if (!viewer || !folder) return;
+  // what was typed into an open text box goes into the log first
+  viewer.text_blur();
   const paths = viewer.changed_files();
   try {
     for (const path of paths) {
@@ -264,6 +344,10 @@ function input() {
   const stage = $("stage");
   let drag = null;
   let inking = false;
+  // a click on the page would take the focus off the text box's input
+  stage.addEventListener("mousedown", (e) => {
+    if (viewer?.editing_text()) e.preventDefault();
+  });
   stage.addEventListener("pointerdown", (e) => {
     stage.setPointerCapture(e.pointerId);
     if (viewer?.inking() && e.button === 0 && !e.altKey) {
@@ -345,23 +429,28 @@ function input() {
       }
     };
   }
-  for (const tool of ["hand", "pen", "marker", "eraser", "lasso"]) {
+  for (const tool of tools) {
     $(`t-${tool}`).onclick = () => setTool(tool);
   }
   $("undo").onclick = () => (viewer.undo(), afterEdit());
   $("redo").onclick = () => (viewer.redo(), afterEdit());
   $("save").onclick = save;
   window.addEventListener("keydown", (e) => {
-    if (!viewer || e.target instanceof HTMLInputElement) return;
-    const mod = e.ctrlKey || e.metaKey;
-    if (mod && e.key.toLowerCase() === "z") viewer[e.shiftKey ? "redo" : "undo"]();
-    else if (mod && e.key.toLowerCase() === "y") viewer.redo();
-    else if (mod && e.key.toLowerCase() === "s") save();
-    else if (e.key === "Delete" || e.key === "Backspace") viewer.delete_selection();
+    // the text box's textarea handles its own keys
+    if (!viewer || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (viewer.editing_text()) {
+      // the focus went elsewhere (a toolbar button) with the box still open: the key and what follows go to the box
+      $("text-input").focus({ preventScroll: true });
+      textKey(e);
+      return;
+    }
+    if (shortcut(e)) return;
+    if (e.key === "Delete" || e.key === "Backspace") viewer.delete_selection();
     else return;
     e.preventDefault();
     afterEdit();
   });
+  textInput();
   $("pick-files").onchange = (e) => open(fromInput(e.target));
   $("fit").onclick = () => {
     viewer?.fit_width();

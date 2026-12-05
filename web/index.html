@@ -28,6 +28,8 @@
   nav .page.selected { background: var(--sel); }
   #stage { flex: 1; position: relative; min-width: 0; touch-action: none; }
   #stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  /* off screen but focusable: keys and IME input for the open text box */
+  #text-input { position: absolute; left: -9999px; top: 0; width: 1px; height: 1px; opacity: 0; resize: none; }
   #hint[hidden] { display: none; }
   #hint { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); pointer-events: none;
     text-align: center; padding: 24px; }
@@ -39,7 +41,7 @@
   <label>Open folder<input id="pick-folder" type="file" webkitdirectory multiple></label>
   <label>Open files<input id="pick-files" type="file" multiple accept=".one,.onetoc2,.json,.jsonl"></label>
   <button id="fit">Fit width</button>
-  <span class="tools"><button id="t-hand" class="on">Hand</button><button id="t-pen">Pen</button><button id="t-marker">Marker</button><button id="t-eraser">Eraser</button><button id="t-lasso">Lasso</button></span>
+  <span class="tools"><button id="t-hand" class="on">Hand</button><button id="t-pen">Pen</button><button id="t-marker">Marker</button><button id="t-eraser">Eraser</button><button id="t-lasso">Lasso</button><button id="t-text">Text</button></span>
   <button id="undo">Undo</button>
   <button id="redo">Redo</button>
   <label id="insert" class="off">Insert...<input id="insert-file" type="file" multiple accept="image/*,.pdf"
@@ -51,6 +53,7 @@
   <nav id="tree"></nav>
   <div id="stage">
     <canvas id="canvas"></canvas>
+    <textarea id="text-input" aria-label="text box" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
     <div id="hint">Open or drop an oxnote notebook folder, a OneNote notebook folder or .one files.<br>
       Nothing leaves this browser.</div>
   </div>
