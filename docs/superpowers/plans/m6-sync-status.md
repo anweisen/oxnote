@@ -56,15 +56,15 @@ Playwright 1.65.0 (test tooling).
    checks only); measure `sync_status()` on the largest testdata notebook and note the time in the task report.
    Task 4.
 
-## Verification on rdev
+## Verification on a Linux dev machine
 
 `export PATH=$HOME/.cargo/bin:$PATH`, then the cargo commands above. Desktop GUI checks run under Xvfb in the docker
 image `oxnote-gui-dev` (helpers `gui.sh`, `e2e/act.sh`, `e2e/run.sh` from the maintainer's GUI testing notes; dind
 needs `DOCKER_HOST=tcp://127.0.0.1:2376` and `--dns 1.1.1.1`; test data must sit under the home directory the image
 mounts). Build there with `cargo build -p oxnote-desktop --features linux-gui`; `act.sh <notebook> <outdir>
 <actions>` drives the app with xdotool lines and `shot NAME` screenshots. The web test runs in
-`mcr.microsoft.com/playwright:v1.65.0-noble` exactly as in `docs/superpowers/plans/m8-web-finish.md` (Verification on
-rdev).
+`mcr.microsoft.com/playwright:v1.65.0-noble` exactly as in `docs/superpowers/plans/m8-web-finish.md` (Verification on a
+Linux dev machine).
 
 ---
 
@@ -201,7 +201,7 @@ rdev).
   (`Sync: in sync (1 device)`), `label_of_a_onenote_import`.
 - [ ] **Step 2:** `cargo test -p oxnote-desktop sync_panel` fails.
 - [ ] **Step 3: Implement** the module and the app wiring.
-- [ ] **Step 4: GUI check on rdev** (image `oxnote-gui-dev`, `--features linux-gui`): make a notebook with the CLI
+- [ ] **Step 4: GUI check under Xvfb** (image `oxnote-gui-dev`, `--features linux-gui`): make a notebook with the CLI
   (`oxnote import` of a `testdata/onenote-rs` section, `--device` fixed), delete one asset file and append half a line
   to the log, run `act.sh` with lines: `wait 8`, a click on the `Sync` button (`mousemove X Y`, `click 1`), `wait 2`,
   `shot sync`. The screenshot shows the panel with `2 sync problems`, the asset line and the torn segment line, and
@@ -235,7 +235,7 @@ rdev).
   `log/<uuid>/.00000001.jsonl.icloud` stub added and one file whose `File` read rejects (in the `fs-stub.js` folder
   from the M8 plan, a file handle whose `getFile()` returns a `File` subclass with a rejecting `arrayBuffer`). Checks:
   the notebook opens, the `Sync` button reads `3 sync problems`, the panel lists the three paths, no page errors.
-- [ ] **Step 5: Verify** cargo tests, wasm build, browser test on rdev (all `ok`).
+- [ ] **Step 5: Verify** cargo tests, wasm build, browser test in the Playwright image (all `ok`).
 - [ ] **Step 6: Commit and push.** `feat(web): sync status panel`
 
 ### Task 6: Docs and closing M6

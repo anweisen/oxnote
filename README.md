@@ -18,9 +18,10 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-pdf` | PDF pages without a GPU, on [hayro](https://github.com/LaurenzV/hayro) behind a `PdfBackend` trait: open from bytes, page count and sizes (crop box, rotation), CPU rendering of pages or regions (tiles) to RGBA from any thread, page text, page signatures and the alignment of two versions of a PDF into a reviewable replace plan. Never rewrites a PDF. Builds for the web. |
 | `crates/oxnote-canvas` | Renders one page with wgpu: ink (instanced segments, round caps, pressure width, translucent highlighter layer), rich text (cosmic-text/glyphon: runs, lists, tags, tables), images and PDF previews as textures, attachments, placeholders for missing assets, pan and zoom. No windowing; hosts pass a device, queue and target. Builds for the web. |
 | `crates/oxnote-desktop` | The `oxnote-desktop` viewer (GPUI): notebook tree on the left, the canvas on the right, pan and zoom. Read only in M3. See [Desktop app](#desktop-app). |
+| `crates/oxnote-web` | The web viewer's wasm side (wasm32 only): a `Viewer` that `web/main.js` drives (open, tree, editing, text boxes, insert, save) and a `PdfRenderer` for the PDF tile worker. See [Web viewer](#web-viewer). |
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 
-Planned: shells for SwiftUI on iPad and WASM on the web.
+Planned: a SwiftUI shell on iPad.
 
 ## Model notes
 
@@ -138,6 +139,8 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
+| web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
+| web viewer in headless Chromium (WebGL2): both notebook kinds open and draw, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, no page errors | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
 
 ## Test data
 
@@ -228,12 +231,13 @@ cd web && <any static file server>           # then open index.html; add ?webgl 
 The page opens an oxnote notebook folder or OneNote files (`.one`, `.onetoc2`, a folder of them) picked with "Open
 folder" / "Open files" or dropped on the canvas; everything stays in the browser. It shows the tree and draws pages
 with `oxnote-canvas` on WebGPU (WebGL2 where the browser has none), PDF pages included (rendered with `oxnote-pdf` in
-the page, about 8 ms of tiles per frame). Drag or scroll to pan, Ctrl+wheel to zoom. Notebook folders can be edited with
-Pen, Marker, Eraser and Lasso (pen pressure and tilt from the browser's pointer events), Undo/Redo (Ctrl+Z, Ctrl+Y),
-Delete; Save (Ctrl+S) writes this browser's log and new assets back into the folder where the browser can write to
-folders ("Open folder" through the File System Access API: Chrome, Edge), elsewhere edits stay in the page. Each
-browser is its own device (id in `localStorage`). OneNote files are read-only. The wasm side
-is `crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/m8-web.md`.
+a Web Worker, inline at about 8 ms of tiles per frame where the worker cannot load). Drag or scroll to pan,
+Ctrl+wheel to zoom. Notebook folders can be edited with Pen, Marker, Eraser, Lasso and Text (pen pressure and tilt
+from the browser's pointer events), Undo/Redo (Ctrl+Z, Ctrl+Y), Delete, and "Insert..." for images and PDFs (or drop
+them on the page); Save (Ctrl+S) writes this browser's log and new assets back into the folder where the browser can
+write to folders ("Open folder" through the File System Access API: Chrome, Edge), elsewhere edits stay in the page.
+Each browser is its own device (id in `localStorage`). OneNote files are read-only. The wasm side is
+`crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/m8-web.md`.
 `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock` (`cargo install wasm-bindgen-cli --version
 <version> --locked`).
 

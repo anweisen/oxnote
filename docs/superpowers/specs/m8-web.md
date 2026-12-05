@@ -1,18 +1,19 @@
 # M8: web viewer
 
-Status: started 2026-12-04. Milestone M8 ("Web viewer"). Dependencies approved by the user 2026-12-04:
-`wasm-bindgen`, `web-sys`, `wasm-bindgen-futures`.
+Status: done 2026-12-05 (started 2026-12-04; last plan `plans/m8-web-finish.md`). Milestone M8 ("Web viewer").
+Dependencies approved by the user 2026-12-04: `wasm-bindgen`, `web-sys`, `wasm-bindgen-futures`.
 
 ## Goal
 
 Open a notebook in a browser and look at it: an oxnote notebook folder or OneNote files (`.one`, `.onetoc2`, a folder
 of them) picked with a folder/file dialog or dropped on the page, a tree of sections and pages, every page drawn by
-`oxnote-canvas` (WebGPU, WebGL2 fallback) with pan and zoom, PDF pages from `oxnote-pdf`. Light editing (2026-12-04): the `oxnote-editor` session runs in the page over the in-memory store; pen, marker,
-eraser, lasso, undo/redo; pointer events give pressure and tilt (`altitudeAngle`, `azimuthAngle`), coalesced samples
-included. Saving writes `changed_files()` (this device's log segments and new assets, compared with the sizes at
-open) back through the File System Access API; browsers without it keep edits in the page. Each browser has its own
-device id (`localStorage`), so its log never collides with another device's. Not in the web app yet: text boxes,
-inserting files, PDF replace.
+`oxnote-canvas` (WebGPU, WebGL2 fallback) with pan and zoom, PDF pages from `oxnote-pdf`. Light editing (2026-12-04):
+the `oxnote-editor` session runs in the page over the in-memory store; pen, marker, eraser, lasso, text boxes,
+undo/redo; pointer events give pressure and tilt (`altitudeAngle`, `azimuthAngle`), coalesced samples included. Images
+and PDFs can be inserted (the Insert button or a drop on the page). Saving writes `changed_files()` (this device's log
+segments and new assets, compared with the sizes at open) back through the File System Access API; browsers without
+it keep edits in the page. Each browser has its own device id (`localStorage`), so its log never collides with
+another device's. Not in the web app yet: PDF replace.
 
 ## Decisions
 
@@ -25,8 +26,8 @@ inserting files, PDF replace.
   wasm only). Device limits come from the adapter (WebGL2 has a smaller texture size, which the canvas already
   respects).
 - **Files in memory:** the browser hands over every file of the picked folder; an `oxnote.json` among them makes it a
-  notebook folder (a `Store` over `MemoryStorage`, read-only), otherwise the OneNote importer's `import_files`. Nothing
-  is uploaded anywhere.
+  notebook folder (a `Store` over `MemoryStorage`, editable), otherwise the OneNote importer's `import_files`
+  (read-only). Nothing is uploaded anywhere.
 - **PDF tiles in a worker, inline as fallback:** `web/pdf-worker.js` (a module worker with its own copy of the wasm
   module, `PdfRenderer`) renders tiles off the page's thread. After each frame the page takes the missing tiles
   (`take_tile_requests`, JSON with a ticket each), sends every PDF once per notebook (`pdf_bytes`) and the render
@@ -35,6 +36,21 @@ inserting files, PDF replace.
   queue tiles for zoom levels no longer shown. `open()` clears the tickets, so replies for the previous notebook are
   ignored. Without a worker (it fails to load, or `?pdf=inline`) each frame renders tiles inline until about 8 ms are
   used, the rest wait for the next frame (`pdf_tile_unavailable`). Both paths render through `tiles::TileRenderer`.
+- **Text input through an off-screen textarea:** while a text box is open (`editing_text`), the page focuses a hidden
+  `<textarea id="text-input">`. Its keydown goes to `text_key` (Enter, Backspace, Delete, arrows, Home/End, Escape,
+  Ctrl+B/I; the mapping is `keys.rs`, as on desktop), its `input` event (and `compositionend` for IME) to `text_input`,
+  then it is cleared; copy, cut and paste go through its clipboard events (`text_copy`, `text_cut`, `text_paste`). The
+  window's key handler leaves keys in the textarea alone, so Backspace and Ctrl+Z edit the text instead of deleting
+  the selection or undoing a stroke (Ctrl+Z with the box open closes it first). Text is written to the log after a
+  pause in typing, so the page calls `tick` every 100 ms while `needs_tick`; Save calls `text_blur` first, so text typed
+  right before Save is saved.
+- **Insert rules (as desktop):** `insert_file` treats bytes starting with `%PDF` as a PDF (stacked pages), anything
+  else must decode as an image (`oxnote_canvas::image_size`), else an error. It goes to the top left of the visible
+  area plus 24 pt, images at most 80 % of the visible width. Insert is only enabled on an editable notebook. A drop
+  of images and PDFs only (by extension) on an editable notebook inserts them; any other drop, or a drop with no
+  notebook or a read-only OneNote import, opens the files as a notebook.
+- **Download size:** the `web` profile (`opt-level = "z"`) ships, 5.09 MB gzipped; `wasm-opt` is measured and not used.
+  Numbers below.
 - **No clock from std:** `std::time::Instant` panics on wasm32-unknown-unknown; time comes from
   `performance.now()`.
 
@@ -43,14 +59,45 @@ inserting files, PDF replace.
 ```rust
 #[wasm_bindgen]
 impl Viewer {
-  pub async fn create(canvas: HtmlCanvasElement) -> Result<Viewer, JsValue>; // adapter + device + surface
+  pub async fn create(canvas: HtmlCanvasElement, webgl: bool) -> Result<Viewer, JsValue>; // WebGPU, or WebGL2
+  pub fn backend(&self) -> String;                                           // for the status line
   pub fn add_file(&mut self, path: String, bytes: Vec<u8>);                  // one per picked file
+  pub fn set_device(&mut self, id: &str) -> Result<(), JsValue>;             // this browser's device id
   pub fn open(&mut self) -> Result<String, JsValue>;                         // tree as JSON, first page shown
+  pub fn warnings(&self) -> usize;
   pub fn show_page(&mut self, index: usize);
+  // editing (notebook folders only)
+  pub fn editable(&self) -> bool;
+  pub fn set_tool(&mut self, name: &str); // hand, pen, marker, eraser, lasso, text
+  pub fn inking(&self) -> bool;
+  pub fn pointer_down(&mut self, kind: &str, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64);
+  pub fn pointer_move(&mut self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64);
+  pub fn pointer_up(&mut self);
+  pub fn undo(&mut self);
+  pub fn redo(&mut self);
+  pub fn delete_selection(&mut self);
+  pub fn insert_file(&mut self, name: String, bytes: Vec<u8>) -> Result<String, JsValue>; // "pdf" or "image"
+  pub fn take_error(&mut self) -> Option<String>;
+  // the open text box
+  pub fn editing_text(&self) -> bool;
+  pub fn text_key(&mut self, key: &str, ctrl: bool, shift: bool) -> bool; // whether the key was used
+  pub fn text_input(&mut self, s: &str);
+  pub fn text_copy(&self) -> Option<String>;
+  pub fn text_cut(&mut self) -> Option<String>;
+  pub fn text_paste(&mut self, s: &str);
+  pub fn text_blur(&mut self);
+  pub fn needs_tick(&self) -> bool;
+  pub fn tick(&mut self) -> bool;
+  // saving
+  pub fn changed_files(&self) -> Vec<String>; // paths as picked: this device's log and new assets
+  pub fn mark_saved(&mut self);
+  pub fn file_bytes(&self, path: &str) -> Option<Vec<u8>>;
+  // view
   pub fn resize(&mut self, width_px: u32, height_px: u32, device_pixel_ratio: f32);
   pub fn pan(&mut self, dx_px: f32, dy_px: f32);
   pub fn zoom_at(&mut self, factor: f32, x_px: f32, y_px: f32);
   pub fn fit_width(&mut self);
+  pub fn zoom(&self) -> f32;
   pub fn frame(&mut self) -> bool; // draws; true while it wants another frame (PDF tiles, image uploads)
   // PDF tiles in the worker
   pub fn set_pdf_worker(&mut self, on: bool);
@@ -59,12 +106,27 @@ impl Viewer {
   pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: Vec<u8>);
   pub fn tile_failed(&mut self, ticket: u32);
   pub fn tile_unavailable(&mut self, ticket: u32);
+  pub fn tiles_rendered_inline(&self) -> u32; // tests
+}
+
+// in web/pdf-worker.js
+#[wasm_bindgen]
+impl PdfRenderer {
+  pub fn new() -> PdfRenderer; // constructor
+  pub fn open(&mut self, asset: &str, bytes: Vec<u8>) -> bool;
+  pub fn has(&self, asset: &str) -> bool;
+  pub fn render(&self, asset: &str, index: u32, scale: f32, x: f32, y: f32, w: f32, h: f32)
+    -> Result<RenderedTile, JsValue>; // width(), height(), rgba()
 }
 ```
 
-Static files in `web/` (`index.html`, `main.js`); `sh scripts/build-web.sh` builds the crate with the `web` profile,
-runs `wasm-bindgen --target web` into `web/pkg/` (gitignored) and leaves a folder any static server can serve.
-`wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock`.
+Platform-independent parts are plain Rust modules with native tests: `notebook.rs` (opening files, tree JSON,
+changed files, inserting), `tiles.rs` (PDF tile rendering, tickets), `keys.rs` (text box keys). `viewer.rs` is
+wasm-only and forwards.
+
+Static files in `web/` (`index.html`, `main.js`, `pdf-worker.js`); `sh scripts/build-web.sh` builds the crate with the
+`web` profile, runs `wasm-bindgen --target web` into `web/pkg/` (gitignored) and leaves a folder any static server can
+serve. `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock`.
 
 ## Download size (2026-12-05)
 
@@ -97,10 +159,27 @@ the release dependencies under a key that does not change with the profile and s
 ## Tests
 
 - CI builds `oxnote-web` for wasm32 and runs `wasm-bindgen` on it.
-- Rust unit tests for the platform-independent parts (tree JSON, file classification, view math, PDF tiles and
-  tickets in `tiles.rs`) run natively.
+- Rust unit tests for the platform-independent parts run natively: tree JSON, file classification, view math,
+  changed files and saving (`notebook.rs`), inserting images and PDFs and rejecting other files (`notebook.rs`), PDF
+  tiles and tickets (`tiles.rs`), text box keys (`keys.rs`).
 - CI job `web` (Playwright, user-approved test tooling): builds the viewer, makes a notebook folder with the CLI
-  (import + `insert-pdf`) and runs `web/test/smoke.js` in headless Chromium (WebGL2 on SwiftShader): both notebook
-  kinds open and draw, PDF tiles come from the worker and look as with `?pdf=inline`, tiles in flight stay capped
-  under a zoom flood, replies for a notebook opened before are ignored, a pen stroke shows and lands in this
-  browser's log, no page errors. Pixels are measured on screenshots (a WebGL canvas cannot be read back after present).
+  (import + `insert-pdf`) and runs `web/test/smoke.js` in headless Chromium (WebGL2 on SwiftShader). The folder is
+  opened through a stubbed directory picker (`web/test/fs-stub.js`), so Save writes into memory and the folder on disk
+  is never written. Checks:
+  - open: a OneNote fixture folder and the notebook folder both open and draw; Insert is off with no notebook and
+    with a OneNote import;
+  - worker tiles: PDF tiles come from the worker, none on the main thread, and look as with `?pdf=inline`; tiles in
+    flight stay at most 16 under a zoom flood and the page keeps answering; replies for a notebook opened before are
+    ignored;
+  - stroke and save: a pen stroke shows and lands in this browser's log; Save writes exactly that log, Save is then
+    off, and reopening the saved folder brings the stroke back;
+  - text: a click with the text tool opens a focused box, typed text is drawn, Backspace edits the text and deletes no
+    selected stroke, Save right after typing keeps the text, Escape closes the box, Ctrl+Z undoes the text, and Ctrl+Z
+    with the box open closes it and undoes the text, not the stroke before it;
+  - insert: a PDF and an image through the Insert button are drawn and saved as two assets plus the log; an image
+    dropped on the open notebook is inserted (one more asset) instead of opening as a notebook;
+  - no page errors.
+  Pixels are measured on screenshots (a WebGL canvas cannot be read back after present).
+- Known gap: the `web` job builds with `PROFILE=release`, not the `web` profile that ships (`opt-level = "z"`),
+  because the `web` profile would compile cold on every run (see Download size). The shipped profile is checked by
+  running the browser test on it by hand.

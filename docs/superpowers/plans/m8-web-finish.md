@@ -52,20 +52,20 @@ modules, Playwright 1.65.0 in `web/test` (test tooling only).
 5. Dropping an image on the page with an editable notebook open inserts it instead of replacing the notebook; with no
    notebook or a read-only OneNote import it opens as before. Test in Task 3.
 
-## Verification on rdev
+## Verification on a Linux dev machine
 
-Rust: `export PATH=$HOME/.cargo/bin:$PATH`, then the cargo commands above. Browser test: rdev has no local
-Chromium; build with `PROFILE=release sh scripts/build-web.sh` (`wasm-bindgen-cli` 0.2.130 is installed), make the
-CLI notebook exactly as the CI job does (`target/webtest/smoke.oxnote`, see the `web` job), install the test package
-with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci` in `web/test`, then run the test in the official image matching the
-package version, from the repo root:
+Rust: `export PATH=$HOME/.cargo/bin:$PATH`, then the cargo commands above. Browser test: on a Linux dev machine
+without a local browser, build with `PROFILE=release sh scripts/build-web.sh` (`wasm-bindgen-cli` 0.2.130 is
+installed), make the CLI notebook exactly as the CI job does (`target/webtest/smoke.oxnote`, see the `web` job),
+install the test package with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci` in `web/test`, then run the test in the
+official image matching the package version, from the repo root:
 
 ```bash
 DOCKER_HOST=tcp://127.0.0.1:2376 docker run --rm --init --ipc=host --net=host --user 1000:1000 -e HOME=/tmp \
   -v "$PWD:$PWD" -w "$PWD/web/test" mcr.microsoft.com/playwright:v1.65.0-noble node smoke.js "$PWD" target/webtest/smoke.oxnote /tmp
 ```
 
-(If the docker client needs TLS settings, use the ones from the maintainer's rdev docker notes; the image runs with
+(If the docker client needs TLS settings, use the ones from the maintainer's docker notes; the image runs with
 the repo path mounted at the same path.) Passing means every line starts with `ok`.
 
 ---
@@ -106,8 +106,8 @@ await pickFolder(page, notebook); // the stub folder now holds the saved log
 check((await inked(page)) >= after * 0.9, "the saved stroke is there after reopening the folder");
 ```
 
-- [ ] **Step 2: Run it** (see Verification on rdev). Expected: FAIL before `fs-stub.js` exists (`pickFolder` cannot
-  pick).
+- [ ] **Step 2: Run it** (see Verification on a Linux dev machine). Expected: FAIL before `fs-stub.js` exists
+  (`pickFolder` cannot pick).
 - [ ] **Step 3: Implement `fs-stub.js`** per the Interfaces block. Keep the existing `open(page, dir)` helper for the
   OneNote folder (read-only, no Save).
 - [ ] **Step 4: Run the test.** Expected: all lines `ok`, exit 0. Also `cargo test -p oxnote-web` (unchanged, PASS).
@@ -168,7 +168,7 @@ check((await inked(page)) >= after * 0.9, "the saved stroke is there after reope
   `check(tiles_rendered_inline() === 0, ...)`, and the inked share of a screenshot scrolled to the PDF page is above
   the same share with `?pdf=inline` minus 10 % (both draw the page). Add a check that switching notebooks while tiles
   are pending raises no page error.
-- [ ] **Step 6: Verify:** `cargo test -p oxnote-web`, wasm build, the browser test on rdev; all `ok`.
+- [ ] **Step 6: Verify:** `cargo test -p oxnote-web`, wasm build, the browser test in the Playwright image; all `ok`.
 - [ ] **Step 7: Commit and push.** `feat(web): render pdf tiles in a web worker`
 
 ### Task 3: Insert image and Insert PDF on the web
@@ -213,8 +213,8 @@ check((await inked(page)) >= after * 0.9, "the saved stroke is there after reope
   inked than before, and `saveAndRead` writes those three files. Drop test: dispatch a `drop` with the PNG as a
   `DataTransfer` file on `#stage`; the tree still shows the same notebook (page count unchanged) and one more asset
   is pending.
-- [ ] **Step 6: Verify** cargo tests, clippy, wasm build, browser test on rdev, and the desktop builds
-  (`cargo build -p oxnote-desktop`; on rdev the GUI build runs in the `oxnote-gui-dev` image with `--features
+- [ ] **Step 6: Verify** cargo tests, clippy, wasm build, browser test in the Playwright image, and the desktop builds
+  (`cargo build -p oxnote-desktop`; without a display the GUI build runs in the `oxnote-gui-dev` image with `--features
   linux-gui`; insert itself needs no GUI check, the call is unchanged apart from `image_size`).
 - [ ] **Step 7: Commit and push.** `feat(web): insert images and pdfs`
 
@@ -256,7 +256,7 @@ check((await inked(page)) >= after * 0.9, "the saved stroke is there after reope
   (IME-like path), then immediately `saveAndRead`: the saved log contains `Hello weäö` and a `create_block` or
   `text_update`; the canvas is more inked than before typing; `Escape` closes the box; Ctrl+Z after closing undoes
   the text (the inked share drops back).
-- [ ] **Step 6: Verify** cargo tests, clippy, wasm build, browser test on rdev.
+- [ ] **Step 6: Verify** cargo tests, clippy, wasm build, browser test in the Playwright image.
 - [ ] **Step 7: Commit and push.** `feat(web): text tool`
 
 ### Task 5 (optional): smaller wasm without new tools
