@@ -2,6 +2,7 @@
 
 use oxnote_canvas::{Canvas, CanvasOptions, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
+use oxnote_editor::route::{Device, InputRouter, Route, TouchMode};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -15,6 +16,17 @@ const PDF_BUDGET_MS: f64 = 8.0;
 /// Tiles handed to the PDF worker and not answered yet; more wait in the canvas.
 const MAX_TILES_IN_FLIGHT: usize = 16;
 const FIT_MARGIN_PT: f32 = 18.0;
+
+fn route_name(r: Route) -> &'static str {
+  match r {
+    Route::Ignore => "ignore",
+    Route::Pointer => "pointer",
+    Route::CancelThenPointer => "cancel",
+    Route::EndThenPointer => "end",
+    Route::Gesture => "gesture",
+    Route::View { .. } => "view",
+  }
+}
 
 fn now_ms() -> f64 {
   web_sys::window().and_then(|w| w.performance()).map_or(0.0, |p| p.now())
@@ -69,6 +81,8 @@ pub struct Viewer {
   /// `None`: the hand.
   tool: Option<Tool>,
   error: Option<String>,
+  /// Which pointer draws, pans or zooms (fingers pan once a pen was seen).
+  router: InputRouter,
 }
 
 #[wasm_bindgen]
@@ -153,6 +167,7 @@ impl Viewer {
       pdf_worker: false,
       tiles_inline: 0,
       tool: None,
+      router: InputRouter::default(),
       error: None,
     })
   }
@@ -287,6 +302,70 @@ impl Viewer {
 
   pub fn pointer_up(&mut self) {
     self.edit(|e| e.pointer_up());
+  }
+
+  /// Drops the stroke in progress (a palm that landed before the pen).
+  pub fn pointer_cancel(&mut self) {
+    self.edit(|e| e.pointer_cancel());
+  }
+
+  /// Touch setting of this browser: `mode` `auto`, `draw` or `pan`, and whether a pen was seen here before.
+  pub fn set_touch(&mut self, mode: &str, pen_seen: bool) {
+    self.router = InputRouter::new(TouchMode::parse(mode).unwrap_or_default(), pen_seen);
+  }
+
+  pub fn set_touch_mode(&mut self, mode: &str) {
+    self.router.set_mode(TouchMode::parse(mode).unwrap_or_default());
+  }
+
+  pub fn touch_mode(&self) -> String {
+    self.router.mode().name().into()
+  }
+
+  /// Whether fingers draw with a tool selected (else they pan and zoom).
+  pub fn touch_draws(&self) -> bool {
+    self.router.touch_draws()
+  }
+
+  pub fn pen_seen(&self) -> bool {
+    self.router.pen_seen()
+  }
+
+  /// The pen hovers at `t_ms` (`PointerEvent.timeStamp`); true if it is the first pen seen.
+  pub fn pen_hover(&mut self, t_ms: f64) -> bool {
+    self.router.pen_hover(t_ms)
+  }
+
+  pub fn pen_leave(&mut self) {
+    self.router.pen_leave();
+  }
+
+  /// A pointer (`pointerType` `mouse`, `pen`, `touch`) goes down at canvas pixel (`x`, `y`): `ignore`, `pointer` (to
+  /// `pointer_down` or a hand drag), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as
+  /// `pointer`), `gesture` (part of a touch pan/zoom).
+  pub fn route_down(&mut self, id: u32, pointer_type: &str, x: f32, y: f32, t_ms: f64) -> String {
+    let device = match pointer_type {
+      "pen" => Device::Pen,
+      "touch" => Device::Touch,
+      _ => Device::Mouse,
+    };
+    let tool = self.inking();
+    route_name(self.router.down(id, device, (x, y), t_ms, tool)).into()
+  }
+
+  /// A pointer moves: `pointer`, `ignore`, or `view` when a touch gesture moved the view (redraw).
+  pub fn route_move(&mut self, id: u32, x: f32, y: f32) -> String {
+    let route = self.router.moved(id, (x, y));
+    if let Route::View { dx, dy, factor, at } = route {
+      self.pan(dx, dy);
+      self.zoom_at(factor, at.0, at.1);
+    }
+    route_name(route).into()
+  }
+
+  /// A pointer lifts or is cancelled: `pointer` (end what it did), `gesture` or `ignore`.
+  pub fn route_up(&mut self, id: u32) -> String {
+    route_name(self.router.up(id)).into()
   }
 
   pub fn undo(&mut self) {

@@ -729,6 +729,95 @@ server.listen(0, async () => {
     check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_move")})`);
     await multi.close();
 
+    // fingers draw until a pen is seen, then pan (one) and zoom (two); a palm during a pen stroke is ignored
+    const touch = await start(browser, errors);
+    await pickFolder(touch, notebook);
+    await touch.evaluate(() => {
+      window.oxnote.setTool("pen");
+      const v = window.oxnote.viewer();
+      window.__calls = [];
+      for (const name of ["pointer_down", "pointer_up", "pointer_cancel"]) {
+        const f = v[name].bind(v);
+        v[name] = (...a) => (window.__calls.push([name, a[0]]), f(...a));
+      }
+    });
+    const tc = await touch.context().newCDPSession(touch);
+    const tb = await touch.locator("#canvas").boundingBox();
+    const [tx, ty] = [tb.x + tb.width * 0.5, tb.y + tb.height * 0.5];
+    const fingers = (type, points) =>
+      tc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    const drag = async (x, y, dx, dy) => {
+      await fingers("touchStart", [[x, y]]);
+      for (let i = 1; i <= 10; i++) await fingers("touchMove", [[x + (dx * i) / 10, y + (dy * i) / 10]]);
+      await fingers("touchEnd", []);
+    };
+    const pen = (type, x, y, pressed) =>
+      tc.send("Input.dispatchMouseEvent", {
+        type,
+        x,
+        y,
+        button: pressed || type !== "mouseMoved" ? "left" : "none",
+        buttons: pressed ? 1 : 0,
+        clickCount: 1,
+        pointerType: "pen",
+        force: 0.5,
+      });
+    const taken = () => touch.evaluate(() => window.__calls.splice(0));
+    const shot = () => touch.locator("#canvas").screenshot();
+    check((await touch.textContent("#touch")) === "Touch: draw", "without a pen, touch draws");
+    await drag(tx - 100, ty - 80, 120, 30);
+    let got = await taken();
+    check(
+      got.length === 2 && got[0][0] === "pointer_down" && got[0][1] === "touch" && got[1][0] === "pointer_up",
+      `a finger draws before a pen is seen: ${JSON.stringify(got)}`,
+    );
+    await pen("mousePressed", tx - 100, ty, true);
+    for (let i = 1; i <= 10; i++) await pen("mouseMoved", tx - 100 + i * 12, ty, true);
+    await pen("mouseReleased", tx + 20, ty, false);
+    got = await taken();
+    check(got.length === 2 && got[0][1] === "pen", `the pen draws: ${JSON.stringify(got)}`);
+    check((await touch.textContent("#touch")) === "Touch: pan", "after a pen, touch pans");
+    const remembered = await touch.evaluate(() => [
+      localStorage.getItem("oxnote-pen"),
+      localStorage.getItem("oxnote-touch"),
+    ]);
+    check(remembered.join() === "1,auto", `the seen pen is remembered: ${remembered}`);
+    // the pen left the range (hover counts as near for a moment)
+    await touch.waitForTimeout(400);
+    const beforePan = await shot();
+    await drag(tx, ty, -80, -60);
+    await touch.waitForTimeout(200);
+    check((await taken()).length === 0, "a finger after the pen does not draw");
+    check(!beforePan.equals(await shot()), "a finger after the pen pans the page");
+    const zoom0 = await touch.evaluate(() => window.oxnote.viewer().zoom());
+    await fingers("touchStart", [[tx - 50, ty], [tx + 50, ty]]);
+    for (let i = 1; i <= 10; i++) await fingers("touchMove", [[tx - 50 - i * 5, ty], [tx + 50 + i * 5, ty]]);
+    await fingers("touchEnd", []);
+    const zoom1 = await touch.evaluate(() => window.oxnote.viewer().zoom());
+    check(Math.abs(zoom1 / zoom0 - 2) < 0.05, `two fingers spread to twice the distance zoom 2x (${zoom0} -> ${zoom1})`);
+    // palm: down before the pen, moves and lifts during the pen stroke
+    await fingers("touchStart", [[tx + 150, ty + 150]]);
+    await pen("mousePressed", tx - 150, ty + 60, true);
+    for (let i = 1; i <= 10; i++) {
+      await pen("mouseMoved", tx - 150 + i * 10, ty + 60, true);
+      if (i < 5) await fingers("touchMove", [[tx + 150 + i * 3, ty + 150]]);
+      if (i === 5) await fingers("touchEnd", []);
+    }
+    await pen("mouseReleased", tx - 50, ty + 60, false);
+    got = await taken();
+    check(
+      got.length === 2 && got[0][1] === "pen" && got[1][0] === "pointer_up",
+      `a palm neither draws nor ends the pen stroke: ${JSON.stringify(got)}`,
+    );
+    // the toggle makes fingers draw again
+    await touch.click("#touch");
+    await touch.waitForTimeout(400);
+    await drag(tx - 100, ty - 120, 60, 0);
+    got = await taken();
+    check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
+    check((await touch.evaluate(() => localStorage.getItem("oxnote-touch"))) === "draw", "the toggle is remembered");
+    await touch.close();
+
     // a PDF that traps the worker's wasm: the worker restarts, the PDF stays blank, nothing is sent again in a loop
     trapWorker = true;
     const trapErrors = [];

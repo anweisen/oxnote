@@ -445,25 +445,55 @@ async function save() {
   afterEdit();
 }
 
+// what touch does with a tool selected, remembered in this browser: `auto` (draws until a pen is seen), `draw`, `pan`
+function loadTouch() {
+  try {
+    viewer.set_touch(localStorage.getItem("oxnote-touch") || "auto", localStorage.getItem("oxnote-pen") === "1");
+  } catch {}
+  touchButton();
+}
+
+function saveTouch() {
+  try {
+    localStorage.setItem("oxnote-touch", viewer.touch_mode());
+    localStorage.setItem("oxnote-pen", viewer.pen_seen() ? "1" : "0");
+  } catch {}
+  touchButton();
+}
+
+function touchButton() {
+  const draws = viewer.touch_draws();
+  $("touch").textContent = draws ? "Touch: draw" : "Touch: pan";
+  $("touch").classList.toggle("on", draws);
+}
+
 function input() {
   const stage = $("stage");
   let drag = null;
   let inking = false;
-  // the pointer that started the stroke or pan: events of other pointers (a palm, the mouse) are ignored until it lifts
+  // the pointer that started the stroke or hand pan; the router (`viewer.route_*`) keeps others out until it lifts,
+  // lets a pen take over from a palm, and turns fingers into pan and zoom once a pen was seen
   let active = null;
   // a click on the page would take the focus off the text box's input
   stage.addEventListener("mousedown", (e) => {
     if (viewer?.editing_text()) e.preventDefault();
   });
+  $("touch").onclick = () => {
+    viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
+    saveTouch();
+  };
   stage.addEventListener("pointerdown", (e) => {
-    if (active) {
-      // only a pen takes over, from a mouse or touch stroke (a palm that landed first); the old stroke ends there
-      if (!(inking && e.pointerType === "pen" && active.type !== "pen")) return;
-      end();
-    }
-    if (viewer?.inking() && e.button === 0 && !e.altKey && paused()) return;
-    active = { id: e.pointerId, type: e.pointerType };
+    if (!viewer) return;
+    const seen = viewer.pen_seen();
+    const route = viewer.route_down(e.pointerId, e.pointerType, ...sample(e).slice(0, 2), e.timeStamp);
+    if (seen !== viewer.pen_seen()) saveTouch();
+    if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
+    if (route === "gesture") return;
+    // a palm stroke that landed before the pen is dropped; a mouse stroke ends
+    if (route === "cancel" || route === "end") end(route === "cancel");
+    if (viewer.inking() && e.button === 0 && !e.altKey && paused()) return;
+    active = { id: e.pointerId, type: e.pointerType };
     if (viewer?.inking() && e.button === 0 && !e.altKey) {
       inking = true;
       const kind = e.pointerType === "pen" && e.buttons & 32 ? "eraser" : e.pointerType;
@@ -474,7 +504,11 @@ function input() {
     drag = { x: e.clientX, y: e.clientY };
   });
   stage.addEventListener("pointermove", (e) => {
-    if (!viewer || e.pointerId !== active?.id) return;
+    if (!viewer) return;
+    if (e.pointerType === "pen" && !e.buttons && viewer.pen_hover(e.timeStamp)) saveTouch();
+    const route = viewer.route_move(e.pointerId, ...sample(e).slice(0, 2));
+    if (route === "view") redraw();
+    if (route !== "pointer" || e.pointerId !== active?.id) return;
     if (inking) {
       for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
       afterEdit();
@@ -486,18 +520,22 @@ function input() {
     drag = { x: e.clientX, y: e.clientY };
     redraw();
   });
-  const end = () => {
+  const end = (cancel = false) => {
     active = null;
     drag = null;
     if (inking) {
       inking = false;
-      viewer.pointer_up();
+      if (cancel) viewer.pointer_cancel();
+      else viewer.pointer_up();
       afterEdit();
     }
   };
   const up = (e) => {
-    if (e.pointerId === active?.id) end();
+    if (viewer?.route_up(e.pointerId) === "pointer" && e.pointerId === active?.id) end();
   };
+  stage.addEventListener("pointerleave", (e) => {
+    if (e.pointerType === "pen") viewer?.pen_leave();
+  });
   stage.addEventListener("pointerup", up);
   stage.addEventListener("pointercancel", up);
   // a pointer that lost its capture without an up (a capture that failed) must not keep the others out
@@ -598,6 +636,7 @@ async function main() {
   status(`ready | ${viewer.backend()}`);
   startWorker();
   input();
+  loadTouch();
   // the page's own hook for tests: window.oxnote.open([{path, file}])
   window.oxnote = {
     open,
