@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 
@@ -158,6 +158,13 @@ fn segment_number(name: &str) -> Option<u32> {
     .flatten()
 }
 
+/// For an iCloud placeholder `.<name>.icloud` of a segment or asset in `dir`, the path the real file would have.
+pub(crate) fn placeholder_target(dir: &str, name: &str) -> Option<String> {
+  let real = name.strip_prefix('.')?.strip_suffix(".icloud")?;
+  let asset = real.len() == 64 && real.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+  (asset || segment_number(real).is_some()).then(|| format!("{dir}/{real}"))
+}
+
 /// `assets/<first two hex digits>/<64 hex digits>`.
 pub fn asset_path(hash: &ContentHash) -> String {
   let hex = hash.hex();
@@ -196,6 +203,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   next_seq: u64,
   segment_limit: u64,
   events: Vec<Warning>,
+  unreadable: BTreeMap<String, String>,
+  placeholders: BTreeSet<String>,
 }
 
 type NewOp = (OrderKey, Option<Op>);
@@ -259,6 +268,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       next_seq: self.next_seq,
       segment_limit: self.segment_limit,
       events: self.events,
+      unreadable: self.unreadable,
+      placeholders: self.placeholders,
     }
   }
 
@@ -286,6 +297,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       next_seq: 1,
       segment_limit: DEFAULT_SEGMENT_LIMIT,
       events: Vec::new(),
+      unreadable: BTreeMap::new(),
+      placeholders: BTreeSet::new(),
     }
   }
 
@@ -363,6 +376,18 @@ impl<S: Storage, C: Storage> Store<S, C> {
           message: format!("operations {a} to {b} missing (segment not synced yet?)"),
         });
       }
+    }
+    for (path, error) in &self.unreadable {
+      out.push(Warning {
+        path: path.clone(),
+        message: format!("{error}, will retry"),
+      });
+    }
+    for path in &self.placeholders {
+      out.push(Warning {
+        path: path.clone(),
+        message: "not downloaded yet (cloud placeholder)".into(),
+      });
     }
     out
   }
@@ -512,7 +537,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// A segment the snapshot has read that is now missing or shorter than what was read.
   fn first_unfit_segment(&self, segments: &BTreeMap<String, SegmentRead>) -> Result<Option<String>, StoreError> {
     for (path, seg) in segments {
-      let len = self.storage.len(path).map_err(io_err(path))?;
+      // an unreadable segment cannot be checked; reading resumes at the snapshot's offset once it heals
+      let len = match self.storage.len(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
+        r => r.map_err(io_err(path))?,
+      };
       if len.is_none_or(|l| l < seg.offset) {
         return Ok(Some(path.clone()));
       }
@@ -540,20 +569,50 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(())
   }
 
+  /// The result of a read-path storage call; `None` (and `path` recorded as unreadable) for errors other than
+  /// "not found", which reads as absent.
+  fn readable<T: Default>(&mut self, path: &str, result: io::Result<T>) -> Option<T> {
+    match result {
+      Ok(v) => Some(v),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => Some(T::default()),
+      Err(e) => {
+        self.unreadable.insert(path.to_string(), e.to_string());
+        None
+      }
+    }
+  }
+
   /// Every complete line not read yet, from all devices' segments.
   fn read_new(&mut self) -> Result<Vec<NewOp>, StoreError> {
+    self.unreadable.clear();
+    self.placeholders.clear();
     let mut out = Vec::new();
     let mut seen: HashSet<(Uuid, u64)> = HashSet::new();
-    for dir in self.storage.list("log").map_err(io_err("log"))? {
+    let dirs = self.storage.list("log");
+    let Some(dirs) = self.readable("log", dirs) else {
+      return Ok(out);
+    };
+    for dir in dirs {
       let Ok(device) = Uuid::parse_str(&dir) else { continue };
       if device.to_string() != dir {
         continue;
       }
       let dir_path = format!("log/{dir}");
-      let mut names: Vec<(u32, String)> = self
-        .storage
-        .list(&dir_path)
-        .map_err(io_err(&dir_path))?
+      let listed = self.storage.list(&dir_path);
+      let Some(listed) = self.readable(&dir_path, listed) else {
+        continue;
+      };
+      for name in &listed {
+        let Some(target) = placeholder_target(&dir_path, name) else {
+          continue;
+        };
+        let real = &target[dir_path.len() + 1..];
+        // the real file wins over a stub the sync client has not removed yet
+        if segment_number(real).is_some() && !listed.iter().any(|n| n == real) {
+          self.placeholders.insert(target);
+        }
+      }
+      let mut names: Vec<(u32, String)> = listed
         .into_iter()
         .filter_map(|n| Some((segment_number(&n)?, n)))
         .collect();
@@ -578,7 +637,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if seg.broken.is_some() {
       return Ok(());
     }
-    let len = self.storage.len(path).map_err(io_err(path))?.unwrap_or(0);
+    let len = self.storage.len(path);
+    let Some(len) = self.readable(path, len) else {
+      return Ok(());
+    };
+    let len = len.unwrap_or(0);
     if len < seg.offset {
       self.event(path, "segment shrank (replaced by an older copy?), not read again");
       return Ok(());
@@ -586,7 +649,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if len == seg.offset {
       return Ok(());
     }
-    let Some(data) = self.storage.read_from(path, seg.offset).map_err(io_err(path))? else {
+    let data = self.storage.read_from(path, seg.offset);
+    let Some(Some(data)) = self.readable(path, data) else {
       return Ok(());
     };
     let parsed = parse_segment(&data, seg.lines + 1);
@@ -632,21 +696,33 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   fn init_own_log(&mut self) -> Result<(), StoreError> {
     let dir = format!("log/{}", self.device);
-    let last = self
-      .storage
-      .list(&dir)
-      .map_err(io_err(&dir))?
-      .iter()
-      .filter_map(|n| segment_number(n))
-      .max();
+    let prefix = format!("{dir}/");
+    // placeholders count: writing a segment where a stub waits for the real file would clash with it
+    let known =
+      |paths: &mut dyn Iterator<Item = &String>| paths.filter_map(|p| segment_number(p.strip_prefix(&prefix)?)).max();
+    let last = match self.storage.list(&dir) {
+      Ok(names) => names
+        .iter()
+        .filter_map(|n| segment_number(n).or_else(|| segment_number(&placeholder_target(&dir, n)?[prefix.len()..])))
+        .max(),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+      Err(_) => known(&mut self.segments.keys()).max(known(&mut self.unreadable.keys())),
+    };
     self.next_seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0) + 1;
     let Some(n) = last else { return Ok(()) };
     let path = segment_path(self.device, n);
-    let size = self.storage.len(&path).map_err(io_err(&path))?.unwrap_or(0);
+    let (size, unreadable) = match self.storage.len(&path) {
+      Ok(len) => (
+        len.unwrap_or(0),
+        self.placeholders.contains(&path) || self.unreadable.contains_key(&path),
+      ),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => (0, self.placeholders.contains(&path)),
+      Err(_) => (0, true),
+    };
     let seg = self.segments.get(&path);
     // after a crash mid-write the last line is torn; appending to it would corrupt the next line too
     let damaged = seg.is_none_or(|s| s.torn || s.broken.is_some() || s.offset != size);
-    if (damaged && size > 0) || size >= self.segment_limit {
+    if unreadable || (damaged && size > 0) || size >= self.segment_limit {
       self.own_segment = n + 1;
       self.own_size = 0;
     } else {
@@ -673,5 +749,37 @@ fn check_round_trip(line: &[u8], env: &Envelope) -> Result<(), StoreError> {
 impl<S: Storage, C: Storage> AssetSource for Store<S, C> {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
     Store::asset_bytes(self, hash).ok().flatten().map(Cow::Owned)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::placeholder_target;
+
+  #[test]
+  fn placeholder_names() {
+    let hex = "ab".repeat(32);
+    assert_eq!(
+      placeholder_target("log/d", ".00000003.jsonl.icloud").as_deref(),
+      Some("log/d/00000003.jsonl")
+    );
+    assert_eq!(
+      placeholder_target("assets/ab", &format!(".{hex}.icloud")),
+      Some(format!("assets/ab/{hex}"))
+    );
+    for name in [
+      "00000003.jsonl",
+      ".00000003.jsonl",
+      ".0003.jsonl.icloud",
+      ".DS_Store",
+      ".x.icloud",
+      ".icloud",
+    ] {
+      assert_eq!(placeholder_target("log/d", name), None, "{name}");
+    }
+    assert_eq!(
+      placeholder_target("assets/ab", &format!(".{}.icloud", "AB".repeat(32))),
+      None
+    );
   }
 }

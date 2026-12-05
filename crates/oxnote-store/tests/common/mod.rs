@@ -4,7 +4,9 @@ use oxnote_core::{
   Block, BlockContent, Color, InkContent, InkPoint, InkTool, NotebookId, PageId, Paragraph, Point, SectionId, Stroke,
   StrokeId, TextContent, TextItem, TextRun,
 };
-use oxnote_store::{MemoryStorage, Op, Store};
+use oxnote_store::{MemoryStorage, Op, Storage, Store};
+use std::collections::BTreeSet;
+use std::io;
 use uuid::Uuid;
 
 pub const NOTEBOOK: NotebookId = NotebookId(Uuid::from_u128(0xb00c));
@@ -88,5 +90,58 @@ pub fn create_page(id: PageId, section: SectionId, pos: &str, title: &str) -> Op
     created_ms: None,
     modified_ms: None,
     author: None,
+  }
+}
+
+/// Storage where reading the paths in `fail` errors, like cloud files that cannot be fetched offline.
+#[derive(Clone, Debug, Default)]
+pub struct Flaky {
+  pub inner: MemoryStorage,
+  pub fail: BTreeSet<String>,
+}
+
+impl Flaky {
+  fn check(&self, path: &str) -> io::Result<()> {
+    if self.fail.contains(path) {
+      return Err(io::Error::other("unavailable offline"));
+    }
+    Ok(())
+  }
+}
+
+impl Storage for Flaky {
+  fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    self.check(dir)?;
+    self.inner.list(dir)
+  }
+
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    self.check(path)?;
+    self.inner.read_from(path, offset)
+  }
+
+  fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    self.check(path)?;
+    self.inner.len(path)
+  }
+
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.append(path, data)
+  }
+
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.replace(path, data)
+  }
+
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+    self.inner.rename(from, to)
+  }
+
+  fn remove(&mut self, path: &str) -> io::Result<()> {
+    self.inner.remove(path)
   }
 }
