@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use oxnote_core::{AssetStore, BlockCounts, Notebook, SectionEntry};
 use oxnote_export::{Format, Selection};
 use oxnote_import_one::import_path;
-use oxnote_store::{FsStorage, Store, into_ops};
+use oxnote_store::{FsStorage, Store, into_ops, notebook_id_in};
 use uuid::Uuid;
 
 #[derive(Parser)]
@@ -75,6 +75,11 @@ enum Command {
     /// Device id to write as; default: the one in the config directory.
     #[arg(long)]
     device: Option<Uuid>,
+  },
+  /// Show what a notebook folder is missing or still syncing: per-device progress, gaps, unreadable files, assets.
+  Status {
+    /// The oxnote notebook folder.
+    path: PathBuf,
   },
   /// Render one page to a PNG with the GPU canvas (headless; needs a GPU or a software rasterizer).
   Render {
@@ -154,6 +159,7 @@ fn run(cli: Cli) -> Result<()> {
     Command::Probe { path } => {
       println!("{}", serde_json::to_string_pretty(&probe::probe(&path, cache))?);
     }
+    Command::Status { path } => status(&path, cache)?,
     Command::Import { source, out, device } => import(&source, &out, device, cache)?,
     Command::InsertPdf {
       notebook,
@@ -239,6 +245,28 @@ fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> Resul
     parsed,
     started.elapsed() - parsed
   );
+  Ok(())
+}
+
+fn status(path: &Path, cache: bool) -> Result<()> {
+  if !source::is_store(path) {
+    bail!("{} is not an oxnote notebook folder", path.display());
+  }
+  let opening = || format!("opening {}", path.display());
+  let storage = FsStorage::new(path);
+  let notebook = notebook_id_in(&storage).with_context(opening)?;
+  // never creates a device id: without one, every log is another device's
+  let device = device::existing_device_id().unwrap_or(Uuid::nil());
+  let status = match device::snapshot_dir(notebook).filter(|_| cache) {
+    Some(dir) => Store::open_with_cache(storage, FsStorage::new(dir), device)
+      .with_context(opening)?
+      .sync_status(),
+    None => Store::open(storage, device).with_context(opening)?.sync_status(),
+  };
+  println!("{}", status.summary());
+  for line in status.lines() {
+    println!("{}", line.text);
+  }
   Ok(())
 }
 

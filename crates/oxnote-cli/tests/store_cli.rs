@@ -157,3 +157,44 @@ fn no_cache_writes_no_snapshot() {
   );
   std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn status_reports_a_removed_asset_and_a_torn_segment() {
+  let home = temp_dir("status");
+  let device = "6f786e6f-7465-4000-8000-000000000002";
+  let source = testdata("interop/OneWithFileData.one");
+  let store = home.join("Files.oxnote");
+  ok(oxnote(&home, &[&"import", &source, &store, &"--device", &device]));
+  let clean = ok(oxnote(&home, &[&"status", &store]));
+  assert!(clean.starts_with("in sync (1 device)\ndevice 6f786e6f: "), "{clean}");
+
+  let dir = std::fs::read_dir(store.join("assets"))
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap();
+  let asset = std::fs::read_dir(dir.path()).unwrap().next().unwrap().unwrap();
+  std::fs::remove_file(asset.path()).unwrap();
+  let segment = store.join("log").join(device).join("00000000.jsonl");
+  let mut data = std::fs::read(&segment).unwrap();
+  data.extend_from_slice(br#"{"seq":999999,"cl"#);
+  std::fs::write(&segment, data).unwrap();
+
+  let out = oxnote(&home, &[&"status", &store]);
+  assert_eq!(out.status.code(), Some(0));
+  let text = String::from_utf8(out.stdout).unwrap();
+  assert!(text.starts_with("2 sync problems\n"), "{text}");
+  let asset_rel = format!(
+    "assets/{}/{}",
+    dir.file_name().to_string_lossy(),
+    asset.file_name().to_string_lossy()
+  );
+  assert!(text.contains(&format!("asset {asset_rel}: missing")), "{text}");
+  assert!(
+    text.contains(&format!(
+      "log/{device}/00000000.jsonl: last line incomplete, still syncing"
+    )),
+    "{text}"
+  );
+  std::fs::remove_dir_all(&home).unwrap();
+}

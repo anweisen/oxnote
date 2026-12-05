@@ -11,6 +11,7 @@ use crate::op::Envelope;
 pub struct SkippedOp {
   pub seq: u64,
   pub clock: u64,
+  pub time: i64,
   pub line: usize,
   pub error: String,
 }
@@ -31,7 +32,6 @@ pub struct ParsedSegment {
 struct RawEnvelope {
   seq: u64,
   clock: u64,
-  #[allow(dead_code)]
   time: i64,
   #[allow(dead_code)]
   op: IgnoredAny,
@@ -62,6 +62,7 @@ pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
         Ok(raw) => out.skipped.push(SkippedOp {
           seq: raw.seq,
           clock: raw.clock,
+          time: raw.time,
           line: line_no,
           error: op_error.to_string(),
         }),

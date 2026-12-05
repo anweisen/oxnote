@@ -50,7 +50,7 @@ fn io_err(path: &str) -> impl FnOnce(io::Error) -> StoreError + '_ {
 }
 
 /// Something in the folder that was skipped or is incomplete; the rest of the notebook still loads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Warning {
   pub path: String,
   pub message: String,
@@ -99,6 +99,11 @@ impl SeqSet {
     true
   }
 
+  /// Number of sequence numbers in the set.
+  pub fn count(&self) -> u64 {
+    self.0.iter().map(|r| r.1 - r.0 + 1).sum()
+  }
+
   pub fn max(&self) -> Option<u64> {
     self.0.last().map(|r| r.1)
   }
@@ -118,13 +123,30 @@ impl SeqSet {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct SegmentRead {
+pub(crate) struct SegmentRead {
   offset: u64,
   lines: usize,
   #[serde(skip)]
-  torn: bool,
+  pub(crate) torn: bool,
+  /// `line <n>: <error>`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
-  broken: Option<String>,
+  pub(crate) broken: Option<String>,
+}
+
+impl SegmentRead {
+  /// The 1-based line a broken segment stops being readable at.
+  pub(crate) fn broken_line(&self) -> Option<u64> {
+    let rest = self.broken.as_deref()?.strip_prefix("line ")?;
+    rest.split(':').next()?.parse().ok()
+  }
+}
+
+/// The envelope with the highest seq read from one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Latest {
+  pub(crate) seq: u64,
+  pub(crate) clock: u64,
+  pub(crate) time: i64,
 }
 
 #[derive(Deserialize)]
@@ -135,6 +157,8 @@ struct Snapshot {
   clock: u64,
   applied: BTreeMap<Uuid, SeqSet>,
   segments: BTreeMap<String, SegmentRead>,
+  #[serde(default)]
+  latest: BTreeMap<Uuid, Latest>,
   state: State,
 }
 
@@ -146,6 +170,7 @@ struct SnapshotRef<'a> {
   clock: u64,
   applied: &'a BTreeMap<Uuid, SeqSet>,
   segments: &'a BTreeMap<String, SegmentRead>,
+  latest: &'a BTreeMap<Uuid, Latest>,
   state: &'a State,
 }
 
@@ -191,22 +216,23 @@ pub fn notebook_id_in<S: Storage>(storage: &S) -> Result<NotebookId, StoreError>
 /// `C` is the optional snapshot cache: a local, unsynced place such as a cache directory (snapshots never go into
 /// the notebook folder, where every device would sync every other device's copy).
 pub struct Store<S: Storage, C: Storage = MemoryStorage> {
-  storage: S,
+  pub(crate) storage: S,
   cache: Option<C>,
-  device: Uuid,
+  pub(crate) device: Uuid,
   notebook: NotebookId,
-  state: State,
+  pub(crate) state: State,
   last: Option<OrderKey>,
   clock: u64,
-  applied: BTreeMap<Uuid, SeqSet>,
-  segments: BTreeMap<String, SegmentRead>,
+  pub(crate) applied: BTreeMap<Uuid, SeqSet>,
+  pub(crate) segments: BTreeMap<String, SegmentRead>,
+  pub(crate) latest: BTreeMap<Uuid, Latest>,
   own_segment: u32,
   own_size: u64,
   next_seq: u64,
   segment_limit: u64,
   events: Vec<Warning>,
-  unreadable: BTreeMap<String, String>,
-  placeholders: BTreeSet<String>,
+  pub(crate) unreadable: BTreeMap<String, String>,
+  pub(crate) placeholders: BTreeSet<String>,
 }
 
 type NewOp = (OrderKey, Option<Op>);
@@ -265,6 +291,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       clock: self.clock,
       applied: self.applied,
       segments: self.segments,
+      latest: self.latest,
       own_segment: self.own_segment,
       own_size: self.own_size,
       next_seq: self.next_seq,
@@ -294,6 +321,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       clock: 0,
       applied: BTreeMap::new(),
       segments: BTreeMap::new(),
+      latest: BTreeMap::new(),
       own_segment: 0,
       own_size: 0,
       next_seq: 1,
@@ -346,12 +374,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Number of operations applied (including skipped unknown ones).
   pub fn op_count(&self) -> u64 {
-    self
-      .applied
-      .values()
-      .flat_map(|s| s.0.iter())
-      .map(|r| r.1 - r.0 + 1)
-      .sum()
+    self.applied.values().map(SeqSet::count).sum()
   }
 
   /// Everything currently skipped or incomplete: torn tails, broken segments, missing sequence ranges, plus
@@ -429,8 +452,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.clock = key.clock;
       self.next_seq += 1;
       pending.push((key, Some(env.op)));
+      self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
     self.flush(&mut buf, &mut pending)
+  }
+
+  fn note_latest(&mut self, device: Uuid, seq: u64, clock: u64, time: i64) {
+    let latest = self.latest.entry(device).or_insert(Latest { seq, clock, time });
+    if seq >= latest.seq {
+      *latest = Latest { seq, clock, time };
+    }
   }
 
   fn flush(&mut self, buf: &mut Vec<u8>, pending: &mut Vec<NewOp>) -> Result<(), StoreError> {
@@ -500,6 +531,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       clock: self.clock,
       applied: &self.applied,
       segments: &self.segments,
+      latest: &self.latest,
       state: &self.state,
     };
     let path = format!("{}.json", self.device);
@@ -534,6 +566,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           self.clock = s.clock;
           self.applied = s.applied;
           self.segments = s.segments;
+          self.latest = s.latest;
           return Ok(true);
         }
         Ok(_) => self.event(&path, "snapshot of another notebook or format, ignored"),
@@ -573,6 +606,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.last = None;
     self.applied.clear();
     self.segments.clear();
+    self.latest.clear();
     let new = self.read_new()?;
     self.apply_sorted(new);
     Ok(())
@@ -676,9 +710,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     for s in &parsed.skipped {
       self.event(path, &format!("line {}: operation skipped: {}", s.line, s.error));
     }
-    let all = parsed.ops.into_iter().map(|e| (e.seq, e.clock, Some(e.op)));
-    let all = all.chain(parsed.skipped.into_iter().map(|s| (s.seq, s.clock, None)));
-    for (seq, clock, op) in all {
+    let all = parsed.ops.into_iter().map(|e| (e.seq, e.clock, e.time, Some(e.op)));
+    let all = all.chain(parsed.skipped.into_iter().map(|s| (s.seq, s.clock, s.time, None)));
+    for (seq, clock, time, op) in all {
       if self.applied.get(&device).is_some_and(|s| s.contains(seq)) || !seen.insert((device, seq)) {
         self.event(
           path,
@@ -687,6 +721,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         continue;
       }
       self.clock = self.clock.max(clock);
+      self.note_latest(device, seq, clock, time);
       out.push((OrderKey { clock, device, seq }, op));
     }
     Ok(())

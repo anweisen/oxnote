@@ -3,8 +3,10 @@
 mod common;
 
 use common::*;
-use oxnote_core::{ContentHash, Notebook, SectionId};
-use oxnote_store::{MemoryStorage, Op, Store, StoreError, Warning};
+use oxnote_core::{Asset, AssetId, ContentHash, Notebook, SectionId};
+use oxnote_store::{
+  AssetProblem, Level, MemoryStorage, Op, Storage, Store, StoreError, SyncStatus, Warning, asset_path,
+};
 use uuid::Uuid;
 
 fn rename(id: SectionId, name: &str) -> Op {
@@ -218,4 +220,222 @@ fn writing_resumes_after_own_log_heals() {
   assert_eq!(section_names(&fresh.notebook()), ["a", "b", "c"]);
   assert!(fresh.warnings().is_empty(), "{:?}", fresh.warnings());
   assert_eq!(fresh.notebook(), store.notebook());
+}
+
+fn texts(status: &SyncStatus) -> Vec<String> {
+  status.lines().into_iter().map(|l| l.text).collect()
+}
+
+fn problem_texts(status: &SyncStatus) -> Vec<String> {
+  let lines = status.lines().into_iter().filter(|l| l.level == Level::Problem);
+  lines.map(|l| l.text).collect()
+}
+
+const A: Uuid = Uuid::from_u128(0xa1a1a1a1_0000_4000_8000_000000000001);
+const B: Uuid = Uuid::from_u128(0xb2b2b2b2_0000_4000_8000_000000000002);
+
+#[test]
+fn status_of_a_clean_two_device_folder() {
+  let mut a = replica(A);
+  let mut b = replica(B);
+  a.apply(vec![create_section(SectionId::new(), "a0", "a")], 10).unwrap();
+  a.apply(vec![create_section(SectionId::new(), "a1", "a2")], 11).unwrap();
+  b.apply(vec![create_section(SectionId::new(), "b0", "b")], 20).unwrap();
+  sync(&b, &mut a);
+  sync(&a, &mut b);
+  let status = a.sync_status();
+  assert_eq!(status.problems(), 0);
+  assert_eq!(status.summary(), "in sync (2 devices)");
+  assert_eq!(
+    texts(&status),
+    ["this device: 2 ops, last seq 2", "device b2b2b2b2: 1 ops, last seq 1"]
+  );
+  assert!(status.lines().iter().all(|l| l.level == Level::Ok));
+  assert_eq!(status.devices[0].device, A);
+  assert!(status.devices[0].this_device);
+  assert_eq!(
+    (status.devices[0].last_clock, status.devices[0].last_time_ms),
+    (Some(2), Some(11))
+  );
+  assert_eq!(
+    (status.devices[1].last_seq, status.devices[1].last_time_ms),
+    (Some(1), Some(20))
+  );
+  // the same numbers on the other device, and from a snapshot after a restart
+  assert_eq!(b.sync_status().devices.len(), 2);
+  b.write_snapshot().unwrap();
+  assert_eq!(restart(&b).sync_status(), b.sync_status());
+  assert_eq!(b.sync_status().devices[1].last_time_ms, Some(11));
+}
+
+#[test]
+fn status_lists_missing_incomplete_and_placeholder_assets() {
+  let mut a = replica(A);
+  let mut ops = Vec::new();
+  let mut paths = Vec::new();
+  for data in [&b"first asset"[..], b"second asset", b"third asset"] {
+    let hash = a.put_asset(data).unwrap();
+    paths.push(asset_path(&hash));
+    ops.push(Op::AddAsset {
+      asset: Asset {
+        id: AssetId::for_hash(&hash),
+        hash,
+        size: data.len() as u64,
+        media_type: "application/octet-stream".into(),
+        file_name: None,
+      },
+    });
+  }
+  a.apply(ops, 1).unwrap();
+  assert_eq!(a.sync_status().problems(), 0);
+
+  let mut folder = a.storage().clone();
+  folder.remove(&paths[0]).unwrap();
+  let short = folder.files()[&paths[1]][..11].to_vec();
+  folder.put(&paths[1], short);
+  folder.remove(&paths[2]).unwrap();
+  let (dir, name) = paths[2].rsplit_once('/').unwrap();
+  folder.put(&format!("{dir}/.{name}.icloud"), b"bplist00".to_vec());
+
+  let status = Store::open(folder, A).unwrap().sync_status();
+  assert_eq!(status.problems(), 3);
+  assert_eq!(status.summary(), "3 sync problems");
+  let mut want = vec![
+    format!("asset {}: missing", paths[0]),
+    format!("asset {}: incomplete (11 of 12 bytes)", paths[1]),
+    format!("asset {}: not downloaded yet", paths[2]),
+  ];
+  want.sort_by_key(|t| t.split(':').next().unwrap().to_string());
+  assert_eq!(problem_texts(&status), want);
+  let problem = |p: &str| {
+    status
+      .missing_assets
+      .iter()
+      .find(|m| m.path == p)
+      .unwrap()
+      .problem
+      .clone()
+  };
+  assert_eq!(problem(&paths[0]), AssetProblem::Absent);
+  assert_eq!(problem(&paths[1]), AssetProblem::Incomplete { have: 11, want: 12 });
+  assert_eq!(problem(&paths[2]), AssetProblem::Placeholder);
+}
+
+#[test]
+fn status_reports_an_unreadable_asset() {
+  let mut a = replica(A);
+  let hash = a.put_asset(b"bytes").unwrap();
+  a.apply(
+    vec![Op::AddAsset {
+      asset: Asset {
+        id: AssetId::for_hash(&hash),
+        hash,
+        size: 5,
+        media_type: "image/png".into(),
+        file_name: None,
+      },
+    }],
+    1,
+  )
+  .unwrap();
+  let path = asset_path(&hash);
+  let status = Store::open(flaky(a.storage().clone(), &[&path]), A)
+    .unwrap()
+    .sync_status();
+  assert_eq!(
+    problem_texts(&status),
+    [format!("asset {path}: cannot be read: unavailable offline")]
+  );
+}
+
+#[test]
+fn status_counts_gaps_torn_and_unreadable() {
+  let mut a = replica(A);
+  let mut b = replica(B);
+  let c_id = Uuid::from_u128(0xc3c3c3c3_0000_4000_8000_000000000003);
+  let mut c = replica(c_id);
+  a.apply(vec![create_section(SectionId::new(), "a0", "a")], 1).unwrap();
+  b.set_segment_limit(1);
+  for i in 0..3 {
+    b.apply(vec![create_section(SectionId::new(), &format!("b{i}"), "b")], 1)
+      .unwrap();
+  }
+  c.apply(vec![create_section(SectionId::new(), "c0", "c")], 1).unwrap();
+  let mut folder = a.storage().clone();
+  copy_files(b.storage(), &mut folder);
+  copy_files(c.storage(), &mut folder);
+  folder.remove(&seg(B, 1)).unwrap();
+  folder.append(&seg(A, 0), br#"{"seq":2,"clo"#).unwrap();
+
+  let status = Store::open(flaky(folder, &[&seg(c_id, 0)]), device(9))
+    .unwrap()
+    .sync_status();
+  assert_eq!(status.summary(), "3 sync problems");
+  assert_eq!(
+    problem_texts(&status),
+    [
+      "device b2b2b2b2: operations 2 to 2 missing".to_string(),
+      format!("{}: last line incomplete, still syncing", seg(A, 0)),
+      format!("{}: cannot be read: unavailable offline", seg(c_id, 0)),
+    ]
+  );
+  assert_eq!(texts(&status)[0], "this device: no ops");
+  assert_eq!(
+    status.devices.len(),
+    3,
+    "device c has no ops read and no segment status"
+  );
+  assert!(status.writable);
+}
+
+#[test]
+fn status_reports_placeholders_and_broken_segments() {
+  let mut folder = two_devices();
+  folder.put(
+    &format!("log/{}/.00000001.jsonl.icloud", device(2)),
+    b"bplist00".to_vec(),
+  );
+  let path = seg(device(1), 0);
+  let mut data = b"not json\n".to_vec();
+  data.extend_from_slice(&folder.files()[&path]);
+  folder.put(&path, data);
+  let status = Store::open(folder, device(3)).unwrap().sync_status();
+  assert_eq!(
+    problem_texts(&status),
+    [
+      format!("{}: not downloaded yet", seg(device(2), 1)),
+      format!("{path}: unreadable from line 1"),
+    ]
+  );
+  assert_eq!(status.summary(), "2 sync problems");
+}
+
+#[test]
+fn status_says_when_edits_are_paused() {
+  let own = seg(device(1), 0);
+  let (store, _) = own_log_with(&[&own]);
+  let status = store.sync_status();
+  assert!(!status.writable);
+  assert_eq!(status.problems(), 2);
+  assert_eq!(
+    problem_texts(&status),
+    [
+      "edits paused: this device's log cannot be read".to_string(),
+      format!("{own}: cannot be read: unavailable offline"),
+    ]
+  );
+}
+
+#[test]
+fn status_serializes_to_json() {
+  let mut folder = two_devices();
+  folder.append(&seg(device(1), 0), b"{").unwrap();
+  let status = Store::open(folder, device(1)).unwrap().sync_status();
+  let json = serde_json::to_value(&status).unwrap();
+  for key in ["devices", "missing_assets", "unreadable", "conflicts"] {
+    assert!(json.get(key).is_some(), "{key} in {json}");
+  }
+  assert_eq!(json["devices"][0]["this_device"], true);
+  assert_eq!(json["devices"][0]["torn"][0], seg(device(1), 0));
+  assert_eq!(json["conflict_count"], 0);
 }

@@ -19,6 +19,7 @@ pub mod op;
 pub mod points;
 pub mod segment;
 pub mod state;
+mod status;
 mod storage;
 mod store;
 pub mod text;
@@ -27,6 +28,9 @@ pub use import::{into_ops, ops_for_notebook};
 pub use key::{KeyError, key_between, keys_between};
 pub use op::{Envelope, Op, OrderKey, Patch};
 pub use segment::{ParsedSegment, parse_segment};
+pub use status::{
+  AssetProblem, Conflict, ConflictKind, DeviceStatus, Level, MissingAsset, StatusLine, SyncStatus, Unreadable,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use storage::FsStorage;
 pub use storage::{MemoryStorage, Storage};

@@ -110,6 +110,10 @@ PDF pages are rendered with `oxnote-pdf` while the page is drawn.
 `oxnote insert-pdf <folder> <file.pdf> --page <n or title> [--at x,y]` places the pages of a PDF on a page of a
 notebook folder, stacked downwards from `x,y` (points, default `36,36`), with their text for search.
 
+`oxnote status <folder>` prints what a notebook folder is missing or still syncing: a summary (`in sync (2 devices)`
+or `3 sync problems`), then one line per device (ops read, last seq) and per problem (missing operations, cloud
+placeholders, incomplete or unreadable segments and files, missing or incomplete assets). It exits 0 either way.
+
 `oxnote probe <path>` prints a reader-neutral JSON summary used by the OneNote test harness
 ([tools/onenote-harness](tools/onenote-harness/README.md)), which checks every `.one` reader and writer against
 OfficeIMO and real OneNote.
@@ -125,8 +129,8 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.95 |
 | snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
-| store: OneNote samples round trip, conflict rules, torn/missing segments, unreadable files and cloud placeholders, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
-| `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
+| store: OneNote samples round trip, conflict rules, torn/missing segments, unreadable files and cloud placeholders, sync status, snapshots, 3-replica random convergence | `crates/oxnote-store/tests` | `cargo test` |
+| `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source; `oxnote status` on a folder with a removed asset and a torn segment | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
 | fuzzing the importer, exporters, store log replay, the compact stroke decoder, the stroke builder and PDF opening | `fuzz/` | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
 | ink: builder output for synthetic pen, mouse and tap streams (JSON snapshots), lag bound, thinning error bound, index and lasso against brute force | `crates/oxnote-ink/src`, `crates/oxnote-ink/tests` | `cargo test`; `cargo run --release -p oxnote-ink --example erase_bench` (eraser timing), `--example smoothing` (filter comparison) |
 | editor: commands -> store -> reopen, erase/undo order, lasso drag, text timing and editing, images, PDF insert/replace/delete with annotations, reflow and undo, undo after remote edits, read-only, seeded random undo/redo returning to the exact earlier page | `crates/oxnote-editor/src`, `crates/oxnote-editor/tests` | `cargo test` |
