@@ -477,16 +477,41 @@ impl Viewer {
     let Some(doc) = &mut self.doc else { return };
     let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
     if let Err(e) = result {
-      // the header has little room for the status line: a refused edit opens the sync panel, which says why
       if matches!(e, EditorError::Store(StoreError::OwnLogUnreadable)) {
-        self.sync_open = true;
-        self.redraw = true;
+        self.show_paused(e.to_string());
+      } else {
+        self.status = e.to_string();
+        self.update_sync();
       }
-      self.status = e.to_string();
-      self.update_sync();
     }
     self.apply_delta(cx);
     self.schedule_tick(cx);
+  }
+
+  /// [`Viewer::edit`] for a command that writes: refused before it starts while edits are paused.
+  fn write(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
+    if !self.refuse_paused(cx) {
+      self.edit(cx, f);
+    }
+  }
+
+  /// True (and says why) while this device's own log cannot be read: an edit started now could not be saved, so a
+  /// stroke would vanish at pointer-up. Asks the store, not the cached status, which polls only every 2 s.
+  fn refuse_paused(&mut self, cx: &mut Context<Self>) -> bool {
+    let Some(why) = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())) else {
+      return false;
+    };
+    self.show_paused(why);
+    cx.notify();
+    true
+  }
+
+  /// The header has little room for the status line, so paused edits also open the sync panel, which says why.
+  fn show_paused(&mut self, why: String) {
+    self.status = why;
+    self.sync_open = true;
+    self.redraw = true;
+    self.update_sync();
   }
 
   /// Hands the editor's changes to the canvas: strokes directly, changed blocks by preparing the page again.
@@ -525,6 +550,9 @@ impl Viewer {
   }
 
   fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    if self.refuse_paused(cx) {
+      return;
+    }
     let sample = self.sample(e.position, window);
     if self.tool == Some(Tool::Text) {
       let p = oxnote_core::Point::new(sample.x, sample.y);
@@ -566,6 +594,10 @@ impl Viewer {
     for e in pen.drain() {
       match e {
         PenEvent::Down(kind, sample) => {
+          // refused: the rest of this gesture finds no gesture in the editor and does nothing
+          if self.refuse_paused(cx) {
+            continue;
+          }
           self.inking = true;
           self.edit(cx, |ed| ed.pointer_down(kind, sample));
         }
@@ -586,7 +618,9 @@ impl Viewer {
   fn sync_pen(&self) {
     let Some(pen) = self.host.pen_input() else { return };
     let routed = !self.space && self.tool.is_some_and(|t| t != Tool::Text);
-    let style = self.doc.as_ref().and_then(|d| {
+    let paused = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
+    // no style: the window procedure draws no wet ink for a stroke the editor will refuse
+    let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
       let ink = match self.tool? {
         Tool::Pen => InkTool::Pen,
         Tool::Pencil => InkTool::Pencil,
@@ -607,11 +641,11 @@ impl Viewer {
     let k = &e.keystroke;
     let (ctrl, shift) = (k.modifiers.control || k.modifiers.platform, k.modifiers.shift);
     match (k.key.as_str(), ctrl) {
-      ("enter", false) => self.edit(cx, |e| e.text_enter()),
+      ("enter", false) => self.write(cx, |e| e.text_enter()),
       // GPUI reports space without a key_char on some platforms
-      ("space", false) => self.edit(cx, |e| e.text_insert(" ")),
-      ("backspace", false) => self.edit(cx, |e| e.text_backspace()),
-      ("delete", false) => self.edit(cx, |e| e.text_delete()),
+      ("space", false) => self.write(cx, |e| e.text_insert(" ")),
+      ("backspace", false) => self.write(cx, |e| e.text_backspace()),
+      ("delete", false) => self.write(cx, |e| e.text_delete()),
       ("left", _) => self.edit(cx, |e| e.text_move(Motion::Left, shift)),
       ("right", _) => self.edit(cx, |e| e.text_move(Motion::Right, shift)),
       ("home", _) => self.edit(cx, |e| e.text_move(Motion::Home, shift)),
@@ -619,8 +653,8 @@ impl Viewer {
       ("up", false) => self.text_vertical(false, shift, cx),
       ("down", false) => self.text_vertical(true, shift, cx),
       ("escape", _) => self.edit(cx, |e| e.text_blur()),
-      ("b", true) => self.edit(cx, |e| e.text_toggle_bold()),
-      ("i", true) => self.edit(cx, |e| e.text_toggle_italic()),
+      ("b", true) => self.write(cx, |e| e.text_toggle_bold()),
+      ("i", true) => self.write(cx, |e| e.text_toggle_italic()),
       ("c", true) => {
         if let Some(s) = doc.editor.text_copy() {
           cx.write_to_clipboard(ClipboardItem::new_string(s));
@@ -628,7 +662,7 @@ impl Viewer {
       }
       ("x", true) => {
         let mut cut = None;
-        self.edit(cx, |e| {
+        self.write(cx, |e| {
           cut = e.text_cut()?;
           Ok(())
         });
@@ -638,13 +672,13 @@ impl Viewer {
       }
       ("v", true) => {
         if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
-          self.edit(cx, |e| e.text_paste(&s));
+          self.write(cx, |e| e.text_paste(&s));
         }
       }
       (_, false) => match k.key_char.as_deref() {
         Some(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
           let s = s.to_string();
-          self.edit(cx, |e| e.text_insert(&s));
+          self.write(cx, |e| e.text_insert(&s));
         }
         _ => return false,
       },
@@ -694,6 +728,9 @@ impl Viewer {
 
   /// Asks for an image or a PDF and places it at the top left of the visible area.
   fn prompt_insert(&mut self, cx: &mut Context<Self>) {
+    if self.refuse_paused(cx) {
+      return;
+    }
     let paths = cx.prompt_for_paths(PathPromptOptions {
       files: true,
       directories: false,
@@ -709,6 +746,9 @@ impl Viewer {
 
   /// Reads `paths` in the background and inserts each: PDFs as stacked pages, everything else as an image.
   fn insert_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    if self.refuse_paused(cx) {
+      return;
+    }
     let read = cx.background_executor().spawn(async move {
       paths
         .into_iter()
@@ -890,6 +930,9 @@ impl Viewer {
   /// Delete: PDF pages are hidden with their annotations (undo shows them again), everything else is deleted.
   fn delete_selected(&mut self, cx: &mut Context<Self>) {
     let (mut pages, rest) = self.split_selection();
+    if (!pages.is_empty() || !rest.is_empty()) && self.refuse_paused(cx) {
+      return;
+    }
     pages.sort();
     // consecutive pages of one document become one range
     let mut ranges: Vec<(DocumentId, std::ops::Range<u32>)> = Vec::new();
@@ -915,6 +958,9 @@ impl Viewer {
   /// Replaces the PDF of the selected PDF page with a newer version: matched pages keep their annotations, removed
   /// ones are hidden, new ones are inserted after their predecessor.
   fn prompt_replace_pdf(&mut self, cx: &mut Context<Self>) {
+    if self.refuse_paused(cx) {
+      return;
+    }
     let Some((document, _)) = self.split_selection().0.first().copied() else {
       self.status = "select a PDF page (Lasso) to replace its PDF".into();
       cx.notify();
@@ -1126,9 +1172,9 @@ impl Render for Viewer {
             this.fit_width(window);
             cx.notify();
           }
-          ("z", true) if k.modifiers.shift => this.edit(cx, |e| e.redo().map(|_| ())),
-          ("z", true) => this.edit(cx, |e| e.undo().map(|_| ())),
-          ("y", true) => this.edit(cx, |e| e.redo().map(|_| ())),
+          ("z", true) if k.modifiers.shift => this.write(cx, |e| e.redo().map(|_| ())),
+          ("z", true) => this.write(cx, |e| e.undo().map(|_| ())),
+          ("y", true) => this.write(cx, |e| e.redo().map(|_| ())),
           ("delete" | "backspace", false) => this.delete_selected(cx),
           _ => {}
         }
@@ -1166,8 +1212,12 @@ impl Render for Viewer {
           .child(
             button("replace-pdf", "Replace PDF...").on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
           )
-          .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.undo().map(|_| ())))))
-          .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.edit(cx, |e| e.redo().map(|_| ())))))
+          .child(
+            button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.write(cx, |e| e.undo().map(|_| ())))),
+          )
+          .child(
+            button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.write(cx, |e| e.redo().map(|_| ())))),
+          )
           .when(self.doc.is_some(), |d| {
             let problems = self.sync.as_ref().is_some_and(|s| s.problems() > 0);
             d.child(

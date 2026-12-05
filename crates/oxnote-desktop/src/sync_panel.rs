@@ -1,6 +1,6 @@
 //! What the sync panel shows: the header button's label and one colored row per status line.
 
-use oxnote_store::{Level, SyncStatus};
+use oxnote_store::{Level, Storage, Store, StoreError, SyncStatus};
 
 pub struct PanelRow {
   pub text: String,
@@ -34,10 +34,18 @@ pub fn label(status: Option<&SyncStatus>) -> String {
   }
 }
 
+/// Why an edit may not start: this device's own log cannot be read, so a stroke drawn now could not be saved. `None`
+/// when edits may start (a OneNote import has no store; the editor refuses those edits itself).
+pub fn edit_refusal<S: Storage, C: Storage>(store: Option<&Store<S, C>>) -> Option<String> {
+  store
+    .filter(|s| !s.writable())
+    .map(|_| StoreError::OwnLogUnreadable.to_string())
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_store::{DeviceStatus, Unreadable};
+  use oxnote_store::{DeviceStatus, MemoryStorage, Unreadable};
   use uuid::Uuid;
 
   fn device(this_device: bool) -> DeviceStatus {
@@ -98,6 +106,39 @@ mod tests {
     assert_eq!(rows[1].text, "edits paused: this device's log cannot be read");
     assert_eq!(rows[1].color, 0xe5a50a);
     assert_eq!(label(Some(&s)), "Sync: 1 sync problem");
+  }
+
+  fn store(storage: MemoryStorage, device: Uuid) -> Store<MemoryStorage> {
+    Store::open_with_cache(storage, MemoryStorage::new(), device).unwrap()
+  }
+
+  #[test]
+  fn edits_are_refused_while_the_own_log_is_a_placeholder() {
+    let device = Uuid::new_v4();
+    let mut folder = MemoryStorage::new();
+    folder.put(
+      "oxnote.json",
+      format!(r#"{{"format":1,"notebook":"{}"}}"#, Uuid::new_v4()).into_bytes(),
+    );
+    let mut s = store(folder, device);
+    let op = oxnote_store::Op::CreateSection {
+      id: oxnote_core::SectionId::new(),
+      parent: None,
+      pos: "a0".into(),
+      name: "a".into(),
+      color: None,
+    };
+    s.apply(vec![op], 1).unwrap();
+    assert_eq!(edit_refusal(Some(&s)), None);
+    assert_eq!(edit_refusal::<MemoryStorage, MemoryStorage>(None), None);
+
+    let mut folder = s.storage().clone();
+    folder.put(&format!("log/{device}/.00000001.jsonl.icloud"), b"bplist00".to_vec());
+    let paused = store(folder, device);
+    assert_eq!(
+      edit_refusal(Some(&paused)).as_deref(),
+      Some("this device's log cannot be read right now, edits are paused until it can")
+    );
   }
 
   #[test]
