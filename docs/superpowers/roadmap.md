@@ -95,7 +95,8 @@ OneNote itself is the oracle: `tools/onenote-harness` with `--onenote` on a Wind
 
 ### M9-1 Page without title and images, ink bunched in the top left corner
 
-Status: needs check (the user re-tests the page on Windows with a current release build).
+Status: done (`944cc69`; the user confirmed the page on a release build of `2095964`, 2026-12-05; the remaining
+differences are M9-5).
 
 Report: one page of P2 rendered without its title/date line and without its two images, with all ink drawn in the top
 left corner and outline text missing.
@@ -151,6 +152,25 @@ Status: open (low priority).
 While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine). Find
 out whether they are misplaced and fix if so, with a synthetic fixture.
 
+### M9-5 Page header and overall look still differ from OneNote
+
+Status: open.
+
+Report (user, side-by-side of P2 page 1.1, OneNote vs desktop release on Windows at 125 % display scale, 2026-12-05):
+content positions match (ink, images and text keep the same proportions to each other), but the page as a whole
+does not look like OneNote:
+- page header: OneNote draws the title in a lighter, relatively smaller font (title width is ~0.82 of the image
+  width in OneNote, ~0.94 in oxnote), a long localized date ("Tuesday, 16 September 2025" in the system language)
+  with the time set apart, and a rule under the title only; oxnote uses `YYYY-MM-DD HH:MM` (decision of 2026-12-05,
+  revisit) and a different font;
+- the whole page looked about 0.65 times as large as OneNote's: unclear whether the two windows had different zoom
+  levels or oxnote's zoom 100 % is not OneNote's 100 % at this display scale (to measure);
+- the rule/grid background is missing (M9-2), stroke width differs (M9-3), a single-point stroke (a dot) is drawn
+  larger than OneNote's.
+
+Done when: the same page at the same zoom matches OneNote's header (font, size, date format, rule) and scale, checked
+side by side on Windows; a golden test for the header.
+
 ## M10 Canvas UX
 
 Status: open. Goal: pen, touch, zoom, scroll and rendering feel like OneNote on real devices (Windows tablet with a
@@ -187,6 +207,24 @@ and pen tests that fail on the old code). Injected end-to-end on Windows: finger
 pans; pinch 80 -> 160 %; palm gives exactly one stroke.
 
 Left: real pen hover/palm rejection with the user, clicking the desktop toggle, a release build check.
+
+Real-device check 2026-12-05 (release `2095964`): the hand tool was selected, so the first finger panned and the
+S Pen panned too. Works as designed, but the design is wrong for pen users: M10-6. Pen hover and palm rejection are
+still to check once M10-6 lets the pen draw.
+
+### M10-6 Pen always writes; tools need no switching between pen and finger
+
+Status: open (needs a design decision with the user before a spec).
+
+Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
+finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
+intuitive as GoodNotes (OneNote's way is close, but the user does not fully like it): the pen always writes with the
+current writing tool, fingers navigate, without switching tools.
+
+To decide: what the hand tool means then (finger/mouse only?), what the mouse does, the default tool, how the
+"Touch: draw/pan" toggle and M10-3's "fingers draw until a pen is seen" rule fit in, and what about OneNote's model the
+user dislikes. Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
+
 
 ### M10-4 Pen latency and frame time on huge pages
 
