@@ -37,9 +37,11 @@ tracker: read this file instead, and change it in the same commit as the work.
 | M11 Tooling | open | none yet (items below) |
 | M12 Sync follow-ups | open | none yet (items below) |
 | M13 Import coverage | open, after M9 | none yet (items below) |
+| M14 Memory and loading | open | none yet (items below) |
 
 Suggested order: M11 (small; makes every later tester build traceable), M9 and M10 (both driven by
-user feedback on real devices), M12, M13; M7 when a Mac is available. M9 has more items than one milestone holds:
+user feedback on real devices), M14 (with M10-4), M12, M13; M7 when a Mac is available; bug M10-8 first.
+M9 has more items than one milestone holds:
 its plan splits it (look first: M9-2, M9-3, M9-5, M9-6).
 
 ## Closed milestones
@@ -253,7 +255,7 @@ still to check once M10-6 lets the pen draw.
 
 ### M10-6 Pen always writes; tools need no switching between pen and finger
 
-Status: open (needs a design decision with the user before a spec).
+Status: open (design decided by the user 2026-12-05, ready for the M10 spec).
 
 Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
 finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
@@ -265,7 +267,7 @@ User decisions (2026-12-05):
   fingers draw only when the user switches that on.
 - The hand tool stays: without a pen the finger must be able to draw and pan, without touch the mouse must.
 
-Proposed start mode (asked by the user, not yet confirmed): pen mode (GoodNotes rules) when the platform says a pen is
+Start mode (confirmed by the user 2026-12-05): pen mode (GoodNotes rules) when the platform says a pen is
 expected or this device has seen a pen before (the persisted flag from M10-3); otherwise finger and mouse draw with
 the selected tool and the hand pans. Platform signals: Windows `GetSystemMetrics(SM_DIGITIZER)` has
 `NID_INTEGRATED_PEN`/`NID_EXTERNAL_PEN` (the test laptop reports `0xC5`: integrated pen + touch, 10 touch points;
@@ -275,6 +277,21 @@ first pen event (hover or contact) always switches to pen mode; an explicit choi
 The hand tool then applies to finger and mouse only, never to the pen.
 Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
 
+
+### M10-8 Ink on the right of two side-by-side PDF printouts is drawn on the left one
+
+Status: open (bug, fix first).
+
+Report (user, Windows, before 2026-12-05): two PDF printouts side by side on one page; ink written on the right one
+is drawn on the left one once the pen lifts (wet ink was in the right place). The eraser still hits the stroke at its
+original position, so stored geometry and rendering disagree.
+
+Expected: ink stays exactly where it was written, on every PDF page and printout, after pen up, after reload, on
+desktop and web; erasing, lasso and rendering use the same position.
+
+Verify: a regression test that fails on the old code (two side-by-side printouts, also of the same PDF asset, ink on
+the right one, checked through the anchoring code and a golden or hit-test round trip); root cause recorded in the
+commit.
 
 ### M10-4 Pen latency and frame time on huge pages
 
@@ -391,7 +408,8 @@ the M10-4 benchmark.
 Verify: a CI test (Linux, Xvfb) that starts the app with the channel, draws a stroke and checks the store; a test that
 a wrong token is refused.
 
-Optional, needs the user's OK (new tools): line coverage with `cargo-llvm-cov` (reported, not gated); a spelling check.
+Approved by the user (2026-12-05, test tooling only): line coverage with `cargo-llvm-cov` (reported, not gated) and a
+spelling check on docs and identifiers.
 
 ## M12 Sync follow-ups
 
@@ -470,3 +488,37 @@ Status: open.
 
 Problem: a password-protected section is not recognised. Expected: it is reported by name in the CLI, desktop and web
 and the rest of the notebook imports; no attempt to decrypt. Verify: a self-made protected sample (publishable).
+
+## M14 Memory and loading
+
+Status: open. Goal: a large notebook uses memory like OneNote (about 300 MB with several notebooks open) without
+giving up render and input latency, open speed, or smooth scrolling, also very fast scrolling on huge pages.
+
+### M14-1 Memory budget: load what is visible, keep what is cheap
+
+Status: open.
+
+Report (user, Windows, 2026-12-05): opening the P2 notebook (one section, 105 pages, 464 assets) took the desktop app
+above 1 GB of RAM; OneNote stays around 300 MB with several notebooks open.
+
+Approach:
+- Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
+  decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)
+  with a heap profiler on Linux and the process counters on Windows. No fix before the numbers say where it goes.
+- Only the open page's content is in memory, plus neighbours prefetched in the background; other pages keep only what
+  lists and search need. Parser data is dropped after import.
+- Images and PDF tiles: compressed bytes stay on disk (read or mapped on demand); decoded pixels at the displayed
+  resolution only (mip levels), in a cache with a byte budget and LRU eviction, CPU and GPU separately.
+- Ink: compact storage (no per-point heap objects); GPU buffers for visible regions only, via a spatial index, so
+  memory and frame time do not grow with page size (shared with M10-4).
+- Scrolling: decoding and uploads never block a frame; prefetch follows scroll direction and speed; while content is
+  not ready a lower level (smaller mip, cached thumbnail) is drawn, never an empty hole when avoidable and never a
+  stall.
+
+Expected: P2 open and scrolled through stays under a budget fixed after the measurement (target: OneNote's order of
+magnitude, under 300 MB); no frame over 16.7 ms p99 while scrolling or flinging a huge page; open-to-first-page time
+not worse than today.
+
+Verify: a CI benchmark on a large synthetic notebook (many pages, images, PDF pages, ink) that records peak memory and
+frame times while scripted scrolling (M11-5 automation channel on desktop, CDP on the web) and fails above the budget;
+P2 measured locally on Windows with the release build before and after.
