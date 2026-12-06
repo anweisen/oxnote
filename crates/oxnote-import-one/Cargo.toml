@@ -22,3 +22,6 @@ onenote_parser = { workspace = true, features = ["native-fs"] }
 [dev-dependencies]
 oxnote-export.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

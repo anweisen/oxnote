@@ -99,3 +99,9 @@ fn unreadable_tracked_file_is_reported_and_deleted_one_is_noted() {
   );
   std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn layers_pass_on_workspace() {
+  let metadata = xtask::layers::metadata(&repo_root()).unwrap();
+  assert_eq!(xtask::layers::check(&metadata), Vec::<String>::new());
+}

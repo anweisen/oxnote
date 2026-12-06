@@ -21,3 +21,6 @@ uuid = { workspace = true, features = ["js"] }
 oxnote-canvas.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

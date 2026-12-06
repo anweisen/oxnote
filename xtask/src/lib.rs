@@ -1,6 +1,7 @@
 //! The repository gate behind `cargo xtask`; see `docs/superpowers/specs/2026-12-06-m11-tooling-design.md`.
 
 pub mod files;
+pub mod layers;
 pub mod private_names;
 pub mod text;
 

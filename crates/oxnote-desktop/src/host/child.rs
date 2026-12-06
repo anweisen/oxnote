@@ -8,6 +8,10 @@
 //! mouse otherwise (the hand and text tools), are posted to the GPUI window with its coordinates.
 //!
 //! [`InputRouter`]: oxnote_editor::route::InputRouter
+#![allow(
+  unsafe_code,
+  reason = "Win32 FFI: window procedure, pointer input, raw handle for the wgpu surface"
+)]
 
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;

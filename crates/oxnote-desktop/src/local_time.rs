@@ -1,4 +1,5 @@
 //! The local time zone for the page header's date ([`oxnote_canvas::CanvasOptions::utc_offset`]).
+#![allow(unsafe_code, reason = "Win32 time zone conversion FFI")]
 
 /// Minutes to add to UTC for local time at `unix_ms`, with the daylight-saving rule of that date.
 #[cfg(windows)]

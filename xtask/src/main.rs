@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtask::{Finding, files, private_names, text};
+use xtask::{Finding, files, layers, private_names, text};
 
-const USAGE: &str = "usage: cargo xtask <ci|fmt|text|private-names>";
+const USAGE: &str = "usage: cargo xtask <ci|fmt|text|private-names|layers>";
 
 fn main() -> ExitCode {
   let args: Vec<String> = std::env::args().skip(1).collect();
@@ -14,6 +14,7 @@ fn main() -> ExitCode {
     Some("fmt") => fmt(&root),
     Some("text") => text_check(&root),
     Some("private-names") => private_names_check(&root),
+    Some("layers") => layers_check(&root),
     _ => {
       eprintln!("{USAGE}");
       return ExitCode::from(2);
@@ -37,6 +38,7 @@ fn ci(root: &Path) -> bool {
     ("test", test),
     ("text", text_check),
     ("private-names", private_names_check),
+    ("layers", layers_check),
   ];
   for (name, check) in checks {
     if !check(root) {
@@ -146,4 +148,22 @@ fn private_names_check(root: &Path) -> bool {
     findings.extend(private_names::check(p, b"", &patterns));
   }
   report("private-names", &findings)
+}
+
+fn layers_check(root: &Path) -> bool {
+  let metadata = match layers::metadata(root) {
+    Ok(m) => m,
+    Err(e) => {
+      println!("layers: error: {e}");
+      return false;
+    }
+  };
+  let violations = layers::check(&metadata);
+  for v in &violations {
+    println!("layers: {v}");
+  }
+  if !violations.is_empty() {
+    println!("layers: {} violation(s)", violations.len());
+  }
+  violations.is_empty()
 }

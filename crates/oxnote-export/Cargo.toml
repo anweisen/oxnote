@@ -11,3 +11,6 @@ license.workspace = true
 oxnote-core.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true
+
+[lints]
+workspace = true

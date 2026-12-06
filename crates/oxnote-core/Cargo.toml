@@ -18,3 +18,6 @@ uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true
