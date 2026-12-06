@@ -21,6 +21,7 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-web` | The web viewer's wasm side (wasm32 only): a `Viewer` that `web/main.js` drives (open, tree, editing, text boxes, insert, save) and a `PdfRenderer` for the PDF tile worker. See [Web viewer](#web-viewer). |
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 | `crates/oxnote-buildinfo` | Version, git commit (`-dirty` with uncommitted changes) and build profile of the running binary; `OXNOTE_BUILD_COMMIT` overrides git, no git gives `unknown`. |
+| `xtask` | Repository checks behind `cargo xtask` (alias in `.cargo/config.toml`); not shipped. |
 
 Planned: a SwiftUI shell on iPad.
 
@@ -84,8 +85,9 @@ Rust 1.95 or newer (edition 2024).
 ```sh
 cargo build
 cargo test                                   # unit tests plus integration tests on testdata/
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo xtask ci                               # the gate: fmt, clippy, tests, text, private names
+cargo xtask text                             # tracked text files: no em dash, curly quotes, BOM or CR
+cargo xtask private-names                    # patterns from $OXNOTE_PRIVATE_NAMES or the gitignored .private-names
 
 sh scripts/fetch-testdata.sh                 # optional: more samples into testdata/fetched/ (add --large for 270 MB)
 
@@ -144,6 +146,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | build info: describe and title formats, `oxnote --version`, desktop title and `--version` | `crates/oxnote-buildinfo/src`, `crates/oxnote-cli/tests/version_cli.rs`, `crates/oxnote-desktop/src/main.rs` | `cargo test` |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
+| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask` |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "xtask"]
 exclude = ["spikes"]
 
 [workspace.package]
@@ -16,7 +16,6 @@ wasm-bindgen-futures = "0.4.80"
 web-sys = "0.3.107"
 yrs = "0.28.2"
 oxnote-core = { path = "crates/oxnote-core" }
-oxnote-web = { path = "crates/oxnote-web" }
 oxnote-import-one = { path = "crates/oxnote-import-one" }
 oxnote-export = { path = "crates/oxnote-export" }
 oxnote-store = { path = "crates/oxnote-store" }

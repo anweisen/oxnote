@@ -1,2 +1,5 @@
+* text=auto eol=lf
+*.bat eol=crlf
+*.cmd eol=crlf
 # generated PDF fixtures have no NUL byte, so git would treat them as text and convert line endings on Windows
 *.pdf binary

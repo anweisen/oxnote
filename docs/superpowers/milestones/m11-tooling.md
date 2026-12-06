@@ -40,7 +40,7 @@ Verify: CI green; a deliberately new-lint toolchain bump on a branch fails only 
 
 ### M11-3 One gate for CI, hooks and agents
 
-Status: open.
+Status: in progress.
 
 Problem: style and privacy rules live in `CLAUDE.md` and are checked by memory (one em dash already slipped into
 `docs/research/`), crate layering is a convention, and parsing crates may `unwrap` on untrusted bytes.

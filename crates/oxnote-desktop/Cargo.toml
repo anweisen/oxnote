@@ -11,7 +11,7 @@ license.workspace = true
 [features]
 # GPUI on Linux needs wayland/x11/xkbcommon/fontconfig dev libraries, so it is opt-in there;
 # Windows and macOS always build the app
-linux-gui = ["dep:gpui", "dep:gpui_platform", "gpui_platform/wayland", "gpui_platform/x11"]
+linux-gui = ["dep:gpui", "dep:gpui_platform", "dep:pollster", "gpui_platform/wayland", "gpui_platform/x11"]
 
 [dependencies]
 oxnote-core.workspace = true
@@ -24,14 +24,15 @@ oxnote-buildinfo.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
 wgpu.workspace = true
-pollster.workspace = true
 image.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+pollster.workspace = true
 gpui = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+pollster = { workspace = true, optional = true }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", optional = true }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", default-features = false, optional = true }
 
