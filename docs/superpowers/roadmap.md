@@ -370,7 +370,7 @@ run; `gh attestation verify` passes on a downloaded artifact.
 
 ### M11-2 Reproducible toolchain and hardened CI
 
-Status: open.
+Status: done (2026-12-06).
 
 Problem: CI follows floating stable, so a new lint can fail a commit that changed nothing; actions run by mutable tags;
 jobs have no time limit; superseded pushes keep running.
