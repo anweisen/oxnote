@@ -1,7 +1,7 @@
 //! The platform-independent editing session of oxnote: a [`Editor`] owns a notebook [`Store`] (or a read-only
 //! notebook), the open page, the tool, the selection and the undo history. Hosts feed pointer samples, keys and the
 //! clock; the editor turns them into store operations and reports what to redraw as [`PageDelta`]s.
-//! Design: `docs/superpowers/specs/m4-editor.md`.
+//! Design: `docs/superpowers/specs/2026-12-04-m4-editor-design.md`.
 //!
 //! [`Store`]: oxnote_store::Store
 

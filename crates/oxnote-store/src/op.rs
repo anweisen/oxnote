@@ -1,4 +1,4 @@
-//! The operation vocabulary written to the logs, see `docs/superpowers/specs/m2-store.md`.
+//! The operation vocabulary written to the logs, see `docs/superpowers/specs/2026-12-04-m2-store-design.md`.
 
 use oxnote_core::{
   Anchor, Asset, Block, BlockContent, BlockId, Color, PageId, PdfDocument, Point, SectionGroupId, SectionId, Size,

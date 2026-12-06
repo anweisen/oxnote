@@ -1,5 +1,5 @@
 //! Compact encoding of a stroke's points: one base64url string per stroke instead of a JSON object per point.
-//! Layout in `docs/superpowers/specs/m2-store.md` ("Compact strokes").
+//! Layout in `docs/superpowers/specs/2026-12-04-m2-store-design.md` ("Compact strokes").
 //!
 //! Values are steps on the grid of [`oxnote_core::ink::quant`]; [`encode`] snaps points onto it, so
 //! `decode(encode(p)) == p.canonical()`. [`decode`] accepts only what [`encode`] produces (no overlong varints, no

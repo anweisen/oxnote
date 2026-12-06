@@ -8,7 +8,7 @@ All three are MIT licensed, which `deny.toml` allows. The throwaway benchmark is
 
 Since M2 a text block's content is replaced as a whole (`update_block`, last writer wins): two devices typing into
 the same box at the same time lose one side. M6 asks for per-character merging. Constraints from the store
-(`docs/superpowers/specs/m2-store.md`): every change is an append-only log line per device, devices merge in any
+(`docs/superpowers/specs/2026-12-04-m2-store-design.md`): every change is an append-only log line per device, devices merge in any
 order, no server, the web viewer (wasm) must stay small, and ink and structure already merge well with the own op
 log. So the library only has to merge the text inside one block; its updates would travel as an op such as
 `text_update { block, update }` in the existing log.

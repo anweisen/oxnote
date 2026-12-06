@@ -1,4 +1,4 @@
-//! One test per conflict rule of the spec (`docs/superpowers/specs/m2-store.md`, "Conflict rules").
+//! One test per conflict rule of the spec (`docs/superpowers/specs/2026-12-04-m2-store-design.md`, "Conflict rules").
 
 mod common;
 
@@ -413,7 +413,7 @@ fn a_stroke_moved_while_erased_elsewhere_stays_erased() {
   assert_eq!(restart(&b).notebook(), b.notebook());
 }
 
-// Conflicts reported in the sync status (M6, `docs/superpowers/specs/m6-sync-status.md`).
+// Conflicts reported in the sync status (M6, `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md`).
 
 fn retitle(id: PageId, title: &str) -> Op {
   Op::UpdatePage {

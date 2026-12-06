@@ -1,5 +1,6 @@
 //! oxnote's notebook folder: per-device append-only operation logs, content-addressed assets and a deterministic
-//! merge, safe inside any synced folder. Format and merge rules: `docs/superpowers/specs/m2-store.md`.
+//! merge, safe inside any synced folder. Format and merge rules:
+//! `docs/superpowers/specs/2026-12-04-m2-store-design.md`.
 //!
 //! ```text
 //! <name>.oxnote/

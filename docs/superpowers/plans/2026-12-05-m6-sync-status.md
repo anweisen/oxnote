@@ -13,8 +13,8 @@ instead of failing, a `seen` frontier in the log envelope lets replay tell concu
 **Tech Stack:** Rust (`oxnote-store`, `oxnote-cli`, `oxnote-desktop` on GPUI, `oxnote-web` on wasm32), plain JS,
 Playwright 1.65.0 (test tooling).
 
-**Spec:** `docs/superpowers/specs/m6-sync-status.md` (decisions, API, exact rules); format and merge rules:
-`docs/superpowers/specs/m2-store.md`. Repo rules: `CLAUDE.md`.
+**Spec:** `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md` (decisions, API, exact rules); format and
+merge rules: `docs/superpowers/specs/2026-12-04-m2-store-design.md`. Repo rules: `CLAUDE.md`.
 
 ## Global Constraints
 
@@ -63,8 +63,8 @@ image `oxnote-gui-dev` (helpers `gui.sh`, `e2e/act.sh`, `e2e/run.sh` from the ma
 needs `DOCKER_HOST=tcp://127.0.0.1:2376` and `--dns 1.1.1.1`; test data must sit under the home directory the image
 mounts). Build there with `cargo build -p oxnote-desktop --features linux-gui`; `act.sh <notebook> <outdir>
 <actions>` drives the app with xdotool lines and `shot NAME` screenshots. The web test runs in
-`mcr.microsoft.com/playwright:v1.65.0-noble` exactly as in `docs/superpowers/plans/m8-web-finish.md` (Verification on a
-Linux dev machine).
+`mcr.microsoft.com/playwright:v1.65.0-noble` exactly as in `docs/superpowers/plans/2026-12-05-m8-web.md`
+(Verification on a Linux dev machine).
 
 ---
 
@@ -146,7 +146,8 @@ Linux dev machine).
 - Modify: `crates/oxnote-store/src/op.rs` (`Envelope.seen`), `crates/oxnote-store/src/store.rs` (write `seen`, feed
   the tracker in `apply_sorted`), `crates/oxnote-store/src/status.rs` (fill conflicts, Info lines)
 - Create: `crates/oxnote-store/src/conflict.rs` (`ConflictTracker`)
-- Modify: `docs/superpowers/specs/m2-store.md` (envelope field `seen` and the conflict report under "Operation log")
+- Modify: `docs/superpowers/specs/2026-12-04-m2-store-design.md` (envelope field `seen` and the conflict report
+  under "Operation log")
 - Test: `crates/oxnote-store/tests/conflicts.rs`, `crates/oxnote-store/tests/convergence.rs`
 
 **Interfaces:**
@@ -241,8 +242,9 @@ Linux dev machine).
 ### Task 6: Docs and closing M6
 
 **Files:**
-- Modify: `docs/superpowers/specs/m6-sync-status.md` (status done, any decision changed during the work),
-  `docs/superpowers/specs/m2-store.md` ("Out of scope for M2" points at the M6 spec), `README.md` (Tests and CI rows:
+- Modify: `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md` (status done, any decision changed during the
+  work), `docs/superpowers/specs/2026-12-04-m2-store-design.md` ("Out of scope for M2" points at the M6 spec),
+  `README.md` (Tests and CI rows:
   partial folders, sync status, conflicts; CLI `status`), `CLAUDE.md` (files table: `m6-sync-status.md`, read when
   touching sync status, placeholders, conflicts; Decisions: one line for `seen` and conflict reporting)
 
@@ -251,8 +253,9 @@ Linux dev machine).
   main --limit 5`); every spec Tests bullet has a test; milestone text items are covered or listed as out of scope
   (relay, iOS file coordination in M7).
 - [ ] **Step 3: Commit and push.** `docs(store): close m6`
-- [ ] **Step 4:** Close milestone 6 after CI is green: set M6 to `closed` in `docs/superpowers/roadmap.md`. The milestone goal names "Evaluate Automerge vs Loro": answered by `docs/research/text-crdt.md`
-  (Yrs chosen); say so in the closing report.
+- [ ] **Step 4:** Close milestone 6 after CI is green: set M6 to `closed` in
+  `docs/superpowers/milestones/m6-sync-status.md` and `docs/superpowers/roadmap.md`. The milestone goal names
+  "Evaluate Automerge vs Loro": answered by `docs/research/text-crdt.md` (Yrs chosen); say so in the closing report.
 
 ## Needs user approval
 

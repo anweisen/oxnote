@@ -231,7 +231,7 @@ pub fn notebook_id_in<S: Storage>(storage: &S) -> Result<NotebookId, StoreError>
   Ok(header.notebook)
 }
 
-/// A notebook folder opened by one device. See `docs/superpowers/specs/m2-store.md`.
+/// A notebook folder opened by one device. See `docs/superpowers/specs/2026-12-04-m2-store-design.md`.
 ///
 /// `C` is the optional snapshot cache: a local, unsynced place such as a cache directory (snapshots never go into
 /// the notebook folder, where every device would sync every other device's copy).

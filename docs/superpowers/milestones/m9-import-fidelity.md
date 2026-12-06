@@ -1,0 +1,137 @@
+# M9 Import fidelity
+
+Status: open. Goal: imported OneNote pages look like they do in OneNote: titles, images, ink, text and page backgrounds
+at their real positions and sizes. Every fix ships a regression test on a publishable or synthetic fixture; private
+samples (P1, P2) are local checks only (`OXNOTE_PRIVATE_P2`, see `crates/oxnote-import-one/tests/fixtures.rs`).
+OneNote itself is the oracle: `tools/onenote-harness` with `--onenote` on a Windows machine with OneNote.
+
+Spec: none.
+Plan: none.
+
+### M9-1 Page without title and images, ink bunched in the top left corner
+
+Status: done (`944cc69`; the user confirmed the page on a release build of `2095964`, 2026-12-05; the remaining
+differences are M9-5).
+
+Report: one page of P2 rendered without its title/date line and without its two images, with all ink drawn in the top
+left corner and outline text missing.
+
+Findings: the symptom came from a stale debug build from before the M3 canvas; current `main` renders the page
+correctly (desktop release, `oxnote render`, web) and `private_sample_p2` passes. Fixed on the way:
+- title and created date drawn by the canvas as a OneNote-style header (`e2fb393`, `5f7c278`; decision in
+  `CLAUDE.md`, numbers in `specs/2026-12-04-m3-viewer-design.md`);
+- ink container offsets covered by tests (`a98f359`);
+- a cached snapshot of another import of the same notebook could be loaded: snapshots are validated by the segment
+  tail hash (`9436fc3`);
+- printout PDF pages get their size from the PDF instead of being drawn at full size into a smaller box (`85f374a`);
+- images are drawn at their layout box like OneNote (`944cc69`; matches OneNote for 343 of 343 images on P1/P2).
+Folders imported before these commits keep the old sizes until re-imported.
+
+Done when: the user confirms the page on a current build.
+
+### M9-2 Page backgrounds (rule lines, grid) pixel-perfect like OneNote
+
+Status: open.
+
+Problem: OneNote pages can have a background: rule lines or a grid in several sizes and colours, an optional margin
+line, a page colour. oxnote ignores it. Handwriting is aligned to these lines, so any offset or spacing difference
+makes every handwritten page look wrong.
+
+Scope:
+- Importer: read type, spacing, colour, margin line and page colour from `.one` in `oxnote-import-one`, store them on
+  the page in the oxnote format (format change: follow `specs/2026-12-04-m2-store-design.md` rules, stay backward compatible).
+- Canvas (desktop + web): draw them under the ink with OneNote's exact spacing, origin and line width at every zoom.
+- Verify against OneNote on Windows (harness oracle, side-by-side screenshots of the same page) for every pattern
+  OneNote offers, including pages with ink written on the lines.
+- Tests: one importer test per pattern (public or synthetic fixture), a golden render test.
+
+### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
+
+Status: open.
+
+Problem (seen on Windows with a real pen): at low zoom handwriting has jagged edges, and stroke width as a function of
+pressure looks different from OneNote. Imported ink must look like OneNote: same width curve, same smoothing,
+anti-aliased at every zoom.
+
+Scope:
+- Compare oxnote and OneNote on the same imported page at several zoom levels (harness oracle on Windows).
+- Anti-aliasing in the stroke shader (MSAA or analytic AA); pressure-to-width mapping for imported and new ink.
+- Tests: golden for thin anti-aliased strokes at low zoom; a test for the imported pressure-to-width mapping.
+- Note: `onenote_parser` gives x/y only for imported ink (no pressure; see `CLAUDE.md` Gotchas), so imported width
+  comes from the stroke's drawing attributes until M9-6.
+- Joint darkening (found 2026-12-05): each stroke is drawn as overlapping capsules with normal alpha blending, so
+  wherever coverage or alpha is below 1 (thin ink at low zoom, translucent pens) every joint is blended twice and the
+  line looks beaded. Expected: each pixel gets the coverage of a stroke once (max within a stroke, normal blending
+  between strokes), e.g. a per-stroke stencil or depth test, or one tessellated ribbon per stroke with an analytic AA
+  fringe. Pick by measurement on the M10-4 large page; keep instancing.
+- Blending space: compare sRGB and linear blending of the AA edge against OneNote (it changes the perceived weight of
+  thin strokes); match the oracle.
+- Pressure curve: one function (floor, gamma) shared by live and imported ink, desktop and web, fitted to pressure
+  ramps written in OneNote and decoded via M9-6; raw device ranges from the M10-5 log checked first, since a driver
+  can compress them. A user sensitivity setting can follow in M10.
+- Tests: goldens of a long thin curved stroke at 25 % zoom and a 50 %-alpha stroke that measure alpha along the centre
+  line (near constant) instead of relying on the per-channel tolerance; a unit test that width is monotonic and finite
+  at pressures 0, 0.1, 0.25, 0.5, 0.75, 1.
+
+### M9-4 Images not matched by position against OneNote
+
+Status: open (low priority).
+
+While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine). Find
+out whether they are misplaced and fix if so, with a synthetic fixture.
+
+### M9-5 Page header and overall look still differ from OneNote
+
+Status: open.
+
+Report (user, side-by-side of P2 page 1.1, OneNote vs desktop release on Windows at 125 % display scale, 2026-12-05):
+content positions match (ink, images and text keep the same proportions to each other), but the page as a whole
+does not look like OneNote:
+- page header: OneNote draws the title in a lighter, relatively smaller font (title width is ~0.82 of the image
+  width in OneNote, ~0.94 in oxnote), a long localized date ("Tuesday, 16 September 2025" in the system language)
+  with the time set apart, and a rule under the title only; oxnote uses `YYYY-MM-DD HH:MM` (decision of 2026-12-05,
+  revisit) and a different font;
+- the whole page looked about 0.65 times as large as OneNote's: unclear whether the two windows had different zoom
+  levels or oxnote's zoom 100 % is not OneNote's 100 % at this display scale (to measure);
+- the rule/grid background is missing (M9-2), stroke width differs (M9-3), a single-point stroke (a dot) is drawn
+  larger than OneNote's.
+
+Done when: the same page at the same zoom matches OneNote's header (font, size, date format, rule) and scale, checked
+side by side on Windows; a golden test for the header.
+
+### M9-6 Imported ink keeps pressure and OneNote's stroke flags
+
+Status: open.
+
+Problem: OneNote stores per-point pressure (and on some pens tilt) as extra dimensions of the ink path, plus per-stroke
+flags: fit to curve, anti-aliased, ignore pressure, raster operation. `onenote_parser` parses the flags and the
+dimension list but exposes only x/y, so imported handwriting has a constant width, no taper and no smoothing hint.
+
+Expected:
+- Upstream first (importer decision in `CLAUDE.md`): a PR to `onenote_parser` that exposes every path dimension
+  generically (id, unit, resolution, lower and upper limit, values), not only pressure, plus the four flags; then
+  move the pin. A narrow fork only if upstream stalls.
+- Imported strokes use the same ink model as live ink: raw pressure normalised by the dimension's limits, absent when
+  the stroke ignores pressure; units from the dimension record. Width is computed at render time from the style and
+  pressure (never baked into the points), so tuning the curve (M9-3) needs no re-import.
+- Fit-to-curve strokes are drawn as a smooth curve through the stored points at render time (centripetal
+  Catmull-Rom or an equivalent: no cusps, no overshoot loops on sharp turns); the stored points stay raw.
+- Folder format: new fields optional, older folders load unchanged (`specs/2026-12-04-m2-store-design.md` rules).
+
+Verify: parser and importer unit tests on synthetic paths (3 dimensions, ignore-pressure, unknown extra dimension);
+a property test that the fitted curve passes through every stored point and stays inside a small band around the
+polyline; a probe snapshot with pressure on a public sample with ink; the harness oracle on Windows at 100 % and
+400 % on a page written with a pressure pen.
+
+### M9-7 Stroke width of resized ink drawings
+
+Status: open.
+
+Problem: when an ink drawing was resized in OneNote, its points are scaled on import but its pen width is not, so
+resized handwriting looks too thin or too thick.
+
+Expected: widths match OneNote. The rule (uniform factor, geometric mean of x and y scale, or no width scaling at all)
+is measured with the oracle, not assumed; non-uniform scaling is covered.
+
+Verify: oracle on drawings resized to 50 %, 200 % and non-uniformly (2:1), plus the fetched scaled-ink sample; an
+importer test asserting the measured width ratio.

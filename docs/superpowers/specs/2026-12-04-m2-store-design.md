@@ -56,7 +56,7 @@ real OneNote first.
   reported (warning and sync status; a placeholder in this device's own log pauses edits); once the real file is
   there the placeholder is ignored. Other dot files stay ignored. A file that exists but cannot be read (any I/O error
   but not found) is skipped the same way and read again on the next refresh; only `oxnote.json` fails the open. Rules:
-  `docs/superpowers/specs/m6-sync-status.md`.
+  `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md`.
 
 ## Operation log
 
@@ -276,5 +276,5 @@ write); `--no-cache` does neither.
 
 Garbage collection of logs and unreferenced assets, encryption, per-character text merging, file watching (the shells
 call `refresh`), and a relay. Per-character text merging (Yrs, `docs/research/text-crdt.md`), partially synced folders
-and the sync status came in M6: `docs/superpowers/specs/m6-sync-status.md`, which also lists what is still out of
+and the sync status came in M6: `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md`, which also lists what is still out of
 scope (garbage collection, encryption, the relay, iOS file coordination).

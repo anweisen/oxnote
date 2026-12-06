@@ -1,0 +1,137 @@
+# M10 Canvas UX
+
+Status: open. Goal: pen, touch, zoom, scroll and rendering feel like OneNote on real devices (Windows tablet with a
+pen, browsers). Every item covers desktop and web. Real-device checks happen on the Windows machine with the user;
+automated tests use injected input (desktop) and CDP touch/pen in `web/test/smoke.js` (web).
+
+Spec: none.
+Plan: none.
+
+### M10-1 Continuous zoom
+
+Status: open.
+
+Problem: zoom moves in hard steps. Expected: continuous zoom like OneNote: pinch on touch screens and trackpads,
+Ctrl+wheel with smooth deltas (high-resolution wheel, precision touchpad), anchored at the cursor or pinch centre.
+Overlaps with the pinch from M10-3 (reuse it).
+
+### M10-2 Scrolling bounded to the page content
+
+Status: open.
+
+Problem: pan and scroll are unbounded; the page can be moved far away from any content. Expected like OneNote: no
+scrolling above or left of the page origin beyond a small margin; right and down limited to the content extent plus a
+margin; the page still grows when writing near the edge.
+
+### M10-3 Touch pans while the pen draws; mouse and touch draw without a pen
+
+Status: needs check (real pen on Windows with the user).
+
+Expected (like OneNote): once a pen has been used, one finger pans and two fingers zoom while the pen draws; without a
+pen, mouse and finger draw with the selected tool; an explicit "draw with touch" toggle; a palm on the screen while
+writing creates no stroke and does not interrupt the pen stroke.
+
+Done: `550e1cf` desktop (router `oxnote-editor/src/route.rs`, WM_POINTER touch in `host/child.rs`, toolbar toggle
+"Touch: draw/pan", setting persisted per user), `a3fbda3` web (`viewer.route_*`, setting in localStorage, CDP touch
+and pen tests that fail on the old code). Injected end-to-end on Windows: finger draws before a pen is seen, then
+pans; pinch 80 -> 160 %; palm gives exactly one stroke.
+
+Left: real pen hover/palm rejection with the user, clicking the desktop toggle, a release build check.
+
+Real-device check 2026-12-05 (release `2095964`): the hand tool was selected, so the first finger panned and the
+S Pen panned too. Works as designed, but the design is wrong for pen users: M10-6. Pen hover and palm rejection are
+still to check once M10-6 lets the pen draw.
+
+### M10-6 Pen always writes; tools need no switching between pen and finger
+
+Status: open (design decided by the user 2026-12-05, ready for the M10 spec).
+
+Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
+finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
+intuitive as GoodNotes (OneNote's way is close, but the user does not fully like it): the pen always writes with the
+current writing tool, fingers navigate, without switching tools.
+
+User decisions (2026-12-05):
+- GoodNotes is the model: the pen always writes with the current writing tool, one finger scrolls, two fingers zoom;
+  fingers draw only when the user switches that on.
+- The hand tool stays: without a pen the finger must be able to draw and pan, without touch the mouse must.
+
+Start mode (confirmed by the user 2026-12-05): pen mode (GoodNotes rules) when the platform says a pen is
+expected or this device has seen a pen before (the persisted flag from M10-3); otherwise finger and mouse draw with
+the selected tool and the hand pans. Platform signals: Windows `GetSystemMetrics(SM_DIGITIZER)` has
+`NID_INTEGRATED_PEN`/`NID_EXTERNAL_PEN` (the test laptop reports `0xC5`: integrated pen + touch, 10 touch points;
+hardware support only, a device sold without its pen also reports it); iPadOS `UIPencilInteraction.prefersPencilOnlyDrawing`
+(the system's "Only Draw with Apple Pencil" setting, M7); the web has no pen signal before the first pen event. The
+first pen event (hover or contact) always switches to pen mode; an explicit choice in the toggle beats every signal.
+The hand tool then applies to finger and mouse only, never to the pen.
+Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
+
+
+### M10-8 Ink on the right of two side-by-side PDF printouts is drawn on the left one
+
+Status: done (`27e4b76`; the user confirmed on the Windows desktop release build of `4e14da4`, 2026-12-06: two
+different PDFs and the same PDF twice side by side, ink stays on the right printout after pen up and reload, the
+eraser hits it there; web not re-checked by hand, covered by the automated tests)
+
+Report (user, Windows, before 2026-12-05): two PDF printouts side by side on one page; ink written on the right one
+is drawn on the left one once the pen lifts (wet ink was in the right place). The eraser still hits the stroke at its
+original position, so stored geometry and rendering disagree.
+
+Cause: shells drew new strokes at the layer's stored, not anchored, origin; one PDF on 2 printouts anchored to the 1st.
+
+Expected: ink stays exactly where it was written, on every PDF page and printout, after pen up, after reload, on
+desktop and web; erasing, lasso and rendering use the same position.
+
+Verify: a regression test that fails on the old code (two side-by-side printouts, also of the same PDF asset, ink on
+the right one, checked through the anchoring code and a golden or hit-test round trip); root cause recorded in the
+commit.
+
+Fixed in `27e4b76` (review clean). Known limit: in folders written before the fix, a layer created by writing on the
+second printout of a shared PDF still shows on the first; the data does not say which printout was meant, so it is
+not repaired. Follow-ups: M10-9.
+
+### M10-9 Ink on a shared PDF: adoption and deleted printouts
+
+Status: open (low priority, from the M10-8 review).
+
+Problem: when one PDF is placed as two printouts, loose ink is adopted (before a PDF replace or delete) only into the
+first placement, never the second; and deleting a printout leaves its block-anchored ink layer pointing at nothing,
+so it is drawn at the page origin.
+
+Expected: adoption picks the printout the ink lies on; deleting a printout hides or deletes its annotation layers
+with it (undo restores both).
+
+Verify: editor tests for both cases with one PDF on two printouts.
+
+### M10-4 Pen latency and frame time on huge pages
+
+Status: open.
+
+Problem: latency feels good on a small page; it must stay good on huge pages (thousands of ink containers, images,
+PDF pages). Measure input-to-present latency (injected pen end-to-end, p50/p95) and frame times while writing and
+while panning on a large real page (P1/P2 locally, plus a large synthetic fixture for CI/bench), and fix whatever
+grows with page size (full redraws, per-frame tessellation, hit testing). Baseline: p50 14.7 ms, p95 23.1 ms on a small
+page.
+
+### M10-5 Pen data check on Windows
+
+Status: needs check (with the user at the Windows machine).
+
+Open questions from the real-pen session: does the pen's eraser end erase (the log of that session had
+`remove_strokes`, so probably yes), and does tilt change anything visible? Decode the pressure/tilt values recorded in
+that session's log and compare them with what the pen reports.
+
+### M10-7 Kinetic scrolling after a pan
+
+Status: open (low priority).
+
+Problem: a one-finger pan or touchpad swipe stops dead when the finger lifts. Expected: the page keeps moving and
+slows down like other touch apps.
+
+Expected detail: velocity from the last ~100 ms of samples, exponential decay that is independent of frame rate,
+stopped by the next touch or pen contact, clamped by the M10-2 bounds. Where the platform already delivers momentum
+(precision touchpads, macOS trackpads in browsers) it is not applied twice. Off when the web page reports
+`prefers-reduced-motion`.
+
+Verify: unit test of the decay (distance and stop time independent of frame rate); CDP touch fling in
+`web/test/smoke.js`; injected touch on Windows.

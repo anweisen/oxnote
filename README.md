@@ -46,7 +46,7 @@ log under `log/<device>/`, assets are immutable files under `assets/` named by t
 all logs in one total order (Lamport clock, device, sequence number), so devices that have the same files see the same
 notebook. Half-synced files (a torn last line, a missing segment, an asset still uploading) are skipped with a warning
 and picked up once they arrive. Format, operations and conflict rules:
-[docs/superpowers/specs/m2-store.md](docs/superpowers/specs/m2-store.md).
+[docs/superpowers/specs/2026-12-04-m2-store-design.md](docs/superpowers/specs/2026-12-04-m2-store-design.md).
 
 The device id comes from `oxnote/device-id` in the config directory (`%APPDATA%`, `~/Library/Application Support`,
 `$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`. Snapshots (a cache for faster
@@ -253,7 +253,7 @@ from the browser's pointer events), Undo/Redo (Ctrl+Z, Ctrl+Y), Delete, and "Ins
 them on the page); Save (Ctrl+S) writes this browser's log and new assets back into the folder where the browser can
 write to folders ("Open folder" through the File System Access API: Chrome, Edge), elsewhere edits stay in the page.
 Each browser is its own device (id in `localStorage`). OneNote files are read-only. The wasm side is
-`crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/m8-web.md`.
+`crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/2026-12-04-m8-web-design.md`.
 `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock` (`cargo install wasm-bindgen-cli --version
 <version> --locked`).
 

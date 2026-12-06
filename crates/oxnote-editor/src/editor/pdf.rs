@@ -1,5 +1,5 @@
 //! PDF documents in the editing session: insert, replace with a newer version, delete page ranges, and annotation
-//! layers anchored to PDF pages. Design: `docs/superpowers/specs/m5-pdf.md`.
+//! layers anchored to PDF pages. Design: `docs/superpowers/specs/2026-12-04-m5-pdf-design.md`.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;

@@ -1,6 +1,6 @@
 # M8: web viewer
 
-Status: done 2026-12-05 (started 2026-12-04; last plan `plans/m8-web-finish.md`). Milestone M8 ("Web viewer").
+Status: done 2026-12-05 (started 2026-12-04; last plan `plans/2026-12-05-m8-web.md`). Milestone M8 ("Web viewer").
 Dependencies approved by the user 2026-12-04: `wasm-bindgen`, `web-sys`, `wasm-bindgen-futures`.
 
 ## Goal

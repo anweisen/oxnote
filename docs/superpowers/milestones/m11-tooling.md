@@ -1,0 +1,87 @@
+# M11 Tooling
+
+Status: open. Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo
+rules (style, private names, crate layers) are checked by machines instead of remembered. No new dependencies without
+the user's OK (Dependabot and GitHub attestations are GitHub features, not crates).
+
+Spec: [`specs/2026-12-06-m11-tooling-design.md`](../specs/2026-12-06-m11-tooling-design.md).
+Plan: [`plans/2026-12-06-m11-tooling.md`](../plans/2026-12-06-m11-tooling.md).
+
+### M11-1 Release builds from main that say which commit they are
+
+Status: in progress (build info done 2026-12-06; release workflow next).
+
+Problem: testers run whatever build is lying around; a stale debug build already produced a false bug report (M9-1).
+
+Expected: every binary and the web bundle show version, short commit, `-dirty` flag and profile (About/title bar,
+`oxnote --version`, web footer), so a stale build is visible on screen. A manual workflow (optionally nightly) builds
+release `oxnote-desktop` and `oxnote` for Windows and Linux plus the web bundle with `--locked`, names artifacts with
+the commit, attaches SHA-256 sums and a build provenance attestation, and a release step publishes exactly those
+artifacts without rebuilding. Windows code signing later (needs a certificate).
+
+Verify: run the workflow once; the Windows build started on the test machine shows the same commit as the workflow
+run; `gh attestation verify` passes on a downloaded artifact.
+
+### M11-2 Reproducible toolchain and hardened CI
+
+Status: done (2026-12-06).
+
+Problem: CI follows floating stable, so a new lint can fail a commit that changed nothing; actions run by mutable tags;
+jobs have no time limit; superseded pushes keep running.
+
+Expected: `rust-toolchain.toml` pins the toolchain (plus clippy, rustfmt, wasm32 target), the MSRV job stays as the
+floor; actions pinned by commit SHA with the tag in a comment; Dependabot bumps actions and grouped cargo updates
+weekly (toolchain bumps in their own commit); `timeout-minutes` on every job; `concurrency` cancels superseded runs of a
+pull request (push runs on main always finish, so no pushed range goes untested); workflow `permissions` least privilege (`contents: read` by default); `--locked` on every cargo call;
+Rust jobs skipped when only prose changed.
+
+Verify: CI green; a deliberately new-lint toolchain bump on a branch fails only that commit.
+
+### M11-3 One gate for CI, hooks and agents
+
+Status: open.
+
+Problem: style and privacy rules live in `CLAUDE.md` and are checked by memory (one em dash already slipped into
+`docs/research/`), crate layering is a convention, and parsing crates may `unwrap` on untrusted bytes.
+
+Expected: one entry point (`cargo xtask ci`, plain Rust, no new dependency) that CI, the git hooks and agents run:
+- fmt, clippy, tests (as today);
+- text check on tracked text files: no em dash, BOM, curly quotes or CRLF;
+- private-names check whose patterns come from a gitignored local file or a CI secret, never from the repo;
+- layering check via `cargo metadata`: core crates (model, store, ink, editor, canvas, import-one, pdf) never depend
+  on gpui, windows, web-sys or winit; the canvas is the only core crate with wgpu;
+- workspace `[lints]`: `unsafe_code` denied except where a crate needs it (allowed per crate with a reason);
+  `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing` denied in code that reads untrusted bytes
+  (importer, store log reader, PDF wrapper), with tests exempt.
+- Opt-in hooks in `.githooks/` (`core.hooksPath`): pre-commit runs only the fast checks (fmt, text, private names),
+  commit-msg checks the Conventional Commits subject; CI stays the authority.
+
+Verify: each check fails on a planted violation in a test and passes on `main`.
+
+### M11-4 Golden tests that cannot pass by accident
+
+Status: open.
+
+Problem: goldens compare with a per-channel tolerance of 24, which can hide anti-aliasing regressions (M9-3).
+
+Expected: every golden family also renders a deliberately wrong variant (aliased, shifted by 1 px, wrong width) that
+must fail the comparison; AA-sensitive goldens use a tighter tolerance or measure a line profile.
+
+Verify: negative controls fail and real goldens pass on llvmpipe in CI.
+
+### M11-5 Automation channel for the desktop app
+
+Status: open.
+
+Problem: real-app checks on Windows (latency, input routing, UX) need a person or ad-hoc injection code.
+
+Expected: an opt-in control channel in `oxnote-desktop`, off by default: loopback only, a random token in a file only
+the user can read, JSON lines; commands reuse the CLI/editor command layer (open notebook, inject pen/touch samples
+with pressure and tilt, switch tool, screenshot, read frame and latency stats). Used by the M10 tests on Windows and by
+the M10-4 benchmark.
+
+Verify: a CI test (Linux, Xvfb) that starts the app with the channel, draws a stroke and checks the store; a test that
+a wrong token is refused.
+
+Approved by the user (2026-12-05, test tooling only): line coverage with `cargo-llvm-cov` (reported, not gated) and a
+spelling check on docs and identifiers.

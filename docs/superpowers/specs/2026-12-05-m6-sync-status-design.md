@@ -1,8 +1,8 @@
 # M6: partially synced folders and sync status
 
 Status: done 2026-12-05 (planned the same day). Milestone M6 ("Sync"). Builds on the folder format and merge rules in
-`docs/superpowers/specs/m2-store.md`; per-character text merge (Yrs) is done (`docs/research/text-crdt.md`). Plan:
-`docs/superpowers/plans/m6-sync-status.md`. No new dependencies.
+`docs/superpowers/specs/2026-12-04-m2-store-design.md`; per-character text merge (Yrs) is done (`docs/research/text-crdt.md`). Plan:
+`docs/superpowers/plans/2026-12-05-m6-sync-status.md`. No new dependencies.
 
 ## Goal
 

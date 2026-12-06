@@ -1,6 +1,6 @@
 //! Ink input without a GPU: turning pointer samples into strokes ([`StrokeBuilder`]), tool presets ([`InkStyle`]),
 //! hit testing with pressure width ([`hit`]), lasso selection and a uniform-grid [`StrokeIndex`] for fast erasing.
-//! All coordinates are page points. Design and measurements: `docs/superpowers/specs/m4-editor.md`.
+//! All coordinates are page points. Design and measurements: `docs/superpowers/specs/2026-12-04-m4-editor-design.md`.
 
 pub mod builder;
 pub mod hit;

@@ -1,7 +1,7 @@
 # M11 Tooling: design
 
-Status: approved 2026-12-06 (supervisor, from the roadmap M11 section and the user's decisions recorded there).
-Roadmap: `docs/superpowers/roadmap.md`, section M11. Plan: `docs/superpowers/plans/m11-tooling.md`.
+Status: approved 2026-12-06 (supervisor, from the M11 milestone items and the user's decisions recorded there).
+Milestone: `docs/superpowers/milestones/m11-tooling.md`. Plan: `docs/superpowers/plans/2026-12-06-m11-tooling.md`.
 
 ## Intent
 
