@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  # push runs on main always finish: a cancelled run would leave its range untested
+  # push/dispatch runs get a unique group: a cancelled or replaced pending run would leave its range untested
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
