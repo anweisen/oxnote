@@ -295,6 +295,23 @@ Verify: a regression test that fails on the old code (two side-by-side printouts
 the right one, checked through the anchoring code and a golden or hit-test round trip); root cause recorded in the
 commit.
 
+Fixed in `27e4b76` (review clean). Known limit: in folders written before the fix, a layer created by writing on the
+second printout of a shared PDF still shows on the first; the data does not say which printout was meant, so it is
+not repaired. Follow-ups: M10-9.
+
+### M10-9 Ink on a shared PDF: adoption and deleted printouts
+
+Status: open (low priority, from the M10-8 review).
+
+Problem: when one PDF is placed as two printouts, loose ink is adopted (before a PDF replace or delete) only into the
+first placement, never the second; and deleting a printout leaves its block-anchored ink layer pointing at nothing,
+so it is drawn at the page origin.
+
+Expected: adoption picks the printout the ink lies on; deleting a printout hides or deletes its annotation layers
+with it (undo restores both).
+
+Verify: editor tests for both cases with one PDF on two printouts.
+
 ### M10-4 Pen latency and frame time on huge pages
 
 Status: open.
