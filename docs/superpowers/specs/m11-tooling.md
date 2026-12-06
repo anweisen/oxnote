@@ -86,6 +86,8 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   job only).
 - Publish job runs only with `publish: true`: downloads the same artifacts (never rebuilds), verifies `SHA256SUMS`,
   creates the GitHub release for `tag` at the run's commit with `gh release create` (`contents: write` on that job).
+- Zips hold the binaries plus `LICENSE-*` and `README.md`. The tag input must be non-empty when publishing (no other
+  validation). The publish job refuses to run when the downloaded zips do not match `SHA256SUMS`.
 - Ruling: the supervisor runs the workflow with `publish: false` to verify; publishing is the user's call.
 
 ### Toolchain and CI hardening (M11-2)
@@ -112,7 +114,8 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
     and tests (`--workspace --locked`); stops at the first failure with a one-line summary per check.
   - `text`: over `git ls-files` minus `testdata/**` and binary files (NUL byte or known binary extension): no
     U+2014, no U+2018/2019/201C/201D, no UTF-8 BOM, no CR. Report `path:line: <what>`. `.bat`/`.cmd` may use CRLF
-    (`.editorconfig`). Also add `* text=auto eol=lf` to `.gitattributes` (keeping `*.pdf binary`).
+    (`.editorconfig`). Also add `* text=auto eol=lf`, `*.bat eol=crlf`, `*.cmd eol=crlf` to `.gitattributes`
+    (keeping `*.pdf binary`); tracked files are already LF, so no renormalization churn.
   - `private-names`: patterns are plain case-insensitive substrings, one per line, from env `OXNOTE_PRIVATE_NAMES`
     (CI secret of the same name) or the gitignored file `.private-names` at the repo root; `#` comments and blank lines
     ignored. Scans the same file set as `text`, plus file paths. No patterns: prints `private-names: skipped (no
@@ -121,7 +124,9 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   - `layers`: `cargo metadata --format-version 1 --locked`; for core crates (oxnote-core, oxnote-store, oxnote-ink,
     oxnote-editor, oxnote-canvas, oxnote-import-one, oxnote-pdf) the full normal-dependency closure must not contain
     gpui, gpui_platform, windows, web-sys or winit; wgpu is allowed only in oxnote-canvas's closure among core
-    crates. Dev-dependencies and build-dependencies are not checked.
+    crates. Dev-dependencies and build-dependencies are not checked. The walk covers all targets (no
+    `--filter-platform`, so a Windows-only leak is caught) but does not descend into `wgpu`: its platform crates
+    (windows, web-sys) are its own business; only a path to a banned crate that avoids wgpu fails.
   - `commit-msg <file>`: first line matches `type(scope)?!?: subject`, type in feat, fix, docs, style, refactor, perf,
     test, build, ci, chore, revert; subject non-empty, no trailing period, at most 100 chars. `Merge `, `fixup! `,
     `squash! ` and `Revert "` lines pass.
@@ -138,11 +143,13 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   `local_time.rs` (Win32/libc FFI). Untrusted-bytes code (oxnote-import-one, oxnote-pdf, the oxnote-store modules
   that read logs, segments and snapshots from disk) gets `#![cfg_attr(not(test), deny(clippy::unwrap_used,
   clippy::expect_used, clippy::panic, clippy::indexing_slicing))]` at crate or module level; existing violations are
-  rewritten with `get`, `?` and error variants; a site that is provably in bounds may keep indexing with
+  rewritten with `get`, `?` and error variants (all of it in M11; the store modules are the ones that parse log
+  lines, segment files and snapshots, named by the implementer in the commit); a site that is provably in bounds may keep indexing with
   `#[expect(clippy::indexing_slicing, reason = "...")]` naming the invariant.
 - CI: the rust, msrv and desktop-linux jobs keep their matrix but call the same commands as `xtask ci`; a new `gate`
   job (ubuntu, always runs) runs `cargo xtask text`, `private-names` (with the secret), `layers`, `spell`, and checks
-  commit messages of the pushed range with `commit-msg`.
+  commit messages with `commit-msg`: only the commits new in this push (`before..after`) or PR (`base..head`); when
+  the range is unknown (new branch, force push), only HEAD. History before M11 is never checked.
 - Ruling: until the user adds the `OXNOTE_PRIVATE_NAMES` secret, CI skips that check with the skipped line; the local
   `.private-names` on rdev is filled from memory.
 
@@ -175,12 +182,17 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   none, as the editor's `Tool`); `pointer {kind: pen|touch|mouse, phase: down|move|up|cancel, samples: [{x, y,
   pressure, tilt_x, tilt_y, t_ms}]}` in page coordinates, fed into the same `InputRouter` path as real pen events so
   routing rules apply; `wait_idle` (returns when pending work, saves and uploads are done); `screenshot {path}` (PNG of
-  the canvas via the readback path); `stats` (frame and input-to-present p50/p95/max and counts); `quit`.
+  the current view rendered offscreen with `oxnote-canvas` at the window's size and zoom, so it works on every
+  platform, also with the Windows child-HWND host); `stats` (frame and input-to-present p50/p95/max and counts); `quit`.
 - Commands run on the GPUI main thread through a channel; the listener runs on its own thread.
 - Tests: unit tests for request parsing and the token check; an integration test (Linux CI, `desktop-linux` job under
   `xvfb-run` with Mesa) that copies a fixture notebook to a temp dir, starts the app with the channel, draws one pen
   stroke, `wait_idle`, `quit`, then opens the store and finds exactly one new stroke; a test that a wrong token is
   refused and the next correct one still works until the third failure.
+- Ruling (GPUI under Xvfb is unproven in CI): the integration task starts with a spike launching the app under
+  `xvfb-run` with Mesa in CI. If GPUI cannot start there, the app gets a `--headless` mode (no window, offscreen
+  `ReadbackHost`, same `Viewer`/editor/router path, channel required) and the CI test uses it; either way the test
+  gates CI.
 
 ## Left to the builder
 
