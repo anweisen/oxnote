@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 profile=${PROFILE:-web}
-cargo build -p oxnote-web --target wasm32-unknown-unknown --profile "$profile"
+cargo build --locked -p oxnote-web --target wasm32-unknown-unknown --profile "$profile"
 dir=$profile
 [ "$profile" = dev ] && dir=debug
 wasm-bindgen --target web --no-typescript --out-dir web/pkg "target/wasm32-unknown-unknown/$dir/oxnote_web.wasm"

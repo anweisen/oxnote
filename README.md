@@ -151,6 +151,13 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
 | web viewer in headless Chromium (WebGL2): both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), no page errors, the build footer | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
 
+CI builds with the toolchain pinned in `rust-toolchain.toml` (rustup installs it on first use, locally too); the MSRV
+job overrides it with `cargo +1.95`, fuzzing with `cargo +nightly`. Bump the pin by hand in its own commit and fix new
+lints there. Every action is pinned to a commit SHA, every job has a `timeout-minutes`, and every cargo build, test,
+clippy, run and install passes `--locked`. A first `changes` job diffs the pushed range: when only `*.md`, `docs/` or
+`LICENSE*` changed, the Rust jobs are skipped; an unknown range (new branch, force push, manual run) runs them all.
+Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
+
 ## Test data
 
 `testdata/` holds a few vendored OneNote files from onenote.rs, Microsoft's Interop-TestSuites and Joplin, each under

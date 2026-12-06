@@ -16,10 +16,10 @@ jobs:
     runs-on: [self-hosted, windows, onenote]
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: build oxnote
         shell: powershell
-        run: cargo build -p oxnote-cli
+        run: cargo build --locked -p oxnote-cli
       - name: cases against OneNote
         shell: powershell
         run: dotnet run --project tools/onenote-harness -- run --onenote --work "$env:RUNNER_TEMP\harness"

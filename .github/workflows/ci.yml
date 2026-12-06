@@ -17,8 +17,51 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Prose-only changes (*.md, docs/, LICENSE*) skip the Rust jobs. An unknown range (new branch, force push, manual
+  # run) runs everything.
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          rust=true
+          range=
+          case "$EVENT" in
+            push)
+              if git merge-base --is-ancestor "$PUSH_BEFORE" "$PUSH_AFTER" 2>/dev/null; then
+                range="$PUSH_BEFORE..$PUSH_AFTER"
+              fi ;;
+            pull_request)
+              if git cat-file -e "$PR_BASE^{commit}" 2>/dev/null && git cat-file -e "$PR_HEAD^{commit}" 2>/dev/null; then
+                range="$PR_BASE...$PR_HEAD"
+              fi ;;
+          esac
+          if [ -n "$range" ] && files=$(git diff --name-only "$range") && [ -n "$files" ]; then
+            printf '%s\n' "$files"
+            if ! printf '%s\n' "$files" | grep -qvE '(\.md$|^docs/|^LICENSE)'; then
+              rust=false
+            fi
+          fi
+          echo "range=${range:-unknown} rust=$rust"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
   rust:
     name: rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -27,12 +70,12 @@ jobs:
         exclude:
           - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rustup installs the toolchain pinned in rust-toolchain.toml
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # Mesa llvmpipe (lavapipe): a software Vulkan adapter, so the canvas golden-image tests run here
       - name: install lavapipe
         if: matrix.os == 'ubuntu-latest'
@@ -41,15 +84,15 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all -- --check
       - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
         env:
           # fail instead of skipping the golden tests if lavapipe is missing
           OXNOTE_REQUIRE_GPU: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
       - name: upload golden-test failures
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: canvas-golden-${{ matrix.os }}
           path: target/tmp/*.png
@@ -58,27 +101,32 @@ jobs:
 
   msrv:
     name: rust 1.95 (MSRV)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # rust-toolchain.toml pins a newer stable; this job overrides it with `+1.95`
+      - run: rustup toolchain install 1.95 --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv
       # on Linux this builds the oxnote-desktop stub; the GUI build needs Zed's (newer) toolchain
-      - run: cargo test --workspace
+      - run: cargo +1.95 test --workspace --locked
 
   # Without `linux-gui` the desktop crate builds a stub on Linux, so the rust job needs no GUI libraries.
   # This job builds the real app with the libraries GPUI links on Linux.
   desktop-linux:
     name: oxnote-desktop (Linux GUI)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: desktop-linux
       - name: install GPUI build dependencies
@@ -86,31 +134,33 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev
           libvulkan1 pkg-config
-      - run: cargo clippy -p oxnote-desktop --features linux-gui --all-targets -- -D warnings
-      - run: cargo test -p oxnote-desktop --features linux-gui
+      - run: cargo clippy -p oxnote-desktop --features linux-gui --all-targets --locked -- -D warnings
+      - run: cargo test -p oxnote-desktop --features linux-gui --locked
 
   wasm:
     name: wasm32 (web target)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: wasm
-      - run: cargo build -p oxnote-buildinfo -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
+      - run: cargo build --locked -p oxnote-buildinfo -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
 
   web:
     name: web viewer (headless Chromium)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: web
       - name: wasm-bindgen-cli matching Cargo.lock
@@ -123,8 +173,8 @@ jobs:
           # rust-cache restores target/, including the folder from the last run
           rm -rf target/webtest/smoke.oxnote
           d=00000000-0000-4000-8000-000000000001
-          cargo run -p oxnote-cli -- --no-cache import "testdata/onenote-rs/New Section 1.one" target/webtest/smoke.oxnote --device $d
-          cargo run -p oxnote-cli -- --no-cache insert-pdf target/webtest/smoke.oxnote testdata/pdf/lecture-v1.pdf --page 1 --at 700,40 --device $d
+          cargo run --locked -p oxnote-cli -- --no-cache import "testdata/onenote-rs/New Section 1.one" target/webtest/smoke.oxnote --device $d
+          cargo run --locked -p oxnote-cli -- --no-cache insert-pdf target/webtest/smoke.oxnote testdata/pdf/lecture-v1.pdf --page 1 --at 700,40 --device $d
       - working-directory: web/test
         run: |
           npm ci
@@ -133,32 +183,38 @@ jobs:
 
   deny:
     name: cargo deny (licenses, advisories, sources)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
 
   harness:
     name: onenote harness (fast tier)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: harness
-      - uses: actions/setup-dotnet@v6
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: "10.0.x"
       - name: build oxnote
-        run: cargo build -p oxnote-cli
+        run: cargo build --locked -p oxnote-cli
       - name: cases (OfficeIMO writes, oxnote and OfficeIMO read)
         run: dotnet run --project tools/onenote-harness -- run --work "$RUNNER_TEMP/harness"
       - name: real notebooks from testdata
         run: dotnet run --project tools/onenote-harness -- real "testdata/onenote-rs/New Section Group" --work "$RUNNER_TEMP/harness"
       - name: upload results
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: harness-results
           path: ${{ runner.temp }}/harness
