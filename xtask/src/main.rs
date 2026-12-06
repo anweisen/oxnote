@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -91,11 +92,31 @@ fn report(name: &str, findings: &[Finding]) -> bool {
   findings.is_empty()
 }
 
+/// The tracked text files, or `None` after printing why the check cannot run.
+fn text_files(name: &str, root: &Path) -> Option<files::TextFiles> {
+  match files::tracked_text_files(root) {
+    Ok(scan) => {
+      for path in &scan.missing {
+        eprintln!(
+          "{name}: note: {} is tracked but deleted from the work tree, skipped",
+          path.display()
+        );
+      }
+      Some(scan)
+    }
+    Err(e) => {
+      println!("{name}: error: {e}");
+      None
+    }
+  }
+}
+
 fn text_check(root: &Path) -> bool {
-  let findings: Vec<Finding> = files::tracked_text_files(root)
-    .iter()
-    .flat_map(|p| text::check(p, &std::fs::read(root.join(p)).unwrap_or_default()))
-    .collect();
+  let Some(scan) = text_files("text", root) else {
+    return false;
+  };
+  let mut findings = scan.unreadable;
+  findings.extend(scan.files.iter().flat_map(|(p, bytes)| text::check(p, bytes)));
   report("text", &findings)
 }
 
@@ -105,17 +126,24 @@ fn private_names_check(root: &Path) -> bool {
     println!("private-names: skipped (no patterns)");
     return true;
   }
-  let text_files = files::tracked_text_files(root);
-  let findings: Vec<Finding> = files::tracked_files(root)
-    .iter()
-    .flat_map(|p| {
-      let bytes = if text_files.contains(p) {
-        std::fs::read(root.join(p)).unwrap_or_default()
-      } else {
-        Vec::new()
-      };
-      private_names::check(p, &bytes, &patterns)
-    })
-    .collect();
+  let Some(scan) = text_files("private-names", root) else {
+    return false;
+  };
+  let all = match files::tracked_files(root) {
+    Ok(all) => all,
+    Err(e) => {
+      println!("private-names: error: {e}");
+      return false;
+    }
+  };
+  let mut findings = scan.unreadable;
+  for (p, bytes) in &scan.files {
+    findings.extend(private_names::check(p, bytes, &patterns));
+  }
+  // paths of tracked files whose content is not scanned (testdata, binaries, missing) are still checked
+  let scanned: HashSet<&Path> = scan.files.iter().map(|(p, _)| p.as_path()).collect();
+  for p in all.iter().filter(|p| !scanned.contains(p.as_path())) {
+    findings.extend(private_names::check(p, b"", &patterns));
+  }
   report("private-names", &findings)
 }

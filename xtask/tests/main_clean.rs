@@ -5,45 +5,97 @@ fn repo_root() -> PathBuf {
   Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
+fn scratch(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir().join(format!("xtask-{name}-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+  dir
+}
+
+fn git(dir: &Path, args: &[&str]) {
+  assert!(
+    Command::new("git")
+      .args(args)
+      .current_dir(dir)
+      .status()
+      .unwrap()
+      .success()
+  );
+}
+
 #[test]
 fn text_finds_nothing_in_repo() {
-  let root = repo_root();
-  let files = xtask::files::tracked_text_files(&root);
+  let scan = xtask::files::tracked_text_files(&repo_root()).unwrap();
   assert!(
-    files.iter().any(|p| p.ends_with("Cargo.toml")),
+    scan.files.iter().any(|(p, _)| p.ends_with("Cargo.toml")),
     "no tracked files found"
   );
-  let findings: Vec<_> = files
+  assert!(scan.unreadable.is_empty(), "{:#?}", scan.unreadable);
+  let findings: Vec<_> = scan
+    .files
     .iter()
-    .flat_map(|p| xtask::text::check(p, &std::fs::read(root.join(p)).unwrap_or_default()))
+    .flat_map(|(p, bytes)| xtask::text::check(p, bytes))
     .collect();
   assert!(findings.is_empty(), "{findings:#?}");
 }
 
 #[test]
 fn text_finds_planted_em_dash() {
-  let dir = std::env::temp_dir().join(format!("xtask-text-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
+  let dir = scratch("text");
   std::fs::create_dir_all(dir.join("testdata")).unwrap();
   std::fs::write(dir.join("note.md"), "fine\nbad \u{2014} dash\n").unwrap();
   std::fs::write(dir.join("testdata/skip.md"), "\u{2014}\n").unwrap();
   std::fs::write(dir.join("pic.png"), "\u{2014}\n").unwrap();
-  let git = |args: &[&str]| {
-    assert!(
-      Command::new("git")
-        .args(args)
-        .current_dir(&dir)
-        .status()
-        .unwrap()
-        .success()
-    )
-  };
-  git(&["init", "-q"]);
-  git(&["add", "."]);
-  let files = xtask::files::tracked_text_files(&dir);
-  assert_eq!(files, vec![PathBuf::from("note.md")]);
-  let findings = xtask::text::check(&files[0], &std::fs::read(dir.join(&files[0])).unwrap());
+  git(&dir, &["init", "-q"]);
+  git(&dir, &["add", "."]);
+  let scan = xtask::files::tracked_text_files(&dir).unwrap();
+  let paths: Vec<_> = scan.files.iter().map(|(p, _)| p.clone()).collect();
+  assert_eq!(paths, vec![PathBuf::from("note.md")]);
+  let findings = xtask::text::check(&scan.files[0].0, &scan.files[0].1);
   assert_eq!(findings.len(), 1);
   assert_eq!(findings[0].to_string(), "note.md:2: em dash (U+2014)");
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn not_a_git_repo_is_an_error() {
+  let dir = scratch("nogit");
+  std::fs::write(dir.join("a.md"), "x\n").unwrap();
+  assert!(xtask::files::tracked_files(&dir).is_err());
+  assert!(xtask::files::tracked_text_files(&dir).is_err());
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn no_tracked_files_is_an_error() {
+  let dir = scratch("empty");
+  git(&dir, &["init", "-q"]);
+  let err = xtask::files::tracked_files(&dir).unwrap_err();
+  assert!(err.contains("no files"), "{err}");
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn unreadable_tracked_file_is_reported_and_deleted_one_is_noted() {
+  let dir = scratch("unreadable");
+  std::fs::write(dir.join("ok.md"), "fine\n").unwrap();
+  std::fs::write(dir.join("gone.md"), "x\n").unwrap();
+  std::fs::write(dir.join("dir.md"), "x\n").unwrap();
+  git(&dir, &["init", "-q"]);
+  git(&dir, &["add", "."]);
+  std::fs::remove_file(dir.join("gone.md")).unwrap();
+  // a directory where a tracked file should be: it exists but cannot be read as a file
+  std::fs::remove_file(dir.join("dir.md")).unwrap();
+  std::fs::create_dir(dir.join("dir.md")).unwrap();
+  let scan = xtask::files::tracked_text_files(&dir).unwrap();
+  assert_eq!(scan.files.len(), 1);
+  assert_eq!(scan.missing, vec![PathBuf::from("gone.md")]);
+  assert_eq!(scan.unreadable.len(), 1);
+  assert_eq!(scan.unreadable[0].path, PathBuf::from("dir.md"));
+  assert!(
+    scan.unreadable[0].what.starts_with("cannot read tracked file"),
+    "{}",
+    scan.unreadable[0].what
+  );
   std::fs::remove_dir_all(&dir).unwrap();
 }

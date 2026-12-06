@@ -63,23 +63,29 @@ pub fn check(path: &Path, bytes: &[u8], patterns: &[String]) -> Vec<Finding> {
   findings
 }
 
+/// Replaces every case-insensitive match of `pattern` with a fixed `***`, so neither the pattern nor its length shows.
 fn mask(s: &str, pattern: &str) -> String {
+  const HIDDEN: &str = "<path hidden>";
   let lower = s.to_lowercase();
   if lower.len() != s.len() {
-    return "<path hidden>".to_string();
+    return HIDDEN.to_string();
   }
-  let mut out = s.to_string();
+  let mut out = String::with_capacity(s.len());
   let mut from = 0;
   while let Some(at) = lower[from..].find(pattern) {
     let start = from + at;
     let end = start + pattern.len();
-    if !s.is_char_boundary(start) || !s.is_char_boundary(end) {
-      return "<path hidden>".to_string();
-    }
-    out.replace_range(start..end, &"*".repeat(pattern.len()));
+    let (Some(before), true) = (s.get(from..start), s.is_char_boundary(end)) else {
+      return HIDDEN.to_string();
+    };
+    out.push_str(before);
+    out.push_str("***");
     from = end;
   }
-  out
+  match s.get(from..) {
+    Some(rest) => out + rest,
+    None => HIDDEN.to_string(),
+  }
 }
 
 #[cfg(test)]
@@ -126,5 +132,20 @@ mod tests {
   #[test]
   fn private_names_no_patterns_no_findings() {
     assert!(check(Path::new("a.md"), b"anything\n", &[]).is_empty());
+  }
+  #[test]
+  fn private_names_mask_hides_pattern_length() {
+    let p = pats(&["secret", "no"]);
+    let f = check(Path::new("docs/Secret-notes.md"), b"", &p);
+    assert_eq!(f.len(), 2);
+    assert!(f.iter().all(|f| f.path == Path::new("docs/***-***tes.md")), "{f:?}");
+    assert_eq!(mask("a/SECRET/secret.md", "secret"), "a/***/***.md");
+  }
+
+  #[test]
+  fn private_names_mask_falls_back_when_case_folding_changes_length() {
+    let f = check(Path::new("\u{130}docs/secret.md"), b"", &pats(&["secret"]));
+    assert_eq!(f.len(), 1);
+    assert_eq!(f[0].path, Path::new("<path hidden>"));
   }
 }
