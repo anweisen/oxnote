@@ -377,8 +377,8 @@ jobs have no time limit; superseded pushes keep running.
 
 Expected: `rust-toolchain.toml` pins the toolchain (plus clippy, rustfmt, wasm32 target), the MSRV job stays as the
 floor; actions pinned by commit SHA with the tag in a comment; Dependabot bumps actions and grouped cargo updates
-weekly (toolchain bumps in their own commit); `timeout-minutes` on every job; `concurrency` cancels superseded runs on
-the same ref; workflow `permissions` least privilege (`contents: read` by default); `--locked` on every cargo call;
+weekly (toolchain bumps in their own commit); `timeout-minutes` on every job; `concurrency` cancels superseded runs of a
+pull request (push runs on main always finish, so no pushed range goes untested); workflow `permissions` least privilege (`contents: read` by default); `--locked` on every cargo call;
 Rust jobs skipped when only prose changed.
 
 Verify: CI green; a deliberately new-lint toolchain bump on a branch fails only that commit.
