@@ -1,0 +1,14 @@
+# Toolchain bumps (rust-toolchain.toml) are done by hand in their own commit; Dependabot does not update it.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directories: [/, /fuzz]
+    schedule:
+      interval: weekly
+    groups:
+      cargo-minor:
+        update-types: [minor, patch]
