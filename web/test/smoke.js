@@ -19,9 +19,12 @@ const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "applic
 // while set, the PDF worker is served with a trap in render, as a panic in the PDF renderer traps the wasm instance
 let trapWorker = false;
 const trap = 'if (data.type === "render") throw new WebAssembly.RuntimeError("unreachable");';
+// paths answered with 404; an installed Edge or Chrome asks for /favicon.ico, the headless shell does not
+const missing = [];
 const server = http.createServer((req, res) => {
   const p = path.join(repo, decodeURIComponent(new URL(req.url, "http://x").pathname));
   if (!p.startsWith(repo) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) {
+    missing.push(req.url);
     res.writeHead(404);
     return res.end();
   }
@@ -892,6 +895,9 @@ server.listen(0, async () => {
     await noPdfPage.close();
 
     check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
+    const html = fs.readFileSync(path.join(repo, "web", "index.html"), "utf8");
+    check(/<link rel="icon"/.test(html), "index.html declares an icon, so browsers do not ask for /favicon.ico");
+    check(missing.length === 0, `the server was asked for no missing file${missing.length ? `: ${missing.join(" ")}` : ""}`);
   } finally {
     await browser.close();
     server.close();
