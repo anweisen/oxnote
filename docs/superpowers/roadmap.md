@@ -280,11 +280,13 @@ Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
 
 ### M10-8 Ink on the right of two side-by-side PDF printouts is drawn on the left one
 
-Status: open (bug, fix first).
+Status: needs check (the user re-tests side-by-side printouts on Windows with a release build)
 
 Report (user, Windows, before 2026-12-05): two PDF printouts side by side on one page; ink written on the right one
 is drawn on the left one once the pen lifts (wet ink was in the right place). The eraser still hits the stroke at its
 original position, so stored geometry and rendering disagree.
+
+Cause: shells drew new strokes at the layer's stored, not anchored, origin; one PDF on 2 printouts anchored to the 1st.
 
 Expected: ink stays exactly where it was written, on every PDF page and printout, after pen up, after reload, on
 desktop and web; erasing, lasso and rendering use the same position.

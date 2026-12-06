@@ -4,7 +4,7 @@
 use oxnote_core::{
   Anchor, Block, BlockContent, DocumentId, NotebookId, Page, PageId, PdfPageRef, Point, SectionId, Size,
 };
-use oxnote_editor::{Editor, EditorError, PDF_PAGE_GAP, PdfInsert, PointerKind, Sample};
+use oxnote_editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PdfInsert, PointerKind, Sample};
 use oxnote_pdf::testpdf;
 use oxnote_store::{MemoryStorage, Op, Store};
 use uuid::Uuid;
@@ -335,4 +335,119 @@ fn errors() {
     ro.insert_pdf(&testpdf::shapes(), Point::ZERO, PdfInsert::default()),
     Err(EditorError::ReadOnly)
   ));
+}
+
+fn one_page_pdf(title: &str) -> Vec<u8> {
+  let content = testpdf::text_lines("F1", &[title.to_string()], 72.0, 770.0, 24.0);
+  testpdf::build(&[testpdf::TestPage::a4(content)])
+}
+
+/// Every stroke whose first point was written at one of `written` is rendered there (canvas anchor resolution, before
+/// and after reopening the store) and hit there (tap selection).
+fn ink_where_written(ed: &mut Editor<MemoryStorage>, written: &[(f32, f32)]) {
+  let rendered = |page: &Page| -> Vec<(f32, f32)> {
+    let origins = oxnote_canvas::resolve_origins(page);
+    page
+      .blocks
+      .iter()
+      .filter_map(|b| match &b.content {
+        BlockContent::Ink(ink) => Some((origins[&b.id], ink)),
+        _ => None,
+      })
+      .flat_map(|(o, ink)| {
+        ink
+          .strokes
+          .iter()
+          .map(move |s| (s.points[0].x + o.x, s.points[0].y + o.y))
+      })
+      .collect()
+  };
+  let id = ed.page_id().unwrap();
+  let reopened = Store::open(ed.store().unwrap().storage().clone(), DEVICE)
+    .unwrap()
+    .notebook();
+  let reopened = reopened.pages().find(|p| p.id == id).unwrap().clone();
+  for (what, page) in [("after commit", ed.page().unwrap()), ("after reopen", reopened)] {
+    let at = rendered(&page);
+    for w in written {
+      assert!(
+        at.iter().any(|p| (p.0 - w.0).abs() < 0.01 && (p.1 - w.1).abs() < 0.01),
+        "{what}: stroke written at {w:?} is rendered at one of {at:?}"
+      );
+    }
+  }
+  for w in written {
+    ed.tap_select(Point::new(w.0, w.1)).unwrap();
+    assert!(
+      matches!(ed.selection(), [Item::Stroke(..)]),
+      "the stroke written at {w:?} is hit there"
+    );
+  }
+}
+
+/// Draws a line from (`x`, `y`); the shells draw the new stroke at the origin the delta hands them, which must be
+/// where it was written.
+fn pen_line(ed: &mut Editor<MemoryStorage>, x: f32, y: f32) -> (f32, f32) {
+  ed.take_delta();
+  draw(ed, &[(x, y), (x + 40.0, y + 8.0), (x + 80.0, y)]);
+  let delta = ed.take_delta();
+  let [(_, origin, stroke)] = delta.added_strokes.as_slice() else {
+    panic!("one stroke added: {:?}", delta.added_strokes)
+  };
+  let p = stroke.points[0];
+  assert_eq!(
+    (p.x + origin.x, p.y + origin.y),
+    (x, y),
+    "the delta places the new stroke where it was written"
+  );
+  (x, y)
+}
+
+#[test]
+fn ink_on_the_right_of_two_side_by_side_pdfs_stays_where_written() {
+  let mut ed = editor();
+  ed.insert_pdf(&one_page_pdf("Left"), Point::new(20.0, 30.0), PdfInsert::default())
+    .unwrap();
+  ed.insert_pdf(&one_page_pdf("Right"), Point::new(700.0, 30.0), PdfInsert::default())
+    .unwrap();
+  let written = [
+    pen_line(&mut ed, 800.0, 200.0),
+    pen_line(&mut ed, 800.0, 300.0),
+    pen_line(&mut ed, 100.0, 400.0),
+  ];
+  ink_where_written(&mut ed, &written);
+}
+
+#[test]
+fn ink_on_the_right_of_two_printouts_of_one_pdf_stays_where_written() {
+  let mut ed = editor();
+  let left = ed
+    .insert_pdf(&one_page_pdf("Same"), Point::new(20.0, 30.0), PdfInsert::default())
+    .unwrap()
+    .blocks[0];
+  // a second placement of the same PDF page, as the importer makes for two printouts of one file
+  let page = ed.page_id().unwrap();
+  let placed = &ed.state().blocks[&left];
+  let mut right = Block::new(Point::new(700.0, 30.0), placed.block.content.clone());
+  right.size = placed.block.size;
+  let pos = oxnote_store::key_between(Some(&placed.pos), None).unwrap();
+  let mut store = ed.into_store().unwrap().unwrap();
+  store
+    .apply(
+      vec![Op::CreateBlock {
+        page,
+        pos,
+        block: right,
+      }],
+      0,
+    )
+    .unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page).unwrap();
+  let written = [
+    pen_line(&mut ed, 800.0, 200.0),
+    pen_line(&mut ed, 800.0, 300.0),
+    pen_line(&mut ed, 100.0, 400.0),
+  ];
+  ink_where_written(&mut ed, &written);
 }

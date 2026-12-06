@@ -3947,6 +3947,7 @@ dependencies = [
 name = "oxnote-editor"
 version = "0.1.0"
 dependencies = [
+ "oxnote-canvas",
  "oxnote-core",
  "oxnote-ink",
  "oxnote-pdf",

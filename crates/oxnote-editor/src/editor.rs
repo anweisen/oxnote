@@ -86,8 +86,9 @@ pub enum Item {
 pub struct PageDelta {
   /// Prepare the whole page again (page switched, remote changes arrived).
   pub reload: bool,
-  /// Strokes in block coordinates (add the block's origin).
-  pub added_strokes: Vec<(BlockId, Stroke)>,
+  /// Strokes in block coordinates with their block's origin on the page (its position plus what it is anchored to,
+  /// as hit testing and the canvas resolve it).
+  pub added_strokes: Vec<(BlockId, Point, Stroke)>,
   pub removed_strokes: Vec<(BlockId, StrokeId)>,
   /// Blocks created, changed or deleted, also the text box being typed into ([`Editor::block`] has the current
   /// content). Changes of ink blocks' strokes are reported as strokes only.
@@ -688,7 +689,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           self.delta.removed_strokes.push((block, id));
         }
         if let Some(t) = &to {
-          self.delta.added_strokes.push((block, t.clone()));
+          self.delta.added_strokes.push((block, origin, t.clone()));
         }
         if let Some(index) = &mut self.index {
           index.remove((block, id));

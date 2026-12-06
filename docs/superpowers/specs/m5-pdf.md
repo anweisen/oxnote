@@ -33,7 +33,10 @@ textures in an LRU cache with a byte budget, as tiles at deep zoom, and never on
 A stroke whose first point lies on a (visible) PDF page block goes into that page's **annotation layer**: one ink
 block per PDF page with `anchor: PdfPage { page }` and position (0, 0), created on first use, stroke points relative
 to the page's top left. So annotations move with the page when pages are reflowed, survive a replace (the page id is
-kept) and are hidden with the page. Ink elsewhere still goes to the page-wide ink layer (M4).
+kept) and are hidden with the page. Ink elsewhere still goes to the page-wide ink layer (M4). A `PdfPage` anchor
+resolves to the first block showing that page; when another block shows the same page before the one written on
+(two OneNote printouts of one PDF file share its pages), the layer gets `anchor: Block { block }` of the block written
+on instead (M10-8).
 
 Unanchored content that lies completely inside a PDF page block (OneNote printouts import their ink this way, and
 content from before M5) is **adopted** before a replace or delete reflows pages: strokes of unanchored ink blocks move

@@ -192,16 +192,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     })
   }
 
-  /// The ink block anchored to `page` on `on`, if any.
-  fn annotation_layer(&self, on: PageId, page: PdfPageRef) -> Option<BlockId> {
+  /// The ink block on `on` with `anchor` (a PDF page or a PDF page block), if any.
+  fn annotation_layer(&self, on: PageId, anchor: Anchor) -> Option<BlockId> {
     let state = self.state();
     let mut layers: Vec<(&str, BlockId)> = state
       .blocks
       .iter()
       .filter(|(_, b)| {
-        b.page == on
-          && b.block.anchor == Some(Anchor::PdfPage { page })
-          && matches!(b.block.content, BlockContent::Ink(_))
+        b.page == on && b.block.anchor == Some(anchor) && matches!(b.block.content, BlockContent::Ink(_))
       })
       .map(|(id, b)| (b.pos.as_str(), *id))
       .collect();
@@ -234,7 +232,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Stores a finished stroke (page coordinates) in the annotation layer of the PDF page `target` shows, creating
-  /// the layer on first use.
+  /// the layer on first use. A layer anchored to the PDF page resolves to the first block showing that page, so when
+  /// another block before `target` shows the same page (two printouts of one PDF), the layer is anchored to `target`.
   pub(super) fn add_annotation_stroke(
     &mut self,
     target: BlockId,
@@ -242,12 +241,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     mut stroke: Stroke,
   ) -> Result<(), EditorError> {
     let page = self.page.ok_or(EditorError::NoPage)?;
+    let order = self.cache()?.order.clone();
+    let first = order.into_iter().find(|b| {
+      matches!(self.state().blocks.get(b).map(|b| &b.block.content),
+        Some(BlockContent::PdfPage(p)) if p.page == page_ref)
+    });
+    let anchor = match first == Some(target) {
+      true => Anchor::PdfPage { page: page_ref },
+      false => Anchor::Block { block: target },
+    };
     let mut changes = Vec::new();
-    let (layer, last, origin) = match self.annotation_layer(page, page_ref) {
+    let (layer, last, origin) = match self.annotation_layer(page, anchor) {
       Some(id) => (id, self.last_stroke(id), self.origin(id)?),
       None => {
         let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
-        block.anchor = Some(Anchor::PdfPage { page: page_ref });
+        block.anchor = Some(anchor);
         let id = block.id;
         changes.push(Change::Block {
           id,
@@ -685,7 +693,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             for (s, page_ref, page_origin) in moving {
               let (layer, last) = match layers.get(&page_ref) {
                 Some(l) => *l,
-                None => match self.annotation_layer(on, page_ref) {
+                None => match self.annotation_layer(on, Anchor::PdfPage { page: page_ref }) {
                   Some(l) => (l, self.last_stroke(l)),
                   None => {
                     let mut layer = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));

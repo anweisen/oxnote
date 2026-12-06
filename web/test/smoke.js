@@ -428,6 +428,21 @@ server.listen(0, async () => {
       `save writes the inserted assets and the log: ${savedInsert}`,
     );
 
+    // ink on the inserted PDF page goes to its annotation layer, anchored to the page: the first stroke creates the
+    // layer (the page is prepared again), the second is added to the canvas directly and must be drawn where it was
+    // written, not at the layer's stored (page-relative) position
+    const onPdf = [];
+    for (const fy of [0.55, 0.7]) {
+      await penStroke(page, 0.3, fy);
+      onPdf.push(await inked(page));
+    }
+    if (shots) await page.screenshot({ path: path.join(shots, "pdf-ink.png") });
+    await page.click("#t-hand");
+    check(
+      onPdf[0] > inserted + 0.0001 && onPdf[1] > onPdf[0] + 0.0001,
+      `strokes on the PDF page are drawn where they are written (${pct2(inserted)} -> ${onPdf.map(pct2).join(" -> ")} % inked)`,
+    );
+
     // an image dropped on an editable notebook is inserted, the notebook stays open
     // another image than the inserted one, so its asset is new
     const dropStatus = await dropFile(page, "dot.png", await blackPng(page, 32));

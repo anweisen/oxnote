@@ -522,8 +522,7 @@ impl Viewer {
     let mut wet = wet_strokes(&mut doc.editor);
     let caret = doc.editor.text_caret();
     let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
-    for (block, stroke) in delta.added_strokes {
-      let origin = doc.editor.block(block).map_or(oxnote_core::Point::ZERO, |b| b.position);
+    for (block, origin, stroke) in delta.added_strokes {
       events.push(StrokeEvent::Add(block, origin, stroke));
     }
     self.host.with_canvas(&mut |device, queue, canvas| {

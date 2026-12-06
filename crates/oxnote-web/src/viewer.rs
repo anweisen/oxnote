@@ -604,18 +604,13 @@ impl Viewer {
     if delta.reload || !delta.changed_blocks.is_empty() {
       self.prepare();
     } else {
-      let origins: Vec<Point> = delta
-        .added_strokes
-        .iter()
-        .map(|(b, _)| opened.editor.block(*b).map_or(Point::ZERO, |b| b.position))
-        .collect();
       self
         .canvas
         .remove_strokes(&self.device, &self.queue, &delta.removed_strokes);
-      for ((block, stroke), origin) in delta.added_strokes.iter().zip(origins) {
+      for (block, origin, stroke) in &delta.added_strokes {
         self
           .canvas
-          .add_strokes(&self.device, &self.queue, *block, origin, std::slice::from_ref(stroke));
+          .add_strokes(&self.device, &self.queue, *block, *origin, std::slice::from_ref(stroke));
       }
     }
     self.show_wet();
