@@ -17,6 +17,7 @@ oxnote-editor.workspace = true
 oxnote-import-one.workspace = true
 oxnote-canvas.workspace = true
 oxnote-pdf.workspace = true
+oxnote-buildinfo.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

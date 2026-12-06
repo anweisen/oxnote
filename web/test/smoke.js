@@ -230,6 +230,9 @@ server.listen(0, async () => {
     const page = await start(browser, errors);
     const ready = await page.textContent("#status");
     check(ready.startsWith("ready"), `viewer starts: ${ready}`);
+    const build = await page.textContent("#build");
+    const buildRe = /^oxnote \d+\.\d+\.\d+ \((unknown|[0-9a-f]{9})(-dirty)?, \w+\)$/;
+    check(buildRe.test(build), `footer shows the build: ${build}`);
 
     const png = await blackPng(page);
     check(await page.isDisabled("#insert-file"), "insert is disabled with no notebook");

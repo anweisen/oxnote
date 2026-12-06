@@ -3877,6 +3877,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxnote-buildinfo"
+version = "0.1.0"
+
+[[package]]
 name = "oxnote-canvas"
 version = "0.1.0"
 dependencies = [
@@ -3898,6 +3902,7 @@ dependencies = [
  "clap",
  "image",
  "insta",
+ "oxnote-buildinfo",
  "oxnote-canvas",
  "oxnote-core",
  "oxnote-editor",
@@ -3930,6 +3935,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "oxnote-buildinfo",
  "oxnote-canvas",
  "oxnote-core",
  "oxnote-editor",
@@ -4018,6 +4024,7 @@ name = "oxnote-web"
 version = "0.1.0"
 dependencies = [
  "image",
+ "oxnote-buildinfo",
  "oxnote-canvas",
  "oxnote-core",
  "oxnote-editor",

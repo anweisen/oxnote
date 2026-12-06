@@ -16,10 +16,16 @@ use oxnote_import_one::import_path;
 use oxnote_store::{FsStorage, Store, into_ops, notebook_id_in};
 use uuid::Uuid;
 
+/// clap wants a `&'static str` without its `string` feature.
+fn build_version() -> &'static str {
+  static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+  VERSION.get_or_init(oxnote_buildinfo::describe)
+}
+
 #[derive(Parser)]
 #[command(
   name = "oxnote",
-  version,
+  version = build_version(),
   about = "Import, inspect, convert and render notebooks with oxnote"
 )]
 struct Cli {

@@ -355,7 +355,7 @@ the user's OK (Dependabot and GitHub attestations are GitHub features, not crate
 
 ### M11-1 Release builds from main that say which commit they are
 
-Status: open.
+Status: in progress (build info done 2026-12-06; release workflow next).
 
 Problem: testers run whatever build is lying around; a stale debug build already produced a false bug report (M9-1).
 

@@ -23,6 +23,7 @@ oxnote-store = { path = "crates/oxnote-store" }
 oxnote-ink = { path = "crates/oxnote-ink" }
 oxnote-editor = { path = "crates/oxnote-editor" }
 oxnote-pdf = { path = "crates/oxnote-pdf" }
+oxnote-buildinfo = { path = "crates/oxnote-buildinfo" }
 # onenote_parser's path type; keep on the version it uses
 typed-path = "0.12"
 serde = { version = "1", features = ["derive"] }

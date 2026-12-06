@@ -19,6 +19,7 @@ oxnote-store.workspace = true
 oxnote-canvas.workspace = true
 oxnote-pdf.workspace = true
 oxnote-editor.workspace = true
+oxnote-buildinfo.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 image.workspace = true

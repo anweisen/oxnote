@@ -9,3 +9,10 @@ mod viewer;
 
 #[cfg(target_arch = "wasm32")]
 pub use viewer::{PdfRenderer, RenderedTile, Viewer};
+
+/// Version, commit and profile for the page footer: `0.1.0 (abc123def, release)`.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn build_info() -> String {
+  oxnote_buildinfo::describe()
+}

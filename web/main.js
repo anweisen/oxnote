@@ -1,6 +1,6 @@
 // The web viewer's page: file picking, the tree, input on the canvas. Rendering and notebooks live in the wasm
 // module (crates/oxnote-web), built into ./pkg by scripts/build-web.sh.
-import init, { Viewer } from "./pkg/oxnote_web.js";
+import init, { Viewer, build_info } from "./pkg/oxnote_web.js";
 
 const $ = (id) => document.getElementById(id);
 const canvas = $("canvas");
@@ -623,6 +623,7 @@ function input() {
 
 async function main() {
   await init();
+  $("build").textContent = `oxnote ${build_info()}`;
   size();
   try {
     // ?webgl forces WebGL2 (a broken WebGPU, tests)

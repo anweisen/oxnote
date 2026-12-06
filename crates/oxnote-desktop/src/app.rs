@@ -197,7 +197,7 @@ impl Viewer {
         last_frame: None,
       });
     }
-    self.title = Some(format!("{} - oxnote", loaded.notebook.name));
+    self.title = Some(crate::window_title(Some(&loaded.notebook.name)));
     self.pdf_tiles = PdfTiles::default();
     self.doc = Some(Doc {
       rows: tree::rows(&loaded.notebook),
@@ -1426,7 +1426,7 @@ pub fn run(opts: Options) {
               requested: 0,
               preparer: None,
               ready: None,
-              title: None,
+              title: Some(crate::window_title(None)),
               redraw: true,
               view: ViewState::default(),
               host: default_host(opts.readback),

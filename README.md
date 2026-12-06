@@ -20,6 +20,7 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-desktop` | The `oxnote-desktop` viewer (GPUI): notebook tree on the left, the canvas on the right, pan and zoom. Read only in M3. See [Desktop app](#desktop-app). |
 | `crates/oxnote-web` | The web viewer's wasm side (wasm32 only): a `Viewer` that `web/main.js` drives (open, tree, editing, text boxes, insert, save) and a `PdfRenderer` for the PDF tile worker. See [Web viewer](#web-viewer). |
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
+| `crates/oxnote-buildinfo` | Version, git commit (`-dirty` with uncommitted changes) and build profile of the running binary; `OXNOTE_BUILD_COMMIT` overrides git, no git gives `unknown`. |
 
 Planned: a SwiftUI shell on iPad.
 
@@ -96,6 +97,9 @@ cargo run -p oxnote-cli -- info /tmp/Notes.oxnote         # info, convert, probe
 cargo run -p oxnote-cli -- render testdata/joplin-converter/ink.one --page 1 --out /tmp/page.png --zoom 2
 ```
 
+Which build is running: `oxnote --version` and `oxnote-desktop --version` print
+`oxnote 0.1.0 (<commit>[-dirty], <profile>)`; the desktop title bar and the web viewer's footer show it too.
+
 `oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
 exist or be empty. It writes a snapshot into the cache; `info`, `convert` and `probe` read it if it fits the folder.
 
@@ -137,6 +141,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | PDF: page sizes (rotation, crop box), whole-page and tile renders, text extraction, signatures, alignment on a generated v1/v2 lecture pair and on 200 seeded random edit scripts, moved pages, malformed and mutated files | `crates/oxnote-pdf/tests`, fixtures in `testdata/pdf/` | `cargo test`; `OXNOTE_UPDATE_PDF=1` rewrites the fixtures; `cargo run --release -p oxnote-pdf --example pdf_bench -- <file.pdf>` and `--example pdf_replace -- <old.pdf> <new.pdf>` for timings and real version pairs |
 | canvas geometry: segment expansion, anchors, view transform, text layout boxes, tables, image downscale | `crates/oxnote-canvas/src` | `cargo test`, no GPU |
 | canvas golden images (ink, rich text, table, images/files/PDF previews, anchors + zoom, a `testdata/` page) | `crates/oxnote-canvas/tests/golden.rs`, PNGs in `tests/golden/` | `cargo test` with Mesa llvmpipe, else skipped; CI Linux installs lavapipe and sets `OXNOTE_REQUIRE_GPU=1`; `OXNOTE_UPDATE_GOLDEN=1` rewrites them |
+| build info: describe and title formats, `oxnote --version`, desktop title and `--version` | `crates/oxnote-buildinfo/src`, `crates/oxnote-cli/tests/version_cli.rs`, `crates/oxnote-desktop/src/main.rs` | `cargo test` |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
@@ -144,7 +149,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
-| web viewer in headless Chromium (WebGL2): both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), no page errors | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
+| web viewer in headless Chromium (WebGL2): both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), no page errors, the build footer | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
 
 ## Test data
 

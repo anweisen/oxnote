@@ -43,6 +43,7 @@
   aside div { padding: 3px 10px; overflow-wrap: anywhere; }
   aside .ok { color: var(--dim); }
   aside .problem { color: #e5a50a; }
+  #build { flex: none; padding: 2px 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11px; }
   @media (max-width: 640px) { nav { width: 40%; } }
 </style>
 </head>
@@ -71,6 +72,7 @@
   </div>
   <aside id="sync" hidden><h2>Sync</h2><div id="sync-lines"></div></aside>
 </main>
+<footer id="build"></footer>
 <script type="module" src="main.js"></script>
 </body>
 </html>
