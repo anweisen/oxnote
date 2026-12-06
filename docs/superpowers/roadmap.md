@@ -280,7 +280,9 @@ Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
 
 ### M10-8 Ink on the right of two side-by-side PDF printouts is drawn on the left one
 
-Status: needs check (the user re-tests side-by-side printouts on Windows with a release build)
+Status: done (`27e4b76`; the user confirmed on the Windows desktop release build of `4e14da4`, 2026-12-06: two
+different PDFs and the same PDF twice side by side, ink stays on the right printout after pen up and reload, the
+eraser hits it there; web not re-checked by hand, covered by the automated tests)
 
 Report (user, Windows, before 2026-12-05): two PDF printouts side by side on one page; ink written on the right one
 is drawn on the left one once the pen lifts (wet ink was in the right place). The eraser still hits the stroke at its
