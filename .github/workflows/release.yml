@@ -45,7 +45,8 @@ jobs:
         run: |
           v=$(target/release/oxnote.exe --version)
           echo "$v"
-          case "$v" in *"(${GITHUB_SHA::9}, release)"*) ;; *) echo "expected (${GITHUB_SHA::9}, release)"; exit 1 ;; esac
+          want="(${GITHUB_SHA::9}, release)"
+          case "$v" in *"$want"*) ;; *) echo "expected $want"; exit 1 ;; esac
       - name: zip
         run: |
           zip="oxnote-${GITHUB_SHA::9}-windows-x86_64.zip"
@@ -61,7 +62,8 @@ jobs:
 
   linux:
     name: linux-x86_64
-    runs-on: ubuntu-latest
+    # binaries need the glibc they were linked against or newer: ubuntu-latest (glibc 2.43) excludes Ubuntu 24.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,7 +82,8 @@ jobs:
           for b in oxnote oxnote-desktop; do
             v=$(target/release/$b --version)
             echo "$v"
-            case "$v" in *"(${GITHUB_SHA::9}, release)"*) ;; *) echo "expected (${GITHUB_SHA::9}, release)"; exit 1 ;; esac
+            want="(${GITHUB_SHA::9}, release)"
+            case "$v" in *"$want"*) ;; *) echo "expected $want"; exit 1 ;; esac
           done
       - name: zip
         run: |
@@ -195,4 +198,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" oxnote-*.zip SHA256SUMS
+        run: >-
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG"
+          oxnote-*.zip SHA256SUMS

@@ -182,6 +182,7 @@ feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trail
 commit `--version` and the title bar show). The `sums` job writes `SHA256SUMS` over the zips and attests each zip's
 build provenance. With `-f publish=true -f tag=<tag>` a last job downloads exactly those zips (no rebuild), checks them
 against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit.
+The Linux binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer.
 
 Verify a build: each artifact is the zip itself (uploaded unarchived); take it from the run page or with
 `gh api repos/anweisen/oxnote/actions/artifacts/<artifact id>/zip > <name>` (`gh run download` unpacks it). Then
