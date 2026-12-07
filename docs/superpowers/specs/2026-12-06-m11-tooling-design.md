@@ -67,7 +67,8 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   `git status --porcelain --untracked-files=no` (dirty = non-empty), reads cargo's `PROFILE`, and sets
   `OXNOTE_COMMIT`, `OXNOTE_DIRTY`, `OXNOTE_PROFILE` rustc env vars. Env override `OXNOTE_BUILD_COMMIT` wins over git
   (source tarballs, CI without `.git`); no git and no override gives commit `unknown`. Reruns on `.git/HEAD`,
-  the current ref file and `.git/index` changes.
+  the current ref file and `.git/index` changes, and on the sources (`crates/`, `xtask/`, `Cargo.toml`,
+  `Cargo.lock`, `web/` without `pkg` and `node_modules`), so an unstaged edit after a clean build gives `-dirty`.
 - API: `pub const VERSION: &str` (workspace version), `COMMIT: &str`, `DIRTY: bool`, `PROFILE: &str`,
   `pub fn describe() -> String` = `0.1.0 (abc123def-dirty, release)` (no `-dirty` when clean).
 - Shown in: `oxnote --version` (and `oxnote -V`) prints `oxnote <describe()>`; desktop `--version` prints the same

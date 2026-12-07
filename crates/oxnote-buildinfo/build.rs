@@ -4,12 +4,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "src/rerun.rs"]
+mod rerun;
+
 fn main() {
   let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
   println!("cargo:rerun-if-env-changed=OXNOTE_BUILD_COMMIT");
   println!("cargo:rerun-if-changed=build.rs");
-  if let Some(git_dir) = find_git_dir(&manifest) {
+  if let Some((root, git_dir)) = find_git_dir(&manifest) {
     watch_git(&git_dir);
+    for path in rerun::source_paths(&root) {
+      println!("cargo:rerun-if-changed={}", path.display());
+    }
   }
 
   let (commit, dirty) = match std::env::var("OXNOTE_BUILD_COMMIT") {
@@ -41,17 +47,17 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
   Some(String::from_utf8(out.stdout).ok()?.trim().to_string())
 }
 
-/// The git directory of the checkout holding `start`; follows a `.git` file (worktrees, submodules).
-fn find_git_dir(start: &Path) -> Option<PathBuf> {
+/// The root and git directory of the checkout holding `start`; follows a `.git` file (worktrees, submodules).
+fn find_git_dir(start: &Path) -> Option<(PathBuf, PathBuf)> {
   for dir in start.ancestors() {
     let dot_git = dir.join(".git");
     if dot_git.is_dir() {
-      return Some(dot_git);
+      return Some((dir.to_path_buf(), dot_git));
     }
     if dot_git.is_file() {
       let text = std::fs::read_to_string(&dot_git).ok()?;
       let rel = text.trim().strip_prefix("gitdir:")?.trim();
-      return Some(dir.join(rel));
+      return Some((dir.to_path_buf(), dir.join(rel)));
     }
   }
   None

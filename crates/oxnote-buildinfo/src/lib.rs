@@ -29,8 +29,66 @@ fn dirty_mark(dirty: bool) -> &'static str {
 }
 
 #[cfg(test)]
+mod rerun;
+
+#[cfg(test)]
 mod tests {
   use super::*;
+  use std::path::{Path, PathBuf};
+
+  fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("oxnote-buildinfo-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+  }
+
+  fn touch(root: &Path, rel: &str) {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "").unwrap();
+  }
+
+  #[test]
+  fn rerun_paths_cover_sources_but_not_web_build_output() {
+    let root = scratch("full");
+    for rel in [
+      "crates/a/src/lib.rs",
+      "xtask/src/main.rs",
+      "Cargo.toml",
+      "Cargo.lock",
+      "web/main.js",
+      "web/index.html",
+      "web/pkg/oxnote_web_bg.wasm",
+      "web/test/smoke.js",
+      "web/test/node_modules/x/index.js",
+      "docs/a.md",
+    ] {
+      touch(&root, rel);
+    }
+    let want: Vec<PathBuf> = [
+      "crates",
+      "xtask",
+      "Cargo.toml",
+      "Cargo.lock",
+      "web/index.html",
+      "web/main.js",
+      "web/test/smoke.js",
+    ]
+    .iter()
+    .map(|p| root.join(p))
+    .collect();
+    assert_eq!(rerun::source_paths(&root), want);
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn rerun_paths_skip_missing_roots() {
+    let root = scratch("empty");
+    touch(&root, "Cargo.toml");
+    assert_eq!(rerun::source_paths(&root), vec![root.join("Cargo.toml")]);
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 
   #[test]
   fn describe_formats_clean() {
