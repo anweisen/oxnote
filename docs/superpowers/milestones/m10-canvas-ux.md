@@ -15,6 +15,13 @@ Problem: zoom moves in hard steps. Expected: continuous zoom like OneNote: pinch
 Ctrl+wheel with smooth deltas (high-resolution wheel, precision touchpad), anchored at the cursor or pinch centre.
 Overlaps with the pinch from M10-3 (reuse it).
 
+Report (user, 2026-12-07): zooming with the mouse (Ctrl + scroll wheel) still jumps in steps; it must be a smooth zoom
+motion. Expected: a notched wheel step starts an animated zoom towards the new target (eased over roughly
+100-150 ms, frame-rate independent, anchored at the cursor); further notches during the animation retarget it instead
+of queueing jumps; high-resolution wheels and touchpads apply their deltas directly. Verify: a unit test of the
+animation (same end zoom and anchor for any frame rate, retargeting mid-animation), and the user zooms with a notched
+mouse wheel on Windows and sees no steps.
+
 ### M10-2 Scrolling bounded to the page content
 
 Status: open.
@@ -65,6 +72,12 @@ hardware support only, a device sold without its pen also reports it); iPadOS `U
 first pen event (hover or contact) always switches to pen mode; an explicit choice in the toggle beats every signal.
 The hand tool then applies to finger and mouse only, never to the pen.
 Covers desktop and web; reuses the router in `oxnote-editor/src/route.rs`.
+
+Keyboard and mouse only (user, 2026-12-07): the default actions must also work on setups with only a keyboard and a
+mouse (no pen, no touch). Expected: with a drawing tool selected, Ctrl + left-click drag pans the page instead of
+drawing (user's request); the wheel scrolls, Shift + wheel scrolls sideways, Ctrl + wheel zooms (M10-1). Proposed in
+the same spirit (to confirm in the M10 spec): middle-button drag also pans. Verify: router unit tests for Ctrl + left
+drag (pans, draws nothing) and plain left drag (draws), plus an automation-channel test (M11-5) with mouse input.
 
 
 ### M10-8 Ink on the right of two side-by-side PDF printouts is drawn on the left one
