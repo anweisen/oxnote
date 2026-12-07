@@ -5,10 +5,22 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    commit-message:
+      prefix: ci
   - package-ecosystem: cargo
     directories: [/, /fuzz]
     schedule:
       interval: weekly
+    commit-message:
+      prefix: build
+      include: scope
     groups:
       cargo-minor:
         update-types: [minor, patch]
+    ignore:
+      # oxnote-import-one hands typed-path paths to onenote_parser, which uses 0.12; bump together with the pin
+      - dependency-name: typed-path
+        update-types: [version-update:semver-major]
+      # wgpu-hal, gpu-allocator and gpui still use windows 0.62; one version keeps the HWND types compatible
+      - dependency-name: windows
+        update-types: [version-update:semver-major]
