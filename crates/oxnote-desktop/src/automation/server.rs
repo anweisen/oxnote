@@ -235,8 +235,22 @@ fn refuse(writer: &mut TcpStream, response: &Response) {
   let _ = writeln!(writer, "{}", response.to_line());
   let _ = writer.flush();
   let _ = writer.shutdown(Shutdown::Write);
-  let _ = writer.set_read_timeout(Some(REFUSE_DRAIN));
-  let _ = io::copy(&mut writer.take(REFUSE_DRAIN_BYTES), &mut io::sink());
+  // one deadline for the whole drain, so a client sending a byte now and then cannot hold the listener
+  let deadline = Instant::now() + REFUSE_DRAIN;
+  let mut left = REFUSE_DRAIN_BYTES;
+  let mut buf = [0u8; 4096];
+  while left > 0 {
+    let time = deadline.saturating_duration_since(Instant::now());
+    if time.is_zero() || writer.set_read_timeout(Some(time)).is_err() {
+      return;
+    }
+    match writer.read(&mut buf) {
+      Ok(0) => return,
+      Ok(n) => left = left.saturating_sub(n as u64),
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+      Err(_) => return,
+    }
+  }
 }
 
 fn serve(
@@ -581,5 +595,32 @@ mod tests {
     assert_eq!(answer["ok"], false);
     assert!(answer["error"].as_str().unwrap().contains("too long"), "{answer}");
     assert!(c.closed());
+  }
+
+  #[test]
+  fn a_trickling_refused_client_does_not_hold_the_listener() {
+    let dir = temp_dir("drain");
+    let path = dir.join("info.json");
+    let (_server, rx) = Server::start(&path).unwrap();
+    stub_executor(rx);
+    let info = read_info(&path);
+    let mut c = Client::connect(info.port).unwrap();
+    assert_eq!(c.send(r#"{"token":"nope"}"#).unwrap()["error"], "unauthorized");
+    // keep sending one byte every 20 ms, each read of the drain well within its timeout
+    let mut writer = c.writer;
+    let trickle = std::thread::spawn(move || {
+      for _ in 0..100 {
+        if writer.write_all(b"x").is_err() {
+          break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+      }
+    });
+    let started = std::time::Instant::now();
+    let mut c = Client::connect(info.port).unwrap();
+    assert_eq!(c.send(&format!(r#"{{"token":"{}"}}"#, info.token)).unwrap()["ok"], true);
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_secs(1), "the next client waited {waited:?}");
+    trickle.join().unwrap();
   }
 }
