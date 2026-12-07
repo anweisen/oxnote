@@ -1,4 +1,4 @@
-//! Percentiles for the `--bench` measurements.
+//! Percentiles for the `--bench` measurements and the automation `stats` command.
 
 #[derive(Default)]
 pub struct Samples(Vec<f64>);
@@ -6,6 +6,10 @@ pub struct Samples(Vec<f64>);
 impl Samples {
   pub fn push(&mut self, v: f64) {
     self.0.push(v);
+  }
+
+  pub fn len(&self) -> usize {
+    self.0.len()
   }
 
   /// Nearest-rank percentile.

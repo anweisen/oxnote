@@ -224,7 +224,7 @@ cargo run --release -p oxnote-desktop -- "testdata/onenote-rs/New Section Group/
 cargo run --release -p oxnote-desktop -- --bench path/to/notebook     # page switch and frame times, then quits
 ```
 
-`oxnote-desktop [--readback] [--largest] [--bench] [--pen] [PATH]` opens a notebook folder or imports a OneNote `.one`,
+`oxnote-desktop [--readback] [--largest] [--bench] [--pen] [--automation INFO_FILE] [PATH]` opens a notebook folder or imports a OneNote `.one`,
 `.onetoc2` or folder in memory; without `PATH` use "Open file" / "Open folder" (Ctrl+O, Ctrl+Shift+O). The tree lists
 section groups, sections and pages (sub-pages indented); a page opens fitted to the canvas width (never above 100 %).
 The notebook loads on a background thread (the window shows "Loading..." meanwhile). Pages are prepared on a worker
@@ -248,6 +248,18 @@ previous page stays visible until the new one is ready, and a page the user alre
 - `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
   frames and prints percentiles plus the time from start to the first painted window and the first page; `--pen`
   starts with the Pen tool selected (for pen tests).
+- `--automation INFO_FILE` (off without the flag, `src/automation`) lets tests and agents drive the app: it listens on
+  `127.0.0.1:0` only and writes `{"port","token","pid"}` to the new file `INFO_FILE` (mode 0600 on Unix; on Windows put
+  it in a per-user directory), deleted on a clean exit. JSON lines over TCP, one client at a time: the first line is
+  `{"token":"..."}` (answered `{"ok":true}`); a wrong one gets `{"ok":false,"error":"unauthorized"}` and the connection
+  closes, and after 3 failures the channel stops accepting until restart. Then one request per line (field `cmd`):
+  `open {path}` (answers once loaded), `page {index}`, `tool {name}` (pen, pencil, highlighter, eraser, lasso, text,
+  hand, none), `pointer {kind: pen|touch|mouse, phase: down|move|up|cancel, samples: [{x, y, pressure, tilt_x,
+  tilt_y, t_ms}]}` in page points (tilt in degrees) through the same input router as real pen input, `wait_idle` (no
+  load, page prepare, paint, PDF tile, image upload or unsaved text left; gives up after 60 s), `screenshot {path}`
+  (PNG of the current view rendered offscreen at the window's size and zoom), `stats` (frame render and
+  input-to-present p50/p95/max and counts), `quit`. Answers are `{"ok":true,...}` or `{"ok":false,"error":"..."}`; an
+  unknown command is an error, not a disconnect.
 
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,

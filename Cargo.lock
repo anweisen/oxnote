@@ -3944,6 +3944,8 @@ dependencies = [
  "oxnote-store",
  "pollster",
  "raw-window-handle",
+ "serde",
+ "serde_json",
  "uuid",
  "wgpu 30.0.2",
  "windows 0.62.2",

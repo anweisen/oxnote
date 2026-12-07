@@ -27,6 +27,8 @@ use crate::tree::{self, PageRef, Row, RowKind};
 use crate::view::ViewState;
 use oxnote_canvas::{PagePreparer, PreparedPage, View};
 
+mod automation;
+
 pub struct Options {
   pub path: Option<PathBuf>,
   pub readback: bool,
@@ -38,6 +40,8 @@ pub struct Options {
   pub pen: bool,
   /// Process start, for the time to the first page.
   pub started: Instant,
+  /// The automation channel, already listening (`--automation`).
+  pub automation: Option<automation::Channel>,
 }
 
 struct Doc {
@@ -116,6 +120,13 @@ struct Viewer {
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
   sync_open: bool,
+  /// Generation of the last prepared page the worker returned.
+  prepared: u64,
+  /// PDF tile jobs on the background executor.
+  pdf_jobs: usize,
+  /// The view of the last paint, for automation pointers and screenshots.
+  last_view: Option<View>,
+  automation: Option<automation::Automation>,
 }
 
 /// Physical pixels per point at zoom 1.
@@ -163,10 +174,18 @@ impl Viewer {
       Err(e) => {
         self.status = format!("{e:#}");
         eprintln!("{e:#}");
+        if let Some(a) = &mut self.automation {
+          a.opened(crate::automation::protocol::Response::err(self.status.clone()));
+        }
         return;
       }
     };
     let pages = tree::pages(&loaded.notebook);
+    if let Some(a) = &mut self.automation {
+      a.opened(crate::automation::protocol::Response::ok_with(
+        serde_json::json!({"pages": pages.len(), "warnings": loaded.warnings.len()}),
+      ));
+    }
     self.status = format!(
       "{} pages, {} warnings, loaded in {} ms",
       pages.len(),
@@ -268,6 +287,7 @@ impl Viewer {
     cx.spawn(async move |this, cx| {
       let result = job.await;
       let _ = this.update(cx, |this, cx| {
+        this.prepared = this.prepared.max(generation);
         if this.generation == generation
           && let Some(ready) = result
         {
@@ -365,10 +385,14 @@ impl Viewer {
       origin: self.view.origin,
       background: Color::rgb(0xff, 0xff, 0xff),
     };
+    self.last_view = Some(view);
     self.sync_pen();
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
     let rendered = self.host.paint(window, bounds, &view, &overlays, redraw);
+    if let (Some(a), Some(took)) = (&mut self.automation, rendered) {
+      a.frame(took);
+    }
     self.after_paint(window, cx);
     if let Some(took) = prepare
       && let Some(start) = self.page_switch.take()
@@ -428,10 +452,12 @@ impl Viewer {
     let job = cx
       .background_executor()
       .spawn(async move { tiles.render(&requests, &hashes, loaded.assets.as_ref()) });
+    self.pdf_jobs += 1;
     cx.spawn(async move |this, cx| {
       let rendered = job.await;
       let mut waiting = false;
       let _ = this.update(cx, |this, cx| {
+        this.pdf_jobs -= 1;
         this.host.with_canvas(&mut |device, queue, canvas| {
           for (key, tile) in &rendered {
             match tile {
@@ -592,36 +618,43 @@ impl Viewer {
   fn drain_pen(&mut self, cx: &mut Context<Self>) {
     let Some(pen) = self.host.pen_input() else { return };
     for e in pen.drain() {
-      match e {
-        PenEvent::Down(kind, sample) => {
-          // refused: the rest of this gesture finds no gesture in the editor and does nothing
-          if self.refuse_paused(cx) {
-            continue;
-          }
-          self.inking = true;
-          self.edit(cx, |ed| ed.pointer_down(kind, sample));
-        }
-        PenEvent::Move(samples) => self.edit(cx, |ed| ed.pointer_move(&samples)),
-        PenEvent::Up => {
-          self.inking = false;
-          self.edit(cx, |ed| ed.pointer_up());
-        }
-        PenEvent::Cancel => {
-          self.inking = false;
-          self.edit(cx, |ed| ed.pointer_cancel());
-        }
-        PenEvent::View { dx, dy, factor, at } => {
-          let scale = pen.view().map_or(oxnote_canvas::PX_PER_PT, |v| v.scale);
-          self.view.pan(dx, dy, scale);
-          self.view.zoom_at(factor, at, scale);
-          self.redraw = true;
-          cx.notify();
-        }
-        PenEvent::PenSeen => {
-          crate::pen::save_touch(&pen.router.borrow());
-          cx.notify();
-        }
+      if e == PenEvent::PenSeen {
+        crate::pen::save_touch(&pen.router.borrow());
+        cx.notify();
+        continue;
       }
+      let scale = pen.view().map_or(oxnote_canvas::PX_PER_PT, |v| v.scale);
+      self.pen_event(e, scale, cx);
+    }
+  }
+
+  /// One pen, touch or automation event for the editor or the view; `scale` is the view's pixels per point at zoom 1.
+  fn pen_event(&mut self, e: PenEvent, scale: f32, cx: &mut Context<Self>) {
+    match e {
+      PenEvent::Down(kind, sample) => {
+        // refused: the rest of this gesture finds no gesture in the editor and does nothing
+        if self.refuse_paused(cx) {
+          return;
+        }
+        self.inking = true;
+        self.edit(cx, |ed| ed.pointer_down(kind, sample));
+      }
+      PenEvent::Move(samples) => self.edit(cx, |ed| ed.pointer_move(&samples)),
+      PenEvent::Up => {
+        self.inking = false;
+        self.edit(cx, |ed| ed.pointer_up());
+      }
+      PenEvent::Cancel => {
+        self.inking = false;
+        self.edit(cx, |ed| ed.pointer_cancel());
+      }
+      PenEvent::View { dx, dy, factor, at } => {
+        self.view.pan(dx, dy, scale);
+        self.view.zoom_at(factor, at, scale);
+        self.redraw = true;
+        cx.notify();
+      }
+      PenEvent::PenSeen => {}
     }
   }
 
@@ -1098,6 +1131,8 @@ impl Viewer {
   }
 
   fn shutdown(&mut self, window: &mut Window, cx: &mut App) {
+    // removes the info file; a quit's answer was already written
+    self.automation = None;
     // wgpu surface and device first, then the child window, then GPUI
     self.host.shutdown(window);
     cx.quit();
@@ -1401,7 +1436,8 @@ impl Render for Viewer {
   }
 }
 
-pub fn run(opts: Options) {
+pub fn run(mut opts: Options) {
+  let automation_channel = opts.automation.take();
   gpui_platform::application().run(move |cx: &mut App| {
     let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
     let window = cx
@@ -1450,7 +1486,14 @@ pub fn run(opts: Options) {
               sync: None,
               sync_open: false,
               page_bounds: None,
+              prepared: 0,
+              pdf_jobs: 0,
+              last_view: None,
+              automation: automation_channel.map(automation::Automation::new),
             };
+            if v.automation.is_some() {
+              automation::start_polling(window, cx);
+            }
             if let Some(path) = opts.path.clone() {
               v.open(path, cx);
             }
