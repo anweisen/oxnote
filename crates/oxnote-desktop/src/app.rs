@@ -18,7 +18,7 @@ use oxnote_store::{StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
-use crate::load::{Loaded, NotebookEditor, load};
+use crate::load::{Loaded, Loads, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
@@ -75,8 +75,8 @@ struct Viewer {
   largest: bool,
   bench_requested: bool,
   doc: Option<Doc>,
-  /// Path of the notebook being opened in the background.
-  loading: Option<PathBuf>,
+  /// The notebook being opened in the background; only the newest load is applied.
+  loading: Loads,
   selected: Option<PageRef>,
   /// Bumped on every page selection; a prepared page from an older generation is dropped.
   generation: u64,
@@ -155,11 +155,15 @@ impl Viewer {
   /// Loads or imports `path` on a background thread; the window stays responsive meanwhile.
   fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
     self.status = format!("loading {}", path.display());
-    self.loading = Some(path.clone());
+    let id = self.loading.start(path.clone());
     let t = Instant::now();
     cx.spawn(async move |this, cx| {
       let result = cx.background_executor().spawn(async move { load(&path) }).await;
       let _ = this.update(cx, |this, cx| {
+        // a later open replaced this one: dropped, and it answers no automation request
+        if !this.loading.finish(id) {
+          return;
+        }
         this.loaded(result, t.elapsed(), cx);
         cx.notify();
       });
@@ -168,7 +172,6 @@ impl Viewer {
   }
 
   fn loaded(&mut self, result: anyhow::Result<(Loaded, NotebookEditor)>, took: Duration, cx: &mut Context<Self>) {
-    self.loading = None;
     let (loaded, editor) = match result {
       Ok(opened) => opened,
       Err(e) => {
@@ -1323,7 +1326,7 @@ impl Render for Viewer {
               .py_1()
               .children(rows)
               .when(self.doc.is_none(), |d| {
-                let hint = match &self.loading {
+                let hint = match self.loading.path() {
                   Some(path) => format!(
                     "Loading {}...",
                     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
@@ -1455,7 +1458,7 @@ pub fn run(mut opts: Options) {
               largest: opts.largest || opts.bench,
               bench_requested: opts.bench,
               doc: None,
-              loading: None,
+              loading: Loads::default(),
               selected: None,
               generation: 0,
               wanted: Arc::new(AtomicU64::new(0)),

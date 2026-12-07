@@ -171,7 +171,7 @@ impl Viewer {
   /// What is still being worked on, or `None` when idle: loading, preparing or uploading the page, a paint, PDF
   /// tiles rendering, a text box not saved yet. Strokes are saved when the pointer lifts.
   fn pending(&mut self) -> Option<&'static str> {
-    if self.loading.is_some() {
+    if self.loading.path().is_some() {
       return Some("loading the notebook");
     }
     let page_open = self.doc.as_ref().is_some_and(|d| d.editor.page_id().is_some());

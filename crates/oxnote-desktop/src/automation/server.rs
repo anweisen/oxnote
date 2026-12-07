@@ -2,13 +2,13 @@
 //! thread through a channel; each carries the sender for its response.
 
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::protocol::{self, Request, Response};
 
@@ -17,9 +17,25 @@ pub type Requests = Receiver<(Request, Sender<Response>)>;
 
 /// Failed token checks after which the channel stops accepting until the app restarts.
 pub const MAX_FAILURES: u32 = 3;
-/// How long a new connection may take to send its token line, and how long that line may be.
-const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
-const AUTH_MAX_BYTES: u64 = 4096;
+/// Bounds on what a client may send.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+  /// The whole token line must arrive within this, however it is split.
+  pub auth_timeout: Duration,
+  pub auth_max_bytes: usize,
+  /// A longer request line is answered with an error and the connection closes.
+  pub max_line: usize,
+}
+
+impl Default for Limits {
+  fn default() -> Self {
+    Limits {
+      auth_timeout: Duration::from_secs(5),
+      auth_max_bytes: 4096,
+      max_line: 1 << 20,
+    }
+  }
+}
 
 pub struct Server {
   addr: SocketAddr,
@@ -39,6 +55,10 @@ impl Server {
   /// Binds `127.0.0.1:0`, writes `{"port","token","pid"}` to `info_file` (which must not exist yet) and starts the
   /// listener thread.
   pub fn start(info_file: &Path) -> io::Result<(Server, Requests)> {
+    Server::start_with(info_file, Limits::default())
+  }
+
+  pub fn start_with(info_file: &Path, limits: Limits) -> io::Result<(Server, Requests)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() {
@@ -52,7 +72,7 @@ impl Server {
     let (thread_stop, thread_written) = (stop.clone(), written.clone());
     let spawned = std::thread::Builder::new()
       .name("oxnote-automation".into())
-      .spawn(move || listen(listener, &token, &tx, &thread_stop, &thread_written));
+      .spawn(move || listen(listener, &token, limits, &tx, &thread_stop, &thread_written));
     if let Err(e) = spawned {
       let _ = std::fs::remove_file(info_file);
       return Err(e);
@@ -133,6 +153,7 @@ enum Served {
 fn listen(
   listener: TcpListener,
   token: &str,
+  limits: Limits,
   tx: &Sender<(Request, Sender<Response>)>,
   stop: &AtomicBool,
   written: &Written,
@@ -143,7 +164,7 @@ fn listen(
       return;
     }
     let Ok(stream) = stream else { continue };
-    match serve(stream, token, tx, written) {
+    match serve(stream, token, limits, tx, written) {
       Ok(Served::Unauthorized) => {
         failures += 1;
         if failures >= MAX_FAILURES {
@@ -157,30 +178,91 @@ fn listen(
   }
 }
 
+enum Line {
+  Text(String),
+  Eof,
+  TooLong,
+  TimedOut,
+}
+
+/// One line of at most `max` bytes (newline included). With a `deadline` the whole line must arrive by then,
+/// however the client splits it.
+fn read_line(reader: &mut BufReader<TcpStream>, max: usize, deadline: Option<Instant>) -> io::Result<Line> {
+  let mut buf = Vec::new();
+  loop {
+    if let Some(deadline) = deadline {
+      let left = deadline.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+        return Ok(Line::TimedOut);
+      }
+      reader.get_ref().set_read_timeout(Some(left))?;
+    }
+    let available = match reader.fill_buf() {
+      Ok(b) => b,
+      Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+      Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(Line::TimedOut),
+      Err(e) => return Err(e),
+    };
+    if available.is_empty() {
+      return Ok(if buf.is_empty() {
+        Line::Eof
+      } else {
+        Line::Text(String::from_utf8_lossy(&buf).into_owned())
+      });
+    }
+    let (take, done) = match available.iter().position(|b| *b == b'\n') {
+      Some(i) => (i + 1, true),
+      None => (available.len(), false),
+    };
+    buf.extend_from_slice(&available[..take]);
+    reader.consume(take);
+    if buf.len() > max {
+      return Ok(Line::TooLong);
+    }
+    if done {
+      return Ok(Line::Text(String::from_utf8_lossy(&buf).into_owned()));
+    }
+  }
+}
+
+/// Answers and closes the connection (write side; the client reads the answer, then sees the end).
+fn refuse(writer: &mut TcpStream, response: &Response) {
+  let _ = writeln!(writer, "{}", response.to_line());
+  let _ = writer.flush();
+  let _ = writer.shutdown(Shutdown::Write);
+}
+
 fn serve(
   stream: TcpStream,
   token: &str,
+  limits: Limits,
   tx: &Sender<(Request, Sender<Response>)>,
   written: &Written,
 ) -> io::Result<Served> {
-  stream.set_read_timeout(Some(AUTH_TIMEOUT))?;
   let mut reader = BufReader::new(stream.try_clone()?);
   let mut writer = stream;
-  let mut line = String::new();
-  let read = (&mut reader).take(AUTH_MAX_BYTES).read_line(&mut line);
-  if !matches!(read, Ok(n) if n > 0) || !authenticate(&line, token) {
-    let _ = writeln!(writer, "{}", Response::unauthorized().to_line());
-    let _ = writer.flush();
-    let _ = writer.shutdown(Shutdown::Write);
-    return Ok(Served::Unauthorized);
+  let deadline = Instant::now() + limits.auth_timeout;
+  match read_line(&mut reader, limits.auth_max_bytes, Some(deadline)) {
+    Ok(Line::Text(line)) if authenticate(&line, token) => {}
+    _ => {
+      refuse(&mut writer, &Response::unauthorized());
+      return Ok(Served::Unauthorized);
+    }
   }
   writer.set_read_timeout(None)?;
   reply(&mut writer, &Response::ok(), written)?;
   loop {
-    line.clear();
-    if reader.read_line(&mut line)? == 0 {
-      return Ok(Served::Done);
-    }
+    let line = match read_line(&mut reader, limits.max_line, None)? {
+      Line::Text(line) => line,
+      Line::Eof | Line::TimedOut => return Ok(Served::Done),
+      Line::TooLong => {
+        refuse(
+          &mut writer,
+          &Response::err(format!("request line too long (over {} bytes)", limits.max_line)),
+        );
+        return Ok(Served::Done);
+      }
+    };
     if line.trim().is_empty() {
       continue;
     }
@@ -399,5 +481,92 @@ mod tests {
     if let Ok(mut c) = Client::connect(info.port) {
       assert_eq!(c.send(&format!(r#"{{"token":"{}"}}"#, info.token)), None);
     }
+  }
+
+  fn quick_limits() -> Limits {
+    Limits {
+      auth_timeout: Duration::from_millis(300),
+      auth_max_bytes: 4096,
+      max_line: 64,
+    }
+  }
+
+  #[test]
+  fn auth_deadline_covers_the_whole_line() {
+    let dir = temp_dir("trickle");
+    let path = dir.join("info.json");
+    let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
+    stub_executor(rx);
+    let info = read_info(&path);
+    let mut c = Client::connect(info.port).unwrap();
+    let line = format!("{{\"token\":\"{}\"}}\n", info.token);
+    let started = std::time::Instant::now();
+    // each byte well within the timeout, the whole line not
+    for b in line.as_bytes() {
+      if c.writer.write_all(&[*b]).is_err() {
+        break;
+      }
+      std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut answer = String::new();
+    let _ = c.reader.read_line(&mut answer);
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    let v: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(v["error"], "unauthorized", "{answer}");
+    assert!(c.closed());
+  }
+
+  #[test]
+  fn silent_client_times_out_unauthorized() {
+    let dir = temp_dir("silent");
+    let path = dir.join("info.json");
+    let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
+    stub_executor(rx);
+    let info = read_info(&path);
+    let mut c = Client::connect(info.port).unwrap();
+    let mut answer = String::new();
+    c.reader.read_line(&mut answer).unwrap();
+    assert!(answer.contains("unauthorized"), "{answer}");
+    assert!(c.closed());
+  }
+
+  #[test]
+  fn first_line_over_4_kib_is_unauthorized() {
+    let dir = temp_dir("long-auth");
+    let path = dir.join("info.json");
+    let (_server, rx) = Server::start(&path).unwrap();
+    stub_executor(rx);
+    let info = read_info(&path);
+    let mut c = Client::connect(info.port).unwrap();
+    // valid JSON with the right token, padded past the limit
+    let line = format!("{{\"token\":\"{}\"{}}}", info.token, " ".repeat(5000));
+    let answer = c.send(&line).unwrap();
+    assert_eq!(answer["error"], "unauthorized");
+    // the same line within the limit is accepted
+    let mut c = Client::connect(info.port).unwrap();
+    let line = format!("{{\"token\":\"{}\"{}}}", info.token, " ".repeat(100));
+    assert_eq!(c.send(&line).unwrap()["ok"], true);
+  }
+
+  #[test]
+  fn request_line_over_the_cap_is_an_error_and_closes() {
+    let dir = temp_dir("long-request");
+    let path = dir.join("info.json");
+    let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
+    stub_executor(rx);
+    let info = read_info(&path);
+    let mut c = Client::connect(info.port).unwrap();
+    assert_eq!(c.send(&format!(r#"{{"token":"{}"}}"#, info.token)).unwrap()["ok"], true);
+    assert_eq!(
+      c.send(r#"{"cmd":"stats"}"#).unwrap()["frames"],
+      7,
+      "a short line is fine"
+    );
+    let answer = c
+      .send(&format!(r#"{{"cmd":"stats","pad":"{}"}}"#, "x".repeat(200)))
+      .unwrap();
+    assert_eq!(answer["ok"], false);
+    assert!(answer["error"].as_str().unwrap().contains("too long"), "{answer}");
+    assert!(c.closed());
   }
 }

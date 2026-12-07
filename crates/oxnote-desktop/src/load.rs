@@ -55,3 +55,67 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
   };
   Ok((loaded, editor))
 }
+
+/// Notebook loads on the background thread, tagged so only the newest one is applied: a load started earlier (the
+/// start-up `PATH`, an earlier open) that finishes later is dropped.
+#[derive(Default)]
+pub struct Loads {
+  started: u64,
+  current: Option<(u64, PathBuf)>,
+}
+
+impl Loads {
+  /// A load of `path` starts; returns its tag.
+  pub fn start(&mut self, path: PathBuf) -> u64 {
+    self.started += 1;
+    self.current = Some((self.started, path));
+    self.started
+  }
+
+  /// The load tagged `id` finished: true if it is the newest one (apply it), false if it is stale (drop it).
+  pub fn finish(&mut self, id: u64) -> bool {
+    if self.current.as_ref().is_some_and(|(c, _)| *c == id) {
+      self.current = None;
+      return true;
+    }
+    false
+  }
+
+  /// The path of the load in flight.
+  pub fn path(&self) -> Option<&Path> {
+    self.current.as_ref().map(|(_, p)| p.as_path())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn only_the_newest_load_applies() {
+    let mut loads = Loads::default();
+    assert_eq!(loads.path(), None);
+    let first = loads.start("a.oxnote".into());
+    let second = loads.start("b.oxnote".into());
+    assert_eq!(loads.path(), Some(Path::new("b.oxnote")));
+    assert!(!loads.finish(first), "the older load finishing first is stale");
+    assert_eq!(
+      loads.path(),
+      Some(Path::new("b.oxnote")),
+      "still busy with the newer load"
+    );
+    assert!(loads.finish(second));
+    assert_eq!(loads.path(), None);
+    assert!(!loads.finish(second), "a finished load does not finish twice");
+  }
+
+  #[test]
+  fn an_older_load_finishing_last_is_dropped() {
+    let mut loads = Loads::default();
+    let first = loads.start("a.oxnote".into());
+    let second = loads.start("b.oxnote".into());
+    assert!(loads.finish(second));
+    assert!(!loads.finish(first));
+    assert_eq!(loads.path(), None);
+  }
+}
