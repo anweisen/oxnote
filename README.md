@@ -164,8 +164,9 @@ clippy, run and install passes `--locked`. A first `changes` job diffs the pushe
 Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
 
 The `gate` job always runs, also on prose-only pushes: `cargo xtask text`, `private-names` (patterns from the
-`OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell` and `commit-msg --range` over the commits
-new in the push (`before..after`) or PR (`base..head`), only HEAD when the range is unknown. `cargo xtask spell` and
+`OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell` and `commit-msg --range` (subjects,
+private names) over the commits new in the push (`before..after`) or PR (`base..head`), only HEAD when the range is
+unknown. `cargo xtask spell` and
 `coverage` skip with an install hint when `typos` (`cargo install typos-cli --locked`) or `cargo-llvm-cov` is missing
 locally; on CI (`CI` set) a missing `typos` fails. The CI tools (`typos-cli`, `cargo-llvm-cov`, `cargo-fuzz`) are
 pinned to exact versions in the workflows; bump them by hand like the toolchain and fix new spelling findings there.
@@ -173,7 +174,8 @@ pinned to exact versions in the workflows; bump them by hand like the toolchain 
 Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-commit` runs `cargo xtask pre-commit`
 (fmt check, text, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
 feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
-`Merge `, `fixup! `, `squash! ` and `Revert "` lines pass). CI stays the authority.
+`Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>: private
+name (pattern #N)`, the subject is then not printed; `#` comment lines are ignored). CI stays the authority.
 
 ### Release builds
 

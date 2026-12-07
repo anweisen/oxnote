@@ -258,7 +258,7 @@ fn commit_msg_check(root: &Path, args: &[String]) -> bool {
       }
     }
     [file] => match std::fs::read_to_string(file) {
-      Ok(m) => vec![(String::new(), m)],
+      Ok(m) => vec![(String::new(), commit_msg::strip_comments(&m))],
       Err(e) => {
         println!("commit-msg: error: cannot read {file}: {e}");
         return false;
@@ -269,21 +269,12 @@ fn commit_msg_check(root: &Path, args: &[String]) -> bool {
       return false;
     }
   };
-  let mut ok = true;
-  for (sha, message) in &messages {
-    let subject = commit_msg::subject(message);
-    if let Err(e) = commit_msg::check(subject) {
-      let at = if sha.is_empty() {
-        String::new()
-      } else {
-        format!("{sha} ")
-      };
-      println!("commit-msg: {at}{e}: {subject:?}");
-      ok = false;
-    }
+  let problems = commit_msg::problems(&messages, &private_names::load(root));
+  for p in &problems {
+    println!("commit-msg: {p}");
   }
   if args.first().is_some_and(|a| a == "--range") {
     println!("commit-msg: {} commit(s) checked", messages.len());
   }
-  ok
+  problems.is_empty()
 }

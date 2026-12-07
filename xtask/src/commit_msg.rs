@@ -80,6 +80,53 @@ fn git(root: &Path, args: &[&str]) -> Result<String, String> {
   Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// What git keeps of a commit-msg hook file: `#` comment lines and everything from the `git commit -v` scissors line
+/// on are dropped, so the status listing git adds is not checked.
+pub fn strip_comments(message: &str) -> String {
+  let mut out = String::new();
+  for line in message.lines() {
+    if line.starts_with("# ") && line.contains(">8") {
+      break;
+    }
+    if !line.starts_with('#') {
+      out.push_str(line);
+      out.push('\n');
+    }
+  }
+  out
+}
+
+/// One line per problem in `messages` (`(short sha, message)`; an empty sha is the hook's message file). A message
+/// holding a private name gives `commit <sha>: private name (pattern #N)` and its subject is never printed, because
+/// CI logs are public.
+pub fn problems(messages: &[(String, String)], patterns: &[String]) -> Vec<String> {
+  let mut out = Vec::new();
+  for (sha, message) in messages {
+    let at = if sha.is_empty() {
+      "commit message".to_string()
+    } else {
+      format!("commit {sha}")
+    };
+    let lower = message.to_lowercase();
+    let hits: Vec<usize> = patterns
+      .iter()
+      .enumerate()
+      .filter(|(_, p)| lower.contains(p.as_str()))
+      .map(|(n, _)| n + 1)
+      .collect();
+    let subject = subject(message);
+    if let Err(e) = check(subject) {
+      if hits.is_empty() {
+        out.push(format!("{at}: {e}: {subject:?}"));
+      } else {
+        out.push(format!("{at}: {e}"));
+      }
+    }
+    out.extend(hits.iter().map(|n| format!("{at}: private name (pattern #{n})")));
+  }
+  out
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -129,5 +176,41 @@ mod tests {
   fn subject_skips_comments_and_blank_lines() {
     assert_eq!(subject("\n# comment\nfeat: x\n\nbody\n"), "feat: x");
     assert_eq!(subject("fix: y\r\n"), "fix: y");
+  }
+
+  #[test]
+  fn problems_report_private_names_by_number_only() {
+    let patterns = vec!["zebracorn".to_string(), "other".to_string()];
+    let messages = vec![
+      ("abc123".to_string(), "feat: add ZebraCorn notes\n\nbody\n".to_string()),
+      ("def456".to_string(), "fix: fine\n".to_string()),
+      (String::new(), "Zebracorn stuff\n".to_string()),
+    ];
+    let got = problems(&messages, &patterns);
+    assert_eq!(got[0], "commit abc123: private name (pattern #1)");
+    assert!(
+      got[1].starts_with("commit message: expected `type(scope)?!?: subject`"),
+      "{got:?}"
+    );
+    assert_eq!(got[2], "commit message: private name (pattern #1)");
+    assert_eq!(got.len(), 3);
+    assert!(got.iter().all(|l| !l.to_lowercase().contains("zebracorn")), "{got:?}");
+  }
+
+  #[test]
+  fn problems_without_patterns_check_subjects_only() {
+    let got = problems(&[("a1".to_string(), "Update stuff\n".to_string())], &[]);
+    assert_eq!(got.len(), 1);
+    assert!(
+      got[0].starts_with("commit a1: ") && got[0].ends_with(": \"Update stuff\""),
+      "{got:?}"
+    );
+  }
+
+  #[test]
+  fn strip_comments_drops_status_and_verbose_diff() {
+    let file = "feat: x\n\nbody\n# On branch secretbranch\n# ------------------------ >8 ------------------------\n\
+                diff --git a/secret b/secret\n";
+    assert_eq!(strip_comments(file), "feat: x\n\nbody\n");
   }
 }

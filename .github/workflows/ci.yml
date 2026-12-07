@@ -90,6 +90,7 @@ jobs:
           PUSH_AFTER: ${{ github.sha }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
         run: |
           range=
           case "$EVENT" in

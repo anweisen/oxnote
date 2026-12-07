@@ -164,3 +164,43 @@ fn spell_finds_planted_typo() {
   assert_eq!(xtask::spell::run(&dir).unwrap(), Some(true));
   std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn commit_range_finds_planted_private_name() {
+  let dir = scratch("commits-private");
+  git(&dir, &["init", "-q"]);
+  commit(&dir, "feat: a");
+  commit(&dir, "docs: notes about zebracorn");
+  let all = xtask::commit_msg::commits(&dir, &["HEAD~1..HEAD"]).unwrap();
+  let sha = all[0].0.clone();
+  let got = xtask::commit_msg::problems(&all, &["zebracorn".to_string()]);
+  assert_eq!(got, vec![format!("commit {sha}: private name (pattern #1)")]);
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn commit_msg_hook_fails_on_private_name_without_printing_it() {
+  let dir = scratch("hook-private");
+  let file = dir.join("COMMIT_EDITMSG");
+  std::fs::write(
+    &file,
+    "feat: import the Zebracorn notebook\n# zebracorn in a comment is ignored\n",
+  )
+  .unwrap();
+  let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    .args(["commit-msg", file.to_str().unwrap()])
+    .env("OXNOTE_PRIVATE_NAMES", "# synthetic\nzebracorn\n")
+    .output()
+    .unwrap();
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  assert!(!out.status.success(), "{stdout}");
+  assert_eq!(stdout, "commit-msg: commit message: private name (pattern #1)\n");
+  std::fs::write(&file, "feat: import a notebook\n# zebracorn in a comment is ignored\n").unwrap();
+  let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    .args(["commit-msg", file.to_str().unwrap()])
+    .env("OXNOTE_PRIVATE_NAMES", "zebracorn")
+    .output()
+    .unwrap();
+  assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+  std::fs::remove_dir_all(&dir).unwrap();
+}
