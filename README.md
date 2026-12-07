@@ -173,6 +173,20 @@ Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-
 feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
 `Merge `, `fixup! `, `squash! ` and `Revert "` lines pass). CI stays the authority.
 
+### Release builds
+
+`.github/workflows/release.yml` runs by hand only: `gh workflow run release.yml -f publish=false` builds
+`oxnote-<shortsha>-windows-x86_64.zip` (`oxnote.exe`, `oxnote-desktop.exe`), `oxnote-<shortsha>-linux-x86_64.zip`
+(`oxnote`, `oxnote-desktop` with `linux-gui`) and `oxnote-<shortsha>-web.zip` (`web/` with `pkg/`), each with
+`LICENSE-*` and `README.md`, all `--release --locked` at the dispatched commit (`<shortsha>` = 9 hex digits, the same
+commit `--version` and the title bar show). The `sums` job writes `SHA256SUMS` over the zips and attests each zip's
+build provenance. With `-f publish=true -f tag=<tag>` a last job downloads exactly those zips (no rebuild), checks them
+against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit.
+
+Verify a build: `gh run download <run id> -D <dir>`, then `gh attestation verify <zip> -R anweisen/oxnote`,
+`sha256sum -c SHA256SUMS` in the folder holding the zips, and `oxnote --version` from the unzipped build shows the
+commit.
+
 ## Test data
 
 `testdata/` holds a few vendored OneNote files from onenote.rs, Microsoft's Interop-TestSuites and Joplin, each under

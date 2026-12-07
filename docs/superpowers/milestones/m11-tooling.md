@@ -9,7 +9,7 @@ Plan: [`plans/2026-12-06-m11-tooling.md`](../plans/2026-12-06-m11-tooling.md).
 
 ### M11-1 Release builds from main that say which commit they are
 
-Status: in progress (build info done 2026-12-06; release workflow next).
+Status: in progress (build info done 2026-12-06; release workflow added 2026-12-07; Windows check on the test machine pending).
 
 Problem: testers run whatever build is lying around; a stale debug build already produced a false bug report (M9-1).
 

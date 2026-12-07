@@ -1,0 +1,194 @@
+name: Release
+
+# Manual only. Builds release binaries for Windows and Linux plus the web bundle at the dispatched commit, writes
+# SHA256SUMS over the zips and attests them. With `publish: true` it creates the GitHub release `tag` from exactly
+# those zips (never rebuilds).
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create a GitHub release from the built zips
+        type: boolean
+        default: false
+      tag:
+        description: Release tag (required when publishing)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: windows-x86_64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # build.rs reads the commit from .git, so the checkout keeps it
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-windows
+      - run: cargo build --release --locked -p oxnote-cli -p oxnote-desktop
+      - name: check the build commit
+        run: |
+          v=$(target/release/oxnote.exe --version)
+          echo "$v"
+          case "$v" in *"(${GITHUB_SHA::9}, release)"*) ;; *) echo "expected (${GITHUB_SHA::9}, release)"; exit 1 ;; esac
+      - name: zip
+        run: |
+          zip="oxnote-${GITHUB_SHA::9}-windows-x86_64.zip"
+          mkdir -p stage dist
+          cp target/release/oxnote.exe target/release/oxnote-desktop.exe LICENSE-* README.md stage/
+          (cd stage && 7z a -tzip "../dist/$zip" .)
+          echo "ZIP=$zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ env.ZIP }}
+          archive: false
+          if-no-files-found: error
+
+  linux:
+    name: linux-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-linux
+      - name: install GPUI build dependencies
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev
+          libvulkan1 pkg-config
+      - run: cargo build --release --locked -p oxnote-cli -p oxnote-desktop --features oxnote-desktop/linux-gui
+      - name: check the build commit
+        run: |
+          for b in oxnote oxnote-desktop; do
+            v=$(target/release/$b --version)
+            echo "$v"
+            case "$v" in *"(${GITHUB_SHA::9}, release)"*) ;; *) echo "expected (${GITHUB_SHA::9}, release)"; exit 1 ;; esac
+          done
+      - name: zip
+        run: |
+          zip="oxnote-${GITHUB_SHA::9}-linux-x86_64.zip"
+          mkdir -p stage dist
+          cp target/release/oxnote target/release/oxnote-desktop LICENSE-* README.md stage/
+          (cd stage && zip -r "../dist/$zip" .)
+          echo "ZIP=$zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ env.ZIP }}
+          archive: false
+          if-no-files-found: error
+
+  web:
+    name: web
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-web
+      - name: wasm-bindgen-cli matching Cargo.lock
+        run: |
+          v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
+          cargo install wasm-bindgen-cli --version "$v" --locked
+      - run: PROFILE=release sh scripts/build-web.sh
+      - name: zip
+        run: |
+          zip="oxnote-${GITHUB_SHA::9}-web.zip"
+          mkdir -p stage dist
+          # web/test is the browser test, not part of the bundle
+          rsync -a --exclude test web/ stage/
+          cp LICENSE-* README.md stage/
+          (cd stage && zip -r "../dist/$zip" .)
+          echo "ZIP=$zip" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/${{ env.ZIP }}
+          archive: false
+          if-no-files-found: error
+
+  sums:
+    name: SHA256SUMS and provenance
+    needs: [windows, linux, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: oxnote-*.zip
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          ls -l
+          test "$(ls oxnote-*.zip | wc -l)" -eq 3
+          sha256sum oxnote-*.zip > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/oxnote-*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: dist/SHA256SUMS
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: sums
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: tag given
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then echo "publishing needs a tag"; exit 1; fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: oxnote-*.zip
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SHA256SUMS
+          path: dist
+      - name: verify SHA256SUMS
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -c --strict SHA256SUMS
+          # every zip must be listed, not just the listed ones present
+          test "$(ls oxnote-*.zip | wc -l)" -eq "$(wc -l < SHA256SUMS)"
+      - name: gh release create
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" oxnote-*.zip SHA256SUMS
