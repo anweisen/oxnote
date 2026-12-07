@@ -63,7 +63,7 @@ Verify: each check fails on a planted violation in a test and passes on `main`.
 
 ### M11-4 Golden tests that cannot pass by accident
 
-Status: open.
+Status: done (2026-12-07).
 
 Problem: goldens compare with a per-channel tolerance of 24, which can hide anti-aliasing regressions (M9-3).
 
