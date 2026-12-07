@@ -60,6 +60,8 @@ jobs:
             cargo run -q --locked -p oxnote-cli -- import "$f" "$out" --device 6f786e6f-7465-4000-8000-000000000001
             for seg in "$out"/log/*/*.jsonl; do cp "$seg" "fuzz/corpus/replay_segment/$(basename "$out")-$(basename "$seg")"; done
           done
+      # cargo-fuzz has no --locked; this fails when fuzz/Cargo.lock is stale, so the fuzz build below uses it as is
+      - run: cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml
       # The prebuilt cargo-fuzz is a musl binary and would default to the musl target, which sanitizers reject.
       - name: fuzz
         run: >
