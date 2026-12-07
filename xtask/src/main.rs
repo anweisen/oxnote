@@ -2,9 +2,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtask::{Finding, files, layers, private_names, text};
+use xtask::{Finding, commit_msg, files, layers, private_names, spell, text};
 
-const USAGE: &str = "usage: cargo xtask <ci|fmt|text|private-names|layers>";
+const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|layers|spell|coverage|hooks\
+  |commit-msg <file>|commit-msg --range <revs>...>";
 
 fn main() -> ExitCode {
   let args: Vec<String> = std::env::args().skip(1).collect();
@@ -15,6 +16,11 @@ fn main() -> ExitCode {
     Some("text") => text_check(&root),
     Some("private-names") => private_names_check(&root),
     Some("layers") => layers_check(&root),
+    Some("pre-commit") => pre_commit(&root),
+    Some("spell") => spell_check(&root),
+    Some("coverage") => coverage(&root),
+    Some("hooks") => hooks(&root),
+    Some("commit-msg") => commit_msg_check(&root, &args[1..]),
     _ => {
       eprintln!("{USAGE}");
       return ExitCode::from(2);
@@ -39,13 +45,28 @@ fn ci(root: &Path) -> bool {
     ("text", text_check),
     ("private-names", private_names_check),
     ("layers", layers_check),
+    ("spell", spell_check),
   ];
+  run_all("ci", root, checks)
+}
+
+/// The fast checks for the pre-commit hook: nothing but xtask is compiled.
+fn pre_commit(root: &Path) -> bool {
+  let checks: &[(&str, Check)] = &[
+    ("fmt", fmt),
+    ("text", text_check),
+    ("private-names", private_names_check),
+  ];
+  run_all("pre-commit", root, checks)
+}
+
+fn run_all(label: &str, root: &Path, checks: &[(&str, Check)]) -> bool {
   for (name, check) in checks {
     if !check(root) {
-      println!("ci: {name} FAILED");
+      println!("{label}: {name} FAILED");
       return false;
     }
-    println!("ci: {name} ok");
+    println!("{label}: {name} ok");
   }
   true
 }
@@ -166,4 +187,103 @@ fn layers_check(root: &Path) -> bool {
     println!("layers: {} violation(s)", violations.len());
   }
   violations.is_empty()
+}
+
+fn spell_check(root: &Path) -> bool {
+  match spell::run(root) {
+    Ok(Some(ok)) => ok,
+    Ok(None) if spell::required(std::env::var("CI").ok().as_deref()) => {
+      println!("spell: error: typos is not installed (CI): {}", spell::INSTALL);
+      false
+    }
+    Ok(None) => {
+      println!(
+        "spell: skipped (typos not installed; install with `{}`)",
+        spell::INSTALL
+      );
+      true
+    }
+    Err(e) => {
+      println!("spell: error: {e}");
+      false
+    }
+  }
+}
+
+fn coverage(root: &Path) -> bool {
+  let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+  let installed = Command::new(&cargo_bin)
+    .args(["llvm-cov", "--version"])
+    .output()
+    .is_ok_and(|o| o.status.success());
+  if !installed {
+    println!("coverage: skipped (cargo-llvm-cov not installed; install with `cargo install cargo-llvm-cov --locked`)");
+    return true;
+  }
+  cargo(root, &["llvm-cov", "--workspace", "--locked", "--summary-only"])
+}
+
+fn hooks(root: &Path) -> bool {
+  match Command::new("git")
+    .args(["config", "core.hooksPath", ".githooks"])
+    .current_dir(root)
+    .status()
+  {
+    Ok(s) if s.success() => {
+      println!(
+        "hooks: core.hooksPath = .githooks (pre-commit, commit-msg); undo with `git config --unset core.hooksPath`"
+      );
+      true
+    }
+    Ok(_) => false,
+    Err(e) => {
+      println!("hooks: error: cannot run git: {e}");
+      false
+    }
+  }
+}
+
+/// `commit-msg <file>` checks a message file (the commit-msg hook); `commit-msg --range <revs>...` checks every
+/// commit `git rev-list <revs>` lists (CI).
+fn commit_msg_check(root: &Path, args: &[String]) -> bool {
+  let messages = match args {
+    [flag, revs @ ..] if flag == "--range" && !revs.is_empty() => {
+      let revs: Vec<&str> = revs.iter().map(String::as_str).collect();
+      match commit_msg::commits(root, &revs) {
+        Ok(list) => list,
+        Err(e) => {
+          println!("commit-msg: error: {e}");
+          return false;
+        }
+      }
+    }
+    [file] => match std::fs::read_to_string(file) {
+      Ok(m) => vec![(String::new(), m)],
+      Err(e) => {
+        println!("commit-msg: error: cannot read {file}: {e}");
+        return false;
+      }
+    },
+    _ => {
+      eprintln!("{USAGE}");
+      return false;
+    }
+  };
+  let mut ok = true;
+  for (sha, message) in &messages {
+    let subject = commit_msg::subject(message);
+    if let Err(e) = commit_msg::check(subject) {
+      let at = if sha.is_empty() {
+        String::new()
+      } else {
+        format!("{sha} ")
+      };
+      println!("commit-msg: {at}{e}: {subject:?}");
+      ok = false;
+    }
+  }
+  if args.first().is_some_and(|a| a == "--range") {
+    println!("commit-msg: {} commit(s) checked", messages.len());
+  }
+  ok
 }

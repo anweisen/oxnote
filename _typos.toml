@@ -1,0 +1,38 @@
+# Spelling check for `cargo xtask spell` (typos-cli). Real typos are fixed; true words are listed here.
+[files]
+extend-exclude = [
+  "testdata/",
+  "fuzz/corpus/",
+  "*.lock",
+  "*.png",
+  "*.pdf",
+  "*.one",
+  "*.onetoc2",
+  "*.onepkg",
+  "*.onebin",
+  "*.ttf",
+  "*.otf",
+  "*.woff2",
+  "*.ico",
+  "*.zip",
+]
+
+[default]
+# short commit hashes (`hayro 2caf278`)
+extend-ignore-re = ["\\b[0-9a-f]{7,40}\\b"]
+
+[default.extend-words]
+# "PNGs" splits into PN + Gs
+pn = "pn"
+# OneNote FileNodeDescriptor (MS-ONESTORE)
+fnd = "fnd"
+# German legal quote in docs/research/tooling-legal-naming.md
+ist = "ist"
+oder = "oder"
+programms = "programms"
+# image-space y next to ix (canvas)
+iy = "iy"
+# base64 test vector "fo" -> "Zm8"
+fo = "fo"
+# regex prefix of "saved"/"saving" in the web smoke test
+sav = "sav"

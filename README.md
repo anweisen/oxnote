@@ -146,7 +146,8 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | build info: describe and title formats, `oxnote --version`, desktop title and `--version` | `crates/oxnote-buildinfo/src`, `crates/oxnote-cli/tests/version_cli.rs`, `crates/oxnote-desktop/src/main.rs` | `cargo test` |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
-| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask` |
+| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
+| line coverage | | `cargo xtask coverage` (needs `cargo-llvm-cov`); CI job `coverage` on pushes to main, summary in the run page, `lcov.info` artifact |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
@@ -160,6 +161,17 @@ lints there. Every action is pinned to a commit SHA, every job has a `timeout-mi
 clippy, run and install passes `--locked`. A first `changes` job diffs the pushed range: when only `*.md`, `docs/` or
 `LICENSE*` changed, the Rust jobs are skipped; an unknown range (new branch, force push, manual run) runs them all.
 Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
+
+The `gate` job always runs, also on prose-only pushes: `cargo xtask text`, `private-names` (patterns from the
+`OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell` and `commit-msg --range` over the commits
+new in the push (`before..after`) or PR (`base..head`), only HEAD when the range is unknown. `cargo xtask spell` and
+`coverage` skip with an install hint when `typos` (`cargo install typos-cli --locked`) or `cargo-llvm-cov` is missing
+locally; on CI (`CI` set) a missing `typos` fails.
+
+Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-commit` runs `cargo xtask pre-commit`
+(fmt check, text, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
+feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
+`Merge `, `fixup! `, `squash! ` and `Revert "` lines pass). CI stays the authority.
 
 ## Test data
 

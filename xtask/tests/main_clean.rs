@@ -105,3 +105,62 @@ fn layers_pass_on_workspace() {
   let metadata = xtask::layers::metadata(&repo_root()).unwrap();
   assert_eq!(xtask::layers::check(&metadata), Vec::<String>::new());
 }
+
+fn commit(dir: &Path, subject: &str) {
+  std::fs::write(dir.join("f.txt"), subject).unwrap();
+  git(dir, &["add", "."]);
+  git(
+    dir,
+    &[
+      "-c",
+      "user.name=t",
+      "-c",
+      "user.email=t@example.com",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "-q",
+      "--no-verify",
+      "-m",
+      subject,
+      "-m",
+      "body.",
+    ],
+  );
+}
+
+#[test]
+fn commit_range_finds_planted_bad_subject() {
+  let dir = scratch("commits");
+  git(&dir, &["init", "-q"]);
+  commit(&dir, "Initial commit");
+  commit(&dir, "feat: a");
+  commit(&dir, "Update stuff");
+  let all = xtask::commit_msg::commits(&dir, &["HEAD~2..HEAD"]).unwrap();
+  let bad: Vec<_> = all
+    .iter()
+    .map(|(_, m)| xtask::commit_msg::subject(m))
+    .filter(|s| xtask::commit_msg::check(s).is_err())
+    .collect();
+  assert_eq!(all.len(), 2);
+  assert_eq!(bad, vec!["Update stuff"]);
+  let head = xtask::commit_msg::commits(&dir, &["-1", "HEAD~1"]).unwrap();
+  assert_eq!(head.len(), 1);
+  assert!(xtask::commit_msg::check(xtask::commit_msg::subject(&head[0].1)).is_ok());
+  assert!(xtask::commit_msg::commits(&dir, &["nope..HEAD"]).is_err());
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn spell_finds_planted_typo() {
+  let dir = scratch("spell");
+  std::fs::write(dir.join("a.md"), concat!("This is t", "eh text.\n")).unwrap();
+  let Some(ok) = xtask::spell::run(&dir).unwrap() else {
+    eprintln!("typos not installed, skipped");
+    return;
+  };
+  assert!(!ok, "typos passed a planted typo");
+  std::fs::write(dir.join("a.md"), "This is the text.\n").unwrap();
+  assert_eq!(xtask::spell::run(&dir).unwrap(), Some(true));
+  std::fs::remove_dir_all(&dir).unwrap();
+}

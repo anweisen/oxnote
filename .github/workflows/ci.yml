@@ -59,6 +59,57 @@ jobs:
           echo "range=${range:-unknown} rust=$rust"
           echo "rust=$rust" >> "$GITHUB_OUTPUT"
 
+  # The repository gate (`cargo xtask`): runs on every push and PR, also prose-only ones. Commit messages are checked
+  # for the commits new in this push or PR only; an unknown range (new branch, force push, manual run) checks HEAD.
+  gate:
+    name: gate (text, private names, layers, spelling, commit messages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: gate
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: typos-cli
+      - run: cargo xtask text
+      - run: cargo xtask private-names
+        env:
+          # not set yet: the check prints `skipped (no patterns)` and passes
+          OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
+      - run: cargo xtask layers
+      - run: cargo xtask spell
+      - name: commit messages
+        env:
+          EVENT: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          range=
+          case "$EVENT" in
+            push)
+              if git merge-base --is-ancestor "$PUSH_BEFORE" "$PUSH_AFTER" 2>/dev/null; then
+                range="$PUSH_BEFORE..$PUSH_AFTER"
+              fi ;;
+            pull_request)
+              if git cat-file -e "$PR_BASE^{commit}" 2>/dev/null && git cat-file -e "$PR_HEAD^{commit}" 2>/dev/null; then
+                range="$PR_BASE..$PR_HEAD"
+              fi ;;
+          esac
+          if [ -n "$range" ]; then
+            echo "range=$range"
+            cargo xtask commit-msg --range "$range"
+          else
+            echo "range=unknown: HEAD only"
+            cargo xtask commit-msg --range -1 HEAD
+          fi
+
   rust:
     name: rust (${{ matrix.os }})
     needs: changes
@@ -220,3 +271,34 @@ jobs:
           name: harness-results
           path: ${{ runner.temp }}/harness
           retention-days: 7
+
+  # Line coverage of the workspace tests, informational only: pushes to main with Rust changes.
+  coverage:
+    name: coverage
+    needs: changes
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.rust == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install && rustup component add llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-llvm-cov
+      - run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+      - name: summary
+        run: |
+          {
+            echo '```text'
+            cargo llvm-cov report --summary-only
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lcov
+          path: lcov.info
+          retention-days: 14
