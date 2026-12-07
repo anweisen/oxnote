@@ -74,7 +74,11 @@ Verify: negative controls fail and real goldens pass on llvmpipe in CI.
 
 ### M11-5 Automation channel for the desktop app
 
-Status: done (2026-12-07; `09794f5`, CI run 47854590091 ran the Xvfb test green; Windows smoke pending).
+Status: done (2026-12-07; `09794f5`, CI run 47854590091 ran the Xvfb test green; Windows smoke passed 2026-12-07 on
+release `6e9fbca`: port on 127.0.0.1 only, open, tool, pen stroke, screenshot, stats, quit all ok, one new stroke in
+the store, info file deleted on quit, wrong token refused and closed, port refused after 3 failures). The smoke found
+that on Windows a session idle longer than the auth timeout was dropped (the timeout was cleared on the other cloned
+socket handle); fixed in `6e9fbca`.
 
 Problem: real-app checks on Windows (latency, input routing, UX) need a person or ad-hoc injection code.
 
