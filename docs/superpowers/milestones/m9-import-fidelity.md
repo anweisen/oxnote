@@ -89,8 +89,8 @@ content positions match (ink, images and text keep the same proportions to each 
 does not look like OneNote:
 - page header: OneNote draws the title in a lighter, relatively smaller font (title width is ~0.82 of the image
   width in OneNote, ~0.94 in oxnote), a long localized date ("Tuesday, 16 September 2025" in the system language)
-  with the time set apart, and a rule under the title only; oxnote uses `YYYY-MM-DD HH:MM` (decision of 2026-12-05,
-  revisit) and a different font;
+  with the time set apart, and a rule under the title only; oxnote uses `YYYY-MM-DD HH:MM` and a different font.
+  User decision 2026-12-07: show the date like OneNote (long date in the system language, time set apart);
 - the whole page looked about 0.65 times as large as OneNote's: unclear whether the two windows had different zoom
   levels or oxnote's zoom 100 % is not OneNote's 100 % at this display scale (to measure);
 - the rule/grid background is missing (M9-2), stroke width differs (M9-3), a single-point stroke (a dot) is drawn
