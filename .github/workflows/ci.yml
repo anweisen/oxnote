@@ -181,13 +181,17 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: desktop-linux
+      # xvfb and Mesa (lavapipe) let the app start for the automation-channel tests
       - name: install GPUI build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install -y
           libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev
-          libvulkan1 pkg-config
+          libvulkan1 pkg-config xvfb mesa-vulkan-drivers
       - run: cargo clippy -p oxnote-desktop --features linux-gui --all-targets --locked -- -D warnings
-      - run: cargo test -p oxnote-desktop --features linux-gui --locked
+      # OXNOTE_GUI_TEST=1 turns on the tests in tests/automation.rs that start the real app
+      - run: xvfb-run -a cargo test -p oxnote-desktop --features linux-gui --locked
+        env:
+          OXNOTE_GUI_TEST: "1"
 
   wasm:
     name: wasm32 (web target)
