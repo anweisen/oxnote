@@ -2,7 +2,7 @@
 //! thread through a channel; each carries the sender for its response.
 
 use std::fs::OpenOptions;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,10 @@ pub type Requests = Receiver<(Request, Sender<Response>)>;
 
 /// Failed token checks after which the channel stops accepting until the app restarts.
 pub const MAX_FAILURES: u32 = 3;
+/// How long and how much a refused client may still send before the connection closes.
+const REFUSE_DRAIN: Duration = Duration::from_millis(200);
+const REFUSE_DRAIN_BYTES: u64 = 64 * 1024;
+
 /// Bounds on what a client may send.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -225,11 +229,14 @@ fn read_line(reader: &mut BufReader<TcpStream>, max: usize, deadline: Option<Ins
   }
 }
 
-/// Answers and closes the connection (write side; the client reads the answer, then sees the end).
+/// Answers and closes the connection. What the client still sends for a moment is read and dropped: closing with
+/// unread data resets the connection (at once on Windows), and the client could lose the answer.
 fn refuse(writer: &mut TcpStream, response: &Response) {
   let _ = writeln!(writer, "{}", response.to_line());
   let _ = writer.flush();
   let _ = writer.shutdown(Shutdown::Write);
+  let _ = writer.set_read_timeout(Some(REFUSE_DRAIN));
+  let _ = io::copy(&mut writer.take(REFUSE_DRAIN_BYTES), &mut io::sink());
 }
 
 fn serve(
@@ -501,15 +508,21 @@ mod tests {
     let mut c = Client::connect(info.port).unwrap();
     let line = format!("{{\"token\":\"{}\"}}\n", info.token);
     let started = std::time::Instant::now();
-    // each byte well within the timeout, the whole line not
+    // each byte well within the timeout, the whole line not; stop once the server answered
     for b in line.as_bytes() {
       if c.writer.write_all(&[*b]).is_err() {
         break;
       }
       std::thread::sleep(Duration::from_millis(20));
+      c.writer.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+      let answered = matches!(c.writer.peek(&mut [0u8; 1]), Ok(n) if n > 0);
+      c.writer.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+      if answered {
+        break;
+      }
     }
     let mut answer = String::new();
-    let _ = c.reader.read_line(&mut answer);
+    c.reader.read_line(&mut answer).unwrap();
     assert!(started.elapsed() >= Duration::from_millis(300));
     let v: serde_json::Value = serde_json::from_str(&answer).unwrap();
     assert_eq!(v["error"], "unauthorized", "{answer}");
