@@ -682,8 +682,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onenote_parser"
-version = "2.1.0"
-source = "git+https://github.com/msiemens/onenote.rs?rev=0f4c8417c8b0c1773096ca241918910157abbfe3#0f4c8417c8b0c1773096ca241918910157abbfe3"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb8f63385c388ba633b6bba7961df6305c87a31fca1b45edd171e1c12389fed5"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -703,8 +704,9 @@ dependencies = [
 
 [[package]]
 name = "onenote_parser-macros"
-version = "2.1.0"
-source = "git+https://github.com/msiemens/onenote.rs?rev=0f4c8417c8b0c1773096ca241918910157abbfe3#0f4c8417c8b0c1773096ca241918910157abbfe3"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28136eae9a9f379ed1df741102eab0a269943ab41f89db04877adcc480dcce00"
 dependencies = [
  "proc-macro2",
  "quote",

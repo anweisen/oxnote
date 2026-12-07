@@ -242,6 +242,18 @@ server.listen(0, async () => {
       `an image dropped on no notebook is not inserted: ${noNotebook}`,
     );
 
+    // a fuzz crash input is refused with an error and the module keeps working for the next import
+    await page.evaluate(async () => {
+      const seed = "/fuzz/regressions/import_section/crash-b29550edcb6d4904e613cbf9d5073e57d2a29530";
+      const buf = await (await fetch(seed)).arrayBuffer();
+      await window.oxnote.open([{ path: "crash/crash.one", file: new File([buf], "crash.one") }]);
+    });
+    const crashStatus = await page.textContent("#status");
+    check(
+      /crash\.one/.test(crashStatus) && !/pages/.test(crashStatus),
+      `a fuzz crash input shows an error: ${crashStatus}`,
+    );
+
     await open(page, "testdata/onenote-rs/New Section Group");
     const status = await page.textContent("#status");
     check(/^3 pages/.test(status), `OneNote folder opens: ${status}`);

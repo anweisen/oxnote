@@ -142,8 +142,10 @@ importer test asserting the measured width ratio.
 
 ### M9-8 Fuzz-found panic in onenote_parser
 
-Status: open. Already fixed upstream in release 2.1.1 (checked add in `resolve_to_reader`; both crash seeds return an
-error there), so no upstream PR: move to 2.1.1 and keep the seeds as regression tests.
+Status: done (`onenote_parser` 2.1.1, 2026-12-08; weekly fuzz on main to confirm). Fixed upstream in release 2.1.1
+(checked add in `resolve_to_reader`), so no upstream PR: oxnote moved from the git pin to crates.io 2.1.1, both crash
+seeds are in `fuzz/regressions/import_section/` and the fuzz corpus, the test `crash_seeds_return_errors` checks they
+import without a panic, and the browser test opens one and then a valid sample in the same page.
 
 Problem: the weekly fuzz run on main (run 47833156829, 2026-12-07) found a panic in the pinned `onenote_parser` at
 `crates/parser/src/onestore/desktop/common/file_chunk_reference.rs:22`, reached by the importer on mutated `.one`

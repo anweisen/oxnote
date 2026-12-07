@@ -17,16 +17,17 @@ mkdir -p fuzz/corpus/import_notebook && cp testdata/**/*.onetoc2 fuzz/corpus/imp
 | `stroke_builder` | bytes as pen, mouse or touch events (coalesced and predicted samples, NaN and huge values) through `oxnote_ink::StrokeBuilder`: no panic, finite wet points, canonical stored stroke |
 | `pdf_open` | bytes as a PDF through `oxnote_pdf::open`: page sizes, text, content hash and a tiny render of the first pages; seeds are `testdata/pdf/*.pdf` |
 
-CI: `.github/workflows/fuzz.yml`, weekly and by hand. A crash leaves its input in `fuzz/artifacts/<target>/`
-(uploaded as a workflow artifact); turn it into a regression test before fixing it. Never seed the corpus with private
-notebooks.
+CI: `.github/workflows/fuzz.yml`, weekly and by hand, seeded from `testdata/` and `regressions/`. A crash leaves its
+input in `fuzz/artifacts/<target>/` (uploaded as a workflow artifact); turn it into a regression test before fixing it.
+Never seed the corpus with private notebooks.
 
-## Open findings
+## Known crash inputs
 
 `regressions/<target>/` keeps crash inputs found by CI (mutations of the vendored samples, same licenses as
-`testdata/`). Reproduce with `cargo +nightly fuzz run <target> regressions/<target>/<file>`.
+`testdata/`). CI copies them into the corpus next to the testdata seeds, so a crash that comes back fails the next run.
+Reproduce with `cargo +nightly fuzz run <target> regressions/<target>/<file>`.
 
 | Input | Found | Problem | Status |
 |---|---|---|---|
-| `import_section/crash-21a1cac5…` | 2026-12-03, first CI run | panic in `onenote_parser` 2.1.0 and master `0f4c841` `onestore/desktop/common/file_chunk_reference.rs:22` (`stp + cb` overflows) | importer catches it (`ImportError::ParserPanic`, test `parser_panic_becomes_an_error`); fuzzing still aborts on it (libfuzzer turns panics into aborts) until upstream merges the checked add (msiemens/onenote.rs#57) |
-
+| `import_section/crash-21a1cac5…` | 2026-12-03, first CI run | panic in `onenote_parser` 2.1.0 and master `0f4c841` `onestore/desktop/common/file_chunk_reference.rs:22` (`stp + cb` overflows) | fixed in `onenote_parser` 2.1.1 (2026-12-08); test `crash_seeds_return_errors` |
+| `import_section/crash-b29550ed…` | 2026-12-07, run 47833156829 | same overflow, other input | fixed in 2.1.1; `crash_seeds_return_errors` and the browser test (`web/test/smoke.js`) |

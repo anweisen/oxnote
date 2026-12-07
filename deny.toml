@@ -36,10 +36,8 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# onenote_parser is pinned to an upstream commit for unreleased fixes (see Cargo.toml)
 # GPUI comes from Zed by git commit (oxnote-desktop); it pulls Zed's forks and a wgpu git revision on Linux
 allow-git = [
-  "https://github.com/msiemens/onenote.rs",
   "https://github.com/zed-industries/zed",
   "https://github.com/zed-industries/font-kit",
   "https://github.com/zed-industries/oo7",

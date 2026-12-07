@@ -47,10 +47,11 @@ jobs:
       - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-fuzz@0.13.2
-      - name: seed corpus from testdata
+      - name: seed corpus from testdata and known crashes
         run: |
           mkdir -p fuzz/corpus/${{ matrix.target }}
           find testdata -name '${{ matrix.seeds }}' -size -20M -exec cp {} fuzz/corpus/${{ matrix.target }}/ \;
+          if [ -d fuzz/regressions/${{ matrix.target }} ]; then cp fuzz/regressions/${{ matrix.target }}/* fuzz/corpus/${{ matrix.target }}/; fi
       - name: seed corpus from notebook folders
         if: matrix.target == 'replay_segment'
         run: |

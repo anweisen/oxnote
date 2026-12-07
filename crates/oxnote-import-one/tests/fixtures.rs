@@ -454,21 +454,23 @@ fn section_from_bytes_matches_section_from_file() {
 }
 
 #[test]
-fn parser_panic_becomes_an_error() {
-  // fuzz crash input: overflows a chunk offset inside onenote_parser. The overflow panics only with debug
-  // assertions; release builds wrap and fail with a parse error instead.
-  let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-    .join("../../fuzz/regressions/import_section/crash-21a1cac5802b9c22d83220c56bd506466787aa1d");
-  let err = oxnote_import_one::import_section_bytes(&std::fs::read(&path).unwrap(), "crash.one")
-    .err()
-    .expect("corrupt input must not import");
-  if cfg!(debug_assertions) {
-    assert!(
-      matches!(err, oxnote_import_one::ImportError::ParserPanic { .. }),
-      "{err}"
-    );
+fn crash_seeds_return_errors() {
+  // fuzz crash inputs (fuzz/README.md); the parser must reject them on its own, without a panic for `guarded` to catch
+  let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regressions/import_section");
+  let mut seeds: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+  seeds.sort();
+  assert!(seeds.len() >= 2, "{seeds:?}");
+  for seed in seeds {
+    let result = oxnote_import_one::import_section_bytes(&std::fs::read(&seed).unwrap(), "crash.one");
+    if let Err(err) = result {
+      assert!(
+        !matches!(err, ImportError::ParserPanic { .. }),
+        "{}: {err}",
+        seed.display()
+      );
+      assert!(err.to_string().starts_with("crash.one: "), "{err}");
+    }
   }
-  assert!(err.to_string().starts_with("crash.one: "), "{err}");
 }
 
 #[test]

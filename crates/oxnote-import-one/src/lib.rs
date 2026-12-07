@@ -537,3 +537,15 @@ impl Importer {
     Ok(out)
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn guarded_turns_a_panic_into_an_error() {
+    let err = guarded::<()>(Path::new("x.one"), || panic!("boom {}", 1)).unwrap_err();
+    assert_eq!(err.to_string(), "x.one: parser crashed: boom 1");
+    assert!(guarded(Path::new("x.one"), || Ok(1)).is_ok());
+  }
+}
