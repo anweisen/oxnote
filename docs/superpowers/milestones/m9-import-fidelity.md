@@ -5,8 +5,11 @@ at their real positions and sizes. Every fix ships a regression test on a publis
 samples (P1, P2) are local checks only (`OXNOTE_PRIVATE_P2`, see `crates/oxnote-import-one/tests/fixtures.rs`).
 OneNote itself is the oracle: `tools/onenote-harness` with `--onenote` on a Windows machine with OneNote.
 
-Spec: none.
-Plan: none.
+Split 2026-12-07: M9 is the page look (M9-2, M9-3 rendering, M9-5, M9-8); the ink-data items moved to
+[M15 Ink fidelity](m15-ink-fidelity.md) (M9-4, M9-6, M9-7, pressure curve and dot size).
+
+Spec: [2026-12-07-m9-import-fidelity-design.md](../specs/2026-12-07-m9-import-fidelity-design.md).
+Plan: [2026-12-07-m9-import-fidelity.md](../plans/2026-12-07-m9-import-fidelity.md).
 
 ### M9-1 Page without title and images, ink bunched in the top left corner
 
@@ -47,7 +50,8 @@ Scope:
 
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 
-Status: open.
+Status: open. In M9: joint darkening, anti-aliasing at low zoom, one shared pressure function; the pressure curve fit
+moved to M15-3.
 
 Problem (seen on Windows with a real pen): at low zoom handwriting has jagged edges, and stroke width as a function of
 pressure looks different from OneNote. Imported ink must look like OneNote: same width curve, same smoothing,
@@ -75,7 +79,7 @@ Scope:
 
 ### M9-4 Images not matched by position against OneNote
 
-Status: open (low priority).
+Status: moved to M15 as M15-4 (2026-12-07).
 
 While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine). Find
 out whether they are misplaced and fix if so, with a synthetic fixture.
@@ -101,7 +105,7 @@ side by side on Windows; a golden test for the header.
 
 ### M9-6 Imported ink keeps pressure and OneNote's stroke flags
 
-Status: open.
+Status: moved to M15 as M15-1 (2026-12-07).
 
 Problem: OneNote stores per-point pressure (and on some pens tilt) as extra dimensions of the ink path, plus per-stroke
 flags: fit to curve, anti-aliased, ignore pressure, raster operation. `onenote_parser` parses the flags and the
@@ -125,7 +129,7 @@ polyline; a probe snapshot with pressure on a public sample with ink; the harnes
 
 ### M9-7 Stroke width of resized ink drawings
 
-Status: open.
+Status: moved to M15 as M15-2 (2026-12-07).
 
 Problem: when an ink drawing was resized in OneNote, its points are scaled on import but its pen width is not, so
 resized handwriting looks too thin or too thick.
@@ -138,7 +142,8 @@ importer test asserting the measured width ratio.
 
 ### M9-8 Fuzz-found panic in onenote_parser
 
-Status: open.
+Status: open. Already fixed upstream in release 2.1.1 (checked add in `resolve_to_reader`; both crash seeds return an
+error there), so no upstream PR: move to 2.1.1 and keep the seeds as regression tests.
 
 Problem: the weekly fuzz run on main (run 47833156829, 2026-12-07) found a panic in the pinned `onenote_parser` at
 `crates/parser/src/onestore/desktop/common/file_chunk_reference.rs:22`, reached by the importer on mutated `.one`
