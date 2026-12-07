@@ -270,7 +270,8 @@ fn serve(
       return Ok(Served::Unauthorized);
     }
   }
-  writer.set_read_timeout(None)?;
+  // the auth deadline was set on the reader's handle; on Windows a cloned socket handle keeps its own timeout
+  reader.get_ref().set_read_timeout(None)?;
   reply(&mut writer, &Response::ok(), written)?;
   loop {
     let line = match read_line(&mut reader, limits.max_line, None)? {
@@ -510,6 +511,24 @@ mod tests {
       auth_max_bytes: 4096,
       max_line: 64,
     }
+  }
+
+  #[test]
+  fn idle_after_auth_keeps_the_session() {
+    let dir = temp_dir("idle");
+    let path = dir.join("info.json");
+    let limits = quick_limits();
+    let idle = limits.auth_timeout * 2;
+    let (_server, rx) = Server::start_with(&path, limits).unwrap();
+    stub_executor(rx);
+    let info = read_info(&path);
+    let mut c = Client::connect(info.port).unwrap();
+    assert_eq!(c.send(&format!(r#"{{"token":"{}"}}"#, info.token)).unwrap()["ok"], true);
+    std::thread::sleep(idle);
+    let answer = c
+      .send(r#"{"cmd":"stats"}"#)
+      .expect("the session outlives the auth timeout");
+    assert_eq!(answer["frames"], 7);
   }
 
   #[test]
