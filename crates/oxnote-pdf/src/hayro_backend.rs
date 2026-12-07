@@ -41,9 +41,14 @@ impl HayroFile {
   }
 }
 
-fn size_of(page: &Page<'_>) -> Size {
+/// The visible page size; a box that gives no finite, positive size (e.g. a huge `MediaBox` number) is an error.
+fn size_of(page: &Page<'_>, index: u32) -> Result<Size, PdfError> {
   let (w, h) = page.render_dimensions();
-  Size::new(w, h)
+  if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+    Ok(Size::new(w, h))
+  } else {
+    Err(PdfError::BadPageSize { index })
+  }
 }
 
 impl PdfFile for HayroFile {
@@ -52,7 +57,7 @@ impl PdfFile for HayroFile {
   }
 
   fn page_size(&self, index: u32) -> Result<Size, PdfError> {
-    guarded(|| Ok(size_of(self.page(index)?)))
+    guarded(|| size_of(self.page(index)?, index))
   }
 
   fn render(&self, index: u32, request: &RenderRequest) -> Result<Bitmap, PdfError> {
@@ -99,7 +104,7 @@ impl HayroFile {
     if !(scale.is_finite() && scale > 0.0) {
       return Err(PdfError::BadRequest("scale must be positive"));
     }
-    let size = size_of(page);
+    let size = size_of(page, index)?;
     let region = request.region.unwrap_or(Rect::new(0.0, 0.0, size.width, size.height));
     let r = region;
     if ![r.origin.x, r.origin.y, r.size.width, r.size.height]

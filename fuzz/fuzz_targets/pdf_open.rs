@@ -10,7 +10,7 @@ fuzz_target!(|data: &[u8]| {
   let Ok(file) = open(data.to_vec()) else { return };
   for i in 0..file.page_count().min(8) {
     if let Ok(size) = file.page_size(i) {
-      assert!(size.width.is_finite() && size.height.is_finite());
+      assert!(size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0);
     }
     let _ = file.text(i);
     let _ = file.content_hash(i);

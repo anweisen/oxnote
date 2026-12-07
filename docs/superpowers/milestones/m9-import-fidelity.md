@@ -157,10 +157,11 @@ importer test asserting the measured width ratio.
 
 ### M9-8 Fuzz-found panic in onenote_parser
 
-Status: done (`onenote_parser` 2.1.1, 2026-12-08; weekly fuzz on main to confirm). Fixed upstream in release 2.1.1
-(checked add in `resolve_to_reader`), so no upstream PR: oxnote moved from the git pin to crates.io 2.1.1, both crash
-seeds are in `fuzz/regressions/import_section/` and the fuzz corpus, the test `crash_seeds_return_errors` checks they
-import without a panic, and the browser test opens one and then a valid sample in the same page.
+Status: done (`e29b1fc`, `onenote_parser` 2.1.1, 2026-12-08; weekly fuzz on main to confirm). Fixed upstream in
+release 2.1.1 (checked add in `resolve_to_reader`), so no upstream PR: oxnote moved from the git pin to crates.io
+2.1.1, both crash seeds are in `fuzz/regressions/import_section/` and the fuzz corpus, the test
+`crash_seeds_return_errors` checks they import without a panic, and the browser test opens one and then a valid
+sample in the same page.
 
 Problem: the weekly fuzz run on main (run 47833156829, 2026-12-07) found a panic in the pinned `onenote_parser` at
 `crates/parser/src/onestore/desktop/common/file_chunk_reference.rs:22`, reached by the importer on mutated `.one`
@@ -178,7 +179,10 @@ green.
 
 ### M9-9 Fuzz-found non-finite PDF page size
 
-Status: open.
+Status: done (2026-12-08; weekly fuzz on main to confirm). A page whose box gives no finite, positive size
+is an error (`PdfError::BadPageSize`) from `page_size` and `render`, not a clamped size: callers already fall back
+to their default page size on an error. The minimized seed is `fuzz/regressions/pdf_open/crash-42021938c3a373dc-min`
+(test `crash_seeds_give_usable_page_sizes_or_errors`); the fuzz workflow copies it into the `pdf_open` corpus.
 
 Problem: the fuzz run 47942149025 (2026-12-08) failed in `pdf_open`: a mutated PDF gives an `oxnote-pdf` page size that
 is not finite (`fuzz/fuzz_targets/pdf_open.rs:13` asserts finite sizes). A non-finite size would reach layout and

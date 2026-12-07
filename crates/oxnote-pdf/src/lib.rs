@@ -31,6 +31,8 @@ pub enum PdfError {
   Encrypted,
   #[error("page {index} does not exist (the PDF has {count} pages)")]
   NoSuchPage { index: u32, count: u32 },
+  #[error("page {index} has no usable size")]
+  BadPageSize { index: u32 },
   #[error("a {width} x {height} px bitmap is too large")]
   TooLarge { width: u64, height: u64 },
   #[error("invalid render request: {0}")]

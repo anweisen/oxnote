@@ -15,7 +15,7 @@ mkdir -p fuzz/corpus/import_notebook && cp testdata/**/*.onetoc2 fuzz/corpus/imp
 | `import_notebook` | bytes as a `.onetoc2` in a `MemoryFiles` set next to two real sections, through `import_files` |
 | `replay_segment` | bytes as a log segment of a notebook folder (from two devices, read in two steps) through `oxnote_store::Store`: open, refresh, materialize, and a snapshot must reopen to the same notebook; seeds are segments of fresh imports |
 | `stroke_builder` | bytes as pen, mouse or touch events (coalesced and predicted samples, NaN and huge values) through `oxnote_ink::StrokeBuilder`: no panic, finite wet points, canonical stored stroke |
-| `pdf_open` | bytes as a PDF through `oxnote_pdf::open`: page sizes, text, content hash and a tiny render of the first pages; seeds are `testdata/pdf/*.pdf` |
+| `pdf_open` | bytes as a PDF through `oxnote_pdf::open`: page sizes (finite, positive), text, content hash and a tiny render of the first pages; seeds are `testdata/pdf/*.pdf` |
 
 CI: `.github/workflows/fuzz.yml`, weekly and by hand, seeded from `testdata/` and `regressions/`. A crash leaves its
 input in `fuzz/artifacts/<target>/` (uploaded as a workflow artifact); turn it into a regression test before fixing it.
@@ -31,3 +31,4 @@ Reproduce with `cargo +nightly fuzz run <target> regressions/<target>/<file>`.
 |---|---|---|---|
 | `import_section/crash-21a1cac5…` | 2026-12-03, first CI run | panic in `onenote_parser` 2.1.0 and master `0f4c841` `onestore/desktop/common/file_chunk_reference.rs:22` (`stp + cb` overflows) | fixed in `onenote_parser` 2.1.1 (2026-12-08); test `crash_seeds_return_errors` |
 | `import_section/crash-b29550ed…` | 2026-12-07, run 47833156829 | same overflow, other input | fixed in 2.1.1; `crash_seeds_return_errors` and the browser test (`web/test/smoke.js`) |
+| `pdf_open/crash-42021938c3a373dc-min` | 2026-12-08, run 47942149025 (minimized with `cargo fuzz tmin`) | a `MediaBox` number too large for `f32` gave an infinite page width | `page_size` and `render` return `PdfError::BadPageSize` (M9-9); test `crash_seeds_give_usable_page_sizes_or_errors` |

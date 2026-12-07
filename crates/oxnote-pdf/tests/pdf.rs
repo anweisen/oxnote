@@ -323,3 +323,24 @@ fn truncated_pdfs_give_signatures_and_plans_not_panics() {
     assert_eq!(plan.mapping().len(), plan.counts().0 + plan.counts().1);
   }
 }
+
+#[test]
+fn crash_seeds_give_usable_page_sizes_or_errors() {
+  // fuzz crash inputs (fuzz/README.md)
+  let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regressions/pdf_open");
+  let mut seeds: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+  seeds.sort();
+  assert!(!seeds.is_empty());
+  for seed in seeds {
+    let Ok(file) = open(std::fs::read(&seed).unwrap()) else {
+      continue;
+    };
+    for i in 0..file.page_count() {
+      if let Ok(size) = file.page_size(i) {
+        let ok = size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0;
+        assert!(ok, "{} page {i}: {size:?}", seed.display());
+      }
+      let _ = file.render(i, &RenderRequest::page(0.05));
+    }
+  }
+}

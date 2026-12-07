@@ -138,9 +138,13 @@ pub struct Bitmap { pub width: u32, pub height: u32, pub rgba: Vec<u8> }  // pre
 - `region` is a rectangle of the page in points (y down, origin top left); the bitmap covers it at `scale` pixels per
   point (`ceil`), which is how tiles are rendered. Bitmaps larger than 16384 px on a side or 64 Mpx are refused
   (`PdfError::TooLarge`) instead of allocating.
-- Errors are values: `Invalid`, `Encrypted`, `NoSuchPage`, `TooLarge`, `Panicked`. hayro forbids unsafe code but can
-  panic on malformed input (indexing, arithmetic), so every call into it runs under `catch_unwind` on native targets.
+- Errors are values: `Invalid`, `Encrypted`, `NoSuchPage`, `BadPageSize`, `TooLarge`, `BadRequest`, `Panicked`.
+  hayro forbids unsafe code but can panic on malformed input (indexing, arithmetic), so every call into it runs under
+  `catch_unwind` on native targets.
   On wasm32 a panic aborts the module (as with the importer); the web host should run `oxnote-pdf` in a worker.
+- A page size is always finite and positive: a page whose boxes give anything else (e.g. a `MediaBox` number too
+  large for `f32`, fuzz 2026-12-08) is refused with `PdfError::BadPageSize` by `page_size` and `render`, not clamped,
+  so no made-up size reaches layout; callers place such a page at their default page size.
 - A `PdfFile` is `Send + Sync`: the host opens it once and renders from worker threads. hayro's `RenderCache` is not
   `Send` and borrows the document, so each call builds its own; `render_batch` and `text_batch` share one across their jobs (measured below).
 - `signature::{PageSignature, signature, signatures, similarity}`, `align::{align, ReplacePlan, PlanEntry}`, and
