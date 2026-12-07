@@ -53,8 +53,9 @@ OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenot
   `#FF5050`; grid 12.0, 28.346 (1 cm), 42.520 (1.5 cm), 56.693 (2 cm). Default line colour `#CAEBFD`; the line
   colour menu offers 17 colours and none. OneNote keeps any spacing, line colour, margin colour, missing margin, page
   colour and paper size set through `UpdatePageContent`.
-- At 100 % zoom on a 125 % display, 1 pt is 1.333 physical px (spacing 23.76 pt = 31.69 px, 28.35 pt = 37.80 px):
-  OneNote's 100 % ignores the display scale. Lines are 1 px at every preset.
+- At 100 % zoom on a 100 % display (external WQHD monitor), 1 pt is 1.333 physical px (spacing 23.76 pt =
+  31.69 px, 28.35 pt = 37.80 px), i.e. 96/72 as expected. Whether OneNote scales with a 125 % display is still to
+  measure. Lines are 1 px at every preset.
 - Origin: every rule line, grid line and the margin line pass through (36.0 pt, 17.25 pt) from the canvas top-left
   (the margin line at x = 36 pt, where the title text starts too); lines repeat from there in both directions, also
   above that point under the header.
