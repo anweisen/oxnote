@@ -85,7 +85,8 @@ Rust 1.95 or newer (edition 2024).
 ```sh
 cargo build
 cargo test                                   # unit tests plus integration tests on testdata/
-cargo xtask ci                               # the gate: fmt, clippy, tests, text, private names
+cargo xtask ci                               # the gate: fmt, clippy, tests, text, private names, layers, spelling
+cargo xtask coverage                         # separate: line coverage (needs cargo-llvm-cov)
 cargo xtask text                             # tracked text files: no em dash, curly quotes, BOM or CR
 cargo xtask private-names                    # patterns from $OXNOTE_PRIVATE_NAMES or the gitignored .private-names
 
@@ -146,10 +147,10 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | build info: describe and title formats, `oxnote --version`, desktop title and `--version` | `crates/oxnote-buildinfo/src`, `crates/oxnote-cli/tests/version_cli.rs`, `crates/oxnote-desktop/src/main.rs` | `cargo test` |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
-| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
+| the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
 | line coverage | | `cargo xtask coverage` (needs `cargo-llvm-cov`); CI job `coverage` on pushes to main, summary in the run page, `lcov.info` artifact |
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
-| web target compiles (`oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`) | | `cargo build --target wasm32-unknown-unknown`, CI |
+| web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | desktop app driven through the automation channel: a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
@@ -174,8 +175,8 @@ pinned to exact versions in the workflows; bump them by hand like the toolchain 
 Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-commit` runs `cargo xtask pre-commit`
 (fmt check, text, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
 feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
-`Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>: private
-name (pattern #N)`, the subject is then not printed; `#` comment lines are ignored). CI stays the authority.
+`Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>:
+private name (pattern #N)`, the subject is then not printed; `#` comment lines are ignored). CI stays the authority.
 
 ### Release builds
 
