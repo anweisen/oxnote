@@ -132,7 +132,7 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
   - `commit-msg <file>`: first line matches `type(scope)?!?: subject`, type in feat, fix, docs, style, refactor, perf,
     test, build, ci, chore, revert; subject non-empty, no trailing period, at most 100 chars. `Merge `, `fixup! `,
     `squash! ` and `Revert "` lines pass. With private-name patterns loaded, a message containing one fails with
-    `commit <sha>: private name (pattern #N)` (hook: `commit message:`), never printing the pattern or the subject.
+    `commit <sha>: private name (pattern #N)` (hook: `commit message:`), never quoting the message.
   - `pre-commit`: fmt check, `text`, `private-names` (fast, no compile of the workspace beyond xtask).
   - `hooks`: `git config core.hooksPath .githooks` (opt-in, documented in README and CLAUDE.md).
   - `spell`: runs `typos` if on PATH, else prints how to install and exits 0 locally; CI installs it and fails on

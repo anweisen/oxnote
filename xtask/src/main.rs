@@ -258,7 +258,7 @@ fn commit_msg_check(root: &Path, args: &[String]) -> bool {
       }
     }
     [file] => match std::fs::read_to_string(file) {
-      Ok(m) => vec![(String::new(), commit_msg::strip_comments(&m))],
+      Ok(m) => vec![(String::new(), m)],
       Err(e) => {
         println!("commit-msg: error: cannot read {file}: {e}");
         return false;

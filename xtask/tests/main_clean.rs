@@ -182,11 +182,7 @@ fn commit_range_finds_planted_private_name() {
 fn commit_msg_hook_fails_on_private_name_without_printing_it() {
   let dir = scratch("hook-private");
   let file = dir.join("COMMIT_EDITMSG");
-  std::fs::write(
-    &file,
-    "feat: import the Zebracorn notebook\n# zebracorn in a comment is ignored\n",
-  )
-  .unwrap();
+  std::fs::write(&file, "feat: import the Zebracorn notebook\n# a comment\n").unwrap();
   let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
     .args(["commit-msg", file.to_str().unwrap()])
     .env("OXNOTE_PRIVATE_NAMES", "# synthetic\nzebracorn\n")
@@ -195,12 +191,57 @@ fn commit_msg_hook_fails_on_private_name_without_printing_it() {
   let stdout = String::from_utf8_lossy(&out.stdout);
   assert!(!out.status.success(), "{stdout}");
   assert_eq!(stdout, "commit-msg: commit message: private name (pattern #1)\n");
-  std::fs::write(&file, "feat: import a notebook\n# zebracorn in a comment is ignored\n").unwrap();
+  std::fs::write(&file, "feat: import a notebook\n# zebracorn in a comment line\n").unwrap();
+  let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    .args(["commit-msg", file.to_str().unwrap()])
+    .env("OXNOTE_PRIVATE_NAMES", "zebracorn")
+    .output()
+    .unwrap();
+  let stdout = String::from_utf8_lossy(&out.stdout);
+  assert!(!out.status.success(), "{stdout}");
+  assert_eq!(stdout, "commit-msg: commit message: private name (pattern #1)\n");
+  std::fs::write(&file, "feat: import a notebook\n# a comment\n").unwrap();
   let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
     .args(["commit-msg", file.to_str().unwrap()])
     .env("OXNOTE_PRIVATE_NAMES", "zebracorn")
     .output()
     .unwrap();
   assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn commit_range_never_quotes_a_private_name_in_type_or_scope() {
+  let dir = scratch("commits-private-subject");
+  git(&dir, &["init", "-q"]);
+  commit(&dir, "feat: a");
+  commit(&dir, "zebracorn: notes");
+  commit(&dir, "feat(zebracorn notes): x");
+  let all = xtask::commit_msg::commits(&dir, &["HEAD~2..HEAD"]).unwrap();
+  let got = xtask::commit_msg::problems(&all, &["zebracorn".to_string()]);
+  assert_eq!(got.len(), 4, "{got:?}");
+  assert!(got.iter().all(|l| !l.to_lowercase().contains("zebracorn")), "{got:?}");
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn commit_msg_hook_never_quotes_a_private_name_in_type_or_scope() {
+  let dir = scratch("hook-private-subject");
+  let file = dir.join("COMMIT_EDITMSG");
+  for message in ["zebracorn: notes\n", "feat(zebracorn notes): x\n"] {
+    std::fs::write(&file, message).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xtask"))
+      .args(["commit-msg", file.to_str().unwrap()])
+      .env("OXNOTE_PRIVATE_NAMES", "zebracorn")
+      .output()
+      .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert_eq!(
+      stdout,
+      "commit-msg: commit message: subject does not match `type(scope)?!?: subject`\n\
+       commit-msg: commit message: private name (pattern #1)\n"
+    );
+  }
   std::fs::remove_dir_all(&dir).unwrap();
 }

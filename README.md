@@ -176,7 +176,7 @@ Git hooks are opt-in: `cargo xtask hooks` sets `core.hooksPath=.githooks`; `pre-
 (fmt check, text, private names), `commit-msg` runs `cargo xtask commit-msg <file>` (`type(scope)?!?: subject`, types
 feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trailing period; at most 100 characters;
 `Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>:
-private name (pattern #N)`, the subject is then not printed; `#` comment lines are ignored). CI stays the authority.
+private name (pattern #N)`, `#` lines included; nothing from that message is quoted). CI stays the authority.
 
 ### Release builds
 
