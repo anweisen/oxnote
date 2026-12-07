@@ -72,7 +72,8 @@ pipe / Unix socket (two code paths, socket path length limits on rdev) vs stdin 
 - API: `pub const VERSION: &str` (workspace version), `COMMIT: &str`, `DIRTY: bool`, `PROFILE: &str`,
   `pub fn describe() -> String` = `0.1.0 (abc123def-dirty, release)` (no `-dirty` when clean).
 - Shown in: `oxnote --version` (and `oxnote -V`) prints `oxnote <describe()>`; desktop `--version` prints the same
-  and the window title always ends with ` · oxnote <version> <commit>[-dirty]` (plus ` debug` when not release);
+  and the window title always ends with `oxnote <version> <commit>[-dirty]` (plus ` debug` when not release):
+  `<notebook> - oxnote · oxnote <version> ...` with a notebook, the build alone without one;
   web: `oxnote-web` exports `build_info() -> String`, `web/main.js` puts it into a small footer element.
 - Ruling: no About dialog; the title bar is always visible, which is what makes a stale build obvious.
 

@@ -42,10 +42,14 @@ fn version_line() -> String {
   format!("oxnote {}", oxnote_buildinfo::describe())
 }
 
-/// The window title always ends with the build, so a stale build is obvious.
+/// The window title always ends with the build, so a stale build is obvious; without a notebook it is the build
+/// alone, which already starts with `oxnote`.
 fn window_title(notebook: Option<&str>) -> String {
-  let base = notebook.map_or_else(|| "oxnote".to_string(), |name| format!("{name} - oxnote"));
-  format!("{base} · {}", oxnote_buildinfo::title_suffix())
+  let build = oxnote_buildinfo::title_suffix();
+  match notebook {
+    Some(name) => format!("{name} - oxnote · {build}"),
+    None => build,
+  }
 }
 
 #[cfg(gui)]
@@ -121,7 +125,8 @@ mod tests {
   #[test]
   fn title_ends_with_build() {
     let suffix = oxnote_buildinfo::title_suffix();
-    assert_eq!(window_title(None), format!("oxnote \u{b7} {suffix}"));
+    assert_eq!(window_title(None), suffix);
+    assert_eq!(window_title(None).matches("oxnote").count(), 1);
     assert_eq!(window_title(Some("Notes")), format!("Notes - oxnote \u{b7} {suffix}"));
   }
 
