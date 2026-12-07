@@ -77,7 +77,31 @@ fn render(gpu: &Gpu, page: &Page, nb: &Notebook, assets: &MemoryAssetStore, view
   render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view)
 }
 
-fn check(name: &str, size: (u32, u32), rgba: &[u8]) {
+/// How far a render may be from its golden: a channel may differ by `channel` without counting, and `max_mismatch` is
+/// the share of pixels allowed to exceed that.
+#[derive(Clone, Copy, Debug)]
+struct Tolerance {
+  channel: u8,
+  max_mismatch: f64,
+}
+
+const DEFAULT: Tolerance = Tolerance {
+  channel: CHANNEL_TOLERANCE,
+  max_mismatch: MAX_MISMATCH,
+};
+
+const WHITE: [u8; 4] = [255; 4];
+/// The page header rule: its colour and top in page points (`header::RULE_COLOR`, `header::RULE_Y` in the canvas).
+const RULE_COLOR: [u8; 3] = [138, 136, 134];
+const RULE_Y: f32 = 40.0;
+
+fn golden(name: &str) -> (PathBuf, image::RgbaImage) {
+  let path = golden_dir().join(format!("{name}.png"));
+  let img = image::open(&path).expect("read golden").into_rgba8();
+  (path, img)
+}
+
+fn check_with(name: &str, size: (u32, u32), rgba: &[u8], tol: Tolerance) {
   let path = golden_dir().join(format!("{name}.png"));
   let actual = image::RgbaImage::from_raw(size.0, size.1, rgba.to_vec()).expect("image size");
   if std::env::var("OXNOTE_UPDATE_GOLDEN").is_ok_and(|v| v == "1") || !path.exists() {
@@ -85,21 +109,22 @@ fn check(name: &str, size: (u32, u32), rgba: &[u8]) {
     eprintln!("wrote {}", path.display());
     return;
   }
-  let expected = image::open(&path).expect("read golden").into_rgba8();
+  let (path, expected) = golden(name);
   assert_eq!(expected.dimensions(), actual.dimensions(), "{name}: size changed");
   let mut bad = 0usize;
   let mut diff = image::RgbaImage::new(size.0, size.1);
   for ((e, a), d) in expected.pixels().zip(actual.pixels()).zip(diff.pixels_mut()) {
     let m = e.0.iter().zip(a.0).map(|(x, y)| x.abs_diff(y)).max().unwrap_or(0);
-    if m > CHANNEL_TOLERANCE {
+    if m > tol.channel {
       bad += 1;
       *d = image::Rgba([255, 0, 0, 255]);
     } else {
-      *d = image::Rgba([m * 4, m * 4, m * 4, 255]);
+      *d = image::Rgba([m.saturating_mul(4), m.saturating_mul(4), m.saturating_mul(4), 255]);
     }
   }
   let share = bad as f64 / (size.0 * size.1) as f64;
-  if share > MAX_MISMATCH {
+  eprintln!("{name}: real render mismatch {:.4} %", share * 100.0);
+  if share > tol.max_mismatch {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     actual.save(dir.join(format!("{name}.actual.png"))).ok();
     diff.save(dir.join(format!("{name}.diff.png"))).ok();
@@ -110,6 +135,118 @@ fn check(name: &str, size: (u32, u32), rgba: &[u8]) {
       dir.display()
     );
   }
+}
+
+/// Asserts that the comparison `check_with` applies would fail for a deliberately wrong render.
+fn assert_rejected(name: &str, control: &str, size: (u32, u32), wrong: &[u8], tol: Tolerance) {
+  let (_, expected) = golden(name);
+  assert_eq!(expected.dimensions(), size, "{name}: size changed");
+  let share = mismatch_with(expected.as_raw(), wrong, tol.channel);
+  eprintln!("{name}: {control} control mismatch {:.4} %", share * 100.0);
+  assert!(
+    share > tol.max_mismatch,
+    "{name}: the {control} control passes the golden comparison ({:.4} % <= {:.4} %)",
+    share * 100.0,
+    tol.max_mismatch * 100.0
+  );
+}
+
+/// The golden comparison plus its negative controls: the render shifted, aliased and, for families with strokes or
+/// rules, re-rendered with 1.5x stroke widths (`wider`) must all be rejected.
+fn check_controls(name: &str, size: (u32, u32), rgba: &[u8], tol: Tolerance, wider: Option<&[u8]>) {
+  check_with(name, size, rgba, tol);
+  assert_rejected(name, "shifted", size, &shifted(rgba, size.0, size.1), tol);
+  assert_rejected(name, "aliased", size, &aliased(rgba, size.0, size.1, WHITE), tol);
+  if let Some(wider) = wider {
+    assert_rejected(name, "1.5x width", size, wider, tol);
+  }
+}
+
+/// The image moved 1 px right and 1 px down, repeating the top row and left column.
+fn shifted(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+  let (w, h) = (w as usize, h as usize);
+  let mut out = vec![0; w * h * 4];
+  for y in 0..h {
+    for x in 0..w {
+      let s = (y.saturating_sub(1) * w + x.saturating_sub(1)) * 4;
+      out[(y * w + x) * 4..][..4].copy_from_slice(&rgba[s..s + 4]);
+    }
+  }
+  out
+}
+
+/// Every channel snapped to the background or fully away from it (threshold 128): edges without antialiasing.
+fn aliased(rgba: &[u8], w: u32, h: u32, bg: [u8; 4]) -> Vec<u8> {
+  assert_eq!(rgba.len(), (w * h * 4) as usize);
+  rgba
+    .chunks(4)
+    .flat_map(|p| {
+      std::array::from_fn::<u8, 4, _>(|c| match p[c].abs_diff(bg[c]) {
+        d if d < 128 => bg[c],
+        _ if bg[c] < 128 => 255,
+        _ => 0,
+      })
+    })
+    .collect()
+}
+
+/// The page header rule (the longest run of non-white pixels in the rows at `RULE_Y`) drawn `k` times as thick: the
+/// canvas has no width input for it, so the wider variant is built from the coverage profile across the real rule.
+fn widen_rule(rgba: &[u8], w: u32, h: u32, view: &View, k: f32) -> Vec<u8> {
+  let color = RULE_COLOR;
+  let near = view.to_px(Point::new(0.0, RULE_Y)).y as usize;
+  let (w, h) = (w as usize, h as usize);
+  let px = |x: usize, y: usize| &rgba[(y * w + x) * 4..][..4];
+  let inked = |x: usize, y: usize| px(x, y)[..3].iter().any(|&c| c < 250);
+  let (mut best, mut row, mut x0) = (0, 0, 0);
+  for y in near.saturating_sub(2)..(near + 3).min(h) {
+    let mut start = 0;
+    for x in 0..=w {
+      if x == w || !inked(x, y) {
+        if x - start > best {
+          (best, row, x0) = (x - start, y, start);
+        }
+        start = x + 1;
+      }
+    }
+  }
+  assert!(best > 100, "no header rule found");
+  let (x1, mid) = (x0 + best, x0 + best / 2);
+  let coverage = |y: usize| (255.0 - f32::from(px(mid, y)[1])) / (255.0 - f32::from(color[1]));
+  let mut first = row;
+  while first > 0 && coverage(first - 1) > 0.02 {
+    first -= 1;
+  }
+  let mut last = row;
+  while last + 1 < h && coverage(last + 1) > 0.02 {
+    last += 1;
+  }
+  let total: f32 = (first..=last).map(|y| coverage(y).min(1.0)).sum();
+  let top = first as f32 + 1.0 - coverage(first).min(1.0);
+  let bottom = top + total * k;
+  let mut out = rgba.to_vec();
+  for y in first..(bottom.ceil() as usize).min(h) {
+    let cov = ((y + 1) as f32).min(bottom) - (y as f32).max(top);
+    for x in x0..x1 {
+      for c in 0..3 {
+        out[(y * w + x) * 4 + c] = (255.0 + (f32::from(color[c]) - 255.0) * cov.clamp(0.0, 1.0)).round() as u8;
+      }
+    }
+  }
+  out
+}
+
+/// A copy of `page` with every ink stroke `k` times as wide.
+fn scale_strokes(page: &Page, k: f32) -> Page {
+  let mut page = page.clone();
+  for block in &mut page.blocks {
+    if let BlockContent::Ink(ink) = &mut block.content {
+      for s in &mut ink.strokes {
+        s.width *= k;
+      }
+    }
+  }
+  page
 }
 
 fn view(size: (u32, u32), zoom: f32, origin: Point) -> View {
@@ -243,7 +380,14 @@ fn ink() {
     &MemoryAssetStore::new(),
     view(size, 1.0, Point::ZERO),
   );
-  check("ink", size, &rgba);
+  let wider = render(
+    &gpu,
+    &scale_strokes(&p, 1.5),
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.0, Point::ZERO),
+  );
+  check_controls("ink", size, &rgba, DEFAULT, Some(&wider));
 }
 
 #[test]
@@ -333,7 +477,7 @@ fn rich_text() {
     &MemoryAssetStore::new(),
     view(size, 1.0, Point::ZERO),
   );
-  check("rich_text", size, &rgba);
+  check_controls("rich_text", size, &rgba, DEFAULT, None);
 }
 
 #[test]
@@ -383,7 +527,7 @@ fn table() {
     &MemoryAssetStore::new(),
     view(size, 1.0, Point::ZERO),
   );
-  check("table", size, &rgba);
+  check_controls("table", size, &rgba, DEFAULT, None);
 }
 
 #[test]
@@ -428,7 +572,7 @@ fn images_files_pdf() {
   ]);
   let size = (340, 320);
   let rgba = render(&gpu, &p, &nb, &store, view(size, 1.0, Point::ZERO));
-  check("images_files_pdf", size, &rgba);
+  check_controls("images_files_pdf", size, &rgba, DEFAULT, None);
 }
 
 #[test]
@@ -476,7 +620,14 @@ fn anchored_and_zoomed() {
     &MemoryAssetStore::new(),
     view(size, 2.0, Point::new(25.0, 20.0)),
   );
-  check("anchored_zoomed", size, &rgba);
+  let wider = render(
+    &gpu,
+    &scale_strokes(&p, 1.5),
+    &nb,
+    &MemoryAssetStore::new(),
+    view(size, 2.0, Point::new(25.0, 20.0)),
+  );
+  check_controls("anchored_zoomed", size, &rgba, DEFAULT, Some(&wider));
 }
 
 fn fixture(path: &str) -> (Notebook, MemoryAssetStore) {
@@ -514,7 +665,15 @@ fn fixture_page() {
   let mut v = View::new(size, 1.0);
   v.fit_width(canvas.page_bounds().expect("bounds"), 12.0);
   let rgba = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &v);
-  check("fixture_new_section_1", size, &rgba);
+  canvas.set_page(&gpu.device, &gpu.queue, &scale_strokes(page, 1.5), &nb, &assets);
+  let wider = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &v);
+  let wider = widen_rule(&wider, size.0, size.1, &v, 1.5);
+  // the header rule is about 150 of 460800 px here: under the default share, a 1.5x rule would pass
+  let tol = Tolerance {
+    max_mismatch: 0.00015,
+    ..DEFAULT
+  };
+  check_controls("fixture_new_section_1", size, &rgba, tol, Some(&wider));
 }
 
 #[test]
@@ -643,7 +802,7 @@ fn sub_superscript() {
     &MemoryAssetStore::new(),
     view(size, 2.0, Point::ZERO),
   );
-  check("sub_superscript", size, &rgba);
+  check_controls("sub_superscript", size, &rgba, DEFAULT, None);
 }
 
 /// A red disc on transparent black with a half-transparent band, as a 32x32 PNG.
@@ -700,7 +859,7 @@ fn transparent_image_edges() {
     let darkest = rgba.as_chunks::<4>().0.iter().map(|p| p[0]).min().unwrap();
     assert!(darkest >= 250, "{format:?}: dark fringe, red down to {darkest}");
     if format == FORMAT {
-      check("transparent_image", size, &rgba);
+      check_controls("transparent_image", size, &rgba, DEFAULT, None);
     }
   }
 }
@@ -735,14 +894,18 @@ fn math_text() {
     &MemoryAssetStore::new(),
     view(size, 1.5, Point::ZERO),
   );
-  check("math_text", size, &rgba);
+  check_controls("math_text", size, &rgba, DEFAULT, None);
 }
 
 fn mismatch(a: &[u8], b: &[u8]) -> f64 {
+  mismatch_with(a, b, CHANNEL_TOLERANCE)
+}
+
+fn mismatch_with(a: &[u8], b: &[u8], channel: u8) -> f64 {
   let bad = a
     .chunks(4)
     .zip(b.chunks(4))
-    .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > CHANNEL_TOLERANCE))
+    .filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > channel))
     .count();
   bad as f64 / (a.len() / 4) as f64
 }
@@ -989,7 +1152,7 @@ fn pdf_pages_render_from_tiles() {
     "everything visible is uploaded"
   );
   assert!(mismatch(&before, &after) > 0.01, "tiles replace the placeholder");
-  check("pdf_tiles", size, &after);
+  check_controls("pdf_tiles", size, &after, DEFAULT, None);
   // the hidden page block covers x 190..340, y 10..222 in points
   let k = v.px_per_pt();
   let (x0, x1, y1) = (
@@ -1118,5 +1281,6 @@ fn page_header() {
     &MemoryAssetStore::new(),
     view(size, 1.0, Point::ZERO),
   );
-  check("page_header", size, &rgba);
+  let wider = widen_rule(&rgba, size.0, size.1, &view(size, 1.0, Point::ZERO), 1.5);
+  check_controls("page_header", size, &rgba, DEFAULT, Some(&wider));
 }
