@@ -9,7 +9,9 @@ Plan: [`plans/2026-12-06-m11-tooling.md`](../plans/2026-12-06-m11-tooling.md).
 
 ### M11-1 Release builds from main that say which commit they are
 
-Status: in progress (build info done 2026-12-06; release workflow added 2026-12-07; Windows check on the test machine pending).
+Status: done (2026-12-07). Windows check of release run 47839698892: zip matches `SHA256SUMS`,
+`gh attestation verify` passes (release.yml on main, commit `33f2f1d`), `oxnote --version` prints
+`oxnote 0.1.0 (33f2f1d75, release)`, the desktop title ends with ` · oxnote 0.1.0 33f2f1d75` (no ` debug`).
 
 Problem: testers run whatever build is lying around; a stale debug build already produced a false bug report (M9-1).
 
