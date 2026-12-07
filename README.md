@@ -217,8 +217,10 @@ WebP), in parallel on native targets, downscaled to 4096 px, premultiplied and m
 draw a grey placeholder. PDF pages draw from tiles the host renders with `oxnote-pdf` (`take_pdf_requests`, `set_pdf_tile`; 512 px tiles at a power-of-two scale, a 1/4x thumbnail until they arrive, an LRU with a byte budget); before that, their preview image or a labelled placeholder. Pages hidden by a PDF replace or delete and everything anchored to them are not drawn. Strokes can be added, removed (`add_strokes`, `remove_strokes`) and drawn while in progress (`set_wet`) without preparing the page again.
 `render_to_rgba` does not work on the web (it blocks on the readback).
 `cargo run --release -p oxnote-canvas --example bench -- <file> [page|all] [zoom]` prints upload, frame and readback
-times of a page in a 1920x1080 view (`all`: the slowest page loads, split into prepare and upload); `--example
-adapters` lists the GPU adapters wgpu finds.
+times of a page in a 1920x1080 view (`all`: the slowest page loads, split into prepare and upload); `bench --
+--synthetic-large` instead builds a seeded 20 000-stroke ink page (1500 x 20000 pt) and prints mean and p95 frame times
+for the whole page and a 100 % zoom view (`WGPU_ADAPTER_NAME=llvmpipe` picks the adapter); `--example adapters` lists
+the GPU adapters wgpu finds.
 
 The bundled fonts are Noto Sans and Noto Sans Math (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1,
 `fonts/OFL.txt`; together about 2.4 MB). The OFL allows bundling the fonts with software under any license; the font

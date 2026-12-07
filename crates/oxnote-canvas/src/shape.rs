@@ -2,14 +2,13 @@
 
 use bytemuck::{Pod, Zeroable};
 use oxnote_core::{Color, InkTool, Point, Rect, Stroke};
+use oxnote_ink::radius;
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
 
 /// Opacity of highlighter ink (times the stroke colour's own alpha).
 pub const HIGHLIGHTER_OPACITY: f32 = 0.45;
-/// Width factor at pressure 0; pressure 1 draws the nominal width.
-pub const MIN_PRESSURE_WIDTH: f32 = 0.2;
 
 /// One GPU instance. A capsule runs from `a` (radius `ra`) to `b` (radius `rb`) with round ends; a box is the
 /// rectangle around the segment `a`..`b` with half-height `ra` and flat ends.
@@ -98,15 +97,6 @@ impl Shape {
   }
 }
 
-/// Radius of a stroke at a point with the given pressure.
-pub fn radius(stroke: &Stroke, pressure: Option<f32>) -> f32 {
-  let factor = match pressure {
-    Some(p) if p.is_finite() => MIN_PRESSURE_WIDTH + (1.0 - MIN_PRESSURE_WIDTH) * p.clamp(0.0, 1.0),
-    _ => 1.0,
-  };
-  (stroke.width.max(0.0) * 0.5 * factor).max(0.01)
-}
-
 /// Stroke colour as drawn: highlighters keep their colour but get translucent in the highlighter layer.
 pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
   let mut c = rgba(stroke.color);
@@ -128,14 +118,18 @@ pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
   }
   match stroke.points.len() {
     0 => {}
-    1 => out.push(Shape::dot(pt(0), radius(stroke, stroke.points[0].pressure), color)),
+    1 => out.push(Shape::dot(
+      pt(0),
+      radius(stroke.width, stroke.points[0].pressure),
+      color,
+    )),
     n => {
       for i in 1..n {
         out.push(Shape::tapered(
           pt(i - 1),
           pt(i),
-          radius(stroke, stroke.points[i - 1].pressure),
-          radius(stroke, stroke.points[i].pressure),
+          radius(stroke.width, stroke.points[i - 1].pressure),
+          radius(stroke.width, stroke.points[i].pressure),
           color,
         ));
       }
@@ -147,6 +141,7 @@ pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
 mod tests {
   use super::*;
   use oxnote_core::{InkPoint, StrokeId};
+  use oxnote_ink::MIN_PRESSURE_WIDTH;
 
   fn stroke(tool: InkTool, points: Vec<InkPoint>) -> Stroke {
     Stroke {

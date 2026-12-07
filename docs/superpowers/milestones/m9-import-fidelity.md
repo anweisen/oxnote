@@ -65,7 +65,8 @@ OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenot
 
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 
-Status: open. In M9: joint darkening, anti-aliasing at low zoom, one shared pressure function; the pressure curve fit
+Status: open. In M9: joint darkening, anti-aliasing at low zoom, one shared pressure function (done 2026-12-08:
+`oxnote_ink::radius`, used by the canvas; `bench -- --synthetic-large` measures a large ink page); the pressure curve fit
 moved to M15-3.
 
 Problem (seen on Windows with a real pen): at low zoom handwriting has jagged edges, and stroke width as a function of

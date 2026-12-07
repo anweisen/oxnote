@@ -1,10 +1,11 @@
 use oxnote_core::{Color, InkTool};
 use serde::{Deserialize, Serialize};
 
-/// Width factor at pressure 0; pressure 1 draws the nominal width. Same as the canvas, so hits match what is drawn.
+/// Width factor at pressure 0; pressure 1 draws the nominal width.
 pub const MIN_PRESSURE_WIDTH: f32 = 0.2;
 
-/// Radius of a stroke of nominal `width` at a point with `pressure` (as the canvas draws it).
+/// Radius of a stroke of nominal `width` at a point with `pressure`. The canvas draws with it and hit testing uses it,
+/// so hits match what is drawn.
 pub fn radius(width: f32, pressure: Option<f32>) -> f32 {
   let factor = match pressure {
     Some(p) if p.is_finite() => MIN_PRESSURE_WIDTH + (1.0 - MIN_PRESSURE_WIDTH) * p.clamp(0.0, 1.0),
@@ -60,5 +61,23 @@ impl InkStyle {
 impl Default for InkStyle {
   fn default() -> Self {
     Self::pen()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn radius_is_finite_and_increasing_in_pressure() {
+    let radii: Vec<f32> = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0]
+      .iter()
+      .map(|&p| radius(4.0, Some(p)))
+      .collect();
+    assert!(radii.iter().all(|r| r.is_finite() && *r > 0.0), "{radii:?}");
+    assert!(radii.windows(2).all(|w| w[0] < w[1]), "not increasing: {radii:?}");
+    assert!((radii[0] - 2.0 * MIN_PRESSURE_WIDTH).abs() < 1e-6);
+    assert!((radii[5] - 2.0).abs() < 1e-6);
+    assert_eq!(radius(4.0, None), 2.0, "no pressure draws the nominal width");
   }
 }

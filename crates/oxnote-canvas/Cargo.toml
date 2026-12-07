@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 oxnote-core.workspace = true
+oxnote-ink.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
 glyphon.workspace = true
