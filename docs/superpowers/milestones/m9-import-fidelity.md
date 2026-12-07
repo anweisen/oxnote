@@ -48,6 +48,19 @@ Scope:
   OneNote offers, including pages with ink written on the lines.
 - Tests: one importer test per pattern (public or synthetic fixture), a golden render test.
 
+OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenote-oracle/page-backgrounds.xml`):
+- Menu presets (`RuleLines` spacing in pt): rule lines 13.43, 23.76, 33.12, 46.80, each with a margin line
+  `#FF5050`; grid 12.0, 28.346 (1 cm), 42.520 (1.5 cm), 56.693 (2 cm). Default line colour `#CAEBFD`; the line
+  colour menu offers 17 colours and none. OneNote keeps any spacing, line colour, margin colour, missing margin, page
+  colour and paper size set through `UpdatePageContent`.
+- At 100 % zoom on a 125 % display, 1 pt is 1.333 physical px (spacing 23.76 pt = 31.69 px, 28.35 pt = 37.80 px):
+  OneNote's 100 % ignores the display scale. Lines are 1 px at every preset.
+- Origin: every rule line, grid line and the margin line pass through (36.0 pt, 17.25 pt) from the canvas top-left
+  (the margin line at x = 36 pt, where the title text starts too); lines repeat from there in both directions, also
+  above that point under the header.
+- The `.one` is not committed (OneNote stores the author's account name in it); the importer test needs a `.one`
+  made under a neutral author name, or tests the parser ids against these XML values.
+
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 
 Status: open. In M9: joint darkening, anti-aliasing at low zoom, one shared pressure function; the pressure curve fit
