@@ -123,10 +123,13 @@ that session's log and compare them with what the pen reports.
 
 ### M10-7 Kinetic scrolling after a pan
 
-Status: open (low priority).
+Status: open (priority raised by the user 2026-12-07).
+
+Report (user, 2026-12-07): scrolling with the finger is not smooth physical scrolling like every iPad app, where the
+page keeps going for a bit after you let go.
 
 Problem: a one-finger pan or touchpad swipe stops dead when the finger lifts. Expected: the page keeps moving and
-slows down like other touch apps.
+slows down like other touch apps (iPad feel), also on huge pages (frame time per M10-4).
 
 Expected detail: velocity from the last ~100 ms of samples, exponential decay that is independent of frame rate,
 stopped by the next touch or pen contact, clamped by the M10-2 bounds. Where the platform already delivers momentum
@@ -134,4 +137,26 @@ stopped by the next touch or pen contact, clamped by the M10-2 bounds. Where the
 `prefers-reduced-motion`.
 
 Verify: unit test of the decay (distance and stop time independent of frame rate); CDP touch fling in
-`web/test/smoke.js`; injected touch on Windows.
+`web/test/smoke.js`; injected touch on Windows (M11-5 automation channel); the user flings on the Windows tablet and
+it feels like an iPad app.
+
+### M10-10 Lasso selection lags behind the pen on huge pages
+
+Status: open.
+
+Report (user, 2026-12-07): on a huge or very full page the lasso select tool drags with a lot of delay behind the pen;
+OneNote is faster there.
+
+Problem: the lasso path and moving a selection should follow the pen as closely as writing does, independent of how
+much is on the page. Likely costs that grow with page size (to be measured first, not assumed): hit testing every
+stroke on each lasso sample instead of a spatial index query, re-tessellating or re-uploading the selected strokes on
+every move instead of drawing them with a transform, and full redraws of the page per move.
+
+Expected: lasso drawing and selection moves stay within the M10-4 budget (input-to-present p95 no worse than writing
+on the same page) on P1/P2 and on the large synthetic fixture; selection hit testing runs once on pen-up (or
+incrementally against a spatial index), moves are a GPU transform until the drop; the result is identical to today's
+selection.
+
+Verify: a benchmark on the large synthetic fixture that drives lasso and drag through the M11-5 automation channel and
+records p50/p95 latency and frame times, failing above budget; the same on P1/P2 locally on Windows (release build)
+compared with OneNote side by side by the user.
