@@ -1,4 +1,8 @@
 //! Parsing one log segment (JSON Lines), tolerant of a tail that is still being synced.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 use std::collections::BTreeMap;
 
@@ -48,13 +52,12 @@ pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
   let mut out = ParsedSegment::default();
   let mut start = 0;
   let mut line_no = first_line;
-  while start < data.len() {
-    let Some(len) = data[start..].iter().position(|&b| b == b'\n') else {
+  while let Some(rest) = data.get(start..).filter(|rest| !rest.is_empty()) {
+    let Some(line) = rest.iter().position(|&b| b == b'\n').and_then(|len| rest.get(..len)) else {
       out.torn = true;
       break;
     };
-    let line = &data[start..start + len];
-    let end = start + len + 1;
+    let end = start + line.len() + 1;
     let line_trimmed = line.strip_suffix(b"\r").unwrap_or(line);
     if line_trimmed.iter().all(u8::is_ascii_whitespace) {
       start = end;
@@ -119,6 +122,30 @@ mod tests {
     let data = format!("{A}\n\0\0\0\n");
     let p = parse_segment(data.as_bytes(), 1);
     assert_eq!((p.ops.len(), p.consumed, p.torn), (1, A.len() + 1, true));
+  }
+
+  #[test]
+  fn every_truncation_and_corruption_is_reported_not_a_panic() {
+    let good = format!("{A}\r\n\n{B}\n");
+    for cut in 0..=good.len() {
+      let p = parse_segment(&good.as_bytes()[..cut], 1);
+      assert!(p.consumed <= cut, "cut {cut}");
+      assert_eq!(p.torn, p.consumed < cut, "cut {cut}");
+    }
+    for bad in [
+      &b"\xff\xfe\n"[..],
+      b"\n\n\n",
+      b"\r",
+      b"{\"seq\":1}\n",
+      b"[1,2]\nx\n",
+      &[0x80; 64],
+    ] {
+      let mut data = format!("{A}\n").into_bytes();
+      data.extend_from_slice(bad);
+      let p = parse_segment(&data, 1);
+      assert_eq!(p.ops.len(), 1);
+      assert!(p.consumed <= data.len());
+    }
   }
 
   #[test]

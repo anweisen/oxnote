@@ -4,6 +4,10 @@
 //! giving its length, then base-62 digits) plus an optional fraction without trailing zeros. Appending or prepending
 //! changes the integer part, so the key length grows logarithmically for repeated appends; inserting between two
 //! neighbours extends the fraction.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const ZERO: u8 = b'0';
@@ -43,7 +47,7 @@ fn split(key: &str) -> Result<(&str, &str), KeyError> {
   let invalid = || KeyError::Invalid(key.to_string());
   let bytes = key.as_bytes();
   let len = integer_len(*bytes.first().ok_or_else(invalid)?).ok_or_else(invalid)?;
-  if len > bytes.len() || key == SMALLEST_INT || !bytes[1..].iter().all(|&c| digit(c).is_some()) {
+  if len > bytes.len() || key == SMALLEST_INT || !bytes.iter().skip(1).all(|&c| digit(c).is_some()) {
     return Err(invalid());
   }
   let (int, frac) = key.split_at(len);
@@ -58,28 +62,32 @@ pub fn is_valid(key: &str) -> bool {
   split(key).is_ok()
 }
 
-/// A digit string strictly between fractions `a` and `b` (`None` = 1.0); neither may end in a zero digit.
-fn midpoint(a: &[u8], b: Option<&[u8]>) -> Vec<u8> {
+/// A digit string strictly between fractions `a` and `b` (`None` = 1.0); neither may end in a zero digit. `None`
+/// if `a` is not before `b`.
+fn midpoint(a: &[u8], b: Option<&[u8]>) -> Option<Vec<u8>> {
   if let Some(b) = b {
-    let n = (0..b.len())
-      .take_while(|&i| a.get(i).copied().unwrap_or(ZERO) == b[i])
+    let n = b
+      .iter()
+      .enumerate()
+      .take_while(|&(i, &c)| a.get(i).copied().unwrap_or(ZERO) == c)
       .count();
     if n > 0 {
-      let mut out = b[..n].to_vec();
-      out.extend(midpoint(a.get(n..).unwrap_or(&[]), Some(&b[n..])));
-      return out;
+      let (common, rest) = b.split_at_checked(n)?;
+      let mut out = common.to_vec();
+      out.extend(midpoint(a.get(n..).unwrap_or(&[]), Some(rest))?);
+      return Some(out);
     }
   }
   let da = a.first().map_or(0, |&c| digit(c).unwrap_or(0));
-  let db = b.map_or(DIGITS.len(), |b| digit(b[0]).unwrap_or(0));
-  if db - da > 1 {
-    vec![DIGITS[(da + db).div_ceil(2)]]
+  let db = b.map_or(DIGITS.len(), |b| b.first().and_then(|&c| digit(c)).unwrap_or(0));
+  if db.checked_sub(da)? > 1 {
+    Some(vec![*DIGITS.get((da + db).div_ceil(2))?])
   } else if let Some(b) = b.filter(|b| b.len() > 1) {
-    vec![b[0]]
+    Some(vec![*b.first()?])
   } else {
-    let mut out = vec![DIGITS[da]];
-    out.extend(midpoint(a.get(1..).unwrap_or(&[]), None));
-    out
+    let mut out = vec![*DIGITS.get(da)?];
+    out.extend(midpoint(a.get(1..).unwrap_or(&[]), None)?);
+    Some(out)
   }
 }
 
@@ -90,13 +98,13 @@ fn increment(int: &str) -> Option<String> {
     if *d == LAST {
       *d = ZERO;
     } else {
-      *d = DIGITS[digit(*d)? + 1];
+      *d = *DIGITS.get(digit(*d)? + 1)?;
       return String::from_utf8(bytes).ok();
     }
   }
   // carry out of the integer part: next head letter, one digit longer (positive) or shorter (negative)
   let head = *head;
-  let mut digits = bytes[1..].to_vec();
+  let mut digits = digits.to_vec();
   let next = match head {
     b'Z' => return Some("a0".into()),
     b'z' => return None,
@@ -119,12 +127,12 @@ fn decrement(int: &str) -> Option<String> {
     if *d == ZERO {
       *d = LAST;
     } else {
-      *d = DIGITS[digit(*d)? - 1];
+      *d = *DIGITS.get(digit(*d)?.checked_sub(1)?)?;
       return String::from_utf8(bytes).ok();
     }
   }
   let head = *head;
-  let mut digits = bytes[1..].to_vec();
+  let mut digits = digits.to_vec();
   let next = match head {
     b'a' => return Some("Zz".into()),
     b'A' => return None,
@@ -149,39 +157,39 @@ pub fn key_between(a: Option<&str>, b: Option<&str>) -> Result<String, KeyError>
   {
     return Err(KeyError::NotOrdered(a.into(), b.into()));
   }
-  let join = |int: &str, frac: Vec<u8>| {
-    let mut s = int.to_string();
-    s.push_str(std::str::from_utf8(&frac).expect("digits are ascii"));
-    s
+  let join = |int: &str, frac: Option<Vec<u8>>| {
+    let invalid = || KeyError::Invalid(format!("{}..{}", a.unwrap_or_default(), b.unwrap_or_default()));
+    let frac = String::from_utf8(frac.ok_or_else(invalid)?).map_err(|_| invalid())?;
+    Ok(int.to_string() + &frac)
   };
   match (a, pa, b, pb) {
     (None, _, None, _) => Ok("a0".into()),
     (None, _, Some(b), Some((ib, fb))) => {
       if ib == SMALLEST_INT {
-        return Ok(join(ib, midpoint(&[], Some(fb.as_bytes()))));
+        return join(ib, midpoint(&[], Some(fb.as_bytes())));
       }
       if ib.len() < b.len() {
         return Ok(ib.to_string());
       }
       match decrement(ib) {
-        Some(i) if i == SMALLEST_INT => Ok(join(&i, midpoint(&[], None))),
+        Some(i) if i == SMALLEST_INT => join(&i, midpoint(&[], None)),
         Some(i) => Ok(i),
         None => Err(KeyError::Exhausted),
       }
     }
     (Some(_), Some((ia, fa)), None, _) => match increment(ia) {
       Some(i) => Ok(i),
-      None => Ok(join(ia, midpoint(fa.as_bytes(), None))),
+      None => join(ia, midpoint(fa.as_bytes(), None)),
     },
     (Some(_), Some((ia, fa)), Some(b), Some((ib, fb))) => {
       if ia == ib {
-        return Ok(join(ia, midpoint(fa.as_bytes(), Some(fb.as_bytes()))));
+        return join(ia, midpoint(fa.as_bytes(), Some(fb.as_bytes())));
       }
       let i = increment(ia).ok_or(KeyError::Exhausted)?;
       if i.as_str() < b {
         Ok(i)
       } else {
-        Ok(join(ia, midpoint(fa.as_bytes(), None)))
+        join(ia, midpoint(fa.as_bytes(), None))
       }
     }
     _ => unreachable!("split succeeded for every given key"),
@@ -219,7 +227,9 @@ fn fill(a: Option<&str>, b: Option<&str>, n: usize, out: &mut Vec<String>) -> Re
         out.push(std::mem::replace(&mut c, next));
       }
       out.push(c);
-      out[start..].reverse();
+      if let Some(added) = out.get_mut(start..) {
+        added.reverse();
+      }
       Ok(())
     }
     _ => {
@@ -394,5 +404,35 @@ mod tests {
     assert_eq!(decrement("Z0").as_deref(), Some("Yzz"));
     assert_eq!(increment("zzzzzzzzzzzzzzzzzzzzzzzzzzz"), None);
     assert_eq!(decrement(SMALLEST_INT), None);
+  }
+
+  #[test]
+  fn hostile_valid_keys_never_panic() {
+    let ints = [
+      "a0",
+      "az",
+      "Zz",
+      "b00",
+      "bzz",
+      "A0000000000000000000000001",
+      "zzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ];
+    let fracs = ["", "1", "z", "01", "zz", "0z", "y", "zzzzzzz1", "000001"];
+    let keys: Vec<String> = ints
+      .iter()
+      .flat_map(|i| fracs.iter().map(move |f| format!("{i}{f}")))
+      .filter(|k| is_valid(k))
+      .collect();
+    for a in &keys {
+      for b in &keys {
+        if let Ok(k) = key_between(Some(a), Some(b)) {
+          assert!(a < &k && &k < b, "{a} < {k} < {b}");
+        }
+      }
+      let _ = key_between(Some(a), None);
+      let _ = key_between(None, Some(a));
+      let _ = keys_between(Some(a), None, 5);
+      let _ = keys_between(None, Some(a), 5);
+    }
   }
 }

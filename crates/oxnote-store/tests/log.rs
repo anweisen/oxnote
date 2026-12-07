@@ -386,3 +386,36 @@ mod snapshots {
     assert!(b.warnings().is_empty());
   }
 }
+
+#[test]
+fn truncated_or_garbage_segments_and_snapshots_open_without_panic() {
+  let mut a = replica(device(1));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  a.apply(pages(3, s), 2).unwrap();
+  assert!(a.write_snapshot().unwrap());
+  let folder = a.storage().clone();
+  let cache = a.cache().unwrap().clone();
+  let targets: Vec<(bool, String)> = folder
+    .files()
+    .keys()
+    .filter(|p| p.starts_with("log/"))
+    .map(|p| (false, p.clone()))
+    .chain(cache.files().keys().map(|p| (true, p.clone())))
+    .collect();
+  assert!(targets.iter().any(|t| t.0) && targets.iter().any(|t| !t.0));
+  for (in_cache, path) in targets {
+    let good = if in_cache { &cache } else { &folder }.files()[&path].clone();
+    let mut variants: Vec<Vec<u8>> = (0..good.len()).step_by(7).map(|cut| good[..cut].to_vec()).collect();
+    variants.push(vec![0xff; 300]);
+    variants.push([&good[..good.len() / 2], &[0x80u8; 40][..], b"\n"].concat());
+    for bytes in variants {
+      let (mut f, mut c) = (folder.clone(), cache.clone());
+      if in_cache { &mut c } else { &mut f }.put(&path, bytes);
+      for dev in [1, 2] {
+        let opened = Store::open_with_cache(f.clone(), c.clone(), device(dev));
+        assert!(opened.is_ok(), "{path}: {:?}", opened.err());
+      }
+    }
+  }
+}

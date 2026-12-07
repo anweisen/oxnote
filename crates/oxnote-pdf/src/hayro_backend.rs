@@ -56,7 +56,10 @@ impl PdfFile for HayroFile {
   }
 
   fn render(&self, index: u32, request: &RenderRequest) -> Result<Bitmap, PdfError> {
-    self.render_batch(&[(index, *request)]).pop().expect("one job")
+    self
+      .render_batch(&[(index, *request)])
+      .pop()
+      .unwrap_or(Err(PdfError::Invalid))
   }
 
   fn render_batch(&self, jobs: &[(u32, RenderRequest)]) -> Vec<Result<Bitmap, PdfError>> {

@@ -157,6 +157,7 @@ const WORDS: &[&str] = &[
 ];
 
 /// `n` pseudo-random words from `seed` (a fixed LCG, so fixtures are reproducible).
+#[expect(clippy::indexing_slicing, reason = "the index is taken modulo WORDS.len()")]
 pub fn words(seed: u64, n: usize) -> Vec<&'static str> {
   let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
   (0..n)

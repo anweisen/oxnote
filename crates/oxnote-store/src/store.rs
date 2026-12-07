@@ -1,3 +1,7 @@
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
@@ -81,6 +85,10 @@ impl SeqSet {
   }
 
   /// Adds `seq`; false if it was present.
+  #[expect(
+    clippy::indexing_slicing,
+    reason = "joins_prev implies an element at i - 1, joins_next one at i"
+  )]
   pub fn insert(&mut self, seq: u64) -> bool {
     let i = self.0.partition_point(|r| r.1 < seq);
     if self.0.get(i).is_some_and(|r| r.0 <= seq) {
@@ -147,7 +155,7 @@ fn segment_tail<S: Storage>(storage: &S, path: &str, offset: u64) -> io::Result<
     return Ok(None);
   };
   let n = (offset - start) as usize;
-  Ok((bytes.len() >= n).then(|| ContentHash::of(&bytes[..n]).hex()))
+  Ok(bytes.get(..n).map(|b| ContentHash::of(b).hex()))
 }
 
 impl SegmentRead {
@@ -751,7 +759,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Ok(());
     };
     let parsed = parse_segment(&data, seg.lines + 1);
-    let lines = data[..parsed.consumed].iter().filter(|&&b| b == b'\n').count();
+    let lines = data.iter().take(parsed.consumed).filter(|&&b| b == b'\n').count();
     self.segments.insert(
       path.to_string(),
       SegmentRead {

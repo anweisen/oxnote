@@ -47,7 +47,8 @@ impl MemoryFiles {
       return Err(invalid("empty path"));
     }
     let key = parts.join("/");
-    let clash = (1..parts.len()).any(|n| self.files.contains_key(&parts[..n].join("/"))) || self.is_dir_key(&key);
+    let clash = (1..parts.len()).any(|n| parts.get(..n).is_some_and(|p| self.files.contains_key(&p.join("/"))))
+      || self.is_dir_key(&key);
     if clash {
       return Err(invalid("a file and a directory share this name"));
     }

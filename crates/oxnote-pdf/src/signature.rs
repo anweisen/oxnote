@@ -27,17 +27,20 @@ impl PageSignature {
   /// A signature from page text, without a render (thumbnail hash 0).
   pub fn from_text(size: Size, text: &str, content_hash: u64) -> Self {
     let words = normalized_words(text);
-    let mut shingles: Vec<u64> = match words.len() {
-      0 => Vec::new(),
-      1 => vec![fnv1a(words[0].as_bytes())],
+    let mut shingles: Vec<u64> = match words.as_slice() {
+      [] => Vec::new(),
+      [one] => vec![fnv1a(one.as_bytes())],
       _ => words
         .windows(2)
-        .map(|w| {
-          let mut b = Vec::with_capacity(w[0].len() + w[1].len() + 1);
-          b.extend_from_slice(w[0].as_bytes());
-          b.push(0);
-          b.extend_from_slice(w[1].as_bytes());
-          fnv1a(&b)
+        .filter_map(|w| match w {
+          [first, second] => {
+            let mut b = Vec::with_capacity(first.len() + second.len() + 1);
+            b.extend_from_slice(first.as_bytes());
+            b.push(0);
+            b.extend_from_slice(second.as_bytes());
+            Some(fnv1a(&b))
+          }
+          _ => None,
         })
         .collect(),
     };
@@ -87,9 +90,9 @@ pub fn signatures(file: &dyn PdfFile) -> Vec<PageSignature> {
       .map(|(i, s)| (i, RenderRequest::page(THUMB_PX / s.width.max(s.height).max(1.0))))
       .collect();
     let thumbs = file.render_batch(&jobs);
-    for (k, i) in range.enumerate() {
+    for (k, (i, size)) in range.zip(&sizes).enumerate() {
       let text = texts.get(k).and_then(|t| t.as_ref().ok()).map_or("", String::as_str);
-      let mut sig = PageSignature::from_text(sizes[k], text, file.content_hash(i).unwrap_or(0));
+      let mut sig = PageSignature::from_text(*size, text, file.content_hash(i).unwrap_or(0));
       if let Some(Ok(b)) = thumbs.get(k) {
         sig.dhash = dhash(&b.rgba, b.width as usize, b.height as usize);
       }
@@ -127,9 +130,11 @@ pub fn dhash(rgba: &[u8], width: usize, height: usize) -> u64 {
       let (mut sum, mut n) = (0.0, 0.0);
       for y in y0..y1 {
         for x in x0..x1 {
-          let p = &rgba[(y * width + x) * 4..][..4];
-          sum += 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
-          n += 1.0;
+          let at = (y * width + x) * 4;
+          if let Some(&[r, g, b, _]) = rgba.get(at..at + 4) {
+            sum += 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+            n += 1.0;
+          }
         }
       }
       *cell = if n > 0.0 { sum / n } else { 0.0 };
@@ -137,8 +142,10 @@ pub fn dhash(rgba: &[u8], width: usize, height: usize) -> u64 {
   }
   let mut h = 0u64;
   for row in &cells {
-    for x in 0..8 {
-      h = (h << 1) | u64::from(row[x] > row[x + 1] + 1.0);
+    for pair in row.windows(2) {
+      if let &[left, right] = pair {
+        h = (h << 1) | u64::from(left > right + 1.0);
+      }
     }
   }
   h
@@ -150,8 +157,8 @@ pub fn jaccard(a: &[u64], b: &[u64]) -> f32 {
     return 0.0;
   }
   let (mut i, mut j, mut common) = (0, 0, 0usize);
-  while i < a.len() && j < b.len() {
-    match a[i].cmp(&b[j]) {
+  while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+    match x.cmp(y) {
       std::cmp::Ordering::Less => i += 1,
       std::cmp::Ordering::Greater => j += 1,
       std::cmp::Ordering::Equal => {
@@ -184,6 +191,15 @@ pub fn similarity(a: &PageSignature, b: &PageSignature) -> f32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn dhash_of_a_short_or_tiny_bitmap() {
+    assert_eq!(dhash(&[255; 15], 2, 2), 0);
+    assert_eq!(dhash(&[], 0, 5), 0);
+    assert_eq!(dhash(&[255, 255, 255, 255], 1, 1), 0);
+    let ramp: Vec<u8> = (0..20u8).flat_map(|x| [255 - x * 12; 4]).collect();
+    assert_eq!(dhash(&ramp, 20, 1), u64::MAX);
+  }
 
   #[test]
   fn shingles_ignore_case_and_punctuation() {

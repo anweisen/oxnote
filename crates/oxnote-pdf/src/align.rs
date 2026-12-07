@@ -98,7 +98,9 @@ impl ReplacePlan {
     let removed = document.hide_pages(RemovedReason::NotInNewVersion, |p| map.contains_key(&p.source_index));
     document.asset = new_asset;
     for p in &mut document.pages {
-      p.source_index = map[&p.source_index];
+      if let Some(&index) = map.get(&p.source_index) {
+        p.source_index = index;
+      }
       if let Some(s) = new_sizes.get(p.source_index as usize) {
         p.size = Some(*s);
       }
@@ -138,6 +140,10 @@ type Path = Vec<(Option<usize>, Option<usize>)>;
 /// Needleman-Wunsch over the pages `oi` of `old` and `ni` of `new`: maximizes the sum of `similarity - threshold`
 /// over matched pairs, matches only within `band` of the diagonal. Records the similarity of every match candidate.
 #[allow(clippy::too_many_arguments)]
+#[expect(
+  clippy::indexing_slicing,
+  reason = "i <= n, j <= m bound score, step ((n + 1) * (m + 1)), oi (n), ni (m); oi, ni index old, new"
+)]
 fn nw(
   old: &[PageSignature],
   new: &[PageSignature],
@@ -213,6 +219,10 @@ fn nw(
 }
 
 /// Aligns the pages of an old version (`old`) to a new one (`new`).
+#[expect(
+  clippy::indexing_slicing,
+  reason = "every path index comes from 0..n or 0..m, and nw scored every matched pair into sims"
+)]
 pub fn align(old: &[PageSignature], new: &[PageSignature]) -> ReplacePlan {
   let (n, m) = (old.len(), new.len());
   let mut sims = HashMap::new();

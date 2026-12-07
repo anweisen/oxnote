@@ -553,3 +553,15 @@ fn toc_entry_cannot_leave_the_memory_set() {
   assert!(matches!(err, ImportError::Parse { .. }), "{err}");
   assert!(err.to_string().contains("invalid path components"), "{err}");
 }
+
+#[test]
+fn truncated_sections_import_or_fail_without_panic() {
+  for rel in ["onenote-rs/New Section 1.one", "joplin-converter/ink.one"] {
+    let good = std::fs::read(testdata(rel)).unwrap();
+    for cut in (0..good.len()).step_by(good.len() / 29 + 1) {
+      if let Err(e) = oxnote_import_one::import_section_bytes(&good[..cut], "cut.one") {
+        assert!(e.to_string().starts_with("cut.one: "), "{rel} cut {cut}: {e}");
+      }
+    }
+  }
+}

@@ -57,7 +57,9 @@ impl PageCtx<'_> {
         continue;
       };
       let index = n.map(|n| n.saturating_sub(1)).or(cand.displayed_page).unwrap_or(0);
-      let page_ref = self.pdf_page(pdf_asset, pdf_name.clone(), index);
+      let Some(page_ref) = self.pdf_page(pdf_asset, pdf_name.clone(), index) else {
+        continue;
+      };
       let Some(block) = page.blocks.iter_mut().find(|b| b.id == cand.block) else {
         continue;
       };
@@ -73,28 +75,24 @@ impl PageCtx<'_> {
     }
   }
 
-  fn pdf_page(&mut self, asset: AssetId, title: String, index: u32) -> PdfPageRef {
+  fn pdf_page(&mut self, asset: AssetId, title: String, index: u32) -> Option<PdfPageRef> {
     let docs = &mut self.imp.notebook.documents;
-    let doc = match docs.iter().position(|d| d.asset == asset) {
-      Some(i) => &mut docs[i],
-      None => {
-        docs.push(PdfDocument {
-          id: DocumentId::derived(asset.0, b"document"),
-          asset,
-          title: Some(title),
-          pages: Vec::new(),
-          removed: Vec::new(),
-        });
-        docs.last_mut().expect("just pushed")
-      }
-    };
-    if let Some(r) = doc.page_ref(index) {
-      return r;
+    if !docs.iter().any(|d| d.asset == asset) {
+      docs.push(PdfDocument {
+        id: DocumentId::derived(asset.0, b"document"),
+        asset,
+        title: Some(title),
+        pages: Vec::new(),
+        removed: Vec::new(),
+      });
+    }
+    if let Some(r) = docs.iter().find(|d| d.asset == asset)?.page_ref(index) {
+      return Some(r);
     }
     // the canvas fits the PDF page into the printout's box by the page's own size
     let size = self.imp.pdf_page_sizes(asset).get(index as usize).copied().flatten();
     let docs = &mut self.imp.notebook.documents;
-    let doc = docs.iter_mut().find(|d| d.asset == asset).expect("found above");
+    let doc = docs.iter_mut().find(|d| d.asset == asset)?;
     let id = PdfPageId::derived(doc.id.0, &index.to_le_bytes());
     let pos = doc.pages.partition_point(|p| p.source_index < index);
     doc.pages.insert(
@@ -105,10 +103,10 @@ impl PageCtx<'_> {
         size,
       },
     );
-    PdfPageRef {
+    Some(PdfPageRef {
       document: doc.id,
       page: id,
-    }
+    })
   }
 }
 

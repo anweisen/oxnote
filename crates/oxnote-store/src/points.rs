@@ -4,6 +4,10 @@
 //! Values are steps on the grid of [`oxnote_core::ink::quant`]; [`encode`] snaps points onto it, so
 //! `decode(encode(p)) == p.canonical()`. [`decode`] accepts only what [`encode`] produces (no overlong varints, no
 //! off-grid steps, no trailing bytes), so a decoded string encodes back to the same string.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 use oxnote_core::InkPoint;
 use oxnote_core::ink::quant;
@@ -42,14 +46,14 @@ pub fn encode(points: &[InkPoint]) -> String {
   ];
   let mut flags = 0u8;
   let mut modes = [NONE; 4];
-  for (i, ch) in channels.iter().enumerate() {
+  for (i, (ch, mode)) in channels.iter().zip(modes.iter_mut()).enumerate() {
     let present = points.iter().filter(|p| ch(p).is_some()).count();
-    modes[i] = match present {
+    *mode = match present {
       0 => NONE,
       n if n == points.len() => ALL,
       _ => SOME,
     };
-    flags |= modes[i] << (2 * i);
+    flags |= *mode << (2 * i);
   }
   out.push(flags);
   put_varint(&mut out, points.len() as u64);
@@ -59,8 +63,10 @@ pub fn encode(points: &[InkPoint]) -> String {
     if mode == SOME {
       let mut bits = vec![0u8; points.len().div_ceil(8)];
       for (i, p) in points.iter().enumerate() {
-        if ch(p).is_some() {
-          bits[i / 8] |= 1 << (i % 8);
+        if ch(p).is_some()
+          && let Some(byte) = bits.get_mut(i / 8)
+        {
+          *byte |= 1 << (i % 8);
         }
       }
       out.extend_from_slice(&bits);
@@ -104,10 +110,12 @@ pub fn decode(s: &str) -> Result<Vec<InkPoint>, PointsError> {
       ALL => vec![true; n],
       _ => {
         let bits = r.take(n.div_ceil(8))?;
-        if !n.is_multiple_of(8) && bits[n / 8] >> (n % 8) != 0 {
+        if !n.is_multiple_of(8) && bits.get(n / 8).is_some_and(|&b| b >> (n % 8) != 0) {
           return Err(PointsError::Value);
         }
-        let present: Vec<bool> = (0..n).map(|i| bits[i / 8] & (1 << (i % 8)) != 0).collect();
+        let present: Vec<bool> = (0..n)
+          .map(|i| bits.get(i / 8).is_some_and(|&b| b & (1 << (i % 8)) != 0))
+          .collect();
         // all or none present would have been written as ALL or NONE
         if present.iter().all(|&b| b) || !present.iter().any(|&b| b) {
           return Err(PointsError::Flags(flags));
@@ -185,9 +193,8 @@ impl Reader<'_> {
   }
 
   fn take(&mut self, n: usize) -> Result<&[u8], PointsError> {
-    let end = self.pos.checked_add(n).filter(|&e| e <= self.data.len());
-    let end = end.ok_or(PointsError::Truncated)?;
-    let out = &self.data[self.pos..end];
+    let end = self.pos.checked_add(n).ok_or(PointsError::Truncated)?;
+    let out = self.data.get(self.pos..end).ok_or(PointsError::Truncated)?;
     self.pos = end;
     Ok(out)
   }
@@ -215,6 +222,10 @@ impl Reader<'_> {
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// RFC 4648 base64url without padding: nothing in it needs escaping in JSON, file names or URLs.
+#[expect(
+  clippy::indexing_slicing,
+  reason = "chunks(3) yields non-empty chunks and `& 63` stays inside the 64-byte alphabet"
+)]
 fn base64_encode(data: &[u8]) -> String {
   let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
   for chunk in data.chunks(3) {
@@ -251,11 +262,11 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, PointsError> {
       n |= sextet(c).ok_or(PointsError::Base64)? << (18 - 6 * i);
     }
     let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-    let len = chunk.len() - 1;
-    if bytes[len..].iter().any(|&b| b != 0) {
+    let (used, unused) = bytes.split_at_checked(chunk.len() - 1).ok_or(PointsError::Base64)?;
+    if unused.iter().any(|&b| b != 0) {
       return Err(PointsError::Base64);
     }
-    out.extend_from_slice(&bytes[..len]);
+    out.extend_from_slice(used);
   }
   Ok(out)
 }
@@ -426,6 +437,25 @@ mod tests {
     assert_eq!(base64_encode(&[0xfb, 0xff]), "-_8");
     for bad in ["Z", "Zh", "Zm9=", "Zm+v", "Zm/v", "Zm9v Yg", "ü"] {
       assert_eq!(base64_decode(bad), Err(PointsError::Base64), "{bad}");
+    }
+  }
+
+  #[test]
+  fn every_truncation_is_an_error() {
+    let points: Vec<InkPoint> = (0..20)
+      .map(|i| InkPoint {
+        pressure: (i % 3 == 0).then_some(0.5),
+        t_ms: Some(i * 7),
+        ..InkPoint::new(i as f32, -(i as f32))
+      })
+      .collect();
+    let good = encode(&points);
+    let raw = base64_decode(&good).unwrap();
+    for cut in 0..raw.len() {
+      assert!(decode(&base64_encode(&raw[..cut])).is_err(), "cut {cut}");
+    }
+    for cut in 0..good.len() {
+      assert!(decode(&good[..cut]).is_err(), "cut {cut}");
     }
   }
 

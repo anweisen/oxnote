@@ -10,6 +10,10 @@
 //!
 //! Ids are derived (uuid v5) from OneNote's own file and page GUIDs, so importing the same file twice yields the
 //! same ids.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 mod content;
 mod files;

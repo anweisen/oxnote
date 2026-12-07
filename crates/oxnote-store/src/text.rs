@@ -9,6 +9,10 @@
 //! Replacing a block's content as a whole (`update_block` with content, re-creating the block) starts a new
 //! generation: updates made against the old one no longer apply (last writer wins for whole-content changes, as
 //! before M6). Blocks with tables, images, ink or files inside the text stay last-writer-wins.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -179,6 +183,10 @@ impl TextDoc {
 }
 
 impl Clone for TextDoc {
+  #[expect(
+    clippy::expect_used,
+    reason = "a document always decodes the state it encoded itself"
+  )]
   fn clone(&self) -> Self {
     Self::decode(&self.encode(), self.generation).expect("a document decodes its own state")
   }
@@ -273,7 +281,7 @@ impl TextDocs {
     if prefix == a.len() && prefix == b.len() {
       return None;
     }
-    let byte_at = |cs: &[(char, &Chunk)], n: usize| cs[..n].iter().map(|c| c.0.len_utf8()).sum::<usize>() as u32;
+    let byte_at = |cs: &[(char, &Chunk)], n: usize| cs.iter().take(n).map(|c| c.0.len_utf8()).sum::<usize>() as u32;
     {
       let mut txn = doc.transact_mut();
       let start = byte_at(&a, prefix);
@@ -284,11 +292,10 @@ impl TextDocs {
       let mut at = start;
       let mut i = prefix;
       let end = b.len() - suffix;
-      while i < end {
-        let chunk = b[i].1;
+      while let Some(&(_, chunk)) = b.get(i).filter(|_| i < end) {
         let mut s = String::new();
-        while i < end && std::ptr::eq(b[i].1, chunk) {
-          s.push(b[i].0);
+        while let Some(&(c, _)) = b.get(i).filter(|x| i < end && std::ptr::eq(x.1, chunk)) {
+          s.push(c);
           i += 1;
         }
         text.insert_with_attributes(&mut txn, at, &s, attrs(chunk));

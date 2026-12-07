@@ -1,6 +1,10 @@
 //! PDF pages for oxnote: open a PDF from bytes, read page count and sizes, render pages or page regions to RGBA on
 //! the CPU, extract page text, compute page signatures and align two versions of a document for a replace.
 //! The PDF is never rewritten. Design: `docs/superpowers/specs/2026-12-04-m5-pdf-design.md`.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 pub mod align;
 mod hayro_backend;

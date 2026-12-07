@@ -308,3 +308,18 @@ fn malformed_input_is_an_error() {
     }
   }
 }
+
+#[test]
+fn truncated_pdfs_give_signatures_and_plans_not_panics() {
+  let good = testpdf::lecture_v1();
+  let full = signatures(open(good.clone()).unwrap().as_ref());
+  for cut in (0..good.len()).step_by(good.len() / 23 + 1) {
+    let Ok(file) = open(good[..cut].to_vec()) else {
+      continue;
+    };
+    let sigs = signatures(file.as_ref());
+    assert_eq!(sigs.len(), file.page_count() as usize);
+    let plan = align(&full, &sigs);
+    assert_eq!(plan.mapping().len(), plan.counts().0 + plan.counts().1);
+  }
+}

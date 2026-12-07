@@ -360,7 +360,7 @@ fn runs(text: &RichText) -> Vec<TextRun> {
   }
   offsets.push(s.len());
   let total = (offsets.len() - 1) as u32;
-  let byte_at = |unit: u32| offsets[(unit.min(total)) as usize];
+  let byte_at = |unit: u32| offsets.get(unit.min(total) as usize).copied().unwrap_or(s.len());
 
   let formatting = text.text_run_formatting();
   let indices = text.text_run_indices();

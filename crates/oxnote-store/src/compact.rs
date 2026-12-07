@@ -1,6 +1,10 @@
 //! The store's on-disk form of blocks and strokes: the core model's JSON except that a stroke's points are one
 //! compact string ([`crate::points`]). Mirrors of the core types via serde's remote derive, so a field added to the
 //! model is a compile error here instead of a silently dropped value.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 use oxnote_core::{
   Anchor, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkContent, InkPoint, InkTool, NodeId,

@@ -1,6 +1,10 @@
 //! Which ops lost to, or were merged with, a concurrent op from another device, found during replay. Rules:
 //! `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md` (Decisions) and
 //! `docs/superpowers/specs/2026-12-04-m2-store-design.md` (Operation log).
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 

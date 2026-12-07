@@ -1,4 +1,8 @@
 //! The operation vocabulary written to the logs, see `docs/superpowers/specs/2026-12-04-m2-store-design.md`.
+#![cfg_attr(
+  not(test),
+  deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
+)]
 
 use oxnote_core::{
   Anchor, Asset, Block, BlockContent, BlockId, Color, PageId, PdfDocument, Point, SectionGroupId, SectionId, Size,
