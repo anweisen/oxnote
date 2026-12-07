@@ -49,6 +49,15 @@ Real-device check 2026-12-05 (release `2095964`): the hand tool was selected, so
 S Pen panned too. Works as designed, but the design is wrong for pen users: M10-6. Pen hover and palm rejection are
 still to check once M10-6 lets the pen draw.
 
+Real-pen check 2026-12-07 (release `2e51a72`, pen tool selected, S Pen on the laptop's touch screen): hover shows a
+pointer and draws nothing; writing follows the pen (latency good on this small page only: M10-4); a palm while
+writing gives no stroke and does not break the pen line; with "Touch: pan" one finger pans and two zoom; clicking the
+toggle to "Touch: draw" lets the finger draw. Having to set "Touch: pan" by hand is the M10-6 problem. The palm result
+does not count yet: Windows' "ignore touch input when I'm using my pen" was on, so oxnote never saw the palm.
+User requirement (2026-12-07): a palm must never draw and never move the page, also with that Windows setting off.
+
+Left: the palm test with the Windows setting off, with "Touch: pan" and "Touch: draw".
+
 ### M10-6 Pen always writes; tools need no switching between pen and finger
 
 Status: open (design decided by the user 2026-12-05, ready for the M10 spec).
@@ -128,11 +137,17 @@ page.
 
 ### M10-5 Pen data check on Windows
 
-Status: needs check (with the user at the Windows machine).
+Status: done (checked with the user on Windows 2026-12-07, release `2e51a72`).
 
 Open questions from the real-pen session: does the pen's eraser end erase (the log of that session had
 `remove_strokes`, so probably yes), and does tilt change anything visible? Decode the pressure/tilt values recorded in
 that session's log and compare them with what the pen reports.
+
+Result: holding the S Pen's side button erases (27 `remove_strokes` in the session). Pressing harder draws a thicker
+line, but only slightly. All 42 pen strokes carry pressure, tilt and azimuth on every point; finger strokes carry
+none. Decoded ranges: pressure 0.00-0.56 (hard pressing stays near 0.5, so the pressure-to-width curve has little
+range), tilt 3-45 degrees, azimuth -90 to 94 degrees, all varying within strokes. Tilt makes no visible difference
+because the canvas does not use tilt or azimuth for width yet (recorded only); see M10-12.
 
 ### M10-7 Kinetic scrolling after a pan
 
@@ -173,3 +188,27 @@ selection.
 Verify: a benchmark on the large synthetic fixture that drives lasso and drag through the M11-5 automation channel and
 records p50/p95 latency and frame times, failing above budget; the same on P1/P2 locally on Windows (release build)
 compared with OneNote side by side by the user.
+
+### M10-11 The toolbar shows the eraser while the pen erases
+
+Status: open.
+
+Report (user, S Pen on Windows, 2026-12-07): holding the pen's side button erases, but the toolbar keeps showing the
+pen tool. Expected: while the pen's eraser (side button or eraser end) is active, the toolbar shows the eraser as the
+current tool, and goes back to the writing tool when it ends. The toolbar will be redesigned later; whatever replaces
+it keeps this rule.
+
+Verify: an automation-channel test (M11-5) that sends pen samples with the eraser flag and checks the shown tool
+during and after; a check with the real pen on Windows.
+
+### M10-12 Pen width and pressure settings
+
+Status: open (later; after M10-6).
+
+Report (user, 2026-12-07): pressure changes the width only a little, since the default stroke is thin; width and
+pressure response should become settings like in OneNote and GoodNotes. Measured (M10-5): the S Pen reports at most
+about 0.56 pressure even when pressing hard, so the pressure-to-width curve should map the range the pen actually
+reaches. Tilt and azimuth are recorded but unused (a possible input for a pencil or marker look).
+
+Verify: width presets and a pressure-response setting per writing tool, persisted; a golden test per preset; checked
+with the real pen on Windows.
