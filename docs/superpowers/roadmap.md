@@ -46,12 +46,12 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M8 | Web viewer | closed 2026-12-05 | [m8](milestones/m8-web.md) | [spec](specs/2026-12-04-m8-web-design.md) | [plan](plans/2026-12-05-m8-web.md) |
 | M9 | Import fidelity | open | [m9](milestones/m9-import-fidelity.md) | none | none |
 | M10 | Canvas UX | open | [m10](milestones/m10-canvas-ux.md) | none | none |
-| M11 | Tooling | open | [m11](milestones/m11-tooling.md) | [spec](specs/2026-12-06-m11-tooling-design.md) | [plan](plans/2026-12-06-m11-tooling.md) |
+| M11 | Tooling | closed 2026-12-07 | [m11](milestones/m11-tooling.md) | [spec](specs/2026-12-06-m11-tooling-design.md) | [plan](plans/2026-12-06-m11-tooling.md) |
 | M12 | Sync follow-ups | open | [m12](milestones/m12-sync-follow-ups.md) | none | none |
 | M13 | Import coverage | open, after M9 | [m13](milestones/m13-import-coverage.md) | none | none |
 | M14 | Memory and loading | open | [m14](milestones/m14-memory-and-loading.md) | none | none |
 
-Suggested order: M11 (small; makes every later tester build traceable), M9 and M10 (both driven by
+Suggested order (M11 closed 2026-12-07): M9 and M10 (both driven by
 user feedback on real devices), M14 (with M10-4), M12, M13; M7 when a Mac is available; bug M10-8 first.
 M9 has more items than one milestone holds:
 its plan splits it (look first: M9-2, M9-3, M9-5, M9-6).

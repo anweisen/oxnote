@@ -1,8 +1,13 @@
 # M11 Tooling
 
-Status: open. Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo
-rules (style, private names, crate layers) are checked by machines instead of remembered. No new dependencies without
-the user's OK (Dependabot and GitHub attestations are GitHub features, not crates).
+Status: closed 2026-12-07. Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened,
+and repo rules (style, private names, crate layers) are checked by machines instead of remembered. No new dependencies
+without the user's OK (Dependabot and GitHub attestations are GitHub features, not crates).
+
+Result: every binary and the web footer show version, commit, `-dirty` and profile; `release.yml` builds attested,
+checksummed zips (Windows check passed); CI runs on a pinned toolchain with SHA-pinned actions, Dependabot and one
+gate (`cargo xtask ci`, opt-in hooks); goldens reject wrong renders; the desktop app has an opt-in automation channel
+tested under Xvfb in CI and smoke-tested on Windows. Open with the user: the `OXNOTE_PRIVATE_NAMES` CI secret.
 
 Spec: [`specs/2026-12-06-m11-tooling-design.md`](../specs/2026-12-06-m11-tooling-design.md).
 Plan: [`plans/2026-12-06-m11-tooling.md`](../plans/2026-12-06-m11-tooling.md).

@@ -178,6 +178,9 @@ feat, fix, docs, style, refactor, perf, test, build, ci, chore, revert; no trail
 `Merge `, `fixup! `, `squash! ` and `Revert "` lines pass) and private names in the whole message (`commit <sha>:
 private name (pattern #N)`, `#` lines included; nothing from that message is quoted). CI stays the authority.
 
+A Windows checkout made before `.gitattributes` set `eol=lf` may still hold CRLF files under `core.autocrlf=true`; the
+text check then fails locally. Renormalize once: `git rm -rq --cached . && git reset --hard` (discards local changes).
+
 ### Release builds
 
 `.github/workflows/release.yml` runs by hand only: `gh workflow run release.yml -f publish=false` builds
