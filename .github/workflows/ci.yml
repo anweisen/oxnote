@@ -192,6 +192,8 @@ jobs:
       - run: xvfb-run -a cargo test -p oxnote-desktop --features linux-gui --locked
         env:
           OXNOTE_GUI_TEST: "1"
+          # fail, not skip, when the app tests were compiled out (feature or OXNOTE_GUI_TEST dropped)
+          OXNOTE_REQUIRE_GUI: "1"
 
   wasm:
     name: wasm32 (web target)

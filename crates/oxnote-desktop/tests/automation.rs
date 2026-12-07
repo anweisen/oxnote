@@ -1,7 +1,8 @@
 //! Drives the real desktop app through the automation channel. It needs a display (CI runs it under `xvfb-run`
-//! with Mesa), so it only runs when built with `OXNOTE_GUI_TEST=1`.
+//! with Mesa), so it only runs when built with `OXNOTE_GUI_TEST=1`. `OXNOTE_REQUIRE_GUI=1` (set in CI) fails the run
+//! when these tests were compiled out instead of letting them show up as ignored.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -15,12 +16,43 @@ use uuid::Uuid;
 const FIXTURE: &str = "../../testdata/onenote-rs/New Section 1.one";
 const DEVICE: &str = "00000000-0000-4000-8000-000000000001";
 const START: Duration = Duration::from_secs(60);
+/// Long enough for `open` and `wait_idle` on a slow runner.
 const ANSWER: Duration = Duration::from_secs(90);
+/// For answers that need no loading or painting.
+const QUICK: Duration = Duration::from_secs(10);
 
-fn temp_dir(name: &str) -> PathBuf {
-  let dir = std::env::temp_dir().join(format!("oxnote-gui-{name}-{}", Uuid::new_v4().simple()));
-  std::fs::create_dir_all(&dir).unwrap();
-  dir
+/// A temp dir removed when the test ends, also when it fails.
+struct TempDir(PathBuf);
+
+impl TempDir {
+  fn new(name: &str) -> TempDir {
+    let dir = std::env::temp_dir().join(format!("oxnote-gui-{name}-{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    TempDir(dir)
+  }
+}
+
+impl std::ops::Deref for TempDir {
+  type Target = Path;
+  fn deref(&self) -> &Path {
+    &self.0
+  }
+}
+
+impl Drop for TempDir {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+#[test]
+fn gui_tests_are_built_when_required() {
+  let required = std::env::var_os("OXNOTE_REQUIRE_GUI").is_some_and(|v| v == "1");
+  assert!(
+    !required || cfg!(gui_test),
+    "OXNOTE_REQUIRE_GUI=1 but the GUI tests were compiled out: build with the GUI (`--features linux-gui` on Linux) \
+     and OXNOTE_GUI_TEST=1"
+  );
 }
 
 /// Imports the fixture section into a new notebook folder, as `oxnote import` does.
@@ -111,23 +143,33 @@ struct Client {
 }
 
 impl Client {
-  fn connect(port: u16) -> std::io::Result<Client> {
+  /// `timeout` bounds every answer: a missing one fails the test instead of passing as a close.
+  fn connect(port: u16, timeout: Duration) -> std::io::Result<Client> {
     let s = TcpStream::connect(("127.0.0.1", port))?;
-    s.set_read_timeout(Some(ANSWER))?;
+    s.set_read_timeout(Some(timeout))?;
     Ok(Client {
       reader: BufReader::new(s.try_clone()?),
       writer: s,
     })
   }
 
+  /// A line, or `None` once the app closed the connection; panics when nothing came in time.
+  fn line(&mut self) -> Option<String> {
+    let mut line = String::new();
+    match self.reader.read_line(&mut line) {
+      Ok(0) => None,
+      Ok(_) => Some(line),
+      Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+        panic!("no answer and no close in time")
+      }
+      Err(_) => None,
+    }
+  }
+
   /// One request, one answer; `None` once the app closed the connection.
   fn send(&mut self, request: &Value) -> Option<Value> {
     writeln!(self.writer, "{request}").ok()?;
-    let mut answer = String::new();
-    match self.reader.read_line(&mut answer) {
-      Ok(0) | Err(_) => None,
-      Ok(_) => Some(serde_json::from_str(&answer).unwrap()),
-    }
+    self.line().map(|answer| serde_json::from_str(&answer).unwrap())
   }
 
   /// Sends and requires `{"ok":true,...}`.
@@ -138,8 +180,7 @@ impl Client {
   }
 
   fn closed(&mut self) -> bool {
-    let mut rest = String::new();
-    matches!(self.reader.read_line(&mut rest), Ok(0) | Err(_))
+    self.line().is_none()
   }
 }
 
@@ -154,13 +195,13 @@ fn pen(phase: &str, samples: &[(f32, f32)]) -> Value {
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn draws_a_stroke_through_the_channel() {
-  let dir = temp_dir("stroke");
+  let dir = TempDir::new("stroke");
   let notebook = fixture_notebook(&dir);
   let before = strokes(&notebook);
 
   let mut app = App::start(&dir);
   let (port, token) = app.info();
-  let mut c = Client::connect(port).unwrap();
+  let mut c = Client::connect(port, ANSWER).unwrap();
   c.ok(json!({"token": token}));
   let opened = c.ok(json!({"cmd": "open", "path": notebook}));
   assert!(opened["pages"].as_u64().unwrap() > 0, "{opened}");
@@ -185,38 +226,36 @@ fn draws_a_stroke_through_the_channel() {
   assert!(status.success(), "exit status {status}");
   assert!(!app.info.exists(), "the info file is removed on a clean exit");
   assert_eq!(strokes(&notebook), before + 1, "exactly one new stroke in the store");
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn wrong_token_is_refused() {
-  let dir = temp_dir("token");
+  let dir = TempDir::new("token");
   let mut app = App::start(&dir);
   let (port, token) = app.info();
   let wrong = json!({"token": "0".repeat(32)});
   let refused = json!({"ok": false, "error": "unauthorized"});
 
-  let mut c = Client::connect(port).unwrap();
+  let mut c = Client::connect(port, QUICK).unwrap();
   assert_eq!(c.send(&wrong), Some(refused.clone()));
   assert!(c.closed(), "a wrong token closes the connection");
 
   // a correct token on a new connection works
-  let mut c = Client::connect(port).unwrap();
+  let mut c = Client::connect(port, QUICK).unwrap();
   c.ok(json!({"token": token}));
   c.ok(json!({"cmd": "stats"}));
   drop(c);
 
   for _ in 0..2 {
-    let mut c = Client::connect(port).unwrap();
+    let mut c = Client::connect(port, QUICK).unwrap();
     assert_eq!(c.send(&wrong), Some(refused.clone()));
     assert!(c.closed());
   }
   // after the third failure the channel stops accepting, also the correct token
-  if let Ok(mut c) = Client::connect(port) {
+  if let Ok(mut c) = Client::connect(port, QUICK) {
     assert_eq!(c.send(&json!({"token": token})), None);
   }
   assert!(app.child.try_wait().unwrap().is_none(), "the app keeps running");
   drop(app);
-  let _ = std::fs::remove_dir_all(&dir);
 }
