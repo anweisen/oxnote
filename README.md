@@ -183,9 +183,10 @@ commit `--version` and the title bar show). The `sums` job writes `SHA256SUMS` o
 build provenance. With `-f publish=true -f tag=<tag>` a last job downloads exactly those zips (no rebuild), checks them
 against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit.
 
-Verify a build: `gh run download <run id> -D <dir>`, then `gh attestation verify <zip> -R anweisen/oxnote`,
-`sha256sum -c SHA256SUMS` in the folder holding the zips, and `oxnote --version` from the unzipped build shows the
-commit.
+Verify a build: each artifact is the zip itself (uploaded unarchived); take it from the run page or with
+`gh api repos/anweisen/oxnote/actions/artifacts/<artifact id>/zip > <name>` (`gh run download` unpacks it). Then
+`gh attestation verify <zip> -R anweisen/oxnote`, `sha256sum -c SHA256SUMS` next to the zips, and `oxnote --version`
+from the unzipped build shows the commit.
 
 ## Test data
 
