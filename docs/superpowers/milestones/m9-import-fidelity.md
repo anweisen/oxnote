@@ -135,3 +135,21 @@ is measured with the oracle, not assumed; non-uniform scaling is covered.
 
 Verify: oracle on drawings resized to 50 %, 200 % and non-uniformly (2:1), plus the fetched scaled-ink sample; an
 importer test asserting the measured width ratio.
+
+### M9-8 Fuzz-found panic in onenote_parser
+
+Status: open.
+
+Problem: the weekly fuzz run on main (run 47833156829, 2026-12-07) found a panic in the pinned `onenote_parser` at
+`crates/parser/src/onestore/desktop/common/file_chunk_reference.rs:22`, reached by the importer on mutated `.one`
+input. Natively `guarded` turns it into an error, but on wasm a parser panic aborts the whole module (`CLAUDE.md`
+gotcha), so a broken file can take the web viewer down.
+
+Expected:
+- Minimize the crashing input (`cargo fuzz tmin`) into a regression seed in the fuzz corpus or `testdata/`, built
+  from public samples only (no private data).
+- Report and fix it upstream as a PR (announce to the user first, per the upstream rule), then move the pin.
+- Until then the importer never panics natively: the call stays behind `guarded`, covered by a test on the seed.
+
+Verify: the seed imports without a panic (error or partial import) on native and wasm; the weekly fuzz run on main is
+green.
