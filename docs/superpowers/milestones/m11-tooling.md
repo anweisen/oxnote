@@ -74,7 +74,7 @@ Verify: negative controls fail and real goldens pass on llvmpipe in CI.
 
 ### M11-5 Automation channel for the desktop app
 
-Status: in progress (channel, protocol and unit tests in; the Xvfb CI test is next).
+Status: done (2026-12-07; `09794f5`, CI run 47854590091 ran the Xvfb test green; Windows smoke pending).
 
 Problem: real-app checks on Windows (latency, input routing, UX) need a person or ad-hoc injection code.
 
