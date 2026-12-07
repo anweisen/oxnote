@@ -175,3 +175,16 @@ Expected:
 
 Verify: the seed imports without a panic (error or partial import) on native and wasm; the weekly fuzz run on main is
 green.
+
+### M9-9 Fuzz-found non-finite PDF page size
+
+Status: open.
+
+Problem: the fuzz run 47942149025 (2026-12-08) failed in `pdf_open`: a mutated PDF gives an `oxnote-pdf` page size that
+is not finite (`fuzz/fuzz_targets/pdf_open.rs:13` asserts finite sizes). A non-finite size would reach layout and
+rendering (NaN positions, huge allocations).
+
+Expected: `oxnote-pdf` never returns a non-finite or negative page size: such a page gets an error or a clamped default
+size (pick one, document it in the M5 spec). The minimized input becomes a regression seed in `fuzz/regressions/`.
+
+Verify: a unit test on the seed; the weekly fuzz run on main is green.

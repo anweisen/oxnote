@@ -167,3 +167,16 @@ OneNote at 100 % and 25 % (scale, header sizes, date, backgrounds, thin ink, edg
 --onenote`, and the bench on its GPU. The implementer applies the measured numbers (header sizes/offsets, line width,
 origin) with updated goldens; any blending-space difference becomes an M15-3 note. Items set to `needs check` or
 `done` per the result. Commit, push, CI green.
+
+### Task 9: Non-finite PDF page size (M9-9)
+
+Runs right after Task 1 (found by Task 1's fuzz run).
+
+**Files:** `crates/oxnote-pdf/` (page size), `fuzz/regressions/pdf_open/` (seed, minimized with `cargo fuzz tmin` if
+cargo-fuzz installs without a new dependency in the repo, else the raw input), the M5 spec (rule line).
+
+- [ ] Test first: open the seed; assert every page size is finite and > 0 or the open/page call returns an error.
+  RED on today's code.
+- [ ] Fix at the source of the size (reject or clamp, your call, recorded in the report and the M5 spec).
+- [ ] Fuzz workflow seeds `pdf_open` from `fuzz/regressions/pdf_open/` too. Trigger `fuzz.yml` once; report the result.
+- [ ] Mark M9-9 done; also fill in M9-8's done commit (`e29b1fc`). Commit, push, CI green.
