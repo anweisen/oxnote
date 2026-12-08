@@ -4,6 +4,7 @@ use bytemuck::{Pod, Zeroable};
 use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
 use wgpu::util::DeviceExt;
 
+use crate::background::{self, LineRect};
 use crate::fonts::Fonts;
 use crate::images::Decoded;
 use crate::owners::{self, Owners, Windows, linked};
@@ -29,6 +30,7 @@ pub struct Renderer {
   format: wgpu::TextureFormat,
   uniforms: wgpu::Buffer,
   uniform_group: wgpu::BindGroup,
+  background: wgpu::RenderPipeline,
   shapes: wgpu::RenderPipeline,
   highlighter: wgpu::RenderPipeline,
   images: wgpu::RenderPipeline,
@@ -48,6 +50,8 @@ pub struct Renderer {
   overlay: Overlay,
   pub pdf_tiles: TileCache<wgpu::BindGroup>,
   pdf_quads: Dynamic,
+  /// Background lines of the last frame.
+  lines: Dynamic,
   /// Decoded images of the current page not uploaded yet, by texture index.
   pending_images: Vec<(usize, Decoded)>,
 }
@@ -357,6 +361,24 @@ impl Renderer {
       wgpu::BlendState::ALPHA_BLENDING,
     );
 
+    let background = pipeline(
+      device,
+      "oxnote background",
+      &[&uniform_layout],
+      &shader(
+        device,
+        "oxnote background",
+        &format!("{COMMON}\n{}", include_str!("shaders/background.wgsl")),
+      ),
+      &[Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<LineRect>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+      })],
+      format,
+      wgpu::BlendState::ALPHA_BLENDING,
+    );
+
     let cache = Cache::new(device);
     let mode = if format.is_srgb() {
       ColorMode::Accurate
@@ -369,6 +391,7 @@ impl Renderer {
       format,
       uniforms,
       uniform_group,
+      background,
       shapes,
       highlighter,
       images,
@@ -386,6 +409,7 @@ impl Renderer {
       overlay: Overlay::default(),
       pdf_tiles: TileCache::default(),
       pdf_quads: Dynamic::default(),
+      lines: Dynamic::default(),
       pending_images: Vec::new(),
     }
   }
@@ -680,6 +704,11 @@ impl Renderer {
       );
     }
     self.pdf_quads.write(device, queue, &quads);
+    let page_background = scene.and_then(|s| s.background.as_ref());
+    let lines = page_background
+      .and_then(|b| b.lines.as_ref())
+      .map_or_else(Vec::new, |l| background::line_rects(l, view));
+    self.lines.write(device, queue, &lines);
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
     let linear = self.format.is_srgb();
@@ -787,8 +816,8 @@ impl Renderer {
       self.overlay.wet_highlighter.draw(&mut pass);
     }
     {
-      let bg = view.background;
-      let bg = [bg.r, bg.g, bg.b].map(|c| {
+      let page_color = page_background.and_then(|b| b.color).unwrap_or(view.background);
+      let bg = [page_color.r, page_color.g, page_color.b].map(|c| {
         let c = c as f64 / 255.0;
         if linear {
           if c <= 0.04045 {
@@ -811,7 +840,7 @@ impl Renderer {
               r: bg[0],
               g: bg[1],
               b: bg[2],
-              a: view.background.opacity() as f64,
+              a: page_color.opacity() as f64,
             }),
             store: wgpu::StoreOp::Store,
           },
@@ -821,6 +850,11 @@ impl Renderer {
         occlusion_query_set: None,
         multiview_mask: None,
       });
+      if self.lines.len > 0 {
+        pass.set_pipeline(&self.background);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        self.lines.draw(&mut pass);
+      }
       if let (Some(scene), Some(page)) = (scene, self.page.as_ref()) {
         if has_highlighter {
           pass.set_pipeline(&self.composite);

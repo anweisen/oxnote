@@ -6,8 +6,8 @@
 // (only the folder the open notebook came from, edits during a save stay unsaved), that a crashing PDF worker is
 // restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
 // Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
-// refuse edits while this browser's own log cannot be read. The notebook folder on disk is never written. Needs
-// `sh scripts/build-web.sh` first.
+// refuse edits while this browser's own log cannot be read, and that a page background (a grid set by another
+// device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const fs = require("fs");
@@ -627,10 +627,70 @@ server.listen(0, async () => {
       for (const p of Object.keys(window.__oxnoteFs.written)) delete window.__oxnoteFs.written[p];
     });
 
-    // sync status: a copy of the notebook with its image left out, a cloud placeholder for the next segment of its log
-    // and another device's log that cannot be read
     const nbDir = path.join(repo, notebook);
     const nbFiles = walk(nbDir).map((f) => rel(nbDir, f));
+
+    // page backgrounds (M9-2): another device's log gives every page a red 1 cm grid; the shared canvas draws it on the
+    // web too, lines one spacing apart
+    const pageIds = nbFiles
+      .filter((p) => p.endsWith(".jsonl"))
+      .flatMap((p) => fs.readFileSync(path.join(nbDir, p), "utf8").split("\n"))
+      .filter((l) => l.includes('"create_page"'))
+      .map((l) => JSON.parse(l).op.id);
+    const red = { r: 255, g: 0, b: 0, a: 255 };
+    const grid = { horizontal: { spacing: 28.3464, color: red }, vertical: { spacing: 28.3464, color: red } };
+    const gridLog = pageIds
+      .map((id, i) =>
+        JSON.stringify({
+          seq: i + 1,
+          clock: 1000000 + i,
+          time: 0,
+          op: { type: "set_page_background", page: id, background: { lines: grid } },
+        }),
+      )
+      .map((l) => `${l}\n`)
+      .join("");
+    const gridPage = await start(browser, errors);
+    await pickFolder(gridPage, notebook, {
+      extra: [{ path: "log/00000000-0000-4000-8000-0000000000bb/00000000.jsonl", bytes: [...Buffer.from(gridLog)] }],
+    });
+    const gridShot = (await gridPage.locator("#canvas").screenshot()).toString("base64");
+    const gridLines = await gridPage.evaluate(async (png) => {
+      const img = new Image();
+      img.src = `data:image/png;base64,${png}`;
+      await img.decode();
+      const c = document.createElement("canvas");
+      [c.width, c.height] = [img.width, img.height];
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+      const d = ctx.getImageData(0, 0, c.width, c.height).data;
+      const red = (x, y) => {
+        const i = (y * c.width + x) * 4;
+        return d[i] > 200 && d[i + 1] < 80 && d[i + 2] < 80;
+      };
+      // columns red over more than half the height and rows red over more than half the width: the grid lines
+      const count = (m, f) => [...Array(m).keys()].filter(f).length;
+      const along = (n, m, at) => [...Array(n).keys()].filter((i) => count(m, (j) => at(i, j)) > m / 2);
+      return {
+        cols: along(c.width, c.height, (x, y) => red(x, y)),
+        rows: along(c.height, c.width, (y, x) => red(x, y)),
+      };
+    }, gridShot);
+    const gridZoom = await gridPage.evaluate(() => window.oxnote.viewer().zoom());
+    const spacing = 28.3464 * gridZoom * (96 / 72);
+    for (const [what, lines] of Object.entries(gridLines)) {
+      const gaps = lines.slice(1).map((x, i) => x - lines[i]);
+      const regular = gaps.filter((g) => Math.abs(g - spacing) <= 1.5).length;
+      check(
+        lines.length >= 3 && regular >= gaps.length - 2 && gaps.every((g) => g > 1),
+        `a page with a grid background draws 1 px lines ${spacing.toFixed(2)} px apart: ${what} ${lines}`,
+      );
+    }
+    if (shots) await gridPage.screenshot({ path: path.join(shots, "grid.png") });
+    await gridPage.close();
+
+    // sync status: a copy of the notebook with its image left out, a cloud placeholder for the next segment of its log
+    // and another device's log that cannot be read
     const image = nbFiles.find(
       (p) => p.startsWith("assets/") && !fs.readFileSync(path.join(nbDir, p)).subarray(0, 4).equals(Buffer.from("%PDF")),
     );

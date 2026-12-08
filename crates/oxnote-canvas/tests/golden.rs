@@ -11,8 +11,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use oxnote_canvas::{Canvas, CanvasOptions, View, render_to_rgba};
 use oxnote_core::{
   Alignment, Anchor, AssetStore, Block, BlockContent, Color, FileContent, ImageContent, InkContent, InkPoint, InkTool,
-  ListKind, ListMarker, MemoryAssetStore, Notebook, Page, Paragraph, PdfDocument, PdfPageContent, Point, Section,
-  SectionEntry, Size, Stroke, StrokeId, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
+  LineSet, ListKind, ListMarker, MarginLine, MemoryAssetStore, Notebook, Page, PageBackground, Paragraph, PdfDocument,
+  PdfPageContent, Point, RuleLines, Section, SectionEntry, Size, Stroke, StrokeId, Table, TableCell, TableRow, Tag,
+  TextContent, TextItem, TextRun, TextStyle,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -1479,4 +1480,189 @@ fn page_header() {
   );
   let wider = widen_rule(&rgba, size.0, size.1, &view(size, 1.0, Point::ZERO), 1.5);
   check_controls("page_header", size, &rgba, DEFAULT, Some(&wider));
+}
+
+/// Every background of the OneNote fixture `testdata/onenote-oracle/page-backgrounds.xml`, built in code: (fixture page
+/// number, page colour, lines). Page 15 (A4 paper size, grid 1 cm) is left out: oxnote has no paper size, so it draws
+/// like page 7.
+fn fixture_backgrounds() -> Vec<(u32, Option<Color>, Option<RuleLines>)> {
+  let line = Color::rgb(0xca, 0xeb, 0xfd);
+  let margin = Some(MarginLine {
+    color: Color::rgb(0xff, 0x50, 0x50),
+  });
+  let set = |spacing: f32, color: Color| Some(LineSet { spacing, color });
+  let ruled = |spacing: f32| RuleLines {
+    horizontal: set(spacing, line),
+    vertical: None,
+    margin,
+  };
+  let grid = |spacing: f32, color: Color| RuleLines {
+    horizontal: set(spacing, color),
+    vertical: set(spacing, color),
+    margin: None,
+  };
+  vec![
+    (1, None, None),
+    (2, None, Some(ruled(13.427_715))),
+    (3, None, Some(ruled(23.76))),
+    (4, None, Some(ruled(33.12))),
+    (5, None, Some(ruled(46.8))),
+    (6, None, Some(grid(12.0, line))),
+    (7, None, Some(grid(28.3464, line))),
+    (8, None, Some(grid(42.5196, line))),
+    (9, None, Some(grid(56.6928, line))),
+    (
+      10,
+      None,
+      Some(RuleLines {
+        margin: None,
+        ..ruled(23.76)
+      }),
+    ),
+    (
+      11,
+      None,
+      Some(RuleLines {
+        horizontal: set(23.76, Color::rgb(0x00, 0xb0, 0x50)),
+        vertical: None,
+        margin: Some(MarginLine {
+          color: Color::rgb(0x00, 0x70, 0xc0),
+        }),
+      }),
+    ),
+    (12, None, Some(grid(28.3464, Color::rgb(0xff, 0, 0)))),
+    (13, Some(Color::rgb(0xff, 0xf2, 0xcc)), None),
+    (14, Some(Color::rgb(0xde, 0xeb, 0xf7)), Some(ruled(23.76))),
+    (16, None, Some(ruled(23.76))),
+  ]
+}
+
+/// Handwriting sitting on the fifth rule line of a 23.76 pt ruled page (fixture page 16 has ink on its lines).
+fn ink_on_a_line() -> Block {
+  let base = 17.25 + 4.0 * 23.76;
+  let points = (0..=60)
+    .map(|i| {
+      let x = 60.0 + i as f32 * 2.0;
+      InkPoint::new(x, base - (x * 0.3).sin().abs() * 9.0)
+    })
+    .collect();
+  let ink = InkContent {
+    strokes: vec![stroke(InkTool::Pen, Color::rgb(0, 0, 0), 1.5, points)],
+  };
+  Block::new(Point::ZERO, BlockContent::Ink(ink))
+}
+
+fn background_page(n: u32, color: Option<Color>, lines: Option<RuleLines>) -> Page {
+  let blocks = if n == 16 { vec![ink_on_a_line()] } else { vec![] };
+  let mut p = page(blocks);
+  p.title = format!("{n:02}");
+  p.background = Some(PageBackground { color, lines });
+  p
+}
+
+/// All fixture backgrounds as tiles of `tile` pixels at `zoom`, five per row, in one image.
+fn background_mosaic(gpu: &Gpu, tile: (u32, u32), zoom: f32) -> ((u32, u32), Vec<u8>) {
+  let patterns = fixture_backgrounds();
+  let cols = 5;
+  let rows = (patterns.len() as u32).div_ceil(cols);
+  let size = (tile.0 * cols, tile.1 * rows);
+  let mut out = vec![255u8; (size.0 * size.1 * 4) as usize];
+  for (i, (n, color, lines)) in patterns.into_iter().enumerate() {
+    let rgba = render(
+      gpu,
+      &background_page(n, color, lines),
+      &Notebook::new("t"),
+      &MemoryAssetStore::new(),
+      view(tile, zoom, Point::ZERO),
+    );
+    let (x0, y0) = ((i as u32 % cols) * tile.0, (i as u32 / cols) * tile.1);
+    for y in 0..tile.1 {
+      let src = &rgba[(y * tile.0 * 4) as usize..][..(tile.0 * 4) as usize];
+      out[(((y0 + y) * size.0 + x0) * 4) as usize..][..src.len()].copy_from_slice(src);
+    }
+  }
+  (size, out)
+}
+
+#[test]
+fn page_backgrounds_100() {
+  let Some(gpu) = gpu() else { return };
+  let (size, rgba) = background_mosaic(&gpu, (240, 160), 1.0);
+  check_controls("page_backgrounds_100", size, &rgba, DEFAULT, None);
+}
+
+#[test]
+fn page_backgrounds_25() {
+  let Some(gpu) = gpu() else { return };
+  let (size, rgba) = background_mosaic(&gpu, (240, 160), 0.25);
+  check_controls("page_backgrounds_25", size, &rgba, DEFAULT, None);
+}
+
+/// Runs of red pixels along `n` pixels starting at `at`, `step` apart: (start, length).
+fn red_runs(rgba: &[u8], at: usize, step: usize, n: usize) -> Vec<(usize, usize)> {
+  let red = |i: usize| {
+    let p = &rgba[(at + i * step) * 4..][..3];
+    p[0] > 200 && p[1] < 60 && p[2] < 60
+  };
+  let mut runs: Vec<(usize, usize)> = Vec::new();
+  for i in 0..n {
+    if red(i) {
+      match runs.last_mut() {
+        Some((s, l)) if *s + *l == i => *l += 1,
+        _ => runs.push((i, 1)),
+      }
+    }
+  }
+  runs
+}
+
+#[test]
+fn background_lines_are_one_device_pixel() {
+  let Some(gpu) = gpu() else { return };
+  let red = Color::rgb(0xff, 0, 0);
+  let grid = RuleLines {
+    horizontal: Some(LineSet {
+      spacing: 28.3464,
+      color: red,
+    }),
+    vertical: Some(LineSet {
+      spacing: 28.3464,
+      color: red,
+    }),
+    margin: None,
+  };
+  let (w, h) = (640usize, 640usize);
+  for zoom in [0.25, 1.0, 3.0, 8.0] {
+    let mut p = page(vec![]);
+    p.background = Some(PageBackground {
+      color: None,
+      lines: Some(grid.clone()),
+    });
+    let rgba = render(
+      &gpu,
+      &p,
+      &Notebook::new("t"),
+      &MemoryAssetStore::new(),
+      view((w as u32, h as u32), zoom, Point::ZERO),
+    );
+    // a column and a row between grid lines
+    let x = (0..w)
+      .find(|&x| red_runs(&rgba, x, w, h).len() < h / 2)
+      .expect("a free column");
+    let y = (0..h)
+      .find(|&y| red_runs(&rgba, y * w, 1, w).len() < w / 2)
+      .expect("a free row");
+    for (what, runs) in [
+      ("rows", red_runs(&rgba, x, w, h)),
+      ("columns", red_runs(&rgba, y * w, 1, w)),
+    ] {
+      assert!(runs.len() >= 2, "zoom {zoom}: {what} {runs:?}");
+      assert!(runs.iter().all(|r| r.1 == 1), "zoom {zoom}: {what} {runs:?}");
+    }
+    if zoom == 1.0 {
+      // through (36, 17.25) pt: 48 px, 23 px at 96/72
+      assert!(red_runs(&rgba, x, w, h).iter().any(|r| r.0 == 23));
+      assert!(red_runs(&rgba, y * w, 1, w).iter().any(|r| r.0 == 48));
+    }
+  }
 }

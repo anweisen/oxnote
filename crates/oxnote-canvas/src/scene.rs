@@ -8,7 +8,7 @@ use glyphon::cosmic_text::Align;
 use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
   Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkTool, ListKind,
-  Notebook, Page, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
+  Notebook, Page, PageBackground, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
 
 use crate::HeaderDateFormat;
@@ -111,6 +111,8 @@ pub struct Scene {
   pub pdf: Vec<PdfSlot>,
   /// Main buffer (`texts` index) of every top-level paragraph: (text block, item index).
   pub paragraphs: HashMap<(BlockId, usize), usize>,
+  /// Page colour and rule lines, drawn below everything.
+  pub background: Option<PageBackground>,
 }
 
 /// Where a stroke's instances are: in `Scene::highlighter` or in `Scene::shapes`.
@@ -280,6 +282,7 @@ impl Scene {
       text_block: None,
       last_paragraph: None,
     };
+    b.scene.background = page.background.clone();
     b.header(page, header_date);
     let hidden = hidden_blocks(page, notebook);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {

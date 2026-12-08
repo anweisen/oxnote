@@ -35,8 +35,8 @@ Done when: the user confirms the page on a current build.
 ### M9-2 Page backgrounds (rule lines, grid) pixel-perfect like OneNote
 
 Status: in progress (model and op log done 2026-12-08: `Page.background`, `create_page.background`,
-`set_page_background`; fields and mapping in `specs/2026-12-04-m2-store-design.md` (Operations); canvas and importer
-open).
+`set_page_background`; fields and mapping in `specs/2026-12-04-m2-store-design.md` (Operations); canvas done
+2026-12-08, see below; importer open).
 
 Problem: OneNote pages can have a background: rule lines or a grid in several sizes and colours, an optional margin
 line, a page colour. oxnote ignores it. Handwriting is aligned to these lines, so any offset or spacing difference
@@ -64,6 +64,14 @@ OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenot
   above that point under the header.
 - The `.one` is not committed (OneNote stores the author's account name in it); the importer test needs a `.one`
   made under a neutral author name, or tests the parser ids against these XML values.
+
+Canvas (done 2026-12-08, `oxnote-canvas/src/background.rs`, desktop and web): the page colour replaces the clear
+colour; rule, grid and margin lines are drawn in their own pipeline before everything else, through (36, 17.25) pt in
+both directions, 1 device px wide at every zoom, on the pixel that holds the position. A line set fades linearly from
+8 px on-screen spacing down to nothing at 4 px (implementer's call, checked in Task 8); a spacing that is not finite
+and positive is ignored. Goldens `page_backgrounds_100` and `page_backgrounds_25` (every fixture pattern built in code;
+page 15, A4, draws like page 7 as oxnote has no paper size), `background_lines_are_one_device_pixel`; the browser test
+opens a page whose grid comes from another device's log.
 
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 

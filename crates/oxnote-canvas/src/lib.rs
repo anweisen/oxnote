@@ -3,6 +3,7 @@
 //! No windowing: a host hands in a device, a queue and a target texture view. Page content is uploaded once per
 //! [`Canvas::set_page`]; [`Canvas::render`] only updates the view transform and text glyphs.
 
+mod background;
 mod fonts;
 mod header;
 mod images;
