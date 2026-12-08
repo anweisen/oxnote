@@ -45,8 +45,8 @@ OneNote reads as "broken import", even when every point is in the right place.
   (`~/memory/topics/upstream-contributing.md` on the supervisor's machine; not in the repo).
 - New dependencies need the user's OK. None is planned.
 - Store format rules (`specs/2026-12-04-m2-store-design.md`): new fields optional, older folders load unchanged.
-  Any new field that affects replay bumps `SNAPSHOT_FORMAT` (`CLAUDE.md` gotcha; the test
-  `snapshot_format_reviewed_for_every_op_and_field` enforces the review).
+  Any new field that affects replay bumps `SNAPSHOT_FORMAT` (`CLAUDE.md` gotcha). The test
+  `snapshot_format_reviewed_for_every_op_and_field` lists only `Op` fields; M15 extends it to `Stroke` and `InkPoint`.
 - Goldens run on llvmpipe; performance is measured on the rdev Intel iGPU (`WGPU_ADAPTER_NAME`) with
   `bench -- --synthetic-large`. Budget: 100 % zoom frame time at most 10 % above the M9 figure (8.97 ms), full page no
   worse than the M9 figure (72.3 ms) plus 10 %.
@@ -71,13 +71,13 @@ OneNote reads as "broken import", even when every point is in the right place.
 **Until upstream merges** the oxnote side needs the parser change. Proposed: a temporary git pin of the PR's head
 commit on the `anweisen/onenote.rs` fork (plus a `deny.toml` allow-git entry), moved to upstream master or crates.io
 as soon as the PR is merged or released. This extends the `CLAUDE.md` pin rule from "upstream commit" to "our PR
-commit", so it needs the user's OK. **If the user declines**, the importer task waits for the upstream merge;
-everything else in M15 proceeds.
+commit", so it needs the user's OK. **If the user declines**, the importer on `main` waits for the upstream merge; the decoding the oracle work needs
+(M15-2, M15-3, the upstream evidence) runs from a branch `m15-parser-pin` that never merges to `main`.
 
 ### Smoothing fit-to-curve strokes (M15-1)
 
-1. **Centripetal Catmull-Rom at render time (chosen)**, subdivided by on-screen length so a curve stays smooth at every
-   zoom without drawing more segments than pixels. Passes through every stored point; centripetal parameterisation has
+1. **Centripetal Catmull-Rom at render time (chosen)**, subdivided in page space to a fixed tolerance (scene geometry is
+   built once per page, independent of zoom; tolerance and cap in the plan). Passes through every stored point; centripetal parameterisation has
    no cusps or self-intersections on sharp turns. Pressure is interpolated along the same parameter.
 2. Cubic Bezier fitting (OneNote's own `FitToCurve` in the Windows Ink API is a Bezier fit). Rejected for now: a fit
    does not pass through the points, so hit testing and the eraser would disagree with what is drawn, and its exact

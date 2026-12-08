@@ -50,7 +50,7 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M12 | Sync follow-ups | open | [m12](milestones/m12-sync-follow-ups.md) | none | none |
 | M13 | Import coverage | open, after M9 | [m13](milestones/m13-import-coverage.md) | none | none |
 | M14 | Memory and loading | open | [m14](milestones/m14-memory-and-loading.md) | none | none |
-| M15 | Ink fidelity | in progress | [m15](milestones/m15-ink-fidelity.md) | [spec](specs/2026-12-08-m15-ink-fidelity-design.md) | none |
+| M15 | Ink fidelity | in progress | [m15](milestones/m15-ink-fidelity.md) | [spec](specs/2026-12-08-m15-ink-fidelity-design.md) | [plan](plans/2026-12-08-m15-ink-fidelity.md) |
 
 Suggested order (2026-12-07): M9 (page look, in progress), M15 (ink fidelity, split off M9), M10, M14 (with M10-4),
 M12, M13; M7 when a Mac is available.

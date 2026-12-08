@@ -6,7 +6,7 @@ fidelity: page look"): these items wait on an upstream `onenote_parser` change a
 synthetic or publishable fixtures, private samples local only, OneNote as oracle on Windows.
 
 Spec: [2026-12-08-m15-ink-fidelity-design.md](../specs/2026-12-08-m15-ink-fidelity-design.md).
-Plan: none.
+Plan: [2026-12-08-m15-ink-fidelity.md](../plans/2026-12-08-m15-ink-fidelity.md).
 
 ### M15-1 Imported ink keeps pressure and OneNote's stroke flags
 
