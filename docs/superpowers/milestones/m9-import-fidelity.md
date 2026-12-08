@@ -63,8 +63,10 @@ OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenot
 - Origin: every rule line, grid line and the margin line pass through (36.0 pt, 17.25 pt) from the canvas top-left
   (the margin line at x = 36 pt, where the title text starts too); lines repeat from there in both directions, also
   above that point under the header.
-- The `.one` is not committed (OneNote stores the author's account name in it); the importer test needs a `.one`
-  made under a neutral author name, or tests the parser ids against these XML values.
+- The section itself is `testdata/onenote-oracle/page-backgrounds.one` (2026-12-08): the author name and initials,
+  stored as length-prefixed UTF-16 strings, were replaced in place by same-length placeholders (`oxnote tester`,
+  `OT`). OneNote opens the scrubbed file with all 16 pages and identical `PageSettings`, and `oxnote import` reads it
+  the same as the original. Input for the background importer (M15-5).
 
 Canvas (done 2026-12-08, `oxnote-canvas/src/background.rs`, desktop and web): the page colour replaces the clear
 colour; rule, grid and margin lines are drawn in their own pipeline before everything else, through (36, 17.25) pt in
