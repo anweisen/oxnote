@@ -268,7 +268,20 @@ impl Canvas {
       };
       shape::expand_stroke(stroke, Point::ZERO, out);
     }
-    self.renderer.set_wet(device, queue, &ink, &highlighter);
+    self.renderer.set_wet(device, queue, &mut ink, &highlighter);
+  }
+
+  /// Test hook: binds at most `bytes` of ink per storage window (capped at the device limit), so small pages take
+  /// the multi-window path. Applies to ink buffers created afterwards; call it before the first `set_page`.
+  #[doc(hidden)]
+  pub fn set_owner_window_bytes(&mut self, bytes: u64) {
+    self.renderer.set_owner_window_bytes(bytes);
+  }
+
+  /// Test hook: storage bind groups created for ink so far (0 without per-stroke coverage).
+  #[doc(hidden)]
+  pub fn owner_bind_groups_built(&self) -> u64 {
+    self.renderer.owner_bind_groups_built()
   }
 
   fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
@@ -280,7 +293,7 @@ impl Canvas {
         ink.extend_from_slice(&a.shapes);
       }
     }
-    self.renderer.set_delta(device, queue, &ink, &highlighter);
+    self.renderer.set_delta(device, queue, &mut ink, &highlighter);
   }
 
   /// Draw the page. PDF pages draw from tiles the host renders: after a frame, [`Canvas::take_pdf_requests`] lists

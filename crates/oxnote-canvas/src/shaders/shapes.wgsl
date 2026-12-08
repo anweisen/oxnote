@@ -24,13 +24,12 @@ const OWNED_BELOW_PX: f32 = 2.0;
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, s: Inst) -> Out {
   let a = to_px(s.a);
   let b = to_px(s.b);
-  var r = s.r * u.k;
+  let r = px_radius(s.r);
   var color = out_color(s.color);
-  // hairlines keep half a pixel of radius and fade instead of breaking up
-  let rmax = max(r.x, r.y);
+  // hairlines fade instead of breaking up
+  let rmax = max(s.r.x, s.r.y) * u.k;
   if (rmax < 0.5) {
     color.a = color.a * rmax / 0.5;
-    r = r * (0.5 / max(rmax, 1e-6));
   }
   let d = b - a;
   let len = length(d);

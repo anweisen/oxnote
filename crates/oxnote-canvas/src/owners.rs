@@ -3,10 +3,11 @@
 
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::shape::{SAME_GROUP, Shape};
 
-const SHAPE_BYTES: u64 = std::mem::size_of::<Shape>() as u64;
+pub const SHAPE_BYTES: u64 = std::mem::size_of::<Shape>() as u64;
 /// Neighbours the shader reads on each side (`NEIGHBOURS` in owners.wgsl).
 const NEIGHBOURS: u32 = 8;
 
@@ -25,12 +26,6 @@ pub fn link_strokes(shapes: &mut [Shape]) {
     }
     start = end;
   }
-}
-
-pub fn linked(shapes: &[Shape]) -> Vec<Shape> {
-  let mut out = shapes.to_vec();
-  link_strokes(&mut out);
-  out
 }
 
 fn gcd(a: u64, b: u64) -> u64 {
@@ -61,7 +56,10 @@ pub struct Windows(Vec<(Range<u32>, Range<u32>, wgpu::BindGroup)>);
 pub struct Owners {
   pub layout: wgpu::BindGroupLayout,
   max_bytes: u64,
+  device_max_bytes: u64,
   align: u64,
+  /// Bind groups created so far.
+  built: AtomicU64,
 }
 
 impl Owners {
@@ -92,8 +90,19 @@ impl Owners {
     Some(Self {
       layout,
       max_bytes,
+      device_max_bytes: max_bytes,
       align,
+      built: AtomicU64::new(0),
     })
+  }
+
+  /// Binds at most `bytes` per window (never more than the device allows), so tests reach the multi-window path.
+  pub fn set_max_bytes(&mut self, bytes: u64) {
+    self.max_bytes = bytes.min(self.device_max_bytes);
+  }
+
+  pub fn bind_groups_built(&self) -> u64 {
+    self.built.load(Ordering::Relaxed)
   }
 
   /// Windows over the first `n` instances of `buffer`.
@@ -102,6 +111,7 @@ impl Owners {
       plan(n, self.max_bytes, self.align)
         .into_iter()
         .map(|(bind, own)| {
+          self.built.fetch_add(1, Ordering::Relaxed);
           let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("oxnote strokes"),
             layout: &self.layout,

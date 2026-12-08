@@ -23,12 +23,7 @@ struct Seg {
 // Segment `j` in pixels, with the hairline widening of `vs`.
 fn seg(j: u32) -> Seg {
   let s = stored[j];
-  var r = s.r * u.k;
-  let rmax = max(r.x, r.y);
-  if (rmax < 0.5) {
-    r = r * (0.5 / max(rmax, 1e-6));
-  }
-  return Seg(to_px(s.a), to_px(s.b), r);
+  return Seg(to_px(s.a), to_px(s.b), px_radius(s.r));
 }
 
 // Distance to the segment minus its radius there: ranks segments like `sd_capsule` (exactly for an even radius) at a

@@ -426,14 +426,8 @@ fn uneven_points(x0: f32, x1: f32, spacing: (f32, f32), y: impl Fn(f32) -> f32) 
   out
 }
 
-/// A long thin pen stroke at 25 % zoom (thinner than a pixel, so drawn as a faded hairline): every column across it
-/// must carry the same ink. The sample per column is the alpha summed across the line, scaled by the cosine of the
-/// curve's slope, which for an even line equals its peak alpha wherever the centre falls between pixels.
-#[test]
-fn thin_stroke_even_at_low_zoom() {
-  let Some(gpu) = gpu() else { return };
+fn thin_stroke_page() -> (Page, (u32, u32), View) {
   let curve = |x: f32| 100.0 + 12.0 * (x / 100.0).sin();
-  let slope = |x: f32| 0.12 * (x / 100.0).cos();
   let ink = InkContent {
     strokes: vec![stroke(
       InkTool::Pen,
@@ -444,7 +438,35 @@ fn thin_stroke_even_at_low_zoom() {
   };
   let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
   let size = (560, 48);
-  let v = view(size, 0.25, Point::new(0.0, 40.0));
+  (p, size, view(size, 0.25, Point::new(0.0, 40.0)))
+}
+
+fn translucent_curve(x: f32) -> f32 {
+  40.0 + 15.0 * (x / 40.0).sin()
+}
+
+fn translucent_stroke_page() -> (Page, (u32, u32), View) {
+  let ink = InkContent {
+    strokes: vec![stroke(
+      InkTool::Pen,
+      Color::rgba(0, 0, 0, 128),
+      6.0,
+      uneven_points(20.0, 420.0, (1.5, 4.5), translucent_curve),
+    )],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let size = (580, 110);
+  (p, size, view(size, 1.0, Point::ZERO))
+}
+
+/// A long thin pen stroke at 25 % zoom (thinner than a pixel, so drawn as a faded hairline): every column across it
+/// must carry the same ink. The sample per column is the alpha summed across the line, scaled by the cosine of the
+/// curve's slope, which for an even line equals its peak alpha wherever the centre falls between pixels.
+#[test]
+fn thin_stroke_even_at_low_zoom() {
+  let Some(gpu) = gpu() else { return };
+  let slope = |x: f32| 0.12 * (x / 100.0).cos();
+  let (p, size, v) = thin_stroke_page();
   let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
   let samples: Vec<f32> = (0..size.0)
     .filter_map(|px| {
@@ -464,18 +486,8 @@ fn thin_stroke_even_at_low_zoom() {
 #[test]
 fn translucent_stroke_even() {
   let Some(gpu) = gpu() else { return };
-  let curve = |x: f32| 40.0 + 15.0 * (x / 40.0).sin();
-  let ink = InkContent {
-    strokes: vec![stroke(
-      InkTool::Pen,
-      Color::rgba(0, 0, 0, 128),
-      6.0,
-      uneven_points(20.0, 420.0, (1.5, 4.5), curve),
-    )],
-  };
-  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
-  let size = (580, 110);
-  let v = view(size, 1.0, Point::ZERO);
+  let curve = translucent_curve;
+  let (p, size, v) = translucent_stroke_page();
   let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
   let samples: Vec<f32> = (0..size.0)
     .filter_map(|px| {
@@ -1724,4 +1736,129 @@ fn background_lines_stay_under_ink_when_panned() {
       "zoom {zoom}: ink on row {ink_row}, lines on {line_rows:?}"
     );
   }
+}
+
+fn ink_strokes(p: &Page) -> Vec<Stroke> {
+  p.blocks
+    .iter()
+    .filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes.clone()),
+      _ => None,
+    })
+    .flatten()
+    .collect()
+}
+
+/// Storage windows of 64 shapes, so every stroke here spans several windows and window edges fall inside strokes:
+/// the page and the wet layer must draw exactly as with one window.
+#[test]
+fn ink_in_many_storage_windows_matches_one_window() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let nb = Notebook::new("t");
+  let store = MemoryAssetStore::new();
+  let draw = |p: &Page, v: &View, cap: Option<u64>, wet: bool| {
+    let mut canvas = Canvas::with_options(
+      d,
+      q,
+      FORMAT,
+      CanvasOptions {
+        system_fonts: false,
+        ..Default::default()
+      },
+    );
+    if let Some(bytes) = cap {
+      canvas.set_owner_window_bytes(bytes);
+    }
+    if wet {
+      canvas.set_page(d, q, &page(vec![]), &nb, &store);
+      canvas.set_wet(d, q, &ink_strokes(p));
+    } else {
+      canvas.set_page(d, q, p, &nb, &store);
+    }
+    let rgba = render_to_rgba(d, q, &mut canvas, v);
+    (rgba, canvas.owner_bind_groups_built())
+  };
+  let (_, pen, _, added, _) = incremental_scene();
+  let two = page(vec![Block::new(
+    Point::new(5.0, 5.0),
+    BlockContent::Ink(InkContent {
+      strokes: vec![
+        stroke(InkTool::Pen, Color::rgba(20, 40, 160, 160), 1.0, pen.points.clone()),
+        stroke(InkTool::Pen, Color::rgba(200, 30, 30, 200), 1.0, added.points.clone()),
+      ],
+    }),
+  )]);
+  let (thin, thin_size, thin_view) = thin_stroke_page();
+  let (translucent, translucent_size, translucent_view) = translucent_stroke_page();
+  let cases = [
+    ("thin_stroke", thin, thin_view, thin_size),
+    ("translucent_stroke", translucent, translucent_view, translucent_size),
+    ("two_strokes", two, view((190, 100), 1.0, Point::ZERO), (190, 100)),
+  ];
+  let cap = 64 * 48; // shapes are 48 bytes
+  for (name, p, v, size) in &cases {
+    for wet in [false, true] {
+      let (one, one_groups) = draw(p, v, None, wet);
+      let (many, many_groups) = draw(p, v, Some(cap), wet);
+      assert_eq!(one_groups, 1, "{name} (wet {wet}): one window without a cap");
+      assert!(many_groups >= 3, "{name} (wet {wet}): {many_groups} windows");
+      let differ = one.chunks(4).zip(many.chunks(4)).filter(|(a, b)| a != b).count();
+      assert_eq!(
+        differ,
+        0,
+        "{name} (wet {wet}): {differ} of {} pixels differ",
+        size.0 * size.1
+      );
+    }
+  }
+}
+
+/// A growing wet stroke reuses its storage bind group until the instance buffer is reallocated.
+#[test]
+fn wet_ink_rebinds_storage_only_when_the_buffer_grows() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut canvas = Canvas::with_options(
+    d,
+    q,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  );
+  canvas.set_page(d, q, &page(vec![]), &Notebook::new("t"), &MemoryAssetStore::new());
+  let full = stroke(InkTool::Pen, Color::BLACK, 0.5, wave(10.0, 40.0, 400, true));
+  for n in 1..=full.points.len() {
+    let mut s = full.clone();
+    s.points.truncate(n);
+    canvas.set_wet(d, q, &[s]);
+  }
+  let built = canvas.owner_bind_groups_built();
+  // 400 samples, about 2 shapes each at 48 bytes: 4 KiB doubling to 64 KiB is at most 5 buffers
+  assert!((1..=5).contains(&built), "{built} bind groups for 400 pen samples");
+}
+
+/// A page colour with alpha below 255 (only from a hand-written log) still draws an opaque page.
+#[test]
+fn translucent_page_colour_draws_opaque() {
+  let Some(gpu) = gpu() else { return };
+  let draw = |a: u8| {
+    let mut p = page(vec![]);
+    p.background = Some(PageBackground {
+      color: Some(Color::rgba(200, 220, 240, a)),
+      lines: None,
+    });
+    render(
+      &gpu,
+      &p,
+      &Notebook::new("t"),
+      &MemoryAssetStore::new(),
+      view((64, 48), 1.0, Point::ZERO),
+    )
+  };
+  let half = draw(128);
+  assert!(half.chunks(4).all(|px| px[3] == 255), "page drawn translucent");
+  assert_eq!(half, draw(255));
 }

@@ -11,6 +11,16 @@ fn to_px(p: vec2<f32>) -> vec2<f32> {
   return (p - u.origin) * u.k;
 }
 
+// Ink radius `r` (page points) in pixels; hairlines keep half a pixel of radius (and fade, in `vs`).
+fn px_radius(r: vec2<f32>) -> vec2<f32> {
+  let px = r * u.k;
+  let rmax = max(px.x, px.y);
+  if (rmax < 0.5) {
+    return px * (0.5 / max(rmax, 1e-6));
+  }
+  return px;
+}
+
 fn to_clip(px: vec2<f32>) -> vec4<f32> {
   return vec4<f32>(px.x / u.size.x * 2.0 - 1.0, 1.0 - px.y / u.size.y * 2.0, 0.0, 1.0);
 }

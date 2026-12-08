@@ -7,7 +7,7 @@ use wgpu::util::DeviceExt;
 use crate::background::{self, LineRect};
 use crate::fonts::Fonts;
 use crate::images::Decoded;
-use crate::owners::{self, Owners, Windows, linked};
+use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
 use crate::scene::{Cmd, Scene, StrokeShapes};
 use crate::shape::Shape;
@@ -81,11 +81,19 @@ impl Dynamic {
     self.write_as(device, queue, items, wgpu::BufferUsages::empty());
   }
 
-  fn write_as<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[T], extra: wgpu::BufferUsages) {
+  /// Returns whether the buffer was reallocated.
+  fn write_as<T: Pod>(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    items: &[T],
+    extra: wgpu::BufferUsages,
+  ) -> bool {
     self.len = items.len() as u32;
     if items.is_empty() {
-      return;
+      return false;
     }
+    let mut grown = false;
     let bytes: &[u8] = bytemuck::cast_slice(items);
     if self.buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
       // doubling keeps a growing wet stroke from reallocating on every input event
@@ -96,8 +104,10 @@ impl Dynamic {
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | extra,
         mapped_at_creation: false,
       }));
+      grown = true;
     }
     queue.write_buffer(self.buffer.as_ref().expect("buffer"), 0, bytes);
+    grown
   }
 
   fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -118,7 +128,7 @@ struct Overlay {
   wet_highlighter: Dynamic,
 }
 
-/// Ink instances with their storage windows.
+/// Ink instances with their storage windows, which cover the whole buffer and so change only when it is reallocated.
 #[derive(Default)]
 struct Strokes {
   shapes: Dynamic,
@@ -126,16 +136,19 @@ struct Strokes {
 }
 
 impl Strokes {
-  fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, ink: &[Shape]) {
+  fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, ink: &mut [Shape]) {
+    owners::link_strokes(ink);
     let storage = if owners.is_some() {
       wgpu::BufferUsages::STORAGE
     } else {
       wgpu::BufferUsages::empty()
     };
-    self.shapes.write_as(device, queue, &linked(ink), storage);
-    self.windows = owners
-      .zip(self.shapes.buffer.as_ref())
-      .map(|(o, b)| o.windows(device, b, self.shapes.len));
+    let grown = self.shapes.write_as(device, queue, ink, storage);
+    if grown || (owners.is_some() && self.windows.is_none()) {
+      self.windows = owners
+        .zip(self.shapes.buffer.as_ref())
+        .map(|(o, b)| o.windows(device, b, (b.size() / SHAPE_BYTES) as u32));
+    }
   }
 
   fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -575,12 +588,23 @@ impl Renderer {
     }
   }
 
-  pub fn set_delta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &[Shape], highlighter: &[Shape]) {
+  /// See [`crate::Canvas::set_owner_window_bytes`].
+  pub fn set_owner_window_bytes(&mut self, bytes: u64) {
+    if let Some(o) = &mut self.owners {
+      o.set_max_bytes(bytes);
+    }
+  }
+
+  pub fn owner_bind_groups_built(&self) -> u64 {
+    self.owners.as_ref().map_or(0, Owners::bind_groups_built)
+  }
+
+  pub fn set_delta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.delta.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.delta_highlighter.write(device, queue, highlighter);
   }
 
-  pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &[Shape], highlighter: &[Shape]) {
+  pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.wet.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.wet_highlighter.write(device, queue, highlighter);
   }
@@ -840,7 +864,7 @@ impl Renderer {
               r: bg[0],
               g: bg[1],
               b: bg[2],
-              a: page_color.opacity() as f64,
+              a: 1.0,
             }),
             store: wgpu::StoreOp::Store,
           },
