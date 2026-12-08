@@ -1,11 +1,11 @@
 # M15 Ink fidelity
 
-Status: open (after M9). Goal: imported handwriting has OneNote's pressure, taper, smoothing and width, and the width
+Status: in progress. Goal: imported handwriting has OneNote's pressure, taper, smoothing and width, and the width
 curve matches OneNote; page backgrounds come along on import (M15-5). Split off M9 on 2026-12-07 (M9 spec, "Import
 fidelity: page look"): these items wait on an upstream `onenote_parser` change and on oracle data. Same rules as M9:
 synthetic or publishable fixtures, private samples local only, OneNote as oracle on Windows.
 
-Spec: none.
+Spec: [2026-12-08-m15-ink-fidelity-design.md](../specs/2026-12-08-m15-ink-fidelity-design.md).
 Plan: none.
 
 ### M15-1 Imported ink keeps pressure and OneNote's stroke flags
