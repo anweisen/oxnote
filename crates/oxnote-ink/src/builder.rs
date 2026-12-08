@@ -172,6 +172,7 @@ impl StrokeBuilder {
       tool: self.wet.style.tool,
       color: self.wet.style.color,
       width: self.wet.style.width,
+      fit_to_curve: false,
       points: out,
     })
   }

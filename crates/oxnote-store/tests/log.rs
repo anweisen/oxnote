@@ -279,6 +279,48 @@ mod snapshots {
     assert_eq!(reopened.notebook().pages().next().unwrap().background, Some(ruled()));
   }
 
+  fn remove_key(v: &mut serde_json::Value, key: &str) -> usize {
+    match v {
+      serde_json::Value::Object(m) => {
+        usize::from(m.remove(key).is_some()) + m.values_mut().map(|v| remove_key(v, key)).sum::<usize>()
+      }
+      serde_json::Value::Array(a) => a.iter_mut().map(|v| remove_key(v, key)).sum(),
+      _ => 0,
+    }
+  }
+
+  #[test]
+  fn format_2_snapshot_is_rebuilt() {
+    let mut a = replica(device(1));
+    let mut s = stroke(1.0);
+    s.fit_to_curve = true;
+    let block = ink_block(vec![s]);
+    let id = block.id;
+    a.apply(
+      vec![Op::CreateBlock {
+        page: PageId::new(),
+        pos: "a0".into(),
+        block,
+      }],
+      1,
+    )
+    .unwrap();
+    assert!(a.write_snapshot().unwrap());
+    // what a reader from before M15 wrote: format 2, the stroke flag skipped
+    let name = format!("{}.json", device(1));
+    let mut snap: serde_json::Value = serde_json::from_slice(&a.cache().unwrap().files()[&name]).unwrap();
+    assert_eq!(snap["format"], 3);
+    snap["format"] = 2.into();
+    assert_eq!(remove_key(&mut snap["state"], "fit_to_curve"), 1);
+    let mut cache = a.cache().unwrap().clone();
+    cache.put(&name, serde_json::to_vec(&snap).unwrap());
+    let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    let BlockContent::Ink(ink) = &reopened.state().blocks[&id].block.content else {
+      panic!("ink block");
+    };
+    assert!(ink.strokes[0].fit_to_curve);
+  }
+
   #[test]
   fn snapshot_plus_later_ops_equals_full_replay() {
     let mut a = replica(device(1));

@@ -95,6 +95,7 @@ mod tests {
       tool,
       color: Color::rgb(0, 0, 255),
       width: 2.0,
+      fit_to_curve: false,
       points,
     }
   }

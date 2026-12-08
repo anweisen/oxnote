@@ -10,7 +10,7 @@ Plan: [2026-12-08-m15-ink-fidelity.md](../plans/2026-12-08-m15-ink-fidelity.md).
 
 ### M15-1 Imported ink keeps pressure and OneNote's stroke flags
 
-Status: open. Moved from M9-6 (full text in git history of `milestones/m9-import-fidelity.md`, `c041eff`).
+Status: in progress (model and store: `Stroke.fit_to_curve`, snapshot format 3). Moved from M9-6 (full text in git history of `milestones/m9-import-fidelity.md`, `c041eff`).
 
 Problem: OneNote stores per-point pressure (and tilt) as extra path dimensions plus per-stroke flags (fit to curve,
 anti-aliased, ignore pressure, raster operation); `onenote_parser` exposes only x/y. Recon 2026-12-07: the private

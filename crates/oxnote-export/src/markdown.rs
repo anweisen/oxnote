@@ -402,6 +402,7 @@ mod tests {
           tool: InkTool::Pen,
           color: oxnote_core::Color::BLACK,
           width: 1.0,
+          fit_to_curve: false,
           points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(1.0, 1.0)],
         }],
       }),

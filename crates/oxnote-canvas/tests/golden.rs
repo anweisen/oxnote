@@ -264,6 +264,7 @@ fn stroke(tool: InkTool, color: Color, width: f32, points: Vec<InkPoint>) -> Str
     tool,
     color,
     width,
+    fit_to_curve: false,
     points,
   }
 }

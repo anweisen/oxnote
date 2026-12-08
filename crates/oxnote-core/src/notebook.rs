@@ -267,6 +267,7 @@ mod tests {
           tool: InkTool::Highlighter,
           color: Color::rgba(255, 255, 0, 128),
           width: 8.0,
+          fit_to_curve: false,
           points: vec![
             InkPoint::with_pressure(0.0, 0.0, 0.3),
             InkPoint::with_pressure(5.0, 1.0, 0.9),

@@ -34,6 +34,7 @@ fn main() {
       tool: InkTool::Pen,
       color: Color::BLACK,
       width: 1.5,
+      fit_to_curve: false,
       points,
     });
   }

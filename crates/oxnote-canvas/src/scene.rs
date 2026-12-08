@@ -1348,6 +1348,7 @@ mod tests {
           tool: InkTool::Highlighter,
           color: Color::rgb(255, 255, 0),
           width: 10.0,
+          fit_to_curve: false,
           points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(50.0, 0.0)],
         },
         Stroke {
@@ -1355,6 +1356,7 @@ mod tests {
           tool: InkTool::Pen,
           color: Color::BLACK,
           width: 2.0,
+          fit_to_curve: false,
           points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(10.0, 30.0)],
         },
       ],
@@ -1375,6 +1377,7 @@ mod tests {
       tool,
       color: Color::BLACK,
       width: 2.0,
+      fit_to_curve: false,
       points: (0..n).map(|i| InkPoint::new(i as f32, 0.0)).collect(),
     };
     let strokes = vec![s(InkTool::Pen, 4), s(InkTool::Highlighter, 3), s(InkTool::Pen, 1)];

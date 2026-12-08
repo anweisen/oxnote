@@ -438,6 +438,7 @@ mod tests {
           tool: InkTool::Pen,
           color: Color::rgb(0, 0, 255),
           width: 2.0,
+          fit_to_curve: false,
           points: vec![
             InkPoint::with_pressure(0.0, 0.0, 0.5),
             InkPoint::with_pressure(10.0, 10.0, 1.0),

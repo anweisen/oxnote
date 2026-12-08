@@ -105,7 +105,8 @@ One JSON object per line:
 
 Ink dominates real notebooks (an ink-heavy 540 MB OneNote section is 180k strokes), so a stroke's points are not a
 JSON object per point but one string per stroke. Everything else in a block or stroke (`id`, `tool`, `color`,
-`width`) is the core model's JSON; inline ink in text and table cells uses the same form, in log lines and snapshots.
+`width`, and `fit_to_curve`, written only when true and read as false when absent, M15) is the core model's JSON;
+inline ink in text and table cells uses the same form, in log lines and snapshots.
 
 ```json
 {"id":"...","tool":"pen","color":{"r":0,"g":0,"b":0,"a":255},"width":1.417323,"points":"AHG0AwAAAB0NHQ..."}
@@ -228,10 +229,12 @@ Conflict rules, all following from replay order:
   envelope; they still load, with both empty: conflicts with the ops they cover are not found, and a device's last
   clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
   does nothing.
-- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds).
-  A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
-  snapshot, so a snapshot of another format is ignored (warning) and the state is rebuilt from the logs. Bump it
-  whenever an op or field is added that an older reader would leave out of its snapshot.
+- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds),
+  3 since M15 (stroke `fit_to_curve`). A reader from before M9 skipped `set_page_background` and dropped
+  `create_page.background` while building its snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of
+  another format is ignored (warning) and the state is rebuilt from the logs. Bump it whenever an op or field is added
+  that an older reader would leave out of its snapshot (test `snapshot_format_reviewed_for_every_op_and_field` lists
+  `Op`, `Stroke` and `InkPoint`).
 - Snapshots stay in M2 (2026-12-04, measured in release on a Linux x86_64 dev machine): with compact strokes a
   snapshot of a freshly imported notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s;
   1.8 GB notebook: 0.67 s vs 0.73 s), because both parse the same amount of JSON. Their value grows with edit

@@ -64,6 +64,7 @@ impl PageCtx<'_> {
       },
       color: Color::rgba(r, g, b, alpha),
       width: if width > 0.0 { width } else { 1.0 },
+      fit_to_curve: false,
       points,
     })
   }

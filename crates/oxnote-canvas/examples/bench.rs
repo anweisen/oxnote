@@ -253,6 +253,7 @@ fn synthetic_page() -> Page {
       tool,
       color,
       width,
+      fit_to_curve: false,
       points,
     });
   }

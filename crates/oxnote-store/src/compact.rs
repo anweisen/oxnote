@@ -96,6 +96,8 @@ struct StrokeDef {
   tool: InkTool,
   color: Color,
   width: f32,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  fit_to_curve: bool,
   #[serde(with = "points")]
   points: Vec<InkPoint>,
 }
@@ -195,6 +197,7 @@ mod tests {
         tool: InkTool::Highlighter,
         color: Color::rgb(1, 2, 3),
         width: 2.5,
+        fit_to_curve: false,
         points,
       }],
     }
@@ -251,6 +254,40 @@ mod tests {
       "{s}"
     );
     assert_eq!(serde_json::from_str::<W>(&s).unwrap(), W(block));
+  }
+
+  #[test]
+  fn fit_to_curve_round_trips() {
+    let mut block = Block::new(
+      Point::new(0.0, 0.0),
+      BlockContent::Ink(ink(vec![InkPoint::new(1.0, 1.0)])),
+    );
+    let v = serde_json::to_value(W(block.clone())).unwrap();
+    assert!(v["content"]["strokes"][0].get("fit_to_curve").is_none(), "{v}");
+    let BlockContent::Ink(ink) = &mut block.content else {
+      unreachable!()
+    };
+    ink.strokes[0].fit_to_curve = true;
+    let v = serde_json::to_value(W(block.clone())).unwrap();
+    assert_eq!(v["content"]["strokes"][0]["fit_to_curve"], true);
+    assert_eq!(serde_json::from_value::<W>(v).unwrap(), W(block));
+  }
+
+  #[test]
+  fn old_stroke_json_loads_without_flag() {
+    let block = Block::new(
+      Point::new(0.0, 0.0),
+      BlockContent::Ink(ink(vec![InkPoint::new(1.0, 1.0)])),
+    );
+    let mut v = serde_json::to_value(W(block)).unwrap();
+    v["content"]["strokes"][0]
+      .as_object_mut()
+      .unwrap()
+      .remove("fit_to_curve");
+    let BlockContent::Ink(ink) = serde_json::from_value::<W>(v).unwrap().0.content else {
+      panic!("ink block");
+    };
+    assert!(!ink.strokes[0].fit_to_curve);
   }
 
   #[test]

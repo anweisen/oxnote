@@ -48,6 +48,9 @@ pub struct Stroke {
   pub color: Color,
   /// Nominal width in points at pressure 1.0.
   pub width: f32,
+  /// OneNote's fit-to-curve: drawn as a smooth curve through the points.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub fit_to_curve: bool,
   pub points: Vec<InkPoint>,
 }
 
@@ -192,6 +195,7 @@ mod tests {
       tool: InkTool::Pen,
       color: Color::BLACK,
       width: 1.0,
+      fit_to_curve: false,
       points: pts.iter().map(|&(x, y)| InkPoint::new(x, y)).collect(),
     };
     let mut ink = InkContent {

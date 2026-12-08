@@ -405,6 +405,7 @@ fn read_only_rejects_edits() {
     tool: InkTool::Pen,
     color: oxnote_core::Color::BLACK,
     width: 2.0,
+    fit_to_curve: false,
     points: vec![
       oxnote_core::InkPoint::new(0.0, 0.0),
       oxnote_core::InkPoint::new(10.0, 0.0),

@@ -219,9 +219,27 @@ mod tests {
     out
   }
 
-  /// The op list `SNAPSHOT_FORMAT` was last reviewed against.
-  const REVIEWED: (u32, &str) = (
-    2,
+  /// Fields of the named structs as declared in `src`, one struct per line.
+  fn struct_fields(src: &str, names: &[&str]) -> String {
+    let mut out = Vec::new();
+    for name in names {
+      let body = src
+        .split(&format!("pub struct {name} {{\n"))
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .unwrap_or_else(|| panic!("struct {name}"));
+      let fields = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("  pub ")?.split_once(':').map(|(f, _)| f))
+        .collect::<Vec<_>>();
+      out.push(format!("{name}: {}", fields.join(" ")));
+    }
+    out.join("\n")
+  }
+
+  /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
+  const REVIEWED: (u32, &str, &str) = (
+    3,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -239,15 +257,21 @@ mod tests {
      TextUpdate: block update\n\
      AddAsset: asset\n\
      PutDocument: document",
+    "Stroke: id tool color width fit_to_curve points\n\
+     InkPoint: x y pressure tilt azimuth t_ms",
   );
 
   #[test]
   fn snapshot_format_reviewed_for_every_op_and_field() {
     assert_eq!(
-      (crate::SNAPSHOT_FORMAT, op_fields().as_str()),
+      (
+        crate::SNAPSHOT_FORMAT,
+        op_fields().as_str(),
+        struct_fields(include_str!("../../oxnote-core/src/ink.rs"), &["Stroke", "InkPoint"]).as_str(),
+      ),
       REVIEWED,
-      "Op changed: a reader that skips the new op or field builds snapshots without it, so bump SNAPSHOT_FORMAT \
-       (store.rs; CLAUDE.md gotcha) unless replay is unaffected, then update REVIEWED"
+      "Op, Stroke or InkPoint changed: a reader that skips the new op or field builds snapshots without it, so bump \
+       SNAPSHOT_FORMAT (store.rs; CLAUDE.md gotcha) unless replay is unaffected, then update REVIEWED"
     );
   }
 
