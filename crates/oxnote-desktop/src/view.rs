@@ -36,6 +36,14 @@ impl ViewState {
     }
   }
 
+  /// How a page opens, like OneNote: zoom 1 with the page origin at the top-left corner.
+  pub fn start(bounds: Option<Rect>) -> Self {
+    Self {
+      zoom: 1.0,
+      origin: oxnote_canvas::start_origin(bounds),
+    }
+  }
+
   /// Moves the content by `(dx, dy)` physical pixels.
   pub fn pan(&mut self, dx: f32, dy: f32, scale: f32) {
     let k = scale * self.zoom;
@@ -76,6 +84,14 @@ mod tests {
       ViewState::fit_width(Some(Rect::new(0.0, 0.0, 10.0, 10.0)), 800.0, 1.0).zoom,
       1.0
     );
+  }
+
+  #[test]
+  fn pages_open_at_100_percent() {
+    // a page wider than the window still opens at zoom 1, not fitted to the width
+    let v = ViewState::start(Some(Rect::new(26.0, 15.6, 1300.0, 900.0)));
+    assert_eq!((v.zoom, v.origin), (1.0, Point::ZERO));
+    assert_eq!(ViewState::start(None).zoom, 1.0);
   }
 
   #[test]

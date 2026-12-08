@@ -110,8 +110,8 @@ struct Viewer {
   tool: Option<Tool>,
   /// A left-button gesture is going to the editor.
   inking: bool,
-  /// Fit the page to the width when the prepared page arrives (page switch, not an edit).
-  refit: bool,
+  /// Show the page at 100 % from its origin when the prepared page arrives (page switch, not an edit).
+  reset_view: bool,
   /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
   since_prepare: Vec<StrokeEvent>,
   tick_scheduled: bool,
@@ -235,7 +235,7 @@ impl Viewer {
   /// Shows `page` once it is prepared; the current page stays visible until then.
   fn select(&mut self, page: Option<PageRef>, cx: &mut Context<Self>) {
     self.selected = page;
-    self.refit = true;
+    self.reset_view = true;
     self.since_prepare.clear();
     if let (Some(doc), Some(r)) = (&mut self.doc, &self.selected)
       && let Some(id) = tree::page(&doc.notebook, r).map(|p| p.id)
@@ -338,7 +338,6 @@ impl Viewer {
 
   /// Called from the canvas element's paint: uploads a new page, then lets the host show the canvas.
   fn paint_canvas(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-    let resized = bounds.size != self.canvas_bounds.size;
     self.canvas_bounds = bounds;
     let t0 = Instant::now();
     if let Some(title) = self.title.take() {
@@ -371,11 +370,9 @@ impl Viewer {
       if let (Some(doc), Some(rects)) = (&mut self.doc, rects) {
         doc.editor.set_block_bounds(rects);
       }
-      if std::mem::take(&mut self.refit) {
-        self.fit_width(window);
+      if std::mem::take(&mut self.reset_view) {
+        self.view = ViewState::start(self.page_bounds);
       }
-    } else if resized && self.view == ViewState::default() {
-      self.fit_width(window);
     }
     let scale = window.scale_factor();
     let view = View {
@@ -1482,7 +1479,7 @@ pub fn run(mut opts: Options) {
               pdf_tiles: PdfTiles::default(),
               tool: opts.pen.then_some(Tool::Pen),
               inking: false,
-              refit: false,
+              reset_view: false,
               since_prepare: Vec::new(),
               tick_scheduled: false,
               watch: 0,

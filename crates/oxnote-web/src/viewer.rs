@@ -1,6 +1,6 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
-use oxnote_canvas::{Canvas, CanvasOptions, View};
+use oxnote_canvas::{Canvas, CanvasOptions, HeaderDate, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Device, InputRouter, Route, TouchMode};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
@@ -44,13 +44,23 @@ extern "C" {
   type Date;
   #[wasm_bindgen(constructor)]
   fn new(ms: f64) -> Date;
-  #[wasm_bindgen(method, js_name = getTimezoneOffset)]
-  fn timezone_offset(this: &Date) -> f64;
+  #[wasm_bindgen(method, js_name = toLocaleDateString)]
+  fn to_locale_date_string(this: &Date, locales: &JsValue, options: &JsValue) -> String;
+  #[wasm_bindgen(method, js_name = toLocaleTimeString)]
+  fn to_locale_time_string(this: &Date, locales: &JsValue, options: &JsValue) -> String;
+  #[wasm_bindgen(js_namespace = JSON, js_name = parse)]
+  fn json_parse(text: &str) -> JsValue;
 }
 
-/// The browser's offset from UTC at `unix_ms` in minutes (JS counts the other way round), daylight saving included.
-fn local_offset(unix_ms: i64) -> i32 {
-  -Date::new(unix_ms as f64).timezone_offset() as i32
+/// The page header's date in the browser's locale and time zone: the long date and the short time.
+fn format_header_date(created_ms: i64) -> HeaderDate {
+  let date = Date::new(created_ms as f64);
+  let long = json_parse(r#"{"weekday":"long","year":"numeric","month":"long","day":"numeric"}"#);
+  let short = json_parse(r#"{"hour":"2-digit","minute":"2-digit"}"#);
+  HeaderDate {
+    date: date.to_locale_date_string(&JsValue::UNDEFINED, &long),
+    time: date.to_locale_time_string(&JsValue::UNDEFINED, &short),
+  }
 }
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -145,7 +155,7 @@ impl Viewer {
       config.format,
       CanvasOptions {
         system_fonts: false,
-        utc_offset: local_offset,
+        header_date: format_header_date,
       },
     );
     Ok(Viewer {
@@ -223,7 +233,7 @@ impl Viewer {
       return;
     }
     self.prepare();
-    self.fit_width();
+    self.view.show_start(self.bounds);
   }
 
   /// The sync status of a notebook folder as JSON `{summary, problems, lines: [{level, text}]}` (`level`: `ok`,

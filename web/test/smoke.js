@@ -215,8 +215,10 @@ async function settle(page) {
   await page.waitForTimeout(1000);
 }
 
-// zooms into the top PDF page of the test notebook (inserted at 700,40, right of the text); its inked share then
+// zooms into the top PDF page of the test notebook (inserted at 700,40, right of the text) from the fitted view;
+// its inked share then
 async function zoomToPdf(page) {
+  await page.click("#fit");
   await wheelZoom(page, 0.78, 0.2, -300);
   await settle(page);
   return inked(page);
@@ -268,6 +270,8 @@ server.listen(0, async () => {
 
     await pickFolder(page, notebook);
     check(/pages/.test(await page.textContent("#status")), "notebook folder opens");
+    const startZoom = await page.evaluate(() => window.oxnote.viewer().zoom());
+    check(startZoom === 1, `a page opens at 100 % like OneNote, not fitted to the width (zoom ${startZoom})`);
 
     // PDF tiles come from the worker, and the PDF page looks as with inline tiles
     check((await page.evaluate(() => window.oxnote.pdfMode())) === "worker", "PDF tiles render in a worker");
@@ -318,6 +322,8 @@ server.listen(0, async () => {
     check(await page.isDisabled("#save"), "save is disabled after saving");
     check((await page.evaluate(() => window.oxnote.viewer().changed_files())).length === 0, "nothing left to save");
     await pickFolder(page, notebook); // the stub folder now holds the saved log
+    await page.click("#fit"); // the view the stroke was drawn in
+    await page.waitForTimeout(500);
     const reopened = await inked(page);
     check(reopened >= after * 0.9, "the saved stroke is there after reopening the folder");
     check(reopened > before, `reopened page has more ink than before the stroke (${(reopened * 100).toFixed(2)} %)`);

@@ -111,7 +111,11 @@ out whether they are misplaced and fix if so, with a synthetic fixture.
 
 ### M9-5 Page header and overall look still differ from OneNote
 
-Status: open.
+Status: in progress (oracle sizes applied; Windows side-by-side check pending).
+
+Done so far (2026-12-08): pages open at 100 % on desktop and web (Fit width stays a button); the header uses the
+measured OneNote numbers (P2 page 1.1, PageTitle QuickStyle) and draws the long localized date with the time set
+apart (Windows and web from the system or browser locale, English in UTC elsewhere); golden `page_header`.
 
 Report (user, side-by-side of P2 page 1.1, OneNote vs desktop release on Windows at 125 % display scale, 2026-12-05):
 content positions match (ink, images and text keep the same proportions to each other), but the page as a whole

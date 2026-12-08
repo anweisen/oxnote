@@ -93,7 +93,7 @@ const DEFAULT: Tolerance = Tolerance {
 const WHITE: [u8; 4] = [255; 4];
 /// The page header rule: its colour and top in page points (`header::RULE_COLOR`, `header::RULE_Y` in the canvas).
 const RULE_COLOR: [u8; 3] = [138, 136, 134];
-const RULE_Y: f32 = 40.0;
+const RULE_Y: f32 = 43.5;
 
 fn golden(name: &str) -> (PathBuf, image::RgbaImage) {
   let path = golden_dir().join(format!("{name}.png"));

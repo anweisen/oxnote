@@ -1,59 +1,117 @@
-//! The page header OneNote draws above the content: the page title, a thin rule under it and the created date.
+//! The page header OneNote draws above the content: the page title, a thin rule under it and the created date with
+//! the time set apart.
 //!
-//! Positions are in page points, measured on a OneNote render of an imported page (title at the default title
-//! offset, 0 half inches, which OneNote shows at the same 0.5 in left margin as a default outline). Imported content
-//! already sits below this area, so the header never moves blocks.
+//! Positions are in page points, measured at 100 % on a OneNote page whose title uses the PageTitle QuickStyle (title at
+//! the default offset, the 0.5 in left margin of a default outline). Text is placed by its baseline, so the installed
+//! font and the bundled fallback sit on the same line. Imported content already sits below this area, so the header
+//! never moves blocks.
 
 use oxnote_core::{Color, Point, Rect};
 
-/// Left edge of the title and date text: OneNote's default outline margin of 0.5 in.
+/// Left edge of the title text: OneNote's default outline margin of 0.5 in.
 pub const LEFT: f32 = 36.0;
-/// Top of the title's line box; puts its baseline at about 32 pt like OneNote's.
-pub const TITLE_TOP: f32 = 12.0;
-/// OneNote's default title font is 20 pt Calibri Light.
+pub const TITLE_BASELINE: f32 = 35.6;
+/// OneNote's PageTitle style: 20 pt Calibri Light.
 pub const TITLE_SIZE: f32 = 20.0;
 pub const TITLE_FONT: &str = "Calibri Light";
 /// Top of the rule under the title.
-pub const RULE_Y: f32 = 40.0;
+pub const RULE_Y: f32 = 43.5;
 /// 1 px at 100 % zoom.
 pub const RULE_HEIGHT: f32 = 0.75;
 /// The rule starts this far left of the title text and ends this far right of it.
-pub const RULE_LEAD: f32 = 10.0;
-pub const RULE_TAIL: f32 = 43.0;
-/// OneNote's minimum title outline width (4.5 half inches).
-pub const RULE_MIN_WIDTH: f32 = 162.0;
-/// Top of the date line's box; puts its baseline at about 51 pt.
-pub const DATE_TOP: f32 = 41.0;
-pub const DATE_SIZE: f32 = 10.0;
-pub const DATE_FONT: &str = "Calibri";
+pub const RULE_LEAD: f32 = 9.0;
+pub const RULE_TAIL: f32 = 43.5;
+pub const RULE_MIN_WIDTH: f32 = 216.0;
+pub const DATE_LEFT: f32 = 36.75;
+pub const DATE_BASELINE: f32 = RULE_Y + 10.9;
+pub const DATE_SIZE: f32 = 9.0;
+pub const DATE_FONT: &str = "Segoe UI";
+/// The time starts this far after the end of the date.
+pub const TIME_GAP: f32 = 25.0;
 
 pub const TITLE_COLOR: Color = Color::rgb(0, 0, 0);
 pub const RULE_COLOR: Color = Color::rgb(138, 136, 134);
 pub const DATE_COLOR: Color = Color::rgb(118, 118, 118);
 
-/// Where the header's parts go for a title `title_width` points wide.
+/// A page's created time as the header shows it: the long date and the time, drawn apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderDate {
+  pub date: String,
+  pub time: String,
+}
+
+/// Formats a created time (Unix ms) for the header; hosts pass one that follows the user's locale and time zone.
+pub type HeaderDateFormat = fn(created_ms: i64) -> HeaderDate;
+
+/// A laid-out line of header text: its width and the distance from its box top to its baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Line {
+  pub width: f32,
+  pub baseline: f32,
+}
+
+/// Where the header's parts go (text positions are box tops).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeaderLayout {
   pub title: Point,
   pub rule: Rect,
-  pub date: Point,
 }
 
-pub fn layout(title_width: f32) -> HeaderLayout {
-  let width = (title_width.max(0.0) + RULE_LEAD + RULE_TAIL).max(RULE_MIN_WIDTH);
+pub fn layout(title: Line) -> HeaderLayout {
+  let width = (title.width.max(0.0) + RULE_LEAD + RULE_TAIL).max(RULE_MIN_WIDTH);
   HeaderLayout {
-    title: Point::new(LEFT, TITLE_TOP),
+    title: Point::new(LEFT, TITLE_BASELINE - title.baseline),
     rule: Rect::new(LEFT - RULE_LEAD, RULE_Y, width, RULE_HEIGHT),
-    date: Point::new(LEFT, DATE_TOP),
   }
 }
 
-/// `YYYY-MM-DD HH:MM` at `offset_minutes` from UTC: locale-independent until the header is localized.
-pub fn format_date(unix_ms: i64, offset_minutes: i32) -> String {
-  let secs = unix_ms.div_euclid(1000) + i64::from(offset_minutes) * 60;
+/// Box tops of the date and the time, whose line is `time_baseline` from its top to its baseline.
+pub fn date_layout(date: Line, time_baseline: f32) -> (Point, Point) {
+  (
+    Point::new(DATE_LEFT, DATE_BASELINE - date.baseline),
+    Point::new(
+      DATE_LEFT + date.width.max(0.0) + TIME_GAP,
+      DATE_BASELINE - time_baseline,
+    ),
+  )
+}
+
+const WEEKDAYS: [&str; 7] = [
+  "Monday",
+  "Tuesday",
+  "Wednesday",
+  "Thursday",
+  "Friday",
+  "Saturday",
+  "Sunday",
+];
+const MONTHS: [&str; 12] = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+/// English long date and 24-hour time in UTC ("Tuesday, 16 September 2025", "14:05"): hosts without a locale source
+/// (Linux, macOS, `oxnote render`) and the golden tests.
+pub fn format_header_date(created_ms: i64) -> HeaderDate {
+  let secs = created_ms.div_euclid(1000);
   let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
   let (y, m, d) = civil_from_days(days);
-  format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, rem % 3600 / 60)
+  // 1970-01-01 was a Thursday
+  let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
+  HeaderDate {
+    date: format!("{weekday}, {d} {} {y}", MONTHS[m as usize - 1]),
+    time: format!("{:02}:{:02}", rem / 3600, rem % 3600 / 60),
+  }
 }
 
 /// Proleptic Gregorian date of a day count since 1970-01-01 (Howard Hinnant's algorithm).
@@ -73,32 +131,59 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 mod tests {
   use super::*;
 
+  fn line(width: f32, baseline: f32) -> Line {
+    Line { width, baseline }
+  }
+
   #[test]
   fn layout_positions() {
-    let l = layout(270.0);
-    assert_eq!(l.title, Point::new(36.0, 12.0));
-    assert_eq!(l.date, Point::new(36.0, 41.0));
-    // measured on OneNote: the rule runs from 10 pt left of the title to 43 pt past its end
-    assert_eq!(l.rule, Rect::new(26.0, 40.0, 323.0, 0.75));
-    assert!(l.rule.bottom() <= l.date.y);
+    let l = layout(line(270.0, 20.0));
+    // the title's baseline lands on OneNote's whatever the font's ascent
+    assert_eq!(l.title.x, 36.0);
+    assert!((l.title.y + 20.0 - 35.6).abs() < 1e-4);
+    assert_eq!(layout(line(270.0, 24.0)).title.y + 24.0, l.title.y + 20.0);
+    // measured on OneNote: the rule runs from 9 pt left of the title to 43.5 pt past its end
+    assert_eq!(l.rule, Rect::new(27.0, 43.5, 322.5, 0.75));
   }
 
   #[test]
   fn short_title_gets_the_minimum_rule() {
-    assert_eq!(layout(20.0).rule.size.width, RULE_MIN_WIDTH);
-    assert_eq!(layout(-5.0).rule.size.width, RULE_MIN_WIDTH);
+    assert_eq!(layout(line(20.0, 20.0)).rule.size.width, RULE_MIN_WIDTH);
+    assert_eq!(layout(line(-5.0, 20.0)).rule.size.width, RULE_MIN_WIDTH);
   }
 
   #[test]
-  fn dates() {
-    assert_eq!(format_date(0, 0), "1970-01-01 00:00");
-    // a sample page created on 16 Sep 2025, 10:50 CEST
-    assert_eq!(format_date(1_758_012_645_000, 0), "2025-09-16 08:50");
-    assert_eq!(format_date(951_782_400_000, 0), "2000-02-29 00:00");
-    assert_eq!(format_date(-1, 0), "1969-12-31 23:59");
-    // the same page in CEST (UTC+2), as OneNote shows it; offsets carry across midnight both ways
-    assert_eq!(format_date(1_758_012_645_000, 120), "2025-09-16 10:50");
-    assert_eq!(format_date(0, -90), "1969-12-31 22:30");
-    assert_eq!(format_date(1_758_065_400_000, 60), "2025-09-17 00:30");
+  fn date_baseline_under_the_rule_and_time_set_apart() {
+    let (date, time) = date_layout(line(120.0, 10.0), 10.0);
+    assert_eq!(date.x, 36.75);
+    assert!((date.y + 10.0 - (43.5 + 10.9)).abs() < 1e-4);
+    assert_eq!(time, Point::new(36.75 + 120.0 + 25.0, date.y));
+    assert!(date.y > RULE_Y, "the date line starts below the rule");
+  }
+
+  fn english(ms: i64) -> (String, String) {
+    let d = format_header_date(ms);
+    (d.date, d.time)
+  }
+
+  #[test]
+  fn english_long_dates() {
+    // a sample page created on 16 Sep 2025, 08:50 UTC
+    assert_eq!(
+      english(1_758_012_645_000),
+      ("Tuesday, 16 September 2025".into(), "08:50".into())
+    );
+    assert_eq!(english(0), ("Thursday, 1 January 1970".into(), "00:00".into()));
+    assert_eq!(english(-1), ("Wednesday, 31 December 1969".into(), "23:59".into()));
+    assert_eq!(
+      english(951_782_400_000),
+      ("Tuesday, 29 February 2000".into(), "00:00".into())
+    );
+    // the last millisecond of year 9999
+    assert_eq!(
+      english(253_402_300_799_999),
+      ("Friday, 31 December 9999".into(), "23:59".into())
+    );
+    assert_eq!(english(1_758_031_500_000).1, "14:05");
   }
 }

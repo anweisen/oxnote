@@ -22,10 +22,11 @@ use oxnote_core::{
   StrokeId, TextItem,
 };
 
+pub use header::{HeaderDate, HeaderDateFormat, format_header_date};
 pub use images::{MAX_IMAGE_PIXELS, MAX_TEXTURE_SIDE, image_size};
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use scene::resolve_origins;
-pub use view::{PX_PER_PT, View};
+pub use view::{PX_PER_PT, View, start_origin};
 
 use crate::fonts::Fonts;
 use crate::images::Decoded;
@@ -39,23 +40,16 @@ pub struct CanvasOptions {
   /// Use installed fonts for families a page names. Without, all text uses the bundled Noto Sans, which makes
   /// rendering identical on every machine (golden tests). Always off on the web.
   pub system_fonts: bool,
-  /// Minutes to add to UTC to get local time at a given Unix time in ms, for the page header's date. Hosts that know
-  /// the time zone set it; the default is UTC.
-  pub utc_offset: UtcOffset,
-}
-
-/// Local time offset from UTC in minutes at Unix time `unix_ms`, so daylight saving follows the date shown.
-pub type UtcOffset = fn(unix_ms: i64) -> i32;
-
-fn utc(_: i64) -> i32 {
-  0
+  /// Formats the page header's created date. Hosts that know the user's locale and time zone set it; the default is
+  /// [`format_header_date`] (English, UTC).
+  pub header_date: HeaderDateFormat,
 }
 
 impl Default for CanvasOptions {
   fn default() -> Self {
     Self {
       system_fonts: !cfg!(target_arch = "wasm32"),
-      utc_offset: utc,
+      header_date: format_header_date,
     }
   }
 }
@@ -112,7 +106,7 @@ impl Canvas {
       prep: Prep {
         max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
         srgb: format.is_srgb(),
-        utc_offset: options.utc_offset,
+        header_date: options.header_date,
       },
       scene: None,
       added: Vec::new(),
@@ -432,7 +426,7 @@ impl PreparedPage {
 struct Prep {
   max_side: u32,
   srgb: bool,
-  utc_offset: UtcOffset,
+  header_date: HeaderDateFormat,
 }
 
 fn prepare(
@@ -487,7 +481,7 @@ fn prepare(
     );
     decoded.push(d.clone());
   }
-  let scene = Scene::build(page, notebook, fonts, &infos, prep.utc_offset);
+  let scene = Scene::build(page, notebook, fonts, &infos, prep.header_date);
   PreparedPage {
     scene,
     decoded,
@@ -742,7 +736,7 @@ mod tests {
     let prep = Prep {
       max_side: MAX_TEXTURE_SIDE,
       srgb: true,
-      utc_offset: utc,
+      header_date: format_header_date,
     };
     prepare(fonts, prep, page, nb, store, cache)
   }

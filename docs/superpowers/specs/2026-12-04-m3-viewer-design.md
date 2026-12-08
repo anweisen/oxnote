@@ -90,19 +90,21 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   italic (the letters carry their own style). It covered every math codepoint in the fixtures and two real notebooks;
   still uncovered there: emoji, Tamil and Hangul (no fallback font bundled for those).
 - **Files:** an icon box with the file name.
-- **Page header** (2026-12-05, M9-1, `oxnote-canvas/src/header.rs`): every page with a non-empty title gets
-  OneNote's header, drawn by the canvas from `Page::title` and `Page::created_ms`, not stored as a block and not
-  editable. Measured on a OneNote render of an imported page (title offset 0 half inches, the default; 1 cm grid =
-  37 px gave 1.31 px/pt): title in 20 pt Calibri Light (bundled Noto Sans when not installed), black, left edge at
-  36 pt (0.5 in, the default outline margin), line box top 12 pt (baseline about 32 pt); a 0.75 pt (1 px) rule
-  `#8A8886` at y 40 pt from 10 pt left of the title to 43 pt past its end, at least 162 pt wide (OneNote's minimum
-  title outline width, 4.5 half inches); the created date in 10 pt Calibri `#767676`, line box top 41 pt. Imported
-  content starts below this area (about 77 pt on real pages), so nothing moves. Date format `YYYY-MM-DD HH:MM`,
-  locale-independent (OneNote shows a localized long date; later work), in local time from
-  `CanvasOptions::utc_offset` (`fn(unix_ms) -> minutes`, default UTC, so golden tests are deterministic): the web
-  viewer asks the browser (`Date.getTimezoneOffset` at the page's date), the Windows desktop asks Windows
-  (`SystemTimeToTzSpecificLocalTime`, daylight saving of the page's date). Known gap: the Linux and macOS desktop and
-  `oxnote render` show UTC (no time zone source without a new dependency). Pages without a title keep an empty
+- **Page header** (2026-12-05, M9-1; numbers and date format revised 2026-12-08, M9-5; `oxnote-canvas/src/header.rs`):
+  every page with a non-empty title gets OneNote's header, drawn by the canvas from `Page::title` and
+  `Page::created_ms`, not stored as a block and not editable. Measured at 100 % on a real OneNote page whose title uses
+  the PageTitle QuickStyle: title in 20 pt Calibri Light (bundled Noto Sans when not installed), black, left edge at
+  36 pt (0.5 in, the default outline margin), baseline 35.6 pt; a 0.75 pt (1 px) rule `#8A8886` with its top at
+  43.5 pt from 9 pt left of the title to 43.5 pt past its end, at least 216 pt wide; the created date in 9 pt Segoe UI
+  (Noto Sans when not installed) `#767676` at x 36.75 pt, baseline 10.9 pt below the rule, and the time in the same
+  style 25 pt after the end of the date. Text is placed by its baseline, so installed and fallback fonts sit on the same
+  line. Imported content starts below this area (about 77 pt on real pages), so nothing moves. Date format: the host's
+  `CanvasOptions::header_date` (`fn(created_ms) -> HeaderDate { date, time }`): the Windows desktop asks Windows
+  (`GetDateFormatEx` long date and `GetTimeFormatEx` without seconds, user locale, local time with the daylight saving
+  of the page's date), the web viewer the browser (`toLocaleDateString` with weekday, day, long month and year,
+  `toLocaleTimeString` with 2-digit hour and minute). Default and the Linux and macOS desktop and `oxnote render`:
+  English in UTC, "Tuesday, 16 September 2025" and "14:05" (no locale or time zone source without a new dependency),
+  so golden tests are deterministic. Pages without a title keep an empty
   `Page::title` (the importer stores no placeholder) and draw no header; lists and exports show
   `Page::display_title()`, "Untitled". The header counts in the page bounds (`oxnote render`, fit to page).
 - No tile cache in M3: measured 200k segments in 3.8 ms GPU on an iGPU, re-rendered only on view change. Revisit if a

@@ -15,10 +15,10 @@ pub use child::ChildWindowHost;
 use oxnote_canvas::View;
 pub use readback::ReadbackHost;
 
-/// Canvas options of every host: system fonts and the local time zone for the page header.
+/// Canvas options of every host: system fonts and the page header date in the user's locale and time zone.
 fn canvas_options() -> CanvasOptions {
   CanvasOptions {
-    utc_offset: crate::local_time::utc_offset,
+    header_date: crate::header_date::format_header_date,
     ..Default::default()
   }
 }

@@ -77,6 +77,18 @@ impl View {
     }
     self.origin = Point::new(bounds.origin.x - margin_pt, bounds.origin.y - margin_pt);
   }
+
+  /// How a page opens, like OneNote: zoom 1 with the page origin at the top-left corner (see [`start_origin`]).
+  pub fn show_start(&mut self, bounds: Option<Rect>) {
+    self.zoom = 1.0;
+    self.origin = start_origin(bounds);
+  }
+}
+
+/// The page point a page opens with at its top-left corner: the page origin, moved up or left to content that lies
+/// above or left of it.
+pub fn start_origin(bounds: Option<Rect>) -> Point {
+  bounds.map_or(Point::ZERO, |b| Point::new(b.origin.x.min(0.0), b.origin.y.min(0.0)))
 }
 
 #[cfg(test)]
@@ -118,5 +130,19 @@ mod tests {
     v.fit_width(Rect::new(100.0, 50.0, 480.0, 900.0), 10.0);
     assert!(close(v.to_px(Point::new(90.0, 40.0)), Point::ZERO));
     assert!((v.to_px(Point::new(590.0, 0.0)).x - 1000.0).abs() < 1e-2);
+  }
+
+  #[test]
+  fn pages_open_at_100_percent_from_the_page_origin() {
+    let mut v = View::new((1000, 500), 1.25);
+    v.zoom = 0.4;
+    v.origin = Point::new(80.0, 30.0);
+    v.show_start(Some(Rect::new(26.0, 15.6, 1300.0, 900.0)));
+    assert_eq!((v.zoom, v.origin), (1.0, Point::ZERO));
+    // content above or left of the origin stays in view
+    v.show_start(Some(Rect::new(-50.0, 10.0, 100.0, 100.0)));
+    assert_eq!(v.origin, Point::new(-50.0, 0.0));
+    v.show_start(None);
+    assert_eq!((v.zoom, v.origin), (1.0, Point::ZERO));
   }
 }

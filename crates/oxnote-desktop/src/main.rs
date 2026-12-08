@@ -11,11 +11,11 @@ mod clock;
 mod automation;
 #[cfg(gui)]
 mod gpu;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod header_date;
 #[cfg(gui)]
 mod host;
 mod load;
-#[cfg_attr(not(gui), allow(dead_code))]
-mod local_time;
 #[cfg(gui)]
 mod pdf_tiles;
 // the queue is fed by the Windows child window only; `PenEvent` also comes from the automation channel
