@@ -174,9 +174,10 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 Page background (M9-2, `oxnote_core::PageBackground`, fields after OneNote's `PageSettings` XML): `{color?, lines?}`,
 `lines = {horizontal?, vertical?, margin?}`, `horizontal`/`vertical` = `{spacing (pt), color}`, `margin = {color}`.
 Absent `color` is OneNote's "automatic", absent `lines` hidden rule lines; horizontal alone is ruled paper, both a
-grid. The line origin and the margin line's x are not stored (OneNote has no per-page value; the canvas uses
-(36, 17.25) pt). A reader from before M9 ignores `create_page.background` and skips `set_page_background` as an
-unknown op. `set_page_background` is last writer wins; the conflict report names its field `background`.
+grid. The line origin and the margin line's x are not stored: (36, 17.25) pt from the page top-left, measured on
+screen in OneNote 2026-12-08, not stored in `.one`; the canvas uses them as constants. A reader from before M9
+ignores `create_page.background` and skips `set_page_background` as an unknown op (see the snapshot format below).
+`set_page_background` is last writer wins; the conflict report names its field `background`.
 
 Optional fields that can be cleared (`color`, `size`, `anchor`, `update_entry.parent`) use `null` to clear and absence
 to keep. A create for an id that exists replaces that item's fields (so re-importing is idempotent); a create for a
@@ -227,6 +228,10 @@ Conflict rules, all following from replay order:
   envelope; they still load, with both empty: conflicts with the ops they cover are not found, and a device's last
   clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
   does nothing.
+- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds).
+  A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
+  snapshot, so a snapshot of another format is ignored (warning) and the state is rebuilt from the logs. Bump it
+  whenever an op or field is added that an older reader would leave out of its snapshot.
 - Snapshots stay in M2 (2026-12-04, measured in release on a Linux x86_64 dev machine): with compact strokes a
   snapshot of a freshly imported notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s;
   1.8 GB notebook: 0.67 s vs 0.73 s), because both parse the same amount of JSON. Their value grows with edit

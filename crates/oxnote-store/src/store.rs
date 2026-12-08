@@ -19,6 +19,9 @@ use crate::storage::{MemoryStorage, Storage};
 
 /// Version of the folder layout in `oxnote.json`.
 pub const FOLDER_FORMAT: u32 = 1;
+/// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
+/// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9).
+pub const SNAPSHOT_FORMAT: u32 = 2;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 const HEADER: &str = "oxnote.json";
@@ -573,7 +576,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Ok(false);
     };
     let snap = SnapshotRef {
-      format: FOLDER_FORMAT,
+      format: SNAPSHOT_FORMAT,
       notebook: self.notebook,
       last: self.last,
       clock: self.clock,
@@ -604,7 +607,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         continue;
       };
       match serde_json::from_slice::<Snapshot>(&data) {
-        Ok(s) if s.format == FOLDER_FORMAT && s.notebook == self.notebook => {
+        Ok(s) if s.format == SNAPSHOT_FORMAT && s.notebook == self.notebook => {
           // a snapshot of a different copy of this notebook (or of a folder that lost data) does not fit
           if let Some(seg) = self.first_unfit_segment(&s.segments)? {
             self.event(&path, &format!("does not match {seg} in this folder, ignored"));

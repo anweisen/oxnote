@@ -246,6 +246,40 @@ mod snapshots {
   use super::*;
 
   #[test]
+  fn snapshot_from_before_page_backgrounds_is_rebuilt_from_the_logs() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    let p = PageId::new();
+    a.apply(
+      vec![
+        create_section(s, "a0", "s"),
+        create_page(p, s, "a0", "ruled"),
+        Op::SetPageBackground {
+          page: p,
+          background: Some(ruled()),
+        },
+      ],
+      1,
+    )
+    .unwrap();
+    assert!(a.write_snapshot().unwrap());
+    // what a reader from before M9 wrote: format 1, the op skipped, so the page has no background
+    let name = format!("{}.json", device(1));
+    let mut snap: serde_json::Value = serde_json::from_slice(&a.cache().unwrap().files()[&name]).unwrap();
+    assert_eq!(snap["format"], oxnote_store::SNAPSHOT_FORMAT);
+    snap["format"] = 1.into();
+    snap["state"]["pages"][p.0.to_string()]
+      .as_object_mut()
+      .unwrap()
+      .remove("background")
+      .unwrap();
+    let mut cache = a.cache().unwrap().clone();
+    cache.put(&name, serde_json::to_vec(&snap).unwrap());
+    let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert_eq!(reopened.notebook().pages().next().unwrap().background, Some(ruled()));
+  }
+
+  #[test]
   fn snapshot_plus_later_ops_equals_full_replay() {
     let mut a = replica(device(1));
     let s = SectionId::new();
