@@ -146,7 +146,10 @@ numbers) is in the repo (`testdata/page-backgrounds.*`) or the SDD workspace; th
   ruled page with a stroke on a line) at 100 % and 25 %.
 - [ ] Web renders it too (shared code; browser test opens a synthetic page with a grid). Commit, push, CI green.
 
-### Task 7: Background import via upstream (M9-2)
+### Task 7: Background import via upstream (M9-2), moved to M15-5
+
+Moved 2026-12-08 to [M15-5](../milestones/m15-ink-fidelity.md#m15-5-page-backgrounds-imported-from-one): blocked until
+the user provides a publishable `.one` under a neutral author name. M9-2 closes on model, canvas and evidence.
 
 **Files:** fork `anweisen/onenote.rs` branch `page-background`; later `crates/oxnote-import-one/` and its tests.
 
@@ -158,7 +161,7 @@ notice at the top of the PR body (memory `topics/upstream-contributing.md`), prw
   XML; tests and snapshots there.
 - [ ] Once merged: pin that upstream commit (git pin rule in `CLAUDE.md`), importer maps it to `PageBackground`;
   importer test on `testdata/page-backgrounds.one` for every page; probe snapshot; local P1/P2 check (grids found).
-- [ ] If not merged when Task 8 starts: leave this unchecked, move the wiring to M15 as an item, note it on M9-2.
+- [x] If not merged when Task 8 starts: leave this unchecked, move the wiring to M15 as an item, note it on M9-2.
 
 ### Task 8: Oracle check and fix-ups (M9-2, M9-3, M9-5)
 

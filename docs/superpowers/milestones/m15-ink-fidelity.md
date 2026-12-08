@@ -1,9 +1,9 @@
 # M15 Ink fidelity
 
 Status: open (after M9). Goal: imported handwriting has OneNote's pressure, taper, smoothing and width, and the width
-curve matches OneNote. Split off M9 on 2026-12-07 (M9 spec, "Import fidelity: page look"): these items wait on an
-upstream `onenote_parser` change and on oracle data. Same rules as M9: synthetic or publishable fixtures, private
-samples local only, OneNote as oracle on Windows.
+curve matches OneNote; page backgrounds come along on import (M15-5). Split off M9 on 2026-12-07 (M9 spec, "Import
+fidelity: page look"): these items wait on an upstream `onenote_parser` change and on oracle data. Same rules as M9:
+synthetic or publishable fixtures, private samples local only, OneNote as oracle on Windows.
 
 Spec: none.
 Plan: none.
@@ -51,3 +51,23 @@ Status: open (low priority). Moved from M9-4.
 
 While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine; the 8 are
 not recorded anywhere). Find out whether they are misplaced and fix if so, with a synthetic fixture.
+
+### M15-5 Page backgrounds imported from .one
+
+Status: open, blocked on the user: needs a publishable `.one` with every background pattern, made under a neutral
+author name (OneNote stamps the account name into the file, so the M9 fixture was not committed). Moved from M9-2 /
+M9 plan Task 7 on 2026-12-08; model, op log and canvas are done in M9-2.
+
+Problem: imported pages show no rule lines or grid (203 of 217 private pages have one), because `onenote_parser` does
+not expose the page background.
+
+Expected:
+- Upstream PR to `onenote_parser` (announce to the user first) exposing the raw page properties `0x1cd3`-`0x1cd8`
+  (visible flag, spacing, colour) and the nested list `0x352c` (angle, base unit, repeat count, colour), with their
+  meaning proved against `testdata/onenote-oracle/page-backgrounds.xml` (OneNote's page XML for every pattern).
+- Once merged: pin it (git pin rule in `CLAUDE.md`), map it to `PageBackground` in `oxnote-import-one` (fields in
+  `specs/2026-12-04-m2-store-design.md`, Operations).
+
+Verify: an importer test on the publishable `.one`, one assertion per page against the oracle XML; a probe snapshot;
+a local P1/P2 check that the gridded pages get their grid.
+

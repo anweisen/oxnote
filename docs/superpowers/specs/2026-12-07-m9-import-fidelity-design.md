@@ -74,6 +74,14 @@ linear vs sRGB is compared against OneNote on the laptop at the end and becomes 
 - Goldens (llvmpipe): a long thin curved stroke at 25 % zoom and a 50 %-alpha stroke; both assert alpha sampled along
   the centre line varies by at most 0.03 (not only the per-channel tolerance). The tests must fail on today's renderer.
 
+As built (2026-12-08): neither (a) nor (b) met the pick rule ((a) failed the goldens, +51 % full page; (b) 8.4x full
+page), so the supervisor ruled a hybrid **(d)**: per-stroke coverage in the fragment shader (a pixel is drawn only by
+the stroke's nearest segment, checked against up to 8 neighbouring segments read from the instance buffer bound as
+storage), only for ink under 2 px on screen or with alpha < 1; wider opaque ink and WebGL keep the old path. The budget
+became <= 10 % at 100 % zoom on the Intel iGPU (measured +5.5 %); the full-page cost (72 ms vs 34 ms) goes to M10-4
+(level of detail). Known limit: a pressure stroke crossing 2 px blends twice at that joint. Numbers in the
+[milestone](../milestones/m9-import-fidelity.md) (M9-3).
+
 ### M9-5 scale and header
 
 - **Zoom 100 % already means OneNote's 100 %**: `View.scale = display_scale * 96/72` (`oxnote-canvas/src/view.rs`).
@@ -89,6 +97,11 @@ linear vs sRGB is compared against OneNote on the laptop at the end and becomes 
   "Tuesday, 16 September 2025" and "14:05" (no new dependency; goldens use this). Time zone stays as today. This
   revises the 2026-12-05 decision in `CLAUDE.md` (update it).
 - Golden: header of a titled page with a fixed created date.
+
+As built (2026-12-08): pages open at 100 % on desktop and web. Header numbers (pt, measured in OneNote, P2 page 1.1):
+title 20 pt Calibri Light at x 36, baseline 35.6; rule top 43.5, 0.75 thick, from 9 left of the title to 43.5 right
+of it, at least 216 wide; date 9 pt Segoe UI at x 36.75, baseline rule + 10.9, the time 25 after the date
+(`oxnote-canvas/src/header.rs`, m3 viewer spec, page header).
 
 ### M9-2 page backgrounds
 
@@ -118,6 +131,16 @@ RuleLines { kind: Ruled | Grid, spacing: Size(pt, pt), color: Rgba, margin: Opti
   rule size, grid size, colour, margin line, page colour, one ruled page with ink) plus the page XML from OneNote COM
   and measures spacing and origin at 100 %. The importer test runs on it once wiring lands; the canvas goldens use the
   same patterns built in code.
+
+As built (2026-12-08): the types follow OneNote's `PageSettings` XML, not the shape above:
+`PageBackground { color: Option<Color>, lines: Option<RuleLines> }`,
+`RuleLines { horizontal: Option<LineSet>, vertical: Option<LineSet>, margin: Option<MarginLine> }`,
+`LineSet { spacing (pt), color }`, `MarginLine { color }` (horizontal alone is ruled paper, both a grid; JSON in
+`specs/2026-12-04-m2-store-design.md`, Operations). The line origin (36, 17.25) pt and the margin line's x = 36 pt are
+measured canvas constants, not stored. `SNAPSHOT_FORMAT` is 2, so pre-M9 snapshots are rebuilt from the logs. Lines
+are 1 device px at every zoom and fade out between 8 and 4 px on-screen spacing. The importer (plan Task 7) moved to
+[M15-5](../milestones/m15-ink-fidelity.md#m15-5-page-backgrounds-imported-from-one): no publishable `.one` under a
+neutral author name yet.
 
 ## Verification
 

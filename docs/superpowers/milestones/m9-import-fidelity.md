@@ -34,17 +34,18 @@ Done when: the user confirms the page on a current build.
 
 ### M9-2 Page backgrounds (rule lines, grid) pixel-perfect like OneNote
 
-Status: in progress (model and op log done 2026-12-08: `Page.background`, `create_page.background`,
-`set_page_background`; fields and mapping in `specs/2026-12-04-m2-store-design.md` (Operations); canvas done
-2026-12-08, see below; importer open).
+Status: needs check (Windows side by side, plan Task 8). Model and op log done 2026-12-08 (`Page.background`,
+`create_page.background`, `set_page_background`; fields and mapping in `specs/2026-12-04-m2-store-design.md`,
+Operations), canvas done 2026-12-08 (below), OneNote evidence in. The importer moved to
+[M15-5](m15-ink-fidelity.md#m15-5-page-backgrounds-imported-from-one) on 2026-12-08: it needs a publishable `.one`.
 
 Problem: OneNote pages can have a background: rule lines or a grid in several sizes and colours, an optional margin
 line, a page colour. oxnote ignores it. Handwriting is aligned to these lines, so any offset or spacing difference
 makes every handwritten page look wrong.
 
 Scope:
-- Importer: read type, spacing, colour, margin line and page colour from `.one` in `oxnote-import-one`, store them on
-  the page in the oxnote format (format change: follow `specs/2026-12-04-m2-store-design.md` rules, stay backward compatible).
+- Importer: moved to [M15-5](m15-ink-fidelity.md#m15-5-page-backgrounds-imported-from-one) (2026-12-08). The
+  format change (model, op log) is done here.
 - Canvas (desktop + web): draw them under the ink with OneNote's exact spacing, origin and line width at every zoom.
 - Verify against OneNote on Windows (harness oracle, side-by-side screenshots of the same page) for every pattern
   OneNote offers, including pages with ink written on the lines.
@@ -70,12 +71,14 @@ colour; rule, grid and margin lines are drawn in their own pipeline before every
 both directions, 1 device px wide at every zoom, on the pixel that holds the position. A line set fades linearly from
 8 px on-screen spacing down to nothing at 4 px (implementer's call, checked in Task 8); a spacing that is not finite
 and positive is ignored. Goldens `page_backgrounds_100` and `page_backgrounds_25` (every fixture pattern built in code;
-page 15, A4, draws like page 7 as oxnote has no paper size), `background_lines_are_one_device_pixel`; the browser test
-opens a page whose grid comes from another device's log.
+page 15, A4, draws like page 7 as oxnote has no paper size), `background_lines_are_one_device_pixel`,
+`background_lines_stay_under_ink_when_panned` (a panned, zoomed view keeps ink written on a line on that line); the
+browser test opens a page whose grid comes from another device's log. The page colour is drawn opaque (its alpha is
+ignored).
 
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 
-Status: in progress (coverage done, oracle check at milestone end). In M9: joint darkening, anti-aliasing at low zoom,
+Status: needs check (Windows side by side, plan Task 8). In M9: joint darkening, anti-aliasing at low zoom,
 one shared pressure function (done 2026-12-08: `oxnote_ink::radius`, used by the canvas; `bench -- --synthetic-large`
 measures a large ink page); the pressure curve fit moved to M15-3.
 
@@ -86,7 +89,13 @@ their layer) and devices without storage buffers in fragment shaders (WebGL) kee
 `thin_stroke`, `translucent_stroke` (centre-line alpha spread 0.006 and 0.000, was 0.542 and 0.204). Intel iGPU,
 synthetic large page: 100 % zoom 8.97 ms (baseline 8.50, +5.5 %); full page 72.3 ms (baseline 34.3): level of detail
 there is M10-4. Rejected by measurement: a per-stroke depth test (first fragment wins, so strokes get holes; +51 %
-full page) and a coverage layer per batch of strokes (exact, but 8x full page, 2x at 100 %).
+full page) and a coverage layer per batch of strokes (exact, but 8x full page, 2x at 100 %). Golden
+`ink_in_many_storage_windows_matches_one_window` draws the same ink with windows of 64 shapes, so the multi-window
+path of large pages is covered.
+
+Known limits (for the oracle check): a pixel is checked against at most 8 neighbouring segments each way; the gate
+is per segment, so a pressure stroke whose width crosses 2 px on screen still blends twice at the joint where it
+crosses.
 
 Problem (seen on Windows with a real pen): at low zoom handwriting has jagged edges, and stroke width as a function of
 pressure looks different from OneNote. Imported ink must look like OneNote: same width curve, same smoothing,
@@ -121,7 +130,7 @@ out whether they are misplaced and fix if so, with a synthetic fixture.
 
 ### M9-5 Page header and overall look still differ from OneNote
 
-Status: in progress (oracle sizes applied; Windows side-by-side check pending).
+Status: needs check (Windows side by side, plan Task 8; oracle sizes applied).
 
 Done so far (2026-12-08): pages open at 100 % on desktop and web (Fit width stays a button); the header uses the
 measured OneNote numbers (P2 page 1.1, PageTitle QuickStyle) and draws the long localized date with the time set
