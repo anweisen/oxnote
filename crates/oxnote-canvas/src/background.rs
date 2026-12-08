@@ -98,9 +98,9 @@ pub(crate) fn line_rects(bg: &RuleLines, view: &View) -> Vec<LineRect> {
   background_lines(bg, view.visible(), k)
     .map(|l| {
       let rect = if l.vertical {
-        [snap((l.at - view.origin.x) * k), 0.0, LINE_PX, h]
+        [snap(view.to_px(Point::new(l.at, 0.0)).x), 0.0, LINE_PX, h]
       } else {
-        [0.0, snap((l.at - view.origin.y) * k), w, LINE_PX]
+        [0.0, snap(view.to_px(Point::new(0.0, l.at)).y), w, LINE_PX]
       };
       let c = l.color;
       LineRect {
@@ -201,8 +201,10 @@ mod tests {
       }
     }
     // a visible rect far larger than the scale says still stops at the cap
-    let huge = background_lines(&grid(1.0), Rect::new(-1e9, -1e9, 2e9, 2e9), 100.0).count();
-    assert!(huge <= 2 * MAX_LINES);
+    let huge = background_lines(&grid(1.0), Rect::new(-1e9, -1e9, 2e9, 2e9), 100.0)
+      .take(2 * MAX_LINES + 1)
+      .count();
+    assert_eq!(huge, 2 * MAX_LINES);
   }
 
   #[test]
@@ -263,8 +265,9 @@ mod tests {
         "spacing {bad}: the other set and the margin still draw"
       );
     }
-    let nan_view = background_lines(&grid(12.0), Rect::new(f32::NAN, 0.0, 10.0, 10.0), 1.0).count();
-    assert!(nan_view <= MAX_LINES);
+    let nan_view: Vec<Line> = background_lines(&grid(12.0), Rect::new(f32::NAN, 0.0, 10.0, 10.0), 1.0).collect();
+    assert!(nan_view.iter().all(|l| !l.vertical), "{nan_view:?}");
+    assert!(!nan_view.is_empty(), "the horizontal set still draws");
   }
 
   #[test]
@@ -286,6 +289,23 @@ mod tests {
         }
       }
     }
+  }
+
+  #[test]
+  fn lines_follow_a_panned_and_zoomed_view() {
+    // 4/3 px per pt; rows at (17.25 + n * 23.76 - 11.1) * 4/3 * zoom, columns at (36 + 7.3) * 4/3 * zoom
+    let v = view((800, 600), 1.0, Point::new(-7.3, 11.1));
+    let rects = line_rects(&ruled(23.76), &v);
+    assert_eq!(rects[0].rect, [0.0, 8.0, 800.0, 1.0]); // 6.15 pt = 8.2 px
+    assert_eq!(rects[1].rect[1], 39.0); // 29.91 pt = 39.88 px
+    assert_eq!(rects.last().unwrap().rect, [57.0, 0.0, 1.0, 600.0]); // 43.3 pt = 57.73 px
+
+    let v = view((800, 600), 2.5, Point::new(20.0, 30.5));
+    let rects = line_rects(&ruled(23.76), &v);
+    // first visible row 17.25 + 23.76 = 41.01 pt: (41.01 - 30.5) * 10/3 = 35.03 px; margin 36 pt: 53.33 px
+    assert_eq!(rects[0].rect[1], 35.0);
+    assert_eq!(rects[1].rect[1], 114.0); // 64.77 pt = 114.23 px
+    assert_eq!(rects.last().unwrap().rect[0], 53.0);
   }
 
   #[test]

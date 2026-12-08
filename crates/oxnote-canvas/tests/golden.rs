@@ -1646,11 +1646,12 @@ fn background_lines_are_one_device_pixel() {
       view((w as u32, h as u32), zoom, Point::ZERO),
     );
     // a column and a row between grid lines
+    let red_px = |runs: Vec<(usize, usize)>| runs.iter().map(|r| r.1).sum::<usize>();
     let x = (0..w)
-      .find(|&x| red_runs(&rgba, x, w, h).len() < h / 2)
+      .find(|&x| red_px(red_runs(&rgba, x, w, h)) < h / 2)
       .expect("a free column");
     let y = (0..h)
-      .find(|&y| red_runs(&rgba, y * w, 1, w).len() < w / 2)
+      .find(|&y| red_px(red_runs(&rgba, y * w, 1, w)) < w / 2)
       .expect("a free row");
     for (what, runs) in [
       ("rows", red_runs(&rgba, x, w, h)),
@@ -1664,5 +1665,63 @@ fn background_lines_are_one_device_pixel() {
       assert!(red_runs(&rgba, x, w, h).iter().any(|r| r.0 == 23));
       assert!(red_runs(&rgba, y * w, 1, w).iter().any(|r| r.0 == 48));
     }
+  }
+}
+
+/// A one-pixel ink line written along a rule line stays on that line when the view is panned and zoomed: background
+/// lines and ink share one page-to-pixel transform.
+#[test]
+fn background_lines_stay_under_ink_when_panned() {
+  let Some(gpu) = gpu() else { return };
+  let rule = 17.25 + 6.0 * 23.76;
+  let lines = RuleLines {
+    horizontal: Some(LineSet {
+      spacing: 23.76,
+      color: Color::rgb(0xff, 0, 0),
+    }),
+    vertical: None,
+    margin: None,
+  };
+  let (w, h) = (480usize, 200usize);
+  // origins put the rule line on a pixel centre, so the ink's darkest row is unambiguous
+  for (zoom, origin) in [
+    (1.0, Point::new(-7.3, rule - 30.375)),
+    (3.0, Point::new(12.6, rule - 25.125)),
+  ] {
+    let k = zoom * 4.0 / 3.0;
+    let ink = InkContent {
+      strokes: vec![stroke(
+        InkTool::Pen,
+        Color::BLACK,
+        1.0 / k,
+        (0..=40)
+          .map(|i| InkPoint::new(origin.x + i as f32 * 2.0 / k, rule))
+          .collect(),
+      )],
+    };
+    let mut p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+    p.background = Some(PageBackground {
+      color: None,
+      lines: Some(lines.clone()),
+    });
+    let rgba = render(
+      &gpu,
+      &p,
+      &Notebook::new("t"),
+      &MemoryAssetStore::new(),
+      view((w as u32, h as u32), zoom, origin),
+    );
+    let line_rows: Vec<usize> = red_runs(&rgba, w - 10, w, h).iter().map(|r| r.0).collect();
+    let darkest = |x: usize| {
+      (0..h)
+        .min_by_key(|&y| rgba[(y * w + x) * 4..][..3].iter().max().copied())
+        .unwrap()
+    };
+    let ink_row = darkest(40);
+    assert!(rgba[(ink_row * w + 40) * 4] < 60, "zoom {zoom}: no ink at column 40");
+    assert!(
+      line_rows.contains(&ink_row),
+      "zoom {zoom}: ink on row {ink_row}, lines on {line_rows:?}"
+    );
   }
 }
