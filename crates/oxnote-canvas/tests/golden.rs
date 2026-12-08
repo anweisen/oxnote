@@ -289,6 +289,7 @@ fn page(blocks: Vec<Block>) -> Page {
     created_ms: None,
     modified_ms: None,
     author: None,
+    background: None,
     blocks,
   }
 }

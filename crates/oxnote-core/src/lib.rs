@@ -5,6 +5,7 @@
 //! that an operation-based sync can address it. Lengths are points (1/72 inch), see [`geom`].
 
 pub mod asset;
+pub mod background;
 pub mod block;
 pub mod geom;
 pub mod hash;
@@ -15,6 +16,7 @@ pub mod pdf;
 pub mod text;
 
 pub use asset::{Asset, AssetSource, AssetStore, ContentHash, MemoryAssetStore};
+pub use background::{LineSet, MarginLine, PageBackground, RuleLines};
 pub use block::{Anchor, Block, BlockContent, FileContent, ImageContent, PdfPageContent};
 pub use geom::{Color, Point, Rect, Size};
 pub use id::*;

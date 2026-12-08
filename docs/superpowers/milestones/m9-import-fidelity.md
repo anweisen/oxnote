@@ -34,7 +34,9 @@ Done when: the user confirms the page on a current build.
 
 ### M9-2 Page backgrounds (rule lines, grid) pixel-perfect like OneNote
 
-Status: open.
+Status: in progress (model and op log done 2026-12-08: `Page.background`, `create_page.background`,
+`set_page_background`; fields and mapping in `specs/2026-12-04-m2-store-design.md` (Operations); canvas and importer
+open).
 
 Problem: OneNote pages can have a background: rule lines or a grid in several sizes and colours, an optional margin
 line, a page colour. oxnote ignores it. Handwriting is aligned to these lines, so any offset or spacing difference

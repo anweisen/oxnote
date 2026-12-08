@@ -3,7 +3,9 @@
 mod common;
 
 use common::*;
-use oxnote_core::{BlockContent, Notebook, PageId, SectionEntry, SectionGroupId, SectionId};
+use oxnote_core::{
+  BlockContent, Color, LineSet, Notebook, PageBackground, PageId, RuleLines, SectionEntry, SectionGroupId, SectionId,
+};
 use std::collections::BTreeMap;
 
 use oxnote_store::text::device_client;
@@ -896,4 +898,77 @@ fn modified_time_is_not_a_conflict() {
   exchange(&mut a, &mut b);
   let fields: Vec<_> = conflicts(&a).into_iter().map(|c| c.field).collect();
   assert_eq!(fields, [Some("title".to_string())]);
+}
+
+fn set_background(p: PageId, spacing: f32) -> Op {
+  Op::SetPageBackground {
+    page: p,
+    background: Some(PageBackground {
+      color: None,
+      lines: Some(RuleLines {
+        horizontal: Some(LineSet {
+          spacing,
+          color: Color::rgb(0xca, 0xeb, 0xfd),
+        }),
+        vertical: None,
+        margin: None,
+      }),
+    }),
+  }
+}
+
+fn spacing_of(store: &Store<MemoryStorage>) -> Option<f32> {
+  let nb = store.notebook();
+  let page = nb.pages().next()?;
+  page.background.as_ref()?.lines.as_ref()?.horizontal.map(|h| h.spacing)
+}
+
+#[test]
+fn concurrent_page_backgrounds_later_op_wins() {
+  let (d1, d2) = (Uuid::from_u128(1 << 96 | 1), Uuid::from_u128(2 << 96 | 2));
+  let (mut a, mut b, _, p) = pair_of(d1, d2);
+  a.apply(vec![set_background(p, 13.43)], 2).unwrap();
+  b.apply(vec![set_background(p, 23.76)], 2).unwrap();
+  exchange(&mut a, &mut b);
+  // equal clocks: the larger device id sorts later
+  assert_eq!(spacing_of(&a), Some(23.76));
+  let reported: Vec<_> = conflicts(&a)
+    .into_iter()
+    .map(|c| (c.kind, c.item, c.field, c.winner.device, c.loser.device))
+    .collect();
+  assert_eq!(
+    reported,
+    [(ConflictKind::Overwritten, p.0, Some("background".into()), d2, d1)]
+  );
+
+  // a higher clock wins regardless of the device id, and `null` removes the background
+  a.apply(
+    vec![
+      set_background(p, 33.12),
+      Op::SetPageBackground {
+        page: p,
+        background: None,
+      },
+    ],
+    3,
+  )
+  .unwrap();
+  b.apply(vec![set_background(p, 46.8)], 3).unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(b.notebook().pages().next().unwrap().background, None);
+}
+
+#[test]
+fn page_background_on_a_deleted_page_is_ignored() {
+  let (mut a, mut b, _, p) = pair();
+  a.apply(vec![Op::DeletePage { id: p }], 2).unwrap();
+  b.apply(vec![set_background(p, 12.0), set_background(p, 28.35)], 2)
+    .unwrap();
+  exchange(&mut a, &mut b);
+  assert_eq!(a.notebook().pages().count(), 0);
+  assert!(
+    conflicts(&a).iter().all(|c| c.kind == ConflictKind::DeleteWon),
+    "{:?}",
+    conflicts(&a)
+  );
 }

@@ -87,9 +87,9 @@ One JSON object per line:
 - Conflict report (M6, `crates/oxnote-store/src/conflict.rs`, shown by `Store::sync_status`): during replay, before
   an op applies, the store checks it against the last writer of what it touches. Op B did not know an earlier op A
   of another device if B's `seen` has no entry for A's device or one below A's seq; without any `seen` for B, only if
-  `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*` or `set_notebook` field,
-  named as in the op JSON, whose value came from a concurrent op; one per field; bookkeeping timestamps such as
-  `update_page.modified_ms` and creates are not tracked),
+  `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*`, `set_notebook` or
+  `set_page_background` field, named as in the op JSON, whose value came from a concurrent op; one per field;
+  bookkeeping timestamps such as `update_page.modified_ms` and creates are not tracked),
   `delete_won` (an op on an item deleted by a concurrent delete, or a delete of an item whose last update,
   `text_update`, stroke op or block create was concurrent; ops on the blocks of a deleted page count for the page;
   the winner is the delete), `text_merged` (a `text_update` on a block whose previous
@@ -159,9 +159,10 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `create_section {id, parent?, pos, name, color?}` | section |
 | `update_entry {id, name?, color?, parent?, pos?}` | rename, recolour or move a group or section; `parent: null` = top level |
 | `delete_entry {id}` | tombstone a group or section (its content stays hidden with it) |
-| `create_page {id, section, pos, title, level, created_ms?, modified_ms?, author?}` | page |
+| `create_page {id, section, pos, title, level, created_ms?, modified_ms?, author?, background?}` | page |
 | `update_page {id, title?, level?, section?, pos?, modified_ms?}` | edit or move a page |
 | `delete_page {id}` | tombstone |
+| `set_page_background {page, background}` | replace the page background as a whole (`null`: none); M9, see below |
 | `create_block {page, pos, block}` | full `Block` (z-order = `pos`, later is on top) |
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
@@ -169,6 +170,13 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `text_update {block, update}` | Yrs update of a text block's text (M6): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
+
+Page background (M9-2, `oxnote_core::PageBackground`, fields after OneNote's `PageSettings` XML): `{color?, lines?}`,
+`lines = {horizontal?, vertical?, margin?}`, `horizontal`/`vertical` = `{spacing (pt), color}`, `margin = {color}`.
+Absent `color` is OneNote's "automatic", absent `lines` hidden rule lines; horizontal alone is ruled paper, both a
+grid. The line origin and the margin line's x are not stored (OneNote has no per-page value; the canvas uses
+(36, 17.25) pt). A reader from before M9 ignores `create_page.background` and skips `set_page_background` as an
+unknown op. `set_page_background` is last writer wins; the conflict report names its field `background`.
 
 Optional fields that can be cleared (`color`, `size`, `anchor`, `update_entry.parent`) use `null` to clear and absence
 to keep. A create for an id that exists replaces that item's fields (so re-importing is idempotent); a create for a

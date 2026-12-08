@@ -5,8 +5,8 @@
 )]
 
 use oxnote_core::{
-  Anchor, Asset, Block, BlockContent, BlockId, Color, PageId, PdfDocument, Point, SectionGroupId, SectionId, Size,
-  Stroke, StrokeId,
+  Anchor, Asset, Block, BlockContent, BlockId, Color, PageBackground, PageId, PdfDocument, Point, SectionGroupId,
+  SectionId, Size, Stroke, StrokeId,
 };
 use std::collections::BTreeMap;
 
@@ -73,6 +73,8 @@ pub enum Op {
     modified_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<PageBackground>,
   },
   UpdatePage {
     id: PageId,
@@ -89,6 +91,11 @@ pub enum Op {
   },
   DeletePage {
     id: PageId,
+  },
+  /// Replaces the whole background; `null` removes it.
+  SetPageBackground {
+    page: PageId,
+    background: Option<PageBackground>,
   },
   CreateBlock {
     page: PageId,
@@ -214,6 +221,17 @@ mod tests {
     let v = serde_json::to_value(&set).unwrap();
     assert_eq!(v["color"], json!({"r": 1, "g": 2, "b": 3, "a": 255}));
     assert_eq!(serde_json::from_value::<Op>(v).unwrap(), set);
+
+    let clear = Op::SetPageBackground {
+      page: PageId(id),
+      background: None,
+    };
+    let v = serde_json::to_value(&clear).unwrap();
+    assert_eq!(
+      v,
+      json!({"type": "set_page_background", "page": "00000000-0000-0000-0000-000000000001", "background": null})
+    );
+    assert_eq!(serde_json::from_value::<Op>(v).unwrap(), clear);
 
     let env = Envelope {
       seq: 12,

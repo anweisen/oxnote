@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::asset::{Asset, ContentHash};
+use crate::background::PageBackground;
 use crate::block::{Block, BlockContent};
 use crate::geom::Color;
 use crate::id::{AssetId, DocumentId, NotebookId, PageId, SectionGroupId, SectionId};
@@ -63,6 +64,8 @@ pub struct Page {
   pub modified_ms: Option<i64>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub author: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub background: Option<PageBackground>,
   pub blocks: Vec<Block>,
 }
 
@@ -175,6 +178,7 @@ impl Page {
       created_ms: None,
       modified_ms: None,
       author: None,
+      background: None,
       blocks: Vec::new(),
     }
   }

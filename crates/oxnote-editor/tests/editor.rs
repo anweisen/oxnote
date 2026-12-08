@@ -33,6 +33,7 @@ fn new_store(device: Uuid) -> (Store<MemoryStorage>, PageId) {
           created_ms: None,
           modified_ms: None,
           author: None,
+          background: None,
         },
       ],
       0,

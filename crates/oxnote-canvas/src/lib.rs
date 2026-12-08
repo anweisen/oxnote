@@ -722,6 +722,7 @@ mod tests {
       created_ms: None,
       modified_ms: None,
       author: None,
+      background: None,
       blocks: vec![block],
     }
   }

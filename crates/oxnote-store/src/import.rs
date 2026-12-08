@@ -61,6 +61,7 @@ fn entries(list: Vec<SectionEntry>, parent: Option<oxnote_core::SectionGroupId>,
             created_ms: page.created_ms,
             modified_ms: page.modified_ms,
             author: page.author,
+            background: page.background,
           });
           let keys = fresh_keys(page.blocks.len());
           for (mut block, pos) in page.blocks.into_iter().zip(keys) {

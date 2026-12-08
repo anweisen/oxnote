@@ -190,6 +190,7 @@ mod tests {
           created_ms: None,
           modified_ms: None,
           author: None,
+          background: None,
           blocks: Vec::new(),
         })
         .collect(),

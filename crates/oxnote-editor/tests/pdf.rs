@@ -34,6 +34,7 @@ fn editor() -> Editor<MemoryStorage> {
           created_ms: None,
           modified_ms: None,
           author: None,
+          background: None,
         },
       ],
       0,

@@ -287,6 +287,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       created_ms: ps.created_ms,
       modified_ms: ps.modified_ms,
       author: ps.author.clone(),
+      background: ps.background.clone(),
       blocks: order
         .into_iter()
         .filter(|(_, b)| !hidden.contains(b))

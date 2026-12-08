@@ -90,6 +90,7 @@ pub fn create_page(id: PageId, section: SectionId, pos: &str, title: &str) -> Op
     created_ms: None,
     modified_ms: None,
     author: None,
+    background: None,
   }
 }
 

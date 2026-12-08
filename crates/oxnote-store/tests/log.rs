@@ -3,8 +3,8 @@
 mod common;
 
 use common::*;
-use oxnote_core::{BlockContent, InkContent, PageId, SectionId};
-use oxnote_store::{MemoryStorage, Op, Storage, Store, StoreError};
+use oxnote_core::{BlockContent, Color, InkContent, LineSet, MarginLine, PageBackground, PageId, RuleLines, SectionId};
+use oxnote_store::{MemoryStorage, Op, Storage, Store, StoreError, parse_segment};
 
 fn pages(n: usize, s: SectionId) -> Vec<Op> {
   let keys = oxnote_store::keys_between(None, None, n).unwrap();
@@ -418,4 +418,132 @@ fn truncated_or_garbage_segments_and_snapshots_open_without_panic() {
       }
     }
   }
+}
+
+/// A log as written before page backgrounds (M9): no `background` field, no `set_page_background` op.
+const PRE_M9_LOG: &str = r#"{"seq":1,"clock":1,"time":0,"op":{"type":"create_section","id":"00000000-0000-0000-0000-00000000000a","pos":"a0","name":"Math"}}
+{"seq":2,"clock":2,"time":0,"op":{"type":"create_page","id":"00000000-0000-0000-0000-00000000000b","section":"00000000-0000-0000-0000-00000000000a","pos":"a0","title":"Week 1","level":0,"created_ms":1764845000000}}
+{"seq":3,"clock":3,"time":0,"op":{"type":"update_page","id":"00000000-0000-0000-0000-00000000000b","title":"Week 2"}}
+"#;
+
+#[test]
+fn log_from_before_page_backgrounds_loads_unchanged() {
+  let mut storage = replica(device(1)).into_storage();
+  storage.put(
+    &format!("log/{}/00000000.jsonl", device(9)),
+    PRE_M9_LOG.as_bytes().to_vec(),
+  );
+  let store = Store::open(storage, device(1)).unwrap();
+  assert!(store.warnings().is_empty(), "{:?}", store.warnings());
+  let nb = store.notebook();
+  let page = nb.pages().next().unwrap();
+  assert_eq!(page.id, PageId(uuid::Uuid::from_u128(0xb)));
+  assert_eq!(
+    (page.title.as_str(), page.created_ms),
+    ("Week 2", Some(1_764_845_000_000))
+  );
+  assert_eq!(page.background, None);
+  let json = serde_json::to_string(page).unwrap();
+  assert!(!json.contains("background"), "{json}");
+}
+
+fn ruled() -> PageBackground {
+  PageBackground {
+    color: Some(Color::rgb(0xde, 0xeb, 0xf7)),
+    lines: Some(RuleLines {
+      horizontal: Some(LineSet {
+        spacing: 23.76,
+        color: Color::rgb(0xca, 0xeb, 0xfd),
+      }),
+      vertical: None,
+      margin: Some(MarginLine {
+        color: Color::rgb(0xff, 0x50, 0x50),
+      }),
+    }),
+  }
+}
+
+/// The op types a reader from before M9 knows; fields are ignored like serde does for unknown ones.
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(dead_code)]
+enum PreM9Op {
+  SetNotebook {},
+  CreateGroup {},
+  CreateSection {},
+  UpdateEntry {},
+  DeleteEntry {},
+  CreatePage {},
+  UpdatePage {},
+  DeletePage {},
+  CreateBlock {},
+  UpdateBlock {},
+  DeleteBlock {},
+  AddStrokes {},
+  RemoveStrokes {},
+  TextUpdate {},
+  AddAsset {},
+  PutDocument {},
+}
+
+#[test]
+fn page_backgrounds_travel_through_the_log_and_older_readers_skip_the_new_op() {
+  let mut a = replica(device(1));
+  let s = SectionId::new();
+  let (p1, p2) = (PageId::new(), PageId::new());
+  a.apply(
+    vec![
+      create_section(s, "a0", "s"),
+      Op::CreatePage {
+        id: p1,
+        section: s,
+        pos: "a0".into(),
+        title: "ruled".into(),
+        level: 0,
+        created_ms: None,
+        modified_ms: None,
+        author: None,
+        background: Some(ruled()),
+      },
+      create_page(p2, s, "a1", "plain"),
+      Op::SetPageBackground {
+        page: p2,
+        background: Some(PageBackground {
+          color: Some(Color::rgb(0xff, 0xf2, 0xcc)),
+          lines: None,
+        }),
+      },
+    ],
+    1,
+  )
+  .unwrap();
+
+  let b = Store::open(a.storage().clone(), device(2)).unwrap();
+  assert_eq!(b.notebook(), a.notebook());
+  let backgrounds: Vec<_> = b.notebook().pages().map(|p| p.background.clone()).collect();
+  assert_eq!(
+    backgrounds,
+    [
+      Some(ruled()),
+      Some(PageBackground {
+        color: Some(Color::rgb(0xff, 0xf2, 0xcc)),
+        lines: None,
+      })
+    ]
+  );
+
+  // an older reader parses every line's envelope, but not the new op: the existing rule
+  // (`unknown_operations_are_skipped`) skips that one with a warning and keeps the create with its extra field
+  let log = &a.storage().files()[&segments(&a)[0]];
+  let mut unknown = Vec::new();
+  for line in std::str::from_utf8(log).unwrap().lines() {
+    let v: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert!(v["seq"].is_u64() && v["clock"].is_u64() && v["time"].is_i64(), "{line}");
+    if serde_json::from_value::<PreM9Op>(v["op"].clone()).is_err() {
+      unknown.push(v["op"]["type"].as_str().unwrap().to_string());
+    }
+  }
+  assert_eq!(unknown, ["set_page_background"]);
+  let parsed = parse_segment(log, 1);
+  assert_eq!((parsed.ops.len(), parsed.skipped.len()), (4, 0));
 }

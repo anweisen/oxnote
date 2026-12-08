@@ -137,6 +137,9 @@ impl ConflictTracker {
           ("pos", pos.is_some()),
         ],
       ),
+      Op::SetPageBackground { page, .. } => {
+        self.update(key, page.0, state.pages.contains_key(page), &[("background", true)])
+      }
       Op::UpdateBlock {
         id,
         position,

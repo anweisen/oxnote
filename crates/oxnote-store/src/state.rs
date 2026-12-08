@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxnote_core::{
-  Asset, AssetId, Block, BlockContent, BlockId, Color, FORMAT_VERSION, Notebook, NotebookId, Page, PageId, PdfDocument,
-  Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent,
+  Asset, AssetId, Block, BlockContent, BlockId, Color, FORMAT_VERSION, Notebook, NotebookId, Page, PageBackground,
+  PageId, PdfDocument, Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,6 +39,8 @@ pub struct PageState {
   pub created_ms: Option<i64>,
   pub modified_ms: Option<i64>,
   pub author: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub background: Option<PageBackground>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -183,6 +185,7 @@ impl State {
         created_ms,
         modified_ms,
         author,
+        background,
       } => {
         if !self.deleted.contains(&id.0) {
           self.pages.insert(
@@ -195,6 +198,7 @@ impl State {
               created_ms,
               modified_ms,
               author,
+              background,
             },
           );
         }
@@ -222,6 +226,11 @@ impl State {
         }
         if let Some(v) = modified_ms {
           p.modified_ms = Some(v);
+        }
+      }
+      Op::SetPageBackground { page, background } => {
+        if let Some(p) = self.pages.get_mut(&page) {
+          p.background = background;
         }
       }
       Op::DeletePage { id } => {
@@ -494,6 +503,7 @@ impl Ctx<'_> {
       created_ms: p.created_ms,
       modified_ms: p.modified_ms,
       author: p.author.clone(),
+      background: p.background.clone(),
       blocks: blocks
         .iter()
         .map(|(_, bid)| self.state.blocks[bid].block.clone())
