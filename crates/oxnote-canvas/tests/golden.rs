@@ -390,6 +390,201 @@ fn ink() {
   check_controls("ink", size, &rgba, DEFAULT, Some(&wider));
 }
 
+/// Largest allowed spread of the alpha sampled along a stroke's centre line (spec M9-3).
+const EVEN_ALPHA: f32 = 0.03;
+
+/// Ink alpha of a pixel of black ink on white.
+fn ink_alpha(rgba: &[u8], w: u32, x: u32, y: u32) -> f32 {
+  let p = &rgba[((y * w + x) * 4) as usize..][..3];
+  1.0 - p.iter().map(|&c| f32::from(c)).sum::<f32>() / (3.0 * 255.0)
+}
+
+fn assert_even(name: &str, samples: &[f32]) {
+  let min = samples.iter().copied().fold(f32::INFINITY, f32::min);
+  let max = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+  eprintln!(
+    "{name}: centre-line alpha {min:.3}..{max:.3} over {} samples",
+    samples.len()
+  );
+  assert!(
+    max - min <= EVEN_ALPHA,
+    "{name}: centre-line alpha varies by {:.3} ({min:.3}..{max:.3}), more than {EVEN_ALPHA}",
+    max - min
+  );
+}
+
+/// Points along `y(x)` from `x0` to `x1` with a spacing that changes along the stroke, like a pen speeding up.
+fn uneven_points(x0: f32, x1: f32, spacing: (f32, f32), y: impl Fn(f32) -> f32) -> Vec<InkPoint> {
+  let (mut x, mut i, mut out) = (x0, 0.0f32, Vec::new());
+  while x <= x1 {
+    out.push(InkPoint::new(x, y(x)));
+    x += spacing.0 + (spacing.1 - spacing.0) * (0.5 + 0.5 * (i * 0.7).sin());
+    i += 1.0;
+  }
+  out
+}
+
+/// A long thin pen stroke at 25 % zoom (thinner than a pixel, so drawn as a faded hairline): every column across it
+/// must carry the same ink. The sample per column is the alpha summed across the line, scaled by the cosine of the
+/// curve's slope, which for an even line equals its peak alpha wherever the centre falls between pixels.
+#[test]
+fn thin_stroke_even_at_low_zoom() {
+  let Some(gpu) = gpu() else { return };
+  let curve = |x: f32| 100.0 + 12.0 * (x / 100.0).sin();
+  let slope = |x: f32| 0.12 * (x / 100.0).cos();
+  let ink = InkContent {
+    strokes: vec![stroke(
+      InkTool::Pen,
+      Color::BLACK,
+      1.0,
+      uneven_points(20.0, 1620.0, (1.0, 5.0), curve),
+    )],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let size = (560, 48);
+  let v = view(size, 0.25, Point::new(0.0, 40.0));
+  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let samples: Vec<f32> = (0..size.0)
+    .filter_map(|px| {
+      let x = v.to_page(Point::new(px as f32 + 0.5, 0.0)).x;
+      (60.0..1580.0).contains(&x).then(|| {
+        let sum: f32 = (0..size.1).map(|py| ink_alpha(&rgba, size.0, px, py)).sum();
+        sum / (1.0 + slope(x) * slope(x)).sqrt()
+      })
+    })
+    .collect();
+  assert_even("thin_stroke", &samples);
+  check_with("thin_stroke", size, &rgba, DEFAULT);
+}
+
+/// A wide 50 %-alpha pen stroke at 100 %: the pixel on the centre line is fully covered, so its alpha must be the
+/// pen's alpha everywhere, also where segments of the stroke meet.
+#[test]
+fn translucent_stroke_even() {
+  let Some(gpu) = gpu() else { return };
+  let curve = |x: f32| 40.0 + 15.0 * (x / 40.0).sin();
+  let ink = InkContent {
+    strokes: vec![stroke(
+      InkTool::Pen,
+      Color::rgba(0, 0, 0, 128),
+      6.0,
+      uneven_points(20.0, 420.0, (1.5, 4.5), curve),
+    )],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let size = (580, 110);
+  let v = view(size, 1.0, Point::ZERO);
+  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let samples: Vec<f32> = (0..size.0)
+    .filter_map(|px| {
+      let x = v.to_page(Point::new(px as f32 + 0.5, 0.0)).x;
+      (30.0..410.0).contains(&x).then(|| {
+        let py = v.to_px(Point::new(x, curve(x))).y.floor() as u32;
+        ink_alpha(&rgba, size.0, px, py)
+      })
+    })
+    .collect();
+  assert_even("translucent_stroke", &samples);
+  check_controls("translucent_stroke", size, &rgba, DEFAULT, None);
+}
+
+/// Strokes with nothing to join (one point, repeated points, zero width) at a zoom where they take the per-stroke
+/// coverage path: they draw like a single dot, or a faint hairline, and never a NaN-coloured or missing pixel.
+#[test]
+fn degenerate_strokes() {
+  let Some(gpu) = gpu() else { return };
+  // positions on whole pixels (3 pt = 4 px), so equal dots give equal pixels
+  let at = |x: f32, n: usize| vec![InkPoint::new(x, 21.0); n];
+  let ink = InkContent {
+    strokes: vec![
+      stroke(InkTool::Pen, Color::BLACK, 1.2, at(12.0, 1)),
+      stroke(InkTool::Pen, Color::BLACK, 1.2, at(30.0, 2)),
+      stroke(InkTool::Pen, Color::BLACK, 1.2, at(48.0, 4)),
+      stroke(InkTool::Pen, Color::rgba(0, 0, 0, 128), 6.0, at(72.0, 1)),
+      stroke(InkTool::Pen, Color::rgba(0, 0, 0, 128), 6.0, at(90.0, 4)),
+      stroke(
+        InkTool::Pen,
+        Color::BLACK,
+        0.0,
+        vec![
+          InkPoint::new(110.0, 10.0),
+          InkPoint::new(115.0, 30.0),
+          InkPoint::new(120.0, 10.0),
+        ],
+      ),
+    ],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let size = (180, 40);
+  let v = view(size, 1.0, Point::ZERO);
+  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let region = |x: f32| -> Vec<u8> {
+    let c = v.to_px(Point::new(x, 21.0));
+    let (x0, y0) = (c.x as u32 - 8, c.y as u32 - 8);
+    (y0..y0 + 16)
+      .flat_map(|y| rgba[((y * size.0 + x0) * 4) as usize..][..64].to_vec())
+      .collect()
+  };
+  let dot = region(12.0);
+  assert!(dot.iter().any(|&c| c < 128), "the one-point stroke draws a dot");
+  assert_eq!(region(30.0), dot, "two identical points draw the same dot");
+  assert_eq!(region(48.0), dot, "four identical points draw the same dot");
+  let translucent = region(72.0);
+  let centre = v.to_px(Point::new(72.0, 21.0));
+  assert!((ink_alpha(&rgba, size.0, centre.x as u32, centre.y as u32) - 0.502).abs() < 0.01);
+  assert_eq!(region(90.0), translucent, "repeated translucent points blend once");
+  let zero: Vec<u8> = (0..size.1)
+    .flat_map(|y| {
+      let x0 = v.to_px(Point::new(105.0, 0.0)).x as u32;
+      rgba[((y * size.0 + x0) * 4) as usize..][..(25.0 * v.px_per_pt()) as usize * 4].to_vec()
+    })
+    .collect();
+  // radius() keeps 0.01 pt, so this is a hairline faded to under 3 % alpha
+  assert!(
+    zero.iter().all(|&c| c >= 245),
+    "a zero-width stroke draws at most a faint hairline"
+  );
+}
+
+/// Highlighters keep their own layer with max blending, so their look does not change with per-stroke coverage:
+/// the golden was rendered before it existed.
+#[test]
+fn highlighter_unchanged() {
+  let Some(gpu) = gpu() else { return };
+  let hl = |w: f32, pts| stroke(InkTool::Highlighter, Color::rgb(255, 230, 0), w, pts);
+  let ink = InkContent {
+    strokes: vec![
+      hl(
+        14.0,
+        uneven_points(20.0, 220.0, (1.0, 5.0), |x| 30.0 + 12.0 * (x / 30.0).sin()),
+      ),
+      hl(
+        1.0,
+        uneven_points(20.0, 220.0, (1.0, 5.0), |x| 60.0 + 12.0 * (x / 30.0).sin()),
+      ),
+      hl(10.0, vec![InkPoint::new(100.0, 20.0), InkPoint::new(100.0, 70.0)]),
+    ],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let size = (320, 110);
+  let rgba = render(
+    &gpu,
+    &p,
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+    view(size, 1.0, Point::ZERO),
+  );
+  check_with(
+    "highlighter",
+    size,
+    &rgba,
+    Tolerance {
+      channel: 1,
+      max_mismatch: 0.0,
+    },
+  );
+}
+
 #[test]
 fn rich_text() {
   let Some(gpu) = gpu() else { return };

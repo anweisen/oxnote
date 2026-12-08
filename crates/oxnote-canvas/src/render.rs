@@ -6,6 +6,7 @@ use wgpu::util::DeviceExt;
 
 use crate::fonts::Fonts;
 use crate::images::Decoded;
+use crate::owners::{self, Owners, Windows, linked};
 use crate::pdf::{PdfTileKey, TileCache};
 use crate::scene::{Cmd, Scene, StrokeShapes};
 use crate::shape::Shape;
@@ -35,6 +36,8 @@ pub struct Renderer {
   sampler: wgpu::Sampler,
   composite: wgpu::RenderPipeline,
   composite_layout: wgpu::BindGroupLayout,
+  /// `None` where fragment shaders cannot read storage buffers: ink then blends every segment.
+  owners: Option<Owners>,
   /// Highlighter layer and its bind group, sized to the last view.
   layer: Option<(wgpu::Texture, wgpu::BindGroup, (u32, u32))>,
   atlas: TextAtlas,
@@ -55,6 +58,8 @@ struct PageGpu {
   /// Highlighter shapes start here in `shapes`.
   highlighter_start: u32,
   highlighter_end: u32,
+  /// Storage windows over the ink instances (`None` without `Renderer::owners`).
+  windows: Option<Windows>,
   quads: Option<wgpu::Buffer>,
   /// `None` until uploaded.
   textures: Vec<Option<wgpu::BindGroup>>,
@@ -69,6 +74,10 @@ struct Dynamic {
 
 impl Dynamic {
   fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[T]) {
+    self.write_as(device, queue, items, wgpu::BufferUsages::empty());
+  }
+
+  fn write_as<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[T], extra: wgpu::BufferUsages) {
     self.len = items.len() as u32;
     if items.is_empty() {
       return;
@@ -80,7 +89,7 @@ impl Dynamic {
       self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("oxnote dynamic shapes"),
         size,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | extra,
         mapped_at_creation: false,
       }));
     }
@@ -99,10 +108,37 @@ impl Dynamic {
 /// into ordinary ink and highlighter.
 #[derive(Default)]
 struct Overlay {
-  delta: Dynamic,
+  delta: Strokes,
   delta_highlighter: Dynamic,
-  wet: Dynamic,
+  wet: Strokes,
   wet_highlighter: Dynamic,
+}
+
+/// Ink instances with their storage windows.
+#[derive(Default)]
+struct Strokes {
+  shapes: Dynamic,
+  windows: Option<Windows>,
+}
+
+impl Strokes {
+  fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, ink: &[Shape]) {
+    let storage = if owners.is_some() {
+      wgpu::BufferUsages::STORAGE
+    } else {
+      wgpu::BufferUsages::empty()
+    };
+    self.shapes.write_as(device, queue, &linked(ink), storage);
+    self.windows = owners
+      .zip(self.shapes.buffer.as_ref())
+      .map(|(o, b)| o.windows(device, b, self.shapes.len));
+  }
+
+  fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+    if let Some(buffer) = self.shapes.buffer.as_ref().filter(|_| self.shapes.len > 0) {
+      owners::draw(pass, buffer, self.windows.as_ref(), 0..self.shapes.len);
+    }
+  }
 }
 
 impl Overlay {
@@ -203,11 +239,15 @@ impl Renderer {
       }],
     });
 
-    let shapes_module = shader(
-      device,
-      "oxnote shapes",
-      &format!("{COMMON}\n{}", include_str!("shaders/shapes.wgsl")),
-    );
+    let owners = Owners::new(device);
+    let shapes_src = |owned: bool| {
+      let owns = if owned {
+        include_str!("shaders/owners.wgsl")
+      } else {
+        "fn owns(i: Out) -> bool { return true; }"
+      };
+      format!("{COMMON}\n{}\n{owns}", include_str!("shaders/shapes.wgsl"))
+    };
     let shape_attrs = wgpu::vertex_attr_array![
       0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Float32x4
     ];
@@ -226,25 +266,38 @@ impl Renderer {
         },
       ],
     })];
-    let shapes = pipeline(
-      device,
-      "oxnote shapes",
-      &[&uniform_layout],
-      &shapes_module,
-      &shape_buffers,
-      format,
-      wgpu::BlendState::ALPHA_BLENDING,
-    );
+    let plain_module = shader(device, "oxnote shapes", &shapes_src(false));
+    let shapes = match &owners {
+      Some(o) => pipeline(
+        device,
+        "oxnote shapes",
+        &[&uniform_layout, &o.layout],
+        &shader(device, "oxnote shapes", &shapes_src(true)),
+        &shape_buffers,
+        format,
+        wgpu::BlendState::ALPHA_BLENDING,
+      ),
+      None => pipeline(
+        device,
+        "oxnote shapes",
+        &[&uniform_layout],
+        &plain_module,
+        &shape_buffers,
+        format,
+        wgpu::BlendState::ALPHA_BLENDING,
+      ),
+    };
     let max = wgpu::BlendComponent {
       src_factor: wgpu::BlendFactor::One,
       dst_factor: wgpu::BlendFactor::One,
       operation: wgpu::BlendOperation::Max,
     };
+    // max blending already covers overlapping highlighter segments once
     let highlighter = pipeline(
       device,
       "oxnote highlighter",
       &[&uniform_layout],
-      &shapes_module,
+      &plain_module,
       &shape_buffers,
       HIGHLIGHTER_FORMAT,
       wgpu::BlendState { color: max, alpha: max },
@@ -323,6 +376,7 @@ impl Renderer {
       sampler,
       composite,
       composite_layout,
+      owners,
       layer: None,
       atlas,
       viewport,
@@ -345,11 +399,17 @@ impl Renderer {
     let mut all: Vec<Shape> = Vec::with_capacity(scene.shapes.len() + scene.highlighter.len());
     all.extend_from_slice(&scene.shapes);
     all.extend_from_slice(&scene.highlighter);
+    owners::link_strokes(&mut all[..scene.shapes.len()]);
+    let extra = if self.owners.is_some() {
+      wgpu::BufferUsages::STORAGE
+    } else {
+      wgpu::BufferUsages::empty()
+    };
     let shapes = (!all.is_empty()).then(|| {
       device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("oxnote shapes"),
         contents: bytemuck::cast_slice(&all),
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | extra,
       })
     });
     let rects: Vec<[f32; 4]> = scene
@@ -364,16 +424,22 @@ impl Renderer {
         usage: wgpu::BufferUsages::VERTEX,
       })
     });
+    let windows = self
+      .owners
+      .as_ref()
+      .zip(shapes.as_ref())
+      .map(|(o, b)| o.windows(device, b, scene.shapes.len() as u32));
     let textures = vec![None; decoded.len()];
     self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
       shapes,
       highlighter_start: scene.shapes.len() as u32,
       highlighter_end: all.len() as u32,
+      windows,
       quads,
       textures,
     });
-    self.overlay.delta.len = 0;
+    self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
   }
 
@@ -486,12 +552,12 @@ impl Renderer {
   }
 
   pub fn set_delta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &[Shape], highlighter: &[Shape]) {
-    self.overlay.delta.write(device, queue, ink);
+    self.overlay.delta.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.delta_highlighter.write(device, queue, highlighter);
   }
 
   pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &[Shape], highlighter: &[Shape]) {
-    self.overlay.wet.write(device, queue, ink);
+    self.overlay.wet.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.wet_highlighter.write(device, queue, highlighter);
   }
 
@@ -768,8 +834,7 @@ impl Renderer {
               let Some(buffer) = &page.shapes else { continue };
               pass.set_pipeline(&self.shapes);
               pass.set_bind_group(0, &self.uniform_group, &[]);
-              pass.set_vertex_buffer(0, buffer.slice(..));
-              pass.draw(0..6, range.clone());
+              owners::draw(&mut pass, buffer, page.windows.as_ref(), range.clone());
             }
             Cmd::Image(i) => {
               let (Some(quads), Some(texture)) = (

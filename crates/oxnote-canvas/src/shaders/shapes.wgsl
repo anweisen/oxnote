@@ -12,12 +12,16 @@ struct Out {
   @location(1) @interpolate(flat) a: vec2<f32>,
   @location(2) @interpolate(flat) b: vec2<f32>,
   @location(3) @interpolate(flat) r: vec2<f32>,
-  @location(4) @interpolate(flat) kind: u32,
+  // bit 31: a box; bit 30: check the stroke's other segments (`owns`); bits 0-29: the instance index
+  @location(4) @interpolate(flat) tag: u32,
   @location(5) @interpolate(flat) color: vec4<f32>,
 };
 
+// Ink narrower than this on screen, in pixels, is drawn with one coverage per stroke (`owns`).
+const OWNED_BELOW_PX: f32 = 2.0;
+
 @vertex
-fn vs(@builtin(vertex_index) vi: u32, s: Inst) -> Out {
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, s: Inst) -> Out {
   let a = to_px(s.a);
   let b = to_px(s.b);
   var r = s.r * u.k;
@@ -47,8 +51,12 @@ fn vs(@builtin(vertex_index) vi: u32, s: Inst) -> Out {
   o.a = a;
   o.b = b;
   o.r = r;
-  o.kind = s.kind;
+  o.tag = ((s.kind & 255u) << 31u) | (ii & 0x3fffffffu);
   o.color = color;
+  // only thin or translucent ink shows overlapping segments; wider opaque ink skips the per-stroke check
+  if ((s.kind >> 8u) != 0u && (max(r.x, r.y) * 2.0 < OWNED_BELOW_PX || color.a < 1.0)) {
+    o.tag = o.tag | (1u << 30u);
+  }
   return o;
 }
 
@@ -91,13 +99,13 @@ fn sd_box(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
   var dist: f32;
-  if (i.kind == 1u) {
+  if ((i.tag >> 31u) == 1u) {
     dist = sd_box(i.p, i.a, i.b, i.r.x);
   } else {
     dist = sd_capsule(i.p, i.a, i.b, i.r.x, i.r.y);
   }
   let coverage = clamp(0.5 - dist, 0.0, 1.0);
-  if (coverage <= 0.0) {
+  if (coverage <= 0.0 || !owns(i)) {
     discard;
   }
   return vec4<f32>(i.color.rgb, i.color.a * coverage);

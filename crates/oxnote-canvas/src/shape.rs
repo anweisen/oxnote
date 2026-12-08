@@ -7,6 +7,11 @@ use oxnote_ink::radius;
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
 
+/// `Shape::group` of a segment that continues the previous instance's stroke.
+pub const SAME_GROUP: u32 = 0;
+/// `Shape::group` of an instance that starts a stroke or stands alone.
+pub const NEW_GROUP: u32 = 1;
+
 /// Opacity of highlighter ink (times the stroke colour's own alpha).
 pub const HIGHLIGHTER_OPACITY: f32 = 0.45;
 
@@ -19,8 +24,11 @@ pub struct Shape {
   pub b: [f32; 2],
   pub ra: f32,
   pub rb: f32,
+  /// [`KIND_CAPSULE`] or [`KIND_BOX`]; the renderer stores stroke links above the low byte on upload.
   pub kind: u32,
-  pub _pad: u32,
+  /// [`NEW_GROUP`] or [`SAME_GROUP`]: the instances of one stroke are drawn as one coverage, so pixels where its
+  /// segments overlap are not blended twice.
+  pub group: u32,
   /// Straight-alpha sRGB, 0..1.
   pub color: [f32; 4],
 }
@@ -41,7 +49,7 @@ impl Shape {
       ra,
       rb,
       kind: KIND_CAPSULE,
-      _pad: 0,
+      group: NEW_GROUP,
       color,
     }
   }
@@ -59,7 +67,7 @@ impl Shape {
       ra: h,
       rb: h,
       kind: KIND_BOX,
-      _pad: 0,
+      group: NEW_GROUP,
       color,
     }
   }
@@ -125,13 +133,17 @@ pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
     )),
     n => {
       for i in 1..n {
-        out.push(Shape::tapered(
+        let mut s = Shape::tapered(
           pt(i - 1),
           pt(i),
           radius(stroke.width, stroke.points[i - 1].pressure),
           radius(stroke.width, stroke.points[i].pressure),
           color,
-        ));
+        );
+        if i > 1 {
+          s.group = SAME_GROUP;
+        }
+        out.push(s);
       }
     }
   }

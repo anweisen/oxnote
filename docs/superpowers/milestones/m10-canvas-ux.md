@@ -134,6 +134,9 @@ PDF pages). Measure input-to-present latency (injected pen end-to-end, p50/p95) 
 while panning on a large real page (P1/P2 locally, plus a large synthetic fixture for CI/bench), and fix whatever
 grows with page size (full redraws, per-frame tessellation, hit testing). Baseline: p50 14.7 ms, p95 23.1 ms on a small
 page.
+- Full-page level of detail for the per-stroke coverage path (M9-3): on the synthetic large page (2.49 M segments)
+  the whole page in view takes 72.3 ms against 34.3 ms without it (Intel iGPU), as every sub-pixel segment checks its
+  neighbours; 100 % zoom is within 6 %.
 
 ### M10-5 Pen data check on Windows
 

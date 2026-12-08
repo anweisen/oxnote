@@ -65,9 +65,18 @@ OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenot
 
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 
-Status: open. In M9: joint darkening, anti-aliasing at low zoom, one shared pressure function (done 2026-12-08:
-`oxnote_ink::radius`, used by the canvas; `bench -- --synthetic-large` measures a large ink page); the pressure curve fit
-moved to M15-3.
+Status: in progress (coverage done, oracle check at milestone end). In M9: joint darkening, anti-aliasing at low zoom,
+one shared pressure function (done 2026-12-08: `oxnote_ink::radius`, used by the canvas; `bench -- --synthetic-large`
+measures a large ink page); the pressure curve fit moved to M15-3.
+
+Coverage (done 2026-12-08): ink narrower than 2 px on screen or translucent is drawn with one coverage per stroke: a
+pixel takes only the stroke's nearest segment (the fragment shader checks up to 8 neighbouring segments, read from the
+instance buffer bound as storage in windows under the device limit). Wider opaque ink, highlighters (max blending in
+their layer) and devices without storage buffers in fragment shaders (WebGL) keep the old path. Goldens
+`thin_stroke`, `translucent_stroke` (centre-line alpha spread 0.006 and 0.000, was 0.542 and 0.204). Intel iGPU,
+synthetic large page: 100 % zoom 8.97 ms (baseline 8.50, +5.5 %); full page 72.3 ms (baseline 34.3): level of detail
+there is M10-4. Rejected by measurement: a per-stroke depth test (first fragment wins, so strokes get holes; +51 %
+full page) and a coverage layer per batch of strokes (exact, but 8x full page, 2x at 100 %).
 
 Problem (seen on Windows with a real pen): at low zoom handwriting has jagged edges, and stroke width as a function of
 pressure looks different from OneNote. Imported ink must look like OneNote: same width curve, same smoothing,

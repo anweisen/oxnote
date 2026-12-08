@@ -6,6 +6,7 @@
 mod fonts;
 mod header;
 mod images;
+mod owners;
 mod pdf;
 mod render;
 mod scene;
