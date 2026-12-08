@@ -194,6 +194,63 @@ mod tests {
   use super::*;
   use serde_json::json;
 
+  /// Variants of `Op` and their fields as declared in this file, one variant per line.
+  fn op_fields() -> String {
+    let body = include_str!("op.rs")
+      .split("pub enum Op {\n")
+      .nth(1)
+      .and_then(|rest| rest.split("\n}\n").next())
+      .expect("enum Op in op.rs");
+    let mut out = String::new();
+    for line in body.lines() {
+      if let Some(v) = line.strip_prefix("  ").filter(|l| l.starts_with(char::is_uppercase)) {
+        if !out.is_empty() {
+          out.push('\n');
+        }
+        out.push_str(v.trim_end_matches([' ', '{', ',']));
+        out.push(':');
+      } else if let Some(f) = line.strip_prefix("    ").filter(|l| l.starts_with(char::is_lowercase))
+        && let Some((name, _)) = f.split_once(':')
+      {
+        out.push(' ');
+        out.push_str(name);
+      }
+    }
+    out
+  }
+
+  /// The op list `SNAPSHOT_FORMAT` was last reviewed against.
+  const REVIEWED: (u32, &str) = (
+    2,
+    "SetNotebook: name color\n\
+     CreateGroup: id parent pos name\n\
+     CreateSection: id parent pos name color\n\
+     UpdateEntry: id name color parent pos\n\
+     DeleteEntry: id\n\
+     CreatePage: id section pos title level created_ms modified_ms author background\n\
+     UpdatePage: id title level section pos modified_ms\n\
+     DeletePage: id\n\
+     SetPageBackground: page background\n\
+     CreateBlock: page pos block\n\
+     UpdateBlock: id position size anchor pos content\n\
+     DeleteBlock: id\n\
+     AddStrokes: block strokes after revive\n\
+     RemoveStrokes: block ids\n\
+     TextUpdate: block update\n\
+     AddAsset: asset\n\
+     PutDocument: document",
+  );
+
+  #[test]
+  fn snapshot_format_reviewed_for_every_op_and_field() {
+    assert_eq!(
+      (crate::SNAPSHOT_FORMAT, op_fields().as_str()),
+      REVIEWED,
+      "Op changed: a reader that skips the new op or field builds snapshots without it, so bump SNAPSHOT_FORMAT \
+       (store.rs; CLAUDE.md gotcha) unless replay is unaffected, then update REVIEWED"
+    );
+  }
+
   #[test]
   fn wire_format() {
     let id = Uuid::from_u128(1);
