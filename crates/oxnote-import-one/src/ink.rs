@@ -41,7 +41,7 @@ impl PageCtx<'_> {
       .absolute_path()
       .iter()
       .map(|p| InkPoint {
-        pressure: if ignore_pressure { None } else { p.pressure() },
+        pressure: point_pressure(ignore_pressure, p.pressure()),
         ..InkPoint::new(p.x() * PT_PER_INK_UNIT, p.y() * PT_PER_INK_UNIT)
       })
       .collect();
@@ -72,5 +72,23 @@ impl PageCtx<'_> {
       fit_to_curve: stroke.fit_to_curve(),
       points,
     })
+  }
+}
+
+/// The parser reports pressure even on strokes marked ignore-pressure; OneNote draws those at constant width.
+fn point_pressure(ignore_pressure: bool, raw: Option<f32>) -> Option<f32> {
+  if ignore_pressure { None } else { raw }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::point_pressure;
+
+  #[test]
+  fn ignore_pressure_drops_the_pressure() {
+    assert_eq!(point_pressure(true, Some(0.5)), None);
+    assert_eq!(point_pressure(false, Some(0.5)), Some(0.5));
+    assert_eq!(point_pressure(false, None), None);
+    assert_eq!(point_pressure(true, None), None);
   }
 }

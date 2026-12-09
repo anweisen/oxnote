@@ -614,6 +614,8 @@ fn handwriting_has_pressure() {
   }));
 }
 
+/// Needs the fetched samples for highlighters (none in the vendored ones), so it guards locally only; the
+/// ignore-pressure rule itself is unit-tested in `src/ink.rs`.
 #[test]
 fn highlighters_have_no_pressure() {
   let mut highlighters = 0;
@@ -642,7 +644,7 @@ fn highlighters_have_no_pressure() {
 }
 
 /// Counts from the M15 upstream evidence: no vendored sample sets fit-to-curve; the fetched Quick Notes section sets
-/// it on all 210 strokes.
+/// it on all 210 strokes. The positive case therefore runs locally only (CI does not fetch).
 #[test]
 fn fit_to_curve_imported() {
   for rel in ["onenote-rs/handwriting_recognition.one", "joplin-converter/ink.one"] {
