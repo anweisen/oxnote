@@ -140,6 +140,9 @@ Status: needs check (Windows side by side, plan Task 8; oracle sizes applied).
 Done so far (2026-12-08): pages open at 100 % on desktop and web (Fit width stays a button); the header uses the
 measured OneNote numbers (P2 page 1.1, PageTitle QuickStyle) and draws the long localized date with the time set
 apart (Windows and web from the system or browser locale, English in UTC elsewhere); golden `page_header`.
+Fix (2026-12-09): the title font "Calibri Light" was never found on Windows (fontdb files it as family "Calibri",
+weight 300), so the title fell back to Noto Sans, about 17 % wider; legacy names like "Calibri Light" now resolve to
+the family with that weight, for the header and imported text.
 
 Report (user, side-by-side of P2 page 1.1, OneNote vs desktop release on Windows at 125 % display scale, 2026-12-05):
 content positions match (ink, images and text keep the same proportions to each other), but the page as a whole

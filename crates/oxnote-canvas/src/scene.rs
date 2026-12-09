@@ -12,7 +12,7 @@ use oxnote_core::{
 };
 
 use crate::HeaderDateFormat;
-use crate::fonts::{Fonts, is_math_font};
+use crate::fonts::{Fonts, InstalledFont, is_math_font};
 use crate::header;
 use crate::pdf::PdfSlot;
 use crate::shape::{self, Shape, rgba};
@@ -573,8 +573,11 @@ impl Builder<'_> {
     buffer.set_wrap(Wrap::WordOrGlyph);
     buffer.set_size(width.map(|w| w.max(1.0)), None);
     let mut attrs = Attrs::new().color(text_color(color));
-    if let Some(name) = family.as_deref() {
-      attrs = attrs.family(Family::Name(name));
+    if let Some(font) = &family {
+      attrs = attrs.family(Family::Name(&font.family));
+      if let Some(weight) = font.weight {
+        attrs = attrs.weight(weight);
+      }
     }
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fs, false);
@@ -637,7 +640,7 @@ impl Builder<'_> {
       .filter(|s| *s > 0.0)
       .unwrap_or(DEFAULT_FONT_SIZE);
 
-    let families: Vec<Option<String>> = p
+    let families: Vec<Option<InstalledFont>> = p
       .runs
       .iter()
       .map(|r| self.fonts.installed(r.style.font.as_deref()))
@@ -654,14 +657,18 @@ impl Builder<'_> {
         .metrics(Metrics::new(size, size * LINE_HEIGHT))
         .color(text_color(colors[i]))
         .metadata(i)
-        .weight(if s.bold { Weight::BOLD } else { Weight::NORMAL })
+        .weight(match &families[i] {
+          _ if s.bold => Weight::BOLD,
+          Some(InstalledFont { weight: Some(w), .. }) => *w,
+          _ => Weight::NORMAL,
+        })
         .style(if s.italic && !s.font.as_deref().is_some_and(is_math_font) {
           Style::Italic
         } else {
           Style::Normal
         });
-      if let Some(name) = &families[i] {
-        attrs = attrs.family(Family::Name(name));
+      if let Some(font) = &families[i] {
+        attrs = attrs.family(Family::Name(&font.family));
       }
       attrs
     };
@@ -1018,6 +1025,24 @@ mod tests {
       &HashMap::new(),
       crate::format_header_date,
     )
+  }
+
+  #[test]
+  fn header_title_uses_calibri_light_named_by_its_legacy_family() {
+    let mut fonts = Fonts::with_fonts(false, crate::fonts::calibri_light_fonts());
+    let light = fonts
+      .system
+      .db()
+      .faces()
+      .find(|f| f.post_script_name == "Calibri-Light")
+      .unwrap()
+      .id;
+    let nb = Notebook::new("t");
+    let mut p = page(Vec::new());
+    p.title = "A page title".into();
+    let scene = Scene::build(&p, &nb, &mut fonts, &HashMap::new(), crate::format_header_date);
+    let run = scene.texts[0].buffer.layout_runs().next().unwrap();
+    assert!(run.glyphs.iter().all(|g| g.font_id == light));
   }
 
   #[test]
