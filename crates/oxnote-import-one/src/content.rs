@@ -134,7 +134,10 @@ impl<'a> PageCtx<'a> {
       match (set.kind(), vertical) {
         (RuleLineKind::Lines, false) => lines.horizontal = self.line_set(set),
         (RuleLineKind::Lines, true) => lines.vertical = self.line_set(set),
-        (RuleLineKind::Margin, true) => lines.margin = line_color(set).map(|color| MarginLine { color }),
+        (RuleLineKind::Margin, true) => match line_color(set) {
+          Some(color) => lines.margin = Some(MarginLine { color }),
+          None => self.warn("skipped a margin line without a colour"),
+        },
         (kind, _) => self.warn(format!("skipped rule lines of unknown kind {kind:?}")),
       }
     }

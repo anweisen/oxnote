@@ -48,7 +48,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # upstream merges or releases them; see CLAUDE.md.
 [workspace.dependencies.onenote_parser]
 git = "https://github.com/anweisen/onenote.rs"
-rev = "2f214fd20214f070342f3c54077e9d18803fc520"
+rev = "77f4fd44644911190b7b653302c558d7c0fd3a4d"
 default-features = false
 
 # the web viewer's wasm (scripts/build-web.sh): smallest gzipped download, see

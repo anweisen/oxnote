@@ -3779,7 +3779,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 [[package]]
 name = "onenote_parser"
 version = "2.1.1"
-source = "git+https://github.com/anweisen/onenote.rs?rev=2f214fd20214f070342f3c54077e9d18803fc520#2f214fd20214f070342f3c54077e9d18803fc520"
+source = "git+https://github.com/anweisen/onenote.rs?rev=77f4fd44644911190b7b653302c558d7c0fd3a4d#77f4fd44644911190b7b653302c558d7c0fd3a4d"
 dependencies = [
  "bytes",
  "encoding_rs",
@@ -3800,7 +3800,7 @@ dependencies = [
 [[package]]
 name = "onenote_parser-macros"
 version = "2.1.1"
-source = "git+https://github.com/anweisen/onenote.rs?rev=2f214fd20214f070342f3c54077e9d18803fc520#2f214fd20214f070342f3c54077e9d18803fc520"
+source = "git+https://github.com/anweisen/onenote.rs?rev=77f4fd44644911190b7b653302c558d7c0fd3a4d#77f4fd44644911190b7b653302c558d7c0fd3a4d"
 dependencies = [
  "proc-macro2",
  "quote",
