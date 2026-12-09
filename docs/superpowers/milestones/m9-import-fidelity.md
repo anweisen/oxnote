@@ -70,8 +70,11 @@ OneNote oracle (Windows, OneNote 16.0.20625, 2026-12-08; XML in `testdata/onenot
 
 Canvas (done 2026-12-08, `oxnote-canvas/src/background.rs`, desktop and web): the page colour replaces the clear
 colour; rule, grid and margin lines are drawn in their own pipeline before everything else, through (36, 17.25) pt in
-both directions, 1 device px wide at every zoom, on the pixel that holds the position. A line set fades linearly from
-8 px on-screen spacing down to nothing at 4 px (implementer's call, checked in Task 8); a spacing that is not finite
+both directions, 1 device px wide at every zoom, on the pixel that holds the position. A line set keeps its full colour
+while its on-screen spacing is at least 2 px and fades linearly to nothing at 1 px (lines closer than a pixel would
+fill the page). Oracle (Task 8, OneNote 16 at 25 % on all 16 fixture pages): every line stays 1 device px in full
+colour, even the 12 pt grid at a 4 px pitch; the band below 2 px is still to be checked at OneNote's 10 % minimum
+zoom. A spacing that is not finite
 and positive is ignored. Goldens `page_backgrounds_100` and `page_backgrounds_25` (every fixture pattern built in code;
 page 15, A4, draws like page 7 as oxnote has no paper size), `background_lines_are_one_device_pixel`,
 `background_lines_stay_under_ink_when_panned` (a panned, zoomed view keeps ink written on a line on that line); the

@@ -12,10 +12,11 @@ pub(crate) const LINE_ORIGIN: Point = Point { x: 36.0, y: 17.25 };
 pub(crate) const MARGIN_X: f32 = LINE_ORIGIN.x;
 /// Width of every background line in device pixels, at every zoom.
 pub(crate) const LINE_PX: f32 = 1.0;
-/// On-screen spacing (px) from which a line set is drawn in its full colour; below it the lines fade.
-pub(crate) const FADE_FROM_PX: f32 = 8.0;
-/// On-screen spacing (px) at or below which a line set is not drawn, so zoomed-out pages do not fill with colour.
-pub(crate) const HIDDEN_AT_PX: f32 = 4.0;
+/// On-screen spacing (px) from which a line set is drawn in its full colour; below it the lines fade. OneNote keeps
+/// full colour at least down to 4 px (12 pt grid at 25 %).
+pub(crate) const FADE_FROM_PX: f32 = 2.0;
+/// On-screen spacing (px) at or below which a line set is not drawn: lines closer than a pixel would fill the page.
+pub(crate) const HIDDEN_AT_PX: f32 = 1.0;
 /// Upper bound of lines per set and frame, whatever the inputs.
 const MAX_LINES: usize = 1 << 16;
 
@@ -193,8 +194,8 @@ mod tests {
         };
         assert!(n <= bound, "zoom {zoom}, spacing {spacing}: {n} lines > {bound}");
         assert!(n <= (size.0 + size.1) as usize / HIDDEN_AT_PX as usize + 3);
-        if zoom == 0.05 {
-          assert!(n <= 1, "zoom 5 % draws only the margin line, got {n}");
+        if on_screen <= HIDDEN_AT_PX {
+          assert!(n <= 1, "zoom {zoom}, spacing {spacing}: only the margin line, got {n}");
         } else {
           assert!(n >= 2, "zoom {zoom}, spacing {spacing}: {n} lines");
         }
@@ -224,7 +225,7 @@ mod tests {
     assert_eq!(alpha(FADE_FROM_PX), 255);
     assert_eq!(alpha(40.0), 255);
     assert_eq!(alpha(HIDDEN_AT_PX), 0);
-    assert_eq!(alpha(2.0), 0);
+    assert_eq!(alpha(0.5), 0);
     let mid = alpha((FADE_FROM_PX + HIDDEN_AT_PX) / 2.0);
     assert!((126..=129).contains(&mid), "{mid}");
     let ramp: Vec<u8> = (0..=40).map(|i| alpha(HIDDEN_AT_PX + i as f32 * 0.1)).collect();
@@ -232,7 +233,7 @@ mod tests {
     // a translucent line colour fades from its own alpha
     let half = RuleLines {
       horizontal: Some(LineSet {
-        spacing: 6.0,
+        spacing: 1.5,
         color: Color::rgba(0, 0, 0, 100),
       }),
       vertical: None,
@@ -242,6 +243,28 @@ mod tests {
       .next()
       .unwrap();
     assert_eq!(a.color.a, 50);
+  }
+
+  fn first_alpha(spacing: f32, scale: f32) -> u8 {
+    let mut l = background_lines(&grid(spacing), Rect::new(0.0, 0.0, 1000.0, 1000.0), scale);
+    l.next().map_or(0, |l| l.color.a)
+  }
+
+  #[test]
+  fn a_12_pt_grid_at_25_percent_draws_in_full_colour() {
+    // OneNote at 25 %: the 12 pt grid is 4 px apart on screen and every line keeps its full colour
+    assert_eq!(first_alpha(12.0, PX_PER_PT * 0.25), 255);
+    assert_eq!(first_alpha(4.0, 1.0), 255);
+    assert_eq!(first_alpha(2.0, 1.0), 255);
+  }
+
+  #[test]
+  fn lines_closer_than_two_pixels_fade_to_nothing_at_one() {
+    let a = first_alpha(1.5, 1.0);
+    assert!((126..=129).contains(&a), "{a}");
+    assert!(first_alpha(1.9, 1.0) > first_alpha(1.2, 1.0));
+    assert_eq!(first_alpha(1.0, 1.0), 0);
+    assert_eq!(first_alpha(0.5, 1.0), 0);
   }
 
   #[test]
