@@ -11,8 +11,10 @@ expression: "probe(\"onenote-rs/New Section Group\")"
       "pages": [
         {
           "files": 0,
+          "image_rects": [],
           "images": 0,
           "ink_objects": 0,
+          "ink_rects": [],
           "ink_strokes": null,
           "level": 0,
           "tables": [],
@@ -31,8 +33,17 @@ expression: "probe(\"onenote-rs/New Section Group\")"
       "pages": [
         {
           "files": 0,
+          "image_rects": [
+            [
+              32.999992,
+              73.47,
+              446.25,
+              631.5
+            ]
+          ],
           "images": 1,
           "ink_objects": 0,
+          "ink_rects": [],
           "ink_strokes": null,
           "level": 0,
           "tables": [],
@@ -41,8 +52,10 @@ expression: "probe(\"onenote-rs/New Section Group\")"
         },
         {
           "files": 1,
+          "image_rects": [],
           "images": 0,
           "ink_objects": 0,
+          "ink_rects": [],
           "ink_strokes": null,
           "level": 0,
           "tables": [],

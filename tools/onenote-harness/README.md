@@ -74,7 +74,8 @@ paragraph (`edit`) and checks that OneNote still shows the same content.
     "title": "...", "level": 0,
     "texts": ["paragraph text, normalized", "..."],
     "tables": [ [ ["cell", "cell"], ["cell", "cell"] ] ],
-    "images": 1, "files": 0, "ink_objects": 1, "ink_strokes": 3
+    "images": 1, "files": 0, "ink_objects": 1, "ink_strokes": 3,
+    "image_rects": [ [36, 86.4, 320, 240] ], "ink_rects": [ [40.5, 300, 120.25, 48] ]
   } ] } ],
   "errors": [], "notes": []
 }
@@ -86,6 +87,12 @@ paragraph (`edit`) and checks that OneNote still shows the same content.
 - `files` counts attachments and audio/video recordings. PDF printout pages count as images.
 - `ink_strokes` is null when the reader cannot count strokes (OneNote's page XML has one `InkDrawing` per ink object),
   so ink is compared by presence plus stroke count where both sides know it.
+- `image_rects`, `ink_rects`: `[x, y, w, h]` in pt from the page origin, of images (PDF printout pages included) and ink
+  drawings placed directly on the page; images and ink inside outlines and blocks anchored to something else are
+  not listed. OneNote: `Position` and `Size` of the page's `one:Image` and `one:InkDrawing` children; oxnote: the
+  block position plus the image size (0 x 0 when the model stores none) or the ink stroke bounds. Null when the
+  reader cannot tell (OfficeIMO, cases); compared only when both sides have them: each expected rect is paired with
+  the nearest unpaired actual rect and reported when any coordinate differs by more than 1 pt, unpaired rects too.
 
 ## Safety
 

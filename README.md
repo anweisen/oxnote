@@ -220,7 +220,11 @@ draw a grey placeholder. PDF pages draw from tiles the host renders with `oxnote
 times of a page in a 1920x1080 view (`all`: the slowest page loads, split into prepare and upload); `bench --
 --synthetic-large` instead builds a seeded 20 000-stroke ink page (1500 x 20000 pt) and prints mean and p95 frame times
 for the whole page and a 100 % zoom view (`WGPU_ADAPTER_NAME=llvmpipe` picks the adapter); `--example adapters` lists
-the GPU adapters wgpu finds.
+the GPU adapters wgpu finds. `--example ink_widths -- <png> [--blobs] [--threshold 0.5]` measures ink in a screenshot
+(OneNote's or `oxnote render`'s): per pixel column the longest vertical run of ink pixels (`x,width_px`), or with
+`--blobs` each connected ink area (`cx,cy,width_px,height_px`); a pixel is ink when it is darker than the threshold
+between the background (most common colour) and the darkest colour; unit tests run with
+`cargo test -p oxnote-canvas --example ink_widths`.
 
 The bundled fonts are Noto Sans and Noto Sans Math (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1,
 `fonts/OFL.txt`; together about 2.4 MB). The OFL allows bundling the fonts with software under any license; the font

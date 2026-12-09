@@ -47,7 +47,8 @@ found a difference. Verify: oracle comparison of ramps and dots; unit tests for 
 
 ### M15-4 Images not matched by position against OneNote
 
-Status: open (low priority). Moved from M9-4.
+Status: waiting on W5 (low priority). Moved from M9-4. The probe now carries page-level `image_rects` and `ink_rects`
+(OneNote `Position`/`Size` vs the importer's layout, compared within 1 pt by the harness); W5 runs it on P1/P2.
 
 While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine; the 8 are
 not recorded anywhere). Find out whether they are misplaced and fix if so, with a synthetic fixture.

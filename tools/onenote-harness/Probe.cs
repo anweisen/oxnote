@@ -31,6 +31,9 @@ public sealed class ProbePage {
   public int InkObjects { get; set; }
   // Null when the reader cannot count strokes (OneNote's page XML only exposes ink objects).
   public int? InkStrokes { get; set; }
+  // [x, y, w, h] in pt of images and ink drawings placed directly on the page; null when the reader cannot tell.
+  public List<double[]>? ImageRects { get; set; }
+  public List<double[]>? InkRects { get; set; }
 }
 
 public static class Json {

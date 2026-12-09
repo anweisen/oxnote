@@ -11,8 +11,10 @@ expression: "probe(\"interop/OneWithFileData.one\")"
       "pages": [
         {
           "files": 1,
+          "image_rects": [],
           "images": 0,
           "ink_objects": 0,
+          "ink_rects": [],
           "ink_strokes": null,
           "level": 0,
           "tables": [],

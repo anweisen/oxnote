@@ -11,8 +11,17 @@ expression: "probe(\"joplin-converter/Printout.one\")"
       "pages": [
         {
           "files": 1,
+          "image_rects": [
+            [
+              36.0,
+              180.72,
+              612.0,
+              792.0
+            ]
+          ],
           "images": 1,
           "ink_objects": 0,
+          "ink_rects": [],
           "ink_strokes": null,
           "level": 0,
           "tables": [],

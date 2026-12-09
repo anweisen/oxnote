@@ -13,8 +13,17 @@ expression: "probe(\"onenote-rs/New Section 1.one\")"
       "pages": [
         {
           "files": 0,
+          "image_rects": [],
           "images": 1,
           "ink_objects": 1,
+          "ink_rects": [
+            [
+              38.63622,
+              1095.3921,
+              469.5039,
+              57.17578
+            ]
+          ],
           "ink_strokes": 1,
           "level": 0,
           "tables": [

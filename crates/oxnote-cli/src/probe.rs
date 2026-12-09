@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use oxnote_core::{BlockContent, Page, SectionEntry, TextItem};
+use oxnote_core::{Block, BlockContent, Page, SectionEntry, Size, TextItem};
 use oxnote_import_one::import_path;
 use serde::Serialize;
 
@@ -33,6 +33,9 @@ struct ProbePage {
   files: u32,
   ink_objects: u32,
   ink_strokes: Option<u32>,
+  /// `[x, y, w, h]` in pt of page-level images (incl. PDF printout pages) and ink blocks; anchored blocks skipped.
+  image_rects: Option<Vec<[f32; 4]>>,
+  ink_rects: Option<Vec<[f32; 4]>>,
 }
 
 pub fn probe(path: &Path, cache: bool) -> Probe {
@@ -88,6 +91,8 @@ fn page(p: &Page) -> ProbePage {
   let mut pp = ProbePage {
     title: norm(&p.title),
     level: p.level,
+    image_rects: Some(Vec::new()),
+    ink_rects: Some(Vec::new()),
     ..Default::default()
   };
   for block in &p.blocks {
@@ -97,8 +102,30 @@ fn page(p: &Page) -> ProbePage {
       BlockContent::Ink(ink) => add_ink(&mut pp, ink.strokes.len()),
       BlockContent::File(_) => pp.files += 1,
     }
+    if block.anchor.is_none() {
+      rect(&mut pp, block);
+    }
   }
   pp
+}
+
+fn rect(pp: &mut ProbePage, block: &Block) {
+  let (x, y) = (block.position.x, block.position.y);
+  // The probe does not decode assets, so an image without a stored size reports 0 x 0.
+  let sized = |s: Option<Size>| s.map_or([x, y, 0.0, 0.0], |s| [x, y, s.width, s.height]);
+  let (rects, r) = match &block.content {
+    BlockContent::Image(i) => (&mut pp.image_rects, sized(i.size.or(block.size))),
+    BlockContent::PdfPage(p) => (&mut pp.image_rects, sized(p.size.or(block.size))),
+    BlockContent::Ink(ink) => {
+      let b = ink.bounds().unwrap_or_default();
+      (
+        &mut pp.ink_rects,
+        [x + b.origin.x, y + b.origin.y, b.size.width, b.size.height],
+      )
+    }
+    BlockContent::Text(_) | BlockContent::File(_) => return,
+  };
+  rects.get_or_insert_with(Vec::new).push(r);
 }
 
 fn add_ink(pp: &mut ProbePage, strokes: usize) {

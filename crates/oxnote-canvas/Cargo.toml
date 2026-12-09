@@ -22,3 +22,8 @@ oxnote-import-one.workspace = true
 
 [lints]
 workspace = true
+
+# Run the tool's unit tests with `cargo test`, not only with `--example ink_widths`.
+[[example]]
+name = "ink_widths"
+test = true

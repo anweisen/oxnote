@@ -30,7 +30,30 @@ public static class Compare {
     if (r.Files != a.Files) d.Add($"{at} files: expected {r.Files}, got {a.Files}");
     if ((r.InkObjects > 0) != (a.InkObjects > 0)) d.Add($"{at} ink: expected {r.InkObjects} objects, got {a.InkObjects}");
     if (r.InkStrokes is { } rs && a.InkStrokes is { } st && rs != st) d.Add($"{at} ink strokes: expected {rs}, got {st}");
+    Rects(d, at, "image", r.ImageRects, a.ImageRects);
+    Rects(d, at, "ink", r.InkRects, a.InkRects);
   }
+
+  // Pairs each expected rect with the nearest actual rect not taken yet; reports pairs more than 1 pt apart in any
+  // coordinate and rects left without a partner. Compared only when both readers can tell.
+  static void Rects(List<string> d, string at, string kind, List<double[]>? expected, List<double[]>? actual) {
+    if (expected is null || actual is null) return;
+    var left = actual.ToList();
+    for (int i = 0; i < expected.Count; i++) {
+      var e = expected[i];
+      var n = left.MinBy(x => Enumerable.Range(0, 4).Sum(k => (x[k] - e[k]) * (x[k] - e[k])));
+      if (n is null) {
+        d.Add($"{at} {kind} rect {i}: expected {Rect(e)}, no rect left");
+        continue;
+      }
+      left.Remove(n);
+      if (Enumerable.Range(0, 4).Any(k => Math.Abs(n[k] - e[k]) > 1))
+        d.Add($"{at} {kind} rect {i}: expected {Rect(e)}, nearest {Rect(n)} ({Norm.F(n[0] - e[0])}, {Norm.F(n[1] - e[1])})");
+    }
+    foreach (var x in left) d.Add($"{at} {kind} rect: unexpected {Rect(x)}");
+  }
+
+  static string Rect(double[] r) => "[" + string.Join(",", r.Select(Norm.F)) + "]";
 
   static string TableKey(List<List<string>> t) => string.Join(" / ", t.Select(r => string.Join(" | ", r)));
 

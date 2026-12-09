@@ -97,12 +97,15 @@ public static class OneNoteOracle {
     var pp = new ProbePage {
       Title = Norm.Text(string.Join(" ", page.Element(One + "Title")?.Descendants(One + "T").Select(T) ?? [])),
       Level = int.TryParse((string?)page.Attribute("pageLevel"), out var lvl) ? lvl - 1 : 0,
+      ImageRects = new(),
+      InkRects = new(),
     };
     foreach (var el in page.Elements()) {
       if (el.Name == One + "Outline") {
         foreach (var oe in el.Elements(One + "OEChildren").Elements(One + "OE")) Oe(pp, oe, null);
       } else {
         Leaf(pp, el);
+        PageRect(pp, el);
       }
     }
     return pp;
@@ -142,6 +145,18 @@ public static class OneNoteOracle {
     else if (n is "InsertedFile" or "MediaFile") pp.Files++;
     else if (n is "InkDrawing" or "InkWord" or "InkParagraph") pp.InkObjects++;
   }
+
+  static void PageRect(ProbePage pp, XElement el) {
+    var rects = el.Name == One + "Image" ? pp.ImageRects : el.Name == One + "InkDrawing" ? pp.InkRects : null;
+    if (rects is null) return;
+    var pos = el.Element(One + "Position");
+    var size = el.Element(One + "Size");
+    rects.Add([Num(pos, "x"), Num(pos, "y"), Num(size, "width"), Num(size, "height")]);
+  }
+
+  static double Num(XElement? el, string attr) =>
+    double.TryParse((string?)el?.Attribute(attr), System.Globalization.NumberStyles.Float,
+      System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : 0;
 
   static string T(XElement t) => WebUtility.HtmlDecode(Tags.Replace(t.Value, ""));
 
