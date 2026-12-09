@@ -1863,3 +1863,133 @@ fn translucent_page_colour_draws_opaque() {
   assert!(half.chunks(4).all(|px| px[3] == 255), "page drawn translucent");
   assert_eq!(half, draw(255));
 }
+
+fn curved(mut s: Stroke) -> Stroke {
+  s.fit_to_curve = true;
+  s
+}
+
+/// A sparse zigzag drawn as a fit-to-curve stroke (left) and as the plain polyline (right), at 400 %. The same page
+/// with the flag off everywhere must not pass as the golden.
+#[test]
+fn fit_to_curve() {
+  let Some(gpu) = gpu() else { return };
+  let zigzag = |x0: f32| -> Vec<InkPoint> {
+    [
+      (0.0, 20.0),
+      (8.0, 4.0),
+      (16.0, 24.0),
+      (24.0, 6.0),
+      (32.0, 22.0),
+      (40.0, 8.0),
+    ]
+    .iter()
+    .map(|&(x, y)| InkPoint::new(x0 + x, y))
+    .collect()
+  };
+  let pen = |pts| stroke(InkTool::Pen, Color::rgb(20, 40, 160), 2.0, pts);
+  let draw = |flag: bool| {
+    let ink = InkContent {
+      strokes: vec![
+        Stroke {
+          fit_to_curve: flag,
+          ..pen(zigzag(6.0))
+        },
+        pen(zigzag(54.0)),
+      ],
+    };
+    page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))])
+  };
+  let size = (540, 160);
+  let v = view(size, 4.0, Point::ZERO);
+  let nb = Notebook::new("t");
+  let assets = MemoryAssetStore::new();
+  let rgba = render(&gpu, &draw(true), &nb, &assets, v);
+  let wider = render(&gpu, &scale_strokes(&draw(true), 1.5), &nb, &assets, v);
+  check_controls("fit_to_curve", size, &rgba, DEFAULT, Some(&wider));
+  assert_rejected(
+    "fit_to_curve",
+    "without the flag",
+    size,
+    &render(&gpu, &draw(false), &nb, &assets, v),
+    DEFAULT,
+  );
+}
+
+fn spiral(theta: f32) -> Point {
+  let r = 10.0 + 2.55 * theta;
+  Point::new(80.0 + r * theta.cos(), 75.0 + r * theta.sin())
+}
+
+/// A thin (0.5 pt) 50 %-alpha fit-to-curve spiral at 100 %, from points 0.5 rad apart, so it is drawn from many short
+/// curve segments: every cut across it must carry the same ink. A sample is the alpha summed over a pixel column
+/// (or row, where the curve is steep) near the curve, scaled by the cosine of the curve's angle to that axis. Near
+/// diagonals that sum varies with the line's pixel phase even for a dense plain polyline, so they are not sampled.
+#[test]
+fn fit_to_curve_translucent() {
+  let Some(gpu) = gpu() else { return };
+  let points = (0..38)
+    .map(|i| spiral(i as f32 * 0.5))
+    .map(|p| InkPoint::new(p.x, p.y))
+    .collect();
+  let ink = InkContent {
+    strokes: vec![curved(stroke(InkTool::Pen, Color::rgba(0, 0, 0, 128), 0.5, points))],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let size = (220, 200);
+  let v = view(size, 1.0, Point::ZERO);
+  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let samples: Vec<f32> = (0..1000)
+    .map(|i| std::f32::consts::PI + i as f32 * 0.015)
+    .filter_map(|theta| {
+      let (c, a, b) = (v.to_px(spiral(theta)), spiral(theta - 0.001), spiral(theta + 0.001));
+      let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+      let len = dx.hypot(dy);
+      if dx.min(dy) > 0.35 * len {
+        return None;
+      }
+      let (x, y) = (c.x.floor() as i32, c.y.floor() as i32);
+      let window = -5..=5;
+      Some(if dx >= dy {
+        window
+          .map(|k| ink_alpha(&rgba, size.0, x as u32, (y + k) as u32))
+          .sum::<f32>()
+          * dx
+          / len
+      } else {
+        window
+          .map(|k| ink_alpha(&rgba, size.0, (x + k) as u32, y as u32))
+          .sum::<f32>()
+          * dy
+          / len
+      })
+    })
+    .collect();
+  assert_even("fit_to_curve_translucent", &samples);
+  check_controls("fit_to_curve_translucent", size, &rgba, DEFAULT, None);
+}
+
+/// A fit-to-curve stroke whose pressure ramps from 0 to 1 at 400 %: the width grows smoothly along the curve.
+#[test]
+fn pressure_ramp() {
+  let Some(gpu) = gpu() else { return };
+  let points = (0..6)
+    .map(|i| {
+      let t = i as f32 / 5.0;
+      InkPoint::with_pressure(8.0 + t * 70.0, 16.0 + 8.0 * (t * 5.0).sin(), t)
+    })
+    .collect();
+  let p = page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![curved(stroke(InkTool::Pen, Color::BLACK, 6.0, points))],
+    }),
+  )]);
+  let size = (470, 160);
+  let v = view(size, 4.0, Point::ZERO);
+  let nb = Notebook::new("t");
+  let assets = MemoryAssetStore::new();
+  let rgba = render(&gpu, &p, &nb, &assets, v);
+  let wider = render(&gpu, &scale_strokes(&p, 1.5), &nb, &assets, v);
+  check_controls("pressure_ramp", size, &rgba, DEFAULT, Some(&wider));
+}

@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use oxnote_core::{Color, InkTool, Point, Rect, Stroke};
-use oxnote_ink::radius;
+use oxnote_ink::{CURVE_TOLERANCE_PT, catmull_rom, radius};
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
@@ -114,30 +114,34 @@ pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
   c
 }
 
+/// Appends the capsules of `stroke` moved by `offset`; fit-to-curve strokes follow their curve.
 pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
-  let color = stroke_color(stroke);
-  let pt = |i: usize| {
-    let p = stroke.points[i];
-    Point::new(p.x + offset.x, p.y + offset.y)
-  };
   let finite = stroke.points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
   if !finite {
     return;
   }
-  match stroke.points.len() {
+  let mut curve = Vec::new();
+  let points = if stroke.fit_to_curve {
+    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, &mut curve);
+    &curve
+  } else {
+    &stroke.points
+  };
+  let color = stroke_color(stroke);
+  let pt = |i: usize| {
+    let p = points[i];
+    Point::new(p.x + offset.x, p.y + offset.y)
+  };
+  match points.len() {
     0 => {}
-    1 => out.push(Shape::dot(
-      pt(0),
-      radius(stroke.width, stroke.points[0].pressure),
-      color,
-    )),
+    1 => out.push(Shape::dot(pt(0), radius(stroke.width, points[0].pressure), color)),
     n => {
       for i in 1..n {
         let mut s = Shape::tapered(
           pt(i - 1),
           pt(i),
-          radius(stroke.width, stroke.points[i - 1].pressure),
-          radius(stroke.width, stroke.points[i].pressure),
+          radius(stroke.width, points[i - 1].pressure),
+          radius(stroke.width, points[i].pressure),
           color,
         );
         if i > 1 {
@@ -206,6 +210,34 @@ mod tests {
       &mut out,
     );
     assert_eq!(out.len(), 1);
+  }
+
+  #[test]
+  fn fit_to_curve_adds_segments_only_with_flag() {
+    let points = vec![
+      InkPoint::new(0.0, 0.0),
+      InkPoint::new(10.0, 10.0),
+      InkPoint::new(20.0, 0.0),
+      InkPoint::new(30.0, 10.0),
+    ];
+    let mut plain = Vec::new();
+    expand_stroke(&stroke(InkTool::Pen, points.clone()), Point::ZERO, &mut plain);
+    assert_eq!(plain.len(), 3);
+    let mut curved = Vec::new();
+    let mut s = stroke(InkTool::Pen, points.clone());
+    s.fit_to_curve = true;
+    expand_stroke(&s, Point::new(1.0, 2.0), &mut curved);
+    assert!(curved.len() > 3, "{} segments", curved.len());
+    assert_eq!(curved[0].a, [1.0, 2.0]);
+    assert_eq!(curved.last().unwrap().b, [31.0, 12.0]);
+    assert!(curved[1..].iter().all(|s| s.group == SAME_GROUP));
+    for w in curved.windows(2) {
+      assert_eq!(w[0].b, w[1].a, "segments join");
+    }
+    let mut two = Vec::new();
+    s.points.truncate(2);
+    expand_stroke(&s, Point::ZERO, &mut two);
+    assert_eq!(two.len(), 1, "two points stay one segment");
   }
 
   #[test]

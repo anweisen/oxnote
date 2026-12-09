@@ -4,7 +4,8 @@
 //! With `all` as the page number it loads every page (prepare, then upload) and prints the slowest instead.
 //!
 //! `bench -- --synthetic-large` builds a large ink page in code instead (fixed seed, same page on every run) and prints
-//! mean and p95 frame time for the whole page in view and for a 100 % zoom view in its middle.
+//! mean and p95 frame time for the whole page in view and for a 100 % zoom view in its middle, then the same for the
+//! page with every stroke fit-to-curve.
 //!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 
@@ -270,13 +271,7 @@ fn synthetic_large() {
   let t = Instant::now();
   let page = synthetic_page();
   let built = t.elapsed();
-  let nb = Notebook::new("bench");
-  let assets = MemoryAssetStore::default();
   let (device, queue) = gpu();
-  let mut canvas = Canvas::new(&device, &queue, FORMAT);
-  let t = Instant::now();
-  canvas.set_page(&device, &queue, &page, &nb, &assets);
-  let upload = t.elapsed();
   let strokes: usize = page
     .blocks
     .iter()
@@ -286,15 +281,43 @@ fn synthetic_large() {
     })
     .sum();
   println!(
-    "synthetic-large: seed {SYNTH_SEED:#x}, {} blocks, {strokes} strokes, {} ink segments; build {:.0} ms, \
-     upload {:.0} ms; {WARMUP_FRAMES} warm-up + {MEASURED_FRAMES} measured frames per view",
+    "synthetic-large: seed {SYNTH_SEED:#x}, {} blocks, {strokes} strokes, {} ink segments; build {:.0} ms; \
+     {WARMUP_FRAMES} warm-up + {MEASURED_FRAMES} measured frames per view",
     page.blocks.len(),
     ink_segments(&page),
     ms(built),
-    ms(upload)
   );
+  measure_synthetic(&device, &queue, &page, "");
+  // imported OneNote ink is mostly fit-to-curve
+  let mut curved = page;
+  for block in &mut curved.blocks {
+    if let BlockContent::Ink(ink) = &mut block.content {
+      for s in &mut ink.strokes {
+        s.fit_to_curve = true;
+      }
+    }
+  }
+  measure_synthetic(&device, &queue, &curved, "fit-to-curve ");
+}
+
+fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, label: &str) {
+  let nb = Notebook::new("bench");
+  let assets = MemoryAssetStore::default();
+  let mut canvas = Canvas::new(device, queue, FORMAT);
+  let t = Instant::now();
+  canvas.set_page(device, queue, page, &nb, &assets);
+  let upload = t.elapsed();
+  let drawn: usize = page
+    .blocks
+    .iter()
+    .map(|b| match &b.content {
+      BlockContent::Ink(i) => i.strokes.iter().map(drawn_segments).sum(),
+      _ => 0,
+    })
+    .sum();
+  println!("  {label}upload {:.0} ms, {drawn} drawn segments", ms(upload));
   let bounds = canvas.page_bounds().expect("bounds");
-  let target = target(&device);
+  let target = target(device);
 
   let mut full = View::new(SIZE, 1.0);
   full.zoom = (SIZE.0 as f32 / bounds.size.width).min(SIZE.1 as f32 / bounds.size.height) / full.scale;
@@ -303,15 +326,26 @@ fn synthetic_large() {
   zoomed.origin = Point::new(bounds.origin.x, bounds.origin.y + bounds.size.height / 2.0);
 
   for (name, mut view) in [("full page", full), ("zoom 100 %", zoomed)] {
-    frame_times(&device, &queue, &mut canvas, &target, &mut view, WARMUP_FRAMES);
-    let frames = frame_times(&device, &queue, &mut canvas, &target, &mut view, MEASURED_FRAMES);
+    frame_times(device, queue, &mut canvas, &target, &mut view, WARMUP_FRAMES);
+    let frames = frame_times(device, queue, &mut canvas, &target, &mut view, MEASURED_FRAMES);
     let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
     let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
     println!(
-      "  {name} (zoom {:.3}): frame mean {:.2} ms, p95 {:.2} ms",
+      "  {label}{name} (zoom {:.3}): frame mean {:.2} ms, p95 {:.2} ms",
       view.zoom,
       ms(mean),
       ms(p95)
     );
   }
+}
+
+fn drawn_segments(s: &Stroke) -> usize {
+  let mut curve = Vec::new();
+  let n = if s.fit_to_curve {
+    oxnote_ink::catmull_rom(&s.points, oxnote_ink::CURVE_TOLERANCE_PT, &mut curve);
+    curve.len()
+  } else {
+    s.points.len()
+  };
+  n.max(1) - 1
 }
