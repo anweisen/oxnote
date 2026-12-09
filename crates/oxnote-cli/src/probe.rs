@@ -37,7 +37,7 @@ struct ProbePage {
   ink_pressure_strokes: Option<u32>,
   /// Strokes drawn fit-to-curve; null in OneNote and OfficeIMO probes.
   ink_curve_strokes: Option<u32>,
-  /// `[x, y, w, h]` in pt of page-level images (incl. PDF printout pages) and ink blocks; anchored blocks skipped.
+  // `[x, y, w, h]` in pt of page-level images (incl. PDF printout pages) and ink blocks; anchored blocks skipped.
   image_rects: Option<Vec<[f32; 4]>>,
   ink_rects: Option<Vec<[f32; 4]>>,
 }

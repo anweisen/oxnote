@@ -56,6 +56,7 @@ dotnet run -- run --onenote                                  # cases, with OneNo
 dotnet run -- run --onenote --only 08-table                  # one case
 dotnet run -- real <notebook dir>... --onenote               # real notebooks: read, re-save, edit
 dotnet run -- probe <oxnote|officeimo|onenote> <path>        # one reader's probe
+dotnet run -- selftest                                       # the harness's own compare and XML parsing checks
 ```
 
 Output goes to `%TEMP%/oxnote-harness` (`--work DIR`): per case `expected.json`, `<reader>.json`,

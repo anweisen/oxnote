@@ -267,6 +267,8 @@ jobs:
           dotnet-version: "10.0.x"
       - name: build oxnote
         run: cargo build --locked -p oxnote-cli
+      - name: harness selftest (compare and OneNote XML parsing)
+        run: dotnet run --project tools/onenote-harness -- selftest
       - name: cases (OfficeIMO writes, oxnote and OfficeIMO read)
         run: dotnet run --project tools/onenote-harness -- run --work "$RUNNER_TEMP/harness"
       - name: real notebooks from testdata

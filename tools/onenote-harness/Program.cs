@@ -14,6 +14,7 @@ public static class Program {
                with OfficeIMO (unchanged and with one added paragraph) and check that OneNote still reads them.
       probe    <officeimo|oxnote|onenote> <path> [--work DIR] [--oxnote EXE]
                Print one reader's probe as JSON.
+      selftest Check the harness's own comparison and OneNote XML parsing (no OneNote needed).
 
     known-failures.json lists failures that are known and accepted ("case/reader" or "real:<notebook>/<column>[@onenote]"):
     they show as xfail. Exit code 1 on any other failure, and on a known failure that now passes (XPASS), so the
@@ -33,6 +34,7 @@ public static class Program {
         "run" => RunCases(o),
         "real" => RunReal(o),
         "probe" => ProbeCmd(o),
+        "selftest" => SelfTest.Run(),
         _ => Fail(Usage),
       };
     } catch (Exception e) {
@@ -77,7 +79,15 @@ public static class Program {
       probe.Errors.Add($"oxnote probe exited {p.ExitCode}: {stderr.Trim()}");
       return probe;
     }
-    return System.Text.Json.JsonSerializer.Deserialize<Probe>(stdout.Result, Json.Options)!;
+    var result = System.Text.Json.JsonSerializer.Deserialize<Probe>(stdout.Result, Json.Options)!;
+    CheckOxnoteProbe(result);
+    return result;
+  }
+
+  // A probe without rects comes from an oxnote built before they existed; its rects would be skipped silently.
+  public static void CheckOxnoteProbe(Probe probe) {
+    if (probe.Sections.SelectMany(s => s.Pages).Any(p => p.ImageRects is null || p.InkRects is null))
+      probe.Errors.Add("oxnote probe has no image_rects/ink_rects: stale binary, rebuild with cargo build -p oxnote-cli");
   }
 
   static string[] Readers(Options o) => o.OneNote ? ["officeimo", "oxnote", "onenote"] : ["officeimo", "oxnote"];

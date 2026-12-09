@@ -34,14 +34,15 @@ public static class Compare {
     Rects(d, at, "ink", r.InkRects, a.InkRects);
   }
 
-  // Pairs each expected rect with the nearest actual rect not taken yet; reports pairs more than 1 pt apart in any
-  // coordinate and rects left without a partner. Compared only when both readers can tell.
+  // Pairs each expected rect with the untaken actual rect nearest by position (so a size the reader could not tell
+  // does not steal a neighbour's partner); reports pairs more than 1 pt apart in any coordinate and rects left without
+  // a partner. Compared only when both readers can tell.
   static void Rects(List<string> d, string at, string kind, List<double[]>? expected, List<double[]>? actual) {
     if (expected is null || actual is null) return;
     var left = actual.ToList();
     for (int i = 0; i < expected.Count; i++) {
       var e = expected[i];
-      var n = left.MinBy(x => Enumerable.Range(0, 4).Sum(k => (x[k] - e[k]) * (x[k] - e[k])));
+      var n = left.MinBy(x => (x[0] - e[0]) * (x[0] - e[0]) + (x[1] - e[1]) * (x[1] - e[1]));
       if (n is null) {
         d.Add($"{at} {kind} rect {i}: expected {Rect(e)}, no rect left");
         continue;

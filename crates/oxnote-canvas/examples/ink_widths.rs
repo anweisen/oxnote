@@ -92,7 +92,11 @@ impl Darkness {
   }
 
   fn is_ink(&self, x: u32, y: u32, threshold: f32) -> bool {
-    self.values[(y * self.width + x) as usize] > threshold
+    self.values[self.index(x, y)] > threshold
+  }
+
+  fn index(&self, x: u32, y: u32) -> usize {
+    (y * self.width + x) as usize
   }
 }
 
@@ -129,10 +133,10 @@ fn blobs(ink: &Darkness, threshold: f32) -> Vec<Blob> {
   let mut out = Vec::new();
   for y0 in 0..h {
     for x0 in 0..w {
-      if seen[(y0 * w + x0) as usize] || !ink.is_ink(x0, y0, threshold) {
+      if seen[ink.index(x0, y0)] || !ink.is_ink(x0, y0, threshold) {
         continue;
       }
-      seen[(y0 * w + x0) as usize] = true;
+      seen[ink.index(x0, y0)] = true;
       let mut stack = vec![(x0, y0)];
       let (mut n, mut sx, mut sy) = (0u64, 0u64, 0u64);
       let (mut min_x, mut max_x, mut min_y, mut max_y) = (x0, x0, y0, y0);
@@ -146,7 +150,7 @@ fn blobs(ink: &Darkness, threshold: f32) -> Vec<Blob> {
         max_y = max_y.max(y);
         for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
           for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-            let i = (ny * w + nx) as usize;
+            let i = ink.index(nx, ny);
             if !seen[i] && ink.is_ink(nx, ny, threshold) {
               seen[i] = true;
               stack.push((nx, ny));
