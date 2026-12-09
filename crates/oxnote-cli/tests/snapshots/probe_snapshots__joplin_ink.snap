@@ -16,7 +16,9 @@ expression: "probe(\"joplin-converter/ink.one\")"
           "files": 0,
           "image_rects": [],
           "images": 0,
+          "ink_curve_strokes": 0,
           "ink_objects": 34,
+          "ink_pressure_strokes": 34,
           "ink_rects": [
             [
               37.587402,

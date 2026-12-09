@@ -20,7 +20,9 @@ expression: "probe(\"joplin-converter/Printout.one\")"
             ]
           ],
           "images": 1,
+          "ink_curve_strokes": null,
           "ink_objects": 0,
+          "ink_pressure_strokes": null,
           "ink_rects": [],
           "ink_strokes": null,
           "level": 0,

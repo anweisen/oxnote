@@ -75,6 +75,7 @@ paragraph (`edit`) and checks that OneNote still shows the same content.
     "texts": ["paragraph text, normalized", "..."],
     "tables": [ [ ["cell", "cell"], ["cell", "cell"] ] ],
     "images": 1, "files": 0, "ink_objects": 1, "ink_strokes": 3,
+    "ink_pressure_strokes": 3, "ink_curve_strokes": 0,
     "image_rects": [ [36, 86.4, 320, 240] ], "ink_rects": [ [40.5, 300, 120.25, 48] ]
   } ] } ],
   "errors": [], "notes": []
@@ -87,6 +88,8 @@ paragraph (`edit`) and checks that OneNote still shows the same content.
 - `files` counts attachments and audio/video recordings. PDF printout pages count as images.
 - `ink_strokes` is null when the reader cannot count strokes (OneNote's page XML has one `InkDrawing` per ink object),
   so ink is compared by presence plus stroke count where both sides know it.
+- `ink_pressure_strokes`, `ink_curve_strokes`: strokes with pressure on their points and strokes drawn fit-to-curve.
+  Only oxnote reports them (null from OneNote and OfficeIMO), so they are not compared.
 - `image_rects`, `ink_rects`: `[x, y, w, h]` in pt from the page origin, of images (PDF printout pages included) and ink
   drawings placed directly on the page; images and ink inside outlines and blocks anchored to something else are
   not listed. OneNote: `Position` and `Size` of the page's `one:Image` and `one:InkDrawing` children; oxnote: the

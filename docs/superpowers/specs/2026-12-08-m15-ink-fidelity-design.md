@@ -124,7 +124,7 @@ closes without it.
 - Fit-to-curve: stored as a per-stroke flag; centripetal Catmull-Rom at render time: M15-1 text ("or equivalent").
 - Antialiased flag and raster operation: read and exposed upstream; oxnote keeps its existing highlighter mapping
   and ignores `antialiased` (always false in the samples, and oxnote anti-aliases every stroke).
-- Temporary pin of our PR commit: **open, the user decides** (above).
+- Temporary pin of our PR commit: **approved by the user 2026-12-08**.
 
 ## Left to the builder
 

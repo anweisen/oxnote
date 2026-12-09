@@ -110,3 +110,24 @@ fn reimport_is_idempotent() {
   store.apply(ops_for_notebook(&imp.notebook), 2_000).unwrap();
   check(&path, &imp, &store, "second import");
 }
+
+#[test]
+fn pressure_survives_store_reopen() {
+  let path = testdata().join("onenote-rs/handwriting_recognition.one");
+  let imp = import_path(&path).unwrap();
+  let pressured = imp
+    .notebook
+    .pages()
+    .flat_map(|p| &p.blocks)
+    .filter_map(|b| match &b.content {
+      oxnote_core::BlockContent::Ink(ink) => Some(&ink.strokes),
+      _ => None,
+    })
+    .flatten()
+    .filter(|s| s.points.iter().all(|p| p.pressure.is_some()))
+    .count();
+  assert!(pressured > 0, "the sample imports without pressure");
+  let store = import_into(MemoryStorage::new(), &imp);
+  let reopened = Store::open(store.into_storage(), DEVICE).unwrap();
+  check(&path, &imp, &reopened, "reopened store");
+}

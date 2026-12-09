@@ -10,7 +10,7 @@ Plan: [2026-12-08-m15-ink-fidelity.md](../plans/2026-12-08-m15-ink-fidelity.md).
 
 ### M15-1 Imported ink keeps pressure and OneNote's stroke flags
 
-Status: in progress (model and store: `Stroke.fit_to_curve`, snapshot format 3; canvas draws fit-to-curve strokes as a centripetal Catmull-Rom, `oxnote_ink::curve`; the synthetic bench page with every stroke fit-to-curve is over the frame budget, full page 116 ms, 100 % 13.7 ms, open). Moved from M9-6 (full text in git history of `milestones/m9-import-fidelity.md`, `c041eff`).
+Status: done, oracle check pending (Task 10) (importer keeps pressure and fit-to-curve, `onenote_parser` pinned to our PR commit on the `anweisen/onenote.rs` fork; probe fields `ink_pressure_strokes`, `ink_curve_strokes`; model and store: `Stroke.fit_to_curve`, snapshot format 3; canvas draws fit-to-curve strokes as a centripetal Catmull-Rom, `oxnote_ink::curve`; the synthetic bench page with every stroke fit-to-curve is over the frame budget, full page 116 ms, 100 % 13.7 ms, open). Moved from M9-6 (full text in git history of `milestones/m9-import-fidelity.md`, `c041eff`).
 
 Problem: OneNote stores per-point pressure (and tilt) as extra path dimensions plus per-stroke flags (fit to curve,
 anti-aliased, ignore pressure, raster operation); `onenote_parser` exposes only x/y. Recon 2026-12-07: the private

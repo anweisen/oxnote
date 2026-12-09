@@ -15,7 +15,9 @@ expression: "probe(\"onenote-rs/New Section 1.one\")"
           "files": 0,
           "image_rects": [],
           "images": 1,
+          "ink_curve_strokes": 0,
           "ink_objects": 1,
+          "ink_pressure_strokes": 0,
           "ink_rects": [
             [
               38.63622,

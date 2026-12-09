@@ -9,7 +9,8 @@ const PEN_TIP_RECTANGLE: u8 = 1;
 
 impl PageCtx<'_> {
   /// Convert ink to strokes relative to their own bounding box; returns the box (in points, page space) too.
-  /// onenote_parser exposes only x/y per point, so pressure, tilt and timing stay `None`.
+  /// Pressure comes from OneNote's normal-pressure channel unless the stroke is marked ignore-pressure; tilt and
+  /// timing are not imported and stay `None`.
   /// Points are canonical ([`oxnote_core::InkPoint::canonical`]), as the store keeps them.
   pub fn ink(&mut self, ink: &Ink) -> (InkContent, Option<Rect>) {
     let mut strokes = Vec::new();
@@ -35,10 +36,14 @@ impl PageCtx<'_> {
   }
 
   fn stroke(&mut self, stroke: &InkStroke) -> Option<Stroke> {
+    let ignore_pressure = stroke.ignore_pressure();
     let points: Vec<InkPoint> = stroke
       .absolute_path()
       .iter()
-      .map(|p| InkPoint::new(p.x() * PT_PER_INK_UNIT, p.y() * PT_PER_INK_UNIT))
+      .map(|p| InkPoint {
+        pressure: if ignore_pressure { None } else { p.pressure() },
+        ..InkPoint::new(p.x() * PT_PER_INK_UNIT, p.y() * PT_PER_INK_UNIT)
+      })
       .collect();
     if points.is_empty() {
       return None;
@@ -64,7 +69,7 @@ impl PageCtx<'_> {
       },
       color: Color::rgba(r, g, b, alpha),
       width: if width > 0.0 { width } else { 1.0 },
-      fit_to_curve: false,
+      fit_to_curve: stroke.fit_to_curve(),
       points,
     })
   }

@@ -567,3 +567,98 @@ fn truncated_sections_import_or_fail_without_panic() {
     }
   }
 }
+
+fn strokes(nb: &Notebook) -> Vec<&oxnote_core::Stroke> {
+  let mut out = Vec::new();
+  for page in nb.pages() {
+    for block in &page.blocks {
+      match &block.content {
+        BlockContent::Ink(ink) => out.extend(&ink.strokes),
+        BlockContent::Text(t) => t.walk(&mut |item| {
+          if let TextItem::Ink(ink) = item {
+            out.extend(&ink.strokes);
+          }
+        }),
+        _ => {}
+      }
+    }
+  }
+  out
+}
+
+/// 62 pen strokes; 61 carry a pressure channel. The one without it is also the one marked ignore-pressure.
+#[test]
+fn handwriting_has_pressure() {
+  let imp = import("onenote-rs/handwriting_recognition.one");
+  let all = strokes(&imp.notebook);
+  assert_eq!(all.len(), 62);
+  let with: Vec<_> = all.iter().filter(|s| s.points[0].pressure.is_some()).collect();
+  assert_eq!(with.len(), 61, "pressure on {} strokes", with.len());
+  for s in &all {
+    let n = s.points.iter().filter(|p| p.pressure.is_some()).count();
+    assert!(
+      n == 0 || n == s.points.len(),
+      "pressure on {n} of {} points",
+      s.points.len()
+    );
+    assert!(
+      s.points
+        .iter()
+        .flat_map(|p| p.pressure)
+        .all(|v| (0.0..=1.0).contains(&v))
+    );
+  }
+  assert!(with.iter().any(|s| {
+    let first = s.points[0].pressure;
+    s.points.iter().any(|p| p.pressure != first)
+  }));
+}
+
+#[test]
+fn highlighters_have_no_pressure() {
+  let mut highlighters = 0;
+  for rel in ["joplin-converter/ink.one", "onenote-rs/handwriting_recognition.one"] {
+    let imp = import(rel);
+    for s in strokes(&imp.notebook)
+      .into_iter()
+      .filter(|s| s.tool == InkTool::Highlighter)
+    {
+      highlighters += 1;
+      assert!(s.points.iter().all(|p| p.pressure.is_none()), "{rel}");
+    }
+  }
+  let quick = testdata("fetched/joplin/aaa/Quick Notes.one");
+  if quick.is_file() {
+    let imp = import_path(&quick).unwrap();
+    for s in strokes(&imp.notebook)
+      .into_iter()
+      .filter(|s| s.tool == InkTool::Highlighter)
+    {
+      highlighters += 1;
+      assert!(s.points.iter().all(|p| p.pressure.is_none()));
+    }
+    assert!(highlighters > 0);
+  }
+}
+
+/// Counts from the M15 upstream evidence: no vendored sample sets fit-to-curve; the fetched Quick Notes section sets
+/// it on all 210 strokes.
+#[test]
+fn fit_to_curve_imported() {
+  for rel in ["onenote-rs/handwriting_recognition.one", "joplin-converter/ink.one"] {
+    let imp = import(rel);
+    assert!(strokes(&imp.notebook).iter().all(|s| !s.fit_to_curve), "{rel}");
+  }
+  let quick = testdata("fetched/joplin/aaa/Quick Notes.one");
+  if !quick.is_file() {
+    eprintln!(
+      "skipping the fetched part: {} missing, run scripts/fetch-testdata.sh",
+      quick.display()
+    );
+    return;
+  }
+  let imp = import_path(&quick).unwrap();
+  let all = strokes(&imp.notebook);
+  assert_eq!(all.len(), 210);
+  assert_eq!(all.iter().filter(|s| s.fit_to_curve).count(), 210);
+}

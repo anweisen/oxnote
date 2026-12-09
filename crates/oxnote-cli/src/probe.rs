@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use oxnote_core::{Block, BlockContent, Page, SectionEntry, Size, TextItem};
+use oxnote_core::{Block, BlockContent, Page, SectionEntry, Size, Stroke, TextItem};
 use oxnote_import_one::import_path;
 use serde::Serialize;
 
@@ -33,7 +33,10 @@ struct ProbePage {
   files: u32,
   ink_objects: u32,
   ink_strokes: Option<u32>,
-  /// `[x, y, w, h]` in pt of page-level images (incl. PDF printout pages) and ink blocks; anchored blocks skipped.
+  /// Strokes with pressure on their points, and strokes drawn fit-to-curve; null in OneNote and OfficeIMO probes.
+  ink_pressure_strokes: Option<u32>,
+  ink_curve_strokes: Option<u32>,
+  // `[x, y, w, h]` in pt of page-level images (incl. PDF printout pages) and ink blocks; anchored blocks skipped.
   image_rects: Option<Vec<[f32; 4]>>,
   ink_rects: Option<Vec<[f32; 4]>>,
 }
@@ -99,7 +102,7 @@ fn page(p: &Page) -> ProbePage {
     match &block.content {
       BlockContent::Text(t) => items(&mut pp, &t.items, None),
       BlockContent::Image(_) | BlockContent::PdfPage(_) => pp.images += 1,
-      BlockContent::Ink(ink) => add_ink(&mut pp, ink.strokes.len()),
+      BlockContent::Ink(ink) => add_ink(&mut pp, &ink.strokes),
       BlockContent::File(_) => pp.files += 1,
     }
     if block.anchor.is_none() {
@@ -128,9 +131,12 @@ fn rect(pp: &mut ProbePage, block: &Block) {
   rects.get_or_insert_with(Vec::new).push(r);
 }
 
-fn add_ink(pp: &mut ProbePage, strokes: usize) {
+fn add_ink(pp: &mut ProbePage, strokes: &[Stroke]) {
+  let count = |f: fn(&Stroke) -> bool| strokes.iter().filter(|s| f(s)).count() as u32;
   pp.ink_objects += 1;
-  *pp.ink_strokes.get_or_insert(0) += strokes as u32;
+  *pp.ink_strokes.get_or_insert(0) += strokes.len() as u32;
+  *pp.ink_pressure_strokes.get_or_insert(0) += count(|s| s.points.iter().any(|p| p.pressure.is_some()));
+  *pp.ink_curve_strokes.get_or_insert(0) += count(|s| s.fit_to_curve);
 }
 
 fn items(pp: &mut ProbePage, items_: &[TextItem], mut cell: Option<&mut Vec<String>>) {
@@ -164,7 +170,7 @@ fn items(pp: &mut ProbePage, items_: &[TextItem], mut cell: Option<&mut Vec<Stri
         pp.tables.push(rows);
       }
       TextItem::Image(_) => pp.images += 1,
-      TextItem::Ink(ink) => add_ink(pp, ink.strokes.len()),
+      TextItem::Ink(ink) => add_ink(pp, &ink.strokes),
       TextItem::File(_) => pp.files += 1,
     }
   }

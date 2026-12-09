@@ -15,7 +15,9 @@ expression: "probe(\"onenote-rs/handwriting_recognition.one\")"
           "files": 0,
           "image_rects": [],
           "images": 1,
+          "ink_curve_strokes": 0,
           "ink_objects": 62,
+          "ink_pressure_strokes": 61,
           "ink_rects": [
             [
               38.63622,
@@ -441,7 +443,9 @@ expression: "probe(\"onenote-rs/handwriting_recognition.one\")"
           "files": 0,
           "image_rects": [],
           "images": 0,
+          "ink_curve_strokes": null,
           "ink_objects": 0,
+          "ink_pressure_strokes": null,
           "ink_rects": [],
           "ink_strokes": null,
           "level": 0,
