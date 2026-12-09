@@ -664,3 +664,99 @@ fn fit_to_curve_imported() {
   assert_eq!(all.len(), 210);
   assert_eq!(all.iter().filter(|s| s.fit_to_curve).count(), 210);
 }
+
+/// Each page's background against OneNote's own `PageSettings` for it (`testdata/onenote-oracle/page-backgrounds.xml`,
+/// read with the COM API): OneNote's spacing in pt, its `#RRGGBB` colours.
+#[test]
+fn backgrounds_match_oracle() {
+  use oxnote_core::{Color, LineSet, MarginLine, PageBackground, RuleLines};
+  let imp = import("onenote-oracle/page-backgrounds.one");
+  let pages: Vec<_> = imp.notebook.pages().collect();
+  assert_eq!(pages.len(), 16);
+
+  let rgb = |hex: u32| Color::rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+  let set = |spacing: f32, hex: u32| LineSet {
+    spacing,
+    color: rgb(hex),
+  };
+  let ruled = |spacing: f32, lines: u32, margin: Option<u32>| RuleLines {
+    horizontal: Some(set(spacing, lines)),
+    vertical: None,
+    margin: margin.map(|m| MarginLine { color: rgb(m) }),
+  };
+  let grid = |spacing: f32, lines: u32| RuleLines {
+    horizontal: Some(set(spacing, lines)),
+    vertical: Some(set(spacing, lines)),
+    margin: None,
+  };
+  let bg = |color: Option<u32>, lines: Option<RuleLines>| {
+    Some(PageBackground {
+      color: color.map(rgb),
+      lines,
+    })
+  };
+  const BLUE: u32 = 0xCAEBFD;
+  const RED: u32 = 0xFF5050;
+  let expected = [
+    ("01 none", None),
+    (
+      "02 rule lines size 1 (13.43 pt)",
+      bg(None, Some(ruled(13.427715, BLUE, Some(RED)))),
+    ),
+    (
+      "03 rule lines size 2 (23.76 pt)",
+      bg(None, Some(ruled(23.76, BLUE, Some(RED)))),
+    ),
+    (
+      "04 rule lines size 3 (33.12 pt)",
+      bg(None, Some(ruled(33.12, BLUE, Some(RED)))),
+    ),
+    (
+      "05 rule lines size 4 (46.80 pt)",
+      bg(None, Some(ruled(46.8, BLUE, Some(RED)))),
+    ),
+    ("06 grid size 1 (12 pt)", bg(None, Some(grid(12.0, BLUE)))),
+    ("07 grid size 2 (1 cm)", bg(None, Some(grid(28.3464, BLUE)))),
+    ("08 grid size 3 (1.5 cm)", bg(None, Some(grid(42.5196, BLUE)))),
+    ("09 grid size 4 (2 cm)", bg(None, Some(grid(56.6928, BLUE)))),
+    (
+      "10 rule lines size 2 without margin line",
+      bg(None, Some(ruled(23.76, BLUE, None))),
+    ),
+    (
+      "11 rule lines size 2 green lines, blue margin",
+      bg(None, Some(ruled(23.76, 0x00B050, Some(0x0070C0)))),
+    ),
+    ("12 grid size 2 red lines", bg(None, Some(grid(28.3464, 0xFF0000)))),
+    ("13 page colour yellow, no lines", bg(Some(0xFFF2CC), None)),
+    (
+      "14 page colour blue, rule lines size 2",
+      bg(Some(0xDEEBF7), Some(ruled(23.76, BLUE, Some(RED)))),
+    ),
+    ("15 A4 paper size, grid size 2", bg(None, Some(grid(28.3464, BLUE)))),
+    (
+      "16 rule lines size 2 with ink",
+      bg(None, Some(ruled(23.76, BLUE, Some(RED)))),
+    ),
+  ];
+
+  // OneNote's XML rounds the spacing differently from the stored f32 (half inches x 36).
+  let round = |mut bg: PageBackground| {
+    for set in bg
+      .lines
+      .iter_mut()
+      .flat_map(|l| [l.horizontal.as_mut(), l.vertical.as_mut()])
+      .flatten()
+    {
+      set.spacing = (set.spacing * 1000.0).round() / 1000.0;
+    }
+    bg
+  };
+  for (page, (title, want)) in pages.iter().zip(expected) {
+    assert_eq!(
+      (page.title.as_str(), page.background.clone().map(round)),
+      (title, want.map(round)),
+      "page {title}"
+    );
+  }
+}

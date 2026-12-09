@@ -55,8 +55,11 @@ not recorded anywhere). Find out whether they are misplaced and fix if so, with 
 
 ### M15-5 Page backgrounds imported from .one
 
-Status: open, blocked on the user: needs a publishable `.one` with every background pattern, made under a neutral
-author name (OneNote stamps the account name into the file, so the M9 fixture was not committed). Moved from M9-2 /
+Status: done, upstream PR pending (fork branch `feat/page-background`, pinned through the `oxnote-pin` merge;
+`Page::background()` with page colour `0x1d2a`, rule lines `0x1cd3`-`0x1cd8`; the importer maps it to `PageBackground`,
+tested page by page against the oracle XML on `testdata/onenote-oracle/page-backgrounds.one`, probe snapshot). Found:
+the spacing is in half inches like the page size (private grids are 1 cm, not 2 cm); vertical kind 1 is a grid, 3 the
+margin line; `0x352c` is the same on every sample page whatever its settings, so it is not exposed. Moved from M9-2 /
 M9 plan Task 7 on 2026-12-08; model, op log and canvas are done in M9-2.
 
 Problem: imported pages show no rule lines or grid (203 of 217 private pages have one), because `onenote_parser` does

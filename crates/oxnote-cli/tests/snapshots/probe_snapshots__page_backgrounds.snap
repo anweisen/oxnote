@@ -1,0 +1,261 @@
+---
+source: crates/oxnote-cli/tests/probe_snapshots.rs
+expression: "probe(\"onenote-oracle/page-backgrounds.one\")"
+---
+{
+  "errors": [],
+  "notes": [],
+  "reader": "oxnote",
+  "sections": [
+    {
+      "pages": [
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "01 none"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "02 rule lines size 1 (13.43 pt)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "03 rule lines size 2 (23.76 pt)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "04 rule lines size 3 (33.12 pt)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "05 rule lines size 4 (46.80 pt)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "06 grid size 1 (12 pt)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "07 grid size 2 (1 cm)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "08 grid size 3 (1.5 cm)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "09 grid size 4 (2 cm)"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "10 rule lines size 2 without margin line"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "11 rule lines size 2 green lines, blue margin"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "12 grid size 2 red lines"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "13 page colour yellow, no lines"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "14 page colour blue, rule lines size 2"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": null,
+          "ink_objects": 0,
+          "ink_pressure_strokes": null,
+          "ink_rects": [],
+          "ink_strokes": null,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "15 A4 paper size, grid size 2"
+        },
+        {
+          "files": 0,
+          "image_rects": [],
+          "images": 0,
+          "ink_curve_strokes": 0,
+          "ink_objects": 3,
+          "ink_pressure_strokes": 3,
+          "ink_rects": [
+            [
+              189.01418,
+              265.77637,
+              146.26953,
+              25.226562
+            ],
+            [
+              189.01418,
+              356.99527,
+              398.83594,
+              0.0
+            ],
+            [
+              453.03308,
+              434.2677,
+              77.83984,
+              44.44922
+            ]
+          ],
+          "ink_strokes": 3,
+          "level": 0,
+          "tables": [],
+          "texts": [],
+          "title": "16 rule lines size 2 with ink"
+        }
+      ],
+      "path": [
+        "page-backgrounds"
+      ]
+    }
+  ]
+}

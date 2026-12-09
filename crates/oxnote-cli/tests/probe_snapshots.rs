@@ -53,3 +53,4 @@ sample!(new_section_group, "onenote-rs/New Section Group");
 sample!(interop_file_data, "interop/OneWithFileData.one");
 sample!(joplin_printout, "joplin-converter/Printout.one");
 sample!(joplin_ink, "joplin-converter/ink.one");
+sample!(page_backgrounds, "onenote-oracle/page-backgrounds.one");

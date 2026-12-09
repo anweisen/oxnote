@@ -4,12 +4,15 @@ use onenote_parser::contents::{
   Content, EmbeddedFile, EmbeddedObject, FileDataStatus, Image, OutlineElement, OutlineItem, ParagraphStyling,
   RichText, Table as OneTable,
 };
-use onenote_parser::page::{Page as OnePage, PageContent};
+use onenote_parser::page::{
+  Page as OnePage, PageBackground as OneBackground, PageContent, RuleLineKind, RuleLines as OneLines,
+};
 use onenote_parser::property::common::ColorRef;
 use onenote_parser::property::rich_text::ParagraphAlignment;
 use oxnote_core::{
-  Alignment, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, ListKind, ListMarker, NodeId,
-  Page, Paragraph, Point, Rect, Size, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
+  Alignment, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, LineSet, ListKind, ListMarker,
+  MarginLine, NodeId, Page, PageBackground, Paragraph, Point, Rect, RuleLines, Size, Table, TableCell, TableRow, Tag,
+  TextContent, TextItem, TextRun, TextStyle,
 };
 use uuid::Uuid;
 
@@ -28,6 +31,11 @@ pub(crate) struct PageCtx<'a> {
 
 fn half_inch(v: f32) -> f32 {
   v * PT_PER_HALF_INCH
+}
+
+/// OneNote's page XML has no alpha for rule lines, so the stored alpha is ignored.
+fn line_color(set: &OneLines) -> Option<Color> {
+  set.color().map(|c| Color::rgb(c.r(), c.g(), c.b()))
 }
 
 /// Page position of a top-level ink block: the container offset (half inches) plus the stroke bounds (points, from
@@ -64,6 +72,7 @@ impl<'a> PageCtx<'a> {
   }
 
   pub fn page(&mut self, page: &OnePage, out: &mut Page) {
+    out.background = page.background().and_then(|bg| self.background(bg));
     for content in page.contents() {
       let block = match content {
         PageContent::Outline(outline) => {
@@ -111,6 +120,37 @@ impl<'a> PageCtx<'a> {
       out.blocks.push(block);
     }
     self.resolve_printouts(out);
+  }
+
+  /// The page colour and rule lines; OneNote stores the spacing in half inches. `None` for a plain page.
+  fn background(&mut self, bg: &OneBackground) -> Option<PageBackground> {
+    let color = match bg.color() {
+      Some(ColorRef::Manual { r, g, b }) => Some(Color::rgb(r, g, b)),
+      Some(ColorRef::Auto) | None => None,
+    };
+    let mut lines = RuleLines::default();
+    for (set, vertical) in [(bg.horizontal(), false), (bg.vertical(), true)] {
+      let Some(set) = set else { continue };
+      match (set.kind(), vertical) {
+        (RuleLineKind::Lines, false) => lines.horizontal = self.line_set(set),
+        (RuleLineKind::Lines, true) => lines.vertical = self.line_set(set),
+        (RuleLineKind::Margin, true) => lines.margin = line_color(set).map(|color| MarginLine { color }),
+        (kind, _) => self.warn(format!("skipped rule lines of unknown kind {kind:?}")),
+      }
+    }
+    let lines = (lines != RuleLines::default()).then_some(lines);
+    (color.is_some() || lines.is_some()).then_some(PageBackground { color, lines })
+  }
+
+  fn line_set(&mut self, set: &OneLines) -> Option<LineSet> {
+    let spacing = set.spacing().map(half_inch).filter(|s| s.is_finite() && *s > 0.0);
+    let line_set = spacing
+      .zip(line_color(set))
+      .map(|(spacing, color)| LineSet { spacing, color });
+    if line_set.is_none() {
+      self.warn("skipped rule lines without a valid spacing or colour");
+    }
+    line_set
   }
 
   fn block(&mut self, position: Point, content: BlockContent) -> Block {
