@@ -38,6 +38,48 @@ fn line_color(set: &OneLines) -> Option<Color> {
   set.color().map(|c| Color::rgb(c.r(), c.g(), c.b()))
 }
 
+/// One direction of OneNote rule lines: kind, spacing in half inches, colour.
+type RawLines = (RuleLineKind, Option<f32>, Option<Color>);
+
+/// Maps OneNote's page colour and rule lines to the model; sets it cannot use are skipped with a warning.
+fn background(
+  color: Option<ColorRef>,
+  horizontal: Option<RawLines>,
+  vertical: Option<RawLines>,
+  warnings: &mut Vec<String>,
+) -> Option<PageBackground> {
+  let color = match color {
+    Some(ColorRef::Manual { r, g, b }) => Some(Color::rgb(r, g, b)),
+    Some(ColorRef::Auto) | None => None,
+  };
+  let mut lines = RuleLines::default();
+  for (set, vertical) in [(horizontal, false), (vertical, true)] {
+    let Some((kind, spacing, line_color)) = set else {
+      continue;
+    };
+    match (kind, vertical) {
+      (RuleLineKind::Lines, false) => lines.horizontal = line_set(spacing, line_color, warnings),
+      (RuleLineKind::Lines, true) => lines.vertical = line_set(spacing, line_color, warnings),
+      (RuleLineKind::Margin, true) => match line_color {
+        Some(color) => lines.margin = Some(MarginLine { color }),
+        None => warnings.push("skipped a margin line without a colour".into()),
+      },
+      (kind, _) => warnings.push(format!("skipped rule lines of unknown kind {kind:?}")),
+    }
+  }
+  let lines = (lines != RuleLines::default()).then_some(lines);
+  (color.is_some() || lines.is_some()).then_some(PageBackground { color, lines })
+}
+
+fn line_set(spacing: Option<f32>, color: Option<Color>, warnings: &mut Vec<String>) -> Option<LineSet> {
+  let spacing = spacing.map(half_inch).filter(|s| s.is_finite() && *s > 0.0);
+  let set = spacing.zip(color).map(|(spacing, color)| LineSet { spacing, color });
+  if set.is_none() {
+    warnings.push("skipped rule lines without a valid spacing or colour".into());
+  }
+  set
+}
+
 /// Page position of a top-level ink block: the container offset (half inches) plus the stroke bounds (points, from
 /// [`PageCtx::ink`]). Strokes are page-relative when the offset is 0 (most pages) and container-relative otherwise
 /// (seen in `desktop_missing_ink.one`, `scaled_ink.one` and a recycle-bin section of the fetched Joplin samples).
@@ -122,38 +164,20 @@ impl<'a> PageCtx<'a> {
     self.resolve_printouts(out);
   }
 
-  /// The page colour and rule lines; OneNote stores the spacing in half inches. `None` for a plain page.
+  /// The page colour and rule lines; `None` for a plain page.
   fn background(&mut self, bg: &OneBackground) -> Option<PageBackground> {
-    let color = match bg.color() {
-      Some(ColorRef::Manual { r, g, b }) => Some(Color::rgb(r, g, b)),
-      Some(ColorRef::Auto) | None => None,
-    };
-    let mut lines = RuleLines::default();
-    for (set, vertical) in [(bg.horizontal(), false), (bg.vertical(), true)] {
-      let Some(set) = set else { continue };
-      match (set.kind(), vertical) {
-        (RuleLineKind::Lines, false) => lines.horizontal = self.line_set(set),
-        (RuleLineKind::Lines, true) => lines.vertical = self.line_set(set),
-        (RuleLineKind::Margin, true) => match line_color(set) {
-          Some(color) => lines.margin = Some(MarginLine { color }),
-          None => self.warn("skipped a margin line without a colour"),
-        },
-        (kind, _) => self.warn(format!("skipped rule lines of unknown kind {kind:?}")),
-      }
+    let raw = |set: &OneLines| (set.kind(), set.spacing(), line_color(set));
+    let mut warnings = Vec::new();
+    let out = background(
+      bg.color(),
+      bg.horizontal().map(raw),
+      bg.vertical().map(raw),
+      &mut warnings,
+    );
+    for warning in warnings {
+      self.warn(warning);
     }
-    let lines = (lines != RuleLines::default()).then_some(lines);
-    (color.is_some() || lines.is_some()).then_some(PageBackground { color, lines })
-  }
-
-  fn line_set(&mut self, set: &OneLines) -> Option<LineSet> {
-    let spacing = set.spacing().map(half_inch).filter(|s| s.is_finite() && *s > 0.0);
-    let line_set = spacing
-      .zip(line_color(set))
-      .map(|(spacing, color)| LineSet { spacing, color });
-    if line_set.is_none() {
-      self.warn("skipped rule lines without a valid spacing or colour");
-    }
-    line_set
+    out
   }
 
   fn block(&mut self, position: Point, content: BlockContent) -> Block {
@@ -518,5 +542,100 @@ mod ink_position_tests {
     let b = Rect::new(97.6, 796.4, 10.0, 10.0);
     let p = ink_position(Some(0.0), Some(-19.033731), Some(b));
     assert!((p.y - 111.2).abs() < 0.1, "{p:?}");
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const BLUE: Color = Color::rgb(0xca, 0xeb, 0xfd);
+
+  fn run(horizontal: Option<RawLines>, vertical: Option<RawLines>) -> (Option<PageBackground>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let bg = background(None, horizontal, vertical, &mut warnings);
+    (bg, warnings)
+  }
+
+  #[test]
+  fn ruled_lines_with_margin_map_to_points() {
+    let (bg, warnings) = run(
+      Some((RuleLineKind::Lines, Some(0.66), Some(BLUE))),
+      Some((RuleLineKind::Margin, Some(1.5748), Some(Color::rgb(0xff, 0x50, 0x50)))),
+    );
+    let lines = bg.unwrap().lines.unwrap();
+    assert!((lines.horizontal.unwrap().spacing - 23.76).abs() < 1e-3);
+    assert_eq!(lines.vertical, None);
+    assert_eq!(
+      lines.margin,
+      Some(MarginLine {
+        color: Color::rgb(0xff, 0x50, 0x50)
+      })
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+  }
+
+  #[test]
+  fn margin_line_without_colour_is_skipped_with_a_warning() {
+    let (bg, warnings) = run(
+      Some((RuleLineKind::Lines, Some(0.66), Some(BLUE))),
+      Some((RuleLineKind::Margin, Some(1.5748), None)),
+    );
+    assert_eq!(bg.unwrap().lines.unwrap().margin, None);
+    assert_eq!(warnings, ["skipped a margin line without a colour"]);
+  }
+
+  #[test]
+  fn unknown_kinds_and_a_horizontal_margin_are_skipped_with_a_warning() {
+    let (bg, warnings) = run(
+      Some((RuleLineKind::Margin, Some(0.66), Some(BLUE))),
+      Some((RuleLineKind::Unknown(2), Some(0.66), Some(BLUE))),
+    );
+    assert_eq!(bg, None);
+    assert_eq!(
+      warnings,
+      [
+        "skipped rule lines of unknown kind Margin",
+        "skipped rule lines of unknown kind Unknown(2)"
+      ]
+    );
+  }
+
+  #[test]
+  fn invalid_spacing_or_missing_colour_is_skipped_with_a_warning() {
+    for (spacing, color) in [
+      (Some(0.0), Some(BLUE)),
+      (Some(f32::NAN), Some(BLUE)),
+      (None, Some(BLUE)),
+      (Some(0.66), None),
+    ] {
+      let (bg, warnings) = run(Some((RuleLineKind::Lines, spacing, color)), None);
+      assert_eq!(bg, None, "{spacing:?} {color:?}");
+      assert_eq!(warnings, ["skipped rule lines without a valid spacing or colour"]);
+    }
+  }
+
+  #[test]
+  fn automatic_page_colour_alone_is_no_background() {
+    let mut warnings = Vec::new();
+    assert_eq!(background(Some(ColorRef::Auto), None, None, &mut warnings), None);
+    let yellow = background(
+      Some(ColorRef::Manual {
+        r: 0xff,
+        g: 0xf2,
+        b: 0xcc,
+      }),
+      None,
+      None,
+      &mut warnings,
+    );
+    assert_eq!(
+      yellow,
+      Some(PageBackground {
+        color: Some(Color::rgb(0xff, 0xf2, 0xcc)),
+        lines: None
+      })
+    );
+    assert!(warnings.is_empty());
   }
 }
