@@ -36,3 +36,5 @@ iy = "iy"
 fo = "fo"
 # regex prefix of "saved"/"saving" in the web smoke test
 sav = "sav"
+# initials of the scrubbed author in testdata/onenote-oracle/page-backgrounds.one
+ot = "ot"
