@@ -82,23 +82,28 @@ holds the animations and fling state and changes a `View` passed in. The desktop
   notch zoom equally per distance.
 - **Notch detection.** Desktop: GPUI `ScrollDelta::Lines` with `|y| >= 1` is notched (Windows reports
   `delta / 120 * lines`; precision touchpads give fractions); `Pixels` and fractional lines are precise. Web:
-  `deltaMode` line or page, or pixel `|deltaY| >= 50` (Chrome and Edge report 100 or 120 per notch) is notched.
-  Notches = `dy_px / NOTCH_PX`.
+  `deltaMode` line (3 lines = one notch) or page (one page = one notch), or pixel `|deltaY| >= 50` is notched;
+  Chrome and Edge send 100 per notch (120 on some setups), so a notched pixel event counts
+  `max(1, round(|deltaY| / 100))` notches. Desktop notches = lines / 3.
 - **Fling (M10-7).** Touch pans feed `(t_ms, dx, dy)` samples. On the last finger's lift the velocity is the sum of
   the deltas of the last `FLING_WINDOW_MS = 100` ms over their time span, capped at `FLING_MAX_SPEED = 8` px/ms; no
   fling below `FLING_MIN_SPEED = 0.15` px/ms or when the last sample is older than 50 ms at the lift (the finger had
   stopped). Offset after `t` ms: `v * TAU * (1 - exp(-t / TAU))`, `TAU = 325` ms; each step applies the difference to
   the previous step's offset. It ends below `FLING_STOP_SPEED = 0.01` px/ms, per axis when that axis hits a bound,
   and at once on any pointer down (pen, touch, mouse) or a new pan or zoom. Velocity uses the input events' times; the
-  decay runs on the frame clock from the first frame after the lift.
+  decay runs on the frame clock from the first frame after the lift. Only one-finger pans record samples; a pinch
+  (zoom factor other than 1) drops them, so lifting after a pinch never flings.
 - **Reduced motion.** `Navigator::set_reduced_motion(true)` makes notches jump to the target and disables fling. Web:
   `prefers-reduced-motion: reduce` (also on change). Desktop Windows: `SPI_GETCLIENTAREAANIMATION` off. Elsewhere off.
-- Hosts call `Navigator::step(view, now_ms) -> bool` before each render and request another frame while it is true.
+- Hosts call `Navigator::step(view, now_ms) -> bool` before each render and request another frame while it is true;
+  the frame after the last step is still redrawn (that step moved the view too).
 
 ### Input routing (M10-6, M10-11)
 
 `InputRouter` (`oxnote-editor/src/route.rs`) decides every pointer for both shells; the desktop mouse goes through it
-too (today only `WM_POINTER` and automation do), so the rules exist once.
+too (today only `WM_POINTER` and automation do), so the rules exist once. The desktop has one router per viewer: the
+Windows child window's, else one owned by the viewer (today the fallback lives in the automation state, so readback
+hosts without automation would get a fresh router per event). Each mouse button is its own pointer id.
 
 - **Pen mode** = `TouchMode::Pan`, or `Auto` with a pen seen (persisted, M10-3) or a pen expected by the platform.
   `TouchMode::Draw` beats every signal (explicit choice). The first pen event (hover or contact) switches to pen mode
@@ -107,7 +112,9 @@ too (today only `WM_POINTER` and automation do), so the rules exist once.
   (0x04) or `NID_EXTERNAL_PEN` (0x08) sets `pen_expected` at startup (the test laptop's `0xC5` qualifies); not
   persisted. iPad (M7): `UIPencilInteraction.prefersPencilOnlyDrawing`. Web: no signal before the first pen event.
 - **Pen:** always draws with the editor's tool, also with the hand selected (the editor keeps the last non-hand tool,
-  default pen). Eraser end or barrel button: `PointerKind::Eraser` as today.
+  default pen; when that is the text tool, the pen writes with the pen tool). Eraser end or barrel button:
+  `PointerKind::Eraser` as today (web: `buttons & 32` or `button == 5`). Selecting the hand closes an open text box
+  on desktop as it does on the web. A read-only notebook (web) treats mouse and finger as the hand.
 - **Touch:** pen mode: one finger pans, two zoom (with any tool). Otherwise: with a tool, one finger draws; with the
   hand, fingers pan and zoom. Palm rules of M10-3 unchanged.
 - **Mouse:** middle drag pans; left drag pans with the hand or with Ctrl held, else draws with the tool; right button
@@ -127,28 +134,38 @@ through the same full render; a whole-page view runs the per-stroke coverage che
 (72.3 ms, fit-to-curve 116 ms against 34.3 ms without coverage).
 
 - **Page layer cache.** The renderer keeps the page (everything below the wet overlay) in a texture keyed by the view
-  and a content generation bumped by every upload, hide, added stroke, image or tile upload and page-background
-  change. While the key matches, a frame is one full-screen copy plus the wet overlay. A wet highlighter stroke
-  (drawn into the highlighter layer below ink) bypasses the cache.
+  and a content generation bumped by every upload, `clear_page`, hide, added or removed stroke, image or PDF tile
+  upload (or tile failure) and page-background change. While the key matches, a frame is one full-screen blit (own
+  pipeline sampling the cache texture, no blending; render targets only have `RENDER_ATTACHMENT`, so no texture
+  copy) plus the wet overlay. PDF tile bookkeeping (`want`, eviction) runs on cached frames too, so visible tiles are
+  not evicted; a frame that needs a missing tile is a cache miss. A wet highlighter stroke (drawn into the
+  highlighter layer below ink) bypasses the cache.
 - **Run culling.** At upload each `Cmd::Shapes` range is cut into runs of `RUN_SHAPES = 1024` consecutive shapes with
   their union bounds; render draws only runs intersecting the visible rect, adjacent visible runs merged into one
   draw. Order is kept, so z-order and the coverage windows (`owners.rs`) are unchanged.
 - **Level of detail.** Per stroke, coarse levels of the expanded polyline (after the fit-to-curve curve) by
-  Douglas-Peucker at `DETAIL_TOLERANCE_PT = [0.5, 2.0, 8.0]`, radius kept at the kept points; a stroke smaller than the
-  tolerance becomes one dot. A frame uses the coarsest level with `tolerance * px_per_pt <= 0.5` px. Built in the page
-  preparer (worker thread). Each level has its own buffer, runs and coverage windows.
+  Douglas-Peucker at `DETAIL_TOLERANCE_PT = [2.0, 8.0]`, radius kept at the kept points; a stroke whose points all
+  lie within the tolerance of its first point becomes one dot. A frame uses the coarsest level with
+  `tolerance * px_per_pt <= 0.5` px, so every view at 25 % zoom or more stays at full detail (existing goldens
+  unchanged) and the synthetic whole page (0.054 px/pt) uses 8 pt. Built in the page preparer (worker thread). A
+  level is a full copy of the page's shapes with ink slices replaced and every non-ink shape (rules, tables,
+  highlights, frames) kept in order; each has its own buffer and runs, and its coverage windows are built the first
+  time it is drawn. Highlighter shapes have no levels.
 - **Lasso and drag (M10-10).** The lasso path stays a wet overlay (now cheap with the cache). The selection's bounds
   are cached in the editor until the selection or its strokes change. A drag lifts the selected strokes: the canvas
-  hides them in the page buffers and uploads them once into a lifted overlay drawn with the uniforms' origin shifted
-  by the drag offset (same pipeline, second bind group), so a move costs one uniform write. Drop: the editor's move
-  delta replaces them as today and the lift is cleared; cancel unhides them. Selected blocks (images, text, PDFs) keep
-  the moving frame until the drop.
+  hides them wherever they are drawn (page buffers at every level, or strokes added since the upload) and uploads
+  them once into a lifted overlay drawn with the uniforms' origin shifted by the drag offset (same pipeline, second
+  bind group), so a move costs one uniform write. Drop: when the editor's move delta replaced them the lift is
+  cleared; otherwise (zero offset, read-only, error, cancel) they are shown again with their coverage links rebuilt.
+  A page prepared again mid-drag keeps them hidden. Selected blocks (images, text, PDFs) keep the moving frame until
+  the drop.
 - **Budgets** (rdev iGPU, `bench -- --synthetic-large`, 3 runs): 100 % zoom mean <= 8.97 ms (M9 figure) for plain
   and fit-to-curve ink; full page mean <= 37.7 ms (34.3 ms without coverage + 10 %) for both; a wet-only frame
   (cached page, growing stroke) mean <= 2.0 ms; upload time no more than 25 % above Task 6's baseline. End to end
   (automation channel, same machine and build): writing on the synthetic large notebook p95 input-to-present <=
-  small-page p95 x 1.2 + 2 ms; lasso drawing and selection drag p95 <= writing p95 on the same page x 1.2 + 2 ms. CI
-  (llvmpipe) checks the relative budgets only.
+  small-page p95 x 1.2 + 2 ms; lasso drawing and selection drag p95 <= writing p95 on the same page x 1.2 + 2 ms,
+  each over painted move samples only. CI (llvmpipe, debug) checks the relative budgets on a 4 000-stroke page; the
+  20 000-stroke run is manual (release, iGPU and Windows).
 
 ## Decisions taken without the user
 
@@ -156,8 +173,8 @@ Each with its reason; the user may overrule any of them.
 
 1. Middle-button drag pans (proposed in M10-6): every desktop canvas app does it, and it was already the M3 pan.
 2. Right button does nothing on the canvas: reserved for a context menu.
-3. With the hand selected the pen writes with the last non-hand tool (default pen): "the pen always writes with the
-   current writing tool", and the hand applies to finger and mouse only.
+3. With the hand selected the pen writes with the last non-hand tool (default pen; the pen tool if that was text):
+   "the pen always writes with the current writing tool", and the hand applies to finger and mouse only.
 4. Only touch pans fling. Mouse drags never fling (desktop convention); wheels and touchpads never get our momentum,
    so platform momentum is never applied twice.
 5. Notch rule and constants above (1.2 per notch, 120 ms ease-out cubic, `ZOOM_PX` matched to a notch): OneNote's
@@ -176,8 +193,8 @@ Each with its reason; the user may overrule any of them.
     dragging is a separate feature.
 12. The page cache is bypassed while a highlighter stroke is wet: it is drawn below ink, so it cannot sit on top of a
     cached layer.
-13. Level-of-detail tolerances 0.5, 2 and 8 pt with a 0.5 px threshold: below half a pixel the simplification is
-    invisible.
+13. Level-of-detail tolerances 2 and 8 pt with a 0.5 px threshold: below half a pixel the simplification is
+    invisible, and views at 25 % zoom or more never leave full detail.
 14. The synthetic large page moves from the bench example into `oxnote_core::synthetic` (hidden module), so the bench
     and the desktop automation test share it without a new crate.
 15. `pen_expected` is not persisted; only a real pen event sets the persisted flag: a device sold without its pen
