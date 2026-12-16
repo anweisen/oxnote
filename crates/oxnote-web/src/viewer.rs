@@ -465,6 +465,9 @@ impl Viewer {
   pub fn wheel(&mut self, dx: f32, dy: f32, delta_mode: u32, ctrl: bool, shift: bool, x: f32, y: f32) {
     let at = Point::new(x, y);
     if ctrl {
+      if dy == 0.0 || !dy.is_finite() {
+        return;
+      }
       let notches = match delta_mode {
         1 => Some(-dy / 3.0),
         2 => Some(-dy),

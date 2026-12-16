@@ -1032,9 +1032,11 @@ server.listen(0, async () => {
 
     // the toolbar shows the eraser while the pen's eraser end touches, then the selected tool again; CDP has no eraser
     // button (it derives `buttons` from `button`), so these are page events, and their pointer cannot be captured
-    await navPage.evaluate(() => window.oxnote.setTool("pen"));
-    const shown = () =>
-      navPage.evaluate(() => ["eraser", "pen"].map((t) => document.getElementById(`t-${t}`).classList.contains("on")));
+    const shown = (tool) =>
+      navPage.evaluate(
+        (t) => ["eraser", t].map((k) => document.getElementById(`t-${k}`).classList.contains("on")),
+        tool,
+      );
     const eraserEvent = (type, x, y, buttons) =>
       navPage.evaluate(
         ([type, x, y, buttons]) => {
@@ -1045,14 +1047,22 @@ server.listen(0, async () => {
         },
         [type, x, y, buttons],
       );
-    await eraserEvent("pointerdown", nx - 200, ny + 220, 32);
-    await eraserEvent("pointermove", nx - 190, ny + 220, 32);
-    const erasing = await shown();
-    await eraserEvent("pointerup", nx - 190, ny + 220, 0);
+    for (const tool of ["pen", "text", "hand"]) {
+      await navPage.evaluate((t) => window.oxnote.setTool(t), tool);
+      await eraserEvent("pointerdown", nx - 200, ny + 220, 32);
+      await eraserEvent("pointermove", nx - 190, ny + 220, 32);
+      const erasing = await shown(tool);
+      const box = await navPage.evaluate(() => window.oxnote.viewer().editing_text());
+      await eraserEvent("pointerup", nx - 190, ny + 220, 0);
+      const lifted = await shown(tool);
+      check(
+        erasing.join() === "true,false" && !box,
+        `the eraser is shown while erasing with ${tool}: ${erasing} (box ${box})`,
+      );
+      check(lifted.join() === "false,true", `${tool} is shown again after eraser lifts: ${lifted}`);
+    }
     await navPage.evaluate(() => delete document.getElementById("stage").setPointerCapture);
-    const lifted = await shown();
-    check(erasing.join() === "true,false", `the eraser is shown while the eraser end touches: ${erasing}`);
-    check(lifted.join() === "false,true", `the pen is shown again after it lifts: ${lifted}`);
+    await navPage.evaluate(() => window.oxnote.setTool("pen"));
     await takeDowns(navPage);
 
     // a notch animates to 1.2x (read right after the event: still animating); two notches retarget to 1.44x; a precise
@@ -1060,11 +1070,14 @@ server.listen(0, async () => {
     const zoomPx = 120 / Math.log(1.2);
     const z0 = (await viewState(navPage)).zoom;
     const right = await navPage.evaluate(([x, y]) => {
+      const stage = document.getElementById("stage");
       const wheel = { deltaY: -100, ctrlKey: true, clientX: x, clientY: y, cancelable: true, bubbles: true };
-      document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
+      stage.dispatchEvent(new WheelEvent("wheel", wheel));
+      // a horizontal-only Ctrl+wheel (deltaY 0) must not cancel the running zoom animation
+      stage.dispatchEvent(new WheelEvent("wheel", { ...wheel, deltaX: 50, deltaY: 0 }));
       return JSON.parse(window.oxnote.viewer().view_state());
     }, [nx, ny]);
-    check(right.animating, `a Ctrl+wheel notch starts an animation: ${JSON.stringify(right)}`);
+    check(right.animating, `a Ctrl+wheel notch starts an animation (kept across deltaY 0): ${JSON.stringify(right)}`);
     const cdpWheel = (cdp, deltaY, modifiers = 2, deltaX = 0) =>
       cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: nx, y: ny, deltaX, deltaY, modifiers });
     let z = (await settled(navPage)).zoom;
@@ -1125,15 +1138,16 @@ server.listen(0, async () => {
     // a pen seen: one finger pans from now on
     await mouse(fc, "mouseMoved", fx, fy, { pointerType: "pen", buttons: 0, button: "none" });
     await flingPage.waitForTimeout(400);
-    const flick = async () => {
-      const finger = (type, points) =>
-        fc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
-      await finger("touchStart", [[fx, fy + 100]]);
-      for (let i = 1; i <= 20; i++) {
-        await finger("touchMove", [[fx, fy + 100 - i * 10]]);
+    const finger = (type, points) =>
+      fc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    const flick = async (endType = "touchEnd") => {
+      await finger("touchStart", [[fx, fy + 108]]);
+      for (let i = 1; i < 18; i++) {
+        await finger("touchMove", [[fx, fy + 108 - i * 12]]);
         await flingPage.waitForTimeout(8);
       }
-      await finger("touchEnd", []);
+      // send the last move and lift back-to-back so a slow frame cannot open a > 50 ms stale gap before touchEnd
+      await Promise.all([finger("touchMove", [[fx, fy + 108 - 18 * 12]]), finger(endType, [])]);
       return Date.now();
     };
     const ended = await flick();
@@ -1149,36 +1163,16 @@ server.listen(0, async () => {
     );
     check(!rest.animating && rest.ms <= 2000, `the fling comes to rest within 2 s (${rest.ms} ms, y ${rest.y})`);
     check((await takeDowns(flingPage)).length === 0, "the finger does not draw");
-    // a cancelled touch pan never flings
-    const finger = (type, points) =>
-      fc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
-    await finger("touchStart", [[fx, fy + 100]]);
-    for (let i = 1; i <= 12; i++) {
-      await finger("touchMove", [[fx, fy + 100 - i * 10]]);
-      await flingPage.waitForTimeout(8);
-    }
-    await finger("touchCancel", []);
+    // a cancelled touch pan moves the page and never flings
+    const beforeCancel = await viewState(flingPage);
+    await flick("touchCancel");
     const cancel0 = await viewState(flingPage);
     await flingPage.waitForTimeout(150);
     const cancel1 = await viewState(flingPage);
     check(
-      !cancel0.animating && Math.abs(cancel1.y - cancel0.y) < 0.01,
-      `a cancelled touch pan does not fling (y ${cancel0.y} -> ${cancel1.y})`,
+      cancel0.y > beforeCancel.y + 10 && !cancel0.animating && Math.abs(cancel1.y - cancel0.y) < 0.01,
+      `a cancelled touch pan moves then does not fling (y ${beforeCancel.y} -> ${cancel0.y} -> ${cancel1.y})`,
     );
-    // a pinch (two fingers) never flings, even if one finger moves alone before lifting
-    await finger("touchStart", [[fx - 40, fy], [fx + 40, fy]]);
-    for (let i = 1; i <= 8; i++) {
-      await finger("touchMove", [[fx - 40 - i * 4, fy - i * 6], [fx + 40 + i * 4, fy - i * 6]]);
-      await flingPage.waitForTimeout(8);
-    }
-    await finger("touchEnd", [[fx - 72, fy - 48]]);
-    for (let i = 1; i <= 6; i++) {
-      await finger("touchMove", [[fx - 72, fy - 48 - i * 10]]);
-      await flingPage.waitForTimeout(8);
-    }
-    await finger("touchEnd", []);
-    const pinch0 = await viewState(flingPage);
-    check(!pinch0.animating, `a pinch never flings (animating ${pinch0.animating})`);
     // a pen touching down during a fling stops it immediately
     await flick();
     await flingPage.waitForTimeout(40);
@@ -1193,6 +1187,24 @@ server.listen(0, async () => {
     await mouse(fc, "mouseMoved", fx, fy, { pointerType: "pen", buttons: 0, button: "none" });
     await flingPage.waitForTimeout(400);
     await takeDowns(flingPage);
+    // a pinch (two fingers) zooms and never flings, even if one finger moves alone before lifting
+    const beforePinch = await viewState(flingPage);
+    await finger("touchStart", [[fx - 40, fy], [fx + 40, fy]]);
+    for (let i = 1; i <= 8; i++) {
+      await finger("touchMove", [[fx - 40 - i * 4, fy - i * 6], [fx + 40 + i * 4, fy - i * 6]]);
+      await flingPage.waitForTimeout(8);
+    }
+    await finger("touchEnd", [[fx - 72, fy - 48]]);
+    for (let i = 1; i < 6; i++) {
+      await finger("touchMove", [[fx - 72, fy - 48 - i * 12]]);
+      await flingPage.waitForTimeout(8);
+    }
+    await Promise.all([finger("touchMove", [[fx - 72, fy - 48 - 6 * 12]]), finger("touchEnd", [])]);
+    const pinch0 = await viewState(flingPage);
+    check(
+      pinch0.zoom > beforePinch.zoom * 1.1 && !pinch0.animating,
+      `a pinch zooms and never flings (zoom ${beforePinch.zoom} -> ${pinch0.zoom}, animating ${pinch0.animating})`,
+    );
     await flingPage.emulateMedia({ reducedMotion: "reduce" });
     await flingPage.waitForTimeout(100);
     const beforeReduced = await viewState(flingPage);
