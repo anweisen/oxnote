@@ -337,7 +337,10 @@ impl Viewer {
       Route::Ignore => "ignored",
       Route::Gesture => "gesture",
       Route::Release => {
-        events.push(PenEvent::Release { t_ms: t });
+        // a cancelled gesture never flings
+        if phase == Phase::Up {
+          events.push(PenEvent::Release { t_ms: t });
+        }
         "gesture"
       }
       Route::Pan => "pan",
@@ -416,6 +419,7 @@ impl Viewer {
       .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
     Response::ok_with(json!({
       "zoom": self.view.zoom,
+      "shown_zoom": self.shown_zoom,
       "origin": [self.view.origin.x, self.view.origin.y],
       "tool": WireTool::of(self.tool),
       "shown_tool": WireTool::of(self.shown_tool()),

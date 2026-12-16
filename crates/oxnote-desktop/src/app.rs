@@ -94,6 +94,8 @@ struct Viewer {
   /// Pan and zoom; size and scale are refreshed in every paint.
   view: View,
   nav: Navigator,
+  /// The zoom the last render showed (toolbar and badge).
+  shown_zoom: f32,
   page_bounds: Option<oxnote_core::Rect>,
   host: Box<dyn Host>,
   canvas_bounds: Bounds<Pixels>,
@@ -382,14 +384,18 @@ impl Viewer {
   fn paint_canvas(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
     self.canvas_bounds = bounds;
     self.set_view_size(bounds, window);
+    // a pen or finger that touched since the last frame stops the animation before it moves the view again
+    self.drain_pen(cx);
     let was = self.nav.animating();
+    let zoom = self.view.zoom;
     let now = self.nav_ms();
     let more = self.nav.step(&mut self.view, now);
     if was {
       // the last step moved the view too
       self.redraw = true;
     }
-    if more {
+    // one more frame after the last step shows its zoom in the toolbar and badge, rendered before this paint
+    if more || self.view.zoom != zoom {
       window.request_animation_frame();
     }
     let t0 = Instant::now();
@@ -1408,6 +1414,7 @@ fn overlay_probe(viewer: Entity<Viewer>) -> impl IntoElement {
 
 impl Render for Viewer {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
     let rows: Vec<_> = self
       .doc
@@ -1644,6 +1651,7 @@ pub fn run(mut opts: Options) {
               redraw: true,
               view: View::new((1, 1), 1.0),
               nav: Navigator::default(),
+              shown_zoom: 1.0,
               host: default_host(opts.readback),
               canvas_bounds: Bounds::default(),
               overlays: Vec::new(),

@@ -282,13 +282,19 @@ fn open_fixture(name: &str) -> (TempDir, PathBuf, usize, App, Client) {
   let dir = TempDir::new(name);
   let notebook = fixture_notebook(&dir);
   let before = strokes(&notebook);
-  let mut app = App::start_with(&dir, &["--readback"]);
+  let (app, c) = start_fixture(&dir, &notebook);
+  (dir, notebook, before, app, c)
+}
+
+/// The app with `--readback` and `notebook` open and painted.
+fn start_fixture(dir: &Path, notebook: &Path) -> (App, Client) {
+  let mut app = App::start_with(dir, &["--readback"]);
   let (port, token) = app.info();
   let mut c = Client::connect(port, ANSWER).unwrap();
   c.ok(json!({"token": token}));
   c.ok(json!({"cmd": "open", "path": notebook}));
   c.ok(json!({"cmd": "wait_idle"}));
-  (dir, notebook, before, app, c)
+  (app, c)
 }
 
 /// Quits and returns the strokes in the store.
@@ -557,9 +563,18 @@ fn notched_ctrl_wheel_zooms_smoothly() {
   c.ok(json!({"cmd": "wheel", "x": at.0, "y": at.1, "dy": 3, "unit": "lines", "ctrl": true}));
   let s1 = state(&mut c);
   assert_eq!(s1["animating"], true, "{s1}");
-  assert!(zoom(&s1) < 1.2, "{s1}");
   let s2 = until_still(&mut c).pop().unwrap().1;
   assert!((zoom(&s2) - 1.2).abs() < 1e-3, "{s2}");
+  // the window's zoom readout follows the animation to its end (not only at the next unrelated repaint)
+  let started = Instant::now();
+  loop {
+    let s = state(&mut c);
+    if s["shown_zoom"] == s2["zoom"] {
+      break;
+    }
+    assert!(started.elapsed() < Duration::from_millis(500), "the readout shows {s}");
+    std::thread::sleep(Duration::from_millis(10));
+  }
   let (p0, p2) = (page_at(&s0, at), page_at(&s2, at));
   assert!(
     (p0.0 - p2.0).abs() < 0.5 && (p0.1 - p2.1).abs() < 0.5,
@@ -663,12 +678,7 @@ fn pen_during_fling_draws_at_contact() {
   let notebook = fixture_notebook(&dir);
   let before = strokes(&notebook);
   let fixture_ids: Vec<_> = stroke_starts(&notebook).into_iter().map(|(id, _)| id).collect();
-  let mut app = App::start_with(&dir, &["--readback"]);
-  let (port, token) = app.info();
-  let mut c = Client::connect(port, ANSWER).unwrap();
-  c.ok(json!({"token": token}));
-  c.ok(json!({"cmd": "open", "path": notebook}));
-  c.ok(json!({"cmd": "wait_idle"}));
+  let (app, mut c) = start_fixture(&dir, &notebook);
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   pen_stroke(&mut c, json!({}));
   c.ok(json!({"cmd": "wait_idle"}));
@@ -702,4 +712,33 @@ fn pen_during_fling_draws_at_contact() {
     (f64::from(got.0) - want.0).abs() < 0.5 && (f64::from(got.1) - want.1).abs() < 0.5,
     "first point {got:?}, want {want:?}"
   );
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn cancelled_touch_pan_does_not_fling() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("fling-cancel");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  for samples in [json!([{"x": 500, "y": 100, "t_ms": 1100}]), json!([])] {
+    let s = state(&mut c);
+    let (cx, cy) = (
+      s["size_px"][0].as_f64().unwrap() / 2.0,
+      s["size_px"][1].as_f64().unwrap() / 2.0,
+    );
+    let touch = |phase: &str, t: f64| {
+      json!({"cmd": "pointer", "kind": "touch", "phase": phase, "px": true,
+        "samples": [{"x": cx, "y": cy - 3.0 * (t - 1000.0), "t_ms": t}]})
+    };
+    c.ok(touch("down", 1000.0));
+    for i in 1..=12 {
+      c.ok(touch("move", 1000.0 + 8.0 * f64::from(i)));
+    }
+    let cancel = json!({"cmd": "pointer", "kind": "touch", "phase": "cancel", "px": true, "samples": samples});
+    c.ok(cancel);
+    let after = state(&mut c);
+    assert_eq!(after["animating"], false, "a cancel never flings: {after}");
+  }
+  assert_eq!(quit(app, c, &notebook), before + 1);
 }

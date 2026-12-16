@@ -111,6 +111,8 @@ pub struct InputRouter {
   fingers: Vec<Finger>,
   /// Whether the current touch gesture has produced at least one `View`.
   gesture_moved: bool,
+  /// Whether two fingers were down during the current touch gesture: its lift never flings.
+  gesture_pinched: bool,
 }
 
 impl InputRouter {
@@ -179,6 +181,7 @@ impl InputRouter {
         // fingers on the page now are a resting hand: their pan stops
         self.fingers.clear();
         self.gesture_moved = false;
+        self.gesture_pinched = false;
         let route = match self.primary {
           Some(Primary {
             device: Device::Pen, ..
@@ -247,8 +250,10 @@ impl InputRouter {
         }
         if self.fingers.is_empty() {
           self.gesture_moved = false;
+          self.gesture_pinched = false;
         }
         self.fingers.push(Finger { id, at });
+        self.gesture_pinched |= self.fingers.len() == 2;
         Route::Gesture
       }
     }
@@ -313,7 +318,8 @@ impl InputRouter {
     match self.fingers.iter().position(|f| f.id == id) {
       Some(i) => {
         self.fingers.remove(i);
-        if self.fingers.is_empty() && std::mem::take(&mut self.gesture_moved) {
+        let pinched = self.fingers.is_empty() && std::mem::take(&mut self.gesture_pinched);
+        if self.fingers.is_empty() && std::mem::take(&mut self.gesture_moved) && !pinched {
           Route::Release
         } else {
           Route::Gesture
@@ -733,7 +739,7 @@ mod tests {
     );
     assert_eq!(r.up(F1), Route::Gesture);
 
-    // two fingers: first up is Gesture, last up is Release
+    // two fingers never fling, also when the last one moves alone before it lifts
     assert_eq!(
       r.down(F1, Device::Touch, (10.0, 10.0), 200.0, draw_press()),
       Route::Gesture
@@ -744,6 +750,15 @@ mod tests {
     );
     assert!(matches!(r.moved(F1, (15.0, 10.0)), Route::View { .. }));
     assert_eq!(r.up(F1), Route::Gesture);
-    assert_eq!(r.up(F2), Route::Release);
+    assert!(matches!(r.moved(F2, (60.0, 10.0)), Route::View { factor: 1.0, .. }));
+    assert_eq!(r.up(F2), Route::Gesture, "a pinch never flings");
+
+    // the next one-finger pan flings again
+    assert_eq!(
+      r.down(F1, Device::Touch, (10.0, 10.0), 300.0, draw_press()),
+      Route::Gesture
+    );
+    assert!(matches!(r.moved(F1, (20.0, 10.0)), Route::View { .. }));
+    assert_eq!(r.up(F1), Route::Release);
   }
 }

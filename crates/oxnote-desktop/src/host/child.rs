@@ -290,9 +290,12 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   match route {
     Route::Ignore | Route::Gesture => return true,
     Route::Release => {
-      pen.push(PenEvent::Release {
-        t_ms: info.dwTime as f64,
-      });
+      // a cancelled gesture never flings
+      if msg == WM_POINTERUP && !flags.contains(POINTER_FLAG_CANCELED) {
+        pen.push(PenEvent::Release {
+          t_ms: info.dwTime as f64,
+        });
+      }
       return true;
     }
     Route::View { dx, dy, factor, at } => {
