@@ -1,0 +1,698 @@
+//! Canvas navigation: scroll bounds, eased zoom animation and kinetic touch fling. Pure state over [`View`].
+
+use std::collections::VecDeque;
+use std::ops::RangeInclusive;
+
+use oxnote_core::{Point, Rect};
+
+use crate::View;
+
+pub const MIN_ZOOM: f32 = 0.05;
+pub const MAX_ZOOM: f32 = 16.0;
+pub const ZOOM_PER_NOTCH: f32 = 1.2;
+pub const NOTCH_PX: f32 = 120.0;
+/// `NOTCH_PX / ln(ZOOM_PER_NOTCH)`, so one notch of precise wheel delta scales by `ZOOM_PER_NOTCH`.
+pub const ZOOM_PX: f32 = (NOTCH_PX as f64 / 0.182_321_556_793_954_6) as f32;
+pub const ZOOM_ANIM_MS: f64 = 120.0;
+pub const SCROLL_MARGIN_PT: f32 = 24.0;
+pub const SCROLL_EXTRA: f32 = 0.5;
+pub const FLING_WINDOW_MS: f64 = 100.0;
+pub const FLING_STALE_MS: f64 = 50.0;
+pub const FLING_TAU_MS: f64 = 325.0;
+pub const FLING_MIN_SPEED: f32 = 0.15;
+pub const FLING_STOP_SPEED: f32 = 0.01;
+pub const FLING_MAX_SPEED: f32 = 8.0;
+
+fn axis_range(min_content: f32, max_content: f32, viewport: f32) -> RangeInclusive<f32> {
+  let lo = min_content.min(0.0) - SCROLL_MARGIN_PT;
+  let hi = lo.max(max_content + SCROLL_EXTRA * viewport - viewport);
+  lo..=hi
+}
+
+/// Allowed `(origin.x, origin.y)` ranges in points for `view` and page `content`.
+pub fn scroll_range(view: &View, content: Option<Rect>) -> (RangeInclusive<f32>, RangeInclusive<f32>) {
+  let k = view.px_per_pt();
+  let (vw, vh) = if k > 0.0 && k.is_finite() {
+    (view.size_px.0 as f32 / k, view.size_px.1 as f32 / k)
+  } else {
+    (0.0, 0.0)
+  };
+  let (min_x, max_x, min_y, max_y) = content.map_or((0.0, 0.0, 0.0, 0.0), |c| {
+    (c.origin.x, c.right(), c.origin.y, c.bottom())
+  });
+  (axis_range(min_x, max_x, vw), axis_range(min_y, max_y, vh))
+}
+
+/// Clamp `view.origin` into [`scroll_range`].
+pub fn clamp(view: &mut View, content: Option<Rect>) {
+  let (rx, ry) = scroll_range(view, content);
+  view.origin.x = view.origin.x.clamp(*rx.start(), *rx.end());
+  view.origin.y = view.origin.y.clamp(*ry.start(), *ry.end());
+}
+
+fn zoom_to(view: &mut View, target: f32, anchor_px: Point) {
+  let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
+  if target != view.zoom && view.zoom > 0.0 && view.zoom.is_finite() {
+    view.zoom_at(target / view.zoom, anchor_px);
+  }
+  view.zoom = target;
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ZoomAnim {
+  from: f32,
+  target: f32,
+  start_ms: f64,
+  anchor_px: Point,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+  t_ms: f64,
+  dx_px: f32,
+  dy_px: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Fling {
+  vx: f32,
+  vy: f32,
+  /// Frame clock timestamp of the first `step` after `release` (t = 0 for decay).
+  start_ms: Option<f64>,
+  applied_x: f64,
+  applied_y: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Navigator {
+  content: Option<Rect>,
+  reduced_motion: bool,
+  zoom: Option<ZoomAnim>,
+  fling: Option<Fling>,
+  samples: VecDeque<Sample>,
+}
+
+impl Navigator {
+  pub fn set_content(&mut self, content: Option<Rect>) {
+    self.content = content;
+  }
+
+  pub fn set_reduced_motion(&mut self, reduced: bool) {
+    self.reduced_motion = reduced;
+    if reduced {
+      self.fling = None;
+      self.samples.clear();
+    }
+  }
+
+  pub fn pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32) {
+    self.stop();
+    view.pan_px(dx_px, dy_px);
+    clamp(view, self.content);
+  }
+
+  pub fn touch_pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32, t_ms: f64) {
+    self.fling = None;
+    view.pan_px(dx_px, dy_px);
+    clamp(view, self.content);
+    if !self.reduced_motion {
+      let cutoff = t_ms - FLING_WINDOW_MS;
+      while self.samples.front().is_some_and(|s| s.t_ms < cutoff) {
+        self.samples.pop_front();
+      }
+      self.samples.push_back(Sample { t_ms, dx_px, dy_px });
+    }
+  }
+
+  pub fn zoom_by(&mut self, view: &mut View, factor: f32, at_px: Point) {
+    self.zoom = None;
+    self.stop();
+    if factor.is_finite() && factor > 0.0 {
+      let target = (view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+      zoom_to(view, target, at_px);
+    }
+    clamp(view, self.content);
+  }
+
+  pub fn wheel_zoom(&mut self, view: &mut View, notches: f32, at_px: Point, now_ms: f64) {
+    self.stop();
+    if !notches.is_finite() || notches == 0.0 {
+      clamp(view, self.content);
+      return;
+    }
+    let base = self.zoom.map_or(view.zoom, |a| a.target);
+    let target = (base * ZOOM_PER_NOTCH.powf(notches)).clamp(MIN_ZOOM, MAX_ZOOM);
+    if self.reduced_motion || (target - view.zoom).abs() <= f32::EPSILON {
+      self.zoom = None;
+      zoom_to(view, target, at_px);
+      clamp(view, self.content);
+      return;
+    }
+    self.zoom = Some(ZoomAnim {
+      from: view.zoom,
+      target,
+      start_ms: now_ms,
+      anchor_px: at_px,
+    });
+  }
+
+  pub fn release(&mut self, t_ms: f64) {
+    let samples = std::mem::take(&mut self.samples);
+    if self.reduced_motion {
+      return;
+    }
+    let Some(&last) = samples.back() else {
+      return;
+    };
+    if t_ms - last.t_ms > FLING_STALE_MS {
+      return;
+    }
+    let cutoff = t_ms.max(last.t_ms) - FLING_WINDOW_MS;
+    let mut iter = samples.into_iter().filter(|s| s.t_ms >= cutoff);
+    let Some(first) = iter.next() else {
+      return;
+    };
+    let span = last.t_ms - first.t_ms;
+    if span <= 0.0 || !span.is_finite() {
+      return;
+    }
+    // `first` gives the start timestamp of the interval; subsequent deltas span `(first.t_ms, last.t_ms]`
+    let (mut sum_x, mut sum_y) = (0.0_f64, 0.0_f64);
+    for s in iter {
+      sum_x += f64::from(s.dx_px);
+      sum_y += f64::from(s.dy_px);
+    }
+    let mut vx = (sum_x / span) as f32;
+    let mut vy = (sum_y / span) as f32;
+    let speed = vx.hypot(vy);
+    if !speed.is_finite() || speed < FLING_MIN_SPEED {
+      return;
+    }
+    if speed > FLING_MAX_SPEED {
+      let scale = FLING_MAX_SPEED / speed;
+      vx *= scale;
+      vy *= scale;
+    }
+    self.fling = Some(Fling {
+      vx,
+      vy,
+      start_ms: None,
+      applied_x: 0.0,
+      applied_y: 0.0,
+    });
+  }
+
+  pub fn stop(&mut self) {
+    self.fling = None;
+    self.samples.clear();
+  }
+
+  pub fn step(&mut self, view: &mut View, now_ms: f64) -> bool {
+    if let Some(anim) = self.zoom {
+      let s = if self.reduced_motion {
+        1.0
+      } else {
+        ((now_ms - anim.start_ms) / ZOOM_ANIM_MS).clamp(0.0, 1.0)
+      };
+      let z = if s >= 1.0 {
+        anim.target
+      } else {
+        let ease = (1.0 - (1.0 - s).powi(3)) as f32;
+        if anim.from > 0.0 {
+          anim.from * (anim.target / anim.from).powf(ease)
+        } else {
+          anim.from + (anim.target - anim.from) * ease
+        }
+      };
+      zoom_to(view, z, anim.anchor_px);
+      clamp(view, self.content);
+      if s >= 1.0 {
+        self.zoom = None;
+      }
+    }
+
+    if let Some(mut fling) = self.fling {
+      let start_ms = *fling.start_ms.get_or_insert(now_ms);
+      let t = (now_ms - start_ms).max(0.0);
+      let decay = (-t / FLING_TAU_MS).exp();
+      let factor = FLING_TAU_MS * (1.0 - decay);
+      let target_x = f64::from(fling.vx) * factor;
+      let target_y = f64::from(fling.vy) * factor;
+      let dx = (target_x - fling.applied_x) as f32;
+      let dy = (target_y - fling.applied_y) as f32;
+      fling.applied_x = target_x;
+      fling.applied_y = target_y;
+
+      if dx != 0.0 || dy != 0.0 {
+        view.pan_px(dx, dy);
+        let unclamped = view.origin;
+        clamp(view, self.content);
+        if dx != 0.0 && view.origin.x != unclamped.x {
+          fling.vx = 0.0;
+          fling.applied_x = 0.0;
+        }
+        if dy != 0.0 && view.origin.y != unclamped.y {
+          fling.vy = 0.0;
+          fling.applied_y = 0.0;
+        }
+      }
+
+      let speed = f64::from(fling.vx.hypot(fling.vy)) * decay;
+      if speed < f64::from(FLING_STOP_SPEED) {
+        self.fling = None;
+      } else {
+        self.fling = Some(fling);
+      }
+    }
+
+    self.animating()
+  }
+
+  pub fn animating(&self) -> bool {
+    self.zoom.is_some() || self.fling.is_some()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn default_view() -> View {
+    View::new((1000, 800), 1.0)
+  }
+
+  fn default_content() -> Rect {
+    Rect::new(0.0, 0.0, 2000.0, 3000.0)
+  }
+
+  fn default_nav() -> Navigator {
+    let mut nav = Navigator::default();
+    nav.set_content(Some(default_content()));
+    nav
+  }
+
+  fn assert_close(a: f32, b: f32, eps: f32) {
+    assert!((a - b).abs() <= eps, "expected {a} to be within {eps} of {b}");
+  }
+
+  fn assert_point_close(a: Point, b: Point, eps: f32) {
+    assert!(
+      (a.x - b.x).abs() <= eps && (a.y - b.y).abs() <= eps,
+      "expected ({}, {}) to be within {eps} of ({}, {})",
+      a.x,
+      a.y,
+      b.x,
+      b.y
+    );
+  }
+
+  #[test]
+  fn cannot_scroll_above_or_left_of_origin_beyond_margin() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.pan(&mut view, 100_000.0, 100_000.0);
+    assert_point_close(view.origin, Point::new(-24.0, -24.0), 1e-4);
+  }
+
+  #[test]
+  fn right_and_down_limited_to_content_plus_half_viewport() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    let vw = 1000.0 / view.px_per_pt();
+    let vh = 800.0 / view.px_per_pt();
+    nav.pan(&mut view, -100_000.0, -100_000.0);
+    assert_point_close(
+      view.origin,
+      Point::new(2000.0 + 0.5 * vw - vw, 3000.0 + 0.5 * vh - vh),
+      1e-3,
+    );
+  }
+
+  #[test]
+  fn content_left_of_origin_extends_range() {
+    let view = default_view();
+    let (rx, ry) = scroll_range(&view, Some(Rect::new(-300.0, -50.0, 400.0, 400.0)));
+    assert_close(*rx.start(), -324.0, 1e-4);
+    assert_close(*ry.start(), -74.0, 1e-4);
+  }
+
+  #[test]
+  fn empty_page_range() {
+    let mut view = default_view();
+    let vw = 1000.0 / view.px_per_pt();
+    let (rx, _ry) = scroll_range(&view, None);
+    assert_close(*rx.start(), -24.0, 1e-4);
+    assert_close(*rx.end(), (-24.0_f32).max(0.5 * vw - vw), 1e-4);
+
+    let mut nav = Navigator::default();
+    nav.set_content(None);
+    nav.pan(&mut view, 50_000.0, 50_000.0);
+    assert!(rx.contains(&view.origin.x));
+    nav.pan(&mut view, -50_000.0, -50_000.0);
+    assert!(rx.contains(&view.origin.x));
+  }
+
+  #[test]
+  fn zoom_out_pins_small_content() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.zoom_by(&mut view, MIN_ZOOM, Point::new(500.0, 400.0));
+    assert_close(view.zoom, MIN_ZOOM, 1e-6);
+    assert_point_close(view.origin, Point::new(-24.0, -24.0), 1e-4);
+  }
+
+  #[test]
+  fn writing_near_edge_extends() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.pan(&mut view, 0.0, -100_000.0);
+    let max_y = view.origin.y;
+    nav.set_content(Some(Rect::new(0.0, 0.0, 2000.0, 3500.0)));
+    nav.pan(&mut view, 0.0, -100_000.0);
+    assert_close(view.origin.y, max_y + 500.0, 1e-3);
+  }
+
+  #[test]
+  fn content_shrink_does_not_move_view() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.pan(&mut view, 0.0, -100_000.0);
+    let max_y = view.origin.y;
+    nav.set_content(Some(Rect::new(0.0, 0.0, 2000.0, 1500.0)));
+    assert_eq!(view.origin.y, max_y);
+    nav.pan(&mut view, 0.0, 0.0);
+    assert!(view.origin.y < max_y);
+  }
+
+  #[test]
+  fn notch_animation_same_end_for_any_frame_rate() {
+    let anchor = Point::new(300.0, 200.0);
+    for dt in [4.0, 16.7, 33.0] {
+      let mut view = default_view();
+      let mut nav = default_nav();
+      let start_pt = view.to_page(anchor);
+      nav.wheel_zoom(&mut view, 1.0, anchor, 0.0);
+      assert!(nav.animating());
+      let mut t = 0.0;
+      loop {
+        t += dt;
+        let running = nav.step(&mut view, t);
+        if !running {
+          break;
+        }
+        assert!(t < 500.0, "animation did not finish for dt={dt}");
+      }
+      assert!(!nav.animating());
+      assert_close(view.zoom, 1.2, 1e-4);
+      assert_point_close(view.to_page(anchor), start_pt, 1e-3);
+      assert!(
+        t <= ZOOM_ANIM_MS + dt + 1e-6,
+        "dt={dt} finished at {t}, expected <= {}",
+        ZOOM_ANIM_MS + dt
+      );
+    }
+  }
+
+  #[test]
+  fn anchor_stays_under_cursor_every_frame() {
+    let anchor = Point::new(300.0, 200.0);
+    let mut view = default_view();
+    view.origin = Point::new(500.0, 500.0);
+    let mut nav = Navigator::default();
+    nav.set_content(Some(Rect::new(-10_000.0, -10_000.0, 20_000.0, 20_000.0)));
+    let start_pt = view.to_page(anchor);
+    nav.wheel_zoom(&mut view, 1.0, anchor, 0.0);
+    let mut t = 0.0;
+    loop {
+      t += 8.0;
+      let running = nav.step(&mut view, t);
+      assert_point_close(view.to_page(anchor), start_pt, 1e-3);
+      if !running {
+        break;
+      }
+    }
+  }
+
+  #[test]
+  fn retarget_mid_animation_accumulates() {
+    let anchor = Point::new(300.0, 200.0);
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.wheel_zoom(&mut view, 1.0, anchor, 0.0);
+    let mut prev = view.zoom;
+    for i in 1..=6 {
+      let t = (i * 10) as f64;
+      assert!(nav.step(&mut view, t));
+      assert!(view.zoom >= prev, "zoom decreased at t={t}: {} < {prev}", view.zoom);
+      prev = view.zoom;
+    }
+    nav.wheel_zoom(&mut view, 1.0, anchor, 60.0);
+    for i in 7..18 {
+      let t = (i * 10) as f64;
+      assert!(nav.step(&mut view, t), "expected still animating at t={t}");
+      assert!(view.zoom >= prev, "zoom decreased at t={t}: {} < {prev}", view.zoom);
+      prev = view.zoom;
+    }
+    assert!(!nav.step(&mut view, 180.0));
+    assert!(view.zoom >= prev);
+    assert_close(view.zoom, 1.44, 1e-4);
+  }
+
+  #[test]
+  fn notch_beyond_limit_keeps_anchor() {
+    let anchor = Point::new(300.0, 200.0);
+    let mut view = default_view();
+    view.zoom = 15.0;
+    view.origin = Point::new(200.0, 200.0);
+    let mut nav = default_nav();
+    let start_pt = view.to_page(anchor);
+    nav.wheel_zoom(&mut view, 5.0, anchor, 0.0);
+    let mut t = 0.0;
+    while nav.step(&mut view, t) {
+      t += 16.0;
+    }
+    assert_close(view.zoom, MAX_ZOOM, 1e-4);
+    assert_point_close(view.to_page(anchor), start_pt, 1e-3);
+  }
+
+  #[test]
+  fn precise_zoom_is_direct() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.zoom_by(&mut view, (NOTCH_PX / ZOOM_PX).exp(), Point::new(300.0, 200.0));
+    assert_close(view.zoom, 1.2, 1e-5);
+    assert!(!nav.animating());
+  }
+
+  #[test]
+  fn fling_distance_independent_of_frame_rate() {
+    let mut distances = Vec::new();
+    let mut stop_times = Vec::new();
+    let expected = 2.0_f32 * FLING_TAU_MS as f32;
+
+    for dt in [8.0, 16.7, 33.0] {
+      let mut view = default_view();
+      let mut nav = default_nav();
+      let mut t_in = 0.0;
+      for _ in 0..=12 {
+        nav.touch_pan(&mut view, 0.0, -16.0, t_in);
+        t_in += 8.0;
+      }
+      let start_y = view.origin.y;
+      nav.release(96.0);
+      assert!(nav.animating());
+
+      // frame clock is independent of input clock
+      let frame_base = 5_000.0;
+      let mut elapsed = 0.0;
+      assert!(nav.step(&mut view, frame_base));
+      loop {
+        elapsed += dt;
+        let running = nav.step(&mut view, frame_base + elapsed);
+        if !running {
+          break;
+        }
+        assert!(elapsed < 10_000.0, "fling did not stop for dt={dt}");
+      }
+      let dist_px = (view.origin.y - start_y) * view.px_per_pt();
+      assert!(
+        (dist_px - expected).abs() <= expected * 0.01,
+        "dt={dt}: dist {dist_px} not within 1% of {expected}"
+      );
+      distances.push(dist_px);
+      stop_times.push(elapsed);
+    }
+
+    let max_d = distances.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let min_d = distances.iter().copied().fold(f32::INFINITY, f32::min);
+    assert!(max_d - min_d <= 0.5, "distance spread {} > 0.5 px", max_d - min_d);
+
+    let max_t = stop_times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_t = stop_times.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+      max_t - min_t <= 33.0 + 1e-6,
+      "stop time spread {} > 33 ms",
+      max_t - min_t
+    );
+  }
+
+  #[test]
+  fn fling_needs_recent_motion() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, (i * 8) as f64);
+    }
+    nav.release(96.0 + 60.0);
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 1000.0));
+
+    // too slow: 0.1 px/ms
+    let mut view = default_view();
+    let mut nav = default_nav();
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -0.8, (i * 8) as f64);
+    }
+    nav.release(96.0);
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 1000.0));
+  }
+
+  #[test]
+  fn fling_speed_capped() {
+    let mut view = default_view();
+    let mut nav = Navigator::default();
+    nav.set_content(Some(Rect::new(0.0, 0.0, 20_000.0, 20_000.0)));
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -400.0, (i * 8) as f64);
+    }
+    let start_y = view.origin.y;
+    nav.release(96.0);
+    assert!(nav.animating());
+    let mut t = 0.0;
+    while nav.step(&mut view, t) {
+      t += 16.0;
+    }
+    let dist_px = (view.origin.y - start_y) * view.px_per_pt();
+    let cap = FLING_MAX_SPEED * FLING_TAU_MS as f32;
+    assert!(dist_px <= cap + 1.0, "dist {dist_px} exceeded cap {cap} + 1");
+    assert!(dist_px >= cap * 0.95, "dist {dist_px} too small for capped fling {cap}");
+  }
+
+  #[test]
+  fn fling_stops_at_bounds() {
+    let mut view = default_view();
+    view.origin = Point::new(200.0, 20.0);
+    let mut nav = default_nav();
+    for i in 0..=5 {
+      // drag left (scrolls right) and down (scrolls up toward top bound -24)
+      nav.touch_pan(&mut view, -16.0, 8.0, (i * 8) as f64);
+    }
+    nav.release(40.0);
+    assert!(nav.animating());
+
+    let mut y_hit_top = false;
+    let mut x_at_y_stop = 0.0;
+    let mut t = 0.0;
+    while nav.step(&mut view, t) {
+      if !y_hit_top && (view.origin.y + 24.0).abs() < 1e-4 {
+        y_hit_top = true;
+        x_at_y_stop = view.origin.x;
+      }
+      t += 16.0;
+      assert!(t < 10_000.0);
+    }
+    assert!(y_hit_top, "y should have hit the top bound");
+    assert_close(view.origin.y, -24.0, 1e-4);
+    assert!(
+      view.origin.x > x_at_y_stop + 10.0,
+      "x should keep flinging after y stops"
+    );
+  }
+
+  #[test]
+  fn pointer_down_stops_fling() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, (i * 8) as f64);
+    }
+    nav.release(96.0);
+    assert!(nav.step(&mut view, 0.0));
+    assert!(nav.step(&mut view, 16.0));
+    let paused = view.origin;
+    nav.stop();
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 32.0));
+    assert_eq!(view.origin, paused);
+  }
+
+  #[test]
+  fn pinch_never_flings() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, (i * 8) as f64);
+    }
+    nav.zoom_by(&mut view, 1.1, Point::new(300.0, 200.0));
+    nav.release(104.0);
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 0.0));
+  }
+
+  #[test]
+  fn zoom_during_fling_stops_it() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, (i * 8) as f64);
+    }
+    nav.release(96.0);
+    assert!(nav.step(&mut view, 0.0));
+    assert!(nav.step(&mut view, 16.0));
+    nav.zoom_by(&mut view, 1.1, Point::new(300.0, 200.0));
+    let after_zoom = view.origin;
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 32.0));
+    assert_eq!(view.origin, after_zoom);
+
+    // wheel_zoom also stops a fling
+    let mut view = default_view();
+    let mut nav = default_nav();
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, (i * 8) as f64);
+    }
+    nav.release(96.0);
+    assert!(nav.step(&mut view, 0.0));
+    assert!(nav.step(&mut view, 16.0));
+    let anchor = Point::new(300.0, 200.0);
+    let fixed = view.to_page(anchor);
+    nav.wheel_zoom(&mut view, 1.0, anchor, 16.0);
+    // run until zoom animation ends; if fling had kept running, anchor point would have drifted
+    let mut t = 16.0;
+    while nav.step(&mut view, t) {
+      t += 16.0;
+    }
+    assert_point_close(view.to_page(anchor), fixed, 1e-3);
+  }
+
+  #[test]
+  fn reduced_motion_jumps_and_never_flings() {
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.set_reduced_motion(true);
+    let anchor = Point::new(300.0, 200.0);
+    let fixed = view.to_page(anchor);
+    nav.wheel_zoom(&mut view, 1.0, anchor, 0.0);
+    assert_close(view.zoom, 1.2, 1e-5);
+    assert_point_close(view.to_page(anchor), fixed, 1e-3);
+    assert!(!nav.animating());
+
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, (i * 8) as f64);
+    }
+    nav.release(96.0);
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 0.0));
+  }
+}

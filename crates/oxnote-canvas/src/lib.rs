@@ -7,6 +7,7 @@ mod background;
 mod fonts;
 mod header;
 mod images;
+pub mod nav;
 mod owners;
 mod pdf;
 mod render;
@@ -25,6 +26,7 @@ use oxnote_core::{
 
 pub use header::{HeaderDate, HeaderDateFormat, format_header_date};
 pub use images::{MAX_IMAGE_PIXELS, MAX_TEXTURE_SIDE, image_size};
+pub use nav::Navigator;
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use scene::resolve_origins;
 pub use view::{PX_PER_PT, View, start_origin};
