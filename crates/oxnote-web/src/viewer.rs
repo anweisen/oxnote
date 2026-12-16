@@ -353,8 +353,8 @@ impl Viewer {
   }
 
   /// A pointer (`pointerType` `mouse`, `pen`, `touch`) goes down at canvas pixel (`x`, `y`): `ignore`, `pointer` (to
-  /// `pointer_down` or a hand drag), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as
-  /// `pointer`), `gesture` (part of a touch pan/zoom).
+  /// `pointer_down`), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as `pointer`), `pan`
+  /// (drags the view; later moves return `view` and lift returns `pointer`), `gesture` (part of a touch pan/zoom).
   pub fn route_down(&mut self, id: u32, pointer_type: &str, x: f32, y: f32, t_ms: f64) -> String {
     let device = match pointer_type {
       "pen" => Device::Pen,
@@ -376,7 +376,7 @@ impl Viewer {
     .into()
   }
 
-  /// A pointer moves: `pointer`, `ignore`, or `view` when a touch gesture moved the view (redraw).
+  /// A pointer moves: `pointer`, `ignore`, or `view` when a touch gesture or `pan` drag moved the view (redraw).
   pub fn route_move(&mut self, id: u32, x: f32, y: f32) -> String {
     let route = self.router.moved(id, (x, y));
     if let Route::View { dx, dy, factor, at } = route {
@@ -386,7 +386,8 @@ impl Viewer {
     route_name(route).into()
   }
 
-  /// A pointer lifts or is cancelled: `pointer` (end what it did), `gesture` or `ignore`.
+  /// A pointer lifts or is cancelled: `pointer` (end what it did), `gesture`, `release` (last finger of a moved touch
+  /// gesture lifted), or `ignore`.
   pub fn route_up(&mut self, id: u32) -> String {
     route_name(self.router.up(id)).into()
   }

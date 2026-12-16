@@ -842,12 +842,17 @@ fn pen_tool_never_text() {
   let mut ed = editor();
   ed.set_tool(Tool::Text).unwrap();
   assert_eq!(ed.pen_tool(), Tool::Pen);
-  ed.pointer_down(PointerKind::Pen, Sample::new(10.0, 10.0, 0)).unwrap();
-  assert!(ed.wet().is_some());
-  assert!(ed.text_caret().is_none());
-  assert_eq!(ed.tool(), Tool::Text);
-  ed.pointer_cancel().unwrap();
-
   ed.set_tool(Tool::Lasso).unwrap();
   assert_eq!(ed.pen_tool(), Tool::Lasso);
+}
+
+#[test]
+fn pen_down_with_text_tool_opens_text_box() {
+  let mut ed = editor();
+  ed.set_tool(Tool::Text).unwrap();
+  ed.pointer_down(PointerKind::Pen, Sample::new(20.0, 20.0, 0)).unwrap();
+  assert!(ed.wet().is_none(), "pen with the text tool does not start ink");
+  assert!(ed.text_caret().is_some(), "pen with the text tool opens a text box");
+  ed.pointer_up().unwrap();
+  assert!(strokes(&ed.page().unwrap()).is_empty());
 }

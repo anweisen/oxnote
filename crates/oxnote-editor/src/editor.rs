@@ -806,10 +806,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.pointer_cancel()?;
     self.page.ok_or(EditorError::NoPage)?;
     let p = Point::new(sample.x, sample.y);
-    let tool = match kind {
-      PointerKind::Eraser => Tool::Eraser,
-      PointerKind::Pen => self.pen_tool(),
-      PointerKind::Mouse | PointerKind::Touch => self.tool,
+    let tool = if kind == PointerKind::Eraser {
+      Tool::Eraser
+    } else {
+      self.tool
     };
     if tool != Tool::Text {
       self.text_blur()?;
