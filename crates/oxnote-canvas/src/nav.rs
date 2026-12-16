@@ -106,7 +106,7 @@ impl Navigator {
   }
 
   pub fn pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32) {
-    self.stop();
+    self.stop_fling();
     view.pan_px(dx_px, dy_px);
     clamp(view, self.content);
   }
@@ -125,7 +125,6 @@ impl Navigator {
   }
 
   pub fn zoom_by(&mut self, view: &mut View, factor: f32, at_px: Point) {
-    self.zoom = None;
     self.stop();
     if factor.is_finite() && factor > 0.0 {
       let target = (view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -135,7 +134,7 @@ impl Navigator {
   }
 
   pub fn wheel_zoom(&mut self, view: &mut View, notches: f32, at_px: Point, now_ms: f64) {
-    self.stop();
+    self.stop_fling();
     if !notches.is_finite() || notches == 0.0 {
       clamp(view, self.content);
       return;
@@ -202,7 +201,13 @@ impl Navigator {
     });
   }
 
+  /// Stop any running fling or zoom animation at the current view and drop recorded touch samples.
   pub fn stop(&mut self) {
+    self.zoom = None;
+    self.stop_fling();
+  }
+
+  fn stop_fling(&mut self) {
     self.fling = None;
     self.samples.clear();
   }
@@ -304,6 +309,17 @@ mod tests {
       b.x,
       b.y
     );
+  }
+
+  fn step_to_end(nav: &mut Navigator, view: &mut View, start_ms: f64, dt: f64) -> f64 {
+    let mut t = start_ms;
+    for _ in 0..1000 {
+      if !nav.step(view, t) {
+        return t;
+      }
+      t += dt;
+    }
+    panic!("animation did not end within 1000 steps (t={t})");
   }
 
   #[test]
@@ -423,8 +439,11 @@ mod tests {
     let start_pt = view.to_page(anchor);
     nav.wheel_zoom(&mut view, 1.0, anchor, 0.0);
     let mut t = 0.0;
+    let mut steps = 0;
     loop {
       t += 8.0;
+      steps += 1;
+      assert!(steps <= 1000, "zoom animation did not end");
       let running = nav.step(&mut view, t);
       assert_point_close(view.to_page(anchor), start_pt, 1e-3);
       if !running {
@@ -461,17 +480,35 @@ mod tests {
   #[test]
   fn notch_beyond_limit_keeps_anchor() {
     let anchor = Point::new(300.0, 200.0);
+    // upper limit (1600 %)
     let mut view = default_view();
     view.zoom = 15.0;
     view.origin = Point::new(200.0, 200.0);
     let mut nav = default_nav();
     let start_pt = view.to_page(anchor);
     nav.wheel_zoom(&mut view, 5.0, anchor, 0.0);
-    let mut t = 0.0;
-    while nav.step(&mut view, t) {
-      t += 16.0;
-    }
+    step_to_end(&mut nav, &mut view, 0.0, 16.0);
     assert_close(view.zoom, MAX_ZOOM, 1e-4);
+    assert_point_close(view.to_page(anchor), start_pt, 1e-3);
+    nav.wheel_zoom(&mut view, 1.0, anchor, 200.0);
+    assert!(!nav.animating());
+    assert_close(view.zoom, MAX_ZOOM, 1e-4);
+    assert_point_close(view.to_page(anchor), start_pt, 1e-3);
+
+    // lower limit (5 %): large content so scroll bounds do not mask anchor drift
+    let mut view = default_view();
+    view.zoom = 0.06;
+    view.origin = Point::new(5_000.0, 5_000.0);
+    let mut nav = Navigator::default();
+    nav.set_content(Some(Rect::new(-50_000.0, -50_000.0, 100_000.0, 100_000.0)));
+    let start_pt = view.to_page(anchor);
+    nav.wheel_zoom(&mut view, -5.0, anchor, 0.0);
+    step_to_end(&mut nav, &mut view, 0.0, 16.0);
+    assert_close(view.zoom, MIN_ZOOM, 1e-5);
+    assert_point_close(view.to_page(anchor), start_pt, 1e-3);
+    nav.wheel_zoom(&mut view, -1.0, anchor, 200.0);
+    assert!(!nav.animating());
+    assert_close(view.zoom, MIN_ZOOM, 1e-5);
     assert_point_close(view.to_page(anchor), start_pt, 1e-3);
   }
 
@@ -569,10 +606,7 @@ mod tests {
     let start_y = view.origin.y;
     nav.release(96.0);
     assert!(nav.animating());
-    let mut t = 0.0;
-    while nav.step(&mut view, t) {
-      t += 16.0;
-    }
+    step_to_end(&mut nav, &mut view, 0.0, 16.0);
     let dist_px = (view.origin.y - start_y) * view.px_per_pt();
     let cap = FLING_MAX_SPEED * FLING_TAU_MS as f32;
     assert!(dist_px <= cap + 1.0, "dist {dist_px} exceeded cap {cap} + 1");
@@ -582,31 +616,52 @@ mod tests {
   #[test]
   fn fling_stops_at_bounds() {
     let mut view = default_view();
-    view.origin = Point::new(200.0, 20.0);
+    view.origin = Point::new(200.0, 150.0);
     let mut nav = default_nav();
     for i in 0..=5 {
-      // drag left (scrolls right) and down (scrolls up toward top bound -24)
-      nav.touch_pan(&mut view, -16.0, 8.0, (i * 8) as f64);
+      // drag left (scrolls right slowly) and down (scrolls up fast toward top bound -24)
+      nav.touch_pan(&mut view, -4.0, 24.0, (i * 8) as f64);
     }
+    assert!(view.origin.y > -24.0, "y must still be above the bound before fling");
     nav.release(40.0);
     assert!(nav.animating());
 
     let mut y_hit_top = false;
     let mut x_at_y_stop = 0.0;
     let mut t = 0.0;
+    let mut steps = 0;
     while nav.step(&mut view, t) {
+      steps += 1;
+      assert!(steps <= 1000, "fling did not stop");
       if !y_hit_top && (view.origin.y + 24.0).abs() < 1e-4 {
         y_hit_top = true;
         x_at_y_stop = view.origin.x;
+        let fling = nav.fling.expect("x should still be flinging");
+        assert_eq!(fling.vy, 0.0, "blocked y axis must zero its velocity");
+        assert!(fling.vx != 0.0, "unblocked x axis must keep its velocity");
       }
       t += 16.0;
-      assert!(t < 10_000.0);
     }
     assert!(y_hit_top, "y should have hit the top bound");
     assert_close(view.origin.y, -24.0, 1e-4);
     assert!(
       view.origin.x > x_at_y_stop + 10.0,
       "x should keep flinging after y stops"
+    );
+
+    // pure y fling into the top bound stops as soon as the bound clamps it
+    let mut view = default_view();
+    view.origin = Point::new(200.0, 100.0);
+    let mut nav = default_nav();
+    for i in 0..=5 {
+      nav.touch_pan(&mut view, 0.0, 16.0, (i * 8) as f64);
+    }
+    nav.release(40.0);
+    let stop_t = step_to_end(&mut nav, &mut view, 0.0, 16.0);
+    assert_close(view.origin.y, -24.0, 1e-4);
+    assert!(
+      stop_t < 200.0,
+      "y-only fling into bound should stop immediately, ran for {stop_t} ms"
     );
   }
 
@@ -625,6 +680,30 @@ mod tests {
     assert!(!nav.animating());
     assert!(!nav.step(&mut view, 32.0));
     assert_eq!(view.origin, paused);
+  }
+
+  #[test]
+  fn pointer_down_stops_zoom_animation() {
+    let anchor = Point::new(300.0, 200.0);
+    let mut view = default_view();
+    let mut nav = default_nav();
+    nav.wheel_zoom(&mut view, 2.0, anchor, 0.0);
+    assert!(nav.step(&mut view, 40.0));
+    let frozen_zoom = view.zoom;
+    let frozen_origin = view.origin;
+    assert!(frozen_zoom > 1.0 && frozen_zoom < 1.44);
+
+    nav.stop();
+    assert!(!nav.animating());
+    assert!(!nav.step(&mut view, 80.0));
+    assert!(!nav.step(&mut view, 200.0));
+    assert_eq!(view.zoom, frozen_zoom);
+    assert_eq!(view.origin, frozen_origin);
+
+    // queued notches were cleared: a later notch starts from the frozen zoom, not 1.44
+    nav.wheel_zoom(&mut view, 1.0, anchor, 200.0);
+    step_to_end(&mut nav, &mut view, 200.0, 16.0);
+    assert_close(view.zoom, frozen_zoom * ZOOM_PER_NOTCH, 1e-4);
   }
 
   #[test]
@@ -669,10 +748,7 @@ mod tests {
     let fixed = view.to_page(anchor);
     nav.wheel_zoom(&mut view, 1.0, anchor, 16.0);
     // run until zoom animation ends; if fling had kept running, anchor point would have drifted
-    let mut t = 16.0;
-    while nav.step(&mut view, t) {
-      t += 16.0;
-    }
+    step_to_end(&mut nav, &mut view, 16.0, 16.0);
     assert_point_close(view.to_page(anchor), fixed, 1e-3);
   }
 
