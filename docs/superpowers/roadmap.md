@@ -45,12 +45,13 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M7 | iPad app | blocked: needs a Mac (not started) | [m7](milestones/m7-ipad.md) | none | none |
 | M8 | Web viewer | closed 2026-12-05 | [m8](milestones/m8-web.md) | [spec](specs/2026-12-04-m8-web-design.md) | [plan](plans/2026-12-05-m8-web.md) |
 | M9 | Import fidelity (page look) | closed 2026-12-16 | [m9](milestones/m9-import-fidelity.md) | [spec](specs/2026-12-07-m9-import-fidelity-design.md) | [plan](plans/2026-12-07-m9-import-fidelity.md) |
-| M10 | Canvas UX | open | [m10](milestones/m10-canvas-ux.md) | none | none |
+| M10 | Canvas UX | in progress | [m10](milestones/m10-canvas-ux.md) | [spec](specs/2026-12-16-m10-canvas-ux-design.md) | [plan](plans/2026-12-16-m10-canvas-ux.md) |
 | M11 | Tooling | closed 2026-12-07 | [m11](milestones/m11-tooling.md) | [spec](specs/2026-12-06-m11-tooling-design.md) | [plan](plans/2026-12-06-m11-tooling.md) |
 | M12 | Sync follow-ups | open | [m12](milestones/m12-sync-follow-ups.md) | none | none |
 | M13 | Import coverage | open, after M9 | [m13](milestones/m13-import-coverage.md) | none | none |
 | M14 | Memory and loading | open | [m14](milestones/m14-memory-and-loading.md) | none | none |
 | M15 | Ink fidelity | in progress | [m15](milestones/m15-ink-fidelity.md) | [spec](specs/2026-12-08-m15-ink-fidelity-design.md) | [plan](plans/2026-12-08-m15-ink-fidelity.md) |
+| M16 | Canvas follow-ups | open, after M10 | [m16](milestones/m16-canvas-follow-ups.md) | none | none |
 
-Suggested order (2026-12-16): M15 (ink fidelity, split off M9), M10, M14 (with M10-4),
-M12, M13; M7 when a Mac is available.
+Suggested order (2026-12-16): M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,
+M16, M12, M13; M7 when a Mac is available.

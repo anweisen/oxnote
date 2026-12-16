@@ -1,11 +1,12 @@
 # M10 Canvas UX
 
-Status: open. Goal: pen, touch, zoom, scroll and rendering feel like OneNote on real devices (Windows tablet with a
-pen, browsers). Every item covers desktop and web. Real-device checks happen on the Windows machine with the user;
+Status: in progress. Goal: pen, touch, zoom, scroll and rendering feel like OneNote on real devices (Windows tablet
+with a pen, browsers). Every item covers desktop and web. Real-device checks happen on the Windows machine with the user;
 automated tests use injected input (desktop) and CDP touch/pen in `web/test/smoke.js` (web).
 
-Spec: none.
-Plan: none.
+Spec: [2026-12-16-m10-canvas-ux-design.md](../specs/2026-12-16-m10-canvas-ux-design.md).
+Plan: [2026-12-16-m10-canvas-ux.md](../plans/2026-12-16-m10-canvas-ux.md). M10-9 and M10-12 moved to
+[M16](m16-canvas-follow-ups.md) on 2026-12-16 (M10 is at the 10-task limit).
 
 ### M10-1 Continuous zoom
 
@@ -60,7 +61,7 @@ Left: the palm test with the Windows setting off, with "Touch: pan" and "Touch: 
 
 ### M10-6 Pen always writes; tools need no switching between pen and finger
 
-Status: open (design decided by the user 2026-12-05, ready for the M10 spec).
+Status: open (design decided by the user 2026-12-05, start-mode detection included; spec and plan 2026-12-16).
 
 Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
 finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
@@ -114,16 +115,7 @@ not repaired. Follow-ups: M10-9.
 
 ### M10-9 Ink on a shared PDF: adoption and deleted printouts
 
-Status: open (low priority, from the M10-8 review).
-
-Problem: when one PDF is placed as two printouts, loose ink is adopted (before a PDF replace or delete) only into the
-first placement, never the second; and deleting a printout leaves its block-anchored ink layer pointing at nothing,
-so it is drawn at the page origin.
-
-Expected: adoption picks the printout the ink lies on; deleting a printout hides or deletes its annotation layers
-with it (undo restores both).
-
-Verify: editor tests for both cases with one PDF on two printouts.
+Status: moved to M16 (M16-1) on 2026-12-16; full text there.
 
 ### M10-4 Pen latency and frame time on huge pages
 
@@ -206,12 +198,4 @@ during and after; a check with the real pen on Windows.
 
 ### M10-12 Pen width and pressure settings
 
-Status: open (later; after M10-6).
-
-Report (user, 2026-12-07): pressure changes the width only a little, since the default stroke is thin; width and
-pressure response should become settings like in OneNote and GoodNotes. Measured (M10-5): the S Pen reports at most
-about 0.56 pressure even when pressing hard, so the pressure-to-width curve should map the range the pen actually
-reaches. Tilt and azimuth are recorded but unused (a possible input for a pencil or marker look).
-
-Verify: width presets and a pressure-response setting per writing tool, persisted; a golden test per preset; checked
-with the real pen on Windows.
+Status: moved to M16 (M16-2) on 2026-12-16; full text there.
