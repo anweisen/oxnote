@@ -21,13 +21,21 @@ pub enum PenEvent {
   Move(Vec<Sample>),
   Up,
   Cancel,
-  /// Touch pan/zoom in physical pixels: pan by (`dx`, `dy`), then zoom by `factor` at `at` (canvas pixels).
+  /// Touch pan/zoom in physical pixels: pan by (`dx`, `dy`), then zoom by `factor` at `at` (canvas pixels); `t_ms` is
+  /// the input event's time.
   View {
     dx: f32,
     dy: f32,
     factor: f32,
     at: (f32, f32),
+    t_ms: f64,
   },
+  /// The last finger of a gesture that moved the view lifted at `t_ms` (the clock of [`PenEvent::View`]): may fling.
+  Release {
+    t_ms: f64,
+  },
+  /// A pen or finger touched the canvas: navigation animations stop.
+  Contact,
   /// The first pen was seen: touch may have switched from drawing to panning.
   PenSeen,
 }
@@ -124,7 +132,7 @@ impl PenInput {
           }
         }
         PenEvent::Up | PenEvent::Cancel => *wet = None,
-        PenEvent::View { .. } | PenEvent::PenSeen => {}
+        PenEvent::View { .. } | PenEvent::Release { .. } | PenEvent::Contact | PenEvent::PenSeen => {}
       }
     }
     self.events.borrow_mut().push_back(e);
@@ -223,6 +231,31 @@ pub fn pen_expected() -> bool {
 
 #[cfg(not(windows))]
 pub fn pen_expected() -> bool {
+  false
+}
+
+/// Whether the platform asks for less motion (Windows: client area animations off); disables fling and eased zoom.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 SystemParametersInfoW FFI")]
+pub fn reduced_motion() -> bool {
+  use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+  };
+  let mut on = windows::core::BOOL(1);
+  // SAFETY: `on` is a BOOL that outlives the call, as SPI_GETCLIENTAREAANIMATION expects
+  let ok = unsafe {
+    SystemParametersInfoW(
+      SPI_GETCLIENTAREAANIMATION,
+      0,
+      Some((&raw mut on).cast()),
+      SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    )
+  };
+  ok.is_ok() && !on.as_bool()
+}
+
+#[cfg(not(windows))]
+pub fn reduced_motion() -> bool {
   false
 }
 

@@ -350,14 +350,15 @@ fn ctrl_left_drag_pans_and_draws_nothing() {
   let (_dir, notebook, before, app, mut c) = open_fixture("ctrl-drag");
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   let s0 = c.ok(json!({"cmd": "state"}));
-  let routes = mouse_drag(&mut c, 60.0, 40.0, json!({"ctrl": true}));
+  // up and left: the page opens at its top-left scroll bound
+  let routes = mouse_drag(&mut c, -60.0, -40.0, json!({"ctrl": true}));
   assert_eq!(routes[0], "pan", "{routes:?}");
   assert!(routes[1..6].iter().all(|r| r == "view"), "{routes:?}");
   let s1 = c.ok(json!({"cmd": "state"}));
   let k = px_per_pt(&s0);
   let ((x0, y0), (x1, y1)) = (origin(&s0), origin(&s1));
-  assert!((x0 - x1 - 60.0 / k).abs() < 0.01, "{s0} -> {s1}");
-  assert!((y0 - y1 - 40.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert!((x0 - x1 + 60.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert!((y0 - y1 + 40.0 / k).abs() < 0.01, "{s0} -> {s1}");
   assert_eq!(quit(app, c, &notebook), before, "no stroke");
 }
 
@@ -379,13 +380,13 @@ fn middle_drag_pans() {
   let (_dir, notebook, before, app, mut c) = open_fixture("middle-drag");
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   let s0 = c.ok(json!({"cmd": "state"}));
-  let routes = mouse_drag(&mut c, -30.0, 50.0, json!({"button": "middle"}));
+  let routes = mouse_drag(&mut c, -30.0, -50.0, json!({"button": "middle"}));
   assert_eq!(routes[0], "pan", "{routes:?}");
   let s1 = c.ok(json!({"cmd": "state"}));
   let k = px_per_pt(&s0);
   let ((x0, y0), (x1, y1)) = (origin(&s0), origin(&s1));
   assert!((x0 - x1 + 30.0 / k).abs() < 0.01, "{s0} -> {s1}");
-  assert!((y0 - y1 - 50.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert!((y0 - y1 + 50.0 / k).abs() < 0.01, "{s0} -> {s1}");
   assert_eq!(quit(app, c, &notebook), before, "no stroke");
 }
 
@@ -492,4 +493,213 @@ fn other_mouse_buttons_leave_a_left_drag_alone() {
   assert_eq!(moved["route"], "pointer", "the left drag goes on: {moved}");
   c.ok(pointer("mouse", "up", &[(460.0, 330.0)], px));
   assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+fn state(c: &mut Client) -> Value {
+  c.ok(json!({"cmd": "state"}))
+}
+
+/// The page point under canvas pixel `at` in `state`.
+fn page_at(state: &Value, at: (f64, f64)) -> (f64, f64) {
+  let k = px_per_pt(state);
+  let (x, y) = origin(state);
+  (x + at.0 / k, y + at.1 / k)
+}
+
+fn zoom(state: &Value) -> f64 {
+  state["zoom"].as_f64().unwrap()
+}
+
+/// Polls `state` every 10 ms until the view stops animating; every state seen with the time since the first poll.
+fn until_still(c: &mut Client) -> Vec<(Duration, Value)> {
+  let started = Instant::now();
+  let mut seen = Vec::new();
+  loop {
+    let s = state(c);
+    let still = s["animating"] == false;
+    seen.push((started.elapsed(), s));
+    if still {
+      return seen;
+    }
+    assert!(
+      started.elapsed() < Duration::from_secs(10),
+      "still animating: {:?}",
+      seen.last()
+    );
+    std::thread::sleep(Duration::from_millis(10));
+  }
+}
+
+/// Every stroke in the store by id, with its first point in page points.
+fn stroke_starts(notebook: &Path) -> Vec<(oxnote_core::StrokeId, (f32, f32))> {
+  let store = Store::open(FsStorage::new(notebook), Uuid::new_v4()).unwrap();
+  let mut out = Vec::new();
+  for page in store.notebook().pages() {
+    for b in &page.blocks {
+      if let oxnote_core::BlockContent::Ink(ink) = &b.content {
+        for s in &ink.strokes {
+          if let Some(p) = s.points.first() {
+            out.push((s.id, (b.position.x + p.x, b.position.y + p.y)));
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn notched_ctrl_wheel_zooms_smoothly() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("notch");
+  let at = (400.0, 300.0);
+  let s0 = state(&mut c);
+  c.ok(json!({"cmd": "wheel", "x": at.0, "y": at.1, "dy": 3, "unit": "lines", "ctrl": true}));
+  let s1 = state(&mut c);
+  assert_eq!(s1["animating"], true, "{s1}");
+  assert!(zoom(&s1) < 1.2, "{s1}");
+  let s2 = until_still(&mut c).pop().unwrap().1;
+  assert!((zoom(&s2) - 1.2).abs() < 1e-3, "{s2}");
+  let (p0, p2) = (page_at(&s0, at), page_at(&s2, at));
+  assert!(
+    (p0.0 - p2.0).abs() < 0.5 && (p0.1 - p2.1).abs() < 0.5,
+    "the point under the wheel stays: {s0} -> {s2}"
+  );
+  assert_eq!(quit(app, c, &notebook), before);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn precise_ctrl_wheel_is_direct() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("precise");
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": 40, "unit": "pixels", "ctrl": true}));
+  let s = state(&mut c);
+  assert_eq!(s["animating"], false, "{s}");
+  let want = (40.0 / f64::from(oxnote_canvas::nav::ZOOM_PX)).exp();
+  assert!((zoom(&s) - want).abs() < 1e-3, "{s}, want {want}");
+  assert_eq!(quit(app, c, &notebook), before);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn scroll_stops_at_the_bounds() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("bounds");
+  let wheel = |dy: i32| json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "lines"});
+  for _ in 0..50 {
+    c.ok(wheel(3));
+  }
+  let top = state(&mut c);
+  assert!((origin(&top).1 + 24.0).abs() < 0.01, "{top}");
+  // 50 notches scroll about 4500 pt, far past the bottom bound; each request waits for a readback paint
+  for _ in 0..50 {
+    c.ok(wheel(-3));
+  }
+  let s = state(&mut c);
+  let content = &s["content"];
+  let bottom = content[1].as_f64().unwrap() + content[3].as_f64().unwrap();
+  let vh = s["viewport_pt"][1].as_f64().unwrap();
+  let want = bottom + 0.5 * vh - vh;
+  assert!((origin(&s).1 - want).abs() < 1.0, "{s}, want {want}");
+  assert_eq!(quit(app, c, &notebook), before);
+}
+
+/// A touch drag in canvas pixels from the canvas centre upwards by 300 px over 100 ms (t_ms 1000 to 1100, samples
+/// 8 ms apart), then the lift; the state right after the last move.
+fn touch_fling(c: &mut Client) -> Value {
+  let s = state(c);
+  let (cx, cy) = (
+    s["size_px"][0].as_f64().unwrap() / 2.0,
+    s["size_px"][1].as_f64().unwrap() / 2.0,
+  );
+  let touch = |phase: &str, t: f64| {
+    let y = cy - 3.0 * (t - 1000.0);
+    json!({"cmd": "pointer", "kind": "touch", "phase": phase, "px": true,
+      "samples": [{"x": cx, "y": y, "t_ms": t}]})
+  };
+  c.ok(touch("down", 1000.0));
+  for i in 1..=12 {
+    let moved = c.ok(touch("move", 1000.0 + 8.0 * f64::from(i)));
+    assert_eq!(moved["route"], "view", "{moved}");
+  }
+  c.ok(touch("move", 1100.0));
+  let dragged = state(c);
+  c.ok(touch("up", 1100.0));
+  dragged
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn touch_fling_glides_and_stops() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("fling");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let dragged = touch_fling(&mut c);
+  let up = state(&mut c);
+  assert_eq!(up["animating"], true, "{up}");
+  let seen = until_still(&mut c);
+  let mut last = origin(&up).1;
+  let mut moved_until = Duration::ZERO;
+  for (t, s) in &seen {
+    let y = origin(s).1;
+    assert!(y >= last, "the fling only moves on: {last} -> {s}");
+    if y > last {
+      moved_until = *t;
+    }
+    last = y;
+  }
+  assert!(moved_until >= Duration::from_millis(100), "moved until {moved_until:?}");
+  let end = seen.last().unwrap().1.clone();
+  std::thread::sleep(Duration::from_millis(50));
+  assert_eq!(origin(&state(&mut c)), origin(&end), "it stopped");
+  assert!(origin(&end).1 > origin(&dragged).1, "{dragged} -> {end}");
+  assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_during_fling_draws_at_contact() {
+  let dir = TempDir::new("fling-pen");
+  let notebook = fixture_notebook(&dir);
+  let before = strokes(&notebook);
+  let fixture_ids: Vec<_> = stroke_starts(&notebook).into_iter().map(|(id, _)| id).collect();
+  let mut app = App::start_with(&dir, &["--readback"]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  touch_fling(&mut c);
+  let up = state(&mut c);
+  assert_eq!(up["animating"], true, "{up}");
+  std::thread::sleep(Duration::from_millis(30));
+  let at = (500.0, 400.0);
+  let px = json!({"px": true});
+  c.ok(pointer("pen", "down", &[at], px.clone()));
+  let down = state(&mut c);
+  assert_eq!(down["animating"], false, "{down}");
+  c.ok(pointer("pen", "move", &[(at.0 + 20.0, at.1 + 10.0)], px.clone()));
+  c.ok(pointer("pen", "move", &[(at.0 + 40.0, at.1 + 20.0)], px.clone()));
+  c.ok(pointer("pen", "up", &[], px));
+  std::thread::sleep(Duration::from_millis(200));
+  let later = state(&mut c);
+  let ((x0, y0), (x1, y1)) = (origin(&down), origin(&later));
+  assert!((x0 - x1).abs() < 0.01 && (y0 - y1).abs() < 0.01, "{down} -> {later}");
+  let want = page_at(&down, (f64::from(at.0), f64::from(at.1)));
+  assert_eq!(quit(app, c, &notebook), before + 2);
+  let new: Vec<_> = stroke_starts(&notebook)
+    .into_iter()
+    .filter(|(id, _)| !fixture_ids.contains(id))
+    .map(|(_, p)| p)
+    .filter(|p| (p.0 - 300.0).abs() > 0.5 || (p.1 - 300.0).abs() > 0.5)
+    .collect();
+  assert_eq!(new.len(), 1, "{new:?}");
+  let got = new[0];
+  assert!(
+    (f64::from(got.0) - want.0).abs() < 0.5 && (f64::from(got.1) - want.1).abs() < 0.5,
+    "first point {got:?}, want {want:?}"
+  );
 }

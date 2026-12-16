@@ -10,7 +10,7 @@ Plan: [2026-12-16-m10-canvas-ux.md](../plans/2026-12-16-m10-canvas-ux.md). M10-9
 
 ### M10-1 Continuous zoom
 
-Status: open.
+Status: in progress (desktop on main).
 
 Problem: zoom moves in hard steps. Expected: continuous zoom like OneNote: pinch on touch screens and trackpads,
 Ctrl+wheel with smooth deltas (high-resolution wheel, precision touchpad), anchored at the cursor or pinch centre.
@@ -25,7 +25,7 @@ mouse wheel on Windows and sees no steps.
 
 ### M10-2 Scrolling bounded to the page content
 
-Status: open.
+Status: in progress (desktop on main).
 
 Problem: pan and scroll are unbounded; the page can be moved far away from any content. Expected like OneNote: no
 scrolling above or left of the page origin beyond a small margin; right and down limited to the content extent plus a
@@ -147,7 +147,7 @@ because the canvas does not use tilt or azimuth for width yet (recorded only); s
 
 ### M10-7 Kinetic scrolling after a pan
 
-Status: open (priority raised by the user 2026-12-07).
+Status: in progress (desktop on main; priority raised by the user 2026-12-07).
 
 Report (user, 2026-12-07): scrolling with the finger is not smooth physical scrolling like every iPad app, where the
 page keeps going for a bit after you let go.

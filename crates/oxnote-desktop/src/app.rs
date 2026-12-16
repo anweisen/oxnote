@@ -24,8 +24,8 @@ use crate::pen::PenEvent;
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, PageRef, Row, RowKind};
-use crate::view::ViewState;
-use oxnote_canvas::{PagePreparer, PreparedPage, View};
+use oxnote_canvas::nav::ZOOM_PX;
+use oxnote_canvas::{Navigator, PagePreparer, PreparedPage, View};
 
 mod automation;
 
@@ -91,7 +91,9 @@ struct Viewer {
   title: Option<String>,
   /// Set when the canvas has to render again.
   redraw: bool,
-  view: ViewState,
+  /// Pan and zoom; size and scale are refreshed in every paint.
+  view: View,
+  nav: Navigator,
   page_bounds: Option<oxnote_core::Rect>,
   host: Box<dyn Host>,
   canvas_bounds: Bounds<Pixels>,
@@ -348,15 +350,48 @@ impl Viewer {
   }
 
   fn fit_width(&mut self, window: &Window) {
-    let bounds = self.page_bounds;
-    let w = f32::from(self.canvas_bounds.size.width) * window.scale_factor();
-    self.view = ViewState::fit_width(bounds, w, points_scale(window));
+    self.set_view_size(self.canvas_bounds, window);
+    self.nav.stop();
+    crate::view::fit_width(&mut self.view, self.page_bounds);
+    oxnote_canvas::nav::clamp(&mut self.view, self.page_bounds);
     self.redraw = true;
   }
 
-  /// Called from the canvas element's paint: uploads a new page, then lets the host show the canvas.
+  fn set_view_size(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+    let scale = window.scale_factor();
+    self.view.size_px = (
+      (f32::from(bounds.size.width) * scale).round().max(1.0) as u32,
+      (f32::from(bounds.size.height) * scale).round().max(1.0) as u32,
+    );
+    self.view.scale = points_scale(window);
+  }
+
+  /// The clock of navigation animations, in ms.
+  fn nav_ms(&self) -> f64 {
+    self.started.elapsed().as_secs_f64() * 1000.0
+  }
+
+  /// The content bounds changed: scrolling is bounded by them from now on.
+  fn set_page_bounds(&mut self, bounds: Option<oxnote_core::Rect>) {
+    self.page_bounds = bounds;
+    self.nav.set_content(bounds);
+  }
+
+  /// Called from the canvas element's paint: steps navigation animations, uploads a new page, then lets the host
+  /// show the canvas.
   fn paint_canvas(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
     self.canvas_bounds = bounds;
+    self.set_view_size(bounds, window);
+    let was = self.nav.animating();
+    let now = self.nav_ms();
+    let more = self.nav.step(&mut self.view, now);
+    if was {
+      // the last step moved the view too
+      self.redraw = true;
+    }
+    if more {
+      window.request_animation_frame();
+    }
     let t0 = Instant::now();
     if let Some(title) = self.title.take() {
       window.set_window_title(&title);
@@ -367,7 +402,7 @@ impl Viewer {
     self.request_prepare(window, cx);
     let mut prepare = None;
     if let Some((page, took)) = self.ready.take() {
-      self.page_bounds = self.host.set_prepared(window, page);
+      let mut page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
       self.redraw = true;
       let events = std::mem::take(&mut self.since_prepare);
@@ -383,26 +418,19 @@ impl Viewer {
         wet.extend(caret_stroke(caret.as_ref(), canvas));
         canvas.set_wet(device, queue, &wet);
         rects = canvas.block_rects().cloned();
+        page_bounds = canvas.page_bounds();
       });
+      self.set_page_bounds(page_bounds);
       self.since_prepare = events;
       if let (Some(doc), Some(rects)) = (&mut self.doc, rects) {
         doc.editor.set_block_bounds(rects);
       }
       if std::mem::take(&mut self.reset_view) {
-        self.view = ViewState::start(self.page_bounds);
+        self.nav.stop();
+        self.view.show_start(self.page_bounds);
       }
     }
-    let scale = window.scale_factor();
-    let view = View {
-      size_px: (
-        (f32::from(bounds.size.width) * scale).round().max(1.0) as u32,
-        (f32::from(bounds.size.height) * scale).round().max(1.0) as u32,
-      ),
-      scale: points_scale(window),
-      zoom: self.view.zoom,
-      origin: self.view.origin,
-      background: Color::rgb(0xff, 0xff, 0xff),
-    };
+    let view = self.view;
     self.last_view = Some(view);
     self.sync_pen();
     let overlays = std::mem::take(&mut self.overlays);
@@ -511,9 +539,9 @@ impl Viewer {
 
   fn sample(&self, p: gpui::Point<Pixels>, window: &Window) -> Sample {
     let (x, y) = self.to_canvas(p, window);
-    let k = points_scale(window) * self.view.zoom;
+    let at = self.view.to_page(oxnote_core::Point::new(x, y));
     let t = self.started.elapsed().as_millis() as u32;
-    Sample::new(self.view.origin.x + x / k, self.view.origin.y + y / k, t)
+    Sample::new(at.x, at.y, t)
   }
 
   /// Runs an editor command, then shows what it changed; errors go to the status line.
@@ -569,11 +597,16 @@ impl Viewer {
     for (block, origin, stroke) in delta.added_strokes {
       events.push(StrokeEvent::Add(block, origin, stroke));
     }
+    let mut page_bounds = None;
     self.host.with_canvas(&mut |device, queue, canvas| {
       replay(&events, device, queue, canvas);
       wet.extend(caret_stroke(caret.as_ref(), canvas));
       canvas.set_wet(device, queue, &wet);
+      page_bounds = Some(canvas.page_bounds());
     });
+    if let Some(bounds) = page_bounds {
+      self.set_page_bounds(bounds);
+    }
     self.since_prepare.extend(events);
     if delta.reload || !delta.changed_blocks.is_empty() {
       // a new or changed block is laid out by preparing the page again, in the background
@@ -619,6 +652,7 @@ impl Viewer {
   /// A mouse button over the canvas, through the router.
   fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
     window.focus(&self.focus, cx);
+    self.nav.stop();
     if self.space && e.button == MouseButton::Left {
       self.drag = Some(e.position);
       return;
@@ -653,10 +687,10 @@ impl Viewer {
         return;
       }
       let s = window.scale_factor();
-      self.view.pan(
+      self.nav.pan(
+        &mut self.view,
         f32::from(e.position.x - last.x) * s,
         f32::from(e.position.y - last.y) * s,
-        points_scale(window),
       );
       self.drag = Some(e.position);
       self.redraw = true;
@@ -672,7 +706,8 @@ impl Viewer {
     let at = self.to_canvas(e.position, window);
     match self.with_router(|r| r.moved(id, at)) {
       Route::View { dx, dy, factor, at } => {
-        self.pen_event(PenEvent::View { dx, dy, factor, at }, points_scale(window), cx)
+        self.view_input(dx, dy, factor, at, None);
+        cx.notify();
       }
       Route::Pointer if self.inking => self.pointer_move(e, window, cx),
       _ => {}
@@ -699,8 +734,8 @@ impl Viewer {
     }
   }
 
-  /// Wheel or touchpad scroll at `at` (canvas pixels): pans, Ctrl zooms; Shift scrolls sideways where the platform
-  /// does not already do it.
+  /// Wheel or touchpad scroll at `at` (canvas pixels): pans, Ctrl zooms (a notch animated, precise deltas directly);
+  /// Shift scrolls sideways where the platform does not already do it.
   fn wheel(
     &mut self,
     delta: ScrollDelta,
@@ -710,22 +745,44 @@ impl Viewer {
     window: &Window,
     cx: &mut Context<Self>,
   ) {
+    let anchor = oxnote_core::Point::new(at.0, at.1);
     let mut d = delta.pixel_delta(px(40.0));
-    if shift && !ctrl && d.x == px(0.0) {
-      d = point(d.y, px(0.0));
-    }
-    let s = window.scale_factor();
-    if ctrl {
-      self
-        .view
-        .zoom_at((f32::from(d.y) / 300.0).exp(), at, points_scale(window));
-    } else {
-      self
-        .view
-        .pan(f32::from(d.x) * s, f32::from(d.y) * s, points_scale(window));
+    match delta {
+      // 3 lines are one notch
+      ScrollDelta::Lines(l) if ctrl && l.y.abs() >= 1.0 => {
+        let now = self.nav_ms();
+        self.nav.wheel_zoom(&mut self.view, l.y / 3.0, anchor, now);
+      }
+      _ if ctrl => self
+        .nav
+        .zoom_by(&mut self.view, (f32::from(d.y) / ZOOM_PX).exp(), anchor),
+      _ => {
+        if shift && d.x == px(0.0) {
+          d = point(d.y, px(0.0));
+        }
+        let s = window.scale_factor();
+        self.nav.pan(&mut self.view, f32::from(d.x) * s, f32::from(d.y) * s);
+      }
     }
     self.redraw = true;
     cx.notify();
+  }
+
+  /// A pan by (`dx`, `dy`) pixels, then a zoom by `factor` at `at`, from a drag or a touch gesture; a one-finger
+  /// touch pan (`touch_ms`, its input time) may fling when the finger lifts.
+  fn view_input(&mut self, dx: f32, dy: f32, factor: f32, at: (f32, f32), touch_ms: Option<f64>) {
+    match touch_ms {
+      Some(t) if factor == 1.0 => self.nav.touch_pan(&mut self.view, dx, dy, t),
+      _ => {
+        self.nav.pan(&mut self.view, dx, dy);
+        if factor != 1.0 {
+          self
+            .nav
+            .zoom_by(&mut self.view, factor, oxnote_core::Point::new(at.0, at.1));
+        }
+      }
+    }
+    self.redraw = true;
   }
 
   fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -773,15 +830,16 @@ impl Viewer {
         cx.notify();
         continue;
       }
-      let scale = pen.view().map_or(oxnote_canvas::PX_PER_PT, |v| v.scale);
-      self.pen_event(e, scale, cx);
+      self.pen_event(e, cx);
     }
   }
 
-  /// One pen, touch or automation event for the editor or the view; `scale` is the view's pixels per point at zoom 1.
-  fn pen_event(&mut self, e: PenEvent, scale: f32, cx: &mut Context<Self>) {
+  /// One pen, touch or automation event for the editor or the view.
+  fn pen_event(&mut self, e: PenEvent, cx: &mut Context<Self>) {
     match e {
       PenEvent::Down(kind, sample) => {
+        // a stroke during a fling or zoom draws where it touched
+        self.nav.stop();
         // refused: the rest of this gesture finds no gesture in the editor and does nothing
         if self.refuse_paused(cx) {
           return;
@@ -798,12 +856,21 @@ impl Viewer {
         self.inking = false;
         self.edit(cx, |ed| ed.pointer_cancel());
       }
-      PenEvent::View { dx, dy, factor, at } => {
-        self.view.pan(dx, dy, scale);
-        self.view.zoom_at(factor, at, scale);
-        self.redraw = true;
+      PenEvent::View {
+        dx,
+        dy,
+        factor,
+        at,
+        t_ms,
+      } => {
+        self.view_input(dx, dy, factor, at, Some(t_ms));
         cx.notify();
       }
+      PenEvent::Release { t_ms } => {
+        self.nav.release(t_ms);
+        cx.notify();
+      }
+      PenEvent::Contact => self.nav.stop(),
       PenEvent::PenSeen => {}
     }
   }
@@ -1271,11 +1338,12 @@ impl Viewer {
     } else {
       1.0 / 1.01
     };
-    let w = f32::from(self.canvas_bounds.size.width) * window.scale_factor();
-    let h = f32::from(self.canvas_bounds.size.height) * window.scale_factor();
-    let ps = points_scale(window);
-    self.view.zoom_at(factor, (w / 2.0, h / 2.0), ps);
-    self.view.pan((f * 0.05).sin() * 4.0, -2.0, ps);
+    let (w, h) = self.view.size_px;
+    // unbounded, as measured before scrolling had bounds
+    self
+      .view
+      .zoom_at(factor, oxnote_core::Point::new(w as f32 / 2.0, h as f32 / 2.0));
+    self.view.pan_px((f * 0.05).sin() * 4.0, -2.0);
     self.redraw = true;
     window.request_animation_frame();
   }
@@ -1498,7 +1566,9 @@ impl Render for Viewer {
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
                 let at = this.to_canvas(e.position, window);
-                this.view.zoom_at(1.0 + e.delta, at, points_scale(window));
+                this
+                  .nav
+                  .zoom_by(&mut this.view, 1.0 + e.delta, oxnote_core::Point::new(at.0, at.1));
                 this.redraw = true;
                 cx.notify();
               }))
@@ -1572,7 +1642,8 @@ pub fn run(mut opts: Options) {
               ready: None,
               title: Some(crate::window_title(None)),
               redraw: true,
-              view: ViewState::default(),
+              view: View::new((1, 1), 1.0),
+              nav: Navigator::default(),
               host: default_host(opts.readback),
               canvas_bounds: Bounds::default(),
               overlays: Vec::new(),
@@ -1609,6 +1680,7 @@ pub fn run(mut opts: Options) {
             }
             let (mode, pen_seen) = crate::pen::load_touch();
             let expected = crate::pen::pen_expected();
+            v.nav.set_reduced_motion(crate::pen::reduced_motion());
             v.router = InputRouter::new(mode, pen_seen);
             v.router.set_pen_expected(expected);
             if let Some(pen) = v.host.pen_input() {

@@ -152,7 +152,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
-| desktop app driven through the automation channel: a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
+| desktop app driven through the automation channel: a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); navigation (a Ctrl+wheel notch zooms in an animation keeping the point under the wheel, a precise Ctrl+wheel zooms directly, scrolling stops at the content bounds, a touch fling glides and stops, a pen during a fling stops it and draws where it touched); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
 | web viewer in headless Chromium (WebGL2): a fuzz crash input shows an error and the next import works, both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), a page background from another device's log, no page errors, the build footer | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
@@ -247,8 +247,12 @@ The notebook loads on a background thread (the window shows "Loading..." meanwhi
 previous page stays visible until the new one is ready, and a page the user already clicked away from is dropped.
 
 - Pan: scroll wheel or touchpad (Shift+wheel sideways), drag with the middle button, Ctrl+left drag, or hold space and
-  drag. The right button does nothing on the canvas.
-- Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %). Ctrl+0 or "Fit width" fits the page width again.
+  drag. The right button does nothing on the canvas. Scrolling stops 24 pt above and left of the page origin and half a
+  window past the content on the right and bottom. A finger pan keeps gliding after the finger lifts; the next touch,
+  pen or click stops it.
+- Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %); a wheel notch zooms by 1.2
+  in a short animation, a touchpad or high-resolution wheel zooms directly. With Windows animations off (reduced
+  motion) notches jump and pans do not glide. Ctrl+0 or "Fit width" fits the page width again.
 - Editing (notebook folders only; a OneNote file opened directly is read-only, import it with `oxnote import`
   first): Hand (left drag and fingers pan; the pen still writes with the last other tool), Pen, Marker, Eraser
   (removes whole strokes; the toolbar also shows it while the pen's eraser is in contact), Lasso (draw around strokes
@@ -278,7 +282,7 @@ previous page stays visible until the new one is ready, and a page the user alre
   (`eraser`: a pen's eraser end; `button` default left), `wheel {x, y, dx, dy, unit: lines|pixels, ctrl, shift}` (at
   canvas pixel x, y, deltas in GPUI units, as a real wheel), `state` (`zoom`, `origin`, `tool`, `shown_tool`,
   `pen_mode`, `animating`, `content` [x, y, w, h] or null, `viewport_pt`, `size_px`), `wait_idle` (no load, page
-  prepare, paint, PDF tile, image upload or unsaved text left; gives up after 60 s), `screenshot {path}` (PNG of the
+  prepare, paint, zoom animation or fling, PDF tile, image upload or unsaved text left; gives up after 60 s), `screenshot {path}` (PNG of the
   current view rendered offscreen at the window's size and zoom), `stats {reset}` (frame render and input-to-present
   p50/p95/max and counts; `reset: true` clears them after answering), `quit`. Answers are `{"ok":true,...}` or
   `{"ok":false,"error":"..."}`; an unknown command is an error, not a disconnect; a request line over 1 MiB is an

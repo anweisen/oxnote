@@ -148,6 +148,9 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
   if unsafe { GetPointerType(id, &mut ty) }.is_err() {
     return false;
   }
+  if msg == WM_POINTERDOWN && matches!(ty, PT_PEN | PT_TOUCH) {
+    shared.pen.push(PenEvent::Contact);
+  }
   match ty {
     PT_PEN => pen(shared, hwnd, msg, id),
     PT_TOUCH => touch(shared, hwnd, msg, id),
@@ -285,9 +288,21 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     _ => pen.router.borrow_mut().up(id),
   };
   match route {
-    Route::Ignore | Route::Gesture | Route::Release => return true,
+    Route::Ignore | Route::Gesture => return true,
+    Route::Release => {
+      pen.push(PenEvent::Release {
+        t_ms: info.dwTime as f64,
+      });
+      return true;
+    }
     Route::View { dx, dy, factor, at } => {
-      pen.push(PenEvent::View { dx, dy, factor, at });
+      pen.push(PenEvent::View {
+        dx,
+        dy,
+        factor,
+        at,
+        t_ms: info.dwTime as f64,
+      });
       return true;
     }
     _ => {}

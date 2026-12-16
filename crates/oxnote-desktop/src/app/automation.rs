@@ -224,6 +224,9 @@ impl Viewer {
     if self.redraw {
       return Some("painting");
     }
+    if self.nav.animating() {
+      return Some("animating the view");
+    }
     if self.pdf_jobs > 0 {
       return Some("rendering PDF tiles");
     }
@@ -267,13 +270,9 @@ impl Viewer {
     }
   }
 
-  /// The view as it is now (the last paint's size and scale, the current pan and zoom).
+  /// The view as it is now (the last paint's size and scale, the current pan and zoom), once painted.
   fn current_view(&self) -> Option<oxnote_canvas::View> {
-    self.last_view.map(|v| oxnote_canvas::View {
-      zoom: self.view.zoom,
-      origin: self.view.origin,
-      ..v
-    })
+    self.last_view.map(|_| self.view)
   }
 
   /// Feeds an automation pointer through the input router like a real pen, touch or mouse event (page points are
@@ -285,6 +284,10 @@ impl Viewer {
     };
     if wire.is_empty() && matches!(phase, Phase::Down | Phase::Move) {
       return Response::err("pointer down and move need samples");
+    }
+    if phase == Phase::Down {
+      // a stroke during a fling or zoom draws where it touched
+      self.nav.stop();
     }
     let kind = g.kind;
     let to_page = |s: &WireSample| -> WireSample {
@@ -329,12 +332,27 @@ impl Viewer {
       return Response::err("automation is off");
     };
     let mut events = Vec::new();
+    let mut mouse_view = None;
     let name = match route {
       Route::Ignore => "ignored",
-      Route::Gesture | Route::Release => "gesture",
+      Route::Gesture => "gesture",
+      Route::Release => {
+        events.push(PenEvent::Release { t_ms: t });
+        "gesture"
+      }
       Route::Pan => "pan",
       Route::View { dx, dy, factor, at } => {
-        events.push(PenEvent::View { dx, dy, factor, at });
+        if kind == WireKind::Touch {
+          events.push(PenEvent::View {
+            dx,
+            dy,
+            factor,
+            at,
+            t_ms: t,
+          });
+        } else {
+          mouse_view = Some((dx, dy, factor, at));
+        }
         "view"
       }
       Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => {
@@ -376,8 +394,12 @@ impl Viewer {
       a.inputs += 1;
       a.input_at.get_or_insert_with(Instant::now);
     }
+    if let Some((dx, dy, factor, at)) = mouse_view {
+      self.view_input(dx, dy, factor, at, None);
+      cx.notify();
+    }
     for e in events {
-      self.pen_event(e, view.scale, cx);
+      self.pen_event(e, cx);
     }
     Response::ok_with(json!({"route": name, "inking": self.inking}))
   }
@@ -398,7 +420,7 @@ impl Viewer {
       "tool": WireTool::of(self.tool),
       "shown_tool": WireTool::of(self.shown_tool()),
       "pen_mode": pen_mode,
-      "animating": false,
+      "animating": self.nav.animating(),
       "content": content,
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
