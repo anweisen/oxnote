@@ -47,7 +47,18 @@ found a difference. Verify: oracle comparison of ramps and dots; unit tests for 
 
 ### M15-4 Images not matched by position against OneNote
 
-Status: waiting on W5 (low priority). Moved from M9-4. The probe now carries page-level `image_rects` and `ink_rects`
+Status: waiting on W5 for P1/P2 (low priority); the public sample is measured, its rule is open. Moved from M9-4.
+
+W5 on the public sample (2026-12-14, `real "testdata/onenote-rs/New Section Group" --onenote`): the one page-level
+image (Test Page 3, PNG 892 x 1263 px, picture 18.583334 x 26.3125 and layout box 12.395833 x 17.541666 half inches,
+offset 0.9166665, 2.0408335) is at OneNote's position exactly, but OneNote's size is 444.81 x 630.06 pt, 1.44 pt
+(0.04 half inches) smaller in both axes than the layout box oxnote uses (446.25 x 631.5). Not fixed: the only other
+measurement goes the other way. The 127.7 dpi printout scan of M9-1 (`size_tests`) has layout 595.32 x 841.92 pt and
+OneNote 596.8 x 843.4 pt, about 1.44 pt larger. A constant would make that one 2.9 pt off; "1.44 pt past the box, away
+from the natural size" fits both but rests on two images (one rounded to 0.1 pt). Needed to decide: OneNote's image
+`Size` next to the importer's picture and layout values for images that are shrunk, enlarged and unresized (W5 on
+P1/P2 with these three numbers per image, or a harness case with one of each). Until then
+`real:New Section Group/oxnote` is a known failure. The probe now carries page-level `image_rects` and `ink_rects`
 (OneNote `Position`/`Size` vs the importer's layout, compared within 1 pt by the harness); W5 runs it on P1/P2.
 
 While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine; the 8 are

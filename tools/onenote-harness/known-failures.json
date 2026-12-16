@@ -16,5 +16,6 @@
   "05-mixed/onenote": "OneNote drops image and ink when OfficeIMO writes both on one page",
   "11-image-ink/onenote": "OneNote drops image and ink when OfficeIMO writes both on one page",
   "real:New Section Group/resave@onenote": "OneNote discards the .onetoc2 re-saved by OfficeIMO (notebook opens empty)",
-  "real:New Section Group/edit@onenote": "same as resave"
+  "real:New Section Group/edit@onenote": "same as resave",
+  "real:New Section Group/oxnote@onenote": "image size 1.44 pt smaller in OneNote than the layout box, rule open (M15-4)"
 }
