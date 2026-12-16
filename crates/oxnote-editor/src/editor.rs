@@ -326,6 +326,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.tool
   }
 
+  /// The tool a pen uses: `Tool::Pen` when the editor's tool is `Tool::Text`, else the editor's tool.
+  pub fn pen_tool(&self) -> Tool {
+    match self.tool {
+      Tool::Text => Tool::Pen,
+      tool => tool,
+    }
+  }
+
   /// Leaving the text tool writes and closes the text box.
   pub fn set_tool(&mut self, tool: Tool) -> Result<(), EditorError> {
     if tool != Tool::Text {
@@ -798,10 +806,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.pointer_cancel()?;
     self.page.ok_or(EditorError::NoPage)?;
     let p = Point::new(sample.x, sample.y);
-    let tool = if kind == PointerKind::Eraser {
-      Tool::Eraser
-    } else {
-      self.tool
+    let tool = match kind {
+      PointerKind::Eraser => Tool::Eraser,
+      PointerKind::Pen => self.pen_tool(),
+      PointerKind::Mouse | PointerKind::Touch => self.tool,
     };
     if tool != Tool::Text {
       self.text_blur()?;
@@ -900,6 +908,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Some(Gesture::Ink(b)) => Some(b.wet()),
       _ => None,
     }
+  }
+
+  /// Whether an erase gesture is currently running.
+  pub fn erasing(&self) -> bool {
+    matches!(self.gesture, Some(Gesture::Erase(_)))
   }
 
   pub fn lasso_path(&self) -> Option<&[Point]> {

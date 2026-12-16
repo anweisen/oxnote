@@ -809,3 +809,45 @@ fn a_box_whose_block_stops_being_text_remotely_closes() {
   a.text_blur().unwrap();
   assert!(matches!(a.block(block).unwrap().content, BlockContent::Ink(_)));
 }
+
+#[test]
+fn erasing_only_during_an_erase_gesture() {
+  let mut ed = editor();
+  assert!(!ed.erasing());
+
+  // eraser-kind pointer down with the pen tool
+  ed.set_tool(Tool::Pen).unwrap();
+  ed.pointer_down(PointerKind::Eraser, Sample::new(10.0, 10.0, 0))
+    .unwrap();
+  assert!(ed.erasing());
+  ed.pointer_up().unwrap();
+  assert!(!ed.erasing());
+
+  // pen-kind down with the pen tool
+  ed.pointer_down(PointerKind::Pen, Sample::new(10.0, 10.0, 1)).unwrap();
+  assert!(!ed.erasing());
+  ed.pointer_up().unwrap();
+  assert!(!ed.erasing());
+
+  // eraser tool selected and down, then cancelled
+  ed.set_tool(Tool::Eraser).unwrap();
+  ed.pointer_down(PointerKind::Pen, Sample::new(10.0, 10.0, 2)).unwrap();
+  assert!(ed.erasing());
+  ed.pointer_cancel().unwrap();
+  assert!(!ed.erasing());
+}
+
+#[test]
+fn pen_tool_never_text() {
+  let mut ed = editor();
+  ed.set_tool(Tool::Text).unwrap();
+  assert_eq!(ed.pen_tool(), Tool::Pen);
+  ed.pointer_down(PointerKind::Pen, Sample::new(10.0, 10.0, 0)).unwrap();
+  assert!(ed.wet().is_some());
+  assert!(ed.text_caret().is_none());
+  assert_eq!(ed.tool(), Tool::Text);
+  ed.pointer_cancel().unwrap();
+
+  ed.set_tool(Tool::Lasso).unwrap();
+  assert_eq!(ed.pen_tool(), Tool::Lasso);
+}

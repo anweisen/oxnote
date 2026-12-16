@@ -2,7 +2,7 @@
 
 use oxnote_canvas::{Canvas, CanvasOptions, HeaderDate, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
-use oxnote_editor::route::{Device, InputRouter, Route, TouchMode};
+use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -23,8 +23,10 @@ fn route_name(r: Route) -> &'static str {
     Route::Pointer => "pointer",
     Route::CancelThenPointer => "cancel",
     Route::EndThenPointer => "end",
+    Route::Pan => "pan",
     Route::Gesture => "gesture",
     Route::View { .. } => "view",
+    Route::Release => "release",
   }
 }
 
@@ -360,7 +362,18 @@ impl Viewer {
       _ => Device::Mouse,
     };
     let tool = self.inking();
-    route_name(self.router.down(id, device, (x, y), t_ms, tool)).into()
+    route_name(self.router.down(
+      id,
+      device,
+      (x, y),
+      t_ms,
+      Press {
+        hand: !tool,
+        button: Button::Primary,
+        ctrl: false,
+      },
+    ))
+    .into()
   }
 
   /// A pointer moves: `pointer`, `ignore`, or `view` when a touch gesture moved the view (redraw).

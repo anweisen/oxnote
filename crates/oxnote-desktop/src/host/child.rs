@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Window};
 use oxnote_core::Rect;
-use oxnote_editor::route::{Device, Route};
+use oxnote_editor::route::{Button, Device, Press, Route};
 use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -179,10 +179,17 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let t = info.dwTime as f64;
   let first = !pen.router.borrow().pen_seen();
   let route = match msg {
-    WM_POINTERDOWN => pen
-      .router
-      .borrow_mut()
-      .down(id, Device::Pen, client_px(&info, hwnd), t, pen.tool()),
+    WM_POINTERDOWN => pen.router.borrow_mut().down(
+      id,
+      Device::Pen,
+      client_px(&info, hwnd),
+      t,
+      Press {
+        hand: !pen.tool(),
+        button: Button::Primary,
+        ctrl: false,
+      },
+    ),
     WM_POINTERUPDATE if flags.contains(POINTER_FLAG_INCONTACT) && !flags.contains(POINTER_FLAG_CANCELED) => {
       pen.router.borrow_mut().moved(id, client_px(&info, hwnd))
     }
@@ -198,7 +205,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let inking = shared.inking.get() == Some(id);
   match route {
     // hovering: a stroke in progress keeps the messages, otherwise they move the mouse; a second pen is swallowed
-    Route::Ignore | Route::Gesture | Route::View { .. } => return inking || msg == WM_POINTERDOWN,
+    Route::Ignore | Route::Gesture | Route::Release | Route::View { .. } => return inking || msg == WM_POINTERDOWN,
     // a palm stroke that landed before the pen
     Route::CancelThenPointer if shared.inking.get().is_some() => {
       shared.inking.set(None);
@@ -247,15 +254,22 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let flags = info.pointerFlags;
   let at = client_px(&info, hwnd);
   let route = match msg {
-    WM_POINTERDOWN => pen
-      .router
-      .borrow_mut()
-      .down(id, Device::Touch, at, info.dwTime as f64, pen.tool()),
+    WM_POINTERDOWN => pen.router.borrow_mut().down(
+      id,
+      Device::Touch,
+      at,
+      info.dwTime as f64,
+      Press {
+        hand: !pen.tool(),
+        button: Button::Primary,
+        ctrl: false,
+      },
+    ),
     WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => pen.router.borrow_mut().moved(id, at),
     _ => pen.router.borrow_mut().up(id),
   };
   match route {
-    Route::Ignore | Route::Gesture => return true,
+    Route::Ignore | Route::Gesture | Route::Release => return true,
     Route::View { dx, dy, factor, at } => {
       pen.push(PenEvent::View { dx, dy, factor, at });
       return true;

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 use oxnote_editor::Tool;
-use oxnote_editor::route::{Device, InputRouter, Route};
+use oxnote_editor::route::{Button, Device, InputRouter, Press, Route};
 use serde_json::{Value, json};
 
 use super::Viewer;
@@ -247,7 +247,17 @@ impl Viewer {
     let tool = self.tool.is_some();
     let routed = !self.space && self.tool.is_some_and(|t| t != Tool::Text);
     let route = self.with_router(|r| match phase {
-      Phase::Down => r.down(id, device, at, t, tool),
+      Phase::Down => r.down(
+        id,
+        device,
+        at,
+        t,
+        Press {
+          hand: !tool,
+          button: Button::Primary,
+          ctrl: false,
+        },
+      ),
       Phase::Move => r.moved(id, at),
       Phase::Up | Phase::Cancel => r.up(id),
     });
@@ -257,12 +267,12 @@ impl Viewer {
     let mut events = Vec::new();
     let name = match route {
       Route::Ignore => "ignored",
-      Route::Gesture => "gesture",
+      Route::Gesture | Route::Release => "gesture",
       Route::View { dx, dy, factor, at } => {
         events.push(PenEvent::View { dx, dy, factor, at });
         "view"
       }
-      Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => {
+      Route::Pointer | Route::Pan | Route::CancelThenPointer | Route::EndThenPointer => {
         if a.inking && phase == Phase::Down {
           // the router let a new pointer take over: the gesture in progress ends first
           events.push(if route == Route::EndThenPointer {
