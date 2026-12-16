@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 
 use gpui::{
   App, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
-  MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollEvent, Window,
-  WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size,
+  MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollDelta, ScrollEvent,
+  Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
 };
 use oxnote_core::{BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, Notebook, Stroke, StrokeId};
-use oxnote_editor::route::TouchMode;
+use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
 use oxnote_store::{StoreError, SyncStatus};
 
@@ -96,8 +96,14 @@ struct Viewer {
   host: Box<dyn Host>,
   canvas_bounds: Bounds<Pixels>,
   overlays: Vec<Bounds<Pixels>>,
+  /// Space + left drag pans the view (outside the router).
   drag: Option<gpui::Point<Pixels>>,
   space: bool,
+  /// Routes mouse and automation pointers when the host has no pen input of its own (everywhere but the Windows
+  /// child window).
+  router: InputRouter,
+  /// The router pointer id of the mouse button held over the canvas.
+  mouse: Option<u32>,
   status: String,
   page_switch: Option<Instant>,
   last_switch_ms: Option<f64>,
@@ -127,6 +133,18 @@ struct Viewer {
   /// The view of the last paint, for automation pointers and screenshots.
   last_view: Option<View>,
   automation: Option<automation::Automation>,
+}
+
+/// Router pointer id and button of a mouse button: left, middle and right are ids 1, 2 and 3 above a base far from
+/// `WM_POINTER` ids, which share the router on Windows.
+fn mouse_pointer(button: MouseButton) -> Option<(u32, Button)> {
+  const BASE: u32 = 0xb000_0000;
+  match button {
+    MouseButton::Left => Some((BASE + 1, Button::Primary)),
+    MouseButton::Middle => Some((BASE + 2, Button::Middle)),
+    MouseButton::Right => Some((BASE + 3, Button::Secondary)),
+    _ => None,
+  }
 }
 
 /// Physical pixels per point at zoom 1.
@@ -568,11 +586,144 @@ impl Viewer {
 
   fn set_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
     self.tool = tool;
-    if let Some(t) = tool {
-      self.edit(cx, |e| e.set_tool(t));
-    } else {
-      cx.notify();
+    match tool {
+      Some(t) => self.edit(cx, |e| e.set_tool(t)),
+      // the pen keeps writing with the editor's tool: never the text tool, which also closes an open text box
+      None => self.edit(cx, |e| {
+        let t = e.pen_tool();
+        e.set_tool(t)
+      }),
     }
+  }
+
+  /// The tool the toolbar highlights: the eraser while the pen erases, else the selected one.
+  fn shown_tool(&self) -> Option<Tool> {
+    if self.doc.as_ref().is_some_and(|d| d.editor.erasing()) {
+      Some(Tool::Eraser)
+    } else {
+      self.tool
+    }
+  }
+
+  /// The host's router when it has pen input (pointers from the window, the mouse and automation meet there), else
+  /// the viewer's own.
+  fn with_router<R>(&mut self, f: impl FnOnce(&mut InputRouter) -> R) -> R {
+    match self.host.pen_input() {
+      Some(pen) => f(&mut pen.router.borrow_mut()),
+      None => f(&mut self.router),
+    }
+  }
+
+  /// A mouse button over the canvas, through the router.
+  fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    window.focus(&self.focus, cx);
+    if self.space && e.button == MouseButton::Left {
+      self.drag = Some(e.position);
+      return;
+    }
+    let Some((id, button)) = mouse_pointer(e.button) else {
+      return;
+    };
+    if self.mouse.is_some() {
+      return;
+    }
+    let at = self.to_canvas(e.position, window);
+    let press = Press {
+      hand: self.tool.is_none(),
+      button,
+      ctrl: e.modifiers.control || e.modifiers.platform,
+    };
+    let t = self.started.elapsed().as_secs_f64() * 1000.0;
+    match self.with_router(|r| r.down(id, Device::Mouse, at, t, press)) {
+      Route::Ignore => {}
+      Route::Pan => self.mouse = Some(id),
+      _ => {
+        self.mouse = Some(id);
+        self.pointer_down(e, window, cx);
+      }
+    }
+  }
+
+  fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+    if let Some(last) = self.drag {
+      if e.pressed_button.is_none() {
+        self.drag = None;
+        return;
+      }
+      let s = window.scale_factor();
+      self.view.pan(
+        f32::from(e.position.x - last.x) * s,
+        f32::from(e.position.y - last.y) * s,
+        points_scale(window),
+      );
+      self.drag = Some(e.position);
+      self.redraw = true;
+      cx.notify();
+      return;
+    }
+    let Some(id) = self.mouse else { return };
+    if e.pressed_button.is_none() {
+      // released outside the window
+      self.mouse_up(id, cx);
+      return;
+    }
+    let at = self.to_canvas(e.position, window);
+    match self.with_router(|r| r.moved(id, at)) {
+      Route::View { dx, dy, factor, at } => {
+        self.pen_event(PenEvent::View { dx, dy, factor, at }, points_scale(window), cx)
+      }
+      Route::Pointer if self.inking => self.pointer_move(e, window, cx),
+      _ => {}
+    }
+  }
+
+  fn mouse_release(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
+    if e.button == MouseButton::Left {
+      self.drag = None;
+    }
+    if let Some((id, _)) = mouse_pointer(e.button) {
+      self.mouse_up(id, cx);
+    }
+  }
+
+  fn mouse_up(&mut self, id: u32, cx: &mut Context<Self>) {
+    if self.mouse != Some(id) {
+      return;
+    }
+    self.mouse = None;
+    // `Ignore`: a pen took over, its gesture is not the mouse's to end
+    if self.with_router(|r| r.up(id)) == Route::Pointer {
+      self.pointer_up(cx);
+    }
+  }
+
+  /// Wheel or touchpad scroll at `at` (canvas pixels): pans, Ctrl zooms; Shift scrolls sideways where the platform
+  /// does not already do it.
+  fn wheel(
+    &mut self,
+    delta: ScrollDelta,
+    at: (f32, f32),
+    ctrl: bool,
+    shift: bool,
+    window: &Window,
+    cx: &mut Context<Self>,
+  ) {
+    let mut d = delta.pixel_delta(px(40.0));
+    if shift && !ctrl && d.x == px(0.0) {
+      d = point(d.y, px(0.0));
+    }
+    let s = window.scale_factor();
+    if ctrl {
+      self
+        .view
+        .zoom_at((f32::from(d.y) / 300.0).exp(), at, points_scale(window));
+    } else {
+      self
+        .view
+        .pan(f32::from(d.x) * s, f32::from(d.y) * s, points_scale(window));
+    }
+    self.redraw = true;
+    cx.notify();
   }
 
   fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -601,9 +752,6 @@ impl Viewer {
   }
 
   fn pointer_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-    if e.pressed_button != Some(MouseButton::Left) {
-      return;
-    }
     let sample = self.sample(e.position, window);
     self.edit(cx, |ed| ed.pointer_move(&[sample]));
   }
@@ -675,11 +823,11 @@ impl Viewer {
   /// Tells the host's pen input what the pen does now and how ink looks.
   fn sync_pen(&self) {
     let Some(pen) = self.host.pen_input() else { return };
-    let routed = !self.space && self.tool.is_some_and(|t| t != Tool::Text);
+    let routed = !self.space && self.tool != Some(Tool::Text);
     let paused = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
     // no style: the window procedure draws no wet ink for a stroke the editor will refuse
     let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
-      let ink = match self.tool? {
+      let ink = match d.editor.pen_tool() {
         Tool::Pen => InkTool::Pen,
         Tool::Pencil => InkTool::Pencil,
         Tool::Highlighter => InkTool::Highlighter,
@@ -1073,7 +1221,7 @@ impl Viewer {
     cx: &mut Context<Self>,
   ) -> impl IntoElement {
     button(id, label)
-      .when(self.tool == tool, |b| b.bg(rgb(0x3d5a80)))
+      .when(self.shown_tool() == tool, |b| b.bg(rgb(0x3d5a80)))
       .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
 
@@ -1342,20 +1490,9 @@ impl Render for Viewer {
               .h_full()
               .relative()
               .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
-                let d = e.delta.pixel_delta(px(40.0));
-                let s = window.scale_factor();
-                if e.modifiers.control || e.modifiers.platform {
-                  let at = this.to_canvas(e.position, window);
-                  this
-                    .view
-                    .zoom_at((f32::from(d.y) / 300.0).exp(), at, points_scale(window));
-                } else {
-                  this
-                    .view
-                    .pan(f32::from(d.x) * s, f32::from(d.y) * s, points_scale(window));
-                }
-                this.redraw = true;
-                cx.notify();
+                let at = this.to_canvas(e.position, window);
+                let m = e.modifiers;
+                this.wheel(e.delta, at, m.control || m.platform, m.shift, window, cx);
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
                 let at = this.to_canvas(e.position, window);
@@ -1363,51 +1500,20 @@ impl Render for Viewer {
                 this.redraw = true;
                 cx.notify();
               }))
-              .on_mouse_down(
-                MouseButton::Middle,
-                cx.listener(|this, e: &MouseDownEvent, _, _| this.drag = Some(e.position)),
-              )
-              .on_mouse_down(
+              .on_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| this.mouse_down(e, window, cx)))
+              .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| this.mouse_move(e, window, cx)))
+              .capture_any_mouse_up(cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)))
+              .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, window, cx| {
-                  window.focus(&this.focus, cx);
-                  if this.space || this.tool.is_none() {
-                    this.drag = Some(e.position);
-                  } else {
-                    this.pointer_down(e, window, cx);
-                  }
-                }),
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
               )
-              .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
-                if this.inking {
-                  this.pointer_move(e, window, cx);
-                  return;
-                }
-                let Some(last) = this.drag else { return };
-                if e.pressed_button.is_none() {
-                  this.drag = None;
-                  return;
-                }
-                let s = window.scale_factor();
-                this.view.pan(
-                  f32::from(e.position.x - last.x) * s,
-                  f32::from(e.position.y - last.y) * s,
-                  points_scale(window),
-                );
-                this.drag = Some(e.position);
-                this.redraw = true;
-                cx.notify();
-              }))
-              .on_mouse_up(
+              .on_mouse_up_out(
                 MouseButton::Middle,
-                cx.listener(|this, _: &MouseUpEvent, _, _| this.drag = None),
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
               )
-              .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                  this.drag = None;
-                  this.pointer_up(cx);
-                }),
+              .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, e: &MouseUpEvent, _, cx| this.mouse_release(e, cx)),
               )
               .child(
                 canvas(
@@ -1470,6 +1576,8 @@ pub fn run(mut opts: Options) {
               overlays: Vec::new(),
               drag: None,
               space: false,
+              router: InputRouter::default(),
+              mouse: None,
               status: "no notebook".into(),
               page_switch: None,
               last_switch_ms: None,
@@ -1497,9 +1605,13 @@ pub fn run(mut opts: Options) {
             if let Some(path) = opts.path.clone() {
               v.open(path, cx);
             }
+            let (mode, pen_seen) = crate::pen::load_touch();
+            let expected = crate::pen::pen_expected();
+            v.router = InputRouter::new(mode, pen_seen);
+            v.router.set_pen_expected(expected);
             if let Some(pen) = v.host.pen_input() {
-              let (mode, pen_seen) = crate::pen::load_touch();
               pen.set_touch(mode, pen_seen);
+              pen.router.borrow_mut().set_pen_expected(expected);
               cx.spawn(async move |this, cx| {
                 loop {
                   pen.wait().await;

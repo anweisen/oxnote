@@ -39,7 +39,7 @@ pub struct PenInput {
   waker: RefCell<Option<Waker>>,
   /// The view the canvas last showed, to map pixels to page points.
   view: Cell<Option<View>>,
-  /// Pen input goes to the editor (a drawing tool is active); otherwise it acts as a mouse.
+  /// Pen input goes to the editor (any tool but text, also the hand); otherwise it acts as a mouse.
   routed: Cell<bool>,
   /// Style of the current ink tool, to draw the stroke in progress without waiting for GPUI.
   style: Cell<Option<InkStyle>>,
@@ -176,6 +176,25 @@ fn format_touch(router: &InputRouter) -> String {
   format!("touch={}\npen={}\n", router.mode().name(), u8::from(router.pen_seen()))
 }
 
+/// `SM_DIGITIZER` bits: `NID_INTEGRATED_PEN` (0x04) or `NID_EXTERNAL_PEN` (0x08).
+pub fn digitizer_has_pen(bits: i32) -> bool {
+  bits & (0x04 | 0x08) != 0
+}
+
+/// Whether the platform says a pen is available (Windows digitizer); starts the app in pen mode, not persisted.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 GetSystemMetrics FFI")]
+pub fn pen_expected() -> bool {
+  use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER};
+  // SAFETY: no pointers; an unknown index answers 0
+  digitizer_has_pen(unsafe { GetSystemMetrics(SM_DIGITIZER) })
+}
+
+#[cfg(not(windows))]
+pub fn pen_expected() -> bool {
+  false
+}
+
 fn point(s: &Sample) -> InkPoint {
   InkPoint {
     pressure: s.pressure,
@@ -231,6 +250,13 @@ mod tests {
 
     pen.push(PenEvent::Down(PointerKind::Eraser, Sample::new(0.0, 0.0, 3)));
     assert!(pen.wet().is_none(), "the eraser end draws nothing");
+  }
+
+  #[test]
+  fn digitizer_bits() {
+    assert!(digitizer_has_pen(0xC5));
+    assert!(!digitizer_has_pen(0xC0 | 0x01));
+    assert!(digitizer_has_pen(0x08));
   }
 
   #[test]

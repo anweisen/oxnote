@@ -377,7 +377,7 @@ mod tests {
     std::thread::spawn(move || {
       for (req, reply) in rx {
         let r = match req {
-          Request::Stats => Response::ok_with(serde_json::json!({"frames": 7})),
+          Request::Stats { .. } => Response::ok_with(serde_json::json!({"frames": 7})),
           _ => Response::ok(),
         };
         let _ = reply.send(r);

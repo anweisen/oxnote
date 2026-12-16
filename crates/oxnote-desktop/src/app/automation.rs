@@ -4,13 +4,13 @@ use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Window};
+use gpui::{Context, ScrollDelta, Window, point, px};
 use oxnote_editor::Tool;
-use oxnote_editor::route::{Button, Device, InputRouter, Press, Route};
+use oxnote_editor::route::{Device, Press, Route};
 use serde_json::{Value, json};
 
 use super::Viewer;
-use crate::automation::protocol::{Phase, Request, Response, WireKind, WireSample};
+use crate::automation::protocol::{Phase, Request, Response, WheelUnit, WireButton, WireKind, WireSample, WireTool};
 use crate::automation::server::{Requests, Server};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
@@ -29,8 +29,6 @@ pub struct Automation {
   rx: Requests,
   idle: Vec<(Instant, Sender<Response>)>,
   open: Option<Sender<Response>>,
-  /// Routes automation pointers when the host has no pen input of its own (everywhere but the Windows child window).
-  router: InputRouter,
   /// An automation gesture goes to the editor.
   inking: bool,
   frame_ms: Samples,
@@ -47,7 +45,6 @@ impl Automation {
       rx,
       idle: Vec::new(),
       open: None,
-      router: InputRouter::default(),
       inking: false,
       frame_ms: Samples::default(),
       input_ms: Samples::default(),
@@ -95,6 +92,16 @@ fn pointer_id(kind: WireKind) -> u32 {
   }
 }
 
+/// An automation pointer's device and modifiers.
+#[derive(Clone, Copy)]
+struct Gesture {
+  kind: WireKind,
+  eraser: bool,
+  button: WireButton,
+  ctrl: bool,
+  px: bool,
+}
+
 fn summary(s: &Samples) -> Value {
   json!({
     "n": s.len(),
@@ -133,7 +140,41 @@ impl Viewer {
         self.set_tool(name.tool(), cx);
         Response::ok()
       }
-      Request::Pointer { kind, phase, samples } => self.auto_pointer(kind, phase, &samples, cx),
+      Request::Pointer {
+        kind,
+        phase,
+        samples,
+        eraser,
+        button,
+        ctrl,
+        px: in_px,
+      } => {
+        let gesture = Gesture {
+          kind,
+          eraser,
+          button,
+          ctrl,
+          px: in_px,
+        };
+        self.auto_pointer(gesture, phase, &samples, cx)
+      }
+      Request::Wheel {
+        x,
+        y,
+        dx,
+        dy,
+        unit,
+        ctrl,
+        shift,
+      } => {
+        let delta = match unit {
+          WheelUnit::Lines => ScrollDelta::Lines(point(dx, dy)),
+          WheelUnit::Pixels => ScrollDelta::Pixels(point(px(dx), px(dy))),
+        };
+        self.wheel(delta, (x, y), ctrl, shift, window, cx);
+        Response::ok()
+      }
+      Request::State => self.auto_state(),
       Request::WaitIdle => {
         if let Some(a) = &mut self.automation {
           a.idle.push((Instant::now(), reply));
@@ -142,7 +183,7 @@ impl Viewer {
         return;
       }
       Request::Screenshot { path } => self.screenshot(&path),
-      Request::Stats => self.auto_stats(),
+      Request::Stats { reset } => self.auto_stats(reset),
       Request::Quit => {
         let Some(a) = &self.automation else { return };
         let n = a.server.replies();
@@ -224,18 +265,40 @@ impl Viewer {
     }
   }
 
+  /// The view as it is now (the last paint's size and scale, the current pan and zoom).
+  fn current_view(&self) -> Option<oxnote_canvas::View> {
+    self.last_view.map(|v| oxnote_canvas::View {
+      zoom: self.view.zoom,
+      origin: self.view.origin,
+      ..v
+    })
+  }
+
   /// Feeds an automation pointer through the input router like a real pen, touch or mouse event (page points are
-  /// mapped to canvas pixels for the router), then to the editor as [`PenEvent`]s.
-  fn auto_pointer(&mut self, kind: WireKind, phase: Phase, wire: &[WireSample], cx: &mut Context<Self>) -> Response {
-    let Some(view) = self.last_view else {
+  /// mapped to canvas pixels for the router, or canvas pixels to page points with `px`), then to the editor as
+  /// [`PenEvent`]s.
+  fn auto_pointer(&mut self, g: Gesture, phase: Phase, wire: &[WireSample], cx: &mut Context<Self>) -> Response {
+    let Some(view) = self.current_view() else {
       return Response::err("the canvas has not been painted yet");
     };
     if wire.is_empty() && matches!(phase, Phase::Down | Phase::Move) {
       return Response::err("pointer down and move need samples");
     }
-    let samples: Vec<_> = wire.iter().map(|s| s.sample(kind)).collect();
+    let kind = g.kind;
+    let to_page = |s: &WireSample| -> WireSample {
+      if !g.px {
+        return *s;
+      }
+      let p = view.to_page(oxnote_core::Point::new(s.x, s.y));
+      WireSample { x: p.x, y: p.y, ..*s }
+    };
+    let samples: Vec<_> = wire.iter().map(|s| to_page(s).sample(kind)).collect();
     let (at, t) = wire.last().map_or(((0.0, 0.0), 0.0), |s| {
-      let p = view.to_px(oxnote_core::Point::new(s.x, s.y));
+      let p = if g.px {
+        oxnote_core::Point::new(s.x, s.y)
+      } else {
+        view.to_px(oxnote_core::Point::new(s.x, s.y))
+      };
       ((p.x, p.y), s.t_ms)
     });
     let device = match kind {
@@ -244,20 +307,19 @@ impl Viewer {
       WireKind::Mouse => Device::Mouse,
     };
     let id = pointer_id(kind);
-    let tool = self.tool.is_some();
-    let routed = !self.space && self.tool.is_some_and(|t| t != Tool::Text);
+    let hand = self.tool.is_none();
+    let routed = !self.space
+      && match kind {
+        WireKind::Pen => self.tool != Some(Tool::Text),
+        WireKind::Touch | WireKind::Mouse => self.tool.is_some_and(|t| t != Tool::Text),
+      };
+    let press = Press {
+      hand,
+      button: g.button.button(),
+      ctrl: g.ctrl,
+    };
     let route = self.with_router(|r| match phase {
-      Phase::Down => r.down(
-        id,
-        device,
-        at,
-        t,
-        Press {
-          hand: !tool,
-          button: Button::Primary,
-          ctrl: false,
-        },
-      ),
+      Phase::Down => r.down(id, device, at, t, press),
       Phase::Move => r.moved(id, at),
       Phase::Up | Phase::Cancel => r.up(id),
     });
@@ -268,11 +330,12 @@ impl Viewer {
     let name = match route {
       Route::Ignore => "ignored",
       Route::Gesture | Route::Release => "gesture",
+      Route::Pan => "pan",
       Route::View { dx, dy, factor, at } => {
         events.push(PenEvent::View { dx, dy, factor, at });
         "view"
       }
-      Route::Pointer | Route::Pan | Route::CancelThenPointer | Route::EndThenPointer => {
+      Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => {
         if a.inking && phase == Phase::Down {
           // the router let a new pointer take over: the gesture in progress ends first
           events.push(if route == Route::EndThenPointer {
@@ -285,7 +348,7 @@ impl Viewer {
         match phase {
           Phase::Down if routed => {
             a.inking = true;
-            events.push(PenEvent::Down(kind.pointer_kind(), samples[0]));
+            events.push(PenEvent::Down(kind.pointer_kind(g.eraser), samples[0]));
             if samples.len() > 1 {
               events.push(PenEvent::Move(samples[1..].to_vec()));
             }
@@ -317,16 +380,27 @@ impl Viewer {
     Response::ok_with(json!({"route": name, "inking": self.inking}))
   }
 
-  /// The host's router when it has pen input (pointers from the window and from automation meet there), else the
-  /// automation's own.
-  fn with_router<R>(&mut self, f: impl FnOnce(&mut InputRouter) -> R) -> R {
-    if let Some(pen) = self.host.pen_input() {
-      return f(&mut pen.router.borrow_mut());
-    }
-    match &mut self.automation {
-      Some(a) => f(&mut a.router),
-      None => f(&mut InputRouter::default()),
-    }
+  /// Pan, zoom, tools and pen mode as the viewer has them now.
+  fn auto_state(&mut self) -> Response {
+    let Some(view) = self.current_view() else {
+      return Response::err("the canvas has not been painted yet");
+    };
+    let k = view.px_per_pt();
+    let pen_mode = self.with_router(|r| r.pen_mode());
+    let content = self
+      .page_bounds
+      .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
+    Response::ok_with(json!({
+      "zoom": self.view.zoom,
+      "origin": [self.view.origin.x, self.view.origin.y],
+      "tool": WireTool::of(self.tool),
+      "shown_tool": WireTool::of(self.shown_tool()),
+      "pen_mode": pen_mode,
+      "animating": false,
+      "content": content,
+      "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
+      "size_px": [view.size_px.0, view.size_px.1],
+    }))
   }
 
   /// The current view rendered offscreen with the canvas at the window's size and zoom, as PNG.
@@ -355,16 +429,25 @@ impl Viewer {
     }
   }
 
-  fn auto_stats(&self) -> Response {
-    let Some(a) = &self.automation else {
+  fn auto_stats(&mut self, reset: bool) -> Response {
+    let host = self.host.name();
+    let page_switch_ms = self.last_switch_ms;
+    let Some(a) = &mut self.automation else {
       return Response::err("automation is off");
     };
-    Response::ok_with(json!({
-      "host": self.host.name(),
+    let stats = json!({
+      "host": host,
       "frame_ms": summary(&a.frame_ms),
       "input_to_present_ms": summary(&a.input_ms),
       "inputs": a.inputs,
-      "page_switch_ms": self.last_switch_ms,
-    }))
+      "page_switch_ms": page_switch_ms,
+    });
+    if reset {
+      a.frame_ms.clear();
+      a.input_ms.clear();
+      a.input_at = None;
+      a.inputs = 0;
+    }
+    Response::ok_with(stats)
   }
 }

@@ -85,8 +85,13 @@ struct App {
 impl App {
   /// Starts the app with the channel; config and cache go to `dir`, never to the user's.
   fn start(dir: &Path) -> App {
+    App::start_with(dir, &[])
+  }
+
+  fn start_with(dir: &Path, args: &[&str]) -> App {
     let info = dir.join("automation.json");
     let child = Command::new(env!("CARGO_BIN_EXE_oxnote-desktop"))
+      .args(args)
       .arg("--automation")
       .arg(&info)
       .env("XDG_CONFIG_HOME", dir.join("config"))
@@ -258,4 +263,211 @@ fn wrong_token_is_refused() {
   }
   assert!(app.child.try_wait().unwrap().is_none(), "the app keeps running");
   drop(app);
+}
+
+fn pointer(kind: &str, phase: &str, samples: &[(f32, f32)], extra: Value) -> Value {
+  let samples: Vec<Value> = samples
+    .iter()
+    .map(|(x, y)| json!({"x": x, "y": y, "pressure": 0.5}))
+    .collect();
+  let mut v = json!({"cmd": "pointer", "kind": kind, "phase": phase, "samples": samples});
+  if let (Some(v), Value::Object(extra)) = (v.as_object_mut(), extra) {
+    v.extend(extra);
+  }
+  v
+}
+
+/// The app with `--readback` (the viewer's own router on every platform) and the fixture open and painted.
+fn open_fixture(name: &str) -> (TempDir, PathBuf, usize, App, Client) {
+  let dir = TempDir::new(name);
+  let notebook = fixture_notebook(&dir);
+  let before = strokes(&notebook);
+  let mut app = App::start_with(&dir, &["--readback"]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  (dir, notebook, before, app, c)
+}
+
+/// Quits and returns the strokes in the store.
+fn quit(mut app: App, mut c: Client, notebook: &Path) -> usize {
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "quit"}));
+  let status = app.wait_exit(Duration::from_secs(30));
+  assert!(status.success(), "exit status {status}");
+  strokes(notebook)
+}
+
+fn origin(state: &Value) -> (f64, f64) {
+  (
+    state["origin"][0].as_f64().unwrap(),
+    state["origin"][1].as_f64().unwrap(),
+  )
+}
+
+/// Canvas pixels per page point at the current zoom.
+fn px_per_pt(state: &Value) -> f64 {
+  state["size_px"][0].as_f64().unwrap() / state["viewport_pt"][0].as_f64().unwrap()
+}
+
+/// A mouse drag in canvas pixels from (400, 300) by (`dx`, `dy`) in 5 steps; the route of each phase.
+fn mouse_drag(c: &mut Client, dx: f32, dy: f32, extra: Value) -> Vec<String> {
+  let mut extra = extra;
+  extra["px"] = json!(true);
+  let mut routes = Vec::new();
+  let mut send = |c: &mut Client, phase: &str, at: (f32, f32)| {
+    let answer = c.ok(pointer("mouse", phase, &[at], extra.clone()));
+    routes.push(answer["route"].as_str().unwrap().to_string());
+  };
+  send(c, "down", (400.0, 300.0));
+  for i in 1..=5 {
+    let k = i as f32 / 5.0;
+    send(c, "move", (400.0 + dx * k, 300.0 + dy * k));
+  }
+  send(c, "up", (400.0 + dx, 300.0 + dy));
+  routes
+}
+
+fn pen_stroke(c: &mut Client, extra: Value) {
+  c.ok(pointer("pen", "down", &[(300.0, 300.0)], extra.clone()));
+  for i in 1..=10 {
+    let p = i as f32;
+    c.ok(pointer(
+      "pen",
+      "move",
+      &[(300.0 + 10.0 * p, 300.0 + 3.0 * p)],
+      extra.clone(),
+    ));
+  }
+  c.ok(pointer("pen", "up", &[(400.0, 330.0)], extra));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn ctrl_left_drag_pans_and_draws_nothing() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("ctrl-drag");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let s0 = c.ok(json!({"cmd": "state"}));
+  let routes = mouse_drag(&mut c, 60.0, 40.0, json!({"ctrl": true}));
+  assert_eq!(routes[0], "pan", "{routes:?}");
+  assert!(routes[1..6].iter().all(|r| r == "view"), "{routes:?}");
+  let s1 = c.ok(json!({"cmd": "state"}));
+  let k = px_per_pt(&s0);
+  let ((x0, y0), (x1, y1)) = (origin(&s0), origin(&s1));
+  assert!((x0 - x1 - 60.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert!((y0 - y1 - 40.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert_eq!(quit(app, c, &notebook), before, "no stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn plain_mouse_drag_draws() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("mouse-draw");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let s0 = c.ok(json!({"cmd": "state"}));
+  let routes = mouse_drag(&mut c, 60.0, 40.0, json!({}));
+  assert_eq!(routes[0], "pointer", "{routes:?}");
+  assert_eq!(origin(&c.ok(json!({"cmd": "state"}))), origin(&s0), "the view stays");
+  assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn middle_drag_pans() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("middle-drag");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let s0 = c.ok(json!({"cmd": "state"}));
+  let routes = mouse_drag(&mut c, -30.0, 50.0, json!({"button": "middle"}));
+  assert_eq!(routes[0], "pan", "{routes:?}");
+  let s1 = c.ok(json!({"cmd": "state"}));
+  let k = px_per_pt(&s0);
+  let ((x0, y0), (x1, y1)) = (origin(&s0), origin(&s1));
+  assert!((x0 - x1 + 30.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert!((y0 - y1 - 50.0 / k).abs() < 0.01, "{s0} -> {s1}");
+  assert_eq!(quit(app, c, &notebook), before, "no stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_draws_with_the_hand_selected() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("pen-hand");
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  pen_stroke(&mut c, json!({}));
+  let s0 = c.ok(json!({"cmd": "state"}));
+  assert_eq!(s0["tool"], "hand", "{s0}");
+  // the pen counts as near for 300 ms after its last sample (t_ms 0)
+  let touch = |phase: &str, at: (f32, f32)| {
+    json!({"cmd": "pointer", "kind": "touch", "phase": phase, "px": true,
+      "samples": [{"x": at.0, "y": at.1, "t_ms": 2000}]})
+  };
+  c.ok(touch("down", (500.0, 400.0)));
+  let moved = c.ok(touch("move", (520.0, 380.0)));
+  assert_eq!(moved["route"], "view", "{moved}");
+  c.ok(touch("up", (520.0, 380.0)));
+  let s1 = c.ok(json!({"cmd": "state"}));
+  assert_ne!(origin(&s0), origin(&s1), "the finger moved the view");
+  assert_eq!(quit(app, c, &notebook), before + 1, "the pen stroke only");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn text_then_hand_pen_writes_ink() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("text-hand");
+  let texts = |nb: &Path| -> usize {
+    let store = Store::open(FsStorage::new(nb), Uuid::new_v4()).unwrap();
+    store.notebook().pages().map(|p| p.block_counts().text).sum()
+  };
+  let texts_before = texts(&notebook);
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  pen_stroke(&mut c, json!({}));
+  assert_eq!(quit(app, c, &notebook), before + 1);
+  assert_eq!(texts(&notebook), texts_before, "no text box");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn shown_tool_follows_the_eraser() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("eraser");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let eraser = json!({"eraser": true});
+  c.ok(pointer("pen", "down", &[(350.0, 305.0)], eraser.clone()));
+  let s = c.ok(json!({"cmd": "state"}));
+  assert_eq!(
+    (s["tool"].as_str(), s["shown_tool"].as_str()),
+    (Some("pen"), Some("eraser")),
+    "{s}"
+  );
+  c.ok(pointer("pen", "move", &[(350.0, 315.0)], eraser.clone()));
+  c.ok(pointer("pen", "move", &[(350.0, 325.0)], eraser.clone()));
+  c.ok(pointer("pen", "up", &[], eraser));
+  let s = c.ok(json!({"cmd": "state"}));
+  assert_eq!(s["shown_tool"], "pen", "{s}");
+  assert_eq!(quit(app, c, &notebook), before, "the stroke was erased");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn wheel_scrolls_and_shift_scrolls_sideways() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("wheel");
+  let s0 = c.ok(json!({"cmd": "state"}));
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines"}));
+  let s1 = c.ok(json!({"cmd": "state"}));
+  assert!(origin(&s1).1 > origin(&s0).1, "{s0} -> {s1}");
+  assert_eq!(origin(&s1).0, origin(&s0).0, "{s0} -> {s1}");
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines", "shift": true}));
+  let s2 = c.ok(json!({"cmd": "state"}));
+  assert_ne!(origin(&s2).0, origin(&s1).0, "{s1} -> {s2}");
+  assert_eq!(origin(&s2).1, origin(&s1).1, "{s1} -> {s2}");
+  assert_eq!(s2["zoom"], s0["zoom"]);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let stats = c.ok(json!({"cmd": "stats", "reset": true}));
+  assert!(stats["frame_ms"]["n"].as_u64().is_some(), "{stats}");
+  let stats = c.ok(json!({"cmd": "stats"}));
+  assert_eq!(stats["frame_ms"]["n"], 0, "reset cleared the samples: {stats}");
+  assert_eq!(quit(app, c, &notebook), before);
 }

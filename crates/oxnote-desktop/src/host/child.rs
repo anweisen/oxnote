@@ -3,9 +3,10 @@
 //!
 //! The child owns input over the canvas. Pen and touch (`WM_POINTER`) are routed by the [`InputRouter`] in
 //! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Contacts that draw go
-//! to the editor (with the coalesced history) while a drawing tool is active, and the stroke in progress is drawn and
-//! presented right in the window procedure, without waiting for GPUI. Mouse messages, and pen or touch acting as a
-//! mouse otherwise (the hand and text tools), are posted to the GPUI window with its coordinates.
+//! to the editor (with the coalesced history): the pen with every tool but text (with the hand it writes with the
+//! editor's tool), touch with a drawing tool; the stroke in progress is drawn and presented right in the window
+//! procedure, without waiting for GPUI. Mouse messages, and pen or touch acting as a mouse otherwise (the text tool,
+//! touch with the hand), are posted to the GPUI window with its coordinates, where the mouse meets the same router.
 //!
 //! [`InputRouter`]: oxnote_editor::route::InputRouter
 #![allow(
@@ -213,7 +214,12 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     }
     _ => {}
   }
-  if !inking && (msg != WM_POINTERDOWN || !pen.routed()) {
+  if msg == WM_POINTERDOWN && !pen.routed() {
+    // acts as the mouse: the router gets the mouse messages Windows makes from it instead
+    pen.router.borrow_mut().up(id);
+    return false;
+  }
+  if !inking && msg != WM_POINTERDOWN {
     return false;
   }
   let Some(view) = pen.view() else { return false };
@@ -277,7 +283,11 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     _ => {}
   }
   let inking = shared.inking.get() == Some(id);
-  if !inking && (msg != WM_POINTERDOWN || !pen.routed()) {
+  if msg == WM_POINTERDOWN && !pen.routed() {
+    pen.router.borrow_mut().up(id);
+    return false;
+  }
+  if !inking && msg != WM_POINTERDOWN {
     return false;
   }
   let Some(view) = pen.view() else { return false };

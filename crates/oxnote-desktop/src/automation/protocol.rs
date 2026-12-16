@@ -1,5 +1,6 @@
 //! The automation channel's wire format: JSON lines, one request one response.
 
+use oxnote_editor::route::Button;
 use oxnote_editor::{PointerKind, Sample, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -20,16 +21,73 @@ pub enum Request {
     kind: WireKind,
     phase: Phase,
     samples: Vec<WireSample>,
+    /// A pen's eraser end or barrel button.
+    #[serde(default)]
+    eraser: bool,
+    #[serde(default)]
+    button: WireButton,
+    #[serde(default)]
+    ctrl: bool,
+    /// `x`, `y` are canvas pixels instead of page points.
+    #[serde(default)]
+    px: bool,
   },
+  /// A wheel or touchpad scroll at canvas pixel (`x`, `y`), deltas in GPUI units.
+  Wheel {
+    x: f32,
+    y: f32,
+    #[serde(default)]
+    dx: f32,
+    #[serde(default)]
+    dy: f32,
+    #[serde(default)]
+    unit: WheelUnit,
+    #[serde(default)]
+    ctrl: bool,
+    #[serde(default)]
+    shift: bool,
+  },
+  State,
   WaitIdle,
   Screenshot {
     path: std::path::PathBuf,
   },
-  Stats,
+  Stats {
+    /// Clears the samples after answering.
+    #[serde(default)]
+    reset: bool,
+  },
   Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireButton {
+  #[default]
+  Left,
+  Middle,
+  Right,
+}
+
+impl WireButton {
+  pub fn button(self) -> Button {
+    match self {
+      WireButton::Left => Button::Primary,
+      WireButton::Middle => Button::Middle,
+      WireButton::Right => Button::Secondary,
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WheelUnit {
+  #[default]
+  Lines,
+  Pixels,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireTool {
   Pen,
@@ -53,6 +111,19 @@ impl WireTool {
       WireTool::Lasso => Some(Tool::Lasso),
       WireTool::Text => Some(Tool::Text),
       WireTool::Hand | WireTool::None => None,
+    }
+  }
+
+  /// The name of the viewer's tool; `None` is the hand.
+  pub fn of(tool: Option<Tool>) -> Self {
+    match tool {
+      Some(Tool::Pen) => WireTool::Pen,
+      Some(Tool::Pencil) => WireTool::Pencil,
+      Some(Tool::Highlighter) => WireTool::Highlighter,
+      Some(Tool::Eraser) => WireTool::Eraser,
+      Some(Tool::Lasso) => WireTool::Lasso,
+      Some(Tool::Text) => WireTool::Text,
+      None => WireTool::Hand,
     }
   }
 }
@@ -94,8 +165,10 @@ fn half() -> f32 {
 }
 
 impl WireKind {
-  pub fn pointer_kind(self) -> PointerKind {
+  /// The editor's pointer kind; `eraser` only counts for a pen.
+  pub fn pointer_kind(self, eraser: bool) -> PointerKind {
     match self {
+      WireKind::Pen if eraser => PointerKind::Eraser,
       WireKind::Pen => PointerKind::Pen,
       WireKind::Touch => PointerKind::Touch,
       WireKind::Mouse => PointerKind::Mouse,
@@ -207,6 +280,10 @@ mod tests {
             tilt_y: 0.0,
             t_ms: 5.0,
           }],
+          eraser: false,
+          button: WireButton::Left,
+          ctrl: false,
+          px: false,
         },
       ),
       (
@@ -215,8 +292,50 @@ mod tests {
           kind: WireKind::Touch,
           phase: Phase::Cancel,
           samples: vec![],
+          eraser: false,
+          button: WireButton::Left,
+          ctrl: false,
+          px: false,
         },
       ),
+      (
+        r#"{"cmd":"pointer","kind":"mouse","phase":"up","samples":[],"eraser":true,"button":"middle","ctrl":true,"px":true}"#,
+        Request::Pointer {
+          kind: WireKind::Mouse,
+          phase: Phase::Up,
+          samples: vec![],
+          eraser: true,
+          button: WireButton::Middle,
+          ctrl: true,
+          px: true,
+        },
+      ),
+      (
+        r#"{"cmd":"wheel","x":10,"y":20,"dy":-3}"#,
+        Request::Wheel {
+          x: 10.0,
+          y: 20.0,
+          dx: 0.0,
+          dy: -3.0,
+          unit: WheelUnit::Lines,
+          ctrl: false,
+          shift: false,
+        },
+      ),
+      (
+        r#"{"cmd":"wheel","x":1,"y":2,"dx":4,"dy":5,"unit":"pixels","ctrl":true,"shift":true}"#,
+        Request::Wheel {
+          x: 1.0,
+          y: 2.0,
+          dx: 4.0,
+          dy: 5.0,
+          unit: WheelUnit::Pixels,
+          ctrl: true,
+          shift: true,
+        },
+      ),
+      (r#"{"cmd":"state"}"#, Request::State),
+      (r#"{"cmd":"stats","reset":true}"#, Request::Stats { reset: true }),
       (r#"{"cmd":"wait_idle"}"#, Request::WaitIdle),
       (
         r#"{"cmd":"screenshot","path":"shot.png"}"#,
@@ -224,7 +343,7 @@ mod tests {
           path: "shot.png".into(),
         },
       ),
-      (r#"{"cmd":"stats"}"#, Request::Stats),
+      (r#"{"cmd":"stats"}"#, Request::Stats { reset: false }),
       (r#"{"cmd":"quit"}"#, Request::Quit),
     ];
     for (line, want) in cases {
@@ -233,6 +352,20 @@ mod tests {
     assert_eq!(WireTool::Hand.tool(), None);
     assert_eq!(WireTool::None.tool(), None);
     assert_eq!(WireTool::Lasso.tool(), Some(Tool::Lasso));
+    assert_eq!(WireButton::Right.button(), Button::Secondary);
+    assert_eq!(WireButton::default().button(), Button::Primary);
+    for t in [
+      WireTool::Pen,
+      WireTool::Pencil,
+      WireTool::Highlighter,
+      WireTool::Eraser,
+      WireTool::Lasso,
+      WireTool::Text,
+      WireTool::Hand,
+    ] {
+      assert_eq!(WireTool::of(t.tool()), t);
+    }
+    assert_eq!(serde_json::to_value(WireTool::Hand).unwrap(), json!("hand"));
   }
 
   #[test]
@@ -241,6 +374,8 @@ mod tests {
       r#"{"cmd":"format_disk"}"#,
       r#"{"cmd":"tool","name":"chainsaw"}"#,
       r#"{"cmd":"page"}"#,
+      r#"{"cmd":"pointer","kind":"mouse","phase":"down","samples":[],"button":"back"}"#,
+      r#"{"cmd":"wheel","x":1,"y":2,"unit":"pages"}"#,
       "not json",
       "",
     ] {
@@ -282,7 +417,14 @@ mod tests {
 
     let minimal: WireSample = serde_json::from_str(r#"{"x":1,"y":2}"#).unwrap();
     assert_eq!(minimal.pressure, 0.5);
-    assert_eq!(WireKind::Touch.pointer_kind(), PointerKind::Touch);
+    assert_eq!(WireKind::Touch.pointer_kind(false), PointerKind::Touch);
+    assert_eq!(
+      WireKind::Touch.pointer_kind(true),
+      PointerKind::Touch,
+      "only a pen has an eraser end"
+    );
+    assert_eq!(WireKind::Pen.pointer_kind(true), PointerKind::Eraser);
+    assert_eq!(WireKind::Pen.pointer_kind(false), PointerKind::Pen);
   }
 
   #[test]

@@ -61,7 +61,8 @@ Left: the palm test with the Windows setting off, with "Touch: pan" and "Touch: 
 
 ### M10-6 Pen always writes; tools need no switching between pen and finger
 
-Status: open (design decided by the user 2026-12-05, start-mode detection included; spec and plan 2026-12-16).
+Status: in progress (desktop on main, web and Windows check pending; design decided by the user 2026-12-05, start-mode
+detection included; spec and plan 2026-12-16).
 
 Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
 finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
@@ -186,7 +187,7 @@ compared with OneNote side by side by the user.
 
 ### M10-11 The toolbar shows the eraser while the pen erases
 
-Status: open.
+Status: in progress (desktop on main, web and Windows check pending).
 
 Report (user, S Pen on Windows, 2026-12-07): holding the pen's side button erases, but the toolbar keeps showing the
 pen tool. Expected: while the pen's eraser (side button or eraser end) is active, the toolbar shows the eraser as the

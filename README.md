@@ -152,7 +152,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
-| desktop app driven through the automation channel: a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
+| desktop app driven through the automation channel: a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
 | web viewer in headless Chromium (WebGL2): a fuzz crash input shows an error and the next import works, both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), a page background from another device's log, no page errors, the build footer | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
@@ -246,16 +246,18 @@ The notebook loads on a background thread (the window shows "Loading..." meanwhi
 (`PagePreparer`: image decode, text shaping, geometry) and uploaded with `Canvas::set_prepared` on the UI thread; the
 previous page stays visible until the new one is ready, and a page the user already clicked away from is dropped.
 
-- Pan: scroll wheel or touchpad, drag with the middle button, or hold space and drag.
+- Pan: scroll wheel or touchpad (Shift+wheel sideways), drag with the middle button, Ctrl+left drag, or hold space and
+  drag. The right button does nothing on the canvas.
 - Zoom: Ctrl+wheel or pinch (where GPUI reports it), around the pointer (5 % to 1600 %). Ctrl+0 or "Fit width" fits the page width again.
 - Editing (notebook folders only; a OneNote file opened directly is read-only, import it with `oxnote import`
-  first): Hand (left drag pans), Pen, Marker, Eraser (removes whole strokes), Lasso (draw around strokes and blocks,
-  drag inside the frame to move them, Delete removes them), Text (click to start a box or to place the caret in one;
-  typing, Enter, Backspace, Delete, arrows incl. up/down through the canvas layout, Home/End, Shift to select,
-  Ctrl+B/I, Ctrl+C/X/V, Escape closes the box; stored half a second after typing stops), Insert... or dropping files
-  on the canvas (images, and PDFs as stacked pages; Delete on selected PDF pages hides them with their annotations and
-  closes the gap, "Replace PDF..." swaps the selected page's PDF for a newer version, keeping annotations on matched
-  pages and inserting new ones), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
+  first): Hand (left drag and fingers pan; the pen still writes with the last other tool), Pen, Marker, Eraser
+  (removes whole strokes; the toolbar also shows it while the pen's eraser is in contact), Lasso (draw around strokes
+  and blocks, drag inside the frame to move them, Delete removes them), Text (click to start a box or to place the
+  caret in one; typing, Enter, Backspace, Delete, arrows incl. up/down through the canvas layout, Home/End, Shift to
+  select, Ctrl+B/I, Ctrl+C/X/V, Escape closes the box; stored half a second after typing stops), Insert... or dropping
+  files on the canvas (images, and PDFs as stacked pages; Delete on selected PDF pages hides them with their
+  annotations and closes the gap, "Replace PDF..." swaps the selected page's PDF for a newer version, keeping
+  annotations on matched pages and inserting new ones), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
   written to the notebook's log at once as this installation's device (`oxnote_store::local::device_id`, shared with
   the CLI). Strokes reach the canvas incrementally (`add_strokes`, `remove_strokes`, `set_wet`); a new or changed
   block prepares the page again in the background, and strokes drawn meanwhile are replayed onto it.
@@ -271,21 +273,28 @@ previous page stays visible until the new one is ready, and a page the user alre
   until restart. Then one request per line (field `cmd`):
   `open {path}` (answers once loaded), `page {index}`, `tool {name}` (pen, pencil, highlighter, eraser, lasso, text,
   hand, none), `pointer {kind: pen|touch|mouse, phase: down|move|up|cancel, samples: [{x, y, pressure, tilt_x,
-  tilt_y, t_ms}]}` in page points (tilt in degrees) through the same input router as real pen input, `wait_idle` (no
-  load, page prepare, paint, PDF tile, image upload or unsaved text left; gives up after 60 s), `screenshot {path}`
-  (PNG of the current view rendered offscreen at the window's size and zoom), `stats` (frame render and
-  input-to-present p50/p95/max and counts), `quit`. Answers are `{"ok":true,...}` or `{"ok":false,"error":"..."}`; an
-  unknown command is an error, not a disconnect; a request line over 1 MiB is an error and closes the connection.
+  tilt_y, t_ms}], eraser, button: left|middle|right, ctrl, px}` in page points (tilt in degrees; `px: true`: canvas
+  pixels, mapped with the view when the request runs) through the same input router as real pen and mouse input
+  (`eraser`: a pen's eraser end; `button` default left), `wheel {x, y, dx, dy, unit: lines|pixels, ctrl, shift}` (at
+  canvas pixel x, y, deltas in GPUI units, as a real wheel), `state` (`zoom`, `origin`, `tool`, `shown_tool`,
+  `pen_mode`, `animating`, `content` [x, y, w, h] or null, `viewport_pt`, `size_px`), `wait_idle` (no load, page
+  prepare, paint, PDF tile, image upload or unsaved text left; gives up after 60 s), `screenshot {path}` (PNG of the
+  current view rendered offscreen at the window's size and zoom), `stats {reset}` (frame render and input-to-present
+  p50/p95/max and counts; `reset: true` clears them after answering), `quit`. Answers are `{"ok":true,...}` or
+  `{"ok":false,"error":"..."}`; an unknown command is an error, not a disconnect; a request line over 1 MiB is an
+  error and closes the connection.
 
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,
 and mouse and wheel input is forwarded to GPUI. Pen input comes from `WM_POINTER` in the child window (coalesced
-history, pressure, tilt, eraser end and barrel button as eraser) while Pen, Marker, Eraser or Lasso is active; the window procedure
-queues it for the editor (`src/pen.rs`) and draws the stroke in progress itself, so ink does not wait for a GPUI
-frame (14.7 ms p50, 23 ms p95 from injected pen input to DWM present on an Iris Xe laptop). With the Hand or Text tool
-the pen is promoted to mouse input. Teardown order matters: wgpu surface and device, then the child window, then
-GPUI (otherwise the process hangs in the driver). Everywhere else, and on Windows with `--readback`, the canvas
-renders offscreen and is copied into a GPUI image. Background: `docs/research/gpui-wgpu-embedding.md`.
+history, pressure, tilt, eraser end and barrel button as eraser); the window procedure queues it for the editor
+(`src/pen.rs`) and draws the stroke in progress itself, so ink does not wait for a GPUI frame (14.7 ms p50, 23 ms p95
+from injected pen input to DWM present on an Iris Xe laptop). The pen writes with every tool but Text (with the Hand it
+uses the last other tool); with the Text tool it is promoted to mouse input. Pen, touch and the mouse share one input
+router per window, which starts in pen mode (fingers pan) when Windows reports a pen digitizer. Teardown order
+matters: wgpu surface and device, then the child window, then GPUI (otherwise the process hangs in the driver).
+Everywhere else, and on Windows with `--readback`, the canvas renders offscreen and is copied into a GPUI image.
+Background: `docs/research/gpui-wgpu-embedding.md`.
 
 Builds: Windows and macOS always build the app. On Linux GPUI needs the Wayland/X11 development libraries
 (`libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev`), so the app is

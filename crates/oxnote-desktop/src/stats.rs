@@ -8,6 +8,10 @@ impl Samples {
     self.0.push(v);
   }
 
+  pub fn clear(&mut self) {
+    self.0.clear();
+  }
+
   pub fn len(&self) -> usize {
     self.0.len()
   }
