@@ -4,17 +4,16 @@
 //! With `all` as the page number it loads every page (prepare, then upload) and prints the slowest instead.
 //!
 //! `bench -- --synthetic-large` builds a large ink page in code instead (fixed seed, same page on every run) and prints
-//! mean and p95 frame time for the whole page in view and for a 100 % zoom view in its middle, then the same for the
-//! page with every stroke fit-to-curve.
+//! mean and p95 frame time for the whole page in view, a 100 % zoom view in its middle, writing a wet stroke and
+//! drawing a 400-point wet lasso at 100 %, then the same for the page with every stroke fit-to-curve.
 //!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 
 use std::time::{Duration, Instant};
 
 use oxnote_canvas::{Canvas, View, render_to_rgba};
-use oxnote_core::{
-  Block, BlockContent, Color, InkContent, InkPoint, InkTool, MemoryAssetStore, Notebook, Page, Point, Stroke, StrokeId,
-};
+use oxnote_core::synthetic::{LARGE_STROKES, SEED, ink_page};
+use oxnote_core::{BlockContent, Color, InkPoint, InkTool, MemoryAssetStore, Notebook, Page, Point, Stroke, StrokeId};
 
 const SIZE: (u32, u32) = (1920, 1080);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -179,97 +178,60 @@ fn main() {
   );
 }
 
-const SYNTH_SEED: u64 = 0x0A11_CE5E_ED00_0009;
-const SYNTH_PAGE: (f32, f32) = (1500.0, 20000.0);
-const SYNTH_STROKES: usize = 20_000;
-/// Strokes are grouped into horizontal bands of this height, one ink block each, as a long handwritten page is.
-const SYNTH_BAND: f32 = 100.0;
 const WARMUP_FRAMES: usize = 3;
 const MEASURED_FRAMES: usize = 30;
+const LASSO_POINTS: usize = 400;
 
-/// SplitMix64: a fixed, dependency-free generator, so the synthetic page is identical on every machine.
-struct Rng(u64);
-
-impl Rng {
-  fn next_u64(&mut self) -> u64 {
-    self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = self.0;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-  }
-
-  /// Uniform in `[0, 1)`.
-  fn unit(&mut self) -> f32 {
-    (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
-  }
-
-  fn range(&mut self, lo: f32, hi: f32) -> f32 {
-    lo + (hi - lo) * self.unit()
-  }
+fn print_frames(label: &str, name: &str, zoom: f32, frames: &[Duration]) {
+  let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
+  let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
+  println!(
+    "  {label}{name} (zoom {zoom:.3}): frame mean {:.2} ms, p95 {:.2} ms",
+    ms(mean),
+    ms(p95)
+  );
 }
 
-/// About 20 000 strokes of 50-200 points over a 1500 x 20000 pt page: pens of 0.5-3 pt (half with pressure), a few
-/// highlighters, smooth curvy paths like handwriting.
-fn synthetic_page() -> Page {
-  let mut rng = Rng(SYNTH_SEED);
-  let colors = [
-    Color::BLACK,
-    Color::rgb(20, 40, 160),
-    Color::rgb(200, 30, 30),
-    Color::rgb(30, 120, 40),
-  ];
-  let bands = (SYNTH_PAGE.1 / SYNTH_BAND) as usize;
-  let mut blocks: Vec<Vec<Stroke>> = vec![Vec::new(); bands];
-  for _ in 0..SYNTH_STROKES {
-    let n = 50 + (rng.next_u64() % 151) as usize;
-    let highlighter = rng.unit() < 0.05;
-    let pressure = rng.unit() < 0.5;
-    let (tool, color, width) = if highlighter {
-      (InkTool::Highlighter, Color::rgb(255, 235, 0), rng.range(8.0, 14.0))
-    } else {
-      let c = colors[(rng.next_u64() % colors.len() as u64) as usize];
-      (InkTool::Pen, c, rng.range(0.5, 3.0))
-    };
-    let (mut x, mut y) = (
-      rng.range(20.0, SYNTH_PAGE.0 - 20.0),
-      rng.range(20.0, SYNTH_PAGE.1 - 20.0),
-    );
-    let mut heading = rng.range(0.0, std::f32::consts::TAU);
-    let mut points = Vec::with_capacity(n);
-    for i in 0..n {
-      heading += rng.range(-0.35, 0.35);
-      x = (x + heading.cos() * rng.range(0.4, 1.6)).clamp(0.0, SYNTH_PAGE.0);
-      y = (y + heading.sin() * rng.range(0.4, 1.6)).clamp(0.0, SYNTH_PAGE.1);
-      points.push(if pressure {
-        let t = i as f32 / (n - 1) as f32;
-        InkPoint::with_pressure(x, y, 0.3 + 0.7 * (t * std::f32::consts::PI).sin())
-      } else {
-        InkPoint::new(x, y)
-      });
-    }
-    let band = ((points[0].y / SYNTH_BAND) as usize).min(bands - 1);
-    blocks[band].push(Stroke {
-      id: StrokeId::new(),
-      tool,
-      color,
-      width,
-      fit_to_curve: false,
-      points,
-    });
+/// Sorted `set_wet` + `render` + GPU wait times on a static view as `points` are appended one per frame.
+#[allow(clippy::too_many_arguments)]
+fn wet_frame_times(
+  device: &wgpu::Device,
+  queue: &wgpu::Queue,
+  canvas: &mut Canvas,
+  target: &wgpu::TextureView,
+  view: &View,
+  template: &Stroke,
+  points: &[InkPoint],
+  warmup: usize,
+) -> Vec<Duration> {
+  let mut stroke = Stroke {
+    points: Vec::with_capacity(points.len()),
+    ..template.clone()
+  };
+  for p in points.iter().take(warmup) {
+    stroke.points.push(*p);
+    canvas.set_wet(device, queue, std::slice::from_ref(&stroke));
+    canvas.render(device, queue, target, view);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
   }
-  let mut page = Page::new("");
-  page.blocks = blocks
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .map(|strokes| Block::new(Point::new(0.0, 0.0), BlockContent::Ink(InkContent { strokes })))
-    .collect();
-  page
+  stroke.points.clear();
+  let mut frames = Vec::with_capacity(points.len());
+  for p in points {
+    stroke.points.push(*p);
+    let t = Instant::now();
+    canvas.set_wet(device, queue, std::slice::from_ref(&stroke));
+    canvas.render(device, queue, target, view);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    frames.push(t.elapsed());
+  }
+  canvas.set_wet(device, queue, &[]);
+  frames.sort();
+  frames
 }
 
 fn synthetic_large() {
   let t = Instant::now();
-  let page = synthetic_page();
+  let page = ink_page(LARGE_STROKES);
   let built = t.elapsed();
   let (device, queue) = gpu();
   let strokes: usize = page
@@ -281,7 +243,7 @@ fn synthetic_large() {
     })
     .sum();
   println!(
-    "synthetic-large: seed {SYNTH_SEED:#x}, {} blocks, {strokes} strokes, {} ink segments; build {:.0} ms; \
+    "synthetic-large: seed {SEED:#x}, {} blocks, {strokes} strokes, {} ink segments; build {:.0} ms; \
      {WARMUP_FRAMES} warm-up + {MEASURED_FRAMES} measured frames per view",
     page.blocks.len(),
     ink_segments(&page),
@@ -324,19 +286,68 @@ fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, la
   full.origin = bounds.origin;
   let mut zoomed = View::new(SIZE, 1.0);
   zoomed.origin = Point::new(bounds.origin.x, bounds.origin.y + bounds.size.height / 2.0);
+  let static_view = zoomed;
 
   for (name, mut view) in [("full page", full), ("zoom 100 %", zoomed)] {
     frame_times(device, queue, &mut canvas, &target, &mut view, WARMUP_FRAMES);
     let frames = frame_times(device, queue, &mut canvas, &target, &mut view, MEASURED_FRAMES);
-    let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
-    let p95 = frames[(frames.len() * 95).div_ceil(100) - 1];
-    println!(
-      "  {label}{name} (zoom {:.3}): frame mean {:.2} ms, p95 {:.2} ms",
-      view.zoom,
-      ms(mean),
-      ms(p95)
-    );
+    print_frames(label, name, view.zoom, &frames);
   }
+
+  let pen_template = Stroke {
+    id: StrokeId::new(),
+    tool: InkTool::Pen,
+    color: Color::BLACK,
+    width: 2.0,
+    fit_to_curve: false,
+    points: Vec::new(),
+  };
+  let pen_points: Vec<InkPoint> = (0..MEASURED_FRAMES)
+    .map(|i| {
+      let t = i as f32 / (MEASURED_FRAMES - 1) as f32;
+      let x = static_view.origin.x + 120.0 + t * 400.0;
+      let y = static_view.origin.y + 300.0 + (t * std::f32::consts::TAU).sin() * 24.0;
+      InkPoint::with_pressure(x, y, 0.3 + 0.7 * (t * std::f32::consts::PI).sin())
+    })
+    .collect();
+  let write_frames = wet_frame_times(
+    device,
+    queue,
+    &mut canvas,
+    &target,
+    &static_view,
+    &pen_template,
+    &pen_points,
+    WARMUP_FRAMES,
+  );
+  print_frames(label, "write 100 %", static_view.zoom, &write_frames);
+
+  let lasso_template = Stroke {
+    id: StrokeId::new(),
+    tool: InkTool::Pen,
+    color: Color::rgba(60, 110, 210, 220),
+    width: 1.0,
+    fit_to_curve: false,
+    points: Vec::new(),
+  };
+  let (cx, cy) = (static_view.origin.x + 500.0, static_view.origin.y + 380.0);
+  let lasso_points: Vec<InkPoint> = (0..LASSO_POINTS)
+    .map(|i| {
+      let a = std::f32::consts::TAU * i as f32 / LASSO_POINTS as f32;
+      InkPoint::new(cx + 260.0 * a.cos(), cy + 200.0 * a.sin())
+    })
+    .collect();
+  let lasso_frames = wet_frame_times(
+    device,
+    queue,
+    &mut canvas,
+    &target,
+    &static_view,
+    &lasso_template,
+    &lasso_points,
+    WARMUP_FRAMES,
+  );
+  print_frames(label, "lasso 100 %", static_view.zoom, &lasso_frames);
 }
 
 fn drawn_segments(s: &Stroke) -> usize {

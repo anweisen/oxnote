@@ -13,6 +13,8 @@ pub mod id;
 pub mod ink;
 pub mod notebook;
 pub mod pdf;
+#[doc(hidden)]
+pub mod synthetic;
 pub mod text;
 
 pub use asset::{Asset, AssetSource, AssetStore, ContentHash, MemoryAssetStore};

@@ -52,8 +52,50 @@ fn window_title(notebook: Option<&str>) -> String {
   }
 }
 
-#[cfg(gui)]
+/// Writes a synthetic ink notebook folder with `strokes` strokes at `dir`.
+fn write_synthetic_notebook(dir: &std::path::Path, strokes: usize) -> anyhow::Result<()> {
+  let mut nb = oxnote_core::Notebook::new("Synthetic large");
+  nb.entries
+    .push(oxnote_core::SectionEntry::Section(oxnote_core::Section {
+      id: oxnote_core::SectionId::new(),
+      name: "Synthetic".into(),
+      color: None,
+      pages: vec![oxnote_core::synthetic::ink_page(strokes)],
+    }));
+  let mut store = oxnote_store::Store::create(oxnote_store::FsStorage::new(dir), nb.id, uuid::Uuid::new_v4())?;
+  store.apply(oxnote_store::into_ops(nb), 0)?;
+  Ok(())
+}
+
+/// Handles hidden test/bench commands shared by the GUI and stub builds; returns true if handled.
+fn handle_common_args() -> bool {
+  let mut args = std::env::args_os().skip(1);
+  while let Some(arg) = args.next() {
+    if arg == "--synthetic-large-notebook" {
+      let Some(dir) = args.next() else {
+        eprintln!("--synthetic-large-notebook needs a target directory");
+        std::process::exit(2);
+      };
+      let dir = std::path::PathBuf::from(dir);
+      if let Err(e) = write_synthetic_notebook(&dir, oxnote_core::synthetic::LARGE_STROKES) {
+        eprintln!("--synthetic-large-notebook: {}: {e}", dir.display());
+        std::process::exit(1);
+      }
+      return true;
+    }
+  }
+  false
+}
+
 fn main() {
+  if handle_common_args() {
+    return;
+  }
+  run_main();
+}
+
+#[cfg(gui)]
+fn run_main() {
   let mut opts = app::Options {
     path: None,
     readback: false,
@@ -109,7 +151,7 @@ fn main() {
 }
 
 #[cfg(not(gui))]
-fn main() {
+fn run_main() {
   if std::env::args().skip(1).any(|a| a == "--version" || a == "-V") {
     println!("{}", version_line());
     return;
@@ -133,5 +175,15 @@ mod tests {
   #[test]
   fn version_line_matches_cli() {
     assert_eq!(version_line(), format!("oxnote {}", oxnote_buildinfo::describe()));
+  }
+
+  #[test]
+  fn synthetic_notebook_writes_folder() {
+    let dir = std::env::temp_dir().join(format!("oxnote-synth-test-{}", uuid::Uuid::new_v4().simple()));
+    write_synthetic_notebook(&dir, 25).unwrap();
+    let store = oxnote_store::Store::open(oxnote_store::FsStorage::new(&dir), uuid::Uuid::new_v4()).unwrap();
+    let count: usize = store.notebook().pages().map(|p| p.block_counts().strokes).sum();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(count, 25);
   }
 }

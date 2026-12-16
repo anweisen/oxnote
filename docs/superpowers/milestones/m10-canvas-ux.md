@@ -130,6 +130,26 @@ page.
   the whole page in view takes 72.3 ms against 34.3 ms without it (Intel iGPU), as every sub-pixel segment checks its
   neighbours; 100 % zoom is within 6 %.
 
+Baseline 2026-12-16 (base commit `264f796`, `oxnote_core::synthetic::ink_page`, 20 000 strokes / 200 blocks /
+2 487 406 ink segments; fit-to-curve 3 753 774 drawn segments):
+
+`oxnote-canvas` `bench -- --synthetic-large` (release, Intel iGPU Vulkan, Mesa 25.2.8, median of 3 runs):
+
+| Variant | Upload (ms) | Full page mean / p95 (ms) | Zoom 100 % mean / p95 (ms) | Write 100 % mean / p95 (ms) | Lasso 100 % mean / p95 (ms) |
+|---|---|---|---|---|---|
+| Plain (2 487 406 segs) | 106 | 72.47 / 72.79 | 9.23 / 9.36 | 9.10 / 9.31 | 9.25 / 9.48 |
+| Fit-to-curve (3 753 774 segs) | 328 | 116.41 / 116.81 | 13.89 / 14.09 | 13.88 / 14.00 | 13.94 / 14.15 |
+
+End-to-end automation channel (`oxnote-desktop`, release, Mesa llvmpipe software rasterizer, readback host,
+input-to-present over painted move samples only):
+
+| Test | Small write p50 / p95 (ms) | Large write p50 / p95 (ms) | Large lasso p50 / p95 (ms) | Large drag p50 / p95 (ms) |
+|---|---|---|---|---|
+| `latency_relative` (4 000 strokes) | 11.49 / 16.85 | 65.42 / 104.83 | 66.04 / 102.09 | 66.43 / 104.53 |
+| `latency_full` (20 000 strokes) | 11.55 / 16.07 | 298.16 / 314.62 | 298.32 / 316.64 | 305.31 / 372.67 |
+
+Confirms that `write 100 %` and `lasso 100 %` match `zoom 100 %` frame time (every wet sample redraws the full page).
+
 ### M10-5 Pen data check on Windows
 
 Status: done (checked with the user on Windows 2026-12-07, release `2e51a72`).
@@ -183,6 +203,24 @@ selection.
 Verify: a benchmark on the large synthetic fixture that drives lasso and drag through the M11-5 automation channel and
 records p50/p95 latency and frame times, failing above budget; the same on P1/P2 locally on Windows (release build)
 compared with OneNote side by side by the user.
+
+Baseline 2026-12-16 (base commit `264f796`, 20 000-stroke synthetic page):
+
+`oxnote-editor` `lasso_bench` (release, CPU, 2 124 strokes selected, 10 rounds; cold first `pointer_up` 209.14 ms
+incl. spatial index build):
+
+| Operation | Mean (us) | p95 (us) |
+|---|---|---|
+| `lasso pointer_move` (per sample) | 0.02 | 0.01 |
+| `lasso pointer_up` (2 124 strokes) | 66216.46 | 66862.58 |
+| `drag pointer_move` (per sample) | 0.01 | 0.01 |
+| `selection_bounds` (per call) | 518.31 | 926.97 |
+
+GPU and end-to-end (same baseline as M10-4): Intel iGPU `lasso 100 %` mean 9.25 ms / p95 9.48 ms (fit-to-curve
+13.94 / 14.15 ms); Mesa llvmpipe release `latency_full` (20 000 strokes) lasso p50 298.32 ms / p95 316.64 ms, drag
+p50 305.31 ms / p95 372.67 ms (`latency_relative` 4 000 strokes: lasso 66.04 / 102.09 ms, drag 66.43 / 104.53 ms).
+Confirms that per-move lag comes from full-page redraws plus uncached `selection_bounds` (~0.5-0.9 ms per call), while
+editor `pointer_move` itself is under 0.1 us.
 
 ### M10-11 The toolbar shows the eraser while the pen erases
 

@@ -2,13 +2,15 @@
 //! with Mesa), so it only runs when built with `OXNOTE_GUI_TEST=1`. `OXNOTE_REQUIRE_GUI=1` (set in CI) fails the run
 //! when these tests were compiled out instead of letting them show up as ignored.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use oxnote_core::AssetStore;
+use oxnote_core::synthetic::{LARGE_STROKES, ink_page};
+use oxnote_core::{AssetStore, Section, SectionEntry, SectionId, StrokeId};
 use oxnote_store::{FsStorage, Store, into_ops};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -741,4 +743,242 @@ fn cancelled_touch_pan_does_not_fling() {
     assert_eq!(after["animating"], false, "a cancel never flings: {after}");
   }
   assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+/// Notebook holding the small fixture pages plus a synthetic ink page with `large_strokes` strokes; returns the
+/// notebook path and the synthetic page's index.
+fn latency_notebook(dir: &Path, large_strokes: usize) -> (PathBuf, usize) {
+  let out = dir.join("latency.oxnote");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let mut import = oxnote_import_one::import_path(&source).unwrap();
+  let large_index = import.notebook.pages().count();
+  import.notebook.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Synthetic".into(),
+    color: None,
+    pages: vec![ink_page(large_strokes)],
+  }));
+  let device = Uuid::parse_str(DEVICE).unwrap();
+  let mut store = Store::create(FsStorage::new(&out), import.notebook.id, device).unwrap();
+  for asset in import.notebook.assets.values() {
+    if let Some(data) = import.assets.get(&asset.hash) {
+      store.put_asset(data).unwrap();
+    }
+  }
+  store.apply(into_ops(import.notebook), 0).unwrap();
+  (out, large_index)
+}
+
+enum Scenario {
+  Write { strokes: usize, samples: usize },
+  Lasso { count: usize, samples: usize },
+  Drag { count: usize, samples: usize },
+}
+
+fn median(values: &mut [f64]) -> f64 {
+  values.sort_by(f64::total_cmp);
+  let i = (values.len()).div_ceil(2).saturating_sub(1);
+  values[i]
+}
+
+/// Sends one gesture with each move sample waiting for `wait_idle` (so every sample is painted once, no coalescing)
+/// and returns `(p50, p95)` of `input_to_present_ms` over the move samples only (`stats` after the moves, before `up`).
+fn measure_gesture(c: &mut Client, start: (f32, f32), moves: &[(f32, f32)]) -> (f64, f64) {
+  c.ok(pen("down", &[start]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "stats", "reset": true}));
+  for &p in moves {
+    c.ok(pen("move", &[p]));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  let stats = c.ok(json!({"cmd": "stats", "reset": true}));
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let input = &stats["input_to_present_ms"];
+  assert_eq!(
+    input["n"].as_u64(),
+    Some(moves.len() as u64),
+    "every move sample is painted once: {stats}"
+  );
+  (input["p50"].as_f64().unwrap(), input["p95"].as_f64().unwrap())
+}
+
+/// Runs `scenario` over the automation channel and returns `(p50, p95)` input-to-present latency in ms over painted
+/// move samples.
+fn measure(c: &mut Client, scenario: Scenario) -> (f64, f64) {
+  let (mut p50s, mut p95s) = (Vec::new(), Vec::new());
+  match scenario {
+    Scenario::Write { strokes, samples } => {
+      c.ok(json!({"cmd": "tool", "name": "pen"}));
+      c.ok(json!({"cmd": "wait_idle"}));
+      let s = state(c);
+      let (ox, oy) = origin(&s);
+      for i in 0..strokes {
+        let x0 = ox as f32 + 120.0;
+        let y0 = oy as f32 + 120.0 + (i % 10) as f32 * 24.0;
+        let moves: Vec<(f32, f32)> = (1..=samples)
+          .map(|k| (x0 + 8.0 * k as f32, y0 + 4.0 * (k as f32 * 0.4).sin()))
+          .collect();
+        let (p50, p95) = measure_gesture(c, (x0, y0), &moves);
+        p50s.push(p50);
+        p95s.push(p95);
+      }
+    }
+    Scenario::Lasso { count, samples } => {
+      c.ok(json!({"cmd": "tool", "name": "lasso"}));
+      c.ok(json!({"cmd": "wait_idle"}));
+      let (cx, cy, rx, ry) = (360.0_f32, 270.0_f32, 260.0_f32, 200.0_f32);
+      for _ in 0..count {
+        // clear any selection outside all synthetic strokes so the next down starts a lasso, not a drag
+        c.ok(pen("down", &[(-15.0, -15.0)]));
+        c.ok(pen("up", &[]));
+        c.ok(json!({"cmd": "wait_idle"}));
+        let start = (cx + rx, cy);
+        let moves: Vec<(f32, f32)> = (1..=samples)
+          .map(|k| {
+            let a = std::f32::consts::TAU * k as f32 / samples as f32;
+            (cx + rx * a.cos(), cy + ry * a.sin())
+          })
+          .collect();
+        let (p50, p95) = measure_gesture(c, start, &moves);
+        p50s.push(p50);
+        p95s.push(p95);
+      }
+    }
+    Scenario::Drag { count, samples } => {
+      let (mut cx, mut cy) = (360.0_f32, 270.0_f32);
+      for i in 0..count {
+        let (dx, dy) = if i % 2 == 0 {
+          (30.0_f32, 15.0_f32)
+        } else {
+          (-24.0_f32, -12.0_f32)
+        };
+        let moves: Vec<(f32, f32)> = (1..=samples)
+          .map(|k| {
+            let f = k as f32 / samples as f32;
+            (cx + dx * f, cy + dy * f)
+          })
+          .collect();
+        let (p50, p95) = measure_gesture(c, (cx, cy), &moves);
+        p50s.push(p50);
+        p95s.push(p95);
+        cx += dx;
+        cy += dy;
+      }
+    }
+  }
+  (median(&mut p50s), median(&mut p95s))
+}
+
+struct LatencyResult {
+  small_write: (f64, f64),
+  large_write: (f64, f64),
+  large_lasso: (f64, f64),
+  large_drag: (f64, f64),
+}
+
+impl LatencyResult {
+  fn print(&self, name: &str, large_strokes: usize, host: &str) {
+    println!(
+      "latency ({name}, {large_strokes} strokes, host {host}):\n  \
+       small write: p50 {:.2} ms, p95 {:.2} ms\n  \
+       large write: p50 {:.2} ms, p95 {:.2} ms\n  \
+       large lasso: p50 {:.2} ms, p95 {:.2} ms\n  \
+       large drag:  p50 {:.2} ms, p95 {:.2} ms",
+      self.small_write.0,
+      self.small_write.1,
+      self.large_write.0,
+      self.large_write.1,
+      self.large_lasso.0,
+      self.large_lasso.1,
+      self.large_drag.0,
+      self.large_drag.1,
+    );
+  }
+}
+
+fn run_latency(name: &str, large_strokes: usize, write_strokes: usize, lassos: usize, drags: usize) -> LatencyResult {
+  let dir = TempDir::new(name);
+  let (notebook, large_index) = latency_notebook(&dir, large_strokes);
+  let before = strokes(&notebook);
+  let before_starts: HashMap<StrokeId, (f32, f32)> = stroke_starts(&notebook).into_iter().collect();
+
+  let mut app = App::start(&dir);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!((zoom(&state(&mut c)) - 1.0).abs() < 1e-3, "small page at 100 %");
+
+  let host = c.ok(json!({"cmd": "stats"}))["host"]
+    .as_str()
+    .unwrap_or("unknown")
+    .to_string();
+  let small_write = measure(
+    &mut c,
+    Scenario::Write {
+      strokes: write_strokes,
+      samples: 30,
+    },
+  );
+
+  c.ok(json!({"cmd": "page", "index": large_index}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!((zoom(&state(&mut c)) - 1.0).abs() < 1e-3, "large page at 100 %");
+
+  let large_write = measure(
+    &mut c,
+    Scenario::Write {
+      strokes: write_strokes,
+      samples: 30,
+    },
+  );
+  let large_lasso = measure(
+    &mut c,
+    Scenario::Lasso {
+      count: lassos,
+      samples: 30,
+    },
+  );
+  let large_drag = measure(
+    &mut c,
+    Scenario::Drag {
+      count: drags,
+      samples: 30,
+    },
+  );
+
+  let result = LatencyResult {
+    small_write,
+    large_write,
+    large_lasso,
+    large_drag,
+  };
+  result.print(name, large_strokes, &host);
+
+  assert_eq!(quit(app, c, &notebook), before + 2 * write_strokes);
+  let moved = stroke_starts(&notebook)
+    .into_iter()
+    .filter(|(id, p)| {
+      before_starts
+        .get(id)
+        .is_some_and(|b| (b.0 - p.0).abs() > 1.0 || (b.1 - p.1).abs() > 1.0)
+    })
+    .count();
+  assert!(moved > 0, "lasso and drag moved existing strokes");
+
+  result
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn latency_relative() {
+  let _r = run_latency("relative", 4_000, 5, 3, 3);
+}
+
+#[test]
+#[ignore = "full 20 000-stroke latency run: run by hand or on Windows with --include-ignored --nocapture"]
+fn latency_full() {
+  let _r = run_latency("full", LARGE_STROKES, 20, 10, 10);
 }
