@@ -83,12 +83,14 @@ pub fn start_polling(window: &Window, cx: &mut Context<Viewer>) {
   .detach();
 }
 
-/// Router pointer ids for automation input, far from real `WM_POINTER` ids.
-fn pointer_id(kind: WireKind) -> u32 {
-  match kind {
-    WireKind::Pen => 0xa000_0001,
-    WireKind::Touch => 0xa000_0002,
-    WireKind::Mouse => 0xa000_0003,
+/// Router pointer ids for automation input, far from real `WM_POINTER` ids; each mouse button is its own pointer.
+fn pointer_id(kind: WireKind, button: WireButton) -> u32 {
+  match (kind, button) {
+    (WireKind::Pen, _) => 0xa000_0001,
+    (WireKind::Touch, _) => 0xa000_0002,
+    (WireKind::Mouse, WireButton::Left) => 0xa000_0003,
+    (WireKind::Mouse, WireButton::Middle) => 0xa000_0004,
+    (WireKind::Mouse, WireButton::Right) => 0xa000_0005,
   }
 }
 
@@ -306,7 +308,7 @@ impl Viewer {
       WireKind::Touch => Device::Touch,
       WireKind::Mouse => Device::Mouse,
     };
-    let id = pointer_id(kind);
+    let id = pointer_id(kind, g.button);
     let hand = self.tool.is_none();
     let routed = !self.space
       && match kind {

@@ -168,6 +168,7 @@ fn client_px(p: &POINTER_INFO, hwnd: HWND) -> (f32, f32) {
 fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
   if msg == WM_POINTERLEAVE {
+    pen.promoted(id, true);
     pen.router.borrow_mut().pen_leave();
     return false;
   }
@@ -177,6 +178,9 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   }
   let info = latest.pointerInfo;
   let flags = info.pointerFlags;
+  if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
+    return false;
+  }
   let t = info.dwTime as f64;
   let first = !pen.router.borrow().pen_seen();
   let route = match msg {
@@ -207,16 +211,17 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   match route {
     // hovering: a stroke in progress keeps the messages, otherwise they move the mouse; a second pen is swallowed
     Route::Ignore | Route::Gesture | Route::Release | Route::View { .. } => return inking || msg == WM_POINTERDOWN,
-    // a palm stroke that landed before the pen
-    Route::CancelThenPointer if shared.inking.get().is_some() => {
-      shared.inking.set(None);
-      pen.push(PenEvent::Cancel);
-    }
     _ => {}
+  }
+  if let Some(e) = crate::pen::takeover(route, shared.inking.get().is_some()) {
+    if e == PenEvent::Cancel {
+      shared.inking.set(None);
+    }
+    pen.push(e);
   }
   if msg == WM_POINTERDOWN && !pen.routed() {
     // acts as the mouse: the router gets the mouse messages Windows makes from it instead
-    pen.router.borrow_mut().up(id);
+    pen.promote(id);
     return false;
   }
   if !inking && msg != WM_POINTERDOWN {
@@ -255,9 +260,14 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
   let mut info = POINTER_INFO::default();
   if msg == WM_POINTERLEAVE || unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+    pen.promoted(id, msg == WM_POINTERLEAVE);
     return false;
   }
   let flags = info.pointerFlags;
+  // a finger acting as the mouse: Windows makes the mouse moves and the button up from these
+  if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
+    return false;
+  }
   let at = client_px(&info, hwnd);
   let route = match msg {
     WM_POINTERDOWN => pen.router.borrow_mut().down(
@@ -284,7 +294,7 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   }
   let inking = shared.inking.get() == Some(id);
   if msg == WM_POINTERDOWN && !pen.routed() {
-    pen.router.borrow_mut().up(id);
+    pen.promote(id);
     return false;
   }
   if !inking && msg != WM_POINTERDOWN {

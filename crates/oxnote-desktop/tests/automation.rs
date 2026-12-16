@@ -466,8 +466,30 @@ fn wheel_scrolls_and_shift_scrolls_sideways() {
   assert_eq!(s2["zoom"], s0["zoom"]);
   c.ok(json!({"cmd": "wait_idle"}));
   let stats = c.ok(json!({"cmd": "stats", "reset": true}));
-  assert!(stats["frame_ms"]["n"].as_u64().is_some(), "{stats}");
+  assert!(
+    stats["frame_ms"]["n"].as_u64().unwrap_or(0) > 0,
+    "frames to clear: {stats}"
+  );
   let stats = c.ok(json!({"cmd": "stats"}));
   assert_eq!(stats["frame_ms"]["n"], 0, "reset cleared the samples: {stats}");
   assert_eq!(quit(app, c, &notebook), before);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn other_mouse_buttons_leave_a_left_drag_alone() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("buttons");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let px = json!({"px": true});
+  let right = json!({"px": true, "button": "right"});
+  c.ok(pointer("mouse", "down", &[(400.0, 300.0)], px.clone()));
+  c.ok(pointer("mouse", "move", &[(420.0, 310.0)], px.clone()));
+  let down = c.ok(pointer("mouse", "down", &[(420.0, 310.0)], right.clone()));
+  assert_eq!(down["route"], "ignored", "{down}");
+  let up = c.ok(pointer("mouse", "up", &[(420.0, 310.0)], right));
+  assert_eq!(up["route"], "ignored", "the right button is its own pointer: {up}");
+  let moved = c.ok(pointer("mouse", "move", &[(440.0, 320.0)], px.clone()));
+  assert_eq!(moved["route"], "pointer", "the left drag goes on: {moved}");
+  c.ok(pointer("mouse", "up", &[(460.0, 330.0)], px));
+  assert_eq!(quit(app, c, &notebook), before + 1);
 }

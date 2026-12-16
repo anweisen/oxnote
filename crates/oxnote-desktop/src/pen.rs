@@ -12,7 +12,7 @@ use std::task::{Context, Poll, Waker};
 use oxnote_canvas::View;
 use oxnote_core::{InkPoint, Stroke, StrokeId};
 use oxnote_editor::InkStyle;
-use oxnote_editor::route::{InputRouter, TouchMode};
+use oxnote_editor::route::{InputRouter, Route, TouchMode};
 use oxnote_editor::{PointerKind, Sample};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +48,8 @@ pub struct PenInput {
   /// A tool other than the hand is selected (touch may draw or act as the mouse).
   tool: Cell<bool>,
   pub router: RefCell<InputRouter>,
+  /// Pointers handed to Windows to act as the mouse: their messages bypass the router until they lift.
+  promoted: RefCell<Vec<u32>>,
 }
 
 impl PenInput {
@@ -77,6 +79,25 @@ impl PenInput {
 
   pub fn routed(&self) -> bool {
     self.routed.get()
+  }
+
+  /// A pointer that went down acts as the mouse: it leaves the router, so the mouse messages Windows makes from it
+  /// can be routed.
+  pub fn promote(&self, id: u32) {
+    self.router.borrow_mut().up(id);
+    self.promoted.borrow_mut().push(id);
+  }
+
+  /// Whether `id` acts as the mouse; `ends` (it lifted, was cancelled or left) forgets it.
+  pub fn promoted(&self, id: u32, ends: bool) -> bool {
+    let mut promoted = self.promoted.borrow_mut();
+    let Some(i) = promoted.iter().position(|p| *p == id) else {
+      return false;
+    };
+    if ends {
+      promoted.swap_remove(i);
+    }
+    true
   }
 
   pub fn push(&self, e: PenEvent) {
@@ -136,6 +157,16 @@ impl PenInput {
   /// Resolves when events are queued.
   pub fn wait(self: &Rc<Self>) -> Wait {
     Wait(self.clone())
+  }
+}
+
+/// What ends the gesture a new contact takes over from (`route` from [`InputRouter::down`]): a stroke drawn in the
+/// window procedure (`inking`, a palm that landed first) is cancelled, a mouse gesture (handled by GPUI) is ended.
+pub fn takeover(route: Route, inking: bool) -> Option<PenEvent> {
+  match route {
+    Route::CancelThenPointer if inking => Some(PenEvent::Cancel),
+    Route::EndThenPointer => Some(PenEvent::Up),
+    _ => None,
   }
 }
 
@@ -220,6 +251,9 @@ impl Future for Wait {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use oxnote_editor::route::{Device, Press};
+
+  const MOUSE: u32 = 0xb000_0001;
 
   #[test]
   fn moves_merge_and_wet_follows_the_pen() {
@@ -250,6 +284,43 @@ mod tests {
 
     pen.push(PenEvent::Down(PointerKind::Eraser, Sample::new(0.0, 0.0, 3)));
     assert!(pen.wet().is_none(), "the eraser end draws nothing");
+  }
+
+  #[test]
+  fn a_promoted_pointer_leaves_the_router_to_its_mouse() {
+    let pen = PenInput::default();
+    let at = (10.0, 10.0);
+    let touch = pen
+      .router
+      .borrow_mut()
+      .down(5, Device::Touch, at, 0.0, Press::default());
+    assert_eq!(touch, Route::Pointer, "touch draws without a pen");
+    pen.promote(5);
+    let mouse = pen
+      .router
+      .borrow_mut()
+      .down(MOUSE, Device::Mouse, at, 1.0, Press::default());
+    assert_eq!(
+      mouse,
+      Route::Pointer,
+      "the mouse Windows makes from the finger is routed"
+    );
+    assert!(pen.promoted(5, false), "its moves go to Windows");
+    assert!(pen.promoted(5, true), "and its lift");
+    assert!(!pen.promoted(5, false), "forgotten after the lift");
+    assert!(!pen.promoted(6, true));
+  }
+
+  #[test]
+  fn a_pen_taking_over_ends_the_mouse_gesture() {
+    let mut router = InputRouter::default();
+    let at = (10.0, 10.0);
+    router.down(MOUSE, Device::Mouse, at, 0.0, Press::default());
+    let route = router.down(2, Device::Pen, at, 1.0, Press::default());
+    assert_eq!(takeover(route, false), Some(PenEvent::Up));
+    assert_eq!(takeover(Route::CancelThenPointer, true), Some(PenEvent::Cancel));
+    assert_eq!(takeover(Route::CancelThenPointer, false), None);
+    assert_eq!(takeover(Route::Pointer, true), None);
   }
 
   #[test]

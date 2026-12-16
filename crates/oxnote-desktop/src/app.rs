@@ -594,6 +594,8 @@ impl Viewer {
         e.set_tool(t)
       }),
     }
+    // `edit` does nothing without a notebook; the toolbar still shows the new tool
+    cx.notify();
   }
 
   /// The tool the toolbar highlights: the eraser while the pen erases, else the selected one.
