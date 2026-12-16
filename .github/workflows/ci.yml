@@ -83,6 +83,9 @@ jobs:
           OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
       - run: cargo xtask layers
       - run: cargo xtask spell
+      # fuzz/ is its own workspace: a stale fuzz/Cargo.lock only showed up in the weekly fuzz run
+      - name: fuzz lockfile current
+        run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
       - name: commit messages
         env:
           EVENT: ${{ github.event_name }}

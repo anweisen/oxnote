@@ -165,7 +165,7 @@ clippy, run and install passes `--locked`. A first `changes` job diffs the pushe
 Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
 
 The `gate` job always runs, also on prose-only pushes: `cargo xtask text`, `private-names` (patterns from the
-`OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell` and `commit-msg --range` (subjects,
+`OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell`, a check that `fuzz/Cargo.lock` is current (`cargo metadata --locked` on the fuzz workspace) and `commit-msg --range` (subjects,
 private names) over the commits new in the push (`before..after`) or PR (`base..head`), only HEAD when the range is
 unknown. `cargo xtask spell` and
 `coverage` skip with an install hint when `typos` (`cargo install typos-cli --locked`) or `cargo-llvm-cov` is missing
