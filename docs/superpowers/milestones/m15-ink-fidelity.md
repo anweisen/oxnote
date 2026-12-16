@@ -42,7 +42,8 @@ Status: open. Split off M9-3 (pressure curve) and M9-5 (dot size) on 2026-12-07.
 Problem: the width curve (`0.2 + 0.8 p`, one function in `oxnote-ink` since M9) is a guess, and a single-point stroke
 (a dot) is drawn larger than OneNote's. Expected: one curve (floor, gamma) shared by live and imported ink on every
 platform, fitted to pressure ramps written in OneNote and decoded via M15-1 (raw device ranges from the M10-5 log
-checked first); dots sized like OneNote's; sRGB vs linear edge blending matched to the oracle if the M9 final check
+checked first); dots sized like OneNote's; thin ink at 50 % as dark and crisp as OneNote's (M9 check 2026-12-14: darkness sum 902
+vs 1181, darkest pixel 31 vs 0); sRGB vs linear edge blending matched to the oracle if the M9 final check
 found a difference. Verify: oracle comparison of ramps and dots; unit tests for the fitted curve.
 
 ### M15-4 Images not matched by position against OneNote

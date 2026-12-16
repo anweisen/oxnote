@@ -1,12 +1,16 @@
 # M9 Import fidelity
 
-Status: open. Goal: imported OneNote pages look like they do in OneNote: titles, images, ink, text and page backgrounds
+Status: closed 2026-12-16. Goal: imported OneNote pages look like they do in OneNote: titles, images, ink, text and page backgrounds
 at their real positions and sizes. Every fix ships a regression test on a publishable or synthetic fixture; private
 samples (P1, P2) are local checks only (`OXNOTE_PRIVATE_P2`, see `crates/oxnote-import-one/tests/fixtures.rs`).
 OneNote itself is the oracle: `tools/onenote-harness` with `--onenote` on a Windows machine with OneNote.
 
 Split 2026-12-07: M9 is the page look (M9-2, M9-3 rendering, M9-5, M9-8); the ink-data items moved to
 [M15 Ink fidelity](m15-ink-fidelity.md) (M9-4, M9-6, M9-7, pressure curve and dot size).
+
+Result: imported pages open at OneNote's 100 % with its header (title font, long localized date), page backgrounds
+drawn like OneNote at every zoom, and thin or translucent ink covered once per stroke. The pressure curve, dot size and
+the remaining thin-ink weight difference at 50 % continue in M15-3.
 
 Spec: [2026-12-07-m9-import-fidelity-design.md](../specs/2026-12-07-m9-import-fidelity-design.md).
 Plan: [2026-12-07-m9-import-fidelity.md](../plans/2026-12-07-m9-import-fidelity.md).
@@ -34,7 +38,9 @@ Done when: the user confirms the page on a current build.
 
 ### M9-2 Page backgrounds (rule lines, grid) pixel-perfect like OneNote
 
-Status: needs check (Windows side by side, plan Task 8). Model and op log done 2026-12-08 (`Page.background`,
+Status: done (`46c9ad5`; checked against OneNote on Windows 2026-12-14: OneNote keeps every line 1 px in full colour
+down to its 10 % minimum, where the 12 pt grid is at a 2 px pitch; oxnote matches, also on web with WebGPU at 25 %).
+Model and op log done 2026-12-08 (`Page.background`,
 `create_page.background`, `set_page_background`; fields and mapping in `specs/2026-12-04-m2-store-design.md`,
 Operations), canvas done 2026-12-08 (below), OneNote evidence in. The importer moved to
 [M15-5](m15-ink-fidelity.md#m15-5-page-backgrounds-imported-from-one) on 2026-12-08: it needs a publishable `.one`.
@@ -73,8 +79,7 @@ colour; rule, grid and margin lines are drawn in their own pipeline before every
 both directions, 1 device px wide at every zoom, on the pixel that holds the position. A line set keeps its full colour
 while its on-screen spacing is at least 2 px and fades linearly to nothing at 1 px (lines closer than a pixel would
 fill the page). Oracle (Task 8, OneNote 16 at 25 % on all 16 fixture pages): every line stays 1 device px in full
-colour, even the 12 pt grid at a 4 px pitch; the band below 2 px is still to be checked at OneNote's 10 % minimum
-zoom. A spacing that is not finite
+colour, even the 12 pt grid at a 4 px pitch, and at 10 % the 12 pt grid at a 2 px pitch. A spacing that is not finite
 and positive is ignored. Goldens `page_backgrounds_100` and `page_backgrounds_25` (every fixture pattern built in code;
 page 15, A4, draws like page 7 as oxnote has no paper size), `background_lines_are_one_device_pixel`,
 `background_lines_stay_under_ink_when_panned` (a panned, zoomed view keeps ink written on a line on that line); the
@@ -83,7 +88,8 @@ ignored).
 
 ### M9-3 Zoomed-out ink is jagged, pressure width differs from OneNote
 
-Status: needs check (Windows side by side, plan Task 8). In M9: joint darkening, anti-aliasing at low zoom,
+Status: done (checked against OneNote on Windows 2026-12-14, P2 page 1.1, ink darkness sum with imported pressure:
+25 % zoom 186 vs OneNote 195; 50 % zoom 902 vs 1181, oxnote lighter and less crisp: moved to M15-3). In M9: joint darkening, anti-aliasing at low zoom,
 one shared pressure function (done 2026-12-08: `oxnote_ink::radius`, used by the canvas; `bench -- --synthetic-large`
 measures a large ink page); the pressure curve fit moved to M15-3.
 
@@ -135,7 +141,8 @@ out whether they are misplaced and fix if so, with a synthetic fixture.
 
 ### M9-5 Page header and overall look still differ from OneNote
 
-Status: needs check (Windows side by side, plan Task 8; oracle sizes applied).
+Status: done (`a8c781c`; checked against OneNote on Windows 2026-12-14: title 511 x 28 px vs OneNote about 516 x 29 at
+125 %; rule, date and time matched on 2026-12-09). Dot size continues in M15-3.
 
 Done so far (2026-12-08): pages open at 100 % on desktop and web (Fit width stays a button); the header uses the
 measured OneNote numbers (P2 page 1.1, PageTitle QuickStyle) and draws the long localized date with the time set
