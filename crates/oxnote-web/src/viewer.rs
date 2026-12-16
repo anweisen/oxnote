@@ -1,5 +1,6 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
+use oxnote_canvas::nav::{Navigator, ZOOM_PX};
 use oxnote_canvas::{Canvas, CanvasOptions, HeaderDate, View};
 use oxnote_core::{AssetId, Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
@@ -16,6 +17,10 @@ const PDF_BUDGET_MS: f64 = 8.0;
 /// Tiles handed to the PDF worker and not answered yet; more wait in the canvas.
 const MAX_TILES_IN_FLIGHT: usize = 16;
 const FIT_MARGIN_PT: f32 = 18.0;
+/// Wheel scrolling per line (`WheelEvent.deltaMode` 1), in CSS pixels.
+const LINE_PX: f32 = 40.0;
+/// A pixel wheel delta at least this large (CSS pixels) is a mouse wheel notch, not a touchpad or precise wheel.
+const NOTCH_MIN_PX: f32 = 50.0;
 
 fn route_name(r: Route) -> &'static str {
   match r {
@@ -95,6 +100,10 @@ pub struct Viewer {
   error: Option<String>,
   /// Which pointer draws, pans or zooms (fingers pan once a pen was seen).
   router: InputRouter,
+  /// Scroll bounds, the wheel zoom animation and the touch fling.
+  nav: Navigator,
+  /// The mouse pointer dragging the view (`Route::Pan`): its moves never fling.
+  mouse_pan: Option<u32>,
 }
 
 #[wasm_bindgen]
@@ -180,6 +189,8 @@ impl Viewer {
       tiles_inline: 0,
       tool: None,
       router: InputRouter::default(),
+      nav: Navigator::default(),
+      mouse_pan: None,
       error: None,
     })
   }
@@ -235,6 +246,7 @@ impl Viewer {
       return;
     }
     self.prepare();
+    self.nav.stop();
     self.view.show_start(self.bounds);
   }
 
@@ -260,7 +272,8 @@ impl Viewer {
     self.opened.as_ref().is_some_and(|o| !o.editor.is_read_only())
   }
 
-  /// `hand`, `pen`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (input pans).
+  /// `hand`, `pen`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (mouse and fingers pan, the pen
+  /// keeps writing with the last other tool, the pen tool after the text tool).
   pub fn set_tool(&mut self, name: &str) {
     let tool = match name {
       "pen" => Some(Tool::Pen),
@@ -278,6 +291,22 @@ impl Viewer {
         None => self.edit(|e| e.text_blur()),
       }
     }
+  }
+
+  /// The tool the toolbar highlights: `eraser` while the pen erases, else the selected one (`hand` for none).
+  pub fn shown_tool(&self) -> String {
+    if self.opened.as_ref().is_some_and(|o| o.editor.erasing()) {
+      return "eraser".into();
+    }
+    match self.tool {
+      None => "hand",
+      Some(Tool::Highlighter) => "marker",
+      Some(Tool::Eraser) => "eraser",
+      Some(Tool::Lasso) => "lasso",
+      Some(Tool::Text) => "text",
+      Some(Tool::Pen | Tool::Pencil) => "pen",
+    }
+    .into()
   }
 
   /// Whether pointer input goes to the editor (a tool other than the hand on an editable notebook).
@@ -303,7 +332,14 @@ impl Viewer {
       self.text_down(Point::new(s.x, s.y));
       return;
     }
-    self.edit(|e| e.pointer_down(kind, s));
+    let hand = self.tool.is_none();
+    self.edit(|e| {
+      // with the hand only the pen gets here: it writes with the editor's tool, the pen tool after the text tool
+      if hand && e.tool() != e.pen_tool() {
+        e.set_tool(e.pen_tool())?;
+      }
+      e.pointer_down(kind, s)
+    });
   }
 
   /// One pointer move; coalesced samples come as separate calls in order.
@@ -355,41 +391,124 @@ impl Viewer {
   /// A pointer (`pointerType` `mouse`, `pen`, `touch`) goes down at canvas pixel (`x`, `y`): `ignore`, `pointer` (to
   /// `pointer_down`), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as `pointer`), `pan`
   /// (drags the view; later moves return `view` and lift returns `pointer`), `gesture` (part of a touch pan/zoom).
-  pub fn route_down(&mut self, id: u32, pointer_type: &str, x: f32, y: f32, t_ms: f64) -> String {
+  /// `button` as `PointerEvent.button` (0 left, 1 middle, 2 right, 5 pen eraser); `ctrl`: Ctrl or Cmd held (a left
+  /// drag pans). A read-only notebook pans with mouse and finger as the hand does.
+  #[allow(clippy::too_many_arguments)]
+  pub fn route_down(
+    &mut self,
+    id: u32,
+    pointer_type: &str,
+    x: f32,
+    y: f32,
+    t_ms: f64,
+    button: i16,
+    ctrl: bool,
+  ) -> String {
     let device = match pointer_type {
       "pen" => Device::Pen,
       "touch" => Device::Touch,
       _ => Device::Mouse,
     };
-    let tool = self.inking();
-    route_name(self.router.down(
-      id,
-      device,
-      (x, y),
-      t_ms,
-      Press {
-        hand: !tool,
-        button: Button::Primary,
-        ctrl: false,
-      },
-    ))
-    .into()
-  }
-
-  /// A pointer moves: `pointer`, `ignore`, or `view` when a touch gesture or `pan` drag moved the view (redraw).
-  pub fn route_move(&mut self, id: u32, x: f32, y: f32) -> String {
-    let route = self.router.moved(id, (x, y));
-    if let Route::View { dx, dy, factor, at } = route {
-      self.pan(dx, dy);
-      self.zoom_at(factor, at.0, at.1);
+    let button = match button {
+      1 => Button::Middle,
+      2..=4 => Button::Secondary,
+      _ => Button::Primary,
+    };
+    let press = Press {
+      hand: self.tool.is_none() || !self.editable(),
+      button,
+      ctrl,
+    };
+    let route = self.router.down(id, device, (x, y), t_ms, press);
+    match route {
+      Route::Pan => self.mouse_pan = Some(id),
+      Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => self.mouse_pan = None,
+      _ => {}
     }
     route_name(route).into()
   }
 
-  /// A pointer lifts or is cancelled: `pointer` (end what it did), `gesture`, `release` (last finger of a moved touch
-  /// gesture lifted), or `ignore`.
-  pub fn route_up(&mut self, id: u32) -> String {
-    route_name(self.router.up(id)).into()
+  /// A pointer moves at `t_ms` (`PointerEvent.timeStamp`): `pointer`, `ignore`, or `view` when a touch gesture or
+  /// `pan` drag moved the view (redraw).
+  pub fn route_move(&mut self, id: u32, x: f32, y: f32, t_ms: f64) -> String {
+    let route = self.router.moved(id, (x, y));
+    if let Route::View { dx, dy, factor, at } = route {
+      if self.mouse_pan == Some(id) {
+        self.nav.pan(&mut self.view, dx, dy);
+      } else if factor == 1.0 {
+        self.nav.touch_pan(&mut self.view, dx, dy, t_ms);
+      } else {
+        self.nav.pan(&mut self.view, dx, dy);
+        self.nav.zoom_by(&mut self.view, factor, Point::new(at.0, at.1));
+      }
+    }
+    route_name(route).into()
+  }
+
+  /// A pointer lifts or is cancelled at `t_ms`: `pointer` (end what it did), `gesture`, `release` (last finger of a
+  /// moved touch gesture lifted: the page flings on, `frame` animates it), or `ignore`.
+  pub fn route_up(&mut self, id: u32, t_ms: f64) -> String {
+    if self.mouse_pan == Some(id) {
+      self.mouse_pan = None;
+    }
+    let route = self.router.up(id);
+    if route == Route::Release {
+      self.nav.release(t_ms);
+    }
+    route_name(route).into()
+  }
+
+  /// A wheel or touchpad event (`WheelEvent` deltas and `deltaMode`) at canvas pixel (`x`, `y`): scrolls, Shift
+  /// scrolls sideways, Ctrl zooms (a notch animated, precise deltas at once). Reads its own clock, the one `frame`
+  /// animates with.
+  #[allow(clippy::too_many_arguments)]
+  pub fn wheel(&mut self, dx: f32, dy: f32, delta_mode: u32, ctrl: bool, shift: bool, x: f32, y: f32) {
+    let at = Point::new(x, y);
+    if ctrl {
+      let notches = match delta_mode {
+        1 => Some(-dy / 3.0),
+        2 => Some(-dy),
+        _ if dy.abs() >= NOTCH_MIN_PX => Some(-dy.signum() * (dy.abs() / 100.0).round().max(1.0)),
+        _ => None,
+      };
+      match notches {
+        Some(n) => self.nav.wheel_zoom(&mut self.view, n, at, now_ms()),
+        None => self.nav.zoom_by(&mut self.view, (-dy / ZOOM_PX).exp(), at),
+      }
+      return;
+    }
+    let (mut dx, mut dy) = (dx, dy);
+    if shift && dx == 0.0 {
+      (dx, dy) = (dy, 0.0);
+    }
+    let dpr = self.view.scale / oxnote_canvas::PX_PER_PT;
+    let (sx, sy) = match delta_mode {
+      1 => (LINE_PX * dpr, LINE_PX * dpr),
+      2 => (self.view.size_px.0 as f32, self.view.size_px.1 as f32),
+      _ => (dpr, dpr),
+    };
+    self.nav.pan(&mut self.view, -dx * sx, -dy * sy);
+  }
+
+  /// Stops a fling or zoom animation where the view is now (any pointer going down).
+  pub fn stop_motion(&mut self) {
+    self.nav.stop();
+  }
+
+  /// `prefers-reduced-motion: reduce`: wheel notches jump, touch pans do not fling.
+  pub fn set_reduced_motion(&mut self, on: bool) {
+    self.nav.set_reduced_motion(on);
+  }
+
+  /// The view as JSON `{"zoom", "x", "y", "animating"}`: `x`, `y` the page point at the top left (points).
+  pub fn view_state(&self) -> String {
+    serde_json::json!({
+      "zoom": self.view.zoom,
+      "x": self.view.origin.x,
+      "y": self.view.origin.y,
+      "animating": self.nav.animating(),
+    })
+    .to_string()
   }
 
   pub fn undo(&mut self) {
@@ -540,18 +659,19 @@ impl Viewer {
   }
 
   pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
-    self.view.pan_px(dx_px, dy_px);
+    self.nav.pan(&mut self.view, dx_px, dy_px);
   }
 
   pub fn zoom_at(&mut self, factor: f32, x_px: f32, y_px: f32) {
-    let z = (self.view.zoom * factor).clamp(0.05, 16.0) / self.view.zoom;
-    self.view.zoom_at(z, Point::new(x_px, y_px));
+    self.nav.zoom_by(&mut self.view, factor, Point::new(x_px, y_px));
   }
 
   pub fn fit_width(&mut self) {
+    self.nav.stop();
     if let Some(b) = self.bounds {
       self.view.fit_width(b, FIT_MARGIN_PT);
     }
+    oxnote_canvas::nav::clamp(&mut self.view, self.bounds);
   }
 
   pub fn zoom(&self) -> f32 {
@@ -563,8 +683,10 @@ impl Viewer {
     self.error.take()
   }
 
-  /// Draws a frame. Returns true while it wants another one (PDF tiles or images still coming).
+  /// Steps the zoom animation and fling, then draws a frame. Returns true while it wants another one (the view
+  /// still moves, PDF tiles or images still coming).
   pub fn frame(&mut self) -> bool {
+    let moving = self.nav.step(&mut self.view, now_ms());
     let frame = match self.surface.get_current_texture() {
       wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
       _ => {
@@ -576,10 +698,10 @@ impl Viewer {
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
     self.queue.present(frame);
     if self.pdf_worker {
-      return self.canvas.is_loading();
+      return moving || self.canvas.is_loading();
     }
     let more_tiles = self.render_pdf_tiles();
-    more_tiles || self.canvas.is_loading()
+    moving || more_tiles || self.canvas.is_loading()
   }
 }
 
@@ -600,6 +722,12 @@ impl Viewer {
     s
   }
 
+  /// The content bounds as the canvas has them now; scrolling stops at them from now on.
+  fn set_bounds(&mut self) {
+    self.bounds = self.canvas.page_bounds();
+    self.nav.set_content(self.bounds);
+  }
+
   /// Uploads the open page as the editor has it.
   fn prepare(&mut self) {
     let Some(opened) = &self.opened else { return };
@@ -608,7 +736,7 @@ impl Viewer {
     self
       .canvas
       .set_page(&self.device, &self.queue, &page, &context, opened.assets());
-    self.bounds = self.canvas.page_bounds();
+    self.set_bounds();
     if let Some(rects) = self.canvas.block_rects().cloned()
       && let Some(o) = &mut self.opened
     {
@@ -636,6 +764,8 @@ impl Viewer {
           .canvas
           .add_strokes(&self.device, &self.queue, *block, *origin, std::slice::from_ref(stroke));
       }
+      // added strokes grow the content, and with it how far the page scrolls
+      self.set_bounds();
     }
     self.show_wet();
   }

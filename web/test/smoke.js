@@ -208,6 +208,14 @@ async function wheelZoom(page, fx, fy, deltaY) {
   await page.keyboard.up("Control");
 }
 
+// waits until no zoom animation or fling moves the view
+async function still(page) {
+  await page.waitForFunction(() => !JSON.parse(window.oxnote.viewer().view_state()).animating, null, {
+    polling: 20,
+    timeout: 5000,
+  });
+}
+
 // waits until no PDF tile is with the worker and the last replies are drawn
 async function settle(page) {
   await page.waitForTimeout(500);
@@ -220,6 +228,7 @@ async function settle(page) {
 async function zoomToPdf(page) {
   await page.click("#fit");
   await wheelZoom(page, 0.78, 0.2, -300);
+  await still(page);
   await settle(page);
   return inked(page);
 }
@@ -267,6 +276,24 @@ server.listen(0, async () => {
       !/inserted/.test(readOnly) && (await pageCount(page)) === 3,
       `an image dropped on a OneNote import is not inserted: ${readOnly}`,
     );
+    // read-only notebook: even with a drawing tool selected, left mouse drag pans
+    await page.evaluate(() => window.oxnote.setTool("pen"));
+    await wheelZoom(page, 0.5, 0.5, -300);
+    await still(page);
+    const ro0 = await page.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
+    const rob = await page.locator("#canvas").boundingBox();
+    await page.mouse.move(rob.x + rob.width * 0.5, rob.y + rob.height * 0.5);
+    await page.mouse.down();
+    for (let i = 1; i <= 6; i++) {
+      await page.mouse.move(rob.x + rob.width * 0.5 - i * 10, rob.y + rob.height * 0.5 - i * 10);
+    }
+    await page.mouse.up();
+    const ro1 = await page.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
+    check(
+      Math.abs(ro1.x - ro0.x) > 1 || Math.abs(ro1.y - ro0.y) > 1,
+      `a read-only notebook pans on left drag (${ro0.x},${ro0.y} -> ${ro1.x},${ro1.y})`,
+    );
+    await page.evaluate(() => window.oxnote.setTool("hand"));
 
     await pickFolder(page, notebook);
     check(/pages/.test(await page.textContent("#status")), "notebook folder opens");
@@ -419,12 +446,14 @@ server.listen(0, async () => {
     await page.click("#t-hand");
 
     // Insert...: a PDF and an image become assets plus ops in this browser's log; they land at the top left of the
-    // view, so the view moves down first, away from the text and the stroke (inserted files cover what is under them)
+    // view, so the view moves to blank space first, away from the text and the stroke (inserted files cover what is
+    // under them): zoomed in, then scrolled as far down and left as the content allows
     check(!(await page.isDisabled("#insert-file")), "insert is enabled on a notebook folder");
     const pages = await pageCount(page);
-    const canvasBox = await page.locator("#canvas").boundingBox();
-    await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2);
-    await page.mouse.wheel(0, 2000);
+    await wheelZoom(page, 0.1, 0.9, -500);
+    await still(page);
+    await page.mouse.wheel(0, 4000);
+    await page.mouse.wheel(-4000, 0);
     await page.waitForTimeout(500);
     const blank = await inked(page);
     const pdf = fs.readFileSync(path.join(repo, "testdata/pdf/shapes.pdf"));
@@ -482,8 +511,14 @@ server.listen(0, async () => {
     await zoomToPdf(page);
     let most = 0;
     for (let i = 0; i < 12; i++) {
-      await wheelZoom(page, 0.3 + 0.04 * i, 0.5, i % 2 ? 150 : -220);
-      most = Math.max(most, await page.evaluate(() => window.oxnote.tilesInFlight()));
+      await wheelZoom(page, 0.3 + 0.04 * i, 0.5, i % 2 ? 100 : -220);
+      // let the zoom animation advance and a frame queue tiles for the new scale
+      await page.waitForTimeout(40);
+      const inFlight = await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        return window.oxnote.tilesInFlight();
+      });
+      most = Math.max(most, inFlight);
     }
     check(most > 0 && most <= 16, `PDF tiles in flight stay capped while zooming (at most ${most})`);
     const t0 = Date.now();
@@ -916,6 +951,274 @@ server.listen(0, async () => {
     check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
     check((await touch.evaluate(() => localStorage.getItem("oxnote-touch"))) === "draw", "the toggle is remembered");
     await touch.close();
+
+    // M10: the pen always writes (also with the hand), Ctrl and middle drag pan, Ctrl+wheel zooms smoothly, scrolling
+    // stops at the content, a flung page glides on, prefers-reduced-motion, the toolbar shows the eraser while erasing
+    const navPage = await start(browser, errors);
+    await pickFolder(navPage, notebook);
+    const recordDowns = (p) =>
+      p.evaluate(() => {
+        window.oxnote.setTool("pen");
+        const v = window.oxnote.viewer();
+        window.__downs = [];
+        const f = v.pointer_down.bind(v);
+        v.pointer_down = (...a) => (window.__downs.push(a[0]), f(...a));
+      });
+    await recordDowns(navPage);
+    const nc = await navPage.context().newCDPSession(navPage);
+    const nb = await navPage.locator("#canvas").boundingBox();
+    const [nx, ny] = [nb.x + nb.width * 0.5, nb.y + nb.height * 0.5];
+    const viewState = (p) => p.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
+    // the view once no zoom animation or fling runs, polled every 20 ms; `ms`: how long that took
+    const settled = async (p, timeout = 3000) => {
+      const t0 = Date.now();
+      for (;;) {
+        const s = await viewState(p);
+        if (!s.animating || Date.now() - t0 > timeout) return { ...s, ms: Date.now() - t0 };
+        await p.waitForTimeout(20);
+      }
+    };
+    const takeDowns = (p) => p.evaluate(() => window.__downs.splice(0));
+    const mouse = (cdp, type, x, y, { button = "left", buttons = 1, modifiers = 0, pointerType = "mouse" } = {}) =>
+      cdp.send("Input.dispatchMouseEvent", {
+        type,
+        x,
+        y,
+        button,
+        buttons,
+        modifiers,
+        clickCount: 1,
+        pointerType,
+        force: pointerType === "pen" ? 0.5 : 0,
+      });
+    const mouseDrag = async (cdp, x, y, dx, dy, opts = {}) => {
+      await mouse(cdp, "mousePressed", x, y, opts);
+      for (let i = 1; i <= 8; i++) await mouse(cdp, "mouseMoved", x + (dx * i) / 8, y + (dy * i) / 8, opts);
+      await mouse(cdp, "mouseReleased", x + dx, y + dy, { ...opts, buttons: 0 });
+      await navPage.waitForTimeout(100);
+    };
+    const moved = (a, b) => Math.abs(a.x - b.x) > 1 || Math.abs(a.y - b.y) > 1;
+    let s0 = await viewState(navPage);
+    await mouseDrag(nc, nx, ny, -60, -80, { modifiers: 2 });
+    let s1 = await viewState(navPage);
+    got = await takeDowns(navPage);
+    check(got.length === 0 && moved(s0, s1), `Ctrl + left drag pans and draws nothing: ${got}, ${JSON.stringify(s1)}`);
+    await mouseDrag(nc, nx - 200, ny, 80, 30);
+    got = await takeDowns(navPage);
+    check(got.length === 1 && got[0] === "mouse", `a plain left drag draws: ${got}`);
+    s0 = await viewState(navPage);
+    await mouseDrag(nc, nx, ny, -40, -60, { button: "middle", buttons: 4 });
+    s1 = await viewState(navPage);
+    got = await takeDowns(navPage);
+    check(got.length === 0 && moved(s0, s1), `a middle drag pans and draws nothing: ${got}, ${JSON.stringify(s1)}`);
+    const penDrag = async (cdp, x, y, buttons = 1) => {
+      await mouseDrag(cdp, x, y, 90, 20, { pointerType: "pen", buttons });
+    };
+    await navPage.evaluate(() => window.oxnote.setTool("hand"));
+    await penDrag(nc, nx - 250, ny + 100);
+    got = await takeDowns(navPage);
+    check(got.length === 1 && got[0] === "pen", `the pen writes with the hand selected: ${got}`);
+    await navPage.evaluate(() => window.oxnote.setTool("text"));
+    await mouse(nc, "mousePressed", nx - 250, ny + 140, { pointerType: "pen" });
+    await mouse(nc, "mouseReleased", nx - 250, ny + 140, { pointerType: "pen", buttons: 0 });
+    const penTextBox = await navPage.evaluate(() => window.oxnote.viewer().editing_text());
+    check(penTextBox, `with the text tool the pen places a text box (${penTextBox})`);
+    await takeDowns(navPage);
+    await navPage.evaluate(() => window.oxnote.setTool("hand"));
+    await penDrag(nc, nx - 250, ny + 160);
+    got = await takeDowns(navPage);
+    const textBox = await navPage.evaluate(() => window.oxnote.viewer().editing_text());
+    check(got.length === 1 && got[0] === "pen" && !textBox, `text, then hand: the pen writes (${got}, box ${textBox})`);
+
+    // the toolbar shows the eraser while the pen's eraser end touches, then the selected tool again; CDP has no eraser
+    // button (it derives `buttons` from `button`), so these are page events, and their pointer cannot be captured
+    await navPage.evaluate(() => window.oxnote.setTool("pen"));
+    const shown = () =>
+      navPage.evaluate(() => ["eraser", "pen"].map((t) => document.getElementById(`t-${t}`).classList.contains("on")));
+    const eraserEvent = (type, x, y, buttons) =>
+      navPage.evaluate(
+        ([type, x, y, buttons]) => {
+          const stage = document.getElementById("stage");
+          stage.setPointerCapture = () => {};
+          const init = { pointerId: 77, pointerType: "pen", isPrimary: true, clientX: x, clientY: y, pressure: 0.5 };
+          stage.dispatchEvent(new PointerEvent(type, { ...init, button: 5, buttons, bubbles: true, cancelable: true }));
+        },
+        [type, x, y, buttons],
+      );
+    await eraserEvent("pointerdown", nx - 200, ny + 220, 32);
+    await eraserEvent("pointermove", nx - 190, ny + 220, 32);
+    const erasing = await shown();
+    await eraserEvent("pointerup", nx - 190, ny + 220, 0);
+    await navPage.evaluate(() => delete document.getElementById("stage").setPointerCapture);
+    const lifted = await shown();
+    check(erasing.join() === "true,false", `the eraser is shown while the eraser end touches: ${erasing}`);
+    check(lifted.join() === "false,true", `the pen is shown again after it lifts: ${lifted}`);
+    await takeDowns(navPage);
+
+    // a notch animates to 1.2x (read right after the event: still animating); two notches retarget to 1.44x; a precise
+    // wheel zooms at once by exp(-deltaY / ZOOM_PX)
+    const zoomPx = 120 / Math.log(1.2);
+    const z0 = (await viewState(navPage)).zoom;
+    const right = await navPage.evaluate(([x, y]) => {
+      const wheel = { deltaY: -100, ctrlKey: true, clientX: x, clientY: y, cancelable: true, bubbles: true };
+      document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
+      return JSON.parse(window.oxnote.viewer().view_state());
+    }, [nx, ny]);
+    check(right.animating, `a Ctrl+wheel notch starts an animation: ${JSON.stringify(right)}`);
+    const cdpWheel = (cdp, deltaY, modifiers = 2, deltaX = 0) =>
+      cdp.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: nx, y: ny, deltaX, deltaY, modifiers });
+    let z = (await settled(navPage)).zoom;
+    check(Math.abs(z / z0 - 1.2) < 0.012, `one notch zooms 1.2x (${z0} -> ${z})`);
+    const z1 = z;
+    await cdpWheel(nc, -100);
+    await navPage.waitForTimeout(30);
+    await cdpWheel(nc, -100);
+    z = (await settled(navPage)).zoom;
+    check(Math.abs(z / z1 - 1.44) < 0.0144, `two notches 30 ms apart zoom 1.44x (${z1} -> ${z})`);
+    await cdpWheel(nc, -10);
+    const precise = await viewState(navPage);
+    const want = z * Math.exp(10 / zoomPx);
+    check(
+      Math.abs(precise.zoom / want - 1) < 1e-3 && !precise.animating,
+      `a precise Ctrl+wheel zooms at once (${z} -> ${precise.zoom}, want ${want})`,
+    );
+    // Shift+wheel scrolls sideways when deltaX is 0
+    const beforeShift = await viewState(navPage);
+    await navPage.evaluate(([x, y]) => {
+      const wheel = { deltaX: 0, deltaY: 100, shiftKey: true, clientX: x, clientY: y, cancelable: true, bubbles: true };
+      document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
+    }, [nx, ny]);
+    const afterShift = await viewState(navPage);
+    check(
+      afterShift.x > beforeShift.x + 1 && Math.abs(afterShift.y - beforeShift.y) < 0.01,
+      `Shift+wheel scrolls sideways (${beforeShift.x},${beforeShift.y} -> ${afterShift.x},${afterShift.y})`,
+    );
+    // a pointer down during a zoom animation freezes it where it is
+    const zoomStopped = await navPage.evaluate(([x, y]) => {
+      const stage = document.getElementById("stage");
+      const wheel = { deltaY: -100, ctrlKey: true, clientX: x, clientY: y, cancelable: true, bubbles: true };
+      stage.dispatchEvent(new WheelEvent("wheel", wheel));
+      const running = JSON.parse(window.oxnote.viewer().view_state()).animating;
+      stage.setPointerCapture = () => {};
+      const init = { pointerId: 78, pointerType: "pen", isPrimary: true, clientX: x, clientY: y, pressure: 0.5 };
+      stage.dispatchEvent(new PointerEvent("pointerdown", { ...init, button: 0, buttons: 1, bubbles: true }));
+      const after = JSON.parse(window.oxnote.viewer().view_state()).animating;
+      stage.dispatchEvent(new PointerEvent("pointerup", { ...init, button: 0, buttons: 0, bubbles: true }));
+      delete stage.setPointerCapture;
+      return [running, after];
+    }, [nx, ny]);
+    check(zoomStopped[0] && !zoomStopped[1], `pen down stops a zoom animation (${zoomStopped})`);
+    await takeDowns(navPage);
+    for (let i = 0; i < 50; i++) await cdpWheel(nc, -100, 0);
+    const top = await viewState(navPage);
+    check(Math.abs(top.y + 24) <= 0.1, `scrolling up stops 24 pt above the page (y ${top.y})`);
+    await navPage.close();
+
+    // a touch pan flings on after the finger lifts and comes to rest; with prefers-reduced-motion it stops at the lift
+    // and a notch jumps
+    const flingPage = await start(browser, errors);
+    await pickFolder(flingPage, notebook);
+    await recordDowns(flingPage);
+    const fc = await flingPage.context().newCDPSession(flingPage);
+    const fb = await flingPage.locator("#canvas").boundingBox();
+    const [fx, fy] = [fb.x + fb.width * 0.5, fb.y + fb.height * 0.5];
+    // a pen seen: one finger pans from now on
+    await mouse(fc, "mouseMoved", fx, fy, { pointerType: "pen", buttons: 0, button: "none" });
+    await flingPage.waitForTimeout(400);
+    const flick = async () => {
+      const finger = (type, points) =>
+        fc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+      await finger("touchStart", [[fx, fy + 100]]);
+      for (let i = 1; i <= 20; i++) {
+        await finger("touchMove", [[fx, fy + 100 - i * 10]]);
+        await flingPage.waitForTimeout(8);
+      }
+      await finger("touchEnd", []);
+      return Date.now();
+    };
+    const ended = await flick();
+    const atEnd = await viewState(flingPage);
+    await flingPage.waitForTimeout(Math.max(0, 50 - (Date.now() - ended)));
+    const at50 = await viewState(flingPage);
+    await flingPage.waitForTimeout(Math.max(0, 200 - (Date.now() - ended)));
+    const at200 = await viewState(flingPage);
+    const rest = await settled(flingPage, 4000);
+    check(
+      at50.y > atEnd.y - 0.01 && at200.y > at50.y + 1,
+      `a flung page keeps moving after the finger lifts (y ${atEnd.y} -> ${at50.y} -> ${at200.y})`,
+    );
+    check(!rest.animating && rest.ms <= 2000, `the fling comes to rest within 2 s (${rest.ms} ms, y ${rest.y})`);
+    check((await takeDowns(flingPage)).length === 0, "the finger does not draw");
+    // a cancelled touch pan never flings
+    const finger = (type, points) =>
+      fc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    await finger("touchStart", [[fx, fy + 100]]);
+    for (let i = 1; i <= 12; i++) {
+      await finger("touchMove", [[fx, fy + 100 - i * 10]]);
+      await flingPage.waitForTimeout(8);
+    }
+    await finger("touchCancel", []);
+    const cancel0 = await viewState(flingPage);
+    await flingPage.waitForTimeout(150);
+    const cancel1 = await viewState(flingPage);
+    check(
+      !cancel0.animating && Math.abs(cancel1.y - cancel0.y) < 0.01,
+      `a cancelled touch pan does not fling (y ${cancel0.y} -> ${cancel1.y})`,
+    );
+    // a pinch (two fingers) never flings, even if one finger moves alone before lifting
+    await finger("touchStart", [[fx - 40, fy], [fx + 40, fy]]);
+    for (let i = 1; i <= 8; i++) {
+      await finger("touchMove", [[fx - 40 - i * 4, fy - i * 6], [fx + 40 + i * 4, fy - i * 6]]);
+      await flingPage.waitForTimeout(8);
+    }
+    await finger("touchEnd", [[fx - 72, fy - 48]]);
+    for (let i = 1; i <= 6; i++) {
+      await finger("touchMove", [[fx - 72, fy - 48 - i * 10]]);
+      await flingPage.waitForTimeout(8);
+    }
+    await finger("touchEnd", []);
+    const pinch0 = await viewState(flingPage);
+    check(!pinch0.animating, `a pinch never flings (animating ${pinch0.animating})`);
+    // a pen touching down during a fling stops it immediately
+    await flick();
+    await flingPage.waitForTimeout(40);
+    const midFling = await viewState(flingPage);
+    await mouse(fc, "mousePressed", fx, fy, { pointerType: "pen" });
+    const stoppedFling = await viewState(flingPage);
+    await mouse(fc, "mouseReleased", fx, fy, { pointerType: "pen", buttons: 0 });
+    check(
+      midFling.animating && !stoppedFling.animating,
+      `pen down stops a fling (${midFling.animating} -> ${stoppedFling.animating})`,
+    );
+    await mouse(fc, "mouseMoved", fx, fy, { pointerType: "pen", buttons: 0, button: "none" });
+    await flingPage.waitForTimeout(400);
+    await takeDowns(flingPage);
+    await flingPage.emulateMedia({ reducedMotion: "reduce" });
+    await flingPage.waitForTimeout(100);
+    const beforeReduced = await viewState(flingPage);
+    await flick();
+    const still0 = await viewState(flingPage);
+    await flingPage.waitForTimeout(150);
+    const still1 = await viewState(flingPage);
+    check(
+      still0.y > beforeReduced.y + 10 && !still0.animating && Math.abs(still1.y - still0.y) < 0.01,
+      `with reduced motion the page pans and stops at the lift (y ${beforeReduced.y} -> ${still0.y} -> ${still1.y})`,
+    );
+    const zr = still1.zoom;
+    await fc.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: fx,
+      y: fy,
+      deltaX: 0,
+      deltaY: -100,
+      modifiers: 2,
+    });
+    const jumped = await viewState(flingPage);
+    check(
+      Math.abs(jumped.zoom / zr - 1.2) < 0.012 && !jumped.animating,
+      `with reduced motion a notch jumps to 1.2x (${zr} -> ${jumped.zoom})`,
+    );
+    await flingPage.close();
 
     // a PDF that traps the worker's wasm: the worker restarts, the PDF stays blank, nothing is sent again in a loop
     trapWorker = true;

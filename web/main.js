@@ -303,7 +303,6 @@ const tools = ["hand", "pen", "marker", "eraser", "lasso", "text"];
 
 function setTool(tool) {
   viewer?.set_tool(tool);
-  for (const t of tools) $(`t-${t}`).classList.toggle("on", t === tool);
   $("stage").style.cursor = tool === "hand" ? "grab" : tool === "text" ? "text" : "crosshair";
   afterEdit();
 }
@@ -312,6 +311,9 @@ let tickTimer = null;
 
 function afterEdit() {
   if (!viewer) return;
+  // the eraser while the pen erases, else the selected tool
+  const shown = viewer.shown_tool();
+  for (const t of tools) $(`t-${t}`).classList.toggle("on", t === shown);
   const err = viewer.take_error();
   if (err) status(err);
   if (err && viewer.paused()) showSync(true);
@@ -469,14 +471,14 @@ function touchButton() {
 
 function input() {
   const stage = $("stage");
-  let drag = null;
   let inking = false;
-  // the pointer that started the stroke or hand pan; the router (`viewer.route_*`) keeps others out until it lifts,
-  // lets a pen take over from a palm, and turns fingers into pan and zoom once a pen was seen
+  // the pointer that started the stroke or view drag; the router (`viewer.route_*`) keeps others out until it lifts,
+  // lets a pen take over from a palm, pans with the hand, Ctrl or the middle button, and turns fingers into pan and
+  // zoom once a pen was seen
   let active = null;
-  // a click on the page would take the focus off the text box's input
+  // a click on the page would take the focus off the text box's input; middle-click must not start autoscroll
   stage.addEventListener("mousedown", (e) => {
-    if (viewer?.editing_text()) e.preventDefault();
+    if (viewer?.editing_text() || e.button === 1) e.preventDefault();
   });
   $("touch").onclick = () => {
     viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
@@ -484,45 +486,37 @@ function input() {
   };
   stage.addEventListener("pointerdown", (e) => {
     if (!viewer) return;
+    // a stroke during a fling or zoom draws where it touched
+    viewer.stop_motion();
     const seen = viewer.pen_seen();
-    const route = viewer.route_down(e.pointerId, e.pointerType, ...sample(e).slice(0, 2), e.timeStamp);
+    const [x, y] = sample(e);
+    const route = viewer.route_down(e.pointerId, e.pointerType, x, y, e.timeStamp, e.button, e.ctrlKey || e.metaKey);
     if (seen !== viewer.pen_seen()) saveTouch();
     if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
     if (route === "gesture") return;
     // a palm stroke that landed before the pen is dropped; a mouse stroke ends
     if (route === "cancel" || route === "end") end(route === "cancel");
-    if (viewer.inking() && e.button === 0 && !e.altKey && paused()) return;
     active = { id: e.pointerId, type: e.pointerType };
-    if (viewer?.inking() && e.button === 0 && !e.altKey) {
-      inking = true;
-      const kind = e.pointerType === "pen" && e.buttons & 32 ? "eraser" : e.pointerType;
-      viewer.pointer_down(kind, ...sample(e));
-      afterEdit();
-      return;
-    }
-    drag = { x: e.clientX, y: e.clientY };
+    // `pan`: the router drags the view; a read-only notebook takes no edits (the pen does nothing there)
+    if (route === "pan" || !viewer.editable() || paused()) return;
+    inking = true;
+    const eraser = e.pointerType === "pen" && (e.buttons & 32 || e.button === 5);
+    viewer.pointer_down(eraser ? "eraser" : e.pointerType, ...sample(e));
+    afterEdit();
   });
   stage.addEventListener("pointermove", (e) => {
     if (!viewer) return;
     if (e.pointerType === "pen" && !e.buttons && viewer.pen_hover(e.timeStamp)) saveTouch();
-    const route = viewer.route_move(e.pointerId, ...sample(e).slice(0, 2));
+    const [x, y] = sample(e);
+    const route = viewer.route_move(e.pointerId, x, y, e.timeStamp);
     if (route === "view") redraw();
-    if (route !== "pointer" || e.pointerId !== active?.id) return;
-    if (inking) {
-      for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
-      afterEdit();
-      return;
-    }
-    if (!drag) return;
-    const dpr = window.devicePixelRatio || 1;
-    viewer.pan((e.clientX - drag.x) * dpr, (e.clientY - drag.y) * dpr);
-    drag = { x: e.clientX, y: e.clientY };
-    redraw();
+    if (route !== "pointer" || e.pointerId !== active?.id || !inking) return;
+    for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
+    afterEdit();
   });
   const end = (cancel = false) => {
     active = null;
-    drag = null;
     if (inking) {
       inking = false;
       if (cancel) viewer.pointer_cancel();
@@ -531,7 +525,13 @@ function input() {
     }
   };
   const up = (e) => {
-    if (viewer?.route_up(e.pointerId) === "pointer" && e.pointerId === active?.id) end();
+    const route = viewer?.route_up(e.pointerId, e.timeStamp);
+    if (route === "release") {
+      // only a lifted finger flings, a cancelled one (the browser took the gesture) stops
+      if (e.type === "pointerup") redraw();
+      else viewer.stop_motion();
+    }
+    if (route === "pointer" && e.pointerId === active?.id) end(e.type === "pointercancel");
   };
   stage.addEventListener("pointerleave", (e) => {
     if (e.pointerType === "pen") viewer?.pen_leave();
@@ -547,11 +547,8 @@ function input() {
       e.preventDefault();
       const dpr = window.devicePixelRatio || 1;
       const r = canvas.getBoundingClientRect();
-      if (e.ctrlKey || e.metaKey) {
-        viewer.zoom_at(Math.exp(-e.deltaY / 300), (e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr);
-      } else {
-        viewer.pan(-e.deltaX * dpr, -e.deltaY * dpr);
-      }
+      const [x, y] = [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr];
+      viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, e.ctrlKey || e.metaKey, e.shiftKey, x, y);
       redraw();
     },
     { passive: false },
@@ -634,6 +631,10 @@ async function main() {
   }
   viewer.resize(canvas.width, canvas.height, window.devicePixelRatio || 1);
   viewer.set_device(deviceId());
+  // fling and animated zoom follow the system setting, also when it changes
+  const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  viewer.set_reduced_motion(motion.matches);
+  motion.addEventListener("change", (e) => viewer.set_reduced_motion(e.matches));
   status(`ready | ${viewer.backend()}`);
   startWorker();
   input();

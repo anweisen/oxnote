@@ -10,7 +10,7 @@ Plan: [2026-12-16-m10-canvas-ux.md](../plans/2026-12-16-m10-canvas-ux.md). M10-9
 
 ### M10-1 Continuous zoom
 
-Status: in progress (desktop on main).
+Status: needs check (Windows: W1-W7).
 
 Problem: zoom moves in hard steps. Expected: continuous zoom like OneNote: pinch on touch screens and trackpads,
 Ctrl+wheel with smooth deltas (high-resolution wheel, precision touchpad), anchored at the cursor or pinch centre.
@@ -25,7 +25,7 @@ mouse wheel on Windows and sees no steps.
 
 ### M10-2 Scrolling bounded to the page content
 
-Status: in progress (desktop on main).
+Status: needs check (Windows: W1-W7).
 
 Problem: pan and scroll are unbounded; the page can be moved far away from any content. Expected like OneNote: no
 scrolling above or left of the page origin beyond a small margin; right and down limited to the content extent plus a
@@ -61,8 +61,7 @@ Left: the palm test with the Windows setting off, with "Touch: pan" and "Touch: 
 
 ### M10-6 Pen always writes; tools need no switching between pen and finger
 
-Status: in progress (desktop on main, web and Windows check pending; design decided by the user 2026-12-05, start-mode
-detection included; spec and plan 2026-12-16).
+Status: needs check (Windows: W1-W7).
 
 Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
 finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
@@ -147,7 +146,7 @@ because the canvas does not use tilt or azimuth for width yet (recorded only); s
 
 ### M10-7 Kinetic scrolling after a pan
 
-Status: in progress (desktop on main; priority raised by the user 2026-12-07).
+Status: needs check (Windows: W1-W7).
 
 Report (user, 2026-12-07): scrolling with the finger is not smooth physical scrolling like every iPad app, where the
 page keeps going for a bit after you let go.
@@ -187,7 +186,7 @@ compared with OneNote side by side by the user.
 
 ### M10-11 The toolbar shows the eraser while the pen erases
 
-Status: in progress (desktop on main, web and Windows check pending).
+Status: needs check (Windows: W1-W7).
 
 Report (user, S Pen on Windows, 2026-12-07): holding the pen's side button erases, but the toolbar keeps showing the
 pen tool. Expected: while the pen's eraser (side button or eraser end) is active, the toolbar shows the eraser as the
