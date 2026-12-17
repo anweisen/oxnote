@@ -8,7 +8,7 @@
 //!   index.bin                       notebook state without blocks, written last
 //!   blocks.<hash16>.bin             (block, page) pairs sorted by block
 //!   pages/<page>.<hash16>.bin       blocks, text documents and conflict bookkeeping of one page
-//!   staged/<page>.bin               a changed page moved out of memory before the next snapshot
+//!   staged/<time>-<id>/<page>.bin   a changed page one process moved out of memory before the next snapshot
 //! ```
 #![cfg_attr(
   not(test),

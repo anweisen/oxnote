@@ -231,6 +231,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
+  /// [`Editor::notebook`], never missing a page: a store whose cache cannot be read rebuilds from the logs first.
+  pub fn materialize(&mut self) -> Result<Notebook, EditorError> {
+    Ok(match &mut self.source {
+      Source::Store(s) => s.materialize()?,
+      Source::ReadOnly { state, notebook } => state.materialize(*notebook),
+    })
+  }
+
   /// A block of a page in memory (the open page always is).
   fn loaded(&self, id: BlockId) -> Option<&BlockState> {
     match &self.source {

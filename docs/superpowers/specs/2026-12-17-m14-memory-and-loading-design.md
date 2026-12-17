@@ -182,7 +182,7 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     index.bin                       # committed atomically LAST (~60-150 KiB on P2, < 10 ms)
     blocks.<hash16>.bin             # sorted (BlockId, PageId) pairs, content-addressed by hash
     pages/<page_id>.<hash16>.bin    # per-page blocks + Yrs TextDocs + per-page conflicts
-    staged/<page_id>.bin            # transient spill for dirty evicted pages before write_snapshot
+    staged/<time>-<id>/<page_id>.bin # one process's spill of dirty evicted pages before write_snapshot
   ```
   - Every binary file opens with a 4-byte magic (`OXNI`, `OXNB`, `OXNP`) and `u32` format (`SNAPSHOT_FORMAT = 4`) and
     ends with a 32-byte `ContentHash` (SHA-256 over the payload).
@@ -196,7 +196,11 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     (naming `blocks.<hash16>.bin`).
   - **Every page load verifies `ContentHash::of(bytes) == index.page_hashes[&page_id]`** (in addition to the trailing
     checksum and strict decode). Any missing file, hash mismatch, or parse failure logs a warning and falls back to
-    `replay_all()`, so a corrupt or partial file never silently loses data or panics.
+    `replay_all()`, so a corrupt or partial file never silently loses data or panics. `&self` reads cannot rebuild:
+    `Store::notebook(&self)` shows such a page without blocks and adds a warning; callers that need the whole notebook
+    (CLI, desktop and web load paths) use `Store::materialize(&mut self) -> Result<Notebook, StoreError>`, which
+    rebuilds first (review round 1, 2026-12-17). If a page this process spilled during a replay does not read back,
+    the replay starts over with every page kept in memory for the rest of the session.
   - **`pages/<page_id>.<hash16>.bin`:** Only written for non-empty pages (`!PageState::empty`). Hand-written
     little-endian encoding: block count, then per block: `BlockId` (16 B), `pos` (len + UTF-8), `position` (8 B),
     optional `size`, optional `anchor`, content tag:
@@ -206,19 +210,23 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     - Followed by length-prefixed JSON of per-page `SavedTextDocs` and per-page `PageConflicts` (`fields`, `texts`,
       `writes` for blocks of that page).
   - **`blocks.<hash16>.bin`:** Sorted array of `[u8; 32]` (`BlockId` + `PageId`) entries. Not kept in RAM during normal
-    browsing; binary-searched / read only when a remote op in `Store::refresh()` or an undo/redo step targets a
-    `BlockId` not present in currently loaded pages. **Important M6 invariant:** entries for blocks on deleted pages are
+    browsing; read only when a remote op in `Store::refresh()`, an undo/redo step or a local `CreateBlock` targets a
+    `BlockId` not present in currently loaded pages, then kept until the next `write_snapshot()` or rebuild (it does
+    not change in between; 32 B per block). **Important M6 invariant:** entries for blocks on deleted pages are
     KEPT in `blocks.<hash16>.bin` (and recorded even when `CreateBlock` lands on an already-deleted page); an entry is
     removed only on `Op::DeleteBlock`.
   - **Dirty eviction and atomic commit order:**
     - When a dirty page is evicted from the in-memory LRU before `write_snapshot()`, it spills to
-      `v4/<device>/staged/<page_id>.bin` (recorded in `Store::staged_pages: HashMap<PageId, ContentHash>`), never
-      modifying committed `pages/<page_id>.<hash16>.bin` files. Reading that page back before `write_snapshot()` loads
-      from `staged/<page_id>.bin` and verifies its hash.
+      `v4/<device>/staged/<time>-<id>/<page_id>.bin` (recorded in `Store::staged_pages: HashMap<PageId, ContentHash>`),
+      never modifying committed `pages/<page_id>.<hash16>.bin` files. Reading that page back before `write_snapshot()`
+      loads from the staged file and verifies its hash. Every process (desktop, `oxnote` CLI reads as the nil device)
+      has its own `<time>-<id>` folder, removed when its store is dropped, so processes sharing a device's cache never
+      overwrite each other's pages.
     - `Store::write_snapshot()` writes every dirty/staged page to its new content-addressed
       `v4/<device>/pages/<page_id>.<new_hash16>.bin`, writes `v4/<device>/blocks.<new_hash16>.bin`, then atomically
       `replace`s `v4/<device>/index.bin` LAST. Only AFTER `index.bin` commits does it remove superseded
-      `pages/<page_id>.<old_hash16>.bin`, old `blocks.<old_hash16>.bin`, and `staged/` files.
+      `pages/<page_id>.<old_hash16>.bin`, old `blocks.<old_hash16>.bin`, its own staged folder's files, and other
+      `staged/` folders older than 7 days (left by a crash) or not named `<time>-<id>`.
     - A crash before `index.bin` commits leaves the previous committed snapshot 100 % intact and self-consistent; a
       crash after `index.bin` commits leaves the new snapshot 100 % intact (orphan blobs cleaned on the next
       `write_snapshot()`).
@@ -267,7 +275,9 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     evicted pages); `Editor::run_strokes` resolves `page = block_page(block)` and ensures `page` is loaded before
     checking `self.stroke_of(block, id)`.
   - `editor/pdf.rs` `&self` queries (`placements`, `origin_on`, `rect_on`, `annotation_layer`, `last_stroke`) iterate
-    only `meta().pages` where `ps.has_pdf()` and read each PDF page via `read_page(page_id)`.
+    only `meta().pages` where `ps.has_pdf()` and read each PDF page via `read_page(page_id)`. So `PdfPage` blocks on
+    deleted pages are no longer placements: replacing or deleting PDF pages changes the document but leaves those
+    hidden blocks as they are (before M14 they were moved and updated too).
   - Adds `Editor::index(&self) -> NotebookIndex`, `Editor::meta(&self) -> &MetaState`, `Editor::without_store_owned`
     (moves `Notebook` into `Source::ReadOnly` with zero clone), and async prefetch hooks (`prefetch_page_spec` +
     `insert_prefetched_page`).

@@ -29,10 +29,8 @@ pub fn load(path: &Path, cache: bool) -> Result<Loaded> {
     let notebook = notebook_id_in(&storage).with_context(opening)?;
     // reading never writes, so no device id is needed
     return match device::snapshot_dir(notebook).filter(|_| cache) {
-      Some(dir) => Ok(loaded(
-        Store::open_with_cache(storage, FsStorage::new(dir), Uuid::nil()).with_context(opening)?,
-      )),
-      None => Ok(loaded(Store::open(storage, Uuid::nil()).with_context(opening)?)),
+      Some(dir) => loaded(Store::open_with_cache(storage, FsStorage::new(dir), Uuid::nil()).with_context(opening)?),
+      None => loaded(Store::open(storage, Uuid::nil()).with_context(opening)?),
     };
   }
   let import = import_path(path).with_context(|| format!("importing {}", path.display()))?;
@@ -43,10 +41,10 @@ pub fn load(path: &Path, cache: bool) -> Result<Loaded> {
   })
 }
 
-fn loaded<C: Storage + 'static>(store: Store<FsStorage, C>) -> Loaded {
-  Loaded {
-    notebook: store.notebook(),
+fn loaded<C: Storage + 'static>(mut store: Store<FsStorage, C>) -> Result<Loaded> {
+  Ok(Loaded {
+    notebook: store.materialize()?,
     warnings: store.warnings().iter().map(ToString::to_string).collect(),
     assets: Box::new(store),
-  }
+  })
 }

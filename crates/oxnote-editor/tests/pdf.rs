@@ -555,3 +555,54 @@ fn pdf_replace_works_on_unloaded_pdf_page() {
   assert_eq!(ours.len(), 10);
   assert_eq!(ours, theirs);
 }
+
+#[test]
+fn pdf_page_blocks_on_a_deleted_page_are_left_alone() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let deleted = ed.page_id().unwrap();
+  let section = ed.meta().pages[&deleted].section;
+  let other = PageId::new();
+  ed.store_mut()
+    .unwrap()
+    .apply(
+      vec![
+        Op::CreatePage {
+          id: other,
+          section,
+          pos: "b0".into(),
+          title: "Q".into(),
+          level: 0,
+          created_ms: None,
+          modified_ms: None,
+          author: None,
+          background: None,
+        },
+        Op::DeletePage { id: deleted },
+      ],
+      1,
+    )
+    .unwrap();
+  ed.open_page(other).unwrap();
+  let hidden = |ed: &Editor<MemoryStorage>| {
+    let mut blocks: Vec<Block> = ed
+      .store()
+      .unwrap()
+      .blocks()
+      .unwrap()
+      .into_iter()
+      .map(|b| b.block)
+      .filter(|b| matches!(b.content, BlockContent::PdfPage(_)))
+      .collect();
+    blocks.sort_by_key(|b| b.id);
+    blocks
+  };
+  let before = hidden(&ed);
+  assert_eq!(before.len(), 12);
+  // deleting and replacing pages of the document changes only the document, not the blocks of the deleted page
+  ed.delete_pdf_pages(doc, 0..2).unwrap();
+  let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+  ed.apply_replace(&plan, true).unwrap();
+  assert_eq!(hidden(&ed), before);
+  reopen_equal(&ed);
+}

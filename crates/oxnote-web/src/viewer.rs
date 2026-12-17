@@ -222,8 +222,8 @@ impl Viewer {
   /// Opens the added files and shows the first page; returns the tree as JSON (`[{depth, label, page}]`).
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
-    let opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id).map_err(js_err)?;
-    let (rows, pages) = tree(&opened.editor.notebook());
+    let mut opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id).map_err(js_err)?;
+    let (rows, pages) = tree(&opened.editor.materialize().map_err(js_err)?);
     self.opened = Some(opened);
     self.pages = pages;
     self.pdf = TileRenderer::default();

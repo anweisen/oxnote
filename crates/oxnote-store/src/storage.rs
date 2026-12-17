@@ -24,7 +24,7 @@ pub trait Storage {
   fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
   /// Move a file, replacing `to` if it exists.
   fn rename(&mut self, from: &str, to: &str) -> io::Result<()>;
-  /// Delete a file; deleting a missing file is not an error.
+  /// Delete a file or an empty folder; deleting a missing one is not an error.
   fn remove(&mut self, path: &str) -> io::Result<()>;
 }
 
@@ -249,7 +249,11 @@ mod fs {
     }
 
     fn remove(&mut self, path: &str) -> io::Result<()> {
-      none_if_missing(fs::remove_file(self.path(path)?)).map(|_| ())
+      let path = self.path(path)?;
+      if path.is_dir() {
+        return none_if_missing(fs::remove_dir(path)).map(|_| ());
+      }
+      none_if_missing(fs::remove_file(path)).map(|_| ())
     }
   }
 }

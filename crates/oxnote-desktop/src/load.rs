@@ -38,9 +38,9 @@ pub fn is_store(path: &Path) -> bool {
 pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
   if is_store(path) {
     let device = oxnote_store::local::device_id().context("reading or creating this device's id")?;
-    let store = Store::open(FsStorage::new(path), device).with_context(|| format!("opening {}", path.display()))?;
+    let mut store = Store::open(FsStorage::new(path), device).with_context(|| format!("opening {}", path.display()))?;
     let loaded = Loaded {
-      notebook: store.notebook(),
+      notebook: store.materialize()?,
       warnings: store.warnings().iter().map(ToString::to_string).collect(),
       assets: Box::new(FolderAssets(path.to_path_buf())),
     };
