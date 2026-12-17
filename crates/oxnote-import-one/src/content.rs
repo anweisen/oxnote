@@ -483,13 +483,17 @@ fn runs(text: &RichText) -> Vec<TextRun> {
 
 /// Printout pages (`DisplayedPageNumber` set) carry a 0.72 pt (0.01 in) border per side in OneNote's layout,
 /// adding 1.44 pt (0.04 half inches) to both width and height on top of `LayoutMaxWidth`/`LayoutMaxHeight`.
+/// oxnote enlarges the image box by this amount rather than drawing a separate frame (scaling the bitmap ~0.3 %,
+/// below 1 px at 100 % zoom).
 const PRINTOUT_BORDER_PT: f32 = 1.44;
 
 /// Size an image is shown at, from OneNote's half-inch values: the `layout` box when there is one, else the
 /// picture's natural size (its pixels at the image's dpi, or at 96 dpi). Printout pages (`printout = true`,
-/// `DisplayedPageNumber` set) add [`PRINTOUT_BORDER_PT`] per axis to match OneNote's page XML. Checked against
-/// OneNote's COM page XML on a real notebook (all 348 page-level images exact: 201 printout pages +1.44 pt,
-/// 111 user-resized and 36 unresized non-printout images unchanged) and the public sample.
+/// `DisplayedPageNumber` set) enlarge the box by [`PRINTOUT_BORDER_PT`] per axis to match OneNote's page XML.
+/// Checked against OneNote's COM page XML on a real notebook (all 348 page-level images exact: 201 printout pages
+/// +1.44 pt, 111 user-resized and 36 unresized non-printout images unchanged) and the public sample. User-resized
+/// printouts are unmeasured: `onenote_parser` parses `IsLayoutSizeSetByUser` (`0x08001CBD`) internally but does not
+/// expose it on `Image`, so they cannot be distinguished yet.
 fn display_size(picture: Option<(f32, f32)>, layout: Option<(f32, f32)>, printout: bool) -> Option<Size> {
   let ok = |(w, h): (f32, f32)| (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
   let (w, h) = layout.and_then(ok).or(picture.and_then(ok))?;

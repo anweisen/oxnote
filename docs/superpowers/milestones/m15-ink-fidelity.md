@@ -48,21 +48,32 @@ found a difference. Verify: oracle comparison of ramps and dots; unit tests for 
 
 ### M15-4 Images not matched by position against OneNote
 
-Status: done (2026-12-17), the laptop re-runs W5 in Task 10. Moved from M9-4.
+Status: fixed for P2 and the public sample (`5190357`); open until the Task 10 W5 run on P1. Moved from M9-4.
 
-W5 on P2 (2026-12-16, OneNote COM page XML vs `oxnote probe`, 348 page-level images): every position matches OneNote
-exactly (< 0.01 pt; the 8 unmatched images of M9-1 did not reproduce). On sizes, 201 of 348 images are exactly 1.44 pt
-(0.04 half inches = 0.02 in, i.e. 0.72 pt per side) larger in OneNote in both width and height, and the other 147 match
-exactly (111 user-resized, 34 auto-fit to width 360 or height 468, and 2 unresized images smaller than the auto-fit
-box). Checking the `.one` properties shows those 201 are exactly the printout images (`DisplayedPageNumber` `0x14003480`
-set, exposed by `onenote_parser` as `Image::displayed_page_number()`). The public sample (`testdata/onenote-rs/New
-Section Group`, Test Page 3, `DisplayedPageNumber = 1`, layout 12.395833 x 17.541666 half inches = 446.25 x 631.5 pt ->
-OneNote 447.69 x 632.94 pt; the earlier 2026-12-14 note had inverted the sign) and the M9-1 printout scan (595.32 x
-841.92 pt -> OneNote 596.8 x 843.4 pt) follow the same +1.44 pt printout border rule. `display_size` in
-`oxnote-import-one/src/content.rs` now adds 1.44 pt per axis when `displayed_page_number().is_some()`, unit and fixture
-tests cover it, probe snapshots are updated, and `real:New Section Group/oxnote@onenote` is removed from
-`tools/onenote-harness/known-failures.json`. Open edge case for Task 10 if a user-resized printout is ever checked: P2
-has no user-resized printouts (`IsLayoutSizeSetByUser` is not exposed by `onenote_parser`).
+W5 on P2 (2026-12-16, OneNote COM page XML vs `oxnote probe`, 348 page-level images): every position on P2 matches
+OneNote (< 0.01 pt). P1 has no W5 run yet, so the 8 earlier M9-1 unmatched images (which were on P1/P2) are checked
+for P2 only so far. On P2 sizes, 201 of 348 images are exactly 1.44 pt (0.04 half inches = 0.02 in, i.e. 0.72 pt per
+side) larger in OneNote in both width and height, and the other 147 match exactly (111 user-resized, 34 auto-fit to
+width 360 or height 468, and 2 unresized images smaller than the auto-fit box). Checking the `.one` properties shows
+those 201 are exactly the printout images (`DisplayedPageNumber` `0x14003480` set, exposed by `onenote_parser` as
+`Image::displayed_page_number()`). The 2026-12-16 W5 re-check also corrected the earlier 2026-12-14 reading of the
+public sample (`testdata/onenote-rs/New Section Group`, Test Page 3, `DisplayedPageNumber = 1`, layout 12.395833 x
+17.541666 half inches = 446.25 x 631.5 pt): the harness diff prints `expected <OneNote>, nearest <oxnote>`, so
+OneNote's size is 447.69 x 632.94 pt (+1.44 pt, not 444.81 x 630.06 pt), matching the M9-1 printout scan (595.32 x
+841.92 pt -> OneNote 596.8 x 843.4 pt). `display_size` in `oxnote-import-one/src/content.rs` now adds 1.44 pt per axis
+when `displayed_page_number().is_some()` (enlarging the box; printout images inside outlines, 5 on P2, take the same
+path and are unverified because the harness compares page-level `image_rects` only), unit and fixture tests cover it,
+probe snapshots are updated, and `real:New Section Group/oxnote@onenote` is removed from
+`tools/onenote-harness/known-failures.json`. No synthetic case was added under `tools/onenote-harness/cases/`:
+OfficeIMO does not write `DisplayedPageNumber` (and its sections lack an original author for `onenote_parser`), so
+`real:New Section Group` under `--onenote` is the substitute covering the printout rule.
+
+Deciding check for Task 10 (P1 W5 and `real "testdata/onenote-rs/New Section Group" --onenote`): P2 has 0 user-resized
+printouts, so P2 cannot tell "printout" from "printout not resized by the user". P1 has 15 printouts with
+`IsLayoutSizeSetByUser` set (10 at the unbordered 595.32 x 841.92 pt with `picture = None`, 5 resized). Those 15 now
+get +1.44 pt unverified because `onenote_parser` parses `IsLayoutSizeSetByUser` (`0x08001CBD`) internally but does not
+expose it on `Image`. If OneNote drops the 0.72 pt border once a printout is resized, those 15 would be 1.44 pt off
+(past the harness's 1 pt tolerance) and would need `is_layout_size_set_by_user` exposed upstream in `onenote_parser`.
 
 ### M15-5 Page backgrounds imported from .one
 
