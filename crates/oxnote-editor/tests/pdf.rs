@@ -6,7 +6,8 @@ use oxnote_core::{
 };
 use oxnote_editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PdfInsert, PointerKind, Sample};
 use oxnote_pdf::testpdf;
-use oxnote_store::{MemoryStorage, Op, Store};
+use oxnote_store::{MemoryStorage, Op, Storage, Store};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 const DEVICE: Uuid = Uuid::from_u128(1);
@@ -53,7 +54,7 @@ fn draw(ed: &mut Editor<MemoryStorage>, pts: &[(f32, f32)]) {
   ed.pointer_up().unwrap();
 }
 
-fn reopen_equal(ed: &Editor<MemoryStorage>) {
+fn reopen_equal<C: Storage>(ed: &Editor<MemoryStorage, C>) {
   let store = ed.store().unwrap();
   assert_eq!(
     Store::open(store.storage().clone(), DEVICE).unwrap().notebook(),
@@ -666,12 +667,26 @@ fn adoption_moves_loose_ink_once_when_a_rebuild_moves_pages_out() {
   bytes[mid] ^= 0x40;
   cache.put(&path, bytes);
 
+  let reads = Arc::new(Mutex::new(Vec::new()));
+  let cache = Logged {
+    inner: cache,
+    reads: reads.clone(),
+  };
   let mut reopened = Store::open_with_cache(store.storage().clone(), cache, DEVICE).unwrap();
   reopened.set_page_cache_budget(0);
   let mut ed = Editor::new(reopened);
   ed.open_page(p0).unwrap();
+  reads.lock().unwrap().clear();
   ed.delete_pdf_pages(doc, 0..1).unwrap();
   assert!(!ed.store().unwrap().cache_warm(), "the damaged page rebuilt the store");
+  // p1: loaded, moved out by the rebuild, read once for the command, loaded again to apply its changes
+  let p1_reads = reads
+    .lock()
+    .unwrap()
+    .iter()
+    .filter(|r| r.contains(&p1.0.to_string()))
+    .count();
+  assert!(p1_reads <= 3, "{p1_reads} reads of p1");
   let strokes: Vec<(bool, usize)> = ed
     .store()
     .unwrap()
@@ -688,4 +703,39 @@ fn adoption_moves_loose_ink_once_when_a_rebuild_moves_pages_out() {
   assert_eq!(strokes.iter().map(|s| s.1).sum::<usize>(), 1, "{strokes:?}");
   assert!(strokes.iter().all(|(anchored, n)| *anchored || *n == 0), "{strokes:?}");
   reopen_equal(&ed);
+}
+
+/// A cache that logs what is read from it.
+#[derive(Clone)]
+struct Logged {
+  inner: MemoryStorage,
+  reads: Arc<Mutex<Vec<String>>>,
+}
+
+impl Storage for Logged {
+  fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> std::io::Result<Option<Vec<u8>>> {
+    self.reads.lock().unwrap().push(path.to_string());
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> std::io::Result<Option<u64>> {
+    self.inner.len(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.append(path, data)
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> std::io::Result<()> {
+    self.inner.remove(path)
+  }
 }

@@ -1,6 +1,7 @@
 //! PDF documents in the editing session: insert, replace with a newer version, delete page ranges, and annotation
 //! layers anchored to PDF pages. Design: `docs/superpowers/specs/2026-12-04-m5-pdf-design.md`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -12,7 +13,7 @@ use oxnote_pdf::{PdfError, PdfFile, ReplacePlan};
 use oxnote_store::state::PageData;
 use oxnote_store::{Op, key_between};
 
-use super::{Editor, EditorError, Source};
+use super::{Editor, EditorError, Source, removals_of};
 use crate::change::{Change, Placed};
 use crate::geom;
 use oxnote_store::Storage;
@@ -136,20 +137,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Every visible `PdfPage` block of `document` on a page of the notebook, by logical page (the first block if a
-  /// page is placed twice). Pages not in memory are read from the store's cache.
-  fn placements(&self, document: DocumentId) -> Result<HashMap<PdfPageId, Placement>, EditorError> {
+  /// page is placed twice), among `pages` (every page that may show it, read once by the caller).
+  fn placements(&self, document: DocumentId, pages: &PagesRead<'_>) -> HashMap<PdfPageId, Placement> {
     let doc = self.document(document);
-    let mut pages: Vec<PageId> = self
-      .meta()
-      .pages
-      .iter()
-      .filter(|(_, ps)| ps.has_pdf())
-      .map(|(id, _)| *id)
-      .collect();
-    pages.sort_unstable();
+    let mut ids: Vec<PageId> = pages.keys().copied().collect();
+    ids.sort_unstable();
     let mut out: HashMap<PdfPageId, Placement> = HashMap::new();
-    for page in pages {
-      let Some(data) = self.read_page(page)? else { continue };
+    for page in ids {
+      let Some(data) = pages.get(&page) else { continue };
       let mut all: Vec<(&str, BlockId)> = data
         .blocks
         .iter()
@@ -173,53 +168,55 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         });
       }
     }
-    Ok(out)
+    out
   }
 
-  /// Origin of a block in page coordinates, resolved over all blocks of its page (also off the open page).
-  fn origin_on(&self, page: PageId, block: BlockId) -> Result<Point, EditorError> {
-    let Some(data) = self.read_page(page)? else {
-      return Ok(Point::ZERO);
-    };
-    let blocks: Vec<&Block> = data.blocks.values().map(|b| &b.block).collect();
-    Ok(geom::origins(&blocks).get(&block).copied().unwrap_or(Point::ZERO))
-  }
-
-  fn rect_on(&self, page: PageId, block: BlockId) -> Result<Option<Rect>, EditorError> {
+  /// Rect of `block` on `page` (blocks `data`, origins `origins`).
+  fn rect_in(&self, page: PageId, data: &PageData, origins: &HashMap<BlockId, Point>, block: BlockId) -> Option<Rect> {
     if Some(page) == self.page
       && let Some(r) = self.bounds.get(&block)
     {
-      return Ok(Some(*r));
+      return Some(*r);
     }
-    let Some(b) = self.read_block(block)? else {
-      return Ok(None);
-    };
-    let b = b.into_owned().block;
-    let origin = self.origin_on(page, block)?;
-    Ok(Some(match &b.content {
+    let b = &data.blocks.get(&block)?.block;
+    let origin = origins.get(&block).copied().unwrap_or(Point::ZERO);
+    Some(match &b.content {
       BlockContent::PdfPage(p) => {
         let size = p.size.or(b.size).unwrap_or(DEFAULT_PAGE);
         Rect::new(origin.x, origin.y, size.width, size.height)
       }
-      _ => geom::estimate(&b, origin),
-    }))
+      _ => geom::estimate(b, origin),
+    })
   }
 
   /// The ink block on `on` with `anchor` (a PDF page or a PDF page block), if any.
   fn annotation_layer(&self, on: PageId, anchor: Anchor) -> Result<Option<BlockId>, EditorError> {
-    let Some(data) = self.read_page(on)? else {
-      return Ok(None);
-    };
-    let mut layers: Vec<(&str, BlockId)> = data
-      .blocks
-      .iter()
-      .filter(|(_, b)| b.block.anchor == Some(anchor) && matches!(b.block.content, BlockContent::Ink(_)))
-      .map(|(id, b)| (b.pos.as_str(), *id))
-      .collect();
-    layers.sort_unstable();
-    Ok(layers.first().map(|(_, id)| *id))
+    Ok(self.read_page(on)?.and_then(|data| layer_in(&data, anchor)))
   }
+}
 
+/// The ink block of a page with `anchor`, if any.
+fn layer_in(data: &PageData, anchor: Anchor) -> Option<BlockId> {
+  let mut layers: Vec<(&str, BlockId)> = data
+    .blocks
+    .iter()
+    .filter(|(_, b)| b.block.anchor == Some(anchor) && matches!(b.block.content, BlockContent::Ink(_)))
+    .map(|(id, b)| (b.pos.as_str(), *id))
+    .collect();
+  layers.sort_unstable();
+  layers.first().map(|(_, id)| *id)
+}
+
+/// Origin of every block of a page in page coordinates.
+fn origins_in(data: &PageData) -> HashMap<BlockId, Point> {
+  let blocks: Vec<&Block> = data.blocks.values().map(|b| &b.block).collect();
+  geom::origins(&blocks)
+}
+
+/// Pages read for one command, so a page not in memory is read from the cache once.
+type PagesRead<'a> = HashMap<PageId, Cow<'a, PageData>>;
+
+impl<S: Storage, C: Storage> Editor<S, C> {
   fn last_stroke(&self, block: BlockId) -> Result<Option<oxnote_core::StrokeId>, EditorError> {
     Ok(match self.read_block(block)?.as_deref().map(|b| &b.block.content) {
       Some(BlockContent::Ink(ink)) => ink.strokes.last().map(|s| s.id),
@@ -516,12 +513,25 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       .map(|(id, _)| *id)
       .collect();
     pdf_pages.sort_unstable();
-    for page in pdf_pages {
+    for &page in &pdf_pages {
       self.load_page(page)?;
     }
-    let before = self.placements(doc.id)?;
+    // a rebuild while loading may have moved some out again: read those once
     let mut keys = HashMap::new();
-    let mut changes = self.adoption(&before, &mut keys)?;
+    let (before, mut changes) = {
+      let mut pages: PagesRead<'_> = HashMap::new();
+      for &page in &pdf_pages {
+        if let Some(d) = self.read_page(page)? {
+          if let Some(top) = d.blocks.values().map(|b| b.pos.as_str()).max() {
+            keys.insert(page, top.to_string());
+          }
+          pages.insert(page, d);
+        }
+      }
+      let before = self.placements(doc.id, &pages);
+      let changes = self.adoption(&before, &pages, &mut keys)?;
+      (before, changes)
+    };
     changes.push(Change::Document {
       id: doc.id,
       from: self.document(doc.id).cloned(),
@@ -649,13 +659,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn adoption(
     &self,
     placements: &HashMap<PdfPageId, Placement>,
+    read: &PagesRead<'_>,
     keys: &mut HashMap<PageId, String>,
   ) -> Result<Vec<Change>, EditorError> {
     let mut changes = Vec::new();
+    let origins: HashMap<PageId, HashMap<BlockId, Point>> = read.iter().map(|(p, d)| (*p, origins_in(d))).collect();
     let mut by_page: HashMap<PageId, Vec<(&Placement, Rect, Point)>> = HashMap::new();
     for pl in placements.values() {
-      if let Some(rect) = self.rect_on(pl.page, pl.block)? {
-        let origin = self.origin_on(pl.page, pl.block)?;
+      let (Some(data), Some(o)) = (read.get(&pl.page), origins.get(&pl.page)) else {
+        continue;
+      };
+      if let Some(rect) = self.rect_in(pl.page, data, o, pl.block) {
+        let origin = o.get(&pl.block).copied().unwrap_or(Point::ZERO);
         by_page.entry(pl.page).or_default().push((pl, rect, origin));
       }
     }
@@ -670,8 +685,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           .find(|(_, t, _)| inside(t, r))
           .map(|(pl, _, origin)| (pl.pdf_ref(), *origin))
       };
-      let Some(data) = self.read_page(on)? else { continue };
-      let hidden = self.hidden_of(&data);
+      let (Some(data), Some(page_origins)) = (read.get(&on), origins.get(&on)) else {
+        continue;
+      };
+      let hidden = self.hidden_of(data);
       let mut loose: Vec<(&str, BlockId)> = data
         .blocks
         .iter()
@@ -687,7 +704,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let Some(block) = data.blocks.get(&id).map(|b| &b.block) else {
           continue;
         };
-        let origin = self.origin_on(on, id)?;
+        let origin = page_origins.get(&id).copied().unwrap_or(Point::ZERO);
         match &block.content {
           BlockContent::Ink(ink) => {
             let moving: Vec<(&Stroke, PdfPageRef, Point)> = ink
@@ -707,13 +724,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             if moving.is_empty() {
               continue;
             }
-            let ids: Vec<(BlockId, StrokeId)> = moving.iter().map(|(s, ..)| (id, s.id)).collect();
-            changes.extend(self.removals(&ids)?);
+            let gone: HashSet<StrokeId> = moving.iter().map(|(s, ..)| s.id).collect();
+            changes.extend(removals_of(id, ink, &gone));
             for (s, page_ref, page_origin) in moving {
               let (layer, last) = match layers.get(&page_ref) {
                 Some(l) => *l,
-                None => match self.annotation_layer(on, Anchor::PdfPage { page: page_ref })? {
-                  Some(l) => (l, self.last_stroke(l)?),
+                None => match layer_in(data, Anchor::PdfPage { page: page_ref }) {
+                  Some(l) => (l, last_stroke_in(data, l)),
                   None => {
                     let mut layer = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
                     layer.anchor = Some(Anchor::PdfPage { page: page_ref });
@@ -747,7 +764,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             }
           }
           BlockContent::Text(_) | BlockContent::Image(_) | BlockContent::File(_) => {
-            let Some(rect) = self.rect_on(on, id)? else { continue };
+            let Some(rect) = self.rect_in(on, data, page_origins, id) else {
+              continue;
+            };
             let Some((page_ref, page_origin)) = target_of(&rect) else {
               continue;
             };
@@ -785,5 +804,12 @@ impl Placement {
 
   fn pdf_page(&self) -> PdfPageId {
     self.pdf_ref().page
+  }
+}
+
+fn last_stroke_in(data: &PageData, block: BlockId) -> Option<StrokeId> {
+  match &data.blocks.get(&block)?.block.content {
+    BlockContent::Ink(ink) => ink.strokes.last().map(|s| s.id),
+    _ => None,
   }
 }

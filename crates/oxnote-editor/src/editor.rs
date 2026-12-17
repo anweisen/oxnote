@@ -1140,23 +1140,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let mut out = Vec::new();
     for b in blocks {
       let Some(state) = self.read_block(b)? else { continue };
-      let BlockContent::Ink(ink) = &state.block.content else {
-        continue;
-      };
-      let gone = &by_block[&b];
-      let mut anchor = None;
-      for s in &ink.strokes {
-        if gone.contains(&s.id) {
-          out.push(Change::Stroke {
-            block: b,
-            id: s.id,
-            from: Some(s.clone()),
-            to: None,
-            anchor,
-          });
-        } else {
-          anchor = Some(s.id);
-        }
+      if let BlockContent::Ink(ink) = &state.block.content {
+        out.extend(removals_of(b, ink, &by_block[&b]));
       }
     }
     Ok(out)
@@ -1694,6 +1679,26 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       notebook: id,
     })
   }
+}
+
+/// Removal changes for the strokes `gone` of ink block `block`, each anchored to its nearest neighbour that stays.
+pub(crate) fn removals_of(block: BlockId, ink: &InkContent, gone: &HashSet<StrokeId>) -> Vec<Change> {
+  let mut out = Vec::new();
+  let mut anchor = None;
+  for s in &ink.strokes {
+    if gone.contains(&s.id) {
+      out.push(Change::Stroke {
+        block,
+        id: s.id,
+        from: Some(s.clone()),
+        to: None,
+        anchor,
+      });
+    } else {
+      anchor = Some(s.id);
+    }
+  }
+  out
 }
 
 #[cfg(test)]

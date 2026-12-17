@@ -512,8 +512,20 @@ fn own_log_healing_during_a_rebuild_continues_the_log() {
 type Pages = Vec<(PageId, BlockId)>;
 
 fn damaged_small_notebook() -> (Store<MemoryStorage>, Pages, Store<MemoryStorage, Faulty>) {
+  damaged_notebook(0)
+}
+
+/// [`damaged_small_notebook`] with `filler` later ops, so a replay moves the damaged page out on the way.
+fn damaged_notebook(filler: usize) -> (Store<MemoryStorage>, Pages, Store<MemoryStorage, Faulty>) {
   let mut a = replica(device(1));
   let pages = ink_pages(&mut a, 5);
+  if filler > 0 {
+    let s = a.meta().pages[&pages[0].0].section;
+    let ops = (0..filler)
+      .map(|i| create_page(PageId::new(), s, &format!("b{i:04}"), "filler"))
+      .collect();
+    a.apply(ops, 2).unwrap();
+  }
   a.write_snapshot().unwrap();
   let mut inner = a.cache().unwrap().clone();
   let bad = page_file(&inner, pages[1].0);
@@ -706,4 +718,21 @@ fn staged_files_removed_by_another_process_are_rebuilt() {
   b.write_snapshot().unwrap();
   drop(b);
   std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn large_notebook_with_damaged_staged_files_keeps_working() {
+  let (a, pages, mut b) = damaged_notebook(600);
+  b.load_page(pages[1].0).unwrap();
+  assert_eq!(
+    b.page_data(pages[1].0).unwrap().blocks,
+    a.read_page(pages[1].0).unwrap().unwrap().blocks
+  );
+
+  let (_, pages, mut b) = damaged_notebook(600);
+  assert_eq!(b.load_block(pages[1].1).unwrap(), Some(pages[1].0));
+
+  let (a, _, mut b) = damaged_notebook(600);
+  assert_eq!(b.materialize().unwrap(), a.notebook());
+  assert_eq!(b.materialize().unwrap(), a.notebook());
 }

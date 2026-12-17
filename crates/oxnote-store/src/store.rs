@@ -370,6 +370,8 @@ fn staged_is_stale<C: Storage>(cache: &C, dir: &str, name: &str, now: u64) -> bo
     true => cache.modified_secs(&path).ok().flatten(),
     false => times.filter_map(|f| cache.modified_secs(&f).ok().flatten()).max(),
   };
+  // files gone while listing: the folder's own time says when
+  let newest = newest.or_else(|| cache.modified_secs(&path).ok().flatten());
   now.saturating_sub(newest.unwrap_or(started)) > STALE_STAGED_SECS
 }
 
@@ -511,7 +513,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       placeholders: self.placeholders,
       pages,
       read_failures: self.read_failures,
-      staged_damaged: self.staged_damaged,
+      staged_damaged: AtomicBool::new(false),
     }
   }
 
@@ -614,15 +616,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// The whole notebook, never missing a page: a cache file that cannot be read rebuilds the store from the logs
   /// first.
   pub fn materialize(&mut self) -> Result<Notebook, StoreError> {
-    match self.try_materialize() {
-      Err(msg) if !self.pages.rebuilding => {
-        self.cache_failed(&msg)?;
-        let notebook = self.try_materialize().map_err(StoreError::Cache)?;
-        self.evict_to(self.pages.budget);
-        Ok(notebook)
-      }
-      r => r.map_err(StoreError::Cache),
+    let (notebook, rebuilt) = self.rebuilding_on_cache_error(|s| s.try_materialize().map_err(StoreError::Cache))?;
+    if rebuilt {
+      self.evict_to(self.pages.budget);
     }
+    Ok(notebook)
   }
 
   fn try_materialize(&self) -> Result<Notebook, String> {
@@ -756,13 +754,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Loads the page of `block` and returns it.
   pub fn load_block(&mut self, block: BlockId) -> Result<Option<PageId>, StoreError> {
-    let page = match self.resolve_block(block) {
-      Err(StoreError::Cache(msg)) if !self.pages.rebuilding => {
-        self.cache_failed(&msg)?;
-        self.resolve_block(block)?
-      }
-      r => r?,
-    };
+    let (page, _) = self.rebuilding_on_cache_error(|s| s.resolve_block(block))?;
     if let Some(page) = page {
       self.load_page(page)?;
     }
@@ -773,12 +765,28 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// page out, so pages a caller loaded for one operation stay; a rebuild from the logs may leave more pages in memory
   /// until the next [`Store::pin_page`] or [`Store::refresh`].
   pub fn load_page(&mut self, id: PageId) -> Result<(), StoreError> {
-    match self.ensure_loaded(id) {
-      Err(StoreError::Cache(msg)) if !self.pages.rebuilding => {
-        self.cache_failed(&msg)?;
-        self.ensure_loaded(id)
+    self.rebuilding_on_cache_error(|s| s.ensure_loaded(id)).map(|_| ())
+  }
+
+  /// Runs `f`; on a cache error rebuilds from the logs and runs it again, and should that fail on the cache too (a
+  /// page the rebuild moved out does not read back), rebuilds once more keeping every page in memory. True if it
+  /// rebuilt.
+  fn rebuilding_on_cache_error<T>(
+    &mut self,
+    mut f: impl FnMut(&mut Self) -> Result<T, StoreError>,
+  ) -> Result<(T, bool), StoreError> {
+    let mut rebuilt = false;
+    loop {
+      match f(self) {
+        Err(StoreError::Cache(msg)) if !self.pages.rebuilding && !(rebuilt && self.pages.memory_only) => {
+          if rebuilt {
+            self.staged_damaged.store(true, Ordering::Relaxed);
+          }
+          self.cache_failed(&msg)?;
+          rebuilt = true;
+        }
+        r => return r.map(|v| (v, rebuilt)),
       }
-      r => r,
     }
   }
 
@@ -1242,13 +1250,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if self.cache.is_none() {
       return Ok(false);
     }
-    match self.write_snapshot_inner() {
-      Err(StoreError::Cache(msg)) if !self.pages.rebuilding => {
-        self.cache_failed(&msg)?;
-        self.write_snapshot_inner()?;
-        self.evict_to(self.pages.budget);
-      }
-      r => r?,
+    if self.rebuilding_on_cache_error(Self::write_snapshot_inner)?.1 {
+      self.evict_to(self.pages.budget);
     }
     Ok(true)
   }
