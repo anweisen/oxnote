@@ -57,32 +57,37 @@ Measured before any M14 change: Linux x86_64 release (`9be38bb`, Intel iGPU Vulk
   only lightweight index metadata (`NotebookIndex`, < 100 KiB on P2). Zero redundant full-notebook copies in desktop,
   web, or CLI.
 - **Compact ink and index layout:** Canonical in-memory strokes shrink from 40 B/pt to 10 B/pt (4x smaller);
-  `StrokeIndex` uses a flat point buffer with shrunk cells.
-- **Fast local cache (`SNAPSHOT_FORMAT = 4`):** Page-partitioned binary local cache outside the synced folder opens P2
-  warm in under 50 ms store time (vs 1.05 s) without changing the sync folder format (`FOLDER_FORMAT = 1`).
+  `StrokeIndex` uses a flat point arena rebuilt on compaction with shrunk cell vectors.
+- **Fast crash-safe local cache (`SNAPSHOT_FORMAT = 4`):** Copy-on-write page-partitioned binary local cache outside
+  the synced folder opens P2 warm in under 50 ms store time (vs 1.05 s) without changing the sync folder format
+  (`FOLDER_FORMAT = 1`).
 - **Bounded CPU and GPU caches:** Images decoded on demand at the displayed mip tier with separate CPU (16 MiB) and GPU
   (64 MiB) LRU budgets, CPU pixels dropped right after GPU upload, PDF printout preview PNGs skipped when a PDF renderer
   and PDF asset are available, PDF tile GPU cache capped at 48 MiB (trimmed to a 16 MiB thumbnail reserve on page
   switch), and open `hayro::Pdf` files capped at 32 MiB / 6 files.
-- **Visible-region GPU ink buffers:** CPU `Scene::shapes` dropped immediately after GPU upload; huge pages partition
-  Level 0 ink into spatial tiles uploaded on demand under a 24 MiB GPU LRU budget while keeping coarse Levels 1 and 2
-  resident as an instant zero-hole fallback during flings.
+- **Visible-region GPU ink buffers:** CPU `Scene::shapes` dropped immediately after GPU upload; huge pages build
+  spatial Level 0 ink tiles directly from a pre-pass count (avoiding any full-page CPU `Vec<Shape>` allocation) and
+  upload visible tiles on demand under a 24 MiB GPU LRU budget while keeping coarse Levels 1 and 2 resident in global
+  stroke order as an instant zero-hole fallback during flings.
 - **Smooth non-blocking scrolling and flinging:** Decoding and GPU uploads never block a frame; prefetch follows scroll
   and fling velocity; scrolling or flinging a huge page stays at or under **16.7 ms p99** on the Intel iGPU and Windows
   release build with zero empty holes once thumbnails or coarse detail levels are present; open-to-first-page time is
-  not worse
-  than today.
+  not worse than today.
 - **Streaming import:** CLI `oxnote import` streams assets directly to disk via an `AssetSink` instead of holding up to
   917 MiB in `MemoryAssetStore`, and writes the v4 local cache without a contiguous JSON buffer spike.
-- **Automated CI regression gates:** Synthetic multi-page memory and scroll/fling benchmark in CI (desktop automation
-  channel under Xvfb and web CDP in `web/test/smoke.js`) plus Windows P2/P1 release checks.
+- **Automated CI regression gates:** Synthetic multi-page memory/cache-cap test in CI (desktop automation channel under
+  Xvfb and web CDP in `web/test/smoke.js`), release soak + Intel iGPU scroll/fling benchmark (`<= 16.7 ms p99`), and
+  Windows P2/P1 release checks.
 
 ## Non-goals
 
 - Changing the synced folder format (`FOLDER_FORMAT = 1`, `oxnote.json`, `log/<device>/<segment>.jsonl`, `assets/`):
   stays 100 % wire-compatible with M2 and M6.
-- Reducing the peak inside `onenote_parser::parse_section` itself (2,622 MiB on P2's single 540 MiB `.one` file): that
-  lives upstream in `onenote_parser` and is tracked separately.
+- Reducing parser AST memory inside `onenote_parser` itself: `onenote_parser::parse_section` peaks at 2,622 MiB on
+  P2's single 540 MiB `.one` file, and `onenote_parser::parse_notebook` still builds a multi-section AST in memory for
+  `.onetoc2` notebooks. Those live upstream in `onenote_parser` and are tracked separately; M14 eliminates the
+  oxnote-owned import bloat (917 MiB `MemoryAssetStore` duplicate on P1, 165-256 MiB snapshot write spike, and 3x
+  desktop copy on direct `.one` open).
 - Full-text search index (future milestone; `NotebookIndex` leaves clean room for a small per-page text summary later).
 - Log compaction / garbage collection of old segments or unreferenced assets (M12).
 - Memory-mapping files (`unsafe_code = "deny"` workspace-wide; standard positional/buffered I/O suffices).
@@ -105,7 +110,7 @@ Measured before any M14 change: Linux x86_64 release (`9be38bb`, Intel iGPU Vulk
   Win32 FFI in `oxnote-desktop` keeps explicit narrow `#[allow(unsafe_code, reason = ...)]` like `pen.rs`.
 - **`oxnote-store` strict lints:** `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic,
   clippy::indexing_slicing))]` applies to the new binary cache codec too; all cache decoding is bounds-checked and
-  treats any truncation or checksum mismatch as an unusable cache (rebuild from logs, never panic).
+  treats any truncation, parse error, or hash mismatch as an unusable cache (rebuild from logs, never panic).
 - **M9/M10 invariants intact:**
   - Every existing llvmpipe golden test remains byte-identical.
   - M10-4 / M10-10 budgets remain green (Intel iGPU `bench -- --synthetic-large`: 100 % zoom mean <= 8.97 ms, full page
@@ -130,17 +135,21 @@ Measured before any M14 change: Linux x86_64 release (`9be38bb`, Intel iGPU Vulk
     (100 % of P2 and P1 canonical strokes), `extras` is `None` (0 heap bytes).
   - Result: canonical strokes with pressure drop from **40 B/pt to 10 B/pt** (4x smaller); strokes without pressure
     drop to **8 B/pt** (5x smaller). Page #83 drops from 68.5 MiB to ~18 MiB.
-  - `StrokePoints` implements `PartialEq` point-by-point, `Serialize`/`Deserialize` as the existing JSON array of
-    `InkPoint` (unchanged export JSON), `From<Vec<InkPoint>>`, `FromIterator<InkPoint>`, plus ergonomic accessors
-    (`len`, `is_empty`, `get`, `first`, `last`, `iter`, `push`, `extend`, `truncate`, `clear`, `set`, `xy`,
-    `pressure_at`, `has_pressure`, `canonicalize`, `translate`, `to_vec`). `Stroke::canonicalize` converts any
-    `exact_pressure` into packed `pressure` and drops `extras` if empty.
+  - Hand-implemented `PartialEq` compares point-by-point (`self.len() == other.len()` and `self.iter().eq(other.iter())`)
+    so packed `Quant` and `Exact` channels holding identical grid values compare equal. Implements
+    `Serialize`/`Deserialize` as the existing JSON array of `InkPoint` (unchanged export JSON), `From<Vec<InkPoint>>`,
+    `FromIterator<InkPoint>`, plus ergonomic accessors (`len`, `is_empty`, `get`, `first`, `last`, `iter`, `push`,
+    `extend`, `truncate`, `clear`, `set`, `xy`, `pressure_at`, `has_pressure`, `canonicalize`, `translate`, `to_vec`,
+    `heap_bytes`). `Stroke::canonicalize` converts any `exact_pressure` into packed `pressure` and drops `extras` if
+    empty.
 - **Shared raw point codec (`crates/oxnote-core/src/ink.rs` module `packed`).** Extracts the binary varint+delta point
   encoding (`encode_raw(&StrokePoints) -> Vec<u8>`, `decode_raw(&[u8]) -> Result<StrokePoints, PackedError>`) into
   `oxnote-core` with zero new dependencies. `decode_raw` writes directly into `StrokePoints` (`xy` + packed `u16`
-  `pressure`, never allocating intermediate 40 B `InkPoint`s). `oxnote-store::points` wraps `packed` with base64url
-  (wire format 100 % unchanged); both `oxnote-store`'s v4 binary cache and `oxnote-canvas`'s spatial ink tiles reuse
-  `packed` directly (3.74 B/pt on P2).
+  `pressure`, never allocating intermediate 40 B `InkPoint`s). `oxnote-store::points` wraps `packed` with base64url:
+  `encode_points(&StrokePoints) -> String` and `decode_points(&str) -> Result<StrokePoints, PointsError>` serve
+  `compact.rs`, while existing public `points::{encode(&[InkPoint]), decode(&str) -> Result<Vec<InkPoint>, _>}` stay
+  intact so `fuzz/fuzz_targets/stroke_points.rs` and tests compile unchanged (wire format 100 % unchanged). Both
+  `oxnote-store`'s v4 binary cache and `oxnote-canvas`'s spatial ink tiles reuse `packed` directly (3.74 B/pt on P2).
 - **`NotebookIndex` and `PageContext` (`crates/oxnote-core/src/index.rs`).**
   - `NotebookIndex`: `id`, `name`, `color`, `entries: Vec<IndexEntry>` (`Group(IndexGroup)` / `Section(IndexSection)`),
     `assets: BTreeMap<AssetId, Asset>`, `documents: Vec<PdfDocument>`.
@@ -157,73 +166,111 @@ Measured before any M14 change: Linux x86_64 release (`9be38bb`, Intel iGPU Vulk
   `PageStorage` to check existence/size without reading asset bytes from disk.
 - **Compact `StrokeIndex` (`crates/oxnote-ink/src/index.rs`).** Stores all indexed points in one flat `pts: Vec<[f32;
   3]>` arena with `Entry { key, range: Range<u32>, bounds }` (eliminating 14,960 per-stroke heap allocations on page
-  #83), and adds `StrokeIndex::from_strokes` bulk construction which calls `shrink_to_fit()` on cell vectors to remove
-  doubling slack (~44.2 MiB -> ~22-26 MiB when editing page #83; stays 0 B while viewing).
+  #83). `StrokeIndex::compact()` rebuilds the flat `pts` arena from surviving entries, rewrites each live
+  `Entry::range`, and shrinks cell vectors so removed strokes never leak arena memory. `StrokeIndex::from_strokes`
+  bulk-builds and shrinks cell vectors (~44.2 MiB -> ~22-26 MiB when editing page #83; stays 0 B while viewing).
 
-### 2. Page-lazy `Store` and page-partitioned binary local cache (`oxnote-store`, `oxnote-editor`)
+### 2. Page-lazy `Store` and crash-safe binary local cache (`oxnote-store`, `oxnote-editor`)
 
 Sync folder layout (`FOLDER_FORMAT = 1`) is completely untouched. Local cache format bumps `SNAPSHOT_FORMAT` from `3`
 to `4` (old `<device>.json` files are ignored with a warning and rebuilt automatically).
 
-- **Local cache layout** (in `C: Storage`, e.g. `oxnote/snapshots/<notebook>/`, outside the synced folder):
+- **Copy-on-write local cache layout** (in `C: Storage`, e.g. `oxnote/snapshots/<notebook>/`, outside the synced
+  folder):
   ```text
   v4/<device>/
-    index.bin             # always read at open (~60-150 KiB on P2, < 10 ms)
-    blocks.bin            # sorted (BlockId, PageId) pairs, read only on remote op for unloaded block
-    pages/<page_id>.bin   # per-page blocks + Yrs TextDocs + per-page ConflictTracker entries
+    index.bin                       # committed atomically LAST (~60-150 KiB on P2, < 10 ms)
+    blocks.<hash16>.bin             # sorted (BlockId, PageId) pairs, content-addressed by hash
+    pages/<page_id>.<hash16>.bin    # per-page blocks + Yrs TextDocs + per-page conflicts
+    staged/<page_id>.bin            # transient spill for dirty evicted pages before write_snapshot
   ```
   - Every binary file opens with a 4-byte magic (`OXNI`, `OXNB`, `OXNP`) and `u32` format (`SNAPSHOT_FORMAT = 4`) and
-    ends with a 32-byte `ContentHash` (SHA-256 over the payload) so any partial write or corruption is detected and
-    triggers a clean rebuild from logs.
+    ends with a 32-byte `ContentHash` (SHA-256 over the payload).
   - **`index.bin`:** `NotebookId`, `last: Option<OrderKey>`, `clock`, `applied: BTreeMap<Uuid, SeqSet>`,
     `segments: BTreeMap<String, SegmentRead>` (with 256-byte tail hashes, checked identically to M2), `latest`,
     `MetaState` (`name`, `color`, `entries`, `pages` where `PageState` caches `counts: BlockCounts`, `ink_points: usize`,
-    `has_pdf: bool`, `empty: bool`; `assets`, `documents`, `deleted`), and global `ConflictTracker` state (`seen`,
-    `deletes`, global `fields`/`writes`, plus `page_last_write: HashMap<PageId, OrderKey>`).
-  - **`pages/<page_id>.bin`:** Only written for non-empty pages (`!PageState::empty`). Hand-written little-endian
-    encoding: block count, then per block: `BlockId` (16 B), `pos` (len + UTF-8), `position` (8 B), optional `size`,
-    optional `anchor`, content tag:
+    `empty: bool`, and derives `has_pdf(&self) -> bool { self.counts.pdf_page > 0 }`; `assets`, `documents`,
+    `deleted`), global `ConflictTracker` state (`seen`, `deletes`, global `fields`/`writes`, plus
+    `page_last_write: HashMap<PageId, OrderKey>`), `page_hashes: HashMap<PageId, ContentHash>` (exact SHA-256 of each
+    committed non-empty page file, whose first 16 hex chars form `<hash16>`), and `blocks_hash: Option<ContentHash>`
+    (naming `blocks.<hash16>.bin`).
+  - **Every page load verifies `ContentHash::of(bytes) == index.page_hashes[&page_id]`** (in addition to the trailing
+    checksum and strict decode). Any missing file, hash mismatch, or parse failure logs a warning and falls back to
+    `replay_all()`, so a corrupt or partial file never silently loses data or panics.
+  - **`pages/<page_id>.<hash16>.bin`:** Only written for non-empty pages (`!PageState::empty`). Hand-written
+    little-endian encoding: block count, then per block: `BlockId` (16 B), `pos` (len + UTF-8), `position` (8 B),
+    optional `size`, optional `anchor`, content tag:
     - `Ink`: stroke count, per stroke: `StrokeId` (16 B), `tool` (1 B), `color` (4 B), `width` (4 B), `fit_to_curve`
       (1 B), `packed::encode_raw(&stroke.points)` (len + raw bytes, no base64).
     - `Text` / `Image` / `File` / `PdfPage`: length-prefixed JSON (total < 0.5 MiB across all 105 pages of P2).
     - Followed by length-prefixed JSON of per-page `SavedTextDocs` and per-page `PageConflicts` (`fields`, `texts`,
       `writes` for blocks of that page).
-  - **`blocks.bin`:** Sorted array of `[u8; 32]` (`BlockId` + `PageId`) entries. Not kept in RAM during normal
-    browsing; binary-searched on disk (or loaded lazily) only when a remote op in `Store::refresh()` targets a
-    `BlockId` not present in currently loaded pages.
-  - **Atomic commit order on `write_snapshot()`:** write dirty `pages/<page_id>.bin` files, remove deleted page files,
-    write `blocks.bin`, then atomically `replace` `index.bin` LAST. A crash mid-write never leaves a valid `index.bin`
-    referencing missing or stale page files.
+  - **`blocks.<hash16>.bin`:** Sorted array of `[u8; 32]` (`BlockId` + `PageId`) entries. Not kept in RAM during normal
+    browsing; binary-searched / read only when a remote op in `Store::refresh()` or an undo/redo step targets a
+    `BlockId` not present in currently loaded pages. **Important M6 invariant:** entries for blocks on deleted pages are
+    KEPT in `blocks.<hash16>.bin` (and recorded even when `CreateBlock` lands on an already-deleted page); an entry is
+    removed only on `Op::DeleteBlock`.
+  - **Dirty eviction and atomic commit order:**
+    - When a dirty page is evicted from the in-memory LRU before `write_snapshot()`, it spills to
+      `v4/<device>/staged/<page_id>.bin` (recorded in `Store::staged_pages: HashMap<PageId, ContentHash>`), never
+      modifying committed `pages/<page_id>.<hash16>.bin` files. Reading that page back before `write_snapshot()` loads
+      from `staged/<page_id>.bin` and verifies its hash.
+    - `Store::write_snapshot()` writes every dirty/staged page to its new content-addressed
+      `v4/<device>/pages/<page_id>.<new_hash16>.bin`, writes `v4/<device>/blocks.<new_hash16>.bin`, then atomically
+      `replace`s `v4/<device>/index.bin` LAST. Only AFTER `index.bin` commits does it remove superseded
+      `pages/<page_id>.<old_hash16>.bin`, old `blocks.<old_hash16>.bin`, and `staged/` files.
+    - A crash before `index.bin` commits leaves the previous committed snapshot 100 % intact and self-consistent; a
+      crash after `index.bin` commits leaves the new snapshot 100 % intact (orphan blobs cleaned on the next
+      `write_snapshot()`).
 - **Resident state vs LRU `PageCache` in `Store`:**
   - `Store` keeps `meta: MetaState` always resident (< 5 MiB even on P2) and `pages: PageCache` holding loaded
     `PageData` (`blocks: HashMap<BlockId, BlockState>`, `texts: TextDocs`, `conflicts: PageConflicts`,
     `stroke_ids: StrokeIds`, `dirty: bool`, `approx_bytes: usize`).
   - Default budget: `DEFAULT_PAGE_CACHE_BYTES = 32 * 1024 * 1024` (32 MiB), keeping at least the pinned active page
     (never evicted while pinned) plus 1-2 prefetched neighbours while total bytes fit.
-  - When `cache: Some(C)` is attached: evicting a clean page drops it from RAM; evicting a dirty page writes
-    `pages/<page_id>.bin` (marked pending index commit, or flushed on next `write_snapshot`) before dropping; if a
-    dirty page is later re-read before `write_snapshot`, it reads from the staged cache file. When `cache: None` (tests,
-    `--no-cache`, web without cache), pages stay in memory (still 4x smaller via `StrokePoints`).
-- **Partitioned `ConflictTracker`:**
-  - `ConflictTracker` splits into `GlobalConflicts` (always in `Store`: `seen`, `deletes`, notebook/entry/page
-    `fields`/`writes`, `page_last_write: HashMap<PageId, OrderKey>`, `conflicts` ring of 200, `count`) and per-page
-    `PageConflicts` (block `fields`, `texts`, `writes`, stored in `PageData` and `pages/<page_id>.bin`).
+  - When `cache: None` (tests, `--no-cache`, web without cache, `open_with_optional_cache(..., None, ...)`), pages stay
+    in memory (still 4x smaller via `StrokePoints`).
+  - `Store::read_page(&self, id: PageId) -> Result<Option<PageData>, StoreError>` reads a page immutably (borrowing
+    from loaded `pages` or reading/verifying from `staged/` or `pages/<id>.<hash16>.bin` via `&self.cache`) so
+    `Store::notebook(&self)` and `oxnote-editor`'s `&self` PDF queries work seamlessly on unloaded pages without
+    mutating LRU state.
+  - `Store::text_update(&mut self, block: BlockId, new: &TextContent, client: u64) -> Result<Option<Op>, StoreError>`
+    replaces `store.state().text_update(...)` by resolving `block`'s page and reading its `PageData::texts`.
+  - `Store::needs_snapshot(&self) -> bool` returns `true` when the store was opened cold (or rebuilt) or has dirty/
+    staged changes since the last `write_snapshot()`, so callers never trigger unnecessary `fsync`s on clean page
+    switches.
+- **Partitioned `ConflictTracker` (100 % M6 `DeleteWon` parity):**
+  - Splits into global `ConflictTracker` (always in `Store`: `seen`, `deletes`, notebook/entry/page `fields`/`writes`,
+    `page_last_write: HashMap<PageId, OrderKey>`, `conflicts` ring of 200, `count`) and per-page `PageConflicts` (block
+    `fields`, `texts`, `writes`, stored in `PageData` and `pages/<page_id>.<hash16>.bin`).
   - `Op::DeletePage { id }` reads `page_last_write.get(&id)` in O(1) without loading the page's blocks, producing the
-    exact same `DeleteWon` conflict as today. Block ops load the target page so block-level conflict checks see exact
-    history.
+    exact same `DeleteWon` conflict as today.
+  - On `Op::DeleteBlock { id }`, the store loads the block's page, records `DeleteBlock` conflict as today, forgets
+    that block's conflict entries, and recomputes `page_last_write[page]` from surviving blocks on that page plus page
+    metadata writes (removing the entry if none remain) so a later `DeletePage` never reports a spurious `DeleteWon`
+    from an already-deleted block.
+  - Because `(BlockId, PageId)` stays in `blocks.<hash16>.bin` across `DeletePage` (and is recorded even if
+    `CreateBlock` arrives after `DeletePage`), any later `UpdateBlock`, `AddStrokes`, `RemoveStrokes`, or `TextUpdate`
+    on a block of a deleted page resolves its page via `block_page` and reports `DeleteWon` on that page identically
+    to a full in-memory replay.
 - **Streaming cold open and replay:**
-  - Single-device / non-interleaved segments stream one segment at a time (parsing and applying per segment, dropping
-    the segment buffer before reading the next), spilling cold pages to `cache` when resident page bytes exceed
-    `COLD_SPILL_BYTES = 64 MiB`.
+  - Single-device streaming fast path reads one segment at a time, checks that segment clocks are monotonic
+    (`seg_min_clock >= prev_max_clock` and non-decreasing within the segment), applies directly, and spills cold pages
+    to `cache` when resident bytes exceed `COLD_SPILL_BYTES = 64 MiB`. If any segment ever has an out-of-order clock
+    (`< prev_max_clock`), it aborts the fast path and falls back to sorted multi-segment k-way replay.
   - Multi-device segments with overlapping clocks use a per-device k-way segment reader (reading one segment per device
-    at a time) so cold replay never buffers all segments of all devices at once.
+    at a time) so cold replay never buffers all segments of all devices simultaneously.
 - **`Editor` integration (`crates/oxnote-editor`):**
   - `Editor::open_page(id)` pins `id` in `Store` (unpinning the previous page so it becomes evictable) and builds
     `PageCache` from `store.page_data(id)` only (eliminating the O(179,806) full-notebook block scan in `Editor::order`).
-  - Adds `Editor::index(&self) -> NotebookIndex`, `Editor::prefetch_page(&mut self, id: PageId)`, and
-    `Editor::without_store_owned(notebook: Notebook)` (moves `notebook` into `Source::ReadOnly` with zero clone).
-  - `editor/pdf.rs` checks `PageState::has_pdf` before loading pages, touching only the 7 PDF pages on P2 instead of
-    all 105.
+  - `Editor::run_block` ensures `page` is loaded in `Store` before checking `self.placed(id)` (fixing undo/redo on
+    evicted pages); `Editor::run_strokes` resolves `page = block_page(block)` and ensures `page` is loaded before
+    checking `self.stroke_of(block, id)`.
+  - `editor/pdf.rs` `&self` queries (`placements`, `origin_on`, `rect_on`, `annotation_layer`, `last_stroke`) iterate
+    only `meta().pages` where `ps.has_pdf()` and read each PDF page via `read_page(page_id)`.
+  - Adds `Editor::index(&self) -> NotebookIndex`, `Editor::meta(&self) -> &MetaState`, `Editor::without_store_owned`
+    (moves `Notebook` into `Source::ReadOnly` with zero clone), and async prefetch hooks (`prefetch_page_spec` +
+    `insert_prefetched_page`).
 
 ### 3. Eliminating redundant notebook copies & host integration (`oxnote-desktop`, `oxnote-cli`, `oxnote-web`)
 
@@ -232,66 +279,86 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     `assets: Arc<dyn AssetSource + Send + Sync>`, and `editor: Editor<FsStorage, FsStorage>`.
   - `tree::rows`, `tree::pages`, and `tree::page` operate on `&NotebookIndex` and `PageId` directly; `largest_page`
     picks the max `PageSummary::ink_points` without loading any page.
-  - `load.rs` wires up `Store::open_with_cache(FsStorage::new(path), FsStorage::new(snapshot_dir), device)` using
-    `oxnote_store::local::snapshot_dir(notebook)` (fixing the bug where desktop ignored the local cache). On cold open
-    (when cache was missing or rebuilt), `load.rs` calls `store.write_snapshot()` right away so every later open is
-    warm; edits flush the cache incrementally on page switch, idle timer, and window close.
+  - `load.rs` wires up `Store::open_with_optional_cache(FsStorage::new(path), cache, device)` using
+    `oxnote_store::local::snapshot_dir(notebook)` (if creating/writing the local cache directory fails, log a warning
+    and continue uncached instead of failing open!). On cold open (`store.needs_snapshot()`), `load.rs` calls
+    `store.write_snapshot()` on the background load thread so every later open is warm; edits flush incrementally on
+    page switch, idle timer, and window close ONLY when `store.needs_snapshot()` is true (no synchronous `fsync` on
+    clean switches!).
   - `Viewer::rebuild_tree()` calls `doc.editor.index()` (< 100 KiB, < 0.1 ms) instead of cloning a 711 MiB `Notebook`.
-  - **Neighbour page prefetch:** after the active page `i` finishes uploading, desktop prefetches `pages[i + 1]` (and
-    `pages[i - 1]` if `i > 0`) into `Store`'s page cache in the background (within the 32 MiB page cache budget).
+  - **Background neighbour page prefetch:** after the active page `i` finishes uploading, desktop reads and decodes
+    `pages/<id>.<hash16>.bin` for `pages[i + 1]` (and `pages[i - 1]` if `i > 0`) on `cx.background_executor()` and
+    inserts the decoded `PageData` on the UI thread via `store.insert_prefetched_page(id, data)` (zero disk I/O or
+    decoding on the UI thread!).
 - **CLI (`oxnote-cli`):**
   - `source.rs` returns an enum `Opened::Store(Box<Store<FsStorage, FsStorage>>)` / `Opened::Imported(Import)` instead
     of deep-cloning `store.notebook()` alongside `Box::new(store)`.
   - `oxnote info` reads `Store::index()` directly (zero page loads on warm cache!).
-  - `oxnote render` and `oxnote insert-pdf` resolve the target `PageId` from `Store::index()` and load only that single
-    page.
-  - `oxnote convert` and `oxnote probe` iterate sections/pages loading one page at a time via `Store::page(id)` so only
-    one page is resident at once.
+  - `oxnote render` and `oxnote insert-pdf` (`edit.rs`, now also wired to `open_with_optional_cache` and `--no-cache`)
+    resolve the target `PageId` from `Store::index()` and load only that single page.
+  - `oxnote probe` iterates sections/pages loading one page at a time via `Store::page(id)`.
+  - `oxnote convert` calls `store.notebook()` (keeping `oxnote-export`'s `&Notebook` public API unchanged; already ~8x
+    smaller via `StrokePoints` and zero redundant `Store::state` copy).
 - **Web (`oxnote-web`, `web/main.js`):**
-  - `Viewer::open` builds the sidebar tree from `opened.editor.index()` (eliminating the 711 MiB temp clone).
-  - **Lazy asset loading on the web:** `web/main.js` reads `oxnote.json` and `log/**` bytes into `viewer` at open time,
-    registers every `assets/<h0h1>/<hex>` file by `(path, byte_len)` only (`viewer.add_asset_meta(path, size)`), and
-    keeps the `File` / `FileSystemFileHandle` map in JS (zero asset bytes in wasm linear memory at open!).
-    `PageStorage::len()` answers from the metadata map so `sync_status()` checks missing/incomplete assets with zero
-    reads. When a visible page needs an image or PDF asset not yet in `PageStorage`'s bounded LRU
-    (`DEFAULT_WEB_ASSET_BYTES = 32 MiB`), `viewer` requests it from JS (`take_asset_requests()`), JS reads
-    `await file.arrayBuffer()` asynchronously and hands it to `viewer.provide_asset(path, bytes)`, and `PageStorage`
-    evicts least-recently-used read-only asset bytes above 32 MiB (never evicting newly inserted unsaved assets until
-    `mark_saved`).
+  - In Task 4: `Viewer::open` builds the sidebar tree from `opened.editor.index()` (eliminating the 711 MiB temp
+    clone), and `.one` opens use `Editor::without_store_owned`.
+  - In Task 7 (after `async_images` lands in Task 6): **lazy asset loading on the web.** `web/main.js` reads
+    `oxnote.json` and `log/**` bytes into `viewer` at open time, registers every `assets/<h0h1>/<hex>` file by
+    `(path, byte_len)` only (`viewer.add_asset_meta(path, size)`), and keeps the `File` / `FileSystemFileHandle` map
+    in JS (zero asset bytes in wasm linear memory at open!). `Opened` registers every `add_asset_meta` path in
+    `Opened::baseline` so lazily fetched read-only assets NEVER appear in `Opened::changed_files()`.
+    `PageStorage::len()` and `has_asset()` answer from the metadata map so `sync_status()` checks missing/incomplete
+    assets with zero reads. When a visible page needs an image (`take_image_requests`) or a PDF tile
+    (`take_pdf_requests` in BOTH worker mode and inline mode) whose asset exists in metadata (`has_asset == true`) but
+    bytes are not yet loaded in `PageStorage`: `viewer` emits `take_asset_requests()` to JS and calls
+    `image_unavailable` / `pdf_tile_unavailable` (NEVER permanent `tile_failed`!), JS fetches `await file.arrayBuffer()`
+    asynchronously and delivers it via `viewer.provide_asset(path, bytes)` (re-preparing if an image block had
+    `size: None` and needed its intrinsic header), and `PageStorage` evicts oldest clean read-only asset bytes above
+    `DEFAULT_WEB_ASSET_BYTES = 32 MiB` (never evicting newly inserted unsaved assets until `mark_saved`).
 
 ### 4. Canvas ink memory: drop CPU shapes & visible-region GPU tiles (`oxnote-canvas`)
 
 - **Drop CPU `Scene::shapes` and `Scene::highlighter` on upload:**
   - `Canvas::set_prepared` uploads GPU buffers and immediately clears and shrinks `scene.shapes` and
     `scene.highlighter` (`Vec::new()`). Saves ~79 MiB CPU on page #83.
-  - `Canvas::lift` already receives `strokes: &[(BlockId, Point, Stroke)]`: for each lifted stroke present in the
-    uploaded scene, `Canvas` expands only that stroke (at L0, L1, L2, with per-stroke `owners::link_strokes`, matching
-    `Scene::build` byte-for-byte) and keeps those tiny slices in `lifted_restore` until `unlift`. On
-    `unlift(restore = true)`, `Renderer::show_slices` writes those slices back and drops `lifted_restore`.
+  - **Lifted selection across `set_prepared` and eviction:** `Canvas` stores the lifted strokes themselves
+    (`lifted_strokes: Vec<(BlockId, Point, Stroke)>`, typically a few KiB, cleared on `unlift` / `clear_page`) instead
+    of snapshotting old scene buffer ranges. When `set_prepared` runs mid-drag, it re-hides `lifted_strokes` in the new
+    scene (`lift_survives_set_prepared` stays green!). On `unlift(restore = true)`: for contiguous buffers, expand
+    `lifted_strokes` into the current `scene.strokes` ranges (with per-stroke `owners::link_strokes`, byte-identical to
+    `Scene::build`) and write back; for tiled Level 0, remove keys from `hidden_strokes`, rewrite Level 1/2 ranges, and
+    invalidate affected resident Level 0 tiles so they re-expand cleanly from compact `packed` backing.
 - **Visible-region Level 0 spatial ink tiles (shared with M10-4):**
-  - Small-page fast path: pages with total Level 0 shapes <= `INK_TILE_THRESHOLD_SHAPES = 65_536` (~3 MiB) keep a
-    single contiguous Level 0 buffer (zero overhead, every small golden test takes the exact same path).
-  - Huge pages (> `INK_TILE_THRESHOLD_SHAPES`, e.g. page #83 and `synthetic::ink_page`):
-    - Each `Cmd::Shapes` partitions its ink strokes into 2D spatial tiles (`INK_TILE_PT = 1024.0` pt, keyed by
-      `(cmd_idx, tx, ty)` from each stroke's bounding-box center). Every stroke stays 100 % intact inside one tile,
-      preserving `owners.rs` `NEIGHBOURS = 8` coverage links; each tile's culling bounds are the union of its strokes'
-      bounds, so strokes crossing a tile edge are never clipped. Non-ink shapes (rules, table borders, placeholders)
-      stay in a tiny always-resident base slice per `Cmd::Shapes`, preserving exact z-order with images, text, and PDFs.
-    - **Compact CPU tile source:** each tile stores its strokes' metadata + `oxnote_core::ink::packed` raw point bytes
-      (~6 MiB total on page #83 vs 79 MiB of `Vec<Shape>`!). Hidden/erased stroke ids are tracked in a small
-      `HashSet<(BlockId, StrokeId)>` on the scene so evicted tiles re-upload with erased or lifted strokes still
-      omitted.
-    - **Always-resident coarse detail fallback:** Levels 1 and 2 (`DETAIL_TOLERANCE_PT = [2.0, 8.0]`, ~2-3 MiB total on
-      page #83) stay resident on GPU for the whole page, with Level 1 storing matching `(cmd_idx, tx, ty)` sub-ranges.
-    - **On-demand Level 0 GPU tile LRU:** capped at `DEFAULT_INK_GPU_BUDGET = 24 * 1024 * 1024` (24 MiB GPU VRAM;
-      configurable via `Canvas::set_ink_budget`). Each frame, visible tiles (priority 0) and velocity-prefetched tiles
-      (priority 1) are expanded from their compact source and uploaded within a per-frame upload budget
-      (`DEFAULT_INK_UPLOAD_BUDGET = 4 * 1024 * 1024`, ~1-2 ms on iGPU; `u64::MAX` in `render_to_rgba`). Each uploaded
-      tile owns its `wgpu::Buffer`, `owners::Windows`, and `RUN_SHAPES` runs.
-    - **Zero empty holes:** if a visible tile's Level 0 GPU buffer has not uploaded yet on the current frame (e.g.
-      first frame of a fast fling), `render_page` draws that tile's exact sub-range from the always-resident Level 1
-      GPU buffer and sets `ink_loading = true` (which skips caching the page layer and asks the host for another
-      frame). On the next frame, Level 0 replaces it seamlessly.
+  - **Pre-pass threshold decision (zero 79 MiB transient CPU spike):** `Scene::build` counts Level 0 ink segments
+    before allocating `shapes[0]`. Pages with count <= `prep.ink_tile_threshold` (default `INK_TILE_THRESHOLD_SHAPES =
+    65_536`, ~3 MiB; copied into `PagePreparer::Prep`) keep a single contiguous Level 0 buffer (every small golden test
+    takes the exact same path).
+  - **Command separation (`Cmd::Shapes` vs `Cmd::InkTiles`):** On tiled pages, non-ink shapes (header rule, table
+    borders, highlights, placeholders, PDF frames) stay in small contiguous `Cmd::Shapes([Range<u32>; LEVELS])`
+    commands, while each contiguous run of ink blocks between non-ink commands becomes a `Cmd::InkTiles(usize)` layer
+    (preserving 100 % exact z-order with images, text, PDFs, and non-ink shapes!).
+  - **Spatial tiles with intact strokes:** Each `InkTileLayer` partitions its ink strokes into 2D spatial tiles
+    (`INK_TILE_PT = 1024.0` pt, keyed by `(layer_idx, tx, ty)` from each stroke's bounding-box center). Every stroke
+    stays 100 % intact inside one tile, preserving `owners.rs` `NEIGHBOURS = 8` coverage links; each tile's culling
+    bounds are the union of its strokes' bounds, so strokes crossing a tile edge are never clipped.
+  - **Compact CPU tile source:** each tile stores its strokes' metadata + `oxnote_core::ink::packed` raw point bytes
+    (~6 MiB total on page #83 vs 79 MiB of `Vec<Shape>`!). Hidden/erased stroke ids are tracked in
+    `Scene::hidden_strokes: HashSet<(BlockId, StrokeId)>` so evicted tiles re-upload with erased or lifted strokes
+    omitted.
+  - **Always-resident coarse detail fallback in global stroke order:** Levels 1 and 2 (`DETAIL_TOLERANCE_PT = [2.0,
+    8.0]`, ~2-3 MiB total on page #83) stay resident on GPU for the whole page in their original global stroke order
+    (preserving `coarse_full_page_close_to_full_detail` exact!). When a visible Level 0 tile has not uploaded yet on
+    the current frame (e.g. first frame of a fast fling), `render_page` sets a GPU scissor rect to that missing tile's
+    screen bounds and draws the layer's Level 1 range into it (zero reordering, zero empty holes!), then restores the
+    full viewport scissor rect and marks `ink_loading = true` (which skips caching the page layer and asks the host for
+    another frame).
+  - **On-demand Level 0 GPU tile LRU:** capped at `DEFAULT_INK_GPU_BUDGET = 24 * 1024 * 1024` (24 MiB GPU VRAM;
+    configurable via `Canvas::set_ink_budget`). Tiles drawn on the current frame (`last_frame == self.frame`) are
+    protected from eviction (identical to `TileCache::evict()`). Visible tiles (priority 0) and velocity-prefetched
+    tiles (priority 1) expand from their compact source and upload within `DEFAULT_INK_UPLOAD_BUDGET = 4 MiB/frame`
+    (~1-2 ms on iGPU). `render_to_rgba` overrides budgets to `u64::MAX` for headless complete renders; a separate
+    `#[doc(hidden)] render_step_to_rgba` renders a single frame without overriding budgets so progressive fallback
+    tests verify frame-by-frame behavior cleanly.
 
 ### 5. Image and PDF memory, zero-alpha fast path, and scroll prefetch (`oxnote-canvas`, `oxnote-desktop`, `oxnote-web`)
 
@@ -303,7 +370,7 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
 - **Zero-alpha decode fast path & streaming linear mip pyramid (`crates/oxnote-canvas/src/images.rs`):**
   - Before taking the `srgb && alpha` `Rgba16` path, scan `base` for any pixel with `a < 255` (`has_transparency`).
     Opaque RGBA PNGs (nearly all screenshots and OneNote printouts) skip `Rgba16` completely and run the fast 1.33x
-    `u8` downscale + mip path.
+    `u8` downscale + mip path (identical to an opaque RGB PNG at every mip level and lossless at unscaled level 0).
   - When a pixel truly has `a < 255` on an sRGB surface: convert `base` to `lin: Rgba16`, immediately `drop(base)`,
     downscale `lin`, and generate each `Rgba8` sRGB mip level one level at a time (`cur -> to_srgb(&cur) -> next =
     half(&cur)`), never holding a full `Rgba16` mip pyramid in RAM.
@@ -311,52 +378,66 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     simultaneous full-frame decode buffers.
 - **Viewport-driven async image decoding with separate CPU & GPU LRU budgets:**
   - `CanvasOptions::async_images: bool` (default `false` so synchronous callers like goldens, `oxnote render`, and
-    `bench` stay unchanged and byte-identical; `true` in desktop and web).
+    `bench` stay unchanged and byte-identical; `true` in desktop via `crates/oxnote-desktop/src/host/mod.rs`
+    `canvas_options()` and in web `Viewer::create`).
   - When `async_images == true`:
     - `prepare()` does zero eager pixel decoding; it calls `images::image_size(bytes)` (header-only) ONLY for image
-      blocks with `size: None` that need intrinsic aspect ratio. `Scene::images` stores `ImageQuad { rect, hash,
-      max_side }`.
-    - On `Canvas::render()`, for every image intersecting `visible` (priority 0) or `prefetch_rect` (priority 1): pick
-      resolution tier `tier_side` in `{256, 512, 1024, 2048, 4096}` matching `max(rect.w, rect.h) * view.px_per_pt()`
+      blocks with `size: None` that need intrinsic aspect ratio. If an image has `size: None` and `has_asset(&hash)` is
+      true but bytes are not yet loaded locally (lazy web assets), `Scene::build` keeps a pending `ImageQuad` slot
+      (instead of turning it into a permanent placeholder) so re-preparing once bytes arrive lays out its true size.
+    - On `Canvas::render()`, for every image intersecting `visible` (priority 0/1) or `prefetch_rect` (priority 2/3):
+      pick resolution tier `tier_side` in `{256, 512, 1024, 2048, 4096}` matching `max(rect.w, rect.h) * px_per_pt`
       rounded up, clamped to `max_side`. If `(hash, tier_side)` is resident in `ImageGpuCache`, draw it; otherwise draw
       the best available cached tier (e.g. 256 px thumbnail) so there is no empty hole while the sharp tier decodes,
       and emit an `ImageRequest` via `Canvas::take_image_requests()` (thumbnails before sharp tiers, visible before
-      prefetch).
-    - `ImageGpuCache` in `Renderer`: byte-budgeted LRU with `DEFAULT_IMAGE_GPU_BUDGET = 64 * 1024 * 1024` (64 MiB GPU
-      VRAM; configurable via `Canvas::set_image_budget`). Uploads respect `DEFAULT_UPLOAD_BUDGET = 8 * 1024 * 1024`
-      bytes/frame on interactive frames (`u64::MAX` in `render_to_rgba`) and drop CPU pixels immediately after
-      `queue.write_texture`.
-    - Host image decoder (`oxnote-desktop`, `oxnote-web`): decodes requests on a background worker with a separate CPU
-      LRU cache capped at `DEFAULT_IMAGE_CPU_BUDGET = 16 * 1024 * 1024` (16 MiB, storing small thumbnails for instant
-      re-upload on scroll-back) and delivers results via `Canvas::set_image`, `Canvas::image_unavailable`, or
+      prefetch). If `Canvas::image_failed(key)` marked an image permanently unreadable, draw the standard grey
+      placeholder box rather than invisible blank.
+    - `Canvas::set_image(key, decoded)` stages decoded bitmaps into `pending_image_uploads`, which `render()` uploads
+      up to `DEFAULT_UPLOAD_BUDGET = 8 * 1024 * 1024` bytes/frame into `ImageGpuCache` (`DEFAULT_IMAGE_GPU_BUDGET =
+      64 MiB` LRU) and drops CPU `Decoded` immediately after `queue.write_texture`.
+    - `Canvas::is_loading()` returns `true` ONLY while local GPU uploads (`pending_image_uploads` or pending ink
+      tiles) remain queued, NEVER while the host decodes images off-thread (avoiding infinite `rAF` spin). Hosts track
+      in-flight decode jobs (`image_jobs > 0`) in `automation::pending()` and request a redraw when decoded results
+      arrive. `PageCache` treats `pdf_missing || images_missing || ink_loading` as incomplete (never caching a partial
+      frame!).
+    - Host image decoder (`oxnote-desktop/src/image_worker.rs`, `oxnote-web`): decodes requests off the UI thread with
+      a separate CPU LRU cache capped at `DEFAULT_IMAGE_CPU_BUDGET = 16 MiB` (mainly thumbnails for instant re-upload
+      on scroll-back) and delivers results via `Canvas::set_image`, `Canvas::image_unavailable`, or
       `Canvas::image_failed`.
   - Even when `async_images == false`, CPU `Decoded` buffers are dropped right after GPU upload and `PagePreparer`'s
     decode cache is capped at 16 MiB LRU.
 - **PDF tile & `hayro` file LRU caps + `TextRenderer` trim:**
   - `oxnote_canvas::pdf::DEFAULT_BUDGET` lowered from 256 MiB to **48 MiB** GPU VRAM.
   - On page switch (`set_prepared` / `clear_page`), `TileCache::trim_to_thumbnails(16 * 1024 * 1024)` evicts high-res
-    tiles of left-behind pages first while retaining up to 16 MiB of thumbnails for instant return.
+    tiles of left-behind pages first while retaining up to 16 MiB of thumbnails for instant return. It is a no-op when
+    `self.bytes <= target_bytes` and does NOT clamp against `self.budget`, preserving `pdf_tiles_survive_cached_frames`
+    (`set_pdf_budget(0)` followed by `clear_page` + `set_page`).
   - `PdfTiles` (`oxnote-desktop/src/pdf_tiles.rs`) and `TileRenderer` (`oxnote-web/src/tiles.rs`) cap open `hayro::Pdf`
-    documents with a byte-budgeted LRU: `DEFAULT_PDF_FILE_BUDGET = 32 * 1024 * 1024` (32 MiB of source PDF bytes, at
-    most 6 open PDFs, always keeping at least 1).
+    documents with a byte-budgeted LRU: `DEFAULT_PDF_FILE_BUDGET = 32 MiB` of source PDF bytes, at most 6 open PDFs,
+    always keeping at least 1.
   - `Renderer::render_page` shrinks `self.text` (`Vec<TextRenderer>`) on page switch to `max(text_batches, 4)`.
 - **Velocity-directed scroll prefetch (`crates/oxnote-canvas/src/nav.rs`):**
+  - `Fling` tracks `last_now_ms: Option<f64>` (updated on every `step`).
+  - `Navigator::velocity_pt_per_s(&self, view: &View) -> Point`: returns the current viewport-origin velocity in page
+    points/second (`(-vx, -vy) * exp(-elapsed / FLING_TAU_MS) * 1000.0 / view.px_per_pt()` during an active fling,
+    `Point::ZERO` otherwise). Negation is required because `view.pan_px(dx, dy)` subtracts `(dx, dy)` from
+    `view.origin` (an upward finger swipe `dy_px < 0` moves `view.origin.y` downward / positive).
   - `pub fn prefetch_rect(visible: Rect, velocity_pt_per_s: Point) -> Rect`: expands `visible` by `0.25 * viewport` on
-    all four sides when stationary, and extends the leading edge along the scroll/fling velocity vector by up to
-    `1.5 * viewport` (`clamp(v * 0.35 s, 0, 1.5 * viewport)`).
-  - `Navigator::velocity_pt_per_s(&self, view: &View) -> Point` exposes active fling velocity; `Canvas::render` also
-    derives frame-to-frame pan velocity when wheel/drag scrolling so prefetch follows direction and speed for ink
-    tiles, images, and PDF thumbnails.
+    all four sides when stationary, and extends the leading edge along `velocity_pt_per_s` by up to `1.5 * viewport`
+    (`clamp(v * 0.35 s, 0, 1.5 * viewport)`). `Canvas::render` also derives frame-to-frame origin velocity when
+    wheel/drag scrolling so prefetch follows direction and speed for ink tiles, images, and PDF thumbnails.
 
 ### 6. Streaming import (`oxnote-import-one`, `oxnote-cli`)
 
 - Add `pub trait AssetSink` in `oxnote-import-one` (`put(&mut self, data: Vec<u8>) -> Result<ContentHash, ImportError>`
   and `get(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>>`), implemented for `MemoryAssetStore` (existing
-  `import_path` / `import_files` unchanged) and for a store-backed sink in `oxnote-cli` (`StoreAssetSink`).
+  `import_path` / `import_files` unchanged) and for `StoreAssetSink` in `oxnote-cli` wrapping `FsStorage::new(out)`
+  directly (writing `assets/<h0h1>/<sha256>` via temp + rename before `nb.id` is even known!).
 - Add `import_path_with_sink(path, &mut impl AssetSink) -> Result<StreamedImport, ImportError>`: assets are written
-  straight into `assets/<h0h1>/<sha256>` on disk during import instead of holding 917 MiB (P1) in `MemoryAssetStore`.
-- In `oxnote import`, attach the v4 local cache before calling `store.apply(...)` in per-page batches so imported pages
-  spill to `pages/<page_id>.bin` and `write_snapshot()` commits `index.bin` without a 165-256 MiB JSON spike.
+  straight to disk during import instead of holding 917 MiB (P1) in `MemoryAssetStore`.
+- In `oxnote import`, attach the v4 local cache before applying ops in per-page batches (`into_page_op_batches`) so
+  imported pages spill to `pages/<page_id>.<hash16>.bin` and `write_snapshot()` commits `index.bin` without a 165-256
+  MiB JSON spike.
 
 ### 7. Projected steady-state footprint and budgets
 
@@ -365,7 +446,7 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
 | GPUI + DX12 + fonts baseline | ~138 MB | ~120 - 140 MB | - |
 | Store metadata + `NotebookIndex` + global conflicts | 2,268 MB (3 copies) | ~5 - 10 MB | - |
 | Active + prefetched pages (`Store` page LRU, 10 B/pt) | (included above) | 0 MB (#1) / ~18 MB (#83) | 32 MiB |
-| `StrokeIndex` (lazy, flat buffer) | +44 MB (editing) | 0 MB viewing / ~24 MB editing #83 | active page only |
+| `StrokeIndex` (lazy, flat arena) | +44 MB (editing) | 0 MB viewing / ~24 MB editing #83 | active page only |
 | Ink CPU + GPU (no CPU `Scene::shapes`, L0 tiles + L1/L2) | ~160 MB (#83) | ~15 - 25 MB (#83) | 24 MiB L0 GPU |
 | Images CPU + GPU (async tiers, no PDF previews) | ~172 MB (#83 / #104) | ~15 - 40 MB | 16 MiB CPU / 64 MiB GPU |
 | PDF tiles GPU + `hayro` files LRU | up to ~270 MB | ~15 - 35 MB | 48 MiB GPU (16 MiB trim) / 32 MiB files |
@@ -374,7 +455,7 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
 
 Frame and open-time budgets:
 - **Scroll / fling frame time:** <= **16.7 ms p99** on Intel iGPU (`bench -- --memory`) and Windows release build while
-  scrolling or flinging a huge page (`LARGE_STROKES` and P2 #83 / #104).
+  scrolling or flinging a huge page (`LARGE_STROKES`, `memory_and_scroll_full`, and P2 #83 / #104).
 - **M10-4 / M10-10 preserved:** Intel iGPU `bench -- --synthetic-large` 100 % zoom mean <= 8.97 ms, full page mean <=
   37.7 ms, wet-only mean <= 2.0 ms; automation lasso/drag p95 <= writing p95 x 1.2 + 2 ms.
 - **Open-to-first-page:** warm store open on P2 <= 50 ms (total open-to-first-page not worse than today; expected
@@ -384,41 +465,46 @@ Frame and open-time budgets:
 
 Each with its reason; the user may overrule any of them.
 
-1. **`SNAPSHOT_FORMAT` bumped from 3 to 4 with a hand-written binary per-page local cache (`v4/<device>/`):** the user
-   explicitly allowed breaking local cache changes while keeping `FOLDER_FORMAT = 1` compatible, and hand-written
-   little-endian framing reusing `oxnote_core::ink::packed` requires zero new dependencies and zero `unsafe`.
-2. **Per-page `pages/<page_id>.bin` files instead of a single packed archive file:** updating one edited page rewrites
-   only that page's file atomically without compacting or rewriting the other 104 pages, and uses `Storage::replace`
-   directly with no new `Storage` trait methods.
-3. **`StrokePoints` packs canonical pressure as `Option<Vec<u16>>` (sentinel `u16::MAX` = `None`) and boxes rare
+1. **`SNAPSHOT_FORMAT` bumped from 3 to 4 with a copy-on-write binary per-page local cache (`v4/<device>/`):** the user
+   explicitly allowed breaking local cache changes while keeping `FOLDER_FORMAT = 1` compatible. Content-addressed
+   `pages/<page_id>.<hash16>.bin` + `staged/` spills + atomic `index.bin` commit last + SHA-256 verification on every
+   read gives crash safety with zero new dependencies and zero `unsafe`.
+2. **`StrokePoints` packs canonical pressure as `Option<Vec<u16>>` (sentinel `u16::MAX` = `None`) and boxes rare
    channels (`exact_pressure`, `tilt`, `azimuth`, `t_ms`) in `Option<Box<StrokeExtras>>`:** saves 4x on every imported
    and stored stroke (10 B/pt vs 40 B/pt) while preserving exact uncanonicalized `f32` values for in-memory tests
    before `canonicalize()`.
-4. **`BlockContent` variants stay unboxed:** with a page-lazy store, `BlockContent` padding costs only 0.91 MiB on
+3. **`BlockContent` variants stay unboxed:** with a page-lazy store, `BlockContent` padding costs only 0.91 MiB on
    page #83, avoiding pattern-match churn across 30+ call sites in export, editor, and tests.
-5. **Default cache budgets:** `Store` page cache 32 MiB (active page pinned + 1-2 neighbours), Level 0 ink GPU tile
+4. **Default cache budgets:** `Store` page cache 32 MiB (active page pinned + 1-2 neighbours), Level 0 ink GPU tile
    cache 24 MiB (4 MiB/frame upload cap, tile threshold 65,536 shapes, 1024 pt tiles), image GPU cache 64 MiB (8
    MiB/frame upload cap), image CPU thumbnail cache 16 MiB, PDF tile GPU cache 48 MiB (trimmed to 16 MiB thumbnails on
    page switch), open `hayro::Pdf` cache 32 MiB / 6 files, web `PageStorage` asset cache 32 MiB. Chosen so worst-case
    concurrent usage stays safely inside the 300 MB Windows budget alongside ~135 MB of GPUI/DX12/fonts.
-6. **`CanvasOptions::async_images` defaults to `false` (enabled by desktop and web):** keeps every synchronous golden
+5. **`CanvasOptions::async_images` defaults to `false` (enabled by desktop and web):** keeps every synchronous golden
    test, `oxnote render`, and `bench` byte-identical and simple, while desktop and web get non-blocking viewport-driven
    image streaming and dedicated tests cover `async_images: true` directly.
-7. **`CanvasOptions::prefer_pdf_tiles` defaults to `true` and checks `AssetSource::has_asset`:** skips decoding heavy
+6. **`CanvasOptions::prefer_pdf_tiles` defaults to `true` and checks `AssetSource::has_asset`:** skips decoding heavy
    OneNote PDF preview PNGs whenever the real PDF asset is available (saving 172 MiB on page #104) while automatically
    preserving fallback previews when a PDF asset is absent (syncing or the `images_files_pdf` golden).
-8. **Level 0 spatial ink tiles fall back to always-resident Level 1 ranges during upload:** guarantees zero empty holes
-   during fast flings with zero double-drawing, because Level 1 (~2-3 MiB) is already built by M10-4.
-9. **Upstream `onenote_parser::parse_section` peak (2,622 MiB on P2's single 540 MiB `.one`) is left out of M14:**
-   fixing single-section parser memory requires changing `onenote_parser` itself; M14 fixes all oxnote-owned import
-   memory (917 MiB `MemoryAssetStore` on P1, 256 MiB snapshot write spike, and 3x desktop copy on direct `.one` open).
+7. **Separate `Cmd::InkTiles` + scissor-clipped Level 1 fallback in global stroke order:** keeps non-ink z-order 100 %
+   exact, keeps `coarse_full_page_close_to_full_detail` exact without reordering Level 1 strokes across tiles, and
+   eliminates empty holes during fast flings.
+8. **CI desktop automation split (`memory_and_scroll_budget` vs `#[ignore] memory_and_scroll_full`):** mirrors M10's
+   `latency_relative` vs `latency_full` split because CI runs debug builds on 2-vCPU software lavapipe where 16.7 ms
+   wall-clock limits do not apply; CI enforces deterministic page-count, cache-cap, and leak invariants while release
+   Intel iGPU and Windows W3/W5 enforce the 16.7 ms p99 and 300 MB budgets.
+9. **Upstream `onenote_parser` AST peaks (P2 2,622 MiB single-section parse, P1 multi-section `parse_notebook` AST) are
+   left out of M14:** fixing parser-internal AST memory requires upstream changes in `onenote_parser`; M14 fixes all
+   oxnote-owned import memory (`AssetSink` eliminates P1's 917 MiB `MemoryAssetStore`, `into_page_op_batches`
+   eliminates the 165-256 MiB snapshot spike, `without_store_owned` cuts desktop `.one` copies).
 10. **Process memory reporting in desktop automation `stats`:** Linux reads `/proc/self/status` (`VmRSS`, `VmHWM`),
-    Windows calls `K32GetProcessMemoryInfo` via existing `windows` crate features; other platforms report `null`.
+    Windows calls `K32GetProcessMemoryInfo` with `PROCESS_MEMORY_COUNTERS_EX` (`WorkingSetSize`, `PeakWorkingSetSize`,
+    `PrivateUsage`) via existing `windows` crate features; other platforms report `null`.
 
 ## Left to the builder
 
-- Exact binary field ordering inside `cache_codec.rs` (as long as magic, format version, SHA-256 tail, roundtrip, and
-  fuzz/corruption tests pass).
+- Exact binary field ordering inside `cache_codec.rs` (as long as magic, format version, SHA-256 tail, copy-on-write
+  naming, roundtrip, and corruption tests pass).
 - Internal LRU data structure (frame/generation counter map as in `TileCache`, or `VecDeque`/index list).
 - Exact tile-upload sorting heuristic beyond visible (priority 0) before prefetch (priority 1), thumbnails before sharp
   tiers, and distance to viewport center.
@@ -428,34 +514,46 @@ Each with its reason; the user may overrule any of them.
 
 - **Unit & property tests:**
   - `oxnote-core`: `StrokePoints` roundtrip across all channel combinations (empty, single, pressure all/some/none,
-    exact vs canonical, tilt/azimuth/t_ms), `packed` raw codec roundtrip + strict rejection of corrupt/truncated bytes,
-    `size_of` / heap-byte assertions proving <= 10.5 B/pt on canonical pressure strokes; `NotebookIndex` traversal.
-  - `oxnote-ink`: flat `StrokeIndex` matches brute-force hit tests and lasso tests with lower allocation count.
-  - `oxnote-store`: v4 binary cache roundtrip, old v3 `.json` ignored and rebuilt, corrupt/truncated `index.bin` and
-    `pages/<id>.bin` cleanly fall back to log replay, 3-replica convergence + conflicts + Yrs text merge identical with
-    page-lazy loading and eviction (`loaded_page_count() <= 2` after walking 20 pages), `DeletePage` conflict without
-    loading page blocks, remote op targeting an unloaded block resolves via `blocks.bin`.
-  - `oxnote-canvas`: `nav::prefetch_rect` direction/speed/clamp tests; spatial ink tile partition keeps every stroke
-    whole, obeys `owners.rs` links, evicts to `ink_gpu_bytes <= budget`, falls back to Level 1 while uploading, keeps
-    erased/lifted strokes hidden across eviction + reload; `images::decode` zero-alpha fast path matches lossless
-    opaque roundtrip; async image tier selection, thumbnail fallback, separate CPU/GPU LRU eviction; PDF tile
-    page-switch thumbnail trim.
+    exact vs canonical, tilt/azimuth/t_ms), hand-implemented `PartialEq` (`Quant` == `Exact`), `packed` raw codec
+    roundtrip + strict rejection of corrupt/truncated bytes, `heap_bytes` proving 10 B/pt on canonical pressure
+    strokes; `NotebookIndex` traversal.
+  - `oxnote-ink`: flat `StrokeIndex` matches brute-force hit tests and lasso tests, and `compact()` shrinks the flat
+    `pts` arena cleanly.
+  - `oxnote-store`: v4 copy-on-write binary cache roundtrip, old v3 `.json` ignored and rebuilt, corrupt/truncated
+    `index.bin` and hash-mismatched `pages/<id>.<hash16>.bin` cleanly fall back to `replay_all()`, dirty-evicted
+    `staged/` survives crash & reopen, 3-replica convergence + conflicts + Yrs text merge identical with page-lazy
+    loading and eviction (`loaded_page_count() <= 2` after walking 20 pages), `DeletePage` and `DeleteBlock` M6
+    `DeleteWon` parity after snapshot+reopen, remote op targeting an unloaded block resolves via `blocks.<hash16>.bin`,
+    single-device non-monotonic clock fallback, `Editor` undo/redo across evicted pages and `editor/pdf.rs` on unloaded
+    PDF pages.
+  - `oxnote-canvas`: `nav::prefetch_rect` and `Navigator::velocity_pt_per_s` sign (upward pan `dy_px < 0` -> positive
+    `vy` -> extends bottom), decay, and clamp tests; spatial ink tile partition keeps every stroke whole, obeys
+    `owners.rs` links, evicts to `ink_gpu_bytes <= budget` while protecting current-frame tiles, falls back to
+    scissor-clipped Level 1 while uploading, keeps erased/lifted strokes hidden across eviction + reload;
+    `images::decode` zero-alpha fast path lossless at unscaled level 0 and identical to RGB PNG across all mip levels;
+    async image tier selection, thumbnail fallback, broken-image placeholder on `image_failed`, separate CPU/GPU LRU
+    eviction, `PageCache` incomplete invalidation; PDF tile page-switch thumbnail trim preserving `set_pdf_budget(0)`
+    cached frames.
   - `oxnote-desktop` / `oxnote-web`: `PdfTiles` and `TileRenderer` LRU eviction at 32 MiB / 6 files; `PageStorage` lazy
-    asset metadata + LRU eviction + `sync_status` without reading asset bytes; `import_path_with_sink` produces
-    identical stores to `import_path`.
-- **Goldens (llvmpipe):** every existing golden byte-identical; new goldens for paged Level 0 ink (forced low
-  threshold) matching contiguous Level 0 exact, Level 1 fallback on un-uploaded tile, `async_images: true` converging
-  to identical pixels as `async_images: false`, and `unlift(restore=true)` matching pre-lift pixels after CPU shapes
-  are dropped.
+    asset metadata + `Opened::baseline` (never in `changed_files()`) + 32 MiB LRU eviction + `sync_status` without
+    reading asset bytes + lazy PDF retry (never permanent `tile_failed`) in worker and inline modes;
+    `import_path_with_sink` produces identical stores to `import_path`.
+- **Goldens (llvmpipe):** every existing golden byte-identical (incl. `images_files_pdf`, `pdf_tiles_survive_cached_frames`,
+  `lift_survives_set_prepared`, `coarse_full_page_close_to_full_detail`); new goldens for paged Level 0 ink matching
+  contiguous Level 0, scissor-clipped Level 1 fallback on frame 1 (`render_step_to_rgba`), `async_images: true`
+  converging to identical pixels as `async_images: false`, and `unlift(restore=true)` matching pre-lift pixels after
+  CPU shapes are dropped.
 - **CI benchmarks (automated):**
   - Desktop automation channel under Xvfb (`memory_and_scroll_budget` in `crates/oxnote-desktop/tests/automation.rs`):
-    opens a synthetic multi-page notebook (ink, huge page, multi-MP images, multi-page PDFs with previews), walks all
-    pages, scripts wheel + touch fling scrolling, asserts `store_loaded_pages`, GPU cache caps, peak RSS budget, and
-    warm open time.
+    fast 12-page synthetic notebook (ink, 1,500-stroke page, low-entropy PNGs, 4-page PDF with previews), walks all
+    pages, scripts wheel + touch fling scrolling, asserts `store_loaded_pages <= 3`, GPU/store cache caps, and bounded
+    RSS delta (no wall-clock 16.7 ms check on debug software lavapipe).
   - Web CDP (`web/test/smoke.js`): opens multi-page notebook with lazy assets, asserts only opened pages' assets are
-    fetched, walks pages and flings smoothly without unbounded heap growth.
-- **Linux Intel iGPU release bench:** `bench -- --synthetic-large` (all M10-4 budgets preserved) and `bench --
-  --memory` (scroll & fling <= 16.7 ms p99, `ink_gpu_bytes <= 24 MiB`), plus anonymized P1/P2 CLI measurements.
+    fetched, `sync_status` reports clean without reading assets, walks pages and flings smoothly without unbounded heap
+    growth.
+- **Linux Intel iGPU release bench & soak:** `bench -- --synthetic-large` (all M10-4 budgets preserved), `bench --
+  --memory` (scroll & fling <= 16.7 ms p99, `ink_gpu_bytes <= 24 MiB`), `memory_and_scroll_full` (`#[ignore]`, release
+  24-page / 10k-stroke soak), plus anonymized P1/P2 CLI measurements.
 - **Windows release verification (W1-W5 in the plan):** P2 and P1 measured on Windows release build before and after
   (P2 open, #83, #29, #104, and 105-page walk all < 300 MB steady; scroll/fling <= 16.7 ms p99; open-to-first-page not
   worse; M10 latency unchanged; Edge web check).
