@@ -36,13 +36,21 @@ pub fn simplify(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>) {
 /// span of `finer` that one output segment replaces lies within `tolerance - finer_tolerance` of it (distance to a
 /// segment is convex), so every point of `points` stays within `tolerance`, and the pass runs over the few points of
 /// `finer` only.
-pub fn coarsen(points: &[InkPoint], finer: &[InkPoint], finer_tolerance: f32, tolerance: f32, out: &mut Vec<InkPoint>) {
+pub(crate) fn coarsen(
+  points: &[InkPoint],
+  finer: &[InkPoint],
+  finer_tolerance: f32,
+  tolerance: f32,
+  out: &mut Vec<InkPoint>,
+) {
+  debug_assert!(finer_tolerance <= tolerance, "coarsen: the finer level is coarser");
   out.clear();
   let Some(&first) = points.first() else { return };
   out.push(first);
   if points.iter().all(|p| dist2(p, &first) <= tolerance * tolerance) {
     return;
   }
+  debug_assert!(finer.len() >= 2, "coarsen: a line needs at least two finer points");
   let t2 = (tolerance - finer_tolerance).powi(2);
   SPANS.with_borrow_mut(|spans| {
     spans.clear();

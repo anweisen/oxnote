@@ -24,7 +24,8 @@ pub struct Shape {
   pub b: [f32; 2],
   pub ra: f32,
   pub rb: f32,
-  /// [`KIND_CAPSULE`] or [`KIND_BOX`]; the renderer stores stroke links above the low byte on upload.
+  /// [`KIND_CAPSULE`] or [`KIND_BOX`]; stroke links go above the low byte ([`crate::owners::link_strokes`]), stored
+  /// by `Scene::build` while the page is prepared and by the renderer when it uploads an overlay.
   pub kind: u32,
   /// [`NEW_GROUP`] or [`SAME_GROUP`]: the instances of one stroke are drawn as one coverage, so pixels where its
   /// segments overlap are not blended twice.
