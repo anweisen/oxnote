@@ -334,6 +334,7 @@ impl<'a> PageCtx<'a> {
     let size = display_size(
       image.picture_width().zip(image.picture_height()),
       image.layout_max_width().zip(image.layout_max_height()),
+      image.displayed_page_number().is_some(),
     );
     ImageContent {
       asset,
@@ -480,43 +481,73 @@ fn runs(text: &RichText) -> Vec<TextRun> {
   out
 }
 
+/// Printout pages (`DisplayedPageNumber` set) carry a 0.72 pt (0.01 in) border per side in OneNote's layout,
+/// adding 1.44 pt (0.04 half inches) to both width and height on top of `LayoutMaxWidth`/`LayoutMaxHeight`.
+const PRINTOUT_BORDER_PT: f32 = 1.44;
+
 /// Size an image is shown at, from OneNote's half-inch values: the `layout` box when there is one, else the
-/// picture's natural size (its pixels at the image's dpi, or at 96 dpi). Checked against OneNote's page XML on a real
-/// notebook (all 343 images within 1 %; fitting `picture` into the box without enlarging it matched 300): the box is
-/// what OneNote shows, smaller than `picture` (resized pictures, 144 dpi printout scans), larger (127.7 dpi scans) or
-/// stretched to another aspect.
-fn display_size(picture: Option<(f32, f32)>, layout: Option<(f32, f32)>) -> Option<Size> {
+/// picture's natural size (its pixels at the image's dpi, or at 96 dpi). Printout pages (`printout = true`,
+/// `DisplayedPageNumber` set) add [`PRINTOUT_BORDER_PT`] per axis to match OneNote's page XML. Checked against
+/// OneNote's COM page XML on a real notebook (all 348 page-level images exact: 201 printout pages +1.44 pt,
+/// 111 user-resized and 36 unresized non-printout images unchanged) and the public sample.
+fn display_size(picture: Option<(f32, f32)>, layout: Option<(f32, f32)>, printout: bool) -> Option<Size> {
   let ok = |(w, h): (f32, f32)| (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
   let (w, h) = layout.and_then(ok).or(picture.and_then(ok))?;
-  Some(Size::new(half_inch(w), half_inch(h)))
+  let border = if printout { PRINTOUT_BORDER_PT } else { 0.0 };
+  Some(Size::new(half_inch(w) + border, half_inch(h) + border))
 }
 
 #[cfg(test)]
 mod size_tests {
   use super::*;
 
+  fn assert_near(actual: Size, w: f32, h: f32) {
+    assert!(
+      (actual.width - w).abs() < 0.01 && (actual.height - h).abs() < 0.01,
+      "got {actual:?}, expected ({w}, {h})"
+    );
+  }
+
   #[test]
-  fn resized_pictures_fit_their_layout_box() {
-    // a picture the user shrank to two thirds (values from a real notebook)
-    let s = display_size(Some((18.583334, 26.291666)), Some((12.4025, 17.539999))).unwrap();
-    assert!(
-      (s.width - 12.4025 * 36.0).abs() < 0.5 && (s.height - 17.54 * 36.0).abs() < 0.5,
-      "{s:?}"
-    );
-    // a box larger than the natural size enlarges the picture: a 127.7 dpi printout scan whose natural size is its
-    // pixels at that dpi, shown by OneNote at its 96 dpi size (OneNote's page XML: 596.8 x 843.4 pt, M9-1)
-    let s = display_size(Some((12.376587, 17.530886)), Some((16.536667, 23.386635))).unwrap();
-    assert!(
-      (s.width - 16.536667 * 36.0).abs() < 0.5 && (s.height - 23.386635 * 36.0).abs() < 0.5,
-      "{s:?}"
-    );
-    // only one of them, or nothing usable
-    assert_eq!(display_size(None, Some((2.0, 1.0))), Some(Size::new(72.0, 36.0)));
+  fn printout_images_add_onenotes_border() {
+    // public sample (New Section Group, Test Page 3): layout 446.25 x 631.5 pt -> OneNote 447.69 x 632.94 pt
+    let s = display_size(Some((18.583334, 26.3125)), Some((12.395833, 17.541666)), true).unwrap();
+    assert_near(s, 447.69, 632.94);
+
+    // 127.7 dpi A4 printout scan (M9-1): layout 595.32 x 841.92 pt -> OneNote 596.76 x 843.36 pt (596.8 x 843.4)
+    let s = display_size(Some((12.376587, 17.530886)), Some((16.536667, 23.386635)), true).unwrap();
+    assert_near(s, 596.76, 843.36);
+
+    // 75 % A4 printout: layout 446.49 x 631.44 pt -> OneNote 447.93 x 632.88 pt
+    let s = display_size(Some((18.583334, 26.291666)), Some((12.4025, 17.539999)), true).unwrap();
+    assert_near(s, 447.93, 632.88);
+  }
+
+  #[test]
+  fn non_printout_images_use_exact_layout_box() {
+    // auto-fit to 360 pt wide
+    let s = display_size(Some((21.208334, 27.041666)), Some((10.0, 12.750491)), false).unwrap();
+    assert_near(s, 360.0, 459.01767);
+
+    // unresized image smaller than the auto-fit box (layout equals picture)
+    let s = display_size(Some((9.416667, 4.9166665)), Some((9.416667, 4.9166665)), false).unwrap();
+    assert_near(s, 339.0, 177.0);
+
+    // user-resized picture
+    let s = display_size(Some((26.895834, 53.604168)), Some((6.6950407, 13.343406)), false).unwrap();
+    assert_near(s, 241.02147, 480.3626);
+  }
+
+  #[test]
+  fn display_size_fallbacks_and_invalid_values() {
+    assert_eq!(display_size(None, Some((2.0, 1.0)), false), Some(Size::new(72.0, 36.0)));
     assert_eq!(
-      display_size(Some((2.0, 1.0)), Some((f32::NAN, 1.0))),
+      display_size(Some((2.0, 1.0)), Some((f32::NAN, 1.0)), false),
       Some(Size::new(72.0, 36.0))
     );
-    assert_eq!(display_size(Some((0.0, 1.0)), None), None);
+    assert_eq!(display_size(Some((0.0, 1.0)), None, true), None);
+    let s = display_size(Some((2.0, 1.0)), None, true).unwrap();
+    assert_near(s, 73.44, 37.44);
   }
 }
 

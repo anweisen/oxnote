@@ -48,22 +48,21 @@ found a difference. Verify: oracle comparison of ramps and dots; unit tests for 
 
 ### M15-4 Images not matched by position against OneNote
 
-Status: waiting on W5 for P1/P2 (low priority); the public sample is measured, its rule is open. Moved from M9-4.
+Status: done (2026-12-17), the laptop re-runs W5 in Task 10. Moved from M9-4.
 
-W5 on the public sample (2026-12-14, `real "testdata/onenote-rs/New Section Group" --onenote`): the one page-level
-image (Test Page 3, PNG 892 x 1263 px, picture 18.583334 x 26.3125 and layout box 12.395833 x 17.541666 half inches,
-offset 0.9166665, 2.0408335) is at OneNote's position exactly, but OneNote's size is 444.81 x 630.06 pt, 1.44 pt
-(0.04 half inches) smaller in both axes than the layout box oxnote uses (446.25 x 631.5). Not fixed: the only other
-measurement goes the other way. The 127.7 dpi printout scan of M9-1 (`size_tests`) has layout 595.32 x 841.92 pt and
-OneNote 596.8 x 843.4 pt, about 1.44 pt larger. A constant would make that one 2.9 pt off; "1.44 pt past the box, away
-from the natural size" fits both but rests on two images (one rounded to 0.1 pt). Needed to decide: OneNote's image
-`Size` next to the importer's picture and layout values for images that are shrunk, enlarged and unresized (W5 on
-P1/P2 with these three numbers per image, or a harness case with one of each). Until then
-`real:New Section Group/oxnote` is a known failure. The probe now carries page-level `image_rects` and `ink_rects`
-(OneNote `Position`/`Size` vs the importer's layout, compared within 1 pt by the harness); W5 runs it on P1/P2.
-
-While checking M9-1, 8 images on P1/P2 could not be matched to OneNote by position (their size rule is fine; the 8 are
-not recorded anywhere). Find out whether they are misplaced and fix if so, with a synthetic fixture.
+W5 on P2 (2026-12-16, OneNote COM page XML vs `oxnote probe`, 348 page-level images): every position matches OneNote
+exactly (< 0.01 pt; the 8 unmatched images of M9-1 did not reproduce). On sizes, 201 of 348 images are exactly 1.44 pt
+(0.04 half inches = 0.02 in, i.e. 0.72 pt per side) larger in OneNote in both width and height, and the other 147 match
+exactly (111 user-resized, 34 auto-fit to width 360 or height 468, and 2 unresized images smaller than the auto-fit
+box). Checking the `.one` properties shows those 201 are exactly the printout images (`DisplayedPageNumber` `0x14003480`
+set, exposed by `onenote_parser` as `Image::displayed_page_number()`). The public sample (`testdata/onenote-rs/New
+Section Group`, Test Page 3, `DisplayedPageNumber = 1`, layout 12.395833 x 17.541666 half inches = 446.25 x 631.5 pt ->
+OneNote 447.69 x 632.94 pt; the earlier 2026-12-14 note had inverted the sign) and the M9-1 printout scan (595.32 x
+841.92 pt -> OneNote 596.8 x 843.4 pt) follow the same +1.44 pt printout border rule. `display_size` in
+`oxnote-import-one/src/content.rs` now adds 1.44 pt per axis when `displayed_page_number().is_some()`, unit and fixture
+tests cover it, probe snapshots are updated, and `real:New Section Group/oxnote@onenote` is removed from
+`tools/onenote-harness/known-failures.json`. Open edge case for Task 10 if a user-resized printout is ever checked: P2
+has no user-resized printouts (`IsLayoutSizeSetByUser` is not exposed by `onenote_parser`).
 
 ### M15-5 Page backgrounds imported from .one
 

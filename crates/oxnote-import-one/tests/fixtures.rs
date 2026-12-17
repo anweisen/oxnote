@@ -760,3 +760,54 @@ fn backgrounds_match_oracle() {
     );
   }
 }
+
+/// Printout images (`DisplayedPageNumber` set) carry OneNote's 1.44 pt border per axis; regular images stay exact.
+#[test]
+fn image_sizes_match_onenote_oracle() {
+  let near = |s: oxnote_core::Size, w: f32, h: f32| {
+    assert!(
+      (s.width - w).abs() < 0.01 && (s.height - h).abs() < 0.01,
+      "got {s:?}, expected ({w}, {h})"
+    );
+  };
+
+  let imp = import("onenote-rs/New Section Group");
+  let page3 = imp.notebook.pages().find(|p| p.title == "Test Page 3").unwrap();
+  let img = page3
+    .blocks
+    .iter()
+    .find_map(|b| match &b.content {
+      BlockContent::Image(i) => Some(i),
+      _ => None,
+    })
+    .unwrap();
+  near(img.size.unwrap(), 447.69, 632.94);
+
+  let imp = import("joplin-converter/Printout.one");
+  let page = imp.notebook.pages().next().unwrap();
+  let pdf_page = page
+    .blocks
+    .iter()
+    .find_map(|b| match &b.content {
+      BlockContent::PdfPage(p) => Some(p),
+      _ => None,
+    })
+    .unwrap();
+  near(pdf_page.size.unwrap(), 613.44, 793.44);
+
+  let imp = import("onenote-rs/New Section 1.one");
+  let mut inline_sizes = Vec::new();
+  for page in imp.notebook.pages() {
+    for block in &page.blocks {
+      if let BlockContent::Text(t) = &block.content {
+        t.walk(&mut |item| {
+          if let TextItem::Image(i) = item {
+            inline_sizes.push(i.size.unwrap());
+          }
+        });
+      }
+    }
+  }
+  assert_eq!(inline_sizes.len(), 1);
+  near(inline_sizes[0], 450.0, 253.5);
+}

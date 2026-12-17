@@ -15,8 +15,8 @@ expression: "probe(\"joplin-converter/Printout.one\")"
             [
               36.0,
               180.72,
-              612.0,
-              792.0
+              613.44,
+              793.44
             ]
           ],
           "images": 1,
