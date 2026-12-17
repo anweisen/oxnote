@@ -123,7 +123,7 @@ impl PenInput {
               color: style.color,
               width: style.width,
               fit_to_curve: false,
-              points: vec![point(s)],
+              points: vec![point(s)].into(),
             })
         }
         PenEvent::Move(samples) => {

@@ -265,7 +265,7 @@ fn stroke(tool: InkTool, color: Color, width: f32, points: Vec<InkPoint>) -> Str
     color,
     width,
     fit_to_curve: false,
-    points,
+    points: points.into(),
   }
 }
 
@@ -1785,8 +1785,8 @@ fn ink_in_many_storage_windows_matches_one_window() {
     Point::new(5.0, 5.0),
     BlockContent::Ink(InkContent {
       strokes: vec![
-        stroke(InkTool::Pen, Color::rgba(20, 40, 160, 160), 1.0, pen.points.clone()),
-        stroke(InkTool::Pen, Color::rgba(200, 30, 30, 200), 1.0, added.points.clone()),
+        stroke(InkTool::Pen, Color::rgba(20, 40, 160, 160), 1.0, pen.points.to_vec()),
+        stroke(InkTool::Pen, Color::rgba(200, 30, 30, 200), 1.0, added.points.to_vec()),
       ],
     }),
   )]);
@@ -2408,10 +2408,7 @@ fn lift_scene() -> (Block, Stroke, Stroke, Stroke, Stroke) {
 
 fn moved(s: &Stroke, by: Point) -> Stroke {
   let mut s = s.clone();
-  for p in &mut s.points {
-    p.x += by.x;
-    p.y += by.y;
-  }
+  s.points.translate(by.x, by.y);
   s
 }
 

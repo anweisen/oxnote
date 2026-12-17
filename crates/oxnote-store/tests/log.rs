@@ -205,7 +205,9 @@ fn ink_is_stored_canonical() {
   let mut a = replica(device(1));
   let p = PageId::new();
   let mut s = stroke(f32::NAN);
-  s.points[1].x = 1.0 / 3.0;
+  let mut p1 = s.points.get(1).unwrap();
+  p1.x = 1.0 / 3.0;
+  s.points.set(1, p1);
   let block = ink_block(vec![s.clone()]);
   let id = block.id;
   a.apply(
@@ -218,7 +220,7 @@ fn ink_is_stored_canonical() {
   )
   .unwrap();
   s.canonicalize();
-  assert_eq!((s.points[0].x, s.points[1].x), (0.0, 85.0 / 256.0));
+  assert_eq!((s.points.xy()[0][0], s.points.xy()[1][0]), (0.0, 85.0 / 256.0));
   let ink = |st: &Store<MemoryStorage>| st.state().blocks[&id].block.content.clone();
   assert_eq!(ink(&a), BlockContent::Ink(InkContent { strokes: vec![s] }));
   let reopened = Store::open(a.storage().clone(), device(2)).unwrap();
@@ -233,6 +235,11 @@ fn assets_are_content_addressed() {
   let path = oxnote_store::asset_path(&h);
   assert!(path.starts_with(&format!("assets/{}/", &h.hex()[..2])));
   assert_eq!(a.asset_bytes(&h).unwrap().as_deref(), Some(&b"png bytes"[..]));
+  assert!(oxnote_core::AssetSource::has_asset(&a, &h));
+  assert!(!oxnote_core::AssetSource::has_asset(
+    &a,
+    &oxnote_core::ContentHash::of(b"missing"),
+  ));
   // no temp file left behind
   assert!(a.storage().files().keys().all(|k| !k.ends_with(".tmp")));
   // a partially synced asset does not count

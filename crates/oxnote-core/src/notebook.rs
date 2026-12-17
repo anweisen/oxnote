@@ -7,6 +7,7 @@ use crate::background::PageBackground;
 use crate::block::{Block, BlockContent};
 use crate::geom::Color;
 use crate::id::{AssetId, DocumentId, NotebookId, PageId, SectionGroupId, SectionId};
+use crate::index::{IndexEntry, IndexGroup, IndexSection, NotebookIndex, PageSummary};
 use crate::pdf::{PdfDocument, PdfPageRef};
 use crate::text::TextItem;
 
@@ -124,6 +125,37 @@ impl Notebook {
   pub fn pages(&self) -> impl Iterator<Item = &Page> {
     self.sections().into_iter().flat_map(|(_, s)| s.pages.iter())
   }
+
+  /// Lightweight index of the notebook's tree, page summaries, assets, and documents.
+  pub fn index(&self) -> NotebookIndex {
+    NotebookIndex {
+      id: self.id,
+      name: self.name.clone(),
+      color: self.color,
+      entries: index_entries(&self.entries),
+      assets: self.assets.clone(),
+      documents: self.documents.clone(),
+    }
+  }
+}
+
+fn index_entries(entries: &[SectionEntry]) -> Vec<IndexEntry> {
+  entries
+    .iter()
+    .map(|entry| match entry {
+      SectionEntry::Group(g) => IndexEntry::Group(IndexGroup {
+        id: g.id,
+        name: g.name.clone(),
+        entries: index_entries(&g.entries),
+      }),
+      SectionEntry::Section(s) => IndexEntry::Section(IndexSection {
+        id: s.id,
+        name: s.name.clone(),
+        color: s.color,
+        pages: s.pages.iter().map(Page::summary).collect(),
+      }),
+    })
+    .collect()
 }
 
 fn collect_sections<'a>(
@@ -144,7 +176,7 @@ fn collect_sections<'a>(
 }
 
 /// Number of blocks per kind on a page; nested items inside text blocks are counted separately.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockCounts {
   pub text: usize,
   pub image: usize,
@@ -190,7 +222,32 @@ impl Page {
   }
 
   pub fn block_counts(&self) -> BlockCounts {
+    self.counts_and_points().0
+  }
+
+  /// Total ink sample points on this page (top-level and inline ink blocks).
+  pub fn ink_points(&self) -> usize {
+    self.counts_and_points().1
+  }
+
+  pub fn summary(&self) -> PageSummary {
+    let (counts, ink_points) = self.counts_and_points();
+    PageSummary {
+      id: self.id,
+      title: self.title.clone(),
+      level: self.level,
+      created_ms: self.created_ms,
+      modified_ms: self.modified_ms,
+      author: self.author.clone(),
+      background: self.background.clone(),
+      counts,
+      ink_points,
+    }
+  }
+
+  fn counts_and_points(&self) -> (BlockCounts, usize) {
     let mut c = BlockCounts::default();
+    let mut ink_points = 0usize;
     for block in &self.blocks {
       match &block.content {
         BlockContent::Text(t) => {
@@ -202,6 +259,7 @@ impl Page {
             TextItem::Ink(i) => {
               c.ink += 1;
               c.strokes += i.strokes.len();
+              ink_points += i.strokes.iter().map(|s| s.points.len()).sum::<usize>();
             }
             TextItem::File(_) => c.file += 1,
           });
@@ -210,12 +268,13 @@ impl Page {
         BlockContent::Ink(i) => {
           c.ink += 1;
           c.strokes += i.strokes.len();
+          ink_points += i.strokes.iter().map(|s| s.points.len()).sum::<usize>();
         }
         BlockContent::File(_) => c.file += 1,
         BlockContent::PdfPage(_) => c.pdf_page += 1,
       }
     }
-    c
+    (c, ink_points)
   }
 }
 
@@ -225,7 +284,7 @@ mod tests {
   use crate::StrokeId;
   use crate::block::{Anchor, ImageContent, PdfPageContent};
   use crate::geom::Point;
-  use crate::ink::{InkContent, InkPoint, InkTool, Stroke};
+  use crate::ink::{InkContent, InkPoint, InkTool, Stroke, StrokePoints};
   use crate::text::{Paragraph, TextContent, TextRun};
 
   fn sample() -> Notebook {
@@ -268,10 +327,10 @@ mod tests {
           color: Color::rgba(255, 255, 0, 128),
           width: 8.0,
           fit_to_curve: false,
-          points: vec![
+          points: StrokePoints::from(vec![
             InkPoint::with_pressure(0.0, 0.0, 0.3),
             InkPoint::with_pressure(5.0, 1.0, 0.9),
-          ],
+          ]),
         }],
       }),
     );

@@ -62,15 +62,16 @@ fn stroke_svg(stroke: &Stroke, out: &mut String) {
     return;
   }
   let _ = write!(out, r#"<g stroke="{color}"{opacity_attr}{cap}>"#);
-  for pair in pts.windows(2) {
-    let pressure = (pair[0].pressure.unwrap_or(1.0) + pair[1].pressure.unwrap_or(1.0)) / 2.0;
+  let xy = pts.xy();
+  for i in 0..xy.len() - 1 {
+    let pressure = (pts.pressure_at(i).unwrap_or(1.0) + pts.pressure_at(i + 1).unwrap_or(1.0)) / 2.0;
     let _ = write!(
       out,
       r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke-width="{}"/>"#,
-      num(pair[0].x),
-      num(pair[0].y),
-      num(pair[1].x),
-      num(pair[1].y),
+      num(xy[i][0]),
+      num(xy[i][1]),
+      num(xy[i + 1][0]),
+      num(xy[i + 1][1]),
       num((stroke.width * pressure).max(0.1))
     );
   }
@@ -96,7 +97,7 @@ mod tests {
       color: Color::rgb(0, 0, 255),
       width: 2.0,
       fit_to_curve: false,
-      points,
+      points: points.into(),
     }
   }
 

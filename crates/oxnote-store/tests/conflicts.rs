@@ -322,7 +322,9 @@ fn adding_a_known_stroke_id_replaces_it() {
   .unwrap();
   sync(&a, &mut b);
   let mut moved = s0.clone();
-  moved.points[0].x = 50.0;
+  let mut p0 = moved.points.get(0).unwrap();
+  p0.x = 50.0;
+  moved.points.set(0, p0);
   // replaced in place (order kept), sent twice: still no duplicate
   let add = |strokes: Vec<_>, after| Op::AddStrokes {
     block: id,
@@ -345,7 +347,7 @@ fn adding_a_known_stroke_id_replaces_it() {
   let BlockContent::Ink(ink) = &nb.pages().next().unwrap().blocks[0].content else {
     panic!()
   };
-  assert_eq!(ink.strokes[0].points[0].x, 50.0);
+  assert_eq!(ink.strokes[0].points.xy()[0][0], 50.0);
 
   // re-adding a removed stroke after its old neighbour restores its place; `null` = front, unknown anchor = end
   a.apply(
@@ -386,7 +388,9 @@ fn a_stroke_moved_while_erased_elsewhere_stays_erased() {
   .unwrap();
   sync(&a, &mut b);
   let mut moved = s0.clone();
-  moved.points[0].x += 30.0;
+  let mut p0 = moved.points.get(0).unwrap();
+  p0.x += 30.0;
+  moved.points.set(0, p0);
   let add = |s: &oxnote_core::Stroke, revive| Op::AddStrokes {
     block: id,
     strokes: vec![s.clone()],

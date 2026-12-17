@@ -2,7 +2,7 @@
 //! expands them into a centripetal Catmull-Rom spline (no cusps or loops inside a span, unlike the uniform one)
 //! through every point, flattened to line segments in page space.
 
-use oxnote_core::InkPoint;
+use oxnote_core::{InkPoint, StrokePoints};
 
 /// Flatness in page points: a span whose Bezier controls lie `dev` off its chord gets `sqrt(dev / tolerance)`
 /// segments. 0.05 rather than 0.02: the finer value drew twice the segments of the synthetic bench page (M15-1).
@@ -13,19 +13,22 @@ pub const MAX_SUBDIVISIONS: usize = 16;
 /// Appends the curve through `points` to `out`: every input point (minus consecutive repeats) and up to
 /// [`MAX_SUBDIVISIONS`]` - 1` points between each pair. With fewer than three distinct points, or a non-finite
 /// coordinate, the points are copied unchanged.
-pub fn catmull_rom(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>) {
-  let mut p: Vec<&InkPoint> = Vec::with_capacity(points.len());
-  for q in points {
+pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint>) {
+  let mut p: Vec<InkPoint> = Vec::with_capacity(points.len());
+  let mut finite = true;
+  for q in points.iter() {
+    if !q.x.is_finite() || !q.y.is_finite() {
+      finite = false;
+    }
     if p.last().is_none_or(|l| l.x != q.x || l.y != q.y) {
       p.push(q);
     }
   }
-  let finite = points.iter().all(|q| q.x.is_finite() && q.y.is_finite());
   if p.len() < 3 || !finite {
-    out.extend_from_slice(points);
+    out.extend(points.iter());
     return;
   }
-  let v = |q: &InkPoint| [f64::from(q.x), f64::from(q.y)];
+  let v = |q: InkPoint| [f64::from(q.x), f64::from(q.y)];
   let n = p.len();
   let at = |i: isize| -> [f64; 2] {
     if i < 0 {
@@ -55,7 +58,7 @@ pub fn catmull_rom(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>)
     }
     let dev = segment_distance(b1, p1, p2).max(segment_distance(b2, p1, p2));
     let steps = ((dev / tolerance).sqrt().ceil() as usize).clamp(1, MAX_SUBDIVISIONS);
-    out.push(*p[i]);
+    out.push(p[i]);
     let (s, e) = (p[i], p[i + 1]);
     for j in 1..steps {
       let t = j as f64 / steps as f64;
@@ -75,7 +78,7 @@ pub fn catmull_rom(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>)
       });
     }
   }
-  out.push(*p[n - 1]);
+  out.push(p[n - 1]);
 }
 
 /// Centripetal knot interval: the square root of the distance.
@@ -185,7 +188,7 @@ mod tests {
 
   fn curve(points: &[InkPoint]) -> Vec<InkPoint> {
     let mut out = Vec::new();
-    catmull_rom(points, CURVE_TOLERANCE_PT, &mut out);
+    catmull_rom(&StrokePoints::from(points), CURVE_TOLERANCE_PT, &mut out);
     out
   }
 

@@ -179,7 +179,10 @@ fn strokes_on_a_pdf_page_go_into_its_annotation_layer() {
     panic!()
   };
   // relative to the PDF page's top left
-  assert_eq!((ink.strokes[0].points[0].x, ink.strokes[0].points[0].y), (80.0, 100.0));
+  assert_eq!(
+    (ink.strokes[0].points.xy()[0][0], ink.strokes[0].points.xy()[0][1]),
+    (80.0, 100.0)
+  );
   let loose = page
     .blocks
     .iter()
@@ -370,7 +373,7 @@ fn ink_where_written(ed: &mut Editor<MemoryStorage>, written: &[(f32, f32)]) {
         ink
           .strokes
           .iter()
-          .map(move |s| (s.points[0].x + o.x, s.points[0].y + o.y))
+          .map(move |s| (s.points.xy()[0][0] + o.x, s.points.xy()[0][1] + o.y))
       })
       .collect()
   };
@@ -406,7 +409,7 @@ fn pen_line(ed: &mut Editor<MemoryStorage>, x: f32, y: f32) -> (f32, f32) {
   let [(_, origin, stroke)] = delta.added_strokes.as_slice() else {
     panic!("one stroke added: {:?}", delta.added_strokes)
   };
-  let p = stroke.points[0];
+  let p = stroke.points.first().unwrap();
   assert_eq!(
     (p.x + origin.x, p.y + origin.y),
     (x, y),

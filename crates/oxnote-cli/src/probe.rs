@@ -136,7 +136,7 @@ fn add_ink(pp: &mut ProbePage, strokes: &[Stroke]) {
   let count = |f: fn(&Stroke) -> bool| strokes.iter().filter(|s| f(s)).count() as u32;
   pp.ink_objects += 1;
   *pp.ink_strokes.get_or_insert(0) += strokes.len() as u32;
-  *pp.ink_pressure_strokes.get_or_insert(0) += count(|s| s.points.iter().any(|p| p.pressure.is_some()));
+  *pp.ink_pressure_strokes.get_or_insert(0) += count(|s| s.has_pressure());
   *pp.ink_curve_strokes.get_or_insert(0) += count(|s| s.fit_to_curve);
 }
 

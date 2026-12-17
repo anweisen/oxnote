@@ -7,8 +7,8 @@
 )]
 
 use oxnote_core::{
-  Anchor, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkContent, InkPoint, InkTool, NodeId,
-  PdfPageContent, Point, Size, Stroke, StrokeId, Table, TableCell, TableRow, TextContent, TextItem,
+  Anchor, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkContent, InkTool, NodeId, PdfPageContent,
+  Point, Size, Stroke, StrokeId, StrokePoints, Table, TableCell, TableRow, TextContent, TextItem,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -99,19 +99,19 @@ struct StrokeDef {
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   fit_to_curve: bool,
   #[serde(with = "points")]
-  points: Vec<InkPoint>,
+  points: StrokePoints,
 }
 
 mod points {
   use super::*;
 
-  pub fn serialize<S: Serializer>(points: &[InkPoint], s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&crate::points::encode(points))
+  pub fn serialize<S: Serializer>(points: &StrokePoints, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::points::encode_points(points))
   }
 
-  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<InkPoint>, D::Error> {
+  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<StrokePoints, D::Error> {
     let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-    crate::points::decode(&s).map_err(|e| serde::de::Error::custom(format!("stroke points: {e}")))
+    crate::points::decode_points(&s).map_err(|e| serde::de::Error::custom(format!("stroke points: {e}")))
   }
 }
 
@@ -182,7 +182,7 @@ pub(crate) mod content_opt {
 
 #[cfg(test)]
 mod tests {
-  use oxnote_core::{BlockContent, Paragraph, TextRun};
+  use oxnote_core::{BlockContent, InkPoint, Paragraph, TextRun};
   use serde_json::json;
 
   use super::*;
@@ -198,7 +198,7 @@ mod tests {
         color: Color::rgb(1, 2, 3),
         width: 2.5,
         fit_to_curve: false,
-        points,
+        points: StrokePoints::from(points),
       }],
     }
   }

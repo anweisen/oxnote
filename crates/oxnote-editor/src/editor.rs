@@ -458,19 +458,23 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.cache()?;
     let cache = self.cache.as_ref().expect("built above");
-    let mut index = StrokeIndex::new();
     let state = match &self.source {
       Source::Store(s) => s.state(),
       Source::ReadOnly { state, .. } => state,
     };
-    for id in &cache.order {
-      if let BlockContent::Ink(ink) = &state.blocks[id].block.content {
-        let origin = cache.origins[id];
-        for s in &ink.strokes {
-          index.insert((*id, s.id), s, origin);
-        }
-      }
-    }
+    let index = StrokeIndex::from_strokes(
+      cache
+        .order
+        .iter()
+        .filter_map(|id| {
+          let BlockContent::Ink(ink) = &state.blocks[id].block.content else {
+            return None;
+          };
+          let origin = cache.origins[id];
+          Some(ink.strokes.iter().map(move |s| ((*id, s.id), s, origin)))
+        })
+        .flatten(),
+    );
     self.index = Some(index);
     Ok(())
   }
@@ -995,10 +999,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       true => self.origin(layer)?,
       false => Point::ZERO,
     };
-    for p in &mut stroke.points {
-      p.x -= origin.x;
-      p.y -= origin.y;
-    }
+    stroke.points.translate(-origin.x, -origin.y);
     stroke.canonicalize();
     changes.push(Change::Stroke {
       block: layer,
@@ -1271,10 +1272,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             continue;
           };
           let mut to = cur.clone();
-          for p in &mut to.points {
-            p.x += dx;
-            p.y += dy;
-          }
+          to.points.translate(dx, dy);
           to.canonicalize();
           changes.push(Change::Stroke {
             block: b,

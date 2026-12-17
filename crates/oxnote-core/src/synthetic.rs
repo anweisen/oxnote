@@ -1,6 +1,6 @@
 //! Deterministic synthetic pages for benchmarks and latency tests.
 
-use crate::{Block, BlockContent, Color, InkContent, InkPoint, InkTool, Page, Point, Stroke, StrokeId};
+use crate::{Block, BlockContent, Color, InkContent, InkPoint, InkTool, Page, Point, Stroke, StrokeId, StrokePoints};
 
 pub const SEED: u64 = 0x0A11_CE5E_ED00_0009;
 pub const LARGE_STROKES: usize = 20_000;
@@ -55,7 +55,7 @@ pub fn ink_page(strokes: usize) -> Page {
     };
     let (mut x, mut y) = (rng.range(20.0, PAGE_SIZE.0 - 20.0), rng.range(20.0, PAGE_SIZE.1 - 20.0));
     let mut heading = rng.range(0.0, std::f32::consts::TAU);
-    let mut points = Vec::with_capacity(n);
+    let mut points = StrokePoints::with_capacity(n);
     for i in 0..n {
       heading += rng.range(-0.35, 0.35);
       x = (x + heading.cos() * rng.range(0.4, 1.6)).clamp(0.0, PAGE_SIZE.0);
@@ -67,7 +67,7 @@ pub fn ink_page(strokes: usize) -> Page {
         InkPoint::new(x, y)
       });
     }
-    let band = ((points[0].y / BAND_HEIGHT) as usize).min(bands - 1);
+    let band = ((points.xy()[0][1] / BAND_HEIGHT) as usize).min(bands - 1);
     blocks[band].push(Stroke {
       id: StrokeId::new(),
       tool,

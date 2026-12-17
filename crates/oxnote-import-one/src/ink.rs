@@ -1,5 +1,5 @@
 use onenote_parser::contents::{Ink, InkStroke};
-use oxnote_core::{Color, InkContent, InkPoint, InkTool, Rect, Stroke, StrokeId};
+use oxnote_core::{Color, InkContent, InkPoint, InkTool, Rect, Stroke, StrokeId, StrokePoints};
 
 use crate::PT_PER_INK_UNIT;
 use crate::content::PageCtx;
@@ -37,7 +37,7 @@ impl PageCtx<'_> {
 
   fn stroke(&mut self, stroke: &InkStroke) -> Option<Stroke> {
     let ignore_pressure = stroke.ignore_pressure();
-    let points: Vec<InkPoint> = stroke
+    let points: StrokePoints = stroke
       .absolute_path()
       .iter()
       .map(|p| InkPoint {

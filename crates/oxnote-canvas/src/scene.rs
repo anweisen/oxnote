@@ -7,8 +7,8 @@ use std::ops::Range;
 use glyphon::cosmic_text::Align;
 use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
-  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkTool, ListKind,
-  Notebook, Page, PageBackground, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
+  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkTool, ListKind, Page,
+  PageBackground, PageContext, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
 
 use crate::HeaderDateFormat;
@@ -265,13 +265,13 @@ fn caret(tb: &TextBox, x: f32, top: f32, height: f32) -> Rect {
 
 /// Blocks not shown: PDF pages hidden by a replace or delete (`PdfDocument::removed`) and everything anchored to them,
 /// directly or through other blocks.
-pub fn hidden_blocks(page: &Page, notebook: &Notebook) -> HashSet<BlockId> {
+pub fn hidden_blocks(page: &Page, context: &(impl PageContext + ?Sized)) -> HashSet<BlockId> {
   let by_id: HashMap<BlockId, &Block> = page.blocks.iter().map(|b| (b.id, b)).collect();
   let mut memo = HashMap::new();
   page
     .blocks
     .iter()
-    .filter(|b| is_hidden(b, &by_id, notebook, &mut memo, 0))
+    .filter(|b| is_hidden(b, &by_id, context, &mut memo, 0))
     .map(|b| b.id)
     .collect()
 }
@@ -279,7 +279,7 @@ pub fn hidden_blocks(page: &Page, notebook: &Notebook) -> HashSet<BlockId> {
 fn is_hidden(
   block: &Block,
   by_id: &HashMap<BlockId, &Block>,
-  notebook: &Notebook,
+  context: &(impl PageContext + ?Sized),
   memo: &mut HashMap<BlockId, bool>,
   depth: usize,
 ) -> bool {
@@ -287,12 +287,12 @@ fn is_hidden(
     return h;
   }
   let hidden = match (&block.content, block.anchor) {
-    (BlockContent::PdfPage(p), _) if notebook.is_pdf_page_removed(p.page) => true,
-    (_, Some(Anchor::PdfPage { page })) => notebook.is_pdf_page_removed(page),
+    (BlockContent::PdfPage(p), _) if context.is_pdf_page_removed(p.page) => true,
+    (_, Some(Anchor::PdfPage { page })) => context.is_pdf_page_removed(page),
     // anchor cycles are cut off like in `resolve_origins`
     (_, Some(Anchor::Block { block: target })) if depth < 64 => by_id
       .get(&target)
-      .is_some_and(|t| is_hidden(t, by_id, notebook, memo, depth + 1)),
+      .is_some_and(|t| is_hidden(t, by_id, context, memo, depth + 1)),
     _ => false,
   };
   memo.insert(block.id, hidden);
@@ -313,7 +313,7 @@ fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
 pub struct Builder<'a> {
   fonts: &'a mut Fonts,
   images: &'a HashMap<AssetId, ImageInfo>,
-  notebook: &'a Notebook,
+  context: &'a dyn PageContext,
   scene: Scene,
   /// The top-level text block whose paragraphs are being laid out (not inside a table).
   text_block: Option<BlockId>,
@@ -324,7 +324,7 @@ pub struct Builder<'a> {
 impl Scene {
   pub fn build(
     page: &Page,
-    notebook: &Notebook,
+    context: &dyn PageContext,
     fonts: &mut Fonts,
     images: &HashMap<AssetId, ImageInfo>,
     header_date: HeaderDateFormat,
@@ -333,7 +333,7 @@ impl Scene {
     let mut b = Builder {
       fonts,
       images,
-      notebook,
+      context,
       scene: Scene::default(),
       text_block: None,
       last_paragraph: None,
@@ -353,7 +353,7 @@ impl Scene {
       .map(|s| s.points.len().max(2) - 1)
       .sum();
     b.scene.shapes[0].reserve(segments);
-    let hidden = hidden_blocks(page, notebook);
+    let hidden = hidden_blocks(page, context);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
       let origin = origins.get(&block.id).copied().unwrap_or(block.position);
       let rect = b.block(block, origin);
@@ -553,7 +553,7 @@ impl Builder<'_> {
       }
       BlockContent::File(f) => self.file(f, origin),
       BlockContent::PdfPage(p) => {
-        let resolved = self.notebook.resolve_pdf_page(p.page);
+        let resolved = self.context.resolve_pdf_page(p.page);
         let size = p
           .size
           .or(block.size)
@@ -1121,8 +1121,8 @@ mod tests {
   use super::*;
   use crate::HeaderDate;
   use oxnote_core::{
-    InkContent, InkPoint, InkTool, ListMarker, PageId, PdfDocument, PdfPageContent, Stroke, StrokeId, TableCell,
-    TableRow, TextContent, TextRun,
+    InkContent, InkPoint, InkTool, ListMarker, Notebook, PageId, PdfDocument, PdfPageContent, Stroke, StrokeId,
+    TableCell, TableRow, TextContent, TextRun,
   };
 
   fn page(blocks: Vec<Block>) -> Page {
@@ -1507,7 +1507,7 @@ mod tests {
           color: Color::rgb(255, 255, 0),
           width: 10.0,
           fit_to_curve: false,
-          points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(50.0, 0.0)],
+          points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(50.0, 0.0)].into(),
         },
         Stroke {
           id: StrokeId::new(),
@@ -1515,7 +1515,7 @@ mod tests {
           color: Color::BLACK,
           width: 2.0,
           fit_to_curve: false,
-          points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(10.0, 30.0)],
+          points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(10.0, 30.0)].into(),
         },
       ],
     };
@@ -1693,7 +1693,7 @@ mod tests {
 
   #[test]
   fn runs_cover_range_in_order() {
-    let points: Vec<InkPoint> = (0..2600)
+    let points: oxnote_core::StrokePoints = (0..2600)
       .map(|i| InkPoint::new(i as f32 * 0.5, 30.0 + (i as f32 * 0.1).sin() * 20.0))
       .collect();
     let ink = InkContent {

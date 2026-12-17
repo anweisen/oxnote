@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::ops::Range;
 
 use oxnote_core::{Point, Rect, Stroke};
 
@@ -14,14 +15,16 @@ pub const CELL: f32 = 16.0;
 #[derive(Clone, Debug)]
 struct Entry<K> {
   key: K,
-  /// Page coordinates and radius per point.
-  pts: Vec<[f32; 3]>,
+  /// Slice in `StrokeIndex::pts` (page coordinates and radius per point).
+  range: Range<u32>,
   bounds: Rect,
 }
 
 /// Strokes of one page (or ink block) by key, each segment filed under every grid cell its capsule touches.
 #[derive(Clone, Debug)]
 pub struct StrokeIndex<K> {
+  /// Flat arena of `[x, y, radius]` points for all indexed strokes.
+  pts: Vec<[f32; 3]>,
   cells: HashMap<(i32, i32), Vec<(u32, u32)>>,
   entries: Vec<Option<Entry<K>>>,
   slots: HashMap<K, u32>,
@@ -32,6 +35,7 @@ pub struct StrokeIndex<K> {
 impl<K> Default for StrokeIndex<K> {
   fn default() -> Self {
     Self {
+      pts: Vec::new(),
       cells: HashMap::new(),
       entries: Vec::new(),
       slots: HashMap::new(),
@@ -53,9 +57,61 @@ fn segs(n: usize) -> usize {
   n.saturating_sub(1).max(usize::from(n > 0))
 }
 
+fn file_pts(cells: &mut HashMap<(i32, i32), Vec<(u32, u32)>>, slot: u32, pts: &[[f32; 3]]) {
+  let n = pts.len();
+  for i in 0..segs(n) {
+    let (a, b) = (pts[i], pts[(i + 1).min(n - 1)]);
+    let r = a[2].max(b[2]);
+    let (x0, y0, x1, y1) = cell_range(
+      a[0].min(b[0]) - r,
+      a[1].min(b[1]) - r,
+      a[0].max(b[0]) + r,
+      a[1].max(b[1]) + r,
+    );
+    if (x1 as i64 - x0 as i64 + 1) * (y1 as i64 - y0 as i64 + 1) > 1 << 16 {
+      // absurdly long segment (corrupt data): one cell, found by the full scan of huge queries only
+      cells.entry((x0, y0)).or_default().push((slot, i as u32));
+      continue;
+    }
+    for cy in y0..=y1 {
+      for cx in x0..=x1 {
+        cells.entry((cx, cy)).or_default().push((slot, i as u32));
+      }
+    }
+  }
+}
+
 impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// Bulk-build an index from an iterator of `(key, stroke, origin)` and shrink cell vectors to fit.
+  pub fn from_strokes<'a>(iter: impl IntoIterator<Item = (K, &'a Stroke, Point)>) -> Self {
+    let iter = iter.into_iter();
+    let cap = iter.size_hint().0;
+    let mut index = Self {
+      pts: Vec::new(),
+      cells: HashMap::new(),
+      entries: Vec::with_capacity(cap),
+      slots: HashMap::with_capacity(cap),
+      dead: 0,
+      segments: 0,
+    };
+    for (key, stroke, origin) in iter {
+      index.insert(key, stroke, origin);
+    }
+    if index.dead > 0 {
+      index.compact();
+    }
+    for list in index.cells.values_mut() {
+      list.shrink_to_fit();
+    }
+    index.pts.shrink_to_fit();
+    index.entries.shrink_to_fit();
+    index.cells.shrink_to_fit();
+    index.slots.shrink_to_fit();
+    index
   }
 
   pub fn len(&self) -> usize {
@@ -78,41 +134,25 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   /// Index `stroke` drawn at `origin` (its block's page position) under `key`, replacing an earlier one.
   pub fn insert(&mut self, key: K, stroke: &Stroke, origin: Point) {
     self.remove(key);
-    let pts: Vec<[f32; 3]> = stroke
-      .points
-      .iter()
-      .map(|p| [p.x + origin.x, p.y + origin.y, radius(stroke.width, p.pressure)])
-      .collect();
-    let bounds = Rect::bounding(pts.iter().map(|p| Point::new(p[0], p[1]))).unwrap_or_default();
-    let slot = self.entries.len() as u32;
-    self.file(slot, &pts);
-    self.segments += segs(pts.len());
-    self.entries.push(Some(Entry { key, pts, bounds }));
-    self.slots.insert(key, slot);
-  }
-
-  fn file(&mut self, slot: u32, pts: &[[f32; 3]]) {
-    let n = pts.len();
-    for i in 0..segs(n) {
-      let (a, b) = (pts[i], pts[(i + 1).min(n - 1)]);
-      let r = a[2].max(b[2]);
-      let (x0, y0, x1, y1) = cell_range(
-        a[0].min(b[0]) - r,
-        a[1].min(b[1]) - r,
-        a[0].max(b[0]) + r,
-        a[1].max(b[1]) + r,
-      );
-      if (x1 as i64 - x0 as i64 + 1) * (y1 as i64 - y0 as i64 + 1) > 1 << 16 {
-        // absurdly long segment (corrupt data): one cell, found by the full scan of huge queries only
-        self.cells.entry((x0, y0)).or_default().push((slot, i as u32));
-        continue;
-      }
-      for cy in y0..=y1 {
-        for cx in x0..=x1 {
-          self.cells.entry((cx, cy)).or_default().push((slot, i as u32));
-        }
-      }
+    let start = self.pts.len() as u32;
+    let xy = stroke.points.xy();
+    self.pts.reserve(xy.len());
+    for (i, &[x, y]) in xy.iter().enumerate() {
+      self.pts.push([
+        x + origin.x,
+        y + origin.y,
+        radius(stroke.width, stroke.points.pressure_at(i)),
+      ]);
     }
+    let end = self.pts.len() as u32;
+    let range = start..end;
+    let slice = &self.pts[start as usize..end as usize];
+    let bounds = Rect::bounding(slice.iter().map(|p| Point::new(p[0], p[1]))).unwrap_or_default();
+    let slot = self.entries.len() as u32;
+    file_pts(&mut self.cells, slot, slice);
+    self.segments += segs(slice.len());
+    self.entries.push(Some(Entry { key, range, bounds }));
+    self.slots.insert(key, slot);
   }
 
   pub fn remove(&mut self, key: K) -> bool {
@@ -120,7 +160,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       return false;
     };
     if let Some(e) = self.entries[slot as usize].take() {
-      self.segments -= segs(e.pts.len());
+      self.segments -= segs(e.range.len());
     }
     self.dead += 1;
     if self.dead > 64 && self.dead > self.slots.len() {
@@ -129,17 +169,30 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     true
   }
 
-  /// Drop stale cell entries of removed strokes.
-  fn compact(&mut self) {
-    let entries: Vec<Entry<K>> = std::mem::take(&mut self.entries).into_iter().flatten().collect();
+  /// Drop stale cell entries and rebuild the flat point arena from live entries.
+  pub fn compact(&mut self) {
+    let old_pts = std::mem::take(&mut self.pts);
+    let old_entries = std::mem::take(&mut self.entries);
+    let live_pts: usize = old_entries.iter().flatten().map(|e| e.range.len()).sum();
+    self.pts = Vec::with_capacity(live_pts);
     self.cells.clear();
     self.slots.clear();
     self.dead = 0;
-    for (slot, e) in entries.iter().enumerate() {
-      self.file(slot as u32, &e.pts);
-      self.slots.insert(e.key, slot as u32);
+    for mut e in old_entries.into_iter().flatten() {
+      let start = self.pts.len() as u32;
+      self
+        .pts
+        .extend_from_slice(&old_pts[e.range.start as usize..e.range.end as usize]);
+      let end = self.pts.len() as u32;
+      e.range = start..end;
+      let slot = self.entries.len() as u32;
+      file_pts(&mut self.cells, slot, &self.pts[start as usize..end as usize]);
+      self.slots.insert(e.key, slot);
+      self.entries.push(Some(e));
     }
-    self.entries = entries.into_iter().map(Some).collect();
+    for list in self.cells.values_mut() {
+      list.shrink_to_fit();
+    }
   }
 
   pub fn clear(&mut self) {
@@ -179,8 +232,9 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
           return;
         }
         let Some(e) = &self.entries[slot as usize] else { return };
+        let pts = &self.pts[e.range.start as usize..e.range.end as usize];
         let i = i as usize;
-        let (p, q) = (e.pts[i], e.pts[(i + 1).min(e.pts.len() - 1)]);
+        let (p, q) = (pts[i], pts[(i + 1).min(pts.len() - 1)]);
         let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), (a.x, a.y), (b.x, b.y));
         if d <= p[2] + s * (q[2] - p[2]) + r {
           hit.insert(slot);
@@ -217,5 +271,115 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   pub fn bounds(&self, key: K) -> Option<Rect> {
     let slot = *self.slots.get(&key)?;
     self.entries[slot as usize].as_ref().map(|e| e.bounds)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::collections::HashSet;
+
+  use oxnote_core::{Color, InkPoint, InkTool, StrokeId};
+
+  use super::*;
+  use crate::hit::stroke_hits_segment;
+
+  fn make_stroke(seed: u32, n: usize) -> Stroke {
+    let bx = (seed % 20) as f32 * 25.0;
+    let by = (seed / 20) as f32 * 25.0;
+    let points = (0..n)
+      .map(|i| InkPoint::with_pressure(bx + i as f32 * 2.0, by + (i as f32 * 0.5).sin() * 4.0, 0.5))
+      .collect();
+    Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 2.0,
+      fit_to_curve: false,
+      points,
+    }
+  }
+
+  #[test]
+  fn from_strokes_matches_incremental_insert() {
+    let strokes: Vec<(u32, Stroke, Point)> = (0..60u32)
+      .map(|k| (k, make_stroke(k, 8 + (k as usize % 7)), Point::new(5.0, -3.0)))
+      .collect();
+    let bulk = StrokeIndex::from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
+    let mut inc = StrokeIndex::new();
+    for (k, s, o) in &strokes {
+      inc.insert(*k, s, *o);
+    }
+    assert_eq!(bulk.len(), inc.len());
+    assert_eq!(bulk.segment_count(), inc.segment_count());
+    for (k, _, _) in &strokes {
+      assert_eq!(bulk.bounds(*k), inc.bounds(*k));
+    }
+    let rect = Rect::new(20.0, 10.0, 180.0, 120.0);
+    let bulk_rect: HashSet<u32> = bulk.in_rect(rect).into_iter().collect();
+    let inc_rect: HashSet<u32> = inc.in_rect(rect).into_iter().collect();
+    assert_eq!(bulk_rect, inc_rect);
+    let a = Point::new(0.0, 0.0);
+    let b = Point::new(300.0, 80.0);
+    let bulk_hit: HashSet<u32> = bulk.hit_segment(a, b, 3.0).into_iter().collect();
+    let inc_hit: HashSet<u32> = inc.hit_segment(a, b, 3.0).into_iter().collect();
+    assert_eq!(bulk_hit, inc_hit);
+  }
+
+  #[test]
+  fn compact_rebuilds_flat_point_arena() {
+    let strokes: Vec<(u32, Stroke, Point)> = (0..200u32)
+      .map(|k| (k, make_stroke(k, 5 + (k as usize % 12)), Point::new(10.0, 20.0)))
+      .collect();
+    let mut idx = StrokeIndex::from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
+    // Removing 101 of 200 triggers auto-compact (dead 101 > 64 and 101 > 99).
+    for k in 0..101u32 {
+      assert!(idx.remove(k));
+    }
+    let expected_101: usize = strokes[101..].iter().map(|(_, s, _)| s.points.len()).sum();
+    assert_eq!(idx.pts.len(), expected_101);
+
+    // Removing 65 more (total 166 removed, 34 left) triggers a second auto-compact (dead 65 > 64 and 65 > 34).
+    for k in 101..166u32 {
+      assert!(idx.remove(k));
+    }
+    let remaining = &strokes[166..];
+    let expected_pts: usize = remaining.iter().map(|(_, s, _)| s.points.len()).sum();
+    assert_eq!(idx.len(), remaining.len());
+    assert_eq!(idx.pts.len(), expected_pts);
+
+    for (k, s, o) in remaining {
+      let expected_bounds = Rect::bounding(s.points.iter().map(|p| Point::new(p.x + o.x, p.y + o.y))).unwrap();
+      assert_eq!(idx.bounds(*k), Some(expected_bounds));
+    }
+    for k in 0..166u32 {
+      assert_eq!(idx.bounds(k), None);
+    }
+
+    // Verify hit_segment and in_rect match brute force over surviving strokes
+    let a = Point::new(10.0, 180.0);
+    let b = Point::new(500.0, 260.0);
+    let r = 4.0;
+    let got_hit: HashSet<u32> = idx.hit_segment(a, b, r).into_iter().collect();
+    let expected_hit: HashSet<u32> = remaining
+      .iter()
+      .filter(|(_, s, o)| stroke_hits_segment(s, *o, a, b, r))
+      .map(|(k, _, _)| *k)
+      .collect();
+    assert_eq!(got_hit, expected_hit);
+
+    let rect = Rect::new(50.0, 150.0, 300.0, 150.0);
+    let got_rect: HashSet<u32> = idx.in_rect(rect).into_iter().collect();
+    let expected_rect: HashSet<u32> = remaining
+      .iter()
+      .filter(|(_, s, o)| {
+        let b = Rect::bounding(s.points.iter().map(|p| Point::new(p.x + o.x, p.y + o.y))).unwrap();
+        b.origin.x <= rect.right()
+          && b.right() >= rect.origin.x
+          && b.origin.y <= rect.bottom()
+          && b.bottom() >= rect.origin.y
+      })
+      .map(|(k, _, _)| *k)
+      .collect();
+    assert_eq!(got_rect, expected_rect);
   }
 }

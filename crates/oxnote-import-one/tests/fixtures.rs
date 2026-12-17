@@ -592,7 +592,7 @@ fn handwriting_has_pressure() {
   let imp = import("onenote-rs/handwriting_recognition.one");
   let all = strokes(&imp.notebook);
   assert_eq!(all.len(), 62);
-  let with: Vec<_> = all.iter().filter(|s| s.points[0].pressure.is_some()).collect();
+  let with: Vec<_> = all.iter().filter(|s| s.points.pressure_at(0).is_some()).collect();
   assert_eq!(with.len(), 61, "pressure on {} strokes", with.len());
   for s in &all {
     let n = s.points.iter().filter(|p| p.pressure.is_some()).count();
@@ -609,7 +609,7 @@ fn handwriting_has_pressure() {
     );
   }
   assert!(with.iter().any(|s| {
-    let first = s.points[0].pressure;
+    let first = s.points.pressure_at(0);
     s.points.iter().any(|p| p.pressure != first)
   }));
 }

@@ -1,7 +1,7 @@
 //! From pointer samples to a stored stroke: smoothing with bounded lag, wet preview incl. predicted samples,
 //! thinning of straight runs, canonical grid.
 
-use oxnote_core::{InkPoint, Stroke, StrokeId};
+use oxnote_core::{InkPoint, Stroke, StrokeId, StrokePoints};
 
 use crate::sample::{PointerKind, Sample};
 use crate::style::InkStyle;
@@ -159,7 +159,7 @@ impl StrokeBuilder {
       p.x = last.x;
       p.y = last.y;
     }
-    let mut out: Vec<InkPoint> = Vec::with_capacity(points.len());
+    let mut out = StrokePoints::with_capacity(points.len());
     for p in thin(&points, THIN_TOLERANCE) {
       let p = p.canonical();
       match out.last() {
@@ -167,6 +167,7 @@ impl StrokeBuilder {
         _ => out.push(p),
       }
     }
+    out.shrink_to_fit();
     Some(Stroke {
       id,
       tool: self.wet.style.tool,
@@ -339,7 +340,7 @@ mod tests {
     ]);
     let s = b.finish(StrokeId::new()).unwrap();
     for p in &s.points {
-      assert_eq!(p.canonical(), *p);
+      assert_eq!(p.canonical(), p);
     }
     let mut dot = StrokeBuilder::new(InkStyle::pen(), PointerKind::Pen);
     dot.push(&[Sample::new(5.0, 5.0, 0), Sample::new(5.0, 5.0, 8)]);

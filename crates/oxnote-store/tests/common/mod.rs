@@ -63,7 +63,7 @@ pub fn stroke(x: f32) -> Stroke {
     color: Color::BLACK,
     width: 1.5,
     fit_to_curve: false,
-    points: vec![InkPoint::new(x, 0.0), InkPoint::with_pressure(x + 1.0, 2.0, 0.5)],
+    points: oxnote_core::StrokePoints::from(vec![InkPoint::new(x, 0.0), InkPoint::with_pressure(x + 1.0, 2.0, 0.5)]),
   }
 }
 

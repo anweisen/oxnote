@@ -10,6 +10,7 @@ pub mod block;
 pub mod geom;
 pub mod hash;
 pub mod id;
+pub mod index;
 pub mod ink;
 pub mod notebook;
 pub mod pdf;
@@ -22,7 +23,8 @@ pub use background::{LineSet, MarginLine, PageBackground, RuleLines};
 pub use block::{Anchor, Block, BlockContent, FileContent, ImageContent, PdfPageContent};
 pub use geom::{Color, Point, Rect, Size};
 pub use id::*;
-pub use ink::{InkContent, InkPoint, InkTool, Stroke};
+pub use index::{IndexEntry, IndexGroup, IndexSection, NotebookIndex, PageContext, PageResources, PageSummary};
+pub use ink::{InkContent, InkPoint, InkTool, Stroke, StrokePoints};
 pub use notebook::{BlockCounts, FORMAT_VERSION, Notebook, Page, Section, SectionEntry, SectionGroup};
 pub use pdf::{PdfDocument, PdfPage, PdfPageRef, RemovedPdfPage, RemovedReason};
 pub use text::{

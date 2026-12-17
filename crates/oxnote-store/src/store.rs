@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::io;
 
-use oxnote_core::{AssetSource, ContentHash, Notebook, NotebookId};
+use oxnote_core::{AssetId, AssetSource, ContentHash, Notebook, NotebookId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -873,6 +873,16 @@ fn check_round_trip(line: &[u8], env: &Envelope) -> Result<(), StoreError> {
 impl<S: Storage, C: Storage> AssetSource for Store<S, C> {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
     Store::asset_bytes(self, hash).ok().flatten().map(Cow::Owned)
+  }
+
+  fn has_asset(&self, hash: &ContentHash) -> bool {
+    let Some(len) = self.storage.len(&asset_path(hash)).ok().flatten() else {
+      return false;
+    };
+    match self.state.assets.get(&AssetId::for_hash(hash)) {
+      Some(asset) => len == asset.size,
+      None => true,
+    }
   }
 }
 

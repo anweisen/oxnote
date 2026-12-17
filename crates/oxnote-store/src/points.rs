@@ -9,8 +9,8 @@
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-use oxnote_core::InkPoint;
-use oxnote_core::ink::quant;
+use oxnote_core::ink::packed::{self, PackedError};
+use oxnote_core::{InkPoint, StrokePoints};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PointsError {
@@ -28,195 +28,33 @@ pub enum PointsError {
   Trailing(usize),
 }
 
-/// Channel present on no point / every point / some points (a presence bitmap follows).
-const NONE: u8 = 0;
-const ALL: u8 = 1;
-const SOME: u8 = 2;
+impl From<PackedError> for PointsError {
+  fn from(e: PackedError) -> Self {
+    match e {
+      PackedError::Truncated => Self::Truncated,
+      PackedError::Varint => Self::Varint,
+      PackedError::Flags(f) => Self::Flags(f),
+      PackedError::Value => Self::Value,
+      PackedError::Trailing(n) => Self::Trailing(n),
+    }
+  }
+}
 
-/// Optional channels in flag order: pressure, tilt, azimuth, t_ms.
-type Channel = fn(&InkPoint) -> Option<i64>;
+pub fn encode_points(points: &StrokePoints) -> String {
+  base64_encode(&packed::encode_raw(points))
+}
+
+pub fn decode_points(s: &str) -> Result<StrokePoints, PointsError> {
+  let bytes = base64_decode(s)?;
+  Ok(packed::decode_raw(&bytes)?)
+}
 
 pub fn encode(points: &[InkPoint]) -> String {
-  let mut out = Vec::with_capacity(points.len() * 4 + 8);
-  let channels: [Channel; 4] = [
-    |p| p.pressure.map(quant::pressure),
-    |p| p.tilt.map(quant::tilt),
-    |p| p.azimuth.map(quant::azimuth),
-    |p| p.t_ms.map(i64::from),
-  ];
-  let mut flags = 0u8;
-  let mut modes = [NONE; 4];
-  for (i, (ch, mode)) in channels.iter().zip(modes.iter_mut()).enumerate() {
-    let present = points.iter().filter(|p| ch(p).is_some()).count();
-    *mode = match present {
-      0 => NONE,
-      n if n == points.len() => ALL,
-      _ => SOME,
-    };
-    flags |= *mode << (2 * i);
-  }
-  out.push(flags);
-  put_varint(&mut out, points.len() as u64);
-  put_deltas(&mut out, points.iter().map(|p| quant::coord(p.x)));
-  put_deltas(&mut out, points.iter().map(|p| quant::coord(p.y)));
-  for (ch, mode) in channels.iter().zip(modes) {
-    if mode == SOME {
-      let mut bits = vec![0u8; points.len().div_ceil(8)];
-      for (i, p) in points.iter().enumerate() {
-        if ch(p).is_some()
-          && let Some(byte) = bits.get_mut(i / 8)
-        {
-          *byte |= 1 << (i % 8);
-        }
-      }
-      out.extend_from_slice(&bits);
-    }
-    if mode != NONE {
-      put_deltas(&mut out, points.iter().filter_map(ch));
-    }
-  }
-  base64_encode(&out)
+  encode_points(&StrokePoints::from(points))
 }
 
 pub fn decode(s: &str) -> Result<Vec<InkPoint>, PointsError> {
-  let bytes = base64_decode(s)?;
-  let mut r = Reader { data: &bytes, pos: 0 };
-  let flags = r.byte()?;
-  let modes: [u8; 4] = std::array::from_fn(|i| (flags >> (2 * i)) & 3);
-  if modes.contains(&3) {
-    return Err(PointsError::Flags(flags));
-  }
-  let n = r.varint()?;
-  if n == 0 && flags != 0 {
-    return Err(PointsError::Flags(flags));
-  }
-  // every point takes at least one byte per coordinate
-  if n > (bytes.len() - r.pos) as u64 {
-    return Err(PointsError::Truncated);
-  }
-  let n = n as usize;
-  let mut points = vec![InkPoint::default(); n];
-  let mut acc = Deltas::default();
-  for p in &mut points {
-    p.x = on_grid(acc.next(&mut r)?, quant::coord, quant::coord_value)?;
-  }
-  acc = Deltas::default();
-  for p in &mut points {
-    p.y = on_grid(acc.next(&mut r)?, quant::coord, quant::coord_value)?;
-  }
-  for (ch, mode) in modes.into_iter().enumerate() {
-    let present: Vec<bool> = match mode {
-      NONE => continue,
-      ALL => vec![true; n],
-      _ => {
-        let bits = r.take(n.div_ceil(8))?;
-        if !n.is_multiple_of(8) && bits.get(n / 8).is_some_and(|&b| b >> (n % 8) != 0) {
-          return Err(PointsError::Value);
-        }
-        let present: Vec<bool> = (0..n)
-          .map(|i| bits.get(i / 8).is_some_and(|&b| b & (1 << (i % 8)) != 0))
-          .collect();
-        // all or none present would have been written as ALL or NONE
-        if present.iter().all(|&b| b) || !present.iter().any(|&b| b) {
-          return Err(PointsError::Flags(flags));
-        }
-        present
-      }
-    };
-    let mut acc = Deltas::default();
-    for (p, _) in points.iter_mut().zip(present).filter(|(_, b)| *b) {
-      let q = acc.next(&mut r)?;
-      match ch {
-        0 => p.pressure = Some(on_grid(q, quant::pressure, quant::pressure_value)?),
-        1 => p.tilt = Some(on_grid(q, quant::tilt, quant::angle_value)?),
-        2 => p.azimuth = Some(on_grid(q, quant::azimuth, quant::angle_value)?),
-        _ => p.t_ms = Some(u32::try_from(q).map_err(|_| PointsError::Value)?),
-      }
-    }
-  }
-  if r.pos != bytes.len() {
-    return Err(PointsError::Trailing(bytes.len() - r.pos));
-  }
-  Ok(points)
-}
-
-/// The value of step `q`, if `q` is exactly what [`encode`] writes for it (on the grid and in range).
-fn on_grid(q: i64, steps: fn(f32) -> i64, value: fn(i64) -> f32) -> Result<f32, PointsError> {
-  let v = value(q);
-  if steps(v) == q { Ok(v) } else { Err(PointsError::Value) }
-}
-
-fn zigzag(v: i64) -> u64 {
-  ((v << 1) ^ (v >> 63)) as u64
-}
-
-fn unzigzag(v: u64) -> i64 {
-  ((v >> 1) as i64) ^ -((v & 1) as i64)
-}
-
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
-  while v >= 0x80 {
-    out.push(v as u8 | 0x80);
-    v >>= 7;
-  }
-  out.push(v as u8);
-}
-
-fn put_deltas(out: &mut Vec<u8>, values: impl Iterator<Item = i64>) {
-  let mut prev = 0i64;
-  for v in values {
-    put_varint(out, zigzag(v.wrapping_sub(prev)));
-    prev = v;
-  }
-}
-
-#[derive(Default)]
-struct Deltas(i64);
-
-impl Deltas {
-  fn next(&mut self, r: &mut Reader) -> Result<i64, PointsError> {
-    self.0 = self.0.wrapping_add(unzigzag(r.varint()?));
-    Ok(self.0)
-  }
-}
-
-struct Reader<'a> {
-  data: &'a [u8],
-  pos: usize,
-}
-
-impl Reader<'_> {
-  fn byte(&mut self) -> Result<u8, PointsError> {
-    let b = *self.data.get(self.pos).ok_or(PointsError::Truncated)?;
-    self.pos += 1;
-    Ok(b)
-  }
-
-  fn take(&mut self, n: usize) -> Result<&[u8], PointsError> {
-    let end = self.pos.checked_add(n).ok_or(PointsError::Truncated)?;
-    let out = self.data.get(self.pos..end).ok_or(PointsError::Truncated)?;
-    self.pos = end;
-    Ok(out)
-  }
-
-  /// LEB128, at most 10 bytes, no redundant trailing zero groups.
-  fn varint(&mut self) -> Result<u64, PointsError> {
-    let mut v = 0u64;
-    for i in 0..10 {
-      let b = self.byte()?;
-      if i == 9 && b > 1 {
-        return Err(PointsError::Varint);
-      }
-      v |= u64::from(b & 0x7f) << (7 * i);
-      if b & 0x80 == 0 {
-        if b == 0 && i > 0 {
-          return Err(PointsError::Varint);
-        }
-        return Ok(v);
-      }
-    }
-    Err(PointsError::Varint)
-  }
+  decode_points(s).map(|pts| pts.to_vec())
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -273,7 +111,24 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, PointsError> {
 
 #[cfg(test)]
 mod tests {
+  use oxnote_core::ink::quant;
+
   use super::*;
+
+  const ALL: u8 = 1;
+  const SOME: u8 = 2;
+
+  fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+  }
+
+  fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+      out.push(v as u8 | 0x80);
+      v >>= 7;
+    }
+    out.push(v as u8);
+  }
 
   /// SplitMix64: a small seeded generator, so failures reproduce.
   struct Rng(u64);

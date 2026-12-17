@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::geom::{Color, Point, Rect};
 use crate::id::StrokeId;
@@ -24,9 +24,8 @@ impl InkContent {
 
   /// Move every point by (`dx`, `dy`).
   pub fn translate(&mut self, dx: f32, dy: f32) {
-    for p in self.strokes.iter_mut().flat_map(|s| s.points.iter_mut()) {
-      p.x += dx;
-      p.y += dy;
+    for s in &mut self.strokes {
+      s.points.translate(dx, dy);
     }
   }
 }
@@ -51,23 +50,562 @@ pub struct Stroke {
   /// OneNote's fit-to-curve: drawn as a smooth curve through the points.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub fit_to_curve: bool,
-  pub points: Vec<InkPoint>,
+  pub points: StrokePoints,
 }
 
 impl Stroke {
   pub fn bounds(&self) -> Option<Rect> {
-    Rect::bounding(self.points.iter().map(|p| Point::new(p.x, p.y)))
+    Rect::bounding(self.points.xy().iter().map(|&[x, y]| Point::new(x, y)))
   }
 
   pub fn has_pressure(&self) -> bool {
-    self.points.iter().any(|p| p.pressure.is_some())
+    self.points.has_pressure()
   }
 
   /// Snaps every point onto the stored grid, see [`InkPoint::canonical`].
   pub fn canonicalize(&mut self) {
-    for p in &mut self.points {
-      *p = p.canonical();
+    self.points.canonicalize();
+  }
+}
+
+/// Sentinel value in [`StrokePoints::pressure`] representing `None`.
+const PRESSURE_NONE: u16 = u16::MAX;
+
+#[derive(Clone, Debug, Default)]
+struct StrokeExtras {
+  exact_pressure: Option<Vec<Option<f32>>>,
+  tilt: Option<Vec<Option<f32>>>,
+  azimuth: Option<Vec<Option<f32>>>,
+  t_ms: Option<Vec<Option<u32>>>,
+}
+
+impl StrokeExtras {
+  fn is_empty(&self) -> bool {
+    self.exact_pressure.is_none() && self.tilt.is_none() && self.azimuth.is_none() && self.t_ms.is_none()
+  }
+}
+
+/// Compact SoA storage for a stroke's sample points.
+///
+/// Canonical strokes with pressure use 10 B/pt (`xy: [f32; 2]` + quantized `pressure: u16`); strokes without pressure
+/// use 8 B/pt. Rare channels (`tilt`, `azimuth`, `t_ms`) and off-grid uncanonicalized pressures live in a boxed
+/// `extras` struct that stays `None` when unused.
+#[derive(Clone, Debug, Default)]
+pub struct StrokePoints {
+  xy: Vec<[f32; 2]>,
+  pressure: Option<Vec<u16>>,
+  extras: Option<Box<StrokeExtras>>,
+}
+
+fn exact_quant_pressure(p: f32) -> Option<u16> {
+  if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+    return None;
+  }
+  let q = quant::pressure(p);
+  if quant::pressure_value(q).to_bits() == p.to_bits() {
+    u16::try_from(q).ok().filter(|&v| v != PRESSURE_NONE)
+  } else {
+    None
+  }
+}
+
+impl StrokePoints {
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn with_capacity(capacity: usize) -> Self {
+    Self {
+      xy: Vec::with_capacity(capacity),
+      pressure: None,
+      extras: None,
     }
+  }
+
+  pub fn len(&self) -> usize {
+    self.xy.len()
+  }
+
+  pub fn is_empty(&self) -> bool {
+    self.xy.is_empty()
+  }
+
+  pub fn xy(&self) -> &[[f32; 2]] {
+    &self.xy
+  }
+
+  pub fn pressure_at(&self, i: usize) -> Option<f32> {
+    if let Some(ep) = self.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
+      return ep.get(i).copied().flatten();
+    }
+    self
+      .pressure
+      .as_ref()
+      .and_then(|pr| pr.get(i).copied())
+      .filter(|&q| q != PRESSURE_NONE)
+      .map(|q| quant::pressure_value(i64::from(q)))
+  }
+
+  pub fn has_pressure(&self) -> bool {
+    if let Some(ep) = self.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
+      return ep.iter().any(Option::is_some);
+    }
+    self
+      .pressure
+      .as_ref()
+      .is_some_and(|pr| pr.iter().any(|&q| q != PRESSURE_NONE))
+  }
+
+  pub fn get(&self, i: usize) -> Option<InkPoint> {
+    let &[x, y] = self.xy.get(i)?;
+    let (pressure, tilt, azimuth, t_ms) = match &self.extras {
+      Some(ex) => (
+        match &ex.exact_pressure {
+          Some(ep) => ep.get(i).copied().flatten(),
+          None => self
+            .pressure
+            .as_ref()
+            .and_then(|pr| pr.get(i).copied())
+            .filter(|&q| q != PRESSURE_NONE)
+            .map(|q| quant::pressure_value(i64::from(q))),
+        },
+        ex.tilt.as_ref().and_then(|v| v.get(i).copied().flatten()),
+        ex.azimuth.as_ref().and_then(|v| v.get(i).copied().flatten()),
+        ex.t_ms.as_ref().and_then(|v| v.get(i).copied().flatten()),
+      ),
+      None => (
+        self
+          .pressure
+          .as_ref()
+          .and_then(|pr| pr.get(i).copied())
+          .filter(|&q| q != PRESSURE_NONE)
+          .map(|q| quant::pressure_value(i64::from(q))),
+        None,
+        None,
+        None,
+      ),
+    };
+    Some(InkPoint {
+      x,
+      y,
+      pressure,
+      tilt,
+      azimuth,
+      t_ms,
+    })
+  }
+
+  pub fn first(&self) -> Option<InkPoint> {
+    self.get(0)
+  }
+
+  pub fn last(&self) -> Option<InkPoint> {
+    self.len().checked_sub(1).and_then(|i| self.get(i))
+  }
+
+  pub fn iter(&self) -> StrokePointsIter<'_> {
+    StrokePointsIter {
+      points: self,
+      front: 0,
+      back: self.xy.len(),
+    }
+  }
+
+  pub fn push(&mut self, p: InkPoint) {
+    let prev_len = self.xy.len();
+    self.xy.push([p.x, p.y]);
+    let cap = self.xy.capacity();
+
+    // pressure
+    if let Some(ep) = self.extras.as_mut().and_then(|e| e.exact_pressure.as_mut()) {
+      ep.push(p.pressure);
+    } else if let Some(pr) = &mut self.pressure {
+      match p.pressure {
+        None => pr.push(PRESSURE_NONE),
+        Some(v) => match exact_quant_pressure(v) {
+          Some(q) => pr.push(q),
+          None => {
+            let mut ep = Vec::with_capacity(cap);
+            for &q in pr.iter() {
+              ep.push((q != PRESSURE_NONE).then(|| quant::pressure_value(i64::from(q))));
+            }
+            ep.push(Some(v));
+            self.pressure = None;
+            self.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
+          }
+        },
+      }
+    } else if let Some(v) = p.pressure {
+      match exact_quant_pressure(v) {
+        Some(q) => {
+          let mut pr = Vec::with_capacity(cap);
+          pr.resize(prev_len, PRESSURE_NONE);
+          pr.push(q);
+          self.pressure = Some(pr);
+        }
+        None => {
+          let mut ep = Vec::with_capacity(cap);
+          ep.resize(prev_len, None);
+          ep.push(Some(v));
+          self.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
+        }
+      }
+    }
+
+    // tilt, azimuth, t_ms
+    if self.extras.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some() {
+      let ex = self.extras.get_or_insert_with(Default::default);
+      push_opt(&mut ex.tilt, p.tilt, prev_len, cap);
+      push_opt(&mut ex.azimuth, p.azimuth, prev_len, cap);
+      push_opt(&mut ex.t_ms, p.t_ms, prev_len, cap);
+    }
+  }
+
+  pub fn set(&mut self, i: usize, p: InkPoint) {
+    assert!(i < self.xy.len(), "index {i} out of bounds for len {}", self.xy.len());
+    let len = self.xy.len();
+    self.xy[i] = [p.x, p.y];
+
+    // pressure
+    if let Some(ep) = self.extras.as_mut().and_then(|e| e.exact_pressure.as_mut()) {
+      ep[i] = p.pressure;
+    } else if let Some(pr) = &mut self.pressure {
+      match p.pressure {
+        None => pr[i] = PRESSURE_NONE,
+        Some(v) => match exact_quant_pressure(v) {
+          Some(q) => pr[i] = q,
+          None => {
+            let mut ep: Vec<Option<f32>> = pr
+              .iter()
+              .map(|&q| (q != PRESSURE_NONE).then(|| quant::pressure_value(i64::from(q))))
+              .collect();
+            ep[i] = Some(v);
+            self.pressure = None;
+            self.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
+          }
+        },
+      }
+    } else if let Some(v) = p.pressure {
+      match exact_quant_pressure(v) {
+        Some(q) => {
+          let mut pr = vec![PRESSURE_NONE; len];
+          pr[i] = q;
+          self.pressure = Some(pr);
+        }
+        None => {
+          let mut ep = vec![None; len];
+          ep[i] = Some(v);
+          self.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
+        }
+      }
+    }
+
+    if self.extras.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some() {
+      let ex = self.extras.get_or_insert_with(Default::default);
+      set_opt(&mut ex.tilt, i, p.tilt, len);
+      set_opt(&mut ex.azimuth, i, p.azimuth, len);
+      set_opt(&mut ex.t_ms, i, p.t_ms, len);
+    }
+  }
+
+  pub fn truncate(&mut self, len: usize) {
+    if len == 0 {
+      self.clear();
+      return;
+    }
+    self.xy.truncate(len);
+    if let Some(pr) = &mut self.pressure {
+      pr.truncate(len);
+    }
+    if let Some(ex) = &mut self.extras {
+      if let Some(v) = &mut ex.exact_pressure {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.tilt {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.azimuth {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.t_ms {
+        v.truncate(len);
+      }
+    }
+  }
+
+  pub fn clear(&mut self) {
+    self.xy.clear();
+    self.pressure = None;
+    self.extras = None;
+  }
+
+  pub fn translate(&mut self, dx: f32, dy: f32) {
+    for xy in &mut self.xy {
+      xy[0] += dx;
+      xy[1] += dy;
+    }
+  }
+
+  pub fn canonicalize(&mut self) {
+    for xy in &mut self.xy {
+      xy[0] = quant::coord_value(quant::coord(xy[0]));
+      xy[1] = quant::coord_value(quant::coord(xy[1]));
+    }
+    if let Some(ex) = &mut self.extras {
+      if let Some(ep) = ex.exact_pressure.take() {
+        if ep.iter().any(Option::is_some) {
+          let pr: Vec<u16> = ep
+            .into_iter()
+            .map(|p| p.map_or(PRESSURE_NONE, |v| quant::pressure(v) as u16))
+            .collect();
+          self.pressure = Some(pr);
+        } else {
+          self.pressure = None;
+        }
+      }
+      if let Some(tilt) = &mut ex.tilt {
+        if tilt.iter().any(Option::is_some) {
+          for t in tilt.iter_mut().flatten() {
+            *t = quant::angle_value(quant::tilt(*t));
+          }
+        } else {
+          ex.tilt = None;
+        }
+      }
+      if let Some(az) = &mut ex.azimuth {
+        if az.iter().any(Option::is_some) {
+          for a in az.iter_mut().flatten() {
+            *a = quant::angle_value(quant::azimuth(*a));
+          }
+        } else {
+          ex.azimuth = None;
+        }
+      }
+      if let Some(t_ms) = &ex.t_ms
+        && t_ms.iter().all(Option::is_none)
+      {
+        ex.t_ms = None;
+      }
+      if ex.is_empty() {
+        self.extras = None;
+      }
+    }
+    if let Some(pr) = &self.pressure
+      && pr.iter().all(|&q| q == PRESSURE_NONE)
+    {
+      self.pressure = None;
+    }
+    self.shrink_to_fit();
+  }
+
+  pub fn shrink_to_fit(&mut self) {
+    self.xy.shrink_to_fit();
+    if let Some(pr) = &mut self.pressure {
+      pr.shrink_to_fit();
+    }
+    if let Some(ex) = &mut self.extras {
+      if let Some(v) = &mut ex.exact_pressure {
+        v.shrink_to_fit();
+      }
+      if let Some(v) = &mut ex.tilt {
+        v.shrink_to_fit();
+      }
+      if let Some(v) = &mut ex.azimuth {
+        v.shrink_to_fit();
+      }
+      if let Some(v) = &mut ex.t_ms {
+        v.shrink_to_fit();
+      }
+    }
+  }
+
+  pub fn to_vec(&self) -> Vec<InkPoint> {
+    self.iter().collect()
+  }
+
+  /// Allocated heap bytes held by this stroke's point buffers.
+  pub fn heap_bytes(&self) -> usize {
+    let mut bytes = self.xy.capacity() * std::mem::size_of::<[f32; 2]>();
+    if let Some(pr) = &self.pressure {
+      bytes += pr.capacity() * std::mem::size_of::<u16>();
+    }
+    if let Some(ex) = &self.extras {
+      bytes += std::mem::size_of::<StrokeExtras>();
+      if let Some(v) = &ex.exact_pressure {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.tilt {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.azimuth {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.t_ms {
+        bytes += v.capacity() * std::mem::size_of::<Option<u32>>();
+      }
+    }
+    bytes
+  }
+}
+
+fn push_opt<T: Copy>(slot: &mut Option<Vec<Option<T>>>, val: Option<T>, prev_len: usize, cap: usize) {
+  if let Some(v) = slot {
+    v.push(val);
+  } else if val.is_some() {
+    let mut v = Vec::with_capacity(cap);
+    v.resize(prev_len, None);
+    v.push(val);
+    *slot = Some(v);
+  }
+}
+
+fn set_opt<T: Copy>(slot: &mut Option<Vec<Option<T>>>, i: usize, val: Option<T>, len: usize) {
+  if let Some(v) = slot {
+    v[i] = val;
+  } else if val.is_some() {
+    let mut v = vec![None; len];
+    v[i] = val;
+    *slot = Some(v);
+  }
+}
+
+impl PartialEq for StrokePoints {
+  fn eq(&self, other: &Self) -> bool {
+    self.len() == other.len() && self.iter().eq(other.iter())
+  }
+}
+
+impl From<Vec<InkPoint>> for StrokePoints {
+  fn from(points: Vec<InkPoint>) -> Self {
+    points.into_iter().collect()
+  }
+}
+
+impl From<&[InkPoint]> for StrokePoints {
+  fn from(points: &[InkPoint]) -> Self {
+    points.iter().copied().collect()
+  }
+}
+
+impl FromIterator<InkPoint> for StrokePoints {
+  fn from_iter<T: IntoIterator<Item = InkPoint>>(iter: T) -> Self {
+    let iter = iter.into_iter();
+    let mut out = Self::with_capacity(iter.size_hint().0);
+    for p in iter {
+      out.push(p);
+    }
+    out
+  }
+}
+
+impl Extend<InkPoint> for StrokePoints {
+  fn extend<T: IntoIterator<Item = InkPoint>>(&mut self, iter: T) {
+    let iter = iter.into_iter();
+    let (lo, _) = iter.size_hint();
+    self.xy.reserve(lo);
+    if let Some(pr) = &mut self.pressure {
+      pr.reserve(lo);
+    }
+    if let Some(ex) = &mut self.extras {
+      if let Some(v) = &mut ex.exact_pressure {
+        v.reserve(lo);
+      }
+      if let Some(v) = &mut ex.tilt {
+        v.reserve(lo);
+      }
+      if let Some(v) = &mut ex.azimuth {
+        v.reserve(lo);
+      }
+      if let Some(v) = &mut ex.t_ms {
+        v.reserve(lo);
+      }
+    }
+    for p in iter {
+      self.push(p);
+    }
+  }
+}
+
+#[derive(Clone, Debug)]
+pub struct StrokePointsIter<'a> {
+  points: &'a StrokePoints,
+  front: usize,
+  back: usize,
+}
+
+impl Iterator for StrokePointsIter<'_> {
+  type Item = InkPoint;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.front >= self.back {
+      return None;
+    }
+    let i = self.front;
+    self.front += 1;
+    self.points.get(i)
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    let rem = self.back - self.front;
+    (rem, Some(rem))
+  }
+}
+
+impl DoubleEndedIterator for StrokePointsIter<'_> {
+  fn next_back(&mut self) -> Option<Self::Item> {
+    if self.front >= self.back {
+      return None;
+    }
+    self.back -= 1;
+    self.points.get(self.back)
+  }
+}
+
+impl ExactSizeIterator for StrokePointsIter<'_> {}
+impl std::iter::FusedIterator for StrokePointsIter<'_> {}
+
+impl<'a> IntoIterator for &'a StrokePoints {
+  type Item = InkPoint;
+  type IntoIter = StrokePointsIter<'a>;
+
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+
+impl Serialize for StrokePoints {
+  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(self.len()))?;
+    for p in self.iter() {
+      seq.serialize_element(&p)?;
+    }
+    seq.end()
+  }
+}
+
+impl<'de> Deserialize<'de> for StrokePoints {
+  fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = StrokePoints;
+
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a sequence of ink points")
+      }
+
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = StrokePoints::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(p) = seq.next_element::<InkPoint>()? {
+          out.push(p);
+        }
+        out.shrink_to_fit();
+        Ok(out)
+      }
+    }
+
+    d.deserialize_seq(Visitor)
   }
 }
 
@@ -184,6 +722,357 @@ pub mod quant {
   }
 }
 
+/// Raw delta-varint binary codec for [`StrokePoints`] on the [`quant`] grid.
+///
+/// Layout: `flags` (u8, 2 bits per optional channel: pressure, tilt, azimuth, t_ms), point count (LEB128), zigzag
+/// delta-varint x steps, y steps, then for each present optional channel an optional presence bitmap (mode `SOME`)
+/// followed by zigzag delta-varint steps.
+pub mod packed {
+  use super::{PRESSURE_NONE, StrokeExtras, StrokePoints, quant};
+
+  #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+  pub enum PackedError {
+    #[error("truncated")]
+    Truncated,
+    #[error("bad varint")]
+    Varint,
+    #[error("bad channel flags {0:#04x}")]
+    Flags(u8),
+    #[error("value off the grid or out of range")]
+    Value,
+    #[error("{0} bytes left over")]
+    Trailing(usize),
+  }
+
+  /// Channel present on no point / every point / some points (a presence bitmap follows).
+  const NONE: u8 = 0;
+  const ALL: u8 = 1;
+  const SOME: u8 = 2;
+
+  fn mode_for(present: usize, total: usize) -> u8 {
+    match present {
+      0 => NONE,
+      n if n == total => ALL,
+      _ => SOME,
+    }
+  }
+
+  pub fn encode_raw(points: &StrokePoints) -> Vec<u8> {
+    let n = points.len();
+    let mut out = Vec::with_capacity(n * 4 + 8);
+
+    let p_count = if let Some(pr) = &points.pressure {
+      pr.iter().filter(|&&q| q != PRESSURE_NONE).count()
+    } else if let Some(ep) = points.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
+      ep.iter().filter(|p| p.is_some()).count()
+    } else {
+      0
+    };
+    let tilt_slice = points.extras.as_ref().and_then(|e| e.tilt.as_deref());
+    let az_slice = points.extras.as_ref().and_then(|e| e.azimuth.as_deref());
+    let t_slice = points.extras.as_ref().and_then(|e| e.t_ms.as_deref());
+
+    let modes = [
+      mode_for(p_count, n),
+      mode_for(tilt_slice.map_or(0, |v| v.iter().filter(|x| x.is_some()).count()), n),
+      mode_for(az_slice.map_or(0, |v| v.iter().filter(|x| x.is_some()).count()), n),
+      mode_for(t_slice.map_or(0, |v| v.iter().filter(|x| x.is_some()).count()), n),
+    ];
+    let mut flags = 0u8;
+    for (i, &mode) in modes.iter().enumerate() {
+      flags |= mode << (2 * i);
+    }
+
+    out.push(flags);
+    put_varint(&mut out, n as u64);
+    put_deltas(&mut out, points.xy.iter().map(|xy| quant::coord(xy[0])));
+    put_deltas(&mut out, points.xy.iter().map(|xy| quant::coord(xy[1])));
+
+    // Channel 0: pressure
+    if modes[0] != NONE {
+      if let Some(pr) = &points.pressure {
+        if modes[0] == SOME {
+          write_bitmap(&mut out, n, pr.iter().map(|&q| q != PRESSURE_NONE));
+        }
+        put_deltas(
+          &mut out,
+          pr.iter().copied().filter(|&q| q != PRESSURE_NONE).map(i64::from),
+        );
+      } else if let Some(ep) = points.extras.as_ref().and_then(|e| e.exact_pressure.as_deref()) {
+        if modes[0] == SOME {
+          write_bitmap(&mut out, n, ep.iter().map(Option::is_some));
+        }
+        put_deltas(&mut out, ep.iter().filter_map(|p| p.map(quant::pressure)));
+      }
+    }
+
+    // Channel 1: tilt
+    if modes[1] != NONE
+      && let Some(v) = tilt_slice
+    {
+      if modes[1] == SOME {
+        write_bitmap(&mut out, n, v.iter().map(Option::is_some));
+      }
+      put_deltas(&mut out, v.iter().filter_map(|x| x.map(quant::tilt)));
+    }
+
+    // Channel 2: azimuth
+    if modes[2] != NONE
+      && let Some(v) = az_slice
+    {
+      if modes[2] == SOME {
+        write_bitmap(&mut out, n, v.iter().map(Option::is_some));
+      }
+      put_deltas(&mut out, v.iter().filter_map(|x| x.map(quant::azimuth)));
+    }
+
+    // Channel 3: t_ms
+    if modes[3] != NONE
+      && let Some(v) = t_slice
+    {
+      if modes[3] == SOME {
+        write_bitmap(&mut out, n, v.iter().map(Option::is_some));
+      }
+      put_deltas(&mut out, v.iter().filter_map(|x| x.map(i64::from)));
+    }
+
+    out
+  }
+
+  /// Decodes directly into [`StrokePoints`] (`xy` + packed `u16` `pressure`, zero intermediate `Vec<InkPoint>`).
+  pub fn decode_raw(bytes: &[u8]) -> Result<StrokePoints, PackedError> {
+    let mut r = Reader { data: bytes, pos: 0 };
+    let flags = r.byte()?;
+    let modes: [u8; 4] = std::array::from_fn(|i| (flags >> (2 * i)) & 3);
+    if modes.contains(&3) {
+      return Err(PackedError::Flags(flags));
+    }
+    let n = r.varint()?;
+    if n == 0 && flags != 0 {
+      return Err(PackedError::Flags(flags));
+    }
+    // every point takes at least one byte per coordinate
+    if n > (bytes.len() - r.pos) as u64 {
+      return Err(PackedError::Truncated);
+    }
+    let n = n as usize;
+    let mut xy = vec![[0.0f32; 2]; n];
+    let mut acc = Deltas::default();
+    for p in &mut xy {
+      p[0] = on_grid(acc.next(&mut r)?, quant::coord, quant::coord_value)?;
+    }
+    acc = Deltas::default();
+    for p in &mut xy {
+      p[1] = on_grid(acc.next(&mut r)?, quant::coord, quant::coord_value)?;
+    }
+
+    // Channel 0: pressure (packed u16 directly)
+    let pressure = match modes[0] {
+      NONE => None,
+      ALL => {
+        let mut pr = Vec::with_capacity(n);
+        let mut acc = Deltas::default();
+        for _ in 0..n {
+          let q = acc.next(&mut r)?;
+          let _ = on_grid(q, quant::pressure, quant::pressure_value)?;
+          let q16 = u16::try_from(q).map_err(|_| PackedError::Value)?;
+          if q16 == PRESSURE_NONE {
+            return Err(PackedError::Value);
+          }
+          pr.push(q16);
+        }
+        Some(pr)
+      }
+      _ => {
+        let bits = read_bitmap(&mut r, n, flags)?;
+        let mut pr = Vec::with_capacity(n);
+        let mut acc = Deltas::default();
+        for i in 0..n {
+          if bit_is_set(bits, i) {
+            let q = acc.next(&mut r)?;
+            let _ = on_grid(q, quant::pressure, quant::pressure_value)?;
+            let q16 = u16::try_from(q).map_err(|_| PackedError::Value)?;
+            if q16 == PRESSURE_NONE {
+              return Err(PackedError::Value);
+            }
+            pr.push(q16);
+          } else {
+            pr.push(PRESSURE_NONE);
+          }
+        }
+        Some(pr)
+      }
+    };
+
+    let mut extras: Option<Box<StrokeExtras>> = None;
+
+    // Channel 1: tilt
+    if modes[1] != NONE {
+      let v = decode_opt_channel(&mut r, modes[1], n, flags, |q| {
+        on_grid(q, quant::tilt, quant::angle_value)
+      })?;
+      extras.get_or_insert_with(Default::default).tilt = Some(v);
+    }
+
+    // Channel 2: azimuth
+    if modes[2] != NONE {
+      let v = decode_opt_channel(&mut r, modes[2], n, flags, |q| {
+        on_grid(q, quant::azimuth, quant::angle_value)
+      })?;
+      extras.get_or_insert_with(Default::default).azimuth = Some(v);
+    }
+
+    // Channel 3: t_ms
+    if modes[3] != NONE {
+      let v = decode_opt_channel(&mut r, modes[3], n, flags, |q| {
+        u32::try_from(q).map_err(|_| PackedError::Value)
+      })?;
+      extras.get_or_insert_with(Default::default).t_ms = Some(v);
+    }
+
+    if r.pos != bytes.len() {
+      return Err(PackedError::Trailing(bytes.len() - r.pos));
+    }
+
+    Ok(StrokePoints { xy, pressure, extras })
+  }
+
+  fn decode_opt_channel<T>(
+    r: &mut Reader<'_>,
+    mode: u8,
+    n: usize,
+    flags: u8,
+    convert: impl Fn(i64) -> Result<T, PackedError>,
+  ) -> Result<Vec<Option<T>>, PackedError> {
+    let mut out = Vec::with_capacity(n);
+    let mut acc = Deltas::default();
+    match mode {
+      ALL => {
+        for _ in 0..n {
+          out.push(Some(convert(acc.next(r)?)?));
+        }
+      }
+      _ => {
+        let bits = read_bitmap(r, n, flags)?;
+        for i in 0..n {
+          if bit_is_set(bits, i) {
+            out.push(Some(convert(acc.next(r)?)?));
+          } else {
+            out.push(None);
+          }
+        }
+      }
+    }
+    Ok(out)
+  }
+
+  fn write_bitmap(out: &mut Vec<u8>, n: usize, present: impl Iterator<Item = bool>) {
+    let mut bits = vec![0u8; n.div_ceil(8)];
+    for (i, on) in present.enumerate() {
+      if on && let Some(byte) = bits.get_mut(i / 8) {
+        *byte |= 1 << (i % 8);
+      }
+    }
+    out.extend_from_slice(&bits);
+  }
+
+  fn read_bitmap<'a>(r: &mut Reader<'a>, n: usize, flags: u8) -> Result<&'a [u8], PackedError> {
+    let bits = r.take(n.div_ceil(8))?;
+    if !n.is_multiple_of(8) && bits.get(n / 8).is_some_and(|&b| b >> (n % 8) != 0) {
+      return Err(PackedError::Value);
+    }
+    let ones: usize = bits.iter().map(|&b| b.count_ones() as usize).sum();
+    // all or none present would have been written as ALL or NONE
+    if ones == 0 || ones == n {
+      return Err(PackedError::Flags(flags));
+    }
+    Ok(bits)
+  }
+
+  fn bit_is_set(bits: &[u8], i: usize) -> bool {
+    bits.get(i / 8).is_some_and(|&b| b & (1 << (i % 8)) != 0)
+  }
+
+  /// The value of step `q`, if `q` is exactly what [`encode_raw`] writes for it (on the grid and in range).
+  fn on_grid(q: i64, steps: fn(f32) -> i64, value: fn(i64) -> f32) -> Result<f32, PackedError> {
+    let v = value(q);
+    if steps(v) == q { Ok(v) } else { Err(PackedError::Value) }
+  }
+
+  fn zigzag(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+  }
+
+  fn unzigzag(v: u64) -> i64 {
+    ((v >> 1) as i64) ^ -((v & 1) as i64)
+  }
+
+  fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+      out.push(v as u8 | 0x80);
+      v >>= 7;
+    }
+    out.push(v as u8);
+  }
+
+  fn put_deltas(out: &mut Vec<u8>, values: impl Iterator<Item = i64>) {
+    let mut prev = 0i64;
+    for v in values {
+      put_varint(out, zigzag(v.wrapping_sub(prev)));
+      prev = v;
+    }
+  }
+
+  #[derive(Default)]
+  struct Deltas(i64);
+
+  impl Deltas {
+    fn next(&mut self, r: &mut Reader<'_>) -> Result<i64, PackedError> {
+      self.0 = self.0.wrapping_add(unzigzag(r.varint()?));
+      Ok(self.0)
+    }
+  }
+
+  struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+  }
+
+  impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Result<u8, PackedError> {
+      let b = *self.data.get(self.pos).ok_or(PackedError::Truncated)?;
+      self.pos += 1;
+      Ok(b)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], PackedError> {
+      let end = self.pos.checked_add(n).ok_or(PackedError::Truncated)?;
+      let out = self.data.get(self.pos..end).ok_or(PackedError::Truncated)?;
+      self.pos = end;
+      Ok(out)
+    }
+
+    /// LEB128, at most 10 bytes, no redundant trailing zero groups.
+    fn varint(&mut self) -> Result<u64, PackedError> {
+      let mut v = 0u64;
+      for i in 0..10 {
+        let b = self.byte()?;
+        if i == 9 && b > 1 {
+          return Err(PackedError::Varint);
+        }
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+          if b == 0 && i > 0 {
+            return Err(PackedError::Varint);
+          }
+          return Ok(v);
+        }
+      }
+      Err(PackedError::Varint)
+    }
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -287,5 +1176,118 @@ mod tests {
     assert_eq!(p.tilt, Some(quant::angle_value(quant::tilt(quant::TILT_MAX))));
     assert_eq!(p.azimuth, Some(quant::angle_value(quant::azimuth(-quant::AZIMUTH_MAX))));
     assert_eq!(p.pressure, None);
+  }
+
+  #[test]
+  fn stroke_points_roundtrip_all_channels() {
+    for mask in 0..81u32 {
+      let modes: [u32; 4] = std::array::from_fn(|i| mask / 3u32.pow(i as u32) % 3);
+      for exact_grid in [false, true] {
+        let raw: Vec<InkPoint> = (0..11)
+          .map(|i| {
+            let on = |m: u32| m == 1 || (m == 2 && i % 2 == 0);
+            let p = if exact_grid {
+              quant::pressure_value((i as i64 * 1234) % 16385)
+            } else {
+              0.1 + i as f32 * 0.07
+            };
+            InkPoint {
+              x: i as f32 + 0.125,
+              y: -(i as f32) / 3.0,
+              pressure: on(modes[0]).then_some(p),
+              tilt: on(modes[1]).then_some(0.2 + i as f32 * 0.05),
+              azimuth: on(modes[2]).then_some(-0.5 + i as f32 * 0.1),
+              t_ms: on(modes[3]).then_some(i * 8),
+            }
+          })
+          .collect();
+
+        let sp = StrokePoints::from(raw.clone());
+        assert_eq!(sp.len(), raw.len());
+        assert_eq!(sp.to_vec(), raw, "exact roundtrip failed for modes {modes:?}");
+        for (i, expected) in raw.iter().enumerate() {
+          assert_eq!(sp.get(i), Some(*expected));
+          assert_eq!(sp.pressure_at(i), expected.pressure);
+        }
+        assert_eq!(sp.has_pressure(), raw.iter().any(|p| p.pressure.is_some()));
+
+        assert_eq!(
+          serde_json::to_string(&sp).unwrap(),
+          serde_json::to_string(&raw).unwrap()
+        );
+        let from_json: StrokePoints = serde_json::from_str(&serde_json::to_string(&sp).unwrap()).unwrap();
+        assert_eq!(from_json, sp);
+
+        let mut canon = sp.clone();
+        canon.canonicalize();
+        let expected_canon: Vec<InkPoint> = raw.iter().map(|p| p.canonical()).collect();
+        assert_eq!(canon.to_vec(), expected_canon);
+        if modes[1] == 0 && modes[2] == 0 && modes[3] == 0 {
+          assert!(canon.extras.is_none());
+        }
+      }
+    }
+
+    // Quant and Exact representations of equal grid values compare equal
+    let mut exact = StrokePoints::from(vec![
+      InkPoint::with_pressure(1.0, 2.0, 0.3),
+      InkPoint::with_pressure(3.0, 4.0, 0.5),
+    ]);
+    exact.set(0, InkPoint::with_pressure(1.0, 2.0, 0.25));
+    let quant_pts = StrokePoints::from(vec![
+      InkPoint::with_pressure(1.0, 2.0, 0.25),
+      InkPoint::with_pressure(3.0, 4.0, 0.5),
+    ]);
+    assert_eq!(exact, quant_pts);
+
+    // pressure: Some([u16::MAX]) equals pressure: None
+    let mut cleared = StrokePoints::from(vec![InkPoint::with_pressure(1.0, 2.0, 0.5)]);
+    cleared.set(0, InkPoint::new(1.0, 2.0));
+    let none = StrokePoints::from(vec![InkPoint::new(1.0, 2.0)]);
+    assert_eq!(cleared, none);
+    assert!(!cleared.has_pressure());
+  }
+
+  #[test]
+  fn canonical_pressure_stroke_is_ten_bytes_per_point() {
+    let mut pts: StrokePoints = (0..10_000)
+      .map(|i| InkPoint::with_pressure(i as f32 * 0.5, (i as f32 * 0.1).sin(), (i % 100) as f32 / 100.0))
+      .collect();
+    pts.canonicalize();
+    assert!(pts.extras.is_none());
+    assert_eq!(pts.heap_bytes(), 100_000);
+  }
+
+  #[test]
+  fn packed_raw_roundtrip_and_strict_reject() {
+    let pts: StrokePoints = (0..25)
+      .map(|i| InkPoint {
+        x: i as f32 * 0.75,
+        y: -(i as f32) * 0.25,
+        pressure: (i % 3 != 0).then_some(0.25),
+        tilt: (i % 2 == 0).then_some(0.5),
+        azimuth: Some(-1.0),
+        t_ms: Some(i * 10),
+      })
+      .collect();
+    let raw = packed::encode_raw(&pts);
+    let back = packed::decode_raw(&raw).unwrap();
+    let mut expected = pts.clone();
+    expected.canonicalize();
+    assert_eq!(back, expected);
+    assert_eq!(packed::encode_raw(&back), raw);
+
+    for cut in 0..raw.len() {
+      assert!(packed::decode_raw(&raw[..cut]).is_err(), "cut {cut}");
+    }
+    let mut trailing = raw.clone();
+    trailing.push(0);
+    assert_eq!(packed::decode_raw(&trailing), Err(packed::PackedError::Trailing(1)));
+    assert_eq!(packed::decode_raw(&[0xff, 0]), Err(packed::PackedError::Flags(0xff)));
+    assert_eq!(packed::decode_raw(&[0, 0x80, 0x00]), Err(packed::PackedError::Varint));
+    assert_eq!(
+      packed::decode_raw(&[1, 1, 0, 0, 0x82, 0x80, 0x02]),
+      Err(packed::PackedError::Value)
+    );
   }
 }

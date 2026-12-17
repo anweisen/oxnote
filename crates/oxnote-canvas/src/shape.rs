@@ -117,23 +117,56 @@ pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
 
 /// Appends the capsules of `stroke` moved by `offset`; fit-to-curve strokes follow their curve.
 pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
-  let mut curve = Vec::new();
-  expand_points(stroke, stroke_points(stroke, &mut curve), offset, out);
+  if !stroke.points.xy().iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
+    return;
+  }
+  if stroke.fit_to_curve {
+    let mut curve = Vec::new();
+    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, &mut curve);
+    expand_points(stroke, &curve, offset, out);
+    return;
+  }
+  let color = stroke_color(stroke);
+  let xy = stroke.points.xy();
+  let pt = |i: usize| Point::new(xy[i][0] + offset.x, xy[i][1] + offset.y);
+  match xy.len() {
+    0 => {}
+    1 => out.push(Shape::dot(
+      pt(0),
+      radius(stroke.width, stroke.points.pressure_at(0)),
+      color,
+    )),
+    n => {
+      for i in 1..n {
+        let mut s = Shape::tapered(
+          pt(i - 1),
+          pt(i),
+          radius(stroke.width, stroke.points.pressure_at(i - 1)),
+          radius(stroke.width, stroke.points.pressure_at(i)),
+          color,
+        );
+        if i > 1 {
+          s.group = SAME_GROUP;
+        }
+        out.push(s);
+      }
+    }
+  }
 }
 
-/// The polyline `stroke` draws: its points, or for fit-to-curve strokes the curve through them (built in `curve`);
+/// The polyline `stroke` draws: its points, or for fit-to-curve strokes the curve through them (built in `buf`);
 /// empty when a coordinate is not finite.
-pub fn stroke_points<'a>(stroke: &'a Stroke, curve: &'a mut Vec<InkPoint>) -> &'a [InkPoint] {
-  if !stroke.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+pub fn stroke_points<'a>(stroke: &Stroke, buf: &'a mut Vec<InkPoint>) -> &'a [InkPoint] {
+  buf.clear();
+  if !stroke.points.xy().iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
     return &[];
   }
   if stroke.fit_to_curve {
-    curve.clear();
-    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, curve);
-    curve
+    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, buf);
   } else {
-    &stroke.points
+    buf.extend(stroke.points.iter());
   }
+  buf
 }
 
 /// Appends the capsules along `points` (a polyline of `stroke`) moved by `offset`: one dot for a single point.
@@ -177,7 +210,7 @@ mod tests {
       color: Color::rgb(255, 0, 0),
       width: 4.0,
       fit_to_curve: false,
-      points,
+      points: points.into(),
     }
   }
 

@@ -212,7 +212,7 @@ fn wet_frame_times(
   warmup: usize,
 ) -> Vec<Duration> {
   let mut stroke = Stroke {
-    points: Vec::with_capacity(points.len()),
+    points: oxnote_core::StrokePoints::with_capacity(points.len()),
     ..template.clone()
   };
   for p in points.iter().take(warmup) {
@@ -307,7 +307,7 @@ fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, la
     color: Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
-    points: Vec::new(),
+    points: oxnote_core::StrokePoints::new(),
   };
   let pen_points: Vec<InkPoint> = (0..MEASURED_FRAMES)
     .map(|i| {
@@ -335,7 +335,7 @@ fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, la
     color: Color::rgba(60, 110, 210, 220),
     width: 1.0,
     fit_to_curve: false,
-    points: Vec::new(),
+    points: oxnote_core::StrokePoints::new(),
   };
   let (cx, cy) = (static_view.origin.x + 500.0, static_view.origin.y + 380.0);
   let lasso_points: Vec<InkPoint> = (0..LASSO_POINTS)

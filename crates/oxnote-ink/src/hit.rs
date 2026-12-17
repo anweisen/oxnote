@@ -73,12 +73,17 @@ pub fn segment_segment(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
 /// Whether a capsule of `radius` around `a..b` (page points) touches `stroke` drawn at `origin`.
 pub fn stroke_hits_segment(stroke: &Stroke, origin: Point, a: Point, b: Point, radius_pt: f32) -> bool {
   let pts = &stroke.points;
+  let xy = pts.xy();
   let (a, b) = ((a.x - origin.x, a.y - origin.y), (b.x - origin.x, b.y - origin.y));
-  let n = pts.len();
+  let n = xy.len();
   (0..n.saturating_sub(1).max(usize::from(n > 0))).any(|i| {
-    let (p, q) = (&pts[i], &pts[(i + 1).min(n - 1)]);
-    let (d, s, _) = segment_segment((p.x, p.y), (q.x, q.y), a, b);
-    let (rp, rq) = (radius(stroke.width, p.pressure), radius(stroke.width, q.pressure));
+    let j = (i + 1).min(n - 1);
+    let (p, q) = (xy[i], xy[j]);
+    let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), a, b);
+    let (rp, rq) = (
+      radius(stroke.width, pts.pressure_at(i)),
+      radius(stroke.width, pts.pressure_at(j)),
+    );
     d <= rp + s * (rq - rp) + radius_pt
   })
 }
@@ -110,8 +115,9 @@ pub fn lasso_selects(polygon: &[Point], stroke: &Stroke, origin: Point) -> bool 
   }
   let inside = stroke
     .points
+    .xy()
     .iter()
-    .filter(|p| point_in_polygon(polygon, Point::new(p.x + origin.x, p.y + origin.y)))
+    .filter(|&&[x, y]| point_in_polygon(polygon, Point::new(x + origin.x, y + origin.y)))
     .count();
   inside as f32 >= LASSO_FRACTION * stroke.points.len() as f32
 }

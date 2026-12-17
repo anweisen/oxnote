@@ -188,8 +188,8 @@ fn lasso_drag_moves_strokes_and_blocks() {
   assert_eq!((d.removed_strokes.len(), d.added_strokes.len()), (1, 1));
   let page = ed.page().unwrap();
   let s = strokes(&page);
-  assert_eq!((s[0].points[0].x, s[0].points[0].y), (20.0, 15.0));
-  assert_eq!(s[1].points[0].x, 100.0, "unselected stroke stays");
+  assert_eq!((s[0].points.xy()[0][0], s[0].points.xy()[0][1]), (20.0, 15.0));
+  assert_eq!(s[1].points.xy()[0][0], 100.0, "unselected stroke stays");
   assert_eq!(s[0].id, strokes(&before)[0].id, "moved strokes keep their id");
   let text = page
     .blocks
@@ -354,7 +354,7 @@ fn undo_after_a_remote_edit_is_a_no_op_for_that_item() {
   let page = ed.page().unwrap();
   let (layer, s0) = (page.blocks[0].id, strokes(&page)[0].clone());
   let mut moved = s0.clone();
-  moved.points.iter_mut().for_each(|p| p.y += 50.0);
+  moved.points.translate(0.0, 50.0);
   other
     .apply(
       vec![Op::AddStrokes {
@@ -373,7 +373,7 @@ fn undo_after_a_remote_edit_is_a_no_op_for_that_item() {
   let page = ed.page().unwrap();
   let s = strokes(&page);
   assert_eq!(s[0].points, moved.points);
-  assert_eq!(s[1].points[0].x, 0.0);
+  assert_eq!(s[1].points.xy()[0][0], 0.0);
   // the second stroke's draw is undone normally, the first one's draw finds it changed remotely and keeps it
   assert!(ed.undo().unwrap());
   assert!(!ed.undo().unwrap(), "remote change: nothing to undo");
@@ -409,7 +409,8 @@ fn read_only_rejects_edits() {
     points: vec![
       oxnote_core::InkPoint::new(0.0, 0.0),
       oxnote_core::InkPoint::new(10.0, 0.0),
-    ],
+    ]
+    .into(),
   };
   store
     .apply(
@@ -915,7 +916,7 @@ fn selection_bounds_follow_moves_and_undo() {
     .unwrap()
     .id;
   let mut s0 = strokes(&page)[0].clone();
-  s0.points.iter_mut().for_each(|p| p.y += 200.0);
+  s0.points.translate(0.0, 200.0);
   other
     .apply(
       vec![Op::AddStrokes {
@@ -993,7 +994,8 @@ fn selected_strokes_with_their_block_origins() {
     points: vec![
       oxnote_core::InkPoint::new(0.0, 0.0),
       oxnote_core::InkPoint::new(10.0, 0.0),
-    ],
+    ]
+    .into(),
   };
   let s_top = Stroke {
     id: oxnote_core::StrokeId::new(),
@@ -1004,7 +1006,8 @@ fn selected_strokes_with_their_block_origins() {
     points: vec![
       oxnote_core::InkPoint::new(0.0, 5.0),
       oxnote_core::InkPoint::new(10.0, 5.0),
-    ],
+    ]
+    .into(),
   };
   let mut b_bottom = Block::new(
     Point::new(5.0, 5.0),

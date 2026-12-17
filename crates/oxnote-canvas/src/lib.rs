@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Notebook, Page, Point, Rect, Size, Stroke,
+  AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, Point, Rect, Size, Stroke,
   StrokeId, TextItem,
 };
 
@@ -137,10 +137,10 @@ impl Canvas {
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     page: &Page,
-    notebook: &Notebook,
+    context: &impl PageContext,
     assets: &dyn AssetSource,
   ) {
-    let prepared = prepare(&mut self.fonts, self.prep, page, notebook, assets, &mut self.images);
+    let prepared = prepare(&mut self.fonts, self.prep, page, context, assets, &mut self.images);
     self.set_prepared(device, queue, prepared);
   }
 
@@ -546,8 +546,8 @@ pub struct PagePreparer {
 
 impl PagePreparer {
   /// Decodes the page's images (in parallel on native targets) and lays out its content.
-  pub fn prepare(&mut self, page: &Page, notebook: &Notebook, assets: &dyn AssetSource) -> PreparedPage {
-    prepare(&mut self.fonts, self.prep, page, notebook, assets, &mut self.images)
+  pub fn prepare(&mut self, page: &Page, context: &impl PageContext, assets: &dyn AssetSource) -> PreparedPage {
+    prepare(&mut self.fonts, self.prep, page, context, assets, &mut self.images)
   }
 }
 
@@ -582,7 +582,7 @@ fn prepare(
   fonts: &mut Fonts,
   prep: Prep,
   page: &Page,
-  notebook: &Notebook,
+  context: &dyn PageContext,
   assets: &dyn AssetSource,
   cache: &mut ImageCache,
 ) -> PreparedPage {
@@ -599,7 +599,7 @@ fn prepare(
   let mut sources = Vec::new();
   let mut source_keys = Vec::new();
   for (id, side) in shown {
-    let Some(asset) = notebook.asset(id) else { continue };
+    let Some(asset) = context.asset(id) else { continue };
     let cap = side.map_or(prep.max_side, |s| {
       ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, prep.max_side)
     });
@@ -630,7 +630,7 @@ fn prepare(
     );
     decoded.push(d.clone());
   }
-  let scene = Scene::build(page, notebook, fonts, &infos, prep.header_date);
+  let scene = Scene::build(page, context, fonts, &infos, prep.header_date);
   PreparedPage {
     scene,
     decoded,
@@ -846,7 +846,7 @@ mod decode_cap_tests {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{AssetStore, Block, ImageContent, MemoryAssetStore, PageId};
+  use oxnote_core::{AssetStore, Block, ImageContent, MemoryAssetStore, Notebook, PageId};
   use std::sync::Arc;
 
   fn image_page(nb: &mut Notebook, store: &mut MemoryAssetStore, side: u32) -> Page {

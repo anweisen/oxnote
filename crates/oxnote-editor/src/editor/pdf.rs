@@ -269,10 +269,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         (id, None, self.origin(target)?)
       }
     };
-    for p in &mut stroke.points {
-      p.x -= origin.x;
-      p.y -= origin.y;
-    }
+    stroke.points.translate(-origin.x, -origin.y);
     stroke.canonicalize();
     changes.push(Change::Stroke {
       block: layer,
@@ -715,10 +712,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                 },
               };
               let mut moved = s.clone();
-              for p in &mut moved.points {
-                p.x += origin.x - page_origin.x;
-                p.y += origin.y - page_origin.y;
-              }
+              moved
+                .points
+                .translate(origin.x - page_origin.x, origin.y - page_origin.y);
               moved.canonicalize();
               layers.insert(page_ref, (layer, Some(moved.id)));
               changes.push(Change::Stroke {

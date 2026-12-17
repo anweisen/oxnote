@@ -183,6 +183,11 @@ pub fn sniff_media_type(data: &[u8], file_name: Option<&str>) -> String {
 /// notebook folder in `oxnote-store`), hence the owned-or-borrowed result.
 pub trait AssetSource {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>>;
+
+  /// Whether the asset bytes are available without necessarily reading them into memory.
+  fn has_asset(&self, hash: &ContentHash) -> bool {
+    self.asset_bytes(hash).is_some()
+  }
 }
 
 /// Where asset bytes live. Content-addressed: putting the same bytes twice stores them once.
@@ -226,6 +231,10 @@ impl AssetSource for MemoryAssetStore {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
     self.get(hash).map(Cow::Borrowed)
   }
+
+  fn has_asset(&self, hash: &ContentHash) -> bool {
+    self.blobs.contains_key(hash)
+  }
 }
 
 #[cfg(test)]
@@ -259,7 +268,9 @@ mod tests {
     assert_eq!(store.len(), 1);
     assert_eq!(store.get(&a), Some(&b"same"[..]));
     assert_eq!(store.asset_bytes(&a).as_deref(), Some(&b"same"[..]));
+    assert!(store.has_asset(&a));
     assert!(store.asset_bytes(&ContentHash::of(b"other")).is_none());
+    assert!(!store.has_asset(&ContentHash::of(b"other")));
   }
 
   #[test]

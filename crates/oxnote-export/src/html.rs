@@ -442,7 +442,8 @@ mod tests {
           points: vec![
             InkPoint::with_pressure(0.0, 0.0, 0.5),
             InkPoint::with_pressure(10.0, 10.0, 1.0),
-          ],
+          ]
+          .into(),
         }],
       }),
     );

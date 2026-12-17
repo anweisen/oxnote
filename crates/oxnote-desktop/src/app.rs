@@ -1783,7 +1783,7 @@ fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
     color: Color::rgba(60, 110, 210, 220),
     width: 1.0,
     fit_to_curve: false,
-    points,
+    points: points.into(),
   };
   let mut out = Vec::new();
   if let Some(w) = editor.wet() {
@@ -1793,7 +1793,7 @@ fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
       color: w.style.color,
       width: w.style.width,
       fit_to_curve: false,
-      points: w.points.clone(),
+      points: w.points.as_slice().into(),
     });
   }
   if let Some(path) = editor.lasso_path() {
@@ -1826,6 +1826,7 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Op
     points: vec![
       InkPoint::new(r.origin.x, r.origin.y),
       InkPoint::new(r.origin.x, r.origin.y + r.size.height),
-    ],
+    ]
+    .into(),
   })
 }

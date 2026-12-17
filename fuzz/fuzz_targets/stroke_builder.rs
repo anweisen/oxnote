@@ -30,6 +30,6 @@ fuzz_target!(|data: &[u8]| {
   }
   if let Some(s) = b.finish(StrokeId::new()) {
     assert!(!s.points.is_empty());
-    assert!(s.points.iter().all(|p| p.canonical() == *p));
+    assert!(s.points.iter().all(|p| p.canonical() == p));
   }
 });
