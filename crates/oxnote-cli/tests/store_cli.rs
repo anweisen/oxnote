@@ -198,3 +198,49 @@ fn status_reports_a_removed_asset_and_a_torn_segment() {
   );
   std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn insert_pdf_honors_no_cache_and_updates_v4_cache() {
+  let home = temp_dir("insert-pdf-cache");
+  let device = "6f786e6f-7465-4000-8000-000000000003";
+  let source = testdata("onenote-rs/New Section 1.one");
+  let pdf = testdata("pdf/shapes.pdf");
+  let store = home.join("Pdf.oxnote");
+  ok(oxnote(&home, &[&"import", &source, &store, &"--device", &device]));
+  let index = snapshot_dir(&home, &store).join(format!("v4/{device}/index.bin"));
+  let imported = std::fs::read(&index).unwrap();
+  let insert = |extra: &[&dyn AsRef<std::ffi::OsStr>]| {
+    let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = extra.to_vec();
+    args.extend([
+      &"insert-pdf" as &dyn AsRef<std::ffi::OsStr>,
+      &store,
+      &pdf,
+      &"--page",
+      &"1",
+      &"--device",
+      &device,
+    ]);
+    ok(oxnote(&home, &args))
+  };
+
+  insert(&[&"--no-cache"]);
+  assert_eq!(
+    std::fs::read(&index).unwrap(),
+    imported,
+    "--no-cache leaves the snapshot alone"
+  );
+
+  insert(&[]);
+  let updated = std::fs::read(&index).unwrap();
+  assert_ne!(updated, imported, "the edit is in the snapshot");
+  let warm = ok(oxnote(&home, &[&"info", &store, &"--warnings"]));
+  assert!(warm.contains("2 PDF documents"), "{warm}");
+  assert_eq!(
+    warm,
+    ok(oxnote(&home, &[&"info", &store, &"--warnings", &"--no-cache"]))
+  );
+  // opening again finds nothing to write
+  ok(oxnote(&home, &[&"info", &store]));
+  assert_eq!(std::fs::read(&index).unwrap(), updated);
+  std::fs::remove_dir_all(&home).unwrap();
+}

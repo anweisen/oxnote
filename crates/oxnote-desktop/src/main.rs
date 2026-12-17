@@ -396,7 +396,7 @@ mod tests {
     let dir = Cleanup(std::env::temp_dir().join(format!("oxnote-synth-test-{}", uuid::Uuid::new_v4().simple())));
     write_synthetic_notebook(&dir.0, 25).unwrap();
     let store = oxnote_store::Store::open(oxnote_store::FsStorage::new(&dir.0), uuid::Uuid::new_v4()).unwrap();
-    let count: usize = store.notebook().pages().map(|p| p.block_counts().strokes).sum();
+    let count: usize = store.index().pages().map(|p| p.counts.strokes).sum();
     assert_eq!(count, 25);
   }
 
@@ -410,10 +410,11 @@ mod tests {
     }
     let dir = Cleanup(std::env::temp_dir().join(format!("oxnote-mem-test-{}", uuid::Uuid::new_v4().simple())));
     write_synthetic_memory_notebook(&dir.0, false).unwrap();
-    let store = oxnote_store::Store::open(oxnote_store::FsStorage::new(&dir.0), uuid::Uuid::new_v4()).unwrap();
-    let nb = store.notebook();
-    assert_eq!(nb.entries.len(), 2, "two sections");
-    let pages: Vec<_> = nb.pages().collect();
+    let mut store = oxnote_store::Store::open(oxnote_store::FsStorage::new(&dir.0), uuid::Uuid::new_v4()).unwrap();
+    let index = store.index();
+    assert_eq!(index.entries.len(), 2, "two sections");
+    let ids: Vec<_> = index.pages().map(|p| p.id).collect();
+    let pages: Vec<_> = ids.iter().map(|id| store.page(*id).unwrap().unwrap()).collect();
     assert_eq!(pages.len(), 12, "12 pages in compact mode");
     let max_strokes = pages.iter().map(|p| p.block_counts().strokes).max().unwrap_or(0);
     assert_eq!(max_strokes, 1_500, "one 1,500-stroke page");

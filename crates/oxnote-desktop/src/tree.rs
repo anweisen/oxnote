@@ -1,19 +1,12 @@
 //! The notebook tree flattened into rows: section groups, sections, pages (sub-pages indented).
 
-use oxnote_core::{Notebook, Page, SectionEntry};
+use oxnote_core::{IndexEntry, NotebookIndex, PageId, PageSummary};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RowKind {
   Group,
   Section,
-  Page(PageRef),
-}
-
-/// Path to a page: indices through groups, then section index, then page index.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct PageRef {
-  pub entries: Vec<usize>,
-  pub page: usize,
+  Page(PageId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,64 +16,48 @@ pub struct Row {
   pub kind: RowKind,
 }
 
-pub fn rows(notebook: &Notebook) -> Vec<Row> {
+pub fn rows(index: &NotebookIndex) -> Vec<Row> {
   let mut out = Vec::new();
-  walk(&notebook.entries, 0, &mut Vec::new(), &mut out);
+  walk(&index.entries, 0, &mut out);
   out
 }
 
-fn walk(entries: &[SectionEntry], depth: usize, path: &mut Vec<usize>, out: &mut Vec<Row>) {
-  for (i, entry) in entries.iter().enumerate() {
-    path.push(i);
+fn walk(entries: &[IndexEntry], depth: usize, out: &mut Vec<Row>) {
+  for entry in entries {
     match entry {
-      SectionEntry::Group(g) => {
+      IndexEntry::Group(g) => {
         out.push(Row {
           depth,
           label: g.name.clone(),
           kind: RowKind::Group,
         });
-        walk(&g.entries, depth + 1, path, out);
+        walk(&g.entries, depth + 1, out);
       }
-      SectionEntry::Section(s) => {
+      IndexEntry::Section(s) => {
         out.push(Row {
           depth,
           label: s.name.clone(),
           kind: RowKind::Section,
         });
-        for (p, page) in s.pages.iter().enumerate() {
+        for page in &s.pages {
           out.push(Row {
             depth: depth + 1 + page.level as usize,
             label: page.display_title().to_string(),
-            kind: RowKind::Page(PageRef {
-              entries: path.clone(),
-              page: p,
-            }),
+            kind: RowKind::Page(page.id),
           });
         }
       }
     }
-    path.pop();
   }
 }
 
-pub fn page<'a>(notebook: &'a Notebook, r: &PageRef) -> Option<&'a Page> {
-  let mut entries = &notebook.entries;
-  let (last, groups) = r.entries.split_last()?;
-  for &i in groups {
-    match entries.get(i)? {
-      SectionEntry::Group(g) => entries = &g.entries,
-      SectionEntry::Section(_) => return None,
-    }
-  }
-  match entries.get(*last)? {
-    SectionEntry::Section(s) => s.pages.get(r.page),
-    SectionEntry::Group(_) => None,
-  }
+pub fn page(index: &NotebookIndex, id: PageId) -> Option<&PageSummary> {
+  index.page(id)
 }
 
 /// All pages in tree order.
-pub fn pages(notebook: &Notebook) -> Vec<PageRef> {
-  rows(notebook)
+pub fn pages(index: &NotebookIndex) -> Vec<PageId> {
+  rows(index)
     .into_iter()
     .filter_map(|r| match r.kind {
       RowKind::Page(p) => Some(p),
@@ -92,7 +69,10 @@ pub fn pages(notebook: &Notebook) -> Vec<PageRef> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{Section, SectionGroup, SectionGroupId, SectionId};
+  use oxnote_core::{
+    Block, BlockContent, Color, InkContent, InkPoint, InkTool, Notebook, Page, Point, Section, SectionEntry,
+    SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId,
+  };
 
   fn page(title: &str, level: u8) -> Page {
     let mut p = Page::new(title);
@@ -110,17 +90,31 @@ mod tests {
   }
 
   #[test]
-  fn flattens_groups_sections_and_subpages() {
+  fn tree_builds_from_notebook_index_without_blocks() {
     let mut nb = Notebook::new("nb");
+    let mut inked = page("p", 0);
+    let stroke = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 1.0,
+      fit_to_curve: false,
+      points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(1.0, 1.0)].into(),
+    };
+    inked.blocks.push(Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent { strokes: vec![stroke] }),
+    ));
     let group = SectionGroup {
       id: SectionGroupId::new(),
       name: "Group".into(),
       entries: vec![section("Inner", vec![page("a", 0)])],
     };
     nb.entries
-      .push(section("Top", vec![page("p", 0), page("sub", 1), page("", 0)]));
+      .push(section("Top", vec![inked, page("sub", 1), page("", 0)]));
     nb.entries.push(SectionEntry::Group(group));
-    let rows = rows(&nb);
+    let index = nb.index();
+    let rows = rows(&index);
     let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.label.as_str())).collect();
     assert_eq!(
       shape,
@@ -134,9 +128,16 @@ mod tests {
         (2, "a")
       ]
     );
-    let refs = pages(&nb);
-    assert_eq!(refs.len(), 4);
-    assert_eq!(super::page(&nb, &refs[1]).unwrap().title, "sub");
-    assert_eq!(super::page(&nb, &refs[3]).unwrap().title, "a");
+    let ids = pages(&index);
+    let expected: Vec<PageId> = nb.pages().map(|p| p.id).collect();
+    assert_eq!(ids, expected);
+    assert_eq!(super::page(&index, ids[1]).unwrap().title, "sub");
+    assert_eq!(super::page(&index, ids[3]).unwrap().title, "a");
+    assert_eq!(
+      super::page(&index, ids[0]).unwrap().ink_points,
+      2,
+      "summaries carry the page's size"
+    );
+    assert!(super::page(&index, PageId::new()).is_none());
   }
 }

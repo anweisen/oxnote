@@ -1117,7 +1117,8 @@ fn mib(bytes: u64) -> f64 {
   bytes as f64 / (1024.0 * 1024.0)
 }
 
-fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnapshot) {
+/// Peak while walking every page, peak overall, and steady after the flings.
+fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnapshot, MemorySnapshot) {
   let dir = TempDir::new(name);
   let notebook = synthetic_memory_notebook(&dir, full);
   let expected_pages = if full { 24usize } else { 12usize };
@@ -1148,6 +1149,11 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
     }
     peak.observe(&st["memory"]);
   }
+  let walk = MemorySnapshot {
+    store_loaded_pages: peak.store_loaded_pages,
+    store_cached_bytes: peak.store_cached_bytes,
+    ..MemorySnapshot::default()
+  };
 
   // scroll & fling on the large/huge ink page
   c.ok(json!({"cmd": "page", "index": huge_page}));
@@ -1241,18 +1247,23 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
   }
 
   stop(app, c);
-  (peak, steady)
+  (walk, peak, steady)
 }
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn memory_and_scroll_budget() {
-  // M14-1 baseline harness: Tasks 4 and 9 tighten loaded-page, cache-cap, and RSS budgets here.
-  let (_peak, _steady) = run_memory_and_scroll("mem-ci", false);
+  // M14-1 harness: Task 9 tightens the RSS budgets here.
+  let (walk, _peak, _steady) = run_memory_and_scroll("mem-ci", false);
+  assert!(
+    walk.store_loaded_pages <= 3,
+    "open page and its neighbours only: {walk:?}"
+  );
+  assert!(walk.store_cached_bytes <= 34 * 1024 * 1024, "{walk:?}");
 }
 
 #[test]
 #[ignore = "full 24-page memory and scroll benchmark: run in release with --include-ignored --nocapture"]
 fn memory_and_scroll_full() {
-  let (_peak, _steady) = run_memory_and_scroll("mem-full", true);
+  let (_walk, _peak, _steady) = run_memory_and_scroll("mem-full", true);
 }

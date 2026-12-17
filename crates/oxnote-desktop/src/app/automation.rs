@@ -203,11 +203,11 @@ impl Viewer {
     let Some(doc) = &self.doc else {
       return Response::err("no notebook open");
     };
-    let pages = tree::pages(&doc.notebook);
-    let Some(page) = pages.get(index).cloned() else {
+    let pages = tree::pages(&doc.index);
+    let Some(page) = pages.get(index).copied() else {
       return Response::err(format!("page {index} out of range ({} pages)", pages.len()));
     };
-    let title = tree::page(&doc.notebook, &page).map(|p| p.title.clone());
+    let title = tree::page(&doc.index, page).map(|p| p.title.clone());
     self.select(Some(page), cx);
     Response::ok_with(json!({"pages": pages.len(), "title": title}))
   }
@@ -230,6 +230,9 @@ impl Viewer {
     }
     if self.pdf_jobs > 0 {
       return Some("rendering PDF tiles");
+    }
+    if self.prefetch_jobs > 0 {
+      return Some("reading neighbour pages");
     }
     if self.tick_scheduled || self.doc.as_ref().is_some_and(|d| d.editor.needs_tick()) {
       return Some("saving text");

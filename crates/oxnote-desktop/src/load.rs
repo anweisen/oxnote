@@ -1,17 +1,22 @@
-//! Opening a notebook folder (`oxnote-store`) or importing OneNote files in memory.
+//! Opening a notebook folder (`oxnote-store`, with this installation's snapshot cache) or importing OneNote files in
+//! memory.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use oxnote_core::{AssetSource, ContentHash, Notebook};
+use oxnote_core::{AssetSource, ContentHash};
 use oxnote_editor::Editor;
-use oxnote_store::{FsStorage, Store, asset_path};
+use oxnote_store::{FsStorage, Store, asset_path, notebook_id_in};
+use uuid::Uuid;
 
-pub type NotebookEditor = Editor<FsStorage>;
+pub type NotebookEditor = Editor<FsStorage, FsStorage>;
+
+/// The open page plus its two neighbours: at most this many pages stay in memory.
+pub const LOADED_PAGES: usize = 3;
 
 pub struct Loaded {
-  pub notebook: Notebook,
   /// Shared with the page-prepare worker.
   pub assets: Box<dyn AssetSource + Send + Sync>,
   pub warnings: Vec<String>,
@@ -19,12 +24,23 @@ pub struct Loaded {
 
 /// Asset bytes straight from a notebook folder. Assets are immutable files named by their hash, so this reader can
 /// run beside the editor's store; a file that is missing or does not match its hash (still syncing) is skipped.
-struct FolderAssets(PathBuf);
+struct FolderAssets {
+  root: PathBuf,
+  /// Sizes of the assets known when the notebook was opened; others are read and checked.
+  sizes: HashMap<ContentHash, u64>,
+}
 
 impl AssetSource for FolderAssets {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
-    let bytes = std::fs::read(self.0.join(asset_path(hash))).ok()?;
+    let bytes = std::fs::read(self.root.join(asset_path(hash))).ok()?;
     (ContentHash::of(&bytes) == *hash).then_some(Cow::Owned(bytes))
+  }
+
+  fn has_asset(&self, hash: &ContentHash) -> bool {
+    match self.sizes.get(hash) {
+      Some(size) => std::fs::metadata(self.root.join(asset_path(hash))).is_ok_and(|m| m.is_file() && m.len() == *size),
+      None => self.asset_bytes(hash).is_some(),
+    }
   }
 }
 
@@ -38,22 +54,46 @@ pub fn is_store(path: &Path) -> bool {
 pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
   if is_store(path) {
     let device = oxnote_store::local::device_id().context("reading or creating this device's id")?;
-    let mut store = Store::open(FsStorage::new(path), device).with_context(|| format!("opening {}", path.display()))?;
-    let loaded = Loaded {
-      notebook: store.materialize()?,
-      warnings: store.warnings().iter().map(ToString::to_string).collect(),
-      assets: Box::new(FolderAssets(path.to_path_buf())),
-    };
-    return Ok((loaded, Editor::new(store)));
+    let notebook = notebook_id_in(&FsStorage::new(path)).with_context(|| format!("opening {}", path.display()))?;
+    return open_store(path, oxnote_store::local::snapshot_dir(notebook), device);
   }
   let import = oxnote_import_one::import_path(path).with_context(|| format!("importing {}", path.display()))?;
-  let editor = Editor::without_store(&import.notebook);
   let loaded = Loaded {
-    notebook: import.notebook,
     warnings: import.warnings.iter().map(ToString::to_string).collect(),
     assets: Box::new(import.assets),
   };
-  Ok((loaded, editor))
+  Ok((loaded, Editor::without_store_owned(import.notebook)))
+}
+
+/// Opens the notebook folder `path` with its snapshot cache in `cache` (none if `None` or if the folder cannot be
+/// created: a warning, never a failure). A cold open writes the snapshot, so the next open is warm.
+fn open_store(path: &Path, cache: Option<PathBuf>, device: Uuid) -> Result<(Loaded, NotebookEditor)> {
+  let mut warnings = Vec::new();
+  let cache = cache.and_then(|dir| match std::fs::create_dir_all(&dir) {
+    Ok(()) => Some(FsStorage::new(dir)),
+    Err(e) => {
+      warnings.push(format!("snapshot cache {}: {e}; opening without it", dir.display()));
+      None
+    }
+  });
+  let mut store = Store::open_with_optional_cache(FsStorage::new(path), cache, device)
+    .with_context(|| format!("opening {}", path.display()))?;
+  store.set_page_cache_limit(LOADED_PAGES);
+  if store.needs_snapshot()
+    && let Err(e) = store.write_snapshot()
+  {
+    warnings.push(format!("writing the snapshot cache: {e}"));
+  }
+  warnings.extend(store.warnings().iter().map(ToString::to_string));
+  let sizes = store.meta().assets.values().map(|a| (a.hash, a.size)).collect();
+  let loaded = Loaded {
+    warnings,
+    assets: Box::new(FolderAssets {
+      root: path.to_path_buf(),
+      sizes,
+    }),
+  };
+  Ok((loaded, Editor::new(store)))
 }
 
 /// Notebook loads on the background thread, tagged so only the newest one is applied: a load started earlier (the
@@ -90,6 +130,100 @@ impl Loads {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  struct TempDir(PathBuf);
+
+  impl TempDir {
+    fn new(name: &str) -> Self {
+      let dir = std::env::temp_dir().join(format!("oxnote-load-{name}-{}", Uuid::new_v4().simple()));
+      std::fs::create_dir_all(&dir).unwrap();
+      Self(dir)
+    }
+  }
+
+  impl Drop for TempDir {
+    fn drop(&mut self) {
+      let _ = std::fs::remove_dir_all(&self.0);
+    }
+  }
+
+  fn notebook(dir: &Path) -> PathBuf {
+    let path = dir.join("nb.oxnote");
+    crate::write_synthetic_memory_notebook(&path, false).unwrap();
+    path
+  }
+
+  #[test]
+  fn unwritable_cache_dir_warns_and_opens_uncached() {
+    let dir = TempDir::new("unwritable");
+    let path = notebook(&dir.0);
+    // a file where the cache folder's parent should be
+    let blocker = dir.0.join("cache");
+    std::fs::write(&blocker, b"").unwrap();
+    let (loaded, mut editor) = open_store(&path, Some(blocker.join("snapshots")), Uuid::new_v4()).unwrap();
+    assert!(
+      loaded.warnings.iter().any(|w| w.contains("snapshot cache")),
+      "{:?}",
+      loaded.warnings
+    );
+    let store = editor.store().unwrap();
+    assert!(store.cache().is_none() && !store.needs_snapshot());
+    let pages = crate::tree::pages(&editor.index());
+    assert_eq!(pages.len(), 12);
+    editor.open_page(pages[0]).unwrap();
+    assert!(editor.page().is_some());
+  }
+
+  #[test]
+  fn cold_open_writes_the_cache_and_keeps_few_pages() {
+    let dir = TempDir::new("cold");
+    let path = notebook(&dir.0);
+    let cache = dir.0.join("cache");
+    let device = Uuid::new_v4();
+    let (loaded, mut editor) = open_store(&path, Some(cache.clone()), device).unwrap();
+    assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+    assert!(cache.join(format!("v4/{device}/index.bin")).is_file());
+    let pages = crate::tree::pages(&editor.index());
+    for p in &pages {
+      editor.open_page(*p).unwrap();
+      assert!(editor.store().unwrap().loaded_page_count() <= LOADED_PAGES);
+    }
+    drop(editor);
+    let (_, editor) = open_store(&path, Some(cache), device).unwrap();
+    let store = editor.store().unwrap();
+    assert!(store.cache_warm() && !store.needs_snapshot());
+  }
+
+  #[test]
+  fn folder_assets_check_sizes_without_reading() {
+    let dir = TempDir::new("assets");
+    let (good, short, unknown) = (
+      b"good asset".as_slice(),
+      b"truncated".as_slice(),
+      b"added later".as_slice(),
+    );
+    let hashes: Vec<_> = [good, short, unknown].iter().map(|b| ContentHash::of(b)).collect();
+    for (bytes, hash) in [good, &short[..4], unknown].iter().zip(&hashes) {
+      let file = dir.0.join(asset_path(hash));
+      std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+      std::fs::write(file, bytes).unwrap();
+    }
+    let missing = ContentHash::of(b"missing");
+    let assets = FolderAssets {
+      root: dir.0.clone(),
+      sizes: [
+        (hashes[0], good.len() as u64),
+        (hashes[1], short.len() as u64),
+        (missing, 3),
+      ]
+      .into(),
+    };
+    assert!(assets.has_asset(&hashes[0]));
+    assert!(!assets.has_asset(&hashes[1]), "still syncing");
+    assert!(assets.has_asset(&hashes[2]), "not known at open: read and checked");
+    assert!(!assets.has_asset(&missing));
+    assert!(!assets.has_asset(&ContentHash::of(b"unknown and missing")));
+  }
 
   #[test]
   fn only_the_newest_load_applies() {

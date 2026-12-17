@@ -408,6 +408,8 @@ struct PageCache {
   dirty: HashSet<PageId>,
   pinned: Option<PageId>,
   budget: usize,
+  /// At most this many pages in memory besides the byte budget (`None`: no limit).
+  limit: Option<usize>,
   /// Something changed since the snapshot was written (or there is none).
   stale: bool,
   /// Opened from a snapshot and not rebuilt since.
@@ -486,6 +488,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     let mut pages = PageCache {
       budget: self.pages.budget,
+      limit: self.pages.limit,
       pinned: self.pages.pinned,
       stale: true,
       ..PageCache::default()
@@ -823,6 +826,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// when it alone is larger.
   pub fn set_page_cache_budget(&mut self, bytes: usize) {
     self.pages.budget = bytes;
+  }
+
+  /// At most `pages` pages in memory (the pinned one always stays), applied like [`Store::set_page_cache_budget`];
+  /// for hosts that keep the open page and its neighbours only, however small the pages are.
+  pub fn set_page_cache_limit(&mut self, pages: usize) {
+    self.pages.limit = Some(pages);
   }
 
   /// Whether the store was opened from a snapshot (and did not have to replay the logs since).
@@ -1167,7 +1176,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return;
     }
     let mut total = self.cached_page_bytes();
-    if total <= limit {
+    let mut count = self.state.pages.len();
+    let max = self.pages.limit.unwrap_or(usize::MAX);
+    if total <= limit && count <= max {
       return;
     }
     let mut order: Vec<(u64, PageId)> = self
@@ -1179,7 +1190,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       .collect();
     order.sort_unstable();
     for (_, id) in order {
-      if total <= limit {
+      if total <= limit && count <= max {
         break;
       }
       let bytes = self.state.pages.get(&id).map_or(0, PageData::approx_bytes);
@@ -1187,6 +1198,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         break;
       }
       total = total.saturating_sub(bytes);
+      count -= 1;
     }
   }
 

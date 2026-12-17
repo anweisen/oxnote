@@ -244,7 +244,9 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     `PageData` (`blocks: HashMap<BlockId, BlockState>`, `texts: TextDocs`, `conflicts: PageConflicts`,
     `stroke_ids: StrokeIds`, `dirty: bool`, `approx_bytes: usize`).
   - Default budget: `DEFAULT_PAGE_CACHE_BYTES = 32 * 1024 * 1024` (32 MiB), keeping at least the pinned active page
-    (never evicted while pinned) plus 1-2 prefetched neighbours while total bytes fit.
+    (never evicted while pinned) plus 1-2 prefetched neighbours while total bytes fit. Hosts may also cap the number of
+    pages with `Store::set_page_cache_limit(n)` (Task 4; the desktop uses 3: the open page and its two neighbours), so
+    a walk through many small pages does not keep all of them just because they fit the byte budget.
   - When `cache: None` (tests, `--no-cache`, web without cache, `open_with_optional_cache(..., None, ...)`), pages stay
     in memory (still 4x smaller via `StrokePoints`).
   - `Store::read_page(&self, id: PageId) -> Result<Option<PageData>, StoreError>` reads a page immutably (borrowing

@@ -801,6 +801,37 @@ mod page_cache {
   }
 
   #[test]
+  fn page_lru_keeps_at_most_the_page_limit() {
+    let mut a = replica(device(1));
+    let walk = ink_pages(&mut a, 8);
+    a.write_snapshot().unwrap();
+    let mut b = restart(&a);
+    // small pages fit the byte budget many times over: the page limit still holds
+    b.set_page_cache_limit(3);
+    for (p, _) in &walk {
+      b.pin_page(Some(*p)).unwrap();
+      assert!(b.loaded_page_count() <= 3, "{}", b.loaded_page_count());
+    }
+    let last = walk.len() - 1;
+    assert!(b.page_data(walk[last].0).is_some(), "the pinned page stays");
+    assert!(b.page_data(walk[last - 3].0).is_none(), "the least recently used goes");
+    // a prefetched page counts too
+    let (path, hash) = b.prefetch_spec(walk[0].0).unwrap();
+    let bytes = b.cache().unwrap().files()[&path].clone();
+    b.insert_prefetched_page(
+      walk[0].0,
+      Store::<MemoryStorage>::decode_cached_page(&bytes, hash).unwrap(),
+    );
+    assert_eq!(b.loaded_page_count(), 3);
+    assert!(b.page_data(walk[0].0).is_some() && b.page_data(walk[last].0).is_some());
+    // a limit of 0 keeps the pinned page
+    b.set_page_cache_limit(0);
+    b.pin_page(Some(walk[1].0)).unwrap();
+    assert_eq!(b.loaded_page_count(), 1);
+    assert_eq!(b.notebook(), a.notebook());
+  }
+
+  #[test]
   fn corrupt_page_cache_rebuilds_from_logs() {
     let mut a = replica(device(1));
     let pages = ink_pages(&mut a, 3);

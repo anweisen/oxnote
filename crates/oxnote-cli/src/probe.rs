@@ -4,9 +4,11 @@
 
 use std::path::Path;
 
-use oxnote_core::{Block, BlockContent, Page, SectionEntry, Size, Stroke, TextItem};
+use oxnote_core::{Block, BlockContent, IndexEntry, Page, Size, Stroke, TextItem};
 use oxnote_import_one::import_path;
 use serde::Serialize;
+
+use crate::source::Opened;
 
 #[derive(Serialize)]
 pub struct Probe {
@@ -50,42 +52,43 @@ pub fn probe(path: &Path, cache: bool) -> Probe {
     errors: Vec::new(),
     notes: Vec::new(),
   };
-  if crate::source::is_store(path) {
-    match crate::source::load(path, cache) {
-      Ok(loaded) => {
-        probe.notes = loaded.warnings.iter().map(|w| format!("warning: {w}")).collect();
-        walk(&loaded.notebook.entries, &mut Vec::new(), &mut probe.sections);
-      }
-      Err(e) => probe.errors.push(format!("{e:#}")),
-    }
-    return probe;
-  }
-  match import_path(path) {
-    Ok(import) => {
-      probe.notes = import.warnings.iter().map(|w| format!("warning: {w}")).collect();
-      walk(&import.notebook.entries, &mut Vec::new(), &mut probe.sections);
+  let opened = match crate::source::is_store(path) {
+    true => crate::source::load(path, cache),
+    false => import_path(path).map(Opened::Imported).map_err(Into::into),
+  };
+  match opened {
+    Ok(mut opened) => {
+      let index = opened.index();
+      walk(&index.entries, &mut opened, &mut Vec::new(), &mut probe);
+      probe.notes = opened.warnings().iter().map(|w| format!("warning: {w}")).collect();
     }
     Err(e) => probe.errors.push(format!("{e:#}")),
   }
   probe
 }
 
-fn walk(entries: &[SectionEntry], prefix: &mut Vec<String>, out: &mut Vec<ProbeSection>) {
+/// Reads the pages one at a time.
+fn walk(entries: &[IndexEntry], opened: &mut Opened, prefix: &mut Vec<String>, probe: &mut Probe) {
   for entry in entries {
-    if let SectionEntry::Section(s) = entry {
+    if let IndexEntry::Section(s) = entry {
       let mut path = prefix.clone();
       path.push(s.name.clone());
-      out.push(ProbeSection {
-        path,
-        pages: s.pages.iter().map(page).collect(),
-      });
+      let mut pages = Vec::new();
+      for summary in &s.pages {
+        match opened.page(summary.id) {
+          Ok(Some(p)) => pages.push(page(&p)),
+          Ok(None) => probe.errors.push(format!("page {} not found", summary.id)),
+          Err(e) => probe.errors.push(format!("{e:#}")),
+        }
+      }
+      probe.sections.push(ProbeSection { path, pages });
     }
   }
   // Groups after sections, like OneNote's hierarchy and OfficeIMO's model.
   for entry in entries {
-    if let SectionEntry::Group(g) = entry {
+    if let IndexEntry::Group(g) = entry {
       prefix.push(g.name.clone());
-      walk(&g.entries, prefix, out);
+      walk(&g.entries, opened, prefix, probe);
       prefix.pop();
     }
   }

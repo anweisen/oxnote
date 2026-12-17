@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 
-use oxnote_core::{AssetSource, BlockId, Notebook, PageId, Point, SectionEntry};
+use oxnote_core::{AssetSource, BlockId, IndexEntry, Notebook, NotebookIndex, PageId, Point};
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
 use oxnote_store::{MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable};
@@ -274,7 +274,7 @@ pub fn open_files(
     .collect();
   warnings.extend(import.warnings.iter().map(ToString::to_string));
   Ok(Opened {
-    editor: Editor::without_store(&import.notebook),
+    editor: Editor::without_store_owned(import.notebook),
     warnings,
     imported: Some(Box::new(import.assets)),
     root: String::new(),
@@ -290,18 +290,18 @@ pub struct Row {
   pub page: Option<usize>,
 }
 
-/// The tree rows and the pages in the same order.
-pub fn tree(notebook: &Notebook) -> (Vec<Row>, Vec<PageId>) {
+/// The tree rows and the pages in the same order, from the page summaries (no page is read).
+pub fn tree_from_index(index: &NotebookIndex) -> (Vec<Row>, Vec<PageId>) {
   let mut rows = Vec::new();
   let mut pages = Vec::new();
-  walk(&notebook.entries, 0, &mut rows, &mut pages);
+  walk(&index.entries, 0, &mut rows, &mut pages);
   (rows, pages)
 }
 
-fn walk(entries: &[SectionEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut Vec<PageId>) {
+fn walk(entries: &[IndexEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut Vec<PageId>) {
   for entry in entries {
     match entry {
-      SectionEntry::Group(g) => {
+      IndexEntry::Group(g) => {
         rows.push(Row {
           depth,
           label: g.name.clone(),
@@ -309,7 +309,7 @@ fn walk(entries: &[SectionEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut
         });
         walk(&g.entries, depth + 1, rows, pages);
       }
-      SectionEntry::Section(s) => {
+      IndexEntry::Section(s) => {
         rows.push(Row {
           depth,
           label: s.name.clone(),
@@ -331,8 +331,59 @@ fn walk(entries: &[SectionEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{BlockContent, Size};
+  use oxnote_core::{BlockContent, SectionEntry, Size};
   use std::path::Path;
+
+  /// The tree as it was built from the whole notebook before the index.
+  fn tree(notebook: &Notebook) -> (Vec<Row>, Vec<PageId>) {
+    fn walk(entries: &[SectionEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut Vec<PageId>) {
+      for entry in entries {
+        match entry {
+          SectionEntry::Group(g) => {
+            rows.push(Row {
+              depth,
+              label: g.name.clone(),
+              page: None,
+            });
+            walk(&g.entries, depth + 1, rows, pages);
+          }
+          SectionEntry::Section(s) => {
+            rows.push(Row {
+              depth,
+              label: s.name.clone(),
+              page: None,
+            });
+            for p in &s.pages {
+              rows.push(Row {
+                depth: depth + 1 + p.level as usize,
+                label: p.display_title().to_string(),
+                page: Some(pages.len()),
+              });
+              pages.push(p.id);
+            }
+          }
+        }
+      }
+    }
+    let mut rows = Vec::new();
+    let mut pages = Vec::new();
+    walk(&notebook.entries, 0, &mut rows, &mut pages);
+    (rows, pages)
+  }
+
+  #[test]
+  fn tree_from_index_matches_tree() {
+    let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
+    let mut imported = open_files(files, Vec::new(), DEVICE).unwrap();
+    let (files, original) = notebook_folder("Notes.oxnote/");
+    let mut folder = open_files(files, Vec::new(), DEVICE).unwrap();
+    for opened in [&mut imported, &mut folder] {
+      let from_index = tree_from_index(&opened.editor.index());
+      assert!(!from_index.1.is_empty());
+      assert_eq!(from_index, tree(&opened.editor.materialize().unwrap()));
+    }
+    assert_eq!(tree_from_index(&folder.editor.index()), tree(&original));
+  }
 
   fn folder(dir: &Path, prefix: &str) -> Vec<(String, Vec<u8>)> {
     let mut out = Vec::new();
@@ -362,10 +413,11 @@ mod tests {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
     let opened = open_files(files, Vec::new(), DEVICE).unwrap();
     let native = oxnote_import_one::import_path(&testdata("onenote-rs/New Section Group")).unwrap();
-    let nb = opened.editor.notebook();
+    let mut opened = opened;
+    let nb = opened.editor.materialize().unwrap();
     assert_eq!(nb.pages().count(), native.notebook.pages().count());
     assert!(opened.editor.is_read_only(), "OneNote files are not written");
-    let (rows, pages) = tree(&nb);
+    let (rows, pages) = tree_from_index(&opened.editor.index());
     assert_eq!(pages.len(), nb.pages().count());
     assert!(rows.iter().any(|r| r.page.is_none()), "sections are rows too");
     let json = serde_json::to_string(&rows).unwrap();
@@ -395,8 +447,8 @@ mod tests {
   #[test]
   fn notebook_folder_opens_as_a_store_wherever_it_sits() {
     let (files, original) = notebook_folder("picked/Notes.oxnote/");
-    let opened = open_files(files, Vec::new(), DEVICE).unwrap();
-    assert_eq!(opened.editor.notebook(), original);
+    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    assert_eq!(opened.editor.materialize().unwrap(), original);
     let hash = &original.assets.values().next().unwrap().hash;
     assert!(opened.assets().asset_bytes(hash).is_some());
     assert!(opened.changed_files().is_empty());
@@ -563,7 +615,7 @@ mod tests {
   fn inserting_into_onenote_import_is_read_only() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
     let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
-    let page = opened.editor.notebook().pages().next().unwrap().id;
+    let page = opened.editor.index().pages().next().unwrap().id;
     opened.editor.open_page(page).unwrap();
     let err = opened
       .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 400.0)

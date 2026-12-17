@@ -38,6 +38,17 @@ Synthetic baseline (2026-12-17, base commit `894a069`, pre-M14 harness):
 | `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | 974.3 ms | 1,243.4 / 1,291.2 MiB RSS | scroll p50 29.63 ms, p95 48.23 ms, p99 79.08 ms; fling p50 31.49 ms, p95 45.07 ms, p99 60.79 ms | 24/24 pages loaded; peak `pdf` 9.54 MiB, `img` 58.59 MiB (39.06 MiB steady), `ink_gpu` 62.05 MiB |
 | `web/test/smoke.js` multi-page section (8 pages, 2 runs) | Headless Chromium SwiftShader WebGL2, release wasm | 1,251-1,318 ms | 5.2-5.5 / 6.3-6.5 MB JS heap | scroll + fling rAF p50 16.7 ms, p95 33.3 ms, max 33.3-33.4 ms (n=159) | CDP `JSHeapUsedSize` (excludes wasm linear memory and WebGL textures) |
 
+After Task 4 (2026-12-17; no notebook copies in desktop, CLI and web; desktop opens through the v4 snapshot cache
+with at most 3 pages in memory and reads neighbour pages in the background):
+
+| Benchmark / Test | Backend / Profile | Open / Upload | Steady / Peak Memory | Scroll / Fling Frame Times | Notes |
+|---|---|---:|---:|---|---|
+| `bench -- --memory` (3 runs) | Intel iGPU Vulkan, release | 130-134 ms upload | `ink_gpu` 123.96 MiB | scroll 100 % p50 2.25-2.28 ms, p99 2.91-4.69 ms; fling p50 2.15-2.24 ms, p99 2.34-2.57 ms | canvas only, unchanged by Task 4 |
+| `memory_and_scroll_budget` (12 pages) | Mesa llvmpipe (`readback`), release | 902.4 ms (cold, incl. writing the snapshot) | 348.9 / 348.9 MiB RSS | scroll p50 6.56 ms, p99 9.05 ms; fling p50 7.06 ms, p99 10.04 ms | 3/12 pages loaded (store 2.16 MiB peak); was 386.9 MiB, 12/12 pages |
+| `memory_and_scroll_budget` (12 pages) | Mesa llvmpipe (`readback`), debug (CI) | - | 417.8 / 417.9 MiB RSS | - | 3/12 pages loaded; same run on `c99039d`: 414.0 MiB, 12/12 pages |
+| `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | 1,072.7 ms (cold, incl. writing the snapshot) | 955.8 / 1,016.5 MiB RSS | scroll p50 28.09 ms, p99 60.69 ms; fling p50 25.17 ms, p99 46.88 ms | 3/24 pages loaded (store 13.41 MiB peak); was 1,243.4 / 1,291.2 MiB, 24/24 pages |
+| `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | 1,240 ms | 5.2 / 6.5 MB JS heap | rAF p50 16.7 ms, p95 33.3 ms, max 33.4 ms (n=158) | web assets unchanged until Task 7 |
+
 Approach:
 - Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
   decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)

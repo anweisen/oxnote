@@ -9,7 +9,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
 use crate::keys::{TextKey, text_key};
-use crate::notebook::{Inserted, Opened, PageStorage, open_files, tree};
+use crate::notebook::{Inserted, Opened, PageStorage, open_files, tree_from_index};
 use crate::tiles::{TicketBook, TileRenderer};
 
 /// Time per frame for rendering PDF tiles on the main thread; the rest waits for the next frame.
@@ -222,8 +222,8 @@ impl Viewer {
   /// Opens the added files and shows the first page; returns the tree as JSON (`[{depth, label, page}]`).
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
-    let mut opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id).map_err(js_err)?;
-    let (rows, pages) = tree(&opened.editor.materialize().map_err(js_err)?);
+    let opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id).map_err(js_err)?;
+    let (rows, pages) = tree_from_index(&opened.editor.index());
     self.opened = Some(opened);
     self.pages = pages;
     self.pdf = TileRenderer::default();

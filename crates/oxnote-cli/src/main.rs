@@ -10,7 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use oxnote_core::{AssetStore, BlockCounts, Notebook, SectionEntry};
+use oxnote_core::{AssetStore, BlockCounts, IndexEntry, NotebookIndex};
 use oxnote_export::{Format, Selection};
 use oxnote_import_one::import_path;
 use oxnote_store::{FsStorage, Store, into_ops, notebook_id_in};
@@ -129,34 +129,38 @@ fn run(cli: Cli) -> Result<()> {
   let cache = !cli.no_cache;
   match cli.command {
     Command::Info { path, warnings } => {
-      let loaded = source::load(&path, cache)?;
-      print_tree(&loaded.notebook);
+      let opened = source::load(&path, cache)?;
+      let index = opened.index();
+      let found = opened.warnings();
+      print_tree(&index);
       println!(
         "\n{} assets, {} PDF documents, {} warnings",
-        loaded.notebook.assets.len(),
-        loaded.notebook.documents.len(),
-        loaded.warnings.len()
+        index.assets.len(),
+        index.documents.len(),
+        found.len()
       );
       if warnings {
-        for w in &loaded.warnings {
+        for w in &found {
           println!("  warning: {w}");
         }
-      } else if !loaded.warnings.is_empty() {
+      } else if !found.is_empty() {
         println!("(run with --warnings to list them)");
       }
     }
     Command::Convert { path, to, out } => {
-      let loaded = source::load(&path, cache)?;
-      for w in &loaded.warnings {
-        eprintln!("warning: {w}");
-      }
+      let mut opened = source::load(&path, cache)?;
       let format = match to {
         To::Json => Format::Json,
         To::Md => Format::Markdown,
         To::Html => Format::Html,
       };
-      let summary = oxnote_export::export(&loaded.notebook, &*loaded.assets, Selection::Notebook, format, &out)
+      let (notebook, assets) = opened.notebook()?;
+      let summary = oxnote_export::export(&notebook, assets, Selection::Notebook, format, &out)
         .with_context(|| format!("exporting to {}", out.display()))?;
+      drop(notebook);
+      for w in opened.warnings() {
+        eprintln!("warning: {w}");
+      }
       for id in &summary.missing_assets {
         eprintln!("warning: asset {id} missing from store");
       }
@@ -173,7 +177,7 @@ fn run(cli: Cli) -> Result<()> {
       page,
       at,
       device,
-    } => edit::insert_pdf(&notebook, &pdf, &page, at, device)?,
+    } => edit::insert_pdf(&notebook, &pdf, &page, at, device, cache)?,
     Command::Render {
       input,
       page,
@@ -276,23 +280,23 @@ fn status(path: &Path, cache: bool) -> Result<()> {
   Ok(())
 }
 
-fn print_tree(nb: &Notebook) {
-  println!("notebook {:?}", nb.name);
-  print_entries(&nb.entries, 1);
+fn print_tree(index: &NotebookIndex) {
+  println!("notebook {:?}", index.name);
+  print_entries(&index.entries, 1);
 }
 
-fn print_entries(entries: &[SectionEntry], depth: usize) {
+fn print_entries(entries: &[IndexEntry], depth: usize) {
   let indent = "  ".repeat(depth);
   for entry in entries {
     match entry {
-      SectionEntry::Group(g) => {
+      IndexEntry::Group(g) => {
         println!("{indent}group {:?}", g.name);
         print_entries(&g.entries, depth + 1);
       }
-      SectionEntry::Section(s) => {
+      IndexEntry::Section(s) => {
         let mut total = BlockCounts::default();
         for p in &s.pages {
-          total += p.block_counts();
+          total += p.counts;
         }
         println!(
           "{indent}section {:?} ({} pages, {})",
@@ -302,11 +306,7 @@ fn print_entries(entries: &[SectionEntry], depth: usize) {
         );
         for p in &s.pages {
           let sub = "  ".repeat(p.level as usize);
-          println!(
-            "{indent}  {sub}page {:?}: {}",
-            p.display_title(),
-            counts(&p.block_counts())
-          );
+          println!("{indent}  {sub}page {:?}: {}", p.display_title(), counts(&p.counts));
         }
       }
     }

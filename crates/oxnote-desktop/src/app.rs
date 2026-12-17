@@ -11,10 +11,13 @@ use gpui::{
   MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollDelta, ScrollEvent,
   Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
 };
-use oxnote_core::{BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, Notebook, Stroke, StrokeId};
+use oxnote_core::{
+  AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
+  Stroke, StrokeId,
+};
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
-use oxnote_store::{StoreError, SyncStatus};
+use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
@@ -23,7 +26,7 @@ use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
 use crate::sync_panel;
-use crate::tree::{self, PageRef, Row, RowKind};
+use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::ZOOM_PX;
 use oxnote_canvas::{Navigator, PagePreparer, PreparedPage, View};
 
@@ -45,16 +48,17 @@ pub struct Options {
 }
 
 struct Doc {
-  loaded: Arc<Loaded>,
-  /// The notebook the tree shows: as loaded, then as other devices changed it.
-  notebook: Notebook,
+  /// The tree the sidebar shows: as loaded, then as other devices changed it.
+  index: NotebookIndex,
   rows: Vec<Row>,
+  /// Shared with the page-prepare and PDF workers.
+  assets: Arc<dyn AssetSource + Send + Sync>,
   editor: NotebookEditor,
 }
 
 struct Bench {
-  largest: PageRef,
-  other: PageRef,
+  largest: PageId,
+  other: PageId,
   switches: u32,
   frames: u32,
   switch_ms: Samples,
@@ -77,7 +81,7 @@ struct Viewer {
   doc: Option<Doc>,
   /// The notebook being opened in the background; only the newest load is applied.
   loading: Loads,
-  selected: Option<PageRef>,
+  selected: Option<PageId>,
   /// Bumped on every page selection; a prepared page from an older generation is dropped.
   generation: u64,
   /// The generation the worker should still prepare (read on the worker to skip stale requests).
@@ -136,6 +140,8 @@ struct Viewer {
   prepared: u64,
   /// PDF tile jobs on the background executor.
   pdf_jobs: usize,
+  /// Neighbour pages being read from the snapshot cache on the background executor.
+  prefetch_jobs: usize,
   /// The view of the last paint, for automation pointers and screenshots.
   last_view: Option<View>,
   automation: Option<automation::Automation>,
@@ -158,21 +164,11 @@ fn points_scale(window: &Window) -> f32 {
   window.scale_factor() * oxnote_canvas::PX_PER_PT
 }
 
-fn ink_points(page: &oxnote_core::Page) -> usize {
-  page
-    .blocks
-    .iter()
-    .map(|b| match &b.content {
-      oxnote_core::BlockContent::Ink(ink) => ink.strokes.iter().map(|s| s.points.len()).sum::<usize>(),
-      _ => 0,
-    })
-    .sum()
-}
-
-fn largest_page(loaded: &Loaded) -> Option<PageRef> {
-  tree::pages(&loaded.notebook)
+/// The page with the most ink points, from the page summaries (no page is read).
+fn largest_page(index: &NotebookIndex) -> Option<PageId> {
+  tree::pages(index)
     .into_iter()
-    .max_by_key(|r| tree::page(&loaded.notebook, r).map_or(0, ink_points))
+    .max_by_key(|id| tree::page(index, *id).map_or(0, |p| p.ink_points))
 }
 
 impl Viewer {
@@ -207,7 +203,8 @@ impl Viewer {
         return;
       }
     };
-    let pages = tree::pages(&loaded.notebook);
+    let index = editor.index();
+    let pages = tree::pages(&index);
     if let Some(a) = &mut self.automation {
       a.opened(crate::automation::protocol::Response::ok_with(
         serde_json::json!({"pages": pages.len(), "warnings": loaded.warnings.len()}),
@@ -223,13 +220,13 @@ impl Viewer {
       eprintln!("warning: {w}");
     }
     let first = if self.largest {
-      largest_page(&loaded)
+      largest_page(&index)
     } else {
-      pages.first().cloned()
+      pages.first().copied()
     };
     if self.bench_requested
-      && let Some(largest) = first.clone()
-      && let Some(other) = pages.iter().find(|r| **r != largest).cloned()
+      && let Some(largest) = first
+      && let Some(other) = pages.iter().find(|r| **r != largest).copied()
     {
       self.bench = Some(Bench {
         largest,
@@ -243,12 +240,13 @@ impl Viewer {
         last_frame: None,
       });
     }
-    self.title = Some(crate::window_title(Some(&loaded.notebook.name)));
+    self.title = Some(crate::window_title(Some(&index.name)));
     self.pdf_tiles = PdfTiles::default();
+    self.flush_snapshot();
     self.doc = Some(Doc {
-      rows: tree::rows(&loaded.notebook),
-      notebook: loaded.notebook.clone(),
-      loaded: Arc::new(loaded),
+      rows: tree::rows(&index),
+      index,
+      assets: Arc::from(loaded.assets),
       editor,
     });
     self.update_sync();
@@ -257,7 +255,7 @@ impl Viewer {
   }
 
   /// Shows `page` once it is prepared; the current page stays visible until then.
-  fn select(&mut self, page: Option<PageRef>, cx: &mut Context<Self>) {
+  fn select(&mut self, page: Option<PageId>, cx: &mut Context<Self>) {
     self.selected = page;
     self.reset_view = true;
     self.since_prepare.clear();
@@ -266,12 +264,12 @@ impl Viewer {
         .host
         .with_canvas(&mut |device, queue, canvas| canvas.unlift(device, queue, true));
     }
-    if let (Some(doc), Some(r)) = (&mut self.doc, &self.selected)
-      && let Some(id) = tree::page(&doc.notebook, r).map(|p| p.id)
+    if let (Some(doc), Some(id)) = (&mut self.doc, self.selected)
       && let Err(e) = doc.editor.open_page(id)
     {
       self.status = e.to_string();
     }
+    self.flush_snapshot();
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
     self.ready = None;
@@ -288,11 +286,12 @@ impl Viewer {
     let Some(doc) = &self.doc else { return };
     let Some(page) = doc.editor.page() else { return };
     // the page as edited, with only what preparing it reads from the notebook
-    let state = doc.editor.meta();
-    let mut notebook = Notebook::new(state.name.clone());
-    notebook.assets = state.assets.clone();
-    notebook.documents = state.documents.clone();
-    let loaded = doc.loaded.clone();
+    let meta = doc.editor.meta();
+    let resources = PageResources {
+      assets: meta.assets.clone(),
+      documents: meta.documents.clone(),
+    };
+    let assets = doc.assets.clone();
     self.requested = self.generation;
     self.since_prepare.clear();
     let preparer = match &self.preparer {
@@ -313,7 +312,7 @@ impl Viewer {
         return None;
       }
       let t = Instant::now();
-      let prepared = preparer.prepare(&page, &notebook, loaded.assets.as_ref());
+      let prepared = preparer.prepare(&page, &resources, assets.as_ref());
       Some((prepared, t.elapsed()))
     });
     cx.spawn(async move |this, cx| {
@@ -442,6 +441,7 @@ impl Viewer {
         self.nav.stop();
         self.view.show_start(self.page_bounds);
       }
+      self.prefetch_neighbours(cx);
     }
     let view = self.view;
     self.last_view = Some(view);
@@ -463,17 +463,13 @@ impl Viewer {
         .first_page_ms
         .get_or_insert_with(|| self.started.elapsed().as_secs_f64() * 1000.0);
       if let Some(b) = &mut self.bench {
-        if b.switches > 0 && self.selected.as_ref() == Some(&b.largest) {
+        if b.switches > 0 && self.selected == Some(b.largest) {
           b.switch_ms.push(ms);
           b.prepare_ms.push(took.as_secs_f64() * 1000.0);
         }
         if b.switches < BENCH_SWITCHES * 2 {
           b.switches += 1;
-          let next = if b.switches % 2 == 1 {
-            b.other.clone()
-          } else {
-            b.largest.clone()
-          };
+          let next = if b.switches % 2 == 1 { b.other } else { b.largest };
           self.select(Some(next), cx);
           // a notify during paint does not schedule a frame; the next paint sends the prepare request
           window.request_animation_frame();
@@ -507,10 +503,10 @@ impl Viewer {
       .iter()
       .filter_map(|r| Some((r.asset, state.get(&r.asset)?.hash)))
       .collect();
-    let (loaded, tiles) = (doc.loaded.clone(), self.pdf_tiles.clone());
+    let (assets, tiles) = (doc.assets.clone(), self.pdf_tiles.clone());
     let job = cx
       .background_executor()
-      .spawn(async move { tiles.render(&requests, &hashes, loaded.assets.as_ref()) });
+      .spawn(async move { tiles.render(&requests, &hashes, assets.as_ref()) });
     self.pdf_jobs += 1;
     cx.spawn(async move |this, cx| {
       let rendered = job.await;
@@ -1195,22 +1191,77 @@ impl Viewer {
     .detach();
   }
 
-  /// The tree after other devices added, renamed or removed pages; the selected page stays selected by id.
+  /// The tree after other devices added, renamed or removed pages; the selected page stays selected.
   fn rebuild_tree(&mut self) {
     let Some(doc) = &mut self.doc else { return };
-    let selected = self
-      .selected
-      .as_ref()
-      .and_then(|r| tree::page(&doc.notebook, r))
-      .map(|p| p.id);
-    doc.notebook = doc.editor.notebook();
-    doc.rows = tree::rows(&doc.notebook);
-    let notebook = &doc.notebook;
-    self.selected = selected.and_then(|id| {
-      tree::pages(notebook)
+    doc.index = doc.editor.index();
+    doc.rows = tree::rows(&doc.index);
+    self.selected = self.selected.filter(|id| doc.index.page(*id).is_some());
+  }
+
+  /// Writes the snapshot cache if anything changed since the last one (edits, other devices' changes); a clean page
+  /// switch writes nothing. A failure only costs the next open its speed.
+  fn flush_snapshot(&mut self) {
+    let Some(store) = self.doc.as_mut().and_then(|d| d.editor.store_mut()) else {
+      return;
+    };
+    if store.needs_snapshot()
+      && let Err(e) = store.write_snapshot()
+    {
+      self.status = format!("writing the snapshot cache: {e}");
+    }
+  }
+
+  /// Reads the pages before and after the selected one from the snapshot cache on the background executor, so
+  /// switching to them reads nothing on the UI thread.
+  fn prefetch_neighbours(&mut self, cx: &mut Context<Self>) {
+    let (Some(doc), Some(id)) = (&self.doc, self.selected) else {
+      return;
+    };
+    let Some(root) = doc
+      .editor
+      .store()
+      .and_then(|s| s.cache())
+      .map(|c| c.root().to_path_buf())
+    else {
+      return;
+    };
+    let pages = tree::pages(&doc.index);
+    let Some(i) = pages.iter().position(|p| *p == id) else {
+      return;
+    };
+    let neighbours = [pages.get(i + 1), i.checked_sub(1).and_then(|j| pages.get(j))];
+    let specs: Vec<_> = neighbours
+      .into_iter()
+      .flatten()
+      .filter_map(|p| Some((*p, doc.editor.prefetch_page_spec(*p)?)))
+      .collect();
+    if specs.is_empty() {
+      return;
+    }
+    let job = cx.background_executor().spawn(async move {
+      specs
         .into_iter()
-        .find(|r| tree::page(notebook, r).is_some_and(|p| p.id == id))
+        .filter_map(|(page, (file, hash))| {
+          let path = file.split('/').fold(root.clone(), |p, c| p.join(c));
+          let bytes = std::fs::read(path).ok()?;
+          Some((page, Store::<FsStorage, FsStorage>::decode_cached_page(&bytes, hash)?))
+        })
+        .collect::<Vec<_>>()
     });
+    self.prefetch_jobs += 1;
+    cx.spawn(async move |this, cx| {
+      let read = job.await;
+      let _ = this.update(cx, |this, _| {
+        this.prefetch_jobs -= 1;
+        if let Some(doc) = &mut this.doc {
+          for (page, data) in read {
+            doc.editor.insert_prefetched_page(page, data);
+          }
+        }
+      });
+    })
+    .detach();
   }
 
   /// The selected PDF pages as (document, source index), and the rest of the selection.
@@ -1347,12 +1398,13 @@ impl Viewer {
     if b.frames >= BENCH_FRAMES {
       println!("host: {}", self.host.name());
       if let Some(doc) = &self.doc
-        && let Some(page) = tree::page(&doc.loaded.notebook, &b.largest)
+        && let Some(page) = tree::page(&doc.index, b.largest)
       {
+        let c = &page.counts;
         println!(
           "largest page: {} blocks, {} ink points",
-          page.blocks.len(),
-          ink_points(page)
+          c.text + c.image + c.ink + c.file + c.pdf_page,
+          page.ink_points
         );
       }
       let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0} ms"));
@@ -1387,6 +1439,7 @@ impl Viewer {
   }
 
   fn shutdown(&mut self, window: &mut Window, cx: &mut App) {
+    self.flush_snapshot();
     // removes the info file; a quit's answer was already written
     self.automation = None;
     // wgpu surface and device first, then the child window, then GPUI
@@ -1395,7 +1448,7 @@ impl Viewer {
   }
 
   fn row(&self, i: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
-    let selected = matches!(&row.kind, RowKind::Page(r) if Some(r) == self.selected.as_ref());
+    let selected = matches!(&row.kind, RowKind::Page(id) if Some(*id) == self.selected);
     let base = div()
       .id(i)
       .pl(px(8.0 + 14.0 * row.depth as f32))
@@ -1408,13 +1461,13 @@ impl Viewer {
     match &row.kind {
       RowKind::Group => base.text_color(rgb(0x9aa0aa)),
       RowKind::Section => base.font_weight(gpui::FontWeight::SEMIBOLD),
-      RowKind::Page(r) => {
-        let r = r.clone();
+      RowKind::Page(id) => {
+        let id = *id;
         base
           .cursor_pointer()
           .when(selected, |d| d.bg(rgb(0x3d5a80)))
           .when(!selected, |d| d.hover(|s| s.bg(rgb(0x2e3440))))
-          .on_click(cx.listener(move |this, _, _, cx| this.select(Some(r.clone()), cx)))
+          .on_click(cx.listener(move |this, _, _, cx| this.select(Some(id), cx)))
       }
     }
   }
@@ -1710,6 +1763,7 @@ pub fn run(mut opts: Options) {
               page_bounds: None,
               prepared: 0,
               pdf_jobs: 0,
+              prefetch_jobs: 0,
               last_view: None,
               automation: automation_channel.map(automation::Automation::new),
             };

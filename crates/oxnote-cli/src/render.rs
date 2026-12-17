@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 use oxnote_canvas::{Canvas, CanvasOptions, PX_PER_PT, View, render_to_rgba};
-use oxnote_core::{Notebook, Page};
+use oxnote_core::{NotebookIndex, PageContext, PageSummary};
 
 use crate::source;
 
@@ -25,8 +25,11 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
   if !(opts.zoom.is_finite() && opts.zoom > 0.0) {
     bail!("--zoom must be a positive number");
   }
-  let loaded = source::load(input, cache)?;
-  let page = find_page(&loaded.notebook, opts.page)?;
+  let mut opened = source::load(input, cache)?;
+  let index = opened.index();
+  let id = find_page(&index, opts.page)?.id;
+  let page = opened.page(id)?.context("page not found")?;
+  let assets = opened.assets();
 
   let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
     backends: wgpu::Backends::from_env().unwrap_or_default(),
@@ -52,7 +55,7 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
   };
   let mut canvas = Canvas::with_options(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, options);
   let t0 = Instant::now();
-  canvas.set_page(&device, &queue, page, &loaded.notebook, &*loaded.assets);
+  canvas.set_page(&device, &queue, &page, &index, assets);
   let t_set = t0.elapsed();
   let bounds = canvas
     .page_bounds()
@@ -85,7 +88,7 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
   let first = render_to_rgba(&device, &queue, &mut canvas, &view);
   let t_first = t1.elapsed();
   let tp = Instant::now();
-  let tiles = render_pdf_tiles(&device, &queue, &mut canvas, &loaded.notebook, &*loaded.assets);
+  let tiles = render_pdf_tiles(&device, &queue, &mut canvas, &index, assets);
   if tiles > 0 {
     eprintln!("rendered {tiles} PDF tiles in {:.1?}", tp.elapsed());
   }
@@ -116,14 +119,14 @@ fn render_pdf_tiles(
   device: &wgpu::Device,
   queue: &wgpu::Queue,
   canvas: &mut Canvas,
-  nb: &Notebook,
+  index: &NotebookIndex,
   assets: &dyn oxnote_core::AssetSource,
 ) -> usize {
   let requests = canvas.take_pdf_requests();
   let mut files: HashMap<oxnote_core::AssetId, Option<Box<dyn oxnote_pdf::PdfFile>>> = HashMap::new();
   for r in &requests {
     let file = files.entry(r.asset).or_insert_with(|| {
-      let bytes = assets.asset_bytes(&nb.asset(r.asset)?.hash)?;
+      let bytes = assets.asset_bytes(&index.asset(r.asset)?.hash)?;
       oxnote_pdf::open(bytes.into_owned())
         .inspect_err(|e| eprintln!("warning: PDF asset {}: {e}", r.asset))
         .ok()
@@ -142,8 +145,8 @@ fn render_pdf_tiles(
 }
 
 /// A page by 1-based number in notebook order, or by title (exact first, then a unique case-insensitive match).
-pub fn find_page<'a>(nb: &'a Notebook, query: &str) -> Result<&'a Page> {
-  let pages: Vec<&Page> = nb.pages().collect();
+pub fn find_page<'a>(index: &'a NotebookIndex, query: &str) -> Result<&'a PageSummary> {
+  let pages: Vec<&PageSummary> = index.pages().collect();
   if let Ok(n) = query.parse::<usize>() {
     return n
       .checked_sub(1)
@@ -154,7 +157,7 @@ pub fn find_page<'a>(nb: &'a Notebook, query: &str) -> Result<&'a Page> {
     return Ok(p);
   }
   let q = query.to_lowercase();
-  let matches: Vec<&&Page> = pages.iter().filter(|p| p.title.to_lowercase().contains(&q)).collect();
+  let matches: Vec<&&PageSummary> = pages.iter().filter(|p| p.title.to_lowercase().contains(&q)).collect();
   match matches.as_slice() {
     [one] => Ok(one),
     [] => bail!("no page titled {query:?}"),
@@ -173,9 +176,9 @@ pub fn find_page<'a>(nb: &'a Notebook, query: &str) -> Result<&'a Page> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{PageId, Section, SectionEntry, SectionId};
+  use oxnote_core::{Notebook, Page, PageId, Section, SectionEntry, SectionId};
 
-  fn nb(titles: &[&str]) -> Notebook {
+  fn nb(titles: &[&str]) -> NotebookIndex {
     let mut nb = Notebook::new("t");
     nb.entries.push(SectionEntry::Section(Section {
       id: SectionId::new(),
@@ -195,7 +198,7 @@ mod tests {
         })
         .collect(),
     }));
-    nb
+    nb.index()
   }
 
   #[test]
