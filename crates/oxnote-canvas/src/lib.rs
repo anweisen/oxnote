@@ -523,6 +523,16 @@ impl Canvas {
   pub fn pdf_cache_bytes(&self) -> u64 {
     self.renderer.pdf_tiles.bytes()
   }
+
+  /// Bytes of image textures currently uploaded on the GPU.
+  pub fn image_cache_bytes(&self) -> u64 {
+    self.renderer.image_cache_bytes()
+  }
+
+  /// Bytes of ink and shape GPU buffers currently allocated.
+  pub fn ink_gpu_bytes(&self) -> u64 {
+    self.renderer.ink_gpu_bytes()
+  }
 }
 
 /// The CPU half of [`Canvas::set_page`] (image decoding, text shaping, geometry), for a worker thread. Get one from

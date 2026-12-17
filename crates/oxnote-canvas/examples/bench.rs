@@ -7,11 +7,14 @@
 //! mean and p95 frame time for the whole page in view, a 100 % zoom view in its middle, writing a wet stroke and
 //! drawing a 400-point wet lasso at 100 %, then the same for the page with every stroke fit-to-curve.
 //!
+//! `bench -- --memory` measures 100 % scroll and 8 px/ms touch-fling p50/p95/p99 frame times and GPU cache byte
+//! counters on `LARGE_STROKES`.
+//!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 
 use std::time::{Duration, Instant};
 
-use oxnote_canvas::{Canvas, View, render_to_rgba};
+use oxnote_canvas::{Canvas, Navigator, View, render_to_rgba};
 use oxnote_core::synthetic::{LARGE_STROKES, SEED, ink_page};
 use oxnote_core::{BlockContent, Color, InkPoint, InkTool, MemoryAssetStore, Notebook, Page, Point, Stroke, StrokeId};
 
@@ -96,9 +99,13 @@ fn main() {
   let mut args = std::env::args().skip(1);
   let path = args
     .next()
-    .expect("usage: bench <input> [page|all] [zoom] | bench --synthetic-large");
+    .expect("usage: bench <input> [page|all] [zoom] | bench --synthetic-large | bench --memory");
   if path == "--synthetic-large" {
     synthetic_large();
+    return;
+  }
+  if path == "--memory" {
+    memory_bench();
     return;
   }
   let page_arg = args.next().unwrap_or_else(|| "1".into());
@@ -359,4 +366,107 @@ fn drawn_segments(s: &Stroke) -> usize {
     s.points.len()
   };
   n.max(1) - 1
+}
+
+fn pct(frames: &[Duration], p: usize) -> Duration {
+  frames[(frames.len() * p).div_ceil(100).saturating_sub(1)]
+}
+
+fn print_percentiles(name: &str, frames: &[Duration]) {
+  let mean = frames.iter().sum::<Duration>() / frames.len() as u32;
+  println!(
+    "  {name}: n={}, mean {:.2} ms, p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, max {:.2} ms",
+    frames.len(),
+    ms(mean),
+    ms(pct(frames, 50)),
+    ms(pct(frames, 95)),
+    ms(pct(frames, 99)),
+    ms(*frames.last().expect("frames")),
+  );
+}
+
+fn memory_bench() {
+  const SCROLL_FRAMES: usize = 100;
+  const FRAME_DT_MS: f64 = 1000.0 / 60.0;
+
+  let t = Instant::now();
+  let page = ink_page(LARGE_STROKES);
+  let built = t.elapsed();
+  let (device, queue) = gpu();
+  let nb = Notebook::new("bench");
+  let assets = MemoryAssetStore::default();
+  let mut canvas = Canvas::new(&device, &queue, FORMAT);
+  let t = Instant::now();
+  canvas.set_page(&device, &queue, &page, &nb, &assets);
+  let upload = t.elapsed();
+  let bounds = canvas.page_bounds().expect("bounds");
+  let target = target(&device);
+
+  println!(
+    "memory-bench: seed {SEED:#x}, {} blocks, {LARGE_STROKES} strokes, {} ink segments; build {:.0} ms, upload {:.0} ms",
+    page.blocks.len(),
+    ink_segments(&page),
+    ms(built),
+    ms(upload),
+  );
+
+  // 100 % scroll across the page height
+  let mut view = View::new(SIZE, 1.0);
+  view.origin = bounds.origin;
+  let mut nav = Navigator::default();
+  nav.set_content(Some(bounds));
+  for _ in 0..WARMUP_FRAMES {
+    nav.pan(&mut view, 0.0, -160.0);
+    canvas.render(&device, &queue, &target, &view);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+  }
+  let mut dir = -1.0_f32;
+  let mut scroll_frames = Vec::with_capacity(SCROLL_FRAMES);
+  for _ in 0..SCROLL_FRAMES {
+    let prev_y = view.origin.y;
+    nav.pan(&mut view, 0.0, dir * 180.0);
+    if (view.origin.y - prev_y).abs() < 1e-3 {
+      dir = -dir;
+      nav.pan(&mut view, 0.0, dir * 180.0);
+    }
+    let t = Instant::now();
+    canvas.render(&device, &queue, &target, &view);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    scroll_frames.push(t.elapsed());
+  }
+  scroll_frames.sort();
+  print_percentiles("scroll 100 %", &scroll_frames);
+
+  // 8 px/ms touch fling (FLING_MAX_SPEED) across the page: 2 downward, 1 upward
+  view.origin = bounds.origin;
+  nav.stop();
+  let mut fling_frames = Vec::new();
+  let mut clock_ms = 1_000.0_f64;
+  for fling_dir in [-1.0_f32, -1.0_f32, 1.0_f32] {
+    for _ in 0..12 {
+      clock_ms += 8.0;
+      nav.touch_pan(&mut view, 0.0, fling_dir * 64.0, clock_ms);
+    }
+    nav.release(clock_ms);
+    while nav.step(&mut view, clock_ms) {
+      let t = Instant::now();
+      canvas.render(&device, &queue, &target, &view);
+      let _ = device.poll(wgpu::PollType::wait_indefinitely());
+      fling_frames.push(t.elapsed());
+      clock_ms += FRAME_DT_MS;
+    }
+    clock_ms += 100.0;
+  }
+  fling_frames.sort();
+  print_percentiles("fling 8 px/ms", &fling_frames);
+
+  println!(
+    "  cache: ink_gpu {:.2} MiB ({} B), images {:.2} MiB ({} B), pdf_tiles {:.2} MiB ({} B)",
+    canvas.ink_gpu_bytes() as f64 / (1024.0 * 1024.0),
+    canvas.ink_gpu_bytes(),
+    canvas.image_cache_bytes() as f64 / (1024.0 * 1024.0),
+    canvas.image_cache_bytes(),
+    canvas.pdf_cache_bytes() as f64 / (1024.0 * 1024.0),
+    canvas.pdf_cache_bytes(),
+  );
 }

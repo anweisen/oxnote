@@ -109,6 +109,7 @@ fn summary(s: &Samples) -> Value {
     "n": s.len(),
     "p50": s.percentile(50.0),
     "p95": s.percentile(95.0),
+    "p99": s.percentile(99.0),
     "max": s.percentile(100.0),
   })
 }
@@ -460,6 +461,16 @@ impl Viewer {
   fn auto_stats(&mut self, reset: bool) -> Response {
     let host = self.host.name();
     let page_switch_ms = self.last_switch_ms;
+    // Task 3 wires live Store::loaded_page_count() / Store::cached_page_bytes()
+    let store_loaded_pages = self.doc.as_ref().map_or(0, |d| tree::pages(&d.notebook).len());
+    let store_cached_bytes = 0u64;
+    let (mut pdf_cache_bytes, mut image_cache_bytes, mut ink_gpu_bytes) = (0u64, 0u64, 0u64);
+    self.host.with_canvas(&mut |_, _, canvas| {
+      pdf_cache_bytes = canvas.pdf_cache_bytes();
+      image_cache_bytes = canvas.image_cache_bytes();
+      ink_gpu_bytes = canvas.ink_gpu_bytes();
+    });
+    let proc_mem = crate::mem::current();
     let Some(a) = &mut self.automation else {
       return Response::err("automation is off");
     };
@@ -469,6 +480,16 @@ impl Viewer {
       "input_to_present_ms": summary(&a.input_ms),
       "inputs": a.inputs,
       "page_switch_ms": page_switch_ms,
+      "memory": {
+        "rss_bytes": proc_mem.map(|m| m.rss_bytes),
+        "hwm_bytes": proc_mem.map(|m| m.hwm_bytes),
+        "private_bytes": proc_mem.and_then(|m| m.private_bytes),
+        "store_loaded_pages": store_loaded_pages,
+        "store_cached_bytes": store_cached_bytes,
+        "pdf_cache_bytes": pdf_cache_bytes,
+        "image_cache_bytes": image_cache_bytes,
+        "ink_gpu_bytes": ink_gpu_bytes,
+      },
     });
     if reset {
       a.frame_ms.clear();

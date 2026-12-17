@@ -101,6 +101,8 @@ struct PageGpu {
   quads: Option<wgpu::Buffer>,
   /// `None` until uploaded.
   textures: Vec<Option<wgpu::BindGroup>>,
+  /// Total RGBA bytes (including mips) of uploaded textures in `textures`.
+  image_bytes: u64,
 }
 
 /// Instances that change while a page is shown (strokes added since `set_page`, wet ink), rewritten as a whole.
@@ -549,6 +551,7 @@ impl Renderer {
       highlighter_len: scene.highlighter.len() as u32,
       quads,
       textures,
+      image_bytes: 0,
     });
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
@@ -594,10 +597,14 @@ impl Renderer {
     let mut sent = 0u64;
     while sent < budget.max(1) {
       let Some((i, d)) = self.pending_images.pop() else { break };
-      sent += d.levels.iter().map(|l| l.as_raw().len() as u64).sum::<u64>();
+      let bytes = d.levels.iter().map(|l| l.as_raw().len() as u64).sum::<u64>();
+      sent += bytes;
       let group = self.image_texture(device, queue, &d);
-      if let Some(slot) = self.page.as_mut().and_then(|p| p.textures.get_mut(i)) {
+      if let Some(page) = self.page.as_mut()
+        && let Some(slot) = page.textures.get_mut(i)
+      {
         *slot = Some(group);
+        page.image_bytes += bytes;
       }
     }
     !self.pending_images.is_empty()
@@ -605,6 +612,35 @@ impl Renderer {
 
   pub fn images_pending(&self) -> bool {
     !self.pending_images.is_empty()
+  }
+
+  pub fn image_cache_bytes(&self) -> u64 {
+    self.page.as_ref().map_or(0, |p| p.image_bytes)
+  }
+
+  pub fn ink_gpu_bytes(&self) -> u64 {
+    let page_bytes = self.page.as_ref().map_or(0, |p| {
+      let levels: u64 = p
+        .levels
+        .iter()
+        .filter_map(|l| l.shapes.as_ref())
+        .map(wgpu::Buffer::size)
+        .sum();
+      levels + p.highlighter.as_ref().map_or(0, wgpu::Buffer::size)
+    });
+    let overlay_bytes = [
+      &self.overlay.delta.shapes.buffer,
+      &self.overlay.delta_highlighter.buffer,
+      &self.overlay.lifted.shapes.buffer,
+      &self.overlay.lifted_highlighter.buffer,
+      &self.overlay.wet.shapes.buffer,
+      &self.overlay.wet_highlighter.buffer,
+    ]
+    .into_iter()
+    .filter_map(|b| b.as_ref())
+    .map(wgpu::Buffer::size)
+    .sum::<u64>();
+    page_bytes + overlay_bytes
   }
 
   fn image_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, d: &Decoded) -> wgpu::BindGroup {

@@ -10,6 +10,7 @@
 // device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright");
@@ -1362,6 +1363,170 @@ server.listen(0, async () => {
       `a missing PDF is not asked for again (${asksBefore} -> ${asksAfter} frames, ${noPdfInFlight} in flight)`,
     );
     await noPdfPage.close();
+
+    // M14-1: multi-page memory & scroll-fling measurement (walk pages, wheel scroll + touch fling, record rAF timing
+    // and CDP JS heap stats; Task 9 tightens budget assertions)
+    {
+      const memPage = await start(browser, errors);
+      const mc = await memPage.context().newCDPSession(memPage);
+      await mc.send("Performance.enable");
+      const heapUsed = async () => {
+        const { metrics } = await mc.send("Performance.getMetrics");
+        return metrics.find((m) => m.name === "JSHeapUsedSize")?.value ?? 0;
+      };
+      // extend the test notebook with a second section of 7 extra pages (ink, images, PDF pages) in memory
+      const extraAssets = [];
+      const extraOps = [];
+      let seq = 1;
+      let clock = 2_000_000;
+      const pushOp = (op) => extraOps.push(JSON.stringify({ seq: seq++, clock: clock++, time: 0, op }));
+      const secId = crypto.randomUUID();
+      pushOp({ type: "create_section", id: secId, pos: "z0", name: "Synthetic Memory" });
+      // borrow an existing ink block from the notebook log so stroke encoding stays exact
+      const srcBlocks = nbFiles
+        .filter((p) => p.endsWith(".jsonl"))
+        .flatMap((p) => fs.readFileSync(path.join(nbDir, p), "utf8").split("\n"))
+        .filter((l) => l.includes('"create_block"'))
+        .map((l) => JSON.parse(l).op.block);
+      const sampleInk = srcBlocks.find((b) => b.content?.kind === "ink");
+      const samplePdf = srcBlocks.find((b) => b.content?.kind === "pdf_page");
+      for (let i = 0; i < 5; i++) {
+        const pid = crypto.randomUUID();
+        pushOp({ type: "create_page", id: pid, section: secId, pos: `a${i}`, title: `Mem Ink ${i + 1}` });
+        if (sampleInk) {
+          const copies = i === 4 ? 12 : 3;
+          for (let c = 0; c < copies; c++) {
+            const strokes = sampleInk.content.strokes.map((s) => ({ ...s, id: crypto.randomUUID() }));
+            pushOp({
+              type: "create_block",
+              page: pid,
+              pos: `b${String(c).padStart(3, "0")}`,
+              block: {
+                id: crypto.randomUUID(),
+                position: { x: 40, y: 100 + c * 220 },
+                content: { kind: "ink", strokes },
+              },
+            });
+          }
+        }
+      }
+      // 1 image page with 4 distinct PNG assets
+      const imgPageId = crypto.randomUUID();
+      pushOp({ type: "create_page", id: imgPageId, section: secId, pos: "a5", title: "Mem Images" });
+      for (let k = 0; k < 4; k++) {
+        const buf = await blackPng(memPage, 256 + k * 8);
+        const hash = crypto.createHash("sha256").update(buf).digest("hex");
+        const aid = crypto.randomUUID();
+        extraAssets.push({ path: `assets/${hash.slice(0, 2)}/${hash}`, bytes: [...buf] });
+        pushOp({
+          type: "add_asset",
+          asset: { id: aid, hash: `sha256:${hash}`, size: buf.length, media_type: "image/png" },
+        });
+        pushOp({
+          type: "create_block",
+          page: imgPageId,
+          pos: `i${k}`,
+          block: {
+            id: crypto.randomUUID(),
+            position: { x: 36, y: 96 + k * 320 },
+            content: { kind: "image", asset: aid, size: { width: 400, height: 300 } },
+          },
+        });
+      }
+      // 1 PDF page referencing the notebook's PDF document if present
+      const pdfPageId = crypto.randomUUID();
+      pushOp({ type: "create_page", id: pdfPageId, section: secId, pos: "a6", title: "Mem PDF" });
+      if (samplePdf) {
+        pushOp({
+          type: "create_block",
+          page: pdfPageId,
+          pos: "p0",
+          block: {
+            id: crypto.randomUUID(),
+            position: { x: 36, y: 96 },
+            content: samplePdf.content,
+          },
+        });
+      }
+      const extraLog = `${extraOps.join("\n")}\n`;
+      const tOpen = Date.now();
+      await pickFolder(memPage, notebook, {
+        extra: [
+          ...extraAssets,
+          { path: "log/00000000-0000-4000-8000-0000000000cc/00000000.jsonl", bytes: [...Buffer.from(extraLog)] },
+        ],
+      });
+      const openMs = Date.now() - tOpen;
+      const totalPages = await pageCount(memPage);
+      check(totalPages >= 8, `multi-page memory notebook opened (${totalPages} pages in ${openMs} ms)`);
+
+      let peakHeap = await heapUsed();
+      for (let i = 0; i < totalPages; i++) {
+        await memPage.locator(`#tree .page[data-page="${i}"]`).click();
+        await settle(memPage);
+        peakHeap = Math.max(peakHeap, await heapUsed());
+      }
+
+      // scroll + touch fling on the first page (tall PDF + ink) while recording rAF frame deltas
+      await memPage.locator('#tree .page[data-page="0"]').click();
+      await settle(memPage);
+      await memPage.evaluate(() => {
+        window.__rafDeltas = [];
+        window.__rafStop = false;
+        let prev = performance.now();
+        const tick = (now) => {
+          window.__rafDeltas.push(now - prev);
+          prev = now;
+          if (!window.__rafStop) requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+      const mb2 = await memPage.locator("#canvas").boundingBox();
+      const [mx, my] = [mb2.x + mb2.width * 0.5, mb2.y + mb2.height * 0.5];
+      const yBefore = (await viewState(memPage)).y;
+      for (let i = 0; i < 12; i++) {
+        await mc.send("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: mx,
+          y: my,
+          deltaX: 0,
+          deltaY: i < 6 ? 120 : -120,
+          modifiers: 0,
+        });
+        await memPage.waitForTimeout(25);
+      }
+      // pen hover once so touch pans & flings
+      await mouse(mc, "mouseMoved", mx, my, { pointerType: "pen", buttons: 0, button: "none" });
+      await memPage.waitForTimeout(400);
+      const mFinger = (type, points) =>
+        mc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+      await mFinger("touchStart", [[mx, my + 108]]);
+      for (let i = 1; i < 14; i++) {
+        await mFinger("touchMove", [[mx, my + 108 - i * 14]]);
+        await memPage.waitForTimeout(8);
+      }
+      await Promise.all([mFinger("touchMove", [[mx, my + 108 - 14 * 14]]), mFinger("touchEnd", [])]);
+      await settled(memPage, 3000);
+      const yAfter = (await viewState(memPage)).y;
+      const deltas = await memPage.evaluate(() => {
+        window.__rafStop = true;
+        return window.__rafDeltas.slice(1);
+      });
+      const steadyHeap = await heapUsed();
+      peakHeap = Math.max(peakHeap, steadyHeap);
+      const sorted = [...deltas].sort((a, b) => a - b);
+      const pctOf = (p) => sorted[Math.max(0, Math.ceil((sorted.length * p) / 100) - 1)] ?? 0;
+      console.log(
+        `  memory/scroll (${totalPages} pages): open ${openMs} ms, jsHeap peak ${(peakHeap / 1e6).toFixed(1)} MB, ` +
+          `steady ${(steadyHeap / 1e6).toFixed(1)} MB, rAF p50 ${pctOf(50).toFixed(1)} ms ` +
+          `p95 ${pctOf(95).toFixed(1)} ms max ${pctOf(100).toFixed(1)} ms (n=${sorted.length})`,
+      );
+      check(
+        yAfter > yBefore + 10 && sorted.length > 0 && peakHeap > 0,
+        `multi-page scroll and fling completed (y ${yBefore.toFixed(1)} -> ${yAfter.toFixed(1)}, ${sorted.length} rAFs)`,
+      );
+      await memPage.close();
+    }
 
     check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
     const html = fs.readFileSync(path.join(repo, "web", "index.html"), "utf8");

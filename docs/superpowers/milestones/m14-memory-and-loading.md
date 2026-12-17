@@ -28,6 +28,16 @@ Baseline (2026-12-17, before M14; Linux x86_64 release `9be38bb` on Intel iGPU V
 | `Store::state` on P2 (isolated) | Linux release | 1.05 warm | 755.4 MiB (920.6 peak) | 17.37 M `InkPoint`s at 40 B/pt = 662.6 MiB; `blocks` HashMap = 47.5 MiB; `ConflictTracker::writes` = 10.7 MiB |
 | `StrokeIndex` on P2 page #83 | Linux release | 0.077 build | 44.2 MiB | Per-stroke `Vec<[f32; 3]>` + cell `HashMap` slack (lazy, 0 B while viewing) |
 
+Synthetic baseline (2026-12-17, base commit `894a069`, pre-M14 harness):
+
+| Benchmark / Test | Backend / Profile | Open / Upload | Steady / Peak Memory | Scroll / Fling Frame Times | Notes |
+|---|---|---:|---:|---|---|
+| `bench -- --memory` (`LARGE_STROKES`, 20k strokes, 3 runs) | Intel iGPU Vulkan, release | 132-133 ms upload | `ink_gpu` 123.96 MiB | scroll 100 % p50 2.20-2.46 ms, p95 2.74-3.48 ms, p99 2.83-4.41 ms; fling 8 px/ms p50 2.30-2.33 ms, p95 2.46-2.54 ms, p99 2.57-2.61 ms | Unpaged full-page Level 0 GPU ink buffer (`images` 0, `pdf_tiles` 0) |
+| `memory_and_scroll_budget` (12 pages) | Mesa llvmpipe (`readback`), release | 826.6 ms | 386.9 / 386.9 MiB RSS | scroll p50 6.60 ms, p95/p99 7.22 ms; fling p50 6.67 ms, p95 8.89 ms, p99 10.50 ms | 12/12 pages loaded; peak `pdf` 4.77 MiB, `img` 9.76 MiB, `ink_gpu` 9.38 MiB |
+| `memory_and_scroll_budget` (12 pages) | Mesa llvmpipe (`readback`), debug (CI) | 1,168.7 ms | 441.3 / 441.3 MiB RSS | scroll p50 26.45 ms, p95/p99 55.46 ms; fling p50 26.52 ms, p95 31.17 ms, p99 46.97 ms | 12.4 s total wall time; 12/12 pages loaded |
+| `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | 974.3 ms | 1,243.4 / 1,291.2 MiB RSS | scroll p50 29.63 ms, p95 48.23 ms, p99 79.08 ms; fling p50 31.49 ms, p95 45.07 ms, p99 60.79 ms | 24/24 pages loaded; peak `pdf` 9.54 MiB, `img` 58.59 MiB (39.06 MiB steady), `ink_gpu` 62.05 MiB |
+| `web/test/smoke.js` multi-page section (8 pages, 2 runs) | Headless Chromium SwiftShader WebGL2, release wasm | 1,251-1,318 ms | 5.2-5.5 / 6.3-6.5 MB JS heap | scroll + fling rAF p50 16.7 ms, p95 33.3 ms, max 33.3-33.4 ms (n=159) | CDP `JSHeapUsedSize` (excludes wasm linear memory and WebGL textures) |
+
 Approach:
 - Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
   decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)
