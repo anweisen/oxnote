@@ -776,12 +776,21 @@ impl Renderer {
     self.invalidate();
   }
 
-  /// Drops any lifted strokes without touching GPU buffers (used by [`crate::Canvas::clear_page`]).
+  /// Drops any lifted strokes without touching GPU buffers.
   pub fn clear_lifted(&mut self) {
     self.overlay.lifted.shapes.len = 0;
     self.overlay.lifted_highlighter.len = 0;
     self.lift_offset = Point::ZERO;
     self.invalidate();
+  }
+
+  /// Drops the uploaded page's GPU buffers and pending images; keeps `pdf_tiles` cached across page switches.
+  pub fn clear_page(&mut self) {
+    self.page = None;
+    self.pending_images.clear();
+    self.overlay.delta.shapes.len = 0;
+    self.overlay.delta_highlighter.len = 0;
+    self.clear_lifted();
   }
 
   /// Moves the lifted strokes by `offset` points: one uniform write.

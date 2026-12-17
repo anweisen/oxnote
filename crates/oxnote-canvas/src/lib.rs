@@ -177,7 +177,7 @@ impl Canvas {
     self.scene = None;
     self.added.clear();
     self.lifted.clear();
-    self.renderer.clear_lifted();
+    self.renderer.clear_page();
   }
 
   /// Content bounds of the current page in points.

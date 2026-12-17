@@ -448,12 +448,15 @@ fn memory_bench() {
       nav.touch_pan(&mut view, 0.0, fling_dir * 64.0, clock_ms);
     }
     nav.release(clock_ms);
-    while nav.step(&mut view, clock_ms) {
-      let t = Instant::now();
-      canvas.render(&device, &queue, &target, &view);
-      let _ = device.poll(wgpu::PollType::wait_indefinitely());
-      fling_frames.push(t.elapsed());
+    if nav.step(&mut view, clock_ms) {
       clock_ms += FRAME_DT_MS;
+      while nav.step(&mut view, clock_ms) {
+        let t = Instant::now();
+        canvas.render(&device, &queue, &target, &view);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        fling_frames.push(t.elapsed());
+        clock_ms += FRAME_DT_MS;
+      }
     }
     clock_ms += 100.0;
   }

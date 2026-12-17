@@ -1100,9 +1100,17 @@ fn touch_fling_dir(c: &mut Client, dy_per_ms: f64, t_base: f64) {
     assert_eq!(moved["route"], "view", "{moved}");
   }
   c.ok(touch("move", t_base + 100.0));
+  let dragged = state(c);
   c.ok(touch("up", t_base + 100.0));
-  until_still(c);
+  let up = state(c);
+  let seen = until_still(c);
   c.ok(json!({"cmd": "wait_idle"}));
+  let end = &seen.last().unwrap().1;
+  let moved = (origin(end).1 - origin(&dragged).1).abs() > 1.0;
+  assert!(
+    up["animating"] == true || moved,
+    "touch fling did not activate: dragged={dragged} up={up} end={end}"
+  );
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -1216,6 +1224,7 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
     fmt_ms(&fling_ms["max"]),
   );
 
+  assert!(peak.pdf_cache_bytes > 0, "expected nonzero pdf_cache_bytes: {peak:?}");
   assert!(peak.ink_gpu_bytes > 0, "expected nonzero ink_gpu_bytes: {peak:?}");
   assert!(
     peak.image_cache_bytes > 0,

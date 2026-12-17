@@ -20,6 +20,9 @@ fn parse_status_bytes(line: &str, key: &str) -> Option<u64> {
     "B" => 1,
     _ => return None,
   };
+  if parts.next().is_some() {
+    return None;
+  }
   value.checked_mul(mult)
 }
 
@@ -109,6 +112,7 @@ RssAnon:\t   40000 kB
     );
     assert_eq!(parse_proc_status("VmRSS:\t100 kB\n"), None);
     assert_eq!(parse_proc_status("VmHWM:\t100 kB\n"), None);
+    assert_eq!(parse_proc_status("VmHWM:\t200 kB\nVmRSS:\t100 kB extra\n"), None);
   }
 
   #[cfg(target_os = "linux")]

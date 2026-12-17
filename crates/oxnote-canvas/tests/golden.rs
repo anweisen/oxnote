@@ -2649,3 +2649,41 @@ fn partial_delta_restores_remaining_lifted_strokes() {
     "uncovered lifted stroke stays visible after partial undo"
   );
 }
+
+#[test]
+fn clear_page_releases_gpu_buffers_and_resets_counters() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut nb = Notebook::new("clear-page");
+  let mut store = MemoryAssetStore::new();
+  let mut page = oxnote_core::synthetic::ink_page(50);
+  for i in 0..2u8 {
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(32, 32, image::Rgba([i * 100 + 20, 80, 140, 255]))
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .unwrap();
+    let size = png.len() as u64;
+    let asset = nb.add_asset(store.put(png), size, "image/png".into(), None);
+    page.blocks.push(Block::new(
+      Point::new(20.0 + f32::from(i) * 40.0, 20.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(asset),
+        size: Some(Size::new(32.0, 32.0)),
+        ..Default::default()
+      }),
+    ));
+  }
+
+  let mut canvas = plain_canvas(&gpu);
+  // tiny upload budget leaves the second image pending after set_page so is_loading() is true
+  canvas.set_upload_budget(1);
+  canvas.set_page(d, q, &page, &nb, &store);
+  assert!(canvas.ink_gpu_bytes() > 0, "uploaded page has ink GPU bytes");
+  assert!(canvas.image_cache_bytes() > 0, "first image uploaded");
+  assert!(canvas.is_loading(), "second image still pending");
+
+  canvas.clear_page();
+  assert_eq!(canvas.image_cache_bytes(), 0, "clear_page drops image textures");
+  assert_eq!(canvas.ink_gpu_bytes(), 0, "clear_page drops page GPU buffers");
+  assert!(!canvas.is_loading(), "clear_page drops pending image uploads");
+}
