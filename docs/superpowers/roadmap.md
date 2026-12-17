@@ -49,7 +49,7 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M11 | Tooling | closed 2026-12-07 | [m11](milestones/m11-tooling.md) | [spec](specs/2026-12-06-m11-tooling-design.md) | [plan](plans/2026-12-06-m11-tooling.md) |
 | M12 | Sync follow-ups | open | [m12](milestones/m12-sync-follow-ups.md) | none | none |
 | M13 | Import coverage | open, after M9 | [m13](milestones/m13-import-coverage.md) | none | none |
-| M14 | Memory and loading | open | [m14](milestones/m14-memory-and-loading.md) | none | none |
+| M14 | Memory and loading | in progress | [m14](milestones/m14-memory-and-loading.md) | [spec](specs/2026-12-17-m14-memory-and-loading-design.md) | [plan](plans/2026-12-17-m14-memory-and-loading.md) |
 | M15 | Ink fidelity | in progress | [m15](milestones/m15-ink-fidelity.md) | [spec](specs/2026-12-08-m15-ink-fidelity-design.md) | [plan](plans/2026-12-08-m15-ink-fidelity.md) |
 | M16 | Canvas follow-ups | open, after M10 | [m16](milestones/m16-canvas-follow-ups.md) | none | none |
 
