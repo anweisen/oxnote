@@ -2259,3 +2259,123 @@ fn pdf_tiles_survive_cached_frames() {
   assert!(canvas.take_pdf_requests().is_empty(), "tiles stayed cached");
   assert!(pdf_px(&again) == pdf_px(&first));
 }
+
+/// View of `bounds` scaled to fit `size`, top-left aligned.
+fn fit_view(size: (u32, u32), bounds: oxnote_core::Rect) -> View {
+  let mut v = View::new(size, 1.0);
+  v.zoom = (size.0 as f32 / bounds.size.width).min(size.1 as f32 / bounds.size.height) / v.scale;
+  v.origin = bounds.origin;
+  v
+}
+
+/// Mean absolute channel difference and the largest one.
+fn channel_diff(a: &[u8], b: &[u8]) -> (f64, u8) {
+  let sum: u64 = a.iter().zip(b).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+  let max = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+  (sum as f64 / a.len() as f64, max)
+}
+
+/// Whole-page views draw simplified ink: close to full detail, at a fraction of the segments.
+#[test]
+fn coarse_full_page_close_to_full_detail() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = oxnote_core::synthetic::ink_page(2_000);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let bounds = canvas.page_bounds().expect("bounds");
+  // the whole page (level 2), and its top 2000 pt (level 1)
+  let full = fit_view((240, 720), bounds);
+  let top = fit_view(
+    (300, 400),
+    oxnote_core::Rect::new(bounds.origin.x, bounds.origin.y, bounds.size.width, 2000.0),
+  );
+  assert_eq!(oxnote_canvas::detail::level_for(full.px_per_pt()), 2);
+  assert_eq!(oxnote_canvas::detail::level_for(top.px_per_pt()), 1);
+  for (name, v, level) in [("coarse_full_page", full, 2), ("coarse_top", top, 1)] {
+    canvas.set_detail_level(None);
+    let coarse = render_to_rgba(d, q, &mut canvas, &v);
+    canvas.set_detail_level(Some(level));
+    assert!(
+      render_to_rgba(d, q, &mut canvas, &v) == coarse,
+      "{name}: zoom picks level {level}"
+    );
+    canvas.set_detail_level(Some(0));
+    let detailed = render_to_rgba(d, q, &mut canvas, &v);
+    assert!(coarse != detailed, "{name}: the coarse level draws other segments");
+    let (mean, max) = channel_diff(&coarse, &detailed);
+    assert!(mean <= 1.0 && max <= 64, "{name}: mean {mean:.3}, max {max}");
+    check_with(name, v.size_px, &coarse, DEFAULT);
+  }
+}
+
+/// A removed stroke disappears at every level of detail, highlighters included.
+#[test]
+fn hidden_stroke_hidden_at_every_level() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let line = |y: f32, tool, color, width| {
+    let points = (0..400)
+      .map(|i| InkPoint::new(i as f32 * 5.0, y + (i as f32 * 0.05).sin() * 60.0))
+      .collect();
+    stroke(tool, color, width, points)
+  };
+  let keep = line(100.0, InkTool::Pen, Color::rgb(20, 40, 160), 12.0);
+  let doomed = line(300.0, InkTool::Pen, Color::rgb(200, 30, 30), 16.0);
+  let doomed_hl = line(500.0, InkTool::Highlighter, Color::rgb(255, 0, 255), 40.0);
+  let block = |strokes: Vec<Stroke>| Block::new(Point::new(10.0, 10.0), BlockContent::Ink(InkContent { strokes }));
+  let start = block(vec![keep.clone(), doomed.clone(), doomed_hl.clone()]);
+  let id = start.id;
+  let mut kept = block(vec![keep]);
+  kept.id = id;
+  let size = (100, 40);
+  let v = fit_view(size, oxnote_core::Rect::new(0.0, 0.0, 2020.0, 700.0));
+  assert_eq!(oxnote_canvas::detail::level_for(v.px_per_pt()), 2);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &page(vec![start]), &nb, &store);
+  let before = render_to_rgba(d, q, &mut canvas, &v);
+  canvas.remove_strokes(d, q, &[(id, doomed.id), (id, doomed_hl.id)]);
+  let after = render_to_rgba(d, q, &mut canvas, &v);
+  assert!(before != after);
+  check_with("hidden_stroke_full_page", size, &after, DEFAULT);
+  let mut fresh = plain_canvas(&gpu);
+  fresh.set_page(d, q, &page(vec![kept]), &nb, &store);
+  for level in 0..3 {
+    canvas.set_detail_level(Some(level));
+    fresh.set_detail_level(Some(level));
+    let hidden = render_to_rgba(d, q, &mut canvas, &v);
+    let expected = render_to_rgba(d, q, &mut fresh, &v);
+    let share = mismatch_with(&hidden, &expected, 2);
+    assert!(
+      share == 0.0,
+      "level {level}: differs in {:.3} % of pixels",
+      share * 100.0
+    );
+  }
+}
+
+/// Storage windows of a coarse level are built the first time it is drawn, not at upload.
+#[test]
+fn unused_levels_build_no_windows() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = three_run_page();
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let v = view((200, 90), 1.0, Point::ZERO);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(
+    canvas.owner_bind_groups_built(),
+    1,
+    "one window for full detail, as before levels"
+  );
+  let whole = fit_view((200, 90), oxnote_core::Rect::new(0.0, 0.0, 4000.0, 1800.0));
+  assert_eq!(oxnote_canvas::detail::level_for(whole.px_per_pt()), 2);
+  render_to_rgba(d, q, &mut canvas, &whole);
+  render_to_rgba(d, q, &mut canvas, &v);
+  render_to_rgba(d, q, &mut canvas, &whole);
+  assert_eq!(canvas.owner_bind_groups_built(), 2, "level 2 built once, level 1 never");
+}

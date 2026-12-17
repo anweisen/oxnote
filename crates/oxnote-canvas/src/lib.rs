@@ -4,6 +4,7 @@
 //! [`Canvas::set_page`]; [`Canvas::render`] only updates the view transform and text glyphs.
 
 mod background;
+pub mod detail;
 mod fonts;
 mod header;
 mod images;
@@ -287,6 +288,12 @@ impl Canvas {
   #[doc(hidden)]
   pub fn owner_bind_groups_built(&self) -> u64 {
     self.renderer.owner_bind_groups_built()
+  }
+
+  /// Test hook: draw ink at this level of detail (0 = full) whatever the zoom; `None` picks it by zoom.
+  #[doc(hidden)]
+  pub fn set_detail_level(&mut self, level: Option<usize>) {
+    self.renderer.set_detail_level(level);
   }
 
   /// Test hook: full page renders so far (frames not drawn from the page cache).

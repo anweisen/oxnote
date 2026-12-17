@@ -5,6 +5,7 @@ use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, Tex
 use wgpu::util::DeviceExt;
 
 use crate::background::{self, LineRect};
+use crate::detail::{self, LEVELS};
 use crate::fonts::Fonts;
 use crate::images::Decoded;
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
@@ -48,6 +49,8 @@ pub struct Renderer {
   page_renders: u64,
   /// `None` where fragment shaders cannot read storage buffers: ink then blends every segment.
   owners: Option<Owners>,
+  /// Test hook: draw this level of detail whatever the zoom.
+  forced_level: Option<usize>,
   /// Highlighter layer and its bind group, sized to the last view.
   layer: Option<(wgpu::Texture, wgpu::BindGroup, (u32, u32))>,
   atlas: TextAtlas,
@@ -73,14 +76,21 @@ struct PageCache {
   key: Option<(View, u64)>,
 }
 
+/// Instances of one level of detail with their storage windows, built the first time the level is drawn.
+struct LevelGpu {
+  shapes: Option<wgpu::Buffer>,
+  len: u32,
+  /// `None` until drawn, and always without `Renderer::owners`.
+  windows: Option<Windows>,
+}
+
 /// Static per-page data, uploaded on `set_page`.
 struct PageGpu {
-  shapes: Option<wgpu::Buffer>,
-  /// Highlighter shapes start here in `shapes`.
-  highlighter_start: u32,
-  highlighter_end: u32,
-  /// Storage windows over the ink instances (`None` without `Renderer::owners`).
-  windows: Option<Windows>,
+  /// Ink and other shapes per level of detail.
+  levels: [LevelGpu; LEVELS],
+  /// Highlighter ink, full detail only.
+  highlighter: Option<wgpu::Buffer>,
+  highlighter_len: u32,
   quads: Option<wgpu::Buffer>,
   /// `None` until uploaded.
   textures: Vec<Option<wgpu::BindGroup>>,
@@ -443,6 +453,7 @@ impl Renderer {
       generation: 0,
       page_renders: 0,
       owners,
+      forced_level: None,
       layer: None,
       atlas,
       viewport,
@@ -472,21 +483,24 @@ impl Renderer {
 
   /// Uploads geometry now; image textures follow in [`Self::upload_images`], a few per frame.
   pub fn upload(&mut self, device: &wgpu::Device, scene: &Scene, decoded: Vec<Decoded>) {
-    let mut all: Vec<Shape> = Vec::with_capacity(scene.shapes.len() + scene.highlighter.len());
-    all.extend_from_slice(&scene.shapes);
-    all.extend_from_slice(&scene.highlighter);
-    owners::link_strokes(&mut all[..scene.shapes.len()]);
     let extra = if self.owners.is_some() {
       wgpu::BufferUsages::STORAGE
     } else {
       wgpu::BufferUsages::empty()
     };
-    let shapes = (!all.is_empty()).then(|| {
-      device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxnote shapes"),
-        contents: bytemuck::cast_slice(&all),
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | extra,
+    let buffer = |shapes: &[Shape], usage| {
+      (!shapes.is_empty()).then(|| {
+        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+          label: Some("oxnote shapes"),
+          contents: bytemuck::cast_slice(shapes),
+          usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | usage,
+        })
       })
+    };
+    let levels = std::array::from_fn(|level| LevelGpu {
+      shapes: buffer(&scene.shapes[level], extra),
+      len: scene.shapes[level].len() as u32,
+      windows: None,
     });
     let rects: Vec<[f32; 4]> = scene
       .images
@@ -500,23 +514,36 @@ impl Renderer {
         usage: wgpu::BufferUsages::VERTEX,
       })
     });
-    let windows = self
-      .owners
-      .as_ref()
-      .zip(shapes.as_ref())
-      .map(|(o, b)| o.windows(device, b, scene.shapes.len() as u32));
     let textures = vec![None; decoded.len()];
     self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
-      shapes,
-      highlighter_start: scene.shapes.len() as u32,
-      highlighter_end: all.len() as u32,
-      windows,
+      levels,
+      highlighter: buffer(&scene.highlighter, wgpu::BufferUsages::empty()),
+      highlighter_len: scene.highlighter.len() as u32,
       quads,
       textures,
     });
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
+    self.invalidate();
+  }
+
+  /// Builds the storage windows of `level` if it has none yet.
+  fn level_windows(&mut self, device: &wgpu::Device, level: usize) {
+    let (Some(owners), Some(page)) = (&self.owners, &mut self.page) else {
+      return;
+    };
+    let gpu = &mut page.levels[level];
+    if gpu.windows.is_none()
+      && let Some(buffer) = &gpu.shapes
+    {
+      gpu.windows = Some(owners.windows(device, buffer, gpu.len));
+    }
+  }
+
+  /// See [`crate::Canvas::set_detail_level`].
+  pub fn set_detail_level(&mut self, level: Option<usize>) {
+    self.forced_level = level;
     self.invalidate();
   }
 
@@ -613,20 +640,25 @@ impl Renderer {
     })
   }
 
-  /// Overwrite instances of the uploaded page with empty ones, which draw nothing.
+  /// Overwrite instances of the uploaded page with empty ones, which draw nothing, at every level of detail.
   pub fn hide(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes]) {
     self.invalidate();
     let Some(page) = &self.page else { return };
-    let Some(buffer) = &page.shapes else { return };
     for r in ranges {
-      let offset = if r.highlighter { page.highlighter_start } else { 0 };
-      let (start, end) = (r.range.start + offset, r.range.end + offset);
-      if start >= end || end > page.highlighter_end {
-        continue;
+      for (level, range) in r.ranges.iter().enumerate() {
+        let (buffer, len) = if r.highlighter {
+          (page.highlighter.as_ref().filter(|_| level == 0), page.highlighter_len)
+        } else {
+          (page.levels[level].shapes.as_ref(), page.levels[level].len)
+        };
+        let Some(buffer) = buffer else { continue };
+        if range.is_empty() || range.end > len {
+          continue;
+        }
+        let empty = vec![Shape::zeroed(); range.len()];
+        let at = range.start as u64 * std::mem::size_of::<Shape>() as u64;
+        queue.write_buffer(buffer, at, bytemuck::cast_slice(&empty));
       }
-      let empty = vec![Shape::zeroed(); (end - start) as usize];
-      let at = start as u64 * std::mem::size_of::<Shape>() as u64;
-      queue.write_buffer(buffer, at, bytemuck::cast_slice(&empty));
     }
   }
 
@@ -959,9 +991,15 @@ impl Renderer {
       }
     }
 
+    let level = self
+      .forced_level
+      .unwrap_or_else(|| detail::level_for(k))
+      .min(LEVELS - 1);
+    if scene.is_some() {
+      self.level_windows(device, level);
+    }
     let page = self.page.as_ref().filter(|_| scene.is_some());
-    let has_highlighter =
-      page.is_some_and(|p| p.highlighter_end > p.highlighter_start || self.overlay.has_highlighter());
+    let has_highlighter = page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter());
     if has_highlighter {
       let layer = self.layer(device, size);
       let page = self.page.as_ref().expect("page");
@@ -983,13 +1021,9 @@ impl Renderer {
       });
       pass.set_pipeline(&self.highlighter);
       pass.set_bind_group(0, &self.uniform_group, &[]);
-      if let Some(shapes) = page
-        .shapes
-        .as_ref()
-        .filter(|_| page.highlighter_end > page.highlighter_start)
-      {
+      if let Some(shapes) = &page.highlighter {
         pass.set_vertex_buffer(0, shapes.slice(..));
-        pass.draw(0..6, page.highlighter_start..page.highlighter_end);
+        pass.draw(0..6, 0..page.highlighter_len);
       }
       self.overlay.delta_highlighter.draw(&mut pass);
       self.overlay.wet_highlighter.draw(&mut pass);
@@ -1053,17 +1087,18 @@ impl Renderer {
     let mut batch = 0;
     for (ci, cmd) in scene.cmds.iter().enumerate() {
       match cmd {
-        Cmd::Shapes(range) => {
-          let Some(buffer) = &page.shapes else { continue };
+        Cmd::Shapes(ranges) => {
+          let gpu = &page.levels[level];
+          let Some(buffer) = &gpu.shapes else { continue };
           pass.set_pipeline(&self.shapes);
           pass.set_bind_group(0, &self.uniform_group, &[]);
-          match scene.runs.get(ci).filter(|r| !r.is_empty()) {
+          match scene.runs[level].get(ci).filter(|r| !r.is_empty()) {
             Some(runs) => {
               for r in visible_runs(runs, cull) {
-                owners::draw(&mut pass, buffer, page.windows.as_ref(), r);
+                owners::draw(&mut pass, buffer, gpu.windows.as_ref(), r);
               }
             }
-            None => owners::draw(&mut pass, buffer, page.windows.as_ref(), range.clone()),
+            None => owners::draw(&mut pass, buffer, gpu.windows.as_ref(), ranges[level].clone()),
           }
         }
         Cmd::Image(i) => {

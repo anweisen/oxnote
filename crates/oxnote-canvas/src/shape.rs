@@ -1,7 +1,7 @@
 //! Shape instances: line segments with round caps (ink, rules, dots) and filled rectangles, in page points.
 
 use bytemuck::{Pod, Zeroable};
-use oxnote_core::{Color, InkTool, Point, Rect, Stroke};
+use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke};
 use oxnote_ink::{CURVE_TOLERANCE_PT, catmull_rom, radius};
 
 pub const KIND_CAPSULE: u32 = 0;
@@ -116,17 +116,27 @@ pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
 
 /// Appends the capsules of `stroke` moved by `offset`; fit-to-curve strokes follow their curve.
 pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
-  let finite = stroke.points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
-  if !finite {
-    return;
-  }
   let mut curve = Vec::new();
-  let points = if stroke.fit_to_curve {
-    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, &mut curve);
-    &curve
+  expand_points(stroke, stroke_points(stroke, &mut curve), offset, out);
+}
+
+/// The polyline `stroke` draws: its points, or for fit-to-curve strokes the curve through them (built in `curve`);
+/// empty when a coordinate is not finite.
+pub fn stroke_points<'a>(stroke: &'a Stroke, curve: &'a mut Vec<InkPoint>) -> &'a [InkPoint] {
+  if !stroke.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+    return &[];
+  }
+  if stroke.fit_to_curve {
+    curve.clear();
+    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, curve);
+    curve
   } else {
     &stroke.points
-  };
+  }
+}
+
+/// Appends the capsules along `points` (a polyline of `stroke`) moved by `offset`: one dot for a single point.
+pub fn expand_points(stroke: &Stroke, points: &[InkPoint], offset: Point, out: &mut Vec<Shape>) {
   let color = stroke_color(stroke);
   let pt = |i: usize| {
     let p = points[i];
@@ -156,7 +166,7 @@ pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{InkPoint, StrokeId};
+  use oxnote_core::StrokeId;
   use oxnote_ink::MIN_PRESSURE_WIDTH;
 
   fn stroke(tool: InkTool, points: Vec<InkPoint>) -> Stroke {

@@ -12,6 +12,7 @@ use oxnote_core::{
 };
 
 use crate::HeaderDateFormat;
+use crate::detail::{self, DETAIL_TOLERANCE_PT, LEVELS};
 use crate::fonts::{Fonts, InstalledFont, is_math_font};
 use crate::header;
 use crate::pdf::PdfSlot;
@@ -64,7 +65,8 @@ pub struct ImageInfo {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
-  Shapes(Range<u32>),
+  /// Instances of `Scene::shapes[level]`, one range per level.
+  Shapes([Range<u32>; LEVELS]),
   Image(usize),
   Text(Range<usize>),
   /// Rendered tiles of `Scene::pdf[i]`, drawn over its preview or placeholder.
@@ -94,7 +96,9 @@ pub struct ImageQuad {
 
 #[derive(Default)]
 pub struct Scene {
-  pub shapes: Vec<Shape>,
+  /// Per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same shapes in the
+  /// same order with each ink stroke simplified. Ink carries its stroke links ([`crate::owners::link_strokes`]).
+  pub shapes: [Vec<Shape>; LEVELS],
   /// Highlighter ink, drawn first into its own layer.
   pub highlighter: Vec<Shape>,
   pub texts: Vec<TextBox>,
@@ -113,17 +117,20 @@ pub struct Scene {
   pub paragraphs: HashMap<(BlockId, usize), usize>,
   /// Page colour and rule lines, drawn below everything.
   pub background: Option<PageBackground>,
-  /// One entry per `cmds` entry: a `Cmd::Shapes` range cut into runs of [`RUN_SHAPES`] with their bounds, so a frame
-  /// draws only the runs in view; empty for other commands.
-  pub runs: Vec<Vec<(Range<u32>, Rect)>>,
+  /// Per level, one entry per `cmds` entry: a `Cmd::Shapes` range cut into runs of [`RUN_SHAPES`] with their bounds,
+  /// so a frame draws only the runs in view; empty for other commands.
+  pub runs: [Vec<Vec<Run>>; LEVELS],
 }
+
+/// A range of consecutive shapes and the union of their bounds.
+pub type Run = (Range<u32>, Rect);
 
 /// Consecutive shapes per culling run: small enough that a view of part of a huge page skips most of its ink, large
 /// enough that a whole-page view stays a few thousand draw calls.
 pub const RUN_SHAPES: u32 = 1024;
 
 /// `range` of `shapes` cut into runs of [`RUN_SHAPES`], each with the union of its shapes' bounds.
-pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<(Range<u32>, Rect)> {
+pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<Run> {
   // shapes without finite bounds draw nothing, but a run of only those must not hide anything else
   const EVERYWHERE: Rect = Rect {
     origin: Point { x: -1e30, y: -1e30 },
@@ -145,7 +152,7 @@ pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<(Range<u32>, Rect)
 }
 
 /// Instance ranges of the runs that intersect `visible`, in order, adjacent ones merged into one draw.
-pub fn visible_runs(runs: &[(Range<u32>, Rect)], visible: Rect) -> Vec<Range<u32>> {
+pub fn visible_runs(runs: &[Run], visible: Rect) -> Vec<Range<u32>> {
   let mut out: Vec<Range<u32>> = Vec::new();
   for (range, bounds) in runs {
     if !crate::render::intersects(*bounds, visible) {
@@ -159,11 +166,12 @@ pub fn visible_runs(runs: &[(Range<u32>, Rect)], visible: Rect) -> Vec<Range<u32
   out
 }
 
-/// Where a stroke's instances are: in `Scene::highlighter` or in `Scene::shapes`.
+/// Where a stroke's instances are: in `Scene::highlighter` (`ranges[0]`; highlighters have no coarse levels, their
+/// other ranges are empty) or in `Scene::shapes`, one range per level.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrokeShapes {
   pub highlighter: bool,
-  pub range: Range<u32>,
+  pub ranges: [Range<u32>; LEVELS],
 }
 
 /// Absolute origin of every block: its position, plus the origin of what it is anchored to.
@@ -291,8 +299,12 @@ fn is_hidden(
   hidden
 }
 
+fn finite(b: &Rect) -> bool {
+  b.origin.x.is_finite() && b.origin.y.is_finite() && b.size.width.is_finite() && b.size.height.is_finite()
+}
+
 fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
-  if !(b.origin.x.is_finite() && b.origin.y.is_finite() && b.size.width.is_finite() && b.size.height.is_finite()) {
+  if !finite(&b) {
     return a;
   }
   Some(a.map_or(b, |a| a.union(&b)))
@@ -328,6 +340,19 @@ impl Scene {
     };
     b.scene.background = page.background.clone();
     b.header(page, header_date);
+    // a page of ink is mostly segments: one allocation instead of doubling a buffer of 100 MB and more
+    let segments: usize = page
+      .blocks
+      .iter()
+      .filter_map(|b| match &b.content {
+        BlockContent::Ink(ink) => Some(&ink.strokes),
+        _ => None,
+      })
+      .flatten()
+      .filter(|s| s.tool != InkTool::Highlighter)
+      .map(|s| s.points.len().max(2) - 1)
+      .sum();
+    b.scene.shapes[0].reserve(segments);
     let hidden = hidden_blocks(page, notebook);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
       let origin = origins.get(&block.id).copied().unwrap_or(block.position);
@@ -335,14 +360,16 @@ impl Scene {
       b.scene.blocks.insert(block.id, rect);
     }
     let scene = &mut b.scene;
-    scene.runs = scene
-      .cmds
-      .iter()
-      .map(|cmd| match cmd {
-        Cmd::Shapes(range) => shape_runs(&scene.shapes, range.clone()),
-        _ => Vec::new(),
-      })
-      .collect();
+    scene.runs = std::array::from_fn(|level| {
+      scene
+        .cmds
+        .iter()
+        .map(|cmd| match cmd {
+          Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
+          _ => Vec::new(),
+        })
+        .collect()
+    });
     b.scene
   }
 }
@@ -386,25 +413,57 @@ impl Builder<'_> {
     (buffer, measured, baseline)
   }
 
+  /// A shape that is not ink: the same at every level of detail.
   fn shape(&mut self, s: Shape) {
-    self.scene.bounds = union(self.scene.bounds, s.bounds());
-    let i = self.scene.shapes.len() as u32;
-    self.scene.shapes.push(s);
-    match self.scene.cmds.last_mut() {
-      Some(Cmd::Shapes(r)) if r.end == i => r.end += 1,
-      _ => self.scene.cmds.push(Cmd::Shapes(i..i + 1)),
+    for level in 0..LEVELS {
+      self.push(level, std::slice::from_ref(&s));
     }
   }
 
-  /// A shape slot filled in later with [`Self::fill`], to draw something below content laid out after it.
-  fn reserve(&mut self) -> usize {
-    self.shape(Shape::rect(Rect::new(0.0, 0.0, 0.0, 0.0), [0.0; 4]));
-    self.scene.shapes.len() - 1
+  /// Appends `shapes` to one level, extending the current shapes command (or starting one).
+  fn push(&mut self, level: usize, shapes: &[Shape]) {
+    if shapes.is_empty() {
+      return;
+    }
+    if level == 0 {
+      let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+      for r in shapes.iter().map(Shape::bounds).filter(finite) {
+        b = [
+          b[0].min(r.origin.x),
+          b[1].min(r.origin.y),
+          b[2].max(r.right()),
+          b[3].max(r.bottom()),
+        ];
+      }
+      if b[0] <= b[2] {
+        self.scene.bounds = union(self.scene.bounds, Rect::new(b[0], b[1], b[2] - b[0], b[3] - b[1]));
+      }
+    }
+    if !matches!(self.scene.cmds.last(), Some(Cmd::Shapes(_))) {
+      let ranges = std::array::from_fn(|l| {
+        let n = self.scene.shapes[l].len() as u32;
+        n..n
+      });
+      self.scene.cmds.push(Cmd::Shapes(ranges));
+    }
+    self.scene.shapes[level].extend_from_slice(shapes);
+    if let Some(Cmd::Shapes(ranges)) = self.scene.cmds.last_mut() {
+      ranges[level].end = self.scene.shapes[level].len() as u32;
+    }
   }
 
-  fn fill(&mut self, slot: usize, s: Shape) {
+  /// A shape slot at every level, filled in later with [`Self::fill`], to draw something below content laid out
+  /// after it.
+  fn reserve(&mut self) -> [usize; LEVELS] {
+    self.shape(Shape::rect(Rect::new(0.0, 0.0, 0.0, 0.0), [0.0; 4]));
+    std::array::from_fn(|l| self.scene.shapes[l].len() - 1)
+  }
+
+  fn fill(&mut self, slots: [usize; LEVELS], s: Shape) {
     self.scene.bounds = union(self.scene.bounds, s.bounds());
-    self.scene.shapes[slot] = s;
+    for (level, slot) in slots.into_iter().enumerate() {
+      self.scene.shapes[level][slot] = s;
+    }
   }
 
   fn text(&mut self, buffer: Buffer, origin: Point, size: Size) {
@@ -418,28 +477,50 @@ impl Builder<'_> {
     }
   }
 
+  /// Strokes at full detail and simplified per coarse level; highlighters only at full detail.
   fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point, block: Option<BlockId>) {
-    let mut out = Vec::new();
+    let (mut out, mut curve) = (Vec::new(), Vec::new());
+    let mut simple: [Vec<oxnote_core::InkPoint>; LEVELS] = Default::default();
     for stroke in &ink.strokes {
+      let points = shape::stroke_points(stroke, &mut curve);
       out.clear();
-      shape::expand_stroke(stroke, offset, &mut out);
+      shape::expand_points(stroke, points, offset, &mut out);
       let highlighter = stroke.tool == InkTool::Highlighter;
-      let len = |s: &Scene| if highlighter { s.highlighter.len() } else { s.shapes.len() } as u32;
-      let start = len(&self.scene);
-      for s in out.drain(..) {
-        if highlighter {
+      let mut ranges: [Range<u32>; LEVELS] = Default::default();
+      if highlighter {
+        let start = self.scene.highlighter.len() as u32;
+        for s in out.drain(..) {
           self.scene.bounds = union(self.scene.bounds, s.bounds());
           self.scene.highlighter.push(s);
-        } else {
-          self.shape(s);
+        }
+        ranges[0] = start..self.scene.highlighter.len() as u32;
+      } else {
+        for (level, range) in ranges.iter_mut().enumerate() {
+          if level > 0 {
+            // each level from the one before: the same result bound, over far fewer points
+            let [.., finer, coarse] = &mut simple[..=level] else {
+              unreachable!()
+            };
+            let (finer, finer_tolerance) = if level == 1 {
+              (points, 0.0)
+            } else {
+              (&finer[..], DETAIL_TOLERANCE_PT[level - 2])
+            };
+            detail::coarsen(points, finer, finer_tolerance, DETAIL_TOLERANCE_PT[level - 1], coarse);
+            out.clear();
+            shape::expand_points(stroke, coarse, offset, &mut out);
+          }
+          crate::owners::link_strokes(&mut out);
+          let start = self.scene.shapes[level].len() as u32;
+          self.push(level, &out);
+          *range = start..self.scene.shapes[level].len() as u32;
         }
       }
       if let Some(block) = block {
-        let range = start..len(&self.scene);
         self
           .scene
           .strokes
-          .insert((block, stroke.id), StrokeShapes { highlighter, range });
+          .insert((block, stroke.id), StrokeShapes { highlighter, ranges });
       }
     }
   }
@@ -1120,7 +1201,7 @@ mod tests {
     assert!((baseline(time) - header::DATE_BASELINE).abs() < 1e-3);
     // the time is set apart from the date's end
     assert!((time.origin.x - (date.origin.x + date.size.width + header::TIME_GAP)).abs() < 1e-3);
-    let rule = scene.shapes[0].bounds();
+    let rule = scene.shapes[0][0].bounds();
     assert_eq!(
       rule.origin,
       Point::new(header::LEFT - header::RULE_LEAD, header::RULE_Y)
@@ -1146,11 +1227,11 @@ mod tests {
     // no created time: title and rule only, no date line; no title: no header at all
     p.created_ms = None;
     let scene = build(&p, &nb);
-    assert_eq!((scene.texts.len(), scene.shapes.len()), (2, 1));
+    assert_eq!((scene.texts.len(), scene.shapes[0].len()), (2, 1));
     assert_eq!(scene.texts[1].buffer.lines[0].text(), "body");
     p.title = "  ".into();
     let scene = build(&p, &nb);
-    assert_eq!((scene.texts.len(), scene.shapes.len()), (1, 0));
+    assert_eq!((scene.texts.len(), scene.shapes[0].len()), (1, 0));
   }
 
   #[test]
@@ -1335,14 +1416,13 @@ mod tests {
     assert_eq!(origins[0], Point::new(CELL_PADDING, CELL_PADDING));
     assert_eq!(origins[1], Point::new(50.0 + CELL_PADDING, CELL_PADDING));
     assert!((origins[2].y - (row + CELL_PADDING)).abs() < 0.01);
-    let bg = scene
-      .shapes
+    let bg = scene.shapes[0]
       .iter()
       .find(|s| s.color == [1.0, 0.0, 0.0, 1.0])
       .expect("cell background");
     assert_eq!(bg.kind, crate::shape::KIND_BOX);
     // 3 horizontal and 3 vertical rules
-    let rules = scene.shapes.iter().filter(|s| s.ra == BORDER_WIDTH * 0.5).count();
+    let rules = scene.shapes[0].iter().filter(|s| s.ra == BORDER_WIDTH * 0.5).count();
     assert_eq!(rules, 6);
     let b = scene.bounds.unwrap();
     assert!(
@@ -1443,8 +1523,8 @@ mod tests {
       &page(vec![Block::new(Point::new(20.0, 20.0), BlockContent::Ink(ink))]),
       &Notebook::new("t"),
     );
-    assert_eq!((scene.shapes.len(), scene.highlighter.len()), (1, 1));
-    assert_eq!(scene.cmds, vec![Cmd::Shapes(0..1)]);
+    assert_eq!((scene.shapes[0].len(), scene.highlighter.len()), (1, 1));
+    assert_eq!(scene.cmds, vec![Cmd::Shapes([0..1, 0..1, 0..1])]);
     assert_eq!(scene.bounds, Some(Rect::new(15.0, 15.0, 60.0, 36.0)));
   }
 
@@ -1472,27 +1552,32 @@ mod tests {
       r(0),
       StrokeShapes {
         highlighter: false,
-        range: 0..3
+        ranges: [0..3, 0..1, 0..1]
       }
     );
     assert_eq!(
       r(1),
       StrokeShapes {
         highlighter: true,
-        range: 0..2
+        ranges: [0..2, 0..0, 0..0]
       }
     );
     assert_eq!(
       r(2),
       StrokeShapes {
         highlighter: false,
-        range: 3..4
+        ranges: [3..4, 1..2, 1..2]
       }
     );
     assert_eq!(scene.ink_origins[&id], Point::new(7.0, 9.0));
     let mut expected = Vec::new();
     shape::expand_stroke(&strokes[2], Point::new(7.0, 9.0), &mut expected);
-    assert_eq!(scene.shapes[3..4], expected[..]);
+    assert_eq!(scene.shapes[0][3..4], expected[..]);
+    // 3 pt long: a segment at 2 pt, a dot at 8 pt
+    assert_eq!(scene.shapes[1][0].a, [7.0, 9.0]);
+    assert_eq!(scene.shapes[1][0].b, [10.0, 9.0]);
+    assert_eq!(scene.shapes[2][0].a, scene.shapes[2][0].b);
+    assert_eq!(scene.shapes[1][1..2], expected[..]);
   }
 
   #[test]
@@ -1527,6 +1612,85 @@ mod tests {
       && inner.bottom() <= outer.bottom()
   }
 
+  /// Coarse levels simplify ink only: the header rule, a table's cell background (reserved before the cell's own ink)
+  /// and borders are in every level, in the same commands and order.
+  #[test]
+  fn non_ink_shapes_in_every_level() {
+    let blue = Color::rgb(0, 0, 255);
+    let ink = |y: f32| InkContent {
+      strokes: (0..3)
+        .map(|j| Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Pen,
+          color: blue,
+          width: 1.0,
+          fit_to_curve: j == 1,
+          points: (0..200)
+            .map(|i| InkPoint::new(i as f32 * 0.5, y + j as f32 * 15.0 + (i as f32 * 0.2).sin() * 4.0))
+            .collect(),
+        })
+        .collect(),
+    };
+    let table = Table {
+      borders: true,
+      column_widths: vec![120.0, 80.0],
+      rows: vec![TableRow {
+        cells: vec![
+          TableCell {
+            background: Some(Color::rgb(255, 0, 0)),
+            items: vec![TextItem::Ink(ink(0.0))],
+            ..Default::default()
+          },
+          TableCell {
+            items: vec![para("x")],
+            ..Default::default()
+          },
+        ],
+        ..Default::default()
+      }],
+      ..Default::default()
+    };
+    let mut p = page(vec![
+      Block::new(Point::new(0.0, 60.0), BlockContent::Ink(ink(0.0))),
+      text_block(0.0, 120.0, Some(200.0), vec![TextItem::Table(table)]),
+      Block::new(Point::new(0.0, 300.0), BlockContent::Ink(ink(0.0))),
+    ]);
+    p.title = "levels".into();
+    let scene = build(&p, &Notebook::new("t"));
+    let is_ink = |s: &Shape| s.color == rgba(blue);
+    let non_ink = |level: usize| -> Vec<Vec<Shape>> {
+      scene
+        .cmds
+        .iter()
+        .filter_map(|c| match c {
+          Cmd::Shapes(r) => Some(r[level].clone()),
+          _ => None,
+        })
+        .map(|r| {
+          scene.shapes[level][r.start as usize..r.end as usize]
+            .iter()
+            .filter(|s| !is_ink(s))
+            .copied()
+            .collect()
+        })
+        .collect()
+    };
+    let full = non_ink(0);
+    // rule; cell background then 2 + 3 borders
+    assert_eq!(full.iter().map(Vec::len).sum::<usize>(), 7, "{full:?}");
+    assert!(full.iter().flatten().any(|s| s.color == [1.0, 0.0, 0.0, 1.0]));
+    for level in 1..LEVELS {
+      assert_eq!(non_ink(level), full, "level {level}");
+      let count = |l: usize| scene.shapes[l].iter().filter(|s| is_ink(s)).count();
+      assert!(
+        count(level) * 4 < count(0),
+        "level {level}: {} of {} ink shapes",
+        count(level),
+        count(0)
+      );
+    }
+  }
+
   #[test]
   fn runs_cover_range_in_order() {
     let points: Vec<InkPoint> = (0..2600)
@@ -1545,27 +1709,30 @@ mod tests {
     let mut p = page(vec![Block::new(Point::new(5.0, 5.0), BlockContent::Ink(ink))]);
     p.title = "runs".into();
     let scene = build(&p, &Notebook::new("t"));
-    assert_eq!(scene.runs.len(), scene.cmds.len());
     let mut shape_cmds = 0;
-    for (cmd, runs) in scene.cmds.iter().zip(&scene.runs) {
-      let Cmd::Shapes(range) = cmd else {
-        assert!(runs.is_empty());
-        continue;
-      };
-      shape_cmds += 1;
-      let mut next = range.start;
-      for (r, bounds) in runs {
-        assert_eq!(r.start, next, "runs tile the range in order");
-        assert!(r.end > r.start && r.end - r.start <= RUN_SHAPES);
-        for s in &scene.shapes[r.start as usize..r.end as usize] {
-          assert!(contains(*bounds, s.bounds()), "run bounds contain every shape");
+    for level in 0..LEVELS {
+      assert_eq!(scene.runs[level].len(), scene.cmds.len());
+      for (cmd, runs) in scene.cmds.iter().zip(&scene.runs[level]) {
+        let Cmd::Shapes(ranges) = cmd else {
+          assert!(runs.is_empty());
+          continue;
+        };
+        shape_cmds += 1;
+        let range = &ranges[level];
+        let mut next = range.start;
+        for (r, bounds) in runs {
+          assert_eq!(r.start, next, "runs tile the range in order");
+          assert!(r.end > r.start && r.end - r.start <= RUN_SHAPES);
+          for s in &scene.shapes[level][r.start as usize..r.end as usize] {
+            assert!(contains(*bounds, s.bounds()), "run bounds contain every shape");
+          }
+          next = r.end;
         }
-        next = r.end;
+        assert_eq!(next, range.end);
       }
-      assert_eq!(next, range.end);
     }
-    assert!(shape_cmds >= 1);
-    let longest = scene.runs.iter().map(Vec::len).max().unwrap();
+    assert!(shape_cmds >= LEVELS);
+    let longest = scene.runs[0].iter().map(Vec::len).max().unwrap();
     assert_eq!(longest, 3, "2 599 segments make three runs");
   }
 

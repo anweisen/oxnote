@@ -169,6 +169,27 @@ the baseline (plain +12 %); large-page write p95 <= small-page p95 x 1.2 + 2 ms,
 (debug llvmpipe in CI: small p95 56.21 ms, large 58.82 ms; the unchanged canvas fails it with 123.19 ms against a
 79.28 ms budget). Still open: the whole-page view (72.62 ms, level of detail, M10 Task 8) and lasso/drag (M10 Task 9).
 
+After level of detail (2026-12-17, M10 Task 8; same machine, fixture and method): the page preparer builds two
+coarse copies of the page's shapes with each non-highlighter stroke simplified (Douglas-Peucker on the drawn polyline,
+fit-to-curve curve included, at 2 and 8 pt; a stroke whose points all lie within the tolerance of its first point
+becomes one dot; `oxnote-canvas/src/detail.rs`); every other shape is copied in order. A frame draws the coarsest level
+whose tolerance is at most 0.5 px, so views at 25 % zoom or more draw full detail (all committed goldens
+byte-identical) and the synthetic whole page (zoom 0.040) draws the 8 pt level. Coverage windows of a level are built
+the first time it is drawn. Ink is linked for coverage while the page is prepared, and highlighters have their own
+buffer, so upload copies no shapes.
+
+| Variant | Upload (ms) | Full page mean / p95 (ms) | Zoom 100 % mean / p95 (ms) | Write 100 % mean / p95 (ms) | Lasso 100 % mean / p95 (ms) |
+|---|---|---|---|---|---|
+| Plain (2 487 406 segs) | 133 | 3.63 / 4.37 | 2.33 / 2.50 | 0.42 / 0.56 | 0.41 / 0.55 |
+| Fit-to-curve (3 753 774 segs) | 294 | 4.74 / 4.86 | 3.54 / 3.67 | 0.38 / 0.46 | 0.41 / 0.56 |
+
+Budgets: full page mean <= 37.7 ms met for both variants (72.62 -> 3.63 ms, 116.49 -> 4.74 ms); zoom 100 % within
+5 % of Task 7 (-1 %, -2 %); upload plain 133 ms against 132.5 ms (1.25 x 106 ms), at the limit (Task 7's canvas
+measured 119-120 ms in the same session, +11 %); fit-to-curve 294 ms is below the baseline. Goldens
+`coarse_full_page` (8 pt level) and `coarse_top` (2 pt level, a 2 000-stroke page) stay within a mean channel
+difference of 0.08 and 0.35 of full detail (largest 32 and 57 of 255).
+This answers the open bench note of M15-1 (fit-to-curve full page 116 ms, 100 % 13.7 ms in M9): 4.74 ms and 3.54 ms.
+
 ### M10-5 Pen data check on Windows
 
 Status: done (checked with the user on Windows 2026-12-07, release `2e51a72`).
