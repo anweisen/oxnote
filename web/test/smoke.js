@@ -511,16 +511,36 @@ server.listen(0, async () => {
 
     // zooming fast floods the worker: tiles in flight stay capped, the page keeps answering, the PDF is drawn after
     await zoomToPdf(page);
+    // sample synchronously at every worker tile dispatch so a fast worker or slow IPC cannot miss the peak (and any
+    // momentary overshoot above the cap is caught too)
+    await page.evaluate(() => {
+      const orig = Worker.prototype.postMessage;
+      window.__tilePeak = 0;
+      window.__restorePostMessage = () => {
+        Worker.prototype.postMessage = orig;
+      };
+      Worker.prototype.postMessage = function (msg, ...rest) {
+        if (msg && msg.type === "render") {
+          window.__tilePeak = Math.max(window.__tilePeak, window.oxnote.tilesInFlight());
+        }
+        return orig.call(this, msg, ...rest);
+      };
+    });
     let most = 0;
-    for (let i = 0; i < 12; i++) {
-      await wheelZoom(page, 0.3 + 0.04 * i, 0.5, i % 2 ? 100 : -220);
-      // let the zoom animation advance and a frame queue tiles for the new scale
-      await page.waitForTimeout(40);
-      const inFlight = await page.evaluate(async () => {
-        await new Promise(requestAnimationFrame);
-        return window.oxnote.tilesInFlight();
+    try {
+      for (let i = 0; i < 12; i++) {
+        await wheelZoom(page, 0.3 + 0.04 * i, 0.5, i % 2 ? 100 : -220);
+        // let the zoom animation advance and a frame queue tiles for the new scale
+        await page.waitForTimeout(40);
+      }
+      await still(page);
+      most = await page.evaluate(() => Math.max(window.__tilePeak, window.oxnote.tilesInFlight()));
+    } finally {
+      await page.evaluate(() => {
+        window.__restorePostMessage?.();
+        delete window.__restorePostMessage;
+        delete window.__tilePeak;
       });
-      most = Math.max(most, inFlight);
     }
     check(most > 0 && most <= 16, `PDF tiles in flight stay capped while zooming (at most ${most})`);
     const t0 = Date.now();
