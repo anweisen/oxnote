@@ -62,6 +62,9 @@ pub enum StoreError {
   InvalidOp(String),
   #[error("this device's log cannot be read right now, edits are paused until it can")]
   OwnLogUnreadable,
+  /// Opened with [`Store::open_read_only`]: another process writes this notebook as this device.
+  #[error("read-only: another oxnote window or command is writing this notebook as this device")]
+  ReadOnly,
   /// A file of the local snapshot cache is missing or damaged (the store rebuilds from the logs where it can).
   #[error("snapshot cache: {0}")]
   Cache(String),
@@ -303,6 +306,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   read_failures: Mutex<Vec<Warning>>,
   /// A page this process moved out did not read back: the next rebuild keeps every page in memory.
   staged_damaged: AtomicBool,
+  /// Writes neither the log nor the cache ([`Store::open_read_only`]).
+  read_only: bool,
 }
 
 /// The snapshot cache plus this process's own folder for pages moved out of memory, `v4/<device>/staged/<time>-<id>`:
@@ -442,7 +447,7 @@ impl<S: Storage> Store<S> {
 
   /// Open an existing notebook as `device` (the device whose log new operations go to) by replaying every log.
   pub fn open(storage: S, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, None, device)
+    Self::open_inner(storage, None, device, false)
   }
 }
 
@@ -450,18 +455,32 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// [`Store::open`] with a snapshot cache: starts from a usable snapshot in `cache` (this device's first) and
   /// applies what came after it.
   pub fn open_with_cache(storage: S, cache: C, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, Some(cache), device)
+    Self::open_inner(storage, Some(cache), device, false)
   }
 
   /// [`Store::open_with_cache`], or without a cache (every page stays in memory) for `None`.
   pub fn open_with_optional_cache(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, cache, device)
+    Self::open_inner(storage, cache, device, false)
   }
 
-  fn open_inner(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
+  /// [`Store::open_with_optional_cache`] for a process that must not write as `device` because another one does: it
+  /// reads the cache but writes neither the cache nor the log (edits fail with [`StoreError::ReadOnly`]); changed
+  /// pages stay in memory instead of moving to the cache.
+  pub fn open_read_only(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
+    Self::open_inner(storage, cache, device, true)
+  }
+
+  pub fn is_read_only(&self) -> bool {
+    self.read_only
+  }
+
+  fn open_inner(storage: S, cache: Option<C>, device: Uuid, read_only: bool) -> Result<Self, StoreError> {
     let notebook = notebook_id_in(&storage)?;
     let mut store = Self::empty(storage, cache, notebook, device);
-    store.remove_stale_staged();
+    store.read_only = read_only;
+    if !read_only {
+      store.remove_stale_staged();
+    }
     if store.load_snapshot()? {
       let new = store.read_new()?;
       if new.iter().any(|(k, _, _)| store.last.is_some_and(|last| *k <= last)) {
@@ -517,6 +536,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       pages,
       read_failures: self.read_failures,
       staged_damaged: AtomicBool::new(false),
+      read_only: self.read_only,
     }
   }
 
@@ -554,6 +574,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       },
       read_failures: Mutex::new(Vec::new()),
       staged_damaged: AtomicBool::new(false),
+      read_only: false,
     }
   }
 
@@ -840,9 +861,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   /// Whether [`Store::write_snapshot`] would write anything: the snapshot is missing, older than what was applied,
-  /// or pages changed since. Always false without a cache.
+  /// or pages changed since. Always false without a cache or when read-only.
   pub fn needs_snapshot(&self) -> bool {
-    self.cache.is_some() && (self.pages.stale || !self.pages.dirty.is_empty() || !self.pages.staged.is_empty())
+    self.cache.is_some()
+      && !self.read_only
+      && (self.pages.stale || !self.pages.dirty.is_empty() || !self.pages.staged.is_empty())
   }
 
   /// The cache file of a page that is not in memory and its expected hash, to read and decode it elsewhere (another
@@ -927,6 +950,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
   /// Ink is canonicalized first ([`Op::canonicalize_ink`]): the store keeps points on a fixed grid.
   pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
+    if self.read_only {
+      return Err(StoreError::ReadOnly);
+    }
     if !self.writable() {
       return Err(StoreError::OwnLogUnreadable);
     }
@@ -1014,6 +1040,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Store asset bytes under their hash (no-op if present) and return the hash. Register the metadata with an
   /// [`Op::AddAsset`].
   pub fn put_asset(&mut self, data: &[u8]) -> Result<ContentHash, StoreError> {
+    if self.read_only {
+      return Err(StoreError::ReadOnly);
+    }
     let hash = ContentHash::of(data);
     let dest = asset_path(&hash);
     if self.storage.len(&dest).map_err(io_err(&dest))? == Some(data.len() as u64) {
@@ -1186,6 +1215,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       .pages
       .keys()
       .filter(|p| Some(**p) != self.pages.pinned)
+      // a read-only store keeps changed pages: moving them out would write the cache
+      .filter(|p| !(self.read_only && self.pages.dirty.contains(*p)))
       .map(|p| (self.pages.lru.get(p).copied().unwrap_or(0), *p))
       .collect();
     order.sort_unstable();
@@ -1259,7 +1290,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// when the store has no cache. Copy-on-write: new page and blocks files first, `index.bin` last, then the files
   /// the new index no longer names are removed, so a crash at any point leaves a usable snapshot.
   pub fn write_snapshot(&mut self) -> Result<bool, StoreError> {
-    if self.cache.is_none() {
+    if self.cache.is_none() || self.read_only {
       return Ok(false);
     }
     if self.rebuilding_on_cache_error(Self::write_snapshot_inner)?.1 {

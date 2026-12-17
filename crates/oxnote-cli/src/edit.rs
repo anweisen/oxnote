@@ -27,7 +27,7 @@ pub fn insert_pdf(notebook: &Path, pdf: &Path, page: &str, at: Point, device: Op
   }
   let bytes = std::fs::read(pdf).with_context(|| format!("reading {}", pdf.display()))?;
   let device = device::device_id(device)?;
-  let store = source::open_store(notebook, cache, device)?;
+  let (store, _lock) = source::open_writer(notebook, cache, device)?;
   let target = render::find_page(&store.index(), page)?.id;
   let mut editor = Editor::new(store);
   editor.tick(now_ms())?;

@@ -736,3 +736,43 @@ fn large_notebook_with_damaged_staged_files_keeps_working() {
   assert_eq!(b.materialize().unwrap(), a.notebook());
   assert_eq!(b.materialize().unwrap(), a.notebook());
 }
+
+/// A second process on a device another one writes (M14-1 Task 4 review P2): it reads the cache but never writes it
+/// or the log.
+#[test]
+fn read_only_store_never_writes() {
+  let mut a = replica(device(1));
+  let pages = ink_pages(&mut a, 6);
+  a.write_snapshot().unwrap();
+  // newer than the snapshot, so the reader's pages differ from their files
+  a.apply(vec![add_stroke(pages[2].1, 70.0)], 2).unwrap();
+  let mut cache = a.cache().unwrap().clone();
+  cache.put(
+    &format!("v4/{}/staged/1-{}/x.bin", device(9), Uuid::new_v4().simple()),
+    b"old".to_vec(),
+  );
+  let (files, log) = (cache.files().clone(), a.storage().files().clone());
+
+  let mut ro = Store::open_read_only(a.storage().clone(), Some(Faulty::over(cache)), device(1)).unwrap();
+  assert!(ro.is_read_only());
+  ro.set_page_cache_budget(0);
+  ro.set_page_cache_limit(1);
+  for (p, _) in &pages {
+    ro.pin_page(Some(*p)).unwrap();
+  }
+  assert_eq!(ro.materialize().unwrap(), a.notebook());
+  assert!(matches!(
+    ro.apply(vec![add_stroke(pages[0].1, 80.0)], 3),
+    Err(oxnote_store::StoreError::ReadOnly)
+  ));
+  assert!(ro.put_asset(b"new").is_err());
+  assert!(!ro.write_snapshot().unwrap());
+  assert_eq!(ro.cache().unwrap().inner.files(), &files, "the cache is untouched");
+  assert_eq!(ro.storage().files(), &log, "the log is untouched");
+  // what another process writes still shows
+  a.apply(vec![add_stroke(pages[3].1, 90.0)], 4).unwrap();
+  copy_files(a.storage(), ro.storage_mut());
+  assert_eq!(ro.refresh().unwrap(), 1);
+  assert_eq!(ro.materialize().unwrap(), a.notebook());
+  assert_eq!(ro.cache().unwrap().inner.files(), &files);
+}

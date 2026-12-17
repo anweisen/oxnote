@@ -1,8 +1,9 @@
 //! Per-installation state kept outside the notebooks: the device id (it names this device's log folder in every
 //! notebook) and the snapshot cache directory. Shared by the CLI and the apps, so they write as the same device.
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oxnote_core::NotebookId;
 use uuid::Uuid;
@@ -50,4 +51,71 @@ pub fn device_id() -> io::Result<Uuid> {
   }
   std::fs::write(&path, format!("{id}\n"))?;
   Ok(id)
+}
+
+/// One writer per device and notebook: two processes appending to one device's log reuse sequence numbers and one
+/// copy is dropped on replay. Held (an exclusive lock on `<device>.lock` in the notebook's snapshot cache folder) for
+/// as long as a process may write; released on drop or when the process ends.
+pub struct WriterLock {
+  _file: File,
+}
+
+impl WriterLock {
+  /// The lock of `device` in the cache folder `dir` (created if missing); `Ok(None)` while another process holds it.
+  pub fn acquire(dir: &Path, device: Uuid) -> io::Result<Option<Self>> {
+    std::fs::create_dir_all(dir)?;
+    let file = OpenOptions::new()
+      .create(true)
+      .truncate(false)
+      .write(true)
+      .open(dir.join(format!("{device}.lock")))?;
+    match file.try_lock() {
+      Ok(()) => Ok(Some(Self { _file: file })),
+      Err(TryLockError::WouldBlock) => Ok(None),
+      Err(TryLockError::Error(e)) => Err(e),
+    }
+  }
+
+  /// Whether another process holds the lock of `device` in `dir` right now (without keeping it).
+  pub fn held_elsewhere(dir: &Path, device: Uuid) -> bool {
+    dir.join(format!("{device}.lock")).is_file() && matches!(Self::acquire(dir, device), Ok(None))
+  }
+
+  /// Whether another process holds the lock of any device in `dir`: a reader then leaves the cache alone.
+  pub fn any_held_elsewhere(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+      return false;
+    };
+    entries.flatten().any(|e| {
+      let name = e.file_name();
+      let device = name
+        .to_str()
+        .and_then(|n| n.strip_suffix(".lock"))
+        .and_then(|d| Uuid::parse_str(d).ok());
+      device.is_some_and(|d| Self::held_elsewhere(dir, d))
+    })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn one_writer_per_device() {
+    let dir = std::env::temp_dir().join(format!("oxnote-lock-{}", Uuid::new_v4().simple()));
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    assert!(!WriterLock::held_elsewhere(&dir, a));
+    let held = WriterLock::acquire(&dir, a).unwrap().expect("free");
+    assert!(WriterLock::acquire(&dir, a).unwrap().is_none(), "taken");
+    assert!(WriterLock::held_elsewhere(&dir, a) && WriterLock::any_held_elsewhere(&dir));
+    assert!(
+      WriterLock::acquire(&dir, b).unwrap().is_some(),
+      "another device writes on its own"
+    );
+    drop(held);
+    assert!(!WriterLock::held_elsewhere(&dir, a) && !WriterLock::any_held_elsewhere(&dir));
+    assert!(WriterLock::acquire(&dir, a).unwrap().is_some(), "free again");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
 }

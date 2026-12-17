@@ -304,8 +304,14 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     `oxnote_store::local::snapshot_dir(notebook)` (if creating/writing the local cache directory fails, log a warning
     and continue uncached instead of failing open!). On cold open (`store.needs_snapshot()`), `load.rs` calls
     `store.write_snapshot()` on the background load thread so every later open is warm; edits flush incrementally on
-    page switch, idle timer, and window close ONLY when `store.needs_snapshot()` is true (no synchronous `fsync` on
-    clean switches!).
+    page switch, idle timer (5 s without an edit), opening another notebook and window close ONLY when
+    `store.needs_snapshot()` is true (no synchronous `fsync` on clean switches!); before the notebook goes, the open
+    text box is written (M14-2). The desktop store keeps at most 3 pages (`Store::set_page_cache_limit(3)`: the open
+    page and its two neighbours) besides the 32 MiB byte budget.
+  - **One writer per device and notebook (M14-3):** a writing process holds `oxnote_store::local::WriterLock`, an
+    exclusive std `File::try_lock` on `<device>.lock` in the notebook's snapshot cache folder. A second desktop window
+    opens with `Store::open_read_only` (reads the cache, writes neither cache nor log, edits refused with a notice);
+    `oxnote insert-pdf` fails while the lock is held; reading CLI commands open read-only while any writer holds a lock.
   - `Viewer::rebuild_tree()` calls `doc.editor.index()` (< 100 KiB, < 0.1 ms) instead of cloning a 711 MiB `Notebook`.
   - **Background neighbour page prefetch:** after the active page `i` finishes uploading, desktop reads and decodes
     `pages/<id>.<hash16>.bin` for `pages[i + 1]` (and `pages[i - 1]` if `i > 0`) on `cx.background_executor()` and

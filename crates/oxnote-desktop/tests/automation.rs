@@ -91,9 +91,14 @@ impl App {
   }
 
   fn start_with(dir: &Path, args: &[&str]) -> App {
+    App::start_env(dir, args, &[])
+  }
+
+  fn start_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> App {
     let info = dir.join("automation.json");
     let child = Command::new(env!("CARGO_BIN_EXE_oxnote-desktop"))
       .args(args)
+      .envs(env.iter().copied())
       .arg("--automation")
       .arg(&info)
       .env("XDG_CONFIG_HOME", dir.join("config"))
@@ -1266,4 +1271,119 @@ fn memory_and_scroll_budget() {
 #[ignore = "full 24-page memory and scroll benchmark: run in release with --include-ignored --nocapture"]
 fn memory_and_scroll_full() {
   let (_walk, _peak, _steady) = run_memory_and_scroll("mem-full", true);
+}
+
+/// Whether `text` is anywhere in the notebook folder's content.
+fn has_text(notebook: &Path, text: &str) -> bool {
+  let store = Store::open(FsStorage::new(notebook), Uuid::new_v4()).unwrap();
+  serde_json::to_string(&store.notebook()).unwrap().contains(text)
+}
+
+/// M14-1 Task 4 review P1: a text box is written after a 500 ms pause; closing the window or opening another notebook
+/// sooner lost it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn typed_text_survives_quit_and_opening_another_notebook() {
+  let dir = TempDir::new("text-close");
+  let notebook = fixture_notebook(&dir);
+  let other_dir = dir.join("other");
+  std::fs::create_dir_all(&other_dir).unwrap();
+  let other = fixture_notebook(&other_dir);
+
+  let (mut app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "typed right before quitting"}));
+  c.ok(json!({"cmd": "quit"}));
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+  assert!(has_text(&notebook, "typed right before quitting"));
+
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 700.0, "text": "typed right before switching"}));
+  c.ok(json!({"cmd": "open", "path": other}));
+  stop(app, c);
+  assert!(has_text(&notebook, "typed right before switching"));
+}
+
+/// This installation's snapshot index of `notebook` (written by the app started with `dir`).
+fn snapshot_index(dir: &Path, notebook: &Path) -> PathBuf {
+  let device = std::fs::read_to_string(dir.join("config/oxnote/device-id")).unwrap();
+  let header: Value = serde_json::from_slice(&std::fs::read(notebook.join("oxnote.json")).unwrap()).unwrap();
+  dir
+    .join("cache/oxnote/snapshots")
+    .join(header["notebook"].as_str().unwrap())
+    .join(format!("v4/{}/index.bin", device.trim()))
+}
+
+/// M14-1 Task 4 review M4: after an edit, a page switch, opening another notebook and quitting each write the
+/// snapshot (no idle write in between: its delay is an hour here).
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn edits_reach_the_snapshot_on_switch_replace_and_quit() {
+  let dir = TempDir::new("flush");
+  let notebook = synthetic_memory_notebook(&dir, false);
+  let other = fixture_notebook(&dir);
+  let env = [("OXNOTE_IDLE_FLUSH_MS", "3600000")];
+  let start = |c_dir: &Path| {
+    let mut app = App::start_env(c_dir, &["--readback"], &env);
+    let (port, token) = app.info();
+    let mut c = Client::connect(port, ANSWER).unwrap();
+    c.ok(json!({"token": token}));
+    c.ok(json!({"cmd": "open", "path": notebook}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    (app, c)
+  };
+  let (app, mut c) = start(&dir);
+  let index = snapshot_index(&dir, &notebook);
+  let read = || std::fs::read(&index).unwrap();
+  let cold = read();
+
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(read(), cold, "a stroke alone writes no snapshot");
+  c.ok(json!({"cmd": "page", "index": 1}));
+  let switched = read();
+  assert_ne!(switched, cold, "page switch");
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "page", "index": 2}));
+  assert_eq!(read(), switched, "a clean switch writes nothing");
+
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "open", "path": other}));
+  let replaced = read();
+  assert_ne!(replaced, switched, "another notebook opened");
+  stop(app, c);
+
+  let (mut app, mut c) = start(&dir);
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let reopened = read();
+  c.ok(json!({"cmd": "quit"}));
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+  assert_ne!(read(), reopened, "quit");
+}
+
+/// M14-1 Task 4 review M2: a long session on one page reaches the snapshot without a switch or a quit.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn edits_reach_the_snapshot_after_an_idle_pause() {
+  let dir = TempDir::new("idle-flush");
+  let notebook = fixture_notebook(&dir);
+  let mut app = App::start_env(&dir, &["--readback"], &[("OXNOTE_IDLE_FLUSH_MS", "300")]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let index = snapshot_index(&dir, &notebook);
+  let before = std::fs::read(&index).unwrap();
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let started = Instant::now();
+  while std::fs::read(&index).unwrap() == before {
+    assert!(started.elapsed() < Duration::from_secs(20), "no idle snapshot write");
+    std::thread::sleep(Duration::from_millis(100));
+  }
+  stop(app, c);
 }

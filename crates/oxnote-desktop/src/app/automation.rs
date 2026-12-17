@@ -177,6 +177,14 @@ impl Viewer {
         self.wheel(delta, (x, y), ctrl, shift, window, cx);
         Response::ok()
       }
+      Request::Type { x, y, text } => match self.refuse_paused(cx) {
+        true => Response::err(self.status.clone()),
+        false => {
+          self.edit(cx, |e| e.text_click(oxnote_core::Point::new(x, y)));
+          self.write(cx, |e| e.text_insert(&text));
+          Response::ok()
+        }
+      },
       Request::State => self.auto_state(),
       Request::WaitIdle => {
         if let Some(a) = &mut self.automation {

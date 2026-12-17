@@ -47,6 +47,12 @@ pub enum Request {
     #[serde(default)]
     shift: bool,
   },
+  /// Opens the text box at page point (`x`, `y`) (a new one where there is none) and types `text` into it.
+  Type {
+    x: f32,
+    y: f32,
+    text: String,
+  },
   State,
   WaitIdle,
   Screenshot {

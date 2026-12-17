@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use oxnote_core::{AssetSource, ContentHash};
 use oxnote_editor::Editor;
+use oxnote_store::local::WriterLock;
 use oxnote_store::{FsStorage, Store, asset_path, notebook_id_in};
 use uuid::Uuid;
 
@@ -20,6 +21,8 @@ pub struct Loaded {
   /// Shared with the page-prepare worker.
   pub assets: Box<dyn AssetSource + Send + Sync>,
   pub warnings: Vec<String>,
+  /// Held while the notebook is open for writing.
+  pub lock: Option<WriterLock>,
 }
 
 /// Asset bytes straight from a notebook folder. Assets are immutable files named by their hash, so this reader can
@@ -61,23 +64,37 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
   let loaded = Loaded {
     warnings: import.warnings.iter().map(ToString::to_string).collect(),
     assets: Box::new(import.assets),
+    lock: None,
   };
   Ok((loaded, Editor::without_store_owned(import.notebook)))
 }
 
 /// Opens the notebook folder `path` with its snapshot cache in `cache` (none if `None` or if the folder cannot be
-/// created: a warning, never a failure). A cold open writes the snapshot, so the next open is warm.
+/// created: a warning, never a failure). A cold open writes the snapshot, so the next open is warm. While another
+/// process writes the notebook as `device` (the [`WriterLock`] in the cache folder), it opens read-only.
 fn open_store(path: &Path, cache: Option<PathBuf>, device: Uuid) -> Result<(Loaded, NotebookEditor)> {
   let mut warnings = Vec::new();
-  let cache = cache.and_then(|dir| match std::fs::create_dir_all(&dir) {
-    Ok(()) => Some(FsStorage::new(dir)),
+  let (mut lock, mut busy) = (None, false);
+  let cache = cache.and_then(|dir| match WriterLock::acquire(&dir, device) {
+    Ok(held) => {
+      busy = held.is_none();
+      lock = held;
+      Some(FsStorage::new(dir))
+    }
     Err(e) => {
       warnings.push(format!("snapshot cache {}: {e}; opening without it", dir.display()));
       None
     }
   });
-  let mut store = Store::open_with_optional_cache(FsStorage::new(path), cache, device)
-    .with_context(|| format!("opening {}", path.display()))?;
+  let storage = FsStorage::new(path);
+  let opened = match busy {
+    true => {
+      warnings.push(oxnote_store::StoreError::ReadOnly.to_string());
+      Store::open_read_only(storage, cache, device)
+    }
+    false => Store::open_with_optional_cache(storage, cache, device),
+  };
+  let mut store = opened.with_context(|| format!("opening {}", path.display()))?;
   store.set_page_cache_limit(LOADED_PAGES);
   if store.needs_snapshot()
     && let Err(e) = store.write_snapshot()
@@ -88,6 +105,7 @@ fn open_store(path: &Path, cache: Option<PathBuf>, device: Uuid) -> Result<(Load
   let sizes = store.meta().assets.values().map(|a| (a.hash, a.size)).collect();
   let loaded = Loaded {
     warnings,
+    lock,
     assets: Box::new(FolderAssets {
       root: path.to_path_buf(),
       sizes,
@@ -172,6 +190,66 @@ mod tests {
     assert_eq!(pages.len(), 12);
     editor.open_page(pages[0]).unwrap();
     assert!(editor.page().is_some());
+  }
+
+  fn stroke(x: f32) -> oxnote_core::Stroke {
+    oxnote_core::Stroke {
+      id: oxnote_core::StrokeId::new(),
+      tool: oxnote_core::InkTool::Pen,
+      color: oxnote_core::Color::BLACK,
+      width: 1.0,
+      fit_to_curve: false,
+      points: vec![
+        oxnote_core::InkPoint::new(x, 10.0),
+        oxnote_core::InkPoint::new(x + 5.0, 20.0),
+      ]
+      .into(),
+    }
+  }
+
+  /// Two windows on one notebook as one device (M14-1 Task 4 review P2): before, both appended the same sequence
+  /// numbers and one stroke was dropped on the next open.
+  #[test]
+  fn a_second_window_on_the_same_device_loses_no_edit() {
+    let dir = TempDir::new("two-writers");
+    let path = notebook(&dir.0);
+    let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
+    // the window keeps its `Loaded` (and the lock in it) while open
+    let (first_loaded, mut first) = open_store(&path, Some(cache.clone()), device).unwrap();
+    let (loaded, mut second) = open_store(&path, Some(cache.clone()), device).unwrap();
+    let pages = crate::tree::pages(&first.index());
+    first.open_page(pages[0]).unwrap();
+    second.open_page(pages[1]).unwrap();
+    let mut written = 0;
+    for (editor, x) in [(&mut first, 10.0), (&mut second, 40.0)] {
+      if editor.add_stroke(stroke(x)).is_ok() {
+        written += 1;
+      }
+    }
+    if written < 2 {
+      assert!(second.store().unwrap().is_read_only());
+      assert!(
+        loaded.warnings.iter().any(|w| w.contains("read-only")),
+        "{:?}",
+        loaded.warnings
+      );
+    }
+    drop((first_loaded, first, second));
+    let store = Store::open(FsStorage::new(&path), device).unwrap();
+    let warnings: Vec<String> = store.warnings().iter().map(ToString::to_string).collect();
+    assert!(!warnings.iter().any(|w| w.contains("appears twice")), "{warnings:?}");
+    let strokes: usize = store.index().pages().map(|p| p.counts.strokes).sum();
+    let before = Store::open(FsStorage::new(notebook(&TempDir::new("fresh").0)), device)
+      .unwrap()
+      .index()
+      .pages()
+      .map(|p| p.counts.strokes)
+      .sum::<usize>();
+    assert_eq!(strokes, before + written, "every stroke that was accepted is kept");
+    // the lock goes with the window: the next open writes again
+    let (_, mut third) = open_store(&path, Some(cache), device).unwrap();
+    third.open_page(pages[0]).unwrap();
+    third.add_stroke(stroke(70.0)).unwrap();
   }
 
   #[test]

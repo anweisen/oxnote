@@ -54,6 +54,18 @@ struct Doc {
   /// Shared with the page-prepare and PDF workers.
   assets: Arc<dyn AssetSource + Send + Sync>,
   editor: NotebookEditor,
+  /// This window writes the notebook as this device; `None` while another process does (or without a cache folder).
+  _lock: Option<oxnote_store::local::WriterLock>,
+}
+
+/// After this long without an edit, the folder watch writes the snapshot cache if anything changed; tests set
+/// `OXNOTE_IDLE_FLUSH_MS`.
+fn idle_flush() -> Duration {
+  static AFTER: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+  *AFTER.get_or_init(|| {
+    let ms = std::env::var("OXNOTE_IDLE_FLUSH_MS").ok().and_then(|v| v.parse().ok());
+    Duration::from_millis(ms.unwrap_or(5_000))
+  })
 }
 
 struct Bench {
@@ -142,6 +154,8 @@ struct Viewer {
   pdf_jobs: usize,
   /// Neighbour pages being read from the snapshot cache on the background executor.
   prefetch_jobs: usize,
+  /// The last editor command, for the idle snapshot write.
+  last_edit: Instant,
   /// The view of the last paint, for automation pointers and screenshots.
   last_view: Option<View>,
   automation: Option<automation::Automation>,
@@ -174,6 +188,22 @@ fn largest_page(index: &NotebookIndex) -> Option<PageId> {
 impl Viewer {
   /// Loads or imports `path` on a background thread; the window stays responsive meanwhile.
   fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    // the same notebook again: this window lets go of it first, or the new copy would find it locked
+    let same = |a: &std::path::Path| {
+      a.canonicalize()
+        .ok()
+        .is_some_and(|a| path.canonicalize().ok() == Some(a))
+    };
+    if self
+      .doc
+      .as_ref()
+      .and_then(|d| d.editor.store())
+      .is_some_and(|s| same(s.storage().root()))
+    {
+      self.close_doc();
+      self.doc = None;
+      self.selected = None;
+    }
     self.status = format!("loading {}", path.display());
     let id = self.loading.start(path.clone());
     let t = Instant::now();
@@ -216,6 +246,9 @@ impl Viewer {
       loaded.warnings.len(),
       took.as_millis()
     );
+    if editor.store().is_some_and(|s| s.is_read_only()) {
+      self.status = StoreError::ReadOnly.to_string();
+    }
     for w in &loaded.warnings {
       eprintln!("warning: {w}");
     }
@@ -242,12 +275,13 @@ impl Viewer {
     }
     self.title = Some(crate::window_title(Some(&index.name)));
     self.pdf_tiles = PdfTiles::default();
-    self.flush_snapshot();
+    self.close_doc();
     self.doc = Some(Doc {
       rows: tree::rows(&index),
       index,
       assets: Arc::from(loaded.assets),
       editor,
+      _lock: loaded.lock,
     });
     self.update_sync();
     self.select(first, cx);
@@ -557,9 +591,13 @@ impl Viewer {
   fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
     let now = self.now_ms();
     let Some(doc) = &mut self.doc else { return };
+    self.last_edit = Instant::now();
     let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
     if let Err(e) = result {
-      if matches!(e, EditorError::Store(StoreError::OwnLogUnreadable)) {
+      if matches!(
+        e,
+        EditorError::Store(StoreError::OwnLogUnreadable | StoreError::ReadOnly)
+      ) {
         self.show_paused(e.to_string());
       } else {
         self.status = e.to_string();
@@ -1181,6 +1219,9 @@ impl Viewer {
             this.update_sync();
             cx.notify();
           }
+          if this.last_edit.elapsed() >= idle_flush() {
+            this.flush_snapshot();
+          }
           true
         });
         if !matches!(keep, Ok(true)) {
@@ -1197,6 +1238,18 @@ impl Viewer {
     doc.index = doc.editor.index();
     doc.rows = tree::rows(&doc.index);
     self.selected = self.selected.filter(|id| doc.index.page(*id).is_some());
+  }
+
+  /// Before the open notebook goes (window closed, another notebook opened): the text box being typed in is written,
+  /// then the snapshot.
+  fn close_doc(&mut self) {
+    if let Some(doc) = &mut self.doc
+      && let Err(e) = doc.editor.text_blur()
+    {
+      self.status = e.to_string();
+      eprintln!("{e}");
+    }
+    self.flush_snapshot();
   }
 
   /// Writes the snapshot cache if anything changed since the last one (edits, other devices' changes); a clean page
@@ -1439,7 +1492,7 @@ impl Viewer {
   }
 
   fn shutdown(&mut self, window: &mut Window, cx: &mut App) {
-    self.flush_snapshot();
+    self.close_doc();
     // removes the info file; a quit's answer was already written
     self.automation = None;
     // wgpu surface and device first, then the child window, then GPUI
@@ -1764,6 +1817,7 @@ pub fn run(mut opts: Options) {
               prepared: 0,
               pdf_jobs: 0,
               prefetch_jobs: 0,
+              last_edit: Instant::now(),
               last_view: None,
               automation: automation_channel.map(automation::Automation::new),
             };

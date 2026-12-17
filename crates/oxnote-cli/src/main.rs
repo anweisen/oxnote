@@ -13,7 +13,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use oxnote_core::{AssetStore, BlockCounts, IndexEntry, NotebookIndex};
 use oxnote_export::{Format, Selection};
 use oxnote_import_one::import_path;
-use oxnote_store::{FsStorage, Store, into_ops, notebook_id_in};
+use oxnote_store::{FsStorage, Store, into_ops};
 use uuid::Uuid;
 
 /// clap wants a `&'static str` without its `string` feature.
@@ -262,17 +262,9 @@ fn status(path: &Path, cache: bool) -> Result<()> {
   if !source::is_store(path) {
     bail!("{} is not an oxnote notebook folder", path.display());
   }
-  let opening = || format!("opening {}", path.display());
-  let storage = FsStorage::new(path);
-  let notebook = notebook_id_in(&storage).with_context(opening)?;
   // never creates a device id: without one, every log is another device's
   let device = device::existing_device_id().unwrap_or(Uuid::nil());
-  let status = match device::snapshot_dir(notebook).filter(|_| cache) {
-    Some(dir) => Store::open_with_cache(storage, FsStorage::new(dir), device)
-      .with_context(opening)?
-      .sync_status(),
-    None => Store::open(storage, device).with_context(opening)?.sync_status(),
-  };
+  let status = source::open_reader(path, cache, device)?.sync_status();
   println!("{}", status.summary());
   for line in status.lines() {
     println!("{}", line.text);

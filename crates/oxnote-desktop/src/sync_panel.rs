@@ -34,12 +34,15 @@ pub fn label(status: Option<&SyncStatus>) -> String {
   }
 }
 
-/// Why an edit may not start: this device's own log cannot be read, so a stroke drawn now could not be saved. `None`
-/// when edits may start (a OneNote import has no store; the editor refuses those edits itself).
+/// Why an edit may not start: another process writes the notebook as this device, or this device's own log cannot be
+/// read, so a stroke drawn now could not be saved. `None` when edits may start (a OneNote import has no store; the
+/// editor refuses those edits itself).
 pub fn edit_refusal<S: Storage, C: Storage>(store: Option<&Store<S, C>>) -> Option<String> {
-  store
-    .filter(|s| !s.writable())
-    .map(|_| StoreError::OwnLogUnreadable.to_string())
+  let store = store?;
+  if store.is_read_only() {
+    return Some(StoreError::ReadOnly.to_string());
+  }
+  (!store.writable()).then(|| StoreError::OwnLogUnreadable.to_string())
 }
 
 /// Whether a folder poll recomputes the cached status. `writable`: the store's `writable()` now (`None` without a

@@ -244,3 +244,99 @@ fn insert_pdf_honors_no_cache_and_updates_v4_cache() {
   assert_eq!(std::fs::read(&index).unwrap(), updated);
   std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// What the desktop app holds while it has the notebook open for `device` (`oxnote_store::local::WriterLock`).
+fn hold_writer_lock(home: &Path, store: &Path, device: &str) -> std::fs::File {
+  let dir = snapshot_dir(home, store);
+  std::fs::create_dir_all(&dir).unwrap();
+  let file = std::fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(dir.join(format!("{device}.lock")))
+    .unwrap();
+  file.try_lock().unwrap();
+  file
+}
+
+#[test]
+fn insert_pdf_is_refused_while_another_process_writes_as_this_device() {
+  let home = temp_dir("insert-pdf-locked");
+  let device = "6f786e6f-7465-4000-8000-000000000004";
+  let source = testdata("onenote-rs/New Section 1.one");
+  let pdf = testdata("pdf/shapes.pdf");
+  let store = home.join("Locked.oxnote");
+  ok(oxnote(&home, &[&"import", &source, &store, &"--device", &device]));
+  let log = |s: &Path| std::fs::read(s.join(format!("log/{device}/00000000.jsonl"))).unwrap();
+  let before = log(&store);
+  let insert = || {
+    oxnote(
+      &home,
+      &[&"insert-pdf", &store, &pdf, &"--page", &"1", &"--device", &device],
+    )
+  };
+  let lock = hold_writer_lock(&home, &store, device);
+  let refused = insert();
+  assert!(
+    !refused.status.success(),
+    "{}",
+    String::from_utf8_lossy(&refused.stdout)
+  );
+  let stderr = String::from_utf8_lossy(&refused.stderr);
+  assert!(stderr.contains("is writing this notebook as this device"), "{stderr}");
+  assert_eq!(log(&store), before, "nothing written");
+  // --no-cache does not get around it
+  assert!(
+    !oxnote(
+      &home,
+      &[
+        &"--no-cache",
+        &"insert-pdf",
+        &store,
+        &pdf,
+        &"--page",
+        &"1",
+        &"--device",
+        &device
+      ]
+    )
+    .status
+    .success()
+  );
+  drop(lock);
+  ok(insert());
+  assert_ne!(log(&store), before);
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn readers_leave_the_cache_alone_while_another_process_writes() {
+  let home = temp_dir("reader-locked");
+  let device = "6f786e6f-7465-4000-8000-000000000005";
+  let source = testdata("onenote-rs/New Section 1.one");
+  let store = home.join("Read.oxnote");
+  ok(oxnote(&home, &[&"import", &source, &store, &"--device", &device]));
+  let cache = snapshot_dir(&home, &store);
+  // a staged folder of a crashed process, old enough to be swept by a process that writes the cache
+  let stale = cache.join(format!("v4/{device}/staged/1-0123456789abcdef0123456789abcdef"));
+  std::fs::create_dir_all(&stale).unwrap();
+  let file = stale.join("page.bin");
+  std::fs::write(&file, b"x").unwrap();
+  let old = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+  std::fs::File::options()
+    .write(true)
+    .open(&file)
+    .unwrap()
+    .set_modified(old)
+    .unwrap();
+  let lock = hold_writer_lock(&home, &store, device);
+  let expected = ok(oxnote(&home, &[&"info", &store, &"--no-cache"]));
+  assert_eq!(ok(oxnote(&home, &[&"info", &store])), expected);
+  ok(oxnote(&home, &[&"status", &store]));
+  ok(oxnote(&home, &[&"probe", &store]));
+  assert!(file.is_file(), "a reader swept the writer's cache folder");
+  drop(lock);
+  ok(oxnote(&home, &[&"info", &store]));
+  assert!(!stale.exists(), "without a writer, readers still tidy up");
+  std::fs::remove_dir_all(&home).unwrap();
+}

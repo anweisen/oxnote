@@ -3,9 +3,10 @@
 use std::borrow::Cow;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use oxnote_core::{AssetSource, Notebook, NotebookIndex, Page, PageId};
 use oxnote_import_one::{Import, import_path};
+use oxnote_store::local::WriterLock;
 use oxnote_store::{FsStorage, Store, notebook_id_in};
 use uuid::Uuid;
 
@@ -26,19 +27,54 @@ pub fn is_store(path: &Path) -> bool {
 pub fn load(path: &Path, cache: bool) -> Result<Opened> {
   if is_store(path) {
     // reading never writes, so no device id is needed
-    return Ok(Opened::Store(Box::new(open_store(path, cache, Uuid::nil())?)));
+    return Ok(Opened::Store(Box::new(open_reader(path, cache, Uuid::nil())?)));
   }
   let import = import_path(path).with_context(|| format!("importing {}", path.display()))?;
   Ok(Opened::Imported(import))
 }
 
-/// The notebook folder `path` as `device`, with the snapshot cache unless `cache` is false.
-pub fn open_store(path: &Path, cache: bool, device: Uuid) -> Result<Store<FsStorage, FsStorage>> {
+/// The notebook folder `path` for reading as `device`, with the snapshot cache unless `cache` is false. While another
+/// process writes the notebook, the cache is read but not written.
+pub fn open_reader(path: &Path, cache: bool, device: Uuid) -> Result<Store<FsStorage, FsStorage>> {
   let opening = || format!("opening {}", path.display());
   let storage = FsStorage::new(path);
   let notebook = notebook_id_in(&storage).with_context(opening)?;
-  let cache = device::snapshot_dir(notebook).filter(|_| cache).map(FsStorage::new);
-  Store::open_with_optional_cache(storage, cache, device).with_context(opening)
+  let dir = device::snapshot_dir(notebook).filter(|_| cache);
+  let busy = dir.as_deref().is_some_and(WriterLock::any_held_elsewhere);
+  let cache = dir.map(FsStorage::new);
+  match busy {
+    true => Store::open_read_only(storage, cache, device),
+    false => Store::open_with_optional_cache(storage, cache, device),
+  }
+  .with_context(opening)
+}
+
+/// The notebook folder `path` for writing as `device`, holding its [`WriterLock`] (also with `cache` false); fails
+/// while another process writes as `device`.
+pub fn open_writer(
+  path: &Path,
+  cache: bool,
+  device: Uuid,
+) -> Result<(Store<FsStorage, FsStorage>, Option<WriterLock>)> {
+  let opening = || format!("opening {}", path.display());
+  let storage = FsStorage::new(path);
+  let notebook = notebook_id_in(&storage).with_context(opening)?;
+  let dir = device::snapshot_dir(notebook);
+  let lock = match dir.as_deref().map(|d| WriterLock::acquire(d, device)) {
+    Some(Ok(Some(lock))) => Some(lock),
+    Some(Ok(None)) => bail!(
+      "another oxnote process (the app or a command) is writing this notebook as this device ({device}); close it and try \
+       again"
+    ),
+    Some(Err(e)) => {
+      eprintln!("warning: cannot lock the snapshot cache folder: {e}");
+      None
+    }
+    None => None,
+  };
+  let cache = dir.filter(|_| cache).map(FsStorage::new);
+  let store = Store::open_with_optional_cache(storage, cache, device).with_context(opening)?;
+  Ok((store, lock))
 }
 
 impl Opened {

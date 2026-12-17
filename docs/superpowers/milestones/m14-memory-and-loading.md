@@ -70,3 +70,31 @@ not worse than today.
 Verify: a CI benchmark on a large synthetic notebook (many pages, images, PDF pages, ink) that records peak memory and
 frame times while scripted scrolling (M11-5 automation channel on desktop, CDP on the web) and fails above the budget;
 P2 measured locally on Windows with the release build before and after.
+
+### M14-2 Text typed just before closing the window or opening another notebook is lost
+
+Status: done (2026-12-17). Found in the M14-1 Task 4 review; older than M14.
+
+A text box is written to the log after a 500 ms typing pause or when it loses focus. Closing the window or opening
+another notebook dropped the editor without that, so the text typed since the last pause (a whole new box when typed
+without pause) was lost. Expected: the open text box is written before the notebook goes (window closed, quit, another
+notebook opened), then the snapshot. Verify: `crates/oxnote-desktop/tests/automation.rs`
+`typed_text_survives_quit_and_opening_another_notebook` (types, quits or opens another notebook at once, finds the
+text in the folder).
+
+### M14-3 The desktop app and an `oxnote` command writing as the same device lose an edit
+
+Status: done (2026-12-17). Found in the M14-1 Task 4 review; older than M14.
+
+The desktop app and the CLI write as this installation's device. With the desktop open, `oxnote insert-pdf` appended
+to the same device log; the next desktop edit reused its sequence numbers and one copy was ignored on the next open
+("operation N appears twice"). Since M14-1 the CLI also wrote the shared snapshot cache, removing files the desktop
+still read (a full replay on its next page switch). Expected: one writer per device and notebook. A writer holds an
+exclusive lock (`<device>.lock` in the notebook's snapshot cache folder, `oxnote_store::local::WriterLock`, std
+`File::try_lock`); `oxnote insert-pdf` fails with a clear message while another process holds it, a second desktop
+window opens the notebook read-only and says so, and reading commands (`info`, `convert`, `render`, `probe`,
+`status`) neither write nor tidy the cache while a writer holds it (`Store::open_read_only`). Verify:
+`oxnote-desktop` `load::tests::a_second_window_on_the_same_device_loses_no_edit`, `oxnote-cli/tests/store_cli.rs`
+`insert_pdf_is_refused_while_another_process_writes_as_this_device` and
+`readers_leave_the_cache_alone_while_another_process_writes`, `oxnote-store/tests/cache_safety.rs`
+`read_only_store_never_writes`.
