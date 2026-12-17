@@ -229,23 +229,48 @@ fn ink_is_stored_canonical() {
 
 #[test]
 fn assets_are_content_addressed() {
+  use oxnote_core::{Asset, AssetId, AssetSource, ContentHash};
+
   let mut a = replica(device(1));
   let h = a.put_asset(b"png bytes").unwrap();
   assert_eq!(a.put_asset(b"png bytes").unwrap(), h);
   let path = oxnote_store::asset_path(&h);
   assert!(path.starts_with(&format!("assets/{}/", &h.hex()[..2])));
   assert_eq!(a.asset_bytes(&h).unwrap().as_deref(), Some(&b"png bytes"[..]));
-  assert!(oxnote_core::AssetSource::has_asset(&a, &h));
-  assert!(!oxnote_core::AssetSource::has_asset(
-    &a,
-    &oxnote_core::ContentHash::of(b"missing"),
-  ));
+  assert!(a.has_asset(&h));
+  assert!(!a.has_asset(&ContentHash::of(b"missing")));
   // no temp file left behind
   assert!(a.storage().files().keys().all(|k| !k.ends_with(".tmp")));
-  // a partially synced asset does not count
+  // a partially synced or corrupt unregistered asset does not count
   a.storage_mut().put(&path, b"png".to_vec());
   assert_eq!(a.asset_bytes(&h).unwrap(), None);
-  let missing = oxnote_core::ContentHash::of(b"other");
+  assert!(!a.has_asset(&h));
+  a.storage_mut().put(&path, b"PNG bytes".to_vec());
+  assert_eq!(a.asset_bytes(&h).unwrap(), None);
+  assert!(!a.has_asset(&h));
+  // registered asset: matching size counts, wrong size or missing file does not
+  let reg_bytes = b"pdf bytes";
+  let reg_hash = a.put_asset(reg_bytes).unwrap();
+  let reg_path = oxnote_store::asset_path(&reg_hash);
+  a.apply(
+    vec![Op::AddAsset {
+      asset: Asset {
+        id: AssetId::for_hash(&reg_hash),
+        hash: reg_hash,
+        size: reg_bytes.len() as u64,
+        media_type: "application/pdf".into(),
+        file_name: Some("slides.pdf".into()),
+      },
+    }],
+    1,
+  )
+  .unwrap();
+  assert!(a.has_asset(&reg_hash));
+  a.storage_mut().put(&reg_path, b"pdf".to_vec());
+  assert!(!a.has_asset(&reg_hash));
+  a.storage_mut().remove(&reg_path).unwrap();
+  assert!(!a.has_asset(&reg_hash));
+  let missing = ContentHash::of(b"other");
   assert_eq!(a.asset_bytes(&missing).unwrap(), None);
 }
 

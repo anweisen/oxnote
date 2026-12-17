@@ -3,7 +3,9 @@
 
 use std::cell::RefCell;
 
-use oxnote_core::InkPoint;
+use oxnote_core::{InkPoint, StrokePoints};
+
+use crate::shape::StrokePolyline;
 
 /// Simplification tolerance of levels 1 and 2 in page points; level 0 is the ink as stored.
 pub const DETAIL_TOLERANCE_PT: [f32; 2] = [2.0, 8.0];
@@ -32,22 +34,128 @@ pub fn simplify(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>) {
   coarsen(points, points, 0.0, tolerance, out);
 }
 
+pub(crate) trait PointList {
+  fn len(&self) -> usize;
+  fn xy(&self, i: usize) -> [f32; 2];
+  fn get_point(&self, i: usize) -> InkPoint;
+  fn all_within(&self, origin: [f32; 2], tol2: f32) -> bool;
+  fn farthest(&self, segment: &Segment, i: usize, j: usize) -> (usize, f32);
+}
+
+impl PointList for [InkPoint] {
+  fn len(&self) -> usize {
+    self.len()
+  }
+
+  fn xy(&self, i: usize) -> [f32; 2] {
+    [self[i].x, self[i].y]
+  }
+
+  fn get_point(&self, i: usize) -> InkPoint {
+    self[i]
+  }
+
+  fn all_within(&self, origin: [f32; 2], tol2: f32) -> bool {
+    self.iter().all(|p| dist2_xy([p.x, p.y], origin) <= tol2)
+  }
+
+  fn farthest(&self, segment: &Segment, i: usize, j: usize) -> (usize, f32) {
+    let (mut far, mut far_d) = (i, -1.0);
+    for (k, p) in self.iter().enumerate().take(j).skip(i + 1) {
+      let d = segment.dist2([p.x, p.y]);
+      if d > far_d {
+        (far, far_d) = (k, d);
+      }
+    }
+    (far, far_d)
+  }
+}
+
+impl PointList for StrokePoints {
+  fn len(&self) -> usize {
+    self.len()
+  }
+
+  fn xy(&self, i: usize) -> [f32; 2] {
+    self.xy()[i]
+  }
+
+  fn get_point(&self, i: usize) -> InkPoint {
+    self.get(i).expect("index in bounds")
+  }
+
+  fn all_within(&self, origin: [f32; 2], tol2: f32) -> bool {
+    self.xy().iter().all(|&p| dist2_xy(p, origin) <= tol2)
+  }
+
+  fn farthest(&self, segment: &Segment, i: usize, j: usize) -> (usize, f32) {
+    let (mut far, mut far_d) = (i, -1.0);
+    for (offset, &p) in self.xy()[i + 1..j].iter().enumerate() {
+      let d = segment.dist2(p);
+      if d > far_d {
+        (far, far_d) = (i + 1 + offset, d);
+      }
+    }
+    (far, far_d)
+  }
+}
+
+impl PointList for StrokePolyline<'_> {
+  fn len(&self) -> usize {
+    match self {
+      StrokePolyline::Stored(pts) => pts.len(),
+      StrokePolyline::Slice(pts) => pts.len(),
+    }
+  }
+
+  fn xy(&self, i: usize) -> [f32; 2] {
+    match self {
+      StrokePolyline::Stored(pts) => PointList::xy(*pts, i),
+      StrokePolyline::Slice(pts) => PointList::xy(*pts, i),
+    }
+  }
+
+  fn get_point(&self, i: usize) -> InkPoint {
+    match self {
+      StrokePolyline::Stored(pts) => PointList::get_point(*pts, i),
+      StrokePolyline::Slice(pts) => PointList::get_point(*pts, i),
+    }
+  }
+
+  fn all_within(&self, origin: [f32; 2], tol2: f32) -> bool {
+    match self {
+      StrokePolyline::Stored(pts) => PointList::all_within(*pts, origin, tol2),
+      StrokePolyline::Slice(pts) => PointList::all_within(*pts, origin, tol2),
+    }
+  }
+
+  fn farthest(&self, segment: &Segment, i: usize, j: usize) -> (usize, f32) {
+    match self {
+      StrokePolyline::Stored(pts) => PointList::farthest(*pts, segment, i, j),
+      StrokePolyline::Slice(pts) => PointList::farthest(*pts, segment, i, j),
+    }
+  }
+}
+
 /// [`simplify`] of `points` at `tolerance`, computed from `finer`, its output at a smaller `finer_tolerance`: every
 /// span of `finer` that one output segment replaces lies within `tolerance - finer_tolerance` of it (distance to a
 /// segment is convex), so every point of `points` stays within `tolerance`, and the pass runs over the few points of
 /// `finer` only.
-pub(crate) fn coarsen(
-  points: &[InkPoint],
-  finer: &[InkPoint],
+pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
+  points: &P,
+  finer: &F,
   finer_tolerance: f32,
   tolerance: f32,
   out: &mut Vec<InkPoint>,
 ) {
   debug_assert!(finer_tolerance <= tolerance, "coarsen: the finer level is coarser");
   out.clear();
-  let Some(&first) = points.first() else { return };
+  if points.len() == 0 {
+    return;
+  }
+  let first = points.get_point(0);
   out.push(first);
-  if points.iter().all(|p| dist2(p, &first) <= tolerance * tolerance) {
+  if points.all_within([first.x, first.y], tolerance * tolerance) {
     return;
   }
   debug_assert!(finer.len() >= 2, "coarsen: a line needs at least two finer points");
@@ -57,51 +165,41 @@ pub(crate) fn coarsen(
     spans.push((0, finer.len() - 1));
     // depth first, left span before right, so points come out in order
     while let Some((i, j)) = spans.pop() {
-      let (mut far, mut far_d) = (i, -1.0);
-      let segment = Segment::new(&finer[i], &finer[j]);
-      for (k, p) in finer.iter().enumerate().take(j).skip(i + 1) {
-        let d = segment.dist2(p);
-        if d > far_d {
-          (far, far_d) = (k, d);
-        }
-      }
+      let segment = Segment::new(finer.xy(i), finer.xy(j));
+      let (far, far_d) = finer.farthest(&segment, i, j);
       if far_d > t2 {
         spans.push((far, j));
         spans.push((i, far));
       } else {
-        out.push(finer[j]);
+        out.push(finer.get_point(j));
       }
     }
   });
 }
 
-fn dist2(a: &InkPoint, b: &InkPoint) -> f32 {
-  (a.x - b.x).powi(2) + (a.y - b.y).powi(2)
+fn dist2_xy(a: [f32; 2], b: [f32; 2]) -> f32 {
+  (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
 }
 
 /// A segment prepared for squared distances from many points.
-struct Segment {
-  a: (f32, f32),
-  d: (f32, f32),
+pub(crate) struct Segment {
+  a: [f32; 2],
+  d: [f32; 2],
   inv_len2: f32,
 }
 
 impl Segment {
-  fn new(a: &InkPoint, b: &InkPoint) -> Self {
-    let d = (b.x - a.x, b.y - a.y);
-    let len2 = d.0 * d.0 + d.1 * d.1;
+  fn new(a: [f32; 2], b: [f32; 2]) -> Self {
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len2 = d[0] * d[0] + d[1] * d[1];
     let inv_len2 = if len2 > 0.0 { 1.0 / len2 } else { 0.0 };
-    Self {
-      a: (a.x, a.y),
-      d,
-      inv_len2,
-    }
+    Self { a, d, inv_len2 }
   }
 
-  fn dist2(&self, p: &InkPoint) -> f32 {
-    let (px, py) = (p.x - self.a.0, p.y - self.a.1);
-    let t = ((px * self.d.0 + py * self.d.1) * self.inv_len2).clamp(0.0, 1.0);
-    (px - t * self.d.0).powi(2) + (py - t * self.d.1).powi(2)
+  fn dist2(&self, p: [f32; 2]) -> f32 {
+    let (px, py) = (p[0] - self.a[0], p[1] - self.a[1]);
+    let t = ((px * self.d[0] + py * self.d[1]) * self.inv_len2).clamp(0.0, 1.0);
+    (px - t * self.d[0]).powi(2) + (py - t * self.d[1]).powi(2)
   }
 }
 
@@ -149,11 +247,13 @@ mod tests {
       simplify(&points, DETAIL_TOLERANCE_PT[0], &mut finer);
       for (tolerance, chained) in DETAIL_TOLERANCE_PT.into_iter().flat_map(|t| [(t, false), (t, true)]) {
         if chained {
-          coarsen(&points, &finer, DETAIL_TOLERANCE_PT[0], tolerance, &mut out);
+          coarsen(&points[..], &finer[..], DETAIL_TOLERANCE_PT[0], tolerance, &mut out);
         } else {
           simplify(&points, tolerance, &mut out);
         }
-        let dot = points.iter().all(|p| dist2(p, &points[0]) <= tolerance * tolerance);
+        let dot = points
+          .iter()
+          .all(|p| dist2_xy([p.x, p.y], [points[0].x, points[0].y]) <= tolerance * tolerance);
         assert_eq!(out[0], points[0], "case {case}: first point kept");
         if dot {
           assert_eq!(out.len(), 1, "case {case}: a dot");
@@ -167,7 +267,7 @@ mod tests {
         for p in &points {
           let d = out
             .windows(2)
-            .map(|w| Segment::new(&w[0], &w[1]).dist2(p))
+            .map(|w| Segment::new([w[0].x, w[0].y], [w[1].x, w[1].y]).dist2([p.x, p.y]))
             .fold(f32::INFINITY, f32::min);
           assert!(
             d.sqrt() <= tolerance * 1.0001,
@@ -200,5 +300,29 @@ mod tests {
     assert!(out.is_empty());
     simplify(&[InkPoint::new(1.0, 1.0)], 2.0, &mut out);
     assert_eq!(out.len(), 1);
+  }
+
+  #[test]
+  fn coarsen_stored_stroke_points_matches_slice() {
+    let mut rng = Rng(0xC0A2);
+    let mut from_slice = Vec::new();
+    let mut from_stored = Vec::new();
+    for _ in 0..50 {
+      let n = 2 + (rng.unit() * 120.0) as usize;
+      let (mut x, mut y, mut heading) = (0.0f32, 0.0f32, rng.unit() * std::f32::consts::TAU);
+      let vec_pts: Vec<InkPoint> = (0..n)
+        .map(|i| {
+          heading += (rng.unit() - 0.5) * 1.1;
+          (x, y) = (x + heading.cos() * 2.0, y + heading.sin() * 2.0);
+          InkPoint::with_pressure(x, y, i as f32 / n as f32)
+        })
+        .collect();
+      let stored = StrokePoints::from(vec_pts.clone());
+      for tol in DETAIL_TOLERANCE_PT {
+        coarsen(&vec_pts[..], &vec_pts[..], 0.0, tol, &mut from_slice);
+        coarsen(&stored, &stored, 0.0, tol, &mut from_stored);
+        assert_eq!(from_stored, from_slice);
+      }
+    }
   }
 }

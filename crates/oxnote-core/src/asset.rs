@@ -184,7 +184,9 @@ pub fn sniff_media_type(data: &[u8], file_name: Option<&str>) -> String {
 pub trait AssetSource {
   fn asset_bytes(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>>;
 
-  /// Whether the asset bytes are available without necessarily reading them into memory.
+  /// Whether the asset bytes appear available (present with the expected size), without necessarily reading them
+  /// into memory. Returning `true` does not guarantee decodable bytes (for example, a registered asset with the right
+  /// size may still be corrupt on disk); callers must still handle read or decode failures.
   fn has_asset(&self, hash: &ContentHash) -> bool {
     self.asset_bytes(hash).is_some()
   }

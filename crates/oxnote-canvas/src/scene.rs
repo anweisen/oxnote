@@ -482,9 +482,9 @@ impl Builder<'_> {
     let (mut out, mut curve) = (Vec::new(), Vec::new());
     let mut simple: [Vec<oxnote_core::InkPoint>; LEVELS] = Default::default();
     for stroke in &ink.strokes {
-      let points = shape::stroke_points(stroke, &mut curve);
+      let points = shape::stroke_polyline(stroke, &mut curve);
       out.clear();
-      shape::expand_points(stroke, points, offset, &mut out);
+      shape::expand_polyline(stroke, points, offset, &mut out);
       let highlighter = stroke.tool == InkTool::Highlighter;
       let mut ranges: [Range<u32>; LEVELS] = Default::default();
       if highlighter {
@@ -501,12 +501,17 @@ impl Builder<'_> {
             let [.., finer, coarse] = &mut simple[..=level] else {
               unreachable!()
             };
-            let (finer, finer_tolerance) = if level == 1 {
-              (points, 0.0)
+            if level == 1 {
+              detail::coarsen(&points, &points, 0.0, DETAIL_TOLERANCE_PT[0], coarse);
             } else {
-              (&finer[..], DETAIL_TOLERANCE_PT[level - 2])
-            };
-            detail::coarsen(points, finer, finer_tolerance, DETAIL_TOLERANCE_PT[level - 1], coarse);
+              detail::coarsen(
+                &points,
+                &finer[..],
+                DETAIL_TOLERANCE_PT[level - 2],
+                DETAIL_TOLERANCE_PT[level - 1],
+                coarse,
+              );
+            }
             out.clear();
             shape::expand_points(stroke, coarse, offset, &mut out);
           }

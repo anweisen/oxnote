@@ -1,7 +1,7 @@
 //! Shape instances: line segments with round caps (ink, rules, dots) and filled rectangles, in page points.
 
 use bytemuck::{Pod, Zeroable};
-use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke};
+use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokePoints};
 use oxnote_ink::{CURVE_TOLERANCE_PT, catmull_rom, radius};
 
 pub const KIND_CAPSULE: u32 = 0;
@@ -115,34 +115,57 @@ pub fn stroke_color(stroke: &Stroke) -> [f32; 4] {
   c
 }
 
-/// Appends the capsules of `stroke` moved by `offset`; fit-to-curve strokes follow their curve.
-pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
+/// A stroke's drawn polyline without copying plain strokes into `Vec<InkPoint>`.
+#[derive(Clone, Copy)]
+pub(crate) enum StrokePolyline<'a> {
+  Stored(&'a StrokePoints),
+  Slice(&'a [InkPoint]),
+}
+
+/// The polyline `stroke` draws: its stored points directly, or for fit-to-curve strokes the curve through them
+/// (built in `buf`); empty when a coordinate is not finite.
+pub(crate) fn stroke_polyline<'a>(stroke: &'a Stroke, buf: &'a mut Vec<InkPoint>) -> StrokePolyline<'a> {
+  buf.clear();
   if !stroke.points.xy().iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
-    return;
+    return StrokePolyline::Slice(&[]);
   }
   if stroke.fit_to_curve {
-    let mut curve = Vec::new();
-    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, &mut curve);
-    expand_points(stroke, &curve, offset, out);
-    return;
+    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, buf);
+    StrokePolyline::Slice(buf)
+  } else {
+    StrokePolyline::Stored(&stroke.points)
   }
+}
+
+/// Appends the capsules of `stroke` moved by `offset`; fit-to-curve strokes follow their curve.
+pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
+  let mut curve = Vec::new();
+  let poly = stroke_polyline(stroke, &mut curve);
+  expand_polyline(stroke, poly, offset, out);
+}
+
+/// Appends the capsules along `points` moved by `offset`: one dot for a single point.
+pub(crate) fn expand_polyline(stroke: &Stroke, points: StrokePolyline<'_>, offset: Point, out: &mut Vec<Shape>) {
+  match points {
+    StrokePolyline::Stored(pts) => expand_stored(stroke, pts, offset, out),
+    StrokePolyline::Slice(pts) => expand_points(stroke, pts, offset, out),
+  }
+}
+
+fn expand_stored(stroke: &Stroke, points: &StrokePoints, offset: Point, out: &mut Vec<Shape>) {
   let color = stroke_color(stroke);
-  let xy = stroke.points.xy();
+  let xy = points.xy();
   let pt = |i: usize| Point::new(xy[i][0] + offset.x, xy[i][1] + offset.y);
   match xy.len() {
     0 => {}
-    1 => out.push(Shape::dot(
-      pt(0),
-      radius(stroke.width, stroke.points.pressure_at(0)),
-      color,
-    )),
+    1 => out.push(Shape::dot(pt(0), radius(stroke.width, points.pressure_at(0)), color)),
     n => {
       for i in 1..n {
         let mut s = Shape::tapered(
           pt(i - 1),
           pt(i),
-          radius(stroke.width, stroke.points.pressure_at(i - 1)),
-          radius(stroke.width, stroke.points.pressure_at(i)),
+          radius(stroke.width, points.pressure_at(i - 1)),
+          radius(stroke.width, points.pressure_at(i)),
           color,
         );
         if i > 1 {
@@ -152,21 +175,6 @@ pub fn expand_stroke(stroke: &Stroke, offset: Point, out: &mut Vec<Shape>) {
       }
     }
   }
-}
-
-/// The polyline `stroke` draws: its points, or for fit-to-curve strokes the curve through them (built in `buf`);
-/// empty when a coordinate is not finite.
-pub fn stroke_points<'a>(stroke: &Stroke, buf: &'a mut Vec<InkPoint>) -> &'a [InkPoint] {
-  buf.clear();
-  if !stroke.points.xy().iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
-    return &[];
-  }
-  if stroke.fit_to_curve {
-    catmull_rom(&stroke.points, CURVE_TOLERANCE_PT, buf);
-  } else {
-    buf.extend(stroke.points.iter());
-  }
-  buf
 }
 
 /// Appends the capsules along `points` (a polyline of `stroke`) moved by `offset`: one dot for a single point.

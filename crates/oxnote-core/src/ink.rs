@@ -90,6 +90,9 @@ impl StrokeExtras {
 /// Canonical strokes with pressure use 10 B/pt (`xy: [f32; 2]` + quantized `pressure: u16`); strokes without pressure
 /// use 8 B/pt. Rare channels (`tilt`, `azimuth`, `t_ms`) and off-grid uncanonicalized pressures live in a boxed
 /// `extras` struct that stays `None` when unused.
+///
+/// Invariant: `pressure` and `extras.exact_pressure` are mutually exclusive (at most one is `Some`), and every
+/// present channel vector has length `xy.len()`.
 #[derive(Clone, Debug, Default)]
 pub struct StrokePoints {
   xy: Vec<[f32; 2]>,
@@ -596,7 +599,7 @@ impl<'de> Deserialize<'de> for StrokePoints {
       }
 
       fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut out = StrokePoints::with_capacity(seq.size_hint().unwrap_or(0));
+        let mut out = StrokePoints::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
         while let Some(p) = seq.next_element::<InkPoint>()? {
           out.push(p);
         }
@@ -758,6 +761,10 @@ pub mod packed {
   }
 
   pub fn encode_raw(points: &StrokePoints) -> Vec<u8> {
+    debug_assert!(
+      !(points.pressure.is_some() && points.extras.as_ref().is_some_and(|e| e.exact_pressure.is_some())),
+      "StrokePoints::pressure and extras.exact_pressure are mutually exclusive"
+    );
     let n = points.len();
     let mut out = Vec::with_capacity(n * 4 + 8);
 

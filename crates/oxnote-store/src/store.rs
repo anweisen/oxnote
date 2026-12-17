@@ -881,7 +881,7 @@ impl<S: Storage, C: Storage> AssetSource for Store<S, C> {
     };
     match self.state.assets.get(&AssetId::for_hash(hash)) {
       Some(asset) => len == asset.size,
-      None => true,
+      None => Store::asset_bytes(self, hash).ok().flatten().is_some(),
     }
   }
 }

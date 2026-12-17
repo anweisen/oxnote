@@ -72,17 +72,17 @@ pub struct PageSummary {
 impl PageSummary {
   /// The title, or "Untitled" for a page without one, for lists and exports.
   pub fn display_title(&self) -> &str {
-    let t = self.title.trim();
-    if t.is_empty() { "Untitled" } else { &self.title }
+    crate::notebook::display_title(&self.title)
   }
 }
 
 impl NotebookIndex {
   /// All sections depth-first, each with the names of the groups containing it.
   pub fn sections(&self) -> Vec<(Vec<&str>, &IndexSection)> {
-    let mut out = Vec::new();
-    collect_sections(&self.entries, &mut Vec::new(), &mut out);
-    out
+    crate::notebook::collect_sections(&self.entries, |entry| match entry {
+      IndexEntry::Section(s) => Ok(s),
+      IndexEntry::Group(g) => Err((&g.name, &g.entries)),
+    })
   }
 
   pub fn pages(&self) -> impl Iterator<Item = &PageSummary> {
@@ -97,23 +97,6 @@ impl NotebookIndex {
     PageResources {
       assets: self.assets.clone(),
       documents: self.documents.clone(),
-    }
-  }
-}
-
-fn collect_sections<'a>(
-  entries: &'a [IndexEntry],
-  path: &mut Vec<&'a str>,
-  out: &mut Vec<(Vec<&'a str>, &'a IndexSection)>,
-) {
-  for entry in entries {
-    match entry {
-      IndexEntry::Section(s) => out.push((path.clone(), s)),
-      IndexEntry::Group(g) => {
-        path.push(&g.name);
-        collect_sections(&g.entries, path, out);
-        path.pop();
-      }
     }
   }
 }

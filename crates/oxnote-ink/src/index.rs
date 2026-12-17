@@ -29,6 +29,7 @@ pub struct StrokeIndex<K> {
   entries: Vec<Option<Entry<K>>>,
   slots: HashMap<K, u32>,
   dead: usize,
+  dead_pts: usize,
   segments: usize,
 }
 
@@ -40,6 +41,7 @@ impl<K> Default for StrokeIndex<K> {
       entries: Vec::new(),
       slots: HashMap::new(),
       dead: 0,
+      dead_pts: 0,
       segments: 0,
     }
   }
@@ -59,6 +61,7 @@ fn segs(n: usize) -> usize {
 
 fn file_pts(cells: &mut HashMap<(i32, i32), Vec<(u32, u32)>>, slot: u32, pts: &[[f32; 3]]) {
   let n = pts.len();
+  debug_assert!(n <= u32::MAX as usize);
   for i in 0..segs(n) {
     let (a, b) = (pts[i], pts[(i + 1).min(n - 1)]);
     let r = a[2].max(b[2]);
@@ -96,6 +99,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       entries: Vec::with_capacity(cap),
       slots: HashMap::with_capacity(cap),
       dead: 0,
+      dead_pts: 0,
       segments: 0,
     };
     for (key, stroke, origin) in iter {
@@ -134,7 +138,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   /// Index `stroke` drawn at `origin` (its block's page position) under `key`, replacing an earlier one.
   pub fn insert(&mut self, key: K, stroke: &Stroke, origin: Point) {
     self.remove(key);
-    let start = self.pts.len() as u32;
+    let start = u32::try_from(self.pts.len()).expect("StrokeIndex point arena exceeds u32::MAX");
     let xy = stroke.points.xy();
     self.pts.reserve(xy.len());
     for (i, &[x, y]) in xy.iter().enumerate() {
@@ -144,47 +148,58 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         radius(stroke.width, stroke.points.pressure_at(i)),
       ]);
     }
-    let end = self.pts.len() as u32;
+    let end = u32::try_from(self.pts.len()).expect("StrokeIndex point arena exceeds u32::MAX");
     let range = start..end;
     let slice = &self.pts[start as usize..end as usize];
     let bounds = Rect::bounding(slice.iter().map(|p| Point::new(p[0], p[1]))).unwrap_or_default();
-    let slot = self.entries.len() as u32;
+    let slot = u32::try_from(self.entries.len()).expect("StrokeIndex entries exceed u32::MAX");
     file_pts(&mut self.cells, slot, slice);
     self.segments += segs(slice.len());
     self.entries.push(Some(Entry { key, range, bounds }));
     self.slots.insert(key, slot);
   }
 
+  /// Remove `key` from the index. Automatically compacts once dead strokes exceed both 64 and live strokes, or dead
+  /// points exceed both 4096 and live points, bounding arena overhead to at most ~2x live points plus 4096 points.
   pub fn remove(&mut self, key: K) -> bool {
     let Some(slot) = self.slots.remove(&key) else {
       return false;
     };
     if let Some(e) = self.entries[slot as usize].take() {
-      self.segments -= segs(e.range.len());
+      let n = e.range.len();
+      self.segments -= segs(n);
+      self.dead_pts += n;
     }
     self.dead += 1;
-    if self.dead > 64 && self.dead > self.slots.len() {
+    let live_pts = self.pts.len() - self.dead_pts;
+    if (self.dead > 64 && self.dead > self.slots.len()) || (self.dead_pts > 4096 && self.dead_pts > live_pts) {
       self.compact();
     }
     true
   }
 
-  /// Drop stale cell entries and rebuild the flat point arena from live entries.
+  /// Drop stale cell entries, rebuild the flat point arena from live entries, and shrink internal tables to fit.
   pub fn compact(&mut self) {
     let old_pts = std::mem::take(&mut self.pts);
     let old_entries = std::mem::take(&mut self.entries);
+    let live_entries = self.slots.len();
     let live_pts: usize = old_entries.iter().flatten().map(|e| e.range.len()).sum();
     self.pts = Vec::with_capacity(live_pts);
+    self.entries = Vec::with_capacity(live_entries);
     self.cells.clear();
     self.slots.clear();
     self.dead = 0;
+    self.dead_pts = 0;
     for mut e in old_entries.into_iter().flatten() {
+      debug_assert!(self.pts.len() <= u32::MAX as usize);
       let start = self.pts.len() as u32;
       self
         .pts
         .extend_from_slice(&old_pts[e.range.start as usize..e.range.end as usize]);
+      debug_assert!(self.pts.len() <= u32::MAX as usize);
       let end = self.pts.len() as u32;
       e.range = start..end;
+      debug_assert!(self.entries.len() <= u32::MAX as usize);
       let slot = self.entries.len() as u32;
       file_pts(&mut self.cells, slot, &self.pts[start as usize..end as usize]);
       self.slots.insert(e.key, slot);
@@ -193,6 +208,9 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     for list in self.cells.values_mut() {
       list.shrink_to_fit();
     }
+    self.entries.shrink_to_fit();
+    self.slots.shrink_to_fit();
+    self.cells.shrink_to_fit();
   }
 
   pub fn clear(&mut self) {
@@ -381,5 +399,23 @@ mod tests {
       .map(|(k, _, _)| *k)
       .collect();
     assert_eq!(got_rect, expected_rect);
+  }
+
+  #[test]
+  fn dead_points_trigger_compaction_and_shrink_tables() {
+    let mut idx = StrokeIndex::new();
+    // 10 strokes of 1000 points each: removing 6 leaves 4000 live vs 6000 dead (> 4096), while dead strokes (6 <= 64).
+    for k in 0..10u32 {
+      idx.insert(k, &make_stroke(k, 1000), Point::ZERO);
+    }
+    assert_eq!(idx.pts.len(), 10_000);
+    for k in 0..6u32 {
+      assert!(idx.remove(k));
+    }
+    assert_eq!(idx.len(), 4);
+    assert_eq!(idx.pts.len(), 4_000);
+    assert_eq!(idx.dead_pts, 0);
+    assert_eq!(idx.entries.capacity(), 4);
+    assert!(idx.slots.capacity() <= 8);
   }
 }

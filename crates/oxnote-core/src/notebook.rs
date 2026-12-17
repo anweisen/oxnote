@@ -106,20 +106,20 @@ impl Notebook {
 
   /// Resolve a page reference to its document and current source index.
   pub fn resolve_pdf_page(&self, r: PdfPageRef) -> Option<(&PdfDocument, u32)> {
-    let doc = self.document(r.document)?;
-    Some((doc, doc.page(r.page)?.source_index))
+    crate::PageContext::resolve_pdf_page(self, r)
   }
 
   /// Whether `r` names a removed (hidden) page; its block and everything anchored to it are not shown.
   pub fn is_pdf_page_removed(&self, r: PdfPageRef) -> bool {
-    self.document(r.document).is_some_and(|d| d.is_removed(r.page))
+    crate::PageContext::is_pdf_page_removed(self, r)
   }
 
   /// All sections depth-first, each with the names of the groups containing it.
   pub fn sections(&self) -> Vec<(Vec<&str>, &Section)> {
-    let mut out = Vec::new();
-    collect_sections(&self.entries, &mut Vec::new(), &mut out);
-    out
+    collect_sections(&self.entries, |entry| match entry {
+      SectionEntry::Section(s) => Ok(s),
+      SectionEntry::Group(g) => Err((&g.name, &g.entries)),
+    })
   }
 
   pub fn pages(&self) -> impl Iterator<Item = &Page> {
@@ -158,21 +158,34 @@ fn index_entries(entries: &[SectionEntry]) -> Vec<IndexEntry> {
     .collect()
 }
 
-fn collect_sections<'a>(
-  entries: &'a [SectionEntry],
-  path: &mut Vec<&'a str>,
-  out: &mut Vec<(Vec<&'a str>, &'a Section)>,
-) {
-  for entry in entries {
-    match entry {
-      SectionEntry::Section(s) => out.push((path.clone(), s)),
-      SectionEntry::Group(g) => {
-        path.push(&g.name);
-        collect_sections(&g.entries, path, out);
-        path.pop();
+pub(crate) fn collect_sections<'a, E, S>(
+  entries: &'a [E],
+  split: impl Copy + Fn(&'a E) -> Result<&'a S, (&'a str, &'a [E])>,
+) -> Vec<(Vec<&'a str>, &'a S)> {
+  fn walk<'a, E, S>(
+    entries: &'a [E],
+    split: impl Copy + Fn(&'a E) -> Result<&'a S, (&'a str, &'a [E])>,
+    path: &mut Vec<&'a str>,
+    out: &mut Vec<(Vec<&'a str>, &'a S)>,
+  ) {
+    for entry in entries {
+      match split(entry) {
+        Ok(s) => out.push((path.clone(), s)),
+        Err((name, children)) => {
+          path.push(name);
+          walk(children, split, path, out);
+          path.pop();
+        }
       }
     }
   }
+  let mut out = Vec::new();
+  walk(entries, split, &mut Vec::new(), &mut out);
+  out
+}
+
+pub(crate) fn display_title(title: &str) -> &str {
+  if title.trim().is_empty() { "Untitled" } else { title }
 }
 
 /// Number of blocks per kind on a page; nested items inside text blocks are counted separately.
@@ -217,8 +230,7 @@ impl Page {
 
   /// The title, or "Untitled" for a page without one, for lists and exports.
   pub fn display_title(&self) -> &str {
-    let t = self.title.trim();
-    if t.is_empty() { "Untitled" } else { &self.title }
+    display_title(&self.title)
   }
 
   pub fn block_counts(&self) -> BlockCounts {
