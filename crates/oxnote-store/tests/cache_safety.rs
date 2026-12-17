@@ -6,6 +6,7 @@ mod common;
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use common::Flaky;
 use common::*;
 use oxnote_core::{BlockId, PageId, SectionId};
 use oxnote_store::{FsStorage, MemoryStorage, Op, Storage, Store};
@@ -288,7 +289,7 @@ fn snapshot_after_a_partial_rename_rebuilds_instead_of_failing() {
 }
 
 #[test]
-fn rebuild_on_page_load_trims_to_the_budget() {
+fn rebuild_on_page_load_trims_to_the_budget_once_the_page_is_pinned() {
   let mut a = replica(device(1));
   let pages = ink_pages(&mut a, 40);
   a.write_snapshot().unwrap();
@@ -299,8 +300,10 @@ fn rebuild_on_page_load_trims_to_the_budget() {
   b.set_page_cache_budget(0);
   b.load_page(pages[1].0).unwrap();
   assert!(!b.cache_warm());
-  assert!(b.loaded_page_count() <= 1, "{} pages loaded", b.loaded_page_count());
+  // nothing moves out in the middle of what the caller is doing
   assert!(b.page_data(pages[1].0).is_some());
+  b.pin_page(Some(pages[1].0)).unwrap();
+  assert_eq!(b.loaded_page_count(), 1);
   assert_eq!(b.notebook(), a.notebook());
 }
 
@@ -326,6 +329,9 @@ fn local_blocks_read_the_blocks_file_once() {
   }
   assert_eq!(b.cache().unwrap().reads_of("/blocks."), 1);
   assert_eq!(b.notebook(), full_replay(&b).notebook());
+  // the snapshot uses the blocks file read above
+  b.write_snapshot().unwrap();
+  assert_eq!(b.cache().unwrap().reads_of("/blocks."), 1);
 }
 
 /// A store whose snapshot holds three pages, with a changed page in memory, a changed page moved out and a new block.
@@ -468,4 +474,236 @@ fn open_without_a_cache_keeps_every_page() {
   assert_eq!(b.materialize().unwrap(), a.notebook());
   let c = Store::open_with_optional_cache(a.storage().clone(), Some(a.cache().unwrap().clone()), device(1)).unwrap();
   assert_eq!(c.notebook(), a.notebook());
+}
+
+// ---- review round 2
+
+#[test]
+fn own_log_healing_during_a_rebuild_continues_the_log() {
+  let mut a = replica(device(1));
+  let pages = ink_pages(&mut a, 2);
+  a.apply(vec![add_stroke(pages[0].1, 5.0)], 2).unwrap();
+  a.write_snapshot().unwrap();
+  let before = a.op_count();
+  let mut cache = a.cache().unwrap().clone();
+  let path = page_file(&cache, pages[1].0);
+  flip_byte(&mut cache, &path);
+  let own = format!("log/{}/00000000.jsonl", device(1));
+  let folder = Flaky {
+    inner: a.storage().clone(),
+    fail: [own].into(),
+  };
+  let mut b = Store::open_with_cache(folder, cache, device(1)).unwrap();
+  assert!(!b.writable());
+  b.storage_mut().fail.clear();
+  // the rebuild reads the healed log before any refresh does
+  b.load_page(pages[1].0).unwrap();
+  b.refresh().unwrap();
+  b.apply(vec![add_stroke(pages[1].1, 50.0)], 3).unwrap();
+  b.apply(vec![add_stroke(pages[1].1, 60.0)], 4).unwrap();
+  let fresh = Store::open(b.storage().inner.clone(), device(2)).unwrap();
+  assert!(fresh.warnings().is_empty(), "{:?}", fresh.warnings());
+  assert_eq!(fresh.op_count(), before + 2);
+  assert_eq!(fresh.notebook(), b.materialize().unwrap());
+}
+
+/// A notebook too small to move pages out while replaying (< 512 ops), whose committed page 1 is damaged and whose
+/// staged files never read back.
+type Pages = Vec<(PageId, BlockId)>;
+
+fn damaged_small_notebook() -> (Store<MemoryStorage>, Pages, Store<MemoryStorage, Faulty>) {
+  let mut a = replica(device(1));
+  let pages = ink_pages(&mut a, 5);
+  a.write_snapshot().unwrap();
+  let mut inner = a.cache().unwrap().clone();
+  let bad = page_file(&inner, pages[1].0);
+  inner.put(&bad, b"junk".to_vec());
+  let mut cache = Faulty::over(inner);
+  cache.corrupt = Some("/staged/".into());
+  let mut b = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+  b.set_page_cache_budget(0);
+  b.pin_page(Some(pages[0].0)).unwrap();
+  (a, pages, b)
+}
+
+#[test]
+fn small_notebook_with_damaged_staged_files_keeps_working() {
+  let (a, pages, mut b) = damaged_small_notebook();
+  b.load_page(pages[1].0).unwrap();
+  assert_eq!(
+    b.page_data(pages[1].0).unwrap().blocks,
+    a.read_page(pages[1].0).unwrap().unwrap().blocks
+  );
+  assert_eq!(b.materialize().unwrap(), a.notebook());
+  // the rebuilt pages move out and do not read back: from then on every page stays in memory
+  b.pin_page(Some(pages[0].0)).unwrap();
+  assert_eq!(b.materialize().unwrap(), a.notebook());
+  b.pin_page(Some(pages[0].0)).unwrap();
+  assert_eq!(b.loaded_page_count(), 5);
+  b.load_page(pages[3].0).unwrap();
+  assert_eq!(b.materialize().unwrap(), a.notebook());
+
+  let (a, pages, mut b) = damaged_small_notebook();
+  assert_eq!(b.load_block(pages[1].1).unwrap(), Some(pages[1].0));
+  assert_eq!(
+    b.page_data(pages[1].0).unwrap().blocks,
+    a.read_page(pages[1].0).unwrap().unwrap().blocks
+  );
+
+  let (a, _, mut b) = damaged_small_notebook();
+  assert_eq!(b.materialize().unwrap(), a.notebook());
+  assert_eq!(b.materialize().unwrap(), a.notebook());
+
+  let (a, pages, mut b) = damaged_small_notebook();
+  b.apply(vec![add_stroke(pages[1].1, 50.0)], 2).unwrap();
+  b.pin_page(Some(pages[0].0)).unwrap();
+  b.write_snapshot().unwrap();
+  let full = full_replay(&b);
+  assert_eq!(b.materialize().unwrap(), full.notebook());
+  b.pin_page(Some(pages[2].0)).unwrap();
+  assert_eq!(b.materialize().unwrap(), full.notebook());
+  assert_ne!(full.notebook(), a.notebook());
+}
+
+#[test]
+fn replay_falling_back_to_sorting_after_moving_pages_out() {
+  let mut a = replica(device(1));
+  a.set_segment_limit(4096);
+  let pages = ink_pages(&mut a, 1);
+  for i in 0..400 {
+    a.apply(vec![add_stroke(pages[0].1, i as f32)], 2).unwrap();
+  }
+  let extra = ink_pages(&mut a, 200);
+  // the last two segments swapped: a device's ops out of order across its files
+  let mut folder = a.storage().clone();
+  let mut segs: Vec<String> = folder
+    .files()
+    .keys()
+    .filter(|k| k.ends_with(".jsonl"))
+    .cloned()
+    .collect();
+  segs.sort();
+  assert!(segs.len() >= 3, "{segs:?}");
+  let n = segs.len();
+  let (prev, last) = (
+    folder.files()[&segs[n - 2]].clone(),
+    folder.files()[&segs[n - 1]].clone(),
+  );
+  folder.put(&segs[n - 2], last);
+  folder.put(&segs[n - 1], prev);
+  let mut w = Store::open_with_cache(folder.clone(), MemoryStorage::new(), device(2)).unwrap();
+  w.write_snapshot().unwrap();
+  let mut cache = w.cache().unwrap().clone();
+  let path = page_file(&cache, extra[0].0);
+  flip_byte(&mut cache, &path);
+  let mut b = Store::open_with_cache(folder.clone(), cache, device(2)).unwrap();
+  b.set_page_cache_budget(0);
+  b.load_page(extra[0].0).unwrap();
+  let full = Store::open(folder, device(2)).unwrap();
+  assert_eq!(b.materialize().unwrap(), full.notebook());
+  assert_eq!(full.notebook(), a.notebook());
+  b.write_snapshot().unwrap();
+  assert!(!b.cache().unwrap().files().keys().any(|k| k.contains("/staged/")));
+}
+
+fn fs_cache() -> (std::path::PathBuf, Store<MemoryStorage>, Vec<(PageId, BlockId)>) {
+  let root = std::env::temp_dir().join(format!("oxnote-staged-{}", Uuid::new_v4().simple()));
+  let mut a = replica(device(1));
+  let pages = ink_pages(&mut a, 3);
+  (root, a, pages)
+}
+
+fn set_age(path: &std::path::Path, secs: u64) {
+  let when = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+  std::fs::File::options()
+    .write(true)
+    .open(path)
+    .unwrap()
+    .set_modified(when)
+    .unwrap();
+}
+
+const DAYS_8: u64 = 8 * 24 * 60 * 60;
+
+#[test]
+fn staged_dir_in_use_survives_another_snapshot_whatever_its_name() {
+  let (root, a, _) = fs_cache();
+  let staged = root.join(format!("v4/{}/staged", device(1)));
+  let live = staged.join(format!("1-{}", Uuid::new_v4().simple()));
+  let crashed = staged.join(format!("1-{}", Uuid::new_v4().simple()));
+  for dir in [&live, &crashed] {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("x.bin"), b"x").unwrap();
+  }
+  set_age(&crashed.join("x.bin"), DAYS_8);
+  let mut b = Store::open_with_cache(a.storage().clone(), FsStorage::new(&root), device(1)).unwrap();
+  b.write_snapshot().unwrap();
+  assert!(live.join("x.bin").exists(), "a running process's pages stay");
+  assert!(!crashed.exists(), "a crash's leftovers go");
+  drop(b);
+  std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn crashed_staged_dirs_of_any_device_go_at_open() {
+  let (root, a, _) = fs_cache();
+  let mut old = Vec::new();
+  for d in [Uuid::nil(), device(5)] {
+    let dir = root.join(format!(
+      "v4/{d}/staged/{}-{}",
+      9_999_999_999u64,
+      Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("x.bin"), b"x").unwrap();
+    set_age(&dir.join("x.bin"), DAYS_8);
+    old.push(dir);
+  }
+  let b = Store::open_with_cache(a.storage().clone(), FsStorage::new(&root), Uuid::nil()).unwrap();
+  for dir in &old {
+    assert!(!dir.exists(), "{dir:?}");
+  }
+  drop(b);
+  std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn reading_a_staged_page_keeps_its_folder_fresh() {
+  let (root, a, pages) = fs_cache();
+  let mut b = Store::open_with_cache(a.storage().clone(), FsStorage::new(&root), device(1)).unwrap();
+  b.set_page_cache_budget(0);
+  b.pin_page(Some(pages[0].0)).unwrap();
+  b.apply(vec![add_stroke(pages[1].1, 50.0)], 2).unwrap();
+  b.pin_page(Some(pages[0].0)).unwrap();
+  let staged = root.join(format!("v4/{}/staged", device(1)));
+  let dir = std::fs::read_dir(&staged).unwrap().next().unwrap().unwrap().path();
+  let file = dir.join(format!("{}.bin", pages[1].0.0));
+  set_age(&file, DAYS_8);
+  b.load_page(pages[1].0).unwrap();
+  let age = std::fs::metadata(&file).unwrap().modified().unwrap().elapsed().unwrap();
+  assert!(age.as_secs() < 60, "{age:?}");
+  drop(b);
+  std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn staged_files_removed_by_another_process_are_rebuilt() {
+  let (root, a, pages) = fs_cache();
+  let mut b = Store::open_with_cache(a.storage().clone(), FsStorage::new(&root), device(1)).unwrap();
+  b.set_page_cache_budget(0);
+  b.pin_page(Some(pages[0].0)).unwrap();
+  b.apply(vec![add_stroke(pages[1].1, 50.0)], 2).unwrap();
+  b.pin_page(Some(pages[0].0)).unwrap();
+  assert!(b.page_data(pages[1].0).is_none());
+  std::fs::remove_dir_all(root.join(format!("v4/{}/staged", device(1)))).unwrap();
+  b.load_page(pages[1].0).unwrap();
+  let full = full_replay(&b);
+  assert_eq!(
+    b.page_data(pages[1].0).unwrap().blocks,
+    full.page_data(pages[1].0).unwrap().blocks
+  );
+  assert_eq!(b.materialize().unwrap(), full.notebook());
+  b.write_snapshot().unwrap();
+  drop(b);
+  std::fs::remove_dir_all(&root).ok();
 }

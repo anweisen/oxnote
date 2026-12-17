@@ -517,6 +517,10 @@ fn pdf_replace_works_on_unloaded_pdf_page() {
   let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
   assert_eq!(plan.plan.counts(), (10, 1, 2, 1));
   ed.apply_replace(&plan, true).unwrap();
+  assert!(
+    ed.store().unwrap().page_data(first).is_none(),
+    "trimmed once the replace is done"
+  );
   reopen_equal(&ed);
   ed.open_page(first).unwrap();
   let pages = pdf_pages(&ed);
@@ -534,6 +538,10 @@ fn pdf_replace_works_on_unloaded_pdf_page() {
   ed.open_page(second).unwrap();
   assert!(ed.store().unwrap().page_data(first).is_none());
   assert!(ed.undo().unwrap());
+  assert!(
+    ed.store().unwrap().page_data(first).is_none(),
+    "trimmed once the undo is done"
+  );
   reopen_equal(&ed);
   ed.open_page(first).unwrap();
   assert_eq!(pdf_pages(&ed).len(), 12);
@@ -604,5 +612,80 @@ fn pdf_page_blocks_on_a_deleted_page_are_left_alone() {
   let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
   ed.apply_replace(&plan, true).unwrap();
   assert_eq!(hidden(&ed), before);
+  reopen_equal(&ed);
+}
+
+#[test]
+fn adoption_moves_loose_ink_once_when_a_rebuild_moves_pages_out() {
+  let mut store = Store::create(MemoryStorage::new(), NotebookId(Uuid::from_u128(0xb00c)), DEVICE)
+    .unwrap()
+    .with_cache(MemoryStorage::new());
+  let s = SectionId::new();
+  let [p0, p1, p2] = [1, 2, 3].map(|n| PageId(Uuid::from_u128(n)));
+  let page = |id: PageId, pos: String| Op::CreatePage {
+    id,
+    section: s,
+    pos,
+    title: "P".into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+    background: None,
+  };
+  let mut ops = vec![Op::CreateSection {
+    id: s,
+    parent: None,
+    pos: "a0".into(),
+    name: "S".into(),
+    color: None,
+  }];
+  ops.extend([(p0, "a0"), (p1, "a1"), (p2, "a2")].map(|(p, k)| page(p, k.into())));
+  store.apply(ops, 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(p1).unwrap();
+  // ink drawn before the PDF existed lies in the page layer
+  draw(&mut ed, &[(100.0, 100.0), (200.0, 120.0)]);
+  let doc = insert_v1(&mut ed);
+  ed.open_page(p2).unwrap();
+  insert_v1(&mut ed);
+  // enough later ops that replaying moves pages out of memory on the way
+  let filler: Vec<Op> = (0..600).map(|i| page(PageId::new(), format!("b{i:04}"))).collect();
+  let mut store = ed.into_store().unwrap().unwrap();
+  store.apply(filler, 1).unwrap();
+  store.write_snapshot().unwrap();
+  let mut cache = store.cache().unwrap().clone();
+  let path = cache
+    .files()
+    .keys()
+    .find(|k| k.contains(&format!("pages/{}.", p2.0)))
+    .unwrap()
+    .clone();
+  let mut bytes = cache.files()[&path].clone();
+  let mid = bytes.len() / 2;
+  bytes[mid] ^= 0x40;
+  cache.put(&path, bytes);
+
+  let mut reopened = Store::open_with_cache(store.storage().clone(), cache, DEVICE).unwrap();
+  reopened.set_page_cache_budget(0);
+  let mut ed = Editor::new(reopened);
+  ed.open_page(p0).unwrap();
+  ed.delete_pdf_pages(doc, 0..1).unwrap();
+  assert!(!ed.store().unwrap().cache_warm(), "the damaged page rebuilt the store");
+  let strokes: Vec<(bool, usize)> = ed
+    .store()
+    .unwrap()
+    .read_page(p1)
+    .unwrap()
+    .unwrap()
+    .blocks
+    .values()
+    .filter_map(|b| match &b.block.content {
+      BlockContent::Ink(ink) => Some((b.block.anchor.is_some(), ink.strokes.len())),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(strokes.iter().map(|s| s.1).sum::<usize>(), 1, "{strokes:?}");
+  assert!(strokes.iter().all(|(anchored, n)| *anchored || *n == 0), "{strokes:?}");
   reopen_equal(&ed);
 }

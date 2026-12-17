@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use oxnote_core::{
@@ -38,7 +39,7 @@ const COLD_SPILL_BYTES: usize = 64 * 1024 * 1024;
 /// Ops between checks of [`COLD_SPILL_BYTES`].
 const SPILL_EVERY: usize = 512;
 const HEADER: &str = "oxnote.json";
-/// Another process's folder of moved-out pages counts as left over from a crash once it is this old.
+/// A folder of moved-out pages counts as left over from a crash once nothing in it was written or read for this long.
 const STALE_STAGED_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, thiserror::Error)]
@@ -300,6 +301,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   pages: PageCache,
   /// Cache files that [`Store::notebook`] or [`Store::read_page`] could not read (they cannot rebuild).
   read_failures: Mutex<Vec<Warning>>,
+  /// A page this process moved out did not read back: the next rebuild keeps every page in memory.
+  staged_damaged: AtomicBool,
 }
 
 /// The snapshot cache plus this process's own folder for pages moved out of memory, `v4/<device>/staged/<time>-<id>`:
@@ -349,16 +352,25 @@ fn tree_files<C: Storage>(cache: &C, dir: &str) -> Vec<String> {
   out
 }
 
-/// Whether `name` in `staged/` is not a running process's folder: older than [`STALE_STAGED_SECS`] or not named
-/// `<time>-<id>` (such as a page file from before per-process folders).
-fn staged_is_stale(name: &str, now: u64) -> bool {
+/// Whether `name` in `dir` (a `staged/` folder) is not a running process's folder: nothing in it was written or read
+/// for [`STALE_STAGED_SECS`] (by file times; by the start time in the name where the cache has none), or it is not
+/// named `<time>-<id>` (such as a page file from before per-process folders).
+fn staged_is_stale<C: Storage>(cache: &C, dir: &str, name: &str, now: u64) -> bool {
   let Some((time, id)) = name.split_once('-') else {
     return true;
   };
-  match (time.parse::<u64>(), Uuid::try_parse(id)) {
-    (Ok(time), Ok(_)) => now.saturating_sub(time) > STALE_STAGED_SECS,
-    _ => true,
-  }
+  let (Ok(started), Ok(_)) = (time.parse::<u64>(), Uuid::try_parse(id)) else {
+    return true;
+  };
+  let path = format!("{dir}/{name}");
+  let files = cache.list(&path).unwrap_or_default();
+  let times = files.iter().map(|f| format!("{path}/{f}"));
+  // an empty folder's own time says when its last file went
+  let newest = match files.is_empty() {
+    true => cache.modified_secs(&path).ok().flatten(),
+    false => times.filter_map(|f| cache.modified_secs(&f).ok().flatten()).max(),
+  };
+  now.saturating_sub(newest.unwrap_or(started)) > STALE_STAGED_SECS
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -445,6 +457,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn open_inner(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
     let notebook = notebook_id_in(&storage)?;
     let mut store = Self::empty(storage, cache, notebook, device);
+    store.remove_stale_staged();
     if store.load_snapshot()? {
       let new = store.read_new()?;
       if new.iter().any(|(k, _, _)| store.last.is_some_and(|last| *k <= last)) {
@@ -498,6 +511,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       placeholders: self.placeholders,
       pages,
       read_failures: self.read_failures,
+      staged_damaged: self.staged_damaged,
     }
   }
 
@@ -534,6 +548,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         ..PageCache::default()
       },
       read_failures: Mutex::new(Vec::new()),
+      staged_damaged: AtomicBool::new(false),
     }
   }
 
@@ -601,8 +616,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
   pub fn materialize(&mut self) -> Result<Notebook, StoreError> {
     match self.try_materialize() {
       Err(msg) if !self.pages.rebuilding => {
-        self.rebuild(&msg)?;
-        self.try_materialize().map_err(StoreError::Cache)
+        self.cache_failed(&msg)?;
+        let notebook = self.try_materialize().map_err(StoreError::Cache)?;
+        self.evict_to(self.pages.budget);
+        Ok(notebook)
       }
       r => r.map_err(StoreError::Cache),
     }
@@ -631,13 +648,15 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// [`Store::fetch`], recording a failure as a warning (callers without `&mut` cannot rebuild).
   fn fetch_noted(&self, id: PageId) -> Result<Option<PageData>, String> {
-    self.fetch(id).inspect_err(|e| self.note_unreadable(e))
+    self
+      .fetch(id)
+      .inspect_err(|e| self.note_unreadable(e, "its page is left out"))
   }
 
-  fn note_unreadable(&self, msg: &str) {
+  fn note_unreadable(&self, msg: &str, left_out: &str) {
     let w = Warning {
       path: "snapshot cache".into(),
-      message: format!("{msg}, its page is left out until the store rebuilds from the logs"),
+      message: format!("{msg}, {left_out} until the store rebuilds from the logs"),
     };
     let mut list = self.read_failures.lock().unwrap_or_else(PoisonError::into_inner);
     if !list.contains(&w) {
@@ -715,7 +734,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     match (&self.pages.blocks, self.pages.blocks_hash) {
       (Some(index), _) => Ok(index.get(id)),
       (None, Some(hash)) => {
-        let index = self.read_blocks(&hash).inspect_err(|e| self.note_unreadable(e));
+        let index = self
+          .read_blocks(&hash)
+          .inspect_err(|e| self.note_unreadable(e, "blocks of pages not in memory are not found"));
         Ok(index.map_err(StoreError::Cache)?.get(id))
       }
       (None, None) => Ok(None),
@@ -737,7 +758,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   pub fn load_block(&mut self, block: BlockId) -> Result<Option<PageId>, StoreError> {
     let page = match self.resolve_block(block) {
       Err(StoreError::Cache(msg)) if !self.pages.rebuilding => {
-        self.rebuild(&msg)?;
+        self.cache_failed(&msg)?;
         self.resolve_block(block)?
       }
       r => r?,
@@ -748,11 +769,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(page)
   }
 
-  /// Loads a page into memory (it stays until the page cache needs the room; see [`Store::pin_page`]).
+  /// Loads a page into memory (it stays until the page cache needs the room; see [`Store::pin_page`]). Moves no other
+  /// page out, so pages a caller loaded for one operation stay; a rebuild from the logs may leave more pages in memory
+  /// until the next [`Store::pin_page`] or [`Store::refresh`].
   pub fn load_page(&mut self, id: PageId) -> Result<(), StoreError> {
     match self.ensure_loaded(id) {
       Err(StoreError::Cache(msg)) if !self.pages.rebuilding => {
-        self.rebuild(&msg)?;
+        self.cache_failed(&msg)?;
         self.ensure_loaded(id)
       }
       r => r,
@@ -1038,13 +1061,27 @@ impl<S: Storage, C: Storage> Store<S, C> {
         (None, _) => return Ok(None),
       },
     };
-    let bytes = self.read_checked(&path, &hash)?;
-    let (page, mut data) = cache_codec::decode_page(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    if page != id {
-      return Err(format!("{path} holds another page"));
+    let staged = self.pages.staged.contains_key(&id);
+    let read = self.read_checked(&path, &hash).and_then(|bytes| {
+      let (page, mut data) = cache_codec::decode_page(&bytes).map_err(|e| format!("{path}: {e}"))?;
+      if page != id {
+        return Err(format!("{path} holds another page"));
+      }
+      data.source = Some(hash);
+      Ok(data)
+    });
+    if staged && let Some(cache) = &self.cache {
+      match &read {
+        // in use: another process's cleanup goes by the newest file time
+        Ok(_) => {
+          let _ = cache.touch(&path);
+        }
+        // removed by another process's cleanup after a long pause: a rebuild writes it again
+        Err(_) if matches!(cache.len(&path), Ok(None)) => {}
+        Err(_) => self.staged_damaged.store(true, Ordering::Relaxed),
+      }
     }
-    data.source = Some(hash);
-    Ok(Some(data))
+    read.map(Some)
   }
 
   fn has_stored(&self, id: PageId) -> bool {
@@ -1100,17 +1137,19 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(self.pages.blocks.as_ref().and_then(|b| b.get(id)))
   }
 
-  /// A cache file is unusable: say so and rebuild from the logs.
+  /// A cache file is unusable: say so and rebuild from the logs. Moves no page out after the replay: the caller still
+  /// needs what it was loading.
   fn cache_failed(&mut self, msg: &str) -> Result<(), StoreError> {
-    self.event("snapshot cache", &format!("{msg}, rebuilt from the logs"));
+    if self.staged_damaged.swap(false, Ordering::Relaxed) {
+      self.pages.memory_only = true;
+      self.event(
+        "snapshot cache",
+        &format!("{msg}, rebuilt from the logs keeping every page in memory"),
+      );
+    } else {
+      self.event("snapshot cache", &format!("{msg}, rebuilt from the logs"));
+    }
     self.replay_all()
-  }
-
-  /// [`Store::cache_failed`] outside `apply`, then back within the page cache budget.
-  fn rebuild(&mut self, msg: &str) -> Result<(), StoreError> {
-    self.cache_failed(msg)?;
-    self.evict_to(self.pages.budget);
-    Ok(())
   }
 
   /// Moves the least recently used pages other than the pinned one out of memory until the rest fits `limit`;
@@ -1205,8 +1244,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     match self.write_snapshot_inner() {
       Err(StoreError::Cache(msg)) if !self.pages.rebuilding => {
-        self.rebuild(&msg)?;
+        self.cache_failed(&msg)?;
         self.write_snapshot_inner()?;
+        self.evict_to(self.pages.budget);
       }
       r => r?,
     }
@@ -1275,9 +1315,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     // 4. blocks
     let blocks_hash = if foreign || !self.pages.pending_blocks.is_empty() {
-      let mut entries: HashMap<BlockId, PageId> = match self.pages.blocks_hash {
-        Some(hash) => self.read_blocks(&hash).map_err(StoreError::Cache)?.iter().collect(),
-        None => HashMap::new(),
+      let mut entries: HashMap<BlockId, PageId> = match (&self.pages.blocks, self.pages.blocks_hash) {
+        (Some(index), _) => index.iter().collect(),
+        (None, Some(hash)) => self.read_blocks(&hash).map_err(StoreError::Cache)?.iter().collect(),
+        (None, None) => HashMap::new(),
       };
       for (b, p) in &self.pages.pending_blocks {
         match p {
@@ -1330,21 +1371,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
           remove.push(path);
         }
       }
-      let now = now_secs();
-      for name in cache.list(&format!("{own}/staged")).unwrap_or_default() {
-        let path = format!("{own}/staged/{name}");
-        if path == cache.staged {
-          remove.extend(
-            cache
-              .list(&path)
-              .unwrap_or_default()
-              .into_iter()
-              .map(|n| format!("{path}/{n}")),
-          );
-        } else if staged_is_stale(&name, now) {
-          remove.extend(tree_files(&cache.storage, &path));
-        }
-      }
+      let mine = &cache.staged;
+      remove.extend(
+        cache
+          .list(mine)
+          .unwrap_or_default()
+          .into_iter()
+          .map(|n| format!("{mine}/{n}")),
+      );
       for name in cache.list(&own).unwrap_or_default() {
         let path = format!("{own}/{name}");
         if name.starts_with("blocks.") && Some(&path) != keep_blocks.as_ref() {
@@ -1362,6 +1396,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         let _ = cache.remove(&path);
       }
     }
+    self.remove_stale_staged();
     let p = &mut self.pages;
     p.hashes = hashes;
     p.staged.clear();
@@ -1375,6 +1410,25 @@ impl<S: Storage, C: Storage> Store<S, C> {
       data.source = p.hashes.get(id).copied();
     }
     Ok(())
+  }
+
+  /// Removes the moved-out pages of processes that ended without cleaning up (a crash), of every device.
+  fn remove_stale_staged(&mut self) {
+    let Some(cache) = &mut self.cache else { return };
+    let now = now_secs();
+    let mut remove = Vec::new();
+    for device in cache.list("v4").unwrap_or_default() {
+      let dir = format!("v4/{device}/staged");
+      for name in cache.list(&dir).unwrap_or_default() {
+        let path = format!("{dir}/{name}");
+        if path != cache.staged && staged_is_stale(&cache.storage, &dir, &name, now) {
+          remove.extend(tree_files(&cache.storage, &path));
+        }
+      }
+    }
+    for path in remove {
+      let _ = cache.remove(&path);
+    }
   }
 
   fn cache_write(&mut self, path: &str, data: &[u8]) -> Result<(), StoreError> {
@@ -1539,7 +1593,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       result = self.replay_logs();
     }
     self.pages.rebuilding = was;
-    result
+    result?;
+    // the replay read this device's log again: it may have become readable since the store opened
+    self.init_own_log()
   }
 
   fn replay_logs(&mut self) -> Result<(), StoreError> {

@@ -26,6 +26,14 @@ pub trait Storage {
   fn rename(&mut self, from: &str, to: &str) -> io::Result<()>;
   /// Delete a file or an empty folder; deleting a missing one is not an error.
   fn remove(&mut self, path: &str) -> io::Result<()>;
+  /// When a file or folder last changed, in seconds since the Unix epoch; `None` if missing or not known here.
+  fn modified_secs(&self, _path: &str) -> io::Result<Option<u64>> {
+    Ok(None)
+  }
+  /// Marks a file as in use now (sets its modification time) where the storage keeps such times.
+  fn touch(&self, _path: &str) -> io::Result<()> {
+    Ok(())
+  }
 }
 
 fn check(path: &str) -> io::Result<()> {
@@ -140,6 +148,7 @@ mod fs {
   use std::fs::{self, File, OpenOptions};
   use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
   use std::path::{Path, PathBuf};
+  use std::time::{SystemTime, UNIX_EPOCH};
 
   use super::{Storage, check};
 
@@ -233,7 +242,8 @@ mod fs {
       let target = self.path(path)?;
       Self::parent_dirs(&target)?;
       let mut tmp = target.clone().into_os_string();
-      tmp.push(".tmp");
+      // per process: two processes sharing a cache folder may replace the same file at once
+      tmp.push(format!(".{}.tmp", std::process::id()));
       let tmp = PathBuf::from(tmp);
       let mut file = File::create(&tmp)?;
       file.write_all(data)?;
@@ -254,6 +264,20 @@ mod fs {
         return none_if_missing(fs::remove_dir(path)).map(|_| ());
       }
       none_if_missing(fs::remove_file(path)).map(|_| ())
+    }
+
+    fn modified_secs(&self, path: &str) -> io::Result<Option<u64>> {
+      let Some(meta) = none_if_missing(fs::metadata(self.path(path)?))? else {
+        return Ok(None);
+      };
+      Ok(meta.modified()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()))
+    }
+
+    fn touch(&self, path: &str) -> io::Result<()> {
+      OpenOptions::new()
+        .write(true)
+        .open(self.path(path)?)?
+        .set_modified(SystemTime::now())
     }
   }
 }

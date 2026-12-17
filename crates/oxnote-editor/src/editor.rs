@@ -255,26 +255,37 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// A block on any page, read from the store's cache if its page is not in memory.
-  fn any_block(&self, id: BlockId) -> Option<Cow<'_, BlockState>> {
+  /// A block on any page, read from the store's cache if its page is not in memory; `None` only for a block that does
+  /// not exist (a cache file that cannot be read is an error, for code that changes what it reads).
+  fn read_block(&self, id: BlockId) -> Result<Option<Cow<'_, BlockState>>, EditorError> {
     if let Some(b) = self.loaded(id) {
-      return Some(Cow::Borrowed(b));
+      return Ok(Some(Cow::Borrowed(b)));
     }
-    match &self.source {
-      Source::Store(s) => s.block(id).ok().flatten().map(Cow::Owned),
+    Ok(match &self.source {
+      Source::Store(s) => s.block(id)?.map(Cow::Owned),
       Source::ReadOnly { .. } => None,
-    }
+    })
   }
 
-  /// A page's blocks, read from the store's cache if the page is not in memory; `None` for a page without blocks.
-  fn any_page(&self, page: PageId) -> Option<Cow<'_, PageData>> {
+  /// A page's blocks like [`Editor::read_block`]; `None` for a page without blocks.
+  fn read_page(&self, page: PageId) -> Result<Option<Cow<'_, PageData>>, EditorError> {
     if let Some(d) = self.loaded_page(page) {
-      return Some(Cow::Borrowed(d));
+      return Ok(Some(Cow::Borrowed(d)));
     }
-    match &self.source {
-      Source::Store(s) => s.read_page(page).ok().flatten().map(Cow::Owned),
+    Ok(match &self.source {
+      Source::Store(s) => s.read_page(page)?.map(Cow::Owned),
       Source::ReadOnly { .. } => None,
-    }
+    })
+  }
+
+  /// [`Editor::read_block`] for showing: an unreadable cache file reads as no block (the store warns).
+  fn any_block(&self, id: BlockId) -> Option<Cow<'_, BlockState>> {
+    self.read_block(id).ok().flatten()
+  }
+
+  /// [`Editor::read_page`] for showing: an unreadable cache file reads as no blocks (the store warns).
+  fn any_page(&self, page: PageId) -> Option<Cow<'_, PageData>> {
+    self.read_page(page).ok().flatten()
   }
 
   /// Brings the page of `block` into memory before it is changed.
@@ -296,6 +307,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if let Some(store) = self.store_mut() {
       store.insert_prefetched_page(page, data);
     }
+  }
+
+  /// Back within the store's page cache budget once an operation that loaded other pages is done.
+  fn trim(&mut self) -> Result<(), EditorError> {
+    if let Source::Store(s) = &mut self.source {
+      s.pin_page(self.page)?;
+    }
+    Ok(())
   }
 
   fn load_page(&mut self, page: PageId) -> Result<(), EditorError> {
@@ -898,6 +917,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     self.prune_selection();
+    self.trim()?;
     Ok(changed)
   }
 
@@ -1102,14 +1122,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if hits.is_empty() {
       return Ok(());
     }
-    let changes = self.removals(&hits.into_iter().collect::<Vec<_>>());
+    let changes = self.removals(&hits.into_iter().collect::<Vec<_>>())?;
     let applied = self.run(changes, false)?;
     self.pending.extend(applied);
     Ok(())
   }
 
-  /// Removal changes for `strokes`, per block in list order, each anchored to its nearest neighbour that stays.
-  fn removals(&self, strokes: &[(BlockId, StrokeId)]) -> Vec<Change> {
+  /// Removal changes for `strokes`, per block in list order, each anchored to its nearest neighbour that stays. Blocks
+  /// of pages not in memory are read from the store.
+  fn removals(&self, strokes: &[(BlockId, StrokeId)]) -> Result<Vec<Change>, EditorError> {
     let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
     for (b, s) in strokes {
       by_block.entry(*b).or_default().insert(*s);
@@ -1118,7 +1139,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     blocks.sort();
     let mut out = Vec::new();
     for b in blocks {
-      let Some(BlockContent::Ink(ink)) = self.loaded(b).map(|s| &s.block.content) else {
+      let Some(state) = self.read_block(b)? else { continue };
+      let BlockContent::Ink(ink) = &state.block.content else {
         continue;
       };
       let gone = &by_block[&b];
@@ -1137,7 +1159,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
       }
     }
-    out
+    Ok(out)
   }
 
   // ---- selection
@@ -1386,7 +1408,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         Item::Block(_) => None,
       })
       .collect();
-    let mut changes = self.removals(&strokes);
+    let mut changes = self.removals(&strokes)?;
     self.selection_rect = None;
     for item in std::mem::take(&mut self.selection) {
       if let Item::Block(b) = item

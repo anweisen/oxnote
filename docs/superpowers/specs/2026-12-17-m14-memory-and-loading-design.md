@@ -199,8 +199,14 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     `replay_all()`, so a corrupt or partial file never silently loses data or panics. `&self` reads cannot rebuild:
     `Store::notebook(&self)` shows such a page without blocks and adds a warning; callers that need the whole notebook
     (CLI, desktop and web load paths) use `Store::materialize(&mut self) -> Result<Notebook, StoreError>`, which
-    rebuilds first (review round 1, 2026-12-17). If a page this process spilled during a replay does not read back,
-    the replay starts over with every page kept in memory for the rest of the session.
+    rebuilds first (review round 1, 2026-12-17). If a page this process spilled does not read back (damaged, not
+    missing), the store rebuilds with every page kept in memory for the rest of the session. A rebuild moves no page
+    out before the call that needed it has what it asked for: `load_page` and `load_block` never move other pages out
+    (pages loaded for one editor operation stay), `materialize` and `write_snapshot` trim only once they are done,
+    and the editor trims at the end of undo, redo and PDF commands (`pin_page` of the open page). Editor code that
+    changes pages (`removals`, PDF adoption and placements) reads pages that are not in memory from the store and
+    fails on a cache read error instead of taking the page as empty. A rebuild also re-reads this device's log, so it
+    sets up the own log (next sequence number, segment) like `open` (review round 2, 2026-12-17).
   - **`pages/<page_id>.<hash16>.bin`:** Only written for non-empty pages (`!PageState::empty`). Hand-written
     little-endian encoding: block count, then per block: `BlockId` (16 B), `pos` (len + UTF-8), `position` (8 B),
     optional `size`, optional `anchor`, content tag:
@@ -221,12 +227,15 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
       never modifying committed `pages/<page_id>.<hash16>.bin` files. Reading that page back before `write_snapshot()`
       loads from the staged file and verifies its hash. Every process (desktop, `oxnote` CLI reads as the nil device)
       has its own `<time>-<id>` folder, removed when its store is dropped, so processes sharing a device's cache never
-      overwrite each other's pages.
+      overwrite each other's pages. Reading a staged page sets its file time (`Storage::touch`).
     - `Store::write_snapshot()` writes every dirty/staged page to its new content-addressed
       `v4/<device>/pages/<page_id>.<new_hash16>.bin`, writes `v4/<device>/blocks.<new_hash16>.bin`, then atomically
       `replace`s `v4/<device>/index.bin` LAST. Only AFTER `index.bin` commits does it remove superseded
-      `pages/<page_id>.<old_hash16>.bin`, old `blocks.<old_hash16>.bin`, its own staged folder's files, and other
-      `staged/` folders older than 7 days (left by a crash) or not named `<time>-<id>`.
+      `pages/<page_id>.<old_hash16>.bin`, old `blocks.<old_hash16>.bin` and its own staged folder's files.
+    - Stale staged folders of every device (incl. the nil device of CLI reads) are removed at open and after each
+      snapshot: those not named `<time>-<id>`, and those whose newest file (an empty folder: the folder itself) was
+      not written or read for 7 days (`Storage::modified_secs`; where a storage has no file times, the start time in
+      the name). A process idle that long whose staged file is gone rebuilds from the logs once.
     - A crash before `index.bin` commits leaves the previous committed snapshot 100 % intact and self-consistent; a
       crash after `index.bin` commits leaves the new snapshot 100 % intact (orphan blobs cleaned on the next
       `write_snapshot()`).
