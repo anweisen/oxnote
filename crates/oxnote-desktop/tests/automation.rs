@@ -1007,6 +1007,14 @@ fn latency_relative() {
     "large-page write p95 {:.2} ms over budget {budget:.2} ms",
     r.large_write.1
   );
+  // M10-10: lasso and drag follow the pen like writing on the same page
+  let budget = r.large_write.1 * 1.2 + 2.0;
+  for (what, p95) in [("lasso", r.large_lasso.1), ("drag", r.large_drag.1)] {
+    assert!(
+      p95 <= budget,
+      "large-page {what} p95 {p95:.2} ms over budget {budget:.2} ms"
+    );
+  }
 }
 
 #[test]

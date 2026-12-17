@@ -3,7 +3,8 @@
 //!
 //! Measures per-sample `pointer_move` during lasso, `pointer_up` (selecting about 2 000 strokes), per-sample
 //! `pointer_move` during drag with that selection, and `selection_bounds` per call: the first call after each lasso
-//! (`selection_bounds 1st`) apart from the repeated calls, so a cache shows in the repeated line.
+//! (`selection_bounds 1st`) apart from the repeated calls, so a cache shows in the repeated line, and
+//! `selected_strokes` (what a drag lifts onto the GPU).
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -85,6 +86,7 @@ fn main() {
   let mut drag_moves = Vec::with_capacity(ROUNDS * DRAG_MOVES);
   let mut bounds_first = Vec::with_capacity(ROUNDS);
   let mut bounds_calls = Vec::with_capacity(ROUNDS * BOUNDS_CALLS);
+  let mut selected_strokes = Vec::with_capacity(ROUNDS);
 
   for _ in 0..ROUNDS {
     editor.clear_selection();
@@ -110,6 +112,10 @@ fn main() {
       bounds = black_box(editor.selection_bounds().expect("selection_bounds"));
       bounds_calls.push(t.elapsed());
     }
+    let t = Instant::now();
+    let strokes = black_box(editor.selected_strokes().expect("selected_strokes"));
+    selected_strokes.push(t.elapsed());
+    assert_eq!(strokes.len(), selected);
     let r = bounds.expect("non-empty selection bounds");
     let (cx, cy) = (r.origin.x + r.size.width / 2.0, r.origin.y + r.size.height / 2.0);
 
@@ -132,4 +138,5 @@ fn main() {
   print_stats("drag pointer_move", &mut drag_moves);
   print_stats("selection_bounds 1st", &mut bounds_first);
   print_stats("selection_bounds", &mut bounds_calls);
+  print_stats("selected_strokes", &mut selected_strokes);
 }

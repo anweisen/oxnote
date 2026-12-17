@@ -2379,3 +2379,221 @@ fn unused_levels_build_no_windows() {
   render_to_rgba(d, q, &mut canvas, &whole);
   assert_eq!(canvas.owner_bind_groups_built(), 2, "level 2 built once, level 1 never");
 }
+
+/// A pen stroke, a thin 50 %-alpha stroke and a highlighter in one ink block at the page origin, apart enough that
+/// moving one by (40, 10) overlaps nothing; plus a stroke to add after the upload.
+fn lift_scene() -> (Block, Stroke, Stroke, Stroke, Stroke) {
+  let pen = stroke(InkTool::Pen, Color::rgb(20, 40, 160), 3.0, wave(10.0, 20.0, 40, true));
+  let thin = stroke(
+    InkTool::Pen,
+    Color::rgba(0, 0, 0, 128),
+    0.75,
+    uneven_points(10.0, 170.0, (1.5, 4.5), |x| 70.0 + 8.0 * (x / 20.0).sin()),
+  );
+  let hl = stroke(
+    InkTool::Highlighter,
+    Color::rgb(255, 230, 0),
+    12.0,
+    wave(10.0, 110.0, 20, false),
+  );
+  let added = stroke(InkTool::Pen, Color::rgb(200, 30, 30), 2.0, wave(10.0, 150.0, 30, true));
+  let ink = Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![pen.clone(), thin.clone(), hl.clone()],
+    }),
+  );
+  (ink, pen, thin, hl, added)
+}
+
+fn moved(s: &Stroke, by: Point) -> Stroke {
+  let mut s = s.clone();
+  for p in &mut s.points {
+    p.x += by.x;
+    p.y += by.y;
+  }
+  s
+}
+
+/// The lifted canvas: `lift_scene` uploaded, its added stroke drawn on top.
+fn lift_canvas(gpu: &Gpu, ink: &Block, added: &Stroke) -> Canvas {
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut canvas = plain_canvas(gpu);
+  canvas.set_page(
+    d,
+    q,
+    &page(vec![ink.clone()]),
+    &Notebook::new("t"),
+    &MemoryAssetStore::new(),
+  );
+  canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(added));
+  canvas
+}
+
+/// Dragged strokes draw from the lifted overlay at the drag offset: the same pixels as the page with those strokes
+/// moved, at every level of detail, and each move of the drag draws from the page cache.
+#[test]
+fn lifted_selection_draws_at_offset() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (ink, pen, thin, hl, added) = lift_scene();
+  let size = (320, 260);
+  let v = view(size, 1.0, Point::ZERO);
+  let t = target(&gpu, size);
+  let by = Point::new(40.0, 10.0);
+  // the host after the drop: the moved strokes replace the originals
+  let expected = |lifted: &[&Stroke], level: usize| {
+    let mut canvas = lift_canvas(&gpu, &ink, &added);
+    let keys: Vec<_> = lifted.iter().map(|s| (ink.id, s.id)).collect();
+    canvas.remove_strokes(d, q, &keys);
+    let moved: Vec<Stroke> = lifted.iter().map(|s| moved(s, by)).collect();
+    canvas.add_strokes(d, q, ink.id, ink.position, &moved);
+    canvas.set_detail_level(Some(level));
+    render_to_rgba(d, q, &mut canvas, &v)
+  };
+  let mut canvas = lift_canvas(&gpu, &ink, &added);
+  let original = render_to_rgba(d, q, &mut canvas, &v);
+  let lift = |canvas: &mut Canvas, strokes: &[&Stroke]| {
+    let lifted: Vec<_> = strokes.iter().map(|s| (ink.id, ink.position, (*s).clone())).collect();
+    canvas.lift(d, q, &lifted);
+  };
+  lift(&mut canvas, &[&pen, &added]);
+  assert!(canvas.is_lifted());
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &v) == original,
+    "lifted at offset 0 looks the same"
+  );
+  // a drag: moves draw the cached page and the lifted overlay
+  canvas.render(d, q, &t, &v);
+  let renders = canvas.page_renders();
+  for i in 1..=4 {
+    canvas.set_lift_offset(q, Point::new(by.x * i as f32 / 4.0, by.y * i as f32 / 4.0));
+    canvas.render(d, q, &t, &v);
+  }
+  assert_eq!(canvas.page_renders(), renders, "a move renders no page");
+  for level in 0..3 {
+    canvas.set_detail_level(Some(level));
+    let got = render_to_rgba(d, q, &mut canvas, &v);
+    assert!(
+      got == expected(&[&pen, &added], level),
+      "level {level}: lifted differs from moved"
+    );
+  }
+  canvas.set_detail_level(None);
+  check_with(
+    "lifted_selection",
+    size,
+    &render_to_rgba(d, q, &mut canvas, &v),
+    DEFAULT,
+  );
+
+  // a lifted highlighter still uses the page cache per move; thin translucent ink keeps its coverage links
+  lift(&mut canvas, &[&pen, &thin, &hl, &added]);
+  canvas.render(d, q, &t, &v);
+  let hl_renders = canvas.page_renders();
+  canvas.set_lift_offset(q, by);
+  canvas.render(d, q, &t, &v);
+  assert_eq!(
+    canvas.page_renders(),
+    hl_renders,
+    "moving a lifted highlighter renders no page"
+  );
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &v) == expected(&[&pen, &thin, &hl, &added], 0),
+    "with thin translucent ink and a highlighter"
+  );
+
+  // the drop moved them: they stay hidden until the editor's delta replaces them
+  canvas.unlift(d, q, false);
+  assert!(!canvas.is_lifted());
+  let keys = [(ink.id, pen.id), (ink.id, thin.id), (ink.id, hl.id), (ink.id, added.id)];
+  canvas.remove_strokes(d, q, &keys);
+  canvas.add_strokes(
+    d,
+    q,
+    ink.id,
+    ink.position,
+    &[moved(&pen, by), moved(&thin, by), moved(&hl, by), moved(&added, by)],
+  );
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &v) == expected(&[&pen, &thin, &hl, &added], 0),
+    "after the drop"
+  );
+}
+
+/// A drag that moves nothing shows the strokes where they were: the same pixels as before the lift, the thin
+/// translucent stroke included (its coverage links survive), at every level of detail.
+#[test]
+fn unlift_restore_shows_the_original() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (ink, pen, thin, hl, added) = lift_scene();
+  let size = (320, 260);
+  let mut canvas = lift_canvas(&gpu, &ink, &added);
+  for zoom in [1.0, 0.03] {
+    let v = view(size, zoom, Point::ZERO);
+    let before = render_to_rgba(d, q, &mut canvas, &v);
+    let lifted: Vec<_> = [&pen, &thin, &hl, &added]
+      .iter()
+      .map(|s| (ink.id, ink.position, (*s).clone()))
+      .collect();
+    canvas.lift(d, q, &lifted);
+    canvas.set_lift_offset(q, Point::new(40.0, 10.0));
+    assert!(render_to_rgba(d, q, &mut canvas, &v) != before, "zoom {zoom}: moved");
+    canvas.unlift(d, q, true);
+    assert!(render_to_rgba(d, q, &mut canvas, &v) == before, "zoom {zoom}: restored");
+  }
+  let thin_only = view(size, 4.0, Point::new(10.0, 60.0));
+  let before = render_to_rgba(d, q, &mut canvas, &thin_only);
+  canvas.lift(d, q, &[(ink.id, ink.position, thin.clone())]);
+  canvas.unlift(d, q, true);
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &thin_only) == before,
+    "thin stroke zoomed in"
+  );
+}
+
+/// A page prepared again in the middle of a drag (a background prepare) keeps the lifted strokes hidden, also strokes
+/// the host replays on top of it, and shows them again on a restoring drop.
+#[test]
+fn lift_survives_set_prepared() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (ink, pen, _, _, added) = lift_scene();
+  let size = (320, 260);
+  let v = view(size, 1.0, Point::ZERO);
+  let mut canvas = lift_canvas(&gpu, &ink, &added);
+  let original = render_to_rgba(d, q, &mut canvas, &v);
+  canvas.lift(
+    d,
+    q,
+    &[
+      (ink.id, ink.position, pen.clone()),
+      (ink.id, ink.position, added.clone()),
+    ],
+  );
+  canvas.set_lift_offset(q, Point::new(40.0, 10.0));
+  let dragging = render_to_rgba(d, q, &mut canvas, &v);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let prepared = canvas.preparer().prepare(&page(vec![ink.clone()]), &nb, &store);
+  canvas.set_prepared(d, q, prepared);
+  // the host replays what it drew since the prepare started
+  canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&added));
+  assert!(canvas.is_lifted());
+  assert!(render_to_rgba(d, q, &mut canvas, &v) == dragging, "not drawn twice");
+  canvas.unlift(d, q, true);
+  assert!(render_to_rgba(d, q, &mut canvas, &v) == original, "restored");
+
+  // clear_page while lifted drops the overlay too, so a subsequent page never draws stale lifted ink
+  canvas.lift(d, q, &[(ink.id, ink.position, pen.clone())]);
+  canvas.set_lift_offset(q, Point::new(40.0, 10.0));
+  canvas.clear_page();
+  assert!(!canvas.is_lifted());
+  canvas.set_page(d, q, &page(vec![]), &nb, &store);
+  let mut blank = plain_canvas(&gpu);
+  blank.set_page(d, q, &page(vec![]), &nb, &store);
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &v) == render_to_rgba(d, q, &mut blank, &v),
+    "clear_page clears the lifted overlay"
+  );
+}

@@ -119,7 +119,7 @@ Status: moved to M16 (M16-1) on 2026-12-16; full text there.
 
 ### M10-4 Pen latency and frame time on huge pages
 
-Status: open.
+Status: needs check (Windows: W8).
 
 Problem: latency feels good on a small page; it must stay good on huge pages (thousands of ink containers, images,
 PDF pages). Measure input-to-present latency (injected pen end-to-end, p50/p95) and frame times while writing and
@@ -225,7 +225,7 @@ it feels like an iPad app.
 
 ### M10-10 Lasso selection lags behind the pen on huge pages
 
-Status: open.
+Status: needs check (Windows: W8).
 
 Report (user, 2026-12-07): on a huge or very full page the lasso select tool drags with a lot of delay behind the pen;
 OneNote is faster there.
@@ -267,6 +267,38 @@ editor `pointer_move` itself is under 0.1 us.
 After the page layer cache (2026-12-17, M10 Task 7; numbers in M10-4): lasso frames draw from the cached page, Intel
 iGPU `lasso 100 %` mean 0.40 ms (fit-to-curve 0.40 ms); `latency_full` lasso p50 11.33 ms / p95 17.19 ms, drag
 p50 13.19 ms / p95 22.69 ms.
+
+After lifted selection drag and cached selection bounds (2026-12-17, M10 Task 9; same machine, fixture and method):
+`Editor::selection_bounds` is cached until the selection or its content changes; starting a drag hides the selected
+strokes at every level of detail (and in `added`) and uploads them once into a lifted overlay whose offset is updated
+with one uniform write per move (lifted highlighters composite in the overlay pass so selections with highlighters keep
+the page cache); dropping with a move delta replaces them, while a zero-offset drop, cancel or read-only error restores
+the hidden ranges.
+
+`oxnote-editor` `lasso_bench` (release, CPU, 2 124 strokes selected, 10 rounds, median of 3 runs):
+
+| Operation | Mean (us) | p95 (us) |
+|---|---|---|
+| `lasso pointer_move` (per sample) | 0.03 | 0.02 |
+| `lasso pointer_up` (2 124 strokes) | 66328.25 | 67254.07 |
+| `drag pointer_move` (per sample) | 0.02 | 0.02 |
+| `selection_bounds 1st` (first call after a lasso) | 1037.32 | 1094.03 |
+| `selection_bounds` (repeated calls) | 0.01 | 0.01 |
+| `selected_strokes` (once at drag start) | 3653.96 | 3904.04 |
+
+Intel iGPU `bench -- --synthetic-large` (median of 3 runs): plain upload 133 ms, full page 3.52 / 4.21 ms, zoom 100 %
+2.34 / 2.64 ms, write 100 % 0.45 / 0.62 ms, lasso 100 % 0.42 / 0.54 ms; fit-to-curve upload 313 ms, full page
+4.73 / 4.84 ms, zoom 100 % 3.63 / 3.72 ms, write 100 % 0.44 / 0.56 ms, lasso 100 % 0.41 / 0.54 ms.
+
+End-to-end automation channel (release, Mesa llvmpipe, readback host; lifted strokes drawn live on every drag move):
+
+| Test | Small write p50 / p95 (ms) | Large write p50 / p95 (ms) | Large lasso p50 / p95 (ms) | Large drag p50 / p95 (ms) |
+|---|---|---|---|---|
+| `latency_relative` (4 000 strokes) | 11.09 / 17.90 | 11.60 / 17.34 | 12.06 / 17.27 | 12.16 / 15.90 |
+| `latency_full` (20 000 strokes) | 11.65 / 15.69 | 11.73 / 16.25 | 11.45 / 15.74 | 16.46 / 24.60 |
+
+Budgets met: `selection_bounds` cached 0.01 us (under 5 us); `latency_relative` asserts lasso p95 and drag p95 <=
+large-page write p95 x 1.2 + 2 ms (release llvmpipe: write 17.34 ms, budget 22.81 ms, lasso 17.27 ms, drag 15.90 ms).
 
 ### M10-11 The toolbar shows the eraser while the pen erases
 

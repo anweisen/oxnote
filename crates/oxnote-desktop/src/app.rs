@@ -120,6 +120,8 @@ struct Viewer {
   tool: Option<Tool>,
   /// A left-button gesture is going to the editor.
   inking: bool,
+  /// The selection is being dragged: its strokes are lifted on the canvas.
+  dragging: bool,
   /// Show the page at 100 % from its origin when the prepared page arrives (page switch, not an edit).
   reset_view: bool,
   /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
@@ -259,6 +261,11 @@ impl Viewer {
     self.selected = page;
     self.reset_view = true;
     self.since_prepare.clear();
+    if std::mem::take(&mut self.dragging) {
+      self
+        .host
+        .with_canvas(&mut |device, queue, canvas| canvas.unlift(device, queue, true));
+    }
     if let (Some(doc), Some(r)) = (&mut self.doc, &self.selected)
       && let Some(id) = tree::page(&doc.notebook, r).map(|p| p.id)
       && let Err(e) = doc.editor.open_page(id)
@@ -593,10 +600,29 @@ impl Viewer {
     self.update_sync();
   }
 
-  /// Hands the editor's changes to the canvas: strokes directly, changed blocks by preparing the page again.
+  /// Hands the editor's changes to the canvas: strokes directly, changed blocks by preparing the page again. A drag
+  /// lifts the selected strokes at its start and only moves them on the GPU until the drop.
   fn apply_delta(&mut self, cx: &mut Context<Self>) {
     let Some(doc) = &mut self.doc else { return };
     let delta = doc.editor.take_delta();
+    let drag = doc.editor.drag_offset();
+    let lift = match drag.is_some() && !self.dragging {
+      true => Some(doc.editor.selected_strokes().unwrap_or_default()),
+      false => None,
+    };
+    // a drop that moved strokes replaces them through the delta; anything else (zero move, read-only, cancel, undo)
+    // shows them where they were
+    let drop = self.dragging && drag.is_none();
+    let restore = !drop
+      || delta.added_strokes.is_empty()
+      || !{
+        let sel: std::collections::HashSet<_> = doc.editor.selection().iter().copied().collect();
+        delta
+          .added_strokes
+          .iter()
+          .any(|(b, _, s)| sel.contains(&oxnote_editor::Item::Stroke(*b, s.id)))
+      };
+    self.dragging = drag.is_some();
     let mut wet = wet_strokes(&mut doc.editor);
     let caret = doc.editor.text_caret();
     let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
@@ -605,7 +631,16 @@ impl Viewer {
     }
     let mut page_bounds = None;
     self.host.with_canvas(&mut |device, queue, canvas| {
+      if drop {
+        canvas.unlift(device, queue, restore);
+      }
       replay(&events, device, queue, canvas);
+      if let Some(strokes) = &lift {
+        canvas.lift(device, queue, strokes);
+      }
+      if let Some(offset) = drag {
+        canvas.set_lift_offset(queue, offset);
+      }
       wet.extend(caret_stroke(caret.as_ref(), canvas));
       canvas.set_wet(device, queue, &wet);
       page_bounds = Some(canvas.page_bounds());
@@ -1668,6 +1703,7 @@ pub fn run(mut opts: Options) {
               pdf_tiles: PdfTiles::default(),
               tool: opts.pen.then_some(Tool::Pen),
               inking: false,
+              dragging: false,
               reset_view: false,
               since_prepare: Vec::new(),
               tick_scheduled: false,

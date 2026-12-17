@@ -72,6 +72,8 @@ pub struct Canvas {
   scene: Option<Scene>,
   /// Strokes added since the page was uploaded, in insertion order.
   added: Vec<Added>,
+  /// Strokes lifted for a drag ([`Canvas::lift`]): hidden where the page draws them.
+  lifted: HashSet<(BlockId, StrokeId)>,
   /// Image bytes uploaded per frame, see [`Canvas::set_upload_budget`].
   upload_budget: u64,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
@@ -83,6 +85,8 @@ pub struct Canvas {
 struct Added {
   key: (BlockId, StrokeId),
   highlighter: bool,
+  /// Lifted: drawn by the lifted overlay instead.
+  hidden: bool,
   shapes: Vec<Shape>,
 }
 
@@ -114,6 +118,7 @@ impl Canvas {
       },
       scene: None,
       added: Vec::new(),
+      lifted: HashSet::new(),
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       images: ImageCache::default(),
@@ -163,13 +168,16 @@ impl Canvas {
       .upload_images(device, queue, self.upload_budget, &HashSet::new());
     self.scene = Some(prepared.scene);
     self.added.clear();
+    // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
+    self.hide_lifted(device, queue);
   }
 
   /// Drop the current page; `render` then only clears to the background.
   pub fn clear_page(&mut self) {
     self.scene = None;
     self.added.clear();
-    self.renderer.invalidate();
+    self.lifted.clear();
+    self.renderer.clear_lifted();
   }
 
   /// Content bounds of the current page in points.
@@ -237,11 +245,90 @@ impl Canvas {
       self.added.push(Added {
         key: (block, stroke.id),
         highlighter: stroke.tool == InkTool::Highlighter,
+        hidden: self.lifted.contains(&(block, stroke.id)),
         shapes,
       });
     }
     self.upload_added(device, queue);
     self.renderer.invalidate();
+  }
+
+  /// Lift `strokes` (block, page origin of the block, stroke) for a drag: they stop drawing where they are (the page
+  /// at every level of detail, or strokes added since the upload) and draw once more from the lifted overlay, above
+  /// the page, moved by [`Canvas::set_lift_offset`], so each move of the drag costs one uniform write. Strokes that
+  /// were lifted before are shown again first.
+  pub fn lift(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[(BlockId, Point, Stroke)]) {
+    self.unlift(device, queue, true);
+    if self.scene.is_none() || strokes.is_empty() {
+      return;
+    }
+    self.lifted = strokes.iter().map(|(b, _, s)| (*b, s.id)).collect();
+    self.hide_lifted(device, queue);
+    let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
+    for (_, origin, stroke) in strokes {
+      let out = if stroke.tool == InkTool::Highlighter {
+        &mut highlighter
+      } else {
+        &mut ink
+      };
+      shape::expand_stroke(stroke, *origin, out);
+    }
+    self.renderer.set_lifted(device, queue, &mut ink, &highlighter);
+  }
+
+  /// Draws the lifted strokes moved by `offset` page points.
+  pub fn set_lift_offset(&mut self, queue: &wgpu::Queue, offset: Point) {
+    self.renderer.set_lift_offset(queue, offset);
+  }
+
+  /// Ends a lift. With `restore` the lifted strokes draw where they were again (a drop that moved nothing, or a
+  /// cancelled drag); without, they stay hidden until the host replaces them (the editor's move delta).
+  pub fn unlift(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, restore: bool) {
+    if self.lifted.is_empty() {
+      return;
+    }
+    let keys = std::mem::take(&mut self.lifted);
+    self.renderer.set_lifted(device, queue, &mut [], &[]);
+    if !restore {
+      self.added.retain(|a| !keys.contains(&a.key));
+      return;
+    }
+    if let Some(scene) = &self.scene {
+      let ranges: Vec<_> = keys.iter().filter_map(|k| scene.strokes.get(k).cloned()).collect();
+      self.renderer.show(queue, &ranges, scene);
+    }
+    if self.added.iter().any(|a| a.hidden) {
+      self.added.iter_mut().for_each(|a| a.hidden = false);
+      self.upload_added(device, queue);
+    }
+  }
+
+  /// Whether strokes are lifted ([`Canvas::lift`]).
+  pub fn is_lifted(&self) -> bool {
+    !self.lifted.is_empty()
+  }
+
+  /// Hides the lifted strokes in the uploaded page and among the added ones.
+  fn hide_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    let Some(scene) = &self.scene else { return };
+    if self.lifted.is_empty() {
+      return;
+    }
+    let ranges: Vec<_> = self
+      .lifted
+      .iter()
+      .filter_map(|k| scene.strokes.get(k).cloned())
+      .collect();
+    self.renderer.hide(queue, &ranges);
+    let mut changed = false;
+    for a in &mut self.added {
+      let hidden = self.lifted.contains(&a.key);
+      changed |= a.hidden != hidden;
+      a.hidden = hidden;
+    }
+    if changed {
+      self.upload_added(device, queue);
+    }
   }
 
   /// Whether images of the page are still being uploaded (a few per frame, visible ones first); until then they draw
@@ -304,7 +391,7 @@ impl Canvas {
 
   fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
-    for a in &self.added {
+    for a in self.added.iter().filter(|a| !a.hidden) {
       if a.highlighter {
         highlighter.extend_from_slice(&a.shapes);
       } else {

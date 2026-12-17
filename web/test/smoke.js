@@ -168,9 +168,11 @@ async function penStroke(page, fx, fy) {
 
 const pageCount = (page) => page.evaluate(() => document.querySelectorAll("#tree .page").length);
 
-// share of canvas pixels that are not white, from a screenshot (a WebGL canvas cannot be read back after present)
-async function inked(page) {
-  const png = (await page.locator("#canvas").screenshot()).toString("base64");
+// share of canvas pixels (or of `clip`, page pixels) that are not white, from a screenshot (a WebGL canvas cannot be
+// read back after present)
+async function inked(page, clip) {
+  const shot = clip ? page.screenshot({ clip }) : page.locator("#canvas").screenshot();
+  const png = (await shot).toString("base64");
   return page.evaluate(async (png) => {
     const img = new Image();
     img.src = `data:image/png;base64,${png}`;
@@ -951,6 +953,57 @@ server.listen(0, async () => {
     check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
     check((await touch.evaluate(() => localStorage.getItem("oxnote-touch"))) === "draw", "the toggle is remembered");
     await touch.close();
+
+    // M10-10: a dragged selection moves on screen before the drop; a drop that moves nothing leaves it in place
+    const dragPage = await start(browser, errors);
+    await pickFolder(dragPage, notebook);
+    {
+      const b = await dragPage.locator("#canvas").boundingBox();
+      const [sx, sy] = [b.x + b.width * 0.15, b.y + b.height * 0.55];
+      const area = (dy) => ({ x: sx - 6, y: sy - 6 + dy, width: 108, height: 34 });
+      const share = (v) => (v * 100).toFixed(2);
+      const [at0, below0] = [await inked(dragPage, area(0)), await inked(dragPage, area(80))];
+      await dragPage.evaluate(() => window.oxnote.setTool("pen"));
+      await dragPage.mouse.move(sx, sy);
+      await dragPage.mouse.down();
+      for (let i = 1; i <= 16; i++) await dragPage.mouse.move(sx + i * 6, sy + (i % 2) * 20);
+      await dragPage.mouse.up();
+      await dragPage.evaluate(() => window.oxnote.setTool("lasso"));
+      await dragPage.mouse.move(sx - 30, sy - 30);
+      await dragPage.mouse.down();
+      for (const [x, y] of [
+        [sx + 130, sy - 30],
+        [sx + 130, sy + 50],
+        [sx - 30, sy + 50],
+        [sx - 30, sy - 28],
+      ]) {
+        await dragPage.mouse.move(x, y, { steps: 8 });
+      }
+      await dragPage.mouse.up();
+      await dragPage.waitForTimeout(300);
+      const at1 = await inked(dragPage, area(0));
+      check(at1 > at0 + 0.02, `the new stroke is drawn (${share(at0)} -> ${share(at1)} %)`);
+      // a drop without a move
+      await dragPage.mouse.move(sx + 48, sy + 10);
+      await dragPage.mouse.down();
+      await dragPage.mouse.up();
+      await dragPage.waitForTimeout(300);
+      const kept = await inked(dragPage, area(0));
+      check(Math.abs(kept - at1) < 0.01, `a drop that moves nothing leaves the stroke (${share(at1)} -> ${share(kept)} %)`);
+      await dragPage.mouse.down();
+      await dragPage.mouse.move(sx + 48, sy + 90, { steps: 10 });
+      await dragPage.waitForTimeout(300);
+      const [at2, below2] = [await inked(dragPage, area(0)), await inked(dragPage, area(80))];
+      check(
+        at2 <= at0 + 0.01 && below2 > below0 + 0.02,
+        `before the drop the stroke is drawn moved (${share(at0)}/${share(below0)} -> ${share(at2)}/${share(below2)} %)`,
+      );
+      await dragPage.mouse.up();
+      await dragPage.waitForTimeout(300);
+      const below3 = await inked(dragPage, area(80));
+      check(Math.abs(below3 - below2) < 0.02, `the drop keeps it there (${share(below2)} -> ${share(below3)} %)`);
+    }
+    await dragPage.close();
 
     // M10: the pen always writes (also with the hand), Ctrl and middle drag pan, Ctrl+wheel zooms smoothly, scrolling
     // stops at the content, a flung page glides on, prefers-reduced-motion, the toolbar shows the eraser while erasing

@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use oxnote_core::{
-  Block, BlockContent, BlockId, InkTool, Notebook, NotebookId, Page, PageId, Point, SectionId, Stroke, TextItem,
+  Block, BlockContent, BlockId, InkTool, Notebook, NotebookId, Page, PageId, Point, Rect, SectionId, Stroke, TextItem,
 };
 use oxnote_editor::{Editor, EditorError, Item, Motion, PointerKind, Sample, TextPos, Tool};
 use oxnote_store::{MemoryStorage, Op, Store};
@@ -855,4 +855,125 @@ fn pen_down_with_text_tool_opens_text_box() {
   assert!(ed.text_caret().is_some(), "pen with the text tool opens a text box");
   ed.pointer_up().unwrap();
   assert!(strokes(&ed.page().unwrap()).is_empty());
+}
+
+/// The selection's bounds as an editor that never cached them computes them, from the stored notebook.
+fn fresh_bounds(ed: &Editor<MemoryStorage>, laid_out: &HashMap<BlockId, Rect>) -> Option<Rect> {
+  let mut fresh = Editor::<MemoryStorage>::without_store(&ed.notebook());
+  fresh.open_page(ed.page_id().unwrap()).unwrap();
+  fresh.set_block_bounds(laid_out.clone());
+  fresh.select(ed.selection().to_vec());
+  assert_eq!(fresh.selection(), ed.selection());
+  fresh.selection_bounds().unwrap()
+}
+
+#[test]
+fn selection_bounds_follow_moves_and_undo() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (20.0, 20.0)]);
+  draw(&mut ed, &[(30.0, 12.0), (50.0, 14.0)]);
+  let image = ed
+    .insert_image(b"\x89PNG\r\n\x1a\nxx", (40, 40), Point::new(5.0, 30.0), 500.0, None)
+    .unwrap();
+  let mut laid_out = HashMap::new();
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(0.0, 0.0, 70.0, 70.0));
+  assert_eq!(ed.selection().len(), 3, "{:?}", ed.selection());
+  fn check(ed: &mut Editor<MemoryStorage>, laid_out: &HashMap<BlockId, Rect>, what: &str) -> Option<Rect> {
+    let cached = ed.selection_bounds().unwrap();
+    assert_eq!(cached, fresh_bounds(ed, laid_out), "after {what}");
+    cached
+  }
+  let start = check(&mut ed, &laid_out, "lasso");
+  // drag from inside the selection
+  gesture(&mut ed, PointerKind::Mouse, &[(15.0, 15.0), (40.0, 25.0)]);
+  let moved = check(&mut ed, &laid_out, "drag");
+  assert_ne!(moved, start);
+  ed.move_selection(-5.0, 3.0).unwrap();
+  check(&mut ed, &laid_out, "move_selection");
+  assert!(ed.undo().unwrap());
+  assert_eq!(check(&mut ed, &laid_out, "undo"), moved);
+  assert!(ed.redo().unwrap());
+  check(&mut ed, &laid_out, "redo");
+  // strokes only: no block moves
+  let all = ed.selection().to_vec();
+  ed.select(all.iter().copied().filter(|i| matches!(i, Item::Stroke(..))).collect());
+  let strokes_only = check(&mut ed, &laid_out, "select");
+  ed.move_selection(7.0, 2.0).unwrap();
+  assert_ne!(check(&mut ed, &laid_out, "moving strokes"), strokes_only);
+  assert!(ed.undo().unwrap());
+  assert_eq!(check(&mut ed, &laid_out, "undoing a stroke move"), strokes_only);
+  ed.select(all);
+
+  // another device moves a selected stroke
+  let mut other = Store::open(ed.store().unwrap().storage().clone(), Uuid::from_u128(2)).unwrap();
+  let page = ed.page().unwrap();
+  let layer = page
+    .blocks
+    .iter()
+    .find(|b| matches!(b.content, BlockContent::Ink(_)))
+    .unwrap()
+    .id;
+  let mut s0 = strokes(&page)[0].clone();
+  s0.points.iter_mut().for_each(|p| p.y += 200.0);
+  other
+    .apply(
+      vec![Op::AddStrokes {
+        block: layer,
+        strokes: vec![s0],
+        after: None,
+        revive: false,
+      }],
+      5,
+    )
+    .unwrap();
+  let before_sync = ed.selection_bounds().unwrap();
+  sync(&other, &mut ed);
+  assert_ne!(check(&mut ed, &laid_out, "refresh"), before_sync);
+
+  // the canvas lays the image out larger than the estimate
+  laid_out.insert(image, Rect::new(0.0, 0.0, 300.0, 400.0));
+  ed.set_block_bounds(laid_out.clone());
+  assert_eq!(
+    check(&mut ed, &laid_out, "set_block_bounds").map(|r| r.size.height),
+    Some(400.0)
+  );
+
+  // starting a new lasso outside the selection clears the cached bounds at once
+  ed.pointer_down(PointerKind::Mouse, Sample::new(900.0, 900.0, 0))
+    .unwrap();
+  assert_eq!(check(&mut ed, &laid_out, "lasso pointer_down outside"), None);
+  ed.pointer_cancel().unwrap();
+  assert_eq!(check(&mut ed, &laid_out, "lasso pointer_cancel"), None);
+
+  // tap_select refreshes the cached bounds
+  ed.tap_select(Point::new(50.0, 50.0)).unwrap();
+  check(&mut ed, &laid_out, "tap_select");
+
+  ed.clear_selection();
+  assert_eq!(check(&mut ed, &laid_out, "clear_selection"), None);
+}
+
+#[test]
+fn selected_strokes_with_their_block_origins() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (20.0, 20.0)]);
+  draw(&mut ed, &[(100.0, 100.0), (120.0, 100.0)]);
+  draw(&mut ed, &[(30.0, 12.0), (50.0, 14.0)]);
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(0.0, 0.0, 70.0, 70.0));
+  let page = ed.page().unwrap();
+  let all = strokes(&page);
+  let got = ed.selected_strokes().unwrap();
+  let layer = page.blocks[0].id;
+  assert_eq!(
+    got,
+    vec![
+      (layer, Point::ZERO, all[0].clone()),
+      (layer, Point::ZERO, all[2].clone())
+    ],
+    "selected strokes in block order"
+  );
+  ed.clear_selection();
+  assert!(ed.selected_strokes().unwrap().is_empty());
 }

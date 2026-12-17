@@ -98,6 +98,8 @@ pub struct Viewer {
   /// `None`: the hand.
   tool: Option<Tool>,
   error: Option<String>,
+  /// The selection is being dragged: its strokes are lifted on the canvas.
+  dragging: bool,
   /// Which pointer draws, pans or zooms (fingers pan once a pen was seen).
   router: InputRouter,
   /// Scroll bounds, the wheel zoom animation and the touch fling.
@@ -192,6 +194,7 @@ impl Viewer {
       nav: Navigator::default(),
       mouse_pan: None,
       error: None,
+      dragging: false,
     })
   }
 
@@ -228,6 +231,9 @@ impl Viewer {
     for key in self.tickets.drain() {
       self.canvas.pdf_tile_unavailable(key);
     }
+    if std::mem::take(&mut self.dragging) {
+      self.canvas.unlift(&self.device, &self.queue, true);
+    }
     if !self.pages.is_empty() {
       self.show_page(0);
     }
@@ -244,6 +250,9 @@ impl Viewer {
     };
     if opened.editor.open_page(*id).is_err() {
       return;
+    }
+    if std::mem::take(&mut self.dragging) {
+      self.canvas.unlift(&self.device, &self.queue, true);
     }
     self.prepare();
     self.nav.stop();
@@ -748,7 +757,8 @@ impl Viewer {
   }
 
   /// Runs an editor command and shows what changed: strokes directly on the canvas, changed blocks by preparing the
-  /// page again (synchronous here: the browser has one thread for us).
+  /// page again (synchronous here: the browser has one thread for us). A drag lifts the selected strokes at its
+  /// start and only moves them on the GPU until the drop.
   fn edit(&mut self, f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>) {
     let Some(opened) = &mut self.opened else { return };
     let now = wall_ms();
@@ -756,6 +766,25 @@ impl Viewer {
       self.error = Some(e.to_string());
     }
     let delta = opened.editor.take_delta();
+    let drag = opened.editor.drag_offset();
+    let lift = match drag.is_some() && !self.dragging {
+      true => Some(opened.editor.selected_strokes().unwrap_or_default()),
+      false => None,
+    };
+    if self.dragging && drag.is_none() {
+      // a drop that moved strokes replaces them through the delta; anything else (zero move, read-only, cancel, undo)
+      // shows them where they were
+      let restore = delta.added_strokes.is_empty()
+        || !{
+          let sel: std::collections::HashSet<_> = opened.editor.selection().iter().copied().collect();
+          delta
+            .added_strokes
+            .iter()
+            .any(|(b, _, s)| sel.contains(&oxnote_editor::Item::Stroke(*b, s.id)))
+        };
+      self.canvas.unlift(&self.device, &self.queue, restore);
+    }
+    self.dragging = drag.is_some();
     if delta.reload || !delta.changed_blocks.is_empty() {
       self.prepare();
     } else {
@@ -769,6 +798,12 @@ impl Viewer {
       }
       // added strokes grow the content, and with it how far the page scrolls
       self.set_bounds();
+    }
+    if let Some(strokes) = &lift {
+      self.canvas.lift(&self.device, &self.queue, strokes);
+    }
+    if let Some(offset) = drag {
+      self.canvas.set_lift_offset(&self.queue, offset);
     }
     self.show_wet();
   }

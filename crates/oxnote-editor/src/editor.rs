@@ -140,6 +140,11 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   text: Option<TextBox>,
   delta: PageDelta,
   bounds: HashMap<BlockId, Rect>,
+  /// [`Editor::selection_bounds`] until the selection or what it covers changes.
+  selection_rect: Option<Option<Rect>>,
+  /// Times the selection bounds were computed.
+  #[cfg(test)]
+  bounds_computed: usize,
 }
 
 impl<S: Storage, C: Storage> Editor<S, C> {
@@ -166,6 +171,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       text: None,
       delta: PageDelta::default(),
       bounds: HashMap::new(),
+      selection_rect: None,
+      #[cfg(test)]
+      bounds_computed: 0,
     }
   }
 
@@ -364,6 +372,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// without an entry use an estimate.
   pub fn set_block_bounds(&mut self, bounds: HashMap<BlockId, Rect>) {
     self.bounds = bounds;
+    self.selection_rect = None;
   }
 
   pub fn take_delta(&mut self) -> PageDelta {
@@ -412,6 +421,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn invalidate(&mut self, index: bool) {
     self.cache = None;
+    self.selection_rect = None;
     if index {
       self.index = None;
     }
@@ -499,6 +509,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// elsewhere since) is left alone. Returns the changes as applied: with current `from`, new ids for recreated
   /// blocks (a deleted id stays deleted), skipped ones left out.
   fn run(&mut self, changes: Vec<Change>, check: bool) -> Result<Vec<Change>, EditorError> {
+    self.selection_rect = None;
     let mut applied = Vec::new();
     let mut remap = HashMap::new();
     let mut changes = changes.into_iter().peekable();
@@ -719,6 +730,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn remap_all(&mut self, map: &HashMap<BlockId, BlockId>) {
+    self.selection_rect = None;
     for c in self
       .undo
       .iter_mut()
@@ -834,7 +846,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             offset: Point::ZERO,
           });
         } else {
-          self.selection.clear();
+          self.clear_selection();
           self.gesture = Some(Gesture::Lasso(vec![p]));
         }
       }
@@ -1044,6 +1056,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   pub fn clear_selection(&mut self) {
     self.selection.clear();
+    self.selection_rect = None;
   }
 
   pub fn select(&mut self, items: Vec<Item>) {
@@ -1052,6 +1065,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn prune_selection(&mut self) {
+    self.selection_rect = None;
     let items = std::mem::take(&mut self.selection);
     self.selection = items
       .into_iter()
@@ -1062,29 +1076,78 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       .collect();
   }
 
-  /// Page rectangle around the selection.
+  /// Page rectangle around the selection; computed once until the selection or what it covers changes.
   pub fn selection_bounds(&mut self) -> Result<Option<Rect>, EditorError> {
+    if let Some(r) = self.selection_rect {
+      return Ok(r);
+    }
+    #[cfg(test)]
+    {
+      self.bounds_computed += 1;
+    }
     let mut out: Option<Rect> = None;
+    let mut add = |r: Rect| out = Some(out.map_or(r, |o: Rect| o.union(&r)));
+    let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
     for item in self.selection.clone() {
-      let r = match item {
-        Item::Block(b) => self.block_rect(b)?,
-        Item::Stroke(b, s) => {
-          let origin = self.origin(b)?;
-          self.stroke_of(b, s).and_then(|(_, s)| {
-            let r = s.bounds()?;
-            let m = s.width / 2.0;
-            Some(Rect::new(
-              r.origin.x + origin.x - m,
-              r.origin.y + origin.y - m,
-              r.size.width + 2.0 * m,
-              r.size.height + 2.0 * m,
-            ))
-          })
+      match item {
+        Item::Block(b) => {
+          if let Some(r) = self.block_rect(b)? {
+            add(r);
+          }
         }
-      };
-      if let Some(r) = r {
-        out = Some(out.map_or(r, |o| o.union(&r)));
+        Item::Stroke(b, s) => {
+          by_block.entry(b).or_default().insert(s);
+        }
       }
+    }
+    let mut blocks: Vec<BlockId> = by_block.keys().copied().collect();
+    blocks.sort();
+    for b in blocks {
+      let ids = &by_block[&b];
+      let origin = self.origin(b)?;
+      let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
+        continue;
+      };
+      for s in ink.strokes.iter().filter(|s| ids.contains(&s.id)) {
+        let Some(r) = s.bounds() else { continue };
+        let m = s.width / 2.0;
+        add(Rect::new(
+          r.origin.x + origin.x - m,
+          r.origin.y + origin.y - m,
+          r.size.width + 2.0 * m,
+          r.size.height + 2.0 * m,
+        ));
+      }
+    }
+    self.selection_rect = Some(out);
+    Ok(out)
+  }
+
+  /// The selected strokes with the page origin of their block, block by block in stroke order: what a host draws
+  /// moved while the selection is dragged.
+  pub fn selected_strokes(&mut self) -> Result<Vec<(BlockId, Point, Stroke)>, EditorError> {
+    let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
+    for item in &self.selection {
+      if let Item::Stroke(b, s) = item {
+        by_block.entry(*b).or_default().insert(*s);
+      }
+    }
+    let mut blocks: Vec<BlockId> = by_block.keys().copied().collect();
+    blocks.sort();
+    let mut out = Vec::new();
+    for b in blocks {
+      let origin = self.origin(b)?;
+      let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
+        continue;
+      };
+      let ids = &by_block[&b];
+      out.extend(
+        ink
+          .strokes
+          .iter()
+          .filter(|s| ids.contains(&s.id))
+          .map(|s| (b, origin, s.clone())),
+      );
     }
     Ok(out)
   }
@@ -1124,11 +1187,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     items.sort();
     self.selection = items;
+    self.selection_rect = None;
     Ok(())
   }
 
   /// Selects the topmost stroke or block under `p`, or nothing.
   pub fn tap_select(&mut self, p: Point) -> Result<(), EditorError> {
+    self.selection_rect = None;
     self.ensure_index()?;
     let hits = self.index.as_ref().expect("built").hit_point(p, TAP_RADIUS);
     let order = self.cache()?.order.clone();
@@ -1217,6 +1282,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       })
       .collect();
     let mut changes = self.removals(&strokes);
+    self.selection_rect = None;
     for item in std::mem::take(&mut self.selection) {
       if let Item::Block(b) = item
         && let Some(cur) = self.placed(b)
@@ -1285,6 +1351,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       to: Some(Placed { pos, block }),
     }])?;
     self.selection = vec![Item::Block(id)];
+    self.selection_rect = None;
     Ok(id)
   }
 
@@ -1349,6 +1416,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     t.dirty = true;
     t.last_edit = now;
     self.delta.changed_blocks.push(t.block);
+    self.selection_rect = None;
     Ok(())
   }
 
@@ -1465,6 +1533,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if closing {
       self.text = None;
       self.delta.changed_blocks.push(id);
+      self.selection_rect = None;
     }
     Ok(())
   }
@@ -1490,5 +1559,51 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       state: Box::new(state),
       notebook: notebook.id,
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use oxnote_core::{Section, SectionEntry, SectionId};
+  use oxnote_store::into_ops;
+
+  #[test]
+  fn selection_bounds_cached() {
+    let page = oxnote_core::synthetic::ink_page(500);
+    let page_id = page.id;
+    let mut nb = Notebook::new("t");
+    nb.entries.push(SectionEntry::Section(Section {
+      id: SectionId::new(),
+      name: "S".into(),
+      color: None,
+      pages: vec![page],
+    }));
+    let mut store = Store::create(MemoryStorage::default(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut ed = Editor::new(store);
+    ed.open_page(page_id).unwrap();
+    let items: Vec<Item> = ed
+      .page()
+      .unwrap()
+      .blocks
+      .iter()
+      .filter_map(|b| match &b.content {
+        BlockContent::Ink(ink) => Some(ink.strokes.iter().map(|s| Item::Stroke(b.id, s.id)).collect::<Vec<_>>()),
+        _ => None,
+      })
+      .flatten()
+      .take(200)
+      .collect();
+    ed.select(items);
+    let first = ed.selection_bounds().unwrap();
+    assert!(first.is_some());
+    for _ in 0..10_000 {
+      assert_eq!(ed.selection_bounds().unwrap(), first);
+    }
+    assert_eq!(ed.bounds_computed, 1, "computed once for an unchanged selection");
+    ed.move_selection(1.0, 0.0).unwrap();
+    ed.selection_bounds().unwrap();
+    assert_eq!(ed.bounds_computed, 2, "a move computes them again");
   }
 }

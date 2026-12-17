@@ -2,6 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
+use oxnote_core::Point;
 use wgpu::util::DeviceExt;
 
 use crate::background::{self, LineRect};
@@ -31,6 +32,12 @@ pub struct Renderer {
   format: wgpu::TextureFormat,
   uniforms: wgpu::Buffer,
   uniform_group: wgpu::BindGroup,
+  /// The uniforms with the origin shifted by `lift_offset`, for the lifted strokes.
+  lift_uniforms: wgpu::Buffer,
+  lift_group: wgpu::BindGroup,
+  lift_offset: Point,
+  /// Uniforms of the last frame.
+  last_uniforms: Option<Uniforms>,
   background: wgpu::RenderPipeline,
   shapes: wgpu::RenderPipeline,
   highlighter: wgpu::RenderPipeline,
@@ -145,12 +152,14 @@ impl Dynamic {
   }
 }
 
-/// Strokes drawn on top of the uploaded page: added since `set_page` (`delta`) and in progress (`wet`), each split
-/// into ordinary ink and highlighter.
+/// Strokes drawn on top of the uploaded page: added since `set_page` (`delta`), lifted for a drag (`lifted`, drawn
+/// moved by the lift offset) and in progress (`wet`), each split into ordinary ink and highlighter.
 #[derive(Default)]
 struct Overlay {
   delta: Strokes,
   delta_highlighter: Dynamic,
+  lifted: Strokes,
+  lifted_highlighter: Dynamic,
   wet: Strokes,
   wet_highlighter: Dynamic,
 }
@@ -280,6 +289,20 @@ impl Renderer {
       entries: &[wgpu::BindGroupEntry {
         binding: 0,
         resource: uniforms.as_entire_binding(),
+      }],
+    });
+    let lift_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+      label: Some("oxnote lifted uniforms"),
+      size: std::mem::size_of::<Uniforms>() as u64,
+      usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+      mapped_at_creation: false,
+    });
+    let lift_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("oxnote lifted uniforms"),
+      layout: &uniform_layout,
+      entries: &[wgpu::BindGroupEntry {
+        binding: 0,
+        resource: lift_uniforms.as_entire_binding(),
       }],
     });
 
@@ -440,6 +463,10 @@ impl Renderer {
       format,
       uniforms,
       uniform_group,
+      lift_uniforms,
+      lift_group,
+      lift_offset: Point::ZERO,
+      last_uniforms: None,
       background,
       shapes,
       highlighter,
@@ -642,22 +669,48 @@ impl Renderer {
 
   /// Overwrite instances of the uploaded page with empty ones, which draw nothing, at every level of detail.
   pub fn hide(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes]) {
+    self.rewrite(queue, ranges, None);
+  }
+
+  /// Write the instances of `ranges` back from `scene`, the page as uploaded, after [`Self::hide`].
+  pub fn show(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes], scene: &Scene) {
+    self.rewrite(queue, ranges, Some(scene));
+  }
+
+  /// Writes `ranges` of the page's buffers, adjacent ones as one write: empty shapes, or those of `scene`.
+  fn rewrite(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes], scene: Option<&Scene>) {
     self.invalidate();
     let Some(page) = &self.page else { return };
-    for r in ranges {
-      for (level, range) in r.ranges.iter().enumerate() {
-        let (buffer, len) = if r.highlighter {
-          (page.highlighter.as_ref().filter(|_| level == 0), page.highlighter_len)
+    let empty = |n: usize| vec![Shape::zeroed(); n];
+    for highlighter in [false, true] {
+      for level in 0..LEVELS {
+        let (buffer, len, source) = if highlighter {
+          (
+            page.highlighter.as_ref().filter(|_| level == 0),
+            page.highlighter_len,
+            scene.map(|s| &s.highlighter[..]),
+          )
         } else {
-          (page.levels[level].shapes.as_ref(), page.levels[level].len)
+          (
+            page.levels[level].shapes.as_ref(),
+            page.levels[level].len,
+            scene.map(|s| &s.shapes[level][..]),
+          )
         };
         let Some(buffer) = buffer else { continue };
-        if range.is_empty() || range.end > len {
-          continue;
+        let parts = ranges
+          .iter()
+          .filter(|r| r.highlighter == highlighter)
+          .map(|r| r.ranges[level].clone())
+          .filter(|r| !r.is_empty() && r.end <= len);
+        for range in merged(parts) {
+          let at = range.start as u64 * std::mem::size_of::<Shape>() as u64;
+          match source.and_then(|s| s.get(range.start as usize..range.end as usize)) {
+            Some(shapes) => queue.write_buffer(buffer, at, bytemuck::cast_slice(shapes)),
+            None if source.is_none() => queue.write_buffer(buffer, at, bytemuck::cast_slice(&empty(range.len()))),
+            None => {}
+          }
         }
-        let empty = vec![Shape::zeroed(); range.len()];
-        let at = range.start as u64 * std::mem::size_of::<Shape>() as u64;
-        queue.write_buffer(buffer, at, bytemuck::cast_slice(&empty));
       }
     }
   }
@@ -677,6 +730,39 @@ impl Renderer {
     self.overlay.delta.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.delta_highlighter.write(device, queue, highlighter);
     self.invalidate();
+  }
+
+  /// The lifted strokes (page coordinates), drawn moved by the lift offset; empty slices end the lift.
+  pub fn set_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
+    self.overlay.lifted.write(device, queue, self.owners.as_ref(), ink);
+    self.overlay.lifted_highlighter.write(device, queue, highlighter);
+    if ink.is_empty() && highlighter.is_empty() {
+      self.set_lift_offset(queue, Point::ZERO);
+    }
+    self.invalidate();
+  }
+
+  /// Drops any lifted strokes without touching GPU buffers (used by [`crate::Canvas::clear_page`]).
+  pub fn clear_lifted(&mut self) {
+    self.overlay.lifted.shapes.len = 0;
+    self.overlay.lifted_highlighter.len = 0;
+    self.lift_offset = Point::ZERO;
+    self.invalidate();
+  }
+
+  /// Moves the lifted strokes by `offset` points: one uniform write.
+  pub fn set_lift_offset(&mut self, queue: &wgpu::Queue, offset: Point) {
+    self.lift_offset = offset;
+    if let Some(u) = self.last_uniforms {
+      queue.write_buffer(&self.lift_uniforms, 0, bytemuck::bytes_of(&self.lifted_uniforms(u)));
+    }
+  }
+
+  fn lifted_uniforms(&self, u: Uniforms) -> Uniforms {
+    Uniforms {
+      origin: [u.origin[0] - self.lift_offset.x, u.origin[1] - self.lift_offset.y],
+      ..u
+    }
   }
 
   pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
@@ -842,16 +928,19 @@ impl Renderer {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
     let linear = self.format.is_srgb();
+    let uniforms = Uniforms {
+      size: [size.0 as f32, size.1 as f32],
+      origin: [view.origin.x, view.origin.y],
+      k,
+      linear: if linear { 1.0 } else { 0.0 },
+      _pad: [0.0; 2],
+    };
+    queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
+    self.last_uniforms = Some(uniforms);
     queue.write_buffer(
-      &self.uniforms,
+      &self.lift_uniforms,
       0,
-      bytemuck::bytes_of(&Uniforms {
-        size: [size.0 as f32, size.1 as f32],
-        origin: [view.origin.x, view.origin.y],
-        k,
-        linear: if linear { 1.0 } else { 0.0 },
-        _pad: [0.0; 2],
-      }),
+      bytemuck::bytes_of(&self.lifted_uniforms(uniforms)),
     );
     let key = (*view, self.generation);
     // the wet highlighter goes into the highlighter layer, below the page's ink
@@ -870,6 +959,30 @@ impl Renderer {
       self.render_page(device, queue, &mut encoder, &cache, view, scene, fonts, pdf);
       self.page_renders += 1;
       self.cache.as_mut().expect("page cache").key = (!wet_highlighter && !pdf_missing).then_some(key);
+    }
+    let lifted_hl = scene.is_some() && self.page.is_some() && self.overlay.lifted_highlighter.len > 0;
+    if lifted_hl {
+      // lifted highlighters float in the overlay pass so dragging a selection with highlighters keeps the page cache
+      let layer = self.layer(device, size);
+      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("oxnote lifted highlighter"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view: &layer,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      pass.set_pipeline(&self.highlighter);
+      pass.set_bind_group(0, &self.lift_group, &[]);
+      self.overlay.lifted_highlighter.draw(&mut pass);
     }
     {
       let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -895,6 +1008,18 @@ impl Renderer {
         pass.set_pipeline(&self.shapes);
         pass.set_bind_group(0, &self.uniform_group, &[]);
         self.overlay.delta.draw(&mut pass);
+        if lifted_hl {
+          pass.set_pipeline(&self.composite);
+          pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
+          pass.draw(0..3, 0..1);
+          pass.set_pipeline(&self.shapes);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+        }
+        if self.overlay.lifted.shapes.len > 0 {
+          pass.set_bind_group(0, &self.lift_group, &[]);
+          self.overlay.lifted.draw(&mut pass);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+        }
         self.overlay.wet.draw(&mut pass);
       }
     }
@@ -1138,6 +1263,20 @@ impl Renderer {
       }
     }
   }
+}
+
+/// `ranges` sorted, touching or overlapping ones joined.
+fn merged(ranges: impl Iterator<Item = std::ops::Range<u32>>) -> Vec<std::ops::Range<u32>> {
+  let mut all: Vec<_> = ranges.collect();
+  all.sort_unstable_by_key(|r| r.start);
+  let mut out: Vec<std::ops::Range<u32>> = Vec::with_capacity(all.len());
+  for r in all {
+    match out.last_mut() {
+      Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+      _ => out.push(r),
+    }
+  }
+  out
 }
 
 pub(crate) fn intersects(a: oxnote_core::Rect, b: oxnote_core::Rect) -> bool {
