@@ -442,7 +442,7 @@ fn ink_on_the_right_of_two_printouts_of_one_pdf_stays_where_written() {
     .blocks[0];
   // a second placement of the same PDF page, as the importer makes for two printouts of one file
   let page = ed.page_id().unwrap();
-  let placed = &ed.state().blocks[&left];
+  let placed = ed.store().unwrap().block(left).unwrap().unwrap();
   let mut right = Block::new(Point::new(700.0, 30.0), placed.block.content.clone());
   right.size = placed.block.size;
   let pos = oxnote_store::key_between(Some(&placed.pos), None).unwrap();
@@ -465,4 +465,93 @@ fn ink_on_the_right_of_two_printouts_of_one_pdf_stays_where_written() {
     pen_line(&mut ed, 100.0, 400.0),
   ];
   ink_where_written(&mut ed, &written);
+}
+
+#[test]
+fn pdf_replace_works_on_unloaded_pdf_page() {
+  let mut store = Store::create(MemoryStorage::new(), NotebookId(Uuid::from_u128(0xb00c)), DEVICE)
+    .unwrap()
+    .with_cache(MemoryStorage::new());
+  let (s, first, second) = (SectionId::new(), PageId::new(), PageId::new());
+  let page = |id: PageId, pos: &str| Op::CreatePage {
+    id,
+    section: s,
+    pos: pos.into(),
+    title: "P".into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+    background: None,
+  };
+  store
+    .apply(
+      vec![
+        Op::CreateSection {
+          id: s,
+          parent: None,
+          pos: "a0".into(),
+          name: "S".into(),
+          color: None,
+        },
+        page(first, "a0"),
+        page(second, "a1"),
+      ],
+      0,
+    )
+    .unwrap();
+  store.set_page_cache_budget(0);
+  let mut ed = Editor::new(store);
+  ed.open_page(first).unwrap();
+  let doc = insert_v1(&mut ed);
+  let y = 30.0 + 4.0 * STEP + 200.0;
+  draw(&mut ed, &[(100.0, y), (300.0, y + 5.0)]);
+  let annotated = page_ref(&block_of(&ed.page().unwrap(), 4, &ed));
+  ed.store_mut().unwrap().write_snapshot().unwrap();
+  ed.open_page(second).unwrap();
+  assert!(
+    ed.store().unwrap().page_data(first).is_none(),
+    "the PDF's page left memory"
+  );
+
+  let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+  assert_eq!(plan.plan.counts(), (10, 1, 2, 1));
+  ed.apply_replace(&plan, true).unwrap();
+  reopen_equal(&ed);
+  ed.open_page(first).unwrap();
+  let pages = pdf_pages(&ed);
+  assert_eq!(
+    pages.iter().map(|p| p.0).collect::<Vec<_>>(),
+    (0..13).collect::<Vec<_>>()
+  );
+  for (k, (_, y, _)) in pages.iter().enumerate() {
+    assert_eq!(*y, 30.0 + k as f32 * STEP, "page {k} reflowed");
+  }
+  assert_eq!(annotations(&ed.page().unwrap(), annotated), 1);
+  assert_eq!(ed.notebook().resolve_pdf_page(annotated).unwrap().1, 5);
+
+  // undone from the other page again
+  ed.open_page(second).unwrap();
+  assert!(ed.store().unwrap().page_data(first).is_none());
+  assert!(ed.undo().unwrap());
+  reopen_equal(&ed);
+  ed.open_page(first).unwrap();
+  assert_eq!(pdf_pages(&ed).len(), 12);
+
+  // deleting pages while the PDF's page is not in memory, compared with the same delete on the open page
+  let mut control = Editor::new(
+    Store::open(ed.store().unwrap().storage().clone(), DEVICE)
+      .unwrap()
+      .with_cache(MemoryStorage::new()),
+  );
+  control.open_page(first).unwrap();
+  control.delete_pdf_pages(doc, 2..4).unwrap();
+  ed.open_page(second).unwrap();
+  assert!(ed.store().unwrap().page_data(first).is_none());
+  ed.delete_pdf_pages(doc, 2..4).unwrap();
+  reopen_equal(&ed);
+  ed.open_page(first).unwrap();
+  let (ours, theirs) = (pdf_pages(&ed), pdf_pages(&control));
+  assert_eq!(ours.len(), 10);
+  assert_eq!(ours, theirs);
 }

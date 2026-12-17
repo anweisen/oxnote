@@ -94,8 +94,14 @@ fn fs_storage_round_trip_with_snapshot() {
     let other = Store::open(FsStorage::new(&dir), Uuid::from_u128(0xd2)).unwrap();
     check(path, &imp, &other, "log replay");
     assert!(store.write_snapshot().unwrap());
-    assert!(cache.join(format!("{DEVICE}.json")).is_file() && !dir.join("snapshots").exists());
+    assert!(cache.join(format!("v4/{DEVICE}/index.bin")).is_file() && !dir.join("snapshots").exists());
     let from_snapshot = Store::open_with_cache(FsStorage::new(&dir), FsStorage::new(&cache), DEVICE).unwrap();
+    assert!(
+      from_snapshot.cache_warm(),
+      "{}: snapshot not used: {:?}",
+      path.display(),
+      from_snapshot.warnings()
+    );
     check(path, &imp, &from_snapshot, "snapshot");
     assert_eq!(from_snapshot.op_count(), other.op_count());
   }

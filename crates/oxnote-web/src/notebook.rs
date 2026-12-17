@@ -113,7 +113,7 @@ impl Opened {
 
   /// A notebook with what preparing a page reads besides the page: assets and PDF documents.
   pub fn page_context(&self) -> Notebook {
-    let state = self.editor.state();
+    let state = self.editor.meta();
     let mut nb = Notebook::new(state.name.clone());
     nb.assets = state.assets.clone();
     nb.documents = state.documents.clone();

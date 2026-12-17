@@ -461,9 +461,9 @@ impl Viewer {
   fn auto_stats(&mut self, reset: bool) -> Response {
     let host = self.host.name();
     let page_switch_ms = self.last_switch_ms;
-    // Task 3 wires live Store::loaded_page_count() / Store::cached_page_bytes()
-    let store_loaded_pages = self.doc.as_ref().map_or(0, |d| tree::pages(&d.notebook).len());
-    let store_cached_bytes = 0u64;
+    let store = self.doc.as_ref().and_then(|d| d.editor.store());
+    let store_loaded_pages = store.map_or(0, |s| s.loaded_page_count());
+    let store_cached_bytes = store.map_or(0, |s| s.cached_page_bytes() as u64);
     let (mut pdf_cache_bytes, mut image_cache_bytes, mut ink_gpu_bytes) = (0u64, 0u64, 0u64);
     self.host.with_canvas(&mut |_, _, canvas| {
       pdf_cache_bytes = canvas.pdf_cache_bytes();

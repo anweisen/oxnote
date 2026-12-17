@@ -438,6 +438,10 @@ fn read_only_rejects_edits() {
   gesture(&mut ed, PointerKind::Mouse, &[(10.0, 5.0)]);
   assert_eq!(ed.selection().len(), 1, "anchored at the block origin");
   assert!(matches!(ed.delete_selection(), Err(EditorError::ReadOnly)));
+  let owned = Editor::<MemoryStorage>::without_store_owned(nb.clone());
+  assert!(owned.is_read_only());
+  assert_eq!(owned.notebook(), nb);
+  assert_eq!(owned.index(), ed.index());
   assert!(matches!(ed.undo(), Err(EditorError::ReadOnly)));
   assert!(matches!(ed.open_page(PageId::new()), Err(EditorError::NoSuchPage(_))));
 }
@@ -1102,4 +1106,63 @@ fn mid_drag_delete_and_clear_cancel_drag() {
   assert!(ed.selection().is_empty());
   assert!(strokes(&ed.page().unwrap()).is_empty());
   ed.pointer_up().unwrap();
+}
+
+/// A store with a snapshot cache that keeps only the open page in memory, with a second page to switch to.
+fn lazy_store() -> (Store<MemoryStorage>, PageId, PageId) {
+  let (store, first) = new_store(DEVICE);
+  let mut store = store.with_cache(MemoryStorage::new());
+  let section = store.meta().pages[&first].section;
+  let second = PageId::new();
+  store
+    .apply(
+      vec![Op::CreatePage {
+        id: second,
+        section,
+        pos: "a1".into(),
+        title: "Q".into(),
+        level: 0,
+        created_ms: None,
+        modified_ms: None,
+        author: None,
+        background: None,
+      }],
+      0,
+    )
+    .unwrap();
+  store.set_page_cache_budget(0);
+  (store, first, second)
+}
+
+#[test]
+fn undo_redo_across_evicted_page() {
+  let (store, first, second) = lazy_store();
+  let mut ed = Editor::new(store);
+  ed.open_page(first).unwrap();
+  draw(&mut ed, &[(10.0, 10.0), (20.0, 15.0), (30.0, 10.0)]);
+  draw(&mut ed, &[(10.0, 50.0), (40.0, 50.0)]);
+  let drawn = normalized(&ed.page().unwrap());
+  ed.open_page(second).unwrap();
+  let loaded = |ed: &Editor<MemoryStorage>| ed.store().unwrap().page_data(first).is_some();
+  assert!(!loaded(&ed), "the drawn page left memory");
+  // the second stroke, then the first with its ink layer, undone while their page is not in memory
+  assert!(ed.undo().unwrap());
+  assert!(ed.undo().unwrap());
+  let first_page = |nb: &Notebook| nb.pages().find(|p| p.id == first).unwrap().clone();
+  assert!(first_page(&ed.notebook()).blocks.is_empty());
+  assert_eq!(reopen(&ed), ed.notebook());
+  ed.open_page(second).unwrap();
+  assert!(!loaded(&ed));
+  assert!(ed.redo().unwrap());
+  assert!(ed.redo().unwrap());
+  assert_eq!(reopen(&ed), ed.notebook());
+  assert_eq!(normalized(&first_page(&ed.notebook())), drawn);
+  ed.open_page(first).unwrap();
+  assert_eq!(normalized(&ed.page().unwrap()), drawn);
+  // and after a restart from the snapshot
+  let mut store = ed.into_store().unwrap().unwrap();
+  store.write_snapshot().unwrap();
+  let reopened = Store::open_with_cache(store.storage().clone(), store.cache().unwrap().clone(), DEVICE).unwrap();
+  assert!(reopened.cache_warm());
+  assert_eq!(reopened.notebook(), store.notebook());
 }

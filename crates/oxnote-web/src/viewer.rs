@@ -947,7 +947,7 @@ impl Viewer {
   pub fn pdf_bytes(&self, asset: &str) -> Option<Vec<u8>> {
     let id = AssetId(uuid::Uuid::parse_str(asset).ok()?);
     let opened = self.opened.as_ref()?;
-    let hash = opened.editor.state().assets.get(&id)?.hash;
+    let hash = opened.editor.meta().assets.get(&id)?.hash;
     Some(opened.assets().asset_bytes(&hash)?.into_owned())
   }
 

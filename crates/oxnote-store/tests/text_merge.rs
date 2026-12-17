@@ -24,7 +24,7 @@ fn content(paras: &[&str]) -> TextContent {
 }
 
 fn plain(store: &Store<MemoryStorage>, block: BlockId) -> Vec<String> {
-  let BlockContent::Text(t) = &store.state().blocks[&block].block.content else {
+  let BlockContent::Text(t) = store.block(block).unwrap().unwrap().block.content else {
     panic!("not text")
   };
   t.items
@@ -64,7 +64,7 @@ fn pair_with_text(initial: &[&str]) -> (Store<MemoryStorage>, Store<MemoryStorag
 /// Edits the block like the editor does: paragraphs keep their ids, text changes in place. `new[i]` replaces the text
 /// of the paragraph `keep[i]` (an index into the current paragraphs), or makes a new paragraph for `None`.
 fn edit(store: &mut Store<MemoryStorage>, block: BlockId, new: &[(Option<usize>, &str)], now: i64) {
-  let BlockContent::Text(cur) = store.state().blocks[&block].block.content.clone() else {
+  let BlockContent::Text(cur) = store.block(block).unwrap().unwrap().block.content else {
     panic!()
   };
   let items = new
@@ -82,8 +82,8 @@ fn edit(store: &mut Store<MemoryStorage>, block: BlockId, new: &[(Option<usize>,
     .collect();
   let client = device_client(store.device());
   let op = store
-    .state()
     .text_update(block, &TextContent { items }, client)
+    .unwrap()
     .expect("a text update");
   store.apply(vec![op], now).unwrap();
 }
@@ -158,15 +158,15 @@ fn replacing_the_whole_content_starts_over() {
   .unwrap();
   type_into(&mut a, id, &["one two three"], 3);
   exchange(&mut a, &mut b);
-  let BlockContent::Text(t) = &a.state().blocks[&id].block.content else {
+  let BlockContent::Text(t) = a.block(id).unwrap().unwrap().block.content else {
     panic!()
   };
   assert_eq!(
-    *t, table,
+    t, table,
     "the later whole replacement wins; the older text update does not apply to it"
   );
   assert!(
-    a.state().text_update(id, &content(&["x"]), 1).is_none(),
+    a.text_update(id, &content(&["x"]), 1).unwrap().is_none(),
     "a table cannot merge per character"
   );
 }
@@ -213,25 +213,25 @@ fn styles_lists_tags_and_ids_survive_the_round_trip() {
   assert!(mergeable(&rich));
   let (mut a, mut b, id) = pair_with_text(&["x"]);
   // the first update replaces "x" with the rich content (attributes included) through Yrs
-  let op = a.state().text_update(id, &rich, device_client(a.device())).unwrap();
+  let op = a.text_update(id, &rich, device_client(a.device())).unwrap().unwrap();
   a.apply(vec![op], 2).unwrap();
   exchange(&mut a, &mut b);
-  let BlockContent::Text(t) = &b.state().blocks[&id].block.content else {
+  let BlockContent::Text(t) = b.block(id).unwrap().unwrap().block.content else {
     panic!()
   };
-  assert_eq!(*t, rich);
+  assert_eq!(t, rich);
   // a style-only change is an update too
   let mut bolder = rich.clone();
   let TextItem::Paragraph(p) = &mut bolder.items[2] else {
     panic!()
   };
   p.runs[0].style.italic = true;
-  let op = b.state().text_update(id, &bolder, device_client(b.device())).unwrap();
+  let op = b.text_update(id, &bolder, device_client(b.device())).unwrap().unwrap();
   b.apply(vec![op], 3).unwrap();
   exchange(&mut a, &mut b);
-  let BlockContent::Text(t) = &a.state().blocks[&id].block.content else {
+  let BlockContent::Text(t) = a.block(id).unwrap().unwrap().block.content else {
     panic!()
   };
-  assert_eq!(*t, bolder);
-  assert!(a.state().text_update(id, &bolder, 1).is_none(), "no change, no update");
+  assert_eq!(t, bolder);
+  assert!(a.text_update(id, &bolder, 1).unwrap().is_none(), "no change, no update");
 }

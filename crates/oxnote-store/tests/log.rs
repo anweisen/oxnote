@@ -221,7 +221,7 @@ fn ink_is_stored_canonical() {
   .unwrap();
   s.canonicalize();
   assert_eq!((s.points.xy()[0][0], s.points.xy()[1][0]), (0.0, 85.0 / 256.0));
-  let ink = |st: &Store<MemoryStorage>| st.state().blocks[&id].block.content.clone();
+  let ink = |st: &Store<MemoryStorage>| st.block(id).unwrap().unwrap().block.content;
   assert_eq!(ink(&a), BlockContent::Ink(InkContent { strokes: vec![s] }));
   let reopened = Store::open(a.storage().clone(), device(2)).unwrap();
   assert_eq!(ink(&reopened), ink(&a));
@@ -277,8 +277,64 @@ fn assets_are_content_addressed() {
 mod snapshots {
   use super::*;
 
+  /// A cache file rewritten as `format` with a valid checksum, as another version would write it.
+  fn with_format(bytes: &[u8], format: u32) -> Vec<u8> {
+    let mut out = bytes[..bytes.len() - 32].to_vec();
+    out[4..8].copy_from_slice(&format.to_le_bytes());
+    let hash = oxnote_core::ContentHash::of(&out);
+    out.extend_from_slice(&hash.0);
+    out
+  }
+
   #[test]
-  fn snapshot_from_before_page_backgrounds_is_rebuilt_from_the_logs() {
+  fn snapshot_of_another_format_is_rebuilt_from_the_logs() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    let p = PageId::new();
+    let mut st = stroke(1.0);
+    st.fit_to_curve = true;
+    let block = ink_block(vec![st]);
+    let id = block.id;
+    a.apply(
+      vec![
+        create_section(s, "a0", "s"),
+        create_page(p, s, "a0", "ruled"),
+        Op::SetPageBackground {
+          page: p,
+          background: Some(ruled()),
+        },
+        Op::CreateBlock {
+          page: p,
+          pos: "a0".into(),
+          block,
+        },
+      ],
+      1,
+    )
+    .unwrap();
+    assert!(a.write_snapshot().unwrap());
+    // what a reader of format 3 would find: a snapshot it cannot use; it reads the logs instead
+    let name = format!("v4/{}/index.bin", device(1));
+    let mut cache = a.cache().unwrap().clone();
+    let good = cache.files()[&name].clone();
+    assert_eq!(
+      u32::from_le_bytes(good[4..8].try_into().unwrap()),
+      oxnote_store::SNAPSHOT_FORMAT
+    );
+    cache.put(&name, with_format(&good, 3));
+    let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert!(!reopened.cache_warm());
+    assert_eq!(reopened.notebook().pages().next().unwrap().background, Some(ruled()));
+    let BlockContent::Ink(ink) = reopened.block(id).unwrap().unwrap().block.content else {
+      panic!("ink block");
+    };
+    assert!(ink.strokes[0].fit_to_curve);
+    let w = reopened.warnings();
+    assert!(w.len() == 1 && w[0].message.contains("another format"), "{w:?}");
+  }
+
+  #[test]
+  fn old_v3_json_snapshot_ignored_and_rebuilt() {
     let mut a = replica(device(1));
     let s = SectionId::new();
     let p = PageId::new();
@@ -294,63 +350,29 @@ mod snapshots {
       1,
     )
     .unwrap();
-    assert!(a.write_snapshot().unwrap());
-    // what a reader from before M9 wrote: format 1, the op skipped, so the page has no background
-    let name = format!("{}.json", device(1));
-    let mut snap: serde_json::Value = serde_json::from_slice(&a.cache().unwrap().files()[&name]).unwrap();
-    assert_eq!(snap["format"], oxnote_store::SNAPSHOT_FORMAT);
-    snap["format"] = 1.into();
-    snap["state"]["pages"][p.0.to_string()]
-      .as_object_mut()
-      .unwrap()
-      .remove("background")
-      .unwrap();
-    let mut cache = a.cache().unwrap().clone();
-    cache.put(&name, serde_json::to_vec(&snap).unwrap());
-    let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    // what format 3 wrote: one JSON file per device, here without the page background
+    let legacy = format!("{}.json", device(1));
+    let mut cache = MemoryStorage::new();
+    cache.put(
+      &legacy,
+      format!(r#"{{"format":3,"notebook":"{}","state":{{"pages":{{}}}}}}"#, NOTEBOOK.0).into_bytes(),
+    );
+    let mut reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert!(!reopened.cache_warm());
+    assert_eq!(reopened.notebook(), a.notebook());
     assert_eq!(reopened.notebook().pages().next().unwrap().background, Some(ruled()));
-  }
-
-  fn remove_key(v: &mut serde_json::Value, key: &str) -> usize {
-    match v {
-      serde_json::Value::Object(m) => {
-        usize::from(m.remove(key).is_some()) + m.values_mut().map(|v| remove_key(v, key)).sum::<usize>()
-      }
-      serde_json::Value::Array(a) => a.iter_mut().map(|v| remove_key(v, key)).sum(),
-      _ => 0,
-    }
-  }
-
-  #[test]
-  fn format_2_snapshot_is_rebuilt() {
-    let mut a = replica(device(1));
-    let mut s = stroke(1.0);
-    s.fit_to_curve = true;
-    let block = ink_block(vec![s]);
-    let id = block.id;
-    a.apply(
-      vec![Op::CreateBlock {
-        page: PageId::new(),
-        pos: "a0".into(),
-        block,
-      }],
-      1,
-    )
-    .unwrap();
-    assert!(a.write_snapshot().unwrap());
-    // what a reader from before M15 wrote: format 2, the stroke flag skipped
-    let name = format!("{}.json", device(1));
-    let mut snap: serde_json::Value = serde_json::from_slice(&a.cache().unwrap().files()[&name]).unwrap();
-    assert_eq!(snap["format"], 3);
-    snap["format"] = 2.into();
-    assert_eq!(remove_key(&mut snap["state"], "fit_to_curve"), 1);
-    let mut cache = a.cache().unwrap().clone();
-    cache.put(&name, serde_json::to_vec(&snap).unwrap());
-    let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
-    let BlockContent::Ink(ink) = &reopened.state().blocks[&id].block.content else {
-      panic!("ink block");
-    };
-    assert!(ink.strokes[0].fit_to_curve);
+    let w = reopened.warnings();
+    assert!(w.len() == 1 && w[0].message.contains("older version"), "{w:?}");
+    // the next snapshot replaces it
+    assert!(reopened.write_snapshot().unwrap());
+    assert_eq!(reopened.cache().unwrap().list("").unwrap(), ["v4"]);
+    let again = restart(&reopened);
+    assert!(
+      again.cache_warm() && again.warnings().is_empty(),
+      "{:?}",
+      again.warnings()
+    );
+    assert_eq!(again.notebook(), a.notebook());
   }
 
   #[test]
@@ -362,7 +384,8 @@ mod snapshots {
     assert!(a.write_snapshot().unwrap());
     a.apply(pages(2, s), 3).unwrap();
     // the snapshot lives in the cache, never in the notebook folder
-    assert_eq!(a.cache().unwrap().list("").unwrap(), [format!("{}.json", device(1))]);
+    assert_eq!(a.cache().unwrap().list("").unwrap(), ["v4"]);
+    assert_eq!(a.cache().unwrap().list("v4").unwrap(), [device(1).to_string()]);
     assert!(a.storage().files().keys().all(|k| !k.starts_with("snapshots")));
     let from_snapshot = restart(&a);
     let full = Store::open(a.storage().clone(), device(1)).unwrap();
@@ -434,7 +457,8 @@ mod snapshots {
     let b = Store::open_with_cache(a.storage().clone(), cache.clone(), device(2)).unwrap();
     assert_eq!(b.notebook(), a.notebook());
     assert_eq!(b.op_count(), a.op_count());
-    cache.put(&format!("{}.json", device(2)), b"{not json".to_vec());
+    // b's own snapshot comes first; a broken one is reported and a's is used instead
+    cache.put(&format!("v4/{}/index.bin", device(2)), b"{not a snapshot".to_vec());
     cache.put("notes.txt", b"ignored".to_vec());
     let b = Store::open_with_cache(a.storage().clone(), cache, device(2)).unwrap();
     assert_eq!(b.notebook(), a.notebook());
@@ -654,4 +678,327 @@ fn page_backgrounds_travel_through_the_log_and_older_readers_skip_the_new_op() {
   assert_eq!(unknown, ["set_page_background"]);
   let parsed = parse_segment(log, 1);
   assert_eq!((parsed.ops.len(), parsed.skipped.len()), (4, 0));
+}
+
+mod page_cache {
+  use super::*;
+  use oxnote_core::BlockId;
+
+  /// A section with `n` pages of one ink block each (20 strokes), all the same size.
+  fn ink_pages(store: &mut Store<MemoryStorage>, n: usize) -> Vec<(PageId, BlockId)> {
+    let s = SectionId::new();
+    let mut ops = vec![create_section(s, "a0", "s")];
+    let mut out = Vec::new();
+    for (i, k) in oxnote_store::keys_between(None, None, n).unwrap().iter().enumerate() {
+      let p = PageId::new();
+      let block = ink_block((0..20).map(|j| stroke(j as f32)).collect());
+      out.push((p, block.id));
+      ops.push(create_page(p, s, k, &format!("page {i}")));
+      ops.push(Op::CreateBlock {
+        page: p,
+        pos: "a0".into(),
+        block,
+      });
+    }
+    store.apply(ops, 1).unwrap();
+    out
+  }
+
+  fn cache_files(store: &Store<MemoryStorage>, part: &str) -> Vec<String> {
+    let cache = store.cache().unwrap().files();
+    cache.keys().filter(|k| k.contains(part)).cloned().collect()
+  }
+
+  fn full_replay(store: &Store<MemoryStorage>) -> Store<MemoryStorage> {
+    Store::open(store.storage().clone(), store.device()).unwrap()
+  }
+
+  #[test]
+  fn v4_cache_loads_index_without_loading_pages() {
+    let mut a = replica(device(1));
+    let pages = ink_pages(&mut a, 20);
+    assert!(a.write_snapshot().unwrap());
+    assert!(!a.needs_snapshot());
+    let dir = format!("v4/{}/", device(1));
+    assert_eq!(cache_files(&a, &format!("{dir}index.bin")).len(), 1);
+    assert_eq!(cache_files(&a, &format!("{dir}pages/")).len(), 20);
+    assert_eq!(cache_files(&a, &format!("{dir}blocks.")).len(), 1);
+    let mut b = restart(&a);
+    assert!(b.cache_warm());
+    assert_eq!(b.loaded_page_count(), 0);
+    assert!(!b.needs_snapshot());
+    assert_eq!(b.meta().pages.len(), 20);
+    assert_eq!(b.index(), a.index());
+    for (p, _) in &pages {
+      let (ours, theirs) = (&b.meta().pages[p], &a.meta().pages[p]);
+      assert_eq!((ours.counts, ours.ink_points), (theirs.counts, theirs.ink_points));
+      assert_eq!(ours.ink_points, 40);
+    }
+    // reading the whole notebook, a block or its page loads nothing
+    assert_eq!(b.notebook(), a.notebook());
+    assert_eq!(b.block_page(pages[2].1).unwrap(), Some(pages[2].0));
+    assert!(b.block(pages[2].1).unwrap().is_some());
+    assert_eq!(b.loaded_page_count(), 0);
+    b.load_page(pages[1].0).unwrap();
+    assert_eq!(b.loaded_page_count(), 1);
+    assert!(!b.needs_snapshot());
+    assert!(b.warnings().is_empty(), "{:?}", b.warnings());
+  }
+
+  #[test]
+  fn page_lru_evicts_unpinned_pages_to_budget() {
+    let mut a = replica(device(1));
+    let walk = ink_pages(&mut a, 20);
+    a.write_snapshot().unwrap();
+    let mut b = restart(&a);
+    let one = b.read_page(walk[0].0).unwrap().unwrap().approx_bytes();
+    assert!(one > 0);
+    // walking every page with room for about one: never more than the shown page and one more in memory
+    b.set_page_cache_budget(one + one / 2);
+    for (p, _) in &walk {
+      b.pin_page(Some(*p)).unwrap();
+      assert!(b.loaded_page_count() <= 2, "{}", b.loaded_page_count());
+    }
+    for (p, _) in &walk {
+      assert_eq!(
+        b.read_page(*p).unwrap().unwrap().blocks,
+        a.page_data(*p).unwrap().blocks
+      );
+    }
+    // no room: only the pinned page stays
+    b.set_page_cache_budget(0);
+    b.pin_page(None).unwrap();
+    assert_eq!(b.loaded_page_count(), 0);
+    let pages = &walk[..4];
+    for (p, _) in pages {
+      b.load_page(*p).unwrap();
+    }
+    assert_eq!(b.loaded_page_count(), 4);
+    b.pin_page(Some(pages[0].0)).unwrap();
+    assert_eq!(b.loaded_page_count(), 1);
+    assert!(b.page_data(pages[0].0).is_some());
+    b.pin_page(None).unwrap();
+    assert_eq!(b.loaded_page_count(), 0);
+    b.pin_page(Some(pages[0].0)).unwrap();
+    // room for three and a half pages: the least recently used goes
+    b.set_page_cache_budget(one * 3 + one / 2);
+    for (p, _) in &pages[1..] {
+      b.load_page(*p).unwrap();
+    }
+    b.pin_page(Some(pages[0].0)).unwrap();
+    assert_eq!(b.loaded_page_count(), 3);
+    assert!(b.page_data(pages[1].0).is_none() && b.page_data(pages[3].0).is_some());
+    assert_eq!(b.cached_page_bytes(), 3 * one);
+    // pages moved out unchanged are not written again
+    assert!(!b.needs_snapshot());
+    assert_eq!(b.notebook(), a.notebook());
+    // without a cache every page stays
+    let mut c = full_replay(&a);
+    c.set_page_cache_budget(0);
+    c.pin_page(Some(pages[0].0)).unwrap();
+    assert_eq!(c.loaded_page_count(), 20);
+    assert!(!c.needs_snapshot());
+  }
+
+  #[test]
+  fn corrupt_page_cache_rebuilds_from_logs() {
+    let mut a = replica(device(1));
+    let pages = ink_pages(&mut a, 3);
+    a.write_snapshot().unwrap();
+    let page_file = cache_files(&a, &format!("pages/{}.", pages[1].0.0)).pop().unwrap();
+    // a flipped byte: found when the page is read
+    let mut cache = a.cache().unwrap().clone();
+    let mut bytes = cache.files()[&page_file].clone();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0x40;
+    cache.put(&page_file, bytes);
+    let mut b = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert!(b.cache_warm() && b.warnings().is_empty());
+    assert!(b.read_page(pages[1].0).is_err());
+    b.load_page(pages[1].0).unwrap();
+    assert!(!b.cache_warm());
+    let w = b.warnings();
+    assert!(w.len() == 1 && w[0].message.contains("rebuilt from the logs"), "{w:?}");
+    assert_eq!(b.notebook(), a.notebook());
+    assert!(b.page_data(pages[1].0).is_some());
+    // the next snapshot is whole again
+    assert!(b.needs_snapshot());
+    b.write_snapshot().unwrap();
+    let c = restart(&b);
+    assert!(c.cache_warm() && c.warnings().is_empty(), "{:?}", c.warnings());
+    assert_eq!(c.notebook(), a.notebook());
+    // a missing page file: the snapshot is not used at all
+    let mut cache = a.cache().unwrap().clone();
+    cache.remove(&page_file).unwrap();
+    let d = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert!(!d.cache_warm());
+    let w = d.warnings();
+    assert!(w.len() == 1 && w[0].message.contains("missing"), "{w:?}");
+    assert_eq!(d.notebook(), a.notebook());
+  }
+
+  #[test]
+  fn dirty_evicted_page_survives_before_write_snapshot() {
+    let mut a = replica(device(1));
+    let pages = ink_pages(&mut a, 3);
+    a.write_snapshot().unwrap();
+    let committed = cache_files(&a, &format!("pages/{}.", pages[1].0.0)).pop().unwrap();
+    let committed_bytes = a.cache().unwrap().files()[&committed].clone();
+    let mut b = restart(&a);
+    b.set_page_cache_budget(0);
+    b.pin_page(Some(pages[0].0)).unwrap();
+    // an edit on a page that is not shown, then that page leaves memory
+    b.apply(
+      vec![Op::AddStrokes {
+        block: pages[1].1,
+        strokes: vec![stroke(100.0)],
+        after: None,
+        revive: false,
+      }],
+      2,
+    )
+    .unwrap();
+    assert!(b.page_data(pages[1].0).is_some());
+    b.pin_page(Some(pages[0].0)).unwrap();
+    assert!(b.page_data(pages[1].0).is_none());
+    assert_eq!(cache_files(&b, "/staged/").len(), 1);
+    assert_eq!(
+      b.cache().unwrap().files()[&committed],
+      committed_bytes,
+      "committed file untouched"
+    );
+    let full = full_replay(&b);
+    assert_eq!(b.notebook(), full.notebook());
+    assert_eq!(b.block(pages[1].1).unwrap(), full.block(pages[1].1).unwrap());
+    assert!(b.needs_snapshot());
+    // switching back in the live session brings the edit back from staged/
+    b.pin_page(Some(pages[1].0)).unwrap();
+    assert_eq!(b.loaded_block(pages[1].1), full.block(pages[1].1).unwrap().as_ref());
+    b.pin_page(Some(pages[0].0)).unwrap();
+    assert!(b.page_data(pages[1].0).is_none());
+    // a crash before the next snapshot: the committed snapshot plus the log
+    let crashed = Store::open_with_cache(b.storage().clone(), b.cache().unwrap().clone(), device(1)).unwrap();
+    assert_eq!(crashed.notebook(), full.notebook());
+    assert!(crashed.warnings().is_empty(), "{:?}", crashed.warnings());
+    // the snapshot takes the staged page and drops what it replaced
+    b.write_snapshot().unwrap();
+    assert!(cache_files(&b, "/staged/").is_empty());
+    assert_eq!(cache_files(&b, "/pages/").len(), 3);
+    assert!(!b.cache().unwrap().files().contains_key(&committed));
+    let c = restart(&b);
+    assert!(c.cache_warm() && !c.needs_snapshot());
+    assert_eq!(c.notebook(), full.notebook());
+    assert_eq!(c.op_count(), full.op_count());
+  }
+
+  #[test]
+  fn remote_block_op_on_unloaded_page_resolves_via_block_index() {
+    let mut a = replica(device(1));
+    let pages = ink_pages(&mut a, 4);
+    let note = oxnote_core::Block::new(oxnote_core::Point::new(5.0, 5.0), text("before"));
+    let note_id = note.id;
+    a.apply(
+      vec![Op::CreateBlock {
+        page: pages[3].0,
+        pos: "a1".into(),
+        block: note,
+      }],
+      1,
+    )
+    .unwrap();
+    let mut b = replica(device(2));
+    sync(&a, &mut b);
+    b.write_snapshot().unwrap();
+    let mut b = restart(&b);
+    assert_eq!(b.loaded_page_count(), 0);
+    // strokes added on page 1, a block deleted on page 0, text typed on page 3, page 2 below
+    let BlockContent::Text(mut typed) = a.block(note_id).unwrap().unwrap().block.content else {
+      panic!("text")
+    };
+    let oxnote_core::TextItem::Paragraph(para) = &mut typed.items[0] else {
+      panic!("paragraph")
+    };
+    para.runs[0].text.push_str(" and after");
+    let client = oxnote_store::text::device_client(a.device());
+    let typing = a.text_update(note_id, &typed, client).unwrap().unwrap();
+    a.apply(
+      vec![
+        Op::AddStrokes {
+          block: pages[1].1,
+          strokes: vec![stroke(50.0)],
+          after: None,
+          revive: false,
+        },
+        Op::DeleteBlock { id: pages[0].1 },
+        typing,
+      ],
+      2,
+    )
+    .unwrap();
+    let (p, block) = pages[2];
+    let BlockContent::Ink(ink) = a.block(block).unwrap().unwrap().block.content else {
+      panic!("ink")
+    };
+    a.apply(
+      vec![
+        Op::RemoveStrokes {
+          block,
+          ids: vec![ink.strokes[0].id],
+        },
+        Op::UpdateBlock {
+          id: block,
+          position: Some(oxnote_core::Point::new(50.0, 60.0)),
+          size: None,
+          anchor: None,
+          pos: None,
+          content: None,
+        },
+      ],
+      2,
+    )
+    .unwrap();
+    sync(&a, &mut b);
+    assert!(b.cache_warm(), "applied on top of the snapshot");
+    assert_eq!(b.notebook(), a.notebook());
+    assert_eq!(b.notebook(), full_replay(&b).notebook());
+    assert_eq!(b.sync_status().conflicts, full_replay(&b).sync_status().conflicts);
+    assert_eq!(b.loaded_page_count(), 4, "exactly the pages the ops touched");
+    assert!(b.page_data(p).is_some());
+    assert!(b.needs_snapshot());
+    b.write_snapshot().unwrap();
+    assert_eq!(restart(&b).notebook(), a.notebook());
+  }
+
+  #[test]
+  fn single_device_non_monotonic_clock_falls_back_to_sorted_replay() {
+    let mut a = replica(device(1));
+    a.set_segment_limit(1);
+    let s = SectionId::new();
+    let p = PageId::new();
+    let retitle = |title: &str| Op::UpdatePage {
+      id: p,
+      title: Some(title.into()),
+      level: None,
+      section: None,
+      pos: None,
+      modified_ms: None,
+    };
+    a.apply(vec![create_section(s, "a0", "s"), create_page(p, s, "a0", "first")], 1)
+      .unwrap();
+    a.apply(vec![retitle("second")], 2).unwrap();
+    a.apply(vec![retitle("third")], 3).unwrap();
+    let segs = segments(&a);
+    assert!(segs.len() >= 3, "{segs:?}");
+    // the same ops, but the device's files hold them in reverse order (the last title first)
+    let mut folder = a.storage().clone();
+    let contents: Vec<Vec<u8>> = segs.iter().map(|p| folder.files()[p].clone()).collect();
+    for (path, data) in segs.iter().zip(contents.into_iter().rev()) {
+      folder.put(path, data);
+    }
+    let reopened = Store::open(folder.clone(), device(2)).unwrap();
+    assert_eq!(reopened.notebook(), a.notebook());
+    assert_eq!(titles(&reopened), ["third"]);
+    assert_eq!(reopened.op_count(), a.op_count());
+    assert!(reopened.warnings().is_empty(), "{:?}", reopened.warnings());
+  }
 }

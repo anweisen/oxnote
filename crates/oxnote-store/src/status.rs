@@ -288,7 +288,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   fn missing_assets(&self) -> Vec<MissingAsset> {
     let mut out = Vec::new();
-    for asset in self.state.assets.values() {
+    for asset in self.state.meta.assets.values() {
       let path = asset_path(&asset.hash);
       let problem = match self.storage.len(&path) {
         Ok(Some(have)) if have == asset.size => continue,

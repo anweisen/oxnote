@@ -14,7 +14,7 @@
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use oxnote_core::{BlockId, Paragraph, TextContent, TextItem, TextRun, TextStyle};
@@ -212,7 +212,35 @@ impl PartialEq for TextDocs {
   }
 }
 
+/// A block's text document and generation, moved with the block to another page.
+#[derive(Debug, Default)]
+pub(crate) struct BlockText {
+  doc: Option<TextDoc>,
+  generation: Option<u32>,
+}
+
 impl TextDocs {
+  pub fn is_empty(&self) -> bool {
+    self.docs.is_empty() && self.generations.is_empty()
+  }
+
+  /// Removes and returns what is kept for `block`.
+  pub(crate) fn take(&mut self, block: BlockId) -> BlockText {
+    BlockText {
+      doc: self.docs.remove(&block),
+      generation: self.generations.remove(&block),
+    }
+  }
+
+  pub(crate) fn put(&mut self, block: BlockId, text: BlockText) {
+    if let Some(doc) = text.doc {
+      self.docs.insert(block, doc);
+    }
+    if let Some(generation) = text.generation {
+      self.generations.insert(block, generation);
+    }
+  }
+
   /// The block's content was replaced as a whole: updates of the old text no longer apply.
   pub fn replaced(&mut self, block: BlockId) {
     if self.docs.remove(&block).is_some() || self.generations.contains_key(&block) {
@@ -313,7 +341,7 @@ impl TextDocs {
         .iter()
         .map(|(b, d)| (*b, crate::points::base64(&d.encode())))
         .collect(),
-      generations: self.generations.clone(),
+      generations: self.generations.iter().map(|(b, g)| (*b, *g)).collect(),
     }
   }
 
@@ -328,7 +356,7 @@ impl TextDocs {
       .collect();
     Self {
       docs,
-      generations: saved.generations,
+      generations: saved.generations.into_iter().collect(),
     }
   }
 }
@@ -336,10 +364,10 @@ impl TextDocs {
 /// [`TextDocs`] as stored in a snapshot.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SavedTextDocs {
-  #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-  docs: HashMap<BlockId, String>,
-  #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-  generations: HashMap<BlockId, u32>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  docs: BTreeMap<BlockId, String>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  generations: BTreeMap<BlockId, u32>,
 }
 
 fn chars(chunks: &[Chunk]) -> Vec<(char, &Chunk)> {

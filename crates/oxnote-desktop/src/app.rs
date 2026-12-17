@@ -288,7 +288,7 @@ impl Viewer {
     let Some(doc) = &self.doc else { return };
     let Some(page) = doc.editor.page() else { return };
     // the page as edited, with only what preparing it reads from the notebook
-    let state = doc.editor.state();
+    let state = doc.editor.meta();
     let mut notebook = Notebook::new(state.name.clone());
     notebook.assets = state.assets.clone();
     notebook.documents = state.documents.clone();
@@ -502,7 +502,7 @@ impl Viewer {
       return;
     }
     // hashes from the notebook as it is now: another device may have added the PDF since it was opened
-    let state = &doc.editor.state().assets;
+    let state = &doc.editor.meta().assets;
     let hashes: HashMap<_, _> = requests
       .iter()
       .filter_map(|r| Some((r.asset, state.get(&r.asset)?.hash)))
@@ -1218,7 +1218,7 @@ impl Viewer {
     let Some(doc) = &self.doc else {
       return (Vec::new(), Vec::new());
     };
-    let state = doc.editor.state();
+    let state = doc.editor.meta();
     let mut pages = Vec::new();
     let mut rest = Vec::new();
     for item in doc.editor.selection() {

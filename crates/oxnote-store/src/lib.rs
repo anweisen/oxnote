@@ -9,8 +9,10 @@
 //!   assets/<h0h1>/<sha256 hex>   asset bytes
 //! ```
 //!
-//! Snapshots (a cache for faster opening) live outside the folder, in a second [`Storage`] the caller provides.
+//! Snapshots (a cache for faster opening, and where pages not in use wait) live outside the folder, in a second
+//! [`Storage`] the caller provides.
 
+mod cache_codec;
 mod compact;
 mod conflict;
 mod import;
@@ -30,6 +32,7 @@ pub use import::{into_ops, ops_for_notebook};
 pub use key::{KeyError, key_between, keys_between};
 pub use op::{Envelope, Op, OrderKey, Patch};
 pub use segment::{ParsedSegment, parse_segment};
+pub use state::{BlockState, MetaState, PageData, PageState};
 pub use status::{
   AssetProblem, Conflict, ConflictKind, DeviceStatus, Level, MissingAsset, StatusLine, SyncStatus, Unreadable,
 };
@@ -37,5 +40,6 @@ pub use status::{
 pub use storage::FsStorage;
 pub use storage::{MemoryStorage, Storage};
 pub use store::{
-  DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, SNAPSHOT_FORMAT, SeqSet, Store, StoreError, Warning, asset_path, notebook_id_in,
+  DEFAULT_PAGE_CACHE_BYTES, DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, SNAPSHOT_FORMAT, SeqSet, Store, StoreError, Warning,
+  asset_path, notebook_id_in,
 };

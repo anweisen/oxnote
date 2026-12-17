@@ -158,7 +158,7 @@ fn orphans_are_hidden_not_lost() {
   // the page arrives before its section (e.g. that device's log is still syncing)
   a.apply(vec![create_page(p, s, "a0", "early")], 1).unwrap();
   assert_eq!(a.notebook().pages().count(), 0);
-  assert!(a.state().pages.contains_key(&p));
+  assert!(a.meta().pages.contains_key(&p));
   a.apply(vec![create_section(s, "a0", "late")], 2).unwrap();
   assert_eq!(a.notebook().pages().count(), 1);
 
@@ -697,7 +697,7 @@ fn concurrent_typing_is_text_merged() {
       unreachable!()
     };
     let client = device_client(store.device());
-    let op = store.state().text_update(id, &new, client).unwrap();
+    let op = store.text_update(id, &new, client).unwrap().unwrap();
     store.apply(vec![op], 3).unwrap();
   }
   exchange(&mut a, &mut b);
@@ -739,7 +739,7 @@ fn repeated_conflicts_on_one_item_are_one_entry() {
           let BlockContent::Text(new) = text(&format!("hello {tag}{round}")) else {
             unreachable!()
           };
-          store.state().text_update(id, &new, client).unwrap()
+          store.text_update(id, &new, client).unwrap().unwrap()
         })
         .collect();
       ops.push(retitle(p, &format!("{tag}{round}")));
@@ -975,4 +975,179 @@ fn page_background_on_a_deleted_page_is_ignored() {
     "{:?}",
     conflicts(&a)
   );
+}
+
+/// The same folder replayed in full from the logs, without a snapshot.
+fn full_replay(store: &Store<MemoryStorage>) -> Store<MemoryStorage> {
+  Store::open(store.storage().clone(), store.device()).unwrap()
+}
+
+#[test]
+fn delete_page_conflict_after_snapshot_reopen_with_deleted_block() {
+  let (mut a, mut b, p, id) = pair_with_ink();
+  let second = ink_block(vec![stroke(9.0)]);
+  let second_id = second.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a1".into(),
+      block: second,
+    }],
+    3,
+  )
+  .unwrap();
+  sync(&a, &mut b);
+  // a deletes one block and snapshots; b, offline, draws on both blocks
+  a.apply(vec![Op::DeleteBlock { id: second_id }], 4).unwrap();
+  b.apply(vec![add_strokes(id), add_strokes(second_id)], 4).unwrap();
+  a.write_snapshot().unwrap();
+  let mut a = restart(&a);
+  a.set_page_cache_budget(0);
+  a.pin_page(None).unwrap();
+  assert!(a.page_data(p).is_none());
+  // a deletes the page without loading it, then b's edits arrive
+  a.apply(vec![Op::DeletePage { id: p }], 5).unwrap();
+  assert!(a.page_data(p).is_none());
+  exchange(&mut a, &mut b);
+  let found = conflicts(&a);
+  assert!(
+    found
+      .iter()
+      .any(|c| c.kind == ConflictKind::DeleteWon && c.item == second_id.0),
+    "{found:?}"
+  );
+  assert_eq!(found, conflicts(&full_replay(&a)));
+  assert_eq!(conflicts(&b), conflicts(&full_replay(&b)));
+  assert_eq!(found, conflicts(&b));
+  // and again from a snapshot taken now, with the deleted page's blocks in the cache
+  a.write_snapshot().unwrap();
+  let again = restart(&a);
+  assert_eq!(again.notebook(), full_replay(&a).notebook());
+  sync(&b, &mut a);
+  let mut later = restart(&a);
+  b.apply(vec![add_strokes(id)], 6).unwrap();
+  sync(&b, &mut later);
+  // conflicts among ops the snapshot covers are not listed; the content matches
+  assert_eq!(later.notebook(), full_replay(&later).notebook());
+}
+
+#[test]
+fn op_on_block_of_deleted_page_after_snapshot_reopen() {
+  let (mut a, mut b, p, id) = pair_with_ink();
+  let s = a.meta().pages[&p].section;
+  a.apply(vec![Op::DeletePage { id: p }], 3).unwrap();
+  a.write_snapshot().unwrap();
+  let mut a = restart(&a);
+  assert_eq!(a.loaded_page_count(), 0);
+  // b has not seen the delete: its strokes go to a block whose page is gone, and it adds and moves a new block there
+  let fresh = ink_block(vec![stroke(3.0)]);
+  let fresh_id = fresh.id;
+  b.apply(vec![add_strokes(id)], 3).unwrap();
+  b.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a2".into(),
+      block: fresh,
+    }],
+    4,
+  )
+  .unwrap();
+  b.apply(
+    vec![Op::UpdateBlock {
+      id: fresh_id,
+      position: Some(oxnote_core::Point::new(9.0, 9.0)),
+      size: None,
+      anchor: None,
+      pos: None,
+      content: None,
+    }],
+    5,
+  )
+  .unwrap();
+  sync(&b, &mut a);
+  let full = full_replay(&a);
+  assert_eq!(a.notebook(), full.notebook());
+  assert_eq!(a.block(id).unwrap(), full.block(id).unwrap());
+  assert_eq!(conflicts(&a), conflicts(&full));
+  assert!(!conflicts(&a).is_empty());
+  assert!(
+    conflicts(&a)
+      .iter()
+      .all(|c| c.kind == ConflictKind::DeleteWon && c.item == p.0),
+    "{:?}",
+    conflicts(&a)
+  );
+  // creating the page again (same id) matches a full replay: a deleted id stays deleted
+  a.write_snapshot().unwrap();
+  let mut a = restart(&a);
+  a.apply(vec![create_page(p, s, "a0", "back")], 5).unwrap();
+  let full = full_replay(&a);
+  assert_eq!(a.notebook(), full.notebook());
+  assert_eq!(a.notebook().pages().count(), 0);
+  assert_eq!(a.block(id).unwrap(), full.block(id).unwrap());
+}
+
+#[test]
+fn deleting_an_unloaded_page_forgets_its_block_writes() {
+  // a page delete makes the last writes to its blocks part of the delete; a later delete of such a block by a device
+  // that never saw the write is then no conflict, also when the page was not in memory at the delete
+  let (mut a, mut b, p, id) = pair_with_ink();
+  let mut c = replica(device(3));
+  sync(&a, &mut c);
+  // c works elsewhere (its clock moves past the others), then goes offline
+  let other = SectionId::new();
+  c.apply(vec![create_section(other, "a1", "c")], 3).unwrap();
+  for i in 0..4 {
+    c.apply(vec![rename(other, &format!("c{i}"))], 4 + i).unwrap();
+  }
+  sync(&c, &mut b);
+  a.apply(vec![add_strokes(id)], 3).unwrap();
+  sync(&a, &mut b);
+  b.write_snapshot().unwrap();
+  let mut b = restart(&b);
+  b.set_page_cache_budget(0);
+  b.pin_page(None).unwrap();
+  assert!(b.page_data(p).is_none());
+  b.apply(vec![Op::DeletePage { id: p }], 9).unwrap();
+  // c, not knowing a's strokes or b's delete, deletes the block; it sorts after b's delete
+  c.apply(vec![Op::DeleteBlock { id }], 9).unwrap();
+  let before = b.op_count();
+  sync(&c, &mut b);
+  assert!(b.cache_warm(), "applied on top, not replayed");
+  assert_eq!(b.op_count(), before + 1);
+  assert!(b.warnings().is_empty(), "{:?}", b.warnings());
+  let full = full_replay(&b);
+  assert_eq!(b.notebook(), full.notebook());
+  assert_eq!(conflicts(&b), conflicts(&full));
+  assert!(conflicts(&b).iter().all(|c| c.item != id.0), "{:?}", conflicts(&b));
+}
+
+#[test]
+fn a_deleted_blocks_writes_do_not_count_for_its_page() {
+  let (mut a, mut b, p, _) = pair_with_ink();
+  let second = ink_block(vec![stroke(9.0)]);
+  let second_id = second.id;
+  a.apply(
+    vec![Op::CreateBlock {
+      page: p,
+      pos: "a1".into(),
+      block: second,
+    }],
+    3,
+  )
+  .unwrap();
+  sync(&a, &mut b);
+  // b draws on a block and deletes it; a, not knowing, deletes the page later
+  b.apply(vec![add_strokes(second_id)], 4).unwrap();
+  b.apply(vec![Op::DeleteBlock { id: second_id }], 5).unwrap();
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a1", "other")], 4).unwrap();
+  for i in 0..3 {
+    a.apply(vec![rename(s, &format!("a{i}"))], 5 + i).unwrap();
+  }
+  a.apply(vec![Op::DeletePage { id: p }], 8).unwrap();
+  exchange(&mut a, &mut b);
+  // b's strokes went with b's own delete, so the page delete overrode nothing b still had
+  assert_eq!(conflicts(&a), []);
+  assert_eq!(conflicts(&b), []);
 }

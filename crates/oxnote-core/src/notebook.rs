@@ -214,6 +214,52 @@ impl std::ops::AddAssign for BlockCounts {
   }
 }
 
+impl std::ops::SubAssign for BlockCounts {
+  fn sub_assign(&mut self, o: Self) {
+    self.text = self.text.saturating_sub(o.text);
+    self.image = self.image.saturating_sub(o.image);
+    self.ink = self.ink.saturating_sub(o.ink);
+    self.file = self.file.saturating_sub(o.file);
+    self.pdf_page = self.pdf_page.saturating_sub(o.pdf_page);
+    self.paragraphs = self.paragraphs.saturating_sub(o.paragraphs);
+    self.tables = self.tables.saturating_sub(o.tables);
+    self.strokes = self.strokes.saturating_sub(o.strokes);
+  }
+}
+
+impl Block {
+  /// What this block adds to its page's [`BlockCounts`], and its ink sample points (also inline ink in text).
+  pub fn counts_and_points(&self) -> (BlockCounts, usize) {
+    let mut c = BlockCounts::default();
+    let mut ink_points = 0usize;
+    match &self.content {
+      BlockContent::Text(t) => {
+        c.text += 1;
+        t.walk(&mut |item| match item {
+          TextItem::Paragraph(_) => c.paragraphs += 1,
+          TextItem::Table(_) => c.tables += 1,
+          TextItem::Image(_) => c.image += 1,
+          TextItem::Ink(i) => {
+            c.ink += 1;
+            c.strokes += i.strokes.len();
+            ink_points += i.strokes.iter().map(|s| s.points.len()).sum::<usize>();
+          }
+          TextItem::File(_) => c.file += 1,
+        });
+      }
+      BlockContent::Image(_) => c.image += 1,
+      BlockContent::Ink(i) => {
+        c.ink += 1;
+        c.strokes += i.strokes.len();
+        ink_points += i.strokes.iter().map(|s| s.points.len()).sum::<usize>();
+      }
+      BlockContent::File(_) => c.file += 1,
+      BlockContent::PdfPage(_) => c.pdf_page += 1,
+    }
+    (c, ink_points)
+  }
+}
+
 impl Page {
   pub fn new(title: impl Into<String>) -> Self {
     Self {
@@ -261,30 +307,9 @@ impl Page {
     let mut c = BlockCounts::default();
     let mut ink_points = 0usize;
     for block in &self.blocks {
-      match &block.content {
-        BlockContent::Text(t) => {
-          c.text += 1;
-          t.walk(&mut |item| match item {
-            TextItem::Paragraph(_) => c.paragraphs += 1,
-            TextItem::Table(_) => c.tables += 1,
-            TextItem::Image(_) => c.image += 1,
-            TextItem::Ink(i) => {
-              c.ink += 1;
-              c.strokes += i.strokes.len();
-              ink_points += i.strokes.iter().map(|s| s.points.len()).sum::<usize>();
-            }
-            TextItem::File(_) => c.file += 1,
-          });
-        }
-        BlockContent::Image(_) => c.image += 1,
-        BlockContent::Ink(i) => {
-          c.ink += 1;
-          c.strokes += i.strokes.len();
-          ink_points += i.strokes.iter().map(|s| s.points.len()).sum::<usize>();
-        }
-        BlockContent::File(_) => c.file += 1,
-        BlockContent::PdfPage(_) => c.pdf_page += 1,
-      }
+      let (bc, bp) = block.counts_and_points();
+      c += bc;
+      ink_points += bp;
     }
     (c, ink_points)
   }

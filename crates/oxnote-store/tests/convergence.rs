@@ -43,13 +43,14 @@ fn sorted<T: Ord + Copy>(it: impl Iterator<Item = T>) -> Vec<T> {
 }
 
 fn random_pos(rng: &mut Rng, store: &Store<MemoryStorage>) -> String {
-  let st = store.state();
+  let st = store.meta();
+  let blocks = store.blocks().unwrap();
   let mut keys: Vec<&str> = st
     .entries
     .values()
     .map(|e| e.pos.as_str())
     .chain(st.pages.values().map(|p| p.pos.as_str()))
-    .chain(st.blocks.values().map(|b| b.pos.as_str()))
+    .chain(blocks.iter().map(|b| b.pos.as_str()))
     .collect();
   keys.sort();
   keys.dedup();
@@ -59,7 +60,7 @@ fn random_pos(rng: &mut Rng, store: &Store<MemoryStorage>) -> String {
 }
 
 fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
-  let st = store.state();
+  let st = store.meta();
   let entries = sorted(st.entries.keys().copied());
   let groups = sorted(
     st.entries
@@ -74,7 +75,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
       .map(|(id, _)| SectionId(*id)),
   );
   let pages = sorted(st.pages.keys().copied());
-  let blocks = sorted(st.blocks.keys().copied());
+  let blocks = sorted(store.blocks().unwrap().into_iter().map(|b| b.block.id));
   let pos = random_pos(rng, store);
   let n = rng.next();
   let name = format!("n{}", n % 1000);
@@ -198,7 +199,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
     },
     15 => match rng.pick(&blocks) {
       Some(block) => {
-        let ids: Vec<_> = match &st.blocks[&block].block.content {
+        let ids: Vec<_> = match &store.block(block).unwrap().unwrap().block.content {
           oxnote_core::BlockContent::Ink(ink) => ink.strokes.iter().map(|s| s.id).take(1).collect(),
           _ => Vec::new(),
         };

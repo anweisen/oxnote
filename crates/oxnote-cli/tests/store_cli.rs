@@ -72,7 +72,7 @@ fn import_then_read_the_notebook_folder() {
   assert!(store.join("oxnote.json").is_file());
   // the snapshot goes to the local cache, not into the synced folder
   let snapshots = snapshot_dir(&home, &store);
-  assert!(snapshots.join(format!("{device}.json")).is_file());
+  assert!(snapshots.join(format!("v4/{device}/index.bin")).is_file());
   assert!(!store.join("snapshots").exists());
 
   // the folder reads back exactly like the OneNote original

@@ -1,12 +1,13 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use oxnote_core::{
-  Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, Page, PageId,
-  Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
+  Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, NotebookIndex,
+  Page, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
 };
 use oxnote_ink::{InkStyle, PointerKind, Sample, StrokeBuilder, StrokeIndex, WetStroke, lasso_selects};
-use oxnote_store::state::State;
-use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, key_between, ops_for_notebook};
+use oxnote_store::state::{BlockState, MetaState, PageData, State};
+use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
 use crate::TEXT_COMMIT_MS;
 use crate::change::{Change, Placed, inverse};
@@ -206,19 +207,94 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     })
   }
 
-  pub fn state(&self) -> &State {
+  /// Tree, page metadata, assets and PDF documents (no blocks).
+  pub fn meta(&self) -> &MetaState {
     match &self.source {
-      Source::Store(s) => s.state(),
-      Source::ReadOnly { state, .. } => state,
+      Source::Store(s) => s.meta(),
+      Source::ReadOnly { state, .. } => &state.meta,
     }
   }
 
-  /// The whole notebook as stored (without unwritten text; see [`Editor::page`]).
+  /// The visible tree with page summaries, without reading any page.
+  pub fn index(&self) -> NotebookIndex {
+    match &self.source {
+      Source::Store(s) => s.index(),
+      Source::ReadOnly { state, notebook } => state.meta.index(*notebook),
+    }
+  }
+
+  /// The whole notebook as stored (without unwritten text; see [`Editor::page`]). Reads every page.
   pub fn notebook(&self) -> Notebook {
     match &self.source {
       Source::Store(s) => s.notebook(),
       Source::ReadOnly { state, notebook } => state.materialize(*notebook),
     }
+  }
+
+  /// A block of a page in memory (the open page always is).
+  fn loaded(&self, id: BlockId) -> Option<&BlockState> {
+    match &self.source {
+      Source::Store(s) => s.loaded_block(id),
+      Source::ReadOnly { state, .. } => state.block(id),
+    }
+  }
+
+  /// A page in memory (the open page always is).
+  fn loaded_page(&self, page: PageId) -> Option<&PageData> {
+    match &self.source {
+      Source::Store(s) => s.page_data(page),
+      Source::ReadOnly { state, .. } => state.pages.get(&page),
+    }
+  }
+
+  /// A block on any page, read from the store's cache if its page is not in memory.
+  fn any_block(&self, id: BlockId) -> Option<Cow<'_, BlockState>> {
+    if let Some(b) = self.loaded(id) {
+      return Some(Cow::Borrowed(b));
+    }
+    match &self.source {
+      Source::Store(s) => s.block(id).ok().flatten().map(Cow::Owned),
+      Source::ReadOnly { .. } => None,
+    }
+  }
+
+  /// A page's blocks, read from the store's cache if the page is not in memory; `None` for a page without blocks.
+  fn any_page(&self, page: PageId) -> Option<Cow<'_, PageData>> {
+    if let Some(d) = self.loaded_page(page) {
+      return Some(Cow::Borrowed(d));
+    }
+    match &self.source {
+      Source::Store(s) => s.read_page(page).ok().flatten().map(Cow::Owned),
+      Source::ReadOnly { .. } => None,
+    }
+  }
+
+  /// Brings the page of `block` into memory before it is changed.
+  fn load_block(&mut self, block: BlockId) -> Result<(), EditorError> {
+    if let Source::Store(s) = &mut self.source {
+      s.load_block(block)?;
+    }
+    Ok(())
+  }
+
+  /// The cache file of a page not in memory and its expected hash, to read and decode on another thread
+  /// ([`Store::decode_cached_page`]) and hand back with [`Editor::insert_prefetched_page`].
+  pub fn prefetch_page_spec(&self, page: PageId) -> Option<(String, oxnote_core::ContentHash)> {
+    self.store()?.prefetch_spec(page)
+  }
+
+  /// A page read ahead with [`Editor::prefetch_page_spec`]; ignored if it is no longer current.
+  pub fn insert_prefetched_page(&mut self, page: PageId, data: PageData) {
+    if let Some(store) = self.store_mut() {
+      store.insert_prefetched_page(page, data);
+    }
+  }
+
+  fn load_page(&mut self, page: PageId) -> Result<(), EditorError> {
+    if let Source::Store(s) = &mut self.source {
+      s.load_page(page)?;
+    }
+    Ok(())
   }
 
   fn writable(&self) -> Result<(), EditorError> {
@@ -263,11 +339,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Switch to a page: text is written, the selection and any gesture dropped, the delta asks for a reload.
   pub fn open_page(&mut self, page: PageId) -> Result<(), EditorError> {
-    if !self.state().pages.contains_key(&page) {
+    if !self.meta().pages.contains_key(&page) {
       return Err(EditorError::NoSuchPage(page));
     }
     self.text_blur()?;
     self.pointer_cancel()?;
+    if let Source::Store(s) = &mut self.source {
+      s.pin_page(Some(page))?;
+    }
     self.page = Some(page);
     self.selection.clear();
     self.invalidate(true);
@@ -281,7 +360,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// The open page as it is now, including text typed but not yet written.
   pub fn page(&self) -> Option<Page> {
     let id = self.page?;
-    let ps = self.state().pages.get(&id)?;
+    let ps = self.meta().pages.get(&id)?;
     let hidden = self.hidden_blocks(id);
     let mut order = self.order(id);
     if let Some(t) = self.text.as_ref().filter(|t| !t.stored && t.page == id) {
@@ -307,27 +386,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// A block as it is now (with unwritten text).
   pub fn block(&self, id: BlockId) -> Option<Block> {
     if let Some(t) = self.text.as_ref().filter(|t| t.block == id) {
-      let mut b = match self.state().blocks.get(&id) {
-        Some(s) => s.block.clone(),
+      let mut b = match self.any_block(id) {
+        Some(s) => s.into_owned().block,
         None => Block::new(t.position, BlockContent::Text(TextContent::default())),
       };
       b.id = id;
       b.content = BlockContent::Text(t.content.clone());
       return Some(b);
     }
-    self.state().blocks.get(&id).map(|b| b.block.clone())
+    self.any_block(id).map(|b| b.into_owned().block)
   }
 
+  /// Blocks of a page in memory in drawing order.
   fn order(&self, page: PageId) -> Vec<(&str, BlockId)> {
-    let mut order: Vec<(&str, BlockId)> = self
-      .state()
-      .blocks
-      .iter()
-      .filter(|(_, b)| b.page == page)
-      .map(|(id, b)| (b.pos.as_str(), *id))
-      .collect();
-    order.sort_unstable();
-    order
+    self.loaded_page(page).map(PageData::order).unwrap_or_default()
   }
 
   pub fn tool(&self) -> Tool {
@@ -400,10 +472,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         && t.stored
       {
         let id = t.block;
-        match self.state().blocks.get(&id).map(|b| &b.block.content) {
+        let content = self.any_block(id).map(|b| b.into_owned().block.content);
+        match content {
           None => self.text = None,
-          Some(BlockContent::Text(merged)) if *merged != t.content => {
-            let merged = merged.clone();
+          Some(BlockContent::Text(merged)) if merged != t.content => {
             if let Some(t) = &mut self.text {
               t.rebase(merged);
             }
@@ -440,8 +512,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .map(|(_, b)| b)
         .filter(|b| !hidden.contains(b))
         .collect();
-      let state = self.state();
-      let blocks: Vec<&Block> = order.iter().map(|b| &state.blocks[b].block).collect();
+      let blocks: Vec<&Block> = order.iter().filter_map(|b| self.loaded(*b)).map(|b| &b.block).collect();
       let origins = geom::origins(&blocks);
       self.cache = Some(PageCache { order, origins });
     }
@@ -458,16 +529,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.cache()?;
     let cache = self.cache.as_ref().expect("built above");
-    let state = match &self.source {
-      Source::Store(s) => s.state(),
-      Source::ReadOnly { state, .. } => state,
-    };
     let index = StrokeIndex::from_strokes(
       cache
         .order
         .iter()
         .filter_map(|id| {
-          let BlockContent::Ink(ink) = &state.blocks[id].block.content else {
+          let BlockContent::Ink(ink) = &self.loaded(*id)?.block.content else {
             return None;
           };
           let origin = cache.origins[id];
@@ -480,15 +547,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn placed(&self, id: BlockId) -> Option<Placed> {
-    self.state().blocks.get(&id).map(|b| Placed {
-      pos: b.pos.clone(),
-      block: b.block.clone(),
+    self.any_block(id).map(|b| {
+      let b = b.into_owned();
+      Placed {
+        pos: b.pos,
+        block: b.block,
+      }
     })
   }
 
   /// A stroke and the id of the stroke before it in its block.
   fn stroke_of(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &Stroke)> {
-    let BlockContent::Ink(ink) = &self.state().blocks.get(&block)?.block.content else {
+    let BlockContent::Ink(ink) = &self.loaded(block)?.block.content else {
       return None;
     };
     let i = ink.strokes.iter().position(|s| s.id == id)?;
@@ -498,7 +568,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Order key after the topmost block of the open page.
   fn key_on_top(&mut self) -> Result<String, EditorError> {
     let last = self.cache()?.order.last().copied();
-    let last = last.and_then(|b| self.state().blocks.get(&b)).map(|b| b.pos.clone());
+    let last = last.and_then(|b| self.loaded(b)).map(|b| b.pos.clone());
     Ok(key_between(last.as_deref(), None)?)
   }
 
@@ -559,6 +629,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     remap: &mut HashMap<BlockId, BlockId>,
     applied: &mut Vec<Change>,
   ) -> Result<(), EditorError> {
+    // the block's page may not be in memory (undo after switching pages): it has to be before reading and changing it
+    self.load_block(id)?;
+    self.load_page(page)?;
     let cur = self.placed(id);
     if check && cur != from {
       return Ok(());
@@ -567,7 +640,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       (None, None) => return Ok(()),
       (Some(_), None) => (vec![Op::DeleteBlock { id }], id, None),
       (None, Some(mut t)) => {
-        let new = match self.state().deleted.contains(&id.0) {
+        let new = match self.meta().deleted.contains(&id.0) {
           true => BlockId::new(),
           false => id,
         };
@@ -586,10 +659,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         t.block.id = id;
         let (cb, tb) = (&c.block, &t.block);
         // text changes merge per character with other devices' typing where the text allows it (M6)
-        let text = match (&cb.content, &tb.content, self.store()) {
-          (BlockContent::Text(_), BlockContent::Text(new), Some(store)) if cb.content != tb.content => self
-            .state()
-            .text_update(id, new, oxnote_store::text::device_client(store.device())),
+        let text = match (&cb.content, &tb.content, &mut self.source) {
+          (BlockContent::Text(_), BlockContent::Text(new), Source::Store(store)) if cb.content != tb.content => {
+            let client = oxnote_store::text::device_client(store.device());
+            store.text_update(id, new, client)?
+          }
           _ => None,
         };
         let op = Op::UpdateBlock {
@@ -647,6 +721,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     check: bool,
     applied: &mut Vec<Change>,
   ) -> Result<(), EditorError> {
+    self.load_block(block)?;
     let mut ops: Vec<Op> = Vec::new();
     let mut done = Vec::new();
     for c in batch {
@@ -704,7 +779,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return Ok(());
     }
     self.apply_ops(ops)?;
-    let page = self.state().blocks.get(&block).map(|b| b.page);
+    let page = self.loaded(block).map(|b| b.page);
     let origin = if page.is_some() && page == self.page {
       Some(self.origin(block)?)
     } else {
@@ -966,15 +1041,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return self.add_annotation_stroke(target, page_ref, stroke);
     }
     let mut changes = Vec::new();
-    let layer = self
-      .ink_layers
-      .get(&page)
-      .copied()
-      .filter(|b| matches!(self.state().blocks.get(b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))));
+    let layer = self.ink_layers.get(&page).copied().filter(
+      |b| matches!(self.loaded(*b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))),
+    );
     let (layer, last) = match layer {
       Some(id) => {
-        let last = match &self.state().blocks[&id].block.content {
-          BlockContent::Ink(ink) => ink.strokes.last().map(|s| s.id),
+        let last = match self.loaded(id).map(|b| &b.block.content) {
+          Some(BlockContent::Ink(ink)) => ink.strokes.last().map(|s| s.id),
           _ => None,
         };
         (id, last)
@@ -1037,7 +1110,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     blocks.sort();
     let mut out = Vec::new();
     for b in blocks {
-      let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
+      let Some(BlockContent::Ink(ink)) = self.loaded(b).map(|s| &s.block.content) else {
         continue;
       };
       let gone = &by_block[&b];
@@ -1084,7 +1157,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.selection = items
       .into_iter()
       .filter(|i| match *i {
-        Item::Block(b) => self.state().blocks.get(&b).is_some_and(|s| Some(s.page) == self.page),
+        Item::Block(b) => self.loaded(b).is_some_and(|s| Some(s.page) == self.page),
         Item::Stroke(b, s) => self.stroke_of(b, s).is_some(),
       })
       .collect();
@@ -1122,7 +1195,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     for b in blocks {
       let ids = &by_block[&b];
       let origin = self.origin(b)?;
-      let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
+      let Some(BlockContent::Ink(ink)) = self.loaded(b).map(|s| &s.block.content) else {
         continue;
       };
       for s in ink.strokes.iter().filter(|s| ids.contains(&s.id)) {
@@ -1157,7 +1230,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     for b in order {
       let Some(ids) = by_block.get(&b) else { continue };
       let origin = self.origin(b)?;
-      let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
+      let Some(BlockContent::Ink(ink)) = self.loaded(b).map(|s| &s.block.content) else {
         continue;
       };
       out.extend(
@@ -1189,7 +1262,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     for b in self.cache()?.order.clone() {
-      if matches!(self.state().blocks[&b].block.content, BlockContent::Ink(_)) {
+      if matches!(
+        self.loaded(b).map(|s| &s.block.content),
+        Some(BlockContent::Ink(_)) | None
+      ) {
         continue;
       }
       let Some(r) = self.block_rect(b)? else { continue };
@@ -1224,7 +1300,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.selection.clear();
     for b in order.into_iter().rev() {
-      if matches!(self.state().blocks[&b].block.content, BlockContent::Ink(_)) {
+      if matches!(
+        self.loaded(b).map(|s| &s.block.content),
+        Some(BlockContent::Ink(_)) | None
+      ) {
         continue;
       }
       if self.block_rect(b)?.is_some_and(|r| geom::contains(&r, p)) {
@@ -1345,7 +1424,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       file_name: file_name.map(str::to_string),
     };
     let asset_id = asset.id;
-    if !self.state().assets.contains_key(&asset_id) {
+    if !self.meta().assets.contains_key(&asset_id) {
       self.apply_ops(vec![Op::AddAsset { asset }])?;
     }
     let (mut w, mut h) = (pixels.0 as f32 * PT_PER_PX, pixels.1 as f32 * PT_PER_PX);
@@ -1390,7 +1469,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.text_blur()?;
     let mut hit = None;
     for b in self.cache()?.order.clone().into_iter().rev() {
-      if matches!(self.state().blocks[&b].block.content, BlockContent::Text(_))
+      if matches!(self.loaded(b).map(|s| &s.block.content), Some(BlockContent::Text(_)))
         && self.block_rect(b)?.is_some_and(|r| geom::contains(&r, p))
       {
         hit = Some(b);
@@ -1571,13 +1650,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// [`Editor::read_only`] for an editor type that otherwise holds a store of type `S`, so a host can keep one
   /// editor type for notebook folders and for OneNote files.
   pub fn without_store(notebook: &Notebook) -> Self {
-    let mut state = State::default();
-    for op in ops_for_notebook(notebook) {
-      state.apply(op);
-    }
     Self::with_source(Source::ReadOnly {
-      state: Box::new(state),
+      state: Box::new(State::from_ops(ops_for_notebook(notebook))),
       notebook: notebook.id,
+    })
+  }
+
+  /// [`Editor::without_store`] taking the notebook, so its content moves instead of being copied.
+  pub fn without_store_owned(notebook: Notebook) -> Self {
+    let id = notebook.id;
+    Self::with_source(Source::ReadOnly {
+      state: Box::new(State::from_ops(into_ops(notebook))),
+      notebook: id,
     })
   }
 }

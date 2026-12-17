@@ -1,15 +1,22 @@
-//! Replay state: every item by id with its order key and tombstones, built by applying operations in total order.
+//! Replay state, built by applying operations in total order. Split in two: [`MetaState`] (tree, page metadata,
+//! assets, PDF documents, tombstones) is always in memory, [`PageData`] (the blocks of one page with their text
+//! documents and conflict bookkeeping) is loaded per page. [`State`] holds the meta state plus the loaded pages; the
+//! store loads the pages an operation touches before applying it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxnote_core::{
-  Asset, AssetId, Block, BlockContent, BlockId, Color, FORMAT_VERSION, Notebook, NotebookId, Page, PageBackground,
-  PageId, PdfDocument, Section, SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent,
+  Asset, AssetId, Block, BlockContent, BlockCounts, BlockId, Color, FORMAT_VERSION, IndexEntry, IndexGroup,
+  IndexSection, Notebook, NotebookId, NotebookIndex, Page, PageBackground, PageId, PageSummary, PdfDocument, Section,
+  SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::conflict::PageConflicts;
 use crate::op::{Op, Patch};
+use crate::text::TextDocs;
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 const MAX_DEPTH: usize = 64;
@@ -41,6 +48,20 @@ pub struct PageState {
   pub author: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub background: Option<PageBackground>,
+  /// Of the page's blocks, kept current while they change, so the tree needs no page loaded.
+  #[serde(default)]
+  pub counts: BlockCounts,
+  #[serde(default)]
+  pub ink_points: usize,
+  /// No blocks.
+  #[serde(default)]
+  pub empty: bool,
+}
+
+impl PageState {
+  pub fn has_pdf(&self) -> bool {
+    self.counts.pdf_page > 0
+  }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,69 +72,241 @@ pub struct BlockState {
   pub block: Block,
 }
 
+/// Everything but the blocks.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct State {
+pub struct MetaState {
   pub name: String,
   pub color: Option<Color>,
   pub entries: HashMap<Uuid, EntryState>,
   pub pages: HashMap<PageId, PageState>,
-  pub blocks: HashMap<BlockId, BlockState>,
   pub assets: BTreeMap<AssetId, Asset>,
   /// In order of first appearance.
   pub documents: Vec<PdfDocument>,
-  /// Ids of deleted groups, sections, pages and blocks; any later operation on them is ignored.
-  pub deleted: HashSet<Uuid>,
-  /// Stroke ids per ink block, built on first use, so `add_strokes` finds replacements without scanning.
+  /// Ids of deleted groups, sections, pages, blocks and strokes; any later operation on them is ignored.
   #[serde(skip)]
-  stroke_ids: StrokeIds,
-  /// Yrs documents of text blocks that received a `text_update`.
-  #[serde(default, with = "saved_texts")]
-  pub(crate) texts: crate::text::TextDocs,
+  pub deleted: HashSet<Uuid>,
 }
 
-mod saved_texts {
-  use crate::text::{SavedTextDocs, TextDocs};
-
-  pub fn serialize<S: serde::Serializer>(t: &TextDocs, s: S) -> Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(&t.to_saved(), s)
-  }
-
-  pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TextDocs, D::Error> {
-    let saved: SavedTextDocs = serde::Deserialize::deserialize(d)?;
-    Ok(TextDocs::from_saved(saved))
-  }
-}
-
-/// A cache, so it never makes two states unequal.
+/// The blocks whose page is one page id: blocks of a page that is deleted or not created yet are kept too, as the
+/// full replay keeps them.
 #[derive(Clone, Debug, Default)]
-struct StrokeIds(HashMap<BlockId, HashSet<StrokeId>>);
+pub struct PageData {
+  pub blocks: HashMap<BlockId, BlockState>,
+  /// Yrs documents of text blocks that received a `text_update`.
+  pub(crate) texts: TextDocs,
+  pub(crate) conflicts: PageConflicts,
+  /// Stroke ids per ink block, built on first use, so `add_strokes` finds replacements without scanning.
+  stroke_ids: HashMap<BlockId, HashSet<StrokeId>>,
+  counts: BlockCounts,
+  ink_points: usize,
+  bytes: usize,
+  /// Hash of the cache file this was decoded from (prefetch checks it is still current).
+  pub(crate) source: Option<oxnote_core::ContentHash>,
+}
 
-impl PartialEq for StrokeIds {
-  fn eq(&self, _: &Self) -> bool {
-    true
+/// Rough heap size of a block, for the page cache budget.
+fn block_bytes(b: &BlockState) -> usize {
+  let content = match &b.block.content {
+    BlockContent::Ink(ink) => ink.strokes.iter().map(|s| 64 + s.points.len() * 10).sum(),
+    BlockContent::Text(t) => 256 + t.plain_text().len(),
+    _ => 256,
+  };
+  160 + b.pos.len() + content
+}
+
+impl PageData {
+  /// Built from decoded parts, with the derived numbers computed.
+  pub(crate) fn from_parts(blocks: HashMap<BlockId, BlockState>, texts: TextDocs, conflicts: PageConflicts) -> Self {
+    let mut out = PageData {
+      blocks: HashMap::new(),
+      texts,
+      conflicts,
+      ..Default::default()
+    };
+    for (id, b) in blocks {
+      out.add_stats(&b);
+      out.blocks.insert(id, b);
+    }
+    out
   }
+
+  pub fn counts(&self) -> BlockCounts {
+    self.counts
+  }
+
+  pub fn ink_points(&self) -> usize {
+    self.ink_points
+  }
+
+  /// Approximate memory held by the page.
+  pub fn approx_bytes(&self) -> usize {
+    256 + self.bytes
+  }
+
+  /// Nothing worth storing: no blocks, text documents or conflict bookkeeping.
+  pub fn is_empty(&self) -> bool {
+    self.blocks.is_empty() && self.texts.is_empty() && self.conflicts.is_empty()
+  }
+
+  /// Block ids in drawing order (order key, then id).
+  pub fn order(&self) -> Vec<(&str, BlockId)> {
+    let mut order: Vec<(&str, BlockId)> = self.blocks.iter().map(|(id, b)| (b.pos.as_str(), *id)).collect();
+    order.sort_unstable();
+    order
+  }
+
+  /// The page's blocks in drawing order.
+  pub fn ordered_blocks(&self) -> Vec<Block> {
+    self
+      .order()
+      .into_iter()
+      .filter_map(|(_, id)| self.blocks.get(&id).map(|b| b.block.clone()))
+      .collect()
+  }
+
+  fn add_stats(&mut self, b: &BlockState) {
+    let (c, p) = b.block.counts_and_points();
+    self.counts += c;
+    self.ink_points += p;
+    self.bytes += block_bytes(b);
+  }
+
+  fn sub_stats(&mut self, b: &BlockState) {
+    let (c, p) = b.block.counts_and_points();
+    self.counts -= c;
+    self.ink_points = self.ink_points.saturating_sub(p);
+    self.bytes = self.bytes.saturating_sub(block_bytes(b));
+  }
+
+  fn insert(&mut self, b: BlockState) {
+    self.add_stats(&b);
+    if let Some(old) = self.blocks.insert(b.block.id, b) {
+      self.sub_stats(&old);
+    }
+  }
+
+  fn remove(&mut self, id: BlockId) -> Option<BlockState> {
+    let b = self.blocks.remove(&id)?;
+    self.sub_stats(&b);
+    self.stroke_ids.remove(&id);
+    Some(b)
+  }
+
+  /// Runs `f` on a block, keeping the page numbers current.
+  fn edit<R>(&mut self, id: BlockId, f: impl FnOnce(&mut BlockState, &mut PageExtras<'_>) -> R) -> Option<R> {
+    let mut b = self.blocks.remove(&id)?;
+    self.sub_stats(&b);
+    let r = f(
+      &mut b,
+      &mut PageExtras {
+        texts: &mut self.texts,
+        stroke_ids: &mut self.stroke_ids,
+      },
+    );
+    self.add_stats(&b);
+    self.blocks.insert(id, b);
+    Some(r)
+  }
+}
+
+struct PageExtras<'a> {
+  texts: &'a mut TextDocs,
+  stroke_ids: &'a mut HashMap<BlockId, HashSet<StrokeId>>,
+}
+
+/// The meta state plus the pages that are in memory.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+  pub meta: MetaState,
+  pub pages: HashMap<PageId, PageData>,
+  /// Page of every block in `pages`.
+  block_pages: HashMap<BlockId, PageId>,
+}
+
+/// What an operation did to a block: its page before and after (`None`: did not exist, or was deleted).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Touched {
+  pub(crate) block: Option<BlockId>,
+  pub(crate) before: Option<PageId>,
+  pub(crate) after: Option<PageId>,
 }
 
 impl State {
+  /// Page of a block on a loaded page.
+  pub fn block_page(&self, id: BlockId) -> Option<PageId> {
+    self.block_pages.get(&id).copied()
+  }
+
+  /// Every block of the loaded pages with its page.
+  pub(crate) fn loaded_blocks(&self) -> impl Iterator<Item = (BlockId, PageId)> + '_ {
+    self.block_pages.iter().map(|(b, p)| (*b, *p))
+  }
+
+  /// A block on a loaded page.
+  pub fn block(&self, id: BlockId) -> Option<&BlockState> {
+    self.pages.get(&self.block_page(id)?)?.blocks.get(&id)
+  }
+
+  /// Adds a loaded page (replacing one with the same id).
+  pub(crate) fn insert_page(&mut self, id: PageId, data: PageData) {
+    self.remove_page(id);
+    for b in data.blocks.keys() {
+      self.block_pages.insert(*b, id);
+    }
+    self.pages.insert(id, data);
+  }
+
+  pub(crate) fn remove_page(&mut self, id: PageId) -> Option<PageData> {
+    let data = self.pages.remove(&id)?;
+    for b in data.blocks.keys() {
+      if self.block_pages.get(b) == Some(&id) {
+        self.block_pages.remove(b);
+      }
+    }
+    Some(data)
+  }
+
+  fn page_mut(&mut self, id: PageId) -> &mut PageData {
+    self.pages.entry(id).or_default()
+  }
+
+  /// The loaded page's data for `page`, creating empty data (for bookkeeping of a page without blocks yet).
+  pub(crate) fn conflicts_mut(&mut self, page: PageId) -> &mut PageConflicts {
+    &mut self.page_mut(page).conflicts
+  }
+
+  /// Mirrors a page's numbers into its [`PageState`].
+  fn sync_stats(&mut self, page: PageId) {
+    let (Some(ps), Some(pd)) = (self.meta.pages.get_mut(&page), self.pages.get(&page)) else {
+      return;
+    };
+    ps.counts = pd.counts;
+    ps.ink_points = pd.ink_points;
+    ps.empty = pd.blocks.is_empty();
+  }
+
   /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`
-  /// ([`crate::text::device_client`]); `None` when the block or `new` cannot merge per character (then replace the
-  /// content with `update_block`) or nothing changed.
+  /// ([`crate::text::device_client`]); `None` when the block is not loaded or cannot merge per character (then
+  /// replace the content with `update_block`) or nothing changed.
   pub fn text_update(&self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
-    let BlockContent::Text(old) = &self.blocks.get(&block)?.block.content else {
+    let page = self.pages.get(&self.block_page(block)?)?;
+    let BlockContent::Text(old) = &page.blocks.get(&block)?.block.content else {
       return None;
     };
-    let update = self.texts.update(block, old, new, client)?;
+    let update = page.texts.update(block, old, new, client)?;
     Some(Op::TextUpdate { block, update })
   }
 
-  pub fn apply(&mut self, op: Op) {
+  /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks).
+  pub(crate) fn apply(&mut self, op: Op) -> Touched {
+    let mut touched = Touched::default();
     match op {
       Op::SetNotebook { name, color } => {
         if let Some(name) = name {
-          self.name = name;
+          self.meta.name = name;
         }
         if let Some(color) = color {
-          self.color = color;
+          self.meta.color = color;
         }
       }
       Op::CreateGroup { id, parent, pos, name } => self.create_entry(
@@ -149,14 +342,16 @@ impl State {
         parent,
         pos,
       } => {
-        if self.deleted.contains(&id) {
-          return;
+        if self.meta.deleted.contains(&id) {
+          return touched;
         }
         let cycle = match parent {
           Some(Some(p)) => self.would_cycle(id, p.0),
           _ => false,
         };
-        let Some(e) = self.entries.get_mut(&id) else { return };
+        let Some(e) = self.meta.entries.get_mut(&id) else {
+          return touched;
+        };
         if let Some(name) = name {
           e.name = name;
         }
@@ -173,8 +368,8 @@ impl State {
         }
       }
       Op::DeleteEntry { id } => {
-        self.entries.remove(&id);
-        self.deleted.insert(id);
+        self.meta.entries.remove(&id);
+        self.meta.deleted.insert(id);
       }
       Op::CreatePage {
         id,
@@ -187,8 +382,8 @@ impl State {
         author,
         background,
       } => {
-        if !self.deleted.contains(&id.0) {
-          self.pages.insert(
+        if !self.meta.deleted.contains(&id.0) {
+          self.meta.pages.insert(
             id,
             PageState {
               section,
@@ -199,8 +394,12 @@ impl State {
               modified_ms,
               author,
               background,
+              counts: BlockCounts::default(),
+              ink_points: 0,
+              empty: true,
             },
           );
+          self.sync_stats(id);
         }
       }
       Op::UpdatePage {
@@ -211,7 +410,9 @@ impl State {
         pos,
         modified_ms,
       } => {
-        let Some(p) = self.pages.get_mut(&id) else { return };
+        let Some(p) = self.meta.pages.get_mut(&id) else {
+          return touched;
+        };
         if let Some(v) = title {
           p.title = v;
         }
@@ -229,20 +430,45 @@ impl State {
         }
       }
       Op::SetPageBackground { page, background } => {
-        if let Some(p) = self.pages.get_mut(&page) {
+        if let Some(p) = self.meta.pages.get_mut(&page) {
           p.background = background;
         }
       }
       Op::DeletePage { id } => {
-        self.pages.remove(&id);
-        self.deleted.insert(id.0);
+        self.meta.pages.remove(&id);
+        self.meta.deleted.insert(id.0);
       }
       Op::CreateBlock { page, pos, block } => {
-        if !self.deleted.contains(&block.id.0) {
-          self.stroke_ids.0.remove(&block.id);
-          self.texts.replaced(block.id);
-          self.blocks.insert(block.id, BlockState { page, pos, block });
+        if self.meta.deleted.contains(&block.id.0) {
+          return touched;
         }
+        let id = block.id;
+        let before = self.block_page(id);
+        touched = Touched {
+          block: Some(id),
+          before,
+          after: Some(page),
+        };
+        let mut moved = None;
+        if let Some(old) = before.filter(|old| *old != page)
+          && let Some(data) = self.pages.get_mut(&old)
+        {
+          // a re-created block on another page moves there, with its text document and conflict bookkeeping
+          data.remove(id);
+          moved = Some((data.texts.take(id), data.conflicts.take(id)));
+          self.block_pages.remove(&id);
+          self.sync_stats(old);
+        }
+        let data = self.page_mut(page);
+        if let Some((text, conflicts)) = moved {
+          data.texts.put(id, text);
+          data.conflicts.put(id, conflicts);
+        }
+        data.stroke_ids.remove(&id);
+        data.texts.replaced(id);
+        data.insert(BlockState { page, pos, block });
+        self.block_pages.insert(id, page);
+        self.sync_stats(page);
       }
       Op::UpdateBlock {
         id,
@@ -252,29 +478,50 @@ impl State {
         pos,
         content,
       } => {
-        let Some(b) = self.blocks.get_mut(&id) else { return };
-        if let Some(v) = position {
-          b.block.position = v;
-        }
-        if let Some(v) = size {
-          b.block.size = v;
-        }
-        if let Some(v) = anchor {
-          b.block.anchor = v;
-        }
-        if let Some(v) = pos {
-          b.pos = v;
-        }
-        if let Some(v) = content {
-          b.block.content = v;
-          self.stroke_ids.0.remove(&id);
-          self.texts.replaced(id);
-        }
+        let Some(page) = self.block_page(id) else {
+          return touched;
+        };
+        touched = Touched {
+          block: Some(id),
+          before: Some(page),
+          after: Some(page),
+        };
+        self.page_mut(page).edit(id, |b, x| {
+          if let Some(v) = position {
+            b.block.position = v;
+          }
+          if let Some(v) = size {
+            b.block.size = v;
+          }
+          if let Some(v) = anchor {
+            b.block.anchor = v;
+          }
+          if let Some(v) = pos {
+            b.pos = v;
+          }
+          if let Some(v) = content {
+            b.block.content = v;
+            x.stroke_ids.remove(&id);
+            x.texts.replaced(id);
+          }
+        });
+        self.sync_stats(page);
       }
       Op::DeleteBlock { id } => {
-        self.blocks.remove(&id);
-        self.stroke_ids.0.remove(&id);
-        self.deleted.insert(id.0);
+        if let Some(page) = self.block_page(id) {
+          touched = Touched {
+            block: Some(id),
+            before: Some(page),
+            after: None,
+          };
+          let data = self.page_mut(page);
+          data.remove(id);
+          // a deleted id never comes back, so neither does its text
+          data.texts.take(id);
+          self.block_pages.remove(&id);
+          self.sync_stats(page);
+        }
+        self.meta.deleted.insert(id.0);
       }
       Op::AddStrokes {
         block,
@@ -284,60 +531,123 @@ impl State {
       } => {
         if revive {
           strokes.iter().for_each(|s| {
-            self.deleted.remove(&s.id.0);
+            self.meta.deleted.remove(&s.id.0);
           });
         } else {
-          strokes.retain(|s| !self.deleted.contains(&s.id.0));
+          strokes.retain(|s| !self.meta.deleted.contains(&s.id.0));
         }
-        if let Some(BlockState {
-          block: Block {
-            content: BlockContent::Ink(ink),
-            ..
-          },
-          ..
-        }) = self.blocks.get_mut(&block)
-        {
-          let known = self
-            .stroke_ids
-            .0
-            .entry(block)
-            .or_insert_with(|| ink.strokes.iter().map(|s| s.id).collect());
-          add_strokes(&mut ink.strokes, known, strokes, after);
-        }
+        let Some(page) = self.block_page(block) else {
+          return touched;
+        };
+        touched = Touched {
+          block: Some(block),
+          before: Some(page),
+          after: Some(page),
+        };
+        self.page_mut(page).edit(block, |b, x| {
+          if let BlockContent::Ink(ink) = &mut b.block.content {
+            let known = x
+              .stroke_ids
+              .entry(block)
+              .or_insert_with(|| ink.strokes.iter().map(|s| s.id).collect());
+            add_strokes(&mut ink.strokes, known, strokes, after);
+          }
+        });
+        self.sync_stats(page);
       }
       Op::RemoveStrokes { block, ids } => {
-        self.deleted.extend(ids.iter().map(|id| id.0));
-        if let Some(BlockState {
-          block: Block {
-            content: BlockContent::Ink(ink),
-            ..
-          },
-          ..
-        }) = self.blocks.get_mut(&block)
-        {
-          let ids: HashSet<_> = ids.into_iter().collect();
-          ink.strokes.retain(|s| !ids.contains(&s.id));
-          if let Some(known) = self.stroke_ids.0.get_mut(&block) {
-            known.retain(|id| !ids.contains(id));
+        self.meta.deleted.extend(ids.iter().map(|id| id.0));
+        let Some(page) = self.block_page(block) else {
+          return touched;
+        };
+        touched = Touched {
+          block: Some(block),
+          before: Some(page),
+          after: Some(page),
+        };
+        self.page_mut(page).edit(block, |b, x| {
+          if let BlockContent::Ink(ink) = &mut b.block.content {
+            let ids: HashSet<_> = ids.into_iter().collect();
+            ink.strokes.retain(|s| !ids.contains(&s.id));
+            if let Some(known) = x.stroke_ids.get_mut(&block) {
+              known.retain(|id| !ids.contains(id));
+            }
           }
-        }
+        });
+        self.sync_stats(page);
       }
       Op::TextUpdate { block, update } => {
-        if let Some(b) = self.blocks.get_mut(&block)
-          && let BlockContent::Text(t) = &b.block.content
-          && let Some(merged) = self.texts.apply(block, t, &update)
-        {
-          b.block.content = BlockContent::Text(merged);
-        }
+        let Some(page) = self.block_page(block) else {
+          return touched;
+        };
+        touched = Touched {
+          block: Some(block),
+          before: Some(page),
+          after: Some(page),
+        };
+        self.page_mut(page).edit(block, |b, x| {
+          if let BlockContent::Text(t) = &b.block.content
+            && let Some(merged) = x.texts.apply(block, t, &update)
+          {
+            b.block.content = BlockContent::Text(merged);
+          }
+        });
+        self.sync_stats(page);
       }
       Op::AddAsset { asset } => {
-        self.assets.insert(asset.id, asset);
+        self.meta.assets.insert(asset.id, asset);
       }
-      Op::PutDocument { document } => match self.documents.iter_mut().find(|d| d.id == document.id) {
+      Op::PutDocument { document } => match self.meta.documents.iter_mut().find(|d| d.id == document.id) {
         Some(d) => *d = document,
-        None => self.documents.push(document),
+        None => self.meta.documents.push(document),
       },
     }
+    touched
+  }
+
+  /// A create for an existing id replaces its fields (re-imports are idempotent); deleted ids stay deleted.
+  fn create_entry(&mut self, id: Uuid, mut entry: EntryState) {
+    if self.meta.deleted.contains(&id) {
+      return;
+    }
+    if let Some(parent) = entry.parent
+      && self.would_cycle(id, parent)
+    {
+      match self.meta.entries.get(&id) {
+        Some(old) => entry.parent = old.parent,
+        None => entry.parent = None,
+      }
+    }
+    self.meta.entries.insert(id, entry);
+  }
+
+  /// Whether making `parent` the parent of `id` would put `id` inside itself.
+  fn would_cycle(&self, id: Uuid, parent: Uuid) -> bool {
+    let mut cur = Some(parent);
+    for _ in 0..=self.meta.entries.len() {
+      match cur {
+        Some(c) if c == id => return true,
+        Some(c) => cur = self.meta.entries.get(&c).and_then(|e| e.parent),
+        None => return false,
+      }
+    }
+    true
+  }
+
+  /// Order key of a group, section, page or block on a loaded page.
+  pub fn pos(&self, id: Uuid) -> Option<&str> {
+    if let Some(e) = self.meta.entries.get(&id) {
+      return Some(&e.pos);
+    }
+    if let Some(p) = self.meta.pages.get(&PageId(id)) {
+      return Some(&p.pos);
+    }
+    self.block(BlockId(id)).map(|b| b.pos.as_str())
+  }
+
+  /// The visible notebook, every page loaded (see [`MetaState::materialize`]).
+  pub fn materialize(&self, id: NotebookId) -> Notebook {
+    self.meta.materialize(id, |p| self.pages.get(&p).map(Cow::Borrowed))
   }
 }
 
@@ -373,60 +683,22 @@ fn add_strokes(list: &mut Vec<Stroke>, known: &mut HashSet<StrokeId>, strokes: V
   list.splice(at..at, fresh);
 }
 
-impl State {
-  /// A create for an existing id replaces its fields (re-imports are idempotent); deleted ids stay deleted.
-  fn create_entry(&mut self, id: Uuid, mut entry: EntryState) {
-    if self.deleted.contains(&id) {
-      return;
-    }
-    if let Some(parent) = entry.parent
-      && self.would_cycle(id, parent)
-    {
-      match self.entries.get(&id) {
-        Some(old) => entry.parent = old.parent,
-        None => entry.parent = None,
-      }
-    }
-    self.entries.insert(id, entry);
-  }
+/// Children of the tree: groups and sections by parent, pages by section, each sorted by order key then id.
+struct Tree<'a> {
+  meta: &'a MetaState,
+  children: HashMap<Option<Uuid>, Vec<(&'a str, Uuid)>>,
+  pages: HashMap<SectionId, Vec<(&'a str, PageId)>>,
+}
 
-  /// Whether making `parent` the parent of `id` would put `id` inside itself.
-  fn would_cycle(&self, id: Uuid, parent: Uuid) -> bool {
-    let mut cur = Some(parent);
-    for _ in 0..=self.entries.len() {
-      match cur {
-        Some(c) if c == id => return true,
-        Some(c) => cur = self.entries.get(&c).and_then(|e| e.parent),
-        None => return false,
-      }
-    }
-    true
-  }
-
-  pub fn pos(&self, id: Uuid) -> Option<&str> {
-    if let Some(e) = self.entries.get(&id) {
-      return Some(&e.pos);
-    }
-    if let Some(p) = self.pages.get(&PageId(id)) {
-      return Some(&p.pos);
-    }
-    self.blocks.get(&BlockId(id)).map(|b| b.pos.as_str())
-  }
-
-  /// The visible notebook: items reachable from the top level through existing, non-deleted parents, siblings
-  /// sorted by order key then id.
-  pub fn materialize(&self, id: NotebookId) -> Notebook {
+impl<'a> Tree<'a> {
+  fn new(meta: &'a MetaState) -> Self {
     let mut children: HashMap<Option<Uuid>, Vec<(&str, Uuid)>> = HashMap::new();
-    for (eid, e) in &self.entries {
+    for (eid, e) in &meta.entries {
       children.entry(e.parent).or_default().push((&e.pos, *eid));
     }
     let mut pages: HashMap<SectionId, Vec<(&str, PageId)>> = HashMap::new();
-    for (pid, p) in &self.pages {
+    for (pid, p) in &meta.pages {
       pages.entry(p.section).or_default().push((&p.pos, *pid));
-    }
-    let mut blocks: HashMap<PageId, Vec<(&str, BlockId)>> = HashMap::new();
-    for (bid, b) in &self.blocks {
-      blocks.entry(b.page).or_default().push((&b.pos, *bid));
     }
     for list in children.values_mut() {
       list.sort_unstable();
@@ -434,80 +706,145 @@ impl State {
     for list in pages.values_mut() {
       list.sort_unstable();
     }
-    for list in blocks.values_mut() {
-      list.sort_unstable();
-    }
-    let ctx = Ctx {
-      state: self,
-      children,
-      pages,
-      blocks,
-    };
-    Notebook {
-      format: FORMAT_VERSION,
-      id,
-      name: self.name.clone(),
-      color: self.color,
-      entries: ctx.entries(None, 0),
-      assets: self.assets.clone(),
-      documents: self.documents.clone(),
-    }
+    Tree { meta, children, pages }
   }
-}
 
-struct Ctx<'a> {
-  state: &'a State,
-  children: HashMap<Option<Uuid>, Vec<(&'a str, Uuid)>>,
-  pages: HashMap<SectionId, Vec<(&'a str, PageId)>>,
-  blocks: HashMap<PageId, Vec<(&'a str, BlockId)>>,
-}
-
-impl Ctx<'_> {
-  fn entries(&self, parent: Option<Uuid>, depth: usize) -> Vec<SectionEntry> {
+  /// Visible groups and sections under `parent`: `group(id, name, children)`, `section(id, entry, pages)`.
+  fn walk<E>(
+    &self,
+    parent: Option<Uuid>,
+    depth: usize,
+    group: &mut impl FnMut(SectionGroupId, &str, Vec<E>) -> E,
+    section: &mut impl FnMut(SectionId, &EntryState, &[(&str, PageId)]) -> E,
+  ) -> Vec<E> {
     let Some(list) = self.children.get(&parent) else {
       return Vec::new();
     };
     let mut out = Vec::with_capacity(list.len());
     for &(_, id) in list {
-      let e = &self.state.entries[&id];
+      let Some(e) = self.meta.entries.get(&id) else { continue };
       match e.kind {
-        EntryKind::Group if depth < MAX_DEPTH => out.push(SectionEntry::Group(SectionGroup {
-          id: SectionGroupId(id),
-          name: e.name.clone(),
-          entries: self.entries(Some(id), depth + 1),
-        })),
+        EntryKind::Group if depth < MAX_DEPTH => {
+          let inner = self.walk(Some(id), depth + 1, group, section);
+          out.push(group(SectionGroupId(id), &e.name, inner));
+        }
         EntryKind::Group => {}
-        EntryKind::Section => out.push(SectionEntry::Section(self.section(SectionId(id), e))),
+        EntryKind::Section => {
+          let pages = self.pages.get(&SectionId(id)).map(Vec::as_slice).unwrap_or_default();
+          out.push(section(SectionId(id), e, pages));
+        }
       }
     }
     out
   }
+}
 
-  fn section(&self, id: SectionId, e: &EntryState) -> Section {
-    let pages = self.pages.get(&id).map(Vec::as_slice).unwrap_or_default();
-    Section {
+impl MetaState {
+  /// The visible notebook: items reachable from the top level through existing, non-deleted parents, siblings
+  /// sorted by order key then id. `page` gives the data of a page (`None`: no blocks).
+  pub fn materialize<'p>(&self, id: NotebookId, page: impl Fn(PageId) -> Option<Cow<'p, PageData>>) -> Notebook {
+    let tree = Tree::new(self);
+    let entries = tree.walk(
+      None,
+      0,
+      &mut |id, name, entries| {
+        SectionEntry::Group(SectionGroup {
+          id,
+          name: name.to_string(),
+          entries,
+        })
+      },
+      &mut |id, e, pages| {
+        SectionEntry::Section(Section {
+          id,
+          name: e.name.clone(),
+          color: e.color,
+          pages: pages
+            .iter()
+            .filter_map(|&(_, pid)| {
+              let ps = self.pages.get(&pid)?;
+              let blocks = page(pid).map(|d| d.ordered_blocks()).unwrap_or_default();
+              Some(Page {
+                id: pid,
+                title: ps.title.clone(),
+                level: ps.level,
+                created_ms: ps.created_ms,
+                modified_ms: ps.modified_ms,
+                author: ps.author.clone(),
+                background: ps.background.clone(),
+                blocks,
+              })
+            })
+            .collect(),
+        })
+      },
+    );
+    Notebook {
+      format: FORMAT_VERSION,
       id,
-      name: e.name.clone(),
-      color: e.color,
-      pages: pages.iter().map(|&(_, pid)| self.page(pid)).collect(),
+      name: self.name.clone(),
+      color: self.color,
+      entries,
+      assets: self.assets.clone(),
+      documents: self.documents.clone(),
     }
   }
 
-  fn page(&self, id: PageId) -> Page {
-    let p = &self.state.pages[&id];
-    let blocks = self.blocks.get(&id).map(Vec::as_slice).unwrap_or_default();
-    Page {
+  /// The visible tree with page summaries, without any page loaded.
+  pub fn index(&self, id: NotebookId) -> NotebookIndex {
+    let tree = Tree::new(self);
+    let entries = tree.walk(
+      None,
+      0,
+      &mut |id, name, entries| {
+        IndexEntry::Group(IndexGroup {
+          id,
+          name: name.to_string(),
+          entries,
+        })
+      },
+      &mut |id, e, pages| {
+        IndexEntry::Section(IndexSection {
+          id,
+          name: e.name.clone(),
+          color: e.color,
+          pages: pages.iter().filter_map(|&(_, pid)| self.summary(pid)).collect(),
+        })
+      },
+    );
+    NotebookIndex {
       id,
-      title: p.title.clone(),
-      level: p.level,
-      created_ms: p.created_ms,
-      modified_ms: p.modified_ms,
-      author: p.author.clone(),
-      background: p.background.clone(),
-      blocks: blocks
-        .iter()
-        .map(|(_, bid)| self.state.blocks[bid].block.clone())
-        .collect(),
+      name: self.name.clone(),
+      color: self.color,
+      entries,
+      assets: self.assets.clone(),
+      documents: self.documents.clone(),
     }
+  }
+
+  pub fn summary(&self, id: PageId) -> Option<PageSummary> {
+    let ps = self.pages.get(&id)?;
+    Some(PageSummary {
+      id,
+      title: ps.title.clone(),
+      level: ps.level,
+      created_ms: ps.created_ms,
+      modified_ms: ps.modified_ms,
+      author: ps.author.clone(),
+      background: ps.background.clone(),
+      counts: ps.counts,
+      ink_points: ps.ink_points,
+    })
+  }
+}
+
+impl State {
+  /// The state of `ops` applied to an empty notebook, every page in memory (read-only notebooks).
+  pub fn from_ops(ops: impl IntoIterator<Item = Op>) -> Self {
+    let mut state = State::default();
+    for op in ops {
+      state.apply(op);
+    }
+    state
   }
 }
