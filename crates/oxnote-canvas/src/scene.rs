@@ -113,6 +113,50 @@ pub struct Scene {
   pub paragraphs: HashMap<(BlockId, usize), usize>,
   /// Page colour and rule lines, drawn below everything.
   pub background: Option<PageBackground>,
+  /// One entry per `cmds` entry: a `Cmd::Shapes` range cut into runs of [`RUN_SHAPES`] with their bounds, so a frame
+  /// draws only the runs in view; empty for other commands.
+  pub runs: Vec<Vec<(Range<u32>, Rect)>>,
+}
+
+/// Consecutive shapes per culling run: small enough that a view of part of a huge page skips most of its ink, large
+/// enough that a whole-page view stays a few thousand draw calls.
+pub const RUN_SHAPES: u32 = 1024;
+
+/// `range` of `shapes` cut into runs of [`RUN_SHAPES`], each with the union of its shapes' bounds.
+pub fn shape_runs(shapes: &[Shape], range: Range<u32>) -> Vec<(Range<u32>, Rect)> {
+  // shapes without finite bounds draw nothing, but a run of only those must not hide anything else
+  const EVERYWHERE: Rect = Rect {
+    origin: Point { x: -1e30, y: -1e30 },
+    size: Size {
+      width: 2e30,
+      height: 2e30,
+    },
+  };
+  (range.start..range.end)
+    .step_by(RUN_SHAPES as usize)
+    .map(|start| {
+      let end = (start + RUN_SHAPES).min(range.end);
+      let bounds = shapes[start as usize..end as usize]
+        .iter()
+        .fold(None, |acc, s| union(acc, s.bounds()));
+      (start..end, bounds.unwrap_or(EVERYWHERE))
+    })
+    .collect()
+}
+
+/// Instance ranges of the runs that intersect `visible`, in order, adjacent ones merged into one draw.
+pub fn visible_runs(runs: &[(Range<u32>, Rect)], visible: Rect) -> Vec<Range<u32>> {
+  let mut out: Vec<Range<u32>> = Vec::new();
+  for (range, bounds) in runs {
+    if !crate::render::intersects(*bounds, visible) {
+      continue;
+    }
+    match out.last_mut() {
+      Some(last) if last.end == range.start => last.end = range.end,
+      _ => out.push(range.clone()),
+    }
+  }
+  out
 }
 
 /// Where a stroke's instances are: in `Scene::highlighter` or in `Scene::shapes`.
@@ -290,6 +334,15 @@ impl Scene {
       let rect = b.block(block, origin);
       b.scene.blocks.insert(block.id, rect);
     }
+    let scene = &mut b.scene;
+    scene.runs = scene
+      .cmds
+      .iter()
+      .map(|cmd| match cmd {
+        Cmd::Shapes(range) => shape_runs(&scene.shapes, range.clone()),
+        _ => Vec::new(),
+      })
+      .collect();
     b.scene
   }
 }
@@ -1465,5 +1518,74 @@ mod tests {
     let f = scene.blocks[&fi];
     assert_eq!(f.size.height, FILE_BOX_HEIGHT);
     assert!(f.size.width > 40.0);
+  }
+
+  fn contains(outer: Rect, inner: Rect) -> bool {
+    outer.origin.x <= inner.origin.x
+      && outer.origin.y <= inner.origin.y
+      && inner.right() <= outer.right()
+      && inner.bottom() <= outer.bottom()
+  }
+
+  #[test]
+  fn runs_cover_range_in_order() {
+    let points: Vec<InkPoint> = (0..2600)
+      .map(|i| InkPoint::new(i as f32 * 0.5, 30.0 + (i as f32 * 0.1).sin() * 20.0))
+      .collect();
+    let ink = InkContent {
+      strokes: vec![Stroke {
+        id: StrokeId::new(),
+        tool: InkTool::Pen,
+        color: Color::BLACK,
+        width: 2.0,
+        fit_to_curve: false,
+        points,
+      }],
+    };
+    let mut p = page(vec![Block::new(Point::new(5.0, 5.0), BlockContent::Ink(ink))]);
+    p.title = "runs".into();
+    let scene = build(&p, &Notebook::new("t"));
+    assert_eq!(scene.runs.len(), scene.cmds.len());
+    let mut shape_cmds = 0;
+    for (cmd, runs) in scene.cmds.iter().zip(&scene.runs) {
+      let Cmd::Shapes(range) = cmd else {
+        assert!(runs.is_empty());
+        continue;
+      };
+      shape_cmds += 1;
+      let mut next = range.start;
+      for (r, bounds) in runs {
+        assert_eq!(r.start, next, "runs tile the range in order");
+        assert!(r.end > r.start && r.end - r.start <= RUN_SHAPES);
+        for s in &scene.shapes[r.start as usize..r.end as usize] {
+          assert!(contains(*bounds, s.bounds()), "run bounds contain every shape");
+        }
+        next = r.end;
+      }
+      assert_eq!(next, range.end);
+    }
+    assert!(shape_cmds >= 1);
+    let longest = scene.runs.iter().map(Vec::len).max().unwrap();
+    assert_eq!(longest, 3, "2 599 segments make three runs");
+  }
+
+  #[test]
+  fn visible_runs_merge_adjacent() {
+    let runs = vec![
+      (0..1024, Rect::new(0.0, 0.0, 10.0, 10.0)),
+      (1024..2048, Rect::new(100.0, 0.0, 10.0, 10.0)),
+      (2048..3072, Rect::new(200.0, 0.0, 10.0, 10.0)),
+      (3072..3100, Rect::new(20.0, 0.0, 10.0, 10.0)),
+    ];
+    assert_eq!(
+      visible_runs(&runs, Rect::new(0.0, 0.0, 120.0, 10.0)),
+      vec![0..2048, 3072..3100]
+    );
+    assert_eq!(visible_runs(&runs, Rect::new(0.0, 0.0, 300.0, 10.0)), vec![0..3100]);
+    assert_eq!(
+      visible_runs(&runs, Rect::new(150.0, 0.0, 20.0, 10.0)),
+      Vec::<Range<u32>>::new()
+    );
+    assert_eq!(visible_runs(&runs, Rect::new(205.0, 5.0, 1.0, 1.0)), vec![2048..3072]);
   }
 }

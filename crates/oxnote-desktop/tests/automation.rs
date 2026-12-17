@@ -999,7 +999,14 @@ fn run_latency(name: &str, large_strokes: usize, write_strokes: usize, lassos: u
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn latency_relative() {
-  let _r = run_latency("relative", 4_000, 5, 3, 3);
+  let r = run_latency("relative", 4_000, 5, 3, 3);
+  // M10-4: writing on the large page stays within the small page's p95 x 1.2 + 2 ms
+  let budget = r.small_write.1 * 1.2 + 2.0;
+  assert!(
+    r.large_write.1 <= budget,
+    "large-page write p95 {:.2} ms over budget {budget:.2} ms",
+    r.large_write.1
+  );
 }
 
 #[test]

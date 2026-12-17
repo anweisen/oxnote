@@ -150,6 +150,25 @@ input-to-present over painted move samples only, median over the gestures of eac
 
 Confirms that `write 100 %` and `lasso 100 %` match `zoom 100 %` frame time (every wet sample redraws the full page).
 
+After the page layer cache and run culling (2026-12-17, M10 Task 7; same machine, fixture and method): the page is
+rendered once into a texture keyed by view and content generation and copied to the target while only wet ink
+changes; `Cmd::Shapes` ranges are cut into runs of 1 024 shapes and runs outside the view are not drawn.
+
+| Variant | Upload (ms) | Full page mean / p95 (ms) | Zoom 100 % mean / p95 (ms) | Write 100 % mean / p95 (ms) | Lasso 100 % mean / p95 (ms) |
+|---|---|---|---|---|---|
+| Plain (2 487 406 segs) | 119 | 72.62 / 72.86 | 2.35 / 2.49 | 0.37 / 0.45 | 0.40 / 0.54 |
+| Fit-to-curve (3 753 774 segs) | 302 | 116.49 / 116.88 | 3.60 / 3.70 | 0.41 / 0.54 | 0.40 / 0.54 |
+
+| Test | Small write p50 / p95 (ms) | Large write p50 / p95 (ms) | Large lasso p50 / p95 (ms) | Large drag p50 / p95 (ms) |
+|---|---|---|---|---|
+| `latency_relative` (4 000 strokes) | 11.24 / 17.50 | 12.10 / 17.76 | 11.98 / 15.94 | 13.51 / 23.60 |
+| `latency_full` (20 000 strokes) | 11.47 / 17.20 | 11.51 / 16.19 | 11.33 / 17.19 | 13.19 / 22.69 |
+
+Budgets met: `write 100 %` mean <= 2.0 ms and `zoom 100 %` mean <= 8.97 ms for both variants; upload within 25 % of
+the baseline (plain +12 %); large-page write p95 <= small-page p95 x 1.2 + 2 ms, now asserted by `latency_relative`
+(debug llvmpipe in CI: small p95 56.21 ms, large 58.82 ms; the unchanged canvas fails it with 123.19 ms against a
+79.28 ms budget). Still open: the whole-page view (72.62 ms, level of detail, M10 Task 8) and lasso/drag (M10 Task 9).
+
 ### M10-5 Pen data check on Windows
 
 Status: done (checked with the user on Windows 2026-12-07, release `2e51a72`).
@@ -223,6 +242,10 @@ GPU and end-to-end (same baseline as M10-4): Intel iGPU `lasso 100 %` mean 9.25 
 p50 305.31 ms / p95 372.67 ms (`latency_relative` 4 000 strokes: lasso 66.04 / 102.09 ms, drag 66.43 / 104.53 ms).
 Confirms that per-move lag comes from full-page redraws plus uncached `selection_bounds` (~0.5-1.1 ms per call), while
 editor `pointer_move` itself is under 0.1 us.
+
+After the page layer cache (2026-12-17, M10 Task 7; numbers in M10-4): lasso frames draw from the cached page, Intel
+iGPU `lasso 100 %` mean 0.40 ms (fit-to-curve 0.40 ms); `latency_full` lasso p50 11.33 ms / p95 17.19 ms, drag
+p50 13.19 ms / p95 22.69 ms.
 
 ### M10-11 The toolbar shows the eraser while the pen erases
 

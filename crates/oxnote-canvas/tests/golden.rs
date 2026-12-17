@@ -1993,3 +1993,269 @@ fn pressure_ramp() {
   let wider = render(&gpu, &scale_strokes(&p, 1.5), &nb, &assets, v);
   check_controls("pressure_ramp", size, &rgba, DEFAULT, Some(&wider));
 }
+
+fn plain_canvas(gpu: &Gpu) -> Canvas {
+  Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  )
+}
+
+fn target(gpu: &Gpu, size: (u32, u32)) -> wgpu::TextureView {
+  gpu
+    .device
+    .create_texture(&wgpu::TextureDescriptor {
+      label: None,
+      size: wgpu::Extent3d {
+        width: size.0,
+        height: size.1,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format: FORMAT,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+      view_formats: &[],
+    })
+    .create_view(&Default::default())
+}
+
+/// Ink, highlighter, text and an image: everything the page cache holds.
+fn cache_page(nb: &mut Notebook, store: &mut MemoryAssetStore) -> (Page, Block) {
+  let (ink, ..) = incremental_scene();
+  let png = add_png(nb, store);
+  let p = page(vec![
+    text_block(
+      10.0,
+      90.0,
+      150.0,
+      vec![TextItem::Paragraph(para(vec![TextRun::plain("cached text")]))],
+    ),
+    Block::new(
+      Point::new(120.0, 10.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(png),
+        ..Default::default()
+      }),
+    ),
+    ink.clone(),
+  ]);
+  (p, ink)
+}
+
+/// A frame drawn from the cached page with new wet ink is exactly the frame a fresh canvas renders.
+#[test]
+fn cached_frame_equals_full_render() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, _) = cache_page(&mut nb, &mut store);
+  let (_, pen, hl, added, _) = incremental_scene();
+  let size = (200, 120);
+  let v = view(size, 1.0, Point::ZERO);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  canvas.set_wet(d, q, std::slice::from_ref(&pen));
+  render_to_rgba(d, q, &mut canvas, &v);
+  let renders = canvas.page_renders();
+  canvas.set_wet(d, q, std::slice::from_ref(&added));
+  let cached = render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.page_renders(), renders, "the second frame comes from the cache");
+
+  let mut fresh = plain_canvas(&gpu);
+  fresh.set_page(d, q, &p, &nb, &store);
+  fresh.set_wet(d, q, std::slice::from_ref(&added));
+  assert!(cached == render_to_rgba(d, q, &mut fresh, &v), "cached frame differs");
+  // a wet highlighter is drawn below the page's ink: the page is rendered again, and still matches
+  canvas.set_wet(d, q, &[added.clone(), hl.clone()]);
+  fresh.set_wet(d, q, &[added, hl]);
+  assert!(render_to_rgba(d, q, &mut canvas, &v) == render_to_rgba(d, q, &mut fresh, &v));
+}
+
+/// One translucent stroke of 2 999 segments (three culling runs) left to right over 900 pt.
+fn three_run_page() -> Page {
+  let points = (0..3000)
+    .map(|i| {
+      let x = 10.0 + i as f32 * 0.3;
+      InkPoint::new(x, 40.0 + 20.0 * (x / 15.0).sin())
+    })
+    .collect();
+  page(vec![Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![stroke(InkTool::Pen, Color::rgba(30, 60, 200, 160), 1.5, points)],
+    }),
+  )])
+}
+
+/// A view showing only the middle run draws what a wider view shows there.
+#[test]
+fn culled_view_matches() {
+  let Some(gpu) = gpu() else { return };
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = three_run_page();
+  // the middle run covers x 317..624 pt; 150 pt = 200 px at zoom 1
+  let size = (200, 90);
+  let middle = render(&gpu, &p, &nb, &store, view(size, 1.0, Point::new(390.0, 0.0)));
+  check_with("culled_middle", size, &middle, DEFAULT);
+  let wide_size = (1240, 90);
+  let wide = render(&gpu, &p, &nb, &store, view(wide_size, 1.0, Point::new(0.0, 0.0)));
+  let x0 = (390.0 * View::new(size, 1.0).px_per_pt()) as usize;
+  let crop: Vec<u8> = (0..size.1 as usize)
+    .flat_map(|y| {
+      let start = (y * wide_size.0 as usize + x0) * 4;
+      wide[start..start + size.0 as usize * 4].to_vec()
+    })
+    .collect();
+  assert!(middle.chunks(4).any(|px| px != WHITE), "the middle run draws");
+  let share = mismatch_with(&middle, &crop, 2);
+  assert!(
+    share == 0.0,
+    "culled view differs from the wide view in {:.3} %",
+    share * 100.0
+  );
+}
+
+/// Every content change renders the page again; wet ink alone does not.
+#[test]
+fn cache_invalidated_by_content_changes() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf_page, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let (cached, ink) = cache_page(&mut nb, &mut store);
+  let mut p = pdf_page;
+  p.blocks.extend(cached.blocks);
+  let disc = {
+    let bytes = disc_png();
+    let hash = store.put(bytes.clone());
+    nb.add_asset(hash, bytes.len() as u64, "image/png".into(), None)
+  };
+  let third = {
+    let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([10, 200, 90, 255]));
+    let mut out = Vec::new();
+    img
+      .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+      .unwrap();
+    let size = out.len() as u64;
+    nb.add_asset(store.put(out), size, "image/png".into(), None)
+  };
+  for (x, asset) in [(250.0, disc), (300.0, third)] {
+    p.blocks.push(Block::new(
+      Point::new(x, 10.0),
+      BlockContent::Image(ImageContent {
+        asset: Some(asset),
+        ..Default::default()
+      }),
+    ));
+  }
+  let (_, pen, hl, added, _) = incremental_scene();
+  let size = (360, 240);
+  let v = view(size, 1.0, Point::ZERO);
+  let t = target(&gpu, size);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_upload_budget(1);
+  canvas.set_page(d, q, &p, &nb, &store);
+  assert!(canvas.is_loading(), "one image per frame");
+  let frame = |canvas: &mut Canvas, v: &View| {
+    let before = canvas.page_renders();
+    canvas.render(d, q, &t, v);
+    fulfill_pdf(&gpu, canvas, file.as_ref());
+    canvas.page_renders() - before
+  };
+  // images arrive one per frame, PDF tiles after the first frames; then the page stays cached
+  while canvas.is_loading() {
+    assert_eq!(frame(&mut canvas, &v), 1, "an image upload renders the page");
+  }
+  frame(&mut canvas, &v);
+  frame(&mut canvas, &v);
+  assert_eq!(frame(&mut canvas, &v), 0, "nothing changed");
+  canvas.set_wet(d, q, std::slice::from_ref(&pen));
+  assert_eq!(frame(&mut canvas, &v), 0, "set_wet");
+
+  canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&added));
+  assert_eq!(frame(&mut canvas, &v), 1, "add_strokes");
+  assert_eq!(frame(&mut canvas, &v), 0);
+  canvas.remove_strokes(d, q, &[(ink.id, added.id)]);
+  assert_eq!(frame(&mut canvas, &v), 1, "remove_strokes");
+  let moved = view(size, 1.0, Point::new(1.0, 0.0));
+  assert_eq!(frame(&mut canvas, &moved), 1, "view change");
+  assert_eq!(frame(&mut canvas, &moved), 0);
+
+  // zoomed in, sharp tiles are missing: a miss until they arrive, then cached again
+  let zoomed = view(size, 2.0, Point::new(20.0, 20.0));
+  assert_eq!(frame(&mut canvas, &zoomed), 1);
+  assert_eq!(frame(&mut canvas, &zoomed), 1, "set_pdf_tile");
+  assert_eq!(frame(&mut canvas, &zoomed), 0);
+
+  canvas.set_wet(d, q, &[pen.clone(), hl.clone()]);
+  for _ in 0..3 {
+    assert_eq!(
+      frame(&mut canvas, &zoomed),
+      1,
+      "a wet highlighter renders the page every frame"
+    );
+  }
+  canvas.set_wet(d, q, std::slice::from_ref(&pen));
+  assert_eq!(frame(&mut canvas, &zoomed), 1, "the frame after it");
+  assert_eq!(frame(&mut canvas, &zoomed), 0);
+
+  canvas.clear_page();
+  assert_eq!(frame(&mut canvas, &zoomed), 1, "clear_page");
+  assert_eq!(frame(&mut canvas, &zoomed), 0);
+}
+
+/// Cached frames keep the visible PDF tiles alive: no tile is evicted or requested again while only wet ink changes.
+#[test]
+fn pdf_tiles_survive_cached_frames() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, p, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let size = (360, 240);
+  let v = view(size, 1.0, Point::ZERO);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()) > 0);
+  // only tiles drawn in the last frame survive eviction
+  canvas.set_pdf_budget(0);
+  let first = render_to_rgba(d, q, &mut canvas, &v);
+  let bytes = canvas.pdf_cache_bytes();
+  assert!(bytes > 0);
+  let renders = canvas.page_renders();
+  // the visible PDF page block covers x 10..160, y 10..222 pt; wet ink goes to its right
+  let k = v.px_per_pt();
+  let pdf_px = |rgba: &[u8]| -> Vec<u8> {
+    (0..((222.0 * k) as usize).min(size.1 as usize))
+      .flat_map(|y| {
+        let start = (y * size.0 as usize + (10.0 * k) as usize) * 4;
+        rgba[start..start + (150.0 * k) as usize * 4].to_vec()
+      })
+      .collect()
+  };
+  for i in 0..50 {
+    let points = (0..2 + i)
+      .map(|j| InkPoint::new(180.0 + j as f32, 20.0 + j as f32))
+      .collect();
+    canvas.set_wet(d, q, &[stroke(InkTool::Pen, Color::BLACK, 2.0, points)]);
+    let rgba = render_to_rgba(d, q, &mut canvas, &v);
+    assert!(canvas.take_pdf_requests().is_empty(), "frame {i} requested tiles again");
+    assert!(pdf_px(&rgba) == pdf_px(&first), "frame {i} changed the PDF");
+  }
+  assert_eq!(canvas.page_renders(), renders, "every frame came from the cache");
+  assert_eq!(canvas.pdf_cache_bytes(), bytes, "no visible tile was evicted");
+  // a content change renders the page again from the tiles still cached
+  canvas.set_wet(d, q, &[]);
+  canvas.clear_page();
+  canvas.set_page(d, q, &p, &nb, &store);
+  let again = render_to_rgba(d, q, &mut canvas, &v);
+  assert!(canvas.take_pdf_requests().is_empty(), "tiles stayed cached");
+  assert!(pdf_px(&again) == pdf_px(&first));
+}

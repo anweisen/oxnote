@@ -168,6 +168,7 @@ impl Canvas {
   pub fn clear_page(&mut self) {
     self.scene = None;
     self.added.clear();
+    self.renderer.invalidate();
   }
 
   /// Content bounds of the current page in points.
@@ -194,6 +195,7 @@ impl Canvas {
   /// Stop drawing strokes of the current page without preparing it again.
   pub fn remove_strokes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[(BlockId, StrokeId)]) {
     let Some(scene) = &mut self.scene else { return };
+    self.renderer.invalidate();
     let mut hidden = Vec::new();
     let before = self.added.len();
     for key in strokes {
@@ -238,6 +240,7 @@ impl Canvas {
       });
     }
     self.upload_added(device, queue);
+    self.renderer.invalidate();
   }
 
   /// Whether images of the page are still being uploaded (a few per frame, visible ones first); until then they draw
@@ -286,6 +289,12 @@ impl Canvas {
     self.renderer.owner_bind_groups_built()
   }
 
+  /// Test hook: full page renders so far (frames not drawn from the page cache).
+  #[doc(hidden)]
+  pub fn page_renders(&self) -> u64 {
+    self.renderer.page_renders()
+  }
+
   fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
     for a in &self.added {
@@ -316,6 +325,8 @@ impl Canvas {
     let tiles = &mut self.renderer.pdf_tiles;
     tiles.begin_frame();
     let mut draws = Vec::new();
+    // a tile still to come (requested now or earlier, not failed) changes the page when it arrives
+    let mut pdf_missing = false;
     if let Some(scene) = &self.scene {
       let visible = view.visible();
       let bucket = pdf::bucket_for(view.px_per_pt());
@@ -328,17 +339,22 @@ impl Canvas {
         }
         let mut complete = true;
         for (req, rect) in &sharp {
-          complete &= tiles.want(req).is_some();
+          let have = tiles.want(req).is_some();
+          complete &= have;
+          pdf_missing |= !have && !tiles.is_failed(&req.key);
           list.push((*rect, req.key));
         }
         if !complete && bucket != pdf::THUMB_BUCKET {
           // the thumbnail covers what is still missing; it goes below the sharp tiles
           let thumbs = pdf::tiles(slot, pdf::THUMB_BUCKET, slot.rect);
-          let have: Vec<_> = thumbs
-            .iter()
-            .filter(|(req, _)| tiles.want(req).is_some())
-            .map(|(req, rect)| (*rect, req.key))
-            .collect();
+          let mut have = Vec::new();
+          for (req, rect) in &thumbs {
+            if tiles.want(req).is_some() {
+              have.push((*rect, req.key));
+            } else {
+              pdf_missing |= !tiles.is_failed(&req.key);
+            }
+          }
           list.splice(0..0, have);
         }
         draws.push(list);
@@ -352,6 +368,7 @@ impl Canvas {
       self.scene.as_ref(),
       &mut self.fonts,
       &draws,
+      pdf_missing,
     );
     self.renderer.pdf_tiles.evict();
   }
@@ -374,7 +391,7 @@ impl Canvas {
   ) {
     if size.0 == 0 || size.1 == 0 || rgba.len() as u64 != u64::from(size.0) * u64::from(size.1) * 4 {
       log_error("set_pdf_tile: bitmap size does not match its pixels");
-      self.renderer.pdf_tiles.fail(key);
+      self.pdf_tile_failed(key);
       return;
     }
     self.renderer.upload_tile(device, queue, key, size, rgba);
@@ -384,11 +401,13 @@ impl Canvas {
   /// later frame.
   pub fn pdf_tile_unavailable(&mut self, key: PdfTileKey) {
     self.renderer.pdf_tiles.retry(key);
+    self.renderer.invalidate();
   }
 
   /// The host could not render this tile; it is not requested again.
   pub fn pdf_tile_failed(&mut self, key: PdfTileKey) {
     self.renderer.pdf_tiles.fail(key);
+    self.renderer.invalidate();
   }
 
   /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default 256 MB.

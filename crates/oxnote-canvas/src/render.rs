@@ -9,7 +9,7 @@ use crate::fonts::Fonts;
 use crate::images::Decoded;
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
-use crate::scene::{Cmd, Scene, StrokeShapes};
+use crate::scene::{Cmd, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::view::View;
 
@@ -38,6 +38,14 @@ pub struct Renderer {
   sampler: wgpu::Sampler,
   composite: wgpu::RenderPipeline,
   composite_layout: wgpu::BindGroupLayout,
+  /// Copies the page cache to the target: `composite.wgsl` without blending.
+  blit: wgpu::RenderPipeline,
+  /// The page as last rendered, below the overlays.
+  cache: Option<PageCache>,
+  /// Bumped by every change to what the page draws; part of the cache key.
+  generation: u64,
+  /// Frames that rendered the page instead of drawing it from the cache.
+  page_renders: u64,
   /// `None` where fragment shaders cannot read storage buffers: ink then blends every segment.
   owners: Option<Owners>,
   /// Highlighter layer and its bind group, sized to the last view.
@@ -54,6 +62,15 @@ pub struct Renderer {
   lines: Dynamic,
   /// Decoded images of the current page not uploaded yet, by texture index.
   pending_images: Vec<(usize, Decoded)>,
+}
+
+/// Offscreen copy of everything below the overlays (`delta`, `wet`), at the target's size and format.
+struct PageCache {
+  texture: wgpu::Texture,
+  group: wgpu::BindGroup,
+  size: (u32, u32),
+  /// What the texture holds: the view and generation it was rendered for, `None` when it must not be reused.
+  key: Option<(View, u64)>,
 }
 
 /// Static per-page data, uploaded on `set_page`.
@@ -178,7 +195,7 @@ fn pipeline(
   module: &wgpu::ShaderModule,
   buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
   format: wgpu::TextureFormat,
-  blend: wgpu::BlendState,
+  blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
   let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
   let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -201,7 +218,7 @@ fn pipeline(
       compilation_options: Default::default(),
       targets: &[Some(wgpu::ColorTargetState {
         format,
-        blend: Some(blend),
+        blend,
         write_mask: wgpu::ColorWrites::ALL,
       })],
     }),
@@ -292,7 +309,7 @@ impl Renderer {
         &shader(device, "oxnote shapes", &shapes_src(true)),
         &shape_buffers,
         format,
-        wgpu::BlendState::ALPHA_BLENDING,
+        Some(wgpu::BlendState::ALPHA_BLENDING),
       ),
       None => pipeline(
         device,
@@ -301,7 +318,7 @@ impl Renderer {
         &plain_module,
         &shape_buffers,
         format,
-        wgpu::BlendState::ALPHA_BLENDING,
+        Some(wgpu::BlendState::ALPHA_BLENDING),
       ),
     };
     let max = wgpu::BlendComponent {
@@ -317,7 +334,7 @@ impl Renderer {
       &plain_module,
       &shape_buffers,
       HIGHLIGHTER_FORMAT,
-      wgpu::BlendState { color: max, alpha: max },
+      Some(wgpu::BlendState { color: max, alpha: max }),
     );
 
     let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -349,7 +366,7 @@ impl Renderer {
       })],
       format,
       // textures hold premultiplied colour (images::premultiply)
-      wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+      Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
     );
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
       label: Some("oxnote image"),
@@ -371,7 +388,16 @@ impl Renderer {
       &composite_module,
       &[],
       format,
-      wgpu::BlendState::ALPHA_BLENDING,
+      Some(wgpu::BlendState::ALPHA_BLENDING),
+    );
+    let blit = pipeline(
+      device,
+      "oxnote page cache",
+      &[&composite_layout],
+      &composite_module,
+      &[],
+      format,
+      None,
     );
 
     let background = pipeline(
@@ -389,7 +415,7 @@ impl Renderer {
         attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
       })],
       format,
-      wgpu::BlendState::ALPHA_BLENDING,
+      Some(wgpu::BlendState::ALPHA_BLENDING),
     );
 
     let cache = Cache::new(device);
@@ -412,6 +438,10 @@ impl Renderer {
       sampler,
       composite,
       composite_layout,
+      blit,
+      cache: None,
+      generation: 0,
+      page_renders: 0,
       owners,
       layer: None,
       atlas,
@@ -429,6 +459,15 @@ impl Renderer {
 
   pub fn format(&self) -> wgpu::TextureFormat {
     self.format
+  }
+
+  /// The page draws differently from now on: the next frame renders it instead of using the cache.
+  pub fn invalidate(&mut self) {
+    self.generation += 1;
+  }
+
+  pub fn page_renders(&self) -> u64 {
+    self.page_renders
   }
 
   /// Uploads geometry now; image textures follow in [`Self::upload_images`], a few per frame.
@@ -478,6 +517,7 @@ impl Renderer {
     });
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
+    self.invalidate();
   }
 
   /// Uploads waiting image textures, those in `first` before the rest, until about `budget` bytes went to the GPU
@@ -496,6 +536,7 @@ impl Renderer {
     self
       .pending_images
       .sort_by_key(|(i, _)| std::cmp::Reverse((!first.contains(i), *i)));
+    self.invalidate();
     let mut sent = 0u64;
     while sent < budget.max(1) {
       let Some((i, d)) = self.pending_images.pop() else { break };
@@ -574,6 +615,7 @@ impl Renderer {
 
   /// Overwrite instances of the uploaded page with empty ones, which draw nothing.
   pub fn hide(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes]) {
+    self.invalidate();
     let Some(page) = &self.page else { return };
     let Some(buffer) = &page.shapes else { return };
     for r in ranges {
@@ -602,6 +644,7 @@ impl Renderer {
   pub fn set_delta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.delta.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.delta_highlighter.write(device, queue, highlighter);
+    self.invalidate();
   }
 
   pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
@@ -703,14 +746,140 @@ impl Renderer {
       ],
     });
     self.pdf_tiles.insert(key, group, u64::from(w) * u64::from(h) * 4);
+    self.invalidate();
   }
 
-  /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers.
+  /// The page cache texture at `size`, created or resized as needed.
+  fn cache(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
+    if self.cache.as_ref().is_none_or(|c| c.size != size) {
+      let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("oxnote page cache"),
+        size: wgpu::Extent3d {
+          width: size.0,
+          height: size.1,
+          depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: self.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+      });
+      let view = texture.create_view(&Default::default());
+      let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("oxnote page cache"),
+        layout: &self.composite_layout,
+        entries: &[wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&view),
+        }],
+      });
+      self.cache = Some(PageCache {
+        texture,
+        group,
+        size,
+        key: None,
+      });
+    }
+    self
+      .cache
+      .as_ref()
+      .expect("page cache")
+      .texture
+      .create_view(&Default::default())
+  }
+
+  /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers;
+  /// `pdf_missing` says that some of them are still to come, so this frame must not be reused.
+  ///
+  /// The page (everything below the strokes added since the upload and the wet ones) is rendered into a cache
+  /// texture, which is copied to `target` and kept while the view and the content stay the same.
   #[allow(clippy::too_many_arguments)]
   pub fn render(
     &mut self,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    target: &wgpu::TextureView,
+    view: &View,
+    scene: Option<&Scene>,
+    fonts: &mut Fonts,
+    pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
+    pdf_missing: bool,
+  ) {
+    let size = (view.size_px.0.max(1), view.size_px.1.max(1));
+    let k = view.px_per_pt();
+    let linear = self.format.is_srgb();
+    queue.write_buffer(
+      &self.uniforms,
+      0,
+      bytemuck::bytes_of(&Uniforms {
+        size: [size.0 as f32, size.1 as f32],
+        origin: [view.origin.x, view.origin.y],
+        k,
+        linear: if linear { 1.0 } else { 0.0 },
+        _pad: [0.0; 2],
+      }),
+    );
+    let key = (*view, self.generation);
+    // the wet highlighter goes into the highlighter layer, below the page's ink
+    let wet_highlighter = self.overlay.wet_highlighter.len > 0;
+    let hit = !wet_highlighter
+      && !pdf_missing
+      && self
+        .cache
+        .as_ref()
+        .is_some_and(|c| c.size == size && c.key == Some(key));
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+      label: Some("oxnote canvas"),
+    });
+    if !hit {
+      let cache = self.cache(device, size);
+      self.render_page(device, queue, &mut encoder, &cache, view, scene, fonts, pdf);
+      self.page_renders += 1;
+      self.cache.as_mut().expect("page cache").key = (!wet_highlighter && !pdf_missing).then_some(key);
+    }
+    {
+      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("oxnote overlays"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view: target,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      pass.set_pipeline(&self.blit);
+      pass.set_bind_group(0, &self.cache.as_ref().expect("page cache").group, &[]);
+      pass.draw(0..3, 0..1);
+      if scene.is_some() && self.page.is_some() {
+        pass.set_pipeline(&self.shapes);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        self.overlay.delta.draw(&mut pass);
+        self.overlay.wet.draw(&mut pass);
+      }
+    }
+    queue.submit([encoder.finish()]);
+    if !hit {
+      self.atlas.trim();
+    }
+  }
+
+  /// Everything below the overlays into `target`: background, highlighter layer, then the page's commands with
+  /// ink runs outside the view skipped.
+  #[allow(clippy::too_many_arguments)]
+  fn render_page(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
     view: &View,
     scene: Option<&Scene>,
@@ -736,17 +905,6 @@ impl Renderer {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
     let linear = self.format.is_srgb();
-    queue.write_buffer(
-      &self.uniforms,
-      0,
-      bytemuck::bytes_of(&Uniforms {
-        size: [size.0 as f32, size.1 as f32],
-        origin: [view.origin.x, view.origin.y],
-        k,
-        linear: if linear { 1.0 } else { 0.0 },
-        _pad: [0.0; 2],
-      }),
-    );
     self.viewport.update(
       queue,
       Resolution {
@@ -801,9 +959,6 @@ impl Renderer {
       }
     }
 
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-      label: Some("oxnote canvas"),
-    });
     let page = self.page.as_ref().filter(|_| scene.is_some());
     let has_highlighter =
       page.is_some_and(|p| p.highlighter_end > p.highlighter_start || self.overlay.has_highlighter());
@@ -839,105 +994,114 @@ impl Renderer {
       self.overlay.delta_highlighter.draw(&mut pass);
       self.overlay.wet_highlighter.draw(&mut pass);
     }
-    {
-      let page_color = page_background.and_then(|b| b.color).unwrap_or(view.background);
-      let bg = [page_color.r, page_color.g, page_color.b].map(|c| {
-        let c = c as f64 / 255.0;
-        if linear {
-          if c <= 0.04045 {
-            c / 12.92
-          } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-          }
+    let page_color = page_background.and_then(|b| b.color).unwrap_or(view.background);
+    let bg = [page_color.r, page_color.g, page_color.b].map(|c| {
+      let c = c as f64 / 255.0;
+      if linear {
+        if c <= 0.04045 {
+          c / 12.92
         } else {
-          c
+          ((c + 0.055) / 1.055).powf(2.4)
         }
-      });
-      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("oxnote page"),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-          view: target,
-          depth_slice: None,
-          resolve_target: None,
-          ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color {
-              r: bg[0],
-              g: bg[1],
-              b: bg[2],
-              a: 1.0,
-            }),
-            store: wgpu::StoreOp::Store,
-          },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-      });
-      if self.lines.len > 0 {
-        pass.set_pipeline(&self.background);
-        pass.set_bind_group(0, &self.uniform_group, &[]);
-        self.lines.draw(&mut pass);
+      } else {
+        c
       }
-      if let (Some(scene), Some(page)) = (scene, self.page.as_ref()) {
-        if has_highlighter {
-          pass.set_pipeline(&self.composite);
-          pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
-          pass.draw(0..3, 0..1);
-        }
-        let mut batch = 0;
-        for cmd in &scene.cmds {
-          match cmd {
-            Cmd::Shapes(range) => {
-              let Some(buffer) = &page.shapes else { continue };
-              pass.set_pipeline(&self.shapes);
-              pass.set_bind_group(0, &self.uniform_group, &[]);
-              owners::draw(&mut pass, buffer, page.windows.as_ref(), range.clone());
-            }
-            Cmd::Image(i) => {
-              let (Some(quads), Some(texture)) = (
-                &page.quads,
-                page.textures.get(scene.images[*i].texture).and_then(Option::as_ref),
-              ) else {
-                continue;
-              };
-              pass.set_pipeline(&self.images);
-              pass.set_bind_group(0, &self.uniform_group, &[]);
-              pass.set_bind_group(1, texture, &[]);
-              pass.set_vertex_buffer(0, quads.slice(..));
-              let i = *i as u32;
-              pass.draw(0..6, i..i + 1);
-            }
-            Cmd::Pdf(i) => {
-              let (Some(tiles), Some(buffer)) = (pdf.get(*i), &self.pdf_quads.buffer) else {
-                continue;
-              };
-              pass.set_pipeline(&self.images);
-              pass.set_bind_group(0, &self.uniform_group, &[]);
-              pass.set_vertex_buffer(0, buffer.slice(..));
-              for (j, (_, key)) in tiles.iter().enumerate() {
-                let Some(group) = self.pdf_tiles.get(key) else { continue };
-                pass.set_bind_group(1, group, &[]);
-                let n = pdf_start[*i] + j as u32;
-                pass.draw(0..6, n..n + 1);
+    });
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+      label: Some("oxnote page"),
+      color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+        view: target,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations {
+          load: wgpu::LoadOp::Clear(wgpu::Color {
+            r: bg[0],
+            g: bg[1],
+            b: bg[2],
+            a: 1.0,
+          }),
+          store: wgpu::StoreOp::Store,
+        },
+      })],
+      depth_stencil_attachment: None,
+      timestamp_writes: None,
+      occlusion_query_set: None,
+      multiview_mask: None,
+    });
+    if self.lines.len > 0 {
+      pass.set_pipeline(&self.background);
+      pass.set_bind_group(0, &self.uniform_group, &[]);
+      self.lines.draw(&mut pass);
+    }
+    let (Some(scene), Some(page)) = (scene, self.page.as_ref()) else {
+      return;
+    };
+    if has_highlighter {
+      pass.set_pipeline(&self.composite);
+      pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
+      pass.draw(0..3, 0..1);
+    }
+    // a shape's quad reaches up to 1.5 px past its bounds (antialiasing, hairline minimum)
+    let margin = 2.0 / k;
+    let v = view.visible();
+    let cull = oxnote_core::Rect::new(
+      v.origin.x - margin,
+      v.origin.y - margin,
+      v.size.width + 2.0 * margin,
+      v.size.height + 2.0 * margin,
+    );
+    let mut batch = 0;
+    for (ci, cmd) in scene.cmds.iter().enumerate() {
+      match cmd {
+        Cmd::Shapes(range) => {
+          let Some(buffer) = &page.shapes else { continue };
+          pass.set_pipeline(&self.shapes);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          match scene.runs.get(ci).filter(|r| !r.is_empty()) {
+            Some(runs) => {
+              for r in visible_runs(runs, cull) {
+                owners::draw(&mut pass, buffer, page.windows.as_ref(), r);
               }
             }
-            Cmd::Text(_) => {
-              if let Err(e) = self.text[batch].render(&self.atlas, &self.viewport, &mut pass) {
-                log_error(&format!("text render failed: {e}"));
-              }
-              batch += 1;
-            }
+            None => owners::draw(&mut pass, buffer, page.windows.as_ref(), range.clone()),
           }
         }
-        pass.set_pipeline(&self.shapes);
-        pass.set_bind_group(0, &self.uniform_group, &[]);
-        self.overlay.delta.draw(&mut pass);
-        self.overlay.wet.draw(&mut pass);
+        Cmd::Image(i) => {
+          let (Some(quads), Some(texture)) = (
+            &page.quads,
+            page.textures.get(scene.images[*i].texture).and_then(Option::as_ref),
+          ) else {
+            continue;
+          };
+          pass.set_pipeline(&self.images);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_bind_group(1, texture, &[]);
+          pass.set_vertex_buffer(0, quads.slice(..));
+          let i = *i as u32;
+          pass.draw(0..6, i..i + 1);
+        }
+        Cmd::Pdf(i) => {
+          let (Some(tiles), Some(buffer)) = (pdf.get(*i), &self.pdf_quads.buffer) else {
+            continue;
+          };
+          pass.set_pipeline(&self.images);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_vertex_buffer(0, buffer.slice(..));
+          for (j, (_, key)) in tiles.iter().enumerate() {
+            let Some(group) = self.pdf_tiles.get(key) else { continue };
+            pass.set_bind_group(1, group, &[]);
+            let n = pdf_start[*i] + j as u32;
+            pass.draw(0..6, n..n + 1);
+          }
+        }
+        Cmd::Text(_) => {
+          if let Err(e) = self.text[batch].render(&self.atlas, &self.viewport, &mut pass) {
+            log_error(&format!("text render failed: {e}"));
+          }
+          batch += 1;
+        }
       }
     }
-    queue.submit([encoder.finish()]);
-    self.atlas.trim();
   }
 }
 

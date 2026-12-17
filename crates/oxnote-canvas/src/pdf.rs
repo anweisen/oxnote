@@ -181,6 +181,11 @@ impl<T> TileCache<T> {
     None
   }
 
+  /// The host could not render `key`; it is not asked for again.
+  pub fn is_failed(&self, key: &PdfTileKey) -> bool {
+    self.failed.contains(key)
+  }
+
   pub fn get(&self, key: &PdfTileKey) -> Option<&T> {
     self.tiles.get(key).map(|t| &t.value)
   }
