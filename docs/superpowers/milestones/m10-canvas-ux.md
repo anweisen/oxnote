@@ -141,7 +141,7 @@ Baseline 2026-12-16 (base commit `264f796`, `oxnote_core::synthetic::ink_page`, 
 | Fit-to-curve (3 753 774 segs) | 328 | 116.41 / 116.81 | 13.89 / 14.09 | 13.88 / 14.00 | 13.94 / 14.15 |
 
 End-to-end automation channel (`oxnote-desktop`, release, Mesa llvmpipe software rasterizer, readback host,
-input-to-present over painted move samples only):
+input-to-present over painted move samples only, median over the gestures of each gesture's p50 and p95):
 
 | Test | Small write p50 / p95 (ms) | Large write p50 / p95 (ms) | Large lasso p50 / p95 (ms) | Large drag p50 / p95 (ms) |
 |---|---|---|---|---|
@@ -206,20 +206,22 @@ compared with OneNote side by side by the user.
 
 Baseline 2026-12-16 (base commit `264f796`, 20 000-stroke synthetic page):
 
-`oxnote-editor` `lasso_bench` (release, CPU, 2 124 strokes selected, 10 rounds; cold first `pointer_up` 209.14 ms
-incl. spatial index build):
+`oxnote-editor` `lasso_bench` (release, CPU, 2 124 strokes selected, 10 rounds, median of 3 runs; cold first
+`pointer_up` 208.11 ms incl. spatial index build; remeasured 2026-12-17 with the first `selection_bounds` after each
+lasso timed apart):
 
 | Operation | Mean (us) | p95 (us) |
 |---|---|---|
-| `lasso pointer_move` (per sample) | 0.02 | 0.01 |
-| `lasso pointer_up` (2 124 strokes) | 66216.46 | 66862.58 |
-| `drag pointer_move` (per sample) | 0.01 | 0.01 |
-| `selection_bounds` (per call) | 518.31 | 926.97 |
+| `lasso pointer_move` (per sample) | 0.03 | 0.02 |
+| `lasso pointer_up` (2 124 strokes) | 66476.92 | 67457.11 |
+| `drag pointer_move` (per sample) | 0.02 | 0.02 |
+| `selection_bounds 1st` (first call after a lasso) | 1039.26 | 1088.05 |
+| `selection_bounds` (repeated calls) | 493.11 | 643.49 |
 
 GPU and end-to-end (same baseline as M10-4): Intel iGPU `lasso 100 %` mean 9.25 ms / p95 9.48 ms (fit-to-curve
 13.94 / 14.15 ms); Mesa llvmpipe release `latency_full` (20 000 strokes) lasso p50 298.32 ms / p95 316.64 ms, drag
 p50 305.31 ms / p95 372.67 ms (`latency_relative` 4 000 strokes: lasso 66.04 / 102.09 ms, drag 66.43 / 104.53 ms).
-Confirms that per-move lag comes from full-page redraws plus uncached `selection_bounds` (~0.5-0.9 ms per call), while
+Confirms that per-move lag comes from full-page redraws plus uncached `selection_bounds` (~0.5-1.1 ms per call), while
 editor `pointer_move` itself is under 0.1 us.
 
 ### M10-11 The toolbar shows the eraser while the pen erases

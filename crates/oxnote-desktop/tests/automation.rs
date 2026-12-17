@@ -300,12 +300,17 @@ fn start_fixture(dir: &Path, notebook: &Path) -> (App, Client) {
 }
 
 /// Quits and returns the strokes in the store.
-fn quit(mut app: App, mut c: Client, notebook: &Path) -> usize {
+fn quit(app: App, c: Client, notebook: &Path) -> usize {
+  stop(app, c);
+  strokes(notebook)
+}
+
+/// Quits the app once idle and checks that it exited cleanly.
+fn stop(mut app: App, mut c: Client) {
   c.ok(json!({"cmd": "wait_idle"}));
   c.ok(json!({"cmd": "quit"}));
   let status = app.wait_exit(Duration::from_secs(30));
   assert!(status.success(), "exit status {status}");
-  strokes(notebook)
 }
 
 fn origin(state: &Value) -> (f64, f64) {
@@ -775,6 +780,22 @@ enum Scenario {
   Drag { count: usize, samples: usize },
 }
 
+/// Offset in pt of drag `i`: alternating, so the selection stays near the lasso.
+fn drag_step(i: usize) -> (f32, f32) {
+  if i.is_multiple_of(2) {
+    (30.0, 15.0)
+  } else {
+    (-24.0, -12.0)
+  }
+}
+
+/// Net offset of `count` drags.
+fn drag_offset(count: usize) -> (f32, f32) {
+  (0..count)
+    .map(drag_step)
+    .fold((0.0, 0.0), |a, d| (a.0 + d.0, a.1 + d.1))
+}
+
 fn median(values: &mut [f64]) -> f64 {
   values.sort_by(f64::total_cmp);
   let i = (values.len()).div_ceil(2).saturating_sub(1);
@@ -803,8 +824,9 @@ fn measure_gesture(c: &mut Client, start: (f32, f32), moves: &[(f32, f32)]) -> (
   (input["p50"].as_f64().unwrap(), input["p95"].as_f64().unwrap())
 }
 
-/// Runs `scenario` over the automation channel and returns `(p50, p95)` input-to-present latency in ms over painted
-/// move samples.
+/// Runs `scenario` over the automation channel and returns input-to-present latency in ms over painted move samples:
+/// the median over its gestures of each gesture's p50 and p95 (`stats` cannot pool samples without the downs and ups).
+/// `Drag` needs a selection under (360, 270) pt, as `Lasso` leaves it; it moves that selection by `drag_offset`.
 fn measure(c: &mut Client, scenario: Scenario) -> (f64, f64) {
   let (mut p50s, mut p95s) = (Vec::new(), Vec::new());
   match scenario {
@@ -848,11 +870,7 @@ fn measure(c: &mut Client, scenario: Scenario) -> (f64, f64) {
     Scenario::Drag { count, samples } => {
       let (mut cx, mut cy) = (360.0_f32, 270.0_f32);
       for i in 0..count {
-        let (dx, dy) = if i % 2 == 0 {
-          (30.0_f32, 15.0_f32)
-        } else {
-          (-24.0_f32, -12.0_f32)
-        };
+        let (dx, dy) = drag_step(i);
         let moves: Vec<(f32, f32)> = (1..=samples)
           .map(|k| {
             let f = k as f32 / samples as f32;
@@ -900,7 +918,6 @@ impl LatencyResult {
 fn run_latency(name: &str, large_strokes: usize, write_strokes: usize, lassos: usize, drags: usize) -> LatencyResult {
   let dir = TempDir::new(name);
   let (notebook, large_index) = latency_notebook(&dir, large_strokes);
-  let before = strokes(&notebook);
   let before_starts: HashMap<StrokeId, (f32, f32)> = stroke_starts(&notebook).into_iter().collect();
 
   let mut app = App::start(&dir);
@@ -957,15 +974,23 @@ fn run_latency(name: &str, large_strokes: usize, write_strokes: usize, lassos: u
   };
   result.print(name, large_strokes, &host);
 
-  assert_eq!(quit(app, c, &notebook), before + 2 * write_strokes);
-  let moved = stroke_starts(&notebook)
-    .into_iter()
-    .filter(|(id, p)| {
-      before_starts
-        .get(id)
-        .is_some_and(|b| (b.0 - p.0).abs() > 1.0 || (b.1 - p.1).abs() > 1.0)
-    })
-    .count();
+  stop(app, c);
+  let after = stroke_starts(&notebook);
+  assert_eq!(after.len(), before_starts.len() + 2 * write_strokes);
+  // every drag must have moved the selection: an existing stroke either stayed or moved by the net offset of all drags
+  let (nx, ny) = drag_offset(drags);
+  let mut moved = 0;
+  for (id, p) in &after {
+    let Some(b) = before_starts.get(id) else { continue };
+    let (dx, dy) = (p.0 - b.0, p.1 - b.1);
+    if dx.abs() > 0.05 || dy.abs() > 0.05 {
+      assert!(
+        (dx - nx).abs() < 0.05 && (dy - ny).abs() < 0.05,
+        "stroke moved by ({dx}, {dy}), not by the net drag offset ({nx}, {ny})"
+      );
+      moved += 1;
+    }
+  }
   assert!(moved > 0, "lasso and drag moved existing strokes");
 
   result

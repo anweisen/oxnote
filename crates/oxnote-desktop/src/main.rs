@@ -179,11 +179,16 @@ mod tests {
 
   #[test]
   fn synthetic_notebook_writes_folder() {
-    let dir = std::env::temp_dir().join(format!("oxnote-synth-test-{}", uuid::Uuid::new_v4().simple()));
-    write_synthetic_notebook(&dir, 25).unwrap();
-    let store = oxnote_store::Store::open(oxnote_store::FsStorage::new(&dir), uuid::Uuid::new_v4()).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+      fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+      }
+    }
+    let dir = Cleanup(std::env::temp_dir().join(format!("oxnote-synth-test-{}", uuid::Uuid::new_v4().simple())));
+    write_synthetic_notebook(&dir.0, 25).unwrap();
+    let store = oxnote_store::Store::open(oxnote_store::FsStorage::new(&dir.0), uuid::Uuid::new_v4()).unwrap();
     let count: usize = store.notebook().pages().map(|p| p.block_counts().strokes).sum();
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(count, 25);
   }
 }

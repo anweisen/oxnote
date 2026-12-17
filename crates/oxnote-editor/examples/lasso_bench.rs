@@ -2,7 +2,8 @@
 //! `cargo run --release -p oxnote-editor --example lasso_bench`.
 //!
 //! Measures per-sample `pointer_move` during lasso, `pointer_up` (selecting about 2 000 strokes), per-sample
-//! `pointer_move` during drag with that selection, and `selection_bounds` per call.
+//! `pointer_move` during drag with that selection, and `selection_bounds` per call: the first call after each lasso
+//! (`selection_bounds 1st`) apart from the repeated calls, so a cache shows in the repeated line.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -82,6 +83,7 @@ fn main() {
   let mut lasso_moves = Vec::with_capacity(ROUNDS * (LASSO_POINTS - 1));
   let mut lasso_ups = Vec::with_capacity(ROUNDS);
   let mut drag_moves = Vec::with_capacity(ROUNDS * DRAG_MOVES);
+  let mut bounds_first = Vec::with_capacity(ROUNDS);
   let mut bounds_calls = Vec::with_capacity(ROUNDS * BOUNDS_CALLS);
 
   for _ in 0..ROUNDS {
@@ -92,7 +94,7 @@ fn main() {
     for (i, p) in lasso_pts.iter().enumerate().skip(1) {
       let sample = Sample::new(p.x, p.y, i as u32);
       let t = Instant::now();
-      editor.pointer_move(&[sample]).expect("lasso move");
+      black_box(editor.pointer_move(&[black_box(sample)])).expect("lasso move");
       lasso_moves.push(t.elapsed());
     }
     let t = Instant::now();
@@ -100,7 +102,9 @@ fn main() {
     lasso_ups.push(t.elapsed());
     assert_eq!(editor.selection().len(), selected);
 
-    let mut bounds = None;
+    let t = Instant::now();
+    let mut bounds = black_box(editor.selection_bounds().expect("selection_bounds"));
+    bounds_first.push(t.elapsed());
     for _ in 0..BOUNDS_CALLS {
       let t = Instant::now();
       bounds = black_box(editor.selection_bounds().expect("selection_bounds"));
@@ -116,7 +120,8 @@ fn main() {
     for i in 1..=DRAG_MOVES {
       let sample = Sample::new(cx + i as f32, cy + i as f32 * 0.5, i as u32);
       let t = Instant::now();
-      editor.pointer_move(&[sample]).expect("drag move");
+      black_box(editor.pointer_move(&[black_box(sample)])).expect("drag move");
+      black_box(editor.drag_offset());
       drag_moves.push(t.elapsed());
     }
     editor.pointer_cancel().expect("drag cancel");
@@ -125,5 +130,6 @@ fn main() {
   print_stats("lasso pointer_move", &mut lasso_moves);
   print_stats("lasso pointer_up", &mut lasso_ups);
   print_stats("drag pointer_move", &mut drag_moves);
+  print_stats("selection_bounds 1st", &mut bounds_first);
   print_stats("selection_bounds", &mut bounds_calls);
 }
