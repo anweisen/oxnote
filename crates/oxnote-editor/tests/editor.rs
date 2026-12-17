@@ -976,4 +976,127 @@ fn selected_strokes_with_their_block_origins() {
   );
   ed.clear_selection();
   assert!(ed.selected_strokes().unwrap().is_empty());
+
+  // strokes across overlapping ink blocks follow page drawing order, not BlockId order
+  let mut id_a = BlockId::new();
+  let mut id_b = BlockId::new();
+  if id_a < id_b {
+    std::mem::swap(&mut id_a, &mut id_b);
+  }
+  assert!(id_a > id_b, "bottom block has the larger BlockId");
+  let s_bottom = Stroke {
+    id: oxnote_core::StrokeId::new(),
+    tool: InkTool::Pen,
+    color: oxnote_core::Color::BLACK,
+    width: 2.0,
+    fit_to_curve: false,
+    points: vec![
+      oxnote_core::InkPoint::new(0.0, 0.0),
+      oxnote_core::InkPoint::new(10.0, 0.0),
+    ],
+  };
+  let s_top = Stroke {
+    id: oxnote_core::StrokeId::new(),
+    tool: InkTool::Pen,
+    color: oxnote_core::Color::BLACK,
+    width: 2.0,
+    fit_to_curve: false,
+    points: vec![
+      oxnote_core::InkPoint::new(0.0, 5.0),
+      oxnote_core::InkPoint::new(10.0, 5.0),
+    ],
+  };
+  let mut b_bottom = Block::new(
+    Point::new(5.0, 5.0),
+    BlockContent::Ink(oxnote_core::InkContent {
+      strokes: vec![s_bottom.clone()],
+    }),
+  );
+  b_bottom.id = id_a;
+  let mut b_top = Block::new(
+    Point::new(5.0, 5.0),
+    BlockContent::Ink(oxnote_core::InkContent {
+      strokes: vec![s_top.clone()],
+    }),
+  );
+  b_top.id = id_b;
+  let page_id = ed.page_id().unwrap();
+  ed.store_mut()
+    .unwrap()
+    .apply(
+      vec![
+        Op::CreateBlock {
+          page: page_id,
+          pos: "y".into(),
+          block: b_bottom,
+        },
+        Op::CreateBlock {
+          page: page_id,
+          pos: "z".into(),
+          block: b_top,
+        },
+      ],
+      10,
+    )
+    .unwrap();
+  ed.open_page(page_id).unwrap();
+  ed.select(vec![Item::Stroke(id_b, s_top.id), Item::Stroke(id_a, s_bottom.id)]);
+  let ordered = ed.selected_strokes().unwrap();
+  assert_eq!(
+    ordered.iter().map(|(b, _, s)| (*b, s.id)).collect::<Vec<_>>(),
+    vec![(id_a, s_bottom.id), (id_b, s_top.id)],
+    "page drawing order wins over BlockId order"
+  );
+}
+
+#[test]
+fn mid_drag_delete_and_clear_cancel_drag() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (40.0, 40.0)]);
+  draw(&mut ed, &[(20.0, 10.0), (50.0, 40.0)]);
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(0.0, 0.0, 70.0, 70.0));
+  let sel = ed.selection().to_vec();
+  assert_eq!(sel.len(), 2);
+
+  // clear_selection mid-drag ends the drag
+  ed.pointer_down(PointerKind::Mouse, Sample::new(25.0, 25.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(45.0, 35.0, 10)]).unwrap();
+  assert_eq!(ed.drag_offset(), Some(Point::new(20.0, 10.0)));
+  ed.clear_selection();
+  assert_eq!(ed.drag_offset(), None, "clear_selection cancels drag");
+  ed.pointer_up().unwrap();
+
+  // select mid-drag ends the drag
+  ed.select(sel.clone());
+  ed.pointer_down(PointerKind::Mouse, Sample::new(25.0, 25.0, 20))
+    .unwrap();
+  ed.pointer_move(&[Sample::new(45.0, 35.0, 30)]).unwrap();
+  assert!(ed.drag_offset().is_some());
+  ed.select(vec![sel[0]]);
+  assert_eq!(ed.drag_offset(), None, "select cancels drag");
+  ed.pointer_up().unwrap();
+
+  // set_tool away from Lasso mid-drag ends the drag
+  ed.select(sel.clone());
+  ed.pointer_down(PointerKind::Mouse, Sample::new(25.0, 25.0, 40))
+    .unwrap();
+  ed.pointer_move(&[Sample::new(45.0, 35.0, 50)]).unwrap();
+  assert!(ed.drag_offset().is_some());
+  ed.set_tool(Tool::Pen).unwrap();
+  assert_eq!(ed.drag_offset(), None, "set_tool cancels drag");
+  ed.pointer_up().unwrap();
+
+  // delete_selection mid-drag ends the drag so deleted strokes are unlifted on the same frame
+  ed.set_tool(Tool::Lasso).unwrap();
+  ed.select(sel);
+  ed.pointer_down(PointerKind::Mouse, Sample::new(25.0, 25.0, 60))
+    .unwrap();
+  ed.pointer_move(&[Sample::new(45.0, 35.0, 70)]).unwrap();
+  assert!(ed.drag_offset().is_some());
+  ed.delete_selection().unwrap();
+  assert_eq!(ed.drag_offset(), None, "delete_selection cancels drag");
+  assert!(ed.selection().is_empty());
+  assert!(strokes(&ed.page().unwrap()).is_empty());
+  ed.pointer_up().unwrap();
 }

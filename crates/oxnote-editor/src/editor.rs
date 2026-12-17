@@ -342,10 +342,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// Leaving the text tool writes and closes the text box.
+  /// Leaving the text tool writes and closes the text box; leaving lasso ends any active selection drag.
   pub fn set_tool(&mut self, tool: Tool) -> Result<(), EditorError> {
     if tool != Tool::Text {
       self.text_blur()?;
+    }
+    if tool != Tool::Lasso {
+      self.cancel_drag();
     }
     self.tool = tool;
     Ok(())
@@ -904,6 +907,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
+  /// Ends an active selection drag without changing the store or other gestures.
+  pub(super) fn cancel_drag(&mut self) {
+    if matches!(self.gesture, Some(Gesture::Drag { .. })) {
+      self.gesture = None;
+    }
+  }
+
   /// Drops the gesture without effect (what an eraser already removed stays removed, as one undo step).
   pub fn pointer_cancel(&mut self) -> Result<(), EditorError> {
     if let Some(Gesture::Erase(_)) = self.gesture {
@@ -1055,11 +1065,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   pub fn clear_selection(&mut self) {
+    self.cancel_drag();
     self.selection.clear();
     self.selection_rect = None;
   }
 
   pub fn select(&mut self, items: Vec<Item>) {
+    self.cancel_drag();
     self.selection = items;
     self.prune_selection();
   }
@@ -1067,6 +1079,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn prune_selection(&mut self) {
     self.selection_rect = None;
     let items = std::mem::take(&mut self.selection);
+    let before = items.len();
     self.selection = items
       .into_iter()
       .filter(|i| match *i {
@@ -1074,6 +1087,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         Item::Stroke(b, s) => self.stroke_of(b, s).is_some(),
       })
       .collect();
+    if self.selection.len() != before {
+      self.cancel_drag();
+    }
   }
 
   /// Page rectangle around the selection; computed once until the selection or what it covers changes.
@@ -1123,8 +1139,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(out)
   }
 
-  /// The selected strokes with the page origin of their block, block by block in stroke order: what a host draws
-  /// moved while the selection is dragged.
+  /// The selected strokes with the page origin of their block, in page drawing order and stroke order: what a host
+  /// draws moved while the selection is dragged.
   pub fn selected_strokes(&mut self) -> Result<Vec<(BlockId, Point, Stroke)>, EditorError> {
     let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
     for item in &self.selection {
@@ -1132,15 +1148,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         by_block.entry(*b).or_default().insert(*s);
       }
     }
-    let mut blocks: Vec<BlockId> = by_block.keys().copied().collect();
-    blocks.sort();
+    if by_block.is_empty() {
+      return Ok(Vec::new());
+    }
+    let order = self.cache()?.order.clone();
     let mut out = Vec::new();
-    for b in blocks {
+    for b in order {
+      let Some(ids) = by_block.get(&b) else { continue };
       let origin = self.origin(b)?;
       let Some(BlockContent::Ink(ink)) = self.state().blocks.get(&b).map(|s| &s.block.content) else {
         continue;
       };
-      let ids = &by_block[&b];
       out.extend(
         ink
           .strokes
@@ -1193,6 +1211,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Selects the topmost stroke or block under `p`, or nothing.
   pub fn tap_select(&mut self, p: Point) -> Result<(), EditorError> {
+    self.cancel_drag();
     self.selection_rect = None;
     self.ensure_index()?;
     let hits = self.index.as_ref().expect("built").hit_point(p, TAP_RADIUS);
@@ -1272,6 +1291,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   pub fn delete_selection(&mut self) -> Result<(), EditorError> {
     self.writable()?;
+    self.cancel_drag();
     let page = self.page.ok_or(EditorError::NoPage)?;
     let strokes: Vec<(BlockId, StrokeId)> = self
       .selection
@@ -1312,6 +1332,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     file_name: Option<&str>,
   ) -> Result<BlockId, EditorError> {
     self.writable()?;
+    self.cancel_drag();
     let page = self.page.ok_or(EditorError::NoPage)?;
     self.text_blur()?;
     let Source::Store(store) = &mut self.source else {
@@ -1492,6 +1513,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       // deleted by another device meanwhile
       self.text = None;
       self.delta.changed_blocks.push(id);
+      self.selection_rect = None;
       return Ok(());
     }
     if t.dirty || (closing && t.is_empty()) {

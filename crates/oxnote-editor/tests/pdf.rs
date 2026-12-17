@@ -287,6 +287,17 @@ fn delete_ranges_hide_pages_and_close_the_gap() {
   assert!(ed.undo().unwrap());
   assert_eq!(ed.page().unwrap(), before);
   reopen_equal(&ed);
+
+  // delete_pdf_pages mid-drag cancels the active drag
+  let page = ed.page().unwrap();
+  let b0 = block_of(&page, 0, &ed).id;
+  ed.set_tool(oxnote_editor::Tool::Lasso).unwrap();
+  ed.select(vec![oxnote_editor::Item::Block(b0)]);
+  ed.pointer_down(PointerKind::Mouse, Sample::new(50.0, 50.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(70.0, 60.0, 10)]).unwrap();
+  assert!(ed.drag_offset().is_some());
+  ed.delete_pdf_pages(doc, 0..1).unwrap();
+  assert_eq!(ed.drag_offset(), None, "delete_pdf_pages cancels drag");
 }
 
 #[test]

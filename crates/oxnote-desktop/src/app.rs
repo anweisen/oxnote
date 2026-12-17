@@ -610,18 +610,14 @@ impl Viewer {
       true => Some(doc.editor.selected_strokes().unwrap_or_default()),
       false => None,
     };
-    // a drop that moved strokes replaces them through the delta; anything else (zero move, read-only, cancel, undo)
-    // shows them where they were
+    // a drop that replaced every lifted stroke skips restoring the originals; anything else (zero move, read-only,
+    // cancel, partial undo, delete) restores them before the delta replays
     let drop = self.dragging && drag.is_none();
-    let restore = !drop
-      || delta.added_strokes.is_empty()
-      || !{
-        let sel: std::collections::HashSet<_> = doc.editor.selection().iter().copied().collect();
-        delta
-          .added_strokes
-          .iter()
-          .any(|(b, _, s)| sel.contains(&oxnote_editor::Item::Stroke(*b, s.id)))
-      };
+    let added_keys: Vec<_> = if drop {
+      delta.added_strokes.iter().map(|(b, _, s)| (*b, s.id)).collect()
+    } else {
+      Vec::new()
+    };
     self.dragging = drag.is_some();
     let mut wet = wet_strokes(&mut doc.editor);
     let caret = doc.editor.text_caret();
@@ -632,6 +628,7 @@ impl Viewer {
     let mut page_bounds = None;
     self.host.with_canvas(&mut |device, queue, canvas| {
       if drop {
+        let restore = !canvas.lift_covered_by(&added_keys);
         canvas.unlift(device, queue, restore);
       }
       replay(&events, device, queue, canvas);

@@ -442,6 +442,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// changed since the plan.
   pub fn apply_replace(&mut self, plan: &PdfReplacePlan, insert_new: bool) -> Result<(), EditorError> {
     self.writable()?;
+    self.cancel_drag();
     self.text_blur()?;
     if self.document(plan.document) != Some(&plan.base) {
       return Err(EditorError::StalePlan);
@@ -475,6 +476,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// them move up. One undo step.
   pub fn delete_pdf_pages(&mut self, document: DocumentId, pages: Range<u32>) -> Result<(), EditorError> {
     self.writable()?;
+    self.cancel_drag();
     self.text_blur()?;
     let base = self
       .document(document)

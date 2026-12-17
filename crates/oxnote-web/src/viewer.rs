@@ -772,16 +772,10 @@ impl Viewer {
       false => None,
     };
     if self.dragging && drag.is_none() {
-      // a drop that moved strokes replaces them through the delta; anything else (zero move, read-only, cancel, undo)
-      // shows them where they were
-      let restore = delta.added_strokes.is_empty()
-        || !{
-          let sel: std::collections::HashSet<_> = opened.editor.selection().iter().copied().collect();
-          delta
-            .added_strokes
-            .iter()
-            .any(|(b, _, s)| sel.contains(&oxnote_editor::Item::Stroke(*b, s.id)))
-        };
+      // a drop that replaced every lifted stroke skips restoring the originals; anything else (zero move, read-only,
+      // cancel, partial undo, delete) restores them before the delta replays
+      let added_keys: Vec<_> = delta.added_strokes.iter().map(|(b, _, s)| (*b, s.id)).collect();
+      let restore = !self.canvas.lift_covered_by(&added_keys);
       self.canvas.unlift(&self.device, &self.queue, restore);
     }
     self.dragging = drag.is_some();

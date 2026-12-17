@@ -2597,3 +2597,55 @@ fn lift_survives_set_prepared() {
     "clear_page clears the lifted overlay"
   );
 }
+
+/// A partial delta on drop (e.g. mid-drag undo reverting only one of two lifted strokes) restores the remaining
+/// lifted stroke instead of leaving it hidden; a stale offset from an empty-lift drag does not carry into the next
+/// lift.
+#[test]
+fn partial_delta_restores_remaining_lifted_strokes() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (ink, pen, _, _, added) = lift_scene();
+  let size = (320, 260);
+  let v = view(size, 1.0, Point::ZERO);
+  let mut canvas = lift_canvas(&gpu, &ink, &added);
+  let original = render_to_rgba(d, q, &mut canvas, &v);
+
+  // Minor 1: set_lift_offset while nothing is lifted (e.g. block-only drag) must not shift the next lift
+  canvas.set_lift_offset(q, Point::new(40.0, 10.0));
+  canvas.lift(
+    d,
+    q,
+    &[
+      (ink.id, ink.position, pen.clone()),
+      (ink.id, ink.position, added.clone()),
+    ],
+  );
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &v) == original,
+    "new lift starts at offset 0 even after an earlier unlifted offset"
+  );
+
+  // Important 1: partial delta covering only `pen` does NOT cover all lifted strokes (`added` must be restored)
+  canvas.set_lift_offset(q, Point::new(40.0, 10.0));
+  assert!(!canvas.lift_covered_by(&[]), "empty delta never covers a lift");
+  assert!(
+    canvas.lift_covered_by(&[(ink.id, pen.id), (ink.id, added.id)]),
+    "full delta covers every lifted stroke"
+  );
+  let partial = [(ink.id, pen.id)];
+  let restore = !canvas.lift_covered_by(&partial);
+  assert!(restore, "partial delta must restore uncovered lifted strokes");
+  canvas.unlift(d, q, restore);
+  let undone_pen = moved(&pen, Point::new(0.0, 6.0));
+  canvas.remove_strokes(d, q, &partial);
+  canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&undone_pen));
+
+  let mut expected = lift_canvas(&gpu, &ink, &added);
+  expected.remove_strokes(d, q, &partial);
+  expected.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&undone_pen));
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &v) == render_to_rgba(d, q, &mut expected, &v),
+    "uncovered lifted stroke stays visible after partial undo"
+  );
+}

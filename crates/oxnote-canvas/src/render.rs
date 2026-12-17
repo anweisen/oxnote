@@ -736,9 +736,7 @@ impl Renderer {
   pub fn set_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.lifted.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.lifted_highlighter.write(device, queue, highlighter);
-    if ink.is_empty() && highlighter.is_empty() {
-      self.set_lift_offset(queue, Point::ZERO);
-    }
+    self.set_lift_offset(queue, Point::ZERO);
     self.invalidate();
   }
 
