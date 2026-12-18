@@ -22,6 +22,36 @@ pub const FLING_TAU_MS: f64 = 325.0;
 pub const FLING_MIN_SPEED: f32 = 0.15;
 pub const FLING_STOP_SPEED: f32 = 0.01;
 pub const FLING_MAX_SPEED: f32 = 8.0;
+/// Content near the view is loaded ahead: a quarter of the viewport on every side while still.
+pub const PREFETCH_MARGIN_FRAC: f32 = 0.25;
+/// In motion, the leading side reaches as far as the view moves in this time...
+pub const PREFETCH_LOOKAHEAD_SECS: f32 = 0.35;
+/// ...but at most this many viewports.
+pub const PREFETCH_MAX_FRAC: f32 = 1.5;
+
+/// The area worth loading ahead around `visible` (page points) for a view moving at `velocity_pt_per_s` (origin
+/// velocity): [`PREFETCH_MARGIN_FRAC`] of the viewport on every side, the side it moves towards extended by
+/// [`PREFETCH_LOOKAHEAD_SECS`] of motion, at most [`PREFETCH_MAX_FRAC`] viewports.
+pub fn prefetch_rect(visible: Rect, velocity_pt_per_s: Point) -> Rect {
+  let axis = |extent: f32, v: f32| {
+    let margin = extent * PREFETCH_MARGIN_FRAC;
+    let ahead = if v.is_nan() {
+      0.0
+    } else {
+      (v.abs() * PREFETCH_LOOKAHEAD_SECS).min(extent * PREFETCH_MAX_FRAC)
+    };
+    let lead = margin.max(ahead);
+    if v < 0.0 { (lead, margin) } else { (margin, lead) }
+  };
+  let (left, right) = axis(visible.size.width, velocity_pt_per_s.x);
+  let (top, bottom) = axis(visible.size.height, velocity_pt_per_s.y);
+  Rect::new(
+    visible.origin.x - left,
+    visible.origin.y - top,
+    visible.size.width + left + right,
+    visible.size.height + top + bottom,
+  )
+}
 
 fn axis_range(min_content: f32, max_content: f32, viewport: f32) -> RangeInclusive<f32> {
   let lo = min_content.min(0.0) - SCROLL_MARGIN_PT;
@@ -79,6 +109,8 @@ struct Fling {
   vy: f32,
   /// Frame clock timestamp of the first `step` after `release` (t = 0 for decay).
   start_ms: Option<f64>,
+  /// Frame clock timestamp of the latest `step`.
+  last_now_ms: Option<f64>,
   applied_x: f64,
   applied_y: f64,
 }
@@ -196,6 +228,7 @@ impl Navigator {
       vx,
       vy,
       start_ms: None,
+      last_now_ms: None,
       applied_x: 0.0,
       applied_y: 0.0,
     });
@@ -238,6 +271,7 @@ impl Navigator {
 
     if let Some(mut fling) = self.fling {
       let start_ms = *fling.start_ms.get_or_insert(now_ms);
+      fling.last_now_ms = Some(now_ms);
       let t = (now_ms - start_ms).max(0.0);
       let decay = (-t / FLING_TAU_MS).exp();
       let factor = FLING_TAU_MS * (1.0 - decay);
@@ -271,6 +305,23 @@ impl Navigator {
     }
 
     self.animating()
+  }
+
+  /// How fast a fling moves the view's origin now, in page points per second (`Point::ZERO` without one): the
+  /// direction to load content ahead in ([`prefetch_rect`]).
+  pub fn velocity_pt_per_s(&self, view: &View) -> Point {
+    let Some(f) = &self.fling else { return Point::ZERO };
+    let k = view.px_per_pt();
+    if !(k > 0.0 && k.is_finite()) {
+      return Point::ZERO;
+    }
+    let elapsed = match (f.start_ms, f.last_now_ms) {
+      (Some(start), Some(now)) => (now - start).max(0.0),
+      _ => 0.0,
+    };
+    // panning by (dx, dy) pixels moves the origin by (-dx, -dy) / k
+    let s = ((-elapsed / FLING_TAU_MS).exp() * 1000.0) as f32 / k;
+    Point::new(-f.vx * s, -f.vy * s)
   }
 
   pub fn animating(&self) -> bool {
@@ -770,5 +821,74 @@ mod tests {
     nav.release(96.0);
     assert!(!nav.animating());
     assert!(!nav.step(&mut view, 0.0));
+  }
+
+  #[test]
+  fn prefetch_rect_expands_symmetrically_when_still() {
+    let visible = Rect::new(100.0, 200.0, 400.0, 300.0);
+    let r = prefetch_rect(visible, Point::ZERO);
+    assert_eq!(r, Rect::new(0.0, 125.0, 600.0, 450.0));
+  }
+
+  #[test]
+  fn prefetch_rect_extends_leading_edge_with_velocity_and_clamps() {
+    let visible = Rect::new(0.0, 0.0, 400.0, 300.0);
+    // 1000 pt/s down: 350 pt ahead in 0.35 s, the trailing and side margins stay a quarter
+    let down = prefetch_rect(visible, Point::new(0.0, 1000.0));
+    assert_close(down.origin.y, -75.0, 1e-3);
+    assert_close(down.bottom(), 300.0 + 350.0, 1e-3);
+    assert_close(down.origin.x, -100.0, 1e-3);
+    assert_close(down.right(), 500.0, 1e-3);
+    // slow: never less than the still margin
+    let slow = prefetch_rect(visible, Point::new(0.0, 10.0));
+    assert_eq!(slow, prefetch_rect(visible, Point::ZERO));
+    // very fast left: at most 1.5 viewports ahead
+    let left = prefetch_rect(visible, Point::new(-1e6, 0.0));
+    assert_close(left.origin.x, -600.0, 1e-3);
+    assert_close(left.right(), 500.0, 1e-3);
+    assert_close(left.origin.y, -75.0, 1e-3);
+    let nan = prefetch_rect(visible, Point::new(f32::NAN, f32::INFINITY));
+    assert_close(nan.bottom(), 300.0 + 450.0, 1e-3);
+    assert_close(nan.origin.x, -100.0, 1e-3);
+  }
+
+  #[test]
+  fn navigator_velocity_sign_and_decay() {
+    let mut view = default_view();
+    view.origin = Point::new(0.0, 500.0);
+    let mut nav = default_nav();
+    assert_eq!(nav.velocity_pt_per_s(&view), Point::ZERO);
+    // an upward finger swipe moves the view down the page
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -20.0, (i * 8) as f64);
+    }
+    assert_eq!(
+      nav.velocity_pt_per_s(&view),
+      Point::ZERO,
+      "no fling while the finger is down"
+    );
+    nav.release(96.0);
+    let y = view.origin.y;
+    assert!(nav.step(&mut view, 100.0));
+    assert!(nav.step(&mut view, 116.0));
+    assert!(view.origin.y > y);
+    let v1 = nav.velocity_pt_per_s(&view);
+    // 2.5 px/ms, after 16 ms of decay
+    let expected = 2500.0 * (-16.0f64 / FLING_TAU_MS).exp() as f32 / view.px_per_pt();
+    assert_close(v1.y, expected, 1.0);
+    assert_close(v1.x, 0.0, 1e-6);
+    assert!(nav.step(&mut view, 116.0 + FLING_TAU_MS));
+    let v2 = nav.velocity_pt_per_s(&view);
+    assert_close(v2.y / v1.y, (-1.0f32).exp(), 1e-3);
+    // twice the zoom: half the points per second
+    let mut zoomed = view;
+    zoomed.zoom *= 2.0;
+    assert_close(nav.velocity_pt_per_s(&zoomed).y, v2.y / 2.0, 1e-2);
+    let visible = view.visible();
+    let ahead = prefetch_rect(visible, v1);
+    assert!(ahead.bottom() > visible.bottom() + visible.size.height * 0.25 + 1.0);
+    assert_close(ahead.origin.y, visible.origin.y - visible.size.height * 0.25, 1e-2);
+    nav.stop();
+    assert_eq!(nav.velocity_pt_per_s(&view), Point::ZERO);
   }
 }

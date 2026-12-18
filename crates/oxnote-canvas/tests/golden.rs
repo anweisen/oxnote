@@ -3577,3 +3577,294 @@ fn a_near_request_is_raised_when_it_comes_into_view() {
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 60.0)));
   assert!(canvas.take_image_requests().iter().all(|r| r.key != near));
 }
+
+/// Images 48 pt square at y 10 (in view), 140 and 260: a 100 px view at 100 % shows 75 pt.
+fn velocity_page(nb: &mut Notebook, store: &mut MemoryAssetStore) -> Page {
+  let blocks = [10.0, 140.0, 260.0]
+    .iter()
+    .enumerate()
+    .map(|(i, y)| {
+      let img = image::RgbaImage::from_fn(64, 64, |x, _| image::Rgba([(i * 60) as u8, (x * 4) as u8, 90, 255]));
+      image_block(10.0, *y, put_png(nb, store, &img), Size::new(48.0, 48.0))
+    })
+    .collect();
+  page(blocks)
+}
+
+#[test]
+fn velocity_prefetch_reaches_ahead_in_the_scroll_direction() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = velocity_page(&mut nb, &mut store);
+  let v = view((100, 100), 1.0, Point::ZERO);
+  let asked = |velocity: Point| {
+    let mut canvas = async_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    canvas.set_scroll_velocity(velocity);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    canvas
+      .take_image_requests()
+      .iter()
+      .map(|r| r.priority)
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    asked(Point::ZERO),
+    vec![1],
+    "still: the next image is beyond a quarter view"
+  );
+  assert_eq!(
+    asked(Point::new(0.0, 600.0)),
+    vec![1, 3],
+    "scrolling down: the next image is loaded ahead"
+  );
+  assert_eq!(asked(Point::new(0.0, -600.0)), vec![1], "scrolling up: nothing ahead");
+  assert_eq!(
+    asked(Point::new(0.0, 1e6)),
+    vec![1, 3],
+    "at most 1.5 views ahead: not the third image"
+  );
+
+  // without a velocity from the host, two frames tell the direction
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.take_image_requests().len(), 1);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 10.0)));
+  let ahead = canvas.take_image_requests();
+  assert_eq!(ahead.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![3]);
+  // a still view asks for nothing more
+  for _ in 0..3 {
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 10.0)));
+    assert!(canvas.take_image_requests().is_empty());
+  }
+}
+
+#[test]
+fn velocity_prefetch_uploads_ink_tiles_ahead_within_the_budget() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ..) = tiled_page(&mut nb, &mut store);
+  // 450 pt tall: the lines from y 2040 down are in a tile of their own, beyond a quarter view below
+  let v = view((400, 600), 1.0, Point::new(100.0, 1300.0));
+  let run = |velocity: Point, budget: Option<u64>| {
+    let mut canvas = tiled_canvas(&gpu, 1);
+    if let Some(b) = budget {
+      canvas.set_ink_budget(b);
+    }
+    canvas.set_page(d, q, &p, &nb, &store);
+    canvas.set_scroll_velocity(velocity);
+    let rgba = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    assert!(!canvas.is_loading());
+    (canvas.ink_tiles_resident(), rgba)
+  };
+  let (still, still_px) = run(Point::ZERO, None);
+  let (ahead, ahead_px) = run(Point::new(0.0, 2000.0), None);
+  assert!(
+    still > 0 && ahead > still,
+    "tiles below the view uploaded ahead: {still} -> {ahead}"
+  );
+  assert!(ahead_px == still_px, "tiles ahead are not drawn");
+  let (full, full_px) = run(Point::new(0.0, 2000.0), Some(1));
+  assert_eq!(full, still, "no room left by the tiles in view: nothing ahead");
+  assert!(full_px == still_px);
+}
+
+#[test]
+fn velocity_prefetch_asks_for_pdf_thumbnails_ahead() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, p, _) = pdf_notebook();
+  // the first PDF page block is at y 10..222, below this view
+  let v = view((200, 200), 1.0, Point::new(0.0, -300.0));
+  let asked = |velocity: Point, budget: Option<u64>| {
+    let mut canvas = plain_canvas(&gpu);
+    if let Some(b) = budget {
+      canvas.set_pdf_budget(b);
+    }
+    canvas.set_page(d, q, &p, &nb, &store);
+    canvas.set_scroll_velocity(velocity);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    canvas.take_pdf_requests()
+  };
+  assert!(asked(Point::ZERO, None).is_empty());
+  let ahead = asked(Point::new(0.0, 1000.0), None);
+  assert!(!ahead.is_empty() && ahead.iter().all(|r| r.key.is_thumb()), "{ahead:?}");
+  assert!(
+    asked(Point::new(0.0, 1000.0), Some(0)).is_empty(),
+    "only within the budget"
+  );
+}
+
+/// A large PDF page block on a page of its own.
+fn big_pdf_page(p: &Page) -> Page {
+  let first = p
+    .blocks
+    .iter()
+    .find_map(|b| match &b.content {
+      BlockContent::PdfPage(c) => Some(c.page),
+      _ => None,
+    })
+    .unwrap();
+  page(vec![Block::new(
+    Point::new(10.0, 10.0),
+    BlockContent::PdfPage(PdfPageContent {
+      page: first,
+      size: Some(Size::new(300.0, 424.5)),
+      preview: None,
+      text: None,
+    }),
+  )])
+}
+
+#[test]
+fn page_switch_trims_pdf_tiles_to_thumbnails() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, small, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let big = big_pdf_page(&small);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &big, &nb, &store);
+  // 8 px per point: sharp tiles of 512 px, 1 MiB each
+  let at = |x: f32, y: f32| view((1024, 1024), 6.0, Point::new(10.0 + x, 10.0 + y));
+  for y in [0.0, 128.0, 256.0] {
+    for x in [0.0, 128.0] {
+      oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &at(x, y));
+      fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    }
+  }
+  let bytes = canvas.pdf_cache_bytes();
+  assert!(bytes > oxnote_canvas::pdf::PAGE_SWITCH_THUMB_BUDGET, "{bytes}");
+  // the same page prepared again (an edit) keeps its tiles
+  canvas.set_page(d, q, &big, &nb, &store);
+  assert_eq!(canvas.pdf_cache_bytes(), bytes);
+  // another page: down to the thumbnails' share, thumbnails kept
+  canvas.set_page(d, q, &small, &nb, &store);
+  let kept = canvas.pdf_cache_bytes();
+  assert!(
+    kept > 0 && kept <= oxnote_canvas::pdf::PAGE_SWITCH_THUMB_BUDGET,
+    "{kept}"
+  );
+  canvas.set_page(d, q, &big, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &at(0.0, 0.0));
+  let again = canvas.take_pdf_requests();
+  assert!(!again.is_empty(), "the oldest sharp tiles went");
+  assert!(again.iter().all(|r| !r.key.is_thumb()), "the thumbnail stayed");
+  canvas.clear_page();
+  assert!(canvas.pdf_cache_bytes() <= kept);
+}
+
+#[test]
+fn text_renderers_trimmed_on_page_switch() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  // text and ink alternate: one text batch per text block
+  let mut blocks = Vec::new();
+  for i in 0..6 {
+    let y = 10.0 + 40.0 * i as f32;
+    blocks.push(text_block(
+      10.0,
+      y,
+      200.0,
+      vec![TextItem::Paragraph(para(vec![TextRun::plain("text")]))],
+    ));
+    blocks.push(Block::new(
+      Point::new(0.0, y),
+      BlockContent::Ink(InkContent {
+        strokes: vec![stroke(InkTool::Pen, Color::BLACK, 1.0, wave(220.0, 10.0, 5, false))],
+      }),
+    ));
+  }
+  let many = page(blocks);
+  let one = page(vec![text_block(
+    10.0,
+    10.0,
+    200.0,
+    vec![TextItem::Paragraph(para(vec![TextRun::plain("one")]))],
+  )]);
+  let v = view((300, 300), 1.0, Point::ZERO);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &many, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.text_renderers(), 6);
+  canvas.set_page(d, q, &one, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.text_renderers(), 4);
+  assert!(render_to_rgba(d, q, &mut canvas, &v) == render(&gpu, &one, &nb, &store, v));
+}
+
+/// Images whose decodes add up to more than the 16 MiB CPU cache of a preparer: preparing the page again (as a
+/// host does after an edit) decodes none of them again when images load on demand.
+#[test]
+fn async_reprepare_decodes_nothing_again() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let blocks = (0..5)
+    .map(|i| {
+      let img = image::RgbaImage::from_fn(1600, 1600, |x, y| {
+        image::Rgba([(i * 50) as u8, (x / 7) as u8, (y / 7) as u8, 255])
+      });
+      let (x, y) = (10.0 + 410.0 * (i % 3) as f32, 10.0 + 410.0 * (i / 3) as f32);
+      image_block(x, y, put_png(&mut nb, &mut store, &img), Size::new(400.0, 400.0))
+    })
+    .collect();
+  let p = page(blocks);
+  let v = view((1660, 1110), 1.0, Point::ZERO);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let mut decoded = 0u64;
+  for _ in 0..12 {
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    for r in fulfill_images(&mut canvas, &store) {
+      decoded += u64::from(r.key.max_side).pow(2) * 4;
+    }
+  }
+  assert!(decoded > oxnote_canvas::DEFAULT_IMAGE_CPU_BUDGET, "{decoded}");
+  let settled = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(!canvas.is_loading());
+  for _ in 0..3 {
+    canvas.set_page(d, q, &p, &nb, &store);
+    for _ in 0..3 {
+      oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+      assert!(
+        canvas.take_image_requests().is_empty(),
+        "decoded again after a re-prepare"
+      );
+    }
+  }
+  assert!(oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v) == settled);
+}
+
+/// An image block with no stored size whose bytes are not here yet (a web asset not read yet): the host learns
+/// which, to prepare the page again once they arrive.
+#[test]
+fn unsized_image_waits_for_its_bytes() {
+  struct Listed<'a>(&'a MemoryAssetStore);
+  impl oxnote_core::AssetSource for Listed<'_> {
+    fn asset_bytes(&self, _: &oxnote_core::ContentHash) -> Option<std::borrow::Cow<'_, [u8]>> {
+      None
+    }
+    fn has_asset(&self, hash: &oxnote_core::ContentHash) -> bool {
+      self.0.has_asset(hash)
+    }
+  }
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let png = add_png(&mut nb, &mut store);
+  let mut block = image_block(10.0, 10.0, png, Size::new(48.0, 48.0));
+  if let BlockContent::Image(c) = &mut block.content {
+    c.size = None;
+  }
+  let p = page(vec![block]);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &Listed(&store));
+  assert_eq!(canvas.images_waiting_for_size(), vec![nb.assets[&png].hash]);
+  canvas.set_page(d, q, &p, &nb, &store);
+  assert!(canvas.images_waiting_for_size().is_empty());
+}

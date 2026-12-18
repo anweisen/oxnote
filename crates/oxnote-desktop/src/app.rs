@@ -493,6 +493,11 @@ impl Viewer {
     }
     let view = self.view;
     self.last_view = Some(view);
+    // a fling loads ahead in its direction; other motion is read from the frames by the canvas
+    let velocity = self.nav.velocity_pt_per_s(&view);
+    self
+      .host
+      .with_canvas(&mut |_, _, canvas| canvas.set_scroll_velocity(velocity));
     self.sync_pen();
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);

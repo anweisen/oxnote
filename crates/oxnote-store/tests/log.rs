@@ -272,6 +272,29 @@ fn assets_are_content_addressed() {
   assert!(!a.has_asset(&reg_hash));
   let missing = ContentHash::of(b"other");
   assert_eq!(a.asset_bytes(&missing).unwrap(), None);
+  // registered under an id not derived from its hash (another writer): still checked by size, without reading
+  let odd_hash = ContentHash::of(b"jpeg bytes");
+  let odd_path = oxnote_store::asset_path(&odd_hash);
+  a.apply(
+    vec![Op::AddAsset {
+      asset: Asset {
+        id: AssetId::new(),
+        hash: odd_hash,
+        size: 10,
+        media_type: "image/jpeg".into(),
+        file_name: None,
+      },
+    }],
+    1,
+  )
+  .unwrap();
+  a.storage_mut().put(&odd_path, b"0123456789".to_vec());
+  assert!(
+    a.has_asset(&odd_hash),
+    "the size matches: the bytes are not read and hashed"
+  );
+  a.storage_mut().put(&odd_path, b"012".to_vec());
+  assert!(!a.has_asset(&odd_hash));
 }
 
 mod snapshots {

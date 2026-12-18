@@ -1996,7 +1996,12 @@ impl<S: Storage, C: Storage> AssetSource for Store<S, C> {
     let Some(len) = self.storage.len(&asset_path(hash)).ok().flatten() else {
       return false;
     };
-    match self.state.meta.assets.get(&AssetId::for_hash(hash)) {
+    let assets = &self.state.meta.assets;
+    // ids are derived from the hash, but another writer may have chosen its own
+    let registered = assets
+      .get(&AssetId::for_hash(hash))
+      .or_else(|| assets.values().find(|a| a.hash == *hash));
+    match registered {
       Some(asset) => len == asset.size,
       None => Store::asset_bytes(self, hash).ok().flatten().is_some(),
     }

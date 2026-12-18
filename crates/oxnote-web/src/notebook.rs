@@ -1,25 +1,51 @@
 //! Opening what the browser hands over (every file of a picked folder, or single files) and the page tree. No
 //! browser APIs here, so it is tested natively.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 
-use oxnote_core::{AssetSource, BlockId, IndexEntry, Notebook, NotebookIndex, PageId, Point};
+use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, Notebook, NotebookIndex, PageId, Point};
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
-use oxnote_store::{MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable};
+use oxnote_store::{MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path};
 use serde::Serialize;
+
+/// Bytes of assets read on demand that stay in memory; the least recently read beyond it are dropped (and read again
+/// when needed).
+pub const DEFAULT_WEB_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The picked files in memory, plus the ones the browser could not read (a cloud file not downloaded): those fail as
 /// they would on a file system, so the store skips them, reports them and pauses edits if one is this device's log.
-#[derive(Clone, Debug, Default)]
+/// Assets may be listed by size only ([`PageStorage::add_asset_meta`]): their bytes come when the page needs them
+/// ([`PageStorage::provide_asset`]).
+#[derive(Clone, Debug)]
 pub struct PageStorage {
   files: MemoryStorage,
   unreadable: BTreeMap<String, String>,
+  /// Assets listed with their size, read on demand.
+  asset_sizes: HashMap<String, u64>,
+  /// Assets read on demand that are in `files`, least recently read first.
+  clean: RefCell<VecDeque<String>>,
+  clean_bytes: u64,
+  asset_budget: u64,
+}
+
+impl Default for PageStorage {
+  fn default() -> Self {
+    Self {
+      files: MemoryStorage::default(),
+      unreadable: BTreeMap::new(),
+      asset_sizes: HashMap::new(),
+      clean: RefCell::default(),
+      clean_bytes: 0,
+      asset_budget: DEFAULT_WEB_ASSET_BYTES,
+    }
+  }
 }
 
 impl PageStorage {
-  /// All readable files with their contents, sorted by path.
+  /// All readable files in memory with their contents, sorted by path (assets read on demand only while kept).
   pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
     self.files.files()
   }
@@ -27,6 +53,66 @@ impl PageStorage {
   /// Files the browser could not read and why, by path.
   pub fn unreadable(&self) -> &BTreeMap<String, String> {
     &self.unreadable
+  }
+
+  /// Lists asset `path` with its `size` without its bytes: it counts as present for sync status and drawing.
+  pub fn add_asset_meta(&mut self, path: &str, size: u64) {
+    self.asset_sizes.insert(path.to_string(), size);
+  }
+
+  /// Whether `path` was listed by [`PageStorage::add_asset_meta`] (and not written since).
+  pub fn has_asset_meta(&self, path: &str) -> bool {
+    self.asset_sizes.contains_key(path)
+  }
+
+  /// Whether `path` is listed and readable but its bytes are not in memory: they can be asked for.
+  pub fn is_pending(&self, path: &str) -> bool {
+    self.has_asset_meta(path) && !self.unreadable.contains_key(path) && !self.files().contains_key(path)
+  }
+
+  /// The bytes of a listed asset, read on demand; false (and ignored) for a path not listed or written here since.
+  /// Kept as read-only: beyond [`DEFAULT_WEB_ASSET_BYTES`] the least recently read go again.
+  pub fn provide_asset(&mut self, path: &str, bytes: Vec<u8>) -> bool {
+    if !self.has_asset_meta(path) {
+      return false;
+    }
+    self.drop_clean(path);
+    self.clean_bytes += bytes.len() as u64;
+    self.files.put(path, bytes);
+    let clean = self.clean.get_mut();
+    clean.push_back(path.to_string());
+    while self.clean_bytes > self.asset_budget && clean.len() > 1 {
+      let Some(old) = clean.pop_front() else { break };
+      self.clean_bytes -= self.files.files().get(&old).map_or(0, |b| b.len() as u64);
+      self.files.delete(&old);
+    }
+    true
+  }
+
+  /// Bytes of assets read on demand that are in memory now.
+  pub fn lazy_bytes(&self) -> u64 {
+    self.clean_bytes
+  }
+
+  /// The browser could not read `path`: it fails from now on.
+  pub fn mark_unreadable(&mut self, path: &str, error: &str) {
+    self.drop_clean(path);
+    self.files.delete(path);
+    self.unreadable.insert(path.to_string(), error.to_string());
+  }
+
+  fn drop_clean(&mut self, path: &str) {
+    let clean = self.clean.get_mut();
+    if let Some(i) = clean.iter().position(|p| p == path) {
+      clean.remove(i);
+      self.clean_bytes -= self.files.files().get(path).map_or(0, |b| b.len() as u64);
+    }
+  }
+
+  /// `path` is written here: it is no longer an asset read on demand, so it stays until saved.
+  fn written(&mut self, path: &str) {
+    self.drop_clean(path);
+    self.asset_sizes.remove(path);
   }
 
   fn check(&self, path: &str) -> io::Result<()> {
@@ -45,7 +131,7 @@ impl Storage for PageStorage {
     } else {
       format!("{dir}/")
     };
-    for path in self.unreadable.keys() {
+    for path in self.unreadable.keys().chain(self.asset_sizes.keys()) {
       if let Some(rest) = path.strip_prefix(&prefix) {
         names.push(rest.split('/').next().unwrap_or(rest).to_string());
       }
@@ -57,37 +143,55 @@ impl Storage for PageStorage {
 
   fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
     self.check(path)?;
-    self.files.read_from(path, offset)
+    let data = self.files.read_from(path, offset)?;
+    if data.is_some() {
+      let mut clean = self.clean.borrow_mut();
+      if let Some(i) = clean.iter().position(|p| p == path)
+        && let Some(p) = clean.remove(i)
+      {
+        clean.push_back(p);
+      }
+    }
+    Ok(data)
   }
 
   fn len(&self, path: &str) -> io::Result<Option<u64>> {
     self.check(path)?;
-    self.files.len(path)
+    match self.files.len(path)? {
+      Some(len) => Ok(Some(len)),
+      None => Ok(self.asset_sizes.get(path).copied()),
+    }
   }
 
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
     self.check(path)?;
+    self.written(path);
     self.files.append(path, data)
   }
 
   fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
     self.check(path)?;
+    self.written(path);
     self.files.create_new(path, data)
   }
 
   fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
     self.check(path)?;
+    self.written(path);
     self.files.replace(path, data)
   }
 
   fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
     self.check(from)?;
     self.check(to)?;
+    self.written(from);
+    self.written(to);
     self.files.rename(from, to)
   }
 
   fn remove(&mut self, path: &str) -> io::Result<()> {
     self.check(path)?;
+    self.written(path);
     self.files.remove(path)
   }
 }
@@ -108,6 +212,45 @@ impl Opened {
     match &self.imported {
       Some(a) => a.as_ref(),
       None => self.editor.store().expect("a notebook folder has a store"),
+    }
+  }
+
+  /// The bytes of the asset with content `hash`, or where to read them from when they are listed but not read yet.
+  pub fn asset_fetch(&self, hash: &ContentHash) -> AssetFetch {
+    let Some(store) = self.editor.store() else {
+      return self
+        .assets()
+        .asset_bytes(hash)
+        .map_or(AssetFetch::Missing, |b| AssetFetch::Here(b.into_owned()));
+    };
+    if let Ok(Some(bytes)) = store.asset_bytes(hash) {
+      return AssetFetch::Here(bytes);
+    }
+    let rel = asset_path(hash);
+    if store.storage().is_pending(&rel) {
+      AssetFetch::Lazy(format!("{}{rel}", self.root))
+    } else {
+      AssetFetch::Missing
+    }
+  }
+
+  /// The bytes of asset `path` (as picked, see [`AssetFetch::Lazy`]), read on demand. They count as saved.
+  pub fn provide_asset(&mut self, path: &str, bytes: Vec<u8>) {
+    let Some(rel) = path.strip_prefix(&self.root) else {
+      return;
+    };
+    let len = bytes.len();
+    if let Some(store) = self.editor.store_mut()
+      && store.storage_mut().provide_asset(rel, bytes)
+    {
+      self.baseline.insert(rel.to_string(), len);
+    }
+  }
+
+  /// Asset `path` (as picked) could not be read: it is missing from now on and listed in the sync status.
+  pub fn asset_unavailable(&mut self, path: &str, error: &str) {
+    if let (Some(rel), Some(store)) = (path.strip_prefix(&self.root), self.editor.store_mut()) {
+      store.storage_mut().mark_unreadable(rel, error);
     }
   }
 
@@ -215,6 +358,16 @@ impl Opened {
   }
 }
 
+/// Where an asset's bytes are: see [`Opened::asset_fetch`].
+#[derive(Debug)]
+pub enum AssetFetch {
+  Here(Vec<u8>),
+  /// Listed but not read yet: read the file at this path (as picked) and hand it to [`Opened::provide_asset`].
+  Lazy(String),
+  /// Not in the folder, not readable or not this content.
+  Missing,
+}
+
 /// What [`Opened::insert_file`] placed.
 #[derive(Debug)]
 pub enum Inserted {
@@ -224,19 +377,22 @@ pub enum Inserted {
 
 /// An oxnote notebook folder if an `oxnote.json` is among the files (its folder is the notebook's root), else OneNote
 /// files for the importer. Paths use `/`, as browsers report them (`webkitRelativePath`). Edits to a notebook folder
-/// are written as `device`. `unreadable`: files the browser could not read, with the error (path, error).
+/// are written as `device`. `unreadable`: files the browser could not read, with the error (path, error). `lazy`:
+/// assets of a notebook folder by size (path, size), read when needed ([`Opened::asset_fetch`]).
 pub fn open_files(
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,
   device: uuid::Uuid,
+  lazy: Vec<(String, u64)>,
 ) -> Result<Opened, String> {
-  if files.is_empty() && unreadable.is_empty() {
+  if files.is_empty() && unreadable.is_empty() && lazy.is_empty() {
     return Err("no files".into());
   }
   let root = files
     .iter()
     .map(|(p, _)| p)
     .chain(unreadable.iter().map(|(p, _)| p))
+    .chain(lazy.iter().map(|(p, _)| p))
     .filter_map(|p| p.strip_suffix("oxnote.json"))
     .filter(|prefix| prefix.is_empty() || prefix.ends_with('/'))
     .min_by_key(|prefix| prefix.len())
@@ -253,7 +409,14 @@ pub fn open_files(
         storage.unreadable.insert(rel.to_string(), error);
       }
     }
-    let baseline = storage.files().iter().map(|(p, b)| (p.clone(), b.len())).collect();
+    let mut baseline: HashMap<String, usize> = storage.files().iter().map(|(p, b)| (p.clone(), b.len())).collect();
+    for (path, size) in lazy {
+      if let Some(rel) = path.strip_prefix(&root) {
+        storage.add_asset_meta(rel, size);
+        // read later as they are in the folder: never a change to save
+        baseline.insert(rel.to_string(), size as usize);
+      }
+    }
     let store = Store::open(storage, device).map_err(|e| e.to_string())?;
     return Ok(Opened {
       warnings: store.warnings().iter().map(ToString::to_string).collect(),
@@ -374,9 +537,9 @@ mod tests {
   #[test]
   fn tree_from_index_matches_tree() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let mut imported = open_files(files, Vec::new(), DEVICE).unwrap();
+    let mut imported = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut folder = open_files(files, Vec::new(), DEVICE).unwrap();
+    let mut folder = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     for opened in [&mut imported, &mut folder] {
       let from_index = tree_from_index(&opened.editor.index());
       assert!(!from_index.1.is_empty());
@@ -411,7 +574,7 @@ mod tests {
   #[test]
   fn onenote_folder_opens_through_the_importer() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     let native = oxnote_import_one::import_path(&testdata("onenote-rs/New Section Group")).unwrap();
     let mut opened = opened;
     let nb = opened.editor.materialize().unwrap();
@@ -447,7 +610,7 @@ mod tests {
   #[test]
   fn notebook_folder_opens_as_a_store_wherever_it_sits() {
     let (files, original) = notebook_folder("picked/Notes.oxnote/");
-    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     assert_eq!(opened.editor.materialize().unwrap(), original);
     let hash = &original.assets.values().next().unwrap().hash;
     assert!(opened.assets().asset_bytes(hash).is_some());
@@ -457,7 +620,7 @@ mod tests {
   #[test]
   fn edits_show_up_as_changed_files_to_save() {
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     let page = original.pages().next().unwrap().id;
     let ed = &mut opened.editor;
     ed.open_page(page).unwrap();
@@ -521,7 +684,7 @@ mod tests {
 
   fn opened_notebook() -> Opened {
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     opened.editor.open_page(original.pages().next().unwrap().id).unwrap();
     opened
   }
@@ -614,7 +777,7 @@ mod tests {
   #[test]
   fn inserting_into_onenote_import_is_read_only() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let mut opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     let page = opened.editor.index().pages().next().unwrap().id;
     opened.editor.open_page(page).unwrap();
     let err = opened
@@ -637,7 +800,7 @@ mod tests {
     let (mut files, _) = notebook_folder("Notes.oxnote/");
     let at = files.iter().position(|(p, _)| p.contains("/assets/")).unwrap();
     let (gone, _) = files.remove(at);
-    let opened = open_files(files, Vec::new(), DEVICE).unwrap();
+    let opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
     let status = opened.sync_status().unwrap();
     assert_eq!(status.problems(), 1, "{:?}", status.lines());
     assert_eq!(status.summary(), "1 sync problem");
@@ -668,7 +831,7 @@ mod tests {
       (format!("picked/Notes.oxnote/{asset}"), "not downloaded".to_string()),
       ("picked/elsewhere.txt".to_string(), "locked".to_string()),
     ];
-    let opened = open_files(files, unreadable, DEVICE).unwrap();
+    let opened = open_files(files, unreadable, DEVICE, Vec::new()).unwrap();
     let status = opened.sync_status().unwrap();
     let paths: Vec<_> = status.unreadable.iter().map(|u| u.path.as_str()).collect();
     let segment = format!("log/{other}/00000000.jsonl");
@@ -706,7 +869,7 @@ mod tests {
   fn edits_pause_while_this_devices_log_is_unreadable() {
     let (files, original) = notebook_folder("Notes.oxnote/");
     let own = format!("Notes.oxnote/log/{DEVICE}/00000000.jsonl");
-    let mut opened = open_files(files, vec![(own, "not downloaded".into())], DEVICE).unwrap();
+    let mut opened = open_files(files, vec![(own, "not downloaded".into())], DEVICE, Vec::new()).unwrap();
     assert_eq!(
       opened.edit_refusal().as_deref(),
       Some("this device's log cannot be read right now, edits are paused until it can")
@@ -732,7 +895,13 @@ mod tests {
   #[test]
   fn onenote_import_has_no_sync_status() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let opened = open_files(files, vec![("New Section Group/x.one".into(), "locked".into())], DEVICE).unwrap();
+    let opened = open_files(
+      files,
+      vec![("New Section Group/x.one".into(), "locked".into())],
+      DEVICE,
+      Vec::new(),
+    )
+    .unwrap();
     assert!(opened.sync_status().is_none());
     assert!(opened.edit_refusal().is_none());
     assert!(
@@ -743,9 +912,159 @@ mod tests {
     );
   }
 
+  type Files = Vec<(String, Vec<u8>)>;
+
+  /// `files` with every asset left out, and the assets as (path, size) for [`open_files`].
+  fn split_assets(files: Files) -> (Files, Files) {
+    files.into_iter().partition(|(p, _)| !p.contains("/assets/"))
+  }
+
+  fn sizes(assets: &[(String, Vec<u8>)]) -> Vec<(String, u64)> {
+    assets.iter().map(|(p, b)| (p.clone(), b.len() as u64)).collect()
+  }
+
+  #[test]
+  fn lazy_assets_report_sync_status_without_reading_bytes() {
+    let (files, original) = notebook_folder("Notes.oxnote/");
+    let (files, assets) = split_assets(files);
+    assert!(!assets.is_empty());
+    let mut opened = open_files(files.clone(), Vec::new(), DEVICE, sizes(&assets)).unwrap();
+    let status = opened.sync_status().unwrap();
+    assert_eq!(status.problems(), 0, "{:?}", status.lines());
+    let storage = || opened.editor.store().unwrap().storage();
+    assert!(
+      storage().files().keys().all(|p| !p.starts_with("assets/")),
+      "no asset bytes read"
+    );
+    assert_eq!(storage().lazy_bytes(), 0);
+    let (path, bytes) = &assets[0];
+    let rel = path.strip_prefix("Notes.oxnote/").unwrap();
+    assert!(storage().has_asset_meta(rel));
+    let hash = &original.assets.values().next().unwrap().hash;
+    assert!(opened.assets().has_asset(hash));
+    assert!(matches!(opened.asset_fetch(hash), AssetFetch::Lazy(p) if p == *path));
+
+    // a size that does not match is reported, an asset not listed at all is missing
+    let mut wrong = sizes(&assets);
+    wrong[0].1 -= 1;
+    let short = open_files(files.clone(), Vec::new(), DEVICE, wrong).unwrap();
+    let lines = problem_lines(&short.sync_status().unwrap());
+    assert_eq!(
+      lines,
+      [format!(
+        "asset {rel}: incomplete ({} of {} bytes)",
+        bytes.len() - 1,
+        bytes.len()
+      )]
+    );
+    let none = open_files(files.clone(), Vec::new(), DEVICE, Vec::new()).unwrap();
+    assert_eq!(
+      problem_lines(&none.sync_status().unwrap()),
+      [format!("asset {rel}: missing")]
+    );
+
+    // fetched bytes are read-only: nothing to save
+    opened.provide_asset(path, bytes.clone());
+    assert!(matches!(opened.asset_fetch(hash), AssetFetch::Here(b) if b == *bytes));
+    assert!(opened.changed_files().is_empty(), "{:?}", opened.changed_files());
+    assert_eq!(
+      opened.editor.store().unwrap().storage().lazy_bytes(),
+      bytes.len() as u64
+    );
+
+    // clean bytes above the budget go, oldest first; a new asset of this device stays until saved
+    opened.editor.open_page(original.pages().next().unwrap().id).unwrap();
+    opened
+      .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 50.0)
+      .unwrap();
+    let unsaved = opened.changed_files();
+    assert_eq!(unsaved.len(), 2, "{unsaved:?}");
+    let big = |i: u8| {
+      (
+        format!("Notes.oxnote/assets/{i:02x}/{}", "0".repeat(64)),
+        vec![i; 12 << 20],
+      )
+    };
+    let mut opened = {
+      let mut lazy = sizes(&assets);
+      lazy.extend((1..=3).map(|i| (big(i).0, 12 << 20)));
+      let mut o = open_files(files, Vec::new(), DEVICE, lazy).unwrap();
+      o.editor.open_page(original.pages().next().unwrap().id).unwrap();
+      o.insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 50.0)
+        .unwrap();
+      o
+    };
+    for i in 1..=3 {
+      let (p, b) = big(i);
+      opened.provide_asset(&p, b);
+    }
+    let storage = opened.editor.store().unwrap().storage();
+    assert_eq!(DEFAULT_WEB_ASSET_BYTES, 32 << 20);
+    assert_eq!(storage.lazy_bytes(), 24 << 20, "the oldest went");
+    let first = big(1).0;
+    let first = first.strip_prefix("Notes.oxnote/").unwrap();
+    assert!(!storage.files().contains_key(first) && storage.has_asset_meta(first));
+    assert_eq!(
+      storage.len(first).unwrap(),
+      Some(12 << 20),
+      "still listed with its size"
+    );
+    assert_eq!(opened.changed_files(), unsaved, "the new asset and the log stay");
+  }
+
+  #[test]
+  fn lazy_pdf_retries_without_blacklisting() {
+    let mut opened = opened_notebook();
+    let bytes = std::fs::read(testdata("pdf/lecture-v1.pdf")).unwrap();
+    opened
+      .insert_file("lecture.pdf", &bytes, Point::new(0.0, 0.0), 400.0)
+      .unwrap();
+    let files: Vec<_> = opened
+      .editor
+      .store()
+      .unwrap()
+      .storage()
+      .files()
+      .iter()
+      .map(|(p, b)| (format!("Notes.oxnote/{p}"), b.clone()))
+      .collect();
+    let (files, assets) = split_assets(files);
+    let mut opened = open_files(files.clone(), Vec::new(), DEVICE, sizes(&assets)).unwrap();
+    let doc = opened.editor.meta().documents[0].clone();
+    let hash = opened.editor.meta().assets[&doc.asset].hash;
+    let path = format!("Notes.oxnote/{}", oxnote_store::asset_path(&hash));
+    // listed but not read yet: pending, not missing, so the tile is asked for again once the bytes are here
+    assert!(matches!(opened.asset_fetch(&hash), AssetFetch::Lazy(p) if p == path));
+    opened.provide_asset(&path, bytes.clone());
+    assert!(matches!(opened.asset_fetch(&hash), AssetFetch::Here(b) if b == bytes));
+    assert!(opened.changed_files().is_empty());
+    // not listed: missing
+    assert!(matches!(
+      opened.asset_fetch(&oxnote_core::ContentHash::of(b"elsewhere")),
+      AssetFetch::Missing
+    ));
+    // the browser could not read it after all: missing from now on, and reported
+    let mut again = open_files(files, Vec::new(), DEVICE, sizes(&assets)).unwrap();
+    again.asset_unavailable(&path, "not downloaded");
+    assert!(matches!(again.asset_fetch(&hash), AssetFetch::Missing));
+    let rel = path.strip_prefix("Notes.oxnote/").unwrap();
+    assert_eq!(
+      problem_lines(&again.sync_status().unwrap()),
+      [format!("asset {rel}: cannot be read: not downloaded")]
+    );
+  }
+
   #[test]
   fn nothing_readable_is_an_error() {
-    assert!(open_files(Vec::new(), Vec::new(), DEVICE).is_err());
-    assert!(open_files(vec![("notes.txt".into(), b"hi".to_vec())], Vec::new(), DEVICE).is_err());
+    assert!(open_files(Vec::new(), Vec::new(), DEVICE, Vec::new()).is_err());
+    assert!(
+      open_files(
+        vec![("notes.txt".into(), b"hi".to_vec())],
+        Vec::new(),
+        DEVICE,
+        Vec::new()
+      )
+      .is_err()
+    );
   }
 }

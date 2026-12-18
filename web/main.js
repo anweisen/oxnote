@@ -24,6 +24,9 @@ let workerTiles = 0;
 let workerRestarts = 0;
 // tickets still with the worker when another notebook opened (tests)
 let ticketsDropped = 0;
+// the open notebook folder's assets by path: read when a page needs them (viewer.take_asset_requests), not at open
+let assetFiles = new Map();
+let assetsFetched = 0;
 
 function size() {
   const dpr = window.devicePixelRatio || 1;
@@ -41,8 +44,31 @@ function redraw() {
     pending = false;
     const more = viewer.frame();
     if (worker) sendTiles();
+    fetchAssets();
     if (more) redraw();
   });
+}
+
+// reads the assets the viewer asked for and hands them over; another notebook opened meanwhile gets nothing of it
+function fetchAssets() {
+  for (const path of JSON.parse(viewer.take_asset_requests())) {
+    const file = assetFiles.get(path);
+    const notebook = opens;
+    assetsFetched++;
+    (async () => {
+      try {
+        if (!file) throw new Error("not in the folder");
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (notebook === opens) viewer.provide_asset(path, bytes);
+      } catch (e) {
+        if (notebook === opens) viewer.asset_unavailable(path, e?.message || String(e));
+      }
+      if (notebook === opens) {
+        if (!$("sync").hidden) updateSync();
+        redraw();
+      }
+    })();
+  }
 }
 
 // hands the tiles the last frame was missing to the worker, with each PDF once per notebook
@@ -54,9 +80,10 @@ function sendTiles() {
     }
     if (!workerAssets.has(t.asset)) {
       const bytes = viewer.pdf_bytes(t.asset);
-      // the PDF is not in the folder: its tiles fail as inline, instead of being asked for again every frame
+      // not read yet: the tile waits for the bytes; not in the folder: its tiles fail as inline, instead of being
+      // asked for again every frame
       if (!bytes) {
-        viewer.tile_failed(t.ticket);
+        viewer.tile_without_bytes(t.ticket, t.asset);
         continue;
       }
       worker.postMessage({ type: "open", asset: t.asset, bytes }, [bytes.buffer]);
@@ -200,7 +227,18 @@ async function open(files, dir = null) {
   if (!viewer || files.length === 0) return;
   status(`reading ${files.length} files...`);
   const t0 = performance.now();
+  // a notebook folder (the shortest path ending in oxnote.json) reads its assets on demand
+  const root = files
+    .map(({ path }) => (path.endsWith("oxnote.json") ? path.slice(0, -"oxnote.json".length) : null))
+    .filter((p) => p !== null && (p === "" || p.endsWith("/")))
+    .sort((a, b) => a.length - b.length)[0];
+  const lazy = new Map();
   for (const { path, file, error } of files) {
+    if (root !== undefined && !error && path.startsWith(`${root}assets/`)) {
+      viewer.add_asset_meta(path, file.size);
+      lazy.set(path, file);
+      continue;
+    }
     // a file that cannot be read (a cloud file not downloaded yet) is reported, the rest still opens
     try {
       if (error) throw new Error(error);
@@ -213,6 +251,7 @@ async function open(files, dir = null) {
     const rows = JSON.parse(viewer.open());
     folder = dir;
     opens++;
+    assetFiles = lazy;
     // a new notebook: the worker gets its PDFs again, replies to old tickets are ignored by the viewer
     workerAssets.clear();
     failedAssets.clear();
@@ -619,7 +658,7 @@ function input() {
 }
 
 async function main() {
-  await init();
+  const wasm = await init();
   $("build").textContent = `oxnote ${build_info()}`;
   size();
   try {
@@ -649,6 +688,8 @@ async function main() {
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,
     ticketsDropped: () => ticketsDropped,
+    wasmBytes: () => wasm.memory.buffer.byteLength,
+    assetsFetched: () => assetsFetched,
   };
 }
 

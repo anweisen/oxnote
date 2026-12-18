@@ -11,7 +11,7 @@ mod images;
 pub mod ink_tiles;
 pub mod nav;
 mod owners;
-mod pdf;
+pub mod pdf;
 mod render;
 mod scene;
 mod shape;
@@ -128,7 +128,14 @@ pub struct Canvas {
   pdf_fallback: PdfFallback,
   /// A PDF joined `pdf_fallback` while its page showed no preview: see [`Canvas::take_prepare_request`].
   prepare_wanted: bool,
+  /// How fast the host moves the view ([`Canvas::set_scroll_velocity`]).
+  scroll_velocity: Point,
+  /// The view of the last frame, to tell how fast it moves when the host does not say.
+  last_view: Option<View>,
 }
+
+/// Frames per second assumed where the view's speed is read from two frames.
+const ASSUMED_FRAME_HZ: f32 = 60.0;
 
 type PdfFallback = Arc<Mutex<HashSet<AssetId>>>;
 
@@ -206,6 +213,8 @@ impl Canvas {
       loads: ImageLoads::default(),
       pdf_fallback: PdfFallback::default(),
       prepare_wanted: false,
+      scroll_velocity: Point::ZERO,
+      last_view: None,
     }
   }
 
@@ -255,6 +264,12 @@ impl Canvas {
     if prepared.fonts_key != self.fonts.key {
       log_error("set_prepared: page was prepared with another canvas's preparer");
     }
+    if self.scene.as_ref().and_then(|s| s.page) != prepared.scene.page {
+      self
+        .renderer
+        .pdf_tiles
+        .trim_to_thumbnails(pdf::PAGE_SWITCH_THUMB_BUDGET);
+    }
     self.renderer.upload(device, &prepared.scene, prepared.decoded);
     // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
     self
@@ -281,6 +296,50 @@ impl Canvas {
     self.lifted_strokes.clear();
     self.lifted_current.clear();
     self.renderer.clear_page();
+    self
+      .renderer
+      .pdf_tiles
+      .trim_to_thumbnails(pdf::PAGE_SWITCH_THUMB_BUDGET);
+  }
+
+  /// How fast the view's origin moves, in page points per second ([`nav::Navigator::velocity_pt_per_s`] during a
+  /// fling): content ahead in that direction is loaded first ([`nav::prefetch_rect`]). Without it (zero), the speed
+  /// between the last two frames counts.
+  pub fn set_scroll_velocity(&mut self, velocity_pt_per_s: Point) {
+    self.scroll_velocity = velocity_pt_per_s;
+  }
+
+  /// Images of the current page that wait for their bytes to be laid out (no size is stored): the host prepares the
+  /// page again when one arrives.
+  pub fn images_waiting_for_size(&self) -> Vec<ContentHash> {
+    self.scene.as_ref().map_or_else(Vec::new, |s| {
+      s.images.iter().filter(|q| q.pending_size).map(|q| q.hash).collect()
+    })
+  }
+
+  /// Test hook: text renderers kept for the page's text batches.
+  #[doc(hidden)]
+  pub fn text_renderers(&self) -> usize {
+    self.renderer.text_renderers()
+  }
+
+  /// The area to load ahead in for `view`: see [`Canvas::set_scroll_velocity`].
+  fn prefetch_rect(&mut self, view: &View) -> Rect {
+    let visible = view.visible();
+    let last = self.last_view.replace(*view);
+    let mut velocity = self.scroll_velocity;
+    if velocity == Point::ZERO
+      && let Some(last) = last
+      && last.zoom == view.zoom
+      && last.scale == view.scale
+    {
+      let (dx, dy) = (view.origin.x - last.origin.x, view.origin.y - last.origin.y);
+      // a jump of a viewport or more is no scroll
+      if dx.abs() < visible.size.width && dy.abs() < visible.size.height {
+        velocity = Point::new(dx * ASSUMED_FRAME_HZ, dy * ASSUMED_FRAME_HZ);
+      }
+    }
+    nav::prefetch_rect(visible, velocity)
   }
 
   /// Content bounds of the current page in points.
@@ -631,7 +690,8 @@ impl Canvas {
         .collect();
       self.renderer.upload_images(device, queue, self.upload_budget, &first);
     }
-    let (image_draws, images_missing) = self.load_images(device, queue, view);
+    let prefetch = self.prefetch_rect(view);
+    let (image_draws, images_missing) = self.load_images(device, queue, view, prefetch);
     let tiles = &mut self.renderer.pdf_tiles;
     tiles.begin_frame();
     let mut draws = Vec::new();
@@ -644,6 +704,11 @@ impl Canvas {
         let mut list = Vec::new();
         let sharp = pdf::tiles(slot, bucket, visible);
         if sharp.is_empty() {
+          if render::intersects(slot.rect, prefetch) {
+            for (req, _) in pdf::tiles(slot, pdf::THUMB_BUCKET, slot.rect) {
+              tiles.prefetch(&req);
+            }
+          }
           draws.push(list);
           continue;
         }
@@ -680,6 +745,7 @@ impl Canvas {
       &draws,
       &image_draws,
       pdf_missing || images_missing,
+      prefetch,
     );
     self.renderer.pdf_tiles.evict();
     self.renderer.image_gpu.evict();
@@ -687,7 +753,13 @@ impl Canvas {
 
   /// Uploads delivered on-demand images, then picks the decode each one in view draws and asks for what is missing
   /// in view or near it. Returns the decode per `Scene::images` entry and whether a visible image is still to come.
-  fn load_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &View) -> (Vec<Option<ImageKey>>, bool) {
+  fn load_images(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    view: &View,
+    near: Rect,
+  ) -> (Vec<Option<ImageKey>>, bool) {
     for key in self.renderer.upload_delivered(device, queue, self.upload_budget) {
       self.loads.requested.remove(&key);
     }
@@ -700,13 +772,6 @@ impl Canvas {
       return (Vec::new(), false);
     }
     let visible = view.visible();
-    let (dx, dy) = (visible.size.width * 0.25, visible.size.height * 0.25);
-    let near = Rect::new(
-      visible.origin.x - dx,
-      visible.origin.y - dy,
-      visible.size.width + 2.0 * dx,
-      visible.size.height + 2.0 * dy,
-    );
     let k = view.px_per_pt();
     let side_of = |q: &scene::ImageQuad| tier_side_for(q.rect.size.width.max(q.rect.size.height) * k, q.max_side);
     let key = |q: &scene::ImageQuad, max_side| ImageKey { hash: q.hash, max_side };
@@ -839,7 +904,7 @@ impl Canvas {
     std::mem::take(&mut self.prepare_wanted)
   }
 
-  /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default 256 MB.
+  /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default [`pdf::DEFAULT_BUDGET`].
   pub fn set_pdf_budget(&mut self, bytes: u64) {
     self.renderer.pdf_tiles.budget = bytes;
   }

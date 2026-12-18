@@ -1,11 +1,12 @@
 //! PDF tiles for the web viewer, plain Rust so it is tested natively: [`TileRenderer`] renders tiles of PDFs opened by
 //! asset id (the inline path and the worker share it), [`TicketBook`] tracks tiles handed to the worker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use oxnote_canvas::PdfTileKey;
 use oxnote_core::Rect;
-use oxnote_pdf::{Bitmap, PdfFile, RenderRequest};
+use oxnote_pdf::{Bitmap, OpenFiles, PdfFile, RenderRequest};
+pub use oxnote_pdf::{DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileError {
@@ -24,39 +25,57 @@ impl TileError {
   }
 }
 
+/// PDFs opened by asset id: the ones used last stay open under a budget of source bytes ([`DEFAULT_PDF_FILE_BUDGET`],
+/// at most [`MAX_OPEN_PDFS`]); a closed one renders as [`TileError::NotOpen`] until it is opened again.
 #[derive(Default)]
 pub struct TileRenderer {
-  /// `None`: not a PDF the renderer reads.
-  files: HashMap<String, Option<Box<dyn PdfFile>>>,
+  files: OpenFiles<String, Box<dyn PdfFile>>,
+  /// Not PDFs the renderer reads.
+  failed: HashSet<String>,
 }
 
 impl TileRenderer {
-  /// Opens `bytes` as the PDF of `asset`; false if they are not readable, which is remembered.
-  pub fn open(&mut self, asset: &str, bytes: Vec<u8>) -> bool {
-    let file = oxnote_pdf::open(bytes).ok();
-    let ok = file.is_some();
-    self.files.insert(asset.to_string(), file);
-    ok
+  /// Keeps at most `bytes` of source PDFs and `max_files` PDFs open (always the one used last).
+  pub fn with_budget(bytes: u64, max_files: usize) -> Self {
+    Self {
+      files: OpenFiles::new(bytes, max_files),
+      failed: HashSet::new(),
+    }
   }
 
-  /// Whether `open` was called for `asset`, readable or not.
+  /// Opens `bytes` as the PDF of `asset`; false if they are not readable, which is remembered.
+  pub fn open(&mut self, asset: &str, bytes: Vec<u8>) -> bool {
+    let len = bytes.len() as u64;
+    match oxnote_pdf::open(bytes) {
+      Ok(file) => {
+        self.failed.remove(asset);
+        self.files.insert(asset.to_string(), file, len);
+        true
+      }
+      Err(_) => {
+        self.failed.insert(asset.to_string());
+        false
+      }
+    }
+  }
+
+  /// Whether `asset` is open or known to be unreadable.
   pub fn has(&self, asset: &str) -> bool {
-    self.files.contains_key(asset)
+    self.failed.contains(asset) || self.files.contains(&asset.to_string())
   }
 
   /// Page `index` of `asset`, the PDF-point `region` at `scale` pixels per point, on white.
-  pub fn render(&self, asset: &str, index: u32, scale: f32, region: Rect) -> Result<Bitmap, TileError> {
-    let file = self.files.get(asset).ok_or(TileError::NotOpen)?;
+  pub fn render(&mut self, asset: &str, index: u32, scale: f32, region: Rect) -> Result<Bitmap, TileError> {
+    if self.failed.contains(asset) {
+      return Err(TileError::Failed);
+    }
+    let file = self.files.get(&asset.to_string()).ok_or(TileError::NotOpen)?;
     let request = RenderRequest {
       scale,
       region: Some(region),
       background: [255, 255, 255, 255],
     };
-    file
-      .as_ref()
-      .ok_or(TileError::Failed)?
-      .render(index, &request)
-      .map_err(|_| TileError::Failed)
+    file.render(index, &request).map_err(|_| TileError::Failed)
   }
 }
 
@@ -135,10 +154,44 @@ mod tests {
 
   #[test]
   fn render_before_open_is_not_open() {
-    let r = TileRenderer::default();
+    let mut r = TileRenderer::default();
     assert!(!r.has("a"));
     let region = Rect::new(0.0, 0.0, 10.0, 10.0);
     assert_eq!(r.render("a", 0, 1.0, region).unwrap_err(), TileError::NotOpen);
+  }
+
+  #[test]
+  fn pdf_file_lru_evicts_by_bytes_and_count() {
+    assert_eq!((DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS), (32 * 1024 * 1024, 6));
+    let len = shapes().len() as u64;
+    let region = Rect::new(0.0, 0.0, 10.0, 10.0);
+    // by bytes: two and a half files fit, so two stay open
+    let mut r = TileRenderer::with_budget(len * 5 / 2, 6);
+    for a in ["a", "b", "c"] {
+      assert!(r.open(a, shapes()));
+    }
+    assert!(!r.has("a") && r.has("b") && r.has("c"));
+    assert_eq!(r.render("a", 0, 1.0, region).unwrap_err(), TileError::NotOpen);
+    // a render counts as a use: "c" was used last but "b" more recently now
+    assert!(r.render("b", 0, 1.0, region).is_ok());
+    assert!(r.open("d", shapes()));
+    assert!(r.has("b") && !r.has("c") && r.has("d"));
+    // unreadable bytes stay remembered as failed and take no room
+    assert!(!r.open("x", b"not a pdf".to_vec()));
+    assert!(r.has("x") && r.has("b") && r.has("d"));
+    assert_eq!(r.render("x", 0, 1.0, region).unwrap_err(), TileError::Failed);
+    // by count
+    let mut r = TileRenderer::with_budget(u64::MAX, 2);
+    for a in ["a", "b", "c"] {
+      assert!(r.open(a, shapes()));
+    }
+    assert!(!r.has("a") && r.has("b") && r.has("c"));
+    // the newest stays open even above the budget
+    let mut r = TileRenderer::with_budget(0, 6);
+    assert!(r.open("a", shapes()));
+    assert!(r.render("a", 0, 1.0, region).is_ok());
+    assert!(r.open("b", shapes()));
+    assert!(!r.has("a") && r.has("b"));
   }
 
   #[test]

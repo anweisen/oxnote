@@ -71,6 +71,17 @@ in the notebook; opaque RGBA images on the 8-bit path). Before = `2fd4825`, same
 | `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | open 1,044.8 ms; 683.9 / 693.3 MiB RSS; `img` 58.59 MiB peak, 39.06 MiB steady; scroll p50 25.20 ms, p99 51.45 ms; fling p50 20.80 ms, p99 29.92 ms | open 1,069.4 ms; 684.5 / 696.8 MiB RSS; `img` 58.59 MiB peak, 39.06 MiB steady; scroll p50 18.89 ms, p99 51.06 ms; fling p50 20.08 ms, p99 34.29 ms | the synthetic images are shown at their full size, so the tier is the old decode size; the PDF preview pages now upload no preview |
 | `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | 1,265 ms | 1,254 ms; 5.2 / 6.5 MB JS heap; rAF p50 16.7 ms, max 33.5 ms (n=158) | web images stay synchronous until Task 7 |
 
+After Task 7 (2026-12-18; web reads asset bytes only when a page needs them and decodes images under an 8 ms/frame
+budget, PDF tile cache 48 MiB trimmed to thumbnails on page switch, open hayro files capped at 32 MiB / 6 PDFs on
+desktop and web, unused text renderers dropped, prefetch reaches ahead in the scroll direction from the fling or
+frame-to-frame velocity). Before = `f792133`, same machine and session:
+
+| Benchmark / Test | Backend / Profile | Before | After | Notes |
+|---|---|---|---|---|
+| `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | open 1,251 ms; 5.4 / 6.3 MB JS heap; wasm memory 16.3 MB after open, 17.1 MB after the walk; rAF p50 16.7 ms, p95 33.3 ms (n=155) | open 1,213-1,335 ms (2 runs); 5.2 / 6.4 MB JS heap; wasm memory 13.0 MB after open and after the walk; rAF p50 16.7 ms, p95 33.2-33.3 ms (n=157-158) | at open 1 of 6 assets read, sync status clean without reading the rest |
+| `bench -- --memory` (3 runs) | Intel iGPU Vulkan, release | upload 124-126 ms; `ink_gpu` 38.51 MiB; scroll p50 3.11-4.48 ms, p99 5.18-8.26 ms; fling p50 2.50-2.82 ms, p99 3.72-5.31 ms | upload 124-126 ms; `ink_gpu` 38.51 MiB; scroll p50 3.21-3.78 ms, p99 4.95-5.95 ms; fling p50 2.39-2.86 ms, p99 3.79-3.95 ms | the 24 MiB ink tile budget is full with the visible tiles, so prefetch adds none here |
+| `memory_and_scroll_full` (24 pages, 4 / 5 runs) | Mesa llvmpipe (`readback`), release | open 1,016-1,034 ms; RSS peak 474-639 MiB (median 497); `pdf` 9.54, `img` 41.00, `ink_gpu` 15.74 MiB; scroll p50 23.3-25.8 ms, p99 40.3-54.6 ms; fling p50 19.3-24.8 ms, p99 29.3-43.0 ms | open 1,019-1,044 ms; RSS peak 481-634 MiB (median 509); same cache bytes; scroll p50 20.2-23.6 ms, p99 37.0-56.4 ms; fling p50 19.9-25.1 ms, p99 30.2-44.4 ms | RSS is bimodal under llvmpipe (about 480 or 620 MiB) in both builds; no change outside that noise |
+
 Approach:
 - Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
   decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)

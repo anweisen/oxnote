@@ -8,6 +8,7 @@
 
 pub mod align;
 mod hayro_backend;
+mod open_files;
 pub mod signature;
 #[doc(hidden)]
 pub mod testpdf;
@@ -17,6 +18,7 @@ use oxnote_core::{Rect, Size};
 
 pub use align::{Applied, PlanEntry, ReplacePlan, align};
 pub use hayro_backend::Hayro;
+pub use open_files::{DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS, OpenFiles};
 pub use signature::{PageSignature, signature, signatures, similarity};
 
 /// Largest bitmap side and pixel count a render may produce.

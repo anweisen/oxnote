@@ -8,7 +8,7 @@ use glyphon::cosmic_text::Align;
 use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
   Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, ContentHash, FileContent, ImageContent, InkTool,
-  ListKind, Page, PageBackground, PageContext, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
+  ListKind, Page, PageBackground, PageContext, PageId, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
 
 use crate::HeaderDateFormat;
@@ -127,6 +127,8 @@ pub struct ImagePlaceholder {
 
 #[derive(Default)]
 pub struct Scene {
+  /// The page this was built from.
+  pub page: Option<PageId>,
   /// Per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same shapes in the
   /// same order with each ink stroke simplified. Ink carries its stroke links ([`crate::owners::link_strokes`]).
   /// On a tiled page level 0 holds no ink (it is in `ink`). Emptied once uploaded ([`Scene::drop_cpu_shapes`]).
@@ -456,6 +458,7 @@ impl Scene {
       tiled: false,
       levels: StrokeLevels::default(),
     };
+    b.scene.page = Some(page.id);
     b.scene.background = page.background.clone();
     b.header(page, header_date);
     // a page of ink is mostly segments: one allocation instead of doubling a buffer of 100 MB and more

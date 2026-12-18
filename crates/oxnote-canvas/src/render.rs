@@ -87,6 +87,9 @@ pub struct Renderer {
   pub pending_image_uploads: VecDeque<(ImageKey, Decoded)>,
 }
 
+/// Text renderers kept however few text batches a page has.
+const MIN_TEXT_RENDERERS: usize = 4;
+
 /// GPU memory for images loaded on demand by default: the least recently drawn beyond it are dropped.
 pub const DEFAULT_IMAGE_GPU_BUDGET: u64 = 64 * 1024 * 1024;
 
@@ -1016,7 +1019,16 @@ impl Renderer {
 
   /// Uploads full-detail tiles of `scene` in view that are missing, within the frame's budget, then evicts the least
   /// recently drawn ones over the budget. Returns whether a tile in view is still missing.
-  fn upload_ink_tiles(&mut self, device: &wgpu::Device, scene: &Scene, view: &View) -> bool {
+  /// Uploads full-detail ink tiles in view, within the per-frame upload budget; returns whether one in view is still
+  /// missing. With upload budget left, tiles in `prefetch` follow, only as far as the GPU budget left after the tiles
+  /// in view goes, so nothing in view is evicted for them.
+  fn upload_ink_tiles(
+    &mut self,
+    device: &wgpu::Device,
+    scene: &Scene,
+    view: &View,
+    prefetch: oxnote_core::Rect,
+  ) -> bool {
     let level = self.level(view);
     let Some(page) = &mut self.page else { return false };
     page.tiles.begin_frame();
@@ -1035,13 +1047,52 @@ impl Renderer {
       self.ink_upload_budget,
       missing.iter().map(|&t| scene.ink.tiles[t as usize].gpu_bytes()),
     );
+    let mut upload = missing[..n].to_vec();
+    if n == missing.len() {
+      let gpu = |t: u32| scene.ink.tiles[t as usize].gpu_bytes();
+      let mut used: u64 = (0..scene.ink.tiles.len() as u32)
+        .filter(|&t| scene.ink.tiles[t as usize].shapes > 0 && intersects(scene.ink.tiles[t as usize].bounds, cull))
+        .map(gpu)
+        .sum();
+      let mut sent: u64 = upload.iter().map(|&t| gpu(t)).sum();
+      // headless renders upload everything in view at once; what is ahead still comes a frame's budget at a time
+      let prefetch_upload = self.ink_upload_budget.min(DEFAULT_INK_UPLOAD_BUDGET);
+      let center = Point::new(
+        cull.origin.x + cull.size.width / 2.0,
+        cull.origin.y + cull.size.height / 2.0,
+      );
+      let mut near: Vec<u32> = (0..scene.ink.tiles.len() as u32)
+        .filter(|&t| {
+          let tile = &scene.ink.tiles[t as usize];
+          tile.shapes > 0 && intersects(tile.bounds, prefetch) && !intersects(tile.bounds, cull)
+        })
+        .collect();
+      let distance = |t: u32| {
+        let b = scene.ink.tiles[t as usize].bounds;
+        (b.origin.x + b.size.width / 2.0 - center.x).hypot(b.origin.y + b.size.height / 2.0 - center.y)
+      };
+      near.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+      for t in near {
+        let bytes = gpu(t);
+        if used + bytes > page.tiles.budget {
+          continue;
+        }
+        if page.tiles.touch(t) {
+          used += bytes;
+        } else if sent + bytes <= prefetch_upload {
+          used += bytes;
+          sent += bytes;
+          upload.push(t);
+        }
+      }
+    }
     let storage = if self.owners.is_some() {
       wgpu::BufferUsages::STORAGE
     } else {
       wgpu::BufferUsages::empty()
     };
     let mut shapes = Vec::new();
-    for &t in &missing[..n] {
+    for &t in &upload {
       let tile = &scene.ink.tiles[t as usize];
       tile.expand(&scene.hidden_strokes, &mut shapes);
       let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1094,6 +1145,10 @@ impl Renderer {
     self.overlay.lifted_highlighter.len = 0;
     self.lift_offset = Point::ZERO;
     self.invalidate();
+  }
+
+  pub fn text_renderers(&self) -> usize {
+    self.text.len()
   }
 
   /// Drops the uploaded page's GPU buffers and pending images; keeps `pdf_tiles` cached across page switches.
@@ -1282,6 +1337,7 @@ impl Renderer {
     pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
     images: &[Option<ImageKey>],
     pdf_missing: bool,
+    prefetch: oxnote_core::Rect,
   ) {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
@@ -1300,7 +1356,7 @@ impl Renderer {
       0,
       bytemuck::bytes_of(&self.lifted_uniforms(uniforms)),
     );
-    self.ink_missing = scene.is_some_and(|s| self.upload_ink_tiles(device, s, view));
+    self.ink_missing = scene.is_some_and(|s| self.upload_ink_tiles(device, s, view, prefetch));
     // a frame with coarse ink in place of a missing tile changes when the tile arrives
     let pdf_missing = pdf_missing || self.ink_missing;
     let key = (*view, self.generation);
@@ -1477,6 +1533,8 @@ impl Renderer {
         text_batches += 1;
       }
     }
+    // a page with many text batches leaves no renderers behind for the next
+    self.text.truncate(text_batches.max(MIN_TEXT_RENDERERS));
 
     let level = self.level(view);
     if scene.is_some() {

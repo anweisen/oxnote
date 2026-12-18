@@ -310,12 +310,16 @@ server.listen(0, async () => {
     check(onMain === 0, `no PDF tile rendered on the main thread (${onMain})`);
     const fromWorker = await page.evaluate(() => window.oxnote.tilesFromWorker());
     check(fromWorker > 0, `the worker rendered ${fromWorker} PDF tiles`);
+    const workerFetched = await page.evaluate(() => window.oxnote.assetsFetched());
+    check(workerFetched > 0, `assets read when the page needed them, also the worker's PDF (${workerFetched})`);
     const inlinePage = await start(browser, errors, "&pdf=inline");
     await pickFolder(inlinePage, notebook);
     check((await inlinePage.evaluate(() => window.oxnote.pdfMode())) === "inline", "?pdf=inline renders inline");
     const inlineShare = await zoomToPdf(inlinePage);
     const inlineTiles = await inlinePage.evaluate(() => window.oxnote.viewer().tiles_rendered_inline());
     check(inlineTiles > 0, `inline mode renders PDF tiles on the main thread (${inlineTiles})`);
+    const inlineFetched = await inlinePage.evaluate(() => window.oxnote.assetsFetched());
+    check(inlineFetched > 0, `inline mode reads the PDF when its tiles are needed (${inlineFetched} assets read)`);
     const pct = (v) => (v * 100).toFixed(2);
     check(
       workerShare > inlineShare * 0.9,
@@ -1457,8 +1461,19 @@ server.listen(0, async () => {
         ],
       });
       const openMs = Date.now() - tOpen;
+      const wasmMb = async () => (await memPage.evaluate(() => window.oxnote.wasmBytes())) / 1e6;
+      const wasmOpen = await wasmMb();
       const totalPages = await pageCount(memPage);
       check(totalPages >= 8, `multi-page memory notebook opened (${totalPages} pages in ${openMs} ms)`);
+      // assets are listed at open and read only for the pages shown
+      const nbAssets = nbFiles.filter((p) => p.startsWith("assets/")).length;
+      const fetchedAtOpen = await memPage.evaluate(() => window.oxnote.assetsFetched());
+      const openSync = JSON.parse(await memPage.evaluate(() => window.oxnote.viewer().sync_status()));
+      check(
+        fetchedAtOpen <= nbAssets && openSync.problems === 0,
+        `at open only the first page's assets are read (${fetchedAtOpen} of ${nbAssets + extraAssets.length}), ` +
+          `sync status clean without reading them: ${openSync.summary}`,
+      );
 
       let peakHeap = await heapUsed();
       for (let i = 0; i < totalPages; i++) {
@@ -1466,6 +1481,23 @@ server.listen(0, async () => {
         await settle(memPage);
         peakHeap = Math.max(peakHeap, await heapUsed());
       }
+      const fetchedAfterWalk = await memPage.evaluate(() => window.oxnote.assetsFetched());
+      const decoded = await memPage.evaluate(() => window.oxnote.viewer().images_decoded());
+      check(
+        fetchedAfterWalk >= fetchedAtOpen + 2 && decoded >= 2,
+        `the image page read and decoded its images when shown (${fetchedAfterWalk} assets read, ${decoded} decodes)`,
+      );
+      // showing the image page again decodes nothing: the decodes stay on the GPU
+      const imagesRow = await memPage.evaluate(() =>
+        [...document.querySelectorAll("#tree .page")].find((e) => e.textContent === "Mem Images")?.dataset.page,
+      );
+      await memPage.locator(`#tree .page[data-page="${imagesRow}"]`).click();
+      await settle(memPage);
+      const decodedAgain = await memPage.evaluate(() => window.oxnote.viewer().images_decoded());
+      check(decodedAgain === decoded, `an image page shown again decodes nothing (${decoded} -> ${decodedAgain})`);
+      const unsaved = await memPage.evaluate(() => window.oxnote.viewer().changed_files());
+      const saveOff = await memPage.isDisabled("#save");
+      check(unsaved.length === 0 && saveOff, `assets read while browsing are nothing to save (${unsaved.join(", ")})`);
 
       // scroll + touch fling on the first page (tall PDF + ink) while recording rAF frame deltas
       await memPage.locator('#tree .page[data-page="0"]').click();
@@ -1519,7 +1551,8 @@ server.listen(0, async () => {
       console.log(
         `  memory/scroll (${totalPages} pages): open ${openMs} ms, jsHeap peak ${(peakHeap / 1e6).toFixed(1)} MB, ` +
           `steady ${(steadyHeap / 1e6).toFixed(1)} MB, rAF p50 ${pctOf(50).toFixed(1)} ms ` +
-          `p95 ${pctOf(95).toFixed(1)} ms max ${pctOf(100).toFixed(1)} ms (n=${sorted.length})`,
+          `p95 ${pctOf(95).toFixed(1)} ms max ${pctOf(100).toFixed(1)} ms (n=${sorted.length}), ` +
+          `wasm memory ${wasmOpen.toFixed(1)} MB after open, ${(await wasmMb()).toFixed(1)} MB after the walk`,
       );
       check(
         yAfter > yBefore + 10 && sorted.length > 0 && peakHeap > 0,

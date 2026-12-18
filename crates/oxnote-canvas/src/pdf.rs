@@ -14,7 +14,9 @@ pub const MIN_BUCKET: i32 = -2;
 pub const MAX_BUCKET: i32 = 3;
 pub const THUMB_BUCKET: i32 = MIN_BUCKET;
 /// Texture memory for PDF tiles before the least recently drawn are evicted.
-pub const DEFAULT_BUDGET: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_BUDGET: u64 = 48 * 1024 * 1024;
+/// PDF tiles kept when another page is shown: sharp tiles go first, thumbnails stay for a quick return.
+pub const PAGE_SWITCH_THUMB_BUDGET: u64 = 16 * 1024 * 1024;
 
 /// Identifies one rendered tile: page `index` of PDF `asset` at `scale` (pixels per PDF point), tile column `tx` and
 /// row `ty`.
@@ -23,6 +25,7 @@ pub struct PdfTileKey {
   pub asset: AssetId,
   pub index: u32,
   scale_bits: u32,
+  bucket: i8,
   pub tx: u32,
   pub ty: u32,
 }
@@ -30,6 +33,11 @@ pub struct PdfTileKey {
 impl PdfTileKey {
   pub fn scale(&self) -> f32 {
     f32::from_bits(self.scale_bits)
+  }
+
+  /// A tile of a page's thumbnail ([`THUMB_BUCKET`]).
+  pub fn is_thumb(&self) -> bool {
+    i32::from(self.bucket) == THUMB_BUCKET
   }
 }
 
@@ -111,6 +119,7 @@ pub fn tiles(slot: &PdfSlot, bucket: i32, visible: Rect) -> Vec<(PdfTileRequest,
         asset: slot.asset,
         index: slot.index,
         scale_bits: scale.to_bits(),
+        bucket: bucket as i8,
         tx,
         ty,
       };
@@ -145,6 +154,13 @@ pub struct TileCache<T> {
   /// The host could not render these; not asked again.
   failed: HashSet<PdfTileKey>,
   requests: Vec<PdfTileRequest>,
+  /// Asked for ahead of need, after `requests`.
+  prefetch: Vec<PdfTileRequest>,
+}
+
+/// Upper bound of the texture bytes of a requested tile (the host may round its size up by a pixel).
+fn estimated_bytes(r: &PdfTileRequest) -> u64 {
+  (u64::from(r.size_px.0) + 1) * (u64::from(r.size_px.1) + 1) * 4
 }
 
 impl<T> Default for TileCache<T> {
@@ -157,6 +173,7 @@ impl<T> Default for TileCache<T> {
       pending: HashSet::new(),
       failed: HashSet::new(),
       requests: Vec::new(),
+      prefetch: Vec::new(),
     }
   }
 }
@@ -165,6 +182,7 @@ impl<T> TileCache<T> {
   pub fn begin_frame(&mut self) {
     self.frame += 1;
     self.requests.clear();
+    self.prefetch.clear();
   }
 
   /// The tile if it is uploaded (marking it used this frame), else queues a request for it.
@@ -181,6 +199,25 @@ impl<T> TileCache<T> {
     None
   }
 
+  /// A tile not drawn now but soon (near the view): kept if uploaded, else asked for after this frame's other tiles,
+  /// only if it fits into what the budget leaves after the uploaded tiles and those asked for.
+  pub fn prefetch(&mut self, request: &PdfTileRequest) {
+    let frame = self.frame;
+    if let Some(t) = self.tiles.get_mut(&request.key) {
+      t.last_frame = frame;
+      return;
+    }
+    let k = request.key;
+    let queued = || self.requests.iter().chain(&self.prefetch);
+    if self.pending.contains(&k) || self.failed.contains(&k) || queued().any(|r| r.key == k) {
+      return;
+    }
+    let wanted: u64 = queued().map(estimated_bytes).sum();
+    if self.bytes + wanted + estimated_bytes(request) <= self.budget {
+      self.prefetch.push(*request);
+    }
+  }
+
   /// The host could not render `key`; it is not asked for again.
   pub fn is_failed(&self, key: &PdfTileKey) -> bool {
     self.failed.contains(key)
@@ -190,10 +227,12 @@ impl<T> TileCache<T> {
     self.tiles.get(key).map(|t| &t.value)
   }
 
-  /// Requests of the last frame, thumbnails first; they count as pending until delivered or failed.
+  /// Requests of the last frame, thumbnails first, then those near the view; they count as pending until delivered
+  /// or failed.
   pub fn take_requests(&mut self) -> Vec<PdfTileRequest> {
     let mut out = std::mem::take(&mut self.requests);
     out.sort_by(|a, b| a.scale.total_cmp(&b.scale));
+    out.append(&mut self.prefetch);
     self.pending.extend(out.iter().map(|r| r.key));
     out
   }
@@ -237,6 +276,28 @@ impl<T> TileCache<T> {
     old.sort_by_key(|(f, _)| *f);
     for (_, k) in old {
       if self.bytes <= self.budget {
+        break;
+      }
+      if let Some(t) = self.tiles.remove(&k) {
+        self.bytes -= t.bytes;
+      }
+    }
+  }
+
+  /// Drops tiles until at most `target_bytes` stay, whatever the budget: sharp tiles first, then thumbnails, each
+  /// least recently drawn first. Nothing goes while the tiles fit.
+  pub fn trim_to_thumbnails(&mut self, target_bytes: u64) {
+    if self.bytes <= target_bytes {
+      return;
+    }
+    let mut order: Vec<(bool, u64, PdfTileKey)> = self
+      .tiles
+      .iter()
+      .map(|(k, t)| (k.is_thumb(), t.last_frame, *k))
+      .collect();
+    order.sort_by_key(|(thumb, frame, _)| (*thumb, *frame));
+    for (_, _, k) in order {
+      if self.bytes <= target_bytes {
         break;
       }
       if let Some(t) = self.tiles.remove(&k) {
@@ -344,5 +405,67 @@ mod tests {
     cache.begin_frame();
     cache.want(&reqs[0]);
     assert!(cache.take_requests().is_empty(), "failed tiles are not asked again");
+  }
+
+  #[test]
+  fn default_budget_is_48_mib() {
+    assert_eq!(DEFAULT_BUDGET, 48 * 1024 * 1024);
+    assert_eq!(TileCache::<u32>::default().budget, DEFAULT_BUDGET);
+    assert_eq!(PAGE_SWITCH_THUMB_BUDGET, 16 * 1024 * 1024);
+  }
+
+  /// Sharp tiles and thumbnails of a page, each inserted in its own frame (oldest first): sharp tiles of 100 bytes,
+  /// thumbnails of 10.
+  fn sharp_and_thumbs(cache: &mut TileCache<u32>) -> (Vec<PdfTileKey>, Vec<PdfTileKey>) {
+    let slot = a4(0.0, 0.0);
+    let sharp: Vec<_> = tiles(&slot, 1, slot.rect).into_iter().map(|(r, _)| r.key).collect();
+    let thumbs: Vec<_> = [a4(0.0, 0.0), a4(0.0, 900.0), a4(0.0, 1800.0)]
+      .iter()
+      .flat_map(|s| tiles(s, THUMB_BUCKET, s.rect))
+      .map(|(r, _)| r.key)
+      .collect();
+    assert!(sharp.len() > 2 && thumbs.len() == 3);
+    for (i, k) in thumbs.iter().chain(&sharp).enumerate() {
+      cache.begin_frame();
+      cache.insert(*k, i as u32, if thumbs.contains(k) { 10 } else { 100 });
+    }
+    (sharp, thumbs)
+  }
+
+  #[test]
+  fn trim_to_thumbnails_drops_sharp_before_thumbs() {
+    let mut cache = TileCache::<u32>::default();
+    let (sharp, thumbs) = sharp_and_thumbs(&mut cache);
+    let all = 30 + 100 * sharp.len() as u64;
+    assert_eq!(cache.bytes(), all);
+    // one sharp tile too many: the oldest goes
+    cache.trim_to_thumbnails(all - 100);
+    assert_eq!(cache.bytes(), all - 100);
+    assert!(cache.get(&sharp[0]).is_none(), "the oldest sharp tile goes first");
+    assert!(thumbs.iter().all(|k| cache.get(k).is_some()));
+    // every sharp tile goes before any thumbnail
+    cache.trim_to_thumbnails(25);
+    assert!(sharp.iter().all(|k| cache.get(k).is_none()));
+    assert_eq!(cache.bytes(), 20, "then the oldest thumbnail");
+    assert!(cache.get(&thumbs[0]).is_none() && cache.get(&thumbs[2]).is_some());
+    cache.trim_to_thumbnails(0);
+    assert_eq!(cache.bytes(), 0);
+  }
+
+  #[test]
+  fn trim_to_thumbnails_is_noop_below_target_even_when_budget_is_zero() {
+    let mut cache = TileCache::<u32> {
+      budget: 0,
+      ..Default::default()
+    };
+    let (sharp, thumbs) = sharp_and_thumbs(&mut cache);
+    let all = cache.bytes();
+    cache.trim_to_thumbnails(all);
+    assert_eq!(
+      cache.bytes(),
+      all,
+      "within the target nothing goes, whatever the budget"
+    );
+    assert!(sharp.iter().chain(&thumbs).all(|k| cache.get(k).is_some()));
   }
 }
