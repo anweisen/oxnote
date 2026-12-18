@@ -61,6 +61,16 @@ same machine and session:
 | `latency_full` (20 000 strokes) | Mesa llvmpipe, release | write p50/p95 11.64/17.14 ms, lasso 12.06/17.66 ms, drag 18.78/25.10 ms | write 11.54/16.37 ms, lasso 11.21/15.77 ms, drag 17.65/25.24 ms | M10 latency unchanged |
 | `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | 1,240 ms; 5.2 / 6.5 MB JS heap | 1,265 ms; 5.2 / 6.5 MB JS heap; rAF p50 16.7 ms, max 33.4 ms (n=157) | |
 
+After Task 6 (2026-12-18; desktop decodes images off the UI thread as they come into view, at the displayed tier,
+into a 64 MiB GPU LRU with 8 MiB/frame uploads; thumbnails in a 16 MiB CPU LRU; PDF previews skipped while the PDF is
+in the notebook; opaque RGBA images on the 8-bit path). Before = `2fd4825`, same machine and session:
+
+| Benchmark / Test | Backend / Profile | Before | After | Notes |
+|---|---|---|---|---|
+| `bench -- --memory` (3 runs) | Intel iGPU Vulkan, release | upload 123 ms; `ink_gpu` 38.51 MiB; scroll p50 2.50-4.48 ms, p99 4.26-8.55 ms; fling p50 2.39-2.48 ms, p99 3.36-4.46 ms | upload 124-125 ms; `ink_gpu` 38.51 MiB; scroll p50 2.56-3.76 ms, p99 4.35-6.35 ms; fling p50 2.39-2.47 ms, p99 3.75-4.38 ms | no images in this bench: unchanged |
+| `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | open 1,044.8 ms; 683.9 / 693.3 MiB RSS; `img` 58.59 MiB peak, 39.06 MiB steady; scroll p50 25.20 ms, p99 51.45 ms; fling p50 20.80 ms, p99 29.92 ms | open 1,069.4 ms; 684.5 / 696.8 MiB RSS; `img` 58.59 MiB peak, 39.06 MiB steady; scroll p50 18.89 ms, p99 51.06 ms; fling p50 20.08 ms, p99 34.29 ms | the synthetic images are shown at their full size, so the tier is the old decode size; the PDF preview pages now upload no preview |
+| `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | 1,265 ms | 1,254 ms; 5.2 / 6.5 MB JS heap; rAF p50 16.7 ms, max 33.5 ms (n=158) | web images stay synchronous until Task 7 |
+
 Approach:
 - Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
   decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)

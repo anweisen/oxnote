@@ -22,21 +22,25 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, Point, Rect, Size, Stroke,
-  StrokeId, TextItem,
+  AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PdfPageContent, Point, Rect,
+  Size, Stroke, StrokeId, TextItem,
 };
 
 pub use header::{HeaderDate, HeaderDateFormat, format_header_date};
-pub use images::{MAX_IMAGE_PIXELS, MAX_TEXTURE_SIDE, image_size};
+pub use images::{
+  DEFAULT_IMAGE_CPU_BUDGET, Decoded, IMAGE_THUMB_SIDE, IMAGE_TIERS, ImageCpuCache, ImageKey, MAX_IMAGE_PIXELS,
+  MAX_TEXTURE_SIDE, image_size, tier_side_for,
+};
 pub use nav::Navigator;
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use scene::resolve_origins;
 pub use view::{PX_PER_PT, View, start_origin};
 
 use crate::fonts::Fonts;
-use crate::images::Decoded;
+pub use render::DEFAULT_IMAGE_GPU_BUDGET;
+
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
-use crate::render::{Renderer, log_error};
+use crate::render::{ImageMark, Renderer, log_error};
 use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
 use crate::shape::Shape;
 
@@ -52,6 +56,12 @@ pub struct CanvasOptions {
   /// Formats the page header's created date. Hosts that know the user's locale and time zone set it; the default is
   /// [`format_header_date`] (English, UTC).
   pub header_date: HeaderDateFormat,
+  /// Leave out a PDF page's preview image when its PDF is in the notebook: the page draws from PDF tiles
+  /// ([`Canvas::take_pdf_requests`]). A preview is drawn while the PDF is missing (still syncing).
+  pub prefer_pdf_tiles: bool,
+  /// Decode no images while preparing a page: they load as they come into view, decoded by the host
+  /// ([`Canvas::take_image_requests`]). Off, every image of a page is decoded when it is prepared.
+  pub async_images: bool,
 }
 
 impl Default for CanvasOptions {
@@ -59,16 +69,36 @@ impl Default for CanvasOptions {
     Self {
       system_fonts: !cfg!(target_arch = "wasm32"),
       header_date: format_header_date,
+      prefer_pdf_tiles: true,
+      async_images: false,
     }
   }
+}
+
+/// An image the canvas wants decoded ([`Canvas::take_image_requests`]): the asset with content `key.hash`, at most
+/// `key.max_side` pixels on its longer side, with [`decode_image`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageRequest {
+  pub key: ImageKey,
+  pub asset: AssetId,
+  /// 0 visible thumbnail, 1 visible sharp, 2 thumbnail near the view, 3 sharp near the view.
+  pub priority: u8,
+  /// The `srgb` argument of [`decode_image`]: whether the canvas renders to an sRGB target.
+  pub srgb: bool,
+}
+
+/// Decodes an image for [`Canvas::set_image`]: downscaled to fit `max_side`, premultiplied, with mips; `srgb` as
+/// in [`ImageRequest::srgb`]. `None` if the bytes are not an image this build reads.
+pub fn decode_image(bytes: &[u8], max_side: u32, srgb: bool) -> Option<Decoded> {
+  images::decode(bytes, max_side, srgb)
 }
 
 /// Images are decoded at most this many pixels per point of the size they are shown at: sharp up to about 150 % zoom on
 /// a 2x display, and a 24 MP photo shown 400 pt wide costs 1600 px instead of 4096.
 pub const DECODE_PX_PER_PT: f32 = 4.0;
 
-/// Image texture bytes a frame uploads by default: about 10 ms of copying on a laptop iGPU.
-pub const DEFAULT_UPLOAD_BUDGET: u64 = 32 * 1024 * 1024;
+/// Image texture bytes a frame uploads by default: a few ms of copying on a laptop iGPU.
+pub const DEFAULT_UPLOAD_BUDGET: u64 = 8 * 1024 * 1024;
 
 pub struct Canvas {
   renderer: Renderer,
@@ -89,8 +119,33 @@ pub struct Canvas {
   upload_budget: u64,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
-  /// Decoded images of the last page `set_page` prepared.
-  images: ImageCache,
+  /// Decoded images `set_page` prepared lately.
+  images: ImageCpuCache,
+  /// Images loaded on demand ([`CanvasOptions::async_images`]).
+  loads: ImageLoads,
+}
+
+/// Bookkeeping of images loaded on demand.
+#[derive(Default)]
+struct ImageLoads {
+  /// Asked for and not uploaded yet.
+  requested: HashSet<ImageKey>,
+  /// Not readable: drawn as missing, never asked for again.
+  failed: HashSet<ContentHash>,
+  requests: Vec<ImageRequest>,
+}
+
+impl ImageLoads {
+  fn request(&mut self, key: ImageKey, asset: AssetId, priority: u8, srgb: bool) {
+    if self.requested.insert(key) {
+      self.requests.push(ImageRequest {
+        key,
+        asset,
+        priority,
+        srgb,
+      });
+    }
+  }
 }
 
 struct Added {
@@ -127,6 +182,8 @@ impl Canvas {
         srgb: format.is_srgb(),
         header_date: options.header_date,
         ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+        prefer_pdf_tiles: options.prefer_pdf_tiles,
+        async_images: options.async_images,
       },
       scene: None,
       added: Vec::new(),
@@ -135,7 +192,8 @@ impl Canvas {
       lifted_current: HashMap::new(),
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
-      images: ImageCache::default(),
+      images: ImageCpuCache::default(),
+      loads: ImageLoads::default(),
     }
   }
 
@@ -163,7 +221,7 @@ impl Canvas {
     PagePreparer {
       fonts: self.fonts.fork(),
       prep: self.prep,
-      images: ImageCache::default(),
+      images: ImageCpuCache::default(),
     }
   }
 
@@ -391,7 +449,48 @@ impl Canvas {
   /// nothing), or the last frame drew ink of a tile still to upload at a coarser level. Hosts keep requesting frames
   /// while this is true.
   pub fn is_loading(&self) -> bool {
-    self.renderer.images_pending() || self.renderer.ink_missing()
+    self.renderer.images_pending() || !self.renderer.pending_image_uploads.is_empty() || self.renderer.ink_missing()
+  }
+
+  /// Images loaded on demand ([`CanvasOptions::async_images`]) the last `render` wanted, visible thumbnails first.
+  /// Decode each with [`decode_image`] off the UI thread and hand it back with [`Canvas::set_image`] (or
+  /// [`Canvas::image_unavailable`], [`Canvas::image_failed`]), then ask for a redraw; requests taken are not
+  /// repeated. Until then an image draws a smaller decode of it or a placeholder box, and [`Canvas::is_loading`]
+  /// stays false.
+  pub fn take_image_requests(&mut self) -> Vec<ImageRequest> {
+    let mut out = std::mem::take(&mut self.loads.requests);
+    out.sort_by_key(|r| r.priority);
+    out
+  }
+
+  /// A decoded image for a request: uploaded in the next frames, a few MB per frame.
+  pub fn set_image(&mut self, key: ImageKey, decoded: Decoded) {
+    if self.loads.failed.contains(&key.hash) || self.renderer.image_gpu.contains(&key) {
+      self.loads.requested.remove(&key);
+      return;
+    }
+    self.renderer.pending_image_uploads.push_back((key, decoded));
+    self.renderer.invalidate();
+  }
+
+  /// The image's bytes are not there yet (a sync client is still delivering them): asked for again in a later
+  /// frame.
+  pub fn image_unavailable(&mut self, key: ImageKey) {
+    self.loads.requested.remove(&key);
+    self.renderer.invalidate();
+  }
+
+  /// The image cannot be decoded: it draws as a missing image and is not asked for again.
+  pub fn image_failed(&mut self, key: ImageKey) {
+    self.loads.requested.remove(&key);
+    self.loads.failed.insert(key.hash);
+    self.renderer.invalidate();
+  }
+
+  /// GPU memory for images loaded on demand; the least recently drawn beyond it are dropped. Default
+  /// [`DEFAULT_IMAGE_GPU_BUDGET`].
+  pub fn set_image_budget(&mut self, bytes: u64) {
+    self.renderer.image_gpu.budget = bytes;
   }
 
   /// GPU memory for full-detail ink tiles of huge pages ([`ink_tiles`]); tiles drawn in the current frame stay even
@@ -506,10 +605,11 @@ impl Canvas {
         .images
         .iter()
         .filter(|q| render::intersects(q.rect, visible))
-        .map(|q| q.texture)
+        .filter_map(|q| q.texture)
         .collect();
       self.renderer.upload_images(device, queue, self.upload_budget, &first);
     }
+    let (image_draws, images_missing) = self.load_images(device, queue, view);
     let tiles = &mut self.renderer.pdf_tiles;
     tiles.begin_frame();
     let mut draws = Vec::new();
@@ -556,9 +656,76 @@ impl Canvas {
       self.scene.as_ref(),
       &mut self.fonts,
       &draws,
-      pdf_missing,
+      &image_draws,
+      pdf_missing || images_missing,
     );
     self.renderer.pdf_tiles.evict();
+    self.renderer.image_gpu.evict();
+  }
+
+  /// Uploads delivered on-demand images, then picks the decode each one in view draws and asks for what is missing
+  /// in view or near it. Returns the decode per `Scene::images` entry and whether a visible image is still to come.
+  fn load_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &View) -> (Vec<Option<ImageKey>>, bool) {
+    for key in self.renderer.upload_delivered(device, queue, self.upload_budget) {
+      self.loads.requested.remove(&key);
+    }
+    let Some(scene) = &self.scene else {
+      return (Vec::new(), false);
+    };
+    if scene.images.iter().all(|q| q.texture.is_some()) {
+      return (Vec::new(), false);
+    }
+    let gpu = &mut self.renderer.image_gpu;
+    gpu.begin_frame();
+    let visible = view.visible();
+    let (dx, dy) = (visible.size.width * 0.25, visible.size.height * 0.25);
+    let near = Rect::new(
+      visible.origin.x - dx,
+      visible.origin.y - dy,
+      visible.size.width + 2.0 * dx,
+      visible.size.height + 2.0 * dy,
+    );
+    let k = view.px_per_pt();
+    let mut draws = vec![None; scene.images.len()];
+    let mut marks = Vec::new();
+    let mut missing = false;
+    for (i, q) in scene.images.iter().enumerate() {
+      if q.texture.is_some() || !render::intersects(q.rect, near) {
+        continue;
+      }
+      let shown = render::intersects(q.rect, visible);
+      let mark = if self.loads.failed.contains(&q.hash) {
+        ImageMark::Failed
+      } else if q.pending_size {
+        ImageMark::Loading
+      } else {
+        let side = tier_side_for(q.rect.size.width.max(q.rect.size.height) * k, q.max_side);
+        let resident = gpu.best(&q.hash, side, shown);
+        if resident.is_none_or(|r| r.max_side < side) {
+          missing |= shown;
+          let thumb = IMAGE_THUMB_SIDE.min(side);
+          let (first, later) = if shown { (0, 1) } else { (2, 3) };
+          let key = |max_side| ImageKey { hash: q.hash, max_side };
+          if resident.is_none() && thumb < side && !gpu.contains(&key(thumb)) {
+            self.loads.request(key(thumb), q.asset, first, self.prep.srgb);
+          }
+          if !gpu.contains(&key(side)) {
+            self.loads.request(key(side), q.asset, later, self.prep.srgb);
+          }
+        }
+        draws[i] = resident.filter(|_| shown);
+        if resident.is_some() {
+          ImageMark::Hidden
+        } else {
+          ImageMark::Loading
+        }
+      };
+      if shown {
+        marks.push((i, mark));
+      }
+    }
+    self.renderer.mark_images(queue, scene, &marks);
+    (draws, missing)
   }
 
   /// PDF tiles the last `render` was missing, thumbnails first. Render each with the host's PDF library
@@ -625,7 +792,7 @@ impl Canvas {
 pub struct PagePreparer {
   fonts: Fonts,
   prep: Prep,
-  images: ImageCache,
+  images: ImageCpuCache,
 }
 
 impl PagePreparer {
@@ -634,11 +801,6 @@ impl PagePreparer {
     prepare(&mut self.fonts, self.prep, page, context, assets, &mut self.images)
   }
 }
-
-/// Decoded images (or failed decodes) of the last prepared page by content and decode size. Assets are immutable
-/// files named by their hash, so a hit is always current; what the next page does not use is dropped.
-#[derive(Default)]
-struct ImageCache(HashMap<(ContentHash, u32), Option<Decoded>>);
 
 /// A page ready for [`Canvas::set_prepared`]: decoded images and laid-out content, no GPU resources.
 pub struct PreparedPage {
@@ -667,6 +829,8 @@ struct Prep {
   srgb: bool,
   header_date: HeaderDateFormat,
   ink_tile_threshold: usize,
+  prefer_pdf_tiles: bool,
+  async_images: bool,
 }
 
 fn prepare(
@@ -675,51 +839,106 @@ fn prepare(
   page: &Page,
   context: &dyn PageContext,
   assets: &dyn AssetSource,
-  cache: &mut ImageCache,
+  cache: &mut ImageCpuCache,
 ) -> PreparedPage {
+  // a preview stands in for the PDF page until its tiles arrive: not needed while the PDF is here, nor for a page
+  // hidden by a replace or delete
+  let keep_preview = |p: &PdfPageContent| {
+    !context.is_pdf_page_removed(p.page)
+      && (!prep.prefer_pdf_tiles
+        || context
+          .resolve_pdf_page(p.page)
+          .and_then(|(doc, _)| context.asset(doc.asset))
+          .is_none_or(|a| !assets.has_asset(&a.hash)))
+  };
   // per asset the largest side it is shown at; `None` once any use has no known size
   let mut shown: Vec<(AssetId, Option<f32>)> = Vec::new();
-  for (id, side) in image_assets(page) {
+  for (id, side) in image_assets(page, &keep_preview) {
     match shown.iter_mut().find(|(a, _)| *a == id) {
       Some((_, s)) => *s = s.zip(side).map(|(a, b)| a.max(b)),
       None => shown.push((id, side)),
     }
   }
-  let mut used = Vec::new();
-  let mut kept = HashMap::new();
-  let mut sources = Vec::new();
-  let mut source_keys = Vec::new();
-  for (id, side) in shown {
-    let Some(asset) = context.asset(id) else { continue };
-    let cap = side.map_or(prep.max_side, |s| {
+  let cap = |side: Option<f32>| {
+    side.map_or(prep.max_side, |s| {
       ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, prep.max_side)
-    });
-    let key = (asset.hash, cap);
-    if let Some(d) = cache.0.remove(&key) {
-      kept.insert(key, d);
-    } else if !kept.contains_key(&key) && !source_keys.contains(&key) {
-      let Some(bytes) = assets.asset_bytes(&asset.hash) else {
-        continue;
-      };
-      sources.push((id, bytes, cap));
-      source_keys.push(key);
-    }
-    used.push((id, key));
-  }
-  kept.extend(source_keys.into_iter().zip(decode_all(&sources, prep.srgb)));
-  cache.0 = kept;
-  let mut decoded = Vec::new();
+    })
+  };
   let mut infos = HashMap::new();
-  for (id, key) in used {
-    let Some(Some(d)) = cache.0.get(&key) else { continue };
-    infos.insert(
-      id,
-      ImageInfo {
-        texture: decoded.len(),
-        size_px: d.source_size,
-      },
-    );
-    decoded.push(d.clone());
+  let mut decoded = Vec::new();
+  if prep.async_images {
+    for (id, side) in shown {
+      let Some(asset) = context.asset(id) else { continue };
+      // the pixel size is read from the header only where no size is stored
+      let size_px = match side {
+        Some(_) if assets.has_asset(&asset.hash) => None,
+        Some(_) => continue,
+        None => match assets.asset_bytes(&asset.hash) {
+          // not an image: drawn as missing, like a failed decode
+          Some(bytes) => match images::image_size(&bytes) {
+            Some(s) => Some(s),
+            None => continue,
+          },
+          None if assets.has_asset(&asset.hash) => None,
+          None => continue,
+        },
+      };
+      let info = ImageInfo {
+        texture: None,
+        asset: id,
+        hash: asset.hash,
+        max_side: cap(side),
+        size_px,
+        pending_size: side.is_none() && size_px.is_none(),
+      };
+      infos.insert(id, info);
+    }
+  } else {
+    let mut found: HashMap<ImageKey, Option<Decoded>> = HashMap::new();
+    let mut used = Vec::new();
+    let mut sources = Vec::new();
+    let mut source_keys = Vec::new();
+    for (id, side) in shown {
+      let Some(asset) = context.asset(id) else { continue };
+      let key = ImageKey {
+        hash: asset.hash,
+        max_side: cap(side),
+      };
+      if !found.contains_key(&key) && !source_keys.contains(&key) {
+        match cache.get(&key) {
+          Some(d) => {
+            found.insert(key, d);
+          }
+          None => {
+            let Some(bytes) = assets.asset_bytes(&asset.hash) else {
+              continue;
+            };
+            sources.push((id, bytes, key.max_side));
+            source_keys.push(key);
+          }
+        }
+      }
+      used.push((id, key));
+    }
+    for (key, d) in source_keys.into_iter().zip(decode_all(&sources, prep.srgb)) {
+      cache.insert(key, d.clone());
+      found.insert(key, d);
+    }
+    for (id, key) in used {
+      let Some(Some(d)) = found.get(&key) else { continue };
+      infos.insert(
+        id,
+        ImageInfo {
+          texture: Some(decoded.len()),
+          asset: id,
+          hash: key.hash,
+          max_side: key.max_side,
+          size_px: Some(d.source_size),
+          pending_size: false,
+        },
+      );
+      decoded.push(d.clone());
+    }
   }
   let scene = Scene::build(page, context, fonts, &infos, prep.header_date, prep.ink_tile_threshold);
   PreparedPage {
@@ -775,7 +994,7 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>, u32)], srgb: bool) -> Vec<Opti
 /// Every asset of a page that is drawn as an image: image blocks, inline images, PDF page previews.
 /// Every image asset of a page with the longest side it is shown at in points, if known: the image's or the block's
 /// size, inline images at most the wrap width of their text block (as the scene lays them out).
-fn image_assets(page: &Page) -> Vec<(AssetId, Option<f32>)> {
+fn image_assets(page: &Page, keep_preview: &dyn Fn(&PdfPageContent) -> bool) -> Vec<(AssetId, Option<f32>)> {
   let longest = |s: Option<Size>| {
     s.filter(|s| s.width > 0.0 && s.height > 0.0)
       .map(|s| s.width.max(s.height))
@@ -784,7 +1003,7 @@ fn image_assets(page: &Page) -> Vec<(AssetId, Option<f32>)> {
   for block in &page.blocks {
     match &block.content {
       BlockContent::Image(i) => out.extend(i.asset.map(|a| (a, longest(i.size.or(block.size))))),
-      BlockContent::PdfPage(p) => out.extend(p.preview.map(|a| (a, longest(p.size.or(block.size))))),
+      BlockContent::PdfPage(p) if keep_preview(p) => out.extend(p.preview.map(|a| (a, longest(p.size.or(block.size))))),
       BlockContent::Text(t) => {
         let wrap = block.size.map(|s| s.width).filter(|w| *w > 0.0);
         t.walk(&mut |item| {
@@ -799,7 +1018,7 @@ fn image_assets(page: &Page) -> Vec<(AssetId, Option<f32>)> {
           }
         })
       }
-      BlockContent::Ink(_) | BlockContent::File(_) => {}
+      BlockContent::Ink(_) | BlockContent::File(_) | BlockContent::PdfPage(_) => {}
     }
   }
   out
@@ -812,10 +1031,10 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
   let budget = std::mem::replace(&mut canvas.upload_budget, u64::MAX);
   let first = HashSet::new();
   while canvas.renderer.upload_images(device, queue, u64::MAX, &first) {}
-  canvas.upload_budget = budget;
   let ink = std::mem::replace(&mut canvas.renderer.ink_upload_budget, u64::MAX);
   let out = readback(device, queue, canvas, view);
   canvas.renderer.ink_upload_budget = ink;
+  canvas.upload_budget = budget;
   out
 }
 
@@ -941,7 +1160,7 @@ mod decode_cap_tests {
     );
     text.size = Some(Size::new(200.0, 0.0));
     page.blocks.push(text);
-    let got = image_assets(&page);
+    let got = image_assets(&page, &|_| true);
     // a sized block; an inline image shrunk to its text block's width; an image of unknown size is not capped
     assert_eq!(got, vec![(a, Some(100.0)), (c, None), (b, Some(200.0))]);
   }
@@ -982,7 +1201,7 @@ mod tests {
 
   fn prepare_with(
     fonts: &mut Fonts,
-    cache: &mut ImageCache,
+    cache: &mut ImageCpuCache,
     page: &Page,
     nb: &Notebook,
     store: &MemoryAssetStore,
@@ -992,6 +1211,8 @@ mod tests {
       srgb: true,
       header_date: format_header_date,
       ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+      prefer_pdf_tiles: true,
+      async_images: false,
     };
     prepare(fonts, prep, page, nb, store, cache)
   }
@@ -1001,18 +1222,29 @@ mod tests {
     let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
     let page = image_page(&mut nb, &mut store, 8);
     let other = image_page(&mut nb, &mut store, 9);
-    let (mut fonts, mut cache) = (Fonts::new(false), ImageCache::default());
-    let first = prepare_with(&mut fonts, &mut cache, &page, &nb, &store);
-    let again = prepare_with(&mut fonts, &mut cache, &page, &nb, &store);
+    let fonts = &mut Fonts::new(false);
+    let mut cache = ImageCpuCache::default();
+    let first = prepare_with(fonts, &mut cache, &page, &nb, &store);
+    let again = prepare_with(fonts, &mut cache, &page, &nb, &store);
     assert_eq!(first.decoded.len(), 1);
     assert!(
       Arc::ptr_eq(&first.decoded[0].levels, &again.decoded[0].levels),
       "decoded once"
     );
-    let switched = prepare_with(&mut fonts, &mut cache, &other, &nb, &store);
+    let switched = prepare_with(fonts, &mut cache, &other, &nb, &store);
     assert_eq!(switched.decoded[0].source_size, (9, 9));
-    assert_eq!(cache.0.len(), 1, "images of the previous page are dropped");
-    let back = prepare_with(&mut fonts, &mut cache, &page, &nb, &store);
+    let back = prepare_with(fonts, &mut cache, &page, &nb, &store);
+    assert!(
+      Arc::ptr_eq(&first.decoded[0].levels, &back.decoded[0].levels),
+      "kept within the budget"
+    );
+    // the cache holds what fits its budget: here one page's image
+    let one = first.decoded[0].bytes().max(switched.decoded[0].bytes());
+    let mut small = ImageCpuCache::new(one);
+    let first = prepare_with(fonts, &mut small, &page, &nb, &store);
+    prepare_with(fonts, &mut small, &other, &nb, &store);
+    assert!(small.bytes() <= one);
+    let back = prepare_with(fonts, &mut small, &page, &nb, &store);
     assert!(!Arc::ptr_eq(&first.decoded[0].levels, &back.decoded[0].levels));
     assert_eq!(back.decoded[0].levels[0], first.decoded[0].levels[0]);
   }

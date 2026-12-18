@@ -1,8 +1,10 @@
 //! Image decoding for textures: decode, downscale above the texture limit, build a mip chain.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use image::{GenericImageView, ImageBuffer, Pixel, Rgba, RgbaImage};
+use oxnote_core::ContentHash;
 
 /// Largest texture side; bigger images are downscaled on load.
 pub const MAX_TEXTURE_SIDE: u32 = 4096;
@@ -14,12 +16,154 @@ pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 /// decodes fail before they start (64 Mpx of RGBA8; 16-bit images over 32 Mpx).
 const WASM_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
+/// Longest sides images loaded on demand are decoded at: the smallest one at least as large as shown.
+pub const IMAGE_TIERS: [u32; 5] = [256, 512, 1024, 2048, 4096];
+
+/// Side of the thumbnail an image loaded on demand shows until its sharp tier arrives.
+pub const IMAGE_THUMB_SIDE: u32 = IMAGE_TIERS[0];
+
+/// Decoded pixels a host keeps for images it may hand to the canvas again (mainly thumbnails).
+pub const DEFAULT_IMAGE_CPU_BUDGET: u64 = 16 * 1024 * 1024;
+
+/// Images over this many pixels decode at most [`LARGE_DECODES`] at a time, so a page of photos does not hold eight
+/// full-size decode buffers at once.
+const LARGE_DECODE_PIXELS: u64 = 4 * 1024 * 1024;
+const LARGE_DECODES: usize = 2;
+
 #[derive(Clone)]
 pub struct Decoded {
   /// Size of the source image in pixels before any downscale.
   pub source_size: (u32, u32),
   /// Mip levels, the first one at most `max_side` on each side; shared with the decode cache.
   pub levels: Arc<Vec<RgbaImage>>,
+}
+
+impl Decoded {
+  /// RGBA bytes of all levels.
+  pub fn bytes(&self) -> u64 {
+    self.levels.iter().map(|l| l.as_raw().len() as u64).sum()
+  }
+}
+
+/// An image decoded to fit `max_side`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ImageKey {
+  pub hash: ContentHash,
+  pub max_side: u32,
+}
+
+/// The decode side for an image shown `displayed_px` device pixels long: the next tier up, at most `max_side`.
+pub fn tier_side_for(displayed_px: f32, max_side: u32) -> u32 {
+  let want = if displayed_px.is_finite() {
+    displayed_px.max(0.0).ceil()
+  } else {
+    0.0
+  };
+  let tier = IMAGE_TIERS
+    .iter()
+    .copied()
+    .find(|&t| t as f32 >= want)
+    .unwrap_or(IMAGE_TIERS[IMAGE_TIERS.len() - 1]);
+  tier.min(max_side.max(1))
+}
+
+/// Decoded images (and failed decodes) by key, least recently used dropped beyond a byte budget.
+pub struct ImageCpuCache {
+  budget: u64,
+  bytes: u64,
+  tick: u64,
+  entries: HashMap<ImageKey, CpuEntry>,
+}
+
+struct CpuEntry {
+  decoded: Option<Decoded>,
+  bytes: u64,
+  used: u64,
+}
+
+/// Failed decodes cost no bytes; this caps how many are remembered.
+const MAX_CPU_ENTRIES: usize = 4096;
+
+impl Default for ImageCpuCache {
+  fn default() -> Self {
+    Self::new(DEFAULT_IMAGE_CPU_BUDGET)
+  }
+}
+
+impl ImageCpuCache {
+  pub fn new(budget: u64) -> Self {
+    Self {
+      budget,
+      bytes: 0,
+      tick: 0,
+      entries: HashMap::new(),
+    }
+  }
+
+  /// `Some(None)` for a decode that failed.
+  pub fn get(&mut self, key: &ImageKey) -> Option<Option<Decoded>> {
+    self.tick += 1;
+    let e = self.entries.get_mut(key)?;
+    e.used = self.tick;
+    Some(e.decoded.clone())
+  }
+
+  /// Keeps `decoded` unless it alone is over the budget.
+  pub fn insert(&mut self, key: ImageKey, decoded: Option<Decoded>) {
+    if let Some(old) = self.entries.remove(&key) {
+      self.bytes -= old.bytes;
+    }
+    let bytes = decoded.as_ref().map_or(0, Decoded::bytes);
+    if bytes > self.budget {
+      return;
+    }
+    self.tick += 1;
+    self.bytes += bytes;
+    let used = self.tick;
+    self.entries.insert(key, CpuEntry { decoded, bytes, used });
+    while self.bytes > self.budget || self.entries.len() > MAX_CPU_ENTRIES {
+      let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k) else {
+        break;
+      };
+      let e = self.entries.remove(&oldest).expect("present");
+      self.bytes -= e.bytes;
+    }
+  }
+
+  pub fn bytes(&self) -> u64 {
+    self.bytes
+  }
+}
+
+/// A slot among the [`LARGE_DECODES`] decodes of large images running at once; held until dropped.
+struct LargeDecode(bool);
+
+static LARGE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl LargeDecode {
+  /// Waits for a free slot when `pixels` is over [`LARGE_DECODE_PIXELS`]; never on wasm32 (one thread).
+  fn begin(pixels: u64) -> Self {
+    if pixels <= LARGE_DECODE_PIXELS || cfg!(target_arch = "wasm32") {
+      return Self(false);
+    }
+    let (busy, free) = &LARGE;
+    let mut n = busy.lock().unwrap_or_else(|e| e.into_inner());
+    while *n >= LARGE_DECODES {
+      n = free.wait(n).unwrap_or_else(|e| e.into_inner());
+    }
+    *n += 1;
+    Self(true)
+  }
+}
+
+impl Drop for LargeDecode {
+  fn drop(&mut self) {
+    if self.0 {
+      let (busy, free) = &LARGE;
+      *busy.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+      free.notify_one();
+    }
+  }
 }
 
 /// Limits for [`decode`] where memory is short: images over `pixels` are not decoded, the decoder allocates at most
@@ -47,6 +191,7 @@ pub fn decode(bytes: &[u8], max_side: u32, srgb: bool) -> Option<Decoded> {
 }
 
 fn decode_limited(bytes: &[u8], max_side: u32, srgb: bool, limits: Option<Limits>) -> Option<Decoded> {
+  let _slot = LargeDecode::begin(image_size(bytes).map_or(0, |(w, h)| u64::from(w) * u64::from(h)));
   let img = match limits {
     None => image::load_from_memory(bytes).ok()?,
     Some(l) => {
@@ -68,15 +213,18 @@ fn decode_limited(bytes: &[u8], max_side: u32, srgb: bool, limits: Option<Limits
     return None;
   }
   let (w, h) = fit(source_size, max_side.max(1));
-  let alpha = img.color().has_alpha();
+  let has_alpha = img.color().has_alpha();
   let mut base = img.into_rgba8();
+  // an opaque image with an alpha channel (most screenshots and printouts) takes the 8-bit path like RGB
+  let alpha = has_alpha && base.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] < 255);
   // area averaging: several times faster than a filtered resize on camera photos, and as good for downscaling
   let levels = if alpha && srgb {
     let mut lin = to_linear(&base);
+    drop(base);
     if (w, h) != source_size {
       lin = image::imageops::thumbnail(&lin, w, h);
     }
-    mips(lin).iter().map(to_srgb).collect()
+    srgb_mips(lin)
   } else {
     if alpha {
       premultiply(&mut base);
@@ -173,6 +321,19 @@ pub fn fit(size: (u32, u32), max: u32) -> (u32, u32) {
     ((w as f64 * f).round() as u32).clamp(1, max),
     ((h as f64 * f).round() as u32).clamp(1, max),
   )
+}
+
+/// The mip chain of linear `cur` as sRGB levels, one 16-bit level in memory at a time.
+fn srgb_mips(mut cur: Rgba16) -> Vec<RgbaImage> {
+  let mut out = Vec::new();
+  loop {
+    out.push(to_srgb(&cur));
+    if cur.dimensions() == (1, 1) {
+      break;
+    }
+    cur = half(&cur);
+  }
+  out
 }
 
 fn mips<S: Channel>(base: ImageBuffer<Rgba<S>, Vec<S>>) -> Vec<ImageBuffer<Rgba<S>, Vec<S>>>
@@ -314,5 +475,112 @@ mod tests {
     assert_eq!(px(&lin), [188, 93, 0, 128]);
     let opaque = RgbaImage::from_fn(16, 1, |x, _| image::Rgba([x as u8 * 17, 3, 250, 255]));
     assert_eq!(to_srgb(&to_linear(&opaque)), opaque, "round trip is lossless");
+  }
+  fn png(img: &RgbaImage) -> Vec<u8> {
+    let mut out = Vec::new();
+    img
+      .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+      .unwrap();
+    out
+  }
+
+  #[test]
+  fn opaque_rgba_png_takes_fast_path_losslessly() {
+    let img = RgbaImage::from_fn(37, 23, |x, y| {
+      image::Rgba([(x * 7) as u8, (y * 11) as u8, (x * y) as u8, 255])
+    });
+    let rgba = png(&img);
+    let rgb = {
+      let mut out = Vec::new();
+      image::DynamicImage::ImageRgba8(img.clone())
+        .to_rgb8()
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+      out
+    };
+    // unscaled level 0: what the linear path gives, which for opaque pixels is the source
+    let d = decode(&rgba, MAX_TEXTURE_SIDE, true).unwrap();
+    assert_eq!(d.levels[0], to_srgb(&to_linear(&img)));
+    assert_eq!(d.levels[0], img);
+    // every downscale and mip level: what an opaque RGB PNG gives
+    for side in [MAX_TEXTURE_SIDE, 30, 16, 5] {
+      let (a, b) = (decode(&rgba, side, true).unwrap(), decode(&rgb, side, true).unwrap());
+      assert_eq!(a.levels, b.levels, "side {side}");
+    }
+  }
+
+  #[test]
+  fn transparent_rgba_srgb_premultiplies_linearly() {
+    let img = RgbaImage::from_fn(4, 2, |x, _| match x {
+      0 => image::Rgba([255, 128, 0, 128]),
+      _ => image::Rgba([40, 80, 120, 255]),
+    });
+    let d = decode(&png(&img), MAX_TEXTURE_SIDE, true).unwrap();
+    // half of full red in linear light is sRGB 188
+    assert_eq!(d.levels[0].get_pixel(0, 0).0, [188, 93, 0, 128]);
+    assert_eq!(d.levels[0].get_pixel(1, 0).0, [40, 80, 120, 255]);
+    // one level at a time gives the same pyramid as converting a whole linear one
+    let lin = image::imageops::thumbnail(&to_linear(&img), 3, 2);
+    let whole: Vec<RgbaImage> = mips(lin).iter().map(to_srgb).collect();
+    assert_eq!(*decode(&png(&img), 3, true).unwrap().levels, whole);
+  }
+
+  #[test]
+  fn tier_side_selection_rounds_up_and_clamps() {
+    assert_eq!(tier_side_for(1.0, MAX_TEXTURE_SIDE), 256);
+    assert_eq!(tier_side_for(256.0, MAX_TEXTURE_SIDE), 256);
+    assert_eq!(tier_side_for(256.5, MAX_TEXTURE_SIDE), 512);
+    assert_eq!(tier_side_for(1500.0, MAX_TEXTURE_SIDE), 2048);
+    assert_eq!(tier_side_for(9000.0, MAX_TEXTURE_SIDE), 4096);
+    assert_eq!(tier_side_for(1500.0, 1800), 1800);
+    assert_eq!(tier_side_for(100.0, 192), 192);
+    assert_eq!(tier_side_for(f32::NAN, 0), 1);
+  }
+
+  #[test]
+  fn image_cpu_cache_evicts_to_budget() {
+    let decoded = |side: u32| Decoded {
+      source_size: (side, side),
+      levels: Arc::new(vec![RgbaImage::new(side, side)]),
+    };
+    let key = |n: u8| ImageKey {
+      hash: oxnote_core::ContentHash([n; 32]),
+      max_side: 256,
+    };
+    // 4 KiB each
+    let mut cache = ImageCpuCache::new(10 * 1024);
+    cache.insert(key(1), Some(decoded(32)));
+    cache.insert(key(2), Some(decoded(32)));
+    assert!(cache.get(&key(1)).is_some(), "touched: now the most recent");
+    cache.insert(key(3), Some(decoded(32)));
+    assert!(cache.bytes() <= 10 * 1024);
+    assert!(cache.get(&key(2)).is_none(), "least recently used goes first");
+    assert!(cache.get(&key(1)).is_some() && cache.get(&key(3)).is_some());
+    cache.insert(key(4), None);
+    assert!(
+      matches!(cache.get(&key(4)), Some(None)),
+      "a failed decode is remembered"
+    );
+    cache.insert(key(5), Some(decoded(64)));
+    assert!(cache.get(&key(5)).is_none(), "an image over the budget is not kept");
+    assert!(cache.bytes() <= 10 * 1024);
+  }
+
+  #[test]
+  fn large_decodes_run_two_at_a_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+      for _ in 0..6 {
+        s.spawn(|| {
+          let _slot = LargeDecode::begin(LARGE_DECODE_PIXELS + 1);
+          let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+          most.fetch_max(n, Ordering::SeqCst);
+          std::thread::sleep(std::time::Duration::from_millis(20));
+          now.fetch_sub(1, Ordering::SeqCst);
+        });
+      }
+    });
+    assert_eq!(most.load(Ordering::SeqCst), LARGE_DECODES);
   }
 }

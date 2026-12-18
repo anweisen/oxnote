@@ -15,10 +15,13 @@ pub use child::ChildWindowHost;
 use oxnote_canvas::View;
 pub use readback::ReadbackHost;
 
-/// Canvas options of every host: system fonts and the page header date in the user's locale and time zone.
+/// Canvas options of every host: system fonts, the page header date in the user's locale and time zone, images
+/// decoded as they come into view ([`crate::image_worker`]) and PDF pages drawn from tiles instead of previews.
 fn canvas_options() -> CanvasOptions {
   CanvasOptions {
     header_date: crate::header_date::format_header_date,
+    async_images: true,
+    prefer_pdf_tiles: true,
     ..Default::default()
   }
 }

@@ -444,6 +444,13 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
       `Canvas::image_failed`.
   - Even when `async_images == false`, CPU `Decoded` buffers are dropped right after GPU upload and `PagePreparer`'s
     decode cache is capped at 16 MiB LRU.
+  - As built (Task 6): an on-demand image has its placeholder shapes right after its quad, zeroed while any decode of
+    it draws, the box without the cross while loading, the missing-image box after `image_failed`, so a failed image
+    looks like one that was missing at prepare. A resident decode at least as large as the wanted tier is drawn as is
+    (zooming out asks for nothing). `ImageRequest` also carries `srgb` for `decode_image`. Previews of PDF pages hidden
+    by a replace or delete are never decoded. Until Task 7 the prefetch area is the view grown by a quarter on each
+    side. The desktop runs at most 4 decode jobs at once, most urgent first; `FolderAssets::has_asset` learns the size
+    of an asset added after the open on its first (hashing) check.
 - **PDF tile & `hayro` file LRU caps + `TextRenderer` trim:**
   - `oxnote_canvas::pdf::DEFAULT_BUDGET` lowered from 256 MiB to **48 MiB** GPU VRAM.
   - On page switch (`set_prepared` / `clear_page`), `TileCache::trim_to_thumbnails(16 * 1024 * 1024)` evicts high-res

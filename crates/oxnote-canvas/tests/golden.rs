@@ -3158,3 +3158,229 @@ fn lifted_stroke_restored_after_tiled_eviction() {
     "restored while evicted"
   );
 }
+
+fn async_canvas(gpu: &Gpu) -> Canvas {
+  Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      async_images: true,
+      ..Default::default()
+    },
+  )
+}
+
+/// Decodes what the canvas asked for, as a host's image worker does; returns the requests.
+fn fulfill_images(canvas: &mut Canvas, store: &MemoryAssetStore) -> Vec<oxnote_canvas::ImageRequest> {
+  let requests = canvas.take_image_requests();
+  for r in &requests {
+    let decoded = oxnote_core::AssetSource::asset_bytes(store, &r.key.hash)
+      .and_then(|b| oxnote_canvas::decode_image(&b, r.key.max_side, r.srgb));
+    match decoded {
+      Some(d) => canvas.set_image(r.key, d),
+      None => canvas.image_failed(r.key),
+    }
+  }
+  requests
+}
+
+fn image_block(x: f32, y: f32, asset: oxnote_core::AssetId, size: Size) -> Block {
+  Block::new(
+    Point::new(x, y),
+    BlockContent::Image(ImageContent {
+      asset: Some(asset),
+      size: Some(size),
+      ..Default::default()
+    }),
+  )
+}
+
+fn put_png(nb: &mut Notebook, store: &mut MemoryAssetStore, img: &image::RgbaImage) -> oxnote_core::AssetId {
+  let mut data = Vec::new();
+  img
+    .write_to(&mut std::io::Cursor::new(&mut data), image::ImageFormat::Png)
+    .unwrap();
+  let size = data.len() as u64;
+  nb.add_asset(store.put(data), size, "image/png".into(), None)
+}
+
+#[test]
+fn pdf_preview_skipped_when_pdf_asset_present() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, mut p, _) = pdf_notebook();
+  let png = add_png(&mut nb, &mut store);
+  for b in &mut p.blocks {
+    if let BlockContent::PdfPage(c) = &mut b.content {
+      c.preview = Some(png);
+    }
+  }
+  let v = view((360, 240), 1.0, Point::ZERO);
+  let decoded_bytes = |prefer_pdf_tiles: bool, store: &MemoryAssetStore| {
+    let mut canvas = Canvas::with_options(
+      d,
+      q,
+      FORMAT,
+      CanvasOptions {
+        system_fonts: false,
+        prefer_pdf_tiles,
+        ..Default::default()
+      },
+    );
+    canvas.set_page(d, q, &p, &nb, store);
+    render_to_rgba(d, q, &mut canvas, &v);
+    canvas.image_cache_bytes()
+  };
+  assert_eq!(decoded_bytes(true, &store), 0, "the PDF tiles draw the page");
+  assert!(decoded_bytes(false, &store) > 0);
+  // without the PDF (still syncing) the preview is all there is
+  let mut without = MemoryAssetStore::new();
+  without.put(test_png());
+  assert!(decoded_bytes(true, &without) > 0);
+}
+
+/// A 600 px image with detail a 256 px thumbnail loses.
+fn detailed_image() -> image::RgbaImage {
+  image::RgbaImage::from_fn(600, 600, |x, y| {
+    let v = if (x / 3 + y / 3) % 2 == 0 { 30 } else { 220 };
+    image::Rgba([v, (x / 3) as u8, (y / 3) as u8, 255])
+  })
+}
+
+#[test]
+fn async_image_draws_thumbnail_until_sharp_arrives() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let asset = put_png(&mut nb, &mut store, &detailed_image());
+  let p = page(vec![image_block(10.0, 10.0, asset, Size::new(450.0, 450.0))]);
+  let v = view((320, 320), 1.0, Point::ZERO);
+  let sync = render(&gpu, &p, &nb, &store, v);
+
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let loading = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(
+    !canvas.is_loading(),
+    "decoding is the host's: no frame loop while it works"
+  );
+  let requests = canvas.take_image_requests();
+  let sides: Vec<_> = requests.iter().map(|r| (r.priority, r.key.max_side)).collect();
+  assert_eq!(
+    sides,
+    vec![(0, 256), (1, 1024)],
+    "visible thumbnail first, then the sharp tier"
+  );
+  assert!(requests.iter().all(|r| r.asset == asset && !r.srgb));
+  let renders = canvas.page_renders();
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(
+    canvas.page_renders(),
+    renders + 1,
+    "a frame missing an image is not cached"
+  );
+  assert!(canvas.take_image_requests().is_empty(), "asked once");
+
+  let bytes = store.get(&requests[0].key.hash).unwrap().to_vec();
+  let thumb = oxnote_canvas::decode_image(&bytes, 256, false).unwrap();
+  canvas.set_image(requests[0].key, thumb);
+  let blurry = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(
+    mismatch(&blurry, &loading) > 0.5,
+    "the thumbnail replaces the loading box"
+  );
+  assert!(blurry != sync, "the thumbnail is not sharp");
+  assert!(mismatch(&blurry, &sync) < 0.9, "but shows the image");
+
+  let sharp = oxnote_canvas::decode_image(&bytes, 1024, false).unwrap();
+  canvas.set_image(requests[1].key, sharp);
+  let done = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(done == sync, "the sharp tier draws like a synchronous decode");
+  let renders = canvas.page_renders();
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.page_renders(), renders, "a complete frame is cached");
+}
+
+#[test]
+fn failed_image_draws_placeholder() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let broken = nb.add_asset(store.put(b"not an image".to_vec()), 12, "image/png".into(), None);
+  let p = page(vec![image_block(10.0, 10.0, broken, Size::new(96.0, 72.0))]);
+  let v = view((200, 140), 1.0, Point::ZERO);
+  let sync = render(&gpu, &p, &nb, &store, v);
+
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let loading = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(loading != sync, "loading draws the box without the cross");
+  assert_eq!(fulfill_images(&mut canvas, &store).len(), 1);
+  let failed = render_to_rgba(d, q, &mut canvas, &v);
+  assert!(failed == sync, "the missing-image placeholder");
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert!(canvas.take_image_requests().is_empty(), "never asked again");
+}
+
+#[test]
+fn image_gpu_cache_evicts_offscreen_to_budget() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let blocks = (0..10)
+    .map(|i| {
+      let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+        image::Rgba([(i * 25) as u8, (x * 4) as u8, (y * 4) as u8, 255])
+      });
+      image_block(
+        10.0,
+        10.0 + 100.0 * i as f32,
+        put_png(&mut nb, &mut store, &img),
+        Size::new(48.0, 48.0),
+      )
+    })
+    .collect();
+  let p = page(blocks);
+  // 64 x 64 with mips
+  let one = 21_844;
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_image_budget(3 * one);
+  canvas.set_page(d, q, &p, &nb, &store);
+  for i in 0..10 {
+    let v = view((100, 100), 1.0, Point::new(0.0, 100.0 * i as f32));
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    fulfill_images(&mut canvas, &store);
+    let shown = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    assert!(
+      canvas.image_cache_bytes() <= 3 * one,
+      "{} at image {i}",
+      canvas.image_cache_bytes()
+    );
+    assert!(shown == render(&gpu, &p, &nb, &store, v), "image {i} is sharp");
+  }
+}
+
+#[test]
+fn decoded_cpu_pixels_dropped_after_upload() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let asset = put_png(&mut nb, &mut store, &detailed_image());
+  let p = page(vec![image_block(10.0, 10.0, asset, Size::new(60.0, 60.0))]);
+  let v = view((100, 100), 1.0, Point::ZERO);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let requests = canvas.take_image_requests();
+  assert_eq!(requests.len(), 1);
+  let bytes = store.get(&requests[0].key.hash).unwrap().to_vec();
+  let decoded = oxnote_canvas::decode_image(&bytes, requests[0].key.max_side, false).unwrap();
+  let levels = decoded.levels.clone();
+  canvas.set_image(requests[0].key, decoded);
+  assert_eq!(std::sync::Arc::strong_count(&levels), 2, "staged for upload");
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(std::sync::Arc::strong_count(&levels), 1, "gone once on the GPU");
+  assert!(canvas.image_cache_bytes() > 0);
+}

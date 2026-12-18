@@ -2,13 +2,15 @@
 
 use bytemuck::{Pod, Zeroable};
 use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
-use oxnote_core::Point;
+use std::collections::{HashMap, VecDeque};
+
+use oxnote_core::{ContentHash, Point};
 use wgpu::util::DeviceExt;
 
 use crate::background::{self, LineRect};
 use crate::detail::{self, LEVELS};
 use crate::fonts::Fonts;
-use crate::images::Decoded;
+use crate::images::{Decoded, ImageKey};
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache, uploads_within};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
@@ -79,6 +81,112 @@ pub struct Renderer {
   pub ink_upload_budget: u64,
   /// The last frame drew a visible tile at a coarser level: it was not uploaded yet.
   ink_missing: bool,
+  /// Images loaded on demand, by content and decode side; kept across pages.
+  pub image_gpu: ImageGpuCache,
+  /// Decoded images the host delivered ([`crate::Canvas::set_image`]), uploaded a few per frame.
+  pub pending_image_uploads: VecDeque<(ImageKey, Decoded)>,
+}
+
+/// GPU memory for images loaded on demand by default: the least recently drawn beyond it are dropped.
+pub const DEFAULT_IMAGE_GPU_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Textures of images loaded on demand, least recently drawn dropped beyond `budget`; images drawn in the current
+/// frame stay even above it.
+pub struct ImageGpuCache {
+  entries: HashMap<ImageKey, GpuImage>,
+  bytes: u64,
+  pub budget: u64,
+  frame: u64,
+}
+
+struct GpuImage {
+  group: wgpu::BindGroup,
+  bytes: u64,
+  used: u64,
+}
+
+impl Default for ImageGpuCache {
+  fn default() -> Self {
+    Self {
+      entries: HashMap::new(),
+      bytes: 0,
+      budget: DEFAULT_IMAGE_GPU_BUDGET,
+      frame: 0,
+    }
+  }
+}
+
+impl ImageGpuCache {
+  pub fn begin_frame(&mut self) {
+    self.frame += 1;
+  }
+
+  pub fn contains(&self, key: &ImageKey) -> bool {
+    self.entries.contains_key(key)
+  }
+
+  /// The resident decode of `hash` to draw for `side`: the smallest at least that large, else the largest. With
+  /// `draw` it counts as drawn in this frame.
+  pub fn best(&mut self, hash: &ContentHash, side: u32, draw: bool) -> Option<ImageKey> {
+    let sides = self.entries.keys().filter(|k| k.hash == *hash).map(|k| k.max_side);
+    let side = sides.clone().filter(|s| *s >= side).min().or_else(|| sides.max())?;
+    let key = ImageKey {
+      hash: *hash,
+      max_side: side,
+    };
+    if draw {
+      self.entries.get_mut(&key).expect("resident").used = self.frame;
+    }
+    Some(key)
+  }
+
+  fn insert(&mut self, key: ImageKey, group: wgpu::BindGroup, bytes: u64) {
+    if let Some(old) = self.entries.insert(
+      key,
+      GpuImage {
+        group,
+        bytes,
+        used: self.frame,
+      },
+    ) {
+      self.bytes -= old.bytes;
+    }
+    self.bytes += bytes;
+  }
+
+  /// Drops the least recently drawn images until within the budget, never one drawn in the current frame.
+  pub fn evict(&mut self) {
+    if self.bytes <= self.budget {
+      return;
+    }
+    let mut old: Vec<_> = self
+      .entries
+      .iter()
+      .filter(|(_, e)| e.used != self.frame)
+      .map(|(k, e)| (e.used, *k))
+      .collect();
+    old.sort_unstable_by_key(|(used, _)| *used);
+    for (_, key) in old {
+      if self.bytes <= self.budget {
+        break;
+      }
+      let e = self.entries.remove(&key).expect("resident");
+      self.bytes -= e.bytes;
+    }
+  }
+
+  pub fn bytes(&self) -> u64 {
+    self.bytes
+  }
+}
+
+/// What the placeholder after an on-demand image shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageMark {
+  /// The image (or a smaller decode of it) draws.
+  Hidden,
+  Loading,
+  Failed,
 }
 
 /// Offscreen copy of everything below the overlays (`delta`, `wet`), at the target's size and format.
@@ -112,6 +220,8 @@ struct PageGpu {
   image_bytes: u64,
   /// Full-detail ink tiles of a tiled page, uploaded while in view.
   tiles: InkTileCache<TileGpu>,
+  /// Per `Scene::images` entry, what its placeholder shapes hold on the GPU (uploaded: `Failed`).
+  marks: Vec<ImageMark>,
 }
 
 struct TileGpu {
@@ -548,6 +658,8 @@ impl Renderer {
       pdf_quads: Dynamic::default(),
       lines: Dynamic::default(),
       pending_images: Vec::new(),
+      image_gpu: ImageGpuCache::default(),
+      pending_image_uploads: VecDeque::new(),
       ink_budget: DEFAULT_INK_GPU_BUDGET,
       ink_upload_budget: DEFAULT_INK_UPLOAD_BUDGET,
       ink_missing: false,
@@ -610,6 +722,7 @@ impl Renderer {
       textures,
       image_bytes: 0,
       tiles: InkTileCache::new(self.ink_budget),
+      marks: vec![ImageMark::Failed; scene.images.len()],
     });
     self.ink_missing = false;
     self.overlay.delta.shapes.len = 0;
@@ -673,8 +786,60 @@ impl Renderer {
     !self.pending_images.is_empty()
   }
 
+  /// Uploads images the host delivered until about `budget` bytes went to the GPU (at least one), dropping their
+  /// pixels right after; returns the keys uploaded.
+  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64) -> Vec<ImageKey> {
+    let mut done = Vec::new();
+    let mut sent = 0u64;
+    while sent < budget.max(1) {
+      let Some((key, d)) = self.pending_image_uploads.pop_front() else {
+        break;
+      };
+      let bytes = d.bytes();
+      sent += bytes;
+      let group = self.image_texture(device, queue, &d);
+      drop(d);
+      self.image_gpu.insert(key, group, bytes);
+      done.push(key);
+    }
+    if !done.is_empty() {
+      self.invalidate();
+    }
+    done
+  }
+
+  /// Writes the placeholder shapes of on-demand images whose state changed: `marks` holds (`Scene::images` index,
+  /// state).
+  pub fn mark_images(&mut self, queue: &wgpu::Queue, scene: &Scene, marks: &[(usize, ImageMark)]) {
+    let Some(page) = &mut self.page else { return };
+    let mut writes = Vec::new();
+    for &(i, mark) in marks {
+      let (Some(old), Some(Some(p))) = (page.marks.get_mut(i), scene.images.get(i).map(|q| &q.placeholder)) else {
+        continue;
+      };
+      if *old == mark {
+        continue;
+      }
+      *old = mark;
+      let shapes = match mark {
+        ImageMark::Hidden => vec![Shape::zeroed(); p.failed.len()],
+        ImageMark::Loading => p.loading.clone(),
+        ImageMark::Failed => p.failed.clone(),
+      };
+      let ranges = StrokeShapes {
+        highlighter: false,
+        ranges: p.ranges.clone(),
+        tile: None,
+      };
+      writes.push((ranges, std::array::from_fn(|_| shapes.clone())));
+    }
+    if !writes.is_empty() {
+      self.restore(queue, &writes);
+    }
+  }
+
   pub fn image_cache_bytes(&self) -> u64 {
-    self.page.as_ref().map_or(0, |p| p.image_bytes)
+    self.page.as_ref().map_or(0, |p| p.image_bytes) + self.image_gpu.bytes()
   }
 
   pub fn ink_gpu_bytes(&self) -> u64 {
@@ -1089,7 +1254,8 @@ impl Renderer {
   }
 
   /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers;
-  /// `pdf_missing` says that some of them are still to come, so this frame must not be reused.
+  /// `images[i]` the decode drawn for on-demand image `Scene::images[i]`. `pdf_missing` says that some tiles or
+  /// images are still to come, so this frame must not be reused.
   ///
   /// The page (everything below the strokes added since the upload and the wet ones) is rendered into a cache
   /// texture, which is copied to `target` and kept while the view and the content stay the same.
@@ -1103,6 +1269,7 @@ impl Renderer {
     scene: Option<&Scene>,
     fonts: &mut Fonts,
     pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
+    images: &[Option<ImageKey>],
     pdf_missing: bool,
   ) {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
@@ -1139,7 +1306,7 @@ impl Renderer {
     });
     if !hit {
       let cache = self.cache(device, size);
-      self.render_page(device, queue, &mut encoder, &cache, view, scene, fonts, pdf);
+      self.render_page(device, queue, &mut encoder, &cache, view, scene, fonts, pdf, images);
       self.page_renders += 1;
       self.cache.as_mut().expect("page cache").key = (!wet_highlighter && !pdf_missing).then_some(key);
     }
@@ -1225,6 +1392,7 @@ impl Renderer {
     scene: Option<&Scene>,
     fonts: &mut Fonts,
     pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
+    images: &[Option<ImageKey>],
   ) {
     let mut pdf_start = Vec::with_capacity(pdf.len());
     let mut quads: Vec<[f32; 4]> = Vec::new();
@@ -1443,10 +1611,16 @@ impl Renderer {
           }
         }
         Cmd::Image(i) => {
-          let (Some(quads), Some(texture)) = (
-            &page.quads,
-            page.textures.get(scene.images[*i].texture).and_then(Option::as_ref),
-          ) else {
+          let texture = match scene.images[*i].texture {
+            Some(t) => page.textures.get(t).and_then(Option::as_ref),
+            None => images
+              .get(*i)
+              .copied()
+              .flatten()
+              .and_then(|k| self.image_gpu.entries.get(&k))
+              .map(|e| &e.group),
+          };
+          let (Some(quads), Some(texture)) = (&page.quads, texture) else {
             continue;
           };
           pass.set_pipeline(&self.images);

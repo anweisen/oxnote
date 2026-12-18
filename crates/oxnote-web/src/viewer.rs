@@ -169,6 +169,7 @@ impl Viewer {
       CanvasOptions {
         system_fonts: false,
         header_date: format_header_date,
+        ..Default::default()
       },
     );
     Ok(Viewer {

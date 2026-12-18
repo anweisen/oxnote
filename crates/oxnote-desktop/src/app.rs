@@ -21,6 +21,7 @@ use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
+use crate::image_worker::{Image, ImageWorker};
 use crate::load::{FlushBackoff, Loaded, Loads, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::PenEvent;
@@ -28,7 +29,7 @@ use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::ZOOM_PX;
-use oxnote_canvas::{Navigator, PagePreparer, PreparedPage, View};
+use oxnote_canvas::{ImageRequest, Navigator, PagePreparer, PreparedPage, View};
 
 mod automation;
 
@@ -82,6 +83,9 @@ struct Bench {
 
 const BENCH_SWITCHES: u32 = 10;
 const BENCH_FRAMES: u32 = 300;
+/// Image decode jobs running at once: enough to keep a few cores busy, few enough that page preparing and PDF tiles
+/// still get background threads.
+const IMAGE_JOBS: usize = 4;
 
 struct Viewer {
   focus: FocusHandle,
@@ -152,6 +156,12 @@ struct Viewer {
   prepared: u64,
   /// PDF tile jobs on the background executor.
   pdf_jobs: usize,
+  /// Decodes images the canvas asks for, with its thumbnail cache.
+  image_worker: ImageWorker,
+  /// Image requests waiting for a decode job, most urgent first.
+  image_queue: std::collections::VecDeque<ImageRequest>,
+  /// Image decode jobs on the background executor, at most [`IMAGE_JOBS`].
+  image_jobs: usize,
   /// Neighbour pages being read from the snapshot cache on the background executor.
   prefetch_jobs: usize,
   /// The last editor command, for the idle snapshot write.
@@ -276,6 +286,7 @@ impl Viewer {
     }
     self.title = Some(crate::window_title(Some(&index.name)));
     self.pdf_tiles = PdfTiles::default();
+    self.image_worker = ImageWorker::default();
     self.close_doc();
     self.doc = Some(Doc {
       rows: tree::rows(&index),
@@ -517,16 +528,23 @@ impl Viewer {
     }
   }
 
-  /// Hands missing PDF tiles to the background executor and keeps frames coming while images still upload.
+  /// Hands missing PDF tiles and images to the background executor and keeps frames coming while images still
+  /// upload.
   fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let (mut requests, mut loading) = (Vec::new(), false);
+    let (mut requests, mut images, mut loading) = (Vec::new(), Vec::new(), false);
     self.host.with_canvas(&mut |_, _, canvas| {
       requests = canvas.take_pdf_requests();
+      images = canvas.take_image_requests();
       loading = canvas.is_loading();
     });
     if loading {
       self.redraw = true;
       window.request_animation_frame();
+    }
+    if !images.is_empty() {
+      self.image_queue.extend(images);
+      self.image_queue.make_contiguous().sort_by_key(|r| r.priority);
+      self.decode_images(cx);
     }
     let Some(doc) = &self.doc else { return };
     if requests.is_empty() {
@@ -573,6 +591,49 @@ impl Viewer {
       }
     })
     .detach();
+  }
+
+  /// Starts decode jobs for queued image requests, up to [`IMAGE_JOBS`] at a time; each delivers its image to the
+  /// canvas and starts the next.
+  fn decode_images(&mut self, cx: &mut Context<Self>) {
+    let Some(doc) = &self.doc else { return };
+    while self.image_jobs < IMAGE_JOBS
+      && let Some(request) = self.image_queue.pop_front()
+    {
+      let (assets, worker) = (doc.assets.clone(), self.image_worker.clone());
+      let job = cx
+        .background_executor()
+        .spawn(async move { worker.decode(&request, assets.as_ref()) });
+      self.image_jobs += 1;
+      cx.spawn(async move |this, cx| {
+        let mut image = Some(job.await);
+        let mut waiting = false;
+        let _ = this.update(cx, |this, cx| {
+          this.image_jobs -= 1;
+          this.host.with_canvas(&mut |_, _, canvas| match image.take() {
+            Some(Image::Decoded(d)) => canvas.set_image(request.key, d),
+            Some(Image::Unavailable) => {
+              canvas.image_unavailable(request.key);
+              waiting = true;
+            }
+            Some(Image::Failed) => canvas.image_failed(request.key),
+            None => {}
+          });
+          this.redraw = true;
+          this.decode_images(cx);
+          cx.notify();
+        });
+        if waiting {
+          // look again once the sync client had time to deliver the file
+          cx.background_executor().timer(Duration::from_secs(2)).await;
+          let _ = this.update(cx, |this, cx| {
+            this.redraw = true;
+            cx.notify();
+          });
+        }
+      })
+      .detach();
+    }
   }
 
   // ---- editing
@@ -1822,6 +1883,9 @@ pub fn run(mut opts: Options) {
               page_bounds: None,
               prepared: 0,
               pdf_jobs: 0,
+              image_worker: ImageWorker::default(),
+              image_queue: Default::default(),
+              image_jobs: 0,
               prefetch_jobs: 0,
               last_edit: Instant::now(),
               flush_backoff: FlushBackoff::default(),

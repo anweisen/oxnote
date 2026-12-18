@@ -7,8 +7,8 @@ use std::ops::Range;
 use glyphon::cosmic_text::Align;
 use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
-  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkTool, ListKind, Page,
-  PageBackground, PageContext, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
+  Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, ContentHash, FileContent, ImageContent, InkTool,
+  ListKind, Page, PageBackground, PageContext, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
 
 use crate::HeaderDateFormat;
@@ -57,11 +57,19 @@ const FILE_FILL: Color = Color::rgb(245, 245, 245);
 const TAG_COLOR: Color = Color::rgb(230, 140, 20);
 const CHECK_COLOR: Color = Color::rgb(40, 120, 60);
 
-/// A decoded image: its texture index and pixel size.
+/// An image to draw: decoded with the page (`texture`), or loaded on demand by content hash.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageInfo {
-  pub texture: usize,
-  pub size_px: (u32, u32),
+  /// Index in the decoded images of the page; `None` when the host decodes it on demand.
+  pub texture: Option<usize>,
+  pub asset: AssetId,
+  pub hash: ContentHash,
+  /// Largest side worth decoding it at.
+  pub max_side: u32,
+  /// Pixel size of the source, if known.
+  pub size_px: Option<(u32, u32)>,
+  /// No size is stored and the bytes are not here yet to read it from: laid out at the placeholder size.
+  pub pending_size: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,10 +100,27 @@ impl TextBox {
   }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImageQuad {
   pub rect: Rect,
-  pub texture: usize,
+  /// See [`ImageInfo::texture`].
+  pub texture: Option<usize>,
+  pub asset: AssetId,
+  pub hash: ContentHash,
+  pub max_side: u32,
+  /// Laid out at the placeholder size: its pixel size is not known until its bytes arrive.
+  pub pending_size: bool,
+  /// Shapes drawn in place of an image loaded on demand while it is missing or after it failed.
+  pub placeholder: Option<ImagePlaceholder>,
+}
+
+/// A placeholder box drawn after an on-demand image, at the same place in every level of detail.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImagePlaceholder {
+  pub ranges: [Range<u32>; LEVELS],
+  /// The box with its frame and cross (failed); without the cross while loading.
+  pub failed: Vec<Shape>,
+  pub loading: Vec<Shape>,
 }
 
 #[derive(Default)]
@@ -371,6 +396,17 @@ fn is_hidden(
 
 fn finite(b: &Rect) -> bool {
   b.origin.x.is_finite() && b.origin.y.is_finite() && b.size.width.is_finite() && b.size.height.is_finite()
+}
+
+/// The missing-image box: fill, frame, then the two diagonals last.
+fn placeholder_shapes(rect: Rect) -> Vec<Shape> {
+  let mut out = vec![Shape::rect(rect, rgba(PLACEHOLDER_FILL))];
+  Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut out);
+  let (x0, y0, x1, y1) = (rect.origin.x, rect.origin.y, rect.right(), rect.bottom());
+  let mark = rgba(PLACEHOLDER_MARK);
+  out.push(Shape::segment(Point::new(x0, y0), Point::new(x1, y1), 1.0, mark));
+  out.push(Shape::segment(Point::new(x1, y0), Point::new(x0, y1), 1.0, mark));
+  out
 }
 
 fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
@@ -701,9 +737,9 @@ impl Builder<'_> {
             b.scene.cmds.push(Cmd::Pdf(b.scene.pdf.len() - 1));
           }
         };
-        match p.preview.and_then(|a| self.images.get(&a)) {
+        match p.preview.and_then(|a| self.images.get(&a)).copied() {
           Some(info) => {
-            self.image_quad(rect, info.texture);
+            self.image_quad(rect, info);
             slot(self);
             let mut frame = Vec::new();
             Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
@@ -719,6 +755,12 @@ impl Builder<'_> {
             };
             self.placeholder(rect, Some(&label));
             slot(self);
+            if p.preview.is_some() {
+              // the preview was skipped for the PDF tiles: framed like a preview
+              let mut frame = Vec::new();
+              Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
+              frame.into_iter().for_each(|s| self.shape(s));
+            }
           }
         }
         rect
@@ -727,12 +769,10 @@ impl Builder<'_> {
   }
 
   fn image_size(&self, img: &ImageContent, block_size: Option<Size>, max_width: Option<f32>) -> Size {
-    let intrinsic = img.asset.and_then(|a| self.images.get(&a)).map(|i| {
-      Size::new(
-        i.size_px.0 as f32 * PT_PER_IMAGE_PX,
-        i.size_px.1 as f32 * PT_PER_IMAGE_PX,
-      )
-    });
+    let intrinsic = img
+      .asset
+      .and_then(|a| self.images.get(&a)?.size_px)
+      .map(|(w, h)| Size::new(w as f32 * PT_PER_IMAGE_PX, h as f32 * PT_PER_IMAGE_PX));
     let mut size = img
       .size
       .or(block_size)
@@ -746,28 +786,46 @@ impl Builder<'_> {
   }
 
   fn image(&mut self, asset: Option<AssetId>, rect: Rect) {
-    match asset.and_then(|a| self.images.get(&a)) {
-      Some(info) => self.image_quad(rect, info.texture),
+    match asset.and_then(|a| self.images.get(&a)).copied() {
+      Some(info) => self.image_quad(rect, info),
       None => self.placeholder(rect, None),
     }
   }
 
-  fn image_quad(&mut self, rect: Rect, texture: usize) {
+  /// An image quad; one loaded on demand gets a placeholder after it, shown while the image is missing.
+  fn image_quad(&mut self, rect: Rect, info: ImageInfo) {
     self.scene.bounds = union(self.scene.bounds, rect);
-    self.scene.images.push(ImageQuad { rect, texture });
-    self.scene.cmds.push(Cmd::Image(self.scene.images.len() - 1));
+    let index = self.scene.images.len();
+    self.scene.images.push(ImageQuad {
+      rect,
+      texture: info.texture,
+      asset: info.asset,
+      hash: info.hash,
+      max_side: info.max_side,
+      pending_size: info.pending_size,
+      placeholder: None,
+    });
+    self.scene.cmds.push(Cmd::Image(index));
+    if info.texture.is_none() {
+      let start: [u32; LEVELS] = std::array::from_fn(|l| self.scene.shapes[l].len() as u32);
+      let failed = placeholder_shapes(rect);
+      failed.iter().for_each(|s| self.shape(*s));
+      let mut loading = failed.clone();
+      // the cross marks a broken image; a loading one shows the box only
+      let n = loading.len();
+      loading[n - 2..].fill(bytemuck::Zeroable::zeroed());
+      self.scene.images[index].placeholder = Some(ImagePlaceholder {
+        ranges: std::array::from_fn(|l| start[l]..self.scene.shapes[l].len() as u32),
+        failed,
+        loading,
+      });
+    }
   }
 
   /// A grey box with a cross, or with `label` in its corner.
   fn placeholder(&mut self, rect: Rect, label: Option<&str>) {
-    self.shape(Shape::rect(rect, rgba(PLACEHOLDER_FILL)));
-    let mut frame = Vec::new();
-    Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);
-    frame.into_iter().for_each(|s| self.shape(s));
-    let (x0, y0, x1, y1) = (rect.origin.x, rect.origin.y, rect.right(), rect.bottom());
-    let mark = rgba(PLACEHOLDER_MARK);
-    self.shape(Shape::segment(Point::new(x0, y0), Point::new(x1, y1), 1.0, mark));
-    self.shape(Shape::segment(Point::new(x1, y0), Point::new(x0, y1), 1.0, mark));
+    placeholder_shapes(rect).into_iter().for_each(|s| self.shape(s));
+    let (x0, y0) = (rect.origin.x, rect.origin.y);
     if let Some(label) = label {
       let (buffer, size) = self.plain(label, DEFAULT_FONT_SIZE, Some(rect.size.width - 16.0));
       let o = Point::new(x0 + 8.0, y0 + 8.0);

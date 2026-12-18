@@ -15,6 +15,8 @@ mod gpu;
 mod header_date;
 #[cfg(gui)]
 mod host;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod image_worker;
 mod load;
 #[cfg_attr(not(gui), allow(dead_code))]
 mod mem;

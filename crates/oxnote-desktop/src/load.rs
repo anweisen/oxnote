@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -30,8 +31,17 @@ pub struct Loaded {
 /// run beside the editor's store; a file that is missing or does not match its hash (still syncing) is skipped.
 struct FolderAssets {
   root: PathBuf,
-  /// Sizes of the assets known when the notebook was opened; others are read and checked.
-  sizes: HashMap<ContentHash, u64>,
+  /// Sizes of the assets known when the notebook was opened, and of others once read and checked.
+  sizes: Mutex<HashMap<ContentHash, u64>>,
+}
+
+impl FolderAssets {
+  fn new(root: PathBuf, sizes: HashMap<ContentHash, u64>) -> Self {
+    Self {
+      root,
+      sizes: Mutex::new(sizes),
+    }
+  }
 }
 
 impl AssetSource for FolderAssets {
@@ -40,10 +50,20 @@ impl AssetSource for FolderAssets {
     (ContentHash::of(&bytes) == *hash).then_some(Cow::Owned(bytes))
   }
 
+  /// Checks the file size against the known one; an asset added since the open (this session or a sync) is read and
+  /// hashed once, then known.
   fn has_asset(&self, hash: &ContentHash) -> bool {
-    match self.sizes.get(hash) {
-      Some(size) => std::fs::metadata(self.root.join(asset_path(hash))).is_ok_and(|m| m.is_file() && m.len() == *size),
-      None => self.asset_bytes(hash).is_some(),
+    let known = self.sizes.lock().unwrap_or_else(|e| e.into_inner()).get(hash).copied();
+    match known {
+      Some(size) => std::fs::metadata(self.root.join(asset_path(hash))).is_ok_and(|m| m.is_file() && m.len() == size),
+      None => {
+        let Some(bytes) = self.asset_bytes(hash) else {
+          return false;
+        };
+        let size = bytes.len() as u64;
+        self.sizes.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, size);
+        true
+      }
     }
   }
 }
@@ -146,10 +166,7 @@ fn open_store(
   let loaded = Loaded {
     warnings,
     lock,
-    assets: Box::new(FolderAssets {
-      root: path.to_path_buf(),
-      sizes,
-    }),
+    assets: Box::new(FolderAssets::new(path.to_path_buf(), sizes)),
   };
   Ok((loaded, Editor::new(store)))
 }
@@ -369,20 +386,23 @@ mod tests {
       std::fs::write(file, bytes).unwrap();
     }
     let missing = ContentHash::of(b"missing");
-    let assets = FolderAssets {
-      root: dir.0.clone(),
-      sizes: [
+    let assets = FolderAssets::new(
+      dir.0.clone(),
+      [
         (hashes[0], good.len() as u64),
         (hashes[1], short.len() as u64),
         (missing, 3),
       ]
       .into(),
-    };
+    );
     assert!(assets.has_asset(&hashes[0]));
     assert!(!assets.has_asset(&hashes[1]), "still syncing");
     assert!(assets.has_asset(&hashes[2]), "not known at open: read and checked");
     assert!(!assets.has_asset(&missing));
     assert!(!assets.has_asset(&ContentHash::of(b"unknown and missing")));
+    // an asset added during the session is read once, then checked by its size like the others
+    std::fs::write(dir.0.join(asset_path(&hashes[2])), b"added_later").unwrap();
+    assert!(assets.has_asset(&hashes[2]), "size learned on the first check");
   }
 
   #[test]

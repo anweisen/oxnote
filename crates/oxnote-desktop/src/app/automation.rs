@@ -221,7 +221,7 @@ impl Viewer {
   }
 
   /// What is still being worked on, or `None` when idle: loading, preparing or uploading the page, a paint, PDF
-  /// tiles rendering, a text box not saved yet. Strokes are saved when the pointer lifts.
+  /// tiles rendering, images decoding, a text box not saved yet. Strokes are saved when the pointer lifts.
   fn pending(&mut self) -> Option<&'static str> {
     if self.loading.path().is_some() {
       return Some("loading the notebook");
@@ -238,6 +238,9 @@ impl Viewer {
     }
     if self.pdf_jobs > 0 {
       return Some("rendering PDF tiles");
+    }
+    if self.image_jobs > 0 || !self.image_queue.is_empty() {
+      return Some("decoding images");
     }
     if self.prefetch_jobs > 0 {
       return Some("reading neighbour pages");
