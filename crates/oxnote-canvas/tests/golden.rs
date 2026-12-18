@@ -3515,3 +3515,65 @@ fn pdf_preview_returns_when_the_pdf_cannot_be_rendered() {
     );
   }
 }
+
+/// Task 6 re-review: the estimate a near image is fetched by holds for any block aspect, so an image shown out of its
+/// source aspect is not fetched, uploaded and dropped again on every frame of a still view.
+#[test]
+fn prefetch_estimate_holds_for_any_aspect() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let small = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([10, (x * 4) as u8, (y * 4) as u8, 255]));
+  let big = image::RgbaImage::from_fn(600, 600, |x, y| image::Rgba([200, x as u8, y as u8, 255]));
+  let a = put_png(&mut nb, &mut store, &small);
+  let b = put_png(&mut nb, &mut store, &big);
+  // the near image is shown 48 x 12 pt, its source is square
+  let p = page(vec![
+    image_block(10.0, 10.0, a, Size::new(48.0, 48.0)),
+    image_block(10.0, 80.0, b, Size::new(48.0, 12.0)),
+  ]);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_image_budget(21_844 + 60_000);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let v = view((100, 100), 1.0, Point::ZERO);
+  let mut counts = Vec::new();
+  for _ in 0..10 {
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    let r = fulfill_images(&mut canvas, &store);
+    counts.push(r.iter().map(|r| (r.priority, r.key.max_side)).collect::<Vec<_>>());
+  }
+  assert!(
+    counts[2..].iter().all(|c| c.is_empty()),
+    "requests per frame: {counts:?}"
+  );
+}
+
+/// Task 6 re-review: an image asked for near the view and still on its way is asked for again at the visible
+/// priority once it scrolls into view.
+#[test]
+fn a_near_request_is_raised_when_it_comes_into_view() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = prefetch_page(&mut nb, &mut store);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::ZERO));
+  let first = canvas.take_image_requests();
+  assert_eq!(first.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![1, 3]);
+  let near = first[1].key;
+  // the host has not delivered it yet when the second image comes into view
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 60.0)));
+  let second = canvas.take_image_requests();
+  assert!(
+    second.iter().any(|r| r.key == near && r.priority == 1),
+    "raised to visible: {:?}",
+    second
+      .iter()
+      .map(|r| (r.key.hash == near.hash, r.priority))
+      .collect::<Vec<_>>()
+  );
+  // one raise: the next frame asks for nothing it asked for before
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 60.0)));
+  assert!(canvas.take_image_requests().iter().all(|r| r.key != near));
+}

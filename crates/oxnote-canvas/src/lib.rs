@@ -135,16 +135,19 @@ type PdfFallback = Arc<Mutex<HashSet<AssetId>>>;
 /// Bookkeeping of images loaded on demand.
 #[derive(Default)]
 struct ImageLoads {
-  /// Asked for and not uploaded yet.
-  requested: HashSet<ImageKey>,
+  /// Asked for and not uploaded yet, with the most urgent priority asked for.
+  requested: HashMap<ImageKey, u8>,
   /// Not readable: drawn as missing, never asked for again.
   failed: HashSet<ContentHash>,
   requests: Vec<ImageRequest>,
 }
 
 impl ImageLoads {
+  /// Asks for `key` once, and again when it is wanted more urgently than before (a near image came into view).
   fn request(&mut self, key: ImageKey, asset: AssetId, priority: u8, srgb: bool) {
-    if self.requested.insert(key) {
+    let asked = self.requested.entry(key).or_insert(u8::MAX);
+    if priority < *asked {
+      *asked = priority;
       self.requests.push(ImageRequest {
         key,
         asset,
@@ -731,7 +734,7 @@ impl Canvas {
             self.loads.request(key(q, thumb), q.asset, 0, self.prep.srgb);
           }
           self.loads.request(key(q, side), q.asset, 1, self.prep.srgb);
-          used += estimated_bytes(q.rect, side);
+          used += estimated_bytes(q, side);
         }
         draws[i] = resident;
         if resident.is_some() {
@@ -756,7 +759,7 @@ impl Canvas {
       let side = side_of(q);
       let cost = match gpu.best(&q.hash, side, false).filter(|r| r.max_side >= side) {
         Some(r) => gpu.bytes_of(&r).unwrap_or(0),
-        None => estimated_bytes(q.rect, side),
+        None => estimated_bytes(q, side),
       };
       if cost > room {
         continue;
@@ -857,11 +860,18 @@ impl Canvas {
   }
 }
 
-/// Upper bound of the texture bytes, mips included, of an image shown in `rect` decoded to fit `side`.
-fn estimated_bytes(rect: Rect, side: u32) -> u64 {
-  let long = rect.size.width.max(rect.size.height).max(f32::EPSILON);
-  let px = |len: f32| (side as f32 * len / long).ceil().max(1.0) as u64;
-  px(rect.size.width) * px(rect.size.height) * 4 * 4 / 3
+/// Upper bound of the texture bytes, mips included, of `q` decoded to fit `side`: exact from the source size, else
+/// that of a square `side`, the largest any aspect can decode to (the block's aspect may differ from the source's).
+fn estimated_bytes(q: &scene::ImageQuad, side: u32) -> u64 {
+  let (mut w, mut h) = q.size_px.map_or((side, side), |s| images::fit(s, side));
+  let mut bytes = 0;
+  loop {
+    bytes += u64::from(w) * u64::from(h) * 4;
+    if (w, h) == (1, 1) {
+      return bytes;
+    }
+    (w, h) = ((w / 2).max(1), (h / 2).max(1));
+  }
 }
 
 /// The CPU half of [`Canvas::set_page`] (image decoding, text shaping, geometry), for a worker thread. Get one from

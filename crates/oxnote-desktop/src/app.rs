@@ -544,7 +544,13 @@ impl Viewer {
       window.request_animation_frame();
     }
     if !images.is_empty() {
-      self.image_queue.extend(images);
+      for r in images {
+        // a near image that came into view is asked for again, more urgently
+        match self.image_queue.iter_mut().find(|q| q.key == r.key) {
+          Some(queued) => queued.priority = queued.priority.min(r.priority),
+          None => self.image_queue.push_back(r),
+        }
+      }
       self.image_queue.make_contiguous().sort_by_key(|r| r.priority);
       self.decode_images(cx);
     }

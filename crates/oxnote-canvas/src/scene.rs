@@ -108,6 +108,8 @@ pub struct ImageQuad {
   pub asset: AssetId,
   pub hash: ContentHash,
   pub max_side: u32,
+  /// See [`ImageInfo::size_px`].
+  pub size_px: Option<(u32, u32)>,
   /// Laid out at the placeholder size: its pixel size is not known until its bytes arrive.
   pub pending_size: bool,
   /// Shapes drawn in place of an image loaded on demand while it is missing or after it failed.
@@ -807,6 +809,7 @@ impl Builder<'_> {
       asset: info.asset,
       hash: info.hash,
       max_side: info.max_side,
+      size_px: info.size_px,
       pending_size: info.pending_size,
       placeholder: None,
     });
