@@ -2684,3 +2684,371 @@ fn clear_page_releases_gpu_buffers_and_resets_counters() {
   assert_eq!(canvas.ink_gpu_bytes(), 0, "clear_page drops page GPU buffers");
   assert!(!canvas.is_loading(), "clear_page drops pending image uploads");
 }
+
+/// A canvas that tiles pages with more than `threshold` full-detail ink segments.
+fn tiled_canvas(gpu: &Gpu, threshold: usize) -> Canvas {
+  let mut canvas = plain_canvas(gpu);
+  canvas.set_ink_tile_threshold(threshold);
+  canvas
+}
+
+/// A line of `n` points from `a` to `b`, waving by `amp` across it.
+fn line(a: Point, b: Point, n: usize, amp: f32) -> Vec<InkPoint> {
+  let (dx, dy) = (b.x - a.x, b.y - a.y);
+  let len = (dx * dx + dy * dy).sqrt();
+  (0..n)
+    .map(|i| {
+      let t = i as f32 / (n - 1) as f32;
+      let w = (t * 40.0).sin() * amp;
+      InkPoint::with_pressure(a.x + dx * t - dy / len * w, a.y + dy * t + dx / len * w, 0.4 + 0.6 * t)
+    })
+    .collect()
+}
+
+/// Ink over 3 x 3 tiles of 1024 pt, in two blocks with an image and a table between them: strokes inside tiles and
+/// across tile edges, thin translucent strokes of different colours crossing each other across tiles, fit-to-curve
+/// and highlighter strokes. Returns the page and its ink blocks.
+fn tiled_page(nb: &mut Notebook, store: &mut MemoryAssetStore) -> (Page, Block, Block) {
+  let p = |x: f32, y: f32| Point::new(x, y);
+  let thin = |c: Color, a, b| stroke(InkTool::Pen, c, 0.75, line(a, b, 300, 3.0));
+  let mut first = vec![
+    stroke(
+      InkTool::Pen,
+      Color::rgb(20, 40, 160),
+      3.0,
+      line(p(100.0, 100.0), p(900.0, 300.0), 200, 8.0),
+    ),
+    stroke(
+      InkTool::Pen,
+      Color::BLACK,
+      2.0,
+      line(p(800.0, 900.0), p(1300.0, 1150.0), 200, 6.0),
+    ),
+    thin(Color::rgba(200, 0, 0, 140), p(950.0, 980.0), p(1100.0, 1080.0)),
+    thin(Color::rgba(0, 120, 0, 140), p(1100.0, 980.0), p(950.0, 1080.0)),
+    curved(stroke(
+      InkTool::Pen,
+      Color::rgb(120, 0, 160),
+      1.5,
+      line(p(1500.0, 200.0), p(2900.0, 2900.0), 60, 30.0),
+    )),
+    stroke(
+      InkTool::Highlighter,
+      Color::rgb(255, 230, 0),
+      14.0,
+      line(p(980.0, 1000.0), p(1400.0, 1010.0), 40, 2.0),
+    ),
+  ];
+  for i in 0..12 {
+    let y = 200.0 + i as f32 * 230.0;
+    let c = Color::rgba(
+      (i * 20) as u8,
+      60,
+      200 - (i * 15) as u8,
+      if i % 2 == 0 { 255 } else { 120 },
+    );
+    first.push(stroke(
+      InkTool::Pen,
+      c,
+      1.0 + (i % 3) as f32,
+      line(p(20.0, y), p(3050.0, y + 40.0), 400, 5.0),
+    ));
+  }
+  let first = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: first }));
+  let png = add_png(nb, store);
+  let image = Block::new(
+    p(900.0, 900.0),
+    BlockContent::Image(ImageContent {
+      asset: Some(png),
+      size: Some(Size::new(300.0, 220.0)),
+      ..Default::default()
+    }),
+  );
+  let cell = |text: &str| TableCell {
+    items: vec![TextItem::Paragraph(para(vec![TextRun::plain(text)]))],
+    ..Default::default()
+  };
+  let table = Table {
+    borders: true,
+    column_widths: vec![80.0, 80.0],
+    rows: vec![TableRow {
+      cells: vec![cell("left"), cell("right")],
+      ..Default::default()
+    }],
+    ..Default::default()
+  };
+  let text = text_block(980.0, 1130.0, 200.0, vec![TextItem::Table(table)]);
+  let second = Block::new(
+    p(0.0, 0.0),
+    BlockContent::Ink(InkContent {
+      strokes: vec![
+        thin(Color::rgba(0, 0, 220, 160), p(990.0, 1000.0), p(1060.0, 1180.0)),
+        stroke(
+          InkTool::Pen,
+          Color::rgb(200, 30, 30),
+          4.0,
+          line(p(700.0, 1100.0), p(2200.0, 1000.0), 300, 10.0),
+        ),
+      ],
+    }),
+  );
+  (page(vec![first.clone(), image, text, second.clone()]), first, second)
+}
+
+/// Upload drops the page's CPU shapes; a tiled page never builds its full-detail ink as one shape list.
+#[test]
+fn cpu_shapes_dropped_after_upload() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ..) = tiled_page(&mut nb, &mut store);
+  let segments: usize = ink_strokes(&p).iter().map(|s| s.points.len() - 1).sum();
+  for threshold in [usize::MAX, 1] {
+    let mut canvas = tiled_canvas(&gpu, threshold);
+    let prepared = canvas.preparer().prepare(&p, &nb, &store);
+    if threshold == 1 {
+      assert!(
+        prepared.cpu_shape_bytes() < segments * 48,
+        "full detail is in tiles: {} bytes for {segments} segments",
+        prepared.cpu_shape_bytes()
+      );
+    }
+    canvas.set_prepared(d, q, prepared);
+    assert_eq!(canvas.cpu_shape_bytes(), 0, "threshold {threshold}");
+    canvas.set_page(d, q, &p, &nb, &store);
+    assert_eq!(canvas.cpu_shape_bytes(), 0, "threshold {threshold}");
+  }
+}
+
+/// Full detail from tiles draws exactly what one buffer draws: z-order with images, text and table borders, strokes
+/// crossing tile edges, and overlapping translucent strokes of different tiles.
+#[test]
+fn paged_ink_matches_contiguous_exact() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ..) = tiled_page(&mut nb, &mut store);
+  let mut one = tiled_canvas(&gpu, usize::MAX);
+  let mut tiled = tiled_canvas(&gpu, 1);
+  one.set_page(d, q, &p, &nb, &store);
+  tiled.set_page(d, q, &p, &nb, &store);
+  assert_eq!(one.page_bounds(), tiled.page_bounds());
+  let bounds = tiled.page_bounds().expect("bounds");
+  let views = [
+    ("whole page at full detail", fit_view((500, 500), bounds), Some(0)),
+    ("whole page", fit_view((500, 500), bounds), None),
+    (
+      "tile corner at 100 %",
+      view((480, 360), 1.0, Point::new(900.0, 920.0)),
+      None,
+    ),
+    (
+      "tile edge at 300 %",
+      view((300, 300), 3.0, Point::new(990.0, 990.0)),
+      None,
+    ),
+  ];
+  for (name, v, level) in views {
+    one.set_detail_level(level);
+    tiled.set_detail_level(level);
+    let expected = render_to_rgba(d, q, &mut one, &v);
+    let got = render_to_rgba(d, q, &mut tiled, &v);
+    assert!(expected.chunks(4).any(|px| px != WHITE), "{name}: draws");
+    let share = mismatch_with(&got, &expected, 0);
+    assert!(share == 0.0, "{name}: differs in {:.4} % of pixels", share * 100.0);
+  }
+  assert!(tiled.ink_tiles_resident() > 1);
+}
+
+/// A tile not uploaded yet draws level 1 in its place (no hole) and keeps the frame out of the page cache; the next
+/// frame with a budget draws full detail.
+#[test]
+fn missing_l0_tile_falls_back_to_level_1() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ..) = tiled_page(&mut nb, &mut store);
+  let v = view((480, 360), 1.0, Point::new(900.0, 920.0));
+  let mut one = tiled_canvas(&gpu, usize::MAX);
+  one.set_page(d, q, &p, &nb, &store);
+  let exact = render_to_rgba(d, q, &mut one, &v);
+  one.set_detail_level(Some(1));
+  let coarse = render_to_rgba(d, q, &mut one, &v);
+
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_page(d, q, &p, &nb, &store);
+  canvas.set_ink_upload_budget(0);
+  let first = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(canvas.is_loading(), "tiles still to upload");
+  assert_eq!(canvas.ink_tiles_resident(), 0);
+  assert!(first != exact);
+  let (mean, max) = channel_diff(&first, &coarse);
+  assert!(
+    mean <= 0.5 && max <= 128,
+    "level 1 where tiles are missing: mean {mean:.3}, max {max}"
+  );
+  let (mean, _) = channel_diff(&first, &exact);
+  assert!(mean <= 4.0, "close to full detail: mean {mean:.3}");
+  let renders = canvas.page_renders();
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.page_renders(), renders + 1, "an incomplete frame is not cached");
+
+  canvas.set_ink_upload_budget(oxnote_canvas::ink_tiles::DEFAULT_INK_UPLOAD_BUDGET);
+  let second = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(!canvas.is_loading());
+  assert!(second == exact, "full detail once uploaded");
+}
+
+/// Two tiles 3000 pt apart, each with a few strokes, and views on each at 100 %.
+fn two_tile_page() -> (Page, Block, View, View) {
+  let p = |x: f32, y: f32| Point::new(x, y);
+  let strokes = vec![
+    stroke(
+      InkTool::Pen,
+      Color::rgb(20, 40, 160),
+      3.0,
+      line(p(20.0, 40.0), p(280.0, 60.0), 80, 6.0),
+    ),
+    stroke(
+      InkTool::Pen,
+      Color::rgba(0, 0, 0, 128),
+      0.75,
+      line(p(30.0, 120.0), p(290.0, 70.0), 200, 4.0),
+    ),
+    curved(stroke(
+      InkTool::Pen,
+      Color::rgb(200, 30, 30),
+      2.0,
+      line(p(40.0, 150.0), p(260.0, 170.0), 12, 15.0),
+    )),
+    stroke(
+      InkTool::Highlighter,
+      Color::rgb(255, 230, 0),
+      12.0,
+      line(p(20.0, 200.0), p(280.0, 205.0), 20, 2.0),
+    ),
+    stroke(
+      InkTool::Pen,
+      Color::BLACK,
+      2.0,
+      line(p(20.0, 3040.0), p(280.0, 3100.0), 80, 6.0),
+    ),
+  ];
+  let ink = Block::new(Point::new(10.0, 10.0), BlockContent::Ink(InkContent { strokes }));
+  let size = (320, 260);
+  (
+    page(vec![ink.clone()]),
+    ink,
+    view(size, 1.0, Point::ZERO),
+    view(size, 1.0, Point::new(0.0, 3000.0)),
+  )
+}
+
+/// Lifting thin translucent, fit-to-curve and highlighter strokes, dragging them and dropping them where they were
+/// shows the page as before, with the CPU shapes gone; on one buffer and on tiles.
+#[test]
+fn unlift_restore_matches_after_cpu_shapes_dropped() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (p, ink, a, _) = two_tile_page();
+  let BlockContent::Ink(content) = &ink.content else {
+    unreachable!()
+  };
+  for threshold in [usize::MAX, 1] {
+    let mut canvas = tiled_canvas(&gpu, threshold);
+    canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
+    assert_eq!(canvas.cpu_shape_bytes(), 0);
+    for (zoom, origin) in [(1.0, Point::ZERO), (4.0, Point::new(40.0, 75.0)), (0.03, Point::ZERO)] {
+      let v = View { zoom, origin, ..a };
+      let before = render_to_rgba(d, q, &mut canvas, &v);
+      let lifted: Vec<_> = content.strokes[1..4]
+        .iter()
+        .map(|s| (ink.id, Point::new(10.0, 10.0), s.clone()))
+        .collect();
+      canvas.lift(d, q, &lifted);
+      canvas.set_lift_offset(q, Point::new(40.0, 10.0));
+      assert!(
+        render_to_rgba(d, q, &mut canvas, &v) != before,
+        "threshold {threshold}, zoom {zoom}: moved"
+      );
+      canvas.unlift(d, q, true);
+      assert!(
+        render_to_rgba(d, q, &mut canvas, &v) == before,
+        "threshold {threshold}, zoom {zoom}: restored"
+      );
+    }
+  }
+}
+
+/// An erased stroke stays erased when its tile is evicted and uploaded again.
+#[test]
+fn erased_stroke_stays_hidden_after_tile_eviction() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ink, a, b) = two_tile_page();
+  let BlockContent::Ink(content) = &ink.content else {
+    unreachable!()
+  };
+  let erased = content.strokes[1].id;
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_ink_budget(1);
+  canvas.set_page(d, q, &p, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &a);
+  canvas.remove_strokes(d, q, &[(ink.id, erased)]);
+  let hidden = render_to_rgba(d, q, &mut canvas, &a);
+  render_to_rgba(d, q, &mut canvas, &b);
+  render_to_rgba(d, q, &mut canvas, &b);
+  assert_eq!(canvas.ink_tiles_resident(), 1, "the first tile was evicted");
+  let again = render_to_rgba(d, q, &mut canvas, &a);
+  assert!(again == hidden, "erased after the tile came back");
+  let mut kept = ink.clone();
+  if let BlockContent::Ink(c) = &mut kept.content {
+    c.strokes.retain(|s| s.id != erased);
+  }
+  let mut fresh = tiled_canvas(&gpu, 1);
+  fresh.set_page(d, q, &page(vec![kept]), &nb, &store);
+  assert!(again == render_to_rgba(d, q, &mut fresh, &a));
+}
+
+/// A lifted stroke stays hidden while its tile is evicted and uploaded again, and a restoring drop shows it exactly
+/// as before.
+#[test]
+fn lifted_stroke_restored_after_tiled_eviction() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ink, a, b) = two_tile_page();
+  let BlockContent::Ink(content) = &ink.content else {
+    unreachable!()
+  };
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_ink_budget(1);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let original = render_to_rgba(d, q, &mut canvas, &a);
+  let lifted: Vec<_> = content.strokes[..2]
+    .iter()
+    .map(|s| (ink.id, Point::new(10.0, 10.0), s.clone()))
+    .collect();
+  canvas.lift(d, q, &lifted);
+  canvas.set_lift_offset(q, Point::new(30.0, 20.0));
+  let dragging = render_to_rgba(d, q, &mut canvas, &a);
+  render_to_rgba(d, q, &mut canvas, &b);
+  render_to_rgba(d, q, &mut canvas, &b);
+  assert_eq!(canvas.ink_tiles_resident(), 1, "the first tile was evicted");
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &a) == dragging,
+    "still lifted after the tile came back"
+  );
+  canvas.unlift(d, q, true);
+  assert!(render_to_rgba(d, q, &mut canvas, &a) == original, "restored");
+  // evicted while lifted, restored while away: the tile comes back with the strokes
+  canvas.lift(d, q, &lifted);
+  render_to_rgba(d, q, &mut canvas, &b);
+  render_to_rgba(d, q, &mut canvas, &b);
+  canvas.unlift(d, q, true);
+  assert!(
+    render_to_rgba(d, q, &mut canvas, &a) == original,
+    "restored while evicted"
+  );
+}

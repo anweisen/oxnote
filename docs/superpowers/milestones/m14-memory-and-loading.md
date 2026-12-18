@@ -49,6 +49,18 @@ with at most 3 pages in memory and reads neighbour pages in the background):
 | `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | 1,072.7 ms (cold, incl. writing the snapshot) | 955.8 / 1,016.5 MiB RSS | scroll p50 28.09 ms, p99 60.69 ms; fling p50 25.17 ms, p99 46.88 ms | 3/24 pages loaded (store 13.41 MiB peak); was 1,243.4 / 1,291.2 MiB, 24/24 pages |
 | `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | 1,240 ms | 5.2 / 6.5 MB JS heap | rAF p50 16.7 ms, p95 33.3 ms, max 33.4 ms (n=158) | web assets unchanged until Task 7 |
 
+After Task 5 (2026-12-18; CPU `Scene::shapes` dropped after upload, full-detail ink of pages above 65,536 segments in
+1024 pt GPU tiles under a 24 MiB budget, level 1 drawn where a tile in view is still uploading). Before = `af59c8b`,
+same machine and session:
+
+| Benchmark / Test | Backend / Profile | Before | After | Notes |
+|---|---|---|---|---|
+| `bench -- --memory` (3 runs) | Intel iGPU Vulkan, release | upload 131-134 ms; `ink_gpu` 123.96 MiB; scroll 100 % p50 2.27-2.36 ms, p99 2.99-4.34 ms; fling p50 2.25-2.29 ms, p99 2.53-2.68 ms | upload 123-125 ms; `ink_gpu` 38.51 MiB (15.93 MiB resident coarse levels, highlighters and other shapes + 8 tiles), CPU shapes 0 B, tile source 31.18 MiB CPU; scroll p50 2.70-3.99 ms, p99 4.42-8.21 ms; fling p50 2.38-2.93 ms, p99 3.39-5.88 ms | synthetic strokes are off the 1/256 pt grid, so tiles keep their `StrokePoints` (packed only for strokes read from a notebook folder) |
+| `bench -- --synthetic-large` (3 runs) | Intel iGPU Vulkan, release | full page mean 3.29-3.36 ms; 100 % mean 2.27-2.34 ms; write 100 % mean 0.39-0.47 ms | full page mean 3.36-3.60 ms; 100 % mean 2.53-2.55 ms; write 100 % mean 0.42-0.44 ms; fit-to-curve 100 % mean 4.49-5.48 ms (was 3.57-3.63) | budget: 8.97 / 37.7 / 2.0 ms |
+| `memory_and_scroll_full` (24 pages) | Mesa llvmpipe (`readback`), release | 954.8 / 996.3 MiB RSS; `ink_gpu` 62.05 MiB; scroll p50 29.12 ms, p99 60.98 ms; fling p50 24.12 ms, p99 56.75 ms | 715.0 / 715.1 MiB RSS; `ink_gpu` 15.74 MiB; scroll p50 24.28 ms, p99 54.93 ms; fling p50 21.16 ms, p99 32.02 ms | open-to-first-page 1,061 -> 1,018 ms |
+| `latency_full` (20 000 strokes) | Mesa llvmpipe, release | write p50/p95 11.64/17.14 ms, lasso 12.06/17.66 ms, drag 18.78/25.10 ms | write 11.54/16.37 ms, lasso 11.21/15.77 ms, drag 17.65/25.24 ms | M10 latency unchanged |
+| `web/test/smoke.js` multi-page section (8 pages) | Headless Chromium SwiftShader WebGL2, release wasm | 1,240 ms; 5.2 / 6.5 MB JS heap | 1,265 ms; 5.2 / 6.5 MB JS heap; rAF p50 16.7 ms, max 33.4 ms (n=157) | |
+
 Approach:
 - Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
   decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)

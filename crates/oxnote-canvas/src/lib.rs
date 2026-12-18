@@ -8,6 +8,7 @@ pub mod detail;
 mod fonts;
 mod header;
 mod images;
+pub mod ink_tiles;
 pub mod nav;
 mod owners;
 mod pdf;
@@ -34,8 +35,9 @@ pub use view::{PX_PER_PT, View, start_origin};
 
 use crate::fonts::Fonts;
 use crate::images::Decoded;
+use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
 use crate::render::{Renderer, log_error};
-use crate::scene::{ImageInfo, Scene};
+use crate::scene::{ImageInfo, Scene, StrokeLevels};
 use crate::shape::Shape;
 
 /// Options for [`Canvas::with_options`].
@@ -74,6 +76,9 @@ pub struct Canvas {
   added: Vec<Added>,
   /// Strokes lifted for a drag ([`Canvas::lift`]): hidden where the page draws them.
   lifted: HashSet<(BlockId, StrokeId)>,
+  /// The lifted strokes themselves: the page's CPU shapes are gone after the upload, so a restoring
+  /// [`Canvas::unlift`] expands these again.
+  lifted_strokes: Vec<(BlockId, Point, Stroke)>,
   /// Image bytes uploaded per frame, see [`Canvas::set_upload_budget`].
   upload_budget: u64,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
@@ -115,10 +120,12 @@ impl Canvas {
         max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
         srgb: format.is_srgb(),
         header_date: options.header_date,
+        ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
       },
       scene: None,
       added: Vec::new(),
       lifted: HashSet::new(),
+      lifted_strokes: Vec::new(),
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       images: ImageCache::default(),
@@ -166,7 +173,9 @@ impl Canvas {
     self
       .renderer
       .upload_images(device, queue, self.upload_budget, &HashSet::new());
-    self.scene = Some(prepared.scene);
+    let mut scene = prepared.scene;
+    scene.drop_cpu_shapes();
+    self.scene = Some(scene);
     self.added.clear();
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
     self.hide_lifted(device, queue);
@@ -177,6 +186,7 @@ impl Canvas {
     self.scene = None;
     self.added.clear();
     self.lifted.clear();
+    self.lifted_strokes.clear();
     self.renderer.clear_page();
   }
 
@@ -208,7 +218,10 @@ impl Canvas {
     let mut hidden = Vec::new();
     let before = self.added.len();
     for key in strokes {
-      hidden.extend(scene.strokes.remove(key));
+      if let Some(shapes) = scene.strokes.remove(key) {
+        hidden.push(shapes);
+        scene.hidden_strokes.insert(*key);
+      }
       self.added.retain(|a| a.key != *key);
     }
     self.renderer.hide(queue, &hidden);
@@ -263,6 +276,7 @@ impl Canvas {
       return;
     }
     self.lifted = strokes.iter().map(|(b, _, s)| (*b, s.id)).collect();
+    self.lifted_strokes = strokes.to_vec();
     self.hide_lifted(device, queue);
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
     for (_, origin, stroke) in strokes {
@@ -288,14 +302,27 @@ impl Canvas {
       return;
     }
     let keys = std::mem::take(&mut self.lifted);
+    let lifted = std::mem::take(&mut self.lifted_strokes);
     self.renderer.set_lifted(device, queue, &mut [], &[]);
     if !restore {
       self.added.retain(|a| !keys.contains(&a.key));
       return;
     }
-    if let Some(scene) = &self.scene {
-      let ranges: Vec<_> = keys.iter().filter_map(|k| scene.strokes.get(k).cloned()).collect();
-      self.renderer.show(queue, &ranges, scene);
+    if let Some(scene) = &mut self.scene {
+      // expanded like `Scene::build` did, at the origin it used
+      let mut levels = StrokeLevels::default();
+      let mut writes = Vec::new();
+      for (block, origin, stroke) in &lifted {
+        let key = (*block, stroke.id);
+        let Some(shapes) = scene.strokes.get(&key) else {
+          continue;
+        };
+        scene.hidden_strokes.remove(&key);
+        let origin = scene.ink_origins.get(block).copied().unwrap_or(*origin);
+        levels.expand(stroke, origin, true);
+        writes.push((shapes.clone(), levels.out.clone()));
+      }
+      self.renderer.restore(queue, &writes);
     }
     if self.added.iter().any(|a| a.hidden) {
       self.added.iter_mut().for_each(|a| a.hidden = false);
@@ -320,7 +347,7 @@ impl Canvas {
 
   /// Hides the lifted strokes in the uploaded page and among the added ones.
   fn hide_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-    let Some(scene) = &self.scene else { return };
+    let Some(scene) = &mut self.scene else { return };
     if self.lifted.is_empty() {
       return;
     }
@@ -329,6 +356,7 @@ impl Canvas {
       .iter()
       .filter_map(|k| scene.strokes.get(k).cloned())
       .collect();
+    scene.hidden_strokes.extend(self.lifted.iter().copied());
     self.renderer.hide(queue, &ranges);
     let mut changed = false;
     for a in &mut self.added {
@@ -341,10 +369,48 @@ impl Canvas {
     }
   }
 
-  /// Whether images of the page are still being uploaded (a few per frame, visible ones first); until then they draw
-  /// nothing. Hosts keep requesting frames while this is true.
+  /// Whether images of the page are still being uploaded (a few per frame, visible ones first; until then they draw
+  /// nothing), or the last frame drew ink of a tile still to upload at a coarser level. Hosts keep requesting frames
+  /// while this is true.
   pub fn is_loading(&self) -> bool {
-    self.renderer.images_pending()
+    self.renderer.images_pending() || self.renderer.ink_missing()
+  }
+
+  /// GPU memory for full-detail ink tiles of huge pages ([`ink_tiles`]); tiles drawn in the current frame stay even
+  /// above it. Default [`ink_tiles::DEFAULT_INK_GPU_BUDGET`].
+  pub fn set_ink_budget(&mut self, bytes: u64) {
+    self.renderer.set_ink_budget(bytes);
+  }
+
+  /// Test hook: pages with more full-detail ink segments than this are tiled; applies to pages prepared afterwards,
+  /// also by preparers made afterwards.
+  #[doc(hidden)]
+  pub fn set_ink_tile_threshold(&mut self, shapes: usize) {
+    self.prep.ink_tile_threshold = shapes;
+  }
+
+  /// Test hook: ink tile bytes uploaded per frame, see [`ink_tiles::DEFAULT_INK_UPLOAD_BUDGET`].
+  #[doc(hidden)]
+  pub fn set_ink_upload_budget(&mut self, bytes: u64) {
+    self.renderer.ink_upload_budget = bytes;
+  }
+
+  /// Test hook: bytes of CPU shape copies the current page still holds (0 once uploaded).
+  #[doc(hidden)]
+  pub fn cpu_shape_bytes(&self) -> usize {
+    self.scene.as_ref().map_or(0, Scene::cpu_shape_bytes)
+  }
+
+  /// Test hook: bytes of the compact CPU source of full-detail ink tiles.
+  #[doc(hidden)]
+  pub fn ink_tile_cpu_bytes(&self) -> usize {
+    self.scene.as_ref().map_or(0, |s| s.ink.cpu_bytes())
+  }
+
+  /// Test hook: full-detail ink tiles uploaded.
+  #[doc(hidden)]
+  pub fn ink_tiles_resident(&self) -> usize {
+    self.renderer.ink_tiles_resident()
   }
 
   /// Image bytes uploaded per `render` (at least one image), so `set_prepared` of an image-heavy page does not block
@@ -568,6 +634,12 @@ impl PreparedPage {
   pub fn bounds(&self) -> Option<Rect> {
     self.scene.bounds
   }
+
+  /// Test hook: bytes of the shapes to upload; a tiled page holds no full-detail ink here.
+  #[doc(hidden)]
+  pub fn cpu_shape_bytes(&self) -> usize {
+    self.scene.cpu_shape_bytes()
+  }
 }
 
 /// Settings of a canvas that page preparation needs.
@@ -576,6 +648,7 @@ struct Prep {
   max_side: u32,
   srgb: bool,
   header_date: HeaderDateFormat,
+  ink_tile_threshold: usize,
 }
 
 fn prepare(
@@ -630,7 +703,7 @@ fn prepare(
     );
     decoded.push(d.clone());
   }
-  let scene = Scene::build(page, context, fonts, &infos, prep.header_date);
+  let scene = Scene::build(page, context, fonts, &infos, prep.header_date, prep.ink_tile_threshold);
   PreparedPage {
     scene,
     decoded,
@@ -722,6 +795,19 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
   let first = HashSet::new();
   while canvas.renderer.upload_images(device, queue, u64::MAX, &first) {}
   canvas.upload_budget = budget;
+  let ink = std::mem::replace(&mut canvas.renderer.ink_upload_budget, u64::MAX);
+  let out = readback(device, queue, canvas, view);
+  canvas.renderer.ink_upload_budget = ink;
+  out
+}
+
+/// Test hook: like [`render_to_rgba`], but one frame as a window would draw it, with the upload budgets as set.
+#[doc(hidden)]
+pub fn render_step_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
+  readback(device, queue, canvas, view)
+}
+
+fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
   use wgpu::TextureFormat as F;
   let format = canvas.format();
   let bgra = match format {
@@ -887,6 +973,7 @@ mod tests {
       max_side: MAX_TEXTURE_SIDE,
       srgb: true,
       header_date: format_header_date,
+      ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
     };
     prepare(fonts, prep, page, nb, store, cache)
   }

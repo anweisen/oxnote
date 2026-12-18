@@ -403,11 +403,13 @@ fn memory_bench() {
   let target = target(&device);
 
   println!(
-    "memory-bench: seed {SEED:#x}, {} blocks, {LARGE_STROKES} strokes, {} ink segments; build {:.0} ms, upload {:.0} ms",
+    "memory-bench: seed {SEED:#x}, {} blocks, {LARGE_STROKES} strokes, {} ink segments; build {:.0} ms, upload {:.0} ms; \
+     resident ink (coarse levels, highlighters, other shapes) {:.2} MiB",
     page.blocks.len(),
     ink_segments(&page),
     ms(built),
     ms(upload),
+    canvas.ink_gpu_bytes() as f64 / (1024.0 * 1024.0),
   );
 
   // 100 % scroll across the page height
@@ -464,9 +466,13 @@ fn memory_bench() {
   print_percentiles("fling 8 px/ms", &fling_frames);
 
   println!(
-    "  cache: ink_gpu {:.2} MiB ({} B), images {:.2} MiB ({} B), pdf_tiles {:.2} MiB ({} B)",
+    "  cache: ink_gpu {:.2} MiB ({} B, {} ink tiles), cpu shapes {} B, ink tile source {:.2} MiB, images {:.2} MiB ({} B), pdf_tiles {:.2} MiB \
+     ({} B)",
     canvas.ink_gpu_bytes() as f64 / (1024.0 * 1024.0),
     canvas.ink_gpu_bytes(),
+    canvas.ink_tiles_resident(),
+    canvas.cpu_shape_bytes(),
+    canvas.ink_tile_cpu_bytes() as f64 / (1024.0 * 1024.0),
     canvas.image_cache_bytes() as f64 / (1024.0 * 1024.0),
     canvas.image_cache_bytes(),
     canvas.pdf_cache_bytes() as f64 / (1024.0 * 1024.0),

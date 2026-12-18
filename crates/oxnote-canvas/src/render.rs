@@ -9,6 +9,7 @@ use crate::background::{self, LineRect};
 use crate::detail::{self, LEVELS};
 use crate::fonts::Fonts;
 use crate::images::Decoded;
+use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache, uploads_within};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
 use crate::scene::{Cmd, Scene, StrokeShapes, visible_runs};
@@ -72,6 +73,12 @@ pub struct Renderer {
   lines: Dynamic,
   /// Decoded images of the current page not uploaded yet, by texture index.
   pending_images: Vec<(usize, Decoded)>,
+  /// Budget of uploaded full-detail ink tiles.
+  ink_budget: u64,
+  /// Ink tile bytes uploaded per frame.
+  pub ink_upload_budget: u64,
+  /// The last frame drew a visible tile at a coarser level: it was not uploaded yet.
+  ink_missing: bool,
 }
 
 /// Offscreen copy of everything below the overlays (`delta`, `wet`), at the target's size and format.
@@ -103,6 +110,65 @@ struct PageGpu {
   textures: Vec<Option<wgpu::BindGroup>>,
   /// Total RGBA bytes (including mips) of uploaded textures in `textures`.
   image_bytes: u64,
+  /// Full-detail ink tiles of a tiled page, uploaded while in view.
+  tiles: InkTileCache<TileGpu>,
+}
+
+struct TileGpu {
+  shapes: wgpu::Buffer,
+  windows: Option<Windows>,
+}
+
+impl PageGpu {
+  /// The buffer holding a stroke's instances at `level` and its length: highlighters at level 0 only, full detail of
+  /// a tiled stroke in its tile while uploaded.
+  fn buffer(&self, highlighter: bool, level: usize, tile: Option<u32>) -> Option<(&wgpu::Buffer, u32)> {
+    if let Some(t) = tile {
+      return self
+        .tiles
+        .get(t)
+        .map(|g| (&g.shapes, (g.shapes.size() / SHAPE_BYTES) as u32));
+    }
+    if highlighter {
+      return self
+        .highlighter
+        .as_ref()
+        .filter(|_| level == 0)
+        .map(|b| (b, self.highlighter_len));
+    }
+    let l = &self.levels[level];
+    l.shapes.as_ref().map(|b| (b, l.len))
+  }
+}
+
+/// The pixels of a `size` target that page rectangle `r` covers in `view`, grown by the 2 px a quad reaches past its
+/// shape: `(x, y, width, height)`, `None` when off screen.
+fn scissor(r: oxnote_core::Rect, view: &View, size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+  let k = view.px_per_pt();
+  let px = |v: f32, o: f32, max: u32, round: fn(f32) -> f32| round((v - o) * k).clamp(0.0, max as f32) as u32;
+  let x0 = px(r.origin.x, view.origin.x, size.0, |v| (v - 2.0).floor());
+  let y0 = px(r.origin.y, view.origin.y, size.1, |v| (v - 2.0).floor());
+  let x1 = px(r.right(), view.origin.x, size.0, |v| (v + 2.0).ceil());
+  let y1 = px(r.bottom(), view.origin.y, size.1, |v| (v + 2.0).ceil());
+  (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Byte offset of instance `i`.
+fn at(i: u32) -> u64 {
+  u64::from(i) * SHAPE_BYTES
+}
+
+/// `view`'s visible rectangle grown by the farthest a shape's quad reaches past its bounds (antialiasing, hairline
+/// minimum): what a frame cannot skip.
+fn cull_rect(view: &View) -> oxnote_core::Rect {
+  let margin = 2.0 / view.px_per_pt();
+  let v = view.visible();
+  oxnote_core::Rect::new(
+    v.origin.x - margin,
+    v.origin.y - margin,
+    v.size.width + 2.0 * margin,
+    v.size.height + 2.0 * margin,
+  )
 }
 
 /// Instances that change while a page is shown (strokes added since `set_page`, wet ink), rewritten as a whole.
@@ -494,6 +560,9 @@ impl Renderer {
       pdf_quads: Dynamic::default(),
       lines: Dynamic::default(),
       pending_images: Vec::new(),
+      ink_budget: DEFAULT_INK_GPU_BUDGET,
+      ink_upload_budget: DEFAULT_INK_UPLOAD_BUDGET,
+      ink_missing: false,
     }
   }
 
@@ -552,7 +621,9 @@ impl Renderer {
       quads,
       textures,
       image_bytes: 0,
+      tiles: InkTileCache::new(self.ink_budget),
     });
+    self.ink_missing = false;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
     self.invalidate();
@@ -626,7 +697,7 @@ impl Renderer {
         .filter_map(|l| l.shapes.as_ref())
         .map(wgpu::Buffer::size)
         .sum();
-      levels + p.highlighter.as_ref().map_or(0, wgpu::Buffer::size)
+      levels + p.highlighter.as_ref().map_or(0, wgpu::Buffer::size) + p.tiles.bytes()
     });
     let overlay_bytes = [
       &self.overlay.delta.shapes.buffer,
@@ -705,50 +776,126 @@ impl Renderer {
 
   /// Overwrite instances of the uploaded page with empty ones, which draw nothing, at every level of detail.
   pub fn hide(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes]) {
-    self.rewrite(queue, ranges, None);
-  }
-
-  /// Write the instances of `ranges` back from `scene`, the page as uploaded, after [`Self::hide`].
-  pub fn show(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes], scene: &Scene) {
-    self.rewrite(queue, ranges, Some(scene));
-  }
-
-  /// Writes `ranges` of the page's buffers, adjacent ones as one write: empty shapes, or those of `scene`.
-  fn rewrite(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes], scene: Option<&Scene>) {
     self.invalidate();
     let Some(page) = &self.page else { return };
     let empty = |n: usize| vec![Shape::zeroed(); n];
     for highlighter in [false, true] {
       for level in 0..LEVELS {
-        let (buffer, len, source) = if highlighter {
-          (
-            page.highlighter.as_ref().filter(|_| level == 0),
-            page.highlighter_len,
-            scene.map(|s| &s.highlighter[..]),
-          )
-        } else {
-          (
-            page.levels[level].shapes.as_ref(),
-            page.levels[level].len,
-            scene.map(|s| &s.shapes[level][..]),
-          )
+        let Some((buffer, len)) = page.buffer(highlighter, level, None) else {
+          continue;
         };
-        let Some(buffer) = buffer else { continue };
         let parts = ranges
           .iter()
-          .filter(|r| r.highlighter == highlighter)
+          .filter(|r| r.highlighter == highlighter && (level > 0 || r.tile.is_none()))
           .map(|r| r.ranges[level].clone())
           .filter(|r| !r.is_empty() && r.end <= len);
         for range in merged(parts) {
-          let at = range.start as u64 * std::mem::size_of::<Shape>() as u64;
-          match source.and_then(|s| s.get(range.start as usize..range.end as usize)) {
-            Some(shapes) => queue.write_buffer(buffer, at, bytemuck::cast_slice(shapes)),
-            None if source.is_none() => queue.write_buffer(buffer, at, bytemuck::cast_slice(&empty(range.len()))),
-            None => {}
-          }
+          queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
         }
       }
     }
+    for r in ranges.iter().filter(|r| !r.highlighter && !r.ranges[0].is_empty()) {
+      if let Some((buffer, len)) = r.tile.and_then(|t| page.buffer(false, 0, Some(t)))
+        && r.ranges[0].end <= len
+      {
+        let range = &r.ranges[0];
+        queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
+      }
+    }
+  }
+
+  /// Writes strokes hidden by [`Self::hide`] back: each with its instances per level, expanded again as
+  /// `Scene::build` did. A full-detail tile not uploaded now expands without them hidden when it is.
+  pub fn restore(&mut self, queue: &wgpu::Queue, strokes: &[(StrokeShapes, [Vec<Shape>; LEVELS])]) {
+    self.invalidate();
+    let Some(page) = &self.page else { return };
+    for (r, levels) in strokes {
+      for (level, shapes) in levels.iter().enumerate() {
+        let range = &r.ranges[level];
+        let tile = if level == 0 && !r.highlighter { r.tile } else { None };
+        if range.is_empty() || shapes.len() != range.len() {
+          continue;
+        }
+        if let Some((buffer, len)) = page.buffer(r.highlighter, level, tile)
+          && range.end <= len
+        {
+          queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(shapes));
+        }
+      }
+    }
+  }
+
+  /// See [`crate::Canvas::set_ink_budget`].
+  pub fn set_ink_budget(&mut self, bytes: u64) {
+    self.ink_budget = bytes;
+    if let Some(page) = &mut self.page {
+      page.tiles.budget = bytes;
+      page.tiles.evict();
+    }
+  }
+
+  pub fn ink_missing(&self) -> bool {
+    self.ink_missing
+  }
+
+  pub fn ink_tiles_resident(&self) -> usize {
+    self.page.as_ref().map_or(0, |p| p.tiles.resident())
+  }
+
+  /// The level of detail `view` draws ink at.
+  fn level(&self, view: &View) -> usize {
+    self
+      .forced_level
+      .unwrap_or_else(|| detail::level_for(view.px_per_pt()))
+      .min(LEVELS - 1)
+  }
+
+  /// Uploads full-detail tiles of `scene` in view that are missing, within the frame's budget, then evicts the least
+  /// recently drawn ones over the budget. Returns whether a tile in view is still missing.
+  fn upload_ink_tiles(&mut self, device: &wgpu::Device, scene: &Scene, view: &View) -> bool {
+    let level = self.level(view);
+    let Some(page) = &mut self.page else { return false };
+    page.tiles.begin_frame();
+    if scene.ink.tiles.is_empty() || level != 0 {
+      return false;
+    }
+    let cull = cull_rect(view);
+    let missing: Vec<u32> = (0..scene.ink.tiles.len() as u32)
+      .filter(|&t| {
+        let tile = &scene.ink.tiles[t as usize];
+        tile.shapes > 0 && intersects(tile.bounds, cull) && !page.tiles.touch(t)
+      })
+      .collect();
+    let n = uploads_within(
+      self.ink_upload_budget,
+      missing.iter().map(|&t| scene.ink.tiles[t as usize].gpu_bytes()),
+    );
+    let storage = if self.owners.is_some() {
+      wgpu::BufferUsages::STORAGE
+    } else {
+      wgpu::BufferUsages::empty()
+    };
+    let mut shapes = Vec::new();
+    for &t in &missing[..n] {
+      let tile = &scene.ink.tiles[t as usize];
+      tile.expand(&scene.hidden_strokes, &mut shapes);
+      let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("oxnote ink tile"),
+        contents: bytemuck::cast_slice(&shapes),
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | storage,
+      });
+      let windows = self.owners.as_ref().map(|o| o.windows(device, &buffer, tile.shapes));
+      page.tiles.insert(
+        t,
+        TileGpu {
+          shapes: buffer,
+          windows,
+        },
+        tile.gpu_bytes(),
+      );
+    }
+    page.tiles.evict();
+    n < missing.len()
   }
 
   /// See [`crate::Canvas::set_owner_window_bytes`].
@@ -788,6 +935,7 @@ impl Renderer {
   pub fn clear_page(&mut self) {
     self.page = None;
     self.pending_images.clear();
+    self.ink_missing = false;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
     self.clear_lifted();
@@ -985,6 +1133,9 @@ impl Renderer {
       0,
       bytemuck::bytes_of(&self.lifted_uniforms(uniforms)),
     );
+    self.ink_missing = scene.is_some_and(|s| self.upload_ink_tiles(device, s, view));
+    // a frame with coarse ink in place of a missing tile changes when the tile arrives
+    let pdf_missing = pdf_missing || self.ink_missing;
     let key = (*view, self.generation);
     // the wet highlighter goes into the highlighter layer, below the page's ink
     let wet_highlighter = self.overlay.wet_highlighter.len > 0;
@@ -1159,12 +1310,12 @@ impl Renderer {
       }
     }
 
-    let level = self
-      .forced_level
-      .unwrap_or_else(|| detail::level_for(k))
-      .min(LEVELS - 1);
+    let level = self.level(view);
     if scene.is_some() {
       self.level_windows(device, level);
+      if self.ink_missing {
+        self.level_windows(device, 1);
+      }
     }
     let page = self.page.as_ref().filter(|_| scene.is_some());
     let has_highlighter = page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter());
@@ -1243,15 +1394,7 @@ impl Renderer {
       pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
       pass.draw(0..3, 0..1);
     }
-    // a shape's quad reaches up to 1.5 px past its bounds (antialiasing, hairline minimum)
-    let margin = 2.0 / k;
-    let v = view.visible();
-    let cull = oxnote_core::Rect::new(
-      v.origin.x - margin,
-      v.origin.y - margin,
-      v.size.width + 2.0 * margin,
-      v.size.height + 2.0 * margin,
-    );
+    let cull = cull_rect(view);
     let mut batch = 0;
     for (ci, cmd) in scene.cmds.iter().enumerate() {
       match cmd {
@@ -1267,6 +1410,55 @@ impl Renderer {
               }
             }
             None => owners::draw(&mut pass, buffer, gpu.windows.as_ref(), ranges[level].clone()),
+          }
+        }
+        Cmd::InkTiles(_) if level > 0 => {
+          let gpu = &page.levels[level];
+          let Some(buffer) = &gpu.shapes else { continue };
+          pass.set_pipeline(&self.shapes);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          for r in visible_runs(&scene.runs[level][ci], cull) {
+            owners::draw(&mut pass, buffer, gpu.windows.as_ref(), r);
+          }
+        }
+        Cmd::InkTiles(li) => {
+          let layer = &scene.ink.layers[*li];
+          pass.set_pipeline(&self.shapes);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          // a tile in view still to upload: level 1 there, cut to the tile, below this layer's full detail
+          let coarse = &page.levels[1];
+          if self.ink_missing
+            && let Some(buffer) = &coarse.shapes
+          {
+            for &t in &layer.tiles {
+              let tile = &scene.ink.tiles[t as usize];
+              if !intersects(tile.bounds, cull) || page.tiles.get(t).is_some() {
+                continue;
+              }
+              let Some((x, y, w, h)) = scissor(tile.bounds, view, size) else {
+                continue;
+              };
+              pass.set_scissor_rect(x, y, w, h);
+              for r in visible_runs(&scene.runs[1][ci], tile.bounds) {
+                owners::draw(&mut pass, buffer, coarse.windows.as_ref(), r);
+              }
+            }
+            pass.set_scissor_rect(0, 0, size.0, size.1);
+          }
+          // runs of one tile with nothing drawn between them are one draw
+          let mut draws: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
+          for run in layer.runs.iter().filter(|r| intersects(r.bounds, cull)) {
+            if page.tiles.get(run.tile).is_none() {
+              continue;
+            }
+            match draws.last_mut() {
+              Some((t, r)) if *t == run.tile && r.end == run.range.start => r.end = run.range.end,
+              _ => draws.push((run.tile, run.range.clone())),
+            }
+          }
+          for (t, range) in draws {
+            let gpu = page.tiles.get(t).expect("resident tile");
+            owners::draw(&mut pass, &gpu.shapes, gpu.windows.as_ref(), range);
           }
         }
         Cmd::Image(i) => {

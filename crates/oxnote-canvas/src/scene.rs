@@ -15,6 +15,7 @@ use crate::HeaderDateFormat;
 use crate::detail::{self, DETAIL_TOLERANCE_PT, LEVELS};
 use crate::fonts::{Fonts, InstalledFont, is_math_font};
 use crate::header;
+use crate::ink_tiles::{InkLayer, InkTiles, TileStroke};
 use crate::pdf::PdfSlot;
 use crate::shape::{self, Shape, rgba};
 
@@ -67,6 +68,9 @@ pub struct ImageInfo {
 pub enum Cmd {
   /// Instances of `Scene::shapes[level]`, one range per level.
   Shapes([Range<u32>; LEVELS]),
+  /// Ink layer `Scene::ink.layers[i]` of a tiled page: full detail from its tiles, coarse levels from
+  /// `Scene::shapes`.
+  InkTiles(usize),
   Image(usize),
   Text(Range<usize>),
   /// Rendered tiles of `Scene::pdf[i]`, drawn over its preview or placeholder.
@@ -98,7 +102,12 @@ pub struct ImageQuad {
 pub struct Scene {
   /// Per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same shapes in the
   /// same order with each ink stroke simplified. Ink carries its stroke links ([`crate::owners::link_strokes`]).
+  /// On a tiled page level 0 holds no ink (it is in `ink`). Emptied once uploaded ([`Scene::drop_cpu_shapes`]).
   pub shapes: [Vec<Shape>; LEVELS],
+  /// Full-detail ink of a page with more than the tile threshold of segments; empty otherwise.
+  pub ink: InkTiles,
+  /// Strokes erased or lifted since the upload: tiles uploaded later leave them out.
+  pub hidden_strokes: HashSet<(BlockId, StrokeId)>,
   /// Highlighter ink, drawn first into its own layer.
   pub highlighter: Vec<Shape>,
   pub texts: Vec<TextBox>,
@@ -167,11 +176,72 @@ pub fn visible_runs(runs: &[Run], visible: Rect) -> Vec<Range<u32>> {
 }
 
 /// Where a stroke's instances are: in `Scene::highlighter` (`ranges[0]`; highlighters have no coarse levels, their
-/// other ranges are empty) or in `Scene::shapes`, one range per level.
+/// other ranges are empty) or in `Scene::shapes`, one range per level; full detail in tile `tile` if it has one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StrokeShapes {
   pub highlighter: bool,
   pub ranges: [Range<u32>; LEVELS],
+  pub tile: Option<u32>,
+}
+
+/// Expands strokes at every level of detail the way `Scene::build` does, reusing its buffers.
+#[derive(Default)]
+pub struct StrokeLevels {
+  curve: Vec<oxnote_core::InkPoint>,
+  simple: [Vec<oxnote_core::InkPoint>; LEVELS],
+  /// Instances per level from the last [`Self::expand`], each linked as one stroke; highlighters only at level 0 and
+  /// unlinked.
+  pub out: [Vec<Shape>; LEVELS],
+}
+
+impl StrokeLevels {
+  /// `stroke` moved by `offset` into `out`: full detail, and with `coarse` the simplified levels.
+  pub fn expand(&mut self, stroke: &oxnote_core::Stroke, offset: Point, coarse: bool) {
+    let Self { curve, simple, out } = self;
+    out.iter_mut().for_each(Vec::clear);
+    let points = shape::stroke_polyline(stroke, curve);
+    shape::expand_polyline(stroke, points, offset, &mut out[0]);
+    if stroke.tool == InkTool::Highlighter {
+      return;
+    }
+    crate::owners::link_strokes(&mut out[0]);
+    if !coarse {
+      return;
+    }
+    for level in 1..LEVELS {
+      // each level from the one before: the same result bound, over far fewer points
+      let [.., finer, coarse] = &mut simple[..=level] else {
+        unreachable!()
+      };
+      if level == 1 {
+        detail::coarsen(&points, &points, 0.0, DETAIL_TOLERANCE_PT[0], coarse);
+      } else {
+        detail::coarsen(
+          &points,
+          &finer[..],
+          DETAIL_TOLERANCE_PT[level - 2],
+          DETAIL_TOLERANCE_PT[level - 1],
+          coarse,
+        );
+      }
+      shape::expand_points(stroke, coarse, offset, &mut out[level]);
+      crate::owners::link_strokes(&mut out[level]);
+    }
+  }
+}
+
+/// Bounds of the shapes with finite bounds.
+fn shapes_bounds(shapes: &[Shape]) -> Option<Rect> {
+  let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+  for r in shapes.iter().map(Shape::bounds).filter(finite) {
+    b = [
+      b[0].min(r.origin.x),
+      b[1].min(r.origin.y),
+      b[2].max(r.right()),
+      b[3].max(r.bottom()),
+    ];
+  }
+  (b[0] <= b[2]).then(|| Rect::new(b[0], b[1], b[2] - b[0], b[3] - b[1]))
 }
 
 /// Absolute origin of every block: its position, plus the origin of what it is anchored to.
@@ -319,15 +389,21 @@ pub struct Builder<'a> {
   text_block: Option<BlockId>,
   /// Index in `Scene::texts` of the last paragraph's main buffer.
   last_paragraph: Option<usize>,
+  /// Full-detail ink goes into `Scene::ink` tiles instead of `Scene::shapes[0]`.
+  tiled: bool,
+  levels: StrokeLevels,
 }
 
 impl Scene {
+  /// Lays out `page`. With more than `ink_tile_threshold` full-detail ink segments, full-detail ink goes into tiles
+  /// ([`crate::ink_tiles`]) and never into one page-sized buffer.
   pub fn build(
     page: &Page,
     context: &dyn PageContext,
     fonts: &mut Fonts,
     images: &HashMap<AssetId, ImageInfo>,
     header_date: HeaderDateFormat,
+    ink_tile_threshold: usize,
   ) -> Scene {
     let origins = resolve_origins(page);
     let mut b = Builder {
@@ -337,6 +413,8 @@ impl Scene {
       scene: Scene::default(),
       text_block: None,
       last_paragraph: None,
+      tiled: false,
+      levels: StrokeLevels::default(),
     };
     b.scene.background = page.background.clone();
     b.header(page, header_date);
@@ -352,7 +430,10 @@ impl Scene {
       .filter(|s| s.tool != InkTool::Highlighter)
       .map(|s| s.points.len().max(2) - 1)
       .sum();
-    b.scene.shapes[0].reserve(segments);
+    b.tiled = segments > ink_tile_threshold;
+    if !b.tiled {
+      b.scene.shapes[0].reserve(segments);
+    }
     let hidden = hidden_blocks(page, context);
     for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
       let origin = origins.get(&block.id).copied().unwrap_or(block.position);
@@ -360,17 +441,31 @@ impl Scene {
       b.scene.blocks.insert(block.id, rect);
     }
     let scene = &mut b.scene;
+    scene.ink.finish();
     scene.runs = std::array::from_fn(|level| {
       scene
         .cmds
         .iter()
         .map(|cmd| match cmd {
           Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
+          Cmd::InkTiles(i) if level > 0 => shape_runs(&scene.shapes[level], scene.ink.layers[*i].coarse[level].clone()),
           _ => Vec::new(),
         })
         .collect()
     });
     b.scene
+  }
+
+  /// Frees the CPU copies of what was uploaded: shapes and highlighters. Culling runs and tiles stay.
+  pub fn drop_cpu_shapes(&mut self) {
+    self.shapes = Default::default();
+    self.highlighter = Vec::new();
+  }
+
+  /// Bytes held by `shapes` and `highlighter`.
+  pub fn cpu_shape_bytes(&self) -> usize {
+    let n: usize = self.shapes.iter().map(Vec::capacity).sum::<usize>() + self.highlighter.capacity();
+    n * std::mem::size_of::<Shape>()
   }
 }
 
@@ -425,19 +520,10 @@ impl Builder<'_> {
     if shapes.is_empty() {
       return;
     }
-    if level == 0 {
-      let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-      for r in shapes.iter().map(Shape::bounds).filter(finite) {
-        b = [
-          b[0].min(r.origin.x),
-          b[1].min(r.origin.y),
-          b[2].max(r.right()),
-          b[3].max(r.bottom()),
-        ];
-      }
-      if b[0] <= b[2] {
-        self.scene.bounds = union(self.scene.bounds, Rect::new(b[0], b[1], b[2] - b[0], b[3] - b[1]));
-      }
+    if level == 0
+      && let Some(b) = shapes_bounds(shapes)
+    {
+      self.scene.bounds = union(self.scene.bounds, b);
     }
     if !matches!(self.scene.cmds.last(), Some(Cmd::Shapes(_))) {
       let ranges = std::array::from_fn(|l| {
@@ -477,57 +563,74 @@ impl Builder<'_> {
     }
   }
 
+  /// Appends coarse-level ink to the current `Cmd::InkTiles` layer (or starts one); returns the layer.
+  fn ink_layer(&mut self) -> usize {
+    if let Some(Cmd::InkTiles(i)) = self.scene.cmds.last() {
+      return *i;
+    }
+    let i = self.scene.ink.layers.len();
+    self.scene.ink.layers.push(InkLayer {
+      coarse: std::array::from_fn(|l| {
+        let n = self.scene.shapes[l].len() as u32;
+        n..n
+      }),
+      ..Default::default()
+    });
+    self.scene.cmds.push(Cmd::InkTiles(i));
+    i
+  }
+
   /// Strokes at full detail and simplified per coarse level; highlighters only at full detail.
   fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point, block: Option<BlockId>) {
-    let (mut out, mut curve) = (Vec::new(), Vec::new());
-    let mut simple: [Vec<oxnote_core::InkPoint>; LEVELS] = Default::default();
+    let mut lv = std::mem::take(&mut self.levels);
     for stroke in &ink.strokes {
-      let points = shape::stroke_polyline(stroke, &mut curve);
-      out.clear();
-      shape::expand_polyline(stroke, points, offset, &mut out);
+      lv.expand(stroke, offset, true);
       let highlighter = stroke.tool == InkTool::Highlighter;
       let mut ranges: [Range<u32>; LEVELS] = Default::default();
+      let mut tile = None;
       if highlighter {
         let start = self.scene.highlighter.len() as u32;
-        for s in out.drain(..) {
+        for s in lv.out[0].drain(..) {
           self.scene.bounds = union(self.scene.bounds, s.bounds());
           self.scene.highlighter.push(s);
         }
         ranges[0] = start..self.scene.highlighter.len() as u32;
+      } else if self.tiled {
+        let layer = self.ink_layer();
+        if let Some(b) = shapes_bounds(&lv.out[0]) {
+          self.scene.bounds = union(self.scene.bounds, b);
+          let key = block.map(|b| (b, stroke.id));
+          let source = TileStroke::new(key, offset, stroke);
+          let (t, range) = self.scene.ink.add(layer, source, lv.out[0].len() as u32, b);
+          tile = Some(t);
+          ranges[0] = range;
+        }
+        for (level, range) in ranges.iter_mut().enumerate().skip(1) {
+          let shapes = &mut self.scene.shapes[level];
+          let start = shapes.len() as u32;
+          shapes.extend_from_slice(&lv.out[level]);
+          *range = start..shapes.len() as u32;
+          self.scene.ink.layers[layer].coarse[level].end = range.end;
+        }
       } else {
         for (level, range) in ranges.iter_mut().enumerate() {
-          if level > 0 {
-            // each level from the one before: the same result bound, over far fewer points
-            let [.., finer, coarse] = &mut simple[..=level] else {
-              unreachable!()
-            };
-            if level == 1 {
-              detail::coarsen(&points, &points, 0.0, DETAIL_TOLERANCE_PT[0], coarse);
-            } else {
-              detail::coarsen(
-                &points,
-                &finer[..],
-                DETAIL_TOLERANCE_PT[level - 2],
-                DETAIL_TOLERANCE_PT[level - 1],
-                coarse,
-              );
-            }
-            out.clear();
-            shape::expand_points(stroke, coarse, offset, &mut out);
-          }
-          crate::owners::link_strokes(&mut out);
           let start = self.scene.shapes[level].len() as u32;
-          self.push(level, &out);
+          self.push(level, &lv.out[level]);
           *range = start..self.scene.shapes[level].len() as u32;
         }
       }
       if let Some(block) = block {
-        self
-          .scene
-          .strokes
-          .insert((block, stroke.id), StrokeShapes { highlighter, ranges });
+        self.scene.strokes.insert(
+          (block, stroke.id),
+          StrokeShapes {
+            highlighter,
+            ranges,
+            tile,
+          },
+        );
       }
     }
+    self.levels = lv;
   }
 
   fn block(&mut self, block: &Block, origin: Point) -> Rect {
@@ -1163,6 +1266,7 @@ mod tests {
       &mut Fonts::new(false),
       &HashMap::new(),
       crate::format_header_date,
+      crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES,
     )
   }
 
@@ -1179,7 +1283,14 @@ mod tests {
     let nb = Notebook::new("t");
     let mut p = page(Vec::new());
     p.title = "A page title".into();
-    let scene = Scene::build(&p, &nb, &mut fonts, &HashMap::new(), crate::format_header_date);
+    let scene = Scene::build(
+      &p,
+      &nb,
+      &mut fonts,
+      &HashMap::new(),
+      crate::format_header_date,
+      usize::MAX,
+    );
     let run = scene.texts[0].buffer.layout_runs().next().unwrap();
     assert!(run.glyphs.iter().all(|g| g.font_id == light));
   }
@@ -1222,10 +1333,17 @@ mod tests {
     assert_eq!(scene.bounds.unwrap().origin.y, title.origin.y);
 
     // the host's formatter, here a German locale
-    let local = Scene::build(&p, &nb, &mut Fonts::new(false), &HashMap::new(), |_| HeaderDate {
-      date: "Dienstag, 16. September 2025".into(),
-      time: "10:50".into(),
-    });
+    let local = Scene::build(
+      &p,
+      &nb,
+      &mut Fonts::new(false),
+      &HashMap::new(),
+      |_| HeaderDate {
+        date: "Dienstag, 16. September 2025".into(),
+        time: "10:50".into(),
+      },
+      usize::MAX,
+    );
     assert_eq!(local.texts[1].buffer.lines[0].text(), "Dienstag, 16. September 2025");
     assert_eq!(local.texts[2].buffer.lines[0].text(), "10:50");
 
@@ -1557,21 +1675,24 @@ mod tests {
       r(0),
       StrokeShapes {
         highlighter: false,
-        ranges: [0..3, 0..1, 0..1]
+        ranges: [0..3, 0..1, 0..1],
+        tile: None,
       }
     );
     assert_eq!(
       r(1),
       StrokeShapes {
         highlighter: true,
-        ranges: [0..2, 0..0, 0..0]
+        ranges: [0..2, 0..0, 0..0],
+        tile: None,
       }
     );
     assert_eq!(
       r(2),
       StrokeShapes {
         highlighter: false,
-        ranges: [3..4, 1..2, 1..2]
+        ranges: [3..4, 1..2, 1..2],
+        tile: None,
       }
     );
     assert_eq!(scene.ink_origins[&id], Point::new(7.0, 9.0));

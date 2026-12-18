@@ -367,11 +367,16 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
   - **Spatial tiles with intact strokes:** Each `InkTileLayer` partitions its ink strokes into 2D spatial tiles
     (`INK_TILE_PT = 1024.0` pt, keyed by `(layer_idx, tx, ty)` from each stroke's bounding-box center). Every stroke
     stays 100 % intact inside one tile, preserving `owners.rs` `NEIGHBOURS = 8` coverage links; each tile's culling
-    bounds are the union of its strokes' bounds, so strokes crossing a tile edge are never clipped.
+    bounds are the union of its strokes' bounds, so strokes crossing a tile edge are never clipped. A layer also keeps
+    its strokes in page order as runs of consecutive strokes sharing a tile (built 2026-12-18, Task 5) and draws the
+    runs in that order, adjacent runs of one tile as one draw: overlapping strokes of different tiles blend exactly as
+    from one buffer.
   - **Compact CPU tile source:** each tile stores its strokes' metadata + `oxnote_core::ink::packed` raw point bytes
     (~6 MiB total on page #83 vs 79 MiB of `Vec<Shape>`!). Hidden/erased stroke ids are tracked in
     `Scene::hidden_strokes: HashSet<(BlockId, StrokeId)>` so evicted tiles re-upload with erased or lifted strokes
-    omitted.
+    omitted (as empty instances, so every stroke keeps its range). Points are packed only where `packed` round-trips
+    them bit for bit (every stroke read from a notebook folder, whose log quantizes them); others keep their
+    `StrokePoints`, so tiles always draw exactly what one buffer draws.
   - **Always-resident coarse detail fallback in global stroke order:** Levels 1 and 2 (`DETAIL_TOLERANCE_PT = [2.0,
     8.0]`, ~2-3 MiB total on page #83) stay resident on GPU for the whole page in their original global stroke order
     (preserving `coarse_full_page_close_to_full_detail` exact!). When a visible Level 0 tile has not uploaded yet on
