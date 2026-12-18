@@ -2899,6 +2899,112 @@ fn missing_l0_tile_falls_back_to_level_1() {
   assert!(second == exact, "full detail once uploaded");
 }
 
+/// With one tile in view uploaded and its neighbour not yet, each stroke is drawn once, at full detail or at level 1,
+/// in page order: straight strokes look the same at both levels, so the frame equals full detail; a stroke drawn
+/// twice darkens its translucent ink, and a reordered one changes the colour where strokes cross.
+#[test]
+fn mixed_resident_and_missing_tiles_draw_each_stroke_once_in_order() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = |x: f32, y: f32| Point::new(x, y);
+  let thick = |c: Color, a, b| stroke(InkTool::Pen, c, 6.0, line(a, b, 2, 0.0));
+  // left tile, right tile, left, right: each crosses the edge at x = 1024 into the other tile
+  let strokes = vec![
+    thick(Color::rgba(220, 0, 0, 120), p(900.0, 100.0), p(1100.0, 160.0)),
+    thick(Color::rgba(0, 160, 0, 120), p(1200.0, 100.0), p(980.0, 170.0)),
+    thick(Color::rgba(0, 0, 220, 120), p(930.0, 180.0), p(1090.0, 90.0)),
+    thick(Color::rgba(0, 0, 0, 255), p(1150.0, 120.0), p(1000.0, 140.0)),
+    thick(Color::rgba(200, 120, 0, 120), p(960.0, 110.0), p(1180.0, 130.0)),
+  ];
+  let p0 = page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+  let v = view((320, 160), 1.0, p(880.0, 60.0));
+  let mut one = tiled_canvas(&gpu, usize::MAX);
+  one.set_page(d, q, &p0, &nb, &store);
+  let exact = render_to_rgba(d, q, &mut one, &v);
+  one.set_detail_level(Some(1));
+  assert!(
+    render_to_rgba(d, q, &mut one, &v) == exact,
+    "straight strokes are the same at level 1"
+  );
+
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_page(d, q, &p0, &nb, &store);
+  canvas.set_ink_upload_budget(1);
+  let mixed = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.ink_tiles_resident(), 1, "one tile per frame");
+  assert!(canvas.is_loading());
+  let share = mismatch_with(&mixed, &exact, 0);
+  assert!(share == 0.0, "mixed frame differs in {:.4} % of pixels", share * 100.0);
+  let done = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(!canvas.is_loading());
+  assert!(done == exact);
+}
+
+/// Tiles a full-detail frame kept over the budget are evicted once the view zooms out to a coarse level.
+#[test]
+fn zooming_out_to_a_coarse_level_evicts_tiles_over_budget() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ..) = tiled_page(&mut nb, &mut store);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_ink_budget(1);
+  canvas.set_page(d, q, &p, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &view((480, 360), 1.0, Point::new(900.0, 920.0)));
+  assert!(canvas.ink_tiles_resident() > 1, "the frame's tiles stay while drawn");
+  let bounds = canvas.page_bounds().expect("bounds");
+  render_to_rgba(d, q, &mut canvas, &fit_view((500, 500), bounds));
+  assert_eq!(canvas.ink_tiles_resident(), 0, "evicted at a coarse level");
+}
+
+/// A page prepared again while strokes are lifted (a sync brought a change to one of them): a cancelled drag shows
+/// the strokes as on the new page, not the copies taken when they were lifted.
+#[test]
+fn unlift_after_reprepare_restores_the_current_strokes() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (p, ink, a, _) = two_tile_page();
+  let BlockContent::Ink(content) = &ink.content else {
+    unreachable!()
+  };
+  let mut changed = ink.clone();
+  if let BlockContent::Ink(c) = &mut changed.content {
+    // recoloured, and fewer points
+    c.strokes[0].color = Color::rgb(0, 160, 60);
+    let s = &mut c.strokes[1];
+    s.color = Color::rgba(200, 0, 0, 128);
+    s.points = s.points.iter().step_by(3).collect();
+  }
+  let new_page = page(vec![changed]);
+  for threshold in [usize::MAX, 1] {
+    let mut fresh = tiled_canvas(&gpu, threshold);
+    fresh.set_page(d, q, &new_page, &nb, &store);
+    let expected = render_to_rgba(d, q, &mut fresh, &a);
+    let mut canvas = tiled_canvas(&gpu, threshold);
+    canvas.set_page(d, q, &p, &nb, &store);
+    render_to_rgba(d, q, &mut canvas, &a);
+    let lifted: Vec<_> = content.strokes[..2]
+      .iter()
+      .map(|s| (ink.id, Point::new(10.0, 10.0), s.clone()))
+      .collect();
+    canvas.lift(d, q, &lifted);
+    canvas.set_lift_offset(q, Point::new(30.0, 20.0));
+    render_to_rgba(d, q, &mut canvas, &a);
+    canvas.set_page(d, q, &new_page, &nb, &store);
+    render_to_rgba(d, q, &mut canvas, &a);
+    canvas.unlift(d, q, true);
+    let got = render_to_rgba(d, q, &mut canvas, &a);
+    let share = mismatch_with(&got, &expected, 0);
+    assert!(
+      share == 0.0,
+      "threshold {threshold}: differs in {:.4} % of pixels",
+      share * 100.0
+    );
+  }
+}
+
 /// Two tiles 3000 pt apart, each with a few strokes, and views on each at 100 %.
 fn two_tile_page() -> (Page, Block, View, View) {
   let p = |x: f32, y: f32| Point::new(x, y);

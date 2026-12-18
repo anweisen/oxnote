@@ -70,34 +70,37 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
   Ok((loaded, Editor::without_store_owned(import.notebook)))
 }
 
-/// Opens the notebook folder `path` with its snapshot cache in `cache` (none if `None` or if the folder cannot be
-/// created: a warning, never a failure). A cold open writes the snapshot, so the next open is warm. While another
-/// process writes the notebook as `device` (the [`WriterLock`] in the cache folder), it opens read-only.
+/// Opens the notebook folder `path` with its snapshot cache in `cache` (none if `None`). A cold open writes the
+/// snapshot, so the next open is warm. While another process writes the notebook as `device` (the [`WriterLock`] in
+/// the cache folder), or when that lock cannot be taken at all, it opens read-only with a notice: an edit without
+/// the lock can be lost to an `oxnote` command writing at the same time.
 fn open_store(path: &Path, cache: Option<PathBuf>, device: Uuid) -> Result<(Loaded, NotebookEditor)> {
   let mut warnings = Vec::new();
   let (mut lock, mut busy) = (None, false);
   let cache = cache.and_then(|dir| {
     if let Err(e) = std::fs::create_dir_all(&dir) {
-      warnings.push(format!("snapshot cache {}: {e}; opening without it", dir.display()));
+      warnings.push(format!(
+        "snapshot cache {}: {e}; opening read-only, as edits need its writer lock",
+        dir.display()
+      ));
+      busy = true;
       return None;
     }
     match WriterLock::acquire(&dir, device) {
       Ok(held) => {
         busy = held.is_none();
         lock = held;
-        Some(FsStorage::new(dir))
       }
-      // read-only for good would be worse: before the lock existed this was the only mode; without a lock the cache
-      // is not shared, so other oxnote processes cannot remove its files under this one
       Err(e) => {
         warnings.push(format!(
-          "snapshot cache {}: cannot lock it ({e}); writing without the cache, and an `oxnote` command writing this \
-           notebook at the same time can lose an edit",
+          "snapshot cache {}: cannot lock it ({e}); opening read-only, as an edit without the lock can be lost to an \
+           `oxnote` command writing this notebook at the same time",
           dir.display()
         ));
-        None
+        busy = true;
       }
     }
+    Some(FsStorage::new(dir))
   });
   let storage = FsStorage::new(path);
   let opened = match busy {
@@ -420,7 +423,7 @@ mod tests {
   }
 
   #[test]
-  fn a_lock_error_writes_without_the_cache_and_says_so() {
+  fn a_lock_error_opens_read_only_and_says_so() {
     let dir = TempDir::new("lockerror");
     let path = notebook(&dir.0);
     let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
@@ -432,8 +435,24 @@ mod tests {
       "{:?}",
       loaded.warnings
     );
+    assert!(editor.store().unwrap().is_read_only(), "no edit without the lock");
+    assert!(loaded.lock.is_none());
+  }
+
+  #[test]
+  fn a_cache_folder_that_cannot_be_created_opens_read_only() {
+    let dir = TempDir::new("nocachedir");
+    let path = notebook(&dir.0);
+    let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
+    std::fs::write(&cache, b"a file, not a folder").unwrap();
+    let (loaded, editor) = open_store(&path, Some(cache), device).unwrap();
+    assert!(
+      loaded.warnings.iter().any(|w| w.contains("snapshot cache")),
+      "{:?}",
+      loaded.warnings
+    );
     let store = editor.store().unwrap();
-    assert!(!store.is_read_only(), "edits still work");
+    assert!(store.is_read_only(), "no edit without the lock");
     assert!(store.cache().is_none() && loaded.lock.is_none());
   }
 }

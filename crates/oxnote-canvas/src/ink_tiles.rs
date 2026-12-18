@@ -121,6 +121,17 @@ impl InkTile {
     u64::from(self.shapes) * SHAPE_BYTES
   }
 
+  /// Full-detail instances of its stroke at `range`.
+  pub fn stroke_shapes(&self, range: &Range<u32>) -> Option<Vec<Shape>> {
+    let i = self
+      .strokes
+      .binary_search_by_key(&range.start, |s| s.range.start)
+      .ok()?;
+    let mut out = Vec::new();
+    self.strokes[i].expand(&mut StrokeLevels::default(), &mut out);
+    Some(out)
+  }
+
   /// Every stroke's instances in order; `hidden` strokes (erased, lifted) as empty instances, which draw nothing.
   pub fn expand(&self, hidden: &HashSet<(BlockId, StrokeId)>, out: &mut Vec<Shape>) {
     out.clear();
@@ -142,6 +153,8 @@ impl InkTile {
 pub struct TileRun {
   pub tile: u32,
   pub range: Range<u32>,
+  /// The same strokes at level 1 in `Scene::shapes[1]`, drawn while the tile is not uploaded.
+  pub coarse: Range<u32>,
   pub bounds: Rect,
 }
 
@@ -170,8 +183,16 @@ pub fn cell(b: Rect) -> (i32, i32) {
 }
 
 impl InkTiles {
-  /// Adds `stroke` (`shapes` instances within `bounds`) at the end of `layer`; returns its tile and instance range.
-  pub fn add(&mut self, layer: usize, mut stroke: TileStroke, shapes: u32, bounds: Rect) -> (u32, Range<u32>) {
+  /// Adds `stroke` (`shapes` instances within `bounds`, `coarse` its level 1 instances) at the end of `layer`;
+  /// returns its tile and instance range.
+  pub fn add(
+    &mut self,
+    layer: usize,
+    mut stroke: TileStroke,
+    shapes: u32,
+    coarse: Range<u32>,
+    bounds: Rect,
+  ) -> (u32, Range<u32>) {
     let (cx, cy) = cell(bounds);
     let next = self.tiles.len() as u32;
     let tile = *self.cells.entry((layer, cx, cy)).or_insert(next);
@@ -191,13 +212,15 @@ impl InkTiles {
     t.strokes.push(stroke);
     let runs = &mut self.layers[layer].runs;
     match runs.last_mut() {
-      Some(r) if r.tile == tile && r.range.end == range.start => {
+      Some(r) if r.tile == tile && r.range.end == range.start && r.coarse.end == coarse.start => {
         r.range.end = range.end;
+        r.coarse.end = coarse.end;
         r.bounds = r.bounds.union(&bounds);
       }
       _ => runs.push(TileRun {
         tile,
         range: range.clone(),
+        coarse,
         bounds,
       }),
     }

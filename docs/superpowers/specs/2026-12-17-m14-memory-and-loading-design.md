@@ -312,6 +312,8 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     exclusive std `File::try_lock` on `<device>.lock` in the notebook's snapshot cache folder. A second desktop window
     opens with `Store::open_read_only` (reads the cache, writes neither cache nor log, edits refused with a notice);
     `oxnote insert-pdf` fails while the lock is held; reading CLI commands open read-only while any writer holds a lock.
+    The desktop also opens read-only with a notice when the lock cannot be taken at all (a lock error other than
+    "held", or the cache folder cannot be created): an edit without the lock could be lost to a CLI writer.
   - `Viewer::rebuild_tree()` calls `doc.editor.index()` (< 100 KiB, < 0.1 ms) instead of cloning a 711 MiB `Notebook`.
   - **Background neighbour page prefetch:** after the active page `i` finishes uploading, desktop reads and decodes
     `pages/<id>.<hash16>.bin` for `pages[i + 1]` (and `pages[i - 1]` if `i > 0`) on `cx.background_executor()` and
@@ -380,10 +382,11 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
   - **Always-resident coarse detail fallback in global stroke order:** Levels 1 and 2 (`DETAIL_TOLERANCE_PT = [2.0,
     8.0]`, ~2-3 MiB total on page #83) stay resident on GPU for the whole page in their original global stroke order
     (preserving `coarse_full_page_close_to_full_detail` exact!). When a visible Level 0 tile has not uploaded yet on
-    the current frame (e.g. first frame of a fast fling), `render_page` sets a GPU scissor rect to that missing tile's
-    screen bounds and draws the layer's Level 1 range into it (zero reordering, zero empty holes!), then restores the
-    full viewport scissor rect and marks `ink_loading = true` (which skips caching the page layer and asks the host for
-    another frame).
+    the current frame (e.g. first frame of a fast fling), `render_page` draws the layer's runs in page order: a run
+    whose tile is resident from the tile, a run whose tile is missing from its own Level 1 range (`TileRun::coarse`),
+    so no stroke draws twice and order holds with resident and missing tiles in one view (fix round 1; the first
+    version scissored all Level 1 to the missing tile, which drew strokes of resident tiles twice). It marks
+    `ink_loading = true` (which skips caching the page layer and asks the host for another frame).
   - **On-demand Level 0 GPU tile LRU:** capped at `DEFAULT_INK_GPU_BUDGET = 24 * 1024 * 1024` (24 MiB GPU VRAM;
     configurable via `Canvas::set_ink_budget`). Tiles drawn on the current frame (`last_frame == self.frame`) are
     protected from eviction (identical to `TileCache::evict()`). Visible tiles (priority 0) and velocity-prefetched
@@ -391,6 +394,9 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     (~1-2 ms on iGPU). `render_to_rgba` overrides budgets to `u64::MAX` for headless complete renders; a separate
     `#[doc(hidden)] render_step_to_rgba` renders a single frame without overriding budgets so progressive fallback
     tests verify frame-by-frame behavior cleanly.
+    Hosts that paint through `render_to_rgba` (the readback desktop host on Linux and macOS, the CLI) therefore
+    upload every visible tile in one frame: no per-frame cap and no Level 1 fallback there. Tiles are also evicted to
+    the budget on frames drawn at Level 1 or 2.
 
 ### 5. Image and PDF memory, zero-alpha fast path, and scroll prefetch (`oxnote-canvas`, `oxnote-desktop`, `oxnote-web`)
 

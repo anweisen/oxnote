@@ -457,6 +457,24 @@ impl Scene {
   }
 
   /// Frees the CPU copies of what was uploaded: shapes and highlighters. Culling runs and tiles stay.
+  /// Stroke `key` with its instances per level as built; only before [`Self::drop_cpu_shapes`].
+  pub fn stroke_levels(&self, key: &(BlockId, StrokeId)) -> Option<(StrokeShapes, [Vec<Shape>; LEVELS])> {
+    let s = self.strokes.get(key)?;
+    let levels = std::array::from_fn(|level| {
+      let r = s.ranges[level].start as usize..s.ranges[level].end as usize;
+      let copy = |shapes: &[Shape]| shapes.get(r.clone()).map(<[Shape]>::to_vec).unwrap_or_default();
+      match (s.highlighter, level, s.tile) {
+        (true, 0, _) => copy(&self.highlighter),
+        (true, ..) => Vec::new(),
+        (false, 0, Some(t)) => self.ink.tiles[t as usize]
+          .stroke_shapes(&s.ranges[0])
+          .unwrap_or_default(),
+        _ => copy(&self.shapes[level]),
+      }
+    });
+    Some((s.clone(), levels))
+  }
+
   pub fn drop_cpu_shapes(&mut self) {
     self.shapes = Default::default();
     self.highlighter = Vec::new();
@@ -597,20 +615,23 @@ impl Builder<'_> {
         ranges[0] = start..self.scene.highlighter.len() as u32;
       } else if self.tiled {
         let layer = self.ink_layer();
-        if let Some(b) = shapes_bounds(&lv.out[0]) {
-          self.scene.bounds = union(self.scene.bounds, b);
-          let key = block.map(|b| (b, stroke.id));
-          let source = TileStroke::new(key, offset, stroke);
-          let (t, range) = self.scene.ink.add(layer, source, lv.out[0].len() as u32, b);
-          tile = Some(t);
-          ranges[0] = range;
-        }
         for (level, range) in ranges.iter_mut().enumerate().skip(1) {
           let shapes = &mut self.scene.shapes[level];
           let start = shapes.len() as u32;
           shapes.extend_from_slice(&lv.out[level]);
           *range = start..shapes.len() as u32;
           self.scene.ink.layers[layer].coarse[level].end = range.end;
+        }
+        if let Some(b) = shapes_bounds(&lv.out[0]) {
+          self.scene.bounds = union(self.scene.bounds, b);
+          let key = block.map(|b| (b, stroke.id));
+          let source = TileStroke::new(key, offset, stroke);
+          let (t, range) = self
+            .scene
+            .ink
+            .add(layer, source, lv.out[0].len() as u32, ranges[1].clone(), b);
+          tile = Some(t);
+          ranges[0] = range;
         }
       } else {
         for (level, range) in ranges.iter_mut().enumerate() {

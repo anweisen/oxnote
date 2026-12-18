@@ -141,18 +141,6 @@ impl PageGpu {
   }
 }
 
-/// The pixels of a `size` target that page rectangle `r` covers in `view`, grown by the 2 px a quad reaches past its
-/// shape: `(x, y, width, height)`, `None` when off screen.
-fn scissor(r: oxnote_core::Rect, view: &View, size: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
-  let k = view.px_per_pt();
-  let px = |v: f32, o: f32, max: u32, round: fn(f32) -> f32| round((v - o) * k).clamp(0.0, max as f32) as u32;
-  let x0 = px(r.origin.x, view.origin.x, size.0, |v| (v - 2.0).floor());
-  let y0 = px(r.origin.y, view.origin.y, size.1, |v| (v - 2.0).floor());
-  let x1 = px(r.right(), view.origin.x, size.0, |v| (v + 2.0).ceil());
-  let y1 = px(r.bottom(), view.origin.y, size.1, |v| (v + 2.0).ceil());
-  (x1 > x0 && y1 > y0).then(|| (x0, y0, x1 - x0, y1 - y0))
-}
-
 /// Byte offset of instance `i`.
 fn at(i: u32) -> u64 {
   u64::from(i) * SHAPE_BYTES
@@ -857,6 +845,7 @@ impl Renderer {
     let Some(page) = &mut self.page else { return false };
     page.tiles.begin_frame();
     if scene.ink.tiles.is_empty() || level != 0 {
+      page.tiles.evict();
       return false;
     }
     let cull = cull_rect(view);
@@ -1425,40 +1414,32 @@ impl Renderer {
           let layer = &scene.ink.layers[*li];
           pass.set_pipeline(&self.shapes);
           pass.set_bind_group(0, &self.uniform_group, &[]);
-          // a tile in view still to upload: level 1 there, cut to the tile, below this layer's full detail
-          let coarse = &page.levels[1];
-          if self.ink_missing
-            && let Some(buffer) = &coarse.shapes
-          {
-            for &t in &layer.tiles {
-              let tile = &scene.ink.tiles[t as usize];
-              if !intersects(tile.bounds, cull) || page.tiles.get(t).is_some() {
-                continue;
-              }
-              let Some((x, y, w, h)) = scissor(tile.bounds, view, size) else {
-                continue;
-              };
-              pass.set_scissor_rect(x, y, w, h);
-              for r in visible_runs(&scene.runs[1][ci], tile.bounds) {
-                owners::draw(&mut pass, buffer, coarse.windows.as_ref(), r);
-              }
-            }
-            pass.set_scissor_rect(0, 0, size.0, size.1);
-          }
-          // runs of one tile with nothing drawn between them are one draw
-          let mut draws: Vec<(u32, std::ops::Range<u32>)> = Vec::new();
+          // runs in page order: full detail from a resident tile, else the same strokes at level 1; runs of one source
+          // with nothing drawn between them are one draw
+          let mut draws: Vec<(Option<u32>, std::ops::Range<u32>)> = Vec::new();
           for run in layer.runs.iter().filter(|r| intersects(r.bounds, cull)) {
-            if page.tiles.get(run.tile).is_none() {
-              continue;
-            }
+            let (source, range) = match page.tiles.get(run.tile) {
+              Some(_) => (Some(run.tile), run.range.clone()),
+              None => (None, run.coarse.clone()),
+            };
             match draws.last_mut() {
-              Some((t, r)) if *t == run.tile && r.end == run.range.start => r.end = run.range.end,
-              _ => draws.push((run.tile, run.range.clone())),
+              Some((s, r)) if *s == source && r.end == range.start => r.end = range.end,
+              _ => draws.push((source, range)),
             }
           }
-          for (t, range) in draws {
-            let gpu = page.tiles.get(t).expect("resident tile");
-            owners::draw(&mut pass, &gpu.shapes, gpu.windows.as_ref(), range);
+          for (source, range) in draws {
+            match source {
+              Some(t) => {
+                let gpu = page.tiles.get(t).expect("resident tile");
+                owners::draw(&mut pass, &gpu.shapes, gpu.windows.as_ref(), range);
+              }
+              None => {
+                let coarse = &page.levels[1];
+                if let Some(buffer) = &coarse.shapes {
+                  owners::draw(&mut pass, buffer, coarse.windows.as_ref(), range);
+                }
+              }
+            }
           }
         }
         Cmd::Image(i) => {

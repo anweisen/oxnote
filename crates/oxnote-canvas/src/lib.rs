@@ -37,8 +37,11 @@ use crate::fonts::Fonts;
 use crate::images::Decoded;
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
 use crate::render::{Renderer, log_error};
-use crate::scene::{ImageInfo, Scene, StrokeLevels};
+use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
 use crate::shape::Shape;
+
+/// A stroke's instance ranges with its instances per level.
+type LiftedShapes = (StrokeShapes, [Vec<Shape>; detail::LEVELS]);
 
 /// Options for [`Canvas::with_options`].
 #[derive(Clone, Copy, Debug)]
@@ -79,6 +82,9 @@ pub struct Canvas {
   /// The lifted strokes themselves: the page's CPU shapes are gone after the upload, so a restoring
   /// [`Canvas::unlift`] expands these again.
   lifted_strokes: Vec<(BlockId, Point, Stroke)>,
+  /// The lifted strokes as the page prepared during the lift has them (a sync may have changed them), with their
+  /// instances; a restoring [`Canvas::unlift`] writes these instead.
+  lifted_current: HashMap<(BlockId, StrokeId), LiftedShapes>,
   /// Image bytes uploaded per frame, see [`Canvas::set_upload_budget`].
   upload_budget: u64,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
@@ -126,6 +132,7 @@ impl Canvas {
       added: Vec::new(),
       lifted: HashSet::new(),
       lifted_strokes: Vec::new(),
+      lifted_current: HashMap::new(),
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       images: ImageCache::default(),
@@ -174,6 +181,11 @@ impl Canvas {
       .renderer
       .upload_images(device, queue, self.upload_budget, &HashSet::new());
     let mut scene = prepared.scene;
+    self.lifted_current = self
+      .lifted
+      .iter()
+      .filter_map(|k| Some((*k, scene.stroke_levels(k)?)))
+      .collect();
     scene.drop_cpu_shapes();
     self.scene = Some(scene);
     self.added.clear();
@@ -187,6 +199,7 @@ impl Canvas {
     self.added.clear();
     self.lifted.clear();
     self.lifted_strokes.clear();
+    self.lifted_current.clear();
     self.renderer.clear_page();
   }
 
@@ -303,6 +316,7 @@ impl Canvas {
     }
     let keys = std::mem::take(&mut self.lifted);
     let lifted = std::mem::take(&mut self.lifted_strokes);
+    let mut current = std::mem::take(&mut self.lifted_current);
     self.renderer.set_lifted(device, queue, &mut [], &[]);
     if !restore {
       self.added.retain(|a| !keys.contains(&a.key));
@@ -318,6 +332,10 @@ impl Canvas {
           continue;
         };
         scene.hidden_strokes.remove(&key);
+        if let Some(shapes) = current.remove(&key) {
+          writes.push(shapes);
+          continue;
+        }
         let origin = scene.ink_origins.get(block).copied().unwrap_or(*origin);
         levels.expand(stroke, origin, true);
         writes.push((shapes.clone(), levels.out.clone()));
