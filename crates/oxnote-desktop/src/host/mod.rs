@@ -26,6 +26,18 @@ fn canvas_options() -> CanvasOptions {
   }
 }
 
+/// A canvas with [`canvas_options`]; tests shrink its image memory with `OXNOTE_IMAGE_GPU_BUDGET` (bytes).
+fn new_canvas(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Canvas {
+  let mut canvas = Canvas::with_options(device, queue, format, canvas_options());
+  if let Some(bytes) = std::env::var("OXNOTE_IMAGE_GPU_BUDGET")
+    .ok()
+    .and_then(|v| v.parse().ok())
+  {
+    canvas.set_image_budget(bytes);
+  }
+  canvas
+}
+
 pub trait Host {
   fn name(&self) -> &'static str;
   /// A preparer for this host's canvas (creates the GPU resources on first use). Pages it prepares on another

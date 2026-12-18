@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{Bounds, Corners, Pixels, RenderImage, Window};
 use oxnote_core::Rect;
 
-use super::{Host, canvas_options, physical};
+use super::{Host, new_canvas, physical};
 use crate::gpu::{self, Gpu};
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_to_rgba};
 
@@ -21,12 +21,7 @@ impl ReadbackHost {
   fn ensure(&mut self) -> &mut (Gpu, Canvas) {
     self.gpu.get_or_insert_with(|| {
       let gpu = Gpu::new(&gpu::instance(wgpu::Backends::PRIMARY), None).expect("GPU for the canvas");
-      let canvas = Canvas::with_options(
-        &gpu.device,
-        &gpu.queue,
-        wgpu::TextureFormat::Rgba8Unorm,
-        canvas_options(),
-      );
+      let canvas = new_canvas(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
       (gpu, canvas)
     })
   }

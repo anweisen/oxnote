@@ -125,6 +125,17 @@ impl ImageGpuCache {
     self.entries.contains_key(key)
   }
 
+  pub fn bytes_of(&self, key: &ImageKey) -> Option<u64> {
+    Some(self.entries.get(key)?.bytes)
+  }
+
+  /// Keeps `key` through this frame's eviction, as if drawn.
+  pub fn keep(&mut self, key: &ImageKey) {
+    if let Some(e) = self.entries.get_mut(key) {
+      e.used = self.frame;
+    }
+  }
+
   /// The resident decode of `hash` to draw for `side`: the smallest at least that large, else the largest. With
   /// `draw` it counts as drawn in this frame.
   pub fn best(&mut self, hash: &ContentHash, side: u32, draw: bool) -> Option<ImageKey> {

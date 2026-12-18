@@ -1387,3 +1387,40 @@ fn edits_reach_the_snapshot_after_an_idle_pause() {
   }
   stop(app, c);
 }
+
+/// M14-1 Task 6 review C1: with the visible images filling the image budget, images near the view are not decoded
+/// only to be dropped again in the next frame: repainting a still view decodes nothing.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_full_image_budget_goes_idle() {
+  let dir = TempDir::new("image-budget");
+  let notebook = synthetic_memory_notebook(&dir, false);
+  let mut app = App::start_env(&dir, &["--readback"], &[("OXNOTE_IMAGE_GPU_BUDGET", "1")]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let page = c.ok(json!({"cmd": "page", "index": 9}));
+  assert!(page.to_string().contains("Images 1"), "{page}");
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  // the third image (from y 1056 pt) comes near the bottom of the view but not into it
+  for _ in 0..5 {
+    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  let y = origin(&state(&mut c)).1;
+  assert!((420.0..480.0).contains(&y), "view at {y}");
+  let decodes = |c: &mut Client| c.ok(json!({"cmd": "stats"}))["image_decodes"].as_u64().unwrap();
+  let before = decodes(&mut c);
+  // a small move back and forth keeps the same images in view and near it
+  for _ in 0..4 {
+    for dy in [1, -1] {
+      c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "lines"}));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
+  }
+  assert_eq!(decodes(&mut c), before, "no image is decoded again");
+  stop(app, c);
+}

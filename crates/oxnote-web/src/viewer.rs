@@ -230,7 +230,7 @@ impl Viewer {
     self.pdf = TileRenderer::default();
     // tiles still with the worker: the canvas asks for them again (the same folder reopened has the same keys)
     for key in self.tickets.drain() {
-      self.canvas.pdf_tile_unavailable(key);
+      self.canvas.pdf_tile_later(key);
     }
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
@@ -699,6 +699,10 @@ impl Viewer {
   /// Steps the zoom animation and fling, then draws a frame. Returns true while it wants another one (the view
   /// still moves, PDF tiles or images still coming).
   pub fn frame(&mut self) -> bool {
+    if self.canvas.take_prepare_request() {
+      // a PDF could not be rendered: its pages get their preview images back
+      self.prepare();
+    }
     let moving = self.nav.step(&mut self.view, now_ms());
     let frame = match self.surface.get_current_texture() {
       wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -927,7 +931,7 @@ impl Viewer {
     let mut jobs = Vec::new();
     for r in requests {
       if self.tickets.in_flight() >= MAX_TILES_IN_FLIGHT {
-        self.canvas.pdf_tile_unavailable(r.key);
+        self.canvas.pdf_tile_later(r.key);
         continue;
       }
       jobs.push(TileJob {
@@ -972,7 +976,7 @@ impl Viewer {
   /// is asked for again in a later frame.
   pub fn tile_unavailable(&mut self, ticket: u32) {
     if let Some(key) = self.tickets.take(ticket) {
-      self.canvas.pdf_tile_unavailable(key);
+      self.canvas.pdf_tile_later(key);
     }
   }
 
@@ -993,7 +997,7 @@ impl Viewer {
     let mut rendered_any = false;
     for r in &requests {
       if now_ms() - start > PDF_BUDGET_MS && rendered_any {
-        self.canvas.pdf_tile_unavailable(r.key);
+        self.canvas.pdf_tile_later(r.key);
         continue;
       }
       let asset = r.asset.to_string();

@@ -108,21 +108,25 @@ impl ImageCpuCache {
     Some(e.decoded.clone())
   }
 
-  /// Keeps `decoded` unless it alone is over the budget.
+  /// Keeps `decoded` as the most recent entry, dropping the least recently used others beyond the budget. The most
+  /// recent stays even when it alone is over the budget, so preparing a page again does not decode it again.
   pub fn insert(&mut self, key: ImageKey, decoded: Option<Decoded>) {
     if let Some(old) = self.entries.remove(&key) {
       self.bytes -= old.bytes;
     }
     let bytes = decoded.as_ref().map_or(0, Decoded::bytes);
-    if bytes > self.budget {
-      return;
-    }
     self.tick += 1;
     self.bytes += bytes;
     let used = self.tick;
     self.entries.insert(key, CpuEntry { decoded, bytes, used });
     while self.bytes > self.budget || self.entries.len() > MAX_CPU_ENTRIES {
-      let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.used).map(|(k, _)| *k) else {
+      let Some(oldest) = self
+        .entries
+        .iter()
+        .filter(|(k, _)| **k != key)
+        .min_by_key(|(_, e)| e.used)
+        .map(|(k, _)| *k)
+      else {
         break;
       };
       let e = self.entries.remove(&oldest).expect("present");
@@ -562,8 +566,13 @@ mod tests {
       "a failed decode is remembered"
     );
     cache.insert(key(5), Some(decoded(64)));
-    assert!(cache.get(&key(5)).is_none(), "an image over the budget is not kept");
-    assert!(cache.bytes() <= 10 * 1024);
+    assert!(
+      cache.get(&key(5)).is_some(),
+      "the most recent stays, even over the budget"
+    );
+    assert!(cache.get(&key(1)).is_none() && cache.get(&key(3)).is_none(), "alone");
+    cache.insert(key(6), Some(decoded(32)));
+    assert!(cache.get(&key(5)).is_none() && cache.bytes() <= 10 * 1024);
   }
 
   #[test]

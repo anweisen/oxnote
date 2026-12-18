@@ -88,7 +88,13 @@ pub fn render(input: &Path, opts: &Options, cache: bool) -> Result<()> {
   let first = render_to_rgba(&device, &queue, &mut canvas, &view);
   let t_first = t1.elapsed();
   let tp = Instant::now();
-  let tiles = render_pdf_tiles(&device, &queue, &mut canvas, &index, assets);
+  let mut tiles = render_pdf_tiles(&device, &queue, &mut canvas, &index, assets);
+  if canvas.take_prepare_request() {
+    // a PDF could not be rendered: its pages get their preview images back, then the tiles of the other PDFs
+    canvas.set_page(&device, &queue, &page, &index, assets);
+    drop(render_to_rgba(&device, &queue, &mut canvas, &view));
+    tiles += render_pdf_tiles(&device, &queue, &mut canvas, &index, assets);
+  }
   if tiles > 0 {
     eprintln!("rendered {tiles} PDF tiles in {:.1?}", tp.elapsed());
   }

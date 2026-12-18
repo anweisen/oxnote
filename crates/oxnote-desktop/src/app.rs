@@ -162,6 +162,8 @@ struct Viewer {
   image_queue: std::collections::VecDeque<ImageRequest>,
   /// Image decode jobs on the background executor, at most [`IMAGE_JOBS`].
   image_jobs: usize,
+  /// Decode jobs started so far (automation stats).
+  image_decodes: u64,
   /// Neighbour pages being read from the snapshot cache on the background executor.
   prefetch_jobs: usize,
   /// The last editor command, for the idle snapshot write.
@@ -566,6 +568,7 @@ impl Viewer {
       let mut waiting = false;
       let _ = this.update(cx, |this, cx| {
         this.pdf_jobs -= 1;
+        let mut prepare = false;
         this.host.with_canvas(&mut |device, queue, canvas| {
           for (key, tile) in &rendered {
             match tile {
@@ -577,7 +580,13 @@ impl Viewer {
               Tile::Failed => canvas.pdf_tile_failed(*key),
             }
           }
+          prepare = canvas.take_prepare_request();
         });
+        if prepare {
+          // the PDF cannot be shown: its pages get their preview images back
+          this.generation += 1;
+          this.wanted.store(this.generation, Ordering::Relaxed);
+        }
         this.redraw = true;
         cx.notify();
       });
@@ -605,6 +614,7 @@ impl Viewer {
         .background_executor()
         .spawn(async move { worker.decode(&request, assets.as_ref()) });
       self.image_jobs += 1;
+      self.image_decodes += 1;
       cx.spawn(async move |this, cx| {
         let mut image = Some(job.await);
         let mut waiting = false;
@@ -1886,6 +1896,7 @@ pub fn run(mut opts: Options) {
               image_worker: ImageWorker::default(),
               image_queue: Default::default(),
               image_jobs: 0,
+              image_decodes: 0,
               prefetch_jobs: 0,
               last_edit: Instant::now(),
               flush_backoff: FlushBackoff::default(),

@@ -147,6 +147,8 @@ pub struct Scene {
   pub strokes: HashMap<(BlockId, StrokeId), StrokeShapes>,
   /// PDF page blocks whose document is known, rendered from tiles the host supplies.
   pub pdf: Vec<PdfSlot>,
+  /// PDF assets with a page here whose preview is not drawn (left out for the tiles, or its bytes missing).
+  pub pdf_without_preview: HashSet<AssetId>,
   /// Main buffer (`texts` index) of every top-level paragraph: (text block, item index).
   pub paragraphs: HashMap<(BlockId, usize), usize>,
   /// Page colour and rule lines, drawn below everything.
@@ -756,6 +758,9 @@ impl Builder<'_> {
             self.placeholder(rect, Some(&label));
             slot(self);
             if p.preview.is_some() {
+              if let Some((doc, _)) = resolved {
+                self.scene.pdf_without_preview.insert(doc.asset);
+              }
               // the preview was skipped for the PDF tiles: framed like a preview
               let mut frame = Vec::new();
               Shape::outline(rect, BORDER_WIDTH, rgba(FRAME), &mut frame);

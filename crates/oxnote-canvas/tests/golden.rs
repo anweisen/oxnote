@@ -3384,3 +3384,134 @@ fn decoded_cpu_pixels_dropped_after_upload() {
   assert_eq!(std::sync::Arc::strong_count(&levels), 1, "gone once on the GPU");
   assert!(canvas.image_cache_bytes() > 0);
 }
+
+/// Three 64 px images 70 pt apart; in a 100 x 100 px view at the origin the second is only near the view.
+fn prefetch_page(nb: &mut Notebook, store: &mut MemoryAssetStore) -> Page {
+  let blocks = (0..3)
+    .map(|i| {
+      let img = image::RgbaImage::from_fn(64, 64, |x, y| {
+        image::Rgba([(i * 25) as u8, (x * 4) as u8, (y * 4) as u8, 255])
+      });
+      image_block(
+        10.0,
+        10.0 + 70.0 * i as f32,
+        put_png(nb, store, &img),
+        Size::new(48.0, 48.0),
+      )
+    })
+    .collect();
+  page(blocks)
+}
+
+#[test]
+fn prefetch_never_thrashes_a_full_budget() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let p = prefetch_page(&mut nb, &mut store);
+  let v = view((100, 100), 1.0, Point::ZERO);
+  // with room, the image near the view is asked for after the visible one
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let priorities: Vec<_> = canvas.take_image_requests().iter().map(|r| r.priority).collect();
+  assert_eq!(priorities, vec![1, 3], "visible sharp, then near sharp");
+
+  // the visible image fills the budget: nothing near it is asked for, and a still view goes idle
+  let one = 21_844;
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_image_budget(one + 100);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let mut counts = Vec::new();
+  let mut last = Vec::new();
+  for _ in 0..8 {
+    last = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    counts.push(fulfill_images(&mut canvas, &store).len());
+  }
+  assert!(counts[2..].iter().all(|c| *c == 0), "requests per frame: {counts:?}");
+  assert!(!canvas.is_loading());
+  assert!(last == render(&gpu, &p, &nb, &store, v), "the visible image is sharp");
+  // a budget smaller than what is visible keeps the visible images
+  canvas.set_image_budget(1);
+  for _ in 0..3 {
+    last = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    assert!(fulfill_images(&mut canvas, &store).is_empty());
+  }
+  assert!(last == render(&gpu, &p, &nb, &store, v), "never evicted for prefetch");
+}
+
+#[test]
+fn pdf_preview_returns_when_the_pdf_cannot_be_rendered() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let png = add_png(&mut nb, &mut store);
+  let broken = b"%PDF-1.7 not really a PDF".to_vec();
+  let pdf = nb.add_asset(
+    store.put(broken.clone()),
+    broken.len() as u64,
+    "application/pdf".into(),
+    None,
+  );
+  let doc = PdfDocument::new(pdf, 1);
+  let first = doc.page_ref(0).unwrap();
+  nb.documents.push(doc);
+  let p = page(vec![Block::new(
+    Point::new(10.0, 10.0),
+    BlockContent::PdfPage(PdfPageContent {
+      page: first,
+      size: Some(Size::new(85.0, 110.0)),
+      preview: Some(png),
+      text: None,
+    }),
+  )]);
+  let v = view((160, 180), 1.0, Point::ZERO);
+  let fail_all = |canvas: &mut Canvas| {
+    let requests = canvas.take_pdf_requests();
+    requests.iter().for_each(|r| canvas.pdf_tile_failed(r.key));
+    requests.len()
+  };
+  let mut with_preview = Canvas::with_options(
+    d,
+    q,
+    FORMAT,
+    CanvasOptions {
+      system_fonts: false,
+      prefer_pdf_tiles: false,
+      ..Default::default()
+    },
+  );
+  with_preview.set_page(d, q, &p, &nb, &store);
+  render_to_rgba(d, q, &mut with_preview, &v);
+  fail_all(&mut with_preview);
+  assert!(!with_preview.take_prepare_request(), "the preview is already there");
+  let expected = render_to_rgba(d, q, &mut with_preview, &v);
+
+  for async_images in [false, true] {
+    let mut canvas = Canvas::with_options(
+      d,
+      q,
+      FORMAT,
+      CanvasOptions {
+        system_fonts: false,
+        async_images,
+        ..Default::default()
+      },
+    );
+    canvas.set_page(d, q, &p, &nb, &store);
+    render_to_rgba(d, q, &mut canvas, &v);
+    assert_eq!(canvas.image_cache_bytes(), 0, "skipped while the PDF may render");
+    assert!(fail_all(&mut canvas) > 0);
+    assert!(canvas.take_prepare_request(), "the host prepares the page again");
+    assert!(!canvas.take_prepare_request());
+    let mut preparer = canvas.preparer();
+    let prepared = preparer.prepare(&p, &nb, &store);
+    canvas.set_prepared(d, q, prepared);
+    render_to_rgba(d, q, &mut canvas, &v);
+    fulfill_images(&mut canvas, &store);
+    assert!(
+      render_to_rgba(d, q, &mut canvas, &v) == expected,
+      "async {async_images}: the preview is back"
+    );
+  }
+}

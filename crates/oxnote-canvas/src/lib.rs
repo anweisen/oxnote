@@ -20,6 +20,7 @@ mod view;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use oxnote_core::{
   AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PdfPageContent, Point, Rect,
@@ -81,7 +82,7 @@ impl Default for CanvasOptions {
 pub struct ImageRequest {
   pub key: ImageKey,
   pub asset: AssetId,
-  /// 0 visible thumbnail, 1 visible sharp, 2 thumbnail near the view, 3 sharp near the view.
+  /// 0 visible thumbnail, 1 visible sharp, 3 near the view (only within the GPU budget left by visible images).
   pub priority: u8,
   /// The `srgb` argument of [`decode_image`]: whether the canvas renders to an sRGB target.
   pub srgb: bool,
@@ -123,7 +124,13 @@ pub struct Canvas {
   images: ImageCpuCache,
   /// Images loaded on demand ([`CanvasOptions::async_images`]).
   loads: ImageLoads,
+  /// PDFs whose tiles failed or are not there: their pages show their preview again. Shared with the preparers.
+  pdf_fallback: PdfFallback,
+  /// A PDF joined `pdf_fallback` while its page showed no preview: see [`Canvas::take_prepare_request`].
+  prepare_wanted: bool,
 }
+
+type PdfFallback = Arc<Mutex<HashSet<AssetId>>>;
 
 /// Bookkeeping of images loaded on demand.
 #[derive(Default)]
@@ -194,6 +201,8 @@ impl Canvas {
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       images: ImageCpuCache::default(),
       loads: ImageLoads::default(),
+      pdf_fallback: PdfFallback::default(),
+      prepare_wanted: false,
     }
   }
 
@@ -212,7 +221,16 @@ impl Canvas {
     context: &impl PageContext,
     assets: &dyn AssetSource,
   ) {
-    let prepared = prepare(&mut self.fonts, self.prep, page, context, assets, &mut self.images);
+    let fallback = self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let prepared = prepare(
+      &mut self.fonts,
+      self.prep,
+      page,
+      context,
+      assets,
+      &mut self.images,
+      &fallback,
+    );
     self.set_prepared(device, queue, prepared);
   }
 
@@ -222,6 +240,7 @@ impl Canvas {
       fonts: self.fonts.fork(),
       prep: self.prep,
       images: ImageCpuCache::default(),
+      pdf_fallback: self.pdf_fallback.clone(),
     }
   }
 
@@ -669,14 +688,14 @@ impl Canvas {
     for key in self.renderer.upload_delivered(device, queue, self.upload_budget) {
       self.loads.requested.remove(&key);
     }
+    let gpu = &mut self.renderer.image_gpu;
+    gpu.begin_frame();
     let Some(scene) = &self.scene else {
       return (Vec::new(), false);
     };
     if scene.images.iter().all(|q| q.texture.is_some()) {
       return (Vec::new(), false);
     }
-    let gpu = &mut self.renderer.image_gpu;
-    gpu.begin_frame();
     let visible = view.visible();
     let (dx, dy) = (visible.size.width * 0.25, visible.size.height * 0.25);
     let near = Rect::new(
@@ -686,42 +705,66 @@ impl Canvas {
       visible.size.height + 2.0 * dy,
     );
     let k = view.px_per_pt();
+    let side_of = |q: &scene::ImageQuad| tier_side_for(q.rect.size.width.max(q.rect.size.height) * k, q.max_side);
+    let key = |q: &scene::ImageQuad, max_side| ImageKey { hash: q.hash, max_side };
     let mut draws = vec![None; scene.images.len()];
     let mut marks = Vec::new();
     let mut missing = false;
+    // images in view first: they are drawn, so they stay even above the budget
+    let mut used = 0u64;
     for (i, q) in scene.images.iter().enumerate() {
-      if q.texture.is_some() || !render::intersects(q.rect, near) {
+      if q.texture.is_some() || !render::intersects(q.rect, visible) {
         continue;
       }
-      let shown = render::intersects(q.rect, visible);
       let mark = if self.loads.failed.contains(&q.hash) {
         ImageMark::Failed
       } else if q.pending_size {
         ImageMark::Loading
       } else {
-        let side = tier_side_for(q.rect.size.width.max(q.rect.size.height) * k, q.max_side);
-        let resident = gpu.best(&q.hash, side, shown);
+        let side = side_of(q);
+        let resident = gpu.best(&q.hash, side, true);
+        used += resident.and_then(|r| gpu.bytes_of(&r)).unwrap_or(0);
         if resident.is_none_or(|r| r.max_side < side) {
-          missing |= shown;
+          missing = true;
           let thumb = IMAGE_THUMB_SIDE.min(side);
-          let (first, later) = if shown { (0, 1) } else { (2, 3) };
-          let key = |max_side| ImageKey { hash: q.hash, max_side };
-          if resident.is_none() && thumb < side && !gpu.contains(&key(thumb)) {
-            self.loads.request(key(thumb), q.asset, first, self.prep.srgb);
+          if resident.is_none() && thumb < side && !gpu.contains(&key(q, thumb)) {
+            self.loads.request(key(q, thumb), q.asset, 0, self.prep.srgb);
           }
-          if !gpu.contains(&key(side)) {
-            self.loads.request(key(side), q.asset, later, self.prep.srgb);
-          }
+          self.loads.request(key(q, side), q.asset, 1, self.prep.srgb);
+          used += estimated_bytes(q.rect, side);
         }
-        draws[i] = resident.filter(|_| shown);
+        draws[i] = resident;
         if resident.is_some() {
           ImageMark::Hidden
         } else {
           ImageMark::Loading
         }
       };
-      if shown {
-        marks.push((i, mark));
+      marks.push((i, mark));
+    }
+    // near the view: only what fits the budget left, so nothing asked for now is evicted at the next frame
+    let mut room = gpu.budget.saturating_sub(used);
+    for q in &scene.images {
+      if q.texture.is_some()
+        || q.pending_size
+        || render::intersects(q.rect, visible)
+        || !render::intersects(q.rect, near)
+        || self.loads.failed.contains(&q.hash)
+      {
+        continue;
+      }
+      let side = side_of(q);
+      let cost = match gpu.best(&q.hash, side, false).filter(|r| r.max_side >= side) {
+        Some(r) => gpu.bytes_of(&r).unwrap_or(0),
+        None => estimated_bytes(q.rect, side),
+      };
+      if cost > room {
+        continue;
+      }
+      room -= cost;
+      match gpu.best(&q.hash, side, false).filter(|r| r.max_side >= side) {
+        Some(r) => gpu.keep(&r),
+        None => self.loads.request(key(q, side), q.asset, 3, self.prep.srgb),
       }
     }
     self.renderer.mark_images(queue, scene, &marks);
@@ -753,16 +796,44 @@ impl Canvas {
   }
 
   /// The PDF's bytes are not there yet (a sync client is still delivering them): the tile is requested again in a
-  /// later frame.
+  /// later frame, and the PDF's pages show their previews meanwhile ([`Canvas::take_prepare_request`]).
   pub fn pdf_tile_unavailable(&mut self, key: PdfTileKey) {
+    self.renderer.pdf_tiles.retry(key);
+    self.renderer.invalidate();
+    self.fall_back_to_previews(key.asset);
+  }
+
+  /// The tile was not rendered for now (the host ran out of time or has too many in flight): it is requested again in
+  /// a later frame. Unlike [`Canvas::pdf_tile_unavailable`] the PDF's pages keep showing no previews.
+  pub fn pdf_tile_later(&mut self, key: PdfTileKey) {
     self.renderer.pdf_tiles.retry(key);
     self.renderer.invalidate();
   }
 
-  /// The host could not render this tile; it is not requested again.
+  /// The host could not render this tile; it is not requested again, and the PDF's pages show their previews
+  /// ([`Canvas::take_prepare_request`]).
   pub fn pdf_tile_failed(&mut self, key: PdfTileKey) {
     self.renderer.pdf_tiles.fail(key);
     self.renderer.invalidate();
+    self.fall_back_to_previews(key.asset);
+  }
+
+  fn fall_back_to_previews(&mut self, pdf: AssetId) {
+    let added = self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).insert(pdf);
+    if added
+      && self
+        .scene
+        .as_ref()
+        .is_some_and(|s| s.pdf_without_preview.contains(&pdf))
+    {
+      self.prepare_wanted = true;
+    }
+  }
+
+  /// Whether the page should be prepared again (once, and taken by this call): a PDF on it could not be rendered,
+  /// so its pages now show the preview images that [`CanvasOptions::prefer_pdf_tiles`] left out.
+  pub fn take_prepare_request(&mut self) -> bool {
+    std::mem::take(&mut self.prepare_wanted)
   }
 
   /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default 256 MB.
@@ -786,6 +857,13 @@ impl Canvas {
   }
 }
 
+/// Upper bound of the texture bytes, mips included, of an image shown in `rect` decoded to fit `side`.
+fn estimated_bytes(rect: Rect, side: u32) -> u64 {
+  let long = rect.size.width.max(rect.size.height).max(f32::EPSILON);
+  let px = |len: f32| (side as f32 * len / long).ceil().max(1.0) as u64;
+  px(rect.size.width) * px(rect.size.height) * 4 * 4 / 3
+}
+
 /// The CPU half of [`Canvas::set_page`] (image decoding, text shaping, geometry), for a worker thread. Get one from
 /// [`Canvas::preparer`] and keep it: it holds a copy of the canvas's font state, so later pages shape faster, and the
 /// decoded images of the last page, so preparing it again after an edit does not decode them again.
@@ -793,12 +871,22 @@ pub struct PagePreparer {
   fonts: Fonts,
   prep: Prep,
   images: ImageCpuCache,
+  pdf_fallback: PdfFallback,
 }
 
 impl PagePreparer {
   /// Decodes the page's images (in parallel on native targets) and lays out its content.
   pub fn prepare(&mut self, page: &Page, context: &impl PageContext, assets: &dyn AssetSource) -> PreparedPage {
-    prepare(&mut self.fonts, self.prep, page, context, assets, &mut self.images)
+    let fallback = self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    prepare(
+      &mut self.fonts,
+      self.prep,
+      page,
+      context,
+      assets,
+      &mut self.images,
+      &fallback,
+    )
   }
 }
 
@@ -840,16 +928,16 @@ fn prepare(
   context: &dyn PageContext,
   assets: &dyn AssetSource,
   cache: &mut ImageCpuCache,
+  pdf_fallback: &HashSet<AssetId>,
 ) -> PreparedPage {
-  // a preview stands in for the PDF page until its tiles arrive: not needed while the PDF is here, nor for a page
-  // hidden by a replace or delete
+  // a preview stands in for the PDF page until its tiles arrive: not needed while the PDF is here and renders, nor
+  // for a page hidden by a replace or delete
   let keep_preview = |p: &PdfPageContent| {
     !context.is_pdf_page_removed(p.page)
       && (!prep.prefer_pdf_tiles
-        || context
-          .resolve_pdf_page(p.page)
-          .and_then(|(doc, _)| context.asset(doc.asset))
-          .is_none_or(|a| !assets.has_asset(&a.hash)))
+        || context.resolve_pdf_page(p.page).is_none_or(|(doc, _)| {
+          pdf_fallback.contains(&doc.asset) || context.asset(doc.asset).is_none_or(|a| !assets.has_asset(&a.hash))
+        }))
   };
   // per asset the largest side it is shown at; `None` once any use has no known size
   let mut shown: Vec<(AssetId, Option<f32>)> = Vec::new();
@@ -1214,7 +1302,7 @@ mod tests {
       prefer_pdf_tiles: true,
       async_images: false,
     };
-    prepare(fonts, prep, page, nb, store, cache)
+    prepare(fonts, prep, page, nb, store, cache, &HashSet::new())
   }
 
   #[test]
@@ -1247,5 +1335,20 @@ mod tests {
     let back = prepare_with(fonts, &mut small, &page, &nb, &store);
     assert!(!Arc::ptr_eq(&first.decoded[0].levels, &back.decoded[0].levels));
     assert_eq!(back.decoded[0].levels[0], first.decoded[0].levels[0]);
+  }
+
+  #[test]
+  fn an_image_over_the_cpu_budget_is_not_decoded_again() {
+    let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+    // about 23 MiB with mips, over the 16 MiB budget
+    let page = image_page(&mut nb, &mut store, 2100);
+    let (fonts, mut cache) = (&mut Fonts::new(false), ImageCpuCache::default());
+    let first = prepare_with(fonts, &mut cache, &page, &nb, &store);
+    assert!(first.decoded[0].bytes() > DEFAULT_IMAGE_CPU_BUDGET);
+    let again = prepare_with(fonts, &mut cache, &page, &nb, &store);
+    assert!(
+      Arc::ptr_eq(&first.decoded[0].levels, &again.decoded[0].levels),
+      "kept as the most recent"
+    );
   }
 }

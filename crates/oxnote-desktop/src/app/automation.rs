@@ -494,6 +494,7 @@ impl Viewer {
       "input_to_present_ms": summary(&a.input_ms),
       "inputs": a.inputs,
       "page_switch_ms": page_switch_ms,
+      "image_decodes": self.image_decodes,
       "memory": {
         "rss_bytes": proc_mem.map(|m| m.rss_bytes),
         "hwm_bytes": proc_mem.map(|m| m.hwm_bytes),
