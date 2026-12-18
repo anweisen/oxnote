@@ -456,7 +456,6 @@ impl Scene {
     b.scene
   }
 
-  /// Frees the CPU copies of what was uploaded: shapes and highlighters. Culling runs and tiles stay.
   /// Stroke `key` with its instances per level as built; only before [`Self::drop_cpu_shapes`].
   pub fn stroke_levels(&self, key: &(BlockId, StrokeId)) -> Option<(StrokeShapes, [Vec<Shape>; LEVELS])> {
     let s = self.strokes.get(key)?;
@@ -475,6 +474,7 @@ impl Scene {
     Some((s.clone(), levels))
   }
 
+  /// Frees the CPU copies of what was uploaded: shapes and highlighters. Culling runs and tiles stay.
   pub fn drop_cpu_shapes(&mut self) {
     self.shapes = Default::default();
     self.highlighter = Vec::new();

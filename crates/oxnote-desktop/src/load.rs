@@ -48,6 +48,11 @@ impl AssetSource for FolderAssets {
   }
 }
 
+/// Where the writer lock goes when there is no cache location: the temp folder, one per notebook.
+fn no_cache_lock_dir(notebook: oxnote_core::NotebookId) -> PathBuf {
+  std::env::temp_dir().join("oxnote-locks").join(notebook.0.to_string())
+}
+
 /// A folder with an `oxnote.json` is an oxnote notebook.
 pub fn is_store(path: &Path) -> bool {
   path.join("oxnote.json").is_file()
@@ -59,7 +64,12 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
   if is_store(path) {
     let device = oxnote_store::local::device_id().context("reading or creating this device's id")?;
     let notebook = notebook_id_in(&FsStorage::new(path)).with_context(|| format!("opening {}", path.display()))?;
-    return open_store(path, oxnote_store::local::snapshot_dir(notebook), device);
+    return open_store(
+      path,
+      oxnote_store::local::snapshot_dir(notebook),
+      &no_cache_lock_dir(notebook),
+      device,
+    );
   }
   let import = oxnote_import_one::import_path(path).with_context(|| format!("importing {}", path.display()))?;
   let loaded = Loaded {
@@ -71,37 +81,51 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
 }
 
 /// Opens the notebook folder `path` with its snapshot cache in `cache` (none if `None`). A cold open writes the
-/// snapshot, so the next open is warm. While another process writes the notebook as `device` (the [`WriterLock`] in
-/// the cache folder), or when that lock cannot be taken at all, it opens read-only with a notice: an edit without
-/// the lock can be lost to an `oxnote` command writing at the same time.
-fn open_store(path: &Path, cache: Option<PathBuf>, device: Uuid) -> Result<(Loaded, NotebookEditor)> {
+/// snapshot, so the next open is warm. The [`WriterLock`] of `device` lives in the cache folder, or in `no_cache_lock`
+/// without one. While another process holds it, or when it cannot be taken at all, the notebook opens read-only with
+/// a notice: an edit without the lock can be lost to an `oxnote` command writing at the same time.
+fn open_store(
+  path: &Path,
+  cache: Option<PathBuf>,
+  no_cache_lock: &Path,
+  device: Uuid,
+) -> Result<(Loaded, NotebookEditor)> {
   let mut warnings = Vec::new();
   let (mut lock, mut busy) = (None, false);
-  let cache = cache.and_then(|dir| {
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+  let mut take_lock = |dir: &Path, warnings: &mut Vec<String>| match WriterLock::acquire(dir, device) {
+    Ok(held) => {
+      busy = held.is_none();
+      lock = held;
+    }
+    Err(e) => {
       warnings.push(format!(
-        "snapshot cache {}: {e}; opening read-only, as edits need its writer lock",
+        "writer lock in {}: cannot lock it ({e}); opening read-only, as an edit without the lock can be lost to an \
+         `oxnote` command writing this notebook at the same time",
         dir.display()
       ));
       busy = true;
-      return None;
     }
-    match WriterLock::acquire(&dir, device) {
-      Ok(held) => {
-        busy = held.is_none();
-        lock = held;
-      }
+  };
+  let cache = match cache {
+    None => {
+      take_lock(no_cache_lock, &mut warnings);
+      None
+    }
+    Some(dir) => match std::fs::create_dir_all(&dir) {
       Err(e) => {
         warnings.push(format!(
-          "snapshot cache {}: cannot lock it ({e}); opening read-only, as an edit without the lock can be lost to an \
-           `oxnote` command writing this notebook at the same time",
+          "snapshot cache {}: {e}; opening read-only, as edits need its writer lock",
           dir.display()
         ));
         busy = true;
+        None
       }
-    }
-    Some(FsStorage::new(dir))
-  });
+      Ok(()) => {
+        take_lock(&dir, &mut warnings);
+        Some(FsStorage::new(dir))
+      }
+    },
+  };
   let storage = FsStorage::new(path);
   let opened = match busy {
     true => {
@@ -236,7 +260,7 @@ mod tests {
     // a file where the cache folder's parent should be
     let blocker = dir.0.join("cache");
     std::fs::write(&blocker, b"").unwrap();
-    let (loaded, mut editor) = open_store(&path, Some(blocker.join("snapshots")), Uuid::new_v4()).unwrap();
+    let (loaded, mut editor) = open_store(&path, Some(blocker.join("snapshots")), &dir.0, Uuid::new_v4()).unwrap();
     assert!(
       loaded.warnings.iter().any(|w| w.contains("snapshot cache")),
       "{:?}",
@@ -273,8 +297,8 @@ mod tests {
     let path = notebook(&dir.0);
     let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
     // the window keeps its `Loaded` (and the lock in it) while open
-    let (first_loaded, mut first) = open_store(&path, Some(cache.clone()), device).unwrap();
-    let (loaded, mut second) = open_store(&path, Some(cache.clone()), device).unwrap();
+    let (first_loaded, mut first) = open_store(&path, Some(cache.clone()), &dir.0, device).unwrap();
+    let (loaded, mut second) = open_store(&path, Some(cache.clone()), &dir.0, device).unwrap();
     let pages = crate::tree::pages(&first.index());
     first.open_page(pages[0]).unwrap();
     second.open_page(pages[1]).unwrap();
@@ -305,7 +329,7 @@ mod tests {
       .sum::<usize>();
     assert_eq!(strokes, before + written, "every stroke that was accepted is kept");
     // the lock goes with the window: the next open writes again
-    let (_, mut third) = open_store(&path, Some(cache), device).unwrap();
+    let (_, mut third) = open_store(&path, Some(cache), &dir.0, device).unwrap();
     third.open_page(pages[0]).unwrap();
     third.add_stroke(stroke(70.0)).unwrap();
   }
@@ -316,7 +340,7 @@ mod tests {
     let path = notebook(&dir.0);
     let cache = dir.0.join("cache");
     let device = Uuid::new_v4();
-    let (loaded, mut editor) = open_store(&path, Some(cache.clone()), device).unwrap();
+    let (loaded, mut editor) = open_store(&path, Some(cache.clone()), &dir.0, device).unwrap();
     assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
     assert!(cache.join(format!("v4/{device}/index.bin")).is_file());
     let pages = crate::tree::pages(&editor.index());
@@ -325,7 +349,7 @@ mod tests {
       assert!(editor.store().unwrap().loaded_page_count() <= LOADED_PAGES);
     }
     drop(editor);
-    let (_, editor) = open_store(&path, Some(cache), device).unwrap();
+    let (_, editor) = open_store(&path, Some(cache), &dir.0, device).unwrap();
     let store = editor.store().unwrap();
     assert!(store.cache_warm() && !store.needs_snapshot());
   }
@@ -429,7 +453,7 @@ mod tests {
     let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
     // the lock file cannot be opened: a folder in its place
     std::fs::create_dir_all(cache.join(format!("{device}.lock"))).unwrap();
-    let (loaded, editor) = open_store(&path, Some(cache), device).unwrap();
+    let (loaded, editor) = open_store(&path, Some(cache), &dir.0, device).unwrap();
     assert!(
       loaded.warnings.iter().any(|w| w.contains("cannot lock")),
       "{:?}",
@@ -445,7 +469,7 @@ mod tests {
     let path = notebook(&dir.0);
     let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
     std::fs::write(&cache, b"a file, not a folder").unwrap();
-    let (loaded, editor) = open_store(&path, Some(cache), device).unwrap();
+    let (loaded, editor) = open_store(&path, Some(cache), &dir.0, device).unwrap();
     assert!(
       loaded.warnings.iter().any(|w| w.contains("snapshot cache")),
       "{:?}",
@@ -454,5 +478,34 @@ mod tests {
     let store = editor.store().unwrap();
     assert!(store.is_read_only(), "no edit without the lock");
     assert!(store.cache().is_none() && loaded.lock.is_none());
+  }
+  #[test]
+  fn without_a_cache_location_the_lock_goes_to_the_temp_folder() {
+    let dir = TempDir::new("nocache");
+    let path = notebook(&dir.0);
+    let (locks, device) = (dir.0.join("locks"), Uuid::new_v4());
+    let (first_loaded, first) = open_store(&path, None, &locks, device).unwrap();
+    assert!(!first.store().unwrap().is_read_only() && first_loaded.lock.is_some());
+    let (loaded, second) = open_store(&path, None, &locks, device).unwrap();
+    assert!(
+      second.store().unwrap().is_read_only(),
+      "one writer per device and notebook"
+    );
+    assert!(
+      loaded.warnings.iter().any(|w| w.contains("read-only")),
+      "{:?}",
+      loaded.warnings
+    );
+    drop((first_loaded, first, second));
+    // a lock that cannot be taken at all: read-only with a notice
+    std::fs::remove_dir_all(&locks).unwrap();
+    std::fs::write(&locks, b"a file, not a folder").unwrap();
+    let (loaded, editor) = open_store(&path, None, &locks, device).unwrap();
+    assert!(editor.store().unwrap().is_read_only() && loaded.lock.is_none());
+    assert!(
+      loaded.warnings.iter().any(|w| w.contains("cannot lock")),
+      "{:?}",
+      loaded.warnings
+    );
   }
 }
