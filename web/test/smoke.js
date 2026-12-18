@@ -1487,6 +1487,11 @@ server.listen(0, async () => {
         fetchedAfterWalk >= fetchedAtOpen + 2 && decoded >= 2,
         `the image page read and decoded its images when shown (${fetchedAfterWalk} assets read, ${decoded} decodes)`,
       );
+      const readsPeak = await memPage.evaluate(() => window.oxnote.assetReadsPeak());
+      check(
+        fetchedAfterWalk <= nbAssets + extraAssets.length && readsPeak <= 4,
+        `each asset is read at most once, at most 4 at a time (${fetchedAfterWalk} reads, peak ${readsPeak})`,
+      );
       // showing the image page again decodes nothing: the decodes stay on the GPU
       const imagesRow = await memPage.evaluate(() =>
         [...document.querySelectorAll("#tree .page")].find((e) => e.textContent === "Mem Images")?.dataset.page,

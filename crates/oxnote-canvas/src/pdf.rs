@@ -149,8 +149,8 @@ pub struct TileCache<T> {
   bytes: u64,
   pub budget: u64,
   frame: u64,
-  /// Handed to the host and not delivered yet.
-  pending: HashSet<PdfTileKey>,
+  /// Handed to the host and not delivered yet, with their estimated bytes.
+  pending: HashMap<PdfTileKey, u64>,
   /// The host could not render these; not asked again.
   failed: HashSet<PdfTileKey>,
   requests: Vec<PdfTileRequest>,
@@ -170,7 +170,7 @@ impl<T> Default for TileCache<T> {
       bytes: 0,
       budget: DEFAULT_BUDGET,
       frame: 0,
-      pending: HashSet::new(),
+      pending: HashMap::new(),
       failed: HashSet::new(),
       requests: Vec::new(),
       prefetch: Vec::new(),
@@ -193,7 +193,7 @@ impl<T> TileCache<T> {
       return Some(&self.tiles[&request.key].value);
     }
     let k = request.key;
-    if !self.pending.contains(&k) && !self.failed.contains(&k) && !self.requests.iter().any(|r| r.key == k) {
+    if !self.pending.contains_key(&k) && !self.failed.contains(&k) && !self.requests.iter().any(|r| r.key == k) {
       self.requests.push(*request);
     }
     None
@@ -203,16 +203,27 @@ impl<T> TileCache<T> {
   /// only if it fits into what the budget leaves after the uploaded tiles and those asked for.
   pub fn prefetch(&mut self, request: &PdfTileRequest) {
     let frame = self.frame;
-    if let Some(t) = self.tiles.get_mut(&request.key) {
-      t.last_frame = frame;
+    if let Some(t) = self.tiles.get(&request.key) {
+      let kept: u64 = self
+        .tiles
+        .values()
+        .filter(|c| c.last_frame == frame)
+        .map(|c| c.bytes)
+        .sum();
+      if t.last_frame != frame
+        && kept + t.bytes <= self.budget
+        && let Some(t) = self.tiles.get_mut(&request.key)
+      {
+        t.last_frame = frame;
+      }
       return;
     }
     let k = request.key;
     let queued = || self.requests.iter().chain(&self.prefetch);
-    if self.pending.contains(&k) || self.failed.contains(&k) || queued().any(|r| r.key == k) {
+    if self.pending.contains_key(&k) || self.failed.contains(&k) || queued().any(|r| r.key == k) {
       return;
     }
-    let wanted: u64 = queued().map(estimated_bytes).sum();
+    let wanted: u64 = queued().map(estimated_bytes).sum::<u64>() + self.pending.values().sum::<u64>();
     if self.bytes + wanted + estimated_bytes(request) <= self.budget {
       self.prefetch.push(*request);
     }
@@ -227,13 +238,14 @@ impl<T> TileCache<T> {
     self.tiles.get(key).map(|t| &t.value)
   }
 
-  /// Requests of the last frame, thumbnails first, then those near the view; they count as pending until delivered
-  /// or failed.
+  /// Requests of the last frame, thumbnails first, then those near the view, each PDF's together; they count as
+  /// pending until delivered or failed.
   pub fn take_requests(&mut self) -> Vec<PdfTileRequest> {
     let mut out = std::mem::take(&mut self.requests);
-    out.sort_by(|a, b| a.scale.total_cmp(&b.scale));
+    out.sort_by(|a, b| a.scale.total_cmp(&b.scale).then(a.asset.cmp(&b.asset)));
+    self.prefetch.sort_by_key(|r| r.asset);
     out.append(&mut self.prefetch);
-    self.pending.extend(out.iter().map(|r| r.key));
+    self.pending.extend(out.iter().map(|r| (r.key, estimated_bytes(r))));
     out
   }
 
@@ -450,6 +462,71 @@ mod tests {
     assert!(cache.get(&thumbs[0]).is_none() && cache.get(&thumbs[2]).is_some());
     cache.trim_to_thumbnails(0);
     assert_eq!(cache.bytes(), 0);
+  }
+
+  /// The host renders one PDF's tiles together: with several PDFs open it does not reopen a file per tile.
+  #[test]
+  fn requests_are_grouped_by_pdf() {
+    let mut cache = TileCache::<u32>::default();
+    let (a, b) = (
+      a4(0.0, 0.0),
+      PdfSlot {
+        asset: AssetId::new(),
+        ..a4(0.0, 900.0)
+      },
+    );
+    let (ta, tb) = (tiles(&a, 1, a.rect), tiles(&b, 1, b.rect));
+    cache.begin_frame();
+    for (ra, rb) in ta.iter().zip(&tb) {
+      cache.want(&ra.0);
+      cache.want(&rb.0);
+    }
+    let assets: Vec<_> = cache.take_requests().iter().map(|r| r.asset).collect();
+    let switches = assets.windows(2).filter(|w| w[0] != w[1]).count();
+    assert_eq!(switches, 1, "{assets:?}");
+  }
+
+  /// Prefetch only uses what the budget leaves: a resident tile near the view is not kept when the drawn tiles fill
+  /// it, and tiles asked for in earlier frames and not delivered yet count against it.
+  #[test]
+  fn prefetch_stays_within_the_budget_left() {
+    let slot = a4(0.0, 0.0);
+    let sharp: Vec<_> = tiles(&slot, 1, slot.rect).into_iter().map(|(r, _)| r).collect();
+    let near: Vec<_> = tiles(&a4(0.0, 900.0), THUMB_BUCKET, a4(0.0, 900.0).rect)
+      .into_iter()
+      .map(|(r, _)| r)
+      .collect();
+    let est = estimated_bytes(&near[0]);
+    let mut cache = TileCache::<u32> {
+      budget: 2 * est,
+      ..Default::default()
+    };
+    cache.begin_frame();
+    cache.insert(near[0].key, 0, est);
+    cache.insert(sharp[0].key, 1, est);
+    cache.insert(sharp[1].key, 2, est);
+    cache.begin_frame();
+    cache.want(&sharp[0]);
+    cache.want(&sharp[1]);
+    cache.prefetch(&near[0]);
+    cache.evict();
+    assert!(cache.get(&near[0].key).is_none(), "the drawn tiles fill the budget");
+    assert_eq!(cache.bytes(), 2 * est);
+
+    let mut cache = TileCache::<u32> {
+      budget: 2 * est,
+      ..Default::default()
+    };
+    cache.begin_frame();
+    cache.want(&sharp[0]);
+    cache.want(&sharp[1]);
+    assert_eq!(cache.take_requests().len(), 2);
+    cache.begin_frame();
+    cache.prefetch(&near[0]);
+    assert!(
+      cache.take_requests().is_empty(),
+      "the tiles still coming fill the budget"
+    );
   }
 
   #[test]

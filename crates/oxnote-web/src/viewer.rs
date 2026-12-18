@@ -1,9 +1,7 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-
 use oxnote_canvas::nav::{Navigator, ZOOM_PX};
-use oxnote_canvas::{Canvas, HeaderDate, ImageKey, ImageRequest, PdfTileKey, View};
+use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
@@ -11,6 +9,7 @@ use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
 use crate::keys::{TextKey, text_key};
+use crate::lazy::{LazyAssets, Next};
 use crate::notebook::{AssetFetch, Inserted, Opened, PageStorage, open_files, tree_from_index};
 use crate::tiles::{TicketBook, TileRenderer};
 
@@ -112,14 +111,8 @@ pub struct Viewer {
   mouse_pan: Option<u32>,
   /// Assets of the notebook to open, listed by size (`add_asset_meta`): their bytes are read when needed.
   asset_meta: Vec<(String, u64)>,
-  /// Assets to read (`take_asset_requests`), and those asked for and not delivered yet, by path as picked.
-  asset_requests: Vec<String>,
-  assets_asked: HashSet<String>,
-  /// Images and PDF tiles waiting for the bytes of an asset, by its path.
-  waiting_images: HashMap<String, Vec<ImageKey>>,
-  waiting_tiles: HashMap<String, Vec<PdfTileKey>>,
-  /// Images the canvas asked for and not decoded yet, most urgent first.
-  image_queue: VecDeque<ImageRequest>,
+  /// Assets to read, and the images and PDF tiles waiting for them.
+  lazy: LazyAssets,
   images_decoded: u32,
 }
 
@@ -208,11 +201,7 @@ impl Viewer {
       error: None,
       dragging: false,
       asset_meta: Vec::new(),
-      asset_requests: Vec::new(),
-      assets_asked: HashSet::new(),
-      waiting_images: HashMap::new(),
-      waiting_tiles: HashMap::new(),
-      image_queue: VecDeque::new(),
+      lazy: LazyAssets::default(),
       images_decoded: 0,
     })
   }
@@ -236,19 +225,15 @@ impl Viewer {
   /// Assets to read for the open notebook, as JSON `["path", ...]` (paths as picked): hand each to `provide_asset`,
   /// or to `asset_unavailable` if it cannot be read. Each is asked for once until then.
   pub fn take_asset_requests(&mut self) -> String {
-    serde_json::to_string(&std::mem::take(&mut self.asset_requests)).unwrap_or_else(|_| "[]".into())
+    serde_json::to_string(&self.lazy.take_requests()).unwrap_or_else(|_| "[]".into())
   }
 
   /// The bytes of an asset from `take_asset_requests`: what waited for it is drawn in the next frames.
   pub fn provide_asset(&mut self, path: &str, bytes: Vec<u8>) {
     let Some(opened) = &mut self.opened else { return };
     opened.provide_asset(path, bytes);
-    self.assets_asked.remove(path);
-    for key in self.waiting_tiles.remove(path).unwrap_or_default() {
+    for key in self.lazy.provided(path) {
       self.canvas.pdf_tile_later(key);
-    }
-    for key in self.waiting_images.remove(path).unwrap_or_default() {
-      self.canvas.image_unavailable(key);
     }
     if self.waits_for_size(path) {
       self.prepare();
@@ -259,12 +244,12 @@ impl Viewer {
   pub fn asset_unavailable(&mut self, path: &str, error: &str) {
     let Some(opened) = &mut self.opened else { return };
     opened.asset_unavailable(path, error);
-    self.assets_asked.remove(path);
-    for key in self.waiting_tiles.remove(path).unwrap_or_default() {
+    let (tiles, images) = self.lazy.unavailable(path, opened);
+    for key in tiles {
       self.canvas.pdf_tile_failed(key);
     }
-    for key in self.waiting_images.remove(path).unwrap_or_default() {
-      self.canvas.image_failed(key);
+    for r in images {
+      self.canvas.image_failed(r.key);
     }
     if self.waits_for_size(path) {
       self.prepare();
@@ -298,16 +283,13 @@ impl Viewer {
     self.pdf = TileRenderer::default();
     // tiles still with the worker or waiting for bytes: the canvas asks for them again (the same folder reopened has
     // the same keys)
-    let waiting: Vec<_> = self.waiting_tiles.drain().flat_map(|(_, k)| k).collect();
+    let (waiting, images) = self.lazy.reset();
     for key in self.tickets.drain().into_iter().chain(waiting) {
       self.canvas.pdf_tile_later(key);
     }
-    let images: Vec<_> = self.waiting_images.drain().flat_map(|(_, k)| k).collect();
-    for key in images.into_iter().chain(self.image_queue.drain(..).map(|r| r.key)) {
-      self.canvas.image_unavailable(key);
+    for r in images {
+      self.canvas.image_unavailable(r.key);
     }
-    self.asset_requests.clear();
-    self.assets_asked.clear();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
@@ -834,7 +816,7 @@ impl Viewer {
     // images without a stored size are laid out once their bytes are here
     for hash in self.canvas.images_waiting_for_size() {
       if let AssetFetch::Lazy(path) = opened.asset_fetch(&hash) {
-        ask(&mut self.asset_requests, &mut self.assets_asked, path);
+        self.lazy.ask(path);
       }
     }
     self.set_bounds();
@@ -857,23 +839,18 @@ impl Viewer {
   /// of those not read yet. Returns whether some wait for the next frame.
   fn decode_images(&mut self) -> bool {
     let new = self.canvas.take_image_requests();
-    if !new.is_empty() {
-      self.image_queue.extend(new);
-      self.image_queue.make_contiguous().sort_by_key(|r| r.priority);
-    }
-    let Some(opened) = &self.opened else {
-      self.image_queue.clear();
+    let Some(opened) = &mut self.opened else {
       return false;
     };
+    self.lazy.push_images(new, opened);
     let start = now_ms();
     let mut decoded_any = false;
-    while let Some(r) = self.image_queue.front().copied() {
-      if decoded_any && now_ms() - start > IMAGE_BUDGET_MS {
+    while !(decoded_any && now_ms() - start > IMAGE_BUDGET_MS) {
+      let Some(next) = self.lazy.next_image(opened) else {
         break;
-      }
-      self.image_queue.pop_front();
-      match opened.asset_fetch(&r.key.hash) {
-        AssetFetch::Here(bytes) => {
+      };
+      match next {
+        Next::Decode(r, bytes) => {
           decoded_any = true;
           self.images_decoded = self.images_decoded.wrapping_add(1);
           match oxnote_canvas::decode_image(&bytes, r.key.max_side, r.srgb) {
@@ -881,14 +858,10 @@ impl Viewer {
             None => self.canvas.image_failed(r.key),
           }
         }
-        AssetFetch::Lazy(path) => {
-          self.waiting_images.entry(path.clone()).or_default().push(r.key);
-          ask(&mut self.asset_requests, &mut self.assets_asked, path);
-        }
-        AssetFetch::Missing => self.canvas.image_failed(r.key),
+        Next::Failed(r) => self.canvas.image_failed(r.key),
       }
     }
-    !self.image_queue.is_empty()
+    self.lazy.has_images()
   }
 
   /// Where the bytes of PDF asset `asset` (a uuid) are.
@@ -907,10 +880,7 @@ impl Viewer {
   /// else it fails (the PDF is not in the folder) and its pages show their previews.
   fn tile_without_bytes_of(&mut self, key: PdfTileKey, asset: &str) {
     match self.pdf_fetch(asset) {
-      AssetFetch::Lazy(path) => {
-        self.waiting_tiles.entry(path.clone()).or_default().push(key);
-        ask(&mut self.asset_requests, &mut self.assets_asked, path);
-      }
+      AssetFetch::Lazy(path) => self.lazy.wait_tile(path, key),
       AssetFetch::Here(_) => self.canvas.pdf_tile_later(key),
       AssetFetch::Missing => self.canvas.pdf_tile_failed(key),
     }
@@ -1183,13 +1153,6 @@ impl Viewer {
       }
     }
     true
-  }
-}
-
-/// Queues `path` to be read once until it arrives.
-fn ask(requests: &mut Vec<String>, asked: &mut HashSet<String>, path: String) {
-  if asked.insert(path.clone()) {
-    requests.push(path);
   }
 }
 

@@ -4040,6 +4040,7 @@ dependencies = [
  "oxnote-import-one",
  "oxnote-pdf",
  "oxnote-store",
+ "pollster 1.0.3",
  "serde",
  "serde_json",
  "uuid",

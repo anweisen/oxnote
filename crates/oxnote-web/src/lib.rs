@@ -2,6 +2,7 @@
 //! [`notebook`] is plain Rust and tested natively; the `Viewer` that `web/main.js` drives exists on wasm32 only.
 
 pub mod keys;
+pub mod lazy;
 pub mod notebook;
 pub mod tiles;
 #[cfg(target_arch = "wasm32")]

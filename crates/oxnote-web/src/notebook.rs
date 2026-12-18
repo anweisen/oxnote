@@ -29,6 +29,8 @@ pub struct PageStorage {
   clean: RefCell<VecDeque<String>>,
   clean_bytes: u64,
   asset_budget: u64,
+  /// Assets a decode still waits for, with how many: never dropped until it has them.
+  pinned: HashMap<String, u32>,
 }
 
 impl Default for PageStorage {
@@ -40,6 +42,7 @@ impl Default for PageStorage {
       clean: RefCell::default(),
       clean_bytes: 0,
       asset_budget: DEFAULT_WEB_ASSET_BYTES,
+      pinned: HashMap::new(),
     }
   }
 }
@@ -79,14 +82,45 @@ impl PageStorage {
     self.drop_clean(path);
     self.clean_bytes += bytes.len() as u64;
     self.files.put(path, bytes);
+    self.clean.get_mut().push_back(path.to_string());
+    self.shrink();
+    true
+  }
+
+  /// Keeps listed asset `path` in memory once read, until as many [`PageStorage::unpin`] calls; false if it is not
+  /// listed.
+  pub fn pin(&mut self, path: &str) -> bool {
+    if !self.has_asset_meta(path) {
+      return false;
+    }
+    *self.pinned.entry(path.to_string()).or_default() += 1;
+    true
+  }
+
+  /// Ends one [`PageStorage::pin`] of `path`.
+  pub fn unpin(&mut self, path: &str) {
+    if let Some(n) = self.pinned.get_mut(path) {
+      *n -= 1;
+      if *n == 0 {
+        self.pinned.remove(path);
+        self.shrink();
+      }
+    }
+  }
+
+  /// Drops the least recently read assets that are not pinned while over the budget; the newest always stays.
+  fn shrink(&mut self) {
     let clean = self.clean.get_mut();
-    clean.push_back(path.to_string());
-    while self.clean_bytes > self.asset_budget && clean.len() > 1 {
-      let Some(old) = clean.pop_front() else { break };
+    let mut i = 0;
+    while self.clean_bytes > self.asset_budget && i + 1 < clean.len() {
+      if self.pinned.contains_key(&clean[i]) {
+        i += 1;
+        continue;
+      }
+      let Some(old) = clean.remove(i) else { break };
       self.clean_bytes -= self.files.files().get(&old).map_or(0, |b| b.len() as u64);
       self.files.delete(&old);
     }
-    true
   }
 
   /// Bytes of assets read on demand that are in memory now.
@@ -244,6 +278,21 @@ impl Opened {
       && store.storage_mut().provide_asset(rel, bytes)
     {
       self.baseline.insert(rel.to_string(), len);
+    }
+  }
+
+  /// Keeps the bytes of asset `hash` once read until [`Opened::unpin_asset`]; the path (as picked) if it is read on
+  /// demand, `None` if its bytes are always here.
+  pub fn pin_asset(&mut self, hash: &ContentHash) -> Option<String> {
+    let rel = asset_path(hash);
+    let store = self.editor.store_mut()?;
+    store.storage_mut().pin(&rel).then(|| format!("{}{rel}", self.root))
+  }
+
+  /// Ends one [`Opened::pin_asset`] of `path` (as picked).
+  pub fn unpin_asset(&mut self, path: &str) {
+    if let (Some(rel), Some(store)) = (path.strip_prefix(&self.root), self.editor.store_mut()) {
+      store.storage_mut().unpin(rel);
     }
   }
 

@@ -27,6 +27,12 @@ let ticketsDropped = 0;
 // the open notebook folder's assets by path: read when a page needs them (viewer.take_asset_requests), not at open
 let assetFiles = new Map();
 let assetsFetched = 0;
+// reads run at most this many at once, the rest wait in assetQueue: the bytes of one image page never pile up in
+// the JS heap at once
+const MAX_ASSET_READS = 4;
+let assetQueue = [];
+let assetReads = 0;
+let assetReadsPeak = 0;
 
 function size() {
   const dpr = window.devicePixelRatio || 1;
@@ -51,24 +57,29 @@ function redraw() {
 
 // reads the assets the viewer asked for and hands them over; another notebook opened meanwhile gets nothing of it
 function fetchAssets() {
-  for (const path of JSON.parse(viewer.take_asset_requests())) {
-    const file = assetFiles.get(path);
-    const notebook = opens;
-    assetsFetched++;
-    (async () => {
-      try {
-        if (!file) throw new Error("not in the folder");
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        if (notebook === opens) viewer.provide_asset(path, bytes);
-      } catch (e) {
-        if (notebook === opens) viewer.asset_unavailable(path, e?.message || String(e));
-      }
-      if (notebook === opens) {
-        if (!$("sync").hidden) updateSync();
-        redraw();
-      }
-    })();
+  assetQueue.push(...JSON.parse(viewer.take_asset_requests()));
+  while (assetReads < MAX_ASSET_READS && assetQueue.length > 0) readAsset(assetQueue.shift());
+}
+
+async function readAsset(path) {
+  const file = assetFiles.get(path);
+  const notebook = opens;
+  assetsFetched++;
+  assetReads++;
+  assetReadsPeak = Math.max(assetReadsPeak, assetReads);
+  try {
+    if (!file) throw new Error("not in the folder");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (notebook === opens) viewer.provide_asset(path, bytes);
+  } catch (e) {
+    if (notebook === opens) viewer.asset_unavailable(path, e?.message || String(e));
   }
+  assetReads--;
+  if (notebook === opens) {
+    if (!$("sync").hidden) updateSync();
+    redraw();
+  }
+  fetchAssets();
 }
 
 // hands the tiles the last frame was missing to the worker, with each PDF once per notebook
@@ -252,6 +263,7 @@ async function open(files, dir = null) {
     folder = dir;
     opens++;
     assetFiles = lazy;
+    assetQueue = [];
     // a new notebook: the worker gets its PDFs again, replies to old tickets are ignored by the viewer
     workerAssets.clear();
     failedAssets.clear();
@@ -690,6 +702,7 @@ async function main() {
     ticketsDropped: () => ticketsDropped,
     wasmBytes: () => wasm.memory.buffer.byteLength,
     assetsFetched: () => assetsFetched,
+    assetReadsPeak: () => assetReadsPeak,
   };
 }
 
