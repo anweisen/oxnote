@@ -21,7 +21,7 @@ use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
-use crate::load::{Loaded, Loads, NotebookEditor, load};
+use crate::load::{FlushBackoff, Loaded, Loads, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
@@ -156,6 +156,8 @@ struct Viewer {
   prefetch_jobs: usize,
   /// The last editor command, for the idle snapshot write.
   last_edit: Instant,
+  /// Pauses the idle snapshot write after it failed.
+  flush_backoff: FlushBackoff,
   /// The view of the last paint, for automation pointers and screenshots.
   last_view: Option<View>,
   automation: Option<automation::Automation>,
@@ -188,17 +190,16 @@ fn largest_page(index: &NotebookIndex) -> Option<PageId> {
 impl Viewer {
   /// Loads or imports `path` on a background thread; the window stays responsive meanwhile.
   fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    // already on its way: a second load would find the first one's writer lock and open read-only
+    if self.loading.is_loading(&path) {
+      return;
+    }
     // the same notebook again: this window lets go of it first, or the new copy would find it locked
-    let same = |a: &std::path::Path| {
-      a.canonicalize()
-        .ok()
-        .is_some_and(|a| path.canonicalize().ok() == Some(a))
-    };
     if self
       .doc
       .as_ref()
       .and_then(|d| d.editor.store())
-      .is_some_and(|s| same(s.storage().root()))
+      .is_some_and(|s| crate::load::same_path(s.storage().root(), &path))
     {
       self.close_doc();
       self.doc = None;
@@ -1219,7 +1220,7 @@ impl Viewer {
             this.update_sync();
             cx.notify();
           }
-          if this.last_edit.elapsed() >= idle_flush() {
+          if this.last_edit.elapsed() >= idle_flush() && this.flush_backoff.due(Instant::now()) {
             this.flush_snapshot();
           }
           true
@@ -1258,10 +1259,15 @@ impl Viewer {
     let Some(store) = self.doc.as_mut().and_then(|d| d.editor.store_mut()) else {
       return;
     };
-    if store.needs_snapshot()
-      && let Err(e) = store.write_snapshot()
-    {
-      self.status = format!("writing the snapshot cache: {e}");
+    if !store.needs_snapshot() {
+      return;
+    }
+    match store.write_snapshot() {
+      Ok(_) => self.flush_backoff.succeeded(),
+      Err(e) => {
+        self.status = format!("writing the snapshot cache: {e}");
+        self.flush_backoff.failed(Instant::now());
+      }
     }
   }
 
@@ -1818,6 +1824,7 @@ pub fn run(mut opts: Options) {
               pdf_jobs: 0,
               prefetch_jobs: 0,
               last_edit: Instant::now(),
+              flush_backoff: FlushBackoff::default(),
               last_view: None,
               automation: automation_channel.map(automation::Automation::new),
             };

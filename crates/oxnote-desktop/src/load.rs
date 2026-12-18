@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use oxnote_core::{AssetSource, ContentHash};
@@ -75,15 +76,27 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
 fn open_store(path: &Path, cache: Option<PathBuf>, device: Uuid) -> Result<(Loaded, NotebookEditor)> {
   let mut warnings = Vec::new();
   let (mut lock, mut busy) = (None, false);
-  let cache = cache.and_then(|dir| match WriterLock::acquire(&dir, device) {
-    Ok(held) => {
-      busy = held.is_none();
-      lock = held;
-      Some(FsStorage::new(dir))
-    }
-    Err(e) => {
+  let cache = cache.and_then(|dir| {
+    if let Err(e) = std::fs::create_dir_all(&dir) {
       warnings.push(format!("snapshot cache {}: {e}; opening without it", dir.display()));
-      None
+      return None;
+    }
+    match WriterLock::acquire(&dir, device) {
+      Ok(held) => {
+        busy = held.is_none();
+        lock = held;
+        Some(FsStorage::new(dir))
+      }
+      // read-only for good would be worse: before the lock existed this was the only mode; without a lock the cache
+      // is not shared, so other oxnote processes cannot remove its files under this one
+      Err(e) => {
+        warnings.push(format!(
+          "snapshot cache {}: cannot lock it ({e}); writing without the cache, and an `oxnote` command writing this \
+           notebook at the same time can lose an edit",
+          dir.display()
+        ));
+        None
+      }
     }
   });
   let storage = FsStorage::new(path);
@@ -142,6 +155,48 @@ impl Loads {
   /// The path of the load in flight.
   pub fn path(&self) -> Option<&Path> {
     self.current.as_ref().map(|(_, p)| p.as_path())
+  }
+
+  /// Whether the load in flight opens `path` (also spelled differently).
+  pub fn is_loading(&self, path: &Path) -> bool {
+    self.path().is_some_and(|p| same_path(p, path))
+  }
+}
+
+/// When the idle flush tries a failed snapshot write again (cache disk full, folder gone): after 10 s, doubling up
+/// to 5 min, instead of on every 2 s poll on the UI thread. A success resets it.
+#[derive(Default)]
+pub struct FlushBackoff {
+  failures: u32,
+  until: Option<Instant>,
+}
+
+impl FlushBackoff {
+  const FIRST: Duration = Duration::from_secs(10);
+  const MAX: Duration = Duration::from_secs(300);
+
+  pub fn due(&self, now: Instant) -> bool {
+    self.until.is_none_or(|u| now >= u)
+  }
+
+  pub fn failed(&mut self, now: Instant) {
+    self.failures = self.failures.saturating_add(1);
+    let pause = Self::FIRST
+      .saturating_mul(1 << (self.failures - 1).min(8))
+      .min(Self::MAX);
+    self.until = Some(now + pause);
+  }
+
+  pub fn succeeded(&mut self) {
+    *self = Self::default();
+  }
+}
+
+/// Whether `a` and `b` name the same file or folder.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+  match (a.canonicalize(), b.canonicalize()) {
+    (Ok(a), Ok(b)) => a == b,
+    _ => a == b,
   }
 }
 
@@ -329,5 +384,56 @@ mod tests {
     assert!(loads.finish(second));
     assert!(!loads.finish(first));
     assert_eq!(loads.path(), None);
+  }
+
+  #[test]
+  fn a_notebook_already_loading_is_not_loaded_again() {
+    let dir = TempDir::new("loading");
+    let path = notebook(&dir.0);
+    let mut loads = Loads::default();
+    assert!(!loads.is_loading(&path));
+    let first = loads.start(path.clone());
+    // the same folder by another spelling: a second load would find the first one's writer lock and open read-only
+    assert!(loads.is_loading(&dir.0.join(".").join("nb.oxnote")));
+    assert!(!loads.is_loading(&dir.0.join("other.oxnote")));
+    assert!(loads.finish(first));
+    assert!(!loads.is_loading(&path));
+  }
+
+  #[test]
+  fn a_failing_snapshot_write_backs_off() {
+    let start = std::time::Instant::now();
+    let s = |secs: u64| start + std::time::Duration::from_secs(secs);
+    let mut retry = FlushBackoff::default();
+    assert!(retry.due(start));
+    retry.failed(s(0));
+    assert!(!retry.due(s(2)), "not on the next 2 s poll");
+    assert!(retry.due(s(10)));
+    retry.failed(s(10));
+    assert!(!retry.due(s(29)) && retry.due(s(30)), "the pause doubles");
+    for _ in 0..20 {
+      retry.failed(s(30));
+    }
+    assert!(retry.due(s(30 + 300)), "at most 5 minutes");
+    retry.succeeded();
+    assert!(retry.due(s(30)));
+  }
+
+  #[test]
+  fn a_lock_error_writes_without_the_cache_and_says_so() {
+    let dir = TempDir::new("lockerror");
+    let path = notebook(&dir.0);
+    let (cache, device) = (dir.0.join("cache"), Uuid::new_v4());
+    // the lock file cannot be opened: a folder in its place
+    std::fs::create_dir_all(cache.join(format!("{device}.lock"))).unwrap();
+    let (loaded, editor) = open_store(&path, Some(cache), device).unwrap();
+    assert!(
+      loaded.warnings.iter().any(|w| w.contains("cannot lock")),
+      "{:?}",
+      loaded.warnings
+    );
+    let store = editor.store().unwrap();
+    assert!(!store.is_read_only(), "edits still work");
+    assert!(store.cache().is_none() && loaded.lock.is_none());
   }
 }
