@@ -46,6 +46,17 @@ checked first); dots sized like OneNote's; thin ink at 50 % as dark and crisp as
 vs 1181, darkest pixel 31 vs 0); sRGB vs linear edge blending matched to the oracle if the M9 final check
 found a difference. Verify: oracle comparison of ramps and dots; unit tests for the fitted curve.
 
+**Imported handwriting looks much thinner on Windows (2026-12-19).** Reproduce on P2 with matched page scale,
+display scaling and crop in OneNote and oxnote. Check 100 % and 400 % for geometric width, then 30 % and 50 %
+for contrast. Trace the same strokes from source pressure limits, samples, ignore-pressure flag and pen size
+through import, drawing transforms (M15-2), cache reload and final width. Compare constant-pressure controls
+with pressure ramps, then full detail with reduced detail. Measure width across straight segments and integrated
+darkness separately to distinguish pressure or scale errors from edge blending and detail reduction.
+
+Verify: identify the first stage that diverges, reproduce it on a public or synthetic fixture with a failing
+regression test, and compare the corrected widths and darkness with matched OneNote captures. Check live ink
+and dots too if the shared curve changes.
+
 ### M15-4 Images not matched by position against OneNote
 
 Status: fixed for P2 and the public sample (`5190357`); open until the Task 10 W5 run on P1. Moved from M9-4.

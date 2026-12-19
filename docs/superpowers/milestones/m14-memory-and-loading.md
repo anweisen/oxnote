@@ -131,3 +131,17 @@ window opens the notebook read-only and says so, and reading commands (`info`, `
 `insert_pdf_is_refused_while_another_process_writes_as_this_device` and
 `readers_leave_the_cache_alone_while_another_process_writes`, `oxnote-store/tests/cache_safety.rs`
 `read_only_store_never_writes`.
+
+### M14-4 Scrolling and panning dense handwriting at 30 % zoom
+
+Status: open (2026-12-19). Include in Tasks 9 and 10 before closing M14-1.
+
+On Windows, scrolling and panning a densely handwritten imported page at about 30 % zoom visibly lagged.
+OneNote moved smoothly on the same laptop. Reproduce in a release build on P2 and with a shareable synthetic
+page of comparable visible stroke and point counts. Replay the same viewport motion at 25 %, 30 %, 35 % and
+100 %, separating the first pass from warm repeats. Record frame times (p50, p99 and worst), input delay,
+visible ink detail levels, tile uploads and draw counts. Check for stalls even when memory stays under budget.
+
+Verify: cover the failing motion in the automated scroll benchmark before fixing it. Meet the M14-1 16.7 ms
+p99 frame budget on Intel iGPU and Windows for both scrolling and panning, confirm responsive movement against
+OneNote on the affected page and check for missing strokes or changes in contrast at detail transitions.
