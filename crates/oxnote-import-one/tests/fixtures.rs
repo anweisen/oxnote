@@ -40,6 +40,80 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[test]
+fn import_path_with_sink_matches_import_path_exact() {
+  use oxnote_core::ContentHash;
+  use oxnote_import_one::import_path_with_sink;
+  use std::borrow::Cow;
+
+  #[derive(Default)]
+  struct Sink {
+    blobs: std::collections::HashMap<ContentHash, Vec<u8>>,
+    reads: std::cell::Cell<usize>,
+  }
+  impl oxnote_import_one::AssetSink for Sink {
+    fn put(&mut self, data: Vec<u8>) -> Result<ContentHash, ImportError> {
+      let hash = ContentHash::of(&data);
+      self.blobs.insert(hash, data);
+      Ok(hash)
+    }
+
+    fn get(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
+      self.reads.set(self.reads.get() + 1);
+      self.blobs.get(hash).cloned().map(Cow::Owned)
+    }
+  }
+
+  let path = testdata("joplin-converter/Printout.one");
+  let expected = import_path(&path).unwrap();
+  let mut sink = Sink::default();
+  let actual = import_path_with_sink(&path, &mut sink).unwrap();
+  assert_eq!(actual.notebook, expected.notebook);
+  assert_eq!(actual.warnings, expected.warnings);
+  assert_eq!(sink.reads.get(), 1, "read the PDF for its page sizes");
+  assert_eq!(sink.blobs.len(), expected.notebook.assets.len());
+  for asset in expected.notebook.assets.values() {
+    assert_eq!(sink.blobs[&asset.hash], expected.assets.get(&asset.hash).unwrap());
+  }
+}
+
+#[test]
+fn unreadable_sink_pdf_fails_import() {
+  use oxnote_core::ContentHash;
+  struct Unreadable;
+  impl oxnote_import_one::AssetSink for Unreadable {
+    fn put(&mut self, data: Vec<u8>) -> Result<ContentHash, ImportError> {
+      Ok(ContentHash::of(&data))
+    }
+
+    fn get(&self, _: &ContentHash) -> Option<std::borrow::Cow<'_, [u8]>> {
+      None
+    }
+  }
+  let result = oxnote_import_one::import_path_with_sink(&testdata("joplin-converter/Printout.one"), &mut Unreadable);
+  assert!(result.is_err());
+}
+
+#[test]
+fn directory_import_propagates_sink_failures() {
+  use oxnote_core::ContentHash;
+  struct Full;
+  impl oxnote_import_one::AssetSink for Full {
+    fn put(&mut self, _: Vec<u8>) -> Result<ContentHash, ImportError> {
+      Err(ImportError::Io("asset".into(), std::io::Error::other("full")))
+    }
+    fn get(&self, _: &ContentHash) -> Option<std::borrow::Cow<'_, [u8]>> {
+      None
+    }
+  }
+  let dir = temp_dir("sink");
+  std::fs::copy(testdata("joplin-converter/Printout.one"), dir.join("a.one")).unwrap();
+  std::fs::copy(testdata("joplin-converter/ink.one"), dir.join("b.one")).unwrap();
+  let result = oxnote_import_one::import_path_with_sink(&dir, &mut Full);
+  std::fs::remove_dir_all(dir).unwrap();
+  assert!(matches!(result, Err(ImportError::Io(_, e)) if e.to_string() == "full"));
+}
+
+#[test]
 fn rich_text_section() {
   let imp = import("onenote-rs/New Section 1.one");
   let page = imp.notebook.pages().next().unwrap();

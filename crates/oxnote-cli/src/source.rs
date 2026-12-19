@@ -60,7 +60,14 @@ pub fn open_writer(
   let storage = FsStorage::new(path);
   let notebook = notebook_id_in(&storage).with_context(opening)?;
   let dir = device::snapshot_dir(notebook);
-  let lock = match dir.as_deref().map(|d| WriterLock::acquire(d, device)) {
+  let lock = writer_lock(dir.as_deref(), device)?;
+  let cache = dir.filter(|_| cache).map(FsStorage::new);
+  let store = Store::open_with_optional_cache(storage, cache, device).with_context(opening)?;
+  Ok((store, lock))
+}
+
+pub fn writer_lock(dir: Option<&Path>, device: Uuid) -> Result<Option<WriterLock>> {
+  Ok(match dir.map(|d| WriterLock::acquire(d, device)) {
     Some(Ok(Some(lock))) => Some(lock),
     Some(Ok(None)) => bail!(
       "another oxnote process (the app or a command) is writing this notebook as this device ({device}); close it and try \
@@ -71,10 +78,7 @@ pub fn open_writer(
       None
     }
     None => None,
-  };
-  let cache = dir.filter(|_| cache).map(FsStorage::new);
-  let store = Store::open_with_optional_cache(storage, cache, device).with_context(opening)?;
-  Ok((store, lock))
+  })
 }
 
 impl Opened {

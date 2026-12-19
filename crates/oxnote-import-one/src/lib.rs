@@ -20,6 +20,7 @@ mod files;
 mod ink;
 mod printout;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -29,7 +30,7 @@ use onenote_parser::notebook::Notebook as OneNotebook;
 use onenote_parser::section::{Section as OneSection, SectionEntry as OneEntry};
 use oxnote_core::asset::sniff_media_type;
 use oxnote_core::{
-  AssetId, AssetStore, Color, MemoryAssetStore, Notebook, NotebookId, Page, PageId, Section, SectionEntry,
+  AssetId, AssetStore, Color, ContentHash, MemoryAssetStore, Notebook, NotebookId, Page, PageId, Section, SectionEntry,
   SectionGroup, SectionGroupId, SectionId, Size,
 };
 use uuid::Uuid;
@@ -65,6 +66,8 @@ pub enum ImportError {
   /// A path given to [`MemoryFiles::insert`] that could name something outside the set.
   #[error("{path}: invalid path in the file set: {reason}")]
   InvalidPath { path: String, reason: &'static str },
+  #[error("cannot read back imported asset {0}")]
+  MissingAsset(ContentHash),
   #[error("{0}: {1}")]
   Io(PathBuf, #[source] std::io::Error),
 }
@@ -101,6 +104,44 @@ impl fmt::Display for Warning {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "{}: {}", self.location, self.message)
   }
+}
+
+/// Destination for imported assets. Printouts read back the PDF to resolve page sizes.
+pub trait AssetSink {
+  fn put(&mut self, data: Vec<u8>) -> Result<ContentHash, ImportError>;
+  fn get(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>>;
+
+  /// Read an asset already accepted by this sink. File sinks can report the underlying I/O error.
+  fn read_back(&self, hash: &ContentHash) -> Result<Cow<'_, [u8]>, ImportError> {
+    self.get(hash).ok_or(ImportError::MissingAsset(*hash))
+  }
+}
+
+impl AssetSink for MemoryAssetStore {
+  fn put(&mut self, data: Vec<u8>) -> Result<ContentHash, ImportError> {
+    Ok(AssetStore::put(self, data))
+  }
+
+  fn get(&self, hash: &ContentHash) -> Option<Cow<'_, [u8]>> {
+    AssetStore::get(self, hash).map(Cow::Borrowed)
+  }
+}
+
+pub struct StreamedImport {
+  pub notebook: Notebook,
+  pub warnings: Vec<Warning>,
+}
+
+fn in_memory(
+  f: impl FnOnce(&mut MemoryAssetStore) -> Result<StreamedImport, ImportError>,
+) -> Result<Import, ImportError> {
+  let mut assets = MemoryAssetStore::new();
+  let StreamedImport { notebook, warnings } = f(&mut assets)?;
+  Ok(Import {
+    notebook,
+    warnings,
+    assets,
+  })
 }
 
 pub struct Import {
@@ -186,12 +227,18 @@ impl Tree for MemoryFiles {
 /// Import whatever `path` points at, see the crate docs.
 #[cfg(any(unix, windows))]
 pub fn import_path(path: &Path) -> Result<Import, ImportError> {
+  in_memory(|sink| import_path_with_sink(path, sink))
+}
+
+/// Import to a caller-provided sink. Assets already written remain there on error.
+#[cfg(any(unix, windows))]
+pub fn import_path_with_sink(path: &Path, sink: &mut impl AssetSink) -> Result<StreamedImport, ImportError> {
   if path.is_dir() {
-    return import_dir(&NativeFs, path);
+    return import_dir(&NativeFs, path, sink);
   }
   match extension(path).as_deref() {
-    Some("onetoc2") => import_notebook(path),
-    Some("one") => import_section(path),
+    Some("onetoc2") => import_notebook_in(&NativeFs, path, sink),
+    Some("one") => import_section_in(path, sink),
     _ => Err(ImportError::Unsupported(path.to_path_buf())),
   }
 }
@@ -199,7 +246,7 @@ pub fn import_path(path: &Path) -> Result<Import, ImportError> {
 /// Import a notebook from its `.onetoc2` file.
 #[cfg(any(unix, windows))]
 pub fn import_notebook(toc: &Path) -> Result<Import, ImportError> {
-  import_notebook_in(&NativeFs, toc)
+  in_memory(|sink| import_notebook_in(&NativeFs, toc, sink))
 }
 
 /// Import a set of files held in memory, by the same rules as [`import_path`] on a directory: its `.onetoc2` with
@@ -212,14 +259,18 @@ pub fn import_files(files: &MemoryFiles) -> Result<Import, ImportError> {
   {
     root = only.clone();
   }
-  guarded(&root, || import_dir(files, &root))
+  in_memory(|sink| guarded(&root, || import_dir(files, &root, sink)))
 }
 
-fn import_notebook_in(tree: &impl Tree, toc: &Path) -> Result<Import, ImportError> {
-  guarded(toc, || import_notebook_unguarded(tree, toc))
+fn import_notebook_in(tree: &impl Tree, toc: &Path, sink: &mut impl AssetSink) -> Result<StreamedImport, ImportError> {
+  guarded(toc, || import_notebook_unguarded(tree, toc, sink))
 }
 
-fn import_notebook_unguarded(tree: &impl Tree, toc: &Path) -> Result<Import, ImportError> {
+fn import_notebook_unguarded(
+  tree: &impl Tree,
+  toc: &Path,
+  sink: &mut impl AssetSink,
+) -> Result<StreamedImport, ImportError> {
   let parsed = tree.parse_notebook(toc)?;
   let name = toc
     .parent()
@@ -227,7 +278,7 @@ fn import_notebook_unguarded(tree: &impl Tree, toc: &Path) -> Result<Import, Imp
     .map(|n| n.to_string_lossy().into_owned())
     .unwrap_or_else(|| file_stem(toc));
 
-  let mut imp = Importer::new(&name, uuid_of(&parsed.file_identity().to_string(), &name));
+  let mut imp = Importer::new(sink, &name, uuid_of(&parsed.file_identity().to_string(), &name));
   imp.notebook.color = parsed
     .color()
     .map(|c| Color::rgba(c.r(), c.g(), c.b(), opaque_alpha(c.alpha())));
@@ -235,7 +286,7 @@ fn import_notebook_unguarded(tree: &impl Tree, toc: &Path) -> Result<Import, Imp
     imp.warn(&name, format!("parser: {}", w.message()));
   }
   let ns = imp.notebook.id.0;
-  let mut entries = imp.entries(parsed.entries(), ns);
+  let mut entries = imp.entries(parsed.entries(), ns)?;
   if entries.is_empty()
     && let Some(dir) = toc.parent()
   {
@@ -261,29 +312,34 @@ fn import_notebook_unguarded(tree: &impl Tree, toc: &Path) -> Result<Import, Imp
 /// Import a single `.one` section as a notebook containing just that section.
 #[cfg(any(unix, windows))]
 pub fn import_section(path: &Path) -> Result<Import, ImportError> {
+  in_memory(|sink| import_section_in(path, sink))
+}
+
+#[cfg(any(unix, windows))]
+fn import_section_in(path: &Path, sink: &mut impl AssetSink) -> Result<StreamedImport, ImportError> {
   guarded(path, || {
     let section = NativeFs.parse_section(path)?;
     let name = file_stem(path);
-    let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
-    let s = imp.section(&section);
+    let mut imp = Importer::new(sink, &name, uuid_of(&section.file_identity().to_string(), &name));
+    let s = imp.section(&section)?;
     imp.notebook.entries.push(SectionEntry::Section(s));
     Ok(imp.finish())
   })
 }
 
-fn import_dir(tree: &impl Tree, dir: &Path) -> Result<Import, ImportError> {
+fn import_dir(tree: &impl Tree, dir: &Path, sink: &mut impl AssetSink) -> Result<StreamedImport, ImportError> {
   let files = list_dir(tree, dir)?;
   // prefer a named TOC over the bare `.onetoc2` some OneDrive downloads carry next to it
   let mut tocs: Vec<&PathBuf> = files.iter().filter(|p| is_kind(tree, p, "onetoc2")).collect();
   tocs.sort_by_key(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
   if let Some(toc) = tocs.first() {
-    return import_notebook_in(tree, toc);
+    return import_notebook_in(tree, toc, sink);
   }
   let name = dir
     .file_name()
     .map(|n| n.to_string_lossy().into_owned())
     .unwrap_or_else(|| "Notebook".into());
-  let mut imp = Importer::new(&name, Uuid::new_v5(&NAMESPACE, name.as_bytes()));
+  let mut imp = Importer::new(sink, &name, Uuid::new_v5(&NAMESPACE, name.as_bytes()));
   let ns = imp.notebook.id.0;
   imp.notebook.entries = imp.scan_dir(tree, dir, ns)?;
   if imp.notebook.entries.is_empty() {
@@ -319,18 +375,20 @@ fn is_kind(tree: &impl Tree, path: &Path, ext: &str) -> bool {
 /// (its stem) and appears in errors. Sections in the OneDrive packaging and the desktop revision store both work;
 /// external attachments (`<section>_onefiles/`) cannot be resolved this way.
 pub fn import_section_bytes(data: &[u8], file_name: &str) -> Result<Import, ImportError> {
-  guarded(Path::new(file_name), || {
-    let section = Parser::new_with_fs(&MemoryFiles::new())
-      .parse_section_buffer(data, file_name.as_bytes().into())
-      .map_err(|source| ImportError::Parse {
-        path: PathBuf::from(file_name),
-        source,
-      })?;
-    let name = file_stem(Path::new(file_name));
-    let mut imp = Importer::new(&name, uuid_of(&section.file_identity().to_string(), &name));
-    let s = imp.section(&section);
-    imp.notebook.entries.push(SectionEntry::Section(s));
-    Ok(imp.finish())
+  in_memory(|sink| {
+    guarded(Path::new(file_name), || {
+      let section = Parser::new_with_fs(&MemoryFiles::new())
+        .parse_section_buffer(data, file_name.as_bytes().into())
+        .map_err(|source| ImportError::Parse {
+          path: PathBuf::from(file_name),
+          source,
+        })?;
+      let name = file_stem(Path::new(file_name));
+      let mut imp = Importer::new(sink, &name, uuid_of(&section.file_identity().to_string(), &name));
+      let s = imp.section(&section)?;
+      imp.notebook.entries.push(SectionEntry::Section(s));
+      Ok(imp.finish())
+    })
   })
 }
 
@@ -382,9 +440,9 @@ fn opaque_alpha(a: u8) -> u8 {
   if a == 0 { 255 } else { a }
 }
 
-pub(crate) struct Importer {
+pub(crate) struct Importer<'s, S: AssetSink> {
   pub notebook: Notebook,
-  pub store: MemoryAssetStore,
+  store: &'s mut S,
   pub warnings: Vec<Warning>,
   /// Section files that could not be read, kept to report them when nothing else was readable.
   failures: Vec<ImportError>,
@@ -392,13 +450,13 @@ pub(crate) struct Importer {
   pdf_sizes: HashMap<AssetId, Vec<Option<Size>>>,
 }
 
-impl Importer {
-  fn new(name: &str, id: Uuid) -> Self {
+impl<'s, S: AssetSink> Importer<'s, S> {
+  fn new(store: &'s mut S, name: &str, id: Uuid) -> Self {
     let mut notebook = Notebook::new(name);
     notebook.id = NotebookId(id);
     Self {
       notebook,
-      store: MemoryAssetStore::new(),
+      store,
       warnings: Vec::new(),
       failures: Vec::new(),
       pdf_sizes: HashMap::new(),
@@ -406,21 +464,27 @@ impl Importer {
   }
 
   /// The page sizes of the PDF `asset`, in points.
-  pub(crate) fn pdf_page_sizes(&mut self, asset: AssetId) -> &[Option<Size>] {
-    let (notebook, store) = (&self.notebook, &self.store);
-    self.pdf_sizes.entry(asset).or_insert_with(|| {
-      let bytes = notebook.asset(asset).and_then(|a| store.get(&a.hash));
-      match bytes.map(|b| oxnote_pdf::open(b.to_vec())) {
-        Some(Ok(file)) => (0..file.page_count()).map(|i| file.page_size(i).ok()).collect(),
-        _ => Vec::new(),
+  pub(crate) fn pdf_page_sizes(&mut self, asset: AssetId) -> Result<&[Option<Size>], ImportError> {
+    use std::collections::hash_map::Entry;
+    let Some(meta) = self.notebook.asset(asset) else {
+      return Ok(&[]);
+    };
+    Ok(match self.pdf_sizes.entry(asset) {
+      Entry::Occupied(entry) => entry.into_mut(),
+      Entry::Vacant(entry) => {
+        let bytes = self.store.read_back(&meta.hash)?;
+        let sizes = match oxnote_pdf::open(bytes.into_owned()) {
+          Ok(file) => (0..file.page_count()).map(|i| file.page_size(i).ok()).collect(),
+          Err(_) => Vec::new(),
+        };
+        entry.insert(sizes)
       }
     })
   }
 
-  fn finish(self) -> Import {
-    Import {
+  fn finish(self) -> StreamedImport {
+    StreamedImport {
       notebook: self.notebook,
-      assets: self.store,
       warnings: self.warnings,
     }
   }
@@ -432,32 +496,34 @@ impl Importer {
     });
   }
 
-  pub(crate) fn store_asset(&mut self, data: Vec<u8>, file_name: Option<String>) -> AssetId {
+  pub(crate) fn store_asset(&mut self, data: Vec<u8>, file_name: Option<String>) -> Result<AssetId, ImportError> {
     let media_type = sniff_media_type(&data, file_name.as_deref());
     let size = data.len() as u64;
-    let hash = self.store.put(data);
-    self.notebook.add_asset(hash, size, media_type, file_name)
+    let hash = self.store.put(data)?;
+    Ok(self.notebook.add_asset(hash, size, media_type, file_name))
   }
 
-  fn entries(&mut self, entries: &[OneEntry], parent_ns: Uuid) -> Vec<SectionEntry> {
+  fn entries(&mut self, entries: &[OneEntry], parent_ns: Uuid) -> Result<Vec<SectionEntry>, ImportError> {
     entries
       .iter()
-      .map(|entry| match entry {
-        OneEntry::Section(s) => SectionEntry::Section(self.section(s)),
-        OneEntry::SectionGroup(g) => {
-          let id = uuid_of(&g.file_identity().to_string(), g.display_name());
-          let id = Uuid::new_v5(&parent_ns, id.as_bytes());
-          SectionEntry::Group(SectionGroup {
-            id: SectionGroupId(id),
-            name: g.display_name().to_string(),
-            entries: self.entries(g.entries(), id),
-          })
-        }
+      .map(|entry| {
+        Ok(match entry {
+          OneEntry::Section(s) => SectionEntry::Section(self.section(s)?),
+          OneEntry::SectionGroup(g) => {
+            let id = uuid_of(&g.file_identity().to_string(), g.display_name());
+            let id = Uuid::new_v5(&parent_ns, id.as_bytes());
+            SectionEntry::Group(SectionGroup {
+              id: SectionGroupId(id),
+              name: g.display_name().to_string(),
+              entries: self.entries(g.entries(), id)?,
+            })
+          }
+        })
       })
       .collect()
   }
 
-  fn section(&mut self, section: &OneSection) -> Section {
+  fn section(&mut self, section: &OneSection) -> Result<Section, ImportError> {
     let name = section.display_name().to_string();
     let ns = Uuid::new_v5(
       &NAMESPACE,
@@ -491,28 +557,27 @@ impl Importer {
 
       let at = format!("{name}/{}", p.display_title());
       let mut ctx = content::PageCtx::new(self, page_id, at);
-      ctx.page(page, &mut p);
+      ctx.page(page, &mut p)?;
       out.push(p);
     }
 
-    Section {
+    Ok(Section {
       id: SectionId(ns),
       name,
       color: section
         .color()
         .map(|c| Color::rgba(c.r(), c.g(), c.b(), opaque_alpha(c.alpha()))),
       pages: out,
-    }
+    })
   }
-}
-impl Importer {
+
   /// Sections from `.one` files in `dir`, section groups from its subdirectories.
   fn scan_dir(&mut self, tree: &impl Tree, dir: &Path, ns: Uuid) -> Result<Vec<SectionEntry>, ImportError> {
     let mut out = Vec::new();
     for path in list_dir(tree, dir)? {
       if is_kind(tree, &path, "one") {
         match guarded(&path, || tree.parse_section(&path).map(|s| self.section(&s))) {
-          Ok(section) => out.push(SectionEntry::Section(section)),
+          Ok(section) => out.push(SectionEntry::Section(section?)),
           Err(e) => {
             self.warn(&path.display().to_string(), format!("skipped section: {e}"));
             self.failures.push(e);

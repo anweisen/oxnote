@@ -28,7 +28,7 @@ mod storage;
 mod store;
 pub mod text;
 
-pub use import::{into_ops, ops_for_notebook};
+pub use import::{into_ops, into_page_op_batches, ops_for_notebook};
 pub use key::{KeyError, key_between, keys_between};
 pub use op::{Envelope, Op, OrderKey, Patch};
 pub use segment::{ParsedSegment, parse_segment};

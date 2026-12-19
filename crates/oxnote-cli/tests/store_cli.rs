@@ -58,7 +58,7 @@ fn snapshot_dir(home: &Path, store: &Path) -> PathBuf {
 }
 
 #[test]
-fn import_then_read_the_notebook_folder() {
+fn streaming_import_writes_v4_cache_and_identical_notebook() {
   let home = temp_dir("import");
   let source = testdata("onenote-rs/New Section Group");
   let store = home.join("Notes.oxnote");
@@ -73,6 +73,19 @@ fn import_then_read_the_notebook_folder() {
   // the snapshot goes to the local cache, not into the synced folder
   let snapshots = snapshot_dir(&home, &store);
   assert!(snapshots.join(format!("v4/{device}/index.bin")).is_file());
+  let pages = snapshots.join(format!("v4/{device}/pages"));
+  let nb = oxnote_import_one::import_path(&source).unwrap().notebook;
+  let files: Vec<_> = std::fs::read_dir(pages)
+    .unwrap()
+    .map(|f| f.unwrap().file_name().into_string().unwrap())
+    .collect();
+  for page in nb.pages().filter(|p| !p.blocks.is_empty()) {
+    assert!(
+      files
+        .iter()
+        .any(|name| name.starts_with(&format!("{}.", page.id.0)) && name.ends_with(".bin"))
+    );
+  }
   assert!(!store.join("snapshots").exists());
 
   // the folder reads back exactly like the OneNote original
@@ -86,6 +99,14 @@ fn import_then_read_the_notebook_folder() {
     v
   };
   assert_eq!(probe(&store), probe(&source));
+  let convert = |p: &Path, out: &Path| {
+    ok(oxnote(&home, &[&"convert", &p, &"--to", &"json", &"--out", &out]));
+    std::fs::read(out.join("notebook.json")).unwrap()
+  };
+  assert_eq!(
+    convert(&store, &home.join("store")),
+    convert(&source, &home.join("source"))
+  );
 
   // without the snapshot (another device's view), still the same
   assert_eq!(
@@ -108,6 +129,68 @@ fn import_then_read_the_notebook_folder() {
   assert!(!again.status.success());
   assert!(String::from_utf8_lossy(&again.stderr).contains("not an empty folder"));
   std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn import_into_current_directory() {
+  let home = temp_dir("cwd");
+  let out = home.join("empty");
+  std::fs::create_dir(&out).unwrap();
+  ok(
+    Command::new(env!("CARGO_BIN_EXE_oxnote"))
+      .current_dir(&out)
+      .args([
+        "--no-cache",
+        "import",
+        "--device",
+        "6f786e6f-7465-4000-8000-000000000005",
+      ])
+      .arg(testdata("joplin-converter/Printout.one"))
+      .arg(".")
+      .output()
+      .unwrap(),
+  );
+  assert!(out.join("oxnote.json").is_file());
+  std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn import_preserves_destination_identity_and_permissions() {
+  use std::os::unix::fs::{MetadataExt, PermissionsExt};
+  let home = temp_dir("permissions");
+  let out = home.join("empty");
+  std::fs::create_dir(&out).unwrap();
+  std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o750)).unwrap();
+  let before = out.metadata().unwrap();
+  ok(oxnote(
+    &home,
+    &[&"import", &testdata("joplin-converter/Printout.one"), &out],
+  ));
+  let after = out.metadata().unwrap();
+  assert_eq!(after.mode(), before.mode());
+  assert_eq!(after.ino(), before.ino());
+  std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn failed_import_leaves_empty_destination_intact() {
+  let home = temp_dir("locked-import");
+  let source = testdata("joplin-converter/Printout.one");
+  let store = home.join("first");
+  let dest = home.join("second");
+  std::fs::create_dir(&dest).unwrap();
+  let device = "6f786e6f-7465-4000-8000-000000000005";
+  let import = |out: &Path| oxnote(&home, &[&"import", &source, &out, &"--device", &device]);
+  ok(import(&store));
+  let lock = hold_writer_lock(&home, &store, device);
+  let failed = import(&dest);
+  assert!(!failed.status.success());
+  assert!(String::from_utf8_lossy(&failed.stderr).contains("is writing this notebook"));
+  assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
+  drop(lock);
+  ok(import(&dest));
+  std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

@@ -82,6 +82,11 @@ frame-to-frame velocity). Before = `f792133`, same machine and session:
 | `bench -- --memory` (3 runs) | Intel iGPU Vulkan, release | upload 124-126 ms; `ink_gpu` 38.51 MiB; scroll p50 3.11-4.48 ms, p99 5.18-8.26 ms; fling p50 2.50-2.82 ms, p99 3.72-5.31 ms | upload 124-126 ms; `ink_gpu` 38.51 MiB; scroll p50 3.21-3.78 ms, p99 4.95-5.95 ms; fling p50 2.39-2.86 ms, p99 3.79-3.95 ms | the 24 MiB ink tile budget is full with the visible tiles, so prefetch adds none here |
 | `memory_and_scroll_full` (24 pages, 4 / 5 runs) | Mesa llvmpipe (`readback`), release | open 1,016-1,034 ms; RSS peak 474-639 MiB (median 497); `pdf` 9.54, `img` 41.00, `ink_gpu` 15.74 MiB; scroll p50 23.3-25.8 ms, p99 40.3-54.6 ms; fling p50 19.3-24.8 ms, p99 29.3-43.0 ms | open 1,019-1,044 ms; RSS peak 481-634 MiB (median 509); same cache bytes; scroll p50 20.2-23.6 ms, p99 37.0-56.4 ms; fling p50 19.9-25.1 ms, p99 30.2-44.4 ms | RSS is bimodal under llvmpipe (about 480 or 620 MiB) in both builds; no change outside that noise |
 
+After Task 8 (2026-12-19), `oxnote import` writes assets directly to a temporary notebook folder. It applies the
+section tree first, then one page at a time, spilling each to the v4 cache when enabled. The importer still holds
+the parser's notebook and builds the model in memory. The CLI publishes the folder after the complete log and
+snapshot are written.
+
 Approach:
 - Measure first, per stage (import, open, first page, scrolling through every page) and per owner (model and op log,
   decoded images, PDF documents and tiles, ink geometry and GPU buffers, glyph caches, parser data kept after import)

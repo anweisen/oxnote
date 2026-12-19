@@ -17,11 +17,11 @@ use oxnote_core::{
 use uuid::Uuid;
 
 use crate::printout::PrintoutCandidate;
-use crate::{Importer, PT_PER_HALF_INCH};
+use crate::{AssetSink, ImportError, Importer, PT_PER_HALF_INCH};
 
 /// Per-page conversion state: deterministic id generation and the page's warning location.
-pub(crate) struct PageCtx<'a> {
-  pub imp: &'a mut Importer,
+pub(crate) struct PageCtx<'a, 's, S: AssetSink> {
+  pub imp: &'a mut Importer<'s, S>,
   ns: Uuid,
   counter: u64,
   pub location: String,
@@ -91,8 +91,8 @@ fn ink_position(offset_h: Option<f32>, offset_v: Option<f32>, stroke_bounds: Opt
   )
 }
 
-impl<'a> PageCtx<'a> {
-  pub fn new(imp: &'a mut Importer, ns: Uuid, location: String) -> Self {
+impl<'a, 's, S: AssetSink> PageCtx<'a, 's, S> {
+  pub fn new(imp: &'a mut Importer<'s, S>, ns: Uuid, location: String) -> Self {
     Self {
       imp,
       ns,
@@ -113,13 +113,13 @@ impl<'a> PageCtx<'a> {
     self.imp.warn(&location, message);
   }
 
-  pub fn page(&mut self, page: &OnePage, out: &mut Page) {
+  pub fn page(&mut self, page: &OnePage, out: &mut Page) -> Result<(), ImportError> {
     out.background = page.background().and_then(|bg| self.background(bg));
     for content in page.contents() {
       let block = match content {
         PageContent::Outline(outline) => {
           let mut items = Vec::new();
-          self.outline_items(outline.items(), 0, &mut items);
+          self.outline_items(outline.items(), 0, &mut items)?;
           let position = Point::new(
             half_inch(outline.offset_horizontal().unwrap_or(0.0)),
             half_inch(outline.offset_vertical().unwrap_or(0.0)),
@@ -133,7 +133,7 @@ impl<'a> PageCtx<'a> {
             half_inch(image.offset_horizontal().unwrap_or(0.0)),
             half_inch(image.offset_vertical().unwrap_or(0.0)),
           );
-          let content = self.image(image);
+          let content = self.image(image)?;
           let block = self.block(position, BlockContent::Image(content));
           self.note_printout(block.id, image);
           block
@@ -143,7 +143,7 @@ impl<'a> PageCtx<'a> {
             half_inch(file.offset_horizontal().unwrap_or(0.0)),
             half_inch(file.offset_vertical().unwrap_or(0.0)),
           );
-          let content = self.file(file);
+          let content = self.file(file)?;
           self.block(position, BlockContent::File(content))
         }
         PageContent::Ink(ink) => {
@@ -161,7 +161,7 @@ impl<'a> PageCtx<'a> {
       };
       out.blocks.push(block);
     }
-    self.resolve_printouts(out);
+    self.resolve_printouts(out)
   }
 
   /// The page colour and rule lines; `None` for a plain page.
@@ -186,16 +186,17 @@ impl<'a> PageCtx<'a> {
     block
   }
 
-  fn outline_items(&mut self, items: &[OutlineItem], level: u8, out: &mut Vec<TextItem>) {
+  fn outline_items(&mut self, items: &[OutlineItem], level: u8, out: &mut Vec<TextItem>) -> Result<(), ImportError> {
     for item in items {
       match item {
-        OutlineItem::Element(e) => self.element(e, level, out),
-        OutlineItem::Group(g) => self.outline_items(g.outlines(), level, out),
+        OutlineItem::Element(e) => self.element(e, level, out)?,
+        OutlineItem::Group(g) => self.outline_items(g.outlines(), level, out)?,
       }
     }
+    Ok(())
   }
 
-  fn element(&mut self, element: &OutlineElement, level: u8, out: &mut Vec<TextItem>) {
+  fn element(&mut self, element: &OutlineElement, level: u8, out: &mut Vec<TextItem>) -> Result<(), ImportError> {
     let list = element
       .list_contents()
       .first()
@@ -218,15 +219,15 @@ impl<'a> PageCtx<'a> {
           }
         }
         Content::Table(table) => {
-          let t = self.table(table);
+          let t = self.table(table)?;
           out.push(TextItem::Table(t));
         }
         Content::Image(image) => {
-          let i = self.image(image);
+          let i = self.image(image)?;
           out.push(TextItem::Image(i));
         }
         Content::EmbeddedFile(file) => {
-          let f = self.file(file);
+          let f = self.file(file)?;
           out.push(TextItem::File(f));
         }
         Content::Ink(ink) => {
@@ -238,7 +239,7 @@ impl<'a> PageCtx<'a> {
         Content::Unknown => self.warn("skipped outline content of unknown type"),
       }
     }
-    self.outline_items(element.children(), level.saturating_add(1), out);
+    self.outline_items(element.children(), level.saturating_add(1), out)
   }
 
   fn paragraph(&mut self, text: &RichText, level: u8, list: Option<ListMarker>) -> Paragraph {
@@ -267,7 +268,7 @@ impl<'a> PageCtx<'a> {
     }
   }
 
-  fn table(&mut self, table: &OneTable) -> Table {
+  fn table(&mut self, table: &OneTable) -> Result<Table, ImportError> {
     let id = NodeId(self.next_id());
     let rows = table
       .contents()
@@ -281,27 +282,27 @@ impl<'a> PageCtx<'a> {
             let id = NodeId(self.next_id());
             let mut items = Vec::new();
             for element in cell.contents() {
-              self.element(element, 0, &mut items);
+              self.element(element, 0, &mut items)?;
             }
-            TableCell {
+            Ok(TableCell {
               id,
               items,
               background: cell.background_color().map(|c| Color::rgb(c.r(), c.g(), c.b())),
-            }
+            })
           })
-          .collect();
-        TableRow { id, cells }
+          .collect::<Result<_, ImportError>>()?;
+        Ok(TableRow { id, cells })
       })
-      .collect();
-    Table {
+      .collect::<Result<_, ImportError>>()?;
+    Ok(Table {
       id,
       column_widths: table.col_widths().iter().map(|w| half_inch(*w)).collect(),
       borders: table.borders_visible(),
       rows,
-    }
+    })
   }
 
-  fn image(&mut self, image: &Image) -> ImageContent {
+  fn image(&mut self, image: &Image) -> Result<ImageContent, ImportError> {
     let primary = match image.data_status() {
       FileDataStatus::Available => image.read().and_then(|r| self.read_all(r, "image")),
       status => {
@@ -330,13 +331,13 @@ impl<'a> PageCtx<'a> {
       .image_filename()
       .map(str::to_string)
       .or_else(|| ext.as_ref().map(|e| format!("image.{e}")));
-    let asset = data.map(|d| self.imp.store_asset(d, file_name));
+    let asset = data.map(|d| self.imp.store_asset(d, file_name)).transpose()?;
     let size = display_size(
       image.picture_width().zip(image.picture_height()),
       image.layout_max_width().zip(image.layout_max_height()),
       image.displayed_page_number().is_some(),
     );
-    ImageContent {
+    Ok(ImageContent {
       asset,
       size,
       alt_text: image
@@ -346,20 +347,23 @@ impl<'a> PageCtx<'a> {
         .filter(|s| !s.trim().is_empty()),
       link: image.hyperlink_url().map(str::to_string),
       background: image.is_background(),
-    }
+    })
   }
 
-  fn file(&mut self, file: &EmbeddedFile) -> FileContent {
+  fn file(&mut self, file: &EmbeddedFile) -> Result<FileContent, ImportError> {
     let name = file.filename().to_string();
     let asset = match file.data_status() {
-      FileDataStatus::Available => self.read_all(file.read(), "attachment").map(|d| {
-        let is_pdf = d.starts_with(b"%PDF-");
-        let id = self.imp.store_asset(d, Some(name.clone()));
-        if is_pdf {
-          self.pdf_files.push((name.clone(), id));
-        }
-        id
-      }),
+      FileDataStatus::Available => self
+        .read_all(file.read(), "attachment")
+        .map(|d| {
+          let is_pdf = d.starts_with(b"%PDF-");
+          let id = self.imp.store_asset(d, Some(name.clone()))?;
+          if is_pdf {
+            self.pdf_files.push((name.clone(), id));
+          }
+          Ok(id)
+        })
+        .transpose()?,
       status => {
         self.warn(format!(
           "attachment {name:?} without data ({status:?}), possibly stored in a _onefiles folder"
@@ -367,7 +371,7 @@ impl<'a> PageCtx<'a> {
         None
       }
     };
-    FileContent { asset, file_name: name }
+    Ok(FileContent { asset, file_name: name })
   }
 
   fn read_all(&mut self, mut reader: Box<dyn Read>, what: &str) -> Option<Vec<u8>> {

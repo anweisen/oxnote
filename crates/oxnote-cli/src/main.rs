@@ -1,19 +1,17 @@
 mod device;
 mod edit;
+mod import;
 mod probe;
 mod render;
 mod source;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use oxnote_core::{AssetStore, BlockCounts, IndexEntry, NotebookIndex};
+use oxnote_core::{BlockCounts, IndexEntry, NotebookIndex};
 use oxnote_export::{Format, Selection};
-use oxnote_import_one::import_path;
-use oxnote_store::{FsStorage, Store, into_ops};
 use uuid::Uuid;
 
 /// clap wants a `&'static str` without its `string` feature.
@@ -170,7 +168,7 @@ fn run(cli: Cli) -> Result<()> {
       println!("{}", serde_json::to_string_pretty(&probe::probe(&path, cache))?);
     }
     Command::Status { path } => status(&path, cache)?,
-    Command::Import { source, out, device } => import(&source, &out, device, cache)?,
+    Command::Import { source, out, device } => import::import(&source, &out, device, cache)?,
     Command::InsertPdf {
       notebook,
       pdf,
@@ -207,55 +205,6 @@ fn parse_point(s: &str) -> Result<oxnote_core::Point, String> {
     (Some(x), Some(y)) => Ok(oxnote_core::Point::new(x, y)),
     _ => Err(format!("not a point: {s}")),
   }
-}
-
-fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> Result<()> {
-  if out.exists() && (!out.is_dir() || std::fs::read_dir(out)?.next().is_some()) {
-    bail!("{} exists and is not an empty folder", out.display());
-  }
-  let device = device::device_id(device)?;
-  let started = Instant::now();
-  let import = import_path(source).with_context(|| format!("importing {}", source.display()))?;
-  for w in &import.warnings {
-    eprintln!("warning: {w}");
-  }
-  let parsed = started.elapsed();
-  let oxnote_import_one::Import {
-    notebook: nb, assets, ..
-  } = import;
-  let mut store =
-    Store::create(FsStorage::new(out), nb.id, device).with_context(|| format!("creating {}", out.display()))?;
-  let mut missing = 0;
-  for asset in nb.assets.values() {
-    match assets.get(&asset.hash) {
-      Some(data) => {
-        store.put_asset(data)?;
-      }
-      None => missing += 1,
-    }
-  }
-  drop(assets);
-  let (pages, asset_count) = (nb.pages().count(), nb.assets.len());
-  let snapshot_dir = device::snapshot_dir(nb.id).filter(|_| cache);
-  let ops = into_ops(nb);
-  let op_count = ops.len();
-  let now = SystemTime::now()
-    .duration_since(UNIX_EPOCH)
-    .map_or(0, |d| d.as_millis() as i64);
-  store.apply(ops, now)?;
-  if let Some(dir) = snapshot_dir {
-    let mut store = store.with_cache(FsStorage::new(&dir));
-    store
-      .write_snapshot()
-      .with_context(|| format!("writing a snapshot to {}", dir.display()))?;
-  }
-  println!(
-    "imported {pages} pages and {asset_count} assets ({missing} missing) as {op_count} operations into {} (read {:.1?}, write {:.1?})",
-    out.display(),
-    parsed,
-    started.elapsed() - parsed
-  );
-  Ok(())
 }
 
 fn status(path: &Path, cache: bool) -> Result<()> {

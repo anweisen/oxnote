@@ -7,7 +7,7 @@ use crate::content::PageCtx;
 // OneNote's pen-tip property: 0 = ball, 1 = rectangle (used by the highlighter).
 const PEN_TIP_RECTANGLE: u8 = 1;
 
-impl PageCtx<'_> {
+impl<S: crate::AssetSink> PageCtx<'_, '_, S> {
   /// Convert ink to strokes relative to their own bounding box; returns the box (in points, page space) too.
   /// Pressure comes from OneNote's normal-pressure channel unless the stroke is marked ignore-pressure; tilt and
   /// timing are not imported and stay `None`.

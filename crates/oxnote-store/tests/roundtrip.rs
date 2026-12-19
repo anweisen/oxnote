@@ -72,6 +72,35 @@ fn check<S: Storage, C: Storage>(path: &Path, imp: &Import, store: &Store<S, C>,
 }
 
 #[test]
+fn import_batches_spill_each_page_before_the_next() {
+  use oxnote_store::{Op, into_page_op_batches};
+
+  let nb = import_path(&testdata().join("onenote-rs/New Section Group"))
+    .unwrap()
+    .notebook;
+  let mut store = Store::create(MemoryStorage::new(), nb.id, DEVICE)
+    .unwrap()
+    .with_cache(MemoryStorage::new());
+  store.set_page_cache_limit(0);
+  let (header, pages) = into_page_op_batches(nb.clone());
+  store.apply(header, 1_000).unwrap();
+  assert_eq!(store.notebook().sections().len(), nb.sections().len());
+  assert_eq!(store.notebook().pages().count(), 0);
+  assert_eq!(pages.len(), nb.pages().count());
+  for (page, ops) in nb.pages().zip(pages) {
+    assert!(matches!(ops.first(), Some(Op::CreatePage { id, .. }) if *id == page.id));
+    store.apply(ops, 1_000).unwrap();
+    store.pin_page(None).unwrap();
+    assert_eq!(store.loaded_page_count(), 0);
+  }
+  assert!(store.write_snapshot().unwrap());
+  let cache = store.cache().unwrap().clone();
+  let reopened = Store::open_with_cache(store.into_storage(), cache, DEVICE).unwrap();
+  assert!(reopened.cache_warm());
+  assert_eq!(reopened.notebook(), nb);
+}
+
+#[test]
 fn memory_storage_round_trip() {
   for path in samples() {
     let imp = import_path(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));

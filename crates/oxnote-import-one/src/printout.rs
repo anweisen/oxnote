@@ -7,6 +7,7 @@ use oxnote_core::{
   AssetId, BlockContent, BlockId, DocumentId, Page, PdfDocument, PdfPage, PdfPageContent, PdfPageId, PdfPageRef,
 };
 
+use crate::ImportError;
 use crate::content::PageCtx;
 
 pub(crate) struct PrintoutCandidate {
@@ -28,7 +29,7 @@ fn split_name(name: &str) -> Option<(String, Option<u32>)> {
   Some((stem.to_string(), None))
 }
 
-impl PageCtx<'_> {
+impl<S: crate::AssetSink> PageCtx<'_, '_, S> {
   pub fn note_printout(&mut self, block: BlockId, image: &Image) {
     if let Some(name) = image.image_filename().filter(|n| n.to_lowercase().ends_with(".pdf")) {
       self.printouts.push(PrintoutCandidate {
@@ -40,7 +41,7 @@ impl PageCtx<'_> {
     }
   }
 
-  pub fn resolve_printouts(&mut self, page: &mut Page) {
+  pub fn resolve_printouts(&mut self, page: &mut Page) -> Result<(), ImportError> {
     for cand in std::mem::take(&mut self.printouts) {
       let Some((base, n)) = split_name(&cand.file_name) else {
         continue;
@@ -57,7 +58,9 @@ impl PageCtx<'_> {
         continue;
       };
       let index = n.map(|n| n.saturating_sub(1)).or(cand.displayed_page).unwrap_or(0);
-      let Some(page_ref) = self.pdf_page(pdf_asset, pdf_name.clone(), index) else {
+      let sizes = self.imp.pdf_page_sizes(pdf_asset)?;
+      let size = sizes.get(index as usize).copied().flatten();
+      let Some(page_ref) = self.pdf_page(pdf_asset, pdf_name.clone(), index, size) else {
         continue;
       };
       let Some(block) = page.blocks.iter_mut().find(|b| b.id == cand.block) else {
@@ -73,9 +76,16 @@ impl PageCtx<'_> {
         text: cand.text,
       });
     }
+    Ok(())
   }
 
-  fn pdf_page(&mut self, asset: AssetId, title: String, index: u32) -> Option<PdfPageRef> {
+  fn pdf_page(
+    &mut self,
+    asset: AssetId,
+    title: String,
+    index: u32,
+    size: Option<oxnote_core::Size>,
+  ) -> Option<PdfPageRef> {
     let docs = &mut self.imp.notebook.documents;
     if !docs.iter().any(|d| d.asset == asset) {
       docs.push(PdfDocument {
@@ -89,9 +99,6 @@ impl PageCtx<'_> {
     if let Some(r) = docs.iter().find(|d| d.asset == asset)?.page_ref(index) {
       return Some(r);
     }
-    // the canvas fits the PDF page into the printout's box by the page's own size
-    let size = self.imp.pdf_page_sizes(asset).get(index as usize).copied().flatten();
-    let docs = &mut self.imp.notebook.documents;
     let doc = docs.iter_mut().find(|d| d.asset == asset)?;
     let id = PdfPageId::derived(doc.id.0, &index.to_le_bytes());
     let pos = doc.pages.partition_point(|p| p.source_index < index);
