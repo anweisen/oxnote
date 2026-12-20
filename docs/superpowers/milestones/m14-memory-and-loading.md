@@ -150,6 +150,12 @@ notebook opened), then the snapshot. Verify: `crates/oxnote-desktop/tests/automa
 `typed_text_survives_quit_and_opening_another_notebook` (types, quits or opens another notebook at once, finds the
 text in the folder).
 
+Follow-up (2026-12-20). A failed log append must leave the draft and the current notebook open for retry.
+The desktop automation tests `failed_text_write_blocks_quit`, `failed_text_write_blocks_reopen` and
+`failed_text_write_blocks_replacement` exercise a failed write followed by a successful retry. The store
+checks the device log after an append error before assigning more sequence numbers, since some or all of
+the attempted writes may already be on disk.
+
 ### M14-3 The desktop app and an `oxnote` command writing as the same device lose an edit
 
 Status: done (2026-12-17). Found in the M14-1 Task 4 review; older than M14.
@@ -166,6 +172,11 @@ window opens the notebook read-only and says so, and reading commands (`info`, `
 `insert_pdf_is_refused_while_another_process_writes_as_this_device` and
 `readers_leave_the_cache_alone_while_another_process_writes`, `oxnote-store/tests/cache_safety.rs`
 `read_only_store_never_writes`.
+
+Follow-up (2026-12-20). CLI writes including imports require the lock even with `--no-cache`. The app and
+CLI share a temporary lock directory when no snapshot location exists. A lock I/O error stops the CLI
+before publication. Verify with `writer_lock_error_prevents_edits_and_imports` and
+`writer_lock_without_cache_location_matches_desktop`.
 
 ### M14-4 Scrolling and panning dense handwriting at 30 % zoom
 
@@ -188,3 +199,10 @@ cold frames still exceeded 16.7 ms. The benchmark includes GPU completion and ex
 Run `cargo run --release -p oxnote-canvas --example bench -- --motion 1` for the synthetic case or replace
 `1` with `2` for high DPI. The additional 0.5 pt detail level is optional, capped at 16 MiB and checked
 against the device buffer limit. It preserves pressure transitions and limits opacity changes on thin lines.
+
+### M14-5 A damaged image causes continuous reads and redraws
+
+Status: done (2026-12-20). A file with the expected length but incorrect contents passed the availability
+check and failed hash verification. The worker completion triggered a redraw that immediately queued another
+read. Keep the failed request pending for the two-second retry delay while other images load. Verify with
+`unavailable_image_waits_for_sync_between_attempts`, which restores the file and checks that loading settles.

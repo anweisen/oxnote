@@ -195,11 +195,10 @@ pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> R
   let parsed = started.elapsed();
   let nb = import.notebook;
   let (pages, asset_count) = (nb.pages().count(), nb.assets.len());
-  let dir = device::snapshot_dir(nb.id).filter(|_| cache);
-  let lock = source::writer_lock(dir.as_deref(), device)?;
+  let (cache, _lock) = source::writer_cache(nb.id, cache, device)?;
   let store = Store::create(sink.0, nb.id, device).with_context(|| format!("creating {}", out.display()))?;
-  let op_count = match dir.filter(|_| lock.is_some()) {
-    Some(dir) => apply_import(store.with_cache(FsStorage::new(dir)), nb)?,
+  let op_count = match cache {
+    Some(cache) => apply_import(store.with_cache(cache), nb)?,
     None => apply_import(store, nb)?,
   };
   pending

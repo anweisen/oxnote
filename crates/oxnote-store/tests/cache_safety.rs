@@ -19,6 +19,9 @@ struct Faulty {
   /// Writes (replace, rename, create, append, remove) allowed before every further one fails; `None`: no limit.
   writes_left: Option<usize>,
   refused: bool,
+  /// When set, fail after writing this many complete lines of the next append.
+  fail_after_lines: Option<usize>,
+  fail_listing: Option<String>,
   /// Reads of paths containing this come back damaged.
   corrupt: Option<String>,
   reads: Arc<Mutex<Vec<String>>>,
@@ -53,6 +56,9 @@ impl Faulty {
 
 impl Storage for Faulty {
   fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    if self.fail_listing.as_deref() == Some(dir) {
+      return Err(io::Error::other("offline"));
+    }
     self.inner.list(dir)
   }
 
@@ -74,6 +80,12 @@ impl Storage for Faulty {
   }
 
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    if let Some(lines) = self.fail_after_lines.take() {
+      for line in data.split_inclusive(|b| *b == b'\n').take(lines) {
+        self.inner.append(path, line)?;
+      }
+      return Err(io::Error::other("disk full"));
+    }
     self.write()?;
     self.inner.append(path, data)
   }
@@ -775,4 +787,56 @@ fn read_only_store_never_writes() {
   assert_eq!(ro.refresh().unwrap(), 1);
   assert_eq!(ro.materialize().unwrap(), a.notebook());
   assert_eq!(ro.cache().unwrap().inner.files(), &files);
+}
+
+#[test]
+fn retry_after_failed_append_follows_only_persisted_operations() {
+  for written in 0..=2 {
+    let mut store = Store::create(Faulty::default(), NOTEBOOK, device(1)).unwrap();
+    let a = create_section(SectionId::new(), "a0", "a");
+    let b = create_section(SectionId::new(), "a1", "b");
+    store.storage_mut().fail_after_lines = Some(written);
+    assert!(store.apply(vec![a, b], 1).is_err());
+    store
+      .apply(vec![create_section(SectionId::new(), "a2", "retry")], 2)
+      .unwrap();
+    let reopened = Store::open(store.storage().inner.clone(), device(1)).unwrap();
+    assert!(reopened.warnings().is_empty(), "{:?}", reopened.warnings());
+    assert_eq!(reopened.notebook().sections().len(), written + 1);
+    assert_eq!(store.notebook(), reopened.notebook());
+  }
+}
+
+#[test]
+fn retry_after_failed_append_leaves_remote_edits_for_refresh() {
+  let mut store = Store::create(Faulty::default(), NOTEBOOK, device(1)).unwrap();
+  store.storage_mut().fail_after_lines = Some(0);
+  let edit = create_section(SectionId::new(), "a0", "local");
+  assert!(store.apply(vec![edit.clone()], 1).is_err());
+  let mut remote = replica(device(2));
+  remote
+    .apply(vec![create_section(SectionId::new(), "a1", "remote")], 1)
+    .unwrap();
+  copy_files(remote.storage(), &mut store.storage_mut().inner);
+  store.apply(vec![edit], 2).unwrap();
+  assert_eq!(store.refresh().unwrap(), 1);
+}
+
+#[test]
+fn retry_after_failed_append_rechecks_unreadable_device_directory() {
+  let mut store = Store::create(Faulty::default(), NOTEBOOK, device(1)).unwrap();
+  store.storage_mut().fail_after_lines = Some(1);
+  assert!(
+    store
+      .apply(vec![create_section(SectionId::new(), "a0", "persisted")], 1)
+      .is_err()
+  );
+  let edit = create_section(SectionId::new(), "a1", "retry");
+  store.storage_mut().fail_listing = Some(format!("log/{}", device(1)));
+  assert!(store.apply(vec![edit.clone()], 2).is_err());
+  store.storage_mut().fail_listing = None;
+  store.apply(vec![edit], 3).unwrap();
+  let reopened = Store::open(store.storage().inner.clone(), device(1)).unwrap();
+  assert!(reopened.warnings().is_empty(), "{:?}", reopened.warnings());
+  assert_eq!(reopened.notebook().sections().len(), 2);
 }

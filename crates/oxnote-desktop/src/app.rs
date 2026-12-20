@@ -1,6 +1,6 @@
 //! The GPUI window: notebook tree on the left, canvas on the right.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,7 @@ use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::ZOOM_PX;
-use oxnote_canvas::{ImageRequest, Navigator, PagePreparer, PreparedPage, View};
+use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, View};
 
 mod automation;
 
@@ -129,6 +129,7 @@ struct Viewer {
   /// The router pointer id of the mouse button held over the canvas.
   mouse: Option<u32>,
   status: String,
+  close_error: Option<String>,
   page_switch: Option<Instant>,
   last_switch_ms: Option<f64>,
   window_ms: Option<f64>,
@@ -160,6 +161,8 @@ struct Viewer {
   image_worker: ImageWorker,
   /// Image requests waiting for a decode job, most urgent first.
   image_queue: std::collections::VecDeque<ImageRequest>,
+  /// Keys being decoded or waiting for the sync retry timer, even across page switches.
+  active_images: HashSet<ImageKey>,
   /// Image decode jobs on the background executor, at most [`IMAGE_JOBS`].
   image_jobs: usize,
   /// Decode jobs started so far (automation stats).
@@ -213,7 +216,9 @@ impl Viewer {
       .and_then(|d| d.editor.store())
       .is_some_and(|s| crate::load::same_path(s.storage().root(), &path))
     {
-      self.close_doc();
+      if !self.close_for_open(cx) {
+        return;
+      }
       self.doc = None;
       self.selected = None;
     }
@@ -246,6 +251,9 @@ impl Viewer {
         return;
       }
     };
+    if !self.close_for_open(cx) {
+      return;
+    }
     let index = editor.index();
     let pages = tree::pages(&index);
     self.status = format!(
@@ -284,7 +292,6 @@ impl Viewer {
     self.title = Some(crate::window_title(Some(&index.name)));
     self.pdf_tiles = PdfTiles::default();
     self.image_worker = ImageWorker::default();
-    self.close_doc();
     self.doc = Some(Doc {
       rows: tree::rows(&index),
       index,
@@ -551,6 +558,9 @@ impl Viewer {
     }
     if !images.is_empty() {
       for r in images {
+        if self.active_images.contains(&r.key) {
+          continue;
+        }
         // a near image that came into view is asked for again, more urgently
         match self.image_queue.iter_mut().find(|q| q.key == r.key) {
           Some(queued) => queued.priority = queued.priority.min(r.priority),
@@ -626,29 +636,34 @@ impl Viewer {
         .background_executor()
         .spawn(async move { worker.decode(&request, assets.as_ref()) });
       self.image_jobs += 1;
+      self.active_images.insert(request.key);
       self.image_decodes += 1;
       cx.spawn(async move |this, cx| {
         let mut image = Some(job.await);
-        let mut waiting = false;
+        let waiting = matches!(image, Some(Image::Unavailable));
         let _ = this.update(cx, |this, cx| {
           this.image_jobs -= 1;
+          this.decode_images(cx);
+          if waiting {
+            return;
+          }
+          this.active_images.remove(&request.key);
           this.host.with_canvas(&mut |_, _, canvas| match image.take() {
             Some(Image::Decoded(d)) => canvas.set_image(request.key, d),
-            Some(Image::Unavailable) => {
-              canvas.image_unavailable(request.key);
-              waiting = true;
-            }
             Some(Image::Failed) => canvas.image_failed(request.key),
-            None => {}
+            Some(Image::Unavailable) | None => {}
           });
           this.redraw = true;
-          this.decode_images(cx);
           cx.notify();
         });
         if waiting {
-          // look again once the sync client had time to deliver the file
+          // Keep the request pending through intervening paints while the sync client delivers the file.
           cx.background_executor().timer(Duration::from_secs(2)).await;
           let _ = this.update(cx, |this, cx| {
+            this.active_images.remove(&request.key);
+            this
+              .host
+              .with_canvas(&mut |_, _, canvas| canvas.image_unavailable(request.key));
             this.redraw = true;
             cx.notify();
           });
@@ -677,6 +692,9 @@ impl Viewer {
     let Some(doc) = &mut self.doc else { return };
     self.last_edit = Instant::now();
     let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
+    if result.is_ok() && !doc.editor.needs_tick() {
+      self.close_error = None;
+    }
     if let Err(e) = result {
       if matches!(
         e,
@@ -1326,14 +1344,35 @@ impl Viewer {
 
   /// Before the open notebook goes (window closed, another notebook opened): the text box being typed in is written,
   /// then the snapshot.
-  fn close_doc(&mut self) {
-    if let Some(doc) = &mut self.doc
-      && let Err(e) = doc.editor.text_blur()
-    {
-      self.status = e.to_string();
-      eprintln!("{e}");
+  fn save_doc(&mut self) -> EditResult {
+    if let Some(doc) = &mut self.doc {
+      doc.editor.text_blur()?;
     }
+    self.close_error = None;
     self.flush_snapshot();
+    Ok(())
+  }
+
+  fn close_doc(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    if let Err(e) = self.save_doc() {
+      let message = format!("Text not saved. Notebook kept open. Fix the write error and try again. {e}");
+      eprintln!("{message}");
+      self.status = "Notebook kept open".into();
+      self.close_error = Some(message.clone());
+      cx.notify();
+      return Err(message);
+    }
+    Ok(())
+  }
+
+  fn close_for_open(&mut self, cx: &mut Context<Self>) -> bool {
+    if let Err(message) = self.close_doc(cx) {
+      if let Some(a) = &mut self.automation {
+        a.opened(crate::automation::protocol::Response::err(message));
+      }
+      return false;
+    }
+    true
   }
 
   /// Writes the snapshot cache if anything changed since the last one (edits, other devices' changes); a clean page
@@ -1560,7 +1599,8 @@ impl Viewer {
       b.prepare_ms.print("  of which prepare on the worker");
       b.render_ms.print("frame: set view + render + GPU idle");
       b.interval_ms.print("frame interval while animating");
-      self.shutdown(window, cx);
+      self.bench = None;
+      self.try_shutdown(window, cx);
       return;
     }
     // a slow zoom pulse while panning sideways
@@ -1580,8 +1620,15 @@ impl Viewer {
     window.request_animation_frame();
   }
 
+  fn try_shutdown(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    if self.close_doc(cx).is_err() {
+      return false;
+    }
+    self.shutdown(window, cx);
+    true
+  }
+
   fn shutdown(&mut self, window: &mut Window, cx: &mut App) {
-    self.close_doc();
     // removes the info file; a quit's answer was already written
     self.automation = None;
     // wgpu surface and device first, then the child window, then GPUI
@@ -1758,6 +1805,9 @@ impl Render for Viewer {
           })
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
       )
+      .when_some(self.close_error.clone(), |d, message| {
+        d.child(div().flex_none().bg(rgb(0x802d2d)).p_2().child(message))
+      })
       .child(
         div()
           .flex()
@@ -1887,6 +1937,7 @@ pub fn run(mut opts: Options) {
               router: InputRouter::default(),
               mouse: None,
               status: "no notebook".into(),
+              close_error: None,
               page_switch: None,
               last_switch_ms: None,
               window_ms: None,
@@ -1907,6 +1958,7 @@ pub fn run(mut opts: Options) {
               pdf_jobs: 0,
               image_worker: ImageWorker::default(),
               image_queue: Default::default(),
+              active_images: HashSet::new(),
               image_jobs: 0,
               image_decodes: 0,
               prefetch_jobs: 0,
@@ -1939,6 +1991,14 @@ pub fn run(mut opts: Options) {
               })
               .detach();
             }
+            // A platform quit can bypass window close. GPUI no longer allows a veto here.
+            cx.on_app_quit(|this, _| {
+              if let Err(e) = this.save_doc() {
+                eprintln!("Text not saved on exit: {e}");
+              }
+              std::future::ready(())
+            })
+            .detach();
             window.focus(&v.focus, cx);
             v
           })
@@ -1949,7 +2009,7 @@ pub fn run(mut opts: Options) {
       let viewer = cx.entity().downgrade();
       window.on_window_should_close(cx, move |window, cx| {
         if let Some(v) = viewer.upgrade() {
-          v.update(cx, |v, cx| v.shutdown(window, cx));
+          return v.update(cx, |v, cx| v.try_shutdown(window, cx));
         }
         true
       });

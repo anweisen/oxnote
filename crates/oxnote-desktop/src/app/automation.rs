@@ -196,6 +196,10 @@ impl Viewer {
       Request::Screenshot { path } => self.screenshot(&path),
       Request::Stats { reset } => self.auto_stats(reset),
       Request::Quit => {
+        if let Err(message) = self.close_doc(cx) {
+          let _ = reply.send(Response::err(message));
+          return;
+        }
         let Some(a) = &self.automation else { return };
         let n = a.server.replies();
         let _ = reply.send(Response::ok());

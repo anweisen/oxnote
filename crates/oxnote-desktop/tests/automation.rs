@@ -1335,6 +1335,53 @@ fn typed_text_survives_quit_and_opening_another_notebook() {
   assert!(has_text(&notebook, "typed right before switching"));
 }
 
+fn retry_failed_text_write(action: &str) {
+  let dir = TempDir::new("text-retry");
+  let notebook = fixture_notebook(&dir);
+  let (mut app, mut c) = start_fixture(&dir, &notebook);
+  let other = TempDir::new("other");
+  let request = match action {
+    "quit" => json!({"cmd": "quit"}),
+    "reopen" => json!({"cmd": "open", "path": notebook}),
+    _ => json!({"cmd": "open", "path": fixture_notebook(&other)}),
+  };
+  let device = std::fs::read_to_string(dir.join("config/oxnote/device-id")).unwrap();
+  // Block creation of this device's log directory, even when running as root.
+  let blocker = notebook.join("log").join(device.trim());
+  std::fs::write(&blocker, []).unwrap();
+  c.ok(json!({"cmd": "type", "x": 40.0, "y": 600.0, "text": "keep my draft"}));
+  let answer = c.send(&request).unwrap();
+  assert_eq!(answer["ok"], false, "{answer}");
+  assert!(answer["error"].as_str().unwrap().contains("Text not saved"), "{answer}");
+  assert!(!has_text(&notebook, "keep my draft"));
+  std::fs::remove_file(blocker).unwrap();
+  c.ok(request);
+  if action == "quit" {
+    assert!(app.wait_exit(Duration::from_secs(30)).success());
+  } else {
+    stop(app, c);
+  }
+  assert!(has_text(&notebook, "keep my draft"));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn failed_text_write_blocks_quit() {
+  retry_failed_text_write("quit");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn failed_text_write_blocks_reopen() {
+  retry_failed_text_write("reopen");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn failed_text_write_blocks_replacement() {
+  retry_failed_text_write("replace");
+}
+
 /// This installation's snapshot index of `notebook` (written by the app started with `dir`).
 fn snapshot_index(dir: &Path, notebook: &Path) -> PathBuf {
   let device = std::fs::read_to_string(dir.join("config/oxnote/device-id")).unwrap();
@@ -1417,6 +1464,84 @@ fn edits_reach_the_snapshot_after_an_idle_pause() {
     assert!(started.elapsed() < Duration::from_secs(20), "no idle snapshot write");
     std::thread::sleep(Duration::from_millis(100));
   }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn unavailable_image_waits_for_sync_between_attempts() {
+  use oxnote_core::{Block, BlockContent, ImageContent, Notebook, Page, Point, Size};
+
+  let dir = TempDir::new("image-retry");
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("Sync");
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  let mut bytes = Vec::new();
+  image::RgbaImage::new(32, 32)
+    .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+    .unwrap();
+  let hash = store.put_asset(&bytes).unwrap();
+  let asset = nb.add_asset(hash, bytes.len() as u64, "image/png".into(), None);
+  let page = |title: &str, y| {
+    let mut page = Page::new(title);
+    page.blocks.push(Block::new(
+      Point::new(36.0, y),
+      BlockContent::Image(ImageContent {
+        asset: Some(asset),
+        size: Some(Size::new(32.0, 32.0)),
+        ..Default::default()
+      }),
+    ));
+    page
+  };
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Images".into(),
+    color: None,
+    pages: vec![page("Near", 640.0), page("Visible", 120.0)],
+  }));
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  // Pass the size check during prepare but fail the worker's hash check.
+  let path = notebook.join(oxnote_store::asset_path(&hash));
+  std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+  let mut app = App::start_with(&dir, &["--readback"]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  let stats = |c: &mut Client| c.ok(json!({"cmd": "stats"}));
+  let start = Instant::now();
+  while stats(&mut c)["image_decodes"] == 0 {
+    assert!(start.elapsed() < QUICK);
+    std::thread::sleep(Duration::from_millis(20));
+  }
+  // Promote the same tier from prefetch to visible during its retry delay.
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(stats(&mut c)["image_decodes"], 1);
+  for dy in [-1, 1] {
+    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "lines"}));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(stats(&mut c)["image_decodes"], 1);
+  }
+  // Leave the file corrupt through one more attempt. There must be only one retry stream.
+  let waiting = Instant::now();
+  while stats(&mut c)["image_decodes"] == 1 {
+    assert!(waiting.elapsed() < QUICK);
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(stats(&mut c)["image_decodes"], 2);
+  std::fs::write(path, bytes).unwrap();
+  let restored = Instant::now();
+  while stats(&mut c)["memory"]["image_cache_bytes"].as_u64().unwrap() == 0 {
+    assert!(restored.elapsed() < QUICK, "the image never uploaded");
+    std::thread::sleep(Duration::from_millis(50));
+  }
+  assert!(restored.elapsed() >= Duration::from_secs(1), "retried too soon");
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(stats(&mut c)["image_decodes"], 3);
   stop(app, c);
 }
 

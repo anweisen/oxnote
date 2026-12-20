@@ -184,6 +184,10 @@ fn failed_import_leaves_empty_destination_intact() {
   let import = |out: &Path| oxnote(&home, &[&"import", &source, &out, &"--device", &device]);
   ok(import(&store));
   let lock = hold_writer_lock(&home, &store, device);
+  let failed = oxnote(&home, &[&"--no-cache", &"import", &source, &dest, &"--device", &device]);
+  assert!(!failed.status.success());
+  assert!(String::from_utf8_lossy(&failed.stderr).contains("is writing this notebook"));
+  assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
   let failed = import(&dest);
   assert!(!failed.status.success());
   assert!(String::from_utf8_lossy(&failed.stderr).contains("is writing this notebook"));
@@ -227,7 +231,10 @@ fn no_cache_writes_no_snapshot() {
   let source = testdata("joplin-converter/ink.one");
   let store = home.join("Ink.oxnote");
   ok(oxnote(&home, &[&"--no-cache", &"import", &source, &store]));
-  assert!(!snapshot_dir(&home, &store).exists());
+  let dir = snapshot_dir(&home, &store);
+  let device = std::fs::read_to_string(device_file(&home)).unwrap();
+  assert!(dir.join(format!("{}.lock", device.trim())).is_file());
+  assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
   assert!(!store.join("snapshots").exists());
   // ink survives the compact encoding exactly
   let a = home.join("a");
@@ -422,4 +429,70 @@ fn readers_leave_the_cache_alone_while_another_process_writes() {
   ok(oxnote(&home, &[&"info", &store]));
   assert!(!stale.exists(), "without a writer, readers still tidy up");
   std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn writer_lock_error_prevents_edits_and_imports() {
+  let home = temp_dir("writer-lock-error");
+  let source = testdata("joplin-converter/Printout.one");
+  let store = home.join("first");
+  let dest = home.join("second");
+  ok(oxnote(&home, &[&"import", &source, &store]));
+  let device = std::fs::read_to_string(device_file(&home)).unwrap();
+  let device = device.trim();
+  let log = store.join(format!("log/{device}/00000000.jsonl"));
+  let before = std::fs::read(&log).unwrap();
+  let path = snapshot_dir(&home, &store).join(format!("{device}.lock"));
+  std::fs::remove_file(&path).unwrap();
+  std::fs::create_dir(&path).unwrap();
+  for out in [
+    oxnote(
+      &home,
+      &[
+        &"--no-cache",
+        &"insert-pdf",
+        &store,
+        &testdata("pdf/shapes.pdf"),
+        &"--page",
+        &"1",
+      ],
+    ),
+    oxnote(&home, &[&"import", &source, &dest]),
+  ] {
+    assert!(!out.status.success());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("writer lock") && error.contains(device), "{error}");
+  }
+  assert_eq!(before, std::fs::read(log).unwrap());
+  assert!(!dest.exists());
+  std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn writer_lock_without_cache_location_matches_desktop() {
+  let home = temp_dir("writer-lock-temp");
+  let source = testdata("onenote-rs/New Section 1.one");
+  let store = home.join("notes");
+  ok(oxnote(&home, &[&"import", &source, &store]));
+  let device = uuid::Uuid::new_v4();
+  let dir = std::env::temp_dir()
+    .join("oxnote-locks")
+    .join(snapshot_dir(&home, &store).file_name().unwrap());
+  let lock = oxnote_store::local::WriterLock::acquire(&dir, device).unwrap().unwrap();
+  let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxnote"));
+  cmd
+    .env_remove("HOME")
+    .env_remove("XDG_CACHE_HOME")
+    .env_remove("LOCALAPPDATA")
+    .arg("insert-pdf")
+    .arg(&store)
+    .arg(testdata("pdf/shapes.pdf"))
+    .args(["--page", "1", "--device", &device.to_string()]);
+  let out = cmd.output().unwrap();
+  assert!(!out.status.success());
+  assert!(String::from_utf8_lossy(&out.stderr).contains("is writing this notebook"));
+  drop(lock);
+  ok(cmd.output().unwrap());
+  std::fs::remove_file(dir.join(format!("{device}.lock"))).unwrap();
+  std::fs::remove_dir_all(home).unwrap();
 }

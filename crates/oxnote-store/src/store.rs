@@ -297,6 +297,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   own_segment: u32,
   own_size: u64,
   next_seq: u64,
+  /// A failed append can leave complete lines or a torn tail. Re-read before assigning more sequence numbers.
+  append_failed: bool,
   segment_limit: u64,
   events: Vec<Warning>,
   pub(crate) unreadable: BTreeMap<String, String>,
@@ -529,6 +531,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_segment: self.own_segment,
       own_size: self.own_size,
       next_seq: self.next_seq,
+      append_failed: self.append_failed,
       segment_limit: self.segment_limit,
       events: self.events,
       unreadable: self.unreadable,
@@ -564,6 +567,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_segment: 0,
       own_size: 0,
       next_seq: 1,
+      append_failed: false,
       segment_limit: DEFAULT_SEGMENT_LIMIT,
       events: Vec::new(),
       unreadable: BTreeMap::new(),
@@ -947,12 +951,34 @@ impl<S: Storage, C: Storage> Store<S, C> {
     out
   }
 
+  /// Recover complete local operations after an append error before comparing or retrying an edit.
+  /// Leaves incoming edits for the editor's next refresh. Does nothing if no append failed.
+  pub fn reconcile_append(&mut self) -> Result<(), StoreError> {
+    if !self.append_failed {
+      return Ok(());
+    }
+    let path = segment_path(self.device, self.own_segment);
+    // Retry both the segment read and the directory listing in init_own_log.
+    self.unreadable.remove(&path);
+    self.unreadable.remove(&format!("log/{}", self.device));
+    let mut persisted = Vec::new();
+    self.read_segment(self.device, &path, &mut persisted, &mut HashSet::new())?;
+    self.apply_sorted(persisted, false)?;
+    self.init_own_log()?;
+    if !self.writable() {
+      return Err(StoreError::OwnLogUnreadable);
+    }
+    self.append_failed = false;
+    Ok(())
+  }
+
   /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
   /// Ink is canonicalized first ([`Op::canonicalize_ink`]): the store keeps points on a fixed grid.
   pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
     if self.read_only {
       return Err(StoreError::ReadOnly);
     }
+    self.reconcile_append()?;
     if !self.writable() {
       return Err(StoreError::OwnLogUnreadable);
     }
@@ -968,9 +994,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     for mut op in ops {
       op.canonicalize_ink();
       let key = OrderKey {
-        clock: self.clock + 1,
+        clock: self.clock + pending.len() as u64 + 1,
         device: self.device,
-        seq: self.next_seq,
+        seq: self.next_seq + pending.len() as u64,
       };
       let env = Envelope {
         seq: key.seq,
@@ -983,19 +1009,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
       check_round_trip(&line, &env)?;
       line.push(b'\n');
       if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit {
-        self.flush(&mut buf, &mut pending)?;
+        self.flush(&mut buf, &mut pending, now_ms)?;
       }
       if buf.is_empty() && self.own_size >= self.segment_limit {
         self.own_segment += 1;
         self.own_size = 0;
       }
       buf.extend_from_slice(&line);
-      self.clock = key.clock;
-      self.next_seq += 1;
       pending.push((key, env.seen, Some(env.op)));
-      self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
-    self.flush(&mut buf, &mut pending)
+    self.flush(&mut buf, &mut pending, now_ms)
   }
 
   fn note_latest(&mut self, device: Uuid, seq: u64, clock: u64, time: i64) {
@@ -1005,12 +1028,20 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
-  fn flush(&mut self, buf: &mut Vec<u8>, pending: &mut Vec<NewOp>) -> Result<(), StoreError> {
+  fn flush(&mut self, buf: &mut Vec<u8>, pending: &mut Vec<NewOp>, now_ms: i64) -> Result<(), StoreError> {
     if buf.is_empty() {
       return Ok(());
     }
     let path = segment_path(self.device, self.own_segment);
-    self.storage.append(&path, buf).map_err(io_err(&path))?;
+    if let Err(e) = self.storage.append(&path, buf) {
+      self.append_failed = true;
+      return Err(io_err(&path)(e));
+    }
+    if let Some((key, _, _)) = pending.last() {
+      self.next_seq = key.seq + 1;
+      self.clock = key.clock;
+      self.note_latest(key.device, key.seq, key.clock, now_ms);
+    }
     self.own_size += buf.len() as u64;
     let seg = self.segments.entry(path).or_default();
     seg.offset += buf.len() as u64;
@@ -1030,8 +1061,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     } else {
       self.apply_sorted(new, true)?;
     }
-    if !was_writable {
+    if !was_writable || self.append_failed {
       self.init_own_log()?;
+      self.append_failed &= !self.writable();
     }
     self.evict_to(self.pages.budget);
     Ok(n)

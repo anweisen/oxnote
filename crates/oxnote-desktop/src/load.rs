@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use oxnote_core::{AssetSource, ContentHash};
 use oxnote_editor::Editor;
-use oxnote_store::local::WriterLock;
+use oxnote_store::local::{WriterLock, no_cache_lock_dir};
 use oxnote_store::{FsStorage, Store, asset_path, notebook_id_in};
 use uuid::Uuid;
 
@@ -66,11 +66,6 @@ impl AssetSource for FolderAssets {
       }
     }
   }
-}
-
-/// Where the writer lock goes when there is no cache location: the temp folder, one per notebook.
-fn no_cache_lock_dir(notebook: oxnote_core::NotebookId) -> PathBuf {
-  std::env::temp_dir().join("oxnote-locks").join(notebook.0.to_string())
 }
 
 /// A folder with an `oxnote.json` is an oxnote notebook.

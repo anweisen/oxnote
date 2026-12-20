@@ -56,6 +56,11 @@ pub fn device_id() -> io::Result<Uuid> {
 const ACQUIRE_TRIES: u32 = 10;
 const ACQUIRE_PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Where the writer lock goes when there is no cache location: the temp folder, one per notebook.
+pub fn no_cache_lock_dir(notebook: NotebookId) -> PathBuf {
+  std::env::temp_dir().join("oxnote-locks").join(notebook.0.to_string())
+}
+
 /// One writer per device and notebook: two processes appending to one device's log reuse sequence numbers and one
 /// copy is dropped on replay. Held (an exclusive lock on `<device>.lock` in the notebook's snapshot cache folder) for
 /// as long as a process may write; released on drop or when the process ends.

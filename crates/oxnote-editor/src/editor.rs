@@ -139,6 +139,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   gesture: Option<Gesture>,
   selection: Vec<Item>,
   text: Option<TextBox>,
+  /// A failed text append may still have reached disk. Keep its undo step until reconciliation.
+  failed_text: Option<Box<Change>>,
   delta: PageDelta,
   bounds: HashMap<BlockId, Rect>,
   /// [`Editor::selection_bounds`] until the selection or what it covers changes.
@@ -170,6 +172,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       gesture: None,
       selection: Vec::new(),
       text: None,
+      failed_text: None,
       delta: PageDelta::default(),
       bounds: HashMap::new(),
       selection_rect: None,
@@ -720,7 +723,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         (ops, id, Some(t))
       }
     };
-    self.apply_ops(op)?;
+    if let Err(e) = self.apply_ops(op) {
+      if self.text.as_ref().is_some_and(|t| t.block == id) {
+        self.failed_text = Some(Box::new(Change::Block {
+          id,
+          page,
+          from: cur,
+          to,
+        }));
+      }
+      return Err(e);
+    }
     let to = to.map(|_| self.placed(id).expect("just written"));
     let is_ink = |p: &Option<Placed>| matches!(p, Some(p) if matches!(p.block.content, BlockContent::Ink(_)));
     let moved = match (&cur, &to) {
@@ -1599,8 +1612,29 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
     let Some(t) = &self.text else { return Ok(()) };
-    let (id, page) = (t.block, t.page);
+    let id = t.block;
+    // Both the no-op check and the Yrs update must use the persisted text and client clock.
+    if let Some(store) = self.store_mut() {
+      store.reconcile_append()?;
+    }
     let cur = self.placed(id);
+    if let Some(change) = self.failed_text.take()
+      && matches!(&*change, Change::Block { id: failed, to, .. } if *failed == id && *to == cur)
+      && let Some(t) = &mut self.text
+    {
+      self.delta.changed_blocks.push(id);
+      t.stored = cur.is_some();
+      if !t.stored {
+        // The delete landed. Further typing needs a fresh id because the old one is tombstoned.
+        t.block = BlockId::new();
+        self.delta.changed_blocks.push(t.block);
+      }
+      self.record(vec![*change]);
+      self.invalidate(true);
+      self.bounds.remove(&id);
+    }
+    let Some(t) = &self.text else { return Ok(()) };
+    let (id, page) = (t.block, t.page);
     if t.stored && cur.is_none() {
       // deleted by another device meanwhile
       self.text = None;

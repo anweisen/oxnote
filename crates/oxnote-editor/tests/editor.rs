@@ -6,7 +6,7 @@ use oxnote_core::{
   Block, BlockContent, BlockId, InkTool, Notebook, NotebookId, Page, PageId, Point, Rect, SectionId, Stroke, TextItem,
 };
 use oxnote_editor::{Editor, EditorError, Item, Motion, PointerKind, Sample, TextPos, Tool};
-use oxnote_store::{MemoryStorage, Op, Store};
+use oxnote_store::{MemoryStorage, Op, Storage, Store};
 use uuid::Uuid;
 
 const DEVICE: Uuid = Uuid::from_u128(1);
@@ -628,6 +628,108 @@ fn two_devices_typing_in_one_box_both_keep_their_text() {
   };
   assert_eq!(text(&a), "B: shared note from A");
   assert_eq!(text(&b), text(&a));
+}
+
+/// The append reaches disk but the caller gets an error, e.g. on sync.
+struct FailedSync {
+  inner: MemoryStorage,
+  fail: bool,
+}
+
+impl Storage for FailedSync {
+  fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> std::io::Result<Option<Vec<u8>>> {
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> std::io::Result<Option<u64>> {
+    self.inner.len(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.append(path, data)?;
+    if std::mem::take(&mut self.fail) {
+      return Err(std::io::Error::other("sync failed"));
+    }
+    Ok(())
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> std::io::Result<()> {
+    self.inner.remove(path)
+  }
+}
+
+fn retry_blur(first: &str, edit: impl FnOnce(&mut Editor<FailedSync>), expected: &str) {
+  let (store, page) = new_store(DEVICE);
+  let storage = FailedSync {
+    inner: store.storage().clone(),
+    fail: false,
+  };
+  let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
+  ed.open_page(page).unwrap();
+  ed.set_tool(Tool::Text).unwrap();
+  ed.text_click(Point::new(30.0, 30.0)).unwrap();
+  ed.text_insert("a").unwrap();
+  ed.tick(1000).unwrap();
+  if first.is_empty() {
+    ed.text_backspace().unwrap();
+  } else {
+    ed.text_insert(first).unwrap();
+  }
+  ed.store_mut().unwrap().storage_mut().fail = true;
+  assert!(ed.text_blur().is_err());
+  edit(&mut ed);
+  ed.text_blur().unwrap();
+  let reopened = Store::open(ed.store().unwrap().storage().inner.clone(), DEVICE).unwrap();
+  let nb = reopened.notebook();
+  let blocks = &nb.pages().next().unwrap().blocks;
+  assert_eq!(blocks.len(), 1);
+  let BlockContent::Text(t) = &blocks[0].content else {
+    panic!()
+  };
+  assert_eq!(t.plain_text(), expected);
+  if expected == "ab" {
+    assert!(ed.undo().unwrap());
+    let BlockContent::Text(t) = &ed.page().unwrap().blocks[0].content else {
+      panic!()
+    };
+    assert_eq!(t.plain_text(), "a");
+  }
+}
+
+#[test]
+fn retry_blur_reverted_to_original() {
+  retry_blur("b", |ed| ed.text_backspace().unwrap(), "a");
+}
+
+#[test]
+fn retry_blur_changed_replacement() {
+  retry_blur(
+    "b",
+    |ed| {
+      ed.text_backspace().unwrap();
+      ed.text_insert("c").unwrap();
+    },
+    "ac",
+  );
+}
+
+#[test]
+fn retry_blur_unchanged() {
+  retry_blur("b", |_| {}, "ab");
+}
+
+#[test]
+fn retry_blur_typing_after_delete() {
+  retry_blur("", |ed| ed.text_insert("c").unwrap(), "c");
 }
 
 /// Device A with a written text box at (30, 30) holding "shared", and device B on the same folder.
