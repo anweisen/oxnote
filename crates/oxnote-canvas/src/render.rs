@@ -246,7 +246,7 @@ struct LevelGpu {
 
 /// Static per-page data, uploaded on `set_page`.
 struct PageGpu {
-  motion: bool,
+  motion_tolerance: Option<f32>,
   /// Ink and other shapes per level of detail.
   levels: [LevelGpu; LEVELS],
   /// Highlighter ink, full detail only.
@@ -762,7 +762,7 @@ impl Renderer {
     let textures = vec![None; decoded.len()];
     self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
-      motion,
+      motion_tolerance: scene.motion_tolerance.filter(|_| motion),
       levels,
       highlighter: buffer(&scene.highlighter, wgpu::BufferUsages::empty()),
       highlighter_len: scene.highlighter.len() as u32,
@@ -1054,7 +1054,13 @@ impl Renderer {
       .forced_level
       .unwrap_or_else(|| detail::level_for(view.px_per_pt()))
       .min(LEVELS - 1);
-    if level == detail::MOTION_LEVEL && !self.page.as_ref().is_some_and(|p| p.motion) {
+    if level == detail::MOTION_LEVEL
+      && !self
+        .page
+        .as_ref()
+        .and_then(|p| p.motion_tolerance)
+        .is_some_and(|t| self.forced_level.is_some() || t * view.px_per_pt() <= detail::MAX_ERROR_PX)
+    {
       0
     } else {
       level

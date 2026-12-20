@@ -10,7 +10,9 @@
 //! `bench -- --memory` measures 100 % scroll and 8 px/ms touch-fling p50/p95/p99 frame times and GPU cache byte
 //! counters on `LARGE_STROKES`.
 //!
-//! `bench -- --motion <display scale> [<.one or dir> <page number>]` measures dense ink motion at absolute zoom.
+//! `bench -- --motion <display scale> [--large | <.one or dir> <page number> [starting y in pt]]` measures dense ink
+//! motion at absolute zoom. Try scales 1, 1.25 and 2. `--large` keeps the dense synthetic page long enough to exceed
+//! the optional detail buffer budget. Use a starting y to keep the view on writing for the full scroll.
 //!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 

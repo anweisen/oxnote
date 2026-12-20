@@ -2,11 +2,14 @@ use super::*;
 
 /// Match a dense page at 30 % (~2250 visible strokes, ~235k points). Group strokes spatially in
 /// writing order instead of alternating between distant tiles on every stroke.
-fn dense_page() -> Page {
+fn dense_page(large: bool) -> Page {
   let mut page = ink_page(16_000);
-  // Keep the first 6000 pt, including a margin beyond every tested viewport. This matches the
+  // The untrimmed page exceeds the optional motion buffer budget at the same local density.
+  // Otherwise keep the first 6000 pt, including a margin beyond every tested viewport. This matches the
   // reference page length as well as local density, with enough ink for cold tile uploads.
-  page.blocks.truncate(60);
+  if !large {
+    page.blocks.truncate(60);
+  }
   for block in &mut page.blocks {
     let BlockContent::Ink(ink) = &mut block.content else {
       unreachable!()
@@ -22,22 +25,25 @@ fn dense_page() -> Page {
 pub(super) fn run(mut args: impl Iterator<Item = String>) {
   let scale: f32 = args.next().expect("display scale").parse().expect("scale");
   assert!(scale.is_finite() && scale > 0.0);
-  if let Some(path) = args.next() {
+  let input = args.next();
+  if let Some(path) = input.as_deref().filter(|&s| s != "--large") {
     let index: usize = args.next().expect("page number").parse().expect("page number");
     let import = oxnote_import_one::import_path(path.as_ref()).expect("import");
     let page = import.notebook.pages().nth(index - 1).expect("page");
-    measure(scale, page, &import.notebook, &import.assets);
+    let y = args.next().map(|s| s.parse().expect("starting y in points"));
+    measure(scale, y, page, &import.notebook, &import.assets);
   } else {
     measure(
       scale,
-      &dense_page(),
+      None,
+      &dense_page(input.as_deref() == Some("--large")),
       &Notebook::new("bench"),
       &MemoryAssetStore::default(),
     );
   }
 }
 
-fn measure(scale: f32, page: &Page, nb: &Notebook, assets: &MemoryAssetStore) {
+fn measure(scale: f32, y: Option<f32>, page: &Page, nb: &Notebook, assets: &MemoryAssetStore) {
   let origins = oxnote_canvas::resolve_origins(page);
   let mut strokes = Vec::new();
   for block in &page.blocks {
@@ -54,7 +60,7 @@ fn measure(scale: f32, page: &Page, nb: &Notebook, assets: &MemoryAssetStore) {
   let (device, queue) = gpu();
   let target = target(&device);
   let mut worst = 0.0_f64;
-  for zoom in [0.25, 0.30, 0.35, 1.0] {
+  for zoom in [0.25, 0.30, 0.35, 0.60, 0.70, 1.0] {
     for pan in [false, true] {
       let mut canvas = Canvas::new(&device, &queue, FORMAT);
       let mut view = View::new(SIZE, scale);
@@ -83,8 +89,9 @@ fn measure(scale: f32, page: &Page, nb: &Notebook, assets: &MemoryAssetStore) {
             } else {
               0.0
             };
-          view.origin = Point::new(x, 1800.0 * inset + 11.0 * i as f32);
+          view.origin = Point::new(x, y.unwrap_or(1800.0 * inset) + 11.0 * i as f32);
           assert!(prev.y != view.origin.y && (!pan || prev.x != x));
+          let before = canvas.image_cache_bytes();
           let t = Instant::now();
           canvas.render(&device, &queue, &target, &view);
           device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
@@ -99,17 +106,26 @@ fn measure(scale: f32, page: &Page, nb: &Notebook, assets: &MemoryAssetStore) {
             count >= 20 && points >= 1000,
             "too little visible ink: {count} strokes, {points} points"
           );
-          samples.push((count, points, canvas.shape_stats()));
+          samples.push((
+            count,
+            points,
+            canvas.shape_stats(),
+            canvas.image_cache_bytes().saturating_sub(before),
+          ));
         }
-        let mut counts = samples.iter().map(|(_, points, _)| *points).collect::<Vec<_>>();
+        let mut counts = samples.iter().map(|(_, points, ..)| *points).collect::<Vec<_>>();
         counts.sort_unstable();
         if zoom == 0.30 && scale == 1.0 {
           assert!(counts[75] >= 200_000, "expected a dense region");
         }
         let peak = frames.iter().enumerate().max_by_key(|(_, t)| *t).unwrap().0;
         println!("{pass} worst frame {}, median visible points {}", peak + 1, counts[75]);
-        for (i, (frame, (count, points, stats))) in frames.iter().zip(samples).enumerate() {
-          println!("frame {} {:.3}ms visible={count}/{points} {stats:?}", i + 1, ms(*frame));
+        for (i, (frame, (count, points, stats, images))) in frames.iter().zip(samples).enumerate() {
+          println!(
+            "frame {} {:.3}ms visible={count}/{points} image_cache_growth={images} {stats:?}",
+            i + 1,
+            ms(*frame)
+          );
         }
         frames.sort();
         print_percentiles(&format!("{zoom} {path} {pass}"), &frames);

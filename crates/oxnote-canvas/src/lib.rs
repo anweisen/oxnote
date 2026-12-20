@@ -478,7 +478,7 @@ impl Canvas {
           continue;
         }
         let origin = scene.ink_origins.get(block).copied().unwrap_or(*origin);
-        levels.motion = !shapes.ranges[detail::MOTION_LEVEL].is_empty();
+        levels.motion_tolerance = scene.motion_tolerance;
         levels.expand(stroke, origin, true);
         writes.push((shapes.clone(), levels.out.clone()));
       }

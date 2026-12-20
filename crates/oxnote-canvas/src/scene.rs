@@ -127,6 +127,7 @@ pub struct ImagePlaceholder {
 
 #[derive(Default)]
 pub struct Scene {
+  pub motion_tolerance: Option<f32>,
   /// The page this was built from.
   pub page: Option<PageId>,
   /// Per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same shapes in the
@@ -218,7 +219,7 @@ pub struct StrokeShapes {
 /// Expands strokes at every level of detail the way `Scene::build` does, reusing its buffers.
 #[derive(Default)]
 pub struct StrokeLevels {
-  pub motion: bool,
+  pub motion_tolerance: Option<f32>,
   curve: Vec<oxnote_core::InkPoint>,
   simple: [Vec<oxnote_core::InkPoint>; LEVELS],
   /// Instances per level from the last [`Self::expand`], each linked as one stroke; highlighters only at level 0 and
@@ -240,9 +241,9 @@ impl StrokeLevels {
     if !coarse {
       return;
     }
-    if self.motion {
+    if let Some(tolerance) = self.motion_tolerance {
       let level = detail::MOTION_LEVEL;
-      detail::motion(&points, stroke.has_pressure(), &mut simple[level]);
+      detail::motion(&points, stroke.has_pressure(), tolerance, &mut simple[level]);
       shape::expand_points(stroke, &simple[level], offset, &mut out[level]);
       crate::owners::link_strokes(&mut out[level]);
     }
@@ -458,19 +459,6 @@ impl Scene {
     ink_tile_threshold: usize,
   ) -> Scene {
     let origins = resolve_origins(page);
-    let mut b = Builder {
-      fonts,
-      images,
-      context,
-      scene: Scene::default(),
-      text_block: None,
-      last_paragraph: None,
-      tiled: false,
-      levels: StrokeLevels::default(),
-    };
-    b.scene.page = Some(page.id);
-    b.scene.background = page.background.clone();
-    b.header(page, header_date);
     // a page of ink is mostly segments: one allocation instead of doubling a buffer of 100 MB and more
     let strokes = page
       .blocks
@@ -482,51 +470,83 @@ impl Scene {
       .flatten()
       .filter(|s| s.tool != InkTool::Highlighter);
     let segments: usize = strokes.clone().map(|s| s.points.len().max(2) - 1).sum();
-    b.tiled = segments > ink_tile_threshold;
-    if b.tiled {
-      // Avoid building an entire extra buffer only to discard it on pages with poorly compressible ink.
-      let mut sample = 0;
-      let mut kept = 0;
-      let mut curve = Vec::new();
-      let mut simple = Vec::new();
-      for stroke in strokes.take(256) {
-        let line = shape::stroke_polyline(stroke, &mut curve);
-        detail::motion(&line, stroke.has_pressure(), &mut simple);
-        sample += stroke.points.len().max(2) - 1;
-        kept += simple.len().max(2) - 1;
-      }
-      b.levels.motion = kept as f64 * segments as f64 <= MOTION_SHAPES as f64 * sample as f64;
-    }
-    if !b.tiled {
-      b.scene.shapes[0].reserve(segments);
-    }
     let hidden = hidden_blocks(page, context);
-    for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
-      let origin = origins.get(&block.id).copied().unwrap_or(block.position);
-      let rect = b.block(block, origin);
-      b.scene.blocks.insert(block.id, rect);
-    }
-    let scene = &mut b.scene;
-    scene.ink.finish();
-    if b.tiled && (!b.levels.motion || scene.shapes[detail::MOTION_LEVEL].len() > MOTION_SHAPES) {
-      scene.shapes[detail::MOTION_LEVEL] = Vec::new();
-      for stroke in scene.strokes.values_mut() {
-        stroke.ranges[detail::MOTION_LEVEL] = 0..0;
+    let mut tolerance = (segments > ink_tile_threshold).then_some(detail::MOTION_TOLERANCE_PT);
+    loop {
+      if let Some(t) = tolerance {
+        // Avoid building an entire extra buffer only to discard it on pages with poorly compressible ink.
+        let mut sample = 0;
+        let mut kept = 0;
+        let mut curve = Vec::new();
+        let mut simple = Vec::new();
+        for stroke in strokes.clone().take(256) {
+          let line = shape::stroke_polyline(stroke, &mut curve);
+          detail::motion(&line, stroke.has_pressure(), t, &mut simple);
+          sample += stroke.points.len().max(2) - 1;
+          kept += simple.len().max(2) - 1;
+        }
+        if kept as f64 * segments as f64 > MOTION_SHAPES as f64 * sample as f64 {
+          if t == detail::MOTION_TOLERANCE_PT {
+            tolerance = Some(0.5);
+            continue;
+          }
+          tolerance = None;
+        }
       }
+      let mut b = Builder {
+        fonts,
+        images,
+        context,
+        scene: Scene::default(),
+        text_block: None,
+        last_paragraph: None,
+        tiled: segments > ink_tile_threshold,
+        levels: StrokeLevels::default(),
+      };
+      if !b.tiled {
+        b.scene.shapes[0].reserve(segments);
+      }
+      b.levels.motion_tolerance = tolerance;
+      b.scene.page = Some(page.id);
+      b.scene.background = page.background.clone();
+      b.header(page, header_date);
+      for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
+        let origin = origins.get(&block.id).copied().unwrap_or(block.position);
+        let rect = b.block(block, origin);
+        b.scene.blocks.insert(block.id, rect);
+      }
+      let scene = &mut b.scene;
+      scene.ink.finish();
+      if b.tiled && (b.levels.motion_tolerance.is_none() || scene.shapes[detail::MOTION_LEVEL].len() > MOTION_SHAPES) {
+        // The sample underestimated the fine level. Drop this build before trying
+        // the original tolerance so the two page buffers never coexist.
+        if tolerance == Some(detail::MOTION_TOLERANCE_PT) {
+          tolerance = Some(0.5);
+          continue;
+        }
+        b.levels.motion_tolerance = None;
+        scene.shapes[detail::MOTION_LEVEL] = Vec::new();
+        for stroke in scene.strokes.values_mut() {
+          stroke.ranges[detail::MOTION_LEVEL] = 0..0;
+        }
+      }
+      scene.motion_tolerance = b.levels.motion_tolerance;
+      scene.runs = std::array::from_fn(|level| {
+        scene
+          .cmds
+          .iter()
+          .map(|cmd| match cmd {
+            _ if scene.shapes[level].is_empty() => Vec::new(),
+            Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
+            Cmd::InkTiles(i) if level > 0 => {
+              shape_runs(&scene.shapes[level], scene.ink.layers[*i].coarse[level].clone())
+            }
+            _ => Vec::new(),
+          })
+          .collect()
+      });
+      return b.scene;
     }
-    scene.runs = std::array::from_fn(|level| {
-      scene
-        .cmds
-        .iter()
-        .map(|cmd| match cmd {
-          _ if scene.shapes[level].is_empty() => Vec::new(),
-          Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
-          Cmd::InkTiles(i) if level > 0 => shape_runs(&scene.shapes[level], scene.ink.layers[*i].coarse[level].clone()),
-          _ => Vec::new(),
-        })
-        .collect()
-    });
-    b.scene
   }
 
   /// Stroke `key` with its instances per level as built; only before [`Self::drop_cpu_shapes`].
@@ -689,7 +709,7 @@ impl Builder<'_> {
       } else if self.tiled {
         let layer = self.ink_layer();
         if self.scene.shapes[detail::MOTION_LEVEL].len() + lv.out[detail::MOTION_LEVEL].len() > MOTION_SHAPES {
-          lv.motion = false;
+          lv.motion_tolerance = None;
           lv.out[detail::MOTION_LEVEL].clear();
         }
         for (level, range) in ranges.iter_mut().enumerate().skip(1) {

@@ -400,6 +400,13 @@ fn middle_drag_pans() {
   let s0 = c.ok(json!({"cmd": "state"}));
   let routes = mouse_drag(&mut c, -30.0, -50.0, json!({"button": "middle"}));
   assert_eq!(routes[0], "pan", "{routes:?}");
+  c.ok(json!({"cmd": "wait_idle"}));
+  let stats = c.ok(json!({"cmd": "stats"}));
+  assert_eq!(stats["inputs"], 5, "one input per pan move: {stats}");
+  assert!(
+    (1..=5).contains(&stats["input_to_present_ms"]["n"].as_u64().unwrap()),
+    "{stats}"
+  );
   let s1 = c.ok(json!({"cmd": "state"}));
   let k = px_per_pt(&s0);
   let ((x0, y0), (x1, y1)) = (origin(&s0), origin(&s1));
@@ -475,6 +482,7 @@ fn wheel_scrolls_and_shift_scrolls_sideways() {
   let (_dir, notebook, before, app, mut c) = open_fixture("wheel");
   let s0 = c.ok(json!({"cmd": "state"}));
   c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines"}));
+  c.ok(json!({"cmd": "wait_idle"}));
   let s1 = c.ok(json!({"cmd": "state"}));
   assert!(origin(&s1).1 > origin(&s0).1, "{s0} -> {s1}");
   assert_eq!(origin(&s1).0, origin(&s0).0, "{s0} -> {s1}");
@@ -485,12 +493,16 @@ fn wheel_scrolls_and_shift_scrolls_sideways() {
   assert_eq!(s2["zoom"], s0["zoom"]);
   c.ok(json!({"cmd": "wait_idle"}));
   let stats = c.ok(json!({"cmd": "stats", "reset": true}));
+  assert_eq!(stats["inputs"], 2, "{stats}");
+  assert_eq!(stats["input_to_present_ms"]["n"], 2, "{stats}");
   assert!(
     stats["frame_ms"]["n"].as_u64().unwrap_or(0) > 0,
     "frames to clear: {stats}"
   );
   let stats = c.ok(json!({"cmd": "stats"}));
   assert_eq!(stats["frame_ms"]["n"], 0, "reset cleared the samples: {stats}");
+  assert_eq!(stats["inputs"], 0, "{stats}");
+  assert_eq!(stats["input_to_present_ms"]["n"], 0, "{stats}");
   assert_eq!(quit(app, c, &notebook), before);
 }
 
@@ -734,6 +746,7 @@ fn cancelled_touch_pan_does_not_fling() {
   pen_stroke(&mut c, json!({}));
   c.ok(json!({"cmd": "wait_idle"}));
   for samples in [json!([{"x": 500, "y": 100, "t_ms": 1100}]), json!([])] {
+    c.ok(json!({"cmd": "stats", "reset": true}));
     let s = state(&mut c);
     let (cx, cy) = (
       s["size_px"][0].as_f64().unwrap() / 2.0,
@@ -751,6 +764,9 @@ fn cancelled_touch_pan_does_not_fling() {
     c.ok(cancel);
     let after = state(&mut c);
     assert_eq!(after["animating"], false, "a cancel never flings: {after}");
+    c.ok(json!({"cmd": "wait_idle"}));
+    let stats = c.ok(json!({"cmd": "stats"}));
+    assert_eq!(stats["inputs"], 12, "one input per touch move: {stats}");
   }
   assert_eq!(quit(app, c, &notebook), before + 1);
 }

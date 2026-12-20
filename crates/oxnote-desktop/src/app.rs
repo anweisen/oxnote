@@ -860,6 +860,7 @@ impl Viewer {
         self.drag = None;
         return;
       }
+      self.mark_input();
       let s = window.scale_factor();
       self.nav.pan(
         &mut self.view,
@@ -919,6 +920,7 @@ impl Viewer {
     window: &Window,
     cx: &mut Context<Self>,
   ) {
+    self.mark_input();
     let anchor = oxnote_core::Point::new(at.0, at.1);
     let mut d = delta.pixel_delta(px(40.0));
     match delta {
@@ -945,6 +947,7 @@ impl Viewer {
   /// A pan by (`dx`, `dy`) pixels, then a zoom by `factor` at `at`, from a drag or a touch gesture; a one-finger
   /// touch pan (`touch_ms`, its input time) may fling when the finger lifts.
   fn view_input(&mut self, dx: f32, dy: f32, factor: f32, at: (f32, f32), touch_ms: Option<f64>) {
+    self.mark_input();
     match touch_ms {
       Some(t) if factor == 1.0 => self.nav.touch_pan(&mut self.view, dx, dy, t),
       _ => {
@@ -1042,6 +1045,9 @@ impl Viewer {
       }
       PenEvent::Release { t_ms } => {
         self.nav.release(t_ms);
+        if self.nav.animating() {
+          self.mark_input();
+        }
         cx.notify();
       }
       PenEvent::Contact => self.nav.stop(),
@@ -1849,6 +1855,7 @@ impl Render for Viewer {
                 this.wheel(e.delta, at, m.control || m.platform, m.shift, window, cx);
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
+                this.mark_input();
                 let at = this.to_canvas(e.position, window);
                 this
                   .nav

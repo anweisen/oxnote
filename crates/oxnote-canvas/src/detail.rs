@@ -12,10 +12,11 @@ pub const DETAIL_TOLERANCE_PT: [f32; 2] = [2.0, 8.0];
 /// Tiled pages also keep a finer approximation between full detail and level 1. Keep the existing
 /// level numbers and simplification chain for distant views and missing tiles.
 pub const MOTION_LEVEL: usize = DETAIL_TOLERANCE_PT.len() + 1;
-pub const MOTION_TOLERANCE_PT: f32 = 0.5;
+// Cover 70% zoom at 125% display scaling (1.17 px/pt), keeping full detail at 100% on 1x.
+pub const MOTION_TOLERANCE_PT: f32 = 0.4;
 pub const LEVELS: usize = MOTION_LEVEL + 1;
 /// Largest on-screen deviation of a coarse level, in pixels.
-const MAX_ERROR_PX: f32 = 0.5;
+pub(crate) const MAX_ERROR_PX: f32 = 0.5;
 
 /// The coarsest level whose tolerance shows as at most half a pixel at `px_per_pt`; 0 (full detail) when none does.
 pub fn level_for(px_per_pt: f32) -> usize {
@@ -180,7 +181,7 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
 }
 
 /// Keep both endpoints even for short marks, splitting at pressure extrema before simplifying geometry.
-pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, out: &mut Vec<InkPoint>) {
+pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32, out: &mut Vec<InkPoint>) {
   out.clear();
   if points.len() == 0 {
     return;
@@ -214,7 +215,7 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, out: &mut Vec<
       }
     }
     spans.push((0, end));
-    simplify_spans(points, spans, MOTION_TOLERANCE_PT.powi(2), pressure, out);
+    simplify_spans(points, spans, tolerance.powi(2), pressure, out);
   });
 }
 
@@ -306,12 +307,24 @@ mod tests {
   }
 
   #[test]
+  fn motion_at_70_percent_on_fractional_displays_stays_within_half_a_pixel() {
+    let k = crate::view::PX_PER_PT * 1.25 * 0.70;
+    assert_eq!(level_for(k), MOTION_LEVEL);
+    assert!(MOTION_TOLERANCE_PT * k <= MAX_ERROR_PX);
+  }
+
+  #[test]
   fn motion_keeps_pressure_plateaus() {
     for peak in [1.0, 0.04] {
       let points = [(0., 0.), (1., peak), (99., peak), (100., 0.)].map(|(x, p)| InkPoint::with_pressure(x, 0., p));
       for n in [3, 4] {
         let mut out = Vec::new();
-        motion(&StrokePolyline::Slice(&points[..n]), true, &mut out);
+        motion(
+          &StrokePolyline::Slice(&points[..n]),
+          true,
+          MOTION_TOLERANCE_PT,
+          &mut out,
+        );
         assert_eq!(out, points[..n]);
       }
     }
@@ -325,9 +338,14 @@ mod tests {
       .map(|(i, p)| InkPoint::with_pressure(i as f32 * 0.05, 0.0, p))
       .collect();
     let mut out = Vec::new();
-    motion(&StrokePolyline::Slice(&points[..1]), true, &mut out);
+    motion(
+      &StrokePolyline::Slice(&points[..1]),
+      true,
+      MOTION_TOLERANCE_PT,
+      &mut out,
+    );
     assert_eq!(out, points[..1]);
-    motion(&StrokePolyline::Slice(&points), true, &mut out);
+    motion(&StrokePolyline::Slice(&points), true, MOTION_TOLERANCE_PT, &mut out);
     assert_eq!(out, [points[0], points[2], points[4], points[5]]);
   }
 
@@ -335,7 +353,8 @@ mod tests {
   fn level_for_picks_the_coarsest_level_under_half_a_pixel() {
     for (k, level) in [
       (1.333, 0),
-      (1.001, 0),
+      (1.251, 0),
+      (1.25, MOTION_LEVEL),
       (1.0, MOTION_LEVEL),
       (0.333, MOTION_LEVEL),
       (0.25, 1),
@@ -384,7 +403,7 @@ mod tests {
         .chain([(MOTION_TOLERANCE_PT, false)])
       {
         if tolerance == MOTION_TOLERANCE_PT {
-          motion(&StrokePolyline::Slice(&points), true, &mut out);
+          motion(&StrokePolyline::Slice(&points), true, MOTION_TOLERANCE_PT, &mut out);
         } else if chained {
           coarsen(&points[..], &finer[..], DETAIL_TOLERANCE_PT[0], tolerance, &mut out);
         } else {

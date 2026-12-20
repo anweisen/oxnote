@@ -33,7 +33,7 @@ pub struct Automation {
   inking: bool,
   frame_ms: Samples,
   input_ms: Samples,
-  /// The first automation input not yet painted.
+  /// Oldest pending input, measured from handling to host paint return. Excludes native queue and scanout.
   input_at: Option<Instant>,
   inputs: u64,
 }
@@ -51,6 +51,11 @@ impl Automation {
       input_at: None,
       inputs: 0,
     }
+  }
+
+  fn input(&mut self) {
+    self.inputs += 1;
+    self.input_at.get_or_insert_with(Instant::now);
   }
 
   /// A paint rendered the canvas in `took`.
@@ -115,6 +120,12 @@ fn summary(s: &Samples) -> Value {
 }
 
 impl Viewer {
+  pub(super) fn mark_input(&mut self) {
+    if let Some(a) = &mut self.automation {
+      a.input();
+    }
+  }
+
   /// Runs every queued request; false once the channel is gone (the app shut down).
   fn poll_automation(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
     loop {
@@ -409,13 +420,14 @@ impl Viewer {
           }
           _ => {}
         }
-        if events.is_empty() { "not_routed" } else { "pointer" }
+        if events.is_empty() {
+          "not_routed"
+        } else {
+          a.input();
+          "pointer"
+        }
       }
     };
-    if !events.is_empty() {
-      a.inputs += 1;
-      a.input_at.get_or_insert_with(Instant::now);
-    }
     if let Some((dx, dy, factor, at)) = mouse_view {
       self.view_input(dx, dy, factor, at, None);
       cx.notify();

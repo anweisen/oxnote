@@ -3881,11 +3881,18 @@ fn thin_ink_at_motion_threshold_keeps_coverage_and_contrast() {
   let (p, _, _) = thin_stroke_page();
   let mut canvas = tiled_canvas(&gpu, 1);
   canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
-  for (scale, zoom) in [(1.0, 0.3), (2.0, 0.35), (1.0, 0.75), (2.0, 0.375)] {
+  for (scale, zoom) in [
+    (1.0, 0.3),
+    (2.0, 0.35),
+    (1.0, 0.75),
+    (2.0, 0.375),
+    (1.25, 0.70),
+    (1.25, 0.75),
+  ] {
     let v = View {
       zoom,
       origin: Point::new(0.0, 60.0),
-      ..View::new((1640, 80), scale)
+      ..View::new((2050, 100), scale)
     };
     canvas.set_detail_level(None);
     let auto = render_to_rgba(d, q, &mut canvas, &v);
@@ -3973,5 +3980,57 @@ fn over_budget_motion_uses_visible_full_detail_tiles() {
   assert!(canvas.ink_tiles_resident() > 0);
   for x in 5..395 {
     assert!((0..20).any(|y| ink_alpha(&rgba, 400, x, y) > 0.0));
+  }
+}
+
+#[test]
+fn tighter_motion_level_over_budget_preserves_the_previous_zoom_range() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  for cheap_prefix in [0, 256] {
+    // Every pressure extremum starts another two-segment arch. The 0.45 pt rise
+    // doubles the instance count at 0.4 pt, exceeding 16 MiB. A straight prefix
+    // hides the overflow from the initial estimate.
+    let strokes = (0..400 + cheap_prefix)
+      .map(|i| {
+        stroke(
+          InkTool::Pen,
+          Color::BLACK,
+          1.0,
+          (0..=1000)
+            .map(|j| {
+              let y = 20.0 + i as f32 * 25.0;
+              if i < cheap_prefix {
+                return InkPoint::new(j as f32, y);
+              }
+              InkPoint::with_pressure(j as f32, y + 0.45 * (j % 2) as f32, [0.5, 0.51, 0.52, 0.51][j % 4])
+            })
+            .collect(),
+        )
+      })
+      .collect();
+    let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+    let mut canvas = tiled_canvas(&gpu, 1);
+    canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
+    for (zoom, level) in [
+      (0.3, oxnote_canvas::detail::MOTION_LEVEL),
+      (0.59, oxnote_canvas::detail::MOTION_LEVEL),
+      (0.7, 0),
+    ] {
+      let v = View {
+        zoom,
+        ..View::new((400, 40), 1.25)
+      };
+      let rgba = render_to_rgba(d, q, &mut canvas, &v);
+      assert_eq!(
+        canvas.shape_stats().level,
+        level,
+        "{zoom} {} {cheap_prefix}",
+        v.px_per_pt()
+      );
+      for x in 5..395 {
+        assert!((0..40).any(|y| ink_alpha(&rgba, 400, x, y) > 0.0));
+      }
+    }
   }
 }

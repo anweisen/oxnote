@@ -99,7 +99,12 @@ pass/fail per line plus measured MB and ms numbers; no screenshots or names of p
   blank frames once thumbnails load.
 - **W3 P2 105-page walk + scroll & fling smoothness (after Task 7 & 9).** Walk all 105 pages of P2, then rapidly scroll
   with wheel and touch-fling up and down across page #83 and page #104. Record: peak MB during walk, steady MB after
-  walk, and visual smoothness (any stutters or empty holes). Also run
+  walk, and visual smoothness (any stutters or empty holes). For M14-4 repeat on the affected dense import
+  at absolute 30 %, 60 %, 70 % and 100 % zoom. Record display scaling and input device. Compare the first
+  pass and repeat passes with OneNote. Measure the delay from input to visible motion separately from frame
+  duration, including any movement after a middle drag stops. With `--automation`, reset `stats` before
+  each pass. Compare `frame_ms` and `input_to_present_ms`. The latter measures from the oldest pending
+  input handler to host paint return, excluding time in the native event queue and display scanout. Also run
   `cargo test --release -p oxnote-desktop --test automation memory_and_scroll_full -- --ignored --nocapture`.
   Expected: steady MB after walk under **300 MB** (target ~210 - 265 MB vs 2,772 - 3,106 MB baseline), smooth 60+ fps
   scrolling/flinging (`<= 16.7 ms p99`) with zero holes.
