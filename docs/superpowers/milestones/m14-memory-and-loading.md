@@ -8,7 +8,7 @@ Plan: [2026-12-17-m14-memory-and-loading.md](../plans/2026-12-17-m14-memory-and-
 
 ### M14-1 Memory budget: load what is visible, keep what is cheap
 
-Status: in progress.
+Status: needs check (Windows W1–W5).
 
 Report (user, Windows, 2026-12-05): opening the P2 notebook (one section, 105 pages, 464 assets) took the desktop app
 above 1 GB of RAM; OneNote stays around 300 MB with several notebooks open.
@@ -132,10 +132,12 @@ On Intel Vulkan, three release `--memory` runs measured scroll p99 of 4.32–5.6
 Across the plain and curve variants of `--synthetic-large`, the highest mean frame times were 5.97 ms
 for the full page, 5.24 ms at 100 % and 0.61 ms while writing.
 
-The 24-page release desktop walk under Xvfb with Intel Vulkan retained three pages, 13.02 MiB of
-store data and 485.3 MiB process RSS at rest. The second open took 192 ms. The relative latency check
-passed, but the desktop readback path missed the 16.7 ms target (35.60 ms scroll and 34.77 ms fling p99).
-Keep this open separately from the standalone canvas result and measure the native Windows path.
+The 24-page release desktop walk under Xvfb with Intel Vulkan initially missed the 16.7 ms target.
+Copying mapped pixels to the CPU took 18.88 ms on average. Splitting large copies across up to eight
+threads on Linux with integrated Intel Vulkan brought scroll p99 from 35.60 to 8.39 ms and fling p99
+from 34.77 to 8.14 ms. This adapter check also includes devices with cached mappings. The second open
+took 144 ms. At rest the process retained three pages, 13.02 MiB of store data and 494.3 MiB RSS
+(197.4 MiB empty). The native Windows path and the 300 MB target on P1 and P2 still need verification.
 
 ### M14-2 Text typed just before closing the window or opening another notebook is lost
 

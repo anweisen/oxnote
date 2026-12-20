@@ -174,6 +174,8 @@ struct Added {
 }
 
 struct Readback {
+  #[cfg(target_os = "linux")]
+  workers: usize,
   texture: wgpu::Texture,
   buffer: wgpu::Buffer,
   size: (u32, u32),
@@ -1218,6 +1220,92 @@ pub fn render_step_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &
   readback(device, queue, canvas, view)
 }
 
+// Some integrated Intel Vulkan adapters expose no coherent, cached memory type. Reading the
+// resulting uncached mapping serially can take longer than the entire frame budget.
+#[cfg(target_os = "linux")]
+fn readback_workers(device: &wgpu::Device, bytes: usize) -> usize {
+  if bytes >= 1024 * 1024 {
+    let info = device.adapter_info();
+    if info.backend == wgpu::Backend::Vulkan
+      && info.vendor == 0x8086
+      && info.device_type == wgpu::DeviceType::IntegratedGpu
+    {
+      return std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    }
+  }
+  1
+}
+
+#[cfg(target_os = "linux")]
+fn copy_rows(src: &[u8], stride: usize, dst: &mut [u8], width: usize, workers: usize) {
+  let copy = |src: &[u8], dst: &mut [u8]| {
+    for (from, to) in src.chunks_exact(stride).zip(dst.chunks_exact_mut(width)) {
+      to.copy_from_slice(&from[..width]);
+    }
+  };
+  if workers <= 1 || dst.is_empty() {
+    return copy(src, dst);
+  }
+  let rows = (dst.len() / width).div_ceil(workers);
+  let copied = std::thread::scope(|scope| {
+    let mut chunks = src.chunks(rows * stride).zip(dst.chunks_mut(rows * width));
+    let first = chunks.next();
+    for (from, to) in chunks {
+      if std::thread::Builder::new()
+        .spawn_scoped(scope, move || copy(from, to))
+        .is_err()
+      {
+        return false;
+      }
+    }
+    if let Some((from, to)) = first {
+      copy(from, to);
+    }
+    true
+  });
+  if !copied {
+    copy(src, dst);
+  }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readback_preserves_rows_across_worker_boundaries() {
+  let src: Vec<_> = (0..13 * 16).map(|i| i as u8).collect();
+  for width in [12, 16] {
+    let expected: Vec<_> = src
+      .as_chunks::<16>()
+      .0
+      .iter()
+      .flat_map(|row| &row[..width])
+      .copied()
+      .collect();
+    for workers in [1, 2, 8, 16] {
+      let mut dst = vec![0; expected.len()];
+      copy_rows(&src, 16, &mut dst, width, workers);
+      assert_eq!(dst, expected);
+    }
+  }
+}
+
+impl Readback {
+  fn pixels(&self, data: &[u8]) -> Vec<u8> {
+    let width = self.size.0 as usize * 4;
+    let len = width * self.size.1 as usize;
+    #[cfg(target_os = "linux")]
+    if self.workers > 1 {
+      let mut out = vec![0; len];
+      copy_rows(data, self.row as usize, &mut out, width, self.workers);
+      return out;
+    }
+    let mut out = Vec::with_capacity(len);
+    for row in data.chunks_exact(self.row as usize) {
+      out.extend_from_slice(&row[..width]);
+    }
+    out
+  }
+}
+
 fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
   use wgpu::TextureFormat as F;
   let format = canvas.format();
@@ -1254,6 +1342,8 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
       mapped_at_creation: false,
     });
     canvas.readback = Some(Readback {
+      #[cfg(target_os = "linux")]
+      workers: readback_workers(device, w as usize * h as usize * 4),
       texture,
       buffer,
       size: (w, h),
@@ -1284,14 +1374,7 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
   let slice = buffer.slice(..);
   slice.map_async(wgpu::MapMode::Read, |_| {});
   let _ = device.poll(wgpu::PollType::wait_indefinitely());
-  let mut out = Vec::with_capacity((w * h * 4) as usize);
-  {
-    let data = slice.get_mapped_range().expect("readback buffer mapped");
-    for y in 0..h {
-      let start = (y * row) as usize;
-      out.extend_from_slice(&data[start..start + (w * 4) as usize]);
-    }
-  }
+  let mut out = rb.pixels(&slice.get_mapped_range().expect("readback buffer mapped"));
   buffer.unmap();
   canvas.readback = Some(rb);
   if bgra {

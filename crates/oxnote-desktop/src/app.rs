@@ -248,11 +248,6 @@ impl Viewer {
     };
     let index = editor.index();
     let pages = tree::pages(&index);
-    if let Some(a) = &mut self.automation {
-      a.opened(crate::automation::protocol::Response::ok_with(
-        serde_json::json!({"pages": pages.len(), "warnings": loaded.warnings.len()}),
-      ));
-    }
     self.status = format!(
       "{} pages, {} warnings, loaded in {} ms",
       pages.len(),
@@ -300,6 +295,12 @@ impl Viewer {
     self.update_sync();
     self.select(first, cx);
     self.watch_folder(cx);
+    // The client may read the previous notebook's snapshot as soon as open returns.
+    if let Some(a) = &mut self.automation {
+      a.opened(crate::automation::protocol::Response::ok_with(
+        serde_json::json!({"pages": pages.len(), "warnings": loaded.warnings.len()}),
+      ));
+    }
   }
 
   /// Shows `page` once it is prepared; the current page stays visible until then.

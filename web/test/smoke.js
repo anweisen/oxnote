@@ -1216,16 +1216,18 @@ server.listen(0, async () => {
     // a pen seen: one finger pans from now on
     await mouse(fc, "mouseMoved", fx, fy, { pointerType: "pen", buttons: 0, button: "none" });
     await flingPage.waitForTimeout(400);
-    const finger = (type, points) =>
-      fc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    const finger = (type, points, timestamp) =>
+      fc.send("Input.dispatchTouchEvent", { type, timestamp, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
     const flick = async (endType = "touchEnd") => {
-      await finger("touchStart", [[fx, fy + 108]]);
-      for (let i = 1; i < 18; i++) {
-        await finger("touchMove", [[fx, fy + 108 - i * 12]]);
-        await flingPage.waitForTimeout(8);
+      // CDP timestamps are epoch seconds. Keep several moves in the 100 ms velocity window and lift
+      // within 50 ms of the last move even when Chromium takes longer to deliver the events.
+      const start = Date.now();
+      const at = (i) => (start + i * 20) / 1000;
+      await finger("touchStart", [[fx, fy + 108]], at(0));
+      for (let i = 1; i <= 18; i++) {
+        await finger("touchMove", [[fx, fy + 108 - i * 12]], at(i));
       }
-      // send the last move and lift back-to-back so a slow frame cannot open a > 50 ms stale gap before touchEnd
-      await Promise.all([finger("touchMove", [[fx, fy + 108 - 18 * 12]]), finger(endType, [])]);
+      await finger(endType, [], at(19));
       return Date.now();
     };
     const ended = await flick();
