@@ -218,6 +218,7 @@ pub struct StrokeShapes {
 /// Expands strokes at every level of detail the way `Scene::build` does, reusing its buffers.
 #[derive(Default)]
 pub struct StrokeLevels {
+  pub motion: bool,
   curve: Vec<oxnote_core::InkPoint>,
   simple: [Vec<oxnote_core::InkPoint>; LEVELS],
   /// Instances per level from the last [`Self::expand`], each linked as one stroke; highlighters only at level 0 and
@@ -228,7 +229,7 @@ pub struct StrokeLevels {
 impl StrokeLevels {
   /// `stroke` moved by `offset` into `out`: full detail, and with `coarse` the simplified levels.
   pub fn expand(&mut self, stroke: &oxnote_core::Stroke, offset: Point, coarse: bool) {
-    let Self { curve, simple, out } = self;
+    let Self { curve, simple, out, .. } = self;
     out.iter_mut().for_each(Vec::clear);
     let points = shape::stroke_polyline(stroke, curve);
     shape::expand_polyline(stroke, points, offset, &mut out[0]);
@@ -239,7 +240,13 @@ impl StrokeLevels {
     if !coarse {
       return;
     }
-    for level in 1..LEVELS {
+    if self.motion {
+      let level = detail::MOTION_LEVEL;
+      detail::motion(&points, stroke.has_pressure(), &mut simple[level]);
+      shape::expand_points(stroke, &simple[level], offset, &mut out[level]);
+      crate::owners::link_strokes(&mut out[level]);
+    }
+    for level in 1..detail::MOTION_LEVEL {
       // each level from the one before: the same result bound, over far fewer points
       let [.., finer, coarse] = &mut simple[..=level] else {
         unreachable!()
@@ -309,6 +316,9 @@ fn resolve(
   out.insert(block.id, p);
   p
 }
+
+// An optional, always resident level. Fall back to the original tile path when it cannot fit.
+const MOTION_SHAPES: usize = 16 * 1024 * 1024 / size_of::<Shape>();
 
 impl Scene {
   /// The caret before character `offset` of top-level paragraph `item` of text block `block`, as a zero-width line in
@@ -462,7 +472,7 @@ impl Scene {
     b.scene.background = page.background.clone();
     b.header(page, header_date);
     // a page of ink is mostly segments: one allocation instead of doubling a buffer of 100 MB and more
-    let segments: usize = page
+    let strokes = page
       .blocks
       .iter()
       .filter_map(|b| match &b.content {
@@ -470,10 +480,23 @@ impl Scene {
         _ => None,
       })
       .flatten()
-      .filter(|s| s.tool != InkTool::Highlighter)
-      .map(|s| s.points.len().max(2) - 1)
-      .sum();
+      .filter(|s| s.tool != InkTool::Highlighter);
+    let segments: usize = strokes.clone().map(|s| s.points.len().max(2) - 1).sum();
     b.tiled = segments > ink_tile_threshold;
+    if b.tiled {
+      // Avoid building an entire extra buffer only to discard it on pages with poorly compressible ink.
+      let mut sample = 0;
+      let mut kept = 0;
+      let mut curve = Vec::new();
+      let mut simple = Vec::new();
+      for stroke in strokes.take(256) {
+        let line = shape::stroke_polyline(stroke, &mut curve);
+        detail::motion(&line, stroke.has_pressure(), &mut simple);
+        sample += stroke.points.len().max(2) - 1;
+        kept += simple.len().max(2) - 1;
+      }
+      b.levels.motion = kept as f64 * segments as f64 <= MOTION_SHAPES as f64 * sample as f64;
+    }
     if !b.tiled {
       b.scene.shapes[0].reserve(segments);
     }
@@ -485,11 +508,18 @@ impl Scene {
     }
     let scene = &mut b.scene;
     scene.ink.finish();
+    if b.tiled && (!b.levels.motion || scene.shapes[detail::MOTION_LEVEL].len() > MOTION_SHAPES) {
+      scene.shapes[detail::MOTION_LEVEL] = Vec::new();
+      for stroke in scene.strokes.values_mut() {
+        stroke.ranges[detail::MOTION_LEVEL] = 0..0;
+      }
+    }
     scene.runs = std::array::from_fn(|level| {
       scene
         .cmds
         .iter()
         .map(|cmd| match cmd {
+          _ if scene.shapes[level].is_empty() => Vec::new(),
           Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
           Cmd::InkTiles(i) if level > 0 => shape_runs(&scene.shapes[level], scene.ink.layers[*i].coarse[level].clone()),
           _ => Vec::new(),
@@ -658,6 +688,10 @@ impl Builder<'_> {
         ranges[0] = start..self.scene.highlighter.len() as u32;
       } else if self.tiled {
         let layer = self.ink_layer();
+        if self.scene.shapes[detail::MOTION_LEVEL].len() + lv.out[detail::MOTION_LEVEL].len() > MOTION_SHAPES {
+          lv.motion = false;
+          lv.out[detail::MOTION_LEVEL].clear();
+        }
         for (level, range) in ranges.iter_mut().enumerate().skip(1) {
           let shapes = &mut self.scene.shapes[level];
           let start = shapes.len() as u32;
@@ -1737,7 +1771,7 @@ mod tests {
       &Notebook::new("t"),
     );
     assert_eq!((scene.shapes[0].len(), scene.highlighter.len()), (1, 1));
-    assert_eq!(scene.cmds, vec![Cmd::Shapes([0..1, 0..1, 0..1])]);
+    assert_eq!(scene.cmds, vec![Cmd::Shapes([0..1, 0..1, 0..1, 0..0])]);
     assert_eq!(scene.bounds, Some(Rect::new(15.0, 15.0, 60.0, 36.0)));
   }
 
@@ -1765,7 +1799,7 @@ mod tests {
       r(0),
       StrokeShapes {
         highlighter: false,
-        ranges: [0..3, 0..1, 0..1],
+        ranges: [0..3, 0..1, 0..1, 0..0],
         tile: None,
       }
     );
@@ -1773,7 +1807,7 @@ mod tests {
       r(1),
       StrokeShapes {
         highlighter: true,
-        ranges: [0..2, 0..0, 0..0],
+        ranges: [0..2, 0..0, 0..0, 0..0],
         tile: None,
       }
     );
@@ -1781,7 +1815,7 @@ mod tests {
       r(2),
       StrokeShapes {
         highlighter: false,
-        ranges: [3..4, 1..2, 1..2],
+        ranges: [3..4, 1..2, 1..2, 0..0],
         tile: None,
       }
     );
@@ -1903,6 +1937,35 @@ mod tests {
         "level {level}: {} of {} ink shapes",
         count(level),
         count(0)
+      );
+    }
+  }
+
+  #[test]
+  fn motion_level_is_bounded_on_dense_pressure_changes() {
+    // Also cover a cheap sample followed by too much detailed ink to fit the level.
+    for prefix in [0, 256] {
+      let strokes = (0..400 + prefix)
+        .map(|index| Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Pen,
+          color: Color::BLACK,
+          width: 2.,
+          fit_to_curve: false,
+          points: (0..1000)
+            .map(|i| InkPoint::with_pressure(i as f32, 0., if index < prefix { 1.0 } else { (i % 2) as f32 }))
+            .collect(),
+        })
+        .collect();
+      let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+      let scene = build(&p, &Notebook::new("t"));
+      assert!(!scene.ink.tiles.is_empty());
+      assert!(scene.shapes[detail::MOTION_LEVEL].is_empty());
+      assert!(
+        scene
+          .strokes
+          .values()
+          .all(|s| s.ranges[detail::MOTION_LEVEL].is_empty())
       );
     }
   }

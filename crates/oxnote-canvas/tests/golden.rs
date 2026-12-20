@@ -3064,7 +3064,12 @@ fn unlift_restore_matches_after_cpu_shapes_dropped() {
     let mut canvas = tiled_canvas(&gpu, threshold);
     canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
     assert_eq!(canvas.cpu_shape_bytes(), 0);
-    for (zoom, origin) in [(1.0, Point::ZERO), (4.0, Point::new(40.0, 75.0)), (0.03, Point::ZERO)] {
+    for (zoom, origin) in [
+      (1.0, Point::ZERO),
+      (4.0, Point::new(40.0, 75.0)),
+      (0.3, Point::ZERO),
+      (0.03, Point::ZERO),
+    ] {
       let v = View { zoom, origin, ..a };
       let before = render_to_rgba(d, q, &mut canvas, &v);
       let lifted: Vec<_> = content.strokes[1..4]
@@ -3867,4 +3872,106 @@ fn unsized_image_waits_for_its_bytes() {
   assert_eq!(canvas.images_waiting_for_size(), vec![nb.assets[&png].hash]);
   canvas.set_page(d, q, &p, &nb, &store);
   assert!(canvas.images_waiting_for_size().is_empty());
+}
+
+#[test]
+fn thin_ink_at_motion_threshold_keeps_coverage_and_contrast() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (p, _, _) = thin_stroke_page();
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
+  for (scale, zoom) in [(1.0, 0.3), (2.0, 0.35), (1.0, 0.75), (2.0, 0.375)] {
+    let v = View {
+      zoom,
+      origin: Point::new(0.0, 60.0),
+      ..View::new((1640, 80), scale)
+    };
+    canvas.set_detail_level(None);
+    let auto = render_to_rgba(d, q, &mut canvas, &v);
+    let stats = canvas.shape_stats();
+    assert_eq!(stats.level, oxnote_canvas::detail::MOTION_LEVEL);
+    assert_eq!(stats.tile_upload_bytes, 0);
+    canvas.set_detail_level(Some(0));
+    let full = render_to_rgba(d, q, &mut canvas, &v);
+    assert!(canvas.shape_stats().instances > stats.instances * 4);
+    let coverage = |pixels: &[u8]| {
+      let mut edges = 0;
+      let mut darkness = 0.0;
+      for x in (60.0 * v.px_per_pt()) as u32..(1580.0 * v.px_per_pt()) as u32 {
+        let mut column = 0.0;
+        for y in 0..v.size_px.1 {
+          let alpha = ink_alpha(pixels, v.size_px.0, x, y);
+          column += alpha;
+          edges += u32::from(alpha > 0.03);
+        }
+        assert!(column > 0.0, "missing ink at {x}");
+        darkness += column;
+      }
+      (edges as f32, darkness)
+    };
+    let (a, b) = coverage(&auto);
+    let (c, e) = coverage(&full);
+    eprintln!("scale {scale} zoom {zoom}: covered pixels {a}/{c}, darkness {b}/{e}");
+    assert!((a / c - 1.0).abs() < 0.05 && (b / e - 1.0).abs() < 0.02);
+  }
+}
+
+#[test]
+fn thin_pressure_ramp_keeps_local_darkness() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let points = (0..=100)
+    .map(|i| InkPoint::with_pressure(25.0 + i as f32 * 10.0, 51.25, i as f32 / 100.0))
+    .collect();
+  let ink = InkContent {
+    strokes: vec![stroke(InkTool::Pen, Color::BLACK, 1.0, points)],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
+  let v = View {
+    zoom: 0.3,
+    ..View::new((420, 40), 1.0)
+  };
+  let auto = render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.shape_stats().level, oxnote_canvas::detail::MOTION_LEVEL);
+  canvas.set_detail_level(Some(0));
+  let full = render_to_rgba(d, q, &mut canvas, &v);
+  for x in 15..405 {
+    let darkness = |buf: &[u8]| (0..40).map(|y| ink_alpha(buf, 420, x, y)).sum::<f32>();
+    let (a, b) = (darkness(&auto), darkness(&full));
+    assert!(b > 0.0 && (a / b - 1.0).abs() < 0.1, "column {x}: {a}/{b}");
+  }
+}
+
+#[test]
+fn over_budget_motion_uses_visible_full_detail_tiles() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let strokes = (0..400)
+    .map(|i| {
+      stroke(
+        InkTool::Pen,
+        Color::BLACK,
+        1.0,
+        (0..1000)
+          .map(|j| InkPoint::with_pressure(j as f32, 20.0 + i as f32 * 1024.0, (j % 2) as f32))
+          .collect(),
+      )
+    })
+    .collect();
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
+  let v = View {
+    zoom: 0.3,
+    ..View::new((400, 20), 1.0)
+  };
+  let rgba = render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.shape_stats().level, 0);
+  assert!(canvas.ink_tiles_resident() > 0);
+  for x in 5..395 {
+    assert!((0..20).any(|y| ink_alpha(&rgba, 400, x, y) > 0.0));
+  }
 }

@@ -476,10 +476,15 @@ impl Viewer {
     let host = self.host.name();
     let page_switch_ms = self.last_switch_ms;
     let store = self.doc.as_ref().and_then(|d| d.editor.store());
+    let store_cache_warm = store.is_some_and(|s| s.cache_warm());
     let store_loaded_pages = store.map_or(0, |s| s.loaded_page_count());
     let store_cached_bytes = store.map_or(0, |s| s.cached_page_bytes() as u64);
     let (mut pdf_cache_bytes, mut image_cache_bytes, mut ink_gpu_bytes) = (0u64, 0u64, 0u64);
-    self.host.with_canvas(&mut |_, _, canvas| {
+    let mut ink_tile_gpu_bytes = 0;
+    let mut software_adapter = None;
+    self.host.with_canvas(&mut |device, _, canvas| {
+      software_adapter = Some(device.adapter_info().device_type == wgpu::DeviceType::Cpu);
+      ink_tile_gpu_bytes = canvas.ink_tile_gpu_bytes();
       pdf_cache_bytes = canvas.pdf_cache_bytes();
       image_cache_bytes = canvas.image_cache_bytes();
       ink_gpu_bytes = canvas.ink_gpu_bytes();
@@ -490,6 +495,7 @@ impl Viewer {
     };
     let stats = json!({
       "host": host,
+      "software_adapter": software_adapter,
       "frame_ms": summary(&a.frame_ms),
       "input_to_present_ms": summary(&a.input_ms),
       "inputs": a.inputs,
@@ -499,11 +505,13 @@ impl Viewer {
         "rss_bytes": proc_mem.map(|m| m.rss_bytes),
         "hwm_bytes": proc_mem.map(|m| m.hwm_bytes),
         "private_bytes": proc_mem.and_then(|m| m.private_bytes),
+        "store_cache_warm": store_cache_warm,
         "store_loaded_pages": store_loaded_pages,
         "store_cached_bytes": store_cached_bytes,
         "pdf_cache_bytes": pdf_cache_bytes,
         "image_cache_bytes": image_cache_bytes,
         "ink_gpu_bytes": ink_gpu_bytes,
+        "ink_tile_gpu_bytes": ink_tile_gpu_bytes,
       },
     });
     if reset {

@@ -28,6 +28,8 @@ mod storage;
 mod store;
 pub mod text;
 
+#[cfg(feature = "fuzzing")]
+pub use cache_codec::fuzz_cache_payload;
 pub use import::{into_ops, into_page_op_batches, ops_for_notebook};
 pub use key::{KeyError, key_between, keys_between};
 pub use op::{Envelope, Op, OrderKey, Patch};

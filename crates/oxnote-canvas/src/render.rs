@@ -31,7 +31,31 @@ struct Uniforms {
   _pad: [f32; 2],
 }
 
+/// Page shape draws in the last frame. Excludes overlays and the separate highlighter pass.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShapeStats {
+  pub level: usize,
+  pub draws: u32,
+  pub instances: u64,
+  pub fallback_instances: u64,
+  pub tile_upload_bytes: u64,
+}
+
+impl ShapeStats {
+  fn draw(
+    &mut self,
+    pass: &mut wgpu::RenderPass<'_>,
+    buffer: &wgpu::Buffer,
+    windows: Option<&owners::Windows>,
+    range: std::ops::Range<u32>,
+  ) {
+    self.instances += range.len() as u64;
+    self.draws += owners::draw(pass, buffer, windows, range);
+  }
+}
+
 pub struct Renderer {
+  pub shape_stats: ShapeStats,
   format: wgpu::TextureFormat,
   uniforms: wgpu::Buffer,
   uniform_group: wgpu::BindGroup,
@@ -222,6 +246,7 @@ struct LevelGpu {
 
 /// Static per-page data, uploaded on `set_page`.
 struct PageGpu {
+  motion: bool,
   /// Ink and other shapes per level of detail.
   levels: [LevelGpu; LEVELS],
   /// Highlighter ink, full detail only.
@@ -660,6 +685,7 @@ impl Renderer {
       generation: 0,
       page_renders: 0,
       owners,
+      shape_stats: ShapeStats::default(),
       forced_level: None,
       layer: None,
       atlas,
@@ -709,8 +735,15 @@ impl Renderer {
         })
       })
     };
+    let motion = !scene.ink.tiles.is_empty()
+      && !scene.shapes[detail::MOTION_LEVEL].is_empty()
+      && size_of_val(scene.shapes[detail::MOTION_LEVEL].as_slice()) as u64 <= device.limits().max_buffer_size;
     let levels = std::array::from_fn(|level| LevelGpu {
-      shapes: buffer(&scene.shapes[level], extra),
+      shapes: if level == detail::MOTION_LEVEL && !motion {
+        None
+      } else {
+        buffer(&scene.shapes[level], extra)
+      },
       len: scene.shapes[level].len() as u32,
       windows: None,
     });
@@ -729,6 +762,7 @@ impl Renderer {
     let textures = vec![None; decoded.len()];
     self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
+      motion,
       levels,
       highlighter: buffer(&scene.highlighter, wgpu::BufferUsages::empty()),
       highlighter_len: scene.highlighter.len() as u32,
@@ -1009,12 +1043,22 @@ impl Renderer {
     self.page.as_ref().map_or(0, |p| p.tiles.resident())
   }
 
+  /// GPU bytes of full-detail tiles, excluding permanently resident shapes.
+  pub fn ink_tile_gpu_bytes(&self) -> u64 {
+    self.page.as_ref().map_or(0, |p| p.tiles.bytes())
+  }
+
   /// The level of detail `view` draws ink at.
   fn level(&self, view: &View) -> usize {
-    self
+    let level = self
       .forced_level
       .unwrap_or_else(|| detail::level_for(view.px_per_pt()))
-      .min(LEVELS - 1)
+      .min(LEVELS - 1);
+    if level == detail::MOTION_LEVEL && !self.page.as_ref().is_some_and(|p| p.motion) {
+      0
+    } else {
+      level
+    }
   }
 
   /// Uploads full-detail tiles of `scene` in view that are missing, within the frame's budget, then evicts the least
@@ -1094,6 +1138,7 @@ impl Renderer {
     let mut shapes = Vec::new();
     for &t in &upload {
       let tile = &scene.ink.tiles[t as usize];
+      self.shape_stats.tile_upload_bytes += tile.gpu_bytes();
       tile.expand(&scene.hidden_strokes, &mut shapes);
       let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("oxnote ink tile"),
@@ -1356,6 +1401,10 @@ impl Renderer {
       0,
       bytemuck::bytes_of(&self.lifted_uniforms(uniforms)),
     );
+    self.shape_stats = ShapeStats {
+      level: self.level(view),
+      ..Default::default()
+    };
     self.ink_missing = scene.is_some_and(|s| self.upload_ink_tiles(device, s, view, prefetch));
     // a frame with coarse ink in place of a missing tile changes when the tile arrives
     let pdf_missing = pdf_missing || self.ink_missing;
@@ -1632,10 +1681,12 @@ impl Renderer {
           match scene.runs[level].get(ci).filter(|r| !r.is_empty()) {
             Some(runs) => {
               for r in visible_runs(runs, cull) {
-                owners::draw(&mut pass, buffer, gpu.windows.as_ref(), r);
+                self.shape_stats.draw(&mut pass, buffer, gpu.windows.as_ref(), r);
               }
             }
-            None => owners::draw(&mut pass, buffer, gpu.windows.as_ref(), ranges[level].clone()),
+            None => self
+              .shape_stats
+              .draw(&mut pass, buffer, gpu.windows.as_ref(), ranges[level].clone()),
           }
         }
         Cmd::InkTiles(_) if level > 0 => {
@@ -1644,7 +1695,7 @@ impl Renderer {
           pass.set_pipeline(&self.shapes);
           pass.set_bind_group(0, &self.uniform_group, &[]);
           for r in visible_runs(&scene.runs[level][ci], cull) {
-            owners::draw(&mut pass, buffer, gpu.windows.as_ref(), r);
+            self.shape_stats.draw(&mut pass, buffer, gpu.windows.as_ref(), r);
           }
         }
         Cmd::InkTiles(li) => {
@@ -1668,12 +1719,15 @@ impl Renderer {
             match source {
               Some(t) => {
                 let gpu = page.tiles.get(t).expect("resident tile");
-                owners::draw(&mut pass, &gpu.shapes, gpu.windows.as_ref(), range);
+                self
+                  .shape_stats
+                  .draw(&mut pass, &gpu.shapes, gpu.windows.as_ref(), range);
               }
               None => {
                 let coarse = &page.levels[1];
                 if let Some(buffer) = &coarse.shapes {
-                  owners::draw(&mut pass, buffer, coarse.windows.as_ref(), range);
+                  self.shape_stats.fallback_instances += range.len() as u64;
+                  self.shape_stats.draw(&mut pass, buffer, coarse.windows.as_ref(), range);
                 }
               }
             }

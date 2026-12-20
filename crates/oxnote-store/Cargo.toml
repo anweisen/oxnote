@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+fuzzing = []
+
 [dependencies]
 oxnote-core.workspace = true
 serde.workspace = true

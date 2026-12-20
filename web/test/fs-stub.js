@@ -12,7 +12,7 @@
   let root = { name: "picked", children: new Map() };
   roots.set(root.name, root);
   const written = {};
-  const fs = { seed, written, files, reset, delayMs: 0 };
+  const fs = { seed, written, files, reset, assetReads: [], delayMs: 0 };
 
   function dirHandle(node, rel) {
     return {
@@ -60,7 +60,14 @@
       name: node.name,
       async getFile() {
         if (node.fail) return new UnreadableFile(node.bytes, node.name, node.fail);
-        return new File([node.bytes], node.name);
+        const file = new File([node.bytes], node.name);
+        if (rel.startsWith("assets/")) {
+          file.arrayBuffer = () => {
+            fs.assetReads.push(rel);
+            return File.prototype.arrayBuffer.call(file);
+          };
+        }
+        return file;
       },
       async createWritable() {
         const chunks = [];

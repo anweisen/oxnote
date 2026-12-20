@@ -154,6 +154,7 @@ pub struct TileCache<T> {
   /// The host could not render these; not asked again.
   failed: HashSet<PdfTileKey>,
   requests: Vec<PdfTileRequest>,
+  nearby: Vec<PdfTileRequest>,
   /// Asked for ahead of need, after `requests`.
   prefetch: Vec<PdfTileRequest>,
 }
@@ -173,6 +174,7 @@ impl<T> Default for TileCache<T> {
       pending: HashMap::new(),
       failed: HashSet::new(),
       requests: Vec::new(),
+      nearby: Vec::new(),
       prefetch: Vec::new(),
     }
   }
@@ -182,6 +184,7 @@ impl<T> TileCache<T> {
   pub fn begin_frame(&mut self) {
     self.frame += 1;
     self.requests.clear();
+    self.nearby.clear();
     self.prefetch.clear();
   }
 
@@ -202,6 +205,19 @@ impl<T> TileCache<T> {
   /// A tile not drawn now but soon (near the view): kept if uploaded, else asked for after this frame's other tiles,
   /// only if it fits into what the budget leaves after the uploaded tiles and those asked for.
   pub fn prefetch(&mut self, request: &PdfTileRequest) {
+    self.nearby.push(*request);
+  }
+
+  // Scene order can put offscreen slots before visible ones. Reserve visible demand first.
+  fn finish_prefetch(&mut self) {
+    let mut nearby = std::mem::take(&mut self.nearby);
+    for request in nearby.drain(..) {
+      self.try_prefetch(&request);
+    }
+    self.nearby = nearby;
+  }
+
+  fn try_prefetch(&mut self, request: &PdfTileRequest) {
     let frame = self.frame;
     if let Some(t) = self.tiles.get(&request.key) {
       let kept: u64 = self
@@ -241,6 +257,7 @@ impl<T> TileCache<T> {
   /// Requests of the last frame, thumbnails first, then those near the view, each PDF's together; they count as
   /// pending until delivered or failed.
   pub fn take_requests(&mut self) -> Vec<PdfTileRequest> {
+    self.finish_prefetch();
     let mut out = std::mem::take(&mut self.requests);
     out.sort_by(|a, b| a.scale.total_cmp(&b.scale).then(a.asset.cmp(&b.asset)));
     self.prefetch.sort_by_key(|r| r.asset);
@@ -276,6 +293,7 @@ impl<T> TileCache<T> {
 
   /// Drop least recently drawn tiles until the cache fits its budget; tiles drawn this frame stay.
   pub fn evict(&mut self) {
+    self.finish_prefetch();
     if self.bytes <= self.budget {
       return;
     }
@@ -506,9 +524,10 @@ mod tests {
     cache.insert(sharp[0].key, 1, est);
     cache.insert(sharp[1].key, 2, est);
     cache.begin_frame();
+    // A thumbnail above the viewport can come first in scene order.
+    cache.prefetch(&near[0]);
     cache.want(&sharp[0]);
     cache.want(&sharp[1]);
-    cache.prefetch(&near[0]);
     cache.evict();
     assert!(cache.get(&near[0].key).is_none(), "the drawn tiles fill the budget");
     assert_eq!(cache.bytes(), 2 * est);
@@ -518,6 +537,7 @@ mod tests {
       ..Default::default()
     };
     cache.begin_frame();
+    cache.prefetch(&near[0]);
     cache.want(&sharp[0]);
     cache.want(&sharp[1]);
     assert_eq!(cache.take_requests().len(), 2);

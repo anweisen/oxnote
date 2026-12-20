@@ -455,6 +455,37 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<IndexParts, CodecError> {
   })
 }
 
+/// Exercise the three binary readers with fresh headers and checksums for every mutated payload.
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_cache_payload(payload: &[u8]) {
+  let file = |magic| {
+    let mut w = Writer::new(magic);
+    w.0.extend_from_slice(payload);
+    w.finish()
+  };
+  let bytes = file(INDEX_MAGIC);
+  if let Ok(parts) = decode_index(&bytes) {
+    assert_eq!(encode_index(&parts), bytes);
+  }
+  if let Ok(index) = BlockIndex::decode(file(BLOCKS_MAGIC)) {
+    let mut entries: Vec<_> = index.iter().collect();
+    for &(id, page) in &entries {
+      assert_eq!(index.get(id), Some(page));
+    }
+    assert_eq!(encode_blocks(&mut entries), index.bytes);
+  }
+  if let Ok((id, page)) = decode_page(&file(PAGE_MAGIC)) {
+    // Block order and JSON spelling can change on write. Compare the decoded page instead.
+    let back = encode_page(id, &page).and_then(|bytes| decode_page(&bytes));
+    assert!(back.is_ok_and(|(other, data)| {
+      other == id
+        && data.order() == page.order()
+        && data.counts() == page.counts()
+        && data.ink_points() == page.ink_points()
+    }));
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

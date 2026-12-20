@@ -1369,7 +1369,7 @@ server.listen(0, async () => {
     await noPdfPage.close();
 
     // M14-1: multi-page memory & scroll-fling measurement (walk pages, wheel scroll + touch fling, record rAF timing
-    // and CDP JS heap stats; Task 9 tightens budget assertions)
+    // and CDP JS heap stats)
     {
       const memPage = await start(browser, errors);
       const mc = await memPage.context().newCDPSession(memPage);
@@ -1432,8 +1432,8 @@ server.listen(0, async () => {
           pos: `i${k}`,
           block: {
             id: crypto.randomUUID(),
-            position: { x: 36, y: 96 + k * 320 },
-            content: { kind: "image", asset: aid, size: { width: 400, height: 300 } },
+            position: { x: 36 + (k % 2) * 170, y: 96 + Math.floor(k / 2) * 130 },
+            content: { kind: "image", asset: aid, size: { width: 160, height: 120 } },
           },
         });
       }
@@ -1466,36 +1466,37 @@ server.listen(0, async () => {
       const totalPages = await pageCount(memPage);
       check(totalPages >= 8, `multi-page memory notebook opened (${totalPages} pages in ${openMs} ms)`);
       // assets are listed at open and read only for the pages shown
-      const nbAssets = nbFiles.filter((p) => p.startsWith("assets/")).length;
-      const fetchedAtOpen = await memPage.evaluate(() => window.oxnote.assetsFetched());
+      const expected = [pdfAsset];
+      const checkReads = async (stage) => {
+        const { reads, fetched } = await memPage.evaluate(() => ({
+          reads: window.__oxnoteFs.assetReads,
+          fetched: window.oxnote.assetsFetched(),
+        }));
+        check(
+          fetched === expected.length && reads.sort().join() === [...expected].sort().join(),
+          `${stage}: read only the ${expected.length} assets shown (${reads.length} reads, ${fetched} fetches)`,
+        );
+      };
+      await checkReads("open");
       const openSync = JSON.parse(await memPage.evaluate(() => window.oxnote.viewer().sync_status()));
-      check(
-        fetchedAtOpen <= nbAssets && openSync.problems === 0,
-        `at open only the first page's assets are read (${fetchedAtOpen} of ${nbAssets + extraAssets.length}), ` +
-          `sync status clean without reading them: ${openSync.summary}`,
+      check(openSync.problems === 0, `sync status clean: ${openSync.summary}`);
+      await checkReads("sync status");
+      const imagesRow = await memPage.evaluate(() =>
+        [...document.querySelectorAll("#tree .page")].find((e) => e.textContent === "Mem Images")?.dataset.page,
       );
-
       let peakHeap = await heapUsed();
       for (let i = 0; i < totalPages; i++) {
         await memPage.locator(`#tree .page[data-page="${i}"]`).click();
         await settle(memPage);
+        if (i === Number(imagesRow)) expected.push(...extraAssets.map((a) => a.path));
+        await checkReads(`page ${i}`);
         peakHeap = Math.max(peakHeap, await heapUsed());
       }
-      const fetchedAfterWalk = await memPage.evaluate(() => window.oxnote.assetsFetched());
       const decoded = await memPage.evaluate(() => window.oxnote.viewer().images_decoded());
-      check(
-        fetchedAfterWalk >= fetchedAtOpen + 2 && decoded >= 2,
-        `the image page read and decoded its images when shown (${fetchedAfterWalk} assets read, ${decoded} decodes)`,
-      );
+      check(decoded === extraAssets.length, `decoded the four images when shown (${decoded} decodes)`);
       const readsPeak = await memPage.evaluate(() => window.oxnote.assetReadsPeak());
-      check(
-        fetchedAfterWalk <= nbAssets + extraAssets.length && readsPeak <= 4,
-        `each asset is read at most once, at most 4 at a time (${fetchedAfterWalk} reads, peak ${readsPeak})`,
-      );
+      check(readsPeak > 0 && readsPeak <= 4, `at most 4 assets read at a time (peak ${readsPeak})`);
       // showing the image page again decodes nothing: the decodes stay on the GPU
-      const imagesRow = await memPage.evaluate(() =>
-        [...document.querySelectorAll("#tree .page")].find((e) => e.textContent === "Mem Images")?.dataset.page,
-      );
       await memPage.locator(`#tree .page[data-page="${imagesRow}"]`).click();
       await settle(memPage);
       const decodedAgain = await memPage.evaluate(() => window.oxnote.viewer().images_decoded());
@@ -1563,6 +1564,14 @@ server.listen(0, async () => {
         yAfter > yBefore + 10 && sorted.length > 0 && peakHeap > 0,
         `multi-page scroll and fling completed (y ${yBefore.toFixed(1)} -> ${yAfter.toFixed(1)}, ${sorted.length} rAFs)`,
       );
+      // Scrolling brings the first page's embedded JPEG into view.
+      expected.push(image);
+      await checkReads("after fling");
+      const changes = await memPage.evaluate(() => window.oxnote.viewer().changed_files());
+      check(changes.length === 0, `nothing to save after fling (${changes})`);
+      // CDP excludes wasm linear memory. Bound both independently on this small fixture.
+      check(peakHeap <= 16 * 1024 * 1024, "JS heap stayed within 16 MiB");
+      check(wasmOpen > 0 && (await wasmMb()) <= 32, "wasm memory stayed within 32 MB");
       await memPage.close();
     }
 

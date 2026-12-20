@@ -10,6 +10,8 @@
 //! `bench -- --memory` measures 100 % scroll and 8 px/ms touch-fling p50/p95/p99 frame times and GPU cache byte
 //! counters on `LARGE_STROKES`.
 //!
+//! `bench -- --motion <display scale> [<.one or dir> <page number>]` measures dense ink motion at absolute zoom.
+//!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 
 use std::time::{Duration, Instant};
@@ -95,6 +97,9 @@ fn frame_times(
   frames
 }
 
+#[path = "bench/motion.rs"]
+mod motion;
+
 fn main() {
   let mut args = std::env::args().skip(1);
   let path = args
@@ -102,6 +107,10 @@ fn main() {
     .expect("usage: bench <input> [page|all] [zoom] | bench --synthetic-large | bench --memory");
   if path == "--synthetic-large" {
     synthetic_large();
+    return;
+  }
+  if path == "--motion" {
+    motion::run(args);
     return;
   }
   if path == "--memory" {
@@ -422,6 +431,7 @@ fn memory_bench() {
     canvas.render(&device, &queue, &target, &view);
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
   }
+  let mut peak_tiles = canvas.ink_tile_gpu_bytes();
   let mut dir = -1.0_f32;
   let mut scroll_frames = Vec::with_capacity(SCROLL_FRAMES);
   for _ in 0..SCROLL_FRAMES {
@@ -435,6 +445,7 @@ fn memory_bench() {
     canvas.render(&device, &queue, &target, &view);
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     scroll_frames.push(t.elapsed());
+    peak_tiles = peak_tiles.max(canvas.ink_tile_gpu_bytes());
   }
   scroll_frames.sort();
   print_percentiles("scroll 100 %", &scroll_frames);
@@ -457,6 +468,7 @@ fn memory_bench() {
         canvas.render(&device, &queue, &target, &view);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         fling_frames.push(t.elapsed());
+        peak_tiles = peak_tiles.max(canvas.ink_tile_gpu_bytes());
         clock_ms += FRAME_DT_MS;
       }
     }
@@ -478,4 +490,22 @@ fn memory_bench() {
     canvas.pdf_cache_bytes() as f64 / (1024.0 * 1024.0),
     canvas.pdf_cache_bytes(),
   );
+  println!("  peak full-detail tiles: {peak_tiles} B");
+  let budgets = [
+    ("full-detail ink tiles", (1..=24 * 1024 * 1024).contains(&peak_tiles)),
+    ("images", canvas.image_cache_bytes() <= 64 * 1024 * 1024),
+    ("PDF tiles", canvas.pdf_cache_bytes() <= 48 * 1024 * 1024),
+    (
+      "scroll p99",
+      !scroll_frames.is_empty() && ms(pct(&scroll_frames, 99)) <= 16.7,
+    ),
+    (
+      "fling p99",
+      !fling_frames.is_empty() && ms(pct(&fling_frames, 99)) <= 16.7,
+    ),
+  ];
+  for (name, passed) in budgets {
+    println!("  {name}: {}", if passed { "PASS" } else { "FAIL" });
+  }
+  assert!(budgets.iter().all(|(_, passed)| *passed));
 }

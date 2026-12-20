@@ -38,7 +38,7 @@ pub use scene::resolve_origins;
 pub use view::{PX_PER_PT, View, start_origin};
 
 use crate::fonts::Fonts;
-pub use render::DEFAULT_IMAGE_GPU_BUDGET;
+pub use render::{DEFAULT_IMAGE_GPU_BUDGET, ShapeStats};
 
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
 use crate::render::{ImageMark, Renderer, log_error};
@@ -476,6 +476,7 @@ impl Canvas {
           continue;
         }
         let origin = scene.ink_origins.get(block).copied().unwrap_or(*origin);
+        levels.motion = !shapes.ranges[detail::MOTION_LEVEL].is_empty();
         levels.expand(stroke, origin, true);
         writes.push((shapes.clone(), levels.out.clone()));
       }
@@ -611,6 +612,11 @@ impl Canvas {
     self.renderer.ink_tiles_resident()
   }
 
+  /// GPU bytes of full-detail tiles, excluding permanently resident shapes.
+  pub fn ink_tile_gpu_bytes(&self) -> u64 {
+    self.renderer.ink_tile_gpu_bytes()
+  }
+
   /// Image bytes uploaded per `render` (at least one image), so `set_prepared` of an image-heavy page does not block
   /// the UI thread. Default [`DEFAULT_UPLOAD_BUDGET`]; `u64::MAX` uploads everything in the next frame.
   pub fn set_upload_budget(&mut self, bytes: u64) {
@@ -655,6 +661,11 @@ impl Canvas {
   #[doc(hidden)]
   pub fn set_detail_level(&mut self, level: Option<usize>) {
     self.renderer.set_detail_level(level);
+  }
+
+  #[doc(hidden)]
+  pub fn shape_stats(&self) -> ShapeStats {
+    self.renderer.shape_stats
   }
 
   /// Test hook: full page renders so far (frames not drawn from the page cache).

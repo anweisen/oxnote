@@ -109,6 +109,34 @@ Verify: a CI benchmark on a large synthetic notebook (many pages, images, PDF pa
 frame times while scripted scrolling (M11-5 automation channel on desktop, CDP on the web) and fails above the budget;
 P2 measured locally on Windows with the release build before and after.
 
+#### Linux verification (2026-12-20)
+
+Release CLI at `6c991e8`, elapsed milliseconds / peak RSS in MiB. Cold runs had an empty snapshot cache.
+Warm info gives the median time and maximum RSS of five processes. Other entries are single runs.
+
+| Operation | P1 | P2 |
+|---|---:|---:|
+| Import | 9871 / 1134 | 9536 / 2628 |
+| Cold info | 925 / 120 | 1822 / 137 |
+| Warm info | 3.61 / 8.2 | 3.39 / 8.1 |
+| Render page 1 | 273 / 78 | 81 / 35 |
+| Render page 83 | 683 / 97 | 1207 / 341 |
+| Render page 29 | 229 / 56 | 560 / 170 |
+
+Cold and warm output matched on both notebooks. P2 cold info exceeded the historical 1590 ms.
+Import still builds the parser tree in memory. Rendering P2 page 83 reached the 16384 px device limit.
+These process peaks measure different workloads from steady desktop use.
+
+On Intel Vulkan, three release `--memory` runs measured scroll p99 of 4.32–5.61 ms and fling p99 of
+3.47–4.07 ms. Full-detail tiles peaked at 25,095,840 bytes. The separately retained levels used 15.93 MiB.
+Across the plain and curve variants of `--synthetic-large`, the highest mean frame times were 5.97 ms
+for the full page, 5.24 ms at 100 % and 0.61 ms while writing.
+
+The 24-page release desktop walk under Xvfb with Intel Vulkan retained three pages, 13.02 MiB of
+store data and 485.3 MiB process RSS at rest. The second open took 192 ms. The relative latency check
+passed, but the desktop readback path missed the 16.7 ms target (35.60 ms scroll and 34.77 ms fling p99).
+Keep this open separately from the standalone canvas result and measure the native Windows path.
+
 ### M14-2 Text typed just before closing the window or opening another notebook is lost
 
 Status: done (2026-12-17). Found in the M14-1 Task 4 review; older than M14.
@@ -139,7 +167,7 @@ window opens the notebook read-only and says so, and reading commands (`info`, `
 
 ### M14-4 Scrolling and panning dense handwriting at 30 % zoom
 
-Status: open (2026-12-19). Include in Tasks 9 and 10 before closing M14-1.
+Status: needs Windows verification (2026-12-19). Keep open through Task 10.
 
 On Windows, scrolling and panning a densely handwritten imported page at about 30 % zoom visibly lagged.
 OneNote moved smoothly on the same laptop. Reproduce in a release build on P2 and with a shareable synthetic
@@ -150,3 +178,11 @@ visible ink detail levels, tile uploads and draw counts. Check for stalls even w
 Verify: cover the failing motion in the automated scroll benchmark before fixing it. Meet the M14-1 16.7 ms
 p99 frame budget on Intel iGPU and Windows for both scrolling and panning, confirm responsive movement against
 OneNote on the affected page and check for missing strokes or changes in contrast at detail transitions.
+
+Linux release check (Intel Vulkan, 1920 × 1080 offscreen, display scale 1, three trials, 150 frames per pass).
+At 30 % absolute zoom on a similar dense P2 page, median first-pass p99 improved from 10.66 to 5.01 ms for
+scrolling and 11.27 to 5.11 ms for diagonal pans. Repeat p99 was 1.93 and 1.89 ms respectively. Individual
+cold frames still exceeded 16.7 ms. The benchmark includes GPU completion and excludes presentation and input.
+Run `cargo run --release -p oxnote-canvas --example bench -- --motion 1` for the synthetic case or replace
+`1` with `2` for high DPI. The additional 0.5 pt detail level is optional, capped at 16 MiB and checked
+against the device buffer limit. It preserves pressure transitions and limits opacity changes on thin lines.

@@ -9,8 +9,11 @@ use crate::shape::StrokePolyline;
 
 /// Simplification tolerance of levels 1 and 2 in page points; level 0 is the ink as stored.
 pub const DETAIL_TOLERANCE_PT: [f32; 2] = [2.0, 8.0];
-/// Levels including full detail.
-pub const LEVELS: usize = DETAIL_TOLERANCE_PT.len() + 1;
+/// Tiled pages also keep a finer approximation between full detail and level 1. Keep the existing
+/// level numbers and simplification chain for distant views and missing tiles.
+pub const MOTION_LEVEL: usize = DETAIL_TOLERANCE_PT.len() + 1;
+pub const MOTION_TOLERANCE_PT: f32 = 0.5;
+pub const LEVELS: usize = MOTION_LEVEL + 1;
 /// Largest on-screen deviation of a coarse level, in pixels.
 const MAX_ERROR_PX: f32 = 0.5;
 
@@ -19,7 +22,16 @@ pub fn level_for(px_per_pt: f32) -> usize {
   DETAIL_TOLERANCE_PT
     .iter()
     .rposition(|t| t * px_per_pt <= MAX_ERROR_PX)
-    .map_or(0, |i| i + 1)
+    .map_or_else(
+      || {
+        if MOTION_TOLERANCE_PT * px_per_pt <= MAX_ERROR_PX {
+          MOTION_LEVEL
+        } else {
+          0
+        }
+      },
+      |i| i + 1,
+    )
 }
 
 thread_local! {
@@ -163,18 +175,87 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
   SPANS.with_borrow_mut(|spans| {
     spans.clear();
     spans.push((0, finer.len() - 1));
-    // depth first, left span before right, so points come out in order
-    while let Some((i, j)) = spans.pop() {
-      let segment = Segment::new(finer.xy(i), finer.xy(j));
-      let (far, far_d) = finer.farthest(&segment, i, j);
-      if far_d > t2 {
-        spans.push((far, j));
-        spans.push((i, far));
-      } else {
-        out.push(finer.get_point(j));
+    simplify_spans(finer, spans, t2, false, out);
+  });
+}
+
+/// Keep both endpoints even for short marks, splitting at pressure extrema before simplifying geometry.
+pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, out: &mut Vec<InkPoint>) {
+  out.clear();
+  if points.len() == 0 {
+    return;
+  }
+  out.push(points.get_point(0));
+  if points.len() == 1 {
+    return;
+  }
+  SPANS.with_borrow_mut(|spans| {
+    spans.clear();
+    let mut end = points.len() - 1;
+    if pressure {
+      let value = |i| points.get_point(i).pressure.unwrap_or(1.0);
+      let mut next = value(end);
+      let mut endpoint = next;
+      let mut direction = 0.0;
+      for i in (0..end).rev() {
+        let p = value(i);
+        let delta = next - p;
+        // Hairline opacity depends on the larger endpoint radius. Even a perfectly linear
+        // pressure ramp would darken at the thin end if replaced with one long segment.
+        if delta * direction < 0.0 || (i + 1 < end && (p - endpoint).abs() > 0.04) {
+          endpoint = next;
+          spans.push((i + 1, end));
+          end = i + 1;
+        }
+        if delta != 0.0 {
+          direction = delta;
+        }
+        next = p;
       }
     }
+    spans.push((0, end));
+    simplify_spans(points, spans, MOTION_TOLERANCE_PT.powi(2), pressure, out);
   });
+}
+
+fn simplify_spans<F: PointList + ?Sized>(
+  finer: &F,
+  spans: &mut Vec<(usize, usize)>,
+  t2: f32,
+  pressure: bool,
+  out: &mut Vec<InkPoint>,
+) {
+  // depth first, left span before right, so points come out in order
+  while let Some((i, j)) = spans.pop() {
+    let segment = Segment::new(finer.xy(i), finer.xy(j));
+    let (far, far_d) = finer.farthest(&segment, i, j);
+    let split = if far_d > t2 {
+      Some(far)
+    } else if pressure && j > i + 1 {
+      // Preserve ramps and flat peaks too. The shader interpolates width at the projected position.
+      let value = |k| finer.get_point(k).pressure.unwrap_or(1.0);
+      let a = value(i);
+      let delta = value(j) - a;
+      let mut error = 0.02;
+      let mut index = None;
+      for k in i + 1..j {
+        let deviation = (value(k) - (a + delta * segment.project(finer.xy(k)))).abs();
+        if deviation > error {
+          error = deviation;
+          index = Some(k);
+        }
+      }
+      index
+    } else {
+      None
+    };
+    if let Some(k) = split {
+      spans.push((k, j));
+      spans.push((i, k));
+    } else {
+      out.push(finer.get_point(j));
+    }
+  }
 }
 
 fn dist2_xy(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -196,9 +277,13 @@ impl Segment {
     Self { a, d, inv_len2 }
   }
 
+  fn project(&self, p: [f32; 2]) -> f32 {
+    (((p[0] - self.a[0]) * self.d[0] + (p[1] - self.a[1]) * self.d[1]) * self.inv_len2).clamp(0.0, 1.0)
+  }
+
   fn dist2(&self, p: [f32; 2]) -> f32 {
     let (px, py) = (p[0] - self.a[0], p[1] - self.a[1]);
-    let t = ((px * self.d[0] + py * self.d[1]) * self.inv_len2).clamp(0.0, 1.0);
+    let t = self.project(p);
     (px - t * self.d[0]).powi(2) + (py - t * self.d[1]).powi(2)
   }
 }
@@ -208,8 +293,56 @@ mod tests {
   use super::*;
 
   #[test]
+  fn dense_motion_uses_bounded_simplification_at_both_display_scales() {
+    for scale in [1.0, 2.0] {
+      for zoom in [0.25, 0.30, 0.35] {
+        let k = crate::view::PX_PER_PT * scale * zoom;
+        let level = level_for(k);
+        assert_eq!(level, MOTION_LEVEL);
+        assert!(MOTION_TOLERANCE_PT * k <= MAX_ERROR_PX);
+      }
+      assert_eq!(level_for(crate::view::PX_PER_PT * scale), 0);
+    }
+  }
+
+  #[test]
+  fn motion_keeps_pressure_plateaus() {
+    for peak in [1.0, 0.04] {
+      let points = [(0., 0.), (1., peak), (99., peak), (100., 0.)].map(|(x, p)| InkPoint::with_pressure(x, 0., p));
+      for n in [3, 4] {
+        let mut out = Vec::new();
+        motion(&StrokePolyline::Slice(&points[..n]), true, &mut out);
+        assert_eq!(out, points[..n]);
+      }
+    }
+  }
+
+  #[test]
+  fn motion_keeps_dots_short_marks_and_pressure_extrema() {
+    let points: Vec<_> = [0.20, 0.21, 0.22, 0.21, 0.20, 0.21]
+      .into_iter()
+      .enumerate()
+      .map(|(i, p)| InkPoint::with_pressure(i as f32 * 0.05, 0.0, p))
+      .collect();
+    let mut out = Vec::new();
+    motion(&StrokePolyline::Slice(&points[..1]), true, &mut out);
+    assert_eq!(out, points[..1]);
+    motion(&StrokePolyline::Slice(&points), true, &mut out);
+    assert_eq!(out, [points[0], points[2], points[4], points[5]]);
+  }
+
+  #[test]
   fn level_for_picks_the_coarsest_level_under_half_a_pixel() {
-    for (k, level) in [(1.333, 0), (0.333, 0), (0.25, 1), (0.2, 1), (0.054, 2), (0.01, 2)] {
+    for (k, level) in [
+      (1.333, 0),
+      (1.001, 0),
+      (1.0, MOTION_LEVEL),
+      (0.333, MOTION_LEVEL),
+      (0.25, 1),
+      (0.2, 1),
+      (0.054, 2),
+      (0.01, 2),
+    ] {
       assert_eq!(level_for(k), level, "{k} px/pt");
     }
     assert_eq!(level_for(f32::NAN), 0);
@@ -245,8 +378,14 @@ mod tests {
         .collect();
       let mut finer = Vec::new();
       simplify(&points, DETAIL_TOLERANCE_PT[0], &mut finer);
-      for (tolerance, chained) in DETAIL_TOLERANCE_PT.into_iter().flat_map(|t| [(t, false), (t, true)]) {
-        if chained {
+      for (tolerance, chained) in DETAIL_TOLERANCE_PT
+        .into_iter()
+        .flat_map(|t| [(t, false), (t, true)])
+        .chain([(MOTION_TOLERANCE_PT, false)])
+      {
+        if tolerance == MOTION_TOLERANCE_PT {
+          motion(&StrokePolyline::Slice(&points), true, &mut out);
+        } else if chained {
           coarsen(&points[..], &finer[..], DETAIL_TOLERANCE_PT[0], tolerance, &mut out);
         } else {
           simplify(&points, tolerance, &mut out);
@@ -255,7 +394,7 @@ mod tests {
           .iter()
           .all(|p| dist2_xy([p.x, p.y], [points[0].x, points[0].y]) <= tolerance * tolerance);
         assert_eq!(out[0], points[0], "case {case}: first point kept");
-        if dot {
+        if dot && tolerance != MOTION_TOLERANCE_PT {
           assert_eq!(out.len(), 1, "case {case}: a dot");
           continue;
         }

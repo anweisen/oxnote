@@ -1038,6 +1038,7 @@ struct MemorySnapshot {
   pdf_cache_bytes: u64,
   image_cache_bytes: u64,
   ink_gpu_bytes: u64,
+  ink_tile_gpu_bytes: u64,
 }
 
 impl MemorySnapshot {
@@ -1046,11 +1047,12 @@ impl MemorySnapshot {
       rss_bytes: v["rss_bytes"].as_u64(),
       hwm_bytes: v["hwm_bytes"].as_u64(),
       private_bytes: v["private_bytes"].as_u64(),
-      store_loaded_pages: v["store_loaded_pages"].as_u64().unwrap_or(0),
-      store_cached_bytes: v["store_cached_bytes"].as_u64().unwrap_or(0),
-      pdf_cache_bytes: v["pdf_cache_bytes"].as_u64().unwrap_or(0),
-      image_cache_bytes: v["image_cache_bytes"].as_u64().unwrap_or(0),
-      ink_gpu_bytes: v["ink_gpu_bytes"].as_u64().unwrap_or(0),
+      store_loaded_pages: v["store_loaded_pages"].as_u64().unwrap(),
+      store_cached_bytes: v["store_cached_bytes"].as_u64().unwrap(),
+      pdf_cache_bytes: v["pdf_cache_bytes"].as_u64().unwrap(),
+      image_cache_bytes: v["image_cache_bytes"].as_u64().unwrap(),
+      ink_gpu_bytes: v["ink_gpu_bytes"].as_u64().unwrap(),
+      ink_tile_gpu_bytes: v["ink_tile_gpu_bytes"].as_u64().unwrap(),
     }
   }
 
@@ -1068,6 +1070,7 @@ impl MemorySnapshot {
     self.pdf_cache_bytes = self.pdf_cache_bytes.max(cur.pdf_cache_bytes);
     self.image_cache_bytes = self.image_cache_bytes.max(cur.image_cache_bytes);
     self.ink_gpu_bytes = self.ink_gpu_bytes.max(cur.ink_gpu_bytes);
+    self.ink_tile_gpu_bytes = self.ink_tile_gpu_bytes.max(cur.ink_tile_gpu_bytes);
   }
 }
 
@@ -1122,8 +1125,8 @@ fn mib(bytes: u64) -> f64 {
   bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// Peak while walking every page, peak overall, and steady after the flings.
-fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnapshot, MemorySnapshot) {
+fn run_memory_and_scroll(name: &str, full: bool) {
+  const MIB: u64 = 1024 * 1024;
   let dir = TempDir::new(name);
   let notebook = synthetic_memory_notebook(&dir, full);
   let expected_pages = if full { 24usize } else { 12usize };
@@ -1135,30 +1138,43 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
   let mut c = Client::connect(port, ANSWER).unwrap();
   c.ok(json!({"token": token}));
 
-  let t0 = Instant::now();
-  let opened = c.ok(json!({"cmd": "open", "path": notebook}));
   c.ok(json!({"cmd": "wait_idle"}));
-  let open_ms = t0.elapsed().as_secs_f64() * 1000.0;
-  assert_eq!(opened["pages"].as_u64(), Some(expected_pages as u64), "{opened}");
+  let empty = MemorySnapshot::from_value(&c.ok(json!({"cmd": "stats"}))["memory"]);
+  let mut open = || {
+    let t0 = Instant::now();
+    let opened = c.ok(json!({"cmd": "open", "path": notebook}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    assert_eq!(opened["pages"].as_u64(), Some(expected_pages as u64), "{opened}");
+    t0.elapsed().as_secs_f64() * 1000.0
+  };
+  let open_ms = open();
+  let warm_ms = full.then(open);
 
   let mut peak = MemorySnapshot::default();
   let mut host = String::new();
-  for idx in 0..expected_pages {
-    if idx > 0 {
+  let mut first_pass = None;
+  // Revisit the same three ink pages to compare the warmed page cache before and after the walk.
+  for (step, idx) in (0..expected_pages).chain(0..3).enumerate() {
+    if step > 0 {
       c.ok(json!({"cmd": "page", "index": idx}));
       c.ok(json!({"cmd": "wait_idle"}));
     }
     let st = c.ok(json!({"cmd": "stats"}));
+    if step == 0 && full {
+      assert_eq!(st["memory"]["store_cache_warm"], true, "expected warm store: {st}");
+    }
     if host.is_empty() {
       host = st["host"].as_str().unwrap_or("unknown").to_string();
     }
     peak.observe(&st["memory"]);
+    if idx == 2 {
+      let m = MemorySnapshot::from_value(&st["memory"]);
+      let footprint = (m.store_loaded_pages, m.store_cached_bytes, m.ink_gpu_bytes);
+      if let Some(before) = first_pass.replace(footprint) {
+        assert_eq!(before, footprint, "page and ink bytes grew after the walk");
+      }
+    }
   }
-  let walk = MemorySnapshot {
-    store_loaded_pages: peak.store_loaded_pages,
-    store_cached_bytes: peak.store_cached_bytes,
-    ..MemorySnapshot::default()
-  };
 
   // scroll & fling on the large/huge ink page
   c.ok(json!({"cmd": "page", "index": huge_page}));
@@ -1172,6 +1188,7 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
     let dy = if i < half { -3 } else { 3 };
     c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "lines"}));
     c.ok(json!({"cmd": "wait_idle"}));
+    peak.observe(&c.ok(json!({"cmd": "stats"}))["memory"]);
   }
   let scroll_stats = c.ok(json!({"cmd": "stats", "reset": true}));
   peak.observe(&scroll_stats["memory"]);
@@ -1188,6 +1205,7 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
   };
   for &(dy_per_ms, t_base) in flings {
     touch_fling_dir(&mut c, dy_per_ms, t_base);
+    peak.observe(&c.ok(json!({"cmd": "stats"}))["memory"]);
   }
   let fling_stats = c.ok(json!({"cmd": "stats", "reset": true}));
   peak.observe(&fling_stats["memory"]);
@@ -1203,10 +1221,14 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
   println!(
     "memory_and_scroll ({name}, {expected_pages} pages, host {host}):\n  \
      open_to_first_page: {open_ms:.1} ms\n  \
+     empty rss {}, warm open {}, peak ink tiles {:.2} MiB\n  \
      peak:   rss {}, hwm {}, private {}, pages {}, store {:.2} MiB, pdf {:.2} MiB, img {:.2} MiB, ink_gpu {:.2} MiB\n  \
      steady: rss {}, hwm {}, private {}, pages {}, store {:.2} MiB, pdf {:.2} MiB, img {:.2} MiB, ink_gpu {:.2} MiB\n  \
      scroll (n={}): p50 {}, p95 {}, p99 {}, max {}\n  \
      fling  (n={}): p50 {}, p95 {}, p99 {}, max {}",
+    fmt_opt_mib(empty.rss_bytes),
+    fmt_ms(&json!(warm_ms)),
+    mib(peak.ink_tile_gpu_bytes),
     fmt_opt_mib(peak.rss_bytes),
     fmt_opt_mib(peak.hwm_bytes),
     fmt_opt_mib(peak.private_bytes),
@@ -1249,28 +1271,38 @@ fn run_memory_and_scroll(name: &str, full: bool) -> (MemorySnapshot, MemorySnaps
     let rss = steady.rss_bytes.expect("rss_bytes on linux/windows");
     let hwm = steady.hwm_bytes.expect("hwm_bytes on linux/windows");
     assert!(rss > 0 && hwm >= rss, "unexpected steady memory: {steady:?}");
+    let delta = peak.rss_bytes.unwrap().saturating_sub(empty.rss_bytes.unwrap());
+    // Software rasterizers allocate GPU resources in the process too.
+    let limit = if full { 512 } else { 256 };
+    assert!(delta <= limit * MIB, "RSS grew by {:.1} MiB: {peak:?}", mib(delta));
   }
-
+  assert!(peak.store_loaded_pages <= 3, "{peak:?}");
+  assert!((1..=34 * MIB).contains(&peak.store_cached_bytes), "{peak:?}");
+  assert!(peak.image_cache_bytes <= 64 * MIB, "{peak:?}");
+  assert!(peak.pdf_cache_bytes <= 48 * MIB, "{peak:?}");
+  assert!((1..=24 * MIB).contains(&peak.ink_tile_gpu_bytes), "{peak:?}");
+  if let Some(warm_ms) = warm_ms {
+    // M14 Task 1 release baseline for this 24-page fixture.
+    assert!(warm_ms <= 974.3, "warm open took {warm_ms:.1} ms");
+    if !fling_stats["software_adapter"].as_bool().unwrap() {
+      for (action, times) in [("scroll", scroll_ms), ("fling", fling_ms)] {
+        assert!(times["p99"].as_f64().unwrap() <= 16.7, "{action}: {times}");
+      }
+    }
+  }
   stop(app, c);
-  (walk, peak, steady)
 }
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn memory_and_scroll_budget() {
-  // M14-1 harness: Task 9 tightens the RSS budgets here.
-  let (walk, _peak, _steady) = run_memory_and_scroll("mem-ci", false);
-  assert!(
-    walk.store_loaded_pages <= 3,
-    "open page and its neighbours only: {walk:?}"
-  );
-  assert!(walk.store_cached_bytes <= 34 * 1024 * 1024, "{walk:?}");
+  run_memory_and_scroll("mem-ci", false);
 }
 
 #[test]
 #[ignore = "full 24-page memory and scroll benchmark: run in release with --include-ignored --nocapture"]
 fn memory_and_scroll_full() {
-  let (_walk, _peak, _steady) = run_memory_and_scroll("mem-full", true);
+  run_memory_and_scroll("mem-full", true);
 }
 
 /// Whether `text` is anywhere in the notebook folder's content.

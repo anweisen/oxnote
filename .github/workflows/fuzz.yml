@@ -31,6 +31,8 @@ jobs:
             seeds: "*.onetoc2"
           - target: replay_segment
             seeds: "*.jsonl"
+          - target: cache_codec
+            seeds: "*.cache-payload"
           - target: stroke_points
             seeds: "*.points"
           - target: stroke_builder
@@ -60,6 +62,17 @@ jobs:
             out="$RUNNER_TEMP/seed-$(basename "$f" | tr ' ' _).oxnote"
             cargo run -q --locked -p oxnote-cli -- import "$f" "$out" --device 6f786e6f-7465-4000-8000-000000000001
             for seg in "$out"/log/*/*.jsonl; do cp "$seg" "fuzz/corpus/replay_segment/$(basename "$out")-$(basename "$seg")"; done
+          done
+      - name: seed corpus from snapshot payloads
+        if: matrix.target == 'cache_codec'
+        shell: bash
+        run: |
+          export XDG_CACHE_HOME="$RUNNER_TEMP/seed-cache"
+          cargo run -q --locked -p oxnote-cli -- import testdata/joplin-converter/ink.one \
+            "$RUNNER_TEMP/ink.oxnote" --device 6f786e6f-7465-4000-8000-000000000001
+          for file in "$XDG_CACHE_HOME"/oxnote/snapshots/*/v4/*/{index.bin,blocks.*.bin,pages/*.bin}; do
+            # The target writes a fresh header and checksum around each payload.
+            head -c -32 "$file" | tail -c +9 > "fuzz/corpus/cache_codec/$(basename "$file").cache-payload"
           done
       # cargo-fuzz has no --locked; this fails when fuzz/Cargo.lock is stale, so the fuzz build below uses it as is
       - run: cargo +nightly fetch --locked --manifest-path fuzz/Cargo.toml

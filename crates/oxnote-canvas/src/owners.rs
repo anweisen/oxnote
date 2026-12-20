@@ -133,12 +133,18 @@ impl Owners {
 
 /// Draws instances `range` of `buffer`: window by window where the device reads storage (instance indices then count
 /// from the window's start), else in one call.
-pub fn draw(pass: &mut wgpu::RenderPass<'_>, buffer: &wgpu::Buffer, windows: Option<&Windows>, range: Range<u32>) {
+pub fn draw(
+  pass: &mut wgpu::RenderPass<'_>,
+  buffer: &wgpu::Buffer,
+  windows: Option<&Windows>,
+  range: Range<u32>,
+) -> u32 {
   let Some(windows) = windows else {
     pass.set_vertex_buffer(0, buffer.slice(..));
     pass.draw(0..6, range);
-    return;
+    return 1;
   };
+  let mut count = 0;
   for (bind, own, group) in &windows.0 {
     let (start, end) = (range.start.max(own.start), range.end.min(own.end));
     if start >= end {
@@ -147,7 +153,9 @@ pub fn draw(pass: &mut wgpu::RenderPass<'_>, buffer: &wgpu::Buffer, windows: Opt
     pass.set_bind_group(1, group, &[]);
     pass.set_vertex_buffer(0, buffer.slice(u64::from(bind.start) * SHAPE_BYTES..));
     pass.draw(0..6, start - bind.start..end - bind.start);
+    count += 1;
   }
+  count
 }
 
 #[cfg(test)]

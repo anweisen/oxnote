@@ -138,7 +138,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
 | store: OneNote samples round trip, conflict rules, torn/missing segments, unreadable files and cloud placeholders (heal on refresh, edits paused while this device's log is unreadable), sync status, conflict report (`seen`, overwritten, delete won, text merged, Lamport fallback), snapshots, 3-replica random convergence with equal conflict lists | `crates/oxnote-store/tests` | `cargo test` |
 | `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source; `oxnote status` on a folder with a removed asset and a torn segment | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
-| fuzzing the importer, exporters, store log replay, the compact stroke decoder, the stroke builder and PDF opening; known crash inputs (`fuzz/regressions/`) import without a panic | `fuzz/`, `crates/oxnote-import-one/tests/fixtures.rs` (`crash_seeds_return_errors`) | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
+| fuzzing the importer, exporters, store log replay, the snapshot cache decoder, the compact stroke decoder, the stroke builder and PDF opening; known crash inputs (`fuzz/regressions/`) import without a panic | `fuzz/`, `crates/oxnote-import-one/tests/fixtures.rs` (`crash_seeds_return_errors`) | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
 | ink: builder output for synthetic pen, mouse and tap streams (JSON snapshots), lag bound, thinning error bound, index and lasso against brute force | `crates/oxnote-ink/src`, `crates/oxnote-ink/tests` | `cargo test`; `cargo run --release -p oxnote-ink --example erase_bench` (eraser timing), `--example smoothing` (filter comparison) |
 | editor: commands -> store -> reopen, erase/undo order, lasso drag, text timing and editing, images, PDF insert/replace/delete with annotations, reflow and undo, undo after remote edits, read-only, seeded random undo/redo returning to the exact earlier page | `crates/oxnote-editor/src`, `crates/oxnote-editor/tests` | `cargo test` |
 | PDF: page sizes (rotation, crop box), whole-page and tile renders, text extraction, signatures, alignment on a generated v1/v2 lecture pair and on 200 seeded random edit scripts, moved pages, malformed and mutated files | `crates/oxnote-pdf/tests`, fixtures in `testdata/pdf/` | `cargo test`; `OXNOTE_UPDATE_PDF=1` rewrites the fixtures; `cargo run --release -p oxnote-pdf --example pdf_bench -- <file.pdf>` and `--example pdf_replace -- <old.pdf> <new.pdf>` for timings and real version pairs |
@@ -152,10 +152,10 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
 | web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
-| desktop app driven through the automation channel: a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); navigation (a Ctrl+wheel notch zooms in an animation keeping the point under the wheel and the toolbar shows its end, a precise Ctrl+wheel zooms directly, scrolling stops at the content bounds, a touch fling glides and stops, a cancelled touch pan does not fling, a pen during a fling stops it and draws where it touched); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
+| desktop app driven through the automation channel: page cache, GPU and RSS budgets on a synthetic notebook, a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); navigation (a Ctrl+wheel notch zooms in an animation keeping the point under the wheel and the toolbar shows its end, a precise Ctrl+wheel zooms directly, scrolling stops at the content bounds, a touch fling glides and stops, a cancelled touch pan does not fling, a pen during a fling stops it and draws where it touched); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
 | in-memory import equals import from disk | `crates/oxnote-import-one/tests/fixtures.rs` | `cargo test` |
 | web viewer without a browser: opening files, tree, changed files, insert rules, PDF tiles and tickets, text box keys | `crates/oxnote-web/src` (`notebook.rs`, `tiles.rs`, `keys.rs`) | `cargo test -p oxnote-web` |
-| web viewer in headless Chromium (WebGL2): a fuzz crash input shows an error and the next import works, both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), a page background from another device's log, no page errors, the build footer | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
+| web viewer in headless Chromium (WebGL2): lazy asset reads and bounded JS and wasm memory across page changes and a fling, a fuzz crash input shows an error and the next import works, both notebook kinds open and draw, strokes on a PDF page drawn where written, PDF tiles from the worker (capped under a zoom flood, stale replies ignored), a stroke saved and reopened, text boxes (typing, Backspace, Ctrl+Z, save right after typing), Insert and drop of images and PDFs, a PDF missing from the folder not asked for again, the Sync button and panel (missing asset, cloud placeholder, unreadable file; edits refused while this browser's own log cannot be read), a page background from another device's log, no page errors, the build footer | `web/test/smoke.js` (Playwright, stubbed folder picker `fs-stub.js`) | CI job `web` on the `release` profile; by hand `node smoke.js <repo> <notebook folder>` after `sh scripts/build-web.sh` |
 
 CI builds with the toolchain pinned in `rust-toolchain.toml` (rustup installs it on first use, locally too); the MSRV
 job overrides it with `cargo +1.95`, fuzzing with `cargo +nightly`. Bump the pin by hand in its own commit and fix new
@@ -227,6 +227,10 @@ the GPU adapters wgpu finds. `--example ink_widths -- <png> [--blobs] [--thresho
 between the background (most common colour) and the darkest colour; unit tests run with
 `cargo test -p oxnote-canvas --example ink_widths`.
 
+Run `cargo run --release -p oxnote-canvas --example bench -- --memory` to measure scroll and touch fling on the
+same seeded page. It reports frame percentiles and GPU cache usage. The 24 MiB ink budget covers full-detail tiles.
+The coarser levels stay resident so the page remains visible while tiles upload.
+
 The bundled fonts are Noto Sans and Noto Sans Math (`crates/oxnote-canvas/fonts/`, SIL Open Font License 1.1,
 `fonts/OFL.txt`; together about 2.4 MB). The OFL allows bundling the fonts with software under any license; the font
 files themselves stay under the OFL.
@@ -269,6 +273,9 @@ previous page stays visible until the new one is ready, and a page the user alre
 - `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
   frames and prints percentiles plus the time from start to the first painted window and the first page; `--pen`
   starts with the Pen tool selected (for pen tests).
+- `--synthetic-memory-notebook DIR` writes a 24-page test notebook with ink, images and PDFs to a new folder and
+  exits. The largest page has 10,000 strokes. `--synthetic-memory-notebook-small DIR` writes the 12-page CI fixture
+  with a 1,500-stroke page.
 - `--automation INFO_FILE` (off without the flag, `src/automation`) lets tests and agents drive the app: it listens on
   `127.0.0.1:0` only and writes `{"port","token","pid"}` to the new file `INFO_FILE` (mode 0600 on Unix; on Windows put
   it in a per-user directory), deleted on a clean exit. JSON lines over TCP, one client at a time: the first line is
@@ -285,9 +292,16 @@ previous page stays visible until the new one is ready, and a page the user alre
   `size_px`), `wait_idle` (no load, page prepare, paint, zoom animation or fling, PDF tile, image upload or unsaved
   text left; gives up after 60 s), `screenshot {path}` (PNG of the
   current view rendered offscreen at the window's size and zoom), `stats {reset}` (frame render and input-to-present
-  p50/p95/max and counts; `reset: true` clears them after answering), `quit`. Answers are `{"ok":true,...}` or
+  p50/p95/p99/max and counts; `reset: true` clears them after answering), `quit`. Answers are `{"ok":true,...}` or
   `{"ok":false,"error":"..."}`; an unknown command is an error, not a disconnect; a request line over 1 MiB is an
   error and closes the connection.
+- After `wait_idle`, request `{"cmd":"stats"}` to sample memory. The `memory` object contains process
+  `rss_bytes` and `hwm_bytes` on Linux and Windows, plus `private_bytes` on Windows (null where unavailable).
+  `store_cache_warm` indicates that the store opened from a snapshot without replaying logs.
+  `store_loaded_pages` counts resident pages and `store_cached_bytes` estimates their size. GPU counters include
+  `image_cache_bytes`, `pdf_cache_bytes`, total `ink_gpu_bytes` and the full-detail subset `ink_tile_gpu_bytes`.
+  The top-level `software_adapter` flag identifies CPU rendering. The release `memory_and_scroll_full` test
+  checks the 16.7 ms p99 scroll and fling target on hardware GPUs.
 
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,

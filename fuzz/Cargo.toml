@@ -12,7 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 oxnote-import-one = { path = "../crates/oxnote-import-one" }
 oxnote-export = { path = "../crates/oxnote-export" }
-oxnote-store = { path = "../crates/oxnote-store" }
+oxnote-store = { path = "../crates/oxnote-store", features = ["fuzzing"] }
 oxnote-ink = { path = "../crates/oxnote-ink" }
 oxnote-core = { path = "../crates/oxnote-core" }
 oxnote-pdf = { path = "../crates/oxnote-pdf" }
@@ -39,6 +39,13 @@ bench = false
 [[bin]]
 name = "replay_segment"
 path = "fuzz_targets/replay_segment.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cache_codec"
+path = "fuzz_targets/cache_codec.rs"
 test = false
 doc = false
 bench = false
