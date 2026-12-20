@@ -471,8 +471,10 @@ impl Scene {
       .filter(|s| s.tool != InkTool::Highlighter);
     let segments: usize = strokes.clone().map(|s| s.points.len().max(2) - 1).sum();
     let hidden = hidden_blocks(page, context);
-    let mut tolerance = (segments > ink_tile_threshold).then_some(detail::MOTION_TOLERANCE_PT);
+    let mut candidates = detail::MOTION_TOLERANCES.into_iter().peekable();
+    let tiled = segments > ink_tile_threshold;
     loop {
+      let tolerance = if tiled { candidates.next() } else { None };
       if let Some(t) = tolerance {
         // Avoid building an entire extra buffer only to discard it on pages with poorly compressible ink.
         let mut sample = 0;
@@ -486,11 +488,7 @@ impl Scene {
           kept += simple.len().max(2) - 1;
         }
         if kept as f64 * segments as f64 > MOTION_SHAPES as f64 * sample as f64 {
-          if t == detail::MOTION_TOLERANCE_PT {
-            tolerance = Some(0.5);
-            continue;
-          }
-          tolerance = None;
+          continue;
         }
       }
       let mut b = Builder {
@@ -500,7 +498,7 @@ impl Scene {
         scene: Scene::default(),
         text_block: None,
         last_paragraph: None,
-        tiled: segments > ink_tile_threshold,
+        tiled,
         levels: StrokeLevels::default(),
       };
       if !b.tiled {
@@ -518,10 +516,8 @@ impl Scene {
       let scene = &mut b.scene;
       scene.ink.finish();
       if b.tiled && (b.levels.motion_tolerance.is_none() || scene.shapes[detail::MOTION_LEVEL].len() > MOTION_SHAPES) {
-        // The sample underestimated the fine level. Drop this build before trying
-        // the original tolerance so the two page buffers never coexist.
-        if tolerance == Some(detail::MOTION_TOLERANCE_PT) {
-          tolerance = Some(0.5);
+        // Drop the underestimated build before retrying so page buffers never coexist.
+        if candidates.peek().is_some() {
           continue;
         }
         b.levels.motion_tolerance = None;

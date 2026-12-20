@@ -2840,7 +2840,7 @@ fn paged_ink_matches_contiguous_exact() {
     (
       "tile corner at 100 %",
       view((480, 360), 1.0, Point::new(900.0, 920.0)),
-      None,
+      Some(0),
     ),
     (
       "tile edge at 300 %",
@@ -2876,6 +2876,7 @@ fn missing_l0_tile_falls_back_to_level_1() {
   let coarse = render_to_rgba(d, q, &mut one, &v);
 
   let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
   canvas.set_page(d, q, &p, &nb, &store);
   canvas.set_ink_upload_budget(0);
   let first = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
@@ -2929,6 +2930,7 @@ fn mixed_resident_and_missing_tiles_draw_each_stroke_once_in_order() {
   );
 
   let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
   canvas.set_page(d, q, &p0, &nb, &store);
   canvas.set_ink_upload_budget(1);
   let mixed = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
@@ -2949,10 +2951,12 @@ fn zooming_out_to_a_coarse_level_evicts_tiles_over_budget() {
   let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
   let (p, ..) = tiled_page(&mut nb, &mut store);
   let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
   canvas.set_ink_budget(1);
   canvas.set_page(d, q, &p, &nb, &store);
   render_to_rgba(d, q, &mut canvas, &view((480, 360), 1.0, Point::new(900.0, 920.0)));
   assert!(canvas.ink_tiles_resident() > 1, "the frame's tiles stay while drawn");
+  canvas.set_detail_level(None);
   let bounds = canvas.page_bounds().expect("bounds");
   render_to_rgba(d, q, &mut canvas, &fit_view((500, 500), bounds));
   assert_eq!(canvas.ink_tiles_resident(), 0, "evicted at a coarse level");
@@ -3103,6 +3107,7 @@ fn erased_stroke_stays_hidden_after_tile_eviction() {
   };
   let erased = content.strokes[1].id;
   let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
   canvas.set_ink_budget(1);
   canvas.set_page(d, q, &p, &nb, &store);
   render_to_rgba(d, q, &mut canvas, &a);
@@ -3118,6 +3123,7 @@ fn erased_stroke_stays_hidden_after_tile_eviction() {
     c.strokes.retain(|s| s.id != erased);
   }
   let mut fresh = tiled_canvas(&gpu, 1);
+  fresh.set_detail_level(Some(0));
   fresh.set_page(d, q, &page(vec![kept]), &nb, &store);
   assert!(again == render_to_rgba(d, q, &mut fresh, &a));
 }
@@ -3134,6 +3140,7 @@ fn lifted_stroke_restored_after_tiled_eviction() {
     unreachable!()
   };
   let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
   canvas.set_ink_budget(1);
   canvas.set_page(d, q, &p, &nb, &store);
   let original = render_to_rgba(d, q, &mut canvas, &a);
@@ -3656,6 +3663,7 @@ fn velocity_prefetch_uploads_ink_tiles_ahead_within_the_budget() {
   let v = view((400, 600), 1.0, Point::new(100.0, 1300.0));
   let run = |velocity: Point, budget: Option<u64>| {
     let mut canvas = tiled_canvas(&gpu, 1);
+    canvas.set_detail_level(Some(0));
     if let Some(b) = budget {
       canvas.set_ink_budget(b);
     }
@@ -3888,15 +3896,28 @@ fn thin_ink_at_motion_threshold_keeps_coverage_and_contrast() {
     (2.0, 0.375),
     (1.25, 0.70),
     (1.25, 0.75),
+    (1.25, 0.80),
+    (1.25, 0.90),
+    (1.25, 1.0),
+    (1.25, 1.19),
+    (1.0, 1.5),
+    (1.25, 1.25),
+    (1.25, 1.5),
   ] {
     let v = View {
       zoom,
       origin: Point::new(0.0, 60.0),
-      ..View::new((2050, 100), scale)
+      ..View::new((4000, 200), scale)
     };
     canvas.set_detail_level(None);
     let auto = render_to_rgba(d, q, &mut canvas, &v);
     let stats = canvas.shape_stats();
+    if v.px_per_pt() >= 2.0 {
+      assert_eq!(stats.level, 0);
+      canvas.set_detail_level(Some(0));
+      assert!(auto == render_to_rgba(d, q, &mut canvas, &v));
+      continue;
+    }
     assert_eq!(stats.level, oxnote_canvas::detail::MOTION_LEVEL);
     assert_eq!(stats.tile_upload_bytes, 0);
     canvas.set_detail_level(Some(0));
@@ -3987,9 +4008,9 @@ fn over_budget_motion_uses_visible_full_detail_tiles() {
 fn tighter_motion_level_over_budget_preserves_the_previous_zoom_range() {
   let Some(gpu) = gpu() else { return };
   let (d, q) = (&gpu.device, &gpu.queue);
-  for cheap_prefix in [0, 256] {
-    // Every pressure extremum starts another two-segment arch. The 0.45 pt rise
-    // doubles the instance count at 0.4 pt, exceeding 16 MiB. A straight prefix
+  for (rise, cheap_prefix) in [(0.3, 0), (0.3, 256), (0.45, 0), (0.45, 256)] {
+    // Every pressure extremum starts another two-segment arch. Below the rise, the tighter
+    // tolerance doubles the instance count, exceeding 16 MiB. A straight prefix
     // hides the overflow from the initial estimate.
     let strokes = (0..400 + cheap_prefix)
       .map(|i| {
@@ -4003,7 +4024,7 @@ fn tighter_motion_level_over_budget_preserves_the_previous_zoom_range() {
               if i < cheap_prefix {
                 return InkPoint::new(j as f32, y);
               }
-              InkPoint::with_pressure(j as f32, y + 0.45 * (j % 2) as f32, [0.5, 0.51, 0.52, 0.51][j % 4])
+              InkPoint::with_pressure(j as f32, y + rise * (j % 2) as f32, [0.5, 0.51, 0.52, 0.51][j % 4])
             })
             .collect(),
         )
@@ -4015,7 +4036,15 @@ fn tighter_motion_level_over_budget_preserves_the_previous_zoom_range() {
     for (zoom, level) in [
       (0.3, oxnote_canvas::detail::MOTION_LEVEL),
       (0.59, oxnote_canvas::detail::MOTION_LEVEL),
-      (0.7, 0),
+      (
+        0.7,
+        if rise < 0.4 {
+          oxnote_canvas::detail::MOTION_LEVEL
+        } else {
+          0
+        },
+      ),
+      (0.8, 0),
     ] {
       let v = View {
         zoom,

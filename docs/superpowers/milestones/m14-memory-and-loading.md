@@ -178,15 +178,16 @@ CLI share a temporary lock directory when no snapshot location exists. A lock I/
 before publication. Verify with `writer_lock_error_prevents_edits_and_imports` and
 `writer_lock_without_cache_location_matches_desktop`.
 
-### M14-4 Scrolling and panning dense handwriting at 30 % and 70 % zoom
+### M14-4 Scrolling and panning dense handwriting across zoom levels
 
 Status: needs Windows verification (2026-12-20). Keep open through Task 10.
 
 On Windows, scrolling and panning a densely handwritten imported page at about 30 % zoom visibly lagged.
 OneNote moved smoothly on the same laptop. Reproduce in a release build on P2 and with a shareable synthetic
 page of comparable visible stroke and point counts. A second report on a real imported page found considerable
-scrolling delay at 70 %. Replay the same viewport motion at 25 %, 30 %, 35 %, 60 %, 70 % and 100 %,
-separating the first pass from warm repeats. Record frame times (p50, p99 and worst), input delay,
+scrolling delay at 70 % and later at 80 %. Replay the same motion at 25 %, 30 %, 35 %, 60 %, 70 %,
+80 %, 90 %, 100 % and 125 %. Separate the first pass from warm repeats.
+Record frame times (p50, p99 and worst), input delay,
 visible ink detail levels, tile uploads and draw counts. Check for stalls even when memory stays under budget.
 
 Verify: cover the failing motion in the automated scroll benchmark before fixing it. Meet the M14-1 16.7 ms
@@ -201,11 +202,17 @@ Run `cargo run --release -p oxnote-canvas --example bench -- --motion 1` for the
 `1` with `1.25` for 125 % display scaling. Append `--large` to exercise the memory limit.
 
 At 70 % zoom and 125 % scaling, the original 0.5 pt approximation exceeded the half-pixel error limit.
-The renderer now tries 0.4 pt, retaining the 0.5 pt option at lower zooms if only that fits the 16 MiB
-budget. On the reported page, the same Linux setup at scale 1.25 measured median first-pass p99 of
+The first fix added a 0.4 pt option. On the reported page, the same Linux setup at scale 1.25 measured
+median first-pass p99 improvements from
 11.09 to 1.59 ms for scrolling and 8.26 to 1.39 ms for diagonal pans. Repeat p99 went from 4.79 to
 1.33 ms and 5.04 to 1.23 ms respectively. The worst frame across three trials fell from 30.31 to
 2.62 ms. Peak per-frame ink tile uploads fell from 7,075,536 bytes to zero on this route.
+
+At 80 % zoom the 0.4 pt option also exceeded the error limit. Page preparation now tries 0.25, 0.4
+and 0.5 pt in order, keeping at most one optional buffer within 16 MiB. A low estimate can require
+rebuilding the scene at a coarser tolerance. Each view checks the selected tolerance against physical
+pixels per point. At 125 % scaling the finest option covers zooms below 120 %. Beyond the limit,
+or if no option fits, the renderer uses full-detail tiles.
 
 ### M14-5 A damaged image causes continuous reads and redraws
 

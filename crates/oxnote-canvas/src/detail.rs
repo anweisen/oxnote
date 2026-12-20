@@ -12,8 +12,9 @@ pub const DETAIL_TOLERANCE_PT: [f32; 2] = [2.0, 8.0];
 /// Tiled pages also keep a finer approximation between full detail and level 1. Keep the existing
 /// level numbers and simplification chain for distant views and missing tiles.
 pub const MOTION_LEVEL: usize = DETAIL_TOLERANCE_PT.len() + 1;
-// Cover 70% zoom at 125% display scaling (1.17 px/pt), keeping full detail at 100% on 1x.
-pub const MOTION_TOLERANCE_PT: f32 = 0.4;
+/// Try the finest approximation first. Only one buffer is resident per page.
+pub(crate) const MOTION_TOLERANCES: [f32; 3] = [0.25, 0.4, 0.5];
+pub const MOTION_TOLERANCE_PT: f32 = MOTION_TOLERANCES[0];
 pub const LEVELS: usize = MOTION_LEVEL + 1;
 /// Largest on-screen deviation of a coarse level, in pixels.
 pub(crate) const MAX_ERROR_PX: f32 = 0.5;
@@ -25,7 +26,8 @@ pub fn level_for(px_per_pt: f32) -> usize {
     .rposition(|t| t * px_per_pt <= MAX_ERROR_PX)
     .map_or_else(
       || {
-        if MOTION_TOLERANCE_PT * px_per_pt <= MAX_ERROR_PX {
+        // At two pixels per point, thin stroke joins already lose contrast when simplified.
+        if MOTION_TOLERANCE_PT * px_per_pt < MAX_ERROR_PX {
           MOTION_LEVEL
         } else {
           0
@@ -302,7 +304,10 @@ mod tests {
         assert_eq!(level, MOTION_LEVEL);
         assert!(MOTION_TOLERANCE_PT * k <= MAX_ERROR_PX);
       }
-      assert_eq!(level_for(crate::view::PX_PER_PT * scale), 0);
+      assert_eq!(
+        level_for(crate::view::PX_PER_PT * scale),
+        if scale == 1.0 { MOTION_LEVEL } else { 0 }
+      );
     }
   }
 
@@ -352,8 +357,10 @@ mod tests {
   #[test]
   fn level_for_picks_the_coarsest_level_under_half_a_pixel() {
     for (k, level) in [
-      (1.333, 0),
-      (1.251, 0),
+      (2.001, 0),
+      (2.0, 0),
+      (1.999, MOTION_LEVEL),
+      (1.333, MOTION_LEVEL),
       (1.25, MOTION_LEVEL),
       (1.0, MOTION_LEVEL),
       (0.333, MOTION_LEVEL),
@@ -400,10 +407,10 @@ mod tests {
       for (tolerance, chained) in DETAIL_TOLERANCE_PT
         .into_iter()
         .flat_map(|t| [(t, false), (t, true)])
-        .chain([(MOTION_TOLERANCE_PT, false)])
+        .chain(MOTION_TOLERANCES.map(|t| (t, false)))
       {
-        if tolerance == MOTION_TOLERANCE_PT {
-          motion(&StrokePolyline::Slice(&points), true, MOTION_TOLERANCE_PT, &mut out);
+        if MOTION_TOLERANCES.contains(&tolerance) {
+          motion(&StrokePolyline::Slice(&points), true, tolerance, &mut out);
         } else if chained {
           coarsen(&points[..], &finer[..], DETAIL_TOLERANCE_PT[0], tolerance, &mut out);
         } else {
@@ -413,7 +420,7 @@ mod tests {
           .iter()
           .all(|p| dist2_xy([p.x, p.y], [points[0].x, points[0].y]) <= tolerance * tolerance);
         assert_eq!(out[0], points[0], "case {case}: first point kept");
-        if dot && tolerance != MOTION_TOLERANCE_PT {
+        if dot && !MOTION_TOLERANCES.contains(&tolerance) {
           assert_eq!(out.len(), 1, "case {case}: a dot");
           continue;
         }

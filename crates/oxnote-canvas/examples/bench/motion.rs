@@ -60,7 +60,7 @@ fn measure(scale: f32, y: Option<f32>, page: &Page, nb: &Notebook, assets: &Memo
   let (device, queue) = gpu();
   let target = target(&device);
   let mut worst = 0.0_f64;
-  for zoom in [0.25, 0.30, 0.35, 0.60, 0.70, 1.0] {
+  for zoom in [0.25, 0.30, 0.35, 0.60, 0.70, 0.80, 0.90, 1.0, 1.25] {
     for pan in [false, true] {
       let mut canvas = Canvas::new(&device, &queue, FORMAT);
       let mut view = View::new(SIZE, scale);

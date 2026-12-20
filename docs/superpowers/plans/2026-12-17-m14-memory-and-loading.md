@@ -100,7 +100,7 @@ pass/fail per line plus measured MB and ms numbers; no screenshots or names of p
 - **W3 P2 105-page walk + scroll & fling smoothness (after Task 7 & 9).** Walk all 105 pages of P2, then rapidly scroll
   with wheel and touch-fling up and down across page #83 and page #104. Record: peak MB during walk, steady MB after
   walk, and visual smoothness (any stutters or empty holes). For M14-4 repeat on the affected dense import
-  at absolute 30 %, 60 %, 70 % and 100 % zoom. Record display scaling and input device. Compare the first
+  at absolute 30 %, 60 %, 70 %, 80 %, 90 %, 100 % and 125 % zoom. Record scaling and input device. Compare the first
   pass and repeat passes with OneNote. Measure the delay from input to visible motion separately from frame
   duration, including any movement after a middle drag stops. With `--automation`, reset `stats` before
   each pass. Compare `frame_ms` and `input_to_present_ms`. The latter measures from the oldest pending
