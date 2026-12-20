@@ -1,2 +1,3 @@
 [alias]
+icons = "run -q --locked -p oxnote-icons --"
 xtask = "run -q --locked -p xtask --"

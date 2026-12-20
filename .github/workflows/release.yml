@@ -54,6 +54,11 @@ jobs:
           cp target/release/oxnote.exe target/release/oxnote-desktop.exe LICENSE-* README.md stage/
           (cd stage && 7z a -tzip "../dist/$zip" .)
           echo "ZIP=$zip" >> "$GITHUB_ENV"
+      - name: check packaged Windows icon
+        shell: pwsh
+        run: |
+          Expand-Archive "dist/$env:ZIP" -DestinationPath unpacked
+          ./scripts/check-windows-icon.ps1 unpacked/oxnote-desktop.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: dist/${{ env.ZIP }}
@@ -77,6 +82,7 @@ jobs:
           libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev
           libvulkan1 pkg-config
       - run: cargo build --release --locked -p oxnote-cli -p oxnote-desktop --features oxnote-desktop/linux-gui
+      - run: cargo icons --check
       - name: check the build commit
         run: |
           for b in oxnote oxnote-desktop; do
@@ -90,7 +96,10 @@ jobs:
           zip="oxnote-${GITHUB_SHA::9}-linux-x86_64.zip"
           mkdir -p stage dist
           cp target/release/oxnote target/release/oxnote-desktop LICENSE-* README.md stage/
+          cp crates/oxnote-desktop/oxnote.{desktop,png} stage/
           (cd stage && zip -r "../dist/$zip" .)
+          unzip -p "dist/$zip" oxnote.png | cmp - crates/oxnote-desktop/oxnote.png
+          unzip -p "dist/$zip" oxnote.desktop | cmp - crates/oxnote-desktop/oxnote.desktop
           echo "ZIP=$zip" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -121,6 +130,9 @@ jobs:
           rsync -a --exclude test web/ stage/
           cp LICENSE-* README.md stage/
           (cd stage && zip -r "../dist/$zip" .)
+          for icon in logo-light.svg logo-dark.svg; do
+            unzip -p "dist/$zip" "$icon" | cmp - "web/$icon"
+          done
           echo "ZIP=$zip" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

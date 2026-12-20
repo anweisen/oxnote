@@ -40,6 +40,7 @@ type Check = fn(&Path) -> bool;
 fn ci(root: &Path) -> bool {
   let checks: &[(&str, Check)] = &[
     ("fmt", fmt),
+    ("icons", |root| cargo(root, &["icons", "--check"])),
     ("clippy", clippy),
     ("test", test),
     ("text", text_check),

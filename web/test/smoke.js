@@ -16,7 +16,7 @@ const path = require("path");
 const { chromium } = require("playwright");
 
 const [repo, notebook, shots] = process.argv.slice(2);
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
 // while set, the PDF worker is served with a trap in render, as a panic in the PDF renderer traps the wasm instance
 let trapWorker = false;
 const trap = 'if (data.type === "render") throw new WebAssembly.RuntimeError("unreachable");';
@@ -242,6 +242,21 @@ server.listen(0, async () => {
   try {
     const errors = [];
     const page = await start(browser, errors);
+    for (const colorScheme of ["light", "dark", "light"]) {
+      await page.emulateMedia({ colorScheme });
+      await page.waitForFunction(
+        (name) => document.querySelector('link[rel="icon"]').href.endsWith("/" + name),
+        `logo-${colorScheme}.svg`,
+      );
+      // Headless Chromium does not fetch tab icons on its own.
+      const size = await page.evaluate(async () => {
+        const icon = new Image();
+        icon.src = document.querySelector('link[rel="icon"]').href;
+        await icon.decode();
+        return [icon.naturalWidth, icon.naturalHeight];
+      });
+      check(size.join("x") === "512x512", `${colorScheme} favicon decodes`);
+    }
     const ready = await page.textContent("#status");
     check(ready.startsWith("ready"), `viewer starts: ${ready}`);
     const build = await page.textContent("#build");

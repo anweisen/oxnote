@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Oxnote
+Exec=oxnote-desktop
+Icon=oxnote
+StartupWMClass=oxnote
+Categories=Office;

@@ -38,6 +38,9 @@ pollster = { workspace = true, optional = true }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", optional = true }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2b74b9c8a9a1914da98688b66b24541c4cf4f182", default-features = false, optional = true }
 
+[build-dependencies]
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [

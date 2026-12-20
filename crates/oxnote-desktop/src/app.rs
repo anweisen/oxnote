@@ -1905,6 +1905,14 @@ pub fn run(mut opts: Options) {
     let window = cx
       .open_window(
         WindowOptions {
+          #[cfg(target_os = "linux")]
+          app_id: Some("oxnote".into()),
+          #[cfg(target_os = "linux")]
+          icon: Some(Arc::new(
+            image::load_from_memory(include_bytes!("../oxnote.png"))
+              .expect("generated icon")
+              .into_rgba8(),
+          )),
           window_bounds: Some(WindowBounds::Windowed(bounds)),
           ..Default::default()
         },

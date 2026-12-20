@@ -3939,6 +3939,7 @@ name = "oxnote-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
@@ -3979,6 +3980,16 @@ dependencies = [
  "oxnote-core",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "oxnote-icons"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "image",
+ "resvg",
+ "serde_json",
 ]
 
 [[package]]

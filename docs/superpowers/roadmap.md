@@ -52,6 +52,7 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M14 | Memory and loading | in progress | [m14](milestones/m14-memory-and-loading.md) | [spec](specs/2026-12-17-m14-memory-and-loading-design.md) | [plan](plans/2026-12-17-m14-memory-and-loading.md) |
 | M15 | Ink fidelity | in progress | [m15](milestones/m15-ink-fidelity.md) | [spec](specs/2026-12-08-m15-ink-fidelity-design.md) | [plan](plans/2026-12-08-m15-ink-fidelity.md) |
 | M16 | Canvas follow-ups | open, after M10 | [m16](milestones/m16-canvas-follow-ups.md) | none | none |
+| M17 | Logo and app icons | in progress | [m17](milestones/m17-logo-and-app-icons.md) | [spec](specs/2026-12-20-m17-logo-and-app-icons-design.md) | [plan](plans/2026-12-20-m17-logo-and-app-icons.md) |
 
 Suggested order (2026-12-16): M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,
 M16, M12, M13; M7 when a Mac is available.

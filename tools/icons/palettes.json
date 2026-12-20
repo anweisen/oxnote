@@ -1,0 +1,22 @@
+{
+  "light": {
+    "tile_top": "#FFFFFF",
+    "tile_bottom": "#EDF2F8",
+    "ink": "#0B2A63",
+    "upstroke_blue": "#1D4ED8",
+    "underline_blue": "#2563EB",
+    "cyan": "#008BC9",
+    "border": "#0F172A",
+    "border_opacity": "0.06"
+  },
+  "dark": {
+    "tile_top": "#161B26",
+    "tile_bottom": "#0B0E14",
+    "ink": "#F8FAFC",
+    "upstroke_blue": "#2E78F7",
+    "underline_blue": "#2E78F7",
+    "cyan": "#22B8F8",
+    "border": "#FFFFFF",
+    "border_opacity": "0.07"
+  }
+}

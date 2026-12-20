@@ -22,6 +22,7 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 | `crates/oxnote-buildinfo` | Version, git commit (`-dirty` with uncommitted changes) and build profile of the running binary; `OXNOTE_BUILD_COMMIT` overrides git, no git gives `unknown`. |
 | `xtask` | Repository checks behind `cargo xtask` (alias in `.cargo/config.toml`); not shipped. |
+| `tools/icons` | Shared mark and palettes. Run `cargo icons` to regenerate the web and desktop icons, `cargo icons --check` to detect drift. |
 
 Planned: a SwiftUI shell on iPad.
 
@@ -85,7 +86,7 @@ Rust 1.95 or newer (edition 2024).
 ```sh
 cargo build
 cargo test                                   # unit tests plus integration tests on testdata/
-cargo xtask ci                               # the gate: fmt, clippy, tests, text, private names, layers, spelling
+cargo xtask ci                               # fmt, icons, clippy, tests, text, private names, layers, spelling
 cargo xtask coverage                         # separate: line coverage (needs cargo-llvm-cov)
 cargo xtask text                             # tracked text files: no em dash, curly quotes, BOM or CR
 cargo xtask private-names                    # patterns from $OXNOTE_PRIVATE_NAMES or the gitignored .private-names
@@ -145,6 +146,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | canvas geometry: segment expansion, anchors, view transform, text layout boxes, tables, image downscale | `crates/oxnote-canvas/src` | `cargo test`, no GPU |
 | canvas golden images (ink, rich text, table, images/files/PDF previews, anchors + zoom, page backgrounds, a `testdata/` page) | `crates/oxnote-canvas/tests/golden.rs`, PNGs in `tests/golden/` | `cargo test` with Mesa llvmpipe, else skipped; CI Linux installs lavapipe and sets `OXNOTE_REQUIRE_GPU=1`; `OXNOTE_UPDATE_GOLDEN=1` rewrites them |
 | build info: describe and title formats, `oxnote --version`, desktop title and `--version` | `crates/oxnote-buildinfo/src`, `crates/oxnote-cli/tests/version_cli.rs`, `crates/oxnote-desktop/src/main.rs` | `cargo test` |
+| app icons, shared paths, small accents, PNG and ICO sizes and transparency, live favicon changes, embedded Windows frames | `tools/icons/tests`, `web/test/smoke.js`, `scripts/check-windows-icon.ps1` | `cargo test -p oxnote-icons`, `cargo icons --check`, web and Windows CI, release archive checks |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
 | the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
@@ -164,7 +166,7 @@ clippy, run and install passes `--locked`. A first `changes` job diffs the pushe
 `LICENSE*` changed, the Rust jobs are skipped; an unknown range (new branch, force push, manual run) runs them all.
 Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
 
-The `gate` job always runs, also on prose-only pushes: `cargo xtask text`, `private-names` (patterns from the
+The `gate` job always runs, also on prose-only pushes: `cargo icons --check`, `cargo xtask text`, `private-names` (patterns from the
 `OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell`, a check that `fuzz/Cargo.lock` is
 current (`cargo metadata --locked` on the fuzz workspace) and `commit-msg --range` (subjects, private names) over the
 commits new in the push (`before..after`) or PR (`base..head`), only HEAD when the range is unknown. `cargo xtask
@@ -191,6 +193,18 @@ text check then fails locally. Renormalize once: `git rm -rq --cached . && git r
 commit `--version` and the title bar show). The `sums` job writes `SHA256SUMS` over the zips and attests each zip's
 build provenance. With `-f publish=true -f tag=<tag>` a last job downloads exactly those zips (no rebuild), checks them
 against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit.
+
+Windows embeds the icon in `oxnote-desktop.exe`. The web viewer ships both SVG palettes and follows the browser
+color scheme. To install the Linux launcher from the extracted archive, run these commands with `~/.local/bin`
+on your desktop session's PATH.
+
+```sh
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+install -Dm755 oxnote-desktop "$HOME/.local/bin/oxnote-desktop"
+install -Dm644 oxnote.png "$data/icons/hicolor/512x512/apps/oxnote.png"
+install -Dm644 oxnote.desktop "$data/applications/oxnote.desktop"
+```
+
 The Linux binaries are built on Ubuntu 24.04 and need glibc 2.39 or newer.
 
 Verify a build: each artifact is the zip itself (uploaded unarchived); take it from the run page or with

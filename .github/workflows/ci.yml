@@ -77,6 +77,7 @@ jobs:
         with:
           tool: typos-cli@1.53.0
       - run: cargo xtask text
+      - run: cargo icons --check
       - run: cargo xtask private-names
         env:
           # not set yet: the check prints `skipped (no patterns)` and passes
@@ -146,6 +147,12 @@ jobs:
         env:
           # fail instead of skipping the golden tests if lavapipe is missing
           OXNOTE_REQUIRE_GPU: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+      - name: check Windows icon
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo build --locked -p oxnote-desktop
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/check-windows-icon.ps1 target/debug/oxnote-desktop.exe
       - name: upload golden-test failures
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
