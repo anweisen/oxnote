@@ -13,6 +13,17 @@ pub const ZOOM_PER_NOTCH: f32 = 1.2;
 pub const NOTCH_PX: f32 = 120.0;
 /// `NOTCH_PX / ln(ZOOM_PER_NOTCH)`, so one notch of precise wheel delta scales by `ZOOM_PER_NOTCH`.
 pub const ZOOM_PX: f32 = (NOTCH_PX as f64 / 0.182_321_556_793_954_6) as f32;
+/// Wheel lines of one notch.
+pub const LINES_PER_NOTCH: f32 = 3.0;
+/// Pixels of a browser's pinch wheel event (`deltaY` with Ctrl not held) per factor e.
+pub const PINCH_PX: f32 = 100.0;
+
+/// Whether a wheel delta in lines comes from a notched wheel. Touchpad pinches arrive as Ctrl + wheel with any delta:
+/// animating the large ones as notches between direct small ones makes the zoom jump.
+pub fn whole_notches(lines: f32) -> bool {
+  let notches = lines / LINES_PER_NOTCH;
+  notches.abs() > 0.5 && (notches - notches.round()).abs() < 1e-3
+}
 pub const ZOOM_ANIM_MS: f64 = 120.0;
 pub const SCROLL_MARGIN_PT: f32 = 24.0;
 pub const SCROLL_EXTRA: f32 = 0.5;
@@ -500,6 +511,17 @@ mod tests {
       if !running {
         break;
       }
+    }
+  }
+
+  #[test]
+  fn only_whole_notches_animate() {
+    for lines in [3.0, -3.0, 6.0, -9.0] {
+      assert!(whole_notches(lines), "{lines}");
+    }
+    // a fast touchpad pinch: more than a line per event, no notch
+    for lines in [0.0, 0.3, 1.0, -1.7, 2.5, 4.0, f32::NAN, f32::INFINITY] {
+      assert!(!whole_notches(lines), "{lines}");
     }
   }
 

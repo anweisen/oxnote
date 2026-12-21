@@ -1159,7 +1159,7 @@ server.listen(0, async () => {
     await takeDowns(navPage);
 
     // a notch animates to 1.2x (read right after the event: still animating); two notches retarget to 1.44x; a precise
-    // wheel zooms at once by exp(-deltaY / ZOOM_PX)
+    // wheel with Ctrl held zooms at once by exp(-deltaY / ZOOM_PX)
     const zoomPx = 120 / Math.log(1.2);
     const z0 = (await viewState(navPage)).zoom;
     const right = await navPage.evaluate(([x, y]) => {
@@ -1181,7 +1181,17 @@ server.listen(0, async () => {
     await cdpWheel(nc, -100);
     z = (await settled(navPage)).zoom;
     check(Math.abs(z / z1 - 1.44) < 0.0144, `two notches 30 ms apart zoom 1.44x (${z1} -> ${z})`);
+    // no Ctrl key held: a touchpad pinch, where browsers send 100 px per factor e
     await cdpWheel(nc, -10);
+    const pinched = await viewState(navPage);
+    check(
+      Math.abs(pinched.zoom / (z * Math.exp(0.1)) - 1) < 1e-3 && !pinched.animating,
+      `a touchpad pinch zooms as far as the fingers move (${z} -> ${pinched.zoom})`,
+    );
+    z = pinched.zoom;
+    await navPage.keyboard.down("Control");
+    await cdpWheel(nc, -10);
+    await navPage.keyboard.up("Control");
     const precise = await viewState(navPage);
     const want = z * Math.exp(10 / zoomPx);
     check(

@@ -330,3 +330,12 @@ Six lassos and drags each on the Windows laptop at 33 % zoom (release): syntheti
 92-157 ms, peak 614 MB (before: crash on the first drop); P2 #69 drop 30-47 ms, peak 393 MB.
 
 Open: on the synthetic page the snapshot write 5 s after an edit still blocks the window for 484-847 ms (P2: 21 ms).
+
+### M10-14 Zoom steps differ between touchpad, wheel and web
+
+Status: needs check (Windows and Edge with the user).
+
+Report (user, 2026-12-21): touchpad pinch on Windows jumps between eased steps, and zooms far less in Edge than in the
+desktop app. Causes: a fast pinch event of a line or more was animated as a wheel notch between direct ones (now only
+whole notches of 3 lines animate, `whole_notches`); browsers send a pinch as Ctrl + wheel with 100 px per factor e, the
+viewer used the wheel's 658 px (now `PINCH_PX` when no Ctrl key is held).

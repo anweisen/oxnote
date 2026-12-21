@@ -1,6 +1,6 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
-use oxnote_canvas::nav::{Navigator, ZOOM_PX};
+use oxnote_canvas::nav::{Navigator, PINCH_PX, ZOOM_PX};
 use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
@@ -527,13 +527,17 @@ impl Viewer {
   }
 
   /// A wheel or touchpad event (`WheelEvent` deltas and `deltaMode`) at canvas pixel (`x`, `y`): scrolls, Shift
-  /// scrolls sideways, Ctrl zooms (a notch animated, precise deltas at once). Reads its own clock, the one `frame`
-  /// animates with.
+  /// scrolls sideways, Ctrl zooms (a notch animated, precise deltas at once); `pinch`: a touchpad pinch, which
+  /// browsers report as Ctrl + wheel. Reads its own clock, the one `frame` animates with.
   #[allow(clippy::too_many_arguments)]
-  pub fn wheel(&mut self, dx: f32, dy: f32, delta_mode: u32, ctrl: bool, shift: bool, x: f32, y: f32) {
+  pub fn wheel(&mut self, dx: f32, dy: f32, delta_mode: u32, ctrl: bool, shift: bool, pinch: bool, x: f32, y: f32) {
     let at = Point::new(x, y);
     if ctrl {
       if dy == 0.0 || !dy.is_finite() {
+        return;
+      }
+      if pinch && delta_mode == 0 && dy.abs() < NOTCH_MIN_PX {
+        self.nav.zoom_by(&mut self.view, (-dy / PINCH_PX).exp(), at);
         return;
       }
       let notches = match delta_mode {

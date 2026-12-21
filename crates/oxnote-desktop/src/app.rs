@@ -28,7 +28,7 @@ use crate::pen::PenEvent;
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
-use oxnote_canvas::nav::ZOOM_PX;
+use oxnote_canvas::nav::{LINES_PER_NOTCH, ZOOM_PX, whole_notches};
 use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, StrokeChange, View};
 
 mod automation;
@@ -924,10 +924,9 @@ impl Viewer {
     let anchor = oxnote_core::Point::new(at.0, at.1);
     let mut d = delta.pixel_delta(px(40.0));
     match delta {
-      // 3 lines are one notch
-      ScrollDelta::Lines(l) if ctrl && l.y.abs() >= 1.0 => {
+      ScrollDelta::Lines(l) if ctrl && whole_notches(l.y) => {
         let now = self.nav_ms();
-        self.nav.wheel_zoom(&mut self.view, l.y / 3.0, anchor, now);
+        self.nav.wheel_zoom(&mut self.view, l.y / LINES_PER_NOTCH, anchor, now);
       }
       _ if ctrl => self
         .nav

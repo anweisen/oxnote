@@ -591,6 +591,12 @@ function input() {
   stage.addEventListener("pointercancel", up);
   // a pointer that lost its capture without an up (a capture that failed) must not keep the others out
   stage.addEventListener("lostpointercapture", up);
+  // a touchpad pinch is a wheel event with ctrlKey set and no Ctrl key held
+  let ctrlHeld = false;
+  for (const type of ["keydown", "keyup"]) {
+    window.addEventListener(type, (e) => (ctrlHeld = e.ctrlKey), true);
+  }
+  window.addEventListener("blur", () => (ctrlHeld = false));
   stage.addEventListener(
     "wheel",
     (e) => {
@@ -599,7 +605,7 @@ function input() {
       const dpr = window.devicePixelRatio || 1;
       const r = canvas.getBoundingClientRect();
       const [x, y] = [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr];
-      viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, e.ctrlKey || e.metaKey, e.shiftKey, x, y);
+      viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, e.ctrlKey || e.metaKey, e.shiftKey, e.ctrlKey && !ctrlHeld, x, y);
       redraw();
     },
     { passive: false },
