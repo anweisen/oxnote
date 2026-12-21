@@ -977,6 +977,9 @@ impl Renderer {
 
   /// Overwrite instances of the uploaded page with empty ones, which draw nothing, at every level of detail.
   pub fn hide(&mut self, queue: &wgpu::Queue, ranges: &[StrokeShapes]) {
+    if ranges.is_empty() {
+      return;
+    }
     self.invalidate();
     let Some(page) = &self.page else { return };
     let empty = |n: usize| vec![Shape::zeroed(); n];
@@ -1008,6 +1011,9 @@ impl Renderer {
   /// Writes strokes hidden by [`Self::hide`] back: each with its instances per level, expanded again as
   /// `Scene::build` did. A full-detail tile not uploaded now expands without them hidden when it is.
   pub fn restore(&mut self, queue: &wgpu::Queue, strokes: &[(StrokeShapes, [Vec<Shape>; LEVELS])]) {
+    if strokes.is_empty() {
+      return;
+    }
     self.invalidate();
     let Some(page) = &self.page else { return };
     for (r, levels) in strokes {

@@ -2178,6 +2178,10 @@ fn cache_invalidated_by_content_changes() {
   assert_eq!(frame(&mut canvas, &v), 0, "nothing changed");
   canvas.set_wet(d, q, std::slice::from_ref(&pen));
   assert_eq!(frame(&mut canvas, &v), 0, "set_wet");
+  // the desktop hands over every pen sample's changes, usually none
+  canvas.update_strokes(d, q, []);
+  canvas.remove_strokes(d, q, &[(ink.id, StrokeId::new())]);
+  assert_eq!(frame(&mut canvas, &v), 0, "no stroke changed");
 
   canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&added));
   assert_eq!(frame(&mut canvas, &v), 1, "add_strokes");
