@@ -13,7 +13,7 @@ use std::time::Duration;
 use oxnote_canvas::View;
 use oxnote_core::{InkPoint, Stroke, StrokeId};
 use oxnote_editor::InkStyle;
-use oxnote_editor::route::{InputRouter, Route, TouchMode};
+use oxnote_editor::route::{InputRouter, Palm, Route, TouchMode};
 use oxnote_editor::{PointerKind, Sample};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +48,9 @@ pub enum PenEvent {
   Erases(bool),
   /// The first pen was seen: touch may have switched from drawing to panning.
   PenSeen,
+  /// The pen arrived: touch strokes whose last sample is at or after this time (ms, `dwTime`) were a palm and are
+  /// taken back.
+  Retract(f64),
 }
 
 /// What two fingers on a touchpad did, in physical pixels.
@@ -191,7 +194,8 @@ impl PenInput {
         | PenEvent::Contact
         | PenEvent::Touchpad { .. }
         | PenEvent::Erases(_)
-        | PenEvent::PenSeen => {}
+        | PenEvent::PenSeen
+        | PenEvent::Retract(_) => {}
       }
     }
     self.events.borrow_mut().push_back(e);
@@ -275,6 +279,16 @@ pub fn takeover(route: Route, inking: bool) -> Option<PenEvent> {
     Route::EndThenPointer => Some(PenEvent::Up),
     _ => None,
   }
+}
+
+/// What the pen arriving does to the touch strokes before it ([`InputRouter::take_palm`]): the touch stroke being drawn
+/// (`inking_touch`) is cancelled, finished ones from just before are taken back.
+pub fn palm_events(palm: Palm, inking_touch: bool) -> Vec<PenEvent> {
+  let cancel = (palm.cancel && inking_touch).then_some(PenEvent::Cancel);
+  cancel
+    .into_iter()
+    .chain(palm.retract_since.map(PenEvent::Retract))
+    .collect()
 }
 
 /// `oxnote/input` next to the device id: the touch mode and whether this device has seen a pen.
@@ -453,6 +467,25 @@ mod tests {
     assert_eq!(takeover(Route::CancelThenPointer, true), Some(PenEvent::Cancel));
     assert_eq!(takeover(Route::CancelThenPointer, false), None);
     assert_eq!(takeover(Route::Pointer, true), None);
+  }
+
+  #[test]
+  fn a_pen_arriving_drops_the_palm_strokes_before_it() {
+    let mut router = InputRouter::new(TouchMode::Draw, true);
+    router.down(5, Device::Touch, (0.0, 0.0), 0.0, Press::default());
+    router.up(5);
+    router.down(6, Device::Touch, (0.0, 0.0), 500.0, Press::default());
+    router.pen_hover(800.0);
+    assert_eq!(
+      palm_events(router.take_palm(), true),
+      vec![PenEvent::Cancel, PenEvent::Retract(-200.0)]
+    );
+    assert_eq!(palm_events(router.take_palm(), true), vec![]);
+    let hover = Palm {
+      cancel: true,
+      retract_since: None,
+    };
+    assert_eq!(palm_events(hover, false), vec![], "no touch stroke drawn by the host");
   }
 
   #[test]

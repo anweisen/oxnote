@@ -1,10 +1,21 @@
 //! Which pointer does what, before anything reaches the editor: once a pen has been seen, fingers pan (one) and zoom
 //! (two) while the pen draws; without a pen the mouse and fingers draw with the tool. A finger or palm touching while
 //! the pen is near or down is ignored. Pure state, fed by the hosts' pointer events (Windows `WM_POINTER`, browser
-//! `PointerEvent`) in pixels and milliseconds.
+//! `PointerEvent`) in pixels and milliseconds. Where touch draws, a palm that lands before the pen comes into range is
+//! taken back when the pen arrives ([`Palm`]).
 
 /// A pen that reported hovering this recently (ms) still counts as near: a palm landing then is ignored.
 pub const PEN_NEAR_MS: f64 = 300.0;
+
+/// Touch strokes that ended this shortly (ms) before the pen arrives (hover or contact) are a palm and taken back.
+/// Palm strokes seen on Windows lasted 0.04-2.2 s and ended as the hand came down to write, the pen coming into hover
+/// range (about 10 mm above the screen) a few hundred ms later. Picking up the pen after writing with a finger takes
+/// longer than a second, so a finger stroke made on purpose stays.
+pub const PALM_RETRACT_MS: f64 = 1000.0;
+
+/// A touch contact whose larger side exceeds this (mm) is a palm, not a finger, and is ignored. Fingertip contacts
+/// are about 8-12 mm (a flat thumb up to about 16 mm); the side of a resting hand is several centimetres.
+pub const PALM_CONTACT_MM: f32 = 20.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Device {
@@ -22,11 +33,24 @@ pub enum Button {
 }
 
 /// Pointer press context supplied to [`InputRouter::down`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Press {
   pub hand: bool,
   pub button: Button,
   pub ctrl: bool,
+  /// Larger side of a touch contact in mm, where the platform reports it.
+  pub contact_mm: Option<f32>,
+}
+
+/// What a pen arriving does to touch strokes from just before it (a palm that landed first); see
+/// [`InputRouter::take_palm`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Palm {
+  /// The touch stroke in progress is cancelled (at pen contact this comes as [`Route::CancelThenPointer`] instead).
+  pub cancel: bool,
+  /// Finished touch strokes whose last sample is at or after this time (ms, the clock of the input events) are taken
+  /// back: removed without an undo step.
+  pub retract_since: Option<f64>,
 }
 
 /// What touch does with a drawing tool selected.
@@ -113,6 +137,9 @@ pub struct InputRouter {
   gesture_moved: bool,
   /// Whether two fingers were down during the current touch gesture: its lift never flings.
   gesture_pinched: bool,
+  /// A touch contact drew since the pen last reported: the pen arriving takes it back.
+  touch_drew: bool,
+  palm: Palm,
 }
 
 impl InputRouter {
@@ -155,10 +182,32 @@ impl InputRouter {
     !self.touch_draws()
   }
 
-  /// The pen hovers in range at `t` (ms); true if this is the first pen seen.
+  /// The pen hovers in range at `t` (ms); true if this is the first pen seen. A touch stroke in progress is cancelled
+  /// and recent ones are taken back ([`InputRouter::take_palm`]).
   pub fn pen_hover(&mut self, t: f64) -> bool {
+    if let Some(Primary {
+      device: Device::Touch,
+      pan_at: None,
+      ..
+    }) = self.primary
+    {
+      self.primary = None;
+      self.palm.cancel = true;
+    }
+    self.pen_arrives(t);
     self.pen_near = Some(t);
     !std::mem::replace(&mut self.pen_seen, true)
+  }
+
+  /// What the pen arriving did to touch strokes since the last call ([`Palm`]); hosts apply it after every pen event.
+  pub fn take_palm(&mut self) -> Palm {
+    std::mem::take(&mut self.palm)
+  }
+
+  fn pen_arrives(&mut self, t: f64) {
+    if std::mem::take(&mut self.touch_drew) {
+      self.palm.retract_since = Some(t - PALM_RETRACT_MS);
+    }
   }
 
   /// The pen left the range.
@@ -176,6 +225,7 @@ impl InputRouter {
   pub fn down(&mut self, id: u32, device: Device, at: (f32, f32), t: f64, press: Press) -> Route {
     match device {
       Device::Pen => {
+        self.pen_arrives(t);
         self.pen_seen = true;
         self.pen_near = Some(t);
         // fingers on the page now are a resting hand: their pan stops
@@ -202,6 +252,7 @@ impl InputRouter {
         route
       }
       Device::Mouse => {
+        self.touch_drew = false;
         if self.primary.is_some() {
           return Route::Ignore;
         }
@@ -234,10 +285,12 @@ impl InputRouter {
         }
       }
       Device::Touch => {
-        if self.primary.is_some() || self.pen_near(t) {
+        let palm = press.contact_mm.is_some_and(|mm| mm > PALM_CONTACT_MM);
+        if self.primary.is_some() || self.pen_near(t) || palm {
           return Route::Ignore;
         }
         if !press.hand && self.touch_draws() && self.fingers.is_empty() {
+          self.touch_drew = true;
           self.primary = Some(Primary {
             id,
             device,
@@ -527,6 +580,124 @@ mod tests {
   }
 
   #[test]
+  fn a_touch_stroke_in_progress_is_cancelled_when_the_pen_hovers() {
+    let mut r = InputRouter::new(TouchMode::Draw, true);
+    assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press()), Route::Pointer);
+    assert_eq!(r.moved(F1, (10.0, 0.0)), Route::Pointer);
+    r.pen_hover(400.0);
+    assert_eq!(
+      r.take_palm(),
+      Palm {
+        cancel: true,
+        retract_since: Some(400.0 - PALM_RETRACT_MS),
+      }
+    );
+    assert_eq!(r.take_palm(), Palm::default(), "taken once");
+    assert_eq!(r.moved(F1, (20.0, 0.0)), Route::Ignore, "the palm draws no more");
+    assert_eq!(r.up(F1), Route::Ignore);
+    assert_eq!(
+      r.down(PEN, Device::Pen, (5.0, 5.0), 450.0, draw_press()),
+      Route::Pointer
+    );
+    assert_eq!(r.take_palm(), Palm::default());
+  }
+
+  #[test]
+  fn a_touch_stroke_in_progress_is_cancelled_when_the_pen_touches() {
+    let mut r = InputRouter::new(TouchMode::Draw, true);
+    assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press()), Route::Pointer);
+    assert_eq!(
+      r.down(PEN, Device::Pen, (5.0, 5.0), 300.0, draw_press()),
+      Route::CancelThenPointer
+    );
+    assert_eq!(
+      r.take_palm(),
+      Palm {
+        cancel: false,
+        retract_since: Some(300.0 - PALM_RETRACT_MS),
+      }
+    );
+    assert_eq!(r.moved(F1, (10.0, 0.0)), Route::Ignore);
+  }
+
+  #[test]
+  fn touch_strokes_ended_just_before_the_pen_are_taken_back() {
+    let arrivals: [fn(&mut InputRouter, f64); 2] = [
+      |r, t| {
+        r.pen_hover(t);
+      },
+      |r, t| {
+        r.down(PEN, Device::Pen, (0.0, 0.0), t, draw_press());
+      },
+    ];
+    for pen_at in arrivals {
+      let mut r = InputRouter::new(TouchMode::Draw, true);
+      assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press()), Route::Pointer);
+      assert_eq!(r.up(F1), Route::Pointer);
+      assert_eq!(r.take_palm(), Palm::default(), "nothing before the pen");
+      pen_at(&mut r, 2000.0);
+      // the stroke's last sample decides: one that ended at 1000 or later goes, one that ended earlier stays
+      assert_eq!(
+        r.take_palm(),
+        Palm {
+          cancel: false,
+          retract_since: Some(2000.0 - PALM_RETRACT_MS),
+        }
+      );
+      pen_at(&mut r, 2100.0);
+      assert_eq!(r.take_palm(), Palm::default(), "taken back once");
+    }
+  }
+
+  #[test]
+  fn pen_mouse_and_panning_finger_strokes_are_never_taken_back() {
+    let mut r = InputRouter::new(TouchMode::Draw, true);
+    r.down(PEN, Device::Pen, (0.0, 0.0), 0.0, draw_press());
+    r.up(PEN);
+    r.pen_leave();
+    r.down(MOUSE, Device::Mouse, (0.0, 0.0), 1000.0, draw_press());
+    r.up(MOUSE);
+    r.pen_hover(1100.0);
+    assert_eq!(r.take_palm(), Palm::default());
+
+    // the mouse in between is the user's own action: the finger stroke before it stays
+    r.pen_leave();
+    r.down(F1, Device::Touch, (0.0, 0.0), 2000.0, draw_press());
+    r.up(F1);
+    r.down(MOUSE, Device::Mouse, (0.0, 0.0), 2100.0, draw_press());
+    r.up(MOUSE);
+    r.pen_hover(2200.0);
+    assert_eq!(r.take_palm(), Palm::default());
+
+    // fingers that pan draw nothing to take back
+    let mut r = InputRouter::new(TouchMode::Pan, true);
+    assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press()), Route::Gesture);
+    r.moved(F1, (10.0, 0.0));
+    r.up(F1);
+    r.pen_hover(100.0);
+    assert_eq!(r.take_palm(), Palm::default());
+  }
+
+  #[test]
+  fn a_contact_larger_than_a_finger_neither_draws_nor_pans() {
+    let contact = |mm| Press {
+      contact_mm: Some(mm),
+      ..Default::default()
+    };
+    for mode in [TouchMode::Draw, TouchMode::Pan] {
+      let mut r = InputRouter::new(mode, true);
+      assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, contact(35.0)), Route::Ignore);
+      assert_eq!(r.moved(F1, (50.0, 0.0)), Route::Ignore);
+      assert_eq!(r.up(F1), Route::Ignore);
+      assert_ne!(
+        r.down(F1, Device::Touch, (0.0, 0.0), 10.0, contact(11.0)),
+        Route::Ignore,
+        "a fingertip"
+      );
+    }
+  }
+
+  #[test]
   fn modes_and_the_hand() {
     let mut r = InputRouter::new(TouchMode::Draw, true);
     assert!(r.touch_draws(), "draw overrides a seen pen");
@@ -603,7 +774,7 @@ mod tests {
       let press = Press {
         hand,
         button: Button::Middle,
-        ctrl: false,
+        ..Default::default()
       };
       assert_eq!(r.down(MOUSE, Device::Mouse, (10.0, 10.0), 0.0, press), Route::Pan);
       assert_eq!(

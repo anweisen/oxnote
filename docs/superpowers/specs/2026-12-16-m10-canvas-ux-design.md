@@ -119,6 +119,14 @@ hosts without automation would get a fresh router per event). Each mouse button 
   on desktop as it does on the web. A read-only notebook (web) treats mouse and finger as the hand.
 - **Touch:** pen mode: one finger pans, two zoom (with any tool). Otherwise: with a tool, one finger draws; with the
   hand, fingers pan and zoom. Palm rules of M10-3 unchanged.
+- **Palm before the pen (M10-3, 2026-12-21, Windows W2 with "Touch: draw").** The pen arriving (hover or contact) takes
+  back touch input from just before it: `InputRouter::take_palm` after every pen event gives `Palm { cancel,
+  retract_since }`. `cancel`: the touch stroke in progress at hover is dropped (at contact it stays
+  `Route::CancelThenPointer`). `retract_since` = pen time - `PALM_RETRACT_MS` (1000 ms): `Editor::retract_touch`
+  removes the touch gestures on top of the undo history whose last sample is that late or later, without an undo step,
+  and restores the redo history they cleared; any other edit, undo, redo or tool change in between keeps them. A touch
+  contact whose larger side exceeds `PALM_CONTACT_MM` (20 mm; fingertips 8-12 mm) is ignored in every mode (Windows:
+  `rcContact` scaled by the digitizer's himetric size per pixel; web: `PointerEvent.width`/`height` as 1/96 inch).
 - **Mouse:** middle drag pans; left drag pans with the hand or with Ctrl held, else draws with the tool; right button
   is ignored on the canvas. Space + drag (desktop) keeps panning as today.
 - New router outputs: `Route::Pan` (this pointer drags the view; its moves come back as `Route::View`), and

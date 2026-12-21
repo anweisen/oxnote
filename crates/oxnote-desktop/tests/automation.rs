@@ -1603,3 +1603,30 @@ fn a_full_image_budget_goes_idle() {
   assert_eq!(decodes(&mut c), before, "no image is decoded again");
   stop(app, c);
 }
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_palm_stroke_just_before_the_pen_is_taken_back() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("palm");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let at = |kind: &str, phase: &str, x: f32, t: f64| {
+    json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true,
+      "samples": [{"x": x, "y": 400.0, "t_ms": t, "pressure": 0.5}]})
+  };
+  // no pen seen yet: fingers draw. One stroke 3 s before the pen stays, the palm 0.5 s before it goes.
+  for (x, t) in [(300.0, 1000.0), (500.0, 4000.0)] {
+    let down = c.ok(at("touch", "down", x, t));
+    assert_eq!(down["route"], "pointer", "{down}");
+    c.ok(at("touch", "move", x + 30.0, t + 10.0));
+    c.ok(at("touch", "move", x + 60.0, t + 20.0));
+    c.ok(at("touch", "up", x + 60.0, t + 20.0));
+  }
+  c.ok(at("pen", "down", 700.0, 4500.0));
+  c.ok(at("pen", "move", 740.0, 4510.0));
+  c.ok(at("pen", "up", 740.0, 4510.0));
+  assert_eq!(
+    quit(app, c, &notebook),
+    before + 2,
+    "the early finger stroke and the pen stroke"
+  );
+}

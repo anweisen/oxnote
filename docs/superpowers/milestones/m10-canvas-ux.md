@@ -25,7 +25,7 @@ mouse wheel on Windows and sees no steps.
 
 ### M10-2 Scrolling bounded to the page content
 
-Status: needs check (Windows: scroll extent with the user). Bounds pass Windows W4 (2026-12-21, laptop, main `3737f4a`), but the user wants about one page of scroll past the content like OneNote: right and down now reach one full viewport past the content (`nav.rs` `SCROLL_EXTRA` 0.5 -> 1.0).
+Status: needs check (Windows: scroll extent with the user). Bounds pass Windows W4 (2026-12-21, laptop, main `3737f4a`), but the user wants about one page of scroll past the content like OneNote: right and down now reach one full viewport past the content (`nav.rs` `SCROLL_EXTRA` 0.5 -> 1.0, `16ecf3f`).
 
 Problem: pan and scroll are unbounded; the page can be moved far away from any content. Expected like OneNote: no
 scrolling above or left of the page origin beyond a small margin; right and down limited to the content extent plus a
@@ -33,7 +33,7 @@ margin; the page still grows when writing near the edge.
 
 ### M10-3 Touch pans while the pen draws; mouse and touch draw without a pen
 
-Status: open. "Touch: pan" passes Windows W2 (2026-12-21, laptop, main `3737f4a`); with "Touch: draw" a palm edge landing before the pen leaves short strokes (0.04-2.2 s). Proposed fix in `route.rs`: cancel a touch stroke when the pen hovers, drop touch strokes that ended just before it arrives.
+Status: needs check (Windows: palm with Touch: draw). "Touch: pan" passes Windows W2 (2026-12-21, laptop, main `3737f4a`); with "Touch: draw" a palm edge landing before the pen left short strokes (0.04-2.2 s). Fixed in the commit that marks this status (router `route.rs`, editor `retract_touch`, desktop and web): a touch stroke in progress when the pen hovers or touches is cancelled; touch strokes whose last sample is at most `PALM_RETRACT_MS` (1 s) before the pen arrives are removed without an undo step (the redo history they cleared comes back), unless another edit, undo or tool change came in between; a touch contact larger than `PALM_CONTACT_MM` (20 mm, from the Windows contact rectangle and the digitizer size, or `PointerEvent.width`/`height`) neither draws nor pans.
 
 Expected (like OneNote): once a pen has been used, one finger pans and two fingers zoom while the pen draws; without a
 pen, mouse and finger draw with the selected tool; an explicit "draw with touch" toggle; a palm on the screen while

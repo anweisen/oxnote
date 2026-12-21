@@ -3,7 +3,7 @@
 use oxnote_canvas::nav::{Navigator, PINCH_PX, ZOOM_PX};
 use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
-use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
+use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
@@ -24,6 +24,8 @@ const FIT_MARGIN_PT: f32 = 18.0;
 const LINE_PX: f32 = 40.0;
 /// A pixel wheel delta at least this large (CSS pixels) is a mouse wheel notch, not a touchpad or precise wheel.
 const NOTCH_MIN_PX: f32 = 50.0;
+/// A CSS pixel is 1/96 inch.
+const MM_PER_CSS_PX: f32 = 25.4 / 96.0;
 
 fn route_name(r: Route) -> &'static str {
   match r {
@@ -458,9 +460,31 @@ impl Viewer {
     self.router.pen_seen()
   }
 
-  /// The pen hovers at `t_ms` (`PointerEvent.timeStamp`); true if it is the first pen seen.
-  pub fn pen_hover(&mut self, t_ms: f64) -> bool {
-    self.router.pen_hover(t_ms)
+  /// The pen hovers at `t_ms` (`PointerEvent.timeStamp`). Returns the words that apply, space-separated: `first` (the
+  /// first pen seen), `cancel` (the touch stroke in progress was a palm and is dropped: end it without
+  /// `pointer_up`), `retract` (finger strokes from just before were a palm and are gone).
+  pub fn pen_hover(&mut self, t_ms: f64) -> String {
+    let first = self.router.pen_hover(t_ms);
+    let palm = self.apply_palm();
+    let words = [
+      (first, "first"),
+      (palm.cancel, "cancel"),
+      (palm.retract_since.is_some(), "retract"),
+    ];
+    let words: Vec<_> = words.iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
+    words.join(" ")
+  }
+
+  /// Applies what the pen arriving did to touch strokes ([`Palm`]).
+  fn apply_palm(&mut self) -> Palm {
+    let palm = self.router.take_palm();
+    if palm.cancel {
+      self.pointer_cancel();
+    }
+    if let Some(since) = palm.retract_since {
+      self.edit(|e| e.retract_touch(since).map(drop));
+    }
+    palm
   }
 
   pub fn pen_leave(&mut self) {
@@ -471,7 +495,9 @@ impl Viewer {
   /// `pointer_down`), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as `pointer`), `pan`
   /// (drags the view; later moves return `view` and lift returns `pointer`), `gesture` (part of a touch pan/zoom).
   /// `button` as `PointerEvent.button` (0 left, 1 middle, 2 right, 5 pen eraser); `ctrl`: Ctrl or Cmd held (a left
-  /// drag pans). A read-only notebook pans with mouse and finger as the hand does.
+  /// drag pans). A read-only notebook pans with mouse and finger as the hand does. `width`, `height`: the contact
+  /// size in CSS pixels (`PointerEvent.width`, `height`; 1 where the browser does not know it): a touch larger than a
+  /// finger is a palm and ignored. A pen touching down may take back finger strokes from just before (a palm).
   #[allow(clippy::too_many_arguments)]
   pub fn route_down(
     &mut self,
@@ -482,6 +508,8 @@ impl Viewer {
     t_ms: f64,
     button: i16,
     ctrl: bool,
+    width: f32,
+    height: f32,
   ) -> String {
     let device = match pointer_type {
       "pen" => Device::Pen,
@@ -497,8 +525,10 @@ impl Viewer {
       hand: self.tool.is_none() || !self.editable(),
       button,
       ctrl,
+      contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
     };
     let route = self.router.down(id, device, (x, y), t_ms, press);
+    self.apply_palm();
     match route {
       Route::Pan => self.mouse_pan = Some(id),
       Route::Pointer | Route::CancelThenPointer | Route::EndThenPointer => self.mouse_pan = None,

@@ -34,7 +34,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::Pointer::{
   GetPointerDeviceRects, GetPointerInfo, GetPointerInfoHistory, GetPointerPenInfo, GetPointerPenInfoHistory,
-  GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
+  GetPointerTouchInfo, GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_FLAGS, POINTER_INFO,
+  POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -228,6 +229,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
         hand: !pen.tool(),
         button: Button::Primary,
         ctrl: false,
+        contact_mm: None,
       },
     ),
     WM_POINTERUPDATE if flags.contains(POINTER_FLAG_INCONTACT) && !flags.contains(POINTER_FLAG_CANCELED) => {
@@ -239,6 +241,15 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     }
     _ => pen.router.borrow_mut().up(id),
   };
+  // a palm that drew before the pen came: the touch stroke in progress and those from just before go
+  let palm = pen.router.borrow_mut().take_palm();
+  let inking_touch = shared.inking.get().is_some_and(|i| i != id);
+  for e in crate::pen::palm_events(palm, inking_touch) {
+    if e == PenEvent::Cancel {
+      shared.inking.set(None);
+    }
+    pen.push(e);
+  }
   if first && pen.router.borrow().pen_seen() {
     pen.push(PenEvent::PenSeen);
   }
@@ -322,6 +333,7 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
         hand: !pen.tool(),
         button: Button::Primary,
         ctrl: false,
+        contact_mm: contact_mm(id),
       },
     ),
     WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => pen.router.borrow_mut().moved(id, at),
@@ -378,6 +390,23 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
   let samples = history.iter().map(|p| sample(p, origin, &view)).collect();
   ink(shared, hwnd, msg, id, PointerKind::Touch, flags, samples)
+}
+
+/// Larger side of a touch contact in mm: its contact rectangle (pixels) scaled by the digitizer's size (himetric) per
+/// display pixel. `None` where the digitizer reports no contact area.
+fn contact_mm(id: u32) -> Option<f32> {
+  let mut touch = POINTER_TOUCH_INFO::default();
+  unsafe { GetPointerTouchInfo(id, &mut touch) }.ok()?;
+  if touch.touchMask & TOUCH_MASK_CONTACTAREA == 0 {
+    return None;
+  }
+  let (mut dev, mut disp) = (RECT::default(), RECT::default());
+  unsafe { GetPointerDeviceRects(touch.pointerInfo.sourceDevice, &mut dev, &mut disp) }.ok()?;
+  let mm_per_px = |himetric: i32, px: i32| (himetric > 0 && px > 0).then(|| himetric as f32 / 100.0 / px as f32);
+  let mx = mm_per_px(dev.right - dev.left, disp.right - disp.left)?;
+  let my = mm_per_px(dev.bottom - dev.top, disp.bottom - disp.top)?;
+  let c = touch.rcContact;
+  Some(((c.right - c.left) as f32 * mx).max((c.bottom - c.top) as f32 * my))
 }
 
 /// Feeds a drawing contact to the editor and draws the stroke in progress.

@@ -859,6 +859,7 @@ impl Viewer {
       hand: self.tool.is_none(),
       button,
       ctrl: e.modifiers.control || e.modifiers.platform,
+      contact_mm: None,
     };
     let t = self.started.elapsed().as_secs_f64() * 1000.0;
     match self.with_router(|r| r.down(id, Device::Mouse, at, t, press)) {
@@ -1099,6 +1100,7 @@ impl Viewer {
         self.prepare_hits();
         cx.notify();
       }
+      PenEvent::Retract(since) => self.edit(cx, |ed| ed.retract_touch(since).map(drop)),
       PenEvent::PenSeen => {}
     }
   }

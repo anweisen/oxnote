@@ -541,7 +541,8 @@ function input() {
     viewer.stop_motion();
     const seen = viewer.pen_seen();
     const [x, y] = sample(e);
-    const route = viewer.route_down(e.pointerId, e.pointerType, x, y, e.timeStamp, e.button, e.ctrlKey || e.metaKey);
+    const ctrl = e.ctrlKey || e.metaKey;
+    const route = viewer.route_down(e.pointerId, e.pointerType, x, y, e.timeStamp, e.button, ctrl, e.width, e.height);
     if (seen !== viewer.pen_seen()) saveTouch();
     if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
@@ -558,7 +559,16 @@ function input() {
   });
   stage.addEventListener("pointermove", (e) => {
     if (!viewer) return;
-    if (e.pointerType === "pen" && !e.buttons && viewer.pen_hover(e.timeStamp)) saveTouch();
+    if (e.pointerType === "pen" && !e.buttons) {
+      // a palm that drew before the pen came is dropped by the viewer
+      const hover = viewer.pen_hover(e.timeStamp);
+      if (hover.includes("first")) saveTouch();
+      if (hover.includes("cancel") && active?.type === "touch") {
+        active = null;
+        inking = false;
+      }
+      if (hover.includes("cancel") || hover.includes("retract")) afterEdit();
+    }
     const [x, y] = sample(e);
     const route = viewer.route_move(e.pointerId, x, y, e.timeStamp);
     if (route === "view") redraw();

@@ -992,6 +992,58 @@ server.listen(0, async () => {
     got = await taken();
     check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
     check((await touch.evaluate(() => localStorage.getItem("oxnote-touch"))) === "draw", "the toggle is remembered");
+    // M10-3 with "Touch: draw": a palm stroke that ended just before the pen comes into range is taken back, one in
+    // progress when the pen hovers is dropped, and a contact larger than a finger draws nothing. Ink is measured where
+    // each one goes (the pen hovering draws its own pointer elsewhere).
+    const band = (y) => ({ x: tx + 50, y: ty + y - 15, width: 170, height: 30 });
+    const ink = (y) => inked(touch, band(y));
+    await touch.waitForTimeout(100);
+    const [blank1, blank2, blank3] = [await ink(100), await ink(150), await ink(200)];
+    await drag(tx + 60, ty + 100, 90, 5);
+    await touch.waitForTimeout(100);
+    const palm1 = await ink(100);
+    check(palm1 > blank1, `a palm landing before the pen draws at first (${blank1} -> ${palm1})`);
+    await pen("mouseMoved", tx - 200, ty - 150, false);
+    await touch.waitForTimeout(200);
+    const back1 = await ink(100);
+    check(back1 === blank1, `the pen coming into range takes back the palm stroke from just before (${back1})`);
+    check((await taken()).filter((c) => c[0] === "pointer_down").length === 1, "the palm stroke reached the editor");
+    await touch.waitForTimeout(400);
+    await fingers("touchStart", [[tx + 60, ty + 150]]);
+    for (let i = 1; i <= 5; i++) await fingers("touchMove", [[tx + 60 + i * 15, ty + 150]]);
+    await touch.waitForTimeout(100);
+    const wet2 = await ink(150);
+    await pen("mouseMoved", tx - 200, ty - 150, false);
+    for (let i = 6; i <= 10; i++) await fingers("touchMove", [[tx + 60 + i * 15, ty + 150]]);
+    await fingers("touchEnd", []);
+    await touch.waitForTimeout(200);
+    got = await taken();
+    const back2 = await ink(150);
+    check(
+      wet2 > blank2 && back2 === blank2 && !got.some((c) => c[0] === "pointer_up"),
+      `a palm stroke in progress when the pen hovers is dropped (${blank2} -> ${wet2} -> ${back2}): ${JSON.stringify(got)}`,
+    );
+    await touch.waitForTimeout(400);
+    // CDP contact radius in CSS pixels: `PointerEvent.width` is twice it (50 -> 26 mm, 20 -> 11 mm)
+    const wide = (type, x, y, radius) =>
+      tc.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: type === "touchEnd" ? [] : [{ x, y, id: 0, radiusX: radius, radiusY: radius }],
+      });
+    const contact = async (radius) => {
+      await wide("touchStart", tx + 60, ty + 200, radius);
+      for (let i = 1; i <= 10; i++) await wide("touchMove", tx + 60 + i * 9, ty + 200, radius);
+      await wide("touchEnd");
+      await touch.waitForTimeout(100);
+      return [await taken(), await ink(200)];
+    };
+    const [calls3, ink3] = await contact(50);
+    check(calls3.length === 0 && ink3 === blank3, `a 26 mm contact draws nothing (${ink3}): ${JSON.stringify(calls3)}`);
+    const [calls4, ink4] = await contact(20);
+    check(
+      calls4.length === 2 && calls4[0][1] === "touch" && ink4 > blank3,
+      `an 11 mm fingertip draws (${ink4}): ${JSON.stringify(calls4)}`,
+    );
     await touch.close();
 
     // M10-10: a dragged selection moves on screen before the drop; a drop that moves nothing leaves it in place

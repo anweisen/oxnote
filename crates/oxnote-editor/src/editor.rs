@@ -133,6 +133,12 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   redo: Vec<Vec<Change>>,
   /// Changes of the eraser gesture in progress, one undo step at pointer up.
   pending: Vec<Change>,
+  /// The gesture in progress comes from touch: the time of its latest sample.
+  touch_end: Option<u32>,
+  /// Touch gestures on top of the undo history with no other edit since, the time of each one's last sample (see
+  /// [`Editor::retract_touch`]), and the redo history the first of them cleared.
+  palm: Vec<u32>,
+  palm_redo: Option<Vec<Vec<Change>>>,
   ink_layers: HashMap<PageId, BlockId>,
   cache: Option<PageCache>,
   index: Option<StrokeIndex<(BlockId, StrokeId)>>,
@@ -168,6 +174,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       undo: Vec::new(),
       redo: Vec::new(),
       pending: Vec::new(),
+      touch_end: None,
+      palm: Vec::new(),
+      palm_redo: None,
       ink_layers: HashMap::new(),
       cache: None,
       index: None,
@@ -454,6 +463,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     if tool != Tool::Lasso {
       self.cancel_drag();
+    }
+    if tool != self.tool {
+      self.forget_palm();
     }
     self.tool = tool;
     Ok(())
@@ -901,7 +913,41 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if !applied.is_empty() {
       self.undo.push(applied);
       self.redo.clear();
+      self.forget_palm();
     }
+  }
+
+  /// An edit of the user's own: touch strokes before it are no longer taken back.
+  fn forget_palm(&mut self) {
+    self.palm.clear();
+    self.palm_redo = None;
+  }
+
+  /// Takes back the touch strokes on top of the undo history whose last sample is at or after `since_ms` (the clock of
+  /// [`Sample::t_ms`]): a palm that drew before the pen came ([`crate::route::Palm`]). They leave no undo step, and
+  /// the redo history they cleared comes back. Strokes before another edit of the user's own stay. Returns whether
+  /// anything changed.
+  pub fn retract_touch(&mut self, since_ms: f64) -> Result<bool, EditorError> {
+    let mut changed = false;
+    while let Some(&end) = self.palm.last()
+      && f64::from(end) >= since_ms
+    {
+      self.palm.pop();
+      let Some(group) = self.undo.pop() else { break };
+      changed |= !self.run(inverse(&group), true)?.is_empty();
+    }
+    if self.palm.is_empty()
+      && let Some(redo) = self.palm_redo.take()
+    {
+      self.redo = redo;
+    }
+    // older ones stay for good: the pen came after them
+    self.forget_palm();
+    if changed {
+      self.prune_selection();
+      self.trim()?;
+    }
+    Ok(changed)
   }
 
   // ---- undo
@@ -928,6 +974,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.writable()?;
     self.text_blur()?;
     self.pointer_cancel()?;
+    self.forget_palm();
     let group = match undo {
       true => self.undo.pop(),
       false => self.redo.pop(),
@@ -952,6 +999,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn pointer_down(&mut self, kind: PointerKind, sample: Sample) -> Result<(), EditorError> {
     self.pointer_cancel()?;
     self.page.ok_or(EditorError::NoPage)?;
+    self.touch_end = (kind == PointerKind::Touch).then_some(sample.t_ms);
     let p = Point::new(sample.x, sample.y);
     let tool = if kind == PointerKind::Eraser {
       Tool::Eraser
@@ -997,6 +1045,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Samples of one move event (coalesced ones in order, predicted ones last).
   pub fn pointer_move(&mut self, samples: &[Sample]) -> Result<(), EditorError> {
+    if let Some(end) = &mut self.touch_end
+      && let Some(s) = samples.iter().rev().find(|s| !s.predicted)
+    {
+      *end = s.t_ms;
+    }
     match &mut self.gesture {
       None => {}
       Some(Gesture::Ink(b)) => b.push(samples),
@@ -1023,6 +1076,26 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Ends the gesture: stores the stroke, closes the erase step, selects what the lasso holds, moves a dragged
   /// selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
+    let Some(end) = self.touch_end.take() else {
+      return self.gesture_up();
+    };
+    let (palm, palm_redo) = (std::mem::take(&mut self.palm), self.palm_redo.take());
+    let cleared = palm_redo.is_none().then(|| self.redo.clone());
+    let steps = self.undo.len();
+    let result = self.gesture_up();
+    if self.undo.len() == steps + 1 {
+      self.palm = palm;
+      self.palm.push(end);
+      self.palm_redo = palm_redo.or(cleared);
+    } else if self.undo.len() == steps {
+      // nothing stored (an empty stroke, a lasso that only selects): what came before can still be taken back
+      self.palm = palm;
+      self.palm_redo = palm_redo;
+    }
+    result
+  }
+
+  fn gesture_up(&mut self) -> Result<(), EditorError> {
     match self.gesture.take() {
       None => Ok(()),
       Some(Gesture::Ink(b)) => match b.finish(StrokeId::new()) {
@@ -1051,6 +1124,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Drops the gesture without effect (what an eraser already removed stays removed, as one undo step).
   pub fn pointer_cancel(&mut self) -> Result<(), EditorError> {
+    self.touch_end = None;
     if let Some(Gesture::Erase(_)) = self.gesture {
       let pending = std::mem::take(&mut self.pending);
       self.record(pending);

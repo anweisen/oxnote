@@ -352,16 +352,21 @@ impl Viewer {
       hand,
       button: g.button.button(),
       ctrl: g.ctrl,
+      contact_mm: None,
     };
     let route = self.with_router(|r| match phase {
       Phase::Down => r.down(id, device, at, t, press),
       Phase::Move => r.moved(id, at),
       Phase::Up | Phase::Cancel => r.up(id),
     });
+    let palm = self.with_router(|r| r.take_palm());
     let Some(a) = &mut self.automation else {
       return Response::err("automation is off");
     };
-    let mut events = Vec::new();
+    let mut events = crate::pen::palm_events(palm, a.inking && kind != WireKind::Pen);
+    if events.contains(&PenEvent::Cancel) {
+      a.inking = false;
+    }
     let mut mouse_view = None;
     let name = match route {
       Route::Ignore => "ignored",

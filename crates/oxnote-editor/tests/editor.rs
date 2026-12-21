@@ -1283,3 +1283,98 @@ fn selection_bounds_cover_hard_pressure() {
   let drawn = oxnote_ink::InkStyle::pen().width * oxnote_ink::PRESSURE_PEAK;
   assert!((r.size.height - drawn).abs() < 0.01, "{r:?}, drawn {drawn} pt wide");
 }
+
+/// A stroke drawn with `kind` whose samples are at `t0`, `t0 + 10`, ... ms.
+fn timed(ed: &mut Editor<MemoryStorage>, kind: PointerKind, t0: u32, pts: &[(f32, f32)]) {
+  let s = |i: usize| Sample::new(pts[i].0, pts[i].1, t0 + i as u32 * 10);
+  ed.pointer_down(kind, s(0)).unwrap();
+  let rest: Vec<Sample> = (1..pts.len()).map(s).collect();
+  ed.pointer_move(&rest).unwrap();
+  ed.pointer_up().unwrap();
+}
+
+#[test]
+fn a_retracted_palm_stroke_leaves_nothing_the_user_sees_and_no_undo_step() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (40.0, 10.0)]);
+  draw(&mut ed, &[(10.0, 30.0), (40.0, 30.0)]);
+  ed.undo().unwrap();
+  let before = normalized(&ed.page().unwrap());
+  assert!(ed.can_redo());
+  // two palm strokes, the second ending at 1220 ms
+  timed(&mut ed, PointerKind::Touch, 1000, &[(100.0, 100.0), (120.0, 105.0)]);
+  timed(
+    &mut ed,
+    PointerKind::Touch,
+    1200,
+    &[(100.0, 150.0), (110.0, 150.0), (125.0, 152.0)],
+  );
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 3);
+  assert!(!ed.can_redo(), "a stroke ends the redo history");
+  ed.take_delta();
+  assert!(ed.retract_touch(1010.0).unwrap());
+  assert_eq!(normalized(&ed.page().unwrap()), before);
+  assert_eq!(ed.take_delta().removed_strokes.len(), 2, "the canvas drops both");
+  assert!(ed.can_redo(), "the redo history is back as if the palm never drew");
+  ed.undo().unwrap();
+  assert!(
+    strokes(&ed.page().unwrap()).is_empty(),
+    "the next undo takes the first pen stroke"
+  );
+  assert!(!ed.can_undo());
+  ed.redo().unwrap();
+  assert_eq!(reopen(&ed), ed.notebook(), "the store holds what the page shows");
+  assert_eq!(
+    strokes(reopen(&ed).pages().next().unwrap()).len(),
+    1,
+    "the store has no palm stroke"
+  );
+}
+
+#[test]
+fn only_touch_strokes_that_ended_late_enough_are_retracted() {
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 0, &[(10.0, 10.0), (40.0, 10.0)]);
+  timed(&mut ed, PointerKind::Touch, 2000, &[(10.0, 30.0), (40.0, 30.0)]);
+  assert!(ed.retract_touch(1500.0).unwrap());
+  assert_eq!(
+    strokes(&ed.page().unwrap()).len(),
+    1,
+    "the one that ended long before stays"
+  );
+  assert!(ed.can_undo());
+  assert!(
+    !ed.retract_touch(-1000.0).unwrap(),
+    "a stroke kept once is not taken back later"
+  );
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+#[test]
+fn pen_and_mouse_strokes_and_edits_in_between_are_never_retracted() {
+  for kind in [PointerKind::Pen, PointerKind::Mouse] {
+    let mut ed = editor();
+    timed(&mut ed, kind, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+    assert!(!ed.retract_touch(0.0).unwrap(), "{kind:?}");
+    assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+  }
+  // a pen stroke after the finger stroke
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  timed(&mut ed, PointerKind::Pen, 1100, &[(10.0, 30.0), (40.0, 30.0)]);
+  assert!(!ed.retract_touch(0.0).unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 2);
+  // a tool change after the finger stroke
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  ed.set_tool(Tool::Highlighter).unwrap();
+  assert!(!ed.retract_touch(0.0).unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+  // an undo and redo after the finger stroke
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  ed.undo().unwrap();
+  ed.redo().unwrap();
+  assert!(!ed.retract_touch(0.0).unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
