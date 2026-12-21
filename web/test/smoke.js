@@ -246,7 +246,7 @@ server.listen(0, async () => {
       await page.emulateMedia({ colorScheme });
       await page.waitForFunction(
         (name) => document.querySelector('link[rel="icon"]').href.endsWith("/" + name),
-        `logo-${colorScheme}.svg`,
+        `pkg/logo-${colorScheme}.svg`,
       );
       // Headless Chromium does not fetch tab icons on its own.
       const size = await page.evaluate(async () => {

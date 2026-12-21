@@ -29,7 +29,7 @@ public static class Resources {
 $module = [Resources]::LoadLibraryEx((Resolve-Path $Executable).Path, [IntPtr]::Zero, 2)
 if ($module -eq [IntPtr]::Zero) { throw "Cannot load resources from $Executable" }
 $group = [Resources]::Read($module, 1, 14)
-$ico = [IO.File]::ReadAllBytes("$PSScriptRoot/../crates/oxnote-desktop/oxnote.ico")
+$ico = [IO.File]::ReadAllBytes("$PSScriptRoot/../tools/icons/generated/oxnote.ico")
 $count = [BitConverter]::ToUInt16($ico, 4)
 if ([BitConverter]::ToUInt16($group, 4) -ne $count) { throw 'Wrong icon count' }
 for ($i = 0; $i -lt $count; $i++) {

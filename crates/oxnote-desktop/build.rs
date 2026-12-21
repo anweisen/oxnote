@@ -5,7 +5,7 @@ fn main() {
   let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
   if os == "windows" {
     println!("cargo::rerun-if-changed=icon.rc");
-    println!("cargo::rerun-if-changed=oxnote.ico");
+    println!("cargo::rerun-if-changed=../../tools/icons/generated/oxnote.ico");
     embed_resource::compile("icon.rc", embed_resource::NONE)
       .manifest_required()
       .expect("compile the Oxnote icon resource");

@@ -22,7 +22,7 @@ wgpu page renderer and a command-line tool; the app shells come next.
 | `crates/oxnote-cli` | The `oxnote` binary: `import`, `info`, `convert`, `probe` and `render`. |
 | `crates/oxnote-buildinfo` | Version, git commit (`-dirty` with uncommitted changes) and build profile of the running binary; `OXNOTE_BUILD_COMMIT` overrides git, no git gives `unknown`. |
 | `xtask` | Repository checks behind `cargo xtask` (alias in `.cargo/config.toml`); not shipped. |
-| `tools/icons` | Shared mark and palettes. Run `cargo icons` to regenerate the web and desktop icons, `cargo icons --check` to detect drift. |
+| `tools/icons` | Shared mark, palettes and tracked outputs in `generated/`. Run `cargo icons` to regenerate them or `cargo icons --check` to detect drift. |
 
 Planned: a SwiftUI shell on iPad.
 

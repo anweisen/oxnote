@@ -1916,7 +1916,7 @@ pub fn run(mut opts: Options) {
           app_id: Some("oxnote".into()),
           #[cfg(target_os = "linux")]
           icon: Some(Arc::new(
-            image::load_from_memory(include_bytes!("../oxnote.png"))
+            image::load_from_memory(include_bytes!("../../../tools/icons/generated/oxnote.png"))
               .expect("generated icon")
               .into_rgba8(),
           )),

@@ -13,8 +13,8 @@ fn check_png(bytes: &[u8], size: u32) {
 
 #[test]
 fn desktop_sizes_and_alpha() {
-  check_png(include_bytes!("../../../crates/oxnote-desktop/oxnote.png"), 512);
-  let ico = include_bytes!("../../../crates/oxnote-desktop/oxnote.ico");
+  check_png(include_bytes!("../generated/oxnote.png"), 512);
+  let ico = include_bytes!("../generated/oxnote.ico");
   assert_eq!(ico[..6], [0, 0, 1, 0, 8, 0]);
   for (entry, size) in ico[6..]
     .as_chunks::<16>()
@@ -33,8 +33,8 @@ fn desktop_sizes_and_alpha() {
 fn both_palettes_keep_the_same_paths_and_visible_accents() {
   let mut geometry = Vec::new();
   for svg in [
-    include_str!("../../../web/logo-light.svg"),
-    include_str!("../../../web/logo-dark.svg"),
+    include_str!("../generated/logo-light.svg"),
+    include_str!("../generated/logo-dark.svg"),
   ] {
     assert!(!svg.contains('$'));
     let tree = usvg::Tree::from_str(svg, &Default::default()).unwrap();

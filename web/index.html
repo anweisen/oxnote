@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>oxnote</title>
-<link rel="icon" type="image/svg+xml" href="logo-light.svg">
+<link rel="icon" type="image/svg+xml" href="pkg/logo-light.svg">
 <script>
   const darkIcons = matchMedia("(prefers-color-scheme: dark)");
   function updateIcon() {
-    document.querySelector('link[rel="icon"]').href = darkIcons.matches ? "logo-dark.svg" : "logo-light.svg";
+    document.querySelector('link[rel="icon"]').href = darkIcons.matches ? "pkg/logo-dark.svg" : "pkg/logo-light.svg";
   }
   updateIcon();
   darkIcons.addEventListener("change", updateIcon);

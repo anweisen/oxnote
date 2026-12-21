@@ -9,4 +9,5 @@ cargo build --locked -p oxnote-web --target wasm32-unknown-unknown --profile "$p
 dir=$profile
 [ "$profile" = dev ] && dir=debug
 wasm-bindgen --target web --no-typescript --out-dir web/pkg "target/wasm32-unknown-unknown/$dir/oxnote_web.wasm"
+cp tools/icons/generated/logo-light.svg tools/icons/generated/logo-dark.svg web/pkg/
 ls -l web/pkg

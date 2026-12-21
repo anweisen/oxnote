@@ -53,19 +53,22 @@ fn main() -> Result<()> {
     [arg] if arg == "--check" => true,
     _ => bail!("usage: cargo icons [--check]"),
   };
-  let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+  let output = Path::new(env!("CARGO_MANIFEST_DIR")).join("generated");
   let palettes: BTreeMap<String, Palette> = serde_json::from_str(include_str!("../palettes.json"))?;
   let light = svg(&palettes["light"])?;
   let dark = svg(&palettes["dark"])?;
   let tree = usvg::Tree::from_str(&light, &Default::default())?;
   usvg::Tree::from_str(&dark, &Default::default())?;
+  if !check {
+    fs::create_dir_all(&output)?;
+  }
   for (name, data) in [
-    ("web/logo-light.svg", light.into_bytes()),
-    ("web/logo-dark.svg", dark.into_bytes()),
-    ("crates/oxnote-desktop/oxnote.png", png(&tree, 512)?),
-    ("crates/oxnote-desktop/oxnote.ico", ico(&tree)?),
+    ("logo-light.svg", light.into_bytes()),
+    ("logo-dark.svg", dark.into_bytes()),
+    ("oxnote.png", png(&tree, 512)?),
+    ("oxnote.ico", ico(&tree)?),
   ] {
-    let path = root.join(name);
+    let path = output.join(name);
     if fs::read(&path).ok().as_ref() != Some(&data) {
       ensure!(!check, "{name} missing or stale, run cargo icons");
       fs::write(path, data).context(name)?;
