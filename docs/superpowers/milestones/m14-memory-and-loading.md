@@ -8,7 +8,7 @@ Plan: [2026-12-17-m14-memory-and-loading.md](../plans/2026-12-17-m14-memory-and-
 
 ### M14-1 Memory budget: load what is visible, keep what is cheap
 
-Status: needs check (Windows W1–W5).
+Status: done except memory, slightly over (Windows W1-W5, 2026-12-21, laptop, main `3737f4a`). P2 first open 7.0 s, warm 0.43 s; after a 105-page walk 424-516 MB private, 320-325 MB after 13 s idle (about 7 % over 300 MB; image cache 61 MB, PDF 15 MB, the rest outside the counters); P1 idle 310 MB. `latency_full` p95 about 17-18 ms. Open: the remaining 7 %, `info` never writes the cache, and the old-format snapshot (`<device>.json`) stays on disk beside `v4/`.
 
 Report (user, Windows, 2026-12-05): opening the P2 notebook (one section, 105 pages, 464 assets) took the desktop app
 above 1 GB of RAM; OneNote stays around 300 MB with several notebooks open.
@@ -180,7 +180,7 @@ before publication. Verify with `writer_lock_error_prevents_edits_and_imports` a
 
 ### M14-4 Scrolling and panning dense handwriting across zoom levels
 
-Status: needs Windows verification (2026-12-20). Keep open through Task 10.
+Status: scrolling passes (Windows W3, 2026-12-21, laptop, main `3737f4a`: frame p99 <= 6.6 ms, input to present p99 <= 20.6 ms at 30-125 %); the 70/80 % delay did not reproduce with synthetic input or for the user. Open: a real wheel notch on the dense page lags OneNote by 1-2 frames and oxnote has no wheel glide (OneNote glides about 270 ms).
 
 On Windows, scrolling and panning a densely handwritten imported page at about 30 % zoom visibly lagged.
 OneNote moved smoothly on the same laptop. Reproduce in a release build on P2 and with a shareable synthetic

@@ -68,7 +68,7 @@ Status: done. The source, generator, checks, integrations and generated icons la
 
 ### M17-6 Check desktop icon appearance
 
-Status: needs check (follow-up).
+Status: needs check (Linux X11 and Wayland, Explorer Small). Windows part done on the laptop 2026-12-21: `check-windows-icon.ps1` passes on PowerShell 5.1, Explorer Details and Large look right.
 
 Check Explorer Small and Large icon views and the legibility of the mark in Details view. Check icon appearance and
 window grouping in Linux desktop sessions on X11 and Wayland. Run the updated verifier on Windows PowerShell 5.1.

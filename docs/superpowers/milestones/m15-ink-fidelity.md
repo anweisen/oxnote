@@ -60,7 +60,7 @@ and dots too if the shared curve changes.
 
 ### M15-4 Images not matched by position against OneNote
 
-Status: fixed for P2 and the public sample (`5190357`); open until the Task 10 W5 run on P1. Moved from M9-4.
+Status: done (`5190357`; P1 W5 on the laptop 2026-12-21: 465 of 465 images within 0.05 pt, the 15 user-resized printouts included, so OneNote keeps the 1.44 pt after a resize). Moved from M9-4.
 
 W5 on P2 (2026-12-16, OneNote COM page XML vs `oxnote probe`, 348 page-level images): every position on P2 matches
 OneNote (< 0.01 pt). P1 has no W5 run yet, so the 8 earlier M9-1 unmatched images (which were on P1/P2) are checked

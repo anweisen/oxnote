@@ -10,7 +10,7 @@ Plan: [2026-12-16-m10-canvas-ux.md](../plans/2026-12-16-m10-canvas-ux.md). M10-9
 
 ### M10-1 Continuous zoom
 
-Status: needs check (Windows: W1-W7).
+Status: done (Windows W3 passed 2026-12-21, laptop, main `3737f4a`: Ctrl+wheel animates and adds up, touchscreen and touchpad pinch confirmed after `4f11b10`).
 
 Problem: zoom moves in hard steps. Expected: continuous zoom like OneNote: pinch on touch screens and trackpads,
 Ctrl+wheel with smooth deltas (high-resolution wheel, precision touchpad), anchored at the cursor or pinch centre.
@@ -25,7 +25,7 @@ mouse wheel on Windows and sees no steps.
 
 ### M10-2 Scrolling bounded to the page content
 
-Status: needs check (Windows: W1-W7).
+Status: open. Bounds pass Windows W4 (2026-12-21, laptop, main `3737f4a`), but the user wants about one page of scroll past the content like OneNote (now half a viewport, `nav.rs` `SCROLL_EXTRA`).
 
 Problem: pan and scroll are unbounded; the page can be moved far away from any content. Expected like OneNote: no
 scrolling above or left of the page origin beyond a small margin; right and down limited to the content extent plus a
@@ -33,7 +33,7 @@ margin; the page still grows when writing near the edge.
 
 ### M10-3 Touch pans while the pen draws; mouse and touch draw without a pen
 
-Status: needs check (real pen on Windows with the user).
+Status: open. "Touch: pan" passes Windows W2 (2026-12-21, laptop, main `3737f4a`); with "Touch: draw" a palm edge landing before the pen leaves short strokes (0.04-2.2 s). Proposed fix in `route.rs`: cancel a touch stroke when the pen hovers, drop touch strokes that ended just before it arrives.
 
 Expected (like OneNote): once a pen has been used, one finger pans and two fingers zoom while the pen draws; without a
 pen, mouse and finger draw with the selected tool; an explicit "draw with touch" toggle; a palm on the screen while
@@ -61,7 +61,7 @@ Left: the palm test with the Windows setting off, with "Touch: pan" and "Touch: 
 
 ### M10-6 Pen always writes; tools need no switching between pen and finger
 
-Status: needs check (Windows: W1-W7).
+Status: done (Windows W1 passed 2026-12-21, laptop, main `3737f4a`: start mode from `SM_DIGITIZER`, pen writes with the hand tool).
 
 Report (user, real S Pen on Windows, 2026-12-05): with the hand tool selected (the default) the pen pans like the
 finger; having to pick hand or a pen tool explicitly when using an S Pen or Apple Pencil is bad UX. Expected: as
@@ -119,7 +119,7 @@ Status: moved to M16 (M16-1) on 2026-12-16; full text there.
 
 ### M10-4 Pen latency and frame time on huge pages
 
-Status: needs check (Windows: W8).
+Status: open for the synthetic page only. P2's largest page is smooth at 70-80 % and writing is direct (Windows W8, 2026-12-21, laptop, main `3737f4a`). The synthetic page at about 35 % scrolls at a low frame rate, and a 0.5-0.8 s snapshot stall comes 5 s after an edit.
 
 Problem: latency feels good on a small page; it must stay good on huge pages (thousands of ink containers, images,
 PDF pages). Measure input-to-present latency (injected pen end-to-end, p50/p95) and frame times while writing and
@@ -206,7 +206,7 @@ because the canvas does not use tilt or azimuth for width yet (recorded only); s
 
 ### M10-7 Kinetic scrolling after a pan
 
-Status: needs check (Windows: W1-W7).
+Status: done (Windows W5 passed 2026-12-21, laptop, main `3737f4a`).
 
 Report (user, 2026-12-07): scrolling with the finger is not smooth physical scrolling like every iPad app, where the
 page keeps going for a bit after you let go.
@@ -225,7 +225,7 @@ it feels like an iPad app.
 
 ### M10-10 Lasso selection lags behind the pen on huge pages
 
-Status: needs check (Windows: W8).
+Status: open for the synthetic page only: lasso on P2 keeps up (Windows W8, 2026-12-21, laptop, main `3737f4a`), on the synthetic page at about 35 % it runs at a low frame rate.
 
 Report (user, 2026-12-07): on a huge or very full page the lasso select tool drags with a lot of delay behind the pen;
 OneNote is faster there.
