@@ -68,10 +68,12 @@ holds the animations and fling state and changes a `View` passed in. The desktop
 
 - **Bounds (M10-2).** Per axis, with `c` the content bounds (`Canvas::page_bounds`, `None` = empty page):
   `lo = min(0, c.min) - SCROLL_MARGIN_PT` (24 pt) and `hi = max(lo, c.max + SCROLL_EXTRA * viewport - viewport)`,
-  viewport in points at the current zoom, `SCROLL_EXTRA = 0.5`. The origin is clamped into `lo..=hi` after every
+  viewport in points at the current zoom, `SCROLL_EXTRA = 1.0` (0.5 until the Windows check, user 2026-12-21: one
+  page past the content like OneNote). The origin is clamped into `lo..=hi` after every
   navigation input (pan, wheel, zoom, fling step); content shrinking never moves the view by itself. Writing near the
   right or bottom edge grows `c`, so the range grows: the page grows like OneNote's. When the content is smaller than
-  the viewport the origin is pinned at `lo` (top left).
+  the viewport, the content can still scroll up and left until its far edge reaches the view's top and left; an
+  empty page stays at `lo`.
 - **Zoom animation (M10-1).** A notch sets `target = clamp(target_or_current * ZOOM_PER_NOTCH^notches)`
   (`ZOOM_PER_NOTCH = 1.2`, zoom 5 % to 1600 % as today) and restarts an ease-out cubic of `ZOOM_ANIM_MS = 120` from
   the current zoom, anchored at the cursor. Each step sets `zoom(t)` from the closed form and applies it with
@@ -181,7 +183,7 @@ Each with its reason; the user may overrule any of them.
    per-notch step is close to 10-20 %; 100-150 ms was the requested range.
 6. Fling constants (100 ms window, tau 325 ms, 0.15 px/ms start, 0.01 px/ms stop, 8 px/ms cap, 50 ms stale): the
    iOS-style decay commonly used for iPad feel; tuned on the laptop in W5.
-7. Bounds: 24 pt margin above and left, half a viewport beyond the content right and down, hard stop without
+7. Bounds: 24 pt margin above and left, one viewport beyond the content right and down, hard stop without
    bounce, clamped on navigation only: OneNote keeps room to write below the content and never yanks the view.
 8. Wheel scrolling without Ctrl stays immediate: the report was about zoom; animating scroll is a separate feel
    change.

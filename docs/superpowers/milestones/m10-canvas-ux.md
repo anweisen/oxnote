@@ -25,7 +25,7 @@ mouse wheel on Windows and sees no steps.
 
 ### M10-2 Scrolling bounded to the page content
 
-Status: open. Bounds pass Windows W4 (2026-12-21, laptop, main `3737f4a`), but the user wants about one page of scroll past the content like OneNote (now half a viewport, `nav.rs` `SCROLL_EXTRA`).
+Status: needs check (Windows: scroll extent with the user). Bounds pass Windows W4 (2026-12-21, laptop, main `3737f4a`), but the user wants about one page of scroll past the content like OneNote: right and down now reach one full viewport past the content (`nav.rs` `SCROLL_EXTRA` 0.5 -> 1.0).
 
 Problem: pan and scroll are unbounded; the page can be moved far away from any content. Expected like OneNote: no
 scrolling above or left of the page origin beyond a small margin; right and down limited to the content extent plus a

@@ -30,7 +30,7 @@ pub fn whole_notches(lines: f32) -> bool {
 }
 pub const ZOOM_ANIM_MS: f64 = 120.0;
 pub const SCROLL_MARGIN_PT: f32 = 24.0;
-pub const SCROLL_EXTRA: f32 = 0.5;
+pub const SCROLL_EXTRA: f32 = 1.0;
 pub const FLING_WINDOW_MS: f64 = 100.0;
 pub const FLING_STALE_MS: f64 = 50.0;
 pub const FLING_TAU_MS: f64 = 325.0;
@@ -436,17 +436,12 @@ mod tests {
   }
 
   #[test]
-  fn right_and_down_limited_to_content_plus_half_viewport() {
+  fn right_and_down_limited_to_one_viewport_past_the_content() {
     let mut view = default_view();
     let mut nav = default_nav();
-    let vw = 1000.0 / view.px_per_pt();
-    let vh = 800.0 / view.px_per_pt();
     nav.pan(&mut view, -100_000.0, -100_000.0);
-    assert_point_close(
-      view.origin,
-      Point::new(2000.0 + 0.5 * vw - vw, 3000.0 + 0.5 * vh - vh),
-      1e-3,
-    );
+    // the content's right and bottom edges reach the view's left and top edges
+    assert_point_close(view.origin, Point::new(2000.0, 3000.0), 1e-3);
   }
 
   #[test]
@@ -460,10 +455,9 @@ mod tests {
   #[test]
   fn empty_page_range() {
     let mut view = default_view();
-    let vw = 1000.0 / view.px_per_pt();
     let (rx, _ry) = scroll_range(&view, None);
     assert_close(*rx.start(), -24.0, 1e-4);
-    assert_close(*rx.end(), (-24.0_f32).max(0.5 * vw - vw), 1e-4);
+    assert_close(*rx.end(), 0.0, 1e-4);
 
     let mut nav = Navigator::default();
     nav.set_content(None);

@@ -636,8 +636,8 @@ fn scroll_stops_at_the_bounds() {
   let s = state(&mut c);
   let content = &s["content"];
   let bottom = content[1].as_f64().unwrap() + content[3].as_f64().unwrap();
-  let vh = s["viewport_pt"][1].as_f64().unwrap();
-  let want = bottom + 0.5 * vh - vh;
+  // one viewport past the content: its bottom edge at the top of the view
+  let want = bottom;
   assert!((origin(&s).1 - want).abs() < 1.0, "{s}, want {want}");
   assert_eq!(quit(app, c, &notebook), before);
 }
