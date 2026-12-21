@@ -35,12 +35,42 @@ pub enum PenEvent {
   Release {
     t_ms: f64,
   },
-  /// A pen or finger touched the canvas: navigation animations stop.
+  /// A touchpad gesture at `at` (canvas pixels) with these keys held.
+  Touchpad {
+    gesture: PadGesture,
+    at: (f32, f32),
+    ctrl: bool,
+    shift: bool,
+  },
+  /// A pen or finger touched the canvas or the touchpad: navigation animations stop.
   Contact,
   /// The pen hovers with its side button or eraser end active, or no longer.
   Erases(bool),
   /// The first pen was seen: touch may have switched from drawing to panning.
   PenSeen,
+}
+
+/// What two fingers on a touchpad did, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PadGesture {
+  Pan(f32, f32),
+  Pinch(f32),
+}
+
+/// The step from one content transform (scale, x, y) of a gesture to the next. A pinch moves the content as well, by
+/// where Windows assumes its center; the canvas zooms around the pointer instead.
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows host"))]
+pub fn pad_gesture(last: [f32; 3], now: [f32; 3]) -> Option<PadGesture> {
+  let factor = now[0] / last[0];
+  if !(factor.is_finite() && factor > 0.0) {
+    return None;
+  }
+  if (factor - 1.0).abs() > 1e-5 {
+    return Some(PadGesture::Pinch(factor));
+  }
+  let (dx, dy) = (now[1] - last[1], now[2] - last[2]);
+  let pinched = (now[0] - 1.0).abs() > 1e-5;
+  (!pinched && dx.is_finite() && dy.is_finite() && (dx, dy) != (0.0, 0.0)).then_some(PadGesture::Pan(dx, dy))
 }
 
 /// Shared between the window procedure and the GPUI side, on the UI thread.
@@ -159,6 +189,7 @@ impl PenInput {
         PenEvent::View { .. }
         | PenEvent::Release { .. }
         | PenEvent::Contact
+        | PenEvent::Touchpad { .. }
         | PenEvent::Erases(_)
         | PenEvent::PenSeen => {}
       }
@@ -476,6 +507,26 @@ mod tests {
       draws_now(false, Some(Duration::ZERO)),
       "the last sample is always drawn"
     );
+  }
+
+  #[test]
+  fn touchpad_steps_are_pans_or_pinches() {
+    let start = [1.0, 0.0, 0.0];
+    assert_eq!(pad_gesture(start, start), None);
+    assert_eq!(pad_gesture(start, [1.0, 3.0, -4.5]), Some(PadGesture::Pan(3.0, -4.5)));
+    // the content shifts with every pinch step
+    assert_eq!(
+      pad_gesture([1.0, 3.0, 0.0], [1.02, -7.0, 2.0]),
+      Some(PadGesture::Pinch(1.02))
+    );
+    assert_eq!(
+      pad_gesture([1.5, -7.0, 2.0], [1.5, -9.0, 2.0]),
+      None,
+      "no pan while pinched"
+    );
+    assert_eq!(pad_gesture(start, [0.0, 0.0, 0.0]), None);
+    assert_eq!(pad_gesture(start, [f32::NAN, 0.0, 0.0]), None);
+    assert_eq!(pad_gesture(start, [1.0, f32::NAN, 0.0]), None);
   }
 
   #[test]

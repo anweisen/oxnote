@@ -26,10 +26,12 @@ use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-  ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, MapWindowPoints, RGN_DIFF, SetWindowRgn,
+  ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, MapWindowPoints, RGN_DIFF, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+  GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::Input::Pointer::{
   GetPointerDeviceRects, GetPointerInfo, GetPointerInfoHistory, GetPointerPenInfo, GetPointerPenInfoHistory,
   GetPointerType, POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
@@ -37,6 +39,7 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
+use super::touchpad::Touchpad;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::pen::{PenEvent, PenInput};
@@ -62,6 +65,8 @@ struct Shared {
   pen_contact: std::cell::Cell<Option<(PointerKind, u32)>>,
   /// When the window procedure last drew the stroke in progress.
   wet_drawn: std::cell::Cell<Option<Instant>>,
+  /// `None` where Windows has none: gestures then arrive as wheel messages.
+  touchpad: RefCell<Option<Touchpad>>,
 }
 
 thread_local! {
@@ -84,6 +89,7 @@ impl Default for ChildWindowHost {
       inking: Default::default(),
       pen_contact: Default::default(),
       wet_drawn: Default::default(),
+      touchpad: Default::default(),
     });
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
     Self {
@@ -111,6 +117,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
       WM_INPUT => {
         if let Some(erase) = pen_switch::erases(lparam) {
           shared.pen.set_switches(Some(erase));
+        }
+      }
+      DM_POINTERHITTEST => {
+        let taken = (shared.touchpad.borrow().as_ref()).is_some_and(|t| t.hit_test((wparam.0 & 0xffff) as u32));
+        if taken {
+          // stops a fling and wakes the app, which steps the gesture with every frame
+          shared.pen.push(PenEvent::Contact);
         }
       }
       WM_INPUT_DEVICE_CHANGE => pen_switch::forget_devices(),
@@ -474,6 +487,7 @@ fn render_wet(shared: &Shared) {
 impl ChildWindowHost {
   fn teardown(&mut self) {
     *self.shared.surface.borrow_mut() = None;
+    *self.shared.touchpad.borrow_mut() = None;
     if let Some(hwnd) = self.hwnd.take() {
       unsafe {
         let _ = DestroyWindow(hwnd);
@@ -517,6 +531,7 @@ impl ChildWindowHost {
         )?
       };
       pen_switch::register(hwnd);
+      *self.shared.touchpad.borrow_mut() = Touchpad::new(hwnd).ok();
       self.hwnd = Some(hwnd);
       self.pos = rect;
       self.holes.clear();
@@ -625,6 +640,29 @@ impl ChildWindowHost {
 impl Host for ChildWindowHost {
   fn name(&self) -> &'static str {
     "child window"
+  }
+
+  fn step_touchpad(&mut self) -> bool {
+    let (gesture, more) = match &*self.shared.touchpad.borrow() {
+      Some(t) => t.step(),
+      None => return false,
+    };
+    if let (Some(gesture), Some(hwnd)) = (gesture, self.hwnd) {
+      let mut p = POINT::default();
+      // SAFETY: `p` outlives the calls
+      let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(i32::from(key.0)) } < 0;
+      unsafe {
+        let _ = GetCursorPos(&mut p);
+        let _ = ScreenToClient(hwnd, &mut p);
+      }
+      self.shared.pen.push(PenEvent::Touchpad {
+        gesture,
+        at: (p.x as f32, p.y as f32),
+        ctrl: held(VK_CONTROL),
+        shift: held(VK_SHIFT),
+      });
+    }
+    more
   }
 
   fn preparer(&mut self, window: &mut Window) -> PagePreparer {

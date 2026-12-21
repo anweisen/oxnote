@@ -24,7 +24,7 @@ use crate::host::{Host, default_host};
 use crate::image_worker::{Image, ImageWorker};
 use crate::load::{FlushBackoff, Loaded, Loads, NotebookEditor, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
-use crate::pen::PenEvent;
+use crate::pen::{PadGesture, PenEvent};
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
@@ -448,6 +448,9 @@ impl Viewer {
   fn paint_canvas(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
     self.canvas_bounds = bounds;
     self.set_view_size(bounds, window);
+    if self.host.step_touchpad() {
+      window.request_animation_frame();
+    }
     // a pen or finger that touched since the last frame stops the animation before it moves the view again
     self.drain_pen(cx);
     let was = self.nav.animating();
@@ -1054,7 +1057,30 @@ impl Viewer {
         }
         cx.notify();
       }
-      PenEvent::Contact => self.nav.stop(),
+      PenEvent::Contact => {
+        self.nav.stop();
+        cx.notify();
+      }
+      PenEvent::Touchpad {
+        gesture,
+        at,
+        ctrl,
+        shift,
+      } => {
+        self.mark_input();
+        let at = oxnote_core::Point::new(at.0, at.1);
+        match gesture {
+          PadGesture::Pinch(factor) => self.nav.zoom_by(&mut self.view, factor, at),
+          PadGesture::Pan(_, dy) if ctrl => {
+            let now = self.nav_ms();
+            self.nav.pinch_zoom(&mut self.view, (dy / ZOOM_PX).exp(), at, now);
+          }
+          PadGesture::Pan(dx, dy) if shift && dx == 0.0 => self.nav.pan(&mut self.view, dy, 0.0),
+          PadGesture::Pan(dx, dy) => self.nav.pan(&mut self.view, dx, dy),
+        }
+        self.redraw = true;
+        cx.notify();
+      }
       PenEvent::Erases(on) => {
         self.pen_erases = on;
         cx.notify();

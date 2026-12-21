@@ -6,6 +6,9 @@ mod child;
 #[allow(unsafe_code, reason = "Win32 FFI: raw input and HID report parsing")]
 mod pen_switch;
 mod readback;
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 COM: Direct Manipulation")]
+mod touchpad;
 
 use std::time::Duration;
 
@@ -63,6 +66,10 @@ pub trait Host {
   /// Pen input this host receives outside GPUI, if any (Windows child window).
   fn pen_input(&self) -> Option<std::rc::Rc<crate::pen::PenInput>> {
     None
+  }
+  /// Queues what a touchpad gesture did since the last frame as [`Host::pen_input`]; whether it may go on.
+  fn step_touchpad(&mut self) -> bool {
+    false
   }
   /// Blocks until the GPU finished the submitted work (for measurements).
   fn wait_gpu(&self);

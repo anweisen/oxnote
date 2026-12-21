@@ -345,14 +345,20 @@ desktop app. Causes: a fast pinch event of a line or more was animated as a whee
 whole notches of 3 lines animate, `whole_notches`); browsers send a pinch as Ctrl + wheel with 100 px per factor e, the
 viewer used the wheel's 658 px (now `PINCH_PX` when no Ctrl key is held).
 
-Second round (user, 2026-12-21): the desktop pinch is still jittery next to OneNote, since Windows sends it as wheel
-messages in uneven steps. `Navigator::pinch_zoom` now glides after the target (time constant 45 ms). In Edge a pinch
-is now too fast: one recorded pinch adds up to 107 px, a factor of 2.9, so two or three end at 1600 % on an empty spot
-(reported as broken rendering; a replay of the pinch draws correctly). Open: match the desktop's factor per pinch.
+Second round (user, 2026-12-21): the desktop pinch still moved in steps next to OneNote. Logged: Windows turns a pinch
+into whole wheel notches of 20 %, up to 300 ms apart when slow, unless the window takes touchpad contacts itself. The
+canvas window now has its own Direct Manipulation viewport (`host/touchpad.rs`); GPUI's sits on the parent window, and
+Windows refuses contacts of a child for it. A simulated pinch zooms by at most 1.4 % a frame. Pans come the same way,
+with Windows' own inertia. Browsers use the same source, so both zoom by the distance of the fingers.
+
+Edge showed only vertical grid lines after a pinch: an older `main.js` from the browser's cache called the newer wasm
+module with one argument less, and the vertical position became NaN. `index.html` now revalidates the scripts and the
+wasm module on every load, and the navigator ignores input without a position
+(`input_without_a_position_leaves_the_page_in_view`).
 
 ### M10-15 Writing falls behind the pen on huge pages
 
-Status: needs check (Windows with the user).
+Status: done (confirmed by the user on Windows, 2026-12-21).
 
 Report (user, 2026-12-21): on the synthetic page the line trails far behind the pen and the window does not answer until
 it has caught up. The window procedure drew a frame per pen message, about 360 a second. Injected pen strokes of 2.5 s
@@ -361,8 +367,19 @@ at 40 % zoom: caught up 7.9 s after the lift. Now samples that wait already shar
 
 ### M10-16 Slow strokes are jagged in Edge
 
-Status: needs check (Edge with the user).
+Status: done (confirmed by the user in Edge, 2026-12-21).
 
 Report (user, 2026-12-21). Edge reports pen positions in whole pixels (8,722 of 8,725 recorded samples), so slow strokes
 are staircases. Pens in the browser are now smoothed by `Smoothing::Pixels`, never more than 1.5 pixels behind the pen;
 the median turn per 3 px on simulated slow curves drops from 15.3 to 6.9 degrees (exact curve 5.9).
+
+### M10-17 Shorter delay between pen and line
+
+Status: open.
+
+Request (user, 2026-12-21): can the line get closer to the pen? Input to present is about 10 ms at the median (M14 W5),
+then up to two refreshes of the 60 Hz panel. Options, to be measured with a camera or the wheel capture script:
+
+- predicted samples on Windows: the wet stroke already takes them (`WetStroke::committed`), the Windows host sends none;
+- one frame of latency instead of two (`desired_maximum_frame_latency`), with a waitable swap chain;
+- the delegated ink trail of DirectComposition, drawn by the compositor ahead of the app's frame.
