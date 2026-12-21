@@ -933,12 +933,16 @@ impl Viewer {
         let now = self.nav_ms();
         self.nav.wheel_zoom(&mut self.view, l.y / LINES_PER_NOTCH, anchor, now);
       }
-      _ if ctrl => {
+      // a wheel finer than notches still comes in steps; pixels follow the fingers already
+      ScrollDelta::Lines(_) if ctrl => {
         let now = self.nav_ms();
         self
           .nav
           .pinch_zoom(&mut self.view, (f32::from(d.y) / ZOOM_PX).exp(), anchor, now);
       }
+      _ if ctrl => self
+        .nav
+        .zoom_by(&mut self.view, (f32::from(d.y) / ZOOM_PX).exp(), anchor),
       _ => {
         if shift && d.x == px(0.0) {
           d = point(d.y, px(0.0));
@@ -1071,10 +1075,7 @@ impl Viewer {
         let at = oxnote_core::Point::new(at.0, at.1);
         match gesture {
           PadGesture::Pinch(factor) => self.nav.zoom_by(&mut self.view, factor, at),
-          PadGesture::Pan(_, dy) if ctrl => {
-            let now = self.nav_ms();
-            self.nav.pinch_zoom(&mut self.view, (dy / ZOOM_PX).exp(), at, now);
-          }
+          PadGesture::Pan(_, dy) if ctrl => self.nav.zoom_by(&mut self.view, (dy / ZOOM_PX).exp(), at),
           PadGesture::Pan(dx, dy) if shift && dx == 0.0 => self.nav.pan(&mut self.view, dy, 0.0),
           PadGesture::Pan(dx, dy) => self.nav.pan(&mut self.view, dx, dy),
         }
