@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use oxnote_core::{Block, BlockId, DocumentId, PageId, PdfDocument, Stroke, StrokeId};
+use oxnote_core::{Anchor, Block, BlockId, DocumentId, PageId, PdfDocument, Stroke, StrokeId};
 
 /// A block with its order key, as the store keeps it.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +73,9 @@ impl Change {
         fix(id);
         for p in [from, to].into_iter().flatten() {
           fix(&mut p.block.id);
+          if let Some(Anchor::Block { block }) = &mut p.block.anchor {
+            fix(block);
+          }
         }
       }
       Change::Stroke { block, .. } => fix(block),

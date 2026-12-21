@@ -1,15 +1,14 @@
 # M16 Canvas follow-ups
 
-Status: open. Goal: canvas and pen items split off M10 on 2026-12-16 (M10 was at the 10-task limit): ink on a PDF
-placed twice, and pen width and pressure settings. Start after M10; M16-2 also after M15-3 (the fitted pressure
-curve).
+Status: in progress. M16-1 follows the M10-8 fix. M16-2 waits for M10-6 and M15-3 (the fitted pressure curve).
 
-Spec: none.
-Plan: none.
+Spec: [Canvas follow-ups](../specs/2026-12-21-m16-canvas-follow-ups-design.md).
+Plan: [Canvas follow-ups](../plans/2026-12-21-m16-canvas-follow-ups.md).
 
 ### M16-1 Ink on a shared PDF: adoption and deleted printouts
 
-Status: open (low priority, from the M10-8 review; moved from M10-9 on 2026-12-16).
+Status: done (2026-12-21). Adoption uses the topmost printout that contains the stroke and preserves its
+position on moved annotation layers. Removing a printout also removes its annotations in the same undo step.
 
 Problem: when one PDF is placed as two printouts, loose ink is adopted (before a PDF replace or delete) only into the
 first placement, never the second; and deleting a printout leaves its block-anchored ink layer pointing at nothing,

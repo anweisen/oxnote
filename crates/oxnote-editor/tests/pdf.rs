@@ -434,9 +434,7 @@ fn ink_on_the_right_of_two_side_by_side_pdfs_stays_where_written() {
   ink_where_written(&mut ed, &written);
 }
 
-#[test]
-fn ink_on_the_right_of_two_printouts_of_one_pdf_stays_where_written() {
-  let mut ed = editor();
+fn two_printouts(mut ed: Editor<MemoryStorage>) -> Editor<MemoryStorage> {
   let left = ed
     .insert_pdf(&one_page_pdf("Same"), Point::new(20.0, 30.0), PdfInsert::default())
     .unwrap()
@@ -460,6 +458,131 @@ fn ink_on_the_right_of_two_printouts_of_one_pdf_stays_where_written() {
     .unwrap();
   let mut ed = Editor::new(store);
   ed.open_page(page).unwrap();
+  ed
+}
+
+#[test]
+fn shared_pdf_adopts_loose_ink_on_both_printouts() {
+  let mut ed = editor();
+  let loose = [pen_line(&mut ed, 100.0, 100.0), pen_line(&mut ed, 800.0, 100.0)];
+  let mut ed = two_printouts(ed);
+  let page = ed.page().unwrap();
+  let doc = page_ref(&block_of(&page, 0, &ed)).document;
+  ed.delete_pdf_pages(doc, 0..1).unwrap();
+  let no_ink = |ed: &Editor<MemoryStorage>| {
+    assert!(
+      !ed
+        .page()
+        .unwrap()
+        .blocks
+        .iter()
+        .any(|b| matches!(&b.content, BlockContent::Ink(i) if !i.strokes.is_empty()))
+    );
+  };
+  no_ink(&ed);
+  ed.undo().unwrap();
+  ink_where_written(&mut ed, &loose);
+  ed.redo().unwrap();
+  no_ink(&ed);
+  reopen_equal(&ed);
+}
+
+#[test]
+fn shared_pdf_replace_adopts_once_into_each_existing_layer() {
+  let mut ed = editor();
+  let loose = [pen_line(&mut ed, 100.0, 100.0), pen_line(&mut ed, 800.0, 100.0)];
+  let mut ed = two_printouts(ed);
+  let left = pen_line(&mut ed, 100.0, 200.0);
+  let right = pen_line(&mut ed, 800.0, 200.0);
+  let layer = ed
+    .page()
+    .unwrap()
+    .blocks
+    .iter()
+    .find(|b| matches!(b.anchor, Some(Anchor::Block { .. })))
+    .unwrap()
+    .id;
+  ed.select(vec![Item::Block(layer)]);
+  ed.move_selection(10.0, 0.0).unwrap();
+  let right = (right.0 + 10.0, right.1);
+  let doc = page_ref(&block_of(&ed.page().unwrap(), 0, &ed)).document;
+  let plan = ed.replace_pdf_plan(doc, one_page_pdf("Same")).unwrap();
+  ed.apply_replace(&plan, false).unwrap();
+  let check = |ed: &mut Editor<MemoryStorage>| {
+    let page = ed.page().unwrap();
+    let counts: Vec<_> = page
+      .blocks
+      .iter()
+      .filter_map(|b| match &b.content {
+        BlockContent::Ink(ink) => Some(ink.strokes.len()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!(counts, [0, 2, 2]);
+    ink_where_written(ed, &[loose[0], loose[1], left, right]);
+  };
+  check(&mut ed);
+  ed.undo().unwrap();
+  ink_where_written(&mut ed, &[loose[0], loose[1], left, right]);
+  ed.redo().unwrap();
+  check(&mut ed);
+}
+
+#[test]
+fn shared_pdf_overlap_adopts_once_on_the_top_printout() {
+  let mut ed = editor();
+  let loose = pen_line(&mut ed, 200.0, 100.0);
+  let mut ed = two_printouts(ed);
+  let page = ed.page().unwrap();
+  let top = page
+    .blocks
+    .iter()
+    .rev()
+    .find(|b| matches!(b.content, BlockContent::PdfPage(_)))
+    .unwrap();
+  ed.select(vec![Item::Block(top.id)]);
+  ed.move_selection(-600.0, 0.0).unwrap();
+  let plan = ed
+    .replace_pdf_plan(page_ref(top).document, one_page_pdf("Same"))
+    .unwrap();
+  ed.apply_replace(&plan, false).unwrap();
+  let page = ed.page().unwrap();
+  let owners: Vec<_> = page
+    .blocks
+    .iter()
+    .filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes.iter().map(|_| b.anchor)),
+      _ => None,
+    })
+    .flatten()
+    .collect();
+  assert_eq!(owners, [Some(Anchor::Block { block: top.id })]);
+  ink_where_written(&mut ed, &[loose]);
+}
+
+#[test]
+fn shared_pdf_deleting_either_printout_removes_only_its_annotations() {
+  for delete in [0, 1] {
+    let mut ed = two_printouts(editor());
+    let written = [pen_line(&mut ed, 100.0, 100.0), pen_line(&mut ed, 800.0, 100.0)];
+    let target = ed.page().unwrap().blocks[delete].id;
+    ed.select(vec![Item::Block(target)]);
+    ed.delete_selection().unwrap();
+    let remaining = |ed: &mut Editor<MemoryStorage>| {
+      assert_eq!(ed.page().unwrap().blocks.len(), 2);
+      ink_where_written(ed, &[written[1 - delete]]);
+    };
+    remaining(&mut ed);
+    ed.undo().unwrap();
+    ink_where_written(&mut ed, &written);
+    ed.redo().unwrap();
+    remaining(&mut ed);
+  }
+}
+
+#[test]
+fn ink_on_the_right_of_two_printouts_of_one_pdf_stays_where_written() {
+  let mut ed = two_printouts(editor());
   let written = [
     pen_line(&mut ed, 800.0, 200.0),
     pen_line(&mut ed, 800.0, 300.0),

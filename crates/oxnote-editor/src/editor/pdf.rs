@@ -207,10 +207,23 @@ fn layer_in(data: &PageData, anchor: Anchor) -> Option<BlockId> {
   layers.first().map(|(_, id)| *id)
 }
 
-/// Origin of every block of a page in page coordinates.
-fn origins_in(data: &PageData) -> HashMap<BlockId, Point> {
-  let blocks: Vec<&Block> = data.blocks.values().map(|b| &b.block).collect();
-  geom::origins(&blocks)
+/// A logical page anchor resolves to the first printout in drawing order.
+fn first_printouts(blocks: &[&Block]) -> HashMap<PdfPageRef, BlockId> {
+  let mut first = HashMap::new();
+  for b in blocks {
+    if let BlockContent::PdfPage(p) = &b.content {
+      first.entry(p.page).or_insert(b.id);
+    }
+  }
+  first
+}
+
+fn printout_anchor(first: Option<BlockId>, target: BlockId, page: PdfPageRef) -> Anchor {
+  if first == Some(target) {
+    Anchor::PdfPage { page }
+  } else {
+    Anchor::Block { block: target }
+  }
 }
 
 /// Pages read for one command, so a page not in memory is read from the cache once.
@@ -256,10 +269,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       matches!(self.loaded(*b).map(|b| &b.block.content),
         Some(BlockContent::PdfPage(p)) if p.page == page_ref)
     });
-    let anchor = match first == Some(target) {
-      true => Anchor::PdfPage { page: page_ref },
-      false => Anchor::Block { block: target },
-    };
+    let anchor = printout_anchor(first, target, page_ref);
     let mut changes = Vec::new();
     let (layer, last, origin) = match self.annotation_layer(page, anchor)? {
       Some(id) => (id, self.last_stroke(id)?, self.origin(id)?),
@@ -654,6 +664,39 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(key)
   }
 
+  /// Delete annotations before their printout so undo can restore the printout and remap its id first.
+  pub(super) fn printout_annotations(&self, page: PageId, selected: &[BlockId]) -> Vec<BlockId> {
+    let printouts: HashSet<_> = selected
+      .iter()
+      .copied()
+      .filter(|id| {
+        matches!(
+          self.loaded(*id).map(|b| &b.block.content),
+          Some(BlockContent::PdfPage(_))
+        )
+      })
+      .collect();
+    if printouts.is_empty() {
+      return Vec::new();
+    }
+    let blocks: Vec<&Block> = self
+      .order(page)
+      .iter()
+      .filter_map(|(_, id)| self.loaded(*id).map(|b| &b.block))
+      .collect();
+    let first = first_printouts(&blocks);
+    blocks
+      .iter()
+      .filter_map(|b| {
+        let owner = match b.anchor.as_ref()? {
+          Anchor::PdfPage { page } => first.get(page)?,
+          Anchor::Block { block } => block,
+        };
+        printouts.contains(owner).then_some(b.id)
+      })
+      .collect()
+  }
+
   /// Changes that move loose content lying completely on a visible page of `placements` onto that page: strokes of
   /// unanchored ink blocks into the page's annotation layer, unanchored text, image and file blocks get an anchor.
   fn adoption(
@@ -663,51 +706,43 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     keys: &mut HashMap<PageId, String>,
   ) -> Result<Vec<Change>, EditorError> {
     let mut changes = Vec::new();
-    let origins: HashMap<PageId, HashMap<BlockId, Point>> = read.iter().map(|(p, d)| (*p, origins_in(d))).collect();
-    let mut by_page: HashMap<PageId, Vec<(&Placement, Rect, Point)>> = HashMap::new();
-    for pl in placements.values() {
-      let (Some(data), Some(o)) = (read.get(&pl.page), origins.get(&pl.page)) else {
-        continue;
-      };
-      if let Some(rect) = self.rect_in(pl.page, data, o, pl.block) {
-        let origin = o.get(&pl.block).copied().unwrap_or(Point::ZERO);
-        by_page.entry(pl.page).or_default().push((pl, rect, origin));
-      }
-    }
-    let mut pages: Vec<PageId> = by_page.keys().copied().collect();
-    pages.sort();
+    let mut pages: Vec<PageId> = read.keys().copied().collect();
+    pages.sort_unstable();
     for on in pages {
-      let targets = by_page.get_mut(&on).expect("listed");
-      targets.sort_by_key(|(pl, ..)| pl.block);
+      let data = &read[&on];
+      let blocks: Vec<&Block> = data.order().iter().map(|(_, id)| &data.blocks[id].block).collect();
+      let first = first_printouts(&blocks);
+      let hidden = self.hidden_of(data);
+      let page_origins = geom::origins(&blocks);
+      let mut targets = Vec::new();
+      for b in &blocks {
+        if let BlockContent::PdfPage(p) = &b.content
+          && placements.get(&p.page.page).is_some_and(|pl| pl.pdf_ref() == p.page)
+          && !hidden.contains(&b.id)
+          && let Some(rect) = self.rect_in(on, data, &page_origins, b.id)
+        {
+          let anchor = printout_anchor(first.get(&p.page).copied(), b.id, p.page);
+          targets.push((rect, b.id, anchor, page_origins[&b.id]));
+        }
+      }
+      if targets.is_empty() {
+        continue;
+      }
       let target_of = |r: &Rect| {
         targets
           .iter()
-          .find(|(_, t, _)| inside(t, r))
-          .map(|(pl, _, origin)| (pl.pdf_ref(), *origin))
+          .rev()
+          .find(|(t, ..)| inside(t, r))
+          .map(|&(_, id, anchor, origin)| (id, anchor, origin))
       };
-      let (Some(data), Some(page_origins)) = (read.get(&on), origins.get(&on)) else {
-        continue;
-      };
-      let hidden = self.hidden_of(data);
-      let mut loose: Vec<(&str, BlockId)> = data
-        .blocks
-        .iter()
-        .filter(|(id, b)| {
-          b.block.anchor.is_none() && !hidden.contains(id) && !matches!(b.block.content, BlockContent::PdfPage(_))
-        })
-        .map(|(id, b)| (b.pos.as_str(), *id))
-        .collect();
-      loose.sort_unstable();
-      let loose: Vec<BlockId> = loose.into_iter().map(|(_, id)| id).collect();
-      let mut layers: HashMap<PdfPageRef, (BlockId, Option<StrokeId>)> = HashMap::new();
-      for id in loose {
-        let Some(block) = data.blocks.get(&id).map(|b| &b.block) else {
-          continue;
-        };
+      let loose = blocks.iter().filter(|b| b.anchor.is_none() && !hidden.contains(&b.id));
+      let mut layers: HashMap<BlockId, (BlockId, Option<StrokeId>)> = HashMap::new();
+      for block in loose {
+        let id = block.id;
         let origin = page_origins.get(&id).copied().unwrap_or(Point::ZERO);
         match &block.content {
           BlockContent::Ink(ink) => {
-            let moving: Vec<(&Stroke, PdfPageRef, Point)> = ink
+            let moving: Vec<_> = ink
               .strokes
               .iter()
               .filter_map(|s| {
@@ -718,7 +753,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                   b.size.width,
                   b.size.height,
                 );
-                target_of(&b).map(|(r, o)| (s, r, o))
+                target_of(&b).map(|target| (s, target))
               })
               .collect();
             if moving.is_empty() {
@@ -726,14 +761,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             }
             let gone: HashSet<StrokeId> = moving.iter().map(|(s, ..)| s.id).collect();
             changes.extend(removals_of(id, ink, &gone));
-            for (s, page_ref, page_origin) in moving {
-              let (layer, last) = match layers.get(&page_ref) {
+            for (s, (target, anchor, page_origin)) in moving {
+              let (layer, last) = match layers.get(&target) {
                 Some(l) => *l,
-                None => match layer_in(data, Anchor::PdfPage { page: page_ref }) {
+                None => match layer_in(data, anchor) {
                   Some(l) => (l, last_stroke_in(data, l)),
                   None => {
                     let mut layer = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
-                    layer.anchor = Some(Anchor::PdfPage { page: page_ref });
+                    layer.anchor = Some(anchor);
                     let lid = layer.id;
                     changes.push(Change::Block {
                       id: lid,
@@ -748,12 +783,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                   }
                 },
               };
+              let layer_origin = page_origins.get(&layer).copied().unwrap_or(page_origin);
               let mut moved = s.clone();
               moved
                 .points
-                .translate(origin.x - page_origin.x, origin.y - page_origin.y);
+                .translate(origin.x - layer_origin.x, origin.y - layer_origin.y);
               moved.canonicalize();
-              layers.insert(page_ref, (layer, Some(moved.id)));
+              layers.insert(target, (layer, Some(moved.id)));
               changes.push(Change::Stroke {
                 block: layer,
                 id: moved.id,
@@ -764,10 +800,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             }
           }
           BlockContent::Text(_) | BlockContent::Image(_) | BlockContent::File(_) => {
-            let Some(rect) = self.rect_in(on, data, page_origins, id) else {
+            let Some(rect) = self.rect_in(on, data, &page_origins, id) else {
               continue;
             };
-            let Some((page_ref, page_origin)) = target_of(&rect) else {
+            let Some((_, anchor, page_origin)) = target_of(&rect) else {
               continue;
             };
             let Some(cur) = data.blocks.get(&id).map(|b| Placed {
@@ -777,7 +813,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
               continue;
             };
             let mut to = cur.clone();
-            to.block.anchor = Some(Anchor::PdfPage { page: page_ref });
+            to.block.anchor = Some(anchor);
             to.block.position = Point::new(origin.x - page_origin.x, origin.y - page_origin.y);
             changes.push(Change::Block {
               id,

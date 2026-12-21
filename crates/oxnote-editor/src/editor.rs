@@ -1398,18 +1398,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.writable()?;
     self.cancel_drag();
     let page = self.page.ok_or(EditorError::NoPage)?;
-    let strokes: Vec<(BlockId, StrokeId)> = self
-      .selection
-      .iter()
-      .filter_map(|i| match i {
-        Item::Stroke(b, s) => Some((*b, *s)),
-        Item::Block(_) => None,
-      })
-      .collect();
+    let mut selected = Vec::new();
+    let mut strokes = Vec::new();
+    for &item in &self.selection {
+      match item {
+        Item::Block(b) => selected.push(b),
+        Item::Stroke(b, s) => strokes.push((b, s)),
+      }
+    }
+    let annotations = self.printout_annotations(page, &selected);
+    let mut blocks: HashSet<_> = selected.iter().chain(&annotations).copied().collect();
+    strokes.retain(|(b, _)| !blocks.contains(b));
     let mut changes = self.removals(&strokes)?;
-    self.selection_rect = None;
-    for item in std::mem::take(&mut self.selection) {
-      if let Item::Block(b) = item
+    self.clear_selection();
+    for b in annotations.into_iter().chain(selected) {
+      if blocks.remove(&b)
         && let Some(cur) = self.placed(b)
       {
         changes.push(Change::Block {
