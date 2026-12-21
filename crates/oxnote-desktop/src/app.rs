@@ -89,9 +89,43 @@ const BENCH_FRAMES: u32 = 300;
 /// still get background threads.
 const IMAGE_JOBS: usize = 4;
 
+struct ModifierState(Option<gpui::ModifiersChangedEvent>);
+
+impl ModifierState {
+  fn activation_changed(&mut self, active: bool, current: gpui::ModifiersChangedEvent) {
+    // On Windows GPUI sends a modifier snapshot before reporting activation. Forget the old
+    // baseline on blur so only that snapshot, not any subsequent press, seeds the new one.
+    self.0 = active.then_some(current);
+  }
+
+  fn pressed(&mut self, event: &gpui::ModifiersChangedEvent) -> bool {
+    // GPUI reports standalone modifiers separately. A release can leave other keys held.
+    self
+      .0
+      .replace(event.clone())
+      .is_some_and(|old| (old.modifiers | event.modifiers) != old.modifiers || old.capslock != event.capslock)
+  }
+}
+
+#[test]
+fn windows_refocus_snapshot_is_not_a_modifier_press() {
+  let mut state = ModifierState(Some(Default::default()));
+  state.activation_changed(false, Default::default());
+  let mut shift = gpui::ModifiersChangedEvent::default();
+  shift.modifiers.shift = true;
+  assert!(!state.pressed(&shift));
+  let mut both = shift.clone();
+  both.modifiers.control = true;
+  assert!(state.pressed(&both));
+  state.activation_changed(true, both);
+  assert!(!state.pressed(&shift));
+  assert!(!state.pressed(&Default::default()));
+  assert!(state.pressed(&shift));
+}
+
 struct Viewer {
   focus: FocusHandle,
-  last_modifiers: gpui::ModifiersChangedEvent,
+  last_modifiers: ModifierState,
   started: Instant,
   clock: EditClock,
   /// Open the page with the most ink when a notebook finishes loading.
@@ -1801,9 +1835,7 @@ impl Render for Viewer {
       .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.keep_touch_strokes()))
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
       .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, _| {
-        // GPUI reports standalone modifiers separately. A release can leave other keys held.
-        let old = std::mem::replace(&mut this.last_modifiers, e.clone());
-        if (old.modifiers | e.modifiers) != old.modifiers || old.capslock != e.capslock {
+        if this.last_modifiers.pressed(e) {
           this.keep_touch_strokes();
         }
       }))
@@ -2012,10 +2044,10 @@ pub fn run(mut opts: Options) {
           cx.new(|cx| {
             let mut v = Viewer {
               focus: cx.focus_handle(),
-              last_modifiers: gpui::ModifiersChangedEvent {
+              last_modifiers: ModifierState(Some(gpui::ModifiersChangedEvent {
                 modifiers: window.modifiers(),
                 capslock: window.capslock(),
-              },
+              })),
               started: opts.started,
               clock: EditClock::new(opts.started),
               largest: opts.largest || opts.bench,
@@ -2099,8 +2131,13 @@ pub fn run(mut opts: Options) {
             }
             // Modifier presses and releases while another app has focus bypass our listener.
             cx.observe_window_activation(window, |this, window, _| {
-              this.last_modifiers.modifiers = window.modifiers();
-              this.last_modifiers.capslock = window.capslock();
+              this.last_modifiers.activation_changed(
+                window.is_window_active(),
+                gpui::ModifiersChangedEvent {
+                  modifiers: window.modifiers(),
+                  capslock: window.capslock(),
+                },
+              );
             })
             .detach();
             // A platform quit can bypass window close. GPUI no longer allows a veto here.
