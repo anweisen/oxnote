@@ -2,6 +2,9 @@
 
 #[cfg(windows)]
 mod child;
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 FFI: raw input and HID report parsing")]
+mod pen_switch;
 mod readback;
 
 use std::time::Duration;

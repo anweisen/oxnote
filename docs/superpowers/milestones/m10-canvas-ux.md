@@ -302,7 +302,7 @@ large-page write p95 x 1.2 + 2 ms (release llvmpipe: write 17.34 ms, budget 22.8
 
 ### M10-11 The toolbar shows the eraser while the pen erases
 
-Status: needs check (Windows: W1-W7).
+Status: done on desktop (user, 2026-12-21).
 
 Report (user, S Pen on Windows, 2026-12-07): holding the pen's side button erases, but the toolbar keeps showing the
 pen tool. Expected: while the pen's eraser (side button or eraser end) is active, the toolbar shows the eraser as the
@@ -312,13 +312,18 @@ it keeps this rule.
 Verify: an automation-channel test (M11-5) that sends pen samples with the eraser flag and checks the shown tool
 during and after; a check with the real pen on Windows.
 
+Side button pressed in range (user, 2026-12-21): it erased only when held before the pen came near. Windows fixes the
+eraser flags of a pointer at range entry; the pen's own HID reports do switch. The Windows host now reads those
+(`host/pen_switch.rs`): the toolbar follows while hovering, and a press or release while drawing ends the stroke and
+goes on with the other tool. Confirmed by the user with an S Pen. Browsers get only the fixed flags.
+
 ### M10-12 Pen width and pressure settings
 
 Status: moved to M16 (M16-2) on 2026-12-16; full text there.
 
 ### M10-13 A dropped selection freezes the window on huge pages
 
-Status: done (fix with `a_dropped_selection_uploads_once`; needs a feel check on Windows with the user).
+Status: done (test `a_dropped_selection_uploads_once`; confirmed by the user on Windows, 2026-12-21).
 
 Report (user, Windows, 2026-12-21): after moving large selections the window stopped responding, on P2 and on the
 synthetic page. Every stroke of a dropped selection was removed and added on its own, and each uploaded all added
@@ -339,3 +344,25 @@ Report (user, 2026-12-21): touchpad pinch on Windows jumps between eased steps, 
 desktop app. Causes: a fast pinch event of a line or more was animated as a wheel notch between direct ones (now only
 whole notches of 3 lines animate, `whole_notches`); browsers send a pinch as Ctrl + wheel with 100 px per factor e, the
 viewer used the wheel's 658 px (now `PINCH_PX` when no Ctrl key is held).
+
+Second round (user, 2026-12-21): the desktop pinch is still jittery next to OneNote, since Windows sends it as wheel
+messages in uneven steps. `Navigator::pinch_zoom` now glides after the target (time constant 45 ms). In Edge a pinch
+is now too fast: one recorded pinch adds up to 107 px, a factor of 2.9, so two or three end at 1600 % on an empty spot
+(reported as broken rendering; a replay of the pinch draws correctly). Open: match the desktop's factor per pinch.
+
+### M10-15 Writing falls behind the pen on huge pages
+
+Status: needs check (Windows with the user).
+
+Report (user, 2026-12-21): on the synthetic page the line trails far behind the pen and the window does not answer until
+it has caught up. The window procedure drew a frame per pen message, about 360 a second. Injected pen strokes of 2.5 s
+at 40 % zoom: caught up 7.9 s after the lift. Now samples that wait already share one frame (at least one every 33 ms,
+`draws_now`): 32 ms after the lift, P2 #69 19 ms.
+
+### M10-16 Slow strokes are jagged in Edge
+
+Status: needs check (Edge with the user).
+
+Report (user, 2026-12-21). Edge reports pen positions in whole pixels (8,722 of 8,725 recorded samples), so slow strokes
+are staircases. Pens in the browser are now smoothed by `Smoothing::Pixels`, never more than 1.5 pixels behind the pen;
+the median turn per 3 px on simulated slow curves drops from 15.3 to 6.9 degrees (exact curve 5.9).

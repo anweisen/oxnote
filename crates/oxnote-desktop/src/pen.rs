@@ -8,6 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use oxnote_canvas::View;
 use oxnote_core::{InkPoint, Stroke, StrokeId};
@@ -36,6 +37,8 @@ pub enum PenEvent {
   },
   /// A pen or finger touched the canvas: navigation animations stop.
   Contact,
+  /// The pen hovers with its side button or eraser end active, or no longer.
+  Erases(bool),
   /// The first pen was seen: touch may have switched from drawing to panning.
   PenSeen,
 }
@@ -56,6 +59,10 @@ pub struct PenInput {
   /// A tool other than the hand is selected (touch may draw or act as the mouse).
   tool: Cell<bool>,
   pub router: RefCell<InputRouter>,
+  /// Whether the pen erases by its own reports; `None` before the first one since it came into range.
+  switches: Cell<Option<bool>>,
+  /// The last [`PenEvent::Erases`].
+  erases: Cell<bool>,
   /// Pointers handed to Windows to act as the mouse: their messages bypass the router until they lift.
   promoted: RefCell<Vec<u32>>,
 }
@@ -87,6 +94,23 @@ impl PenInput {
 
   pub fn routed(&self) -> bool {
     self.routed.get()
+  }
+
+  pub fn set_switches(&self, erase: Option<bool>) {
+    self.switches.set(erase);
+  }
+
+  /// Whether the pen erases now; see [`pen_kind`].
+  pub fn kind(&self, barrel: bool, inverted: bool) -> PointerKind {
+    pen_kind(barrel, inverted, self.switches.get())
+  }
+
+  /// Tells the app when the tool the pen acts with changes, also while it hovers.
+  pub fn show_kind(&self, kind: PointerKind) {
+    let erases = kind == PointerKind::Eraser && self.routed();
+    if self.erases.replace(erases) != erases {
+      self.push(PenEvent::Erases(erases));
+    }
   }
 
   /// A pointer that went down acts as the mouse: it leaves the router, so the mouse messages Windows makes from it
@@ -132,7 +156,11 @@ impl PenInput {
           }
         }
         PenEvent::Up | PenEvent::Cancel => *wet = None,
-        PenEvent::View { .. } | PenEvent::Release { .. } | PenEvent::Contact | PenEvent::PenSeen => {}
+        PenEvent::View { .. }
+        | PenEvent::Release { .. }
+        | PenEvent::Contact
+        | PenEvent::Erases(_)
+        | PenEvent::PenSeen => {}
       }
     }
     self.events.borrow_mut().push_back(e);
@@ -166,6 +194,46 @@ impl PenInput {
   pub fn wait(self: &Rc<Self>) -> Wait {
     Wait(self.clone())
   }
+}
+
+/// HID digitizer usages a pen reports for its side button and eraser end.
+const SWITCHES: [u16; 4] = [0x3c, 0x44, 0x45, 0x5a];
+
+/// Whether the switches a pen reports as on (digitizer page usages) mean erasing.
+#[cfg_attr(not(windows), allow(dead_code, reason = "the Windows host reads pen reports"))]
+pub fn switches_erase(usages: &[u16]) -> bool {
+  usages.iter().any(|u| SWITCHES.contains(u))
+}
+
+/// What the pen does: `barrel` and `inverted` are the pointer's flags, `switches` the pen's own report. Windows keeps
+/// `inverted` as it was when the pen came into range, so the report wins.
+pub fn pen_kind(barrel: bool, inverted: bool, switches: Option<bool>) -> PointerKind {
+  match barrel || switches.unwrap_or(inverted) {
+    true => PointerKind::Eraser,
+    false => PointerKind::Pen,
+  }
+}
+
+/// A report that arrives this soon after the contact (ms) belongs to it: what the wrong tool did is taken back.
+const SWITCH_GRACE_MS: u32 = 50;
+
+/// What ends the gesture of a pen that switches between drawing and erasing `ms` after it touched.
+pub fn switched(ms: u32) -> PenEvent {
+  match ms < SWITCH_GRACE_MS {
+    true => PenEvent::Cancel,
+    false => PenEvent::Up,
+  }
+}
+
+/// Longest time the stroke in progress stays undrawn while samples keep waiting.
+#[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+const WET_MAX_DELAY: Duration = Duration::from_millis(33);
+
+/// Whether to draw the stroke in progress after a sample: `more` samples wait already, the last frame was `since` ago.
+/// A pen sends about 360 a second; a frame for each falls seconds behind on a page that takes longer to draw.
+#[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+pub fn draws_now(more: bool, since: Option<Duration>) -> bool {
+  !more || since.is_none_or(|s| s >= WET_MAX_DELAY)
 }
 
 /// What ends the gesture a new contact takes over from (`route` from [`InputRouter::down`]): a stroke drawn in the
@@ -354,6 +422,60 @@ mod tests {
     assert_eq!(takeover(Route::CancelThenPointer, true), Some(PenEvent::Cancel));
     assert_eq!(takeover(Route::CancelThenPointer, false), None);
     assert_eq!(takeover(Route::Pointer, true), None);
+  }
+
+  #[test]
+  fn side_button_pressed_in_range_erases() {
+    use PointerKind::{Eraser, Pen};
+    // reports of an S Pen: in range, tip down, button while hovering, button with the tip down
+    assert!(!switches_erase(&[0x32]));
+    assert!(!switches_erase(&[0x32, 0x42]));
+    assert!(switches_erase(&[0x32, 0x3c]));
+    assert!(switches_erase(&[0x32, 0x3c, 0x45]));
+    assert_eq!(pen_kind(false, false, Some(true)), Eraser, "pressed while in range");
+    assert_eq!(pen_kind(false, true, Some(false)), Pen, "released while in range");
+    assert_eq!(pen_kind(false, true, None), Eraser, "no report: the pointer's flags");
+    assert_eq!(pen_kind(true, false, Some(false)), Eraser);
+    assert_eq!(pen_kind(false, false, None), Pen);
+    assert_eq!(switched(5), PenEvent::Cancel, "a late report leaves no dot");
+    assert_eq!(switched(400), PenEvent::Up, "the stroke before the button stays");
+  }
+
+  #[test]
+  fn the_tool_shown_follows_the_hovering_pen() {
+    let pen = PenInput::default();
+    pen.set_tool(true, true, Some(InkStyle::pen()));
+    pen.set_switches(Some(true));
+    pen.show_kind(pen.kind(false, false));
+    pen.show_kind(pen.kind(false, false));
+    pen.set_switches(Some(false));
+    pen.show_kind(pen.kind(false, false));
+    assert_eq!(pen.drain(), [PenEvent::Erases(true), PenEvent::Erases(false)]);
+    pen.set_tool(false, true, None);
+    pen.show_kind(PointerKind::Eraser);
+    assert!(pen.drain().is_empty(), "the pen acts as the mouse");
+  }
+
+  #[test]
+  fn slow_frames_do_not_queue_up_behind_the_pen() {
+    // 2.5 s of samples every 2.8 ms, 12 ms a frame
+    let (mut now, mut last, mut frames) = (0.0f64, None, 0);
+    for i in 0..900 {
+      let sent = i as f64 * 2.8;
+      now = now.max(sent);
+      let more = i < 899 && (i + 1) as f64 * 2.8 <= now;
+      if draws_now(more, last.map(|l| Duration::from_secs_f64((now - l) / 1000.0))) {
+        last = Some(now);
+        now += 12.0;
+        frames += 1;
+      }
+    }
+    assert!(now - 899.0 * 2.8 < 50.0, "caught up at the lift, {now} ms");
+    assert!(frames > 100, "and drew all along: {frames} frames");
+    assert!(
+      draws_now(false, Some(Duration::ZERO)),
+      "the last sample is always drawn"
+    );
   }
 
   #[test]

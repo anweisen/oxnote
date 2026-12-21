@@ -147,6 +147,8 @@ struct Viewer {
   reset_view: bool,
   /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
   since_prepare: Vec<StrokeEvent>,
+  /// The pen hovers with its side button or eraser end active.
+  pen_erases: bool,
   tick_scheduled: bool,
   /// Bumped per opened notebook; an older folder watch stops.
   watch: u64,
@@ -807,7 +809,7 @@ impl Viewer {
 
   /// The tool the toolbar highlights: the eraser while the pen erases, else the selected one.
   fn shown_tool(&self) -> Option<Tool> {
-    if self.doc.as_ref().is_some_and(|d| d.editor.erasing()) {
+    if self.pen_erases || self.doc.as_ref().is_some_and(|d| d.editor.erasing()) {
       Some(Tool::Eraser)
     } else {
       self.tool
@@ -1053,6 +1055,10 @@ impl Viewer {
         cx.notify();
       }
       PenEvent::Contact => self.nav.stop(),
+      PenEvent::Erases(on) => {
+        self.pen_erases = on;
+        cx.notify();
+      }
       PenEvent::PenSeen => {}
     }
   }
@@ -1966,6 +1972,7 @@ pub fn run(mut opts: Options) {
               dragging: false,
               reset_view: false,
               since_prepare: Vec::new(),
+              pen_erases: false,
               tick_scheduled: false,
               watch: 0,
               sync: None,

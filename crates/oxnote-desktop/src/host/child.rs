@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use super::{Host, new_canvas, physical};
+use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::pen::{PenEvent, PenInput};
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
@@ -58,6 +58,10 @@ struct Shared {
   parent: std::cell::Cell<Option<HWND>>,
   /// The pointer whose contact is going to the editor.
   inking: std::cell::Cell<Option<u32>>,
+  /// What the pen in contact does, and when it touched or last switched (`dwTime`).
+  pen_contact: std::cell::Cell<Option<(PointerKind, u32)>>,
+  /// When the window procedure last drew the stroke in progress.
+  wet_drawn: std::cell::Cell<Option<Instant>>,
 }
 
 thread_local! {
@@ -78,6 +82,8 @@ impl Default for ChildWindowHost {
       pen: Rc::new(PenInput::default()),
       parent: Default::default(),
       inking: Default::default(),
+      pen_contact: Default::default(),
+      wet_drawn: Default::default(),
     });
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
     Self {
@@ -102,6 +108,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
       WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE if pointer(&shared, hwnd, msg, wparam) => {
         return LRESULT(0);
       }
+      WM_INPUT => {
+        if let Some(erase) = pen_switch::erases(lparam) {
+          shared.pen.set_switches(Some(erase));
+        }
+      }
+      WM_INPUT_DEVICE_CHANGE => pen_switch::forget_devices(),
       WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
       | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
         forward(&shared, hwnd, msg, wparam, lparam);
@@ -173,6 +185,8 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   if msg == WM_POINTERLEAVE {
     pen.promoted(id, true);
     pen.router.borrow_mut().pen_leave();
+    pen.set_switches(None);
+    pen.show_kind(PointerKind::Pen);
     return false;
   }
   let mut latest = POINTER_PEN_INFO::default();
@@ -181,6 +195,11 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   }
   let info = latest.pointerInfo;
   let flags = info.pointerFlags;
+  let kind = pen.kind(
+    latest.penFlags & PEN_FLAG_BARREL != 0,
+    latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) != 0,
+  );
+  pen.show_kind(kind);
   if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
     return false;
   }
@@ -250,12 +269,20 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let mut origin = POINT::default();
   let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
   let samples: Vec<Sample> = history.iter().map(|i| pen_sample(i, origin, &view)).collect();
-  let kind = if latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED | PEN_FLAG_BARREL) != 0 {
-    PointerKind::Eraser
-  } else {
-    PointerKind::Pen
-  };
-  ink(shared, &view, msg, id, kind, flags, samples)
+  if msg == WM_POINTERDOWN {
+    shared.pen_contact.set(Some((kind, info.dwTime)));
+  } else if let Some((was, since)) = shared.pen_contact.get()
+    && was != kind
+    && msg == WM_POINTERUPDATE
+    && flags.contains(POINTER_FLAG_INCONTACT)
+    && !flags.contains(POINTER_FLAG_CANCELED)
+  {
+    // the side button pressed or released on the page: the other tool goes on from here
+    shared.pen_contact.set(Some((kind, info.dwTime)));
+    pen.push(crate::pen::switched(info.dwTime.wrapping_sub(since)));
+    return ink(shared, hwnd, WM_POINTERDOWN, id, kind, flags, samples);
+  }
+  ink(shared, hwnd, msg, id, kind, flags, samples)
 }
 
 /// A finger: pans and zooms, or draws like the pen, or acts as the mouse (returns false), as the router says.
@@ -337,13 +364,13 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let mut origin = POINT::default();
   let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
   let samples = history.iter().map(|p| sample(p, origin, &view)).collect();
-  ink(shared, &view, msg, id, PointerKind::Touch, flags, samples)
+  ink(shared, hwnd, msg, id, PointerKind::Touch, flags, samples)
 }
 
 /// Feeds a drawing contact to the editor and draws the stroke in progress.
 fn ink(
   shared: &Shared,
-  view: &View,
+  hwnd: HWND,
   msg: u32,
   id: u32,
   kind: PointerKind,
@@ -374,8 +401,19 @@ fn ink(
       return true;
     }
   }
-  render_wet(shared, view);
+  let since = shared.wet_drawn.get().map(|t| t.elapsed());
+  if crate::pen::draws_now(more_samples(hwnd), since) {
+    shared.wet_drawn.set(Some(Instant::now()));
+    render_wet(shared);
+  }
   true
+}
+
+/// Whether a newer pointer update already waits for this window.
+fn more_samples(hwnd: HWND) -> bool {
+  let mut msg = MSG::default();
+  // SAFETY: `msg` outlives the call, which leaves the message in the queue
+  unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_POINTERUPDATE, WM_POINTERUPDATE, PM_NOREMOVE) }.as_bool()
 }
 
 /// Sample in page points, sub-pixel from the himetric position where the device reports its rectangles.
@@ -411,8 +449,10 @@ fn pen_sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
 }
 
 /// Draws the page with the stroke in progress and presents it, right from the window procedure.
-fn render_wet(shared: &Shared, view: &View) {
-  let Some(stroke) = shared.pen.wet() else { return };
+fn render_wet(shared: &Shared) {
+  let (Some(stroke), Some(view)) = (shared.pen.wet(), shared.pen.view()) else {
+    return;
+  };
   let Ok(mut s) = shared.surface.try_borrow_mut() else {
     return;
   };
@@ -427,7 +467,7 @@ fn render_wet(shared: &Shared, view: &View) {
   s.canvas
     .set_wet(&s.gpu.device, &s.gpu.queue, std::slice::from_ref(&stroke));
   let target = frame.texture.create_view(&Default::default());
-  s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, view);
+  s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
   s.gpu.queue.present(frame);
 }
 
@@ -476,6 +516,7 @@ impl ChildWindowHost {
           None,
         )?
       };
+      pen_switch::register(hwnd);
       self.hwnd = Some(hwnd);
       self.pos = rect;
       self.holes.clear();
