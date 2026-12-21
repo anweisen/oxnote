@@ -1232,6 +1232,12 @@ fn run_memory_and_scroll(name: &str, full: bool) {
     "touch fling produced frames: {fling_stats}"
   );
 
+  // Dense ink can stay in the simplified buffer at 100 %. Exercise full-detail tiles after timing motion.
+  let dy = f64::from(oxnote_canvas::nav::ZOOM_PX) * 2.0_f64.ln();
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "pixels", "ctrl": true}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  peak.observe(&c.ok(json!({"cmd": "stats"}))["memory"]);
+
   let fmt_opt_mib = |v: Option<u64>| v.map_or_else(|| "n/a".into(), |b| format!("{:.1} MiB", mib(b)));
   let fmt_ms = |v: &Value| v.as_f64().map_or_else(|| "n/a".into(), |m| format!("{m:.2} ms"));
   println!(

@@ -212,7 +212,9 @@ At 80 % zoom the 0.4 pt option also exceeded the error limit. Page preparation n
 and 0.5 pt in order, keeping at most one optional buffer within 16 MiB. A low estimate can require
 rebuilding the scene at a coarser tolerance. Each view checks the selected tolerance against physical
 pixels per point. At 125 % scaling the finest option covers zooms below 120 %. Beyond the limit,
-or if no option fits, the renderer uses full-detail tiles.
+or if no option fits, the renderer uses full-detail tiles. At 80 % on the reported page, first-pass
+p99 dropped from 7.87 to 1.38 ms for scrolling and 7.77 to 1.10 ms for panning in a paired Linux run.
+The desktop memory test zooms in after measuring motion so it still exercises the tile budget.
 
 ### M14-5 A damaged image causes continuous reads and redraws
 
