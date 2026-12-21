@@ -737,6 +737,7 @@ version = "0.1.0"
 dependencies = [
  "onenote_parser",
  "oxnote-core",
+ "oxnote-ink",
  "oxnote-pdf",
  "thiserror",
  "typed-path",

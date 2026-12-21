@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokePoints};
-use oxnote_ink::{CURVE_TOLERANCE_PT, catmull_rom, radius};
+use oxnote_ink::{CURVE_TOLERANCE_PT, catmull_rom, point_factor, radius, radius_at};
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
@@ -158,14 +158,14 @@ fn expand_stored(stroke: &Stroke, points: &StrokePoints, offset: Point, out: &mu
   let pt = |i: usize| Point::new(xy[i][0] + offset.x, xy[i][1] + offset.y);
   match xy.len() {
     0 => {}
-    1 => out.push(Shape::dot(pt(0), radius(stroke.width, points.pressure_at(0)), color)),
+    1 => out.push(Shape::dot(pt(0), radius_at(stroke.width, points, 0), color)),
     n => {
       for i in 1..n {
         let mut s = Shape::tapered(
           pt(i - 1),
           pt(i),
-          radius(stroke.width, points.pressure_at(i - 1)),
-          radius(stroke.width, points.pressure_at(i)),
+          radius_at(stroke.width, points, i - 1),
+          radius_at(stroke.width, points, i),
           color,
         );
         if i > 1 {
@@ -186,14 +186,14 @@ pub fn expand_points(stroke: &Stroke, points: &[InkPoint], offset: Point, out: &
   };
   match points.len() {
     0 => {}
-    1 => out.push(Shape::dot(pt(0), radius(stroke.width, points[0].pressure), color)),
+    1 => out.push(Shape::dot(pt(0), radius(stroke.width, point_factor(&points[0])), color)),
     n => {
       for i in 1..n {
         let mut s = Shape::tapered(
           pt(i - 1),
           pt(i),
-          radius(stroke.width, points[i - 1].pressure),
-          radius(stroke.width, points[i].pressure),
+          radius(stroke.width, point_factor(&points[i - 1])),
+          radius(stroke.width, point_factor(&points[i])),
           color,
         );
         if i > 1 {
@@ -219,6 +219,25 @@ mod tests {
       width: 4.0,
       fit_to_curve: false,
       points: points.into(),
+    }
+  }
+
+  #[test]
+  fn stored_width_matches_canvas_and_both_hit_paths() {
+    let point = InkPoint {
+      width_factor: Some(3.),
+      ..InkPoint::with_pressure(0., 0., 0.)
+    };
+    let s = stroke(InkTool::Pen, vec![point]);
+    let mut out = Vec::new();
+    expand_stroke(&s, Point::ZERO, &mut out);
+    assert_eq!(out[0].ra, 6.);
+    let mut index = oxnote_ink::StrokeIndex::default();
+    index.insert(1, &s, Point::ZERO);
+    for (x, expected) in [(5.9, true), (6.1, false)] {
+      let p = Point::new(x, 0.);
+      assert_eq!(oxnote_ink::stroke_hits_point(&s, Point::ZERO, p, 0.), expected);
+      assert_eq!(!index.hit_point(p, 0.).is_empty(), expected);
     }
   }
 

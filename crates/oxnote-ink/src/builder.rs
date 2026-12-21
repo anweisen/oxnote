@@ -10,6 +10,8 @@ use crate::style::InkStyle;
 pub const THIN_TOLERANCE: f32 = 0.1;
 /// Largest pressure error of a dropped sample (0..=1 scale).
 const PRESSURE_TOLERANCE: f32 = 0.01;
+/// Same visual tolerance as the original pen response, in diameter multipliers.
+const FACTOR_TOLERANCE: f32 = 0.015;
 /// Largest tilt or azimuth error of a dropped sample, radians.
 const ANGLE_TOLERANCE: f32 = 0.02;
 /// Time step assumed for samples with equal or decreasing timestamps (coalesced samples from one event).
@@ -177,7 +179,12 @@ impl StrokeBuilder {
     for p in thin(&points, THIN_TOLERANCE) {
       let p = p.canonical();
       match out.last() {
-        Some(q) if q.x == p.x && q.y == p.y && q.pressure == p.pressure && q.tilt == p.tilt => {}
+        Some(q)
+          if q.x == p.x
+            && q.y == p.y
+            && q.pressure == p.pressure
+            && q.width_factor == p.width_factor
+            && q.tilt == p.tilt => {}
         _ => out.push(p),
       }
     }
@@ -198,7 +205,7 @@ fn alpha(cutoff_hz: f32, dt_s: f32) -> f32 {
   1.0 / (1.0 + tau / dt_s)
 }
 
-/// Douglas-Peucker on position, pressure and angles: drops points whose distance to the kept polyline is at most
+/// Douglas-Peucker on position, pressure, width and angles: drops points whose distance to the kept polyline is at most
 /// `tolerance` and whose pressure, tilt and azimuth are within small bounds of the interpolated values. Endpoints
 /// always stay.
 pub fn thin(points: &[InkPoint], tolerance: f32) -> Vec<InkPoint> {
@@ -243,6 +250,9 @@ fn error(a: &InkPoint, b: &InkPoint, p: &InkPoint, tolerance: f32) -> f32 {
     _ => f32::INFINITY,
   };
   e = e.max(channel(a.pressure, b.pressure, p.pressure, PRESSURE_TOLERANCE));
+  let start = crate::point_factor(a);
+  let predicted = start + t * (crate::point_factor(b) - start);
+  e = e.max((predicted - crate::point_factor(p)).abs() / FACTOR_TOLERANCE);
   e = e.max(channel(a.tilt, b.tilt, p.tilt, ANGLE_TOLERANCE));
   e.max(channel(a.azimuth, b.azimuth, p.azimuth, ANGLE_TOLERANCE))
 }
@@ -278,6 +288,13 @@ mod tests {
         .fold(f32::INFINITY, f32::min);
       assert!(d <= THIN_TOLERANCE + 1e-4, "{d}");
     }
+  }
+
+  #[test]
+  fn thinning_keeps_factor_changes() {
+    let mut points = [0., 1., 2.].map(|x| InkPoint::new(x, 0.));
+    points[1].width_factor = Some(3.);
+    assert_eq!(thin(&points, THIN_TOLERANCE), points);
   }
 
   #[test]

@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use oxnote_core::{InkContent, InkTool, Stroke};
-use oxnote_ink::{max_radius, radius};
+use oxnote_ink::{max_radius, radius_at};
 
 /// Render ink as a standalone SVG. Coordinates stay in points; the SVG is sized to the ink's extent plus the
 /// largest stroke width so round caps are not clipped.
@@ -35,8 +35,7 @@ pub(crate) fn ink_pad(ink: &InkContent) -> f32 {
   ink.strokes.iter().map(max_radius).fold(0.0, f32::max)
 }
 
-/// Without pressure a stroke is one path (a dot drawn as wide as the canvas draws it); with pressure every segment
-/// is its own line whose width follows the average pressure of its two endpoints through [`radius`].
+/// Uniform strokes use one path. For varying widths each line averages its endpoint diameters.
 fn stroke_svg(stroke: &Stroke, out: &mut String) {
   let color = stroke.color.hex_rgb();
   let opacity = stroke.color.opacity();
@@ -51,7 +50,7 @@ fn stroke_svg(stroke: &Stroke, out: &mut String) {
     ""
   };
   let pts = &stroke.points;
-  if !stroke.has_pressure() || pts.len() < 2 {
+  if !stroke.has_variable_width() || pts.len() < 2 {
     let mut d = String::new();
     for (i, p) in pts.iter().enumerate() {
       let _ = write!(d, "{}{} {}", if i == 0 { "M" } else { " L" }, num(p.x), num(p.y));
@@ -70,7 +69,7 @@ fn stroke_svg(stroke: &Stroke, out: &mut String) {
   let _ = write!(out, r#"<g stroke="{color}"{opacity_attr}{cap}>"#);
   let xy = pts.xy();
   for i in 0..xy.len() - 1 {
-    let width = radius(stroke.width, pts.pressure_at(i)) + radius(stroke.width, pts.pressure_at(i + 1));
+    let width = radius_at(stroke.width, pts, i) + radius_at(stroke.width, pts, i + 1);
     let _ = write!(
       out,
       r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke-width="{}"/>"#,
@@ -128,6 +127,21 @@ mod tests {
       "{svg}"
     );
     assert!(svg.contains(r#"viewBox="-1 -1 12 7""#), "{svg}");
+  }
+
+  #[test]
+  fn stored_width_without_pressure() {
+    let points = vec![
+      InkPoint::new(0., 0.),
+      InkPoint {
+        width_factor: Some(3.),
+        ..InkPoint::new(1., 0.)
+      },
+    ];
+    let svg = ink_svg(&InkContent {
+      strokes: vec![stroke(points, InkTool::Pen)],
+    });
+    assert!(svg.contains(r#"stroke-width="4""#), "{svg}");
   }
 
   #[test]

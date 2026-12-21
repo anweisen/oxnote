@@ -239,7 +239,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    4,
+    5,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -258,7 +258,7 @@ mod tests {
      AddAsset: asset\n\
      PutDocument: document",
     "Stroke: id tool color width fit_to_curve points\n\
-     InkPoint: x y pressure tilt azimuth t_ms",
+     InkPoint: x y pressure width_factor tilt azimuth t_ms",
   );
 
   #[test]

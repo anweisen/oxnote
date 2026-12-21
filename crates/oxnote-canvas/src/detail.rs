@@ -4,7 +4,9 @@
 use std::cell::RefCell;
 
 use oxnote_core::{InkPoint, StrokePoints};
-use oxnote_ink::{PRESSURE_FLOOR, PRESSURE_PEAK, drawn_pressure};
+#[cfg(test)]
+use oxnote_ink::PRESSURE_PEAK;
+use oxnote_ink::point_factor;
 
 use crate::shape::StrokePolyline;
 
@@ -19,8 +21,8 @@ pub const MOTION_TOLERANCE_PT: f32 = MOTION_TOLERANCES[0];
 pub const LEVELS: usize = MOTION_LEVEL + 1;
 /// Largest on-screen deviation of a coarse level, in pixels.
 pub(crate) const MAX_ERROR_PX: f32 = 0.5;
-/// Largest pressure error of the motion level between kept points.
-const MOTION_PRESSURE_ERROR: f32 = 0.02;
+/// Largest factor error of the motion level between kept points.
+const MOTION_FACTOR_ERROR: f32 = 0.03;
 
 /// The coarsest level whose tolerance shows as at most half a pixel at `px_per_pt`; 0 (full detail) when none does.
 pub fn level_for(px_per_pt: f32) -> usize {
@@ -47,7 +49,7 @@ thread_local! {
 /// `points` simplified into `out` (cleared first). A stroke whose points all lie within `tolerance` of its first point
 /// becomes that one point (drawn as a dot); otherwise Douglas-Peucker keeps the first and the last point and every
 /// point needed so that no input point is farther than `tolerance` from the output polyline. Kept points keep their
-/// pressure.
+/// factor.
 pub fn simplify(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>) {
   coarsen(points, points, 0.0, tolerance, None, out);
 }
@@ -176,18 +178,17 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
   if points.all_within([first.x, first.y], tolerance * tolerance) {
     // a dot where the collapse was measured, as wide as the hardest point (which lies within the tolerance)
     if width.is_some() {
-      let hardest = (1..points.len())
-        .map(|i| points.get_point(i).pressure)
-        .fold(first.pressure, |best, p| {
-          if drawn_pressure(p) > drawn_pressure(best) {
-            p
-          } else {
-            best
-          }
-        });
+      let widest = (1..points.len()).map(|i| points.get_point(i)).fold(first, |best, p| {
+        if point_factor(&p) > point_factor(&best) {
+          p
+        } else {
+          best
+        }
+      });
       out.push(InkPoint {
-        pressure: hardest,
-        ..first
+        x: first.x,
+        y: first.y,
+        ..widest
       });
     } else {
       out.push(first);
@@ -201,20 +202,14 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
     spans.clear();
     spans.push((0, finer.len() - 1));
     match width {
-      Some(w) => simplify_outline(
-        finer,
-        spans,
-        budget,
-        w.max(0.0) * 0.5 * (PRESSURE_PEAK - PRESSURE_FLOOR),
-        out,
-      ),
+      Some(w) => simplify_outline(finer, spans, budget, w.max(0.0) * 0.5, out),
       None => simplify_spans(finer, spans, budget * budget, None, out),
     }
   });
 }
 
-/// Keep both endpoints even for short marks, splitting at pressure extrema before simplifying geometry.
-pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32, out: &mut Vec<InkPoint>) {
+/// Keep both endpoints even for short marks, splitting at factor extrema before simplifying geometry.
+pub(crate) fn motion(points: &StrokePolyline<'_>, variable_width: bool, tolerance: f32, out: &mut Vec<InkPoint>) {
   out.clear();
   if points.len() == 0 {
     return;
@@ -226,8 +221,8 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32
   SPANS.with_borrow_mut(|spans| {
     spans.clear();
     let mut end = points.len() - 1;
-    if pressure {
-      let value = |i| drawn_pressure(points.get_point(i).pressure);
+    if variable_width {
+      let value = |i| point_factor(&points.get_point(i));
       let mut next = value(end);
       let mut endpoint = next;
       let mut direction = 0.0;
@@ -235,8 +230,8 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32
         let p = value(i);
         let delta = next - p;
         // Hairline opacity depends on the larger endpoint radius. Even a perfectly linear
-        // pressure ramp would darken at the thin end if replaced with one long segment.
-        if delta * direction < 0.0 || (i + 1 < end && (p - endpoint).abs() > 0.04) {
+        // factor ramp would darken at the thin end if replaced with one long segment.
+        if delta * direction < 0.0 || (i + 1 < end && (p - endpoint).abs() > 0.06) {
           endpoint = next;
           spans.push((i + 1, end));
           end = i + 1;
@@ -252,7 +247,7 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32
       points,
       spans,
       tolerance.powi(2),
-      pressure.then_some(MOTION_PRESSURE_ERROR),
+      variable_width.then_some(MOTION_FACTOR_ERROR),
       out,
     );
   });
@@ -262,7 +257,7 @@ fn simplify_spans<F: PointList + ?Sized>(
   finer: &F,
   spans: &mut Vec<(usize, usize)>,
   t2: f32,
-  pressure_error: Option<f32>,
+  factor_error: Option<f32>,
   out: &mut Vec<InkPoint>,
 ) {
   // depth first, left span before right, so points come out in order
@@ -271,9 +266,9 @@ fn simplify_spans<F: PointList + ?Sized>(
     let (far, far_d) = finer.farthest(&segment, i, j);
     let split = if far_d > t2 {
       Some(far)
-    } else if let Some(max_error) = pressure_error.filter(|_| j > i + 1) {
+    } else if let Some(max_error) = factor_error.filter(|_| j > i + 1) {
       // Preserve ramps and flat peaks too. The shader interpolates width at the projected position.
-      let value = |k| drawn_pressure(finer.get_point(k).pressure);
+      let value = |k| point_factor(&finer.get_point(k));
       let a = value(i);
       let delta = value(j) - a;
       let mut error = max_error;
@@ -298,19 +293,19 @@ fn simplify_spans<F: PointList + ?Sized>(
   }
 }
 
-/// Like [`simplify_spans`] for ink whose width follows pressure: a span becomes one segment only while the drawn
-/// outline stays within `budget` of it, measured as centre-line distance plus radius error (`radius_per_pressure` pt
-/// per unit of pressure) at the position the shader projects to. Checked along every replaced segment, not only at
+/// Like [`simplify_spans`] for variable-width ink: a span becomes one segment only while the drawn
+/// outline stays within `budget` of it, measured as centre-line distance plus radius error (`radius_per_factor` pt
+/// per unit of factor) at the position the shader projects to. Checked along every replaced segment, not only at
 /// its points: both terms are convex between the points where the projection starts or stops clamping, so those
 /// and the segment ends bound them.
 fn simplify_outline<F: PointList + ?Sized>(
   finer: &F,
   spans: &mut Vec<(usize, usize)>,
   budget: f32,
-  radius_per_pressure: f32,
+  radius_per_factor: f32,
   out: &mut Vec<InkPoint>,
 ) {
-  let value = |k| drawn_pressure(finer.get_point(k).pressure);
+  let value = |k| point_factor(&finer.get_point(k));
   while let Some((i, j)) = spans.pop() {
     let split = if j == i + 1 {
       None
@@ -321,10 +316,10 @@ fn simplify_outline<F: PointList + ?Sized>(
       let (lo, hi) = (i..=j).fold((f32::MAX, f32::MIN), |(lo, hi), k| (lo.min(value(k)), hi.max(value(k))));
       if far_d > budget * budget {
         Some(far)
-      } else if far_d.sqrt() + radius_per_pressure * (hi - lo) <= budget {
+      } else if far_d.sqrt() + radius_per_factor * (hi - lo) <= budget {
         None
       } else {
-        worst_outline_point(&segment, i, j, |k| (finer.xy(k), value(k)), budget, radius_per_pressure)
+        worst_outline_point(&segment, i, j, |k| (finer.xy(k), value(k)), budget, radius_per_factor)
       }
     };
     if let Some(k) = split {
@@ -343,13 +338,13 @@ fn worst_outline_point(
   j: usize,
   point: impl Fn(usize) -> ([f32; 2], f32),
   budget: f32,
-  radius_per_pressure: f32,
+  radius_per_factor: f32,
 ) -> Option<usize> {
   let (va, vb) = (point(i).1, point(j).1);
   let error = |x: [f32; 2], v: f32| {
     let t = segment.project(x);
     let c = [segment.a[0] + t * segment.d[0], segment.a[1] + t * segment.d[1]];
-    dist2_xy(x, c).sqrt() + radius_per_pressure * (v - (va + (vb - va) * t)).abs()
+    dist2_xy(x, c).sqrt() + radius_per_factor * (v - (va + (vb - va) * t)).abs()
   };
   let (mut worst, mut split) = (budget, None);
   for k in i..j {
@@ -579,6 +574,15 @@ mod tests {
   }
 
   /// A straight stroke whose width peaks in the middle: the centre line needs no middle point, the width does.
+  #[test]
+  fn coarse_levels_keep_stored_peaks_without_pressure() {
+    let mut points = [0., 40., 80.].map(|x| InkPoint::new(x, 0.));
+    points[1].width_factor = Some(3.);
+    for (level, _) in coarse_levels(&points, 20.) {
+      assert_eq!(level, points);
+    }
+  }
+
   #[test]
   fn coarse_levels_keep_width_peaks() {
     let points = [(0.0, 0.13), (40.0, 0.75), (80.0, 0.13)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));

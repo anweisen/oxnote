@@ -8,7 +8,7 @@
 
 use oxnote_core::{
   Anchor, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkContent, InkTool, NodeId, PdfPageContent,
-  Point, Size, Stroke, StrokeId, StrokePoints, Table, TableCell, TableRow, TextContent, TextItem,
+  Point, Size, Stroke, StrokeId, Table, TableCell, TableRow, TextContent, TextItem,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -89,33 +89,76 @@ struct InkDef {
   strokes: Vec<Stroke>,
 }
 
+// The four legacy channels fill the flag byte. Older readers reject trailing bytes,
+// so keep the optional packed width channel beside the unchanged base string.
+struct StrokeDef;
+
 #[derive(Serialize, Deserialize)]
-#[serde(remote = "Stroke")]
-struct StrokeDef {
+struct WireStroke {
   id: StrokeId,
   tool: InkTool,
   color: Color,
   width: f32,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   fit_to_curve: bool,
-  #[serde(with = "points")]
-  points: StrokePoints,
+  points: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  width_factor: Option<String>,
 }
 
-mod points {
-  use super::*;
-
-  pub fn serialize<S: Serializer>(points: &StrokePoints, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&crate::points::encode_points(points))
+impl StrokeDef {
+  fn serialize<S: Serializer>(stroke: &Stroke, s: S) -> Result<S::Ok, S::Error> {
+    let Stroke {
+      id,
+      tool,
+      color,
+      width,
+      fit_to_curve,
+      points,
+    } = stroke;
+    let mut factors = Vec::new();
+    oxnote_core::ink::packed::append_factors(points, &mut factors);
+    WireStroke {
+      id: *id,
+      tool: *tool,
+      color: *color,
+      width: *width,
+      fit_to_curve: *fit_to_curve,
+      points: crate::points::base64(&oxnote_core::ink::packed::encode_base(points)),
+      width_factor: (!factors.is_empty()).then(|| crate::points::base64(&factors)),
+    }
+    .serialize(s)
   }
 
-  pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<StrokePoints, D::Error> {
-    let s = <std::borrow::Cow<'de, str>>::deserialize(d)?;
-    crate::points::decode_points(&s).map_err(|e| serde::de::Error::custom(format!("stroke points: {e}")))
+  fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Stroke, D::Error> {
+    use serde::de::Error;
+    let WireStroke {
+      id,
+      tool,
+      color,
+      width,
+      fit_to_curve,
+      points,
+      width_factor,
+    } = WireStroke::deserialize(d)?;
+    let mut points =
+      crate::points::decode_points(&points).map_err(|e| D::Error::custom(format!("stroke points: {e}")))?;
+    if let Some(data) = width_factor {
+      let bytes = crate::points::unbase64(&data).ok_or_else(|| D::Error::custom("invalid width_factor"))?;
+      oxnote_core::ink::packed::decode_factors(&mut points, &bytes).map_err(D::Error::custom)?;
+    }
+    Ok(Stroke {
+      id,
+      tool,
+      color,
+      width,
+      fit_to_curve,
+      points,
+    })
   }
 }
 
-/// `with` modules for a `Vec` of a remote-derived type.
+/// Serialize vectors through their compact definitions.
 macro_rules! vec_of {
   ($name:ident, $ty:ty, $def:ident) => {
     pub(crate) mod $name {
@@ -198,9 +241,26 @@ mod tests {
         color: Color::rgb(1, 2, 3),
         width: 2.5,
         fit_to_curve: false,
-        points: StrokePoints::from(points),
+        points: points.into(),
       }],
     }
+  }
+
+  #[test]
+  fn factors_leave_the_legacy_points_string_intact() {
+    let base = InkPoint::with_pressure(1., 2., 0.75);
+    let custom = InkPoint {
+      width_factor: Some(3.),
+      ..base
+    };
+    let block = W(Block::new(Point::ZERO, BlockContent::Ink(ink(vec![custom, base]))));
+    let mut json = serde_json::to_value(&block).unwrap();
+    let stroke = &json["content"]["strokes"][0];
+    assert_eq!(stroke["points"], crate::points::encode(&[base, base]));
+    assert!(stroke["width_factor"].is_string());
+    assert_eq!(serde_json::from_value::<W>(json.clone()).unwrap(), block);
+    json["content"]["strokes"][0]["width_factor"] = json!("AQ");
+    assert!(serde_json::from_value::<W>(json).is_err());
   }
 
   #[test]

@@ -29,7 +29,7 @@ pub const FOLDER_FORMAT: u32 = 1;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14).
-pub const SNAPSHOT_FORMAT: u32 = 4;
+pub const SNAPSHOT_FORMAT: u32 = 5;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.

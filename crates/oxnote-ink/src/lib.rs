@@ -1,5 +1,5 @@
 //! Ink input without a GPU: turning pointer samples into strokes ([`StrokeBuilder`]), tool presets ([`InkStyle`]),
-//! hit testing with pressure width ([`hit`]), lasso selection and a uniform-grid [`StrokeIndex`] for fast erasing.
+//! hit testing with stored widths ([`hit`]), lasso selection and a uniform-grid [`StrokeIndex`] for fast erasing.
 //! All coordinates are page points. Design and measurements: `docs/superpowers/specs/2026-12-04-m4-editor-design.md`.
 
 pub mod builder;
@@ -14,4 +14,7 @@ pub use curve::{CURVE_TOLERANCE_PT, MAX_SUBDIVISIONS, catmull_rom};
 pub use hit::{lasso_selects, point_in_polygon, stroke_hits_point, stroke_hits_segment};
 pub use index::StrokeIndex;
 pub use sample::{PointerKind, Sample};
-pub use style::{InkStyle, NOMINAL_PRESSURE, PRESSURE_FLOOR, PRESSURE_PEAK, drawn_pressure, max_radius, radius};
+pub use style::{
+  InkStyle, NOMINAL_PRESSURE, PRESSURE_FLOOR, PRESSURE_PEAK, drawn_pressure, max_radius, point_factor, pressure_width,
+  radius, radius_at,
+};

@@ -699,6 +699,11 @@ fn handwriting_has_pressure() {
   let all = strokes(&imp.notebook);
   assert_eq!(all.len(), 62);
   let with: Vec<_> = all.iter().filter(|s| s.points.pressure_at(0).is_some()).collect();
+  for s in &all {
+    for p in s.points.iter() {
+      assert_eq!(p.width_factor, p.pressure.map(|v| 0.25 + 1.5 * v));
+    }
+  }
   assert_eq!(with.len(), 61, "pressure on {} strokes", with.len());
   for s in &all {
     let n = s.points.iter().filter(|p| p.pressure.is_some()).count();
@@ -732,7 +737,12 @@ fn highlighters_have_no_pressure() {
       .filter(|s| s.tool == InkTool::Highlighter)
     {
       highlighters += 1;
-      assert!(s.points.iter().all(|p| p.pressure.is_none()), "{rel}");
+      assert!(
+        s.points
+          .iter()
+          .all(|p| p.pressure.is_none() && p.width_factor.is_none()),
+        "{rel}"
+      );
     }
   }
   let quick = testdata("fetched/joplin/aaa/Quick Notes.one");

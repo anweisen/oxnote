@@ -174,7 +174,7 @@ mod tests {
       _ => rng.below(40) as usize,
     };
     // per channel: never, always, sometimes
-    let mode: [u64; 4] = std::array::from_fn(|_| rng.below(3));
+    let mode: [u64; 5] = std::array::from_fn(|_| rng.below(3));
     let opt = |rng: &mut Rng, m: u64| m == 1 || (m == 2 && rng.below(2) == 0);
     let mut x = rng.f32();
     (0..n)
@@ -188,6 +188,7 @@ mod tests {
         InkPoint {
           x,
           y: rng.f32(),
+          width_factor: opt(rng, mode[4]).then(|| rng.f32()),
           pressure: opt(rng, mode[0]).then(|| rng.f32()),
           tilt: opt(rng, mode[1]).then(|| rng.f32()),
           azimuth: opt(rng, mode[2]).then(|| rng.f32()),
@@ -201,6 +202,26 @@ mod tests {
         }
       })
       .collect()
+  }
+
+  #[test]
+  fn mixed_width_factors() {
+    for factors in [
+      [None, None, None],
+      [Some(0.), Some(1.23456), Some(4.)],
+      [Some(3.21), None, Some(0.25)],
+    ] {
+      let points = factors.map(|width_factor| InkPoint {
+        width_factor,
+        ..InkPoint::default()
+      });
+      let back = decode(&encode(&points)).unwrap();
+      assert_eq!(back, points.map(InkPoint::canonical));
+      for (p, f) in back.iter().zip(factors) {
+        assert_eq!(p.width_factor.is_some(), f.is_some());
+        assert!((p.width_factor.unwrap_or_default() - f.unwrap_or_default()).abs() <= 1. / 1024.);
+      }
+    }
   }
 
   #[test]
@@ -218,14 +239,15 @@ mod tests {
 
   #[test]
   fn every_channel_combination() {
-    for mask in 0..81u32 {
-      let modes: Vec<u32> = (0..4).map(|i| mask / 3u32.pow(i) % 3).collect();
+    for mask in 0..243u32 {
+      let modes: Vec<u32> = (0..5).map(|i| mask / 3u32.pow(i) % 3).collect();
       let points: Vec<InkPoint> = (0..9)
         .map(|i| {
           let on = |m: u32| m == 1 || (m == 2 && i % 2 == 0);
           InkPoint {
             x: i as f32,
             y: -(i as f32) / 2.0,
+            width_factor: on(modes[4]).then_some(1.125),
             pressure: on(modes[0]).then_some(0.25),
             tilt: on(modes[1]).then_some(0.5),
             azimuth: on(modes[2]).then_some(-1.0),

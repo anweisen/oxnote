@@ -40,9 +40,14 @@ impl<S: crate::AssetSink> PageCtx<'_, '_, S> {
     let points: StrokePoints = stroke
       .absolute_path()
       .iter()
-      .map(|p| InkPoint {
-        pressure: point_pressure(ignore_pressure, p.pressure()),
-        ..InkPoint::new(p.x() * PT_PER_INK_UNIT, p.y() * PT_PER_INK_UNIT)
+      .map(|p| {
+        use oxnote_core::ink::quant;
+        let pressure = point_pressure(ignore_pressure, p.pressure()).map(|v| quant::pressure_value(quant::pressure(v)));
+        InkPoint {
+          pressure,
+          width_factor: pressure.map(oxnote_ink::pressure_width),
+          ..InkPoint::new(p.x() * PT_PER_INK_UNIT, p.y() * PT_PER_INK_UNIT)
+        }
       })
       .collect();
     if points.is_empty() {

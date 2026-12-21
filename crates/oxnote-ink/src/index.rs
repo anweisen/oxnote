@@ -9,7 +9,7 @@ use std::ops::Range;
 use oxnote_core::{Point, Rect, Stroke};
 
 use crate::hit::segment_segment;
-use crate::style::radius;
+use crate::style::radius_at;
 
 /// Cell edge in points: a few handwritten letters per cell, an eraser sample touches 1 to 4 cells.
 pub const CELL: f32 = 16.0;
@@ -142,11 +142,9 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     let xy = stroke.points.xy();
     self.pts.reserve(xy.len());
     for (i, &[x, y]) in xy.iter().enumerate() {
-      self.pts.push([
-        x + origin.x,
-        y + origin.y,
-        radius(stroke.width, stroke.points.pressure_at(i)),
-      ]);
+      self
+        .pts
+        .push([x + origin.x, y + origin.y, radius_at(stroke.width, &stroke.points, i)]);
     }
     let end = u32::try_from(self.pts.len()).expect("StrokeIndex point arena exceeds u32::MAX");
     let range = start..end;

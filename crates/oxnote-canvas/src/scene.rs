@@ -243,12 +243,12 @@ impl StrokeLevels {
     }
     if let Some(tolerance) = self.motion_tolerance {
       let level = detail::MOTION_LEVEL;
-      detail::motion(&points, stroke.has_pressure(), tolerance, &mut simple[level]);
+      detail::motion(&points, stroke.has_variable_width(), tolerance, &mut simple[level]);
       shape::expand_points(stroke, &simple[level], offset, &mut out[level]);
       crate::owners::link_strokes(&mut out[level]);
     }
-    // pressure changes the drawn width, which the coarse levels keep within their pixel budget too
-    let width = stroke.has_pressure().then_some(stroke.width);
+    // Keep the drawn width within the pixel budget of each coarse level.
+    let width = stroke.has_variable_width().then_some(stroke.width);
     for level in 1..detail::MOTION_LEVEL {
       // each level from the one before: the same result bound, over far fewer points
       let [.., finer, coarse] = &mut simple[..=level] else {
@@ -486,7 +486,7 @@ impl Scene {
         let mut simple = Vec::new();
         for stroke in strokes.clone().take(256) {
           let line = shape::stroke_polyline(stroke, &mut curve);
-          detail::motion(&line, stroke.has_pressure(), t, &mut simple);
+          detail::motion(&line, stroke.has_variable_width(), t, &mut simple);
           sample += stroke.points.len().max(2) - 1;
           kept += simple.len().max(2) - 1;
         }

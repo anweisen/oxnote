@@ -58,6 +58,11 @@ impl Stroke {
     Rect::bounding(self.points.xy().iter().map(|&[x, y]| Point::new(x, y)))
   }
 
+  /// Whether any channel can change the nominal width, including unresolved legacy pressure.
+  pub fn has_variable_width(&self) -> bool {
+    self.points.extras.as_ref().is_some_and(|e| e.width_factor.is_some()) || self.has_pressure()
+  }
+
   pub fn has_pressure(&self) -> bool {
     self.points.has_pressure()
   }
@@ -73,6 +78,7 @@ const PRESSURE_NONE: u16 = u16::MAX;
 
 #[derive(Clone, Debug, Default)]
 struct StrokeExtras {
+  width_factor: Option<Vec<Option<f32>>>,
   exact_pressure: Option<Vec<Option<f32>>>,
   tilt: Option<Vec<Option<f32>>>,
   azimuth: Option<Vec<Option<f32>>>,
@@ -81,15 +87,18 @@ struct StrokeExtras {
 
 impl StrokeExtras {
   fn is_empty(&self) -> bool {
-    self.exact_pressure.is_none() && self.tilt.is_none() && self.azimuth.is_none() && self.t_ms.is_none()
+    self.width_factor.is_none()
+      && self.exact_pressure.is_none()
+      && self.tilt.is_none()
+      && self.azimuth.is_none()
+      && self.t_ms.is_none()
   }
 }
 
 /// Compact SoA storage for a stroke's sample points.
 ///
-/// Canonical strokes with pressure use 10 B/pt (`xy: [f32; 2]` + quantized `pressure: u16`); strokes without pressure
-/// use 8 B/pt. Rare channels (`tilt`, `azimuth`, `t_ms`) and off-grid uncanonicalized pressures live in a boxed
-/// `extras` struct that stays `None` when unused.
+/// Coordinates use 8 B/pt and canonical pressure adds 2 B/pt. Resolved widths, tilt, azimuth, time and off-grid
+/// pressures each use an optional vector in a boxed `extras` struct that stays absent when unused.
 ///
 /// Invariant: `pressure` and `extras.exact_pressure` are mutually exclusive (at most one is `Some`), and every
 /// present channel vector has length `xy.len()`.
@@ -192,6 +201,11 @@ impl StrokePoints {
       x,
       y,
       pressure,
+      width_factor: self
+        .extras
+        .as_ref()
+        .and_then(|e| e.width_factor.as_ref())
+        .and_then(|v| v[i]),
       tilt,
       azimuth,
       t_ms,
@@ -255,9 +269,11 @@ impl StrokePoints {
       }
     }
 
-    // tilt, azimuth, t_ms
-    if self.extras.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some() {
+    // width_factor, tilt, azimuth, t_ms
+    if self.extras.is_some() || p.width_factor.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some()
+    {
       let ex = self.extras.get_or_insert_with(Default::default);
+      push_opt(&mut ex.width_factor, p.width_factor, prev_len, cap);
       push_opt(&mut ex.tilt, p.tilt, prev_len, cap);
       push_opt(&mut ex.azimuth, p.azimuth, prev_len, cap);
       push_opt(&mut ex.t_ms, p.t_ms, prev_len, cap);
@@ -303,8 +319,10 @@ impl StrokePoints {
       }
     }
 
-    if self.extras.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some() {
+    if self.extras.is_some() || p.width_factor.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some()
+    {
       let ex = self.extras.get_or_insert_with(Default::default);
+      set_opt(&mut ex.width_factor, i, p.width_factor, len);
       set_opt(&mut ex.tilt, i, p.tilt, len);
       set_opt(&mut ex.azimuth, i, p.azimuth, len);
       set_opt(&mut ex.t_ms, i, p.t_ms, len);
@@ -322,6 +340,9 @@ impl StrokePoints {
     }
     if let Some(ex) = &mut self.extras {
       if let Some(v) = &mut ex.exact_pressure {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.width_factor {
         v.truncate(len);
       }
       if let Some(v) = &mut ex.tilt {
@@ -364,6 +385,14 @@ impl StrokePoints {
           self.pressure = Some(pr);
         } else {
           self.pressure = None;
+        }
+      }
+      if let Some(v) = &mut ex.width_factor {
+        for f in v.iter_mut().flatten() {
+          *f = quant::factor_value(quant::factor(*f));
+        }
+        if v.iter().all(Option::is_none) {
+          ex.width_factor = None;
         }
       }
       if let Some(tilt) = &mut ex.tilt {
@@ -410,6 +439,9 @@ impl StrokePoints {
       if let Some(v) = &mut ex.exact_pressure {
         v.shrink_to_fit();
       }
+      if let Some(v) = &mut ex.width_factor {
+        v.shrink_to_fit();
+      }
       if let Some(v) = &mut ex.tilt {
         v.shrink_to_fit();
       }
@@ -435,6 +467,9 @@ impl StrokePoints {
     if let Some(ex) = &self.extras {
       bytes += std::mem::size_of::<StrokeExtras>();
       if let Some(v) = &ex.exact_pressure {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.width_factor {
         bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
       }
       if let Some(v) = &ex.tilt {
@@ -511,6 +546,9 @@ impl Extend<InkPoint> for StrokePoints {
     }
     if let Some(ex) = &mut self.extras {
       if let Some(v) = &mut ex.exact_pressure {
+        v.reserve(lo);
+      }
+      if let Some(v) = &mut ex.width_factor {
         v.reserve(lo);
       }
       if let Some(v) = &mut ex.tilt {
@@ -617,9 +655,12 @@ impl<'de> Deserialize<'de> for StrokePoints {
 pub struct InkPoint {
   pub x: f32,
   pub y: f32,
-  /// Normalized 0.0..=1.0. `None` when the input device or source format had none; render as 1.0.
+  /// Normalized 0.0..=1.0. `None` when the input device or source format had none.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pressure: Option<f32>,
+  /// Drawn diameter relative to stroke width. Unresolved points use the legacy pressure response.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub width_factor: Option<f32>,
   /// Angle between pen and the surface normal, radians (0 = upright).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tilt: Option<f32>,
@@ -650,13 +691,14 @@ impl InkPoint {
   }
 
   /// This point on the fixed-point grid of [`quant`]: coordinates in steps of 1/256 pt, pressure in 1/16384,
-  /// angles in 1/4096 rad, each clamped to its range, NaN as 0. Idempotent. Ink entering the model (importers, the
+  /// factors in 1/32768, angles in 1/4096 rad, each clamped to its range, NaN as 0. Idempotent. Ink entering the model (importers, the
   /// store) is canonical, so it survives the store's compact encoding exactly.
   pub fn canonical(self) -> Self {
     Self {
       x: quant::coord_value(quant::coord(self.x)),
       y: quant::coord_value(quant::coord(self.y)),
       pressure: self.pressure.map(|v| quant::pressure_value(quant::pressure(v))),
+      width_factor: self.width_factor.map(|v| quant::factor_value(quant::factor(v))),
       tilt: self.tilt.map(|v| quant::angle_value(quant::tilt(v))),
       azimuth: self.azimuth.map(|v| quant::angle_value(quant::azimuth(v))),
       t_ms: self.t_ms,
@@ -712,6 +754,14 @@ pub mod quant {
     value(q, PRESSURE_STEPS)
   }
 
+  // Exactly represents the pen response at every canonical pressure.
+  pub fn factor(v: f32) -> i64 {
+    steps(v, 0., 4., 32768.)
+  }
+  pub fn factor_value(q: i64) -> f32 {
+    value(q, 32768.)
+  }
+
   pub fn tilt(v: f32) -> i64 {
     steps(v, 0.0, TILT_MAX, ANGLE_STEPS)
   }
@@ -729,7 +779,7 @@ pub mod quant {
 ///
 /// Layout: `flags` (u8, 2 bits per optional channel: pressure, tilt, azimuth, t_ms), point count (LEB128), zigzag
 /// delta-varint x steps, y steps, then for each present optional channel an optional presence bitmap (mode `SOME`)
-/// followed by zigzag delta-varint steps.
+/// followed by zigzag delta-varint steps. Prefix 0x03 announces an appended width channel with its own mode byte.
 pub mod packed {
   use super::{PRESSURE_NONE, StrokeExtras, StrokePoints, quant};
 
@@ -760,7 +810,36 @@ pub mod packed {
     }
   }
 
+  // Reserved legacy flags. A cut immediately before the extra channel must fail too.
+  const WITH_FACTORS: u8 = 3;
+
   pub fn encode_raw(points: &StrokePoints) -> Vec<u8> {
+    let mut out = encode_base(points);
+    let base_len = out.len();
+    append_factors(points, &mut out);
+    if out.len() != base_len {
+      out.insert(0, WITH_FACTORS);
+    }
+    out
+  }
+
+  /// The log stores this channel separately so older readers still understand the base string.
+  pub fn append_factors(points: &StrokePoints, out: &mut Vec<u8>) {
+    let Some(v) = points.extras.as_ref().and_then(|e| e.width_factor.as_ref()) else {
+      return;
+    };
+    let mode = mode_for(v.iter().flatten().count(), points.len());
+    if mode == NONE {
+      return;
+    }
+    out.push(mode);
+    if mode == SOME {
+      write_bitmap(out, points.len(), v.iter().map(Option::is_some));
+    }
+    put_deltas(out, v.iter().flatten().copied().map(quant::factor));
+  }
+
+  pub fn encode_base(points: &StrokePoints) -> Vec<u8> {
     debug_assert!(
       !(points.pressure.is_some() && points.extras.as_ref().is_some_and(|e| e.exact_pressure.is_some())),
       "StrokePoints::pressure and extras.exact_pressure are mutually exclusive"
@@ -849,7 +928,9 @@ pub mod packed {
   /// Decodes directly into [`StrokePoints`] (`xy` + packed `u16` `pressure`, zero intermediate `Vec<InkPoint>`).
   pub fn decode_raw(bytes: &[u8]) -> Result<StrokePoints, PackedError> {
     let mut r = Reader { data: bytes, pos: 0 };
-    let flags = r.byte()?;
+    let first = r.byte()?;
+    let with_factors = first == WITH_FACTORS;
+    let flags = if with_factors { r.byte()? } else { first };
     let modes: [u8; 4] = std::array::from_fn(|i| (flags >> (2 * i)) & 3);
     if modes.contains(&3) {
       return Err(PackedError::Flags(flags));
@@ -937,11 +1018,32 @@ pub mod packed {
       extras.get_or_insert_with(Default::default).t_ms = Some(v);
     }
 
+    let mut points = StrokePoints { xy, pressure, extras };
+    if with_factors {
+      decode_factors(&mut points, &bytes[r.pos..])?;
+    } else if r.pos != bytes.len() {
+      return Err(PackedError::Trailing(bytes.len() - r.pos));
+    }
+    Ok(points)
+  }
+
+  pub fn decode_factors(points: &mut StrokePoints, bytes: &[u8]) -> Result<(), PackedError> {
+    let mut r = Reader { data: bytes, pos: 0 };
+    let mode = r.byte()?;
+    if points.is_empty()
+      || !matches!(mode, ALL | SOME)
+      || points.extras.as_ref().is_some_and(|e| e.width_factor.is_some())
+    {
+      return Err(PackedError::Flags(mode));
+    }
+    let v = decode_opt_channel(&mut r, mode, points.len(), mode, |q| {
+      on_grid(q, quant::factor, quant::factor_value)
+    })?;
     if r.pos != bytes.len() {
       return Err(PackedError::Trailing(bytes.len() - r.pos));
     }
-
-    Ok(StrokePoints { xy, pressure, extras })
+    points.extras.get_or_insert_with(Default::default).width_factor = Some(v);
+    Ok(())
   }
 
   fn decode_opt_channel<T>(
@@ -1143,6 +1245,7 @@ mod tests {
       let p = InkPoint {
         x: f(),
         y: f(),
+        width_factor: Some(f()),
         pressure: Some(f()),
         tilt: Some(f()),
         azimuth: Some(f()),
@@ -1201,6 +1304,7 @@ mod tests {
             InkPoint {
               x: i as f32 + 0.125,
               y: -(i as f32) / 3.0,
+              width_factor: on(modes[1]).then_some(1.25),
               pressure: on(modes[0]).then_some(p),
               tilt: on(modes[1]).then_some(0.2 + i as f32 * 0.05),
               azimuth: on(modes[2]).then_some(-0.5 + i as f32 * 0.1),
@@ -1271,6 +1375,7 @@ mod tests {
       .map(|i| InkPoint {
         x: i as f32 * 0.75,
         y: -(i as f32) * 0.25,
+        width_factor: (i % 4 == 0).then_some(2.5),
         pressure: (i % 3 != 0).then_some(0.25),
         tilt: (i % 2 == 0).then_some(0.5),
         azimuth: Some(-1.0),

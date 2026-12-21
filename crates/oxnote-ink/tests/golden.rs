@@ -9,7 +9,15 @@ fn build(style: InkStyle, kind: PointerKind, events: &[Vec<Sample>]) -> serde_js
   for e in events {
     b.push(e);
   }
-  let mut v = serde_json::to_value(b.finish(StrokeId::new()).unwrap()).unwrap();
+  let stroke = b.finish(StrokeId::new()).unwrap();
+  for p in stroke.points.iter() {
+    assert_eq!(p.width_factor, p.pressure.map(oxnote_ink::pressure_width));
+  }
+  let mut v = serde_json::to_value(stroke).unwrap();
+  // Check the new channel above and compare all original channels with the pre-M15 snapshots.
+  for p in v["points"].as_array_mut().unwrap() {
+    p.as_object_mut().unwrap().remove("width_factor");
+  }
   v.as_object_mut().unwrap().remove("id");
   v
 }

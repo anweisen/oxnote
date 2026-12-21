@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 oxnote-core.workspace = true
+oxnote-ink.workspace = true
 oxnote-pdf.workspace = true
 thiserror.workspace = true
 onenote_parser.workspace = true

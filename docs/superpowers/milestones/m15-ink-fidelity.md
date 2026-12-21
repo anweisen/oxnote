@@ -161,8 +161,8 @@ a local P1/P2 check that the gridded pages get their grid.
 
 ### M15-6 Ink stores its drawn width, not a source's pressure semantics
 
-Status: open, plan Task 11 (decided 2026-12-21 at the user's request: pick the best practice for the internal model; breaking
-changes allowed).
+Status: implemented (2026-12-21, Task 11). Legacy log, SVG, width and hit probes in `testdata/legacy-ink`
+and the CLI and editor integration tests. Snapshot format 5 rebuilds older caches.
 
 Problem: the model stores each point's raw pressure and every renderer (canvas, hit test, coarse levels, export)
 turns it into a width through one global curve (`radius`, M15-3: OneNote's `0.25 + 1.5 p`). The curve belongs to
@@ -176,14 +176,14 @@ OneNote, not to the ink:
 
 Decision: the drawn width is part of the ink, like PencilKit's per-point `size`.
 - `InkPoint` gets an optional width factor `width_factor` relative to `Stroke.width`. The drawn diameter is
-  `Stroke.width * width_factor`, and a missing `width_factor` means 1.0. Restyling the width of a selection changes only `Stroke.width`.
+  `Stroke.width * width_factor`, and an unresolved point uses the frozen legacy response or 1.0 without pressure.
+  Restyling the width of a selection changes only `Stroke.width`.
 - Every source resolves its own semantics once, where it can be tested against that source:
-  - The OneNote importer sets `width_factor = 0.25 + 1.5 p` (M15-3 oracle), or 1.0 with ignore-pressure.
+  - The OneNote importer sets `width_factor = 0.25 + 1.5 p` (M15-3 oracle), or leaves both channels absent with ignore-pressure.
   - Live input sets `width_factor` from the selected pen's response at capture time; that response is the M16 preset, today
     the M15-3 curve.
   - Future GoodNotes or Samsung importers map their size and pen-type curve the same way.
-- `pressure`, `tilt` and `azimuth` stay as optional raw channels for restyling and lossless export, and nothing
-  renders from them.
+- `pressure`, `tilt` and `azimuth` stay as optional raw channels for restyling and lossless export, with pressure used as a fallback only for unresolved points.
 - The renderer, hit test, coarse levels and export read only `Stroke.width * point_factor(point)`; `radius` takes the factor instead of pressure.
 - Store: a new optional point channel in the packed point codec. `SNAPSHOT_FORMAT` is bumped and the op format
   stays readable. A stroke written before this change has no `width_factor`, so it is resolved on read with the M15-3 curve

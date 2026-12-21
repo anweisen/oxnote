@@ -68,6 +68,10 @@ impl Sample {
       x: self.x,
       y: self.y,
       pressure: self.pressure,
+      width_factor: self.pressure.map(|p| {
+        use oxnote_core::ink::quant;
+        crate::pressure_width(quant::pressure_value(quant::pressure(p)))
+      }),
       tilt: self.tilt,
       azimuth: self.azimuth,
       t_ms: Some(self.t_ms.wrapping_sub(t0)),

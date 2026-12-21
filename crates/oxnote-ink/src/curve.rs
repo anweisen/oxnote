@@ -60,6 +60,8 @@ pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint
     let steps = ((dev / tolerance).sqrt().ceil() as usize).clamp(1, MAX_SUBDIVISIONS);
     out.push(p[i]);
     let (s, e) = (p[i], p[i + 1]);
+    let start = crate::point_factor(&s);
+    let delta = crate::point_factor(&e) - start;
     for j in 1..steps {
       let t = j as f64 / steps as f64;
       let u = 1.0 - t;
@@ -68,6 +70,7 @@ pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint
       out.push(InkPoint {
         x: c(0),
         y: c(1),
+        width_factor: Some(start + delta * t as f32),
         pressure: lerp_pressure(s.pressure, e.pressure, t as f32),
         tilt: None,
         azimuth: None,
@@ -333,6 +336,24 @@ mod tests {
   }
 
   #[test]
+  fn stored_factor_blends_with_legacy_and_nominal_endpoints() {
+    let mut middle = InkPoint::with_pressure(10., 10., 0.);
+    middle.width_factor = Some(3.);
+    let pts = [InkPoint::with_pressure(0., 0., 1.), middle, InkPoint::new(20., 0.)];
+    let out = curve(&pts);
+    let mid = out.iter().position(|p| *p == middle).unwrap();
+    assert!(mid > 1 && mid + 2 < out.len());
+    for (i, p) in out[..mid].iter().enumerate() {
+      let expected = 1.75 + 1.25 * (i as f32 / mid as f32);
+      assert!((crate::point_factor(p) - expected).abs() < 1e-5);
+    }
+    for (i, p) in out[mid..].iter().enumerate() {
+      let expected = 3. - 2. * (i as f32 / (out.len() - mid - 1) as f32);
+      assert!((crate::point_factor(p) - expected).abs() < 1e-5);
+    }
+  }
+
+  #[test]
   fn interior_points_interpolate_pressure_and_time() {
     let pts = [
       InkPoint {
@@ -378,7 +399,11 @@ mod tests {
     let out = curve(&pts);
     assert!(out.len() > pts.len());
     for p in &out {
-      assert_eq!(crate::radius(4.0, p.pressure), crate::radius(4.0, None), "{p:?}");
+      assert_eq!(
+        crate::radius(4.0, crate::point_factor(p)),
+        crate::radius(4.0, 1.),
+        "{p:?}"
+      );
     }
   }
 }

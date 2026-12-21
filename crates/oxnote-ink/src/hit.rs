@@ -1,9 +1,9 @@
-//! Hit testing against stroke capsules (round-capped segments whose radius follows pressure, as drawn) and lasso
+//! Hit testing against stroke capsules (round-capped segments whose radius follows point width, as drawn) and lasso
 //! polygons.
 
 use oxnote_core::{Point, Stroke};
 
-use crate::style::radius;
+use crate::style::radius_at;
 
 /// A lasso selects a stroke when at least this fraction of its points lies inside.
 pub const LASSO_FRACTION: f32 = 0.6;
@@ -80,10 +80,7 @@ pub fn stroke_hits_segment(stroke: &Stroke, origin: Point, a: Point, b: Point, r
     let j = (i + 1).min(n - 1);
     let (p, q) = (xy[i], xy[j]);
     let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), a, b);
-    let (rp, rq) = (
-      radius(stroke.width, pts.pressure_at(i)),
-      radius(stroke.width, pts.pressure_at(j)),
-    );
+    let (rp, rq) = (radius_at(stroke.width, pts, i), radius_at(stroke.width, pts, j));
     d <= rp + s * (rq - rp) + radius_pt
   })
 }

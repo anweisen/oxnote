@@ -118,6 +118,7 @@ Fixed-point grid (`oxnote_core::ink::quant`), one integer step count per value:
 |---|---|---|---|
 | `x`, `y` | 1/256 pt = 0.0014 mm | +-2^23 pt (about 3 km) | OneNote stores 0.01 mm (0.028 pt, 20x coarser); the finest pen digitizers report about 0.005 mm |
 | `pressure` | 1/16384 | 0..=1 | pens report at most 8192 levels |
+| `width_factor` | 1/32768 | 0..=4 | exactly represents the measured response at every pressure step |
 | `tilt` | 1/4096 rad = 0.014 degrees | 0..=pi/2 | digitizers report tilt in whole degrees |
 | `azimuth` | 1/4096 rad | -2pi..=2pi | same; both 0..2pi and -pi..pi conventions fit |
 | `t_ms` | 1 ms | u32 | already an integer |
@@ -138,6 +139,16 @@ URLs):
    count (the first to 0).
 4. per optional channel in flag order: for mode `2` a presence bitmap of `ceil(n/8)` bytes (bit `i % 8` of byte
    `i / 8` = point `i`), then the deltas of the points that have it, as in 3.
+
+The optional `width_factor` channel (M15-6) multiplies the nominal diameter. Its first byte is mode 1 or 2,
+followed by the same optional bitmap and delta encoding as above. It uses the point count from the base string.
+Omit the channel when no factor is present. The maximum rounding error in range is 1/65536.
+When factors are present, raw snapshot and tile bytes prefix the base encoding with 0x03 (invalid legacy
+flags) and append the channel. This makes truncation just before that channel detectable. In format-1
+logs the channel is a separate base64url string on the stroke, alongside `points`, because old readers reject
+trailing bytes in `points`. They ignore the new field and draw using their pressure response. New readers use
+the stored factor where present. For unresolved points they use the frozen legacy response `0.25 + 1.5 p`
+or nominal width when pressure is absent. A future pen response changes only newly captured ink.
 
 Varints are LEB128 (at most 10 bytes). Decoding is strict, so a decoded string always encodes back to itself: no
 overlong varints, no step outside the grid range, no flags for `n = 0`, no mode `2` with all or no bits set, no stray
@@ -230,7 +241,8 @@ Conflict rules, all following from replay order:
   clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
   does nothing.
 - Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds),
-  3 since M15 (stroke `fit_to_curve`). A reader from before M9 skipped `set_page_background` and dropped
+  3 for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6). Format 4 snapshots
+  rebuild from logs. The cache directory layout stays `v4/`. A reader from before M9 skipped `set_page_background` and dropped
   `create_page.background` while building its snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of
   another format is ignored (warning) and the state is rebuilt from the logs. Bump it whenever an op or field is added
   that an older reader would leave out of its snapshot (test `snapshot_format_reviewed_for_every_op_and_field` lists
