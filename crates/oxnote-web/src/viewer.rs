@@ -354,7 +354,13 @@ impl Viewer {
     self.tool = tool;
     if self.editable() {
       match tool {
-        Some(t) => self.edit(|e| e.set_tool(t)),
+        Some(t) => self.edit(|e| {
+          e.set_tool(t)?;
+          match t {
+            Tool::Eraser | Tool::Lasso => e.prepare_hits(),
+            _ => Ok(()),
+          }
+        }),
         // the hand closes an open text box, as every tool but the text tool does
         None => self.edit(|e| e.text_blur()),
       }

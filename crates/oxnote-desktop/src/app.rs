@@ -503,6 +503,7 @@ impl Viewer {
         self.view.show_start(self.page_bounds);
       }
       self.prefetch_neighbours(cx);
+      self.prepare_hits();
     }
     let view = self.view;
     self.last_view = Some(view);
@@ -806,8 +807,19 @@ impl Viewer {
         e.set_tool(t)
       }),
     }
+    self.prepare_hits();
     // `edit` does nothing without a notebook; the toolbar still shows the new tool
     cx.notify();
+  }
+
+  /// Has the page's strokes ready to look up before the eraser or lasso touches them.
+  fn prepare_hits(&mut self) {
+    if matches!(self.shown_tool(), Some(Tool::Eraser | Tool::Lasso))
+      && let Some(doc) = &mut self.doc
+    {
+      // an error comes up again, and is shown, with the gesture that needs them
+      let _ = doc.editor.prepare_hits();
+    }
   }
 
   /// The tool the toolbar highlights: the eraser while the pen erases, else the selected one.
@@ -1084,6 +1096,7 @@ impl Viewer {
       }
       PenEvent::Erases(on) => {
         self.pen_erases = on;
+        self.prepare_hits();
         cx.notify();
       }
       PenEvent::PenSeen => {}

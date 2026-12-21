@@ -556,6 +556,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(self.cache()?.origins.get(&block).copied().unwrap_or(Point::ZERO))
   }
 
+  /// Builds what erasing and lasso selection look strokes up in, if the open page has none yet. Takes up to 0.1 s on a
+  /// huge page: hosts call it when the user reaches for such a tool, so the first touch does not wait for it.
+  pub fn prepare_hits(&mut self) -> Result<(), EditorError> {
+    match self.page {
+      Some(_) => self.ensure_index(),
+      None => Ok(()),
+    }
+  }
+
   fn ensure_index(&mut self) -> Result<(), EditorError> {
     if self.index.is_some() {
       return Ok(());
@@ -1755,6 +1764,32 @@ mod tests {
   use super::*;
   use oxnote_core::{Section, SectionEntry, SectionId};
   use oxnote_store::into_ops;
+
+  #[test]
+  fn hits_are_prepared_once_per_page() {
+    let page = oxnote_core::synthetic::ink_page(50);
+    let (page_id, other) = (page.id, oxnote_core::synthetic::ink_page(5));
+    let other_id = other.id;
+    let mut nb = Notebook::new("t");
+    nb.entries.push(SectionEntry::Section(Section {
+      id: SectionId::new(),
+      name: "S".into(),
+      color: None,
+      pages: vec![page, other],
+    }));
+    let mut store = Store::create(MemoryStorage::default(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut ed = Editor::new(store);
+    ed.prepare_hits().unwrap();
+    assert!(ed.index.is_none(), "no page is open");
+    ed.open_page(page_id).unwrap();
+    assert!(ed.index.is_none(), "viewing needs none");
+    ed.prepare_hits().unwrap();
+    assert_eq!(ed.index.as_ref().map(StrokeIndex::len), Some(50));
+    ed.open_page(other_id).unwrap();
+    ed.prepare_hits().unwrap();
+    assert_eq!(ed.index.as_ref().map(StrokeIndex::len), Some(5));
+  }
 
   #[test]
   fn selection_bounds_cached() {

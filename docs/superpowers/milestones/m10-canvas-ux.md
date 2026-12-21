@@ -338,7 +338,7 @@ Open: on the synthetic page the snapshot write 5 s after an edit still blocks th
 
 ### M10-14 Zoom steps differ between touchpad, wheel and web
 
-Status: needs check (Windows and Edge with the user).
+Status: done (confirmed by the user on Windows and in Edge, 2026-12-21).
 
 Report (user, 2026-12-21): touchpad pinch on Windows jumps between eased steps, and zooms far less in Edge than in the
 desktop app. Causes: a fast pinch event of a line or more was animated as a wheel notch between direct ones (now only
@@ -375,11 +375,28 @@ the median turn per 3 px on simulated slow curves drops from 15.3 to 6.9 degrees
 
 ### M10-17 Shorter delay between pen and line
 
-Status: open.
+Status: open (the rest needs a new Windows API or a faster screen).
 
-Request (user, 2026-12-21): can the line get closer to the pen? Input to present is about 10 ms at the median (M14 W5),
-then up to two refreshes of the 60 Hz panel. Options, to be measured with a camera or the wheel capture script:
+Request (user, 2026-12-21): can the line get closer to the pen, without prediction? Measured on the laptop (60 Hz) with
+injected pen input. Pen event to the picture Windows composes: p50 17 ms, range 7 to 26 ms, so mostly the wait for the
+next refresh; then up to a refresh more on the panel. Our share: 2 to 3 ms until the window procedure runs, 0.6 ms CPU,
+1.3 ms GPU. `latency_full` (about 10 ms) sends strokes through the app's frame loop, not the pen's path.
 
-- predicted samples on Windows: the wet stroke already takes them (`WetStroke::committed`), the Windows host sends none;
-- one frame of latency instead of two (`desired_maximum_frame_latency`), with a waitable swap chain;
-- the delegated ink trail of DirectComposition, drawn by the compositor ahead of the app's frame.
+- Done: the lasso fix (M10-13) dropped the page cache with every pen sample, so each one drew the whole page: 4 ms GPU
+  at 100 % and 10 ms at 40 % on a dense page, now 1.3 ms (`cache_invalidated_by_content_changes`). The delay on pages
+  that were drawn in time anyway did not change.
+- No effect: one frame of latency instead of two, `Immediate` instead of `Mailbox`.
+- Open: the delegated ink trail of DirectComposition, where the compositor draws the newest points itself (saves at
+  most our share); predicted samples (the user prefers none).
+
+### M10-18 First erase on a huge page stalls
+
+Status: done.
+
+Request (user, 2026-12-21): erasing on a huge filled page must be fast. Every later erase kept up with a 240 Hz pen, but
+the first one built the index of strokes: longest pause 158 ms on a dense real page (1.4 million segments), 292 ms on
+the synthetic one. `StrokeIndex` files whole strokes instead of segments (built 3 times and queried 3.5 times as fast in
+`erase_bench`, same hits), and `Editor::prepare_hits` builds it when the eraser or lasso is picked or the pen hovers with
+its side button: 37 and 46 ms. An erase redraws the page: at most 13 ms GPU on the real page, 16 ms on the synthetic one.
+Still open: writing the snapshot cache 5 s after the last edit blocks the synthetic page for 0.5 to 0.8 s (21 ms on the
+real one).

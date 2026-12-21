@@ -1,4 +1,6 @@
-//! A uniform grid over stroke segments, so erasing and lasso selection only look at strokes near the pointer.
+//! A uniform grid over stroke bounds, so erasing and lasso selection only look at strokes near the pointer. Strokes
+//! are filed whole: the first erase on a page builds the index, and filing every segment stalled it for 0.1 to 0.3 s
+//! on huge pages.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -9,23 +11,38 @@ use oxnote_core::{Point, Rect, Stroke};
 use crate::hit::segment_segment;
 use crate::style::radius;
 
-/// Cell edge in points: a few handwriting segments per cell, an eraser sample touches 1 to 4 cells.
+/// Cell edge in points: a few handwritten letters per cell, an eraser sample touches 1 to 4 cells.
 pub const CELL: f32 = 16.0;
+
+/// Strokes over more cells than this are not filed but looked at by every query.
+const MAX_CELLS: i64 = 256;
 
 #[derive(Clone, Debug)]
 struct Entry<K> {
   key: K,
   /// Slice in `StrokeIndex::pts` (page coordinates and radius per point).
   range: Range<u32>,
+  /// Bounds of the points; the ink reaches up to `reach` further.
   bounds: Rect,
+  reach: f32,
 }
 
-/// Strokes of one page (or ink block) by key, each segment filed under every grid cell its capsule touches.
+impl<K> Entry<K> {
+  /// Whether the ink may touch `x0, y0, x1, y1`.
+  fn near(&self, [x0, y0, x1, y1]: [f32; 4]) -> bool {
+    let (b, r) = (&self.bounds, self.reach);
+    !(b.origin.x - r > x1 || b.right() + r < x0 || b.origin.y - r > y1 || b.bottom() + r < y0)
+  }
+}
+
+/// Strokes of one page (or ink block) by key, each filed under every grid cell its bounds touch.
 #[derive(Clone, Debug)]
 pub struct StrokeIndex<K> {
   /// Flat arena of `[x, y, radius]` points for all indexed strokes.
   pts: Vec<[f32; 3]>,
-  cells: HashMap<(i32, i32), Vec<(u32, u32)>>,
+  cells: HashMap<(i32, i32), Vec<u32>>,
+  /// Slots of strokes too large to file.
+  large: Vec<u32>,
   entries: Vec<Option<Entry<K>>>,
   slots: HashMap<K, u32>,
   dead: usize,
@@ -38,6 +55,7 @@ impl<K> Default for StrokeIndex<K> {
     Self {
       pts: Vec::new(),
       cells: HashMap::new(),
+      large: Vec::new(),
       entries: Vec::new(),
       slots: HashMap::new(),
       dead: 0,
@@ -59,29 +77,10 @@ fn segs(n: usize) -> usize {
   n.saturating_sub(1).max(usize::from(n > 0))
 }
 
-fn file_pts(cells: &mut HashMap<(i32, i32), Vec<(u32, u32)>>, slot: u32, pts: &[[f32; 3]]) {
-  let n = pts.len();
-  debug_assert!(n <= u32::MAX as usize);
-  for i in 0..segs(n) {
-    let (a, b) = (pts[i], pts[(i + 1).min(n - 1)]);
-    let r = a[2].max(b[2]);
-    let (x0, y0, x1, y1) = cell_range(
-      a[0].min(b[0]) - r,
-      a[1].min(b[1]) - r,
-      a[0].max(b[0]) + r,
-      a[1].max(b[1]) + r,
-    );
-    if (x1 as i64 - x0 as i64 + 1) * (y1 as i64 - y0 as i64 + 1) > 1 << 16 {
-      // absurdly long segment (corrupt data): one cell, found by the full scan of huge queries only
-      cells.entry((x0, y0)).or_default().push((slot, i as u32));
-      continue;
-    }
-    for cy in y0..=y1 {
-      for cx in x0..=x1 {
-        cells.entry((cx, cy)).or_default().push((slot, i as u32));
-      }
-    }
-  }
+/// Cells `x0, y0, x1, y1` covers: the range and how many.
+fn covered([x0, y0, x1, y1]: [f32; 4]) -> ((i32, i32, i32, i32), i64) {
+  let r = cell_range(x0, y0, x1, y1);
+  (r, (r.2 as i64 - r.0 as i64 + 1) * (r.3 as i64 - r.1 as i64 + 1))
 }
 
 impl<K: Copy + Eq + Hash> StrokeIndex<K> {
@@ -96,6 +95,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     let mut index = Self {
       pts: Vec::new(),
       cells: HashMap::new(),
+      large: Vec::new(),
       entries: Vec::with_capacity(cap),
       slots: HashMap::with_capacity(cap),
       dead: 0,
@@ -153,10 +153,31 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     let slice = &self.pts[start as usize..end as usize];
     let bounds = Rect::bounding(slice.iter().map(|p| Point::new(p[0], p[1]))).unwrap_or_default();
     let slot = u32::try_from(self.entries.len()).expect("StrokeIndex entries exceed u32::MAX");
-    file_pts(&mut self.cells, slot, slice);
+    let reach = slice.iter().fold(0.0, |r: f32, p| r.max(p[2]));
     self.segments += segs(slice.len());
-    self.entries.push(Some(Entry { key, range, bounds }));
+    let entry = Entry {
+      key,
+      range,
+      bounds,
+      reach,
+    };
+    self.file(slot, &entry);
+    self.entries.push(Some(entry));
     self.slots.insert(key, slot);
+  }
+
+  fn file(&mut self, slot: u32, e: &Entry<K>) {
+    let (b, r) = (&e.bounds, e.reach);
+    let ((x0, y0, x1, y1), n) = covered([b.origin.x - r, b.origin.y - r, b.right() + r, b.bottom() + r]);
+    if n > MAX_CELLS {
+      self.large.push(slot);
+      return;
+    }
+    for cy in y0..=y1 {
+      for cx in x0..=x1 {
+        self.cells.entry((cx, cy)).or_default().push(slot);
+      }
+    }
   }
 
   /// Remove `key` from the index. Automatically compacts once dead strokes exceed both 64 and live strokes, or dead
@@ -187,6 +208,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     self.pts = Vec::with_capacity(live_pts);
     self.entries = Vec::with_capacity(live_entries);
     self.cells.clear();
+    self.large.clear();
     self.slots.clear();
     self.dead = 0;
     self.dead_pts = 0;
@@ -201,7 +223,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       e.range = start..end;
       debug_assert!(self.entries.len() <= u32::MAX as usize);
       let slot = self.entries.len() as u32;
-      file_pts(&mut self.cells, slot, &self.pts[start as usize..end as usize]);
+      self.file(slot, &e);
       self.slots.insert(e.key, slot);
       self.entries.push(Some(e));
     }
@@ -217,20 +239,28 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     *self = Self::default();
   }
 
-  fn candidates(&self, x0: f32, y0: f32, x1: f32, y1: f32, mut f: impl FnMut(u32, u32)) {
-    let (cx0, cy0, cx1, cy1) = cell_range(x0, y0, x1, y1);
-    let area = (cx1 as i64 - cx0 as i64 + 1) * (cy1 as i64 - cy0 as i64 + 1);
-    if area > self.cells.len() as i64 {
-      for list in self.cells.values() {
-        list.iter().for_each(|&(s, i)| f(s, i));
+  /// Every stroke whose ink may touch `area` (`x0, y0, x1, y1`), once.
+  fn candidates(&self, area: [f32; 4], mut f: impl FnMut(&Entry<K>)) {
+    let ((x0, y0, x1, y1), n) = covered(area);
+    let mut look = |e: &Entry<K>| {
+      if e.near(area) {
+        f(e);
       }
+    };
+    if n > self.entries.len() as i64 {
+      self.entries.iter().flatten().for_each(look);
       return;
     }
-    for cy in cy0..=cy1 {
-      for cx in cx0..=cx1 {
-        if let Some(list) = self.cells.get(&(cx, cy)) {
-          list.iter().for_each(|&(s, i)| f(s, i));
-        }
+    let mut seen = HashSet::new();
+    let filed = (y0..=y1)
+      .flat_map(|cy| (x0..=x1).map(move |cx| (cx, cy)))
+      .filter_map(|cell| self.cells.get(&cell))
+      .flatten();
+    for &slot in filed.chain(&self.large) {
+      if let Some(e) = &self.entries[slot as usize]
+        && seen.insert(slot)
+      {
+        look(e);
       }
     }
   }
@@ -238,28 +268,27 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   /// Keys of strokes touched by a capsule of `radius_pt` around `a..b` (page points), in no particular order.
   pub fn hit_segment(&self, a: Point, b: Point, radius_pt: f32) -> Vec<K> {
     let r = radius_pt.max(0.0);
-    let mut hit = HashSet::new();
+    let area = [a.x.min(b.x) - r, a.y.min(b.y) - r, a.x.max(b.x) + r, a.y.max(b.y) + r];
     let mut out = Vec::new();
-    self.candidates(
-      a.x.min(b.x) - r,
-      a.y.min(b.y) - r,
-      a.x.max(b.x) + r,
-      a.y.max(b.y) + r,
-      |slot, i| {
-        if hit.contains(&slot) {
-          return;
-        }
-        let Some(e) = &self.entries[slot as usize] else { return };
-        let pts = &self.pts[e.range.start as usize..e.range.end as usize];
-        let i = i as usize;
+    self.candidates(area, |e| {
+      let pts = &self.pts[e.range.start as usize..e.range.end as usize];
+      let hit = (0..segs(pts.len())).any(|i| {
         let (p, q) = (pts[i], pts[(i + 1).min(pts.len() - 1)]);
-        let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), (a.x, a.y), (b.x, b.y));
-        if d <= p[2] + s * (q[2] - p[2]) + r {
-          hit.insert(slot);
-          out.push(e.key);
+        let w = p[2].max(q[2]);
+        if p[0].min(q[0]) - w > area[2]
+          || p[0].max(q[0]) + w < area[0]
+          || p[1].min(q[1]) - w > area[3]
+          || p[1].max(q[1]) + w < area[1]
+        {
+          return false;
         }
-      },
-    );
+        let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), (a.x, a.y), (b.x, b.y));
+        d <= p[2] + s * (q[2] - p[2]) + r
+      });
+      if hit {
+        out.push(e.key);
+      }
+    });
     out
   }
 
@@ -269,12 +298,9 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
 
   /// Keys of strokes whose bounds intersect `rect` (candidates for a lasso).
   pub fn in_rect(&self, rect: Rect) -> Vec<K> {
-    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    self.candidates(rect.origin.x, rect.origin.y, rect.right(), rect.bottom(), |slot, _| {
-      if seen.insert(slot)
-        && let Some(e) = &self.entries[slot as usize]
-        && e.bounds.origin.x <= rect.right()
+    self.candidates([rect.origin.x, rect.origin.y, rect.right(), rect.bottom()], |e| {
+      if e.bounds.origin.x <= rect.right()
         && e.bounds.right() >= rect.origin.x
         && e.bounds.origin.y <= rect.bottom()
         && e.bounds.bottom() >= rect.origin.y
@@ -341,6 +367,33 @@ mod tests {
     let bulk_hit: HashSet<u32> = bulk.hit_segment(a, b, 3.0).into_iter().collect();
     let inc_hit: HashSet<u32> = inc.hit_segment(a, b, 3.0).into_iter().collect();
     assert_eq!(bulk_hit, inc_hit);
+  }
+
+  #[test]
+  fn strokes_are_filed_whole() {
+    // a page of handwriting costs a few cells per stroke, not one per segment
+    let strokes: Vec<Stroke> = (0..60).map(|k| make_stroke(k, 400)).collect();
+    let filed = |s: &[Stroke]| {
+      let index = StrokeIndex::from_strokes(s.iter().enumerate().map(|(k, s)| (k, s, Point::ZERO)));
+      (index.cells.values().map(Vec::len).sum::<usize>(), index)
+    };
+    let (n, index) = filed(&strokes);
+    assert!(
+      n < index.segment_count() / 2,
+      "{n} entries for {} segments",
+      index.segment_count()
+    );
+    // a stroke over the whole page is found through none of its cells
+    let mut huge = make_stroke(0, 2);
+    huge.points = [InkPoint::new(0.0, 0.0), InkPoint::new(5000.0, 5000.0)]
+      .into_iter()
+      .collect();
+    let (n, mut index) = filed(&[huge]);
+    assert_eq!(n, 0);
+    assert_eq!(index.hit_point(Point::new(2500.0, 2501.0), 2.0), vec![0]);
+    assert!(index.hit_point(Point::new(2500.0, 2600.0), 2.0).is_empty());
+    assert!(index.remove(0));
+    assert!(index.hit_point(Point::new(2500.0, 2501.0), 2.0).is_empty());
   }
 
   #[test]
