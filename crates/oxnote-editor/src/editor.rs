@@ -474,9 +474,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if tool != Tool::Lasso {
       self.cancel_drag();
     }
-    if tool != self.tool {
-      self.forget_palm();
-    }
+    // choosing a tool, also the one already set (the hand keeps the pen's tool), is the user's own action
+    self.forget_palm();
     self.tool = tool;
     Ok(())
   }
@@ -951,8 +950,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if step.recorded
         && let Some(group) = self.undo.last()
       {
-        // partly applied on failure: the step stays, and undoing it later skips what is already gone
-        changed |= !self.run(inverse(group), true)?.is_empty();
+        match self.run(inverse(group), true) {
+          Ok(applied) => changed |= !applied.is_empty(),
+          // partly applied: the step stays, and undoing it later skips what is already gone; the steps after it are
+          // taken back, their selection too
+          Err(e) => {
+            if let Some(selection) = selection {
+              self.select(selection);
+              self.selection_rect = None;
+            }
+            return Err(e);
+          }
+        }
         self.undo.pop();
       }
       selection = self.palm.pop().map(|s| s.selection);
@@ -962,7 +971,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.select(selection);
       self.selection_rect = None;
     }
-    if self.palm.is_empty()
+    // the redo history comes back once no step that cleared it is left (selection-only ones cleared nothing)
+    if !self.palm.iter().any(|s| s.recorded)
       && let Some(redo) = self.palm_redo.take()
     {
       self.redo = redo;

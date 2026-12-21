@@ -354,6 +354,8 @@ impl Viewer {
       _ => None,
     };
     self.tool = tool;
+    // a tool choice, the hand too, is the user's own action: finger strokes before it are not a palm
+    self.keep_touch_strokes();
     if self.editable() {
       match tool {
         Some(t) => self.edit(|e| {

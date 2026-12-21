@@ -1071,6 +1071,16 @@ server.listen(0, async () => {
     const kept6 = await ink(-80);
     check(kept6 > blank6, `a finger stroke before a touch mode change stays (${blank6} -> ${kept6})`);
     await touch.waitForTimeout(400);
+    // choosing a tool, the hand too, is the user's own action: the finger stroke before it stays
+    const blank9 = await ink(50);
+    await drag(tx + 60, ty + 50, 90, 5);
+    await touch.click("#t-hand");
+    await pen("mouseMoved", tx - 200, ty - 150, false);
+    await touch.waitForTimeout(200);
+    const kept9 = await ink(50);
+    check(kept9 > blank9, `a finger stroke before choosing the hand stays (${blank9} -> ${kept9})`);
+    await touch.click("#t-pen");
+    await touch.waitForTimeout(400);
     // a contact that grows into a palm mid-stroke draws nothing
     await taken();
     const blank7 = await ink(-120);

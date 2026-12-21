@@ -126,7 +126,7 @@ hosts without automation would get a fresh router per event). Each mouse button 
   selection is as before). `retract_since` = pen time - `PALM_RETRACT_MS` (1000 ms): `Editor::retract_touch` takes back
   the touch gestures that lifted that late or later (hosts pass the lift time, `pointer_up_at`), without an undo step,
   with the selection before them and the redo history they cleared; a step whose removal fails stays undoable. An action
-  of the user's own in between keeps them: an edit, undo, redo, tool or page change, a pen or mouse gesture, a mouse
+  of the user's own in between keeps them: an edit, undo, redo, tool (the hand or the tool already set too) or page change, a pen or mouse gesture, a mouse
   press (also a pan) or a touch mode change (`Editor::keep_touch_strokes`). Timing cannot tell a palm from a deliberate
   finger stroke right before the pen with nothing in between: that is taken back too. Pen hover also ends a touch pan
   or pinch in progress (no fling). A touch contact whose larger side exceeds `PALM_CONTACT_MM` (20 mm; fingertips

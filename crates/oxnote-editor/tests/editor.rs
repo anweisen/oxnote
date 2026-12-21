@@ -1563,3 +1563,84 @@ fn a_palm_stroke_that_cannot_be_removed_stays_undoable() {
   assert!(ed.undo().unwrap());
   assert_eq!(count(&ed), 0);
 }
+
+#[test]
+fn choosing_the_tool_already_set_keeps_earlier_finger_strokes() {
+  // the hand on desktop sets the editor's pen tool again
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  ed.set_tool(Tool::Pen).unwrap();
+  assert!(!ed.retract_touch(0.0).unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+  // and `keep_touch_strokes` for the web's hand
+  timed(&mut ed, PointerKind::Touch, 2000, &[(10.0, 30.0), (40.0, 30.0)]);
+  ed.keep_touch_strokes();
+  assert!(!ed.retract_touch(0.0).unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 2);
+}
+
+/// Pen ink at y 10 selected with a pen tap, the lasso tool on.
+fn selected_ink<S: Storage>(ed: &mut Editor<S>) -> Vec<Item> {
+  let s = |x: f32, t: u32| Sample::with_pressure(x, 10.0, 0.5, t);
+  ed.pointer_down(PointerKind::Pen, s(10.0, 0)).unwrap();
+  ed.pointer_move(&[s(60.0, 4)]).unwrap();
+  ed.pointer_up().unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
+  ed.pointer_down(PointerKind::Pen, Sample::new(30.0, 11.0, 0)).unwrap();
+  ed.pointer_up().unwrap();
+  let selected = ed.selection().to_vec();
+  assert_eq!(selected.len(), 1);
+  selected
+}
+
+/// A touch drag of the selection from (30, 10) by 50 pt down, lifting at `t`.
+fn touch_drag<S: Storage>(ed: &mut Editor<S>, t: u32) {
+  ed.pointer_down(PointerKind::Touch, Sample::new(30.0, 10.0, t - 20))
+    .unwrap();
+  ed.pointer_move(&[Sample::new(30.0, 60.0, t)]).unwrap();
+  ed.pointer_up().unwrap();
+}
+
+#[test]
+fn the_redo_history_comes_back_past_an_old_palm_selection() {
+  let mut ed = editor();
+  let selected = selected_ink(&mut ed);
+  ed.set_tool(Tool::Pen).unwrap();
+  draw(&mut ed, &[(10.0, 80.0), (60.0, 80.0)]);
+  ed.undo().unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
+  ed.select(selected.clone());
+  assert!(ed.can_redo());
+  assert_eq!(ed.selection(), selected, "selected before the tap");
+  // a touch tap that selects again (no undo step), long before the pen
+  ed.pointer_down(PointerKind::Touch, Sample::new(30.0, 11.0, 0)).unwrap();
+  ed.pointer_up_at(10).unwrap();
+  assert!(!ed.selection().is_empty());
+  // a palm dragging the selection just before the pen
+  touch_drag(&mut ed, 2000);
+  assert!(!ed.can_redo());
+  assert!(ed.retract_touch(1500.0).unwrap());
+  assert!(ed.can_redo(), "the redo history from before the drag is back");
+}
+
+#[test]
+fn a_failed_older_step_keeps_the_newer_steps_selection() {
+  let (store, page) = new_store(DEVICE);
+  let storage = Refusing {
+    inner: store.storage().clone(),
+    fail: false,
+  };
+  let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
+  ed.open_page(page).unwrap();
+  let selected = selected_ink(&mut ed);
+  touch_drag(&mut ed, 1000);
+  assert_eq!(ed.selection(), selected, "the drag keeps the selection");
+  // a palm tap on empty page clears it (no undo step)
+  ed.pointer_down(PointerKind::Touch, Sample::new(300.0, 300.0, 1100))
+    .unwrap();
+  ed.pointer_up().unwrap();
+  assert!(ed.selection().is_empty());
+  ed.store_mut().unwrap().storage_mut().fail = true;
+  assert!(ed.retract_touch(500.0).is_err(), "the drag cannot be moved back");
+  assert_eq!(ed.selection(), selected, "the tap is taken back all the same");
+}

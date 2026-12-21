@@ -1689,3 +1689,27 @@ fn a_mouse_press_keeps_the_finger_stroke_before_it() {
     "the finger stroke before the press and the pen stroke"
   );
 }
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn choosing_the_hand_keeps_the_finger_stroke_before_it() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("palm-hand");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let at = |kind: &str, phase: &str, x: f32, t: f64| {
+    json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true,
+      "samples": [{"x": x, "y": 400.0, "t_ms": t, "pressure": 0.5}]})
+  };
+  c.ok(at("touch", "down", 300.0, 1000.0));
+  c.ok(at("touch", "move", 360.0, 1010.0));
+  c.ok(at("touch", "up", 360.0, 1020.0));
+  // the hand keeps the editor's pen tool, yet choosing it is the user's own action
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(at("pen", "down", 700.0, 1200.0));
+  c.ok(at("pen", "move", 740.0, 1210.0));
+  c.ok(at("pen", "up", 740.0, 1210.0));
+  assert_eq!(
+    quit(app, c, &notebook),
+    before + 2,
+    "the finger stroke and the pen stroke"
+  );
+}

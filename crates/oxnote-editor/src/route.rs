@@ -49,7 +49,7 @@ pub struct Press {
 pub struct Palm {
   /// The touch stroke in progress is cancelled (at pen contact this comes as [`Route::CancelThenPointer`] instead).
   pub cancel: bool,
-  /// Finished touch strokes whose last sample is at or after this time (ms, the clock of the input events) are taken
+  /// Finished touch strokes that lifted at or after this time (ms, the clock of the input events) are taken
   /// back: removed without an undo step.
   pub retract_since: Option<f64>,
 }
@@ -667,7 +667,7 @@ mod tests {
       assert_eq!(r.up(F1), Route::Pointer);
       assert_eq!(r.take_palm(), Palm::default(), "nothing before the pen");
       pen_at(&mut r, 2000.0);
-      // the stroke's last sample decides: one that ended at 1000 or later goes, one that ended earlier stays
+      // the editor decides by the lift: one that lifted at 1000 or later goes, one that lifted earlier stays
       assert_eq!(
         r.take_palm(),
         Palm {
