@@ -76,11 +76,14 @@ frame) use `oxnote_ink::max_radius`, since hard pressure is now wider than the n
 `anchored_zoomed`, `lifted_selection`, `pdf_tiles`, `coarse_full_page`, `coarse_top` re-blessed (only ink grew);
 `coarse_top` vs full detail max channel difference 57 -> 86 (level 1 bound 64 -> 96, wider opaque ink; level 2 stays
 64). A point without pressure counts as `NOMINAL_PRESSURE` 0.5 (`drawn_pressure`) wherever pressure is interpolated
-(fit-to-curve, motion level), not as 1. Coarse levels 1 and 2 keep the drawn radius within their tolerance (half a
-pixel where used, like the centre line) by splitting spans on pressure, and a stroke collapsed to a dot keeps its
-hardest point (`coarse_levels_keep_width_peaks`, `coarse_dot_keeps_peak_width`,
-`motion_keeps_a_nominal_point_between_hard_ones`, `missing_pressure_interpolates_as_nominal`); same segment counts on
-the synthetic bench page. Intel iGPU
+(fit-to-curve, motion level), not as 1. Coarse levels 1 and 2 keep the drawn outline within their tolerance (half a
+pixel where used): a span is split while centre-line distance plus radius error, checked along every replaced
+segment, exceeds it; a stroke collapsed to a dot stays where the collapse was measured with its hardest point's
+pressure (`coarse_levels_keep_width_peaks`, `coarse_levels_keep_width_between_samples`,
+`coarse_dot_keeps_peak_width_and_place`, `coarse_outline_within_tolerance_on_random_strokes`, all comparing the
+drawn capsules;
+`motion_keeps_a_nominal_point_between_hard_ones`, `missing_pressure_interpolates_as_nominal`); coarse segments on
+the synthetic bench page +0.7 % (level 1) and +0.8 % (level 2). Intel iGPU
 `bench -- --synthetic-large`: full page 3.56 / 4.14 ms, zoom 100 % 2.56 / 2.65 ms, fit-to-curve full page 4.86 / 5.52 ms
 and zoom 100 % 4.52 / 4.34 ms (mean / p95; the old curve on the same run 4.94 and 4.45 ms), within budget.
 

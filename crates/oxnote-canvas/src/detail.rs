@@ -174,30 +174,42 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
   }
   let first = points.get_point(0);
   if points.all_within([first.x, first.y], tolerance * tolerance) {
-    // a dot as wide as the hardest point, which lies within the tolerance too
-    let hardest = |best: InkPoint, p: InkPoint| {
-      if drawn_pressure(p.pressure) > drawn_pressure(best.pressure) {
-        p
-      } else {
-        best
-      }
-    };
-    let dot = match width {
-      Some(_) => (1..points.len()).map(|i| points.get_point(i)).fold(first, hardest),
-      None => first,
-    };
-    out.push(dot);
+    // a dot where the collapse was measured, as wide as the hardest point (which lies within the tolerance)
+    if width.is_some() {
+      let hardest = (1..points.len())
+        .map(|i| points.get_point(i).pressure)
+        .fold(first.pressure, |best, p| {
+          if drawn_pressure(p) > drawn_pressure(best) {
+            p
+          } else {
+            best
+          }
+        });
+      out.push(InkPoint {
+        pressure: hardest,
+        ..first
+      });
+    } else {
+      out.push(first);
+    }
     return;
   }
   out.push(first);
   debug_assert!(finer.len() >= 2, "coarsen: a line needs at least two finer points");
   let budget = tolerance - finer_tolerance;
-  // the drawn radius may move as far as the centre line: a pressure error times the radius range it spans
-  let pressure_error = width.map(|w| budget / (w.max(0.0) * 0.5 * (PRESSURE_PEAK - PRESSURE_FLOOR)));
   SPANS.with_borrow_mut(|spans| {
     spans.clear();
     spans.push((0, finer.len() - 1));
-    simplify_spans(finer, spans, budget * budget, pressure_error, out);
+    match width {
+      Some(w) => simplify_outline(
+        finer,
+        spans,
+        budget,
+        w.max(0.0) * 0.5 * (PRESSURE_PEAK - PRESSURE_FLOOR),
+        out,
+      ),
+      None => simplify_spans(finer, spans, budget * budget, None, out),
+    }
   });
 }
 
@@ -286,6 +298,78 @@ fn simplify_spans<F: PointList + ?Sized>(
   }
 }
 
+/// Like [`simplify_spans`] for ink whose width follows pressure: a span becomes one segment only while the drawn
+/// outline stays within `budget` of it, measured as centre-line distance plus radius error (`radius_per_pressure` pt
+/// per unit of pressure) at the position the shader projects to. Checked along every replaced segment, not only at
+/// its points: both terms are convex between the points where the projection starts or stops clamping, so those
+/// and the segment ends bound them.
+fn simplify_outline<F: PointList + ?Sized>(
+  finer: &F,
+  spans: &mut Vec<(usize, usize)>,
+  budget: f32,
+  radius_per_pressure: f32,
+  out: &mut Vec<InkPoint>,
+) {
+  let value = |k| drawn_pressure(finer.get_point(k).pressure);
+  while let Some((i, j)) = spans.pop() {
+    let split = if j == i + 1 {
+      None
+    } else {
+      let segment = Segment::new(finer.xy(i), finer.xy(j));
+      let (far, far_d) = finer.farthest(&segment, i, j);
+      // cheap bound first: the centre lines are farthest apart at a point, and both widths lie in the span's range
+      let (lo, hi) = (i..=j).fold((f32::MAX, f32::MIN), |(lo, hi), k| (lo.min(value(k)), hi.max(value(k))));
+      if far_d > budget * budget {
+        Some(far)
+      } else if far_d.sqrt() + radius_per_pressure * (hi - lo) <= budget {
+        None
+      } else {
+        worst_outline_point(&segment, i, j, |k| (finer.xy(k), value(k)), budget, radius_per_pressure)
+      }
+    };
+    if let Some(k) = split {
+      spans.push((k, j));
+      spans.push((i, k));
+    } else {
+      out.push(finer.get_point(j));
+    }
+  }
+}
+
+/// The point inside `i..j` to split at, nearest to where the outline is off by most, if more than `budget`.
+fn worst_outline_point(
+  segment: &Segment,
+  i: usize,
+  j: usize,
+  point: impl Fn(usize) -> ([f32; 2], f32),
+  budget: f32,
+  radius_per_pressure: f32,
+) -> Option<usize> {
+  let (va, vb) = (point(i).1, point(j).1);
+  let error = |x: [f32; 2], v: f32| {
+    let t = segment.project(x);
+    let c = [segment.a[0] + t * segment.d[0], segment.a[1] + t * segment.d[1]];
+    dist2_xy(x, c).sqrt() + radius_per_pressure * (v - (va + (vb - va) * t)).abs()
+  };
+  let (mut worst, mut split) = (budget, None);
+  for k in i..j {
+    let ((p, vp), (q, vq)) = (point(k), point(k + 1));
+    let (tp, tq) = (segment.unclamped(p), segment.unclamped(q));
+    let clamp_edges = [0.0, 1.0].map(|edge| (edge - tp) / (tq - tp));
+    for s in [0.0, 1.0]
+      .into_iter()
+      .chain(clamp_edges.into_iter().filter(|s| *s > 0.0 && *s < 1.0))
+    {
+      let e = error([p[0] + s * (q[0] - p[0]), p[1] + s * (q[1] - p[1])], vp + s * (vq - vp));
+      if e > worst {
+        worst = e;
+        split = Some(if s < 0.5 { k } else { k + 1 }.clamp(i + 1, j - 1));
+      }
+    }
+  }
+  split
+}
+
 fn dist2_xy(a: [f32; 2], b: [f32; 2]) -> f32 {
   (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
 }
@@ -305,8 +389,12 @@ impl Segment {
     Self { a, d, inv_len2 }
   }
 
+  fn unclamped(&self, p: [f32; 2]) -> f32 {
+    ((p[0] - self.a[0]) * self.d[0] + (p[1] - self.a[1]) * self.d[1]) * self.inv_len2
+  }
+
   fn project(&self, p: [f32; 2]) -> f32 {
-    (((p[0] - self.a[0]) * self.d[0] + (p[1] - self.a[1]) * self.d[1]) * self.inv_len2).clamp(0.0, 1.0)
+    self.unclamped(p).clamp(0.0, 1.0)
   }
 
   fn dist2(&self, p: [f32; 2]) -> f32 {
@@ -393,22 +481,52 @@ mod tests {
     assert_eq!(out, points);
   }
 
-  /// Radius drawn at `x` along a straight stroke on y = 0: the shader interpolates between the kept points.
-  fn drawn_radius(width: f32, pts: &[InkPoint], x: f32) -> f32 {
-    if pts.len() == 1 {
-      return oxnote_ink::radius(width, pts[0].pressure);
+  /// Signed distance to a capsule whose radius goes from `ra` at `a` to `rb` at `b`: `sd_capsule` in `shapes.wgsl`.
+  fn sd_capsule(p: [f32; 2], a: [f32; 2], b: [f32; 2], ra: f32, rb: f32) -> f32 {
+    let len = |v: [f32; 2]| v[0].hypot(v[1]);
+    let sub = |u: [f32; 2], v: [f32; 2]| [u[0] - v[0], u[1] - v[1]];
+    let dot = |u: [f32; 2], v: [f32; 2]| u[0] * v[0] + u[1] * v[1];
+    let (pb, pa) = (sub(b, a), sub(p, a));
+    let h = dot(pb, pb);
+    let bd = ra - rb;
+    if h <= bd * bd + 1e-4 {
+      return (len(sub(p, a)) - ra).min(len(sub(p, b)) - rb);
     }
-    let w = pts.windows(2).find(|w| x <= w[1].x).unwrap_or(&pts[pts.len() - 2..]);
-    let t = ((x - w[0].x) / (w[1].x - w[0].x)).clamp(0.0, 1.0);
-    let (a, b) = (
-      oxnote_ink::radius(width, w[0].pressure),
-      oxnote_ink::radius(width, w[1].pressure),
-    );
-    a + (b - a) * t
+    let q = [dot(pa, [pb[1], -pb[0]]).abs() / h, dot(pa, pb) / h];
+    let c = [(h - bd * bd).sqrt(), bd];
+    let k = c[0] * q[1] - c[1] * q[0];
+    let n = dot(q, q);
+    if k < 0.0 {
+      (h * n).sqrt() - ra
+    } else if k > c[0] {
+      (h * (n + 1.0 - 2.0 * q[1])).sqrt() - rb
+    } else {
+      dot(c, q) - ra
+    }
   }
 
-  /// Both coarse levels, the second from the first as the scene builds them.
-  fn coarse_levels(points: &[InkPoint], width: f32) -> [Vec<InkPoint>; 2] {
+  /// Signed distance to the shapes the canvas draws for `points` of a `width` pen.
+  fn drawn(width: f32, points: &[InkPoint]) -> impl Fn([f32; 2]) -> f32 {
+    let stroke = oxnote_core::Stroke {
+      id: oxnote_core::StrokeId::new(),
+      tool: oxnote_core::InkTool::Pen,
+      color: oxnote_core::Color::BLACK,
+      width,
+      fit_to_curve: false,
+      points: points.to_vec().into(),
+    };
+    let mut shapes = Vec::new();
+    crate::shape::expand_points(&stroke, points, oxnote_core::Point::ZERO, &mut shapes);
+    move |p| {
+      shapes
+        .iter()
+        .map(|s| sd_capsule(p, s.a, s.b, s.ra, s.rb))
+        .fold(f32::INFINITY, f32::min)
+    }
+  }
+
+  /// Both coarse levels, the second from the first as the scene builds them, with their tolerances.
+  fn coarse_levels(points: &[InkPoint], width: f32) -> [(Vec<InkPoint>, f32); 2] {
     let (mut one, mut two) = (Vec::new(), Vec::new());
     coarsen(points, points, 0.0, DETAIL_TOLERANCE_PT[0], Some(width), &mut one);
     coarsen(
@@ -419,40 +537,93 @@ mod tests {
       Some(width),
       &mut two,
     );
-    [one, two]
+    [(one, DETAIL_TOLERANCE_PT[0]), (two, DETAIL_TOLERANCE_PT[1])]
   }
 
-  /// A straight stroke whose width peaks in the middle: the coarse levels keep the peak within their budget (the
-  /// level's tolerance in points is half a pixel where it is used), though the centre line needs no middle point.
-  #[test]
-  fn coarse_levels_keep_width_peaks() {
-    let points = [(0.0, 0.13), (40.0, 0.75), (80.0, 0.13)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
-    for width in [10.0, 40.0] {
-      for (out, budget) in coarse_levels(&points, width).iter().zip(DETAIL_TOLERANCE_PT) {
-        for x in 0..=80 {
-          let x = x as f32;
-          let err = (drawn_radius(width, out, x) - drawn_radius(width, &points, x)).abs();
+  /// The drawn coarse ink and the drawn full-detail ink lie within the level's tolerance of each other (sampled on a
+  /// grid of a twentieth of it): what is covered by one is at most `tolerance` from the other, the half pixel where the level is used.
+  fn assert_outline_within_tolerance(width: f32, points: &[InkPoint]) {
+    let full = drawn(width, points);
+    let reach = width * 0.5 * PRESSURE_PEAK + 0.5;
+    let (x0, x1) = points
+      .iter()
+      .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
+    let (y0, y1) = points
+      .iter()
+      .fold((f32::MAX, f32::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+    for (out, tolerance) in coarse_levels(points, width) {
+      let coarse = drawn(width, &out);
+      let step = tolerance / 20.0;
+      let (nx, ny) = (
+        ((x1 - x0 + 2.0 * reach) / step) as i32,
+        ((y1 - y0 + 2.0 * reach) / step) as i32,
+      );
+      for iy in 0..=ny {
+        for ix in 0..=nx {
+          let p = [x0 - reach + ix as f32 * step, y0 - reach + iy as f32 * step];
+          let (f, c) = (full(p), coarse(p));
+          let off = if f <= 0.0 {
+            c
+          } else if c <= 0.0 {
+            f
+          } else {
+            0.0
+          };
           assert!(
-            err <= budget,
-            "{width} pt pen, level {budget} pt: radius off by {err} pt at x {x}: {out:?}"
+            off <= tolerance * 1.001,
+            "{width} pt pen, level {tolerance} pt: {p:?} drawn in one, {off} pt from the other: {out:?}"
           );
         }
       }
     }
   }
 
-  /// A short rising mark collapses to a dot, drawn at its hardest point's width.
+  /// A straight stroke whose width peaks in the middle: the centre line needs no middle point, the width does.
   #[test]
-  fn coarse_dot_keeps_peak_width() {
-    let points = [(0.0, 0.1), (0.5, 0.4), (1.0, 0.9)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
-    for width in [1.0, 30.0] {
-      for out in coarse_levels(&points, width) {
+  fn coarse_levels_keep_width_peaks() {
+    let points = [(0.0, 0.13), (40.0, 0.75), (80.0, 0.13)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
+    for width in [10.0, 40.0] {
+      assert_outline_within_tolerance(width, &points);
+    }
+  }
+
+  /// The stroke turns back past its start: between the samples the returning segment is wider than the coarse one.
+  #[test]
+  fn coarse_levels_keep_width_between_samples() {
+    let points = [(0.0, 0.0), (-2.0, 0.10), (20.0, 1.0)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
+    assert_outline_within_tolerance(20.0, &points);
+  }
+
+  /// Short marks collapse to a dot, drawn where the collapse was measured and as wide as the hardest point.
+  #[test]
+  fn coarse_dot_keeps_peak_width_and_place() {
+    let rising = [(0.0, 0.1), (0.5, 0.4), (1.0, 0.9)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
+    let back_and_forth = [(0.0, 0.80), (-2.0, 0.75), (2.0, 0.90)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
+    for (points, width) in [(&rising, 1.0), (&rising, 30.0), (&back_and_forth, 4.0)] {
+      for (out, _) in coarse_levels(points, width) {
         assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(
-          oxnote_ink::radius(width, out[0].pressure),
-          oxnote_ink::radius(width, Some(0.9))
-        );
       }
+      assert_outline_within_tolerance(width, points);
+    }
+  }
+
+  /// Random pressure strokes of wide pens, the case where width errors matter most.
+  #[test]
+  fn coarse_outline_within_tolerance_on_random_strokes() {
+    let mut rng = Rng(0x0D7E);
+    for _ in 0..6 {
+      let n = 2 + (rng.unit() * 16.0) as usize;
+      let width = 2.0 + rng.unit() * 30.0;
+      let (mut x, mut y, mut heading) = (0.0f32, 0.0f32, rng.unit() * std::f32::consts::TAU);
+      let points: Vec<InkPoint> = (0..n)
+        .map(|_| {
+          heading += (rng.unit() - 0.5) * 2.5;
+          let step = rng.unit() * 4.0;
+          (x, y) = (x + heading.cos() * step, y + heading.sin() * step);
+          InkPoint::with_pressure(x, y, rng.unit())
+        })
+        .collect();
+      assert_outline_within_tolerance(width, &points);
     }
   }
 
