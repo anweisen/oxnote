@@ -840,10 +840,18 @@ impl Viewer {
     }
   }
 
+  /// An action of the user's own: finger strokes before it are not a palm.
+  fn keep_touch_strokes(&mut self) {
+    if let Some(doc) = &mut self.doc {
+      doc.editor.keep_touch_strokes();
+    }
+  }
+
   /// A mouse button over the canvas, through the router.
   fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
     window.focus(&self.focus, cx);
     self.nav.stop();
+    self.keep_touch_strokes();
     if self.space && e.button == MouseButton::Left {
       self.drag = Some(e.position);
       return;
@@ -1053,6 +1061,14 @@ impl Viewer {
         self.inking = false;
         self.edit(cx, |ed| ed.pointer_up());
       }
+      PenEvent::UpAt(t_ms) => {
+        self.inking = false;
+        self.edit(cx, |ed| ed.pointer_up_at(t_ms));
+      }
+      PenEvent::PalmCancel => {
+        self.inking = false;
+        self.edit(cx, |ed| ed.palm_cancel());
+      }
       PenEvent::Cancel => {
         self.inking = false;
         self.edit(cx, |ed| ed.pointer_cancel());
@@ -1116,6 +1132,7 @@ impl Viewer {
     };
     router.set_mode(mode);
     crate::pen::save_touch(&router);
+    self.keep_touch_strokes();
     cx.notify();
   }
 

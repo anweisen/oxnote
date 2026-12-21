@@ -114,6 +114,15 @@ enum Gesture {
   Drag { start: Point, offset: Point },
 }
 
+/// A finished touch gesture a pen arriving may take back.
+struct PalmStep {
+  /// When it lifted (ms, the clock of [`Sample::t_ms`]).
+  end: u32,
+  /// It is the undo step on top of the ones before it.
+  recorded: bool,
+  selection: Vec<Item>,
+}
+
 /// Blocks of the open page in drawing order with their page origins.
 struct PageCache {
   order: Vec<BlockId>,
@@ -133,11 +142,11 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   redo: Vec<Vec<Change>>,
   /// Changes of the eraser gesture in progress, one undo step at pointer up.
   pending: Vec<Change>,
-  /// The gesture in progress comes from touch: the time of its latest sample.
-  touch_end: Option<u32>,
-  /// Touch gestures on top of the undo history with no other edit since, the time of each one's last sample (see
-  /// [`Editor::retract_touch`]), and the redo history the first of them cleared.
-  palm: Vec<u32>,
+  /// The gesture in progress comes from touch: when it last moved or lifted, and the selection before it.
+  touch: Option<(u32, Vec<Item>)>,
+  /// Touch gestures since the last action of the user's own, newest last (see [`Editor::retract_touch`]), and the
+  /// redo history the first recorded one cleared.
+  palm: Vec<PalmStep>,
   palm_redo: Option<Vec<Vec<Change>>>,
   ink_layers: HashMap<PageId, BlockId>,
   cache: Option<PageCache>,
@@ -174,7 +183,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       undo: Vec::new(),
       redo: Vec::new(),
       pending: Vec::new(),
-      touch_end: None,
+      touch: None,
       palm: Vec::new(),
       palm_redo: None,
       ink_layers: HashMap::new(),
@@ -390,6 +399,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       s.pin_page(Some(page))?;
     }
     self.page = Some(page);
+    self.forget_palm();
     self.selection.clear();
     self.invalidate(true);
     self.delta = PageDelta {
@@ -917,24 +927,40 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// An edit of the user's own: touch strokes before it are no longer taken back.
+  /// An action of the user's own (a mouse press, a touch mode change): touch strokes before it are no longer taken
+  /// back. Edits, undo, redo, tool and page changes, and pen or mouse gestures do this themselves.
+  pub fn keep_touch_strokes(&mut self) {
+    self.forget_palm();
+  }
+
   fn forget_palm(&mut self) {
     self.palm.clear();
     self.palm_redo = None;
   }
 
-  /// Takes back the touch strokes on top of the undo history whose last sample is at or after `since_ms` (the clock of
-  /// [`Sample::t_ms`]): a palm that drew before the pen came ([`crate::route::Palm`]). They leave no undo step, and
-  /// the redo history they cleared comes back. Strokes before another edit of the user's own stay. Returns whether
-  /// anything changed.
+  /// Takes back the touch gestures that lifted at or after `since_ms` (the clock of [`Sample::t_ms`]): a palm that drew
+  /// before the pen came ([`crate::route::Palm`]). They leave no undo step, the selection is as before them and the
+  /// redo history they cleared comes back. Gestures before an action of the user's own stay. A step whose removal
+  /// fails stays on the undo history. Returns whether anything changed.
   pub fn retract_touch(&mut self, since_ms: f64) -> Result<bool, EditorError> {
     let mut changed = false;
-    while let Some(&end) = self.palm.last()
-      && f64::from(end) >= since_ms
+    let mut selection = None;
+    while let Some(step) = self.palm.last()
+      && f64::from(step.end) >= since_ms
     {
-      self.palm.pop();
-      let Some(group) = self.undo.pop() else { break };
-      changed |= !self.run(inverse(&group), true)?.is_empty();
+      if step.recorded
+        && let Some(group) = self.undo.last()
+      {
+        // partly applied on failure: the step stays, and undoing it later skips what is already gone
+        changed |= !self.run(inverse(group), true)?.is_empty();
+        self.undo.pop();
+      }
+      selection = self.palm.pop().map(|s| s.selection);
+    }
+    if let Some(selection) = selection {
+      changed |= selection != self.selection;
+      self.select(selection);
+      self.selection_rect = None;
     }
     if self.palm.is_empty()
       && let Some(redo) = self.palm_redo.take()
@@ -999,7 +1025,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn pointer_down(&mut self, kind: PointerKind, sample: Sample) -> Result<(), EditorError> {
     self.pointer_cancel()?;
     self.page.ok_or(EditorError::NoPage)?;
-    self.touch_end = (kind == PointerKind::Touch).then_some(sample.t_ms);
+    match kind {
+      PointerKind::Touch => self.touch = Some((sample.t_ms, self.selection.clone())),
+      _ => self.forget_palm(),
+    }
     let p = Point::new(sample.x, sample.y);
     let tool = if kind == PointerKind::Eraser {
       Tool::Eraser
@@ -1045,7 +1074,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Samples of one move event (coalesced ones in order, predicted ones last).
   pub fn pointer_move(&mut self, samples: &[Sample]) -> Result<(), EditorError> {
-    if let Some(end) = &mut self.touch_end
+    if let Some((end, _)) = &mut self.touch
       && let Some(s) = samples.iter().rev().find(|s| !s.predicted)
     {
       *end = s.t_ms;
@@ -1076,23 +1105,33 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Ends the gesture: stores the stroke, closes the erase step, selects what the lasso holds, moves a dragged
   /// selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
-    let Some(end) = self.touch_end.take() else {
+    let Some((end, selection)) = self.touch.take() else {
       return self.gesture_up();
     };
     let (palm, palm_redo) = (std::mem::take(&mut self.palm), self.palm_redo.take());
     let cleared = palm_redo.is_none().then(|| self.redo.clone());
     let steps = self.undo.len();
     let result = self.gesture_up();
-    if self.undo.len() == steps + 1 {
+    let recorded = self.undo.len() == steps + 1;
+    if recorded || self.undo.len() == steps {
       self.palm = palm;
-      self.palm.push(end);
-      self.palm_redo = palm_redo.or(cleared);
-    } else if self.undo.len() == steps {
-      // nothing stored (an empty stroke, a lasso that only selects): what came before can still be taken back
-      self.palm = palm;
-      self.palm_redo = palm_redo;
+      self.palm.push(PalmStep {
+        end,
+        recorded,
+        selection,
+      });
+      self.palm_redo = if recorded { palm_redo.or(cleared) } else { palm_redo };
     }
     result
+  }
+
+  /// [`Editor::pointer_up`] for a pointer that lifted at `t_ms` (the clock of [`Sample::t_ms`]), which may be later
+  /// than its last sample: a touch gesture counts from then for [`Editor::retract_touch`]. Adds no point.
+  pub fn pointer_up_at(&mut self, t_ms: u32) -> Result<(), EditorError> {
+    if let Some((end, _)) = &mut self.touch {
+      *end = (*end).max(t_ms);
+    }
+    self.pointer_up()
   }
 
   fn gesture_up(&mut self) -> Result<(), EditorError> {
@@ -1124,12 +1163,32 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Drops the gesture without effect (what an eraser already removed stays removed, as one undo step).
   pub fn pointer_cancel(&mut self) -> Result<(), EditorError> {
-    self.touch_end = None;
+    self.touch = None;
     if let Some(Gesture::Erase(_)) = self.gesture {
       let pending = std::mem::take(&mut self.pending);
       self.record(pending);
     }
     self.gesture = None;
+    Ok(())
+  }
+
+  /// Drops a touch gesture in progress as if it never happened (a palm, [`crate::route::Palm::cancel`]): what its
+  /// eraser removed comes back without an undo step and the selection is as before it. Other gestures cancel as with
+  /// [`Editor::pointer_cancel`].
+  pub fn palm_cancel(&mut self) -> Result<(), EditorError> {
+    let Some((_, selection)) = self.touch.take() else {
+      return self.pointer_cancel();
+    };
+    if let Some(Gesture::Erase(_)) = self.gesture.take() {
+      let pending = std::mem::take(&mut self.pending);
+      if let Err(e) = self.run(inverse(&pending), true) {
+        // what could not come back stays undoable
+        self.record(pending);
+        return Err(e);
+      }
+    }
+    self.select(selection);
+    self.selection_rect = None;
     Ok(())
   }
 

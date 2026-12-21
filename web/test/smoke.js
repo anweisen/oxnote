@@ -1044,6 +1044,76 @@ server.listen(0, async () => {
       calls4.length === 2 && calls4[0][1] === "touch" && ink4 > blank3,
       `an 11 mm fingertip draws (${ink4}): ${JSON.stringify(calls4)}`,
     );
+    await touch.waitForTimeout(400);
+    // a palm held still before it lifts counts from the lift, not from its last move
+    const blank5 = await ink(-40);
+    await fingers("touchStart", [[tx + 60, ty - 40]]);
+    for (let i = 1; i <= 5; i++) await fingers("touchMove", [[tx + 60 + i * 20, ty - 40]]);
+    await touch.waitForTimeout(1300);
+    await fingers("touchEnd", []);
+    await touch.waitForTimeout(100);
+    const held = await ink(-40);
+    await pen("mouseMoved", tx - 200, ty - 150, false);
+    await touch.waitForTimeout(200);
+    const heldBack = await ink(-40);
+    check(
+      held > blank5 && heldBack === blank5,
+      `a palm held still for 1.3 s is taken back when the pen comes right after it lifts (${blank5} -> ${held} -> ${heldBack})`,
+    );
+    await touch.waitForTimeout(400);
+    // switching the touch mode is the user's own action: the finger stroke before it stays
+    const blank6 = await ink(-80);
+    await drag(tx + 60, ty - 80, 90, 5);
+    await touch.click("#touch");
+    await touch.click("#touch");
+    await pen("mouseMoved", tx - 200, ty - 150, false);
+    await touch.waitForTimeout(200);
+    const kept6 = await ink(-80);
+    check(kept6 > blank6, `a finger stroke before a touch mode change stays (${blank6} -> ${kept6})`);
+    await touch.waitForTimeout(400);
+    // a contact that grows into a palm mid-stroke draws nothing
+    await taken();
+    const blank7 = await ink(-120);
+    await wide("touchStart", tx + 60, ty - 120, 20);
+    for (let i = 1; i <= 4; i++) await wide("touchMove", tx + 60 + i * 15, ty - 120, 20);
+    for (let i = 5; i <= 10; i++) await wide("touchMove", tx + 60 + i * 15, ty - 120, 50);
+    await wide("touchEnd");
+    await touch.waitForTimeout(100);
+    const grown = await ink(-120);
+    got = await taken();
+    check(
+      grown === blank7 && !got.some((c) => c[0] === "pointer_up"),
+      `a contact growing to 26 mm mid-stroke draws nothing (${grown}): ${JSON.stringify(got)}`,
+    );
+    // a palm with the eraser takes nothing away: the pen ink comes back on hover and on contact
+    const blank8 = await ink(0);
+    await pen("mousePressed", tx + 60, ty, true);
+    for (let i = 1; i <= 10; i++) await pen("mouseMoved", tx + 60 + i * 15, ty, true);
+    await pen("mouseReleased", tx + 210, ty, false);
+    await touch.waitForTimeout(100);
+    const penInk = await ink(0);
+    check(penInk > blank8, `the pen drew the line a palm will try to erase (${penInk})`);
+    await touch.evaluate(() => window.oxnote.setTool("eraser"));
+    for (const arrive of ["hover", "contact"]) {
+      await touch.waitForTimeout(400);
+      await fingers("touchStart", [[tx + 70, ty]]);
+      for (let i = 1; i <= 10; i++) await fingers("touchMove", [[tx + 70 + i * 13, ty]]);
+      await touch.waitForTimeout(100);
+      const erased = await ink(0);
+      if (arrive === "hover") await pen("mouseMoved", tx - 200, ty - 150, false);
+      else {
+        await pen("mousePressed", tx - 200, ty - 150, true);
+        await pen("mouseReleased", tx - 200, ty - 150, false);
+      }
+      await fingers("touchEnd", []);
+      await touch.waitForTimeout(200);
+      const back = await ink(0);
+      check(
+        erased < penInk && back === penInk,
+        `a palm erasing is undone when the pen comes (${arrive}: ${penInk} -> ${erased} -> ${back})`,
+      );
+    }
+    await touch.evaluate(() => window.oxnote.setTool("pen"));
     await touch.close();
 
     // M10-10: a dragged selection moves on screen before the drop; a drop that moves nothing leaves it in place

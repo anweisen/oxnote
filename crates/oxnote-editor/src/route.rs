@@ -9,8 +9,9 @@ pub const PEN_NEAR_MS: f64 = 300.0;
 
 /// Touch strokes that ended this shortly (ms) before the pen arrives (hover or contact) are a palm and taken back.
 /// Palm strokes seen on Windows lasted 0.04-2.2 s and ended as the hand came down to write, the pen coming into hover
-/// range (about 10 mm above the screen) a few hundred ms later. Picking up the pen after writing with a finger takes
-/// longer than a second, so a finger stroke made on purpose stays.
+/// range (about 10 mm above the screen) a few hundred ms later. Timing alone cannot tell a palm from a finger stroke
+/// made on purpose just before picking up the pen: that is taken back too, unless an action of the user's own (a tool
+/// or touch mode change, a mouse press, another edit, a page switch) came in between.
 pub const PALM_RETRACT_MS: f64 = 1000.0;
 
 /// A touch contact whose larger side exceeds this (mm) is a palm, not a finger, and is ignored. Fingertip contacts
@@ -155,8 +156,11 @@ impl InputRouter {
     self.mode
   }
 
+  /// Hosts also tell the editor to keep earlier touch strokes ([`crate::Editor::keep_touch_strokes`]), as for a mouse
+  /// press.
   pub fn set_mode(&mut self, mode: TouchMode) {
     self.mode = mode;
+    self.touch_drew = false;
   }
 
   pub fn pen_seen(&self) -> bool {
@@ -194,6 +198,8 @@ impl InputRouter {
       self.primary = None;
       self.palm.cancel = true;
     }
+    // a hand already resting on the page stops panning or zooming
+    self.end_gesture();
     self.pen_arrives(t);
     self.pen_near = Some(t);
     !std::mem::replace(&mut self.pen_seen, true)
@@ -202,6 +208,33 @@ impl InputRouter {
   /// What the pen arriving did to touch strokes since the last call ([`Palm`]); hosts apply it after every pen event.
   pub fn take_palm(&mut self) -> Palm {
     std::mem::take(&mut self.palm)
+  }
+
+  /// A touch contact `id` now measures `contact_mm` (larger side): grown past [`PALM_CONTACT_MM`] it is a palm. Its
+  /// stroke in progress is cancelled ([`Palm::cancel`], see [`InputRouter::take_palm`]), or the pan or zoom it is part
+  /// of ends without a fling; its later moves and lift are ignored.
+  pub fn touch_size(&mut self, id: u32, contact_mm: Option<f32>) {
+    if !contact_mm.is_some_and(|mm| mm > PALM_CONTACT_MM) {
+      return;
+    }
+    match self.primary {
+      Some(Primary {
+        id: p,
+        device: Device::Touch,
+        ..
+      }) if p == id => {
+        self.primary = None;
+        self.palm.cancel = true;
+      }
+      _ if self.fingers.iter().any(|f| f.id == id) => self.end_gesture(),
+      _ => {}
+    }
+  }
+
+  fn end_gesture(&mut self) {
+    self.fingers.clear();
+    self.gesture_moved = false;
+    self.gesture_pinched = false;
   }
 
   fn pen_arrives(&mut self, t: f64) {
@@ -229,9 +262,7 @@ impl InputRouter {
         self.pen_seen = true;
         self.pen_near = Some(t);
         // fingers on the page now are a resting hand: their pan stops
-        self.fingers.clear();
-        self.gesture_moved = false;
-        self.gesture_pinched = false;
+        self.end_gesture();
         let route = match self.primary {
           Some(Primary {
             device: Device::Pen, ..
@@ -695,6 +726,58 @@ mod tests {
         "a fingertip"
       );
     }
+  }
+
+  #[test]
+  fn a_resting_hand_neither_pans_nor_flings_once_the_pen_hovers() {
+    for second in [false, true] {
+      let mut r = InputRouter::new(TouchMode::Pan, true);
+      assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press()), Route::Gesture);
+      if second {
+        assert_eq!(
+          r.down(F2, Device::Touch, (50.0, 0.0), 1.0, draw_press()),
+          Route::Gesture
+        );
+      }
+      assert!(matches!(r.moved(F1, (10.0, 0.0)), Route::View { .. }));
+      r.pen_hover(100.0);
+      assert_eq!(r.moved(F1, (40.0, 30.0)), Route::Ignore, "pinch partner {second}");
+      assert_eq!(r.moved(F2, (90.0, 30.0)), Route::Ignore);
+      assert_eq!(r.up(F1), Route::Ignore, "no fling");
+      assert_eq!(r.up(F2), Route::Ignore);
+    }
+  }
+
+  #[test]
+  fn a_contact_that_grows_into_a_palm_stops() {
+    let big = Some(PALM_CONTACT_MM + 5.0);
+    let mut r = InputRouter::new(TouchMode::Draw, true);
+    assert_eq!(r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press()), Route::Pointer);
+    r.touch_size(F1, Some(12.0));
+    assert_eq!(r.take_palm(), Palm::default(), "a fingertip");
+    assert_eq!(r.moved(F1, (5.0, 0.0)), Route::Pointer);
+    r.touch_size(F1, big);
+    assert!(r.take_palm().cancel, "the stroke is dropped");
+    assert_eq!(r.moved(F1, (10.0, 0.0)), Route::Ignore);
+    assert_eq!(r.up(F1), Route::Ignore);
+
+    let mut r = InputRouter::new(TouchMode::Pan, true);
+    r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press());
+    assert!(matches!(r.moved(F1, (10.0, 0.0)), Route::View { .. }));
+    r.touch_size(F1, big);
+    assert_eq!(r.take_palm(), Palm::default());
+    assert_eq!(r.moved(F1, (40.0, 0.0)), Route::Ignore, "the view stays");
+    assert_eq!(r.up(F1), Route::Ignore, "no fling");
+  }
+
+  #[test]
+  fn a_touch_mode_change_keeps_earlier_finger_strokes() {
+    let mut r = InputRouter::new(TouchMode::Draw, true);
+    r.down(F1, Device::Touch, (0.0, 0.0), 0.0, draw_press());
+    r.up(F1);
+    r.set_mode(TouchMode::Pan);
+    r.pen_hover(100.0);
+    assert_eq!(r.take_palm(), Palm::default());
   }
 
   #[test]

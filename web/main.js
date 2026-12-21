@@ -547,8 +547,9 @@ function input() {
     if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
     if (route === "gesture") return;
-    // a palm stroke that landed before the pen is dropped; a mouse stroke ends
-    if (route === "cancel" || route === "end") end(route === "cancel");
+    // a palm stroke that landed before the pen was dropped by the viewer; a mouse stroke ends
+    if (route === "cancel") inking = false;
+    if (route === "end") end();
     active = { id: e.pointerId, type: e.pointerType };
     // `pan`: the router drags the view; a read-only notebook takes no edits (the pen does nothing there)
     if (route === "pan" || !viewer.editable() || paused()) return;
@@ -569,6 +570,12 @@ function input() {
       }
       if (hover.includes("cancel") || hover.includes("retract")) afterEdit();
     }
+    // a contact that grows into a palm stops drawing and panning
+    if (e.pointerType === "touch" && viewer.touch_size(e.pointerId, e.width, e.height) && e.pointerId === active?.id) {
+      active = null;
+      inking = false;
+      afterEdit();
+    }
     const [x, y] = sample(e);
     const route = viewer.route_move(e.pointerId, x, y, e.timeStamp);
     if (route === "view") redraw();
@@ -576,12 +583,12 @@ function input() {
     for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
     afterEdit();
   });
-  const end = (cancel = false) => {
+  const end = (cancel = false, t = NaN) => {
     active = null;
     if (inking) {
       inking = false;
       if (cancel) viewer.pointer_cancel();
-      else viewer.pointer_up();
+      else viewer.pointer_up(t);
       afterEdit();
     }
   };
@@ -592,7 +599,7 @@ function input() {
       if (e.type === "pointerup") redraw();
       else viewer.stop_motion();
     }
-    if (route === "pointer" && e.pointerId === active?.id) end(e.type === "pointercancel");
+    if (route === "pointer" && e.pointerId === active?.id) end(e.type === "pointercancel", e.timeStamp);
   };
   stage.addEventListener("pointerleave", (e) => {
     if (e.pointerType === "pen") viewer?.pen_leave();

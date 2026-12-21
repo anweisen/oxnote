@@ -1630,3 +1630,62 @@ fn a_palm_stroke_just_before_the_pen_is_taken_back() {
     "the early finger stroke and the pen stroke"
   );
 }
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_palm_erasing_takes_nothing_when_the_pen_touches_down() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("palm-eraser");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  // a line drawn with the mouse (no pen seen yet: fingers still draw with the tool)
+  let routes = mouse_drag(&mut c, 200.0, 0.0, json!({}));
+  assert_eq!(routes[0], "pointer", "{routes:?}");
+  c.ok(json!({"cmd": "tool", "name": "eraser"}));
+  let at = |kind: &str, phase: &str, x: f32, y: f32, t: f64| {
+    json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true,
+      "samples": [{"x": x, "y": y, "t_ms": t, "pressure": 0.5}]})
+  };
+  c.ok(at("touch", "down", 420.0, 300.0, 1000.0));
+  for i in 1..=8 {
+    c.ok(at(
+      "touch",
+      "move",
+      420.0 + i as f32 * 20.0,
+      300.0,
+      1000.0 + f64::from(i) * 10.0,
+    ));
+  }
+  let pen = c.ok(at("pen", "down", 700.0, 100.0, 1200.0));
+  assert_eq!(pen["route"], "pointer", "{pen}");
+  c.ok(at("pen", "up", 700.0, 100.0, 1210.0));
+  c.ok(at("touch", "up", 580.0, 300.0, 1220.0));
+  assert_eq!(quit(app, c, &notebook), before + 1, "the mouse line is still there");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_mouse_press_keeps_the_finger_stroke_before_it() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("palm-mouse");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let at = |kind: &str, phase: &str, x: f32, t: f64| {
+    json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true,
+      "samples": [{"x": x, "y": 400.0, "t_ms": t, "pressure": 0.5}]})
+  };
+  c.ok(at("touch", "down", 300.0, 1000.0));
+  c.ok(at("touch", "move", 360.0, 1010.0));
+  c.ok(at("touch", "up", 360.0, 1020.0));
+  // a middle-button pan in between: nothing reaches the editor, yet it is the user's own action
+  let routes = mouse_drag(&mut c, 0.0, 10.0, json!({"button": "middle"}));
+  assert_eq!(routes[0], "pan", "{routes:?}");
+  // a palm after the press: only it goes
+  c.ok(at("touch", "down", 500.0, 1100.0));
+  c.ok(at("touch", "move", 560.0, 1110.0));
+  c.ok(at("touch", "up", 560.0, 1120.0));
+  c.ok(at("pen", "down", 700.0, 1200.0));
+  c.ok(at("pen", "move", 740.0, 1210.0));
+  c.ok(at("pen", "up", 740.0, 1210.0));
+  assert_eq!(
+    quit(app, c, &notebook),
+    before + 2,
+    "the finger stroke before the press and the pen stroke"
+  );
+}

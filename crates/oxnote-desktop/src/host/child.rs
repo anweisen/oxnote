@@ -244,8 +244,8 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   // a palm that drew before the pen came: the touch stroke in progress and those from just before go
   let palm = pen.router.borrow_mut().take_palm();
   let inking_touch = shared.inking.get().is_some_and(|i| i != id);
-  for e in crate::pen::palm_events(palm, inking_touch) {
-    if e == PenEvent::Cancel {
+  for e in crate::pen::palm_events(palm, inking_touch, route == Route::CancelThenPointer) {
+    if e == PenEvent::PalmCancel {
       shared.inking.set(None);
     }
     pen.push(e);
@@ -260,7 +260,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     _ => {}
   }
   if let Some(e) = crate::pen::takeover(route, shared.inking.get().is_some()) {
-    if e == PenEvent::Cancel {
+    if e == PenEvent::PalmCancel {
       shared.inking.set(None);
     }
     pen.push(e);
@@ -336,7 +336,16 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
         contact_mm: contact_mm(id),
       },
     ),
-    WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => pen.router.borrow_mut().moved(id, at),
+    WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => {
+      // a contact that grows into a palm stops drawing and panning
+      let mut router = pen.router.borrow_mut();
+      router.touch_size(id, contact_mm(id));
+      if router.take_palm().cancel && shared.inking.get() == Some(id) {
+        shared.inking.set(None);
+        pen.push(PenEvent::PalmCancel);
+      }
+      router.moved(id, at)
+    }
     _ => pen.router.borrow_mut().up(id),
   };
   match route {
@@ -435,10 +444,11 @@ fn ink(
     WM_POINTERUPDATE => return true,
     _ => {
       shared.inking.set(None);
+      // the lift's own time: a palm held still before lifting counts from then
       shared.pen.push(if flags.contains(POINTER_FLAG_CANCELED) {
         PenEvent::Cancel
       } else {
-        PenEvent::Up
+        PenEvent::UpAt(samples.last().map_or(0, |s| s.t_ms))
       });
       return true;
     }

@@ -1378,3 +1378,188 @@ fn pen_and_mouse_strokes_and_edits_in_between_are_never_retracted() {
   assert!(!ed.retract_touch(0.0).unwrap());
   assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
 }
+
+/// Pen ink at y 10, then a pen stroke undone at y 30 (so there is redo history), on the pen tool.
+fn ink_and_redo() -> Editor<MemoryStorage> {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (60.0, 10.0)]);
+  draw(&mut ed, &[(10.0, 30.0), (60.0, 30.0)]);
+  ed.undo().unwrap();
+  ed
+}
+
+#[test]
+fn a_palm_erasing_brings_the_ink_back_without_an_undo_step() {
+  let mut ed = ink_and_redo();
+  let before = normalized(&ed.page().unwrap());
+  ed.set_tool(Tool::Eraser).unwrap();
+  ed.pointer_down(PointerKind::Touch, Sample::new(30.0, 10.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(40.0, 10.0, 10)]).unwrap();
+  assert!(strokes(&ed.page().unwrap()).is_empty(), "the palm erased the pen ink");
+  // the pen hovers (or touches) now
+  ed.palm_cancel().unwrap();
+  assert_eq!(normalized(&ed.page().unwrap()), before);
+  assert_eq!(reopen(&ed), ed.notebook());
+  assert!(ed.redo().unwrap(), "the redo history is untouched");
+  assert!(ed.undo().unwrap() && ed.undo().unwrap(), "two pen strokes to undo");
+  assert!(!ed.can_undo(), "and nothing of the palm");
+}
+
+#[test]
+fn a_palm_lasso_leaves_the_selection_as_it_was() {
+  let mut ed = ink_and_redo();
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Pen, &[(30.0, 11.0)]);
+  let selected = ed.selection().to_vec();
+  assert_eq!(selected.len(), 1);
+  // in progress when the pen comes
+  ed.pointer_down(PointerKind::Touch, Sample::new(200.0, 200.0, 0))
+    .unwrap();
+  assert!(ed.selection().is_empty());
+  ed.palm_cancel().unwrap();
+  assert_eq!(ed.selection(), selected);
+  // finished just before the pen comes, selecting nothing
+  gesture(&mut ed, PointerKind::Touch, &rect_lasso(150.0, 150.0, 250.0, 250.0));
+  assert!(ed.selection().is_empty());
+  assert!(ed.retract_touch(0.0).unwrap());
+  assert_eq!(ed.selection(), selected);
+  assert!(ed.redo().unwrap(), "the redo history is untouched");
+}
+
+#[test]
+fn a_palm_stroke_counts_from_its_lift() {
+  let mut ed = editor();
+  // moved last at 100 ms, held still, lifted at 1500 ms; the pen comes at 1600 ms (cut-off 600)
+  ed.pointer_down(PointerKind::Touch, Sample::new(10.0, 10.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(40.0, 10.0, 100)]).unwrap();
+  ed.pointer_up_at(1500).unwrap();
+  let points = strokes(&ed.page().unwrap())[0].points.len();
+  assert_eq!(points, 2, "the lift adds no point");
+  assert!(ed.retract_touch(600.0).unwrap());
+  assert!(strokes(&ed.page().unwrap()).is_empty());
+  // lifted at 1500, the pen comes at 2600 (cut-off 1600): kept
+  ed.pointer_down(PointerKind::Touch, Sample::new(10.0, 10.0, 1000))
+    .unwrap();
+  ed.pointer_move(&[Sample::new(40.0, 10.0, 1100)]).unwrap();
+  ed.pointer_up_at(1500).unwrap();
+  assert!(!ed.retract_touch(1600.0).unwrap());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+#[test]
+fn actions_of_the_user_keep_earlier_finger_strokes() {
+  // a mouse press (e.g. a pan with the hand) or a touch mode change
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  ed.keep_touch_strokes();
+  timed(&mut ed, PointerKind::Touch, 1100, &[(10.0, 30.0), (40.0, 30.0)]);
+  assert!(ed.retract_touch(0.0).unwrap());
+  assert_eq!(
+    strokes(&ed.page().unwrap()).len(),
+    1,
+    "only the stroke after the press goes"
+  );
+  // a tool change and back
+  let mut ed = editor();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  ed.set_tool(Tool::Lasso).unwrap();
+  ed.set_tool(Tool::Pen).unwrap();
+  assert!(!ed.retract_touch(0.0).unwrap(), "tool changes");
+  // switching pages and back
+  let mut ed = editor();
+  let page = ed.page_id().unwrap();
+  let section = ed.meta().pages[&page].section;
+  let other = PageId::new();
+  ed.store_mut()
+    .unwrap()
+    .apply(
+      vec![Op::CreatePage {
+        id: other,
+        section,
+        pos: "a1".into(),
+        title: "Q".into(),
+        level: 0,
+        created_ms: None,
+        modified_ms: None,
+        author: None,
+        background: None,
+      }],
+      0,
+    )
+    .unwrap();
+  ed.refresh().unwrap();
+  timed(&mut ed, PointerKind::Touch, 1000, &[(10.0, 10.0), (40.0, 10.0)]);
+  ed.open_page(other).unwrap();
+  ed.open_page(page).unwrap();
+  assert!(!ed.retract_touch(0.0).unwrap(), "a page switch");
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+/// Refuses appends while `fail` is set: nothing reaches the log.
+struct Refusing {
+  inner: MemoryStorage,
+  fail: bool,
+}
+
+impl Storage for Refusing {
+  fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> std::io::Result<Option<Vec<u8>>> {
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> std::io::Result<Option<u64>> {
+    self.inner.len(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    if self.fail {
+      return Err(std::io::Error::other("disk full"));
+    }
+    self.inner.append(path, data)
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> std::io::Result<()> {
+    self.inner.remove(path)
+  }
+}
+
+#[test]
+fn a_palm_stroke_that_cannot_be_removed_stays_undoable() {
+  let (store, page) = new_store(DEVICE);
+  let storage = Refusing {
+    inner: store.storage().clone(),
+    fail: false,
+  };
+  let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
+  ed.open_page(page).unwrap();
+  let s = |x: f32, t: u32| Sample::new(x, 10.0, t);
+  ed.pointer_down(PointerKind::Touch, s(10.0, 1000)).unwrap();
+  ed.pointer_move(&[s(40.0, 1010)]).unwrap();
+  ed.pointer_up().unwrap();
+  ed.store_mut().unwrap().storage_mut().fail = true;
+  assert!(ed.retract_touch(500.0).is_err());
+  let count = |ed: &Editor<Refusing>| strokes(&ed.page().unwrap()).len();
+  assert_eq!(count(&ed), 1, "the stroke is still there");
+  assert!(ed.can_undo(), "and still undoable");
+  ed.store_mut().unwrap().storage_mut().fail = false;
+  assert!(ed.retract_touch(500.0).unwrap(), "a later try takes it back");
+  assert_eq!(count(&ed), 0);
+  assert!(!ed.can_undo());
+
+  // failing, then undone by hand once the disk is back
+  ed.pointer_down(PointerKind::Touch, s(10.0, 3000)).unwrap();
+  ed.pointer_up().unwrap();
+  ed.store_mut().unwrap().storage_mut().fail = true;
+  assert!(ed.retract_touch(2500.0).is_err());
+  ed.store_mut().unwrap().storage_mut().fail = false;
+  assert!(ed.undo().unwrap());
+  assert_eq!(count(&ed), 0);
+}

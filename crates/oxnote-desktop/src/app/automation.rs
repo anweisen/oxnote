@@ -354,6 +354,9 @@ impl Viewer {
       ctrl: g.ctrl,
       contact_mm: None,
     };
+    if kind == WireKind::Mouse && phase == Phase::Down {
+      self.keep_touch_strokes();
+    }
     let route = self.with_router(|r| match phase {
       Phase::Down => r.down(id, device, at, t, press),
       Phase::Move => r.moved(id, at),
@@ -363,8 +366,9 @@ impl Viewer {
     let Some(a) = &mut self.automation else {
       return Response::err("automation is off");
     };
-    let mut events = crate::pen::palm_events(palm, a.inking && kind != WireKind::Pen);
-    if events.contains(&PenEvent::Cancel) {
+    let takeover = route == Route::CancelThenPointer;
+    let mut events = crate::pen::palm_events(palm, a.inking && kind != WireKind::Pen, takeover);
+    if events.contains(&PenEvent::PalmCancel) {
       a.inking = false;
     }
     let mut mouse_view = None;
@@ -399,7 +403,7 @@ impl Viewer {
           events.push(if route == Route::EndThenPointer {
             PenEvent::Up
           } else {
-            PenEvent::Cancel
+            PenEvent::PalmCancel
           });
           a.inking = false;
         }
@@ -416,7 +420,7 @@ impl Viewer {
             if !samples.is_empty() {
               events.push(PenEvent::Move(samples));
             }
-            events.push(PenEvent::Up);
+            events.push(PenEvent::UpAt(t as u32));
             a.inking = false;
           }
           Phase::Cancel if a.inking => {

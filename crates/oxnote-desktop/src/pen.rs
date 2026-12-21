@@ -21,7 +21,11 @@ pub enum PenEvent {
   Down(PointerKind, Sample),
   Move(Vec<Sample>),
   Up,
+  /// The pointer lifted at this time (`dwTime`), maybe later than its last sample.
+  UpAt(u32),
   Cancel,
+  /// The touch gesture in progress was a palm: dropped as if it never happened.
+  PalmCancel,
   /// Touch pan/zoom in physical pixels: pan by (`dx`, `dy`), then zoom by `factor` at `at` (canvas pixels); `t_ms` is
   /// the input event's time.
   View {
@@ -188,7 +192,7 @@ impl PenInput {
             w.points.extend(samples.iter().filter(|s| !s.predicted).map(point));
           }
         }
-        PenEvent::Up | PenEvent::Cancel => *wet = None,
+        PenEvent::Up | PenEvent::UpAt(_) | PenEvent::Cancel | PenEvent::PalmCancel => *wet = None,
         PenEvent::View { .. }
         | PenEvent::Release { .. }
         | PenEvent::Contact
@@ -275,16 +279,17 @@ pub fn draws_now(more: bool, since: Option<Duration>) -> bool {
 /// window procedure (`inking`, a palm that landed first) is cancelled, a mouse gesture (handled by GPUI) is ended.
 pub fn takeover(route: Route, inking: bool) -> Option<PenEvent> {
   match route {
-    Route::CancelThenPointer if inking => Some(PenEvent::Cancel),
+    Route::CancelThenPointer if inking => Some(PenEvent::PalmCancel),
     Route::EndThenPointer => Some(PenEvent::Up),
     _ => None,
   }
 }
 
-/// What the pen arriving does to the touch strokes before it ([`InputRouter::take_palm`]): the touch stroke being drawn
-/// (`inking_touch`) is cancelled, finished ones from just before are taken back.
-pub fn palm_events(palm: Palm, inking_touch: bool) -> Vec<PenEvent> {
-  let cancel = (palm.cancel && inking_touch).then_some(PenEvent::Cancel);
+/// What the pen arriving (or a touch contact growing into a palm) does to the touch strokes before it
+/// ([`InputRouter::take_palm`]; `takeover`: the pen touched down as [`Route::CancelThenPointer`]): the touch stroke being
+/// drawn (`inking_touch`) is dropped first, then finished ones from just before are taken back.
+pub fn palm_events(palm: Palm, inking_touch: bool, takeover: bool) -> Vec<PenEvent> {
+  let cancel = ((palm.cancel || takeover) && inking_touch).then_some(PenEvent::PalmCancel);
   cancel
     .into_iter()
     .chain(palm.retract_since.map(PenEvent::Retract))
@@ -464,7 +469,7 @@ mod tests {
     router.down(MOUSE, Device::Mouse, at, 0.0, Press::default());
     let route = router.down(2, Device::Pen, at, 1.0, Press::default());
     assert_eq!(takeover(route, false), Some(PenEvent::Up));
-    assert_eq!(takeover(Route::CancelThenPointer, true), Some(PenEvent::Cancel));
+    assert_eq!(takeover(Route::CancelThenPointer, true), Some(PenEvent::PalmCancel));
     assert_eq!(takeover(Route::CancelThenPointer, false), None);
     assert_eq!(takeover(Route::Pointer, true), None);
   }
@@ -477,15 +482,28 @@ mod tests {
     router.down(6, Device::Touch, (0.0, 0.0), 500.0, Press::default());
     router.pen_hover(800.0);
     assert_eq!(
-      palm_events(router.take_palm(), true),
-      vec![PenEvent::Cancel, PenEvent::Retract(-200.0)]
+      palm_events(router.take_palm(), true, false),
+      vec![PenEvent::PalmCancel, PenEvent::Retract(-200.0)]
     );
-    assert_eq!(palm_events(router.take_palm(), true), vec![]);
+    assert_eq!(palm_events(router.take_palm(), true, false), vec![]);
+    // the pen touching down: the stroke in progress goes before the earlier ones
+    router.pen_leave();
+    router.down(7, Device::Touch, (0.0, 0.0), 2000.0, Press::default());
+    let route = router.down(8, Device::Pen, (0.0, 0.0), 2100.0, Press::default());
+    assert_eq!(route, Route::CancelThenPointer);
+    assert_eq!(
+      palm_events(router.take_palm(), true, true),
+      vec![PenEvent::PalmCancel, PenEvent::Retract(1100.0)]
+    );
     let hover = Palm {
       cancel: true,
       retract_since: None,
     };
-    assert_eq!(palm_events(hover, false), vec![], "no touch stroke drawn by the host");
+    assert_eq!(
+      palm_events(hover, false, true),
+      vec![],
+      "no touch stroke drawn by the host"
+    );
   }
 
   #[test]

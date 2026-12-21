@@ -429,13 +429,34 @@ impl Viewer {
     self.edit(|e| e.pointer_move(&[s]));
   }
 
-  pub fn pointer_up(&mut self) {
-    self.edit(|e| e.pointer_up());
+  /// The pointer lifted at `t_ms` (`PointerEvent.timeStamp`, NaN if unknown); a touch stroke counts from then when a
+  /// pen arrives.
+  pub fn pointer_up(&mut self, t_ms: f64) {
+    match t_ms.is_finite() && t_ms >= 0.0 {
+      true => self.edit(|e| e.pointer_up_at(t_ms as u32)),
+      false => self.edit(|e| e.pointer_up()),
+    }
   }
 
-  /// Drops the stroke in progress (a palm that landed before the pen).
+  /// Drops the stroke in progress (the browser cancelled the pointer).
   pub fn pointer_cancel(&mut self) {
     self.edit(|e| e.pointer_cancel());
+  }
+
+  /// Drops the touch gesture in progress as if it never happened (a palm).
+  fn palm_cancel(&mut self) {
+    self.edit(|e| e.palm_cancel());
+  }
+
+  /// A touch contact now measures `width` by `height` CSS pixels: grown into a palm, its stroke is dropped (true:
+  /// end it without `pointer_up`) and it no longer pans.
+  pub fn touch_size(&mut self, id: u32, width: f32, height: f32) -> bool {
+    self.router.touch_size(id, Some(width.max(height) * MM_PER_CSS_PX));
+    let cancel = self.router.take_palm().cancel;
+    if cancel {
+      self.palm_cancel();
+    }
+    cancel
   }
 
   /// Touch setting of this browser: `mode` `auto`, `draw` or `pan`, and whether a pen was seen here before.
@@ -445,6 +466,14 @@ impl Viewer {
 
   pub fn set_touch_mode(&mut self, mode: &str) {
     self.router.set_mode(TouchMode::parse(mode).unwrap_or_default());
+    self.keep_touch_strokes();
+  }
+
+  /// An action of the user's own: finger strokes before it are not a palm.
+  fn keep_touch_strokes(&mut self) {
+    if let Some(o) = &mut self.opened {
+      o.editor.keep_touch_strokes();
+    }
   }
 
   pub fn touch_mode(&self) -> String {
@@ -479,7 +508,7 @@ impl Viewer {
   fn apply_palm(&mut self) -> Palm {
     let palm = self.router.take_palm();
     if palm.cancel {
-      self.pointer_cancel();
+      self.palm_cancel();
     }
     if let Some(since) = palm.retract_since {
       self.edit(|e| e.retract_touch(since).map(drop));
@@ -527,7 +556,14 @@ impl Viewer {
       ctrl,
       contact_mm: (device == Device::Touch).then(|| width.max(height) * MM_PER_CSS_PX),
     };
+    if device == Device::Mouse {
+      self.keep_touch_strokes();
+    }
     let route = self.router.down(id, device, (x, y), t_ms, press);
+    // the touch stroke a pen takes over from is a palm: dropped before earlier ones are taken back
+    if route == Route::CancelThenPointer {
+      self.palm_cancel();
+    }
     self.apply_palm();
     match route {
       Route::Pan => self.mouse_pan = Some(id),
