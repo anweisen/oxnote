@@ -712,6 +712,7 @@ name = "oxnote-export"
 version = "0.1.0"
 dependencies = [
  "oxnote-core",
+ "oxnote-ink",
  "serde_json",
  "thiserror",
 ]
