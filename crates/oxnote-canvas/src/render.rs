@@ -657,7 +657,7 @@ impl Renderer {
     );
 
     let cache = Cache::new(device);
-    let mode = if format.is_srgb() {
+    let mode = if format.has_srgb_suffix() {
       ColorMode::Accurate
     } else {
       ColorMode::Web
@@ -916,7 +916,7 @@ impl Renderer {
   }
 
   fn image_texture(&self, device: &wgpu::Device, queue: &wgpu::Queue, d: &Decoded) -> wgpu::BindGroup {
-    let format = if self.format.is_srgb() {
+    let format = if self.format.has_srgb_suffix() {
       wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
       wgpu::TextureFormat::Rgba8Unorm
@@ -934,6 +934,7 @@ impl Renderer {
       dimension: wgpu::TextureDimension::D2,
       format,
       usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+      texture_binding_view_dimension: None,
       view_formats: &[],
     });
     for (level, img) in d.levels.iter().enumerate() {
@@ -1252,6 +1253,7 @@ impl Renderer {
         dimension: wgpu::TextureDimension::D2,
         format: HIGHLIGHTER_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
       });
       let view = texture.create_view(&Default::default());
@@ -1278,7 +1280,7 @@ impl Renderer {
     rgba: &[u8],
   ) {
     let (w, h) = size;
-    let format = if self.format.is_srgb() {
+    let format = if self.format.has_srgb_suffix() {
       wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
       wgpu::TextureFormat::Rgba8Unorm
@@ -1295,6 +1297,7 @@ impl Renderer {
       dimension: wgpu::TextureDimension::D2,
       format,
       usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+      texture_binding_view_dimension: None,
       view_formats: &[],
     });
     queue.write_texture(
@@ -1350,6 +1353,7 @@ impl Renderer {
         dimension: wgpu::TextureDimension::D2,
         format: self.format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
       });
       let view = texture.create_view(&Default::default());
@@ -1398,7 +1402,7 @@ impl Renderer {
   ) {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
-    let linear = self.format.is_srgb();
+    let linear = self.format.has_srgb_suffix();
     let uniforms = Uniforms {
       size: [size.0 as f32, size.1 as f32],
       origin: [view.origin.x, view.origin.y],
@@ -1540,7 +1544,7 @@ impl Renderer {
     self.lines.write(device, queue, &lines);
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
-    let linear = self.format.is_srgb();
+    let linear = self.format.has_srgb_suffix();
     self.viewport.update(
       queue,
       Resolution {

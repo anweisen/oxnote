@@ -581,7 +581,7 @@ impl ChildWindowHost {
         .formats
         .iter()
         .copied()
-        .find(|f| !f.is_srgb())
+        .find(|f| !f.has_srgb_suffix())
         .unwrap_or(caps.formats[0]);
       let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
         wgpu::PresentMode::Mailbox

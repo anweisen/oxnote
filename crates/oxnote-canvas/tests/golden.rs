@@ -1447,6 +1447,7 @@ fn image_uploads_spread_over_frames() {
     dimension: wgpu::TextureDimension::D2,
     format: FORMAT,
     usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+    texture_binding_view_dimension: None,
     view_formats: &[],
   });
   let target = target.create_view(&Default::default());
@@ -2021,6 +2022,7 @@ fn target(gpu: &Gpu, size: (u32, u32)) -> wgpu::TextureView {
       dimension: wgpu::TextureDimension::D2,
       format: FORMAT,
       usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+      texture_binding_view_dimension: None,
       view_formats: &[],
     })
     .create_view(&Default::default())

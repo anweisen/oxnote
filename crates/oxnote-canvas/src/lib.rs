@@ -207,7 +207,7 @@ impl Canvas {
       fonts: Fonts::new(options.system_fonts),
       prep: Prep {
         max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
-        srgb: format.is_srgb(),
+        srgb: format.has_srgb_suffix(),
         header_date: options.header_date,
         ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
         prefer_pdf_tiles: options.prefer_pdf_tiles,
@@ -1372,6 +1372,7 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, vie
       dimension: wgpu::TextureDimension::D2,
       format,
       usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+      texture_binding_view_dimension: None,
       view_formats: &[],
     });
     let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;

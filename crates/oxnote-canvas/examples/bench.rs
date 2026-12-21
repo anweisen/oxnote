@@ -73,6 +73,7 @@ fn target(device: &wgpu::Device) -> wgpu::TextureView {
     dimension: wgpu::TextureDimension::D2,
     format: FORMAT,
     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    texture_binding_view_dimension: None,
     view_formats: &[],
   });
   texture.create_view(&Default::default())
