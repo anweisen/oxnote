@@ -45,7 +45,7 @@ pub struct Stroke {
   pub id: StrokeId,
   pub tool: InkTool,
   pub color: Color,
-  /// Nominal width in points at pressure 1.0.
+  /// Nominal width in points: drawn without pressure and at pressure 0.5.
   pub width: f32,
   /// OneNote's fit-to-curve: drawn as a smooth curve through the points.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]

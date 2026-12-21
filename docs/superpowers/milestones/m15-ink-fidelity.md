@@ -78,7 +78,6 @@ frame) use `oxnote_ink::max_radius`, since hard pressure is now wider than the n
 `bench -- --synthetic-large`: full page 3.56 / 4.14 ms, zoom 100 % 2.56 / 2.65 ms, fit-to-curve full page 4.86 / 5.52 ms
 and zoom 100 % 4.52 / 4.34 ms (mean / p95; the old curve on the same run 4.94 and 4.45 ms), within budget.
 
-
 Problem: the width curve (`0.2 + 0.8 p`, one function in `oxnote-ink` since M9) is a guess, and a single-point stroke
 (a dot) is drawn larger than OneNote's. Expected: one curve (floor, gamma) shared by live and imported ink on every
 platform, fitted to pressure ramps written in OneNote and decoded via M15-1 (raw device ranges from the M10-5 log
