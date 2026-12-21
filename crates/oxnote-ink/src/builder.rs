@@ -16,8 +16,8 @@ const ANGLE_TOLERANCE: f32 = 0.02;
 const MIN_DT_S: f32 = 0.001;
 
 /// Position filter applied while the pen moves. Whatever it does, a smoothed point is never further from its raw
-/// sample than that sample is from the previous one (at most one sample of lag), and the stroke ends at the last
-/// raw sample.
+/// sample than that sample is from the previous one (at most one sample of lag; [`Smoothing::Pixels`] has its own
+/// bound), and the stroke ends at the last raw sample.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Smoothing {
   None,
@@ -32,7 +32,16 @@ pub enum Smoothing {
     beta: f32,
     d_cutoff: f32,
   },
+  /// For pens that report whole pixels only (browsers on Windows): slow strokes are staircases there. An EMA that is
+  /// never further than 1.5 pixels from the raw sample; `pixel` is the size of one in page points. On strokes recorded
+  /// in Edge (360 samples a second) it halves the kinks, and fast strokes stay as they are.
+  Pixels {
+    pixel: f32,
+  },
 }
+
+const PIXELS_ALPHA: f32 = 0.15;
+const PIXELS_MAX_LAG: f32 = 1.5;
 
 impl Smoothing {
   /// Measured with `examples/smoothing.rs` (spec, "Smoothing"): pens are left alone (digitizers filter already, the
@@ -125,6 +134,7 @@ impl StrokeBuilder {
       let a = match self.smoothing {
         Smoothing::None => 1.0,
         Smoothing::Ema { alpha } => alpha.clamp(0.0, 1.0),
+        Smoothing::Pixels { .. } => PIXELS_ALPHA,
         Smoothing::OneEuro {
           min_cutoff,
           beta,
@@ -136,8 +146,12 @@ impl StrokeBuilder {
       };
       let (mut fx, mut fy) = (prev.x + a * (s.x - prev.x), prev.y + a * (s.y - prev.y));
       let lag = ((fx - s.x).powi(2) + (fy - s.y).powi(2)).sqrt();
-      if lag > step {
-        let k = step / lag;
+      let max_lag = match self.smoothing {
+        Smoothing::Pixels { pixel } => pixel * PIXELS_MAX_LAG,
+        _ => step,
+      };
+      if lag > max_lag {
+        let k = max_lag / lag;
         fx = s.x + (fx - s.x) * k;
         fy = s.y + (fy - s.y) * k;
       }
@@ -345,5 +359,45 @@ mod tests {
     let mut dot = StrokeBuilder::new(InkStyle::pen(), PointerKind::Pen);
     dot.push(&[Sample::new(5.0, 5.0, 0), Sample::new(5.0, 5.0, 8)]);
     assert_eq!(dot.finish(StrokeId::new()).unwrap().points.len(), 1);
+  }
+
+  #[test]
+  fn whole_pixel_pen_positions_draw_a_smooth_curve() {
+    // a slow circle of 40 px at 60 px/s, 360 samples a second, as Edge reports it
+    let (r, pixel) = (40.0f32, 0.75f32);
+    let at = |i: usize| (i as f32 / 360.0 * 60.0 / r).sin_cos();
+    let kinks = |smoothing| {
+      let mut b = StrokeBuilder::with_smoothing(InkStyle::pen(), smoothing);
+      let (mut worst, mut turns) = (0.0f32, Vec::new());
+      for i in 0..1000 {
+        let (y, x) = at(i);
+        let (x, y) = ((x * r).round() * pixel, (y * r).round() * pixel);
+        // pressure changes with every sample, also where the position does not
+        let s = Sample {
+          pressure: Some(0.3 + (i % 7) as f32 * 0.01),
+          ..Sample::new(x, y, (i as f32 * 2.8) as u32)
+        };
+        b.push(&[s]);
+        let p = b.wet().points.last().copied().expect("a point");
+        worst = worst.max((p.x - x).hypot(p.y - y));
+      }
+      let mut far = vec![b.wet().points[0]];
+      for p in &b.wet().points {
+        let q = far[far.len() - 1];
+        if (p.x - q.x).hypot(p.y - q.y) >= 3.0 * pixel {
+          far.push(*p);
+        }
+      }
+      for w in far.windows(3) {
+        let (u, v) = ((w[1].x - w[0].x, w[1].y - w[0].y), (w[2].x - w[1].x, w[2].y - w[1].y));
+        turns.push((u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1).abs().to_degrees());
+      }
+      turns.sort_by(f32::total_cmp);
+      (turns[turns.len() / 2], worst)
+    };
+    let (raw, _) = kinks(Smoothing::None);
+    let (smooth, lag) = kinks(Smoothing::Pixels { pixel });
+    assert!(smooth < 0.6 * raw, "{raw} -> {smooth} degrees");
+    assert!(lag <= 1.5 * pixel + 1e-3, "{lag} pt behind the pen");
   }
 }

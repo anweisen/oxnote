@@ -5,7 +5,7 @@ use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, NotebookIndex,
   Page, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
 };
-use oxnote_ink::{InkStyle, PointerKind, Sample, StrokeBuilder, StrokeIndex, WetStroke, lasso_selects};
+use oxnote_ink::{InkStyle, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, WetStroke, lasso_selects};
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
@@ -137,6 +137,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   cache: Option<PageCache>,
   index: Option<StrokeIndex<(BlockId, StrokeId)>>,
   gesture: Option<Gesture>,
+  /// See [`Editor::set_pen_pixel`].
+  pen_pixel: Option<f32>,
   selection: Vec<Item>,
   text: Option<TextBox>,
   /// A failed text append may still have reached disk. Keep its undo step until reconciliation.
@@ -170,6 +172,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       cache: None,
       index: None,
       gesture: None,
+      pen_pixel: None,
       selection: Vec::new(),
       text: None,
       failed_text: None,
@@ -953,7 +956,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Tool::Pen | Tool::Pencil | Tool::Highlighter => {
         self.writable()?;
         let style = self.style(tool.ink().expect("ink tools"));
-        let mut b = StrokeBuilder::new(style, kind);
+        let mut b = match self.pen_pixel {
+          Some(pixel) if kind == PointerKind::Pen => StrokeBuilder::with_smoothing(style, Smoothing::Pixels { pixel }),
+          _ => StrokeBuilder::new(style, kind),
+        };
         b.push(&[sample]);
         self.gesture = Some(Gesture::Ink(b));
       }
@@ -1050,6 +1056,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Some(Gesture::Ink(b)) => Some(b.wet()),
       _ => None,
     }
+  }
+
+  /// For hosts whose pen positions are rounded to whole pixels: the size of a pixel in page points. Pen strokes are
+  /// then smoothed ([`Smoothing::Pixels`]).
+  pub fn set_pen_pixel(&mut self, pixel: Option<f32>) {
+    self.pen_pixel = pixel;
   }
 
   /// Whether an erase gesture is currently running.

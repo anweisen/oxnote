@@ -396,6 +396,11 @@ impl Viewer {
       return;
     }
     let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
+    // browsers on Windows round pen positions to whole pixels
+    let pixel = 1.0 / self.view.px_per_pt();
+    if let Some(o) = &mut self.opened {
+      o.editor.set_pen_pixel(Some(pixel));
+    }
     if self.tool == Some(Tool::Text) && kind != PointerKind::Eraser {
       self.text_down(Point::new(s.x, s.y));
       return;
