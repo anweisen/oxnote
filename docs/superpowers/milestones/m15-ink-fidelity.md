@@ -158,3 +158,42 @@ Expected:
 Verify: an importer test on the publishable `.one`, one assertion per page against the oracle XML; a probe snapshot;
 a local P1/P2 check that the gridded pages get their grid.
 
+
+### M15-6 Ink stores its drawn width, not a source's pressure semantics
+
+Status: open, plan Task 11 (decided 2026-12-21 at the user's request: pick the best practice for the internal model; breaking
+changes allowed).
+
+Problem: the model stores each point's raw pressure and every renderer (canvas, hit test, coarse levels, export)
+turns it into a width through one global curve (`radius`, M15-3: OneNote's `0.25 + 1.5 p`). The curve belongs to
+OneNote, not to the ink:
+- A curve change in a new release silently changes every existing note, and two synced devices on different versions
+  draw the same note differently.
+- Other sources do not fit a single pressure curve. GoodNotes (PencilKit) stores a resolved size per point, and
+  Samsung Notes uses a different curve per pen type. Taper and pencil shading depend on speed and tilt, not only on
+  pressure.
+- Pen presets (M16-2) need their own response, and once chosen it must not change old strokes.
+
+Decision: the drawn width is part of the ink, like PencilKit's per-point `size`.
+- `InkPoint` gets an optional width factor `width_factor` relative to `Stroke.width`. The drawn diameter is
+  `Stroke.width * width_factor`, and a missing `width_factor` means 1.0. Restyling the width of a selection changes only `Stroke.width`.
+- Every source resolves its own semantics once, where it can be tested against that source:
+  - The OneNote importer sets `width_factor = 0.25 + 1.5 p` (M15-3 oracle), or 1.0 with ignore-pressure.
+  - Live input sets `width_factor` from the selected pen's response at capture time; that response is the M16 preset, today
+    the M15-3 curve.
+  - Future GoodNotes or Samsung importers map their size and pen-type curve the same way.
+- `pressure`, `tilt` and `azimuth` stay as optional raw channels for restyling and lossless export, and nothing
+  renders from them.
+- The renderer, hit test, coarse levels and export read only `Stroke.width * point_factor(point)`; `radius` takes the factor instead of pressure.
+- Store: a new optional point channel in the packed point codec. `SNAPSHOT_FORMAT` is bumped and the op format
+  stays readable. A stroke written before this change has no `width_factor`, so it is resolved on read with the M15-3 curve
+  from its pressure. The pixels of existing notes do not change.
+
+Verify:
+- Codec round trip with and without `width_factor`.
+- An old-format log reads with the same widths as before the change, through a golden on a fixture written before
+  it.
+- An importer test that `width_factor` follows the oracle table.
+- A live-stroke test that `width_factor` comes from the pen response.
+- A test that changing the default curve does not change stored strokes.
+- The `snapshot_format_reviewed_for_every_op_and_field` list is updated.

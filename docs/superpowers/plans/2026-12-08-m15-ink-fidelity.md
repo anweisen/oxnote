@@ -340,6 +340,49 @@ inches, ARGB colours, the `0x352c` line sets with angle, base unit, repeat count
   snapshot of the sample, local P1/P2 check that grid pages get their grid. Commit
   `feat(import-one): import page backgrounds (M15-5)`.
 
+### Task 11: Ink stores its drawn width (M15-6) (runs before Task 10)
+
+**Files:** `crates/oxnote-core/src/ink.rs` (`InkPoint.width_factor`), `crates/oxnote-store/src/points.rs` (packed
+channel), `crates/oxnote-store/src/store.rs` (`SNAPSHOT_FORMAT` 4 -> 5, the reviewed-fields list),
+`crates/oxnote-ink/src/style.rs` (`radius`, `max_radius`, `pressure_width`, `LEGACY_*`), `crates/oxnote-ink/src/{curve,hit,index}.rs`,
+`crates/oxnote-canvas/src/{shape,detail,scene}.rs`, `crates/oxnote-export/src/svg.rs`, `crates/oxnote-editor/src/editor.rs`
+(live strokes and bounds), `crates/oxnote-import-one/src/ink.rs`, tests beside each, a fixture log written by the code
+before this task, milestone M15-6, `CLAUDE.md` decision, `docs/superpowers/specs/2026-12-04-m2-store-design.md` (point
+fields).
+
+**Interfaces (produces):**
+- `InkPoint.width_factor: Option<f32>`: the drawn diameter is `Stroke.width * factor`. Serde: optional, skipped when
+  `None`. `None` means "not resolved": see `point_factor`.
+- `oxnote_ink::pressure_width(p: f32) -> f32 = 0.25 + 1.5 p` (the M15-3 oracle curve). This is the default pen response.
+  The importer and live input call it once when a point is created. M16-2 presets add their own responses later.
+- `oxnote_ink::point_factor(point: &InkPoint) -> f32`: `width_factor`, else, for data written before this task,
+  `LEGACY_FLOOR + (LEGACY_PEAK - LEGACY_FLOOR) * pressure` with frozen constants equal to today's curve (0.25, 1.75),
+  else 1.0. This is the only place that turns pressure into width. The `LEGACY_*` constants never change, even when
+  `pressure_width` or presets change.
+- `radius(width, factor: f32)`, `max_radius(stroke)`: every renderer, hit test, coarse level, curve interpolation,
+  editor bound and export reads widths only through `point_factor`. No other code reads `pressure` to get a width.
+  Interpolation blends factors. A point without a factor in a span counts as its `point_factor`.
+
+- [ ] **Step 1: fixture first.** Before changing any type, write a small notebook log with the current code: ink
+  with pressure, without pressure, ignore-pressure, a dot and a fit-to-curve stroke. Commit it as a test fixture
+  together with its rendered golden and its probe or JSON widths. After the change it must render and hit-test
+  identically.
+- [ ] **Step 2: failing tests.**
+  - Codec round trip of `width_factor` (present and absent, mixed per stroke, quantisation within 1/1024).
+  - The old fixture renders unchanged and its widths are unchanged.
+  - The importer sets `width_factor = pressure_width(p)`, `None` with ignore-pressure, and keeps the raw pressure.
+  - A live stroke gets `width_factor` from `pressure_width`.
+  - Changing `pressure_width` (a test-only hook or a second response function) leaves stored strokes unchanged.
+  - The fixture's widths are equal after a snapshot rebuild at format 5.
+  - `snapshot_format_reviewed_for_every_op_and_field` lists the new field.
+- [ ] **Step 3: implement.** Store points pack the factor as an optional channel with a flag, the same as the other
+  optional channels. Readers of format-4 snapshots rebuild. The op format stays readable both ways: an older reader
+  ignores the field and keeps drawing from pressure with its own curve. Note this in the spec.
+- [ ] **Step 4:** run `cargo xtask ci`, the fuzz lockfile check, goldens unchanged (no re-bless: any change is a
+  bug), and the iGPU bench within budget. Update the M15-6 status, the store spec point fields, and a `CLAUDE.md`
+  decision line. Commit `feat(store): keep the drawn width with each ink point (M15-6)` (breaking: snapshot format
+  5).
+
 ### Task 10: Final Windows verification and close (M15-1..M15-5)
 
 **W6 for the laptop session**, on a release build of `main` after Tasks 1-9: (a) W1 ramps and W2 dots rendered by
