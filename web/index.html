@@ -81,6 +81,11 @@
   <aside id="sync" hidden><h2>Sync</h2><div id="sync-lines"></div></aside>
 </main>
 <footer id="build"></footer>
-<script type="module" src="main.js"></script>
+<script type="module">
+  // the scripts and the wasm module only work together: a browser cache must not mix versions after an update
+  const scripts = ["main.js", "pdf-worker.js", "pkg/oxnote_web.js"];
+  await Promise.allSettled(scripts.map((s) => fetch(s, { cache: "no-cache" }).then((r) => r.arrayBuffer())));
+  await import("./main.js");
+</script>
 </body>
 </html>

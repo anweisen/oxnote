@@ -97,7 +97,8 @@ pub fn clamp(view: &mut View, content: Option<Rect>) {
 
 fn zoom_to(view: &mut View, target: f32, anchor_px: Point) {
   let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
-  if target != view.zoom && view.zoom > 0.0 && view.zoom.is_finite() {
+  let anchored = anchor_px.x.is_finite() && anchor_px.y.is_finite();
+  if anchored && target != view.zoom && view.zoom > 0.0 && view.zoom.is_finite() {
     view.zoom_at(target / view.zoom, anchor_px);
   }
   view.zoom = target;
@@ -156,6 +157,9 @@ impl Navigator {
 
   pub fn pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32) {
     self.stop_fling();
+    if !(dx_px.is_finite() && dy_px.is_finite()) {
+      return;
+    }
     view.pan_px(dx_px, dy_px);
     clamp(view, self.content);
   }
@@ -551,6 +555,23 @@ mod tests {
         break;
       }
     }
+  }
+
+  #[test]
+  fn input_without_a_position_leaves_the_page_in_view() {
+    // an older main.js from the browser's cache calling a newer wasm module left out the last argument
+    let (mut nav, mut view) = (default_nav(), default_view());
+    let nowhere = Point::new(300.0, f32::NAN);
+    nav.zoom_by(&mut view, 1.5, nowhere);
+    nav.wheel_zoom(&mut view, 1.0, nowhere, 0.0);
+    nav.step(&mut view, 1000.0);
+    nav.pan(&mut view, 10.0, f32::NAN);
+    assert!(
+      view.origin.x.is_finite() && view.origin.y.is_finite(),
+      "{:?}",
+      view.origin
+    );
+    assert_close(view.zoom, 1.5 * ZOOM_PER_NOTCH, 1e-3);
   }
 
   #[test]

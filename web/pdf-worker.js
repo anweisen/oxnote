@@ -5,7 +5,7 @@
 // page terminates this worker and starts another.
 import init, { PdfRenderer } from "./pkg/oxnote_web.js";
 
-const ready = init().then(
+const ready = init({ module_or_path: fetch(new URL("./pkg/oxnote_web_bg.wasm", import.meta.url), { cache: "no-cache" }) }).then(
   () => new PdfRenderer(),
   (e) => {
     // an error thrown outside a handler reaches the page as the worker's error event: it renders inline then

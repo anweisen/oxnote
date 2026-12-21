@@ -676,7 +676,7 @@ function input() {
 }
 
 async function main() {
-  const wasm = await init();
+  const wasm = await init({ module_or_path: fetch(new URL("./pkg/oxnote_web_bg.wasm", import.meta.url), { cache: "no-cache" }) });
   $("build").textContent = `oxnote ${build_info()}`;
   size();
   try {
