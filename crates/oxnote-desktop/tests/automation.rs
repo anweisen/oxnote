@@ -1714,9 +1714,23 @@ fn choosing_the_hand_keeps_the_finger_stroke_before_it() {
   );
 }
 
-/// A finger stroke, a click at the window point `click` gives from the state, then the pen within a second: the click
-/// is the user's own action, so the stroke stays. Returns the strokes added and the zoom before and after the click.
 fn finger_stroke_then_click(name: &str, click: impl Fn(&Value) -> (f32, f32)) -> (usize, f64, f64) {
+  finger_stroke_then_input(
+    name,
+    |_| {},
+    |c, state| {
+      let (x, y) = click(state);
+      c.ok(json!({"cmd": "click", "x": x, "y": y}));
+    },
+  )
+}
+
+/// Returns the strokes added and the zoom before and after the intervening input.
+fn finger_stroke_then_input(
+  name: &str,
+  before_touch: impl Fn(&mut Client),
+  input: impl Fn(&mut Client, &Value),
+) -> (usize, f64, f64) {
   let (_dir, notebook, before, app, mut c) = open_fixture(name);
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   // zoomed in, so that Fit width changes the zoom
@@ -1726,12 +1740,12 @@ fn finger_stroke_then_click(name: &str, click: impl Fn(&Value) -> (f32, f32)) ->
     json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true,
       "samples": [{"x": x, "y": 400.0, "t_ms": t, "pressure": 0.5}]})
   };
+  before_touch(&mut c);
   c.ok(at("touch", "down", 300.0, 1000.0));
   c.ok(at("touch", "move", 360.0, 1010.0));
   c.ok(at("touch", "up", 360.0, 1020.0));
   let state = c.ok(json!({"cmd": "state"}));
-  let (x, y) = click(&state);
-  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+  input(&mut c, &state);
   let zoom = c.ok(json!({"cmd": "state"}))["zoom"].as_f64().unwrap();
   c.ok(at("pen", "down", 700.0, 1200.0));
   c.ok(at("pen", "move", 740.0, 1210.0));
@@ -1763,4 +1777,33 @@ fn a_press_on_the_page_list_keeps_the_finger_stroke_before_it() {
     (v(0) / 2.0, v(1) + v(3) - 20.0)
   });
   assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn modifier_press_keeps_the_finger_stroke_before_it() {
+  let (added, ..) = finger_stroke_then_input(
+    "palm-shift",
+    |_| {},
+    |c, _| {
+      c.ok(json!({"cmd": "modifiers", "shift": true, "control": false}));
+      c.ok(json!({"cmd": "modifiers", "shift": false, "control": false}));
+    },
+  );
+  assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn modifier_release_still_allows_palm_retraction() {
+  let (added, ..) = finger_stroke_then_input(
+    "palm-release",
+    |c| {
+      c.ok(json!({"cmd": "modifiers", "shift": true, "control": true}));
+    },
+    |c, _| {
+      c.ok(json!({"cmd": "modifiers", "shift": false, "control": true}));
+    },
+  );
+  assert_eq!(added, 1, "only the pen stroke");
 }

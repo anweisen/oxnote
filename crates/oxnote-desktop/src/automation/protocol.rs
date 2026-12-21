@@ -59,6 +59,11 @@ pub enum Request {
     x: f32,
     y: f32,
   },
+  /// Dispatch a modifier change through the window without an ordinary key press.
+  Modifiers {
+    shift: bool,
+    control: bool,
+  },
   State,
   WaitIdle,
   Screenshot {

@@ -1136,6 +1136,8 @@ server.listen(0, async () => {
       [250, "Fit width", () => touch.click("#fit")],
       [-200, "a press on the page list", pageList],
       [-240, "a key press", () => touch.keyboard.press("Shift")],
+      [210, "click-only activation of Fit width", () => touch.evaluate(() => document.getElementById("fit").click())],
+      [170, "click-only activation of Hand", () => touch.evaluate(() => document.getElementById("t-hand").click())],
     ]) {
       const blank = await ink(y);
       await drag(tx + 60, ty + y, 90, 5);

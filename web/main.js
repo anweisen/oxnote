@@ -538,6 +538,8 @@ function input() {
   };
   window.addEventListener("pointerdown", own, true);
   window.addEventListener("keydown", own, true);
+  // Assistive activation can send a click without a preceding pointer or key event.
+  window.addEventListener("click", own, true);
   $("touch").onclick = () => {
     viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
     saveTouch();

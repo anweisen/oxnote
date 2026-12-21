@@ -91,6 +91,7 @@ const IMAGE_JOBS: usize = 4;
 
 struct Viewer {
   focus: FocusHandle,
+  last_modifiers: gpui::ModifiersChangedEvent,
   started: Instant,
   clock: EditClock,
   /// Open the page with the most ink when a notebook finishes loading.
@@ -1799,6 +1800,13 @@ impl Render for Viewer {
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.keep_touch_strokes()))
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
+      .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, _| {
+        // GPUI reports standalone modifiers separately. A release can leave other keys held.
+        let old = std::mem::replace(&mut this.last_modifiers, e.clone());
+        if (old.modifiers | e.modifiers) != old.modifiers || old.capslock != e.capslock {
+          this.keep_touch_strokes();
+        }
+      }))
       .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
         if this.text_key(e, cx) {
           return;
@@ -2004,6 +2012,10 @@ pub fn run(mut opts: Options) {
           cx.new(|cx| {
             let mut v = Viewer {
               focus: cx.focus_handle(),
+              last_modifiers: gpui::ModifiersChangedEvent {
+                modifiers: window.modifiers(),
+                capslock: window.capslock(),
+              },
               started: opts.started,
               clock: EditClock::new(opts.started),
               largest: opts.largest || opts.bench,
@@ -2085,6 +2097,12 @@ pub fn run(mut opts: Options) {
               })
               .detach();
             }
+            // Modifier presses and releases while another app has focus bypass our listener.
+            cx.observe_window_activation(window, |this, window, _| {
+              this.last_modifiers.modifiers = window.modifiers();
+              this.last_modifiers.capslock = window.capslock();
+            })
+            .detach();
             // A platform quit can bypass window close. GPUI no longer allows a veto here.
             cx.on_app_quit(|this, _| {
               if let Err(e) = this.save_doc() {

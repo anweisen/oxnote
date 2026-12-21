@@ -198,6 +198,21 @@ impl Viewer {
           Response::ok()
         }
       },
+      Request::Modifiers { shift, control } => {
+        window.defer(cx, move |window, cx| {
+          let event = gpui::ModifiersChangedEvent {
+            modifiers: gpui::Modifiers {
+              shift,
+              control,
+              ..Default::default()
+            },
+            ..Default::default()
+          };
+          window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+          let _ = reply.send(Response::ok());
+        });
+        return;
+      }
       Request::Click { x, y } => {
         let at = point(px(x), px(y));
         window.defer(cx, move |window, cx| {

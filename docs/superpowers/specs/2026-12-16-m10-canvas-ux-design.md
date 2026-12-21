@@ -127,10 +127,9 @@ hosts without automation would get a fresh router per event). Each mouse button 
   the touch gestures that lifted that late or later (hosts pass the lift time, `pointer_up_at`), without an undo step,
   with the selection before them and the redo history they cleared; a step whose removal fails stays undoable. An action
   of the user's own in between keeps them: an edit, undo, redo, tool (the hand or the tool already set too) or page
-  change, a pen gesture, and any mouse press or key in the window (`Editor::keep_touch_strokes`). Presses and keys come
-  through one hook per host, so new buttons need no code: capture listeners on the desktop's GPUI root, and on the web
-  window capture listeners for `pointerdown` and `keydown` outside the stage (mouse presses on the stage count in
-  `route_down`). Timing cannot tell a palm from a deliberate
+  change, a pen gesture, and any mouse press or key in the window (`Editor::keep_touch_strokes`). The desktop GPUI root
+  handles mouse and key presses, including standalone modifiers. The web window captures `pointerdown`, `keydown` and
+  `click` outside the stage. Mouse presses on the stage count in `route_down`. Timing cannot tell a palm from a deliberate
   finger stroke right before the pen with nothing in between: that is taken back too. Pen hover also ends a touch pan
   or pinch in progress (no fling). A touch contact whose larger side exceeds `PALM_CONTACT_MM` (20 mm; fingertips
   8-12 mm) is ignored in every mode, also when it grows past it mid-gesture (`InputRouter::touch_size` on every move;
