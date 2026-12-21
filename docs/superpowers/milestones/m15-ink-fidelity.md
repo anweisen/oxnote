@@ -46,7 +46,8 @@ checked first); dots sized like OneNote's; thin ink at 50 % as dark and crisp as
 vs 1181, darkest pixel 31 vs 0); sRGB vs linear edge blending matched to the oracle if the M9 final check
 found a difference. Verify: oracle comparison of ramps and dots; unit tests for the fitted curve.
 
-**Imported handwriting looks much thinner on Windows (2026-12-19).** Reproduce on P2 with matched page scale,
+**Imported handwriting looks much thinner on Windows (2026-12-19).** Reported again by the user on 2026-12-21.
+Reproduce on P2 with matched page scale,
 display scaling and crop in OneNote and oxnote. Check 100 % and 400 % for geometric width, then 30 % and 50 %
 for contrast. Trace the same strokes from source pressure limits, samples, ignore-pressure flag and pen size
 through import, drawing transforms (M15-2), cache reload and final width. Compare constant-pressure controls

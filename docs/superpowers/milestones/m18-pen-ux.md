@@ -1,0 +1,110 @@
+# M18 Pen UX
+
+Status: open (formalized 2026-12-21, not started). Runs after M10-6 (pen always writes) and M16-2 (width presets),
+since all three items read the selected tool's width and colour.
+
+Spec: none.
+Plan: none.
+
+Goal: writing feels better than in OneNote and GoodNotes. A held stroke becomes a clean shape, a highlighter
+stroke over PDF text locks onto the text line, and the pen shows its tip before it touches. Requested by the user
+on 2026-12-21. Thin imported ink from the same report is tracked in M15-3.
+
+Shared rules for M18-1 and M18-2:
+
+- A correction replaces the drawn stroke in one undo step, and one undo restores the raw stroke. Drawn points are
+  never lost.
+- No false positives. When a correction is uncertain, the stroke stays as drawn. Each detector has a negative test
+  corpus of handwriting, scribbles, and diagonal or curved highlights that must stay untouched.
+- No new dependency is expected. Fitting happens in `oxnote-ink`, text-line geometry in `oxnote-pdf`, and the
+  decision in `oxnote-editor`, so desktop, web, and later iPad behave the same.
+
+### M18-1 Hold to straighten: shape snapping beyond lines, rectangles and circles
+
+Status: open.
+
+Request (user, 2026-12-21): drawing a line or shape and briefly holding the pen still snaps it to clean geometry,
+as in OneNote and GoodNotes. oxnote should do more than those apps by also correcting freehand shapes, not just
+predefined lines, rectangles, and circles. Straight parts become straight. Angles that are nearly parallel,
+perpendicular, or diagonal to the page grid are corrected to that angle. Curves are straightened where that is
+reasonable.
+
+Expected:
+
+- **Trigger:** the pen stays within a small radius for a short time without lifting. The proposed values are 3 px
+  and 450 ms, then tuned on the real pen. The preview shows the corrected shape at once. Lifting confirms it, and
+  moving on cancels it and keeps the raw ink. There is no mode or button.
+- **Segmentation:** corners are found by turning angle and speed. Each segment is fitted as a line, a circular
+  arc, or a smooth curve, a cubic Bézier with fewer control points. The simplest fit within tolerance wins. A
+  closed stroke closes exactly. Whole circles, ellipses, rectangles, triangles, and polygons are special cases of
+  this rule, not separate recognisers.
+- **Angle snapping:** a line within about 6° of 0°, 45°, or 90° to the page snaps to that angle. Two segments of
+  the same shape that are within that tolerance of parallel or perpendicular are made exactly parallel or
+  perpendicular. The page grid is the page axes, so ruled and grid backgrounds line up too.
+- **Curves:** wobble is removed and the curve's overall shape kept. An arc near a full circle becomes a circle; a
+  curve whose fitted Bézier is close to an arc becomes the arc.
+- **Width:** the snapped shape uses a constant width from the median pressure of the raw stroke. The raw stroke
+  stays in the undo step only.
+- Works for the pen and the highlighter. A highlighter's straight snap is the plain-line case, while M18-2 handles
+  highlighting over text.
+
+Verify: unit tests in `oxnote-ink` per primitive, including noisy synthetic input, angle and parallel or
+perpendicular snapping, closed shapes, and a mixed line-arc-curve shape. Negative-corpus tests check that
+handwriting and scribbles never snap. Editor tests cover hold, preview, lift, move-on cancel, undo to raw, and
+redo. A golden test covers a snapped shape. The hold timing is checked with the real pen on Windows.
+
+### M18-2 Highlighter snaps to the PDF text line
+
+Status: open.
+
+Request (user, 2026-12-21): a highlighter drawn over PDF text snaps to the text line and takes the text's height.
+It still counts when the pen drifts off the line, but it must not produce false positives. The user asked how
+the snapped height should relate to the selected highlighter thickness.
+
+Expected:
+
+- **Text geometry:** `oxnote-pdf` exposes line boxes per page: baseline, ascent, and descent from the font size,
+  and x extents per glyph. They are built from the glyph runs `text.rs` already reads. Pages without a text layer
+  never snap.
+- **Snap rule:** the stroke snaps when it is roughly horizontal along the baseline, within 12°, and at least 60%
+  of its length lies within the vertical band of one line, measured by the median offset so drift at the ends
+  does not count. Diagonal, curved, or multi-row strokes stay as drawn.
+- **Height and highlighter thickness (proposal):** the text decides the height, and the highlighter thickness
+  decides how many lines are covered. A highlighter up to about one and a half line heights thick covers one line,
+  from ascent to descent plus a small padding. A thicker highlighter covers every whole line its band overlaps by
+  more than half, as one rectangle. A highlighter much thinner than the text, under a third of the line height,
+  acts as an underline at the baseline. The selected thickness is never silently ignored.
+- **Length:** both ends snap to the nearest glyph edge within half a glyph, so a highlight covers whole
+  characters. A stroke that continues into the next line splits into one highlight per line only when every part
+  meets the snap rule.
+- The snapped highlight is anchored to the PDF page (M5 anchor rules), so it moves with the page on replace and
+  reflow.
+
+Verify: `oxnote-pdf` tests for line boxes on the test PDFs, including mixed font sizes and two columns. Editor
+tests cover drift, the underline, one-line, and multi-line thickness cases, glyph-edge ends, and the negative
+corpus for diagonal, curved, and margin strokes. A golden test shows a snapped highlight on a PDF page, and the
+behaviour is checked with the real pen on Windows.
+
+### M18-3 Pen preview while hovering
+
+Status: open.
+
+Request (user, 2026-12-21): a hovering stylus shows a preview of the selected pen, including its thickness and
+colour, instead of a plain cursor dot.
+
+Expected: while a drawing tool is selected, the system cursor over the canvas is hidden and replaced by an overlay
+drawn in the canvas.
+
+- **Pen and pencil:** a filled circle in the tool colour with the stroke diameter at the current zoom and the
+  pressure curve's typical pressure, plus a thin contrasting outline so it is visible on any background.
+- **Highlighter:** its translucent tip shape.
+- **Eraser:** an outline of its radius.
+- **Lasso:** a crosshair.
+
+The overlay follows hover with no visible lag. It disappears when the pen leaves range, touches down, or moves over
+the toolbar or menus. The same preview appears for the mouse when it can draw (M10-3). Desktop draws it in the
+canvas overlay pass of the child HWND, and the web viewer draws it on its canvas.
+
+Verify: canvas tests for overlay geometry at several zoom levels and display scales. Desktop and web tests check
+that hover shows it and leave hides it. A visual check with the real pen on Windows looks for lag and the system
+cursor.
