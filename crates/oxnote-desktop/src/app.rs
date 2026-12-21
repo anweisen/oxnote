@@ -29,7 +29,7 @@ use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::ZOOM_PX;
-use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, View};
+use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, StrokeChange, View};
 
 mod automation;
 
@@ -2042,14 +2042,14 @@ enum StrokeEvent {
 }
 
 fn replay(events: &[StrokeEvent], device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut oxnote_canvas::Canvas) {
-  for e in events {
-    match e {
-      StrokeEvent::Remove(key) => canvas.remove_strokes(device, queue, std::slice::from_ref(key)),
-      StrokeEvent::Add(block, origin, stroke) => {
-        canvas.add_strokes(device, queue, *block, *origin, std::slice::from_ref(stroke))
-      }
-    }
-  }
+  canvas.update_strokes(
+    device,
+    queue,
+    events.iter().map(|e| match e {
+      StrokeEvent::Remove(key) => StrokeChange::Remove(*key),
+      StrokeEvent::Add(block, origin, stroke) => StrokeChange::Add(*block, *origin, stroke),
+    }),
+  );
 }
 
 /// What the canvas draws on top while a gesture runs: the stroke in progress, the lasso path, the selection frame.

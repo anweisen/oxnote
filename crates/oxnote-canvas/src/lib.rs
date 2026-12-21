@@ -108,6 +108,7 @@ pub struct Canvas {
   scene: Option<Scene>,
   /// Strokes added since the page was uploaded, in insertion order.
   added: Vec<Added>,
+  added_uploads: u64,
   /// Strokes lifted for a drag ([`Canvas::lift`]): hidden where the page draws them.
   lifted: HashSet<(BlockId, StrokeId)>,
   /// The lifted strokes themselves: the page's CPU shapes are gone after the upload, so a restoring
@@ -165,6 +166,14 @@ impl ImageLoads {
   }
 }
 
+/// One step of [`Canvas::update_strokes`].
+#[derive(Clone, Copy, Debug)]
+pub enum StrokeChange<'a> {
+  Remove((BlockId, StrokeId)),
+  /// Ink block, its origin on the page, the stroke in block coordinates.
+  Add(BlockId, Point, &'a Stroke),
+}
+
 struct Added {
   key: (BlockId, StrokeId),
   highlighter: bool,
@@ -206,6 +215,7 @@ impl Canvas {
       },
       scene: None,
       added: Vec::new(),
+      added_uploads: 0,
       lifted: HashSet::new(),
       lifted_strokes: Vec::new(),
       lifted_current: HashMap::new(),
@@ -367,21 +377,7 @@ impl Canvas {
 
   /// Stop drawing strokes of the current page without preparing it again.
   pub fn remove_strokes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[(BlockId, StrokeId)]) {
-    let Some(scene) = &mut self.scene else { return };
-    self.renderer.invalidate();
-    let mut hidden = Vec::new();
-    let before = self.added.len();
-    for key in strokes {
-      if let Some(shapes) = scene.strokes.remove(key) {
-        hidden.push(shapes);
-        scene.hidden_strokes.insert(*key);
-      }
-      self.added.retain(|a| a.key != *key);
-    }
-    self.renderer.hide(queue, &hidden);
-    if self.added.len() != before {
-      self.upload_added(device, queue);
-    }
+    self.update_strokes(device, queue, strokes.iter().map(|k| StrokeChange::Remove(*k)));
   }
 
   /// Draw strokes of ink block `block` (block coordinates, block origin `origin` on the page) without preparing the
@@ -395,29 +391,72 @@ impl Canvas {
     origin: Point,
     strokes: &[Stroke],
   ) {
-    if self.scene.is_none() || strokes.is_empty() {
-      return;
-    }
-    let keys: Vec<_> = strokes.iter().map(|s| (block, s.id)).collect();
-    self.remove_strokes(device, queue, &keys);
-    let scene = self.scene.as_mut().expect("scene");
-    scene.ink_origins.entry(block).or_insert(origin);
-    for stroke in strokes {
+    self.update_strokes(
+      device,
+      queue,
+      strokes.iter().map(|s| StrokeChange::Add(block, origin, s)),
+    );
+  }
+
+  /// Applies [`Canvas::remove_strokes`] and [`Canvas::add_strokes`] in order with at most one upload of the added
+  /// strokes: a dropped selection replaces thousands, and an upload each costs quadratic time and GPU memory.
+  pub fn update_strokes<'a>(
+    &mut self,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    changes: impl IntoIterator<Item = StrokeChange<'a>>,
+  ) {
+    let Some(scene) = &mut self.scene else { return };
+    let mut added: Vec<Option<Added>> = std::mem::take(&mut self.added).into_iter().map(Some).collect();
+    let mut index: HashMap<_, usize> = added
+      .iter()
+      .enumerate()
+      .filter_map(|(i, a)| Some((a.as_ref()?.key, i)))
+      .collect();
+    let mut hidden = Vec::new();
+    let mut upload = false;
+    for change in changes {
+      let key = match change {
+        StrokeChange::Remove(key) => key,
+        StrokeChange::Add(block, _, stroke) => (block, stroke.id),
+      };
+      if let Some(shapes) = scene.strokes.remove(&key) {
+        hidden.push(shapes);
+        scene.hidden_strokes.insert(key);
+      }
+      if let Some(i) = index.remove(&key) {
+        added[i] = None;
+        upload = true;
+      }
+      let StrokeChange::Add(block, origin, stroke) = change else {
+        continue;
+      };
+      scene.ink_origins.entry(block).or_insert(origin);
       let mut shapes = Vec::new();
       shape::expand_stroke(stroke, origin, &mut shapes);
       for s in &shapes {
         let b = s.bounds();
         scene.bounds = Some(scene.bounds.map_or(b, |r| r.union(&b)));
       }
-      self.added.push(Added {
-        key: (block, stroke.id),
+      index.insert(key, added.len());
+      added.push(Some(Added {
+        key,
         highlighter: stroke.tool == InkTool::Highlighter,
-        hidden: self.lifted.contains(&(block, stroke.id)),
+        hidden: self.lifted.contains(&key),
         shapes,
-      });
+      }));
+      upload = true;
     }
-    self.upload_added(device, queue);
-    self.renderer.invalidate();
+    self.added = added.into_iter().flatten().collect();
+    self.renderer.hide(queue, &hidden);
+    if upload {
+      self.upload_added(device, queue);
+    }
+  }
+
+  /// How often the strokes added since the page was uploaded went to the GPU.
+  pub fn added_uploads(&self) -> u64 {
+    self.added_uploads
   }
 
   /// Lift `strokes` (block, page origin of the block, stroke) for a drag: they stop drawing where they are (the page
@@ -677,6 +716,7 @@ impl Canvas {
   }
 
   fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    self.added_uploads += 1;
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
     for a in self.added.iter().filter(|a| !a.hidden) {
       if a.highlighter {

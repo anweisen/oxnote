@@ -1,7 +1,7 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
 use oxnote_canvas::nav::{Navigator, ZOOM_PX};
-use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, View};
+use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
@@ -912,14 +912,14 @@ impl Viewer {
     if delta.reload || !delta.changed_blocks.is_empty() {
       self.prepare();
     } else {
+      let removed = delta.removed_strokes.iter().map(|k| StrokeChange::Remove(*k));
+      let added = delta
+        .added_strokes
+        .iter()
+        .map(|(block, origin, stroke)| StrokeChange::Add(*block, *origin, stroke));
       self
         .canvas
-        .remove_strokes(&self.device, &self.queue, &delta.removed_strokes);
-      for (block, origin, stroke) in &delta.added_strokes {
-        self
-          .canvas
-          .add_strokes(&self.device, &self.queue, *block, *origin, std::slice::from_ref(stroke));
-      }
+        .update_strokes(&self.device, &self.queue, removed.chain(added));
       // added strokes grow the content, and with it how far the page scrolls
       self.set_bounds();
     }

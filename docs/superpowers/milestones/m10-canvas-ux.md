@@ -315,3 +315,18 @@ during and after; a check with the real pen on Windows.
 ### M10-12 Pen width and pressure settings
 
 Status: moved to M16 (M16-2) on 2026-12-16; full text there.
+
+### M10-13 A dropped selection freezes the window on huge pages
+
+Status: done (fix with `a_dropped_selection_uploads_once`; needs a feel check on Windows with the user).
+
+Report (user, Windows, 2026-12-21): after moving large selections the window stopped responding, on P2 and on the
+synthetic page. Every stroke of a dropped selection was removed and added on its own, and each uploaded all added
+strokes again: quadratic work, 3.6 GB of memory on the synthetic page, then `wgpu error: Out of Memory`. The logs were
+complete after the freeze (`--no-cache` replay in sync, no broken line). Now all changes of a drop go through
+`Canvas::update_strokes` with one upload, on desktop and web.
+
+Six lassos and drags each on the Windows laptop at 33 % zoom (release): synthetic page drop 426 ms the first time, then
+92-157 ms, peak 614 MB (before: crash on the first drop); P2 #69 drop 30-47 ms, peak 393 MB.
+
+Open: on the synthetic page the snapshot write 5 s after an edit still blocks the window for 484-847 ms (P2: 21 ms).

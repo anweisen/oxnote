@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use oxnote_canvas::{Canvas, CanvasOptions, View, render_to_rgba};
+use oxnote_canvas::{Canvas, CanvasOptions, StrokeChange, View, render_to_rgba};
 use oxnote_core::{
   Alignment, Anchor, AssetStore, Block, BlockContent, Color, FileContent, ImageContent, InkContent, InkPoint, InkTool,
   LineSet, ListKind, ListMarker, MarginLine, MemoryAssetStore, Notebook, Page, PageBackground, Paragraph, PdfDocument,
@@ -2425,6 +2425,36 @@ fn lift_canvas(gpu: &Gpu, ink: &Block, added: &Stroke) -> Canvas {
   );
   canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(added));
   canvas
+}
+
+/// Dropping a selection replaces its strokes in one upload, however many: one per stroke ran out of GPU memory on a
+/// page of 20,000. The page looks as if they were replaced one by one.
+#[test]
+fn a_dropped_selection_uploads_once() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (ink, pen, thin, hl, added) = lift_scene();
+  let v = view((320, 260), 1.0, Point::ZERO);
+  let by = Point::new(40.0, 10.0);
+  let selected = [&pen, &thin, &hl, &added];
+  let moved: Vec<Stroke> = selected.iter().map(|s| moved(s, by)).collect();
+  let mut canvas = lift_canvas(&gpu, &ink, &added);
+  let before = canvas.added_uploads();
+  let removed = selected.iter().map(|s| StrokeChange::Remove((ink.id, s.id)));
+  let dropped = moved.iter().map(|s| StrokeChange::Add(ink.id, ink.position, s));
+  // the second round is a later drag of the same strokes before the page was prepared again
+  canvas.update_strokes(
+    d,
+    q,
+    removed.clone().chain(dropped.clone()).chain(removed).chain(dropped),
+  );
+  assert_eq!(canvas.added_uploads(), before + 1);
+  let mut expected = lift_canvas(&gpu, &ink, &added);
+  for (old, new) in selected.iter().zip(&moved) {
+    expected.remove_strokes(d, q, &[(ink.id, old.id)]);
+    expected.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(new));
+  }
+  assert!(render_to_rgba(d, q, &mut canvas, &v) == render_to_rgba(d, q, &mut expected, &v));
 }
 
 /// Dragged strokes draw from the lifted overlay at the drag offset: the same pixels as the page with those strokes
