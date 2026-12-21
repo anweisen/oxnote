@@ -4,7 +4,9 @@ use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, ScrollDelta, Window, point, px};
+use gpui::{
+  Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, Window, point, px,
+};
 use oxnote_editor::Tool;
 use oxnote_editor::route::{Device, Press, Route};
 use serde_json::{Value, json};
@@ -196,6 +198,37 @@ impl Viewer {
           Response::ok()
         }
       },
+      Request::Click { x, y } => {
+        let at = point(px(x), px(y));
+        window.defer(cx, move |window, cx| {
+          let modifiers = gpui::Modifiers::default();
+          let events = [
+            PlatformInput::MouseMove(MouseMoveEvent {
+              position: at,
+              pressed_button: None,
+              modifiers,
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+              button: MouseButton::Left,
+              position: at,
+              modifiers,
+              click_count: 1,
+              first_mouse: false,
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+              button: MouseButton::Left,
+              position: at,
+              modifiers,
+              click_count: 1,
+            }),
+          ];
+          for event in events {
+            window.dispatch_event(event, cx);
+          }
+          let _ = reply.send(Response::ok());
+        });
+        return;
+      }
       Request::State => self.auto_state(),
       Request::WaitIdle => {
         if let Some(a) = &mut self.automation {
@@ -468,6 +501,8 @@ impl Viewer {
       "content": content,
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
+      "canvas": rect(self.canvas_bounds),
+      "toolbar": self.toolbar.borrow().iter().map(|b| rect(*b)).collect::<Vec<_>>(),
     }))
   }
 
@@ -547,4 +582,14 @@ impl Viewer {
     }
     Response::ok_with(stats)
   }
+}
+
+/// Window bounds in logical pixels as `[x, y, width, height]`.
+fn rect(b: gpui::Bounds<gpui::Pixels>) -> Value {
+  json!([
+    f32::from(b.origin.x),
+    f32::from(b.origin.y),
+    f32::from(b.size.width),
+    f32::from(b.size.height)
+  ])
 }

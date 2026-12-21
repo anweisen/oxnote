@@ -354,8 +354,6 @@ impl Viewer {
       _ => None,
     };
     self.tool = tool;
-    // a tool choice, the hand too, is the user's own action: finger strokes before it are not a palm
-    self.keep_touch_strokes();
     if self.editable() {
       match tool {
         Some(t) => self.edit(|e| {
@@ -468,11 +466,11 @@ impl Viewer {
 
   pub fn set_touch_mode(&mut self, mode: &str) {
     self.router.set_mode(TouchMode::parse(mode).unwrap_or_default());
-    self.keep_touch_strokes();
   }
 
-  /// An action of the user's own: finger strokes before it are not a palm.
-  fn keep_touch_strokes(&mut self) {
+  /// An action of the user's own: finger strokes before it are not a palm. The page calls it for any press or key
+  /// outside the drawing stage (toolbar, page list, panels).
+  pub fn keep_touch_strokes(&mut self) {
     if let Some(o) = &mut self.opened {
       o.editor.keep_touch_strokes();
     }

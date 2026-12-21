@@ -53,6 +53,12 @@ pub enum Request {
     y: f32,
     text: String,
   },
+  /// A left click at window point (`x`, `y`) in logical pixels, dispatched as platform input through the whole window
+  /// (toolbar, page list and canvas); `state` gives the `toolbar` buttons' and the `canvas` bounds.
+  Click {
+    x: f32,
+    y: f32,
+  },
   State,
   WaitIdle,
   Screenshot {

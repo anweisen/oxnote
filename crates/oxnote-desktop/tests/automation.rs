@@ -1713,3 +1713,54 @@ fn choosing_the_hand_keeps_the_finger_stroke_before_it() {
     "the finger stroke and the pen stroke"
   );
 }
+
+/// A finger stroke, a click at the window point `click` gives from the state, then the pen within a second: the click
+/// is the user's own action, so the stroke stays. Returns the strokes added and the zoom before and after the click.
+fn finger_stroke_then_click(name: &str, click: impl Fn(&Value) -> (f32, f32)) -> (usize, f64, f64) {
+  let (_dir, notebook, before, app, mut c) = open_fixture(name);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  // zoomed in, so that Fit width changes the zoom
+  c.ok(json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": 3, "unit": "lines", "ctrl": true}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let at = |kind: &str, phase: &str, x: f32, t: f64| {
+    json!({"cmd": "pointer", "kind": kind, "phase": phase, "px": true,
+      "samples": [{"x": x, "y": 400.0, "t_ms": t, "pressure": 0.5}]})
+  };
+  c.ok(at("touch", "down", 300.0, 1000.0));
+  c.ok(at("touch", "move", 360.0, 1010.0));
+  c.ok(at("touch", "up", 360.0, 1020.0));
+  let state = c.ok(json!({"cmd": "state"}));
+  let (x, y) = click(&state);
+  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+  let zoom = c.ok(json!({"cmd": "state"}))["zoom"].as_f64().unwrap();
+  c.ok(at("pen", "down", 700.0, 1200.0));
+  c.ok(at("pen", "move", 740.0, 1210.0));
+  c.ok(at("pen", "up", 740.0, 1210.0));
+  (quit(app, c, &notebook) - before, state["zoom"].as_f64().unwrap(), zoom)
+}
+
+fn centre(r: &Value) -> (f32, f32) {
+  let v = |i: usize| r[i].as_f64().unwrap() as f32;
+  (v(0) + v(2) / 2.0, v(1) + v(3) / 2.0)
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn fit_width_keeps_the_finger_stroke_before_it() {
+  // toolbar: Open file, Open folder, Fit width, ...
+  let (added, before, after) = finger_stroke_then_click("palm-fit", |s| centre(&s["toolbar"][2]));
+  assert_ne!(before, after, "the click hit Fit width");
+  assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_press_on_the_page_list_keeps_the_finger_stroke_before_it() {
+  // the empty part of the page list, left of the canvas, below the fixture's few rows
+  let (added, ..) = finger_stroke_then_click("palm-list", |s| {
+    let canvas = &s["canvas"];
+    let v = |i: usize| canvas[i].as_f64().unwrap() as f32;
+    (v(0) / 2.0, v(1) + v(3) - 20.0)
+  });
+  assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}

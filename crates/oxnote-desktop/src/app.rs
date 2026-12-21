@@ -1,7 +1,9 @@
 //! The GPUI window: notebook tree on the left, canvas on the right.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -119,6 +121,8 @@ struct Viewer {
   page_bounds: Option<oxnote_core::Rect>,
   host: Box<dyn Host>,
   canvas_bounds: Bounds<Pixels>,
+  /// Bounds of the toolbar's buttons, for automation.
+  toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
   overlays: Vec<Bounds<Pixels>>,
   /// Space + left drag pans the view (outside the router).
   drag: Option<gpui::Point<Pixels>>,
@@ -851,7 +855,6 @@ impl Viewer {
   fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
     window.focus(&self.focus, cx);
     self.nav.stop();
-    self.keep_touch_strokes();
     if self.space && e.button == MouseButton::Left {
       self.drag = Some(e.position);
       return;
@@ -1132,7 +1135,6 @@ impl Viewer {
     };
     router.set_mode(mode);
     crate::pen::save_touch(&router);
-    self.keep_touch_strokes();
     cx.notify();
   }
 
@@ -1793,6 +1795,10 @@ impl Render for Viewer {
       .bg(rgb(0x1e2127))
       .text_color(rgb(0xe6e6e6))
       .text_sm()
+      // any press or key anywhere in the window, chrome included, is the user's own action: finger strokes before it
+      // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
+      .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.keep_touch_strokes()))
+      .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
       .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
         if this.text_key(e, cx) {
           return;
@@ -1827,6 +1833,10 @@ impl Render for Viewer {
           .px_2()
           .border_b_1()
           .border_color(rgb(0x30343c))
+          .on_children_prepainted({
+            let toolbar = self.toolbar.clone();
+            move |bounds, _, _| *toolbar.borrow_mut() = bounds
+          })
           .child(button("open-file", "Open file").on_click(cx.listener(|this, _, _, cx| this.prompt_open(false, cx))))
           .child(
             button("open-folder", "Open folder").on_click(cx.listener(|this, _, _, cx| this.prompt_open(true, cx))),
@@ -2013,6 +2023,7 @@ pub fn run(mut opts: Options) {
               shown_zoom: 1.0,
               host: default_host(opts.readback),
               canvas_bounds: Bounds::default(),
+              toolbar: Rc::default(),
               overlays: Vec::new(),
               drag: None,
               space: false,

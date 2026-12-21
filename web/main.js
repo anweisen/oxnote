@@ -531,6 +531,13 @@ function input() {
   stage.addEventListener("mousedown", (e) => {
     if (viewer?.editing_text() || e.button === 1) e.preventDefault();
   });
+  // any press or key outside the stage (toolbar, page list, panels, future buttons too) is the user's own action:
+  // finger strokes before it are not a palm; captured before the element's own handler runs
+  const own = (e) => {
+    if (viewer && !stage.contains(e.target)) viewer.keep_touch_strokes();
+  };
+  window.addEventListener("pointerdown", own, true);
+  window.addEventListener("keydown", own, true);
   $("touch").onclick = () => {
     viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
     saveTouch();

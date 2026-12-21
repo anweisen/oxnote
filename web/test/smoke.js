@@ -1123,6 +1123,29 @@ server.listen(0, async () => {
         `a palm erasing is undone when the pen comes (${arrive}: ${penInk} -> ${erased} -> ${back})`,
       );
     }
+    // any press outside the stage is the user's own action, through one hook (toolbar, page list, panels): a Fit width
+    // first, so that the one under test leaves the view and the measured band in place
+    await touch.evaluate(() => window.oxnote.setTool("pen"));
+    await touch.click("#fit");
+    await touch.waitForTimeout(400);
+    const pageList = async () => {
+      const b = await touch.locator("#tree").boundingBox();
+      await touch.mouse.click(b.x + b.width / 2, b.y + b.height - 5);
+    };
+    for (const [y, what, press] of [
+      [250, "Fit width", () => touch.click("#fit")],
+      [-200, "a press on the page list", pageList],
+      [-240, "a key press", () => touch.keyboard.press("Shift")],
+    ]) {
+      const blank = await ink(y);
+      await drag(tx + 60, ty + y, 90, 5);
+      await press();
+      await pen("mouseMoved", tx - 200, ty - 150, false);
+      await touch.waitForTimeout(200);
+      const kept = await ink(y);
+      check(kept > blank, `a finger stroke before ${what} stays (${blank} -> ${kept})`);
+      await touch.waitForTimeout(400);
+    }
     await touch.evaluate(() => window.oxnote.setTool("pen"));
     await touch.close();
 
