@@ -28,7 +28,14 @@ point and stays near the polyline; a probe snapshot with pressure on a public sa
 
 ### M15-2 Stroke width of resized ink drawings
 
-Status: open. Moved from M9-7.
+Status: done (2026-12-21, rule "none", regression test only). Moved from M9-7.
+
+Measured (oracle W4, OneNote on Windows, vector PDF export): synthetic 4 pt strokes without pressure (horizontal,
+vertical, diagonal) inserted at 100 %, 50 %, 200 %, 2:1 and 1:2 are all 4.008 pt wide, ratio 1.0 in every case.
+Fetched `scaled_ink.one` (container sx 1.0, sy 7.18): both strokes 3.9 pt = 2.8346 pt nominal x 1.375 (the M15-3
+curve at p 0.75), so the container scale has no effect. Rule: none, OneNote never scales the pen width with the
+drawing; the importer already keeps the nominal width. Test `scaled_ink_keeps_nominal_width` (`tests/fixtures.rs`,
+skips without the fetched file). Not measured: resizing by hand in the OneNote UI.
 
 Problem: resized ink drawings get scaled points but not a scaled width. Recon: the parser does not expose the scale
 factor; P2 has non-uniformly scaled containers (x about 0.5, y 1.0). Expected: widths match OneNote; the rule

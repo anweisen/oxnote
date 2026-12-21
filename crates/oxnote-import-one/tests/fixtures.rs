@@ -412,6 +412,38 @@ fn container_offsets_place_ink() {
   assert!(near(193.4, 1357.7, 13) && near(288.9, 1527.2, 1), "{ink:?}");
 }
 
+/// The ink container is scaled (sx 1.0, sy 7.18), but OneNote draws both strokes at the nominal pen width (2.8346 pt,
+/// times the pressure curve): it never scales the pen with the drawing (M15-2 oracle).
+#[test]
+fn scaled_ink_keeps_nominal_width() {
+  let path = testdata("fetched/joplin/scaled_ink.one");
+  if !path.is_file() {
+    eprintln!("skipping: {} missing, run scripts/fetch-testdata.sh", path.display());
+    return;
+  }
+  let imp = import_path(&path).unwrap();
+  let strokes: Vec<_> = imp
+    .notebook
+    .pages()
+    .flat_map(|p| &p.blocks)
+    .filter_map(|b| match &b.content {
+      BlockContent::Ink(i) => Some(&i.strokes),
+      _ => None,
+    })
+    .flatten()
+    .collect();
+  let widths: Vec<f32> = strokes.iter().map(|s| s.width).collect();
+  assert_eq!(widths.len(), 2, "{widths:?}");
+  assert!(widths.iter().all(|w| (w - 2.8346).abs() < 0.001), "{widths:?}");
+  // OneNote draws 3.9 pt = 2.8346 pt x 1.375, the pressure-curve factor at the strokes' p 0.75
+  let peak = strokes
+    .iter()
+    .flat_map(|s| s.points.iter())
+    .filter_map(|p| p.pressure)
+    .fold(0.0, f32::max);
+  assert!((peak - 0.75).abs() < 0.001, "{peak}");
+}
+
 /// Local check on private sample P2 (never in CI or the repo): `OXNOTE_PRIVATE_P2=<section.one>` and optionally
 /// `OXNOTE_PRIVATE_P2_PAGE` (1-based in `oxnote info` order, default 2). The page has a title, images and ink spread
 /// over the page, not bunched at the origin.
