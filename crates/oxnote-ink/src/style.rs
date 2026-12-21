@@ -22,16 +22,9 @@ pub fn pressure_width(p: f32) -> f32 {
   PRESSURE_FLOOR + (PRESSURE_PEAK - PRESSURE_FLOOR) * p
 }
 
-// Frozen for unresolved points in older notebooks, independent of future pen presets.
-const LEGACY_FLOOR: f32 = 0.25;
-const LEGACY_PEAK: f32 = 1.75;
-
 /// Stored diameter multiplier, falling back to the original response only for unresolved points.
 pub fn point_factor(point: &InkPoint) -> f32 {
-  point.width_factor.unwrap_or_else(|| match point.pressure {
-    Some(p) if p.is_finite() => LEGACY_FLOOR + (LEGACY_PEAK - LEGACY_FLOOR) * p.clamp(0., 1.),
-    _ => 1.,
-  })
+  point.factor()
 }
 
 /// Shared by rendering and hit testing, including single-point dots.
@@ -41,14 +34,12 @@ pub fn radius(width: f32, factor: f32) -> f32 {
 
 /// Radius at a stored point, indexed alongside its coordinates.
 pub fn radius_at(width: f32, points: &oxnote_core::StrokePoints, i: usize) -> f32 {
-  radius(width, point_factor(&points.get(i).unwrap_or_default()))
+  radius(width, points.factor_at(i))
 }
 
 pub fn max_radius(stroke: &Stroke) -> f32 {
-  stroke
-    .points
-    .iter()
-    .map(|p| radius(stroke.width, point_factor(&p)))
+  (0..stroke.points.len())
+    .map(|i| radius_at(stroke.width, &stroke.points, i))
     .fold(0., f32::max)
 }
 

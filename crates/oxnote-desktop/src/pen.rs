@@ -379,8 +379,8 @@ pub fn reduced_motion() -> bool {
 
 fn point(s: &Sample) -> InkPoint {
   InkPoint {
-    pressure: s.pressure,
-    ..InkPoint::new(s.x, s.y)
+    t_ms: None,
+    ..s.point(s.t_ms)
   }
 }
 
@@ -405,6 +405,16 @@ mod tests {
   use oxnote_editor::route::{Device, Press};
 
   const MOUSE: u32 = 0xb000_0001;
+
+  #[test]
+  fn wet_ink_uses_the_canonical_pressure_response() {
+    let sample = Sample {
+      pressure: Some(0.3),
+      ..Sample::new(1., 2., 3)
+    };
+    let p = point(&sample);
+    assert_eq!(p.width_factor, Some(0.25 + 1.5 * p.canonical().pressure.unwrap()));
+  }
 
   #[test]
   fn moves_merge_and_wet_follows_the_pen() {

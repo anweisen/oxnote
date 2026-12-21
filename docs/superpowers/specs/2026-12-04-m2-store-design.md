@@ -142,12 +142,14 @@ URLs):
 
 The optional `width_factor` channel (M15-6) multiplies the nominal diameter. Its first byte is mode 1 or 2,
 followed by the same optional bitmap and delta encoding as above. It uses the point count from the base string.
-Omit the channel when no factor is present. The maximum rounding error in range is 1/65536.
+Omit factors equal to the frozen response for the point, and omit the channel when no factors remain.
+The maximum rounding error in range is 1/65536.
 When factors are present, raw snapshot and tile bytes prefix the base encoding with 0x03 (invalid legacy
 flags) and append the channel. This makes truncation just before that channel detectable. In format-1
 logs the channel is a separate base64url string on the stroke, alongside `points`, because old readers reject
-trailing bytes in `points`. They ignore the new field and draw using their pressure response. New readers use
-the stored factor where present. For unresolved points they use the frozen legacy response `0.25 + 1.5 p`
+trailing bytes in `points`. They ignore the new field and draw using their pressure response.
+Older versions drop the factor when they rewrite a stroke, for example when splitting it with the eraser.
+New readers use the stored factor where present. For unresolved points they use the frozen legacy response `0.25 + 1.5 p`
 or nominal width when pressure is absent. A future pen response changes only newly captured ink.
 
 Varints are LEB128 (at most 10 bytes). Decoding is strict, so a decoded string always encodes back to itself: no

@@ -109,6 +109,14 @@ pub struct StrokePoints {
   extras: Option<Box<StrokeExtras>>,
 }
 
+fn packed_pressure_at(pressure: Option<&[u16]>, i: usize) -> Option<f32> {
+  pressure?
+    .get(i)
+    .copied()
+    .filter(|&q| q != PRESSURE_NONE)
+    .map(|q| quant::pressure_value(i64::from(q)))
+}
+
 fn exact_quant_pressure(p: f32) -> Option<u16> {
   if !p.is_finite() || !(0.0..=1.0).contains(&p) {
     return None;
@@ -146,16 +154,21 @@ impl StrokePoints {
     &self.xy
   }
 
+  /// Drawn diameter relative to stroke width, without reading unrelated channels.
+  pub fn factor_at(&self, i: usize) -> f32 {
+    self
+      .extras
+      .as_ref()
+      .and_then(|e| e.width_factor.as_ref())
+      .and_then(|v| v.get(i).copied().flatten())
+      .unwrap_or_else(|| legacy_factor(self.pressure_at(i)))
+  }
+
   pub fn pressure_at(&self, i: usize) -> Option<f32> {
     if let Some(ep) = self.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
       return ep.get(i).copied().flatten();
     }
-    self
-      .pressure
-      .as_ref()
-      .and_then(|pr| pr.get(i).copied())
-      .filter(|&q| q != PRESSURE_NONE)
-      .map(|q| quant::pressure_value(i64::from(q)))
+    packed_pressure_at(self.pressure.as_deref(), i)
   }
 
   pub fn has_pressure(&self) -> bool {
@@ -228,7 +241,12 @@ impl StrokePoints {
     }
   }
 
-  pub fn push(&mut self, p: InkPoint) {
+  pub fn push(&mut self, mut p: InkPoint) {
+    p.elide_default_factor();
+    self.push_channels(p);
+  }
+
+  fn push_channels(&mut self, p: InkPoint) {
     let prev_len = self.xy.len();
     self.xy.push([p.x, p.y]);
     let cap = self.xy.capacity();
@@ -280,7 +298,8 @@ impl StrokePoints {
     }
   }
 
-  pub fn set(&mut self, i: usize, p: InkPoint) {
+  pub fn set(&mut self, i: usize, mut p: InkPoint) {
+    p.elide_default_factor();
     assert!(i < self.xy.len(), "index {i} out of bounds for len {}", self.xy.len());
     let len = self.xy.len();
     self.xy[i] = [p.x, p.y];
@@ -322,10 +341,17 @@ impl StrokePoints {
     if self.extras.is_some() || p.width_factor.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some()
     {
       let ex = self.extras.get_or_insert_with(Default::default);
+      let removing = p.width_factor.is_none() && ex.width_factor.as_ref().is_some_and(|v| v[i].is_some());
       set_opt(&mut ex.width_factor, i, p.width_factor, len);
+      if removing && ex.width_factor.as_ref().is_some_and(|v| v.iter().all(Option::is_none)) {
+        ex.width_factor = None;
+      }
       set_opt(&mut ex.tilt, i, p.tilt, len);
       set_opt(&mut ex.azimuth, i, p.azimuth, len);
       set_opt(&mut ex.t_ms, i, p.t_ms, len);
+      if ex.is_empty() {
+        self.extras = None;
+      }
     }
   }
 
@@ -388,8 +414,12 @@ impl StrokePoints {
         }
       }
       if let Some(v) = &mut ex.width_factor {
-        for f in v.iter_mut().flatten() {
-          *f = quant::factor_value(quant::factor(*f));
+        for (i, factor) in v.iter_mut().enumerate() {
+          if let Some(f) = factor {
+            let pressure = packed_pressure_at(self.pressure.as_deref(), i);
+            let value = quant::factor_value(quant::factor(*f));
+            *factor = (value != legacy_factor(pressure)).then_some(value);
+          }
         }
         if v.iter().all(Option::is_none) {
           ex.width_factor = None;
@@ -672,7 +702,25 @@ pub struct InkPoint {
   pub t_ms: Option<u32>,
 }
 
+// Frozen storage default, independent of the current pen response.
+fn legacy_factor(pressure: Option<f32>) -> f32 {
+  const LEGACY_FLOOR: f32 = 0.25;
+  const LEGACY_PEAK: f32 = 1.75;
+  match pressure {
+    Some(p) if p.is_finite() => LEGACY_FLOOR + (LEGACY_PEAK - LEGACY_FLOOR) * p.clamp(0., 1.),
+    _ => 1.,
+  }
+}
+
 impl InkPoint {
+  pub fn factor(&self) -> f32 {
+    self.width_factor.unwrap_or_else(|| legacy_factor(self.pressure))
+  }
+
+  fn elide_default_factor(&mut self) {
+    self.width_factor = self.width_factor.filter(|&f| f != legacy_factor(self.pressure));
+  }
+
   pub fn new(x: f32, y: f32) -> Self {
     Self {
       x,
@@ -691,8 +739,8 @@ impl InkPoint {
   }
 
   /// This point on the fixed-point grid of [`quant`]: coordinates in steps of 1/256 pt, pressure in 1/16384,
-  /// factors in 1/32768, angles in 1/4096 rad, each clamped to its range, NaN as 0. Idempotent. Ink entering the model (importers, the
-  /// store) is canonical, so it survives the store's compact encoding exactly.
+  /// factors in 1/32768, angles in 1/4096 rad, each clamped to its range, NaN as 0. Idempotent.
+  /// Ink entering the model (importers, the store) is canonical, so it survives the store's compact encoding exactly.
   pub fn canonical(self) -> Self {
     Self {
       x: quant::coord_value(quant::coord(self.x)),
@@ -812,6 +860,15 @@ pub mod packed {
 
   // Reserved legacy flags. A cut immediately before the extra channel must fail too.
   const WITH_FACTORS: u8 = 3;
+
+  /// Preserve explicit channels when re-encoding a decoded slice, including redundant factors from older writers.
+  pub fn encode_slice(points: &[super::InkPoint]) -> Vec<u8> {
+    let mut stored = StrokePoints::with_capacity(points.len());
+    for &p in points {
+      stored.push_channels(p);
+    }
+    encode_raw(&stored)
+  }
 
   pub fn encode_raw(points: &StrokePoints) -> Vec<u8> {
     let mut out = encode_base(points);
@@ -1253,7 +1310,14 @@ mod tests {
       };
       let c = p.canonical();
       assert_eq!(c.canonical(), c, "{p:?}");
-      for v in [c.x, c.y, c.pressure.unwrap(), c.tilt.unwrap(), c.azimuth.unwrap()] {
+      for v in [
+        c.x,
+        c.y,
+        c.pressure.unwrap(),
+        c.width_factor.unwrap(),
+        c.tilt.unwrap(),
+        c.azimuth.unwrap(),
+      ] {
         assert!(v.is_finite() && v.to_bits() != (-0.0f32).to_bits(), "{p:?} -> {c:?}");
       }
       assert_eq!(quant::coord_value(quant::coord(c.x)), c.x);
@@ -1357,6 +1421,41 @@ mod tests {
     let none = StrokePoints::from(vec![InkPoint::new(1.0, 2.0)]);
     assert_eq!(cleared, none);
     assert!(!cleared.has_pressure());
+  }
+
+  #[test]
+  fn redundant_factors_need_no_extra_storage() {
+    let mut pts = StrokePoints::default();
+    let mut p = InkPoint::with_pressure(1., 2., 0.25);
+    p.width_factor = Some(0.625);
+    pts.push(p);
+    pts.push(InkPoint {
+      width_factor: Some(1.),
+      ..InkPoint::default()
+    });
+    assert!(pts.extras.is_none());
+    pts.set(
+      0,
+      InkPoint {
+        width_factor: Some(2.),
+        ..p
+      },
+    );
+    assert_eq!(pts.factor_at(0), 2.);
+    assert_eq!(pts.factor_at(1), 1.);
+    pts.set(0, p);
+    assert_eq!(pts.factor_at(0), 0.625);
+    assert!(pts.extras.is_none());
+    pts.set(
+      0,
+      InkPoint {
+        width_factor: Some(0.625001),
+        ..p
+      },
+    );
+    assert!(pts.extras.is_some());
+    pts.canonicalize();
+    assert!(pts.extras.is_none());
   }
 
   #[test]

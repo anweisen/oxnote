@@ -50,7 +50,7 @@ pub fn decode_points(s: &str) -> Result<StrokePoints, PointsError> {
 }
 
 pub fn encode(points: &[InkPoint]) -> String {
-  encode_points(&StrokePoints::from(points))
+  base64_encode(&packed::encode_slice(points))
 }
 
 pub fn decode(s: &str) -> Result<Vec<InkPoint>, PointsError> {
@@ -208,6 +208,7 @@ mod tests {
   fn mixed_width_factors() {
     for factors in [
       [None, None, None],
+      [Some(1.), None, Some(1.)],
       [Some(0.), Some(1.23456), Some(4.)],
       [Some(3.21), None, Some(0.25)],
     ] {

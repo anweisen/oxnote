@@ -10,14 +10,17 @@ fn build(style: InkStyle, kind: PointerKind, events: &[Vec<Sample>]) -> serde_js
     b.push(e);
   }
   let stroke = b.finish(StrokeId::new()).unwrap();
+  let mut factors = Vec::new();
+  oxnote_core::ink::packed::append_factors(&stroke.points, &mut factors);
+  assert!(factors.is_empty());
   for p in stroke.points.iter() {
-    assert_eq!(p.width_factor, p.pressure.map(oxnote_ink::pressure_width));
+    assert_eq!(
+      oxnote_ink::point_factor(&p),
+      p.pressure.map_or(1., oxnote_ink::pressure_width)
+    );
+    assert_eq!(p.width_factor, None);
   }
   let mut v = serde_json::to_value(stroke).unwrap();
-  // Check the new channel above and compare all original channels with the pre-M15 snapshots.
-  for p in v["points"].as_array_mut().unwrap() {
-    p.as_object_mut().unwrap().remove("width_factor");
-  }
   v.as_object_mut().unwrap().remove("id");
   v
 }

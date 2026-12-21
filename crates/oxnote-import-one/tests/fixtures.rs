@@ -700,8 +700,15 @@ fn handwriting_has_pressure() {
   assert_eq!(all.len(), 62);
   let with: Vec<_> = all.iter().filter(|s| s.points.pressure_at(0).is_some()).collect();
   for s in &all {
+    let mut factors = Vec::new();
+    oxnote_core::ink::packed::append_factors(&s.points, &mut factors);
+    assert!(factors.is_empty());
     for p in s.points.iter() {
-      assert_eq!(p.width_factor, p.pressure.map(|v| 0.25 + 1.5 * v));
+      assert_eq!(
+        oxnote_ink::point_factor(&p),
+        p.pressure.map_or(1., oxnote_ink::pressure_width)
+      );
+      assert_eq!(p.width_factor, None);
     }
   }
   assert_eq!(with.len(), 61, "pressure on {} strokes", with.len());

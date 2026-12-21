@@ -88,8 +88,7 @@ fn same_drawn_points(a: &StrokePoints, b: &StrokePoints) -> bool {
       .iter()
       .zip(b.xy())
       .all(|(p, q)| p[0].to_bits() == q[0].to_bits() && p[1].to_bits() == q[1].to_bits())
-    && (0..a.len())
-      .all(|i| a.get(i).as_ref().map(oxnote_ink::point_factor) == b.get(i).as_ref().map(oxnote_ink::point_factor))
+    && (0..a.len()).all(|i| a.factor_at(i) == b.factor_at(i))
 }
 
 trait WithoutPoints {

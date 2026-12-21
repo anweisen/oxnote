@@ -63,7 +63,8 @@ impl Sample {
     self
   }
 
-  pub(crate) fn point(&self, t0: u32) -> InkPoint {
+  /// Resolve the pen response and record time relative to the stroke start.
+  pub fn point(&self, t0: u32) -> InkPoint {
     InkPoint {
       x: self.x,
       y: self.y,
