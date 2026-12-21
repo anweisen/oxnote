@@ -1,12 +1,13 @@
 use std::fmt::Write;
 
 use oxnote_core::{InkContent, InkTool, Stroke};
+use oxnote_ink::{max_radius, radius};
 
 /// Render ink as a standalone SVG. Coordinates stay in points; the SVG is sized to the ink's extent plus the
 /// largest stroke width so round caps are not clipped.
 pub fn ink_svg(ink: &InkContent) -> String {
   let bounds = ink.bounds().unwrap_or_default();
-  let pad = ink.strokes.iter().map(|s| s.width).fold(0.0f32, f32::max) / 2.0;
+  let pad = ink_pad(ink);
   let (x, y) = (bounds.origin.x - pad, bounds.origin.y - pad);
   let (w, h) = (bounds.size.width + 2.0 * pad, bounds.size.height + 2.0 * pad);
   let mut out = format!(
@@ -29,8 +30,13 @@ pub fn ink_svg(ink: &InkContent) -> String {
   out
 }
 
-/// Without pressure a stroke is one path; with pressure every segment is its own line whose width follows the
-/// average pressure of its two endpoints.
+/// Margin around the ink's points in [`ink_svg`], so round caps of the widest stroke are not clipped.
+pub(crate) fn ink_pad(ink: &InkContent) -> f32 {
+  ink.strokes.iter().map(max_radius).fold(0.0, f32::max)
+}
+
+/// Without pressure a stroke is one path (a dot drawn as wide as the canvas draws it); with pressure every segment
+/// is its own line whose width follows the average pressure of its two endpoints through [`radius`].
 fn stroke_svg(stroke: &Stroke, out: &mut String) {
   let color = stroke.color.hex_rgb();
   let opacity = stroke.color.opacity();
@@ -57,14 +63,14 @@ fn stroke_svg(stroke: &Stroke, out: &mut String) {
     let _ = write!(
       out,
       r#"<path d="{d}" stroke="{color}" stroke-width="{}"{opacity_attr}{cap}/>"#,
-      num(stroke.width)
+      num(2.0 * max_radius(stroke))
     );
     return;
   }
   let _ = write!(out, r#"<g stroke="{color}"{opacity_attr}{cap}>"#);
   let xy = pts.xy();
   for i in 0..xy.len() - 1 {
-    let pressure = (pts.pressure_at(i).unwrap_or(1.0) + pts.pressure_at(i + 1).unwrap_or(1.0)) / 2.0;
+    let width = radius(stroke.width, pts.pressure_at(i)) + radius(stroke.width, pts.pressure_at(i + 1));
     let _ = write!(
       out,
       r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke-width="{}"/>"#,
@@ -72,7 +78,7 @@ fn stroke_svg(stroke: &Stroke, out: &mut String) {
       num(xy[i][1]),
       num(xy[i + 1][0]),
       num(xy[i + 1][1]),
-      num((stroke.width * pressure).max(0.1))
+      num(width.max(0.1))
     );
   }
   out.push_str("</g>");
@@ -137,8 +143,9 @@ mod tests {
       )],
     };
     let svg = ink_svg(&ink);
-    assert!(svg.contains(r#"stroke-width="0.6""#), "{svg}");
+    // the shared pressure curve (oxnote_ink::radius) at the mean pressure of each segment, 0.3 and 0.7
     assert!(svg.contains(r#"stroke-width="1.4""#), "{svg}");
+    assert!(svg.contains(r#"stroke-width="2.6""#), "{svg}");
     assert_eq!(svg.matches("<line").count(), 2);
   }
 
@@ -156,5 +163,18 @@ mod tests {
     assert!(hl_pos < pen_pos);
     assert!(svg.contains(r#"stroke-opacity="0.5""#));
     assert!(svg.contains("l0 0"));
+  }
+
+  #[test]
+  fn pressure_dot_follows_the_curve() {
+    let ink = InkContent {
+      strokes: vec![stroke(vec![InkPoint::with_pressure(1.0, 1.0, 0.75)], InkTool::Pen)],
+    };
+    let svg = ink_svg(&ink);
+    assert!(svg.contains(r##"l0 0" stroke="#0000ff" stroke-width="2.75""##), "{svg}");
+    assert!(
+      svg.contains(r#"viewBox="-0.38 -0.38 2.75 2.75""#),
+      "round caps fit: {svg}"
+    );
   }
 }

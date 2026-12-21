@@ -44,7 +44,40 @@ factor; P2 has non-uniformly scaled containers (x about 0.5, y 1.0). Expected: w
 
 ### M15-3 Pressure curve and dot size like OneNote
 
-Status: open. Split off M9-3 (pressure curve) and M9-5 (dot size) on 2026-12-07.
+Status: done (2026-12-21), Windows look pending (Task 10: ramps, dots and thin ink at 30 % and 50 % side by side with
+OneNote). Split off M9-3 (pressure curve) and M9-5 (dot size) on 2026-12-07.
+
+Measured (oracle W1-W3, OneNote on Windows; raw captures on the laptop): OneNote draws a point
+`nominal width x (0.25 + 1.5 p)` wide, linear in pressure (p 0.5 is the nominal width). 400 % captures of 18 strokes
+(5.333 px/pt), 55 k columns aligned to the decoded points (alignment error 0.2 px):
+
+| Pen (nominal) | Fit | rms |
+|---|---|---|
+| 9.921258 pt | 0.2452 + 1.5003 p | 0.0019 |
+| 1.417323 pt | 0.2178 + 1.4998 p | 0.013 |
+
+Both offsets carry the same -0.25 px edge bias of the measurement, so floor 0.25. Median OneNote width / nominal
+(wide pen), the `radius_matches_oracle` cases (within 2 %): p 0.130 -> 0.440, 0.227 -> 0.586, 0.317 -> 0.721,
+0.424 -> 0.882, 0.544 -> 1.061, 0.656 -> 1.228, 0.750 -> 1.371; measured p 0.11-0.75, above that extrapolated.
+Pressure-free ink is nominal width (4.008 pt for a 4 pt pen in the PDF export). The old `0.2 + 0.8 p` drew 58-63 %
+of OneNote's width at p 0.3-0.75: the "imported ink too thin" report. Dots (W2, 61 dots, 0.709 and 9.921 pt pens)
+follow the same curve at their peak pressure (median error -0.03 to -0.21 pt); oxnote never enlarged dots, the old
+curve made wide dots 0.70-0.75 of OneNote's size, and thin dots (0.93-0.96) are under 1 px at 100 %, drawn with the
+canvas's 1 px minimum and faded alpha. Live ink (W3) records pressure correctly (p 0.02-0.60); a trial build with the
+new curve looked "similar to OneNote", so the live mapping in `host/child.rs` is unchanged. Edge blending: no
+difference recorded in the M9 Windows side by side, sRGB vs linear not needed.
+
+Done: `oxnote_ink::radius` uses `PRESSURE_FLOOR` 0.25 and `PRESSURE_PEAK` 1.75 (gamma 1, so no exponent; no separate
+dot scale, a dot is `2 * radius`); canvas (desktop, web, wet ink, all detail levels), hit testing, the stroke index and
+the SVG/HTML export all go through it, and margins around ink (SVG padding, editor block estimate and selection
+frame) use `oxnote_ink::max_radius`, since hard pressure is now wider than the nominal width. Tests
+`radius_matches_oracle`, `radius_monotone_and_finite`, `dot_hit_follows_the_pressure_curve`, `dot_matches_oracle`,
+`selection_bounds_cover_hard_pressure`, SVG `pressure_dot_follows_the_curve`. Goldens `ink`, `pressure_ramp`,
+`anchored_zoomed`, `lifted_selection`, `pdf_tiles`, `coarse_full_page`, `coarse_top` re-blessed (only ink grew);
+`coarse_top` vs full detail max channel difference 57 -> 86 (bound 64 -> 96, wider opaque ink). Intel iGPU
+`bench -- --synthetic-large`: full page 3.56 / 4.14 ms, zoom 100 % 2.56 / 2.65 ms, fit-to-curve full page 4.86 / 5.52 ms
+and zoom 100 % 4.52 / 4.34 ms (mean / p95; the old curve on the same run 4.94 and 4.45 ms), within budget.
+
 
 Problem: the width curve (`0.2 + 0.8 p`, one function in `oxnote-ink` since M9) is a guess, and a single-point stroke
 (a dot) is drawn larger than OneNote's. Expected: one curve (floor, gamma) shared by live and imported ink on every

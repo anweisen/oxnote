@@ -14,4 +14,4 @@ pub use curve::{CURVE_TOLERANCE_PT, MAX_SUBDIVISIONS, catmull_rom};
 pub use hit::{lasso_selects, point_in_polygon, stroke_hits_point, stroke_hits_segment};
 pub use index::StrokeIndex;
 pub use sample::{PointerKind, Sample};
-pub use style::{InkStyle, MIN_PRESSURE_WIDTH, radius};
+pub use style::{InkStyle, PRESSURE_FLOOR, PRESSURE_PEAK, max_radius, radius};

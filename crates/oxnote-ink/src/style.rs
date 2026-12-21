@@ -1,17 +1,28 @@
-use oxnote_core::{Color, InkTool};
+use oxnote_core::{Color, InkTool, Stroke};
 use serde::{Deserialize, Serialize};
 
-/// Width factor at pressure 0; pressure 1 draws the nominal width.
-pub const MIN_PRESSURE_WIDTH: f32 = 0.2;
+/// Width factor at pressure 0. With [`PRESSURE_PEAK`] measured from OneNote (M15-3): OneNote draws a point
+/// `width * (0.25 + 1.5 p)` wide, linear in pressure, so p 0.5 is the nominal width.
+pub const PRESSURE_FLOOR: f32 = 0.25;
+/// Width factor at pressure 1.
+pub const PRESSURE_PEAK: f32 = 1.75;
 
 /// Radius of a stroke of nominal `width` at a point with `pressure`. The canvas draws with it and hit testing uses it,
-/// so hits match what is drawn.
+/// so hits match what is drawn; a dot (one point) uses it too, like in OneNote.
 pub fn radius(width: f32, pressure: Option<f32>) -> f32 {
   let factor = match pressure {
-    Some(p) if p.is_finite() => MIN_PRESSURE_WIDTH + (1.0 - MIN_PRESSURE_WIDTH) * p.clamp(0.0, 1.0),
+    Some(p) if p.is_finite() => PRESSURE_FLOOR + (PRESSURE_PEAK - PRESSURE_FLOOR) * p.clamp(0.0, 1.0),
     _ => 1.0,
   };
   (width.max(0.0) * 0.5 * factor).max(0.01)
+}
+
+/// Widest radius `stroke` is drawn with, for margins around its points: up to [`PRESSURE_PEAK`] times half the nominal
+/// width, so not `width / 2`.
+pub fn max_radius(stroke: &Stroke) -> f32 {
+  (0..stroke.points.len())
+    .map(|i| radius(stroke.width, stroke.points.pressure_at(i)))
+    .fold(0.0, f32::max)
 }
 
 /// Tool, colour and nominal width of new strokes.
@@ -19,7 +30,7 @@ pub fn radius(width: f32, pressure: Option<f32>) -> f32 {
 pub struct InkStyle {
   pub tool: InkTool,
   pub color: Color,
-  /// Points at pressure 1.
+  /// Nominal width in points: drawn without pressure and at pressure 0.5.
   pub width: f32,
 }
 
@@ -69,15 +80,36 @@ mod tests {
   use super::*;
 
   #[test]
-  fn radius_is_finite_and_increasing_in_pressure() {
+  fn radius_monotone_and_finite() {
     let radii: Vec<f32> = [0.0, 0.1, 0.25, 0.5, 0.75, 1.0]
       .iter()
       .map(|&p| radius(4.0, Some(p)))
       .collect();
     assert!(radii.iter().all(|r| r.is_finite() && *r > 0.0), "{radii:?}");
     assert!(radii.windows(2).all(|w| w[0] < w[1]), "not increasing: {radii:?}");
-    assert!((radii[0] - 2.0 * MIN_PRESSURE_WIDTH).abs() < 1e-6);
-    assert!((radii[5] - 2.0).abs() < 1e-6);
+    assert!((radii[0] - 2.0 * PRESSURE_FLOOR).abs() < 1e-6);
+    assert!((radii[5] - 2.0 * PRESSURE_PEAK).abs() < 1e-6);
     assert_eq!(radius(4.0, None), 2.0, "no pressure draws the nominal width");
+  }
+
+  /// Median OneNote width / nominal width per pressure, measured at 400 % with a 9.92 pt pen (M15-3, oracle W1).
+  #[test]
+  fn radius_matches_oracle() {
+    let measured = [
+      (0.130, 0.440),
+      (0.227, 0.586),
+      (0.317, 0.721),
+      (0.424, 0.882),
+      (0.544, 1.061),
+      (0.656, 1.228),
+      (0.750, 1.371),
+    ];
+    let width = 9.921258;
+    for (p, ratio) in measured {
+      let got = radius(width, Some(p)) * 2.0 / width;
+      assert!((got / ratio - 1.0).abs() < 0.02, "p {p}: {got} vs OneNote {ratio}");
+    }
+    // pressure-free ink is drawn at the nominal width (4.008 pt for a 4 pt pen in OneNote's PDF export)
+    assert_eq!(radius(4.0, None) * 2.0, 4.0);
   }
 }

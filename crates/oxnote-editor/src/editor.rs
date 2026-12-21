@@ -1249,7 +1249,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       };
       for s in ink.strokes.iter().filter(|s| ids.contains(&s.id)) {
         let Some(r) = s.bounds() else { continue };
-        let m = s.width / 2.0;
+        let m = oxnote_ink::max_radius(s);
         add(Rect::new(
           r.origin.x + origin.x - m,
           r.origin.y + origin.y - m,

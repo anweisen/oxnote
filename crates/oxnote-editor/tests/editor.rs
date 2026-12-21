@@ -1268,3 +1268,18 @@ fn undo_redo_across_evicted_page() {
   assert!(reopened.cache_warm());
   assert_eq!(reopened.notebook(), store.notebook());
 }
+
+/// Hard pressure draws wider than the nominal width (M15-3): the selection frame includes it.
+#[test]
+fn selection_bounds_cover_hard_pressure() {
+  let mut ed = editor();
+  let s = |x: f32, t: u32| Sample::with_pressure(x, 10.0, 1.0, t);
+  ed.pointer_down(PointerKind::Pen, s(10.0, 0)).unwrap();
+  ed.pointer_move(&[s(20.0, 4), s(30.0, 8), s(40.0, 12)]).unwrap();
+  ed.pointer_up().unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(0.0, 0.0, 50.0, 20.0));
+  let r = ed.selection_bounds().unwrap().unwrap();
+  let drawn = oxnote_ink::InkStyle::pen().width * oxnote_ink::PRESSURE_PEAK;
+  assert!((r.size.height - drawn).abs() < 0.01, "{r:?}, drawn {drawn} pt wide");
+}

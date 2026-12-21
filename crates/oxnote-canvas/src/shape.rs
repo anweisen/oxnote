@@ -209,7 +209,7 @@ pub fn expand_points(stroke: &Stroke, points: &[InkPoint], offset: Point, out: &
 mod tests {
   use super::*;
   use oxnote_core::StrokeId;
-  use oxnote_ink::MIN_PRESSURE_WIDTH;
+  use oxnote_ink::{PRESSURE_FLOOR, PRESSURE_PEAK};
 
   fn stroke(tool: InkTool, points: Vec<InkPoint>) -> Stroke {
     Stroke {
@@ -237,8 +237,8 @@ mod tests {
     assert_eq!(out.len(), 2);
     assert_eq!(out[0].a, [100.0, 200.0]);
     assert_eq!(out[0].b, [110.0, 200.0]);
-    assert!((out[0].ra - 2.0 * MIN_PRESSURE_WIDTH).abs() < 1e-6);
-    assert!((out[0].rb - 2.0).abs() < 1e-6);
+    assert!((out[0].ra - 2.0 * PRESSURE_FLOOR).abs() < 1e-6);
+    assert!((out[0].rb - 2.0 * PRESSURE_PEAK).abs() < 1e-6);
     assert!((out[1].rb - 2.0).abs() < 1e-6, "no pressure draws the nominal width");
     assert_eq!(out[0].color, [1.0, 0.0, 0.0, 1.0]);
   }
@@ -262,6 +262,24 @@ mod tests {
       &mut out,
     );
     assert_eq!(out.len(), 1);
+  }
+
+  /// Oracle W2: OneNote's dots follow the stroke curve, diameter = width x (0.25 + 1.5 p), here at the median peak
+  /// pressures of light and heavy dots with a thin and a wide pen.
+  #[test]
+  fn dot_matches_oracle() {
+    for (width, p) in [(0.709, 0.167), (0.709, 0.549), (9.921, 0.124), (9.921, 0.327)] {
+      let mut s = stroke(InkTool::Pen, vec![InkPoint::with_pressure(1.0, 1.0, p)]);
+      s.width = width;
+      let mut out = Vec::new();
+      expand_stroke(&s, Point::ZERO, &mut out);
+      let want = width * (0.25 + 1.5 * p);
+      assert!(
+        (out[0].ra * 2.0 / want - 1.0).abs() < 0.02,
+        "{width} pt, p {p}: {}",
+        out[0].ra * 2.0
+      );
+    }
   }
 
   #[test]

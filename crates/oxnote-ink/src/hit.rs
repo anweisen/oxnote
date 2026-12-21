@@ -125,6 +125,7 @@ pub fn lasso_selects(polygon: &[Point], stroke: &Stroke, origin: Point) -> bool 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use oxnote_core::{Color, InkPoint, InkTool, StrokeId};
 
   #[test]
   fn segment_distances() {
@@ -146,5 +147,21 @@ mod tests {
     assert!(point_in_polygon(&sq, Point::new(5.0, 5.0)));
     assert!(!point_in_polygon(&sq, Point::new(15.0, 5.0)));
     assert!(!point_in_polygon(&[], Point::new(0.0, 0.0)));
+  }
+
+  /// A dot is hit where it is drawn: its radius follows the pressure curve like a segment's (M15-3).
+  #[test]
+  fn dot_hit_follows_the_pressure_curve() {
+    let dot = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 4.0,
+      fit_to_curve: false,
+      points: vec![InkPoint::with_pressure(0.0, 0.0, 0.75)].into(),
+    };
+    // OneNote draws it 4 pt x 1.375 = 5.5 pt wide
+    assert!(stroke_hits_point(&dot, Point::ZERO, Point::new(2.7, 0.0), 0.0));
+    assert!(!stroke_hits_point(&dot, Point::ZERO, Point::new(2.8, 0.0), 0.0));
   }
 }

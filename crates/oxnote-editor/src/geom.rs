@@ -46,7 +46,7 @@ pub fn estimate(block: &Block, origin: Point) -> Rect {
   match &block.content {
     BlockContent::Ink(ink) => match ink.bounds() {
       Some(r) => {
-        let m = ink.strokes.iter().map(|s| s.width).fold(0.0, f32::max) / 2.0;
+        let m = ink.strokes.iter().map(oxnote_ink::max_radius).fold(0.0, f32::max);
         Rect::new(
           r.origin.x + origin.x - m,
           r.origin.y + origin.y - m,
@@ -81,4 +81,31 @@ pub fn estimate(block: &Block, origin: Point) -> Rect {
 
 pub fn contains(r: &Rect, p: Point) -> bool {
   p.x >= r.origin.x && p.x <= r.right() && p.y >= r.origin.y && p.y <= r.bottom()
+}
+
+#[cfg(test)]
+mod tests {
+  use oxnote_core::{InkContent, InkPoint, InkTool, Stroke, StrokeId};
+
+  use super::*;
+
+  #[test]
+  fn ink_estimate_covers_hard_pressure() {
+    let stroke = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: oxnote_core::Color::BLACK,
+      width: 2.0,
+      fit_to_curve: false,
+      points: vec![
+        InkPoint::with_pressure(0.0, 0.0, 1.0),
+        InkPoint::with_pressure(10.0, 0.0, 1.0),
+      ]
+      .into(),
+    };
+    let block = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![stroke] }));
+    let r = estimate(&block, Point::new(5.0, 5.0));
+    // drawn 2 pt x 1.75 = 3.5 pt wide
+    assert_eq!((r.origin.y, r.size.height), (3.25, 3.5));
+  }
 }

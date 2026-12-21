@@ -6,7 +6,7 @@ use oxnote_core::{
   Point, TextItem, TextRun,
 };
 
-use crate::svg::{ink_svg, num};
+use crate::svg::{ink_pad, ink_svg, num};
 use crate::{IndexEntry, absolute_positions, url_path};
 
 /// The canvas size above is an estimate (text height is unknown without layout); with scripts enabled, fit it to the
@@ -228,7 +228,7 @@ impl Renderer<'_> {
   fn ink(&self, ink: &InkContent) -> String {
     // the SVG's viewBox starts at the padded bounds, so shift it back to keep strokes at their block offsets
     let b = ink.bounds().unwrap_or_default();
-    let pad = ink.strokes.iter().map(|s| s.width).fold(0.0f32, f32::max) / 2.0;
+    let pad = ink_pad(ink);
     let svg = ink_svg(ink);
     format!(
       r#"<div style="margin-left:{}pt;margin-top:{}pt">{svg}</div>"#,
@@ -458,9 +458,11 @@ mod tests {
     // ink anchored to the PDF page at (0,200): (10,20) relative becomes (34,244) after the margin
     assert!(html.contains("left:34pt;top:244pt"), "{html}");
     assert!(
-      html.contains("<svg") && html.contains(r#"stroke-width="1.5""#),
+      html.contains("<svg") && html.contains(r#"stroke-width="2.75""#),
       "{html}"
     );
+    // shifted back by the SVG's padding, the radius of the hardest point (p 1: 1.75 x half of 2 pt)
+    assert!(html.contains("margin-left:-1.75pt;margin-top:-1.75pt"), "{html}");
     assert!(
       html.contains(&format!("{}.pdf#page=2", ContentHash::of(b"%PDF").hex())),
       "{html}"

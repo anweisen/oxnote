@@ -40,7 +40,7 @@ path.
 - Thinning (`thin`): Douglas-Peucker over position (0.1 pt = 0.035 mm), pressure (0.01) and tilt/azimuth
   (0.02 rad); a straight run with constant pressure keeps its two ends. Then `InkPoint::canonical` and dropping of
   points that became equal on the grid.
-- Hit testing uses the canvas's radius rule (`radius(width, pressure)`, 0.2 to 1.0 of half the nominal width),
+- Hit testing uses the canvas's radius rule (`radius(width, pressure)`, 0.25 to 1.75 of half the nominal width, OneNote's curve since M15-3),
   interpolated along the segment at the closest point; an eraser sample is a capsule from the previous sample to the
   current one, so fast swipes do not skip strokes.
 - `StrokeIndex<K>`: a uniform 16 pt grid of segments, generic over the key, so the editor keeps one index per page
