@@ -928,9 +928,12 @@ impl Viewer {
         let now = self.nav_ms();
         self.nav.wheel_zoom(&mut self.view, l.y / LINES_PER_NOTCH, anchor, now);
       }
-      _ if ctrl => self
-        .nav
-        .zoom_by(&mut self.view, (f32::from(d.y) / ZOOM_PX).exp(), anchor),
+      _ if ctrl => {
+        let now = self.nav_ms();
+        self
+          .nav
+          .pinch_zoom(&mut self.view, (f32::from(d.y) / ZOOM_PX).exp(), anchor, now);
+      }
       _ => {
         if shift && d.x == px(0.0) {
           d = point(d.y, px(0.0));

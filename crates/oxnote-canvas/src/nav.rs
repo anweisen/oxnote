@@ -13,6 +13,10 @@ pub const ZOOM_PER_NOTCH: f32 = 1.2;
 pub const NOTCH_PX: f32 = 120.0;
 /// `NOTCH_PX / ln(ZOOM_PER_NOTCH)`, so one notch of precise wheel delta scales by `ZOOM_PER_NOTCH`.
 pub const ZOOM_PX: f32 = (NOTCH_PX as f64 / 0.182_321_556_793_954_6) as f32;
+/// Time constant with which [`Navigator::pinch_zoom`] follows the fingers.
+const PINCH_FOLLOW_MS: f64 = 45.0;
+/// Distance to the target (as a logarithm of the zoom) at which it is reached.
+const PINCH_DONE: f32 = 1e-3;
 /// Wheel lines of one notch.
 pub const LINES_PER_NOTCH: f32 = 3.0;
 /// Pixels of a browser's pinch wheel event (`deltaY` with Ctrl not held) per factor e.
@@ -105,6 +109,8 @@ struct ZoomAnim {
   target: f32,
   start_ms: f64,
   anchor_px: Point,
+  /// Follows the target (a pinch) instead of easing to it from `from`; `start_ms` is then the last step.
+  follow: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +201,24 @@ impl Navigator {
       target,
       start_ms: now_ms,
       anchor_px: at_px,
+      follow: false,
+    });
+  }
+
+  /// Zooms by `factor`, gliding after the pinch: touchpads whose pinches arrive as wheel messages send them in uneven
+  /// steps, which show as jumps when applied as they come.
+  pub fn pinch_zoom(&mut self, view: &mut View, factor: f32, at_px: Point, now_ms: f64) {
+    if self.reduced_motion || !factor.is_finite() || factor <= 0.0 {
+      return self.zoom_by(view, factor, at_px);
+    }
+    self.stop_fling();
+    let base = self.zoom.map_or(view.zoom, |a| a.target);
+    self.zoom = Some(ZoomAnim {
+      from: view.zoom,
+      target: (base * factor).clamp(MIN_ZOOM, MAX_ZOOM),
+      start_ms: self.zoom.filter(|a| a.follow).map_or(now_ms, |a| a.start_ms),
+      anchor_px: at_px,
+      follow: true,
     });
   }
 
@@ -257,6 +281,21 @@ impl Navigator {
   }
 
   pub fn step(&mut self, view: &mut View, now_ms: f64) -> bool {
+    if let Some(anim) = &mut self.zoom
+      && anim.follow
+    {
+      let dt = (now_ms - anim.start_ms).max(0.0);
+      anim.start_ms = now_ms;
+      let left = (anim.target / view.zoom).ln() * (-dt / PINCH_FOLLOW_MS).exp() as f32;
+      let (target, at) = (anim.target, anim.anchor_px);
+      let done = left.abs() < PINCH_DONE || !left.is_finite();
+      if done {
+        self.zoom = None;
+      }
+      zoom_to(view, if done { target } else { target * (-left).exp() }, at);
+      clamp(view, self.content);
+      return !done;
+    }
     if let Some(anim) = self.zoom {
       let s = if self.reduced_motion {
         1.0
@@ -512,6 +551,46 @@ mod tests {
         break;
       }
     }
+  }
+
+  #[test]
+  fn an_uneven_pinch_zooms_evenly() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    let (start, at) = (view.zoom, Point::new(300.0, 200.0));
+    let page = view.to_page(at);
+    // every third frame a step of 1.12, as wheel messages of a touchpad arrive
+    let (mut last, mut ratios) = (view.zoom, Vec::new());
+    for frame in 0..40 {
+      let now = f64::from(frame) * 16.0;
+      if frame % 3 == 0 && frame < 30 {
+        nav.pinch_zoom(&mut view, 1.12, at, now);
+      }
+      nav.step(&mut view, now);
+      ratios.push(view.zoom / last);
+      last = view.zoom;
+    }
+    let steady = &ratios[9..30];
+    let (min, max) = steady
+      .iter()
+      .fold((f32::MAX, 0.0f32), |(a, b), r| (a.min(*r), b.max(*r)));
+    assert!(
+      min > 1.015 && max < 1.065,
+      "no frame stands still or jumps: {min}..{max}"
+    );
+    for frame in 40..80 {
+      nav.step(&mut view, f64::from(frame) * 16.0);
+    }
+    assert!(
+      (view.zoom / (start * 1.12f32.powi(10)) - 1.0).abs() < 2e-3,
+      "{}",
+      view.zoom
+    );
+    assert!(!nav.animating(), "settled");
+    let moved = view.to_page(at);
+    assert!(
+      (moved.x - page.x).abs() < 0.1 && (moved.y - page.y).abs() < 0.1,
+      "around the fingers"
+    );
   }
 
   #[test]
