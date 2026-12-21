@@ -74,7 +74,13 @@ frame) use `oxnote_ink::max_radius`, since hard pressure is now wider than the n
 `radius_matches_oracle`, `radius_monotone_and_finite`, `dot_hit_follows_the_pressure_curve`, `dot_matches_oracle`,
 `selection_bounds_cover_hard_pressure`, SVG `pressure_dot_follows_the_curve`. Goldens `ink`, `pressure_ramp`,
 `anchored_zoomed`, `lifted_selection`, `pdf_tiles`, `coarse_full_page`, `coarse_top` re-blessed (only ink grew);
-`coarse_top` vs full detail max channel difference 57 -> 86 (bound 64 -> 96, wider opaque ink). Intel iGPU
+`coarse_top` vs full detail max channel difference 57 -> 86 (level 1 bound 64 -> 96, wider opaque ink; level 2 stays
+64). A point without pressure counts as `NOMINAL_PRESSURE` 0.5 (`drawn_pressure`) wherever pressure is interpolated
+(fit-to-curve, motion level), not as 1. Coarse levels 1 and 2 keep the drawn radius within their tolerance (half a
+pixel where used, like the centre line) by splitting spans on pressure, and a stroke collapsed to a dot keeps its
+hardest point (`coarse_levels_keep_width_peaks`, `coarse_dot_keeps_peak_width`,
+`motion_keeps_a_nominal_point_between_hard_ones`, `missing_pressure_interpolates_as_nominal`); same segment counts on
+the synthetic bench page. Intel iGPU
 `bench -- --synthetic-large`: full page 3.56 / 4.14 ms, zoom 100 % 2.56 / 2.65 ms, fit-to-curve full page 4.86 / 5.52 ms
 and zoom 100 % 4.52 / 4.34 ms (mean / p95; the old curve on the same run 4.94 and 4.45 ms), within budget.
 

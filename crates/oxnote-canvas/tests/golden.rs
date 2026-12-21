@@ -2312,8 +2312,9 @@ fn coarse_full_page_close_to_full_detail() {
     assert!(coarse != detailed, "{name}: the coarse level draws other segments");
     let (mean, max) = channel_diff(&coarse, &detailed);
     // the 0.5 px geometric error moves the edges of opaque ink, up to 128 per channel; with the OneNote pressure curve
-    // (M15-3) less of the ink is a faded hairline, so the measured max rose from 57 to 86
-    assert!(mean <= 1.0 && max <= 96, "{name}: mean {mean:.3}, max {max}");
+    // (M15-3) less of the ink is a faded hairline, so level 1's measured max rose from 57 to 86 (level 2: 53)
+    let max_bound = if level == 1 { 96 } else { 64 };
+    assert!(mean <= 1.0 && max <= max_bound, "{name}: mean {mean:.3}, max {max}");
     check_with(name, v.size_px, &coarse, DEFAULT);
   }
 }

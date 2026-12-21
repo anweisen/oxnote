@@ -6,14 +6,21 @@ use serde::{Deserialize, Serialize};
 pub const PRESSURE_FLOOR: f32 = 0.25;
 /// Width factor at pressure 1.
 pub const PRESSURE_PEAK: f32 = 1.75;
+/// The pressure drawn at the nominal width: what a point without pressure counts as wherever pressure is interpolated.
+pub const NOMINAL_PRESSURE: f32 = 0.5;
+
+/// The pressure `pressure` is drawn with: clamped to 0..1, [`NOMINAL_PRESSURE`] when missing or not finite.
+pub fn drawn_pressure(pressure: Option<f32>) -> f32 {
+  match pressure {
+    Some(p) if p.is_finite() => p.clamp(0.0, 1.0),
+    _ => NOMINAL_PRESSURE,
+  }
+}
 
 /// Radius of a stroke of nominal `width` at a point with `pressure`. The canvas draws with it and hit testing uses it,
 /// so hits match what is drawn; a dot (one point) uses it too, like in OneNote.
 pub fn radius(width: f32, pressure: Option<f32>) -> f32 {
-  let factor = match pressure {
-    Some(p) if p.is_finite() => PRESSURE_FLOOR + (PRESSURE_PEAK - PRESSURE_FLOOR) * p.clamp(0.0, 1.0),
-    _ => 1.0,
-  };
+  let factor = PRESSURE_FLOOR + (PRESSURE_PEAK - PRESSURE_FLOOR) * drawn_pressure(pressure);
   (width.max(0.0) * 0.5 * factor).max(0.01)
 }
 
@@ -90,6 +97,7 @@ mod tests {
     assert!((radii[0] - 2.0 * PRESSURE_FLOOR).abs() < 1e-6);
     assert!((radii[5] - 2.0 * PRESSURE_PEAK).abs() < 1e-6);
     assert_eq!(radius(4.0, None), 2.0, "no pressure draws the nominal width");
+    assert_eq!(radius(4.0, Some(NOMINAL_PRESSURE)), 2.0);
   }
 
   /// Median OneNote width / nominal width per pressure, measured at 400 % with a 9.92 pt pen (M15-3, oracle W1).

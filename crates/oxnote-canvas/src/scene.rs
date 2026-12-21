@@ -247,19 +247,22 @@ impl StrokeLevels {
       shape::expand_points(stroke, &simple[level], offset, &mut out[level]);
       crate::owners::link_strokes(&mut out[level]);
     }
+    // pressure changes the drawn width, which the coarse levels keep within their pixel budget too
+    let width = stroke.has_pressure().then_some(stroke.width);
     for level in 1..detail::MOTION_LEVEL {
       // each level from the one before: the same result bound, over far fewer points
       let [.., finer, coarse] = &mut simple[..=level] else {
         unreachable!()
       };
       if level == 1 {
-        detail::coarsen(&points, &points, 0.0, DETAIL_TOLERANCE_PT[0], coarse);
+        detail::coarsen(&points, &points, 0.0, DETAIL_TOLERANCE_PT[0], width, coarse);
       } else {
         detail::coarsen(
           &points,
           &finer[..],
           DETAIL_TOLERANCE_PT[level - 2],
           DETAIL_TOLERANCE_PT[level - 1],
+          width,
           coarse,
         );
       }

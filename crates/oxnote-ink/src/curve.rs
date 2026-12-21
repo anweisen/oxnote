@@ -97,12 +97,12 @@ fn segment_distance(q: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
   (q[0] - a[0] - t * dx).hypot(q[1] - a[1] - t * dy)
 }
 
-/// A missing pressure next to a present one counts as 1.0, as it draws.
+/// A missing pressure next to a present one counts as [`crate::NOMINAL_PRESSURE`], as it draws.
 fn lerp_pressure(a: Option<f32>, b: Option<f32>, t: f32) -> Option<f32> {
   if a.is_none() && b.is_none() {
     return None;
   }
-  let (a, b) = (a.unwrap_or(1.0), b.unwrap_or(1.0));
+  let (a, b) = (crate::drawn_pressure(a), crate::drawn_pressure(b));
   Some(a + (b - a) * t)
 }
 
@@ -360,11 +360,25 @@ mod tests {
       assert_eq!((p.tilt, p.azimuth), (None, None));
       last = (pr, t);
     }
+    // after pts[1] (p 1.0) towards pts[2] (no pressure, drawn at the nominal width, p 0.5)
     let tail = out.iter().skip_while(|p| !same(p, &pts[1])).nth(1).unwrap();
-    assert_eq!(
-      (tail.pressure, tail.t_ms),
-      (Some(1.0), None),
-      "a missing pressure counts as 1.0"
-    );
+    let pr = tail.pressure.unwrap();
+    assert!(pr > 0.5 && pr < 1.0 && tail.t_ms.is_none(), "{tail:?}");
+  }
+
+  /// A missing pressure draws the nominal width, so between it and p 0.5 (also nominal) the curve stays nominal.
+  #[test]
+  fn missing_pressure_interpolates_as_nominal() {
+    let pts = [
+      InkPoint::new(0.0, 0.0),
+      InkPoint::with_pressure(10.0, 10.0, 0.5),
+      InkPoint::new(20.0, 0.0),
+      InkPoint::new(30.0, 10.0),
+    ];
+    let out = curve(&pts);
+    assert!(out.len() > pts.len());
+    for p in &out {
+      assert_eq!(crate::radius(4.0, p.pressure), crate::radius(4.0, None), "{p:?}");
+    }
   }
 }

@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 
 use oxnote_core::{InkPoint, StrokePoints};
+use oxnote_ink::{PRESSURE_FLOOR, PRESSURE_PEAK, drawn_pressure};
 
 use crate::shape::StrokePolyline;
 
@@ -18,6 +19,8 @@ pub const MOTION_TOLERANCE_PT: f32 = MOTION_TOLERANCES[0];
 pub const LEVELS: usize = MOTION_LEVEL + 1;
 /// Largest on-screen deviation of a coarse level, in pixels.
 pub(crate) const MAX_ERROR_PX: f32 = 0.5;
+/// Largest pressure error of the motion level between kept points.
+const MOTION_PRESSURE_ERROR: f32 = 0.02;
 
 /// The coarsest level whose tolerance shows as at most half a pixel at `px_per_pt`; 0 (full detail) when none does.
 pub fn level_for(px_per_pt: f32) -> usize {
@@ -46,7 +49,7 @@ thread_local! {
 /// point needed so that no input point is farther than `tolerance` from the output polyline. Kept points keep their
 /// pressure.
 pub fn simplify(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>) {
-  coarsen(points, points, 0.0, tolerance, out);
+  coarsen(points, points, 0.0, tolerance, None, out);
 }
 
 pub(crate) trait PointList {
@@ -161,6 +164,7 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
   finer: &F,
   finer_tolerance: f32,
   tolerance: f32,
+  width: Option<f32>,
   out: &mut Vec<InkPoint>,
 ) {
   debug_assert!(finer_tolerance <= tolerance, "coarsen: the finer level is coarser");
@@ -169,16 +173,31 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
     return;
   }
   let first = points.get_point(0);
-  out.push(first);
   if points.all_within([first.x, first.y], tolerance * tolerance) {
+    // a dot as wide as the hardest point, which lies within the tolerance too
+    let hardest = |best: InkPoint, p: InkPoint| {
+      if drawn_pressure(p.pressure) > drawn_pressure(best.pressure) {
+        p
+      } else {
+        best
+      }
+    };
+    let dot = match width {
+      Some(_) => (1..points.len()).map(|i| points.get_point(i)).fold(first, hardest),
+      None => first,
+    };
+    out.push(dot);
     return;
   }
+  out.push(first);
   debug_assert!(finer.len() >= 2, "coarsen: a line needs at least two finer points");
-  let t2 = (tolerance - finer_tolerance).powi(2);
+  let budget = tolerance - finer_tolerance;
+  // the drawn radius may move as far as the centre line: a pressure error times the radius range it spans
+  let pressure_error = width.map(|w| budget / (w.max(0.0) * 0.5 * (PRESSURE_PEAK - PRESSURE_FLOOR)));
   SPANS.with_borrow_mut(|spans| {
     spans.clear();
     spans.push((0, finer.len() - 1));
-    simplify_spans(finer, spans, t2, false, out);
+    simplify_spans(finer, spans, budget * budget, pressure_error, out);
   });
 }
 
@@ -196,7 +215,7 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32
     spans.clear();
     let mut end = points.len() - 1;
     if pressure {
-      let value = |i| points.get_point(i).pressure.unwrap_or(1.0);
+      let value = |i| drawn_pressure(points.get_point(i).pressure);
       let mut next = value(end);
       let mut endpoint = next;
       let mut direction = 0.0;
@@ -217,7 +236,13 @@ pub(crate) fn motion(points: &StrokePolyline<'_>, pressure: bool, tolerance: f32
       }
     }
     spans.push((0, end));
-    simplify_spans(points, spans, tolerance.powi(2), pressure, out);
+    simplify_spans(
+      points,
+      spans,
+      tolerance.powi(2),
+      pressure.then_some(MOTION_PRESSURE_ERROR),
+      out,
+    );
   });
 }
 
@@ -225,7 +250,7 @@ fn simplify_spans<F: PointList + ?Sized>(
   finer: &F,
   spans: &mut Vec<(usize, usize)>,
   t2: f32,
-  pressure: bool,
+  pressure_error: Option<f32>,
   out: &mut Vec<InkPoint>,
 ) {
   // depth first, left span before right, so points come out in order
@@ -234,12 +259,12 @@ fn simplify_spans<F: PointList + ?Sized>(
     let (far, far_d) = finer.farthest(&segment, i, j);
     let split = if far_d > t2 {
       Some(far)
-    } else if pressure && j > i + 1 {
+    } else if let Some(max_error) = pressure_error.filter(|_| j > i + 1) {
       // Preserve ramps and flat peaks too. The shader interpolates width at the projected position.
-      let value = |k| finer.get_point(k).pressure.unwrap_or(1.0);
+      let value = |k| drawn_pressure(finer.get_point(k).pressure);
       let a = value(i);
       let delta = value(j) - a;
-      let mut error = 0.02;
+      let mut error = max_error;
       let mut index = None;
       for k in i + 1..j {
         let deviation = (value(k) - (a + delta * segment.project(finer.xy(k)))).abs();
@@ -354,6 +379,83 @@ mod tests {
     assert_eq!(out, [points[0], points[2], points[4], points[5]]);
   }
 
+  /// A point without pressure is drawn at the nominal width, not at p 1: on a straight line between two hard points it
+  /// is a dip the motion level keeps.
+  #[test]
+  fn motion_keeps_a_nominal_point_between_hard_ones() {
+    let points = [
+      InkPoint::with_pressure(0.0, 0.0, 1.0),
+      InkPoint::new(50.0, 0.0),
+      InkPoint::with_pressure(100.0, 0.0, 1.0),
+    ];
+    let mut out = Vec::new();
+    motion(&StrokePolyline::Slice(&points), true, MOTION_TOLERANCE_PT, &mut out);
+    assert_eq!(out, points);
+  }
+
+  /// Radius drawn at `x` along a straight stroke on y = 0: the shader interpolates between the kept points.
+  fn drawn_radius(width: f32, pts: &[InkPoint], x: f32) -> f32 {
+    if pts.len() == 1 {
+      return oxnote_ink::radius(width, pts[0].pressure);
+    }
+    let w = pts.windows(2).find(|w| x <= w[1].x).unwrap_or(&pts[pts.len() - 2..]);
+    let t = ((x - w[0].x) / (w[1].x - w[0].x)).clamp(0.0, 1.0);
+    let (a, b) = (
+      oxnote_ink::radius(width, w[0].pressure),
+      oxnote_ink::radius(width, w[1].pressure),
+    );
+    a + (b - a) * t
+  }
+
+  /// Both coarse levels, the second from the first as the scene builds them.
+  fn coarse_levels(points: &[InkPoint], width: f32) -> [Vec<InkPoint>; 2] {
+    let (mut one, mut two) = (Vec::new(), Vec::new());
+    coarsen(points, points, 0.0, DETAIL_TOLERANCE_PT[0], Some(width), &mut one);
+    coarsen(
+      points,
+      &one[..],
+      DETAIL_TOLERANCE_PT[0],
+      DETAIL_TOLERANCE_PT[1],
+      Some(width),
+      &mut two,
+    );
+    [one, two]
+  }
+
+  /// A straight stroke whose width peaks in the middle: the coarse levels keep the peak within their budget (the
+  /// level's tolerance in points is half a pixel where it is used), though the centre line needs no middle point.
+  #[test]
+  fn coarse_levels_keep_width_peaks() {
+    let points = [(0.0, 0.13), (40.0, 0.75), (80.0, 0.13)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
+    for width in [10.0, 40.0] {
+      for (out, budget) in coarse_levels(&points, width).iter().zip(DETAIL_TOLERANCE_PT) {
+        for x in 0..=80 {
+          let x = x as f32;
+          let err = (drawn_radius(width, out, x) - drawn_radius(width, &points, x)).abs();
+          assert!(
+            err <= budget,
+            "{width} pt pen, level {budget} pt: radius off by {err} pt at x {x}: {out:?}"
+          );
+        }
+      }
+    }
+  }
+
+  /// A short rising mark collapses to a dot, drawn at its hardest point's width.
+  #[test]
+  fn coarse_dot_keeps_peak_width() {
+    let points = [(0.0, 0.1), (0.5, 0.4), (1.0, 0.9)].map(|(x, p)| InkPoint::with_pressure(x, 0.0, p));
+    for width in [1.0, 30.0] {
+      for out in coarse_levels(&points, width) {
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(
+          oxnote_ink::radius(width, out[0].pressure),
+          oxnote_ink::radius(width, Some(0.9))
+        );
+      }
+    }
+  }
+
   #[test]
   fn level_for_picks_the_coarsest_level_under_half_a_pixel() {
     for (k, level) in [
@@ -412,7 +514,14 @@ mod tests {
         if MOTION_TOLERANCES.contains(&tolerance) {
           motion(&StrokePolyline::Slice(&points), true, tolerance, &mut out);
         } else if chained {
-          coarsen(&points[..], &finer[..], DETAIL_TOLERANCE_PT[0], tolerance, &mut out);
+          coarsen(
+            &points[..],
+            &finer[..],
+            DETAIL_TOLERANCE_PT[0],
+            tolerance,
+            None,
+            &mut out,
+          );
         } else {
           simplify(&points, tolerance, &mut out);
         }
@@ -484,8 +593,8 @@ mod tests {
         .collect();
       let stored = StrokePoints::from(vec_pts.clone());
       for tol in DETAIL_TOLERANCE_PT {
-        coarsen(&vec_pts[..], &vec_pts[..], 0.0, tol, &mut from_slice);
-        coarsen(&stored, &stored, 0.0, tol, &mut from_stored);
+        coarsen(&vec_pts[..], &vec_pts[..], 0.0, tol, Some(3.0), &mut from_slice);
+        coarsen(&stored, &stored, 0.0, tol, Some(3.0), &mut from_stored);
         assert_eq!(from_stored, from_slice);
       }
     }
