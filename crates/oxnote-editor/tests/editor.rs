@@ -2642,3 +2642,42 @@ fn hover_tip_is_what_the_pointer_would_do() {
     Some(Tip::Lasso)
   );
 }
+
+/// Ink over a picture inserted after the first stroke goes above that picture, not into the layer it hides; ink
+/// elsewhere stays in the layer.
+#[test]
+fn ink_over_a_later_picture_goes_above_it() {
+  for tool in [Tool::Highlighter, Tool::Pen] {
+    let mut ed = editor();
+    ed.set_tool(tool).unwrap();
+    draw(&mut ed, &[(10.0, 10.0), (50.0, 10.0)]);
+    let png = b"\x89PNG\r\n\x1a\n0123456789";
+    let picture = ed
+      .insert_image(png, (400, 400), Point::new(100.0, 100.0), 300.0, None)
+      .unwrap();
+    ed.set_tool(tool).unwrap();
+    let order = |ed: &Editor<MemoryStorage>| -> Vec<Option<usize>> {
+      let page = ed.page().unwrap();
+      let count = |b: &Block| match &b.content {
+        BlockContent::Ink(ink) => Some(ink.strokes.len()),
+        _ => None,
+      };
+      page.blocks.iter().map(count).collect()
+    };
+    // beside the picture
+    draw(&mut ed, &[(10.0, 20.0), (50.0, 20.0)]);
+    assert_eq!(order(&ed), [Some(2), None]);
+    // from outside over its edge
+    draw(&mut ed, &[(50.0, 150.0), (200.0, 150.0)]);
+    assert_eq!(order(&ed), [Some(2), None, Some(1)]);
+    draw(&mut ed, &[(10.0, 30.0), (50.0, 30.0)]);
+    draw(&mut ed, &[(150.0, 160.0), (200.0, 160.0)]);
+    assert_eq!(order(&ed), [Some(2), None, Some(3)], "one layer from then on");
+    assert_eq!(ed.page().unwrap().blocks[1].id, picture);
+    for _ in 0..3 {
+      assert!(ed.undo().unwrap());
+    }
+    assert_eq!(order(&ed)[..2], [Some(2), None]);
+    assert_eq!(reopen(&ed), ed.notebook());
+  }
+}

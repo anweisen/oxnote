@@ -1416,9 +1416,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return self.add_annotation_stroke(target, page_ref, stroke);
     }
     let mut changes = Vec::new();
-    let layer = self.ink_layers.get(&page).copied().filter(
+    let mut layer = self.ink_layers.get(&page).copied().filter(
       |b| matches!(self.loaded(*b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))),
     );
+    if let Some(id) = layer
+      && self.under_a_picture(id, &stroke.drawn)?
+    {
+      layer = None;
+    }
     let (layer, last) = match layer {
       Some(id) => {
         let last = match self.loaded(id).map(|b| &b.block.content) {
@@ -1448,6 +1453,24 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       false => Point::ZERO,
     };
     self.commit_stroke(changes, layer, origin, last, stroke)
+  }
+
+  /// Whether `stroke` (page coordinates) touches an image above block `layer`, which would hide it there.
+  fn under_a_picture(&mut self, layer: BlockId, stroke: &Stroke) -> Result<bool, EditorError> {
+    let Some(b) = stroke.bounds() else { return Ok(false) };
+    let above = self.cache()?.order.iter().rev().take_while(|b| **b != layer);
+    for id in above.copied().collect::<Vec<_>>() {
+      if matches!(self.loaded(id), Some(p) if matches!(p.block.content, BlockContent::Image(_)))
+        && let Some(r) = self.block_rect(id)?
+        && r.origin.x <= b.right()
+        && b.origin.x <= r.right()
+        && r.origin.y <= b.bottom()
+        && b.origin.y <= r.bottom()
+      {
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
 
   /// Adds a finished stroke (page coordinates) after `anchor` to ink block `block` at `origin`, which `changes` create
