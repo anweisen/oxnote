@@ -1,6 +1,7 @@
 //! Arbitrary bytes as a log segment of a notebook folder: opening, refreshing and materializing must not panic,
 //! whatever the parser accepts (torn lines, broken JSON, hostile ops such as cycles or unknown ids). Conflict copies
-//! and a second writer with the same device id must give one state, whichever file holds which version.
+//! and a second writer with the same device id must give one state, whichever file holds which version, also when a
+//! version is replaced while the notebook is open.
 
 #![no_main]
 
@@ -61,5 +62,15 @@ fuzz_target!(|data: &[u8]| {
     )
   {
     assert!(reopened.notebook() == nb, "snapshot differs from replay");
+  }
+  // the sync client puts the other version under the plain name
+  store.storage_mut().put(one, other.to_vec());
+  if store.refresh().is_ok()
+    && let Ok(fresh) = Store::open(store.storage().clone(), Uuid::from_u128(3))
+  {
+    assert!(
+      store.notebook() == fresh.notebook(),
+      "a replaced segment differs from replay"
+    );
   }
 });

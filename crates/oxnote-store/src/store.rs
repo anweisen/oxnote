@@ -20,10 +20,11 @@ use uuid::Uuid;
 use crate::cache_codec::{self, BlockIndex, IndexParts, hash16};
 use crate::conflict::ConflictTracker;
 use crate::op::{Envelope, Op, OrderKey};
+use crate::prefix::PrefixHash;
 use crate::segment::{device_of, folder_device, original_of, parse_segment, segment_number, segment_path};
 use crate::state::{BlockState, MetaState, PageData, State};
 use crate::status::clash_text;
-use crate::storage::{MemoryStorage, Storage};
+use crate::storage::{FileStat, MemoryStorage, Storage};
 
 /// Version of the folder layout in `oxnote.json`.
 pub const FOLDER_FORMAT: u32 = 1;
@@ -41,6 +42,8 @@ const COLD_SPILL_BYTES: usize = 64 * 1024 * 1024;
 /// Ops between checks of [`COLD_SPILL_BYTES`].
 const SPILL_EVERY: usize = 512;
 const HEADER: &str = "oxnote.json";
+/// Why a segment of this device's own log that was read and is not there now counts as unreadable.
+const GONE: &str = "not there any more";
 /// A folder of moved-out pages counts as left over from a crash once nothing in it was written or read for this long.
 const STALE_STAGED_SECS: u64 = 7 * 24 * 60 * 60;
 /// A temporary cache file counts as left over from an interrupted save once it did not change for this long.
@@ -165,37 +168,50 @@ impl SeqSet {
   }
 }
 
+/// What was read of a segment. It describes those bytes, not the file as it is now: a sync client may have put another
+/// version in its place.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct SegmentRead {
+  /// Bytes read, up to the end of the last line taken.
   offset: u64,
   lines: usize,
+  /// The highest seq in them.
+  seq: u64,
+  hash: PrefixHash,
+  /// [`FileStat::version`] of the file when it last held these bytes.
+  version: Option<u128>,
+  /// The file when the bytes after `offset` were last looked at, and what they were.
   #[serde(skip)]
-  pub(crate) torn: bool,
-  /// Length of a copy whose incomplete last line was cut from its original: nothing to wait for at that length.
+  looked: Option<FileStat>,
+  /// An incomplete last line.
   #[serde(skip)]
-  cut_at: Option<u64>,
+  torn: bool,
+  /// The incomplete last line of this copy is whole in another version of the segment: nothing to wait for.
+  #[serde(skip)]
+  cut: bool,
   /// `line <n>: <error>`.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
+  #[serde(skip)]
   pub(crate) broken: Option<String>,
-  /// Snapshots only: hash of the last [`TAIL_BYTES`] bytes before `offset`, so a different copy of the notebook whose
-  /// segment is at least as long (the same notebook imported again) does not pass for the one the snapshot read.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  tail: Option<String>,
 }
 
-const TAIL_BYTES: u64 = 256;
-
-/// Hex hash of the bytes of `path` in `[offset - TAIL_BYTES, offset)`; `None` if the file is missing or shorter.
-fn segment_tail<S: Storage>(storage: &S, path: &str, offset: u64) -> io::Result<Option<String>> {
-  let start = offset.saturating_sub(TAIL_BYTES);
-  let Some(bytes) = storage.read_from(path, start)? else {
-    return Ok(None);
-  };
-  let n = (offset - start) as usize;
-  Ok(bytes.get(..n).map(|b| ContentHash::of(b).hex()))
+enum SegmentNews {
+  Nothing,
+  Read,
+  /// The file does not hold what was read of it before.
+  Replaced,
 }
 
 impl SegmentRead {
+  /// More of the last line is still to come.
+  pub(crate) fn incomplete(&self) -> bool {
+    self.torn && !self.cut
+  }
+
+  /// Whether `stat` is surely the file these bytes were read from.
+  fn is_version(&self, stat: &FileStat) -> bool {
+    stat.version.is_some() && self.version == stat.version
+  }
+
   /// The 1-based line a broken segment stops being readable at.
   pub(crate) fn broken_line(&self) -> Option<u64> {
     let rest = self.broken.as_deref()?.strip_prefix("line ")?;
@@ -407,6 +423,10 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   events: Vec<Warning>,
   pub(crate) unreadable: BTreeMap<String, String>,
   pub(crate) placeholders: BTreeSet<String>,
+  /// Segments that were read and are not in the folder now; what they held stays.
+  away: BTreeSet<String>,
+  /// The highest seq this device's own segments (not copies of them) ever held while this store was open.
+  own_read: u64,
   pages: PageCache,
   /// Cache files that [`Store::notebook`] or [`Store::read_page`] could not read (they cannot rebuild).
   read_failures: Mutex<Vec<Warning>>,
@@ -654,11 +674,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if !read_only && let Some(cache) = store.cache_mut() {
       remove_obsolete(cache);
     }
-    if warm {
-      let new = store.read_new()?;
-      store.apply_new(new, true)?;
-    } else {
-      store.replay_all()?;
+    match if warm { store.read_new()? } else { None } {
+      Some(new) => store.apply_new(new, true)?,
+      None => store.replay_all()?,
     }
     store.init_own_log()?;
     store.evict_to(store.pages.budget);
@@ -704,6 +722,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       events: self.events,
       unreadable: self.unreadable,
       placeholders: self.placeholders,
+      away: self.away,
+      own_read: self.own_read,
       pages,
       read_failures: self.read_failures,
       staged_damaged: AtomicBool::new(false),
@@ -741,6 +761,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       events: Vec::new(),
       unreadable: BTreeMap::new(),
       placeholders: BTreeSet::new(),
+      away: BTreeSet::new(),
+      own_read: 0,
       pages: PageCache {
         budget: DEFAULT_PAGE_CACHE_BYTES,
         ..PageCache::default()
@@ -1095,7 +1117,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           path: path.clone(),
           message: format!("unreadable, rest of the segment skipped: {b}"),
         });
-      } else if seg.torn {
+      } else if seg.incomplete() {
         out.push(Warning {
           path: path.clone(),
           message: "last line incomplete (still syncing?)".into(),
@@ -1122,6 +1144,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
         message: format!("{error}, will retry"),
       });
     }
+    for path in &self.away {
+      out.push(Warning {
+        path: path.clone(),
+        message: "not there any more, what was read of it stays for now".into(),
+      });
+    }
     for path in &self.placeholders {
       out.push(Warning {
         path: path.clone(),
@@ -1142,9 +1170,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.unreadable.remove(&path);
     self.unreadable.remove(&format!("log/{}", self.device));
     let mut persisted = Vec::new();
-    self.read_segment(self.device, &path, &mut persisted)?;
-    self.apply_new(sort_ops(persisted), false)?;
-    self.init_own_log()?;
+    match self.read_segment(self.device, &path, &mut persisted) {
+      SegmentNews::Replaced => self.replay_all()?,
+      _ => {
+        self.apply_new(sort_ops(persisted), false)?;
+        self.init_own_log()?;
+      }
+    }
     if !self.writable() {
       return Err(StoreError::OwnLogUnreadable);
     }
@@ -1221,36 +1253,44 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.append_failed = true;
       return Err(io_err(&path)(e));
     }
+    let seg = self.segments.entry(path).or_default();
+    seg.offset += buf.len() as u64;
+    seg.lines += pending.len();
+    seg.hash.update(buf);
     if let Some(NewOp { key, .. }) = pending.last() {
+      seg.seq = key.seq;
       self.next_seq = key.seq + 1;
       self.clock = key.clock;
       let key = *key;
       self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
     self.own_size += buf.len() as u64;
-    let seg = self.segments.entry(path).or_default();
-    seg.offset += buf.len() as u64;
-    seg.lines += pending.len();
     buf.clear();
     self.apply_sorted(std::mem::take(pending), false)
   }
 
   /// Read what other devices wrote since the last read. Returns the number of operations read, 0 if nothing changed.
-  /// Incremental while they all sort after what is applied, a full replay otherwise.
+  /// Incremental while they all sort after what is applied and the files still hold what was read of them, a full
+  /// replay otherwise. Files that did not change are not read.
   pub fn refresh(&mut self) -> Result<usize, StoreError> {
     let was_writable = self.writable();
     let n;
     let mut own = false;
-    if self.copy_went_away() {
-      self.replay_all()?;
-      n = 1;
-    } else {
-      let new = self.read_new()?;
-      n = new.len();
-      own = new.iter().any(|o| o.key.device == self.device);
-      self.apply_new(new, true)?;
+    match self.read_new()? {
+      Some(new) => {
+        n = new.len();
+        own = new.iter().any(|o| o.key.device == self.device);
+        self.apply_new(new, true)?;
+      }
+      None => {
+        self.replay_all()?;
+        n = 1;
+      }
     }
-    if !was_writable || self.append_failed || own {
+    // a line of another installation that has not fully arrived must not be continued
+    let current = self.segments.get(&segment_path(self.device, self.own_segment));
+    let other_end = current.is_some_and(|s| s.torn || s.broken.is_some() || s.offset != self.own_size);
+    if !was_writable || self.append_failed || own || other_end {
       self.init_own_log()?;
       self.append_failed &= !self.writable();
     }
@@ -1524,11 +1564,6 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn write_snapshot_inner(&mut self, live_stage: Option<&str>) -> Result<(), StoreError> {
     let own = self.own_dir();
     let foreign = self.pages.dir.as_deref().is_some_and(|d| d != own);
-    let mut segments = self.segments.clone();
-    for (path, seg) in &mut segments {
-      // an unreadable segment gets no tail, so the snapshot is not used until it is written again
-      seg.tail = segment_tail(&self.storage, path, seg.offset).ok().flatten();
-    }
     let loaded_dirty: HashSet<PageId> = self
       .pages
       .dirty
@@ -1619,7 +1654,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       clock: self.clock,
       applied: &self.applied,
       clashes: &self.clashes,
-      segments: &segments,
+      segments: &self.segments,
       latest: &self.latest,
       meta: &self.state.meta,
       conflicts: &self.conflicts,
@@ -1761,7 +1796,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Err(cache_codec::CodecError::Format(_)) => return Ok(Err("snapshot of another format, ignored".into())),
       Err(e) => return Ok(Err(format!("unreadable snapshot ignored: {e}"))),
     };
-    let head: IndexHead = match serde_json::from_slice(&parts.head) {
+    let mut head: IndexHead = match serde_json::from_slice(&parts.head) {
       Ok(h) => h,
       Err(e) => return Ok(Err(format!("unreadable snapshot ignored: {e}"))),
     };
@@ -1769,9 +1804,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Ok(Err("snapshot of another notebook or format, ignored".into()));
     }
     // a snapshot of a different copy of this notebook (or of a folder that lost data) does not fit
-    if let Some(seg) = self.first_unfit_segment(&head.segments)? {
-      return Ok(Err(format!("does not match {seg} in this folder, ignored")));
-    }
+    let outdated = match self.check_segments(&mut head.segments)? {
+      Ok(outdated) => outdated,
+      Err(seg) => return Ok(Err(format!("does not match {seg} in this folder, ignored"))),
+    };
     if let Some(cache) = &self.cache {
       let files = parts
         .pages
@@ -1800,35 +1836,40 @@ impl<S: Storage, C: Storage> Store<S, C> {
     p.hashes = parts.pages.into_iter().collect();
     p.blocks_hash = parts.blocks;
     p.dir = Some(dir.to_string());
-    p.stale = dir != own;
+    p.stale = dir != own || outdated;
     p.warm = true;
     Ok(Ok(()))
   }
 
-  /// A segment the snapshot has read that is now missing, shorter than what was read or different in its last bytes
-  /// read. Snapshots written before tails existed have none and do not fit.
-  fn first_unfit_segment(&self, segments: &BTreeMap<String, SegmentRead>) -> Result<Option<String>, StoreError> {
+  /// Whether every segment the snapshot has read still holds the bytes it read; else the first that does not. True if
+  /// more than about one segment had to be read to tell: writing the snapshot again spares the next open that.
+  fn check_segments(&self, segments: &mut BTreeMap<String, SegmentRead>) -> Result<Result<bool, String>, StoreError> {
+    let mut read = 0;
     for (path, seg) in segments {
-      // an unreadable segment cannot be checked; reading resumes at the snapshot's offset once it heals
-      let len = match self.storage.len(path) {
+      // an unreadable segment cannot be checked; refresh does once it heals
+      let stat = match self.storage.stat(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
         r => r.map_err(io_err(path))?,
       };
-      if len.is_none_or(|l| l < seg.offset) {
-        return Ok(Some(path.clone()));
-      }
-      if seg.offset == 0 {
+      let Some(stat) = stat.filter(|s| s.len >= seg.offset) else {
+        return Ok(Err(path.clone()));
+      };
+      if seg.offset == 0 || seg.is_version(&stat) {
         continue;
       }
-      let tail = match segment_tail(&self.storage, path, seg.offset) {
+      let data = match self.storage.read(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
-        r => r.map_err(io_err(path))?,
+        r => r.map_err(io_err(path))?.unwrap_or_default(),
       };
-      if seg.tail.is_none() || tail != seg.tail {
-        return Ok(Some(path.clone()));
+      if data.get(..seg.offset as usize).map(PrefixHash::of).as_ref() != Some(&seg.hash) {
+        return Ok(Err(path.clone()));
+      }
+      if stat.version.is_some() {
+        seg.version = stat.version;
+        read += seg.offset;
       }
     }
-    Ok(None)
+    Ok(Ok(read > DEFAULT_SEGMENT_LIMIT))
   }
 
   fn event(&mut self, path: &str, message: &str) {
@@ -1843,6 +1884,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Forget everything read and applied (the snapshot cache files stay until the next snapshot replaces them).
   fn reset(&mut self) {
+    let own = self.segments.iter();
+    let own = own.filter(|(p, _)| device_of(p) == Some(self.device) && original_of(p).is_none());
+    self.own_read = own.map(|(_, s)| s.seq).fold(self.own_read, u64::max);
+    self.events.retain(|w| !w.path.starts_with("log/"));
     self.state = State::default();
     self.last = None;
     self.applied.clear();
@@ -1894,7 +1939,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Ok(false) => {
         // a device's ops are not in file order: read them all, then sort
         self.reset();
-        self.read_new().and_then(|new| self.apply_sorted(new, true))
+        self
+          .read_new()
+          .and_then(|new| self.apply_sorted(new.unwrap_or_default(), true))
       }
       Err(e) => Err(e),
     };
@@ -1904,9 +1951,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     })
   }
 
-  /// Applies every log one segment (with its copies) per device at a time, merging the devices in order. False
-  /// (with part of the ops
-  /// applied) if a device's ops are not in order in its files; the caller resets and sorts them all instead.
+  /// Applies every log one segment (with its copies) per device at a time, merging the devices in order. False (with
+  /// part of the ops applied) if a device's ops are not in order in its files; the caller resets and sorts them all
+  /// instead.
   fn stream_replay(&mut self) -> Result<bool, StoreError> {
     struct Stream {
       device: Uuid,
@@ -1933,7 +1980,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           let device = s.device;
           let mut ops = Vec::new();
           for path in paths {
-            self.read_segment(device, &path, &mut ops)?;
+            self.read_segment(device, &path, &mut ops);
           }
           let ops = sort_ops(ops);
           let Some(s) = streams.get_mut(i) else { break };
@@ -1957,6 +2004,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.apply_one(op)?;
       self.maybe_spill();
     }
+    self.note_cut_copies();
     Ok(true)
   }
 
@@ -1977,6 +2025,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn list_segments(&mut self) -> Result<Vec<DeviceSegments>, StoreError> {
     self.unreadable.clear();
     self.placeholders.clear();
+    self.away.clear();
     let mut out: BTreeMap<Uuid, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
     let dirs = self.storage.list("log");
     let Some(dirs) = self.readable("log", dirs) else {
@@ -2013,80 +2062,131 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(out.into_iter().map(|(d, s)| (d, s.into_values().collect())).collect())
   }
 
-  /// Whether a copy that was read is gone or shorter while every segment it was read beside is still whole (a folder
-  /// that is away altogether changes nothing). What only that copy held is then in no file any more, so the state has
-  /// to be built from the logs again to equal every other device's.
-  fn copy_went_away(&self) -> bool {
-    let whole = |path: &str, seg: &SegmentRead| match self.storage.len(path) {
-      Ok(len) => Some(len.is_some_and(|l| l >= seg.offset)),
-      Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
-      Err(_) => None,
+  /// Looks for segments that were read and are not `listed` any more. True if one is a copy while every plain segment
+  /// is there: what only that copy held is then in no file, so the state has to be built from the logs again to equal
+  /// every other device's. Otherwise (a folder that is away) what was read stays, and edits pause if it is this
+  /// device's own.
+  fn note_away(&mut self, listed: &[DeviceSegments]) -> bool {
+    let paths = || listed.iter().flat_map(|(_, segments)| segments.iter().flatten());
+    if paths().filter(|p| self.segments.contains_key(*p)).count() == self.segments.len() {
+      return false;
+    }
+    let present: HashSet<&String> = paths().collect();
+    let unknown = |p: &String| {
+      let dir = p.rsplit_once('/').map_or("", |(dir, _)| dir);
+      self.placeholders.contains(p) || self.unreadable.contains_key("log") || self.unreadable.contains_key(dir)
     };
-    let evicted = |path: &str| {
-      let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-      !matches!(self.storage.len(&format!("{dir}/.{name}.icloud")), Ok(None))
-    };
-    let mut segments = self.segments.iter();
-    segments.any(|(p, seg)| original_of(p).is_some() && whole(p, seg) == Some(false) && !evicted(p))
-      && self
-        .segments
-        .iter()
-        .all(|(p, seg)| original_of(p).is_some() || whole(p, seg) == Some(true))
+    let gone = self.segments.keys().filter(|p| !present.contains(p) && !unknown(p));
+    let (copies, plain): (Vec<String>, Vec<String>) = gone.cloned().partition(|p| original_of(p).is_some());
+    let mut originals = self.segments.keys().filter(|p| original_of(p).is_none());
+    if !copies.is_empty() && originals.all(|p| present.contains(p) && !self.unreadable.contains_key(p)) {
+      return true;
+    }
+    for path in plain.iter().filter(|p| device_of(p) == Some(self.device)) {
+      self.unreadable.insert(path.clone(), GONE.into());
+    }
+    self.away.extend(copies);
+    self
+      .away
+      .extend(plain.into_iter().filter(|p| device_of(p) != Some(self.device)));
+    false
   }
 
-  /// Every complete line not read yet, from all devices' segments, in total order.
-  fn read_new(&mut self) -> Result<Vec<NewOp>, StoreError> {
+  /// Every complete line not read yet, from all devices' segments, in total order. `None` if the files do not hold
+  /// what was read of them before: then only a full replay equals what another device makes of them.
+  fn read_new(&mut self) -> Result<Option<Vec<NewOp>>, StoreError> {
     let mut out = Vec::new();
-    for (device, segments) in self.list_segments()? {
+    let mut news = false;
+    let listed = self.list_segments()?;
+    for (device, segments) in &listed {
       for path in segments.iter().flatten() {
-        self.read_segment(device, path, &mut out)?;
+        match self.read_segment(*device, path, &mut out) {
+          SegmentNews::Nothing => {}
+          SegmentNews::Read => news = true,
+          SegmentNews::Replaced => return Ok(None),
+        }
       }
     }
-    Ok(sort_ops(out))
-  }
-
-  /// Whether `rest`, the end of a copy from `offset` on, is what its original has there.
-  fn is_cut_from_original(&self, path: &str, offset: u64, rest: &[u8]) -> bool {
-    original_of(path)
-      .and_then(|original| self.storage.read_from(&original, offset).ok().flatten())
-      .is_some_and(|data| data.starts_with(rest))
-  }
-
-  fn read_segment(&mut self, device: Uuid, path: &str, out: &mut Vec<NewOp>) -> Result<(), StoreError> {
-    let seg = self.segments.get(path).cloned().unwrap_or_default();
-    if seg.broken.is_some() {
-      return Ok(());
+    if self.note_away(&listed) {
+      return Ok(None);
     }
-    let len = self.storage.len(path);
-    let Some(len) = self.readable(path, len) else {
-      return Ok(());
+    if news {
+      self.note_cut_copies();
+    }
+    Ok(Some(sort_ops(out)))
+  }
+
+  /// Finds the copies that end in the middle of a line another version of the segment holds whole. Looks only at the
+  /// files as they are, so that every reader says the same.
+  fn note_cut_copies(&mut self) {
+    let torn = self.segments.iter().filter(|(_, s)| s.torn);
+    let torn: Vec<(String, String, u64)> = torn
+      .filter_map(|(p, s)| Some((p.clone(), original_of(p)?, s.offset)))
+      .collect();
+    let end = |path: &str, offset| self.storage.read_from(path, offset).ok().flatten().unwrap_or_default();
+    let mut cut = Vec::new();
+    for (path, original, offset) in torn {
+      let line = end(&path, offset);
+      let mut others = self
+        .segments
+        .keys()
+        .filter(|p| **p != path && (**p == original || original_of(p).as_ref() == Some(&original)));
+      let whole = |p: &String| {
+        let there = end(p, offset);
+        there.strip_prefix(&line[..]).is_some_and(|more| more.contains(&b'\n'))
+      };
+      cut.push((!line.ends_with(b"\n") && others.any(whole), path));
+    }
+    for (is_cut, path) in cut {
+      if let Some(seg) = self.segments.get_mut(&path) {
+        seg.cut = is_cut;
+      }
+    }
+  }
+
+  /// Reads what a segment holds after what was read of it before.
+  fn read_segment(&mut self, device: Uuid, path: &str, out: &mut Vec<NewOp>) -> SegmentNews {
+    // the state of the file before it is read: a change while reading then shows on the next refresh
+    let stat = self.storage.stat(path);
+    let Some(stat) = self.readable(path, stat) else {
+      return SegmentNews::Nothing;
     };
-    let len = len.unwrap_or(0);
-    if len < seg.offset {
-      self.event(path, "segment shrank (replaced by an older copy?), not read again");
-      return Ok(());
+    let seg = self.segments.get(path);
+    let Some(stat) = stat else {
+      if seg.is_some() && device == self.device && original_of(path).is_none() {
+        self.unreadable.insert(path.to_string(), GONE.into());
+      }
+      return SegmentNews::Nothing;
+    };
+    if seg.is_some_and(|s| s.is_version(&stat) && (s.offset == stat.len || s.looked == Some(stat))) {
+      return SegmentNews::Nothing;
     }
-    if len == seg.offset || seg.cut_at == Some(len) {
-      return Ok(());
+    let mut seg = seg.cloned().unwrap_or_default();
+    if stat.len < seg.offset {
+      return SegmentNews::Replaced;
     }
-    let data = self.storage.read_from(path, seg.offset);
+    let unchanged = seg.offset == 0 || seg.is_version(&stat);
+    let from = if unchanged { seg.offset } else { 0 };
+    let data = self.storage.read_from(path, from);
     let Some(Some(data)) = self.readable(path, data) else {
-      return Ok(());
+      return SegmentNews::Nothing;
     };
-    let parsed = parse_segment(&data, seg.lines + 1);
-    let lines = data.iter().take(parsed.consumed).filter(|&&b| b == b'\n').count();
-    let cut = parsed.torn && self.is_cut_from_original(path, seg.offset, &data);
-    self.segments.insert(
-      path.to_string(),
-      SegmentRead {
-        offset: seg.offset + parsed.consumed as u64,
-        lines: seg.lines + lines,
-        torn: parsed.torn && !cut,
-        cut_at: cut.then_some(len),
-        broken: parsed.broken.map(|(line, e)| format!("line {line}: {e}")),
-        tail: None,
-      },
-    );
+    let Some((before, rest)) = data.split_at_checked((seg.offset - from) as usize) else {
+      return SegmentNews::Replaced;
+    };
+    if !unchanged && PrefixHash::of(before) != seg.hash {
+      return SegmentNews::Replaced;
+    }
+    let parsed = parse_segment(rest, seg.lines + 1);
+    let taken = rest.get(..parsed.consumed).unwrap_or_default();
+    seg.offset += taken.len() as u64;
+    seg.lines += taken.iter().filter(|&&b| b == b'\n').count();
+    seg.hash.update(taken);
+    seg.version = stat.version;
+    seg.looked = Some(stat);
+    seg.torn = parsed.torn;
+    seg.cut = false;
+    seg.broken = parsed.broken.map(|(line, e)| format!("line {line}: {e}"));
     for s in &parsed.skipped {
       self.event(path, &format!("line {}: operation skipped: {}", s.line, s.error));
     }
@@ -2101,12 +2201,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
         .map(|s| (s.seq, s.clock, s.time, s.seen, NewOpBody::Skipped(s.hash))),
     );
     for (seq, clock, time, seen, op) in all {
+      seg.seq = seg.seq.max(seq);
       self.clock = self.clock.max(clock);
       self.note_latest(device, seq, clock, time);
       let key = OrderKey { clock, device, seq };
       out.push(NewOp { key, time, seen, op });
     }
-    Ok(())
+    self.segments.insert(path.to_string(), seg);
+    SegmentNews::Read
   }
 
   /// Applies newly read ops (sorted): on top of the state if they all sort after it, else by a full replay. A repeat
@@ -2228,8 +2330,17 @@ impl<S: Storage, C: Storage> Store<S, C> {
       .map(String::as_str)
       .chain(read)
       .filter_map(segment_number)
+      // no segment can follow this one, so it is not ours
+      .filter(|n| *n < 99_999_999)
       .max();
-    self.next_seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0) + 1;
+    let seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0);
+    if seq < self.own_read {
+      // other devices may have them: writing now would use their numbers again
+      let missing = format!("operations {} to {} of this device are gone", seq + 1, self.own_read);
+      self.unreadable.insert(dir, missing);
+      return Ok(());
+    }
+    self.next_seq = seq + 1;
     let Some(n) = last else { return Ok(()) };
     let path = segment_path(self.device, n);
     let len = self.storage.len(&path);

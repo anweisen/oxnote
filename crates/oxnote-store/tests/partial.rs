@@ -42,6 +42,7 @@ fn flaky(inner: MemoryStorage, fail: &[&str]) -> Flaky {
   Flaky {
     inner,
     fail: fail.iter().map(|s| s.to_string()).collect(),
+    ..Flaky::default()
   }
 }
 

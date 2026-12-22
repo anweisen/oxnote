@@ -50,18 +50,21 @@ real OneNote first.
   (`00000003 (1).jsonl`, `00000003-<host>.jsonl`, `00000003.sync-conflict-<date>.jsonl`, `... (conflicted copy ...)`).
   Every file in a log folder whose name starts with 8 digits and ends in `.jsonl` is a segment to read, and a folder in
   `log/` whose name starts with a device id belongs to that device. Only the plain names are ever written; a copy of a
-  device's own log counts for its next seq and segment number. A copy cut short of its original adds nothing and is not
-  reported. When a copy goes away while the originals stay, the running store replays the files that are left.
+  device's own log counts for its next seq and segment number (99999999 does not: nothing can follow it). A copy that
+  ends inside a line which another version of the segment holds whole is not reported. When a copy goes away while the
+  originals stay, the running store replays the files that are left.
+- Replaced segments (M12): a sync client may also put another version under a name that was already read, in any order
+  with the copy it makes. See "Loading and applying": the files decide, never what was read before.
 - Assets are written to `log/<device>/<hex>.tmp` (the device's own folder) and renamed into `assets/`;
   readers ignore names that are not 64 hex digits. Writing an existing hash is a no-op.
 - No snapshots or other caches in the folder: a `snapshots/` folder (written by early M2 builds) is ignored.
 - Unknown files and folders are ignored (sync clients add their own).
-- Cloud placeholders (M6): iCloud Drive leaves `.<name>.icloud` where a file is not downloaded yet. In
-  `log/<device>/`, `.<segment>.icloud` (segment = 8 digits + `.jsonl`, or a copy's name) with no `<segment>` next to it stands for that
-  segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset. They are never read or written, only
-  reported (warning and sync status; a placeholder in this device's own log pauses edits); once the real file is
-  there the placeholder is ignored. Other dot files stay ignored. A file that exists but cannot be read (any I/O error
-  but not found) is skipped the same way and read again on the next refresh; only `oxnote.json` fails the open. Rules:
+- Cloud placeholders (M6): iCloud Drive leaves `.<name>.icloud` where a file is not downloaded yet. In `log/<device>/`,
+  `.<segment>.icloud` (segment = 8 digits + `.jsonl`, or a copy's name) with no `<segment>` next to it stands for that
+  segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset. They are never read or written, only reported
+  (warning and sync status; a placeholder in this device's own log pauses edits); once the real file is there the
+  placeholder is ignored. Other dot files stay ignored. A file that exists but cannot be read (any I/O error but not
+  found) is skipped the same way and read again on the next refresh; only `oxnote.json` fails the open. Rules:
   `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md`.
 
 ## Operation log
@@ -245,20 +248,20 @@ Conflict rules, all following from replay order:
   would be synced to every other device (a full notebook-sized file per device, rewritten on every save). The caller
   hands the store a second, optional `Storage` (`Store::open_with_cache`, `with_cache`); it holds `v4/<device>/`
   directories for one notebook. The own device's snapshot is preferred; any device's can be read. One is skipped with a
-  warning when unreadable, of another notebook or format, or when a segment it has read is now missing, shorter or
-  differs in the last 256 bytes it read (hash kept per segment; a different copy of the same notebook, e.g. a backup
-  next to the synced folder or the same `.one` imported again). Snapshots without these hashes are not used.
+  warning when unreadable, of another notebook or format, or when a segment it has read is now missing or does not
+  start with the bytes that were read (a replaced segment, or a different copy of the same notebook, e.g. a backup next
+  to the synced folder or the same `.one` imported again).
   Snapshots written before M6 lack the conflict tracker (last writers, `seen` maps) and the per-device `latest`
   envelope; they still load, with both empty: conflicts with the ops they cover are not found, and a device's last
   clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
   does nothing.
-- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds),
-  3 for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes (M12-1). Format 4 snapshots
-  rebuild from logs. The cache directory layout stays `v4/`. A reader from before M9 skipped `set_page_background` and dropped
-  `create_page.background` while building its snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of
-  another format is ignored (warning) and the state is rebuilt from the logs. Bump it whenever an op or field is added
-  that an older reader would leave out of its snapshot (test `snapshot_format_reviewed_for_every_op_and_field` lists
-  `Op`, `Stroke` and `InkPoint`).
+- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds), 3
+  for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
+  hash of what was read per segment (M12-1). Format 4 snapshots rebuild from logs. The cache directory layout stays
+  `v4/`. A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
+  snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the
+  state is rebuilt from the logs. Bump it whenever an op or field is added that an older reader would leave out of its
+  snapshot (test `snapshot_format_reviewed_for_every_op_and_field` lists `Op`, `Stroke` and `InkPoint`).
 - Snapshots stay in M2 (2026-12-04, measured in release on a Linux x86_64 dev machine): with compact strokes a
   snapshot of a freshly imported notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s;
   1.8 GB notebook: 0.67 s vs 0.73 s), because both parse the same amount of JSON. Their value grows with edit
@@ -270,6 +273,20 @@ Conflict rules, all following from replay order:
   (all logs are read again; M2 keeps no op history in memory).
 - `Store::refresh()` reads what arrived from other devices since the last read (per segment: byte offset of the last
   complete line).
+- **What was read of a segment is remembered with a hash of those bytes** (M12, 2026-12-22), kept up while reading and
+  appending and saved in the snapshot; it is never taken from the file as it is later. On every refresh and open a
+  segment that is shorter than the offset or does not start with these bytes leads to a full replay, so the result
+  always equals a fresh replay of the same files. To keep the 2 s poll cheap, `Storage::stat` gives a `version` with the
+  length: if it is the one the bytes were read from, the file is not opened. For `FsStorage` that is the modification
+  time plus the change time (Unix) or creation time (elsewhere), and none while either is younger than 3 s (coarse file
+  times); without a version the whole segment (4 MiB) is read and compared. The hash is a fast 256-bit one
+  (`prefix.rs`), as SHA-256 would nearly double the time a large log takes to open (150 ms on top of 185 ms for 24 MB).
+  An unreadable or incomplete end is parsed again whenever the file changes.
+- A segment that was read and is not in the folder any more (a share that is offline, a sync client between delete and
+  create) leaves the state alone, with a warning, until something else needs a full replay.
+- Edits pause while a segment of the own log is away, or while the highest seq its own segments (not copies) held since
+  the store opened is in no file: writing on would use those numbers twice. They resume when the operations are back, in
+  the segment or in a copy.
 - Import: `ops_for_notebook(&Notebook)` (or `into_ops(Notebook)`, which moves the content instead of copying it and
   keeps a large import at about one notebook in memory) turns any core notebook (e.g. from the OneNote importer) into
   create ops, keeping order and ids; assets go through `put_asset`. Re-importing the same OneNote file gives the same
@@ -278,9 +295,9 @@ Conflict rules, all following from replay order:
 
 ## Crate `oxnote-store`
 
-- `Storage` trait with `list`, `read`, `read_from` (offset), `len`, `append`, `create_new` (fails if present),
-  `replace` (atomic, own files only), `rename`, `remove`; `FsStorage` (std, not on wasm32) and `MemoryStorage`
-  (tests, web).
+- `Storage` trait with `list`, `read`, `read_from` (offset), `len`, `stat` (length and version), `append`, `create_new`
+  (fails if present), `replace` (atomic, own files only), `rename`, `remove`; `FsStorage` (std, not on wasm32) and
+  `MemoryStorage` (tests, web).
 - `Store<S, C = MemoryStorage>` (`C` = snapshot cache): `create`, `open`, `open_with_cache`, `with_cache`,
   `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`, `warnings()`, `sync_status()` and
   `writable()` (M6), plus `pos(id)` (a sibling's key, for `key_between`) and `set_segment_limit` (tests);
@@ -313,8 +330,13 @@ snapshots.
   strings fail cleanly; canonicalization is idempotent and on the grid (`oxnote-core`).
 - Conflict copies and device id clashes (`tests/copies.rs`): every naming style, arrival orders, snapshots, the own
   log, copies that go away, and seeded random histories of installations sharing one id.
+- Replaced segments (`tests/replaced.rs`): each way a segment can be replaced, with and without a copy, snapshot and
+  reopen, for a reader with another or the same device id; an idle refresh reads no file; and seeded random histories
+  (devices, copies, splits, truncations, zero-filled files, replacements, restarts) compared with a fresh replay after
+  every refresh and open. `OXNOTE_REPLAY_SECS=60` runs it longer.
 - Fuzz targets `replay_segment` (arbitrary bytes as a segment and its conflict copies never panic, swapping the names
-  of two versions changes nothing, and a snapshot reopens to the same notebook) and `stroke_points` (arbitrary strings never panic, what decodes is canonical and re-encodes to itself).
+  of two versions changes nothing, a snapshot reopens to the same notebook and a replaced segment equals a fresh
+  replay) and `stroke_points` (arbitrary strings never panic, what decodes is canonical and re-encodes to itself).
 - CI: wasm32 job builds `oxnote-store`.
 
 ## Out of scope for M2

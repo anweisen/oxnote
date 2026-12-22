@@ -275,7 +275,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         device_entry(&mut devices, device, this)
           .broken
           .push((path.clone(), line));
-      } else if seg.torn {
+      } else if seg.incomplete() {
         device_entry(&mut devices, device, this).torn.push(path.clone());
       }
     }

@@ -3,6 +3,15 @@
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStat {
+  pub len: u64,
+  /// Two equal versions of a path mean that its bytes did not change in between. `None`: only reading can tell.
+  pub version: Option<u128>,
+}
+
 /// File access the store needs. Writers only ever append to their own logs, create new files or atomically replace
 /// their own snapshot, so any sync tool can carry the folder.
 pub trait Storage {
@@ -32,6 +41,10 @@ pub trait Storage {
   fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>>;
   /// File size, `None` if it does not exist.
   fn len(&self, path: &str) -> io::Result<Option<u64>>;
+  /// What there is to know about a file without reading it, `None` if it does not exist.
+  fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+    Ok(self.len(path)?.map(|len| FileStat { len, version: None }))
+  }
   /// Append to `path`, creating it (and its folders) if needed.
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
   /// Create `path` with `data`; fails with [`ErrorKind::AlreadyExists`] if it exists.
@@ -63,10 +76,19 @@ fn check(path: &str) -> io::Result<()> {
 }
 
 /// Everything in memory: tests, and the web target until it has a persistent backend.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct MemoryStorage {
   files: BTreeMap<String, Vec<u8>>,
+  versions: BTreeMap<String, u128>,
 }
+
+impl PartialEq for MemoryStorage {
+  fn eq(&self, other: &Self) -> bool {
+    self.files == other.files
+  }
+}
+
+impl Eq for MemoryStorage {}
 
 impl MemoryStorage {
   pub fn new() -> Self {
@@ -80,11 +102,18 @@ impl MemoryStorage {
 
   /// Put a file as a sync client would: create it or overwrite it with whatever version arrived.
   pub fn put(&mut self, path: &str, data: Vec<u8>) {
+    self.changed(path);
     self.files.insert(path.to_string(), data);
   }
 
   pub fn delete(&mut self, path: &str) {
     self.files.remove(path);
+    self.versions.remove(path);
+  }
+
+  /// Random, so that no two processes give one version to different bytes.
+  fn changed(&mut self, path: &str) {
+    self.versions.insert(path.to_string(), Uuid::new_v4().as_u128());
   }
 }
 
@@ -119,8 +148,16 @@ impl Storage for MemoryStorage {
     Ok(self.files.get(path).map(|d| d.len() as u64))
   }
 
+  fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+    Ok(self.files.get(path).map(|d| FileStat {
+      len: d.len() as u64,
+      version: self.versions.get(path).copied(),
+    }))
+  }
+
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
     check(path)?;
+    self.changed(path);
     self.files.entry(path.to_string()).or_default().extend_from_slice(data);
     Ok(())
   }
@@ -130,13 +167,13 @@ impl Storage for MemoryStorage {
     if self.files.contains_key(path) {
       return Err(io::Error::new(ErrorKind::AlreadyExists, path.to_string()));
     }
-    self.files.insert(path.to_string(), data.to_vec());
+    self.put(path, data.to_vec());
     Ok(())
   }
 
   fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
     check(path)?;
-    self.files.insert(path.to_string(), data.to_vec());
+    self.put(path, data.to_vec());
     Ok(())
   }
 
@@ -146,12 +183,13 @@ impl Storage for MemoryStorage {
       .files
       .remove(from)
       .ok_or_else(|| io::Error::new(ErrorKind::NotFound, from.to_string()))?;
-    self.files.insert(to.to_string(), data);
+    self.versions.remove(from);
+    self.put(to, data);
     Ok(())
   }
 
   fn remove(&mut self, path: &str) -> io::Result<()> {
-    self.files.remove(path);
+    self.delete(path);
     Ok(())
   }
 }
@@ -164,9 +202,9 @@ mod fs {
   use std::fs::{self, File, OpenOptions};
   use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
   use std::path::{Path, PathBuf};
-  use std::time::{SystemTime, UNIX_EPOCH};
+  use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-  use super::{Storage, check};
+  use super::{FileStat, Storage, check};
 
   /// A notebook folder on the local file system (or a synced/network folder).
   #[derive(Clone, Debug)]
@@ -198,6 +236,33 @@ mod fs {
         None => Ok(()),
       }
     }
+  }
+
+  /// File times can be this coarse (FAT): a younger file may change again without getting a new one.
+  const TIME_STEP: Duration = Duration::from_secs(3);
+
+  /// The modification time, which sync clients set as they like, and the time the system keeps by itself: of the last
+  /// change on Unix, of the creation elsewhere.
+  fn version(meta: &fs::Metadata) -> Option<u128> {
+    let modified = meta.modified().ok()?;
+    #[cfg(unix)]
+    let system = {
+      use std::os::unix::fs::MetadataExt;
+      let since = Duration::new(meta.ctime().try_into().ok()?, meta.ctime_nsec().try_into().ok()?);
+      UNIX_EPOCH.checked_add(since)?
+    };
+    #[cfg(not(unix))]
+    let system = meta.created().unwrap_or(modified);
+    let now = SystemTime::now();
+    let settled = |t: SystemTime| match now.duration_since(t) {
+      Ok(age) => age > TIME_STEP,
+      Err(ahead) => ahead.duration() > TIME_STEP,
+    };
+    if !settled(modified) || !settled(system) {
+      return None;
+    }
+    let nanos = |t: SystemTime| Some(t.duration_since(UNIX_EPOCH).ok()?.as_nanos() as u64);
+    Some((u128::from(nanos(modified)?) << 64) | u128::from(nanos(system)?))
   }
 
   fn none_if_missing<T>(r: io::Result<T>) -> io::Result<Option<T>> {
@@ -262,6 +327,14 @@ mod fs {
 
     fn len(&self, path: &str) -> io::Result<Option<u64>> {
       Ok(none_if_missing(fs::metadata(self.path(path)?))?.map(|m| m.len()))
+    }
+
+    fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+      let meta = none_if_missing(fs::metadata(self.path(path)?))?;
+      Ok(meta.map(|m| FileStat {
+        len: m.len(),
+        version: version(&m),
+      }))
     }
 
     fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {

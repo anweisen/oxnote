@@ -18,6 +18,9 @@ read**, and a folder whose name starts with a device id belongs to that device. 
 - `seen` names only a seq, so after a clash it can claim more than the writer knew. That affects only which conflicts are
   reported, never the merge.
 - A copy that is a shorter version of the segment adds nothing and is no problem line.
+- The copy and the new version under the plain name arrive in any order, so a segment that was read can turn into
+  another one. What a store remembers of a segment describes the bytes it read, and a segment that does not start with
+  them any more leads to a full replay ([store](2026-12-04-m2-store-design.md), "Loading and applying").
 
 ## Cloned installations take a new device id (M12-1)
 

@@ -504,6 +504,7 @@ fn own_log_healing_during_a_rebuild_continues_the_log() {
   let folder = Flaky {
     inner: a.storage().clone(),
     fail: [own].into(),
+    ..Flaky::default()
   };
   let mut b = Store::open_with_cache(folder, cache, device(1)).unwrap();
   assert!(!b.writable());

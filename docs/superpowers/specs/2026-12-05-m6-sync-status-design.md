@@ -14,7 +14,8 @@ what was merged: a structured sync status from `oxnote-store`, shown in the desk
 - Torn last line of a segment (upload in progress): skipped, read again on refresh, warning.
 - A broken line inside a segment: rest of that segment skipped, warning.
 - A missing segment between others: a gap in the device's `seq`, warning; later ops still apply.
-- A segment that shrank (an older copy came back): not read again, warning.
+- A segment that shrank (an older copy came back): not read again, warning. (Since M12-1: a full replay, see the store
+  design.)
 - An asset whose bytes are absent or do not match the hash: `asset_bytes` returns `None`; the canvas shows a
   placeholder. No warning, nothing tells the user.
 - Zero-byte segments read as empty (nothing to apply); a zero-byte asset is a hash mismatch, so missing.
@@ -40,7 +41,8 @@ Gaps:
   placeholder, its own sequence numbers are unknown: writing would reuse them and the copies would be dropped as
   duplicates once the old segment reads. `Store::apply` then fails with `StoreError::OwnLogUnreadable`
   ("this device's log cannot be read right now, edits are paused until it can") and `Store::writable()` is false;
-  the refresh that reads them recomputes the next seq and segment and writing resumes.
+  the refresh that reads them recomputes the next seq and segment and writing resumes. The same holds while a segment of
+  the own log is gone, or operations it held are in no file any more (M12-1).
 - **Placeholders:** in `log/<device>/`, a name `.<segment>.icloud` (segment = 8 digits + `.jsonl`) with no
   `<segment>` file is a placeholder for that segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset.
   They are reported, never read or written. Other dot files stay ignored.

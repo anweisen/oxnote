@@ -4,7 +4,8 @@ use oxnote_core::{
   Block, BlockContent, Color, InkContent, InkPoint, InkTool, NotebookId, PageId, Paragraph, Point, SectionId, Stroke,
   StrokeId, TextContent, TextItem, TextRun,
 };
-use oxnote_store::{MemoryStorage, Op, Storage, Store};
+use oxnote_store::{FileStat, MemoryStorage, Op, Storage, Store};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io;
 use uuid::Uuid;
@@ -100,6 +101,10 @@ pub fn create_page(id: PageId, section: SectionId, pos: &str, title: &str) -> Op
 pub struct Flaky {
   pub inner: MemoryStorage,
   pub fail: BTreeSet<String>,
+  /// Does not know whether a file changed.
+  pub no_versions: bool,
+  /// Bytes handed out by `read_from`.
+  pub read: Cell<u64>,
 }
 
 impl Flaky {
@@ -119,12 +124,25 @@ impl Storage for Flaky {
 
   fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
     self.check(path)?;
-    self.inner.read_from(path, offset)
+    let data = self.inner.read_from(path, offset)?;
+    self
+      .read
+      .set(self.read.get() + data.as_ref().map_or(0, |d| d.len() as u64));
+    Ok(data)
   }
 
   fn len(&self, path: &str) -> io::Result<Option<u64>> {
     self.check(path)?;
     self.inner.len(path)
+  }
+
+  fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+    self.check(path)?;
+    let stat = self.inner.stat(path)?;
+    Ok(stat.map(|s| FileStat {
+      version: s.version.filter(|_| !self.no_versions),
+      ..s
+    }))
   }
 
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {

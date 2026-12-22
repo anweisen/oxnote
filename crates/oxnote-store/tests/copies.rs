@@ -302,6 +302,49 @@ fn a_shorter_copy_is_no_problem() {
 }
 
 #[test]
+fn a_copy_cut_short_of_another_copy_is_no_problem() {
+  let full = bytes(&base_and(&[page_line(3, 3, 12, "three")]));
+  let cut = full[..full.len() - 60].to_vec();
+  let (whole, short, shorter) = (copy(0, " (1)"), copy(0, " (2)"), copy(0, " (3)"));
+  let start = folder(&[(seg(0), base())]);
+  for order in [[0, 1], [1, 0]] {
+    let mut store = open(&start);
+    for i in order {
+      let (path, data) = [(&whole, &full), (&short, &cut)][i];
+      store.storage_mut().put(path, data.clone());
+      store.refresh().unwrap();
+      assert_like_a_full_replay(&store, path);
+    }
+    assert_eq!(problems(&store.sync_status()), [""; 0], "{order:?}");
+    store.write_snapshot().unwrap();
+    assert_like_a_full_replay(&restart(&store), "from a snapshot");
+  }
+  // two cut copies do not vouch for each other
+  let mut store = open(&start);
+  store.storage_mut().put(&short, cut.clone());
+  store.storage_mut().put(&shorter, cut[..cut.len() - 10].to_vec());
+  store.refresh().unwrap();
+  assert_eq!(problems(&store.sync_status()).len(), 2);
+}
+
+#[test]
+fn a_file_with_the_highest_number_does_not_move_the_own_log() {
+  let mut storage = folder(&[(seg(0), base())]);
+  storage.put(
+    &format!("log/{}/99999999-export.jsonl", device(1)),
+    b"{}\n{}\n".to_vec(),
+  );
+  for i in 0..3 {
+    let mut store = Store::open(storage, device(1)).unwrap();
+    own_edit(&mut store, "mine");
+    assert_eq!(store.op_count(), 3 + i);
+    storage = store.into_storage();
+  }
+  let logs = storage.files().keys().filter(|p| p.starts_with("log/")).count();
+  assert_eq!(logs, 2, "{:?}", storage.files().keys());
+}
+
+#[test]
 fn a_copy_that_goes_away_leaves_what_the_files_hold() {
   let full = base_and(&[page_line(3, 3, 12, "three")]);
   let mut store = open(&folder(&[(seg(0), base()), (copy(0, " (1)"), full.clone())]));
@@ -392,7 +435,12 @@ fn edits_pause_while_a_copy_of_the_own_log_is_unreadable() {
     };
     let inner = folder(&[(seg(0), base()), (file, base_and(&[page_line(3, 3, 12, "three")]))]);
     let fail = [path.clone()].into();
-    let mut store = Store::open(Flaky { inner, fail }, device(1)).unwrap();
+    let flaky = Flaky {
+      inner,
+      fail,
+      ..Flaky::default()
+    };
+    let mut store = Store::open(flaky, device(1)).unwrap();
     assert!(!store.writable(), "{path}");
     store.storage_mut().fail.clear();
     store.refresh().unwrap();
