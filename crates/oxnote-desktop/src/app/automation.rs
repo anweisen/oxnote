@@ -520,6 +520,7 @@ impl Viewer {
       "pen_mode": pen_mode,
       "animating": self.nav.animating(),
       "content": content,
+      "awaits_page": self.awaits_page(),
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),

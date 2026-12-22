@@ -2001,6 +2001,21 @@ fn a_closed_page_stops_looking_editable() {
   assert_eq!(strokes(&notebook), before + 1);
 }
 
+/// M14-6: a notebook without pages leaves the canvas empty without announcing a page.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notebook_without_pages_does_not_wait_for_one() {
+  let (dir, _, _, app, mut c) = open_fixture("no-pages");
+  let empty = dir.join("empty.oxnote");
+  Store::create(FsStorage::new(&empty), oxnote_core::NotebookId::new(), Uuid::new_v4()).unwrap();
+  c.ok(json!({"cmd": "open", "path": empty}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let state = state(&mut c);
+  assert!(state["content"].is_null(), "{state}");
+  assert_eq!(state["awaits_page"], false);
+  stop(app, c);
+}
+
 /// M14-6: a stroke in progress when the next notebook is ready stays on the page it was started on.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]

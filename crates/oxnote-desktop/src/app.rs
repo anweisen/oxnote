@@ -1520,7 +1520,8 @@ impl Viewer {
 
   /// Lets go of the open notebook, which finishes its writes in the background; false if it has to stay open.
   fn close_for_open(&mut self, cx: &mut Context<Self>) -> bool {
-    // a stroke in progress belongs to the page it was started on
+    // input still queued and a stroke in progress belong to the page they were made on
+    self.drain_pen(cx);
     self.pointer_up(cx);
     if let Err(message) = self.close_doc(cx) {
       if let Some(a) = &mut self.automation {
@@ -1537,6 +1538,12 @@ impl Viewer {
       self.clear_canvas();
     }
     true
+  }
+
+  /// Whether the empty canvas says that a page is coming.
+  fn awaits_page(&self) -> bool {
+    let open = self.doc.as_ref().is_some_and(|d| d.editor.page().is_some());
+    self.blank && (open || self.loading.path().is_some())
   }
 
   /// The page on the canvas is not open any more. A page still being prepared for it is dropped.
@@ -2108,23 +2115,20 @@ impl Render for Viewer {
                 )
                 .size_full(),
               )
-              .when(
-                self.blank && (self.doc.is_some() || self.loading.path().is_some()),
-                |d| {
-                  d.child(
-                    div()
-                      .absolute()
-                      .top(px(12.0))
-                      .left(px(12.0))
-                      .px_2()
-                      .py_1()
-                      .rounded_md()
-                      .bg(rgb(0x2b2f36))
-                      .child(overlay_probe(entity.clone()))
-                      .child("Loading..."),
-                  )
-                },
-              )
+              .when(self.awaits_page(), |d| {
+                d.child(
+                  div()
+                    .absolute()
+                    .top(px(12.0))
+                    .left(px(12.0))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(0x2b2f36))
+                    .child(overlay_probe(entity.clone()))
+                    .child("Loading..."),
+                )
+              })
               .child(
                 div()
                   .absolute()
