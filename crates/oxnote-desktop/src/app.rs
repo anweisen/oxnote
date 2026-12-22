@@ -566,10 +566,17 @@ impl Viewer {
     self.drain_pen(cx);
     let was = self.nav.animating();
     let zoom = self.view.zoom;
-    // asked before the time is read: the answer may take a moment
-    let refresh = crate::refresh::last();
-    let shown = self.frame_clock.shown_ms(self.nav_ms(), refresh);
-    let more = self.nav.step(&mut self.view, shown);
+    let more = if was {
+      // asked before the time is read: the answer may take a moment
+      let refresh = crate::refresh::last();
+      if let Some((_, period)) = refresh {
+        self.nav.set_frame_ms(period);
+      }
+      let shown = self.frame_clock.shown_ms(self.nav_ms(), refresh);
+      self.nav.step(&mut self.view, shown)
+    } else {
+      false
+    };
     if was {
       // the last step moved the view too
       self.redraw = true;

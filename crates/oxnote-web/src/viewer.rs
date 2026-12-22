@@ -757,8 +757,7 @@ impl Viewer {
     if self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
       return false;
     }
-    self.wheel_view(dx, dy, delta_mode, ctrl, shift, pinch, Point::new(x, y), ticks);
-    true
+    self.wheel_view(dx, dy, delta_mode, ctrl, shift, pinch, Point::new(x, y), ticks)
   }
 
   /// Stops a wheel glide or fling where the view is now; a zoom animation goes on (a key).
@@ -1005,14 +1004,14 @@ impl Viewer {
     pinch: bool,
     at: Point,
     ticks: f32,
-  ) {
+  ) -> bool {
     if ctrl {
       if dy == 0.0 || !dy.is_finite() {
-        return;
+        return false;
       }
       if pinch && delta_mode == 0 && dy.abs() < NOTCH_MIN_PX {
         self.nav.zoom_by(&mut self.view, (-dy / PINCH_PX).exp(), at);
-        return;
+        return true;
       }
       let notches = match delta_mode {
         1 => Some(-dy / 3.0),
@@ -1024,10 +1023,10 @@ impl Viewer {
         Some(n) => self.nav.wheel_zoom(&mut self.view, n, at, now_ms()),
         None => self.nav.zoom_by(&mut self.view, (-dy / ZOOM_PX).exp(), at),
       }
-      return;
+      return true;
     }
     if dx == 0.0 && dy == 0.0 {
-      return;
+      return false;
     }
     let notch = match delta_mode {
       1 | 2 => [dx, dy].iter().all(|d| *d == 0.0 || line_notch(*d, ticks)),
@@ -1044,6 +1043,7 @@ impl Viewer {
       _ => (dpr, dpr),
     };
     self.nav.scroll(&mut self.view, -dx * sx, -dy * sy, notch, now_ms());
+    true
   }
 
   /// The tip to show for the hovering pointer, where it would do something on the page.

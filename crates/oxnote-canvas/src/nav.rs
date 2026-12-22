@@ -78,7 +78,11 @@ impl FrameClock {
         let lead = period / 4.0;
         now_ms + lead - (since + lead).rem_euclid(period) + period
       }
-      _ => now_ms,
+      _ => match self.last {
+        // a brief gap in compositor timing keeps the previous presentation offset instead of stalling a frame
+        Some((at, shown)) if (0.0..=100.0).contains(&(now_ms - at)) => shown + (now_ms - at),
+        _ => now_ms,
+      },
     };
     let shown = match self.last {
       // two frames for one refresh: the display is faster than reported, or its timing was unknown for a moment
@@ -485,9 +489,20 @@ impl Navigator {
     self.samples.clear();
   }
 
+  /// Tells the navigator the display's refresh period in ms (e.g. from the compositor), so the first glide or fling
+  /// frame matches the display rate immediately.
+  pub fn set_frame_ms(&mut self, period_ms: f64) {
+    if (1.0..=100.0).contains(&period_ms) {
+      self.frame_ms = Some(period_ms);
+    }
+  }
+
   /// Moves the view on to `now_ms` ([`FrameClock::shown_ms`]); a time before the latest one counts as that one.
   /// Whether the view still moves.
   pub fn step(&mut self, view: &mut View, now_ms: f64) -> bool {
+    if !self.animating() {
+      return false;
+    }
     let now_ms = self.stepped_ms.map_or(now_ms, |t| now_ms.max(t));
     let since = now_ms - self.stepped_ms.replace(now_ms).unwrap_or(now_ms);
     let usual = self.frame_ms.unwrap_or(FRAME_MS);
@@ -495,7 +510,7 @@ impl Navigator {
     if (2.0..=STALL_MS).contains(&since) {
       self.frame_ms = Some(usual + (since - usual) / 4.0);
     }
-    let first_ms = usual.min(FRAME_MS);
+    let first_ms = self.frame_ms.unwrap_or(FRAME_MS).min(FRAME_MS);
     if let Some(anim) = &mut self.zoom
       && anim.follow
     {
@@ -1464,9 +1479,9 @@ mod tests {
       nav.step(&mut view, 16.0);
       nav.step(&mut view, 48.0);
       let at = (view.origin, view.zoom);
+      let (mut even, mut same) = (nav.clone(), view);
       assert!(nav.step(&mut view, 40.0), "{name}");
       assert_eq!((view.origin, view.zoom), at, "{name} stays");
-      let (mut even, mut same) = (nav.clone(), view);
       nav.step(&mut view, 56.0);
       even.step(&mut same, 56.0);
       assert_ne!((view.origin, view.zoom), at, "{name} goes on");
@@ -1477,21 +1492,37 @@ mod tests {
   #[test]
   fn the_first_frame_moves_no_further_than_the_next_ones_allow() {
     for hz in [60.0, 120.0, 240.0] {
-      let (mut nav, mut view) = (default_nav(), default_view());
       let dt = 1000.0 / hz;
+      // learned from a prior animation on hosts without compositor period reporting
+      let (mut nav, mut view) = (default_nav(), default_view());
+      notch_down(&mut nav, &mut view, 0.0);
       let mut now = 0.0;
-      for _ in 0..40 {
-        nav.step(&mut view, now);
+      while nav.step(&mut view, now) {
         now += dt;
       }
+      now += 100.0;
+      let start_y = view.origin.y;
       notch_down(&mut nav, &mut view, now);
       nav.step(&mut view, now);
-      let first = view.origin.y;
+      let first = view.origin.y - start_y;
       nav.step(&mut view, now + dt);
-      let second = view.origin.y - first;
+      let second = view.origin.y - start_y - first;
       assert!(
         (1.0..1.3).contains(&(first / second)),
-        "{hz} Hz: {first}, then {second}"
+        "{hz} Hz learned: {first}, then {second}"
+      );
+
+      // seeded directly from compositor refresh period on the very first glide
+      let (mut seeded, mut sview) = (default_nav(), default_view());
+      seeded.set_frame_ms(dt);
+      notch_down(&mut seeded, &mut sview, 0.0);
+      seeded.step(&mut sview, 0.0);
+      let first = sview.origin.y;
+      seeded.step(&mut sview, dt);
+      let second = sview.origin.y - first;
+      assert!(
+        (1.0..1.3).contains(&(first / second)),
+        "{hz} Hz seeded: {first}, then {second}"
       );
     }
   }
@@ -1601,8 +1632,29 @@ mod tests {
   }
 
   #[test]
+  fn idle_steps_do_not_shrink_the_first_glide_frame() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    let (mut baseline, mut base_view) = (default_nav(), default_view());
+    for i in 1..=40 {
+      assert!(!nav.step(&mut view, f64::from(i) * 3.0));
+    }
+    notch_down(&mut nav, &mut view, 200.0);
+    notch_down(&mut baseline, &mut base_view, 200.0);
+    nav.step(&mut view, 200.0);
+    baseline.step(&mut base_view, 200.0);
+    assert_close(view.origin.y, base_view.origin.y, 1e-4);
+  }
+
+  #[test]
   fn every_frame_is_shown_later_than_the_one_before() {
     let period = 1000.0 / 60.0;
+    // a transient None at 60 Hz must not stall a frame and double the next one
+    let mut clock60 = FrameClock::default();
+    let s0 = clock60.shown_ms(0.0, Some((0.0, period)));
+    let s1 = clock60.shown_ms(period + 0.5, None);
+    let s2 = clock60.shown_ms(2.0 * period + 0.1, Some((0.1, period)));
+    assert!((12.0..=22.0).contains(&(s1 - s0)), "60 Hz gap: {} -> {}", s0, s1);
+    assert!((12.0..=22.0).contains(&(s2 - s1)), "60 Hz recovery: {} -> {}", s1, s2);
     // a second display at 144 Hz; the timing is unknown now and then
     let mut clock = FrameClock::default();
     let mut last = 0.0;

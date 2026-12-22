@@ -8,19 +8,26 @@
   reason = "Win32 DwmGetCompositionTimingInfo and QueryPerformanceCounter FFI"
 )]
 pub fn last() -> Option<(f64, f64)> {
+  use std::sync::OnceLock;
   use windows::Win32::Foundation::HWND;
   use windows::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
   use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+  static FREQ: OnceLock<i64> = OnceLock::new();
+  let frequency = *FREQ.get_or_init(|| {
+    let mut f = 0;
+    // SAFETY: `f` is a local i64 that outlives the call; 0 on failure is rejected by `in_ms`
+    let _ = unsafe { QueryPerformanceFrequency(&raw mut f) };
+    f
+  });
   let mut info = DWM_TIMING_INFO {
     cbSize: size_of::<DWM_TIMING_INFO>() as u32,
     ..Default::default()
   };
-  let (mut now, mut frequency) = (0, 0);
+  let mut now = 0;
   // SAFETY: the out pointers are locals that outlive the calls, `cbSize` is the struct's size
   unsafe {
     DwmGetCompositionTimingInfo(HWND::default(), &raw mut info).ok()?;
     QueryPerformanceCounter(&raw mut now).ok()?;
-    QueryPerformanceFrequency(&raw mut frequency).ok()?;
   }
   in_ms(now, info.qpcVBlank, info.qpcRefreshPeriod, frequency)
 }
