@@ -21,7 +21,7 @@ pub fn replica(device: Uuid) -> Store<MemoryStorage> {
   let mut storage = MemoryStorage::new();
   storage.put(
     "oxnote.json",
-    format!(r#"{{"format":1,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
+    format!(r#"{{"format":2,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
   );
   Store::open_with_cache(storage, MemoryStorage::new(), device).unwrap()
 }

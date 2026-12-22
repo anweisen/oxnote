@@ -159,7 +159,7 @@ mod tests {
     let mut folder = MemoryStorage::new();
     folder.put(
       "oxnote.json",
-      format!(r#"{{"format":1,"notebook":"{}"}}"#, Uuid::new_v4()).into_bytes(),
+      format!(r#"{{"format":2,"notebook":"{}"}}"#, Uuid::new_v4()).into_bytes(),
     );
     let mut s = store(folder, device);
     let op = oxnote_store::Op::CreateSection {

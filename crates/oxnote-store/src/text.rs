@@ -165,11 +165,18 @@ impl TextDoc {
     let chunks = flatten(content)?;
     let doc = Doc::with_client_id(base_client(block, generation));
     let text = doc.get_or_insert_text(TEXT);
+    let string: String = chunks.iter().map(|c| c.text.as_str()).collect();
     {
+      // text first, then one attribute at a time: inserting with attributes sets two at some places, in an order that
+      // yrs takes from a hash map, and the ids of all later characters would depend on it
       let mut txn = doc.transact_mut();
-      for c in &chunks {
-        let at = text.len(&txn);
-        text.insert_with_attributes(&mut txn, at, &c.text, attrs(c));
+      text.insert(&mut txn, 0, &string);
+      // from the end, so that yrs walks over no marks to reach a place
+      let mut end = string.len() as u32;
+      for c in chunks.iter().rev() {
+        let len = c.text.len() as u32;
+        end -= len;
+        text.format(&mut txn, end, len, attrs(c));
       }
     }
     Some(Self {
@@ -537,5 +544,96 @@ mod tests {
         assert!(c.plain_text().starts_with("abc"), "{c:?}");
       }
     }
+  }
+
+  /// The text is `new` after every edit, for whichever client wrote it, also when its attributes changed.
+  #[test]
+  fn an_edit_of_formatted_text_gives_the_new_text() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move |n: u64| {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      seed % n
+    };
+    let ids: Vec<_> = (0..4).map(|_| oxnote_core::NodeId::new()).collect();
+    let mut wrong = Vec::new();
+    for round in 0..300 {
+      let mut random = || TextContent {
+        items: (0..1 + next(3))
+          .map(|i| {
+            let runs = (0..next(3)).map(|_| {
+              let mut run = TextRun::plain(["a", "bb", "abä"][next(3) as usize]);
+              run.style.bold = next(2) == 0;
+              run
+            });
+            TextItem::Paragraph(Paragraph {
+              id: ids[i as usize],
+              runs: runs.collect(),
+              ..Default::default()
+            })
+          })
+          .collect(),
+      };
+      let block = BlockId::new();
+      let mut docs = TextDocs::default();
+      let mut now = random();
+      for step in 0..6 {
+        let new = random();
+        let Some(update) = docs.update(block, &now, &new, random_client()) else {
+          continue;
+        };
+        let got = docs.apply(block, &now, &update).unwrap();
+        if flatten(&got).map(|c| styled(&c)) != flatten(&new).map(|c| styled(&c)) {
+          wrong.push((round, step, now, new, got));
+          break;
+        }
+        now = got;
+      }
+    }
+    let first = wrong
+      .iter()
+      .min_by_key(|w| flatten(&w.2).unwrap().len() + flatten(&w.3).unwrap().len());
+    assert!(
+      wrong.is_empty(),
+      "{} of 300 wrong, one of them: {first:#?}",
+      wrong.len()
+    );
+  }
+
+  fn styled(chunks: &[Chunk]) -> Vec<(char, String)> {
+    chars(chunks)
+      .into_iter()
+      .map(|(c, chunk)| (c, chunk.value.clone()))
+      .collect()
+  }
+
+  /// Updates name characters by their place in the base, so every device has to build the same one.
+  #[test]
+  fn the_base_is_the_same_every_time() {
+    let run = |s: &str, bold: bool| {
+      let mut run = TextRun::plain(s);
+      run.style.bold = bold;
+      run
+    };
+    let paragraph = |runs| {
+      TextItem::Paragraph(Paragraph {
+        id: oxnote_core::NodeId::new(),
+        runs,
+        ..Default::default()
+      })
+    };
+    let content = TextContent {
+      items: vec![
+        paragraph(vec![run("one", true), run("two", false), run("k\u{e4}se", true)]),
+        paragraph(vec![]),
+        paragraph(vec![run("four", false), run("five", true)]),
+      ],
+    };
+    let block = BlockId::new();
+    let base = || TextDoc::base(block, 0, &content).unwrap();
+    assert_eq!(base().content(), content);
+    let first = base().saved().state;
+    assert!((0..40).all(|_| base().saved().state == first));
   }
 }

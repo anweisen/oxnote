@@ -7,7 +7,7 @@ pub fn legacy() -> Store<MemoryStorage> {
   let mut storage = MemoryStorage::new();
   storage.put(
     "oxnote.json",
-    br#"{"format":1,"notebook":"00000000-0000-0000-0000-00000000b00c"}"#.to_vec(),
+    br#"{"format":2,"notebook":"00000000-0000-0000-0000-00000000b00c"}"#.to_vec(),
   );
   storage.put(
     "log/00000000-0000-0000-0000-000000000001/00000000.jsonl",

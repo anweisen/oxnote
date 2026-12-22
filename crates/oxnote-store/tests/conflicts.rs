@@ -763,7 +763,7 @@ fn folder(segments: &[(Uuid, u32, Vec<String>)]) -> MemoryStorage {
   let mut storage = MemoryStorage::new();
   storage.put(
     "oxnote.json",
-    format!(r#"{{"format":1,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
+    format!(r#"{{"format":2,"notebook":"{}"}}"#, NOTEBOOK.0).into_bytes(),
   );
   for (device, n, lines) in segments {
     let data: String = lines.iter().map(|l| format!("{l}\n")).collect();

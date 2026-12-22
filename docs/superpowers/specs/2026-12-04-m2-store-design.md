@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":1,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":2,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -227,7 +227,7 @@ Conflict rules, all following from replay order:
   ignores the tombstone fails it).
 - Text merges per character since 2026-12-04 (M6, `crates/oxnote-store/src/text.rs`, choice in
   `docs/research/text-crdt.md`): a text block whose items are all paragraphs gets a Yrs document with the first
-  `text_update`; its base is built from the block's content by a client id derived from block id and generation, so
+  `text_update`; its base (plain text, then one attribute at a time, M12-5) is built from the block's content by a client id derived from block id and generation, so
   every device builds the identical base. Updates are written with a random client id per store instance (a new one
   after each full replay), never one made from the device id: two installations sharing a device id would give the same
   ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). While an update that later

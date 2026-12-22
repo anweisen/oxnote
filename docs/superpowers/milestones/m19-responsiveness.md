@@ -73,6 +73,14 @@ Expected: a notch starts to move the page with the next frame and glides to its 
 stop, and the distance per notch stays as it is. Touchpads and touch, which are smooth already, are not eased again.
 Off with reduced motion.
 
+### M19-8 The first edit of a very long text box blocks
+
+Status: open (found with M12-5, 2026-12-22).
+
+The first text update of a block builds a Yrs document from its content on the UI thread: 0.6 s for 2,000 formatted
+paragraphs, and every later commit decodes and encodes the whole document. Expected: a pause in typing costs no visible
+frame, however long the text is. Verify with a benchmark of the first and the hundredth commit in a long box.
+
 ### M19-6 Budgets for all pages, tools and hosts
 
 Status: open, after M19-1 to M19-5.

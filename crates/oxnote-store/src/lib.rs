@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! <name>.oxnote/
-//!   oxnote.json                  {"format":1,"notebook":"<uuid>"}
+//!   oxnote.json                  {"format":2,"notebook":"<uuid>"}
 //!   log/<device>/<n>.jsonl       operations of one device, 8-digit segment counter
 //!   assets/<h0h1>/<sha256 hex>   asset bytes
 //! ```

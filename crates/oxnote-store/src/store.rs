@@ -27,13 +27,13 @@ use crate::status::clash_text;
 use crate::storage::{FileStat, MemoryStorage, Storage};
 use crate::text::random_client;
 
-/// Version of the folder layout in `oxnote.json`.
-pub const FOLDER_FORMAT: u32 = 1;
+/// Version of the notebook folder in `oxnote.json` (2: the base that text updates build on, M12-5).
+pub const FOLDER_FORMAT: u32 = 2;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
-/// of a shared device id, M12).
-pub const SNAPSHOT_FORMAT: u32 = 6;
+/// of a shared device id, M12; 7: text bases, M12-5).
+pub const SNAPSHOT_FORMAT: u32 = 7;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -62,7 +62,9 @@ pub enum StoreError {
   NotANotebook,
   #[error("oxnote.json: {0}")]
   BadHeader(String),
-  #[error("notebook folder format {0} is not supported")]
+  #[error(
+    "this notebook has format {0}, this oxnote reads format {FOLDER_FORMAT}: open it with a matching version or import it again"
+  )]
   UnsupportedFormat(u32),
   #[error("there already is a notebook here")]
   AlreadyExists,

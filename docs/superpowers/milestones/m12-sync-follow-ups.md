@@ -59,3 +59,18 @@ and inserted again.
 
 Verify: a store test with two devices that each change the start and the end of one block: the middle appears once. The
 size of a text operation does not grow with the unchanged text.
+
+### M12-5 Deleted formatted text comes back
+
+Status: done (2026-12-22; found in the review of M19-2).
+
+Problem: a text update names characters by their place in the base that every device builds from the block's content.
+Where the style changed, Yrs set two attributes in the order of a hash map, so about every second build of such a base had
+other places. An update made on one build then deleted other characters on the next: after typing two bold lines and
+deleting the last, or after reopening the notebook, deleted text was back in half of the cases, on one device already.
+
+Now the base is the plain text first, then one attribute at a time, always in the same order. Building it is
+faster too: 0.16 ms (was 0.50) for 20 paragraphs of three runs, 0.6 s (was 0.93) for 2,000. Notebooks with older text
+updates cannot be read reliably, so the folder format is 2 and older folders are refused with a message.
+
+Verified by random edits of formatted text (24 of 300 histories were wrong, now none) and by comparing 40 builds.
