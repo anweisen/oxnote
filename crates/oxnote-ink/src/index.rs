@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use oxnote_core::{Point, Rect, Stroke};
 
-use crate::hit::segment_segment;
+use crate::hit::capsule_hits;
 use crate::style::radius_at;
 
 /// Cell edge in points: a few handwritten letters per cell, an eraser sample touches 1 to 4 cells.
@@ -280,8 +280,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         {
           return false;
         }
-        let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), (a.x, a.y), (b.x, b.y));
-        d <= p[2] + s * (q[2] - p[2]) + r
+        capsule_hits([p[0], p[1]], [q[0], q[1]], p[2], q[2], (a.x, a.y), (b.x, b.y), r)
       });
       if hit {
         out.push(e.key);

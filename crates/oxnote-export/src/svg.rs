@@ -69,14 +69,19 @@ fn stroke_svg(stroke: &Stroke, out: &mut String) {
   let _ = write!(out, r#"<g stroke="{color}"{opacity_attr}{cap}>"#);
   let xy = pts.xy();
   for i in 0..xy.len() - 1 {
-    let width = radius_at(stroke.width, pts, i) + radius_at(stroke.width, pts, i + 1);
+    let (p, q) = (xy[i], xy[i + 1]);
+    let (rp, rq) = (radius_at(stroke.width, pts, i), radius_at(stroke.width, pts, i + 1));
+    let (p, q, width) = match oxnote_ink::hit::containing_disc(p, q, rp, rq) {
+      Some((center, r)) => (center, center, 2. * r),
+      None => (p, q, rp + rq),
+    };
     let _ = write!(
       out,
       r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke-width="{}"/>"#,
-      num(xy[i][0]),
-      num(xy[i][1]),
-      num(xy[i + 1][0]),
-      num(xy[i + 1][1]),
+      num(p[0]),
+      num(p[1]),
+      num(q[0]),
+      num(q[1]),
       num(width.max(0.1))
     );
   }
@@ -130,12 +135,26 @@ mod tests {
   }
 
   #[test]
+  fn wide_dot_uses_outer_disc() {
+    for x in [0., 0.125] {
+      let points = vec![InkPoint::new(x, 0.), InkPoint::with_pressure(0., 0., 1.)];
+      let svg = ink_svg(&InkContent {
+        strokes: vec![stroke(points, InkTool::Pen)],
+      });
+      assert!(
+        svg.contains(r#"x1="0" y1="0" x2="0" y2="0" stroke-width="3.5""#),
+        "{svg}"
+      );
+    }
+  }
+
+  #[test]
   fn stored_width_without_pressure() {
     let points = vec![
       InkPoint::new(0., 0.),
       InkPoint {
         width_factor: Some(3.),
-        ..InkPoint::new(1., 0.)
+        ..InkPoint::new(5., 0.)
       },
     ];
     let svg = ink_svg(&InkContent {

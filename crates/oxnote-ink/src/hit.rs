@@ -70,6 +70,21 @@ pub fn segment_segment(p0: P, p1: P, q0: P, q1: P) -> (f32, f32, f32) {
   (dot(d, d).sqrt(), s, t)
 }
 
+/// When one end disc contains the other, the whole tapered capsule is that disc.
+pub fn containing_disc(p: [f32; 2], q: [f32; 2], rp: f32, rq: f32) -> Option<([f32; 2], f32)> {
+  let dx = p[0] - q[0];
+  let dy = p[1] - q[1];
+  (dx * dx + dy * dy <= (rp - rq).powi(2)).then_some(if rp >= rq { (p, rp) } else { (q, rq) })
+}
+
+pub(crate) fn capsule_hits(p: [f32; 2], q: [f32; 2], rp: f32, rq: f32, a: P, b: P, radius: f32) -> bool {
+  if let Some(([x, y], r)) = containing_disc(p, q, rp, rq) {
+    return point_segment_distance((x, y), a, b) <= r + radius;
+  }
+  let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), a, b);
+  d <= rp + s * (rq - rp) + radius
+}
+
 /// Whether a capsule of `radius` around `a..b` (page points) touches `stroke` drawn at `origin`.
 pub fn stroke_hits_segment(stroke: &Stroke, origin: Point, a: Point, b: Point, radius_pt: f32) -> bool {
   let pts = &stroke.points;
@@ -79,9 +94,8 @@ pub fn stroke_hits_segment(stroke: &Stroke, origin: Point, a: Point, b: Point, r
   (0..n.saturating_sub(1).max(usize::from(n > 0))).any(|i| {
     let j = (i + 1).min(n - 1);
     let (p, q) = (xy[i], xy[j]);
-    let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), a, b);
     let (rp, rq) = (radius_at(stroke.width, pts, i), radius_at(stroke.width, pts, j));
-    d <= rp + s * (rq - rp) + radius_pt
+    capsule_hits(p, q, rp, rq, a, b, radius_pt)
   })
 }
 

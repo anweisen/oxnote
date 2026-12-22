@@ -223,6 +223,64 @@ mod tests {
   }
 
   #[test]
+  fn wide_dot_extent_at_every_level() {
+    let samples = [(0., 0.125), (0.125, 0.25), (0., 0.3125), (0., 0.34375), (0.0625, 0.125)];
+    let mut s = stroke(
+      InkTool::Pen,
+      samples
+        .map(|(x, p)| InkPoint {
+          width_factor: Some(oxnote_ink::pressure_width(p)),
+          ..InkPoint::with_pressure(x, 0., p)
+        })
+        .into(),
+    );
+    s.width = 9.921;
+    s.canonicalize();
+    assert!(s.points.iter().all(|p| p.width_factor.is_none()));
+    let extent = |discs: Vec<([f32; 2], f32)>| {
+      discs
+        .into_iter()
+        .fold([f32::NEG_INFINITY; 4], |[l, r, t, b], ([x, y], radius)| {
+          [
+            l.max(radius - x),
+            r.max(radius + x),
+            t.max(radius - y),
+            b.max(radius + y),
+          ]
+        })
+    };
+    let raw = extent(samples.map(|(x, p)| ([x, 0.], s.width * (0.25 + 1.5 * p) / 2.)).into());
+    let mut levels = crate::scene::StrokeLevels::default();
+    levels.motion_tolerance = Some(crate::detail::MOTION_TOLERANCE_PT);
+    for fit in [false, true] {
+      s.fit_to_curve = fit;
+      levels.expand(&s, Point::ZERO, true);
+      for (level, shapes) in levels.out.iter().enumerate() {
+        let drawn = extent(shapes.iter().flat_map(|s| [(s.a, s.ra), (s.b, s.rb)]).collect());
+        assert_eq!(drawn, raw, "fit={fit} level={level}");
+      }
+    }
+  }
+
+  #[test]
+  fn wide_dot_hits_match_outer_disc() {
+    for x in [0., 0.125] {
+      let s = stroke(
+        InkTool::Pen,
+        vec![InkPoint::new(x, 0.), InkPoint::with_pressure(0., 0., 1.)],
+      );
+      let mut index = oxnote_ink::StrokeIndex::default();
+      index.insert(1, &s, Point::ZERO);
+      for (x, expected) in [(3.49, true), (3.51, false)] {
+        let p = Point::new(x, 0.);
+        let direct = oxnote_ink::stroke_hits_point(&s, Point::ZERO, p, 0.);
+        let indexed = !index.hit_point(p, 0.).is_empty();
+        assert_eq!((direct, indexed), (expected, expected));
+      }
+    }
+  }
+
+  #[test]
   fn stored_width_matches_canvas_and_both_hit_paths() {
     let point = InkPoint {
       width_factor: Some(3.),

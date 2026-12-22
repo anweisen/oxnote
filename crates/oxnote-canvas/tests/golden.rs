@@ -1970,6 +1970,33 @@ fn fit_to_curve_translucent() {
   check_controls("fit_to_curve_translucent", size, &rgba, DEFAULT, None);
 }
 
+#[test]
+fn wide_dot_at_400_percent() {
+  let Some(gpu) = gpu() else { return };
+  let dot = |x: f32, fit| {
+    let points = [(0., 0.125), (0.125, 0.25), (0., 0.3125), (0., 0.34375), (0.0625, 0.125)]
+      .map(|(dx, p)| InkPoint::with_pressure(x + dx, 6., p));
+    let mut s = stroke(InkTool::Pen, Color::BLACK, 9.921, points.into());
+    s.fit_to_curve = fit;
+    s
+  };
+  let ink = InkContent {
+    strokes: vec![dot(6., false), dot(18., true)],
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let v = view((128, 64), 4.0, Point::ZERO);
+  let rgba = render(&gpu, &p, &Notebook::new("t"), &MemoryAssetStore::new(), v);
+  let black = |x: usize, y: usize| rgba[4 * (128 * y + x)] < 128;
+  let expected = 9.921 * (0.25 + 1.5 * 0.34375) * 16. / 3.;
+  for x in [32, 96] {
+    let width = (x - 32..x + 32).filter(|&i| black(i, 32)).count();
+    let height = (0..64).filter(|&i| black(x, i)).count();
+    for size in [width, height] {
+      assert!((size as f32 - expected).abs() <= 1., "center {x}, {width} x {height}");
+    }
+  }
+}
+
 /// A fit-to-curve stroke whose pressure ramps from 0 to 1 at 400 %: the width grows smoothly along the curve.
 #[test]
 fn pressure_ramp() {

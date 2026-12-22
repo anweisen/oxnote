@@ -10,7 +10,7 @@ pub const CURVE_TOLERANCE_PT: f32 = 0.05;
 /// Most line segments per span between two input points.
 pub const MAX_SUBDIVISIONS: usize = 16;
 
-/// Appends the curve through `points` to `out`: every input point (minus consecutive repeats) and up to
+/// Appends the curve through `points` to `out`: the widest sample at each consecutive run of equal positions and up to
 /// [`MAX_SUBDIVISIONS`]` - 1` points between each pair. With fewer than three distinct points, or a non-finite
 /// coordinate, the points are copied unchanged.
 pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint>) {
@@ -20,7 +20,11 @@ pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint
     if !q.x.is_finite() || !q.y.is_finite() {
       finite = false;
     }
-    if p.last().is_none_or(|l| l.x != q.x || l.y != q.y) {
+    if let Some(last) = p.last_mut().filter(|l| l.x == q.x && l.y == q.y) {
+      if crate::point_factor(&q) > crate::point_factor(last) {
+        *last = q;
+      }
+    } else {
       p.push(q);
     }
   }
