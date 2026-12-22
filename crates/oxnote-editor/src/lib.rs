@@ -8,6 +8,7 @@
 mod change;
 mod editor;
 mod geom;
+mod hold;
 pub mod route;
 pub mod settings;
 mod text;

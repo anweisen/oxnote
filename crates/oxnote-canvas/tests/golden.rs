@@ -4213,3 +4213,70 @@ fn highlighter_widths_ignore_pressure() {
     &[3.0, 4.0, 6.0, 8.0],
   );
 }
+
+/// A stroke through `points`, 40 samples a leg with a wobble of 0.7 pt, as the pen leaves it before it is held.
+fn hand_drawn(legs: &[&dyn Fn(f32) -> Point]) -> Vec<InkPoint> {
+  let n = 40;
+  let mut out = Vec::new();
+  for leg in legs {
+    for i in 0..=n {
+      let (p, k) = (leg(i as f32 / n as f32), out.len() as f32);
+      out.push(InkPoint {
+        pressure: Some(0.5 + 0.2 * (k * 0.11).sin()),
+        t_ms: Some(out.len() as u32 * 8),
+        ..InkPoint::new(p.x + 0.7 * (k * 0.41).sin(), p.y + 0.7 * (k * 0.33).cos())
+      });
+    }
+  }
+  out
+}
+
+/// Strokes that were held still (M18-1): on the left as drawn, on the right as the shape they snap to.
+#[test]
+fn snapped_shapes() {
+  let Some(gpu) = gpu() else { return };
+  let line = |a: (f32, f32), b: (f32, f32)| move |t: f32| Point::new(a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+  let rectangle = hand_drawn(&[
+    &line((20., 20.), (131., 23.)),
+    &line((131., 23.), (129., 92.)),
+    &line((129., 92.), (18., 89.)),
+    &line((18., 89.), (20., 21.)),
+  ]);
+  // a box with a flat arch as its lid: 100 wide, 15 high
+  let arch = |t: f32| {
+    let (r, half) = (90.8f32, 0.5834f32);
+    let a = half * (1. - 2. * t);
+    Point::new(75. + r * a.sin(), 150. + r - r * a.cos())
+  };
+  let mixed = hand_drawn(&[
+    &line((25., 165.), (27., 230.)),
+    &line((27., 230.), (124., 228.)),
+    &line((124., 228.), (125., 165.)),
+    &arch,
+  ]);
+  let mut strokes = Vec::new();
+  for (drawn, segments) in [(rectangle, 4), (mixed, 4)] {
+    let raw = stroke(InkTool::Pen, Color::BLACK, 2.0, drawn);
+    let points: Vec<InkPoint> = raw.points.iter().collect();
+    let shape = oxnote_ink::shape::fit(&points, raw.width, 0.75).expect("fits");
+    assert_eq!((shape.segments.len(), shape.closed), (segments, true));
+    let mut clean = Stroke {
+      width: shape.width,
+      points: shape.points(),
+      ..stroke(InkTool::Pen, Color::rgb(200, 30, 30), 2.0, vec![])
+    };
+    clean.points.translate(150., 0.);
+    strokes.extend([raw, clean]);
+  }
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+  let size = (620, 500);
+  let nb = Notebook::new("t");
+  let img = render(
+    &gpu,
+    &p,
+    &nb,
+    &MemoryAssetStore::default(),
+    view(size, 1.5, Point::ZERO),
+  );
+  check_with("snapped_shapes", size, &img, DEFAULT);
+}

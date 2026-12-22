@@ -417,6 +417,7 @@ function penRow() {
 }
 
 let tickTimer = null;
+let holdTimer = null;
 
 function afterEdit() {
   if (!viewer) return;
@@ -442,6 +443,15 @@ function afterEdit() {
       viewer.tick();
       afterEdit();
     }, 100);
+  }
+  // a stroke held still snaps to a shape, also when the pointer sends nothing; one timer, which looks again when due
+  const due = holdTimer ? undefined : viewer.hold_due();
+  if (due !== undefined) {
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      viewer.hold();
+      afterEdit();
+    }, Math.ceil(due));
   }
   redraw();
 }
@@ -615,6 +625,10 @@ function input() {
     viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
     saveSettings();
   };
+  // holding a pen or finger still snaps the stroke: no menu for the long press
+  stage.addEventListener("contextmenu", (e) => {
+    if (inking || e.pointerType === "pen" || e.pointerType === "touch") e.preventDefault();
+  });
   stage.addEventListener("pointerdown", (e) => {
     if (!viewer) return;
     // a stroke during a fling or zoom draws where it touched

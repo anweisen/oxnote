@@ -225,6 +225,9 @@ struct Viewer {
   /// The pen hovers with its side button or eraser end active.
   pen_erases: bool,
   tick_scheduled: bool,
+  /// When the last pointer sample reached the editor: a held pointer may send nothing.
+  sampled: Instant,
+  hold_scheduled: bool,
   /// Bumped per opened notebook; an older folder watch stops.
   watch: u64,
   /// Sync status of the open notebook folder; `None` for a OneNote import.
@@ -795,6 +798,7 @@ impl Viewer {
     let now = self.now_ms();
     let Some(doc) = &mut self.doc else { return };
     self.last_edit = Instant::now();
+    doc.editor.set_zoom(self.view.zoom);
     let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
     if result.is_ok() && !doc.editor.needs_tick() {
       self.close_error = None;
@@ -812,6 +816,7 @@ impl Viewer {
     }
     self.apply_delta(cx);
     self.schedule_tick(cx);
+    self.schedule_hold(cx);
   }
 
   /// [`Viewer::edit`] for a command that writes: refused before it starts while edits are paused.
@@ -864,6 +869,9 @@ impl Viewer {
     };
     self.dragging = drag.is_some();
     let mut wet = wet_strokes(&mut doc.editor);
+    if let Some(pen) = self.host.pen_input() {
+      pen.set_snapped(doc.editor.snapped().then(|| wet[0].clone()));
+    }
     let caret = doc.editor.text_caret();
     let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
     for (block, origin, stroke) in delta.added_strokes {
@@ -1139,11 +1147,13 @@ impl Viewer {
       return;
     }
     self.inking = true;
+    self.sampled = Instant::now();
     self.edit(cx, |ed| ed.pointer_down(PointerKind::Mouse, sample));
   }
 
   fn pointer_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
     let sample = self.sample(e.position, window);
+    self.sampled = Instant::now();
     self.edit(cx, |ed| ed.pointer_move(&[sample]));
   }
 
@@ -1177,9 +1187,13 @@ impl Viewer {
           return;
         }
         self.inking = true;
+        self.sampled = Instant::now();
         self.edit(cx, |ed| ed.pointer_down(kind, sample));
       }
-      PenEvent::Move(samples) => self.edit(cx, |ed| ed.pointer_move(&samples)),
+      PenEvent::Move(samples) => {
+        self.sampled = Instant::now();
+        self.edit(cx, |ed| ed.pointer_move(&samples));
+      }
       PenEvent::Up => {
         self.inking = false;
         self.edit(cx, |ed| ed.pointer_up());
@@ -1361,6 +1375,32 @@ impl Viewer {
       let _ = this.update(cx, |this, cx| {
         this.tick_scheduled = false;
         this.edit(cx, |_| Ok(()));
+      });
+    })
+    .detach();
+  }
+
+  /// A stroke held still snaps to a shape, also when the pointer sends nothing while it rests. One timer at a time:
+  /// it is not moved with every sample but looks again when it is due.
+  fn schedule_hold(&mut self, cx: &mut Context<Self>) {
+    let due = self.doc.as_ref().and_then(|d| d.editor.hold_due());
+    let Some(due) = due.filter(|_| !self.hold_scheduled) else {
+      return;
+    };
+    self.hold_scheduled = true;
+    let wait = Duration::from_millis(due.into()).saturating_sub(self.sampled.elapsed());
+    cx.spawn(async move |this, cx| {
+      cx.background_executor().timer(wait).await;
+      let _ = this.update(cx, |this, cx| {
+        this.hold_scheduled = false;
+        // samples still queued decide first
+        this.drain_pen(cx);
+        let rested = this.sampled.elapsed().as_millis() as u32;
+        let due = this.doc.as_ref().and_then(|d| d.editor.hold_due());
+        match due.is_some_and(|due| rested >= due) {
+          true => this.edit(cx, |ed| ed.pointer_rested(rested)),
+          false => this.schedule_hold(cx),
+        }
       });
     })
     .detach();
@@ -2365,6 +2405,8 @@ pub fn run(mut opts: Options) {
               since_prepare: Vec::new(),
               pen_erases: false,
               tick_scheduled: false,
+              sampled: Instant::now(),
+              hold_scheduled: false,
               watch: 0,
               sync: None,
               sync_open: false,

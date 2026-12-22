@@ -862,3 +862,30 @@ impl Storage for Logged {
     self.inner.remove(path)
   }
 }
+
+#[test]
+fn a_snapped_stroke_goes_into_the_annotation_layer_it_started_on() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let page = ed.page().unwrap();
+  let first = page_ref(&block_of(&page, 0, &ed));
+  assert_eq!(first.document, doc);
+  let at = |i: u32| Sample::new(100.0 + i as f32 * 4.0, 150.0 + (i % 2) as f32 * 0.4, i * 8);
+  ed.pointer_down(PointerKind::Pen, at(0)).unwrap();
+  for i in 1..40 {
+    ed.pointer_move(&[at(i)]).unwrap();
+  }
+  ed.pointer_rested(450).unwrap();
+  assert!(ed.snapped());
+  ed.pointer_up().unwrap();
+  for count in [1, 0] {
+    assert_eq!(annotations(&ed.page().unwrap(), first), 1);
+    reopen_equal(&ed);
+    ed.undo().unwrap();
+    assert_eq!(annotations(&ed.page().unwrap(), first), count);
+  }
+  ed.redo().unwrap();
+  ed.redo().unwrap();
+  assert_eq!(annotations(&ed.page().unwrap(), first), 1);
+  reopen_equal(&ed);
+}

@@ -1,0 +1,131 @@
+//! Hold to snap (M18-1): the stroke in progress, and the clean shape shown in its place while the pointer is held
+//! still. The drawn ink goes on growing underneath, so moving on gives all of it back.
+
+use oxnote_core::{InkTool, Stroke, StrokeId};
+use oxnote_ink::shape::{SegmentKind, Shape, fit};
+use oxnote_ink::{Sample, StrokeBuilder, WetStroke};
+
+/// The pointer rests while it stays this close to where it came to rest, screen pixels (at 96 dpi, zoom included).
+const HOLD_RADIUS_PX: f32 = 3.0;
+/// Resting this long snaps the stroke to a shape.
+const HOLD_MS: u32 = 450;
+/// Moving further than this from where the pointer was when the stroke snapped goes back to the drawn ink.
+const LEAVE_PX: f32 = 8.0;
+
+enum Hold {
+  /// Snaps once the pointer has rested long enough.
+  Waiting,
+  /// No shape fits: not tried again before the pointer has left the radius.
+  Refused,
+  Snapped(WetStroke),
+}
+
+/// A finished stroke as drawn, and the shape that replaces it (with the same id).
+pub(crate) struct Finished {
+  pub drawn: Stroke,
+  pub shape: Option<Stroke>,
+}
+
+pub(crate) struct InkGesture {
+  builder: StrokeBuilder,
+  hold: Hold,
+  /// Where the pointer came to rest, or was when the stroke snapped.
+  at: (f32, f32),
+  /// When it came to rest.
+  since: u32,
+  last: Sample,
+}
+
+impl InkGesture {
+  pub fn new(mut builder: StrokeBuilder, sample: Sample) -> Self {
+    builder.push(&[sample]);
+    Self {
+      builder,
+      hold: Hold::Waiting,
+      at: (sample.x, sample.y),
+      since: sample.t_ms,
+      last: sample,
+    }
+  }
+
+  /// Samples of one event; `pixel` is the size of a screen pixel in page points.
+  pub fn push(&mut self, samples: &[Sample], pixel: f32) {
+    self.builder.push(samples);
+    for s in samples.iter().filter(|s| !s.predicted) {
+      let reach = match self.hold {
+        Hold::Snapped(_) => LEAVE_PX,
+        Hold::Waiting | Hold::Refused => HOLD_RADIUS_PX,
+      };
+      if (s.x - self.at.0).hypot(s.y - self.at.1) > reach * pixel {
+        self.at = (s.x, s.y);
+        self.since = s.t_ms;
+        self.hold = Hold::Waiting;
+      }
+      self.last = *s;
+    }
+    self.rested(0, pixel);
+  }
+
+  /// How long after the last sample the stroke snaps if no other one comes, `None` while there is nothing to wait for.
+  pub fn due(&self) -> Option<u32> {
+    // samples of one event may be out of order
+    let rested = (self.last.t_ms.wrapping_sub(self.since) as i32).max(0) as u32;
+    matches!(self.hold, Hold::Waiting).then(|| HOLD_MS.saturating_sub(rested))
+  }
+
+  /// No sample came for `ms` after the last one.
+  pub fn rested(&mut self, ms: u32, pixel: f32) {
+    if self.due().is_some_and(|due| ms >= due) {
+      self.at = (self.last.x, self.last.y);
+      self.hold = self.fit(pixel).map_or(Hold::Refused, Hold::Snapped);
+    }
+  }
+
+  fn fit(&self, pixel: f32) -> Option<WetStroke> {
+    let wet = self.builder.wet();
+    let mut drawn = wet.points[..wet.committed].to_vec();
+    // smoothing lags behind the pointer; the stroke ends where it is
+    let end = drawn.last_mut()?;
+    (end.x, end.y) = (self.last.x, self.last.y);
+    let shape = fit(&drawn, wet.style.width, pixel)?;
+    if wet.style.tool == InkTool::Highlighter && !is_line(&shape) {
+      return None;
+    }
+    let points: Vec<_> = shape.points().iter().collect();
+    let mut style = wet.style;
+    style.width = shape.width;
+    Some(WetStroke {
+      style,
+      committed: points.len(),
+      points,
+    })
+  }
+
+  pub fn snapped(&self) -> bool {
+    matches!(self.hold, Hold::Snapped(_))
+  }
+
+  pub fn wet(&self) -> &WetStroke {
+    match &self.hold {
+      Hold::Snapped(shape) => shape,
+      Hold::Waiting | Hold::Refused => self.builder.wet(),
+    }
+  }
+
+  pub fn finish(self, id: StrokeId) -> Option<Finished> {
+    let drawn = self.builder.finish(id)?;
+    let shape = match self.hold {
+      Hold::Snapped(shape) => Some(Stroke {
+        width: shape.style.width,
+        points: shape.points.into(),
+        ..drawn.clone()
+      }),
+      Hold::Waiting | Hold::Refused => None,
+    };
+    Some(Finished { drawn, shape })
+  }
+}
+
+fn is_line(shape: &Shape) -> bool {
+  matches!(&shape.segments[..], [s] if s.kind == SegmentKind::Line)
+}

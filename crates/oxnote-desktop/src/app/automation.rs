@@ -515,6 +515,7 @@ impl Viewer {
     let content = self
       .page_bounds
       .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
+    let snapped = self.doc.as_ref().is_some_and(|d| d.editor.snapped());
     Response::ok_with(json!({
       "zoom": self.view.zoom,
       "shown_zoom": self.shown_zoom,
@@ -523,6 +524,7 @@ impl Viewer {
       "shown_tool": WireTool::of(self.shown_tool()),
       "pen_mode": pen_mode,
       "animating": self.nav.animating(),
+      "snapped": snapped,
       "content": content,
       "awaits_page": self.awaits_page(),
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],

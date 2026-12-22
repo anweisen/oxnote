@@ -92,6 +92,8 @@ pub struct PenInput {
   style: Cell<Option<InkStyle>>,
   /// The stroke in progress as drawn from the window procedure, with the pressure response it started with.
   wet: RefCell<Option<(Stroke, Response)>>,
+  /// The shape the editor shows in place of the stroke in progress (hold to snap).
+  snapped: RefCell<Option<Stroke>>,
   /// A tool other than the hand is selected (touch may draw or act as the mouse).
   tool: Cell<bool>,
   pub router: RefCell<InputRouter>,
@@ -168,6 +170,14 @@ impl PenInput {
     true
   }
 
+  /// The editor shows `shape` in place of the stroke in progress, or its ink again. Events still queued may have
+  /// ended that stroke: then the editor says so again once it has seen them.
+  pub fn set_snapped(&self, shape: Option<Stroke>) {
+    if self.events.borrow().is_empty() {
+      *self.snapped.borrow_mut() = shape;
+    }
+  }
+
   pub fn push(&self, e: PenEvent) {
     {
       let mut wet = self.wet.borrow_mut();
@@ -191,7 +201,10 @@ impl PenInput {
             w.points.extend(drawn.map(|s| point(s, *response)));
           }
         }
-        PenEvent::Up | PenEvent::UpAt(_) | PenEvent::Cancel | PenEvent::PalmCancel => *wet = None,
+        PenEvent::Up | PenEvent::UpAt(_) | PenEvent::Cancel | PenEvent::PalmCancel => {
+          *wet = None;
+          *self.snapped.borrow_mut() = None;
+        }
         PenEvent::View { .. }
         | PenEvent::Release { .. }
         | PenEvent::Contact
@@ -207,9 +220,11 @@ impl PenInput {
     }
   }
 
-  /// The stroke in progress, as far as the window procedure has seen it.
+  /// The stroke in progress, as far as the window procedure has seen it, or the shape it snapped to.
   pub fn wet(&self) -> Option<Stroke> {
-    self.wet.borrow().as_ref().map(|(stroke, _)| stroke.clone())
+    let wet = self.wet.borrow();
+    let (drawn, _) = wet.as_ref()?;
+    Some(self.snapped.borrow().as_ref().unwrap_or(drawn).clone())
   }
 
   /// Everything queued, consecutive moves merged into one.
@@ -438,6 +453,41 @@ mod tests {
 
     pen.push(PenEvent::Down(PointerKind::Eraser, Sample::new(0.0, 0.0, 3)));
     assert!(pen.wet().is_none(), "the eraser end draws nothing");
+  }
+
+  #[test]
+  fn a_snapped_stroke_is_drawn_as_its_shape_until_the_editor_lets_go() {
+    let pen = PenInput::default();
+    pen.set_tool(true, true, Some(InkStyle::pen()));
+    let at = |x: f32, t: u32| Sample::new(x, 2.0, t);
+    let points = |pen: &PenInput| pen.wet().map(|w| w.points.len());
+    pen.push(PenEvent::Down(PointerKind::Pen, at(1.0, 0)));
+    pen.push(PenEvent::Move((1..9).map(|i| at(i as f32, i)).collect()));
+    pen.drain();
+    let shape = Stroke {
+      points: vec![InkPoint::new(1.0, 2.0), InkPoint::new(9.0, 2.0)].into(),
+      ..pen.wet().unwrap()
+    };
+    pen.set_snapped(Some(shape.clone()));
+    assert_eq!(pen.wet(), Some(shape.clone()));
+    // the pen trembles during the preview
+    pen.push(PenEvent::Move(vec![at(9.5, 500)]));
+    assert_eq!(pen.wet(), Some(shape.clone()), "no wet ink over the preview");
+    pen.drain();
+    // it moves on: the editor drops the shape, and all the ink is back
+    pen.push(PenEvent::Move(vec![at(30.0, 510)]));
+    pen.drain();
+    pen.set_snapped(None);
+    assert_eq!(points(&pen), Some(11));
+
+    // lifted and touched down again before the editor heard of it: the new stroke is not hidden by the old shape
+    pen.set_snapped(Some(shape.clone()));
+    pen.push(PenEvent::UpAt(600));
+    assert_eq!(pen.wet(), None);
+    pen.set_snapped(Some(shape.clone()));
+    pen.push(PenEvent::Down(PointerKind::Pen, at(50.0, 700)));
+    pen.set_snapped(Some(shape));
+    assert_eq!(points(&pen), Some(1));
   }
 
   #[test]

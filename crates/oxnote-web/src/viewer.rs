@@ -120,6 +120,8 @@ pub struct Viewer {
   /// Assets to read, and the images and PDF tiles waiting for them.
   lazy: LazyAssets,
   images_decoded: u32,
+  /// When the last pointer sample came (`performance.now()`): a held pointer may send nothing.
+  sampled: f64,
 }
 
 #[wasm_bindgen]
@@ -210,6 +212,7 @@ impl Viewer {
       asset_meta: Vec::new(),
       lazy: LazyAssets::default(),
       images_decoded: 0,
+      sampled: 0.0,
     })
   }
 
@@ -416,6 +419,7 @@ impl Viewer {
       return;
     }
     let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
+    self.sampled = now_ms();
     // browsers on Windows round pen positions to whole pixels
     let pixel = 1.0 / self.view.px_per_pt();
     if let Some(o) = &mut self.opened {
@@ -435,9 +439,31 @@ impl Viewer {
     });
   }
 
+  /// How long until a stroke held still from now on snaps to a shape (ms), `undefined` while there is none to wait
+  /// for: the page then calls `hold`.
+  pub fn hold_due(&self) -> Option<f64> {
+    let due = self.opened.as_ref()?.editor.hold_due()?;
+    Some((f64::from(due) - (now_ms() - self.sampled)).max(0.0))
+  }
+
+  /// Snaps the stroke in progress if the pointer has rested long enough.
+  pub fn hold(&mut self) {
+    let rested = (now_ms() - self.sampled) as u32;
+    let due = self.opened.as_ref().and_then(|o| o.editor.hold_due());
+    if due.is_some_and(|due| rested >= due) {
+      self.edit(|e| e.pointer_rested(rested));
+    }
+  }
+
+  /// Whether the stroke in progress shows as a clean shape.
+  pub fn snapped(&self) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.editor.snapped())
+  }
+
   /// One pointer move; coalesced samples come as separate calls in order.
   pub fn pointer_move(&mut self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
     let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
+    self.sampled = now_ms();
     self.edit(|e| e.pointer_move(&[s]));
   }
 
@@ -1040,6 +1066,7 @@ impl Viewer {
   fn edit(&mut self, f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>) {
     let Some(opened) = &mut self.opened else { return };
     let now = wall_ms();
+    opened.editor.set_zoom(self.view.zoom);
     if let Err(e) = opened.editor.tick(now).and_then(|_| f(&mut opened.editor)) {
       self.error = Some(e.to_string());
     }

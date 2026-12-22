@@ -12,12 +12,13 @@ use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into
 use crate::TEXT_COMMIT_MS;
 use crate::change::{Change, Placed, inverse};
 use crate::geom;
+use crate::hold::{Finished, InkGesture};
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 
 mod pdf;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
 
-/// Points per image pixel at 96 dpi, the size an inserted image gets before it is scaled to fit.
+/// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to fit.
 const PT_PER_PX: f32 = 0.75;
 /// Radius around a tap that selects a stroke, points.
 const TAP_RADIUS: f32 = 3.0;
@@ -109,7 +110,7 @@ enum Source<S: Storage, C: Storage> {
 }
 
 enum Gesture {
-  Ink(StrokeBuilder),
+  Ink(Box<InkGesture>),
   Erase(Point),
   Lasso(Vec<Point>),
   Drag { start: Point, offset: Point },
@@ -119,8 +120,8 @@ enum Gesture {
 struct PalmStep {
   /// When it lifted (ms, the clock of [`Sample::t_ms`]).
   end: u32,
-  /// It is the undo step on top of the ones before it.
-  recorded: bool,
+  /// How many undo steps it is, on top of the ones before it: a snapped stroke is two.
+  steps: usize,
   selection: Vec<Item>,
 }
 
@@ -153,6 +154,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   cache: Option<PageCache>,
   index: Option<StrokeIndex<(BlockId, StrokeId)>>,
   gesture: Option<Gesture>,
+  /// Size of a screen pixel in page points, see [`Editor::set_zoom`].
+  pixel: f32,
   /// See [`Editor::set_pen_pixel`].
   pen_pixel: Option<f32>,
   selection: Vec<Item>,
@@ -191,6 +194,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       cache: None,
       index: None,
       gesture: None,
+      pixel: PT_PER_PX,
       pen_pixel: None,
       selection: Vec::new(),
       text: None,
@@ -948,7 +952,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     while let Some(step) = self.palm.last()
       && f64::from(step.end) >= since_ms
     {
-      if step.recorded
+      while self.palm.last().is_some_and(|s| s.steps > 0)
         && let Some(group) = self.undo.last()
       {
         match self.run(inverse(group), true) {
@@ -964,6 +968,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           }
         }
         self.undo.pop();
+        if let Some(step) = self.palm.last_mut() {
+          step.steps -= 1;
+        }
       }
       selection = self.palm.pop().map(|s| s.selection);
     }
@@ -973,7 +980,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.selection_rect = None;
     }
     // the redo history comes back once no step that cleared it is left (selection-only ones cleared nothing)
-    if !self.palm.iter().any(|s| s.recorded)
+    if !self.palm.iter().any(|s| s.steps > 0)
       && let Some(redo) = self.palm_redo.take()
     {
       self.redo = redo;
@@ -981,6 +988,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     // older ones stay for good: the pen came after them
     self.forget_palm();
     if changed {
+      // a snapped stroke went back to the drawn one on its way out
+      let added = std::mem::take(&mut self.delta.added_strokes);
+      self.delta.added_strokes = (added.into_iter())
+        .filter(|(b, _, s)| self.stroke_of(*b, s.id).is_some())
+        .collect();
       self.prune_selection();
       self.trim()?;
     }
@@ -1053,12 +1065,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Tool::Pen | Tool::Pencil | Tool::Highlighter => {
         self.writable()?;
         let style = self.style(tool.ink().expect("ink tools"));
-        let mut b = match self.pen_pixel {
+        let b = match self.pen_pixel {
           Some(pixel) if kind == PointerKind::Pen => StrokeBuilder::with_smoothing(style, Smoothing::Pixels { pixel }),
           _ => StrokeBuilder::new(style, kind),
         };
-        b.push(&[sample]);
-        self.gesture = Some(Gesture::Ink(b));
+        self.gesture = Some(Gesture::Ink(Box::new(InkGesture::new(b, sample))));
       }
       Tool::Eraser => {
         self.writable()?;
@@ -1092,7 +1103,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     match &mut self.gesture {
       None => {}
-      Some(Gesture::Ink(b)) => b.push(samples),
+      Some(Gesture::Ink(ink)) => ink.push(samples, self.pixel),
       Some(Gesture::Erase(_)) => {
         for s in samples.iter().filter(|s| !s.predicted) {
           let Some(Gesture::Erase(last)) = self.gesture else {
@@ -1113,7 +1124,29 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  /// Ends the gesture: stores the stroke, closes the erase step, selects what the lasso holds, moves a dragged
+  /// How long after the last sample a held stroke snaps to a shape if no other one comes (ms): the host then calls
+  /// [`Editor::pointer_rested`]. `None` while there is nothing to wait for.
+  pub fn hold_due(&self) -> Option<u32> {
+    match &self.gesture {
+      Some(Gesture::Ink(ink)) => ink.due(),
+      _ => None,
+    }
+  }
+
+  /// The pointer is down and sent nothing for `ms` after its last sample, as pens and mice at rest do.
+  pub fn pointer_rested(&mut self, ms: u32) -> Result<(), EditorError> {
+    if let Some(Gesture::Ink(ink)) = &mut self.gesture {
+      ink.rested(ms, self.pixel);
+    }
+    Ok(())
+  }
+
+  /// Whether [`Editor::wet`] is a clean shape in place of the ink drawn so far. Lifting now stores the shape.
+  pub fn snapped(&self) -> bool {
+    matches!(&self.gesture, Some(Gesture::Ink(ink)) if ink.snapped())
+  }
+
+  /// Ends the gesture: stores the stroke (snapped: its shape, the ink as drawn is one undo away), closes the erase step, selects what the lasso holds, moves a dragged
   /// selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
     let Some((end, selection)) = self.touch.take() else {
@@ -1123,15 +1156,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let cleared = palm_redo.is_none().then(|| self.redo.clone());
     let steps = self.undo.len();
     let result = self.gesture_up();
-    let recorded = self.undo.len() == steps + 1;
-    if recorded || self.undo.len() == steps {
+    if let Some(steps) = self.undo.len().checked_sub(steps) {
       self.palm = palm;
-      self.palm.push(PalmStep {
-        end,
-        recorded,
-        selection,
-      });
-      self.palm_redo = if recorded { palm_redo.or(cleared) } else { palm_redo };
+      self.palm.push(PalmStep { end, steps, selection });
+      self.palm_redo = if steps > 0 { palm_redo.or(cleared) } else { palm_redo };
     }
     result
   }
@@ -1148,8 +1176,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn gesture_up(&mut self) -> Result<(), EditorError> {
     match self.gesture.take() {
       None => Ok(()),
-      Some(Gesture::Ink(b)) => match b.finish(StrokeId::new()) {
-        Some(stroke) => self.add_stroke(stroke),
+      Some(Gesture::Ink(ink)) => match ink.finish(StrokeId::new()) {
+        Some(finished) => self.add_finished(finished),
         None => Ok(()),
       },
       Some(Gesture::Erase(_)) => {
@@ -1203,12 +1231,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  /// The stroke being drawn, in page coordinates.
+  /// The stroke being drawn or the shape it snapped to, in page coordinates.
   pub fn wet(&self) -> Option<&WetStroke> {
     match &self.gesture {
-      Some(Gesture::Ink(b)) => Some(b.wet()),
+      Some(Gesture::Ink(ink)) => Some(ink.wet()),
       _ => None,
     }
+  }
+
+  /// The view's zoom (1 is 100 %): what counts as holding still is measured on the screen.
+  pub fn set_zoom(&mut self, zoom: f32) {
+    self.pixel = PT_PER_PX / zoom;
   }
 
   /// For hosts whose pen positions are rounded to whole pixels: the size of a pixel in page points. Pen strokes are
@@ -1238,10 +1271,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Stores a finished stroke (page coordinates) in the page's ink layer, creating the layer on first use.
-  pub fn add_stroke(&mut self, mut stroke: Stroke) -> Result<(), EditorError> {
+  pub fn add_stroke(&mut self, stroke: Stroke) -> Result<(), EditorError> {
+    self.add_finished(Finished {
+      drawn: stroke,
+      shape: None,
+    })
+  }
+
+  fn add_finished(&mut self, stroke: Finished) -> Result<(), EditorError> {
     self.writable()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
-    if let Some(first) = stroke.points.first()
+    // a shape goes where the pen came down, like the ink it replaces
+    if let Some(first) = stroke.drawn.points.first()
       && let Some((target, page_ref)) = self.pdf_page_at(Point::new(first.x, first.y))?
     {
       return self.add_annotation_stroke(target, page_ref, stroke);
@@ -1278,16 +1319,52 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       true => self.origin(layer)?,
       false => Point::ZERO,
     };
-    stroke.points.translate(-origin.x, -origin.y);
-    stroke.canonicalize();
+    self.commit_stroke(changes, layer, origin, last, stroke)
+  }
+
+  /// Adds a finished stroke (page coordinates) after `anchor` to ink block `block` at `origin`, which `changes` create
+  /// if needed. A shape is written alone and gets a second undo step, back to the ink as drawn: both have one id, so no
+  /// device ever has the two side by side.
+  fn commit_stroke(
+    &mut self,
+    mut changes: Vec<Change>,
+    block: BlockId,
+    origin: Point,
+    anchor: Option<StrokeId>,
+    stroke: Finished,
+  ) -> Result<(), EditorError> {
+    let local = |mut s: Stroke| {
+      s.points.translate(-origin.x, -origin.y);
+      s.canonicalize();
+      s
+    };
+    let id = stroke.drawn.id;
+    let (stored, drawn) = match stroke.shape {
+      Some(shape) => (shape, Some(local(stroke.drawn))),
+      None => (stroke.drawn, None),
+    };
     changes.push(Change::Stroke {
-      block: layer,
-      id: stroke.id,
+      block,
+      id,
       from: None,
-      to: Some(stroke),
-      anchor: last,
+      to: Some(local(stored)),
+      anchor,
     });
-    self.commit(changes)
+    self.commit(changes)?;
+    if let Some(drawn) = drawn
+      && let Some(Change::Stroke { block, to, .. }) = self.undo.last_mut().and_then(|step| step.last_mut())
+    {
+      let block = *block;
+      let shape = to.replace(drawn.clone());
+      self.undo.push(vec![Change::Stroke {
+        block,
+        id,
+        from: Some(drawn),
+        to: shape,
+        anchor,
+      }]);
+    }
+    Ok(())
   }
 
   fn erase(&mut self, a: Point, b: Point) -> Result<(), EditorError> {

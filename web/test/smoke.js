@@ -6,7 +6,7 @@
 // (only the folder the open notebook came from, edits during a save stay unsaved), that a crashing PDF worker is
 // restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
 // Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
-// refuse edits while this browser's own log cannot be read, that the pen settings draw and survive a reload, and that a page background (a grid set by another
+// refuse edits while this browser's own log cannot be read, that a stroke held still snaps to a shape, that the pen settings draw and survive a reload, and that a page background (a grid set by another
 // device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
@@ -938,6 +938,83 @@ server.listen(0, async () => {
     check(calls.at(-1)?.[0] === "pointer_up", "the stroke ends with the pen's up, not the mouse's");
     check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_move")})`);
     await multi.close();
+
+    // hold to snap (M18-1): a pen or finger held still sends nothing, and the page notices by itself. A crooked box
+    // becomes a clean one while still held, lifting stores what was shown, undo gives the ink back, moving on keeps it
+    const hold = await start(browser, errors);
+    await pickFolder(hold, notebook);
+    await hold.evaluate(() => window.oxnote.setTool("pen"));
+    const hc = await hold.context().newCDPSession(hold);
+    const hb = await hold.locator("#canvas").boundingBox();
+    const [hx, hy] = [hb.x + hb.width * 0.45, hb.y + hb.height * 0.45];
+    const holdInput = (kind, type, x, y) =>
+      kind === "pen"
+        ? hc.send("Input.dispatchMouseEvent", {
+            type: { down: "mousePressed", move: "mouseMoved", up: "mouseReleased" }[type],
+            x,
+            y,
+            button: "left",
+            buttons: type === "up" ? 0 : 1,
+            clickCount: 1,
+            pointerType: "pen",
+            force: 0.5,
+          })
+        : hc.send("Input.dispatchTouchEvent", {
+            type: { down: "touchStart", move: "touchMove", up: "touchEnd" }[type],
+            touchPoints: type === "up" ? [] : [{ x, y }],
+          });
+    const crookedBox = async (kind) => {
+      const corners = [[0, 0], [150, 3], [148, 100], [1, 98], [0, 2]];
+      await holdInput(kind, "down", hx, hy);
+      for (let i = 1; i < corners.length; i++) {
+        const [[x0, y0], [x1, y1]] = [corners[i - 1], corners[i]];
+        for (let k = 1; k <= 15; k++) {
+          await holdInput(kind, "move", hx + x0 + ((x1 - x0) * k) / 15, hy + y0 + ((y1 - y0) * k) / 15);
+        }
+      }
+    };
+    const holdShot = () => hold.locator("#canvas").screenshot();
+    // size of the newest stroke's points as this browser's log has them last
+    const pointsSize = async () => {
+      const log = Object.values(await saveAndRead(hold)).join("\n");
+      const found = {};
+      const visit = (v) => {
+        if (!v || typeof v !== "object") return;
+        if (v.id && v.tool && v.points) found[v.id] = v.points;
+        Object.values(v).forEach(visit);
+      };
+      for (const line of log.split("\n").filter(Boolean)) visit(JSON.parse(line));
+      return JSON.stringify(Object.values(found).at(-1)).length;
+    };
+    for (const kind of ["touch", "pen"]) {
+      const before = await holdShot();
+      await crookedBox(kind);
+      const snapped = () => hold.evaluate(() => window.oxnote.viewer().snapped());
+      await hold.waitForFunction(() => window.oxnote.viewer().snapped(), null, { timeout: 5000 }).catch(() => {});
+      check(await snapped(), `${kind}: a stroke held still snaps without another event`);
+      await hold.waitForTimeout(400);
+      check(await snapped(), `${kind}: a long press does not end the stroke`);
+      const preview = await holdShot();
+      if (shots) fs.writeFileSync(path.join(shots, `web-hold-${kind}.png`), preview);
+      await holdInput(kind, "up", hx, hy + 2);
+      await hold.waitForTimeout(200);
+      check((await holdShot()).equals(preview), `${kind}: the stored shape looks like its preview`);
+      const shape = await pointsSize();
+      await hold.click("#undo");
+      await hold.waitForTimeout(200);
+      check(!(await holdShot()).equals(preview), `${kind}: undo changes the shape`);
+      const ink = await pointsSize();
+      check(shape < ink, `${kind}: undo gives the ink back (${shape} -> ${ink})`);
+      await hold.click("#undo");
+      await hold.waitForTimeout(200);
+      check((await holdShot()).equals(before), `${kind}: the second undo removes it`);
+    }
+    await crookedBox("pen");
+    await hold.waitForFunction(() => window.oxnote.viewer().snapped(), null, { timeout: 5000 }).catch(() => {});
+    await holdInput("pen", "move", hx + 60, hy + 40);
+    check(!(await hold.evaluate(() => window.oxnote.viewer().snapped())), "moving on goes back to the ink");
+    await holdInput("pen", "up", hx + 60, hy + 40);
+    await hold.close();
 
     // colour, width and pressure response of the writing tools: broken settings are the defaults, what is chosen draws,
     // is there after a reload, and the saved ink looks the same then

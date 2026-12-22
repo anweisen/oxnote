@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use oxnote_core::{
   Anchor, Asset, AssetId, Block, BlockContent, BlockId, DocumentId, InkContent, PageId, PdfDocument, PdfPageContent,
-  PdfPageId, PdfPageRef, Point, Rect, RemovedReason, Size, Stroke, StrokeId, asset::sniff_media_type,
+  PdfPageId, PdfPageRef, Point, Rect, RemovedReason, Size, StrokeId, asset::sniff_media_type,
 };
 use oxnote_pdf::{PdfError, PdfFile, ReplacePlan};
 use oxnote_store::state::PageData;
@@ -16,6 +16,7 @@ use oxnote_store::{Op, key_between};
 use super::{Editor, EditorError, Source, removals_of};
 use crate::change::{Change, Placed};
 use crate::geom;
+use crate::hold::Finished;
 use oxnote_store::Storage;
 
 /// Vertical gap between stacked PDF pages, points.
@@ -261,7 +262,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     &mut self,
     target: BlockId,
     page_ref: PdfPageRef,
-    mut stroke: Stroke,
+    stroke: Finished,
   ) -> Result<(), EditorError> {
     let page = self.page.ok_or(EditorError::NoPage)?;
     let order = self.cache()?.order.clone();
@@ -289,16 +290,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         (id, None, self.origin(target)?)
       }
     };
-    stroke.points.translate(-origin.x, -origin.y);
-    stroke.canonicalize();
-    changes.push(Change::Stroke {
-      block: layer,
-      id: stroke.id,
-      from: None,
-      to: Some(stroke),
-      anchor: last,
-    });
-    self.commit(changes)
+    self.commit_stroke(changes, layer, origin, last, stroke)
   }
 
   /// Applies a document change (undo/redo and the commands below). Documents cannot be deleted, so a change to

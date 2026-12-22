@@ -1718,3 +1718,383 @@ fn settings_change_only_later_strokes() {
   assert_eq!(all[1].points.factor_at(1), oxnote_editor::Response::Normal.factor(0.3));
   assert_eq!(all[2].width, settings.style(InkTool::Pen).width);
 }
+
+// ---- hold to snap (M18-1)
+
+/// Corners of a drawn shape as samples 5 pt and 8 ms apart, wobbling by half a point.
+fn traced(corners: &[(f32, f32)], t0: u32) -> Vec<Sample> {
+  let mut out: Vec<Sample> = Vec::new();
+  for w in corners.windows(2) {
+    let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+    let n = ((x1 - x0).hypot(y1 - y0) / 5.0).ceil() as usize;
+    for i in usize::from(!out.is_empty())..=n {
+      let (k, wobble) = (i as f32 / n as f32, (out.len() as f32 * 0.7).sin() * 0.5);
+      let t = t0 + out.len() as u32 * 8;
+      out.push(Sample::with_pressure(
+        x0 + (x1 - x0) * k + wobble,
+        y0 + (y1 - y0) * k - wobble,
+        0.5,
+        t,
+      ));
+    }
+  }
+  out
+}
+
+const SQUARE: [(f32, f32); 5] = [
+  (100.0, 100.0),
+  (250.0, 102.0),
+  (249.0, 220.0),
+  (101.0, 219.0),
+  (100.0, 101.0),
+];
+const LINE: [(f32, f32); 2] = [(100.0, 300.0), (260.0, 306.0)];
+
+/// Puts the pointer down and draws without lifting; returns the last sample.
+fn trace<S: Storage>(ed: &mut Editor<S>, kind: PointerKind, corners: &[(f32, f32)], t0: u32) -> Sample {
+  let samples = traced(corners, t0);
+  ed.pointer_down(kind, samples[0]).unwrap();
+  for s in &samples[1..] {
+    ed.pointer_move(&[*s]).unwrap();
+  }
+  *samples.last().unwrap()
+}
+
+fn after(s: Sample, dx: f32, dy: f32, ms: u32) -> Sample {
+  Sample {
+    x: s.x + dx,
+    y: s.y + dy,
+    t_ms: s.t_ms + ms,
+    ..s
+  }
+}
+
+/// Draws, holds silently and lifts: a snapped stroke.
+fn snap(ed: &mut Editor<MemoryStorage>, kind: PointerKind, corners: &[(f32, f32)], t0: u32) -> Sample {
+  let last = trace(ed, kind, corners, t0);
+  ed.pointer_rested(450).unwrap();
+  assert!(ed.snapped(), "{kind:?}");
+  ed.pointer_up().unwrap();
+  last
+}
+
+fn only_stroke(ed: &Editor<MemoryStorage>) -> Stroke {
+  let page = ed.page().unwrap();
+  let all = strokes(&page);
+  assert_eq!(all.len(), 1);
+  all[0].clone()
+}
+
+#[test]
+fn holding_still_previews_the_shape_and_lifting_keeps_it() {
+  for kind in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch] {
+    let mut ed = editor();
+    assert_eq!(ed.hold_due(), None, "no timer without a stroke");
+    trace(&mut ed, kind, &SQUARE, 1000);
+    let due = ed.hold_due().expect("a stroke may be held");
+    assert!((400..=450).contains(&due), "{due}");
+    ed.pointer_rested(due - 1).unwrap();
+    assert!(!ed.snapped(), "too early");
+    ed.pointer_rested(due).unwrap();
+    assert!(ed.snapped());
+    assert_eq!(ed.hold_due(), None, "nothing to wait for");
+    let wet = ed.wet().unwrap().clone();
+    assert_eq!(wet.points.len(), 5, "four sides");
+    assert_eq!(wet.committed, 5);
+    assert!(strokes(&ed.page().unwrap()).is_empty(), "a preview is not stored");
+    ed.pointer_up().unwrap();
+    assert!(ed.wet().is_none());
+    let s = only_stroke(&ed);
+    assert_eq!(s.points.len(), 5);
+    assert_eq!(s.points.first(), s.points.last(), "closed");
+    assert_eq!((s.width, s.fit_to_curve), (wet.style.width, false));
+    assert!(s.points.iter().all(|p| p.pressure.is_none()), "constant width");
+    assert_eq!(reopen(&ed), ed.notebook());
+  }
+}
+
+#[test]
+fn a_pen_that_reports_while_it_rests_snaps_from_its_samples() {
+  let mut ed = editor();
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 0);
+  // jitter within the radius, a prediction outside it
+  for i in 1..=43 {
+    let jitter = if i % 2 == 0 { 0.8 } else { -0.8 };
+    let away = Sample {
+      predicted: true,
+      ..after(last, 40.0, 0.0, i * 10)
+    };
+    ed.pointer_move(&[after(last, jitter, 0.0, i * 10), away]).unwrap();
+    assert!(!ed.snapped(), "{} ms", i * 10);
+  }
+  ed.pointer_move(&[after(last, 0.0, 0.0, 460)]).unwrap();
+  assert!(ed.snapped());
+  let wet = ed.wet().unwrap();
+  assert_eq!(wet.points.len(), 2);
+  assert_eq!(wet.points[0].y, wet.points[1].y, "level");
+}
+
+#[test]
+fn a_slow_pen_never_rests() {
+  let mut ed = editor();
+  let mut last = trace(&mut ed, PointerKind::Pen, &LINE, 0);
+  for _ in 0..40 {
+    // 3.75 pt are 5 px
+    last = after(last, 3.75, 0.0, 200);
+    ed.pointer_move(&[last]).unwrap();
+    ed.pointer_rested(200).unwrap();
+    assert!(!ed.snapped());
+  }
+}
+
+#[test]
+fn radius_and_leaving_are_screen_pixels() {
+  for zoom in [0.5, 1.0, 4.0] {
+    let px = 0.75 / zoom;
+    let corners = LINE.map(|(x, y)| (x / zoom, y / zoom));
+    let mut ed = editor();
+    ed.set_zoom(zoom);
+    let last = trace(&mut ed, PointerKind::Pen, &corners, 0);
+    ed.pointer_move(&[after(last, 3.2 * px, 0.0, 300)]).unwrap();
+    ed.pointer_rested(300).unwrap();
+    assert!(!ed.snapped(), "zoom {zoom}: moved by 3.2 px, the rest starts again");
+    ed.pointer_rested(450).unwrap();
+    assert!(ed.snapped(), "zoom {zoom}");
+    let held = after(last, 3.2 * px, 0.0, 800);
+    ed.pointer_move(&[after(held, 0.0, 7.5 * px, 10)]).unwrap();
+    assert!(ed.snapped(), "zoom {zoom}: 7.5 px");
+    ed.pointer_move(&[after(held, 0.0, 8.5 * px, 20)]).unwrap();
+    assert!(!ed.snapped(), "zoom {zoom}: 8.5 px");
+  }
+}
+
+#[test]
+fn moving_on_goes_back_to_all_the_ink() {
+  let (mut ed, mut plain) = (editor(), editor());
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 0);
+  trace(&mut plain, PointerKind::Pen, &LINE, 0);
+  ed.pointer_rested(450).unwrap();
+  assert!(ed.snapped());
+  // two samples during the preview, then on
+  let on = [(1.0, 500), (4.0, 510), (12.0, 520), (30.0, 530)].map(|(d, ms)| after(last, d, d * 2.0, ms));
+  for (i, s) in on.iter().enumerate() {
+    ed.pointer_move(&[*s]).unwrap();
+    plain.pointer_move(&[*s]).unwrap();
+    assert_eq!(ed.snapped(), i < 1, "sample {i}");
+  }
+  assert_eq!(ed.wet(), plain.wet());
+  ed.pointer_up().unwrap();
+  plain.pointer_up().unwrap();
+  assert_eq!(only_stroke(&ed).points, only_stroke(&plain).points);
+  assert!(ed.undo().unwrap());
+  assert!(!ed.can_undo(), "one step, like any stroke");
+
+  // resting again after moving on snaps again
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 5000);
+  ed.pointer_rested(450).unwrap();
+  ed.pointer_move(&[after(last, 40.0, 1.5, 600)]).unwrap();
+  assert!(!ed.snapped());
+  assert_eq!(ed.hold_due(), Some(450));
+  ed.pointer_rested(450).unwrap();
+  assert!(ed.snapped());
+}
+
+#[test]
+fn ink_that_is_no_shape_is_tried_once_per_rest() {
+  let mut ed = editor();
+  // shading: fits nothing
+  let zigzag: Vec<(f32, f32)> = (0..24)
+    .map(|i| (100.0 + i as f32 * 2.0, if i % 2 == 0 { 100.0 } else { 140.0 }))
+    .collect();
+  let last = trace(&mut ed, PointerKind::Pen, &zigzag, 0);
+  let raw = ed.wet().unwrap().clone();
+  ed.pointer_rested(450).unwrap();
+  assert!(!ed.snapped());
+  assert_eq!(ed.wet(), Some(&raw), "nothing changes");
+  assert_eq!(ed.hold_due(), None, "no second try at the same place");
+  ed.pointer_move(&[after(last, 1.0, 0.0, 2000)]).unwrap();
+  assert_eq!(ed.hold_due(), None);
+  ed.pointer_move(&[after(last, 6.0, 0.0, 2010)]).unwrap();
+  assert_eq!(ed.hold_due(), Some(450), "left the radius");
+  ed.pointer_up().unwrap();
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+#[test]
+fn a_rest_the_user_never_saw_a_preview_of_stays_ink() {
+  let mut ed = editor();
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 0);
+  ed.pointer_up_at(last.t_ms + 900).unwrap();
+  assert!(only_stroke(&ed).points.len() > 2);
+}
+
+#[test]
+fn timestamps_that_run_backwards_are_no_rest() {
+  let mut ed = editor();
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 1000);
+  ed.pointer_move(&[Sample {
+    t_ms: last.t_ms - 500,
+    ..last
+  }])
+  .unwrap();
+  assert!(!ed.snapped());
+  // and a clock that wraps goes on
+  let mut ed = editor();
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, u32::MAX - 400);
+  ed.pointer_move(&[Sample {
+    t_ms: last.t_ms.wrapping_add(460),
+    ..last
+  }])
+  .unwrap();
+  assert!(ed.snapped());
+}
+
+#[test]
+fn undo_goes_back_to_the_drawn_stroke_first() {
+  let (mut ed, mut plain) = (editor(), editor());
+  trace(&mut plain, PointerKind::Pen, &SQUARE, 0);
+  plain.pointer_up().unwrap();
+  let drawn = only_stroke(&plain).points;
+  snap(&mut ed, PointerKind::Pen, &SQUARE, 0);
+  let shape = only_stroke(&ed);
+  ed.take_delta();
+  for round in 0..2 {
+    assert!(ed.undo().unwrap());
+    let raw = only_stroke(&ed);
+    assert_eq!(raw.points, drawn, "round {round}");
+    assert_eq!(raw.id, shape.id);
+    assert_eq!(reopen(&ed), ed.notebook());
+    let delta = ed.take_delta();
+    assert_eq!((delta.removed_strokes.len(), delta.added_strokes.len()), (1, 1));
+    assert!(ed.undo().unwrap());
+    assert!(strokes(&ed.page().unwrap()).is_empty());
+    assert!(ed.redo().unwrap());
+    assert_eq!(only_stroke(&ed).points, drawn);
+    assert!(ed.redo().unwrap());
+    assert_eq!(only_stroke(&ed), shape);
+    assert!(!ed.can_redo());
+    assert_eq!(reopen(&ed), ed.notebook());
+    ed.take_delta();
+  }
+}
+
+#[test]
+fn undo_while_the_preview_shows_drops_the_stroke() {
+  let mut ed = editor();
+  trace(&mut ed, PointerKind::Pen, &LINE, 0);
+  ed.pointer_rested(450).unwrap();
+  assert!(!ed.undo().unwrap());
+  assert!(ed.wet().is_none() && !ed.snapped());
+  ed.pointer_up().unwrap();
+  assert!(strokes(&ed.page().unwrap()).is_empty());
+}
+
+#[test]
+fn a_snapped_palm_stroke_goes_with_its_drawn_one() {
+  let mut ed = ink_and_redo();
+  let before = normalized(&ed.page().unwrap());
+  let last = snap(&mut ed, PointerKind::Touch, &LINE, 1000);
+  // and a plain one after it
+  timed(
+    &mut ed,
+    PointerKind::Touch,
+    last.t_ms + 500,
+    &[(10.0, 200.0), (20.0, 201.0)],
+  );
+  ed.take_delta();
+  assert!(ed.retract_touch(f64::from(last.t_ms)).unwrap());
+  assert_eq!(normalized(&ed.page().unwrap()), before);
+  assert_eq!(ed.take_delta().added_strokes, vec![], "nothing for the canvas to draw");
+  assert!(ed.redo().unwrap(), "the redo history is back");
+  assert!(ed.undo().unwrap() && ed.undo().unwrap());
+  assert!(!ed.can_undo(), "no step of the palm is left");
+
+  // in progress when the pen comes
+  let mut ed = ink_and_redo();
+  trace(&mut ed, PointerKind::Touch, &LINE, 1000);
+  ed.pointer_rested(450).unwrap();
+  assert!(ed.snapped());
+  ed.palm_cancel().unwrap();
+  assert!(ed.wet().is_none());
+  assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+#[test]
+fn a_snapped_finger_stroke_before_the_cut_off_stays() {
+  let mut ed = editor();
+  let last = snap(&mut ed, PointerKind::Touch, &LINE, 1000);
+  assert!(!ed.retract_touch(f64::from(last.t_ms + 1)).unwrap());
+  assert_eq!(only_stroke(&ed).points.len(), 2);
+}
+
+#[test]
+fn a_highlighter_snaps_to_one_straight_line_only() {
+  let mut ed = editor();
+  ed.set_tool(Tool::Highlighter).unwrap();
+  trace(&mut ed, PointerKind::Pen, &SQUARE, 0);
+  ed.pointer_rested(450).unwrap();
+  assert!(!ed.snapped(), "no box");
+  ed.pointer_cancel().unwrap();
+  snap(&mut ed, PointerKind::Pen, &LINE, 0);
+  let s = only_stroke(&ed);
+  assert_eq!((s.tool, s.points.len()), (InkTool::Highlighter, 2));
+  assert_eq!(s.width, ed.style(InkTool::Highlighter).width);
+}
+
+#[test]
+fn only_writing_tools_snap() {
+  for (tool, kind) in [
+    (Tool::Eraser, PointerKind::Pen),
+    (Tool::Lasso, PointerKind::Pen),
+    (Tool::Text, PointerKind::Mouse),
+    (Tool::Pen, PointerKind::Eraser),
+  ] {
+    let mut ed = editor();
+    ed.set_tool(tool).unwrap();
+    trace(&mut ed, kind, &LINE, 0);
+    assert_eq!(ed.hold_due(), None, "{tool:?}");
+    ed.pointer_rested(1000).unwrap();
+    assert!(!ed.snapped() && ed.wet().is_none(), "{tool:?}");
+  }
+  let mut ed = editor();
+  ed.set_tool(Tool::Pencil).unwrap();
+  snap(&mut ed, PointerKind::Pen, &LINE, 0);
+  assert_eq!(only_stroke(&ed).tool, InkTool::Pencil);
+}
+
+#[test]
+fn another_device_never_has_the_drawn_stroke_beside_its_shape() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (40.0, 10.0)]);
+  let page = ed.page_id().unwrap();
+  let storage = ed.store().unwrap().storage().clone();
+  let mut other = Editor::new(Store::open(storage, Uuid::from_u128(2)).unwrap());
+  other.open_page(page).unwrap();
+  let same = |ed: &Editor<MemoryStorage>, other: &mut Editor<MemoryStorage>, n: usize| {
+    sync(ed.store().unwrap(), other);
+    let (a, b) = (ed.page().unwrap(), other.page().unwrap());
+    assert_eq!(strokes(&a), strokes(&b));
+    assert_eq!(strokes(&b).len(), n);
+  };
+  snap(&mut ed, PointerKind::Pen, &SQUARE, 0);
+  same(&ed, &mut other, 2);
+  for undo in [true, true, false, false] {
+    assert!(if undo { ed.undo() } else { ed.redo() }.unwrap());
+    let n = if ed.can_undo() && strokes(&ed.page().unwrap()).len() == 2 {
+      2
+    } else {
+      1
+    };
+    same(&ed, &mut other, n);
+  }
+
+  // the other device moves the shape while this one undoes the snap: one stroke, the same on both
+  let page = other.page().unwrap();
+  let layer = page.blocks[0].id;
+  let shape = strokes(&page)[1].id;
+  other.select(vec![Item::Stroke(layer, shape)]);
+  other.move_selection(50.0, 0.0).unwrap();
+  ed.undo().unwrap();
+  sync(other.store().unwrap(), &mut ed);
+  same(&ed, &mut other, 2);
+}

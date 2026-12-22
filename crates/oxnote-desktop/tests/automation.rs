@@ -2210,3 +2210,79 @@ fn a_stroke_in_progress_is_kept_by_the_notebook_it_was_started_in() {
   stop(app, c);
   assert_eq!((strokes(&notebook), strokes(&other)), (before + 1, before));
 }
+
+fn snapped(c: &mut Client) -> bool {
+  state(c)["snapped"].as_bool().unwrap()
+}
+
+/// Presses `kind` and draws a slightly crooked box from (300, y) on; the caller goes on from its last point. Also
+/// returns when that was sent, at the latest.
+fn crooked_box(c: &mut Client, kind: &str, y: f32) -> ((f32, f32), Instant) {
+  let corners = [
+    (300.0, y),
+    (420.0, y + 2.0),
+    (419.0, y + 80.0),
+    (301.0, y + 79.0),
+    (300.0, y + 1.0),
+  ];
+  c.ok(pointer(kind, "down", &corners[..1], json!({})));
+  let mut sent = Instant::now();
+  for (i, to) in corners.iter().enumerate().skip(1) {
+    let from = corners[i - 1];
+    let side: Vec<(f32, f32)> = (1..=20)
+      .map(|k| k as f32 / 20.0)
+      .map(|k| (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k))
+      .collect();
+    sent = Instant::now();
+    c.ok(pointer(kind, "move", &side, json!({})));
+  }
+  (corners[4], sent)
+}
+
+/// Waits without sending anything until the stroke in progress snapped.
+fn until_snapped(c: &mut Client) {
+  let started = Instant::now();
+  while !snapped(c) {
+    assert!(started.elapsed() < Duration::from_secs(5), "never snapped");
+    std::thread::sleep(Duration::from_millis(10));
+  }
+}
+
+/// M18-1: the app itself notices that a pointer at rest, which sends nothing, was held long enough.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_held_still_snaps_to_a_shape() {
+  let dir = TempDir::new("hold");
+  let notebook = fixture_notebook(&dir);
+  let before = new_strokes(&notebook, &[]);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  for (kind, y) in [("mouse", 300.0), ("pen", 420.0)] {
+    let ((x, end), held) = crooked_box(&mut c, kind, y);
+    until_snapped(&mut c);
+    let held = held.elapsed();
+    assert!(held >= Duration::from_millis(450), "{kind}: snapped after {held:?}");
+    let preview = canvas_png(&mut c, &dir);
+    // a trembling hand keeps it
+    c.ok(pointer(kind, "move", &[(x + 1.0, end)], json!({})));
+    assert!(snapped(&mut c) && canvas_png(&mut c, &dir) == preview, "{kind}");
+    c.ok(pointer(kind, "up", &[], json!({})));
+    assert!(!snapped(&mut c));
+    // the stored points are on a grid of 1/256 pt, so edges may differ by a shade
+    let stored = canvas_png(&mut c, &dir);
+    let differs = |(a, b): &(&image::Rgba<u8>, &image::Rgba<u8>)| (0..3).any(|i| a[i].abs_diff(b[i]) > 24);
+    let differing = preview.pixels().zip(stored.pixels()).filter(differs).count();
+    assert!(differing <= 20, "{kind}: {differing} pixels are not as previewed");
+  }
+  // moving on after the snap: the ink as drawn
+  let ((x, y), _) = crooked_box(&mut c, "pen", 540.0);
+  until_snapped(&mut c);
+  c.ok(pen("move", &[(x + 40.0, y + 30.0)]));
+  assert!(!snapped(&mut c));
+  c.ok(pen("up", &[]));
+  stop(app, c);
+  let mut points: Vec<usize> = new_strokes(&notebook, &before).iter().map(|s| s.points.len()).collect();
+  assert_eq!(points.len(), 3);
+  assert!(points.pop().unwrap() > 5, "ink");
+  assert_eq!(points, [5, 5], "two boxes");
+}

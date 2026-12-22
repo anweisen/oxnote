@@ -109,7 +109,8 @@ reports.
   (removed strokes are tombstoned, so a concurrent move on another device cannot bring an erased stroke back). Removal steps anchor
   each stroke to its nearest neighbour that stays, so restoring in reverse order rebuilds the old order.
 - The ink layer is one block at (0, 0) on top of the page, created in the first stroke's undo step (undoing that
-  stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step.
+  stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step;
+  a stroke snapped to a shape by holding still is two, the first undo gives the drawn ink back (M18-1).
 - Lasso: strokes of any ink block (imported pages have one block per stroke) by the 0.6 point fraction, other blocks
   when 6 of 9 sample points of their rectangle are inside; a tap selects the topmost stroke within 3 pt, else the
   topmost block; dragging inside the selection moves it at pointer up (`drag_offset` for the preview). Block
