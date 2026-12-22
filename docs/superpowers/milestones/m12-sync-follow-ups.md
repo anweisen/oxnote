@@ -69,8 +69,12 @@ Where the style changed, Yrs set two attributes in the order of a hash map, so a
 other places. An update made on one build then deleted other characters on the next: after typing two bold lines and
 deleting the last, or after reopening the notebook, deleted text was back in half of the cases, on one device already.
 
-Now the base is the plain text first, then one attribute at a time, always in the same order. Building it is
-faster too: 0.16 ms (was 0.50) for 20 paragraphs of three runs, 0.6 s (was 0.93) for 2,000. Notebooks with older text
-updates cannot be read reliably, so the folder format is 2 and older folders are refused with a message.
+Now the base prepends each chunk at offset 0 and sets its single attribute in reverse order (`O(K + B)`, no splits,
+always in the same order). Building it is faster across all shapes: 0.068 ms (was 0.50 before M12-5, 0.11 with
+split-from-end) for 20 paragraphs of three runs, 0.12 ms (was 5.1) for 50 x 2 KB prose paragraphs, 1.06 ms (was 226)
+for 500 x 1 KB prose paragraphs, and 7.8 ms (was 930 before M12-5, 251 with split-from-end) for 2,000 paragraphs.
+Notebooks with older text updates cannot be read reliably, so the folder format is 2 and older folders are refused with
+a message.
 
-Verified by random edits of formatted text (24 of 300 histories were wrong, now none) and by comparing 40 builds.
+Verified by random edits of formatted text replayed on a second device (24 of 300 histories were wrong, now none),
+comparing 40 builds (incl. 4-byte UTF-8 and adjacent same-style runs), and a format-1 refusal test.

@@ -259,9 +259,9 @@ Conflict rules, all following from replay order:
   envelope; they still load, with both empty: conflicts with the ops they cover are not found, and a device's last
   clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
   does nothing.
-- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds), 3
+- Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format): 2 since M9 (page backgrounds), 3
   for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
-  hash of what was read per segment (M12-1). Format 4 snapshots rebuild from logs. The cache directory layout stays
+  hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5). Format 4 snapshots rebuild from logs. The cache directory layout stays
   `v4/`. A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
   snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the
   state is rebuilt from the logs. Bump it whenever an op or field is added that an older reader would leave out of its

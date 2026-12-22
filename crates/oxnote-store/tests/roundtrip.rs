@@ -166,3 +166,19 @@ fn pressure_survives_store_reopen() {
   let reopened = Store::open(store.into_storage(), DEVICE).unwrap();
   check(&path, &imp, &reopened, "reopened store");
 }
+
+#[test]
+fn format_1_folder_is_refused_with_clear_message() {
+  let mut storage = MemoryStorage::new();
+  storage.put(
+    "oxnote.json",
+    br#"{"format":1,"notebook":"00000000-0000-0000-0000-000000000001"}"#.to_vec(),
+  );
+  let err = Store::open(storage, DEVICE).err().expect("format 1 must fail");
+  assert!(
+    matches!(err, oxnote_store::StoreError::UnsupportedFormat(1)),
+    "unexpected error: {err:?}"
+  );
+  let msg = err.to_string();
+  assert!(msg.contains("format 1") && msg.contains("format 2"), "{msg}");
+}

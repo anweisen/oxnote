@@ -165,18 +165,14 @@ impl TextDoc {
     let chunks = flatten(content)?;
     let doc = Doc::with_client_id(base_client(block, generation));
     let text = doc.get_or_insert_text(TEXT);
-    let string: String = chunks.iter().map(|c| c.text.as_str()).collect();
     {
-      // text first, then one attribute at a time: inserting with attributes sets two at some places, in an order that
-      // yrs takes from a hash map, and the ids of all later characters would depend on it
+      // prepend each chunk at 0, then set its single attribute: O(K + B) with no splits, and only one attribute is
+      // ever set at a time so yrs never iterates a multi-key hash map
       let mut txn = doc.transact_mut();
-      text.insert(&mut txn, 0, &string);
-      // from the end, so that yrs walks over no marks to reach a place
-      let mut end = string.len() as u32;
       for c in chunks.iter().rev() {
         let len = c.text.len() as u32;
-        end -= len;
-        text.format(&mut txn, end, len, attrs(c));
+        text.insert(&mut txn, 0, &c.text);
+        text.format(&mut txn, 0, len, attrs(c));
       }
     }
     Some(Self {
@@ -577,7 +573,10 @@ mod tests {
       };
       let block = BlockId::new();
       let mut docs = TextDocs::default();
-      let mut now = random();
+      let initial = random();
+      let mut now = initial.clone();
+      let mut updates = Vec::new();
+      let mut failed = false;
       for step in 0..6 {
         let new = random();
         let Some(update) = docs.update(block, &now, &new, random_client()) else {
@@ -585,10 +584,24 @@ mod tests {
         };
         let got = docs.apply(block, &now, &update).unwrap();
         if flatten(&got).map(|c| styled(&c)) != flatten(&new).map(|c| styled(&c)) {
-          wrong.push((round, step, now, new, got));
+          wrong.push((round, step, now.clone(), new, got));
+          failed = true;
           break;
         }
+        updates.push(update);
         now = got;
+      }
+      if !failed && !updates.is_empty() {
+        let mut peer = TextDocs::default();
+        let mut peer_now = initial;
+        for u in &updates {
+          peer_now = peer.apply(block, &peer_now, u).unwrap();
+        }
+        assert_eq!(
+          flatten(&peer_now).map(|c| styled(&c)),
+          flatten(&now).map(|c| styled(&c)),
+          "round {round} peer replay diverged"
+        );
       }
     }
     let first = wrong
@@ -616,23 +629,46 @@ mod tests {
       run.style.bold = bold;
       run
     };
-    let paragraph = |runs| {
+    let paragraph = |id, runs| {
       TextItem::Paragraph(Paragraph {
-        id: oxnote_core::NodeId::new(),
+        id,
         runs,
         ..Default::default()
       })
     };
+    let (p0, p1, p2) = (
+      oxnote_core::NodeId::new(),
+      oxnote_core::NodeId::new(),
+      oxnote_core::NodeId::new(),
+    );
     let content = TextContent {
       items: vec![
-        paragraph(vec![run("one", true), run("two", false), run("k\u{e4}se", true)]),
-        paragraph(vec![]),
-        paragraph(vec![run("four", false), run("five", true)]),
+        paragraph(
+          p0,
+          vec![
+            run("one", true),
+            run("two", false),
+            run("k\u{e4}se", true),
+            run(" \u{1d453}(x)", true),
+          ],
+        ),
+        paragraph(p1, vec![]),
+        paragraph(p2, vec![run("four", false), run("five", true)]),
+      ],
+    };
+    let expected = TextContent {
+      items: vec![
+        paragraph(
+          p0,
+          vec![run("one", true), run("two", false), run("k\u{e4}se \u{1d453}(x)", true)],
+        ),
+        paragraph(p1, vec![]),
+        paragraph(p2, vec![run("four", false), run("five", true)]),
       ],
     };
     let block = BlockId::new();
     let base = || TextDoc::base(block, 0, &content).unwrap();
-    assert_eq!(base().content(), content);
+    assert_eq!(base().content(), expected);
     let first = base().saved().state;
     assert!((0..40).all(|_| base().saved().state == first));
   }
