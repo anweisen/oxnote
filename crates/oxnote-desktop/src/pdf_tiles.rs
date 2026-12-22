@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use oxnote_canvas::{PdfTileKey, PdfTileRequest};
 use oxnote_core::{AssetId, AssetSource, ContentHash};
-use oxnote_pdf::{Bitmap, OpenFiles, PdfFile, RenderRequest};
+use oxnote_pdf::{Bitmap, OpenFiles, PageLines, PdfFile, RenderRequest};
 
 #[derive(Default)]
 struct Files {
@@ -103,6 +103,22 @@ impl PdfTiles {
       })
       .collect()
   }
+
+  /// The text lines of page `index` of `asset` (blocking, as [`PdfTiles::render`]): none if the page cannot be read,
+  /// `None` while the PDF's bytes have not arrived.
+  pub fn lines(
+    &self,
+    asset: AssetId,
+    index: u32,
+    hash: Option<&ContentHash>,
+    assets: &dyn AssetSource,
+  ) -> Option<PageLines> {
+    match self.file(asset, hash, assets) {
+      Ok(file) => Some(file.lines(index).unwrap_or_default()),
+      Err(Tile::Unavailable) => None,
+      Err(_) => Some(PageLines::default()),
+    }
+  }
 }
 
 #[cfg(test)]
@@ -125,6 +141,20 @@ mod tests {
 
   fn open(tiles: &PdfTiles, asset: AssetId, hash: &ContentHash, assets: &Counting) -> bool {
     tiles.file(asset, Some(hash), assets).is_ok()
+  }
+
+  #[test]
+  fn text_lines_of_a_page_and_of_what_cannot_be_read() {
+    let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/pdf/shapes.pdf")).unwrap();
+    let mut store = MemoryAssetStore::new();
+    let (pdf, broken) = (store.put(bytes), store.put(b"not a pdf".to_vec()));
+    let tiles = PdfTiles::default();
+    let (a, b) = (AssetId::new(), AssetId::new());
+    assert_eq!(tiles.lines(a, 0, None, &store), None, "not synced yet: asked again");
+    assert_eq!(tiles.lines(a, 0, Some(&pdf), &store).unwrap().lines.len(), 1);
+    let none = Some(PageLines::default());
+    assert_eq!(tiles.lines(a, 99, Some(&pdf), &store), none);
+    assert_eq!(tiles.lines(b, 0, Some(&broken), &store), none);
   }
 
   #[test]

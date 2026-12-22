@@ -2,7 +2,7 @@
 //! fraction of the font size, line breaks where the baseline moves.
 
 use hayro::hayro_interpret::font::GlyphRun;
-use hayro::hayro_interpret::hayro_cmap::BfString;
+use hayro::hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro::hayro_interpret::hayro_syntax::page::Page;
 use hayro::hayro_interpret::util::TransformExt;
 use hayro::hayro_interpret::{
@@ -10,6 +10,9 @@ use hayro::hayro_interpret::{
   InterpreterSettings, RenderContent, SoftMask, interpret_page,
 };
 use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use oxnote_core::Size;
+
+use crate::lines::{Collector, PageLines, PlacedGlyph};
 
 /// Glyph widths are in 1/1000 of the font size (hayro's `UNITS_PER_EM`).
 const UNITS: f64 = 1000.0;
@@ -18,7 +21,26 @@ const SPACE_GAP: f64 = 0.15;
 /// Moving the baseline by more than this many font sizes starts a new line.
 const LINE_MOVE: f64 = 0.5;
 
+/// Text whose direction rises or falls by more than this per unit is not horizontal.
+const HORIZONTAL: f64 = 0.004;
+
 pub(crate) fn page_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> String {
+  let mut device = TextDevice::default();
+  interpret(page, cache, &mut device);
+  device.text
+}
+
+/// The horizontal text lines of `page` as displayed.
+pub(crate) fn page_lines<'a>(page: &Page<'a>, size: Size, cache: &InterpreterCache<'a>) -> PageLines {
+  let mut device = LineDevice {
+    size,
+    glyphs: Collector::default(),
+  };
+  interpret(page, cache, &mut device);
+  device.glyphs.finish(size)
+}
+
+fn interpret<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>, device: &mut impl Device<'a>) {
   let (w, h) = page.render_dimensions();
   let settings = InterpreterSettings {
     render_content: RenderContent::PAGE,
@@ -31,9 +53,7 @@ pub(crate) fn page_text<'a>(page: &Page<'a>, cache: &InterpreterCache<'a>) -> St
     page.xref(),
     settings,
   );
-  let mut device = TextDevice::default();
-  interpret_page(page, &mut ctx, &mut device);
-  device.text
+  interpret_page(page, &mut ctx, device);
 }
 
 #[derive(Default)]
@@ -114,6 +134,58 @@ impl<'a> Device<'a> for TextDevice {
       let t = props.transform * g.transform();
       let advance = g.advance_width().map_or(UNITS / 2.0, f64::from);
       self.push_glyph(t, advance, g.as_unicode());
+    }
+  }
+}
+
+struct LineDevice {
+  size: Size,
+  glyphs: Collector,
+}
+
+impl LineDevice {
+  fn push_glyph(&mut self, t: Affine, advance: f64) {
+    let origin = t * Point::ZERO;
+    let dir = t * Point::new(advance, 0.0) - origin;
+    let up = t * Point::new(0.0, UNITS) - origin;
+    let size = up.hypot();
+    let on_page =
+      (0.0..=f64::from(self.size.width)).contains(&origin.x) && (0.0..=f64::from(self.size.height)).contains(&origin.y);
+    // upright and left to right; comparisons with NaN are false
+    if on_page && size > 1.0 && size.is_finite() && up.y < 0.0 && dir.x > 0.0 && dir.y.abs() <= HORIZONTAL * dir.x {
+      self.glyphs.push(PlacedGlyph {
+        x0: origin.x as f32,
+        x1: (origin.x + dir.x) as f32,
+        baseline: origin.y as f32,
+        size: size as f32,
+      });
+    }
+  }
+}
+
+impl<'a> Device<'a> for LineDevice {
+  fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+  fn push_clip_path(&mut self, _: &ClipPath) {}
+  fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {}
+  fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+  fn pop_clip(&mut self) {}
+  fn pop_transparency_group(&mut self) {}
+
+  fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, _: &DrawMode) {
+    if matches!(run.writing_mode(), WritingMode::Vertical) {
+      return;
+    }
+    // text both filled and stroked comes twice: the lines merge doubled glyphs
+    for g in run.glyphs() {
+      let space = match g.as_unicode() {
+        Some(BfString::Char(c)) => c.is_whitespace() || c == '\0',
+        Some(BfString::String(s)) => s.chars().all(char::is_whitespace),
+        None => false,
+      };
+      if !space {
+        let advance = g.advance_width().map_or(UNITS / 2.0, f64::from);
+        self.push_glyph(props.transform * g.transform(), advance);
+      }
     }
   }
 }

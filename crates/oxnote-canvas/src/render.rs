@@ -75,6 +75,8 @@ pub struct Renderer {
   image_layout: wgpu::BindGroupLayout,
   sampler: wgpu::Sampler,
   composite: wgpu::RenderPipeline,
+  /// The highlighter layer over a PDF page, whose tiles are opaque.
+  multiply: wgpu::RenderPipeline,
   composite_layout: wgpu::BindGroupLayout,
   /// Copies the page cache to the target: `composite.wgsl` without blending.
   blit: wgpu::RenderPipeline,
@@ -311,6 +313,16 @@ fn cull_rect(view: &View) -> oxnote_core::Rect {
     v.size.width + 2.0 * margin,
     v.size.height + 2.0 * margin,
   )
+}
+
+/// The target pixels `rect` covers as x, y, width, height; `None` if it is out of view.
+fn pixel_rect(view: &View, rect: oxnote_core::Rect) -> Option<[u32; 4]> {
+  let a = view.to_px(rect.origin);
+  let b = view.to_px(oxnote_core::Point::new(rect.right(), rect.bottom()));
+  let clip = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
+  let (x0, y0) = (clip(a.x.round(), view.size_px.0), clip(a.y.round(), view.size_px.1));
+  let (x1, y1) = (clip(b.x.round(), view.size_px.0), clip(b.y.round(), view.size_px.1));
+  (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
 }
 
 /// Instances that change while a page is shown (strokes added since `set_page`, wet ink), rewritten as a whole.
@@ -633,6 +645,23 @@ impl Renderer {
       format,
       Some(wgpu::BlendState::ALPHA_BLENDING),
     );
+    let times = wgpu::BlendComponent {
+      src_factor: wgpu::BlendFactor::Dst,
+      dst_factor: wgpu::BlendFactor::Zero,
+      operation: wgpu::BlendOperation::Add,
+    };
+    let multiply = pipeline(
+      device,
+      "oxnote highlighter on pdf",
+      &[&composite_layout],
+      &shader(device, "oxnote multiply", include_str!("shaders/multiply.wgsl")),
+      &[],
+      format,
+      Some(wgpu::BlendState {
+        color: times,
+        alpha: times,
+      }),
+    );
     let blit = pipeline(
       device,
       "oxnote page cache",
@@ -705,6 +734,7 @@ impl Renderer {
       image_layout,
       sampler,
       composite,
+      multiply,
       composite_layout,
       blit,
       cache: None,
@@ -1806,17 +1836,23 @@ impl Renderer {
           pass.draw(0..6, i..i + 1);
         }
         Cmd::Pdf(i) => {
-          let (Some(tiles), Some(buffer)) = (pdf.get(*i), &self.pdf_quads.buffer) else {
-            continue;
-          };
-          pass.set_pipeline(&self.images);
-          pass.set_bind_group(0, &self.uniform_group, &[]);
-          pass.set_vertex_buffer(0, buffer.slice(..));
-          for (j, (_, key)) in tiles.iter().enumerate() {
-            let Some(group) = self.pdf_tiles.get(key) else { continue };
-            pass.set_bind_group(1, group, &[]);
-            let n = pdf_start[*i] + j as u32;
-            pass.draw(0..6, n..n + 1);
+          if let (Some(tiles), Some(buffer)) = (pdf.get(*i), &self.pdf_quads.buffer) {
+            pass.set_pipeline(&self.images);
+            pass.set_bind_group(0, &self.uniform_group, &[]);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            for (j, (_, key)) in tiles.iter().enumerate() {
+              let Some(group) = self.pdf_tiles.get(key) else { continue };
+              pass.set_bind_group(1, group, &[]);
+              let n = pdf_start[*i] + j as u32;
+              pass.draw(0..6, n..n + 1);
+            }
+          }
+          if has_highlighter && let Some([x, y, w, h]) = pixel_rect(view, scene.pdf[*i].rect) {
+            pass.set_scissor_rect(x, y, w, h);
+            pass.set_pipeline(&self.multiply);
+            pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
+            pass.draw(0..3, 0..1);
+            pass.set_scissor_rect(0, 0, size.0, size.1);
           }
         }
         Cmd::Text(_) => {

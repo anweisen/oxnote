@@ -687,6 +687,7 @@ impl Viewer {
       self.image_queue.make_contiguous().sort_by_key(|r| r.priority);
       self.decode_images(cx);
     }
+    self.read_pdf_lines(cx);
     let Some(doc) = &self.doc else { return };
     if requests.is_empty() {
       return;
@@ -737,6 +738,43 @@ impl Viewer {
           cx.notify();
         });
       }
+    })
+    .detach();
+  }
+
+  /// Reads the text lines a highlighter needs on the PDF pages in view, on the background executor.
+  fn read_pdf_lines(&mut self, cx: &mut Context<Self>) {
+    let visible = self.view.visible();
+    let Some(doc) = &mut self.doc else { return };
+    let wanted = doc.editor.pdf_lines_wanted(visible).unwrap_or_default();
+    if wanted.is_empty() {
+      return;
+    }
+    let state = &doc.editor.meta().assets;
+    let wanted: Vec<_> = (wanted.into_iter())
+      .map(|(asset, index)| (asset, index, state.get(&asset).map(|a| a.hash)))
+      .collect();
+    let (assets, tiles) = (doc.assets.clone(), self.pdf_tiles.clone());
+    let job = cx.background_executor().spawn(async move {
+      let lines = |(asset, index, hash): (_, _, Option<_>)| {
+        let lines = tiles.lines(asset, index, hash.as_ref(), assets.as_ref());
+        (asset, index, lines)
+      };
+      wanted.into_iter().map(lines).collect::<Vec<_>>()
+    });
+    self.pdf_jobs += 1;
+    cx.spawn(async move |this, cx| {
+      let read = job.await;
+      let _ = this.update(cx, |this, _| {
+        this.pdf_jobs -= 1;
+        let Some(doc) = &mut this.doc else { return };
+        for (asset, index, lines) in read {
+          match lines {
+            Some(lines) => doc.editor.set_pdf_lines(asset, index, lines),
+            None => doc.editor.pdf_lines_later(asset, index),
+          }
+        }
+      });
     })
     .detach();
   }

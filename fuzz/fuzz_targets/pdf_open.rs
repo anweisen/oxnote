@@ -13,6 +13,7 @@ fuzz_target!(|data: &[u8]| {
       assert!(size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0);
     }
     let _ = file.text(i);
+    let _ = file.lines(i);
     let _ = file.content_hash(i);
     let _ = file.render(i, &RenderRequest::page(0.05));
   }

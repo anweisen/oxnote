@@ -13,6 +13,7 @@ pub mod route;
 pub mod settings;
 mod text;
 mod textbox;
+mod textline;
 
 pub use editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PdfInsert, PdfInserted, PdfReplacePlan, Tool};
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};

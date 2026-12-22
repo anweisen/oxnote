@@ -37,6 +37,8 @@ another device's. Not in the web app yet: PDF replace.
   queue tiles for zoom levels no longer shown. `open()` clears the tickets, so replies for the previous notebook are
   ignored. Without a worker (it fails to load, or `?pdf=inline`) each frame renders tiles inline until about 8 ms are
   used, the rest wait for the next frame (`pdf_tile_unavailable`). Both paths render through `tiles::TileRenderer`.
+  The worker also reads the text lines the highlighter snaps to (message `lines`, `take_line_requests`, M18-2). That is
+  one call per page of up to 17 ms, so there is no inline fallback.
 - **A trap in the worker restarts it (2026-12-05):** a panic in the PDF renderer traps the worker's wasm instance,
   which is unusable afterwards (wasm-bindgen's borrow flags stay set). The worker catches any exception of a message
   handler, answers `{fatal: true, asset}` and ignores everything after; the page then terminates it, starts a new one,

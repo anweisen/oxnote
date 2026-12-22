@@ -17,6 +17,7 @@ use crate::geom;
 use crate::hold::{Finished, InkGesture};
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 
+mod highlight;
 mod pdf;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
 
@@ -167,6 +168,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   failed_text: Option<Box<Change>>,
   delta: PageDelta,
   bounds: HashMap<BlockId, Rect>,
+  /// Text lines of PDF pages, for the highlighter.
+  lines: highlight::LineCache,
   /// [`Editor::selection_bounds`] until the selection or what it covers changes.
   selection_rect: Option<Option<Rect>>,
   /// Times the selection bounds were computed.
@@ -204,6 +207,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       failed_text: None,
       delta: PageDelta::default(),
       bounds: HashMap::new(),
+      lines: Default::default(),
       selection_rect: None,
       #[cfg(test)]
       bounds_computed: 0,
@@ -1191,8 +1195,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     matches!(&self.gesture, Some(Gesture::Ink(ink)) if ink.snapped())
   }
 
-  /// Ends the gesture: stores the stroke (snapped: its shape, the ink as drawn is one undo away), closes the erase
-  /// step, selects what the lasso holds, moves a dragged selection.
+  /// Ends the gesture: stores the stroke (snapped to its shape or, for a highlighter, to PDF text: the ink as drawn is
+  /// one undo away), closes the erase step, selects what the lasso holds, moves a dragged selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
     let Some((end, selection)) = self.touch.take() else {
       return self.gesture_up();
@@ -1226,7 +1230,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     match self.gesture.take() {
       None => Ok(()),
       Some(Gesture::Ink(ink)) => match ink.finish(StrokeId::new()) {
-        Some(finished) => self.add_finished(finished),
+        Some(mut finished) => {
+          // judged by the drawn ink, also when it was held and is a straight line by now
+          if let Some(first) = finished.drawn.points.first()
+            && finished.drawn.tool == InkTool::Highlighter
+            && let Some((block, page)) = self.pdf_page_at(Point::new(first.x, first.y))?
+          {
+            let marks = self.text_marks(block, page, &finished)?;
+            if !marks.is_empty() {
+              finished.clean = marks;
+            }
+          }
+          self.add_finished(finished)
+        }
         None => Ok(()),
       },
       Some(Gesture::Erase(_)) => {
@@ -1323,7 +1339,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn add_stroke(&mut self, stroke: Stroke) -> Result<(), EditorError> {
     self.add_finished(Finished {
       drawn: stroke,
-      shape: None,
+      clean: Vec::new(),
+      path: Vec::new(),
     })
   }
 
@@ -1372,8 +1389,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Adds a finished stroke (page coordinates) after `anchor` to ink block `block` at `origin`, which `changes` create
-  /// if needed. A shape is written alone and gets a second undo step, back to the ink as drawn: both have one id, so no
-  /// device ever has the two side by side.
+  /// if needed. Its clean strokes are written alone and get a second undo step, back to the ink as drawn: that has the
+  /// id of the first one, so no device ever has the two side by side.
   fn commit_stroke(
     &mut self,
     mut changes: Vec<Change>,
@@ -1388,30 +1405,40 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       s
     };
     let id = stroke.drawn.id;
-    let (stored, drawn) = match stroke.shape {
-      Some(shape) => (shape, Some(local(stroke.drawn))),
-      None => (stroke.drawn, None),
+    let (stored, drawn) = match stroke.clean.is_empty() {
+      true => (vec![stroke.drawn], None),
+      false => (stroke.clean, Some(local(stroke.drawn))),
     };
-    changes.push(Change::Stroke {
-      block,
-      id,
-      from: None,
-      to: Some(local(stored)),
-      anchor,
-    });
-    self.commit(changes)?;
-    if let Some(drawn) = drawn
-      && let Some(Change::Stroke { block, to, .. }) = self.undo.last_mut().and_then(|step| step.last_mut())
-    {
-      let block = *block;
-      let shape = to.replace(drawn.clone());
-      self.undo.push(vec![Change::Stroke {
+    let count = stored.len();
+    let mut after = anchor;
+    for s in stored {
+      let id = s.id;
+      changes.push(Change::Stroke {
         block,
         id,
-        from: Some(drawn),
-        to: shape,
-        anchor,
-      }]);
+        from: None,
+        to: Some(local(s)),
+        anchor: after,
+      });
+      after = Some(id);
+    }
+    self.commit(changes)?;
+    if let Some(drawn) = drawn
+      && let Some(step) = self.undo.last_mut()
+      && let Some(first) = step.len().checked_sub(count)
+    {
+      let mut clean = step.split_off(first);
+      if let Some(Change::Stroke { block, from, .. }) = clean.first_mut() {
+        *from = Some(drawn.clone());
+        step.push(Change::Stroke {
+          block: *block,
+          id,
+          from: None,
+          to: Some(drawn),
+          anchor,
+        });
+      }
+      self.undo.push(clean);
     }
     Ok(())
   }

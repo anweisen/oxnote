@@ -28,10 +28,12 @@ struct Claim {
   due: u32,
 }
 
-/// A finished stroke as drawn, and the shape that replaces it (with the same id).
+/// A finished stroke as drawn, and the strokes that replace it, the first with the same id; none: it stays.
 pub(crate) struct Finished {
   pub drawn: Stroke,
-  pub shape: Option<Stroke>,
+  pub clean: Vec<Stroke>,
+  /// Where a highlighter went, before thinning: that drops a way back along a straight line.
+  pub path: Vec<[f32; 2]>,
 }
 
 pub(crate) struct InkGesture {
@@ -136,16 +138,21 @@ impl InkGesture {
   }
 
   pub fn finish(self, id: StrokeId) -> Option<Finished> {
+    let wet = self.builder.wet();
+    let path = match wet.style.tool {
+      InkTool::Highlighter => wet.points[..wet.committed].iter().map(|p| [p.x, p.y]).collect(),
+      InkTool::Pen | InkTool::Pencil => Vec::new(),
+    };
     let drawn = self.builder.finish(id)?;
-    let shape = match self.hold {
-      Hold::Snapped(shape) => Some(Stroke {
+    let clean = match self.hold {
+      Hold::Snapped(shape) => vec![Stroke {
         width: shape.style.width,
         points: shape.points.into(),
         ..drawn.clone()
-      }),
-      Hold::Waiting | Hold::Refused => None,
+      }],
+      Hold::Waiting | Hold::Refused => Vec::new(),
     };
-    Some(Finished { drawn, shape })
+    Some(Finished { drawn, clean, path })
   }
 }
 

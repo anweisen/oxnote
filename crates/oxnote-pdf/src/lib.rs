@@ -8,6 +8,7 @@
 
 pub mod align;
 mod hayro_backend;
+mod lines;
 mod open_files;
 pub mod signature;
 #[doc(hidden)]
@@ -18,6 +19,7 @@ use oxnote_core::{Rect, Size};
 
 pub use align::{Applied, PlanEntry, ReplacePlan, align};
 pub use hayro_backend::Hayro;
+pub use lines::{PageLines, TextLine};
 pub use open_files::{DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS, OpenFiles};
 pub use signature::{PageSignature, signature, signatures, similarity};
 
@@ -83,6 +85,8 @@ pub trait PdfFile: Send + Sync {
   fn render(&self, index: u32, request: &RenderRequest) -> Result<Bitmap, PdfError>;
   /// The page's text in reading order of the content stream, words separated by spaces, lines by `\n`.
   fn text(&self, index: u32) -> Result<String, PdfError>;
+  /// The page's horizontal text lines as boxes in page points, for snapping to them.
+  fn lines(&self, index: u32) -> Result<PageLines, PdfError>;
   /// Hash of the decoded content stream (0 when the page has none). Changes on every recompile of a LaTeX PDF, so
   /// only an exact-match shortcut.
   fn content_hash(&self, index: u32) -> Result<u64, PdfError>;

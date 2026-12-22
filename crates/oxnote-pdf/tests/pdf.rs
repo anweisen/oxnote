@@ -288,6 +288,7 @@ fn malformed_input_is_an_error() {
       for i in 0..f.page_count() {
         let _ = f.page_size(i);
         let _ = f.text(i);
+        let _ = f.lines(i);
         let _ = f.render(i, &RenderRequest::page(0.1));
       }
     }
@@ -303,6 +304,7 @@ fn malformed_input_is_an_error() {
     if let Ok(f) = open(b) {
       for i in 0..f.page_count().min(3) {
         let _ = f.text(i);
+        let _ = f.lines(i);
         let _ = f.render(i, &RenderRequest::page(0.1));
       }
     }

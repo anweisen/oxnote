@@ -11,6 +11,7 @@ use oxnote_editor::settings::response_name;
 use oxnote_editor::{
   Editor, EditorError, PointerKind, Presets, Sample, Settings, TextCaret, TextPos, Tool, ToolSettings,
 };
+use oxnote_pdf::PageLines;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -1348,6 +1349,48 @@ impl Viewer {
     }
   }
 
+  /// PDF pages in view whose text lines the highlighter needs, as JSON `[{asset, index}]`: the worker reads them, each
+  /// is answered with `set_pdf_lines` or `pdf_lines_later`. Only asked for with a worker: a page is read in one go,
+  /// which can take longer than a frame, so without one highlights on PDF text stay as drawn.
+  pub fn take_line_requests(&mut self) -> String {
+    let visible = self.view.visible();
+    let wanted = match &mut self.opened {
+      Some(o) => o.editor.pdf_lines_wanted(visible).unwrap_or_default(),
+      None => Vec::new(),
+    };
+    let jobs: Vec<_> = (wanted.iter())
+      .map(|(asset, index)| serde_json::json!({ "asset": asset.to_string(), "index": index }))
+      .collect();
+    serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".into())
+  }
+
+  /// The text lines of a page as `PdfRenderer.lines` gives them; empty for a page that cannot be read.
+  pub fn set_pdf_lines(&mut self, asset: &str, index: u32, lines: &[f32]) {
+    if let (Some(o), Ok(id)) = (&mut self.opened, uuid::Uuid::parse_str(asset)) {
+      let lines = PageLines::from_numbers(lines).unwrap_or_default();
+      o.editor.set_pdf_lines(AssetId(id), index, lines);
+    }
+  }
+
+  /// The worker does not have the PDF (yet): the page is asked for again in a later frame.
+  pub fn pdf_lines_later(&mut self, asset: &str, index: u32) {
+    if let (Some(o), Ok(id)) = (&mut self.opened, uuid::Uuid::parse_str(asset)) {
+      o.editor.pdf_lines_later(AssetId(id), index);
+    }
+  }
+
+  /// The worker is gone with what it was asked.
+  pub fn pdf_lines_lost(&mut self) {
+    if let Some(o) = &mut self.opened {
+      o.editor.pdf_lines_lost();
+    }
+  }
+
+  /// Bytes the text lines of PDF pages take (tests).
+  pub fn pdf_lines_bytes(&self) -> usize {
+    self.opened.as_ref().map_or(0, |o| o.editor.pdf_lines_bytes())
+  }
+
   /// Tiles rendered on the main thread so far (tests).
   pub fn tiles_rendered_inline(&self) -> u32 {
     self.tiles_inline
@@ -1447,6 +1490,13 @@ impl PdfRenderer {
       .0
       .render(asset, index, scale, Rect::new(x, y, w, h))
       .map(RenderedTile)
+      .map_err(|e| JsValue::from_str(e.as_str()))
+  }
+
+  /// The text lines of page `index` of `asset` as numbers for `Viewer.set_pdf_lines`. Errors as for `render`.
+  pub fn lines(&mut self, asset: &str, index: u32) -> Result<Vec<f32>, JsValue> {
+    (self.0.lines(asset, index))
+      .map(|l| l.to_numbers())
       .map_err(|e| JsValue::from_str(e.as_str()))
   }
 }

@@ -74,7 +74,8 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
 
 - **Ink:** static geometry uploaded once per page (not per frame). One instance per segment, expanded in the vertex
   shader to a quad with round caps (signed distance in the fragment shader), width from pressure, anti-aliased by
-  coverage. Highlighter strokes drawn first, translucent. Anchored blocks resolved to page coordinates.
+  coverage. Highlighter strokes drawn first, translucent, and multiplied over each PDF page (M18-2). Anchored blocks
+  resolved to page coordinates.
 - **Images and PDF previews:** decoded when a page is prepared, one texture each (downscaled above 4096 px by area
   averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box. Textures hold
   premultiplied alpha (drawn with premultiplied blending), so transparent edges get no dark fringe; for sRGB canvas

@@ -3866,10 +3866,13 @@ dependencies = [
  "glyphon",
  "image",
  "oxnote-core",
+ "oxnote-editor",
  "oxnote-import-one",
  "oxnote-ink",
  "oxnote-pdf",
+ "oxnote-store",
  "pollster 1.0.3",
+ "uuid",
  "wgpu 31.0.1",
 ]
 

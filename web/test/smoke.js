@@ -1209,6 +1209,48 @@ server.listen(0, async () => {
     await holdInput("pen", "up", hx + 60, hy + 40);
     await hold.close();
 
+    const viewState = (p) => p.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
+    // a highlighter along a line of PDF text marks the line (M18-2): the worker reads the text lines once the tool is
+    // chosen. Without a worker nothing is read and the stroke stays as drawn
+    for (const query of ["", "&pdf=inline"]) {
+      const what = query ? "without a worker" : "with the worker";
+      const text = await start(browser, errors, query);
+      await pickFolder(text, notebook);
+      await zoomToPdf(text);
+      const held = () => text.evaluate(() => window.oxnote.pdfLinesBytes());
+      check((await held()) === 0, `${what}: no text lines are read for other tools`);
+      await text.evaluate(() => window.oxnote.setTool("marker"));
+      if (query) await text.waitForTimeout(500);
+      else await text.waitForFunction(() => window.oxnote.pdfLinesBytes() > 0, null, { timeout: 10000 }).catch(() => {});
+      check((await held()) > 0 === !query, `${what}: text lines take ${await held()} bytes`);
+      // the PDF page is at (700, 40); its text starts at x 72 in 11 pt with 14.3 pt from line to line, the first
+      // baseline at y 72. Row 2 is "Winter term lecture notes"; its middle is 0.265 font sizes above the baseline
+      const v = await viewState(text);
+      const box = await text.locator("#canvas").boundingBox();
+      const css = (x, y) => [box.x + ((x - v.x) * v.zoom * 4) / 3, box.y + ((y - v.y) * v.zoom * 4) / 3];
+      const y = 40 + 72 + 2 * 14.3 - 0.265 * 11;
+      await text.mouse.move(...css(774, y));
+      await text.mouse.down();
+      for (let i = 1; i <= 20; i++) await text.mouse.move(...css(774 + i * 5, y));
+      await text.mouse.up();
+      await text.waitForTimeout(200);
+      if (shots) await text.screenshot({ path: path.join(shots, `highlight${query ? "-inline" : ""}.png`) });
+      const widths = [];
+      const visit = (o) => {
+        if (!o || typeof o !== "object") return;
+        if (o.tool === "highlighter" && o.width) widths.push(o.width);
+        Object.values(o).forEach(visit);
+      };
+      const log = Object.values(await saveAndRead(text)).join("\n");
+      for (const line of log.split("\n").filter(Boolean)) visit(JSON.parse(line));
+      const want = query ? (4 * 72) / 25.4 : 1.1 * 0.97 * 11;
+      check(
+        widths.length === 1 && Math.abs(widths[0] - want) < 0.02,
+        `${what}: the stroke is ${widths} pt wide, not ${want.toFixed(2)}`,
+      );
+      await text.close();
+    }
+
     // colour, width and pressure response of the writing tools: broken settings are the defaults, what is chosen draws,
     // is there after a reload, and the saved ink looks the same then
     const inkPage = await start(browser, errors);
@@ -1599,7 +1641,6 @@ server.listen(0, async () => {
     const nc = await navPage.context().newCDPSession(navPage);
     const nb = await navPage.locator("#canvas").boundingBox();
     const [nx, ny] = [nb.x + nb.width * 0.5, nb.y + nb.height * 0.5];
-    const viewState = (p) => p.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
     // the view once no zoom animation or fling runs, polled every 20 ms; `ms`: how long that took
     const settled = async (p, timeout = 3000) => {
       const t0 = Date.now();

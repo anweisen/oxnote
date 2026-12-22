@@ -90,7 +90,7 @@ fn inside(outer: &Rect, inner: &Rect) -> bool {
 }
 
 impl<S: Storage, C: Storage> Editor<S, C> {
-  fn document(&self, id: DocumentId) -> Option<&PdfDocument> {
+  pub(super) fn document(&self, id: DocumentId) -> Option<&PdfDocument> {
     self.meta().documents.iter().find(|d| d.id == id)
   }
 

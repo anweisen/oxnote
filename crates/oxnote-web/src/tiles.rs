@@ -1,11 +1,11 @@
-//! PDF tiles for the web viewer, plain Rust so it is tested natively: [`TileRenderer`] renders tiles of PDFs opened by
+//! PDF tiles and text lines for the web viewer, plain Rust so it is tested natively: [`TileRenderer`] renders tiles of PDFs opened by
 //! asset id (the inline path and the worker share it), [`TicketBook`] tracks tiles handed to the worker.
 
 use std::collections::{HashMap, HashSet};
 
 use oxnote_canvas::PdfTileKey;
 use oxnote_core::Rect;
-use oxnote_pdf::{Bitmap, OpenFiles, PdfFile, RenderRequest};
+use oxnote_pdf::{Bitmap, OpenFiles, PageLines, PdfFile, RenderRequest};
 pub use oxnote_pdf::{DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +77,15 @@ impl TileRenderer {
     };
     file.render(index, &request).map_err(|_| TileError::Failed)
   }
+
+  /// The text lines of page `index` of `asset`; none if the page cannot be read.
+  pub fn lines(&mut self, asset: &str, index: u32) -> Result<PageLines, TileError> {
+    if self.failed.contains(asset) {
+      return Err(TileError::Failed);
+    }
+    let file = self.files.get(&asset.to_string()).ok_or(TileError::NotOpen)?;
+    file.lines(index).map_err(|_| TileError::Failed)
+  }
 }
 
 /// Tiles handed out for rendering elsewhere, by ticket. Tickets are never reused within one book, so a reply for a
@@ -140,6 +149,17 @@ mod tests {
     let b = r.render("a", 0, 1.0, Rect::new(0.0, 0.0, 100.0, 100.0)).unwrap();
     assert_eq!((b.width, b.height), (100, 100));
     assert_eq!(b.rgba.len(), 100 * 100 * 4);
+  }
+
+  #[test]
+  fn reads_the_text_lines_of_an_opened_pdf() {
+    let mut r = TileRenderer::default();
+    assert_eq!(r.lines("a", 0).unwrap_err(), TileError::NotOpen);
+    assert!(r.open("a", shapes()));
+    assert_eq!(r.lines("a", 0).unwrap().lines.len(), 1);
+    assert_eq!(r.lines("a", 99).unwrap_err(), TileError::Failed);
+    assert!(!r.open("b", b"not a pdf".to_vec()));
+    assert_eq!(r.lines("b", 0).unwrap_err(), TileError::Failed);
   }
 
   #[test]

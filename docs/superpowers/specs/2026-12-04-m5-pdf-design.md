@@ -124,6 +124,7 @@ pub trait PdfFile: Send + Sync {
   fn page_size(&self, index: u32) -> Result<Size, PdfError>;          // points, after rotation and crop box
   fn render(&self, index: u32, request: &RenderRequest) -> Result<Bitmap, PdfError>;
   fn text(&self, index: u32) -> Result<String, PdfError>;
+  fn lines(&self, index: u32) -> Result<PageLines, PdfError>; // M18-2
   fn content_hash(&self, index: u32) -> Result<u64, PdfError>;
   fn render_batch(&self, jobs: &[(u32, RenderRequest)]) -> Vec<Result<Bitmap, PdfError>>; // shared caches
   fn text_batch(&self, pages: Range<u32>) -> Vec<Result<String, PdfError>>;

@@ -2293,6 +2293,56 @@ fn a_stroke_held_still_snaps_to_a_shape() {
   assert_eq!(points, [5, 5], "two boxes");
 }
 
+/// M18-2: the app reads the text lines of the PDF page in view by itself, so a highlighter stroke along one marks it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_highlighter_marks_a_line_of_pdf_text() {
+  use oxnote_editor::{Editor, PdfInsert};
+  let dir = TempDir::new("highlight");
+  let notebook = dir.join("pdf.oxnote");
+  let mut nb = oxnote_core::Notebook::new("PDF");
+  let page = oxnote_core::Page::new("P");
+  let page_id = page.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page_id).unwrap();
+  let pdf = oxnote_pdf::testpdf::lecture_v1();
+  let options = PdfInsert {
+    pages: Some(1..2),
+    ..Default::default()
+  };
+  ed.insert_pdf(&pdf, oxnote_core::Point::new(0.0, 60.0), options)
+    .unwrap();
+  drop(ed);
+
+  let line = oxnote_pdf::open(pdf).unwrap().lines(1).unwrap().lines[5].clone();
+  let (x0, x1) = line.span().unwrap();
+  let y = 60.0 + 0.5 * (line.top() + line.bottom());
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "highlighter"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  let ((ox, oy), k) = (origin(&s), px_per_pt(&s));
+  let at = |x: f32| (((f64::from(x) - ox) * k) as f32, ((f64::from(y) - oy) * k) as f32);
+  c.ok(pen("down", &[at(x0)]));
+  let rest: Vec<_> = (1..=20).map(|i| at(x0 + (x1 - x0) * i as f32 / 20.0)).collect();
+  c.ok(pen("move", &rest));
+  c.ok(pen("up", &[]));
+  stop(app, c);
+  let strokes = new_strokes(&notebook, &[]);
+  assert_eq!(strokes.len(), 1);
+  assert_eq!(strokes[0].tool, InkTool::Highlighter);
+  let (got, want) = (strokes[0].width, 1.1 * line.height());
+  assert!((got - want).abs() < 0.01, "{got} pt wide, the line needs {want}");
+}
+
 /// M18-1: the app saw no sample for long enough, but the lift says that it came right after the last one: a stall, not
 /// a rest.
 #[test]

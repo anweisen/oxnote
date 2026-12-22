@@ -8,7 +8,9 @@ use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, Tar
 use hayro::{RenderCache, RenderSettings, render_into};
 use oxnote_core::{Rect, Size};
 
-use crate::{Bitmap, MAX_PIXELS, MAX_SIDE_PX, PdfBackend, PdfError, PdfFile, RenderRequest, fnv1a, guarded, text};
+use crate::{
+  Bitmap, MAX_PIXELS, MAX_SIDE_PX, PageLines, PdfBackend, PdfError, PdfFile, RenderRequest, fnv1a, guarded, text,
+};
 
 /// The pure-Rust hayro renderer (`MIT OR Apache-2.0`, builds for wasm32).
 #[derive(Clone, Copy, Debug, Default)]
@@ -85,6 +87,14 @@ impl PdfFile for HayroFile {
     pages
       .map(|i| guarded(|| Ok(text::page_text(self.page(i)?, &cache))))
       .collect()
+  }
+
+  fn lines(&self, index: u32) -> Result<PageLines, PdfError> {
+    let cache = InterpreterCache::new();
+    guarded(|| {
+      let page = self.page(index)?;
+      Ok(text::page_lines(page, size_of(page, index)?, &cache))
+    })
   }
 
   fn content_hash(&self, index: u32) -> Result<u64, PdfError> {

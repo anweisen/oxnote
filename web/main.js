@@ -80,7 +80,10 @@ function draw() {
     throw e;
   }
   showCursor();
-  if (worker) sendTiles();
+  if (worker) {
+    sendLineRequests();
+    sendTiles();
+  }
   fetchAssets();
   if (more) redraw();
 }
@@ -112,6 +115,33 @@ async function readAsset(path) {
   fetchAssets();
 }
 
+// hands a PDF to the worker once per notebook; false while its bytes are not here
+function openInWorker(asset) {
+  if (workerAssets.has(asset)) return true;
+  const bytes = viewer.pdf_bytes(asset);
+  if (!bytes) return false;
+  worker.postMessage({ type: "open", asset, bytes }, [bytes.buffer]);
+  workerAssets.add(asset);
+  return true;
+}
+
+// has the worker read the text lines the highlighter needs on the PDF pages in view
+function sendLineRequests() {
+  for (const { asset, index } of JSON.parse(viewer.take_line_requests())) {
+    if (failedAssets.has(asset)) viewer.set_pdf_lines(asset, index, new Float32Array());
+    else if (openInWorker(asset)) worker.postMessage({ type: "lines", asset, index });
+    else viewer.pdf_lines_later(asset, index);
+  }
+}
+
+function linesDone({ lines, asset, index, error }) {
+  if (error === "not open") {
+    workerAssets.delete(asset);
+    viewer.pdf_lines_later(asset, index);
+    redraw();
+  } else viewer.set_pdf_lines(asset, index, lines ?? new Float32Array());
+}
+
 // hands the tiles the last frame was missing to the worker, with each PDF once per notebook
 function sendTiles() {
   for (const t of JSON.parse(viewer.take_tile_requests())) {
@@ -119,16 +149,11 @@ function sendTiles() {
       viewer.tile_failed(t.ticket);
       continue;
     }
-    if (!workerAssets.has(t.asset)) {
-      const bytes = viewer.pdf_bytes(t.asset);
-      // not read yet: the tile waits for the bytes; not in the folder: its tiles fail as inline, instead of being
-      // asked for again every frame
-      if (!bytes) {
-        viewer.tile_without_bytes(t.ticket, t.asset);
-        continue;
-      }
-      worker.postMessage({ type: "open", asset: t.asset, bytes }, [bytes.buffer]);
-      workerAssets.add(t.asset);
+    // not read yet: the tile waits for the bytes; not in the folder: its tiles fail as inline, instead of being
+    // asked for again every frame
+    if (!openInWorker(t.asset)) {
+      viewer.tile_without_bytes(t.ticket, t.asset);
+      continue;
     }
     workerTickets.set(t.ticket, t.asset);
     worker.postMessage({ type: "render", ...t });
@@ -137,6 +162,7 @@ function sendTiles() {
 
 function tileDone({ data }) {
   if (data.fatal) return workerTrapped(data.asset);
+  if (data.lines !== undefined) return linesDone(data);
   const asset = workerTickets.get(data.ticket);
   workerTickets.delete(data.ticket);
   if (data.rgba) {
@@ -156,6 +182,7 @@ function workerFailed(e) {
   worker.terminate();
   worker = null;
   viewer.set_pdf_worker(false);
+  viewer.pdf_lines_lost();
   for (const ticket of workerTickets.keys()) viewer.tile_unavailable(ticket);
   workerTickets.clear();
   redraw();
@@ -176,6 +203,7 @@ function workerTrapped(asset) {
     else viewer.tile_unavailable(ticket);
   }
   workerTickets.clear();
+  viewer.pdf_lines_lost();
   startWorker();
   if (!worker) viewer.set_pdf_worker(false);
   redraw();
@@ -872,6 +900,7 @@ async function main() {
     viewer: () => viewer,
     setTool,
     pdfMode: () => (worker ? "worker" : "inline"),
+    pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,

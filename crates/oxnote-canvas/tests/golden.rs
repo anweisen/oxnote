@@ -4398,3 +4398,94 @@ fn hover_preview_reuses_the_rendered_page() {
   assert!(shot(&mut canvas) == plain, "nothing of it stays on the page");
   assert_eq!(canvas.page_renders(), renders, "a hover move renders no page");
 }
+
+/// A highlighter drawn over the text of a PDF page (M18-2): one line, an underline, three lines at once, and a diagonal
+/// that stays as drawn. The marks end where the text ends.
+#[test]
+fn highlighter_on_pdf_text() {
+  use oxnote_editor::{Editor, InkStyle, PdfInsert, PointerKind, Sample, Tool};
+  use oxnote_pdf::testpdf::{TestPage, build, text_lines};
+  let Some(gpu) = gpu() else { return };
+  let lines = [
+    "Holy type",
+    "Marked words only",
+    "under this line",
+    "three lines of",
+    "text at once,",
+    "short",
+  ];
+  let content = text_lines("F1", &lines.map(String::from), 20.0, 260.0, 16.0);
+  let bytes = build(&[TestPage {
+    width: 180.0,
+    height: 290.0,
+    ..TestPage::a4(content)
+  }]);
+  let mut nb = Notebook::new("t");
+  let p = Page::new("");
+  let id = p.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: oxnote_core::SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![p],
+  }));
+  let mut store =
+    oxnote_store::Store::create(oxnote_store::MemoryStorage::new(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+  store.apply(oxnote_store::into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(id).unwrap();
+  let top = 60.0;
+  ed.insert_pdf(&bytes, Point::new(0.0, top), PdfInsert::default())
+    .unwrap();
+  ed.set_tool(Tool::Highlighter).unwrap();
+  let file = oxnote_pdf::open(bytes.clone()).unwrap();
+  let boxes = file.lines(0).unwrap();
+  for (asset, index) in ed
+    .pdf_lines_wanted(oxnote_core::Rect::new(0.0, 0.0, 500.0, 500.0))
+    .unwrap()
+  {
+    ed.set_pdf_lines(asset, index, file.lines(index).unwrap());
+  }
+  let mid = |i: usize| top + 0.5 * (boxes.lines[i].top() + boxes.lines[i].bottom());
+  let mut draw = |width: f32, a: (f32, f32), b: (f32, f32)| {
+    ed.set_style(InkStyle {
+      width,
+      ..InkStyle::highlighter()
+    });
+    ed.pointer_down(PointerKind::Pen, Sample::new(a.0, a.1, 0)).unwrap();
+    ed.pointer_move(&[Sample::new(b.0, b.1, 100)]).unwrap();
+    ed.pointer_up().unwrap();
+  };
+  let end = |i: usize| boxes.lines[i].span().unwrap().1;
+  draw(10.0, (18.0, mid(1) + 2.0), (end(1) + 1.0, mid(1) - 2.0));
+  draw(3.0, (18.0, mid(2) + 4.0), (end(2), mid(2) + 3.0));
+  draw(50.0, (18.0, mid(4)), (end(3), mid(4)));
+  draw(6.0, (150.0, top + 20.0), (175.0, top + 80.0));
+
+  let nb = ed.notebook();
+  let page = ed.page().unwrap();
+  let mut assets = MemoryAssetStore::new();
+  assets.put(bytes);
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let options = CanvasOptions {
+    system_fonts: false,
+    ..Default::default()
+  };
+  let mut canvas = Canvas::with_options(d, q, FORMAT, options);
+  canvas.set_page(d, q, &page, &nb, &assets);
+  let size = (480, 960);
+  let v = view(size, 2.0, Point::ZERO);
+  render_to_rgba(d, q, &mut canvas, &v);
+  fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+  let img = render_to_rgba(d, q, &mut canvas, &v);
+  check_with("highlighter_on_pdf_text", size, &img, DEFAULT);
+  // along the middle of the marked line: yellow up to the last glyph's edge and white after it
+  let k = v.px_per_pt();
+  let yellow = |x: f32| {
+    let (px, py) = ((x * k) as u32, (mid(1) * k) as u32);
+    let i = ((py * size.0 + px) * 4) as usize;
+    img[i + 2] < 200 && img[i] > 230
+  };
+  assert!((yellow(end(1) - 0.5), yellow(end(1) + 0.5)) == (true, false));
+  assert!((yellow(20.0 + 0.5), yellow(20.0 - 0.5)) == (true, false));
+}

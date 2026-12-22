@@ -85,7 +85,25 @@ redo. A golden test covers a snapped shape. The hold timing is checked with the 
 
 ### M18-2 Highlighter snaps to the PDF text line
 
-Status: open.
+Status: implemented, the check with the real pen on Windows is open (2026-12-22). `PdfFile::lines` gives the text lines
+of a page (`oxnote-pdf/src/lines.rs`), `oxnote-editor/src/textline.rs` decides at the lift, with every threshold at its
+top (guesses from synthetic strokes, to tune with the real pen), `editor/highlight.rs` keeps the lines and writes the
+strokes.
+
+- hayro gives no font ascent or descent: a line reaches 0.75 em above and 0.22 em below its baseline, from the font
+  size alone. Text whose size and advances do not fit together is left out. A page with over 30,000 glyphs never snaps.
+- Which glyphs count follows the path of the pen, not the edge of its tip. The drawn samples are judged before thinning,
+  as thinning loses a stroke that goes back along a straight line.
+- Round caps: the ends are inset by the radius, so the highlight ends at the glyph edge and the corners of the first
+  and last glyph stay uncovered. A mark narrower than high is one vertical stroke.
+- Lines are read only while the highlighter is chosen, for at most 16 pages in view, and kept up to 4 MiB (least
+  recently used out first). A replaced PDF is another asset, so its lines are read anew. Desktop: background executor.
+  Web: the PDF worker. A page cannot be read in slices, so without a worker (`?pdf=inline`) strokes stay as drawn.
+- Release build: lift on a page of 10,000 glyphs p50 0.03 ms for one line, 0.06 ms for 12 lines, at most 0.44 ms; its
+  lines take 17 ms to read and 81 KiB. 1000 lecture pages: p50 1.1 ms a page, 24 MB if all were kept; asking which pages
+  are wanted takes 0.11 ms a frame.
+- Highlighter ink on a PDF page was hidden: the highlighter layer was drawn first and the opaque PDF tiles over it. The
+  layer is now multiplied over each PDF page, which keeps black text black. Images still cover highlighter ink.
 
 Request (user, 2026-12-21): a highlighter drawn over PDF text snaps to the text line and takes the text's height.
 It still counts when the pen drifts off the line, but it must not produce false positives. The user asked how
