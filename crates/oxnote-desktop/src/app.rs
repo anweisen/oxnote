@@ -1815,9 +1815,7 @@ impl Viewer {
     tool: Option<Tool>,
     cx: &mut Context<Self>,
   ) -> impl IntoElement {
-    button(id, label)
-      .when(self.shown_tool() == tool, |b| b.bg(rgb(0x3d5a80)))
-      .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
+    toggle(id, label, self.shown_tool() == tool).on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
 
   /// Colour, width and pressure response of the selected writing tool. The row keeps its place while another tool is
@@ -1863,8 +1861,7 @@ impl Viewer {
             .justify_center()
             .rounded_md()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x50586a)))
-            .when(chosen.width_mm == width, |d| d.bg(rgb(0x3d5a80)))
+            .map(|d| highlight(d, chosen.width_mm == width, 0x1e2127))
             .child(
               div()
                 .size(px(16.0 * presets.dot(width)))
@@ -1893,8 +1890,7 @@ impl Viewer {
         };
         names.push(id.into());
         items.push(
-          button(id, label)
-            .when(chosen.response == Some(response), |b| b.bg(rgb(0x3d5a80)))
+          toggle(id, label, chosen.response == Some(response))
             .on_click(cx.listener(move |this, _, _, cx| {
               this.set_tool_settings(tool, |t| t.response = Some(response), cx);
             }))
@@ -2016,15 +2012,31 @@ impl Viewer {
 }
 
 fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-  div()
-    .id(id)
+  toggle(id, label, false)
+}
+
+fn toggle(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
+  highlight(div().id(id), selected, 0x3a3f4b)
     .px_2()
     .py_1()
-    .bg(rgb(0x3a3f4b))
-    .hover(|s| s.bg(rgb(0x50586a)))
     .rounded_md()
     .cursor_pointer()
     .child(label)
+}
+
+/// Background of a control. The hover style wins over the base style, and after a tap the pointer still rests on the
+/// control, so a selected one needs a hover colour that still shows the selection.
+fn highlight(d: gpui::Stateful<gpui::Div>, selected: bool, idle: u32) -> gpui::Stateful<gpui::Div> {
+  let [base, hover] = highlight_colors(selected, idle);
+  d.bg(rgb(base)).hover(move |s| s.bg(rgb(hover)))
+}
+
+fn highlight_colors(selected: bool, idle: u32) -> [u32; 2] {
+  if selected {
+    [0x3d5a80, 0x4a6c98]
+  } else {
+    [idle, 0x50586a]
+  }
 }
 
 /// Records the bounds of the element it fills, so the child window host leaves that area to GPUI.
@@ -2138,8 +2150,7 @@ impl Render for Viewer {
           .when_some(self.host.pen_input(), |d, pen| {
             let draws = pen.router.borrow().touch_draws();
             d.child(
-              button("touch", if draws { "Touch: draw" } else { "Touch: pan" })
-                .when(draws, |b| b.bg(rgb(0x3d5a80)))
+              toggle("touch", if draws { "Touch: draw" } else { "Touch: pan" }, draws)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
             )
           })
@@ -2161,8 +2172,7 @@ impl Render for Viewer {
                 .flex_none()
                 .px_2()
                 .py_1()
-                .bg(rgb(if self.sync_open { 0x3d5a80 } else { 0x3a3f4b }))
-                .hover(|s| s.bg(rgb(0x50586a)))
+                .map(|d| highlight(d, self.sync_open, 0x3a3f4b))
                 .rounded_md()
                 .cursor_pointer()
                 .when(problems, |b| b.text_color(rgb(0xe5a50a)))
@@ -2517,4 +2527,18 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Op
     ]
     .into(),
   })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The pointer still rests on a control after a tap: it must look selected under it too.
+  #[test]
+  fn a_selected_control_looks_selected_under_the_pointer() {
+    let [_, hovered] = highlight_colors(false, 0x3a3f4b);
+    let [selected, selected_hovered] = highlight_colors(true, 0x3a3f4b);
+    assert_ne!(selected_hovered, hovered);
+    assert_ne!(selected, 0x3a3f4b);
+  }
 }

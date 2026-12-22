@@ -23,6 +23,8 @@ Verify: editor tests for both cases with one PDF on two printouts.
 
 Status: in progress (moved from M10-12 on 2026-12-16; colours added 2026-12-22, the toolbar had none). Implemented
 2026-12-22, open: the check with the real pen on Windows.
+Known limit: two running app windows or browser tabs each write their whole settings, so the last change wins, also over
+unrelated settings.
 
 Done (2026-12-22):
 
