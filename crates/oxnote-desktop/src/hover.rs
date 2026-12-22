@@ -84,7 +84,8 @@ impl Hover {
       return Next::Draw;
     }
     if self.by_mouse() {
-      return match since.and_then(|s| frame.checked_sub(s)) {
+      // a little early counts: a 125 Hz mouse moves 16 ms after the last frame, not 16.7, and the timer comes late
+      return match since.and_then(|s| (frame * 9 / 10).checked_sub(s)) {
         Some(wait) if !wait.is_zero() => Next::After(wait),
         _ => Next::Draw,
       };
@@ -318,11 +319,15 @@ mod tests {
     for (hz, cost) in [(60, 0.3), (60, 1.2), (144, 1.2), (240, 0.3)] {
       let frames = mouse_frames(&moves, hz, cost);
       let n = frames.len();
-      assert!(n <= hz as usize + 2, "{n} frames at {hz} Hz");
+      assert!(n <= hz as usize * 11 / 10 + 2, "{n} frames at {hz} Hz");
       assert!(n >= hz as usize * 3 / 4, "follows the mouse: {n} frames at {hz} Hz");
       assert_eq!(frames.last().unwrap().1, 999.0, "the last position");
       assert!(frames.last().unwrap().0 < 1050.0);
     }
+    // an ordinary mouse, whose moves come just before each displayed frame
+    let moves: Vec<_> = (0..125).map(|i| (f64::from(i) * 8.0, i as f32)).collect();
+    let n = mouse_frames(&moves, 60, 0.3).len();
+    assert!((58..=65).contains(&n), "{n} frames for 125 moves at 60 Hz");
     // slower than the display: each at once
     let slow: Vec<_> = (0..10).map(|i| (f64::from(i) * 20.0, i as f32)).collect();
     assert_eq!(mouse_frames(&slow, 60, 1.0), slow);

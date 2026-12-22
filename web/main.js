@@ -57,7 +57,7 @@ let toolCursor = "";
 let contextLost = false;
 
 function showCursor() {
-  const cursor = !contextLost && viewer.previewing() ? "none" : toolCursor;
+  const cursor = !contextLost && viewer?.previewing() ? "none" : toolCursor;
   if ($("stage").style.cursor !== cursor) $("stage").style.cursor = cursor;
 }
 
