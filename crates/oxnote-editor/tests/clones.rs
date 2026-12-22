@@ -1,0 +1,440 @@
+//! An open editor while its installation turns out to be cloned or restored, and while writing and reading fail: what
+//! was typed here and elsewhere is there exactly once in the end.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::*;
+use oxnote_core::{BlockId, Notebook, Point};
+use oxnote_editor::{Editor, Motion, PdfInsert, TextPos, Tool};
+use oxnote_pdf::testpdf;
+use oxnote_store::local::LocalInstallation;
+use oxnote_store::{Installation, MemoryInstallation, MemoryStorage, Op, Store};
+use uuid::Uuid;
+
+fn type_at_end(ed: &mut Ed, text: &str) {
+  ed.text_click(BOX).unwrap();
+  ed.text_move(Motion::End, false).unwrap();
+  ed.text_insert(text).unwrap();
+}
+
+/// Puts `text` in front of the box and writes it.
+fn write_in_front(ed: &mut Ed, text: &str) {
+  ed.text_click(BOX).unwrap();
+  ed.text_set_caret(TextPos::new(0, 0), false).unwrap();
+  ed.text_insert(text).unwrap();
+  ed.text_blur().unwrap();
+}
+
+fn write_box(ed: &mut Ed, at: Point, text: &str) {
+  ed.text_click(at).unwrap();
+  ed.text_insert(text).unwrap();
+  ed.text_blur().unwrap();
+}
+
+/// Copies the logs of `device`.
+fn deliver(from: &Ed, device: Uuid, to: &mut Ed) {
+  for (path, data) in files(from).files() {
+    if path.starts_with(&format!("log/{device}/")) {
+      folder(to).files.put(path, data.clone());
+    }
+  }
+}
+
+/// What any other device makes of the folder.
+fn read_elsewhere(ed: &Ed) -> Vec<String> {
+  let store: Store<MemoryStorage> = Store::open(files(ed), device(99)).unwrap();
+  texts(&store.notebook())
+}
+
+fn shown(ed: &Ed) -> Vec<String> {
+  texts(&Notebook {
+    entries: vec![oxnote_core::SectionEntry::Section(oxnote_core::Section {
+      id: SECTION,
+      name: String::new(),
+      color: None,
+      pages: vec![ed.page().unwrap()],
+    })],
+    ..Notebook::new("")
+  })
+}
+
+struct Dir(PathBuf);
+
+impl Dir {
+  fn new() -> Self {
+    Self(std::env::temp_dir().join(format!("oxnote-clones-{}", Uuid::new_v4().simple())))
+  }
+
+  fn installation(&self) -> LocalInstallation {
+    LocalInstallation::in_dirs(&self.0.join("config"), &self.0.join("locks"))
+  }
+}
+
+impl Drop for Dir {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+  std::fs::create_dir_all(to).unwrap();
+  for entry in std::fs::read_dir(from).unwrap() {
+    let entry = entry.unwrap();
+    let to = to.join(entry.file_name());
+    match entry.path().is_dir() {
+      true => copy_dir(&entry.path(), &to),
+      false => drop(std::fs::copy(entry.path(), to).unwrap()),
+    }
+  }
+}
+
+/// The edit that finds the clone's longer log takes the lock of a new id and reads the folder again. That is not lost
+/// on the open text box, nor on the rest of the page.
+#[test]
+fn text_of_a_clone_survives_the_edit_that_switches_the_id() {
+  for refresh_between in [false, true] {
+    let (me, other) = (Dir::new(), Dir::new());
+    let start = written(me.installation());
+    copy_dir(&me.0, &other.0);
+    let shared = me.installation().device().unwrap();
+    let mut clone = open(start.clone(), other.installation());
+    let mut mine = open(start, me.installation());
+    type_at_end(&mut mine, "");
+    write_in_front(&mut clone, "CLONE ");
+    write_box(&mut clone, ELSEWHERE, "more by the clone");
+    deliver(&clone, shared, &mut mine);
+
+    mine.text_insert(" one").unwrap();
+    mine.take_delta();
+    mine.tick(60_000).unwrap();
+    assert_ne!(mine.store().unwrap().device(), shared);
+    let expected = |s: &str| vec![s.to_string(), "more by the clone".into()];
+    assert_eq!(read_elsewhere(&mine), expected("CLONE shared one"));
+    assert_eq!(shown(&mine), expected("CLONE shared one"), "{refresh_between}");
+    assert!(mine.take_delta().reload, "the page is drawn again");
+    if refresh_between {
+      assert!(mine.refresh().unwrap() > 0, "and the host hears of it");
+      assert_eq!(mine.refresh().unwrap(), 0);
+    }
+    mine.text_insert(" two").unwrap();
+    mine.text_blur().unwrap();
+    assert_eq!(
+      read_elsewhere(&mine),
+      expected("CLONE shared one two"),
+      "{refresh_between}"
+    );
+    assert_eq!(shown(&mine), read_elsewhere(&mine));
+  }
+}
+
+/// What else such an edit can read: the block it changes was deleted.
+#[test]
+fn an_edit_of_a_block_a_clone_deleted_is_dropped() {
+  let (me, other) = (Dir::new(), Dir::new());
+  let start = written(me.installation());
+  copy_dir(&me.0, &other.0);
+  let shared = me.installation().device().unwrap();
+  let mut clone = open(start.clone(), other.installation());
+  let mut mine = open(start, me.installation());
+  let block = clone.page().unwrap().blocks[0].id;
+  clone
+    .store_mut()
+    .unwrap()
+    .apply(vec![Op::DeleteBlock { id: block }], 0)
+    .unwrap();
+  type_at_end(&mut mine, " one");
+  deliver(&clone, shared, &mut mine);
+  mine.tick(60_000).unwrap();
+  mine.refresh().unwrap();
+  assert_eq!(mine.text_caret().map(|c| c.block), None);
+  assert_eq!(shown(&mine), read_elsewhere(&mine));
+  write_box(&mut mine, BOX, "new");
+  assert_eq!(read_elsewhere(&mine), ["new"]);
+}
+
+/// The switch reads the clone's text, then the append fails.
+#[test]
+fn a_write_that_fails_after_the_switch_keeps_both_texts() {
+  for lands in [Lands::Nothing, Lands::Half, Lands::All] {
+    for more in ["", " more"] {
+      for refresh in [false, true] {
+        let me = MemoryInstallation::new(device(1));
+        let start = written(me.clone());
+        let mut clone = open(start.clone(), copy_of(&me));
+        let mut mine = open(start, me);
+        write_in_front(&mut clone, "CLONE ");
+        type_at_end(&mut mine, " one");
+        deliver(&clone, device(1), &mut mine);
+        folder(&mut mine).full = Some(lands);
+        assert!(mine.tick(60_000).is_err());
+        folder(&mut mine).full = None;
+        mine.text_insert(more).unwrap();
+        if refresh {
+          mine.refresh().unwrap();
+        }
+        mine.text_blur().unwrap();
+        let expected = [format!("CLONE shared one{more}")];
+        assert_eq!(read_elsewhere(&mine), expected, "{lands:?} {more:?} {refresh}");
+        assert_eq!(shown(&mine), expected, "{lands:?} {more:?} {refresh}");
+      }
+    }
+  }
+}
+
+/// A failed write, then the own log is away while another device's older edit has all logs read again, then it is back:
+/// the box is in a segment before the last one.
+#[test]
+fn a_box_is_not_written_anew_while_own_segments_are_unread() {
+  for lands in [Lands::Nothing, Lands::Half, Lands::All] {
+    for refresh in [false, true] {
+      let me = MemoryInstallation::new(device(1));
+      let start = written(me.clone());
+      let mut b = open(start.clone(), MemoryInstallation::new(device(2)));
+      write_in_front(&mut b, "B: ");
+      let mut mine = open(start, me);
+      mine.store_mut().unwrap().set_segment_limit(1);
+      for x in [300.0, 400.0, 500.0] {
+        write_box(&mut mine, Point::new(x, 300.0), "elsewhere");
+      }
+      type_at_end(&mut mine, " one");
+      folder(&mut mine).full = Some(lands);
+      assert!(mine.tick(60_000).is_err());
+      folder(&mut mine).away = Some(format!("log/{}/", device(1)));
+      deliver(&b, device(2), &mut mine);
+      let _ = mine.refresh();
+      mine.text_insert(" two").unwrap();
+      assert!(mine.tick(120_000).is_err());
+      (folder(&mut mine).away, folder(&mut mine).full) = (None, None);
+      if refresh {
+        mine.refresh().unwrap();
+      }
+      mine.text_blur().unwrap();
+      let expected = ["B: shared one two", "elsewhere", "elsewhere", "elsewhere"];
+      assert_eq!(read_elsewhere(&mine), expected, "{lands:?} {refresh}");
+      assert_eq!(shown(&mine), expected, "{lands:?} {refresh}");
+      assert_eq!(mine.store().unwrap().device(), device(1), "{lands:?} {refresh}");
+    }
+  }
+}
+
+/// Paused, with the box in no log that reads; then a write that reports an error but reached the log.
+#[test]
+fn text_is_not_doubled_by_a_pause_followed_by_a_failed_write() {
+  let cases = [Lands::Nothing, Lands::Half, Lands::All];
+  for (lands, tries) in cases.into_iter().flat_map(|l| [(l, 1), (l, 2)]) {
+    let me = MemoryInstallation::new(device(1));
+    let start = written(me.clone());
+    let mut b = open(start.clone(), MemoryInstallation::new(device(2)));
+    write_in_front(&mut b, "B: ");
+    let mut mine = open(start, me);
+    write_box(&mut mine, ELSEWHERE, "elsewhere");
+    write_box(&mut mine, Point::new(500.0, 300.0), "elsewhere");
+    type_at_end(&mut mine, " one");
+    folder(&mut mine).away = Some(format!("log/{}/", device(1)));
+    deliver(&b, device(2), &mut mine);
+    mine.refresh().unwrap();
+    assert!(mine.tick(60_000).is_err());
+    folder(&mut mine).away = None;
+    folder(&mut mine).full = Some(lands);
+    let _ = mine.refresh();
+    if tries == 2 {
+      let _ = mine.tick(120_000);
+    }
+    mine.text_insert(" two").unwrap();
+    let _ = mine.tick(180_000);
+    folder(&mut mine).full = None;
+    write_in_front(&mut b, "again ");
+    deliver(&b, device(2), &mut mine);
+    mine.refresh().unwrap();
+    mine.text_blur().unwrap();
+    let expected = ["again B: shared one two", "elsewhere", "elsewhere"];
+    assert_eq!(read_elsewhere(&mine), expected, "{lands:?}, {tries} tries");
+    assert_eq!(shown(&mine), expected, "{lands:?}, {tries} tries");
+  }
+}
+
+/// A new box reached the log though the write failed, and another device typed into it before the next try.
+#[test]
+fn a_new_box_whose_write_failed_keeps_what_others_typed_into_it() {
+  for refresh in [false, true] {
+    let me = MemoryInstallation::new(device(1));
+    let mut mine = open(written(me.clone()), me);
+    mine.text_click(ELSEWHERE).unwrap();
+    mine.text_insert("new").unwrap();
+    folder(&mut mine).full = Some(Lands::All);
+    assert!(mine.tick(60_000).is_err());
+    let mut b = open(files(&mine), MemoryInstallation::new(device(2)));
+    b.text_click(ELSEWHERE).unwrap();
+    b.text_set_caret(TextPos::new(0, 0), false).unwrap();
+    b.text_insert("B: ").unwrap();
+    b.text_blur().unwrap();
+    deliver(&b, device(2), &mut mine);
+    folder(&mut mine).full = None;
+    mine.text_insert(" box").unwrap();
+    if refresh {
+      mine.refresh().unwrap();
+    }
+    mine.text_blur().unwrap();
+    assert_eq!(read_elsewhere(&mine), ["B: new box", "shared"], "{refresh}");
+    assert_eq!(shown(&mine), ["B: new box", "shared"], "{refresh}");
+  }
+}
+
+/// The box is gone with an older folder. It is written again beside what may come back, not in its place: that would
+/// take what others typed into it.
+#[test]
+fn a_box_lost_with_an_older_folder_is_written_as_a_new_one() {
+  let me = MemoryInstallation::new(device(1));
+  let old = written(me.clone());
+  let mut mine = open(old.clone(), me);
+  write_box(&mut mine, ELSEWHERE, "mine");
+  let whole = files(&mine);
+  let mut b = open(whole.clone(), MemoryInstallation::new(device(2)));
+  b.text_click(ELSEWHERE).unwrap();
+  b.text_move(Motion::End, false).unwrap();
+  b.text_insert(" and B").unwrap();
+  b.text_blur().unwrap();
+  mine.text_click(ELSEWHERE).unwrap();
+  mine.text_move(Motion::End, false).unwrap();
+  mine.text_insert(" typed").unwrap();
+  let before: Vec<BlockId> = mine.text_caret().iter().map(|c| c.block).collect();
+  folder(&mut mine).files = old;
+  mine.refresh().unwrap();
+  mine.text_blur().unwrap();
+  assert_eq!(read_elsewhere(&mine), ["mine typed", "shared"]);
+  assert_eq!(shown(&mine), ["mine typed", "shared"]);
+  assert!(mine.page().unwrap().blocks.iter().all(|b| !before.contains(&b.id)));
+  // the newer log and the other device's come after all
+  folder(&mut mine).files.put(
+    &format!("log/{}/00000000.jsonl", device(1)),
+    whole.files()[&format!("log/{}/00000000.jsonl", device(1))].clone(),
+  );
+  deliver(&b, device(2), &mut mine);
+  mine.refresh().unwrap();
+  assert_eq!(read_elsewhere(&mine), ["mine and B", "mine typed", "shared"]);
+}
+
+/// An older folder comes back while text waits to be written. What was written before is still in the open box, and is
+/// not there twice once the newer log arrives after all.
+#[test]
+fn text_still_open_is_not_doubled_when_the_lost_log_returns() {
+  for merged in [false, true] {
+    let me = MemoryInstallation::new(device(1));
+    let old = written(me.clone());
+    let mut mine = open(old.clone(), me);
+    type_at_end(&mut mine, " one");
+    mine.tick(60_000).unwrap();
+    let newer = mine.store().unwrap().storage().files.files()[&own_log()].clone();
+    mine.text_insert(" two").unwrap();
+    folder(&mut mine).files = old.clone();
+    if merged {
+      let mut b = open(old, MemoryInstallation::new(device(2)));
+      write_in_front(&mut b, "B: ");
+      deliver(&b, device(2), &mut mine);
+    }
+    mine.refresh().unwrap();
+    mine.text_blur().unwrap();
+    let expected = if merged { "B: shared one two" } else { "shared one two" };
+    assert_eq!(read_elsewhere(&mine), [expected]);
+    folder(&mut mine).files.put(&own_log(), newer);
+    mine.refresh().unwrap();
+    assert_eq!(read_elsewhere(&mine), [expected], "after the log returned");
+    assert_eq!(shown(&mine), [expected]);
+  }
+}
+
+fn own_log() -> String {
+  format!("log/{}/00000000.jsonl", device(1))
+}
+
+/// The log that created the open box cannot be read just when this machine goes on under another id. The box stays
+/// where it is, also when the user clicks into it, and is not written a second time.
+#[test]
+fn an_open_box_stays_while_the_log_that_created_it_is_away() {
+  let start = written(MemoryInstallation::new(device(1)));
+  let mut mine = open(start.clone(), MemoryInstallation::new(device(2)));
+  type_at_end(&mut mine, " one");
+  mine.tick(60_000).unwrap();
+  mine.text_insert(" two").unwrap();
+  folder(&mut mine).files = start;
+  folder(&mut mine).away = Some(format!("log/{}", device(1)));
+  mine.tick(120_000).unwrap();
+  assert_ne!(mine.store().unwrap().device(), device(2));
+  let block = mine.text_caret().unwrap().block;
+  mine.text_click(BOX).unwrap();
+  assert_eq!(mine.text_caret().unwrap().block, block);
+  mine.text_insert(" three").unwrap();
+  folder(&mut mine).away = None;
+  // closed before the next refresh: it looks once more before it is written as a new one
+  mine.text_blur().unwrap();
+  assert_eq!(read_elsewhere(&mine), ["shared one two three"]);
+  assert_eq!(shown(&mine), ["shared one two three"]);
+}
+
+/// The snapshot stays behind when an older folder is put back, and one failing call hides from the store that a file it
+/// covers is gone: typing must not build on what only the snapshot holds, which nobody else would see.
+#[test]
+fn a_snapshot_does_not_bring_back_what_the_folder_lost() {
+  let me = MemoryInstallation::new(device(1));
+  let old = written(me.clone());
+  let mut store = Store::open_as(Folder::new(old.clone()), Some(MemoryStorage::new()), me.clone()).unwrap();
+  store.set_segment_limit(1);
+  let mut ed = Editor::new(store);
+  ed.open_page(PAGE).unwrap();
+  ed.set_tool(Tool::Text).unwrap();
+  ed.tick(1_000).unwrap();
+  type_at_end(&mut ed, " later");
+  ed.text_blur().unwrap();
+  let mut store = ed.into_store().unwrap().unwrap();
+  store.write_snapshot().unwrap();
+  store.end_session();
+  let own_gone = (old, store.cache().unwrap().clone(), me);
+  // the same for the log of another device
+  let me = MemoryInstallation::new(device(1));
+  let old = written(me.clone());
+  let mut other = open(old.clone(), MemoryInstallation::new(device(2)));
+  type_at_end(&mut other, " theirs");
+  other.text_blur().unwrap();
+  let mut store = Store::open_as(Folder::new(files(&other)), Some(MemoryStorage::new()), me.clone()).unwrap();
+  store.write_snapshot().unwrap();
+  store.end_session();
+  let other_gone = (old, store.cache().unwrap().clone(), me);
+  let mut opened = 0;
+  for (call, (old, cache, me)) in (1..40).flat_map(|n| [(n, &own_gone), (n, &other_gone)]) {
+    let files = Folder::new(old.clone());
+    files.fail_in.set(call);
+    let Ok(store) = Store::open_as(files, Some(cache.clone()), copy_of(me)) else {
+      continue;
+    };
+    store.storage().fail_in.set(0);
+    opened += 1;
+    let mut ed = Editor::new(store);
+    ed.open_page(PAGE).unwrap();
+    ed.set_tool(Tool::Text).unwrap();
+    ed.tick(1_000).unwrap();
+    ed.refresh().unwrap();
+    type_at_end(&mut ed, " new");
+    ed.text_blur().unwrap();
+    assert_eq!(read_elsewhere(&ed), shown(&ed), "call {call}");
+  }
+  assert!(opened > 10, "{opened}");
+}
+
+#[test]
+fn a_pdf_is_not_written_into_the_log_of_a_clone() {
+  let me = MemoryInstallation::new(device(1));
+  let start = written(me.clone());
+  let mut ed = open(start.clone(), me.clone());
+  let mut clone = open(start, copy_of(&me));
+  type_at_end(&mut clone, " theirs");
+  clone.text_blur().unwrap();
+  deliver(&clone, device(1), &mut ed);
+  ed.insert_pdf(&testpdf::lecture_v1(), Point::ZERO, PdfInsert::default())
+    .unwrap();
+  assert_ne!(ed.store().unwrap().device(), device(1));
+  let theirs = |ed: &Ed| files(ed).files()[&own_log()].clone();
+  assert_eq!(theirs(&ed), theirs(&clone));
+  assert_eq!(texts(&ed.notebook()), ["shared theirs"]);
+}

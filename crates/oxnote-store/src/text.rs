@@ -129,6 +129,51 @@ fn attrs(chunk: &Chunk) -> yrs::types::Attrs {
   HashMap::from([(Arc::from(chunk.key), Any::String(Arc::from(chunk.value.as_str())))])
 }
 
+/// Changes the text `from` of `doc` into `to`; the update with what that did, `None` if nothing.
+fn edit(doc: &Doc, from: &[Chunk], to: &[Chunk]) -> Option<Vec<u8>> {
+  let text = doc.get_or_insert_text(TEXT);
+  let (a, b) = (chars(from), chars(to));
+  // a character matches when it and its attribute match; which chunk it came from does not matter
+  let same = |x: &(char, &Chunk), y: &(char, &Chunk)| x.0 == y.0 && x.1.key == y.1.key && x.1.value == y.1.value;
+  let prefix = a.iter().zip(&b).take_while(|(x, y)| same(x, y)).count();
+  let max_suffix = a.len().min(b.len()) - prefix;
+  let suffix = a
+    .iter()
+    .rev()
+    .zip(b.iter().rev())
+    .take(max_suffix)
+    .take_while(|(x, y)| same(x, y))
+    .count();
+  if prefix == a.len() && prefix == b.len() {
+    return None;
+  }
+  let byte_at = |cs: &[(char, &Chunk)], n: usize| cs.iter().take(n).map(|c| c.0.len_utf8()).sum::<usize>() as u32;
+  let mut txn = doc.transact_mut();
+  let start = byte_at(&a, prefix);
+  let removed = byte_at(&a, a.len() - suffix) - start;
+  if removed > 0 {
+    text.remove_range(&mut txn, start, removed);
+  }
+  let mut at = start;
+  let mut i = prefix;
+  let end = b.len() - suffix;
+  while let Some(&(_, chunk)) = b.get(i).filter(|_| i < end) {
+    let mut s = String::new();
+    while let Some(&(c, _)) = b.get(i).filter(|x| i < end && std::ptr::eq(x.1, chunk)) {
+      s.push(c);
+      i += 1;
+    }
+    text.insert_with_attributes(&mut txn, at, &s, attrs(chunk));
+    at += s.len() as u32;
+  }
+  // only what this edit did: a diff would repeat every deletion the block has seen
+  Some(txn.encode_update_v1())
+}
+
+fn string(chunks: &[Chunk]) -> String {
+  chunks.iter().map(|c| c.text.as_str()).collect()
+}
+
 fn base_client(block: BlockId, generation: u32) -> u64 {
   // FNV-1a over the block id and generation; only has to differ between bases and from the writers' ids
   let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -245,12 +290,33 @@ pub(crate) struct BlockText {
   generation: Option<u32>,
 }
 
-/// A block's text while an edit of it cannot be written, with that edit in it: merging it with what the block holds
-/// later adds nothing twice ([`crate::Store::rebase_text`]).
+/// A block's text at one moment: what is typed into it can be merged with what the block holds later
+/// ([`crate::Store::rebase_text`]).
 #[derive(Clone, Debug)]
 pub struct TextBase {
   pub content: TextContent,
   docs: TextDocs,
+}
+
+impl TextBase {
+  /// The text of a block that is only being created with `content`.
+  pub fn created(content: TextContent) -> Self {
+    Self {
+      content,
+      docs: TextDocs::default(),
+    }
+  }
+
+  /// With `updates` in it, [`Op::TextUpdate`](crate::Op::TextUpdate)s of `block` that failed to be written. They may
+  /// still have reached the log: merging adds them once either way.
+  pub fn with_updates(mut self, block: BlockId, updates: &[Vec<u8>]) -> Self {
+    for update in updates {
+      if let Some(edited) = self.docs.apply(block, &self.content, update) {
+        self.content = edited;
+      }
+    }
+    self
+  }
 }
 
 impl TextDocs {
@@ -262,13 +328,11 @@ impl TextDocs {
     }
   }
 
-  /// The text of `block`, now `content`, with the update `edit` that may or may not be in it.
-  pub(crate) fn base(&self, block: BlockId, content: &TextContent, edit: Option<&[u8]>) -> TextBase {
-    let mut docs = self.only(block);
-    let edited = edit.and_then(|e| docs.apply(block, content, e));
+  /// The text of `block`, now `content`.
+  pub(crate) fn base(&self, block: BlockId, content: &TextContent) -> TextBase {
     TextBase {
-      content: edited.unwrap_or_else(|| content.clone()),
-      docs,
+      content: content.clone(),
+      docs: self.only(block),
     }
   }
 
@@ -382,47 +446,68 @@ impl TextDocs {
       None => TextDoc::base(block, generation, old)?.saved(),
     };
     let doc = TextDoc::load(current, generation, Doc::with_client_id(client))?.doc;
-    let text = doc.get_or_insert_text(TEXT);
-    if text.get_string(&doc.transact()) != chars(&from).iter().map(|c| c.0).collect::<String>() {
+    if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
       // the document and `old` disagree (should not happen): replace as a whole
       return None;
     }
-    let (a, b) = (chars(&from), chars(&to));
-    // a character matches when it and its attribute match; which chunk it came from does not matter
-    let same = |x: &(char, &Chunk), y: &(char, &Chunk)| x.0 == y.0 && x.1.key == y.1.key && x.1.value == y.1.value;
-    let prefix = a.iter().zip(&b).take_while(|(x, y)| same(x, y)).count();
-    let max_suffix = a.len().min(b.len()) - prefix;
-    let suffix = a
-      .iter()
-      .rev()
-      .zip(b.iter().rev())
-      .take(max_suffix)
-      .take_while(|(x, y)| same(x, y))
-      .count();
-    if prefix == a.len() && prefix == b.len() {
-      return None;
+    edit(&doc, &from, &to)
+  }
+
+  /// [`TextDocs::update`] for `new` typed into `base`, which holds everything of `block`, now `now`, and maybe text
+  /// that is missing there: that goes along as the same characters, so it is there once if it arrives after all.
+  /// Several updates to apply one after the other, none if [`TextDocs::update`] has none.
+  pub(crate) fn update_from(
+    &self,
+    block: BlockId,
+    now: &TextContent,
+    base: &TextBase,
+    new: &TextContent,
+    client: u64,
+  ) -> Vec<Vec<u8>> {
+    let generation = |docs: &Self| docs.generations.get(&block).copied().unwrap_or(0);
+    let current = generation(self);
+    if base.content == *now || current != generation(&base.docs) {
+      return self.update(block, now, new, client).into_iter().collect();
     }
-    let byte_at = |cs: &[(char, &Chunk)], n: usize| cs.iter().take(n).map(|c| c.0.len_utf8()).sum::<usize>() as u32;
-    let mut txn = doc.transact_mut();
-    let start = byte_at(&a, prefix);
-    let removed = byte_at(&a, a.len() - suffix) - start;
-    if removed > 0 {
-      text.remove_range(&mut txn, start, removed);
-    }
-    let mut at = start;
-    let mut i = prefix;
-    let end = b.len() - suffix;
-    while let Some(&(_, chunk)) = b.get(i).filter(|_| i < end) {
-      let mut s = String::new();
-      while let Some(&(c, _)) = b.get(i).filter(|x| i < end && std::ptr::eq(x.1, chunk)) {
-        s.push(c);
-        i += 1;
+    let ahead = |whole: bool| {
+      let (from, to) = (flatten(&base.content)?, flatten(new)?);
+      let saved = base.docs.docs.get(&block)?.saved();
+      let doc = TextDoc::load(saved.clone(), current, Doc::with_client_id(client))?.doc;
+      if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
+        return None;
       }
-      text.insert_with_attributes(&mut txn, at, &s, attrs(chunk));
-      at += s.len() as u32;
-    }
-    // only what this edit did: a diff would repeat every deletion the block has seen
-    Some(txn.encode_update_v1())
+      let typed = edit(&doc, &from, &to);
+      let known = match self.docs.get(&block) {
+        Some(d) => d.doc.transact().state_vector(),
+        None => TextDoc::base(block, current, now)?.doc.transact().state_vector(),
+      };
+      let complete = Waiting {
+        state: saved.state,
+        updates: Vec::new(),
+      };
+      let state = if whole {
+        complete.state
+      } else {
+        let complete = TextDoc::load(complete, current, Doc::new())?.doc;
+        complete.transact().encode_diff_v1(&known)
+      };
+      let mut parts = vec![state];
+      parts.extend(saved.updates);
+      parts.extend(typed);
+      if !whole {
+        parts = vec![yrs::merge_updates_v1(&parts).ok()?];
+      }
+      let (mut docs, mut written) = (self.only(block), now.clone());
+      for update in &parts {
+        written = docs.apply(block, &written, update)?;
+      }
+      (flatten(&written)? == to).then_some(parts)
+    };
+    // Where something is missing, the difference leaves out what its writer wrote after it, and one update for all can
+    // wait as a whole for what only a part of it builds on.
+    ahead(false)
+      .or_else(|| ahead(true))
+      .unwrap_or_else(|| self.update(block, now, new, client).into_iter().collect())
   }
 
   /// Encoded documents for a snapshot.
@@ -549,6 +634,57 @@ mod tests {
     };
     assert_eq!(run(true), run(false));
     assert_eq!(run(true).1.plain_text(), "hAAA310eA2llo!");
+  }
+
+  /// One file of a log can arrive before the one it continues: the text read then has a hole in its writer's ids, and
+  /// what others typed next to the hole waits for it.
+  #[test]
+  fn text_behind_a_hole_goes_along_with_what_was_typed() {
+    let block = BlockId::new();
+    let id = oxnote_core::NodeId::new();
+    let start = content("hello", id);
+    let mut writer = TextDocs::default();
+    let mut now = start.clone();
+    let updates = ["hello1", "hello12", "Xhello12"].map(|text| {
+      let update = writer.update(block, &now, &content(text, id), 7).unwrap();
+      now = writer.apply(block, &now, &update).unwrap();
+      update
+    });
+    let mut docs = TextDocs::default();
+    let one = docs.apply(block, &start, &updates[0]).unwrap();
+    let mut ahead = docs.clone();
+    let behind = ahead.apply(block, &one, &updates[2]).unwrap();
+    assert_eq!(behind.plain_text(), "Xhello1");
+    // another writer had the whole text: its first edit waits for the hole, its second one does not
+    let mut whole = writer.clone();
+    let mut text = now;
+    let others = ["Xhello123", "ZXhello123"].map(|t| {
+      let update = whole.update(block, &text, &content(t, id), 8).unwrap();
+      text = whole.apply(block, &text, &update).unwrap();
+      update
+    });
+    let mut behind = behind;
+    for (others, shown, typed, end) in [
+      (&others[..0], "Xhello1", "YXhello1", "YXhello12"),
+      (&others[..], "ZXhello1", "YZXhello1", "YZXhello123"),
+    ] {
+      for update in others {
+        behind = ahead.apply(block, &behind, update).unwrap();
+      }
+      assert_eq!(behind.plain_text(), shown);
+      // all but the first file is gone again when this is written
+      let typed = content(typed, id);
+      let base = ahead.base(block, &behind);
+      let (mut docs, mut now) = (docs.clone(), one.clone());
+      for update in docs.update_from(block, &one, &base, &typed, 9) {
+        now = docs.apply(block, &now, &update).unwrap();
+      }
+      assert_eq!(now, typed);
+      for update in updates[1..].iter().chain(others) {
+        now = docs.apply(block, &now, update).unwrap();
+      }
+      assert_eq!(now.plain_text(), end);
+    }
   }
 
   /// Logs are never rewritten, and every session writes as a new client.

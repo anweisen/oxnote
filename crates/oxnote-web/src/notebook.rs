@@ -450,8 +450,9 @@ pub enum Inserted {
 
 /// An oxnote notebook folder if an `oxnote.json` is among the files (its folder is the notebook's root), else OneNote
 /// files for the importer. Paths use `/`, as browsers report them (`webkitRelativePath`). Edits to a notebook folder
-/// are written as `installation`, which may take a new device id here. `unreadable`: files the browser could not read, with the error (path, error). `lazy`:
-/// assets of a notebook folder by size (path, size), read when needed ([`Opened::asset_fetch`]).
+/// are written as `installation`, which may take a new device id here. `unreadable`: files the browser could not read
+/// (path, error). `lazy`: assets of a notebook folder by size (path, size), read when needed
+/// ([`Opened::asset_fetch`]).
 pub fn open_files(
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,

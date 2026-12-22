@@ -357,6 +357,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.writable()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
     self.text_blur()?;
+    self.look()?;
     let file = oxnote_pdf::open(bytes.to_vec()).map_err(pdf_err)?;
     let count = file.page_count();
     let range = options.pages.clone().unwrap_or(0..count);
@@ -453,6 +454,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.writable()?;
     self.cancel_drag();
     self.text_blur()?;
+    self.look()?;
     if self.document(plan.document) != Some(&plan.base) {
       return Err(EditorError::StalePlan);
     }
@@ -487,6 +489,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.writable()?;
     self.cancel_drag();
     self.text_blur()?;
+    self.look()?;
     let base = self
       .document(document)
       .cloned()

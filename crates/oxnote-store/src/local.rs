@@ -48,7 +48,8 @@ pub fn snapshot_dir(notebook: NotebookId) -> Option<PathBuf> {
 }
 
 /// The [`Installation`] of the CLI and the desktop app: the id in [`device_id_file`], what was written beside it in
-/// `own-logs/<device>/<notebook>.json`, and the [`WriterLock`] of the notebook it is given to, held until it is dropped.
+/// `own-logs/<device>/<notebook>.json`, and the [`WriterLock`] of the notebook it is given to, held until it is
+/// dropped.
 /// Files are replaced as a whole, changes by several processes go one after the other (`device-id.lock`).
 pub struct LocalInstallation {
   device_file: PathBuf,
@@ -84,6 +85,18 @@ impl LocalInstallation {
 
   fn record(&self, notebook: NotebookId, device: Uuid) -> PathBuf {
     self.records(device).join(format!("{}.json", notebook.0))
+  }
+
+  fn locks(&self, notebook: NotebookId) -> PathBuf {
+    match &self.lock_dir {
+      Some(dir) => dir.join(notebook.0.to_string()),
+      None => snapshot_dir(notebook).unwrap_or_else(|| no_cache_lock_dir(notebook)),
+    }
+  }
+
+  fn holds(&self, notebook: NotebookId, device: Uuid) -> bool {
+    let held = self.held.as_ref();
+    held.is_some_and(|(n, d, _)| (*n, *d) == (notebook, device))
   }
 
   fn exclusive(&self) -> io::Result<File> {
@@ -170,17 +183,10 @@ impl Installation for LocalInstallation {
   }
 
   fn lock(&mut self, notebook: NotebookId, device: Uuid) -> io::Result<Lock> {
-    if self
-      .held
-      .as_ref()
-      .is_some_and(|(n, d, _)| (*n, *d) == (notebook, device))
-    {
+    if self.holds(notebook, device) {
       return Ok(Lock::Held);
     }
-    let dir = match &self.lock_dir {
-      Some(dir) => dir.join(notebook.0.to_string()),
-      None => snapshot_dir(notebook).unwrap_or_else(|| no_cache_lock_dir(notebook)),
-    };
+    let dir = self.locks(notebook);
     let lock = WriterLock::acquire(&dir, device);
     match lock.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))? {
       Some(lock) => {
@@ -189,6 +195,10 @@ impl Installation for LocalInstallation {
       }
       None => Ok(Lock::Busy),
     }
+  }
+
+  fn in_use(&self, notebook: NotebookId, device: Uuid) -> bool {
+    !self.holds(notebook, device) && WriterLock::held_elsewhere(&self.locks(notebook), device)
   }
 }
 
@@ -379,6 +389,20 @@ mod tests {
     assert!(!me.installation().knows(NOTEBOOK, first));
     assert_eq!(me.write("nb", "four"), new);
     assert_eq!(me.open("nb").op_count(), 5);
+  }
+
+  /// An older copy of the notebook is opened while the app writes the notebook itself, and then the app crashes.
+  #[test]
+  fn an_older_copy_does_not_close_the_record_of_a_running_session() {
+    let me = Profile::new();
+    let first = me.write("nb", "one");
+    copy_dir(&me.0.join("nb"), &me.0.join("copy"));
+    me.write("nb", "two");
+    let mut running = me.open("nb");
+    assert_ne!(me.write("copy", "elsewhere"), first);
+    add(&mut running, "three");
+    drop(running);
+    assert_eq!(me.open("nb").device(), first);
   }
 
   #[test]

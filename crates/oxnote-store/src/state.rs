@@ -314,10 +314,21 @@ impl State {
     }
   }
 
-  pub(crate) fn text_base(&self, block: BlockId, edit: Option<(&TextContent, u64)>) -> Option<TextBase> {
+  /// [`State::text_update`] for `new` typed into `base`.
+  pub(crate) fn text_update_from(&self, block: BlockId, base: &TextBase, new: &TextContent, client: u64) -> Vec<Op> {
+    let Some((docs, now)) = self.text(block) else {
+      return Vec::new();
+    };
+    let updates = docs.update_from(block, now, base, new, client);
+    updates
+      .into_iter()
+      .map(|update| Op::TextUpdate { block, update })
+      .collect()
+  }
+
+  pub(crate) fn text_base(&self, block: BlockId) -> Option<TextBase> {
     let (docs, content) = self.text(block)?;
-    let update = edit.and_then(|(new, client)| docs.update(block, content, new, client));
-    Some(docs.base(block, content, update.as_deref()))
+    Some(docs.base(block, content))
   }
 
   pub(crate) fn rebase_text(&self, block: BlockId, base: &TextBase, typed: &TextContent) -> Option<TextBase> {

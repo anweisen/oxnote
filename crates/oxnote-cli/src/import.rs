@@ -206,7 +206,8 @@ pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> R
     .publish(out)
     .with_context(|| format!("publishing {}", out.display()))?;
   println!(
-    "imported {pages} pages and {asset_count} assets (0 missing) as {op_count} operations into {} (read {:.1?}, write {:.1?})",
+    "imported {pages} pages and {asset_count} assets (0 missing) as {op_count} operations into {} (read {:.1?}, \
+     write {:.1?})",
     out.display(),
     parsed,
     started.elapsed() - parsed

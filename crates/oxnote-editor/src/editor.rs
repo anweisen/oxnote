@@ -9,6 +9,7 @@ use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, Tip, WetStroke, lasso_selects,
 };
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
+use oxnote_store::text::TextBase;
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
 use crate::TEXT_COMMIT_MS;
@@ -39,6 +40,8 @@ pub enum EditorError {
   NoSuchPage(PageId),
   #[error("no text box is being edited")]
   NoText,
+  #[error("block {0} was deleted on another device")]
+  NoSuchBlock(BlockId),
   #[error(transparent)]
   Store(#[from] StoreError),
   #[error(transparent)]
@@ -164,8 +167,13 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   pen_pixel: Option<f32>,
   selection: Vec<Item>,
   text: Option<TextBox>,
-  /// A failed text append may still have reached disk. Keep its undo step until reconciliation.
-  failed_text: Option<Box<Change>>,
+  failed_text: Option<FailedText>,
+  /// The open text box is being written.
+  writing_text: bool,
+  /// Operations the store read that the host was not told of yet ([`Editor::refresh`]).
+  news: usize,
+  /// Times the store read any.
+  reads: usize,
   delta: PageDelta,
   bounds: HashMap<BlockId, Rect>,
   /// Text lines of PDF pages, for the highlighter.
@@ -175,6 +183,14 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   /// Times the selection bounds were computed.
   #[cfg(test)]
   bounds_computed: usize,
+}
+
+/// A write of the open text box that failed. It may still have reached the log.
+struct FailedText {
+  /// Its undo step, for when it did.
+  change: Change,
+  /// Its [`Op::TextUpdate`]s.
+  updates: Vec<Vec<u8>>,
 }
 
 impl<S: Storage, C: Storage> Editor<S, C> {
@@ -205,6 +221,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       selection: Vec::new(),
       text: None,
       failed_text: None,
+      writing_text: false,
+      news: 0,
+      reads: 0,
       delta: PageDelta::default(),
       bounds: HashMap::new(),
       lines: Default::default(),
@@ -367,14 +386,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
+  /// Writes `ops`, worked out after [`Editor::look`].
   fn apply_ops(&mut self, ops: Vec<Op>) -> Result<(), EditorError> {
     if ops.is_empty() {
       return Ok(());
     }
-    match &mut self.source {
-      Source::Store(s) => Ok(s.apply(ops, self.now)?),
-      Source::ReadOnly { .. } => Err(EditorError::ReadOnly),
-    }
+    let Source::Store(s) = &mut self.source else {
+      return Err(EditorError::ReadOnly);
+    };
+    let applied = s.apply_prepared(ops, self.now);
+    let n = s.take_news();
+    self.take_in(n);
+    Ok(applied?)
   }
 
   // ---- clock, page, tools
@@ -427,7 +450,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let ps = self.meta().pages.get(&id)?;
     let hidden = self.hidden_blocks(id);
     let mut order = self.order(id);
-    if let Some(t) = self.text.as_ref().filter(|t| !t.stored && t.page == id) {
+    if let Some(t) = self.text.as_ref().filter(|t| t.page == id)
+      && !order.iter().any(|(_, b)| *b == t.block)
+    {
       order.push((t.pos.as_str(), t.block));
       order.sort_unstable();
     }
@@ -555,92 +580,138 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     std::mem::take(&mut self.delta)
   }
 
-  /// Read what other devices wrote; returns the number of new operations. The page is reloaded, and a text box or
-  /// selection whose block disappeared is dropped. The open text box writes its pending edits first and then shows
-  /// the merged text, so typing on never overwrites what other devices wrote. While they cannot be written (edits are
-  /// paused, [`Store::writable`]) they stay in the box, on top of what others wrote, until a refresh ends the pause.
+  /// Read what other devices wrote; returns the number of new operations, also of those the store read by itself since
+  /// the last call. The page is reloaded, and a text box or selection whose block disappeared is dropped. The open text
+  /// box writes its pending edits first and then shows the merged text, so typing on never overwrites what other
+  /// devices wrote. While they cannot be written (edits are paused, [`Store::writable`]) they stay in the box, on top
+  /// of what others wrote, until a refresh ends the pause.
   pub fn refresh(&mut self) -> Result<usize, EditorError> {
     let unwritten = |ed: &Self| ed.text.as_ref().is_some_and(|t| t.stored && t.dirty);
     // twice: the first try may fail after it reached the log, which the second one notices
     if unwritten(self) && self.commit_text(false).is_err() {
       let _ = self.commit_text(false);
     }
-    self.note_text_base()?;
-    let n = match &mut self.source {
-      Source::Store(s) => s.refresh()?,
-      Source::ReadOnly { .. } => 0,
-    };
-    if n > 0 {
-      self.invalidate(true);
-      self.delta.reload = true;
-      if let Some(t) = &self.text
-        && t.stored
-      {
-        let id = t.block;
-        let content = self.any_block(id).map(|b| b.into_owned().block.content);
-        match content {
-          // not deleted: the log that created it is away, or this is an older copy of the folder
-          None if (t.dirty || !self.store_writable()) && !self.is_deleted(id) => {}
-          None => self.text = None,
-          Some(BlockContent::Text(_)) if t.dirty => self.rebase_typed(id)?,
-          Some(BlockContent::Text(merged)) if merged != t.content => {
-            if let Some(t) = &mut self.text {
-              t.rebase(merged);
-              t.base = None;
-            }
-            self.delta.changed_blocks.push(id);
-          }
-          Some(BlockContent::Text(_)) => {}
-          Some(_) => {
-            // no longer text: a stale copy would overwrite the other device's content as a whole
-            self.text = None;
-            self.delta.changed_blocks.push(id);
-          }
-        }
-      }
-      self.prune_selection();
-    }
+    self.read_logs()?;
     if unwritten(self) && self.store_writable() {
       self.commit_text(false)?;
     }
-    Ok(n)
+    Ok(std::mem::take(&mut self.news))
+  }
+
+  fn read_logs(&mut self) -> Result<(), EditorError> {
+    if let Source::Store(s) = &mut self.source {
+      let read = s.refresh();
+      let n = read.as_ref().map_or_else(|_| 0, |n| *n) + s.take_news();
+      self.take_in(n);
+      read?;
+    }
+    Ok(())
+  }
+
+  /// Settles the store before an edit is worked out from what it holds, and takes in what that read.
+  fn look(&mut self) -> Result<(), EditorError> {
+    let Source::Store(s) = &mut self.source else {
+      return Err(EditorError::ReadOnly);
+    };
+    let ready = s.prepare_edit();
+    let n = s.take_news();
+    self.take_in(n);
+    Ok(ready?)
+  }
+
+  /// The store read `n` operations: the page, the open text box and the selection follow, and the next
+  /// [`Editor::refresh`] tells the host.
+  fn take_in(&mut self, n: usize) {
+    if n == 0 {
+      return;
+    }
+    self.news += n;
+    self.reads += 1;
+    self.invalidate(true);
+    self.delta.reload = true;
+    // while the box is being written, that merges it; if its page cannot be loaded, its next write does or fails
+    if !self.writing_text {
+      let _ = self.merge_text();
+    }
+    self.prune_selection();
   }
 
   fn store_writable(&self) -> bool {
     self.store().is_some_and(Store::writable)
   }
 
-  fn is_deleted(&self, block: BlockId) -> bool {
-    self.meta().deleted.contains(&block.0)
-  }
-
-  /// Remembers what the open text box was typed into, before the store reads more. Kept until it is written.
-  fn note_text_base(&mut self) -> Result<(), EditorError> {
-    if let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source)
-      && t.stored
-      && !(t.dirty && t.base.is_some())
-      && let Some(base) = s.text_base(t.block, None)?
-    {
-      t.base = Some(base);
-    }
-    Ok(())
-  }
-
-  /// Puts what was typed into the open text box and not written yet on top of what the block holds now.
-  fn rebase_typed(&mut self, id: BlockId) -> Result<(), EditorError> {
+  /// Brings the open text box up to what its block holds now: what was typed and not written yet goes on top.
+  fn merge_text(&mut self) -> Result<(), EditorError> {
+    self.settle_failed_text();
     let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source) else {
       return Ok(());
     };
-    if let Some(base) = &t.base
-      && let Some(merged) = s.rebase_text(id, base, &t.content)?
-    {
-      if merged.content != t.content {
-        t.rebase(merged.content.clone());
+    let id = t.block;
+    let Some(now) = s.text_base(id)? else {
+      // not deleted: the log that created it is away, or this is an older copy of the folder
+      let lost = (t.dirty || s.has_unread_logs()) && !s.meta().deleted.contains(&id.0);
+      let stored = t.stored;
+      // no longer text: a stale copy would overwrite the other device's content as a whole
+      if self.any_block(id).is_some() || (stored && !lost) {
+        self.text = None;
+        self.selection_rect = None;
         self.delta.changed_blocks.push(id);
       }
-      t.base = Some(merged);
+      return Ok(());
+    };
+    // also a new box whose write seemed to fail
+    t.stored = true;
+    let seen = t.base.as_ref().is_some_and(|b| b.content == now.content);
+    if seen || t.content == now.content {
+      t.base = Some(now);
+      return Ok(());
     }
+    let merged = match &t.base {
+      Some(base) if t.dirty => s.rebase_text(id, base, &t.content)?,
+      _ => None,
+    };
+    let base = match merged {
+      Some(merged) => merged,
+      // replaced as a whole: the last writer wins
+      None if t.dirty => {
+        t.base = Some(now);
+        return Ok(());
+      }
+      None => now,
+    };
+    if base.content != t.content {
+      t.rebase(base.content.clone());
+      self.delta.changed_blocks.push(id);
+    }
+    t.base = Some(base);
     Ok(())
+  }
+
+  /// Once the own log can be read again it shows whether a failed write of the open text box reached it.
+  fn settle_failed_text(&mut self) {
+    if !self.store_writable() {
+      return;
+    }
+    let Some(FailedText { change, .. }) = self.failed_text.take() else {
+      return;
+    };
+    let Change::Block { id, to, .. } = &change else { return };
+    let id = *id;
+    if *to != self.placed(id) {
+      return;
+    }
+    let Some(t) = self.text.as_mut().filter(|t| t.block == id) else {
+      return;
+    };
+    if to.is_none() {
+      // further typing needs a fresh id: this one is tombstoned
+      t.renew();
+      self.delta.changed_blocks.push(t.block);
+    }
+    self.delta.changed_blocks.push(id);
+    self.record(vec![change]);
+    self.invalidate(true);
+    self.bounds.remove(&id);
   }
 
   fn invalidate(&mut self, index: bool) {
@@ -669,7 +740,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn origin(&mut self, block: BlockId) -> Result<Point, EditorError> {
-    Ok(self.cache()?.origins.get(&block).copied().unwrap_or(Point::ZERO))
+    let open = self.text.as_ref().filter(|t| t.block == block).map(|t| t.position);
+    let stored = self.cache()?.origins.get(&block).copied();
+    // an open text box may not be stored, or its log is away
+    Ok(stored.or(open).unwrap_or(Point::ZERO))
   }
 
   /// Builds what erasing and lasso selection look strokes up in, if the open page has none yet. Takes up to 0.1 s on a
@@ -745,13 +819,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// blocks (a deleted id stays deleted), skipped ones left out.
   fn run(&mut self, changes: Vec<Change>, check: bool) -> Result<Vec<Change>, EditorError> {
     self.selection_rect = None;
+    let reads = self.reads;
     let mut applied = Vec::new();
     let mut remap = HashMap::new();
     let mut changes = changes.into_iter().peekable();
     while let Some(mut c) = changes.next() {
       c.remap(&remap);
+      if !self.writing_text {
+        self.look()?;
+      }
       match c {
-        Change::Block { id, page, from, to } => self.run_block(id, page, from, to, check, &mut remap, &mut applied)?,
+        Change::Block { id, page, from, mut to } => {
+          if !check && self.reads != reads && !self.keep_news(id, &from, &mut to)? {
+            continue;
+          }
+          self.run_block(id, page, from, to, check, &mut remap, &mut applied)?;
+        }
         Change::Document { id, from, to } => self.run_document(id, from, to, check, &mut applied)?,
         Change::Swap(changes) => {
           let Some(Change::Stroke { block, .. }) = changes.first() else {
@@ -787,6 +870,27 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.remap_all(&remap);
     }
     Ok(applied)
+  }
+
+  /// The store read more since a change of a block was worked out: what the change leaves alone stays as it is now.
+  /// False if the block is gone.
+  fn keep_news(&mut self, id: BlockId, from: &Option<Placed>, to: &mut Option<Placed>) -> Result<bool, EditorError> {
+    let (Some(from), Some(to)) = (from, to) else {
+      return Ok(true);
+    };
+    self.load_block(id)?;
+    let Some(cur) = self.placed(id) else { return Ok(false) };
+    fn keep<T: PartialEq>(from: &T, to: &mut T, cur: T) {
+      if *from == *to {
+        *to = cur;
+      }
+    }
+    keep(&from.pos, &mut to.pos, cur.pos);
+    keep(&from.block.position, &mut to.block.position, cur.block.position);
+    keep(&from.block.size, &mut to.block.size, cur.block.size);
+    keep(&from.block.anchor, &mut to.block.anchor, cur.block.anchor);
+    keep(&from.block.content, &mut to.block.content, cur.block.content);
+    Ok(true)
   }
 
   /// What of a [`Change::Swap`] can still be done after changes elsewhere. The strokes that are there unchanged go, and
@@ -863,9 +967,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         // text changes merge per character with other devices' typing where the text allows it (M6)
         let text = match (&cb.content, &tb.content, &mut self.source) {
           (BlockContent::Text(_), BlockContent::Text(new), Source::Store(store)) if cb.content != tb.content => {
-            store.text_update(id, new)?
+            match self.text.as_ref().and_then(|t| t.base.as_ref()) {
+              Some(base) if self.writing_text => store.text_update_from(id, base, new)?,
+              _ => store.text_update(id, new)?.into_iter().collect(),
+            }
           }
-          _ => None,
+          _ => Vec::new(),
         };
         let op = Op::UpdateBlock {
           id,
@@ -873,7 +980,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           size: (cb.size != tb.size).then_some(tb.size),
           anchor: (cb.anchor != tb.anchor).then_some(tb.anchor),
           pos: (c.pos != t.pos).then(|| t.pos.clone()),
-          content: (cb.content != tb.content && text.is_none()).then(|| tb.content.clone()),
+          content: (cb.content != tb.content && text.is_empty()).then(|| tb.content.clone()),
         };
         let only_text = matches!(
           &op,
@@ -886,26 +993,40 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             ..
           }
         );
-        let ops = match text {
-          Some(text) if only_text => vec![text],
-          Some(text) => vec![op, text],
-          None => vec![op],
-        };
+        let mut ops = text;
+        if ops.is_empty() || !only_text {
+          ops.insert(0, op);
+        }
         (ops, id, Some(t))
       }
     };
+    let updates = op.iter().filter(|_| self.writing_text).filter_map(|op| match op {
+      Op::TextUpdate { update, .. } => Some(update.clone()),
+      _ => None,
+    });
+    let updates = updates.collect();
     if let Err(e) = self.apply_ops(op) {
-      if self.text.as_ref().is_some_and(|t| t.block == id) {
-        self.failed_text = Some(Box::new(Change::Block {
-          id,
-          page,
-          from: cur,
-          to,
-        }));
+      if self.writing_text {
+        self.failed_text = Some(FailedText {
+          change: Change::Block {
+            id,
+            page,
+            from: cur,
+            to,
+          },
+          updates,
+        });
       }
       return Err(e);
     }
-    let to = to.map(|_| self.placed(id).expect("just written"));
+    let to = match to {
+      Some(_) => match self.placed(id) {
+        Some(to) => Some(to),
+        // deleted elsewhere, which writing it read
+        None => return Ok(()),
+      },
+      None => None,
+    };
     let is_ink = |p: &Option<Placed>| matches!(p, Some(p) if matches!(p.block.content, BlockContent::Ink(_)));
     let moved = match (&cur, &to) {
       (Some(a), Some(b)) => a.block.position != b.block.position || a.block.anchor != b.block.anchor,
@@ -933,6 +1054,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     applied: &mut Vec<Change>,
   ) -> Result<(), EditorError> {
     self.load_block(block)?;
+    let there = self.loaded(block).is_some();
     let mut ops: Vec<Op> = Vec::new();
     let mut done = Vec::new();
     for c in batch {
@@ -946,8 +1068,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if check && cur != from {
         continue;
       }
+      if !there && !check && from.is_none() {
+        return Err(EditorError::NoSuchBlock(block));
+      }
       match (&cur, &to) {
         (None, None) => continue,
+        // the block or the stroke was deleted elsewhere
+        (None, Some(_)) if !there || (from.is_some() && !check) => continue,
         (Some(_), None) => match ops.last_mut() {
           Some(Op::RemoveStrokes { ids, .. }) => ids.push(id),
           _ => ops.push(Op::RemoveStrokes { block, ids: vec![id] }),
@@ -1442,7 +1569,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn add_finished(&mut self, stroke: Finished) -> Result<(), EditorError> {
-    self.writable()?;
+    self.look()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
     // a shape goes where the pen came down, like the ink it replaces
     if let Some(first) = stroke.drawn.points.first()
@@ -1760,7 +1887,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Moves the selection by (`dx`, `dy`) points: blocks through their position, strokes by replacing them with
   /// moved copies (same ids, same place in their block).
   pub fn move_selection(&mut self, dx: f32, dy: f32) -> Result<(), EditorError> {
-    self.writable()?;
+    self.look()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
     let selected: HashSet<BlockId> = self
       .selection
@@ -1810,7 +1937,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   pub fn delete_selection(&mut self) -> Result<(), EditorError> {
-    self.writable()?;
+    self.look()?;
     self.cancel_drag();
     let page = self.page.ok_or(EditorError::NoPage)?;
     let mut selected = Vec::new();
@@ -1858,6 +1985,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.cancel_drag();
     let page = self.page.ok_or(EditorError::NoPage)?;
     self.text_blur()?;
+    self.look()?;
     let Source::Store(store) = &mut self.source else {
       return Err(EditorError::ReadOnly);
     };
@@ -1927,7 +2055,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let BlockContent::Text(content) = block.content else {
           unreachable!("checked above")
         };
-        TextBox::new(block.id, page, true, pos, block.position, content)
+        let mut t = TextBox::new(block.id, page, true, pos, block.position, content);
+        if let Some(store) = self.store_mut() {
+          t.base = store.text_base(block.id)?;
+        }
+        t
       }
       None => TextBox::new(
         BlockId::new(),
@@ -2030,105 +2162,100 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
     let Some(t) = &self.text else { return Ok(()) };
-    let (id, dirty) = (t.block, t.dirty);
-    if dirty {
-      self.note_text_base()?;
+    if t.dirty || (closing && t.stored && t.is_empty()) {
+      self.write_text(closing)?;
     }
-    // Both the no-op check and the Yrs update must use the persisted text and client clock.
-    if let Some(store) = self.store_mut() {
-      store.reconcile_append()?;
-    }
-    let cur = self.placed(id);
-    // reading the log again may have brought more than what was written here
-    if dirty
-      && let Some(BlockContent::Text(now)) = cur.as_ref().map(|c| &c.block.content)
-      && let Some(base) = self.text.as_ref().and_then(|t| t.base.as_ref())
-      && base.content != *now
-    {
-      self.rebase_typed(id)?;
-    }
-    if let Some(change) = self.failed_text.take()
-      && matches!(&*change, Change::Block { id: failed, to, .. } if *failed == id && *to == cur)
-      && let Some(t) = &mut self.text
-    {
-      self.delta.changed_blocks.push(id);
-      t.stored = cur.is_some();
-      if !t.stored {
-        // The delete landed. Further typing needs a fresh id because the old one is tombstoned.
-        t.block = BlockId::new();
-        self.delta.changed_blocks.push(t.block);
-      }
-      self.record(vec![*change]);
-      self.invalidate(true);
-      self.bounds.remove(&id);
-    }
-    let Some(t) = &self.text else { return Ok(()) };
-    let (id, page) = (t.block, t.page);
-    if t.stored && cur.is_none() && t.dirty && !self.is_deleted(id) {
-      // lost with an older copy of the folder: written as a new box
-      if let Some(t) = &mut self.text {
-        t.stored = false;
-      }
-    } else if t.stored && cur.is_none() {
-      // deleted by another device meanwhile
-      self.text = None;
-      self.delta.changed_blocks.push(id);
-      self.selection_rect = None;
-      return Ok(());
-    }
-    let Some(t) = &self.text else { return Ok(()) };
-    if t.dirty || (closing && t.is_empty()) {
-      let to = match closing && t.is_empty() {
-        true => None,
-        false => Some(match &cur {
-          Some(c) => Placed {
-            pos: c.pos.clone(),
-            block: Block {
-              content: BlockContent::Text(t.content.clone()),
-              ..c.block.clone()
-            },
-          },
-          None => Placed {
-            pos: t.pos.clone(),
-            block: Block {
-              id,
-              position: t.position,
-              size: None,
-              anchor: None,
-              content: BlockContent::Text(t.content.clone()),
-            },
-          },
-        }),
-      };
-      if cur != to {
-        let written = self.commit(vec![Change::Block {
-          id,
-          page,
-          from: cur,
-          to: to.clone(),
-        }]);
-        if let Err(e) = written {
-          if !matches!(e, EditorError::Store(StoreError::OwnLogUnreadable))
-            && let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source)
-            && t.stored
-          {
-            t.base = s.text_base(id, Some(&t.content)).ok().flatten();
-          }
-          return Err(e);
-        }
-      }
-      if let Some(t) = &mut self.text {
-        t.stored = to.is_some();
-        t.dirty = false;
-        t.base = None;
-      }
-    }
-    if closing {
-      self.text = None;
-      self.delta.changed_blocks.push(id);
+    if closing && let Some(t) = self.text.take() {
+      self.delta.changed_blocks.push(t.block);
       self.selection_rect = None;
     }
     Ok(())
+  }
+
+  fn write_text(&mut self, closing: bool) -> Result<(), EditorError> {
+    self.look()?;
+    self.merge_text()?;
+    let missing = |ed: &Self| {
+      ed.text
+        .as_ref()
+        .is_some_and(|t| t.stored && ed.placed(t.block).is_none())
+    };
+    if missing(self) && self.store().is_some_and(Store::has_unread_logs) {
+      // what created it may only be away for the moment
+      if !closing {
+        return Ok(());
+      }
+      let _ = self.read_logs();
+      self.look()?;
+      self.merge_text()?;
+    }
+    let Some(t) = &mut self.text else { return Ok(()) };
+    let mut cur = None;
+    if t.stored {
+      let old = t.block;
+      cur = self.placed(old);
+      if cur.is_none()
+        && let Some(t) = &mut self.text
+      {
+        // Lost with an older copy of the folder. As a new box: should the old one come back, its text and what others
+        // typed into it stay.
+        t.renew();
+        let new = t.block;
+        self.remap_all(&HashMap::from([(old, new)]));
+        self.delta.changed_blocks.extend([old, new]);
+      }
+    }
+    let Some(t) = &self.text else { return Ok(()) };
+    let (id, page) = (t.block, t.page);
+    let to = match closing && t.is_empty() {
+      true => None,
+      false => Some(match &cur {
+        Some(c) => Placed {
+          pos: c.pos.clone(),
+          block: Block {
+            content: BlockContent::Text(t.content.clone()),
+            ..c.block.clone()
+          },
+        },
+        None => Placed {
+          pos: t.pos.clone(),
+          block: Block {
+            id,
+            position: t.position,
+            size: None,
+            anchor: None,
+            content: BlockContent::Text(t.content.clone()),
+          },
+        },
+      }),
+    };
+    if cur != to {
+      self.writing_text = true;
+      let written = self.commit(vec![Change::Block {
+        id,
+        page,
+        from: cur,
+        to: to.clone(),
+      }]);
+      self.writing_text = false;
+      if let Err(e) = written {
+        // it may have reached the log all the same: with it in the base, what was typed is merged once either way
+        let updates = self.failed_text.as_ref().map_or(&[][..], |f| &f.updates);
+        if let Some(t) = &mut self.text {
+          t.base = Some(match t.base.take() {
+            Some(base) => base.with_updates(id, updates),
+            None => TextBase::created(t.content.clone()),
+          });
+        }
+        return Err(e);
+      }
+    }
+    if let Some(t) = &mut self.text {
+      t.stored = to.is_some();
+      t.dirty = false;
+      t.base = None;
+    }
+    self.merge_text()
   }
 }
 

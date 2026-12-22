@@ -44,8 +44,9 @@ real OneNote first.
 - `<device>` is a uuid kept outside the notebook (per installation, e.g. the CLI's config directory), so a copied
   notebook folder never makes two devices share a log. A copied installation takes a new one (M12).
 - A device appends only to its newest segment. When a segment exceeds 4 MiB it starts the next one; older segments
-  are never touched again, so sync clients upload small files. If its newest segment ends in a torn line (crash
-  mid-write), the device starts a new segment instead of appending to it.
+  are never touched again, so sync clients upload small files. If its newest segment ends in a torn line of its own
+  (crash mid-write), the device starts a new segment instead of appending to it; the next segment is never a file that
+  holds something already.
 - Conflict copies (M12): a sync client that keeps two versions of a file adds something to its name
   (`00000003 (1).jsonl`, `00000003-<host>.jsonl`, `00000003.sync-conflict-<date>.jsonl`, `... (conflicted copy ...)`).
   Every file in a log folder whose name starts with 8 digits and ends in `.jsonl` is a segment to read, and a folder in
@@ -287,7 +288,8 @@ Conflict rules, all following from replay order:
   (`prefix.rs`), as SHA-256 would nearly double the time a large log takes to open (150 ms on top of 185 ms for 24 MB).
   An unreadable or incomplete end is parsed again whenever the file changes.
 - A segment that was read and is not in the folder any more (a share that is offline, a sync client between delete and
-  create) leaves the state alone, with a warning, until something else needs a full replay.
+  create) leaves the state alone, with a warning, until something else needs a full replay, such as going on under
+  another id (M12).
 - Edits pause while the own log cannot be read or the whole folder is away (no `oxnote.json`). If the own log reads but
   lacks operations written here, or holds others, the store goes on as a new device
   ([M12](2026-12-22-m12-sync-follow-ups-design.md), "Cloned installations take a new device id"). A store opened with a

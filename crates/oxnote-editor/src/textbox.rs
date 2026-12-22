@@ -60,7 +60,7 @@ pub struct TextBox {
   pub typing: Option<TextStyle>,
   pub dirty: bool,
   pub last_edit: i64,
-  /// The stored text that `content` was typed into, while it may change without this box being written first.
+  /// The stored text that `content` was typed into; `None` for a box that was never written.
   pub base: Option<TextBase>,
 }
 
@@ -85,6 +85,13 @@ impl TextBox {
     }
     t.motion(Motion::DocEnd, false);
     t
+  }
+
+  /// A box not written yet with the same text, under a new id.
+  pub fn renew(&mut self) {
+    self.block = BlockId::new();
+    self.stored = false;
+    self.base = None;
   }
 
   fn is_para(&self, i: usize) -> bool {

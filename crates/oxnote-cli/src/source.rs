@@ -96,8 +96,8 @@ impl Writer {
   }
 }
 
-/// The notebook folder `path` for writing as `writer`, holding its [`WriterLock`] (also with `cache` false); fails while
-/// another process has it. Call [`Store::end_session`] after the last edit.
+/// The notebook folder `path` for writing as `writer`, holding its [`WriterLock`] (also with `cache` false); fails
+/// while another process has it. Call [`Store::end_session`] after the last edit.
 pub fn open_writer(
   path: &Path,
   cache: bool,
@@ -161,8 +161,8 @@ fn check_lock<S: Storage, C: Storage>(store: &Store<S, C>) -> Result<()> {
 
 fn busy(device: Uuid) -> String {
   format!(
-    "another oxnote process (the app or a command) is writing this notebook as this device ({device}); close it and try \
-     again"
+    "another oxnote process (the app or a command) is writing this notebook as this device ({device}); close it and \
+     try again"
   )
 }
 

@@ -88,8 +88,8 @@ pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
 }
 
 /// Opens the notebook folder `path` with its snapshot cache in `cache` (none if `None`). A cold open writes the
-/// snapshot, so the next open is warm. While another process writes the notebook as this device, or when the writer lock
-/// cannot be taken at all, the notebook opens read-only with a notice: an edit without the lock can be lost to an
+/// snapshot, so the next open is warm. While another process writes the notebook as this device, or when the writer
+/// lock cannot be taken at all, the notebook opens read-only with a notice: an edit without the lock can be lost to an
 /// `oxnote` command writing at the same time.
 fn open_store(
   path: &Path,

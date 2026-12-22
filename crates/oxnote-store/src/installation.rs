@@ -58,6 +58,10 @@ pub trait Installation: Send {
   fn lock(&mut self, _notebook: NotebookId, _device: Uuid) -> io::Result<Lock> {
     Ok(Lock::Held)
   }
+  /// Whether another process of the installation writes `notebook` as `device` right now.
+  fn in_use(&self, _notebook: NotebookId, _device: Uuid) -> bool {
+    false
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,9 +83,22 @@ struct Stored {
 }
 
 /// An installation in memory, for tests and for the web, where the page keeps it as one JSON document in browser
-/// storage. Clones share it.
-#[derive(Clone, Debug, Default)]
-pub struct MemoryInstallation(Arc<Mutex<Stored>>);
+/// storage. Clones share it. Its lock keeps nobody out, but is taken like a real one, so that stores do the same with
+/// both.
+#[derive(Debug, Default)]
+pub struct MemoryInstallation {
+  stored: Arc<Mutex<Stored>>,
+  held: Option<(NotebookId, Uuid)>,
+}
+
+impl Clone for MemoryInstallation {
+  fn clone(&self) -> Self {
+    Self {
+      stored: self.stored.clone(),
+      held: None,
+    }
+  }
+}
 
 impl MemoryInstallation {
   /// An installation that writes as `device`.
@@ -90,11 +107,14 @@ impl MemoryInstallation {
       device: Some(device),
       ..Stored::default()
     };
-    Self(Arc::new(Mutex::new(stored)))
+    Self {
+      stored: Arc::new(Mutex::new(stored)),
+      held: None,
+    }
   }
 
   fn stored(&self) -> MutexGuard<'_, Stored> {
-    self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    self.stored.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
   /// Everything as JSON. Opaque: it holds numbers that JavaScript would round.
@@ -166,5 +186,12 @@ impl Installation for MemoryInstallation {
       .logs
       .get(&device)
       .is_some_and(|l| l.contains_key(&notebook))
+  }
+
+  fn lock(&mut self, notebook: NotebookId, device: Uuid) -> io::Result<Lock> {
+    match self.held.replace((notebook, device)) == Some((notebook, device)) {
+      true => Ok(Lock::Held),
+      false => Ok(Lock::Taken),
+    }
   }
 }

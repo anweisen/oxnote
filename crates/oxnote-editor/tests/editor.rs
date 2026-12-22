@@ -952,7 +952,9 @@ fn a_new_device_id_keeps_the_open_text_box_and_undo() {
     while ed.undo().unwrap() {}
     assert_eq!(text(&ed), None, "{older}");
     assert!(ed.redo().unwrap());
-    assert_eq!(text(&ed).as_deref(), Some("mine"), "{older}");
+    // the older folder took the first step along: the box was written again as a whole
+    let first = if older { "mine typed" } else { "mine" };
+    assert_eq!(text(&ed).as_deref(), Some(first), "{older}");
     let reopened = Store::open(ed.store().unwrap().storage().clone(), DEVICE).unwrap();
     assert_eq!(reopened.notebook(), ed.notebook(), "{older}");
   }

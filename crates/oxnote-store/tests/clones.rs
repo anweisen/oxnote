@@ -5,11 +5,12 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use common::*;
 use oxnote_core::{NotebookId, PageId, SectionId};
-use oxnote_store::{Installation, Level, MemoryInstallation, MemoryStorage, OwnLog, Storage, Store, StoreError};
+use oxnote_store::{Installation, Level, Lock, MemoryInstallation, MemoryStorage, OwnLog, Storage, Store, StoreError};
 use uuid::Uuid;
 
 const S: SectionId = SectionId(Uuid::from_u128(10));
@@ -319,7 +320,8 @@ fn a_crash_is_no_clone() {
   assert_eq!(titles(&open(storage, &me)).len(), 10);
 }
 
-/// The folder was replaced by an older one after a crash: whoever completes the log again need not be this installation.
+/// The folder was replaced by an older one after a crash: whoever completes the log again need not be this
+/// installation.
 #[test]
 fn a_crashed_session_is_not_continued_after_an_older_folder() {
   let me = installation(1);
@@ -380,6 +382,7 @@ fn nothing_is_written_behind_bytes_that_arrived_since_the_last_look() {
 struct Failing {
   inner: MemoryInstallation,
   left: Arc<Mutex<usize>>,
+  no_lock: Arc<AtomicBool>,
 }
 
 impl Failing {
@@ -387,6 +390,7 @@ impl Failing {
     Self {
       inner: inner.clone(),
       left: Arc::new(Mutex::new(left)),
+      no_lock: Arc::default(),
     }
   }
 
@@ -428,6 +432,13 @@ impl Installation for Failing {
 
   fn knows(&self, notebook: NotebookId, device: Uuid) -> bool {
     self.inner.knows(notebook, device)
+  }
+
+  fn lock(&mut self, notebook: NotebookId, device: Uuid) -> io::Result<Lock> {
+    match self.no_lock.load(Ordering::Relaxed) {
+      true => Err(io::Error::other("no lock")),
+      false => self.inner.lock(notebook, device),
+    }
   }
 }
 
@@ -553,7 +564,7 @@ fn an_unreadable_own_log_pauses_and_keeps_the_id() {
   };
   type Break = fn(&mut Flaky);
   let path = log(device(1), 0);
-  let ways: [(&str, Break); 5] = [
+  let ways: [(&str, Break); 4] = [
     ("segment", |s| {
       s.fail.insert(log(device(1), 0));
     }),
@@ -564,10 +575,6 @@ fn an_unreadable_own_log_pauses_and_keeps_the_id() {
       s.inner.delete(&log(device(1), 0));
       let stub = format!("log/{}/.00000000.jsonl.icloud", device(1));
       s.inner.put(&stub, b"bplist00".to_vec());
-    }),
-    ("torn", |s| {
-      let data = s.inner.files()[&log(device(1), 0)].clone();
-      s.inner.put(&log(device(1), 0), data[..data.len() - 20].to_vec());
     }),
     ("offline", |s| s.inner = MemoryStorage::new()),
   ];
@@ -685,12 +692,294 @@ fn an_edit_does_not_end_a_pause_that_a_refresh_found() {
 fn an_own_segment_that_is_gone_leads_to_a_new_id() {
   let me = installation(1);
   let mut store = open(written(&me), &me);
+  let gone = store.storage().files()[&log(device(1), 0)].clone();
   store.storage_mut().delete(&log(device(1), 0));
-  store.refresh().unwrap();
+  assert!(store.refresh().unwrap() > 0);
   assert!(store.writable());
+  // an edit of what no file holds would be lost with it
+  assert_eq!(titles(&store), [""; 0]);
   write(&mut store, &["three"]);
   assert_ne!(store.device(), device(1));
-  assert_eq!(titles(&store), ["one", "three", "two"], "what was read stays");
+  store.storage_mut().put(&log(device(1), 0), gone);
+  store.refresh().unwrap();
+  assert_eq!(titles(&store), ["one", "three", "two"]);
+}
+
+/// What an edit reads while it takes the lock of its new id is not lost on the host.
+#[test]
+fn an_edit_that_switches_the_id_leaves_its_news_for_the_next_refresh() {
+  let me = installation(1);
+  let start = written(&me);
+  let mut store = open(start.clone(), &me);
+  let (theirs, _) = session(start, &copy_of(&me), &["theirs"]);
+  store
+    .storage_mut()
+    .put(&log(device(1), 0), theirs.files()[&log(device(1), 0)].clone());
+  write(&mut store, &["mine"]);
+  assert_eq!(titles(&store), ["mine", "one", "theirs", "two"], "read with the lock");
+  assert_eq!(store.refresh().unwrap(), 1);
+  assert_eq!(store.refresh().unwrap(), 0);
+}
+
+/// A clone's next segment arrived since the last refresh, whole or cut off, and the own one is full.
+#[test]
+fn a_full_segment_is_not_continued_in_a_file_of_somebody_else() {
+  for (cut, stub) in [(0, false), (30, false), (0, true)] {
+    let me = installation(1);
+    let start = written(&me);
+    let mut store = open(start.clone(), &me);
+    let mut theirs = open(start, &copy_of(&me));
+    for s in [&mut store, &mut theirs] {
+      s.set_segment_limit(1);
+    }
+    write(&mut theirs, &["theirs"]);
+    let next = log(device(1), 1);
+    let data = theirs.storage().files()[&next].clone();
+    let whole = data.len();
+    match stub {
+      true => {
+        let name = format!("log/{}/.00000001.jsonl.icloud", device(1));
+        store.storage_mut().put(&name, b"bplist00".to_vec());
+        let edit = store.apply(vec![create_section(SectionId::new(), "a1", "T")], 0);
+        assert!(matches!(edit, Err(StoreError::OwnLogUnreadable)));
+        store.storage_mut().delete(&name);
+      }
+      false => store.storage_mut().put(&next, data[..whole - cut].to_vec()),
+    }
+    store.storage_mut().put(&next, data[..whole - cut].to_vec());
+    write(&mut store, &["mine"]);
+    assert_ne!(store.device(), device(1), "{cut} {stub}");
+    assert_eq!(store.storage().files()[&next].len(), whole - cut, "{cut} {stub}");
+    store.storage_mut().put(&next, data);
+    let all = open(store.into_storage(), &installation(9));
+    assert_eq!(titles(&all), ["mine", "one", "theirs", "two"], "{cut} {stub}");
+    assert_eq!(problems(&all), [""; 0], "{cut} {stub}");
+  }
+}
+
+/// The same in the middle of one large edit: what is left of it goes to the new id.
+#[test]
+fn an_edit_over_several_segments_parts_where_somebody_else_wrote() {
+  let me = installation(1);
+  let start = written(&me);
+  let mut store = open(start.clone(), &me);
+  store.set_segment_limit(1);
+  let mut foreign = start.files()[&log(device(1), 0)].clone();
+  foreign.truncate(40);
+  store.storage_mut().put(&log(device(1), 3), foreign.clone());
+  let pages = (0..6).map(|i| create_page(PageId(device(100 + i)), S, "a0", &format!("p{i}")));
+  store.apply(pages.collect(), 0).unwrap();
+  assert_ne!(store.device(), device(1));
+  assert_eq!(store.storage().files()[&log(device(1), 3)], foreign);
+  let all = open(store.into_storage(), &installation(9));
+  assert_eq!(titles(&all), ["one", "p0", "p1", "p2", "p3", "p4", "p5", "two"]);
+}
+
+/// The line was cut off long ago and other segments follow: nothing will ever complete it.
+#[test]
+fn an_old_torn_line_does_not_pause_an_older_folder() {
+  let me = installation(1);
+  let mut torn = written(&me);
+  drop(open(torn.clone(), &me));
+  torn.append(&log(device(1), 0), br#"{"seq":4,"clo"#).unwrap();
+  let (older, d) = session(torn, &me, &["three"]);
+  assert_eq!(d, device(1), "the torn line is its own");
+  assert_eq!(devices(&older).len(), 1);
+  let (new, d) = session(older.clone(), &me, &["four"]);
+  assert_eq!(d, device(1));
+  let mut running = open(new.clone(), &copy_of(&me));
+  *running.storage_mut() = older.clone();
+  running.refresh().unwrap();
+  for mut store in [open(older, &me), running] {
+    assert!(store.writable());
+    write(&mut store, &["on the old copy"]);
+    assert_ne!(store.device(), device(1));
+    // and the operation it lacks comes back
+    copy_files(&new, store.storage_mut());
+    store.refresh().unwrap();
+    assert_eq!(titles(&store), ["four", "on the old copy", "one", "three", "two"]);
+    assert!(store.writable());
+  }
+}
+
+/// A line that is still arriving: a needless new id at worst, never a pause or a lost operation.
+#[test]
+fn a_half_delivered_own_log_does_not_pause() {
+  let me = installation(1);
+  let start = written(&me);
+  let path = log(device(1), 0);
+  let whole = start.files()[&path].clone();
+  let mut cut = start.clone();
+  cut.put(&path, whole[..whole.len() - 20].to_vec());
+  let mut running = open(start, &copy_of(&me));
+  *running.storage_mut() = cut.clone();
+  running.refresh().unwrap();
+  for mut store in [open(cut, &me), running] {
+    write(&mut store, &["three"]);
+    store.storage_mut().put(&path, whole.clone());
+    store.refresh().unwrap();
+    write(&mut store, &["four"]);
+    assert_eq!(titles(&store), ["four", "one", "three", "two"]);
+    assert_eq!(problems(&store), [""; 0]);
+  }
+}
+
+/// Appends fail after `part` of the bytes were written.
+struct Full {
+  inner: MemoryStorage,
+  part: Option<fn(usize) -> usize>,
+}
+
+impl Storage for Full {
+  fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    self.inner.len(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    let Some(part) = self.part else {
+      return self.inner.append(path, data);
+    };
+    self.inner.append(path, &data[..part(data.len())])?;
+    Err(io::Error::other("disk full"))
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> io::Result<()> {
+    self.inner.remove(path)
+  }
+}
+
+/// Only what the failed append itself left in the log is the store's own.
+#[test]
+fn a_failed_append_does_not_vouch_for_what_others_wrote() {
+  type Part = fn(usize) -> usize;
+  let parts: [(&str, Part); 4] = [
+    ("none", |_| 0),
+    ("half", |n| n / 2),
+    ("no newline", |n| n - 1),
+    ("all", |n| n),
+  ];
+  for (what, part) in parts {
+    for foreign in [false, true] {
+      let me = installation(1);
+      let start = written(&me);
+      let (theirs, _) = session(start.clone(), &copy_of(&me), &["theirs"]);
+      let mut store = open(
+        Full {
+          inner: start,
+          part: Some(part),
+        },
+        &me,
+      );
+      let edit = || vec![create_page(PageId(device(77)), S, "a0", "mine")];
+      assert!(store.apply(edit(), 0).is_err());
+      store.storage_mut().part = None;
+      if foreign {
+        // the clone's version takes the place of ours, which the sync client keeps beside it
+        let path = log(device(1), 0);
+        let ours = store.storage().inner.files()[&path].clone();
+        let copy = path.replace(".jsonl", " (1).jsonl");
+        store.storage_mut().inner.put(&copy, ours);
+        store.storage_mut().inner.put(&path, theirs.files()[&path].clone());
+      }
+      store.reconcile_append().unwrap();
+      let landed = store.meta().pages.contains_key(&PageId(device(77)));
+      assert_eq!(landed, what == "all", "{what} {foreign}");
+      if !landed {
+        store.apply(edit(), 0).unwrap();
+      }
+      write(&mut store, &["more"]);
+      assert_eq!(store.device() != device(1), foreign, "{what} {foreign}");
+      let mut expected = vec!["mine", "more", "one", "two"];
+      if foreign {
+        expected.insert(3, "theirs");
+      }
+      let all = open(store.into_storage().inner, &installation(9));
+      assert_eq!(titles(&all), expected, "{what} {foreign}");
+    }
+  }
+}
+
+/// The log of a crashed session cannot be compared for a moment: that says nothing about who wrote it.
+#[test]
+fn a_read_error_after_a_crash_pauses_and_keeps_the_id() {
+  let me = installation(1);
+  let mut crashed = open(written(&me), &me);
+  write(&mut crashed, &["three"]);
+  let storage = Shaky {
+    inner: crashed.into_storage(),
+    whole_reads: 0.into(),
+  };
+  // the log is read once for its operations, then again up to where the crashed session began
+  let mut paused = 0;
+  for reads in 1..8 {
+    storage.whole_reads.set(reads);
+    let profile = copy_of(&me);
+    let mut store = open(storage.clone(), &profile);
+    paused += u32::from(!store.writable());
+    store.storage_mut().whole_reads.set(0);
+    store.refresh().unwrap();
+    assert!(store.writable(), "{reads}");
+    write(&mut store, &["four"]);
+    assert_eq!(store.device(), device(1), "{reads}");
+    assert_eq!(titles(&store), ["four", "one", "three", "two"], "{reads}");
+  }
+  assert!(paused > 0);
+}
+
+/// The n-th read of a log from its start fails.
+#[derive(Clone)]
+struct Shaky {
+  inner: MemoryStorage,
+  whole_reads: std::cell::Cell<u32>,
+}
+
+impl Storage for Shaky {
+  fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    if path.starts_with("log/") && offset == 0 && self.whole_reads.get() > 0 {
+      self.whole_reads.set(self.whole_reads.get() - 1);
+      if self.whole_reads.get() == 0 {
+        return Err(io::Error::other("busy"));
+      }
+    }
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    self.inner.len(path)
+  }
+  fn stat(&self, path: &str) -> io::Result<Option<oxnote_store::FileStat>> {
+    self.inner.stat(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.append(path, data)
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> io::Result<()> {
+    self.inner.remove(path)
+  }
 }
 
 #[test]
@@ -853,13 +1142,11 @@ impl Machine {
   }
 
   fn open(&mut self) -> Result<(), String> {
-    let before = self.profile.to_json();
     let storage = std::mem::take(&mut self.storage);
     let cache = self.cache.clone();
     let mut store = Store::open_as(storage, Some(cache), self.profile.clone()).map_err(|e| e.to_string())?;
     store.set_segment_limit(700);
     if let Some((id, held)) = self.last.take() {
-      let _ = &id;
       let now = titles_of(store.storage(), id);
       // a session that crashed before its folder was restored is not remembered: its own operations can clash
       let status = store.sync_status().devices;
@@ -869,29 +1156,6 @@ impl Machine {
       let plain = files.filter(|(p, _)| p.starts_with(&format!("log/{id}")) && !p.contains('('));
       let whole = plain.flat_map(|(_, d)| titles_in(d)).collect::<BTreeSet<_>>() == held;
       if now == held && whole && held.is_subset(&self.own) && !clash && !self.ids.contains(&store.device()) {
-        for (p, d) in store
-          .storage()
-          .files()
-          .iter()
-          .filter(|(p, _)| p.starts_with(&format!("log/{id}")))
-        {
-          let t = String::from_utf8_lossy(d);
-          println!(
-            "DBG {} len {} titles {:?} tail {:?}",
-            &p[40..],
-            d.len(),
-            titles_in(d),
-            t.chars()
-              .rev()
-              .take(12)
-              .collect::<String>()
-              .chars()
-              .rev()
-              .collect::<String>()
-          );
-        }
-        println!("DBG record before {before}");
-        println!("DBG was {id} now {} logs {}", store.device(), self.profile.to_json());
         return Err("a new id though nobody else wrote".into());
       }
     }
@@ -1116,4 +1380,105 @@ fn cloned_installations_lose_nothing_and_part_for_good() {
   println!("{rounds} rounds, {ids} device ids, {clashes} of them used twice");
   failed.sort_by_key(String::len);
   assert!(failed.is_empty(), "{} rounds failed, e.g. {}", failed.len(), failed[0]);
+}
+
+/// The folder goes back to exactly what this store last read, before what it wrote itself since.
+#[test]
+fn an_older_folder_that_looks_as_when_it_was_read_is_noticed() {
+  let me = installation(1);
+  let old = written(&me);
+  let mut store = open(old.clone(), &me);
+  write(&mut store, &["later"]);
+  *store.storage_mut() = old;
+  assert!(store.refresh().unwrap() > 0);
+  assert_ne!(store.device(), device(1));
+  write(&mut store, &["new"]);
+  let titles =
+    |store: &Store<MemoryStorage>| -> Vec<String> { store.notebook().pages().map(|p| p.title.clone()).collect() };
+  assert!(!titles(&store).contains(&"later".to_string()));
+  let again: Store<MemoryStorage> = Store::open(store.storage().clone(), device(9)).unwrap();
+  assert_eq!(titles(&store), titles(&again));
+}
+
+/// The folder is replaced while the store is paused because its lock file fails: the edit that ends the pause reads it.
+#[test]
+fn an_edit_that_ends_a_pause_builds_on_the_folder_as_it_is() {
+  let me = installation(1);
+  let old = written(&me);
+  let mut store = open(old.clone(), &me);
+  write(&mut store, &["later"]);
+  store.set_segment_limit(1);
+  write(&mut store, &["last"]);
+  store.end_session();
+  let last = log(device(1), 1);
+  let mut files = Flaky {
+    inner: store.into_storage(),
+    ..Flaky::default()
+  };
+  files.fail.insert(last.clone());
+  let profile = Failing::new(&me, usize::MAX);
+  let mut store = open(files, &profile);
+  profile.no_lock.store(true, Ordering::Relaxed);
+  store.storage_mut().fail.remove(&last);
+  store.refresh().unwrap();
+  assert!(!store.writable());
+  assert_eq!(titles(&store), ["last", "later", "one", "two"]);
+  store.storage_mut().inner = old;
+  profile.no_lock.store(false, Ordering::Relaxed);
+  write(&mut store, &["new"]);
+  assert_ne!(store.device(), device(1));
+  assert_eq!(titles(&store), ["new", "one", "two"]);
+}
+
+/// The log of the new id is gone and the former one, whole again, cannot be read just then: the pause under the former
+/// id does not make this store forget that its own operations are nowhere any more.
+#[test]
+fn a_pause_on_the_way_back_to_a_former_id_keeps_nothing_that_is_gone() {
+  let me = installation(1);
+  let old = written(&me);
+  let files = Flaky {
+    inner: old.clone(),
+    ..Flaky::default()
+  };
+  let mut store = open(files, &me);
+  write(&mut store, &["later"]);
+  let whole = store.storage().inner.clone();
+  store.storage_mut().inner = old;
+  store.refresh().unwrap();
+  assert_ne!(store.device(), device(1));
+  store.storage_mut().inner = whole.clone();
+  store.refresh().unwrap();
+  write(&mut store, &["mine"]);
+  store.storage_mut().inner = whole;
+  store.storage_mut().fail.insert(log(device(1), 0));
+  store.refresh().unwrap();
+  assert!(!store.writable());
+  store.storage_mut().fail.clear();
+  store.refresh().unwrap();
+  assert!(store.writable());
+  assert_eq!(store.device(), device(1));
+  assert_eq!(titles(&store), ["later", "one", "two"]);
+}
+
+/// The next segment is still empty when an older folder comes back: that shows in the one before.
+#[test]
+fn an_older_folder_is_noticed_right_after_a_full_segment() {
+  let me = installation(1);
+  let old = written(&me);
+  let files = Full {
+    inner: old.clone(),
+    part: None,
+  };
+  let mut store = open(files, &me);
+  write(&mut store, &["later"]);
+  store.set_segment_limit(1);
+  // moves on to the next segment, where nothing arrives
+  store.storage_mut().part = Some(|_| 0);
+  let page = create_page(PageId(Uuid::from_u128(77)), S, "a0", "failed");
+  assert!(store.apply(vec![page], 0).is_err());
+  store.storage_mut().part = None;
+  store.reconcile_append().unwrap();
+  store.storage_mut().inner = old;
+  write(&mut store, &["new"]);
+  assert_ne!(store.device(), device(1));
 }

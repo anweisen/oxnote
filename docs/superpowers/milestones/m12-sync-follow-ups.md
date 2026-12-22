@@ -16,11 +16,14 @@ takes as long as before (about 185 ms), 531 ms with a full copy of every segment
 
 Clones are implemented (2026-12-22, Task 2): each installation remembers per notebook how far its own log goes and takes
 a new device id before its next write when somebody else continued it, on desktop, CLI and web. A folder that lacks own
-operations leads to a new id for that copy only, instead of a pause; an unreadable own log still pauses. Text typed
-during a pause stays in the box, merges with what others write and is written when the pause ends. About 29,000 random
-histories of 2 or 3 clones with crashes and restores: nothing lost, all converge. Opening 100k ops from disk 283 ms (284
-before), idle refresh 16 us (15), no file opened. Limits (a clone of a running machine): spec, "What this cannot see".
-Open: review.
+operations, or holds an old torn line, leads to a new id for that copy only, instead of a pause; an own log that cannot
+be read still pauses. Text typed during a pause stays in the box, merges with what others write and is written when the
+pause ends. Opening 100k ops from disk @OPEN@, idle refresh @IDLE@, no file opened.
+
+The review found lost and doubled text when writes failed or an edit itself triggered the switch; fixed with the first
+fix round (2026-12-22): what an edit makes the store read reaches the open text box and the page like a refresh, a new
+segment never continues somebody else's file, a failed write is neither lost nor doubled, and after a switch edits build
+only on what is in the folder. @RUNS@ Limits: spec, "What this cannot see". Open: re-review.
 
 Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
 `00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so
@@ -32,8 +35,8 @@ Expected:
   different content for the same (device, seq) is a device id clash: both ops are kept in a deterministic order (so
   every device converges), and it is reported in `SyncStatus` and `oxnote status` with the device named.
 - Prevention: each installation remembers outside the synced folder how far its own log goes; one that finds its log
-  continued by somebody else takes a new device id before writing (changed 2026-12-22: an install id is copied along with
-  the device id, so it cannot tell a clone apart).
+  continued by somebody else takes a new device id before writing (changed 2026-12-22: an install id is copied along
+  with the device id, so it cannot tell a clone apart).
 - Patterns covered: OneDrive host suffix, ` (N)`, Syncthing `sync-conflict`, Nextcloud/Dropbox `conflicted copy`.
 
 Verify: a store test per pattern with ops only in the copy (they appear exactly once); a two-device convergence test
@@ -66,6 +69,21 @@ and inserted again.
 
 Verify: a store test with two devices that each change the start and the end of one block: the middle appears once. The
 size of a text operation does not grow with the unchanged text.
+
+### M12-4 Two browser tabs saving one folder overwrite each other
+
+Status: open (from the M12-1 review, 2026-12-22; older than M12).
+
+Problem: the web saves its log by replacing the whole file. Two tabs with the same folder, or a tab and a sync client
+that delivers a clone's log meanwhile, overwrite each other's operations. The web has no writer lock, and it does not
+look at the file before it replaces it.
+
+Expected: one writer per notebook and device through Web Locks (a second tab opens read-only, like a second app window),
+and a save compares the file with what this tab last read or wrote before replacing it. If it changed, the tab reads it
+first and goes on as a new device where the log is somebody else's.
+
+Verify: browser test with two tabs on one folder, and one where the log grows between open and save: every operation is
+in the folder afterwards.
 
 ### M12-5 Deleted formatted text comes back
 
