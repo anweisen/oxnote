@@ -305,8 +305,9 @@ fn an_idle_refresh_reads_no_file() {
   );
 }
 
+/// Without an installation there is no other id to go on with, but a number is not given out twice while running.
 #[test]
-fn edits_pause_while_own_operations_are_missing_from_the_files() {
+fn numbers_of_operations_that_went_missing_are_not_used_again() {
   let s = section_line();
   let full = format!("{s}{}{}", page_line(2, 12, "two"), page_line(3, 13, "three"));
   let short = format!("{s}{}", page_line(2, 12, "two"));
@@ -317,56 +318,37 @@ fn edits_pause_while_own_operations_are_missing_from_the_files() {
     store.refresh().unwrap();
     assert_like_a_full_replay(&store, what);
     assert_eq!(titles(&store), ["two"], "{what}");
-    for _ in 0..2 {
-      assert!(!store.writable(), "{what}");
-      let err = own_page(&mut store, "mine").unwrap_err();
-      assert!(matches!(err, StoreError::OwnLogUnreadable), "{what}: {err}");
-      store.refresh().unwrap();
-    }
-    assert_eq!(store.storage().inner.files()[&plain(0)], version.as_bytes(), "{what}");
-    // the operations turn up in a copy, or the file is whole again
-    let mut copied = open(folder(&[(plain(0), full.clone())]), device(1));
-    put(&mut copied, &plain(0), &version);
-    copied.refresh().unwrap();
-    put(&mut copied, &copy(0), &full);
-    put(&mut store, &plain(0), &full);
-    for store in [&mut store, &mut copied] {
-      store.refresh().unwrap();
-      assert!(store.writable(), "{what}");
-      own_page(store, "mine").unwrap();
-      assert_eq!(store.sync_status().devices[0].last_seq, Some(4), "{what}");
-      assert_eq!(titles(store), ["mine", "three", "two"], "{what}");
-      assert_like_a_full_replay(store, what);
-    }
+    own_page(&mut store, "mine").unwrap();
+    assert_eq!(store.sync_status().devices[0].last_seq, Some(4), "{what}");
+    // the operations turn up in a copy
+    put(&mut store, &copy(0), &full);
+    store.refresh().unwrap();
+    assert_eq!(titles(&store), ["mine", "three", "two"], "{what}");
+    assert_eq!(problems(&store), [""; 0], "{what}");
+    assert_like_a_full_replay(&store, what);
   }
 }
 
 #[test]
-fn a_segment_that_is_away_changes_nothing_and_pauses_own_edits() {
+fn a_segment_that_is_away_changes_nothing() {
   let (a, _) = replacements();
-  let mut store = open(folder(&[(plain(0), a.clone())]), device(1));
-  store.storage_mut().inner.delete(&plain(0));
-  store.refresh().unwrap();
-  assert_eq!(titles(&store), ["a three", "a two"]);
-  assert!(!store.writable());
-  assert!(own_page(&mut store, "mine").is_err());
-  assert!(
-    !store.storage().inner.files().contains_key(&plain(0)),
-    "nothing may be written"
-  );
-  put(&mut store, &plain(0), &a);
-  store.refresh().unwrap();
-  assert!(store.writable());
-  assert!(store.warnings().is_empty(), "{:?}", store.warnings());
-  own_page(&mut store, "mine").unwrap();
-  assert_like_a_full_replay(&store, "back");
-
-  let mut other = open(folder(&[(plain(0), a.clone())]), device(9));
-  other.storage_mut().inner.delete(&plain(0));
-  other.refresh().unwrap();
-  assert_eq!(titles(&other), ["a three", "a two"]);
-  assert_eq!(other.warnings().len(), 1, "{:?}", other.warnings());
-  assert!(other.writable());
+  for reader in [1, 9] {
+    let mut store = open(folder(&[(plain(0), a.clone())]), device(reader));
+    store.storage_mut().inner.delete(&plain(0));
+    store.refresh().unwrap();
+    assert_eq!(titles(&store), ["a three", "a two"]);
+    assert_eq!(store.warnings().len(), 1, "{:?}", store.warnings());
+    assert!(store.writable());
+    own_page(&mut store, "mine").unwrap();
+    assert!(
+      !store.storage().inner.files().contains_key(&plain(0)),
+      "an own edit goes to a new segment"
+    );
+    put(&mut store, &plain(0), &a);
+    store.refresh().unwrap();
+    assert!(store.warnings().is_empty(), "{:?}", store.warnings());
+    assert_like_a_full_replay(&store, "back");
+  }
 }
 
 /// The last line of the own log is another installation's that has not fully arrived.

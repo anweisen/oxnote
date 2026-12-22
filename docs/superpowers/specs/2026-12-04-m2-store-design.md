@@ -42,7 +42,7 @@ real OneNote first.
 ```
 
 - `<device>` is a uuid kept outside the notebook (per installation, e.g. the CLI's config directory), so a copied
-  notebook folder never makes two devices share a log.
+  notebook folder never makes two devices share a log. A copied installation takes a new one (M12).
 - A device appends only to its newest segment. When a segment exceeds 4 MiB it starts the next one; older segments
   are never touched again, so sync clients upload small files. If its newest segment ends in a torn line (crash
   mid-write), the device starts a new segment instead of appending to it.
@@ -288,9 +288,10 @@ Conflict rules, all following from replay order:
   An unreadable or incomplete end is parsed again whenever the file changes.
 - A segment that was read and is not in the folder any more (a share that is offline, a sync client between delete and
   create) leaves the state alone, with a warning, until something else needs a full replay.
-- Edits pause while a segment of the own log is away, or while the highest seq its own segments (not copies) held since
-  the store opened is in no file: writing on would use those numbers twice. They resume when the operations are back, in
-  the segment or in a copy.
+- Edits pause while the own log cannot be read or the whole folder is away (no `oxnote.json`). If the own log reads but
+  lacks operations written here, or holds others, the store goes on as a new device
+  ([M12](2026-12-22-m12-sync-follow-ups-design.md), "Cloned installations take a new device id"). A store opened with a
+  fixed id (`Store::open`, `--device`) has no other id to take; it never uses a number twice while it is open.
 - Import: `ops_for_notebook(&Notebook)` (or `into_ops(Notebook)`, which moves the content instead of copying it and
   keeps a large import at about one notebook in memory) turns any core notebook (e.g. from the OneNote importer) into
   create ops, keeping order and ids; assets go through `put_asset`. Re-importing the same OneNote file gives the same
@@ -300,11 +301,12 @@ Conflict rules, all following from replay order:
 ## Crate `oxnote-store`
 
 - `Storage` trait with `list`, `read`, `read_from` (offset), `len`, `stat` (length and version), `append`, `create_new`
-  (fails if present), `replace` (atomic, own files only), `rename`, `remove`; `FsStorage` (std, not on wasm32) and
+  (fails if present), `replace` (atomic, own files only), `rename`, `remove`, `sync` (flushed to disk); `FsStorage` (std, not on wasm32) and
   `MemoryStorage` (tests, web).
 - `Store<S, C = MemoryStorage>` (`C` = snapshot cache): `create`, `open`, `open_with_cache`, `with_cache`,
   `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`, `warnings()`, `sync_status()` and
-  `writable()` (M6), plus `pos(id)` (a sibling's key, for `key_between`) and `set_segment_limit` (tests);
+  `writable()` (M6), `open_as`, `create_as`, `open_read_only_as` and `end_session` for an `Installation` (M12:
+  `local::LocalInstallation`, `MemoryInstallation`), plus `pos(id)` (a sibling's key, for `key_between`) and `set_segment_limit` (tests);
   `notebook_id_in(&storage)` reads a folder's id before opening (to find its cache). It implements
   `oxnote_core::AssetSource`, so `oxnote-export` reads assets straight from a folder. `asset_bytes` checks the hash,
   so a partially synced asset counts as missing.

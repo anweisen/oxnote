@@ -47,6 +47,10 @@ pub trait Storage {
   }
   /// Append to `path`, creating it (and its folders) if needed.
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
+  /// Makes sure that what was written to `path` survives a power cut; a missing file is fine.
+  fn sync(&self, _path: &str) -> io::Result<()> {
+    Ok(())
+  }
   /// Create `path` with `data`; fails with [`ErrorKind::AlreadyExists`] if it exists.
   fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
   /// Atomically replace (or create) `path`. Only for files no other device writes.
@@ -341,6 +345,12 @@ mod fs {
       let path = self.path(path)?;
       Self::parent_dirs(&path)?;
       OpenOptions::new().create(true).append(true).open(path)?.write_all(data)
+    }
+
+    fn sync(&self, path: &str) -> io::Result<()> {
+      // Windows flushes only what is open for writing
+      let file = OpenOptions::new().append(true).open(self.path(path)?);
+      none_if_missing(file)?.map_or(Ok(()), |f| f.sync_all())
     }
 
     fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {

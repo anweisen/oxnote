@@ -156,7 +156,10 @@ mod tests {
       }
     }
     let lazy = assets.iter().map(|(p, b)| (p.clone(), b.len() as u64)).collect();
-    (open_files(files, Vec::new(), DEVICE, lazy).unwrap(), assets)
+    (
+      open_files(files, Vec::new(), &oxnote_store::MemoryInstallation::new(DEVICE), lazy).unwrap(),
+      assets,
+    )
   }
 
   fn request(bytes: &[u8], max_side: u32, priority: u8) -> ImageRequest {

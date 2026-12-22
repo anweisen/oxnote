@@ -445,24 +445,20 @@ fn writer_lock_error_prevents_edits_and_imports() {
   let path = snapshot_dir(&home, &store).join(format!("{device}.lock"));
   std::fs::remove_file(&path).unwrap();
   std::fs::create_dir(&path).unwrap();
-  for out in [
-    oxnote(
-      &home,
-      &[
-        &"--no-cache",
-        &"insert-pdf",
-        &store,
-        &testdata("pdf/shapes.pdf"),
-        &"--page",
-        &"1",
-      ],
-    ),
-    oxnote(&home, &[&"import", &source, &dest]),
-  ] {
+  let refused = |args: &[&dyn AsRef<std::ffi::OsStr>]| {
+    let out = oxnote(&home, args);
     assert!(!out.status.success());
-    let error = String::from_utf8_lossy(&out.stderr);
-    assert!(error.contains("writer lock") && error.contains(device), "{error}");
-  }
+    let error = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(error.contains("writer lock"), "{error}");
+    error
+  };
+  let pdf = testdata("pdf/shapes.pdf");
+  let error = refused(&[&"--no-cache", &"insert-pdf", &store, &pdf, &"--page", &"1"]);
+  assert!(error.contains(device), "{error}");
+  // a second import of the notebook writes as another device: no lock at all then
+  std::fs::remove_dir_all(snapshot_dir(&home, &store)).unwrap();
+  std::fs::write(snapshot_dir(&home, &store), b"a file, not a folder").unwrap();
+  refused(&[&"--no-cache", &"import", &source, &dest]);
   assert_eq!(before, std::fs::read(log).unwrap());
   assert!(!dest.exists());
   std::fs::remove_dir_all(home).unwrap();
@@ -564,4 +560,106 @@ fn status_names_a_device_id_used_twice() {
   );
   assert!(out.contains(&clash), "{out}");
   std::fs::remove_dir_all(&home).unwrap();
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+  std::fs::create_dir_all(to).unwrap();
+  for entry in std::fs::read_dir(from).unwrap() {
+    let entry = entry.unwrap();
+    let to = to.join(entry.file_name());
+    match entry.path().is_dir() {
+      true => copy_dir(&entry.path(), &to),
+      false => drop(std::fs::copy(entry.path(), to).unwrap()),
+    }
+  }
+}
+
+fn log_devices(store: &Path) -> Vec<String> {
+  let dirs = std::fs::read_dir(store.join("log")).unwrap();
+  let mut dirs: Vec<String> = dirs.map(|d| d.unwrap().file_name().into_string().unwrap()).collect();
+  dirs.sort();
+  dirs
+}
+
+/// The store as the desktop app opens it.
+fn app(home: &Path, store: &Path) -> oxnote_store::Store<oxnote_store::FsStorage> {
+  let locks = snapshot_dir(home, store);
+  let installation =
+    oxnote_store::local::LocalInstallation::in_dirs(device_file(home).parent().unwrap(), locks.parent().unwrap());
+  oxnote_store::Store::open_as(oxnote_store::FsStorage::new(store), None, installation).unwrap()
+}
+
+fn app_edit(store: &mut oxnote_store::Store<oxnote_store::FsStorage>) {
+  let op = oxnote_store::Op::CreateSection {
+    id: oxnote_core::SectionId::new(),
+    parent: None,
+    pos: "z".into(),
+    name: "from the app".into(),
+    color: None,
+  };
+  store.apply(vec![op], 0).unwrap();
+}
+
+#[test]
+fn the_app_and_commands_write_as_one_device() {
+  let home = temp_dir("one-device");
+  let store = home.join("Notes.oxnote");
+  ok(oxnote(
+    &home,
+    &[&"import", &testdata("onenote-rs/New Section 1.one"), &store],
+  ));
+  let insert = || {
+    oxnote(
+      &home,
+      &[&"insert-pdf", &store, &testdata("pdf/shapes.pdf"), &"--page", &"1"],
+    )
+  };
+  for crash in [false, true] {
+    ok(insert());
+    let mut opened = app(&home, &store);
+    app_edit(&mut opened);
+    let refused = insert();
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("is writing this notebook as this device"));
+    if !crash {
+      opened.end_session();
+    }
+    drop(opened);
+    ok(insert());
+  }
+  let device = std::fs::read_to_string(device_file(&home)).unwrap();
+  assert_eq!(log_devices(&store), [device.trim()]);
+  std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_cloned_installation_writes_as_a_new_device() {
+  let (home, clone) = (temp_dir("clone-a"), temp_dir("clone-b"));
+  let store = home.join("Notes.oxnote");
+  ok(oxnote(
+    &home,
+    &[&"import", &testdata("onenote-rs/New Section 1.one"), &store],
+  ));
+  copy_dir(&home, &clone);
+  let old = std::fs::read_to_string(device_file(&home)).unwrap();
+  let theirs = clone.join("Notes.oxnote");
+  let pdf = testdata("pdf/shapes.pdf");
+  ok(oxnote(&clone, &[&"insert-pdf", &theirs, &pdf, &"--page", &"1"]));
+  assert_eq!(std::fs::read_to_string(device_file(&clone)).unwrap(), old);
+  copy_dir(&theirs, &store);
+  let files = || (std::fs::read(device_file(&home)).unwrap(), log_devices(&store));
+  let before = files();
+  // reading and `status` leave the id alone
+  ok(oxnote(&home, &[&"status", &store]));
+  ok(oxnote(&home, &[&"info", &store]));
+  assert_eq!(files(), before);
+  ok(oxnote(&home, &[&"insert-pdf", &store, &pdf, &"--page", &"1"]));
+  let new = std::fs::read_to_string(device_file(&home)).unwrap();
+  assert_ne!(new, old);
+  let status = ok(oxnote(&home, &[&"status", &store]));
+  assert!(status.starts_with("in sync (2 devices)\nthis device: "), "{status}");
+  assert!(status.contains(&format!("\ndevice {}: ", &old[..8])), "{status}");
+  let info = ok(oxnote(&home, &[&"info", &store]));
+  assert!(info.contains("2 PDF documents"), "{info}");
+  std::fs::remove_dir_all(&home).unwrap();
+  std::fs::remove_dir_all(&clone).unwrap();
 }

@@ -3,6 +3,7 @@
 //! them).
 
 use oxnote_core::{BlockId, PageId, Paragraph, Point, TextContent, TextItem, TextStyle};
+use oxnote_store::text::TextBase;
 
 use crate::text;
 
@@ -59,6 +60,8 @@ pub struct TextBox {
   pub typing: Option<TextStyle>,
   pub dirty: bool,
   pub last_edit: i64,
+  /// The stored text that `content` was typed into, while it may change without this box being written first.
+  pub base: Option<TextBase>,
 }
 
 impl TextBox {
@@ -75,6 +78,7 @@ impl TextBox {
       typing: None,
       dirty: false,
       last_edit: 0,
+      base: None,
     };
     if !t.content.items.iter().any(|i| matches!(i, TextItem::Paragraph(_))) {
       t.content.items.push(TextItem::Paragraph(Paragraph::default()));
@@ -186,7 +190,7 @@ impl TextBox {
   }
 
   /// Shows `content` (the box's text merged with other devices' edits); caret and selection keep their place in the
-  /// text around them. Call only with nothing unwritten.
+  /// text around them.
   pub fn rebase(&mut self, content: TextContent) {
     let pairs = matching(&tokens(&self.content), &tokens(&content));
     // a position follows the last kept character before it

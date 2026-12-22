@@ -51,7 +51,9 @@ and picked up once they arrive. Format, operations and conflict rules:
 [docs/superpowers/specs/2026-12-04-m2-store-design.md](docs/superpowers/specs/2026-12-04-m2-store-design.md).
 
 The device id comes from `oxnote/device-id` in the config directory (`%APPDATA%`, `~/Library/Application Support`,
-`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`. Snapshots (a cache for faster
+`$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`. `own-logs/` beside it remembers how
+far this installation wrote each notebook: if somebody else continued its log (a copied profile, a restored backup), it
+takes a new id before the next edit. Snapshots (a cache for faster
 opening, never synced) live in `oxnote/snapshots/<notebook>/v4/<device>/` under the cache directory (`%LOCALAPPDATA%`,
 `~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`); `--no-cache` neither reads nor writes them.
 
@@ -138,7 +140,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | unit + integration tests | `crates/*/src`, `crates/*/tests` | `cargo test`, CI on Linux/Windows/macOS and MSRV 1.95 |
 | snapshots of `oxnote probe` on every sample | `crates/oxnote-cli/tests/probe_snapshots.rs` | `cargo test`; review changes with `cargo insta review` |
 | OneNote harness (writers, readers, real OneNote as oracle) | `tools/onenote-harness` | fast tier in CI, OneNote tier on a self-hosted runner |
-| store: OneNote samples round trip, conflict rules, torn/missing segments, unreadable files and cloud placeholders (heal on refresh, edits paused while this device's log is unreadable), sync status, conflict report (`seen`, overwritten, delete won, text merged, Lamport fallback), snapshots, 3-replica random convergence with equal conflict lists | `crates/oxnote-store/tests` | `cargo test` |
+| store: OneNote samples round trip, conflict rules, torn/missing segments, unreadable files and cloud placeholders (heal on refresh, edits paused while this device's log is unreadable), sync status, conflict report (`seen`, overwritten, delete won, text merged, Lamport fallback), snapshots, 3-replica random convergence with equal conflict lists, cloned and restored installations (a new device id before the next write, random histories: `OXNOTE_CLONE_SECS`) | `crates/oxnote-store/tests` | `cargo test` |
 | `oxnote import` then `info`/`probe`/`convert` on the folder equal the OneNote source; `oxnote status` on a folder with a removed asset and a torn segment | `crates/oxnote-cli/tests/store_cli.rs` | `cargo test` |
 | fuzzing the importer, exporters, store log replay, the snapshot cache decoder, the compact stroke decoder, the stroke builder and PDF opening; known crash inputs (`fuzz/regressions/`) import without a panic | `fuzz/`, `crates/oxnote-import-one/tests/fixtures.rs` (`crash_seeds_return_errors`) | weekly in CI (`fuzz.yml`), locally with nightly on Linux/macOS |
 | ink: builder output for synthetic pen, mouse and tap streams (JSON snapshots), lag bound, thinning error bound, index and lasso against brute force | `crates/oxnote-ink/src`, `crates/oxnote-ink/tests` | `cargo test`; `cargo run --release -p oxnote-ink --example erase_bench` (eraser timing), `--example smoothing` (filter comparison) |
@@ -293,8 +295,8 @@ previous page stays visible until the new one is ready, and a page the user alre
   files on the canvas (images, and PDFs as stacked pages; Delete on selected PDF pages hides them with their
   annotations and closes the gap, "Replace PDF..." swaps the selected page's PDF for a newer version, keeping
   annotations on matched pages and inserting new ones), Undo / Redo (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y). Edits are
-  written to the notebook's log at once as this installation's device (`oxnote_store::local::device_id`, shared with
-  the CLI). Strokes reach the canvas incrementally (`add_strokes`, `remove_strokes`, `set_wet`); a new or changed
+  written to the notebook's log at once as this installation's device (`oxnote_store::local::LocalInstallation`,
+  shared with the CLI). Strokes reach the canvas incrementally (`add_strokes`, `remove_strokes`, `set_wet`); a new or changed
   block prepares the page again in the background, and strokes drawn meanwhile are replayed onto it.
 - PDF pages render from tiles that `oxnote-pdf` draws on the background executor (one open file per PDF).
 - `--largest` opens the page with the most ink; `--bench` switches to that page 10 times, animates 300 pan/zoom
@@ -375,7 +377,7 @@ Ctrl+wheel to zoom. Notebook folders can be edited with Pen, Marker, Eraser, Las
 from the browser's pointer events), Undo/Redo (Ctrl+Z, Ctrl+Y), Delete, and "Insert..." for images and PDFs (or drop
 them on the page); Save (Ctrl+S) writes this browser's log and new assets back into the folder where the browser can
 write to folders ("Open folder" through the File System Access API: Chrome, Edge), elsewhere edits stay in the page.
-Each browser is its own device (id in `localStorage`). OneNote files are read-only. The wasm side is
+Each browser is its own device (id and own logs in `localStorage`). OneNote files are read-only. The wasm side is
 `crates/oxnote-web` (a `Viewer` that `web/main.js` drives); decisions in `docs/superpowers/specs/2026-12-04-m8-web-design.md`.
 `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock` (`cargo install wasm-bindgen-cli --version
 <version> --locked`).

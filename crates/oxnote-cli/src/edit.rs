@@ -8,7 +8,7 @@ use oxnote_core::Point;
 use oxnote_editor::{Editor, PdfInsert};
 use uuid::Uuid;
 
-use crate::{device, render, source};
+use crate::{render, source};
 
 fn now_ms() -> i64 {
   SystemTime::now()
@@ -26,8 +26,7 @@ pub fn insert_pdf(notebook: &Path, pdf: &Path, page: &str, at: Point, device: Op
     );
   }
   let bytes = std::fs::read(pdf).with_context(|| format!("reading {}", pdf.display()))?;
-  let device = device::device_id(device)?;
-  let (store, _lock) = source::open_writer(notebook, cache, device)?;
+  let (store, _lock) = source::open_writer(notebook, cache, source::Writer::new(device)?)?;
   let target = render::find_page(&store.index(), page)?.id;
   let mut editor = Editor::new(store);
   editor.tick(now_ms())?;
@@ -40,11 +39,13 @@ pub fn insert_pdf(notebook: &Path, pdf: &Path, page: &str, at: Point, device: Op
       ..Default::default()
     },
   )?;
-  if let Some(mut store) = editor.into_store()?
-    && store.needs_snapshot()
-    && let Err(e) = store.write_snapshot()
-  {
-    eprintln!("warning: writing the snapshot cache: {e}");
+  if let Some(mut store) = editor.into_store()? {
+    if store.needs_snapshot()
+      && let Err(e) = store.write_snapshot()
+    {
+      eprintln!("warning: writing the snapshot cache: {e}");
+    }
+    store.end_session();
   }
   println!(
     "placed {} PDF pages of {} on {:?}",

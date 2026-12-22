@@ -118,6 +118,9 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [] } = {}) {
   await page.waitForTimeout(1000);
 }
 
+// the device id this browser writes as
+const deviceOf = (page) => page.evaluate(() => JSON.parse(localStorage.getItem("oxnote-installation")).device);
+
 // presses Save and returns what it wrote as {path relative to the picked folder: text}, then forgets it
 async function saveAndRead(page) {
   await page.evaluate(() => (document.getElementById("status").textContent = ""));
@@ -583,6 +586,10 @@ server.listen(0, async () => {
     await page.waitForTimeout(500);
     const reopened = await inked(page);
     check(reopened >= after * 0.9, "the saved stroke is there after reopening the folder");
+    const wroteAs = paths[0].split("/")[1];
+    const reopenedAs = await page.evaluate(() => JSON.parse(window.oxnote.viewer().installation()).device);
+    const kept = wroteAs === reopenedAs && wroteAs === (await deviceOf(page));
+    check(kept, `reopening the folder keeps the device id: ${wroteAs} -> ${reopenedAs}`);
     check(reopened > before, `reopened page has more ink than before the stroke (${(reopened * 100).toFixed(2)} %)`);
 
     // Text tool: with a selected stroke on the page, typing, Backspace and Ctrl+Z edit the open text box, never the
@@ -635,6 +642,8 @@ server.listen(0, async () => {
     check(typed > noText, `the typed text is drawn (${pct(noText)} -> ${pct(typed)} % inked)`);
     if (shots) await page.screenshot({ path: path.join(shots, "text.png") });
     const savedText = await saveAndRead(page);
+    const textLogs = Object.keys(savedText).filter((p) => p.startsWith("log/"));
+    check(textLogs.every((p) => p.split("/")[1] === wroteAs), `edits after reopening go to the same log: ${textLogs}`);
     const newLines = (savedText[paths[0]] ?? "").trim().split("\n").slice(savedLines);
     const textLine = newLines.find((l) => l.includes("Hello weäö"));
     const textOp = textLine && JSON.parse(textLine).op.type;
@@ -1008,7 +1017,9 @@ server.listen(0, async () => {
 
     // this browser's own log cannot be read: edits are refused before they start
     const pausedPage = await start(browser, errors);
-    const me = await pausedPage.evaluate(() => localStorage.getItem("oxnote-device"));
+    // the first notebook that can be saved gives this browser its id
+    await pickFolder(pausedPage, notebook);
+    const me = await deviceOf(pausedPage);
     await pickFolder(pausedPage, notebook, {
       extra: [{ path: `log/${me}/00000000.jsonl`, bytes: [123], fail: "not downloaded yet" }],
     });

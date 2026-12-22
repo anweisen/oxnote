@@ -12,8 +12,15 @@ with a device id is read, equal ops count once, different ops with one (device, 
 a problem naming the device; snapshot format 6. Text typed by two installations with one device id merges like that of
 two devices (random Yrs client ids). A segment replaced or cut after it was read is noticed on the next refresh or open
 by a hash of the bytes read, and everything is replayed; an idle refresh opens no file. Opening a 100k-op log (24 MB)
-takes as long as before (about 185 ms), 531 ms with a full copy of every segment. Open: cloned installations take a new
-device id (Task 2).
+takes as long as before (about 185 ms), 531 ms with a full copy of every segment.
+
+Clones are implemented (2026-12-22, Task 2): each installation remembers per notebook how far its own log goes and takes
+a new device id before its next write when somebody else continued it, on desktop, CLI and web. A folder that lacks own
+operations leads to a new id for that copy only, instead of a pause; an unreadable own log still pauses. Text typed
+during a pause stays in the box, merges with what others write and is written when the pause ends. About 29,000 random
+histories of 2 or 3 clones with crashes and restores: nothing lost, all converge. Opening 100k ops from disk 283 ms (284
+before), idle refresh 16 us (15), no file opened. Limits (a clone of a running machine): spec, "What this cannot see".
+Open: review.
 
 Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
 `00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so

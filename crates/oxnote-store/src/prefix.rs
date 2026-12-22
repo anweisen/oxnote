@@ -39,6 +39,12 @@ impl PrefixHash {
     hash
   }
 
+  /// Different for different hashes.
+  pub(crate) fn to_bytes(&self) -> Vec<u8> {
+    let lanes = self.lanes.iter().flat_map(|l| l.to_le_bytes());
+    lanes.chain(self.rest.iter().copied()).collect()
+  }
+
   pub(crate) fn update(&mut self, mut data: &[u8]) {
     if !self.rest.is_empty() {
       let (fill, after) = data.split_at(data.len().min(STRIPE - self.rest.len()));

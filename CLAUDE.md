@@ -28,6 +28,7 @@ Roadmap: `docs/superpowers/roadmap.md` (index of milestones); each milestone and
 | `docs/superpowers/specs/`, `docs/superpowers/plans/` | starting or executing a milestone (`YYYY-MM-DD-mN-<slug>-design.md`, `YYYY-MM-DD-mN-<slug>.md`, linked from the milestone file); `specs/2026-12-04-m2-store-design.md` for anything in `oxnote-store`, the notebook folder format or sync |
 | `docs/superpowers/specs/2026-12-04-m4-editor-design.md` | touching `oxnote-ink` or `oxnote-editor` (stroke building, smoothing measurements, hit testing, undo, text boxes), wet ink or editing in the canvas or desktop |
 | `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md` | touching sync status (`SyncStatus`, `oxnote status`, the desktop and web sync panels), partially synced folders, unreadable files, cloud placeholders, conflict reporting, edits paused while this device's log is unreadable |
+| `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md` | touching the device id, `Installation`, own-log records or the writer lock, conflict copies of segments, device id clashes |
 | `docs/superpowers/specs/2026-12-04-m5-pdf-design.md` | touching `oxnote-pdf`, PDF insert/replace/delete in the editor, PDF annotation layers, rendering PDF pages in the canvas (integration plan) |
 | `testdata/README.md` | adding or fetching OneNote sample files |
 
@@ -74,6 +75,11 @@ Roadmap: `docs/superpowers/roadmap.md` (index of milestones); each milestone and
 
 - (2026-12-22) Breaking changes are allowed, the storage format included, until real oxnote notebooks exist (user): prefer the simple current format over readers for old ones. Test notebooks are imported again. A break still bumps the format number, so old files are refused with a clear message instead of being misread.
 - (2026-12-22) Pen settings (M16-2) are device settings, not notebook data: one `oxnote_editor::Settings` for desktop (`settings.json` beside the device id) and web (`localStorage`), colours stored by preset name. The pressure response is applied once, when a point is made (`Response::factor`, rounded to the stored grid), never at render time. Presets and responses: `docs/superpowers/specs/2026-12-21-m16-canvas-follow-ups-design.md`.
+
+- (2026-12-22) A device id belongs to one installation as long as its log is what that installation wrote (M12-1): stores
+  for writing are opened with an `Installation` (`Store::open_as`), which holds the id, the records of the own logs and the
+  writer lock; call `Store::end_session` after the last edit, or it counts as a crash. `Store::open(device)` is for tests
+  and `--device`. Rules and limits: `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md`.
 
 ## Gotchas
 

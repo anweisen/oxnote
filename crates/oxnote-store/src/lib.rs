@@ -16,6 +16,7 @@ mod cache_codec;
 mod compact;
 mod conflict;
 mod import;
+mod installation;
 pub mod key;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod local;
@@ -32,6 +33,7 @@ pub mod text;
 #[cfg(feature = "fuzzing")]
 pub use cache_codec::fuzz_cache_payload;
 pub use import::{into_ops, into_page_op_batches, ops_for_notebook};
+pub use installation::{Installation, Lock, MemoryInstallation, OwnLog};
 pub use key::{KeyError, key_between, keys_between};
 pub use op::{Envelope, Op, OrderKey, Patch};
 pub use segment::{ParsedSegment, parse_segment};

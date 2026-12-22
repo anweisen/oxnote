@@ -8,7 +8,7 @@ use std::io;
 use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, Notebook, NotebookIndex, PageId, Point};
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
-use oxnote_store::{MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path};
+use oxnote_store::{MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path};
 use serde::Serialize;
 
 /// Bytes of assets read on demand that stay in memory; the least recently read beyond it are dropped (and read again
@@ -231,8 +231,10 @@ impl Storage for PageStorage {
 }
 
 pub struct Opened {
-  /// Writable for a notebook folder (as `device`), read-only for OneNote files.
+  /// Writable for a notebook folder, read-only for OneNote files.
   pub editor: Editor<PageStorage>,
+  /// Who edits to a notebook folder are written as.
+  installation: MemoryInstallation,
   /// The importer's assets for OneNote files; a notebook folder's come from its store.
   imported: Option<Box<dyn AssetSource>>,
   pub warnings: Vec<String>,
@@ -336,6 +338,28 @@ impl Opened {
     }
   }
 
+  /// The installation as the browser should remember it (`stored`: what it remembers now, which another tab may have
+  /// changed) before this notebook's log is written back: up to where the log in the folder goes, with a session that
+  /// writes on from there. If the page dies while it writes, the rest of the log still counts as its own.
+  pub fn remembered(&self, stored: &str) -> Option<String> {
+    let store = self.editor.store()?;
+    Some(
+      self
+        .installation
+        .merged_json(stored, store.notebook_id(), store.device()),
+    )
+  }
+
+  /// [`Opened::remembered`] after writing back, up to the end of the log if all of it is in the folder.
+  pub fn remembered_after_saving(&mut self, stored: &str) -> Option<String> {
+    let logs = format!("{}log/", self.root);
+    let unsaved = self.changed_files().iter().any(|p| p.starts_with(&logs));
+    if !unsaved && let Some(store) = self.editor.store_mut() {
+      store.end_session();
+    }
+    self.remembered(stored)
+  }
+
   /// What is missing, unreadable or merged in a notebook folder; `None` for OneNote files, which have no folder to
   /// sync. Files the browser could not read are listed even where the store never looks.
   pub fn sync_status(&self) -> Option<SyncStatus> {
@@ -426,12 +450,12 @@ pub enum Inserted {
 
 /// An oxnote notebook folder if an `oxnote.json` is among the files (its folder is the notebook's root), else OneNote
 /// files for the importer. Paths use `/`, as browsers report them (`webkitRelativePath`). Edits to a notebook folder
-/// are written as `device`. `unreadable`: files the browser could not read, with the error (path, error). `lazy`:
+/// are written as `installation`, which may take a new device id here. `unreadable`: files the browser could not read, with the error (path, error). `lazy`:
 /// assets of a notebook folder by size (path, size), read when needed ([`Opened::asset_fetch`]).
 pub fn open_files(
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,
-  device: uuid::Uuid,
+  installation: &MemoryInstallation,
   lazy: Vec<(String, u64)>,
 ) -> Result<Opened, String> {
   if files.is_empty() && unreadable.is_empty() && lazy.is_empty() {
@@ -466,8 +490,11 @@ pub fn open_files(
         baseline.insert(rel.to_string(), size as usize);
       }
     }
-    let store = Store::open(storage, device).map_err(|e| e.to_string())?;
+    let mut store = Store::open_as(storage, None, installation.clone()).map_err(|e| e.to_string())?;
+    // edits reach the folder only when saved: until then its log ends here
+    store.end_session();
     return Ok(Opened {
+      installation: installation.clone(),
       warnings: store.warnings().iter().map(ToString::to_string).collect(),
       editor: Editor::new(store),
       imported: None,
@@ -486,6 +513,7 @@ pub fn open_files(
     .collect();
   warnings.extend(import.warnings.iter().map(ToString::to_string));
   Ok(Opened {
+    installation: installation.clone(),
     editor: Editor::without_store_owned(import.notebook),
     warnings,
     imported: Some(Box::new(import.assets)),
@@ -586,9 +614,9 @@ mod tests {
   #[test]
   fn tree_from_index_matches_tree() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let mut imported = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut imported = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut folder = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut folder = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     for opened in [&mut imported, &mut folder] {
       let from_index = tree_from_index(&opened.editor.index());
       assert!(!from_index.1.is_empty());
@@ -623,7 +651,7 @@ mod tests {
   #[test]
   fn onenote_folder_opens_through_the_importer() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     let native = oxnote_import_one::import_path(&testdata("onenote-rs/New Section Group")).unwrap();
     let mut opened = opened;
     let nb = opened.editor.materialize().unwrap();
@@ -656,10 +684,127 @@ mod tests {
     (files, import.notebook)
   }
 
+  fn installation() -> MemoryInstallation {
+    MemoryInstallation::new(DEVICE)
+  }
+
+  /// A browser: what the page keeps in `localStorage`, and the picked folder.
+  #[derive(Clone, Default)]
+  struct Browser {
+    stored: String,
+    folder: BTreeMap<String, Vec<u8>>,
+  }
+
+  impl Browser {
+    fn open(&mut self) -> (Opened, uuid::Uuid) {
+      let me = MemoryInstallation::default();
+      me.load_json(&self.stored);
+      let files = self.folder.clone().into_iter().collect();
+      let mut opened = open_files(files, Vec::new(), &me, Vec::new()).unwrap();
+      self.stored = me.to_json();
+      let page = opened.editor.materialize().unwrap().pages().next().unwrap().id;
+      opened.editor.open_page(page).unwrap();
+      let device = opened.editor.store().unwrap().device();
+      (opened, device)
+    }
+
+    /// Writes back as the page does; `dies` before it remembers the end.
+    fn save(&mut self, opened: &mut Opened, dies: bool) {
+      self.stored = opened.remembered(&self.stored).unwrap();
+      for path in opened.changed_files() {
+        let bytes = opened.file(&path).unwrap();
+        opened.mark_saved(&path, bytes.len());
+        self.folder.insert(path, bytes);
+      }
+      if !dies {
+        self.stored = opened.remembered_after_saving(&self.stored).unwrap();
+      }
+    }
+
+    fn devices(&self) -> usize {
+      let logs = self.folder.keys().filter_map(|p| p.split_once("/log/"));
+      let devices: std::collections::BTreeSet<_> = logs.filter_map(|(_, l)| l.split('/').next()).collect();
+      devices.len()
+    }
+  }
+
+  #[test]
+  fn reopening_a_folder_keeps_the_device_id() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, first) = me.open();
+    let strokes = |o: &Opened| o.editor.index().pages().map(|p| p.counts.strokes).sum::<usize>();
+    let before = strokes(&opened);
+    for (i, how) in [
+      "saved",
+      "not saved",
+      "died while saving",
+      "saved twice",
+      "saved in part",
+    ]
+    .iter()
+    .enumerate()
+    {
+      let y = 20.0 * i as f32;
+      stroke(&mut opened.editor, y);
+      match *how {
+        "saved" => me.save(&mut opened, false),
+        "not saved" => {}
+        "died while saving" => me.save(&mut opened, true),
+        "saved twice" => {
+          me.save(&mut opened, false);
+          stroke(&mut opened.editor, y + 5.0);
+          me.save(&mut opened, false);
+        }
+        _ => {
+          // a stroke while the page writes stays unsaved
+          me.stored = opened.remembered(&me.stored).unwrap();
+          let path = opened.changed_files().remove(0);
+          let bytes = opened.file(&path).unwrap();
+          stroke(&mut opened.editor, y + 5.0);
+          opened.mark_saved(&path, bytes.len());
+          me.folder.insert(path, bytes);
+          me.stored = opened.remembered_after_saving(&me.stored).unwrap();
+        }
+      }
+      let device;
+      (opened, device) = me.open();
+      assert_eq!(device, first, "{how}");
+    }
+    assert_eq!(me.devices(), 2, "the importer's and this browser's");
+    // 1 saved, 1 saved while dying, 2 saved, 1 of 2 saved
+    assert_eq!(strokes(&opened) - before, 5);
+  }
+
+  #[test]
+  fn a_copied_browser_profile_takes_a_new_device_id() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, first) = me.open();
+    stroke(&mut opened.editor, 10.0);
+    me.save(&mut opened, false);
+    let mut clone = me.clone();
+    let (mut theirs, device) = clone.open();
+    assert_eq!(device, first);
+    stroke(&mut theirs.editor, 40.0);
+    clone.save(&mut theirs, false);
+    // the sync client brings the clone's longer log
+    me.folder = clone.folder.clone();
+    let (mut opened, new) = me.open();
+    assert_ne!(new, first);
+    stroke(&mut opened.editor, 70.0);
+    me.save(&mut opened, false);
+    assert_eq!((me.open().1, me.devices()), (new, 3));
+  }
+
   #[test]
   fn notebook_folder_opens_as_a_store_wherever_it_sits() {
     let (files, original) = notebook_folder("picked/Notes.oxnote/");
-    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     assert_eq!(opened.editor.materialize().unwrap(), original);
     let hash = &original.assets.values().next().unwrap().hash;
     assert!(opened.assets().asset_bytes(hash).is_some());
@@ -669,7 +814,7 @@ mod tests {
   #[test]
   fn edits_show_up_as_changed_files_to_save() {
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     let page = original.pages().next().unwrap().id;
     let ed = &mut opened.editor;
     ed.open_page(page).unwrap();
@@ -733,7 +878,7 @@ mod tests {
 
   fn opened_notebook() -> Opened {
     let (files, original) = notebook_folder("Notes.oxnote/");
-    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     opened.editor.open_page(original.pages().next().unwrap().id).unwrap();
     opened
   }
@@ -826,7 +971,7 @@ mod tests {
   #[test]
   fn inserting_into_onenote_import_is_read_only() {
     let files = folder(&testdata("onenote-rs/New Section Group"), "New Section Group/");
-    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     let page = opened.editor.index().pages().next().unwrap().id;
     opened.editor.open_page(page).unwrap();
     let err = opened
@@ -849,7 +994,7 @@ mod tests {
     let (mut files, _) = notebook_folder("Notes.oxnote/");
     let at = files.iter().position(|(p, _)| p.contains("/assets/")).unwrap();
     let (gone, _) = files.remove(at);
-    let opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     let status = opened.sync_status().unwrap();
     assert_eq!(status.problems(), 1, "{:?}", status.lines());
     assert_eq!(status.summary(), "1 sync problem");
@@ -880,7 +1025,7 @@ mod tests {
       (format!("picked/Notes.oxnote/{asset}"), "not downloaded".to_string()),
       ("picked/elsewhere.txt".to_string(), "locked".to_string()),
     ];
-    let opened = open_files(files, unreadable, DEVICE, Vec::new()).unwrap();
+    let opened = open_files(files, unreadable, &installation(), Vec::new()).unwrap();
     let status = opened.sync_status().unwrap();
     let paths: Vec<_> = status.unreadable.iter().map(|u| u.path.as_str()).collect();
     let segment = format!("log/{other}/00000000.jsonl");
@@ -927,7 +1072,7 @@ mod tests {
     ];
     files.push((copies[0].clone(), title(9000, "one")));
     files.push((copies[1].clone(), title(9000, "two")));
-    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    let mut opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
     assert_ne!(opened.editor.meta().name, original.name);
     let lines = problem_lines(&opened.sync_status().unwrap());
     assert!(
@@ -935,9 +1080,8 @@ mod tests {
       "{lines:?}"
     );
     assert!(opened.edit_refusal().is_none());
-    // edits of this browser continue above the copies, in a file of its own
-    let at = opened.editor.store().unwrap().sync_status().devices[0].last_seq;
-    assert_eq!(at, Some(9000));
+    // somebody else wrote as this browser: it goes on under an id of its own
+    assert_ne!(opened.editor.store().unwrap().device(), DEVICE);
     let op = oxnote_store::Op::SetNotebook {
       name: Some("three".into()),
       color: None,
@@ -952,7 +1096,7 @@ mod tests {
   fn edits_pause_while_this_devices_log_is_unreadable() {
     let (files, original) = notebook_folder("Notes.oxnote/");
     let own = format!("Notes.oxnote/log/{DEVICE}/00000000.jsonl");
-    let mut opened = open_files(files, vec![(own, "not downloaded".into())], DEVICE, Vec::new()).unwrap();
+    let mut opened = open_files(files, vec![(own, "not downloaded".into())], &installation(), Vec::new()).unwrap();
     assert_eq!(
       opened.edit_refusal().as_deref(),
       Some("this device's log cannot be read right now, edits are paused until it can")
@@ -981,7 +1125,7 @@ mod tests {
     let opened = open_files(
       files,
       vec![("New Section Group/x.one".into(), "locked".into())],
-      DEVICE,
+      &installation(),
       Vec::new(),
     )
     .unwrap();
@@ -1011,7 +1155,7 @@ mod tests {
     let (files, original) = notebook_folder("Notes.oxnote/");
     let (files, assets) = split_assets(files);
     assert!(!assets.is_empty());
-    let mut opened = open_files(files.clone(), Vec::new(), DEVICE, sizes(&assets)).unwrap();
+    let mut opened = open_files(files.clone(), Vec::new(), &installation(), sizes(&assets)).unwrap();
     let status = opened.sync_status().unwrap();
     assert_eq!(status.problems(), 0, "{:?}", status.lines());
     let storage = || opened.editor.store().unwrap().storage();
@@ -1030,7 +1174,7 @@ mod tests {
     // a size that does not match is reported, an asset not listed at all is missing
     let mut wrong = sizes(&assets);
     wrong[0].1 -= 1;
-    let short = open_files(files.clone(), Vec::new(), DEVICE, wrong).unwrap();
+    let short = open_files(files.clone(), Vec::new(), &installation(), wrong).unwrap();
     let lines = problem_lines(&short.sync_status().unwrap());
     assert_eq!(
       lines,
@@ -1040,7 +1184,7 @@ mod tests {
         bytes.len()
       )]
     );
-    let none = open_files(files.clone(), Vec::new(), DEVICE, Vec::new()).unwrap();
+    let none = open_files(files.clone(), Vec::new(), &installation(), Vec::new()).unwrap();
     assert_eq!(
       problem_lines(&none.sync_status().unwrap()),
       [format!("asset {rel}: missing")]
@@ -1071,7 +1215,7 @@ mod tests {
     let mut opened = {
       let mut lazy = sizes(&assets);
       lazy.extend((1..=3).map(|i| (big(i).0, 12 << 20)));
-      let mut o = open_files(files, Vec::new(), DEVICE, lazy).unwrap();
+      let mut o = open_files(files, Vec::new(), &installation(), lazy).unwrap();
       o.editor.open_page(original.pages().next().unwrap().id).unwrap();
       o.insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 50.0)
         .unwrap();
@@ -1112,7 +1256,7 @@ mod tests {
       .map(|(p, b)| (format!("Notes.oxnote/{p}"), b.clone()))
       .collect();
     let (files, assets) = split_assets(files);
-    let mut opened = open_files(files.clone(), Vec::new(), DEVICE, sizes(&assets)).unwrap();
+    let mut opened = open_files(files.clone(), Vec::new(), &installation(), sizes(&assets)).unwrap();
     let doc = opened.editor.meta().documents[0].clone();
     let hash = opened.editor.meta().assets[&doc.asset].hash;
     let path = format!("Notes.oxnote/{}", oxnote_store::asset_path(&hash));
@@ -1127,7 +1271,7 @@ mod tests {
       AssetFetch::Missing
     ));
     // the browser could not read it after all: missing from now on, and reported
-    let mut again = open_files(files, Vec::new(), DEVICE, sizes(&assets)).unwrap();
+    let mut again = open_files(files, Vec::new(), &installation(), sizes(&assets)).unwrap();
     again.asset_unavailable(&path, "not downloaded");
     assert!(matches!(again.asset_fetch(&hash), AssetFetch::Missing));
     let rel = path.strip_prefix("Notes.oxnote/").unwrap();
@@ -1139,12 +1283,12 @@ mod tests {
 
   #[test]
   fn nothing_readable_is_an_error() {
-    assert!(open_files(Vec::new(), Vec::new(), DEVICE, Vec::new()).is_err());
+    assert!(open_files(Vec::new(), Vec::new(), &installation(), Vec::new()).is_err());
     assert!(
       open_files(
         vec![("notes.txt".into(), b"hi".to_vec())],
         Vec::new(),
-        DEVICE,
+        &installation(),
         Vec::new()
       )
       .is_err()

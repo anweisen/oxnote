@@ -665,6 +665,299 @@ fn two_installations_with_one_device_id_both_keep_their_text() {
   );
 }
 
+/// Cannot read the paths that start with `away`.
+#[derive(Clone, Default)]
+struct Away {
+  inner: MemoryStorage,
+  away: Option<String>,
+}
+
+impl Away {
+  fn check(&self, path: &str) -> std::io::Result<()> {
+    match self.away.as_ref().is_some_and(|a| path.starts_with(a.as_str())) {
+      true => Err(std::io::Error::other("not downloaded")),
+      false => Ok(()),
+    }
+  }
+}
+
+impl Storage for Away {
+  fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> std::io::Result<Option<Vec<u8>>> {
+    self.check(path)?;
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> std::io::Result<Option<u64>> {
+    self.check(path)?;
+    self.inner.len(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.check(path)?;
+    self.inner.append(path, data)
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> std::io::Result<()> {
+    self.inner.remove(path)
+  }
+}
+
+/// Appends fail while `fail` is set, though they reach the log if `lands`.
+struct Failing {
+  inner: MemoryStorage,
+  fail: bool,
+  lands: bool,
+}
+
+impl Failing {
+  fn new(inner: MemoryStorage) -> Self {
+    Self {
+      inner,
+      fail: false,
+      lands: false,
+    }
+  }
+}
+
+impl Storage for Failing {
+  fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+    self.inner.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> std::io::Result<Option<Vec<u8>>> {
+    self.inner.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> std::io::Result<Option<u64>> {
+    self.inner.len(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    if self.fail && !self.lands {
+      return Err(std::io::Error::other("disk full"));
+    }
+    self.inner.append(path, data)?;
+    match self.fail {
+      true => Err(std::io::Error::other("sync failed")),
+      false => Ok(()),
+    }
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
+    self.inner.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> std::io::Result<()> {
+    self.inner.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> std::io::Result<()> {
+    self.inner.remove(path)
+  }
+}
+
+fn plain<S: Storage>(ed: &Editor<S>, block: BlockId) -> String {
+  match &ed.block(block).unwrap().content {
+    BlockContent::Text(t) => t.plain_text(),
+    _ => panic!(),
+  }
+}
+
+/// Copies the log of `device` into `to`.
+fn deliver(from: &Editor<MemoryStorage>, device: Uuid, to: &mut MemoryStorage) {
+  for (path, data) in from.store().unwrap().storage().files() {
+    if path.starts_with(&format!("log/{device}/")) {
+      to.put(path, data.clone());
+    }
+  }
+}
+
+#[test]
+fn text_typed_while_the_own_log_is_away_is_kept_and_written_when_it_is_back() {
+  // `late`: the other device's edit sorts before one of ours, so all logs are read again while ours is away
+  for late in [false, true] {
+    let (a, mut b, block) = two_devices_with_a_box();
+    let other = b.store().unwrap().device();
+    let page = a.page_id().unwrap();
+    let storage = Away {
+      inner: a.store().unwrap().storage().clone(),
+      away: None,
+    };
+    let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
+    ed.open_page(page).unwrap();
+    ed.set_tool(Tool::Text).unwrap();
+    ed.tick(1000).unwrap();
+    if late {
+      for x in [300.0, 400.0, 500.0] {
+        ed.text_click(Point::new(x, 300.0)).unwrap();
+        ed.text_insert("elsewhere").unwrap();
+        ed.text_blur().unwrap();
+      }
+    }
+    ed.text_click(Point::new(30.0, 30.0)).unwrap();
+    ed.text_move(Motion::End, false).unwrap();
+    ed.text_insert(" typed").unwrap();
+    ed.store_mut().unwrap().storage_mut().away = Some(format!("log/{DEVICE}/"));
+    ed.refresh().unwrap();
+    assert!(!ed.store().unwrap().writable());
+
+    b.text_click(Point::new(30.0, 30.0)).unwrap();
+    b.text_set_caret(TextPos::new(0, 0), false).unwrap();
+    b.text_insert("B: ").unwrap();
+    b.text_blur().unwrap();
+    deliver(&b, other, &mut ed.store_mut().unwrap().storage_mut().inner);
+    assert!(ed.refresh().unwrap() > 0, "{late}");
+    let shown = |ed: &Editor<Away>| plain(ed, block);
+    let written = |ed: &Editor<Away>| match ed.store().unwrap().block(block).unwrap().unwrap().block.content {
+      BlockContent::Text(t) => t.plain_text(),
+      _ => panic!(),
+    };
+    let expected = if late { "shared typed" } else { "B: shared typed" };
+    assert_eq!(
+      shown(&ed),
+      expected,
+      "what others write shows as soon as it can, {late}"
+    );
+    ed.text_insert(" more").unwrap();
+    assert!(ed.tick(60_000).is_err(), "still not written, {late}");
+    ed.refresh().unwrap();
+    assert_eq!(shown(&ed), format!("{expected} more"), "{late}");
+
+    ed.store_mut().unwrap().storage_mut().away = None;
+    ed.refresh().unwrap();
+    assert!(ed.store().unwrap().writable());
+    assert_eq!(
+      written(&ed),
+      "B: shared typed more",
+      "written without another key, {late}"
+    );
+    ed.text_insert("!").unwrap();
+    ed.text_blur().unwrap();
+    assert_eq!(written(&ed), "B: shared typed more!", "{late}");
+    let reopened = Store::open(ed.store().unwrap().storage().inner.clone(), DEVICE).unwrap();
+    assert_eq!(reopened.notebook(), ed.notebook());
+    assert!(ed.undo().unwrap());
+    assert_eq!(written(&ed), "B: shared typed more", "{late}");
+    assert!(ed.undo().unwrap());
+    assert_eq!(written(&ed), "B: shared", "{late}");
+  }
+}
+
+/// The write fails, reached the log or not, and another device's edit arrives with it before the next try.
+#[test]
+fn text_whose_write_failed_is_neither_lost_nor_doubled() {
+  for landed in [false, true] {
+    for more in ["", " more"] {
+      let (a, mut b, block) = two_devices_with_a_box();
+      let other = b.store().unwrap().device();
+      let mut inner = a.store().unwrap().storage().clone();
+      // B's edit is older than one of ours: reading it replays every log
+      b.text_click(Point::new(30.0, 30.0)).unwrap();
+      b.text_set_caret(TextPos::new(0, 0), false).unwrap();
+      b.text_insert("B: ").unwrap();
+      b.text_blur().unwrap();
+      let page = a.page_id().unwrap();
+      let mut ed = Editor::new(Store::open(Failing::new(std::mem::take(&mut inner)), DEVICE).unwrap());
+      ed.open_page(page).unwrap();
+      ed.set_tool(Tool::Text).unwrap();
+      ed.tick(1000).unwrap();
+      ed.text_click(Point::new(300.0, 300.0)).unwrap();
+      ed.text_insert("elsewhere").unwrap();
+      ed.text_blur().unwrap();
+      ed.text_click(Point::new(30.0, 30.0)).unwrap();
+      ed.text_move(Motion::End, false).unwrap();
+      ed.text_insert(" typed").unwrap();
+      let storage = ed.store_mut().unwrap().storage_mut();
+      (storage.fail, storage.lands) = (true, landed);
+      assert!(ed.tick(60_000).is_err());
+      deliver(&b, other, &mut ed.store_mut().unwrap().storage_mut().inner);
+      if !more.is_empty() {
+        ed.text_insert(more).unwrap();
+      }
+      ed.store_mut().unwrap().storage_mut().fail = false;
+      ed.refresh().unwrap();
+      ed.text_blur().unwrap();
+      assert_eq!(plain(&ed, block), format!("B: shared typed{more}"), "{landed} {more:?}");
+      let reopened = Store::open(ed.store().unwrap().storage().inner.clone(), DEVICE).unwrap();
+      assert_eq!(reopened.notebook(), ed.notebook());
+    }
+  }
+}
+
+#[test]
+fn a_new_device_id_keeps_the_open_text_box_and_undo() {
+  // `older`: the folder is replaced by one from before the box, else a clone continued the log
+  for older in [false, true] {
+    let (a, _, block) = two_devices_with_a_box();
+    let page = a.page_id().unwrap();
+    let mut folder = a.store().unwrap().storage().clone();
+    let me = oxnote_store::MemoryInstallation::new(DEVICE);
+    // what the installation wrote is known only from its own sessions
+    let other = Uuid::from_u128(0xeeee);
+    let old = format!("log/{DEVICE}/00000000.jsonl");
+    let renamed = folder.files()[&old].clone();
+    folder.delete(&old);
+    folder.put(&old.replace(&DEVICE.to_string(), &other.to_string()), renamed);
+    let before = folder.clone();
+    let open = |folder: MemoryStorage, me: &oxnote_store::MemoryInstallation| {
+      let store = Store::open_as(folder, None::<MemoryStorage>, me.clone()).unwrap();
+      let mut ed = Editor::new(store);
+      ed.open_page(page).unwrap();
+      ed.set_tool(Tool::Text).unwrap();
+      ed.tick(1000).unwrap();
+      ed
+    };
+    let mut ed = open(folder.clone(), &me);
+    let clone = oxnote_store::MemoryInstallation::default();
+    clone.load_json(&me.to_json());
+    ed.text_click(Point::new(300.0, 300.0)).unwrap();
+    ed.text_insert("mine").unwrap();
+    ed.text_blur().unwrap();
+    ed.text_click(Point::new(300.0, 300.0)).unwrap();
+    ed.text_move(Motion::End, false).unwrap();
+    ed.text_insert(" typed").unwrap();
+    if older {
+      *ed.store_mut().unwrap().storage_mut() = before;
+    } else {
+      let mut theirs = open(ed.store().unwrap().storage().clone(), &clone);
+      theirs.text_click(Point::new(30.0, 30.0)).unwrap();
+      theirs.text_move(Motion::End, false).unwrap();
+      theirs.text_insert(" by the clone").unwrap();
+      theirs.text_blur().unwrap();
+      let device = theirs.store().unwrap().device();
+      deliver(&theirs, device, ed.store_mut().unwrap().storage_mut());
+    }
+    ed.refresh().unwrap();
+    ed.text_insert(" on").unwrap();
+    ed.text_blur().unwrap();
+    assert_ne!(ed.store().unwrap().device(), DEVICE, "{older}");
+    let text = |ed: &Editor<MemoryStorage>| {
+      let page = ed.page().unwrap();
+      // a redo creates the box again, with another id
+      let mine = page.blocks.iter().find(|b| b.id != block);
+      mine.map(|b| match &b.content {
+        BlockContent::Text(t) => t.plain_text(),
+        _ => panic!(),
+      })
+    };
+    assert_eq!(text(&ed).as_deref(), Some("mine typed on"), "{older}");
+    assert!(ed.undo().unwrap());
+    assert_eq!(text(&ed).as_deref(), Some("mine typed"), "{older}");
+    while ed.undo().unwrap() {}
+    assert_eq!(text(&ed), None, "{older}");
+    assert!(ed.redo().unwrap());
+    assert_eq!(text(&ed).as_deref(), Some("mine"), "{older}");
+    let reopened = Store::open(ed.store().unwrap().storage().clone(), DEVICE).unwrap();
+    assert_eq!(reopened.notebook(), ed.notebook(), "{older}");
+  }
+}
+
 /// The append reaches disk but the caller gets an error, e.g. on sync.
 struct FailedSync {
   inner: MemoryStorage,

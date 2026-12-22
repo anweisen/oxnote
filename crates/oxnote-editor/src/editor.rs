@@ -557,11 +557,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Read what other devices wrote; returns the number of new operations. The page is reloaded, and a text box or
   /// selection whose block disappeared is dropped. The open text box writes its pending edits first and then shows
-  /// the merged text, so typing on never overwrites what other devices wrote.
+  /// the merged text, so typing on never overwrites what other devices wrote. While they cannot be written (edits are
+  /// paused, [`Store::writable`]) they stay in the box, on top of what others wrote, until a refresh ends the pause.
   pub fn refresh(&mut self) -> Result<usize, EditorError> {
-    if self.text.as_ref().is_some_and(|t| t.stored && t.dirty) {
-      self.commit_text(false)?;
+    let unwritten = |ed: &Self| ed.text.as_ref().is_some_and(|t| t.stored && t.dirty);
+    // twice: the first try may fail after it reached the log, which the second one notices
+    if unwritten(self) && self.commit_text(false).is_err() {
+      let _ = self.commit_text(false);
     }
+    self.note_text_base()?;
     let n = match &mut self.source {
       Source::Store(s) => s.refresh()?,
       Source::ReadOnly { .. } => 0,
@@ -575,10 +579,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let id = t.block;
         let content = self.any_block(id).map(|b| b.into_owned().block.content);
         match content {
+          // not deleted: the log that created it is away, or this is an older copy of the folder
+          None if (t.dirty || !self.store_writable()) && !self.is_deleted(id) => {}
           None => self.text = None,
+          Some(BlockContent::Text(_)) if t.dirty => self.rebase_typed(id)?,
           Some(BlockContent::Text(merged)) if merged != t.content => {
             if let Some(t) = &mut self.text {
               t.rebase(merged);
+              t.base = None;
             }
             self.delta.changed_blocks.push(id);
           }
@@ -592,7 +600,47 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       self.prune_selection();
     }
+    if unwritten(self) && self.store_writable() {
+      self.commit_text(false)?;
+    }
     Ok(n)
+  }
+
+  fn store_writable(&self) -> bool {
+    self.store().is_some_and(Store::writable)
+  }
+
+  fn is_deleted(&self, block: BlockId) -> bool {
+    self.meta().deleted.contains(&block.0)
+  }
+
+  /// Remembers what the open text box was typed into, before the store reads more. Kept until it is written.
+  fn note_text_base(&mut self) -> Result<(), EditorError> {
+    if let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source)
+      && t.stored
+      && !(t.dirty && t.base.is_some())
+      && let Some(base) = s.text_base(t.block, None)?
+    {
+      t.base = Some(base);
+    }
+    Ok(())
+  }
+
+  /// Puts what was typed into the open text box and not written yet on top of what the block holds now.
+  fn rebase_typed(&mut self, id: BlockId) -> Result<(), EditorError> {
+    let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source) else {
+      return Ok(());
+    };
+    if let Some(base) = &t.base
+      && let Some(merged) = s.rebase_text(id, base, &t.content)?
+    {
+      if merged.content != t.content {
+        t.rebase(merged.content.clone());
+        self.delta.changed_blocks.push(id);
+      }
+      t.base = Some(merged);
+    }
+    Ok(())
   }
 
   fn invalidate(&mut self, index: bool) {
@@ -1982,12 +2030,23 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
     let Some(t) = &self.text else { return Ok(()) };
-    let id = t.block;
+    let (id, dirty) = (t.block, t.dirty);
+    if dirty {
+      self.note_text_base()?;
+    }
     // Both the no-op check and the Yrs update must use the persisted text and client clock.
     if let Some(store) = self.store_mut() {
       store.reconcile_append()?;
     }
     let cur = self.placed(id);
+    // reading the log again may have brought more than what was written here
+    if dirty
+      && let Some(BlockContent::Text(now)) = cur.as_ref().map(|c| &c.block.content)
+      && let Some(base) = self.text.as_ref().and_then(|t| t.base.as_ref())
+      && base.content != *now
+    {
+      self.rebase_typed(id)?;
+    }
     if let Some(change) = self.failed_text.take()
       && matches!(&*change, Change::Block { id: failed, to, .. } if *failed == id && *to == cur)
       && let Some(t) = &mut self.text
@@ -2005,13 +2064,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let Some(t) = &self.text else { return Ok(()) };
     let (id, page) = (t.block, t.page);
-    if t.stored && cur.is_none() {
+    if t.stored && cur.is_none() && t.dirty && !self.is_deleted(id) {
+      // lost with an older copy of the folder: written as a new box
+      if let Some(t) = &mut self.text {
+        t.stored = false;
+      }
+    } else if t.stored && cur.is_none() {
       // deleted by another device meanwhile
       self.text = None;
       self.delta.changed_blocks.push(id);
       self.selection_rect = None;
       return Ok(());
     }
+    let Some(t) = &self.text else { return Ok(()) };
     if t.dirty || (closing && t.is_empty()) {
       let to = match closing && t.is_empty() {
         true => None,
@@ -2036,16 +2101,26 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }),
       };
       if cur != to {
-        self.commit(vec![Change::Block {
+        let written = self.commit(vec![Change::Block {
           id,
           page,
           from: cur,
           to: to.clone(),
-        }])?;
+        }]);
+        if let Err(e) = written {
+          if !matches!(e, EditorError::Store(StoreError::OwnLogUnreadable))
+            && let (Some(t), Source::Store(s)) = (&mut self.text, &mut self.source)
+            && t.stored
+          {
+            t.base = s.text_base(id, Some(&t.content)).ok().flatten();
+          }
+          return Err(e);
+        }
       }
       if let Some(t) = &mut self.text {
         t.stored = to.is_some();
         t.dirty = false;
+        t.base = None;
       }
     }
     if closing {

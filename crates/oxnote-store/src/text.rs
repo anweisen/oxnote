@@ -245,7 +245,65 @@ pub(crate) struct BlockText {
   generation: Option<u32>,
 }
 
+/// A block's text while an edit of it cannot be written, with that edit in it: merging it with what the block holds
+/// later adds nothing twice ([`crate::Store::rebase_text`]).
+#[derive(Clone, Debug)]
+pub struct TextBase {
+  pub content: TextContent,
+  docs: TextDocs,
+}
+
 impl TextDocs {
+  /// `block` alone, whose text is `content`.
+  fn only(&self, block: BlockId) -> Self {
+    Self {
+      docs: self.docs.get(&block).map(|d| (block, d.clone())).into_iter().collect(),
+      generations: self.generations.get(&block).map(|g| (block, *g)).into_iter().collect(),
+    }
+  }
+
+  /// The text of `block`, now `content`, with the update `edit` that may or may not be in it.
+  pub(crate) fn base(&self, block: BlockId, content: &TextContent, edit: Option<&[u8]>) -> TextBase {
+    let mut docs = self.only(block);
+    let edited = edit.and_then(|e| docs.apply(block, content, e));
+    TextBase {
+      content: edited.unwrap_or_else(|| content.clone()),
+      docs,
+    }
+  }
+
+  /// `typed`, an edit of `base`, merged with the text of `block`, now `content`. `None` if they cannot merge: other
+  /// items than paragraphs, or the text was replaced as a whole.
+  pub(crate) fn rebase(
+    &self,
+    block: BlockId,
+    content: &TextContent,
+    base: &TextBase,
+    typed: &TextContent,
+  ) -> Option<TextBase> {
+    let generation = |docs: &Self| docs.generations.get(&block).copied().unwrap_or(0);
+    let current = generation(self);
+    if current != generation(&base.docs) {
+      return None;
+    }
+    let mut ours = base.docs.clone();
+    if let Some(update) = ours.update(block, &base.content, typed, random_client()) {
+      ours.apply(block, &base.content, &update)?;
+    } else if base.content != *typed {
+      return None;
+    }
+    let ours = match ours.docs.get(&block) {
+      Some(d) => d.saved(),
+      None => TextDoc::base(block, current, &base.content)?.saved(),
+    };
+    let mut docs = self.only(block);
+    let mut merged = content.clone();
+    for update in std::iter::once(&ours.state).chain(&ours.updates) {
+      merged = docs.apply(block, &merged, update)?;
+    }
+    Some(TextBase { content: merged, docs })
+  }
+
   pub fn is_empty(&self) -> bool {
     self.docs.is_empty() && self.generations.is_empty()
   }

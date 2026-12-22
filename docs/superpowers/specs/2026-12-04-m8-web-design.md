@@ -14,7 +14,7 @@ and PDFs can be inserted (the Insert button or a drop on the page). Saving write
 segments and new assets, compared with the sizes last saved) back through the File System Access API into the
 folder the open notebook was picked from; a notebook opened any other way (dropped, file inputs) and browsers without
 the API keep edits in the page. Each browser has its own device id (`localStorage`), so its log never collides with
-another device's. Not in the web app yet: PDF replace.
+another device's; it also remembers how far its logs go, and a copied profile takes a new id (M12). Not in the web app yet: PDF replace.
 
 ## Decisions
 
@@ -89,8 +89,11 @@ impl Viewer {
   pub async fn create(canvas: HtmlCanvasElement, webgl: bool) -> Result<Viewer, JsValue>; // WebGPU, or WebGL2
   pub fn backend(&self) -> String;                                           // for the status line
   pub fn add_file(&mut self, path: String, bytes: Vec<u8>);                  // one per picked file
-  pub fn set_device(&mut self, id: &str) -> Result<(), JsValue>;             // this browser's device id
+  pub fn set_installation(&mut self, stored: &str);                          // device id and own logs (localStorage)
   pub fn open(&mut self) -> Result<String, JsValue>;                         // tree as JSON, first page shown
+  pub fn installation(&self) -> String;                                      // to store after open, before/after a save:
+  pub fn installation_before_saving(&self, stored: &str) -> Option<String>;
+  pub fn installation_after_saving(&mut self, stored: &str) -> Option<String>;
   pub fn warnings(&self) -> usize;
   pub fn show_page(&mut self, index: usize);
   // editing (notebook folders only)

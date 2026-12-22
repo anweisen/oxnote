@@ -19,13 +19,14 @@ use uuid::Uuid;
 
 use crate::cache_codec::{self, BlockIndex, IndexParts, hash16};
 use crate::conflict::ConflictTracker;
+use crate::installation::{Installation, Lock, OwnLog};
 use crate::op::{Envelope, Op, OrderKey};
 use crate::prefix::PrefixHash;
 use crate::segment::{device_of, folder_device, original_of, parse_segment, segment_number, segment_path};
 use crate::state::{BlockState, MetaState, PageData, State};
 use crate::status::clash_text;
 use crate::storage::{FileStat, MemoryStorage, Storage};
-use crate::text::random_client;
+use crate::text::{TextBase, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: the base that text updates build on, M12-5).
 pub const FOLDER_FORMAT: u32 = 2;
@@ -43,8 +44,7 @@ const COLD_SPILL_BYTES: usize = 64 * 1024 * 1024;
 /// Ops between checks of [`COLD_SPILL_BYTES`].
 const SPILL_EVERY: usize = 512;
 const HEADER: &str = "oxnote.json";
-/// Why a segment of this device's own log that was read and is not there now counts as unreadable.
-const GONE: &str = "not there any more";
+const OFFLINE: &str = "the notebook folder is not there";
 /// A folder of moved-out pages counts as left over from a crash once nothing in it was written or read for this long.
 const STALE_STAGED_SECS: u64 = 7 * 24 * 60 * 60;
 /// A temporary cache file counts as left over from an interrupted save once it did not change for this long.
@@ -195,6 +195,29 @@ pub(crate) struct SegmentRead {
   /// `line <n>: <error>`.
   #[serde(skip)]
   pub(crate) broken: Option<String>,
+}
+
+/// How a log compares with what this installation remembers of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OwnState {
+  Ours,
+  /// Cannot be told yet: not readable, or the end of the operations it lacks is still arriving.
+  Unreadable,
+  /// Operations written here are missing: an older copy of the folder, or another one.
+  Lacks,
+  /// Somebody else wrote as this device.
+  Foreign,
+}
+
+enum Pick {
+  /// This id's log is what this installation wrote. `continued`: with more than it remembers, after a crash.
+  Use {
+    device: Uuid,
+    continued: bool,
+  },
+  Paused(Uuid),
+  Foreign(Uuid),
+  Nothing,
 }
 
 enum SegmentNews {
@@ -430,8 +453,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   pub(crate) placeholders: BTreeSet<String>,
   /// Segments that were read and are not in the folder now; what they held stays.
   away: BTreeSet<String>,
-  /// The highest seq this device's own segments (not copies of them) ever held while this store was open.
-  own_read: u64,
+  /// The entry an edit made there because it could not look at the end of the own log: the next edit looks again.
+  end_unseen: Option<String>,
   pages: PageCache,
   /// Cache files that [`Store::notebook`] or [`Store::read_page`] could not read (they cannot rebuild).
   read_failures: Mutex<Vec<Warning>>,
@@ -439,6 +462,12 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   staged_damaged: AtomicBool,
   /// Writes neither the log nor the cache ([`Store::open_read_only`]).
   read_only: bool,
+  /// Remembers what was written here and decides the device id; without one, `device` stays as given.
+  installation: Option<Box<dyn Installation>>,
+  /// How far this store wrote its log; `None` before its first look at it and after [`Store::end_session`].
+  written: Option<OwnLog>,
+  /// The installation remembers this session.
+  recorded: bool,
 }
 
 /// The snapshot cache plus this process's own folder for pages moved out of memory, `v4/<device>/staged/<time>-<id>`:
@@ -641,7 +670,19 @@ impl<S: Storage> Store<S> {
 
   /// Open an existing notebook as `device` (the device whose log new operations go to) by replaying every log.
   pub fn open(storage: S, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, None, device, false)
+    Self::open_inner(storage, None, device, None, false)
+  }
+
+  /// [`Store::create`] for `installation`, which decides the device id as in [`Store::open_as`].
+  pub fn create_as(
+    storage: S,
+    notebook: NotebookId,
+    installation: impl Installation + 'static,
+  ) -> Result<Self, StoreError> {
+    let mut store = Self::create(storage, notebook, Uuid::nil())?;
+    store.installation = Some(Box::new(installation));
+    store.settle_id()?;
+    Ok(store)
   }
 }
 
@@ -649,28 +690,71 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// [`Store::open`] with a snapshot cache: starts from a usable snapshot in `cache` (this device's first) and
   /// applies what came after it.
   pub fn open_with_cache(storage: S, cache: C, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, Some(cache), device, false)
+    Self::open_inner(storage, Some(cache), device, None, false)
   }
 
   /// [`Store::open_with_cache`], or without a cache (every page stays in memory) for `None`.
   pub fn open_with_optional_cache(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, cache, device, false)
+    Self::open_inner(storage, cache, device, None, false)
   }
 
   /// [`Store::open_with_optional_cache`] for a process that must not write as `device` because another one does: it
   /// reads the cache but writes neither the cache nor the log (edits fail with [`StoreError::ReadOnly`]); changed
   /// pages stay in memory instead of moving to the cache.
   pub fn open_read_only(storage: S, cache: Option<C>, device: Uuid) -> Result<Self, StoreError> {
-    Self::open_inner(storage, cache, device, true)
+    Self::open_inner(storage, cache, device, None, true)
+  }
+
+  /// Opens a notebook for writing as `installation`, which remembers how far its own log goes. A log that somebody else
+  /// continued (a cloned installation, a restored profile) or that lost operations (an older copy of the folder) is
+  /// left alone: the store writes as a new device then, also when it finds out while running. While another process
+  /// of the installation writes the notebook, it opens read-only ([`Store::is_read_only`]).
+  pub fn open_as(storage: S, cache: Option<C>, installation: impl Installation + 'static) -> Result<Self, StoreError> {
+    let device = installation.device().unwrap_or_default();
+    Self::open_inner(storage, cache, device, Some(Box::new(installation)), false)
+  }
+
+  /// [`Store::open_read_only`] as the device `installation` writes this notebook as; changes nothing it remembers. A nil
+  /// device if there is none yet.
+  pub fn open_read_only_as(
+    storage: S,
+    cache: Option<C>,
+    installation: impl Installation + 'static,
+  ) -> Result<Self, StoreError> {
+    let device = installation.device().unwrap_or_default();
+    Self::open_inner(storage, cache, device, Some(Box::new(installation)), true)
+  }
+
+  /// This store wrote its last operation: the installation remembers where its log ends. A store dropped without this
+  /// counts as crashed, and whatever its log holds then as its own. Writing again starts another session.
+  pub fn end_session(&mut self) {
+    if self.read_only || self.append_failed || !self.writable() {
+      return;
+    }
+    let (Some(mut log), Some(installation)) = (self.written.take(), &mut self.installation) else {
+      return;
+    };
+    // the record must not promise operations that a power cut can still take
+    if self.storage.sync(&segment_path(self.device, log.segment)).is_ok() {
+      log.open = false;
+      let _ = installation.write_log(self.notebook, self.device, &log);
+    }
   }
 
   pub fn is_read_only(&self) -> bool {
     self.read_only
   }
 
-  fn open_inner(storage: S, cache: Option<C>, device: Uuid, read_only: bool) -> Result<Self, StoreError> {
+  fn open_inner(
+    storage: S,
+    cache: Option<C>,
+    device: Uuid,
+    installation: Option<Box<dyn Installation>>,
+    read_only: bool,
+  ) -> Result<Self, StoreError> {
     let notebook = notebook_id_in(&storage)?;
     let mut store = Self::empty(storage, cache, notebook, device);
+    store.installation = installation;
     store.read_only = read_only;
     if !read_only {
       store.remove_stale_staged(None);
@@ -683,7 +767,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Some(new) => store.apply_new(new, true)?,
       None => store.replay_all()?,
     }
-    store.init_own_log()?;
+    store.settle_id()?;
+    store.remove_left_snapshots();
     store.evict_to(store.pages.budget);
     Ok(store)
   }
@@ -729,11 +814,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
       unreadable: self.unreadable,
       placeholders: self.placeholders,
       away: self.away,
-      own_read: self.own_read,
+      end_unseen: self.end_unseen,
       pages,
       read_failures: self.read_failures,
       staged_damaged: AtomicBool::new(false),
       read_only: self.read_only,
+      installation: self.installation,
+      written: self.written,
+      recorded: self.recorded,
     }
   }
 
@@ -769,7 +857,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       unreadable: BTreeMap::new(),
       placeholders: BTreeSet::new(),
       away: BTreeSet::new(),
-      own_read: 0,
+      end_unseen: None,
       pages: PageCache {
         budget: DEFAULT_PAGE_CACHE_BYTES,
         ..PageCache::default()
@@ -777,6 +865,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       read_failures: Mutex::new(Vec::new()),
       staged_damaged: AtomicBool::new(false),
       read_only: false,
+      installation: None,
+      written: None,
+      recorded: false,
     }
   }
 
@@ -1039,6 +1130,25 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(self.state.text_update(block, new, self.text_client))
   }
 
+  /// The text of `block` for [`Store::rebase_text`]; `None` if it is no text block. `failed`: what the block was to
+  /// hold when writing it just failed, which may still have reached the log.
+  pub fn text_base(&mut self, block: BlockId, failed: Option<&TextContent>) -> Result<Option<TextBase>, StoreError> {
+    self.load_block(block)?;
+    Ok(self.state.text_base(block, failed.map(|f| (f, self.text_client))))
+  }
+
+  /// `typed`, an edit of `base` that is not written yet, merged with what `block` holds now; `None` if they cannot
+  /// merge. Changes nothing here.
+  pub fn rebase_text(
+    &mut self,
+    block: BlockId,
+    base: &TextBase,
+    typed: &TextContent,
+  ) -> Result<Option<TextBase>, StoreError> {
+    self.load_block(block)?;
+    Ok(self.state.rebase_text(block, base, typed))
+  }
+
   /// Number of pages in memory.
   pub fn loaded_page_count(&self) -> usize {
     self.state.pages.len()
@@ -1172,7 +1282,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Ok(());
     }
     let path = segment_path(self.device, self.own_segment);
-    // Retry both the segment read and the directory listing in init_own_log.
+    // Retry both the segment read and the directory listing in settle_id.
     self.unreadable.remove(&path);
     self.unreadable.remove(&format!("log/{}", self.device));
     let mut persisted = Vec::new();
@@ -1180,7 +1290,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       SegmentNews::Replaced => self.replay_all()?,
       _ => {
         self.apply_new(sort_ops(persisted), false)?;
-        self.init_own_log()?;
+        self.settle_id()?;
       }
     }
     if !self.writable() {
@@ -1197,8 +1307,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Err(StoreError::ReadOnly);
     }
     self.reconcile_append()?;
+    self.check_own_end()?;
     if !self.writable() {
       return Err(StoreError::OwnLogUnreadable);
+    }
+    if self.read_only {
+      return Err(StoreError::ReadOnly);
     }
     let mut buf = Vec::new();
     let mut pending: Vec<NewOp> = Vec::new();
@@ -1271,6 +1385,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
     self.own_size += buf.len() as u64;
+    self.note_written();
     buf.clear();
     self.apply_sorted(std::mem::take(pending), false)
   }
@@ -1280,6 +1395,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// replay otherwise. Files that did not change are not read.
   pub fn refresh(&mut self) -> Result<usize, StoreError> {
     let was_writable = self.writable();
+    let (installation, device) = (&self.installation, self.device);
+    let forgotten = self.recorded && installation.as_ref().is_some_and(|i| !i.knows(self.notebook, device));
     let n;
     let mut own = false;
     match self.read_new()? {
@@ -1296,8 +1413,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     // a line of another installation that has not fully arrived must not be continued
     let current = self.segments.get(&segment_path(self.device, self.own_segment));
     let other_end = current.is_some_and(|s| s.torn || s.broken.is_some() || s.offset != self.own_size);
-    if !was_writable || self.append_failed || own || other_end {
-      self.init_own_log()?;
+    let gone = self.away.iter().any(|p| device_of(p) == Some(self.device));
+    if !was_writable || !self.writable() || self.append_failed || own || other_end || gone || forgotten {
+      self.settle_id()?;
       self.append_failed &= !self.writable();
     }
     self.evict_to(self.pages.budget);
@@ -1890,9 +2008,6 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Forget everything read and applied (the snapshot cache files stay until the next snapshot replaces them).
   fn reset(&mut self) {
-    let own = self.segments.iter();
-    let own = own.filter(|(p, _)| device_of(p) == Some(self.device) && original_of(p).is_none());
-    self.own_read = own.map(|(_, s)| s.seq).fold(self.own_read, u64::max);
     self.events.retain(|w| !w.path.starts_with("log/"));
     // the files may have lost text typed here, whose character ids must not be given out again
     self.text_client = random_client();
@@ -1937,7 +2052,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.pages.rebuilding = was;
     result?;
     // the replay read this device's log again: it may have become readable since the store opened
-    self.init_own_log()
+    self.settle_id()
   }
 
   fn replay_logs(&mut self) -> Result<(), StoreError> {
@@ -2034,6 +2149,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.unreadable.clear();
     self.placeholders.clear();
     self.away.clear();
+    self.end_unseen = None;
     let mut out: BTreeMap<Uuid, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
     let dirs = self.storage.list("log");
     let Some(dirs) = self.readable("log", dirs) else {
@@ -2072,8 +2188,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Looks for segments that were read and are not `listed` any more. True if one is a copy while every plain segment
   /// is there: what only that copy held is then in no file, so the state has to be built from the logs again to equal
-  /// every other device's. Otherwise (a folder that is away) what was read stays, and edits pause if it is this
-  /// device's own.
+  /// every other device's. Otherwise what was read stays, and edits pause while the whole notebook folder is away.
   fn note_away(&mut self, listed: &[DeviceSegments]) -> bool {
     let paths = || listed.iter().flat_map(|(_, segments)| segments.iter().flatten());
     if paths().filter(|p| self.segments.contains_key(*p)).count() == self.segments.len() {
@@ -2085,18 +2200,17 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.placeholders.contains(p) || self.unreadable.contains_key("log") || self.unreadable.contains_key(dir)
     };
     let gone = self.segments.keys().filter(|p| !present.contains(p) && !unknown(p));
-    let (copies, plain): (Vec<String>, Vec<String>) = gone.cloned().partition(|p| original_of(p).is_some());
+    let gone: Vec<String> = gone.cloned().collect();
     let mut originals = self.segments.keys().filter(|p| original_of(p).is_none());
-    if !copies.is_empty() && originals.all(|p| present.contains(p) && !self.unreadable.contains_key(p)) {
+    if gone.iter().any(|p| original_of(p).is_some())
+      && originals.all(|p| present.contains(p) && !self.unreadable.contains_key(p))
+    {
       return true;
     }
-    for path in plain.iter().filter(|p| device_of(p) == Some(self.device)) {
-      self.unreadable.insert(path.clone(), GONE.into());
+    if !gone.is_empty() && self.offline() {
+      self.unreadable.insert("log".into(), OFFLINE.into());
     }
-    self.away.extend(copies);
-    self
-      .away
-      .extend(plain.into_iter().filter(|p| device_of(p) != Some(self.device)));
+    self.away.extend(gone);
     false
   }
 
@@ -2161,8 +2275,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     };
     let seg = self.segments.get(path);
     let Some(stat) = stat else {
-      if seg.is_some() && device == self.device && original_of(path).is_none() {
-        self.unreadable.insert(path.to_string(), GONE.into());
+      if seg.is_some() {
+        self.away.insert(path.to_string());
       }
       return SegmentNews::Nothing;
     };
@@ -2321,6 +2435,364 @@ impl<S: Storage, C: Storage> Store<S, C> {
     !self.unreadable.keys().any(own) && !self.placeholders.iter().any(own)
   }
 
+  /// The notebook folder itself is not there (a network share), as opposed to a file in it.
+  fn offline(&self) -> bool {
+    !matches!(self.storage.len(HEADER), Ok(Some(_)))
+  }
+
+  /// This device's own segments and what was read of them, without copies.
+  fn plain_segments(&self, device: Uuid) -> impl Iterator<Item = (u32, &SegmentRead)> {
+    let own = self.segments.range(format!("log/{device}/")..format!("log/{device}0"));
+    own
+      .filter(|(p, _)| original_of(p).is_none())
+      .filter_map(|(p, s)| Some((segment_number(p.rsplit('/').next()?)?, s)))
+  }
+
+  /// A hash of what was read of the segments of `device` before `segment`.
+  fn hash_before(&self, device: Uuid, segment: u32) -> PrefixHash {
+    let mut hash = PrefixHash::default();
+    for (n, seg) in self.plain_segments(device).filter(|(n, _)| *n < segment) {
+      hash.update(&n.to_le_bytes());
+      hash.update(&seg.offset.to_le_bytes());
+      hash.update(&seg.hash.to_bytes());
+    }
+    hash
+  }
+
+  /// Compares the log of `device` as it was read with `log`. `continues`: operations after it can be this
+  /// installation's own.
+  fn own_state(&self, device: Uuid, log: &OwnLog, continues: bool) -> OwnState {
+    let own = |p: &String| *p == "log" || device_of(p) == Some(device);
+    if self.unreadable.keys().any(own) || self.placeholders.iter().any(own) {
+      return OwnState::Unreadable;
+    }
+    if self.clashes.contains_key(&device) {
+      return OwnState::Foreign;
+    }
+    let (last, count) = self
+      .applied
+      .get(&device)
+      .map_or((0, 0), |s| (s.max().unwrap_or(0), s.count()));
+    let head = self.plain_segments(device).find(|(n, _)| *n == log.segment);
+    let read = head.map_or(0, |(_, s)| s.offset);
+    let unread = |s: &SegmentRead| s.torn || s.broken.is_some();
+    let more = last > log.seq
+      || read > log.len
+      || (read == log.len && head.is_some_and(|(_, s)| unread(s)))
+      || self
+        .plain_segments(device)
+        .any(|(n, s)| n > log.segment && (s.offset > 0 || unread(s)));
+    let only_copied = self.plain_segments(device).map(|(_, s)| s.seq).max().unwrap_or(0) < last;
+    if more && (!continues || only_copied) {
+      return OwnState::Foreign;
+    }
+    let gone = self.away.iter().any(own);
+    if !gone && !only_copied && last >= log.seq && count == last {
+      let start = match head {
+        _ if log.len == 0 => Some(PrefixHash::default()),
+        Some((_, s)) if read == log.len => Some(s.hash.clone()),
+        _ => {
+          let data = self.storage.read(&segment_path(device, log.segment));
+          let data = data.ok().flatten().unwrap_or_default();
+          data.get(..log.len as usize).map(PrefixHash::of)
+        }
+      };
+      let same = start.as_ref() == Some(&log.hash) && self.hash_before(device, log.segment) == log.before;
+      return if same { OwnState::Ours } else { OwnState::Foreign };
+    }
+    match self.segments.iter().any(|(p, s)| own(p) && s.incomplete()) {
+      true => OwnState::Unreadable,
+      false => OwnState::Lacks,
+    }
+  }
+
+  /// The id this installation writes this notebook as: one whose log here is what it wrote (a second copy of the
+  /// notebook has its own), else its current one if it never wrote here.
+  fn pick_id(&self, installation: &dyn Installation, refused: &BTreeSet<Uuid>) -> Pick {
+    let current = installation.device();
+    let logs = installation.logs(self.notebook);
+    let others = logs.keys().copied().filter(|d| Some(*d) != current);
+    let (mut unused, mut paused) = (None, None);
+    for device in current.into_iter().chain(others).filter(|d| !refused.contains(d)) {
+      let log = logs.get(&device).cloned().unwrap_or_default();
+      match self.own_state(device, &log, log.open) {
+        OwnState::Ours if self.applied.contains_key(&device) => {
+          let continued = self.applied.get(&device).and_then(SeqSet::max) != Some(log.seq);
+          return Pick::Use { device, continued };
+        }
+        OwnState::Ours => unused = unused.or(Some(device)),
+        OwnState::Unreadable => paused = paused.or(Some(device)),
+        OwnState::Foreign => return Pick::Foreign(device),
+        OwnState::Lacks => {}
+      }
+    }
+    match (unused, paused) {
+      (Some(device), _) => Pick::Use {
+        device,
+        continued: false,
+      },
+      (None, Some(device)) => Pick::Paused(device),
+      (None, None) => Pick::Nothing,
+    }
+  }
+
+  /// Looks whether this device's log is still only its own, after something about it changed, and moves on to another
+  /// id if not. Then finds the place to write on.
+  fn settle_id(&mut self) -> Result<(), StoreError> {
+    self.settle_id_after(None)
+  }
+
+  /// `seen`: what is known of the log already without having read it.
+  fn settle_id_after(&mut self, seen: Option<OwnState>) -> Result<(), StoreError> {
+    // a replay in here settles nothing by itself
+    let Some(mut installation) = self.installation.take() else {
+      return self.init_own_log();
+    };
+    let result = self.settle_with(&mut *installation, seen);
+    self.installation = Some(installation);
+    result
+  }
+
+  fn settle_with(&mut self, installation: &mut dyn Installation, seen: Option<OwnState>) -> Result<(), StoreError> {
+    if self.read_only {
+      self.device = self.reading_id(installation);
+      return Ok(());
+    }
+    let mut refused = BTreeSet::new();
+    let running = self.written.is_some();
+    if let Some(log) = self.written.clone() {
+      let device = self.device;
+      let state = match seen {
+        Some(state) => state,
+        None if self.recorded && !installation.knows(self.notebook, device) => OwnState::Foreign,
+        None => self.own_state(device, &log, self.append_failed),
+      };
+      match state {
+        OwnState::Ours => {
+          self.init_own_log()?;
+          self.note_written();
+          return Ok(());
+        }
+        OwnState::Unreadable => {
+          self.pause(device);
+          return Ok(());
+        }
+        OwnState::Foreign => drop_id(installation, device),
+        OwnState::Lacks => {
+          // valid again where the log is whole
+          let _ = installation.write_log(self.notebook, device, &OwnLog { open: false, ..log });
+        }
+      }
+      refused.insert(device);
+      self.written = None;
+      self.recorded = false;
+    }
+    // a session that crashed goes on only from here: what fills up a log that lacks operations now can be anybody's
+    for (device, mut log) in installation.logs(self.notebook) {
+      if log.open && !refused.contains(&device) && self.own_state(device, &log, true) == OwnState::Lacks {
+        log.open = false;
+        let _ = installation.write_log(self.notebook, device, &log);
+      }
+    }
+    let mut fresh = None;
+    let mut problem = None;
+    // bounded: another process can change the ids meanwhile
+    for _ in 0..32 {
+      let (device, continued, paused) = match self.pick_id(installation, &refused) {
+        Pick::Use { device, continued } => (device, continued, false),
+        Pick::Paused(device) => (device, false, true),
+        Pick::Foreign(device) => {
+          drop_id(installation, device);
+          refused.insert(device);
+          continue;
+        }
+        Pick::Nothing => {
+          let mut new = *fresh.get_or_insert_with(Uuid::new_v4);
+          if installation.device().is_none()
+            && let Ok(id) = installation.replace_device(None, new)
+          {
+            new = id;
+          }
+          (new, false, false)
+        }
+      };
+      match installation.lock(self.notebook, device) {
+        Ok(Lock::Held) => {}
+        Ok(Lock::Taken) => {
+          // whoever had it may have written since this store read the folder
+          match self.read_new()? {
+            Some(new) => self.apply_new(new, true)?,
+            None => self.replay_all()?,
+          }
+          continue;
+        }
+        Ok(Lock::Busy) if running => {
+          refused.insert(device);
+          continue;
+        }
+        Ok(Lock::Busy) => {
+          self.device = device;
+          self.read_only = true;
+          return Ok(());
+        }
+        Err(e) => {
+          problem = Some(format!("cannot lock it for device {device} ({e})"));
+          self.device = device;
+          break;
+        }
+      }
+      if self.device != device {
+        self.device = device;
+        self.next_seq = 1;
+        (self.own_segment, self.own_size) = (0, 0);
+        // the snapshot goes to another folder, also one that is being written now
+        self.pages.stale = true;
+        self.pages.revision += 1;
+      }
+      if paused {
+        self.pause(device);
+        return Ok(());
+      }
+      self.init_own_log()?;
+      if !self.writable() {
+        return Ok(());
+      }
+      self.written = Some(OwnLog::default());
+      self.note_written();
+      if let Some(log) = &self.written {
+        if continued {
+          let _ = self.storage.sync(&segment_path(device, log.segment));
+        }
+        self.recorded = installation.write_log(self.notebook, device, log).is_ok();
+      }
+      return Ok(());
+    }
+    self.read_only = true;
+    let problem = problem.unwrap_or_else(|| "no device id is free".into());
+    self.event("writer lock", &format!("{problem}, opened read-only"));
+    Ok(())
+  }
+
+  /// The id to show as this device's; nil without one.
+  fn reading_id(&self, installation: &dyn Installation) -> Uuid {
+    let mut refused = BTreeSet::new();
+    loop {
+      match self.pick_id(installation, &refused) {
+        Pick::Use { device, .. } | Pick::Paused(device) => return device,
+        Pick::Foreign(device) => refused.insert(device),
+        Pick::Nothing => return installation.device().unwrap_or_default(),
+      };
+    }
+  }
+
+  /// Edits wait until the log of `device` is whole.
+  fn pause(&mut self, device: Uuid) {
+    if self.writable() {
+      let own = |p: &&String| device_of(p) == Some(device);
+      let torn = self.segments.iter().find(|(p, s)| own(p) && s.incomplete());
+      if let Some(path) = torn.map(|(p, _)| p.clone()) {
+        self
+          .unreadable
+          .insert(path, "operations written here have not arrived yet".into());
+      }
+    }
+  }
+
+  /// Follows [`Store::written`] to the end of the own log.
+  fn note_written(&mut self) {
+    let Some(mut log) = self.written.take() else { return };
+    if self.own_segment != log.segment || log.seq == 0 {
+      log.before = self.hash_before(self.device, self.own_segment);
+    }
+    log.seq = self.next_seq - 1;
+    log.segment = self.own_segment;
+    log.len = self.own_size;
+    log.open = true;
+    match self.segments.get(&segment_path(self.device, self.own_segment)) {
+      Some(seg) if self.own_size > 0 => log.hash.clone_from(&seg.hash),
+      _ => log.hash = PrefixHash::default(),
+    }
+    self.written = Some(log);
+  }
+
+  /// Before an edit: moves on to another id if the own log does not end where this store left it, which the last
+  /// refresh could not know. Starts a session if there is none.
+  fn check_own_end(&mut self) -> Result<(), StoreError> {
+    if let Some(path) = self.end_unseen.take() {
+      self.unreadable.remove(&path);
+      self.placeholders.remove(&path);
+    }
+    if self.installation.is_none() || self.append_failed || !self.writable() {
+      return Ok(());
+    }
+    let Some(log) = &self.written else {
+      return self.settle_id();
+    };
+    let (segment, own) = (log.segment, log.len);
+    match self.own_end(segment, own) {
+      Ok(None) => Ok(()),
+      Ok(changed) => self.settle_id_after(changed),
+      Err(path) => {
+        self.end_unseen = Some(path);
+        Ok(())
+      }
+    }
+  }
+
+  /// What became of the own log if this segment has not the length `own`; the entry made in `unreadable` or
+  /// `placeholders` if that cannot be seen.
+  fn own_end(&mut self, segment: u32, own: u64) -> Result<Option<OwnState>, String> {
+    let path = segment_path(self.device, segment);
+    let len = self.storage.len(&path);
+    let Some(len) = self.readable(&path, len) else {
+      return Err(path);
+    };
+    let len = len.unwrap_or(0);
+    if len == own {
+      return Ok(None);
+    }
+    if self.offline() {
+      self.unreadable.insert("log".into(), OFFLINE.into());
+      return Err("log".into());
+    }
+    if len == 0 {
+      let dir = format!("log/{}", self.device);
+      let listed = self.storage.list(&dir);
+      let Some(names) = self.readable(&dir, listed) else {
+        return Err(dir);
+      };
+      if names
+        .iter()
+        .any(|n| placeholder_target(&dir, n).as_ref() == Some(&path))
+      {
+        self.placeholders.insert(path.clone());
+        return Err(path);
+      }
+    }
+    Ok(Some(if len > own { OwnState::Foreign } else { OwnState::Lacks }))
+  }
+
+  /// Snapshots of ids this installation does not write as any more.
+  fn remove_left_snapshots(&mut self) {
+    let Some(installation) = &self.installation else { return };
+    if self.read_only {
+      return;
+    }
+    let mut keep: Vec<Uuid> = installation.logs(self.notebook).into_keys().collect();
+    keep.extend([self.device, Uuid::nil()]);
+    let mut keep: Vec<String> = keep.into_iter().map(|d| format!("v4/{d}")).collect();
+    keep.extend(self.pages.dir.clone());
+    if let Some(cache) = &mut self.cache {
+      for device in cache.cache_children("v4", true).into_iter().filter(|d| canonical_id(d)) {
+        let dir = format!("v4/{device}");
+        if !keep.contains(&dir) {
+          remove_files(&mut cache.storage, &dir, |n| index_blob(n) || blocks_blob(n));
+          remove_files(&mut cache.storage, &format!("{dir}/pages"), page_blob);
+        }
+      }
+    }
+  }
+
   fn init_own_log(&mut self) -> Result<(), StoreError> {
     if !self.writable() {
       return Ok(());
@@ -2342,13 +2814,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       .filter(|n| *n < 99_999_999)
       .max();
     let seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0);
-    if seq < self.own_read {
-      // other devices may have them: writing now would use their numbers again
-      let missing = format!("operations {} to {} of this device are gone", seq + 1, self.own_read);
-      self.unreadable.insert(dir, missing);
-      return Ok(());
-    }
-    self.next_seq = seq + 1;
+    // never one given out before, also when the operation is in no file any more: other devices may have it
+    self.next_seq = self.next_seq.max(seq + 1);
     let Some(n) = last else { return Ok(()) };
     let path = segment_path(self.device, n);
     let len = self.storage.len(&path);
@@ -2372,6 +2839,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     Ok(())
   }
+}
+
+/// Somebody else writes as `device` too. What cannot be stored leads to another new id later.
+fn drop_id(installation: &mut dyn Installation, device: Uuid) {
+  let _ = match installation.device() == Some(device) {
+    true => installation.replace_device(Some(device), Uuid::new_v4()).map(|_| ()),
+    false => installation.forget(device),
+  };
 }
 
 /// serde_json writes non-finite floats as `null`, which would not read back; such ops are refused up front.

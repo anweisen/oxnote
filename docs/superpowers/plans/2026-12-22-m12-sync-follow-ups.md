@@ -13,8 +13,8 @@ equal op sets give equal state and equal conflict lists on every device; wasm32 
 
 ### Task 2: Notice a cloned installation (M12-1)
 
-- [ ] Failing tests: clone, restored backup, crash, first open with a foreign log under our id.
-- [ ] Record per notebook, new id before the next write; desktop, CLI and web.
+- [x] Failing tests: clone, restored backup, crash, first open with a foreign log under our id.
+- [x] Record per notebook, new id before the next write; desktop, CLI and web.
 
 ### Task 3: Report every edit a delete drops (M12-2)
 

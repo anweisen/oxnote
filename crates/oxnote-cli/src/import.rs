@@ -11,7 +11,7 @@ use oxnote_import_one::{AssetSink, ImportError, import_path_with_sink};
 use oxnote_store::{FsStorage, Storage, Store, asset_path, into_page_op_batches};
 use uuid::Uuid;
 
-use crate::{device, source};
+use crate::source;
 
 struct StoreAssetSink(FsStorage);
 
@@ -158,6 +158,7 @@ fn apply_import<C: Storage>(mut store: Store<FsStorage, C>, nb: oxnote_core::Not
     store.pin_page(None)?;
   }
   store.write_snapshot().context("writing the snapshot")?;
+  store.end_session();
   Ok(count)
 }
 
@@ -165,7 +166,7 @@ pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> R
   if out.is_symlink() || (out.exists() && (!out.is_dir() || fs::read_dir(out)?.next().is_some())) {
     bail!("{} exists and is not an empty folder", out.display());
   }
-  let device = device::device_id(device)?;
+  let writer = source::Writer::new(device)?;
   let started = Instant::now();
   let parent = if out.is_dir() {
     out
@@ -195,9 +196,9 @@ pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> R
   let parsed = started.elapsed();
   let nb = import.notebook;
   let (pages, asset_count) = (nb.pages().count(), nb.assets.len());
-  let (cache, _lock) = source::writer_cache(nb.id, cache, device)?;
-  let store = Store::create(sink.0, nb.id, device).with_context(|| format!("creating {}", out.display()))?;
-  let op_count = match cache {
+  let snapshots = source::snapshots(nb.id, cache);
+  let (store, _lock) = source::create(sink.0, nb.id, writer).with_context(|| format!("creating {}", out.display()))?;
+  let op_count = match snapshots {
     Some(cache) => apply_import(store.with_cache(cache), nb)?,
     None => apply_import(store, nb)?,
   };

@@ -317,7 +317,11 @@ async function open(files, dir = null) {
     }
   }
   try {
+    const stored = storedInstallation();
+    if (stored !== null) viewer.set_installation(stored);
     const rows = JSON.parse(viewer.open());
+    // without a folder to save into, nothing is written as this browser
+    if (dir) storeInstallation(viewer.installation());
     folder = dir;
     opens++;
     assetFiles = lazy;
@@ -397,14 +401,23 @@ function sample(e) {
   return [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr, pressure, tilt, azimuth, e.timeStamp];
 }
 
-// this browser's device id: its edits go to its own log in the notebook folder
-function deviceId() {
+// this browser's device id (its edits go to its own log in the notebook folder) and how far the logs go that it wrote:
+// opaque here, JSON.parse would round its numbers. Null without storage: the viewer then keeps its own while the page
+// lives
+function storedInstallation() {
   try {
-    let id = localStorage.getItem("oxnote-device");
-    if (!id) localStorage.setItem("oxnote-device", (id = crypto.randomUUID()));
-    return id;
+    return localStorage.getItem("oxnote-installation") ?? "";
   } catch {
-    return crypto.randomUUID();
+    return null;
+  }
+}
+
+// not stored: the next visit takes a new id
+function storeInstallation(json) {
+  try {
+    if (json) localStorage.setItem("oxnote-installation", json);
+  } catch (e) {
+    console.warn("device id not saved", e);
   }
 }
 
@@ -595,6 +608,7 @@ async function save() {
   const notebook = opens;
   const moved = () => opens !== notebook;
   let saved = 0;
+  if (paths.length) storeInstallation(viewer.installation_before_saving(storedInstallation() ?? ""));
   try {
     for (const path of paths) {
       if (moved()) break;
@@ -613,6 +627,7 @@ async function save() {
       viewer.mark_saved(path, bytes.length);
       saved++;
     }
+    if (paths.length && !moved()) storeInstallation(viewer.installation_after_saving(storedInstallation() ?? ""));
     status(moved() ? "save stopped: another notebook was opened" : `saved ${saved} files`);
     updateSync();
   } catch (e) {
@@ -889,7 +904,6 @@ async function main() {
     return;
   }
   viewer.resize(canvas.width, canvas.height, window.devicePixelRatio || 1);
-  viewer.set_device(deviceId());
   // wheel glide, fling and animated zoom follow the system setting, also when it changes
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   viewer.set_reduced_motion(motion.matches);

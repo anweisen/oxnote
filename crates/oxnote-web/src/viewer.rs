@@ -104,7 +104,7 @@ pub struct Viewer {
   backend: String,
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,
-  device_id: uuid::Uuid,
+  installation: oxnote_store::MemoryInstallation,
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
   bounds: Option<Rect>,
@@ -219,7 +219,7 @@ impl Viewer {
       backend: format!("{:?} ({})", info.backend, info.name),
       files: Vec::new(),
       unreadable: Vec::new(),
-      device_id: uuid::Uuid::nil(),
+      installation: oxnote_store::MemoryInstallation::default(),
       opened: None,
       pages: Vec::new(),
       bounds: None,
@@ -304,17 +304,34 @@ impl Viewer {
     self.unreadable.push((path, error));
   }
 
-  /// This browser's device id (kept in `localStorage` by the page): edits to a notebook folder are written as it.
-  pub fn set_device(&mut self, id: &str) -> Result<(), JsValue> {
-    self.device_id = uuid::Uuid::parse_str(id).map_err(js_err)?;
-    Ok(())
+  /// This browser's device id and how far the logs go that it wrote, as the page keeps them in `localStorage` (empty:
+  /// none yet). To be set before every `open`, which may take a new id. The page must not parse and write it again:
+  /// it holds numbers that JavaScript rounds.
+  pub fn set_installation(&mut self, stored: &str) {
+    self.installation.load_json(stored);
+  }
+
+  /// To be stored after `open` if the notebook can be saved.
+  pub fn installation(&self) -> String {
+    self.installation.to_json()
+  }
+
+  /// To be stored in place of `stored` before the changed files are written back.
+  pub fn installation_before_saving(&self, stored: &str) -> Option<String> {
+    self.opened.as_ref()?.remembered(stored)
+  }
+
+  /// To be stored in place of `stored` after the changed files were written back and marked as saved.
+  pub fn installation_after_saving(&mut self, stored: &str) -> Option<String> {
+    self.opened.as_mut()?.remembered_after_saving(stored)
   }
 
   /// Opens the added files and shows the first page; returns the tree as JSON (`[{depth, label, page}]`).
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
     let lazy = std::mem::take(&mut self.asset_meta);
-    let mut opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id, lazy).map_err(js_err)?;
+    let mut opened =
+      open_files(files, std::mem::take(&mut self.unreadable), &self.installation, lazy).map_err(js_err)?;
     self.settings.apply(&mut opened.editor);
     // the toolbar keeps its tool, the new editor starts with the pen
     if let Some(tool) = self.tool {

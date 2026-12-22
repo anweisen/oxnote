@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::conflict::PageConflicts;
 use crate::op::{Op, Patch};
-use crate::text::TextDocs;
+use crate::text::{TextBase, TextDocs};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 const MAX_DEPTH: usize = 64;
@@ -301,12 +301,28 @@ impl State {
   /// the block is not loaded or cannot merge per character (then replace the content with `update_block`) or nothing
   /// changed.
   pub fn text_update(&self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
-    let page = self.pages.get(&self.block_page(block)?)?;
-    let BlockContent::Text(old) = &page.blocks.get(&block)?.block.content else {
-      return None;
-    };
-    let update = page.texts.update(block, old, new, client)?;
+    let (docs, old) = self.text(block)?;
+    let update = docs.update(block, old, new, client)?;
     Some(Op::TextUpdate { block, update })
+  }
+
+  fn text(&self, block: BlockId) -> Option<(&TextDocs, &TextContent)> {
+    let page = self.pages.get(&self.block_page(block)?)?;
+    match &page.blocks.get(&block)?.block.content {
+      BlockContent::Text(content) => Some((&page.texts, content)),
+      _ => None,
+    }
+  }
+
+  pub(crate) fn text_base(&self, block: BlockId, edit: Option<(&TextContent, u64)>) -> Option<TextBase> {
+    let (docs, content) = self.text(block)?;
+    let update = edit.and_then(|(new, client)| docs.update(block, content, new, client));
+    Some(docs.base(block, content, update.as_deref()))
+  }
+
+  pub(crate) fn rebase_text(&self, block: BlockId, base: &TextBase, typed: &TextContent) -> Option<TextBase> {
+    let (docs, content) = self.text(block)?;
+    docs.rebase(block, content, base, typed)
   }
 
   /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks).

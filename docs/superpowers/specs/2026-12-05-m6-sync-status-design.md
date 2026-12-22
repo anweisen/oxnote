@@ -41,8 +41,9 @@ Gaps:
   placeholder, its own sequence numbers are unknown: writing would reuse them and the copies would be dropped as
   duplicates once the old segment reads. `Store::apply` then fails with `StoreError::OwnLogUnreadable`
   ("this device's log cannot be read right now, edits are paused until it can") and `Store::writable()` is false;
-  the refresh that reads them recomputes the next seq and segment and writing resumes. The same holds while a segment of
-  the own log is gone, or operations it held are in no file any more (M12-1).
+  the refresh that reads them recomputes the next seq and segment and writing resumes. An own log that reads but lacks
+  operations written here does not pause: the store goes on as a new device (M12-1). An open text box keeps what is
+  typed during a pause, shows it merged with what others write, and the refresh that ends the pause writes it.
 - **Placeholders:** in `log/<device>/`, a name `.<segment>.icloud` (segment = 8 digits + `.jsonl`) with no
   `<segment>` file is a placeholder for that segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset.
   They are reported, never read or written. Other dot files stay ignored.

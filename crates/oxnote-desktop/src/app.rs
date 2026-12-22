@@ -65,9 +65,7 @@ struct Doc {
   editor: NotebookEditor,
   saving: Option<gpui::Task<oxnote_store::SavedSnapshot>>,
   save_again: bool,
-  /// This window writes the notebook as this device; `None` while another process does (or without a cache folder).
-  _lock: Option<oxnote_store::local::WriterLock>,
-  /// Dropped after the lock; `None` for a OneNote import.
+  /// Dropped after the editor, whose store holds the writer lock; `None` for a OneNote import.
   claim: Option<Claim>,
 }
 
@@ -85,6 +83,7 @@ impl Doc {
     {
       eprintln!("writing the snapshot cache: {e}");
     }
+    store.end_session();
   }
 }
 
@@ -404,7 +403,6 @@ impl Viewer {
       index,
       assets: Arc::from(loaded.assets),
       editor,
-      _lock: loaded.lock,
       claim,
       saving: None,
       save_again: false,
