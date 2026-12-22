@@ -222,3 +222,18 @@ Status: done (2026-12-20). A file with the expected length but incorrect content
 check and failed hash verification. The worker completion triggered a redraw that immediately queued another
 read. Keep the failed request pending for the two-second retry delay while other images load. Verify with
 `unavailable_image_waits_for_sync_between_attempts`, which restores the file and checks that loading settles.
+
+### M14-6 Saving the snapshot cache stalls a huge page
+
+Status: in progress. Split off M10-4, M10-18 and M14-1 on 2026-12-22.
+
+Problem: 5 s after the last edit the snapshot cache is written, which blocks the synthetic page (20 000 strokes) for
+0.5-0.8 s (21 ms on P2's largest page). `oxnote info` never writes the cache, so every cold run replays the logs. The
+snapshot of the old format (`<device>.json`) stays on disk beside `v4/`.
+
+Expected: saving never blocks input or a frame for more than 8 ms on the synthetic page, and an edit made while a save
+runs is neither lost nor missing from the next snapshot. `info` leaves a warm cache behind when it can take the writer
+lock. Caches of other formats are removed.
+
+Verify: a test that edits while a save is running, a measurement of the longest block on the synthetic page before and
+after, and tests for `info` and for the removed old cache.

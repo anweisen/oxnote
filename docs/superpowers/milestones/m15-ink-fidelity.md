@@ -197,3 +197,18 @@ Verify:
 - A live-stroke test that `width_factor` comes from the pen response.
 - A test that changing the default curve does not change stored strokes.
 - The `snapshot_format_reviewed_for_every_op_and_field` list is updated.
+
+### M15-7 Wide dots with several samples are smaller than OneNote's
+
+Status: in progress.
+
+Measured (Windows, 2026-12-22, release `7858cfd`): at 400 % ramps match OneNote (98-99 % of 47 000 columns within 1 px)
+and dots stored as one point are exact, but dots of the 9.92 pt pen stored as several samples are drawn 0.1-0.8 pt
+smaller than in OneNote, more so for larger dots (oxnote = 0.93 x OneNote + 0.24 pt; 45 % within 1 px). At 100 %, 94 %
+are within 1 px.
+
+Expected: a dot with several close samples is as wide as OneNote's at 400 %. Find out first whether drawing loses the
+peak width (fit-to-curve, resampling, detail levels) or whether OneNote draws more than the widest sample.
+
+Verify: a synthetic multi-sample dot whose drawn extent is checked against its samples; then the W6 dot comparison again
+on Windows.
