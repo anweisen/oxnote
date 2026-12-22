@@ -1,4 +1,5 @@
-// Renders PDF tiles and reads text lines off the page's thread with its own copy of the wasm module (main.js talks to it).
+// Renders PDF tiles and reads text lines off the page's thread with its own copy of the wasm module (main.js talks to
+// it).
 // In: {type: "open", asset, bytes}, {type: "render", ticket, asset, index, scale, x, y, w, h},
 // {type: "lines", asset, index}.
 // Out: {ticket, width, height, rgba} (rgba transferred) or {ticket, error: "not open" | "failed"},
@@ -7,7 +8,8 @@
 // page terminates this worker and starts another.
 import init, { PdfRenderer } from "./pkg/oxnote_web.js";
 
-const ready = init({ module_or_path: fetch(new URL("./pkg/oxnote_web_bg.wasm", import.meta.url), { cache: "no-cache" }) }).then(
+const wasm = new URL("./pkg/oxnote_web_bg.wasm", import.meta.url);
+const ready = init({ module_or_path: fetch(wasm, { cache: "no-cache" }) }).then(
   () => new PdfRenderer(),
   (e) => {
     // an error thrown outside a handler reaches the page as the worker's error event: it renders inline then

@@ -1,5 +1,5 @@
-//! PDF tiles and text lines for the web viewer, plain Rust so it is tested natively: [`TileRenderer`] renders tiles of PDFs opened by
-//! asset id (the inline path and the worker share it), [`TicketBook`] tracks tiles handed to the worker.
+//! PDF tiles and text lines for the web viewer, plain Rust so it is tested natively: [`TileRenderer`] renders tiles of
+//! PDFs opened by asset id (the inline path and the worker share it), [`TicketBook`] tracks tiles handed to the worker.
 
 use std::collections::{HashMap, HashSet};
 

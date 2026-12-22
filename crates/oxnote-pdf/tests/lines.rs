@@ -79,8 +79,8 @@ fn two_columns_do_not_join() {
 fn scripts_and_smaller_words_belong_to_their_line() {
   // x with a raised 2, a lowered i, then "is" in a smaller size on the baseline
   let l = lines(
-    "BT /F1 12 Tf 72 700 Td (energy x) Tj /F1 8 Tf 4.5 Ts (2) Tj -2.5 Ts (i) Tj 0 Ts /F1 12 Tf ( and ) Tj /F1 7 Tf (is) \
-     Tj ET",
+    "BT /F1 12 Tf 72 700 Td (energy x) Tj /F1 8 Tf 4.5 Ts (2) Tj -2.5 Ts (i) Tj 0 Ts /F1 12 Tf ( and ) Tj \
+     /F1 7 Tf (is) Tj ET",
   );
   assert_eq!(l.len(), 1, "{l:?}");
   assert_eq!(l[0].glyphs.len(), 7 + 2 + 3 + 2);
