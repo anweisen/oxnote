@@ -350,9 +350,8 @@ impl Canvas {
     self.renderer.text_renderers()
   }
 
-  /// The area to load ahead in for `view`: see [`Canvas::set_scroll_velocity`].
-  fn prefetch_rect(&mut self, view: &View) -> Rect {
-    let visible = view.visible();
+  /// The area to load ahead in for `visible`: see [`Canvas::set_scroll_velocity`].
+  fn prefetch_rect(&mut self, view: &View, visible: Rect) -> Rect {
     let last = self.last_view.replace(*view);
     let mut velocity = self.scroll_velocity;
     if velocity == Point::ZERO
@@ -814,7 +813,7 @@ impl Canvas {
         .collect();
       self.renderer.upload_images(device, queue, self.upload_budget, &first);
     }
-    let prefetch = self.prefetch_rect(view);
+    let prefetch = self.prefetch_rect(view, visible);
     let image_draws = self.load_images(device, queue, view, visible, prefetch);
     let tiles = &mut self.renderer.pdf_tiles;
     tiles.begin_frame();

@@ -70,7 +70,7 @@ for (const type of ["error", "unhandledrejection"]) {
   window.addEventListener(type, () => ($("stage").style.cursor = toolCursor));
 }
 
-function draw(waited) {
+function draw(waited = 0) {
   let more;
   try {
     more = viewer.frame(document.timeline.currentTime ?? performance.now(), waited);
@@ -893,7 +893,7 @@ function input() {
     const dpr = size();
     viewer.resize(canvas.width, canvas.height, dpr);
     // a new size clears the canvas: drawn here, before the browser paints, or it shows blank until the next frame
-    draw();
+    draw(0);
   }).observe(stage);
 }
 

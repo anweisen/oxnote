@@ -194,8 +194,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
           && let Some(view) = shared.pen.view()
           && let Ok(mut s) = shared.surface.try_borrow_mut()
           && let Some(s) = s.as_mut()
+          && matches!(present(&shared, s, &view, true), Presented::Later)
         {
-          present(&shared, s, &view, true);
+          return LRESULT(0);
         }
         show_hover(&shared, hwnd);
         return LRESULT(0);
@@ -708,10 +709,10 @@ enum Presented {
 fn poll_ticket(surface: &wgpu::Surface) -> bool {
   // SAFETY: the handle lives as long as the swap chain, which `surface` keeps; waiting for no time only asks
   unsafe {
-    let handle = surface
+    surface
       .as_hal::<wgpu::hal::api::Dx12>()
-      .and_then(|s| s.waitable_handle());
-    handle.is_none_or(|h| WaitForSingleObject(h, 0) == WAIT_OBJECT_0)
+      .and_then(|s| s.waitable_handle().map(|h| WaitForSingleObject(h, 0) == WAIT_OBJECT_0))
+      .unwrap_or(true)
   }
 }
 
@@ -741,6 +742,9 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
     _ => {
       hide_cursor(shared, false);
+      s.surface.configure(&s.gpu.device, &s.config);
+      shared.tickets.borrow_mut().spent();
+      s.shown = None;
       return Presented::Lost;
     }
   };
@@ -961,13 +965,7 @@ impl ChildWindowHost {
     let s = s.as_mut()?;
     match present(&self.shared, s, view, false) {
       Presented::Yes => Some(t.elapsed()),
-      Presented::Later => None,
-      Presented::Lost => {
-        s.surface.configure(&s.gpu.device, &s.config);
-        self.shared.tickets.borrow_mut().spent();
-        s.shown = None;
-        None
-      }
+      Presented::Later | Presented::Lost => None,
     }
   }
 

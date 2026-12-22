@@ -4762,6 +4762,166 @@ fn a_large_ink_tile_loads_ahead_only_while_scrolling() {
   assert_eq!(canvas.ink_tiles_resident(), 2, "loaded before it is in view");
 }
 
+/// Zero upload budget allocates no staging buffer, a 1-byte budget still makes progress to completion, and zooming out
+/// or jumping away drops an in-progress staging buffer (M19-1 review I2).
+#[test]
+fn ink_tile_upload_edge_cases() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let make_strokes = |top: f32, n: usize, pts: usize| {
+    let strokes = (0..n)
+      .map(|i| {
+        let y = top + 3.0 * i as f32;
+        let points = line(Point::new(10.0, y), Point::new(300.0, y + 5.0), pts, 3.0);
+        stroke(InkTool::Pen, Color::BLACK, 1.5, points)
+      })
+      .collect();
+    Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))
+  };
+  let v = view((480, 360), 1.0, Point::ZERO);
+  let step = |canvas: &mut Canvas, v: &View| drop(oxnote_canvas::render_step_to_rgba(d, q, canvas, v));
+
+  // budget 0: no upload and no staging buffer allocated in VRAM
+  let small = page(vec![make_strokes(20.0, 6, 40)]);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
+  canvas.set_ink_upload_budget(0);
+  canvas.set_page(d, q, &small, &nb, &store);
+  step(&mut canvas, &v);
+  assert_eq!(canvas.ink_tiles_resident(), 0);
+  assert_eq!(canvas.ink_tile_gpu_bytes(), 0, "budget 0 allocates no tile buffer");
+  assert_eq!(canvas.shape_stats().tile_upload_bytes, 0);
+
+  // budget 1 (< SHAPE_BYTES): still advances at least one stroke per frame and finishes
+  canvas.set_ink_upload_budget(1);
+  let mut frames = 0;
+  while canvas.ink_tiles_resident() == 0 {
+    step(&mut canvas, &v);
+    frames += 1;
+    assert!(frames <= 12, "budget 1 must finish, stuck after {frames} frames");
+    if canvas.ink_tiles_resident() == 0 {
+      assert!(
+        canvas.ink_tile_gpu_bytes() > 0,
+        "in-progress staging buffer counted in ink_tile_gpu_bytes"
+      );
+      assert!(canvas.shape_stats().tile_upload_bytes > 0);
+    }
+  }
+  assert!(!canvas.is_loading());
+
+  // zooming out mid-fill drops the staging buffer
+  let large = page(vec![make_strokes(20.0, 60, 200), make_strokes(5000.0, 2, 20)]);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
+  canvas.set_ink_upload_budget(100_000);
+  canvas.set_page(d, q, &large, &nb, &store);
+  step(&mut canvas, &v);
+  assert_eq!(canvas.ink_tiles_resident(), 0);
+  assert!(
+    canvas.ink_tile_gpu_bytes() > 0,
+    "staging buffer accounted while filling"
+  );
+  let during = canvas.ink_gpu_bytes();
+  canvas.set_detail_level(Some(1));
+  step(&mut canvas, &v);
+  assert_eq!(canvas.ink_tile_gpu_bytes(), 0, "zooming out drops staging buffer");
+  assert!(
+    canvas.ink_gpu_bytes() < during,
+    "ink_gpu_bytes drops staging buffer too"
+  );
+
+  // jumping away to a distant area drops an abandoned staging buffer
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
+  canvas.set_ink_upload_budget(100_000);
+  canvas.set_page(d, q, &large, &nb, &store);
+  step(&mut canvas, &v);
+  assert!(canvas.ink_tile_gpu_bytes() > 0);
+  let far = view((480, 360), 1.0, Point::new(0.0, 8000.0));
+  step(&mut canvas, &far);
+  assert_eq!(canvas.ink_tile_gpu_bytes(), 0, "jumping away drops staging buffer");
+}
+
+/// On a partly drawn monitor-sized surface, a wet highlighter patch stays within the shown part and never paints
+/// outside it without prepared text or tiles (M19-1 review I3).
+#[test]
+fn highlighter_patch_clips_to_shown_part() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let mut p = page(vec![text_block(
+    220.0,
+    40.0,
+    120.0,
+    vec![TextItem::Paragraph(para(vec![TextRun::plain("outside shown part")]))],
+  )]);
+  p.background = Some(PageBackground {
+    color: Some(Color::rgb(240, 246, 252)),
+    lines: None,
+  });
+  let size = (480, 360);
+  let part = (240, 240);
+  let v = view(size, 1.0, Point::ZERO);
+  let step = |canvas: &mut Canvas| oxnote_canvas::render_step_to_rgba(d, q, canvas, &v);
+
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_shown(Some(part));
+  canvas.set_page(d, q, &p, &nb, &store);
+  let initial = step(&mut canvas);
+  let renders = canvas.page_renders();
+
+  // highlighter strictly outside the shown part: clipped away, no patch work
+  let outside = stroke(
+    InkTool::Highlighter,
+    Color::rgb(120, 240, 90),
+    12.0,
+    line(Point::new(220.0, 50.0), Point::new(310.0, 50.0), 10, 3.0),
+  );
+  canvas.set_wet(d, q, &[outside]);
+  let after_outside = step(&mut canvas);
+  assert_eq!(canvas.page_patches(), 0, "outside shown part produces no patch");
+  assert!(after_outside == initial, "unshown pixels stay untouched");
+
+  // highlighter straddling the boundary: patches only inside `part`
+  let spanning = stroke(
+    InkTool::Highlighter,
+    Color::rgb(120, 240, 90),
+    12.0,
+    line(Point::new(40.0, 50.0), Point::new(310.0, 50.0), 20, 3.0),
+  );
+  canvas.set_wet(d, q, std::slice::from_ref(&spanning));
+  let after_span = step(&mut canvas);
+  assert_eq!(canvas.page_renders(), renders);
+  assert_eq!(canvas.page_patches(), 1);
+  let outside_unchanged = (0..size.1).all(|y| {
+    (0..size.0).all(|x| {
+      if x < part.0 && y < part.1 {
+        return true;
+      }
+      let i = ((y * size.0 + x) * 4) as usize;
+      after_span[i..i + 4] == initial[i..i + 4]
+    })
+  });
+  assert!(outside_unchanged, "patch must not draw outside shown part");
+
+  // once at rest, the remainder draws cleanly with both the highlighter and the text block
+  let mut frames = 0;
+  while canvas.is_loading() {
+    step(&mut canvas);
+    frames += 1;
+    assert!(frames < 10);
+  }
+  let full = step(&mut canvas);
+  let mut fresh = plain_canvas(&gpu);
+  fresh.set_page(d, q, &p, &nb, &store);
+  fresh.set_wet(d, q, &[spanning]);
+  assert!(
+    full == render_to_rgba(d, q, &mut fresh, &v),
+    "full frame matches fresh render"
+  );
+}
+
 /// A highlighter drawn over the text of a PDF page (M18-2): one line, an underline, three lines at once, and a diagonal
 /// that stays as drawn. The marks end where the text ends.
 #[test]

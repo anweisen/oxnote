@@ -1084,6 +1084,7 @@ impl Renderer {
     }
     if !writes.is_empty() {
       self.restore(queue, &writes);
+      self.changed = "picture";
     }
   }
 
@@ -1099,7 +1100,10 @@ impl Renderer {
         .filter_map(|l| l.shapes.as_ref())
         .map(wgpu::Buffer::size)
         .sum();
-      levels + p.highlighter.as_ref().map_or(0, wgpu::Buffer::size) + p.tiles.bytes()
+      levels
+        + p.highlighter.as_ref().map_or(0, wgpu::Buffer::size)
+        + p.tiles.bytes()
+        + p.filling.as_ref().map_or(0, |f| f.buffer.size())
     });
     let overlay_bytes = [
       &self.overlay.delta.shapes.buffer,
@@ -1265,7 +1269,9 @@ impl Renderer {
 
   /// GPU bytes of full-detail tiles, excluding permanently resident shapes.
   pub fn ink_tile_gpu_bytes(&self) -> u64 {
-    self.page.as_ref().map_or(0, |p| p.tiles.bytes())
+    self.page.as_ref().map_or(0, |p| {
+      p.tiles.bytes() + p.filling.as_ref().map_or(0, |f| f.buffer.size())
+    })
   }
 
   /// The level of detail `view` draws ink at.
@@ -1305,6 +1311,7 @@ impl Renderer {
     let Some(page) = &mut self.page else { return 0 };
     page.tiles.begin_frame();
     if scene.ink.tiles.is_empty() || level != 0 {
+      page.filling = None;
       page.tiles.evict();
       return 0;
     }
@@ -1334,9 +1341,17 @@ impl Renderer {
     }
     nearest_first(&mut missing);
     nearest_first(&mut near);
-    // a tile already begun goes on first
+    // a tile already begun goes on first; drop it if no longer wanted
+    let prefetch_budget = self.ink_upload_budget.min(DEFAULT_INK_UPLOAD_BUDGET);
     if let Some(begun) = page.filling.as_ref().map(|f| f.tile) {
-      missing.sort_by_key(|t| *t != begun);
+      let bytes = tiles[begun as usize].gpu_bytes();
+      let wanted_near = near.contains(&begun) && used + bytes <= page.tiles.budget && self.scrolling;
+      if missing.contains(&begun) || wanted_near {
+        missing.sort_by_key(|t| *t != begun);
+        near.sort_by_key(|t| *t != begun);
+      } else {
+        page.filling = None;
+      }
     }
     let usage = if self.owners.is_some() {
       wgpu::BufferUsages::STORAGE
@@ -1344,8 +1359,18 @@ impl Renderer {
       wgpu::BufferUsages::empty()
     };
     let (mut sent, mut shapes) = (0u64, Vec::new());
-    let mut fill = |page: &mut PageGpu, t: u32, budget: u64| -> bool {
+    let mut fill = |page: &mut PageGpu, t: u32, budget: u64, sent: &mut u64| -> bool {
+      if budget == 0 {
+        return false;
+      }
+      let rem = budget.saturating_sub(*sent);
+      if *sent > 0 && rem < SHAPE_BYTES {
+        return false;
+      }
       let tile = &tiles[t as usize];
+      let room = (rem / SHAPE_BYTES)
+        .max(u64::from(*sent == 0))
+        .min(u64::from(tile.shapes)) as usize;
       let mut part = page.filling.take().filter(|f| f.tile == t).unwrap_or_else(|| Filling {
         tile: t,
         buffer: device.create_buffer(&wgpu::BufferDescriptor {
@@ -1357,12 +1382,11 @@ impl Renderer {
         stroke: 0,
         at: 0,
       });
-      let room = (budget.saturating_sub(sent) / SHAPE_BYTES).min(u64::from(tile.shapes)) as usize;
       part.stroke = tile.expand(&scene.hidden_strokes, part.stroke, room, &mut shapes);
       if !shapes.is_empty() {
         queue.write_buffer(&part.buffer, at(part.at), bytemuck::cast_slice(&shapes));
         part.at += shapes.len() as u32;
-        sent += shapes.len() as u64 * SHAPE_BYTES;
+        *sent += shapes.len() as u64 * SHAPE_BYTES;
       }
       if part.stroke < tile.strokes.len() {
         page.filling = Some(part);
@@ -1381,11 +1405,10 @@ impl Renderer {
     };
     let done = missing
       .iter()
-      .take_while(|t| fill(page, **t, self.ink_upload_budget))
+      .take_while(|t| fill(page, **t, self.ink_upload_budget, &mut sent))
       .count();
     if done == missing.len() {
       // headless renders upload everything in view at once; what is ahead still comes a frame's budget at a time
-      let budget = self.ink_upload_budget.min(DEFAULT_INK_UPLOAD_BUDGET);
       let mut full = false;
       for t in near {
         let bytes = tiles[t as usize].gpu_bytes();
@@ -1394,9 +1417,11 @@ impl Renderer {
         }
         if page.tiles.touch(t) {
           used += bytes;
-        } else if !full && (bytes <= budget || self.scrolling) {
-          used += bytes;
-          full = !fill(page, t, budget);
+        } else if !full && (sent.saturating_add(bytes) <= prefetch_budget || self.scrolling) {
+          full = !fill(page, t, prefetch_budget, &mut sent);
+          if !full || page.filling.as_ref().is_some_and(|f| f.tile == t) {
+            used += bytes;
+          }
         }
       }
     }
@@ -1705,6 +1730,7 @@ impl Renderer {
     let patch = dirty
       .filter(|_| redraw.is_none())
       .and_then(|d| touched_pixels(view, d))
+      .and_then(|px| overlap(px, part))
       .map(|px| (px, "highlighter"));
     let uploaded = std::mem::take(&mut self.uploaded);
     self.frame = FrameStats {

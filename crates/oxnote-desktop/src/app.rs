@@ -215,6 +215,8 @@ struct Viewer {
   close_error: Option<String>,
   /// Where a frame trace goes or went.
   trace_note: Option<String>,
+  /// Stopped trace writers kept so `shutdown` waits for their final flush.
+  trace_writers: Vec<std::thread::JoinHandle<()>>,
   /// Rows of the page list built so far (automation stats).
   tree_rows_built: u64,
   page_switch: Option<Instant>,
@@ -2161,6 +2163,9 @@ impl Viewer {
     self.automation = None;
     self.settings_file.finish();
     if let Some((_, writer)) = trace::stop() {
+      self.trace_writers.push(writer);
+    }
+    for writer in self.trace_writers.drain(..) {
       let _ = writer.join();
     }
     // wgpu surface and device first, then the child window, then GPUI
@@ -2170,8 +2175,12 @@ impl Viewer {
 
   /// Starts a frame trace beside the settings, or ends it (Ctrl+Shift+T).
   fn toggle_trace(&mut self, cx: &mut Context<Self>) {
+    self.trace_writers.retain(|h| !h.is_finished());
     self.trace_note = Some(match trace::stop() {
-      Some((path, _)) => format!("Frame trace saved: {}", path.display()),
+      Some((path, writer)) => {
+        self.trace_writers.push(writer);
+        format!("Frame trace saved: {}", path.display())
+      }
       None => {
         let secs = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
         let dir = oxnote_store::local::settings_file().unwrap_or_else(|| std::env::temp_dir().join("settings.json"));
@@ -2432,6 +2441,8 @@ impl Render for Viewer {
                 d.child(
                   div()
                     .absolute()
+                    .top_0()
+                    .left_0()
                     .w(px(280.0))
                     .p_3()
                     .text_color(rgb(0x9aa0aa))
@@ -2596,6 +2607,7 @@ pub fn run(mut opts: Options) {
               status: "no notebook".into(),
               close_error: None,
               trace_note: None,
+              trace_writers: Vec::new(),
               tree_rows_built: 0,
               page_switch: None,
               last_switch_ms: None,
