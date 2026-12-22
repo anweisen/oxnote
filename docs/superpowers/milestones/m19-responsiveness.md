@@ -74,7 +74,7 @@ stop, and the distance per notch stays as it is. Touchpads and touch, which are 
 Off with reduced motion.
 
 Cause: a notch panned by its whole 120 px in one frame. Now it glides over 250 ms, the first frame shows 18 % (22 px at
-100 % scaling), added notches keep the speed, and frames step by the time they are shown (rules and constants:
+100 % scaling, 60 Hz), added notches keep the speed, and frames step by the time they are shown (rules and constants:
 `specs/2026-12-16-m10-canvas-ux-design.md`, Wheel glide). Found on the way and fixed: a fling stood still for one frame
 when the finger lifted, and the wheel or a touchpad moved the page under a stroke being drawn. Tests: `nav.rs`,
 `a_wheel_notch_glides_and_then_rests` (desktop), `web/test/smoke.js`. For the laptop: real wheel, touchpad and a

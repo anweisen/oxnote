@@ -806,8 +806,7 @@ function input() {
       const [x, y] = [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr];
       const zoom = e.ctrlKey || e.metaKey;
       const pinch = e.ctrlKey && !ctrlHeld;
-      viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, zoom, e.shiftKey, pinch, x, y, e.wheelDelta);
-      redraw();
+      if (viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, zoom, e.shiftKey, pinch, x, y, e.wheelDelta)) redraw();
     },
     { passive: false },
   );

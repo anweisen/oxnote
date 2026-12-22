@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, notches_of, pixel_notch};
+use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
 use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, Preview, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
@@ -740,7 +740,7 @@ impl Viewer {
   /// A wheel or touchpad event (`WheelEvent` deltas and `deltaMode`) at canvas pixel (`x`, `y`): scrolls, Shift
   /// scrolls sideways, Ctrl zooms (a notch animated, precise deltas at once); `pinch`: a touchpad pinch, which
   /// browsers report as Ctrl + wheel; `ticks`: `wheelDelta` of the event, 120 per notch of a mouse wheel, which then
-  /// glides. Nothing during a stroke. Reads its own clock, the one `frame` animates with.
+  /// glides. False during a stroke, which it leaves alone: no frame is needed. Reads its own clock, the one `frame` animates with.
   #[allow(clippy::too_many_arguments)]
   pub fn wheel(
     &mut self,
@@ -753,50 +753,12 @@ impl Viewer {
     x: f32,
     y: f32,
     ticks: f32,
-  ) {
+  ) -> bool {
     if self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
-      return;
+      return false;
     }
-    let at = Point::new(x, y);
-    if ctrl {
-      if dy == 0.0 || !dy.is_finite() {
-        return;
-      }
-      if pinch && delta_mode == 0 && dy.abs() < NOTCH_MIN_PX {
-        self.nav.zoom_by(&mut self.view, (-dy / PINCH_PX).exp(), at);
-        return;
-      }
-      let notches = match delta_mode {
-        1 => Some(-dy / 3.0),
-        2 => Some(-dy),
-        _ if dy.abs() >= NOTCH_MIN_PX => Some(-dy.signum() * (dy.abs() / 100.0).round().max(1.0)),
-        _ => None,
-      };
-      match notches {
-        Some(n) => self.nav.wheel_zoom(&mut self.view, n, at, now_ms()),
-        None => self.nav.zoom_by(&mut self.view, (-dy / ZOOM_PX).exp(), at),
-      }
-      return;
-    }
-    if dx == 0.0 && dy == 0.0 {
-      return;
-    }
-    let notch = match delta_mode {
-      // whole lines or pages: only wheels scroll by them
-      1 | 2 => [dx, dy].iter().all(|d| *d == 0.0 || notches_of(*d, 1.0)),
-      _ => (dx == 0.0 || dy == 0.0) && pixel_notch(dx + dy, ticks),
-    };
-    let (mut dx, mut dy) = (dx, dy);
-    if shift && dx == 0.0 {
-      (dx, dy) = (dy, 0.0);
-    }
-    let dpr = self.view.scale / oxnote_canvas::PX_PER_PT;
-    let (sx, sy) = match delta_mode {
-      1 => (LINE_PX * dpr, LINE_PX * dpr),
-      2 => (self.view.size_px.0 as f32, self.view.size_px.1 as f32),
-      _ => (dpr, dpr),
-    };
-    self.nav.scroll(&mut self.view, -dx * sx, -dy * sy, notch, now_ms());
+    self.wheel_view(dx, dy, delta_mode, ctrl, shift, pinch, Point::new(x, y), ticks);
+    true
   }
 
   /// Stops a wheel glide or fling where the view is now; a zoom animation goes on (a key).
@@ -1032,6 +994,58 @@ impl Viewer {
 }
 
 impl Viewer {
+  #[allow(clippy::too_many_arguments)]
+  fn wheel_view(
+    &mut self,
+    dx: f32,
+    dy: f32,
+    delta_mode: u32,
+    ctrl: bool,
+    shift: bool,
+    pinch: bool,
+    at: Point,
+    ticks: f32,
+  ) {
+    if ctrl {
+      if dy == 0.0 || !dy.is_finite() {
+        return;
+      }
+      if pinch && delta_mode == 0 && dy.abs() < NOTCH_MIN_PX {
+        self.nav.zoom_by(&mut self.view, (-dy / PINCH_PX).exp(), at);
+        return;
+      }
+      let notches = match delta_mode {
+        1 => Some(-dy / 3.0),
+        2 => Some(-dy),
+        _ if dy.abs() >= NOTCH_MIN_PX => Some(-dy.signum() * (dy.abs() / 100.0).round().max(1.0)),
+        _ => None,
+      };
+      match notches {
+        Some(n) => self.nav.wheel_zoom(&mut self.view, n, at, now_ms()),
+        None => self.nav.zoom_by(&mut self.view, (-dy / ZOOM_PX).exp(), at),
+      }
+      return;
+    }
+    if dx == 0.0 && dy == 0.0 {
+      return;
+    }
+    let notch = match delta_mode {
+      1 | 2 => [dx, dy].iter().all(|d| *d == 0.0 || line_notch(*d, ticks)),
+      _ => (dx == 0.0 || dy == 0.0) && pixel_notch(dx + dy, ticks),
+    };
+    let (mut dx, mut dy) = (dx, dy);
+    if shift && dx == 0.0 {
+      (dx, dy) = (dy, 0.0);
+    }
+    let dpr = self.view.scale / oxnote_canvas::PX_PER_PT;
+    let (sx, sy) = match delta_mode {
+      1 => (LINE_PX * dpr, LINE_PX * dpr),
+      2 => (self.view.size_px.0 as f32, self.view.size_px.1 as f32),
+      _ => (dpr, dpr),
+    };
+    self.nav.scroll(&mut self.view, -dx * sx, -dy * sy, notch, now_ms());
+  }
+
   /// The tip to show for the hovering pointer, where it would do something on the page.
   fn preview(&self) -> Option<Preview> {
     let (kind, at) = self.hover?;

@@ -43,23 +43,50 @@ pub fn pixel_notch(delta_px: f32, wheel_delta: f32) -> bool {
   delta_px.abs() >= NOTCH_MIN_PX && notches_of(wheel_delta, 120.0)
 }
 
+/// The same for an event in lines or pages, which only wheels send: whole ones, unless `wheelDelta` tells of a part of
+/// a notch.
+pub fn line_notch(delta: f32, wheel_delta: f32) -> bool {
+  notches_of(delta, 1.0) && (wheel_delta.is_nan() || wheel_delta == 0.0 || notches_of(wheel_delta, 120.0))
+}
+
 /// How long a wheel notch glides.
 pub const GLIDE_MS: f64 = 250.0;
 /// A notch added to a glide speeds it up over this time.
 const GLIDE_RAMP_MS: f64 = 32.0;
-/// The first frame of a glide or fling shows this much of it.
+/// The first frame of a glide or fling shows this much of it, less on displays with more frames.
 pub const FRAME_MS: f64 = 16.0;
 /// Deltas this soon after one finer than a notch belong to the same touchpad or high-resolution wheel.
 const PRECISE_STREAM_MS: f64 = 100.0;
 
-/// When a frame started at `now_ms` is seen: at the coming refresh, however late after the last one it started.
-/// `refresh`: time since some refresh (negative before one) and the refresh period, in ms; `now_ms` if unknown.
-pub fn shown_ms(now_ms: f64, refresh: Option<(f64, f64)>) -> f64 {
-  match refresh {
-    Some((since, period)) if since.is_finite() && (1.0..=100.0).contains(&period) => {
-      now_ms - since.rem_euclid(period) + period
-    }
-    _ => now_ms,
+/// A notch added after a stall is charged at most this much of it.
+const STALL_MS: f64 = 34.0;
+
+/// When frames are seen, for animations: even steps from uneven frame starts, never backwards.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameClock {
+  /// Start and answer of the latest frame.
+  last: Option<(f64, f64)>,
+}
+
+impl FrameClock {
+  /// When a frame that starts at `now_ms` is seen: at the coming refresh, or the one after if it is too late for that.
+  /// `refresh`: time since some refresh (negative before one) and the refresh period, in ms; `now_ms` if unknown.
+  pub fn shown_ms(&mut self, now_ms: f64, refresh: Option<(f64, f64)>) -> f64 {
+    let due = match refresh {
+      Some((since, period)) if since.is_finite() && (1.0..=100.0).contains(&period) => {
+        // starts cluster around a refresh, some just before it: those cannot make it either
+        let lead = period / 4.0;
+        now_ms + lead - (since + lead).rem_euclid(period) + period
+      }
+      _ => now_ms,
+    };
+    let shown = match self.last {
+      // two frames for one refresh: the display is faster than reported, or its timing was unknown for a moment
+      Some((at, shown)) if due <= shown => shown + (now_ms - at).max(0.0),
+      _ => due,
+    };
+    self.last = Some((now_ms, shown));
+    shown
   }
 }
 pub const ZOOM_ANIM_MS: f64 = 120.0;
@@ -159,7 +186,7 @@ struct Sample {
 struct Fling {
   vx: f32,
   vy: f32,
-  /// Start of the decay on the frame clock: [`FRAME_MS`] before the first `step`, which already moves on.
+  /// Start of the decay on the frame clock: one frame before the first `step`, which already moves on.
   start_ms: Option<f64>,
   /// Frame clock timestamp of the latest `step`.
   last_now_ms: Option<f64>,
@@ -178,6 +205,8 @@ struct Glide {
   ramp: f64,
   len: f64,
   start_ms: Option<f64>,
+  /// Goes on from another glide, no `step` yet.
+  resumes: bool,
   /// Time into the glide of the latest `step`.
   t: f64,
 }
@@ -202,6 +231,7 @@ impl Glide {
       ramp,
       len,
       start_ms,
+      resumes: start_ms.is_some(),
       t: 0.0,
     }
   }
@@ -230,10 +260,13 @@ impl Glide {
     }
   }
 
-  /// Moves to `now_ms`; the new origin, and whether it goes on.
-  fn step(&mut self, now_ms: f64) -> (f32, bool) {
-    let start = *self.start_ms.get_or_insert(now_ms - FRAME_MS);
-    self.t = self.t.max(now_ms - start);
+  /// Moves to `now_ms`; the new origin, and whether it goes on. `frame_ms`: how much the first frame shows.
+  fn step(&mut self, now_ms: f64, frame_ms: f64) -> (f32, bool) {
+    let start = self.start_ms.get_or_insert(now_ms - frame_ms);
+    if std::mem::take(&mut self.resumes) {
+      *start = start.max(now_ms - STALL_MS);
+    }
+    self.t = now_ms - *start;
     if self.t >= self.len {
       return (self.target, false);
     }
@@ -248,7 +281,7 @@ fn aim(glide: &mut Option<Glide>, origin: f32, target: f32) {
     Some(g) if g.speed() * distance > 0.0 => (g.speed(), g.start_ms.map(|s| s + g.t)),
     _ => (0.0, None),
   };
-  *glide = (distance != 0.0).then(|| Glide::new(target, distance, v0, start_ms));
+  *glide = (distance.is_finite() && distance != 0.0).then(|| Glide::new(target, distance, v0, start_ms));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -261,6 +294,9 @@ pub struct Navigator {
   glide_y: Option<Glide>,
   /// When a wheel or touchpad delta finer than a notch came last.
   precise_ms: Option<f64>,
+  /// Time of the latest `step`, and the usual time between two.
+  stepped_ms: Option<f64>,
+  frame_ms: Option<f64>,
   samples: VecDeque<Sample>,
 }
 
@@ -277,15 +313,22 @@ impl Navigator {
   }
 
   /// Scrolls by a wheel or touchpad delta. Whole notches of a mouse wheel (`notch`) glide there with the next frames,
-  /// adding up; anything finer follows the fingers and moves the view at once.
+  /// adding up; anything finer follows the fingers, moves the view at once and ends a glide where it is.
   pub fn scroll(&mut self, view: &mut View, dx_px: f32, dy_px: f32, notch: bool, now_ms: f64) {
     self.stop_fling();
-    if !(dx_px.is_finite() && dy_px.is_finite()) {
+    let k = view.px_per_pt();
+    if !(dx_px.is_finite() && dy_px.is_finite() && k.is_finite() && k > 0.0) {
       return;
     }
-    let streaming = self.precise_ms.is_some_and(|t| now_ms - t <= PRECISE_STREAM_MS);
+    let streaming = (self.precise_ms).is_some_and(|t| (0.0..=PRECISE_STREAM_MS).contains(&(now_ms - t)));
     // during a zoom animation, which moves the origin itself, there is nothing to glide on
     let glides = notch && !streaming && !self.reduced_motion && self.zoom.is_none();
+    if !glides {
+      if !notch || streaming {
+        self.precise_ms = Some(now_ms);
+      }
+      return self.pan(view, dx_px, dy_px);
+    }
     let from = view.origin;
     let mut to = *view;
     to.pan_px(dx_px, dy_px);
@@ -298,16 +341,6 @@ impl Navigator {
     let mut target = *view;
     target.origin = Point::new(ahead(&self.glide_x, from.x, dx), ahead(&self.glide_y, from.y, dy));
     clamp(&mut target, self.content);
-    if !glides {
-      if !notch || streaming {
-        self.precise_ms = Some(now_ms);
-      }
-      view.origin = to.origin;
-      clamp(view, self.content);
-      if self.glide_x.is_none() && self.glide_y.is_none() {
-        return;
-      }
-    }
     aim(&mut self.glide_x, view.origin.x, target.origin.x);
     aim(&mut self.glide_y, view.origin.y, target.origin.y);
   }
@@ -452,7 +485,17 @@ impl Navigator {
     self.samples.clear();
   }
 
+  /// Moves the view on to `now_ms` ([`FrameClock::shown_ms`]); a time before the latest one counts as that one.
+  /// Whether the view still moves.
   pub fn step(&mut self, view: &mut View, now_ms: f64) -> bool {
+    let now_ms = self.stepped_ms.map_or(now_ms, |t| now_ms.max(t));
+    let since = now_ms - self.stepped_ms.replace(now_ms).unwrap_or(now_ms);
+    let usual = self.frame_ms.unwrap_or(FRAME_MS);
+    // not two frames for one refresh, nor a pause
+    if (2.0..=STALL_MS).contains(&since) {
+      self.frame_ms = Some(usual + (since - usual) / 4.0);
+    }
+    let first_ms = usual.min(FRAME_MS);
     if let Some(anim) = &mut self.zoom
       && anim.follow
     {
@@ -497,7 +540,7 @@ impl Navigator {
         (&mut self.glide_y, &mut view.origin.y),
       ] {
         if let Some(g) = glide {
-          let (to, more) = g.step(now_ms);
+          let (to, more) = g.step(now_ms, first_ms);
           *origin = to;
           if !more {
             *glide = None;
@@ -508,7 +551,7 @@ impl Navigator {
     }
 
     if let Some(mut fling) = self.fling {
-      let start_ms = *fling.start_ms.get_or_insert(now_ms - FRAME_MS);
+      let start_ms = *fling.start_ms.get_or_insert(now_ms - first_ms);
       fling.last_now_ms = Some(now_ms);
       let t = (now_ms - start_ms).max(0.0);
       let decay = (-t / FLING_TAU_MS).exp();
@@ -1370,15 +1413,96 @@ mod tests {
   }
 
   #[test]
-  fn precise_scrolling_during_a_glide_loses_no_distance() {
+  fn precise_scrolling_stops_a_glide_where_it_is() {
+    for (dx, dy) in [(0.0, -30.0), (0.0, 30.0), (-30.0, 0.0)] {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      view.origin = Point::new(200.0, 200.0);
+      notch_down(&mut nav, &mut view, 0.0);
+      nav.step(&mut view, 0.0);
+      let (at, k) = (view.origin, view.px_per_pt());
+      nav.scroll(&mut view, dx, dy, false, 8.0);
+      // what was left of the glide is dropped
+      assert_point_close(view.origin, Point::new(at.x - dx / k, at.y - dy / k), 1e-3);
+      assert!(!nav.animating());
+      let there = view.origin;
+      assert!(!nav.step(&mut view, 16.0));
+      assert_eq!(view.origin, there);
+    }
+  }
+
+  #[test]
+  fn a_stall_does_not_use_up_a_notch() {
+    for stall in [100.0, 300.0] {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      notch_down(&mut nav, &mut view, 0.0);
+      nav.step(&mut view, 0.0);
+      nav.step(&mut view, 16.0);
+      let y = view.origin.y;
+      notch_down(&mut nav, &mut view, 16.0 + stall);
+      nav.step(&mut view, 20.0 + stall);
+      let share = (view.origin.y - y) / (2.0 * notch_pt(&view) - y);
+      assert!((0.05..0.4).contains(&share), "{share} at once after {stall} ms");
+      step_to_end(&mut nav, &mut view, 36.0 + stall, 16.0);
+      assert_close(view.origin.y, 2.0 * notch_pt(&view), 1e-2);
+    }
+  }
+
+  #[test]
+  fn time_never_runs_backwards() {
+    let glide: fn(&mut Navigator, &mut View) = |n, v| notch_down(n, v, 0.0);
+    let zoom: fn(&mut Navigator, &mut View) = |n, v| n.wheel_zoom(v, 1.0, Point::new(300.0, 200.0), 0.0);
+    let pinch: fn(&mut Navigator, &mut View) = |n, v| n.pinch_zoom(v, 1.2, Point::new(300.0, 200.0), 0.0);
+    let fling: fn(&mut Navigator, &mut View) = |n, v| {
+      for i in 0..=12 {
+        n.touch_pan(v, 0.0, -16.0, f64::from(i * 8));
+      }
+      n.release(96.0);
+    };
+    for (name, start) in [("glide", glide), ("zoom", zoom), ("pinch", pinch), ("fling", fling)] {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      start(&mut nav, &mut view);
+      nav.step(&mut view, 16.0);
+      nav.step(&mut view, 48.0);
+      let at = (view.origin, view.zoom);
+      assert!(nav.step(&mut view, 40.0), "{name}");
+      assert_eq!((view.origin, view.zoom), at, "{name} stays");
+      let (mut even, mut same) = (nav.clone(), view);
+      nav.step(&mut view, 56.0);
+      even.step(&mut same, 56.0);
+      assert_ne!((view.origin, view.zoom), at, "{name} goes on");
+      assert_eq!((view.origin, view.zoom), (same.origin, same.zoom), "{name}");
+    }
+  }
+
+  #[test]
+  fn the_first_frame_moves_no_further_than_the_next_ones_allow() {
+    for hz in [60.0, 120.0, 240.0] {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      let dt = 1000.0 / hz;
+      let mut now = 0.0;
+      for _ in 0..40 {
+        nav.step(&mut view, now);
+        now += dt;
+      }
+      notch_down(&mut nav, &mut view, now);
+      nav.step(&mut view, now);
+      let first = view.origin.y;
+      nav.step(&mut view, now + dt);
+      let second = view.origin.y - first;
+      assert!(
+        (1.0..1.3).contains(&(first / second)),
+        "{hz} Hz: {first}, then {second}"
+      );
+    }
+  }
+
+  #[test]
+  fn a_view_without_a_scale_does_not_glide() {
     let (mut nav, mut view) = (default_nav(), default_view());
+    view.scale = 0.0;
     notch_down(&mut nav, &mut view, 0.0);
-    nav.step(&mut view, 0.0);
-    let y = view.origin.y;
-    nav.scroll(&mut view, 0.0, -30.0, false, 8.0);
-    assert_close(view.origin.y, y + 30.0 / view.px_per_pt(), 1e-3);
-    step_to_end(&mut nav, &mut view, 16.0, 16.0);
-    assert_close(view.origin.y, 150.0 / view.px_per_pt(), 1e-2);
+    assert!(!nav.animating());
+    assert_eq!(view.origin, Point::ZERO);
   }
 
   #[test]
@@ -1449,22 +1573,48 @@ mod tests {
 
   #[test]
   fn uneven_frame_starts_give_even_motion() {
-    // starts 0.5 to 6 ms after the refresh they were asked for, one refresh missed
+    // starts from just before to 6 ms after the refresh they were asked for, one refresh missed
     let period = 1000.0 / 60.0;
-    let starts = [(0, 0.5), (1, 6.0), (2, 1.0), (3, 4.0), (5, 0.7), (6, 5.0)];
-    for (refresh, late) in starts {
-      let now = 700.0 + f64::from(refresh) * period + late;
-      // the refresh last reported may be a few back, or the coming one
-      for reported in [-3.0, 0.0, 1.0] {
-        let since = late - reported * period;
-        let shown = shown_ms(now, Some((since, period)));
+    let starts = [
+      (0, 0.5),
+      (1, -0.1),
+      (2, 0.1),
+      (3, 6.0),
+      (4, 0.0),
+      (5, -2.0),
+      (7, 0.7),
+      (8, 5.0),
+    ];
+    // the refresh last reported may be a few back, or the coming one
+    for reported in [-3.0, 0.0, 1.0] {
+      let mut clock = FrameClock::default();
+      for (refresh, late) in starts {
+        let now = 700.0 + f64::from(refresh) * period + late;
+        let shown = clock.shown_ms(now, Some((late - reported * period, period)));
         let want = 700.0 + f64::from(refresh + 1) * period;
         assert!((shown - want).abs() < 1e-6, "{shown}, want {want}");
       }
     }
-    assert_eq!(shown_ms(5.0, None), 5.0);
-    assert_eq!(shown_ms(5.0, Some((1.0, 0.0))), 5.0);
-    assert_eq!(shown_ms(5.0, Some((1.0, f64::NAN))), 5.0);
+    for unknown in [None, Some((1.0, 0.0)), Some((1.0, f64::NAN)), Some((f64::NAN, period))] {
+      assert_eq!(FrameClock::default().shown_ms(5.0, unknown), 5.0);
+    }
+  }
+
+  #[test]
+  fn every_frame_is_shown_later_than_the_one_before() {
+    let period = 1000.0 / 60.0;
+    // a second display at 144 Hz; the timing is unknown now and then
+    let mut clock = FrameClock::default();
+    let mut last = 0.0;
+    for frame in 1..200 {
+      let now = f64::from(frame) * 1000.0 / 144.0;
+      let shown = clock.shown_ms(now, (frame % 7 != 0).then_some((now, period)));
+      assert!(shown > last + 1.0, "frame {frame}: {last} to {shown}");
+      assert!((-1e-6..=1.5 * period).contains(&(shown - now)), "{shown} at {now}");
+      last = shown;
+    }
+    // the clock itself steps back
+    assert!(clock.shown_ms(3.0, None) >= last);
   }
 
   #[test]
@@ -1485,6 +1635,17 @@ mod tests {
       assert!(!pixel_notch(px, ticks), "{px} {ticks}");
     }
     assert!(!pixel_notch(100.0, f32::NAN));
+  }
+
+  #[test]
+  fn browser_notches_in_lines() {
+    for (lines, ticks) in [(3.0, -120.0), (-1.0, 120.0), (3.0, 0.0), (3.0, f32::NAN)] {
+      assert!(line_notch(lines, ticks), "{lines} {ticks}");
+    }
+    // a third of a notch of a high-resolution wheel
+    for (lines, ticks) in [(1.0, -40.0), (0.5, 0.0), (0.0, 0.0)] {
+      assert!(!line_notch(lines, ticks), "{lines} {ticks}");
+    }
   }
 
   #[test]

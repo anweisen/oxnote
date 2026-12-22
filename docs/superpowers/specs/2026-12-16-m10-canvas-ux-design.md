@@ -89,13 +89,14 @@ holds the animations and fling state and changes a `View` passed in. The desktop
   `max(1, round(|deltaY| / 100))` notches. Desktop notches = lines / 3.
 - **Wheel glide (M19-5).** `Navigator::scroll`: a whole notch moves the target of its axis (clamped to the bounds)
   and the origin follows on a closed form over `GLIDE_MS = 250`: from rest a cubic ease-out at full speed, whose first
-  frame shows `FRAME_MS = 16` of it (18 %); a notch added on the way keeps the speed, reaches the new peak within 32 ms
+  frame shows one frame of it (at most `FRAME_MS = 16`, 18 %); a notch added on the way keeps the speed, reaches the new peak within 32 ms
   and eases out again. Turning back drops what was left and starts from where the page is. Not eased: pixel deltas,
   parts of a notch and anything within 100 ms after one (a touchpad's stream), reduced motion. Notches: on Windows the
   system's lines and characters per notch, elsewhere 3 lines; web line or page mode, or `|delta| >= 50` px with a
-  `wheelDelta` of whole 120s. Any contact, pan, zoom, page switch, fit or key other than a modifier stops it, and
+  `wheelDelta` of whole 120s. Any contact, pan (also by such finer deltas), zoom, page switch, fit or key other than a modifier stops it, and
   wheel, touchpad and pinch do nothing while a pointer draws. Steps use the time the frame is shown: the next
-  compositor refresh on Windows, the browser's frame time on the web.
+  compositor refresh on Windows, the browser's frame time on the web; time never runs backwards. A notch after a stall
+  is charged at most 34 ms of it.
 - **Fling (M10-7).** Touch pans feed `(t_ms, dx, dy)` samples. On the last finger's lift the velocity is the sum of
   the deltas of the last `FLING_WINDOW_MS = 100` ms over their time span, capped at `FLING_MAX_SPEED = 8` px/ms; no
   fling below `FLING_MIN_SPEED = 0.15` px/ms or when the last sample is older than 50 ms at the lift (the finger had

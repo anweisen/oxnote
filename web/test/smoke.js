@@ -1901,6 +1901,21 @@ server.listen(0, async () => {
       keys.map((s) => s.animating).join() === "false,true,true,false",
       `a key stops a glide, a modifier does not: ${keys.map((s) => s.animating)}`,
     );
+    // the page stays where it is under a stroke, whatever the wheel or a touchpad does; no frame is asked for
+    await navPage.evaluate(() => window.oxnote.setTool("pen"));
+    await mouse(nc, "mousePressed", nx - 200, ny);
+    await mouse(nc, "mouseMoved", nx - 180, ny);
+    const underStroke = await dispatch([
+      { deltaY: 100, wheelDeltaY: -120 },
+      { deltaY: 20, wheelDeltaY: -20 },
+      { deltaY: -100, ctrlKey: true },
+    ]);
+    await navPage.waitForTimeout(100);
+    underStroke.push(await viewState(navPage));
+    await mouse(nc, "mouseReleased", nx - 180, ny, { buttons: 0 });
+    const views = new Set(underStroke.map((s) => [s.x, s.y, s.zoom, s.animating].join()));
+    check(views.size === 1 && !underStroke[0].animating, `the wheel moves nothing during a stroke: ${[...views].join(" | ")}`);
+    await takeDowns(navPage);
     for (let i = 0; i < 50; i++) await cdpWheel(nc, -120, 0);
     const top = await settled(navPage);
     check(Math.abs(top.y + 24) <= 0.1, `scrolling up stops 24 pt above the page (y ${top.y})`);

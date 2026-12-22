@@ -1,7 +1,7 @@
 //! What the system says about the display's refresh and the mouse wheel, for scroll animations.
 
 /// The time since a display refresh and the refresh period, in ms (Windows, from the compositor), for
-/// [`oxnote_canvas::nav::shown_ms`]; `None` where frames start with the refresh or nothing tells.
+/// [`oxnote_canvas::nav::FrameClock`]; `None` where frames start with the refresh or nothing tells.
 #[cfg(windows)]
 #[allow(
   unsafe_code,
@@ -22,9 +22,18 @@ pub fn last() -> Option<(f64, f64)> {
     QueryPerformanceCounter(&raw mut now).ok()?;
     QueryPerformanceFrequency(&raw mut frequency).ok()?;
   }
-  let (vblank, period) = (info.qpcVBlank, info.qpcRefreshPeriod);
+  in_ms(now, info.qpcVBlank, info.qpcRefreshPeriod, frequency)
+}
+
+/// [`last`] from performance counter ticks; `None` for the zeros of remote sessions and virtual displays.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn in_ms(now: i64, vblank: u64, period: u64, frequency: i64) -> Option<(f64, f64)> {
+  if vblank == 0 || period == 0 || frequency <= 0 {
+    return None;
+  }
+  let since = now.checked_sub(i64::try_from(vblank).ok()?)?;
   let ms = 1000.0 / frequency as f64;
-  Some(((now - vblank as i64) as f64 * ms, period as f64 * ms))
+  Some((since as f64 * ms, period as f64 * ms))
 }
 
 #[cfg(not(windows))]
@@ -60,4 +69,33 @@ pub fn wheel_notch() -> (f32, f32) {
 pub fn wheel_notch() -> (f32, f32) {
   use oxnote_canvas::nav::LINES_PER_NOTCH;
   (LINES_PER_NOTCH, LINES_PER_NOTCH)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::in_ms;
+
+  #[test]
+  fn refresh_times_from_ticks() {
+    assert_eq!(in_ms(1_050_000, 1_000_000, 200_000, 10_000_000), Some((5.0, 20.0)));
+    assert_eq!(in_ms(1_000_000, 1_050_000, 100_000, 10_000_000), Some((-5.0, 10.0)));
+  }
+
+  #[test]
+  fn refresh_times_that_say_nothing() {
+    for (now, vblank, period, frequency) in [
+      (5, 0, 1, 1),
+      (5, 1, 0, 1),
+      (5, 1, 1, 0),
+      (5, 1, 1, -1),
+      (5, u64::MAX, 1, 1),
+      (i64::MIN, 1, 1, 1),
+    ] {
+      assert_eq!(
+        in_ms(now, vblank, period, frequency),
+        None,
+        "{now} {vblank} {period} {frequency}"
+      );
+    }
+  }
 }

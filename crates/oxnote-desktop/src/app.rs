@@ -36,7 +36,7 @@ use crate::settings::SettingsFile;
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
-use oxnote_canvas::nav::{LINES_PER_NOTCH, ZOOM_PX, notches_of, shown_ms, whole_notches};
+use oxnote_canvas::nav::{FrameClock, LINES_PER_NOTCH, ZOOM_PX, notches_of, whole_notches};
 use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, StrokeChange, View};
 
 mod automation;
@@ -185,6 +185,7 @@ struct Viewer {
   /// Pan and zoom; size and scale are refreshed in every paint.
   view: View,
   nav: Navigator,
+  frame_clock: FrameClock,
   /// The zoom the last render showed (toolbar and badge).
   shown_zoom: f32,
   page_bounds: Option<oxnote_core::Rect>,
@@ -565,7 +566,9 @@ impl Viewer {
     self.drain_pen(cx);
     let was = self.nav.animating();
     let zoom = self.view.zoom;
-    let shown = shown_ms(self.nav_ms(), crate::refresh::last());
+    // asked before the time is read: the answer may take a moment
+    let refresh = crate::refresh::last();
+    let shown = self.frame_clock.shown_ms(self.nav_ms(), refresh);
     let more = self.nav.step(&mut self.view, shown);
     if was {
       // the last step moved the view too
@@ -618,7 +621,7 @@ impl Viewer {
     }
     let view = self.view;
     self.last_view = Some(view);
-    // a fling loads ahead in its direction; other motion is read from the frames by the canvas
+    // a glide or fling loads ahead in its direction; other motion is read from the frames by the canvas
     let velocity = self.nav.velocity_pt_per_s(&view);
     self
       .host
@@ -1154,7 +1157,9 @@ impl Viewer {
     window: &Window,
     cx: &mut Context<Self>,
   ) {
-    if self.inking {
+    // a pen that touched just before draws already
+    self.drain_pen(cx);
+    if self.inking || matches!(delta, ScrollDelta::Pixels(p) if p == point(px(0.0), px(0.0))) {
       return;
     }
     self.mark_input();
@@ -2379,6 +2384,7 @@ impl Render for Viewer {
                 this.wheel(e.delta, at, m.control || m.platform, m.shift, window, cx);
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
+                this.drain_pen(cx);
                 if this.inking {
                   return;
                 }
@@ -2499,6 +2505,7 @@ pub fn run(mut opts: Options) {
               redraw: true,
               view: View::new((1, 1), 1.0),
               nav: Navigator::default(),
+              frame_clock: FrameClock::default(),
               shown_zoom: 1.0,
               host: default_host(opts.readback),
               canvas_bounds: Bounds::default(),
