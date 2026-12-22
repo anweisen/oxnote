@@ -28,7 +28,8 @@ header .meta { color: #666; font-size: 9pt; }
 .block td { padding: 2pt 4pt; vertical-align: top; }
 .block img { display: block; }
 .block svg { display: block; overflow: visible; }
-.highlighter { position: absolute; mix-blend-mode: multiply; }
+.strokes, .strokes > svg { position: relative; }
+.highlighter { position: absolute; left: 0; top: 0; mix-blend-mode: multiply; }
 .file { display: inline-block; padding: 4pt 8pt; border: 1px solid #ccc; border-radius: 4pt; background: #fafafa; }
 .missing { padding: 4pt; border: 1px dashed #c33; color: #c33; font-size: 9pt; }
 .pdf-page { outline: 1px solid #ccc; }
@@ -231,17 +232,15 @@ impl Renderer<'_> {
     let b = ink.bounds().unwrap_or_default();
     let pad = ink_pad(ink);
     let (x, y) = (num(b.origin.x - pad), num(b.origin.y - pad));
-    let margin = format!("margin-left:{x}pt;margin-top:{y}pt");
-    let mut out = String::new();
     // blending in an SVG stays inside it, so highlighter ink is a layer of its own over the page
-    if has_highlighter(ink) {
-      out = format!(
-        r#"<div class="highlighter" style="{margin}">{}</div>"#,
-        svg(ink, true, false)
-      );
-    }
-    out.push_str(&format!(r#"<div style="{margin}">{}</div>"#, svg(ink, false, true)));
-    out
+    let highlighter = match has_highlighter(ink) {
+      true => format!(r#"<div class="highlighter">{}</div>"#, svg(ink, true, false)),
+      false => String::new(),
+    };
+    format!(
+      r#"<div class="strokes" style="margin-left:{x}pt;margin-top:{y}pt">{highlighter}{}</div>"#,
+      svg(ink, false, true)
+    )
   }
 
   fn file(&self, file: &FileContent) -> String {
@@ -497,19 +496,26 @@ mod tests {
       page_html(&Notebook::new("nb"), &page, "")
     };
     let both = html(vec![pen.clone(), marker]);
+    // positioned elements are painted in document order, above all others: the pen ink is one, too. A z-index would
+    // keep the blending inside.
     assert!(
-      both.contains(".highlighter { position: absolute; mix-blend-mode: multiply; }"),
+      both.contains(".strokes, .strokes > svg { position: relative; }")
+        && both.contains(".highlighter { position: absolute; left: 0; top: 0; mix-blend-mode: multiply; }")
+        && !both.contains("z-index"),
       "{both}"
     );
-    let (_, layer) = both
-      .split_once(r#"<div class="highlighter""#)
-      .expect("a layer of its own");
-    let (layer, rest) = layer.split_once("</div>").unwrap();
+    // one box carries the margin of both, so they cannot separate below a paragraph
+    let (_, ink) = both
+      .split_once(r#"<div class="strokes" style="margin-left:0pt;margin-top:0pt">"#)
+      .expect("one box for the ink");
+    let ink = ink.strip_prefix(r#"<div class="highlighter"><svg"#).expect("first");
+    let (layer, rest) = ink.split_once("</div>").unwrap();
     assert!(
       layer.contains("#ffff00") && layer.contains(r#"<g opacity="0.45">"#),
       "{layer}"
     );
     assert!(!layer.contains("#0000ff"), "{layer}");
+    assert!(rest.starts_with("<svg"), "{rest}");
     assert!(rest.contains("#0000ff") && !rest.contains("#ffff00"), "{rest}");
     assert!(!html(vec![pen]).contains(r#"class="highlighter""#));
   }

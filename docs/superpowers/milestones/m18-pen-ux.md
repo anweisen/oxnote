@@ -195,6 +195,7 @@ Status: implemented 2026-12-22 (found by M18-2), review open.
   included. On a PDF page the new block is a second annotation layer of that page, and later strokes go to the topmost
   one. A text box with a picture counts as a whole. A highlighter stroke that starts on a picture over a PDF page does
   not snap to the text under it.
+- In the HTML export the pen ink of a block stays above its highlighter ink, at the same place, also inside text.
 - 100 printouts with 40 strokes each, 1920x1080, Intel iGPU (`--example bench -- --picture-highlighter`, medians of 4
   alternating runs, before and after): pan p50 2.08 and 2.16 ms at 100 %, 2.04 and 2.08 ms at 50 %, 2.25 and 2.32 ms at
   10 %; p95 2.21 and 2.27, 2.31 and 2.15, 2.31 and 2.44 ms. Image and ink memory unchanged. Dragging highlighter ink
