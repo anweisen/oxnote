@@ -53,7 +53,7 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M15 | Ink fidelity | in progress | [m15](milestones/m15-ink-fidelity.md) | [spec](specs/2026-12-08-m15-ink-fidelity-design.md) | [plan](plans/2026-12-08-m15-ink-fidelity.md) |
 | M16 | Canvas follow-ups | in progress | [m16](milestones/m16-canvas-follow-ups.md) | [spec](specs/2026-12-21-m16-canvas-follow-ups-design.md) | [plan](plans/2026-12-21-m16-canvas-follow-ups.md) |
 | M17 | Logo and app icons | in progress | [m17](milestones/m17-logo-and-app-icons.md) | [spec](specs/2026-12-20-m17-logo-and-app-icons-design.md) | [plan](plans/2026-12-20-m17-logo-and-app-icons.md) |
-| M18 | Pen UX | open | [m18](milestones/m18-pen-ux.md) | none | none |
+| M18 | Pen UX | in progress | [m18](milestones/m18-pen-ux.md) | none | none |
 
 Suggested order (2026-12-16): M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,
 M16, M18 (after M10-6 and M16-2), M12, M13; M7 when a Mac is available.
