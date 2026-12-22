@@ -4,7 +4,10 @@ use oxnote_canvas::nav::{Navigator, PINCH_PX, ZOOM_PX};
 use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
-use oxnote_editor::{Editor, EditorError, PointerKind, Sample, TextCaret, TextPos, Tool};
+use oxnote_editor::settings::response_name;
+use oxnote_editor::{
+  Editor, EditorError, PointerKind, Presets, Sample, Settings, TextCaret, TextPos, Tool, ToolSettings,
+};
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
 
@@ -107,6 +110,7 @@ pub struct Viewer {
   dragging: bool,
   /// Which pointer draws, pans or zooms (fingers pan once a pen was seen).
   router: InputRouter,
+  settings: Settings,
   /// Scroll bounds, the wheel zoom animation and the touch fling.
   nav: Navigator,
   /// The mouse pointer dragging the view (`Route::Pan`): its moves never fling.
@@ -198,6 +202,7 @@ impl Viewer {
       tiles_inline: 0,
       tool: None,
       router: InputRouter::default(),
+      settings: Settings::default(),
       nav: Navigator::default(),
       mouse_pan: None,
       error: None,
@@ -278,7 +283,12 @@ impl Viewer {
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
     let lazy = std::mem::take(&mut self.asset_meta);
-    let opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id, lazy).map_err(js_err)?;
+    let mut opened = open_files(files, std::mem::take(&mut self.unreadable), self.device_id, lazy).map_err(js_err)?;
+    self.settings.apply(&mut opened.editor);
+    // the toolbar keeps its tool, the new editor starts with the pen
+    if let Some(tool) = self.tool {
+      opened.editor.set_tool(tool).map_err(js_err)?;
+    }
     let (rows, pages) = tree_from_index(&opened.editor.index());
     self.opened = Some(opened);
     self.pages = pages;
@@ -342,11 +352,12 @@ impl Viewer {
     self.opened.as_ref().is_some_and(|o| !o.editor.is_read_only())
   }
 
-  /// `hand`, `pen`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (mouse and fingers pan, the pen
+  /// `hand`, `pen`, `pencil`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (mouse and fingers pan, the pen
   /// keeps writing with the last other tool, the pen tool after the text tool).
   pub fn set_tool(&mut self, name: &str) {
     let tool = match name {
       "pen" => Some(Tool::Pen),
+      "pencil" => Some(Tool::Pencil),
       "marker" => Some(Tool::Highlighter),
       "eraser" => Some(Tool::Eraser),
       "lasso" => Some(Tool::Lasso),
@@ -380,7 +391,8 @@ impl Viewer {
       Some(Tool::Eraser) => "eraser",
       Some(Tool::Lasso) => "lasso",
       Some(Tool::Text) => "text",
-      Some(Tool::Pen | Tool::Pencil) => "pen",
+      Some(Tool::Pen) => "pen",
+      Some(Tool::Pencil) => "pencil",
     }
     .into()
   }
@@ -459,9 +471,68 @@ impl Viewer {
     cancel
   }
 
-  /// Touch setting of this browser: `mode` `auto`, `draw` or `pan`, and whether a pen was seen here before.
-  pub fn set_touch(&mut self, mode: &str, pen_seen: bool) {
-    self.router = InputRouter::new(TouchMode::parse(mode).unwrap_or_default(), pen_seen);
+  /// The settings of this browser as `settings` gave them; whatever is missing or invalid gets its default.
+  pub fn set_settings(&mut self, json: &str) {
+    self.settings = Settings::parse(json);
+    self.router = InputRouter::new(self.settings.touch, self.settings.pen_seen);
+    if let Some(o) = &mut self.opened {
+      self.settings.apply(&mut o.editor);
+    }
+  }
+
+  /// The settings to keep in this browser: the writing tools' presets, what touch does, whether a pen was seen.
+  pub fn settings(&self) -> String {
+    let now = Settings {
+      touch: self.router.mode(),
+      pen_seen: self.router.pen_seen(),
+      ..self.settings
+    };
+    now.to_json()
+  }
+
+  /// What the selected writing tool offers and has chosen, as JSON `{colors: [{name, css, on}], widths: [{mm, dot,
+  /// on}], responses: [{name, on}]}` (`dot`: size relative to the widest); `None` for the other tools.
+  pub fn pen_row(&self) -> Option<String> {
+    let tool = self.tool?.ink()?;
+    let (presets, chosen) = (Presets::of(tool), self.settings.tool(tool));
+    let colors = presets.colors.iter();
+    let widths = presets.widths_mm.iter();
+    let responses = presets.responses.iter();
+    let row = serde_json::json!({
+      "colors": colors
+        .map(|c| serde_json::json!({"name": c.name, "css": c.color.hex_rgb(), "on": *c == chosen.color}))
+        .collect::<Vec<_>>(),
+      "widths": widths
+        .map(|w| serde_json::json!({"mm": w, "dot": presets.dot(*w), "on": *w == chosen.width_mm}))
+        .collect::<Vec<_>>(),
+      "responses": responses
+        .map(|r| serde_json::json!({"name": response_name(*r), "on": Some(*r) == chosen.response}))
+        .collect::<Vec<_>>(),
+    });
+    Some(row.to_string())
+  }
+
+  /// Chooses from `pen_row` for the selected writing tool, from its next stroke on; anything else changes nothing.
+  pub fn choose_color(&mut self, name: &str) {
+    self.choose(|presets, t| t.color = presets.color(name).unwrap_or(t.color));
+  }
+
+  pub fn choose_width(&mut self, mm: f64) {
+    self.choose(|presets, t| t.width_mm = presets.width(mm).unwrap_or(t.width_mm));
+  }
+
+  pub fn choose_response(&mut self, name: &str) {
+    self.choose(|presets, t| t.response = presets.response(name).or(t.response));
+  }
+
+  fn choose(&mut self, change: impl FnOnce(Presets, &mut ToolSettings)) {
+    let Some(tool) = self.tool.and_then(Tool::ink) else {
+      return;
+    };
+    change(Presets::of(tool), self.settings.tool_mut(tool));
+    if let Some(o) = &mut self.opened {
+      self.settings.apply(&mut o.editor);
+    }
   }
 
   pub fn set_touch_mode(&mut self, mode: &str) {
@@ -474,10 +545,6 @@ impl Viewer {
     if let Some(o) = &mut self.opened {
       o.editor.keep_touch_strokes();
     }
-  }
-
-  pub fn touch_mode(&self) -> String {
-    self.router.mode().name().into()
   }
 
   /// Whether fingers draw with a tool selected (else they pan and zoom).

@@ -55,7 +55,8 @@ pub struct Palm {
 }
 
 /// What touch does with a drawing tool selected.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TouchMode {
   /// Draws until a pen is seen or expected, then pans and zooms.
   #[default]

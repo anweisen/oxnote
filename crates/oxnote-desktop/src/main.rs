@@ -25,6 +25,8 @@ mod pdf_tiles;
 // the queue is fed by the Windows child window only; `PenEvent` also comes from the automation channel
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pen;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod settings;
 mod stats;
 mod sync_panel;
 mod tree;

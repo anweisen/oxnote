@@ -6,7 +6,7 @@
 // (only the folder the open notebook came from, edits during a save stay unsaved), that a crashing PDF worker is
 // restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
 // Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
-// refuse edits while this browser's own log cannot be read, and that a page background (a grid set by another
+// refuse edits while this browser's own log cannot be read, that the pen settings draw and survive a reload, and that a page background (a grid set by another
 // device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
@@ -939,6 +939,81 @@ server.listen(0, async () => {
     check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_move")})`);
     await multi.close();
 
+    // colour, width and pressure response of the writing tools: broken settings are the defaults, what is chosen draws,
+    // is there after a reload, and the saved ink looks the same then
+    const inkPage = await start(browser, errors);
+    await inkPage.evaluate(() => localStorage.setItem("oxnote-settings", '{"pen": {"color": "bl'));
+    const reload = async (extra) => {
+      await inkPage.reload();
+      await inkPage.waitForFunction(() => /ready/.test(document.getElementById("status").textContent));
+      await pickFolder(inkPage, notebook, { extra });
+      await inkPage.evaluate(() => window.oxnote.setTool("pen"));
+    };
+    await reload();
+    const chosen = () =>
+      inkPage.evaluate(() => [...document.querySelectorAll("#pen-row .on")].map((e) => e.dataset.choice).join());
+    const stage = () => inkPage.locator("#canvas").boundingBox();
+    const withPen = await stage();
+    check((await chosen()) === "black,0.5,normal", `broken settings are the defaults: ${await chosen()}`);
+    for (const [tool, want] of [["marker", "yellow,4"], ["pencil", "dark_grey,0.5,normal"], ["hand", ""]]) {
+      await inkPage.click(`#t-${tool}`);
+      const [got, box] = [await chosen(), await stage()];
+      const same = box.y === withPen.y && box.height === withPen.height;
+      check(got === want && same, `${tool} shows its own settings and the canvas stays: ${got} (${box.y}, ${box.height})`);
+    }
+    await inkPage.click("#t-pen");
+    for (const choice of ["red", "1", "strong"]) await inkPage.click(`#pen-row [data-choice="${choice}"]`);
+    await inkPage.click("#t-eraser");
+    await inkPage.click("#t-pen");
+    check((await chosen()) === "red,1,strong", `the pen's settings are back after the eraser: ${await chosen()}`);
+    if (shots) await inkPage.screenshot({ path: path.join(shots, "web-pen-row.png") });
+    // red pixels of the canvas
+    const redInk = async () => {
+      const shot = (await inkPage.locator("#canvas").screenshot()).toString("base64");
+      return inkPage.evaluate(async (png) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${png}`;
+        await img.decode();
+        const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+        c.drawImage(img, 0, 0);
+        const d = c.getImageData(0, 0, img.width, img.height).data;
+        let n = 0;
+        for (let i = 0; i < d.length; i += 4) n += d[i] > 150 && d[i + 1] < 100 && d[i + 2] < 100;
+        return n;
+      }, shot);
+    };
+    const noRed = await redInk();
+    const ic = await inkPage.context().newCDPSession(inkPage);
+    const press = (type, i) =>
+      ic.send("Input.dispatchMouseEvent", {
+        type,
+        x: withPen.x + 200 + i * 12,
+        y: withPen.y + 250 + (i % 2) * 20,
+        button: "left",
+        buttons: type === "mouseReleased" ? 0 : 1,
+        clickCount: 1,
+        pointerType: "pen",
+        force: 0.3,
+      });
+    await press("mousePressed", 0);
+    for (let i = 1; i <= 20; i++) await press("mouseMoved", i);
+    await inkPage.waitForTimeout(300);
+    const wetRed = (await redInk()) - noRed;
+    await press("mouseReleased", 20);
+    await inkPage.waitForTimeout(300);
+    const drawnRed = (await redInk()) - noRed;
+    check(
+      drawnRed > 300 && Math.abs(wetRed - drawnRed) <= drawnRed * 0.01,
+      `red ink, as wide while drawn as after (${wetRed}, ${drawnRed} pixels)`,
+    );
+    const inkLog = Object.entries(await saveAndRead(inkPage));
+    check(/"width_factor"/.test(inkLog[0][1]), "the log keeps the widths of the strong response");
+    await reload(inkLog.map(([p, text]) => ({ path: p, bytes: [...Buffer.from(text)] })));
+    check((await chosen()) === "red,1,strong", `the settings survive a reload: ${await chosen()}`);
+    const reopenedRed = (await redInk()) - noRed;
+    check(reopenedRed === drawnRed, `reopened ink looks as drawn (${drawnRed}, ${reopenedRed} pixels)`);
+    await inkPage.close();
+
     // fingers draw until a pen is seen, then pan (one) and zoom (two); a palm during a pen stroke is ignored
     const touch = await start(browser, errors);
     await pickFolder(touch, notebook);
@@ -987,11 +1062,12 @@ server.listen(0, async () => {
     got = await taken();
     check(got.length === 2 && got[0][1] === "pen", `the pen draws: ${JSON.stringify(got)}`);
     check((await touch.textContent("#touch")) === "Touch: pan", "after a pen, touch pans");
-    const remembered = await touch.evaluate(() => [
-      localStorage.getItem("oxnote-pen"),
-      localStorage.getItem("oxnote-touch"),
-    ]);
-    check(remembered.join() === "1,auto", `the seen pen is remembered: ${remembered}`);
+    const stored = () => touch.evaluate(() => JSON.parse(localStorage.getItem("oxnote-settings")));
+    const remembered = await stored();
+    check(
+      remembered.pen_seen === true && remembered.touch === "auto",
+      `the seen pen is remembered: ${JSON.stringify(remembered)}`,
+    );
     // the pen left the range (hover counts as near for a moment)
     await touch.waitForTimeout(400);
     const beforePan = await shot();
@@ -1025,7 +1101,7 @@ server.listen(0, async () => {
     await drag(tx - 100, ty - 120, 60, 0);
     got = await taken();
     check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
-    check((await touch.evaluate(() => localStorage.getItem("oxnote-touch"))) === "draw", "the toggle is remembered");
+    check((await stored()).touch === "draw", "the toggle is remembered");
     // M10-3 with "Touch: draw": a palm stroke that ended just before the pen comes into range is taken back, one in
     // progress when the pen hovers is dropped, and a contact larger than a finger draws nothing. Ink is measured where
     // each one goes (the pen hovering draws its own pointer elsewhere).
@@ -1171,6 +1247,7 @@ server.listen(0, async () => {
       [-200, "a press on the page list", pageList],
       [-240, "a key press", () => touch.keyboard.press("Shift")],
       [210, "click-only activation of Fit width", () => touch.evaluate(() => document.getElementById("fit").click())],
+      [130, "choosing a colour", () => touch.click('#pen-row [data-choice="blue"]')],
       [170, "click-only activation of Hand", () => touch.evaluate(() => document.getElementById("t-hand").click())],
     ]) {
       const blank = await ink(y);

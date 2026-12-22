@@ -4129,3 +4129,87 @@ fn tighter_motion_level_over_budget_preserves_the_previous_zoom_range() {
     }
   }
 }
+
+/// Pen lines of every offered width with the pressure rising from 0 to 1, drawn with `style`: committed as a golden,
+/// and the same while still wet.
+fn check_presets(name: &str, style: oxnote_ink::InkStyle, widths_mm: &[f32]) {
+  let Some(gpu) = gpu() else { return };
+  let (mut wet, mut committed) = (Vec::new(), Vec::new());
+  for (i, mm) in widths_mm.iter().enumerate() {
+    let style = oxnote_ink::InkStyle {
+      width: oxnote_ink::mm_to_pt(*mm),
+      ..style
+    };
+    let y = 14.0 + i as f32 * 26.0;
+    let mut builder = oxnote_ink::StrokeBuilder::new(style, oxnote_ink::PointerKind::Pen);
+    let at = |j: u32| {
+      let t = j as f32 / 60.0;
+      oxnote_ink::Sample::with_pressure(12.0 + t * 130.0, y + t * 9.0, t, j * 4)
+    };
+    builder.push(&(0..=60).map(at).collect::<Vec<_>>());
+    wet.push(stroke(
+      style.tool,
+      style.color,
+      style.width,
+      builder.wet().points.clone(),
+    ));
+    committed.push(builder.finish(StrokeId::new()).unwrap());
+  }
+  let ink = |strokes| page(vec![Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))]);
+  let size = (310, 20 + 52 * widths_mm.len() as u32);
+  let (nb, assets, v) = (
+    Notebook::new("t"),
+    MemoryAssetStore::new(),
+    view(size, 1.5, Point::ZERO),
+  );
+  let p = ink(committed);
+  let rgba = render(&gpu, &p, &nb, &assets, v);
+  let wider = render(&gpu, &scale_strokes(&p, 1.5), &nb, &assets, v);
+  check_controls(name, size, &rgba, DEFAULT, Some(&wider));
+
+  let options = CanvasOptions {
+    system_fonts: false,
+    ..Default::default()
+  };
+  let mut canvas = Canvas::with_options(&gpu.device, &gpu.queue, FORMAT, options);
+  canvas.set_page(&gpu.device, &gpu.queue, &ink(Vec::new()), &nb, &assets);
+  let mut drawing = |strokes: &[Stroke]| {
+    canvas.set_wet(&gpu.device, &gpu.queue, strokes);
+    render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &v)
+  };
+  // wet ink still has the points thinning drops, and opaque ink from 2 px on blends the edge of every segment (M9-3)
+  let edges = Tolerance {
+    max_mismatch: 0.01,
+    ..DEFAULT
+  };
+  check_with(name, size, &drawing(&wet), edges);
+  for s in &mut wet {
+    s.width *= 1.2;
+  }
+  assert_rejected(name, "1.2x wet width", size, &drawing(&wet), edges);
+}
+
+#[test]
+fn pen_widths_per_pressure_response() {
+  use oxnote_ink::{InkStyle, Response};
+  for (name, response) in [
+    ("pen_response_off", Response::Off),
+    ("pen_response_normal", Response::Normal),
+    ("pen_response_strong", Response::Strong),
+  ] {
+    let style = InkStyle {
+      response,
+      ..InkStyle::pen()
+    };
+    check_presets(name, style, &[0.25, 0.35, 0.5, 0.7, 1.0]);
+  }
+}
+
+#[test]
+fn highlighter_widths_ignore_pressure() {
+  check_presets(
+    "highlighter_widths",
+    oxnote_ink::InkStyle::highlighter(),
+    &[3.0, 4.0, 6.0, 8.0],
+  );
+}

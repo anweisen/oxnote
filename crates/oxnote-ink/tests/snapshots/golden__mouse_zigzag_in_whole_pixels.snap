@@ -1,6 +1,6 @@
 ---
 source: crates/oxnote-ink/tests/golden.rs
-expression: "build(InkStyle::highlighter(), PointerKind::Mouse, &events)"
+expression: v
 ---
 {
   "color": {
@@ -192,5 +192,5 @@ expression: "build(InkStyle::highlighter(), PointerKind::Mouse, &events)"
     }
   ],
   "tool": "highlighter",
-  "width": 12.0
+  "width": 11.338582992553711
 }

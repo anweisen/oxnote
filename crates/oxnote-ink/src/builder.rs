@@ -111,8 +111,9 @@ impl StrokeBuilder {
         self.commit(s);
       }
     }
+    let response = self.wet.style.response;
     let t0 = self.t0.unwrap_or_else(|| predicted.first().map_or(0, |s| s.t_ms));
-    self.wet.points.extend(predicted.iter().map(|s| s.point(t0)));
+    self.wet.points.extend(predicted.iter().map(|s| s.point(t0, response)));
   }
 
   pub fn wet(&self) -> &WetStroke {
@@ -125,7 +126,7 @@ impl StrokeBuilder {
 
   fn commit(&mut self, s: Sample) {
     let t0 = *self.t0.get_or_insert(s.t_ms);
-    let mut p = s.point(t0);
+    let mut p = s.point(t0, self.wet.style.response);
     if let Some(last) = self.last_raw {
       if last.x == s.x && last.y == s.y && last.pressure == s.pressure && last.tilt == s.tilt {
         return;

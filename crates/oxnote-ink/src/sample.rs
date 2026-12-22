@@ -1,6 +1,8 @@
 use oxnote_core::InkPoint;
 use serde::{Deserialize, Serialize};
 
+use crate::style::Response;
+
 /// What produced a pointer event. The eraser end of a pen erases whatever tool is selected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -63,16 +65,13 @@ impl Sample {
     self
   }
 
-  /// Resolve the pen response and record time relative to the stroke start.
-  pub fn point(&self, t0: u32) -> InkPoint {
+  /// The point as drawn with `response`, its time relative to the stroke start `t0`.
+  pub fn point(&self, t0: u32, response: Response) -> InkPoint {
     InkPoint {
       x: self.x,
       y: self.y,
       pressure: self.pressure,
-      width_factor: self.pressure.map(|p| {
-        use oxnote_core::ink::quant;
-        crate::pressure_width(quant::pressure_value(quant::pressure(p)))
-      }),
+      width_factor: self.pressure.map(|p| response.factor(p)),
       tilt: self.tilt,
       azimuth: self.azimuth,
       t_ms: Some(self.t_ms.wrapping_sub(t0)),

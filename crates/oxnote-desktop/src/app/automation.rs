@@ -508,6 +508,10 @@ impl Viewer {
     };
     let k = view.px_per_pt();
     let pen_mode = self.with_router(|r| r.pen_mode());
+    let pen_row: serde_json::Map<_, _> = {
+      let row = self.pen_row.borrow();
+      row.iter().map(|(name, b)| (name.clone(), rect(*b))).collect()
+    };
     let content = self
       .page_bounds
       .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
@@ -524,6 +528,8 @@ impl Viewer {
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),
+      "settings": self.settings,
+      "pen_row": pen_row,
       "toolbar": self.toolbar.borrow().iter().map(|b| rect(*b)).collect::<Vec<_>>(),
     }))
   }

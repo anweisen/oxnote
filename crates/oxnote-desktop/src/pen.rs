@@ -12,9 +12,8 @@ use std::time::Duration;
 
 use oxnote_canvas::View;
 use oxnote_core::{InkPoint, Stroke, StrokeId};
-use oxnote_editor::InkStyle;
 use oxnote_editor::route::{InputRouter, Palm, Route, TouchMode};
-use oxnote_editor::{PointerKind, Sample};
+use oxnote_editor::{InkStyle, PointerKind, Response, Sample};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PenEvent {
@@ -91,8 +90,8 @@ pub struct PenInput {
   routed: Cell<bool>,
   /// Style of the current ink tool, to draw the stroke in progress without waiting for GPUI.
   style: Cell<Option<InkStyle>>,
-  /// The stroke in progress as drawn from the window procedure.
-  wet: RefCell<Option<Stroke>>,
+  /// The stroke in progress as drawn from the window procedure, with the pressure response it started with.
+  wet: RefCell<Option<(Stroke, Response)>>,
   /// A tool other than the hand is selected (touch may draw or act as the mouse).
   tool: Cell<bool>,
   pub router: RefCell<InputRouter>,
@@ -174,22 +173,22 @@ impl PenInput {
       let mut wet = self.wet.borrow_mut();
       match &e {
         PenEvent::Down(kind, s) => {
-          *wet = self
-            .style
-            .get()
-            .filter(|_| *kind != PointerKind::Eraser)
-            .map(|style| Stroke {
+          *wet = self.style.get().filter(|_| *kind != PointerKind::Eraser).map(|style| {
+            let stroke = Stroke {
               id: StrokeId(uuid::Uuid::nil()),
               tool: style.tool,
               color: style.color,
               width: style.width,
               fit_to_curve: false,
-              points: vec![point(s)].into(),
-            })
+              points: vec![point(s, style.response)].into(),
+            };
+            (stroke, style.response)
+          })
         }
         PenEvent::Move(samples) => {
-          if let Some(w) = wet.as_mut() {
-            w.points.extend(samples.iter().filter(|s| !s.predicted).map(point));
+          if let Some((w, response)) = wet.as_mut() {
+            let drawn = samples.iter().filter(|s| !s.predicted);
+            w.points.extend(drawn.map(|s| point(s, *response)));
           }
         }
         PenEvent::Up | PenEvent::UpAt(_) | PenEvent::Cancel | PenEvent::PalmCancel => *wet = None,
@@ -210,7 +209,7 @@ impl PenInput {
 
   /// The stroke in progress, as far as the window procedure has seen it.
   pub fn wet(&self) -> Option<Stroke> {
-    self.wet.borrow().clone()
+    self.wet.borrow().as_ref().map(|(stroke, _)| stroke.clone())
   }
 
   /// Everything queued, consecutive moves merged into one.
@@ -296,43 +295,6 @@ pub fn palm_events(palm: Palm, inking_touch: bool, takeover: bool) -> Vec<PenEve
     .collect()
 }
 
-/// `oxnote/input` next to the device id: the touch mode and whether this device has seen a pen.
-fn touch_file() -> Option<std::path::PathBuf> {
-  oxnote_store::local::device_id_file().map(|p| p.with_file_name("input"))
-}
-
-/// The touch setting of this device: `touch=auto|draw|pan` and `pen=1` lines.
-pub fn parse_touch(text: &str) -> (TouchMode, bool) {
-  let mut out = (TouchMode::Auto, false);
-  for line in text.lines() {
-    match line.split_once('=') {
-      Some(("touch", v)) => out.0 = TouchMode::parse(v).unwrap_or_default(),
-      Some(("pen", v)) => out.1 = v.trim() == "1",
-      _ => {}
-    }
-  }
-  out
-}
-
-pub fn load_touch() -> (TouchMode, bool) {
-  touch_file()
-    .and_then(|p| std::fs::read_to_string(p).ok())
-    .map_or((TouchMode::Auto, false), |t| parse_touch(&t))
-}
-
-/// Best effort: without a config directory the setting lasts until the app closes.
-pub fn save_touch(router: &InputRouter) {
-  let Some(path) = touch_file() else { return };
-  if let Some(dir) = path.parent() {
-    let _ = std::fs::create_dir_all(dir);
-  }
-  let _ = std::fs::write(path, format_touch(router));
-}
-
-fn format_touch(router: &InputRouter) -> String {
-  format!("touch={}\npen={}\n", router.mode().name(), u8::from(router.pen_seen()))
-}
-
 /// `SM_DIGITIZER` bits: `NID_INTEGRATED_PEN` (0x04) or `NID_EXTERNAL_PEN` (0x08).
 pub fn digitizer_has_pen(bits: i32) -> bool {
   bits & (0x04 | 0x08) != 0
@@ -386,10 +348,10 @@ pub fn reduced_motion() -> bool {
   false
 }
 
-fn point(s: &Sample) -> InkPoint {
+fn point(s: &Sample, response: Response) -> InkPoint {
   InkPoint {
     t_ms: None,
-    ..s.point(s.t_ms)
+    ..s.point(s.t_ms, response)
   }
 }
 
@@ -416,13 +378,35 @@ mod tests {
   const MOUSE: u32 = 0xb000_0001;
 
   #[test]
-  fn wet_ink_uses_the_canonical_pressure_response() {
-    let sample = Sample {
-      pressure: Some(0.3),
-      ..Sample::new(1., 2., 3)
+  fn wet_ink_is_as_wide_as_the_stored_stroke() {
+    let samples = |from: u32| {
+      (from..from + 5).map(|i| Sample::with_pressure(i as f32 * 5., (i % 2) as f32 * 9., i as f32 / 10., i * 4))
     };
-    let p = point(&sample);
-    assert_eq!(p.width_factor, Some(0.25 + 1.5 * p.canonical().pressure.unwrap()));
+    for response in Response::ALL {
+      let style = InkStyle {
+        response,
+        ..InkStyle::pen()
+      };
+      let pen = PenInput::default();
+      pen.set_tool(true, true, Some(style));
+      let all: Vec<Sample> = samples(0).chain(samples(5)).collect();
+      pen.push(PenEvent::Down(PointerKind::Pen, all[0]));
+      pen.push(PenEvent::Move(all[1..5].to_vec()));
+      // a setting changed meanwhile is for the next stroke
+      pen.set_tool(true, true, Some(InkStyle::highlighter()));
+      pen.push(PenEvent::Move(all[5..].to_vec()));
+      let wet = pen.wet().unwrap();
+      let mut builder = oxnote_ink::StrokeBuilder::new(style, PointerKind::Pen);
+      builder.push(&all);
+      let stored = builder.finish(StrokeId::new()).unwrap();
+      assert_eq!(
+        (wet.tool, wet.color, wet.width),
+        (stored.tool, stored.color, stored.width)
+      );
+      let factors = |s: &Stroke| (0..s.points.len()).map(|i| s.points.factor_at(i)).collect::<Vec<_>>();
+      assert_eq!(factors(&wet), factors(&stored), "{response:?}");
+      assert_eq!(wet.points.len(), all.len());
+    }
   }
 
   #[test]
@@ -604,14 +588,5 @@ mod tests {
     assert!(digitizer_has_pen(0xC5));
     assert!(!digitizer_has_pen(0xC0 | 0x01));
     assert!(digitizer_has_pen(0x08));
-  }
-
-  #[test]
-  fn touch_setting_round_trips() {
-    assert_eq!(parse_touch(""), (TouchMode::Auto, false));
-    assert_eq!(parse_touch("touch=pan\r\npen=1\r\n"), (TouchMode::Pan, true));
-    assert_eq!(parse_touch("touch=bogus\nx\n"), (TouchMode::Auto, false));
-    let text = format_touch(&InputRouter::new(TouchMode::Draw, true));
-    assert_eq!(parse_touch(&text), (TouchMode::Draw, true));
   }
 }

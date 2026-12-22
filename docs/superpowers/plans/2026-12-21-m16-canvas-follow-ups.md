@@ -13,16 +13,16 @@ Use Superpowers subagent-driven development. Review each task independently. See
 
 ### Task 2: Calibrate presets (M16-2)
 
-- [ ] Use the widths, colours and responses decided in the design (2026-12-22). Add reference strokes and golden tests in oxnote-ink.
+- [x] Use the widths, colours and responses decided in the design (2026-12-22). Add reference strokes and golden tests in oxnote-ink.
 
 ### Task 3: Persist tool choices (M16-2)
 
-- [ ] Extend device preferences for each writing tool. Test missing values, invalid values and independent
+- [x] Extend device preferences for each writing tool. Test missing values, invalid values and independent
   round trips. Verify that changing a preference leaves existing ink unchanged.
 
 ### Task 4: Connect controls and rendering (M16-2)
 
-- [ ] Connect width and response controls to the active tool. Compare live, committed and reopened strokes
+- [x] Connect width and response controls to the active tool. Compare live, committed and reopened strokes
   against the references from Task 2 on desktop and web.
 
 ### Task 5: Device verification and review (M16-2)

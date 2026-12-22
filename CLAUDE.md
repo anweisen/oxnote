@@ -67,6 +67,7 @@ Roadmap: `docs/superpowers/roadmap.md` (index of milestones); each milestone and
 - (2026-12-21) M15-6 stores the diameter of each point relative to stroke width. Sources resolve `width_factor` once. Rendering, export, bounds and hits use `point_factor`. Keep the legacy response frozen for unresolved points, even when changing pen presets. Snapshot format 5 rebuilds older caches.
 
 - (2026-12-22) Breaking changes are allowed, the storage format included, until real oxnote notebooks exist (user): prefer the simple current format over readers for old ones. Test notebooks are imported again. A break still bumps the format number, so old files are refused with a clear message instead of being misread.
+- (2026-12-22) Pen settings (M16-2) are device settings, not notebook data: one `oxnote_editor::Settings` for desktop (`settings.json` beside the device id) and web (`localStorage`), colours stored by preset name. The pressure response is applied once, when a point is made (`Response::factor`, rounded to the stored grid), never at render time. Presets and responses: `docs/superpowers/specs/2026-12-21-m16-canvas-follow-ups-design.md`.
 
 ## Gotchas
 

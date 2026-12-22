@@ -64,7 +64,8 @@ pub enum Tool {
 }
 
 impl Tool {
-  fn ink(self) -> Option<InkTool> {
+  /// The kind of ink a writing tool draws, `None` for the other tools.
+  pub fn ink(self) -> Option<InkTool> {
     match self {
       Tool::Pen => Some(InkTool::Pen),
       Tool::Pencil => Some(InkTool::Pencil),
@@ -488,7 +489,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       .unwrap_or_else(|| InkStyle::for_tool(tool))
   }
 
-  /// Colour and width for new strokes of `style.tool`.
+  /// Colour, width and pressure response for new strokes of `style.tool`.
   pub fn set_style(&mut self, style: InkStyle) {
     self.styles.insert(style.tool, style);
   }

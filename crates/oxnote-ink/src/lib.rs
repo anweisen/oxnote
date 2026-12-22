@@ -16,6 +16,6 @@ pub use hit::{lasso_selects, point_in_polygon, stroke_hits_point, stroke_hits_se
 pub use index::StrokeIndex;
 pub use sample::{PointerKind, Sample};
 pub use style::{
-  InkStyle, NOMINAL_PRESSURE, PRESSURE_FLOOR, PRESSURE_PEAK, drawn_pressure, max_radius, point_factor, pressure_width,
-  radius, radius_at,
+  InkStyle, NOMINAL_PRESSURE, PRESSURE_FLOOR, PRESSURE_PEAK, Response, drawn_pressure, max_radius, mm_to_pt,
+  point_factor, pressure_width, radius, radius_at,
 };

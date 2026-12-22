@@ -1,0 +1,43 @@
+---
+source: crates/oxnote-ink/tests/golden.rs
+expression: v
+---
+{
+  "color": {
+    "a": 255,
+    "b": 0,
+    "g": 0,
+    "r": 0
+  },
+  "points": [
+    {
+      "azimuth": 1.0,
+      "pressure": 0.0,
+      "t_ms": 0,
+      "tilt": 0.5,
+      "width_factor": 0.149993896484375,
+      "x": 10.0,
+      "y": 20.0
+    },
+    {
+      "azimuth": 1.0,
+      "pressure": 0.61663818359375,
+      "t_ms": 308,
+      "tilt": 0.5,
+      "width_factor": 1.75,
+      "x": 71.66796875,
+      "y": 35.41796875
+    },
+    {
+      "azimuth": 1.0,
+      "pressure": 0.99163818359375,
+      "t_ms": 495,
+      "tilt": 0.5,
+      "width_factor": 1.75,
+      "x": 109.16796875,
+      "y": 44.79296875
+    }
+  ],
+  "tool": "pen",
+  "width": 1.4173228740692139
+}

@@ -1,6 +1,6 @@
 ---
 source: crates/oxnote-ink/tests/golden.rs
-expression: "build(InkStyle::pencil(), PointerKind::Pen, &events)"
+expression: v
 ---
 {
   "color": {
@@ -292,5 +292,5 @@ expression: "build(InkStyle::pencil(), PointerKind::Pen, &events)"
     }
   ],
   "tool": "pencil",
-  "width": 1.0
+  "width": 1.4173228740692139
 }

@@ -354,12 +354,66 @@ function deviceId() {
   }
 }
 
-const tools = ["hand", "pen", "marker", "eraser", "lasso", "text"];
+const tools = ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text"];
 
 function setTool(tool) {
   viewer?.set_tool(tool);
+  penRow();
   $("stage").style.cursor = tool === "hand" ? "grab" : tool === "text" ? "text" : "crosshair";
   afterEdit();
+}
+
+// colour, width and pressure response of the selected writing tool; empty for the others
+function penRow() {
+  const row = JSON.parse(viewer?.pen_row() ?? "null");
+  const button = (kind, label, on, choose) => {
+    const el = document.createElement("button");
+    el.className = kind;
+    el.title = label;
+    el.setAttribute("aria-label", label);
+    el.setAttribute("aria-pressed", on);
+    el.classList.toggle("on", on);
+    el.onclick = () => {
+      choose();
+      saveSettings();
+      const at = [...$("pen-row").children].indexOf(el);
+      penRow();
+      // the row was rebuilt: the keyboard stays on the control
+      $("pen-row").children[at]?.focus();
+    };
+    return el;
+  };
+  const dot = (px, color) => {
+    const el = document.createElement("i");
+    if (px) el.style.width = el.style.height = `${px}px`;
+    if (color) el.style.background = color;
+    return el;
+  };
+  const group = (text = "") => Object.assign(document.createElement("span"), { className: "group", textContent: text });
+  const items = [];
+  if (row) {
+    for (const c of row.colors) {
+      const el = button("color", c.name.replace("_", " "), c.on, () => viewer.choose_color(c.name));
+      el.dataset.choice = c.name;
+      el.append(dot(0, c.css));
+      items.push(el);
+    }
+    items.push(group());
+    for (const w of row.widths) {
+      const el = button("width", `${w.mm} mm`, w.on, () => viewer.choose_width(w.mm));
+      el.dataset.choice = w.mm;
+      el.append(dot(16 * w.dot));
+      items.push(el);
+    }
+    if (row.responses.length) items.push(group("Pressure"));
+    for (const r of row.responses) {
+      const el = button("response", `pressure ${r.name}`, r.on, () => viewer.choose_response(r.name));
+      el.dataset.choice = r.name;
+      el.textContent = r.name[0].toUpperCase() + r.name.slice(1);
+      items.push(el);
+    }
+  }
+  $("pen-row").replaceChildren(...items);
 }
 
 let tickTimer = null;
@@ -502,20 +556,33 @@ async function save() {
   afterEdit();
 }
 
-// what touch does with a tool selected, remembered in this browser: `auto` (draws until a pen is seen), `draw`, `pan`
-function loadTouch() {
+// the pen presets, what touch does with a tool selected (`auto`: draws until a pen is seen, `draw`, `pan`) and whether
+// a pen was seen, remembered in this browser
+function loadSettings() {
+  let json = "";
   try {
-    viewer.set_touch(localStorage.getItem("oxnote-touch") || "auto", localStorage.getItem("oxnote-pen") === "1");
+    json = localStorage.getItem("oxnote-settings") ?? "";
   } catch {}
+  viewer.set_settings(json);
   touchButton();
 }
 
-function saveTouch() {
-  try {
-    localStorage.setItem("oxnote-touch", viewer.touch_mode());
-    localStorage.setItem("oxnote-pen", viewer.pen_seen() ? "1" : "0");
-  } catch {}
+let settingsTimer = null;
+
+// written after the input event that changed them
+function saveSettings() {
   touchButton();
+  settingsTimer ??= setTimeout(writeSettings);
+}
+
+function writeSettings() {
+  clearTimeout(settingsTimer);
+  settingsTimer = null;
+  try {
+    localStorage.setItem("oxnote-settings", viewer.settings());
+  } catch (e) {
+    console.warn("settings not saved", e);
+  }
 }
 
 function touchButton() {
@@ -546,7 +613,7 @@ function input() {
   window.addEventListener("click", own, true);
   $("touch").onclick = () => {
     viewer.set_touch_mode(viewer.touch_draws() ? "pan" : "draw");
-    saveTouch();
+    saveSettings();
   };
   stage.addEventListener("pointerdown", (e) => {
     if (!viewer) return;
@@ -556,7 +623,7 @@ function input() {
     const [x, y] = sample(e);
     const ctrl = e.ctrlKey || e.metaKey;
     const route = viewer.route_down(e.pointerId, e.pointerType, x, y, e.timeStamp, e.button, ctrl, e.width, e.height);
-    if (seen !== viewer.pen_seen()) saveTouch();
+    if (seen !== viewer.pen_seen()) saveSettings();
     if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
     if (route === "gesture") return;
@@ -576,7 +643,7 @@ function input() {
     if (e.pointerType === "pen" && !e.buttons) {
       // a palm that drew before the pen came is dropped by the viewer
       const hover = viewer.pen_hover(e.timeStamp);
-      if (hover.includes("first")) saveTouch();
+      if (hover.includes("first")) saveSettings();
       if (hover.includes("cancel") && active?.type === "touch") {
         active = null;
         inking = false;
@@ -697,6 +764,7 @@ function input() {
     viewer?.fit_width();
     redraw();
   };
+  window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => {
     if (!viewer) return;
     const dpr = size();
@@ -726,7 +794,7 @@ async function main() {
   status(`ready | ${viewer.backend()}`);
   startWorker();
   input();
-  loadTouch();
+  loadSettings();
   // the page's own hook for tests: window.oxnote.open([{path, file}])
   window.oxnote = {
     open,

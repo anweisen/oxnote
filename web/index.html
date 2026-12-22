@@ -29,6 +29,19 @@
   /* the status takes the space left and is cut, so a long status or Sync label never wraps the header */
   #status { flex: 1 1 0; min-width: 0; color: var(--dim); white-space: nowrap; overflow: hidden;
     text-overflow: ellipsis; }
+  /* always there, also empty: the canvas must not jump when the tool changes */
+  #pen-row { display: flex; align-items: center; gap: 4px; flex: none; height: 40px; padding: 0 8px; overflow-x: auto;
+    overflow-y: hidden; border-bottom: 1px solid var(--line); }
+  #pen-row button { flex: none; display: grid; place-items: center; height: 28px; min-width: 28px; padding: 0; border: 0;
+    border-radius: 6px; background: none; color: var(--fg); font: inherit; cursor: pointer; }
+  #pen-row button:hover { background: #2e3440; }
+  #pen-row button.on { background: var(--sel); }
+  #pen-row .color { border-radius: 50%; border: 2px solid transparent; }
+  #pen-row .color.on { background: none; border-color: var(--fg); }
+  #pen-row .color i { width: 20px; height: 20px; border: 1px solid #6a7080; border-radius: 50%; }
+  #pen-row .width i { background: var(--fg); border-radius: 50%; }
+  #pen-row .response { padding: 0 10px; background: #2b2f36; }
+  #pen-row .group { flex: none; margin-left: 12px; color: var(--dim); }
   main { flex: 1; display: flex; min-height: 0; }
   nav { width: 260px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); padding: 4px 0; }
   nav div { padding: 3px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -60,7 +73,7 @@
   <label>Open folder<input id="pick-folder" type="file" webkitdirectory multiple></label>
   <label>Open files<input id="pick-files" type="file" multiple accept=".one,.onetoc2,.json,.jsonl"></label>
   <button id="fit">Fit width</button>
-  <span class="tools"><button id="t-hand" class="on">Hand</button><button id="t-pen">Pen</button><button id="t-marker">Marker</button><button id="t-eraser">Eraser</button><button id="t-lasso">Lasso</button><button id="t-text">Text</button></span>
+  <span class="tools"><button id="t-hand" class="on">Hand</button><button id="t-pen">Pen</button><button id="t-pencil">Pencil</button><button id="t-marker">Marker</button><button id="t-eraser">Eraser</button><button id="t-lasso">Lasso</button><button id="t-text">Text</button></span>
   <button id="touch" title="what a finger does with a tool selected">Touch: draw</button>
   <button id="undo">Undo</button>
   <button id="redo">Redo</button>
@@ -70,6 +83,7 @@
   <button id="sync-button" hidden>Sync</button>
   <span id="status">loading...</span>
 </header>
+<div id="pen-row" role="toolbar" aria-label="pen settings"></div>
 <main>
   <nav id="tree"></nav>
   <div id="stage">

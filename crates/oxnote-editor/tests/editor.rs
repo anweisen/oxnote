@@ -1644,3 +1644,77 @@ fn a_failed_older_step_keeps_the_newer_steps_selection() {
   assert!(ed.retract_touch(500.0).is_err(), "the drag cannot be moved back");
   assert_eq!(ed.selection(), selected, "the tap is taken back all the same");
 }
+
+/// Every response: the stroke being drawn, the stored one and the reopened one have the same widths and colour.
+#[test]
+fn wet_committed_and_reopened_ink_are_equally_wide() {
+  for response in oxnote_editor::Response::ALL {
+    let mut settings = oxnote_editor::Settings::default();
+    settings.pen.response = Some(response);
+    settings.pen.color = oxnote_editor::Presets::of(InkTool::Pen).color("red").unwrap();
+    settings.pen.width_mm = 1.0;
+    let mut ed = editor();
+    settings.apply(&mut ed);
+    // corners, so that thinning keeps every sample
+    let at = |i: u32| Sample::with_pressure(i as f32 * 5.0, (i % 2) as f32 * 9.0, i as f32 / 10.0, i * 4);
+    ed.pointer_down(PointerKind::Pen, at(0)).unwrap();
+    ed.pointer_move(&(1..=10).map(at).collect::<Vec<_>>()).unwrap();
+    let wet = ed.wet().unwrap().clone();
+    ed.pointer_up().unwrap();
+    let widths = |s: &Stroke| {
+      (0..s.points.len())
+        .map(|i| s.width * s.points.factor_at(i))
+        .collect::<Vec<_>>()
+    };
+    let page = ed.page().unwrap();
+    let committed = strokes(&page)[0].clone();
+    let drawn: Vec<f32> = wet.points.iter().map(|p| wet.style.width * p.factor()).collect();
+    assert_eq!(drawn.len(), 11);
+    assert_eq!(widths(&committed), drawn, "{response:?}");
+    assert_eq!(committed.color, wet.style.color);
+    assert_eq!(committed.color, settings.pen.color.color);
+
+    let store = ed.into_store().unwrap().unwrap();
+    let logs = store
+      .storage()
+      .files()
+      .iter()
+      .filter(|(path, _)| path.starts_with("log/"));
+    let log: String = logs.map(|(_, data)| String::from_utf8(data.clone()).unwrap()).collect();
+    assert!(log.contains("add_strokes"), "{log}");
+    let stored = log.contains("width_factor");
+    assert_eq!(
+      stored,
+      response != oxnote_editor::Response::Normal,
+      "{response:?}: widths in the log"
+    );
+    let reopened = Store::open(store.storage().clone(), DEVICE).unwrap().notebook();
+    let page = reopened.pages().next().unwrap();
+    assert_eq!(strokes(page)[0], &committed, "{response:?}");
+  }
+}
+
+#[test]
+fn settings_change_only_later_strokes() {
+  let mut ed = editor();
+  let mut settings = oxnote_editor::Settings::default();
+  draw(&mut ed, &[(0.0, 0.0), (10.0, 0.0)]);
+  let before = strokes(&ed.page().unwrap())[0].clone();
+  ed.pointer_down(PointerKind::Pen, Sample::with_pressure(0.0, 20.0, 0.3, 0))
+    .unwrap();
+  settings.pen.width_mm = 1.0;
+  settings.pen.response = Some(oxnote_editor::Response::Off);
+  settings.apply(&mut ed);
+  ed.pointer_move(&[Sample::with_pressure(10.0, 20.0, 0.3, 4)]).unwrap();
+  ed.pointer_up().unwrap();
+  draw(&mut ed, &[(0.0, 40.0), (10.0, 40.0)]);
+  let page = ed.page().unwrap();
+  let all = strokes(&page);
+  assert_eq!(all[0], &before);
+  assert_eq!(
+    all[1].width, before.width,
+    "a stroke keeps the settings it started with"
+  );
+  assert_eq!(all[1].points.factor_at(1), oxnote_editor::Response::Normal.factor(0.3));
+  assert_eq!(all[2].width, settings.style(InkTool::Pen).width);
+}

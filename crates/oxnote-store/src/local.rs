@@ -1,5 +1,5 @@
 //! Per-installation state kept outside the notebooks: the device id (it names this device's log folder in every
-//! notebook) and the snapshot cache directory. Shared by the CLI and the apps, so they write as the same device.
+//! notebook), the preferences and the snapshot cache directory. Shared by the CLI and the apps, so they write as the same device.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
@@ -23,6 +23,11 @@ pub fn device_id_file() -> Option<PathBuf> {
     var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|h| h.join(".config")))
   };
   Some(base?.join("oxnote").join("device-id"))
+}
+
+/// The preferences of this installation, beside the device id.
+pub fn settings_file() -> Option<PathBuf> {
+  Some(device_id_file()?.with_file_name("settings.json"))
 }
 
 /// `oxnote/snapshots/<notebook>` under the platform cache directory, where `<device>.json` snapshots live. `None`

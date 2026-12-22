@@ -18,7 +18,10 @@ use oxnote_core::{
   Stroke, StrokeId,
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
-use oxnote_editor::{EditorError, Item, Motion, PdfInsert, PointerKind, Sample, TextCaret, TextPos, Tool};
+use oxnote_editor::{
+  EditorError, Item, Motion, PdfInsert, PointerKind, Presets, Response, Sample, Settings, TextCaret, TextPos, Tool,
+  ToolSettings,
+};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
@@ -27,6 +30,7 @@ use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::{PadGesture, PenEvent};
+use crate::settings::SettingsFile;
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
@@ -110,6 +114,8 @@ const BENCH_FRAMES: u32 = 300;
 /// still get background threads.
 const IMAGE_JOBS: usize = 4;
 
+type NamedBounds = Vec<(String, Bounds<Pixels>)>;
+
 struct ModifierState(Option<gpui::ModifiersChangedEvent>);
 
 impl ModifierState {
@@ -184,6 +190,10 @@ struct Viewer {
   canvas_bounds: Bounds<Pixels>,
   /// Bounds of the toolbar's buttons, for automation.
   toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+  /// Names and bounds of the pen row's controls, for automation.
+  pen_row: Rc<RefCell<NamedBounds>>,
+  settings: Settings,
+  settings_file: SettingsFile,
   overlays: Vec<Bounds<Pixels>>,
   /// Space + left drag pans the view (outside the router).
   drag: Option<gpui::Point<Pixels>>,
@@ -323,7 +333,7 @@ impl Viewer {
     took: Duration,
     cx: &mut Context<Self>,
   ) {
-    let (loaded, editor) = match result {
+    let (loaded, mut editor) = match result {
       Ok(opened) => opened,
       Err(e) => {
         self.status = format!("{e:#}");
@@ -334,6 +344,13 @@ impl Viewer {
         return;
       }
     };
+    self.settings.apply(&mut editor);
+    // the toolbar keeps its tool, the new editor starts with the pen
+    if let Some(tool) = self.tool
+      && let Err(e) = editor.set_tool(tool)
+    {
+      eprintln!("{e}");
+    }
     let index = editor.index();
     let pages = tree::pages(&index);
     self.status = format!(
@@ -893,8 +910,30 @@ impl Viewer {
       }),
     }
     self.prepare_hits();
+    // the window procedure may see the pen before the next paint
+    self.sync_pen();
     // `edit` does nothing without a notebook; the toolbar still shows the new tool
     cx.notify();
+  }
+
+  /// Changes the settings of a writing tool: they hold from the next stroke on, also after a restart.
+  fn set_tool_settings(&mut self, tool: InkTool, change: impl FnOnce(&mut ToolSettings), cx: &mut Context<Self>) {
+    change(self.settings.tool_mut(tool));
+    if let Some(doc) = &mut self.doc {
+      self.settings.apply(&mut doc.editor);
+    }
+    self.sync_pen();
+    self.settings_file.save(&self.settings);
+    cx.notify();
+  }
+
+  /// Remembers what touch does here and whether a pen was seen.
+  fn save_touch(&mut self) {
+    let Some(pen) = self.host.pen_input() else { return };
+    let router = pen.router.borrow();
+    self.settings.touch = router.mode();
+    self.settings.pen_seen = router.pen_seen();
+    self.settings_file.save(&self.settings);
   }
 
   /// Has the page's strokes ready to look up before the eraser or lasso touches them.
@@ -1119,7 +1158,7 @@ impl Viewer {
     let Some(pen) = self.host.pen_input() else { return };
     for e in pen.drain() {
       if e == PenEvent::PenSeen {
-        crate::pen::save_touch(&pen.router.borrow());
+        self.save_touch();
         cx.notify();
         continue;
       }
@@ -1215,7 +1254,8 @@ impl Viewer {
       TouchMode::Draw
     };
     router.set_mode(mode);
-    crate::pen::save_touch(&router);
+    drop(router);
+    self.save_touch();
     cx.notify();
   }
 
@@ -1226,12 +1266,7 @@ impl Viewer {
     let paused = self.blank || sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
     // no style: the window procedure draws no wet ink for a stroke the editor will refuse
     let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
-      let ink = match d.editor.pen_tool() {
-        Tool::Pen => InkTool::Pen,
-        Tool::Pencil => InkTool::Pencil,
-        Tool::Highlighter => InkTool::Highlighter,
-        _ => return None,
-      };
+      let ink = d.editor.pen_tool().ink()?;
       Some(d.editor.style(ink))
     });
     pen.set_tool(routed, self.tool.is_some(), style);
@@ -1785,6 +1820,102 @@ impl Viewer {
       .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
 
+  /// Colour, width and pressure response of the selected writing tool. The row keeps its place while another tool is
+  /// selected: the canvas would jump with every tool change.
+  fn pen_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    let mut names = Vec::new();
+    let mut items = Vec::new();
+    if let Some(tool) = self.tool.and_then(Tool::ink) {
+      let (presets, chosen) = (Presets::of(tool), *self.settings.tool(tool));
+      for (i, color) in presets.colors.iter().copied().enumerate() {
+        names.push(format!("color:{}", color.name));
+        let c = color.color;
+        let ring = if chosen.color == color { 0xe6e6e6 } else { 0x1e2127 };
+        items.push(
+          div()
+            .id(("color", i))
+            .p(px(2.0))
+            .border_2()
+            .border_color(rgb(ring))
+            .rounded_full()
+            .cursor_pointer()
+            .child(
+              div()
+                .size(px(18.0))
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(0x6a7080))
+                .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.color = color, cx)))
+            .into_any_element(),
+        );
+      }
+      for (i, width) in presets.widths_mm.iter().copied().enumerate() {
+        names.push(format!("width:{width}"));
+        items.push(
+          div()
+            .id(("width", i))
+            .when(i == 0, |d| d.ml_3())
+            .size(px(26.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_md()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x50586a)))
+            .when(chosen.width_mm == width, |d| d.bg(rgb(0x3d5a80)))
+            .child(
+              div()
+                .size(px(16.0 * presets.dot(width)))
+                .rounded_full()
+                .bg(rgb(0xe6e6e6)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx)))
+            .into_any_element(),
+        );
+      }
+      if !presets.responses.is_empty() {
+        names.push("label".into());
+        items.push(
+          div()
+            .ml_3()
+            .text_color(rgb(0x9aa0aa))
+            .child("Pressure")
+            .into_any_element(),
+        );
+      }
+      for response in presets.responses.iter().copied() {
+        let (id, label) = match response {
+          Response::Off => ("response:off", "Off"),
+          Response::Normal => ("response:normal", "Normal"),
+          Response::Strong => ("response:strong", "Strong"),
+        };
+        names.push(id.into());
+        items.push(
+          button(id, label)
+            .when(chosen.response == Some(response), |b| b.bg(rgb(0x3d5a80)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+              this.set_tool_settings(tool, |t| t.response = Some(response), cx);
+            }))
+            .into_any_element(),
+        );
+      }
+    }
+    let bounds = self.pen_row.clone();
+    div()
+      .h(px(36.0))
+      .flex()
+      .flex_none()
+      .items_center()
+      .gap_1()
+      .px_2()
+      .border_b_1()
+      .border_color(rgb(0x30343c))
+      .on_children_prepainted(move |b, _, _| *bounds.borrow_mut() = names.iter().cloned().zip(b).collect())
+      .children(items)
+  }
+
   fn bench_step(&mut self, t0: Instant, rendered: Option<Duration>, window: &mut Window, cx: &mut Context<Self>) {
     if rendered.is_some() {
       self.host.wait_gpu();
@@ -1852,6 +1983,7 @@ impl Viewer {
   fn shutdown(&mut self, window: &mut Window, cx: &mut App) {
     // removes the info file; a quit's answer was already written
     self.automation = None;
+    self.settings_file.finish();
     // wgpu surface and device first, then the child window, then GPUI
     self.host.shutdown(window);
     cx.quit();
@@ -1886,7 +2018,7 @@ impl Viewer {
 fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
   div()
     .id(id)
-    .px_3()
+    .px_2()
     .py_1()
     .bg(rgb(0x3a3f4b))
     .hover(|s| s.bg(rgb(0x50586a)))
@@ -1980,7 +2112,7 @@ impl Render for Viewer {
           .flex()
           .flex_none()
           .items_center()
-          .gap_2()
+          .gap_1()
           .px_2()
           .border_b_1()
           .border_color(rgb(0x30343c))
@@ -1998,6 +2130,7 @@ impl Render for Viewer {
           })))
           .child(self.tool_button("t-hand", "Hand", None, cx))
           .child(self.tool_button("t-pen", "Pen", Some(Tool::Pen), cx))
+          .child(self.tool_button("t-pencil", "Pencil", Some(Tool::Pencil), cx))
           .child(self.tool_button("t-marker", "Marker", Some(Tool::Highlighter), cx))
           .child(self.tool_button("t-eraser", "Eraser", Some(Tool::Eraser), cx))
           .child(self.tool_button("t-lasso", "Lasso", Some(Tool::Lasso), cx))
@@ -2026,7 +2159,7 @@ impl Render for Viewer {
               div()
                 .id("sync")
                 .flex_none()
-                .px_3()
+                .px_2()
                 .py_1()
                 .bg(rgb(if self.sync_open { 0x3d5a80 } else { 0x3a3f4b }))
                 .hover(|s| s.bg(rgb(0x50586a)))
@@ -2039,6 +2172,7 @@ impl Render for Viewer {
           })
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
       )
+      .child(self.pen_row(cx))
       .when_some(self.close_error.clone(), |d, message| {
         d.child(div().flex_none().bg(rgb(0x802d2d)).p_2().child(message))
       })
@@ -2167,6 +2301,8 @@ pub fn run(mut opts: Options) {
         },
         |window, cx| {
           cx.new(|cx| {
+            let settings_file = SettingsFile::new(oxnote_store::local::settings_file());
+            let settings = settings_file.load();
             let mut v = Viewer {
               focus: cx.focus_handle(),
               last_modifiers: ModifierState(Some(gpui::ModifiersChangedEvent {
@@ -2196,6 +2332,9 @@ pub fn run(mut opts: Options) {
               host: default_host(opts.readback),
               canvas_bounds: Bounds::default(),
               toolbar: Rc::default(),
+              pen_row: Rc::default(),
+              settings,
+              settings_file,
               overlays: Vec::new(),
               drag: None,
               space: false,
@@ -2239,7 +2378,7 @@ pub fn run(mut opts: Options) {
             if let Some(path) = opts.path.clone() {
               v.open(path, cx);
             }
-            let (mode, pen_seen) = crate::pen::load_touch();
+            let (mode, pen_seen) = (settings.touch, settings.pen_seen);
             let expected = crate::pen::pen_expected();
             v.nav.set_reduced_motion(crate::pen::reduced_motion());
             v.router = InputRouter::new(mode, pen_seen);
@@ -2282,6 +2421,7 @@ pub fn run(mut opts: Options) {
                   doc.finish_writes().await;
                 }
               });
+              this.settings_file.finish();
               async {}
             })
             .detach();

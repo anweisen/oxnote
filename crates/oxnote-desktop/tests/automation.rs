@@ -10,7 +10,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use oxnote_core::synthetic::{LARGE_STROKES, ink_page};
-use oxnote_core::{AssetStore, Section, SectionEntry, SectionId, StrokeId};
+use oxnote_core::{AssetStore, BlockContent, InkTool, Section, SectionEntry, SectionId, Stroke, StrokeId};
 use oxnote_store::{FsStorage, Store, into_ops};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -96,7 +96,12 @@ impl App {
 
   fn start_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> App {
     let info = dir.join("automation.json");
-    let child = Command::new(env!("CARGO_BIN_EXE_oxnote-desktop"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oxnote-desktop"));
+    if cfg!(target_os = "macos") {
+      // its config and cache folders have no variables of their own
+      command.env("HOME", dir.join("home"));
+    }
+    let child = command
       .args(args)
       .env("OXNOTE_PEN_EXPECTED", "0")
       .envs(env.iter().copied())
@@ -1808,6 +1813,177 @@ fn modifier_release_still_allows_palm_retraction() {
     },
   );
   assert_eq!(added, 1, "only the pen stroke");
+}
+
+/// Strokes in the store that are not in `before`.
+fn new_strokes(notebook: &Path, before: &[Stroke]) -> Vec<Stroke> {
+  let store = Store::open(FsStorage::new(notebook), Uuid::new_v4()).unwrap();
+  let notebook = store.notebook();
+  let blocks = notebook.pages().flat_map(|p| &p.blocks);
+  let strokes = blocks.filter_map(|b| match &b.content {
+    BlockContent::Ink(ink) => Some(&ink.strokes),
+    _ => None,
+  });
+  let known: Vec<_> = before.iter().map(|s| s.id).collect();
+  strokes.flatten().filter(|s| !known.contains(&s.id)).cloned().collect()
+}
+
+fn click_pen_row(c: &mut Client, name: &str) {
+  let state = state(c);
+  let (x, y) = centre(&state["pen_row"][name]);
+  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+  c.ok(json!({"cmd": "wait_idle"}));
+}
+
+/// Presses the pen and draws a zigzag with a rising pressure; the caller lifts it.
+fn pressed_zigzag(c: &mut Client, y: f32) {
+  let at =
+    |i: usize| json!({"x": 300.0 + 12.0 * i as f32, "y": y + 20.0 * (i % 2) as f32, "pressure": i as f32 / 10.0});
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [at(0)]}));
+  let rest: Vec<Value> = (1..=10).map(at).collect();
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "move", "samples": rest}));
+}
+
+fn canvas_png(c: &mut Client, dir: &Path) -> image::RgbaImage {
+  let path = dir.join("canvas.png");
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "screenshot", "path": path}));
+  image::open(&path).unwrap().into_rgba8()
+}
+
+/// Pixels that are clearly red.
+fn red_pixels(img: &image::RgbaImage) -> usize {
+  img.pixels().filter(|p| p[0] > 150 && p[1] < 100 && p[2] < 100).count()
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pen_settings_draw_and_survive_a_restart() {
+  let dir = TempDir::new("pen-settings");
+  let notebook = fixture_notebook(&dir);
+  let before = new_strokes(&notebook, &[]);
+  let config = match cfg!(target_os = "macos") {
+    true => dir.join("home/Library/Application Support"),
+    false => dir.join("config"),
+  };
+  let settings_file = config.join("oxnote").join("settings.json");
+  std::fs::create_dir_all(settings_file.parent().unwrap()).unwrap();
+  std::fs::write(&settings_file, r#"{"pen": {"color": "black", "wid"#).unwrap();
+
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let defaults: Value = serde_json::from_str(&oxnote_editor::Settings::default().to_json()).unwrap();
+  assert_eq!(state(&mut c)["settings"], defaults, "a broken file is the defaults");
+  c.ok(json!({"cmd": "tool", "name": "pencil"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  click_pen_row(&mut c, "response:off");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  for control in ["color:red", "width:1", "response:strong"] {
+    click_pen_row(&mut c, control);
+  }
+  let chosen = state(&mut c)["settings"].clone();
+  assert_eq!(
+    chosen["pen"],
+    json!({"color": "red", "width_mm": 1.0, "response": "strong"})
+  );
+  assert_eq!(chosen["pencil"]["response"], "off");
+  assert_eq!(
+    chosen["pencil"]["color"], defaults["pencil"]["color"],
+    "each tool has its own"
+  );
+  assert_eq!(chosen["highlighter"], defaults["highlighter"]);
+  // another tool and back: the pen's settings are still there
+  c.ok(json!({"cmd": "tool", "name": "eraser"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let blank = red_pixels(&canvas_png(&mut c, &dir));
+  pressed_zigzag(&mut c, 300.0);
+  let wet = red_pixels(&canvas_png(&mut c, &dir)) - blank;
+  c.ok(pen("up", &[]));
+  let committed = canvas_png(&mut c, &dir);
+  let drawn = red_pixels(&committed) - blank;
+  assert!(drawn > 300, "{drawn} red pixels");
+  assert!(wet.abs_diff(drawn) * 100 <= drawn, "wet {wet}, committed {drawn}");
+  stop(app, c);
+
+  let style = oxnote_editor::Settings::parse(&std::fs::read_to_string(&settings_file).unwrap()).style(InkTool::Pen);
+  let strokes = new_strokes(&notebook, &before);
+  assert_eq!(strokes.len(), 1);
+  let check = |s: &Stroke| {
+    assert_eq!((s.tool, s.color, s.width), (InkTool::Pen, style.color, style.width));
+    for p in s.points.iter() {
+      assert_eq!(p.factor(), oxnote_editor::Response::Strong.factor(p.pressure.unwrap()));
+    }
+  };
+  check(&strokes[0]);
+
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  assert_eq!(state(&mut c)["settings"], chosen, "after a restart");
+  assert!(
+    canvas_png(&mut c, &dir) == committed,
+    "reopened ink looks as it was drawn"
+  );
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pressed_zigzag(&mut c, 400.0);
+  c.ok(pen("up", &[]));
+  stop(app, c);
+  let strokes = new_strokes(&notebook, &before);
+  assert_eq!(strokes.len(), 2);
+  strokes.iter().for_each(check);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_canvas_stays_when_the_tool_changes() {
+  let (_dir, _, _, app, mut c) = open_fixture("pen-row");
+  let hand = state(&mut c);
+  assert_eq!(hand["pen_row"], json!({}), "the hand has nothing to choose");
+  for (tool, controls) in [
+    ("pen", 17),
+    ("eraser", 0),
+    ("pencil", 17),
+    ("highlighter", 9),
+    ("text", 0),
+  ] {
+    c.ok(json!({"cmd": "tool", "name": tool}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = state(&mut c);
+    assert_eq!(s["pen_row"].as_object().unwrap().len(), controls, "{tool}: {s}");
+    assert_eq!(s["canvas"], hand["canvas"], "{tool}");
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn choosing_a_colour_keeps_the_finger_stroke_before_it() {
+  let (added, ..) = finger_stroke_then_click("palm-colour", |s| centre(&s["pen_row"]["color:red"]));
+  assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn another_notebook_keeps_the_selected_tool() {
+  let (dir, _, _, app, mut c) = open_fixture("tool-kept");
+  c.ok(json!({"cmd": "tool", "name": "highlighter"}));
+  let other = dir.join("other.oxnote");
+  // a notebook id of its own: the first one is still locked by this app while the next loads
+  let mut nb = oxnote_core::Notebook::new("Other");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![ink_page(3)],
+  }));
+  let mut store = Store::create(FsStorage::new(&other), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let before = new_strokes(&other, &[]);
+  c.ok(json!({"cmd": "open", "path": other}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["tool"], "highlighter");
+  pen_stroke(&mut c, json!({}));
+  stop(app, c);
+  let tools: Vec<_> = new_strokes(&other, &before).iter().map(|s| s.tool).collect();
+  assert_eq!(tools, [InkTool::Highlighter]);
 }
 
 /// Resizing the window only uncovers what is drawn already: no frame is rendered for it and the canvas window, which

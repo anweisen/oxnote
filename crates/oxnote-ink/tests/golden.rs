@@ -1,15 +1,20 @@
 //! Builder output for synthetic sample streams as JSON snapshots (`cargo insta review` after an intended change).
 
-use oxnote_core::StrokeId;
-use oxnote_ink::{InkStyle, PointerKind, Sample, StrokeBuilder};
+use oxnote_core::{Stroke, StrokeId};
+use oxnote_ink::{InkStyle, PointerKind, Response, Sample, StrokeBuilder};
 
-/// Feeds `events` (one slice per input event) and returns the stored stroke without its random id.
-fn build(style: InkStyle, kind: PointerKind, events: &[Vec<Sample>]) -> serde_json::Value {
+fn stroke(style: InkStyle, kind: PointerKind, events: &[Vec<Sample>]) -> Stroke {
   let mut b = StrokeBuilder::new(style, kind);
   for e in events {
     b.push(e);
   }
-  let stroke = b.finish(StrokeId::new()).unwrap();
+  b.finish(StrokeId::new()).unwrap()
+}
+
+/// The stored stroke of `events` (one slice per input event) without its random id; its widths are implied by the
+/// pressure, so the log holds no width channel.
+fn build(style: InkStyle, kind: PointerKind, events: &[Vec<Sample>]) -> serde_json::Value {
+  let stroke = stroke(style, kind, events);
   let mut factors = Vec::new();
   oxnote_core::ink::packed::append_factors(&stroke.points, &mut factors);
   assert!(factors.is_empty());
@@ -20,6 +25,10 @@ fn build(style: InkStyle, kind: PointerKind, events: &[Vec<Sample>]) -> serde_js
     );
     assert_eq!(p.width_factor, None);
   }
+  json(stroke)
+}
+
+fn json(stroke: Stroke) -> serde_json::Value {
   let mut v = serde_json::to_value(stroke).unwrap();
   v.as_object_mut().unwrap().remove("id");
   v
@@ -57,6 +66,26 @@ fn pen_line_with_pressure_ramp() {
     "pen_line_with_pressure_ramp",
     build(InkStyle::pen(), PointerKind::Pen, &events),
   );
+}
+
+/// The ramp of [`pen_line_with_pressure_ramp`] with the other pressure responses: same raw pressure, stored widths.
+#[test]
+fn pressure_responses() {
+  let events = pen_events(|t| (10.0 + t * 200.0, 20.0 + t * 50.0, (t * 2.0).min(1.0)), 120);
+  for (name, response) in [
+    ("pressure_response_off", Response::Off),
+    ("pressure_response_strong", Response::Strong),
+  ] {
+    let style = InkStyle {
+      response,
+      ..InkStyle::pen()
+    };
+    let stroke = stroke(style, PointerKind::Pen, &events);
+    for p in stroke.points.iter() {
+      assert_eq!(p.factor(), response.factor(p.pressure.expect("raw pressure")));
+    }
+    snapshot(name, json(stroke));
+  }
 }
 
 #[test]

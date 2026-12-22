@@ -21,7 +21,21 @@ Verify: editor tests for both cases with one PDF on two printouts.
 
 ### M16-2 Pen colour, width and pressure settings
 
-Status: in progress (moved from M10-12 on 2026-12-16; colours added 2026-12-22, the toolbar had none).
+Status: in progress (moved from M10-12 on 2026-12-16; colours added 2026-12-22, the toolbar had none). Implemented
+2026-12-22, open: the check with the real pen on Windows.
+
+Done (2026-12-22):
+
+- A row under the toolbar (desktop 36 px, web 40 px) sets colour, width and pressure response of pen, pencil and
+  marker. The row stays, empty, with the other tools, so the canvas keeps its size and place when the tool changes.
+- One settings type (`oxnote_editor::Settings`) for desktop (`settings.json` beside the device id, written on its own
+  thread) and web (`localStorage` entry `oxnote-settings`). A bad field falls back alone. Touch mode and "pen seen"
+  moved into it; the old `input` file and web keys are not read any more.
+- Response factors are rounded to the stored grid when a point is made, so wet, committed and reopened ink have equal
+  widths. Normal stores no width channel, Off and Strong do.
+- Wet opaque ink from 2 px on has slightly darker edges than committed ink (0.6 to 0.9 % of the golden's pixels): it
+  still has the points thinning drops, and every segment blends its edge (M9-3). The widths are the same.
+- Also fixed: after opening another notebook the toolbar showed the selected tool but the editor drew with the pen.
 
 Report (user, 2026-12-07): pressure changes the width only a little, since the default stroke is thin; width and
 pressure response should become settings like in OneNote and GoodNotes. Measured (M10-5): the S Pen reports at most
