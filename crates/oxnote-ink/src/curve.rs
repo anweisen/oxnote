@@ -10,39 +10,66 @@ pub const CURVE_TOLERANCE_PT: f32 = 0.05;
 /// Most line segments per span between two input points.
 pub const MAX_SUBDIVISIONS: usize = 16;
 
-/// Appends the curve through `points` to `out`: the widest sample at each consecutive run of equal positions and up to
-/// [`MAX_SUBDIVISIONS`]` - 1` points between each pair. With fewer than three distinct points, or a non-finite
-/// coordinate, the points are copied unchanged.
+/// Consecutive samples at one position: one knot of the spline, drawn as wide as its widest sample, while the spans
+/// before and after it ramp to its first and last one.
+struct Knot {
+  first: InkPoint,
+  widest: InkPoint,
+  last: InkPoint,
+}
+
+impl Knot {
+  fn emit(&self, out: &mut Vec<InkPoint>) {
+    let [first, widest, last] = [&self.first, &self.widest, &self.last].map(crate::point_factor);
+    out.push(self.first);
+    let peak = widest > first && widest > last;
+    if peak {
+      out.push(self.widest);
+    }
+    if peak || last != first {
+      out.push(self.last);
+    }
+  }
+}
+
+/// Appends the curve through `points` to `out`: every input position (consecutive repeats as at most three samples that
+/// cover all of them) and up to [`MAX_SUBDIVISIONS`]` - 1` points between each pair. With fewer than three distinct
+/// points, or a non-finite coordinate, the points are copied unchanged.
 pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint>) {
-  let mut p: Vec<InkPoint> = Vec::with_capacity(points.len());
+  let mut p: Vec<Knot> = Vec::with_capacity(points.len());
   let mut finite = true;
   for q in points.iter() {
     if !q.x.is_finite() || !q.y.is_finite() {
       finite = false;
     }
-    if let Some(last) = p.last_mut().filter(|l| l.x == q.x && l.y == q.y) {
-      if crate::point_factor(&q) > crate::point_factor(last) {
-        *last = q;
+    if let Some(knot) = p.last_mut().filter(|k| k.first.x == q.x && k.first.y == q.y) {
+      if crate::point_factor(&q) > crate::point_factor(&knot.widest) {
+        knot.widest = q;
       }
+      knot.last = q;
     } else {
-      p.push(q);
+      p.push(Knot {
+        first: q,
+        widest: q,
+        last: q,
+      });
     }
   }
   if p.len() < 3 || !finite {
     out.extend(points.iter());
     return;
   }
-  let v = |q: InkPoint| [f64::from(q.x), f64::from(q.y)];
+  let v = |k: &Knot| [f64::from(k.first.x), f64::from(k.first.y)];
   let n = p.len();
   let at = |i: isize| -> [f64; 2] {
     if i < 0 {
-      let (a, b) = (v(p[0]), v(p[1]));
+      let (a, b) = (v(&p[0]), v(&p[1]));
       [2.0 * a[0] - b[0], 2.0 * a[1] - b[1]]
     } else if i as usize >= n {
-      let (a, b) = (v(p[n - 1]), v(p[n - 2]));
+      let (a, b) = (v(&p[n - 1]), v(&p[n - 2]));
       [2.0 * a[0] - b[0], 2.0 * a[1] - b[1]]
     } else {
-      v(p[i as usize])
+      v(&p[i as usize])
     }
   };
   let tolerance = f64::from(tolerance);
@@ -62,8 +89,8 @@ pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint
     }
     let dev = segment_distance(b1, p1, p2).max(segment_distance(b2, p1, p2));
     let steps = ((dev / tolerance).sqrt().ceil() as usize).clamp(1, MAX_SUBDIVISIONS);
-    out.push(p[i]);
-    let (s, e) = (p[i], p[i + 1]);
+    p[i].emit(out);
+    let (s, e) = (p[i].last, p[i + 1].first);
     let start = crate::point_factor(&s);
     let delta = crate::point_factor(&e) - start;
     for j in 1..steps {
@@ -85,7 +112,7 @@ pub fn catmull_rom(points: &StrokePoints, tolerance: f32, out: &mut Vec<InkPoint
       });
     }
   }
-  out.push(p[n - 1]);
+  p[n - 1].emit(out);
 }
 
 /// Centripetal knot interval: the square root of the distance.
@@ -271,7 +298,7 @@ mod tests {
         assert_eq!(out, points);
       } else {
         assert!(
-          out.len() <= MAX_SUBDIVISIONS * (d.len() - 1) + 1,
+          out.len() <= MAX_SUBDIVISIONS * (d.len() - 1) + 1 + (points.len() - d.len()),
           "{} points",
           out.len()
         );
@@ -389,6 +416,35 @@ mod tests {
     let tail = out.iter().skip_while(|p| !same(p, &pts[1])).nth(1).unwrap();
     let pr = tail.pressure.unwrap();
     assert!(pr > 0.5 && pr < 1.0 && tail.t_ms.is_none(), "{tail:?}");
+  }
+
+  /// A pause mid-stroke: the peak shows as its own disc, and the spans next to it ramp to the samples beside them.
+  #[test]
+  fn a_pressure_peak_at_a_pause_does_not_widen_the_spans() {
+    let at = |x: f32, y: f32, factor: f32| InkPoint {
+      width_factor: Some(factor),
+      ..InkPoint::new(x, y)
+    };
+    let pts = [
+      at(0., 0., 0.5),
+      at(8., 4., 0.5),
+      at(8., 4., 1.5),
+      at(8., 4., 0.7),
+      at(16., 0., 0.7),
+    ];
+    let out = curve(&pts);
+    for sample in &pts {
+      assert!(out.contains(sample), "{sample:?} missing from {out:?}");
+    }
+    for p in out.iter().filter(|p| !same(p, &pts[1])) {
+      let expected = if p.x < 8. { 0.5 } else { 0.7 };
+      assert!((crate::point_factor(p) - expected).abs() < 1e-5, "{p:?}");
+    }
+    let mut level = pts;
+    level[3].width_factor = Some(0.5);
+    let out = curve(&level);
+    let peak = out.iter().position(|p| *p == level[2]).unwrap();
+    assert_eq!((out[peak - 1], out[peak + 1]), (level[1], level[3]));
   }
 
   /// A missing pressure draws the nominal width, so between it and p 0.5 (also nominal) the curve stays nominal.

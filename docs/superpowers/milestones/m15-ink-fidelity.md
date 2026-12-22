@@ -200,9 +200,11 @@ Verify:
 
 ### M15-7 Wide dots with several samples are smaller than OneNote's
 
-Status: in progress (2026-12-22). Curve fitting now keeps the widest sample at repeated positions. A five-sample
-9.921 pt pen dot grew from 7.131 to 7.596 pt, matching the raw discs at all four detail levels with fitting on or off.
-Hit testing, the index and SVG use the outer disc when it contains the other endpoint. Windows W6 repeat pending.
+Status: needs check (Windows: W6 dots per sample data). Curve fitting now keeps the widest sample at repeated positions,
+as its own disc: the spans beside it do not widen. This need not explain the measured dots: no fitted wide dot in P1 or
+P2 lost width before, and those files have no 9.921 pt pen. In P1 and P2, 9 344 of 126 470 fitted strokes start wider
+than before (median 0.03-0.05 pt), as wide as their raw samples. A synthetic five-sample 9.921 pt pen
+dot grew from 7.131 to 7.596 pt, matching the raw discs at all four detail levels with fitting on or off. Hit testing, the index and SVG use the outer disc when it contains the other endpoint. Windows W6 repeat pending.
 
 Measured (Windows, 2026-12-22, release `7858cfd`): at 400 % ramps match OneNote (98-99 % of 47 000 columns within 1 px)
 and dots stored as one point are exact, but dots of the 9.92 pt pen stored as several samples are drawn 0.1-0.8 pt
