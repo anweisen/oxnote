@@ -2,8 +2,8 @@
 
 Status: open. Goal: no edit is ever lost silently, also when sync clients or copied installations misbehave.
 
-Spec: none.
-Plan: none.
+Spec: [Sync follow-ups](../specs/2026-12-22-m12-sync-follow-ups-design.md).
+Plan: [Sync follow-ups](../plans/2026-12-22-m12-sync-follow-ups.md).
 
 ### M12-1 Conflict copies of log segments and cloned device ids
 
@@ -18,9 +18,9 @@ Expected:
 - Copies are read, not only reported: every op carries its own device and seq, so an identical op is deduplicated;
   different content for the same (device, seq) is a device id clash: both ops are kept in a deterministic order (so
   every device converges), and it is reported in `SyncStatus` and `oxnote status` with the device named.
-- Prevention: each installation keeps an install id outside the synced folder and writes it into its segments
-  (optional envelope field, format stays 1); an installation that finds its device id used by another install id
-  takes a new device id before writing.
+- Prevention: each installation remembers outside the synced folder how far its own log goes; one that finds its log
+  continued by somebody else takes a new device id before writing (changed 2026-12-22: an install id is copied along with
+  the device id, so it cannot tell a clone apart).
 - Patterns covered: OneDrive host suffix, ` (N)`, Syncthing `sync-conflict`, Nextcloud/Dropbox `conflicted copy`.
 
 Verify: a store test per pattern with ops only in the copy (they appear exactly once); a two-device convergence test

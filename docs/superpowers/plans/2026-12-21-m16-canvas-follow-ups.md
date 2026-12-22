@@ -13,8 +13,7 @@ Use Superpowers subagent-driven development. Review each task independently. See
 
 ### Task 2: Calibrate presets (M16-2)
 
-- [ ] Wait for M15-3. Use its pressure ramps and dot sizes to choose widths and pressure responses for each
-  writing tool. Record the values in the design. Add reference strokes and golden tests in oxnote-ink.
+- [ ] Use the widths, colours and responses decided in the design (2026-12-22). Add reference strokes and golden tests in oxnote-ink.
 
 ### Task 3: Persist tool choices (M16-2)
 
