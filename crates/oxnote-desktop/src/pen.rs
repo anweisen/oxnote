@@ -339,16 +339,25 @@ pub fn digitizer_has_pen(bits: i32) -> bool {
 }
 
 /// Whether the platform says a pen is available (Windows digitizer); starts the app in pen mode, not persisted.
+/// `OXNOTE_PEN_EXPECTED` (`0` or `1`) decides instead, so tests do not depend on the machine.
+pub fn pen_expected() -> bool {
+  match std::env::var("OXNOTE_PEN_EXPECTED").as_deref() {
+    Ok("0") => false,
+    Ok("1") => true,
+    _ => platform_has_pen(),
+  }
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "Win32 GetSystemMetrics FFI")]
-pub fn pen_expected() -> bool {
+fn platform_has_pen() -> bool {
   use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER};
   // SAFETY: no pointers; an unknown index answers 0
   digitizer_has_pen(unsafe { GetSystemMetrics(SM_DIGITIZER) })
 }
 
 #[cfg(not(windows))]
-pub fn pen_expected() -> bool {
+fn platform_has_pen() -> bool {
   false
 }
 

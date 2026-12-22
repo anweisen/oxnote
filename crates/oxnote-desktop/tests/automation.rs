@@ -98,6 +98,7 @@ impl App {
     let info = dir.join("automation.json");
     let child = Command::new(env!("CARGO_BIN_EXE_oxnote-desktop"))
       .args(args)
+      .env("OXNOTE_PEN_EXPECTED", "0")
       .envs(env.iter().copied())
       .arg("--automation")
       .arg(&info)
