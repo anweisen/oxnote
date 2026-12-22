@@ -5264,3 +5264,251 @@ fn highlighter_over_a_pdf_page_looks_the_same_while_it_is_dragged() {
   dragged.unlift(d, q, true);
   assert!(render_to_rgba(d, q, &mut dragged, &v) == before, "put back");
 }
+
+/// A white 80x60 scan with black bars, a grey card half see-through at the right and [`disc_png`], as assets.
+fn pictures(nb: &mut Notebook, store: &mut MemoryAssetStore) -> [oxnote_core::AssetId; 3] {
+  let png = |img: image::RgbaImage| {
+    let mut out = Vec::new();
+    img
+      .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+      .unwrap();
+    out
+  };
+  let scan = image::RgbaImage::from_fn(80, 60, |x, y| {
+    let text = y % 12 < 4 && x % 9 < 6 && (4..76).contains(&x);
+    image::Rgba(if text { [0, 0, 0, 255] } else { [255; 4] })
+  });
+  let card = image::RgbaImage::from_fn(40, 40, |x, _| {
+    image::Rgba([128, 128, 128, if x < 20 { 255 } else { 128 }])
+  });
+  [png(scan), png(card), disc_png()].map(|data| {
+    let len = data.len() as u64;
+    nb.add_asset(store.put(data), len, "image/png".into(), None)
+  })
+}
+
+fn highlight(x: f32, y: f32, color: Color) -> Block {
+  let s = stroke(InkTool::Highlighter, color, 14.0, wave(x, y, 20, false));
+  Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![s] }))
+}
+
+const YELLOW: Color = Color::rgb(255, 230, 0);
+const PINK: Color = Color::rgb(255, 90, 200);
+
+/// Highlighter ink above a picture colours it and leaves its black black, ink below one is hidden or shows through
+/// where the picture does (M18-4), against the colours worked out from renders without the one or the other.
+#[test]
+fn highlighter_on_pictures() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let [scan, card, disc] = pictures(&mut nb, &mut store);
+  let size = (460, 330);
+  let v = view(size, 1.0, Point::ZERO);
+  let render = |format: wgpu::TextureFormat, back: Option<Color>, blocks: &[&Block]| {
+    let options = CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    };
+    let mut canvas = Canvas::with_options(d, q, format, options);
+    let mut p = page(blocks.iter().map(|b| (*b).clone()).collect());
+    p.background = back.map(|color| PageBackground {
+      color: Some(color),
+      ..Default::default()
+    });
+    canvas.set_page(d, q, &p, &nb, &store);
+    render_to_rgba(d, q, &mut canvas, &v);
+    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    render_to_rgba(d, q, &mut canvas, &v)
+  };
+
+  let scan_block = image_block(20.0, 20.0, scan, Size::new(160.0, 90.0));
+  let card_block = image_block(30.0, 125.0, card, Size::new(80.0, 80.0));
+  let disc_block = image_block(120.0, 125.0, disc, Size::new(80.0, 80.0));
+  let (above, below) = (highlight(10.0, 60.0, YELLOW), highlight(10.0, 165.0, YELLOW));
+  for (picture, ink) in [
+    (&scan_block, &above),
+    (&card_block, &below),
+    (&disc_block, &below),
+    (&scan_block, &highlight(10.0, 60.0, PINK)),
+    (&card_block, &highlight(10.0, 165.0, PINK)),
+  ] {
+    let white = render(FORMAT, None, &[picture]);
+    let black = render(FORMAT, Some(Color::BLACK), &[picture]);
+    let ink_only = render(FORMAT, None, &[ink]);
+    let share = |i: usize| f32::from(ink_only[i]) / 255.0;
+    // what the picture adds itself is its colour over black; the rest is the page through it
+    let hides = |i: usize| f32::from(black[i]) + share(i) * (f32::from(white[i]) - f32::from(black[i]));
+    let colours = |i: usize| share(i) * f32::from(white[i]);
+    let over = render(FORMAT, None, &[picture, ink]);
+    let under = render(FORMAT, None, &[ink, picture]);
+    let worst = |got: &[u8], want: &dyn Fn(usize) -> f32| {
+      (0..got.len())
+        .map(|i| (f32::from(got[i]) - want(i)).abs())
+        .fold(0.0, f32::max)
+    };
+    assert!(over != white, "the ink shows");
+    let w = worst(&over, &colours);
+    assert!(w <= 3.0, "ink above is off by {w}");
+    // the half see-through red ring is the one picture that is neither grey nor solid there
+    let near = if std::ptr::eq(picture, &disc_block) { 24.0 } else { 3.0 };
+    let w = worst(&under, &hides);
+    assert!(w <= near, "ink below is off by {w}");
+  }
+
+  // all at once: overlapping pictures with ink between them, a picture over the edge of a PDF page
+  let mut on_scan = disc_block.clone();
+  (on_scan.id, on_scan.position) = (oxnote_core::BlockId::new(), Point::new(90.0, 25.0));
+  let mut pdf_page = pdf.blocks[0].clone();
+  pdf_page.position = Point::new(190.0, 10.0);
+  let beside = image_block(300.0, 120.0, scan, Size::new(40.0, 60.0));
+  let (pink, last) = (highlight(150.0, 40.0, PINK), highlight(180.0, 150.0, YELLOW));
+  let blocks = [
+    &below,
+    &scan_block,
+    &above,
+    &on_scan,
+    &card_block,
+    &disc_block,
+    &pdf_page,
+    &pink,
+    &beside,
+    &last,
+  ];
+  let img = render(FORMAT, None, &blocks);
+  check_with("highlighter_on_pictures", size, &img, DEFAULT);
+  let at = |img: &[u8], x: f32, y: f32| -> [u8; 3] {
+    let (px, py) = ((x * v.px_per_pt()) as usize, (y * v.px_per_pt()) as usize);
+    let i = (py * size.0 as usize + px) * 4;
+    [img[i], img[i + 1], img[i + 2]]
+  };
+  // the ink on the scan shows through the empty corner of the disc above it
+  assert!(at(&img, 97.0, 57.0)[2] < 170, "{:?}", at(&img, 97.0, 57.0));
+
+  // the same picture in linear light
+  let srgb = render(wgpu::TextureFormat::Rgba8UnormSrgb, None, &blocks);
+  let black_stays = (0..size.0 as usize * size.1 as usize)
+    .filter(|p| img[p * 4..p * 4 + 3] == [0; 3])
+    .all(|p| srgb[p * 4..p * 4 + 3].iter().all(|c| *c < 8));
+  assert!(black_stays && at(&srgb, 97.0, 57.0)[2] < 220);
+}
+
+/// The placeholder of a picture that is missing or still on its way takes highlighter ink like the picture that
+/// arrives later, which looks as if it had been there from the start.
+#[test]
+fn highlighter_on_a_picture_that_arrives_later() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let [scan, ..] = pictures(&mut nb, &mut store);
+  let picture = image_block(20.0, 20.0, scan, Size::new(160.0, 90.0));
+  let mut missing = image_block(20.0, 120.0, scan, Size::new(160.0, 40.0));
+  if let BlockContent::Image(i) = &mut missing.content {
+    i.asset = None;
+  }
+  let (above, below) = (highlight(10.0, 50.0, YELLOW), highlight(10.0, 90.0, PINK));
+  let last = highlight(10.0, 140.0, YELLOW);
+  let pen = Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![stroke(
+        InkTool::Pen,
+        Color::rgb(0, 200, 0),
+        4.0,
+        wave(10.0, 80.0, 20, false),
+      )],
+    }),
+  );
+  let p = page(vec![
+    below.clone(),
+    picture.clone(),
+    missing.clone(),
+    pen.clone(),
+    above.clone(),
+    last.clone(),
+  ]);
+  let size = (300, 230);
+  let v = view(size, 1.0, Point::ZERO);
+  let shot = |canvas: &mut Canvas| render_to_rgba(d, q, canvas, &v);
+  let px = |img: &[u8], x: f32, y: f32| -> [u8; 3] {
+    let (px, py) = ((x * v.px_per_pt()) as usize, (y * v.px_per_pt()) as usize);
+    let i = (py * size.0 as usize + px) * 4;
+    [img[i], img[i + 1], img[i + 2]]
+  };
+  let mut sync = plain_canvas(&gpu);
+  sync.set_page(d, q, &p, &nb, &store);
+  let want = shot(&mut sync);
+
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let waiting = shot(&mut canvas);
+  // (150, 60) and (150, 150) are in the strokes above, (150, 100) in the one below; the box is 236 grey
+  let (ink, low) = (px(&waiting, 100.0, 58.0), px(&waiting, 100.0, 98.0));
+  assert!(ink[2] < 160 && ink[0] > 225, "ink on the box: {ink:?}");
+  assert_eq!(low, [236; 3], "the box hides the ink below it");
+  let on_missing = px(&want, 100.0, 148.0);
+  assert!(on_missing[2] < 160, "ink on a missing picture: {on_missing:?}");
+  // the pen ink is above both and keeps its colour
+  let green = |img: &[u8]| img.as_chunks::<4>().0.iter().filter(|p| p[..3] == [0, 200, 0]).count();
+  assert!(green(&waiting) > 500 && green(&waiting) == green(&want));
+
+  for _ in 0..4 {
+    fulfill_images(&mut canvas, &store);
+    shot(&mut canvas);
+  }
+  assert!(shot(&mut canvas) == want, "arrived");
+}
+
+/// Highlighter ink on a picture looks the same while it is written, once stored, while it is dragged and zoomed out.
+#[test]
+fn highlighter_over_a_picture_does_not_jump() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let [scan, ..] = pictures(&mut nb, &mut store);
+  let picture = image_block(20.0, 20.0, scan, Size::new(160.0, 90.0));
+  let s = stroke(InkTool::Highlighter, YELLOW, 14.0, wave(10.0, 60.0, 20, false));
+  let ink = |strokes: Vec<Stroke>| {
+    let mut b = highlight(0.0, 0.0, YELLOW);
+    b.content = BlockContent::Ink(InkContent { strokes });
+    b
+  };
+  let empty = ink(vec![]);
+  let with = |strokes: Vec<Stroke>| {
+    let mut b = ink(strokes);
+    b.id = empty.id;
+    page(vec![picture.clone(), b])
+  };
+  let size = (280, 180);
+  for zoom in [1.0, 0.3] {
+    let v = view(size, zoom, Point::ZERO);
+    let canvas = |p: &Page| {
+      let mut canvas = plain_canvas(&gpu);
+      canvas.set_page(d, q, p, &nb, &store);
+      canvas
+    };
+    let plain = render_to_rgba(d, q, &mut canvas(&with(vec![])), &v);
+    let stored = render_to_rgba(d, q, &mut canvas(&with(vec![s.clone()])), &v);
+    assert!(stored != plain);
+    let mut live = canvas(&with(vec![]));
+    live.set_wet(d, q, std::slice::from_ref(&s));
+    assert!(render_to_rgba(d, q, &mut live, &v) == stored, "{zoom}: wet");
+    live.set_wet(d, q, &[]);
+    live.add_strokes(d, q, empty.id, Point::ZERO, std::slice::from_ref(&s));
+    assert!(render_to_rgba(d, q, &mut live, &v) == stored, "{zoom}: added");
+
+    let mut dragged = canvas(&with(vec![s.clone()]));
+    dragged.lift(d, q, &[(empty.id, Point::ZERO, s.clone())]);
+    assert!(render_to_rgba(d, q, &mut dragged, &v) == stored, "{zoom}: picked up");
+    let by = Point::new(12.0, 20.0);
+    dragged.set_lift_offset(q, by);
+    let after = render_to_rgba(d, q, &mut canvas(&with(vec![moved(&s, by)])), &v);
+    assert!(render_to_rgba(d, q, &mut dragged, &v) == after, "{zoom}: on its way");
+    dragged.unlift(d, q, true);
+    dragged.set_lift_offset(q, Point::ZERO);
+    assert!(render_to_rgba(d, q, &mut dragged, &v) == stored, "{zoom}: put back");
+  }
+}

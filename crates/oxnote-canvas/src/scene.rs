@@ -83,6 +83,8 @@ pub enum Cmd {
   Text(Range<usize>),
   /// Rendered tiles of `Scene::pdf[i]`, drawn over its preview or placeholder.
   Pdf(usize),
+  /// The highlighter ink over `Scene::boxes[i]`, whose shapes come right before.
+  Box(usize),
 }
 
 pub struct TextBox {
@@ -114,6 +116,18 @@ pub struct ImageQuad {
   pub pending_size: bool,
   /// Shapes drawn in place of an image loaded on demand while it is missing or after it failed.
   pub placeholder: Option<ImagePlaceholder>,
+  /// Instances of `Scene::highlighter` from blocks below the image.
+  pub highlighter_below: u32,
+}
+
+/// A solid box in place of a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceholderBox {
+  pub rect: Rect,
+  /// The image loaded on demand that it stands for; drawn only while that is missing.
+  pub image: Option<usize>,
+  /// Instances of `Scene::highlighter` from blocks below the box.
+  pub highlighter_below: u32,
 }
 
 /// A placeholder box drawn after an on-demand image, at the same place in every level of detail.
@@ -142,6 +156,7 @@ pub struct Scene {
   pub highlighter: Vec<Shape>,
   pub texts: Vec<TextBox>,
   pub images: Vec<ImageQuad>,
+  pub boxes: Vec<PlaceholderBox>,
   pub cmds: Vec<Cmd>,
   pub bounds: Option<Rect>,
   /// Resolved page rectangle of every top-level block.
@@ -869,6 +884,7 @@ impl Builder<'_> {
       size_px: info.size_px,
       pending_size: info.pending_size,
       placeholder: None,
+      highlighter_below: self.scene.highlighter.len() as u32,
     });
     self.scene.cmds.push(Cmd::Image(index));
     if info.texture.is_none() {
@@ -884,7 +900,17 @@ impl Builder<'_> {
         failed,
         loading,
       });
+      self.placeholder_box(rect, Some(index));
     }
+  }
+
+  fn placeholder_box(&mut self, rect: Rect, image: Option<usize>) {
+    self.scene.boxes.push(PlaceholderBox {
+      rect,
+      image,
+      highlighter_below: self.scene.highlighter.len() as u32,
+    });
+    self.scene.cmds.push(Cmd::Box(self.scene.boxes.len() - 1));
   }
 
   /// A grey box with a cross, or with `label` in its corner.
@@ -900,6 +926,7 @@ impl Builder<'_> {
       ));
       self.text(buffer, o, size);
     }
+    self.placeholder_box(rect, None);
   }
 
   /// An attachment: a box with a document icon and the file name.

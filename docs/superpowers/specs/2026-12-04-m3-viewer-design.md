@@ -74,8 +74,15 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
 
 - **Ink:** static geometry uploaded once per page (not per frame). One instance per segment, expanded in the vertex
   shader to a quad with round caps (signed distance in the fragment shader), width from pressure, anti-aliased by
-  coverage. Highlighter strokes drawn first, translucent, and multiplied over each PDF page (M18-2). Anchored blocks
-  resolved to page coordinates.
+  coverage. Highlighter strokes drawn first into a layer of their own, translucent. Anchored blocks resolved to page
+  coordinates.
+- **Highlighter ink on pictures and PDF pages** (M18-2, M18-4): images and PDF tiles are multiplied by the layer as they
+  are drawn (`fs_tinted` in `image.wgsl`), so black stays black and there is no extra pass; what shows through a
+  transparent image has the ink already. Ink of blocks below is taken out of the layer first, in page order: under a
+  PDF page or a placeholder box all of it, under an image by the image's alpha (`fs_hide`). Under half see-through
+  pixels one layer cannot be exact: it is for grey pictures over white. A placeholder box takes the ink like the image
+  that replaces it. Dragged highlighter ink is drawn with the page while a picture is in view. The HTML export
+  multiplies too (`mix-blend-mode`).
 - **Images and PDF previews:** decoded when a page is prepared, one texture each (downscaled above 4096 px by area
   averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box. Textures hold
   premultiplied alpha (drawn with premultiplied blending), so transparent edges get no dark fringe; for sRGB canvas

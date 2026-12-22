@@ -106,7 +106,7 @@ strokes.
   lines take 17 ms to read and 81 KiB. 1000 lecture pages: p50 1.1 ms a page, 24 MB if all were kept; asking which pages
   are wanted takes 0.11 ms a frame.
 - Highlighter ink on a PDF page was hidden: the highlighter layer was drawn first and the opaque PDF tiles over it. The
-  layer is now multiplied over each PDF page, which keeps black text black. Images still cover highlighter ink.
+  layer is now multiplied over each PDF page, which keeps black text black. Images: M18-4.
 - Pan frames at 1920x1080 on an Intel iGPU, 40 strokes on each PDF page (`--example bench -- --pdf-highlighter`, median
   of 12 runs, with and without the multiply pass): 100 % zoom p50 1.18 and 1.19 ms, p95 1.35 and 1.41 ms; 50 % zoom p50
   1.08 and 1.10 ms, p95 1.37 and 1.25 ms: no difference above the noise. Dragging highlighter ink with a PDF page in
@@ -181,7 +181,22 @@ cursor.
 
 ### M18-4 Highlighter ink shows on pictures
 
-Status: in progress (found by M18-2, 2026-12-22).
+Status: implemented 2026-12-22 (found by M18-2), review open.
+
+- Images and PDF tiles are multiplied by the highlighter layer in their own shader, without a second pass; ink below an
+  image is faded out of the layer by the image's alpha. Rules: `specs/2026-12-04-m3-viewer-design.md`.
+- Missing and loading pictures: the placeholder box shows the ink too, and the picture that arrives looks as if it had
+  been there from the start.
+- Desktop, web and `oxnote render` share the canvas. The HTML export drew highlighters opaque and unblended; they are
+  now a layer with 45 % opacity and `mix-blend-mode: multiply`. A standalone SVG (Markdown export) has the opacity
+  only: it holds nothing but the ink of its block.
+- Ink (any tool) over a picture inserted after the first stroke went into the ink block below the picture and vanished
+  with the next rebuild of the page. It now starts a block above it.
+- 100 printouts with 40 strokes each, 1920x1080, Intel iGPU (`--example bench -- --picture-highlighter`, medians of 4
+  alternating runs, before and after): pan p50 2.08 and 2.16 ms at 100 %, 2.04 and 2.08 ms at 50 %, 2.25 and 2.32 ms at
+  10 %; p95 2.21 and 2.27, 2.31 and 2.15, 2.31 and 2.44 ms. Image and ink memory unchanged. Dragging highlighter ink
+  with a picture in view draws the page for every move: p50 2.06 instead of 0.45 ms at 50 %.
+- Highlighter ink is still hidden under attachment boxes.
 
 Problem: pictures are opaque and drawn over the page's highlighter layer, so highlighter ink on them is invisible.
 OneNote printouts are imported as pictures, which hides every highlight on an imported lecture page. M18-2 fixed the

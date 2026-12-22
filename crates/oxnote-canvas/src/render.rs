@@ -17,7 +17,7 @@ use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTil
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
 use crate::preview::{Mark, Preview};
-use crate::scene::{Cmd, Scene, StrokeShapes, visible_runs};
+use crate::scene::{Cmd, PlaceholderBox, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::view::View;
 
@@ -102,12 +102,16 @@ pub struct Renderer {
   shapes: wgpu::RenderPipeline,
   highlighter: wgpu::RenderPipeline,
   images: wgpu::RenderPipeline,
+  /// Images and PDF tiles with the highlighter layer multiplied into them.
+  images_tinted: wgpu::RenderPipeline,
+  /// Fades the highlighter layer where an image hides it.
+  images_hide: wgpu::RenderPipeline,
   image_layout: wgpu::BindGroupLayout,
   sampler: wgpu::Sampler,
   composite: wgpu::RenderPipeline,
-  /// The highlighter layer over a PDF page, whose tiles are opaque.
+  /// The highlighter layer over a placeholder box.
   multiply: wgpu::RenderPipeline,
-  /// Empties the highlighter layer where a PDF page hides it.
+  /// Empties the highlighter layer where a PDF page or a placeholder box hides it.
   clear: wgpu::RenderPipeline,
   composite_layout: wgpu::BindGroupLayout,
   /// Copies the page cache to the target: `composite.wgsl` without blending.
@@ -347,6 +351,11 @@ struct Filling {
 }
 
 impl PageGpu {
+  /// Whether `b` is drawn: one for an image loaded on demand only until that is there.
+  fn shows(&self, b: &PlaceholderBox) -> bool {
+    b.image.is_none_or(|i| self.marks[i] != ImageMark::Hidden)
+  }
+
   /// The buffer holding a stroke's instances at `level` and its length: highlighters at level 0 only, full detail of
   /// a tiled stroke in its tile while uploaded.
   fn buffer(&self, highlighter: bool, level: usize, tile: Option<u32>) -> Option<(&wgpu::Buffer, u32)> {
@@ -546,6 +555,21 @@ fn pipeline(
   format: wgpu::TextureFormat,
   blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
+  pipeline_with(device, label, layouts, module, "fs", buffers, format, blend)
+}
+
+/// [`pipeline`] with another fragment entry point.
+#[allow(clippy::too_many_arguments)]
+fn pipeline_with(
+  device: &wgpu::Device,
+  label: &str,
+  layouts: &[&wgpu::BindGroupLayout],
+  module: &wgpu::ShaderModule,
+  fragment: &str,
+  buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+  format: wgpu::TextureFormat,
+  blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
   let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
   let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
     label: Some(label),
@@ -563,7 +587,7 @@ fn pipeline(
     },
     fragment: Some(wgpu::FragmentState {
       module,
-      entry_point: Some("fs"),
+      entry_point: Some(fragment),
       compilation_options: Default::default(),
       targets: &[Some(wgpu::ColorTargetState {
         format,
@@ -717,19 +741,53 @@ impl Renderer {
       "oxnote image",
       &format!("{COMMON}\n{}", include_str!("shaders/image.wgsl")),
     );
+    let image_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: 16,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+    })];
+    // textures hold premultiplied colour (images::premultiply)
+    let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
     let images = pipeline(
       device,
       "oxnote images",
       &[&uniform_layout, &image_layout],
       &image_module,
-      &[Some(wgpu::VertexBufferLayout {
-        array_stride: 16,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x4],
-      })],
+      &image_buffers,
       format,
-      // textures hold premultiplied colour (images::premultiply)
-      Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+      premultiplied,
+    );
+    let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("oxnote highlighter layer"),
+      entries: &[texture_entry(0)],
+    });
+    let images_tinted = pipeline_with(
+      device,
+      "oxnote images under highlighter",
+      &[&uniform_layout, &image_layout, &composite_layout],
+      &image_module,
+      "fs_tinted",
+      &image_buffers,
+      format,
+      premultiplied,
+    );
+    let scale = |src_factor| wgpu::BlendComponent {
+      src_factor,
+      dst_factor: wgpu::BlendFactor::Zero,
+      operation: wgpu::BlendOperation::Add,
+    };
+    let images_hide = pipeline_with(
+      device,
+      "oxnote highlighter below images",
+      &[&uniform_layout, &image_layout],
+      &image_module,
+      "fs_hide",
+      &image_buffers,
+      HIGHLIGHTER_FORMAT,
+      Some(wgpu::BlendState {
+        color: scale(wgpu::BlendFactor::Dst),
+        alpha: scale(wgpu::BlendFactor::DstAlpha),
+      }),
     );
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
       label: Some("oxnote image"),
@@ -739,10 +797,6 @@ impl Renderer {
       ..Default::default()
     });
 
-    let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-      label: Some("oxnote highlighter layer"),
-      entries: &[texture_entry(0)],
-    });
     let composite_module = shader(device, "oxnote composite", include_str!("shaders/composite.wgsl"));
     let composite = pipeline(
       device,
@@ -760,7 +814,7 @@ impl Renderer {
     };
     let multiply = pipeline(
       device,
-      "oxnote highlighter on pdf",
+      "oxnote highlighter on placeholder",
       &[&composite_layout],
       &shader(device, "oxnote multiply", include_str!("shaders/multiply.wgsl")),
       &[],
@@ -772,7 +826,7 @@ impl Renderer {
     );
     let clear = pipeline(
       device,
-      "oxnote highlighter below pdf",
+      "oxnote highlighter below box",
       &[],
       &shader(device, "oxnote clear", include_str!("shaders/clear.wgsl")),
       &[],
@@ -848,6 +902,8 @@ impl Renderer {
       shapes,
       highlighter,
       images,
+      images_tinted,
+      images_hide,
       image_layout,
       sampler,
       composite,
@@ -1708,7 +1764,7 @@ impl Renderer {
       generation: self.generation,
       pictures: self.pictures(pdf, images),
       // else it is drawn above the page
-      lifted: self.lifted_over_pdf(scene, view),
+      lifted: self.lifted_over_picture(scene, view),
     };
     let dirty = union(self.wet_dirty.take(), self.lift_dirty.take().filter(|_| key.lifted));
     let full = [0, 0, size.0, size.1];
@@ -1778,7 +1834,7 @@ impl Renderer {
     let lifted_hl = scene.is_some()
       && self.page.is_some()
       && self.overlay.lifted_highlighter.len > 0
-      && !self.lifted_over_pdf(scene, view);
+      && !self.lifted_over_picture(scene, view);
     if lifted_hl {
       // lifted highlighters float in the overlay pass so dragging a selection with highlighters keeps the page cache
       let layer = self.layer(device, size);
@@ -1876,10 +1932,45 @@ impl Renderer {
     hash.finish()
   }
 
-  /// Whether lifted highlighter ink has to be multiplied over a PDF page in `view`, so it is drawn with the page.
-  fn lifted_over_pdf(&self, scene: Option<&Scene>, view: &View) -> bool {
+  /// Whether lifted highlighter ink has to be multiplied over a picture in `view`, so it is drawn with the page.
+  fn lifted_over_picture(&self, scene: Option<&Scene>, view: &View) -> bool {
     self.overlay.lifted_highlighter.len > 0
-      && scene.is_some_and(|s| s.pdf.iter().any(|p| pixel_rect(view, p.rect).is_some()))
+      && scene.is_some_and(|s| {
+        let pdf = s.pdf.iter().map(|p| p.rect);
+        let mut rects = pdf
+          .chain(s.images.iter().map(|q| q.rect))
+          .chain(s.boxes.iter().map(|b| b.rect));
+        rects.any(|r| pixel_rect(view, r).is_some())
+      })
+  }
+
+  /// The texture image `i` of the scene draws, `None` while it has none; `images` as in [`Self::render`].
+  fn image<'a>(
+    &'a self,
+    page: &'a PageGpu,
+    scene: &Scene,
+    images: &[Option<ImageKey>],
+    i: usize,
+  ) -> Option<&'a wgpu::BindGroup> {
+    match scene.images[i].texture {
+      Some(t) => page.textures.get(t).and_then(Option::as_ref),
+      None => {
+        let key = images.get(i).copied().flatten()?;
+        self.image_gpu.entries.get(&key).map(|e| &e.group)
+      }
+    }
+  }
+
+  /// Sets the pipeline for images and PDF tiles.
+  fn begin_pictures(&self, pass: &mut wgpu::RenderPass<'_>, highlighter: bool) {
+    match self.layer.as_ref().filter(|_| highlighter) {
+      Some(layer) => {
+        pass.set_pipeline(&self.images_tinted);
+        pass.set_bind_group(2, &layer.1, &[]);
+      }
+      None => pass.set_pipeline(&self.images),
+    }
+    pass.set_bind_group(0, &self.uniform_group, &[]);
   }
 
   /// Everything below the overlays into `target`: background, highlighter layer, then the page's commands, drawn within
@@ -1998,9 +2089,9 @@ impl Renderer {
       }
     }
     let page = self.page.as_ref().filter(|_| scene.is_some());
-    let lifted_over_pdf = self.lifted_over_pdf(scene, view);
+    let lifted_over_picture = self.lifted_over_picture(scene, view);
     let has_highlighter =
-      page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter() || lifted_over_pdf);
+      page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter() || lifted_over_picture);
     if has_highlighter {
       let layer = self.layer(device, size);
       let page = self.page.as_ref().expect("page");
@@ -2033,23 +2124,53 @@ impl Renderer {
       if let Some(shapes) = &page.highlighter {
         pass.set_vertex_buffer(0, shapes.slice(..));
         let mut drawn = 0;
-        for p in scene.iter().flat_map(|s| &s.pdf).filter(|p| p.highlighter_below > 0) {
-          let Some(hidden) = pixel_rect(view, p.rect).and_then(|r| overlap(r, clip)) else {
+        // pictures and boxes hide the ink below them, in page order
+        for (scene, cmd) in scene.iter().flat_map(|s| s.cmds.iter().map(move |c| (s, c))) {
+          let (rect, below) = match cmd {
+            Cmd::Image(i) => (scene.images[*i].rect, scene.images[*i].highlighter_below),
+            Cmd::Pdf(i) => (scene.pdf[*i].rect, scene.pdf[*i].highlighter_below),
+            Cmd::Box(i) if page.shows(&scene.boxes[*i]) => (scene.boxes[*i].rect, scene.boxes[*i].highlighter_below),
+            _ => continue,
+          };
+          if below == 0 {
+            continue;
+          }
+          let Some(hidden) = pixel_rect(view, rect).and_then(|r| overlap(r, clip)) else {
             continue;
           };
-          pass.draw(0..6, drawn..p.highlighter_below);
-          drawn = p.highlighter_below;
-          scissor(&mut pass, hidden);
-          pass.set_pipeline(&self.clear);
-          pass.draw(0..3, 0..1);
-          scissor(&mut pass, clip);
+          let texture = match cmd {
+            Cmd::Image(i) => match (self.image(page, scene, images, *i), &page.quads) {
+              (Some(t), Some(quads)) => Some((*i as u32, t, quads)),
+              _ => continue,
+            },
+            _ => None,
+          };
+          if below > drawn {
+            pass.draw(0..6, drawn..below);
+            drawn = below;
+          }
+          match texture {
+            Some((i, texture, quads)) => {
+              pass.set_pipeline(&self.images_hide);
+              pass.set_bind_group(1, texture, &[]);
+              pass.set_vertex_buffer(0, quads.slice(..));
+              pass.draw(0..6, i..i + 1);
+              pass.set_vertex_buffer(0, shapes.slice(..));
+            }
+            None => {
+              scissor(&mut pass, hidden);
+              pass.set_pipeline(&self.clear);
+              pass.draw(0..3, 0..1);
+              scissor(&mut pass, clip);
+            }
+          }
           pass.set_pipeline(&self.highlighter);
         }
         pass.draw(0..6, drawn..page.highlighter_len);
       }
       self.overlay.delta_highlighter.draw(&mut pass);
       self.overlay.wet_highlighter.draw(&mut pass);
-      if lifted_over_pdf {
+      if lifted_over_picture {
         pass.set_bind_group(0, &self.lift_group, &[]);
         self.overlay.lifted_highlighter.draw(&mut pass);
       }
@@ -2170,20 +2291,10 @@ impl Renderer {
         }
         Cmd::Image(i) if !intersects(scene.images[*i].rect, cull) => {}
         Cmd::Image(i) => {
-          let texture = match scene.images[*i].texture {
-            Some(t) => page.textures.get(t).and_then(Option::as_ref),
-            None => images
-              .get(*i)
-              .copied()
-              .flatten()
-              .and_then(|k| self.image_gpu.entries.get(&k))
-              .map(|e| &e.group),
-          };
-          let (Some(quads), Some(texture)) = (&page.quads, texture) else {
+          let (Some(quads), Some(texture)) = (&page.quads, self.image(page, scene, images, *i)) else {
             continue;
           };
-          pass.set_pipeline(&self.images);
-          pass.set_bind_group(0, &self.uniform_group, &[]);
+          self.begin_pictures(&mut pass, has_highlighter);
           pass.set_bind_group(1, texture, &[]);
           pass.set_vertex_buffer(0, quads.slice(..));
           let i = *i as u32;
@@ -2191,8 +2302,7 @@ impl Renderer {
         }
         Cmd::Pdf(i) => {
           if let (Some(tiles), Some(buffer)) = (pdf.get(*i), &self.pdf_quads.buffer) {
-            pass.set_pipeline(&self.images);
-            pass.set_bind_group(0, &self.uniform_group, &[]);
+            self.begin_pictures(&mut pass, has_highlighter);
             pass.set_vertex_buffer(0, buffer.slice(..));
             for (j, (_, key)) in tiles.iter().enumerate() {
               let Some(group) = self.pdf_tiles.get(key) else { continue };
@@ -2201,7 +2311,13 @@ impl Renderer {
               pass.draw(0..6, n..n + 1);
             }
           }
-          if has_highlighter && let Some(tinted) = pixel_rect(view, scene.pdf[*i].rect).and_then(|r| overlap(r, clip)) {
+        }
+        Cmd::Box(i) => {
+          let b = &scene.boxes[*i];
+          if has_highlighter
+            && page.shows(b)
+            && let Some(tinted) = pixel_rect(view, b.rect).and_then(|r| overlap(r, clip))
+          {
             scissor(&mut pass, tinted);
             pass.set_pipeline(&self.multiply);
             pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);

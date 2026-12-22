@@ -13,6 +13,8 @@
 //! `bench -- --pdf-highlighter` pans over PDF pages with highlighter ink at 100 % and 50 % and drags one of the strokes
 //! at 50 %: p50 and p95 frame times.
 //!
+//! `bench -- --picture-highlighter` does the same over 100 printouts as pictures, each with highlighter ink above it.
+//!
 //! `bench -- --motion <display scale> [--large | <.one or dir> <page number> [starting y in pt]]` measures dense ink
 //! motion at absolute zoom. Try scales 1, 1.25 and 2. `--large` keeps the dense synthetic page long enough to exceed
 //! the optional detail buffer budget. Use a starting y to keep the view on writing for the full scroll.
@@ -27,7 +29,7 @@
 
 use std::time::{Duration, Instant};
 
-use oxnote_canvas::{Canvas, Navigator, View, render_to_rgba};
+use oxnote_canvas::{Canvas, CanvasOptions, Navigator, View, decode_image, render_to_rgba};
 use oxnote_core::synthetic::{LARGE_STROKES, SEED, ink_page};
 use oxnote_core::{BlockContent, Color, InkPoint, InkTool, MemoryAssetStore, Notebook, Page, Point, Stroke, StrokeId};
 
@@ -119,7 +121,8 @@ mod overlays;
 fn main() {
   let mut args = std::env::args().skip(1);
   let path = args.next().expect(
-    "usage: bench <input> [page|all] [zoom] | bench --synthetic-large | bench --memory | bench --pdf-highlighter",
+    "usage: bench <input> [page|all] [zoom] | bench --synthetic-large | bench --memory | bench --pdf-highlighter | \
+     bench --picture-highlighter",
   );
   if path == "--synthetic-large" {
     synthetic_large();
@@ -139,6 +142,10 @@ fn main() {
   }
   if path == "--pdf-highlighter" {
     pdf_highlighter();
+    return;
+  }
+  if path == "--picture-highlighter" {
+    picture_highlighter();
     return;
   }
   if path == "--memory" {
@@ -538,6 +545,127 @@ fn memory_bench() {
   assert!(budgets.iter().all(|(_, passed)| *passed));
 }
 
+/// 40 highlighter strokes on the `page`th of the pages stacked in the highlighter benches.
+fn highlighter_rows(page: u32) -> Vec<Stroke> {
+  (0..40)
+    .map(|i| {
+      let y = page as f32 * 854.0 + 60.0 + i as f32 * 18.0;
+      Stroke {
+        id: StrokeId::new(),
+        tool: InkTool::Highlighter,
+        color: Color::rgb(255, 235, 0),
+        width: 11.0,
+        fit_to_curve: false,
+        points: (0..100)
+          .map(|k| InkPoint::new(72.0 + k as f32 * 4.0, y + (k as f32 * 0.2).sin()))
+          .collect::<Vec<_>>()
+          .into(),
+      }
+    })
+    .collect()
+}
+
+/// Pan frames, and below 100 % frames that drag one highlighter stroke.
+fn pan_and_drag(
+  device: &wgpu::Device,
+  queue: &wgpu::Queue,
+  canvas: &mut Canvas,
+  target: &wgpu::TextureView,
+  view: &mut View,
+  (block, stroke): (oxnote_core::BlockId, &Stroke),
+) {
+  let report = |what: &str, mut frames: Vec<Duration>| {
+    frames.sort();
+    let at = |q: usize| ms(frames[frames.len() * q / 100]);
+    println!("{what}: p50 {:.3} ms, p95 {:.3} ms", at(50), at(95));
+  };
+  let zoom = view.zoom * 100.0;
+  frame_times(device, queue, canvas, target, view, 50);
+  let frames = frame_times(device, queue, canvas, target, view, 400);
+  report(&format!("pan at {zoom:.0} %"), frames);
+  if view.zoom < 1.0 {
+    canvas.lift(device, queue, &[(block, Point::ZERO, stroke.clone())]);
+    let mut frames = Vec::new();
+    for i in 0..400 {
+      canvas.set_lift_offset(queue, Point::new(i as f32 * 0.1, 0.0));
+      let t = Instant::now();
+      canvas.render(device, queue, target, view);
+      let _ = device.poll(wgpu::PollType::wait_indefinitely());
+      frames.push(t.elapsed());
+    }
+    report(&format!("drag of a highlighter stroke at {zoom:.0} %"), frames);
+  }
+}
+
+fn picture_highlighter() {
+  use oxnote_core::{AssetSource, AssetStore, Block, ImageContent, InkContent, Size};
+  let mut nb = Notebook::new("bench");
+  let mut store = MemoryAssetStore::new();
+  let mut page = Page::new("");
+  let mut lifted = None;
+  for n in 0..100u32 {
+    // a printout of text at 150 dpi, another one on each page
+    let img = image::GrayImage::from_fn(1240, 1754, |x, y| {
+      let text = y % 37 < 15 && (150..1090).contains(&x) && (x / 7 + y / 5 + n) % 3 > 0;
+      image::Luma([if text { 20 } else { 255 }])
+    });
+    let mut png = Vec::new();
+    img
+      .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+      .expect("png");
+    let len = png.len() as u64;
+    let asset = nb.add_asset(store.put(png), len, "image/png".into(), None);
+    let content = BlockContent::Image(ImageContent {
+      asset: Some(asset),
+      size: Some(Size::new(595.0, 842.0)),
+      ..Default::default()
+    });
+    page.blocks.push(Block::new(Point::new(0.0, n as f32 * 854.0), content));
+    let strokes = highlighter_rows(n);
+    let stroke = strokes[25].clone();
+    let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }));
+    if n == 50 {
+      lifted = Some((ink.id, stroke));
+    }
+    page.blocks.push(ink);
+  }
+  let (block, stroke) = lifted.expect("page 50");
+
+  let (device, queue) = gpu();
+  let target = target(&device);
+  let options = CanvasOptions {
+    async_images: true,
+    ..Default::default()
+  };
+  let mut canvas = Canvas::with_options(&device, &queue, FORMAT, options);
+  canvas.set_page(&device, &queue, &page, &nb, &store);
+  for zoom in [1.0, 0.5, 0.1] {
+    let mut view = View {
+      zoom,
+      origin: Point::new(-100.0, 50.0 * 854.0 + 300.0),
+      ..View::new(SIZE, 1.0)
+    };
+    loop {
+      canvas.render(&device, &queue, &target, &view);
+      let requests = canvas.take_image_requests();
+      if requests.is_empty() && !canvas.is_loading() {
+        break;
+      }
+      for r in requests {
+        let bytes = store.asset_bytes(&r.key.hash).expect("asset");
+        canvas.set_image(r.key, decode_image(&bytes, r.key.max_side, r.srgb).expect("image"));
+      }
+    }
+    pan_and_drag(&device, &queue, &mut canvas, &target, &mut view, (block, &stroke));
+    canvas.unlift(&device, &queue, true);
+  }
+  println!(
+    "images {:.1} MiB, ink {:.1} MiB",
+    canvas.image_cache_bytes() as f64 / (1 << 20) as f64,
+    canvas.ink_gpu_bytes() as f64 / (1 << 20) as f64
+  );
+}
+
 fn pdf_highlighter() {
   use oxnote_core::{AssetStore, Block, InkContent, PdfDocument, PdfPageContent, Size};
   let bytes = oxnote_pdf::testpdf::lecture_v1();
@@ -559,22 +687,7 @@ fn pdf_highlighter() {
     page.blocks.push(Block::new(Point::new(0.0, i as f32 * 854.0), content));
   }
   nb.documents.push(doc);
-  let strokes: Vec<Stroke> = (0..pages * 40)
-    .map(|i| {
-      let y = (i / 40) as f32 * 854.0 + 60.0 + (i % 40) as f32 * 18.0;
-      Stroke {
-        id: StrokeId::new(),
-        tool: InkTool::Highlighter,
-        color: Color::rgb(255, 235, 0),
-        width: 11.0,
-        fit_to_curve: false,
-        points: (0..100)
-          .map(|k| InkPoint::new(72.0 + k as f32 * 4.0, y + (k as f32 * 0.2).sin()))
-          .collect::<Vec<_>>()
-          .into(),
-      }
-    })
-    .collect();
+  let strokes: Vec<Stroke> = (0..pages).flat_map(highlighter_rows).collect();
   let ink = Block::new(
     Point::ZERO,
     BlockContent::Ink(InkContent {
@@ -587,11 +700,6 @@ fn pdf_highlighter() {
   let target = target(&device);
   let mut canvas = Canvas::new(&device, &queue, FORMAT);
   canvas.set_page(&device, &queue, &page, &nb, &store);
-  let report = |what: &str, mut frames: Vec<Duration>| {
-    frames.sort();
-    let at = |q: usize| ms(frames[frames.len() * q / 100]);
-    println!("{what}: p50 {:.3} ms, p95 {:.3} ms", at(50), at(95));
-  };
   for zoom in [1.0, 0.5] {
     let mut view = View {
       zoom,
@@ -610,20 +718,6 @@ fn pdf_highlighter() {
         canvas.set_pdf_tile(&device, &queue, r.key, (b.width, b.height), &b.rgba);
       }
     }
-    frame_times(&device, &queue, &mut canvas, &target, &mut view, 50);
-    let frames = frame_times(&device, &queue, &mut canvas, &target, &mut view, 400);
-    report(&format!("pan at {:.0} %", zoom * 100.0), frames);
-    if zoom < 1.0 {
-      canvas.lift(&device, &queue, &[(ink.id, Point::ZERO, strokes[25].clone())]);
-      let mut frames = Vec::new();
-      for i in 0..400 {
-        canvas.set_lift_offset(&queue, Point::new(i as f32 * 0.1, 0.0));
-        let t = Instant::now();
-        canvas.render(&device, &queue, &target, &view);
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        frames.push(t.elapsed());
-      }
-      report("drag of a highlighter stroke at 50 %", frames);
-    }
+    pan_and_drag(&device, &queue, &mut canvas, &target, &mut view, (ink.id, &strokes[25]));
   }
 }

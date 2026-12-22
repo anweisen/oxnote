@@ -460,6 +460,93 @@ async function hoverCrashCheck(browser, pointerType) {
   await page.close();
 }
 
+// highlighter ink on a picture and on a PDF page (M18-4): what is drawn before the file is inserted is hidden by it, what
+// is drawn after colours its white and leaves its black, through the clear, fade and tint passes on WebGL
+async function markerOnFilesChecks(browser, errors) {
+  for (const kind of ["picture", "PDF page"]) {
+    const page = await start(browser, errors);
+    await pickFolder(page, notebook);
+    // blank space below the content
+    await wheelZoom(page, 0.1, 0.9, -500);
+    await still(page);
+    await page.mouse.wheel(0, 4000);
+    await page.mouse.wheel(-4000, 0);
+    await page.waitForTimeout(500);
+    await settle(page);
+    const v = await page.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
+    const box = await page.locator("#canvas").boundingBox();
+    // points from the top left of the view; an inserted file starts at (24, 24)
+    const css = (x, y) => [box.x + (x * v.zoom * 4) / 3, box.y + (y * v.zoom * 4) / 3];
+    await page.evaluate(() => window.oxnote.setTool("marker"));
+    const mark = async (y) => {
+      await page.mouse.move(...css(6, y));
+      await page.mouse.down();
+      for (let i = 1; i <= 20; i++) await page.mouse.move(...css(6 + i * 4, y + (i % 2)));
+      await page.mouse.up();
+      await page.waitForTimeout(200);
+    };
+    // the share of yellow pixels around a stroke at y, and the brightest channel of the darkest pixel
+    const strip = async (x0, x1, y) => {
+      const [[left, top], [right, bottom]] = [css(x0, y - 3), css(x1, y + 3)];
+      const clip = { x: left, y: top, width: right - left, height: bottom - top };
+      const shot = (await page.screenshot({ clip })).toString("base64");
+      return page.evaluate(async (png) => {
+        const img = new Image();
+        img.src = `data:image/png;base64,${png}`;
+        await img.decode();
+        const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+        c.drawImage(img, 0, 0);
+        const d = c.getImageData(0, 0, img.width, img.height).data;
+        let [yellow, dark] = [0, 255];
+        for (let i = 0; i < d.length; i += 4) {
+          yellow += d[i] > 230 && d[i + 1] > 210 && d[i + 2] < 200;
+          dark = Math.min(dark, Math.max(d[i], d[i + 1], d[i + 2]));
+        }
+        return { yellow: yellow / (d.length / 4), dark };
+      }, shot);
+    };
+    const [low, high] = [44, 66];
+    await mark(low);
+    const before = await strip(30, 80, low);
+    check(before.yellow > 0.9, `highlighter ink on the blank page (${before.yellow.toFixed(2)} yellow)`);
+    let file;
+    if (kind === "picture") {
+      const bytes = await page.evaluate(async () => {
+        const c = new OffscreenCanvas(160, 100);
+        const ctx = c.getContext("2d");
+        ctx.fillStyle = "white";
+        ctx.fillRect(0, 0, 160, 100);
+        ctx.fillStyle = "black";
+        for (let x = 20; x < 160; x += 20) ctx.fillRect(x, 0, 6, 100);
+        return [...new Uint8Array(await (await c.convertToBlob({ type: "image/png" })).arrayBuffer())];
+      });
+      file = { name: "scan.png", mimeType: "image/png", buffer: Buffer.from(bytes) };
+    } else {
+      const buffer = fs.readFileSync(path.join(repo, "testdata/pdf/shapes.pdf"));
+      file = { name: "shapes.pdf", mimeType: "application/pdf", buffer };
+    }
+    await page.setInputFiles("#insert-file", [file]);
+    await page.waitForFunction(() => /^inserted/.test(document.getElementById("status").textContent));
+    await settle(page);
+    const [hidden, beside] = [await strip(30, 80, low), await strip(8, 20, low)];
+    check(
+      hidden.yellow === 0 && beside.yellow > 0.9,
+      `a ${kind} hides the highlighter ink below it (${hidden.yellow.toFixed(2)} yellow, ${beside.yellow.toFixed(2)} beside it)`,
+    );
+    const plain = await strip(30, 80, high);
+    await page.evaluate(() => window.oxnote.setTool("marker"));
+    await mark(high);
+    const [marked, below] = [await strip(30, 80, high), await strip(30, 80, low)];
+    if (shots) await page.screenshot({ path: path.join(shots, `highlight-${kind.replace(" ", "-")}.png`) });
+    check(
+      plain.yellow === 0 && marked.yellow > 0.5 && marked.dark <= plain.dark + 5 && below.yellow === 0,
+      `highlighter ink on a ${kind} shows and leaves its black (${marked.yellow.toFixed(2)} yellow, ` +
+        `darkest pixel ${plain.dark} before, ${marked.dark} after)`,
+    );
+    await page.close();
+  }
+}
+
 server.listen(0, async () => {
   // PW_CHANNEL=msedge or chrome runs an installed browser instead of Playwright's own (local runs)
   const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args:["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
@@ -1156,6 +1243,7 @@ server.listen(0, async () => {
     await multi.close();
 
     await hoverChecks(browser, errors);
+    await markerOnFilesChecks(browser, errors);
     for (const pointerType of ["mouse", "pen"]) await hoverCrashCheck(browser, pointerType);
 
     // hold to snap (M18-1): a pen or finger held still sends nothing, and the page notices by itself. A crooked box
