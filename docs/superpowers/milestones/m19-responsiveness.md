@@ -121,6 +121,17 @@ Every commit after the first still decodes and encodes the whole Yrs document on
 typing costs no visible frame, however long the text is. Verify with a benchmark of the first and the hundredth commit
 in a long box.
 
+### M19-7 Dragging highlighter ink redraws the page
+
+Status: open, after M19-1.
+
+With a PDF page (M18-2) or a picture (M18-4) in view, each move of a dragged selection with highlighter ink draws the
+whole page again, as the ink is multiplied over it: 2.06 ms instead of 0.45 ms per frame (p50, Intel iGPU). The same
+holds for writing with the highlighter.
+
+Expected: the page picture is reused and the moving highlighter is multiplied over it in the overlay pass, with the same
+pixels as after the drop. Verify by `page_renders()` and the existing goldens.
+
 ### M19-6 Budgets for all pages, tools and hosts
 
 Status: open, after M19-1 to M19-5.

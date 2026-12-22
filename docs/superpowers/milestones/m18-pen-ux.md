@@ -221,6 +221,10 @@ Problem:
   after the next rebuild of the page: it stays in the layer below. New strokes go above the picture since M18-4.
 - In the HTML export, highlighter blocks that overlap are multiplied twice and get darker. The canvas counts them once.
   Since M18-4 a page has a second ink block more often.
+- Replacing a PDF or deleting its pages adopts loose ink. Ink hidden under a picture can then move to the layer above it
+  and show up. Undo restores it.
+- A highlighter stroke that starts on a picture inside a text box still snaps to PDF text hidden below it (read in the
+  code, not run).
 
 Expected: what is dropped is on top, in one undo step, and two devices converge. Overlapping highlighter ink in the HTML
 export is as dark as on the canvas.
