@@ -15,10 +15,22 @@ described in its item. No new dependencies, no new op and no change to the folde
   not there yet at the lift, the stroke stays as drawn. A lift costs under 2 ms on a page with 10,000 glyphs.
 - **Thickness:** relative to the line height (ascent to descent) at the stroke. Under one third: an underline of the
   selected thickness at the baseline. Up to one and a half: one line, ascent to descent plus padding of 5 % of the
-  height on each side. Above: every line that the stroke's band covers by more than half, as one highlight per line.
+  height on each side. Above: every line that the stroke's band covers by more than half, as one highlight per line,
+  wherever the middle of the stroke is. A band narrower than the distance between two lines can cover neither by more
+  than half: then it stays as drawn.
+- **Other text beside the line:** a stroke whose ink also covers text left or right of the marked line (another table
+  cell or column) stays as drawn, so no ink over text is lost. Running over one glyph of it is allowed, unless that is
+  all the text there. Parts of the lines above and below that a thick tip touched do lose their ink.
 - **Several lines by one long stroke** (drawn along a line, back, and along the next) stay as drawn. The split named in
   the item is left out: it needs a guess where one line ends, and a wrong guess changes what the user marked.
 - **Storage:** ordinary highlighter strokes in the ink layer of the PDF page. Several lines are one undo step.
+- **Undo after another device changed the marks:** the drawn stroke and its marks are never there together. Undo takes
+  back the marks that are still there and returns the drawn stroke once, also if some marks were deleted. If one was
+  moved or changed, it stays, the others go and the drawn stroke does not return. If all were deleted, nothing comes
+  back. Redo likewise: no marks if the drawn stroke was changed or deleted.
+- **Drawing:** highlighter ink is multiplied over the PDF page, as ink on paper, while it is drawn, stored and dragged.
+  So it cannot show on black or very dark parts of a PDF (dark slides), only on the light text there. Ink of blocks
+  below a PDF page is hidden by it.
 - **Uncertain means unchanged:** no text layer, less than 60 % of the length in the band, more than 12 degrees, a
   stroke shorter than one glyph, or a stroke that doubles back by more than one glyph.
 

@@ -11,7 +11,8 @@ use super::{Editor, EditorError, Tool};
 use crate::hold::Finished;
 use crate::textline;
 
-/// Memory for text lines, enough for [`MAX_PAGES_IN_VIEW`] pages with the most glyphs a page can have lines for.
+/// Memory for text lines. A lecture page takes about 24 KiB, one of 30,000 scattered glyphs (the most a page gets lines
+/// for) 1.2 MB. The pages in view stay even above it, at most [`MAX_PAGES_IN_VIEW`] of them.
 const BUDGET: usize = 4 * 1024 * 1024;
 /// With more PDF pages in view their text is too small to mark, and no lines are asked for.
 const MAX_PAGES_IN_VIEW: usize = 16;
@@ -25,6 +26,8 @@ pub(super) struct LineCache {
   /// Asked of the host and not answered.
   asked: HashSet<(AssetId, u32)>,
   clock: u64,
+  /// The clock when the host last asked: pages used since are in view.
+  in_view: u64,
 }
 
 impl LineCache {
@@ -35,8 +38,14 @@ impl LineCache {
     if let Some((old, _)) = self.pages.insert(key, (lines, self.clock)) {
       self.bytes -= old.bytes();
     }
-    while self.bytes > BUDGET && self.pages.len() > 1 {
-      let Some(oldest) = self.pages.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else {
+    self.trim();
+  }
+
+  /// Drops the least recently used pages out of view while there is more than the budget.
+  fn trim(&mut self) {
+    while self.bytes > BUDGET {
+      let unseen = self.pages.iter().filter(|(_, (_, used))| *used < self.in_view);
+      let Some(oldest) = unseen.min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k) else {
         break;
       };
       if let Some((old, _)) = self.pages.remove(&oldest) {
@@ -77,6 +86,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let cache = &mut self.lines;
     cache.clock += 1;
+    cache.in_view = cache.clock;
     keys.retain(|k| match cache.pages.get_mut(k) {
       Some((_, used)) => {
         *used = cache.clock;
@@ -84,6 +94,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       None => cache.asked.insert(*k),
     });
+    cache.trim();
     Ok(keys)
   }
 
@@ -173,43 +184,5 @@ fn filling(r: Rect, drawn: &Stroke, id: StrokeId) -> Stroke {
     width,
     fit_to_curve: false,
     points: points.to_vec().into(),
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-  use oxnote_core::Size;
-  use oxnote_pdf::TextLine;
-
-  #[test]
-  fn text_lines_stay_within_their_budget() {
-    let page = |glyphs: usize| PageLines {
-      size: Size::new(595.0, 842.0),
-      lines: vec![TextLine {
-        baseline: 1.0,
-        ascent: 1.0,
-        descent: 1.0,
-        glyphs: vec![[0.0, 1.0]; glyphs].into(),
-      }],
-    };
-    let asset = AssetId::new();
-    let mut c = LineCache::default();
-    // every page in view can have the most glyphs a page gets lines for
-    for i in 0..MAX_PAGES_IN_VIEW as u32 {
-      c.insert((asset, i), page(30_000));
-    }
-    assert_eq!(c.pages.len(), MAX_PAGES_IN_VIEW);
-    for i in 0..100 {
-      c.insert((asset, 100 + i), page(30_000));
-      assert!(c.bytes <= BUDGET);
-    }
-    assert!(!c.pages.contains_key(&(asset, 0)) && c.pages.contains_key(&(asset, 199)));
-    // the same page again counts once
-    let before = c.bytes;
-    c.insert((asset, 199), page(30_000));
-    assert_eq!(c.bytes, before);
-    c.insert((asset, 500), page(1_000_000));
-    assert_eq!(c.pages.len(), 1, "the newest stays whatever its size");
   }
 }

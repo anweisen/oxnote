@@ -1,8 +1,9 @@
 //! The highlighter on PDF text (M18-2): what becomes a mark on the line, and what stays as drawn.
 
-use oxnote_core::{BlockContent, InkTool, NotebookId, PageId, Point, Rect, SectionId, Stroke};
-use oxnote_editor::{Editor, InkStyle, PdfInsert, PointerKind, Sample, Tool};
+use oxnote_core::{BlockContent, InkTool, NotebookId, PageId, Point, Rect, SectionId, Size, Stroke, StrokeId};
+use oxnote_editor::{Editor, InkStyle, Item, PdfInsert, PointerKind, Sample, Tool};
 use oxnote_pdf::testpdf::{self, TestPage, text_lines};
+use oxnote_pdf::{PageLines, TextLine};
 use oxnote_store::{MemoryStorage, Op, Store};
 use uuid::Uuid;
 
@@ -498,10 +499,10 @@ fn one_column_is_marked_not_its_neighbour() {
   let col = |x: f32| text_lines("F1", &lines, x, 642.0, SIZE);
   let mut h = host(testpdf::build(&[TestPage::a4(col(100.0) + &col(300.0))])).ready();
   let end = 100.0 + 30.0 * N;
-  // over the end of the column and a bit into the next one
-  covers(&h.draw(&along(3, 100.0, 310.0))[0], (100.0, end), mark(3));
+  // over the end of the column and one glyph into the next one
+  covers(&h.draw(&along(3, 100.0, 306.0))[0], (100.0, end), mark(3));
   h.thickness(30.0);
-  let s = h.draw(&along(3, 100.0, 310.0));
+  let s = h.draw(&along(3, 100.0, 306.0));
   assert_eq!(s.len(), 3);
   assert!(s.iter().all(|s| drawn_rect(s).right() < 300.0));
   // over both: neither has 60 % of it
@@ -528,4 +529,268 @@ fn a_replaced_pdf_is_read_anew_and_marks_move_with_their_page() {
   let new = h.ed.pdf_lines_wanted(view(5.0)).unwrap();
   assert_eq!(new.len(), 1);
   assert!(new[0].0 != old[0].0 && new[0].1 == 5);
+}
+
+/// Lines of 40 n every `step` points, the first baseline at y 200.
+fn spaced(step: f32) -> Vec<u8> {
+  let line = ["n".repeat(40)];
+  let content: String = (0..10)
+    .map(|i| text_lines("F1", &line, 100.0, 642.0 - i as f32 * step, SIZE))
+    .collect();
+  testpdf::build(&[TestPage::a4(content)])
+}
+
+/// A stroke thick enough for several lines marks those its band covers by more than half, wherever its middle is.
+#[test]
+fn a_thick_stroke_marks_the_lines_it_covers_at_every_height() {
+  for step in [12.0, 13.0, 15.0, 18.0, 20.0, 24.0] {
+    let mut h = host(spaced(step)).ready();
+    for width in [17.0, 1.01 * step, 1.5 * step, 2.0 * step, 3.0 * step] {
+      if width <= 1.5 * H {
+        continue;
+      }
+      h.thickness(width);
+      for i in 0..40 {
+        let at = |line: usize| mid(0) + line as f32 * step;
+        let y = at(4) + step * i as f32 / 40.0;
+        let overlap = |l: usize| (at(l) + 0.5 * H).min(y + 0.5 * width) - (at(l) - 0.5 * H).max(y - 0.5 * width);
+        // ink is stored on a grid
+        if (0..10).any(|l| (overlap(l) - 0.5 * H).abs() < 0.05) {
+          continue;
+        }
+        let want: Vec<usize> = (0..10).filter(|l| overlap(*l) > 0.5 * H).collect();
+        let what = format!("step {step}, {width} pt wide, height {i}/40");
+        assert!(!want.is_empty() || width < step, "{what}");
+        let s = h.draw(&path((x(2), y), (x(30), y), |_| (0.0, 0.0)));
+        if want.is_empty() {
+          assert_eq!((s.len(), s[0].width), (1, width), "{what}");
+          continue;
+        }
+        assert_eq!(s.len(), want.len(), "{what}");
+        for (s, l) in s.iter().zip(want) {
+          covers(s, (x(2), x(30)), (at(l) - 0.55 * H, at(l) + 0.55 * H));
+        }
+      }
+    }
+  }
+}
+
+/// A mark covers one line only, so ink over other text beside it would be lost: such a stroke stays as drawn.
+#[test]
+fn a_stroke_over_other_text_beside_the_line_stays_as_drawn() {
+  // one row of cells: x, glyphs, offset of its baseline
+  type Cells = &'static [(f32, usize, f32)];
+  let corpus: [(&str, Cells, (f32, f32)); 8] = [
+    (
+      "two cells of a table",
+      &[(100.0, 30, 0.0), (300.0, 15, 0.0)],
+      (100.0, 383.0),
+    ),
+    (
+      "the same from the right",
+      &[(100.0, 30, 0.0), (300.0, 15, 0.0)],
+      (383.0, 100.0),
+    ),
+    (
+      "a label and two numbers",
+      &[(60.0, 7, 0.0), (100.0, 40, 0.0), (360.0, 5, 0.0), (420.0, 5, 0.0)],
+      (100.0, 390.0),
+    ),
+    (
+      "part of the next column",
+      &[(60.0, 40, 0.0), (303.0, 40, 0.0)],
+      (60.0, 410.0),
+    ),
+    (
+      "two glyphs of the next cell",
+      &[(100.0, 30, 0.0), (300.0, 15, 0.0)],
+      (100.0, 311.0),
+    ),
+    (
+      "a cell of one glyph",
+      &[(100.0, 30, 0.0), (300.0, 1, 0.0)],
+      (100.0, 312.0),
+    ),
+    (
+      "a column on another grid",
+      &[(100.0, 30, 0.0), (300.0, 15, 6.5)],
+      (100.0, 383.0),
+    ),
+    (
+      "the end of a cell before",
+      &[(100.0, 15, 0.0), (210.0, 30, 0.0)],
+      (150.0, 377.0),
+    ),
+  ];
+  for (what, cells, (from, to)) in corpus {
+    let content: String = (0..8)
+      .flat_map(|row| cells.iter().map(move |c| (row, c)))
+      .map(|(row, (x, n, dy))| text_lines("F1", &["n".repeat(*n)], *x, 642.0 - row as f32 * STEP - dy, SIZE))
+      .collect();
+    let mut h = host(testpdf::build(&[TestPage::a4(content)])).ready();
+    for width in [2.0, H, 14.0, 22.7, 30.0] {
+      h.thickness(width);
+      let y = if width < H / 3.0 { baseline(3) + 1.0 } else { mid(3) };
+      let s = h.draw(&path((from, y), (to, y), |_| (0.0, 0.0)));
+      assert_eq!((s.len(), s[0].width), (1, width), "{what}, {width} pt");
+      let r = s[0].bounds().unwrap();
+      let ends = (r.origin.x - from.min(to)).abs() + (r.right() - from.max(to)).abs();
+      assert!(ends < 0.1, "{what}, {width} pt: {r:?}");
+    }
+  }
+}
+
+/// This device with three marks from one stroke, the stroke as drawn, and another device that has them too.
+fn two_devices() -> (Host, Stroke, Vec<Stroke>, Editor<MemoryStorage>) {
+  let line = along(3, x(2) + 1.0, x(30));
+  let mut h = host(text()).ready();
+  h.thickness(30.0);
+  let marks = h.draw(&line);
+  assert_eq!(marks.len(), 3);
+  assert!(h.ed.undo().unwrap());
+  let drawn = h.strokes().remove(0);
+  assert!(h.ed.redo().unwrap());
+  let storage = h.ed.store().unwrap().storage().clone();
+  let mut other = Editor::new(Store::open(storage, Uuid::from_u128(2)).unwrap());
+  other.open_page(h.ed.page_id().unwrap()).unwrap();
+  (h, drawn, marks, other)
+}
+
+/// The other device deletes or moves strokes, then this one sees it.
+fn elsewhere(h: &mut Host, other: &mut Editor<MemoryStorage>, ids: &[StrokeId], delete: bool) {
+  let copy = |from: &Store<MemoryStorage>, to: &mut Editor<MemoryStorage>| {
+    let target = to.store_mut().unwrap().storage_mut();
+    for (path, data) in from.storage().files() {
+      if target.files().get(path).is_none_or(|d| d.len() < data.len()) {
+        target.put(path, data.clone());
+      }
+    }
+    to.refresh().unwrap();
+  };
+  copy(h.ed.store().unwrap(), other);
+  let blocks = other.page().unwrap().blocks;
+  let ink = blocks
+    .iter()
+    .find(|b| matches!(b.content, BlockContent::Ink(_)))
+    .unwrap();
+  other.select(ids.iter().map(|id| Item::Stroke(ink.id, *id)).collect());
+  match delete {
+    true => other.delete_selection().unwrap(),
+    false => other.move_selection(0.0, 150.0).unwrap(),
+  }
+  copy(other.store().unwrap(), &mut h.ed);
+}
+
+fn ids(strokes: &[Stroke]) -> Vec<StrokeId> {
+  strokes.iter().map(|s| s.id).collect()
+}
+
+#[test]
+fn undo_after_another_device_deleted_marks_gives_the_drawn_ink_back_once() {
+  for gone in [&[0][..], &[1], &[2], &[0, 1], &[1, 2], &[0, 2]] {
+    let (mut h, drawn, marks, mut other) = two_devices();
+    let left: Vec<Stroke> = (0..3).filter(|i| !gone.contains(i)).map(|i| marks[i].clone()).collect();
+    let deleted: Vec<_> = gone.iter().map(|i| marks[*i].id).collect();
+    elsewhere(&mut h, &mut other, &deleted, true);
+    assert_eq!(h.strokes(), left, "{gone:?}");
+    for _ in 0..2 {
+      assert!(h.ed.undo().unwrap());
+      assert_eq!(
+        h.strokes(),
+        std::slice::from_ref(&drawn),
+        "{gone:?}: the drawn ink alone"
+      );
+      assert!(h.ed.redo().unwrap());
+      assert_eq!(h.strokes(), left, "{gone:?}: what was there before the undo");
+    }
+    assert!(h.ed.undo().unwrap() && h.ed.undo().unwrap());
+    assert!(h.strokes().is_empty(), "{gone:?}");
+  }
+  let (mut h, _, marks, mut other) = two_devices();
+  elsewhere(&mut h, &mut other, &ids(&marks), true);
+  assert!(!h.ed.undo().unwrap(), "deleted elsewhere: nothing comes back");
+  assert!(h.strokes().is_empty());
+}
+
+#[test]
+fn undo_after_another_device_moved_a_mark_keeps_it_alone() {
+  for i in 0..3 {
+    let (mut h, _, marks, mut other) = two_devices();
+    elsewhere(&mut h, &mut other, &[marks[i].id], false);
+    let before = h.strokes();
+    assert_ne!(before, marks);
+    let moved = before.iter().find(|s| s.id == marks[i].id).unwrap().clone();
+    for _ in 0..2 {
+      assert!(h.ed.undo().unwrap());
+      assert_eq!(
+        h.strokes(),
+        std::slice::from_ref(&moved),
+        "mark {i}: no drawn ink beside it"
+      );
+      assert!(h.ed.redo().unwrap());
+      let mut back = h.strokes();
+      back.sort_by_key(|s| before.iter().position(|b| b.id == s.id));
+      assert_eq!(back, before, "mark {i}");
+    }
+    h.ed.undo().unwrap();
+    h.ed.undo().unwrap();
+    assert_eq!(
+      h.strokes(),
+      std::slice::from_ref(&moved),
+      "mark {i}: the first step is gone too"
+    );
+  }
+}
+
+#[test]
+fn redo_after_another_device_changed_the_drawn_ink_adds_no_marks() {
+  for delete in [true, false] {
+    let (mut h, drawn, _, mut other) = two_devices();
+    assert!(h.ed.undo().unwrap());
+    elsewhere(&mut h, &mut other, &[drawn.id], delete);
+    let before = h.strokes();
+    assert_eq!(before.len(), usize::from(!delete));
+    assert!(!h.ed.redo().unwrap());
+    assert_eq!(h.strokes(), before, "deleted: {delete}");
+  }
+}
+
+/// Pages in view with more text than the budget: each is read once and all of them mark. Out of view they make room.
+#[test]
+fn pages_in_view_keep_their_lines_whatever_they_take() {
+  let mut h = host(testpdf::build(&vec![TestPage::a4(String::new()); 6]));
+  // the most text a page gets lines for, no two glyphs on one line: 1.2 MB
+  let page = PageLines {
+    size: Size::new(595.0, 842.0),
+    lines: (0..30_000)
+      .map(|i| TextLine {
+        baseline: 200.0 + i as f32,
+        ascent: 7.5,
+        descent: 2.2,
+        glyphs: vec![[100.0, 105.0]].into(),
+      })
+      .collect(),
+  };
+  let first_five = Rect::new(0.0, AT.y, 600.0, 4.5 * 854.0);
+  let wanted = h.ed.pdf_lines_wanted(first_five).unwrap();
+  assert_eq!(wanted.len(), 5);
+  for (asset, index) in wanted {
+    h.ed.set_pdf_lines(asset, index, page.clone());
+  }
+  assert!(h.ed.pdf_lines_bytes() > 5_900_000);
+  for frame in 0..3 {
+    assert!(
+      h.ed.pdf_lines_wanted(first_five).unwrap().is_empty(),
+      "frame {frame}: read again"
+    );
+  }
+  let (bytes, asset) = (h.ed.pdf_lines_bytes(), h.ed.notebook().documents[0].asset);
+  h.ed.set_pdf_lines(asset, 0, page.clone());
+  assert_eq!(h.ed.pdf_lines_bytes(), bytes, "the same page counts once");
+  let last = Rect::new(0.0, AT.y + 5.2 * 854.0, 600.0, 100.0);
+  assert_eq!(h.ed.pdf_lines_wanted(last).unwrap().len(), 1);
+  assert!(
+    h.ed.pdf_lines_bytes() <= 4 * 1024 * 1024,
+    "out of view: within the budget"
+  );
 }

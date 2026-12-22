@@ -20,6 +20,8 @@ const SLACK_UNDER: f32 = 0.3;
 const UNDERLINE: f32 = 1.0 / 3.0;
 /// Thicker than this many line heights: every line the stroke covers.
 const SEVERAL: f32 = 1.5;
+/// Glyphs of other text beside the line that the pen may run over at an end without marking them.
+const MAX_OVERRUN: usize = 1;
 /// Space above and below the text in a mark, in line heights.
 const PADDING: f32 = 0.05;
 /// Points along the stroke that are looked at, evenly spaced.
@@ -47,7 +49,7 @@ fn decide(path: &[[f32; 2]], width: f32, page: &PageLines) -> Option<Vec<Rect>> 
   let (left, right) = covered(line, x0, x1)?;
   let glyphs = line.glyphs.get(left..=right)?;
   let glyph = glyphs.iter().map(|g| g[1] - g[0]).sum::<f32>() / glyphs.len() as f32;
-  if x1 - x0 < glyph || backtrack(path) > glyph {
+  if x1 - x0 < glyph || backtrack(path) > glyph || over_other_text(&samples, width, line, page) {
     return None;
   }
   let thickness = width / line.height();
@@ -69,16 +71,38 @@ fn decide(path: &[[f32; 2]], width: f32, page: &PageLines) -> Option<Vec<Rect>> 
   }
   let (from, to) = line.span()?;
   let covers = |l: &&TextLine| {
-    (l.bottom().min(y + 0.5 * width) - l.top().max(y - 0.5 * width)) > 0.5 * l.height()
-      // the same column
-      && l.span().is_some_and(|(a, b)| a < to && b > from)
+    // the same column
+    overlap(l, y, width) > 0.5 * l.height() && l.span().is_some_and(|(a, b)| a < to && b > from)
   };
   Some(page.lines.iter().filter(covers).filter_map(mark).collect())
 }
 
-/// How far a stroke at height `y` is from the line it would mark, `None` if it is not on it.
+/// How much of the height of `l` a stroke at height `y` covers.
+fn overlap(l: &TextLine, y: f32, width: f32) -> f32 {
+  l.bottom().min(y + 0.5 * width) - l.top().max(y - 0.5 * width)
+}
+
+/// Whether the ink also covers text left or right of `line`, which no mark would cover then: another column or cell.
+fn over_other_text(samples: &[[f32; 2]], width: f32, line: &TextLine, page: &PageLines) -> bool {
+  let Some((from, to)) = line.span() else { return false };
+  let covers = |l: &TextLine, y: f32| overlap(l, y, width) > SLACK * l.height() || distance(l, y, width).is_some();
+  page.lines.iter().any(|l| {
+    if l.span().is_none_or(|(a, b)| a < to && b > from) {
+      return false;
+    }
+    let on = samples.iter().filter(|p| covers(l, p[1])).map(|p| p[0]);
+    let (x0, x1) = on.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    covered(l, x0, x1).is_some_and(|(a, b)| b - a >= MAX_OVERRUN || b - a + 1 == l.glyphs.len())
+  })
+}
+
+/// How far a stroke at height `y` is from the line it would mark, `None` if it is not on it: the pen has to be on the
+/// line, or a stroke over several lines has to cover more than half of it.
 fn distance(l: &TextLine, y: f32, width: f32) -> Option<f32> {
   let h = l.height();
+  if width > SEVERAL * h {
+    return (overlap(l, y, width) > 0.5 * h).then(|| (y - 0.5 * (l.top() + l.bottom())).abs());
+  }
   let under = width < UNDERLINE * h;
   let slack = if under { SLACK_UNDER } else { SLACK };
   (y >= l.top() - SLACK * h && y <= l.bottom() + slack * h).then(|| match under {

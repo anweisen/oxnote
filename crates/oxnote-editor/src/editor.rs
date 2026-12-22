@@ -705,6 +705,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       match c {
         Change::Block { id, page, from, to } => self.run_block(id, page, from, to, check, &mut remap, &mut applied)?,
         Change::Document { id, from, to } => self.run_document(id, from, to, check, &mut applied)?,
+        Change::Swap(changes) => {
+          let Some(Change::Stroke { block, .. }) = changes.first() else {
+            continue;
+          };
+          let (block, start) = (*block, applied.len());
+          self.load_block(block)?;
+          let changes = if check { self.swap(changes) } else { changes };
+          self.run_strokes(block, changes, check, &mut applied)?;
+          let done = applied.split_off(start);
+          if !done.is_empty() {
+            applied.push(Change::Swap(done));
+          }
+        }
         Change::Stroke { block, .. } => {
           let mut batch = vec![c];
           while let Some(next) = changes.peek() {
@@ -726,6 +739,37 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.remap_all(&remap);
     }
     Ok(applied)
+  }
+
+  /// What of a [`Change::Swap`] can still be done after changes elsewhere. The strokes that are there unchanged go, and
+  /// what replaces them comes once, also if some are gone. If one was changed it stays, or if all are gone nobody wants
+  /// them back: then nothing comes in their place.
+  fn swap(&self, mut changes: Vec<Change>) -> Vec<Change> {
+    let (mut there, mut gone, mut changed) = (0, 0, 0);
+    for c in &mut changes {
+      let Change::Stroke { block, id, from, .. } = c else {
+        continue;
+      };
+      if from.is_none() {
+        continue;
+      }
+      match self.stroke_of(*block, *id) {
+        Some((_, s)) if Some(s) == from.as_ref() => there += 1,
+        Some(_) => changed += 1,
+        None => {
+          gone += 1;
+          *from = None;
+        }
+      }
+    }
+    if changed > 0 || (there == 0 && gone > 0) {
+      for c in &mut changes {
+        if let Change::Stroke { to, .. } = c {
+          *to = None;
+        }
+      }
+    }
+    changes
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1390,7 +1434,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Adds a finished stroke (page coordinates) after `anchor` to ink block `block` at `origin`, which `changes` create
   /// if needed. Its clean strokes are written alone and get a second undo step, back to the ink as drawn: that has the
-  /// id of the first one, so no device ever has the two side by side.
+  /// id of the first one, and [`Editor::swap`] keeps the two from ever being side by side.
   fn commit_stroke(
     &mut self,
     mut changes: Vec<Change>,
@@ -1438,7 +1482,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           anchor,
         });
       }
-      self.undo.push(clean);
+      self.undo.push(vec![Change::Swap(clean)]);
     }
     Ok(())
   }
