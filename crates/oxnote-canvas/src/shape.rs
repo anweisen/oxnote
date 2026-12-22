@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokePoints};
-use oxnote_ink::{CURVE_TOLERANCE_PT, catmull_rom, point_factor, radius, radius_at};
+use oxnote_ink::{CURVE_TOLERANCE_PT, HIGHLIGHTER_OPACITY, catmull_rom, point_factor, radius, radius_at};
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
@@ -11,9 +11,6 @@ pub const KIND_BOX: u32 = 1;
 pub const SAME_GROUP: u32 = 0;
 /// `Shape::group` of an instance that starts a stroke or stands alone.
 pub const NEW_GROUP: u32 = 1;
-
-/// Opacity of highlighter ink (times the stroke colour's own alpha).
-pub const HIGHLIGHTER_OPACITY: f32 = 0.45;
 
 /// One GPU instance. A capsule runs from `a` (radius `ra`) to `b` (radius `rb`) with round ends; a box is the
 /// rectangle around the segment `a`..`b` with half-height `ra` and flat ends.

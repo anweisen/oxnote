@@ -2,9 +2,9 @@
 
 use bytemuck::{Pod, Zeroable};
 use oxnote_core::{InkTool, Point};
-use oxnote_ink::Tip;
+use oxnote_ink::{HIGHLIGHTER_OPACITY, Tip};
 
-use crate::shape::{HIGHLIGHTER_OPACITY, rgba};
+use crate::shape::rgba;
 use crate::view::{PX_PER_PT, View};
 
 /// Smallest diameter on screen, in pixels.

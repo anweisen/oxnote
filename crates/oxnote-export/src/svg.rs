@@ -1,11 +1,16 @@
 use std::fmt::Write;
 
 use oxnote_core::{InkContent, InkTool, Stroke};
-use oxnote_ink::{max_radius, radius_at};
+use oxnote_ink::{HIGHLIGHTER_OPACITY, max_radius, radius_at};
 
 /// Render ink as a standalone SVG. Coordinates stay in points; the SVG is sized to the ink's extent plus the
-/// largest stroke width so round caps are not clipped.
+/// largest stroke width so round caps are not clipped. Highlighter ink is translucent and below the other strokes.
 pub fn ink_svg(ink: &InkContent) -> String {
+  svg(ink, true, true)
+}
+
+/// [`ink_svg`] with only the highlighter strokes, only the others or both, at the same size.
+pub(crate) fn svg(ink: &InkContent, highlighter: bool, other: bool) -> String {
   let bounds = ink.bounds().unwrap_or_default();
   let pad = ink_pad(ink);
   let (x, y) = (bounds.origin.x - pad, bounds.origin.y - pad);
@@ -19,15 +24,25 @@ pub fn ink_svg(ink: &InkContent) -> String {
     num(w.max(1.0)),
     num(h.max(1.0))
   );
-  // highlighters go below pen strokes
-  for s in ink.strokes.iter().filter(|s| s.tool == InkTool::Highlighter) {
-    stroke_svg(s, &mut out);
+  if highlighter && has_highlighter(ink) {
+    // one opacity for all, so strokes that overlap do not add up
+    let _ = write!(out, r#"<g opacity="{HIGHLIGHTER_OPACITY}">"#);
+    for s in ink.strokes.iter().filter(|s| s.tool == InkTool::Highlighter) {
+      stroke_svg(s, &mut out);
+    }
+    out.push_str("</g>");
   }
-  for s in ink.strokes.iter().filter(|s| s.tool != InkTool::Highlighter) {
-    stroke_svg(s, &mut out);
+  if other {
+    for s in ink.strokes.iter().filter(|s| s.tool != InkTool::Highlighter) {
+      stroke_svg(s, &mut out);
+    }
   }
   out.push_str("</svg>");
   out
+}
+
+pub(crate) fn has_highlighter(ink: &InkContent) -> bool {
+  ink.strokes.iter().any(|s| s.tool == InkTool::Highlighter)
 }
 
 /// Margin around the ink's points in [`ink_svg`], so round caps of the widest stroke are not clipped.
@@ -195,6 +210,13 @@ mod tests {
     let pen_pos = svg.find("#0000ff").unwrap();
     assert!(hl_pos < pen_pos);
     assert!(svg.contains(r#"stroke-opacity="0.5""#));
+    // as translucent as on the canvas, once where strokes overlap
+    let (group, pen) = svg.split_once("</g>").expect("a group");
+    assert!(
+      group.contains(r#"<g opacity="0.45">"#) && group.contains("#ffff00"),
+      "{svg}"
+    );
+    assert!(pen.contains("#0000ff"), "{svg}");
     assert!(svg.contains("l0 0"));
   }
 

@@ -6,7 +6,7 @@ use oxnote_core::{
   Point, TextItem, TextRun,
 };
 
-use crate::svg::{ink_pad, ink_svg, num};
+use crate::svg::{has_highlighter, ink_pad, num, svg};
 use crate::{IndexEntry, absolute_positions, url_path};
 
 /// The canvas size above is an estimate (text height is unknown without layout); with scripts enabled, fit it to the
@@ -28,6 +28,7 @@ header .meta { color: #666; font-size: 9pt; }
 .block td { padding: 2pt 4pt; vertical-align: top; }
 .block img { display: block; }
 .block svg { display: block; overflow: visible; }
+.highlighter { position: absolute; mix-blend-mode: multiply; }
 .file { display: inline-block; padding: 4pt 8pt; border: 1px solid #ccc; border-radius: 4pt; background: #fafafa; }
 .missing { padding: 4pt; border: 1px dashed #c33; color: #c33; font-size: 9pt; }
 .pdf-page { outline: 1px solid #ccc; }
@@ -229,12 +230,18 @@ impl Renderer<'_> {
     // the SVG's viewBox starts at the padded bounds, so shift it back to keep strokes at their block offsets
     let b = ink.bounds().unwrap_or_default();
     let pad = ink_pad(ink);
-    let svg = ink_svg(ink);
-    format!(
-      r#"<div style="margin-left:{}pt;margin-top:{}pt">{svg}</div>"#,
-      num(b.origin.x - pad),
-      num(b.origin.y - pad)
-    )
+    let (x, y) = (num(b.origin.x - pad), num(b.origin.y - pad));
+    let margin = format!("margin-left:{x}pt;margin-top:{y}pt");
+    let mut out = String::new();
+    // blending in an SVG stays inside it, so highlighter ink is a layer of its own over the page
+    if has_highlighter(ink) {
+      out = format!(
+        r#"<div class="highlighter" style="{margin}">{}</div>"#,
+        svg(ink, true, false)
+      );
+    }
+    out.push_str(&format!(r#"<div style="{margin}">{}</div>"#, svg(ink, false, true)));
+    out
   }
 
   fn file(&self, file: &FileContent) -> String {
@@ -468,5 +475,42 @@ mod tests {
       "{html}"
     );
     assert!(html.contains("l.pdf page 2"));
+  }
+
+  /// Highlighter ink is multiplied over what is below its block, as on the canvas, so a picture keeps its black.
+  #[test]
+  fn highlighter_ink_is_multiplied_over_the_page() {
+    let stroke = |tool, color| Stroke {
+      id: StrokeId::new(),
+      tool,
+      color,
+      width: 2.0,
+      fit_to_curve: false,
+      points: vec![InkPoint::new(1.0, 1.0), InkPoint::new(9.0, 1.0)].into(),
+    };
+    let marker = stroke(InkTool::Highlighter, Color::rgb(255, 255, 0));
+    let pen = stroke(InkTool::Pen, Color::rgb(0, 0, 255));
+    let html = |strokes: Vec<Stroke>| {
+      let mut page = Page::new("p");
+      let ink = BlockContent::Ink(InkContent { strokes });
+      page.blocks.push(Block::new(Point::ZERO, ink));
+      page_html(&Notebook::new("nb"), &page, "")
+    };
+    let both = html(vec![pen.clone(), marker]);
+    assert!(
+      both.contains(".highlighter { position: absolute; mix-blend-mode: multiply; }"),
+      "{both}"
+    );
+    let (_, layer) = both
+      .split_once(r#"<div class="highlighter""#)
+      .expect("a layer of its own");
+    let (layer, rest) = layer.split_once("</div>").unwrap();
+    assert!(
+      layer.contains("#ffff00") && layer.contains(r#"<g opacity="0.45">"#),
+      "{layer}"
+    );
+    assert!(!layer.contains("#0000ff"), "{layer}");
+    assert!(rest.contains("#0000ff") && !rest.contains("#ffff00"), "{rest}");
+    assert!(!html(vec![pen]).contains(r#"class="highlighter""#));
   }
 }

@@ -10,6 +10,9 @@ pub const PRESSURE_PEAK: f32 = 1.75;
 /// The pressure drawn at the nominal width: what a point without pressure counts as wherever pressure is interpolated.
 pub const NOMINAL_PRESSURE: f32 = 0.5;
 
+/// Opacity of highlighter ink (times the stroke colour's own alpha).
+pub const HIGHLIGHTER_OPACITY: f32 = 0.45;
+
 /// The pressure `pressure` is drawn with: clamped to 0..1, [`NOMINAL_PRESSURE`] when missing or not finite.
 pub fn drawn_pressure(pressure: Option<f32>) -> f32 {
   match pressure {
