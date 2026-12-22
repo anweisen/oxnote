@@ -18,7 +18,8 @@ use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 mod pdf;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
 
-/// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to fit.
+/// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to
+/// fit.
 const PT_PER_PX: f32 = 0.75;
 /// Radius around a tap that selects a stroke, points.
 const TAP_RADIUS: f32 = 3.0;
@@ -964,6 +965,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
               self.select(selection);
               self.selection_rect = None;
             }
+            self.drop_gone_strokes();
             return Err(e);
           }
         }
@@ -988,15 +990,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     // older ones stay for good: the pen came after them
     self.forget_palm();
     if changed {
-      // a snapped stroke went back to the drawn one on its way out
-      let added = std::mem::take(&mut self.delta.added_strokes);
-      self.delta.added_strokes = (added.into_iter())
-        .filter(|(b, _, s)| self.stroke_of(*b, s.id).is_some())
-        .collect();
+      self.drop_gone_strokes();
       self.prune_selection();
       self.trim()?;
     }
     Ok(changed)
+  }
+
+  /// Leaves out of the delta what was added and is gone again: a snapped stroke goes back to the drawn one on its way
+  /// out.
+  fn drop_gone_strokes(&mut self) {
+    let added = std::mem::take(&mut self.delta.added_strokes);
+    self.delta.added_strokes = (added.into_iter())
+      .filter(|(b, _, s)| self.stroke_of(*b, s.id).is_some())
+      .collect();
   }
 
   // ---- undo
@@ -1133,7 +1140,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// The pointer is down and sent nothing for `ms` after its last sample, as pens and mice at rest do.
+  /// The pointer is down and sent nothing for `ms` after its last sample, as pens and mice at rest do. An app that
+  /// stalled sees the same: if the time of the next sample or lift ([`Editor::pointer_up_at`]) is within that rest, it
+  /// is taken back.
   pub fn pointer_rested(&mut self, ms: u32) -> Result<(), EditorError> {
     if let Some(Gesture::Ink(ink)) = &mut self.gesture {
       ink.rested(ms, self.pixel);
@@ -1146,8 +1155,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     matches!(&self.gesture, Some(Gesture::Ink(ink)) if ink.snapped())
   }
 
-  /// Ends the gesture: stores the stroke (snapped: its shape, the ink as drawn is one undo away), closes the erase step, selects what the lasso holds, moves a dragged
-  /// selection.
+  /// Ends the gesture: stores the stroke (snapped: its shape, the ink as drawn is one undo away), closes the erase
+  /// step, selects what the lasso holds, moves a dragged selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
     let Some((end, selection)) = self.touch.take() else {
       return self.gesture_up();
@@ -1165,10 +1174,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// [`Editor::pointer_up`] for a pointer that lifted at `t_ms` (the clock of [`Sample::t_ms`]), which may be later
-  /// than its last sample: a touch gesture counts from then for [`Editor::retract_touch`]. Adds no point.
+  /// than its last sample: a touch gesture counts from then for [`Editor::retract_touch`]. A rest
+  /// it disproves ([`Editor::pointer_rested`]) leaves the ink as drawn. Adds no point.
   pub fn pointer_up_at(&mut self, t_ms: u32) -> Result<(), EditorError> {
     if let Some((end, _)) = &mut self.touch {
       *end = (*end).max(t_ms);
+    }
+    if let Some(Gesture::Ink(ink)) = &mut self.gesture {
+      ink.heard(t_ms);
     }
     self.pointer_up()
   }

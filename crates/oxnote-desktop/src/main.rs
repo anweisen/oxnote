@@ -26,6 +26,8 @@ mod pdf_tiles;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pen;
 #[cfg_attr(not(gui), allow(dead_code))]
+mod rest;
+#[cfg_attr(not(gui), allow(dead_code))]
 mod settings;
 mod stats;
 mod sync_panel;

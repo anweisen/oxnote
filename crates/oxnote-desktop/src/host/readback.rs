@@ -1,5 +1,6 @@
 //! Offscreen render, copied back into a GPUI image. Composes with all GPUI UI; about 15 ms slower than a surface.
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,13 +9,27 @@ use oxnote_core::Rect;
 
 use super::{Host, new_canvas, physical};
 use crate::gpu::{self, Gpu};
+use crate::pen::PenInput;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_to_rgba};
 
-#[derive(Default)]
 pub struct ReadbackHost {
   gpu: Option<(Gpu, Canvas)>,
   image: Option<Arc<RenderImage>>,
   size: (u32, u32),
+  /// `OXNOTE_PEN_INPUT=1`: automation pens and fingers come in like those of the Windows child window, for tests.
+  pen: Option<Rc<PenInput>>,
+}
+
+impl Default for ReadbackHost {
+  fn default() -> Self {
+    let pen = std::env::var("OXNOTE_PEN_INPUT").is_ok_and(|v| v == "1");
+    Self {
+      gpu: None,
+      image: None,
+      size: (0, 0),
+      pen: pen.then(Rc::default),
+    }
+  }
 }
 
 impl ReadbackHost {
@@ -79,6 +94,10 @@ impl Host for ReadbackHost {
     if let Some((gpu, canvas)) = &mut self.gpu {
       f(&gpu.device, &gpu.queue, canvas);
     }
+  }
+
+  fn pen_input(&self) -> Option<Rc<PenInput>> {
+    self.pen.clone()
   }
 
   fn wait_gpu(&self) {

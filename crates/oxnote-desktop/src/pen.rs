@@ -178,6 +178,12 @@ impl PenInput {
     }
   }
 
+  /// The page changes under a stroke in progress, which the editor drops: nothing of it is drawn on the next page.
+  pub fn forget_stroke(&self) {
+    *self.wet.borrow_mut() = None;
+    *self.snapped.borrow_mut() = None;
+  }
+
   pub fn push(&self, e: PenEvent) {
     {
       let mut wet = self.wet.borrow_mut();
@@ -270,11 +276,11 @@ pub fn pen_kind(barrel: bool, inverted: bool, switches: Option<bool>) -> Pointer
 /// A report that arrives this soon after the contact (ms) belongs to it: what the wrong tool did is taken back.
 const SWITCH_GRACE_MS: u32 = 50;
 
-/// What ends the gesture of a pen that switches between drawing and erasing `ms` after it touched.
-pub fn switched(ms: u32) -> PenEvent {
-  match ms < SWITCH_GRACE_MS {
+/// What ends the gesture of a pen that touched at `since` and switches between drawing and erasing at `now` (`dwTime`).
+pub fn switched(since: u32, now: u32) -> PenEvent {
+  match now.wrapping_sub(since) < SWITCH_GRACE_MS {
     true => PenEvent::Cancel,
-    false => PenEvent::Up,
+    false => PenEvent::UpAt(now),
   }
 }
 
@@ -331,6 +337,21 @@ fn platform_has_pen() -> bool {
   use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_DIGITIZER};
   // SAFETY: no pointers; an unknown index answers 0
   digitizer_has_pen(unsafe { GetSystemMetrics(SM_DIGITIZER) })
+}
+
+/// Whether mouse, pen or touch input waits that the app has not seen yet.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 GetQueueStatus FFI")]
+pub fn input_waiting() -> bool {
+  use windows::Win32::UI::WindowsAndMessaging::{GetQueueStatus, QS_MOUSE, QS_POINTER, QS_TOUCH, QUEUE_STATUS_FLAGS};
+  // unlike PeekMessageW it runs no window procedure; the high word is what is in the queue now
+  // SAFETY: no pointers
+  unsafe { GetQueueStatus(QUEUE_STATUS_FLAGS(QS_MOUSE.0 | QS_POINTER | QS_TOUCH)) >> 16 != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn input_waiting() -> bool {
+  false
 }
 
 #[cfg(not(windows))]
@@ -491,6 +512,27 @@ mod tests {
   }
 
   #[test]
+  fn a_page_change_leaves_nothing_of_the_stroke_to_draw() {
+    for snap in [false, true] {
+      let pen = PenInput::default();
+      pen.set_tool(true, true, Some(InkStyle::pen()));
+      pen.push(PenEvent::Down(PointerKind::Pen, Sample::new(1.0, 2.0, 0)));
+      pen.drain();
+      let shape = pen.wet();
+      pen.set_snapped(shape.filter(|_| snap));
+      // samples not handled yet do not keep it
+      pen.push(PenEvent::Move(vec![Sample::new(2.0, 2.0, 8)]));
+      pen.forget_stroke();
+      assert_eq!(pen.wet(), None);
+      pen.push(PenEvent::Move(vec![Sample::new(3.0, 2.0, 16)]));
+      assert_eq!(pen.wet(), None, "the pen is still down");
+      pen.push(PenEvent::UpAt(20));
+      pen.push(PenEvent::Down(PointerKind::Pen, Sample::new(5.0, 2.0, 100)));
+      assert_eq!(pen.wet().map(|w| w.points.len()), Some(1), "the next stroke draws");
+    }
+  }
+
+  #[test]
   fn a_promoted_pointer_leaves_the_router_to_its_mouse() {
     let pen = PenInput::default();
     let at = (10.0, 10.0);
@@ -572,8 +614,12 @@ mod tests {
     assert_eq!(pen_kind(false, true, None), Eraser, "no report: the pointer's flags");
     assert_eq!(pen_kind(true, false, Some(false)), Eraser);
     assert_eq!(pen_kind(false, false, None), Pen);
-    assert_eq!(switched(5), PenEvent::Cancel, "a late report leaves no dot");
-    assert_eq!(switched(400), PenEvent::Up, "the stroke before the button stays");
+    assert_eq!(switched(u32::MAX, 4), PenEvent::Cancel, "a late report leaves no dot");
+    assert_eq!(
+      switched(100, 500),
+      PenEvent::UpAt(500),
+      "the stroke before the button stays"
+    );
   }
 
   #[test]

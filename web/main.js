@@ -643,7 +643,7 @@ function input() {
     if (route === "gesture") return;
     // a palm stroke that landed before the pen was dropped by the viewer; a mouse stroke ends
     if (route === "cancel") inking = false;
-    if (route === "end") end();
+    if (route === "end") end(false, e.timeStamp);
     active = { id: e.pointerId, type: e.pointerType };
     // `pan`: the router drags the view; a read-only notebook takes no edits (the pen does nothing there)
     if (route === "pan" || !viewer.editable() || paused()) return;

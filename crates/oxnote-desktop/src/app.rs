@@ -30,6 +30,7 @@ use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::{PadGesture, PenEvent};
+use crate::rest::RestTimer;
 use crate::settings::SettingsFile;
 use crate::stats::Samples;
 use crate::sync_panel;
@@ -225,8 +226,8 @@ struct Viewer {
   /// The pen hovers with its side button or eraser end active.
   pen_erases: bool,
   tick_scheduled: bool,
-  /// When the last pointer sample reached the editor: a held pointer may send nothing.
-  sampled: Instant,
+  /// A held pointer may send nothing: see [`Viewer::schedule_hold`].
+  rest: RestTimer,
   hold_scheduled: bool,
   /// Bumped per opened notebook; an older folder watch stops.
   watch: u64,
@@ -414,6 +415,9 @@ impl Viewer {
 
   /// Shows `page` once it is prepared; the current page stays visible until then.
   fn select(&mut self, page: Option<PageId>, cx: &mut Context<Self>) {
+    if let Some(pen) = self.host.pen_input() {
+      pen.forget_stroke();
+    }
     self.selected = page;
     self.reset_view = true;
     self.since_prepare.clear();
@@ -1147,13 +1151,13 @@ impl Viewer {
       return;
     }
     self.inking = true;
-    self.sampled = Instant::now();
+    self.rest.sample(Instant::now());
     self.edit(cx, |ed| ed.pointer_down(PointerKind::Mouse, sample));
   }
 
   fn pointer_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
     let sample = self.sample(e.position, window);
-    self.sampled = Instant::now();
+    self.rest.sample(Instant::now());
     self.edit(cx, |ed| ed.pointer_move(&[sample]));
   }
 
@@ -1187,11 +1191,11 @@ impl Viewer {
           return;
         }
         self.inking = true;
-        self.sampled = Instant::now();
+        self.rest.sample(Instant::now());
         self.edit(cx, |ed| ed.pointer_down(kind, sample));
       }
       PenEvent::Move(samples) => {
-        self.sampled = Instant::now();
+        self.rest.sample(Instant::now());
         self.edit(cx, |ed| ed.pointer_move(&samples));
       }
       PenEvent::Up => {
@@ -1388,18 +1392,18 @@ impl Viewer {
       return;
     };
     self.hold_scheduled = true;
-    let wait = Duration::from_millis(due.into()).saturating_sub(self.sampled.elapsed());
+    let wait = self.rest.wait(due, Instant::now());
     cx.spawn(async move |this, cx| {
       cx.background_executor().timer(wait).await;
       let _ = this.update(cx, |this, cx| {
         this.hold_scheduled = false;
         // samples still queued decide first
         this.drain_pen(cx);
-        let rested = this.sampled.elapsed().as_millis() as u32;
         let due = this.doc.as_ref().and_then(|d| d.editor.hold_due());
-        match due.is_some_and(|due| rested >= due) {
-          true => this.edit(cx, |ed| ed.pointer_rested(rested)),
-          false => this.schedule_hold(cx),
+        let rested = due.and_then(|due| this.rest.look(due, crate::pen::input_waiting(), Instant::now()));
+        match rested {
+          Some(rested) => this.edit(cx, |ed| ed.pointer_rested(rested)),
+          None => this.schedule_hold(cx),
         }
       });
     })
@@ -2405,7 +2409,7 @@ pub fn run(mut opts: Options) {
               since_prepare: Vec::new(),
               pen_erases: false,
               tick_scheduled: false,
-              sampled: Instant::now(),
+              rest: RestTimer::new(Instant::now()),
               hold_scheduled: false,
               watch: 0,
               sync: None,

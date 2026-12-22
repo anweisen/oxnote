@@ -6,8 +6,9 @@
 // (only the folder the open notebook came from, edits during a save stay unsaved), that a crashing PDF worker is
 // restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
 // Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
-// refuse edits while this browser's own log cannot be read, that a stroke held still snaps to a shape, that the pen settings draw and survive a reload, and that a page background (a grid set by another
-// device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
+// refuse edits while this browser's own log cannot be read, that a stroke held still snaps to a shape and one drawn
+// during a stall does not, that the pen settings draw and survive a reload, and that a page background (a grid set by
+// another device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const crypto = require("crypto");
@@ -1008,6 +1009,27 @@ server.listen(0, async () => {
       await hold.click("#undo");
       await hold.waitForTimeout(200);
       check((await holdShot()).equals(before), `${kind}: the second undo removes it`);
+
+      // the page stalled and its hold timer ran before the lift that was waiting, whose time says it never rested
+      await crookedBox(kind);
+      // moves wait for a frame: without them the box is not whole
+      await hold.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+      const stalled = hold.evaluate(() => {
+        const until = performance.now() + 900;
+        while (performance.now() < until);
+        window.oxnote.viewer().hold();
+        return window.oxnote.viewer().snapped();
+      });
+      await hold.waitForTimeout(100);
+      const lift = holdInput(kind, "up", hx, hy + 2);
+      check(await stalled, `${kind}: the timer took the stall for a rest`);
+      await lift;
+      await hold.waitForTimeout(200);
+      const drawn = await pointsSize();
+      check(drawn > shape * 2, `${kind}: never rested, stored as drawn (${drawn}, a shape has ${shape})`);
+      await hold.click("#undo");
+      await hold.waitForTimeout(200);
+      check((await holdShot()).equals(before), `${kind}: one undo removes it`);
     }
     await crookedBox("pen");
     await hold.waitForFunction(() => window.oxnote.viewer().snapped(), null, { timeout: 5000 }).catch(() => {});

@@ -474,7 +474,10 @@ impl Viewer {
             if !samples.is_empty() {
               events.push(PenEvent::Move(samples));
             }
-            events.push(PenEvent::UpAt(t as u32));
+            events.push(match wire.is_empty() {
+              true => PenEvent::Up,
+              false => PenEvent::UpAt(t as u32),
+            });
             a.inking = false;
           }
           Phase::Cancel if a.inking => {
@@ -495,8 +498,19 @@ impl Viewer {
       self.view_input(dx, dy, factor, at, None);
       cx.notify();
     }
-    for e in events {
-      self.pen_event(e, cx);
+    match self.host.pen_input().filter(|_| kind != WireKind::Mouse) {
+      // as the window procedure hands them over
+      Some(pen) => {
+        for e in events {
+          pen.push(e);
+        }
+        self.drain_pen(cx);
+      }
+      None => {
+        for e in events {
+          self.pen_event(e, cx);
+        }
+      }
     }
     Response::ok_with(json!({"route": name, "inking": self.inking}))
   }
@@ -516,6 +530,7 @@ impl Viewer {
       .page_bounds
       .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
     let snapped = self.doc.as_ref().is_some_and(|d| d.editor.snapped());
+    let pen_wet = self.host.pen_input().and_then(|p| p.wet()).map(|w| w.points.len());
     Response::ok_with(json!({
       "zoom": self.view.zoom,
       "shown_zoom": self.shown_zoom,
@@ -525,6 +540,7 @@ impl Viewer {
       "pen_mode": pen_mode,
       "animating": self.nav.animating(),
       "snapped": snapped,
+      "pen_wet": pen_wet,
       "content": content,
       "awaits_page": self.awaits_page(),
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],

@@ -320,7 +320,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   {
     // the side button pressed or released on the page: the other tool goes on from here
     shared.pen_contact.set(Some((kind, info.dwTime)));
-    pen.push(crate::pen::switched(info.dwTime.wrapping_sub(since)));
+    pen.push(crate::pen::switched(since, info.dwTime));
     return ink(shared, hwnd, WM_POINTERDOWN, id, kind, flags, samples);
   }
   ink(shared, hwnd, msg, id, kind, flags, samples)

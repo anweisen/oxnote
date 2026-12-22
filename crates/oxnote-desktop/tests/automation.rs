@@ -2211,13 +2211,19 @@ fn a_stroke_in_progress_is_kept_by_the_notebook_it_was_started_in() {
   assert_eq!((strokes(&notebook), strokes(&other)), (before + 1, before));
 }
 
+/// [`pointer`] with an event time (ms), as real pens and fingers have.
+fn pointer_at(kind: &str, phase: &str, at: (f32, f32), t_ms: u64) -> Value {
+  let sample = json!({"x": at.0, "y": at.1, "pressure": 0.5, "t_ms": t_ms});
+  json!({"cmd": "pointer", "kind": kind, "phase": phase, "samples": [sample]})
+}
+
 fn snapped(c: &mut Client) -> bool {
   state(c)["snapped"].as_bool().unwrap()
 }
 
-/// Presses `kind` and draws a slightly crooked box from (300, y) on; the caller goes on from its last point. Also
-/// returns when that was sent, at the latest.
-fn crooked_box(c: &mut Client, kind: &str, y: f32) -> ((f32, f32), Instant) {
+/// Presses `kind` and draws a slightly crooked box from (300, y) on, 8 ms from sample to sample; the caller goes on
+/// from its last point. Also returns when that was sent, at the latest, and its event time.
+fn crooked_box(c: &mut Client, kind: &str, y: f32) -> ((f32, f32), Instant, u64) {
   let corners = [
     (300.0, y),
     (420.0, y + 2.0),
@@ -2225,18 +2231,18 @@ fn crooked_box(c: &mut Client, kind: &str, y: f32) -> ((f32, f32), Instant) {
     (301.0, y + 79.0),
     (300.0, y + 1.0),
   ];
-  c.ok(pointer(kind, "down", &corners[..1], json!({})));
+  let mut t = 1000;
+  c.ok(pointer_at(kind, "down", corners[0], t));
   let mut sent = Instant::now();
-  for (i, to) in corners.iter().enumerate().skip(1) {
-    let from = corners[i - 1];
-    let side: Vec<(f32, f32)> = (1..=20)
-      .map(|k| k as f32 / 20.0)
-      .map(|k| (from.0 + (to.0 - from.0) * k, from.1 + (to.1 - from.1) * k))
-      .collect();
-    sent = Instant::now();
-    c.ok(pointer(kind, "move", &side, json!({})));
+  for w in corners.windows(2) {
+    for k in (1..=20).map(|k| k as f32 / 20.0) {
+      let to = (w[0].0 + (w[1].0 - w[0].0) * k, w[0].1 + (w[1].1 - w[0].1) * k);
+      t += 8;
+      sent = Instant::now();
+      c.ok(pointer_at(kind, "move", to, t));
+    }
   }
-  (corners[4], sent)
+  (corners[4], sent, t)
 }
 
 /// Waits without sending anything until the stroke in progress snapped.
@@ -2258,13 +2264,13 @@ fn a_stroke_held_still_snaps_to_a_shape() {
   let (app, mut c) = start_fixture(&dir, &notebook);
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   for (kind, y) in [("mouse", 300.0), ("pen", 420.0)] {
-    let ((x, end), held) = crooked_box(&mut c, kind, y);
+    let ((x, end), held, t) = crooked_box(&mut c, kind, y);
     until_snapped(&mut c);
     let held = held.elapsed();
     assert!(held >= Duration::from_millis(450), "{kind}: snapped after {held:?}");
     let preview = canvas_png(&mut c, &dir);
     // a trembling hand keeps it
-    c.ok(pointer(kind, "move", &[(x + 1.0, end)], json!({})));
+    c.ok(pointer_at(kind, "move", (x + 1.0, end), t + 1000));
     assert!(snapped(&mut c) && canvas_png(&mut c, &dir) == preview, "{kind}");
     c.ok(pointer(kind, "up", &[], json!({})));
     assert!(!snapped(&mut c));
@@ -2275,9 +2281,9 @@ fn a_stroke_held_still_snaps_to_a_shape() {
     assert!(differing <= 20, "{kind}: {differing} pixels are not as previewed");
   }
   // moving on after the snap: the ink as drawn
-  let ((x, y), _) = crooked_box(&mut c, "pen", 540.0);
+  let ((x, y), _, t) = crooked_box(&mut c, "pen", 540.0);
   until_snapped(&mut c);
-  c.ok(pen("move", &[(x + 40.0, y + 30.0)]));
+  c.ok(pointer_at("pen", "move", (x + 40.0, y + 30.0), t + 1000));
   assert!(!snapped(&mut c));
   c.ok(pen("up", &[]));
   stop(app, c);
@@ -2285,4 +2291,60 @@ fn a_stroke_held_still_snaps_to_a_shape() {
   assert_eq!(points.len(), 3);
   assert!(points.pop().unwrap() > 5, "ink");
   assert_eq!(points, [5, 5], "two boxes");
+}
+
+/// M18-1: the app saw no sample for long enough, but the lift says that it came right after the last one: a stall, not
+/// a rest.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_that_never_rested_is_stored_as_drawn() {
+  let dir = TempDir::new("stall");
+  let notebook = fixture_notebook(&dir);
+  let before = new_strokes(&notebook, &[]);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let (at, _, t) = crooked_box(&mut c, "pen", 300.0);
+  until_snapped(&mut c);
+  // the last sample again, as every lift has a position
+  c.ok(pointer_at("pen", "up", at, t + 16));
+  stop(app, c);
+  let new = new_strokes(&notebook, &before);
+  assert_eq!(new.len(), 1);
+  let points = &new[0].points;
+  assert!(points.iter().all(|p| p.pressure.is_some()), "ink, which has pressure");
+  assert_ne!(points.first(), points.last(), "not closed");
+}
+
+/// M18-1: what the Windows window procedure draws of a stroke in progress ([`PenInput::wet`], one number of points)
+/// is the shape while the stroke is snapped, its ink otherwise, and nothing once a page is chosen.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_pen_input_draws_the_snapped_shape() {
+  let dir = TempDir::new("pen-input");
+  let notebook = fixture_notebook(&dir);
+  let mut app = App::start_env(&dir, &["--readback"], &[("OXNOTE_PEN_INPUT", "1")]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let wet = |c: &mut Client| state(c)["pen_wet"].as_u64();
+
+  let ((x, y), _, t) = crooked_box(&mut c, "pen", 300.0);
+  assert_eq!(wet(&mut c), Some(81), "ink");
+  until_snapped(&mut c);
+  assert_eq!(wet(&mut c), Some(5), "the shape");
+  c.ok(pointer_at("pen", "move", (x + 40.0, y + 30.0), t + 1000));
+  assert_eq!(wet(&mut c), Some(82), "all the ink again");
+  c.ok(pointer_at("pen", "up", (x + 40.0, y + 30.0), t + 1008));
+  assert_eq!(wet(&mut c), None);
+
+  crooked_box(&mut c, "pen", 420.0);
+  until_snapped(&mut c);
+  // the fixture has one page, opened again like any other
+  c.ok(json!({"cmd": "page", "index": 0}));
+  assert_eq!(wet(&mut c), None, "the pen is still down");
+  c.ok(pointer_at("pen", "up", (x, y), 9000));
+  stop(app, c);
 }

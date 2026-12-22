@@ -20,6 +20,14 @@ enum Hold {
   Snapped(WetStroke),
 }
 
+/// A rest the host reported from silence alone. The next event may still show that the app only had not seen it yet.
+struct Claim {
+  /// [`InkGesture::at`] before the claim.
+  at: (f32, f32),
+  /// How long the pointer had to be silent after its last sample.
+  due: u32,
+}
+
 /// A finished stroke as drawn, and the shape that replaces it (with the same id).
 pub(crate) struct Finished {
   pub drawn: Stroke,
@@ -34,6 +42,7 @@ pub(crate) struct InkGesture {
   /// When it came to rest.
   since: u32,
   last: Sample,
+  claim: Option<Claim>,
 }
 
 impl InkGesture {
@@ -45,6 +54,7 @@ impl InkGesture {
       at: (sample.x, sample.y),
       since: sample.t_ms,
       last: sample,
+      claim: None,
     }
   }
 
@@ -52,6 +62,7 @@ impl InkGesture {
   pub fn push(&mut self, samples: &[Sample], pixel: f32) {
     self.builder.push(samples);
     for s in samples.iter().filter(|s| !s.predicted) {
+      self.heard(s.t_ms);
       let reach = match self.hold {
         Hold::Snapped(_) => LEAVE_PX,
         Hold::Waiting | Hold::Refused => HOLD_RADIUS_PX,
@@ -75,9 +86,21 @@ impl InkGesture {
 
   /// No sample came for `ms` after the last one.
   pub fn rested(&mut self, ms: u32, pixel: f32) {
-    if self.due().is_some_and(|due| ms >= due) {
+    if let Some(due) = self.due().filter(|due| ms >= *due) {
+      self.claim = (due > 0).then_some(Claim { at: self.at, due });
       self.at = (self.last.x, self.last.y);
       self.hold = self.fit(pixel).map_or(Hold::Refused, Hold::Snapped);
+    }
+  }
+
+  /// The next event after a claimed rest is from `t_ms`. If that is within the rest, there was none: the drawn ink is
+  /// back and the hold goes on as if nothing had been claimed. A clock that jumped back says nothing.
+  pub fn heard(&mut self, t_ms: u32) {
+    let Some(claim) = self.claim.take() else { return };
+    let later = t_ms.wrapping_sub(self.last.t_ms) as i32;
+    if (-(HOLD_MS as i32)..claim.due as i32).contains(&later) {
+      self.at = claim.at;
+      self.hold = Hold::Waiting;
     }
   }
 

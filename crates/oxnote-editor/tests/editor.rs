@@ -1495,10 +1495,11 @@ fn actions_of_the_user_keep_earlier_finger_strokes() {
   assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
 }
 
-/// Refuses appends while `fail` is set: nothing reaches the log.
+/// Refuses appends while `fail` is set, after `grace` more: nothing reaches the log.
 struct Refusing {
   inner: MemoryStorage,
   fail: bool,
+  grace: usize,
 }
 
 impl Storage for Refusing {
@@ -1513,7 +1514,10 @@ impl Storage for Refusing {
   }
   fn append(&mut self, path: &str, data: &[u8]) -> std::io::Result<()> {
     if self.fail {
-      return Err(std::io::Error::other("disk full"));
+      if self.grace == 0 {
+        return Err(std::io::Error::other("disk full"));
+      }
+      self.grace -= 1;
     }
     self.inner.append(path, data)
   }
@@ -1537,6 +1541,7 @@ fn a_palm_stroke_that_cannot_be_removed_stays_undoable() {
   let storage = Refusing {
     inner: store.storage().clone(),
     fail: false,
+    grace: 0,
   };
   let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
   ed.open_page(page).unwrap();
@@ -1629,6 +1634,7 @@ fn a_failed_older_step_keeps_the_newer_steps_selection() {
   let storage = Refusing {
     inner: store.storage().clone(),
     fail: false,
+    grace: 0,
   };
   let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
   ed.open_page(page).unwrap();
@@ -1949,6 +1955,133 @@ fn timestamps_that_run_backwards_are_no_rest() {
   assert!(ed.snapped());
 }
 
+/// What `corners` leave behind when lifted without a rest, for comparison.
+fn plain_ink(corners: &[(f32, f32)], t0: u32, more: &[Sample]) -> Stroke {
+  let mut ed = editor();
+  trace(&mut ed, PointerKind::Pen, corners, t0);
+  for s in more {
+    ed.pointer_move(&[*s]).unwrap();
+  }
+  ed.pointer_up().unwrap();
+  only_stroke(&ed)
+}
+
+/// The app stalled and its timer took the silence for a rest: the lift's own time says there was none.
+#[test]
+fn a_lift_right_after_the_last_sample_stores_the_ink_after_a_stall() {
+  // the second clock wraps between the last sample and the lift
+  let wraps = u32::MAX - traced(&LINE, 0).last().unwrap().t_ms - 4;
+  for t0 in [1000, wraps] {
+    for (more, lift) in [(None, 16), (Some(8), 16), (None, 0), (None, -3), (None, 400)] {
+      let what = format!("from {t0}, sample {more:?}, lift {lift}");
+      let mut ed = editor();
+      let last = trace(&mut ed, PointerKind::Pen, &LINE, t0);
+      ed.pointer_rested(500).unwrap();
+      assert!(ed.snapped(), "{what}");
+      let more: Vec<Sample> = (more.iter())
+        .map(|ms| Sample {
+          x: last.x + 3.0,
+          t_ms: last.t_ms.wrapping_add(*ms),
+          ..last
+        })
+        .collect();
+      for s in &more {
+        ed.pointer_move(&[*s]).unwrap();
+      }
+      ed.pointer_up_at(last.t_ms.wrapping_add_signed(lift)).unwrap();
+      assert_eq!(only_stroke(&ed).points, plain_ink(&LINE, t0, &more).points, "{what}");
+      assert!(ed.undo().unwrap());
+      assert!(!ed.can_undo(), "{what}: one step, like any stroke");
+    }
+  }
+}
+
+#[test]
+fn a_sample_from_during_a_stall_gives_the_ink_back_and_the_hold_goes_on() {
+  let (mut ed, mut plain) = (editor(), editor());
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 1000);
+  trace(&mut plain, PointerKind::Pen, &LINE, 1000);
+  let due = ed.hold_due().unwrap();
+  ed.pointer_rested(700).unwrap();
+  assert!(ed.snapped());
+  // within the radius, so only its time tells
+  let next = after(last, 1.0, 0.0, 100);
+  ed.pointer_move(&[next]).unwrap();
+  plain.pointer_move(&[next]).unwrap();
+  assert!(!ed.snapped());
+  assert_eq!(ed.wet(), plain.wet(), "all the ink");
+  assert_eq!(
+    ed.hold_due(),
+    Some(due - 100),
+    "it may still be resting since the last sample"
+  );
+  ed.pointer_rested(due - 100).unwrap();
+  assert!(ed.snapped());
+  ed.pointer_up_at(next.t_ms + due - 100).unwrap();
+  assert_eq!(only_stroke(&ed).points.len(), 2, "this time it did rest");
+
+  // the samples of the stall come at once and show a rest of their own
+  let mut ed = editor();
+  let last = trace(&mut ed, PointerKind::Pen, &LINE, 1000);
+  ed.pointer_rested(700).unwrap();
+  let batch: Vec<Sample> = (1..=60).map(|i| after(last, 0.5, 0.0, i * 8)).collect();
+  ed.pointer_move(&batch).unwrap();
+  assert!(ed.snapped());
+  ed.pointer_up_at(last.t_ms + 490).unwrap();
+  assert_eq!(only_stroke(&ed).points.len(), 2);
+}
+
+#[test]
+fn a_real_rest_keeps_its_shape_whatever_comes_next() {
+  let wraps = u32::MAX - traced(&LINE, 0).last().unwrap().t_ms - 200;
+  for t0 in [1000, wraps] {
+    // silence, then the lift as the first event
+    let mut ed = editor();
+    let last = trace(&mut ed, PointerKind::Pen, &LINE, t0);
+    let due = ed.hold_due().unwrap();
+    ed.pointer_rested(due).unwrap();
+    ed.pointer_up_at(last.t_ms.wrapping_add(due)).unwrap();
+    assert_eq!(only_stroke(&ed).points.len(), 2, "from {t0}");
+
+    // the pen trembles first; later samples cannot take the rest back, even with a clock that went wrong
+    let mut ed = editor();
+    let last = trace(&mut ed, PointerKind::Pen, &LINE, t0);
+    ed.pointer_rested(500).unwrap();
+    for ms in [510, 518, 12] {
+      let t_ms = last.t_ms.wrapping_add(ms);
+      ed.pointer_move(&[Sample { t_ms, ..last }]).unwrap();
+      assert!(ed.snapped(), "from {t0}, {ms} ms");
+    }
+    ed.pointer_up_at(last.t_ms.wrapping_add(20)).unwrap();
+    assert_eq!(only_stroke(&ed).points.len(), 2, "from {t0}");
+  }
+  // a lift without a time, or on a clock that jumped, says nothing against the rest
+  for lift in [None, Some(0)] {
+    let mut ed = editor();
+    trace(&mut ed, PointerKind::Pen, &LINE, 5000);
+    ed.pointer_rested(500).unwrap();
+    match lift {
+      Some(t) => ed.pointer_up_at(t),
+      None => ed.pointer_up(),
+    }
+    .unwrap();
+    assert_eq!(only_stroke(&ed).points.len(), 2, "{lift:?}");
+  }
+}
+
+#[test]
+fn a_refusal_during_a_stall_does_not_use_up_the_rest() {
+  let mut ed = editor();
+  let zigzag: Vec<(f32, f32)> = (0..24)
+    .map(|i| (100.0 + i as f32 * 2.0, if i % 2 == 0 { 100.0 } else { 140.0 }))
+    .collect();
+  let last = trace(&mut ed, PointerKind::Pen, &zigzag, 0);
+  ed.pointer_rested(500).unwrap();
+  assert_eq!(ed.hold_due(), None);
+  ed.pointer_move(&[after(last, 0.5, 0.0, 8)]).unwrap();
+  assert!(ed.hold_due().is_some());
+}
+
 #[test]
 fn undo_goes_back_to_the_drawn_stroke_first() {
   let (mut ed, mut plain) = (editor(), editor());
@@ -2017,6 +2150,38 @@ fn a_snapped_palm_stroke_goes_with_its_drawn_one() {
   ed.palm_cancel().unwrap();
   assert!(ed.wet().is_none());
   assert_eq!(strokes(&ed.page().unwrap()).len(), 1);
+}
+
+#[test]
+fn a_snapped_palm_stroke_already_gone_is_not_drawn_again_when_an_older_one_stays() {
+  // the older stroke cannot be removed; then the drawn ink of the snapped one cannot
+  for (grace, stay) in [(2, 1), (1, 2)] {
+    let (store, page) = new_store(DEVICE);
+    let storage = Refusing {
+      inner: store.storage().clone(),
+      fail: false,
+      grace,
+    };
+    let mut ed = Editor::new(Store::open(storage, DEVICE).unwrap());
+    ed.open_page(page).unwrap();
+    ed.pointer_down(PointerKind::Touch, Sample::new(10.0, 10.0, 100))
+      .unwrap();
+    ed.pointer_move(&[Sample::new(40.0, 10.0, 110)]).unwrap();
+    ed.pointer_up().unwrap();
+    trace(&mut ed, PointerKind::Touch, &LINE, 1000);
+    ed.pointer_rested(450).unwrap();
+    assert!(ed.snapped());
+    ed.pointer_up().unwrap();
+    ed.take_delta();
+    ed.store_mut().unwrap().storage_mut().fail = true;
+    assert!(ed.retract_touch(50.0).is_err());
+    let page = ed.page().unwrap();
+    let left = strokes(&page);
+    assert_eq!(left.len(), stay);
+    let added = ed.take_delta().added_strokes;
+    assert_eq!(added.len(), stay - 1, "grace {grace}");
+    assert!(added.iter().all(|(_, _, s)| left.iter().any(|l| l.id == s.id)));
+  }
 }
 
 #[test]

@@ -21,19 +21,23 @@ Shared rules for M18-1 and M18-2:
 
 ### M18-1 Hold to straighten: shape snapping beyond lines, rectangles and circles
 
-Status: implemented, the check with the real pen on Windows is open (2026-12-22). `oxnote_ink::shape::fit` turns a held stroke into lines, arcs and
-cubics by the rules below, `Shape::points` into stroke points for `fit_to_curve: false`. At most 0.13 ms for 2,000
-points in release. All tolerances are guesses from
-synthetic strokes, listed at the top of `crates/oxnote-ink/src/shape.rs`, to tune on the real pen
-(`recognition_table` in `shape/tests.rs` prints the rates for two synthetic hands).
+Status: implemented, the check with the real pen on Windows is open (2026-12-22). `oxnote_ink::shape::fit` turns a held
+stroke into lines, arcs and cubics by the rules below, `Shape::points` into stroke points for `fit_to_curve: false`. At
+most 0.13 ms for 2,000 points in release. All tolerances are guesses from synthetic strokes, listed at the top of
+`crates/oxnote-ink/src/shape.rs`, to tune on the real pen (`recognition_table` in `shape/tests.rs` prints the rates for
+two synthetic hands).
 
 - Trigger, preview and undo: `crates/oxnote-editor/src/hold.rs`, with the radius (3 px), time (450 ms) and move-on
   distance (8 px) at its top. A pixel is 1/96 inch on screen, zoom included, so display scaling changes nothing. The
   time runs on the samples' own clock; hosts add the time since the last sample from one timer that looks again when
   due (`hold_due`, `pointer_rested`), as a resting pen or mouse may send nothing.
+- An app that stalled sees the same silence, so a rest from silence is provisional: if the time of the next sample or
+  lift is within it, the drawn ink is back and the hold goes on. Older times count the same, a clock that jumped back by
+  450 ms or more says nothing. The mouse on the desktop has no event times: there the timer looks twice, 10 ms apart,
+  with the event loop in between, and on Windows waits while input is queued (`oxnote-desktop/src/rest.rs`).
 - The shape has the id of the drawn stroke and is all the log gets. The drawn ink lives in the undo history of the
   session: undo writes it under that id, so another device sees one or the other, never both.
-- A rest is tried once. A stroke lifted before its preview showed stays ink, however long it rested. A highlighter
+- A rest is tried once. A stroke lifted before the hold timer ran stays ink, however long it rested. A highlighter
   snaps to a single line only.
 - Cost in release: about 60 ns per sample while drawing, one fit 0.14 ms at 2,000 points, 1.1 ms at 20,000, 2 ms at
   65,000.
