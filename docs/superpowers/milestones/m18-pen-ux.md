@@ -190,8 +190,11 @@ Status: implemented 2026-12-22 (found by M18-2), review open.
 - Desktop, web and `oxnote render` share the canvas. The HTML export drew highlighters opaque and unblended; they are
   now a layer with 45 % opacity and `mix-blend-mode: multiply`. A standalone SVG (Markdown export) has the opacity
   only: it holds nothing but the ink of its block.
-- Ink (any tool) over a picture inserted after the first stroke went into the ink block below the picture and vanished
-  with the next rebuild of the page. It now starts a block above it.
+- Ink (any tool) over a picture or PDF page inserted after the first stroke went into the ink block below it and
+  vanished with the next rebuild of the page. It now starts a block above it. What the stroke paints counts, its width
+  included. On a PDF page the new block is a second annotation layer of that page, and later strokes go to the topmost
+  one. A text box with a picture counts as a whole. A highlighter stroke that starts on a picture over a PDF page does
+  not snap to the text under it.
 - 100 printouts with 40 strokes each, 1920x1080, Intel iGPU (`--example bench -- --picture-highlighter`, medians of 4
   alternating runs, before and after): pan p50 2.08 and 2.16 ms at 100 %, 2.04 and 2.08 ms at 50 %, 2.25 and 2.32 ms at
   10 %; p95 2.21 and 2.27, 2.31 and 2.15, 2.31 and 2.44 ms. Image and ink memory unchanged. Dragging highlighter ink
@@ -207,3 +210,19 @@ through its transparent parts. Desktop, web, `oxnote render` and the exports agr
 
 Verify: golden tests for ink above and below a picture, with transparency and beside a PDF page, a pixel check in the
 browser test, and the frame cost of a page with 100 printouts.
+
+### M18-5 Ink moved onto a picture
+
+Status: open (found in the review of M18-4, 2026-12-22).
+
+Problem:
+- Ink dragged or pasted onto a picture that lies above its layer shows on the picture while it is dragged and is hidden
+  after the next rebuild of the page: it stays in the layer below. New strokes go above the picture since M18-4.
+- In the HTML export, highlighter blocks that overlap are multiplied twice and get darker. The canvas counts them once.
+  Since M18-4 a page has a second ink block more often.
+
+Expected: what is dropped is on top, in one undo step, and two devices converge. Overlapping highlighter ink in the HTML
+export is as dark as on the canvas.
+
+Verify: editor tests for ink dragged and pasted onto a later picture (also over a PDF page), undo and redo, and two
+devices moving the same ink; an export of two overlapping highlighter blocks measured in Chromium.

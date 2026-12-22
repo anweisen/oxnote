@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use oxnote_core::{Anchor, Block, BlockContent, BlockId, PdfPageRef, Point, Rect, TextItem};
+use oxnote_core::{Anchor, Block, BlockContent, BlockId, PdfPageRef, Point, Rect, Stroke, TextItem};
 
 /// Page origin of every block: its position plus the origin of what it is anchored to (as the canvas resolves it).
 pub fn origins(blocks: &[&Block]) -> HashMap<BlockId, Point> {
@@ -82,13 +82,42 @@ pub fn estimate(block: &Block, origin: Point) -> Rect {
   }
 }
 
+/// What `stroke` paints: its bounds and half its width around them.
+pub fn painted(stroke: &Stroke) -> Option<Rect> {
+  let (r, m) = (stroke.bounds()?, oxnote_ink::max_radius(stroke));
+  Some(Rect::new(
+    r.origin.x - m,
+    r.origin.y - m,
+    r.size.width + 2.0 * m,
+    r.size.height + 2.0 * m,
+  ))
+}
+
+/// Whether a block hides ink below it: pictures, PDF pages, and text boxes with a picture (the whole box, where in it
+/// the picture is only the host knows).
+pub fn hides_ink(content: &BlockContent) -> bool {
+  match content {
+    BlockContent::Image(_) | BlockContent::PdfPage(_) => true,
+    BlockContent::Text(t) => {
+      let mut found = false;
+      t.walk(&mut |item| found |= matches!(item, TextItem::Image(_)));
+      found
+    }
+    BlockContent::Ink(_) | BlockContent::File(_) => false,
+  }
+}
+
+pub fn overlap(a: &Rect, b: &Rect) -> bool {
+  a.origin.x <= b.right() && b.origin.x <= a.right() && a.origin.y <= b.bottom() && b.origin.y <= a.bottom()
+}
+
 pub fn contains(r: &Rect, p: Point) -> bool {
   p.x >= r.origin.x && p.x <= r.right() && p.y >= r.origin.y && p.y <= r.bottom()
 }
 
 #[cfg(test)]
 mod tests {
-  use oxnote_core::{InkContent, InkPoint, InkTool, Stroke, StrokeId};
+  use oxnote_core::{InkContent, InkPoint, InkTool, StrokeId};
 
   use super::*;
 

@@ -38,6 +38,10 @@ resolves to the first block showing that page; when another block shows the same
 (two OneNote printouts of one PDF file share its pages), the layer gets `anchor: Block { block }` of the block written
 on instead (M10-8).
 
+A page has more than one layer when a picture (or another PDF page) lies over its layer: a stroke that this would hide
+starts another layer above it, with the same anchor, and later strokes go to the topmost one (M18-4). Adoption moves
+loose ink into the next layer above it, else into the topmost one, or into a new one if a picture lies between.
+
 Unanchored content that lies completely inside a PDF page block (OneNote printouts import their ink this way, and
 content from before M5) is **adopted** before a replace or delete reflows pages: strokes of unanchored ink blocks move
 into the page's annotation layer, unanchored image, text and file blocks get `Anchor::PdfPage` with a relative

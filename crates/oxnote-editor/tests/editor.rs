@@ -2681,3 +2681,54 @@ fn ink_over_a_later_picture_goes_above_it() {
     assert_eq!(reopen(&ed), ed.notebook());
   }
 }
+
+/// What counts is the ink on the page, not the pen's path: also the width of the stroke and the shape it snapped to.
+#[test]
+fn ink_reaching_a_later_picture_with_its_width_goes_above_it() {
+  let mut ed = editor();
+  ed.set_tool(Tool::Highlighter).unwrap();
+  draw(&mut ed, &[(10.0, 10.0), (50.0, 10.0)]);
+  let png = b"\x89PNG\r\n\x1a\n0123456789";
+  ed.insert_image(png, (400, 400), Point::new(100.0, 100.0), 300.0, None)
+    .unwrap();
+  ed.set_tool(Tool::Highlighter).unwrap();
+  let inks = |ed: &Editor<MemoryStorage>| {
+    let blocks = ed.page().unwrap().blocks;
+    blocks
+      .iter()
+      .filter(|b| matches!(b.content, BlockContent::Ink(_)))
+      .count()
+  };
+  // half of the highlighter's 11.3 pt is 5.7
+  draw(&mut ed, &[(150.0, 93.0), (300.0, 93.0)]);
+  assert_eq!(inks(&ed), 1, "7 pt above the picture");
+  draw(&mut ed, &[(150.0, 97.0), (300.0, 97.0)]);
+  assert_eq!(inks(&ed), 2, "3 pt above the picture");
+}
+
+/// Pictures inside a text box count too, by the box.
+#[test]
+fn ink_on_a_later_text_box_with_a_picture_goes_above_it() {
+  for with_picture in [false, true] {
+    let mut ed = editor();
+    draw(&mut ed, &[(10.0, 10.0), (50.0, 10.0)]);
+    let page = ed.page_id().unwrap();
+    let mut items = vec![TextItem::Paragraph(Default::default())];
+    if with_picture {
+      items.push(TextItem::Image(oxnote_core::ImageContent::default()));
+    }
+    let mut block = Block::new(
+      Point::new(100.0, 100.0),
+      BlockContent::Text(oxnote_core::TextContent { items }),
+    );
+    block.size = Some(oxnote_core::Size::new(200.0, 100.0));
+    let id = block.id;
+    let pos = "a5".to_string();
+    let op = Op::CreateBlock { page, pos, block };
+    ed.store_mut().unwrap().apply(vec![op], 0).unwrap();
+    ed.open_page(page).unwrap();
+    ed.set_block_bounds(HashMap::from([(id, Rect::new(100.0, 100.0, 200.0, 100.0))]));
+    draw(&mut ed, &[(150.0, 150.0), (200.0, 150.0)]);
+    assert_eq!(ed.page().unwrap().blocks.len(), if with_picture { 3 } else { 2 });
+  }
+}

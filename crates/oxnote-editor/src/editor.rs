@@ -1293,9 +1293,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             && finished.drawn.tool == InkTool::Highlighter
             && let Some((block, page)) = self.pdf_page_at(Point::new(first.x, first.y))?
           {
-            let marks = self.text_marks(block, page, &finished)?;
-            if !marks.is_empty() {
-              finished.clean = marks;
+            // on a picture that lies on the page, its text is not what is marked
+            if !self.picture_above(block, Point::new(first.x, first.y))? {
+              let marks = self.text_marks(block, page, &finished)?;
+              if !marks.is_empty() {
+                finished.clean = marks;
+              }
             }
           }
           self.add_finished(finished)
@@ -1420,7 +1423,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       |b| matches!(self.loaded(*b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))),
     );
     if let Some(id) = layer
-      && self.under_a_picture(id, &stroke.drawn)?
+      && self.hidden_in(id, &stroke)?
     {
       layer = None;
     }
@@ -1455,17 +1458,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.commit_stroke(changes, layer, origin, last, stroke)
   }
 
-  /// Whether `stroke` (page coordinates) touches an image above block `layer`, which would hide it there.
-  fn under_a_picture(&mut self, layer: BlockId, stroke: &Stroke) -> Result<bool, EditorError> {
-    let Some(b) = stroke.bounds() else { return Ok(false) };
+  /// Whether a picture or PDF page above block `layer` would hide some of `stroke` (page coordinates) there, as drawn
+  /// or as what replaces it.
+  fn hidden_in(&mut self, layer: BlockId, stroke: &Finished) -> Result<bool, EditorError> {
+    let ink = stroke.clean.iter().chain([&stroke.drawn]);
+    let Some(painted) = ink.filter_map(geom::painted).reduce(|a, b| a.union(&b)) else {
+      return Ok(false);
+    };
     let above = self.cache()?.order.iter().rev().take_while(|b| **b != layer);
     for id in above.copied().collect::<Vec<_>>() {
-      if matches!(self.loaded(id), Some(p) if matches!(p.block.content, BlockContent::Image(_)))
+      if self.loaded(id).is_some_and(|b| geom::hides_ink(&b.block.content))
         && let Some(r) = self.block_rect(id)?
-        && r.origin.x <= b.right()
-        && b.origin.x <= r.right()
-        && r.origin.y <= b.bottom()
-        && b.origin.y <= r.bottom()
+        && geom::overlap(&r, &painted)
       {
         return Ok(true);
       }

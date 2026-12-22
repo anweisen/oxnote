@@ -794,3 +794,34 @@ fn pages_in_view_keep_their_lines_whatever_they_take() {
     "out of view: within the budget"
   );
 }
+
+/// A picture hides the text below it: a stroke that starts on it stays as drawn and above it. Beside the picture
+/// strokes still mark the text, in the topmost layer, each with its undo step back to the drawn ink.
+#[test]
+fn a_picture_over_the_text_is_not_marked_through() {
+  let mut h = host(text()).ready();
+  h.draw(&along(0, x(3), x(20)));
+  let png = b"\x89PNG\r\n\x1a\n0123456789";
+  let at = Point::new(AT.x + 90.0, AT.y + mid(3) - 4.0);
+  h.ed.insert_image(png, (400, 100), at, 0.0, None).unwrap();
+  h.ed.set_tool(Tool::Highlighter).unwrap();
+  let layers = |h: &Host| -> Vec<usize> {
+    let blocks = h.ed.page().unwrap().blocks;
+    let ink = blocks.iter().filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes.len()),
+      _ => None,
+    });
+    ink.collect()
+  };
+  let y = mid(5) + 2.0;
+  let s = h.draw(&path((x(3), y), (x(20), y), |_| (0.0, 0.0)));
+  assert_eq!(layers(&h), [1, 1]);
+  assert!((s[0].bounds().unwrap().origin.y - y).abs() < 0.06, "as drawn");
+  let s = h.draw(&along(1, x(3), x(20)));
+  covers(&s[0], (x(3), x(20)), mark(1));
+  assert_eq!(layers(&h), [1, 2]);
+  assert!(h.ed.undo().unwrap());
+  assert_eq!(layers(&h), [1, 2], "the drawn ink");
+  assert!(h.ed.undo().unwrap());
+  assert_eq!(layers(&h), [1, 1]);
+}

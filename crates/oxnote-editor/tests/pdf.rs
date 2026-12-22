@@ -2,9 +2,9 @@
 //! ranges, undo/redo, and reopen through the store.
 
 use oxnote_core::{
-  Anchor, Block, BlockContent, DocumentId, NotebookId, Page, PageId, PdfPageRef, Point, SectionId, Size,
+  Anchor, Block, BlockContent, BlockId, DocumentId, NotebookId, Page, PageId, PdfPageRef, Point, SectionId, Size,
 };
-use oxnote_editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PdfInsert, PointerKind, Sample};
+use oxnote_editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PdfInsert, PointerKind, Sample, Tool};
 use oxnote_pdf::testpdf;
 use oxnote_store::{MemoryStorage, Op, Storage, Store};
 use std::sync::{Arc, Mutex};
@@ -282,9 +282,9 @@ fn delete_ranges_hide_pages_and_close_the_gap() {
     "annotation hidden"
   );
   // erasing where the hidden annotation was finds nothing
-  ed.set_tool(oxnote_editor::Tool::Eraser).unwrap();
+  ed.set_tool(Tool::Eraser).unwrap();
   draw(&mut ed, &[(150.0, y - 5.0), (150.0, y + 5.0)]);
-  ed.set_tool(oxnote_editor::Tool::Pen).unwrap();
+  ed.set_tool(Tool::Pen).unwrap();
   assert!(!ed.notebook().documents[0].removed.is_empty());
   ed.delete_pdf_pages(doc, 2..5).unwrap();
   reopen_equal(&ed);
@@ -295,7 +295,7 @@ fn delete_ranges_hide_pages_and_close_the_gap() {
   // delete_pdf_pages mid-drag cancels the active drag
   let page = ed.page().unwrap();
   let b0 = block_of(&page, 0, &ed).id;
-  ed.set_tool(oxnote_editor::Tool::Lasso).unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
   ed.select(vec![oxnote_editor::Item::Block(b0)]);
   ed.pointer_down(PointerKind::Mouse, Sample::new(50.0, 50.0, 0)).unwrap();
   ed.pointer_move(&[Sample::new(70.0, 60.0, 10)]).unwrap();
@@ -399,6 +399,187 @@ fn ink_where_written(ed: &mut Editor<MemoryStorage>, written: &[(f32, f32)]) {
       "the stroke written at {w:?} is hit there"
     );
   }
+}
+
+/// The open page's blocks in drawing order: `None` for PDF pages, pictures and the like, the number of strokes for ink.
+fn order(ed: &Editor<MemoryStorage>) -> Vec<Option<usize>> {
+  let count = |b: &Block| match &b.content {
+    BlockContent::Ink(ink) => Some(ink.strokes.len()),
+    _ => None,
+  };
+  ed.page().unwrap().blocks.iter().map(count).collect()
+}
+
+/// A 300 x 300 pt picture on top of the page.
+fn picture(ed: &mut Editor<MemoryStorage>, x: f32, y: f32) -> BlockId {
+  let png = b"\x89PNG\r\n\x1a\n0123456789";
+  let id = ed.insert_image(png, (400, 400), Point::new(x, y), 300.0, None).unwrap();
+  ed.clear_selection();
+  id
+}
+
+#[test]
+fn ink_on_a_picture_over_an_annotated_pdf_page_goes_above_it() {
+  for tool in [Tool::Pen, Tool::Highlighter] {
+    let mut ed = editor();
+    ed.insert_pdf(&one_page_pdf("Page"), Point::new(20.0, 30.0), PdfInsert::default())
+      .unwrap();
+    ed.set_tool(tool).unwrap();
+    let mut written = vec![pen_line(&mut ed, 100.0, 100.0)];
+    picture(&mut ed, 150.0, 200.0);
+    ed.set_tool(tool).unwrap();
+    written.push(pen_line(&mut ed, 60.0, 120.0));
+    assert_eq!(order(&ed), [None, Some(2), None], "beside the picture");
+    written.push(pen_line(&mut ed, 200.0, 300.0));
+    assert_eq!(order(&ed), [None, Some(2), None, Some(1)], "on the picture");
+    written.push(pen_line(&mut ed, 200.0, 350.0));
+    written.push(pen_line(&mut ed, 60.0, 140.0));
+    let want = [None, Some(2), None, Some(3)];
+    assert_eq!(order(&ed), want, "one layer from then on");
+    let page = ed.page().unwrap();
+    let r = page_ref(&page.blocks[0]);
+    assert_eq!(annotations(&page, r), 5, "both layers belong to the PDF page");
+    ink_where_written(&mut ed, &written);
+    for _ in 0..3 {
+      assert!(ed.undo().unwrap());
+    }
+    assert_eq!(order(&ed)[..3], [None, Some(2), None]);
+    for _ in 0..3 {
+      assert!(ed.redo().unwrap());
+    }
+    assert_eq!(order(&ed), want);
+    ink_where_written(&mut ed, &written);
+    reopen_equal(&ed);
+  }
+}
+
+/// The picture is there first: one layer above it serves the whole PDF page.
+#[test]
+fn ink_on_a_picture_older_than_the_annotations_needs_one_layer() {
+  let mut ed = editor();
+  ed.insert_pdf(&one_page_pdf("Page"), Point::new(20.0, 30.0), PdfInsert::default())
+    .unwrap();
+  picture(&mut ed, 150.0, 200.0);
+  ed.set_tool(Tool::Pen).unwrap();
+  let written = [pen_line(&mut ed, 200.0, 300.0), pen_line(&mut ed, 60.0, 100.0)];
+  assert_eq!(order(&ed), [None, None, Some(2)]);
+  ink_where_written(&mut ed, &written);
+}
+
+#[test]
+fn two_layers_on_a_pdf_page_follow_replace_and_delete() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let y = 30.0 + 5.0 * STEP;
+  draw(&mut ed, &[(60.0, y + 100.0), (100.0, y + 100.0)]);
+  picture(&mut ed, 150.0, y + 200.0);
+  ed.set_tool(Tool::Pen).unwrap();
+  draw(&mut ed, &[(200.0, y + 300.0), (240.0, y + 300.0)]);
+  let before = ed.page().unwrap();
+  let r = page_ref(&block_of(&before, 5, &ed));
+  // loose ink over the picture, as an import or a drag leaves it
+  let mut store = ed.into_store().unwrap().unwrap();
+  let page = before.id;
+  let top = store
+    .block(before.blocks.last().unwrap().id)
+    .unwrap()
+    .unwrap()
+    .pos
+    .clone();
+  let mut loose = before.blocks.last().unwrap().clone();
+  loose.id = BlockId::new();
+  loose.anchor = None;
+  loose.position = Point::new(20.0, y + 20.0);
+  if let BlockContent::Ink(ink) = &mut loose.content {
+    ink.strokes[0].id = oxnote_core::StrokeId::new();
+  }
+  let pos = oxnote_store::key_between(Some(&top), None).unwrap();
+  let block = loose;
+  store.apply(vec![Op::CreateBlock { page, pos, block }], 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page).unwrap();
+
+  let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+  ed.apply_replace(&plan, true).unwrap();
+  let at = 30.0 + 6.0 * STEP;
+  ink_where_written(&mut ed, &[(60.0, at + 100.0), (200.0, at + 300.0), (200.0, at + 320.0)]);
+  let after = ed.page().unwrap();
+  let strokes: Vec<_> = (after.blocks.iter())
+    .filter(|b| b.anchor == Some(Anchor::PdfPage { page: r }))
+    .map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes.len()),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(
+    strokes,
+    [Some(1), None, Some(2)],
+    "the picture stays between the layers"
+  );
+  reopen_equal(&ed);
+
+  ed.delete_pdf_pages(doc, 6..7).unwrap();
+  let shown = ed.page().unwrap();
+  assert!(
+    shown.blocks.iter().all(|b| b.anchor.is_none()),
+    "both layers are hidden"
+  );
+  reopen_equal(&ed);
+  ed.undo().unwrap();
+  assert_eq!(ed.page().unwrap(), after);
+
+  let printout = block_of(&after, 6, &ed).id;
+  ed.select(vec![Item::Block(printout)]);
+  ed.delete_selection().unwrap();
+  assert!(ed.page().unwrap().blocks.iter().all(|b| b.anchor.is_none()));
+  ed.undo().unwrap();
+  ink_where_written(&mut ed, &[(60.0, at + 100.0), (200.0, at + 300.0), (200.0, at + 320.0)]);
+}
+
+/// Loose ink that only a lower layer could take, with a picture between: it gets a layer above the picture.
+#[test]
+fn loose_ink_over_a_picture_is_adopted_above_it() {
+  let mut ed = editor();
+  let doc = insert_v1(&mut ed);
+  let y = 30.0 + STEP;
+  draw(&mut ed, &[(60.0, y + 100.0), (100.0, y + 100.0)]);
+  picture(&mut ed, 150.0, y + 200.0);
+  ed.set_tool(Tool::Pen).unwrap();
+  // drawn beside the PDF, dragged onto the picture
+  draw(&mut ed, &[(900.0, y + 300.0), (940.0, y + 300.0)]);
+  let ink = ed.page().unwrap().blocks.last().unwrap().id;
+  ed.select(vec![Item::Block(ink)]);
+  ed.move_selection(-700.0, 0.0).unwrap();
+  ed.delete_pdf_pages(doc, 0..1).unwrap();
+  let page = ed.page().unwrap();
+  let strokes = |b: &Block| matches!(&b.content, BlockContent::Ink(i) if !i.strokes.is_empty());
+  let picture = page
+    .blocks
+    .iter()
+    .position(|b| matches!(b.content, BlockContent::Image(_)));
+  let inked: Vec<usize> = (0..page.blocks.len()).filter(|i| strokes(&page.blocks[*i])).collect();
+  assert_eq!(inked.len(), 2);
+  assert!(Some(inked[1]) > picture, "{inked:?}, picture {picture:?}");
+  assert_eq!(
+    annotations(&page, page_ref(&block_of(&page, 1, &ed))),
+    3,
+    "two strokes and the picture"
+  );
+  ink_where_written(&mut ed, &[(60.0, 130.0), (200.0, 330.0)]);
+}
+
+/// A PDF page inserted after the ink hides it like a picture, also for a stroke that starts beside it.
+#[test]
+fn ink_onto_a_later_pdf_page_goes_above_it() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (50.0, 10.0)]);
+  ed.insert_pdf(&one_page_pdf("Page"), Point::new(100.0, 30.0), PdfInsert::default())
+    .unwrap();
+  draw(&mut ed, &[(60.0, 300.0), (200.0, 300.0)]);
+  assert_eq!(order(&ed), [Some(1), None, Some(1)]);
+  draw(&mut ed, &[(10.0, 20.0), (50.0, 20.0)]);
+  assert_eq!(order(&ed), [Some(1), None, Some(2)]);
+  reopen_equal(&ed);
 }
 
 /// Draws a line from (`x`, `y`); the shells draw the new stroke at the origin the delta hands them, which must be
@@ -887,5 +1068,35 @@ fn a_snapped_stroke_goes_into_the_annotation_layer_it_started_on() {
   ed.redo().unwrap();
   ed.redo().unwrap();
   assert_eq!(annotations(&ed.page().unwrap(), first), 1);
+  reopen_equal(&ed);
+}
+
+/// Both undo steps of a held stroke on a picture stay in the layer above it.
+#[test]
+fn a_snapped_stroke_on_a_picture_goes_above_it() {
+  let mut ed = editor();
+  ed.insert_pdf(&one_page_pdf("Page"), Point::new(20.0, 30.0), PdfInsert::default())
+    .unwrap();
+  pen_line(&mut ed, 60.0, 100.0);
+  picture(&mut ed, 150.0, 200.0);
+  ed.set_tool(Tool::Pen).unwrap();
+  let at = |i: u32| Sample::new(180.0 + i as f32 * 4.0, 300.0 + (i % 2) as f32 * 0.4, i * 8);
+  ed.pointer_down(PointerKind::Pen, at(0)).unwrap();
+  for i in 1..40 {
+    ed.pointer_move(&[at(i)]).unwrap();
+  }
+  ed.pointer_rested(450).unwrap();
+  assert!(ed.snapped());
+  ed.pointer_up().unwrap();
+  let above = [None, Some(1), None, Some(1)];
+  assert_eq!(order(&ed), above, "the shape");
+  ed.undo().unwrap();
+  assert_eq!(order(&ed), above, "the drawn ink");
+  ed.undo().unwrap();
+  assert_eq!(order(&ed)[..3], above[..3]);
+  assert_ne!(order(&ed), above);
+  ed.redo().unwrap();
+  ed.redo().unwrap();
+  assert_eq!(order(&ed), above);
   reopen_equal(&ed);
 }

@@ -5444,7 +5444,7 @@ fn highlighter_on_a_picture_that_arrives_later() {
   let mut canvas = async_canvas(&gpu);
   canvas.set_page(d, q, &p, &nb, &store);
   let waiting = shot(&mut canvas);
-  // (150, 60) and (150, 150) are in the strokes above, (150, 100) in the one below; the box is 236 grey
+  // (100, 58) and (100, 148) are in the strokes above, (100, 98) in the one below; the box is 236 grey
   let (ink, low) = (px(&waiting, 100.0, 58.0), px(&waiting, 100.0, 98.0));
   assert!(ink[2] < 160 && ink[0] > 225, "ink on the box: {ink:?}");
   assert_eq!(low, [236; 3], "the box hides the ink below it");

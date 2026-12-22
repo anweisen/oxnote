@@ -3,11 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oxnote_core::{AssetId, BlockContent, BlockId, InkPoint, PdfPageRef, Rect, Stroke, StrokeId};
+use oxnote_core::{AssetId, BlockContent, BlockId, InkPoint, PdfPageRef, Point, Rect, Stroke, StrokeId};
 use oxnote_pdf::PageLines;
 use oxnote_store::Storage;
 
 use super::{Editor, EditorError, Tool};
+use crate::geom;
 use crate::hold::Finished;
 use crate::textline;
 
@@ -122,6 +123,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn pdf_source(&self, page: PdfPageRef) -> Option<(AssetId, u32)> {
     let doc = self.document(page.document)?;
     Some((doc.asset, doc.page(page.page)?.source_index))
+  }
+
+  /// Whether a picture above block `block` is at `p`.
+  pub(super) fn picture_above(&mut self, block: BlockId, p: Point) -> Result<bool, EditorError> {
+    let above = self.cache()?.order.iter().rev().take_while(|b| **b != block);
+    for id in above.copied().collect::<Vec<_>>() {
+      if matches!(self.loaded(id), Some(b) if matches!(b.block.content, BlockContent::Image(_)))
+        && self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p))
+      {
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
 
   /// The strokes that replace `stroke` on PDF page `page` shown by `block`, the first with its id; empty if it stays.

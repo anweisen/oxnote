@@ -190,15 +190,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       _ => geom::estimate(b, origin),
     })
   }
-
-  /// The ink block on `on` with `anchor` (a PDF page or a PDF page block), if any.
-  fn annotation_layer(&self, on: PageId, anchor: Anchor) -> Result<Option<BlockId>, EditorError> {
-    Ok(self.read_page(on)?.and_then(|data| layer_in(&data, anchor)))
-  }
 }
 
-/// The ink block of a page with `anchor`, if any.
-fn layer_in(data: &PageData, anchor: Anchor) -> Option<BlockId> {
+/// The ink blocks of a page with `anchor` (a PDF page or a PDF page block), in drawing order. There is more than one
+/// when ink went above a picture that lies over the first.
+fn layers_in(data: &PageData, anchor: Anchor) -> Vec<BlockId> {
   let mut layers: Vec<(&str, BlockId)> = data
     .blocks
     .iter()
@@ -206,7 +202,7 @@ fn layer_in(data: &PageData, anchor: Anchor) -> Option<BlockId> {
     .map(|(id, b)| (b.pos.as_str(), *id))
     .collect();
   layers.sort_unstable();
-  layers.first().map(|(_, id)| *id)
+  layers.into_iter().map(|(_, id)| id).collect()
 }
 
 /// A logical page anchor resolves to the first printout in drawing order.
@@ -256,9 +252,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(None)
   }
 
-  /// Stores a finished stroke (page coordinates) in the annotation layer of the PDF page `target` shows, creating
-  /// the layer on first use. A layer anchored to the PDF page resolves to the first block showing that page, so when
-  /// another block before `target` shows the same page (two printouts of one PDF), the layer is anchored to `target`.
+  /// Stores a finished stroke (page coordinates) in the topmost annotation layer of the PDF page `target` shows,
+  /// creating one on first use and above a picture that would hide the stroke. A layer anchored to the PDF page
+  /// resolves to the first block showing that page, so when another block before `target` shows the same page (two
+  /// printouts of one PDF), the layer is anchored to `target`.
   pub(super) fn add_annotation_stroke(
     &mut self,
     target: BlockId,
@@ -272,8 +269,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         Some(BlockContent::PdfPage(p)) if p.page == page_ref)
     });
     let anchor = printout_anchor(first, target, page_ref);
+    let top = self.read_page(page)?.and_then(|data| layers_in(&data, anchor).pop());
+    let layer = match top {
+      Some(id) if !self.hidden_in(id, &stroke)? => Some(id),
+      _ => None,
+    };
     let mut changes = Vec::new();
-    let (layer, last, origin) = match self.annotation_layer(page, anchor)? {
+    let (layer, last, origin) = match layer {
       Some(id) => (id, self.last_stroke(id)?, self.origin(id)?),
       None => {
         let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
@@ -709,7 +711,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         })
       };
       let loose = blocks.iter().filter(|b| b.anchor.is_none() && !hidden.contains(&b.id));
-      let mut layers: HashMap<BlockId, (BlockId, Option<StrokeId>)> = HashMap::new();
+      let at: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+      let mut layers: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+      // the layers made here, and the last stroke of every layer used
+      let mut made: HashMap<BlockId, BlockId> = HashMap::new();
+      let mut lasts: HashMap<BlockId, Option<StrokeId>> = HashMap::new();
       for block in loose {
         let id = block.id;
         let origin = page_origins.get(&id).copied().unwrap_or(Point::ZERO);
@@ -739,34 +745,50 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             let gone: HashSet<StrokeId> = moving.iter().map(|(s, ..)| s.id).collect();
             changes.extend(removals_of(id, ink, &gone));
             for (s, (target, anchor, page_origin)) in moving {
-              let (layer, last) = match layers.get(&target) {
-                Some(l) => *l,
-                None => match layer_in(data, anchor) {
-                  Some(l) => (l, last_stroke_in(data, l)),
-                  None => {
-                    let mut layer = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
-                    layer.anchor = Some(anchor);
-                    let lid = layer.id;
-                    changes.push(Change::Block {
-                      id: lid,
-                      page: on,
-                      from: None,
-                      to: Some(Arc::new(Placed {
-                        pos: self.top_key_on(on, keys)?,
-                        block: layer,
-                      })),
-                    });
-                    (lid, None)
-                  }
-                },
+              // the next layer above the ink, else the topmost one, unless what lies between would hide the ink there
+              let existing = layers.entry(target).or_insert_with(|| layers_in(data, anchor));
+              let above = existing.iter().find(|l| at[*l] > at[&id]).copied();
+              let layer = above.or_else(|| {
+                let top = *existing.last()?;
+                let mut ink = geom::painted(s)?;
+                ink.origin = Point::new(ink.origin.x + origin.x, ink.origin.y + origin.y);
+                let hidden = blocks[at[&top] + 1..at[&id]].iter().any(|b| {
+                  !hidden.contains(&b.id)
+                    && geom::hides_ink(&b.content)
+                    && (self.rect_in(on, data, &page_origins, b.id)).is_some_and(|r| geom::overlap(&r, &ink))
+                });
+                (!hidden).then_some(top)
+              });
+              let layer = match layer.or_else(|| made.get(&target).copied()) {
+                Some(l) => l,
+                None => {
+                  let mut layer = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+                  layer.anchor = Some(anchor);
+                  let lid = layer.id;
+                  changes.push(Change::Block {
+                    id: lid,
+                    page: on,
+                    from: None,
+                    to: Some(Arc::new(Placed {
+                      pos: self.top_key_on(on, keys)?,
+                      block: layer,
+                    })),
+                  });
+                  made.insert(target, lid);
+                  lid
+                }
               };
+              let last = lasts
+                .get(&layer)
+                .copied()
+                .unwrap_or_else(|| last_stroke_in(data, layer));
               let layer_origin = page_origins.get(&layer).copied().unwrap_or(page_origin);
               let mut moved = s.clone();
               moved
                 .points
                 .translate(origin.x - layer_origin.x, origin.y - layer_origin.y);
               moved.canonicalize();
-              layers.insert(target, (layer, Some(moved.id)));
+              lasts.insert(layer, Some(moved.id));
               changes.push(Change::Stroke {
                 block: layer,
                 id: moved.id,
