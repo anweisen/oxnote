@@ -331,6 +331,10 @@ impl State {
     Some(docs.base(block, content))
   }
 
+  pub(crate) fn same_text_base(&self, block: BlockId, base: &TextBase) -> bool {
+    self.text(block).is_some_and(|(docs, _)| docs.same_base(block, base))
+  }
+
   pub(crate) fn rebase_text(&self, block: BlockId, base: &TextBase, typed: &TextContent) -> Option<TextBase> {
     let (docs, content) = self.text(block)?;
     docs.rebase(block, content, base, typed)

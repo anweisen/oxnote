@@ -55,7 +55,7 @@ pub struct LocalInstallation {
   device_file: PathBuf,
   /// One folder per notebook; `None`: beside the snapshots, or in the temp folder without a cache location.
   lock_dir: Option<PathBuf>,
-  held: Option<(NotebookId, Uuid, WriterLock)>,
+  held: Option<(NotebookId, Uuid, PathBuf, WriterLock)>,
 }
 
 impl LocalInstallation {
@@ -96,7 +96,7 @@ impl LocalInstallation {
 
   fn holds(&self, notebook: NotebookId, device: Uuid) -> bool {
     let held = self.held.as_ref();
-    held.is_some_and(|(n, d, _)| (*n, *d) == (notebook, device))
+    held.is_some_and(|(n, d, _, _)| (*n, *d) == (notebook, device))
   }
 
   fn exclusive(&self) -> io::Result<File> {
@@ -179,7 +179,10 @@ impl Installation for LocalInstallation {
   }
 
   fn knows(&self, notebook: NotebookId, device: Uuid) -> bool {
-    self.record(notebook, device).is_file()
+    match &self.held {
+      Some((n, d, path, _)) if (*n, *d) == (notebook, device) => path.is_file(),
+      _ => self.record(notebook, device).is_file(),
+    }
   }
 
   fn lock(&mut self, notebook: NotebookId, device: Uuid) -> io::Result<Lock> {
@@ -190,7 +193,8 @@ impl Installation for LocalInstallation {
     let lock = WriterLock::acquire(&dir, device);
     match lock.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))? {
       Some(lock) => {
-        self.held = Some((notebook, device, lock));
+        let path = self.record(notebook, device);
+        self.held = Some((notebook, device, path, lock));
         Ok(Lock::Taken)
       }
       None => Ok(Lock::Busy),

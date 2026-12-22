@@ -1005,6 +1005,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       _ => None,
     });
     let updates = updates.collect();
+    // release our Arc to the store's TextDoc so apply mutates it in place; the error path recovers it if needed
+    if self.writing_text
+      && op.len() == 1
+      && self.text.as_ref().is_some_and(|t| {
+        t.base.as_ref().is_some_and(|b| {
+          cur.as_ref().is_some_and(|c| match &c.block.content {
+            BlockContent::Text(now) => b.content == *now && self.store().is_some_and(|s| s.same_text_base(id, b)),
+            _ => false,
+          })
+        })
+      })
+      && let Some(t) = &mut self.text
+    {
+      t.base = None;
+    }
     if let Err(e) = self.apply_ops(op) {
       if self.writing_text {
         self.failed_text = Some(FailedText {
@@ -2230,6 +2245,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }),
     };
     if cur != to {
+      let cur_stored = cur.is_some();
       self.writing_text = true;
       let written = self.commit(vec![Change::Block {
         id,
@@ -2241,8 +2257,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if let Err(e) = written {
         // it may have reached the log all the same: with it in the base, what was typed is merged once either way
         let updates = self.failed_text.as_ref().map_or(&[][..], |f| &f.updates);
+        let base = self.text.as_mut().and_then(|t| t.base.take());
+        let base = match base {
+          Some(base) => Some(base),
+          None if cur_stored => match &mut self.source {
+            Source::Store(s) => s.text_base(id).ok().flatten(),
+            _ => None,
+          },
+          None => None,
+        };
         if let Some(t) = &mut self.text {
-          t.base = Some(match t.base.take() {
+          t.base = Some(match base {
             Some(base) => base.with_updates(id, updates),
             None => TextBase::created(t.content.clone()),
           });

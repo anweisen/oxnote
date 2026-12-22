@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use oxnote_core::{NotebookId, PageId, SectionId};
-use oxnote_store::{Installation, Level, Lock, MemoryInstallation, MemoryStorage, OwnLog, Storage, Store, StoreError};
+use oxnote_store::{
+  FOLDER_FORMAT, Installation, Level, Lock, MemoryInstallation, MemoryStorage, OwnLog, Storage, Store, StoreError,
+};
 use uuid::Uuid;
 
 const S: SectionId = SectionId(Uuid::from_u128(10));
@@ -32,7 +34,7 @@ fn folder() -> MemoryStorage {
 
 fn folder_of(notebook: NotebookId) -> MemoryStorage {
   let mut storage = MemoryStorage::new();
-  let header = format!(r#"{{"format":1,"notebook":"{}"}}"#, notebook.0);
+  let header = format!(r#"{{"format":{FOLDER_FORMAT},"notebook":"{}"}}"#, notebook.0);
   storage.put("oxnote.json", header.into_bytes());
   storage
 }

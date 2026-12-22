@@ -18,12 +18,15 @@ Clones are implemented (2026-12-22, Task 2): each installation remembers per not
 a new device id before its next write when somebody else continued it, on desktop, CLI and web. A folder that lacks own
 operations, or holds an old torn line, leads to a new id for that copy only, instead of a pause; an own log that cannot
 be read still pauses. Text typed during a pause stays in the box, merges with what others write and is written when the
-pause ends. Opening 100k ops from disk @OPEN@, idle refresh @IDLE@, no file opened.
+pause ends. Opening 100k ops from disk 223 ms (base 227 ms, -1.9 %), idle refresh 15.9 us (base 15.1 us), no file
+opened.
 
 The review found lost and doubled text when writes failed or an edit itself triggered the switch; fixed with the first
 fix round (2026-12-22): what an edit makes the store read reaches the open text box and the page like a refresh, a new
 segment never continues somebody else's file, a failed write is neither lost nor doubled, and after a switch edits build
-only on what is in the folder. @RUNS@ Limits: spec, "What this cannot see". Open: re-review.
+only on what is in the folder. Extended random clone test (failing writes, torn lines, tiny segments, Taken locks, open
+typing): 1.56 M rounds (1.44 M before rebase + 119k after), 0 failures; all review seeds clean. Limits: spec, "What this
+cannot see". Open: re-review.
 
 Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
 `00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so

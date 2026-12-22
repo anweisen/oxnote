@@ -295,7 +295,8 @@ pub(crate) struct BlockText {
 #[derive(Clone, Debug)]
 pub struct TextBase {
   pub content: TextContent,
-  docs: TextDocs,
+  doc: Option<Arc<TextDoc>>,
+  generation: u32,
 }
 
 impl TextBase {
@@ -303,18 +304,36 @@ impl TextBase {
   pub fn created(content: TextContent) -> Self {
     Self {
       content,
-      docs: TextDocs::default(),
+      doc: None,
+      generation: 0,
     }
+  }
+
+  fn to_docs(&self, block: BlockId) -> TextDocs {
+    let mut docs = TextDocs::default();
+    if let Some(doc) = &self.doc {
+      docs.docs.insert(block, doc.clone());
+    }
+    if self.generation != 0 {
+      docs.generations.insert(block, self.generation);
+    }
+    docs
   }
 
   /// With `updates` in it, [`Op::TextUpdate`](crate::Op::TextUpdate)s of `block` that failed to be written. They may
   /// still have reached the log: merging adds them once either way.
   pub fn with_updates(mut self, block: BlockId, updates: &[Vec<u8>]) -> Self {
+    if updates.is_empty() {
+      return self;
+    }
+    let mut docs = self.to_docs(block);
     for update in updates {
-      if let Some(edited) = self.docs.apply(block, &self.content, update) {
+      if let Some(edited) = docs.apply(block, &self.content, update) {
         self.content = edited;
       }
     }
+    self.doc = docs.docs.remove(&block);
+    self.generation = docs.generations.get(&block).copied().unwrap_or(0);
     self
   }
 }
@@ -332,8 +351,19 @@ impl TextDocs {
   pub(crate) fn base(&self, block: BlockId, content: &TextContent) -> TextBase {
     TextBase {
       content: content.clone(),
-      docs: self.only(block),
+      doc: self.docs.get(&block).cloned(),
+      generation: self.generations.get(&block).copied().unwrap_or(0),
     }
+  }
+
+  /// Whether `base` holds the exact Yrs document and generation currently stored for `block`.
+  pub(crate) fn same_base(&self, block: BlockId, base: &TextBase) -> bool {
+    let same_doc = match (self.docs.get(&block), &base.doc) {
+      (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+      (None, None) => true,
+      _ => false,
+    };
+    same_doc && self.generations.get(&block).copied().unwrap_or(0) == base.generation
   }
 
   /// `typed`, an edit of `base`, merged with the text of `block`, now `content`. `None` if they cannot merge: other
@@ -345,12 +375,11 @@ impl TextDocs {
     base: &TextBase,
     typed: &TextContent,
   ) -> Option<TextBase> {
-    let generation = |docs: &Self| docs.generations.get(&block).copied().unwrap_or(0);
-    let current = generation(self);
-    if current != generation(&base.docs) {
+    let current = self.generations.get(&block).copied().unwrap_or(0);
+    if current != base.generation {
       return None;
     }
-    let mut ours = base.docs.clone();
+    let mut ours = base.to_docs(block);
     if let Some(update) = ours.update(block, &base.content, typed, random_client()) {
       ours.apply(block, &base.content, &update)?;
     } else if base.content != *typed {
@@ -365,7 +394,7 @@ impl TextDocs {
     for update in std::iter::once(&ours.state).chain(&ours.updates) {
       merged = docs.apply(block, &merged, update)?;
     }
-    Some(TextBase { content: merged, docs })
+    Some(docs.base(block, &merged))
   }
 
   pub fn is_empty(&self) -> bool {
@@ -464,14 +493,13 @@ impl TextDocs {
     new: &TextContent,
     client: u64,
   ) -> Vec<Vec<u8>> {
-    let generation = |docs: &Self| docs.generations.get(&block).copied().unwrap_or(0);
-    let current = generation(self);
-    if base.content == *now || current != generation(&base.docs) {
+    let current = self.generations.get(&block).copied().unwrap_or(0);
+    if base.content == *now || current != base.generation {
       return self.update(block, now, new, client).into_iter().collect();
     }
     let ahead = |whole: bool| {
       let (from, to) = (flatten(&base.content)?, flatten(new)?);
-      let saved = base.docs.docs.get(&block)?.saved();
+      let saved = base.doc.as_ref()?.saved();
       let doc = TextDoc::load(saved.clone(), current, Doc::with_client_id(client))?.doc;
       if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
         return None;
