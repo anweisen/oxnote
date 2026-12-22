@@ -498,7 +498,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// The tip a hovering pointer shows with `tool` selected (`None`: the hand): what it would do if it touched here, at
   /// half pressure. `None` where it draws nothing on the page: the text tool, the mouse with the hand, touch, ink or
-  /// eraser while edits are refused.
+  /// eraser in a read-only document. While edits are paused the host, which refuses the touch, shows no tip.
   pub fn hover_tip(&self, kind: PointerKind, tool: Option<Tool>) -> Option<Tip> {
     let tool = match kind {
       PointerKind::Touch => return None,

@@ -390,8 +390,46 @@ async function hoverChecks(browser, errors) {
 
   // the page stops drawing: the cursor comes back, whatever the frame on screen shows
   await is(true, "none", "the eraser end's tip");
+  const lost = await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    v.previewing = () => false;
+    window.dispatchEvent(new Event("oxnote-device-lost"));
+    delete v.previewing;
+    return document.getElementById("stage").style.cursor;
+  });
+  check(lost === "grab", `hover: a lost WebGPU device gives the cursor back at once (${lost})`);
+  await penAt("mouseMoved", x + 30, y, false);
+  await is(true, "none", "the pen's tip");
   await page.evaluate(() => document.getElementById("canvas").dispatchEvent(new Event("webglcontextlost")));
   await is(true, "grab", "a lost context gives the cursor back");
+  await page.close();
+}
+
+// a viewer that crashed outside a frame draws no more: the next move gives the cursor back (M18-3)
+async function hoverCrashCheck(browser, pointerType) {
+  const errors = [];
+  const page = await start(browser, errors);
+  await pickFolder(page, notebook);
+  const cursor = (move) =>
+    page.evaluate(
+      async ([pointerType, move]) => {
+        const stage = document.getElementById("stage");
+        const r = stage.getBoundingClientRect();
+        const at = { clientX: r.left + 300 + move, clientY: r.top + 300, bubbles: true };
+        stage.dispatchEvent(new PointerEvent("pointermove", { pointerType, ...at }));
+        await new Promise((done) => setTimeout(done, 100));
+        return stage.style.cursor;
+      },
+      [pointerType, move],
+    );
+  await page.evaluate(() => window.oxnote.setTool("marker"));
+  const before = await cursor(0);
+  await page.evaluate(() => window.oxnote.viewer().free());
+  const after = await cursor(5);
+  check(
+    before === "none" && after === "crosshair" && errors.length > 0,
+    `hover: a crashed viewer gives the cursor back to the ${pointerType} (${before} -> ${after}, ${errors[0]})`,
+  );
   await page.close();
 }
 
@@ -1071,6 +1109,7 @@ server.listen(0, async () => {
     await multi.close();
 
     await hoverChecks(browser, errors);
+    for (const pointerType of ["mouse", "pen"]) await hoverCrashCheck(browser, pointerType);
 
     // hold to snap (M18-1): a pen or finger held still sends nothing, and the page notices by itself. A crooked box
     // becomes a clean one while still held, lifting stores what was shown, undo gives the ink back, moving on keeps it

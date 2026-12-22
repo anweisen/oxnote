@@ -126,7 +126,12 @@ Status: implemented 2026-12-22, open until checked with a real pen on Windows.
   frame; the readback host (Linux, macOS) through a normal paint.
 - GPU time of a hover move against a pan frame (20,000 strokes, Intel iGPU, p50): 0.7 against 3.0 ms at 1920x1080, 1.1
   against 4.4 ms at 3840x2160. With readback the copy dominates both: 11 against 14 ms, 43 against 51 ms.
-- Windows and web hide the cursor exactly while the frame on screen has the tip. GPUI has no hidden cursor, so the
+- The mouse on Windows draws at most one hover frame per displayed frame (refresh rate of the monitor); a timer draws
+  the last position. A finger touching down removes the tip of a resting mouse, and no host shows one while edits are
+  paused. If a pen's leave is missed, the mouse takes over once the pen was silent for 200 ms and the mouse moved more
+  than 3 px from it.
+- Windows and web hide the cursor exactly while the frame on screen has the tip. A crashed web viewer or a lost WebGPU
+  device gives it back. GPUI has no hidden cursor, so the
   readback host shows a crosshair on the tip instead.
 
 Request (user, 2026-12-21): a hovering stylus shows a preview of the selected pen, including its thickness and

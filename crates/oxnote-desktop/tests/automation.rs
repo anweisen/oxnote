@@ -2438,6 +2438,36 @@ fn a_hovering_mouse_shows_its_tip() {
   assert_eq!(quit(app, c, &notebook), before + 1);
 }
 
+/// M18-3 review: no tip where a touch would be refused, here because this device's log is not downloaded.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn no_tip_while_edits_are_paused() {
+  let dir = TempDir::new("hover-paused");
+  let notebook = fixture_notebook(&dir);
+  let config = match cfg!(target_os = "macos") {
+    true => dir.join("home/Library/Application Support"),
+    false => dir.join("config"),
+  };
+  let device = Uuid::new_v4().to_string();
+  std::fs::create_dir_all(config.join("oxnote")).unwrap();
+  std::fs::write(config.join("oxnote").join("device-id"), &device).unwrap();
+  let own = notebook.join("log").join(device);
+  std::fs::create_dir_all(&own).unwrap();
+  let placeholder = own.join(".00000000.jsonl.icloud");
+  std::fs::write(&placeholder, "").unwrap();
+
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let canvas = state(&mut c)["canvas"].clone();
+  let at = |i: usize| canvas[i].as_f64().unwrap() as f32 + 150.0;
+  for tool in ["pen", "eraser", "lasso"] {
+    c.ok(json!({"cmd": "tool", "name": tool}));
+    hover(&mut c, (at(0), at(1)), Value::Null, tool);
+  }
+  std::fs::remove_file(&placeholder).unwrap();
+  hover(&mut c, (at(0), at(1)), "lasso", "edits go on");
+  stop(app, c);
+}
+
 /// M18-3: a mouse moving over the canvas does not disturb a pen stroke in progress, its hold timer or its shape.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]

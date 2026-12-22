@@ -61,6 +61,14 @@ function showCursor() {
   if ($("stage").style.cursor !== cursor) $("stage").style.cursor = cursor;
 }
 
+// a lost WebGPU device draws no more frames (the viewer says so)
+window.addEventListener("oxnote-device-lost", showCursor);
+// after a crash of the viewer every call fails, before a frame or a move could give the cursor back; after any other
+// error the next one hides it again
+for (const type of ["error", "unhandledrejection"]) {
+  window.addEventListener(type, () => ($("stage").style.cursor = toolCursor));
+}
+
 function draw() {
   let more;
   try {

@@ -33,8 +33,9 @@ use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-  ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-  MapWindowPoints, MonitorFromWindow, RGN_DIFF, ScreenToClient, SetWindowRgn,
+  ClientToScreen, CombineRgn, CreateRectRgn, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+  GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MapWindowPoints, MonitorFromWindow, RGN_DIFF,
+  ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -48,14 +49,17 @@ use windows::Win32::UI::Input::Pointer::{
   POINTER_PEN_INFO, POINTER_TOUCH_INFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 use super::touchpad::Touchpad;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
-use crate::hover::{Hover, from_pen_or_touch};
+use crate::hover::{self, Hover, Next, from_pen_or_touch};
 use crate::pen::{PenEvent, PenInput};
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
+
+/// `SetTimer` id: the mouse stopped after a move that was not drawn.
+const HOVER_TIMER: usize = 1;
 
 /// Field order is drop order: the surface and device go before the window they draw into.
 struct Surface {
@@ -78,7 +82,8 @@ impl Surface {
 }
 
 /// What the window procedure reaches: the surface (shared with the host, which holds it except during its own calls)
-/// and the pen queue.
+/// and the pen queue. Nothing here may stay borrowed across a call that can run other messages (`PeekMessageW`, creating
+/// or moving a window, Direct Manipulation): they come back to this window procedure, a paint or the teardown.
 struct Shared {
   surface: RefCell<Option<Surface>>,
   pen: Rc<PenInput>,
@@ -90,12 +95,16 @@ struct Shared {
   /// When the window procedure last drew the stroke in progress.
   wet_drawn: std::cell::Cell<Option<Instant>>,
   hover: Rc<Hover>,
-  /// When the window procedure last drew the hovering tip.
+  /// The pen last seen: its leave may come when Windows no longer knows the pointer.
+  pen_id: std::cell::Cell<Option<u32>>,
+  /// When a frame with the hovering tip was last drawn.
   hover_drawn: std::cell::Cell<Option<Instant>>,
+  /// Time between two frames of the display, and when it was read.
+  frame_time: std::cell::Cell<Option<(Duration, Instant)>>,
   /// The frame on screen shows the hovering tip: the cursor is hidden.
   previewing: std::cell::Cell<bool>,
   /// `None` where Windows has none: gestures then arrive as wheel messages.
-  touchpad: RefCell<Option<Touchpad>>,
+  touchpad: RefCell<Option<Rc<Touchpad>>>,
 }
 
 thread_local! {
@@ -119,7 +128,9 @@ impl Default for ChildWindowHost {
       pen_contact: Default::default(),
       wet_drawn: Default::default(),
       hover: Default::default(),
+      pen_id: Default::default(),
       hover_drawn: Default::default(),
+      frame_time: Default::default(),
       previewing: Default::default(),
       touchpad: Default::default(),
     });
@@ -152,8 +163,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
       }
       DM_POINTERHITTEST => {
-        let taken = (shared.touchpad.borrow().as_ref()).is_some_and(|t| t.hit_test((wparam.0 & 0xffff) as u32));
-        if taken {
+        let touchpad = shared.touchpad.borrow().clone();
+        if touchpad.is_some_and(|t| t.hit_test((wparam.0 & 0xffff) as u32)) {
           // stops a fling and wakes the app, which steps the gesture with every frame
           shared.pen.push(PenEvent::Contact);
         }
@@ -164,8 +175,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         return LRESULT(1);
       }
       WM_MOUSELEAVE => {
-        shared.hover.mouse(None);
+        shared.hover.mouse(None, Instant::now());
         show_hover(&shared, hwnd);
+      }
+      WM_TIMER if wparam.0 == HOVER_TIMER => {
+        let _ = unsafe { KillTimer(Some(hwnd), HOVER_TIMER) };
+        show_hover(&shared, hwnd);
+        return LRESULT(0);
       }
       WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
       | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
@@ -195,7 +211,8 @@ fn mouse_hover(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
   let held = wparam.0 & 0xffff & !0x04 != 0;
   let p = client_point(lparam);
   let hovers = msg == WM_MOUSEMOVE && !held && shared.inking.get().is_none();
-  shared.hover.mouse(hovers.then_some((p.x as f32, p.y as f32)));
+  let at = hovers.then_some((p.x as f32, p.y as f32));
+  shared.hover.mouse(at, Instant::now());
   if hovers {
     let mut track = TRACKMOUSEEVENT {
       cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -239,7 +256,10 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
   let id = (wparam.0 & 0xffff) as u32;
   let mut ty = POINTER_INPUT_TYPE::default();
   if unsafe { GetPointerType(id, &mut ty) }.is_err() {
-    return false;
+    if msg != WM_POINTERLEAVE || shared.pen_id.get() != Some(id) {
+      return false;
+    }
+    ty = PT_PEN;
   }
   if msg == WM_POINTERDOWN && matches!(ty, PT_PEN | PT_TOUCH) {
     shared.pen.push(PenEvent::Contact);
@@ -251,7 +271,14 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
       show_hover(shared, hwnd);
       taken
     }
-    PT_TOUCH => touch(shared, hwnd, msg, id),
+    PT_TOUCH => {
+      if msg == WM_POINTERDOWN {
+        shared.hover.finger_down();
+      }
+      let taken = touch(shared, hwnd, msg, id);
+      show_hover(shared, hwnd);
+      taken
+    }
     _ => false,
   }
 }
@@ -269,13 +296,14 @@ fn client_px(p: &POINTER_INFO, hwnd: HWND) -> (f32, f32) {
 fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
   if msg == WM_POINTERLEAVE {
-    shared.hover.point(None);
+    shared.hover.pen(None, Instant::now());
     pen.promoted(id, true);
     pen.router.borrow_mut().pen_leave();
     pen.set_switches(None);
     pen.show_kind(PointerKind::Pen);
     return false;
   }
+  shared.pen_id.set(Some(id));
   let mut latest = POINTER_PEN_INFO::default();
   if unsafe { GetPointerPenInfo(id, &mut latest) }.is_err() {
     return false;
@@ -289,7 +317,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   pen.show_kind(kind);
   let hovers = msg == WM_POINTERUPDATE && !flags.contains(POINTER_FLAG_INCONTACT) && shared.inking.get().is_none();
   let at = (hovers && !flags.contains(POINTER_FLAG_CANCELED)).then(|| (kind, client_px(&info, hwnd)));
-  shared.hover.point(at);
+  shared.hover.pen(at, Instant::now());
   if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
     return false;
   }
@@ -537,7 +565,8 @@ fn ink(
   true
 }
 
-/// Whether a newer pointer update already waits for this window.
+/// Whether a newer pointer update already waits for this window. Runs messages sent by other threads first, whatever
+/// their kind: nothing may be borrowed.
 fn more_samples(hwnd: HWND) -> bool {
   let mut msg = MSG::default();
   // SAFETY: `msg` outlives the call, which leaves the message in the queue
@@ -592,21 +621,55 @@ fn render_wet(shared: &Shared) {
 
 /// Draws the hovering tip, or the page without it, where the frame on screen differs; the page itself is reused.
 fn show_hover(shared: &Shared, hwnd: HWND) {
-  let wanted = shared.hover.preview();
-  let Some(view) = shared.pen.view() else { return };
-  let Ok(mut s) = shared.surface.try_borrow_mut() else {
-    return;
+  let stale = |s: &Surface| {
+    let wanted = shared.hover.preview();
+    s.canvas.preview() != wanted || shared.previewing.get() != wanted.is_some()
   };
-  let Some(s) = s.as_mut() else { return };
-  if s.canvas.preview() == wanted && shared.previewing.get() == wanted.is_some() {
-    return;
+  let draws = || {
+    let since = shared.hover_drawn.get().map(|t| t.elapsed());
+    match shared
+      .hover
+      .next(frame_time(shared, hwnd), since, || more_samples(hwnd))
+    {
+      Next::Draw => true,
+      Next::Newer => false,
+      // without a timer nothing would draw the last move
+      Next::After(wait) => unsafe { SetTimer(Some(hwnd), HOVER_TIMER, wait.as_millis() as u32 + 1, None) == 0 },
+    }
+  };
+  hover::show(&shared.surface, stale, draws, |s| {
+    if let Some(view) = shared.pen.view() {
+      present(shared, s, &view);
+    }
+  });
+}
+
+/// Time between two frames of the display `hwnd` is on, read again after a second: the window may have moved, the
+/// display changed its rate.
+fn frame_time(shared: &Shared, hwnd: HWND) -> Duration {
+  if let Some((time, read)) = shared.frame_time.get()
+    && read.elapsed() < Duration::from_secs(1)
+  {
+    return time;
   }
-  let since = shared.hover_drawn.get().map(|t| t.elapsed());
-  if wanted.is_some() && !crate::pen::draws_now(more_samples(hwnd), since) {
-    return;
-  }
-  shared.hover_drawn.set(Some(Instant::now()));
-  present(shared, s, &view);
+  let mut info = MONITORINFOEXW::default();
+  info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+  let mut mode = DEVMODEW {
+    dmSize: size_of::<DEVMODEW>() as u16,
+    ..Default::default()
+  };
+  // SAFETY: both structs outlive the calls and have their sizes set; the first field of `info` is the plain MONITORINFO
+  let known = unsafe {
+    GetMonitorInfoW(
+      MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+      (&raw mut info).cast(),
+    )
+    .as_bool()
+      && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+  };
+  let time = hover::frame_time(if known { mode.dmDisplayFrequency } else { 0 });
+  shared.frame_time.set(Some((time, Instant::now())));
+  time
 }
 
 /// Draws the page with the hovering tip on the whole surface and presents it; false when no frame could be had.
@@ -620,6 +683,9 @@ fn present(shared: &Shared, s: &mut Surface, view: &View) -> bool {
     }
   };
   let preview = shared.hover.preview();
+  if preview.is_some() {
+    shared.hover_drawn.set(Some(Instant::now()));
+  }
   s.canvas.set_preview(preview);
   let target = frame.texture.create_view(&Default::default());
   s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
@@ -678,8 +744,9 @@ fn monitor_size(hwnd: HWND) -> [i32; 2] {
 
 impl ChildWindowHost {
   fn teardown(&mut self) {
-    *self.shared.surface.borrow_mut() = None;
-    *self.shared.touchpad.borrow_mut() = None;
+    // taken out first: dropping them calls DXGI and COM, which may run other messages
+    drop(self.shared.surface.take());
+    drop(self.shared.touchpad.take());
     if let Some(hwnd) = self.hwnd.take() {
       hide_cursor(&self.shared, false);
       unsafe {
@@ -725,7 +792,7 @@ impl ChildWindowHost {
         )?
       };
       pen_switch::register(hwnd);
-      *self.shared.touchpad.borrow_mut() = Touchpad::new(hwnd).ok();
+      *self.shared.touchpad.borrow_mut() = Touchpad::new(hwnd).ok().map(Rc::new);
       self.hwnd = Some(hwnd);
       self.pos = rect;
       self.holes.clear();
@@ -842,9 +909,9 @@ impl Host for ChildWindowHost {
   }
 
   fn step_touchpad(&mut self) -> bool {
-    let (gesture, more) = match &*self.shared.touchpad.borrow() {
-      Some(t) => t.step(),
-      None => return false,
+    let touchpad = self.shared.touchpad.borrow().clone();
+    let Some((gesture, more)) = touchpad.map(|t| t.step()) else {
+      return false;
     };
     if let (Some(gesture), Some(hwnd)) = (gesture, self.hwnd) {
       let mut p = POINT::default();

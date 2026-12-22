@@ -1315,8 +1315,10 @@ impl Viewer {
   /// Tells the host what the pointers do now and how ink looks.
   fn sync_pen(&self) {
     let routed = !self.space && self.tool != Some(Tool::Text);
+    let paused = self.blank || sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
+    // no tip where a touch would be refused
     let tip = |kind| {
-      let doc = self.doc.as_ref().filter(|_| routed && !self.blank)?;
+      let doc = self.doc.as_ref().filter(|_| routed && !paused)?;
       doc.editor.hover_tip(kind, self.tool)
     };
     self.host.hover().set_tips(Tips {
@@ -1325,7 +1327,6 @@ impl Viewer {
       mouse: tip(PointerKind::Mouse).filter(|_| !self.ctrl),
     });
     let Some(pen) = self.host.pen_input() else { return };
-    let paused = self.blank || sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
     // no style: the window procedure draws no wet ink for a stroke the editor will refuse
     let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
       let ink = d.editor.pen_tool().ink()?;

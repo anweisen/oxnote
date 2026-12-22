@@ -193,7 +193,13 @@ impl Viewer {
       .map_err(js_err)?;
     let device_lost = Arc::new(AtomicBool::new(false));
     let lost = device_lost.clone();
-    device.set_device_lost_callback(move |_, _| lost.store(true, Ordering::Relaxed));
+    device.set_device_lost_callback(move |_, _| {
+      lost.store(true, Ordering::Relaxed);
+      // no frame may come any more: the page gives the cursor back now
+      if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new("oxnote-device-lost")) {
+        let _ = window.dispatch_event(&event);
+      }
+    });
     let config = surface
       .get_default_config(&adapter, w, h)
       .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?;

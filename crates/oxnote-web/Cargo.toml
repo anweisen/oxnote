@@ -33,7 +33,7 @@ oxnote-buildinfo.workspace = true
 wgpu = { workspace = true, features = ["webgl"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["HtmlCanvasElement", "Window", "Performance", "console"] }
+web-sys = { workspace = true, features = ["Event", "HtmlCanvasElement", "Window", "Performance", "console"] }
 
 [lints]
 workspace = true

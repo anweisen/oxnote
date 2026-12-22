@@ -1,11 +1,18 @@
 //! The hovering pointer whose tip the canvas shows. The app says what each pointer would do; whoever sees the pointer
 //! (the GPUI window, on Windows the canvas window procedure) says where it is; the host draws [`Hover::preview`].
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 use oxnote_canvas::Preview;
 use oxnote_core::Point;
 use oxnote_editor::{PointerKind, Tip};
+
+/// A pen in range that sent nothing for this long may have left without a word: the mouse can take over.
+const PEN_QUIET: Duration = Duration::from_millis(200);
+/// Pixels the mouse is away from such a pen when it moved by itself: Windows also repeats the cursor's place, where the
+/// pen left it, as a mouse move.
+const MOUSE_MOVED: f32 = 3.0;
 
 /// The tip of each pointer where it would do something on the page.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -22,8 +29,25 @@ pub struct Hover {
   at: Cell<Option<(PointerKind, (f32, f32))>>,
   /// The window lost the focus. Not "has it": some window managers never say that it came.
   inactive: Cell<bool>,
+  /// The last sample of the pen the window procedure saw.
+  pen_at: Cell<Option<Instant>>,
 }
 
+/// When to draw a hover frame that the screen lacks.
+#[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Next {
+  Draw,
+  /// The display shows no other frame before that: ask again then, for a pointer that has stopped by now.
+  After(Duration),
+  /// A newer sample waits, which asks again.
+  Newer,
+}
+
+#[cfg_attr(
+  not(windows),
+  allow(dead_code, reason = "the Windows host sees mouse and pen itself")
+)]
 impl Hover {
   pub fn set_tips(&self, tips: Tips) {
     self.tips.set(tips);
@@ -34,15 +58,54 @@ impl Hover {
     self.at.set(at);
   }
 
-  /// The mouse moved over the canvas: a hovering pen, which moves it along, goes first.
-  #[cfg_attr(
-    not(windows),
-    allow(dead_code, reason = "the Windows host sees mouse and pen itself")
-  )]
-  pub fn mouse(&self, at: Option<(f32, f32)>) {
-    if !matches!(self.at.get(), Some((PointerKind::Pen | PointerKind::Eraser, _))) {
-      self.at.set(at.map(|at| (PointerKind::Mouse, at)));
+  /// The window procedure saw a pen hover at these canvas pixels; `None` when it touched or left.
+  pub fn pen(&self, at: Option<(PointerKind, (f32, f32))>, now: Instant) {
+    self.at.set(at);
+    self.pen_at.set(Some(now));
+  }
+
+  /// A finger touched: the mouse, which does not move with it, no longer shows where something is drawn. A pen in
+  /// range stays, the finger may be the palm beside it.
+  pub fn finger_down(&self) {
+    if self.by_mouse() {
+      self.at.set(None);
     }
+  }
+
+  fn by_mouse(&self) -> bool {
+    matches!(self.at.get(), Some((PointerKind::Mouse, _)))
+  }
+
+  /// When to draw [`Hover::preview`], which the frame on screen lacks: the last frame with a tip was `since` ago, the
+  /// display shows one every `frame`, `more` says whether newer pen samples wait. A pen is drawn like its ink, the
+  /// mouse, which may send a thousand moves a second, once per displayed frame.
+  pub fn next(&self, frame: Duration, since: Option<Duration>, more: impl FnOnce() -> bool) -> Next {
+    if self.preview().is_none() {
+      return Next::Draw;
+    }
+    if self.by_mouse() {
+      return match since.and_then(|s| frame.checked_sub(s)) {
+        Some(wait) if !wait.is_zero() => Next::After(wait),
+        _ => Next::Draw,
+      };
+    }
+    match crate::pen::draws_now(more(), since) {
+      true => Next::Draw,
+      false => Next::Newer,
+    }
+  }
+
+  /// The mouse itself hovers at these canvas pixels; `None` when it was pressed or left. A hovering pen, which moves it
+  /// along, goes first, unless it seems to be gone: its leave may have been missed.
+  pub fn mouse(&self, at: Option<(f32, f32)>, now: Instant) {
+    if let Some((PointerKind::Pen | PointerKind::Eraser, pen)) = self.at.get() {
+      let quiet = self.pen_at.get().is_none_or(|t| now.duration_since(t) >= PEN_QUIET);
+      let moved = at.is_none_or(|at| (at.0 - pen.0).hypot(at.1 - pen.1) > MOUSE_MOVED);
+      if !(quiet && moved) {
+        return;
+      }
+    }
+    self.at.set(at.map(|at| (PointerKind::Mouse, at)));
   }
 
   pub fn set_active(&self, active: bool) {
@@ -64,6 +127,33 @@ impl Hover {
       at: Point::new(x, y),
     })
   }
+}
+
+/// Presents a canvas whose frame on screen is `stale`, once `draws` agrees. `draws` may ask Windows for waiting input,
+/// which first runs messages sent by other threads, and those may paint or close the canvas: it is not borrowed then
+/// and looked at again afterwards.
+#[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+pub fn show<S>(
+  surface: &RefCell<Option<S>>,
+  stale: impl Fn(&S) -> bool,
+  draws: impl FnOnce() -> bool,
+  present: impl FnOnce(&mut S),
+) {
+  let stale = || surface.try_borrow().is_ok_and(|s| s.as_ref().is_some_and(&stale));
+  if stale()
+    && draws()
+    && stale()
+    && let Ok(mut s) = surface.try_borrow_mut()
+    && let Some(s) = s.as_mut()
+  {
+    present(s);
+  }
+}
+
+/// Time between two frames of a display at `hz`; Windows says 0 or 1 where it does not know.
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows host"))]
+pub fn frame_time(hz: u32) -> Duration {
+  Duration::from_secs(1) / if hz > 1 { hz } else { 60 }
 }
 
 /// Whether `GetMessageExtraInfo` says that Windows made this mouse message from a pen or a finger.
@@ -113,15 +203,185 @@ mod tests {
       eraser: None,
     });
     let tip = |hover: &Hover| hover.preview().map(|p| p.tip);
-    hover.point(Some((PointerKind::Pen, (3.0, 4.0))));
-    hover.mouse(Some((3.0, 4.0)));
-    hover.mouse(None);
+    let now = Instant::now();
+    hover.pen(Some((PointerKind::Pen, (3.0, 4.0))), now);
+    hover.mouse(Some((3.0, 4.0)), now);
+    hover.mouse(None, now);
     assert_eq!(tip(&hover), Some(Tip::Lasso));
-    hover.point(None);
-    hover.mouse(Some((3.0, 4.0)));
+    hover.pen(None, now);
+    hover.mouse(Some((3.0, 4.0)), now);
     assert_eq!(tip(&hover), Some(Tip::Eraser { radius: 1.0 }));
-    hover.mouse(None);
+    hover.mouse(None, now);
     assert_eq!(tip(&hover), None);
+  }
+
+  /// A mouse with a lasso, a pen with an eraser, and a pen that hovered at (50, 50) at the returned time.
+  fn pen_and_mouse() -> (Hover, Instant) {
+    let hover = Hover::default();
+    hover.set_tips(Tips {
+      pen: Some(Tip::Eraser { radius: 1.0 }),
+      eraser: None,
+      mouse: Some(Tip::Lasso),
+    });
+    let now = Instant::now();
+    hover.pen(Some((PointerKind::Pen, (50.0, 50.0))), now);
+    (hover, now)
+  }
+
+  #[test]
+  fn a_missed_pen_leave_does_not_lock_out_the_mouse() {
+    let ms = Duration::from_millis;
+    let shown = |hover: &Hover| hover.preview().map(|p| (p.tip, p.at.x));
+    let pen = Some((Tip::Eraser { radius: 1.0 }, 50.0));
+
+    let (hover, t) = pen_and_mouse();
+    hover.mouse(Some((90.0, 50.0)), t + ms(20));
+    assert_eq!(shown(&hover), pen, "a pen in range sends more than that");
+    hover.mouse(Some((51.0, 50.0)), t + ms(5000));
+    assert_eq!(
+      shown(&hover),
+      pen,
+      "Windows repeats the cursor's place under a resting pen"
+    );
+    hover.mouse(Some((58.0, 50.0)), t + ms(5000));
+    assert_eq!(shown(&hover), Some((Tip::Lasso, 58.0)), "a mouse that moves takes over");
+    hover.pen(Some((PointerKind::Pen, (50.0, 50.0))), t + ms(5001));
+    assert_eq!(shown(&hover), pen, "until the pen is back");
+
+    // pressed, or gone from the canvas
+    let (hover, t) = pen_and_mouse();
+    hover.mouse(None, t + ms(20));
+    assert_eq!(shown(&hover), pen);
+    hover.mouse(None, t + ms(5000));
+    assert_eq!(shown(&hover), None);
+  }
+
+  #[test]
+  fn a_finger_takes_the_tip_of_a_resting_mouse_but_not_of_the_pen() {
+    let (hover, now) = pen_and_mouse();
+    hover.finger_down();
+    assert!(hover.preview().is_some(), "a palm beside the hovering pen");
+    hover.pen(None, now);
+    hover.mouse(Some((3.0, 4.0)), now);
+    assert!(hover.preview().is_some());
+    hover.finger_down();
+    assert_eq!(hover.preview(), None);
+  }
+
+  /// Runs `moves` (ms, x) of the mouse on a display of `hz` where a frame takes `cost` ms; Windows timers come up to
+  /// 16 ms late. The frames drawn: when, and where the tip was.
+  fn mouse_frames(moves: &[(f64, f32)], hz: u32, cost: f64) -> Vec<(f64, f32)> {
+    let hover = Hover::default();
+    hover.set_tips(Tips {
+      mouse: Some(Tip::Lasso),
+      ..Tips::default()
+    });
+    let start = Instant::now();
+    let mut frames: Vec<(f64, f32)> = Vec::new();
+    let (mut now, mut timer) = (0.0f64, None::<f64>);
+    let mut ask = |now: &mut f64, timer: &mut Option<f64>| {
+      let x = hover.preview().unwrap().at.x;
+      if frames.last().is_some_and(|f| f.1 == x) {
+        return;
+      }
+      let since = frames.last().map(|f| Duration::from_secs_f64((*now - f.0) / 1000.0));
+      match hover.next(frame_time(hz), since, || false) {
+        Next::Draw => {
+          frames.push((*now, x));
+          *now += cost;
+        }
+        Next::After(wait) => *timer = Some(*now + wait.as_secs_f64() * 1000.0 + 16.0),
+        Next::Newer => panic!("no pen here"),
+      }
+    };
+    for &(at, x) in moves {
+      while let Some(due) = timer.filter(|t| *t <= at) {
+        timer = None;
+        now = now.max(due);
+        ask(&mut now, &mut timer);
+      }
+      now = now.max(at);
+      hover.mouse(Some((x, 0.0)), start + Duration::from_secs_f64(now / 1000.0));
+      ask(&mut now, &mut timer);
+    }
+    while let Some(due) = timer.take() {
+      now = now.max(due);
+      ask(&mut now, &mut timer);
+    }
+    frames
+  }
+
+  #[test]
+  fn a_fast_mouse_draws_no_more_frames_than_the_display_shows() {
+    // 1000 moves a second, for a second
+    let moves: Vec<_> = (0..1000).map(|i| (f64::from(i), i as f32)).collect();
+    for (hz, cost) in [(60, 0.3), (60, 1.2), (144, 1.2), (240, 0.3)] {
+      let frames = mouse_frames(&moves, hz, cost);
+      let n = frames.len();
+      assert!(n <= hz as usize + 2, "{n} frames at {hz} Hz");
+      assert!(n >= hz as usize * 3 / 4, "follows the mouse: {n} frames at {hz} Hz");
+      assert_eq!(frames.last().unwrap().1, 999.0, "the last position");
+      assert!(frames.last().unwrap().0 < 1050.0);
+    }
+    // slower than the display: each at once
+    let slow: Vec<_> = (0..10).map(|i| (f64::from(i) * 20.0, i as f32)).collect();
+    assert_eq!(mouse_frames(&slow, 60, 1.0), slow);
+  }
+
+  #[test]
+  fn hiding_the_tip_never_waits() {
+    let hover = Hover::default();
+    assert_eq!(hover.next(frame_time(60), Some(Duration::ZERO), || true), Next::Draw);
+    let (hover, _) = pen_and_mouse();
+    assert_eq!(hover.next(frame_time(60), Some(Duration::ZERO), || true), Next::Newer);
+    assert_eq!(
+      hover.next(frame_time(60), Some(Duration::ZERO), || false),
+      Next::Draw,
+      "the pen's last sample is drawn at once"
+    );
+  }
+
+  #[test]
+  fn an_unknown_refresh_rate_counts_as_60_hz() {
+    // Windows says 0 or 1 for "the hardware's default"
+    assert_eq!([0, 1].map(frame_time), [frame_time(60); 2]);
+    assert_eq!(frame_time(250), Duration::from_millis(4));
+  }
+
+  /// M18-3 review: asking for waiting input runs the window's other messages, which may draw or close the canvas.
+  #[test]
+  fn nothing_is_borrowed_while_other_messages_run() {
+    let presented = Cell::new(0);
+    let show = |canvas: &RefCell<Option<i32>>, meanwhile: &dyn Fn()| {
+      let draws = || {
+        meanwhile();
+        true
+      };
+      show(
+        canvas,
+        |shown| *shown != 1,
+        draws,
+        |shown| {
+          *shown = 1;
+          presented.set(presented.get() + 1);
+        },
+      );
+    };
+    let canvas = RefCell::new(Some(0));
+    show(&canvas, &|| {
+      assert!(canvas.try_borrow_mut().is_ok(), "the canvas is borrowed")
+    });
+    assert_eq!((presented.get(), *canvas.borrow()), (1, Some(1)));
+    show(&canvas, &|| panic!("nothing to draw, nothing to ask"));
+
+    // painted meanwhile, or closed
+    for now in [Some(1), None] {
+      canvas.replace(Some(0));
+      show(&canvas, &|| {
+        canvas.replace(now);
+      });
+      assert_eq!((presented.get(), *canvas.borrow()), (1, now));
+    }
   }
 
   #[test]
