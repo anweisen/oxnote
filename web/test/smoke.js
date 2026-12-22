@@ -202,6 +202,34 @@ async function start(browser, errors, query = "") {
   return page;
 }
 
+// share of the canvas that is blank when the browser paints, for each of `steps` window sizes: an observer added after
+// the page's own runs once that has handled the new size, still before the paint
+async function blankWhileResizing(page, steps) {
+  await page.evaluate(() => {
+    const canvas = document.getElementById("canvas");
+    window.__blank = [];
+    window.__sizes = new ResizeObserver(() => {
+      const c = document.createElement("canvas");
+      [c.width, c.height] = [64, 64];
+      const ctx = c.getContext("2d");
+      ctx.drawImage(canvas, 0, 0, 64, 64);
+      const d = ctx.getImageData(0, 0, 64, 64).data;
+      let blank = 0;
+      for (let i = 3; i < d.length; i += 4) blank += d[i] < 255;
+      window.__blank.push(blank / 4096);
+    });
+    window.__sizes.observe(document.getElementById("stage"));
+  });
+  const { width, height } = page.viewportSize();
+  for (let i = 1; i <= steps; i++) {
+    await page.setViewportSize({ width: width - i * 9, height: height - i * 5 });
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  }
+  await page.setViewportSize({ width, height });
+  // the first call comes from observing, not from a new size
+  return page.evaluate(() => (window.__sizes.disconnect(), window.__blank.slice(1)));
+}
+
 // ctrl + wheel at a share (fx, fy) of the canvas, as a user zooms
 async function wheelZoom(page, fx, fy, deltaY) {
   const box = await page.locator("#canvas").boundingBox();
@@ -317,6 +345,12 @@ server.listen(0, async () => {
     check(/pages/.test(await page.textContent("#status")), "notebook folder opens");
     const startZoom = await page.evaluate(() => window.oxnote.viewer().zoom());
     check(startZoom === 1, `a page opens at 100 % like OneNote, not fitted to the width (zoom ${startZoom})`);
+
+    const blankShares = await blankWhileResizing(page, 8);
+    check(
+      blankShares.length >= 8 && Math.max(...blankShares) === 0,
+      `the page stays drawn while the window is resized (blank shares ${blankShares.map((b) => b.toFixed(2)).join(" ")})`,
+    );
 
     // PDF tiles come from the worker, and the PDF page looks as with inline tiles
     check((await page.evaluate(() => window.oxnote.pdfMode())) === "worker", "PDF tiles render in a worker");

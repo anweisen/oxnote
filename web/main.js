@@ -48,11 +48,15 @@ function redraw() {
   pending = true;
   requestAnimationFrame(() => {
     pending = false;
-    const more = viewer.frame();
-    if (worker) sendTiles();
-    fetchAssets();
-    if (more) redraw();
+    draw();
   });
+}
+
+function draw() {
+  const more = viewer.frame();
+  if (worker) sendTiles();
+  fetchAssets();
+  if (more) redraw();
 }
 
 // reads the assets the viewer asked for and hands them over; another notebook opened meanwhile gets nothing of it
@@ -697,7 +701,8 @@ function input() {
     if (!viewer) return;
     const dpr = size();
     viewer.resize(canvas.width, canvas.height, dpr);
-    redraw();
+    // a new size clears the canvas: drawn here, before the browser paints, or it shows blank until the next frame
+    draw();
   }).observe(stage);
 }
 
