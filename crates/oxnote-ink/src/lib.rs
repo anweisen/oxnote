@@ -7,6 +7,7 @@ pub mod curve;
 pub mod hit;
 pub mod index;
 pub mod sample;
+pub mod shape;
 pub mod style;
 
 pub use builder::{Smoothing, StrokeBuilder, THIN_TOLERANCE, WetStroke, thin};

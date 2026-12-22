@@ -1,6 +1,6 @@
 # M18 Pen UX
 
-Status: open (formalized 2026-12-21, not started). Runs after M10-6 (pen always writes) and M16-2 (width presets),
+Status: in progress (formalized 2026-12-21; M18-1 started 2026-12-22). Runs after M10-6 (pen always writes) and M16-2 (width presets),
 since all three items read the selected tool's width and colour.
 
 Spec: none.
@@ -21,7 +21,12 @@ Shared rules for M18-1 and M18-2:
 
 ### M18-1 Hold to straighten: shape snapping beyond lines, rectangles and circles
 
-Status: open.
+Status: fitting done, trigger open (2026-12-22). `oxnote_ink::shape::fit` turns a held stroke into lines, arcs and
+cubics by the rules below, `Shape::points` into stroke points for `fit_to_curve: false`. At most 0.41 ms for 2,000
+points in release. Trigger, preview, undo and the golden test are left. All tolerances are guesses from
+synthetic strokes, listed at the top of `crates/oxnote-ink/src/shape.rs`, to tune on the real pen. Letters that are
+plain shapes (c, l, o, s, v) fit too, so they stay ink only as long as the pen is not held. Parts are cut at corners
+only: a line that runs smoothly into an arc (a U) is not split there.
 
 Request (user, 2026-12-21): drawing a line or shape and briefly holding the pen still snaps it to clean geometry,
 as in OneNote and GoodNotes. oxnote should do more than those apps by also correcting freehand shapes, not just
