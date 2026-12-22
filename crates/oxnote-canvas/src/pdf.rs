@@ -61,6 +61,8 @@ pub struct PdfSlot {
   pub index: u32,
   /// The PDF page's own size in points; the block may show it scaled.
   pub pdf_size: Size,
+  /// Instances of `Scene::highlighter` from blocks below the page, which it hides.
+  pub highlighter_below: u32,
 }
 
 pub fn bucket_for(px_per_pt: f32) -> i32 {
@@ -351,6 +353,7 @@ mod tests {
       asset: AssetId::new(),
       index: 3,
       pdf_size: Size::new(595.0, 842.0),
+      highlighter_below: 0,
     }
   }
 

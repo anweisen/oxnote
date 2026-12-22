@@ -77,6 +77,8 @@ pub struct Renderer {
   composite: wgpu::RenderPipeline,
   /// The highlighter layer over a PDF page, whose tiles are opaque.
   multiply: wgpu::RenderPipeline,
+  /// Empties the highlighter layer where a PDF page hides it.
+  clear: wgpu::RenderPipeline,
   composite_layout: wgpu::BindGroupLayout,
   /// Copies the page cache to the target: `composite.wgsl` without blending.
   blit: wgpu::RenderPipeline,
@@ -662,6 +664,15 @@ impl Renderer {
         alpha: times,
       }),
     );
+    let clear = pipeline(
+      device,
+      "oxnote highlighter below pdf",
+      &[],
+      &shader(device, "oxnote clear", include_str!("shaders/clear.wgsl")),
+      &[],
+      HIGHLIGHTER_FORMAT,
+      None,
+    );
     let blit = pipeline(
       device,
       "oxnote page cache",
@@ -735,6 +746,7 @@ impl Renderer {
       sampler,
       composite,
       multiply,
+      clear,
       composite_layout,
       blit,
       cache: None,
@@ -1484,9 +1496,9 @@ impl Renderer {
     // a frame with coarse ink in place of a missing tile changes when the tile arrives
     let pdf_missing = pdf_missing || self.ink_missing;
     let key = (*view, self.generation);
-    // the wet highlighter goes into the highlighter layer, below the page's ink
-    let wet_highlighter = self.overlay.wet_highlighter.len > 0;
-    let hit = !wet_highlighter
+    // the wet highlighter goes into the highlighter layer, below the page's ink; the lifted one does over a PDF page
+    let live_highlighter = self.overlay.wet_highlighter.len > 0 || self.lifted_over_pdf(scene, view);
+    let hit = !live_highlighter
       && !pdf_missing
       && self
         .cache
@@ -1499,11 +1511,14 @@ impl Renderer {
       let cache = self.cache(device, size);
       self.render_page(device, queue, &mut encoder, &cache, view, scene, fonts, pdf, images);
       self.page_renders += 1;
-      self.cache.as_mut().expect("page cache").key = (!wet_highlighter && !pdf_missing).then_some(key);
+      self.cache.as_mut().expect("page cache").key = (!live_highlighter && !pdf_missing).then_some(key);
     }
     let mark = self.preview.map(|p| p.mark(view));
     self.mark.write(device, queue, mark.as_slice());
-    let lifted_hl = scene.is_some() && self.page.is_some() && self.overlay.lifted_highlighter.len > 0;
+    let lifted_hl = scene.is_some()
+      && self.page.is_some()
+      && self.overlay.lifted_highlighter.len > 0
+      && !self.lifted_over_pdf(scene, view);
     if lifted_hl {
       // lifted highlighters float in the overlay pass so dragging a selection with highlighters keeps the page cache
       let layer = self.layer(device, size);
@@ -1575,6 +1590,12 @@ impl Renderer {
     if !hit {
       self.atlas.trim();
     }
+  }
+
+  /// Whether lifted highlighter ink has to be multiplied over a PDF page in `view`, so it is drawn with the page.
+  fn lifted_over_pdf(&self, scene: Option<&Scene>, view: &View) -> bool {
+    self.overlay.lifted_highlighter.len > 0
+      && scene.is_some_and(|s| s.pdf.iter().any(|p| pixel_rect(view, p.rect).is_some()))
   }
 
   /// Everything below the overlays into `target`: background, highlighter layer, then the page's commands with
@@ -1675,7 +1696,9 @@ impl Renderer {
       }
     }
     let page = self.page.as_ref().filter(|_| scene.is_some());
-    let has_highlighter = page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter());
+    let lifted_over_pdf = self.lifted_over_pdf(scene, view);
+    let has_highlighter =
+      page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter() || lifted_over_pdf);
     if has_highlighter {
       let layer = self.layer(device, size);
       let page = self.page.as_ref().expect("page");
@@ -1699,10 +1722,27 @@ impl Renderer {
       pass.set_bind_group(0, &self.uniform_group, &[]);
       if let Some(shapes) = &page.highlighter {
         pass.set_vertex_buffer(0, shapes.slice(..));
-        pass.draw(0..6, 0..page.highlighter_len);
+        let mut drawn = 0;
+        for p in scene.iter().flat_map(|s| &s.pdf).filter(|p| p.highlighter_below > 0) {
+          let Some([x, y, w, h]) = pixel_rect(view, p.rect) else {
+            continue;
+          };
+          pass.draw(0..6, drawn..p.highlighter_below);
+          drawn = p.highlighter_below;
+          pass.set_scissor_rect(x, y, w, h);
+          pass.set_pipeline(&self.clear);
+          pass.draw(0..3, 0..1);
+          pass.set_scissor_rect(0, 0, size.0, size.1);
+          pass.set_pipeline(&self.highlighter);
+        }
+        pass.draw(0..6, drawn..page.highlighter_len);
       }
       self.overlay.delta_highlighter.draw(&mut pass);
       self.overlay.wet_highlighter.draw(&mut pass);
+      if lifted_over_pdf {
+        pass.set_bind_group(0, &self.lift_group, &[]);
+        self.overlay.lifted_highlighter.draw(&mut pass);
+      }
     }
     let page_color = page_background.and_then(|b| b.color).unwrap_or(view.background);
     let bg = [page_color.r, page_color.g, page_color.b].map(|c| {

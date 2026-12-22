@@ -790,6 +790,7 @@ impl Builder<'_> {
           asset: doc.asset,
           index,
           pdf_size: doc.page(p.page.page).and_then(|pg| pg.size).unwrap_or(size),
+          highlighter_below: self.scene.highlighter.len() as u32,
         });
         let slot = |b: &mut Self| {
           if let Some(t) = tiles {

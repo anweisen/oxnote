@@ -96,14 +96,21 @@ strokes.
   as thinning loses a stroke that goes back along a straight line.
 - Round caps: the ends are inset by the radius, so the highlight ends at the glyph edge and the corners of the first
   and last glyph stay uncovered. A mark narrower than high is one vertical stroke.
+- A stroke over two table cells or columns stays as drawn. The rules for this, for thick strokes between lines and for
+  undo after changes on another device are in the spec.
 - Lines are read only while the highlighter is chosen, for at most 16 pages in view, and kept up to 4 MiB (least
-  recently used out first). A replaced PDF is another asset, so its lines are read anew. Desktop: background executor.
-  Web: the PDF worker. A page cannot be read in slices, so without a worker (`?pdf=inline`) strokes stay as drawn.
+  recently used out first, pages in view stay even above it). A replaced PDF is another asset, so its lines are read
+  anew. Desktop: background executor. Web: the PDF worker. A page cannot be read in slices, so without a worker
+  (`?pdf=inline`) strokes stay as drawn.
 - Release build: lift on a page of 10,000 glyphs p50 0.03 ms for one line, 0.06 ms for 12 lines, at most 0.44 ms; its
   lines take 17 ms to read and 81 KiB. 1000 lecture pages: p50 1.1 ms a page, 24 MB if all were kept; asking which pages
   are wanted takes 0.11 ms a frame.
 - Highlighter ink on a PDF page was hidden: the highlighter layer was drawn first and the opaque PDF tiles over it. The
   layer is now multiplied over each PDF page, which keeps black text black. Images still cover highlighter ink.
+- Pan frames at 1920x1080 on an Intel iGPU, 40 strokes on each PDF page (`--example bench -- --pdf-highlighter`, median
+  of 12 runs, with and without the multiply pass): 100 % zoom p50 1.18 and 1.19 ms, p95 1.35 and 1.41 ms; 50 % zoom p50
+  1.08 and 1.10 ms, p95 1.37 and 1.25 ms: no difference above the noise. Dragging highlighter ink with a PDF page in
+  view now draws the page for every move, so that it looks as before: p50 1.09 instead of 0.57 ms.
 
 Request (user, 2026-12-21): a highlighter drawn over PDF text snaps to the text line and takes the text's height.
 It still counts when the pen drifts off the line, but it must not produce false positives. The user asked how

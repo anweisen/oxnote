@@ -4489,3 +4489,115 @@ fn highlighter_on_pdf_text() {
   assert!((yellow(end(1) - 0.5), yellow(end(1) + 0.5)) == (true, false));
   assert!((yellow(20.0 + 0.5), yellow(20.0 - 0.5)) == (true, false));
 }
+
+/// A PDF page hides highlighter ink of the blocks below it, as it hides everything else there, and shows what is above
+/// it, also where two PDF pages overlap.
+#[test]
+fn a_pdf_page_hides_the_highlighter_ink_below_it() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, p, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let highlight = |y: f32| {
+    let s = stroke(
+      InkTool::Highlighter,
+      Color::rgb(255, 230, 0),
+      12.0,
+      wave(80.0, y, 20, false),
+    );
+    Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![s] }))
+  };
+  let (below, between, above) = (highlight(40.0), highlight(100.0), highlight(160.0));
+  // x 10 to 160 and x 100 to 250, both y 10 to 222
+  let (first, mut second) = (p.blocks[0].clone(), p.blocks[0].clone());
+  second.id = oxnote_core::BlockId::new();
+  second.position.x = 100.0;
+  let size = (400, 300);
+  let v = view(size, 1.0, Point::ZERO);
+  let render = |blocks: &[&Block]| {
+    let mut canvas = plain_canvas(&gpu);
+    let blocks = blocks.iter().map(|b| (*b).clone()).collect();
+    canvas.set_page(d, q, &page(blocks), &nb, &store);
+    render_to_rgba(d, q, &mut canvas, &v);
+    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    render_to_rgba(d, q, &mut canvas, &v)
+  };
+  let got = render(&[&below, &first, &between, &second, &above]);
+  // a page edge itself has a frame around it
+  let same = |want: &[u8], (x0, x1): (f32, f32)| {
+    let px = |pt: f32| (pt * v.px_per_pt()) as u32;
+    (px(12.0)..px(220.0)).all(|y| {
+      (px(x0)..px(x1)).all(|x| {
+        let i = ((y * size.0 + x) * 4) as usize;
+        got[i..i + 4] == want[i..i + 4]
+      })
+    })
+  };
+  assert!(
+    same(&render(&[&first, &between, &above]), (12.0, 98.0)),
+    "the first page hides what is below it"
+  );
+  assert!(
+    same(&render(&[&second, &above]), (102.0, 248.0)),
+    "the second page hides the ink on the first too"
+  );
+  assert!(
+    same(&render(&[&below, &between, &above]), (252.0, 290.0)),
+    "beside the pages all ink shows"
+  );
+}
+
+/// Highlighter ink on a PDF page looks the same while it is dragged as before and after: black text stays black.
+#[test]
+fn highlighter_over_a_pdf_page_looks_the_same_while_it_is_dragged() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, p, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let (mut ink, pen, _, hl, added) = lift_scene();
+  if let BlockContent::Ink(c) = &mut ink.content {
+    // over the text at the top of the PDF page and past its right edge
+    c.strokes[2].points.translate(20.0, -80.0);
+  }
+  let hl = moved(&hl, Point::new(20.0, -80.0));
+  let size = (360, 300);
+  let v = view(size, 1.0, Point::ZERO);
+  let canvas = |by: Point| {
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &page(vec![p.blocks[0].clone(), ink.clone()]), &nb, &store);
+    canvas.add_strokes(d, q, ink.id, ink.position, std::slice::from_ref(&added));
+    if by != Point::ZERO {
+      canvas.remove_strokes(d, q, &[(ink.id, hl.id)]);
+      canvas.add_strokes(d, q, ink.id, ink.position, &[moved(&hl, by)]);
+    }
+    render_to_rgba(d, q, &mut canvas, &v);
+    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    canvas
+  };
+  let mut dragged = canvas(Point::ZERO);
+  let before = render_to_rgba(d, q, &mut dragged, &v);
+  dragged.lift(d, q, &[(ink.id, ink.position, hl.clone())]);
+  assert!(render_to_rgba(d, q, &mut dragged, &v) == before, "picked up");
+  let by = Point::new(-15.0, 25.0);
+  dragged.set_lift_offset(q, by);
+  let after = render_to_rgba(d, q, &mut canvas(by), &v);
+  assert!(after != before);
+  assert!(render_to_rgba(d, q, &mut dragged, &v) == after, "on its way");
+  dragged.set_lift_offset(q, Point::ZERO);
+  // only the drag of highlighter ink with a PDF page in view renders the page for each move
+  let beside = view(size, 1.0, Point::new(165.0, 0.0));
+  let t = target(&gpu, size);
+  dragged.render(d, q, &t, &beside);
+  let renders = dragged.page_renders();
+  dragged.set_lift_offset(q, by);
+  dragged.render(d, q, &t, &beside);
+  assert_eq!(dragged.page_renders(), renders, "no PDF page in view");
+  dragged.lift(d, q, &[(ink.id, ink.position, pen)]);
+  dragged.render(d, q, &t, &v);
+  let renders = dragged.page_renders();
+  dragged.set_lift_offset(q, by);
+  dragged.render(d, q, &t, &v);
+  assert_eq!(dragged.page_renders(), renders, "pen ink only");
+  dragged.unlift(d, q, true);
+  assert!(render_to_rgba(d, q, &mut dragged, &v) == before, "put back");
+}

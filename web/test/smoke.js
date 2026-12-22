@@ -1221,7 +1221,10 @@ server.listen(0, async () => {
       check((await held()) === 0, `${what}: no text lines are read for other tools`);
       await text.evaluate(() => window.oxnote.setTool("marker"));
       if (query) await text.waitForTimeout(500);
-      else await text.waitForFunction(() => window.oxnote.pdfLinesBytes() > 0, null, { timeout: 10000 }).catch(() => {});
+      else {
+        const read = () => window.oxnote.pdfLinesBytes() > 0;
+        await text.waitForFunction(read, null, { timeout: 10000 }).catch(() => {});
+      }
       check((await held()) > 0 === !query, `${what}: text lines take ${await held()} bytes`);
       // the PDF page is at (700, 40); its text starts at x 72 in 11 pt with 14.3 pt from line to line, the first
       // baseline at y 72. Row 2 is "Winter term lecture notes"; its middle is 0.265 font sizes above the baseline
@@ -1229,12 +1232,39 @@ server.listen(0, async () => {
       const box = await text.locator("#canvas").boundingBox();
       const css = (x, y) => [box.x + ((x - v.x) * v.zoom * 4) / 3, box.y + ((y - v.y) * v.zoom * 4) / 3];
       const y = 40 + 72 + 2 * 14.3 - 0.265 * 11;
+      // over the text the stroke covers: the share of yellow pixels, and the brightest channel of the darkest pixel
+      const strip = async () => {
+        const [[x0, y0], [x1, y1]] = [css(780, y - 3), css(868, y + 3)];
+        const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+        const shot = (await text.screenshot({ clip })).toString("base64");
+        return text.evaluate(async (png) => {
+          const img = new Image();
+          img.src = `data:image/png;base64,${png}`;
+          await img.decode();
+          const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+          c.drawImage(img, 0, 0);
+          const d = c.getImageData(0, 0, img.width, img.height).data;
+          let [yellow, dark] = [0, 255];
+          for (let i = 0; i < d.length; i += 4) {
+            yellow += d[i] > 230 && d[i + 1] > 210 && d[i + 2] < 200;
+            dark = Math.min(dark, Math.max(d[i], d[i + 1], d[i + 2]));
+          }
+          return { yellow: yellow / (d.length / 4), dark };
+        }, shot);
+      };
+      const plain = await strip();
       await text.mouse.move(...css(774, y));
       await text.mouse.down();
       for (let i = 1; i <= 20; i++) await text.mouse.move(...css(774 + i * 5, y));
       await text.mouse.up();
       await text.waitForTimeout(200);
       if (shots) await text.screenshot({ path: path.join(shots, `highlight${query ? "-inline" : ""}.png`) });
+      const marked = await strip();
+      check(
+        plain.yellow === 0 && marked.yellow > 0.3 && marked.dark <= plain.dark + 5,
+        `${what}: the highlight shows on the PDF page and its text stays black ` +
+          `(${pct(marked.yellow)} % yellow, darkest pixel ${plain.dark} before, ${marked.dark} after)`,
+      );
       const widths = [];
       const visit = (o) => {
         if (!o || typeof o !== "object") return;
