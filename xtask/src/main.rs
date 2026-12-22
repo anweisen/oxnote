@@ -2,9 +2,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use xtask::{Finding, commit_msg, files, layers, private_names, spell, text};
+use xtask::{Finding, commit_msg, files, layers, pins, private_names, spell, text};
 
-const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|layers|spell|coverage|hooks\
+const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|layers|spell|pins|coverage|hooks\
   |commit-msg <file>|commit-msg --range <revs>...>";
 
 fn main() -> ExitCode {
@@ -18,6 +18,7 @@ fn main() -> ExitCode {
     Some("layers") => layers_check(&root),
     Some("pre-commit") => pre_commit(&root),
     Some("spell") => spell_check(&root),
+    Some("pins") => pins_check(&root),
     Some("coverage") => coverage(&root),
     Some("hooks") => hooks(&root),
     Some("commit-msg") => commit_msg_check(&root, &args[1..]),
@@ -188,6 +189,26 @@ fn layers_check(root: &Path) -> bool {
     println!("layers: {} violation(s)", violations.len());
   }
   violations.is_empty()
+}
+
+/// Needs the network, so it is not part of `ci`; the `Audit` workflow runs it daily.
+fn pins_check(root: &Path) -> bool {
+  let problems = layers::metadata(root)
+    .and_then(|main| Ok([main, layers::metadata(&root.join("fuzz"))?]))
+    .and_then(|metadata| pins::run(&metadata));
+  match problems {
+    Ok(problems) => {
+      for p in &problems {
+        println!("pins: {p}");
+      }
+      println!("pins: {} problem(s)", problems.len());
+      problems.is_empty()
+    }
+    Err(e) => {
+      println!("pins: error: {e}");
+      false
+    }
+  }
 }
 
 fn spell_check(root: &Path) -> bool {

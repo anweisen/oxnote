@@ -3,6 +3,7 @@
 pub mod commit_msg;
 pub mod files;
 pub mod layers;
+pub mod pins;
 pub mod private_names;
 pub mod spell;
 pub mod text;

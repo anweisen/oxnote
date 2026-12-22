@@ -13,6 +13,17 @@ license = "MIT OR Apache-2.0"
 [workspace.lints.rust]
 unsafe_code = "deny"
 
+# Dependabot and cargo-deny skip crates pinned to a git commit, so `cargo xtask pins` (daily in audit.yml) looks for
+# crates.io releases newer than the one reviewed here. Not moving to a release yet: raise its version here.
+[workspace.metadata.git-pins]
+ignored-advisories = []
+
+[workspace.metadata.git-pins.reviewed]
+glyphon = "0.12.0"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+onenote_parser = "2.1.1"
+
 [workspace.dependencies]
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4.80"

@@ -1,7 +1,9 @@
 # M11 Tooling
 
-Status: closed 2026-12-07. Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened,
-and repo rules (style, private names, crate layers) are checked by machines instead of remembered. No new dependencies
+Status: in progress (closed 2026-12-07, reopened 2026-12-22 for M11-6 and M11-7).
+
+Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo rules (style, private names, crate layers)
+are checked by machines instead of remembered. No new dependencies
 without the user's OK (Dependabot and GitHub attestations are GitHub features, not crates).
 
 Result: every binary and the web footer show version, commit, `-dirty` and profile; `release.yml` builds attested,
@@ -94,6 +96,31 @@ the M10-4 benchmark.
 
 Verify: a CI test (Linux, Xvfb) that starts the app with the channel, draws a stroke and checks the store; a test that
 a wrong token is refused.
+
+### M11-6 New releases and advisories for every dependency
+
+Status: done (2026-12-22).
+
+Problem: Dependabot alerts were off, advisories were checked only when code changed, and neither Dependabot nor
+`cargo deny` looks at crates pinned to a git commit.
+
+Expected: Dependabot alerts and security updates on; `audit.yml` checks advisories daily for the main and fuzz
+lockfiles; `cargo xtask pins` reports crates.io releases newer than the reviewed one and OSV advisories for all git
+crates.
+
+Verify: unit tests with planted releases and advisories; a manual run of `audit.yml` passes on `main`.
+
+### M11-7 GPUI from crates.io
+
+Status: open (2026-12-22).
+
+Problem: GPUI is pinned to a Zed commit because the crates.io release was stale. `gpui` and `gpui_platform` 0.3.0 were
+published on 2026-12-09. The git pin brings most of our git crates and their `deny.toml` allowances.
+
+Expected: check whether 0.3.0 has what the desktop shell uses; if so, move to it and drop the allowances, else note here
+what is missing.
+
+Verify: desktop tests on all three systems, the GUI tests, and a Windows check of the canvas host.
 
 Approved by the user (2026-12-05, test tooling only): line coverage with `cargo-llvm-cov` (reported, not gated) and a
 spelling check on docs and identifiers.

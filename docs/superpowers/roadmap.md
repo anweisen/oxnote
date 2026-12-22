@@ -46,7 +46,7 @@ notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
 | M8 | Web viewer | closed 2026-12-05 | [m8](milestones/m8-web.md) | [spec](specs/2026-12-04-m8-web-design.md) | [plan](plans/2026-12-05-m8-web.md) |
 | M9 | Import fidelity (page look) | closed 2026-12-16 | [m9](milestones/m9-import-fidelity.md) | [spec](specs/2026-12-07-m9-import-fidelity-design.md) | [plan](plans/2026-12-07-m9-import-fidelity.md) |
 | M10 | Canvas UX | in progress | [m10](milestones/m10-canvas-ux.md) | [spec](specs/2026-12-16-m10-canvas-ux-design.md) | [plan](plans/2026-12-16-m10-canvas-ux.md) |
-| M11 | Tooling | closed 2026-12-07 | [m11](milestones/m11-tooling.md) | [spec](specs/2026-12-06-m11-tooling-design.md) | [plan](plans/2026-12-06-m11-tooling.md) |
+| M11 | Tooling | in progress | [m11](milestones/m11-tooling.md) | [spec](specs/2026-12-06-m11-tooling-design.md) | [plan](plans/2026-12-06-m11-tooling.md) |
 | M12 | Sync follow-ups | open | [m12](milestones/m12-sync-follow-ups.md) | [spec](specs/2026-12-22-m12-sync-follow-ups-design.md) | [plan](plans/2026-12-22-m12-sync-follow-ups.md) |
 | M13 | Import coverage | open, after M9 | [m13](milestones/m13-import-coverage.md) | none | none |
 | M14 | Memory and loading | in progress | [m14](milestones/m14-memory-and-loading.md) | [spec](specs/2026-12-17-m14-memory-and-loading-design.md) | [plan](plans/2026-12-17-m14-memory-and-loading.md) |

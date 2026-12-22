@@ -106,6 +106,17 @@ fn layers_pass_on_workspace() {
   assert_eq!(xtask::layers::check(&metadata), Vec::<String>::new());
 }
 
+#[test]
+fn every_git_pin_has_a_reviewed_release() {
+  let root = repo_root();
+  let main = xtask::layers::metadata(&root).unwrap();
+  let fuzz = xtask::layers::metadata(&root.join("fuzz")).unwrap();
+  let mut direct = xtask::pins::direct(&main);
+  direct.extend(xtask::pins::direct(&fuzz));
+  let config = xtask::pins::config(&main);
+  assert_eq!(xtask::pins::config_problems(&config, &direct), Vec::<String>::new());
+}
+
 fn commit(dir: &Path, subject: &str) {
   std::fs::write(dir.join("f.txt"), subject).unwrap();
   git(dir, &["add", "."]);

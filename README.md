@@ -152,7 +152,8 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
 | the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
 | line coverage | | `cargo xtask coverage` (needs `cargo-llvm-cov`); CI job `coverage` on pushes to main, summary in the run page, `lcov.info` artifact |
-| dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI |
+| dependency licenses, advisories, sources | `deny.toml` | `cargo deny check`, CI; advisories also daily (`audit.yml`) |
+| crates pinned to a git commit: newer crates.io releases, advisories (OSV) | `xtask/src/pins.rs`, `[workspace.metadata.git-pins]` in `Cargo.toml` | `cargo xtask pins` (network), daily (`audit.yml`); `cargo test -p xtask` checks that every pin has an entry |
 | web target compiles (`oxnote-buildinfo`, `oxnote-core`, `oxnote-export`, `oxnote-import-one`, `oxnote-store`, `oxnote-ink`, `oxnote-editor`, `oxnote-pdf`, `oxnote-canvas`, `oxnote-web`) | | `cargo build --target wasm32-unknown-unknown`, CI |
 | desktop: notebook tree, pan/zoom/fit-width math | `crates/oxnote-desktop/src` | `cargo test`, no GPU or display; the GUI itself on Windows/macOS CI and the `desktop-linux` job |
 | desktop app driven through the automation channel: page cache, GPU and RSS budgets on a synthetic notebook, a pen stroke drawn with `pointer` lands in the store as exactly one new stroke after `quit`; a wrong token is refused and closes, the next correct one works, after the third failure even the correct one is refused; input routing with `--readback` (Ctrl+left and middle drag pan and draw nothing, a plain drag draws, the pen writes with the hand selected while a finger pans, text then hand still writes ink, the toolbar shows the eraser while the pen erases, wheel and Shift+wheel scroll); navigation (a Ctrl+wheel notch zooms in an animation keeping the point under the wheel and the toolbar shows its end, a precise Ctrl+wheel zooms directly, scrolling stops at the content bounds, a touch fling glides and stops, a cancelled touch pan does not fling, a pen during a fling stops it and draws where it touched); pen settings (colour, width and response chosen in the row, drawn, stored and back after a restart, defaults for a broken settings file, the canvas stays when the tool changes); the channel unit tests (protocol, token check, limits, info file) | `crates/oxnote-desktop/tests/automation.rs`, `crates/oxnote-desktop/src/automation` | the app tests only when built with `OXNOTE_GUI_TEST=1` and a display (else ignored; `OXNOTE_REQUIRE_GUI=1` makes that a failure): CI job `desktop-linux` under `xvfb-run` with Mesa lavapipe; locally `OXNOTE_GUI_TEST=1 xvfb-run -a cargo test -p oxnote-desktop --features linux-gui`; the unit tests in plain `cargo test` |
@@ -166,6 +167,14 @@ lints there. Every action is pinned to a commit SHA, every job has a `timeout-mi
 clippy, run and install passes `--locked`. A first `changes` job diffs the pushed range: when only `*.md`, `docs/` or
 `LICENSE*` changed, the Rust jobs are skipped; an unknown range (new branch, force push, manual run) runs them all.
 Dependabot (`.github/dependabot.yml`) proposes action updates and grouped minor/patch cargo updates weekly.
+Dependabot alerts and security updates are on in the repository settings; the ignore rules for major versions do not
+hold back security updates.
+
+Dependabot never moves a crate pinned to a git commit, and `cargo deny` matches advisories only against crates.io
+crates. `cargo xtask pins` covers both: it fails when crates.io has a release newer than the reviewed one, or when OSV
+lists an advisory for the name and version of any git crate. On a new release, move the pin back to crates.io if the
+release has the changes we need, else raise the reviewed version. `audit.yml` runs it daily together with `cargo deny
+check advisories`, because CI looks only when code changes; a failed run is the notification.
 
 The `gate` job always runs, also on prose-only pushes: `cargo icons --check`, `cargo xtask text`, `private-names` (patterns from the
 `OXNOTE_PRIVATE_NAMES` secret; skipped while it is unset), `layers`, `spell`, a check that `fuzz/Cargo.lock` is
