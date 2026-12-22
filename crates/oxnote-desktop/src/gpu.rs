@@ -11,10 +11,13 @@ pub struct Gpu {
 }
 
 pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
-  wgpu::Instance::new(wgpu::InstanceDescriptor {
+  let mut desc = wgpu::InstanceDescriptor {
     backends,
     ..wgpu::InstanceDescriptor::new_without_display_handle()
-  })
+  };
+  // a swapchain made for the HWND itself is stretched to it whenever their sizes differ
+  desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+  wgpu::Instance::new(desc)
 }
 
 impl Gpu {

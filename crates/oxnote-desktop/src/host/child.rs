@@ -1,5 +1,9 @@
-//! Windows: a child HWND of the GPUI window with its own DX12 surface (Mailbox), placed at the canvas bounds.
-//! GPUI elements over the canvas are cut out of the child's window region.
+//! Windows: a child HWND of the GPUI window with its own DX12 surface (Mailbox, on a DirectComposition visual),
+//! placed at the canvas bounds. GPUI elements over the canvas are cut out of the child's window region.
+//!
+//! The surface is as large as the monitor and the page is drawn on all of it; the window shows the part that fits.
+//! Resizing the window then only uncovers pixels that are there already: a surface resized along with it shows
+//! nothing, or the old picture stretched, until the next frame is composed.
 //!
 //! The child owns input over the canvas. Pen and touch (`WM_POINTER`) are routed by the [`InputRouter`] in
 //! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Contacts that draw go
@@ -26,7 +30,8 @@ use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-  ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, MapWindowPoints, RGN_DIFF, ScreenToClient, SetWindowRgn,
+  ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+  MapWindowPoints, MonitorFromWindow, RGN_DIFF, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -52,6 +57,18 @@ struct Surface {
   config: wgpu::SurfaceConfiguration,
   canvas: Canvas,
   gpu: Gpu,
+  /// The view last presented.
+  shown: Option<View>,
+}
+
+impl Surface {
+  /// `view` over the whole surface.
+  fn full(&self, view: &View) -> View {
+    View {
+      size_px: (self.config.width, self.config.height),
+      ..*view
+    }
+  }
 }
 
 /// What the window procedure reaches: the surface (shared with the host, which holds it except during its own calls)
@@ -509,9 +526,7 @@ fn render_wet(shared: &Shared) {
     return;
   };
   let Some(s) = s.as_mut() else { return };
-  if (s.config.width, s.config.height) != view.size_px {
-    return;
-  }
+  let view = s.full(&view);
   let frame = match s.surface.get_current_texture() {
     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
     _ => return,
@@ -521,6 +536,45 @@ fn render_wet(shared: &Shared) {
   let target = frame.texture.create_view(&Default::default());
   s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
   s.gpu.queue.present(frame);
+  s.shown = Some(view);
+}
+
+/// Size of the surface for a canvas of `canvas` pixels on a monitor of `monitor`: it never shrinks below `old`.
+fn surface_size(old: [u32; 2], canvas: [i32; 2], monitor: [i32; 2]) -> [u32; 2] {
+  std::array::from_fn(|i| old[i].max(canvas[i].max(monitor[i]).max(1) as u32))
+}
+
+/// Where the child window goes for a canvas at `canvas` in a client area of `client`: at the right and bottom edge
+/// it reaches past the client area, which cuts it off, so a growing window shows the page at once.
+fn child_rect(canvas: [i32; 4], client: [i32; 2], surface: [u32; 2]) -> [i32; 4] {
+  let len = |i: usize| {
+    // rounding and a window border leave a pixel
+    if canvas[i] + canvas[i + 2] + 1 >= client[i] {
+      surface[i] as i32
+    } else {
+      canvas[i + 2]
+    }
+  };
+  [canvas[0], canvas[1], len(0), len(1)]
+}
+
+fn client_size(hwnd: HWND) -> [i32; 2] {
+  let mut r = RECT::default();
+  // SAFETY: `r` outlives the call
+  let _ = unsafe { GetClientRect(hwnd, &mut r) };
+  [r.right, r.bottom]
+}
+
+/// Size of the monitor `hwnd` is on, zero if unknown.
+fn monitor_size(hwnd: HWND) -> [i32; 2] {
+  let mut info = MONITORINFO {
+    cbSize: size_of::<MONITORINFO>() as u32,
+    ..Default::default()
+  };
+  // SAFETY: `info` outlives the call and has its size set
+  let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
+  let r = info.rcMonitor;
+  [r.right - r.left, r.bottom - r.top]
 }
 
 impl ChildWindowHost {
@@ -545,6 +599,7 @@ impl ChildWindowHost {
       let parent = HWND(parent.hwnd.get() as *mut _);
       self.shared.parent.set(Some(parent));
       let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
+      let size = surface_size([0, 0], [rect[2], rect[3]], monitor_size(parent));
       let hwnd = unsafe {
         let hinst = GetModuleHandleW(None)?;
         let class = w!("oxnote_canvas");
@@ -601,8 +656,8 @@ impl ChildWindowHost {
       let config = wgpu::SurfaceConfiguration {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
         format,
-        width: rect[2] as u32,
-        height: rect[3] as u32,
+        width: size[0],
+        height: size[1],
         present_mode,
         desired_maximum_frame_latency: 2,
         alpha_mode: caps.alpha_modes[0],
@@ -616,6 +671,7 @@ impl ChildWindowHost {
         config,
         canvas,
         gpu,
+        shown: None,
       });
     }
     Ok(RefMut::map(self.shared.surface.borrow_mut(), |s| {
@@ -623,33 +679,45 @@ impl ChildWindowHost {
     }))
   }
 
-  /// Moves the child to `rect` (physical pixels in the parent's client area); true if the size changed.
-  fn place(&mut self, rect: [i32; 4]) -> bool {
-    let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
+  /// Moves the child to `rect` (physical pixels in the parent's client area).
+  fn place(&mut self, rect: [i32; 4]) {
     if rect == self.pos {
-      return false;
+      return;
     }
-    let resized = rect[2..] != self.pos[2..];
     self.pos = rect;
-    if let Some(hwnd) = self.hwnd {
-      unsafe {
-        let _ = SetWindowPos(
-          hwnd,
-          None,
-          rect[0],
-          rect[1],
-          rect[2],
-          rect[3],
-          SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+    let Some(hwnd) = self.hwnd else { return };
+    unsafe {
+      let _ = SetWindowPos(
+        hwnd,
+        None,
+        rect[0],
+        rect[1],
+        rect[2],
+        rect[3],
+        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_NOREDRAW,
+      );
+    }
+  }
+
+  /// Draws the page on the whole surface and presents it; `None` when no frame could be had.
+  fn render(&self, view: &View) -> Option<Duration> {
+    let t = Instant::now();
+    let mut s = self.shared.surface.borrow_mut();
+    let s = s.as_mut()?;
+    let view = s.full(view);
+    let frame = match s.surface.get_current_texture() {
+      wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+      _ => {
+        s.surface.configure(&s.gpu.device, &s.config);
+        s.shown = None;
+        return None;
       }
-    }
-    if resized && let Some(s) = self.shared.surface.borrow_mut().as_mut() {
-      s.config.width = rect[2] as u32;
-      s.config.height = rect[3] as u32;
-      s.surface.configure(&s.gpu.device, &s.config);
-    }
-    resized
+    };
+    let target = frame.texture.create_view(&Default::default());
+    s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
+    s.gpu.queue.present(frame);
+    s.shown = Some(view);
+    Some(t.elapsed())
   }
 
   /// Leaves `holes` (child client pixels) to the GPUI content painted there.
@@ -662,7 +730,7 @@ impl ChildWindowHost {
       if holes.is_empty() {
         SetWindowRgn(hwnd, None, true);
       } else {
-        let rgn = CreateRectRgn(0, 0, self.pos[2], self.pos[3]);
+        let rgn = CreateRectRgn(0, 0, i16::MAX.into(), i16::MAX.into());
         for h in &holes {
           let hole = CreateRectRgn(h[0], h[1], h[0] + h[2], h[1] + h[3]);
           CombineRgn(Some(rgn), Some(rgn), Some(hole), RGN_DIFF);
@@ -727,10 +795,24 @@ impl Host for ChildWindowHost {
   ) -> Option<Duration> {
     let scale = window.scale_factor();
     let rect = physical(bounds, scale);
-    let fresh = self.shared.surface.borrow().is_none();
     drop(self.ensure(window, rect).expect("canvas surface"));
     self.shared.pen.set_view(*view);
-    let resized = self.place(rect);
+    let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
+    let parent = self.shared.parent.get()?;
+    let (stale, size) = {
+      let mut s = self.shared.surface.borrow_mut();
+      let s = s.as_mut()?;
+      let old = [s.config.width, s.config.height];
+      let size = surface_size(old, [rect[2], rect[3]], monitor_size(parent));
+      if size != old {
+        [s.config.width, s.config.height] = size;
+        s.surface.configure(&s.gpu.device, &s.config);
+        s.shown = None;
+      }
+      (s.shown != Some(s.full(view)), size)
+    };
+    let took = (redraw || stale).then(|| self.render(view)).flatten();
+    self.place(child_rect(rect, client_size(parent), size));
     let holes = overlays
       .iter()
       .map(|b| {
@@ -743,23 +825,7 @@ impl Host for ChildWindowHost {
       })
       .collect();
     self.cut_out(holes);
-    if !(redraw || resized || fresh) {
-      return None;
-    }
-    let t = Instant::now();
-    let mut s = self.shared.surface.borrow_mut();
-    let s = s.as_mut()?;
-    let frame = match s.surface.get_current_texture() {
-      wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-      _ => {
-        s.surface.configure(&s.gpu.device, &s.config);
-        return None;
-      }
-    };
-    let target = frame.texture.create_view(&Default::default());
-    s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, view);
-    s.gpu.queue.present(frame);
-    Some(t.elapsed())
+    took
   }
 
   fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas)) {
@@ -780,5 +846,38 @@ impl Host for ChildWindowHost {
 
   fn shutdown(&mut self, _: &mut Window) {
     self.teardown();
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const MONITOR: [i32; 2] = [1920, 1080];
+
+  #[test]
+  fn resizing_the_window_leaves_surface_and_child_alone() {
+    let mut size = surface_size([0, 0], [800, 600], MONITOR);
+    let first = child_rect([300, 80, 800, 600], [1100, 680], size);
+    for (w, h) in [(801, 600), (1200, 900), (1620, 1000), (200, 100)] {
+      size = surface_size(size, [w, h], MONITOR);
+      assert_eq!(size, [1920, 1080]);
+      assert_eq!(child_rect([300, 80, w, h], [300 + w, 80 + h], size), first);
+    }
+  }
+
+  #[test]
+  fn child_ends_where_something_else_begins() {
+    // a panel on the right, a border of one pixel at the bottom
+    let rect = child_rect([300, 80, 500, 600], [1100, 681], [1920, 1080]);
+    assert_eq!(rect, [300, 80, 500, 1080]);
+  }
+
+  #[test]
+  fn surface_grows_for_a_larger_monitor_or_canvas_and_stays() {
+    assert_eq!(surface_size([1920, 1080], [900, 700], [2560, 1440]), [2560, 1440]);
+    assert_eq!(surface_size([2560, 1440], [900, 700], MONITOR), [2560, 1440]);
+    assert_eq!(surface_size([1920, 1080], [3000, 700], MONITOR), [3000, 1080]);
+    assert_eq!(surface_size([0, 0], [0, 0], [0, 0]), [1, 1]);
   }
 }

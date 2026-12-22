@@ -1808,3 +1808,70 @@ fn modifier_release_still_allows_palm_retraction() {
   );
   assert_eq!(added, 1, "only the pen stroke");
 }
+
+/// Resizing the window only uncovers what is drawn already: no frame is rendered for it and the canvas window, which
+/// the surface is bound to, stays as it is.
+#[cfg(windows)]
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+#[allow(unsafe_code, reason = "Win32 FFI: finds and resizes the app's window")]
+fn resizing_the_window_renders_no_frame() {
+  use windows::Win32::Foundation::{HWND, RECT};
+  use windows::Win32::UI::WindowsAndMessaging::{
+    FindWindowExW, GetClientRect, GetWindowThreadProcessId, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+  };
+  use windows::core::w;
+
+  let dir = TempDir::new("resize");
+  let notebook = fixture_notebook(&dir);
+  let mut app = App::start(&dir);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+
+  let canvas_of = |window: HWND| unsafe { FindWindowExW(Some(window), None, w!("oxnote_canvas"), None) };
+  let mut window = HWND::default();
+  let canvas = loop {
+    // SAFETY: plain window queries; `pid` outlives the call
+    window = unsafe { FindWindowExW(None, Some(window), None, None) }.expect("the app's window");
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+    if pid == app.child.id()
+      && let Ok(canvas) = canvas_of(window)
+    {
+      break canvas;
+    }
+  };
+  let size = |hwnd: HWND| {
+    let mut r = RECT::default();
+    // SAFETY: `r` outlives the call
+    unsafe { GetClientRect(hwnd, &mut r) }.unwrap();
+    (r.right, r.bottom)
+  };
+  let shown = |c: &mut Client| state(c)["size_px"][0].as_i64().unwrap() as i32;
+  // every size has another width; the app counts in physical pixels, this process in logical ones
+  let resize = |c: &mut Client, w: i32, h: i32| {
+    let was = shown(c);
+    // SAFETY: the window belongs to the app, which runs until the end of the test
+    unsafe { SetWindowPos(window, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+    let started = Instant::now();
+    while shown(c) == was {
+      assert!(started.elapsed() < QUICK, "the view does not follow the window");
+      std::thread::sleep(Duration::from_millis(10));
+    }
+  };
+  resize(&mut c, 1000, 700);
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "stats", "reset": true}));
+  let before = size(canvas);
+  for i in 0..10 {
+    resize(&mut c, 900 + i * 13, 600 + i * 7);
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(size(canvas), before, "the canvas window was resized");
+  let frames = &c.ok(json!({"cmd": "stats"}))["frame_ms"]["n"];
+  assert_eq!(frames, 0, "frames rendered while resizing");
+  stop(app, c);
+}

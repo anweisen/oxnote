@@ -400,3 +400,24 @@ the synthetic one. `StrokeIndex` files whole strokes instead of segments (built 
 its side button: 37 and 46 ms. An erase redraws the page: at most 13 ms GPU on the real page, 16 ms on the synthetic one.
 Still open: writing the snapshot cache 5 s after the last edit blocks the synthetic page for 0.5 to 0.8 s (21 ms on the
 real one).
+
+### M10-19 Resizing the window flickers (web) and wobbles (Windows)
+
+Status: done (needs a look by the user).
+
+Report (user, 2026-12-22): resizing the browser window makes the canvas flicker; on Windows the page is stretched and
+jumps around while the window is resized. Checked by dragging the window border with injected mouse input for 4 s and
+comparing every composed frame with the page at rest.
+
+- Web: a new canvas size clears the canvas and the page was drawn a frame later, so Edge showed a blank canvas in most
+  frames. The resize observer now draws at once, before the browser paints: no blank canvas. In a corner drag Edge drops
+  its whole page, sidebar included, in 1 or 2 of about 140 frames; the page has no influence on that.
+- Windows: the swapchain was made for the child HWND, which stretches it to the window until the next present: 73 to 76 %
+  of the frames showed a distorted page. A DirectComposition visual alone is worse, blank after every resize of its
+  buffers. Now the surface has the size of the monitor and is drawn in full, and the child window reaches past the right
+  and bottom edge of the window: resizing uncovers pixels that are there and renders no frame. The page stands still in
+  every frame, window steps come every 16.7 ms (p50, before 19 to 20). Input to visible pixel is unchanged (34 to 36 ms
+  p50 including the capture). Cost: a small window draws as much as a maximized one.
+
+Tests: `resizing_the_window_renders_no_frame` (GUI), `child_rect` and `surface_size` units, "stays drawn while the
+window is resized" in `web/test/smoke.js`; both end-to-end tests fail on the old code.
