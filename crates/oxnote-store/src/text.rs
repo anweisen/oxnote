@@ -130,7 +130,7 @@ fn attrs(chunk: &Chunk) -> yrs::types::Attrs {
 }
 
 fn base_client(block: BlockId, generation: u32) -> u64 {
-  // FNV-1a over the block id and generation; only has to differ between bases and from device ids
+  // FNV-1a over the block id and generation; only has to differ between bases and from the writers' ids
   let mut h: u64 = 0xcbf2_9ce4_8422_2325;
   for b in block.0.as_bytes().iter().chain(&generation.to_le_bytes()) {
     h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
@@ -138,15 +138,25 @@ fn base_client(block: BlockId, generation: u32) -> u64 {
   h & ((1 << 53) - 1)
 }
 
-/// A device's client id in text documents.
-pub fn device_client(device: uuid::Uuid) -> u64 {
-  (device.as_u64_pair().1 & ((1 << 53) - 1)) | 1
+/// A client id for one writer. Never derived from the device id: two installations with one device id would give the
+/// same ids to different characters, and Yrs drops what it takes for a repeat.
+pub(crate) fn random_client() -> u64 {
+  uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 53) - 1)
 }
 
 /// The text document of one block.
 pub struct TextDoc {
   doc: Doc,
   generation: u32,
+  waiting: Option<Waiting>,
+}
+
+/// While updates that others build on are missing, Yrs does not read back what it encodes, so the document is kept as
+/// its last complete state and the updates since then.
+#[derive(Clone)]
+struct Waiting {
+  state: Vec<u8>,
+  updates: Vec<Vec<u8>>,
 }
 
 impl TextDoc {
@@ -162,7 +172,11 @@ impl TextDoc {
         text.insert_with_attributes(&mut txn, at, &c.text, attrs(c));
       }
     }
-    Some(Self { doc, generation })
+    Some(Self {
+      doc,
+      generation,
+      waiting: None,
+    })
   }
 
   fn content(&self) -> TextContent {
@@ -170,15 +184,24 @@ impl TextDoc {
     read(&text, &self.doc.transact())
   }
 
-  fn encode(&self) -> Vec<u8> {
-    self.doc.transact().encode_state_as_update_v1(&StateVector::default())
+  fn saved(&self) -> Waiting {
+    self.waiting.clone().unwrap_or_else(|| Waiting {
+      state: self.doc.transact().encode_state_as_update_v1(&StateVector::default()),
+      updates: Vec::new(),
+    })
   }
 
-  fn decode(state: &[u8], generation: u32) -> Option<Self> {
-    let doc = Doc::new();
+  fn load(saved: Waiting, generation: u32, doc: Doc) -> Option<Self> {
     doc.get_or_insert_text(TEXT);
-    doc.transact_mut().apply_update(Update::decode_v1(state).ok()?).ok()?;
-    Some(Self { doc, generation })
+    for update in std::iter::once(&saved.state).chain(&saved.updates) {
+      doc.transact_mut().apply_update(Update::decode_v1(update).ok()?).ok()?;
+    }
+    let waiting = doc.transact().has_missing_updates().then_some(saved);
+    Some(Self {
+      doc,
+      generation,
+      waiting,
+    })
   }
 }
 
@@ -188,7 +211,7 @@ impl Clone for TextDoc {
     reason = "a document always decodes the state it encoded itself"
   )]
   fn clone(&self) -> Self {
-    Self::decode(&self.encode(), self.generation).expect("a document decodes its own state")
+    Self::load(self.saved(), self.generation, Doc::new()).expect("a document decodes its own state")
   }
 }
 
@@ -259,17 +282,30 @@ impl TextDocs {
     let doc = Arc::make_mut(doc);
     // yrs panics on some malformed updates (found by the garbage test); a log line from another device must not take
     // the app down, and a half-applied update must not stay. wasm32 cannot catch panics: there it aborts.
-    let before = doc.encode();
+    let was_waiting = doc.waiting.take();
+    let missed = was_waiting.is_some();
+    let mut before = was_waiting.unwrap_or_else(|| doc.saved());
     let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let update = Update::decode_v1(update).ok()?;
-      doc.doc.transact_mut().apply_update(update).ok()
+      let mut txn = doc.doc.transact_mut();
+      txn.apply_update(update).ok()?;
+      Some(txn.has_missing_updates())
     }));
     match applied {
-      Ok(Some(())) => Some(doc.content()),
-      Ok(None) => None,
+      Ok(Some(missing)) => {
+        doc.waiting = missing.then(|| {
+          before.updates.push(update.to_vec());
+          before
+        });
+        Some(doc.content())
+      }
+      Ok(None) => {
+        doc.waiting = missed.then_some(before);
+        None
+      }
       Err(_) => {
         let generation = doc.generation;
-        *doc = TextDoc::decode(&before, generation)?;
+        *doc = TextDoc::load(before, generation, Doc::new())?;
         None
       }
     }
@@ -281,15 +317,11 @@ impl TextDocs {
     let (from, to) = (flatten(old)?, flatten(new)?);
     let generation = self.generations.get(&block).copied().unwrap_or(0);
     let current = match self.docs.get(&block) {
-      Some(d) => d.encode(),
-      None => TextDoc::base(block, generation, old)?.encode(),
+      Some(d) => d.saved(),
+      None => TextDoc::base(block, generation, old)?.saved(),
     };
-    let doc = Doc::with_client_id(client);
+    let doc = TextDoc::load(current, generation, Doc::with_client_id(client))?.doc;
     let text = doc.get_or_insert_text(TEXT);
-    doc
-      .transact_mut()
-      .apply_update(Update::decode_v1(&current).ok()?)
-      .ok()?;
     let before = doc.transact().state_vector();
     if text.get_string(&doc.transact()) != chars(&from).iter().map(|c| c.0).collect::<String>() {
       // the document and `old` disagree (should not happen): replace as a whole
@@ -331,17 +363,24 @@ impl TextDocs {
         at += s.len() as u32;
       }
     }
-    Some(doc.transact().encode_state_as_update_v1(&before))
+    // without what is still waiting for a missing update: that is another op's
+    Some(doc.transact().encode_diff_v1(&before))
   }
 
   /// Encoded documents for a snapshot.
   pub fn to_saved(&self) -> SavedTextDocs {
+    let mut docs = BTreeMap::new();
+    let mut waiting = BTreeMap::new();
+    for (b, d) in &self.docs {
+      let saved = d.saved();
+      docs.insert(*b, crate::points::base64(&saved.state));
+      if !saved.updates.is_empty() {
+        waiting.insert(*b, saved.updates.iter().map(|u| crate::points::base64(u)).collect());
+      }
+    }
     SavedTextDocs {
-      docs: self
-        .docs
-        .iter()
-        .map(|(b, d)| (*b, crate::points::base64(&d.encode())))
-        .collect(),
+      docs,
+      waiting,
       generations: self.generations.iter().map(|(b, g)| (*b, *g)).collect(),
     }
   }
@@ -352,7 +391,12 @@ impl TextDocs {
       .into_iter()
       .filter_map(|(b, s)| {
         let g = saved.generations.get(&b).copied().unwrap_or(0);
-        Some((b, Arc::new(TextDoc::decode(&crate::points::unbase64(&s)?, g)?)))
+        let updates = saved.waiting.get(&b).into_iter().flatten();
+        let doc = Waiting {
+          state: crate::points::unbase64(&s)?,
+          updates: updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?,
+        };
+        Some((b, Arc::new(TextDoc::load(doc, g, Doc::new())?)))
       })
       .collect();
     Self {
@@ -367,6 +411,9 @@ impl TextDocs {
 pub struct SavedTextDocs {
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   docs: BTreeMap<BlockId, String>,
+  /// Updates after the state in `docs`, of documents that miss an update between them.
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+  waiting: BTreeMap<BlockId, Vec<String>>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   generations: BTreeMap<BlockId, u32>,
 }
@@ -408,6 +455,42 @@ mod tests {
     let mb = b.apply(block, &rb, &ua).unwrap();
     assert_eq!(ma.plain_text(), "YabcX");
     assert_eq!(mb.plain_text(), "YabcX");
+  }
+
+  /// A device's log can miss a segment for a while. A snapshot taken then must not change what later updates do.
+  #[test]
+  fn saving_while_updates_are_missing_changes_nothing() {
+    let block = BlockId::new();
+    let id = oxnote_core::NodeId::new();
+    let base = content("hello", id);
+    let mut writer = TextDocs::default();
+    let mut texts = vec![base.clone()];
+    let mut updates = Vec::new();
+    for text in ["hA0ello", "hAA10ello", "hAA10eA2llo", "hAAA310eA2llo"] {
+      let old = texts.last().unwrap();
+      let new = content(text, id);
+      updates.push(writer.update(block, old, &new, 7).unwrap());
+      assert_eq!(writer.apply(block, old, updates.last().unwrap()).unwrap(), new);
+      texts.push(new);
+    }
+    // the first update is missing
+    let run = |save: bool| {
+      let (mut docs, mut now) = (TextDocs::default(), base.clone());
+      for update in &updates[1..] {
+        now = docs.apply(block, &now, update).unwrap();
+        if save {
+          docs = TextDocs::from_saved(docs.clone().to_saved());
+        }
+      }
+      // typing goes on from the text as it is shown
+      let typed = content(&format!("{}!", now.plain_text()), id);
+      let update = docs.update(block, &now, &typed, 9).unwrap();
+      assert_eq!(docs.apply(block, &now, &update).unwrap(), typed);
+      // and the missing one arrives after all
+      (now, docs.apply(block, &typed, &updates[0]).unwrap())
+    };
+    assert_eq!(run(true), run(false));
+    assert_eq!(run(true).1.plain_text(), "hAAA310eA2llo!");
   }
 
   #[test]

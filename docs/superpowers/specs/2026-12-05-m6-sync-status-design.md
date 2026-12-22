@@ -86,8 +86,10 @@ Gaps:
   last clock and time are then unknown until new ops arrive.
 - **Device id clash** (M12-1): `DeviceStatus.clashes` lists the seqs that hold more than one operation; it is one
   problem per device, `device <id>: N operations written twice with different content (device id used by two
-  installations), all kept`. It is saved in the snapshot and stays as long as the logs hold both. Conflict copies
-  themselves are read like segments and are no problem.
+  installations), text typed in both may be incomplete`. All of them apply, but versions before M12-1 derived the Yrs
+  client id from the device id, so of text typed in both installations Yrs can drop characters; the line promises
+  nothing. It is saved in the snapshot and stays as long as the logs hold both. Conflict copies themselves are read like
+  segments and are no problem.
 - **Display text lives in the store** (`SyncStatus::summary`, `SyncStatus::lines`), so desktop, web and CLI show the
   same words. The summary appends `, M merged` when there are conflicts (`in sync (2 devices), 3 merged`).
 - **Edits are refused before they start while paused** (Task 4 and 5): desktop and web check `Store::writable()` at

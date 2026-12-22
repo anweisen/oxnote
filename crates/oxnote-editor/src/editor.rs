@@ -730,8 +730,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         // text changes merge per character with other devices' typing where the text allows it (M6)
         let text = match (&cb.content, &tb.content, &mut self.source) {
           (BlockContent::Text(_), BlockContent::Text(new), Source::Store(store)) if cb.content != tb.content => {
-            let client = oxnote_store::text::device_client(store.device());
-            store.text_update(id, new, client)?
+            store.text_update(id, new)?
           }
           _ => None,
         };

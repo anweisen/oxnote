@@ -25,6 +25,7 @@ use crate::segment::{device_of, folder_device, original_of, parse_segment, segme
 use crate::state::{BlockState, MetaState, PageData, State};
 use crate::status::clash_text;
 use crate::storage::{FileStat, MemoryStorage, Storage};
+use crate::text::random_client;
 
 /// Version of the folder layout in `oxnote.json`.
 pub const FOLDER_FORMAT: u32 = 1;
@@ -417,6 +418,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   own_segment: u32,
   own_size: u64,
   next_seq: u64,
+  /// Yrs client id of the text typed here.
+  text_client: u64,
   /// A failed append can leave complete lines or a torn tail. Re-read before assigning more sequence numbers.
   append_failed: bool,
   segment_limit: u64,
@@ -717,6 +720,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_segment: self.own_segment,
       own_size: self.own_size,
       next_seq: self.next_seq,
+      text_client: self.text_client,
       append_failed: self.append_failed,
       segment_limit: self.segment_limit,
       events: self.events,
@@ -756,6 +760,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_segment: 0,
       own_size: 0,
       next_seq: 1,
+      text_client: random_client(),
       append_failed: false,
       segment_limit: DEFAULT_SEGMENT_LIMIT,
       events: Vec::new(),
@@ -1025,12 +1030,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(())
   }
 
-  /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`
-  /// ([`crate::text::device_client`]); `None` when the block cannot merge per character (then replace the content
-  /// with `update_block`) or nothing changed.
-  pub fn text_update(&mut self, block: BlockId, new: &TextContent, client: u64) -> Result<Option<Op>, StoreError> {
+  /// The `text_update` operation that changes text block `block` to `new`; `None` when the block cannot merge per
+  /// character (then replace the content with `update_block`) or nothing changed.
+  pub fn text_update(&mut self, block: BlockId, new: &TextContent) -> Result<Option<Op>, StoreError> {
     self.load_block(block)?;
-    Ok(self.state.text_update(block, new, client))
+    Ok(self.state.text_update(block, new, self.text_client))
   }
 
   /// Number of pages in memory.
@@ -1888,6 +1892,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let own = own.filter(|(p, _)| device_of(p) == Some(self.device) && original_of(p).is_none());
     self.own_read = own.map(|(_, s)| s.seq).fold(self.own_read, u64::max);
     self.events.retain(|w| !w.path.starts_with("log/"));
+    // the files may have lost text typed here, whose character ids must not be given out again
+    self.text_client = random_client();
     self.state = State::default();
     self.last = None;
     self.applied.clear();

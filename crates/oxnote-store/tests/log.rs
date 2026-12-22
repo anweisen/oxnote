@@ -973,8 +973,7 @@ mod page_cache {
       panic!("paragraph")
     };
     para.runs[0].text.push_str(" and after");
-    let client = oxnote_store::text::device_client(a.device());
-    let typing = a.text_update(note_id, &typed, client).unwrap().unwrap();
+    let typing = a.text_update(note_id, &typed).unwrap().unwrap();
     a.apply(
       vec![
         Op::AddStrokes {

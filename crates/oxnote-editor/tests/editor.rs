@@ -630,6 +630,41 @@ fn two_devices_typing_in_one_box_both_keep_their_text() {
   assert_eq!(text(&b), text(&a));
 }
 
+#[test]
+fn two_installations_with_one_device_id_both_keep_their_text() {
+  let (a, _, block) = two_devices_with_a_box();
+  let page = a.page_id().unwrap();
+  let start = a.store().unwrap().storage().clone();
+  let mut clones: Vec<Editor<MemoryStorage>> = (0..2)
+    .map(|_| Editor::new(Store::open(start.clone(), DEVICE).unwrap()))
+    .collect();
+  for (ed, texts) in clones.iter_mut().zip([[" one", " more word"], [" twotwo", " again"]]) {
+    ed.open_page(page).unwrap();
+    ed.set_tool(Tool::Text).unwrap();
+    ed.tick(1000).unwrap();
+    for text in texts {
+      ed.text_click(Point::new(30.0, 30.0)).unwrap();
+      ed.text_move(Motion::End, false).unwrap();
+      ed.text_insert(text).unwrap();
+      ed.text_blur().unwrap();
+    }
+  }
+  // the sync client keeps the second log as a copy
+  let mut folder = clones[0].store().unwrap().storage().clone();
+  let log = format!("log/{DEVICE}/00000000.jsonl");
+  let second = clones[1].store().unwrap().storage().files()[&log].clone();
+  folder.put(&log.replace(".jsonl", " (1).jsonl"), second);
+  let merged = Store::open(folder, Uuid::from_u128(9)).unwrap();
+  let BlockContent::Text(t) = merged.block(block).unwrap().unwrap().block.content else {
+    panic!()
+  };
+  let text = t.plain_text();
+  assert!(
+    text == "shared one more word twotwo again" || text == "shared twotwo again one more word",
+    "{text}"
+  );
+}
+
 /// The append reaches disk but the caller gets an error, e.g. on sync.
 struct FailedSync {
   inner: MemoryStorage,

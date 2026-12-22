@@ -7,7 +7,7 @@ use oxnote_core::{
   Alignment, Block, BlockContent, BlockId, Color, ListKind, ListMarker, Paragraph, Point, Tag, TextContent, TextItem,
   TextRun, TextStyle,
 };
-use oxnote_store::text::{device_client, mergeable};
+use oxnote_store::text::mergeable;
 use oxnote_store::{MemoryStorage, Op, Store};
 
 fn para(text: &str) -> TextItem {
@@ -80,9 +80,8 @@ fn edit(store: &mut Store<MemoryStorage>, block: BlockId, new: &[(Option<usize>,
       None => para(text),
     })
     .collect();
-  let client = device_client(store.device());
   let op = store
-    .text_update(block, &TextContent { items }, client)
+    .text_update(block, &TextContent { items })
     .unwrap()
     .expect("a text update");
   store.apply(vec![op], now).unwrap();
@@ -166,7 +165,7 @@ fn replacing_the_whole_content_starts_over() {
     "the later whole replacement wins; the older text update does not apply to it"
   );
   assert!(
-    a.text_update(id, &content(&["x"]), 1).unwrap().is_none(),
+    a.text_update(id, &content(&["x"])).unwrap().is_none(),
     "a table cannot merge per character"
   );
 }
@@ -213,7 +212,7 @@ fn styles_lists_tags_and_ids_survive_the_round_trip() {
   assert!(mergeable(&rich));
   let (mut a, mut b, id) = pair_with_text(&["x"]);
   // the first update replaces "x" with the rich content (attributes included) through Yrs
-  let op = a.text_update(id, &rich, device_client(a.device())).unwrap().unwrap();
+  let op = a.text_update(id, &rich).unwrap().unwrap();
   a.apply(vec![op], 2).unwrap();
   exchange(&mut a, &mut b);
   let BlockContent::Text(t) = b.block(id).unwrap().unwrap().block.content else {
@@ -226,12 +225,12 @@ fn styles_lists_tags_and_ids_survive_the_round_trip() {
     panic!()
   };
   p.runs[0].style.italic = true;
-  let op = b.text_update(id, &bolder, device_client(b.device())).unwrap().unwrap();
+  let op = b.text_update(id, &bolder).unwrap().unwrap();
   b.apply(vec![op], 3).unwrap();
   exchange(&mut a, &mut b);
   let BlockContent::Text(t) = a.block(id).unwrap().unwrap().block.content else {
     panic!()
   };
   assert_eq!(t, bolder);
-  assert!(a.text_update(id, &bolder, 1).unwrap().is_none(), "no change, no update");
+  assert!(a.text_update(id, &bolder).unwrap().is_none(), "no change, no update");
 }

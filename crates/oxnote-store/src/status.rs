@@ -222,7 +222,11 @@ impl SyncStatus {
 /// What `lines` and the warnings say about a device whose id several installations use, for `n` sequence numbers.
 pub(crate) fn clash_text(n: u64) -> String {
   let operations = if n == 1 { "operation" } else { "operations" };
-  format!("{n} {operations} written twice with different content (device id used by two installations), all kept")
+  // text typed by versions before M12 used character ids made from the device id, which clash too
+  format!(
+    "{n} {operations} written twice with different content (device id used by two installations), text typed in both \
+     may be incomplete"
+  )
 }
 
 fn device_entry(devices: &mut BTreeMap<Uuid, DeviceStatus>, device: Uuid, this: Uuid) -> &mut DeviceStatus {

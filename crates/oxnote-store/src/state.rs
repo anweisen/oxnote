@@ -297,8 +297,7 @@ impl State {
     ps.empty = pd.blocks.is_empty();
   }
 
-  /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`
-  /// ([`crate::text::device_client`]); `None` when the block is not loaded or cannot merge per character (then
+  /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`; `None` when the block is not loaded or cannot merge per character (then
   /// replace the content with `update_block`) or nothing changed.
   pub fn text_update(&self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
     let page = self.pages.get(&self.block_page(block)?)?;

@@ -228,12 +228,16 @@ Conflict rules, all following from replay order:
 - Text merges per character since 2026-12-04 (M6, `crates/oxnote-store/src/text.rs`, choice in
   `docs/research/text-crdt.md`): a text block whose items are all paragraphs gets a Yrs document with the first
   `text_update`; its base is built from the block's content by a client id derived from block id and generation, so
-  every device builds the identical base. Run styles travel as the attribute `s` on characters, paragraph fields as
-  `p` on each paragraph's `\n`. Replacing the content as a whole (`update_block` with content, re-creating the block)
-  starts a new generation, so updates against the old text no longer apply (whole replacements stay last writer
-  wins). Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored
-  (yrs can panic on them: caught on native targets, the document is restored; wasm32 aborts) and can be slow to
-  reject (about 20 ms each).
+  every device builds the identical base. Updates are written with a random client id per store instance (a new one
+  after each full replay), never one made from the device id: two installations sharing a device id would give the same
+  ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). While an update that later
+  ones build on is missing (a segment not synced yet), Yrs does not read back what it encodes, so snapshots then hold
+  the last complete state and the updates since. Run styles travel as the attribute `s` on characters, paragraph fields
+  as `p` on each paragraph's `\n`. Replacing the content as a whole (`update_block` with content, re-creating the block)
+  starts a new generation, so updates against the old text no longer apply (whole replacements stay last writer wins).
+  Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored (yrs can panic
+  on them: caught on native targets, the document is restored; wasm32 aborts) and can be slow to reject (about 20 ms
+  each).
 - Before M6: text content was replaced as a whole per block. Character-level merging of concurrent text edits needs a
   sequence CRDT and is part of the M6 Automerge/Loro evaluation.
 

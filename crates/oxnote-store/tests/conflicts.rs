@@ -8,7 +8,6 @@ use oxnote_core::{
 };
 use std::collections::BTreeMap;
 
-use oxnote_store::text::device_client;
 use oxnote_store::{Conflict, ConflictKind, Level, MemoryStorage, Op, OrderKey, Store, parse_segment};
 use uuid::Uuid;
 
@@ -696,8 +695,7 @@ fn concurrent_typing_is_text_merged() {
     let BlockContent::Text(new) = text(new) else {
       unreachable!()
     };
-    let client = device_client(store.device());
-    let op = store.text_update(id, &new, client).unwrap().unwrap();
+    let op = store.text_update(id, &new).unwrap().unwrap();
     store.apply(vec![op], 3).unwrap();
   }
   exchange(&mut a, &mut b);
@@ -732,14 +730,13 @@ fn repeated_conflicts_on_one_item_are_one_entry() {
   // both devices offline, ten commits each: typing in two blocks and retitling the page
   for round in 0..10 {
     for (store, tag) in [(&mut a, "a"), (&mut b, "b")] {
-      let client = device_client(store.device());
       let mut ops: Vec<Op> = ids
         .iter()
         .map(|&id| {
           let BlockContent::Text(new) = text(&format!("hello {tag}{round}")) else {
             unreachable!()
           };
-          store.text_update(id, &new, client).unwrap().unwrap()
+          store.text_update(id, &new).unwrap().unwrap()
         })
         .collect();
       ops.push(retitle(p, &format!("{tag}{round}")));

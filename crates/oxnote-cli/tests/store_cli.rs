@@ -560,7 +560,7 @@ fn status_names_a_device_id_used_twice() {
   assert!(out.starts_with("1 sync problem"), "{out}");
   let short = &device[..8];
   let clash = format!(
-    "device {short}: 1 operation written twice with different content (device id used by two installations), all kept"
+    "device {short}: 1 operation written twice with different content (device id used by two installations), text typed in both may be incomplete"
   );
   assert!(out.contains(&clash), "{out}");
   std::fs::remove_dir_all(&home).unwrap();

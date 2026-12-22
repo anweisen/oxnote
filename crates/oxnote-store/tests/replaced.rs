@@ -382,6 +382,46 @@ fn an_edit_never_continues_a_line_that_came_in_torn() {
   assert_like_a_full_replay(&store, "edit after a torn line");
 }
 
+/// The client replaces the own log and brings the text typed here back later, as a copy.
+#[test]
+fn text_typed_while_own_text_is_away_does_not_clash_with_it() {
+  let type_in = |store: &mut Store<Flaky>, new: &str| {
+    let op = store.text_update(block(0), &words(new)).unwrap().unwrap();
+    store.apply(vec![op], 1).unwrap();
+  };
+  let mut store = open(folder(&[]), device(1));
+  store
+    .apply(
+      vec![
+        create_section(S, "a0", "S"),
+        create_page(page(0), S, "a0", "base"),
+        Op::CreateBlock {
+          page: page(0),
+          pos: "a0".into(),
+          block: new_block(0, BlockContent::Text(words("hello"))),
+        },
+      ],
+      0,
+    )
+    .unwrap();
+  let mut other = open(store.storage().clone(), device(1));
+  own_page(&mut other, "other").unwrap();
+  type_in(&mut store, "hello first");
+  let mine = store.storage().inner.files()[&plain(0)].clone();
+  let theirs = other.storage().inner.files()[&plain(0)].clone();
+  store.storage_mut().inner.put(&plain(0), theirs);
+  store.refresh().unwrap();
+  assert!(store.writable(), "their log goes as far as ours did");
+  type_in(&mut store, "hello second");
+  store.storage_mut().inner.put(&copy(0), mine);
+  store.refresh().unwrap();
+  assert_like_a_full_replay(&store, "text back");
+  let content = store.block(block(0)).unwrap().unwrap().block.content;
+  let BlockContent::Text(t) = content else { panic!() };
+  let text = t.plain_text();
+  assert!(text.contains(" first") && text.contains(" second"), "{text}");
+}
+
 // ---- random histories
 
 struct Rng(u64);
@@ -436,11 +476,6 @@ fn new_block(n: usize, content: BlockContent) -> Block {
   }
 }
 
-fn typed(store: &mut Store<MemoryStorage>, block: BlockId, new: &TextContent) -> Option<Op> {
-  let client = oxnote_store::text::device_client(store.device());
-  store.text_update(block, new, client).unwrap()
-}
-
 fn random_ops(r: &mut Rng, w: &mut Store<MemoryStorage>, tag: &str) -> Vec<Op> {
   let title = |id, title: &str| Op::UpdatePage {
     id,
@@ -477,7 +512,7 @@ fn random_ops(r: &mut Rng, w: &mut Store<MemoryStorage>, tag: &str) -> Vec<Op> {
       };
       let mut text = t.plain_text();
       text.insert_str(r.below(text.len() + 1), tag);
-      typed(w, block(0), &words(&text)).into_iter().collect()
+      w.text_update(block(0), &words(&text)).unwrap().into_iter().collect()
     }
     _ => vec![title(page(r.below(3)), tag), title(page(0), tag)],
   }
