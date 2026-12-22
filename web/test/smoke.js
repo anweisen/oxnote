@@ -1839,8 +1839,70 @@ server.listen(0, async () => {
     }, [nx, ny]);
     check(zoomStopped[0] && !zoomStopped[1], `pen down stops a zoom animation (${zoomStopped})`);
     await takeDowns(navPage);
-    for (let i = 0; i < 50; i++) await cdpWheel(nc, -100, 0);
-    const top = await viewState(navPage);
+    // a wheel notch (wheelDelta 120) glides to its full distance, moves with its first frame and adds up; then no
+    // frame is drawn any more
+    await navPage.evaluate(() => {
+      const v = window.oxnote.viewer();
+      const f = v.frame.bind(v);
+      window.__ys = [];
+      v.frame = (t) => {
+        const more = f(t);
+        window.__ys.push(JSON.parse(v.view_state()).y);
+        return more;
+      };
+      // from the first event on, not a frame still due from before
+      const w = v.wheel.bind(v);
+      v.wheel = (...a) => ((window.__ys = []), w(...a));
+    });
+    const glide = async (notches, gap = 0) => {
+      const from = await viewState(navPage);
+      for (let i = 0; i < notches; i++) {
+        await cdpWheel(nc, 120, 0);
+        if (gap) await navPage.waitForTimeout(gap);
+      }
+      const to = await settled(navPage);
+      const px = (to.zoom * 96) / 72;
+      const ys = await navPage.evaluate(() => window.__ys);
+      return { moved: (to.y - from.y) * px, steps: ys.map((y, i) => (y - (ys[i - 1] ?? from.y)) * px) };
+    };
+    // a notch right after a finer delta (the synthetic Shift+wheel above has no wheelDelta) counts as a touchpad's
+    await navPage.waitForTimeout(150);
+    let g = await glide(1);
+    check(
+      Math.abs(g.moved - 120) < 0.1 && g.steps[0] > 12 && g.steps.length > 3 && g.steps.every((d) => d >= -0.01),
+      `a wheel notch glides 120 px from its first frame on (${g.moved.toFixed(2)}: ${g.steps.map((d) => d.toFixed(1))})`,
+    );
+    await navPage.evaluate(() => (window.__ys = []));
+    await navPage.waitForTimeout(300);
+    const idle = await navPage.evaluate(() => window.__ys.length);
+    check(idle === 0, `no frame is drawn after a glide (${idle})`);
+    g = await glide(3, 40);
+    check(Math.abs(g.moved - 360) < 0.1, `three notches add up to 360 px (${g.moved.toFixed(2)})`);
+    // a touchpad's step of the same size is applied at once; a key stops a glide, a modifier does not
+    const dispatch = (events) =>
+      navPage.evaluate(
+        ([events, x, y]) => {
+          const states = [JSON.parse(window.oxnote.viewer().view_state())];
+          const init = { clientX: x, clientY: y, cancelable: true, bubbles: true };
+          for (const e of events) {
+            const target = document.getElementById("stage");
+            target.dispatchEvent(e.key ? new KeyboardEvent("keydown", { ...init, ...e }) : new WheelEvent("wheel", { ...init, ...e }));
+            states.push(JSON.parse(window.oxnote.viewer().view_state()));
+          }
+          return states;
+        },
+        [events, nx, ny],
+      );
+    const pad = await dispatch([{ deltaY: 64, wheelDeltaY: -64 }]);
+    check(!pad[1].animating && pad[1].y > pad[0].y + 1, `a touchpad step is not eased: ${JSON.stringify(pad)}`);
+    await navPage.waitForTimeout(150);
+    const keys = await dispatch([{ deltaY: 100, wheelDeltaY: -120 }, { key: "Shift" }, { key: "a" }]);
+    check(
+      keys.map((s) => s.animating).join() === "false,true,true,false",
+      `a key stops a glide, a modifier does not: ${keys.map((s) => s.animating)}`,
+    );
+    for (let i = 0; i < 50; i++) await cdpWheel(nc, -120, 0);
+    const top = await settled(navPage);
     check(Math.abs(top.y + 24) <= 0.1, `scrolling up stops 24 pt above the page (y ${top.y})`);
     await navPage.close();
 

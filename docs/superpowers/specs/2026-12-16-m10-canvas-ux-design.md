@@ -32,7 +32,7 @@ in steps, the page can be scrolled into nothing, a flick stops dead, and every p
 
 - M10-9 (shared PDF ink) and M10-12 (pen width and pressure settings): moved to M16 Canvas follow-ups (scope).
 - Memory per page (M14), visible-region GPU buffers for memory (M14-1); M10 only culls draw calls.
-- Animated wheel scrolling (only zoom animates), rubber-band bounce at the bounds, a redesigned toolbar.
+- Animated wheel scrolling (added later, M19-5), rubber-band bounce at the bounds, a redesigned toolbar.
 - iPad (M7): the iPad start-mode signal is specified here and implemented in M7.
 
 ## Anti-goals
@@ -87,6 +87,15 @@ holds the animations and fling state and changes a `View` passed in. The desktop
   `deltaMode` line (3 lines = one notch) or page (one page = one notch), or pixel `|deltaY| >= 50` is notched;
   Chrome and Edge send 100 per notch (120 on some setups), so a notched pixel event counts
   `max(1, round(|deltaY| / 100))` notches. Desktop notches = lines / 3.
+- **Wheel glide (M19-5).** `Navigator::scroll`: a whole notch moves the target of its axis (clamped to the bounds)
+  and the origin follows on a closed form over `GLIDE_MS = 250`: from rest a cubic ease-out at full speed, whose first
+  frame shows `FRAME_MS = 16` of it (18 %); a notch added on the way keeps the speed, reaches the new peak within 32 ms
+  and eases out again. Turning back drops what was left and starts from where the page is. Not eased: pixel deltas,
+  parts of a notch and anything within 100 ms after one (a touchpad's stream), reduced motion. Notches: on Windows the
+  system's lines and characters per notch, elsewhere 3 lines; web line or page mode, or `|delta| >= 50` px with a
+  `wheelDelta` of whole 120s. Any contact, pan, zoom, page switch, fit or key other than a modifier stops it, and
+  wheel, touchpad and pinch do nothing while a pointer draws. Steps use the time the frame is shown: the next
+  compositor refresh on Windows, the browser's frame time on the web.
 - **Fling (M10-7).** Touch pans feed `(t_ms, dx, dy)` samples. On the last finger's lift the velocity is the sum of
   the deltas of the last `FLING_WINDOW_MS = 100` ms over their time span, capped at `FLING_MAX_SPEED = 8` px/ms; no
   fling below `FLING_MIN_SPEED = 0.15` px/ms or when the last sample is older than 50 ms at the lift (the finger had
@@ -201,8 +210,7 @@ Each with its reason; the user may overrule any of them.
    iOS-style decay commonly used for iPad feel; tuned on the laptop in W5.
 7. Bounds: 24 pt margin above and left, one viewport beyond the content right and down, hard stop without
    bounce, clamped on navigation only: OneNote keeps room to write below the content and never yanks the view.
-8. Wheel scrolling without Ctrl stays immediate: the report was about zoom; animating scroll is a separate feel
-   change.
+8. Wheel scrolling without Ctrl was immediate in M10; since M19-5 whole notches glide (Wheel glide above).
 9. Reduced motion: web `prefers-reduced-motion`, Windows client-area animation setting; both disable fling and zoom
    animation: platform accessibility settings.
 10. The toolbar shows the eraser only while the eraser is in contact, not while hovering with the button held: the

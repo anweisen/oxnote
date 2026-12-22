@@ -64,7 +64,7 @@ Expected: the sharpest tiles at hand are drawn, whatever zoom they were made for
 
 ### M19-5 Scrolling feels less smooth than in OneNote on every page
 
-Status: in progress. Takes over the open part of M14-4.
+Status: implemented (2026-12-22), Windows check against OneNote open. Takes over the open part of M14-4.
 
 Report (user, 2026-12-22): scrolling on any page feels much more laggy than in OneNote. Measured earlier: a wheel notch
 shows after 50 to 65 ms (OneNote 33 ms) and jumps to its end at once, while OneNote glides for about 270 ms.
@@ -72,6 +72,13 @@ shows after 50 to 65 ms (OneNote 33 ms) and jumps to its end at once, while OneN
 Expected: a notch starts to move the page with the next frame and glides to its end, further notches add up without a
 stop, and the distance per notch stays as it is. Touchpads and touch, which are smooth already, are not eased again.
 Off with reduced motion.
+
+Cause: a notch panned by its whole 120 px in one frame. Now it glides over 250 ms, the first frame shows 18 % (22 px at
+100 % scaling), added notches keep the speed, and frames step by the time they are shown (rules and constants:
+`specs/2026-12-16-m10-canvas-ux-design.md`, Wheel glide). Found on the way and fixed: a fling stood still for one frame
+when the finger lifted, and the wheel or a touchpad moved the page under a stroke being drawn. Tests: `nav.rs`,
+`a_wheel_notch_glides_and_then_rests` (desktop), `web/test/smoke.js`. For the laptop: real wheel, touchpad and a
+high-resolution wheel, 60 Hz and faster displays, feel next to OneNote.
 
 ### M19-8 Repeated edits of a very long text box decode and encode the whole document
 

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use oxnote_canvas::nav::{Navigator, PINCH_PX, ZOOM_PX};
+use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, notches_of, pixel_notch};
 use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, Preview, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
@@ -29,8 +29,6 @@ const MAX_TILES_IN_FLIGHT: usize = 16;
 const FIT_MARGIN_PT: f32 = 18.0;
 /// Wheel scrolling per line (`WheelEvent.deltaMode` 1), in CSS pixels.
 const LINE_PX: f32 = 40.0;
-/// A pixel wheel delta at least this large (CSS pixels) is a mouse wheel notch, not a touchpad or precise wheel.
-const NOTCH_MIN_PX: f32 = 50.0;
 /// A CSS pixel is 1/96 inch.
 const MM_PER_CSS_PX: f32 = 25.4 / 96.0;
 
@@ -741,9 +739,24 @@ impl Viewer {
 
   /// A wheel or touchpad event (`WheelEvent` deltas and `deltaMode`) at canvas pixel (`x`, `y`): scrolls, Shift
   /// scrolls sideways, Ctrl zooms (a notch animated, precise deltas at once); `pinch`: a touchpad pinch, which
-  /// browsers report as Ctrl + wheel. Reads its own clock, the one `frame` animates with.
+  /// browsers report as Ctrl + wheel; `ticks`: `wheelDelta` of the event, 120 per notch of a mouse wheel, which then
+  /// glides. Nothing during a stroke. Reads its own clock, the one `frame` animates with.
   #[allow(clippy::too_many_arguments)]
-  pub fn wheel(&mut self, dx: f32, dy: f32, delta_mode: u32, ctrl: bool, shift: bool, pinch: bool, x: f32, y: f32) {
+  pub fn wheel(
+    &mut self,
+    dx: f32,
+    dy: f32,
+    delta_mode: u32,
+    ctrl: bool,
+    shift: bool,
+    pinch: bool,
+    x: f32,
+    y: f32,
+    ticks: f32,
+  ) {
+    if self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
+      return;
+    }
     let at = Point::new(x, y);
     if ctrl {
       if dy == 0.0 || !dy.is_finite() {
@@ -765,6 +778,14 @@ impl Viewer {
       }
       return;
     }
+    if dx == 0.0 && dy == 0.0 {
+      return;
+    }
+    let notch = match delta_mode {
+      // whole lines or pages: only wheels scroll by them
+      1 | 2 => [dx, dy].iter().all(|d| *d == 0.0 || notches_of(*d, 1.0)),
+      _ => (dx == 0.0 || dy == 0.0) && pixel_notch(dx + dy, ticks),
+    };
     let (mut dx, mut dy) = (dx, dy);
     if shift && dx == 0.0 {
       (dx, dy) = (dy, 0.0);
@@ -775,10 +796,15 @@ impl Viewer {
       2 => (self.view.size_px.0 as f32, self.view.size_px.1 as f32),
       _ => (dpr, dpr),
     };
-    self.nav.pan(&mut self.view, -dx * sx, -dy * sy);
+    self.nav.scroll(&mut self.view, -dx * sx, -dy * sy, notch, now_ms());
   }
 
-  /// Stops a fling or zoom animation where the view is now (any pointer going down).
+  /// Stops a wheel glide or fling where the view is now; a zoom animation goes on (a key).
+  pub fn stop_scroll(&mut self) {
+    self.nav.stop_scroll();
+  }
+
+  /// Stops a glide, fling or zoom animation where the view is now (any pointer going down).
   pub fn stop_motion(&mut self) {
     self.nav.stop();
   }
@@ -971,14 +997,16 @@ impl Viewer {
     self.error.take()
   }
 
-  /// Steps the zoom animation and fling, then draws a frame. Returns true while it wants another one (the view
-  /// still moves, PDF tiles or images still coming).
-  pub fn frame(&mut self) -> bool {
+  /// Steps the zoom animation, glide and fling, then draws a frame. `start_ms`: the browser's time of this frame
+  /// (`document.timeline.currentTime`), as even as the refreshes, unlike the time this call gets its turn. Returns
+  /// true while it wants another one (the view still moves, PDF tiles or images still coming).
+  pub fn frame(&mut self, start_ms: f64) -> bool {
     if self.canvas.take_prepare_request() {
       // a PDF could not be rendered: its pages get their preview images back
       self.prepare();
     }
-    let moving = self.nav.step(&mut self.view, now_ms());
+    let start_ms = if start_ms.is_finite() { start_ms } else { now_ms() };
+    let moving = self.nav.step(&mut self.view, start_ms + FRAME_MS);
     self.canvas.set_scroll_velocity(self.nav.velocity_pt_per_s(&self.view));
     let frame = match self.surface.get_current_texture() {
       wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,

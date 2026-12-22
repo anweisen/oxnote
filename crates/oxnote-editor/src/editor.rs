@@ -1359,6 +1359,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.pen_pixel = pixel;
   }
 
+  /// Whether a pointer is down and draws, erases, selects or drags.
+  pub fn in_gesture(&self) -> bool {
+    self.gesture.is_some()
+  }
+
   /// Whether an erase gesture is currently running.
   pub fn erasing(&self) -> bool {
     matches!(self.gesture, Some(Gesture::Erase(_)))

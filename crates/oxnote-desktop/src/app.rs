@@ -36,7 +36,7 @@ use crate::settings::SettingsFile;
 use crate::stats::Samples;
 use crate::sync_panel;
 use crate::tree::{self, Row, RowKind};
-use oxnote_canvas::nav::{LINES_PER_NOTCH, ZOOM_PX, whole_notches};
+use oxnote_canvas::nav::{LINES_PER_NOTCH, ZOOM_PX, notches_of, shown_ms, whole_notches};
 use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, StrokeChange, View};
 
 mod automation;
@@ -425,6 +425,7 @@ impl Viewer {
     }
     self.selected = page;
     self.reset_view = true;
+    self.nav.stop();
     self.since_prepare.clear();
     if std::mem::take(&mut self.dragging) {
       self
@@ -564,8 +565,8 @@ impl Viewer {
     self.drain_pen(cx);
     let was = self.nav.animating();
     let zoom = self.view.zoom;
-    let now = self.nav_ms();
-    let more = self.nav.step(&mut self.view, now);
+    let shown = shown_ms(self.nav_ms(), crate::refresh::last());
+    let more = self.nav.step(&mut self.view, shown);
     if was {
       // the last step moved the view too
       self.redraw = true;
@@ -1142,8 +1143,8 @@ impl Viewer {
     }
   }
 
-  /// Wheel or touchpad scroll at `at` (canvas pixels): pans, Ctrl zooms (a notch animated, precise deltas directly);
-  /// Shift scrolls sideways where the platform does not already do it.
+  /// Wheel or touchpad scroll at `at` (canvas pixels): scrolls, Ctrl zooms (a notch animated, precise deltas
+  /// directly); Shift scrolls sideways where the platform does not already do it. Nothing during a stroke.
   fn wheel(
     &mut self,
     delta: ScrollDelta,
@@ -1153,6 +1154,9 @@ impl Viewer {
     window: &Window,
     cx: &mut Context<Self>,
   ) {
+    if self.inking {
+      return;
+    }
     self.mark_input();
     let anchor = oxnote_core::Point::new(at.0, at.1);
     let mut d = delta.pixel_delta(px(40.0));
@@ -1175,8 +1179,17 @@ impl Viewer {
         if shift && d.x == px(0.0) {
           d = point(d.y, px(0.0));
         }
-        let s = window.scale_factor();
-        self.nav.pan(&mut self.view, f32::from(d.x) * s, f32::from(d.y) * s);
+        let notch = match delta {
+          ScrollDelta::Lines(l) => {
+            let (lines, chars) = crate::refresh::wheel_notch();
+            (l.x == 0.0 || notches_of(l.x, chars)) && (l.y == 0.0 || notches_of(l.y, lines))
+          }
+          ScrollDelta::Pixels(_) => false,
+        };
+        let (s, now) = (window.scale_factor(), self.nav_ms());
+        self
+          .nav
+          .scroll(&mut self.view, f32::from(d.x) * s, f32::from(d.y) * s, notch, now);
       }
     }
     self.redraw = true;
@@ -1314,6 +1327,9 @@ impl Viewer {
         ctrl,
         shift,
       } => {
+        if self.inking {
+          return;
+        }
         self.mark_input();
         let at = oxnote_core::Point::new(at.0, at.1);
         match gesture {
@@ -2223,6 +2239,9 @@ impl Render for Viewer {
         this.pan_keys(this.space, e.modifiers.control || e.modifiers.platform, cx);
       }))
       .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+        if !e.is_held {
+          this.nav.stop_scroll();
+        }
         if this.text_key(e, cx) {
           return;
         }
@@ -2360,6 +2379,9 @@ impl Render for Viewer {
                 this.wheel(e.delta, at, m.control || m.platform, m.shift, window, cx);
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
+                if this.inking {
+                  return;
+                }
                 this.mark_input();
                 let at = this.to_canvas(e.position, window);
                 this

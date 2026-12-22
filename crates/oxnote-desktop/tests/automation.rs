@@ -493,7 +493,7 @@ fn wheel_scrolls_and_shift_scrolls_sideways() {
   assert!(origin(&s1).1 > origin(&s0).1, "{s0} -> {s1}");
   assert_eq!(origin(&s1).0, origin(&s0).0, "{s0} -> {s1}");
   c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines", "shift": true}));
-  let s2 = c.ok(json!({"cmd": "state"}));
+  let s2 = until_still(&mut c).pop().unwrap().1;
   assert_ne!(origin(&s2).0, origin(&s1).0, "{s1} -> {s2}");
   assert_eq!(origin(&s2).1, origin(&s1).1, "{s1} -> {s2}");
   assert_eq!(s2["zoom"], s0["zoom"]);
@@ -633,19 +633,68 @@ fn scroll_stops_at_the_bounds() {
   for _ in 0..50 {
     c.ok(wheel(3));
   }
-  let top = state(&mut c);
+  let top = until_still(&mut c).pop().unwrap().1;
   assert!((origin(&top).1 + 24.0).abs() < 0.01, "{top}");
   // 50 notches scroll about 4500 pt, far past the bottom bound; each request waits for a readback paint
   for _ in 0..50 {
     c.ok(wheel(-3));
   }
-  let s = state(&mut c);
+  let s = until_still(&mut c).pop().unwrap().1;
   let content = &s["content"];
   let bottom = content[1].as_f64().unwrap() + content[3].as_f64().unwrap();
   // one viewport past the content: its bottom edge at the top of the view
   let want = bottom;
   assert!((origin(&s).1 - want).abs() < 1.0, "{s}, want {want}");
   assert_eq!(quit(app, c, &notebook), before);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_wheel_notch_glides_and_then_rests() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("glide");
+  let notch = |dy: i32| json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "lines"});
+  let s0 = state(&mut c);
+  let y0 = origin(&s0).1;
+  let full = 120.0 / px_per_pt(&s0);
+  c.ok(json!({"cmd": "stats", "reset": true}));
+  c.ok(notch(-3));
+  let seen = until_still(&mut c);
+  let ys: Vec<f64> = seen.iter().map(|(_, s)| origin(s).1 - y0).collect();
+  assert!(ys.windows(2).all(|w| w[1] >= w[0]), "{ys:?}");
+  assert!(
+    ys.iter().any(|y| *y > 0.1 * full && *y < 0.9 * full),
+    "on the way: {ys:?}"
+  );
+  assert!((ys.last().unwrap() - full).abs() < 0.01, "{ys:?}, want {full}");
+  let frames = c.ok(json!({"cmd": "stats", "reset": true}))["frame_ms"]["n"]
+    .as_u64()
+    .unwrap();
+  assert!(frames >= 3, "{frames} frames for a glide");
+  std::thread::sleep(Duration::from_millis(300));
+  let idle = c.ok(json!({"cmd": "stats"}));
+  assert_eq!(idle["frame_ms"]["n"], 0, "nothing is drawn after the end: {idle}");
+
+  // a finer delta is not eased
+  let y = origin(&state(&mut c)).1;
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -1, "unit": "lines"}));
+  let s = state(&mut c);
+  assert_eq!(s["animating"], false, "{s}");
+  assert!((origin(&s).1 - y - full / 3.0).abs() < 0.01, "{s}");
+
+  // the page stays where it is under a pen that is down
+  std::thread::sleep(Duration::from_millis(150));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(notch(-3));
+  c.ok(pointer("pen", "down", &[(400.0, 300.0)], json!({"px": true})));
+  let held = state(&mut c);
+  assert_eq!(held["animating"], false, "the contact stops the glide: {held}");
+  c.ok(notch(-3));
+  let s = state(&mut c);
+  assert_eq!(s["animating"], false, "{s}");
+  assert_eq!(origin(&s), origin(&held));
+  c.ok(pointer("pen", "move", &[(440.0, 320.0)], json!({"px": true})));
+  c.ok(pointer("pen", "up", &[(440.0, 320.0)], json!({"px": true})));
+  assert_eq!(quit(app, c, &notebook), before + 1);
 }
 
 /// A touch drag in canvas pixels from the canvas centre upwards by 300 px over 100 ms (t_ms 1000 to 1100, samples

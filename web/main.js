@@ -72,7 +72,7 @@ for (const type of ["error", "unhandledrejection"]) {
 function draw() {
   let more;
   try {
-    more = viewer.frame();
+    more = viewer.frame(document.timeline.currentTime ?? performance.now());
   } catch (e) {
     // the page stops drawing: the cursor must not stay hidden
     contextLost = true;
@@ -793,6 +793,9 @@ function input() {
     window.addEventListener(type, (e) => (ctrlHeld = e.ctrlKey), true);
   }
   window.addEventListener("blur", () => (ctrlHeld = false));
+  // Shift and Ctrl change what the wheel does; any other key stops a glide or fling
+  const modifiers = ["Shift", "Control", "Alt", "Meta"];
+  window.addEventListener("keydown", (e) => !e.repeat && !modifiers.includes(e.key) && viewer?.stop_scroll(), true);
   stage.addEventListener(
     "wheel",
     (e) => {
@@ -801,7 +804,9 @@ function input() {
       const dpr = window.devicePixelRatio || 1;
       const r = canvas.getBoundingClientRect();
       const [x, y] = [(e.clientX - r.left) * dpr, (e.clientY - r.top) * dpr];
-      viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, e.ctrlKey || e.metaKey, e.shiftKey, e.ctrlKey && !ctrlHeld, x, y);
+      const zoom = e.ctrlKey || e.metaKey;
+      const pinch = e.ctrlKey && !ctrlHeld;
+      viewer.wheel(e.deltaX, e.deltaY, e.deltaMode, zoom, e.shiftKey, pinch, x, y, e.wheelDelta);
       redraw();
     },
     { passive: false },
@@ -886,7 +891,7 @@ async function main() {
   }
   viewer.resize(canvas.width, canvas.height, window.devicePixelRatio || 1);
   viewer.set_device(deviceId());
-  // fling and animated zoom follow the system setting, also when it changes
+  // wheel glide, fling and animated zoom follow the system setting, also when it changes
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   viewer.set_reduced_motion(motion.matches);
   motion.addEventListener("change", (e) => viewer.set_reduced_motion(e.matches));

@@ -182,7 +182,7 @@ before publication. Verify with `writer_lock_error_prevents_edits_and_imports` a
 
 ### M14-4 Scrolling and panning dense handwriting across zoom levels
 
-Status: scrolling passes (Windows W3, 2026-12-21, laptop, main `3737f4a`: frame p99 <= 6.6 ms, input to present p99 <= 20.6 ms at 30-125 %); the 70/80 % delay did not reproduce with synthetic input or for the user. Open: a real wheel notch on the dense page lags OneNote by 1-2 frames and oxnote has no wheel glide (OneNote glides about 270 ms).
+Status: scrolling passes (Windows W3, 2026-12-21, laptop, main `3737f4a`: frame p99 <= 6.6 ms, input to present p99 <= 20.6 ms at 30-125 %); the 70/80 % delay did not reproduce with synthetic input or for the user. Open: a real wheel notch on the dense page lags OneNote by 1-2 frames; the wheel glide is M19-5.
 
 On Windows, scrolling and panning a densely handwritten imported page at about 30 % zoom visibly lagged.
 OneNote moved smoothly on the same laptop. Reproduce in a release build on P2 and with a shareable synthetic

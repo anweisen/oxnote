@@ -1,4 +1,4 @@
-//! Canvas navigation: scroll bounds, eased zoom animation and kinetic touch fling. Pure state over [`View`].
+//! Canvas navigation: scroll bounds, eased zoom animation, wheel glide and kinetic touch fling. Pure state over [`View`].
 
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -25,8 +25,42 @@ pub const PINCH_PX: f32 = 100.0;
 /// Whether a wheel delta in lines comes from a notched wheel. Touchpad pinches arrive as Ctrl + wheel with any delta:
 /// animating the large ones as notches between direct small ones makes the zoom jump.
 pub fn whole_notches(lines: f32) -> bool {
-  let notches = lines / LINES_PER_NOTCH;
-  notches.abs() > 0.5 && (notches - notches.round()).abs() < 1e-3
+  notches_of(lines, LINES_PER_NOTCH)
+}
+
+/// Whether a wheel delta is one or more whole notches of `per_notch` (lines, characters) each.
+pub fn notches_of(delta: f32, per_notch: f32) -> bool {
+  let notches = delta / per_notch;
+  notches.is_finite() && notches.abs() > 0.5 && (notches - notches.round()).abs() < 1e-3
+}
+
+/// A browser's pixel wheel delta at least this large (CSS pixels) may be a notch of a mouse wheel.
+pub const NOTCH_MIN_PX: f32 = 50.0;
+
+/// Whether a browser's wheel event in pixels is a notch of a mouse wheel: large, and its `wheelDelta` (120 per notch)
+/// is whole notches. Fast touchpad scrolling is as large, but its `wheelDelta` follows the pixels. Unknown: no notch.
+pub fn pixel_notch(delta_px: f32, wheel_delta: f32) -> bool {
+  delta_px.abs() >= NOTCH_MIN_PX && notches_of(wheel_delta, 120.0)
+}
+
+/// How long a wheel notch glides.
+pub const GLIDE_MS: f64 = 250.0;
+/// A notch added to a glide speeds it up over this time.
+const GLIDE_RAMP_MS: f64 = 32.0;
+/// The first frame of a glide or fling shows this much of it.
+pub const FRAME_MS: f64 = 16.0;
+/// Deltas this soon after one finer than a notch belong to the same touchpad or high-resolution wheel.
+const PRECISE_STREAM_MS: f64 = 100.0;
+
+/// When a frame started at `now_ms` is seen: at the coming refresh, however late after the last one it started.
+/// `refresh`: time since some refresh (negative before one) and the refresh period, in ms; `now_ms` if unknown.
+pub fn shown_ms(now_ms: f64, refresh: Option<(f64, f64)>) -> f64 {
+  match refresh {
+    Some((since, period)) if since.is_finite() && (1.0..=100.0).contains(&period) => {
+      now_ms - since.rem_euclid(period) + period
+    }
+    _ => now_ms,
+  }
 }
 pub const ZOOM_ANIM_MS: f64 = 120.0;
 pub const SCROLL_MARGIN_PT: f32 = 24.0;
@@ -125,12 +159,96 @@ struct Sample {
 struct Fling {
   vx: f32,
   vy: f32,
-  /// Frame clock timestamp of the first `step` after `release` (t = 0 for decay).
+  /// Start of the decay on the frame clock: [`FRAME_MS`] before the first `step`, which already moves on.
   start_ms: Option<f64>,
   /// Frame clock timestamp of the latest `step`.
   last_now_ms: Option<f64>,
   applied_x: f64,
   applied_y: f64,
+}
+
+/// One axis of the view's origin gliding to `target` after wheel notches, in points and ms: the speed goes from `v0` to
+/// `peak` within `ramp`, then falls to zero at `len` (cubic ease-out).
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+  target: f32,
+  distance: f64,
+  v0: f64,
+  peak: f64,
+  ramp: f64,
+  len: f64,
+  start_ms: Option<f64>,
+  /// Time into the glide of the latest `step`.
+  t: f64,
+}
+
+impl Glide {
+  /// Over `distance` to `target`, going on from the speed `v0` (zero at rest: starts at full speed).
+  fn new(target: f32, distance: f64, v0: f64, start_ms: Option<f64>) -> Self {
+    let (peak, ramp, len) = if v0 == 0.0 {
+      (3.0 * distance / GLIDE_MS, 0.0, GLIDE_MS)
+    } else if v0 / distance * GLIDE_MS >= 3.0 {
+      // fast enough to arrive by slowing down alone
+      (v0, 0.0, 3.0 * distance / v0)
+    } else {
+      let peak = (distance - v0 * GLIDE_RAMP_MS / 2.0) / (GLIDE_RAMP_MS / 2.0 + (GLIDE_MS - GLIDE_RAMP_MS) / 3.0);
+      (peak, GLIDE_RAMP_MS, GLIDE_MS)
+    };
+    Glide {
+      target,
+      distance,
+      v0,
+      peak,
+      ramp,
+      len,
+      start_ms,
+      t: 0.0,
+    }
+  }
+
+  /// Share of the slowing down still ahead.
+  fn left(&self) -> f64 {
+    ((self.len - self.t) / (self.len - self.ramp)).clamp(0.0, 1.0)
+  }
+
+  fn remaining(&self) -> f64 {
+    if self.t < self.ramp {
+      self.distance - self.t * (self.v0 + (self.peak - self.v0) * self.t / (2.0 * self.ramp))
+    } else {
+      self.peak * (self.len - self.ramp) / 3.0 * self.left().powi(3)
+    }
+  }
+
+  /// Points per ms, zero before the first step.
+  fn speed(&self) -> f64 {
+    if self.start_ms.is_none() {
+      0.0
+    } else if self.t < self.ramp {
+      self.v0 + (self.peak - self.v0) * self.t / self.ramp
+    } else {
+      self.peak * self.left().powi(2)
+    }
+  }
+
+  /// Moves to `now_ms`; the new origin, and whether it goes on.
+  fn step(&mut self, now_ms: f64) -> (f32, bool) {
+    let start = *self.start_ms.get_or_insert(now_ms - FRAME_MS);
+    self.t = self.t.max(now_ms - start);
+    if self.t >= self.len {
+      return (self.target, false);
+    }
+    ((f64::from(self.target) - self.remaining()) as f32, true)
+  }
+}
+
+/// Lets the axis at `origin` glide to `target`, going on at its present speed unless that leads away from it.
+fn aim(glide: &mut Option<Glide>, origin: f32, target: f32) {
+  let distance = f64::from(target) - f64::from(origin);
+  let (v0, start_ms) = match glide {
+    Some(g) if g.speed() * distance > 0.0 => (g.speed(), g.start_ms.map(|s| s + g.t)),
+    _ => (0.0, None),
+  };
+  *glide = (distance != 0.0).then(|| Glide::new(target, distance, v0, start_ms));
 }
 
 #[derive(Clone, Debug, Default)]
@@ -139,6 +257,10 @@ pub struct Navigator {
   reduced_motion: bool,
   zoom: Option<ZoomAnim>,
   fling: Option<Fling>,
+  glide_x: Option<Glide>,
+  glide_y: Option<Glide>,
+  /// When a wheel or touchpad delta finer than a notch came last.
+  precise_ms: Option<f64>,
   samples: VecDeque<Sample>,
 }
 
@@ -150,13 +272,48 @@ impl Navigator {
   pub fn set_reduced_motion(&mut self, reduced: bool) {
     self.reduced_motion = reduced;
     if reduced {
-      self.fling = None;
-      self.samples.clear();
+      self.stop_scroll();
     }
   }
 
-  pub fn pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32) {
+  /// Scrolls by a wheel or touchpad delta. Whole notches of a mouse wheel (`notch`) glide there with the next frames,
+  /// adding up; anything finer follows the fingers and moves the view at once.
+  pub fn scroll(&mut self, view: &mut View, dx_px: f32, dy_px: f32, notch: bool, now_ms: f64) {
     self.stop_fling();
+    if !(dx_px.is_finite() && dy_px.is_finite()) {
+      return;
+    }
+    let streaming = self.precise_ms.is_some_and(|t| now_ms - t <= PRECISE_STREAM_MS);
+    // during a zoom animation, which moves the origin itself, there is nothing to glide on
+    let glides = notch && !streaming && !self.reduced_motion && self.zoom.is_none();
+    let from = view.origin;
+    let mut to = *view;
+    to.pan_px(dx_px, dy_px);
+    let (dx, dy) = (to.origin.x - from.x, to.origin.y - from.y);
+    let ahead = |glide: &Option<Glide>, origin: f32, d: f32| match glide {
+      // turning back drops what is left of the way there
+      Some(g) if (g.target - origin) * d >= 0.0 => g.target + d,
+      _ => origin + d,
+    };
+    let mut target = *view;
+    target.origin = Point::new(ahead(&self.glide_x, from.x, dx), ahead(&self.glide_y, from.y, dy));
+    clamp(&mut target, self.content);
+    if !glides {
+      if !notch || streaming {
+        self.precise_ms = Some(now_ms);
+      }
+      view.origin = to.origin;
+      clamp(view, self.content);
+      if self.glide_x.is_none() && self.glide_y.is_none() {
+        return;
+      }
+    }
+    aim(&mut self.glide_x, view.origin.x, target.origin.x);
+    aim(&mut self.glide_y, view.origin.y, target.origin.y);
+  }
+
+  pub fn pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32) {
+    self.stop_scroll();
     if !(dx_px.is_finite() && dy_px.is_finite()) {
       return;
     }
@@ -166,6 +323,7 @@ impl Navigator {
 
   pub fn touch_pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32, t_ms: f64) {
     self.fling = None;
+    self.stop_glide();
     view.pan_px(dx_px, dy_px);
     clamp(view, self.content);
     if !self.reduced_motion {
@@ -187,7 +345,7 @@ impl Navigator {
   }
 
   pub fn wheel_zoom(&mut self, view: &mut View, notches: f32, at_px: Point, now_ms: f64) {
-    self.stop_fling();
+    self.stop_scroll();
     if !notches.is_finite() || notches == 0.0 {
       clamp(view, self.content);
       return;
@@ -215,7 +373,7 @@ impl Navigator {
     if self.reduced_motion || !factor.is_finite() || factor <= 0.0 {
       return self.zoom_by(view, factor, at_px);
     }
-    self.stop_fling();
+    self.stop_scroll();
     let base = self.zoom.map_or(view.zoom, |a| a.target);
     self.zoom = Some(ZoomAnim {
       from: view.zoom,
@@ -273,10 +431,20 @@ impl Navigator {
     });
   }
 
-  /// Stop any running fling or zoom animation at the current view and drop recorded touch samples.
+  /// Stop any running glide, fling or zoom animation at the current view and drop recorded touch samples.
   pub fn stop(&mut self) {
     self.zoom = None;
+    self.stop_scroll();
+  }
+
+  /// Stops a wheel glide or fling where the view is now; a zoom animation goes on.
+  pub fn stop_scroll(&mut self) {
     self.stop_fling();
+    self.stop_glide();
+  }
+
+  fn stop_glide(&mut self) {
+    (self.glide_x, self.glide_y) = (None, None);
   }
 
   fn stop_fling(&mut self) {
@@ -323,8 +491,24 @@ impl Navigator {
       }
     }
 
+    if self.glide_x.is_some() || self.glide_y.is_some() {
+      for (glide, origin) in [
+        (&mut self.glide_x, &mut view.origin.x),
+        (&mut self.glide_y, &mut view.origin.y),
+      ] {
+        if let Some(g) = glide {
+          let (to, more) = g.step(now_ms);
+          *origin = to;
+          if !more {
+            *glide = None;
+          }
+        }
+      }
+      clamp(view, self.content);
+    }
+
     if let Some(mut fling) = self.fling {
-      let start_ms = *fling.start_ms.get_or_insert(now_ms);
+      let start_ms = *fling.start_ms.get_or_insert(now_ms - FRAME_MS);
       fling.last_now_ms = Some(now_ms);
       let t = (now_ms - start_ms).max(0.0);
       let decay = (-t / FLING_TAU_MS).exp();
@@ -361,10 +545,13 @@ impl Navigator {
     self.animating()
   }
 
-  /// How fast a fling moves the view's origin now, in page points per second (`Point::ZERO` without one): the
+  /// How fast a glide or fling moves the view's origin now, in page points per second (`Point::ZERO` without one): the
   /// direction to load content ahead in ([`prefetch_rect`]).
   pub fn velocity_pt_per_s(&self, view: &View) -> Point {
-    let Some(f) = &self.fling else { return Point::ZERO };
+    let Some(f) = &self.fling else {
+      let speed = |g: &Option<Glide>| g.map_or(0.0, |g| g.speed() * 1000.0) as f32;
+      return Point::new(speed(&self.glide_x), speed(&self.glide_y));
+    };
     let k = view.px_per_pt();
     if !(k > 0.0 && k.is_finite()) {
       return Point::ZERO;
@@ -379,7 +566,7 @@ impl Navigator {
   }
 
   pub fn animating(&self) -> bool {
-    self.zoom.is_some() || self.fling.is_some()
+    self.zoom.is_some() || self.fling.is_some() || self.glide_x.is_some() || self.glide_y.is_some()
   }
 }
 
@@ -989,8 +1176,8 @@ mod tests {
     assert!(nav.step(&mut view, 116.0));
     assert!(view.origin.y > y);
     let v1 = nav.velocity_pt_per_s(&view);
-    // 2.5 px/ms, after 16 ms of decay
-    let expected = 2500.0 * (-16.0f64 / FLING_TAU_MS).exp() as f32 / view.px_per_pt();
+    // 2.5 px/ms, after 16 ms of decay and those of the first frame
+    let expected = 2500.0 * (-(16.0 + FRAME_MS) / FLING_TAU_MS).exp() as f32 / view.px_per_pt();
     assert_close(v1.y, expected, 1.0);
     assert_close(v1.x, 0.0, 1e-6);
     assert!(nav.step(&mut view, 116.0 + FLING_TAU_MS));
@@ -1006,5 +1193,307 @@ mod tests {
     assert_close(ahead.origin.y, visible.origin.y - visible.size.height * 0.25, 1e-2);
     nav.stop();
     assert_eq!(nav.velocity_pt_per_s(&view), Point::ZERO);
+  }
+
+  /// Distance of one wheel notch at `default_view`, in points.
+  fn notch_pt(view: &View) -> f32 {
+    NOTCH_PX / view.px_per_pt()
+  }
+
+  fn notch_down(nav: &mut Navigator, view: &mut View, now_ms: f64) {
+    nav.scroll(view, 0.0, -NOTCH_PX, true, now_ms);
+  }
+
+  #[test]
+  fn a_notch_glides_the_same_way_at_any_frame_rate() {
+    for dt in [2.0, 4.0, 6.9, 8.0, 16.7, 33.0] {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      notch_down(&mut nav, &mut view, 0.0);
+      assert_eq!(view.origin, Point::ZERO, "moved by frames only");
+      let mut now = 1000.0;
+      while nav.step(&mut view, now) {
+        // wherever a frame falls, it shows the same curve
+        let left = 1.0 - (now - 1000.0 + FRAME_MS) / GLIDE_MS;
+        assert_close(view.origin.y, notch_pt(&view) * (1.0 - left.powi(3)) as f32, 1e-2);
+        now += dt;
+      }
+      assert_close(view.origin.y, notch_pt(&view), 1e-3);
+      assert_eq!(view.origin.x, 0.0);
+      let took = now - 1000.0 + FRAME_MS;
+      assert!((GLIDE_MS..GLIDE_MS + dt).contains(&took), "dt={dt} took {took}");
+      assert!(!nav.animating());
+      assert!(!nav.step(&mut view, now + dt), "nothing moves after the end");
+    }
+  }
+
+  #[test]
+  fn the_first_frame_after_a_notch_moves_most() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    notch_down(&mut nav, &mut view, 0.0);
+    let (mut last, mut steps) = (0.0, Vec::new());
+    for frame in 0..15 {
+      nav.step(&mut view, 500.0 + f64::from(frame) * 16.0);
+      steps.push(view.origin.y - last);
+      last = view.origin.y;
+    }
+    let share = steps[0] / notch_pt(&view);
+    assert!((0.15..0.25).contains(&share), "first frame shows {share}");
+    assert!(
+      steps.windows(2).all(|w| w[1] < w[0]),
+      "slows down all the way: {steps:?}"
+    );
+  }
+
+  #[test]
+  fn added_notches_keep_the_speed_and_add_up() {
+    // a second notch at every point of the first glide
+    for at in 1..=58 {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      notch_down(&mut nav, &mut view, 0.0);
+      let mut now = 0.0;
+      for _ in 0..at {
+        nav.step(&mut view, now);
+        now += 4.0;
+      }
+      let before = nav.velocity_pt_per_s(&view).y;
+      notch_down(&mut nav, &mut view, now);
+      assert_close(nav.velocity_pt_per_s(&view).y, before, before.abs() * 1e-3 + 1e-3);
+      let (mut y, mut speed) = (view.origin.y, before);
+      let most = 3000.0 * notch_pt(&view) / GLIDE_MS as f32;
+      now -= 4.0;
+      loop {
+        now += 1.0;
+        let more = nav.step(&mut view, now);
+        assert!(view.origin.y >= y - 1e-3, "never back");
+        let v = nav.velocity_pt_per_s(&view).y;
+        assert!(
+          (v - speed).abs() < most * 0.1,
+          "speed jumps from {speed} to {v} (at {at})"
+        );
+        (y, speed) = (view.origin.y, v);
+        if !more {
+          break;
+        }
+      }
+      assert_close(view.origin.y, 2.0 * notch_pt(&view), 1e-2);
+    }
+  }
+
+  #[test]
+  fn a_spinning_wheel_never_stands_still() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    let (mut last, mut steps) = (0.0, Vec::new());
+    for frame in 0..60 {
+      let now = f64::from(frame) * 8.0;
+      if frame % 6 == 0 && frame < 48 {
+        notch_down(&mut nav, &mut view, now);
+      }
+      nav.step(&mut view, now);
+      steps.push(view.origin.y - last);
+      last = view.origin.y;
+    }
+    let steady = &steps[12..46];
+    let (min, max) = (steady.iter()).fold((f32::MAX, 0.0f32), |(a, b), s| (a.min(*s), b.max(*s)));
+    assert!(min > 0.5 * max, "{min}..{max}");
+    step_to_end(&mut nav, &mut view, 480.0, 8.0);
+    assert_close(view.origin.y, 8.0 * notch_pt(&view), 1e-2);
+  }
+
+  #[test]
+  fn notches_before_a_frame_count_as_one() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    notch_down(&mut nav, &mut view, 0.0);
+    notch_down(&mut nav, &mut view, 1.0);
+    nav.step(&mut view, 10.0);
+    let two = view.origin.y;
+    let (mut nav, mut view) = (default_nav(), default_view());
+    nav.scroll(&mut view, 0.0, -2.0 * NOTCH_PX, true, 0.0);
+    nav.step(&mut view, 10.0);
+    assert_close(two, view.origin.y, 1e-3);
+  }
+
+  #[test]
+  fn turning_the_wheel_back_turns_the_page_at_once() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    for i in 0..5 {
+      notch_down(&mut nav, &mut view, f64::from(i));
+    }
+    nav.step(&mut view, 16.0);
+    nav.step(&mut view, 32.0);
+    let turned = view.origin.y;
+    nav.scroll(&mut view, 0.0, NOTCH_PX, true, 40.0);
+    nav.step(&mut view, 48.0);
+    assert!(
+      view.origin.y < turned - 0.15 * notch_pt(&view),
+      "{} from {turned}",
+      view.origin.y
+    );
+    step_to_end(&mut nav, &mut view, 64.0, 16.0);
+    assert_close(view.origin.y, turned - notch_pt(&view), 1e-2);
+  }
+
+  #[test]
+  fn a_glide_eases_into_the_bounds() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    nav.scroll(&mut view, 0.0, NOTCH_PX * 10.0, true, 0.0);
+    assert!(nav.step(&mut view, 0.0));
+    assert!(view.origin.y > -SCROLL_MARGIN_PT, "{}", view.origin.y);
+    step_to_end(&mut nav, &mut view, 16.0, 16.0);
+    assert_close(view.origin.y, -SCROLL_MARGIN_PT, 1e-4);
+    nav.scroll(&mut view, 0.0, NOTCH_PX, true, 600.0);
+    assert!(!nav.animating(), "nothing to draw at the bound");
+  }
+
+  #[test]
+  fn sideways_and_down_glide_side_by_side() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    notch_down(&mut nav, &mut view, 0.0);
+    nav.step(&mut view, 0.0);
+    nav.scroll(&mut view, -NOTCH_PX, 0.0, true, 10.0);
+    step_to_end(&mut nav, &mut view, 16.0, 16.0);
+    assert_point_close(view.origin, Point::new(notch_pt(&view), notch_pt(&view)), 1e-2);
+  }
+
+  #[test]
+  fn precise_scrolling_is_not_eased() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    nav.scroll(&mut view, 0.0, -30.0, false, 0.0);
+    assert_close(view.origin.y, 30.0 / view.px_per_pt(), 1e-4);
+    assert!(!nav.animating());
+    // a step of a touchpad's stream that happens to have the size of a notch
+    nav.scroll(&mut view, 0.0, -NOTCH_PX, true, 16.0);
+    assert_close(view.origin.y, 150.0 / view.px_per_pt(), 1e-4);
+    assert!(!nav.animating());
+    // the wheel, later
+    notch_down(&mut nav, &mut view, 16.0 + PRECISE_STREAM_MS + 1.0);
+    assert!(nav.animating());
+  }
+
+  #[test]
+  fn precise_scrolling_during_a_glide_loses_no_distance() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    notch_down(&mut nav, &mut view, 0.0);
+    nav.step(&mut view, 0.0);
+    let y = view.origin.y;
+    nav.scroll(&mut view, 0.0, -30.0, false, 8.0);
+    assert_close(view.origin.y, y + 30.0 / view.px_per_pt(), 1e-3);
+    step_to_end(&mut nav, &mut view, 16.0, 16.0);
+    assert_close(view.origin.y, 150.0 / view.px_per_pt(), 1e-2);
+  }
+
+  #[test]
+  fn other_input_stops_a_glide() {
+    let at = Point::new(300.0, 200.0);
+    type Input = fn(&mut Navigator, &mut View, Point);
+    let inputs: [(&str, Input); 6] = [
+      ("contact", |n, _, _| n.stop()),
+      ("key", |n, _, _| n.stop_scroll()),
+      ("drag", |n, v, _| n.pan(v, 0.0, 0.0)),
+      ("finger", |n, v, _| n.touch_pan(v, 0.0, 0.0, 20.0)),
+      ("pinch", |n, v, at| n.zoom_by(v, 1.0, at)),
+      ("reduced motion", |n, _, _| n.set_reduced_motion(true)),
+    ];
+    for (name, input) in inputs {
+      let (mut nav, mut view) = (default_nav(), default_view());
+      notch_down(&mut nav, &mut view, 0.0);
+      nav.step(&mut view, 16.0);
+      let y = view.origin.y;
+      input(&mut nav, &mut view, at);
+      assert!(!nav.animating(), "{name}");
+      assert!(!nav.step(&mut view, 32.0));
+      assert_eq!(view.origin.y, y, "{name}");
+      assert_eq!(nav.velocity_pt_per_s(&view), Point::ZERO, "{name}");
+    }
+    let (mut nav, mut view) = (default_nav(), default_view());
+    notch_down(&mut nav, &mut view, 0.0);
+    nav.step(&mut view, 16.0);
+    let fixed = view.to_page(at);
+    nav.wheel_zoom(&mut view, 1.0, at, 20.0);
+    step_to_end(&mut nav, &mut view, 32.0, 16.0);
+    assert_point_close(view.to_page(at), fixed, 1e-3);
+  }
+
+  #[test]
+  fn reduced_motion_scrolls_at_once() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    nav.set_reduced_motion(true);
+    notch_down(&mut nav, &mut view, 0.0);
+    assert_close(view.origin.y, notch_pt(&view), 1e-4);
+    assert!(!nav.animating());
+  }
+
+  #[test]
+  fn a_glide_tells_its_speed() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    notch_down(&mut nav, &mut view, 0.0);
+    nav.step(&mut view, 0.0);
+    let (y, v) = (view.origin.y, nav.velocity_pt_per_s(&view));
+    nav.step(&mut view, 1.0);
+    assert_close(v.y, (view.origin.y - y) * 1000.0, v.y * 0.02);
+    assert_eq!(v.x, 0.0);
+  }
+
+  #[test]
+  fn a_fling_goes_on_with_its_first_frame() {
+    let (mut nav, mut view) = (default_nav(), default_view());
+    for i in 0..=12 {
+      nav.touch_pan(&mut view, 0.0, -16.0, f64::from(i * 8));
+    }
+    nav.release(96.0);
+    let y = view.origin.y;
+    nav.step(&mut view, 5000.0);
+    // 2 px/ms: the page does not stop for a frame when the finger lifts
+    let moved = (view.origin.y - y) * view.px_per_pt();
+    assert!((28.0..=32.0).contains(&moved), "{moved} px");
+  }
+
+  #[test]
+  fn uneven_frame_starts_give_even_motion() {
+    // starts 0.5 to 6 ms after the refresh they were asked for, one refresh missed
+    let period = 1000.0 / 60.0;
+    let starts = [(0, 0.5), (1, 6.0), (2, 1.0), (3, 4.0), (5, 0.7), (6, 5.0)];
+    for (refresh, late) in starts {
+      let now = 700.0 + f64::from(refresh) * period + late;
+      // the refresh last reported may be a few back, or the coming one
+      for reported in [-3.0, 0.0, 1.0] {
+        let since = late - reported * period;
+        let shown = shown_ms(now, Some((since, period)));
+        let want = 700.0 + f64::from(refresh + 1) * period;
+        assert!((shown - want).abs() < 1e-6, "{shown}, want {want}");
+      }
+    }
+    assert_eq!(shown_ms(5.0, None), 5.0);
+    assert_eq!(shown_ms(5.0, Some((1.0, 0.0))), 5.0);
+    assert_eq!(shown_ms(5.0, Some((1.0, f64::NAN))), 5.0);
+  }
+
+  #[test]
+  fn browser_notches() {
+    // delta in CSS pixels, wheelDelta: Chrome on Windows and Linux, Firefox, two at once
+    for (px, ticks) in [(100.0, -120.0), (-120.0, 120.0), (57.0, -120.0), (200.0, -240.0)] {
+      assert!(pixel_notch(px, ticks), "{px} {ticks}");
+    }
+    // touchpads (1 or 3 per pixel), a wheel finer than notches, no wheelDelta (an older main.js, no browser value)
+    for (px, ticks) in [
+      (64.0, -64.0),
+      (53.0, -159.0),
+      (50.0, -60.0),
+      (4.0, -12.0),
+      (40.0, -120.0),
+      (100.0, 0.0),
+    ] {
+      assert!(!pixel_notch(px, ticks), "{px} {ticks}");
+    }
+    assert!(!pixel_notch(100.0, f32::NAN));
+  }
+
+  #[test]
+  fn notches_follow_the_system_wheel_setting() {
+    for (delta, per_notch) in [(3.0, 3.0), (-5.0, 5.0), (1.0, 1.0), (-2.0, 1.0)] {
+      assert!(notches_of(delta, per_notch), "{delta} at {per_notch}");
+    }
+    for (delta, per_notch) in [(3.0, 5.0), (0.25, 1.0), (0.0, 3.0), (3.0, 0.0)] {
+      assert!(!notches_of(delta, per_notch), "{delta} at {per_notch}");
+    }
   }
 }
