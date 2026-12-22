@@ -7,7 +7,10 @@
 //! angle rules make them. Lines turn to the page axes and diagonals first, then the rest turn parallel or
 //! perpendicular to a line that was drawn that way, compared as drawn, so the first rule cannot split a pair.
 //!
-//! What a plain shape and a letter share (c, l, o, s, v) cannot be told apart here; the hold is the user's word for it.
+//! What a plain shape and a letter share cannot be told apart here; the hold is the user's word for it. Of letters and
+//! digits these fit when the pen is held: c, l, L, o, v, z, 4 drawn open and 7 from about 30 px; D, s and often 3, 5, J,
+//! rarely e and U from about 60 px (rates in the M18 milestone). Smaller cornered strokes with curves stay ink, except
+//! a J that passes for two lines now and then.
 //!
 //! # Guesses to tune on the real pen
 //!
@@ -27,6 +30,12 @@ const HOLD_RADIUS_PX: f64 = 4.5;
 const HOLD_SAMPLES: usize = 8;
 /// Smaller strokes stay as drawn: at that size a shape looks like a letter.
 const MIN_SIZE_PX: f64 = 30.;
+/// Samples are averaged over steps this long, whichever is longest: px, part of the size, or multiples of the noise
+/// from sample to sample, which otherwise adds up to false length and false corners. The noise counts only up to twice
+/// the tolerance, so that shading is not averaged into a line.
+const STEP_PX: f64 = 1.;
+const STEP_OF_SIZE: f64 = 0.015;
+const STEP_OF_SHAKE: f64 = 1.5;
 /// Largest distance of a sample from the fitted shape, whichever is larger: hand tremor in px, or part of the size.
 const TOLERANCE_PX: f64 = 2.;
 const TOLERANCE_OF_SIZE: f64 = 0.03;
@@ -34,6 +43,8 @@ const TOLERANCE_OF_SIZE: f64 = 0.03;
 const LINE_TOLERANCE_OF_LENGTH: f64 = 0.04;
 /// Round strokes with at least this many corners are polygons, however well a circle fits.
 const POLYGON_CORNERS: usize = 3;
+/// An ellipse with axes at least this equal is meant as a circle.
+const NEARLY_ROUND: f64 = 0.88;
 /// Ends closer than this part of the size are meant to meet.
 const CLOSING_GAP_OF_SIZE: f64 = 0.08;
 /// No part of a cornered shape is shorter than this many tolerances: shorter ones fit anything.
@@ -57,6 +68,10 @@ const MAX_PARTS: usize = 10;
 const MAX_LENGTH_OF_SIZE: f64 = 4.;
 /// An open stroke with curved parts has at most this many parts: beyond that it reads as a letter (g, 2, y).
 const MAX_OPEN_CURVED_PARTS: usize = 3;
+/// A closed one with more than one curve: beyond that it is a bad oval matched piece by piece, or a cloud.
+const MAX_CLOSED_CURVED_PARTS: usize = 2;
+/// Cornered strokes with curves and single cubics are letters below this size (3, 5, e, J up to about 40 px high).
+const MIN_CURVED_SIZE_PX: f64 = 56.;
 /// A cubic replaces a part at most this many times as long as its chord: an S or a wave, not a loop.
 const MAX_CURVE_OF_CHORD: f64 = 2.;
 /// Lines this close to a page axis, a page diagonal, or parallel or perpendicular to another line snap to it.
@@ -65,6 +80,9 @@ const SNAP_DEG: f64 = 6.;
 /// moves its ends by 5.3 % of its length; the rest is for intersecting two turned lines. A sharp corner can need more:
 /// then its lines keep their drawn direction.
 const MAX_MOVE_OF_SIZE: f64 = 0.08;
+/// Nor further than this on screen. A single line has only this limit: it turns about the point where the pen came
+/// down, so its other end moves by up to 10.5 % of its length.
+const MAX_MOVE_PX: f64 = 48.;
 
 // Limits, not tuning: bounded work, and how closely the drawn polyline follows the fitted curves.
 const MAX_SAMPLES: usize = 1 << 16;
@@ -271,12 +289,18 @@ pub fn fit(raw: &[InkPoint], width: f32, points_per_pixel: f32) -> Option<Shape>
   let (raw, end) = without_hold(raw, HOLD_RADIUS_PX * pixel)?;
   let width = width * median_factor(raw)?;
   let path = Path::new(raw, end, pixel);
-  let size = path.size();
+  let size = diagonal(&path.points);
   if size < MIN_SIZE_PX * pixel || path.length() > MAX_LENGTH_OF_SIZE * size || !positive(width) {
     return None;
   }
   let (mut segments, joins, closed) = segments(path, size, pixel)?;
-  snap(&mut segments, &joins, closed, MAX_MOVE_OF_SIZE * size);
+  snap(
+    &mut segments,
+    &joins,
+    closed,
+    MAX_MOVE_OF_SIZE * size,
+    MAX_MOVE_PX * pixel,
+  );
   Some(Shape {
     width,
     closed,
@@ -321,7 +345,7 @@ fn median_factor(raw: &[InkPoint]) -> Option<f32> {
   Some((upper + factors[(factors.len() - 1) / 2]) * 0.5)
 }
 
-/// The drawn line without samples closer than a pixel to the one before.
+/// The drawn line, evenly smoothed: one point per step.
 struct Path {
   points: Vec<Vec2>,
   times: Vec<Option<u32>>,
@@ -331,20 +355,32 @@ struct Path {
 
 impl Path {
   fn new(raw: &[InkPoint], end: Vec2, pixel: f64) -> Self {
+    let drawn: Vec<_> = raw.iter().map(position).collect();
+    let size = diagonal(&drawn);
+    // How far samples lie from the middle of their neighbours, doubled: small for any smooth motion.
+    let mut shake: Vec<_> = drawn.windows(3).map(|w| (w[0] - w[1] * 2. + w[2]).len()).collect();
+    shake.sort_unstable_by(f64::total_cmp);
+    let shake = shake.get(shake.len() / 2).copied().unwrap_or(0.);
+    let step = (STEP_OF_SHAKE * shake)
+      .min(2. * tolerance(size, pixel))
+      .max(STEP_OF_SIZE * size)
+      .max(STEP_PX * pixel);
     let mut path = Self {
-      points: Vec::with_capacity(raw.len() + 1),
-      times: Vec::with_capacity(raw.len() + 1),
+      points: Vec::new(),
+      times: Vec::new(),
       along: Vec::new(),
     };
-    for p in raw {
-      if path
+    let mut from = 0;
+    while from < drawn.len() {
+      let near = |p: &&Vec2| (**p - drawn[from]).len() < step;
+      let count = drawn[from..].iter().take_while(near).count().max(1);
+      let sum = drawn[from..from + count].iter().fold(vec2(0., 0.), |sum, &p| sum + p);
+      // The pen came down where the shape starts.
+      path
         .points
-        .last()
-        .is_none_or(|&last| (position(p) - last).len() >= pixel)
-      {
-        path.points.push(position(p));
-        path.times.push(p.t_ms);
-      }
+        .push(if from == 0 { drawn[0] } else { sum * (1. / count as f64) });
+      path.times.push(raw[from + count / 2].t_ms);
+      from += count;
     }
     if path.points.last() != Some(&end) {
       path.points.push(end);
@@ -358,10 +394,15 @@ impl Path {
     self.along[self.along.len() - 1]
   }
 
-  fn size(&self) -> f64 {
-    extent(&self.points, vec2(1., 0.))
-      .1
-      .hypot(extent(&self.points, vec2(0., 1.)).1)
+  /// Position after `distance` along the path.
+  fn at(&self, distance: f64) -> Vec2 {
+    let i = self
+      .along
+      .partition_point(|&d| d <= distance)
+      .clamp(1, self.points.len() - 1);
+    let (from, to) = (self.along[i - 1], self.along[i]);
+    self.points[i - 1]
+      + (self.points[i] - self.points[i - 1]) * ((distance - from) / (to - from).max(f64::MIN_POSITIVE))
   }
 
   /// Joins the ends, cutting off what runs past the join by up to about `gap`.
@@ -399,7 +440,7 @@ impl Path {
       let after = (along[i] + window).rem_euclid(length);
       let a = along.partition_point(|&d| d <= before).saturating_sub(1);
       let b = along.partition_point(|&d| d < after).min(last);
-      let (u, v) = (points[i] - points[a], points[b] - points[i]);
+      let (u, v) = (points[i] - self.at(before), self.at(after) - points[i]);
       let turn = u.cross(v).atan2(u.dot(v)).abs().to_degrees();
       let slow = a < b && elapsed(a, b).is_some_and(|t| t > SLOWDOWN * average * (along[b] - along[a]));
       if turn >= if slow { SLOW_CORNER_DEG } else { CORNER_DEG } {
@@ -451,10 +492,19 @@ fn extent(points: &[Vec2], axis: Vec2) -> (f64, f64) {
   ((low + high) * 0.5, high - low)
 }
 
+fn tolerance(size: f64, pixel: f64) -> f64 {
+  (TOLERANCE_PX * pixel).max(TOLERANCE_OF_SIZE * size)
+}
+
+/// Diagonal of the bounding box.
+fn diagonal(points: &[Vec2]) -> f64 {
+  extent(points, vec2(1., 0.)).1.hypot(extent(points, vec2(0., 1.)).1)
+}
+
 /// The simplest segments within tolerance, the drawn position of every join including both ends, and whether they
 /// close. Lines between corners do not reach the joins yet, [`snap`] makes them meet.
 fn segments(mut path: Path, size: f64, pixel: f64) -> Option<(Vec<Segment>, Vec<Vec2>, bool)> {
-  let tolerance = (TOLERANCE_PX * pixel).max(TOLERANCE_OF_SIZE * size);
+  let tolerance = tolerance(size, pixel);
   let points = &path.points;
   let whole = |segment: Segment, closed| (vec![segment], vec![segment.start, segment.end], closed);
   if let Some(line) = line(points, points[0], points[points.len() - 1], tolerance) {
@@ -505,6 +555,10 @@ fn segments(mut path: Path, size: f64, pixel: f64) -> Option<(Vec<Segment>, Vec<
     })
     .collect::<Option<Vec<_>>>()?;
   let joins = cuts.iter().map(|&cut| points[cut]).collect();
+  let straight = parts.iter().all(|s| s.kind == SegmentKind::Line);
+  if !straight && size < MIN_CURVED_SIZE_PX * pixel {
+    return None;
+  }
   is_shape(&parts, closed).then_some((parts, joins, closed))
 }
 
@@ -602,7 +656,7 @@ fn arc(points: &[Vec2], tolerance: f64) -> Option<Segment> {
 /// A full circle, else a full ellipse, for points that go round about once. The ends need not meet.
 fn oval(points: &[Vec2], tolerance: f64) -> Option<Segment> {
   let (mean, axis) = principal_axis(points);
-  let full = |center: Vec2, u: Vec2, v: Vec2| {
+  let full = |center: Vec2, u: Vec2, v: Vec2, tolerance: f64| {
     if u.len().min(v.len()) < 2. * tolerance {
       return None;
     }
@@ -629,7 +683,7 @@ fn oval(points: &[Vec2], tolerance: f64) -> Option<Segment> {
   let [constant, slope_x, slope_y] = regress(samples().map(|(w, p)| (w, p, vec2(p.dot(p), 0.))))?.map(|v| v.x);
   let center = vec2(slope_x, slope_y) * 0.5;
   let radius = (constant + center.dot(center)).max(0.).sqrt();
-  if let Some(circle) = full(mean + center, vec2(radius, 0.), vec2(0., radius)) {
+  if let Some(circle) = full(mean + center, vec2(radius, 0.), vec2(0., radius), tolerance) {
     return Some(circle);
   }
 
@@ -643,7 +697,13 @@ fn oval(points: &[Vec2], tolerance: f64) -> Option<Segment> {
     let [middle, cosine, sine] = regress(angles)?;
     (center, u, v) = (mean + middle, cosine, sine);
   }
-  full(center, u, v)
+  let oval = full(center, u, v, tolerance)?;
+  // For half axes a and b, u and v give a b and a² + b².
+  let area = u.cross(v);
+  let round = 2. * area.abs() >= 2. * NEARLY_ROUND / (1. + NEARLY_ROUND * NEARLY_ROUND) * (u.dot(u) + v.dot(v));
+  let radius = area.abs().sqrt();
+  let circle = || full(center, vec2(radius, 0.), vec2(0., radius), 2. * tolerance);
+  Some(round.then(circle).flatten().unwrap_or(oval))
 }
 
 /// Weighted least squares for `target = constant + a * input.x + b * input.y`.
@@ -762,8 +822,13 @@ fn cubic(points: &[Vec2], tolerance: f64) -> Option<Segment> {
 /// Whether the parts look meant, not like writing or shading that happens to fit piece by piece.
 fn is_shape(parts: &[Segment], closed: bool) -> bool {
   let chord = |s: &Segment| s.end - s.start;
-  let straight = parts.iter().all(|s| s.kind == SegmentKind::Line);
-  if closed && straight && parts.len() < 3 || !closed && !straight && parts.len() > MAX_OPEN_CURVED_PARTS {
+  let curves = parts.iter().filter(|s| s.kind != SegmentKind::Line).count();
+  let unfit = if closed {
+    curves == 0 && parts.len() < 3 || curves > 1 && parts.len() > MAX_CLOSED_CURVED_PARTS
+  } else {
+    curves > 0 && parts.len() > MAX_OPEN_CURVED_PARTS
+  };
+  if unfit {
     return false;
   }
   for (i, a) in parts.iter().enumerate() {
@@ -790,19 +855,21 @@ fn is_shape(parts: &[Segment], closed: bool) -> bool {
 
 /// Turns lines to the page or to each other and moves the joins to where the turned lines meet. Curves follow their
 /// ends. No join moves further than `max_move`: lines that would need that keep their drawn direction.
-fn snap(parts: &mut [Segment], drawn: &[Vec2], closed: bool, max_move: f64) {
+fn snap(parts: &mut [Segment], drawn: &[Vec2], closed: bool, of_size: f64, on_screen: f64) {
   struct Side {
-    middle: Vec2,
+    pivot: Vec2,
     drawn: Vec2,
     snapped: Vec2,
   }
   let n = parts.len();
+  let alone = n == 1 && !closed;
+  let max_move = if alone { on_screen } else { of_size.min(on_screen) };
   let near = |angle: f64, target: f64| (angle - target).abs() <= SNAP_DEG.to_radians();
   let mut sides: Vec<Option<Side>> = parts
     .iter()
     .map(|s| {
       (s.kind == SegmentKind::Line).then(|| Side {
-        middle: (s.start + s.end) * 0.5,
+        pivot: if alone { drawn[0] } else { (s.start + s.end) * 0.5 },
         drawn: s.end - s.start,
         snapped: s.end - s.start,
       })
@@ -861,8 +928,8 @@ fn snap(parts: &mut [Segment], drawn: &[Vec2], closed: bool, max_move: f64) {
     for (join, &old) in drawn.iter().enumerate() {
       let pair = neighbours(join).map(|i| i.and_then(|i| sides[i].as_ref()));
       let new = match pair {
-        [Some(a), Some(b)] => meet(a.middle, a.snapped, b.middle, b.snapped),
-        [Some(a), None] | [None, Some(a)] => Some(foot(old, a.middle, a.snapped)),
+        [Some(a), Some(b)] => meet(a.pivot, a.snapped, b.pivot, b.snapped),
+        [Some(a), None] | [None, Some(a)] => Some(foot(old, a.pivot, a.snapped)),
         [None, None] => Some(old),
       };
       if let Some(new) = new.filter(|&new| (new - old).len() <= max_move) {
@@ -911,754 +978,4 @@ fn on_axis(p: Vec2, a: Vec2, along: Vec2) -> Vec2 {
 }
 
 #[cfg(test)]
-mod tests {
-  use super::*;
-
-  struct Noise(u32);
-
-  impl Noise {
-    /// Uniform in -1..1.
-    fn next(&mut self) -> f64 {
-      self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
-      (self.0 >> 8) as f64 / (1 << 23) as f64 - 1.
-    }
-  }
-
-  type Path<'a> = &'a dyn Fn(f64) -> Vec2;
-
-  /// Draws the paths one after the other like a hand: sensor jitter up to 0.3 on each axis, a slow wobble of
-  /// `wobble`, slower at both ends of every path, then `held` samples at rest.
-  fn draw(paths: &[Path], wobble: f64, held: usize, seed: u32) -> Vec<InkPoint> {
-    let mut noise = Noise(seed);
-    let phase = vec2(noise.next(), noise.next()) * PI;
-    let mut points = Vec::new();
-    let mut push = |p: Vec2, jitter: f64| {
-      let p = p + vec2(noise.next(), noise.next()) * jitter;
-      let t = points.len() as u32 * 4;
-      points.push(InkPoint {
-        t_ms: Some(t),
-        ..ink(p)
-      });
-    };
-    let mut rest = vec2(0., 0.);
-    for (i, path) in paths.iter().enumerate() {
-      for step in 0..=80 {
-        let s = step as f64 / 80.;
-        let progress = (i as f64 + s) / paths.len() as f64 * TAU;
-        let sway = vec2((1.3 * progress + phase.x).sin(), (1.7 * progress + phase.y).sin()) * wobble;
-        rest = path(s * 0.7 + 0.3 * s * s * (3. - 2. * s)) + sway;
-        push(rest, 0.3);
-      }
-    }
-    for _ in 0..held {
-      push(rest, 0.8);
-    }
-    points
-  }
-
-  fn polyline(vertices: &[Vec2], wobble: f64, seed: u32) -> Vec<InkPoint> {
-    let sides: Vec<_> = vertices
-      .windows(2)
-      .map(|w| (w[0], w[1]))
-      .map(|(a, b)| move |t: f64| a + (b - a) * t)
-      .collect();
-    let paths: Vec<Path> = sides.iter().map(|side| side as Path).collect();
-    draw(&paths, wobble, 60, seed)
-  }
-
-  fn oval_path(rx: f64, ry: f64, tilt: f64, start: f64, sweep: f64) -> impl Fn(f64) -> Vec2 {
-    move |t| {
-      let a = start + sweep * t;
-      unit(tilt) * (rx * a.cos()) + unit(tilt).normal() * (ry * a.sin()) + vec2(200., 150.)
-    }
-  }
-
-  fn fitted(points: &[InkPoint]) -> Shape {
-    fit(points, 2., 1.).expect("fits")
-  }
-
-  fn degrees(s: &Segment) -> f64 {
-    (s.end - s.start).angle().to_degrees()
-  }
-
-  /// Smallest difference between two directions, ignoring their sense.
-  fn between(a: f64, b: f64) -> f64 {
-    (a - b + 90.).rem_euclid(180.) - 90.
-  }
-
-  fn all_lines(shape: &Shape) -> bool {
-    shape.segments.iter().all(|s| s.kind == SegmentKind::Line)
-  }
-
-  fn is_arc(s: &Segment) -> bool {
-    matches!(s.kind, SegmentKind::Arc { .. })
-  }
-
-  fn distance_to(points: &[InkPoint], q: Vec2) -> f64 {
-    let segment = |a: Vec2, b: Vec2| {
-      let d = b - a;
-      let t = ((q - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
-      (q - a - d * t).len()
-    };
-    points
-      .windows(2)
-      .map(|w| segment(position(&w[0]), position(&w[1])))
-      .fold(f64::INFINITY, f64::min)
-  }
-
-  #[test]
-  fn line_snaps_to_the_page_within_six_degrees() {
-    let drawn = [5., 8., 37., 40., 50., 53., 82., 85., 95., 140., 175., -175., -50., -98.];
-    let snapped = [0., 8., 37., 45., 45., 53., 82., 90., 90., 135., 180., 180., -45., -98.];
-    for (drawn, expected) in drawn.into_iter().zip(snapped) {
-      let end = unit(f64::to_radians(drawn)) * 150.;
-      let shape = fitted(&polyline(&[vec2(0., 0.), end], 0., 1));
-      assert!(!shape.closed && all_lines(&shape) && shape.segments.len() == 1);
-      let off = between(degrees(&shape.segments[0]), expected).abs();
-      assert!(
-        off < if drawn == expected { 0.5 } else { 1e-6 },
-        "{drawn}: off by {off}"
-      );
-      assert_eq!(shape.points().len(), 2);
-    }
-  }
-
-  #[test]
-  fn hold_changes_neither_width_nor_end() {
-    let mut points = polyline(&[vec2(0., 0.), vec2(100., 50.)], 0., 2);
-    points.truncate(81);
-    for p in &mut points {
-      p.pressure = Some(0.5);
-      p.width_factor = Some(1.25);
-    }
-    let mut noise = Noise(3);
-    // Resting anywhere within the 3 px hold radius, pressing hard, for longer than the stroke took.
-    for _ in 0..400 {
-      points.push(InkPoint {
-        pressure: Some(1.),
-        ..ink(vec2(100., 50.) + unit(noise.next() * PI) * (3. * noise.next().abs()))
-      });
-    }
-    let shape = fitted(&points);
-    assert_eq!(shape.width, 2.5);
-    assert_eq!(shape.segments.len(), 1);
-    assert!((shape.segments[0].end - vec2(100., 50.)).len() < 1., "{shape:?}");
-    assert!(shape.points().iter().all(|p| p.factor() == 1.));
-  }
-
-  #[test]
-  fn rectangle_is_exact_and_closed() {
-    // Almost closed, every side a few degrees off; the last one stops short of or runs past the start.
-    for end in [vec2(4., 7.), vec2(1., -10.), vec2(0., 0.)] {
-      for seed in 0..10 {
-        let corners = [vec2(0., 0.), vec2(160., 6.), vec2(157., 100.), vec2(3., 97.), end];
-        let shape = fitted(&polyline(&corners, 1., seed));
-        assert!(shape.closed && all_lines(&shape), "{end:?} {seed} {shape:?}");
-        let points = shape.points();
-        let xy = points.xy();
-        assert_eq!(xy.len(), 5);
-        assert_eq!(xy[0], xy[4]);
-        for w in xy.windows(2) {
-          assert!((w[0][0] == w[1][0]) != (w[0][1] == w[1][1]), "{xy:?}");
-        }
-      }
-    }
-  }
-
-  #[test]
-  fn rotated_rectangle_has_right_angles() {
-    for seed in 0..10 {
-      let (u, v) = (unit(0.35), unit(0.35).normal());
-      let o = vec2(200., 100.);
-      let corners = [o, o + u * 150., o + u * 154. + v * 90., o + u * 5. + v * 93., o];
-      let shape = fitted(&polyline(&corners, 1., seed));
-      assert!(shape.closed && all_lines(&shape) && shape.segments.len() == 4);
-      for (a, b) in shape.segments.iter().zip(shape.segments.iter().cycle().skip(1)) {
-        assert_eq!(a.end, b.start);
-        assert!((between(degrees(a), degrees(b)).abs() - 90.).abs() < 1e-6);
-      }
-    }
-  }
-
-  #[test]
-  fn polygons_keep_their_corner_count() {
-    for n in [3, 5, 6] {
-      for seed in 0..10 {
-        let vertices: Vec<_> = (0..=n)
-          .map(|i| unit(0.3 + TAU * i as f64 / n as f64) * 90. + vec2(120., 120.))
-          .collect();
-        let shape = fitted(&polyline(&vertices, 1., seed));
-        assert!(shape.closed && all_lines(&shape));
-        assert_eq!(shape.segments.len(), n);
-      }
-    }
-  }
-
-  #[test]
-  fn sides_become_parallel_and_perpendicular_within_six_degrees() {
-    for (off, snaps) in [(5., true), (8., false)] {
-      let turn = |degrees: f64| unit(degrees.to_radians());
-      let a = turn(20.) * 140.;
-      let b = a + turn(110. + off) * 110.;
-      let c = b - turn(20. + off) * 140.;
-      let shape = fitted(&polyline(&[vec2(0., 0.), a, b, c], 0., 4));
-      assert_eq!(shape.segments.len(), 3);
-      let [first, side, back] = [0, 1, 2].map(|i| degrees(&shape.segments[i]));
-      let (parallel, square) = (between(first, back).abs(), 90. - between(first, side).abs());
-      if snaps {
-        assert!(parallel < 1e-6 && square.abs() < 1e-6, "{parallel} {square}");
-      } else {
-        assert!(
-          (parallel - off).abs() < 1. && (square - off).abs() < 1.,
-          "{parallel} {square}"
-        );
-      }
-    }
-  }
-
-  /// One side is just within reach of the page axis, its parallel partner just outside: they must not come apart.
-  #[test]
-  fn page_axis_does_not_break_a_parallel_pair() {
-    let side = |degrees: f64, length: f64| unit(degrees.to_radians()) * length;
-    let a = side(5., 150.);
-    let b = a + side(70., 100.);
-    let c = b - side(7.5, 150.);
-    let shape = fitted(&polyline(&[vec2(0., 0.), a, b, c, vec2(0., 0.)], 0., 5));
-    assert_eq!(shape.segments.len(), 4);
-    assert_eq!(between(degrees(&shape.segments[0]), 0.), 0.);
-    assert_eq!(between(degrees(&shape.segments[2]), 0.), 0.);
-  }
-
-  /// Straightening the base would push the acute corner too far: it stays as drawn, the other side still snaps.
-  #[test]
-  fn a_correction_over_the_budget_is_dropped_alone() {
-    let turn = |degrees: f64| unit(degrees.to_radians());
-    let a = turn(5.5) * 200.;
-    let b = a + turn(158.5) * 100.;
-    let c = b + turn(87.) * 60.;
-    let shape = fitted(&polyline(&[vec2(0., 0.), a, b, c], 0., 6));
-    assert_eq!(shape.segments.len(), 3);
-    assert!(between(degrees(&shape.segments[0]), 5.5).abs() < 1.);
-    assert_eq!(between(degrees(&shape.segments[2]), 90.), 0.);
-    for (segment, corner) in shape.segments.iter().zip([vec2(0., 0.), a, b]) {
-      assert!((segment.start - corner).len() < 6., "{segment:?} {corner:?}");
-    }
-  }
-
-  #[test]
-  fn circles_ellipses_and_arcs() {
-    for seed in 0..10 {
-      // Closed, a gap of 25 degrees, an overlap of 25 degrees.
-      for sweep in [360., 335., 385., -360.] {
-        for (rx, ry, tilt) in [(70., 70., 0.), (70., 66., 0.4), (90., 50., 0.4), (40., 100., 0.)] {
-          let path = oval_path(rx, ry, tilt, 1., f64::to_radians(sweep));
-          let shape = fitted(&draw(&[&path], 1., 60, seed));
-          assert!(shape.closed, "{sweep} {rx} {ry} {seed}");
-          let [segment] = shape.segments[..] else {
-            panic!("{shape:?}")
-          };
-          let SegmentKind::Arc { center, u, v, .. } = segment.kind else {
-            panic!("{shape:?}")
-          };
-          assert!((center - vec2(200., 150.)).len() < 4., "{center:?}");
-          let round = (u.len() - v.len()).abs() < 1e-9 && u.dot(v).abs() < 1e-6;
-          assert_eq!(round, (rx - ry).abs() < 5.);
-          assert_eq!(shape.points().first(), shape.points().last());
-        }
-      }
-      for sweep in [60., 90., 180., 270., -200.] {
-        let path = oval_path(80., 80., 0., 1., f64::to_radians(sweep));
-        let shape = fitted(&draw(&[&path], 0.5, 60, seed));
-        assert!(!shape.closed && shape.segments.len() == 1 && is_arc(&shape.segments[0]));
-      }
-    }
-  }
-
-  #[test]
-  fn line_arc_curve() {
-    let line = |t: f64| vec2(120. * t, 4. * t);
-    let arc = |t: f64| vec2(170., 4.) - unit(-t * PI) * 50.;
-    let curve = |t: f64| vec2(220. + 250. * t, 4. + 30. * (t * TAU).sin());
-    for seed in 0..10 {
-      let shape = fitted(&draw(&[&line, &arc, &curve], 0.5, 60, seed));
-      let [a, b, c] = &shape.segments[..] else {
-        panic!("{shape:?}")
-      };
-      assert!(a.kind == SegmentKind::Line && is_arc(b) && matches!(c.kind, SegmentKind::Cubic { .. }));
-      assert!(!shape.closed && a.end == b.start && b.end == c.start);
-      // The line is held by the arc at one end and still turns onto the page axis.
-      assert_eq!(a.start.y, a.end.y);
-    }
-  }
-
-  #[test]
-  fn half_disc_closes() {
-    let base = |t: f64| vec2(130. - 60. + 120. * t, 150.);
-    let bow = oval_path(60., 60., 0., 0., PI);
-    let bow = |t: f64| bow(t) - vec2(70., 0.);
-    let shape = fitted(&draw(&[&base, &bow], 0.5, 60, 7));
-    assert!(shape.closed && shape.segments.len() == 2);
-    assert_eq!(shape.points().first(), shape.points().last());
-  }
-
-  /// Corners drawn round and a sway of 2 % of the size, as by a hand in a hurry.
-  #[test]
-  fn sloppy_shapes_still_fit() {
-    for seed in 0..20 {
-      let line = fitted(&polyline(&[vec2(0., 0.), vec2(250., 12.)], 5., seed));
-      assert!(line.segments.len() == 1 && all_lines(&line) && line.segments[0].start.y == line.segments[0].end.y);
-      let circle = fitted(&draw(&[&oval_path(125., 125., 0., 1., TAU)], 5., 60, seed));
-      assert!(circle.closed && circle.segments.len() == 1 && is_arc(&circle.segments[0]));
-      let bends = [(225., 150.), (25., 150.), (25., 25.), (225., 25.)];
-      let mut round: Vec<_> = (0..4)
-        .flat_map(|i| {
-          (0..=6).map(move |j| vec2(bends[i].0, bends[i].1) + unit(FRAC_PI_2 * (i as f64 + j as f64 / 6.)) * 25.)
-        })
-        .collect();
-      round.push(round[0]);
-      let rectangle = fitted(&polyline(&round, 1.5, seed));
-      assert!(
-        rectangle.closed && all_lines(&rectangle) && rectangle.segments.len() == 4,
-        "{seed} {rectangle:?}"
-      );
-    }
-  }
-
-  fn scaled(points: &[InkPoint], k: f32) -> Vec<InkPoint> {
-    let scale = |p: &InkPoint| InkPoint {
-      x: p.x * k,
-      y: p.y * k,
-      ..*p
-    };
-    points.iter().map(scale).collect()
-  }
-
-  fn examples() -> Vec<Vec<InkPoint>> {
-    let corners = [
-      vec2(0., 0.),
-      vec2(160., 6.),
-      vec2(157., 100.),
-      vec2(3., 97.),
-      vec2(0., 0.),
-    ];
-    let wave = |t: f64| vec2(200. * t, 40. * (t * TAU).sin());
-    vec![
-      polyline(&corners[..2], 1., 1),
-      polyline(&corners, 1., 1),
-      draw(&[&oval_path(80., 50., 0.4, 0., TAU)], 1., 60, 1),
-      draw(&[&oval_path(80., 80., 0., 0., 4.)], 1., 60, 1),
-      draw(&[&wave], 1., 60, 1),
-    ]
-  }
-
-  #[test]
-  fn same_result_at_every_zoom() {
-    for points in examples() {
-      let reference = fitted(&points);
-      for k in [0.0625, 0.25, 4., 16.] {
-        let shape = fit(&scaled(&points, k), 2. * k, k).expect("fits");
-        assert_eq!(shape.closed, reference.closed);
-        assert_eq!(shape.segments.len(), reference.segments.len());
-        for (a, b) in shape.segments.iter().zip(&reference.segments) {
-          for t in [0., 0.3, 0.7, 1.] {
-            assert!((a.at(t) * (1. / k as f64) - b.at(t)).len() < 1e-3);
-          }
-        }
-      }
-    }
-  }
-
-  #[test]
-  fn points_follow_the_segments() {
-    for points in examples() {
-      for k in [0.0625, 1., 16.] {
-        let shape = fit(&scaled(&points, k), 2. * k, k).expect("fits");
-        let drawn: Vec<_> = shape.points().iter().collect();
-        for segment in &shape.segments {
-          for i in 0..=500 {
-            let off = distance_to(&drawn, segment.at(i as f64 / 500.));
-            assert!(off <= 0.25 * k as f64 + 1e-4 && off <= 0.0501, "{off} at {k}");
-          }
-          assert!(drawn.contains(&ink(segment.start)) && drawn.contains(&ink(segment.end)));
-        }
-      }
-    }
-  }
-
-  /// Letters as knots of a smooth curve, 1 high, y down. Letters that are plain shapes (c, l, o, s, v, z) are missing.
-  const LETTERS: &[&[(f64, f64)]] = &[
-    // a
-    &[
-      (0.8, 0.2),
-      (0.4, 0.),
-      (0., 0.4),
-      (0.1, 0.9),
-      (0.5, 1.),
-      (0.8, 0.6),
-      (0.8, 0.2),
-      (0.85, 0.8),
-      (1.05, 1.),
-    ],
-    // b
-    &[
-      (0., -0.8),
-      (0., 0.3),
-      (0., 1.),
-      (0.05, 0.4),
-      (0.4, 0.1),
-      (0.7, 0.5),
-      (0.5, 0.95),
-      (0.1, 0.95),
-    ],
-    // d
-    &[
-      (0.7, 0.2),
-      (0.3, 0.1),
-      (0., 0.6),
-      (0.3, 1.),
-      (0.7, 0.6),
-      (0.7, -0.8),
-      (0.72, 0.5),
-      (0.8, 1.),
-    ],
-    // e
-    &[
-      (0., 0.55),
-      (0.5, 0.45),
-      (0.75, 0.25),
-      (0.45, 0.),
-      (0.1, 0.2),
-      (0., 0.6),
-      (0.4, 1.),
-      (0.9, 0.8),
-    ],
-    // g
-    &[
-      (0.8, 0.2),
-      (0.4, 0.),
-      (0., 0.4),
-      (0.4, 0.9),
-      (0.8, 0.3),
-      (0.8, 1.2),
-      (0.5, 1.8),
-      (0.1, 1.6),
-    ],
-    // h
-    &[
-      (0., -0.8),
-      (0., 0.2),
-      (0., 1.),
-      (0.05, 0.5),
-      (0.35, 0.1),
-      (0.6, 0.4),
-      (0.6, 1.),
-    ],
-    // m
-    &[
-      (0., 0.),
-      (0., 1.),
-      (0.05, 0.4),
-      (0.3, 0.),
-      (0.5, 0.4),
-      (0.5, 1.),
-      (0.55, 0.4),
-      (0.8, 0.),
-      (1., 0.4),
-      (1., 1.),
-    ],
-    // n
-    &[(0., 0.), (0., 1.), (0.05, 0.4), (0.35, 0.), (0.6, 0.4), (0.6, 1.)],
-    // r
-    &[(0., 0.), (0., 0.5), (0., 1.), (0.03, 0.5), (0.2, 0.1), (0.5, 0.05)],
-    // u
-    &[
-      (0., 0.),
-      (0.05, 0.8),
-      (0.4, 1.),
-      (0.7, 0.5),
-      (0.7, 0.),
-      (0.72, 0.7),
-      (0.95, 1.),
-    ],
-    // w
-    &[(0., 0.), (0.2, 1.), (0.45, 0.2), (0.7, 1.), (0.95, 0.)],
-    // y
-    &[
-      (0., 0.),
-      (0.1, 0.7),
-      (0.4, 0.8),
-      (0.7, 0.),
-      (0.7, 1.),
-      (0.4, 1.7),
-      (0., 1.5),
-    ],
-    // 2 with a loop, 3, 8, &
-    &[
-      (0., 0.2),
-      (0.4, -0.2),
-      (0.7, 0.2),
-      (0.1, 1.),
-      (0.1, 0.8),
-      (0.4, 0.9),
-      (0.9, 1.),
-    ],
-    &[
-      (0., -0.1),
-      (0.5, -0.3),
-      (0.6, 0.1),
-      (0.2, 0.35),
-      (0.7, 0.6),
-      (0.5, 1.),
-      (0., 0.9),
-    ],
-    &[
-      (0.6, 0.),
-      (0.3, -0.2),
-      (0., 0.1),
-      (0.6, 0.6),
-      (0.3, 1.),
-      (0., 0.7),
-      (0.6, 0.),
-    ],
-    &[
-      (0.9, 1.),
-      (0.2, 0.1),
-      (0.4, -0.2),
-      (0.6, 0.1),
-      (0., 0.7),
-      (0.3, 1.),
-      (0.9, 0.5),
-    ],
-  ];
-
-  fn smooth(knots: &[Vec2]) -> impl Fn(f64) -> Vec2 {
-    let at = {
-      let knots = knots.to_vec();
-      move |i: isize| knots[i.clamp(0, knots.len() as isize - 1) as usize]
-    };
-    let spans = (knots.len() - 1) as f64;
-    move |t| {
-      let i = (t * spans).floor().min(spans - 1.);
-      let t = t * spans - i;
-      let i = i as isize;
-      let (a, b, c, d) = (at(i - 1), at(i), at(i + 1), at(i + 2));
-      let slope = (c - a) * t + (a * 2. - b * 5. + c * 4. - d) * (t * t) + (b * 3. - a - c * 3. + d) * (t * t * t);
-      b + slope * 0.5
-    }
-  }
-
-  fn rejected(what: &str, points: &[InkPoint]) {
-    if let Some(shape) = fit(points, 2., 1.) {
-      let kinds: Vec<_> = shape.segments.iter().map(|s| s.kind).collect();
-      panic!("{what} became closed={} {kinds:?}", shape.closed);
-    }
-  }
-
-  #[test]
-  fn handwriting_stays() {
-    for size in [15., 25., 40., 60., 100.] {
-      for seed in 0..5 {
-        for (i, letter) in LETTERS.iter().enumerate() {
-          let knots: Vec<_> = letter.iter().map(|&(x, y)| vec2(x, y) * size).collect();
-          rejected(
-            &format!("letter {i} at {size}"),
-            &draw(&[&smooth(&knots)], 0.01 * size, 60, seed),
-          );
-        }
-        for word in [
-          &[7usize, 3, 0][..],
-          &[5, 0, 7, 2],
-          &[6, 9, 6],
-          &[8, 9, 7],
-          &[10, 3],
-          &[3, 3, 3, 3],
-          &[9, 7],
-        ] {
-          let knots: Vec<_> = word
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &l)| LETTERS[l].iter().map(move |&(x, y)| vec2(x + 1.2 * i as f64, y) * size))
-            .collect();
-          let spline = smooth(&knots);
-          rejected(
-            &format!("word {word:?} at {size}"),
-            &draw(&[&spline], 0.01 * size, 60, seed),
-          );
-        }
-      }
-    }
-  }
-
-  #[test]
-  fn scribbles_stay() {
-    for size in [30., 80., 200.] {
-      for seed in 0..5 {
-        let zigzag = |rows: usize, slant: f64| -> Vec<Vec2> {
-          (0..=rows)
-            .map(|i| vec2(i as f64 * slant, (i % 2) as f64) * size)
-            .collect()
-        };
-        for rows in [3, 4, 6, 9, 20] {
-          for slant in [0.08, 0.2, 0.5] {
-            rejected("zigzag", &polyline(&zigzag(rows, slant), 0.5, seed));
-          }
-        }
-        let shading = |t: f64| vec2(1.5 * t, 0.4 * (40. * t).sin()) * size;
-        let coil = |t: f64| vec2(1.5 * t + 0.2 * (45. * t).sin(), 0.3 * (45. * t).cos()) * size;
-        let tangle = |t: f64| vec2((27. * t).sin(), (43. * t).sin()) * size;
-        let spiral = |t: f64| unit(18. * t) * (size * t);
-        let short_spiral = |t: f64| unit(9. * t) * (size * (0.2 + 0.8 * t));
-        let doubled = |t: f64| unit(13. * t) * (size * (1. + 0.1 * (5. * t).sin()));
-        let blob = |t: f64| unit(TAU * t) * (size * (1. + 0.3 * (3. * TAU * t).sin()));
-        let paths: [(&str, Path); 7] = [
-          ("shading", &shading),
-          ("coil", &coil),
-          ("tangle", &tangle),
-          ("spiral", &spiral),
-          ("short spiral", &short_spiral),
-          ("doubled circle", &doubled),
-          ("blob", &blob),
-        ];
-        for (what, path) in paths {
-          rejected(what, &draw(&[path], 0., 60, seed));
-        }
-        let hourglass = [vec2(0., 0.), vec2(1., 1.), vec2(0., 1.), vec2(1., 0.)].map(|v| v * size);
-        rejected("crossing lines", &polyline(&hourglass, 0., seed));
-        let back = [vec2(0., 0.), vec2(1., 0.2), vec2(0., 0.02)].map(|v| v * size);
-        rejected("line drawn there and back", &polyline(&back, 0., seed));
-      }
-    }
-  }
-
-  /// Too small on screen to tell a shape from a letter or dot.
-  #[test]
-  fn tiny_strokes_stay() {
-    for size in [1., 10., 20.] {
-      rejected("tick", &polyline(&[vec2(0., 0.), vec2(size, size)], 0., 8));
-    }
-  }
-
-  #[test]
-  fn degenerate_input_is_rejected() {
-    let line = polyline(&[vec2(0., 0.), vec2(100., 50.)], 0., 9);
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-      for i in [0, 40, line.len() - 1] {
-        let mut points = line.clone();
-        points[i].x = bad;
-        assert_eq!(fit(&points, 2., 1.), None);
-      }
-      assert_eq!(fit(&line, bad, 1.), None);
-      assert_eq!(fit(&line, 2., bad), None);
-    }
-    for bad in [0., -1.] {
-      assert_eq!(fit(&line, bad, 1.), None);
-      assert_eq!(fit(&line, 2., bad), None);
-    }
-    assert_eq!(fit(&[], 2., 1.), None);
-    assert_eq!(fit(&line[..1], 2., 1.), None);
-    assert_eq!(fit(&[line[0]; 300], 2., 1.), None);
-    let far = [InkPoint::new(f32::MIN, f32::MIN), InkPoint::new(f32::MAX, f32::MAX)];
-    for zoom in [f32::MIN_POSITIVE, 1., f32::MAX] {
-      let _ = fit(&far, 2., zoom).map(|shape| shape.points());
-      let _ = fit(&line, 2., zoom).map(|shape| shape.points());
-    }
-  }
-
-  #[test]
-  fn any_result_is_continuous_and_close_to_the_ink() {
-    let mut accepted = 0;
-    for seed in 0..3000 {
-      let mut noise = Noise(seed);
-      let n = (seed % 300) as usize;
-      let mut at = vec2(0., 0.);
-      let mut heading = 0.;
-      let mut bend = 0.;
-      let points: Vec<_> = (0..n)
-        .map(|i| {
-          match seed % 4 {
-            // Scattered points, a random walk, a random smooth curve, a smooth curve with corners and repeats.
-            0 => at = vec2(noise.next(), noise.next()) * 200.,
-            1 => at = at + vec2(noise.next(), noise.next()) * 6.,
-            kind => {
-              bend = bend * 0.95 + noise.next() * 0.01;
-              heading += bend;
-              if kind == 3 && noise.next() > 0.97 {
-                heading += noise.next() * 3.;
-              }
-              if kind == 2 || noise.next() > -0.5 {
-                at = at + unit(heading) * 2.;
-              }
-            }
-          }
-          InkPoint {
-            t_ms: (seed % 3 > 0).then_some(i as u32 * (seed % 3)),
-            ..ink(at)
-          }
-        })
-        .collect();
-      let shape = fit(&points, 2., 1.);
-      assert_eq!(shape, fit(&points, 2., 1.));
-      let Some(shape) = shape else { continue };
-      accepted += 1;
-      assert!(shape.width.is_finite() && !shape.segments.is_empty());
-      for w in shape.segments.windows(2) {
-        assert_eq!(w[0].end, w[1].start);
-      }
-      if shape.closed {
-        assert_eq!(shape.segments[0].start, shape.segments[shape.segments.len() - 1].end);
-      }
-      let extent = |axis: fn(&InkPoint) -> f32| {
-        let (lo, hi) = points
-          .iter()
-          .map(axis)
-          .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        hi as f64 - lo as f64
-      };
-      let size = extent(|p| p.x).hypot(extent(|p| p.y));
-      for p in shape.points().iter() {
-        let off = distance_to(&points, position(&p));
-        assert!(off < 0.15 * size + 4., "seed {seed}: {off} of {size}");
-      }
-    }
-    assert!(accepted > 50, "{accepted}");
-  }
-
-  #[test]
-  #[ignore = "timing: cargo test --release -p oxnote-ink shape::tests::timing -- --ignored --nocapture"]
-  fn timing() {
-    let resample = |path: Path| -> Vec<InkPoint> {
-      let mut noise = Noise(1);
-      let jitter = |t: f64, noise: &mut Noise| path(t) + vec2(noise.next(), noise.next()) * 0.3;
-      (0..2000).map(|i| ink(jitter(i as f64 / 1999., &mut noise))).collect()
-    };
-    let side = 700.;
-    let square = move |t: f64| {
-      let corners = [
-        vec2(0., 0.),
-        vec2(side, 0.),
-        vec2(side, side),
-        vec2(0., side),
-        vec2(0., 0.),
-      ];
-      let i = ((t * 4.) as usize).min(3);
-      corners[i] + (corners[i + 1] - corners[i]) * (t * 4. - i as f64)
-    };
-    let wave = |t: f64| vec2(2000. * t, 300. * (t * TAU).sin());
-    let tangle = |t: f64| vec2((3. * t).sin(), (5. * t).sin()) * 800.;
-    let circle = oval_path(400., 400., 0., 0., TAU);
-    for (what, path) in [
-      ("circle", &circle as Path),
-      ("square", &square),
-      ("wave", &wave),
-      ("tangle", &tangle),
-    ] {
-      let points = resample(path);
-      let start = std::time::Instant::now();
-      for _ in 0..200 {
-        std::hint::black_box(fit(std::hint::black_box(&points), 2., 1.).map(|shape| shape.points()));
-      }
-      let fits = fit(&points, 2., 1.).is_some();
-      eprintln!("{what}: fits {fits}, fit and points {:?}", start.elapsed() / 200);
-    }
-  }
-}
+mod tests;

@@ -22,11 +22,22 @@ Shared rules for M18-1 and M18-2:
 ### M18-1 Hold to straighten: shape snapping beyond lines, rectangles and circles
 
 Status: fitting done, trigger open (2026-12-22). `oxnote_ink::shape::fit` turns a held stroke into lines, arcs and
-cubics by the rules below, `Shape::points` into stroke points for `fit_to_curve: false`. At most 0.41 ms for 2,000
+cubics by the rules below, `Shape::points` into stroke points for `fit_to_curve: false`. At most 0.13 ms for 2,000
 points in release. Trigger, preview, undo and the golden test are left. All tolerances are guesses from
-synthetic strokes, listed at the top of `crates/oxnote-ink/src/shape.rs`, to tune on the real pen. Letters that are
-plain shapes (c, l, o, s, v) fit too, so they stay ink only as long as the pen is not held. Parts are cut at corners
-only: a line that runs smoothly into an arc (a U) is not split there.
+synthetic strokes, listed at the top of `crates/oxnote-ink/src/shape.rs`, to tune on the real pen
+(`recognition_table` in `shape/tests.rs` prints the rates for two synthetic hands).
+
+- Samples are averaged over a step that grows with size and noise. With the second hand, shapes of 150 px and more
+  with up to 3 px of noise per sample are recognised in 89 to 100 % of cases, those of 60 px with 1 px in 98 to 100 %.
+  At 60 px with 2 px and more, up to a quarter come out as another shape, mostly with one side too many. A slow sway
+  of 3 % of the size (first hand) is still too much for lines (52 %), ellipses (49 %) and arcs (23 %, mostly cubics).
+- A single line turns about the point where the pen came down, so that its start stays put. No snap moves an end or
+  corner by more than 48 px on screen (controller, 2026-12-22).
+- Letters that are plain shapes (c, l, L, o, v, z, an open 4, 7) fit too, so they stay ink only as long as the pen is
+  not held. Strokes with curves and corners stay ink below 56 px (box diagonal), which covers 3, 5, e, D and U up to
+  40 px high; a J of 30 px passes for two lines in 9 % of cases. From 60 px high these fit: D 100 %, J 34 to 56 %,
+  5 40 %, 3 22 to 32 %, e up to 10 %, U up to 1 %.
+- Parts are cut at corners only: a line that runs smoothly into an arc (a U) is not split there.
 
 Request (user, 2026-12-21): drawing a line or shape and briefly holding the pen still snaps it to clean geometry,
 as in OneNote and GoodNotes. oxnote should do more than those apps by also correcting freehand shapes, not just
