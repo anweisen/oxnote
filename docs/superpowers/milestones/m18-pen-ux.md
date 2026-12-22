@@ -3,8 +3,8 @@
 Status: in progress (formalized 2026-12-21; M18-1 started 2026-12-22). Runs after M10-6 (pen always writes) and M16-2 (width presets),
 since all three items read the selected tool's width and colour.
 
-Spec: none.
-Plan: none.
+Spec: [2026-12-22-m18-pen-ux-design.md](../specs/2026-12-22-m18-pen-ux-design.md).
+Plan: [2026-12-22-m18-pen-ux.md](../plans/2026-12-22-m18-pen-ux.md).
 
 Goal: writing feels better than in OneNote and GoodNotes. A held stroke becomes a clean shape, a highlighter
 stroke over PDF text locks onto the text line, and the pen shows its tip before it touches. Requested by the user
