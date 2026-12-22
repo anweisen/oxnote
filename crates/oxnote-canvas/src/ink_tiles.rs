@@ -18,7 +18,7 @@ pub const INK_TILE_PT: f32 = 1024.0;
 pub const INK_TILE_THRESHOLD_SHAPES: usize = 65_536;
 /// GPU memory for uploaded tiles; tiles drawn in the current frame stay even above it.
 pub const DEFAULT_INK_GPU_BUDGET: u64 = 24 * 1024 * 1024;
-/// Tile bytes uploaded per frame (at least one tile unless 0): about 1-2 ms of expanding and copying on an iGPU.
+/// Tile bytes uploaded per frame, to within a stroke: about 1-2 ms of expanding and copying on an iGPU.
 pub const DEFAULT_INK_UPLOAD_BUDGET: u64 = 4 * 1024 * 1024;
 
 const SHAPE_BYTES: u64 = std::mem::size_of::<Shape>() as u64;
@@ -132,18 +132,24 @@ impl InkTile {
     Some(out)
   }
 
-  /// Every stroke's instances in order; `hidden` strokes (erased, lifted) as empty instances, which draw nothing.
-  pub fn expand(&self, hidden: &HashSet<(BlockId, StrokeId)>, out: &mut Vec<Shape>) {
+  /// The instances of its strokes from stroke `from` on, in order, until there are `room` (whole strokes, so a few more;
+  /// none without room); `hidden` strokes (erased, lifted) as empty instances, which draw nothing. Returns the stroke to
+  /// go on with.
+  pub fn expand(&self, hidden: &HashSet<(BlockId, StrokeId)>, from: usize, room: usize, out: &mut Vec<Shape>) -> usize {
     out.clear();
-    out.reserve(self.shapes as usize);
+    out.reserve(room.min(self.shapes as usize));
     let mut levels = StrokeLevels::default();
-    for s in &self.strokes {
+    for (i, s) in self.strokes.iter().enumerate().skip(from) {
+      if out.len() >= room {
+        return i;
+      }
       if s.key.is_some_and(|k| hidden.contains(&k)) {
         out.resize(out.len() + s.range.len(), Shape::zeroed());
       } else {
         s.expand(&mut levels, out);
       }
     }
+    self.strokes.len()
   }
 }
 
@@ -244,21 +250,6 @@ impl InkTiles {
         .map(|l| l.runs.len() * std::mem::size_of::<TileRun>() + l.tiles.len() * 4)
         .sum::<usize>()
   }
-}
-
-/// How many of `sizes` (bytes, in upload order) fit in one frame's `budget`: the first always does unless the budget
-/// is 0, so a tile larger than the budget still arrives.
-pub fn uploads_within(budget: u64, sizes: impl IntoIterator<Item = u64>) -> usize {
-  let mut sent = 0u64;
-  let mut n = 0;
-  for bytes in sizes {
-    if budget == 0 || (n > 0 && sent.saturating_add(bytes) > budget) {
-      break;
-    }
-    sent = sent.saturating_add(bytes);
-    n += 1;
-  }
-  n
 }
 
 struct Cached<T> {
@@ -416,7 +407,18 @@ mod tests {
       assert_eq!(next, tile.shapes);
       // the tile's buffer is the strokes' full-detail instances, coverage links intact
       let mut out = Vec::new();
-      tile.expand(&HashSet::new(), &mut out);
+      let all = tile.shapes as usize;
+      assert_eq!(tile.expand(&HashSet::new(), 0, all, &mut out), tile.strokes.len());
+      // the same in parts, never more than a stroke over the room
+      let (mut parts, mut part, mut next) = (Vec::new(), Vec::new(), 0);
+      while next < tile.strokes.len() {
+        let from = next;
+        next = tile.expand(&HashSet::new(), from, 50, &mut part);
+        assert!(next > from && part.len() < 50 + tile.strokes[next - 1].range.len());
+        parts.append(&mut part);
+      }
+      assert_eq!(parts, out);
+      assert_eq!(tile.expand(&HashSet::new(), 0, 0, &mut part), 0, "no room, no work");
       let mut relinked = out.clone();
       link_strokes(&mut relinked);
       assert_eq!(out, relinked);
@@ -470,18 +472,5 @@ mod tests {
     cache.evict();
     assert!(cache.bytes() <= 100);
     assert!(cache.get(4).is_some());
-  }
-
-  #[test]
-  fn upload_respects_per_frame_budget() {
-    assert_eq!(uploads_within(0, [10, 10]), 0, "no budget, no upload");
-    assert_eq!(uploads_within(25, [10, 10, 10]), 2);
-    assert_eq!(
-      uploads_within(5, [10, 10]),
-      1,
-      "one tile larger than the budget still goes"
-    );
-    assert_eq!(uploads_within(u64::MAX, [u64::MAX, 1]), 2);
-    assert_eq!(uploads_within(30, []), 0);
   }
 }

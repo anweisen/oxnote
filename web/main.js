@@ -46,9 +46,10 @@ function size() {
 function redraw() {
   if (pending || !viewer) return;
   pending = true;
+  const asked = performance.now();
   requestAnimationFrame(() => {
     pending = false;
-    draw();
+    draw(performance.now() - asked);
   });
 }
 
@@ -69,10 +70,10 @@ for (const type of ["error", "unhandledrejection"]) {
   window.addEventListener(type, () => ($("stage").style.cursor = toolCursor));
 }
 
-function draw() {
+function draw(waited) {
   let more;
   try {
-    more = viewer.frame(document.timeline.currentTime ?? performance.now());
+    more = viewer.frame(document.timeline.currentTime ?? performance.now(), waited);
   } catch (e) {
     // the page stops drawing: the cursor must not stay hidden
     contextLost = true;

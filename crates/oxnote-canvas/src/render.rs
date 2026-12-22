@@ -2,16 +2,18 @@
 
 use bytemuck::{Pod, Zeroable};
 use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
-use oxnote_core::{ContentHash, Point};
+use oxnote_core::{ContentHash, Point, Rect};
 use wgpu::util::DeviceExt;
 
 use crate::background::{self, LineRect};
 use crate::detail::{self, LEVELS};
 use crate::fonts::Fonts;
+use crate::gpu_timer::GpuTimer;
 use crate::images::{Decoded, ImageKey};
-use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache, uploads_within};
+use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
 use crate::preview::{Mark, Preview};
@@ -55,8 +57,36 @@ impl ShapeStats {
   }
 }
 
+/// What the last frame did, for traces.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FrameStats {
+  /// Why the page was drawn again; `None` when the frame reused it.
+  pub redraw: Option<&'static str>,
+  /// Only the surroundings of the highlighter ink in progress were drawn.
+  pub patch: bool,
+  /// Bytes sent to the GPU since the frame before.
+  pub image_upload_bytes: u64,
+  pub pdf_upload_bytes: u64,
+  /// Ink tiles in view still to upload.
+  pub ink_missing: usize,
+  /// Decoded images waiting for their upload.
+  pub images_pending: usize,
+  /// Time to hand the frame to the GPU, in ms (0 on the web).
+  pub submit_ms: f32,
+  /// GPU time of a recent frame, in ms, while [`crate::Canvas::time_gpu`] is on.
+  pub gpu_ms: Option<f32>,
+}
+
+/// Pixels of the target: x, y, width, height.
+type PixelRect = [u32; 4];
+
 pub struct Renderer {
   pub shape_stats: ShapeStats,
+  pub frame: FrameStats,
+  /// Bytes of images and PDF tiles uploaded since the last frame.
+  uploaded: (u64, u64),
+  /// Measures the GPU time of the frames while it is set.
+  pub timer: Option<GpuTimer>,
   /// The tip of a hovering pointer, drawn last.
   pub preview: Option<Preview>,
   format: wgpu::TextureFormat,
@@ -86,8 +116,23 @@ pub struct Renderer {
   cache: Option<PageCache>,
   /// Bumped by every change to what the page draws; part of the cache key.
   generation: u64,
+  /// What bumped `generation` last.
+  changed: &'static str,
   /// Frames that rendered the page instead of drawing it from the cache.
   page_renders: u64,
+  /// Frames that drew only the surroundings of moving highlighter ink into the cached page.
+  page_patches: u64,
+  /// Draw only this much of the target for now, from its top left corner; `None` for all of it.
+  pub part: Option<(u32, u32)>,
+  /// The view scrolls: content ahead that is large is worth its memory.
+  pub scrolling: bool,
+  /// Where the wet highlighter ink changed since the page was drawn (page points), and the same for the lifted.
+  wet_dirty: Option<Rect>,
+  lift_dirty: Option<Rect>,
+  /// The wet highlighter ink as uploaded.
+  wet_highlighter: Vec<Shape>,
+  /// Bounds of the lifted highlighter ink before the lift offset.
+  lifted_bounds: Option<Rect>,
   /// `None` where fragment shaders cannot read storage buffers: ink then blends every segment.
   owners: Option<Owners>,
   /// Test hook: draw this level of detail whatever the zoom.
@@ -112,8 +157,8 @@ pub struct Renderer {
   ink_budget: u64,
   /// Ink tile bytes uploaded per frame.
   pub ink_upload_budget: u64,
-  /// The last frame drew a visible tile at a coarser level: it was not uploaded yet.
-  ink_missing: bool,
+  /// Tiles in view that the last frame drew at a coarser level: they were not uploaded yet.
+  ink_missing: usize,
   /// Images loaded on demand, by content and decode side; kept across pages.
   pub image_gpu: ImageGpuCache,
   /// Decoded images the host delivered ([`crate::Canvas::set_image`]), uploaded a few per frame.
@@ -241,8 +286,22 @@ struct PageCache {
   texture: wgpu::Texture,
   group: wgpu::BindGroup,
   size: (u32, u32),
-  /// What the texture holds: the view and generation it was rendered for, `None` when it must not be reused.
-  key: Option<(View, u64)>,
+  /// What the texture holds, `None` before it holds anything.
+  key: Option<PageKey>,
+  /// The part of the texture that holds it.
+  drawn: PixelRect,
+}
+
+/// Everything the page picture depends on. Content still to come is not part of it: the picture stays good until
+/// something that it shows arrives.
+#[derive(Clone, Copy, PartialEq)]
+struct PageKey {
+  view: View,
+  generation: u64,
+  /// The images and PDF tiles it draws.
+  pictures: u64,
+  /// The lifted highlighter ink is drawn with the page.
+  lifted: bool,
 }
 
 /// Instances of one level of detail with their storage windows, built the first time the level is drawn.
@@ -268,6 +327,8 @@ struct PageGpu {
   image_bytes: u64,
   /// Full-detail ink tiles of a tiled page, uploaded while in view.
   tiles: InkTileCache<TileGpu>,
+  /// A tile whose instances did not fit in one frame's upload budget.
+  filling: Option<Filling>,
   /// Per `Scene::images` entry, what its placeholder shapes hold on the GPU (uploaded: `Failed`).
   marks: Vec<ImageMark>,
 }
@@ -275,6 +336,14 @@ struct PageGpu {
 struct TileGpu {
   shapes: wgpu::Buffer,
   windows: Option<Windows>,
+}
+
+struct Filling {
+  tile: u32,
+  buffer: wgpu::Buffer,
+  /// The first stroke and instance still to write.
+  stroke: usize,
+  at: u32,
 }
 
 impl PageGpu {
@@ -304,12 +373,11 @@ fn at(i: u32) -> u64 {
   u64::from(i) * SHAPE_BYTES
 }
 
-/// `view`'s visible rectangle grown by the farthest a shape's quad reaches past its bounds (antialiasing, hairline
-/// minimum): what a frame cannot skip.
-fn cull_rect(view: &View) -> oxnote_core::Rect {
+/// `v` in points grown by the farthest a shape's quad reaches past its bounds (antialiasing, hairline minimum): what
+/// a frame that shows `v` cannot skip.
+fn cull_rect(view: &View, v: Rect) -> Rect {
   let margin = 2.0 / view.px_per_pt();
-  let v = view.visible();
-  oxnote_core::Rect::new(
+  Rect::new(
     v.origin.x - margin,
     v.origin.y - margin,
     v.size.width + 2.0 * margin,
@@ -317,8 +385,46 @@ fn cull_rect(view: &View) -> oxnote_core::Rect {
   )
 }
 
-/// The target pixels `rect` covers as x, y, width, height; `None` if it is out of view.
-fn pixel_rect(view: &View, rect: oxnote_core::Rect) -> Option<[u32; 4]> {
+/// The page area pixels `px` show.
+fn page_rect(view: &View, px: PixelRect) -> Rect {
+  let k = view.px_per_pt();
+  let at = view.to_page(Point::new(px[0] as f32, px[1] as f32));
+  Rect::new(at.x, at.y, px[2] as f32 / k, px[3] as f32 / k)
+}
+
+/// The pixels both cover; `None` if there are none.
+fn overlap(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
+  let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
+  let (r, l) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
+  (r > x && l > y).then(|| [x, y, r - x, l - y])
+}
+
+/// Every pixel ink within `rect` can touch.
+fn touched_pixels(view: &View, rect: Rect) -> Option<PixelRect> {
+  let k = view.px_per_pt();
+  let r = cull_rect(view, rect);
+  let (max_x, max_y) = (view.size_px.0 as f32, view.size_px.1 as f32);
+  let edge = |v: f32, max: f32| v.clamp(0.0, max) as u32;
+  let x0 = edge(((r.origin.x - view.origin.x) * k).floor(), max_x);
+  let y0 = edge(((r.origin.y - view.origin.y) * k).floor(), max_y);
+  let x1 = edge(((r.right() - view.origin.x) * k).ceil(), max_x);
+  let y1 = edge(((r.bottom() - view.origin.y) * k).ceil(), max_y);
+  (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0])
+}
+
+fn union(a: Option<Rect>, b: Option<Rect>) -> Option<Rect> {
+  match (a, b) {
+    (Some(a), Some(b)) => Some(a.union(&b)),
+    (a, b) => a.or(b),
+  }
+}
+
+fn bounds(shapes: &[Shape]) -> Option<Rect> {
+  shapes.iter().map(Shape::bounds).fold(None, |a, b| union(a, Some(b)))
+}
+
+/// The target pixels `rect` covers; `None` if it is out of view.
+fn pixel_rect(view: &View, rect: Rect) -> Option<PixelRect> {
   let a = view.to_px(rect.origin);
   let b = view.to_px(oxnote_core::Point::new(rect.right(), rect.bottom()));
   let clip = |v: f32, max: u32| (v.max(0.0) as u32).min(max);
@@ -751,9 +857,20 @@ impl Renderer {
       blit,
       cache: None,
       generation: 0,
+      changed: "page",
       page_renders: 0,
+      page_patches: 0,
+      part: None,
+      scrolling: false,
+      wet_dirty: None,
+      lift_dirty: None,
+      wet_highlighter: Vec::new(),
+      lifted_bounds: None,
       owners,
       shape_stats: ShapeStats::default(),
+      frame: FrameStats::default(),
+      uploaded: (0, 0),
+      timer: None,
       preview: None,
       forced_level: None,
       layer: None,
@@ -773,7 +890,7 @@ impl Renderer {
       pending_image_uploads: VecDeque::new(),
       ink_budget: DEFAULT_INK_GPU_BUDGET,
       ink_upload_budget: DEFAULT_INK_UPLOAD_BUDGET,
-      ink_missing: false,
+      ink_missing: 0,
     }
   }
 
@@ -781,13 +898,26 @@ impl Renderer {
     self.format
   }
 
-  /// The page draws differently from now on: the next frame renders it instead of using the cache.
-  pub fn invalidate(&mut self) {
+  /// The page draws differently from now on, because of `what`: the next frame renders it instead of using the cache.
+  fn invalidate(&mut self, what: &'static str) {
     self.generation += 1;
+    self.changed = what;
   }
 
   pub fn page_renders(&self) -> u64 {
     self.page_renders
+  }
+
+  pub fn page_patches(&self) -> u64 {
+    self.page_patches
+  }
+
+  /// Whether only the part of the page that is on screen was drawn: the next frame at the same view draws the rest.
+  pub fn partly_drawn(&self) -> bool {
+    self
+      .cache
+      .as_ref()
+      .is_some_and(|c| c.key.is_some() && (c.drawn[2], c.drawn[3]) != c.size)
   }
 
   /// Uploads geometry now; image textures follow in [`Self::upload_images`], a few per frame.
@@ -841,12 +971,13 @@ impl Renderer {
       textures,
       image_bytes: 0,
       tiles: InkTileCache::new(self.ink_budget),
+      filling: None,
       marks: vec![ImageMark::Failed; scene.images.len()],
     });
-    self.ink_missing = false;
+    self.ink_missing = 0;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
-    self.invalidate();
+    self.invalidate("page");
   }
 
   /// Builds the storage windows of `level` if it has none yet.
@@ -865,7 +996,7 @@ impl Renderer {
   /// See [`crate::Canvas::set_detail_level`].
   pub fn set_detail_level(&mut self, level: Option<usize>) {
     self.forced_level = level;
-    self.invalidate();
+    self.invalidate("detail");
   }
 
   /// Uploads waiting image textures, those in `first` before the rest, until about `budget` bytes went to the GPU
@@ -875,7 +1006,7 @@ impl Renderer {
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     budget: u64,
-    first: &std::collections::HashSet<usize>,
+    first: &HashSet<usize>,
   ) -> bool {
     if self.pending_images.is_empty() || self.page.is_none() {
       return false;
@@ -884,12 +1015,13 @@ impl Renderer {
     self
       .pending_images
       .sort_by_key(|(i, _)| std::cmp::Reverse((!first.contains(i), *i)));
-    self.invalidate();
+    self.invalidate("image");
     let mut sent = 0u64;
     while sent < budget.max(1) {
       let Some((i, d)) = self.pending_images.pop() else { break };
       let bytes = d.levels.iter().map(|l| l.as_raw().len() as u64).sum::<u64>();
       sent += bytes;
+      self.uploaded.0 += bytes;
       let group = self.image_texture(device, queue, &d);
       if let Some(page) = self.page.as_mut()
         && let Some(slot) = page.textures.get_mut(i)
@@ -916,13 +1048,11 @@ impl Renderer {
       };
       let bytes = d.bytes();
       sent += bytes;
+      self.uploaded.0 += bytes;
       let group = self.image_texture(device, queue, &d);
       drop(d);
       self.image_gpu.insert(key, group, bytes);
       done.push(key);
-    }
-    if !done.is_empty() {
-      self.invalidate();
     }
     done
   }
@@ -1052,7 +1182,8 @@ impl Renderer {
     if ranges.is_empty() {
       return;
     }
-    self.invalidate();
+    self.invalidate("edit");
+    self.restart_filling(ranges.iter());
     let Some(page) = &self.page else { return };
     let empty = |n: usize| vec![Shape::zeroed(); n];
     for highlighter in [false, true] {
@@ -1086,7 +1217,8 @@ impl Renderer {
     if strokes.is_empty() {
       return;
     }
-    self.invalidate();
+    self.invalidate("edit");
+    self.restart_filling(strokes.iter().map(|(r, _)| r));
     let Some(page) = &self.page else { return };
     for (r, levels) in strokes {
       for (level, shapes) in levels.iter().enumerate() {
@@ -1104,6 +1236,16 @@ impl Renderer {
     }
   }
 
+  /// A tile half written holds `strokes` as they were: it starts over.
+  fn restart_filling<'a>(&mut self, mut strokes: impl Iterator<Item = &'a StrokeShapes>) {
+    if let Some(page) = &mut self.page
+      && let Some(tile) = page.filling.as_ref().map(|f| f.tile)
+      && strokes.any(|r| r.tile == Some(tile))
+    {
+      page.filling = None;
+    }
+  }
+
   /// See [`crate::Canvas::set_ink_budget`].
   pub fn set_ink_budget(&mut self, bytes: u64) {
     self.ink_budget = bytes;
@@ -1114,7 +1256,7 @@ impl Renderer {
   }
 
   pub fn ink_missing(&self) -> bool {
-    self.ink_missing
+    self.ink_missing > 0
   }
 
   pub fn ink_tiles_resident(&self) -> usize {
@@ -1145,102 +1287,125 @@ impl Renderer {
     }
   }
 
-  /// Uploads full-detail tiles of `scene` in view that are missing, within the frame's budget, then evicts the least
-  /// recently drawn ones over the budget. Returns whether a tile in view is still missing.
-  /// Uploads full-detail ink tiles in view, within the per-frame upload budget; returns whether one in view is still
-  /// missing. With upload budget left, tiles in `prefetch` follow, only as far as the GPU budget left after the tiles
-  /// in view goes, so nothing in view is evicted for them.
+  /// Uploads full-detail ink tiles that `visible` needs, nearest to its centre first, within the per-frame upload
+  /// budget: a tile larger than that takes several frames, and draws at a coarser level until it is complete. Returns
+  /// how many are still missing. With budget left, tiles in `prefetch` follow, only as far as the GPU budget left after
+  /// the tiles in view goes, so nothing in view is evicted for them, and those larger than a frame's upload only while
+  /// the view scrolls.
   fn upload_ink_tiles(
     &mut self,
     device: &wgpu::Device,
+    queue: &wgpu::Queue,
     scene: &Scene,
     view: &View,
-    prefetch: oxnote_core::Rect,
-  ) -> bool {
+    visible: Rect,
+    prefetch: Rect,
+  ) -> usize {
     let level = self.level(view);
-    let Some(page) = &mut self.page else { return false };
+    let Some(page) = &mut self.page else { return 0 };
     page.tiles.begin_frame();
     if scene.ink.tiles.is_empty() || level != 0 {
       page.tiles.evict();
-      return false;
+      return 0;
     }
-    let cull = cull_rect(view);
-    let missing: Vec<u32> = (0..scene.ink.tiles.len() as u32)
-      .filter(|&t| {
-        let tile = &scene.ink.tiles[t as usize];
-        tile.shapes > 0 && intersects(tile.bounds, cull) && !page.tiles.touch(t)
-      })
-      .collect();
-    let n = uploads_within(
-      self.ink_upload_budget,
-      missing.iter().map(|&t| scene.ink.tiles[t as usize].gpu_bytes()),
+    let cull = cull_rect(view, visible);
+    let tiles = &scene.ink.tiles;
+    let center = Point::new(
+      cull.origin.x + cull.size.width / 2.0,
+      cull.origin.y + cull.size.height / 2.0,
     );
-    let mut upload = missing[..n].to_vec();
-    if n == missing.len() {
-      let gpu = |t: u32| scene.ink.tiles[t as usize].gpu_bytes();
-      let mut used: u64 = (0..scene.ink.tiles.len() as u32)
-        .filter(|&t| scene.ink.tiles[t as usize].shapes > 0 && intersects(scene.ink.tiles[t as usize].bounds, cull))
-        .map(gpu)
-        .sum();
-      let mut sent: u64 = upload.iter().map(|&t| gpu(t)).sum();
-      // headless renders upload everything in view at once; what is ahead still comes a frame's budget at a time
-      let prefetch_upload = self.ink_upload_budget.min(DEFAULT_INK_UPLOAD_BUDGET);
-      let center = Point::new(
-        cull.origin.x + cull.size.width / 2.0,
-        cull.origin.y + cull.size.height / 2.0,
-      );
-      let mut near: Vec<u32> = (0..scene.ink.tiles.len() as u32)
-        .filter(|&t| {
-          let tile = &scene.ink.tiles[t as usize];
-          tile.shapes > 0 && intersects(tile.bounds, prefetch) && !intersects(tile.bounds, cull)
-        })
-        .collect();
+    let nearest_first = |list: &mut Vec<u32>| {
       let distance = |t: u32| {
-        let b = scene.ink.tiles[t as usize].bounds;
+        let b = tiles[t as usize].bounds;
         (b.origin.x + b.size.width / 2.0 - center.x).hypot(b.origin.y + b.size.height / 2.0 - center.y)
       };
-      near.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+      list.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+    };
+    let (mut missing, mut near, mut used) = (Vec::new(), Vec::new(), 0u64);
+    for (t, tile) in (0u32..).zip(tiles).filter(|(_, tile)| tile.shapes > 0) {
+      if intersects(tile.bounds, cull) {
+        used += tile.gpu_bytes();
+        if !page.tiles.touch(t) {
+          missing.push(t);
+        }
+      } else if intersects(tile.bounds, prefetch) {
+        near.push(t);
+      }
+    }
+    nearest_first(&mut missing);
+    nearest_first(&mut near);
+    // a tile already begun goes on first
+    if let Some(begun) = page.filling.as_ref().map(|f| f.tile) {
+      missing.sort_by_key(|t| *t != begun);
+    }
+    let usage = if self.owners.is_some() {
+      wgpu::BufferUsages::STORAGE
+    } else {
+      wgpu::BufferUsages::empty()
+    };
+    let (mut sent, mut shapes) = (0u64, Vec::new());
+    let mut fill = |page: &mut PageGpu, t: u32, budget: u64| -> bool {
+      let tile = &tiles[t as usize];
+      let mut part = page.filling.take().filter(|f| f.tile == t).unwrap_or_else(|| Filling {
+        tile: t,
+        buffer: device.create_buffer(&wgpu::BufferDescriptor {
+          label: Some("oxnote ink tile"),
+          size: tile.gpu_bytes(),
+          usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | usage,
+          mapped_at_creation: false,
+        }),
+        stroke: 0,
+        at: 0,
+      });
+      let room = (budget.saturating_sub(sent) / SHAPE_BYTES).min(u64::from(tile.shapes)) as usize;
+      part.stroke = tile.expand(&scene.hidden_strokes, part.stroke, room, &mut shapes);
+      if !shapes.is_empty() {
+        queue.write_buffer(&part.buffer, at(part.at), bytemuck::cast_slice(&shapes));
+        part.at += shapes.len() as u32;
+        sent += shapes.len() as u64 * SHAPE_BYTES;
+      }
+      if part.stroke < tile.strokes.len() {
+        page.filling = Some(part);
+        return false;
+      }
+      let windows = self
+        .owners
+        .as_ref()
+        .map(|o| o.windows(device, &part.buffer, tile.shapes));
+      let gpu = TileGpu {
+        shapes: part.buffer,
+        windows,
+      };
+      page.tiles.insert(t, gpu, tile.gpu_bytes());
+      true
+    };
+    let done = missing
+      .iter()
+      .take_while(|t| fill(page, **t, self.ink_upload_budget))
+      .count();
+    if done == missing.len() {
+      // headless renders upload everything in view at once; what is ahead still comes a frame's budget at a time
+      let budget = self.ink_upload_budget.min(DEFAULT_INK_UPLOAD_BUDGET);
+      let mut full = false;
       for t in near {
-        let bytes = gpu(t);
+        let bytes = tiles[t as usize].gpu_bytes();
         if used + bytes > page.tiles.budget {
           continue;
         }
         if page.tiles.touch(t) {
           used += bytes;
-        } else if sent + bytes <= prefetch_upload {
+        } else if !full && (bytes <= budget || self.scrolling) {
           used += bytes;
-          sent += bytes;
-          upload.push(t);
+          full = !fill(page, t, budget);
         }
       }
     }
-    let storage = if self.owners.is_some() {
-      wgpu::BufferUsages::STORAGE
-    } else {
-      wgpu::BufferUsages::empty()
-    };
-    let mut shapes = Vec::new();
-    for &t in &upload {
-      let tile = &scene.ink.tiles[t as usize];
-      self.shape_stats.tile_upload_bytes += tile.gpu_bytes();
-      tile.expand(&scene.hidden_strokes, &mut shapes);
-      let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxnote ink tile"),
-        contents: bytemuck::cast_slice(&shapes),
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | storage,
-      });
-      let windows = self.owners.as_ref().map(|o| o.windows(device, &buffer, tile.shapes));
-      page.tiles.insert(
-        t,
-        TileGpu {
-          shapes: buffer,
-          windows,
-        },
-        tile.gpu_bytes(),
-      );
-    }
     page.tiles.evict();
-    n < missing.len()
+    self.shape_stats.tile_upload_bytes += sent;
+    if done > 0 {
+      self.invalidate("ink tile");
+    }
+    missing.len() - done
   }
 
   /// See [`crate::Canvas::set_owner_window_bytes`].
@@ -1257,15 +1422,16 @@ impl Renderer {
   pub fn set_delta(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.delta.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.delta_highlighter.write(device, queue, highlighter);
-    self.invalidate();
+    self.invalidate("edit");
   }
 
   /// The lifted strokes (page coordinates), drawn moved by the lift offset; empty slices end the lift.
   pub fn set_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.lifted.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.lifted_highlighter.write(device, queue, highlighter);
+    self.lifted_bounds = bounds(highlighter);
     self.set_lift_offset(queue, Point::ZERO);
-    self.invalidate();
+    self.invalidate("lift");
   }
 
   /// Drops any lifted strokes without touching GPU buffers.
@@ -1273,7 +1439,8 @@ impl Renderer {
     self.overlay.lifted.shapes.len = 0;
     self.overlay.lifted_highlighter.len = 0;
     self.lift_offset = Point::ZERO;
-    self.invalidate();
+    self.lifted_bounds = None;
+    self.invalidate("lift");
   }
 
   pub fn text_renderers(&self) -> usize {
@@ -1284,7 +1451,7 @@ impl Renderer {
   pub fn clear_page(&mut self) {
     self.page = None;
     self.pending_images.clear();
-    self.ink_missing = false;
+    self.ink_missing = 0;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
     self.clear_lifted();
@@ -1292,7 +1459,11 @@ impl Renderer {
 
   /// Moves the lifted strokes by `offset` points: one uniform write.
   pub fn set_lift_offset(&mut self, queue: &wgpu::Queue, offset: Point) {
-    self.lift_offset = offset;
+    let old = std::mem::replace(&mut self.lift_offset, offset);
+    if let Some(b) = self.lifted_bounds.filter(|_| old != offset) {
+      let moved = |by: Point| Rect::new(b.origin.x + by.x, b.origin.y + by.y, b.size.width, b.size.height);
+      self.lift_dirty = union(self.lift_dirty, Some(moved(old).union(&moved(offset))));
+    }
     if let Some(u) = self.last_uniforms {
       queue.write_buffer(&self.lift_uniforms, 0, bytemuck::bytes_of(&self.lifted_uniforms(u)));
     }
@@ -1308,6 +1479,12 @@ impl Renderer {
   pub fn set_wet(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.wet.write(device, queue, self.owners.as_ref(), ink);
     self.overlay.wet_highlighter.write(device, queue, highlighter);
+    let old = &mut self.wet_highlighter;
+    let same = old.iter().zip(highlighter).take_while(|(a, b)| a == b).count();
+    let changed = union(bounds(&old[same..]), bounds(&highlighter[same..]));
+    self.wet_dirty = union(self.wet_dirty, changed);
+    old.truncate(same);
+    old.extend_from_slice(&highlighter[same..]);
   }
 
   fn layer(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
@@ -1405,8 +1582,13 @@ impl Renderer {
         },
       ],
     });
-    self.pdf_tiles.insert(key, group, u64::from(w) * u64::from(h) * 4);
-    self.invalidate();
+    // a tile that was not there changes what the page draws by itself
+    if self.pdf_tiles.get(&key).is_some() {
+      self.invalidate("pdf tile");
+    }
+    let bytes = u64::from(w) * u64::from(h) * 4;
+    self.uploaded.1 += bytes;
+    self.pdf_tiles.insert(key, group, bytes);
   }
 
   /// The page cache texture at `size`, created or resized as needed.
@@ -1441,6 +1623,7 @@ impl Renderer {
         group,
         size,
         key: None,
+        drawn: [0, 0, size.0, size.1],
       });
     }
     self
@@ -1452,11 +1635,13 @@ impl Renderer {
   }
 
   /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers;
-  /// `images[i]` the decode drawn for on-demand image `Scene::images[i]`. `pdf_missing` says that some tiles or
-  /// images are still to come, so this frame must not be reused.
+  /// `images[i]` the decode drawn for on-demand image `Scene::images[i]`; those not uploaded draw nothing. `visible` is
+  /// the page area to load for now, `prefetch` the one to load after it.
   ///
   /// The page (everything below the strokes added since the upload and the wet ones) is rendered into a cache
-  /// texture, which is copied to `target` and kept while the view and the content stay the same.
+  /// texture, which is copied to `target` and kept while the view and what it draws stay the same, also while content
+  /// is missing. Only [`Self::part`] of it is drawn while the view moves. Highlighter ink in progress
+  /// goes below the page's ink: where it changed, the page is drawn again.
   #[allow(clippy::too_many_arguments)]
   pub fn render(
     &mut self,
@@ -1466,10 +1651,10 @@ impl Renderer {
     view: &View,
     scene: Option<&Scene>,
     fonts: &mut Fonts,
-    pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
+    pdf: &[Vec<(Rect, PdfTileKey)>],
     images: &[Option<ImageKey>],
-    pdf_missing: bool,
-    prefetch: oxnote_core::Rect,
+    visible: Rect,
+    prefetch: Rect,
   ) {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
@@ -1492,26 +1677,75 @@ impl Renderer {
       level: self.level(view),
       ..Default::default()
     };
-    self.ink_missing = scene.is_some_and(|s| self.upload_ink_tiles(device, s, view, prefetch));
-    // a frame with coarse ink in place of a missing tile changes when the tile arrives
-    let pdf_missing = pdf_missing || self.ink_missing;
-    let key = (*view, self.generation);
-    // the wet highlighter goes into the highlighter layer, below the page's ink; the lifted one does over a PDF page
-    let live_highlighter = self.overlay.wet_highlighter.len > 0 || self.lifted_over_pdf(scene, view);
-    let hit = !live_highlighter
-      && !pdf_missing
-      && self
-        .cache
-        .as_ref()
-        .is_some_and(|c| c.size == size && c.key == Some(key));
+    self.ink_missing = scene.map_or(0, |s| self.upload_ink_tiles(device, queue, s, view, visible, prefetch));
+    let key = PageKey {
+      view: *view,
+      generation: self.generation,
+      pictures: self.pictures(pdf, images),
+      // else it is drawn above the page
+      lifted: self.lifted_over_pdf(scene, view),
+    };
+    let dirty = union(self.wet_dirty.take(), self.lift_dirty.take().filter(|_| key.lifted));
+    let full = [0, 0, size.0, size.1];
+    let part = self
+      .part
+      .map_or(full, |(w, h)| [0, 0, w.clamp(1, size.0), h.clamp(1, size.1)]);
+    let cached = self.cache.as_ref().filter(|c| c.size == size);
+    // why to draw it again
+    let redraw = match cached.and_then(|c| Some((c.key?, c.drawn))) {
+      None => Some("size"),
+      Some((old, _)) if old.view != key.view => Some("view"),
+      Some((old, _)) if old.generation != key.generation => Some(self.changed),
+      Some((old, _)) if old.pictures != key.pictures => Some("picture"),
+      Some((old, _)) if old != key => Some("lift"),
+      Some((_, drawn)) if drawn[2] < part[2] || drawn[3] < part[3] => Some("rest"),
+      Some(_) => None,
+    }
+    .map(|why| (part, why));
+    let patch = dirty
+      .filter(|_| redraw.is_none())
+      .and_then(|d| touched_pixels(view, d))
+      .map(|px| (px, "highlighter"));
+    let uploaded = std::mem::take(&mut self.uploaded);
+    self.frame = FrameStats {
+      redraw: redraw.or(patch).map(|(_, why)| why),
+      patch: patch.is_some(),
+      image_upload_bytes: uploaded.0,
+      pdf_upload_bytes: uploaded.1,
+      ink_missing: self.ink_missing,
+      images_pending: self.pending_images.len() + self.pending_image_uploads.len(),
+      submit_ms: 0.0,
+      gpu_ms: self.timer.as_mut().and_then(GpuTimer::take),
+    };
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
       label: Some("oxnote canvas"),
     });
-    if !hit {
+    if let Some(timer) = &mut self.timer {
+      timer.start(&mut encoder);
+    }
+    if let Some((clip, _)) = redraw.or(patch) {
       let cache = self.cache(device, size);
-      self.render_page(device, queue, &mut encoder, &cache, view, scene, fonts, pdf, images);
-      self.page_renders += 1;
-      self.cache.as_mut().expect("page cache").key = (!live_highlighter && !pdf_missing).then_some(key);
+      let patch = patch.is_some();
+      self.render_page(
+        device,
+        queue,
+        &mut encoder,
+        &cache,
+        view,
+        scene,
+        fonts,
+        pdf,
+        images,
+        clip,
+        patch,
+      );
+      if patch {
+        self.page_patches += 1;
+      } else {
+        self.page_renders += 1;
+        let cache = self.cache.as_mut().expect("page cache");
+        (cache.key, cache.drawn) = (Some(key), clip);
+      }
     }
     let mark = self.preview.map(|p| p.mark(view));
     self.mark.write(device, queue, mark.as_slice());
@@ -1586,10 +1820,34 @@ impl Renderer {
         self.mark.draw(&mut pass);
       }
     }
-    queue.submit([encoder.finish()]);
-    if !hit {
+    if let Some(timer) = &mut self.timer {
+      timer.stop(&mut encoder);
+    }
+    let commands = encoder.finish();
+    let submit = Clock::start();
+    queue.submit([commands]);
+    self.frame.submit_ms = submit.ms();
+    if let Some(timer) = &mut self.timer {
+      timer.submitted();
+    }
+    // a patch draws the glyphs prepared for the page
+    if redraw.is_some() {
       self.atlas.trim();
     }
+  }
+
+  /// The PDF tiles and images a frame draws, as one number.
+  fn pictures(&self, pdf: &[Vec<(Rect, PdfTileKey)>], images: &[Option<ImageKey>]) -> u64 {
+    let mut hash = DefaultHasher::new();
+    for (i, tiles) in pdf.iter().enumerate() {
+      for (_, key) in tiles.iter().filter(|(_, key)| self.pdf_tiles.get(key).is_some()) {
+        (i, key).hash(&mut hash);
+      }
+    }
+    for drawn in images.iter().enumerate().filter(|(_, key)| key.is_some()) {
+      drawn.hash(&mut hash);
+    }
+    hash.finish()
   }
 
   /// Whether lifted highlighter ink has to be multiplied over a PDF page in `view`, so it is drawn with the page.
@@ -1598,8 +1856,9 @@ impl Renderer {
       && scene.is_some_and(|s| s.pdf.iter().any(|p| pixel_rect(view, p.rect).is_some()))
   }
 
-  /// Everything below the overlays into `target`: background, highlighter layer, then the page's commands with
-  /// ink runs outside the view skipped.
+  /// Everything below the overlays into `target`: background, highlighter layer, then the page's commands, drawn within
+  /// `clip` and skipped where they lie outside of it. A `patch` keeps the rest of `target`, which shows the same page
+  /// at the same view.
   #[allow(clippy::too_many_arguments)]
   fn render_page(
     &mut self,
@@ -1610,9 +1869,12 @@ impl Renderer {
     view: &View,
     scene: Option<&Scene>,
     fonts: &mut Fonts,
-    pdf: &[Vec<(oxnote_core::Rect, PdfTileKey)>],
+    pdf: &[Vec<(Rect, PdfTileKey)>],
     images: &[Option<ImageKey>],
+    clip: PixelRect,
+    patch: bool,
   ) {
+    let area = page_rect(view, clip);
     let mut pdf_start = Vec::with_capacity(pdf.len());
     let mut quads: Vec<[f32; 4]> = Vec::new();
     for tiles in pdf {
@@ -1625,9 +1887,21 @@ impl Renderer {
     }
     self.pdf_quads.write(device, queue, &quads);
     let page_background = scene.and_then(|s| s.background.as_ref());
-    let lines = page_background
+    let page_color = page_background.and_then(|b| b.color).unwrap_or(view.background);
+    let mut lines = page_background
       .and_then(|b| b.lines.as_ref())
       .map_or_else(Vec::new, |l| background::line_rects(l, view));
+    if patch {
+      let [r, g, b] = [page_color.r, page_color.g, page_color.b].map(|c| f32::from(c) / 255.0);
+      let rect = clip.map(|v| v as f32);
+      lines.insert(
+        0,
+        LineRect {
+          rect,
+          color: [r, g, b, 1.0],
+        },
+      );
+    }
     self.lines.write(device, queue, &lines);
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
@@ -1642,8 +1916,7 @@ impl Renderer {
 
     // glyphon prepares per batch; one renderer per text command keeps the page's z-order
     let mut text_batches = 0;
-    if let Some(scene) = scene {
-      let visible = view.visible();
+    if let Some(scene) = scene.filter(|_| !patch) {
       for cmd in &scene.cmds {
         let Cmd::Text(range) = cmd else { continue };
         if self.text.len() <= text_batches {
@@ -1656,7 +1929,7 @@ impl Renderer {
         }
         let areas = scene.texts[range.clone()]
           .iter()
-          .filter(|t| intersects(t.rect(), visible))
+          .filter(|t| intersects(t.rect(), area))
           .map(|t| TextArea {
             buffer: &t.buffer,
             left: (t.origin.x - view.origin.x) * k,
@@ -1685,13 +1958,16 @@ impl Renderer {
         text_batches += 1;
       }
     }
-    // a page with many text batches leaves no renderers behind for the next
-    self.text.truncate(text_batches.max(MIN_TEXT_RENDERERS));
+    if !patch {
+      // a page with many text batches leaves no renderers behind for the next
+      self.text.truncate(text_batches.max(MIN_TEXT_RENDERERS));
+    }
 
     let level = self.level(view);
     if scene.is_some() {
       self.level_windows(device, level);
-      if self.ink_missing {
+      // also for a missing tile outside of what is loaded for now
+      if level == 0 && scene.is_some_and(|s| !s.ink.tiles.is_empty()) {
         self.level_windows(device, 1);
       }
     }
@@ -1709,7 +1985,10 @@ impl Renderer {
           depth_slice: None,
           resolve_target: None,
           ops: wgpu::Operations {
-            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            load: match patch {
+              true => wgpu::LoadOp::Load,
+              false => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            },
             store: wgpu::StoreOp::Store,
           },
         })],
@@ -1718,21 +1997,26 @@ impl Renderer {
         occlusion_query_set: None,
         multiview_mask: None,
       });
+      scissor(&mut pass, clip);
+      if patch {
+        pass.set_pipeline(&self.clear);
+        pass.draw(0..3, 0..1);
+      }
       pass.set_pipeline(&self.highlighter);
       pass.set_bind_group(0, &self.uniform_group, &[]);
       if let Some(shapes) = &page.highlighter {
         pass.set_vertex_buffer(0, shapes.slice(..));
         let mut drawn = 0;
         for p in scene.iter().flat_map(|s| &s.pdf).filter(|p| p.highlighter_below > 0) {
-          let Some([x, y, w, h]) = pixel_rect(view, p.rect) else {
+          let Some(hidden) = pixel_rect(view, p.rect).and_then(|r| overlap(r, clip)) else {
             continue;
           };
           pass.draw(0..6, drawn..p.highlighter_below);
           drawn = p.highlighter_below;
-          pass.set_scissor_rect(x, y, w, h);
+          scissor(&mut pass, hidden);
           pass.set_pipeline(&self.clear);
           pass.draw(0..3, 0..1);
-          pass.set_scissor_rect(0, 0, size.0, size.1);
+          scissor(&mut pass, clip);
           pass.set_pipeline(&self.highlighter);
         }
         pass.draw(0..6, drawn..page.highlighter_len);
@@ -1744,7 +2028,6 @@ impl Renderer {
         self.overlay.lifted_highlighter.draw(&mut pass);
       }
     }
-    let page_color = page_background.and_then(|b| b.color).unwrap_or(view.background);
     let bg = [page_color.r, page_color.g, page_color.b].map(|c| {
       let c = c as f64 / 255.0;
       if linear {
@@ -1764,12 +2047,15 @@ impl Renderer {
         depth_slice: None,
         resolve_target: None,
         ops: wgpu::Operations {
-          load: wgpu::LoadOp::Clear(wgpu::Color {
-            r: bg[0],
-            g: bg[1],
-            b: bg[2],
-            a: 1.0,
-          }),
+          load: match patch {
+            true => wgpu::LoadOp::Load,
+            false => wgpu::LoadOp::Clear(wgpu::Color {
+              r: bg[0],
+              g: bg[1],
+              b: bg[2],
+              a: 1.0,
+            }),
+          },
           store: wgpu::StoreOp::Store,
         },
       })],
@@ -1778,6 +2064,7 @@ impl Renderer {
       occlusion_query_set: None,
       multiview_mask: None,
     });
+    scissor(&mut pass, clip);
     if self.lines.len > 0 {
       pass.set_pipeline(&self.background);
       pass.set_bind_group(0, &self.uniform_group, &[]);
@@ -1791,7 +2078,7 @@ impl Renderer {
       pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
       pass.draw(0..3, 0..1);
     }
-    let cull = cull_rect(view);
+    let cull = cull_rect(view, area);
     let mut batch = 0;
     for (ci, cmd) in scene.cmds.iter().enumerate() {
       match cmd {
@@ -1855,6 +2142,7 @@ impl Renderer {
             }
           }
         }
+        Cmd::Image(i) if !intersects(scene.images[*i].rect, cull) => {}
         Cmd::Image(i) => {
           let texture = match scene.images[*i].texture {
             Some(t) => page.textures.get(t).and_then(Option::as_ref),
@@ -1887,12 +2175,12 @@ impl Renderer {
               pass.draw(0..6, n..n + 1);
             }
           }
-          if has_highlighter && let Some([x, y, w, h]) = pixel_rect(view, scene.pdf[*i].rect) {
-            pass.set_scissor_rect(x, y, w, h);
+          if has_highlighter && let Some(tinted) = pixel_rect(view, scene.pdf[*i].rect).and_then(|r| overlap(r, clip)) {
+            scissor(&mut pass, tinted);
             pass.set_pipeline(&self.multiply);
             pass.set_bind_group(0, &self.layer.as_ref().expect("layer").1, &[]);
             pass.draw(0..3, 0..1);
-            pass.set_scissor_rect(0, 0, size.0, size.1);
+            scissor(&mut pass, clip);
           }
         }
         Cmd::Text(_) => {
@@ -1903,6 +2191,29 @@ impl Renderer {
         }
       }
     }
+  }
+}
+
+fn scissor(pass: &mut wgpu::RenderPass<'_>, [x, y, w, h]: PixelRect) {
+  pass.set_scissor_rect(x, y, w, h);
+}
+
+/// Measures time where the platform has a clock.
+struct Clock(#[cfg(not(target_arch = "wasm32"))] std::time::Instant);
+
+impl Clock {
+  fn start() -> Self {
+    Self(
+      #[cfg(not(target_arch = "wasm32"))]
+      std::time::Instant::now(),
+    )
+  }
+
+  fn ms(&self) -> f32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    return self.0.elapsed().as_secs_f32() * 1000.0;
+    #[cfg(target_arch = "wasm32")]
+    0.0
   }
 }
 

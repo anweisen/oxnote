@@ -35,6 +35,10 @@ mod rest;
 mod settings;
 mod stats;
 mod sync_panel;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod tickets;
+#[cfg_attr(not(gui), allow(dead_code))]
+mod trace;
 mod tree;
 mod view;
 
@@ -47,7 +51,9 @@ PATH is a notebook folder (.oxnote) or a OneNote .one/.onetoc2 file or folder, i
   --pen       start with the pen tool (pen input latency runs)
   --automation INFO_FILE
               let tests drive the app over loopback TCP; port and token go to the new file INFO_FILE
-  --version   print version, commit and build profile";
+  --version   print version, commit and build profile
+
+OXNOTE_TRACE=FILE writes the timing of every frame to FILE (JSON lines, no note content).";
 
 /// `oxnote <describe()>`, the same line as `oxnote --version`.
 fn version_line() -> String {
@@ -364,6 +370,12 @@ fn run_main() {
         std::process::exit(1);
       }
     }
+  }
+  if let Some(path) = std::env::var_os(trace::ENV)
+    && let Err(e) = trace::start(path.as_ref())
+  {
+    eprintln!("{}: {}: {e}", trace::ENV, path.display());
+    std::process::exit(1);
   }
   app::run(opts);
 }

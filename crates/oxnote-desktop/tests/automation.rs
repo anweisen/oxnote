@@ -2598,3 +2598,102 @@ fn hovering_leaves_a_held_stroke_alone() {
   let new = new_strokes(&notebook, &old);
   assert_eq!(new.iter().map(|s| s.points.len()).collect::<Vec<_>>(), [5], "one box");
 }
+
+/// The frames of a trace file, without its two head lines.
+fn trace_frames(path: &Path) -> Vec<Value> {
+  let text = std::fs::read_to_string(path).unwrap();
+  assert!(!text.contains("Lecture"), "no titles in a trace");
+  assert!(!text.contains("oxnote-gui-"), "no paths in a trace");
+  let mut lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+  assert_eq!(lines[0]["trace"], 1);
+  assert!(lines[1]["adapter"].is_string(), "{}", lines[1]);
+  lines.split_off(2)
+}
+
+/// M19-1: every frame built an element per page of the notebook. Scrolling a page costs the rows in view now, in a
+/// notebook of any size.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_long_page_list_builds_only_the_rows_in_view() {
+  let dir = TempDir::new("page-list");
+  let mut nb = oxnote_core::Notebook::new("Long");
+  let pages = (0..3000)
+    .map(|i| {
+      let mut page = ink_page(1);
+      page.title = format!("Lecture {i}");
+      page.blocks[0].position.x += 10.0 * (i % 50) as f32;
+      page
+    })
+    .collect();
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Lectures".into(),
+    color: None,
+    pages,
+  }));
+  let notebook = dir.join("long.oxnote");
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let trace = dir.join("trace.jsonl");
+  let mut app = App::start_env(&dir, &["--readback"], &[("OXNOTE_TRACE", trace.to_str().unwrap())]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let rows = |c: &mut Client| c.ok(json!({"cmd": "stats"}))["tree_rows_built"].as_u64().unwrap();
+  let before = rows(&mut c);
+  for i in 0..60 {
+    let dy = if i % 2 == 0 { -20.0 } else { 20.0 };
+    c.ok(json!({"cmd": "wheel", "x": 400.0, "y": 300.0, "dy": dy, "unit": "pixels"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  let built = rows(&mut c) - before;
+  // a click still opens the page of its row: the third below the notebook and its section
+  let state = c.ok(json!({"cmd": "state"}));
+  let v = |i: usize| state["canvas"][i].as_f64().unwrap() as f32;
+  let before = state["content"].clone();
+  c.ok(json!({"cmd": "click", "x": v(0) / 2.0, "y": v(1) + 100.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_ne!(c.ok(json!({"cmd": "state"}))["content"], before, "another page is open");
+  stop(app, c);
+
+  let frames = trace_frames(&trace);
+  let wheel: Vec<_> = frames.iter().filter(|f| f["input"] == "wheel").collect();
+  assert!(wheel.len() >= 30, "{} wheel frames of {}", wheel.len(), frames.len());
+  let mut gpui: Vec<f64> = wheel.iter().map(|f| f["gpui_ms"].as_f64().unwrap()).collect();
+  gpui.sort_by(f64::total_cmp);
+  println!("GPUI part of a frame with 3000 pages: p50 {} ms", gpui[gpui.len() / 2]);
+  assert!(built / 60 < 200, "{} rows a frame", built / 60);
+}
+
+/// Ctrl+Shift+T starts a frame trace in the data folder and ends it. Moving the mouse over a page redraws nothing of it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_shortcut_traces_frames() {
+  let (dir, _, _, app, mut c) = open_fixture("trace");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-shift-t"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let state = c.ok(json!({"cmd": "state"}));
+  let (x, y) = centre(&state["canvas"]);
+  let renders = c.ok(json!({"cmd": "stats"}))["page_renders"].clone();
+  for i in 0..10 {
+    c.ok(json!({"cmd": "hover", "x": x + 7.0 * i as f32, "y": y}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  assert_eq!(c.ok(json!({"cmd": "stats"}))["page_renders"], renders);
+  c.ok(json!({"cmd": "key", "keys": "ctrl-shift-t"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  stop(app, c);
+  let traces = dir.join("config/oxnote/traces");
+  let files: Vec<_> = std::fs::read_dir(&traces).unwrap().map(|f| f.unwrap().path()).collect();
+  assert_eq!(files.len(), 1, "{files:?}");
+  let frames = trace_frames(&files[0]);
+  let moves = frames.iter().filter(|f| f["input"] == "mouse" && f["tip"] == true);
+  let moves: Vec<_> = moves.collect();
+  assert!(moves.len() >= 9, "{frames:?}");
+  assert!(moves.iter().all(|f| f["redraw"].is_null()), "{moves:?}");
+}

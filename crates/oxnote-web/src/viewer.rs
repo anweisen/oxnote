@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
-use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, Preview, StrokeChange, View};
+use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, Preview, StrokeChange, TipPace, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::response_name;
@@ -20,6 +20,8 @@ use crate::lazy::{LazyAssets, Next};
 use crate::notebook::{AssetFetch, Inserted, Opened, PageStorage, open_files, tree_from_index};
 use crate::tiles::{TicketBook, TileRenderer};
 
+/// Time between two displayed frames.
+const DISPLAY_MS: f64 = 1000.0 / 60.0;
 /// Time per frame for rendering PDF tiles on the main thread; the rest waits for the next frame.
 const PDF_BUDGET_MS: f64 = 8.0;
 /// Time per frame for decoding images (at least one per frame); the rest waits for the next frame.
@@ -137,6 +139,9 @@ pub struct Viewer {
   hover: Option<(PointerKind, Point)>,
   /// The last frame shows its tip.
   previewing: bool,
+  pace: TipPace,
+  /// Hide the tip while frames are slow; tests on a software GPU turn it off.
+  paced: bool,
   device_lost: Arc<AtomicBool>,
 }
 
@@ -240,6 +245,8 @@ impl Viewer {
       sampled: 0.0,
       hover: None,
       previewing: false,
+      pace: TipPace::default(),
+      paced: true,
       device_lost,
     })
   }
@@ -644,6 +651,12 @@ impl Viewer {
   pub fn hover(&mut self, kind: &str, x: f32, y: f32) -> bool {
     self.hover = Some((pointer_kind(kind), Point::new(x, y)));
     self.preview() != self.canvas.preview()
+      || self.paced && self.wanted_preview().is_some() && self.pace.probe_due(now_ms())
+  }
+
+  /// Whether the system cursor takes over from the tip while frames are slow (it does by default).
+  pub fn pace_tip(&mut self, on: bool) {
+    self.paced = on;
   }
 
   /// No pointer hovers any more. Whether the next frame differs.
@@ -978,9 +991,11 @@ impl Viewer {
   }
 
   /// Steps the zoom animation, glide and fling, then draws a frame. `start_ms`: the browser's time of this frame
-  /// (`document.timeline.currentTime`), as even as the refreshes, unlike the time this call gets its turn. Returns
-  /// true while it wants another one (the view still moves, PDF tiles or images still coming).
-  pub fn frame(&mut self, start_ms: f64) -> bool {
+  /// (`document.timeline.currentTime`), as even as the refreshes, unlike the time this call gets its turn.
+  /// `waited_ms` is the time since the frame was asked for. Returns true while it wants another one (the view still
+  /// moves, PDF tiles or images still coming).
+  pub fn frame(&mut self, start_ms: f64, waited_ms: f64) -> bool {
+    let start = now_ms();
     if self.canvas.take_prepare_request() {
       // a PDF could not be rendered: its pages get their preview images back
       self.prepare();
@@ -1002,6 +1017,11 @@ impl Viewer {
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
     self.queue.present(frame);
     self.previewing = preview.is_some();
+    // the browser delays animation frames while the GPU is behind; the display's rate is not known
+    let end = now_ms();
+    self
+      .pace
+      .frame(end, (end - start).max(waited_ms - DISPLAY_MS), DISPLAY_MS);
     let more_images = self.decode_images();
     if self.pdf_worker {
       return moving || more_images || self.canvas.is_loading();
@@ -1065,8 +1085,13 @@ impl Viewer {
     true
   }
 
-  /// The tip to show for the hovering pointer, where it would do something on the page.
+  /// The tip to show for the hovering pointer; none while it would lag.
   fn preview(&self) -> Option<Preview> {
+    self.wanted_preview().filter(|_| !self.paced || self.pace.keeps_up())
+  }
+
+  /// The tip where the pointer would do something on the page.
+  fn wanted_preview(&self) -> Option<Preview> {
     let (kind, at) = self.hover?;
     let opened = self.opened.as_ref()?;
     if !self.editable()

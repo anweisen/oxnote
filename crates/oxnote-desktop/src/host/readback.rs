@@ -9,8 +9,9 @@ use oxnote_core::Rect;
 
 use super::{Host, new_canvas, physical};
 use crate::gpu::{self, Gpu};
-use crate::hover::Hover;
+use crate::hover::{Hover, frame_time};
 use crate::pen::PenInput;
+use crate::trace;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_to_rgba};
 
 pub struct ReadbackHost {
@@ -78,7 +79,25 @@ impl Host for ReadbackHost {
     if redraw || hovered || size != self.size || self.image.is_none() {
       let t = Instant::now();
       let (gpu, canvas) = self.ensure();
+      canvas.time_gpu(&gpu.device, &gpu.queue, trace::on());
       let mut bytes = render_to_rgba(&gpu.device, &gpu.queue, canvas, view);
+      if trace::on() {
+        let frame = trace::Frame {
+          render: t.elapsed(),
+          tip: preview.is_some(),
+          shown: view.size_px,
+          images_requested: canvas.images_requested(),
+          pdf_pending: canvas.pdf_tiles_pending(),
+          ..Default::default()
+        };
+        trace::frame(
+          || gpu.describe(),
+          &frame,
+          view,
+          canvas.frame_stats(),
+          canvas.shape_stats(),
+        );
+      }
       // GPUI images are BGRA
       for px in bytes.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
@@ -90,6 +109,8 @@ impl Host for ReadbackHost {
       }
       self.size = size;
       took = Some(t.elapsed());
+      // the display's rate is not known here
+      self.hover.drawn(t.elapsed(), frame_time(60), Instant::now());
     }
     if let Some(image) = &self.image {
       let _ = window.paint_image(bounds, bounds, Corners::default(), image.clone(), 0, false);

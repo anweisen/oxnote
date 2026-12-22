@@ -283,6 +283,11 @@ impl<T> TileCache<T> {
     self.bytes += bytes;
   }
 
+  /// Requests taken and not answered yet.
+  pub fn pending(&self) -> usize {
+    self.pending.len()
+  }
+
   /// Ask for `key` again in a later frame.
   pub fn retry(&mut self, key: PdfTileKey) {
     self.pending.remove(&key);

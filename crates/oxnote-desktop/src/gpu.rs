@@ -17,6 +17,8 @@ pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
   };
   // a swapchain made for the HWND itself is stretched to it whenever their sizes differ
   desc.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+  // the host asks the waitable object itself, without blocking
+  desc.backend_options.dx12.latency_waitable_object = wgpu::Dx12UseFrameLatencyWaitableObject::DontWait;
   wgpu::Instance::new(desc)
 }
 
@@ -29,8 +31,23 @@ impl Gpu {
       apply_limit_buckets: false,
     }))
     .context("no GPU adapter")?;
-    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).context("no GPU device")?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+      required_features: oxnote_canvas::GpuTimer::features(&adapter),
+      ..Default::default()
+    }))
+    .context("no GPU device")?;
     Ok(Self { adapter, device, queue })
+  }
+
+  /// The GPU as traces name it.
+  pub fn describe(&self) -> serde_json::Value {
+    let info = self.device.adapter_info();
+    serde_json::json!({
+      "adapter": info.name,
+      "backend": format!("{:?}", info.backend),
+      "device_type": format!("{:?}", info.device_type),
+      "driver": info.driver_info,
+    })
   }
 
   pub fn wait(&self) {

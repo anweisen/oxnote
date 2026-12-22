@@ -308,6 +308,9 @@ async function hoverChecks(browser, errors) {
   };
   const tool = (t) => page.evaluate((t) => window.oxnote.setTool(t), t);
 
+  // a software GPU may be too slow for the tip
+  const pace = (on) => page.evaluate((on) => window.oxnote.viewer().pace_tip(on), on);
+  await pace(false);
   await page.mouse.move(x, y);
   await tool("hand");
   await is(false, "grab", "the mouse with the hand shows no tip");
@@ -324,7 +327,7 @@ async function hoverChecks(browser, errors) {
       const v = window.oxnote.viewer();
       const frame = v.frame.bind(v);
       let n = 0;
-      v.frame = () => (n++, frame());
+      v.frame = (...args) => (n++, frame(...args));
       const stage = document.getElementById("stage");
       const r = stage.getBoundingClientRect();
       let displayed = 0;
@@ -346,6 +349,17 @@ async function hoverChecks(browser, errors) {
 
   await page.mouse.move(x + 5, y);
   await is(true, "none", "the mouse shows it again");
+  // frames that come late: the cursor, which never lags, takes over (M19-1)
+  await pace(true);
+  const late = await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    for (let i = 0; i < 3; i++) v.frame(performance.now(), 200);
+    const during = v.previewing();
+    v.pace_tip(false);
+    v.frame(performance.now(), 0);
+    return [during, v.previewing()];
+  });
+  check(late.join() === "false,true", `hover: late frames give the cursor back (${late})`);
   await page.keyboard.down("Control");
   await is(false, "crosshair", "Ctrl, which pans, hides it");
   await page.keyboard.up("Control");
@@ -432,7 +446,10 @@ async function hoverCrashCheck(browser, pointerType) {
       },
       [pointerType, move],
     );
-  await page.evaluate(() => window.oxnote.setTool("marker"));
+  await page.evaluate(() => {
+    window.oxnote.viewer().pace_tip(false);
+    window.oxnote.setTool("marker");
+  });
   const before = await cursor(0);
   await page.evaluate(() => window.oxnote.viewer().free());
   const after = await cursor(5);

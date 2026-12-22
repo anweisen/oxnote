@@ -17,6 +17,12 @@
 //! motion at absolute zoom. Try scales 1, 1.25 and 2. `--large` keeps the dense synthetic page long enough to exceed
 //! the optional detail buffer budget. Use a starting y to keep the view on writing for the full scroll.
 //!
+//! `bench -- --overlays <display scale> [<.one or dir> <page number> [starting y in pt]]` moves the hovering tip, a
+//! lasso and a highlighter over a page at rest, complete and with a picture that never arrives.
+//!
+//! `bench -- --cases <display scale> [<.one or dir> <page number> [starting y in pt]]` times every action (first page,
+//! page switch, pan, zoom, hover, pen, highlighter, lasso) on a small and a large page: to compare two builds.
+//!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 
 use std::time::{Duration, Instant};
@@ -103,8 +109,12 @@ fn frame_times(
   frames
 }
 
+#[path = "bench/cases.rs"]
+mod cases;
 #[path = "bench/motion.rs"]
 mod motion;
+#[path = "bench/overlays.rs"]
+mod overlays;
 
 fn main() {
   let mut args = std::env::args().skip(1);
@@ -117,6 +127,14 @@ fn main() {
   }
   if path == "--motion" {
     motion::run(args);
+    return;
+  }
+  if path == "--overlays" {
+    overlays::run(args);
+    return;
+  }
+  if path == "--cases" {
+    cases::run(args);
     return;
   }
   if path == "--pdf-highlighter" {

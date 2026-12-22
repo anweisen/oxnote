@@ -218,7 +218,7 @@ Each with its reason; the user may overrule any of them.
     item asks for "while the pen erases".
 11. During a drag only strokes move live; selected blocks keep the moving frame: strokes are the reported lag, block
     dragging is a separate feature.
-12. The page cache is bypassed while a highlighter stroke is wet: it is drawn below ink, so it cannot sit on top of a
+12. (Since M19-1 the cached page is redrawn only around the stroke.) The page cache is bypassed while a highlighter stroke is wet: it is drawn below ink, so it cannot sit on top of a
     cached layer.
 13. Level-of-detail tolerances 2 and 8 pt with a 0.5 px threshold: below half a pixel the simplification is
     invisible, and views at 25 % zoom or more never leave full detail.

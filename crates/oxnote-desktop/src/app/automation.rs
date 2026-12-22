@@ -17,7 +17,7 @@ use crate::automation::protocol::{Phase, Request, Response, WheelUnit, WireButto
 use crate::automation::server::{Requests, Server};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
-use crate::tree;
+use crate::{trace, tree};
 
 const POLL: Duration = Duration::from_millis(10);
 /// `wait_idle` gives up after this and says what is still pending.
@@ -123,7 +123,8 @@ fn summary(s: &Samples) -> Value {
 }
 
 impl Viewer {
-  pub(super) fn mark_input(&mut self) {
+  pub(super) fn mark_input(&mut self, kind: &'static str) {
+    trace::input(kind);
     if let Some(a) = &mut self.automation {
       a.input();
     }
@@ -191,6 +192,16 @@ impl Viewer {
         self.wheel(delta, (x, y), ctrl, shift, window, cx);
         Response::ok()
       }
+      Request::Key { keys } => match gpui::Keystroke::parse(keys.leak()) {
+        Ok(keystroke) => {
+          // it reaches the viewer again, which is borrowed now
+          window.defer(cx, |window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+          });
+          Response::ok()
+        }
+        Err(e) => Response::err(e.to_string()),
+      },
       Request::Type { x, y, text } => match self.refuse_paused(cx) {
         true => Response::err(self.status.clone()),
         false => {
@@ -607,9 +618,11 @@ impl Viewer {
     let (mut pdf_cache_bytes, mut image_cache_bytes, mut ink_gpu_bytes) = (0u64, 0u64, 0u64);
     let mut ink_tile_gpu_bytes = 0;
     let mut software_adapter = None;
+    let mut page_renders = 0;
     self.host.with_canvas(&mut |device, _, canvas| {
       software_adapter = Some(device.adapter_info().device_type == wgpu::DeviceType::Cpu);
       ink_tile_gpu_bytes = canvas.ink_tile_gpu_bytes();
+      page_renders = canvas.page_renders();
       pdf_cache_bytes = canvas.pdf_cache_bytes();
       image_cache_bytes = canvas.image_cache_bytes();
       ink_gpu_bytes = canvas.ink_gpu_bytes();
@@ -626,6 +639,8 @@ impl Viewer {
       "inputs": a.inputs,
       "page_switch_ms": page_switch_ms,
       "image_decodes": self.image_decodes,
+      "page_renders": page_renders,
+      "tree_rows_built": self.tree_rows_built,
       "memory": {
         "rss_bytes": proc_mem.map(|m| m.rss_bytes),
         "hwm_bytes": proc_mem.map(|m| m.hwm_bytes),

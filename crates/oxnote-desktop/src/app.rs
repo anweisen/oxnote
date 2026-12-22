@@ -12,6 +12,7 @@ use gpui::{
   App, Bounds, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, HitboxBehavior, KeyDownEvent,
   KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels,
   ScrollDelta, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
+  uniform_list,
 };
 use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
@@ -35,6 +36,7 @@ use crate::rest::RestTimer;
 use crate::settings::SettingsFile;
 use crate::stats::Samples;
 use crate::sync_panel;
+use crate::trace;
 use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::{FrameClock, LINES_PER_NOTCH, ZOOM_PX, notches_of, whole_notches};
 use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, StrokeChange, View};
@@ -211,6 +213,10 @@ struct Viewer {
   mouse: Option<u32>,
   status: String,
   close_error: Option<String>,
+  /// Where a frame trace goes or went.
+  trace_note: Option<String>,
+  /// Rows of the page list built so far (automation stats).
+  tree_rows_built: u64,
   page_switch: Option<Instant>,
   last_switch_ms: Option<f64>,
   window_ms: Option<f64>,
@@ -419,6 +425,9 @@ impl Viewer {
 
   /// Shows `page` once it is prepared; the current page stays visible until then.
   fn select(&mut self, page: Option<PageId>, cx: &mut Context<Self>) {
+    if !trace::on() {
+      self.trace_note = None;
+    }
     if let Some(pen) = self.host.pen_input() {
       pen.forget_stroke();
     }
@@ -555,6 +564,11 @@ impl Viewer {
   /// Called from the canvas element's paint: steps navigation animations, uploads a new page, then lets the host
   /// show the canvas.
   fn paint_canvas(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    trace::gpui_paints(trace::Queues {
+      image_queue: self.image_queue.len(),
+      image_jobs: self.image_jobs,
+      pdf_jobs: self.pdf_jobs,
+    });
     self.canvas_bounds = bounds;
     self.set_view_size(bounds, window);
     if self.host.step_touchpad() {
@@ -635,6 +649,11 @@ impl Viewer {
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
     let rendered = self.host.paint(window, bounds, &view, &overlays, redraw);
+    self.host.hover().begins(None);
+    if self.host.owes_frame() {
+      self.redraw = true;
+      window.request_animation_frame();
+    }
     self.shown_overlays = overlays;
     if let (Some(a), Some(took)) = (&mut self.automation, rendered) {
       a.frame(took);
@@ -643,7 +662,10 @@ impl Viewer {
     if let Some(took) = prepare
       && let Some(start) = self.page_switch.take()
     {
-      self.host.wait_gpu();
+      // only measurements wait for the GPU
+      if self.bench.is_some() || self.automation.is_some() {
+        self.host.wait_gpu();
+      }
       let ms = start.elapsed().as_secs_f64() * 1000.0;
       self.last_switch_ms = Some(ms);
       self
@@ -1045,7 +1067,10 @@ impl Viewer {
     let hover = self.host.hover();
     let was = hover.preview();
     hover.point(at.map(|p| (PointerKind::Mouse, self.to_canvas(p, window))));
-    if hover.preview() != was {
+    let probe = hover.probe_due(Instant::now());
+    if hover.preview() != was || probe {
+      trace::input("mouse");
+      self.redraw |= probe;
       cx.notify();
     }
   }
@@ -1098,7 +1123,7 @@ impl Viewer {
         self.drag = None;
         return;
       }
-      self.mark_input();
+      self.mark_input("pan");
       let s = window.scale_factor();
       self.nav.pan(
         &mut self.view,
@@ -1167,7 +1192,7 @@ impl Viewer {
     if self.inking || matches!(delta, ScrollDelta::Pixels(p) if p == point(px(0.0), px(0.0))) {
       return;
     }
-    self.mark_input();
+    self.mark_input("wheel");
     let anchor = oxnote_core::Point::new(at.0, at.1);
     let mut d = delta.pixel_delta(px(40.0));
     match delta {
@@ -1209,7 +1234,7 @@ impl Viewer {
   /// A pan by (`dx`, `dy`) pixels, then a zoom by `factor` at `at`, from a drag or a touch gesture; a one-finger
   /// touch pan (`touch_ms`, its input time) may fling when the finger lifts.
   fn view_input(&mut self, dx: f32, dy: f32, factor: f32, at: (f32, f32), touch_ms: Option<f64>) {
-    self.mark_input();
+    self.mark_input("pan");
     match touch_ms {
       Some(t) if factor == 1.0 => self.nav.touch_pan(&mut self.view, dx, dy, t),
       _ => {
@@ -1253,6 +1278,7 @@ impl Viewer {
   fn pointer_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
     let sample = self.sample(e.position, window);
     self.rest.sample(Instant::now());
+    trace::input("draw");
     self.edit(cx, |ed| ed.pointer_move(&[sample]));
   }
 
@@ -1291,6 +1317,7 @@ impl Viewer {
         self.edit(cx, |ed| ed.pointer_down(kind, sample));
       }
       PenEvent::Move(samples) => {
+        trace::input("draw");
         self.rest.sample(Instant::now());
         self.edit(cx, |ed| ed.pointer_move(&samples));
       }
@@ -1323,7 +1350,7 @@ impl Viewer {
       PenEvent::Release { t_ms } => {
         self.nav.release(t_ms);
         if self.nav.animating() {
-          self.mark_input();
+          self.mark_input("fling");
         }
         cx.notify();
       }
@@ -1340,7 +1367,7 @@ impl Viewer {
         if self.inking {
           return;
         }
-        self.mark_input();
+        self.mark_input("touchpad");
         let at = oxnote_core::Point::new(at.0, at.1);
         match gesture {
           PadGesture::Pinch(factor) => self.nav.zoom_by(&mut self.view, factor, at),
@@ -2133,15 +2160,46 @@ impl Viewer {
     // removes the info file; a quit's answer was already written
     self.automation = None;
     self.settings_file.finish();
+    if let Some((_, writer)) = trace::stop() {
+      let _ = writer.join();
+    }
     // wgpu surface and device first, then the child window, then GPUI
     self.host.shutdown(window);
     cx.quit();
+  }
+
+  /// Starts a frame trace beside the settings, or ends it (Ctrl+Shift+T).
+  fn toggle_trace(&mut self, cx: &mut Context<Self>) {
+    self.trace_note = Some(match trace::stop() {
+      Some((path, _)) => format!("Frame trace saved: {}", path.display()),
+      None => {
+        let secs = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+        let dir = oxnote_store::local::settings_file().unwrap_or_else(|| std::env::temp_dir().join("settings.json"));
+        let path = dir.with_file_name("traces").join(format!("frames-{secs}.jsonl"));
+        match trace::start(&path) {
+          Ok(()) => format!("Tracing frames to {} (Ctrl+Shift+T ends it)", path.display()),
+          Err(e) => format!("No frame trace: {}: {e}", path.display()),
+        }
+      }
+    });
+    self.redraw = true;
+    cx.notify();
+  }
+
+  fn rows(&mut self, range: std::ops::Range<usize>, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+    let Some(doc) = &self.doc else { return Vec::new() };
+    let rows: Vec<_> = range
+      .filter_map(|i| Some(self.row(i, doc.rows.get(i)?, cx).into_any_element()))
+      .collect();
+    self.tree_rows_built += rows.len() as u64;
+    rows
   }
 
   fn row(&self, i: usize, row: &Row, cx: &mut Context<Self>) -> impl IntoElement {
     let selected = matches!(&row.kind, RowKind::Page(id) if Some(*id) == self.selected);
     let base = div()
       .id(i)
+      .w_full()
       .pl(px(8.0 + 14.0 * row.depth as f32))
       .pr_2()
       .py(px(3.0))
@@ -2206,19 +2264,11 @@ fn overlay_probe(viewer: Entity<Viewer>) -> impl IntoElement {
 
 impl Render for Viewer {
   fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    trace::gpui_begins();
+    self.host.hover().begins(Some(Instant::now()));
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
-    let rows: Vec<_> = self
-      .doc
-      .as_ref()
-      .map(|d| {
-        d.rows
-          .iter()
-          .enumerate()
-          .map(|(i, r)| self.row(i, r, cx).into_any_element())
-          .collect()
-      })
-      .unwrap_or_default();
+    let rows = self.doc.as_ref().map_or(0, |d| d.rows.len());
     let info = format!(
       "{} | {} | zoom {:.0}%{}",
       self.status,
@@ -2265,6 +2315,7 @@ impl Render for Viewer {
           }
           ("z", true) if k.modifiers.shift => this.write(cx, |e| e.redo().map(|_| ())),
           ("z", true) => this.write(cx, |e| e.undo().map(|_| ())),
+          ("t", true) if k.modifiers.shift => this.toggle_trace(cx),
           ("y", true) => this.write(cx, |e| e.redo().map(|_| ())),
           ("delete" | "backspace", false) => this.delete_selected(cx),
           _ => {}
@@ -2340,6 +2391,9 @@ impl Render for Viewer {
           .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
       )
       .child(self.pen_row(cx))
+      .when_some(self.trace_note.clone(), |d, note| {
+        d.child(div().flex_none().bg(rgb(0x2b2f36)).px_2().py_1().child(note))
+      })
       .when_some(self.close_error.clone(), |d, message| {
         d.child(div().flex_none().bg(rgb(0x802d2d)).p_2().child(message))
       })
@@ -2350,15 +2404,22 @@ impl Render for Viewer {
           .min_h_0()
           .child(
             div()
-              .id("tree")
+              .relative()
               .w(px(280.0))
               .flex_none()
               .h_full()
-              .overflow_y_scroll()
               .border_r_1()
               .border_color(rgb(0x30343c))
               .py_1()
-              .children(rows)
+              // builds only the rows in view: a frame must not cost more in a larger notebook
+              .child(
+                uniform_list(
+                  "tree",
+                  rows,
+                  cx.processor(|this, range: std::ops::Range<usize>, _, cx| this.rows(range, cx)),
+                )
+                .size_full(),
+              )
               .when(self.doc.is_none(), |d| {
                 let hint = match self.loading.path() {
                   Some(path) => format!(
@@ -2368,7 +2429,14 @@ impl Render for Viewer {
                   None => "Open a .oxnote folder, a .one or .onetoc2 file or a folder of them (Ctrl+O, Ctrl+Shift+O)"
                     .to_string(),
                 };
-                d.child(div().p_3().text_color(rgb(0x9aa0aa)).child(hint))
+                d.child(
+                  div()
+                    .absolute()
+                    .w(px(280.0))
+                    .p_3()
+                    .text_color(rgb(0x9aa0aa))
+                    .child(hint),
+                )
               }),
           )
           .child(
@@ -2393,7 +2461,7 @@ impl Render for Viewer {
                 if this.inking {
                   return;
                 }
-                this.mark_input();
+                this.mark_input("pinch");
                 let at = this.to_canvas(e.position, window);
                 this
                   .nav
@@ -2527,6 +2595,8 @@ pub fn run(mut opts: Options) {
               mouse: None,
               status: "no notebook".into(),
               close_error: None,
+              trace_note: None,
+              tree_rows_built: 0,
               page_switch: None,
               last_switch_ms: None,
               window_ms: None,
@@ -2560,6 +2630,7 @@ pub fn run(mut opts: Options) {
               automation: automation_channel.map(automation::Automation::new),
             };
             if v.automation.is_some() {
+              v.host.hover().set_unpaced();
               automation::start_polling(window, cx);
             }
             if let Some(path) = opts.path.clone() {

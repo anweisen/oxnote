@@ -31,13 +31,14 @@ use oxnote_core::Rect;
 use oxnote_editor::route::{Button, Device, Press, Route};
 use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Gdi::{
   ClientToScreen, CombineRgn, CreateRectRgn, DEVMODEW, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
-  GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MapWindowPoints, MonitorFromWindow, RGN_DIFF,
-  ScreenToClient, SetWindowRgn,
+  GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MapWindowPoints, MonitorFromWindow,
+  RGN_DIFF, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
   GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
@@ -56,10 +57,14 @@ use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::hover::{self, Hover, Next, from_pen_or_touch};
 use crate::pen::{PenEvent, PenInput};
+use crate::tickets::Tickets;
+use crate::trace;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
 
-/// `SetTimer` id: the mouse stopped after a move that was not drawn.
+/// `SetTimer` id: the mouse stopped after a move that was not drawn, or the swap chain took no frame.
 const HOVER_TIMER: usize = 1;
+/// Ask the swap chain again after this many ms, unless something else does before.
+const RETRY_MS: u32 = 5;
 
 /// Field order is drop order: the surface and device go before the window they draw into.
 struct Surface {
@@ -99,8 +104,10 @@ struct Shared {
   pen_id: std::cell::Cell<Option<u32>>,
   /// When a frame with the hovering tip was last drawn.
   hover_drawn: std::cell::Cell<Option<Instant>>,
-  /// Time between two frames of the display, and when it was read.
-  frame_time: std::cell::Cell<Option<(Duration, Instant)>>,
+  /// Time between two frames of the display, which display that is, and when it was read.
+  frame_time: std::cell::Cell<Option<(Duration, HMONITOR, Instant)>>,
+  hwnd: std::cell::Cell<Option<HWND>>,
+  tickets: RefCell<Tickets>,
   /// The frame on screen shows the hovering tip: the cursor is hidden.
   previewing: std::cell::Cell<bool>,
   /// `None` where Windows has none: gestures then arrive as wheel messages.
@@ -131,6 +138,8 @@ impl Default for ChildWindowHost {
       pen_id: Default::default(),
       hover_drawn: Default::default(),
       frame_time: Default::default(),
+      hwnd: Default::default(),
+      tickets: Default::default(),
       previewing: Default::default(),
       touchpad: Default::default(),
     });
@@ -180,11 +189,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
       }
       WM_TIMER if wparam.0 == HOVER_TIMER => {
         let _ = unsafe { KillTimer(Some(hwnd), HOVER_TIMER) };
+        let owed = shared.tickets.borrow().owes_frame();
+        if owed
+          && let Some(view) = shared.pen.view()
+          && let Ok(mut s) = shared.surface.try_borrow_mut()
+          && let Some(s) = s.as_mut()
+        {
+          present(&shared, s, &view, true);
+        }
         show_hover(&shared, hwnd);
         return LRESULT(0);
       }
       WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
       | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+        trace::input(match msg {
+          WM_MOUSEMOVE => "mouse",
+          WM_MOUSEWHEEL | WM_MOUSEHWHEEL => "wheel",
+          _ => "button",
+        });
         mouse_hover(&shared, hwnd, msg, wparam, lparam);
         forward(&shared, hwnd, msg, wparam, lparam);
         return LRESULT(0);
@@ -266,12 +288,14 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
   }
   match ty {
     PT_PEN => {
+      trace::input("pen");
       let taken = pen(shared, hwnd, msg, id);
       // a stroke that began has drawn a frame without the tip already
       show_hover(shared, hwnd);
       taken
     }
     PT_TOUCH => {
+      trace::input("touch");
       if msg == WM_POINTERDOWN {
         shared.hover.finger_down();
       }
@@ -616,14 +640,16 @@ fn render_wet(shared: &Shared) {
   let Some(s) = s.as_mut() else { return };
   s.canvas
     .set_wet(&s.gpu.device, &s.gpu.queue, std::slice::from_ref(&stroke));
-  present(shared, s, &view);
+  present(shared, s, &view, true);
 }
 
 /// Draws the hovering tip, or the page without it, where the frame on screen differs; the page itself is reused.
 fn show_hover(shared: &Shared, hwnd: HWND) {
   let stale = |s: &Surface| {
     let wanted = shared.hover.preview();
-    s.canvas.preview() != wanted || shared.previewing.get() != wanted.is_some()
+    s.canvas.preview() != wanted
+      || shared.previewing.get() != wanted.is_some()
+      || shared.hover.probe_due(Instant::now())
   };
   let draws = || {
     let since = shared.hover_drawn.get().map(|t| t.elapsed());
@@ -639,16 +665,18 @@ fn show_hover(shared: &Shared, hwnd: HWND) {
   };
   hover::show(&shared.surface, stale, draws, |s| {
     if let Some(view) = shared.pen.view() {
-      present(shared, s, &view);
+      present(shared, s, &view, true);
     }
   });
 }
 
-/// Time between two frames of the display `hwnd` is on, read again after a second: the window may have moved, the
-/// display changed its rate.
+/// Time between two frames of the display `hwnd` is on. Reading it can take ms: again for another display, and now and
+/// then because its rate may have changed.
 fn frame_time(shared: &Shared, hwnd: HWND) -> Duration {
-  if let Some((time, read)) = shared.frame_time.get()
-    && read.elapsed() < Duration::from_secs(1)
+  let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+  if let Some((time, of, read)) = shared.frame_time.get()
+    && of == monitor
+    && read.elapsed() < Duration::from_secs(10)
   {
     return time;
   }
@@ -660,39 +688,96 @@ fn frame_time(shared: &Shared, hwnd: HWND) -> Duration {
   };
   // SAFETY: both structs outlive the calls and have their sizes set; the first field of `info` is the plain MONITORINFO
   let known = unsafe {
-    GetMonitorInfoW(
-      MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-      (&raw mut info).cast(),
-    )
-    .as_bool()
+    GetMonitorInfoW(monitor, (&raw mut info).cast()).as_bool()
       && EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
   };
   let time = hover::frame_time(if known { mode.dmDisplayFrequency } else { 0 });
-  shared.frame_time.set(Some((time, Instant::now())));
+  shared.frame_time.set(Some((time, monitor, Instant::now())));
   time
 }
 
-/// Draws the page with the hovering tip on the whole surface and presents it; false when no frame could be had.
-fn present(shared: &Shared, s: &mut Surface, view: &View) -> bool {
+enum Presented {
+  Yes,
+  /// The swap chain takes no frame yet: the timer or the next paint tries again.
+  Later,
+  /// The surface has to be configured again.
+  Lost,
+}
+
+/// Whether the swap chain takes a frame now; takes the ticket for it.
+fn poll_ticket(surface: &wgpu::Surface) -> bool {
+  // SAFETY: the handle lives as long as the swap chain, which `surface` keeps; waiting for no time only asks
+  unsafe {
+    let handle = surface
+      .as_hal::<wgpu::hal::api::Dx12>()
+      .and_then(|s| s.waitable_handle());
+    handle.is_none_or(|h| WaitForSingleObject(h, 0) == WAIT_OBJECT_0)
+  }
+}
+
+/// Draws the page with the hovering tip on the whole surface and presents it. `direct`: from the window procedure.
+fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Presented {
+  let start = Instant::now();
+  let display = shared.frame_time.get().map_or(hover::frame_time(0), |f| f.0);
+  let ticket = shared.tickets.borrow_mut().take(start, || poll_ticket(&s.surface));
+  let owed = match ticket {
+    Ok(owed) => owed,
+    Err(owed) => {
+      trace::refused();
+      if owed > display {
+        // the tip on screen falls behind: better the cursor
+        shared.hover.drawn(owed, display, start);
+        hide_cursor(shared, shared.previewing.get() && shared.hover.preview().is_some());
+      }
+      if let Some(hwnd) = shared.hwnd.get() {
+        unsafe { SetTimer(Some(hwnd), HOVER_TIMER, RETRY_MS, None) };
+      }
+      return Presented::Later;
+    }
+  };
+  let shown = view.size_px;
   let view = s.full(view);
   let frame = match s.surface.get_current_texture() {
     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
     _ => {
       hide_cursor(shared, false);
-      return false;
+      return Presented::Lost;
     }
   };
+  let acquired = Instant::now();
   let preview = shared.hover.preview();
   if preview.is_some() {
-    shared.hover_drawn.set(Some(Instant::now()));
+    shared.hover_drawn.set(Some(acquired));
   }
+  let (device, queue) = (&s.gpu.device, &s.gpu.queue);
   s.canvas.set_preview(preview);
+  s.canvas.set_shown(Some(shown));
+  s.canvas.time_gpu(device, queue, trace::on());
   let target = frame.texture.create_view(&Default::default());
-  s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
+  s.canvas.render(device, queue, &target, &view);
+  let rendered = Instant::now();
   s.gpu.queue.present(frame);
+  let end = Instant::now();
+  shared.tickets.borrow_mut().spent();
   s.shown = Some(view);
+  shared.hover.drawn(owed + (end - start), display, end);
   hide_cursor(shared, preview.is_some());
-  true
+  if trace::on() {
+    let frame = trace::Frame {
+      direct,
+      owed,
+      acquire: acquired - start,
+      render: rendered - acquired,
+      present: end - rendered,
+      tip: preview.is_some(),
+      shown,
+      images_requested: s.canvas.images_requested(),
+      pdf_pending: s.canvas.pdf_tiles_pending(),
+    };
+    let (stats, shapes) = (s.canvas.frame_stats(), s.canvas.shape_stats());
+    trace::frame(|| s.gpu.describe(), &frame, &view, stats, shapes);
+  }
+  Presented::Yes
 }
 
 /// Hides the cursor or gives it back at once, also under a pointer that rests; `WM_SETCURSOR` does the same with every
@@ -746,7 +831,9 @@ impl ChildWindowHost {
   fn teardown(&mut self) {
     // taken out first: dropping them calls DXGI and COM, which may run other messages
     drop(self.shared.surface.take());
+    self.shared.tickets.borrow_mut().spent();
     drop(self.shared.touchpad.take());
+    self.shared.hwnd.set(None);
     if let Some(hwnd) = self.hwnd.take() {
       hide_cursor(&self.shared, false);
       unsafe {
@@ -794,6 +881,7 @@ impl ChildWindowHost {
       pen_switch::register(hwnd);
       *self.shared.touchpad.borrow_mut() = Touchpad::new(hwnd).ok().map(Rc::new);
       self.hwnd = Some(hwnd);
+      self.shared.hwnd.set(Some(hwnd));
       self.pos = rect;
       self.holes.clear();
       let instance = gpu::instance(wgpu::Backends::DX12);
@@ -866,17 +954,21 @@ impl ChildWindowHost {
     }
   }
 
-  /// Draws the page on the whole surface and presents it; `None` when no frame could be had.
+  /// Draws the page on the whole surface and presents it; `None` when no frame could be had (yet).
   fn render(&self, view: &View) -> Option<Duration> {
     let t = Instant::now();
     let mut s = self.shared.surface.borrow_mut();
     let s = s.as_mut()?;
-    if !present(&self.shared, s, view) {
-      s.surface.configure(&s.gpu.device, &s.config);
-      s.shown = None;
-      return None;
+    match present(&self.shared, s, view, false) {
+      Presented::Yes => Some(t.elapsed()),
+      Presented::Later => None,
+      Presented::Lost => {
+        s.surface.configure(&s.gpu.device, &s.config);
+        self.shared.tickets.borrow_mut().spent();
+        s.shown = None;
+        None
+      }
     }
-    Some(t.elapsed())
   }
 
   /// Leaves `holes` (child client pixels) to the GPUI content painted there.
@@ -956,6 +1048,9 @@ impl Host for ChildWindowHost {
     let rect = physical(bounds, scale);
     drop(self.ensure(window, rect).expect("canvas surface"));
     self.shared.pen.set_view(*view);
+    if let Some(hwnd) = self.hwnd {
+      frame_time(&self.shared, hwnd);
+    }
     let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
     let parent = self.shared.parent.get()?;
     let (stale, size) = {
@@ -966,6 +1061,7 @@ impl Host for ChildWindowHost {
       if size != old {
         [s.config.width, s.config.height] = size;
         s.surface.configure(&s.gpu.device, &s.config);
+        self.shared.tickets.borrow_mut().spent();
         s.shown = None;
       }
       let hovered = s.canvas.preview() != self.shared.hover.preview();
@@ -1004,6 +1100,10 @@ impl Host for ChildWindowHost {
 
   fn sees_pointer(&self) -> bool {
     true
+  }
+
+  fn owes_frame(&self) -> bool {
+    self.shared.tickets.borrow().owes_frame()
   }
 
   fn wait_gpu(&self) {

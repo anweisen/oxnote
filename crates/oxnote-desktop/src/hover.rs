@@ -1,10 +1,10 @@
 //! The hovering pointer whose tip the canvas shows. The app says what each pointer would do; whoever sees the pointer
 //! (the GPUI window, on Windows the canvas window procedure) says where it is; the host draws [`Hover::preview`].
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
-use oxnote_canvas::Preview;
+use oxnote_canvas::{Preview, TipPace};
 use oxnote_core::Point;
 use oxnote_editor::{PointerKind, Tip};
 
@@ -31,6 +31,12 @@ pub struct Hover {
   inactive: Cell<bool>,
   /// The last sample of the pen the window procedure saw.
   pen_at: Cell<Option<Instant>>,
+  pace: Cell<TipPace>,
+  /// Show the tip however slow the frames are: tests run on a software GPU.
+  unpaced: Cell<bool>,
+  /// The frame being drawn began here, before its host drew the canvas.
+  began: Cell<Option<Instant>>,
+  epoch: OnceCell<Instant>,
 }
 
 /// When to draw a hover frame that the screen lacks.
@@ -113,8 +119,45 @@ impl Hover {
     self.inactive.set(!active);
   }
 
+  pub fn set_unpaced(&self) {
+    self.unpaced.set(true);
+  }
+
+  /// The app started on a frame at this time; `None` once it is done with it.
+  pub fn begins(&self, at: Option<Instant>) {
+    self.began.set(at);
+  }
+
+  fn ms(&self, now: Instant) -> f64 {
+    now.duration_since(*self.epoch.get_or_init(|| now)).as_secs_f64() * 1000.0
+  }
+
+  /// A frame was handed to the display at `now` after `took`, one more shows every `display`. A tip drawn by frames
+  /// that take longer lags behind, which the system cursor never does: it is shown then.
+  pub fn drawn(&self, took: Duration, display: Duration, now: Instant) {
+    let took = self.began.take().map_or(took, |t| took.max(now.duration_since(t)));
+    let mut pace = self.pace.get();
+    pace.frame(
+      self.ms(now),
+      took.as_secs_f64() * 1000.0,
+      display.as_secs_f64() * 1000.0,
+    );
+    self.pace.set(pace);
+  }
+
+  /// The pointer moves without its tip because frames were slow: draw one to see whether they still are.
+  pub fn probe_due(&self, now: Instant) -> bool {
+    !self.unpaced.get() && self.wanted().is_some() && self.pace.get().probe_due(self.ms(now))
+  }
+
   /// What the canvas should show now.
   pub fn preview(&self) -> Option<Preview> {
+    self
+      .wanted()
+      .filter(|_| self.unpaced.get() || self.pace.get().keeps_up())
+  }
+
+  fn wanted(&self) -> Option<Preview> {
     let (kind, (x, y)) = self.at.get().filter(|_| !self.inactive.get())?;
     let tips = self.tips.get();
     let tip = match kind {
@@ -331,6 +374,41 @@ mod tests {
     // slower than the display: each at once
     let slow: Vec<_> = (0..10).map(|i| (f64::from(i) * 20.0, i as f32)).collect();
     assert_eq!(mouse_frames(&slow, 60, 1.0), slow);
+  }
+
+  /// M19-1: a page of dense ink took so long to draw that the tip came far behind the pen, with no cursor.
+  #[test]
+  fn a_tip_that_lags_gives_way_to_the_system_cursor() {
+    let ms = Duration::from_millis;
+    let (hover, t) = pen_and_mouse();
+    let display = frame_time(60);
+    hover.drawn(ms(2), display, t);
+    // the canvas was quick, the window around it was not
+    for i in 1..=2 {
+      hover.begins(Some(t + ms(i * 50)));
+      hover.drawn(ms(2), display, t + ms(i * 50 + 30));
+    }
+    assert_eq!(hover.preview(), None);
+    assert!(!hover.probe_due(t + ms(140)));
+    let mut now = t;
+    for i in 0..4 {
+      now = t + ms(300 + i * 100);
+      assert!(
+        hover.preview().is_none() && hover.probe_due(now),
+        "tries again while the pointer is there"
+      );
+      hover.drawn(ms(2), display, now);
+    }
+    assert!(hover.preview().is_some(), "fast again");
+
+    hover.drawn(ms(40), display, now + ms(50));
+    hover.drawn(ms(40), display, now + ms(100));
+    assert_eq!(hover.preview(), None);
+    hover.pen(None, now);
+    assert!(!hover.probe_due(now + ms(5000)), "no pointer, no frames");
+    hover.set_unpaced();
+    hover.mouse(Some((3.0, 4.0)), now);
+    assert!(hover.preview().is_some());
   }
 
   #[test]

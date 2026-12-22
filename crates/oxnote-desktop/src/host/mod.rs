@@ -80,6 +80,10 @@ pub trait Host {
   fn step_touchpad(&mut self) -> bool {
     false
   }
+  /// The last paint could not show its frame yet: paint again with the next one.
+  fn owes_frame(&self) -> bool {
+    false
+  }
   /// Blocks until the GPU finished the submitted work (for measurements).
   fn wait_gpu(&self);
   /// Releases the GPU resources, then any native window, before GPUI shuts down.

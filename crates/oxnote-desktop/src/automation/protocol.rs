@@ -65,6 +65,10 @@ pub enum Request {
     x: f32,
     y: f32,
   },
+  /// A key press such as `ctrl-shift-t`, dispatched through the window.
+  Key {
+    keys: String,
+  },
   /// Dispatch a modifier change through the window without an ordinary key press.
   Modifiers {
     shift: bool,

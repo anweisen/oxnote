@@ -22,7 +22,7 @@ Rules for every item, and for all later work on input, canvas and hosts:
 
 ### M19-1 Scrolling and the drawn cursor lag on pages with much ink
 
-Status: in progress.
+Status: implemented (2026-12-22), to be checked with a trace on the Windows laptop.
 
 Report (user, 2026-12-22): a page with a lot of ink scrolls and pans at a low frame rate. With the lasso, the cursor
 that oxnote draws has a low frame rate and much delay as well.
@@ -33,6 +33,22 @@ under Linux, on the largest private page at 25 % zoom and 125 % display scaling.
 
 Expected: the rules above. A trace that a user can record (time per stage of a frame, from the input to the present, and
 why the page was redrawn) tells what a slow frame waited for on any machine.
+
+Causes and fixes (20 000-stroke page, Intel iGPU, 125 % display scaling, medians):
+
+- Every frame built one GPUI element per page of the notebook: 17 to 49 ms per scrolled frame with 3000 pages (release
+  build). The list builds only the rows in view: 0.5 ms.
+- While anything in view was missing, hover and lasso frames redrew the page: 15 ms at 25 % zoom, now 0.6 ms. The cached
+  page is kept until something that it shows arrives.
+- Highlighter ink in progress redrew the page: 16 ms at 25 %, now 1.6 ms (only its surroundings are drawn).
+- On Windows the page was drawn for the whole monitor. A moving view draws and loads the part on screen; the
+  remainder follows at rest. Half of the surface shown: 11 instead of 18 ms at 25 %.
+- An ink tile was expanded and uploaded in one go, however large; now 4 MiB per frame to within a stroke.
+- On Windows the window's thread waited (up to a second) for the swap chain once two frames were queued. It asks
+  without waiting and draws the owed frame a moment later.
+- A tip that frames cannot carry in the display's time gives way to the system cursor until they can (all hosts).
+
+Frame trace: Ctrl+Shift+T or `OXNOTE_TRACE` (README, Desktop app).
 
 ### M19-2 Undoing many steps in a row freezes the app
 
