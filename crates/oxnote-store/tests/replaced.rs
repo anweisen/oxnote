@@ -486,7 +486,7 @@ fn random_ops(r: &mut Rng, w: &mut Store<MemoryStorage>, tag: &str) -> Vec<Op> {
     modified_ms: None,
   };
   match r.below(10) {
-    0 => vec![create_page(page(r.below(3)), S, r.pick(&["a1", "a2"]), tag)],
+    0 => vec![create_page(page(r.below(3)), S, r.pick::<&str>(&["a1", "a2"]), tag)],
     1 if r.one_in(3) => vec![Op::DeletePage {
       id: page(1 + r.below(2)),
     }],

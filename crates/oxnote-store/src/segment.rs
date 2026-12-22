@@ -64,7 +64,11 @@ pub struct SkippedOp {
 
 /// The same for every way to write the JSON value of `line`.
 fn json_hash(line: &[u8]) -> ContentHash {
-  let canonical = serde_json::from_slice::<serde_json::Value>(line).and_then(|v| serde_json::to_vec(&v));
+  // sorted here: with the feature `preserve_order`, which GPUI turns on for Windows and macOS, a map keeps its order
+  let canonical = serde_json::from_slice::<serde_json::Value>(line).and_then(|mut v| {
+    v.sort_all_objects();
+    serde_json::to_vec(&v)
+  });
   canonical.map_or_else(|_| ContentHash::of(line), |c| ContentHash::of(&c))
 }
 
