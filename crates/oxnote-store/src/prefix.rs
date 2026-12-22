@@ -60,6 +60,8 @@ impl PrefixHash {
     for stripe in stripes {
       for (lane, word) in lanes.iter_mut().zip(stripe.as_chunks().0) {
         *lane = (lane.rotate_left(29) ^ u64::from_le_bytes(*word)).wrapping_mul(0x9fb2_1c65_1e98_df25);
+        // else a change in the top bits, which the product does not spread, can be undone one stripe later
+        *lane ^= *lane >> 32;
       }
     }
     self.lanes = lanes;
@@ -88,5 +90,18 @@ mod tests {
     }
     let json = serde_json::to_string(&whole).unwrap();
     assert_eq!(serde_json::from_str::<PrefixHash>(&json).unwrap(), whole);
+  }
+
+  #[test]
+  fn two_changed_digits_do_not_cancel_out() {
+    // the last byte of a word and the one its bits are rotated to in the next stripe
+    for base in 0..200u32 {
+      let mut data: Vec<u8> = (0..64).map(|i| b'0' + ((base * 7 + i * i) % 10) as u8).collect();
+      let mut seen = std::collections::BTreeSet::new();
+      for (a, b) in (b'0'..=b'9').flat_map(|a| (b'0'..=b'9').map(move |b| (a, b))) {
+        (data[7], data[35]) = (a, b);
+        assert!(seen.insert(PrefixHash::of(&data).lanes), "{base} {a} {b}");
+      }
+    }
   }
 }

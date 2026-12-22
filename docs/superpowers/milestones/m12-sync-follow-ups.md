@@ -45,3 +45,17 @@ Expected: a delete is reported against every concurrent write of another device 
 for blocks, pages, sections and section groups. Reporting only; the merge result does not change.
 
 Verify: store tests for both orders per level, including the case where the deleting device wrote last.
+
+### M12-3 Two text changes in one commit are written as one
+
+Status: open (from the M12-1 review, 2026-12-22; older than M12).
+
+Problem: the editor commits a text box when typing pauses. Changes at its start and its end in one commit are written as
+one replacement of everything between them. When two devices do that at the same time, the merged text holds the
+unchanged middle twice.
+
+Expected: a commit writes only the characters that changed, as several ranges, so that unchanged text is never deleted
+and inserted again.
+
+Verify: a store test with two devices that each change the start and the end of one block: the middle appears once. The
+size of a text operation does not grow with the unchanged text.

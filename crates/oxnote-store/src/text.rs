@@ -322,7 +322,6 @@ impl TextDocs {
     };
     let doc = TextDoc::load(current, generation, Doc::with_client_id(client))?.doc;
     let text = doc.get_or_insert_text(TEXT);
-    let before = doc.transact().state_vector();
     if text.get_string(&doc.transact()) != chars(&from).iter().map(|c| c.0).collect::<String>() {
       // the document and `old` disagree (should not happen): replace as a whole
       return None;
@@ -343,28 +342,26 @@ impl TextDocs {
       return None;
     }
     let byte_at = |cs: &[(char, &Chunk)], n: usize| cs.iter().take(n).map(|c| c.0.len_utf8()).sum::<usize>() as u32;
-    {
-      let mut txn = doc.transact_mut();
-      let start = byte_at(&a, prefix);
-      let removed = byte_at(&a, a.len() - suffix) - start;
-      if removed > 0 {
-        text.remove_range(&mut txn, start, removed);
-      }
-      let mut at = start;
-      let mut i = prefix;
-      let end = b.len() - suffix;
-      while let Some(&(_, chunk)) = b.get(i).filter(|_| i < end) {
-        let mut s = String::new();
-        while let Some(&(c, _)) = b.get(i).filter(|x| i < end && std::ptr::eq(x.1, chunk)) {
-          s.push(c);
-          i += 1;
-        }
-        text.insert_with_attributes(&mut txn, at, &s, attrs(chunk));
-        at += s.len() as u32;
-      }
+    let mut txn = doc.transact_mut();
+    let start = byte_at(&a, prefix);
+    let removed = byte_at(&a, a.len() - suffix) - start;
+    if removed > 0 {
+      text.remove_range(&mut txn, start, removed);
     }
-    // without what is still waiting for a missing update: that is another op's
-    Some(doc.transact().encode_diff_v1(&before))
+    let mut at = start;
+    let mut i = prefix;
+    let end = b.len() - suffix;
+    while let Some(&(_, chunk)) = b.get(i).filter(|_| i < end) {
+      let mut s = String::new();
+      while let Some(&(c, _)) = b.get(i).filter(|x| i < end && std::ptr::eq(x.1, chunk)) {
+        s.push(c);
+        i += 1;
+      }
+      text.insert_with_attributes(&mut txn, at, &s, attrs(chunk));
+      at += s.len() as u32;
+    }
+    // only what this edit did: a diff would repeat every deletion the block has seen
+    Some(txn.encode_update_v1())
   }
 
   /// Encoded documents for a snapshot.
@@ -491,6 +488,22 @@ mod tests {
     };
     assert_eq!(run(true), run(false));
     assert_eq!(run(true).1.plain_text(), "hAAA310eA2llo!");
+  }
+
+  /// Logs are never rewritten, and every session writes as a new client.
+  #[test]
+  fn an_edit_costs_the_same_however_many_sessions_came_before() {
+    let block = BlockId::new();
+    let id = oxnote_core::NodeId::new();
+    let mut now = content("hello", id);
+    let mut docs = TextDocs::default();
+    for client in 1..=100 {
+      let text = format!("{} {client}", now.plain_text().split_once(' ').map_or("hello", |t| t.0));
+      let update = docs.update(block, &now, &content(&text, id), client).unwrap();
+      assert!(update.len() < 120, "session {client}: {} bytes", update.len());
+      now = docs.apply(block, &now, &update).unwrap();
+      assert_eq!(now.plain_text(), text);
+    }
   }
 
   #[test]
