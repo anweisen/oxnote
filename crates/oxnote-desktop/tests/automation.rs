@@ -2348,3 +2348,124 @@ fn the_pen_input_draws_the_snapped_shape() {
   c.ok(pointer_at("pen", "up", (x, y), 9000));
   stop(app, c);
 }
+
+/// Moves the mouse to window point `at` until the canvas shows `tip` there (null: none). Repeated, because windows of
+/// other tests on the same display come between.
+fn hover(c: &mut Client, at: (f32, f32), tip: impl Into<Value>, what: &str) -> Value {
+  let tip = tip.into();
+  let started = Instant::now();
+  loop {
+    c.ok(json!({"cmd": "hover", "x": at.0, "y": at.1}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    std::thread::sleep(Duration::from_millis(50));
+    let shown = state(c)["preview"].clone();
+    if shown["tip"] == tip {
+      return shown;
+    }
+    assert!(
+      started.elapsed() < Duration::from_secs(5),
+      "{what}: {shown} instead of {tip}"
+    );
+  }
+}
+
+/// M18-3: the mouse shows its tip over the canvas where it would draw, and nowhere else.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_hovering_mouse_shows_its_tip() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("hover");
+  let s = state(&mut c);
+  let canvas: Vec<f32> = (0..4).map(|i| s["canvas"][i].as_f64().unwrap() as f32).collect();
+  let (cx, cy) = (canvas[0] + 200.0, canvas[1] + 150.0);
+  let scale = s["size_px"][0].as_f64().unwrap() as f32 / canvas[2];
+
+  hover(&mut c, (cx, cy), Value::Null, "the hand draws nothing");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let shown = hover(&mut c, (cx, cy), "pen", "the pen");
+  assert_eq!(shown["at"], json!([200.0 * scale, 150.0 * scale]));
+
+  // a resting pointer costs no frame, a move one frame each
+  let frames = |c: &mut Client| c.ok(json!({"cmd": "stats"}))["frame_ms"]["n"].as_u64().unwrap();
+  let mut drawn = Vec::new();
+  let as_expected = (0..5).any(|i| {
+    hover(&mut c, (cx + i as f32, cy), "pen", "before resting");
+    let n = frames(&mut c);
+    hover(&mut c, (cx + i as f32, cy), "pen", "resting");
+    let rested = frames(&mut c) - n;
+    hover(&mut c, (cx + i as f32 + 10.0, cy), "pen", "moved");
+    drawn.push((rested, frames(&mut c) - n - rested));
+    drawn.last() == Some(&(0, 1))
+  });
+  assert!(as_expected, "frames at rest and for a move: {drawn:?}");
+
+  // the tool under a resting pointer
+  for (tool, tip) in [
+    ("highlighter", json!("highlighter")),
+    ("eraser", json!("eraser")),
+    ("lasso", json!("lasso")),
+    ("text", Value::Null),
+    ("pen", json!("pen")),
+  ] {
+    c.ok(json!({"cmd": "tool", "name": tool}));
+    hover(&mut c, (cx, cy), tip, tool);
+  }
+
+  // over the zoom badge, the toolbar and the page list
+  let badge = (canvas[0] + canvas[2] - 25.0, canvas[1] + canvas[3] - 25.0);
+  let toolbar = centre(&s["toolbar"][0]);
+  for (what, at) in [
+    ("badge", badge),
+    ("toolbar", toolbar),
+    ("page list", (canvas[0] - 50.0, cy)),
+  ] {
+    hover(&mut c, at, Value::Null, what);
+    hover(&mut c, (cx, cy), "pen", what);
+  }
+
+  // Ctrl turns the mouse into a hand
+  c.ok(json!({"cmd": "modifiers", "shift": false, "control": true}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  std::thread::sleep(Duration::from_millis(100));
+  assert_eq!(state(&mut c)["preview"], Value::Null, "Ctrl");
+  c.ok(json!({"cmd": "modifiers", "shift": false, "control": false}));
+
+  // a press hides it: the click draws a dot
+  hover(&mut c, (cx, cy), "pen", "without Ctrl");
+  c.ok(json!({"cmd": "click", "x": cx, "y": cy}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  // the move of the click may not show it again
+  assert_eq!(state(&mut c)["preview"], Value::Null, "pressed");
+  assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+/// M18-3: a mouse moving over the canvas does not disturb a pen stroke in progress, its hold timer or its shape.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn hovering_leaves_a_held_stroke_alone() {
+  let dir = TempDir::new("hover-hold");
+  let notebook = fixture_notebook(&dir);
+  let old = new_strokes(&notebook, &[]);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let canvas = state(&mut c)["canvas"].clone();
+  let at = |i: usize| {
+    let (x, y) = (canvas[0].as_f64().unwrap() as f32, canvas[1].as_f64().unwrap() as f32);
+    (x + 100.0 + i as f32, y + 100.0)
+  };
+  hover(&mut c, at(0), "pen", "before the stroke");
+  let (_, held, _) = crooked_box(&mut c, "pen", 300.0);
+  let mut i = 0;
+  while !snapped(&mut c) {
+    assert!(held.elapsed() < Duration::from_secs(5), "never snapped");
+    c.ok(json!({"cmd": "hover", "x": at(i).0, "y": at(i).1}));
+    assert_eq!(state(&mut c)["preview"], Value::Null, "a stroke is being drawn");
+    i += 1;
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  assert!(held.elapsed() >= Duration::from_millis(450), "{:?}", held.elapsed());
+  assert!(i > 1, "{i} moves");
+  c.ok(pen("up", &[]));
+  stop(app, c);
+  let new = new_strokes(&notebook, &old);
+  assert_eq!(new.iter().map(|s| s.points.len()).collect::<Vec<_>>(), [5], "one box");
+}

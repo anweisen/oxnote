@@ -10,6 +10,7 @@ mod readback;
 #[allow(unsafe_code, reason = "Win32 COM: Direct Manipulation")]
 mod touchpad;
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{Bounds, Pixels, Window};
@@ -20,6 +21,8 @@ use oxnote_core::Rect;
 pub use child::ChildWindowHost;
 use oxnote_canvas::View;
 pub use readback::ReadbackHost;
+
+use crate::hover::Hover;
 
 /// Canvas options of every host: system fonts, the page header date in the user's locale and time zone, images
 /// decoded as they come into view ([`crate::image_worker`]) and PDF pages drawn from tiles instead of previews.
@@ -64,8 +67,14 @@ pub trait Host {
   /// Runs `f` with the canvas and its GPU, if they exist yet.
   fn with_canvas(&mut self, f: &mut dyn FnMut(&wgpu::Device, &wgpu::Queue, &mut Canvas));
   /// Pen input this host receives outside GPUI, if any (Windows child window).
-  fn pen_input(&self) -> Option<std::rc::Rc<crate::pen::PenInput>> {
+  fn pen_input(&self) -> Option<Rc<crate::pen::PenInput>> {
     None
+  }
+  /// The hovering pointer: every paint shows its [`Hover::preview`], and renders when that changed.
+  fn hover(&self) -> &Rc<Hover>;
+  /// The host sees the mouse over the canvas itself and tells [`Host::hover`]; otherwise the GPUI window does.
+  fn sees_pointer(&self) -> bool {
+    false
   }
   /// Queues what a touchpad gesture did since the last frame as [`Host::pen_input`]; whether it may go on.
   fn step_touchpad(&mut self) -> bool {

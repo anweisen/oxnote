@@ -15,7 +15,7 @@ mod text;
 mod textbox;
 
 pub use editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PdfInsert, PdfInserted, PdfReplacePlan, Tool};
-pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, WetStroke};
+pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{Presets, Settings, ToolSettings};
 pub use textbox::{Motion, TextCaret, TextPos};

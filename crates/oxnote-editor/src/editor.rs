@@ -5,7 +5,9 @@ use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, NotebookIndex,
   Page, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
 };
-use oxnote_ink::{InkStyle, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, WetStroke, lasso_selects};
+use oxnote_ink::{
+  InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, Tip, WetStroke, lasso_selects,
+};
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
@@ -492,6 +494,41 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       .get(&tool)
       .copied()
       .unwrap_or_else(|| InkStyle::for_tool(tool))
+  }
+
+  /// The tip a hovering pointer shows with `tool` selected (`None`: the hand): what it would do if it touched here, at
+  /// half pressure. `None` where it draws nothing on the page: the text tool, the mouse with the hand, touch, ink or
+  /// eraser while edits are refused.
+  pub fn hover_tip(&self, kind: PointerKind, tool: Option<Tool>) -> Option<Tip> {
+    let tool = match kind {
+      PointerKind::Touch => return None,
+      PointerKind::Eraser => Tool::Eraser,
+      PointerKind::Mouse => tool?,
+      PointerKind::Pen => tool.unwrap_or_else(|| self.pen_tool()),
+    };
+    if tool != Tool::Lasso {
+      self.writable().ok()?;
+    }
+    match tool {
+      Tool::Pen | Tool::Pencil | Tool::Highlighter => {
+        let style = self.style(tool.ink()?);
+        let factor = match kind {
+          // no pressure: the nominal width
+          PointerKind::Mouse => 1.0,
+          _ => style.response.factor(NOMINAL_PRESSURE),
+        };
+        Some(Tip::Ink {
+          tool: style.tool,
+          color: style.color,
+          width: style.width * factor,
+        })
+      }
+      Tool::Eraser => Some(Tip::Eraser {
+        radius: self.eraser_radius,
+      }),
+      Tool::Lasso => Some(Tip::Lasso),
+      Tool::Text => None,
+    }
   }
 
   /// Colour, width and pressure response for new strokes of `style.tool`.

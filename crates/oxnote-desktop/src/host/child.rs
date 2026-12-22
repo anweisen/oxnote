@@ -12,6 +12,9 @@
 //! procedure, without waiting for GPUI. Mouse messages, and pen or touch acting as a mouse otherwise (the text tool,
 //! touch with the hand), are posted to the GPUI window with its coordinates, where the mouse meets the same router.
 //!
+//! The tip of a hovering pen or mouse ([`Hover`]) is drawn from the window procedure as well; the system cursor is
+//! hidden exactly while the frame on screen has it.
+//!
 //! [`InputRouter`]: oxnote_editor::route::InputRouter
 #![allow(
   unsafe_code,
@@ -34,8 +37,10 @@ use windows::Win32::Graphics::Gdi::{
   MapWindowPoints, MonitorFromWindow, RGN_DIFF, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-  GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_SHIFT,
+  GetKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
+  VK_SHIFT,
 };
 use windows::Win32::UI::Input::Pointer::{
   GetPointerDeviceRects, GetPointerInfo, GetPointerInfoHistory, GetPointerPenInfo, GetPointerPenInfoHistory,
@@ -48,6 +53,7 @@ use windows::core::w;
 use super::touchpad::Touchpad;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
+use crate::hover::{Hover, from_pen_or_touch};
 use crate::pen::{PenEvent, PenInput};
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
 
@@ -83,6 +89,11 @@ struct Shared {
   pen_contact: std::cell::Cell<Option<(PointerKind, u32)>>,
   /// When the window procedure last drew the stroke in progress.
   wet_drawn: std::cell::Cell<Option<Instant>>,
+  hover: Rc<Hover>,
+  /// When the window procedure last drew the hovering tip.
+  hover_drawn: std::cell::Cell<Option<Instant>>,
+  /// The frame on screen shows the hovering tip: the cursor is hidden.
+  previewing: std::cell::Cell<bool>,
   /// `None` where Windows has none: gestures then arrive as wheel messages.
   touchpad: RefCell<Option<Touchpad>>,
 }
@@ -107,6 +118,9 @@ impl Default for ChildWindowHost {
       inking: Default::default(),
       pen_contact: Default::default(),
       wet_drawn: Default::default(),
+      hover: Default::default(),
+      hover_drawn: Default::default(),
+      previewing: Default::default(),
       touchpad: Default::default(),
     });
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
@@ -145,8 +159,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
       }
       WM_INPUT_DEVICE_CHANGE => pen_switch::forget_devices(),
+      WM_SETCURSOR if shared.previewing.get() && (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+        unsafe { SetCursor(None) };
+        return LRESULT(1);
+      }
+      WM_MOUSELEAVE => {
+        shared.hover.mouse(None);
+        show_hover(&shared, hwnd);
+      }
       WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
       | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+        mouse_hover(&shared, hwnd, msg, wparam, lparam);
         forward(&shared, hwnd, msg, wparam, lparam);
         return LRESULT(0);
       }
@@ -154,6 +177,36 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     }
   }
   unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn client_point(lparam: LPARAM) -> POINT {
+  POINT {
+    x: (lparam.0 & 0xffff) as i16 as i32,
+    y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+  }
+}
+
+/// The mouse itself moved or was pressed: shows its tip, or hides it while a button, Ctrl or a stroke is down.
+fn mouse_hover(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+  if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) || from_pen_or_touch(unsafe { GetMessageExtraInfo() }.0) {
+    return;
+  }
+  // the low word has the buttons and Ctrl (0x08), Shift (0x04) aside
+  let held = wparam.0 & 0xffff & !0x04 != 0;
+  let p = client_point(lparam);
+  let hovers = msg == WM_MOUSEMOVE && !held && shared.inking.get().is_none();
+  shared.hover.mouse(hovers.then_some((p.x as f32, p.y as f32)));
+  if hovers {
+    let mut track = TRACKMOUSEEVENT {
+      cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+      dwFlags: TME_LEAVE,
+      hwndTrack: hwnd,
+      dwHoverTime: 0,
+    };
+    // SAFETY: `track` outlives the call; asking again for the same window changes nothing
+    let _ = unsafe { TrackMouseEvent(&mut track) };
+  }
+  show_hover(shared, hwnd);
 }
 
 /// Posts a mouse message to the GPUI window as if it happened there.
@@ -173,10 +226,7 @@ fn forward(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     let lparam = if msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL {
       lparam // screen coordinates already
     } else {
-      let mut p = POINT {
-        x: (lparam.0 & 0xffff) as i16 as i32,
-        y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
-      };
+      let mut p = client_point(lparam);
       MapWindowPoints(Some(hwnd), Some(parent), std::slice::from_mut(&mut p));
       LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)
     };
@@ -195,7 +245,12 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
     shared.pen.push(PenEvent::Contact);
   }
   match ty {
-    PT_PEN => pen(shared, hwnd, msg, id),
+    PT_PEN => {
+      let taken = pen(shared, hwnd, msg, id);
+      // a stroke that began has drawn a frame without the tip already
+      show_hover(shared, hwnd);
+      taken
+    }
     PT_TOUCH => touch(shared, hwnd, msg, id),
     _ => false,
   }
@@ -214,6 +269,7 @@ fn client_px(p: &POINTER_INFO, hwnd: HWND) -> (f32, f32) {
 fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
   if msg == WM_POINTERLEAVE {
+    shared.hover.point(None);
     pen.promoted(id, true);
     pen.router.borrow_mut().pen_leave();
     pen.set_switches(None);
@@ -231,6 +287,9 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) != 0,
   );
   pen.show_kind(kind);
+  let hovers = msg == WM_POINTERUPDATE && !flags.contains(POINTER_FLAG_INCONTACT) && shared.inking.get().is_none();
+  let at = (hovers && !flags.contains(POINTER_FLAG_CANCELED)).then(|| (kind, client_px(&info, hwnd)));
+  shared.hover.point(at);
   if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
     return false;
   }
@@ -526,17 +585,57 @@ fn render_wet(shared: &Shared) {
     return;
   };
   let Some(s) = s.as_mut() else { return };
-  let view = s.full(&view);
-  let frame = match s.surface.get_current_texture() {
-    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-    _ => return,
-  };
   s.canvas
     .set_wet(&s.gpu.device, &s.gpu.queue, std::slice::from_ref(&stroke));
+  present(shared, s, &view);
+}
+
+/// Draws the hovering tip, or the page without it, where the frame on screen differs; the page itself is reused.
+fn show_hover(shared: &Shared, hwnd: HWND) {
+  let wanted = shared.hover.preview();
+  let Some(view) = shared.pen.view() else { return };
+  let Ok(mut s) = shared.surface.try_borrow_mut() else {
+    return;
+  };
+  let Some(s) = s.as_mut() else { return };
+  if s.canvas.preview() == wanted && shared.previewing.get() == wanted.is_some() {
+    return;
+  }
+  let since = shared.hover_drawn.get().map(|t| t.elapsed());
+  if wanted.is_some() && !crate::pen::draws_now(more_samples(hwnd), since) {
+    return;
+  }
+  shared.hover_drawn.set(Some(Instant::now()));
+  present(shared, s, &view);
+}
+
+/// Draws the page with the hovering tip on the whole surface and presents it; false when no frame could be had.
+fn present(shared: &Shared, s: &mut Surface, view: &View) -> bool {
+  let view = s.full(view);
+  let frame = match s.surface.get_current_texture() {
+    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+    _ => {
+      hide_cursor(shared, false);
+      return false;
+    }
+  };
+  let preview = shared.hover.preview();
+  s.canvas.set_preview(preview);
   let target = frame.texture.create_view(&Default::default());
   s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
   s.gpu.queue.present(frame);
   s.shown = Some(view);
+  hide_cursor(shared, preview.is_some());
+  true
+}
+
+/// Hides the cursor or gives it back at once, also under a pointer that rests; `WM_SETCURSOR` does the same with every
+/// move. Asks no window what is under the pointer: that sends messages, and GPUI may be painting.
+fn hide_cursor(shared: &Shared, hide: bool) {
+  if shared.previewing.replace(hide) != hide {
+    // SAFETY: the arrow is a shared system cursor
+    unsafe { SetCursor(if hide { None } else { LoadCursorW(None, IDC_ARROW).ok() }) };
+  }
 }
 
 /// Size of the surface for a canvas of `canvas` pixels on a monitor of `monitor`: it never shrinks below `old`.
@@ -582,6 +681,7 @@ impl ChildWindowHost {
     *self.shared.surface.borrow_mut() = None;
     *self.shared.touchpad.borrow_mut() = None;
     if let Some(hwnd) = self.hwnd.take() {
+      hide_cursor(&self.shared, false);
       unsafe {
         let _ = DestroyWindow(hwnd);
       }
@@ -704,19 +804,11 @@ impl ChildWindowHost {
     let t = Instant::now();
     let mut s = self.shared.surface.borrow_mut();
     let s = s.as_mut()?;
-    let view = s.full(view);
-    let frame = match s.surface.get_current_texture() {
-      wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-      _ => {
-        s.surface.configure(&s.gpu.device, &s.config);
-        s.shown = None;
-        return None;
-      }
-    };
-    let target = frame.texture.create_view(&Default::default());
-    s.canvas.render(&s.gpu.device, &s.gpu.queue, &target, &view);
-    s.gpu.queue.present(frame);
-    s.shown = Some(view);
+    if !present(&self.shared, s, view) {
+      s.surface.configure(&s.gpu.device, &s.config);
+      s.shown = None;
+      return None;
+    }
     Some(t.elapsed())
   }
 
@@ -809,7 +901,8 @@ impl Host for ChildWindowHost {
         s.surface.configure(&s.gpu.device, &s.config);
         s.shown = None;
       }
-      (s.shown != Some(s.full(view)), size)
+      let hovered = s.canvas.preview() != self.shared.hover.preview();
+      (hovered || s.shown != Some(s.full(view)), size)
     };
     let took = (redraw || stale).then(|| self.render(view)).flatten();
     self.place(child_rect(rect, client_size(parent), size));
@@ -836,6 +929,14 @@ impl Host for ChildWindowHost {
 
   fn pen_input(&self) -> Option<Rc<PenInput>> {
     Some(self.shared.pen.clone())
+  }
+
+  fn hover(&self) -> &Rc<Hover> {
+    &self.shared.hover
+  }
+
+  fn sees_pointer(&self) -> bool {
+    true
   }
 
   fn wait_gpu(&self) {

@@ -117,7 +117,17 @@ behaviour is checked with the real pen on Windows.
 
 ### M18-3 Pen preview while hovering
 
-Status: open.
+Status: implemented 2026-12-22, open until checked with a real pen on Windows.
+
+- `Editor::hover_tip` says what a pointer would do (pen at pressure 0.5 of its response, the mouse at the nominal
+  width, as it draws), `Canvas::set_preview` draws it last in the overlay pass: the cached page is reused.
+- Windows draws and presents it from the window procedure like wet ink: samples that wait are skipped, for at most
+  33 ms, and positions are whole pixels, so a resting pen costs no frame. The web draws at most once per displayed
+  frame; the readback host (Linux, macOS) through a normal paint.
+- GPU time of a hover move against a pan frame (20,000 strokes, Intel iGPU, p50): 0.7 against 3.0 ms at 1920x1080, 1.1
+  against 4.4 ms at 3840x2160. With readback the copy dominates both: 11 against 14 ms, 43 against 51 ms.
+- Windows and web hide the cursor exactly while the frame on screen has the tip. GPUI has no hidden cursor, so the
+  readback host shows a crosshair on the tip instead.
 
 Request (user, 2026-12-21): a hovering stylus shows a preview of the selected pen, including its thickness and
 colour, instead of a plain cursor dot.

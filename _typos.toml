@@ -38,3 +38,5 @@ fo = "fo"
 sav = "sav"
 # initials of the scrubbed author in testdata/onenote-oracle/page-backgrounds.one
 ot = "ot"
+# TME_LEAVE (Win32 TrackMouseEvent)
+tme = "tme"

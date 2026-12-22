@@ -126,6 +126,21 @@ impl InkStyle {
   }
 }
 
+/// What the active end of a pointer looks like on the page, sizes in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tip {
+  /// A round dot `width` wide.
+  Ink {
+    tool: InkTool,
+    color: Color,
+    width: f32,
+  },
+  Eraser {
+    radius: f32,
+  },
+  Lasso,
+}
+
 impl Default for InkStyle {
   fn default() -> Self {
     Self::pen()

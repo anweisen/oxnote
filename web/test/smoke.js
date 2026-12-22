@@ -7,7 +7,7 @@
 // restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
 // Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
 // refuse edits while this browser's own log cannot be read, that a stroke held still snaps to a shape and one drawn
-// during a stall does not, that the pen settings draw and survive a reload, and that a page background (a grid set by
+// during a stall does not, that a hovering pen or mouse shows its tip in place of the cursor, that the pen settings draw and survive a reload, and that a page background (a grid set by
 // another device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
@@ -263,6 +263,136 @@ async function zoomToPdf(page) {
   await still(page);
   await settle(page);
   return inked(page);
+}
+
+// the tip of a hovering pen or mouse (M18-3): drawn where it would do something, with the cursor hidden exactly then
+async function hoverChecks(browser, errors) {
+  const page = await start(browser, errors);
+  await pickFolder(page, notebook);
+  const box = await page.locator("#canvas").boundingBox();
+  // an empty part of the page
+  const [x, y] = [box.x + box.width * 0.45, box.y + box.height * 0.75];
+  const clip = { x: x - 40, y: y - 40, width: 80, height: 80 };
+  const cdp = await page.context().newCDPSession(page);
+  const penAt = (type, x, y, pressed) =>
+    cdp.send("Input.dispatchMouseEvent", {
+      type,
+      x,
+      y,
+      button: type === "mouseMoved" && !pressed ? "none" : "left",
+      buttons: pressed ? 1 : 0,
+      clickCount: 1,
+      pointerType: "pen",
+      force: pressed ? 0.5 : 0,
+    });
+  const shown = async () => {
+    await page.waitForTimeout(100);
+    return page.evaluate(() => [
+      window.oxnote.viewer().previewing(),
+      document.getElementById("stage").style.cursor,
+    ]);
+  };
+  const is = async (previewing, cursor, what) => {
+    const s = await shown();
+    check(s[0] === previewing && s[1] === cursor, `hover: ${what} (${s})`);
+  };
+  const tool = (t) => page.evaluate((t) => window.oxnote.setTool(t), t);
+
+  await page.mouse.move(x, y);
+  await tool("hand");
+  await is(false, "grab", "the mouse with the hand shows no tip");
+  const empty = await inked(page, clip);
+  await tool("marker");
+  await is(true, "none", "the tool chosen under a resting mouse shows its tip");
+  const tip = await inked(page, clip);
+  check(tip > empty + 0.005, `hover: the tip is drawn (${empty} -> ${tip})`);
+  if (shots) await page.screenshot({ path: path.join(shots, "web-hover.png") });
+
+  // a resting pointer asks for no frames, many moves for at most one per displayed frame
+  const frames = (during) =>
+    page.evaluate(async (during) => {
+      const v = window.oxnote.viewer();
+      const frame = v.frame.bind(v);
+      let n = 0;
+      v.frame = () => (n++, frame());
+      const stage = document.getElementById("stage");
+      const r = stage.getBoundingClientRect();
+      let displayed = 0;
+      for (let i = 0; i < 20; i++) {
+        for (let k = 0; during === "move" && k < 5; k++) {
+          const [clientX, clientY] = [r.left + 300 + i * 5 + k, r.top + 200];
+          stage.dispatchEvent(new PointerEvent("pointermove", { pointerType: "pen", clientX, clientY, bubbles: true }));
+        }
+        await new Promise(requestAnimationFrame);
+        displayed++;
+      }
+      delete v.frame;
+      return [n, displayed];
+    }, during);
+  const [resting] = await frames("rest");
+  check(resting === 0, `hover: a resting pointer draws no frame (${resting})`);
+  const [moving, displayed] = await frames("move");
+  check(moving > 0 && moving <= displayed, `hover: 100 moves in ${displayed} displayed frames draw ${moving}`);
+
+  await page.mouse.move(x + 5, y);
+  await is(true, "none", "the mouse shows it again");
+  await page.keyboard.down("Control");
+  await is(false, "crosshair", "Ctrl, which pans, hides it");
+  await page.keyboard.up("Control");
+  await page.mouse.move(x, y);
+  await tool("text");
+  await is(false, "text", "the text tool has a cursor of its own");
+  await tool("eraser");
+  await is(true, "none", "the eraser shows its size");
+  await page.mouse.move(box.x + 50, box.y - 20);
+  await is(false, "crosshair", "gone over the toolbar");
+
+  await tool("pen");
+  await page.mouse.move(x, y);
+  await is(true, "none", "back over the page");
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await is(false, "crosshair", "gone when the window loses the focus");
+  await page.mouse.move(x + 3, y);
+  await is(false, "crosshair", "and stays away without it");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+
+  // the pen writes with the hand selected; a stroke hides the tip, lifting brings it back
+  await tool("hand");
+  await penAt("mouseMoved", x, y, false);
+  await is(true, "none", "a pen shows its tip with the hand");
+  await penAt("mousePressed", x, y, true);
+  await is(false, "grab", "gone while the pen draws");
+  await penAt("mouseMoved", x + 20, y, true);
+  await is(false, "grab", "still gone");
+  await penAt("mouseReleased", x + 20, y, false);
+  await penAt("mouseMoved", x + 22, y, false);
+  await is(true, "none", "back after the stroke");
+  // the side of the pen decides
+  const kinds = await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    const hover = v.hover.bind(v);
+    const kinds = [];
+    v.hover = (kind, ...at) => (kinds.push(kind), hover(kind, ...at));
+    const stage = document.getElementById("stage");
+    const r = stage.getBoundingClientRect();
+    const at = { clientX: r.left + 200, clientY: r.top + 200, bubbles: true };
+    for (const init of [
+      { pointerType: "pen", buttons: 0 },
+      { pointerType: "pen", buttons: 32, pressure: 0 },
+      { pointerType: "touch", buttons: 0 },
+    ]) {
+      stage.dispatchEvent(new PointerEvent("pointermove", { ...at, ...init }));
+    }
+    delete v.hover;
+    return kinds;
+  });
+  check(kinds.join() === "pen,eraser", `hover: the eraser end shows the eraser, touch nothing (${kinds})`);
+
+  // the page stops drawing: the cursor comes back, whatever the frame on screen shows
+  await is(true, "none", "the eraser end's tip");
+  await page.evaluate(() => document.getElementById("canvas").dispatchEvent(new Event("webglcontextlost")));
+  await is(true, "grab", "a lost context gives the cursor back");
+  await page.close();
 }
 
 server.listen(0, async () => {
@@ -939,6 +1069,8 @@ server.listen(0, async () => {
     check(calls.at(-1)?.[0] === "pointer_up", "the stroke ends with the pen's up, not the mouse's");
     check(stray.length === 0, `no mouse point in the pen stroke (${stray.length} of ${count("pointer_move")})`);
     await multi.close();
+
+    await hoverChecks(browser, errors);
 
     // hold to snap (M18-1): a pen or finger held still sends nothing, and the page notices by itself. A crooked box
     // becomes a clean one while still held, lifting stores what was shown, undo gives the ink back, moving on keeps it

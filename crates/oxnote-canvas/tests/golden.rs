@@ -4280,3 +4280,121 @@ fn snapped_shapes() {
   );
   check_with("snapped_shapes", size, &img, DEFAULT);
 }
+
+fn ink_tip(tool: InkTool, color: Color, width: f32) -> oxnote_ink::Tip {
+  oxnote_ink::Tip::Ink { tool, color, width }
+}
+
+/// Every tip on a light and a dark page, at 100 % and at 200 % on a 2x display.
+#[test]
+fn hover_previews() {
+  let Some(gpu) = gpu() else { return };
+  let size = (360, 100);
+  let mut sheet = image::RgbaImage::new(size.0, size.1 * 4);
+  let tips = [
+    ink_tip(InkTool::Pen, Color::rgb(231, 18, 36), 6.0),
+    ink_tip(InkTool::Pen, Color::BLACK, 0.7),
+    ink_tip(InkTool::Highlighter, Color::rgb(255, 235, 0), 11.3),
+    oxnote_ink::Tip::Eraser { radius: 4.0 },
+    oxnote_ink::Tip::Lasso,
+  ];
+  let mut row = 0;
+  for (zoom, display) in [(1.0, 1.0), (2.0, 2.0)] {
+    for background in [Color::rgb(255, 255, 255), Color::rgb(20, 20, 20)] {
+      let mut canvas = plain_canvas(&gpu);
+      let mut view = View::new(size, display);
+      view.zoom = zoom;
+      view.background = background;
+      let blank = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view);
+      for (i, tip) in tips.into_iter().enumerate() {
+        let at = Point::new(36.0 + 72.0 * i as f32, 50.0);
+        canvas.set_preview(Some(oxnote_canvas::Preview { tip, at }));
+        let shown = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view);
+        assert_ne!(shown, blank, "{tip:?}");
+        // visible on this page: some pixel is far from the background
+        let far = shown
+          .as_chunks::<4>()
+          .0
+          .iter()
+          .filter(|p| p[1].abs_diff(background.g) > 120)
+          .count();
+        assert!(far > 4, "{tip:?} on {background:?}: {far} pixels stand out");
+        for y in 0..size.1 {
+          for x in 72 * i as u32..72 * (i as u32 + 1) {
+            let o = ((y * size.0 + x) * 4) as usize;
+            sheet.put_pixel(x, row * size.1 + y, image::Rgba(shown[o..o + 4].try_into().unwrap()));
+          }
+        }
+      }
+      row += 1;
+    }
+  }
+  check_with("hover_previews", sheet.dimensions(), sheet.as_raw(), DEFAULT);
+}
+
+/// The dot covers what a stroke starting there covers.
+#[test]
+fn hover_preview_matches_the_stroke() {
+  let Some(gpu) = gpu() else { return };
+  let (nb, store) = (Notebook::new("n"), MemoryAssetStore::new());
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(&gpu.device, &gpu.queue, &Page::new(""), &nb, &store);
+  let mut view = View::new((200, 200), 1.5);
+  view.zoom = 1.7;
+  view.origin = Point::new(200.0, 300.0);
+  let red = Color::rgb(255, 0, 0);
+  let at = Point::new(100.0, 100.0);
+  let is_red = |rgba: Vec<u8>| -> Vec<bool> {
+    rgba
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|p| p[0] > 200 && p[1] < 60)
+      .collect()
+  };
+
+  let mut dot = Stroke {
+    id: StrokeId::new(),
+    tool: InkTool::Pen,
+    color: red,
+    width: 9.0,
+    fit_to_curve: false,
+    points: Default::default(),
+  };
+  let p = view.to_page(at);
+  dot.points = vec![InkPoint::new(p.x, p.y)].into();
+  canvas.set_wet(&gpu.device, &gpu.queue, &[dot]);
+  let ink = is_red(render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view));
+  canvas.set_wet(&gpu.device, &gpu.queue, &[]);
+  let tip = ink_tip(InkTool::Pen, red, 9.0);
+  canvas.set_preview(Some(oxnote_canvas::Preview { tip, at }));
+  let preview = is_red(render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view));
+  assert!(ink.iter().filter(|r| **r).count() > 300);
+  let differ = ink.iter().zip(&preview).filter(|(a, b)| a != b).count();
+  assert!(differ <= 8, "{differ} pixels differ");
+}
+
+#[test]
+fn hover_preview_reuses_the_rendered_page() {
+  let Some(gpu) = gpu() else { return };
+  let mut nb = Notebook::new("n");
+  let mut store = MemoryAssetStore::new();
+  let (page, _) = cache_page(&mut nb, &mut store);
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(&gpu.device, &gpu.queue, &page, &nb, &store);
+  let view = View::new((300, 300), 1.0);
+  let shot = |canvas: &mut Canvas| render_to_rgba(&gpu.device, &gpu.queue, canvas, &view);
+  let plain = shot(&mut canvas);
+  let renders = canvas.page_renders();
+  let tip = ink_tip(InkTool::Highlighter, Color::rgb(255, 235, 0), 11.3);
+  let mut frames = Vec::new();
+  for i in 0..20 {
+    let at = Point::new(40.0 + 10.0 * i as f32, 60.0);
+    canvas.set_preview(Some(oxnote_canvas::Preview { tip, at }));
+    frames.push(shot(&mut canvas));
+  }
+  assert!(frames.windows(2).all(|f| f[0] != f[1]), "the preview follows");
+  canvas.set_preview(None);
+  assert!(shot(&mut canvas) == plain, "nothing of it stays on the page");
+  assert_eq!(canvas.page_renders(), renders, "a hover move renders no page");
+}

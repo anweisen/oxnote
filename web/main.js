@@ -52,8 +52,26 @@ function redraw() {
   });
 }
 
+// the selected tool's cursor, hidden exactly while the frame on screen shows the hovering tip instead
+let toolCursor = "";
+let contextLost = false;
+
+function showCursor() {
+  const cursor = !contextLost && viewer.previewing() ? "none" : toolCursor;
+  if ($("stage").style.cursor !== cursor) $("stage").style.cursor = cursor;
+}
+
 function draw() {
-  const more = viewer.frame();
+  let more;
+  try {
+    more = viewer.frame();
+  } catch (e) {
+    // the page stops drawing: the cursor must not stay hidden
+    contextLost = true;
+    showCursor();
+    throw e;
+  }
+  showCursor();
   if (worker) sendTiles();
   fetchAssets();
   if (more) redraw();
@@ -359,7 +377,8 @@ const tools = ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text"];
 function setTool(tool) {
   viewer?.set_tool(tool);
   penRow();
-  $("stage").style.cursor = tool === "hand" ? "grab" : tool === "text" ? "text" : "crosshair";
+  toolCursor = tool === "hand" ? "grab" : tool === "text" ? "text" : "crosshair";
+  if (viewer) showCursor();
   afterEdit();
 }
 
@@ -629,8 +648,35 @@ function input() {
   stage.addEventListener("contextmenu", (e) => {
     if (inking || e.pointerType === "pen" || e.pointerType === "touch") e.preventDefault();
   });
+  // the tip of a pen or mouse that hovers over the page, where it would draw (the viewer knows); none for a finger,
+  // with Ctrl (pans) or without the window's focus
+  let focused = true;
+  const unhover = () => {
+    if (viewer?.hover_end()) redraw();
+  };
+  const hover = (e) => {
+    // a hovering pen reports its side button or eraser end as pressed, but no pressure
+    const lifted = !e.buttons || (e.pointerType === "pen" && e.pressure === 0);
+    const over = e.target === stage || e.target === canvas;
+    if (e.pointerType === "touch") return;
+    if (!focused || !lifted || !over || active || e.ctrlKey || e.metaKey) return unhover();
+    const [x, y] = sample(e);
+    if (viewer.hover(e.pointerType === "pen" && e.buttons & 32 ? "eraser" : e.pointerType, x, y)) redraw();
+    showCursor();
+  };
+  canvas.addEventListener("webglcontextlost", () => {
+    contextLost = true;
+    showCursor();
+  });
+  window.addEventListener("focus", () => (focused = true));
+  window.addEventListener("blur", () => {
+    focused = false;
+    unhover();
+  });
+  window.addEventListener("keydown", (e) => (e.key === "Control" || e.key === "Meta") && unhover(), true);
   stage.addEventListener("pointerdown", (e) => {
     if (!viewer) return;
+    unhover();
     // a stroke during a fling or zoom draws where it touched
     viewer.stop_motion();
     const seen = viewer.pen_seen();
@@ -664,6 +710,7 @@ function input() {
       }
       if (hover.includes("cancel") || hover.includes("retract")) afterEdit();
     }
+    hover(e);
     // a contact that grows into a palm stops drawing and panning
     if (e.pointerType === "touch" && viewer.touch_size(e.pointerId, e.width, e.height) && e.pointerId === active?.id) {
       active = null;
@@ -697,9 +744,11 @@ function input() {
   };
   stage.addEventListener("pointerleave", (e) => {
     if (e.pointerType === "pen") viewer?.pen_leave();
+    if (e.pointerType !== "touch") unhover();
   });
   stage.addEventListener("pointerup", up);
   stage.addEventListener("pointercancel", up);
+  stage.addEventListener("pointercancel", unhover);
   // a pointer that lost its capture without an up (a capture that failed) must not keep the others out
   stage.addEventListener("lostpointercapture", up);
   // a touchpad pinch is a wheel event with ctrlKey set and no Ctrl key held

@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use gpui::{
   Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, Window, point, px,
 };
-use oxnote_editor::Tool;
+use oxnote_canvas::Preview;
 use oxnote_editor::route::{Device, Press, Route};
+use oxnote_editor::{Tip, Tool};
 use serde_json::{Value, json};
 
 use super::Viewer;
@@ -209,6 +210,19 @@ impl Viewer {
             ..Default::default()
           };
           window.dispatch_event(PlatformInput::ModifiersChanged(event), cx);
+          let _ = reply.send(Response::ok());
+        });
+        return;
+      }
+      Request::Hover { x, y } => {
+        let position = point(px(x), px(y));
+        window.defer(cx, move |window, cx| {
+          let event = MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers: Default::default(),
+          };
+          window.dispatch_event(PlatformInput::MouseMove(event), cx);
           let _ = reply.send(Response::ok());
         });
         return;
@@ -531,7 +545,12 @@ impl Viewer {
       .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
     let snapped = self.doc.as_ref().is_some_and(|d| d.editor.snapped());
     let pen_wet = self.host.pen_input().and_then(|p| p.wet()).map(|w| w.points.len());
+    let mut preview = None;
+    self
+      .host
+      .with_canvas(&mut |_, _, canvas| preview = canvas.preview().map(preview_json));
     Response::ok_with(json!({
+      "preview": preview,
       "zoom": self.view.zoom,
       "shown_zoom": self.shown_zoom,
       "origin": [self.view.origin.x, self.view.origin.y],
@@ -628,6 +647,16 @@ impl Viewer {
     }
     Response::ok_with(stats)
   }
+}
+
+/// What the canvas last drew of the hovering pointer: `at` in canvas pixels, sizes in points.
+fn preview_json(p: Preview) -> Value {
+  let (tip, size) = match p.tip {
+    Tip::Ink { tool, width, .. } => (json!(tool), Some(width)),
+    Tip::Eraser { radius } => (json!("eraser"), Some(radius * 2.0)),
+    Tip::Lasso => (json!("lasso"), None),
+  };
+  json!({"tip": tip, "size": size, "at": [p.at.x, p.at.y]})
 }
 
 /// Window bounds in logical pixels as `[x, y, width, height]`.

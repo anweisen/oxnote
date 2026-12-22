@@ -12,6 +12,7 @@ pub mod ink_tiles;
 pub mod nav;
 mod owners;
 pub mod pdf;
+mod preview;
 mod render;
 mod scene;
 mod shape;
@@ -34,6 +35,7 @@ pub use images::{
 };
 pub use nav::Navigator;
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
+pub use preview::Preview;
 pub use scene::resolve_origins;
 pub use view::{PX_PER_PT, View, start_origin};
 
@@ -683,6 +685,16 @@ impl Canvas {
       shape::expand_stroke(stroke, Point::ZERO, out);
     }
     self.renderer.set_wet(device, queue, &mut ink, &highlighter);
+  }
+
+  /// Shows the tip of a hovering pointer above the page from the next frame on; `None` shows none. It is not part of
+  /// the page: a frame that differs only in it reuses the rendered page.
+  pub fn set_preview(&mut self, preview: Option<Preview>) {
+    self.renderer.preview = preview;
+  }
+
+  pub fn preview(&self) -> Option<Preview> {
+    self.renderer.preview
   }
 
   /// Test hook: binds at most `bytes` of ink per storage window (capped at the device limit), so small pages take

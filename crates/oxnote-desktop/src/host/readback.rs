@@ -9,6 +9,7 @@ use oxnote_core::Rect;
 
 use super::{Host, new_canvas, physical};
 use crate::gpu::{self, Gpu};
+use crate::hover::Hover;
 use crate::pen::PenInput;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_to_rgba};
 
@@ -18,6 +19,7 @@ pub struct ReadbackHost {
   size: (u32, u32),
   /// `OXNOTE_PEN_INPUT=1`: automation pens and fingers come in like those of the Windows child window, for tests.
   pen: Option<Rc<PenInput>>,
+  hover: Rc<Hover>,
 }
 
 impl Default for ReadbackHost {
@@ -28,6 +30,7 @@ impl Default for ReadbackHost {
       image: None,
       size: (0, 0),
       pen: pen.then(Rc::default),
+      hover: Rc::default(),
     }
   }
 }
@@ -68,7 +71,11 @@ impl Host for ReadbackHost {
     let phys = physical(bounds, window.scale_factor());
     let size = (phys[2].max(1) as u32, phys[3].max(1) as u32);
     let mut took = None;
-    if redraw || size != self.size || self.image.is_none() {
+    let preview = self.hover.preview();
+    let canvas = &mut self.ensure().1;
+    let hovered = canvas.preview() != preview;
+    canvas.set_preview(preview);
+    if redraw || hovered || size != self.size || self.image.is_none() {
       let t = Instant::now();
       let (gpu, canvas) = self.ensure();
       let mut bytes = render_to_rgba(&gpu.device, &gpu.queue, canvas, view);
@@ -98,6 +105,10 @@ impl Host for ReadbackHost {
 
   fn pen_input(&self) -> Option<Rc<PenInput>> {
     self.pen.clone()
+  }
+
+  fn hover(&self) -> &Rc<Hover> {
+    &self.hover
   }
 
   fn wait_gpu(&self) {

@@ -1,7 +1,10 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use oxnote_canvas::nav::{Navigator, PINCH_PX, ZOOM_PX};
-use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, StrokeChange, View};
+use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, Preview, StrokeChange, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::response_name;
@@ -40,6 +43,15 @@ fn route_name(r: Route) -> &'static str {
     Route::Gesture => "gesture",
     Route::View { .. } => "view",
     Route::Release => "release",
+  }
+}
+
+fn pointer_kind(name: &str) -> PointerKind {
+  match name {
+    "pen" => PointerKind::Pen,
+    "eraser" => PointerKind::Eraser,
+    "touch" => PointerKind::Touch,
+    _ => PointerKind::Mouse,
   }
 }
 
@@ -122,6 +134,11 @@ pub struct Viewer {
   images_decoded: u32,
   /// When the last pointer sample came (`performance.now()`): a held pointer may send nothing.
   sampled: f64,
+  /// The hovering pointer, in canvas pixels.
+  hover: Option<(PointerKind, Point)>,
+  /// The last frame shows its tip.
+  previewing: bool,
+  device_lost: Arc<AtomicBool>,
 }
 
 #[wasm_bindgen]
@@ -174,6 +191,9 @@ impl Viewer {
       })
       .await
       .map_err(js_err)?;
+    let device_lost = Arc::new(AtomicBool::new(false));
+    let lost = device_lost.clone();
+    device.set_device_lost_callback(move |_, _| lost.store(true, Ordering::Relaxed));
     let config = surface
       .get_default_config(&adapter, w, h)
       .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?;
@@ -213,6 +233,9 @@ impl Viewer {
       lazy: LazyAssets::default(),
       images_decoded: 0,
       sampled: 0.0,
+      hover: None,
+      previewing: false,
+      device_lost,
     })
   }
 
@@ -409,12 +432,7 @@ impl Viewer {
   /// negative for none), tilt and azimuth in radians (NaN for none), `t_ms` from `performance.now()`.
   #[allow(clippy::too_many_arguments)]
   pub fn pointer_down(&mut self, kind: &str, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
-    let kind = match kind {
-      "pen" => PointerKind::Pen,
-      "eraser" => PointerKind::Eraser,
-      "touch" => PointerKind::Touch,
-      _ => PointerKind::Mouse,
-    };
+    let kind = pointer_kind(kind);
     if self.refuse_paused() {
       return;
     }
@@ -595,6 +613,24 @@ impl Viewer {
     ];
     let words: Vec<_> = words.iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect();
     words.join(" ")
+  }
+
+  /// A pointer (`kind` as in `pointer_down`) hovers at canvas pixel (`x`, `y`): the frames from now on show what it
+  /// would do there. Whether the next one differs.
+  pub fn hover(&mut self, kind: &str, x: f32, y: f32) -> bool {
+    self.hover = Some((pointer_kind(kind), Point::new(x, y)));
+    self.preview() != self.canvas.preview()
+  }
+
+  /// No pointer hovers any more. Whether the next frame differs.
+  pub fn hover_end(&mut self) -> bool {
+    self.hover = None;
+    self.canvas.preview().is_some()
+  }
+
+  /// Whether the frame on screen shows the hovering tip: the page hides the cursor exactly then.
+  pub fn previewing(&self) -> bool {
+    self.previewing && !self.device_lost.load(Ordering::Relaxed)
   }
 
   /// Applies what the pen arriving did to touch strokes ([`Palm`]).
@@ -941,12 +977,16 @@ impl Viewer {
       wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
       _ => {
         self.surface.configure(&self.device, &self.config);
+        self.previewing = false;
         return true;
       }
     };
+    let preview = self.preview();
+    self.canvas.set_preview(preview);
     let target = frame.texture.create_view(&Default::default());
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
     self.queue.present(frame);
+    self.previewing = preview.is_some();
     let more_images = self.decode_images();
     if self.pdf_worker {
       return moving || more_images || self.canvas.is_loading();
@@ -957,6 +997,20 @@ impl Viewer {
 }
 
 impl Viewer {
+  /// The tip to show for the hovering pointer, where it would do something on the page.
+  fn preview(&self) -> Option<Preview> {
+    let (kind, at) = self.hover?;
+    let opened = self.opened.as_ref()?;
+    if !self.editable()
+      || opened.edit_refusal().is_some()
+      || self.tool == Some(Tool::Text) && kind != PointerKind::Eraser
+    {
+      return None;
+    }
+    let tip = opened.editor.hover_tip(kind, self.tool)?;
+    Some(Preview { tip, at })
+  }
+
   /// True (and the reason is the next `take_error`) while edits are paused: an edit started now could not be saved.
   fn refuse_paused(&mut self) -> bool {
     let Some(why) = self.paused() else { return false };

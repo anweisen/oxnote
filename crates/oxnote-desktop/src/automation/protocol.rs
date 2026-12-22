@@ -59,6 +59,12 @@ pub enum Request {
     x: f32,
     y: f32,
   },
+  /// The mouse moves to window point (`x`, `y`) with no button held, dispatched like `click`; `state` says what the
+  /// canvas shows of it (`preview`).
+  Hover {
+    x: f32,
+    y: f32,
+  },
   /// Dispatch a modifier change through the window without an ordinary key press.
   Modifiers {
     shift: bool,
@@ -351,6 +357,7 @@ mod tests {
           shift: true,
         },
       ),
+      (r#"{"cmd":"hover","x":1,"y":2}"#, Request::Hover { x: 1.0, y: 2.0 }),
       (r#"{"cmd":"state"}"#, Request::State),
       (r#"{"cmd":"stats","reset":true}"#, Request::Stats { reset: true }),
       (r#"{"cmd":"wait_idle"}"#, Request::WaitIdle),

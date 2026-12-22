@@ -2298,3 +2298,52 @@ fn another_device_never_has_the_drawn_stroke_beside_its_shape() {
   sync(other.store().unwrap(), &mut ed);
   same(&ed, &mut other, 2);
 }
+
+#[test]
+fn hover_tip_is_what_the_pointer_would_do() {
+  use oxnote_core::Color;
+  use oxnote_editor::{InkStyle, Response, Tip};
+  let mut e = editor();
+  let ink = |style: InkStyle, width: f32| {
+    Some(Tip::Ink {
+      tool: style.tool,
+      color: style.color,
+      width,
+    })
+  };
+  let pen = InkStyle {
+    response: Response::Strong,
+    color: Color::rgb(1, 2, 3),
+    width: 2.0,
+    ..InkStyle::pen()
+  };
+  e.set_style(pen);
+  // half pressure for the pen, the mouse has none and draws the nominal width
+  let strong = ink(pen, 2.0 * Response::Strong.factor(0.5));
+  assert_eq!(e.hover_tip(PointerKind::Pen, Some(Tool::Pen)), strong);
+  assert_eq!(e.hover_tip(PointerKind::Mouse, Some(Tool::Pen)), ink(pen, 2.0));
+  let marker = InkStyle::highlighter();
+  e.set_tool(Tool::Highlighter).unwrap();
+  for kind in [PointerKind::Pen, PointerKind::Mouse] {
+    assert_eq!(e.hover_tip(kind, Some(Tool::Highlighter)), ink(marker, marker.width));
+    assert_eq!(e.hover_tip(kind, Some(Tool::Lasso)), Some(Tip::Lasso));
+    assert_eq!(e.hover_tip(kind, Some(Tool::Eraser)), Some(Tip::Eraser { radius: 4.0 }));
+    assert_eq!(e.hover_tip(kind, Some(Tool::Text)), None);
+  }
+  // with the hand the mouse pans and the pen writes with the editor's tool
+  assert_eq!(e.hover_tip(PointerKind::Mouse, None), None);
+  assert_eq!(e.hover_tip(PointerKind::Pen, None), ink(marker, marker.width));
+  assert_eq!(
+    e.hover_tip(PointerKind::Eraser, Some(Tool::Pen)),
+    Some(Tip::Eraser { radius: 4.0 })
+  );
+  assert_eq!(e.hover_tip(PointerKind::Touch, Some(Tool::Pen)), None);
+
+  let mut read_only = Editor::read_only(&e.notebook());
+  read_only.open_page(e.page_id().unwrap()).unwrap();
+  assert_eq!(read_only.hover_tip(PointerKind::Pen, Some(Tool::Pen)), None);
+  assert_eq!(
+    read_only.hover_tip(PointerKind::Pen, Some(Tool::Lasso)),
+    Some(Tip::Lasso)
+  );
+}

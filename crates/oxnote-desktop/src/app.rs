@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-  App, Bounds, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, KeyDownEvent, KeyUpEvent, MouseButton,
-  MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, ScrollDelta, ScrollEvent,
-  Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
+  App, Bounds, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, HitboxBehavior, KeyDownEvent,
+  KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels,
+  ScrollDelta, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
 };
 use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
@@ -26,6 +26,7 @@ use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
+use crate::hover::Tips;
 use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
@@ -196,9 +197,13 @@ struct Viewer {
   settings: Settings,
   settings_file: SettingsFile,
   overlays: Vec<Bounds<Pixels>>,
+  /// The overlays of the last paint: no preview over them.
+  shown_overlays: Vec<Bounds<Pixels>>,
   /// Space + left drag pans the view (outside the router).
   drag: Option<gpui::Point<Pixels>>,
   space: bool,
+  /// Ctrl or Cmd is held: the mouse pans.
+  ctrl: bool,
   /// Routes mouse and automation pointers when the host has no pen input of its own (everywhere but the Windows
   /// child window).
   router: InputRouter,
@@ -621,6 +626,7 @@ impl Viewer {
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
     let rendered = self.host.paint(window, bounds, &view, &overlays, redraw);
+    self.shown_overlays = overlays;
     if let (Some(a), Some(took)) = (&mut self.automation, rendered) {
       a.frame(took);
     }
@@ -983,10 +989,34 @@ impl Viewer {
     }
   }
 
+  /// The mouse hovers at `at` over the canvas, or no longer (`None`). A frame only where that changes the preview.
+  fn hover(&mut self, at: Option<gpui::Point<Pixels>>, window: &Window, cx: &mut Context<Self>) {
+    if self.host.sees_pointer() {
+      return;
+    }
+    let at = at.filter(|p| !self.inking && !self.shown_overlays.iter().any(|b| b.contains(p)));
+    let hover = self.host.hover();
+    let was = hover.preview();
+    hover.point(at.map(|p| (PointerKind::Mouse, self.to_canvas(p, window))));
+    if hover.preview() != was {
+      cx.notify();
+    }
+  }
+
+  /// A key that turns drawing into panning was pressed or released.
+  fn pan_keys(&mut self, space: bool, ctrl: bool, cx: &mut Context<Self>) {
+    if (self.space, self.ctrl) != (space, ctrl) {
+      (self.space, self.ctrl) = (space, ctrl);
+      self.sync_pen();
+      cx.notify();
+    }
+  }
+
   /// A mouse button over the canvas, through the router.
   fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
     window.focus(&self.focus, cx);
     self.nav.stop();
+    self.hover(None, window, cx);
     if self.space && e.button == MouseButton::Left {
       self.drag = Some(e.position);
       return;
@@ -1033,7 +1063,11 @@ impl Viewer {
       cx.notify();
       return;
     }
-    let Some(id) = self.mouse else { return };
+    let Some(id) = self.mouse else {
+      self.pan_keys(self.space, e.modifiers.control || e.modifiers.platform, cx);
+      self.hover(e.pressed_button.is_none().then_some(e.position), window, cx);
+      return;
+    };
     if e.pressed_button.is_none() {
       // released outside the window
       self.mouse_up(id, cx);
@@ -1191,6 +1225,7 @@ impl Viewer {
           return;
         }
         self.inking = true;
+        self.host.hover().point(None);
         self.rest.sample(Instant::now());
         self.edit(cx, |ed| ed.pointer_down(kind, sample));
       }
@@ -1277,10 +1312,19 @@ impl Viewer {
     cx.notify();
   }
 
-  /// Tells the host's pen input what the pen does now and how ink looks.
+  /// Tells the host what the pointers do now and how ink looks.
   fn sync_pen(&self) {
-    let Some(pen) = self.host.pen_input() else { return };
     let routed = !self.space && self.tool != Some(Tool::Text);
+    let tip = |kind| {
+      let doc = self.doc.as_ref().filter(|_| routed && !self.blank)?;
+      doc.editor.hover_tip(kind, self.tool)
+    };
+    self.host.hover().set_tips(Tips {
+      pen: tip(PointerKind::Pen),
+      eraser: tip(PointerKind::Eraser),
+      mouse: tip(PointerKind::Mouse).filter(|_| !self.ctrl),
+    });
+    let Some(pen) = self.host.pen_input() else { return };
     let paused = self.blank || sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
     // no style: the window procedure draws no wet ink for a stroke the editor will refuse
     let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
@@ -2133,10 +2177,11 @@ impl Render for Viewer {
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.keep_touch_strokes()))
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
-      .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, _| {
+      .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, cx| {
         if this.last_modifiers.pressed(e) {
           this.keep_touch_strokes();
         }
+        this.pan_keys(this.space, e.modifiers.control || e.modifiers.platform, cx);
       }))
       .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
         if this.text_key(e, cx) {
@@ -2144,7 +2189,7 @@ impl Render for Viewer {
         }
         let k = &e.keystroke;
         match (k.key.as_str(), k.modifiers.control || k.modifiers.platform) {
-          ("space", false) => this.space = true,
+          ("space", false) => this.pan_keys(true, this.ctrl, cx),
           ("o", true) => this.prompt_open(k.modifiers.shift, cx),
           ("0", true) => {
             this.fit_width(window);
@@ -2157,9 +2202,9 @@ impl Render for Viewer {
           _ => {}
         }
       }))
-      .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, _| {
+      .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
         if e.keystroke.key == "space" {
-          this.space = false;
+          this.pan_keys(false, this.ctrl, cx);
         }
       }))
       .child(
@@ -2265,6 +2310,11 @@ impl Render for Viewer {
               .flex_1()
               .h_full()
               .relative()
+              .on_hover(cx.listener(|this, over: &bool, window, cx| {
+                if !over {
+                  this.hover(None, window, cx);
+                }
+              }))
               .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
                 let at = this.to_canvas(e.position, window);
                 let m = e.modifiers;
@@ -2296,9 +2346,15 @@ impl Render for Viewer {
               )
               .child(
                 canvas(
-                  |_, _, _| (),
-                  move |bounds, _, window, cx| {
-                    paint_entity.update(cx, |this, cx| this.paint_canvas(bounds, window, cx));
+                  |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                  move |bounds, hitbox, window, cx| {
+                    paint_entity.update(cx, |this, cx| {
+                      this.paint_canvas(bounds, window, cx);
+                      // GPUI cannot hide the cursor: a crosshair on the tip instead
+                      if !this.host.sees_pointer() && this.host.hover().preview().is_some() {
+                        window.set_cursor_style(CursorStyle::Crosshair, &hitbox);
+                      }
+                    });
                   },
                 )
                 .size_full(),
@@ -2390,8 +2446,10 @@ pub fn run(mut opts: Options) {
               settings,
               settings_file,
               overlays: Vec::new(),
+              shown_overlays: Vec::new(),
               drag: None,
               space: false,
+              ctrl: false,
               router: InputRouter::default(),
               mouse: None,
               status: "no notebook".into(),
@@ -2453,7 +2511,16 @@ pub fn run(mut opts: Options) {
               .detach();
             }
             // Modifier presses and releases while another app has focus bypass our listener.
-            cx.observe_window_activation(window, |this, window, _| {
+            cx.observe_window_activation(window, |this, window, cx| {
+              // driven windows run side by side and take the focus from each other
+              let active = window.is_window_active() || this.automation.is_some();
+              this.host.hover().set_active(active);
+              this.pan_keys(
+                this.space,
+                window.modifiers().control || window.modifiers().platform,
+                cx,
+              );
+              cx.notify();
               this.last_modifiers.activation_changed(
                 window.is_window_active(),
                 gpui::ModifiersChangedEvent {

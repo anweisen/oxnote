@@ -14,6 +14,7 @@ use crate::images::{Decoded, ImageKey};
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache, uploads_within};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache};
+use crate::preview::{Mark, Preview};
 use crate::scene::{Cmd, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::view::View;
@@ -56,6 +57,8 @@ impl ShapeStats {
 
 pub struct Renderer {
   pub shape_stats: ShapeStats,
+  /// The tip of a hovering pointer, drawn last.
+  pub preview: Option<Preview>,
   format: wgpu::TextureFormat,
   uniforms: wgpu::Buffer,
   uniform_group: wgpu::BindGroup,
@@ -93,6 +96,8 @@ pub struct Renderer {
   swash: SwashCache,
   page: Option<PageGpu>,
   overlay: Overlay,
+  marks: wgpu::RenderPipeline,
+  mark: Dynamic,
   pub pdf_tiles: TileCache<wgpu::BindGroup>,
   pdf_quads: Dynamic,
   /// Background lines of the last frame.
@@ -656,6 +661,27 @@ impl Renderer {
       Some(wgpu::BlendState::ALPHA_BLENDING),
     );
 
+    let mark_attrs = wgpu::vertex_attr_array![
+      0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Uint32, 4 => Float32x4
+    ];
+    let marks = pipeline(
+      device,
+      "oxnote preview",
+      &[&uniform_layout],
+      &shader(
+        device,
+        "oxnote preview",
+        &format!("{COMMON}\n{}", include_str!("shaders/preview.wgsl")),
+      ),
+      &[Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Mark>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &mark_attrs,
+      })],
+      format,
+      Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+    );
+
     let cache = Cache::new(device);
     let mode = if format.has_srgb_suffix() {
       ColorMode::Accurate
@@ -686,6 +712,7 @@ impl Renderer {
       page_renders: 0,
       owners,
       shape_stats: ShapeStats::default(),
+      preview: None,
       forced_level: None,
       layer: None,
       atlas,
@@ -694,6 +721,8 @@ impl Renderer {
       swash: SwashCache::new(),
       page: None,
       overlay: Overlay::default(),
+      marks,
+      mark: Dynamic::default(),
       pdf_tiles: TileCache::default(),
       pdf_quads: Dynamic::default(),
       lines: Dynamic::default(),
@@ -1442,6 +1471,8 @@ impl Renderer {
       self.page_renders += 1;
       self.cache.as_mut().expect("page cache").key = (!wet_highlighter && !pdf_missing).then_some(key);
     }
+    let mark = self.preview.map(|p| p.mark(view));
+    self.mark.write(device, queue, mark.as_slice());
     let lifted_hl = scene.is_some() && self.page.is_some() && self.overlay.lifted_highlighter.len > 0;
     if lifted_hl {
       // lifted highlighters float in the overlay pass so dragging a selection with highlighters keeps the page cache
@@ -1503,6 +1534,11 @@ impl Renderer {
           pass.set_bind_group(0, &self.uniform_group, &[]);
         }
         self.overlay.wet.draw(&mut pass);
+      }
+      if self.mark.len > 0 {
+        pass.set_pipeline(&self.marks);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+        self.mark.draw(&mut pass);
       }
     }
     queue.submit([encoder.finish()]);
