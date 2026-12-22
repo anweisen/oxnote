@@ -496,3 +496,26 @@ fn writer_lock_without_cache_location_matches_desktop() {
   std::fs::remove_file(dir.join(format!("{device}.lock"))).unwrap();
   std::fs::remove_dir_all(home).unwrap();
 }
+
+#[test]
+fn info_warms_a_cold_cache_only_with_the_lock() {
+  let home = temp_dir("reader-warm");
+  let source = testdata("onenote-rs/New Section 1.one");
+  let store = home.join("Read.oxnote");
+  ok(oxnote(&home, &[&"--no-cache", &"import", &source, &store]));
+  let cache = snapshot_dir(&home, &store);
+  let device = uuid::Uuid::nil();
+  let lock = hold_writer_lock(&home, &store, &device.to_string());
+  let expected = ok(oxnote(&home, &[&"info", &store]));
+  assert!(!cache.join("v4").exists());
+  drop(lock);
+  assert_eq!(ok(oxnote(&home, &[&"info", &store])), expected);
+  let opened = oxnote_store::Store::open_read_only(
+    oxnote_store::FsStorage::new(&store),
+    Some(oxnote_store::FsStorage::new(cache)),
+    device,
+  )
+  .unwrap();
+  assert!(opened.cache_warm());
+  std::fs::remove_dir_all(&home).unwrap();
+}

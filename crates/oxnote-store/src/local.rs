@@ -81,7 +81,8 @@ impl WriterLock {
     Self::try_acquire(dir, device)
   }
 
-  fn try_acquire(dir: &Path, device: Uuid) -> io::Result<Option<Self>> {
+  /// A single attempt, for opportunistic cache writes by readers.
+  pub fn try_acquire(dir: &Path, device: Uuid) -> io::Result<Option<Self>> {
     std::fs::create_dir_all(dir)?;
     let file = OpenOptions::new()
       .create(true)

@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockCounts, BlockId, Color, FORMAT_VERSION, IndexEntry, IndexGroup,
@@ -91,7 +92,7 @@ pub struct MetaState {
 /// full replay keeps them.
 #[derive(Clone, Debug, Default)]
 pub struct PageData {
-  pub blocks: HashMap<BlockId, BlockState>,
+  pub blocks: HashMap<BlockId, Arc<BlockState>>,
   /// Yrs documents of text blocks that received a `text_update`.
   pub(crate) texts: TextDocs,
   pub(crate) conflicts: PageConflicts,
@@ -125,9 +126,20 @@ impl PageData {
     };
     for (id, b) in blocks {
       out.add_stats(&b);
-      out.blocks.insert(id, b);
+      out.blocks.insert(id, Arc::new(b));
     }
     out
+  }
+
+  /// Share block payloads with the writer. Stroke lookup tables are only needed when editing.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn snapshot(&self) -> Self {
+    Self {
+      blocks: self.blocks.clone(),
+      texts: self.texts.clone(),
+      conflicts: self.conflicts.clone(),
+      ..Default::default()
+    }
   }
 
   pub fn counts(&self) -> BlockCounts {
@@ -180,12 +192,12 @@ impl PageData {
 
   fn insert(&mut self, b: BlockState) {
     self.add_stats(&b);
-    if let Some(old) = self.blocks.insert(b.block.id, b) {
+    if let Some(old) = self.blocks.insert(b.block.id, Arc::new(b)) {
       self.sub_stats(&old);
     }
   }
 
-  fn remove(&mut self, id: BlockId) -> Option<BlockState> {
+  fn remove(&mut self, id: BlockId) -> Option<Arc<BlockState>> {
     let b = self.blocks.remove(&id)?;
     self.sub_stats(&b);
     self.stroke_ids.remove(&id);
@@ -197,7 +209,7 @@ impl PageData {
     let mut b = self.blocks.remove(&id)?;
     self.sub_stats(&b);
     let r = f(
-      &mut b,
+      Arc::make_mut(&mut b),
       &mut PageExtras {
         texts: &mut self.texts,
         stroke_ids: &mut self.stroke_ids,
@@ -244,7 +256,7 @@ impl State {
 
   /// A block on a loaded page.
   pub fn block(&self, id: BlockId) -> Option<&BlockState> {
-    self.pages.get(&self.block_page(id)?)?.blocks.get(&id)
+    self.pages.get(&self.block_page(id)?)?.blocks.get(&id).map(Arc::as_ref)
   }
 
   /// Adds a loaded page (replacing one with the same id).

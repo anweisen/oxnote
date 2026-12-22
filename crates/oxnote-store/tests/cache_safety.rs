@@ -840,3 +840,145 @@ fn retry_after_failed_append_rechecks_unreadable_device_directory() {
   assert!(reopened.warnings().is_empty(), "{:?}", reopened.warnings());
   assert_eq!(reopened.notebook().sections().len(), 2);
 }
+
+#[test]
+fn writable_open_removes_only_obsolete_cache_files() {
+  let mut book = replica(device(1)).storage().clone();
+  let mut cache = MemoryStorage::new();
+  let dir = format!("v3/{}", device(1));
+  let obsolete = [
+    format!("{}.json", device(1)),
+    format!("{dir}/index.bin"),
+    format!("{dir}/blocks.0123456789abcdef.bin"),
+    format!("{dir}/pages/{}.0123456789abcdef.bin", device(2)),
+    format!("{dir}/staged/12-{}/{}.bin", device(3).simple(), device(4)),
+  ];
+  for path in &obsolete {
+    book.put(path, vec![1]);
+    cache.put(path, vec![1]);
+  }
+  for path in [
+    "notes.json",
+    "v8",
+    "v3/other/index.bin",
+    &format!("{dir}/pages/other.bin"),
+    &format!("{dir}/blocks.notes.bin"),
+    &format!("{dir}/staged/12-{}/other.bin", device(3).simple()),
+  ] {
+    cache.put(path, vec![1]);
+  }
+  let ro = Store::open_read_only(book.clone(), Some(cache.clone()), device(1)).unwrap();
+  assert_eq!(ro.cache(), Some(&cache));
+  let rw = Store::open_with_cache(book.clone(), cache.clone(), device(1)).unwrap();
+  for path in obsolete {
+    cache.remove(&path).unwrap();
+  }
+  assert_eq!(rw.cache(), Some(&cache));
+  assert_eq!(rw.storage(), &book);
+}
+
+#[test]
+fn edit_during_snapshot_stays_dirty_and_replays_over_the_saved_prefix() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let folder = FsStorage::new(root.join("book"));
+  let cache = FsStorage::new(root.join("cache"));
+  let mut store = Store::create(folder.clone(), NOTEBOOK, device(1))
+    .unwrap()
+    .with_cache(cache.clone());
+  let open = || Store::open_with_cache(folder.clone(), cache.clone(), device(1)).unwrap();
+  let pages = ink_pages(&mut store, 2);
+  store.write_snapshot().unwrap();
+  store.apply(vec![add_stroke(pages[0].1, 50.)], 2).unwrap();
+  let job = store.prepare_snapshot().unwrap();
+  let (go, wait) = std::sync::mpsc::channel();
+  let worker = std::thread::spawn(move || {
+    wait.recv().unwrap();
+    job.write().unwrap()
+  });
+  store.apply(vec![add_stroke(pages[0].1, 60.)], 3).unwrap();
+  let expected = store.notebook();
+  go.send(()).unwrap();
+  store.finish_snapshot(worker.join().unwrap());
+  assert!(store.needs_snapshot());
+  assert_eq!(store.notebook(), expected);
+  assert_eq!(Store::open(folder.clone(), device(1)).unwrap().notebook(), expected);
+  let saved = open();
+  assert!(saved.cache_warm() && saved.needs_snapshot());
+  assert_eq!(saved.notebook(), expected);
+  drop(saved);
+  let job = store.prepare_snapshot().unwrap();
+  store.finish_snapshot(job.write().unwrap());
+  assert!(!store.needs_snapshot());
+  let saved = open();
+  assert!(saved.cache_warm() && !saved.needs_snapshot());
+  assert_eq!(saved.notebook(), expected);
+  drop((saved, store));
+  std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_background_save_preserves_previous_index_and_staged_pages() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let folder = FsStorage::new(root.join("book"));
+  let cache = FsStorage::new(root.join("cache"));
+  let mut store = Store::create(folder.clone(), NOTEBOOK, device(1))
+    .unwrap()
+    .with_cache(cache.clone());
+  let pages = ink_pages(&mut store, 2);
+  store.write_snapshot().unwrap();
+  let index = root.join(format!("cache/v4/{}/index.bin", device(1)));
+  let old = std::fs::read(&index).unwrap();
+  store.apply(vec![add_stroke(pages[0].1, 50.)], 2).unwrap();
+  let expected = store.notebook();
+  store.set_page_cache_budget(0);
+  store.pin_page(None).unwrap();
+  assert_eq!(store.loaded_page_count(), 0);
+  let blocker = index.with_file_name(format!("index.bin.{}.tmp", std::process::id()));
+  std::fs::create_dir(&blocker).unwrap();
+  assert!(store.prepare_snapshot().unwrap().write().is_err());
+  assert_eq!(std::fs::read(&index).unwrap(), old);
+  assert!(store.needs_snapshot());
+  assert_eq!(store.notebook(), expected);
+  drop(store);
+  let reopened = Store::open_with_cache(folder, cache, device(1)).unwrap();
+  assert!(reopened.cache_warm());
+  assert_eq!(reopened.notebook(), expected);
+  drop(reopened);
+  std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn old_cache_cleanup_does_not_follow_links_to_the_notebook() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let book = FsStorage::new(root.join("book"));
+  Store::create(book.clone(), NOTEBOOK, device(1)).unwrap();
+  let foreign = book.root().join(device(1).to_string()).join("index.bin");
+  std::fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+  std::fs::write(&foreign, b"keep").unwrap();
+  let cache = FsStorage::new(root.join("cache"));
+  std::fs::create_dir_all(cache.root()).unwrap();
+  std::os::unix::fs::symlink(book.root(), cache.root().join("v3")).unwrap();
+  drop(Store::open_with_cache(book, cache, device(1)).unwrap());
+  assert_eq!(std::fs::read(foreign).unwrap(), b"keep");
+  std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn loading_a_deleted_page_during_save_keeps_its_conflict_cleanup_dirty() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let mut store = Store::create(FsStorage::new(root.join("book")), NOTEBOOK, device(1))
+    .unwrap()
+    .with_cache(FsStorage::new(root.join("cache")));
+  let id = ink_pages(&mut store, 1)[0].0;
+  store.write_snapshot().unwrap();
+  store.set_page_cache_budget(0);
+  store.pin_page(None).unwrap();
+  store.apply(vec![Op::DeletePage { id }], 2).unwrap();
+  let job = store.prepare_snapshot().unwrap();
+  store.pin_page(Some(id)).unwrap();
+  store.finish_snapshot(job.write().unwrap());
+  assert!(store.needs_snapshot());
+  drop(store);
+  std::fs::remove_dir_all(root).unwrap();
+}

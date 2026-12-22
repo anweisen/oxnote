@@ -52,7 +52,7 @@ and picked up once they arrive. Format, operations and conflict rules:
 
 The device id comes from `oxnote/device-id` in the config directory (`%APPDATA%`, `~/Library/Application Support`,
 `$XDG_CONFIG_HOME` or `~/.config`), created on first use, or from `--device <uuid>`. Snapshots (a cache for faster
-opening, never synced) live in `oxnote/snapshots/<notebook>/<device>.json` under the cache directory (`%LOCALAPPDATA%`,
+opening, never synced) live in `oxnote/snapshots/<notebook>/v4/<device>/` under the cache directory (`%LOCALAPPDATA%`,
 `~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`); `--no-cache` neither reads nor writes them.
 
 ## OneNote import
@@ -105,7 +105,8 @@ Which build is running: `oxnote --version` and `oxnote-desktop --version` print
 `oxnote 0.1.0 (<commit>[-dirty], <profile>)`; the desktop title bar and the web viewer's footer show it too.
 
 `oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
-exist or be empty. It writes a snapshot into the cache; `info`, `convert` and `probe` read it if it fits the folder.
+exist or be empty. It writes a snapshot into the cache. Reading commands also refresh a missing or stale snapshot
+when they can take the writer lock immediately.
 
 `oxnote render <input> --page <n or title> --out page.png [--zoom 1] [--margin 18] [--bundled-font]` draws one
 page with the canvas, headless, and prints upload and frame times. The page is a 1-based number in `info` order or a

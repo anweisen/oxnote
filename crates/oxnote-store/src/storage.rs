@@ -8,6 +8,22 @@ use std::io::{self, ErrorKind};
 pub trait Storage {
   /// Names of the direct children (files and folders) of `dir`; empty if it does not exist.
   fn list(&self, dir: &str) -> io::Result<Vec<String>>;
+  /// Children eligible for cache cleanup. Filesystem implementations skip symbolic links.
+  fn cache_children(&self, dir: &str, directories: bool) -> Vec<String> {
+    self
+      .list(dir)
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|name| {
+        let path = if dir.is_empty() {
+          name.clone()
+        } else {
+          format!("{dir}/{name}")
+        };
+        self.len(&path).is_ok_and(|len| len.is_none() == directories)
+      })
+      .collect()
+  }
   /// The whole file, `None` if it does not exist.
   fn read(&self, path: &str) -> io::Result<Option<Vec<u8>>> {
     self.read_from(path, 0)
@@ -205,6 +221,30 @@ mod fs {
       }
       out.sort();
       Ok(out)
+    }
+
+    fn cache_children(&self, dir: &str, directories: bool) -> Vec<String> {
+      if !dir.is_empty() && check(dir).is_err() {
+        return Vec::new();
+      }
+      let mut path = self.root.clone();
+      for part in dir.split('/').filter(|p| !p.is_empty()) {
+        path.push(part);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+          return Vec::new();
+        }
+      }
+      let Ok(entries) = fs::read_dir(path) else {
+        return Vec::new();
+      };
+      entries
+        .flatten()
+        .filter(|e| {
+          e.file_type()
+            .is_ok_and(|t| if directories { t.is_dir() } else { t.is_file() })
+        })
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect()
     }
 
     fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {

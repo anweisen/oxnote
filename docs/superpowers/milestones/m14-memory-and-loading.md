@@ -8,7 +8,7 @@ Plan: [2026-12-17-m14-memory-and-loading.md](../plans/2026-12-17-m14-memory-and-
 
 ### M14-1 Memory budget: load what is visible, keep what is cheap
 
-Status: done except memory, slightly over (Windows W1-W5, 2026-12-21, laptop, main `3737f4a`). P2 first open 7.0 s, warm 0.43 s; after a 105-page walk 424-516 MB private, 320-325 MB after 13 s idle (about 7 % over 300 MB; image cache 61 MB, PDF 15 MB, the rest outside the counters); P1 idle 310 MB. `latency_full` p95 about 17-18 ms. Open: the remaining 7 %, `info` never writes the cache, and the old-format snapshot (`<device>.json`) stays on disk beside `v4/`.
+Status: done except memory, slightly over (Windows W1-W5, 2026-12-21, laptop, main `3737f4a`). P2 first open 7.0 s, warm 0.43 s; after a 105-page walk 424-516 MB private, 320-325 MB after 13 s idle (about 7 % over 300 MB; image cache 61 MB, PDF 15 MB, the rest outside the counters); P1 idle 310 MB. `latency_full` p95 about 17-18 ms. Open: the remaining 7 %. Cache follow-ups are in M14-6.
 
 Report (user, Windows, 2026-12-05): opening the P2 notebook (one section, 105 pages, 464 assets) took the desktop app
 above 1 GB of RAM; OneNote stays around 300 MB with several notebooks open.
@@ -225,7 +225,9 @@ read. Keep the failed request pending for the two-second retry delay while other
 
 ### M14-6 Saving the snapshot cache stalls a huge page
 
-Status: in progress. Split off M10-4, M10-18 and M14-1 on 2026-12-22.
+Status: implemented, awaiting review (2026-12-22). Linux release, 20 000 strokes, 496.5 ms synchronous before.
+With background saves the longest foreground step in 10 runs was 0.058 ms (rounded up). Readers warm the cache
+under a nonblocking lock. Writable opens remove obsolete cache files. Split from M10-4, M10-18 and M14-1.
 
 Problem: 5 s after the last edit the snapshot cache is written, which blocks the synthetic page (20 000 strokes) for
 0.5-0.8 s (21 ms on P2's largest page). `oxnote info` never writes the cache, so every cold run replays the logs. The

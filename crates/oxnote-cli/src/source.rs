@@ -23,10 +23,10 @@ pub fn is_store(path: &Path) -> bool {
   path.join("oxnote.json").is_file()
 }
 
-/// With `cache`, a notebook folder starts from a fitting snapshot in the snapshot cache (read only).
+/// With `cache`, a notebook folder starts from a fitting snapshot in the snapshot cache and updates it when idle.
 pub fn load(path: &Path, cache: bool) -> Result<Opened> {
   if is_store(path) {
-    // reading never writes, so no device id is needed
+    // A reader needs no installation id. Its own cache uses the nil device.
     return Ok(Opened::Store(Box::new(open_reader(path, cache, Uuid::nil())?)));
   }
   let import = import_path(path).with_context(|| format!("importing {}", path.display()))?;
@@ -40,13 +40,23 @@ pub fn open_reader(path: &Path, cache: bool, device: Uuid) -> Result<Store<FsSto
   let storage = FsStorage::new(path);
   let notebook = notebook_id_in(&storage).with_context(opening)?;
   let dir = device::snapshot_dir(notebook).filter(|_| cache);
-  let busy = dir.as_deref().is_some_and(WriterLock::any_held_elsewhere);
-  let cache = dir.map(FsStorage::new);
-  match busy {
-    true => Store::open_read_only(storage, cache, device),
-    false => Store::open_with_optional_cache(storage, cache, device),
+  let Some(dir) = dir else {
+    return Store::open_with_optional_cache(storage, None, device).with_context(opening);
+  };
+  let cache = Some(FsStorage::new(&dir));
+  if WriterLock::any_held_elsewhere(&dir) {
+    return Store::open_read_only(storage, cache, device).with_context(opening);
   }
-  .with_context(opening)
+  let Ok(Some(_lock)) = WriterLock::try_acquire(&dir, device) else {
+    return Store::open_read_only(storage, cache, device).with_context(opening);
+  };
+  let mut store = Store::open_with_optional_cache(storage, cache, device).with_context(opening)?;
+  if store.needs_snapshot()
+    && let Err(e) = store.write_snapshot()
+  {
+    eprintln!("warning: writing the snapshot cache: {e}");
+  }
+  Ok(store)
 }
 
 /// The notebook folder `path` for writing as `device`, holding its [`WriterLock`] (also with `cache` false); fails

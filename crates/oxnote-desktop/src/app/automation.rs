@@ -289,6 +289,9 @@ impl Viewer {
     if self.loading.path().is_some() {
       return Some("loading the notebook");
     }
+    if self.doc.as_ref().is_some_and(|doc| doc.saving.is_some()) {
+      return Some("saving the snapshot");
+    }
     let page_open = self.doc.as_ref().is_some_and(|d| d.editor.page_id().is_some());
     if self.ready.is_some() || (page_open && self.prepared != self.generation) {
       return Some("preparing the page");

@@ -57,8 +57,27 @@ struct Doc {
   /// Shared with the page-prepare and PDF workers.
   assets: Arc<dyn AssetSource + Send + Sync>,
   editor: NotebookEditor,
+  saving: Option<gpui::Task<Result<oxnote_store::SavedSnapshot, StoreError>>>,
+  save_again: bool,
   /// This window writes the notebook as this device; `None` while another process does (or without a cache folder).
   _lock: Option<oxnote_store::local::WriterLock>,
+}
+
+impl Doc {
+  /// Keep the writer lock and the spill directory alive until the last index replacement.
+  async fn finish_writes(&mut self) {
+    let Some(store) = self.editor.store_mut() else { return };
+    if let Some(task) = self.saving.take()
+      && let Ok(saved) = task.await
+    {
+      store.finish_snapshot(saved);
+    }
+    if store.needs_snapshot()
+      && let Err(e) = store.write_snapshot()
+    {
+      eprintln!("writing the snapshot cache: {e}");
+    }
+  }
 }
 
 /// After this long without an edit, the folder watch writes the snapshot cache if anything changed; tests set
@@ -250,6 +269,7 @@ impl Viewer {
     if self.loading.is_loading(&path) {
       return;
     }
+    let mut closing = None;
     // the same notebook again: this window lets go of it first, or the new copy would find it locked
     if self
       .doc
@@ -257,17 +277,33 @@ impl Viewer {
       .and_then(|d| d.editor.store())
       .is_some_and(|s| crate::load::same_path(s.storage().root(), &path))
     {
-      if !self.close_for_open(cx) {
-        return;
-      }
-      self.doc = None;
+      let Ok(task) = self.close_for_open(cx) else { return };
+      closing = task;
       self.selected = None;
     }
     self.status = format!("loading {}", path.display());
     let id = self.loading.start(path.clone());
     let t = Instant::now();
     cx.spawn(async move |this, cx| {
+      if let Some(task) = closing {
+        task.await;
+      }
       let result = cx.background_executor().spawn(async move { load(&path) }).await;
+      if result.is_ok() {
+        let Ok(Ok(task)) = this.update(cx, |this, cx| {
+          if !this.loading.is_current(id) {
+            return Err(());
+          }
+          this.close_for_open(cx).inspect_err(|_| {
+            this.loading.finish(id);
+          })
+        }) else {
+          return;
+        };
+        if let Some(task) = task {
+          task.await;
+        }
+      }
       let _ = this.update(cx, |this, cx| {
         // a later open replaced this one: dropped, and it answers no automation request
         if !this.loading.finish(id) {
@@ -292,9 +328,6 @@ impl Viewer {
         return;
       }
     };
-    if !self.close_for_open(cx) {
-      return;
-    }
     let index = editor.index();
     let pages = tree::pages(&index);
     self.status = format!(
@@ -339,10 +372,12 @@ impl Viewer {
       assets: Arc::from(loaded.assets),
       editor,
       _lock: loaded.lock,
+      saving: None,
+      save_again: false,
     });
     self.update_sync();
-    self.select(first, cx);
     self.watch_folder(cx);
+    self.select(first, cx);
     // The client may read the previous notebook's snapshot as soon as open returns.
     if let Some(a) = &mut self.automation {
       a.opened(crate::automation::protocol::Response::ok_with(
@@ -366,7 +401,7 @@ impl Viewer {
     {
       self.status = e.to_string();
     }
-    self.flush_snapshot();
+    self.flush_snapshot(cx);
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
     self.ready = None;
@@ -1432,7 +1467,7 @@ impl Viewer {
             cx.notify();
           }
           if this.last_edit.elapsed() >= idle_flush() && this.flush_backoff.due(Instant::now()) {
-            this.flush_snapshot();
+            this.flush_snapshot(cx);
           }
           true
         });
@@ -1452,14 +1487,11 @@ impl Viewer {
     self.selected = self.selected.filter(|id| doc.index.page(*id).is_some());
   }
 
-  /// Before the open notebook goes (window closed, another notebook opened): the text box being typed in is written,
-  /// then the snapshot.
   fn save_doc(&mut self) -> EditResult {
     if let Some(doc) = &mut self.doc {
       doc.editor.text_blur()?;
     }
     self.close_error = None;
-    self.flush_snapshot();
     Ok(())
   }
 
@@ -1475,32 +1507,74 @@ impl Viewer {
     Ok(())
   }
 
-  fn close_for_open(&mut self, cx: &mut Context<Self>) -> bool {
+  fn close_for_open(&mut self, cx: &mut Context<Self>) -> Result<Option<gpui::Task<()>>, ()> {
     if let Err(message) = self.close_doc(cx) {
       if let Some(a) = &mut self.automation {
         a.opened(crate::automation::protocol::Response::err(message));
       }
-      return false;
+      return Err(());
     }
-    true
+    Ok(self.doc.take().map(|mut doc| {
+      cx.background_executor().spawn(async move {
+        doc.finish_writes().await;
+      })
+    }))
   }
 
-  /// Writes the snapshot cache if anything changed since the last one (edits, other devices' changes); a clean page
-  /// switch writes nothing. A failure only costs the next open its speed.
-  fn flush_snapshot(&mut self) {
-    let Some(store) = self.doc.as_mut().and_then(|d| d.editor.store_mut()) else {
+  /// The task stays with its document so close can drain it even if the foreground callback never runs.
+  fn flush_snapshot(&mut self, cx: &mut Context<Self>) {
+    let Some(doc) = &mut self.doc else { return };
+    if doc.saving.is_some() {
+      doc.save_again = true;
+      return;
+    }
+    let Some(job) = doc.editor.store().and_then(Store::prepare_snapshot) else {
       return;
     };
-    if !store.needs_snapshot() {
-      return;
-    }
-    match store.write_snapshot() {
-      Ok(_) => self.flush_backoff.succeeded(),
-      Err(e) => {
-        self.status = format!("writing the snapshot cache: {e}");
-        self.flush_backoff.failed(Instant::now());
-      }
-    }
+    doc.saving = Some(cx.background_executor().spawn(async move { job.write() }));
+    let watch = self.watch;
+    cx.spawn(async move |this, cx| {
+      std::future::poll_fn(|waker| {
+        this
+          .update(cx, |this, cx| {
+            use std::task::Poll;
+            if this.watch != watch {
+              return Poll::Ready(());
+            }
+            let Some(doc) = &mut this.doc else {
+              return Poll::Ready(());
+            };
+            let Some(task) = &mut doc.saving else {
+              return Poll::Ready(());
+            };
+            let Poll::Ready(result) = std::pin::Pin::new(task).poll(waker) else {
+              return Poll::Pending;
+            };
+            doc.saving = None;
+            let again = std::mem::take(&mut doc.save_again);
+            match result {
+              Ok(saved) => {
+                if let Some(store) = doc.editor.store_mut() {
+                  store.finish_snapshot(saved);
+                }
+                this.flush_backoff.succeeded();
+                if again {
+                  this.flush_snapshot(cx);
+                }
+              }
+              Err(e) => {
+                this.status = format!("writing the snapshot cache: {e}");
+                this.flush_backoff.failed(Instant::now());
+              }
+            }
+            cx.notify();
+            Poll::Ready(())
+          })
+          .unwrap_or(std::task::Poll::Ready(()))
+      })
+      .await;
+    })
+    .detach();
   }
 
   /// Reads the pages before and after the selected one from the snapshot cache on the background executor, so
@@ -2145,7 +2219,12 @@ pub fn run(mut opts: Options) {
               if let Err(e) = this.save_doc() {
                 eprintln!("Text not saved on exit: {e}");
               }
-              std::future::ready(())
+              let doc = this.doc.take();
+              async move {
+                if let Some(mut doc) = doc {
+                  doc.finish_writes().await;
+                }
+              }
             })
             .detach();
             window.focus(&v.focus, cx);

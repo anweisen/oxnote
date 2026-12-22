@@ -182,9 +182,13 @@ impl Loads {
     self.started
   }
 
+  pub fn is_current(&self, id: u64) -> bool {
+    self.current.as_ref().is_some_and(|(c, _)| *c == id)
+  }
+
   /// The load tagged `id` finished: true if it is the newest one (apply it), false if it is stale (drop it).
   pub fn finish(&mut self, id: u64) -> bool {
-    if self.current.as_ref().is_some_and(|(c, _)| *c == id) {
+    if self.is_current(id) {
       self.current = None;
       return true;
     }

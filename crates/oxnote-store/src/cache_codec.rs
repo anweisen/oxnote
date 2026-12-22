@@ -216,7 +216,7 @@ fn tool_of(b: u8) -> Result<InkTool, CodecError> {
 pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<Vec<u8>, CodecError> {
   let mut w = Writer::new(PAGE_MAGIC);
   w.id(id.0);
-  let mut blocks: Vec<(&BlockId, &BlockState)> = data.blocks.iter().collect();
+  let mut blocks: Vec<_> = data.blocks.iter().collect();
   blocks.sort_unstable_by_key(|(b, _)| **b);
   w.len(blocks.len());
   for (bid, b) in blocks {

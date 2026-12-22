@@ -202,7 +202,7 @@ impl std::fmt::Debug for TextDoc {
 /// whole). Part of the state; equality is the blocks' content, so it never makes two states unequal by itself.
 #[derive(Clone, Debug, Default)]
 pub struct TextDocs {
-  docs: HashMap<BlockId, TextDoc>,
+  docs: HashMap<BlockId, Arc<TextDoc>>,
   generations: HashMap<BlockId, u32>,
 }
 
@@ -215,7 +215,7 @@ impl PartialEq for TextDocs {
 /// A block's text document and generation, moved with the block to another page.
 #[derive(Debug, Default)]
 pub(crate) struct BlockText {
-  doc: Option<TextDoc>,
+  doc: Option<Arc<TextDoc>>,
   generation: Option<u32>,
 }
 
@@ -254,8 +254,9 @@ impl TextDocs {
     let generation = *self.generations.entry(block).or_default();
     let doc = match self.docs.entry(block) {
       std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-      std::collections::hash_map::Entry::Vacant(e) => e.insert(TextDoc::base(block, generation, content)?),
+      std::collections::hash_map::Entry::Vacant(e) => e.insert(Arc::new(TextDoc::base(block, generation, content)?)),
     };
+    let doc = Arc::make_mut(doc);
     // yrs panics on some malformed updates (found by the garbage test); a log line from another device must not take
     // the app down, and a half-applied update must not stay. wasm32 cannot catch panics: there it aborts.
     let before = doc.encode();
@@ -351,7 +352,7 @@ impl TextDocs {
       .into_iter()
       .filter_map(|(b, s)| {
         let g = saved.generations.get(&b).copied().unwrap_or(0);
-        Some((b, TextDoc::decode(&crate::points::unbase64(&s)?, g)?))
+        Some((b, Arc::new(TextDoc::decode(&crate::points::unbase64(&s)?, g)?)))
       })
       .collect();
     Self {

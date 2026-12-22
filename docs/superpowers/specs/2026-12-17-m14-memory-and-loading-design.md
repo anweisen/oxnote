@@ -232,6 +232,10 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
       `v4/<device>/pages/<page_id>.<new_hash16>.bin`, writes `v4/<device>/blocks.<new_hash16>.bin`, then atomically
       `replace`s `v4/<device>/index.bin` LAST. Only AFTER `index.bin` commits does it remove superseded
       `pages/<page_id>.<old_hash16>.bin`, old `blocks.<old_hash16>.bin` and its own staged folder's files.
+    - Desktop idle and page switch saves (M14-6) capture the log position, metadata and dirty pages together.
+      The worker shares block payloads and text documents until edited, copies verified staged bytes and keeps the
+      previous generation of committed files available to the editor until the next save. A changed revision leaves
+      the live store dirty. The editor keeps its staged files until close or a synchronous snapshot.
     - Stale staged folders of every device (incl. the nil device of CLI reads) are removed at open and after each
       snapshot: those not named `<time>-<id>`, and those whose newest file (an empty folder: the folder itself) was
       not written or read for 7 days (`Storage::modified_secs`; where a storage has no file times, the start time in
@@ -241,7 +245,7 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
       `write_snapshot()`).
 - **Resident state vs LRU `PageCache` in `Store`:**
   - `Store` keeps `meta: MetaState` always resident (< 5 MiB even on P2) and `pages: PageCache` holding loaded
-    `PageData` (`blocks: HashMap<BlockId, BlockState>`, `texts: TextDocs`, `conflicts: PageConflicts`,
+    `PageData` (`blocks: HashMap<BlockId, Arc<BlockState>>`, `texts: TextDocs`, `conflicts: PageConflicts`,
     `stroke_ids: StrokeIds`, `dirty: bool`, `approx_bytes: usize`).
   - Default budget: `DEFAULT_PAGE_CACHE_BYTES = 32 * 1024 * 1024` (32 MiB), keeping at least the pinned active page
     (never evicted while pinned) plus 1-2 prefetched neighbours while total bytes fit. Hosts may also cap the number of

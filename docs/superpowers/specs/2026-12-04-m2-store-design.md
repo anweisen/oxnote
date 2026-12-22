@@ -233,8 +233,8 @@ Conflict rules, all following from replay order:
   ops the snapshot does not cover sort after its last key, apply them on top; otherwise replay everything.
 - Snapshots live in a **local cache outside the notebook folder**, never in it: in the folder, every device's copy
   would be synced to every other device (a full notebook-sized file per device, rewritten on every save). The caller
-  hands the store a second, optional `Storage` (`Store::open_with_cache`, `with_cache`); it holds `<device>.json`
-  files of one notebook. The own device's snapshot is preferred; any device's can be read. One is skipped with a
+  hands the store a second, optional `Storage` (`Store::open_with_cache`, `with_cache`); it holds `v4/<device>/`
+  directories for one notebook. The own device's snapshot is preferred; any device's can be read. One is skipped with a
   warning when unreadable, of another notebook or format, or when a segment it has read is now missing, shorter or
   differs in the last 256 bytes it read (hash kept per segment; a different copy of the same notebook, e.g. a backup
   next to the synced folder or the same `.one` imported again). Snapshots without these hashes are not used.
@@ -284,8 +284,8 @@ CLI: `oxnote import <onenote path> <dir.oxnote>`, and `info`, `convert`, `probe`
 id lives in `oxnote/device-id` under the platform config directory (`%APPDATA%`, `~/Library/Application Support`,
 `$XDG_CONFIG_HOME` or `~/.config`), created on first use, or `--device <uuid>`. The snapshot cache is
 `oxnote/snapshots/<notebook>/` under the platform cache directory (`%LOCALAPPDATA%`, `~/Library/Caches`,
-`$XDG_CACHE_HOME` or `~/.cache`): `import` writes a snapshot there, `info`, `convert` and `probe` read one (they never
-write); `--no-cache` does neither.
+`$XDG_CACHE_HOME` or `~/.cache`): `import` writes a snapshot there. Reading commands refresh the cache if no writer
+holds a lock and they can acquire theirs immediately. `--no-cache` skips reading and writing snapshots.
 
 ## Tests
 

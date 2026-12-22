@@ -1443,9 +1443,9 @@ fn edits_reach_the_snapshot_on_switch_replace_and_quit() {
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(read(), cold, "a stroke alone writes no snapshot");
   c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(json!({"cmd": "wait_idle"}));
   let switched = read();
   assert_ne!(switched, cold, "page switch");
-  c.ok(json!({"cmd": "wait_idle"}));
   c.ok(json!({"cmd": "page", "index": 2}));
   assert_eq!(read(), switched, "a clean switch writes nothing");
 
