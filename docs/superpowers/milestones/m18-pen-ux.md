@@ -178,3 +178,17 @@ canvas overlay pass of the child HWND, and the web viewer draws it on its canvas
 Verify: canvas tests for overlay geometry at several zoom levels and display scales. Desktop and web tests check
 that hover shows it and leave hides it. A visual check with the real pen on Windows looks for lag and the system
 cursor.
+
+### M18-4 Highlighter ink shows on pictures
+
+Status: in progress (found by M18-2, 2026-12-22).
+
+Problem: pictures are opaque and drawn over the page's highlighter layer, so highlighter ink on them is invisible.
+OneNote printouts are imported as pictures, which hides every highlight on an imported lecture page. M18-2 fixed the
+same for PDF pages.
+
+Expected: highlighter ink above a picture is multiplied over it, as on PDF pages; ink below it stays hidden, and shows
+through its transparent parts. Desktop, web, `oxnote render` and the exports agree.
+
+Verify: golden tests for ink above and below a picture, with transparency and beside a PDF page, a pixel check in the
+browser test, and the frame cost of a page with 100 printouts.
