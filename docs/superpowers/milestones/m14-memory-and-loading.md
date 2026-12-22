@@ -2,13 +2,15 @@
 
 Status: in progress. Goal: a large notebook uses memory like OneNote (about 300 MB with several notebooks open) without
 giving up render and input latency, open speed, or smooth scrolling, also very fast scrolling on huge pages.
+The 300 MB is an orientation, not a ceiling (user 2026-12-22): speed comes first, and each cache has a reason, a size that
+fits the machine and a time when it is freed.
 
 Spec: [2026-12-17-m14-memory-and-loading-design.md](../specs/2026-12-17-m14-memory-and-loading-design.md).
 Plan: [2026-12-17-m14-memory-and-loading.md](../plans/2026-12-17-m14-memory-and-loading.md).
 
 ### M14-1 Memory budget: load what is visible, keep what is cheap
 
-Status: done except memory, slightly over (Windows W1-W5, 2026-12-21, laptop, main `3737f4a`). P2 first open 7.0 s, warm 0.43 s; after a 105-page walk 424-516 MB private, 320-325 MB after 13 s idle (about 7 % over 300 MB; image cache 61 MB, PDF 15 MB, the rest outside the counters); P1 idle 310 MB. `latency_full` p95 about 17-18 ms. Open: the remaining 7 %. Cache follow-ups are in M14-6.
+Status: done, to be measured again after M19 (Windows W1-W5, 2026-12-21, laptop, main `3737f4a`). P2 first open 7.0 s, warm 0.43 s; after a 105-page walk 424-516 MB private, 320-325 MB after 13 s idle (about 7 % over 300 MB; image cache 61 MB, PDF 15 MB, the rest outside the counters); P1 idle 310 MB. `latency_full` p95 about 17-18 ms. Open: the remaining 7 %. Cache follow-ups are in M14-6.
 
 Report (user, Windows, 2026-12-05): opening the P2 notebook (one section, 105 pages, 464 assets) took the desktop app
 above 1 GB of RAM; OneNote stays around 300 MB with several notebooks open.

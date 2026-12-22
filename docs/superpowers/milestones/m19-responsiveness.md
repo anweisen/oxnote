@@ -14,6 +14,9 @@ Rules for every item, and for all later work on input, canvas and hosts:
 - What is on screen never gets worse while something better loads: the sharpest content at hand stays until its
   replacement is ready.
 - Content near the view is ready before it is scrolled into view, nearest first. Outdated work is dropped.
+- No change makes any frame rate or input delay worse (user 2026-12-22). Before and after numbers belong to every change.
+- Memory may be spent on speed where it pays off, never without need: budgets and worker counts fit the machine, and
+  caches are freed when they are of no use.
 - Each fix comes with a test or benchmark that fails without it, counting work (page redraws, bytes, jobs, time on the
   UI thread) where timing would be flaky.
 
