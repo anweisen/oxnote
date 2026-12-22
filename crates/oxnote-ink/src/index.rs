@@ -3,13 +3,75 @@
 //! on huge pages.
 
 use std::collections::{HashMap, HashSet};
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 
 use oxnote_core::{Point, Rect, Stroke};
 
 use crate::hit::capsule_hits;
 use crate::style::radius_at;
+
+/// Fast non-cryptographic hasher for internal spatial-grid cell coordinates and stroke keys (no external crates).
+#[derive(Clone, Copy, Debug, Default)]
+struct FastBuildHasher;
+
+struct FastHasher(u64);
+
+impl BuildHasher for FastBuildHasher {
+  type Hasher = FastHasher;
+  fn build_hasher(&self) -> FastHasher {
+    FastHasher(0)
+  }
+}
+
+impl Hasher for FastHasher {
+  #[inline]
+  fn finish(&self) -> u64 {
+    self.0
+  }
+
+  #[inline]
+  fn write(&mut self, bytes: &[u8]) {
+    let mut h = self.0;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+      let v = u64::from_ne_bytes(c);
+      h = (h.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    if !rem.is_empty() {
+      let mut tail = 0u64;
+      for &b in rem {
+        tail = (tail << 8) | u64::from(b);
+      }
+      h = (h.rotate_left(5) ^ tail).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    self.0 = h;
+  }
+
+  #[inline]
+  fn write_i32(&mut self, i: i32) {
+    self.0 = (self.0.rotate_left(5) ^ (i as u32 as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+
+  #[inline]
+  fn write_u32(&mut self, i: u32) {
+    self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+  }
+
+  #[inline]
+  fn write_u128(&mut self, i: u128) {
+    self.write_u64(i as u64);
+    self.write_u64((i >> 64) as u64);
+  }
+}
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 /// Cell edge in points: a few handwritten letters per cell, an eraser sample touches 1 to 4 cells.
 pub const CELL: f32 = 16.0;
@@ -40,11 +102,13 @@ impl<K> Entry<K> {
 pub struct StrokeIndex<K> {
   /// Flat arena of `[x, y, radius]` points for all indexed strokes.
   pts: Vec<[f32; 3]>,
-  cells: HashMap<(i32, i32), Vec<u32>>,
+  cells: FastMap<(i32, i32), Vec<u32>>,
   /// Slots of strokes too large to file.
   large: Vec<u32>,
   entries: Vec<Option<Entry<K>>>,
-  slots: HashMap<K, u32>,
+  slots: FastMap<K, u32>,
+  /// Recently removed `(slot, range)` pairs available for reuse so undo of an erase avoids growing `pts`.
+  free: Vec<(u32, Range<u32>)>,
   dead: usize,
   dead_pts: usize,
   segments: usize,
@@ -54,10 +118,11 @@ impl<K> Default for StrokeIndex<K> {
   fn default() -> Self {
     Self {
       pts: Vec::new(),
-      cells: HashMap::new(),
+      cells: FastMap::default(),
       large: Vec::new(),
       entries: Vec::new(),
-      slots: HashMap::new(),
+      slots: FastMap::default(),
+      free: Vec::new(),
       dead: 0,
       dead_pts: 0,
       segments: 0,
@@ -83,6 +148,49 @@ fn covered([x0, y0, x1, y1]: [f32; 4]) -> ((i32, i32, i32, i32), i64) {
   (r, (r.2 as i64 - r.0 as i64 + 1) * (r.3 as i64 - r.1 as i64 + 1))
 }
 
+fn fill_points(
+  dst: &mut [[f32; 3]],
+  stroke: &Stroke,
+  xy: &[[f32; 2]],
+  origin: Point,
+  variable: bool,
+  const_r: f32,
+) -> (Rect, f32) {
+  let (mut min_x, mut min_y, mut max_x, mut max_y) =
+    (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+  let mut reach: f32 = 0.0;
+  if variable {
+    for (i, (&[x, y], out)) in xy.iter().zip(dst.iter_mut()).enumerate() {
+      let px = x + origin.x;
+      let py = y + origin.y;
+      let r = radius_at(stroke.width, &stroke.points, i);
+      *out = [px, py, r];
+      reach = reach.max(r);
+      min_x = min_x.min(px);
+      min_y = min_y.min(py);
+      max_x = max_x.max(px);
+      max_y = max_y.max(py);
+    }
+  } else {
+    reach = const_r;
+    for (&[x, y], out) in xy.iter().zip(dst.iter_mut()) {
+      let px = x + origin.x;
+      let py = y + origin.y;
+      *out = [px, py, const_r];
+      min_x = min_x.min(px);
+      min_y = min_y.min(py);
+      max_x = max_x.max(px);
+      max_y = max_y.max(py);
+    }
+  }
+  let bounds = if xy.is_empty() {
+    Rect::default()
+  } else {
+    Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
+  };
+  (bounds, reach)
+}
+
 impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   pub fn new() -> Self {
     Self::default()
@@ -94,10 +202,11 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     let cap = iter.size_hint().0;
     let mut index = Self {
       pts: Vec::new(),
-      cells: HashMap::new(),
+      cells: FastMap::default(),
       large: Vec::new(),
       entries: Vec::with_capacity(cap),
-      slots: HashMap::with_capacity(cap),
+      slots: FastMap::with_capacity_and_hasher(cap, FastBuildHasher),
+      free: Vec::new(),
       dead: 0,
       dead_pts: 0,
       segments: 0,
@@ -137,22 +246,74 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
 
   /// Index `stroke` drawn at `origin` (its block's page position) under `key`, replacing an earlier one.
   pub fn insert(&mut self, key: K, stroke: &Stroke, origin: Point) {
-    self.remove(key);
-    let start = u32::try_from(self.pts.len()).expect("StrokeIndex point arena exceeds u32::MAX");
     let xy = stroke.points.xy();
-    self.pts.reserve(xy.len());
-    for (i, &[x, y]) in xy.iter().enumerate() {
-      self
-        .pts
-        .push([x + origin.x, y + origin.y, radius_at(stroke.width, &stroke.points, i)]);
+    let variable = stroke.has_variable_width();
+    let const_r = (stroke.width * 0.5).max(0.0);
+    // Moving or recolouring an existing stroke with the same point count updates its arena slice and slot in place,
+    // avoiding point-arena growth and dead-slot churn on large pages.
+    if let Some(&slot) = self.slots.get(&key)
+      && let Some(old) = self.entries[slot as usize].as_ref()
+      && old.range.len() == xy.len()
+    {
+      let range = old.range.clone();
+      let old_area = [
+        old.bounds.origin.x - old.reach,
+        old.bounds.origin.y - old.reach,
+        old.bounds.right() + old.reach,
+        old.bounds.bottom() + old.reach,
+      ];
+      let slice = &mut self.pts[range.start as usize..range.end as usize];
+      let (bounds, reach) = fill_points(slice, stroke, xy, origin, variable, const_r);
+      let new_area = [
+        bounds.origin.x - reach,
+        bounds.origin.y - reach,
+        bounds.right() + reach,
+        bounds.bottom() + reach,
+      ];
+      let entry = Entry {
+        key,
+        range,
+        bounds,
+        reach,
+      };
+      if covered(old_area) != covered(new_area) {
+        self.refile(slot, old_area, new_area);
+      }
+      self.entries[slot as usize] = Some(entry);
+      return;
     }
+    self.remove(key);
+    // Reuse a recently removed slot whose arena slice is large enough (e.g. undoing an erase) so `pts` never
+    // reallocates the whole 20 000-stroke arena on a single undo.
+    if let Some(pos) = self.free.iter().rposition(|(_, r)| r.len() >= xy.len()) {
+      let (slot, old_range) = self.free.swap_remove(pos);
+      let start = old_range.start;
+      let end = start + xy.len() as u32;
+      let range = start..end;
+      self.dead = self.dead.saturating_sub(1);
+      self.dead_pts = self.dead_pts.saturating_sub(xy.len());
+      let slice = &mut self.pts[start as usize..end as usize];
+      let (bounds, reach) = fill_points(slice, stroke, xy, origin, variable, const_r);
+      self.segments += segs(xy.len());
+      let entry = Entry {
+        key,
+        range,
+        bounds,
+        reach,
+      };
+      self.file(slot, &entry);
+      self.entries[slot as usize] = Some(entry);
+      self.slots.insert(key, slot);
+      return;
+    }
+    let start = u32::try_from(self.pts.len()).expect("StrokeIndex point arena exceeds u32::MAX");
+    self.pts.resize(self.pts.len() + xy.len(), [0.0; 3]);
     let end = u32::try_from(self.pts.len()).expect("StrokeIndex point arena exceeds u32::MAX");
     let range = start..end;
-    let slice = &self.pts[start as usize..end as usize];
-    let bounds = Rect::bounding(slice.iter().map(|p| Point::new(p[0], p[1]))).unwrap_or_default();
+    let slice = &mut self.pts[start as usize..end as usize];
+    let (bounds, reach) = fill_points(slice, stroke, xy, origin, variable, const_r);
     let slot = u32::try_from(self.entries.len()).expect("StrokeIndex entries exceed u32::MAX");
-    let reach = slice.iter().fold(0.0, |r: f32, p| r.max(p[2]));
-    self.segments += segs(slice.len());
+    self.segments += segs(xy.len());
     let entry = Entry {
       key,
       range,
@@ -162,6 +323,65 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     self.file(slot, &entry);
     self.entries.push(Some(entry));
     self.slots.insert(key, slot);
+  }
+
+  fn unfile(&mut self, slot: u32, area: [f32; 4]) {
+    let ((x0, y0, x1, y1), n) = covered(area);
+    if n > MAX_CELLS {
+      if let Some(i) = self.large.iter().position(|&s| s == slot) {
+        self.large.swap_remove(i);
+      }
+      return;
+    }
+    for cy in y0..=y1 {
+      for cx in x0..=x1 {
+        if let Some(list) = self.cells.get_mut(&(cx, cy))
+          && let Some(i) = list.iter().position(|&s| s == slot)
+        {
+          list.swap_remove(i);
+        }
+      }
+    }
+  }
+
+  fn refile(&mut self, slot: u32, old_area: [f32; 4], new_area: [f32; 4]) {
+    let ((ox0, oy0, ox1, oy1), on) = covered(old_area);
+    let ((nx0, ny0, nx1, ny1), nn) = covered(new_area);
+    let old_large = on > MAX_CELLS;
+    let new_large = nn > MAX_CELLS;
+    if old_large && new_large {
+      return;
+    }
+    if old_large {
+      if let Some(i) = self.large.iter().position(|&s| s == slot) {
+        self.large.swap_remove(i);
+      }
+    } else {
+      for cy in oy0..=oy1 {
+        for cx in ox0..=ox1 {
+          if !new_large && cx >= nx0 && cx <= nx1 && cy >= ny0 && cy <= ny1 {
+            continue;
+          }
+          if let Some(list) = self.cells.get_mut(&(cx, cy))
+            && let Some(i) = list.iter().position(|&s| s == slot)
+          {
+            list.swap_remove(i);
+          }
+        }
+      }
+    }
+    if new_large {
+      self.large.push(slot);
+    } else {
+      for cy in ny0..=ny1 {
+        for cx in nx0..=nx1 {
+          if !old_large && cx >= ox0 && cx <= ox1 && cy >= oy0 && cy <= oy1 {
+            continue;
+          }
+          self.cells.entry((cx, cy)).or_default().push(slot);
+        }
+      }
+    }
   }
 
   fn file(&mut self, slot: u32, e: &Entry<K>) {
@@ -188,6 +408,15 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       let n = e.range.len();
       self.segments -= segs(n);
       self.dead_pts += n;
+      // Unfile old cell references so reusing `slot` later leaves no stale cell entries.
+      let area = [
+        e.bounds.origin.x - e.reach,
+        e.bounds.origin.y - e.reach,
+        e.bounds.right() + e.reach,
+        e.bounds.bottom() + e.reach,
+      ];
+      self.unfile(slot, area);
+      self.free.push((slot, e.range));
     }
     self.dead += 1;
     let live_pts = self.pts.len() - self.dead_pts;
@@ -208,6 +437,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     self.cells.clear();
     self.large.clear();
     self.slots.clear();
+    self.free.clear();
     self.dead = 0;
     self.dead_pts = 0;
     for mut e in old_entries.into_iter().flatten() {
@@ -249,7 +479,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       self.entries.iter().flatten().for_each(look);
       return;
     }
-    let mut seen = HashSet::new();
+    let mut seen = FastSet::default();
     let filed = (y0..=y1)
       .flat_map(|cy| (x0..=x1).map(move |cx| (cx, cy)))
       .filter_map(|cell| self.cells.get(&cell))
@@ -467,5 +697,32 @@ mod tests {
     assert_eq!(idx.dead_pts, 0);
     assert_eq!(idx.entries.capacity(), 4);
     assert!(idx.slots.capacity() <= 8);
+  }
+
+  #[test]
+  fn replacing_existing_stroke_reuses_arena_in_place() {
+    let strokes: Vec<(u32, Stroke, Point)> = (0..200u32).map(|k| (k, make_stroke(k, 20), Point::ZERO)).collect();
+    let mut idx = StrokeIndex::from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
+    let pts_before = idx.pts.len();
+    let entries_before = idx.entries.len();
+    for (k, s, _) in strokes.iter().take(20) {
+      let mut moved = s.clone();
+      moved.points.translate(40.0, 25.0);
+      idx.insert(*k, &moved, Point::ZERO);
+    }
+    assert_eq!(idx.pts.len(), pts_before, "in-place update must not grow point arena");
+    assert_eq!(idx.entries.len(), entries_before, "in-place update must reuse slots");
+    assert_eq!(idx.dead, 0);
+    assert_eq!(idx.dead_pts, 0);
+    // Verify hit testing matches the moved positions, not the old ones
+    let moved_first = {
+      let mut m = strokes[0].1.clone();
+      m.points.translate(40.0, 25.0);
+      m
+    };
+    let p = moved_first.points.xy()[0];
+    assert!(idx.hit_point(Point::new(p[0], p[1]), 2.0).contains(&0));
+    let old_p = strokes[0].1.points.xy()[0];
+    assert!(!idx.hit_point(Point::new(old_p[0], old_p[1]), 1.0).contains(&0));
   }
 }

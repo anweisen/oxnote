@@ -9,14 +9,19 @@ mod change;
 mod editor;
 mod geom;
 mod hold;
+pub mod queue;
 pub mod route;
 pub mod settings;
 mod text;
 mod textbox;
 mod textline;
 
-pub use editor::{Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PdfInsert, PdfInserted, PdfReplacePlan, Tool};
+pub use editor::{
+  Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted, PdfReplacePlan, Tool,
+  UndoBatch,
+};
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
+pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand, run_editor_step};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{Presets, Settings, ToolSettings};
 pub use textbox::{Motion, TextCaret, TextPos};

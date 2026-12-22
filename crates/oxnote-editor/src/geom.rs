@@ -3,14 +3,20 @@
 
 use std::collections::HashMap;
 
-use oxnote_core::{Anchor, Block, BlockContent, BlockId, Point, Rect, TextItem};
+use oxnote_core::{Anchor, Block, BlockContent, BlockId, PdfPageRef, Point, Rect, TextItem};
 
 /// Page origin of every block: its position plus the origin of what it is anchored to (as the canvas resolves it).
 pub fn origins(blocks: &[&Block]) -> HashMap<BlockId, Point> {
   let by_id: HashMap<BlockId, &Block> = blocks.iter().map(|b| (b.id, *b)).collect();
-  let mut out = HashMap::new();
+  let mut pdf_pages: HashMap<PdfPageRef, &Block> = HashMap::new();
+  for &b in blocks {
+    if let BlockContent::PdfPage(p) = &b.content {
+      pdf_pages.entry(p.page).or_insert(b);
+    }
+  }
+  let mut out = HashMap::with_capacity(blocks.len());
   for b in blocks {
-    resolve(b, &by_id, blocks, &mut out, 0);
+    resolve(b, &by_id, &pdf_pages, &mut out, 0);
   }
   out
 }
@@ -18,7 +24,7 @@ pub fn origins(blocks: &[&Block]) -> HashMap<BlockId, Point> {
 fn resolve(
   block: &Block,
   by_id: &HashMap<BlockId, &Block>,
-  blocks: &[&Block],
+  pdf_pages: &HashMap<PdfPageRef, &Block>,
   out: &mut HashMap<BlockId, Point>,
   depth: usize,
 ) -> Point {
@@ -29,12 +35,9 @@ fn resolve(
     _ if depth > 32 => None,
     None => None,
     Some(Anchor::Block { block: id }) => by_id.get(&id).copied().filter(|b| b.id != block.id),
-    Some(Anchor::PdfPage { page: r }) => blocks
-      .iter()
-      .copied()
-      .find(|b| matches!(&b.content, BlockContent::PdfPage(p) if p.page == r) && b.id != block.id),
+    Some(Anchor::PdfPage { page: r }) => pdf_pages.get(&r).copied().filter(|b| b.id != block.id),
   };
-  let base = target.map_or(Point::ZERO, |t| resolve(t, by_id, blocks, out, depth + 1));
+  let base = target.map_or(Point::ZERO, |t| resolve(t, by_id, pdf_pages, out, depth + 1));
   let p = Point::new(base.x + block.position.x, base.y + block.position.y);
   out.insert(block.id, p);
   p

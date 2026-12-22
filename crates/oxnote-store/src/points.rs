@@ -62,18 +62,30 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 /// RFC 4648 base64url without padding: nothing in it needs escaping in JSON, file names or URLs.
 #[expect(
   clippy::indexing_slicing,
-  reason = "chunks(3) yields non-empty chunks and `& 63` stays inside the 64-byte alphabet"
+  reason = "as_chunks::<3> yields 3-byte arrays, rem is 1 or 2 bytes, and `& 63` stays inside the 64-byte alphabet"
 )]
 fn base64_encode(data: &[u8]) -> String {
-  let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-  for chunk in data.chunks(3) {
-    let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-    let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-    for i in 0..chunk.len() + 1 {
-      out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+  let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+  let (chunks, rem) = data.as_chunks::<3>();
+  for c in chunks {
+    let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+    out.extend_from_slice(&[
+      ALPHABET[(n >> 18) as usize & 63],
+      ALPHABET[(n >> 12) as usize & 63],
+      ALPHABET[(n >> 6) as usize & 63],
+      ALPHABET[n as usize & 63],
+    ]);
+  }
+  if !rem.is_empty() {
+    let n = (u32::from(rem[0]) << 16) | (u32::from(*rem.get(1).unwrap_or(&0)) << 8);
+    out.push(ALPHABET[(n >> 18) as usize & 63]);
+    out.push(ALPHABET[(n >> 12) as usize & 63]);
+    if rem.len() == 2 {
+      out.push(ALPHABET[(n >> 6) as usize & 63]);
     }
   }
-  out
+  // ALPHABET is pure ASCII, so UTF-8 conversion is infallible.
+  String::from_utf8(out).unwrap_or_default()
 }
 
 fn sextet(c: u8) -> Option<u32> {

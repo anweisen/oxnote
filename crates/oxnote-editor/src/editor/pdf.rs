@@ -293,35 +293,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.commit_stroke(changes, layer, origin, last, stroke)
   }
 
-  /// Applies a document change (undo/redo and the commands below). Documents cannot be deleted, so a change to
-  /// `None` leaves the document as it is.
-  pub(super) fn run_document(
-    &mut self,
-    id: DocumentId,
-    from: Option<PdfDocument>,
-    to: Option<PdfDocument>,
-    check: bool,
-    applied: &mut Vec<Change>,
-  ) -> Result<(), EditorError> {
-    let cur = self.document(id).cloned();
-    if check && cur != from {
-      return Ok(());
-    }
-    let Some(to) = to else { return Ok(()) };
-    if cur.as_ref() == Some(&to) {
-      return Ok(());
-    }
-    self.apply_ops(vec![Op::PutDocument { document: to.clone() }])?;
-    self.invalidate(true);
-    self.delta.reload = true;
-    applied.push(Change::Document {
-      id,
-      from: cur,
-      to: Some(to),
-    });
-    Ok(())
-  }
-
   /// Writes PDF bytes as an asset (once per content) and returns its id.
   fn put_pdf_asset(&mut self, bytes: &[u8], file_name: Option<&str>) -> Result<AssetId, EditorError> {
     let Source::Store(store) = &mut self.source else {

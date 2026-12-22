@@ -81,6 +81,7 @@ function draw(waited = 0) {
     throw e;
   }
   showCursor();
+  if (viewer.take_commands_ran()) afterEdit(false);
   if (worker) {
     sendLineRequests();
     sendTiles();
@@ -488,7 +489,7 @@ function penRow() {
 let tickTimer = null;
 let holdTimer = null;
 
-function afterEdit() {
+function afterEdit(requestDraw = true) {
   if (!viewer) return;
   // the eraser while the pen erases, else the selected tool
   const shown = viewer.shown_tool();
@@ -514,7 +515,7 @@ function afterEdit() {
     }, 100);
   }
   awaitHold();
-  redraw();
+  if (requestDraw) redraw();
 }
 
 // a stroke held still snaps to a shape, also when the pointer sends nothing; one timer, which looks again when due and
@@ -529,44 +530,69 @@ function awaitHold() {
   }, Math.ceil(due));
 }
 
-// shortcuts that work everywhere, also in an open text box (undo closes the box first)
+// shortcuts that work everywhere, also in an open text box (undo closes the box first); repeatable commands queue
+// until the next animation frame so bursts coalesce into one canvas update and one redraw
 function shortcut(e) {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
-  if (mod && key === "z") viewer[e.shiftKey ? "redo" : "undo"]();
-  else if (mod && key === "y") viewer.redo();
-  else if (mod && key === "s") save();
-  else return false;
-  e.preventDefault();
-  afterEdit();
-  return true;
+  if (mod && key === "z") {
+    if (e.shiftKey) viewer.queue_redo(e.repeat);
+    else viewer.queue_undo(e.repeat);
+    e.preventDefault();
+    redraw();
+    return true;
+  }
+  if (mod && key === "y") {
+    viewer.queue_redo(e.repeat);
+    e.preventDefault();
+    redraw();
+    return true;
+  }
+  if (mod && key === "0") {
+    viewer.queue_fit_width();
+    e.preventDefault();
+    redraw();
+    return true;
+  }
+  if (mod && key === "s") {
+    e.preventDefault();
+    if (!e.repeat) save();
+    return true;
+  }
+  return false;
 }
 
+let lastKeyRepeat = false;
+
 function textKey(e) {
+  lastKeyRepeat = e.repeat;
   if (!viewer || e.isComposing || shortcut(e)) return;
-  if (viewer.text_key(e.key, e.ctrlKey || e.metaKey, e.shiftKey)) {
+  if (viewer.queue_text_key(e.key, e.ctrlKey || e.metaKey, e.shiftKey, e.repeat)) {
     e.preventDefault();
-    afterEdit();
+    redraw();
   }
 }
 
-// the open text box: keys go to text_key, typed and IME-committed text to text_input, then the textarea is cleared
+// the open text box: keys go to queue_text_key, typed and IME-committed text to queue_text_input, then the textarea
+// is cleared
 function textInput() {
   const text = $("text-input");
   let composing = false;
-  const take = (s) => {
+  const take = (s, repeat = false) => {
     text.value = "";
-    if (s) viewer.text_input(s);
-    afterEdit();
+    if (s) {
+      viewer.queue_text_input(s, repeat);
+      redraw();
+    }
   };
   text.addEventListener("keydown", textKey);
   text.addEventListener("compositionstart", () => (composing = true));
   text.addEventListener("compositionend", (e) => {
     composing = false;
-    take(e.data);
+    take(e.data, false);
   });
   text.addEventListener("input", (e) => {
-    if (!composing && !e.isComposing) take(text.value);
+    if (!composing && !e.isComposing) take(text.value, lastKeyRepeat);
   });
   text.addEventListener("copy", (e) => {
     const s = viewer?.text_copy();
@@ -728,6 +754,7 @@ function input() {
   window.addEventListener("blur", () => {
     focused = false;
     unhover();
+    viewer?.cancel_all_key_repeats();
   });
   window.addEventListener("keydown", (e) => (e.key === "Control" || e.key === "Meta") && unhover(), true);
   stage.addEventListener("pointerdown", (e) => {
@@ -876,11 +903,13 @@ function input() {
       return;
     }
     if (shortcut(e)) return;
-    if (e.key === "Delete" || e.key === "Backspace") viewer.delete_selection();
-    else return;
-    e.preventDefault();
-    afterEdit();
+    if (e.key === "Delete" || e.key === "Backspace") {
+      viewer.queue_delete_selection(e.repeat);
+      e.preventDefault();
+      redraw();
+    }
   });
+  window.addEventListener("keyup", (e) => viewer?.cancel_key_repeats(e.key));
   textInput();
   $("pick-files").onchange = (e) => open(fromInput(e.target));
   $("fit").onclick = () => {

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId, TextContent,
+  AssetId, AssetSource, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId, StrokeId, TextContent,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -960,6 +960,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.state.block(id)
   }
 
+  /// A stroke of a block on a loaded page and the id of the stroke before it.
+  pub fn stroke_of(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &oxnote_core::Stroke)> {
+    self.state.stroke_of(block, id)
+  }
+
+  /// Builds the stroke lookup table for `block` if it is loaded and large enough to benefit.
+  pub fn ensure_stroke_index(&mut self, block: BlockId) {
+    self.state.ensure_stroke_index(block);
+  }
+
   /// The notebook as of all operations applied so far; pages not in memory are read from the cache one at a time.
   /// A page whose cache file cannot be read shows without blocks, with a warning; use [`Store::materialize`] where
   /// the notebook has to be complete.
@@ -1391,19 +1401,35 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// [`Store::apply`] directly after [`Store::prepare_edit`]: reads nothing before the first operation is written.
   pub fn apply_prepared(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
-    if self.failed.is_some() {
-      self.prepare_edit()?;
+    self.apply_prepared_counting(ops, now_ms).1
+  }
+
+  /// Like [`Store::apply_prepared`], and also returns how many leading ops were appended and applied before any I/O
+  /// failure (non-zero when a batch rolled over into a new log segment and a later segment append failed).
+  pub fn apply_prepared_counting(&mut self, ops: Vec<Op>, now_ms: i64) -> (usize, Result<(), StoreError>) {
+    if self.failed.is_some()
+      && let Err(e) = self.prepare_edit()
+    {
+      return (0, Err(e));
     }
-    self.may_append()?;
+    if let Err(e) = self.may_append() {
+      return (0, Err(e));
+    }
     let mut buf = Vec::new();
     let mut pending: Vec<NewOp> = Vec::new();
+    let mut applied_count = 0usize;
     let mut seen = self.new_frontier();
     for mut op in ops {
       op.canonicalize_ink();
       if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit {
-        self.flush(&mut buf, &mut pending, now_ms)?;
-        self.check_own_end()?;
-        self.may_append()?;
+        let flushed = pending.len();
+        if let Err(e) = self.flush(&mut buf, &mut pending, now_ms) {
+          return (applied_count, Err(e));
+        }
+        applied_count += flushed;
+        if let Err(e) = self.check_own_end().and_then(|()| self.may_append()) {
+          return (applied_count, Err(e));
+        }
         seen = self.new_frontier();
       }
       let key = OrderKey {
@@ -1418,8 +1444,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
         seen: seen.take(),
         op,
       };
-      let mut line = serde_json::to_vec(&env)?;
-      check_round_trip(&line, &env)?;
+      let mut line = match serde_json::to_vec(&env) {
+        Ok(l) => l,
+        Err(e) => return (applied_count, Err(e.into())),
+      };
+      if let Err(e) = check_round_trip(&line, &env) {
+        return (applied_count, Err(e));
+      }
       line.push(b'\n');
       buf.extend_from_slice(&line);
       pending.push(NewOp {
@@ -1429,7 +1460,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
         op: NewOpBody::Op(env.op),
       });
     }
-    self.flush(&mut buf, &mut pending, now_ms)
+    let flushed = pending.len();
+    match self.flush(&mut buf, &mut pending, now_ms) {
+      Ok(()) => (applied_count + flushed, Ok(())),
+      Err(e) => (applied_count, Err(e)),
+    }
   }
 
   fn may_append(&self) -> Result<(), StoreError> {
@@ -3098,14 +3133,11 @@ fn drop_id(installation: &mut dyn Installation, device: Uuid) {
 }
 
 /// serde_json writes non-finite floats as `null`, which would not read back; such ops are refused up front.
-fn check_round_trip(line: &[u8], env: &Envelope) -> Result<(), StoreError> {
-  if line.windows(4).any(|w| w == b"null") {
-    let back: Envelope = serde_json::from_slice(line).map_err(|e| StoreError::InvalidOp(e.to_string()))?;
-    if back != *env {
-      return Err(StoreError::InvalidOp(
-        "does not survive serialization (NaN or infinite number?)".into(),
-      ));
-    }
+fn check_round_trip(_line: &[u8], env: &Envelope) -> Result<(), StoreError> {
+  if env.op.has_non_finite() {
+    return Err(StoreError::InvalidOp(
+      "does not survive serialization (NaN or infinite number?)".into(),
+    ));
   }
   Ok(())
 }

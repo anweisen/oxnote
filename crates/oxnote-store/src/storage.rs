@@ -343,8 +343,15 @@ mod fs {
 
     fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
       let path = self.path(path)?;
-      Self::parent_dirs(&path)?;
-      OpenOptions::new().create(true).append(true).open(path)?.write_all(data)
+      let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+          Self::parent_dirs(&path)?;
+          OpenOptions::new().create(true).append(true).open(&path)?
+        }
+        Err(e) => return Err(e),
+      };
+      file.write_all(data)
     }
 
     fn sync(&self, path: &str) -> io::Result<()> {

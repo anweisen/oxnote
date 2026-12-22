@@ -2491,6 +2491,146 @@ fn a_dropped_selection_uploads_once() {
   assert!(render_to_rgba(d, q, &mut canvas, &v) == render_to_rgba(d, q, &mut expected, &v));
 }
 
+/// 199 Ctrl+Z repeats queued through `CommandQueue` + `Editor::undo_many_budget` produce one store append, one GPU
+/// upload, one page render, and the exact same pixels as a freshly prepared page.
+#[test]
+fn a_coalesced_undo_burst_uploads_and_renders_once() {
+  use oxnote_core::{Section, SectionEntry, SectionId};
+  use oxnote_editor::{CommandHost, CommandQueue, Editor, EditorError, Motion, UndoBatch};
+  use oxnote_store::{MemoryStorage, Store, into_ops};
+  use uuid::Uuid;
+
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+
+  let mut nb = Notebook::new("t");
+  let initial_page = page(vec![]);
+  let page_id = initial_page.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![initial_page],
+  }));
+  let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(1)).unwrap();
+  store.apply(into_ops(nb.clone()), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page_id).unwrap();
+  ed.take_delta();
+
+  let mut canvas = Canvas::new(d, q, wgpu::TextureFormat::Rgba8Unorm);
+  canvas.set_page(d, q, &ed.page().unwrap(), &nb, &MemoryAssetStore::new());
+  for i in 0..200 {
+    let y = 10.0 + i as f32 * 1.2;
+    ed.add_stroke(Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 1.5,
+      fit_to_curve: false,
+      points: vec![InkPoint::new(10.0, y), InkPoint::new(60.0, y)].into(),
+    })
+    .unwrap();
+  }
+  let add_delta = ed.take_delta();
+  canvas.update_strokes(
+    d,
+    q,
+    add_delta
+      .added_strokes
+      .iter()
+      .map(|(b, o, s)| StrokeChange::Add(*b, *o, s)),
+  );
+  assert_eq!(canvas.added_strokes(), 200);
+  let v = view((320, 260), 1.0, Point::ZERO);
+  let t = target(&gpu, (320, 260));
+  canvas.render(d, q, &t, &v);
+
+  struct TestHost<'a>(&'a mut Editor<MemoryStorage>);
+  impl CommandHost for TestHost<'_> {
+    fn refuse_paused(&mut self) -> bool {
+      false
+    }
+    fn undo_many(&mut self, count: usize, rem: &mut dyn FnMut() -> u64) -> Option<Result<UndoBatch, EditorError>> {
+      Some(self.0.undo_many_budget(count, rem))
+    }
+    fn redo_many(&mut self, count: usize, rem: &mut dyn FnMut() -> u64) -> Option<Result<UndoBatch, EditorError>> {
+      Some(self.0.redo_many_budget(count, rem))
+    }
+    fn delete_selection(&mut self) -> bool {
+      false
+    }
+    fn text_insert(&mut self, _: &str) -> bool {
+      false
+    }
+    fn text_enter(&mut self, _: usize) -> bool {
+      false
+    }
+    fn text_backspace(&mut self, _: usize) -> bool {
+      false
+    }
+    fn text_delete(&mut self, _: usize) -> bool {
+      false
+    }
+    fn text_move(&mut self, _: Motion, _: bool, _: usize) -> bool {
+      false
+    }
+    fn refresh_text_layout(&mut self) {}
+    fn text_vertical(&mut self, _: bool, _: bool) {}
+    fn text_toggle_bold(&mut self) -> bool {
+      false
+    }
+    fn text_toggle_italic(&mut self) -> bool {
+      false
+    }
+    fn text_blur(&mut self) -> bool {
+      false
+    }
+    fn fit_width(&mut self) {}
+    fn record_result(&mut self, res: Result<(), EditorError>) {
+      res.unwrap();
+    }
+  }
+
+  let mut cmd_queue = CommandQueue::new();
+  cmd_queue.push_undo_for(false, &ed);
+  for _ in 1..199 {
+    cmd_queue.push_undo_for(true, &ed);
+  }
+  assert_eq!(cmd_queue.len(), 1);
+
+  let ops_before = ed.store().unwrap().op_count();
+  let uploads_before = canvas.added_uploads();
+  let renders_before = canvas.page_renders();
+  let res = cmd_queue.flush(&mut TestHost(&mut ed), || u64::MAX);
+  assert!(res.touched_editor);
+  assert!(cmd_queue.is_empty());
+  assert_eq!(ed.store().unwrap().op_count() - ops_before, 1, "1 coalesced store op");
+
+  let delta = ed.take_delta();
+  assert!(delta.changed_blocks.is_empty());
+  assert_eq!(delta.removed_strokes.len(), 199);
+  canvas.update_strokes(
+    d,
+    q,
+    delta
+      .removed_strokes
+      .iter()
+      .map(|k| StrokeChange::Remove(*k))
+      .chain(delta.added_strokes.iter().map(|(b, o, s)| StrokeChange::Add(*b, *o, s))),
+  );
+  let actual_rgba = render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.added_uploads(), uploads_before + 1);
+  assert_eq!(canvas.page_renders(), renders_before + 1);
+  assert_eq!(canvas.added_strokes(), 1);
+
+  // Compare against a freshly prepared canvas of the final page
+  let mut fresh = Canvas::new(d, q, wgpu::TextureFormat::Rgba8Unorm);
+  fresh.set_page(d, q, &ed.page().unwrap(), &nb, &MemoryAssetStore::new());
+  let expected_rgba = render_to_rgba(d, q, &mut fresh, &v);
+  assert_eq!(actual_rgba, expected_rgba, "coalesced undo pixels match fresh prepare");
+}
+
 /// Dragged strokes draw from the lifted overlay at the drag offset: the same pixels as the page with those strokes
 /// moved, at every level of detail, and each move of the drag draws from the page cache.
 #[test]

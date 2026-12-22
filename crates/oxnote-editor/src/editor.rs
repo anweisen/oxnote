@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, NotebookIndex,
-  Page, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
+  Page, PageBackground, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
 };
 use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, Tip, WetStroke, lasso_selects,
@@ -18,8 +19,10 @@ use crate::geom;
 use crate::hold::{Finished, InkGesture};
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 
+mod batch;
 mod highlight;
 mod pdf;
+pub use batch::UndoBatch;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
 
 /// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to
@@ -132,6 +135,47 @@ struct PalmStep {
   selection: Vec<Item>,
 }
 
+/// Cheap snapshot of the open page for background preparation: shares stored blocks via `Arc` instead of cloning
+/// every stroke on the UI thread.
+pub struct PageSnapshot {
+  id: PageId,
+  title: String,
+  level: u8,
+  created_ms: Option<i64>,
+  modified_ms: Option<i64>,
+  author: Option<String>,
+  background: Option<PageBackground>,
+  blocks: Vec<PageSnapshotBlock>,
+}
+
+enum PageSnapshotBlock {
+  Shared(Arc<BlockState>),
+  Owned(Block),
+}
+
+impl PageSnapshot {
+  /// Materializes the full [`Page`] (intended for a worker thread).
+  pub fn into_page(self) -> Page {
+    Page {
+      id: self.id,
+      title: self.title,
+      level: self.level,
+      created_ms: self.created_ms,
+      modified_ms: self.modified_ms,
+      author: self.author,
+      background: self.background,
+      blocks: self
+        .blocks
+        .into_iter()
+        .map(|b| match b {
+          PageSnapshotBlock::Shared(s) => s.block.clone(),
+          PageSnapshotBlock::Owned(b) => b,
+        })
+        .collect(),
+    }
+  }
+}
+
 /// Blocks of the open page in drawing order with their page origins.
 struct PageCache {
   order: Vec<BlockId>,
@@ -175,6 +219,10 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   /// Times the store read any.
   reads: usize,
   delta: PageDelta,
+  /// Net stroke add/remove trackers for `delta` so multi-command frames (e.g. redo + undo) emit exact net deltas.
+  delta_added: HashMap<(BlockId, StrokeId), usize>,
+  delta_added_slots: Vec<Option<(BlockId, Point, Stroke)>>,
+  delta_removed: HashSet<(BlockId, StrokeId)>,
   bounds: HashMap<BlockId, Rect>,
   /// Text lines of PDF pages, for the highlighter.
   lines: highlight::LineCache,
@@ -225,6 +273,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       news: 0,
       reads: 0,
       delta: PageDelta::default(),
+      delta_added: HashMap::new(),
+      delta_added_slots: Vec::new(),
+      delta_removed: HashSet::new(),
       bounds: HashMap::new(),
       lines: Default::default(),
       selection_rect: None,
@@ -388,16 +439,50 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Writes `ops`, worked out after [`Editor::look`].
   fn apply_ops(&mut self, ops: Vec<Op>) -> Result<(), EditorError> {
+    self.apply_ops_counting(ops).1
+  }
+
+  fn apply_ops_counting(&mut self, ops: Vec<Op>) -> (usize, Result<(), EditorError>) {
     if ops.is_empty() {
-      return Ok(());
+      return (0, Ok(()));
     }
     let Source::Store(s) = &mut self.source else {
-      return Err(EditorError::ReadOnly);
+      return (0, Err(EditorError::ReadOnly));
     };
-    let applied = s.apply_prepared(ops, self.now);
+    let (written, applied) = s.apply_prepared_counting(ops, self.now);
     let n = s.take_news();
     self.take_in(n);
-    Ok(applied?)
+    (written, applied.map_err(Into::into))
+  }
+
+  pub(super) fn delta_remove_stroke(&mut self, block: BlockId, id: StrokeId) {
+    let key = (block, id);
+    if let Some(slot) = self.delta_added.remove(&key) {
+      self.delta_added_slots[slot] = None;
+      return;
+    }
+    if self.delta_removed.insert(key) {
+      self.delta.removed_strokes.push(key);
+    }
+  }
+
+  pub(super) fn delta_add_stroke(&mut self, block: BlockId, origin: Point, stroke: Stroke) {
+    let key = (block, stroke.id);
+    if let Some(&slot) = self.delta_added.get(&key) {
+      self.delta_added_slots[slot] = Some((block, origin, stroke));
+    } else {
+      let slot = self.delta_added_slots.len();
+      self.delta_added.insert(key, slot);
+      self.delta_added_slots.push(Some((block, origin, stroke)));
+    }
+  }
+
+  pub(super) fn delta_reload(&mut self) {
+    self.delta.reload = true;
+    self.delta.removed_strokes.clear();
+    self.delta_added.clear();
+    self.delta_added_slots.clear();
+    self.delta_removed.clear();
   }
 
   // ---- clock, page, tools
@@ -441,6 +526,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       reload: true,
       ..Default::default()
     };
+    self.delta_added.clear();
+    self.delta_added_slots.clear();
+    self.delta_removed.clear();
     Ok(())
   }
 
@@ -469,6 +557,43 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .filter(|(_, b)| !hidden.contains(b))
         .filter_map(|(_, b)| self.block(b))
         .collect(),
+    })
+  }
+
+  /// Like [`Editor::page`], sharing stored blocks via `Arc` so the UI thread does not clone thousands of strokes
+  /// before handing the page to a background [`oxnote_canvas::PagePreparer`].
+  pub fn page_snapshot(&self) -> Option<PageSnapshot> {
+    let id = self.page?;
+    let ps = self.meta().pages.get(&id)?;
+    let hidden = self.hidden_blocks(id);
+    let mut order = self.order(id);
+    if let Some(t) = self.text.as_ref().filter(|t| !t.stored && t.page == id) {
+      order.push((t.pos.as_str(), t.block));
+      order.sort_unstable();
+    }
+    let loaded_blocks = self.loaded_page(id).map(|p| &p.blocks);
+    let blocks = order
+      .into_iter()
+      .filter(|(_, b)| !hidden.contains(b))
+      .filter_map(|(_, b)| {
+        if self.text.as_ref().is_some_and(|t| t.block == b) {
+          return self.block(b).map(PageSnapshotBlock::Owned);
+        }
+        if let Some(shared) = loaded_blocks.and_then(|m| m.get(&b)) {
+          return Some(PageSnapshotBlock::Shared(Arc::clone(shared)));
+        }
+        self.block(b).map(PageSnapshotBlock::Owned)
+      })
+      .collect();
+    Some(PageSnapshot {
+      id,
+      title: ps.title.clone(),
+      level: ps.level,
+      created_ms: ps.created_ms,
+      modified_ms: ps.modified_ms,
+      author: ps.author.clone(),
+      background: ps.background.clone(),
+      blocks,
     })
   }
 
@@ -577,7 +702,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   pub fn take_delta(&mut self) -> PageDelta {
-    std::mem::take(&mut self.delta)
+    let mut delta = std::mem::take(&mut self.delta);
+    delta.added_strokes = self.delta_added_slots.drain(..).flatten().collect();
+    self.delta_added.clear();
+    self.delta_removed.clear();
+    delta
   }
 
   /// Read what other devices wrote; returns the number of new operations, also of those the store read by itself since
@@ -746,6 +875,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(stored.or(open).unwrap_or(Point::ZERO))
   }
 
+  /// Whether the open page currently has a built spatial hit index (for tests).
+  pub fn has_hit_index(&self) -> bool {
+    self.index.is_some()
+  }
+
   /// Builds what erasing and lasso selection look strokes up in, if the open page has none yet. Takes up to 0.1 s on a
   /// huge page: hosts call it when the user reaches for such a tool, so the first touch does not wait for it.
   pub fn prepare_hits(&mut self) -> Result<(), EditorError> {
@@ -788,13 +922,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     })
   }
 
-  /// A stroke and the id of the stroke before it in its block.
+  /// A stroke and the id of the stroke before it in its block (O(1) when the block's stroke index is built).
   fn stroke_of(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &Stroke)> {
-    let BlockContent::Ink(ink) = &self.loaded(block)?.block.content else {
-      return None;
-    };
-    let i = ink.strokes.iter().position(|s| s.id == id)?;
-    Some((i.checked_sub(1).map(|j| ink.strokes[j].id), &ink.strokes[i]))
+    match &self.source {
+      Source::Store(s) => s.stroke_of(block, id),
+      Source::ReadOnly { state, .. } => state.stroke_of(block, id),
+    }
+  }
+
+  fn ensure_stroke_index(&mut self, block: BlockId) {
+    match &mut self.source {
+      Source::Store(s) => s.ensure_stroke_index(block),
+      Source::ReadOnly { state, .. } => state.ensure_stroke_index(block),
+    }
   }
 
   /// Order key after the topmost block of the open page.
@@ -812,69 +952,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(self.block(id).map(|b| geom::estimate(&b, origin)))
   }
 
-  // ---- applying changes
-
-  /// Applies `changes` in order. With `check`, an item whose current state differs from the change's `from` (edited
-  /// elsewhere since) is left alone. Returns the changes as applied: with current `from`, new ids for recreated
-  /// blocks (a deleted id stays deleted), skipped ones left out.
-  fn run(&mut self, changes: Vec<Change>, check: bool) -> Result<Vec<Change>, EditorError> {
-    self.selection_rect = None;
-    let reads = self.reads;
-    let mut applied = Vec::new();
-    let mut remap = HashMap::new();
-    let mut changes = changes.into_iter().peekable();
-    while let Some(mut c) = changes.next() {
-      c.remap(&remap);
-      if !self.writing_text {
-        self.look()?;
-      }
-      match c {
-        Change::Block { id, page, from, mut to } => {
-          if !check && self.reads != reads && !self.keep_news(id, &from, &mut to)? {
-            continue;
-          }
-          self.run_block(id, page, from, to, check, &mut remap, &mut applied)?;
-        }
-        Change::Document { id, from, to } => self.run_document(id, from, to, check, &mut applied)?,
-        Change::Swap(changes) => {
-          let Some(Change::Stroke { block, .. }) = changes.first() else {
-            continue;
-          };
-          let (block, start) = (*block, applied.len());
-          self.load_block(block)?;
-          let changes = if check { self.swap(changes) } else { changes };
-          self.run_strokes(block, changes, check, &mut applied)?;
-          let done = applied.split_off(start);
-          if !done.is_empty() {
-            applied.push(Change::Swap(done));
-          }
-        }
-        Change::Stroke { block, .. } => {
-          let mut batch = vec![c];
-          while let Some(next) = changes.peek() {
-            let mut next = next.clone();
-            next.remap(&remap);
-            match next {
-              Change::Stroke { block: b, .. } if b == block => {
-                batch.push(next);
-                changes.next();
-              }
-              _ => break,
-            }
-          }
-          self.run_strokes(block, batch, check, &mut applied)?;
-        }
-      }
-    }
-    if !remap.is_empty() {
-      self.remap_all(&remap);
-    }
-    Ok(applied)
-  }
+  // ---- applying changes (see `editor/batch.rs`)
 
   /// The store read more since a change of a block was worked out: what the change leaves alone stays as it is now.
   /// False if the block is gone.
-  fn keep_news(&mut self, id: BlockId, from: &Option<Placed>, to: &mut Option<Placed>) -> Result<bool, EditorError> {
+  pub(super) fn keep_news(
+    &mut self,
+    id: BlockId,
+    from: &Option<Placed>,
+    to: &mut Option<Placed>,
+  ) -> Result<bool, EditorError> {
     let (Some(from), Some(to)) = (from, to) else {
       return Ok(true);
     };
@@ -891,277 +978,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     keep(&from.block.anchor, &mut to.block.anchor, cur.block.anchor);
     keep(&from.block.content, &mut to.block.content, cur.block.content);
     Ok(true)
-  }
-
-  /// What of a [`Change::Swap`] can still be done after changes elsewhere. The strokes that are there unchanged go, and
-  /// what replaces them comes once, also if some are gone. If one was changed it stays, or if all are gone nobody wants
-  /// them back: then nothing comes in their place.
-  fn swap(&self, mut changes: Vec<Change>) -> Vec<Change> {
-    let (mut there, mut gone, mut changed) = (0, 0, 0);
-    for c in &mut changes {
-      let Change::Stroke { block, id, from, .. } = c else {
-        continue;
-      };
-      if from.is_none() {
-        continue;
-      }
-      match self.stroke_of(*block, *id) {
-        Some((_, s)) if Some(s) == from.as_ref() => there += 1,
-        Some(_) => changed += 1,
-        None => {
-          gone += 1;
-          *from = None;
-        }
-      }
-    }
-    if changed > 0 || (there == 0 && gone > 0) {
-      for c in &mut changes {
-        if let Change::Stroke { to, .. } = c {
-          *to = None;
-        }
-      }
-    }
-    changes
-  }
-
-  #[allow(clippy::too_many_arguments)]
-  fn run_block(
-    &mut self,
-    id: BlockId,
-    page: PageId,
-    from: Option<Placed>,
-    to: Option<Placed>,
-    check: bool,
-    remap: &mut HashMap<BlockId, BlockId>,
-    applied: &mut Vec<Change>,
-  ) -> Result<(), EditorError> {
-    // the block's page may not be in memory (undo after switching pages): it has to be before reading and changing it
-    self.load_block(id)?;
-    self.load_page(page)?;
-    let cur = self.placed(id);
-    if check && cur != from {
-      return Ok(());
-    }
-    let (op, id, to) = match (&cur, to) {
-      (None, None) => return Ok(()),
-      (Some(_), None) => (vec![Op::DeleteBlock { id }], id, None),
-      (None, Some(mut t)) => {
-        let new = match self.meta().deleted.contains(&id.0) {
-          true => BlockId::new(),
-          false => id,
-        };
-        if new != id {
-          remap.insert(id, new);
-        }
-        t.block.id = new;
-        let op = Op::CreateBlock {
-          page,
-          pos: t.pos.clone(),
-          block: t.block.clone(),
-        };
-        (vec![op], new, Some(t))
-      }
-      (Some(c), Some(mut t)) => {
-        t.block.id = id;
-        let (cb, tb) = (&c.block, &t.block);
-        // text changes merge per character with other devices' typing where the text allows it (M6)
-        let text = match (&cb.content, &tb.content, &mut self.source) {
-          (BlockContent::Text(_), BlockContent::Text(new), Source::Store(store)) if cb.content != tb.content => {
-            match self.text.as_ref().and_then(|t| t.base.as_ref()) {
-              Some(base) if self.writing_text => store.text_update_from(id, base, new)?,
-              _ => store.text_update(id, new)?.into_iter().collect(),
-            }
-          }
-          _ => Vec::new(),
-        };
-        let op = Op::UpdateBlock {
-          id,
-          position: (cb.position != tb.position).then_some(tb.position),
-          size: (cb.size != tb.size).then_some(tb.size),
-          anchor: (cb.anchor != tb.anchor).then_some(tb.anchor),
-          pos: (c.pos != t.pos).then(|| t.pos.clone()),
-          content: (cb.content != tb.content && text.is_empty()).then(|| tb.content.clone()),
-        };
-        let only_text = matches!(
-          &op,
-          Op::UpdateBlock {
-            position: None,
-            size: None,
-            anchor: None,
-            pos: None,
-            content: None,
-            ..
-          }
-        );
-        let mut ops = text;
-        if ops.is_empty() || !only_text {
-          ops.insert(0, op);
-        }
-        (ops, id, Some(t))
-      }
-    };
-    let updates = op.iter().filter(|_| self.writing_text).filter_map(|op| match op {
-      Op::TextUpdate { update, .. } => Some(update.clone()),
-      _ => None,
-    });
-    let updates = updates.collect();
-    // release our Arc to the store's TextDoc so apply mutates it in place; the error path recovers it if needed
-    if self.writing_text
-      && op.len() == 1
-      && self.text.as_ref().is_some_and(|t| {
-        t.base.as_ref().is_some_and(|b| {
-          cur.as_ref().is_some_and(|c| match &c.block.content {
-            BlockContent::Text(now) => b.content == *now && self.store().is_some_and(|s| s.same_text_base(id, b)),
-            _ => false,
-          })
-        })
-      })
-      && let Some(t) = &mut self.text
-    {
-      t.base = None;
-    }
-    if let Err(e) = self.apply_ops(op) {
-      if self.writing_text {
-        self.failed_text = Some(FailedText {
-          change: Change::Block {
-            id,
-            page,
-            from: cur,
-            to,
-          },
-          updates,
-        });
-      }
-      return Err(e);
-    }
-    let to = match to {
-      Some(_) => match self.placed(id) {
-        Some(to) => Some(to),
-        // deleted elsewhere, which writing it read
-        None => return Ok(()),
-      },
-      None => None,
-    };
-    let is_ink = |p: &Option<Placed>| matches!(p, Some(p) if matches!(p.block.content, BlockContent::Ink(_)));
-    let moved = match (&cur, &to) {
-      (Some(a), Some(b)) => a.block.position != b.block.position || a.block.anchor != b.block.anchor,
-      _ => true,
-    };
-    self.invalidate(is_ink(&cur) || is_ink(&to) || moved);
-    self.bounds.remove(&id);
-    if Some(page) == self.page {
-      self.delta.changed_blocks.push(id);
-    }
-    applied.push(Change::Block {
-      id,
-      page,
-      from: cur,
-      to,
-    });
-    Ok(())
-  }
-
-  fn run_strokes(
-    &mut self,
-    block: BlockId,
-    batch: Vec<Change>,
-    check: bool,
-    applied: &mut Vec<Change>,
-  ) -> Result<(), EditorError> {
-    self.load_block(block)?;
-    let there = self.loaded(block).is_some();
-    let mut ops: Vec<Op> = Vec::new();
-    let mut done = Vec::new();
-    for c in batch {
-      let Change::Stroke {
-        id, from, to, anchor, ..
-      } = c
-      else {
-        unreachable!("batches hold strokes only")
-      };
-      let cur = self.stroke_of(block, id).map(|(_, s)| s.clone());
-      if check && cur != from {
-        continue;
-      }
-      if !there && !check && from.is_none() {
-        return Err(EditorError::NoSuchBlock(block));
-      }
-      match (&cur, &to) {
-        (None, None) => continue,
-        // the block or the stroke was deleted elsewhere
-        (None, Some(_)) if !there || (from.is_some() && !check) => continue,
-        (Some(_), None) => match ops.last_mut() {
-          Some(Op::RemoveStrokes { ids, .. }) => ids.push(id),
-          _ => ops.push(Op::RemoveStrokes { block, ids: vec![id] }),
-        },
-        (Some(_), Some(t)) => match ops.last_mut() {
-          Some(Op::AddStrokes {
-            strokes, after: None, ..
-          }) => strokes.push(t.clone()),
-          _ => ops.push(Op::AddStrokes {
-            block,
-            strokes: vec![t.clone()],
-            after: None,
-            revive: false,
-          }),
-        },
-        (None, Some(t)) => match ops.last_mut() {
-          // a run of strokes going back after the same neighbour comes in reverse (inverse of a batch removal)
-          Some(Op::AddStrokes {
-            strokes,
-            after: Some(a),
-            ..
-          }) if *a == anchor => strokes.insert(0, t.clone()),
-          Some(Op::AddStrokes {
-            strokes,
-            after: Some(_),
-            ..
-          }) if strokes.last().map(|s| s.id) == anchor => strokes.push(t.clone()),
-          // new strokes, and removed ones coming back (undo, redo)
-          _ => ops.push(Op::AddStrokes {
-            block,
-            strokes: vec![t.clone()],
-            after: Some(anchor),
-            revive: true,
-          }),
-        },
-      }
-      done.push((id, cur, to, anchor));
-    }
-    if done.is_empty() {
-      return Ok(());
-    }
-    self.apply_ops(ops)?;
-    let page = self.loaded(block).map(|b| b.page);
-    let origin = if page.is_some() && page == self.page {
-      Some(self.origin(block)?)
-    } else {
-      None
-    };
-    for (id, from, to, anchor) in done {
-      if let Some(origin) = origin {
-        if from.is_some() {
-          self.delta.removed_strokes.push((block, id));
-        }
-        if let Some(t) = &to {
-          self.delta.added_strokes.push((block, origin, t.clone()));
-        }
-        if let Some(index) = &mut self.index {
-          index.remove((block, id));
-          if let Some(t) = &to {
-            index.insert((block, id), t, origin);
-          }
-        }
-      }
-      applied.push(Change::Stroke {
-        block,
-        id,
-        from,
-        to,
-        anchor,
-      });
-    }
-    Ok(())
   }
 
   fn remap_all(&mut self, map: &HashMap<BlockId, BlockId>) {
@@ -1274,10 +1090,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Leaves out of the delta what was added and is gone again: a snapped stroke goes back to the drawn one on its way
   /// out.
   fn drop_gone_strokes(&mut self) {
-    let added = std::mem::take(&mut self.delta.added_strokes);
-    self.delta.added_strokes = (added.into_iter())
-      .filter(|(b, _, s)| self.stroke_of(*b, s.id).is_some())
-      .collect();
+    let mut i = 0;
+    while i < self.delta_added_slots.len() {
+      let drop_it = self.delta_added_slots[i]
+        .as_ref()
+        .is_some_and(|(b, _, s)| self.stroke_of(*b, s.id).is_none());
+      if drop_it && let Some((b, _, s)) = self.delta_added_slots[i].take() {
+        self.delta_added.remove(&(b, s.id));
+      }
+      i += 1;
+    }
   }
 
   // ---- undo
@@ -1290,6 +1112,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     !self.redo.is_empty()
   }
 
+  /// Number of recorded steps currently on the undo stack (excluding any uncommitted open text box).
+  pub fn undo_len(&self) -> usize {
+    self.undo.len()
+  }
+
+  /// Number of recorded steps currently on the redo stack.
+  pub fn redo_len(&self) -> usize {
+    self.redo.len()
+  }
+
   /// Reverts the latest step of this session (pending text is written and closed first). Items changed by another
   /// device since are left as they are. Returns whether anything changed.
   pub fn undo(&mut self) -> Result<bool, EditorError> {
@@ -1298,29 +1130,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   pub fn redo(&mut self) -> Result<bool, EditorError> {
     self.step(false)
-  }
-
-  fn step(&mut self, undo: bool) -> Result<bool, EditorError> {
-    self.writable()?;
-    self.text_blur()?;
-    self.pointer_cancel()?;
-    self.forget_palm();
-    let group = match undo {
-      true => self.undo.pop(),
-      false => self.redo.pop(),
-    };
-    let Some(group) = group else { return Ok(false) };
-    let applied = self.run(inverse(&group), true)?;
-    let changed = !applied.is_empty();
-    if changed {
-      match undo {
-        true => self.redo.push(applied),
-        false => self.undo.push(applied),
-      }
-    }
-    self.prune_selection();
-    self.trim()?;
-    Ok(changed)
   }
 
   // ---- pointer
@@ -1737,8 +1546,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn prune_selection(&mut self) {
     self.selection_rect = None;
+    if self.selection.is_empty() {
+      return;
+    }
     let items = std::mem::take(&mut self.selection);
     let before = items.len();
+    for item in &items {
+      if let Item::Stroke(b, _) = *item {
+        self.ensure_stroke_index(b);
+      }
+    }
     self.selection = items
       .into_iter()
       .filter(|i| match *i {
@@ -1913,7 +1730,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       })
       .collect();
     let mut changes = Vec::new();
-    for item in self.selection.clone() {
+    let selection = self.selection.clone();
+    for item in &selection {
+      if let Item::Stroke(b, _) = *item {
+        self.ensure_stroke_index(b);
+      }
+    }
+    for item in selection {
       match item {
         Item::Block(b) => {
           let Some(cur) = self.placed(b) else { continue };

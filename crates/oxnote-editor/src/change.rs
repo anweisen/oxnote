@@ -40,8 +40,8 @@ pub enum Change {
 }
 
 impl Change {
-  pub fn inverse(&self) -> Change {
-    match self.clone() {
+  pub fn into_inverse(self) -> Change {
+    match self {
       Change::Block { id, page, from, to } => Change::Block {
         id,
         page,
@@ -61,9 +61,13 @@ impl Change {
         to: from,
         anchor,
       },
-      Change::Swap(changes) => Change::Swap(inverse(&changes)),
+      Change::Swap(changes) => Change::Swap(into_inverse_group(changes)),
       Change::Document { id, from, to } => Change::Document { id, from: to, to: from },
     }
+  }
+
+  pub fn inverse(&self) -> Change {
+    self.clone().into_inverse()
   }
 
   pub fn remap(&mut self, map: &HashMap<BlockId, BlockId>) {
@@ -92,4 +96,9 @@ impl Change {
 /// The inverse of a whole step: inverse changes in reverse order.
 pub fn inverse(group: &[Change]) -> Vec<Change> {
   group.iter().rev().map(Change::inverse).collect()
+}
+
+/// Consuming version of [`inverse`], avoiding deep clones of strokes and blocks.
+pub fn into_inverse_group(group: Vec<Change>) -> Vec<Change> {
+  group.into_iter().rev().map(Change::into_inverse).collect()
 }

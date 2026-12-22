@@ -1,3 +1,5 @@
+use std::sync::{Arc, LazyLock};
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::geom::{Color, Point, Rect};
@@ -60,7 +62,13 @@ impl Stroke {
 
   /// Whether any channel can change the nominal width, including unresolved legacy pressure.
   pub fn has_variable_width(&self) -> bool {
-    self.points.extras.as_ref().is_some_and(|e| e.width_factor.is_some()) || self.has_pressure()
+    self
+      .points
+      .inner
+      .extras
+      .as_ref()
+      .is_some_and(|e| e.width_factor.is_some())
+      || self.has_pressure()
   }
 
   pub fn has_pressure(&self) -> bool {
@@ -95,18 +103,43 @@ impl StrokeExtras {
   }
 }
 
-/// Compact SoA storage for a stroke's sample points.
-///
-/// Coordinates use 8 B/pt and canonical pressure adds 2 B/pt. Resolved widths, tilt, azimuth, time and off-grid
-/// pressures each use an optional vector in a boxed `extras` struct that stays absent when unused.
-///
-/// Invariant: `pressure` and `extras.exact_pressure` are mutually exclusive (at most one is `Some`), and every
-/// present channel vector has length `xy.len()`.
 #[derive(Clone, Debug, Default)]
-pub struct StrokePoints {
+struct StrokePointsInner {
   xy: Vec<[f32; 2]>,
   pressure: Option<Vec<u16>>,
   extras: Option<Box<StrokeExtras>>,
+  /// True once `canonicalize()` has run and no mutation has occurred since.
+  canonical: bool,
+}
+
+static EMPTY_POINTS: LazyLock<Arc<StrokePointsInner>> = LazyLock::new(|| {
+  Arc::new(StrokePointsInner {
+    xy: Vec::new(),
+    pressure: None,
+    extras: None,
+    canonical: true,
+  })
+});
+
+/// Compact copy-on-write SoA storage for a stroke's sample points.
+///
+/// Coordinates use 8 B/pt and canonical pressure adds 2 B/pt. Resolved widths, tilt, azimuth, time and off-grid
+/// pressures each use an optional vector in a boxed `extras` struct that stays absent when unused. Sharing via `Arc`
+/// makes cloning a stroke (for undo history, page snapshots and canvas deltas) O(1).
+///
+/// Invariant: `pressure` and `extras.exact_pressure` are mutually exclusive (at most one is `Some`), and every
+/// present channel vector has length `xy.len()`.
+#[derive(Clone, Debug)]
+pub struct StrokePoints {
+  inner: Arc<StrokePointsInner>,
+}
+
+impl Default for StrokePoints {
+  fn default() -> Self {
+    Self {
+      inner: Arc::clone(&EMPTY_POINTS),
+    }
+  }
 }
 
 fn packed_pressure_at(pressure: Option<&[u16]>, i: usize) -> Option<f32> {
@@ -135,28 +168,41 @@ impl StrokePoints {
   }
 
   pub fn with_capacity(capacity: usize) -> Self {
+    if capacity == 0 {
+      return Self::default();
+    }
     Self {
-      xy: Vec::with_capacity(capacity),
-      pressure: None,
-      extras: None,
+      inner: Arc::new(StrokePointsInner {
+        xy: Vec::with_capacity(capacity),
+        pressure: None,
+        extras: None,
+        canonical: false,
+      }),
     }
   }
 
+  fn make_mut(&mut self) -> &mut StrokePointsInner {
+    let inner = Arc::make_mut(&mut self.inner);
+    inner.canonical = false;
+    inner
+  }
+
   pub fn len(&self) -> usize {
-    self.xy.len()
+    self.inner.xy.len()
   }
 
   pub fn is_empty(&self) -> bool {
-    self.xy.is_empty()
+    self.inner.xy.is_empty()
   }
 
   pub fn xy(&self) -> &[[f32; 2]] {
-    &self.xy
+    &self.inner.xy
   }
 
   /// Drawn diameter relative to stroke width, without reading unrelated channels.
   pub fn factor_at(&self, i: usize) -> f32 {
     self
+      .inner
       .extras
       .as_ref()
       .and_then(|e| e.width_factor.as_ref())
@@ -165,29 +211,31 @@ impl StrokePoints {
   }
 
   pub fn pressure_at(&self, i: usize) -> Option<f32> {
-    if let Some(ep) = self.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
+    if let Some(ep) = self.inner.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
       return ep.get(i).copied().flatten();
     }
-    packed_pressure_at(self.pressure.as_deref(), i)
+    packed_pressure_at(self.inner.pressure.as_deref(), i)
   }
 
   pub fn has_pressure(&self) -> bool {
-    if let Some(ep) = self.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
+    if let Some(ep) = self.inner.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
       return ep.iter().any(Option::is_some);
     }
     self
+      .inner
       .pressure
       .as_ref()
       .is_some_and(|pr| pr.iter().any(|&q| q != PRESSURE_NONE))
   }
 
   pub fn get(&self, i: usize) -> Option<InkPoint> {
-    let &[x, y] = self.xy.get(i)?;
-    let (pressure, tilt, azimuth, t_ms) = match &self.extras {
+    let inner = &self.inner;
+    let &[x, y] = inner.xy.get(i)?;
+    let (pressure, tilt, azimuth, t_ms) = match &inner.extras {
       Some(ex) => (
         match &ex.exact_pressure {
           Some(ep) => ep.get(i).copied().flatten(),
-          None => self
+          None => inner
             .pressure
             .as_ref()
             .and_then(|pr| pr.get(i).copied())
@@ -199,7 +247,7 @@ impl StrokePoints {
         ex.t_ms.as_ref().and_then(|v| v.get(i).copied().flatten()),
       ),
       None => (
-        self
+        inner
           .pressure
           .as_ref()
           .and_then(|pr| pr.get(i).copied())
@@ -214,7 +262,7 @@ impl StrokePoints {
       x,
       y,
       pressure,
-      width_factor: self
+      width_factor: inner
         .extras
         .as_ref()
         .and_then(|e| e.width_factor.as_ref())
@@ -237,15 +285,241 @@ impl StrokePoints {
     StrokePointsIter {
       points: self,
       front: 0,
-      back: self.xy.len(),
+      back: self.inner.xy.len(),
     }
   }
 
   pub fn push(&mut self, mut p: InkPoint) {
     p.elide_default_factor();
-    self.push_channels(p);
+    self.make_mut().push_channels(p);
   }
 
+  pub fn set(&mut self, i: usize, mut p: InkPoint) {
+    p.elide_default_factor();
+    let inner = self.make_mut();
+    assert!(i < inner.xy.len(), "index {i} out of bounds for len {}", inner.xy.len());
+    let len = inner.xy.len();
+    inner.xy[i] = [p.x, p.y];
+
+    // pressure
+    if let Some(ep) = inner.extras.as_mut().and_then(|e| e.exact_pressure.as_mut()) {
+      ep[i] = p.pressure;
+    } else if let Some(pr) = &mut inner.pressure {
+      match p.pressure {
+        None => pr[i] = PRESSURE_NONE,
+        Some(v) => match exact_quant_pressure(v) {
+          Some(q) => pr[i] = q,
+          None => {
+            let mut ep: Vec<Option<f32>> = pr
+              .iter()
+              .map(|&q| (q != PRESSURE_NONE).then(|| quant::pressure_value(i64::from(q))))
+              .collect();
+            ep[i] = Some(v);
+            inner.pressure = None;
+            inner.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
+          }
+        },
+      }
+    } else if let Some(v) = p.pressure {
+      match exact_quant_pressure(v) {
+        Some(q) => {
+          let mut pr = vec![PRESSURE_NONE; len];
+          pr[i] = q;
+          inner.pressure = Some(pr);
+        }
+        None => {
+          let mut ep = vec![None; len];
+          ep[i] = Some(v);
+          inner.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
+        }
+      }
+    }
+
+    if inner.extras.is_some() || p.width_factor.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some()
+    {
+      let ex = inner.extras.get_or_insert_with(Default::default);
+      let removing = p.width_factor.is_none() && ex.width_factor.as_ref().is_some_and(|v| v[i].is_some());
+      set_opt(&mut ex.width_factor, i, p.width_factor, len);
+      if removing && ex.width_factor.as_ref().is_some_and(|v| v.iter().all(Option::is_none)) {
+        ex.width_factor = None;
+      }
+      set_opt(&mut ex.tilt, i, p.tilt, len);
+      set_opt(&mut ex.azimuth, i, p.azimuth, len);
+      set_opt(&mut ex.t_ms, i, p.t_ms, len);
+      if ex.is_empty() {
+        inner.extras = None;
+      }
+    }
+  }
+
+  pub fn truncate(&mut self, len: usize) {
+    if len == 0 {
+      self.clear();
+      return;
+    }
+    if len >= self.inner.xy.len() {
+      return;
+    }
+    let inner = self.make_mut();
+    inner.xy.truncate(len);
+    if let Some(pr) = &mut inner.pressure {
+      pr.truncate(len);
+    }
+    if let Some(ex) = &mut inner.extras {
+      if let Some(v) = &mut ex.exact_pressure {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.width_factor {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.tilt {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.azimuth {
+        v.truncate(len);
+      }
+      if let Some(v) = &mut ex.t_ms {
+        v.truncate(len);
+      }
+    }
+  }
+
+  pub fn clear(&mut self) {
+    if self.inner.xy.is_empty() && self.inner.pressure.is_none() && self.inner.extras.is_none() {
+      return;
+    }
+    if Arc::strong_count(&self.inner) == 1 {
+      let inner = Arc::make_mut(&mut self.inner);
+      inner.xy.clear();
+      inner.pressure = None;
+      inner.extras = None;
+      inner.canonical = false;
+    } else {
+      self.inner = Arc::clone(&EMPTY_POINTS);
+    }
+  }
+
+  pub fn translate(&mut self, dx: f32, dy: f32) {
+    if self.inner.xy.is_empty() || (dx == 0.0 && dy == 0.0) {
+      return;
+    }
+    let inner = self.make_mut();
+    for xy in &mut inner.xy {
+      xy[0] += dx;
+      xy[1] += dy;
+    }
+  }
+
+  pub fn canonicalize(&mut self) {
+    if self.inner.canonical {
+      return;
+    }
+    let inner = Arc::make_mut(&mut self.inner);
+    for xy in &mut inner.xy {
+      xy[0] = quant::coord_value(quant::coord(xy[0]));
+      xy[1] = quant::coord_value(quant::coord(xy[1]));
+    }
+    if let Some(ex) = &mut inner.extras {
+      if let Some(ep) = ex.exact_pressure.take() {
+        if ep.iter().any(Option::is_some) {
+          let pr: Vec<u16> = ep
+            .into_iter()
+            .map(|p| p.map_or(PRESSURE_NONE, |v| quant::pressure(v) as u16))
+            .collect();
+          inner.pressure = Some(pr);
+        } else {
+          inner.pressure = None;
+        }
+      }
+      if let Some(v) = &mut ex.width_factor {
+        for (i, factor) in v.iter_mut().enumerate() {
+          if let Some(f) = factor {
+            let pressure = packed_pressure_at(inner.pressure.as_deref(), i);
+            let value = quant::factor_value(quant::factor(*f));
+            *factor = (value != legacy_factor(pressure)).then_some(value);
+          }
+        }
+        if v.iter().all(Option::is_none) {
+          ex.width_factor = None;
+        }
+      }
+      if let Some(tilt) = &mut ex.tilt {
+        if tilt.iter().any(Option::is_some) {
+          for t in tilt.iter_mut().flatten() {
+            *t = quant::angle_value(quant::tilt(*t));
+          }
+        } else {
+          ex.tilt = None;
+        }
+      }
+      if let Some(az) = &mut ex.azimuth {
+        if az.iter().any(Option::is_some) {
+          for a in az.iter_mut().flatten() {
+            *a = quant::angle_value(quant::azimuth(*a));
+          }
+        } else {
+          ex.azimuth = None;
+        }
+      }
+      if let Some(t_ms) = &ex.t_ms
+        && t_ms.iter().all(Option::is_none)
+      {
+        ex.t_ms = None;
+      }
+      if ex.is_empty() {
+        inner.extras = None;
+      }
+    }
+    if let Some(pr) = &inner.pressure
+      && pr.iter().all(|&q| q == PRESSURE_NONE)
+    {
+      inner.pressure = None;
+    }
+    inner.shrink_to_fit();
+    inner.canonical = true;
+  }
+
+  pub fn shrink_to_fit(&mut self) {
+    if self.inner.xy.is_empty() && self.inner.xy.capacity() == 0 {
+      return;
+    }
+    Arc::make_mut(&mut self.inner).shrink_to_fit();
+  }
+
+  pub fn to_vec(&self) -> Vec<InkPoint> {
+    self.iter().collect()
+  }
+
+  /// Allocated heap bytes held by this stroke's point buffers.
+  pub fn heap_bytes(&self) -> usize {
+    let inner = &self.inner;
+    let mut bytes = inner.xy.capacity() * std::mem::size_of::<[f32; 2]>();
+    if let Some(pr) = &inner.pressure {
+      bytes += pr.capacity() * std::mem::size_of::<u16>();
+    }
+    if let Some(ex) = &inner.extras {
+      bytes += std::mem::size_of::<StrokeExtras>();
+      if let Some(v) = &ex.exact_pressure {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.width_factor {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.tilt {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.azimuth {
+        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
+      }
+      if let Some(v) = &ex.t_ms {
+        bytes += v.capacity() * std::mem::size_of::<Option<u32>>();
+      }
+    }
+    bytes
+  }
+}
+
+impl StrokePointsInner {
   fn push_channels(&mut self, p: InkPoint) {
     let prev_len = self.xy.len();
     self.xy.push([p.x, p.y]);
@@ -298,169 +572,7 @@ impl StrokePoints {
     }
   }
 
-  pub fn set(&mut self, i: usize, mut p: InkPoint) {
-    p.elide_default_factor();
-    assert!(i < self.xy.len(), "index {i} out of bounds for len {}", self.xy.len());
-    let len = self.xy.len();
-    self.xy[i] = [p.x, p.y];
-
-    // pressure
-    if let Some(ep) = self.extras.as_mut().and_then(|e| e.exact_pressure.as_mut()) {
-      ep[i] = p.pressure;
-    } else if let Some(pr) = &mut self.pressure {
-      match p.pressure {
-        None => pr[i] = PRESSURE_NONE,
-        Some(v) => match exact_quant_pressure(v) {
-          Some(q) => pr[i] = q,
-          None => {
-            let mut ep: Vec<Option<f32>> = pr
-              .iter()
-              .map(|&q| (q != PRESSURE_NONE).then(|| quant::pressure_value(i64::from(q))))
-              .collect();
-            ep[i] = Some(v);
-            self.pressure = None;
-            self.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
-          }
-        },
-      }
-    } else if let Some(v) = p.pressure {
-      match exact_quant_pressure(v) {
-        Some(q) => {
-          let mut pr = vec![PRESSURE_NONE; len];
-          pr[i] = q;
-          self.pressure = Some(pr);
-        }
-        None => {
-          let mut ep = vec![None; len];
-          ep[i] = Some(v);
-          self.extras.get_or_insert_with(Default::default).exact_pressure = Some(ep);
-        }
-      }
-    }
-
-    if self.extras.is_some() || p.width_factor.is_some() || p.tilt.is_some() || p.azimuth.is_some() || p.t_ms.is_some()
-    {
-      let ex = self.extras.get_or_insert_with(Default::default);
-      let removing = p.width_factor.is_none() && ex.width_factor.as_ref().is_some_and(|v| v[i].is_some());
-      set_opt(&mut ex.width_factor, i, p.width_factor, len);
-      if removing && ex.width_factor.as_ref().is_some_and(|v| v.iter().all(Option::is_none)) {
-        ex.width_factor = None;
-      }
-      set_opt(&mut ex.tilt, i, p.tilt, len);
-      set_opt(&mut ex.azimuth, i, p.azimuth, len);
-      set_opt(&mut ex.t_ms, i, p.t_ms, len);
-      if ex.is_empty() {
-        self.extras = None;
-      }
-    }
-  }
-
-  pub fn truncate(&mut self, len: usize) {
-    if len == 0 {
-      self.clear();
-      return;
-    }
-    self.xy.truncate(len);
-    if let Some(pr) = &mut self.pressure {
-      pr.truncate(len);
-    }
-    if let Some(ex) = &mut self.extras {
-      if let Some(v) = &mut ex.exact_pressure {
-        v.truncate(len);
-      }
-      if let Some(v) = &mut ex.width_factor {
-        v.truncate(len);
-      }
-      if let Some(v) = &mut ex.tilt {
-        v.truncate(len);
-      }
-      if let Some(v) = &mut ex.azimuth {
-        v.truncate(len);
-      }
-      if let Some(v) = &mut ex.t_ms {
-        v.truncate(len);
-      }
-    }
-  }
-
-  pub fn clear(&mut self) {
-    self.xy.clear();
-    self.pressure = None;
-    self.extras = None;
-  }
-
-  pub fn translate(&mut self, dx: f32, dy: f32) {
-    for xy in &mut self.xy {
-      xy[0] += dx;
-      xy[1] += dy;
-    }
-  }
-
-  pub fn canonicalize(&mut self) {
-    for xy in &mut self.xy {
-      xy[0] = quant::coord_value(quant::coord(xy[0]));
-      xy[1] = quant::coord_value(quant::coord(xy[1]));
-    }
-    if let Some(ex) = &mut self.extras {
-      if let Some(ep) = ex.exact_pressure.take() {
-        if ep.iter().any(Option::is_some) {
-          let pr: Vec<u16> = ep
-            .into_iter()
-            .map(|p| p.map_or(PRESSURE_NONE, |v| quant::pressure(v) as u16))
-            .collect();
-          self.pressure = Some(pr);
-        } else {
-          self.pressure = None;
-        }
-      }
-      if let Some(v) = &mut ex.width_factor {
-        for (i, factor) in v.iter_mut().enumerate() {
-          if let Some(f) = factor {
-            let pressure = packed_pressure_at(self.pressure.as_deref(), i);
-            let value = quant::factor_value(quant::factor(*f));
-            *factor = (value != legacy_factor(pressure)).then_some(value);
-          }
-        }
-        if v.iter().all(Option::is_none) {
-          ex.width_factor = None;
-        }
-      }
-      if let Some(tilt) = &mut ex.tilt {
-        if tilt.iter().any(Option::is_some) {
-          for t in tilt.iter_mut().flatten() {
-            *t = quant::angle_value(quant::tilt(*t));
-          }
-        } else {
-          ex.tilt = None;
-        }
-      }
-      if let Some(az) = &mut ex.azimuth {
-        if az.iter().any(Option::is_some) {
-          for a in az.iter_mut().flatten() {
-            *a = quant::angle_value(quant::azimuth(*a));
-          }
-        } else {
-          ex.azimuth = None;
-        }
-      }
-      if let Some(t_ms) = &ex.t_ms
-        && t_ms.iter().all(Option::is_none)
-      {
-        ex.t_ms = None;
-      }
-      if ex.is_empty() {
-        self.extras = None;
-      }
-    }
-    if let Some(pr) = &self.pressure
-      && pr.iter().all(|&q| q == PRESSURE_NONE)
-    {
-      self.pressure = None;
-    }
-    self.shrink_to_fit();
-  }
-
-  pub fn shrink_to_fit(&mut self) {
+  fn shrink_to_fit(&mut self) {
     self.xy.shrink_to_fit();
     if let Some(pr) = &mut self.pressure {
       pr.shrink_to_fit();
@@ -482,37 +594,6 @@ impl StrokePoints {
         v.shrink_to_fit();
       }
     }
-  }
-
-  pub fn to_vec(&self) -> Vec<InkPoint> {
-    self.iter().collect()
-  }
-
-  /// Allocated heap bytes held by this stroke's point buffers.
-  pub fn heap_bytes(&self) -> usize {
-    let mut bytes = self.xy.capacity() * std::mem::size_of::<[f32; 2]>();
-    if let Some(pr) = &self.pressure {
-      bytes += pr.capacity() * std::mem::size_of::<u16>();
-    }
-    if let Some(ex) = &self.extras {
-      bytes += std::mem::size_of::<StrokeExtras>();
-      if let Some(v) = &ex.exact_pressure {
-        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
-      }
-      if let Some(v) = &ex.width_factor {
-        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
-      }
-      if let Some(v) = &ex.tilt {
-        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
-      }
-      if let Some(v) = &ex.azimuth {
-        bytes += v.capacity() * std::mem::size_of::<Option<f32>>();
-      }
-      if let Some(v) = &ex.t_ms {
-        bytes += v.capacity() * std::mem::size_of::<Option<u32>>();
-      }
-    }
-    bytes
   }
 }
 
@@ -539,7 +620,7 @@ fn set_opt<T: Copy>(slot: &mut Option<Vec<Option<T>>>, i: usize, val: Option<T>,
 
 impl PartialEq for StrokePoints {
   fn eq(&self, other: &Self) -> bool {
-    self.len() == other.len() && self.iter().eq(other.iter())
+    Arc::ptr_eq(&self.inner, &other.inner) || (self.len() == other.len() && self.iter().eq(other.iter()))
   }
 }
 
@@ -570,11 +651,12 @@ impl Extend<InkPoint> for StrokePoints {
   fn extend<T: IntoIterator<Item = InkPoint>>(&mut self, iter: T) {
     let iter = iter.into_iter();
     let (lo, _) = iter.size_hint();
-    self.xy.reserve(lo);
-    if let Some(pr) = &mut self.pressure {
+    let inner = self.make_mut();
+    inner.xy.reserve(lo);
+    if let Some(pr) = &mut inner.pressure {
       pr.reserve(lo);
     }
-    if let Some(ex) = &mut self.extras {
+    if let Some(ex) = &mut inner.extras {
       if let Some(v) = &mut ex.exact_pressure {
         v.reserve(lo);
       }
@@ -591,8 +673,9 @@ impl Extend<InkPoint> for StrokePoints {
         v.reserve(lo);
       }
     }
-    for p in iter {
-      self.push(p);
+    for mut p in iter {
+      p.elide_default_factor();
+      inner.push_channels(p);
     }
   }
 }
@@ -829,7 +912,9 @@ pub mod quant {
 /// delta-varint x steps, y steps, then for each present optional channel an optional presence bitmap (mode `SOME`)
 /// followed by zigzag delta-varint steps. Prefix 0x03 announces an appended width channel with its own mode byte.
 pub mod packed {
-  use super::{PRESSURE_NONE, StrokeExtras, StrokePoints, quant};
+  use std::sync::Arc;
+
+  use super::{EMPTY_POINTS, PRESSURE_NONE, StrokeExtras, StrokePoints, StrokePointsInner, quant};
 
   #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
   pub enum PackedError {
@@ -865,7 +950,7 @@ pub mod packed {
   pub fn encode_slice(points: &[super::InkPoint]) -> Vec<u8> {
     let mut stored = StrokePoints::with_capacity(points.len());
     for &p in points {
-      stored.push_channels(p);
+      stored.make_mut().push_channels(p);
     }
     encode_raw(&stored)
   }
@@ -882,7 +967,7 @@ pub mod packed {
 
   /// The log stores this channel separately so older readers still understand the base string.
   pub fn append_factors(points: &StrokePoints, out: &mut Vec<u8>) {
-    let Some(v) = points.extras.as_ref().and_then(|e| e.width_factor.as_ref()) else {
+    let Some(v) = points.inner.extras.as_ref().and_then(|e| e.width_factor.as_ref()) else {
       return;
     };
     let mode = mode_for(v.iter().flatten().count(), points.len());
@@ -897,23 +982,24 @@ pub mod packed {
   }
 
   pub fn encode_base(points: &StrokePoints) -> Vec<u8> {
+    let inner = &points.inner;
     debug_assert!(
-      !(points.pressure.is_some() && points.extras.as_ref().is_some_and(|e| e.exact_pressure.is_some())),
+      !(inner.pressure.is_some() && inner.extras.as_ref().is_some_and(|e| e.exact_pressure.is_some())),
       "StrokePoints::pressure and extras.exact_pressure are mutually exclusive"
     );
-    let n = points.len();
+    let n = inner.xy.len();
     let mut out = Vec::with_capacity(n * 4 + 8);
 
-    let p_count = if let Some(pr) = &points.pressure {
+    let p_count = if let Some(pr) = &inner.pressure {
       pr.iter().filter(|&&q| q != PRESSURE_NONE).count()
-    } else if let Some(ep) = points.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
+    } else if let Some(ep) = inner.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
       ep.iter().filter(|p| p.is_some()).count()
     } else {
       0
     };
-    let tilt_slice = points.extras.as_ref().and_then(|e| e.tilt.as_deref());
-    let az_slice = points.extras.as_ref().and_then(|e| e.azimuth.as_deref());
-    let t_slice = points.extras.as_ref().and_then(|e| e.t_ms.as_deref());
+    let tilt_slice = inner.extras.as_ref().and_then(|e| e.tilt.as_deref());
+    let az_slice = inner.extras.as_ref().and_then(|e| e.azimuth.as_deref());
+    let t_slice = inner.extras.as_ref().and_then(|e| e.t_ms.as_deref());
 
     let modes = [
       mode_for(p_count, n),
@@ -928,12 +1014,12 @@ pub mod packed {
 
     out.push(flags);
     put_varint(&mut out, n as u64);
-    put_deltas(&mut out, points.xy.iter().map(|xy| quant::coord(xy[0])));
-    put_deltas(&mut out, points.xy.iter().map(|xy| quant::coord(xy[1])));
+    put_deltas(&mut out, inner.xy.iter().map(|xy| quant::coord(xy[0])));
+    put_deltas(&mut out, inner.xy.iter().map(|xy| quant::coord(xy[1])));
 
     // Channel 0: pressure
     if modes[0] != NONE {
-      if let Some(pr) = &points.pressure {
+      if let Some(pr) = &inner.pressure {
         if modes[0] == SOME {
           write_bitmap(&mut out, n, pr.iter().map(|&q| q != PRESSURE_NONE));
         }
@@ -941,7 +1027,7 @@ pub mod packed {
           &mut out,
           pr.iter().copied().filter(|&q| q != PRESSURE_NONE).map(i64::from),
         );
-      } else if let Some(ep) = points.extras.as_ref().and_then(|e| e.exact_pressure.as_deref()) {
+      } else if let Some(ep) = inner.extras.as_ref().and_then(|e| e.exact_pressure.as_deref()) {
         if modes[0] == SOME {
           write_bitmap(&mut out, n, ep.iter().map(Option::is_some));
         }
@@ -1075,7 +1161,20 @@ pub mod packed {
       extras.get_or_insert_with(Default::default).t_ms = Some(v);
     }
 
-    let mut points = StrokePoints { xy, pressure, extras };
+    let mut points = if xy.is_empty() && pressure.is_none() && extras.is_none() {
+      StrokePoints {
+        inner: Arc::clone(&EMPTY_POINTS),
+      }
+    } else {
+      StrokePoints {
+        inner: Arc::new(StrokePointsInner {
+          xy,
+          pressure,
+          extras,
+          canonical: false,
+        }),
+      }
+    };
     if with_factors {
       decode_factors(&mut points, &bytes[r.pos..])?;
     } else if r.pos != bytes.len() {
@@ -1089,7 +1188,7 @@ pub mod packed {
     let mode = r.byte()?;
     if points.is_empty()
       || !matches!(mode, ALL | SOME)
-      || points.extras.as_ref().is_some_and(|e| e.width_factor.is_some())
+      || points.inner.extras.as_ref().is_some_and(|e| e.width_factor.is_some())
     {
       return Err(PackedError::Flags(mode));
     }
@@ -1099,7 +1198,11 @@ pub mod packed {
     if r.pos != bytes.len() {
       return Err(PackedError::Trailing(bytes.len() - r.pos));
     }
-    points.extras.get_or_insert_with(Default::default).width_factor = Some(v);
+    points
+      .make_mut()
+      .extras
+      .get_or_insert_with(Default::default)
+      .width_factor = Some(v);
     Ok(())
   }
 
@@ -1398,7 +1501,7 @@ mod tests {
         let expected_canon: Vec<InkPoint> = raw.iter().map(|p| p.canonical()).collect();
         assert_eq!(canon.to_vec(), expected_canon);
         if modes[1] == 0 && modes[2] == 0 && modes[3] == 0 {
-          assert!(canon.extras.is_none());
+          assert!(canon.inner.extras.is_none());
         }
       }
     }
@@ -1433,7 +1536,7 @@ mod tests {
       width_factor: Some(1.),
       ..InkPoint::default()
     });
-    assert!(pts.extras.is_none());
+    assert!(pts.inner.extras.is_none());
     pts.set(
       0,
       InkPoint {
@@ -1445,7 +1548,7 @@ mod tests {
     assert_eq!(pts.factor_at(1), 1.);
     pts.set(0, p);
     assert_eq!(pts.factor_at(0), 0.625);
-    assert!(pts.extras.is_none());
+    assert!(pts.inner.extras.is_none());
     pts.set(
       0,
       InkPoint {
@@ -1453,9 +1556,9 @@ mod tests {
         ..p
       },
     );
-    assert!(pts.extras.is_some());
+    assert!(pts.inner.extras.is_some());
     pts.canonicalize();
-    assert!(pts.extras.is_none());
+    assert!(pts.inner.extras.is_none());
   }
 
   #[test]
@@ -1464,8 +1567,15 @@ mod tests {
       .map(|i| InkPoint::with_pressure(i as f32 * 0.5, (i as f32 * 0.1).sin(), (i % 100) as f32 / 100.0))
       .collect();
     pts.canonicalize();
-    assert!(pts.extras.is_none());
+    assert!(pts.inner.extras.is_none());
     assert_eq!(pts.heap_bytes(), 100_000);
+    // Clones share the underlying point buffer and canonicalize() is a no-op once canonical.
+    let mut cloned = pts.clone();
+    assert!(Arc::ptr_eq(&pts.inner, &cloned.inner));
+    cloned.canonicalize();
+    assert!(Arc::ptr_eq(&pts.inner, &cloned.inner));
+    cloned.translate(1.0, 0.0);
+    assert!(!Arc::ptr_eq(&pts.inner, &cloned.inner));
   }
 
   #[test]

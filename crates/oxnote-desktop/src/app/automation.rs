@@ -324,6 +324,9 @@ impl Viewer {
     if self.ready.is_some() || (page_open && self.prepared != self.generation) {
       return Some("preparing the page");
     }
+    if !self.commands.is_empty() {
+      return Some("running queued commands");
+    }
     if self.redraw {
       return Some("painting");
     }

@@ -20,8 +20,8 @@ use oxnote_core::{
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{
-  EditorError, Item, Motion, PdfInsert, PointerKind, Presets, Response, Sample, Settings, TextCaret, TextPos, Tool,
-  ToolSettings,
+  CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PdfInsert, PointerKind, Presets, Response, Sample,
+  Settings, TextCaret, TextPos, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
@@ -116,6 +116,9 @@ const BENCH_FRAMES: u32 = 300;
 /// Image decode jobs running at once: enough to keep a few cores busy, few enough that page preparing and PDF tiles
 /// still get background threads.
 const IMAGE_JOBS: usize = 4;
+/// Per-frame UI-thread budget for draining multi-step undo/redo bursts, leaving headroom for painting and pointer
+/// input so a huge queued burst never stalls the cursor.
+const COMMAND_BUDGET: Duration = Duration::from_millis(8);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
@@ -269,6 +272,8 @@ struct Viewer {
   flush_backoff: FlushBackoff,
   /// The view of the last paint, for automation pointers and screenshots.
   last_view: Option<View>,
+  /// Repeatable keyboard commands coalesced between frames (undo, redo, delete, text keys, zoom keys).
+  commands: CommandQueue,
   automation: Option<automation::Automation>,
 }
 
@@ -404,6 +409,7 @@ impl Viewer {
       });
     }
     self.title = Some(crate::window_title(Some(&index.name)));
+    self.commands.clear();
     self.pdf_tiles = PdfTiles::default();
     self.image_worker = ImageWorker::default();
     self.doc = Some(Doc {
@@ -427,6 +433,7 @@ impl Viewer {
 
   /// Shows `page` once it is prepared; the current page stays visible until then.
   fn select(&mut self, page: Option<PageId>, cx: &mut Context<Self>) {
+    self.flush_commands(None, None, cx);
     if !trace::on() {
       self.trace_note = None;
     }
@@ -462,7 +469,9 @@ impl Viewer {
       return;
     }
     let Some(doc) = &self.doc else { return };
-    let Some(page) = doc.editor.page() else { return };
+    let Some(snapshot) = doc.editor.page_snapshot() else {
+      return;
+    };
     // the page as edited, with only what preparing it reads from the notebook
     let meta = doc.editor.meta();
     let resources = PageResources {
@@ -484,12 +493,15 @@ impl Viewer {
       if wanted.load(Ordering::Relaxed) != generation {
         return None;
       }
+      // Materialize and drop the `Arc<BlockState>` snapshot before waiting on the preparer lock so UI-thread edits
+      // rarely share a reference with the worker.
+      let t = Instant::now();
+      let page = snapshot.into_page();
       let mut preparer = preparer.lock().unwrap_or_else(|e| e.into_inner());
       // the user may have moved on while this waited for the preparer
       if wanted.load(Ordering::Relaxed) != generation {
         return None;
       }
-      let t = Instant::now();
       let prepared = preparer.prepare(&page, &resources, assets.as_ref());
       Some((prepared, t.elapsed()))
     });
@@ -578,6 +590,12 @@ impl Viewer {
     }
     // a pen or finger that touched since the last frame stops the animation before it moves the view again
     self.drain_pen(cx);
+    // drain keyboard commands queued since the last frame in one coalesced batch
+    let zoom_before_cmds = self.view.zoom;
+    self.flush_commands(Some(window), Some(COMMAND_BUDGET), cx);
+    if !self.commands.is_empty() || self.view.zoom != zoom_before_cmds {
+      window.request_animation_frame();
+    }
     let was = self.nav.animating();
     let zoom = self.view.zoom;
     let more = if was {
@@ -874,14 +892,8 @@ impl Viewer {
     Sample::new(at.x, at.y, t)
   }
 
-  /// Runs an editor command, then shows what it changed; errors go to the status line.
-  fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
-    let now = self.now_ms();
-    let Some(doc) = &mut self.doc else { return };
-    self.last_edit = Instant::now();
-    doc.editor.set_zoom(self.view.zoom);
-    let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
-    if result.is_ok() && !doc.editor.needs_tick() {
+  fn record_edit_result(&mut self, result: EditResult) {
+    if result.is_ok() && !self.doc.as_ref().is_some_and(|d| d.editor.needs_tick()) {
       self.close_error = None;
     }
     if let Err(e) = result {
@@ -895,6 +907,72 @@ impl Viewer {
         self.update_sync();
       }
     }
+  }
+
+  /// Enqueues a repeatable keyboard command to run on the next frame, coalesced with any other repeats.
+  fn queue_command(&mut self, f: impl FnOnce(&mut CommandQueue), cx: &mut Context<Self>) {
+    f(&mut self.commands);
+    cx.notify();
+  }
+
+  fn queue_undo(&mut self, repeat: bool, cx: &mut Context<Self>) {
+    if let Some(doc) = &self.doc {
+      self.commands.push_undo_for(repeat, &doc.editor);
+    } else {
+      self.commands.push_undo(repeat);
+    }
+    cx.notify();
+  }
+
+  fn queue_redo(&mut self, repeat: bool, cx: &mut Context<Self>) {
+    if let Some(doc) = &self.doc {
+      self.commands.push_redo_for(repeat, &doc.editor);
+    } else {
+      self.commands.push_redo(repeat);
+    }
+    cx.notify();
+  }
+
+  /// Drains queued repeatable commands in one coalesced batch, producing at most one canvas update and one redraw.
+  /// When `budget` is `None` (before pointer/pen down, page switch, insert, tool change, clipboard or close), drops
+  /// held-key repeat backlog first so newer input is never delayed and nothing stays queued.
+  fn flush_commands(&mut self, window: Option<&Window>, budget: Option<Duration>, cx: &mut Context<Self>) {
+    if self.commands.is_empty() {
+      return;
+    }
+    let started = Instant::now();
+    let mut commands = std::mem::take(&mut self.commands);
+    let mut host = DesktopCommandHost {
+      viewer: self,
+      window,
+      cx,
+    };
+    let res = match budget {
+      Some(b) => commands.flush(&mut host, || b.saturating_sub(started.elapsed()).as_micros() as u64),
+      None => commands.flush_before_input(&mut host),
+    };
+    self.commands = commands;
+    if res.touched_editor {
+      self.apply_delta(cx);
+      self.schedule_tick(cx);
+      self.schedule_hold(cx);
+    } else if res.needs_redraw {
+      cx.notify();
+    }
+  }
+
+  fn run_editor_no_delta(&mut self, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
+    let now = self.now_ms();
+    let Some(doc) = &mut self.doc else { return };
+    self.last_edit = Instant::now();
+    doc.editor.set_zoom(self.view.zoom);
+    let result = doc.editor.tick(now).and_then(|_| f(&mut doc.editor));
+    self.record_edit_result(result);
+  }
+
+  /// Runs an editor command, then shows what it changed; errors go to the status line.
+  fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut NotebookEditor) -> EditResult) {
+    self.run_editor_no_delta(f);
     self.apply_delta(cx);
     self.schedule_tick(cx);
     self.schedule_hold(cx);
@@ -989,6 +1067,7 @@ impl Viewer {
   }
 
   fn set_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+    self.flush_commands(None, None, cx);
     self.tool = tool;
     match tool {
       Some(t) => self.edit(cx, |e| e.set_tool(t)),
@@ -1088,6 +1167,7 @@ impl Viewer {
 
   /// A mouse button over the canvas, through the router.
   fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    self.flush_commands(Some(window), None, cx);
     window.focus(&self.focus, cx);
     self.nav.stop();
     self.hover(None, window, cx);
@@ -1305,6 +1385,9 @@ impl Viewer {
 
   /// One pen, touch or automation event for the editor or the view.
   fn pen_event(&mut self, e: PenEvent, cx: &mut Context<Self>) {
+    if matches!(e, PenEvent::Down(..)) {
+      self.flush_commands(None, None, cx);
+    }
     match e {
       PenEvent::Down(kind, sample) => {
         // a stroke during a fling or zoom draws where it touched
@@ -1429,34 +1512,45 @@ impl Viewer {
   }
 
   /// Keys while a text box is open; returns whether the key was used.
-  fn text_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+  fn text_key(&mut self, e: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) -> bool {
     let Some(doc) = &self.doc else { return false };
-    if doc.editor.text_caret().is_none() {
+    if doc.editor.text_caret().is_none() || self.commands.closes_text_box() {
       return false;
     }
     let k = &e.keystroke;
+    let repeat = e.is_held;
     let (ctrl, shift) = (k.modifiers.control || k.modifiers.platform, k.modifiers.shift);
     match (k.key.as_str(), ctrl) {
-      ("enter", false) => self.write(cx, |e| e.text_enter()),
+      ("enter", false) => self.queue_command(|q| q.push_text_enter(repeat), cx),
       // GPUI reports space without a key_char on some platforms
-      ("space", false) => self.write(cx, |e| e.text_insert(" ")),
-      ("backspace", false) => self.write(cx, |e| e.text_backspace()),
-      ("delete", false) => self.write(cx, |e| e.text_delete()),
-      ("left", _) => self.edit(cx, |e| e.text_move(Motion::Left, shift)),
-      ("right", _) => self.edit(cx, |e| e.text_move(Motion::Right, shift)),
-      ("home", _) => self.edit(cx, |e| e.text_move(Motion::Home, shift)),
-      ("end", _) => self.edit(cx, |e| e.text_move(Motion::End, shift)),
-      ("up", false) => self.text_vertical(false, shift, cx),
-      ("down", false) => self.text_vertical(true, shift, cx),
-      ("escape", _) => self.edit(cx, |e| e.text_blur()),
-      ("b", true) => self.write(cx, |e| e.text_toggle_bold()),
-      ("i", true) => self.write(cx, |e| e.text_toggle_italic()),
+      ("space", false) => self.queue_command(|q| q.push_text_insert(" ", repeat), cx),
+      ("backspace", false) => self.queue_command(|q| q.push_text_backspace(repeat), cx),
+      ("delete", false) => self.queue_command(|q| q.push_text_delete(repeat), cx),
+      ("left", _) => self.queue_command(|q| q.push_text_move(Motion::Left, shift, repeat), cx),
+      ("right", _) => self.queue_command(|q| q.push_text_move(Motion::Right, shift, repeat), cx),
+      ("home", _) => self.queue_command(|q| q.push_text_move(Motion::Home, shift, repeat), cx),
+      ("end", _) => self.queue_command(|q| q.push_text_move(Motion::End, shift, repeat), cx),
+      ("up", false) => self.queue_command(|q| q.push_text_vertical(false, shift, repeat), cx),
+      ("down", false) => self.queue_command(|q| q.push_text_vertical(true, shift, repeat), cx),
+      ("escape", _) => self.queue_command(|q| q.push_text_blur(), cx),
+      ("b", true) => {
+        if !repeat {
+          self.queue_command(|q| q.push_text_toggle_bold(), cx);
+        }
+      }
+      ("i", true) => {
+        if !repeat {
+          self.queue_command(|q| q.push_text_toggle_italic(), cx);
+        }
+      }
       ("c", true) => {
-        if let Some(s) = doc.editor.text_copy() {
+        self.flush_commands(Some(window), None, cx);
+        if let Some(s) = self.doc.as_ref().and_then(|d| d.editor.text_copy()) {
           cx.write_to_clipboard(ClipboardItem::new_string(s));
         }
       }
       ("x", true) => {
+        self.flush_commands(Some(window), None, cx);
         let mut cut = None;
         self.write(cx, |e| {
           cut = e.text_cut()?;
@@ -1467,6 +1561,7 @@ impl Viewer {
         }
       }
       ("v", true) => {
+        self.flush_commands(Some(window), None, cx);
         if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
           self.write(cx, |e| e.text_paste(&s));
         }
@@ -1474,7 +1569,7 @@ impl Viewer {
       (_, false) => match k.key_char.as_deref() {
         Some(s) if !s.is_empty() && !s.chars().any(char::is_control) => {
           let s = s.to_string();
-          self.write(cx, |e| e.text_insert(&s));
+          self.queue_command(|q| q.push_text_insert(&s, repeat), cx);
         }
         _ => return false,
       },
@@ -1484,7 +1579,7 @@ impl Viewer {
   }
 
   /// Up and down need the layout, which only the canvas has: the caret moves to the point one line above or below.
-  fn text_vertical(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+  fn text_vertical_no_delta(&mut self, down: bool, extend: bool) {
     let Some(tc) = self.doc.as_ref().and_then(|d| d.editor.text_caret()) else {
       return;
     };
@@ -1501,7 +1596,7 @@ impl Viewer {
       target = canvas.text_hit(tc.block, oxnote_core::Point::new(r.origin.x, y));
     });
     if let Some((item, offset)) = target {
-      self.edit(cx, |e| e.text_set_caret(TextPos::new(item, offset), extend));
+      self.run_editor_no_delta(|e| e.text_set_caret(TextPos::new(item, offset), extend));
     }
   }
 
@@ -1596,6 +1691,7 @@ impl Viewer {
   }
 
   fn insert_file(&mut self, path: &std::path::Path, bytes: &[u8], cx: &mut Context<Self>) {
+    self.flush_commands(None, None, cx);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
     let at = oxnote_core::Point::new(self.view.origin.x + 24.0, self.view.origin.y + 24.0);
     if bytes.starts_with(b"%PDF") {
@@ -1674,7 +1770,7 @@ impl Viewer {
             return false;
           }
           // a gesture in progress finishes first; its stroke is not lost, the next round picks the changes up
-          if this.inking {
+          if this.inking || !this.commands.is_empty() {
             return true;
           }
           let refreshed = doc.editor.refresh();
@@ -1724,6 +1820,7 @@ impl Viewer {
   }
 
   fn close_doc(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    self.flush_commands(None, None, cx);
     if let Err(e) = self.save_doc() {
       let message = format!("Text not saved. Notebook kept open. Fix the write error and try again. {e}");
       eprintln!("{message}");
@@ -1912,10 +2009,14 @@ impl Viewer {
   }
 
   /// Delete: PDF pages are hidden with their annotations (undo shows them again), everything else is deleted.
-  fn delete_selected(&mut self, cx: &mut Context<Self>) {
+  /// Returns whether anything was selected to delete.
+  fn delete_selected_inner(&mut self, cx: &mut Context<Self>) -> bool {
     let (mut pages, rest) = self.split_selection();
-    if (!pages.is_empty() || !rest.is_empty()) && self.refuse_paused(cx) {
-      return;
+    if pages.is_empty() && rest.is_empty() {
+      return false;
+    }
+    if self.refuse_paused(cx) {
+      return false;
     }
     pages.sort();
     // consecutive pages of one document become one range
@@ -1926,7 +2027,7 @@ impl Viewer {
         _ => ranges.push((d, i..i + 1)),
       }
     }
-    self.edit(cx, |e| {
+    self.run_editor_no_delta(|e| {
       e.clear_selection();
       for (d, r) in ranges {
         e.delete_pdf_pages(d, r)?;
@@ -1937,6 +2038,7 @@ impl Viewer {
       e.select(rest);
       e.delete_selection()
     });
+    true
   }
 
   /// Replaces the PDF of the selected PDF page with a newer version: matched pages keep their annotations, removed
@@ -1975,6 +2077,7 @@ impl Viewer {
   }
 
   fn replace_pdf(&mut self, document: DocumentId, bytes: Vec<u8>, cx: &mut Context<Self>) {
+    self.flush_commands(None, None, cx);
     let Some(doc) = &self.doc else { return };
     // the plan reads both PDFs' text; fine for lecture-sized files on the UI thread, a worker later for huge ones
     let plan = match doc.editor.replace_pdf_plan(document, bytes) {
@@ -2305,36 +2408,51 @@ impl Render for Viewer {
         if this.last_modifiers.pressed(e) {
           this.keep_touch_strokes();
         }
-        this.pan_keys(this.space, e.modifiers.control || e.modifiers.platform, cx);
+        let ctrl = e.modifiers.control || e.modifiers.platform;
+        if !ctrl {
+          this.commands.cancel_repeats(KeyGroup::Undo);
+          this.commands.cancel_repeats(KeyGroup::Redo);
+        }
+        this.pan_keys(this.space, ctrl, cx);
       }))
       .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
         if !e.is_held {
           this.nav.stop_scroll();
         }
-        if this.text_key(e, cx) {
+        if this.text_key(e, window, cx) {
           return;
         }
         let k = &e.keystroke;
+        let repeat = e.is_held;
         match (k.key.as_str(), k.modifiers.control || k.modifiers.platform) {
           ("space", false) => this.pan_keys(true, this.ctrl, cx),
-          ("o", true) => this.prompt_open(k.modifiers.shift, cx),
-          ("0", true) => {
-            this.fit_width(window);
-            cx.notify();
-          }
-          ("z", true) if k.modifiers.shift => this.write(cx, |e| e.redo().map(|_| ())),
-          ("z", true) => this.write(cx, |e| e.undo().map(|_| ())),
+          ("o", true) if !repeat => this.prompt_open(k.modifiers.shift, cx),
+          ("0", true) => this.queue_command(|q| q.push_fit_width(), cx),
+          ("z", true) if k.modifiers.shift => this.queue_redo(repeat, cx),
+          ("z", true) => this.queue_undo(repeat, cx),
           ("t", true) if k.modifiers.shift => this.toggle_trace(cx),
-          ("y", true) => this.write(cx, |e| e.redo().map(|_| ())),
-          ("delete" | "backspace", false) => this.delete_selected(cx),
+          ("y", true) => this.queue_redo(repeat, cx),
+          ("delete" | "backspace", false) => this.queue_command(|q| q.push_delete_selection(repeat), cx),
           _ => {}
         }
       }))
-      .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
-        if e.keystroke.key == "space" {
-          this.pan_keys(false, this.ctrl, cx);
-        }
-      }))
+      .on_key_up(
+        cx.listener(|this, e: &KeyUpEvent, _, cx| match e.keystroke.key.as_str() {
+          "space" => this.pan_keys(false, this.ctrl, cx),
+          "z" => {
+            this.commands.cancel_repeats(KeyGroup::Undo);
+            this.commands.cancel_repeats(KeyGroup::Redo);
+          }
+          "y" => this.commands.cancel_repeats(KeyGroup::Redo),
+          "delete" | "backspace" => {
+            this.commands.cancel_repeats(KeyGroup::Delete);
+            this.commands.cancel_repeats(KeyGroup::TextEdit);
+          }
+          "left" | "right" | "up" | "down" | "home" | "end" => this.commands.cancel_repeats(KeyGroup::TextMove),
+          "0" => this.commands.cancel_repeats(KeyGroup::Zoom),
+          _ => this.commands.cancel_repeats(KeyGroup::TextEdit),
+        }),
+      )
       .child(
         div()
           .h(px(36.0))
@@ -2375,12 +2493,8 @@ impl Render for Viewer {
           .child(
             button("replace-pdf", "Replace PDF...").on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
           )
-          .child(
-            button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.write(cx, |e| e.undo().map(|_| ())))),
-          )
-          .child(
-            button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.write(cx, |e| e.redo().map(|_| ())))),
-          )
+          .child(button("undo", "Undo").on_click(cx.listener(|this, _, _, cx| this.queue_undo(false, cx))))
+          .child(button("redo", "Redo").on_click(cx.listener(|this, _, _, cx| this.queue_redo(false, cx))))
           .when(self.doc.is_some(), |d| {
             let problems = self.sync.as_ref().is_some_and(|s| s.problems() > 0);
             d.child(
@@ -2639,6 +2753,7 @@ pub fn run(mut opts: Options) {
               last_edit: Instant::now(),
               flush_backoff: FlushBackoff::default(),
               last_view: None,
+              commands: CommandQueue::new(),
               automation: automation_channel.map(automation::Automation::new),
             };
             if v.automation.is_some() {
@@ -2670,6 +2785,9 @@ pub fn run(mut opts: Options) {
             cx.observe_window_activation(window, |this, window, cx| {
               // driven windows run side by side and take the focus from each other
               let active = window.is_window_active() || this.automation.is_some();
+              if !window.is_window_active() {
+                this.commands.cancel_all_repeats();
+              }
               this.host.hover().set_active(active);
               this.pan_keys(
                 this.space,
@@ -2796,6 +2914,141 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Op
     ]
     .into(),
   })
+}
+
+struct DesktopCommandHost<'a, 'b, 'c> {
+  viewer: &'a mut Viewer,
+  window: Option<&'b Window>,
+  cx: &'a mut Context<'c, Viewer>,
+}
+
+impl CommandHost for DesktopCommandHost<'_, '_, '_> {
+  fn refuse_paused(&mut self) -> bool {
+    self.viewer.refuse_paused(self.cx)
+  }
+
+  fn undo_many(
+    &mut self,
+    count: usize,
+    remaining_budget_us: &mut dyn FnMut() -> u64,
+  ) -> Option<Result<UndoBatch, EditorError>> {
+    let now = self.viewer.now_ms();
+    let zoom = self.viewer.view.zoom;
+    let doc = self.viewer.doc.as_mut()?;
+    self.viewer.last_edit = Instant::now();
+    doc.editor.set_zoom(zoom);
+    Some(
+      doc
+        .editor
+        .tick(now)
+        .and_then(|_| doc.editor.undo_many_budget(count, remaining_budget_us)),
+    )
+  }
+
+  fn redo_many(
+    &mut self,
+    count: usize,
+    remaining_budget_us: &mut dyn FnMut() -> u64,
+  ) -> Option<Result<UndoBatch, EditorError>> {
+    let now = self.viewer.now_ms();
+    let zoom = self.viewer.view.zoom;
+    let doc = self.viewer.doc.as_mut()?;
+    self.viewer.last_edit = Instant::now();
+    doc.editor.set_zoom(zoom);
+    Some(
+      doc
+        .editor
+        .tick(now)
+        .and_then(|_| doc.editor.redo_many_budget(count, remaining_budget_us)),
+    )
+  }
+
+  fn delete_selection(&mut self) -> bool {
+    self.viewer.delete_selected_inner(self.cx)
+  }
+
+  fn text_insert(&mut self, text: &str) -> bool {
+    self.viewer.run_editor_no_delta(|e| e.text_insert(text));
+    true
+  }
+
+  fn text_enter(&mut self, count: usize) -> bool {
+    self.viewer.run_editor_no_delta(|e| {
+      for _ in 0..count {
+        e.text_enter()?;
+      }
+      Ok(())
+    });
+    true
+  }
+
+  fn text_backspace(&mut self, count: usize) -> bool {
+    self.viewer.run_editor_no_delta(|e| {
+      for _ in 0..count {
+        e.text_backspace()?;
+      }
+      Ok(())
+    });
+    true
+  }
+
+  fn text_delete(&mut self, count: usize) -> bool {
+    self.viewer.run_editor_no_delta(|e| {
+      for _ in 0..count {
+        e.text_delete()?;
+      }
+      Ok(())
+    });
+    true
+  }
+
+  fn text_move(&mut self, motion: Motion, extend: bool, count: usize) -> bool {
+    self.viewer.run_editor_no_delta(|e| {
+      for _ in 0..count {
+        e.text_move(motion, extend)?;
+      }
+      Ok(())
+    });
+    true
+  }
+
+  fn refresh_text_layout(&mut self) {
+    self.viewer.apply_delta(self.cx);
+  }
+
+  fn text_vertical(&mut self, down: bool, extend: bool) {
+    self.viewer.text_vertical_no_delta(down, extend);
+  }
+
+  fn text_toggle_bold(&mut self) -> bool {
+    self.viewer.run_editor_no_delta(|e| e.text_toggle_bold());
+    true
+  }
+
+  fn text_toggle_italic(&mut self) -> bool {
+    self.viewer.run_editor_no_delta(|e| e.text_toggle_italic());
+    true
+  }
+
+  fn text_blur(&mut self) -> bool {
+    self.viewer.run_editor_no_delta(|e| e.text_blur());
+    true
+  }
+
+  fn fit_width(&mut self) {
+    if let Some(w) = self.window {
+      self.viewer.fit_width(w);
+    } else {
+      self.viewer.nav.stop();
+      crate::view::fit_width(&mut self.viewer.view, self.viewer.page_bounds);
+      oxnote_canvas::nav::clamp(&mut self.viewer.view, self.viewer.page_bounds);
+      self.viewer.redraw = true;
+    }
+  }
+
+  fn record_result(&mut self, res: Result<(), EditorError>) {
+    self.viewer.record_edit_result(res);
+  }
 }
 
 #[cfg(test)]

@@ -165,6 +165,82 @@ impl Op {
       _ => {}
     }
   }
+
+  /// Whether any float outside canonicalized ink points is NaN or infinite (JSON writes those as `null`, so the
+  /// serialized op would not read back equal).
+  pub(crate) fn has_non_finite(&self) -> bool {
+    let pt = |p: Point| !p.x.is_finite() || !p.y.is_finite();
+    let sz = |s: Size| !s.width.is_finite() || !s.height.is_finite();
+    let bg = |b: &PageBackground| {
+      b.lines.as_ref().is_some_and(|l| {
+        l.horizontal.is_some_and(|r| !r.spacing.is_finite()) || l.vertical.is_some_and(|r| !r.spacing.is_finite())
+      })
+    };
+    let ink = |strokes: &[Stroke]| strokes.iter().any(|s| !s.width.is_finite());
+    fn content_bad(c: &BlockContent) -> bool {
+      match c {
+        BlockContent::Text(t) => {
+          let mut bad = false;
+          t.walk(&mut |item| match item {
+            oxnote_core::TextItem::Paragraph(p) => {
+              if p.runs.iter().any(|r| r.style.size.is_some_and(|v| !v.is_finite())) {
+                bad = true;
+              }
+            }
+            oxnote_core::TextItem::Table(tbl) => {
+              if tbl.column_widths.iter().any(|w| !w.is_finite()) {
+                bad = true;
+              }
+            }
+            oxnote_core::TextItem::Image(i) => {
+              if i.size.is_some_and(|s| !s.width.is_finite() || !s.height.is_finite()) {
+                bad = true;
+              }
+            }
+            oxnote_core::TextItem::Ink(i) => {
+              if i.strokes.iter().any(|s| !s.width.is_finite()) {
+                bad = true;
+              }
+            }
+            oxnote_core::TextItem::File(_) => {}
+          });
+          bad
+        }
+        BlockContent::Image(i) => i.size.is_some_and(|s| !s.width.is_finite() || !s.height.is_finite()),
+        BlockContent::Ink(i) => i.strokes.iter().any(|s| !s.width.is_finite()),
+        BlockContent::PdfPage(p) => p.size.is_some_and(|s| !s.width.is_finite() || !s.height.is_finite()),
+        BlockContent::File(_) => false,
+      }
+    }
+    match self {
+      Op::CreatePage { background, .. } | Op::SetPageBackground { background, .. } => {
+        background.as_ref().is_some_and(bg)
+      }
+      Op::CreateBlock { block, .. } => pt(block.position) || block.size.is_some_and(sz) || content_bad(&block.content),
+      Op::UpdateBlock {
+        position,
+        size,
+        content,
+        ..
+      } => position.is_some_and(pt) || size.flatten().is_some_and(sz) || content.as_ref().is_some_and(content_bad),
+      Op::AddStrokes { strokes, .. } => ink(strokes),
+      Op::PutDocument { document } => {
+        document.pages.iter().any(|p| p.size.is_some_and(sz))
+          || document.removed.iter().any(|r| r.page.size.is_some_and(sz))
+      }
+      Op::SetNotebook { .. }
+      | Op::CreateGroup { .. }
+      | Op::CreateSection { .. }
+      | Op::UpdateEntry { .. }
+      | Op::DeleteEntry { .. }
+      | Op::UpdatePage { .. }
+      | Op::DeletePage { .. }
+      | Op::DeleteBlock { .. }
+      | Op::RemoveStrokes { .. }
+      | Op::TextUpdate { .. }
+      | Op::AddAsset { .. } => false,
+    }
+  }
 }
 
 /// One line of a log segment.
@@ -357,5 +433,88 @@ mod tests {
     let mut keys = vec![k(2, 1, 1), k(1, 2, 5), k(1, 1, 9), k(1, 2, 4)];
     keys.sort();
     assert_eq!(keys, vec![k(1, 1, 9), k(1, 2, 4), k(1, 2, 5), k(2, 1, 1)]);
+  }
+
+  #[test]
+  fn has_non_finite_detects_every_float_op_variant() {
+    use oxnote_core::{InkTool, LineSet, PdfPage, PdfPageId, RuleLines, Stroke};
+    let mut block = Block::new(Point::new(f32::NAN, 0.0), BlockContent::Ink(Default::default()));
+    assert!(
+      Op::CreateBlock {
+        page: PageId::new(),
+        pos: "a0".into(),
+        block: block.clone(),
+      }
+      .has_non_finite()
+    );
+    block.position = Point::ZERO;
+    assert!(
+      !Op::CreateBlock {
+        page: PageId::new(),
+        pos: "a0".into(),
+        block,
+      }
+      .has_non_finite()
+    );
+    assert!(
+      Op::UpdateBlock {
+        id: BlockId::new(),
+        position: None,
+        size: Some(Some(Size::new(1.0, f32::INFINITY))),
+        anchor: None,
+        pos: None,
+        content: None,
+      }
+      .has_non_finite()
+    );
+    assert!(
+      Op::SetPageBackground {
+        page: PageId::new(),
+        background: Some(PageBackground {
+          color: None,
+          lines: Some(RuleLines {
+            horizontal: Some(LineSet {
+              spacing: f32::NAN,
+              color: Color::BLACK,
+            }),
+            vertical: None,
+            margin: None,
+          }),
+        }),
+      }
+      .has_non_finite()
+    );
+    assert!(
+      Op::AddStrokes {
+        block: BlockId::new(),
+        strokes: vec![Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Pen,
+          color: Color::BLACK,
+          width: f32::NEG_INFINITY,
+          fit_to_curve: false,
+          points: Default::default(),
+        }],
+        after: None,
+        revive: false,
+      }
+      .has_non_finite()
+    );
+    assert!(
+      Op::PutDocument {
+        document: PdfDocument {
+          id: oxnote_core::DocumentId::new(),
+          asset: oxnote_core::AssetId::new(),
+          title: None,
+          pages: vec![PdfPage {
+            id: PdfPageId::new(),
+            source_index: 0,
+            size: Some(Size::new(f32::NAN, 10.0)),
+          }],
+          removed: Vec::new(),
+        },
+      }
+      .has_non_finite()
+    );
   }
 }
