@@ -1,0 +1,79 @@
+# M19 Responsiveness
+
+Status: in progress (started 2026-12-22). Goes before every other open milestone.
+
+Goal: oxnote feels at least as direct as OneNote on every page, with every tool. From user reports on Windows
+(Intel iGPU laptop, `main` of 2026-12-22), on pages opened read-only from a OneNote file.
+
+Rules for every item, and for all later work on input, canvas and hosts:
+
+- Input and painting never wait for work whose size depends on the page, the notebook, the disk or the undo history.
+  Such work runs in the background or in slices, and newer input goes first.
+- The pointer, the pen and the view move at the display's rate whatever is still loading. Drawing a hovering tip, a
+  lasso or a lifted selection never redraws the page.
+- What is on screen never gets worse while something better loads: the sharpest content at hand stays until its
+  replacement is ready.
+- Content near the view is ready before it is scrolled into view, nearest first. Outdated work is dropped.
+- Each fix comes with a test or benchmark that fails without it, counting work (page redraws, bytes, jobs, time on the
+  UI thread) where timing would be flaky.
+
+### M19-1 Scrolling and the drawn cursor lag on pages with much ink
+
+Status: in progress.
+
+Report (user, 2026-12-22): a page with a lot of ink scrolls and pans at a low frame rate. With the lasso, the cursor
+that oxnote draws has a low frame rate and much delay as well.
+
+Known: the page picture is not reused while any ink tile, image or PDF tile is missing, so every pointer move then
+redraws the whole page. Rendering alone does not explain the report: 3.5 to 4.5 ms per frame on a comparable Intel iGPU
+under Linux, on the largest private page at 25 % zoom and 125 % display scaling.
+
+Expected: the rules above. A trace that a user can record (time per stage of a frame, from the input to the present, and
+why the page was redrawn) tells what a slow frame waited for on any machine.
+
+### M19-2 Undoing many steps in a row freezes the app
+
+Status: in progress.
+
+Report (user, 2026-12-22): pressing undo quickly after much editing freezes even the mouse pointer until every step is
+undone, and each step takes long.
+
+Expected: one undo costs a time that depends on its own size only, waiting steps are taken together before the next
+frame, and the pointer keeps moving. The same for redo, and for every command that key repeat can trigger.
+
+### M19-3 PDF pages load only once they are in view
+
+Status: in progress.
+
+Report (user, 2026-12-22): scrolling at medium speed through about 600 PDF pages at Fit width shows placeholders, then
+blurred pages, then sharp ones, for nearly every page.
+
+Expected: at medium scrolling speed pages are at least readable when they come into view and sharp soon after. Fast
+scrolling never leaves a queue of pages that were passed long ago. Images on a page (printouts) follow the same rules.
+
+### M19-4 Zooming makes parts blurry before they are sharp again
+
+Status: in progress.
+
+Report (user, 2026-12-22): while zooming in or out, parts of PDF pages get more blurred and then clear again.
+
+Expected: the sharpest tiles at hand are drawn, whatever zoom they were made for, until those of the new zoom are there.
+
+### M19-5 Scrolling feels less smooth than in OneNote on every page
+
+Status: in progress. Takes over the open part of M14-4.
+
+Report (user, 2026-12-22): scrolling on any page feels much more laggy than in OneNote. Measured earlier: a wheel notch
+shows after 50 to 65 ms (OneNote 33 ms) and jumps to its end at once, while OneNote glides for about 270 ms.
+
+Expected: a notch starts to move the page with the next frame and glides to its end, further notches add up without a
+stop, and the distance per notch stays as it is. Touchpads and touch, which are smooth already, are not eased again.
+Off with reduced motion.
+
+### M19-6 Budgets for all pages, tools and hosts
+
+Status: open, after M19-1 to M19-5.
+
+One benchmark drives every tool (hover, stroke, erase, lasso, drag), wheel, pan, fling and zoom over the synthetic ink
+page, a long PDF page, a page of pictures and a mixed one, and fails when a frame exceeds its budget or work grows with
+the page. Checked on Windows against OneNote on the private samples.
