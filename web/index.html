@@ -98,8 +98,20 @@
 <script type="module">
   // the scripts and the wasm module only work together: a browser cache must not mix versions after an update
   const scripts = ["main.js", "pdf-worker.js", "pkg/oxnote_web.js"];
-  await Promise.allSettled(scripts.map((s) => fetch(s, { cache: "no-cache" }).then((r) => r.arrayBuffer())));
-  await import("./main.js");
+  const [page] = await Promise.allSettled(
+    scripts.map((s) => fetch(s, { cache: "no-cache" }).then((r) => (r.ok ? r.text() : Promise.reject(r.status)))),
+  );
+  // web/pkg is built apart from this page: a missing or older one is said here instead of failing in every handler
+  const pkg = await import("./pkg/oxnote_web.js").catch(() => null);
+  const calls = [...(page.value ?? "").matchAll(/\bviewer\??\.(\w+)\(/g)].map((m) => m[1]);
+  const stale = pkg && !calls.every((c) => c in pkg.Viewer.prototype);
+  if (!pkg || stale) {
+    const text = `${stale ? "web/pkg is older or newer than this page" : "web/pkg is missing"}: run "sh scripts/build-web.sh"`;
+    document.getElementById("hint").textContent = text;
+    document.getElementById("status").textContent = text;
+  } else {
+    await import("./main.js");
+  }
 </script>
 </body>
 </html>

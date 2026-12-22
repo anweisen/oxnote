@@ -20,6 +20,8 @@ const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
 // while set, the PDF worker is served with a trap in render, as a panic in the PDF renderer traps the wasm instance
 let trapWorker = false;
+// while set, web/pkg is served without this method of Viewer, as if built before the page began to call it
+let oldPkg = null;
 const trap = 'if (data.type === "render") throw new WebAssembly.RuntimeError("unreachable");';
 // paths answered with 404; an installed Edge or Chrome asks for /favicon.ico, the headless shell does not
 const missing = [];
@@ -39,6 +41,9 @@ const server = http.createServer((req, res) => {
     const patched = src.replace("function handle(renderer, data) {", `function handle(renderer, data) {\n  ${trap}`);
     check(patched !== src, "the PDF worker can be patched to trap");
     return res.end(patched);
+  }
+  if (oldPkg && p.endsWith("oxnote_web.js")) {
+    return res.end(fs.readFileSync(p, "utf8").replace(`    ${oldPkg}(`, `    ${oldPkg}_gone(`));
   }
   fs.createReadStream(p).pipe(res);
 });
@@ -2210,6 +2215,18 @@ server.listen(0, async () => {
       check(wasmOpen > 0 && (await wasmMb()) <= 32, "wasm memory stayed within 32 MB");
       await memPage.close();
     }
+
+    // web/pkg from an older build than the page (cargo build does not build it)
+    oldPkg = "hover_end";
+    const oldPage = await browser.newPage();
+    oldPage.on("pageerror", (e) => errors.push(`old pkg: ${e}`));
+    await oldPage.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl`);
+    await oldPage.waitForFunction(() => document.getElementById("status").textContent !== "loading...", null, { timeout: 20000 });
+    const told = await oldPage.textContent("#status");
+    check(/older.*build-web\.sh/.test(told), `an outdated web/pkg is named: ${told}`);
+    check(await oldPage.evaluate(() => window.oxnote === undefined), "the page does not start with it");
+    oldPkg = null;
+    await oldPage.close();
 
     check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
     const html = fs.readFileSync(path.join(repo, "web", "index.html"), "utf8");

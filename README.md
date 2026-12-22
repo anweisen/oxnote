@@ -364,6 +364,9 @@ sh scripts/build-web.sh                      # crates/oxnote-web into web/pkg (p
 cd web && <any static file server>           # then open index.html; add ?webgl to force WebGL2
 ```
 
+Run the script again after every update of the checkout: `cargo build` does not build `web/pkg`, and the page refuses
+to start with one that does not match.
+
 The page opens an oxnote notebook folder or OneNote files (`.one`, `.onetoc2`, a folder of them) picked with "Open
 folder" / "Open files" or dropped on the canvas; everything stays in the browser. It shows the tree and draws pages
 with `oxnote-canvas` on WebGPU (WebGL2 where the browser has none), PDF pages included (rendered with `oxnote-pdf` in
