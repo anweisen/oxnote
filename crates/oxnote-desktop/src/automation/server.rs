@@ -538,9 +538,10 @@ mod tests {
     let (_server, rx) = Server::start_with(&path, quick_limits()).unwrap();
     stub_executor(rx);
     let info = read_info(&path);
+    // the server counts from accepting the connection
+    let started = std::time::Instant::now();
     let mut c = Client::connect(info.port).unwrap();
     let line = format!("{{\"token\":\"{}\"}}\n", info.token);
-    let started = std::time::Instant::now();
     // each byte well within the timeout, the whole line not; stop once the server answered
     for b in line.as_bytes() {
       if c.writer.write_all(&[*b]).is_err() {
