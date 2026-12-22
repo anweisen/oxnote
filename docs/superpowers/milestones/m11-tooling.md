@@ -2,9 +2,9 @@
 
 Status: in progress (closed 2026-12-07, reopened 2026-12-22 for M11-6 and M11-7).
 
-Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo rules (style, private names, crate layers)
-are checked by machines instead of remembered. No new dependencies
-without the user's OK (Dependabot and GitHub attestations are GitHub features, not crates).
+Goal: every build a tester runs is traceable to a commit, CI is reproducible and hardened, and repo rules (style,
+private names, crate layers) are checked by machines instead of remembered. No new dependencies without the user's OK
+(Dependabot and GitHub attestations are GitHub features, not crates).
 
 Result: every binary and the web footer show version, commit, `-dirty` and profile; `release.yml` builds attested,
 checksummed zips (Windows check passed); CI runs on a pinned toolchain with SHA-pinned actions, Dependabot and one
