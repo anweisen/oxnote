@@ -286,10 +286,13 @@ mod fs {
       tmp.push(format!(".{}.tmp", std::process::id()));
       let tmp = PathBuf::from(tmp);
       let mut file = File::create(&tmp)?;
-      file.write_all(data)?;
-      file.sync_all()?;
+      let written = file.write_all(data).and_then(|()| file.sync_all());
       drop(file);
-      fs::rename(&tmp, &target)
+      let replaced = written.and_then(|()| fs::rename(&tmp, &target));
+      if replaced.is_err() {
+        let _ = fs::remove_file(&tmp);
+      }
+      replaced
     }
 
     fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
@@ -370,6 +373,19 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("oxnote-storage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     exercise(&mut FsStorage::new(&dir));
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  #[test]
+  fn a_failed_replace_leaves_no_temporary_file() {
+    let dir = std::env::temp_dir().join(format!("oxnote-replace-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // a folder with something in it cannot be replaced by a file
+    std::fs::create_dir_all(dir.join("index.bin/x")).unwrap();
+    let mut s = FsStorage::new(&dir);
+    assert!(s.replace("index.bin", b"1").is_err());
+    assert_eq!(s.list("").unwrap(), vec!["index.bin"]);
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

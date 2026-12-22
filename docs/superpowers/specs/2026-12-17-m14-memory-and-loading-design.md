@@ -235,7 +235,14 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     - Desktop idle and page switch saves (M14-6) capture the log position, metadata and dirty pages together.
       The worker shares block payloads and text documents until edited, copies verified staged bytes and keeps the
       previous generation of committed files available to the editor until the next save. A changed revision leaves
-      the live store dirty. The editor keeps its staged files until close or a synchronous snapshot.
+      the live store dirty. The editor keeps its staged files until close or a synchronous snapshot. A job that finds
+      a staged page replaced by a later edit is no error; an unreadable cache file rebuilds the store from the logs.
+    - Opening another notebook shows it at once while the replaced one is saved in the background. The window keeps a
+      claim on each folder until its writer lock is gone, so opening that folder again waits (loading) instead of
+      opening read-only. Between two notebooks the canvas is empty and takes no input. Quitting waits for all saves.
+    - Temporary files of interrupted saves (`<name>.<pid>.tmp`, only names the cache itself generates) are removed
+      after a snapshot, and in folders of other formats at open, once they did not change for 10 minutes: a younger
+      one may belong to a running save.
     - Stale staged folders of every device (incl. the nil device of CLI reads) are removed at open and after each
       snapshot: those not named `<time>-<id>`, and those whose newest file (an empty folder: the folder itself) was
       not written or read for 7 days (`Storage::modified_secs`; where a storage has no file times, the start time in

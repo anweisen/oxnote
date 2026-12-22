@@ -27,15 +27,26 @@ pub fn is_store(path: &Path) -> bool {
 pub fn load(path: &Path, cache: bool) -> Result<Opened> {
   if is_store(path) {
     // A reader needs no installation id. Its own cache uses the nil device.
-    return Ok(Opened::Store(Box::new(open_reader(path, cache, Uuid::nil())?)));
+    return Ok(Opened::Store(Box::new(open_reader(path, cache)?)));
   }
   let import = import_path(path).with_context(|| format!("importing {}", path.display()))?;
   Ok(Opened::Imported(import))
 }
 
-/// The notebook folder `path` for reading as `device`, with the snapshot cache unless `cache` is false. While another
-/// process writes the notebook, the cache is read but not written.
-pub fn open_reader(path: &Path, cache: bool, device: Uuid) -> Result<Store<FsStorage, FsStorage>> {
+/// The notebook folder `path` seen as this installation's `device`, with the snapshot cache unless `cache` is false.
+/// Never writes the cache: that needs the device's writer lock, and an app starting meanwhile would open read-only.
+pub fn open_as_device(path: &Path, cache: bool, device: Uuid) -> Result<Store<FsStorage, FsStorage>> {
+  let opening = || format!("opening {}", path.display());
+  let storage = FsStorage::new(path);
+  let notebook = notebook_id_in(&storage).with_context(opening)?;
+  let dir = device::snapshot_dir(notebook).filter(|_| cache);
+  Store::open_read_only(storage, dir.map(FsStorage::new), device).with_context(opening)
+}
+
+/// The notebook folder `path` for reading, with the snapshot cache of the nil device unless `cache` is false. While
+/// another process writes the notebook, the cache is read but not written.
+fn open_reader(path: &Path, cache: bool) -> Result<Store<FsStorage, FsStorage>> {
+  let device = Uuid::nil();
   let opening = || format!("opening {}", path.display());
   let storage = FsStorage::new(path);
   let notebook = notebook_id_in(&storage).with_context(opening)?;

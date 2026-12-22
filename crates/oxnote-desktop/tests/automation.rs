@@ -1452,6 +1452,7 @@ fn edits_reach_the_snapshot_on_switch_replace_and_quit() {
   pen_stroke(&mut c, json!({}));
   c.ok(json!({"cmd": "wait_idle"}));
   c.ok(json!({"cmd": "open", "path": other}));
+  c.ok(json!({"cmd": "wait_idle"}));
   let replaced = read();
   assert_ne!(replaced, switched, "another notebook opened");
   stop(app, c);
@@ -1874,4 +1875,147 @@ fn resizing_the_window_renders_no_frame() {
   let frames = &c.ok(json!({"cmd": "stats"}))["frame_ms"]["n"];
   assert_eq!(frames, 0, "frames rendered while resizing");
   stop(app, c);
+}
+
+/// Holds up a running app's save of `notebook`: the save's temporary index file is a pipe, which it can only open once
+/// somebody reads. That save then fails (a pipe cannot be synced) and the app writes the snapshot again.
+#[cfg(unix)]
+struct HeldSave(PathBuf);
+
+#[cfg(unix)]
+impl HeldSave {
+  /// Opens `notebook`, draws a stroke and switches pages, whose save now waits.
+  fn start(dir: &Path, notebook: &Path, app: &App, c: &mut Client) -> HeldSave {
+    c.ok(json!({"cmd": "open", "path": notebook}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    pen_stroke(c, json!({}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let index = snapshot_index(dir, notebook);
+    let pipe = index.with_file_name(format!("index.bin.{}.tmp", app.child.id()));
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    c.ok(json!({"cmd": "page", "index": 1}));
+    HeldSave(pipe)
+  }
+
+  fn release(self) {
+    std::fs::read(self.0).unwrap();
+  }
+
+  /// From another thread after `delay`, while this one waits for the app.
+  fn release_after(self, delay: Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+      std::thread::sleep(delay);
+      self.release();
+    })
+  }
+}
+
+/// The app without idle saves, and a client that expects answers within [`QUICK`].
+#[cfg(unix)]
+fn start_quick(dir: &Path) -> (App, Client) {
+  let mut app = App::start_env(dir, &["--readback"], &[("OXNOTE_IDLE_FLUSH_MS", "3600000")]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, QUICK).unwrap();
+  c.ok(json!({"token": token}));
+  (app, c)
+}
+
+/// M14-6 review: notebook A -> B -> A while A is still being saved. B is usable at once and every stroke the app
+/// takes is kept; A opens writable again.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_notebook_still_being_saved_blocks_neither_the_next_nor_its_own_reopening() {
+  let dir = TempDir::new("drain-switch");
+  let a = synthetic_memory_notebook(&dir, false);
+  let b = fixture_notebook(&dir);
+  let before = (strokes(&a), strokes(&b));
+  let (app, mut c) = start_quick(&dir);
+  let held = HeldSave::start(&dir, &a, &app, &mut c);
+
+  c.ok(json!({"cmd": "open", "path": b}));
+  let started = Instant::now();
+  // refused until B's page is there, never taken and dropped
+  while c.ok(pen("down", &[(300.0, 300.0)]))["inking"] != true {
+    c.ok(pen("up", &[]));
+    assert!(started.elapsed() < QUICK, "B takes no pen while A is saved");
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  c.ok(pen("move", &[(350.0, 320.0)]));
+  c.ok(pen("up", &[(400.0, 330.0)]));
+
+  let released = held.release_after(Duration::from_secs(1));
+  c.ok(json!({"cmd": "open", "path": a}));
+  released.join().unwrap();
+  c.ok(json!({"cmd": "wait_idle"}));
+  pen_stroke(&mut c, json!({}));
+  stop(app, c);
+  assert_eq!(strokes(&b), before.1 + 1, "the stroke drawn while A was saved");
+  assert_eq!(strokes(&a), before.0 + 2, "A opened writable again");
+}
+
+/// M14-6 review: quitting waits for every notebook still being saved, however long GPUI would wait.
+#[cfg(unix)]
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn quit_finishes_the_save_of_a_replaced_notebook() {
+  let dir = TempDir::new("drain-quit");
+  let a = synthetic_memory_notebook(&dir, false);
+  let b = fixture_notebook(&dir);
+  let (mut app, mut c) = start_quick(&dir);
+  let held = HeldSave::start(&dir, &a, &app, &mut c);
+  let before = std::fs::read(snapshot_index(&dir, &a)).unwrap();
+  c.ok(json!({"cmd": "open", "path": b}));
+  c.ok(json!({"cmd": "quit"}));
+  std::thread::sleep(Duration::from_secs(1));
+  assert!(app.child.try_wait().unwrap().is_none(), "the app left a save behind");
+  held.release();
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+  assert_ne!(std::fs::read(snapshot_index(&dir, &a)).unwrap(), before);
+}
+
+/// M14-6 review: once the window let go of a notebook, its page goes from the canvas, which takes no pen input.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_closed_page_stops_looking_editable() {
+  let (_dir, notebook, before, mut app, mut c) = open_fixture("closed-page");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  assert!(!state(&mut c)["content"].is_null());
+  // opening it again closes it first, then fails
+  let header = std::fs::read(notebook.join("oxnote.json")).unwrap();
+  std::fs::write(notebook.join("oxnote.json"), b"damaged").unwrap();
+  let answer = c.send(&json!({"cmd": "open", "path": notebook})).unwrap();
+  assert_eq!(answer["ok"], false, "{answer}");
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(state(&mut c)["content"].is_null(), "the closed page is still shown");
+  assert_eq!(c.ok(pen("down", &[(300.0, 300.0)]))["inking"], false);
+  c.ok(pen("up", &[(310.0, 300.0)]));
+  // and it opens again
+  std::fs::write(notebook.join("oxnote.json"), header).unwrap();
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "quit"}));
+  assert!(app.wait_exit(Duration::from_secs(30)).success());
+  assert_eq!(strokes(&notebook), before + 1);
+}
+
+/// M14-6: a stroke in progress when the next notebook is ready stays on the page it was started on.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_in_progress_is_kept_by_the_notebook_it_was_started_in() {
+  let (dir, notebook, before, app, mut c) = open_fixture("stroke-switch");
+  let other_dir = dir.join("other");
+  std::fs::create_dir_all(&other_dir).unwrap();
+  let other = fixture_notebook(&other_dir);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(pen("down", &[(300.0, 300.0)]));
+  c.ok(pen("move", &[(350.0, 320.0)]));
+  c.ok(json!({"cmd": "open", "path": other}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(pen("move", &[(400.0, 330.0)]));
+  c.ok(pen("up", &[(410.0, 330.0)]));
+  stop(app, c);
+  assert_eq!((strokes(&notebook), strokes(&other)), (before + 1, before));
 }

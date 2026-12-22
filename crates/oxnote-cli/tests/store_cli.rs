@@ -519,3 +519,27 @@ fn info_warms_a_cold_cache_only_with_the_lock() {
   assert!(opened.cache_warm());
   std::fs::remove_dir_all(&home).unwrap();
 }
+
+/// `status` reads as the installation's own device, whose writer lock belongs to the app.
+#[test]
+fn status_never_takes_the_devices_writer_lock() {
+  let home = temp_dir("status-lock");
+  let source = testdata("onenote-rs/New Section 1.one");
+  let store = home.join("Status.oxnote");
+  ok(oxnote(&home, &[&"--no-cache", &"import", &source, &store]));
+  let cache = snapshot_dir(&home, &store);
+  let device = std::fs::read_to_string(device_file(&home)).unwrap();
+  // taking the lock creates its file
+  let lock = cache.join(format!("{}.lock", device.trim()));
+  std::fs::remove_file(&lock).unwrap();
+  let cold = ok(oxnote(&home, &[&"status", &store]));
+  assert!(!lock.exists(), "status took the writer lock");
+  assert!(!cache.join("v4").exists(), "status wrote the cache");
+  // the same answer beside a running app, and from a warm cache
+  let held = hold_writer_lock(&home, &store, device.trim());
+  assert_eq!(ok(oxnote(&home, &[&"status", &store])), cold);
+  drop(held);
+  ok(oxnote(&home, &[&"info", &store]));
+  assert_eq!(ok(oxnote(&home, &[&"status", &store])), cold);
+  std::fs::remove_dir_all(&home).unwrap();
+}

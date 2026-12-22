@@ -106,7 +106,7 @@ Which build is running: `oxnote --version` and `oxnote-desktop --version` print
 
 `oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
 exist or be empty. It writes a snapshot into the cache. Reading commands also refresh a missing or stale snapshot
-when they can take the writer lock immediately.
+when they can take the writer lock immediately; `status` never writes one.
 
 `oxnote render <input> --page <n or title> --out page.png [--zoom 1] [--margin 18] [--bundled-font]` draws one
 page with the canvas, headless, and prints upload and frame times. The page is a 1-based number in `info` order or a

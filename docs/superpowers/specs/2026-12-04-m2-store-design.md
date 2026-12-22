@@ -285,7 +285,10 @@ id lives in `oxnote/device-id` under the platform config directory (`%APPDATA%`,
 `$XDG_CONFIG_HOME` or `~/.config`), created on first use, or `--device <uuid>`. The snapshot cache is
 `oxnote/snapshots/<notebook>/` under the platform cache directory (`%LOCALAPPDATA%`, `~/Library/Caches`,
 `$XDG_CACHE_HOME` or `~/.cache`): `import` writes a snapshot there. Reading commands refresh the cache if no writer
-holds a lock and they can acquire theirs immediately. `--no-cache` skips reading and writing snapshots.
+holds a lock and they can acquire theirs immediately. They write it as the nil device, so beside the app's snapshot
+the cache holds a second full copy. `status` reads as this installation's device and never writes: holding that
+device's writer lock would make an app starting meanwhile open read-only. `--no-cache` skips reading and writing
+snapshots.
 
 ## Tests
 

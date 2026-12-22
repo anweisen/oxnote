@@ -893,12 +893,12 @@ fn edit_during_snapshot_stays_dirty_and_replays_over_the_saved_prefix() {
   let (go, wait) = std::sync::mpsc::channel();
   let worker = std::thread::spawn(move || {
     wait.recv().unwrap();
-    job.write().unwrap()
+    job.write()
   });
   store.apply(vec![add_stroke(pages[0].1, 60.)], 3).unwrap();
   let expected = store.notebook();
   go.send(()).unwrap();
-  store.finish_snapshot(worker.join().unwrap());
+  store.finish_snapshot(worker.join().unwrap()).unwrap();
   assert!(store.needs_snapshot());
   assert_eq!(store.notebook(), expected);
   assert_eq!(Store::open(folder.clone(), device(1)).unwrap().notebook(), expected);
@@ -907,7 +907,7 @@ fn edit_during_snapshot_stays_dirty_and_replays_over_the_saved_prefix() {
   assert_eq!(saved.notebook(), expected);
   drop(saved);
   let job = store.prepare_snapshot().unwrap();
-  store.finish_snapshot(job.write().unwrap());
+  store.finish_snapshot(job.write()).unwrap();
   assert!(!store.needs_snapshot());
   let saved = open();
   assert!(saved.cache_warm() && !saved.needs_snapshot());
@@ -935,7 +935,8 @@ fn interrupted_background_save_preserves_previous_index_and_staged_pages() {
   assert_eq!(store.loaded_page_count(), 0);
   let blocker = index.with_file_name(format!("index.bin.{}.tmp", std::process::id()));
   std::fs::create_dir(&blocker).unwrap();
-  assert!(store.prepare_snapshot().unwrap().write().is_err());
+  let failed = store.prepare_snapshot().unwrap().write();
+  assert!(store.finish_snapshot(failed).is_err());
   assert_eq!(std::fs::read(&index).unwrap(), old);
   assert!(store.needs_snapshot());
   assert_eq!(store.notebook(), expected);
@@ -977,8 +978,136 @@ fn loading_a_deleted_page_during_save_keeps_its_conflict_cleanup_dirty() {
   store.apply(vec![Op::DeletePage { id }], 2).unwrap();
   let job = store.prepare_snapshot().unwrap();
   store.pin_page(Some(id)).unwrap();
-  store.finish_snapshot(job.write().unwrap());
+  store.finish_snapshot(job.write()).unwrap();
   assert!(store.needs_snapshot());
+  drop(store);
+  std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn abandoned_temporary_files_are_removed_and_those_in_use_stay() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let folder = FsStorage::new(root.join("book"));
+  let cache = FsStorage::new(root.join("cache"));
+  let mut store = Store::create(folder.clone(), NOTEBOOK, device(1))
+    .unwrap()
+    .with_cache(cache.clone());
+  let pages = ink_pages(&mut store, 1);
+  store.write_snapshot().unwrap();
+  let put = |path: &str, abandoned: bool| {
+    let path = cache.root().join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&path).unwrap();
+    if abandoned {
+      let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+      file.set_modified(then).unwrap();
+    }
+    path
+  };
+  let own = format!("v4/{}", device(1));
+  let blob = format!("{}.0123456789abcdef.bin", pages[0].0.0);
+  let names = |pid: u32| {
+    [
+      format!("{own}/pages/{blob}.{pid}.tmp"),
+      format!("{own}/blocks.0123456789abcdef.bin.{pid}.tmp"),
+      format!("{own}/index.bin.{pid}.tmp"),
+    ]
+  };
+  // the second and third saves write in the background and in the foreground
+  for (time, background) in [(2, true), (3, false)] {
+    let gone = names(4242).map(|n| put(&n, true));
+    let used: Vec<_> = names(4243)
+      .iter()
+      .chain(&names(std::process::id()))
+      .map(|n| put(n, false))
+      .collect();
+    let foreign = [
+      put(&format!("{own}/pages/notes.4242.tmp"), true),
+      put(&format!("{own}/pages/{blob}.mine.tmp"), true),
+      put(&format!("{own}/notes.tmp"), true),
+    ];
+    store.apply(vec![add_stroke(pages[0].1, 50.)], time).unwrap();
+    if background {
+      let saved = store.prepare_snapshot().unwrap().write();
+      store.finish_snapshot(saved).unwrap();
+    } else {
+      store.write_snapshot().unwrap();
+    }
+    for path in gone {
+      assert!(!path.exists(), "abandoned: {}", path.display());
+    }
+    // this process's own index file was renamed into place by the save itself
+    for path in used
+      .iter()
+      .filter(|p| !p.ends_with(format!("index.bin.{}.tmp", std::process::id())))
+    {
+      assert!(path.exists(), "in use: {}", path.display());
+    }
+    for path in foreign {
+      assert!(path.exists(), "foreign: {}", path.display());
+    }
+  }
+  drop(store);
+  // an old format's folder goes completely, unless a save still writes there
+  let old = format!("v3/{}", device(2));
+  put(&format!("{old}/pages/{blob}.4242.tmp"), true);
+  put(&format!("{old}/index.bin.4242.tmp"), true);
+  let used = put(&format!("v2/{}/index.bin.4243.tmp", device(2)), false);
+  drop(Store::open_with_cache(folder, cache.clone(), device(1)).unwrap());
+  assert!(!cache.root().join("v3").exists());
+  assert!(used.exists());
+  std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Two pages saved, the first edited and moved out of memory.
+fn with_a_staged_page(root: &std::path::Path) -> (Store<FsStorage, FsStorage>, Vec<(PageId, BlockId)>) {
+  let mut store = Store::create(FsStorage::new(root.join("book")), NOTEBOOK, device(1))
+    .unwrap()
+    .with_cache(FsStorage::new(root.join("cache")));
+  let pages = ink_pages(&mut store, 2);
+  store.write_snapshot().unwrap();
+  store.set_page_cache_budget(0);
+  store.apply(vec![add_stroke(pages[0].1, 50.)], 2).unwrap();
+  store.pin_page(None).unwrap();
+  assert_eq!(store.loaded_page_count(), 0);
+  (store, pages)
+}
+
+#[test]
+fn a_page_staged_again_during_a_save_is_no_error() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let (mut store, pages) = with_a_staged_page(&root);
+  let job = store.prepare_snapshot().unwrap();
+  store.apply(vec![add_stroke(pages[0].1, 60.)], 3).unwrap();
+  store.pin_page(None).unwrap();
+  let expected = store.notebook();
+  let events = store.warnings().len();
+  store.finish_snapshot(job.write()).unwrap();
+  assert!(store.needs_snapshot());
+  assert_eq!(store.warnings().len(), events, "nothing was rebuilt");
+  let job = store.prepare_snapshot().unwrap();
+  store.finish_snapshot(job.write()).unwrap();
+  assert!(!store.needs_snapshot());
+  assert_eq!(store.notebook(), expected);
+  drop(store);
+  std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_background_save_over_a_damaged_page_rebuilds_from_the_logs() {
+  let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+  let (mut store, _) = with_a_staged_page(&root);
+  let expected = Store::open(store.storage().clone(), device(1)).unwrap().notebook();
+  let staged = root.join(format!("cache/v4/{}/staged", device(1)));
+  let folder = std::fs::read_dir(staged).unwrap().next().unwrap().unwrap().path();
+  let file = std::fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
+  std::fs::write(file, b"damaged").unwrap();
+  let job = store.prepare_snapshot().unwrap();
+  assert!(store.finish_snapshot(job.write()).is_err(), "reported");
+  assert_eq!(store.notebook(), expected);
+  let job = store.prepare_snapshot().unwrap();
+  store.finish_snapshot(job.write()).unwrap();
+  assert!(!store.needs_snapshot());
   drop(store);
   std::fs::remove_dir_all(root).unwrap();
 }

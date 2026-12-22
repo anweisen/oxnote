@@ -4,7 +4,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -206,6 +207,67 @@ impl Loads {
   }
 }
 
+/// The notebook folders this window has open, is loading or still saves. Each copy keeps its [`Claim`] until it let go
+/// of the writer lock, so opening the folder again waits for that instead of finding the lock and opening read-only.
+#[derive(Clone, Default)]
+pub struct Claims(Arc<Mutex<Claimed>>);
+
+#[derive(Default)]
+struct Claimed {
+  paths: Vec<PathBuf>,
+  waiting: Vec<Waker>,
+}
+
+pub struct Claim {
+  path: PathBuf,
+  claims: Claims,
+}
+
+impl Claims {
+  fn lock(&self) -> MutexGuard<'_, Claimed> {
+    self.0.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
+  /// Claims `path` once no other copy of it is left.
+  pub async fn claim(&self, path: &Path) -> Claim {
+    let path = canonical(path);
+    std::future::poll_fn(|cx| {
+      let mut claimed = self.lock();
+      if claimed.paths.contains(&path) {
+        claimed.waiting.push(cx.waker().clone());
+        return Poll::Pending;
+      }
+      claimed.paths.push(path.clone());
+      Poll::Ready(())
+    })
+    .await;
+    Claim {
+      path,
+      claims: self.clone(),
+    }
+  }
+}
+
+impl Claim {
+  pub fn is(&self, path: &Path) -> bool {
+    self.path == canonical(path)
+  }
+}
+
+impl Drop for Claim {
+  fn drop(&mut self) {
+    let mut claimed = self.claims.lock();
+    claimed.paths.retain(|p| *p != self.path);
+    let waiting = std::mem::take(&mut claimed.waiting);
+    drop(claimed);
+    waiting.into_iter().for_each(Waker::wake);
+  }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+  path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// When the idle flush tries a failed snapshot write again (cache disk full, folder gone): after 10 s, doubling up
 /// to 5 min, instead of on every 2 s poll on the UI thread. A success resets it.
 #[derive(Default)]
@@ -288,6 +350,36 @@ mod tests {
     assert_eq!(pages.len(), 12);
     editor.open_page(pages[0]).unwrap();
     assert!(editor.page().is_some());
+  }
+
+  #[test]
+  fn a_claimed_folder_waits_for_the_copy_before_it() {
+    struct Woken(std::sync::atomic::AtomicBool);
+    impl std::task::Wake for Woken {
+      fn wake(self: Arc<Self>) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+      }
+    }
+    let woken = Arc::new(Woken(Default::default()));
+    let waker = Waker::from(woken.clone());
+    let mut cx = std::task::Context::from_waker(&waker);
+    let dir = TempDir::new("claims");
+    let claims = Claims::default();
+    let ready = |p: Poll<Claim>| match p {
+      Poll::Ready(claim) => claim,
+      Poll::Pending => panic!("not claimed"),
+    };
+    let first = ready(std::pin::pin!(claims.claim(&dir.0)).poll(&mut cx));
+    let respelled = dir.0.join(".");
+    assert!(first.is(&respelled));
+    let other = ready(std::pin::pin!(claims.claim(Path::new("other"))).poll(&mut cx));
+    let mut again = std::pin::pin!(claims.claim(&respelled));
+    assert!(again.as_mut().poll(&mut cx).is_pending());
+    drop(first);
+    assert!(woken.0.load(std::sync::atomic::Ordering::SeqCst));
+    let again = ready(again.poll(&mut cx));
+    drop((other, again));
+    assert!(claims.lock().paths.is_empty());
   }
 
   fn stroke(x: f32) -> oxnote_core::Stroke {

@@ -292,6 +292,9 @@ impl Viewer {
     if self.doc.as_ref().is_some_and(|doc| doc.saving.is_some()) {
       return Some("saving the snapshot");
     }
+    if self.draining.iter().any(|task| !task.is_ready()) {
+      return Some("saving the notebook open before");
+    }
     let page_open = self.doc.as_ref().is_some_and(|d| d.editor.page_id().is_some());
     if self.ready.is_some() || (page_open && self.prepared != self.generation) {
       return Some("preparing the page");

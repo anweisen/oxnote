@@ -24,7 +24,7 @@ use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
 use crate::image_worker::{Image, ImageWorker};
-use crate::load::{FlushBackoff, Loaded, Loads, NotebookEditor, load};
+use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
 use crate::pen::{PadGesture, PenEvent};
 use crate::stats::Samples;
@@ -57,10 +57,12 @@ struct Doc {
   /// Shared with the page-prepare and PDF workers.
   assets: Arc<dyn AssetSource + Send + Sync>,
   editor: NotebookEditor,
-  saving: Option<gpui::Task<Result<oxnote_store::SavedSnapshot, StoreError>>>,
+  saving: Option<gpui::Task<oxnote_store::SavedSnapshot>>,
   save_again: bool,
   /// This window writes the notebook as this device; `None` while another process does (or without a cache folder).
   _lock: Option<oxnote_store::local::WriterLock>,
+  /// Dropped after the lock; `None` for a OneNote import.
+  claim: Option<Claim>,
 }
 
 impl Doc {
@@ -68,9 +70,9 @@ impl Doc {
   async fn finish_writes(&mut self) {
     let Some(store) = self.editor.store_mut() else { return };
     if let Some(task) = self.saving.take()
-      && let Ok(saved) = task.await
+      && let Err(e) = store.finish_snapshot(task.await)
     {
-      store.finish_snapshot(saved);
+      eprintln!("writing the snapshot cache: {e}");
     }
     if store.needs_snapshot()
       && let Err(e) = store.write_snapshot()
@@ -153,6 +155,11 @@ struct Viewer {
   doc: Option<Doc>,
   /// The notebook being opened in the background; only the newest load is applied.
   loading: Loads,
+  claims: Claims,
+  /// Replaced documents still being saved in the background.
+  draining: Vec<gpui::Task<()>>,
+  /// No page of the open notebook is on the canvas yet: it is empty, says so and takes no input.
+  blank: bool,
   selected: Option<PageId>,
   /// Bumped on every page selection; a prepared page from an older generation is dropped.
   generation: u64,
@@ -269,54 +276,53 @@ impl Viewer {
     if self.loading.is_loading(&path) {
       return;
     }
-    let mut closing = None;
-    // the same notebook again: this window lets go of it first, or the new copy would find it locked
+    // the same notebook again: this window lets go of it first, or the new copy would wait for it forever
     if self
       .doc
       .as_ref()
-      .and_then(|d| d.editor.store())
-      .is_some_and(|s| crate::load::same_path(s.storage().root(), &path))
+      .and_then(|d| d.claim.as_ref())
+      .is_some_and(|c| c.is(&path))
     {
-      let Ok(task) = self.close_for_open(cx) else { return };
-      closing = task;
+      if !self.close_for_open(cx) {
+        return;
+      }
       self.selected = None;
     }
     self.status = format!("loading {}", path.display());
     let id = self.loading.start(path.clone());
+    let claims = self.claims.clone();
     let t = Instant::now();
     cx.spawn(async move |this, cx| {
-      if let Some(task) = closing {
-        task.await;
+      let claim = match is_store(&path) {
+        true => Some(claims.claim(&path).await),
+        false => None,
+      };
+      if !matches!(this.update(cx, |this, _| this.loading.is_current(id)), Ok(true)) {
+        return;
       }
       let result = cx.background_executor().spawn(async move { load(&path) }).await;
-      if result.is_ok() {
-        let Ok(Ok(task)) = this.update(cx, |this, cx| {
-          if !this.loading.is_current(id) {
-            return Err(());
-          }
-          this.close_for_open(cx).inspect_err(|_| {
-            this.loading.finish(id);
-          })
-        }) else {
-          return;
-        };
-        if let Some(task) = task {
-          task.await;
-        }
-      }
       let _ = this.update(cx, |this, cx| {
         // a later open replaced this one: dropped, and it answers no automation request
-        if !this.loading.finish(id) {
-          return;
+        if this.loading.finish(id) && (result.is_err() || this.close_for_open(cx)) {
+          this.loaded(result, claim, t.elapsed(), cx);
+        } else {
+          // the writer lock goes before the claim on it
+          drop(result);
+          drop(claim);
         }
-        this.loaded(result, t.elapsed(), cx);
         cx.notify();
       });
     })
     .detach();
   }
 
-  fn loaded(&mut self, result: anyhow::Result<(Loaded, NotebookEditor)>, took: Duration, cx: &mut Context<Self>) {
+  fn loaded(
+    &mut self,
+    result: anyhow::Result<(Loaded, NotebookEditor)>,
+    claim: Option<Claim>,
+    took: Duration,
+    cx: &mut Context<Self>,
+  ) {
     let (loaded, editor) = match result {
       Ok(opened) => opened,
       Err(e) => {
@@ -372,13 +378,13 @@ impl Viewer {
       assets: Arc::from(loaded.assets),
       editor,
       _lock: loaded.lock,
+      claim,
       saving: None,
       save_again: false,
     });
     self.update_sync();
     self.watch_folder(cx);
     self.select(first, cx);
-    // The client may read the previous notebook's snapshot as soon as open returns.
     if let Some(a) = &mut self.automation {
       a.opened(crate::automation::protocol::Response::ok_with(
         serde_json::json!({"pages": pages.len(), "warnings": loaded.warnings.len()}),
@@ -549,6 +555,7 @@ impl Viewer {
     self.request_prepare(window, cx);
     let mut prepare = None;
     if let Some((page, took)) = self.ready.take() {
+      self.blank = false;
       let mut page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
       self.redraw = true;
@@ -798,8 +805,12 @@ impl Viewer {
   }
 
   /// True (and says why) while this device's own log cannot be read: an edit started now could not be saved, so a
-  /// stroke would vanish at pointer-up. Asks the store, not the cached status, which polls only every 2 s.
+  /// stroke would vanish at pointer-up. Asks the store, not the cached status, which polls only every 2 s. Also true
+  /// while the canvas is blank, which shows by itself.
   fn refuse_paused(&mut self, cx: &mut Context<Self>) -> bool {
+    if self.blank {
+      return true;
+    }
     let Some(why) = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())) else {
       return false;
     };
@@ -1212,7 +1223,7 @@ impl Viewer {
   fn sync_pen(&self) {
     let Some(pen) = self.host.pen_input() else { return };
     let routed = !self.space && self.tool != Some(Tool::Text);
-    let paused = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
+    let paused = self.blank || sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
     // no style: the window procedure draws no wet ink for a stroke the editor will refuse
     let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
       let ink = match d.editor.pen_tool() {
@@ -1507,18 +1518,40 @@ impl Viewer {
     Ok(())
   }
 
-  fn close_for_open(&mut self, cx: &mut Context<Self>) -> Result<Option<gpui::Task<()>>, ()> {
+  /// Lets go of the open notebook, which finishes its writes in the background; false if it has to stay open.
+  fn close_for_open(&mut self, cx: &mut Context<Self>) -> bool {
+    // a stroke in progress belongs to the page it was started on
+    self.pointer_up(cx);
     if let Err(message) = self.close_doc(cx) {
       if let Some(a) = &mut self.automation {
         a.opened(crate::automation::protocol::Response::err(message));
       }
-      return Err(());
+      return false;
     }
-    Ok(self.doc.take().map(|mut doc| {
-      cx.background_executor().spawn(async move {
+    self.draining.retain(|task| !task.is_ready());
+    if let Some(mut doc) = self.doc.take() {
+      self.draining.push(cx.background_executor().spawn(async move {
         doc.finish_writes().await;
-      })
-    }))
+        drop(doc);
+      }));
+      self.clear_canvas();
+    }
+    true
+  }
+
+  /// The page on the canvas is not open any more. A page still being prepared for it is dropped.
+  fn clear_canvas(&mut self) {
+    self.blank = true;
+    self.ready = None;
+    self.since_prepare.clear();
+    self.generation += 1;
+    self.wanted.store(self.generation, Ordering::Relaxed);
+    self.host.with_canvas(&mut |device, queue, canvas| {
+      canvas.clear_page();
+      canvas.set_wet(device, queue, &[]);
+    });
+    self.set_page_bounds(None);
+    self.redraw = true;
   }
 
   /// The task stays with its document so close can drain it even if the foreground callback never runs.
@@ -1547,16 +1580,13 @@ impl Viewer {
             let Some(task) = &mut doc.saving else {
               return Poll::Ready(());
             };
-            let Poll::Ready(result) = std::pin::Pin::new(task).poll(waker) else {
+            let Poll::Ready(saved) = std::pin::Pin::new(task).poll(waker) else {
               return Poll::Pending;
             };
             doc.saving = None;
             let again = std::mem::take(&mut doc.save_again);
-            match result {
-              Ok(saved) => {
-                if let Some(store) = doc.editor.store_mut() {
-                  store.finish_snapshot(saved);
-                }
+            match doc.editor.store_mut().map_or(Ok(()), |s| s.finish_snapshot(saved)) {
+              Ok(()) => {
                 this.flush_backoff.succeeded();
                 if again {
                   this.flush_snapshot(cx);
@@ -2078,6 +2108,23 @@ impl Render for Viewer {
                 )
                 .size_full(),
               )
+              .when(
+                self.blank && (self.doc.is_some() || self.loading.path().is_some()),
+                |d| {
+                  d.child(
+                    div()
+                      .absolute()
+                      .top(px(12.0))
+                      .left(px(12.0))
+                      .px_2()
+                      .py_1()
+                      .rounded_md()
+                      .bg(rgb(0x2b2f36))
+                      .child(overlay_probe(entity.clone()))
+                      .child("Loading..."),
+                  )
+                },
+              )
               .child(
                 div()
                   .absolute()
@@ -2128,6 +2175,9 @@ pub fn run(mut opts: Options) {
               bench_requested: opts.bench,
               doc: None,
               loading: Loads::default(),
+              claims: Claims::default(),
+              draining: Vec::new(),
+              blank: true,
               selected: None,
               generation: 0,
               wanted: Arc::new(AtomicU64::new(0)),
@@ -2219,12 +2269,16 @@ pub fn run(mut opts: Options) {
               if let Err(e) = this.save_doc() {
                 eprintln!("Text not saved on exit: {e}");
               }
-              let doc = this.doc.take();
-              async move {
-                if let Some(mut doc) = doc {
+              // blocks: GPUI gives up on a returned future after 200 ms, and a large page takes longer to save
+              pollster::block_on(async {
+                for task in this.draining.drain(..) {
+                  task.await;
+                }
+                if let Some(mut doc) = this.doc.take() {
                   doc.finish_writes().await;
                 }
-              }
+              });
+              async {}
             })
             .detach();
             window.focus(&v.focus, cx);

@@ -213,7 +213,7 @@ fn status(path: &Path, cache: bool) -> Result<()> {
   }
   // never creates a device id: without one, every log is another device's
   let device = device::existing_device_id().unwrap_or(Uuid::nil());
-  let status = source::open_reader(path, cache, device)?.sync_status();
+  let status = source::open_as_device(path, cache, device)?.sync_status();
   println!("{}", status.summary());
   for line in status.lines() {
     println!("{}", line.text);
