@@ -915,6 +915,40 @@ mod tests {
   }
 
   #[test]
+  fn conflict_copies_in_the_picked_folder_are_read_and_never_changed() {
+    let (mut files, original) = notebook_folder("Notes.oxnote/");
+    let title = |seq: u32, title: &str| {
+      let op = format!(r#"{{"type":"set_notebook","name":"{title}"}}"#);
+      format!("{{\"seq\":{seq},\"clock\":9000,\"time\":0,\"op\":{op}}}\n").into_bytes()
+    };
+    let copies = [
+      format!("Notes.oxnote/log/{DEVICE}/00000000 (1).jsonl"),
+      format!("Notes.oxnote/log/{DEVICE}/00000000-LAPTOP.jsonl"),
+    ];
+    files.push((copies[0].clone(), title(9000, "one")));
+    files.push((copies[1].clone(), title(9000, "two")));
+    let mut opened = open_files(files, Vec::new(), DEVICE, Vec::new()).unwrap();
+    assert_ne!(opened.editor.meta().name, original.name);
+    let lines = problem_lines(&opened.sync_status().unwrap());
+    assert!(
+      lines.iter().any(|l| l.contains("device id used by two installations")),
+      "{lines:?}"
+    );
+    assert!(opened.edit_refusal().is_none());
+    // edits of this browser continue above the copies, in a file of its own
+    let at = opened.editor.store().unwrap().sync_status().devices[0].last_seq;
+    assert_eq!(at, Some(9000));
+    let op = oxnote_store::Op::SetNotebook {
+      name: Some("three".into()),
+      color: None,
+    };
+    opened.editor.store_mut().unwrap().apply(vec![op], 1).unwrap();
+    let changed = opened.changed_files();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(!copies.contains(&changed[0]), "{changed:?}");
+  }
+
+  #[test]
   fn edits_pause_while_this_devices_log_is_unreadable() {
     let (files, original) = notebook_folder("Notes.oxnote/");
     let own = format!("Notes.oxnote/log/{DEVICE}/00000000.jsonl");

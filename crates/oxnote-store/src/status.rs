@@ -9,6 +9,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::op::OrderKey;
+use crate::segment::device_of;
 use crate::storage::Storage;
 use crate::store::{Store, Warning, asset_path};
 
@@ -44,6 +45,8 @@ pub struct DeviceStatus {
   pub torn: Vec<String>,
   /// Segment paths with an unreadable line in the middle, and that line (1-based).
   pub broken: Vec<(String, u64)>,
+  /// Sequence ranges (inclusive) with more than one operation: several installations write as this device.
+  pub clashes: Vec<(u64, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -104,20 +107,17 @@ fn short(device: Uuid) -> String {
   device.simple().to_string()[..8].to_string()
 }
 
-/// `log/<device>/...` -> the device.
-fn device_of(path: &str) -> Option<Uuid> {
-  let mut parts = path.split('/');
-  (parts.next() == Some("log")).then_some(())?;
-  Uuid::parse_str(parts.next()?).ok()
-}
-
 impl SyncStatus {
-  /// Missing assets, unreadable files, placeholders, sequence gaps, torn and broken segments, and paused edits.
+  /// Missing assets, unreadable files, placeholders, sequence gaps, torn and broken segments, devices whose id is
+  /// used twice, and paused edits.
   pub fn problems(&self) -> usize {
     let per_device: usize = self
       .devices
       .iter()
-      .map(|d| d.missing.len() + d.placeholders.len() + d.torn.len() + d.broken.len())
+      .map(|d| {
+        let clash = usize::from(!d.clashes.is_empty());
+        d.missing.len() + d.placeholders.len() + d.torn.len() + d.broken.len() + clash
+      })
       .sum();
     self.missing_assets.len() + self.unreadable.len() + per_device + usize::from(!self.writable)
   }
@@ -162,6 +162,10 @@ impl SyncStatus {
           format!("device {}: operations {a} to {b} missing", short(d.device)),
         );
       }
+    }
+    for d in self.devices.iter().filter(|d| !d.clashes.is_empty()) {
+      let n = d.clashes.iter().map(|(a, b)| b - a + 1).sum();
+      push(Level::Problem, format!("device {}: {}", short(d.device), clash_text(n)));
     }
     for d in &self.devices {
       for p in &d.placeholders {
@@ -215,6 +219,12 @@ impl SyncStatus {
   }
 }
 
+/// What `lines` and the warnings say about a device whose id several installations use, for `n` sequence numbers.
+pub(crate) fn clash_text(n: u64) -> String {
+  let operations = if n == 1 { "operation" } else { "operations" };
+  format!("{n} {operations} written twice with different content (device id used by two installations), all kept")
+}
+
 fn device_entry(devices: &mut BTreeMap<Uuid, DeviceStatus>, device: Uuid, this: Uuid) -> &mut DeviceStatus {
   devices.entry(device).or_insert_with(|| DeviceStatus {
     device,
@@ -227,6 +237,7 @@ fn device_entry(devices: &mut BTreeMap<Uuid, DeviceStatus>, device: Uuid, this: 
     placeholders: Vec::new(),
     torn: Vec::new(),
     broken: Vec::new(),
+    clashes: Vec::new(),
   })
 }
 
@@ -249,6 +260,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
         d.last_clock = Some(l.clock);
         d.last_time_ms = Some(l.time);
       }
+    }
+    for (&device, seqs) in &self.clashes {
+      device_entry(&mut devices, device, this).clashes = seqs.ranges().to_vec();
     }
     for path in &self.placeholders {
       if let Some(device) = device_of(path) {

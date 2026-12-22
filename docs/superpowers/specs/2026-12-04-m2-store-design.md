@@ -46,12 +46,18 @@ real OneNote first.
 - A device appends only to its newest segment. When a segment exceeds 4 MiB it starts the next one; older segments
   are never touched again, so sync clients upload small files. If its newest segment ends in a torn line (crash
   mid-write), the device starts a new segment instead of appending to it.
+- Conflict copies (M12): a sync client that keeps two versions of a file adds something to its name
+  (`00000003 (1).jsonl`, `00000003-<host>.jsonl`, `00000003.sync-conflict-<date>.jsonl`, `... (conflicted copy ...)`).
+  Every file in a log folder whose name starts with 8 digits and ends in `.jsonl` is a segment to read, and a folder in
+  `log/` whose name starts with a device id belongs to that device. Only the plain names are ever written; a copy of a
+  device's own log counts for its next seq and segment number. A copy cut short of its original adds nothing and is not
+  reported. When a copy goes away while the originals stay, the running store replays the files that are left.
 - Assets are written to `log/<device>/<hex>.tmp` (the device's own folder) and renamed into `assets/`;
   readers ignore names that are not 64 hex digits. Writing an existing hash is a no-op.
 - No snapshots or other caches in the folder: a `snapshots/` folder (written by early M2 builds) is ignored.
 - Unknown files and folders are ignored (sync clients add their own).
 - Cloud placeholders (M6): iCloud Drive leaves `.<name>.icloud` where a file is not downloaded yet. In
-  `log/<device>/`, `.<segment>.icloud` (segment = 8 digits + `.jsonl`) with no `<segment>` next to it stands for that
+  `log/<device>/`, `.<segment>.icloud` (segment = 8 digits + `.jsonl`, or a copy's name) with no `<segment>` next to it stands for that
   segment; in `assets/<h0h1>/`, `.<64 hex>.icloud` likewise for the asset. They are never read or written, only
   reported (warning and sync status; a placeholder in this device's own log pauses edits); once the real file is
   there the placeholder is ignored. Other dot files stay ignored. A file that exists but cannot be read (any I/O error
@@ -74,7 +80,9 @@ One JSON object per line:
   refresh that brought ops, and `{}` on a device's first batch); absent otherwise and in logs written before M6. The
   `seen` for an op is the latest one its device wrote at or before its seq. Readers that do not know it ignore it, so
   the format stays 1. It is only used for the conflict report below, never for ordering or merging.
-- Total order of all ops: (`clock`, `device`, `seq`). Every device replays all ops it has in this order, so equal op
+- Total order of all ops: (`clock`, `device`, `seq`, content hash). The hash (SHA-256 of the line as the reader would
+  write it: field order, white space and unknown fields do not count) matters only for different ops with one key and is
+  computed only for those. Every device replays all ops it has in this order, so equal op
   sets give equal state. That makes the whole log a deterministic last-writer-wins CRDT: no op needs to commute.
 - A line that does not parse is skipped with a warning when it is the last line of a segment (upload in progress);
   anywhere else it is an error for that segment, whose remaining ops are skipped with a warning (the rest of the
@@ -83,7 +91,9 @@ One JSON object per line:
 - A line whose envelope (`seq`, `clock`, `time`) parses but whose `op` does not (an op type from a newer version) is
   skipped with a warning; its `seq` still counts as seen.
 - A gap in a device's `seq` (missing segment) is a warning; ops after it are still applied.
-- A `(device, seq)` seen twice (two installations sharing a device id) keeps the first copy read and warns.
+- A `(device, seq)` read twice with equal content counts once. Different content is a device id clash (two
+  installations sharing a device id): all of these ops apply, in the total order, and the sync status and warnings name
+  the device (M12).
 - Conflict report (M6, `crates/oxnote-store/src/conflict.rs`, shown by `Store::sync_status`): during replay, before
   an op applies, the store checks it against the last writer of what it touches. Op B did not know an earlier op A
   of another device if B's `seen` has no entry for A's device or one below A's seq; without any `seen` for B, only if
@@ -243,7 +253,7 @@ Conflict rules, all following from replay order:
   clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
   does nothing.
 - Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format, which stays 1): 2 since M9 (page backgrounds),
-  3 for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6). Format 4 snapshots
+  3 for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes (M12-1). Format 4 snapshots
   rebuild from logs. The cache directory layout stays `v4/`. A reader from before M9 skipped `set_page_background` and dropped
   `create_page.background` while building its snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of
   another format is ignored (warning) and the state is rebuilt from the logs. Bump it whenever an op or field is added
@@ -301,8 +311,10 @@ snapshots.
 - Compact strokes: seeded property tests (random strokes with extreme values, empty and single-point strokes, every
   channel combination) for `decode(encode(p)) == canonical(p)` and `encode(decode(s)) == s`; mutated and corrupt
   strings fail cleanly; canonicalization is idempotent and on the grid (`oxnote-core`).
-- Fuzz targets `replay_segment` (arbitrary bytes as a segment never panic, and a snapshot reopens to the same
-  notebook) and `stroke_points` (arbitrary strings never panic, what decodes is canonical and re-encodes to itself).
+- Conflict copies and device id clashes (`tests/copies.rs`): every naming style, arrival orders, snapshots, the own
+  log, copies that go away, and seeded random histories of installations sharing one id.
+- Fuzz targets `replay_segment` (arbitrary bytes as a segment and its conflict copies never panic, swapping the names
+  of two versions changes nothing, and a snapshot reopens to the same notebook) and `stroke_points` (arbitrary strings never panic, what decodes is canonical and re-encodes to itself).
 - CI: wasm32 job builds `oxnote-store`.
 
 ## Out of scope for M2

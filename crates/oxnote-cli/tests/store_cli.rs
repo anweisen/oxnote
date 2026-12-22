@@ -543,3 +543,25 @@ fn status_never_takes_the_devices_writer_lock() {
   assert_eq!(ok(oxnote(&home, &[&"status", &store])), cold);
   std::fs::remove_dir_all(&home).unwrap();
 }
+
+#[test]
+fn status_names_a_device_id_used_twice() {
+  let home = temp_dir("status-clash");
+  let store = home.join("Status.oxnote");
+  let source = testdata("onenote-rs/New Section 1.one");
+  ok(oxnote(&home, &[&"--no-cache", &"import", &source, &store]));
+  let device = std::fs::read_to_string(device_file(&home)).unwrap();
+  let dir = store.join("log").join(device.trim());
+  let line = |name: &str| {
+    format!("{{\"seq\":1,\"clock\":1,\"time\":0,\"op\":{{\"type\":\"set_notebook\",\"name\":\"{name}\"}}}}\n")
+  };
+  std::fs::write(dir.join("00000000 (1).jsonl"), line("another")).unwrap();
+  let out = ok(oxnote(&home, &[&"status", &store]));
+  assert!(out.starts_with("1 sync problem"), "{out}");
+  let short = &device[..8];
+  let clash = format!(
+    "device {short}: 1 operation written twice with different content (device id used by two installations), all kept"
+  );
+  assert!(out.contains(&clash), "{out}");
+  std::fs::remove_dir_all(&home).unwrap();
+}

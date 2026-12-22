@@ -1,5 +1,6 @@
 //! Arbitrary bytes as a log segment of a notebook folder: opening, refreshing and materializing must not panic,
-//! whatever the parser accepts (torn lines, broken JSON, hostile ops such as cycles or unknown ids).
+//! whatever the parser accepts (torn lines, broken JSON, hostile ops such as cycles or unknown ids). Conflict copies
+//! and a second writer with the same device id must give one state, whichever file holds which version.
 
 #![no_main]
 
@@ -15,11 +16,33 @@ fuzz_target!(|data: &[u8]| {
   );
   // the same bytes from two devices, so ops interleave and replay out of order
   let half = data.len() / 2;
-  storage.put("log/00000000-0000-0000-0000-000000000001/00000000.jsonl", data.to_vec());
   storage.put(
     "log/00000000-0000-0000-0000-000000000002/00000000.jsonl",
     data[..half].to_vec(),
   );
+  // device 1: two versions of one segment, split at a line end; device 2: also a copy of its folder
+  let line_end = data[half..].iter().position(|&b| b == b'\n');
+  let (version, other) = data.split_at(line_end.map_or(data.len(), |i| half + i + 1));
+  let (one, copy) = (
+    "log/00000000-0000-0000-0000-000000000001/00000000.jsonl",
+    "log/00000000-0000-0000-0000-000000000001/00000000 (1).jsonl",
+  );
+  storage.put(one, version.to_vec());
+  storage.put(copy, other.to_vec());
+  storage.put(
+    "log/00000000-0000-0000-0000-000000000002-LAPTOP/00000000.jsonl",
+    other.to_vec(),
+  );
+  let mut swapped = storage.clone();
+  swapped.put(one, other.to_vec());
+  swapped.put(copy, version.to_vec());
+  if let (Ok(a), Ok(b)) = (
+    Store::open(storage.clone(), Uuid::from_u128(3)),
+    Store::open(swapped, Uuid::from_u128(3)),
+  ) {
+    assert!(a.notebook() == b.notebook(), "the file names decide the state");
+    assert_eq!(a.sync_status().conflicts, b.sync_status().conflicts);
+  }
   let Ok(mut store) = Store::open_with_cache(storage, MemoryStorage::new(), Uuid::from_u128(3)) else {
     return;
   };

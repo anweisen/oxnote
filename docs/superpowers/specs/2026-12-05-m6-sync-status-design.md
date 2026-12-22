@@ -76,12 +76,16 @@ Gaps:
   later ops are not checked against the ops such a snapshot covers.
   Equal op sets replayed from scratch give equal conflict lists on every device.
 - **Status details** (accepted during Task 2): `problems()` counts missing assets, unreadable files, placeholders,
-  seq gaps, torn and broken segments, plus 1 while edits are paused (`writable` false, Problem line
+  seq gaps, torn and broken segments, device id clashes, plus 1 while edits are paused (`writable` false, Problem line
   `edits paused: this device's log cannot be read` right after the device lines). Summary `in sync (1 device)` /
   `in sync (N devices)`, `1 sync problem`, `N sync problems`. A nil device id (CLI and other read-only openers) is
   not listed as this device unless it has ops. Per device the store keeps the envelope with the highest seq read
   (`seq`, `clock`, `time`) and saves it in the snapshot as an optional `latest` map; snapshots without it still load,
   last clock and time are then unknown until new ops arrive.
+- **Device id clash** (M12-1): `DeviceStatus.clashes` lists the seqs that hold more than one operation; it is one
+  problem per device, `device <id>: N operations written twice with different content (device id used by two
+  installations), all kept`. It is saved in the snapshot and stays as long as the logs hold both. Conflict copies
+  themselves are read like segments and are no problem.
 - **Display text lives in the store** (`SyncStatus::summary`, `SyncStatus::lines`), so desktop, web and CLI show the
   same words. The summary appends `, M merged` when there are conflicts (`in sync (2 devices), 3 merged`).
 - **Edits are refused before they start while paused** (Task 4 and 5): desktop and web check `Store::writable()` at
@@ -110,6 +114,7 @@ pub struct DeviceStatus {
   pub placeholders: Vec<String>,           // segment paths that are cloud placeholders
   pub torn: Vec<String>,                   // segment paths
   pub broken: Vec<(String, u64)>,          // segment path, 1-based line it stops being readable at
+  pub clashes: Vec<(u64, u64)>,            // seqs with more than one operation (M12)
 }
 pub struct MissingAsset { pub asset: AssetId, pub path: String, pub problem: AssetProblem }
 pub enum AssetProblem { Absent, Placeholder, Incomplete { have: u64, want: u64 }, Unreadable(String) }

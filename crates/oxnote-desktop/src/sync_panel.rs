@@ -80,6 +80,7 @@ mod tests {
       placeholders: Vec::new(),
       torn: Vec::new(),
       broken: Vec::new(),
+      clashes: Vec::new(),
     }
   }
 

@@ -1,13 +1,16 @@
 # M12 Sync follow-ups
 
-Status: open. Goal: no edit is ever lost silently, also when sync clients or copied installations misbehave.
+Status: in progress. Goal: no edit is ever lost silently, also when sync clients or copied installations misbehave.
 
 Spec: [Sync follow-ups](../specs/2026-12-22-m12-sync-follow-ups-design.md).
 Plan: [Sync follow-ups](../plans/2026-12-22-m12-sync-follow-ups.md).
 
 ### M12-1 Conflict copies of log segments and cloned device ids
 
-Status: open.
+Status: in progress. Reading copies is implemented (2026-12-22, Task 1): any `<8 digits>*.jsonl` and any folder starting
+with a device id is read, equal ops count once, different ops with one (device, seq) all apply in one order and show as a
+problem naming the device; snapshot format 6. Opening a 100k-op log (24 MB) from the files takes as long as before
+(196 ms), 531 ms with a full copy of every segment. Open: cloned installations take a new device id (Task 2).
 
 Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
 `00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so

@@ -181,7 +181,8 @@ pub struct Envelope {
   pub op: Op,
 }
 
-/// Total order of all operations: Lamport clock, then device, then the device's sequence number.
+/// Total order of all operations: Lamport clock, then device, then the device's sequence number. Two installations
+/// sharing a device id can write different operations with one key; those sort by the hash of their content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct OrderKey {
   pub clock: u64,
@@ -239,7 +240,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    5,
+    6,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\

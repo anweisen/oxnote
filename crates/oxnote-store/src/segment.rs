@@ -10,7 +10,43 @@ use serde::Deserialize;
 use serde::de::IgnoredAny;
 use uuid::Uuid;
 
+use oxnote_core::ContentHash;
+
 use crate::op::Envelope;
+
+/// Segment number of a file in a device's log folder. Sync clients keep the eight digits and the extension when they
+/// put a second version beside a segment (`00000003 (1).jsonl`, `00000003-LAPTOP.jsonl`), so any such name is one to
+/// read; only the plain name is ever written.
+pub(crate) fn segment_number(name: &str) -> Option<u32> {
+  let digits = name.strip_suffix(".jsonl")?.get(..8)?;
+  digits
+    .bytes()
+    .all(|b| b.is_ascii_digit())
+    .then(|| digits.parse().ok())
+    .flatten()
+}
+
+/// The device a folder in `log/` belongs to: named by its id, or a copy of such a folder (`<id> (1)`).
+pub(crate) fn folder_device(name: &str) -> Option<Uuid> {
+  let id = name.get(..36)?;
+  Uuid::parse_str(id).ok().filter(|u| u.to_string() == id)
+}
+
+/// `log/<device>/...` -> the device, also for a copy of its folder.
+pub(crate) fn device_of(path: &str) -> Option<Uuid> {
+  folder_device(path.strip_prefix("log/")?.split('/').next()?)
+}
+
+pub(crate) fn segment_path(device: Uuid, n: u32) -> String {
+  format!("log/{device}/{n:08}.jsonl")
+}
+
+/// For a copy of a segment, or a segment in a copy of a device folder: the path of the segment itself.
+pub(crate) fn original_of(path: &str) -> Option<String> {
+  let n = segment_number(path.rsplit('/').next()?)?;
+  let original = segment_path(device_of(path)?, n);
+  (original != path).then_some(original)
+}
 
 /// A line whose envelope parsed but whose operation did not (an unknown type from a newer version, or a bad
 /// field): its `seq` still counts, the operation is skipped.
@@ -22,6 +58,14 @@ pub struct SkippedOp {
   pub seen: Option<BTreeMap<Uuid, u64>>,
   pub line: usize,
   pub error: String,
+  /// Hash of the line as JSON with sorted keys and no white space.
+  pub hash: ContentHash,
+}
+
+/// The same for every way to write the JSON value of `line`.
+fn json_hash(line: &[u8]) -> ContentHash {
+  let canonical = serde_json::from_slice::<serde_json::Value>(line).and_then(|v| serde_json::to_vec(&v));
+  canonical.map_or_else(|_| ContentHash::of(line), |c| ContentHash::of(&c))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -75,6 +119,7 @@ pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
           seen: raw.seen,
           line: line_no,
           error: op_error.to_string(),
+          hash: json_hash(line_trimmed),
         }),
         Err(e) => {
           if end == data.len() {
@@ -168,6 +213,39 @@ mod tests {
     assert_eq!(p.skipped.len(), 1);
     assert_eq!((p.skipped[0].seq, p.skipped[0].line), (7, 11));
     assert_eq!(p.consumed, data.len());
+  }
+
+  #[test]
+  fn copy_names() {
+    for name in [
+      "00000003.jsonl",
+      "00000003 (1).jsonl",
+      "00000003-LAPTOP.jsonl",
+      "00000003.sync-conflict-20261222-101010-ABCDEFG.jsonl",
+      "00000003 (Zo\u{eb}'s conflicted copy 2026-12-22).jsonl",
+    ] {
+      assert_eq!(segment_number(name), Some(3), "{name}");
+    }
+    for name in [
+      "",
+      ".jsonl",
+      "0000003.jsonl",
+      ".00000003.jsonl",
+      "00000003.jsonl.tmp",
+      "000000\u{eb}3.jsonl",
+    ] {
+      assert_eq!(segment_number(name), None, "{name}");
+    }
+    let id = Uuid::from_u128(0xabc);
+    let plain = format!("log/{id}/00000003.jsonl");
+    assert_eq!(original_of(&plain), None);
+    assert_eq!(
+      original_of(&format!("log/{id}/00000003 (1).jsonl")),
+      Some(plain.clone())
+    );
+    assert_eq!(original_of(&format!("log/{id}-LAPTOP/00000003.jsonl")), Some(plain));
+    assert_eq!(folder_device(&id.to_string().to_uppercase()), None);
+    assert_eq!(folder_device("notes"), None);
   }
 
   #[test]

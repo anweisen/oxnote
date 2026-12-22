@@ -20,16 +20,18 @@ use uuid::Uuid;
 use crate::cache_codec::{self, BlockIndex, IndexParts, hash16};
 use crate::conflict::ConflictTracker;
 use crate::op::{Envelope, Op, OrderKey};
-use crate::segment::parse_segment;
+use crate::segment::{device_of, folder_device, original_of, parse_segment, segment_number, segment_path};
 use crate::state::{BlockState, MetaState, PageData, State};
+use crate::status::clash_text;
 use crate::storage::{MemoryStorage, Storage};
 
 /// Version of the folder layout in `oxnote.json`.
 pub const FOLDER_FORMAT: u32 = 1;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
-/// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15).
-pub const SNAPSHOT_FORMAT: u32 = 5;
+/// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
+/// of a shared device id, M12).
+pub const SNAPSHOT_FORMAT: u32 = 6;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -140,6 +142,11 @@ impl SeqSet {
     self.0.iter().map(|r| r.1 - r.0 + 1).sum()
   }
 
+  /// Sorted inclusive ranges.
+  pub(crate) fn ranges(&self) -> &[(u64, u64)] {
+    &self.0
+  }
+
   pub fn max(&self) -> Option<u64> {
     self.0.last().map(|r| r.1)
   }
@@ -164,6 +171,9 @@ pub(crate) struct SegmentRead {
   lines: usize,
   #[serde(skip)]
   pub(crate) torn: bool,
+  /// Length of a copy whose incomplete last line was cut from its original: nothing to wait for at that length.
+  #[serde(skip)]
+  cut_at: Option<u64>,
   /// `line <n>: <error>`.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub(crate) broken: Option<String>,
@@ -194,7 +204,7 @@ impl SegmentRead {
 }
 
 /// The envelope with the highest seq read from one device.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub(crate) struct Latest {
   pub(crate) seq: u64,
   pub(crate) clock: u64,
@@ -208,6 +218,7 @@ struct IndexHead {
   last: Option<OrderKey>,
   clock: u64,
   applied: BTreeMap<Uuid, SeqSet>,
+  clashes: BTreeMap<Uuid, SeqSet>,
   segments: BTreeMap<String, SegmentRead>,
   #[serde(default)]
   latest: BTreeMap<Uuid, Latest>,
@@ -222,21 +233,11 @@ struct IndexHeadRef<'a> {
   last: Option<OrderKey>,
   clock: u64,
   applied: &'a BTreeMap<Uuid, SeqSet>,
+  clashes: &'a BTreeMap<Uuid, SeqSet>,
   segments: &'a BTreeMap<String, SegmentRead>,
   latest: &'a BTreeMap<Uuid, Latest>,
   meta: &'a MetaState,
   conflicts: &'a ConflictTracker,
-}
-
-fn segment_path(device: Uuid, n: u32) -> String {
-  format!("log/{device}/{n:08}.jsonl")
-}
-
-fn segment_number(name: &str) -> Option<u32> {
-  let digits = name.strip_suffix(".jsonl")?;
-  (digits.len() == 8 && digits.bytes().all(|b| b.is_ascii_digit()))
-    .then(|| digits.parse().ok())
-    .flatten()
 }
 
 /// For an iCloud placeholder `.<name>.icloud` of a segment or asset in `dir`, the path the real file would have.
@@ -392,6 +393,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   last: Option<OrderKey>,
   clock: u64,
   pub(crate) applied: BTreeMap<Uuid, SeqSet>,
+  /// Sequence numbers with more than one operation: several installations write as that device.
+  pub(crate) clashes: BTreeMap<Uuid, SeqSet>,
   pub(crate) segments: BTreeMap<String, SegmentRead>,
   pub(crate) latest: BTreeMap<Uuid, Latest>,
   pub(crate) conflicts: ConflictTracker,
@@ -531,8 +534,70 @@ struct PageCache {
   since_spill: usize,
 }
 
-/// An op read or written, with the `seen` of its envelope; `None` for an op that was skipped.
-type NewOp = (OrderKey, Option<BTreeMap<Uuid, u64>>, Option<Op>);
+/// A device and the paths of its segments in order, each segment with its copies.
+type DeviceSegments = (Uuid, Vec<Vec<String>>);
+
+/// An op read or written, with the rest of its envelope.
+struct NewOp {
+  key: OrderKey,
+  time: i64,
+  seen: Option<BTreeMap<Uuid, u64>>,
+  op: NewOpBody,
+}
+
+enum NewOpBody {
+  Op(Op),
+  /// Not readable by this version; the hash of its line.
+  Skipped(ContentHash),
+}
+
+impl NewOp {
+  /// Hash of the line as this version writes it, so equal operations have equal hashes however they were written.
+  fn content_hash(&self) -> ContentHash {
+    #[derive(Serialize)]
+    struct Line<'a> {
+      seq: u64,
+      clock: u64,
+      time: i64,
+      #[serde(skip_serializing_if = "Option::is_none")]
+      seen: &'a Option<BTreeMap<Uuid, u64>>,
+      op: &'a Op,
+    }
+    match &self.op {
+      NewOpBody::Skipped(hash) => *hash,
+      NewOpBody::Op(op) => {
+        let line = Line {
+          seq: self.key.seq,
+          clock: self.key.clock,
+          time: self.time,
+          seen: &self.seen,
+          op,
+        };
+        ContentHash::of(&serde_json::to_vec(&line).unwrap_or_default())
+      }
+    }
+  }
+}
+
+/// Sorts ops into the total order and drops repeats: an op also found in a copy counts once. Only ops that share
+/// their key with another one are hashed.
+fn sort_ops(mut ops: Vec<NewOp>) -> Vec<NewOp> {
+  ops.sort_by_key(|o| o.key);
+  if ops.iter().zip(ops.iter().skip(1)).all(|(a, b)| a.key != b.key) {
+    return ops;
+  }
+  let mut hashed: Vec<(Option<ContentHash>, NewOp)> = Vec::with_capacity(ops.len());
+  let mut before = None;
+  let mut ops = ops.into_iter().peekable();
+  while let Some(op) = ops.next() {
+    let shared = before == Some(op.key) || ops.peek().is_some_and(|next| next.key == op.key);
+    before = Some(op.key);
+    hashed.push((shared.then(|| op.content_hash()), op));
+  }
+  hashed.sort_by_key(|(hash, op)| (op.key, *hash));
+  hashed.dedup_by(|(b, op_b), (a, op_a)| op_a.key == op_b.key && a == b);
+  hashed.into_iter().map(|(_, op)| op).collect()
+}
 
 impl<S: Storage> Store<S> {
   /// Start a new, empty notebook in `storage`. Fails if it already holds one. Add a snapshot cache with
@@ -591,11 +656,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     if warm {
       let new = store.read_new()?;
-      if new.iter().any(|(k, _, _)| store.last.is_some_and(|last| *k <= last)) {
-        store.replay_all()?;
-      } else {
-        store.apply_sorted(new, true)?;
-      }
+      store.apply_new(new, true)?;
     } else {
       store.replay_all()?;
     }
@@ -631,6 +692,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       last: self.last,
       clock: self.clock,
       applied: self.applied,
+      clashes: self.clashes,
       segments: self.segments,
       latest: self.latest,
       conflicts: self.conflicts,
@@ -667,6 +729,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       last: None,
       clock: 0,
       applied: BTreeMap::new(),
+      clashes: BTreeMap::new(),
       segments: BTreeMap::new(),
       latest: BTreeMap::new(),
       conflicts: ConflictTracker::new(notebook.0),
@@ -1012,7 +1075,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
-  /// Number of operations applied (including skipped unknown ones).
+  /// Number of operations applied (including skipped unknown ones); several that share a sequence number count once.
   pub fn op_count(&self) -> u64 {
     self.applied.values().map(SeqSet::count).sum()
   }
@@ -1047,6 +1110,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
         });
       }
     }
+    for (device, seqs) in &self.clashes {
+      out.push(Warning {
+        path: format!("log/{device}"),
+        message: clash_text(seqs.count()),
+      });
+    }
     for (path, error) in &self.unreadable {
       out.push(Warning {
         path: path.clone(),
@@ -1073,8 +1142,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.unreadable.remove(&path);
     self.unreadable.remove(&format!("log/{}", self.device));
     let mut persisted = Vec::new();
-    self.read_segment(self.device, &path, &mut persisted, &mut HashSet::new())?;
-    self.apply_sorted(persisted, false)?;
+    self.read_segment(self.device, &path, &mut persisted)?;
+    self.apply_new(sort_ops(persisted), false)?;
     self.init_own_log()?;
     if !self.writable() {
       return Err(StoreError::OwnLogUnreadable);
@@ -1127,16 +1196,20 @@ impl<S: Storage, C: Storage> Store<S, C> {
         self.own_size = 0;
       }
       buf.extend_from_slice(&line);
-      pending.push((key, env.seen, Some(env.op)));
+      pending.push(NewOp {
+        key,
+        time: env.time,
+        seen: env.seen,
+        op: NewOpBody::Op(env.op),
+      });
     }
     self.flush(&mut buf, &mut pending, now_ms)
   }
 
   fn note_latest(&mut self, device: Uuid, seq: u64, clock: u64, time: i64) {
-    let latest = self.latest.entry(device).or_insert(Latest { seq, clock, time });
-    if seq >= latest.seq {
-      *latest = Latest { seq, clock, time };
-    }
+    let new = Latest { seq, clock, time };
+    let latest = self.latest.entry(device).or_insert(new);
+    *latest = new.max(*latest);
   }
 
   fn flush(&mut self, buf: &mut Vec<u8>, pending: &mut Vec<NewOp>, now_ms: i64) -> Result<(), StoreError> {
@@ -1148,9 +1221,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.append_failed = true;
       return Err(io_err(&path)(e));
     }
-    if let Some((key, _, _)) = pending.last() {
+    if let Some(NewOp { key, .. }) = pending.last() {
       self.next_seq = key.seq + 1;
       self.clock = key.clock;
+      let key = *key;
       self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
     self.own_size += buf.len() as u64;
@@ -1161,18 +1235,22 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.apply_sorted(std::mem::take(pending), false)
   }
 
-  /// Read what other devices wrote since the last read. Returns the number of new operations. Incremental while
-  /// they all sort after what is applied, a full replay otherwise.
+  /// Read what other devices wrote since the last read. Returns the number of operations read, 0 if nothing changed.
+  /// Incremental while they all sort after what is applied, a full replay otherwise.
   pub fn refresh(&mut self) -> Result<usize, StoreError> {
     let was_writable = self.writable();
-    let new = self.read_new()?;
-    let n = new.len();
-    if new.iter().any(|(k, _, _)| self.last.is_some_and(|last| *k <= last)) {
+    let n;
+    let mut own = false;
+    if self.copy_went_away() {
       self.replay_all()?;
+      n = 1;
     } else {
-      self.apply_sorted(new, true)?;
+      let new = self.read_new()?;
+      n = new.len();
+      own = new.iter().any(|o| o.key.device == self.device);
+      self.apply_new(new, true)?;
     }
-    if !was_writable || self.append_failed {
+    if !was_writable || self.append_failed || own {
       self.init_own_log()?;
       self.append_failed &= !self.writable();
     }
@@ -1540,6 +1618,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       last: self.last,
       clock: self.clock,
       applied: &self.applied,
+      clashes: &self.clashes,
       segments: &segments,
       latest: &self.latest,
       meta: &self.state.meta,
@@ -1712,6 +1791,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.last = head.last;
     self.clock = head.clock;
     self.applied = head.applied;
+    self.clashes = head.clashes;
     self.segments = head.segments;
     self.latest = head.latest;
     self.conflicts = head.conflicts.with_notebook(self.notebook.0);
@@ -1766,6 +1846,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.state = State::default();
     self.last = None;
     self.applied.clear();
+    self.clashes.clear();
     self.segments.clear();
     self.latest.clear();
     self.conflicts.reset();
@@ -1823,21 +1904,22 @@ impl<S: Storage, C: Storage> Store<S, C> {
     })
   }
 
-  /// Applies every log one segment per device at a time, merging the devices in order. False (with part of the ops
+  /// Applies every log one segment (with its copies) per device at a time, merging the devices in order. False
+  /// (with part of the ops
   /// applied) if a device's ops are not in order in its files; the caller resets and sorts them all instead.
   fn stream_replay(&mut self) -> Result<bool, StoreError> {
     struct Stream {
       device: Uuid,
-      paths: VecDeque<String>,
+      segments: VecDeque<Vec<String>>,
       buf: VecDeque<NewOp>,
       last: Option<OrderKey>,
     }
     let mut streams: Vec<Stream> = self
       .list_segments()?
       .into_iter()
-      .map(|(device, paths)| Stream {
+      .map(|(device, segments)| Stream {
         device,
-        paths: paths.into(),
+        segments: segments.into(),
         buf: VecDeque::new(),
         last: None,
       })
@@ -1847,14 +1929,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
         while let Some(s) = streams.get_mut(i)
           && s.buf.is_empty()
         {
-          let Some(path) = s.paths.pop_front() else { break };
+          let Some(paths) = s.segments.pop_front() else { break };
           let device = s.device;
           let mut ops = Vec::new();
-          self.read_segment(device, &path, &mut ops, &mut HashSet::new())?;
-          ops.sort_by_key(|(k, _, _)| *k);
+          for path in paths {
+            self.read_segment(device, &path, &mut ops)?;
+          }
+          let ops = sort_ops(ops);
           let Some(s) = streams.get_mut(i) else { break };
           if let (Some(first), Some(last)) = (ops.first(), s.last)
-            && first.0 <= last
+            && first.key <= last
           {
             return Ok(false);
           }
@@ -1864,13 +1948,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
       let next = streams
         .iter_mut()
         .filter(|s| !s.buf.is_empty())
-        .min_by_key(|s| s.buf.front().map(|o| o.0));
+        .min_by_key(|s| s.buf.front().map(|o| o.key));
       let Some(s) = next else { break };
-      let Some((key, seen, op)) = s.buf.pop_front() else {
+      let Some(op) = s.buf.pop_front() else {
         break;
       };
-      s.last = Some(key);
-      self.apply_one(key, seen, op)?;
+      s.last = Some(op.key);
+      self.apply_one(op)?;
       self.maybe_spill();
     }
     Ok(true)
@@ -1889,22 +1973,23 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
-  /// Every device's segment paths in order, recording unreadable folders and placeholders.
-  fn list_segments(&mut self) -> Result<Vec<(Uuid, Vec<String>)>, StoreError> {
+  /// Every device's segments, recording unreadable folders and placeholders.
+  fn list_segments(&mut self) -> Result<Vec<DeviceSegments>, StoreError> {
     self.unreadable.clear();
     self.placeholders.clear();
-    let mut out = Vec::new();
+    let mut out: BTreeMap<Uuid, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
     let dirs = self.storage.list("log");
     let Some(dirs) = self.readable("log", dirs) else {
-      return Ok(out);
+      return Ok(Vec::new());
     };
     for dir in dirs {
-      let Ok(device) = Uuid::parse_str(&dir) else { continue };
-      if device.to_string() != dir {
-        continue;
-      }
+      let Some(device) = folder_device(&dir) else { continue };
       let dir_path = format!("log/{dir}");
       let listed = self.storage.list(&dir_path);
+      // a file whose name starts with a device id
+      if matches!(&listed, Err(e) if e.kind() == io::ErrorKind::NotADirectory) {
+        continue;
+      }
       let Some(listed) = self.readable(&dir_path, listed) else {
         continue;
       };
@@ -1918,42 +2003,56 @@ impl<S: Storage, C: Storage> Store<S, C> {
           self.placeholders.insert(target);
         }
       }
-      let mut names: Vec<(u32, String)> = listed
-        .into_iter()
-        .filter_map(|n| Some((segment_number(&n)?, n)))
-        .collect();
-      names.sort();
-      out.push((
-        device,
-        names
-          .into_iter()
-          .map(|(_, name)| format!("{dir_path}/{name}"))
-          .collect(),
-      ));
-    }
-    Ok(out)
-  }
-
-  /// Every complete line not read yet, from all devices' segments.
-  fn read_new(&mut self) -> Result<Vec<NewOp>, StoreError> {
-    let mut out = Vec::new();
-    let mut seen: HashSet<(Uuid, u64)> = HashSet::new();
-    for (device, paths) in self.list_segments()? {
-      for path in paths {
-        self.read_segment(device, &path, &mut out, &mut seen)?;
+      let segments = out.entry(device).or_default();
+      for name in listed {
+        if let Some(n) = segment_number(&name) {
+          segments.entry(n).or_default().push(format!("{dir_path}/{name}"));
+        }
       }
     }
-    out.sort_by_key(|(k, _, _)| *k);
-    Ok(out)
+    Ok(out.into_iter().map(|(d, s)| (d, s.into_values().collect())).collect())
   }
 
-  fn read_segment(
-    &mut self,
-    device: Uuid,
-    path: &str,
-    out: &mut Vec<NewOp>,
-    seen: &mut HashSet<(Uuid, u64)>,
-  ) -> Result<(), StoreError> {
+  /// Whether a copy that was read is gone or shorter while every segment it was read beside is still whole (a folder
+  /// that is away altogether changes nothing). What only that copy held is then in no file any more, so the state has
+  /// to be built from the logs again to equal every other device's.
+  fn copy_went_away(&self) -> bool {
+    let whole = |path: &str, seg: &SegmentRead| match self.storage.len(path) {
+      Ok(len) => Some(len.is_some_and(|l| l >= seg.offset)),
+      Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+      Err(_) => None,
+    };
+    let evicted = |path: &str| {
+      let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+      !matches!(self.storage.len(&format!("{dir}/.{name}.icloud")), Ok(None))
+    };
+    let mut segments = self.segments.iter();
+    segments.any(|(p, seg)| original_of(p).is_some() && whole(p, seg) == Some(false) && !evicted(p))
+      && self
+        .segments
+        .iter()
+        .all(|(p, seg)| original_of(p).is_some() || whole(p, seg) == Some(true))
+  }
+
+  /// Every complete line not read yet, from all devices' segments, in total order.
+  fn read_new(&mut self) -> Result<Vec<NewOp>, StoreError> {
+    let mut out = Vec::new();
+    for (device, segments) in self.list_segments()? {
+      for path in segments.iter().flatten() {
+        self.read_segment(device, path, &mut out)?;
+      }
+    }
+    Ok(sort_ops(out))
+  }
+
+  /// Whether `rest`, the end of a copy from `offset` on, is what its original has there.
+  fn is_cut_from_original(&self, path: &str, offset: u64, rest: &[u8]) -> bool {
+    original_of(path)
+      .and_then(|original| self.storage.read_from(&original, offset).ok().flatten())
+      .is_some_and(|data| data.starts_with(rest))
+  }
+
+  fn read_segment(&mut self, device: Uuid, path: &str, out: &mut Vec<NewOp>) -> Result<(), StoreError> {
     let seg = self.segments.get(path).cloned().unwrap_or_default();
     if seg.broken.is_some() {
       return Ok(());
@@ -1967,7 +2066,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.event(path, "segment shrank (replaced by an older copy?), not read again");
       return Ok(());
     }
-    if len == seg.offset {
+    if len == seg.offset || seg.cut_at == Some(len) {
       return Ok(());
     }
     let data = self.storage.read_from(path, seg.offset);
@@ -1976,12 +2075,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
     };
     let parsed = parse_segment(&data, seg.lines + 1);
     let lines = data.iter().take(parsed.consumed).filter(|&&b| b == b'\n').count();
+    let cut = parsed.torn && self.is_cut_from_original(path, seg.offset, &data);
     self.segments.insert(
       path.to_string(),
       SegmentRead {
         offset: seg.offset + parsed.consumed as u64,
         lines: seg.lines + lines,
-        torn: parsed.torn,
+        torn: parsed.torn && !cut,
+        cut_at: cut.then_some(len),
         broken: parsed.broken.map(|(line, e)| format!("line {line}: {e}")),
         tail: None,
       },
@@ -1992,33 +2093,36 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let all = parsed
       .ops
       .into_iter()
-      .map(|e| (e.seq, e.clock, e.time, e.seen, Some(e.op)));
+      .map(|e| (e.seq, e.clock, e.time, e.seen, NewOpBody::Op(e.op)));
     let all = all.chain(
       parsed
         .skipped
         .into_iter()
-        .map(|s| (s.seq, s.clock, s.time, s.seen, None)),
+        .map(|s| (s.seq, s.clock, s.time, s.seen, NewOpBody::Skipped(s.hash))),
     );
-    for (seq, clock, time, frontier, op) in all {
-      if self.applied.get(&device).is_some_and(|s| s.contains(seq)) || !seen.insert((device, seq)) {
-        self.event(
-          path,
-          &format!("operation {seq} appears twice (device id shared?), copy ignored"),
-        );
-        continue;
-      }
+    for (seq, clock, time, seen, op) in all {
       self.clock = self.clock.max(clock);
       self.note_latest(device, seq, clock, time);
-      out.push((OrderKey { clock, device, seq }, frontier, op));
+      let key = OrderKey { clock, device, seq };
+      out.push(NewOp { key, time, seen, op });
     }
     Ok(())
+  }
+
+  /// Applies newly read ops (sorted): on top of the state if they all sort after it, else by a full replay. A repeat
+  /// of an applied op never sorts after it, so it is replayed beside the first one, where it is dropped.
+  fn apply_new(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
+    if ops.iter().any(|o| self.last.is_some_and(|last| o.key <= last)) {
+      return self.replay_all();
+    }
+    self.apply_sorted(ops, spill)
   }
 
   /// Applies ops in order. `spill`: pages may move out of memory between ops (not for local edits, whose pages the
   /// caller still reads). A broken cache file replays everything from the logs, which includes these ops.
   fn apply_sorted(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
-    for (key, seen, op) in ops {
-      match self.apply_one(key, seen, op) {
+    for op in ops {
+      match self.apply_one(op) {
         Ok(()) => {}
         Err(StoreError::Cache(msg)) if !self.pages.rebuilding => return self.cache_failed(&msg),
         Err(e) => return Err(e),
@@ -2030,9 +2134,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(())
   }
 
-  fn apply_one(&mut self, key: OrderKey, seen: Option<BTreeMap<Uuid, u64>>, op: Option<Op>) -> Result<(), StoreError> {
+  fn apply_one(&mut self, NewOp { key, seen, op, .. }: NewOp) -> Result<(), StoreError> {
     match op {
-      Some(op) => {
+      NewOpBody::Op(op) => {
         let touched = self.prepare(&op)?;
         self.conflicts.observe(key, seen.as_ref(), &op, &mut self.state);
         let deleted_page = match &op {
@@ -2055,9 +2159,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
           self.conflicts.block_changed(b, t.before, t.after, &self.state);
         }
       }
-      None => self.conflicts.note_seen(key, seen.as_ref()),
+      NewOpBody::Skipped(_) => self.conflicts.note_seen(key, seen.as_ref()),
     }
-    self.applied.entry(key.device).or_default().insert(key.seq);
+    // equal ops were dropped when sorting: another op with this seq is a different one
+    if !self.applied.entry(key.device).or_default().insert(key.seq) {
+      self.clashes.entry(key.device).or_default().insert(key.seq);
+    }
     self.clock = self.clock.max(key.clock);
     self.last = Some(self.last.map_or(key, |l| l.max(key)));
     self.pages.revision += 1;
@@ -2097,11 +2204,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(out)
   }
 
-  /// Whether this device can write: false while the `log` folder, this device's log folder or one of its segments
-  /// is unreadable or a cloud placeholder (its sequence numbers are unknown until it reads).
+  /// Whether this device can write: false while the `log` folder, this device's log folder, one of its segments or a
+  /// copy of them is unreadable or a cloud placeholder (its sequence numbers are unknown until it reads).
   pub fn writable(&self) -> bool {
-    let dir = format!("log/{}", self.device);
-    let own = |p: &String| *p == "log" || *p == dir || p.strip_prefix(&dir).is_some_and(|r| r.starts_with('/'));
+    let own = |p: &String| *p == "log" || device_of(p) == Some(self.device);
     !self.unreadable.keys().any(own) && !self.placeholders.iter().any(own)
   }
 
@@ -2114,7 +2220,15 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let Some(names) = self.readable(&dir, listed) else {
       return Ok(());
     };
-    let last = names.iter().filter_map(|n| segment_number(n)).max();
+    // numbers of copies count too, so that this device's segments stay in order
+    let read = self.segments.keys().filter(|p| device_of(p) == Some(self.device));
+    let read = read.filter_map(|p| p.rsplit('/').next());
+    let last = names
+      .iter()
+      .map(String::as_str)
+      .chain(read)
+      .filter_map(segment_number)
+      .max();
     self.next_seq = self.applied.get(&self.device).and_then(SeqSet::max).unwrap_or(0) + 1;
     let Some(n) = last else { return Ok(()) };
     let path = segment_path(self.device, n);
@@ -2122,7 +2236,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let Some(len) = self.readable(&path, len) else {
       return Ok(());
     };
-    let size = len.unwrap_or(0);
+    let Some(size) = len else {
+      self.own_segment = n + 1;
+      self.own_size = 0;
+      return Ok(());
+    };
     let seg = self.segments.get(&path);
     // after a crash mid-write the last line is torn; appending to it would corrupt the next line too
     let damaged = seg.is_none_or(|s| s.torn || s.broken.is_some() || s.offset != size);
@@ -2239,6 +2357,7 @@ mod background {
       view.last = self.last;
       view.clock = self.clock;
       view.applied = self.applied.clone();
+      view.clashes = self.clashes.clone();
       view.segments = self.segments.clone();
       view.latest = self.latest.clone();
       view.conflicts = self.conflicts.clone();

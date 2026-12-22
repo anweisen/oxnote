@@ -863,20 +863,27 @@ fn conflicts_after_a_snapshot_are_reported() {
 }
 
 #[test]
-fn shared_device_id_with_different_seen_keeps_first() {
+fn shared_device_id_with_different_seen_reports_the_same_in_any_order() {
   let (s, p) = (Uuid::from_u128(10), Uuid::from_u128(11));
   let knew = retitle_line(1, 4, &format!(r#""seen":{{"{}":3}},"#, device(1)), p, "knew");
   let blind = retitle_line(1, 4, r#""seen":{},"#, p, "blind");
-  // two installations of device 2 wrote seq 1 with different `seen`; segment 0 is read first
-  for (first, second, reported) in [(&knew, &blind, 0), (&blind, &knew, 1)] {
+  // two installations of device 2 wrote seq 1 with different `seen`
+  let [one, two] = [(&knew, &blind), (&blind, &knew)].map(|(first, second)| {
     let storage = folder(&[
       (device(1), 0, base_lines(s, p)),
       (device(2), 0, vec![first.clone()]),
       (device(2), 1, vec![second.clone()]),
     ]);
-    let store = Store::open(storage, device(9)).unwrap();
-    assert_eq!(conflicts(&store).len(), reported);
-    assert!(store.warnings().iter().any(|w| w.message.contains("appears twice")));
+    Store::open(storage, device(9)).unwrap()
+  });
+  assert_eq!(conflicts(&one), conflicts(&two));
+  assert!(one.notebook() == two.notebook());
+  for store in [one, two] {
+    let devices = store.sync_status().devices;
+    assert_eq!(
+      devices.iter().find(|d| d.device == device(2)).unwrap().clashes,
+      [(1, 1)]
+    );
   }
 }
 

@@ -8,8 +8,8 @@ equal op sets give equal state and equal conflict lists on every device; wasm32 
 
 ### Task 1: Read conflict copies and keep clashing ops (M12-1)
 
-- [ ] Failing tests per naming style, device folder copies, clash order and status line.
-- [ ] Segment naming rule, content hash as the last part of the order, clash reporting, fuzz target.
+- [x] Failing tests per naming style, device folder copies, clash order and status line.
+- [x] Segment naming rule, content hash as the last part of the order, clash reporting, fuzz target.
 
 ### Task 2: Notice a cloned installation (M12-1)
 
