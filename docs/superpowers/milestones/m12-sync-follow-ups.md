@@ -130,7 +130,8 @@ history with its stroke order (its `ordered` exception goes).
 
 ### M12-7 Text format without leftover marks and without paragraphs that lose their fields
 
-Status: open (from M19-8, 2026-12-23; the first two problems are older).
+Status: designed, not implemented (2026-12-23; from M19-8, the first two problems are older). Spec with measurements and
+tasks: [text format](../specs/2026-12-23-m12-text-format-design.md).
 
 In a text document a paragraph ends with a `\n` whose Yrs mark `p` holds the paragraph's fields, and a run's style is
 the mark `s` on its characters. Three problems come from that:
@@ -147,16 +148,20 @@ the mark `s` on its characters. Three problems come from that:
 Deleting leftover marks is no way out: text that another device typed behind a mark at the same time has its style from
 it. Yrs' own `cleanup_formatting` does that and makes the text depend on how its updates arrived (off since M19-8).
 
-Expected: the paragraph end is one embedded item that holds the fields, instead of a character with a mark. It is there
-with its fields or not at all, and is gone with its line. Folder format 3; format 2 is refused with a message.
+Expected: a text document is one plain string. Each paragraph starts with a `START` token, independent field marks, and
+a `BODY` token; styles are marks between the characters; a `FENCE` ends the paragraph; `U+0006` is reserved for future
+inline objects; Yrs formatting is not used. So a deleted line takes its marks along, `START` and `BODY` stay atomic, and
+reading is a pure function of the text (two-pass twin disambiguation, never written back). Folder format 3; format 2 is
+refused with a message.
 
-Tried in M19-8: a sketch with an embedded item per paragraph end and no mark on plain text keeps the document at one
-size (982 to 1,057 bytes depending on the styles, the same after 100 and after 200 removed lines). Two store tests
-(`a_saved_document_goes_on_like_the_live_one`, `an_edit_of_formatted_text_gives_the_new_text`) and the random merges
-failed with it, the last with a panic inside Yrs when text is removed. The causes were not looked into; lengths and
-places are the likely one: an embedded item counts as 1 in the document and is missing in `get_string`, while the store
-counts bytes with `\n`.
+Measured with the revised prototype against `main` (corrected merge oracle, 1,500 random merges): 3,000 lines in and out
+leave 19 bytes at one place and 26 KB at different ones (Yrs' record of deleted text, no marks) instead of 80 to 200 KB,
+and an update from another device then takes 0.10 instead of 0.51 ms. In 1,500 random merges no paragraph loses its
+fields or id (before: 286) and no character is doubled (before: 332) or lost; 206 merges / 458 chars have a wrong style
+(before: 168 / 343, as `main` keeps marks on deleted tombstones), with unexplained style merges down from 97 to 42;
+after six chained rounds, doubled characters drop from 303 to 0. An embedded item per paragraph end, as tried in M19-8,
+was compared as well and keeps most of these errors.
 
 Verify: the random store tests of M19-8 (`oxnote-store/src/text/writer/tests.rs`, `text/reading/tests.rs`); a test that
 merges random edits next to each other and compares styles, paragraph fields and ids on both devices; the size of a
-document and the time to open it after 3,000 removed lines (`text_bench removed`) stay as they are without them.
+document after 3,000 removed lines (at most 10 bytes per line stay) and `text_bench` against the commit before.
