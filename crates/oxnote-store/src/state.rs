@@ -467,12 +467,16 @@ impl State {
   /// just what that wrote. No number of a client may be used twice in a text: Yrs takes the second character for a
   /// repeat of the first. So another one goes on when an edit is not in the text, as it was never written, failed (and
   /// may be in the log all the same) or waits for others.
-  fn client(&mut self, block: BlockId) -> Option<u64> {
-    let texts = &self.pages.get(&self.block_page(block)?)?.texts;
-    let (client, next) = self
-      .numbers
-      .entry(texts.id(block)?)
-      .or_insert_with(|| (random_client(), 0));
+  fn client(
+    numbers: &mut HashMap<TextId, (u64, u32)>,
+    writer: &WriterSlot,
+    texts: &TextDocs,
+    block: BlockId,
+  ) -> Option<u64> {
+    if let Some(client) = writer.client(texts, block) {
+      return Some(client);
+    }
+    let (client, next) = numbers.entry(texts.id(block)?).or_insert_with(|| (random_client(), 0));
     if texts.clock(block, *client) != *next {
       (*client, *next) = (random_client(), 0);
     }
@@ -482,10 +486,10 @@ impl State {
   /// The `text_update` operation that changes text block `block` to `new`; `None` when the block is not loaded or cannot
   /// merge per character (then replace the content with `update_block`) or nothing changed.
   pub fn text_update(&mut self, block: BlockId, new: &TextContent) -> Option<Op> {
-    let client = self.client(block)?;
     // not `State::text`, which would borrow the writer as well
     let page = self.pages.get(&self.block_page(block)?)?;
     let (old, text) = (page.blocks.get(&block)?, page.texts.id(block)?);
+    let client = Self::client(&mut self.numbers, &self.writer, &page.texts, block)?;
     let update = page.texts.update_with(&mut self.writer, old, new, client)?;
     self.numbers.insert(text, (client, self.writer.clock()));
     Some(Op::TextUpdate {
@@ -497,9 +501,10 @@ impl State {
   /// Gets the next [`State::text_update`] of a long text ready on another thread.
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn prepare_text(&mut self, block: BlockId) {
-    if let Some(client) = self.client(block)
-      && let Some(page) = self.block_page(block).and_then(|p| self.pages.get(&p))
+    if let Some(page) = self.block_page(block).and_then(|p| self.pages.get(&p))
       && let Some(state) = page.blocks.get(&block)
+      && self.writer.client(&page.texts, block).is_none()
+      && let Some(client) = Self::client(&mut self.numbers, &self.writer, &page.texts, block)
     {
       self.writer.prepare(&page.texts, state, client);
     }

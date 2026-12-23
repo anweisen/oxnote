@@ -6,7 +6,7 @@ use std::sync::Arc;
 use oxnote_core::{BlockContent, BlockId, NodeId, TextContent, TextItem};
 use yrs::types::Delta;
 use yrs::updates::decoder::Decode;
-use yrs::{Any, Doc, ReadTxn, StateVector, Text, Transact, Update};
+use yrs::{Any, ClientID, Doc, ReadTxn, StateVector, Text, Transact, Update};
 
 use super::marked::{self, Piece};
 use super::{
@@ -21,6 +21,8 @@ use crate::state::BlockState;
 pub(crate) struct TextWriter {
   block: BlockId,
   client: u64,
+  /// How many numbers `client` has used in `doc`.
+  clock: u32,
   doc: Doc,
   /// [`TextDoc::version`] of the document that `doc` was taken from or kept in step with.
   version: u64,
@@ -127,6 +129,7 @@ impl TextWriter {
     Some(Self {
       block,
       client,
+      clock: clock(&loaded.doc, client),
       doc: loaded.doc,
       version: stored.version,
       base,
@@ -232,7 +235,12 @@ impl TextWriter {
     text.apply_delta(&mut txn, delta(edits));
     // only what this edit did: a diff would repeat every deletion the block has seen
     let update = txn.encode_update_v1();
+    let new = txn.insert_set().get(&ClientID::new(self.client));
+    if let Some(last) = new.and_then(|ids| ids.ranges().map(|r| r.end).max()) {
+      self.clock = last;
+    }
     drop(txn);
+    debug_assert_eq!(self.clock, clock(&self.doc, self.client));
     debug_assert_eq!(self.pieces, marked::pieces(&super::raw(&self.doc), self.tail));
     Some(Edited { update, changed })
   }
@@ -302,10 +310,19 @@ impl WriterSlot {
     }
   }
 
+  /// The client that goes on with `block`, if its text is just what that wrote. Looking that up in the document takes
+  /// longer.
+  pub(crate) fn client(&self, docs: &TextDocs, block: BlockId) -> Option<u64> {
+    match self {
+      WriterSlot::Ready(w) => w.fits(docs, block, w.client).then_some(w.client),
+      _ => None,
+    }
+  }
+
   /// How many numbers the client of the last edit has used with it.
   pub(crate) fn clock(&self) -> u32 {
     match self {
-      WriterSlot::Ready(w) => clock(&w.doc, w.client),
+      WriterSlot::Ready(w) => w.clock,
       _ => 0,
     }
   }
