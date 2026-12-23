@@ -225,6 +225,17 @@ fn texts(store: &mut Notes) -> Texts {
   out
 }
 
+/// `state` with its blocks as long as they can be. Yrs cuts one to put something there, and if that goes elsewhere in the
+/// end, whether it joins them again depends on what else is in the transaction.
+fn joined(state: &[u8]) -> Vec<u8> {
+  let doc = new_doc(1);
+  let mut txn = doc.transact_mut();
+  txn.apply_update(Update::decode_v1(state).unwrap()).unwrap();
+  drop(txn);
+  let txn = doc.transact();
+  txn.encode_state_as_update_v1(&StateVector::default())
+}
+
 /// Says what differs, without printing whole texts.
 fn check(a: &Texts, b: &Texts, at: &str) {
   assert_eq!(a.len(), b.len(), "{at}: blocks");
@@ -236,7 +247,11 @@ fn check(a: &Texts, b: &Texts, at: &str) {
     assert_eq!(x.1.items.len(), y.1.items.len(), "{at}: paragraphs");
     let id = |t: &(BlockId, TextContent, Option<(TextId, Vec<u8>)>)| t.2.as_ref().map(|d| d.0);
     assert_eq!(id(x), id(y), "{at}: text id");
-    assert!(x.2 == y.2, "{at}: encoded documents");
+    let same = match (&x.2, &y.2) {
+      (Some((_, p)), Some((_, q))) => p == q || joined(p) == joined(q),
+      (p, q) => p == q,
+    };
+    assert!(same, "{at}: encoded documents");
   }
 }
 
