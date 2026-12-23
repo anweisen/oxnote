@@ -127,3 +127,36 @@ there, else to the start of the layer, and every device gets the same order.
 
 Verify: a store test of the reproduction with both orders of the logs, and the chaos test of `undo_perf` compares every
 history with its stroke order (its `ordered` exception goes).
+
+### M12-7 Text format without leftover marks and without paragraphs that lose their fields
+
+Status: open (from M19-8, 2026-12-23; the first two problems are older).
+
+In a text document a paragraph ends with a `\n` whose Yrs mark `p` holds the paragraph's fields, and a run's style is
+the mark `s` on its characters. Three problems come from that:
+
+- Paragraphs lose their fields. Two devices that edit directly next to each other at the same time can leave a `\n`
+  without `p` or characters with the wrong `s`: about 15 % of 1,500 random merges of such edits ended with a wrong
+  style or paragraph field, no character was lost. A paragraph without `p` has default fields and gets a new random id
+  each time it is read, so no two devices, and no two starts, agree on its id.
+- The document grows. A removed line leaves about 3 marks, which nothing deletes: 100 lines put in and deleted again
+  grow the encoded document of a small box from 0.7 to 6.3 KB, 200 lines to 12 KB.
+- Opening without a snapshot takes longer with the square of the removed lines, as Yrs goes through the marks in place
+  for each update there: numbers in M19-8.
+
+Deleting leftover marks is no way out: text that another device typed behind a mark at the same time has its style from
+it. Yrs' own `cleanup_formatting` does that and makes the text depend on how its updates arrived (off since M19-8).
+
+Expected: the paragraph end is one embedded item that holds the fields, instead of a character with a mark. It is there
+with its fields or not at all, and is gone with its line. Folder format 3; format 2 is refused with a message.
+
+Tried in M19-8: a sketch with an embedded item per paragraph end and no mark on plain text keeps the document at one
+size (982 to 1,057 bytes depending on the styles, the same after 100 and after 200 removed lines). Two store tests
+(`a_saved_document_goes_on_like_the_live_one`, `an_edit_of_formatted_text_gives_the_new_text`) and the random merges
+failed with it, the last with a panic inside Yrs when text is removed. The causes were not looked into; lengths and
+places are the likely one: an embedded item counts as 1 in the document and is missing in `get_string`, while the store
+counts bytes with `\n`.
+
+Verify: the random store tests of M19-8 (`oxnote-store/src/text/writer/tests.rs`, `text/reading/tests.rs`); a test that
+merges random edits next to each other and compares styles, paragraph fields and ids on both devices; the size of a
+document and the time to open it after 3,000 removed lines (`text_bench removed`) stay as they are without them.
