@@ -1163,7 +1163,11 @@ impl Viewer {
     let more_cmds = !self.commands.is_empty();
     let more_tiles = !self.pdf_worker && self.render_pdf_tiles();
     // the next tiles start once the GPU is done with the last ones, which a frame finds out
-    let held = self.uploading.load(Ordering::Relaxed) > 0 && self.tile_queue.waiting() > 0;
+    let held = crate::tiles::tiles_held(
+      self.uploading.load(Ordering::Relaxed),
+      self.tile_queue.waiting(),
+      self.strips.is_some(),
+    );
     more_cmds || moving || more_images || more_tiles || held || self.canvas.is_loading()
   }
 }
@@ -1572,6 +1576,8 @@ fn image_rows(width: u32, rgba: &Uint8Array) -> oxnote_canvas::stage::RowWriter 
     let (at, len) = (4 * width * rows.start, 4 * width * rows.len() as u32);
     let part = Uint8ClampedArray::new_with_byte_offset_and_length(&buffer, start + at, len);
     let Ok(image) = web_sys::ImageData::new_with_js_u8_clamped_array_and_sh(&part, width, rows.len() as u32) else {
+      // no memory for it in the browser: the slower way through wasm memory
+      oxnote_canvas::stage::write_rows(queue, texture, width, rows.start, &part.to_vec());
       return;
     };
     queue.copy_external_image_to_texture(

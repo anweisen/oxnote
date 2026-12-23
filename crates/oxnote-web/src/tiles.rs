@@ -119,6 +119,11 @@ pub fn may_start(rendering: Rendering, held_bytes: u64) -> bool {
   (rendering.tiles < WITH_WORKER || rendering.ms < WITH_WORKER_MS) && rendering.bytes + held_bytes < ON_THEIR_WAY_BYTES
 }
 
+/// Whether another frame is needed to poll GPU completion because tile work is paused by `uploading_bytes`.
+pub fn tiles_held(uploading_bytes: u64, queued: usize, strip_in_progress: bool) -> bool {
+  uploading_bytes > 0 && (queued > 0 || strip_in_progress)
+}
+
 /// A tile rendered in strips of rows, for the page's own thread: it answers input between them.
 pub struct Strips {
   request: PdfTileRequest,
@@ -399,5 +404,25 @@ mod tests {
     let c = book.issue(page[2]);
     assert!(c != a && c != b);
     assert_eq!(book.take(c), Some(page[2].key));
+  }
+
+  /// An inline tile popped into `Strips` leaves the queue empty; if GPU uploads hit `ON_THEIR_WAY_BYTES`, the animation
+  /// loop must stay awake until those uploads finish.
+  #[test]
+  fn inline_strip_stays_held_while_uploads_drain() {
+    let mut queue = oxnote_canvas::schedule::WorkQueue::default();
+    let tile = page_tiles(2.0)[0];
+    queue.replace(std::iter::once((tile.key, tile)));
+    let (_, req) = queue.pop().unwrap();
+    let strips = Strips::new(req, 256);
+    assert_eq!(queue.waiting(), 0);
+    assert!(!may_start(Rendering::default(), ON_THEIR_WAY_BYTES));
+    assert!(
+      tiles_held(ON_THEIR_WAY_BYTES, queue.waiting(), true),
+      "mid-strip tile {} must keep frames running while uploads drain",
+      strips.request().index
+    );
+    assert!(!tiles_held(0, 0, true));
+    assert!(!tiles_held(ON_THEIR_WAY_BYTES, 0, false));
   }
 }

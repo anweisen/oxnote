@@ -30,19 +30,20 @@ another device's; it also remembers how far its logs go, and a copied profile ta
   notebook folder (a `Store` over `MemoryStorage`, editable), otherwise the OneNote importer's `import_files`
   (read-only). Nothing is uploaded anywhere.
 - **PDF tiles in a worker, inline as fallback:** `web/pdf-worker.js` (a module worker with its own copy of the wasm
-  module, `PdfRenderer`) renders tiles off the page's thread. After each frame the page takes the missing tiles
-  (`take_tile_requests`, JSON with a ticket each), sends every PDF once per notebook (`pdf_bytes`) and the render
-  jobs, and hands replies back (`set_tile`, `tile_failed`, `tile_unavailable`). The worker has at
-  most 2 tiles, the one it renders and the next, so it never waits for a frame, and at most 4 are on their way in all
-  (`may_start`; 16 until M19-3): with the worker, waiting for their upload, or uploaded while the GPU still needs
-  them. Each takes 4 MB of wasm memory until then (without the limit one scroll took 45 MB). The rest waits in the
-  viewer, where each frame's list replaces it, so neither zooming nor scrolling fast queues tiles that are no longer
-  shown. `open()` clears the tickets, so replies for the previous notebook
-  are ignored. Without a worker (it fails to load, or `?pdf=inline`) each frame renders the most urgent tiles inline
-  until about 8 ms are used, each in strips of 256 rows (`Strips`). 5 s after the last frame the page calls `rest()`,
-  which frees tiles loaded for scrolling. Both paths render through `tiles::TileRenderer`. The worker also reads the
-  text lines the highlighter snaps to (message `lines`, `take_line_requests`, M18-2). That is one call per page of up
-  to 17 ms, so there is no inline fallback.
+  module, `PdfRenderer`) renders 512 x 512 px tiles (~1 MB each; whole pages up to 1024 px) off the page's thread.
+  After each frame the page takes the missing tiles (`take_tile_requests`, JSON with a ticket each), sends every PDF
+  once per notebook (`pdf_bytes`) and the render jobs, and hands replies back (`set_tile` with a JS `Uint8Array`,
+  `tile_failed`, `tile_unavailable`). On WebGL2, `set_tile` uploads strips directly from the transferred `ArrayBuffer`
+  via `ImageData` (`copy_external_image_to_texture`) without copying through wasm memory (1 MiB strips while moving or
+  editing). The worker gets up to 2 tiles or 16 ms of estimated work (`WITH_WORKER_MS`) so small thumbnails batch in
+  one round trip and it never waits for a frame, while total bytes on their way (rendering + waiting + GPU-bound) stay
+  under 13 MiB (`may_start`, `ON_THEIR_WAY_BYTES`) so wasm memory stays bounded. The rest waits in the viewer, where
+  each frame's list replaces it, so neither zooming nor scrolling fast queues tiles that are no longer shown. `open()`
+  clears the tickets, so replies for the previous notebook are ignored. Without a worker (it fails to load, or
+  `?pdf=inline`) each frame renders the most urgent tiles inline until about 8 ms are used, each in strips of 256 rows
+  (`Strips`). 5 s after the last frame the page calls `rest()`, which frees tiles loaded for scrolling. Both paths
+  render through `tiles::TileRenderer`. The worker also reads the text lines the highlighter snaps to (message `lines`,
+  `take_line_requests`, M18-2). That is one call per page of up to 17 ms, so there is no inline fallback.
 - **A trap in the worker restarts it (2026-12-05):** a panic in the PDF renderer traps the worker's wasm instance,
   which is unusable afterwards (wasm-bindgen's borrow flags stay set). The worker catches any exception of a message
   handler, answers `{fatal: true, asset}` and ignores everything after; the page then terminates it, starts a new one,
@@ -137,7 +138,7 @@ impl Viewer {
   pub fn set_pdf_worker(&mut self, on: bool);
   pub fn take_tile_requests(&mut self) -> String; // [{ticket, asset, index, scale, x, y, w, h}]
   pub fn pdf_bytes(&self, asset: &str) -> Option<Vec<u8>>;
-  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: Vec<u8>);
+  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: &Uint8Array);
   pub fn tile_failed(&mut self, ticket: u32);
   pub fn tile_unavailable(&mut self, ticket: u32);
   pub fn tiles_rendered_inline(&self) -> u32; // tests
@@ -205,8 +206,8 @@ the release dependencies under a key that does not change with the profile and s
   - open: a OneNote fixture folder and the notebook folder both open and draw; Insert is off with no notebook and
     with a OneNote import;
   - worker tiles: PDF tiles come from the worker, none on the main thread, and look as with `?pdf=inline`; tiles in
-    flight stay at most 2 under a zoom flood and the page keeps answering; replies for a notebook opened before are
-    ignored;
+    flight stay at most 8 under a zoom flood (small tiles batched up to 16 ms) and the page keeps answering; replies
+    for a notebook opened before are ignored;
   - stroke and save: a pen stroke shows and lands in this browser's log; Save writes exactly that log, Save is then
     off, and reopening the saved folder brings the stroke back;
   - save target: a copy of the notebook opened after a pick (as dropped) has Save off and Ctrl+S writes nothing; a
