@@ -51,12 +51,65 @@ fn options(mut args: impl Iterator<Item = String>) -> Options {
   o
 }
 
-/// Per cell, p50/p95/max in ms of each of [`TIMES`] that it has.
-type Cells = BTreeMap<String, Vec<f64>>;
-/// What the thread that draws needs for a frame, from the input to the picture, and what preparing the page again takes
-/// before that picture shows the edit: on a worker in the desktop, on the only thread on the web.
-const TIMES: [&str; 3] = ["frame", "input", "prepare"];
-const POINTS: [&str; 3] = ["p50", "p95", "max"];
+/// What one build needs for a cell, in ms.
+#[derive(Clone, Default)]
+struct Cell {
+  /// Frames of a run of the action.
+  frames: usize,
+  /// Of a run, the middle one of all: [`RUN`].
+  run: [f64; RUN.len()],
+  /// Of a frame, over all of them: [`FRAME`].
+  frame: [f64; FRAME.len()],
+}
+
+type Cells = BTreeMap<String, Cell>;
+/// Its longest frame and all of them, from the input to the picture; the longest an input took to show, with the page
+/// prepared again where it takes that; and preparing alone, which is on a worker in the desktop and on the only thread
+/// on the web (0: nothing was prepared).
+const RUN: [&str; 4] = ["longest frame", "all frames", "until shown", "prepare"];
+/// From the input to the picture, and drawing alone. A build that draws fewer frames has none of the light ones that
+/// make these look good, so they are compared for the same number of frames only.
+const FRAME: [&str; 4] = ["input p50", "input p95", "draw p50", "draw p95"];
+
+/// A line of `--raw` for a cell: another one whenever its numbers mean something else.
+const RAW: &str = "cell2";
+
+/// The frames of an action, once.
+struct Run {
+  input: Vec<Duration>,
+  draw: Vec<Duration>,
+  answers: Vec<Duration>,
+  prepares: Vec<Duration>,
+}
+
+fn cell(runs: &[Run]) -> Cell {
+  let longest = |t: &[Duration]| t.iter().max().copied().unwrap_or_default();
+  let middle = |of: &dyn Fn(&Run) -> Duration| {
+    let mut v: Vec<_> = runs.iter().map(of).collect();
+    v.sort();
+    ms(v[v.len() / 2])
+  };
+  let point = |of: &dyn Fn(&Run) -> &Vec<Duration>, p| {
+    let mut v: Vec<_> = runs.iter().flat_map(of).copied().collect();
+    v.sort();
+    ms(pct(&v, p))
+  };
+  Cell {
+    frames: runs[0].input.len(),
+    run: [
+      middle(&|r| longest(&r.input)),
+      middle(&|r| r.input.iter().sum()),
+      middle(&|r| longest(&r.answers)),
+      middle(&|r| r.prepares.iter().sum()),
+    ],
+    frame: [
+      point(&|r| &r.input, 50),
+      point(&|r| &r.input, 95),
+      point(&|r| &r.draw, 50),
+      point(&|r| &r.draw, 95),
+    ],
+  }
+}
 
 /// `--matrix [--quick] [--against <binary>] [--page <.one or dir> <page number>] [part of a cell's name]...`
 pub(super) fn run(args: impl Iterator<Item = String>) {
@@ -68,14 +121,15 @@ pub(super) fn run(args: impl Iterator<Item = String>) {
       std::process::exit(1);
     }
     for (name, v) in &cells {
+      let Cell { frames, run, frame } = v;
       if o.raw {
-        let v: Vec<_> = v.iter().map(f64::to_string).collect();
-        println!("cell\t{name}\t{}", v.join("\t"));
+        let v: Vec<_> = run.iter().chain(frame).map(f64::to_string).collect();
+        println!("{RAW}\t{name}\t{frames}\t{}", v.join("\t"));
         continue;
       }
-      print!("{name:44}");
-      for (time, v) in TIMES.iter().zip(v.chunks(3)) {
-        print!("  {time} {:6.3}/{:6.3}/{:6.3}", v[0], v[1], v[2]);
+      print!("{name:44} {frames:3} frames");
+      for (what, v) in RUN.iter().zip(run).chain(FRAME.iter().zip(frame)) {
+        print!("  {what} {v:.3}");
       }
       println!();
     }
@@ -93,15 +147,20 @@ pub(super) fn run(args: impl Iterator<Item = String>) {
     println!("NOT COMPARED {name}: only one build has it");
   }
   if both.is_empty() {
-    eprintln!("nothing to compare for {:?}", o.only);
+    eprintln!(
+      "nothing to compare for {:?} (a build from before {RAW} needs this one's examples/bench and tests/matrix)",
+      o.only
+    );
     std::process::exit(1);
   }
-  if let Some(name) = both.iter().find(|n| base[0][**n].len() != new[0][**n].len()) {
-    println!("NOT COMPARED all numbers of {name} and maybe others: one build measures fewer");
-  }
   let compared = both.len();
+  let other_frames = both.iter().filter(|n| base[0][**n].frames != new[0][**n].frames);
+  for name in other_frames {
+    let (before, after) = (base[0][*name].frames, new[0][*name].frames);
+    println!("{name:44} {before} -> {after} frames: only whole runs are compared");
+  }
   let suspects = slower(&base, &new);
-  println!("{compared} cells compared, {} to look at again", suspects.len());
+  println!("{compared} cells compared, {} numbers to look at again", suspects.len());
   if suspects.is_empty() {
     return;
   }
@@ -112,11 +171,10 @@ pub(super) fn run(args: impl Iterator<Item = String>) {
     .into_iter()
     .filter(|c| suspects.iter().any(|s| (&s.0, s.1) == (&c.0, c.1)))
     .collect();
-  for (name, n, before, after) in &confirmed {
-    let (time, point) = (TIMES[n / 3], POINTS[n % 3]);
-    println!("SLOWER {name:44} {time} {point} {before:.3} -> {after:.3} ms");
+  for (name, what, before, after) in &confirmed {
+    println!("SLOWER {name:44} {what} {before:.3} -> {after:.3} ms");
   }
-  println!("{} cells got slower", confirmed.len());
+  println!("{} numbers got slower", confirmed.len());
   if !confirmed.is_empty() {
     std::process::exit(1);
   }
@@ -151,33 +209,51 @@ fn child(binary: &str, o: &Options, only: &[String]) -> Cells {
     String::from_utf8_lossy(&out.stderr)
   );
   let text = String::from_utf8(out.stdout).expect("utf-8");
-  let cells = text.lines().filter_map(|l| l.strip_prefix("cell\t")).map(|l| {
+  let cells = text.lines().filter_map(|l| l.strip_prefix(RAW)?.strip_prefix('\t'));
+  let cells = cells.map(|l| {
     let mut parts = l.split('\t');
     let name = parts.next().expect("name").to_string();
-    (name, parts.map(|n| n.parse().expect("number")).collect())
+    let frames = parts.next().and_then(|n| n.parse().ok()).expect("frames");
+    let v: Vec<f64> = parts.map(|n| n.parse().expect("number")).collect();
+    let (run, frame) = v.split_at(RUN.len());
+    let cell = Cell {
+      frames,
+      run: run.try_into().expect("run"),
+      frame: frame.try_into().expect("frame"),
+    };
+    (name, cell)
   });
   cells.collect()
 }
 
-/// Cells (with the number) whose fastest round is slower than every round of `base`, by more than [`FLOOR`]: the medians
-/// before and after. The slowest frame of a run is noise, so it is only shown.
-fn slower(base: &[Cells], new: &[Cells]) -> Vec<(String, usize, f64, f64)> {
+/// Cells (with what of them) whose fastest round is slower than every round of `base`, by more than [`FLOOR`]: the
+/// medians before and after.
+fn slower(base: &[Cells], new: &[Cells]) -> Vec<(String, &'static str, f64, f64)> {
   let mut out = Vec::new();
   for name in new[0].keys() {
-    for n in (0..3 * TIMES.len()).filter(|n| POINTS[n % 3] != "max") {
-      let sorted = |runs: &[Cells]| {
-        let mut v: Vec<f64> = runs.iter().filter_map(|r| r.get(name)?.get(n).copied()).collect();
+    let of = |runs: &[Cells]| runs.iter().filter_map(|r| r.get(name).cloned()).collect::<Vec<_>>();
+    let (b, a) = (of(base), of(new));
+    if b.is_empty() || a.is_empty() {
+      continue;
+    }
+    let mut compare = |what: &'static str, value: &dyn Fn(&Cell) -> f64| {
+      let sorted = |cells: &[Cell]| {
+        let mut v: Vec<f64> = cells.iter().map(value).collect();
         v.sort_by(f64::total_cmp);
         v
       };
-      let (b, a) = (sorted(base), sorted(new));
-      // a cell or a number the other build does not have
-      let (Some(highest), Some(lowest)) = (b.last(), a.first()) else {
-        continue;
-      };
+      let (b, a) = (sorted(&b), sorted(&a));
       let (before, after) = (b[b.len() / 2], a[a.len() / 2]);
-      if lowest > highest && after - before > FLOOR.0.max(before * FLOOR.1) {
-        out.push((name.clone(), n, before, after));
+      if a[0] > b[b.len() - 1] && after - before > FLOOR.0.max(before * FLOOR.1) {
+        out.push((name.clone(), what, before, after));
+      }
+    };
+    for (n, what) in RUN.into_iter().enumerate() {
+      compare(what, &|c| c.run[n]);
+    }
+    if a.iter().chain(&b).all(|c| c.frames == a[0].frames) {
+      for (n, what) in FRAME.into_iter().enumerate() {
+        compare(what, &|c| c.frame[n]);
       }
     }
   }
@@ -221,28 +297,24 @@ fn measure(o: &Options) -> Cells {
       }),
     );
     let passes = if o.quick { QUICK_PASSES } else { PASSES };
-    let mut frames: BTreeMap<String, [Vec<Duration>; 3]> = BTreeMap::new();
+    let mut runs: BTreeMap<String, Vec<Run>> = BTreeMap::new();
     for pass in 0..=passes {
       for action in &actions {
         actions::run(&mut app, action, |phase, _, app| {
           let cell = format!("{name} {phase}");
           // the first pass warms up
           if pass > 0 && wanted(&o.only, &cell) {
-            let entry = frames.entry(cell).or_default();
-            for (all, new) in entry.iter_mut().zip([&app.frame_times, &app.times, &app.prepare_times]) {
-              all.extend(new);
-            }
+            runs.entry(cell).or_default().push(Run {
+              input: app.times.clone(),
+              draw: app.frame_times.clone(),
+              answers: app.answer_times.clone(),
+              prepares: app.prepare_times.clone(),
+            });
           }
         });
       }
     }
-    for (cell, times) in frames {
-      let points = times.into_iter().filter(|t| !t.is_empty()).flat_map(|mut t| {
-        t.sort();
-        [pct(&t, 50), pct(&t, 95), t[t.len() - 1]].map(ms)
-      });
-      cells.insert(cell, points.collect());
-    }
+    cells.extend(runs.into_iter().map(|(name, runs)| (name, cell(&runs))));
   };
   if let Some((path, number)) = &o.file {
     let build = || {

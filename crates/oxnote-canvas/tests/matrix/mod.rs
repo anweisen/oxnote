@@ -171,6 +171,9 @@ pub struct App {
   pub times: Vec<Duration>,
   /// Background `PagePreparer::prepare` times during the phase.
   pub prepare_times: Vec<Duration>,
+  /// From an input until a frame shows all of it: with the page prepared again where it takes that.
+  pub answer_times: Vec<Duration>,
+  answering: Duration,
   /// The same GPU work between any two frames: else it clocks down after light ones, and the faster build looks slower.
   pub busy: Option<[wgpu::Buffer; 2]>,
 }
@@ -247,6 +250,8 @@ impl App {
       frame_times: Vec::new(),
       times: Vec::new(),
       prepare_times: Vec::new(),
+      answer_times: Vec::new(),
+      answering: Duration::ZERO,
       busy: None,
     };
     app.apply_delta();
@@ -266,6 +271,7 @@ impl App {
     self.frame_times.clear();
     self.times.clear();
     self.prepare_times.clear();
+    self.answer_times.clear();
     let (appends, bytes) = self.appended();
     f(self);
     self.work.frames = self.times.len() as u64;
@@ -341,6 +347,10 @@ impl App {
     self.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     self.frame_times.push(frame_start.elapsed());
     self.times.push(start.elapsed());
+    self.answering += start.elapsed();
+    if !self.wanted && self.snapshot.is_none() && self.ready.is_none() {
+      self.answer_times.push(std::mem::take(&mut self.answering));
+    }
 
     let w = &mut self.work;
     w.ui_kib = w.ui_kib.max(used / 1024);
@@ -411,6 +421,7 @@ impl App {
       let page = page.into_page();
       self.ready = Some(self.preparer.prepare(&page, &resources, &self.page.assets));
       self.prepare_times.push(start.elapsed());
+      self.answering += start.elapsed();
     }
   }
 
