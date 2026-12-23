@@ -31,7 +31,8 @@ For scale: the web viewer is 13.9 MB (5.1 MB gzip) today; ink costs about 4 byte
 ## Assessment
 
 - **Yrs** is an order of magnitude smaller per edit and in wasm, and the fastest to apply. Text formatting attributes
-  (bold, italic, links) are part of its text type, which covers oxnote's runs; paragraphs can be one text per
+  (bold, italic, links) are part of its text type, which covers oxnote's runs (not used since M12-7: the marks are in
+  the text, `docs/superpowers/specs/2026-12-23-m12-text-format-design.md`); paragraphs can be one text per
   paragraph or newline-separated in one text per block. Mature data model (Yjs), many ports (JS, Swift via `y-swift`,
   Kotlin), which matters for the iPad shell only if it ever edits outside Rust (it does not plan to).
 - **Loro** has the richest model (rich text with marks, movable lists and trees, undo manager, version time travel)

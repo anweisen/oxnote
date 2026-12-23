@@ -168,17 +168,22 @@ fn pressure_survives_store_reopen() {
 }
 
 #[test]
-fn format_1_folder_is_refused_with_clear_message() {
-  let mut storage = MemoryStorage::new();
-  storage.put(
-    "oxnote.json",
-    br#"{"format":1,"notebook":"00000000-0000-0000-0000-000000000001"}"#.to_vec(),
-  );
-  let err = Store::open(storage, DEVICE).err().expect("format 1 must fail");
-  assert!(
-    matches!(err, oxnote_store::StoreError::UnsupportedFormat(1)),
-    "unexpected error: {err:?}"
-  );
-  let msg = err.to_string();
-  assert!(msg.contains("format 1") && msg.contains("format 2"), "{msg}");
+fn older_format_folders_are_refused_with_clear_message() {
+  for old in [1u32, 2] {
+    let mut storage = MemoryStorage::new();
+    storage.put(
+      "oxnote.json",
+      format!(r#"{{"format":{old},"notebook":"00000000-0000-0000-0000-000000000001"}}"#).into_bytes(),
+    );
+    let err = Store::open(storage, DEVICE).err().expect("old format must fail");
+    assert!(
+      matches!(err, oxnote_store::StoreError::UnsupportedFormat(f) if f == old),
+      "unexpected error: {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(
+      msg.contains(&format!("format {old}")) && msg.contains("format 3"),
+      "{msg}"
+    );
+  }
 }

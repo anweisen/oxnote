@@ -130,11 +130,11 @@ history with its stroke order (its `ordered` exception goes).
 
 ### M12-7 Text format without leftover marks and without paragraphs that lose their fields
 
-Status: designed, not implemented (2026-12-23; from M19-8, the first two problems are older). Spec with measurements and
-tasks: [text format](../specs/2026-12-23-m12-text-format-design.md).
+Status: implemented (2026-12-23; from M19-8, the first two problems are older), review open. Format, rules, comparison
+with others, numbers and tests: [text format](../specs/2026-12-23-m12-text-format-design.md).
 
-In a text document a paragraph ends with a `\n` whose Yrs mark `p` holds the paragraph's fields, and a run's style is
-the mark `s` on its characters. Three problems come from that:
+Before, a paragraph ended with a `\n` whose Yrs mark `p` held its fields, and a run's style was the mark `s` on its
+characters. Three problems came from that:
 
 - Paragraphs lose their fields. Two devices that edit directly next to each other at the same time can leave a `\n`
   without `p` or characters with the wrong `s`: about 15 % of 1,500 random merges of such edits ended with a wrong
@@ -148,20 +148,17 @@ the mark `s` on its characters. Three problems come from that:
 Deleting leftover marks is no way out: text that another device typed behind a mark at the same time has its style from
 it. Yrs' own `cleanup_formatting` does that and makes the text depend on how its updates arrived (off since M19-8).
 
-Expected: a text document is one plain string. Each paragraph starts with a `START` token, independent field marks, and
-a `BODY` token; styles are marks between the characters; a `FENCE` ends the paragraph; `U+0006` is reserved for future
-inline objects; Yrs formatting is not used. So a deleted line takes its marks along, `START` and `BODY` stay atomic, and
-reading is a pure function of the text (two-pass twin disambiguation, never written back). Folder format 3; format 2 is
-refused with a message.
+Now a text document is one plain string: a paragraph begins with a start (id and fields) and ends with a fence, styles
+are marks between the characters, and Yrs formatting is not used. A deleted line takes its marks along, a start is there
+as a whole or not at all, and what a document shows depends on its text alone. Folder format 3 and snapshot format 9;
+folders of format 2 are refused with a message.
 
-Measured with the revised prototype against `main` (corrected merge oracle, 1,500 random merges): 3,000 lines in and out
-leave 19 bytes at one place and 26 KB at different ones (Yrs' record of deleted text, no marks) instead of 80 to 200 KB,
-and an update from another device then takes 0.10 instead of 0.51 ms. In 1,500 random merges no paragraph loses its
-fields or id (before: 286) and no character is doubled (before: 332) or lost; 206 merges / 458 chars have a wrong style
-(before: 168 / 343, as `main` keeps marks on deleted tombstones), with unexplained style merges down from 97 to 42;
-after six chained rounds, doubled characters drop from 303 to 0. An embedded item per paragraph end, as tried in M19-8,
-was compared as well and keeps most of these errors.
+Of 1,500 random merges of two devices, none loses or doubles text (332 characters doubled before) or gives a paragraph
+a wrong id or field (286 merges before). A wrong style is in 206 merges, before in 168: text typed into words that the
+other device deletes no longer finds their style. Wrong styles that no deletion or restyle beside them explains are in
+42 instead of 97.
 
-Verify: the random store tests of M19-8 (`oxnote-store/src/text/writer/tests.rs`, `text/reading/tests.rs`); a test that
-merges random edits next to each other and compares styles, paragraph fields and ids on both devices; the size of a
-document after 3,000 removed lines (at most 10 bytes per line stay) and `text_bench` against the commit before.
+No case of `text_bench` is slower than before, most are faster: 2,000 formatted paragraphs made bold 1,025 -> 87 ms the
+first time and 1,059 -> 9.1 ms later (the first time is not linear, as it cuts every paragraph into runs), a key in a
+paragraph of 200 KB 0.94 -> 0.07 ms, the first commit after opening those 2,000 paragraphs 23 -> 4.5 ms in the store, an
+update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full tables are in the spec.

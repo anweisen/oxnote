@@ -7,14 +7,16 @@
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use oxnote_core::{BlockId, TextContent, TextItem};
+use oxnote_core::{BlockId, NodeId, TextContent};
 use yrs::types::Delta;
 use yrs::types::text::TextEvent;
 use yrs::updates::decoder::Decode;
-use yrs::{Any, Observable, Out, ReadTxn, Text, Transact, TransactionMut, Update};
+use yrs::{Any, Observable, Out, ReadTxn, Transact, TransactionMut, Update};
 
-use super::writer::{ChangedText, item_len, items_len};
-use super::{Chunk, Saved, TEXT, TextDoc, TextDocs, assemble, flatten, new_doc, new_version, random_client};
+use super::marked::{self, Piece};
+use super::{
+  ChangedText, Saved, TEXT, TextDoc, TextDocs, new_doc, new_version, put_ids, put_pieces, random_client, read,
+};
 
 /// What a document is made of: an encoded state and the updates since. Kept with it from its first update from the logs
 /// or from its snapshot on, for as long as its page is in memory, so that an update costs no encoding. It takes 13 % of
@@ -79,7 +81,7 @@ impl Journal {
           state: self.saved.state.clone(),
           updates: before.to_vec(),
         };
-        let complete = TextDoc::load(complete, 0, new_doc(random_client()))?;
+        let complete = TextDoc::load(complete, 0, NodeId(uuid::Uuid::nil()), new_doc(random_client()))?;
         Some(Saved {
           state: complete.encode(),
           updates: since.to_vec(),
@@ -117,116 +119,101 @@ enum Taken {
 }
 
 /// A step through the text before an update, in bytes, to the text after it.
+#[derive(Clone, Copy, Debug)]
 enum Step {
   Keep(usize),
   Remove(usize),
-  /// With its attributes `s` and `p`.
-  Insert(String, Option<String>, Option<String>),
+  Insert(usize),
 }
 
-/// `None` if more than characters changed: attributes of text that was there already.
 fn steps(event: &TextEvent, txn: &TransactionMut) -> Option<Vec<Step>> {
   let step = |d: &Delta| match d {
     Delta::Retain(n, None) => Some(Step::Keep(*n as usize)),
     Delta::Deleted(n) => Some(Step::Remove(*n as usize)),
-    Delta::Inserted(Out::Any(Any::String(s)), attributes) => {
-      let attr = |k: &str| match attributes.as_ref()?.get(k)? {
-        Any::String(v) => Some(v.to_string()),
-        _ => None,
-      };
-      Some(Step::Insert(s.to_string(), attr("s"), attr("p")))
-    }
+    Delta::Inserted(Out::Any(Any::String(s)), None) => Some(Step::Insert(s.len())),
     _ => None,
   };
   event.delta(txn).iter().map(step).collect()
 }
 
-/// What `steps` make of `old`, which gives a text of `len` bytes; `None` if that cannot be said without reading it all.
-fn changed_parts(old: &[TextItem], steps: &[Step], len: usize) -> Option<ChangedText> {
-  let mut out = Vec::new();
-  let mut total = 0;
-  // `at`: bytes before the step; `item` starts at `start`
-  let (mut at, mut item, mut start) = (0, 0, 0);
-  let mut steps = steps.iter().peekable();
-  while let Some(step) = steps.peek() {
-    if let Step::Keep(n) = step {
-      at += n;
-      steps.next();
-      continue;
-    }
-    while let Some(size) = old.get(item).map(item_len)
-      && start + size <= at
-    {
-      total += size;
-      start += size;
-      item += 1;
-    }
-    // paragraphs `first..item`, up to `end`: the one the change starts in, to the one that what is kept goes on in
-    let (first, mut end) = (item, start);
-    let mut cuts = Vec::new();
-    while let Some(step) = steps.next_if(|s| !matches!(s, Step::Keep(n) if at + n >= end)) {
-      match step {
-        Step::Keep(n) => at += n,
-        Step::Remove(n) => {
-          cuts.push((at, *n, None));
-          at += n;
-        }
-        Step::Insert(text, s, p) => cuts.push((at, 0, Some((text.as_str(), s.as_deref(), p.as_deref())))),
-      }
-      while end <= at
-        && let Some(size) = old.get(item).map(item_len)
-      {
-        end += size;
-        item += 1;
-      }
-    }
-    let chunks = flatten(old.get(first..item)?)?;
-    let mut stretches = Vec::new();
-    let mut from = start;
-    for (cut, removed, inserted) in cuts {
-      stretches.extend(slice(&chunks, from - start..cut - start)?);
-      stretches.extend(inserted);
-      from = cut + removed;
-    }
-    stretches.extend(slice(&chunks, from - start..end - start)?);
-    let new = assemble(stretches.into_iter()).items;
-    total += items_len(&new);
-    out.push((first..item, new));
-    start = end;
-  }
-  total += items_len(old.get(item..)?);
-  (total == len).then_some(out)
+/// Paragraphs `items` before an update are bytes `text` after it.
+struct Place {
+  items: Range<usize>,
+  text: Range<usize>,
 }
 
-/// Text with its attributes `s` and `p`.
-type Stretch<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
-
-/// Bytes `range` of the text of `chunks`; `None` if that cuts through a character.
-fn slice(chunks: &[Chunk], range: Range<usize>) -> Option<Vec<Stretch<'_>>> {
-  let mut out = Vec::new();
-  let mut start = 0;
-  for c in chunks {
-    let (from, to) = (range.start.max(start), range.end.min(start + c.text.len()));
-    if from < to {
-      let text = c.text.get(from - start..to - start)?;
-      let value = Some(c.value.as_str());
-      out.push(if c.key == "s" {
-        (text, value, None)
-      } else {
-        (text, None, value)
-      });
+/// Where `steps` changed a text of `pieces`; `raw` is the text after it. All that is outside of the places is read as
+/// before. `None` if the pieces are not those of the text before.
+fn changed_places(pieces: &[Piece], steps: &[Step], raw: &str) -> Option<Vec<Place>> {
+  let len = |item: usize| pieces.get(item).map(|p| p.len as usize);
+  let mut places: Vec<Place> = Vec::new();
+  // bytes before the step, before and after the update; `item` starts at `start` before it
+  let (mut was, mut at, mut item, mut start) = (0, 0, 0, 0);
+  let mut steps = steps.iter().copied().peekable();
+  while let Some(step) = steps.next() {
+    if let Step::Keep(n) = step {
+      (was, at) = (was + n, at + n);
+      continue;
     }
-    start += c.text.len();
+    while let Some(len) = len(item).filter(|len| start + len <= was) {
+      (start, item) = (start + len, item + 1);
+    }
+    let mut place = Place {
+      items: item..item,
+      text: at.checked_sub(was - start)?..0,
+    };
+    let inside = was > start;
+    let mut change = Some(step);
+    while let Some(step) = change {
+      match step {
+        Step::Keep(_) => {}
+        Step::Remove(n) => was += n,
+        Step::Insert(n) => at += n,
+      }
+      change = steps.next_if(|s| !matches!(s, Step::Keep(_)));
+    }
+    let mut end = start;
+    while end < was || inside && place.items.is_empty() {
+      end += len(place.items.end)?;
+      place.items.end += 1;
+    }
+    place.text.end = at + (end - was);
+    match places.last_mut().filter(|last| last.items.end > item) {
+      // the same paragraph again
+      Some(last) => (last.items.end, last.text.end) = (place.items.end.max(last.items.end), place.text.end),
+      None => places.push(place),
+    }
+  }
+  // as many paragraphs around them as it takes for each place to begin and to end where one does
+  let mut out: Vec<Place> = Vec::new();
+  let end = Place {
+    items: pieces.len()..pieces.len(),
+    text: raw.len()..raw.len(),
+  };
+  for mut place in places.into_iter().chain([end]) {
+    if let Some(last) = out.last_mut() {
+      while last.items.end < place.items.start && !marked::is_boundary(raw, last.text.end) {
+        last.text.end += len(last.items.end)?;
+        last.items.end += 1;
+      }
+    }
+    while !marked::is_boundary(raw, place.text.start) {
+      match out.pop_if(|last| last.items.end == place.items.start) {
+        Some(last) => (place.items.start, place.text.start) = (last.items.start, last.text.start),
+        None => {
+          place.items.start = place.items.start.checked_sub(1)?;
+          place.text.start = place.text.start.checked_sub(len(place.items.start)?)?;
+        }
+      }
+    }
+    if !(place.items.is_empty() && place.text.is_empty()) {
+      out.push(place);
+    }
   }
   Some(out)
 }
 
 impl TextDoc {
-  /// Bytes of the text.
-  fn len(&self) -> usize {
-    self.doc.get_or_insert_text(TEXT).len(&self.doc.transact()) as usize
-  }
-
   /// Yrs panics on some malformed updates (found by the garbage test); a log line from another device must not take the
   /// app down, and a half-applied update must not stay. wasm32 cannot catch panics: there it aborts.
   fn take(&mut self, update: &[u8], journal: &mut Journal) -> Taken {
@@ -241,7 +228,12 @@ impl TextDoc {
       }
     }));
     let taken = taken.unwrap_or_else(|_| {
-      if let Some(before) = Self::load(journal.saved.clone(), self.generation, new_doc(random_client())) {
+      if let Some(before) = Self::load(
+        journal.saved.clone(),
+        self.generation,
+        self.tail,
+        new_doc(random_client()),
+      ) {
         self.doc = before.doc;
         self.as_read &= !journal.torn;
       }
@@ -268,6 +260,64 @@ impl TextDoc {
     (taken, steps)
   }
 
+  /// What `steps` made of `old`, whose text had `pieces`; `None` if that takes reading it all.
+  fn parts(&mut self, old: &TextContent, mut pieces: Vec<Piece>, steps: &[Step], raw: &str) -> Option<ChangedText> {
+    if pieces.len() != old.items.len() {
+      return None;
+    }
+    let mut changed = ChangedText::new();
+    let mut now = Vec::new();
+    for Place { items, text } in changed_places(&pieces, steps, raw)? {
+      let (pieces, new) = marked::read(raw.get(text)?, self.tail);
+      now.push((items.clone(), pieces));
+      changed.push((items, new));
+    }
+    let changed = put_pieces(&old.items, &mut pieces, now, changed);
+    if pieces.iter().map(|p| p.len as usize).sum::<usize>() != raw.len() {
+      return None;
+    }
+    self.pieces = Some(pieces);
+    Some(changed)
+  }
+
+  /// [`TextDoc::parts`] where the paragraphs were is not known: all from the first change to the last one.
+  fn part(&mut self, old: &TextContent, steps: &[Step], raw: &str) -> Option<ChangedText> {
+    let pieces = marked::pieces(raw, self.tail);
+    let same = match steps.first()? {
+      Step::Keep(n) => *n,
+      _ => 0,
+    };
+    let kept = |step: &Step| match step {
+      Step::Keep(n) | Step::Insert(n) => *n,
+      Step::Remove(_) => 0,
+    };
+    let seen: usize = steps.iter().map(kept).sum();
+    // The paragraphs around it are as they were, if what shows where they end or begin is so too.
+    let (mut text, mut before, mut behind) = (0..raw.len(), 0, 0);
+    for piece in &pieces {
+      let end = text.start + piece.len as usize;
+      if end + marked::START_LEN > same {
+        break;
+      }
+      (text.start, before) = (end, before + 1);
+    }
+    for piece in pieces.iter().rev() {
+      let start = text.end - piece.len as usize;
+      if start <= seen {
+        break;
+      }
+      (text.end, behind) = (start, behind + 1);
+    }
+    let items = before..old.items.len().checked_sub(behind)?;
+    let (now, new) = marked::read(raw.get(text)?, self.tail);
+    if items.start > items.end || before + now.len() + behind != pieces.len() {
+      return None;
+    }
+    let changed = put_ids(&old.items, &pieces, vec![(items, new)]);
+    self.pieces = Some(pieces);
+    Some(changed)
+  }
+
   /// Applies `updates` to the document of a block that shows `content`. `None` if they do not change what it shows.
   fn take_all(&mut self, content: &TextContent, updates: &[Vec<u8>]) -> Option<Reading> {
     self.version = new_version();
@@ -278,10 +328,11 @@ impl TextDoc {
     let mut reading = None;
     let mut unread = false;
     let mut only = None;
+    // where the paragraphs are, if the text is to be read in part
+    let pieces = self.pieces.take();
     let whole = |doc: &Self| Some(Reading::All(doc.content()));
     for update in updates {
-      let watched =
-        updates.len() == 1 && self.as_read && !journal.is_missing() && items_len(&content.items) == self.len();
+      let watched = updates.len() == 1 && self.as_read && !journal.is_missing();
       let taken = if watched {
         let (taken, steps) = self.take_watched(update, &mut journal);
         only = steps;
@@ -302,7 +353,12 @@ impl TextDoc {
         Taken::Partly => {
           // What is there of it stays, and shows with the next update that applies.
           if unread {
-            let before = Self::load(journal.saved.clone(), self.generation, new_doc(random_client()));
+            let before = Self::load(
+              journal.saved.clone(),
+              self.generation,
+              self.tail,
+              new_doc(random_client()),
+            );
             reading = before.as_ref().map_or_else(|| whole(self), whole);
             unread = false;
           }
@@ -316,8 +372,20 @@ impl TextDoc {
       }
     }
     if unread {
-      let parts = only.and_then(|steps| changed_parts(&content.items, &steps, self.len()));
-      reading = parts.map(Reading::Parts).or_else(|| whole(self));
+      let raw = self.raw();
+      let plain = self.is_plain(&raw);
+      let parts = only.filter(|_| plain).and_then(|steps| match pieces {
+        Some(pieces) => self.parts(content, pieces, &steps, &raw),
+        None => self.part(content, &steps, &raw),
+      });
+      reading = Some(match parts {
+        Some(parts) => Reading::Parts(parts),
+        None => {
+          let (now, pieces) = read(&raw, self.tail);
+          self.pieces = Some(pieces);
+          Reading::All(now)
+        }
+      });
       self.as_read = true;
     }
     if journal.is_long() {

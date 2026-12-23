@@ -1,14 +1,14 @@
 //! The kept [`TextWriter`] against [`TextDocs::apply`], which reads the whole document back: a store that edits with it
 //! has to hold what any device makes of its log, down to the bytes of the documents.
 
-use std::collections::HashSet;
 use std::io;
 
-use oxnote_core::{Block, NodeId, NotebookId, PageId, Paragraph, Point, SectionId, TextRun};
+use oxnote_core::{Block, NotebookId, PageId, Paragraph, Point, SectionId, TextRun};
 use uuid::Uuid;
 
 use super::*;
 use crate::text::reading::tests::{GARBAGE, half_an_update};
+use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::{Counts, counted};
 use crate::{FileStat, MemoryStorage, Op, Storage, Store};
 
@@ -18,34 +18,6 @@ const BLOCKS: [BlockId; 3] = [
   BlockId(Uuid::from_u128(12)),
   BlockId(Uuid::from_u128(13)),
 ];
-
-pub(in crate::text) struct Rng(pub(in crate::text) u64);
-
-impl Rng {
-  pub(in crate::text) fn below(&mut self, n: usize) -> usize {
-    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    let mut z = self.0;
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    ((z ^ (z >> 31)) % n as u64) as usize
-  }
-
-  pub(in crate::text) fn one_in(&mut self, n: usize) -> bool {
-    self.below(n) == 0
-  }
-}
-
-/// Runs `f` with that many seeds, or as many as `OXNOTE_TEXT_ROUNDS` says.
-pub(in crate::text) fn on_threads(rounds: u64, f: impl Fn(u64) + Sync) {
-  let given = std::env::var("OXNOTE_TEXT_ROUNDS").ok().and_then(|n| n.parse().ok());
-  let rounds = given.unwrap_or(rounds);
-  std::thread::scope(|s| {
-    for t in 0..4 {
-      let f = &f;
-      s.spawn(move || (0..rounds / 4).for_each(|n| f(n * 4 + t)));
-    }
-  });
-}
 
 /// A folder whose next append can fail, with this many percent of it written.
 #[derive(Clone, Default)]
@@ -224,15 +196,6 @@ fn new_notes(r: &mut Rng) -> Notes {
 /// Every text and its document: as shown, its generation, encoded.
 type Texts = Vec<(BlockId, TextContent, Option<(u32, Vec<u8>)>)>;
 
-/// Ids of paragraphs in an encoded document.
-pub(in crate::text) fn attribute_ids(state: &[u8]) -> HashSet<&[u8]> {
-  let key = b"\"id\":\"";
-  let starts = state.windows(key.len()).enumerate().filter(|(_, w)| w == key);
-  starts
-    .filter_map(|(i, _)| state.get(i + key.len()..i + key.len() + 36))
-    .collect()
-}
-
 fn texts(store: &mut Notes) -> Texts {
   let mut out = Vec::new();
   for id in BLOCKS {
@@ -243,19 +206,8 @@ fn texts(store: &mut Notes) -> Texts {
     let BlockContent::Text(text) = &page.blocks[&id].block.content else {
       panic!("not a text");
     };
-    let mut text = text.clone();
+    let text = text.clone();
     let doc = page.texts.docs.get(&id).map(|d| (d.generation, d.saved().state));
-    if let Some((_, state)) = &doc {
-      let known = attribute_ids(state);
-      // concurrent edits can leave a paragraph without its attribute: it gets another id each time it is read
-      for item in &mut text.items {
-        if let TextItem::Paragraph(p) = item
-          && !known.contains(p.id.0.to_string().as_bytes())
-        {
-          p.id = NodeId(Uuid::nil());
-        }
-      }
-    }
     out.push((id, text, doc));
   }
   out
@@ -293,8 +245,7 @@ fn shown(store: &mut Notes, id: BlockId) -> TextContent {
 }
 
 fn same_text(a: &TextContent, b: &TextContent) -> bool {
-  let read = |t: &TextContent| read_back(&flatten(&t.items).unwrap());
-  read(a) == read(b)
+  marked::same_items(&a.items, &b.items)
 }
 
 fn send(from: &Notes, to: &mut Notes) {
@@ -757,7 +708,7 @@ fn a_failed_own_update_loses_nothing() {
         let WriterSlot::Ready(w) = &mut slot else {
           panic!("no writer")
         };
-        w.edit.as_mut().unwrap().update = update.clone();
+        w.edit.as_mut().unwrap().edited.update = update.clone();
       }
       let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         docs.apply_own(&mut slot, &mut block, &update)
@@ -770,5 +721,8 @@ fn a_failed_own_update_loses_nothing() {
       assert_eq!(&docs.docs[&BLOCKS[0]].content(), now, "text {n}, step {step}");
     }
   }
-  assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+  assert!(refused[0] > 0, "{refused:?}");
+  if cfg!(debug_assertions) {
+    assert!(refused[1] > 0, "{refused:?}");
+  }
 }

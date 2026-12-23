@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use oxnote_core::{
   Block, BlockContent, BlockId, InkTool, Notebook, NotebookId, Page, PageId, Point, Rect, SectionId, Stroke, TextItem,
+  TextRun,
 };
 use oxnote_editor::{Editor, EditorError, Item, Motion, PointerKind, Sample, TextPos, Tool};
 use oxnote_store::{MemoryStorage, Op, Storage, Store};
@@ -2730,5 +2731,56 @@ fn ink_on_a_later_text_box_with_a_picture_goes_above_it() {
     ed.set_block_bounds(HashMap::from([(id, Rect::new(100.0, 100.0, 200.0, 100.0))]));
     draw(&mut ed, &[(150.0, 150.0), (200.0, 150.0)]);
     assert_eq!(ed.page().unwrap().blocks.len(), if with_picture { 3 } else { 2 });
+  }
+}
+
+/// Runs that an import left apart are one after the first key. Taking that key back leaves nothing to write, and what
+/// the other device types is not to be lost over it, whichever device is the later one.
+#[test]
+fn a_key_that_is_taken_back_does_not_replace_an_imported_text() {
+  for first_types in [false, true] {
+    let (mut a, mut b, block) = two_devices_with_a_box();
+    let id = BlockId::new();
+    let mut imported = a.block(block).unwrap().clone();
+    (imported.id, imported.position) = (id, Point::new(30.0, 400.0));
+    let BlockContent::Text(text) = &mut imported.content else {
+      panic!()
+    };
+    let TextItem::Paragraph(p) = &mut text.items[0] else {
+      panic!()
+    };
+    p.runs = ["sha", "red"].map(TextRun::plain).into();
+    let mut store = Store::open(a.store().unwrap().storage().clone(), Uuid::from_u128(0xcccc)).unwrap();
+    let import = Op::CreateBlock {
+      page: a.page_id().unwrap(),
+      pos: "z".into(),
+      block: imported,
+    };
+    store.apply(vec![import], 2000).unwrap();
+    for (ed, types) in [(&mut a, first_types), (&mut b, !first_types)] {
+      sync(&store, ed);
+      ed.text_click(Point::new(35.0, 405.0)).unwrap();
+      assert_eq!(ed.text_caret().unwrap().block, id);
+      ed.text_move(Motion::End, false).unwrap();
+      ed.text_insert(" typed").unwrap();
+      if !types {
+        for _ in 0..6 {
+          ed.text_backspace().unwrap();
+        }
+      }
+      ed.text_blur().unwrap();
+    }
+    sync(a.store().unwrap(), &mut b);
+    sync(b.store().unwrap(), &mut a);
+    assert_eq!(
+      block_text(&a, id),
+      "shared typed",
+      "the first device types: {first_types}"
+    );
+    assert_eq!(
+      block_text(&b, id),
+      "shared typed",
+      "the first device types: {first_types}"
+    );
   }
 }

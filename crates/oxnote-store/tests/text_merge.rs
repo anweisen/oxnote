@@ -234,3 +234,157 @@ fn styles_lists_tags_and_ids_survive_the_round_trip() {
   assert_eq!(t, bolder);
   assert!(a.text_update(id, &bolder).unwrap().is_none(), "no change, no update");
 }
+
+/// Lines that come and go leave no marks behind (M12-7): bold ones cost what plain ones do.
+#[test]
+fn removed_lines_leave_no_marks() {
+  let lines = |bold: bool| {
+    let line = |i: usize| {
+      let mut item = para(&format!("line {i:03} body text here"));
+      if let TextItem::Paragraph(p) = &mut item {
+        p.runs[0].style.bold = bold && i.is_multiple_of(2);
+      }
+      item
+    };
+    TextContent {
+      items: (0..100).map(line).collect(),
+    }
+  };
+  let growth = |bold: bool, spread: bool| {
+    let (mut store, _, id) = pair_with_text(&["x"]);
+    let mut now = 2;
+    let mut write = |store: &mut Store<MemoryStorage>, text: &TextContent| {
+      let op = store.text_update(id, text).unwrap().unwrap();
+      now += 1;
+      store.apply(vec![op], now).unwrap();
+    };
+    let page = |store: &mut Store<MemoryStorage>| -> usize {
+      store.write_snapshot().unwrap();
+      let files = store.cache().unwrap().files().iter();
+      files
+        .filter(|(path, _)| path.contains("/pages/"))
+        .map(|(_, data)| data.len())
+        .sum()
+    };
+    let base = lines(bold);
+    write(&mut store, &base);
+    let before = page(&mut store);
+    for i in 0..1000 {
+      let mut with = base.clone();
+      let mut line = para(&format!("temp line {i}"));
+      if let TextItem::Paragraph(p) = &mut line {
+        p.runs[0].style.bold = bold;
+      }
+      with.items.insert(if spread { i * 37 % 100 } else { 50 }, line);
+      write(&mut store, &with);
+      write(&mut store, &base);
+    }
+    page(&mut store) - before
+  };
+  let in_one_place = [growth(false, false), growth(true, false)];
+  assert!(in_one_place.iter().all(|n| *n <= 128), "{in_one_place:?}");
+  // where they were in many places, Yrs keeps about 24 bytes for each
+  let [plain, bold] = [growth(false, true), growth(true, true)];
+  assert!(plain < 36_000 && bold < plain + 1000, "{plain} {bold}");
+}
+
+/// Two devices that both take back the deletion of a paragraph have it twice; edits elsewhere leave it at that.
+#[test]
+fn a_paragraph_that_both_bring_back_does_not_multiply() {
+  let (mut a, mut b, id) = pair_with_text(&["foo", "bar", "baz"]);
+  let BlockContent::Text(start) = a.block(id).unwrap().unwrap().block.content else {
+    panic!()
+  };
+  for store in [&mut a, &mut b] {
+    edit(store, id, &[(Some(0), "foo"), (Some(2), "baz")], 2);
+    let op = store.text_update(id, &start).unwrap().unwrap();
+    store.apply(vec![op], 3).unwrap();
+  }
+  exchange(&mut a, &mut b);
+  for (now, n) in (4..).zip(1..4) {
+    let texts = |n: usize, m: usize| ["foo".to_string() + &"A".repeat(n), "baz".to_string() + &"B".repeat(m)];
+    let [foo, baz] = texts(n, n - 1);
+    type_into(&mut a, id, &[&foo, "bar", "bar", &baz], now);
+    let [foo, baz] = texts(n - 1, n);
+    type_into(&mut b, id, &[&foo, "bar", "bar", &baz], now);
+    exchange(&mut a, &mut b);
+    let [foo, baz] = texts(n, n);
+    assert_eq!(plain(&a, id), [&foo, "bar", "bar", &baz]);
+    assert_eq!(restart(&a).notebook(), a.notebook());
+  }
+}
+
+/// What one device types into a paragraph that the other one deletes stays, and can be edited by both.
+#[test]
+fn text_typed_into_a_deleted_paragraph_is_not_doubled() {
+  let (mut a, mut b, id) = pair_with_text(&["keep", "hello world"]);
+  edit(&mut a, id, &[(Some(0), "keep")], 2);
+  type_into(&mut b, id, &["keep", "hello big world"], 2);
+  exchange(&mut a, &mut b);
+  assert_eq!(plain(&a, id), ["keep", "big "]);
+  type_into(&mut a, id, &["keep", "big 1"], 3);
+  type_into(&mut b, id, &["keep", "big 2"], 3);
+  exchange(&mut a, &mut b);
+  let last = plain(&a, id).pop().unwrap();
+  assert!(["big 12", "big 21"].contains(&&*last), "{last}");
+}
+
+#[test]
+fn undo_on_one_device_keeps_what_the_other_one_types() {
+  let (mut a, mut b, id) = pair_with_text(&["alpha", "beta", "gamma"]);
+  edit(&mut a, id, &[(Some(0), "alpha one"), (Some(2), "gamma")], 2);
+  let undone = [(Some(0), "alpha"), (None, "beta"), (Some(1), "gamma")];
+  edit(&mut a, id, &undone, 3);
+  type_into(&mut b, id, &["alpha!", "beta", "gamma!"], 2);
+  exchange(&mut a, &mut b);
+  assert_eq!(plain(&a, id), ["alpha!", "beta", "gamma!"]);
+  assert_eq!(restart(&a).notebook(), a.notebook());
+}
+
+/// The block as an import can leave it, with or without an update in the logs that no device can read. Both devices
+/// type, and replace the block as a whole only where the store has no update for them, as the editor does.
+#[test]
+fn typing_merges_whatever_the_import_and_the_logs_hold() {
+  for (repeated, damaged) in [(false, false), (false, true), (true, false), (true, true)] {
+    let (mut a, mut b, id) = pair_with_text(&[]);
+    let mut imported = content(&["one", "two", "three"]);
+    if repeated {
+      let TextItem::Paragraph(first) = imported.items[0].clone() else {
+        panic!()
+      };
+      for item in &mut imported.items[1..] {
+        let TextItem::Paragraph(p) = item else { panic!() };
+        p.id = first.id;
+      }
+    }
+    let whole = |content: TextContent| Op::UpdateBlock {
+      id,
+      position: None,
+      size: None,
+      anchor: None,
+      pos: None,
+      content: Some(BlockContent::Text(content)),
+    };
+    a.apply(vec![whole(imported)], 2).unwrap();
+    if damaged {
+      let update = vec![1, 2, 3, 250];
+      a.apply(vec![Op::TextUpdate { block: id, update }], 3).unwrap();
+    }
+    exchange(&mut a, &mut b);
+    for (store, i, typed) in [(&mut a, 0, " by a"), (&mut b, 2, " by b")] {
+      let BlockContent::Text(mut now) = store.block(id).unwrap().unwrap().block.content else {
+        panic!()
+      };
+      let TextItem::Paragraph(p) = &mut now.items[i] else {
+        panic!()
+      };
+      p.runs[0].text.push_str(typed);
+      let op = store.text_update(id, &now).unwrap().unwrap_or_else(|| whole(now));
+      store.apply(vec![op], 4).unwrap();
+    }
+    exchange(&mut a, &mut b);
+    let want = ["one by a", "two", "three by b"];
+    assert_eq!(plain(&a, id), want, "repeated ids: {repeated}, damaged: {damaged}");
+    assert_eq!(restart(&a).notebook(), a.notebook());
+  }
+}

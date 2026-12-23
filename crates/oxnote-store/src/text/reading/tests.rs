@@ -1,12 +1,13 @@
 //! Reading updates in runs, or in part, against reading each one on its own with all of the text.
 
-use oxnote_core::{NodeId, Paragraph, TextRun};
+use oxnote_core::{TextItem, TextRun};
 use uuid::Uuid;
-use yrs::{Doc, StateVector};
+use yrs::{Doc, GetString, StateVector, Text};
 
 use super::*;
+use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::counted;
-use crate::text::writer::tests::{Rng, attribute_ids, edited, on_threads, paragraph, text};
+use crate::text::writer::tests::{edited, paragraph, text};
 
 const BLOCK: BlockId = BlockId(Uuid::from_u128(1));
 
@@ -48,8 +49,8 @@ impl OneByOne {
           before.updates.push(update.to_vec());
           before
         });
-        let text = self.doc.get_or_insert_text(TEXT);
-        self.shown = crate::text::read(&text, &self.doc.transact());
+        let raw = self.doc.get_or_insert_text(TEXT).get_string(&self.doc.transact());
+        self.shown = read(&raw, crate::text::tail(BLOCK, 0)).0;
       }
       Ok(None) => self.waiting = missed.then_some(before),
       Err(_) => self.reload(before),
@@ -65,21 +66,6 @@ impl OneByOne {
     }
     self.waiting = self.doc.transact().has_missing_updates().then_some(saved);
   }
-}
-
-/// A paragraph without its attribute gets another id each time it is read.
-fn without_random_ids(shown: &TextContent, saved: &Saved) -> TextContent {
-  let mut shown = shown.clone();
-  let parts = || std::iter::once(&saved.state).chain(&saved.updates);
-  let known: Vec<_> = parts().map(|p| attribute_ids(p)).collect();
-  for item in &mut shown.items {
-    if let TextItem::Paragraph(p) = item
-      && !known.iter().any(|k| k.contains(p.id.0.to_string().as_bytes()))
-    {
-      p.id = NodeId(Uuid::nil());
-    }
-  }
-  shown
 }
 
 /// No updates: Yrs refuses the first two and panics on the others, if built with overflow checks.
@@ -163,9 +149,22 @@ fn history(r: &mut Rng, start: &TextContent, steps: usize, tidy: bool) -> Vec<Ve
 
 fn check(docs: &TextDocs, shown: &TextContent, one: &OneByOne, at: &str) {
   let (a, b) = (docs.docs[&BLOCK].saved(), one.saved());
-  assert!(a.state == b.state && a.updates == b.updates, "{at}: documents");
+  // loading it again from a journal can leave neighbours in two items that are one here
+  let same = |a: &Saved, b: &Saved| {
+    let load = |s: &Saved| {
+      let doc = TextDoc::load(s.clone(), 0, NodeId(Uuid::nil()), new_doc(7)).unwrap();
+      let raw = doc.raw();
+      let again = Update::decode_v1(&doc.encode()).unwrap();
+      (raw, again.state_vector(), format!("{:?}", again.delete_set()))
+    };
+    load(a) == load(b)
+  };
+  assert!(
+    (a.state == b.state || same(&a, &b)) && a.updates == b.updates,
+    "{at}: documents"
+  );
   assert_eq!(docs.docs[&BLOCK].is_missing_updates(), one.waiting.is_some(), "{at}");
-  let (a, b) = (without_random_ids(shown, &a), without_random_ids(&one.shown, &b));
+  let (a, b) = (shown, &one.shown);
   for (i, (a, b)) in a.items.iter().zip(&b.items).enumerate() {
     assert_eq!(a, b, "{at}: paragraph {i}");
   }
@@ -268,7 +267,7 @@ fn a_run_of_updates_is_read_once() {
 /// What is kept as a way back does not grow with every update.
 #[test]
 fn updates_are_kept_until_a_new_state_is_worth_it() {
-  let (mut shown, updates, end) = typed(400);
+  let (mut shown, updates, end) = typed(1500);
   let mut docs = TextDocs::default();
   let ((), counts) = counted(|| {
     for update in updates.chunks(1) {
@@ -282,31 +281,61 @@ fn updates_are_kept_until_a_new_state_is_worth_it() {
   assert_eq!(shown, end);
 }
 
+/// Only the paragraphs that changed are read again, and those that begin or end where nothing says so.
 #[test]
 fn a_paragraph_is_read_in_part_wherever_it_changed() {
-  let p = |s: &str| {
-    TextItem::Paragraph(Paragraph {
-      runs: vec![TextRun::plain(s)],
-      ..Default::default()
-    })
-  };
-  let old = [p("one"), p("two"), p("three")];
-  let new_text = |steps: &[Step], len: usize| {
-    let mut text = TextContent { items: old.to_vec() };
-    Reading::Parts(changed_parts(&old, steps, len)?).put(&mut text);
-    Some(text.plain_text())
-  };
   use Step::{Insert, Keep, Remove};
-  let insert = |s: &str| Insert(s.into(), None, None);
-  assert_eq!(new_text(&[insert("a")], 15).unwrap(), "aone\ntwo\nthree");
-  assert_eq!(new_text(&[Keep(14), insert("a\n")], 16).unwrap(), "one\ntwo\nthree\na");
-  // both ends of a line break
-  assert_eq!(new_text(&[Keep(3), Remove(1)], 13).unwrap(), "onetwo\nthree");
-  assert_eq!(new_text(&[Keep(4), insert("a\n")], 16).unwrap(), "one\na\ntwo\nthree");
-  assert_eq!(new_text(&[Remove(4), Keep(4), Remove(6)], 4).unwrap(), "two");
-  // the last line break is gone, or the text is not what the steps were made for
-  assert_eq!(new_text(&[Keep(13), Remove(1)], 13), None);
-  assert_eq!(new_text(&[insert("a")], 14), None);
+  let one = |text: &str| {
+    let mut raw = String::new();
+    let TextItem::Paragraph(p) = paragraph(vec![TextRun::plain(text)]) else {
+      panic!()
+    };
+    marked::encode(&p, p.id, &mut raw);
+    raw
+  };
+  let old = [one("one"), one("two"), "left\u{5}".into(), one("three")];
+  let len = |i: usize| old[i].len();
+  let places = |steps: &[Step], new: &str| -> Vec<(Range<usize>, String)> {
+    let pieces = marked::pieces(&old.concat(), NodeId(Uuid::nil()));
+    let places = changed_places(&pieces, steps, new).unwrap();
+    places.into_iter().map(|p| (p.items, new[p.text].into())).collect()
+  };
+  let [a, b, c, d] = &old;
+  let typed = b.replace("two", "two!");
+  assert_eq!(
+    places(&[Keep(len(0) + 27), Insert(1)], &[a, &*typed, c, d].concat()),
+    [(1..2, typed)]
+  );
+  let new = one("new");
+  assert_eq!(
+    places(&[Keep(len(0)), Insert(new.len())], &[a, &*new, b, c, d].concat()),
+    [(1..1, new.clone())]
+  );
+  assert_eq!(
+    places(&[Insert(new.len())], &[&*new, a, b, c, d].concat()),
+    [(0..0, new)]
+  );
+  assert_eq!(
+    places(
+      &[Remove(len(0)), Keep(len(1) + len(2)), Remove(len(3))],
+      &[&**b, c].concat()
+    ),
+    [(0..1, String::new()), (3..4, String::new())]
+  );
+  // without its fence it goes on with what has no start
+  let open = &b[..len(1) - 1];
+  assert_eq!(
+    places(&[Keep(len(0) + len(1) - 1), Remove(1)], &[a, open, c, d].concat()),
+    [(1..3, open.to_string() + c)]
+  );
+  let mark = "\u{1}level:1\u{2}";
+  assert_eq!(
+    places(
+      &[Keep(len(0) + len(1)), Insert(mark.len())],
+      &[a, b, mark, c, d].concat()
+    ),
+    [(2..3, mark.to_string() + c)]
+  );
 }
 
 /// No update is known that Yrs panics on once it is partly in the text; something else panics there instead.
@@ -327,7 +356,7 @@ fn an_update_that_panics_half_way_leaves_nothing() {
     let base = TextDoc::base(BLOCK, 0, &start).unwrap();
     let doc = docs.docs.entry(BLOCK).or_insert_with(|| Arc::new(base));
     doc.doc.get_or_insert_text(TEXT).observe("panic", |txn, event| {
-      let is_bad = |d: &Delta| matches!(d, Delta::Inserted(Out::Any(Any::String(s)), _) if &**s == "bad");
+      let is_bad = |d: &Delta| matches!(d, Delta::Inserted(Out::Any(Any::String(s)), _) if s.contains("bad"));
       assert!(!event.delta(txn).iter().any(is_bad), "half way");
     });
     docs.apply_all(BLOCK, &shown, &updates).unwrap().put(&mut shown);

@@ -1,10 +1,9 @@
 //! Per-character merging of text blocks with Yrs (M6, `docs/research/text-crdt.md`).
 //!
 //! A text block whose items are all paragraphs gets a Yrs document once the first `text_update` reaches it. Its
-//! base content is written from the block's content by a client id derived from the block and a generation number,
-//! so every device builds the identical base and the updates of all devices apply on top of it. The text is the
-//! paragraphs' runs, each paragraph ended by `\n`; a run's style is the attribute `s` (JSON of style and link) on its
-//! characters, a paragraph's other fields (id, level, list, alignment, tags) the attribute `p` on its `\n`.
+//! base content is written from the block's content by a client id made from a generation number, so every device
+//! builds the identical base and the updates of all devices apply on top of it. The text is one plain string with
+//! styles and paragraph fields as marks inside it (`text/marked.rs`).
 //!
 //! Replacing a block's content as a whole (`update_block` with content, re-creating the block) starts a new
 //! generation: updates made against the old one no longer apply (last writer wins for whole-content changes, as
@@ -14,20 +13,19 @@
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxnote_core::{BlockContent, BlockId, NodeId, Paragraph, TextContent, TextItem, TextRun, TextStyle};
+use oxnote_core::{BlockContent, BlockId, NodeId, TextContent, TextItem};
 use serde::{Deserialize, Serialize};
-use yrs::types::text::{Diff, YChange};
 use yrs::updates::decoder::Decode;
-use yrs::{Any, ClientID, Doc, Options, Out, ReadTxn, StateVector, Text, TextRef, Transact, TransactionMut, Update};
+use yrs::{ClientID, Doc, GetString, Options, ReadTxn, StateVector, Text, Transact, Update};
 
 use crate::state::BlockState;
 
-#[allow(dead_code, reason = "used once the documents have this format")]
 mod marked;
 mod reading;
 mod writer;
@@ -35,216 +33,179 @@ mod writer;
 #[cfg(feature = "fuzzing")]
 pub use marked::fuzz_marked_text;
 
+use marked::Piece;
 use reading::Journal;
 use writer::TextWriter;
 pub(crate) use writer::WriterSlot;
 
 const TEXT: &str = "t";
 
-/// One stretch of text with its attribute (`s` on run text, `p` on a paragraph's `\n`).
-#[derive(Clone, Debug, PartialEq)]
-struct Chunk {
-  text: String,
-  key: &'static str,
-  value: String,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RunAttr {
-  #[serde(default, skip_serializing_if = "TextStyle::is_plain")]
-  style: TextStyle,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  link: Option<String>,
-}
-
-/// `items` as chunks, or `None` if they hold anything but paragraphs.
-fn flatten(items: &[TextItem]) -> Option<Vec<Chunk>> {
-  #[cfg(test)]
-  tests::count(|c| c.flattened += items.len());
-  let mut out = Vec::new();
-  for item in items {
-    let TextItem::Paragraph(p) = item else { return None };
-    for run in p.runs.iter().filter(|r| !r.text.is_empty()) {
-      let attr = RunAttr {
-        style: run.style.clone(),
-        link: run.link.clone(),
-      };
-      out.push(Chunk {
-        text: run.text.replace('\n', " "),
-        key: "s",
-        value: serde_json::to_string(&attr).ok()?,
-      });
-    }
-    let mut shell = p.clone();
-    shell.runs.clear();
-    out.push(Chunk {
-      text: "\n".into(),
-      key: "p",
-      value: serde_json::to_string(&shell).ok()?,
-    });
-  }
-  Some(out)
-}
-
 /// Whether a block's content can merge per character.
 pub fn mergeable(content: &TextContent) -> bool {
   content.items.iter().all(|i| matches!(i, TextItem::Paragraph(_)))
 }
 
-fn read(text: &TextRef, txn: &impl ReadTxn) -> TextContent {
+/// Paragraphs, and what comes in their place.
+type ChangedText = Vec<(Range<usize>, Vec<TextItem>)>;
+
+/// The whole text of a document whose raw text is `raw`, and where its paragraphs are there.
+fn read(raw: &str, tail: NodeId) -> (TextContent, Vec<Piece>) {
   #[cfg(test)]
   tests::count(|c| c.read += 1);
-  let diffs = text.diff(txn, YChange::identity);
-  assemble(diffs.iter().filter_map(|Diff { insert, attributes, .. }| {
-    let Out::Any(Any::String(s)) = insert else { return None };
-    let attr = |k: &str| match attributes.as_ref().and_then(|a| a.get(k)) {
-      Some(Any::String(v)) => Some(&**v),
-      _ => None,
-    };
-    Some((&**s, attr("s"), attr("p")))
-  }))
+  let (pieces, mut items) = marked::read(raw, tail);
+  if let Some(shown) = marked::shown_ids(pieces.iter().map(|p| p.id)) {
+    items.iter_mut().zip(shown).for_each(|(item, id)| set_id(item, id));
+  }
+  (TextContent { items }, pieces)
 }
 
-/// The content made of stretches of text with their attributes `s` and `p`.
-fn assemble<'a>(stretches: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>) -> TextContent {
-  let mut items = Vec::new();
-  let mut runs: Vec<TextRun> = Vec::new();
-  for (mut rest, run_attr, paragraph_attr) in stretches {
-    while !rest.is_empty() {
-      let (piece, newline) = match rest.find('\n') {
-        Some(i) => (&rest[..i], true),
-        None => (rest, false),
-      };
-      if !piece.is_empty() {
-        let run: RunAttr = run_attr.and_then(|v| serde_json::from_str(v).ok()).unwrap_or(RunAttr {
-          style: TextStyle::default(),
-          link: None,
-        });
-        match runs.last_mut() {
-          Some(last) if last.style == run.style && last.link == run.link => last.text.push_str(piece),
-          _ => runs.push(TextRun {
-            text: piece.to_string(),
-            style: run.style,
-            link: run.link,
-          }),
-        }
-      }
-      if newline {
-        let mut p: Paragraph = paragraph_attr
-          .and_then(|v| serde_json::from_str(v).ok())
-          .unwrap_or_default();
-        p.runs = std::mem::take(&mut runs);
-        items.push(TextItem::Paragraph(p));
-        rest = &rest[piece.len() + 1..];
-      } else {
-        rest = "";
+fn id_of(item: &TextItem) -> Option<NodeId> {
+  match item {
+    TextItem::Paragraph(p) => Some(p.id),
+    _ => None,
+  }
+}
+
+fn set_id(item: &mut TextItem, id: NodeId) {
+  if let TextItem::Paragraph(p) = item {
+    p.id = id;
+  }
+}
+
+/// Puts `now`, the paragraphs that were read again, into `pieces`, and the ids to show into `changed`, which has their
+/// content. Where one with a repeated id comes or goes, others can get another id: they are added to `changed`.
+fn put_pieces(
+  old: &[TextItem],
+  pieces: &mut Vec<Piece>,
+  now: Vec<(Range<usize>, Vec<Piece>)>,
+  changed: ChangedText,
+) -> ChangedText {
+  let ids = |p: &[Piece]| p.iter().map(|p| p.id).collect::<Vec<_>>();
+  let same = |(range, new): &(Range<usize>, Vec<Piece>)| pieces.get(range.clone()).is_some_and(|o| ids(o) == ids(new));
+  let same_ids = now.iter().all(same);
+  for (range, new) in now.into_iter().rev() {
+    pieces.splice(range, new);
+  }
+  if same_ids {
+    let mut changed = changed;
+    for (range, items) in &mut changed {
+      let shown = old.get(range.clone()).unwrap_or_default().iter().filter_map(id_of);
+      items.iter_mut().zip(shown).for_each(|(item, id)| set_id(item, id));
+    }
+    return changed;
+  }
+  put_ids(old, pieces, changed)
+}
+
+/// [`put_pieces`] with `pieces` as they are now, whatever ids there were.
+fn put_ids(old: &[TextItem], pieces: &[Piece], changed: ChangedText) -> ChangedText {
+  let ids = || pieces.iter().map(|p| p.id);
+  let shown = marked::shown_ids(ids()).unwrap_or_else(|| ids().collect());
+  let mut shown = shown.into_iter();
+  let mut out = ChangedText::new();
+  let mut at = 0;
+  for (range, mut items) in changed.into_iter().chain([(old.len()..old.len(), Vec::new())]) {
+    for (i, item) in (at..range.start).zip(old.get(at..range.start).unwrap_or_default()) {
+      if let Some(id) = shown.next()
+        && id_of(item) != Some(id)
+      {
+        let mut item = item.clone();
+        set_id(&mut item, id);
+        out.push((i..i + 1, vec![item]));
       }
     }
-  }
-  if !runs.is_empty() {
-    items.push(TextItem::Paragraph(Paragraph {
-      runs,
-      ..Default::default()
-    }));
-  }
-  TextContent { items }
-}
-
-fn attrs(chunk: &Chunk) -> yrs::types::Attrs {
-  HashMap::from([(Arc::from(chunk.key), Any::String(Arc::from(chunk.value.as_str())))])
-}
-
-/// `chunks` as a document that holds them gives them back.
-fn read_back(chunks: &[Chunk]) -> Vec<TextItem> {
-  let stretches = chunks.iter().map(|c| match c.key {
-    "s" => (c.text.as_str(), Some(c.value.as_str()), None),
-    _ => (c.text.as_str(), None, Some(c.value.as_str())),
-  });
-  assemble(stretches).items
-}
-
-fn text_len(chunks: &[Chunk]) -> usize {
-  chunks.iter().map(|c| c.text.len()).sum()
-}
-
-/// Changes the text `from`, which starts at byte `at`, into `to`. False if they are the same.
-fn edit(text: &TextRef, txn: &mut TransactionMut, at: usize, from: &[Chunk], to: &[Chunk]) -> bool {
-  // a character matches when it and its attribute match; which chunk it came from does not matter
-  let same = |x: &(char, &Chunk), y: &(char, &Chunk)| x.0 == y.0 && x.1.key == y.1.key && x.1.value == y.1.value;
-  let matching = chars(from).zip(chars(to)).take_while(|(x, y)| same(x, y));
-  let prefix: usize = matching.map(|(x, _)| x.0.len_utf8()).sum();
-  let mut left = text_len(from).min(text_len(to)) - prefix;
-  let matching = chars(from).rev().zip(chars(to).rev()).take_while(|(x, y)| {
-    let fits = x.0.len_utf8() <= left && same(x, y);
-    left -= if fits { x.0.len_utf8() } else { 0 };
-    fits
-  });
-  let suffix: usize = matching.map(|(x, _)| x.0.len_utf8()).sum();
-  let (removed, end) = (text_len(from) - suffix - prefix, text_len(to) - suffix);
-  if removed > 0 {
-    text.remove_range(txn, (at + prefix) as u32, removed as u32);
-  }
-  let mut start = 0;
-  for chunk in to {
-    let (first, last) = (prefix.max(start), end.min(start + chunk.text.len()));
-    if first < last
-      && let Some(s) = chunk.text.get(first - start..last - start)
-    {
-      text.insert_with_attributes(txn, (at + first) as u32, s, attrs(chunk));
+    items.iter_mut().zip(&mut shown).for_each(|(item, id)| set_id(item, id));
+    at = range.end;
+    if !(range.is_empty() && items.is_empty()) {
+      out.push((range, items));
     }
-    start += chunk.text.len();
   }
-  removed > 0 || prefix < end
+  out
 }
 
-/// Where `old` and `new` differ, in order. Paragraphs that are in both, in the same order, stay out of it.
+/// `items`, in which no two have the same id.
+fn unique_ids(items: &[TextItem]) -> Cow<'_, [TextItem]> {
+  let Some(shown) = marked::shown_ids(items.iter().filter_map(id_of)) else {
+    return items.into();
+  };
+  let mut items = items.to_vec();
+  items.iter_mut().zip(shown).for_each(|(item, id)| set_id(item, id));
+  items.into()
+}
+
+/// The longest ascending run of the second numbers, which are all different; the first ones ascend.
+fn ascending(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+  // the pair that a run of each length ends with, the smallest there is
+  let mut ends: Vec<usize> = Vec::new();
+  let mut before: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
+  let to = |k: &usize| pairs.get(*k).map_or(0, |p| p.1);
+  for (k, (_, j)) in pairs.iter().enumerate() {
+    let len = ends.partition_point(|e| to(e) < *j);
+    before.push(len.checked_sub(1).and_then(|n| ends.get(n).copied()));
+    match ends.get_mut(len) {
+      Some(e) => *e = k,
+      None => ends.push(k),
+    }
+  }
+  let mut out = Vec::with_capacity(ends.len());
+  let mut at = ends.last().copied();
+  while let Some(k) = at {
+    out.extend(pairs.get(k));
+    at = before.get(k).copied().flatten();
+  }
+  out.reverse();
+  out
+}
+
+/// Where `old` and `new` differ, in order. A paragraph that is in both is compared with itself, together with those
+/// that came or went behind it; most of a text can change, and still no more than that is looked at at once.
 fn changed_ranges(old: &[TextItem], new: &[TextItem]) -> Vec<(Range<usize>, Range<usize>)> {
   let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
   let rest = old.len().min(new.len()) - start;
   let backward = old.iter().rev().zip(new.iter().rev()).take(rest);
   let same_end = backward.take_while(|(a, b)| a == b).count();
   let (old_end, new_end) = (old.len() - same_end, new.len() - same_end);
-  let id = |items: &[TextItem], i: usize| match items.get(i) {
-    Some(TextItem::Paragraph(p)) => Some(p.id),
-    _ => None,
+  let ids = |items: &[TextItem], range: Range<usize>| -> Vec<Option<NodeId>> {
+    items.get(range).unwrap_or_default().iter().map(id_of).collect()
   };
-  let places: HashMap<NodeId, usize> = (start..new_end).filter_map(|j| Some((id(new, j)?, j))).collect();
+  let (from, to) = (ids(old, start..old_end), ids(new, start..new_end));
+  let pairs = if from == to {
+    (start..old_end).map(|i| (i, i)).collect()
+  } else {
+    let places: HashMap<NodeId, usize> = to.iter().zip(start..).filter_map(|(id, j)| Some(((*id)?, j))).collect();
+    let pair = |(id, i): (&Option<NodeId>, usize)| Some((i, *places.get(&(*id)?)?));
+    ascending(&from.iter().zip(start..).filter_map(pair).collect::<Vec<_>>())
+  };
   let mut out = Vec::new();
   let (mut o, mut n) = (start, start);
-  for i in start..old_end {
-    let Some(&j) = id(old, i).and_then(|id| places.get(&id)) else {
-      continue;
-    };
-    if j >= n && old.get(i) == new.get(j) {
-      if o < i || n < j {
-        out.push((o..i, n..j));
-      }
-      (o, n) = (i + 1, j + 1);
+  for (i, j) in pairs.into_iter().chain([(old_end, new_end)]) {
+    if o < i || n < j {
+      out.push((o..i, n..j));
     }
-  }
-  if o < old_end || n < new_end {
-    out.push((o..old_end, n..new_end));
+    let same = i < old_end && old.get(i) == new.get(j);
+    (o, n) = (i + usize::from(same), j + usize::from(same));
   }
   out
 }
 
-fn string(chunks: &[Chunk]) -> String {
-  chunks.iter().map(|c| c.text.as_str()).collect()
+/// Client id of the base document for a block's `generation`. Always distinct from [`random_client`] (which has bit 52
+/// set) and fits in a 1-byte varint so Yrs origins referencing the base stay compact.
+fn base_client(generation: u32) -> u64 {
+  u64::from(generation) + 1
 }
 
-fn base_client(block: BlockId, generation: u32) -> u64 {
-  // FNV-1a over the block id and generation; only has to differ between bases and from the writers' ids
-  let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-  for b in block.0.as_bytes().iter().chain(&generation.to_le_bytes()) {
-    h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-  }
-  h & ((1 << 53) - 1)
+/// Id of every paragraph without a start, the same on every device: what one typed into a paragraph that another deleted.
+fn tail(block: BlockId, generation: u32) -> NodeId {
+  let mut name = *b"tail\0\0\0\0";
+  name[4..].copy_from_slice(&generation.to_le_bytes());
+  NodeId::derived(block.0, &name)
 }
 
 /// A client id for one writer. Never derived from the device id: two installations with one device id would give the
-/// same ids to different characters, and Yrs drops what it takes for a repeat.
+/// same ids to different characters, and Yrs drops what it takes for a repeat. Bit 52 is always set so it never
+/// collides with [`base_client`].
 pub(crate) fn random_client() -> u64 {
-  uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 53) - 1)
+  (uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 52) - 1)) | (1 << 52)
 }
 
 /// A number that no document had before.
@@ -263,6 +224,10 @@ fn new_doc(client: u64) -> Doc {
   })
 }
 
+fn raw(doc: &Doc) -> String {
+  doc.get_or_insert_text(TEXT).get_string(&doc.transact())
+}
+
 /// The text document of one block.
 pub struct TextDoc {
   doc: Doc,
@@ -273,6 +238,10 @@ pub struct TextDoc {
   journal: Option<Journal>,
   /// Whether the block shows the text as [`TextDoc::content`] gives it, not as it was before its first update.
   as_read: bool,
+  /// See [`tail`].
+  tail: NodeId,
+  /// Where the paragraphs are in the text, if known.
+  pieces: Option<Vec<Piece>>,
 }
 
 /// An encoded document. While updates others build on are missing, Yrs does not read back what it encodes, so this is
@@ -286,17 +255,19 @@ struct Saved {
 impl TextDoc {
   /// The deterministic base for `content` (which must be mergeable).
   fn base(block: BlockId, generation: u32, content: &TextContent) -> Option<Self> {
-    let chunks = flatten(&content.items)?;
-    let doc = new_doc(base_client(block, generation));
+    if !mergeable(content) {
+      return None;
+    }
+    let doc = new_doc(base_client(generation));
     let text = doc.get_or_insert_text(TEXT);
     {
-      // prepend each chunk at 0, then set its single attribute: O(K + B) with no splits, and only one attribute is
-      // ever set at a time so yrs never iterates a multi-key hash map
+      // one piece per paragraph, from the last to the first: Yrs then keeps them apart, and an edit splits a short one
       let mut txn = doc.transact_mut();
-      for c in chunks.iter().rev() {
-        let len = c.text.len() as u32;
-        text.insert(&mut txn, 0, &c.text);
-        text.format(&mut txn, 0, len, attrs(c));
+      for item in unique_ids(&content.items).iter().rev() {
+        let TextItem::Paragraph(p) = item else { return None };
+        let mut raw = String::new();
+        marked::encode(p, p.id, &mut raw);
+        text.insert(&mut txn, 0, &raw);
       }
     }
     Some(Self {
@@ -305,12 +276,23 @@ impl TextDoc {
       generation,
       journal: None,
       as_read: false,
+      tail: tail(block, generation),
+      pieces: None,
     })
   }
 
+  fn raw(&self) -> String {
+    raw(&self.doc)
+  }
+
+  /// Whether places in `raw`, its text, are places for Yrs. An embedded item, which only another program can have put
+  /// there, counts there but is no text.
+  fn is_plain(&self, raw: &str) -> bool {
+    self.doc.get_or_insert_text(TEXT).len(&self.doc.transact()) as usize == raw.len()
+  }
+
   fn content(&self) -> TextContent {
-    let text = self.doc.get_or_insert_text(TEXT);
-    read(&text, &self.doc.transact())
+    read(&self.raw(), self.tail).0
   }
 
   fn saved(&self) -> Saved {
@@ -341,7 +323,7 @@ impl TextDoc {
     self.as_read && !self.journal.as_ref().is_some_and(Journal::is_torn)
   }
 
-  fn load(saved: Saved, generation: u32, doc: Doc) -> Option<Self> {
+  fn load(saved: Saved, generation: u32, tail: NodeId, doc: Doc) -> Option<Self> {
     doc.get_or_insert_text(TEXT);
     for update in std::iter::once(&saved.state).chain(&saved.updates) {
       doc.transact_mut().apply_update(Update::decode_v1(update).ok()?).ok()?;
@@ -353,6 +335,8 @@ impl TextDoc {
       generation,
       journal: Some(Journal::new(saved, missing)),
       as_read: true,
+      tail,
+      pieces: None,
     })
   }
 }
@@ -363,8 +347,8 @@ impl Clone for TextDoc {
     reason = "a document always decodes the state it encoded itself"
   )]
   fn clone(&self) -> Self {
-    let mut copy =
-      Self::load(self.saved(), self.generation, new_doc(random_client())).expect("a document decodes its own state");
+    let mut copy = Self::load(self.saved(), self.generation, self.tail, new_doc(random_client()))
+      .expect("a document decodes its own state");
     copy.version = self.version;
     copy.as_read = self.shows_text();
     copy
@@ -562,7 +546,7 @@ impl TextDocs {
   /// The update that turns `block`'s text (now `old`) into `new`, written as `client`; `None` if either content
   /// cannot merge (the caller replaces the content as a whole then) or nothing changed.
   pub fn update(&self, block: BlockId, old: &TextContent, new: &TextContent, client: u64) -> Option<Vec<u8>> {
-    Some(TextWriter::new(self, block, old, client)?.write(old, new)?.0)
+    Some(TextWriter::new(self, block, old, client)?.write(old, new)?.update)
   }
 
   /// Whether an edit of `base` is one of `block`, now `now`, without anything to add or to merge.
@@ -586,7 +570,6 @@ impl TextDocs {
     }
     let current = base.generation;
     let ahead = |whole: bool| {
-      let to = flatten(&new.items)?;
       let saved = base.doc.as_ref()?.saved();
       let typed = TextWriter::new(&base.to_docs(block), block, base.content(), client)?.write(base.content(), new);
       let known = match self.docs.get(&block) {
@@ -600,12 +583,12 @@ impl TextDocs {
       let state = if whole {
         complete.state
       } else {
-        let complete = TextDoc::load(complete, current, new_doc(random_client()))?.doc;
+        let complete = TextDoc::load(complete, current, tail(block, current), new_doc(random_client()))?.doc;
         complete.transact().encode_diff_v1(&known)
       };
       let mut parts = vec![state];
       parts.extend(saved.updates);
-      parts.extend(typed.map(|(update, _)| update));
+      parts.extend(typed.map(|e| e.update));
       if !whole {
         parts = vec![yrs::merge_updates_v1(&parts).ok()?];
       }
@@ -613,7 +596,7 @@ impl TextDocs {
       for update in &parts {
         written = docs.apply(block, &written, update)?;
       }
-      (flatten(&written.items)? == to).then_some(parts)
+      marked::same_items(&written.items, &new.items).then_some(parts)
     };
     // Where something is missing, the difference leaves out what its writer wrote after it, and one update for all can
     // wait as a whole for what only a part of it builds on.
@@ -656,7 +639,7 @@ impl TextDocs {
           state: crate::points::unbase64(&s)?,
           updates: updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?,
         };
-        let mut doc = TextDoc::load(doc, g, new_doc(random_client()))?;
+        let mut doc = TextDoc::load(doc, g, tail(b, g), new_doc(random_client()))?;
         doc.as_read = !saved.unread.contains(&b);
         Some((b, Arc::new(doc)))
       })
@@ -683,16 +666,16 @@ pub struct SavedTextDocs {
   generations: BTreeMap<BlockId, u32>,
 }
 
-fn chars(chunks: &[Chunk]) -> impl DoubleEndedIterator<Item = (char, &Chunk)> {
-  chunks.iter().flat_map(|c| c.text.chars().map(move |ch| (ch, c)))
-}
+#[cfg(test)]
+mod cases;
 
 #[cfg(test)]
-#[allow(dead_code, reason = "used once the documents have this format")]
 mod testing;
 
 #[cfg(test)]
 mod tests {
+  use oxnote_core::{Paragraph, TextRun};
+
   use super::*;
 
   /// Work whose size is that of the whole text.
@@ -928,7 +911,7 @@ mod tests {
           continue;
         };
         let got = docs.apply(block, &now, &update).unwrap();
-        if flatten(&got.items).map(|c| styled(&c)) != flatten(&new.items).map(|c| styled(&c)) {
+        if !marked::same_items(&got.items, &new.items) {
           wrong.push((round, step, now.clone(), new, got));
           failed = true;
           break;
@@ -942,25 +925,18 @@ mod tests {
         for u in &updates {
           peer_now = peer.apply(block, &peer_now, u).unwrap();
         }
-        assert_eq!(
-          flatten(&peer_now.items).map(|c| styled(&c)),
-          flatten(&now.items).map(|c| styled(&c)),
+        assert!(
+          marked::same_items(&peer_now.items, &now.items),
           "round {round} peer replay diverged"
         );
       }
     }
-    let first = wrong
-      .iter()
-      .min_by_key(|w| flatten(&w.2.items).unwrap().len() + flatten(&w.3.items).unwrap().len());
+    let first = wrong.iter().min_by_key(|w| w.2.items.len() + w.3.items.len());
     assert!(
       wrong.is_empty(),
       "{} of 300 wrong, one of them: {first:#?}",
       wrong.len()
     );
-  }
-
-  fn styled(chunks: &[Chunk]) -> Vec<(char, String)> {
-    chars(chunks).map(|(c, chunk)| (c, chunk.value.clone())).collect()
   }
 
   /// Updates name characters by their place in the base, so every device has to build the same one.

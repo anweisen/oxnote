@@ -202,8 +202,9 @@ Left:
 - Marks of removed lines stay in the document, about 3 per line, as they did already where the styles of the line and
   the next one differ. Yrs' change event goes through all of them, 0.3 ms after 3,000 removed lines. A single update is
   slower than before only beyond about 1,000 removed lines (both 0.5 ms there). Yrs has no other way to say where an
-  update changed the text and in which style, and deleting marks is unsafe. A text format without them is M12-7.
-- Concurrent edits can leave a paragraph without its attribute `p`, also before this change (M12-7).
+  update changed the text and in which style, and deleting marks is unsafe. Solved by the text format of M12-7
+  (2026-12-23).
+- Concurrent edits can leave a paragraph without its attribute `p`, also before this change. Solved by M12-7 too.
 
 ### M19-7 Dragging highlighter ink redraws the page
 

@@ -1,15 +1,18 @@
 //! The live second document that makes repeated edits of one text cheap (M19-8).
 
-use std::ops::Range;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use oxnote_core::{BlockContent, BlockId, TextContent, TextItem};
+use oxnote_core::{BlockContent, BlockId, NodeId, TextContent, TextItem};
+use yrs::types::Delta;
 use yrs::updates::decoder::Decode;
-use yrs::{Doc, GetString, ReadTxn, StateVector, Transact, Update};
+use yrs::{Any, Doc, ReadTxn, StateVector, Text, Transact, Update};
 
+use super::marked::{self, Piece};
 use super::{
-  Saved, TEXT, TextDoc, TextDocs, changed_ranges, edit, flatten, mergeable, new_doc, new_version, random_client,
-  read_back, string, text_len,
+  ChangedText, Saved, TEXT, TextDoc, TextDocs, changed_ranges, id_of, mergeable, new_doc, new_version, put_pieces,
+  random_client, read, unique_ids,
 };
 use crate::state::BlockState;
 
@@ -22,23 +25,101 @@ pub(crate) struct TextWriter {
   doc: Doc,
   /// [`TextDoc::version`] of the document that `doc` was taken from or kept in step with.
   version: u64,
-  /// That document and the text as it gives it back, if the store has none yet: the block's first update creates it.
-  base: Option<(Arc<TextDoc>, TextContent)>,
+  /// That document, if the store has none yet: the block's first update creates it.
+  base: Option<Arc<TextDoc>>,
+  /// Its text, if the block shows another one: as it was imported, or without what a failed update left.
+  as_read: Option<TextContent>,
   edit: Option<PendingEdit>,
+  tail: NodeId,
+  /// The paragraphs as they are in `doc`.
+  pieces: Vec<Piece>,
+  /// Their text there, where that is not what [`marked::encode`] gives.
+  others: Vec<Option<Box<str>>>,
   /// As [`LONG_TEXT`] counts: what freeing it costs.
   size: usize,
 }
 
-/// What a [`TextWriter`] did that the store has not applied yet.
-struct PendingEdit {
-  update: Vec<u8>,
-  /// The block it was worked out from.
-  of: Arc<BlockState>,
+/// What a [`TextWriter`] did.
+pub(super) struct Edited {
+  pub(super) update: Vec<u8>,
   changed: ChangedText,
 }
 
-/// Paragraphs, and what comes in their place.
-pub(super) type ChangedText = Vec<(Range<usize>, Vec<TextItem>)>;
+/// The same, while the store has not applied it yet.
+struct PendingEdit {
+  edited: Edited,
+  /// The block it was worked out from.
+  of: Arc<BlockState>,
+}
+
+/// `raw`, a paragraph as it is in a document, if [`marked::encode`] gives another text for it.
+fn other(raw: &str, piece: &Piece, item: &TextItem) -> Option<Box<str>> {
+  let mut plain = String::new();
+  if let TextItem::Paragraph(p) = item {
+    marked::encode(p, piece.id, &mut plain);
+  }
+  (plain != raw).then(|| raw.into())
+}
+
+/// Takes what a text begins with that no paragraph shows out of the first one, so that a new one can come before it.
+fn take_lead(raw: &mut Option<Box<str>>, piece: &mut Piece, item: &TextItem, tail: NodeId) -> String {
+  let mut lead = raw.as_deref().unwrap_or_default().to_string();
+  let rest = lead.split_off(marked::lead(&lead, tail));
+  if !lead.is_empty() {
+    piece.len -= lead.len() as u32;
+    *raw = other(&rest, piece, item);
+  }
+  lead
+}
+
+/// The [`TextWriter::others`] of all paragraphs.
+fn others(raw: &str, pieces: &[Piece], items: &[TextItem]) -> Option<Vec<Option<Box<str>>>> {
+  let mut at = 0;
+  let one = |(piece, item): (&Piece, &TextItem)| {
+    let from = at;
+    at += piece.len as usize;
+    Some(other(raw.get(from..at)?, piece, item))
+  };
+  pieces.iter().zip(items).map(one).collect()
+}
+
+/// `new`, typed into `shown`, for a document that holds `held`: what was not touched is as in the document, and what the
+/// block does not show stays there.
+fn carried(shown: &[TextItem], new: &[TextItem], held: &[TextItem]) -> Vec<TextItem> {
+  let (shown, new) = (unique_ids(shown), unique_ids(new));
+  let by_id = |items: &[TextItem]| -> HashMap<Option<NodeId>, usize> {
+    items.iter().enumerate().map(|(i, item)| (id_of(item), i)).collect()
+  };
+  let (shown_at, held_at) = (by_id(&shown), by_id(held));
+  let new_ids: HashSet<Option<NodeId>> = new.iter().map(id_of).collect();
+  // by the paragraph before them
+  let mut hidden: HashMap<Option<NodeId>, Vec<TextItem>> = HashMap::new();
+  let mut before = None;
+  for item in held {
+    let id = id_of(item);
+    if new_ids.contains(&id) {
+      before = id;
+    } else if !shown_at.contains_key(&id) {
+      hidden.entry(before).or_default().push(item.clone());
+    }
+  }
+  let mut out = hidden.remove(&None).unwrap_or_default();
+  for item in new.iter() {
+    let id = id_of(item);
+    let touched = shown_at.get(&id).and_then(|i| shown.get(*i)) != Some(item);
+    match held_at.get(&id).and_then(|i| held.get(*i)) {
+      Some(held) if !touched => out.push(held.clone()),
+      None if !touched => {}
+      _ => out.push(item.clone()),
+    }
+    out.extend(hidden.remove(&id).unwrap_or_default());
+  }
+  out
+}
+
+fn len(pieces: &[Piece]) -> usize {
+  pieces.iter().map(|p| p.len as usize).sum()
+}
 
 impl TextWriter {
   /// For text block `block` of `docs`, now `old`; `None` if it cannot merge.
@@ -48,23 +129,48 @@ impl TextWriter {
       None => {
         let generation = docs.generations.get(&block).copied().unwrap_or(0);
         let doc = Arc::new(TextDoc::base(block, generation, old)?);
-        let content = doc.content();
-        (Arc::clone(&doc), Some((doc, content)))
+        (Arc::clone(&doc), Some(doc))
       }
     };
-    let doc = TextDoc::load(stored.saved(), stored.generation, new_doc(client))?.doc;
-    if base.is_none() && doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&flatten(&old.items)?) {
-      // the document and `old` disagree (should not happen): replace as a whole
+    #[cfg(test)]
+    super::tests::count(|c| c.flattened += old.items.len());
+    let loaded = TextDoc::load(stored.saved(), stored.generation, stored.tail, new_doc(client))?;
+    let raw = loaded.raw();
+    if !loaded.is_plain(&raw) {
       return None;
+    }
+    let mut as_read = base.as_ref().map(|_| read(&raw, stored.tail).0);
+    let old = as_read.as_ref().unwrap_or(old);
+    let pieces = marked::pieces(&raw, stored.tail);
+    let mut others_of = others(&raw, &pieces, &old.items)?;
+    let same_ids = || {
+      let ids = pieces.iter().map(|p| p.id);
+      match marked::shown_ids(ids.clone()) {
+        Some(shown) => shown.into_iter().map(Some).eq(old.items.iter().map(id_of)),
+        None => ids.map(Some).eq(old.items.iter().map(id_of)),
+      }
+    };
+    let same_text =
+      || others_of.iter().all(Option::is_none) || marked::same_items(&read(&raw, stored.tail).0.items, &old.items);
+    let mut size = size(&old.items);
+    if pieces.len() != old.items.len() || !same_ids() || !same_text() {
+      let held = read(&raw, stored.tail).0;
+      others_of = others(&raw, &pieces, &held.items)?;
+      size = self::size(&held.items);
+      as_read = Some(held);
     }
     Some(Self {
       block,
       client,
-      doc,
+      doc: loaded.doc,
       version: stored.version,
       base,
+      as_read,
       edit: None,
-      size: size(&old.items),
+      tail: stored.tail,
+      pieces,
+      others: others_of,
+      size,
     })
   }
 
@@ -74,39 +180,121 @@ impl TextWriter {
     (self.block, self.client) == (block, client) && self.edit.is_none() && docs.docs.get(&block).is_some_and(same)
   }
 
-  /// Changes the text from `old` to `new`; the update with what that did, `None` if nothing or if `new` cannot merge.
-  pub(super) fn write(&mut self, old: &TextContent, new: &TextContent) -> Option<(Vec<u8>, ChangedText)> {
-    let mut parts = Vec::new();
+  /// Changes the text from `shown` to `typed`; `None` if they are the same or if `typed` cannot merge. If they only say the
+  /// same in other words, the update changes nothing: the block is not to be replaced as a whole for that.
+  pub(super) fn write(&mut self, shown: &TextContent, typed: &TextContent) -> Option<Edited> {
+    if !mergeable(typed) {
+      return None;
+    }
+    let (old, new) = match &self.as_read {
+      Some(held) if self.base.is_some() => (held, unique_ids(&typed.items)),
+      Some(held) => (held, carried(&shown.items, &typed.items, &held.items).into()),
+      None => (shown, Cow::Borrowed(&*typed.items)),
+    };
+    let mut edits = Vec::new();
+    let mut changed = ChangedText::new();
+    let (mut pieces, mut others) = (Vec::new(), Vec::new());
     let (mut at, mut seen) = (0, 0);
-    for (from, to) in changed_ranges(&old.items, &new.items) {
-      at += items_len(old.items.get(seen..from.start)?);
-      let chunks = flatten(old.items.get(from.clone())?)?;
-      let len = text_len(&chunks);
-      let to = flatten(new.items.get(to)?)?;
-      self.size += to.len();
-      parts.push((at, from.clone(), chunks, to));
-      at += len;
+    for (mut from, mut to) in changed_ranges(&old.items, &new) {
+      #[cfg(test)]
+      super::tests::count(|c| c.flattened += from.len() + to.len());
+      let fence = self.pieces.get(from.end).is_some_and(|p| !p.started);
+      let before = from.start.checked_sub(1).filter(|_| fence && to.is_empty());
+      if before.and_then(|i| self.pieces.get(i)).is_some_and(|p| !p.closed) {
+        // what follows would go on in the paragraph before, which gets a fence then
+        (from.start, to.start) = (from.start - 1, to.start - 1);
+      }
+      at += len(self.pieces.get(seen..from.start)?);
       seen = from.end;
+      let mut raw = String::new();
+      if from == (0..0) {
+        let first = self
+          .others
+          .first_mut()
+          .zip(self.pieces.first_mut())
+          .zip(old.items.first());
+        raw = match first {
+          Some(((raw, piece), item)) => take_lead(raw, piece, item, self.tail),
+          None => super::raw(&self.doc),
+        };
+      }
+      let here = self.pieces.get(from.clone())?;
+      let items = old.items.get(from.clone())?;
+      for ((piece, other), item) in here.iter().zip(self.others.get(from.clone())?).zip(items) {
+        match (other, item) {
+          (Some(other), _) => raw.push_str(other),
+          (None, TextItem::Paragraph(p)) => marked::encode(p, piece.id, &mut raw),
+          _ => return None,
+        }
+      }
+      let new = new.get(to)?;
+      let paired = items.first().zip(new.first()).filter(|(a, b)| id_of(a) == id_of(b));
+      let first = paired.and(here.first()).map(|p| p.id);
+      let change = marked::change(&raw, first, new, self.tail, fence)?;
+      let start = at;
+      at += raw.len();
+      if change.edits.is_empty() {
+        continue;
+      }
+      edits.extend(change.edits.into_iter().map(|e| marked::Edit { at: e.at + start, ..e }));
+      let mut part = 0;
+      let mut other = |(piece, item): (&Piece, &TextItem)| {
+        let raw = change.raw.get(part..part + piece.len as usize).unwrap_or_default();
+        part += raw.len();
+        other(raw, piece, item)
+      };
+      others.push((
+        from.clone(),
+        change
+          .pieces
+          .iter()
+          .zip(&change.items)
+          .map(&mut other)
+          .collect::<Vec<_>>(),
+      ));
+      pieces.push((from.clone(), change.pieces));
+      self.size += size(&change.items);
+      changed.push((from, change.items));
+    }
+    if edits.is_empty() && shown == typed {
+      return None;
+    }
+    let changed = put_pieces(&old.items, &mut self.pieces, pieces, changed);
+    for (range, others) in others.into_iter().rev() {
+      self.others.splice(range, others);
     }
     let text = self.doc.get_or_insert_text(TEXT);
     let mut txn = self.doc.transact_mut();
-    let mut any = false;
-    // from the end, where nothing moves what is still to be changed
-    for (at, _, from, to) in parts.iter().rev() {
-      any |= edit(&text, &mut txn, *at, from, to);
-    }
+    text.apply_delta(&mut txn, delta(edits));
     // only what this edit did: a diff would repeat every deletion the block has seen
-    any.then(|| {
-      let changed = parts.iter().map(|(_, range, _, to)| (range.clone(), read_back(to)));
-      (txn.encode_update_v1(), changed.collect())
-    })
+    let update = txn.encode_update_v1();
+    drop(txn);
+    debug_assert_eq!(self.pieces, marked::pieces(&super::raw(&self.doc), self.tail));
+    Some(Edited { update, changed })
   }
+}
+
+/// All edits in one go through the text: Yrs looks for the place of a single one from the start.
+fn delta(edits: Vec<marked::Edit>) -> impl Iterator<Item = Delta<Any>> {
+  let mut seen = 0;
+  edits.into_iter().flat_map(move |e| {
+    let kept = e.at - seen;
+    seen = e.at + e.remove;
+    let keep = (kept > 0).then_some(Delta::Retain(kept as u32, None));
+    let insert = (!e.insert.is_empty()).then(|| Delta::Inserted(e.insert.into(), None));
+    let remove = (e.remove > 0).then_some(Delta::Deleted(e.remove as u32));
+    [keep, insert, remove].into_iter().flatten()
+  })
 }
 
 impl Drop for TextWriter {
   /// Frees a long one on another thread: the next key in some text can be what drops it.
   fn drop(&mut self) {
-    let documents = (std::mem::replace(&mut self.doc, new_doc(0)), self.base.take());
+    let documents = (
+      std::mem::replace(&mut self.doc, new_doc(0)),
+      self.base.take(),
+      self.as_read.take(),
+    );
     let free = move || {
       #[cfg(test)]
       crate::text::tests::count(|c| c.freed += 1);
@@ -230,18 +418,6 @@ fn size(items: &[TextItem]) -> usize {
   items.iter().map(size).sum()
 }
 
-/// Bytes of a paragraph in a document.
-pub(super) fn item_len(item: &TextItem) -> usize {
-  match item {
-    TextItem::Paragraph(p) => p.runs.iter().map(|r| r.text.len()).sum::<usize>() + 1,
-    _ => 0,
-  }
-}
-
-pub(super) fn items_len(items: &[TextItem]) -> usize {
-  items.iter().map(item_len).sum()
-}
-
 impl TextDocs {
   /// [`TextDocs::update`] of a stored block. `writer` goes on from the block's last edit if it can, and is left ready
   /// for [`TextDocs::apply_own`].
@@ -256,11 +432,11 @@ impl TextDocs {
       return None;
     };
     let writer = writer.ready(self, block, old, client)?;
-    let (update, changed) = writer.write(old, new)?;
+    let edited = writer.write(old, new)?;
+    let update = edited.update.clone();
     writer.edit = Some(PendingEdit {
-      update: update.clone(),
+      edited,
       of: Arc::clone(block),
-      changed,
     });
     Some(update)
   }
@@ -273,8 +449,8 @@ impl TextDocs {
       Some(d) => w.base.is_none() && d.version == w.version && d.as_read && !d.is_missing_updates(),
       None => w.base.is_some(),
     };
-    let own = |e: &mut PendingEdit| fits && e.update == update && Arc::ptr_eq(&e.of, block);
-    let Some(PendingEdit { of, changed, .. }) = w.edit.take_if(own) else {
+    let own = |e: &mut PendingEdit| fits && e.edited.update == update && Arc::ptr_eq(&e.of, block);
+    let Some(PendingEdit { edited, of }) = w.edit.take_if(own) else {
       return false;
     };
     drop(of);
@@ -282,9 +458,11 @@ impl TextDocs {
       return false;
     };
     let first = w.base.is_some();
-    if let Some((base, as_read)) = w.base.take() {
+    if let Some(base) = w.base.take() {
       self.generations.entry(w.block).or_insert(base.generation);
       self.docs.insert(w.block, base);
+    }
+    if let Some(as_read) = w.as_read.take() {
       *text = as_read;
     }
     let Some(doc) = self.docs.get_mut(&w.block) else {
@@ -312,13 +490,14 @@ impl TextDocs {
         state,
         updates: Vec::new(),
       };
-      if let Some(whole) = TextDoc::load(whole, doc.generation, new_doc(random_client())) {
+      if let Some(whole) = TextDoc::load(whole, doc.generation, doc.tail, new_doc(random_client())) {
         *doc = whole;
       }
     }
+    doc.pieces = Some(w.pieces.clone());
     doc.version = new_version();
     w.version = doc.version;
-    for (range, items) in changed.into_iter().rev() {
+    for (range, items) in edited.changed.into_iter().rev() {
       text.items.splice(range, items);
     }
     true

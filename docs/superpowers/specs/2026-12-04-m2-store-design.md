@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":2,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":3,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -229,18 +229,18 @@ Conflict rules, all following from replay order:
   ignores the tombstone fails it).
 - Text merges per character since 2026-12-04 (M6, `crates/oxnote-store/src/text.rs`, choice in
   `docs/research/text-crdt.md`): a text block whose items are all paragraphs gets a Yrs document with the first
-  `text_update`; its base (plain text, then one attribute at a time, M12-5) is built from the block's content by a client id derived from block id and generation, so
-  every device builds the identical base. Updates are written with a random client id per store instance (a new one
+  `text_update`; its base is built from the block's content by a client id made from the generation, so
+  every device builds the identical base (M12-5). Updates are written with a random client id per store instance (a new one
   after each full replay), never one made from the device id: two installations sharing a device id would give the same
   ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). While an update that later
   ones build on is missing (a segment not synced yet), Yrs does not read back what it encodes, so snapshots then hold
   the last complete state and the updates since. Yrs' `cleanup_formatting` is off (M19-8, 2026-12-23): it deletes marks
-  that no log names, depending on how the updates arrived, and devices then read different attributes. In return the
-  marks of removed lines stay in the document (numbers in `milestones/m19-responsiveness.md`, M19-8; M12-7). Updates of
+  that no log names, depending on how the updates arrived. Updates of
   a block that follow each other in the logs are applied together and its text is read once after them, before anything
   else that reads or replaces it (`text/reading.rs`, M19-8, 2026-12-23); the result is that of applying them one by one,
-  also with updates that do not apply or only in part. Run styles travel
-  as the attribute `s` on characters, paragraph fields as `p` on each paragraph's `\n`. Replacing the content as a whole
+  also with updates that do not apply or only in part. Styles and
+  paragraph fields are marks in the text itself, Yrs' own formatting is not used (M12-7, 2026-12-23, format, reading and
+  writing rules: `2026-12-23-m12-text-format-design.md`). Replacing the content as a whole
   (`update_block` with content, re-creating the block) starts a new generation, so updates against the old text no
   longer apply (whole replacements stay last writer wins).
   Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored (yrs can panic
@@ -270,7 +270,7 @@ Conflict rules, all following from replay order:
 - Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format): 2 since M9 (page backgrounds), 3
   for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
   hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
-  their marks (M19-8). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  their marks (M19-8), 9 for text documents with marks in the text (M12-7). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test
