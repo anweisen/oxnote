@@ -40,7 +40,7 @@ use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::{FrameClock, LINES_PER_NOTCH, ZOOM_PX, notches_of, whole_notches};
 use oxnote_canvas::schedule::WorkQueue;
 use oxnote_canvas::{
-  BlockChange, ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey, PlacedBlock, PreparedPage, StrokeChange,
+  BlockChange, ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey, PlacedBlock, PreparedPage, StrokeEvent,
   View,
 };
 
@@ -459,10 +459,12 @@ impl Viewer {
         .host
         .with_canvas(&mut |device, queue, canvas| canvas.unlift(device, queue, true));
     }
-    if let (Some(doc), Some(id)) = (&mut self.doc, self.selected)
-      && let Err(e) = doc.editor.open_page(id)
-    {
-      self.status = e.to_string();
+    if let (Some(doc), Some(id)) = (&mut self.doc, self.selected) {
+      match doc.editor.open_page(id) {
+        // it asks for what is done below
+        Ok(()) => drop(doc.editor.take_delta()),
+        Err(e) => self.status = e.to_string(),
+      }
     }
     self.flush_snapshot(cx);
     self.generation += 1;
@@ -2975,21 +2977,8 @@ pub fn run(mut opts: Options) {
 
 type EditResult = Result<(), EditorError>;
 
-/// A stroke change already shown on the canvas, kept until a prepared page that includes it is uploaded.
-enum StrokeEvent {
-  Remove((BlockId, StrokeId)),
-  Add(BlockId, oxnote_core::Point, Stroke),
-}
-
 fn replay(events: &[StrokeEvent], device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut oxnote_canvas::Canvas) {
-  canvas.update_strokes(
-    device,
-    queue,
-    events.iter().map(|e| match e {
-      StrokeEvent::Remove(key) => StrokeChange::Remove(*key),
-      StrokeEvent::Add(block, origin, stroke) => StrokeChange::Add(*block, *origin, stroke),
-    }),
-  );
+  canvas.update_strokes(device, queue, events.iter().map(StrokeEvent::change));
 }
 
 /// What the canvas draws on top while a gesture runs: the stroke in progress, the lasso path, the selection frame.

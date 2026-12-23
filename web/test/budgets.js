@@ -6,8 +6,10 @@ const crypto = require("node:crypto");
 
 const PICTURE = { x: 330, y: 120, width: 100, height: 60 };
 const LARGE_COPIES = 60;
+// blocks of 20 strokes: what one task lays out is a small part of it
+const STEPS_COPIES = 60;
 
-// ops that add the two pages, and the picture's bytes; `ink` and `pdf` are blocks of the notebook, so that strokes and
+// ops that add the pages, and the picture's bytes; `ink` and `pdf` are blocks of the notebook, so that strokes and
 // pages are encoded as the store does
 function budgetPages({ ink, pdf, png }) {
   const ops = [];
@@ -20,14 +22,18 @@ function budgetPages({ ink, pdf, png }) {
   });
   const section = crypto.randomUUID();
   push({ type: "create_section", id: section, pos: "a9", name: "Budgets" });
-  for (const [title, copies] of [["Budget small", 1], ["Budget large", LARGE_COPIES]]) {
+  for (const [title, copies, times] of [
+    ["Budget small", 1, 1],
+    ["Budget large", LARGE_COPIES, 1],
+    ["Budget steps", STEPS_COPIES, 20],
+  ]) {
     const page = crypto.randomUUID();
-    push({ type: "create_page", id: page, section, pos: title === "Budget small" ? "a0" : "a1", title });
+    push({ type: "create_page", id: page, section, pos: `a${ops.length}`, title });
     const block = (pos, position, content) =>
       push({ type: "create_block", page, pos, block: { id: crypto.randomUUID(), position, content } });
     block("a0", { x: 0, y: 700 }, pdf.content);
     for (let i = 0; i < copies; i++) {
-      const strokes = ink.content.strokes.map((s) => ({ ...s, id: crypto.randomUUID() }));
+      const strokes = Array(times).fill(ink.content.strokes).flat().map((s) => ({ ...s, id: crypto.randomUUID() }));
       const pos = `b${String(i).padStart(2, "0")}`;
       block(pos, { x: 40 + (i % 4) * 150, y: 420 + Math.floor(i / 4) * 160 }, { kind: "ink", strokes });
     }
@@ -106,6 +112,8 @@ async function hostBudgets(page, check, cdp) {
     };
     const line = (n, y0) => Array.from({ length: n }, (_, i) => [x + (i + 1) * 8, y0 + (i % 2) * 4]);
 
+    // the first thing done on a page that was opened does not prepare it once more
+    await run("tool", { frames: 2, redraws: 1 }, {}, () => tool("lasso"));
     for (const name of ["pen", "pencil", "marker", "eraser", "lasso"]) {
       await tool(name);
       await page.mouse.move(x, y);
@@ -230,4 +238,71 @@ async function hostBudgets(page, check, cdp) {
   }
 }
 
-module.exports = { budgetPages, hostBudgets };
+// a page that takes long to lay out is laid out in tasks (M19-9): what the user does in between is not lost, comes first,
+// and never lands on the page that is still on screen
+async function preparedInSteps(page, check, picture) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  const indexes = [];
+  for (const name of ["Budget small", "Budget steps"]) indexes.push(Number(await row(name).getAttribute("data-page")));
+  await row("Budget small").click();
+  await quiet(page);
+  // in one go: the page's own tasks do not run in between
+  const c = await page.evaluate(([small, large]) => {
+    const v = window.oxnote.viewer();
+    const n = v.prepares();
+    const of = (f) => (f(), [v.preparing(), v.prepares() - n]);
+    const out = {
+      opened: of(() => v.show_page(large)),
+      step: of(() => v.prepare_some(0)),
+      other: of(() => v.show_page(small)),
+      again: of(() => v.show_page(large)),
+      key: of(() => v.queue_undo(false)),
+      scrolled: of(() => v.wheel(0, 50, 0, false, false, false, 100, 100, 0)),
+    };
+    out.at = JSON.parse(v.view_state()).y;
+    return out;
+  }, indexes);
+  check(
+    `${c.opened} ${c.step} ${c.other} ${c.again} ${c.key}` === "true,0 true,0 false,1 true,1 true,1",
+    `a large page is laid out in steps, and another one asked for takes its place: ${JSON.stringify(c)}`,
+  );
+  check(`${c.scrolled}` === "false,2" && c.at > 0, `scrolling a page that is being opened shows it: ${JSON.stringify(c)}`);
+
+  await row("Budget small").click();
+  await row("Budget steps").click();
+  await quiet(page);
+  const box = await page.locator("#canvas").boundingBox();
+  // below the inserted picture, which stays selected
+  const clip = { x: box.x, y: box.y + 130, width: 600, height: 370 };
+  const shot = async () => (await page.screenshot({ clip })).toString("base64");
+  const before = await shot();
+  await page.evaluate(() => window.oxnote.setTool("pen"));
+  const preparing = await page.evaluate((bytes) => {
+    const v = window.oxnote.viewer();
+    const draw = (kind, [x, y], [toX, toY]) => {
+      v.pointer_down(kind, x, y, -1, NaN, NaN, performance.now());
+      v.pointer_move(toX, toY, -1, NaN, NaN, performance.now() + 20);
+      v.pointer_up(performance.now() + 40);
+    };
+    draw("mouse", [60, 270], [400, 290]);
+    draw("mouse", [60, 300], [400, 320]);
+    v.insert_file("p.png", new Uint8Array(bytes));
+    const out = [v.preparing()];
+    // the page being laid out still has it
+    draw("eraser", [100, 260], [100, 285]);
+    out.push(v.preparing());
+    return out;
+  }, [...picture]);
+  await page.evaluate(() => window.oxnote.setTool("hand"));
+  await quiet(page);
+  const written = await shot();
+  await row("Budget small").click();
+  await quiet(page);
+  await row("Budget steps").click();
+  await quiet(page);
+  const fresh = await shot();
+  check(`${preparing}` === "true,true" && written !== before, `a page is edited while it is laid out: ${preparing}`);
+  check(written === fresh, "what was erased meanwhile is gone as on the page opened anew");
+}
+
+module.exports = { budgetPages, hostBudgets, preparedInSteps };

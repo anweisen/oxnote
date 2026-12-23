@@ -1294,6 +1294,8 @@ fn host_actions(c: &mut Client, index: usize, coarse_kib: u64) -> Vec<(String, C
     c.ok(json!({"cmd": "page", "index": index}));
   };
   run(c, "open", opened, &mut |c| open(c));
+  // the first thing done on a page that was opened does not prepare it once more
+  run(c, "tool", none(3), &mut |c| tool(c, "lasso"));
   let shown = c.ok(json!({"cmd": "stats"}))["memory"].clone();
   for what in ["pdf_cache_bytes", "image_cache_bytes"] {
     assert!(shown[what].as_u64().unwrap() > 0, "{what}: {shown}");

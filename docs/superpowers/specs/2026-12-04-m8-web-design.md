@@ -79,7 +79,7 @@ another device's; it also remembers how far its logs go, and a copied profile ta
   are unchanged.
 - **Decoded-image cache (2026-12-05):** `oxnote_canvas` keeps the decoded images of the last prepared page (in the
   `Canvas` for `set_page`, in each `PagePreparer`), keyed by content hash and decode size, so preparing the same page
-  again (every text edit on the web, where `prepare` runs on the main thread per key) does not decode its images
+  again (an edit that one block alone cannot show, M19-9) does not decode its images
   again. Images the next page does not use are dropped. Desktop shares the cache through its `PagePreparer`.
 - **Download size:** the `web` profile (`opt-level = "z"`) ships, 5.09 MB gzipped; `wasm-opt` is measured and not used.
   Numbers below.

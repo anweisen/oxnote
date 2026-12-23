@@ -17,7 +17,8 @@ use crate::detail::{self, DETAIL_TOLERANCE_PT, LEVELS};
 use crate::fonts::{Fonts, InstalledFont, is_math_font};
 use crate::header;
 use crate::ink_tiles::{InkLayer, InkTiles, TileStroke, stroke_print};
-use crate::parts::{Counts, Edges, Laid, Part, PartKind, Pool, flat_runs, no_text};
+use crate::layout::{Layout, Sources};
+use crate::parts::{Counts, Edges, Laid, Part, PartKind, Pool, no_text};
 use crate::pdf::PdfSlot;
 use crate::print::{Prints, print};
 use crate::shape::{self, Shape, rgba};
@@ -373,7 +374,7 @@ fn resolve(
 }
 
 // An optional, always resident level. Fall back to the original tile path when it cannot fit.
-const MOTION_SHAPES: usize = 16 * 1024 * 1024 / size_of::<Shape>();
+pub const MOTION_SHAPES: usize = 16 * 1024 * 1024 / size_of::<Shape>();
 
 impl Scene {
   /// The caret before character `offset` of top-level paragraph `item` of text block `block`, as a zero-width line in
@@ -491,6 +492,16 @@ fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
   Some(a.map_or(b, |a| a.union(&b)))
 }
 
+/// Fingerprint of where the placeholders of pictures are.
+pub fn placeholders_print(images: &[ImageQuad]) -> u64 {
+  let mut ranges = Vec::new();
+  for p in images.iter().map(|i| &i.placeholder) {
+    ranges.push(u32::from(p.is_some()));
+    ranges.extend(p.iter().flat_map(|p| [p.range.start, p.range.end]));
+  }
+  print(0, bytemuck::cast_slice(&ranges))
+}
+
 /// Characters to shape at once for a block laid out alone: several pages of text, in 6 ms.
 const MOST_SHAPED: usize = 20_000;
 
@@ -498,7 +509,7 @@ pub struct Builder<'a> {
   fonts: &'a mut Fonts,
   images: &'a HashMap<AssetId, ImageInfo>,
   context: &'a dyn PageContext,
-  scene: Scene,
+  pub scene: Scene,
   /// The top-level text block whose paragraphs are being laid out (not inside a table).
   text_block: Option<BlockId>,
   /// Index in `Scene::texts` of the last paragraph's main buffer.
@@ -509,14 +520,23 @@ pub struct Builder<'a> {
   /// The part being laid out, and what the parts before it have.
   part: Part,
   start: Counts,
-  pool: Pool<'a>,
+  pub pool: Pool<'a>,
   /// Characters that may still be shaped; `None` once there were too many.
   shapes_left: Option<usize>,
 }
 
+/// A builder between two parts, or two strokes of one, without what it borrows.
+#[derive(Default)]
+pub struct Paused {
+  pub scene: Scene,
+  pub levels: StrokeLevels,
+  tiled: bool,
+  part: Part,
+  start: Counts,
+}
+
 impl Scene {
-  /// Lays out `page`. With more than `ink_tile_threshold` full-detail ink segments, full-detail ink goes into tiles
-  /// ([`crate::ink_tiles`]) and never into one page-sized buffer.
+  /// Lays out `page` at once ([`Layout`]).
   pub fn build(
     page: &Page,
     context: &dyn PageContext,
@@ -525,90 +545,9 @@ impl Scene {
     header_date: HeaderDateFormat,
     ink_tile_threshold: usize,
   ) -> Scene {
-    let origins = resolve_origins(page);
-    // a page of ink is mostly segments: one allocation instead of doubling a buffer of 100 MB and more
-    let strokes = page
-      .blocks
-      .iter()
-      .filter_map(|b| match &b.content {
-        BlockContent::Ink(ink) => Some(&ink.strokes),
-        _ => None,
-      })
-      .flatten()
-      .filter(|s| s.tool != InkTool::Highlighter);
-    let segments: usize = strokes.clone().map(|s| s.points.len().max(2) - 1).sum();
-    let hidden = hidden_blocks(page, context);
-    let mut candidates = detail::MOTION_TOLERANCES.into_iter().peekable();
-    let tiled = segments > ink_tile_threshold;
-    loop {
-      let tolerance = if tiled { candidates.next() } else { None };
-      if let Some(t) = tolerance {
-        // Avoid building an entire extra buffer only to discard it on pages with poorly compressible ink.
-        let mut sample = 0;
-        let mut kept = 0;
-        let mut curve = Vec::new();
-        let mut simple = Vec::new();
-        for stroke in strokes.clone().take(256) {
-          let line = shape::stroke_polyline(stroke, &mut curve);
-          detail::motion(&line, stroke.has_variable_width(), t, &mut simple);
-          sample += stroke.points.len().max(2) - 1;
-          kept += simple.len().max(2) - 1;
-        }
-        if kept as f64 * segments as f64 > MOTION_SHAPES as f64 * sample as f64 {
-          continue;
-        }
-      }
-      let mut b = Builder {
-        tiled,
-        ..Builder::new(fonts, images, context)
-      };
-      if !b.tiled {
-        b.scene.shapes[0].reserve(segments);
-      }
-      b.levels.motion_tolerance = tolerance;
-      b.scene.page = Some(page.id);
-      b.scene.background = page.background.clone();
-      b.header(page, header_date);
-      b.end_part();
-      for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
-        let origin = origins.get(&block.id).copied().unwrap_or(block.position);
-        let rect = b.block_part(block, origin);
-        b.scene.blocks.insert(block.id, rect);
-      }
-      let scene = &mut b.scene;
-      scene.fit();
-      scene.ink.finish();
-      if b.tiled && (b.levels.motion_tolerance.is_none() || scene.shapes[detail::MOTION_LEVEL].len() > MOTION_SHAPES) {
-        // Drop the underestimated build before retrying so page buffers never coexist.
-        if candidates.peek().is_some() {
-          continue;
-        }
-        b.levels.motion_tolerance = None;
-        scene.shapes[detail::MOTION_LEVEL] = Vec::new();
-        for stroke in scene.strokes.values_mut() {
-          stroke.ranges[detail::MOTION_LEVEL] = 0..0;
-        }
-      }
-      scene.motion_tolerance = b.levels.motion_tolerance;
-      scene.highlighter_runs = shape_runs(&scene.highlighter, 0..scene.highlighter.len() as u32);
-      scene.runs = std::array::from_fn(|level| {
-        scene
-          .cmds
-          .iter()
-          .map(|cmd| match cmd {
-            Cmd::Flat(_) if level == 0 => flat_runs(&scene.flat, cmd),
-            _ if scene.shapes[level].is_empty() => Vec::new(),
-            Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
-            Cmd::InkTiles(i) if level > 0 => {
-              shape_runs(&scene.shapes[level], scene.ink.layers[*i].coarse[level].clone())
-            }
-            _ => Vec::new(),
-          })
-          .collect()
-      });
-      scene.prints = scene.fingerprints();
-      return b.scene;
-    }
+    let mut layout = Layout::new(page, context, header_date, ink_tile_threshold);
+    let mut sources = Sources { context, fonts, images };
+    layout.go_on(page, &mut sources, None).expect("nothing pauses it")
   }
 
   /// Lays out a block that holds no ink and is no PDF page alone, using the text of part `old` again. `None` if there is
@@ -637,20 +576,6 @@ impl Scene {
     Some(Laid { scene: b.scene, rect })
   }
 
-  fn fingerprints(&self) -> Prints {
-    let mut ranges = Vec::new();
-    for p in self.images.iter().map(|i| &i.placeholder) {
-      ranges.push(u32::from(p.is_some()));
-      ranges.extend(p.iter().flat_map(|p| [p.range.start, p.range.end]));
-    }
-    Prints {
-      flat: print(0, bytemuck::cast_slice(&self.flat)),
-      shapes: std::array::from_fn(|level| print(0, bytemuck::cast_slice(&self.shapes[level]))),
-      placeholders: print(0, bytemuck::cast_slice(&ranges)),
-      highlighter: print(0, bytemuck::cast_slice(&self.highlighter)),
-    }
-  }
-
   /// Stroke `key` with its instances per level as built; only before the page is shown.
   pub fn stroke_levels(&self, key: &(BlockId, StrokeId)) -> Option<(StrokeShapes, [Vec<Shape>; LEVELS])> {
     let s = self.strokes.get(key)?;
@@ -677,7 +602,7 @@ impl Scene {
 }
 
 impl<'a> Builder<'a> {
-  fn new(fonts: &'a mut Fonts, images: &'a HashMap<AssetId, ImageInfo>, context: &'a dyn PageContext) -> Self {
+  pub fn new(fonts: &'a mut Fonts, images: &'a HashMap<AssetId, ImageInfo>, context: &'a dyn PageContext) -> Self {
     Self {
       fonts,
       images,
@@ -694,9 +619,54 @@ impl<'a> Builder<'a> {
     }
   }
 
+  pub fn begin_page(&mut self, page: &Page, tiled: bool, motion_tolerance: Option<f32>) {
+    self.tiled = tiled;
+    self.levels.motion_tolerance = motion_tolerance;
+    self.scene.page = Some(page.id);
+    self.scene.background = page.background.clone();
+  }
+
+  pub fn pause(self) -> Paused {
+    Paused {
+      scene: self.scene,
+      levels: self.levels,
+      tiled: self.tiled,
+      part: self.part,
+      start: self.start,
+    }
+  }
+
+  pub fn go_on(
+    paused: Paused,
+    fonts: &'a mut Fonts,
+    images: &'a HashMap<AssetId, ImageInfo>,
+    context: &'a dyn PageContext,
+  ) -> Self {
+    Self {
+      scene: paused.scene,
+      levels: paused.levels,
+      tiled: paused.tiled,
+      part: paused.part,
+      start: paused.start,
+      ..Self::new(fonts, images, context)
+    }
+  }
+
+  /// The paragraphs and tables of `items` as shaped in a box of `width`, for a [`Pool`]; where they are does not count.
+  pub fn shape_items(mut self, items: &[TextItem], width: Option<f32>) -> Vec<TextBox> {
+    for item in items {
+      match item {
+        TextItem::Paragraph(p) => drop(self.paragraph(p, None, Point::ZERO, width)),
+        TextItem::Table(t) => drop(self.table(t, Point::ZERO, width)),
+        _ => {}
+      }
+    }
+    self.scene.texts
+  }
+
   /// The title, a rule under it and the created date with the time (see [`header`]); nothing for a page without a
   /// title.
-  fn header(&mut self, page: &Page, header_date: HeaderDateFormat) {
+  pub fn header(&mut self, page: &Page, header_date: HeaderDateFormat) {
     let title = page.title.trim();
     if title.is_empty() {
       return;
@@ -733,7 +703,15 @@ impl<'a> Builder<'a> {
   }
 
   /// Lays out `block` as a part of its own.
-  fn block_part(&mut self, block: &Block, origin: Point) -> Rect {
+  pub fn block_part(&mut self, block: &Block, origin: Point) -> Rect {
+    self.begin_part(block, origin);
+    let rect = self.block(block, origin);
+    self.end_part();
+    rect
+  }
+
+  /// What is laid out until [`Self::end_part`] is `block`.
+  pub fn begin_part(&mut self, block: &Block, origin: Point) {
     let part = &mut self.part;
     part.block = Some(block.id);
     part.origin = origin;
@@ -746,13 +724,10 @@ impl<'a> Builder<'a> {
     // the previews left out for the PDF have no info
     let drawn = |p: &oxnote_core::PdfPageContent| p.preview.is_some_and(|a| self.images.contains_key(&a));
     crate::block_images(block, &drawn, &mut part.pictures);
-    let rect = self.block(block, origin);
-    self.end_part();
-    rect
   }
 
   /// What was laid out since the last call is one part.
-  fn end_part(&mut self) {
+  pub fn end_part(&mut self) {
     let (scene, start) = (&mut self.scene, self.start);
     let mut part = std::mem::take(&mut self.part);
     let now = Counts {
@@ -869,12 +844,12 @@ impl<'a> Builder<'a> {
   }
 
   /// Strokes at full detail and simplified per coarse level; highlighters only at full detail.
-  fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point, block: Option<BlockId>) {
+  pub fn ink(&mut self, strokes: &[oxnote_core::Stroke], offset: Point, block: Option<BlockId>) {
     if block.is_none() {
       self.part.kind = PartKind::Fixed;
     }
     let mut lv = std::mem::take(&mut self.levels);
-    for stroke in &ink.strokes {
+    for stroke in strokes {
       lv.expand(stroke, offset, true);
       let highlighter = stroke.tool == InkTool::Highlighter;
       let mut ranges: [Range<u32>; LEVELS] = Default::default();
@@ -935,6 +910,18 @@ impl<'a> Builder<'a> {
     self.levels = lv;
   }
 
+  /// The rect of an ink block whose strokes are laid out.
+  pub fn ink_rect(&mut self, ink: &oxnote_core::InkContent, block: BlockId, origin: Point) -> Rect {
+    self.scene.ink_origins.insert(block, origin);
+    let b = ink.bounds().unwrap_or_default();
+    Rect::new(
+      origin.x + b.origin.x,
+      origin.y + b.origin.y,
+      b.size.width,
+      b.size.height,
+    )
+  }
+
   fn block(&mut self, block: &Block, origin: Point) -> Rect {
     match &block.content {
       BlockContent::Text(t) => {
@@ -951,15 +938,8 @@ impl<'a> Builder<'a> {
         rect
       }
       BlockContent::Ink(ink) => {
-        self.ink(ink, origin, Some(block.id));
-        self.scene.ink_origins.insert(block.id, origin);
-        let b = ink.bounds().unwrap_or_default();
-        Rect::new(
-          origin.x + b.origin.x,
-          origin.y + b.origin.y,
-          b.size.width,
-          b.size.height,
-        )
+        self.ink(&ink.strokes, origin, Some(block.id));
+        self.ink_rect(ink, block.id, origin)
       }
       BlockContent::File(f) => self.file(f, origin),
       BlockContent::PdfPage(p) => {
@@ -1220,7 +1200,7 @@ impl<'a> Builder<'a> {
           size
         }
         TextItem::Ink(ink) => {
-          self.ink(ink, Point::new(origin.x, y), None);
+          self.ink(&ink.strokes, Point::new(origin.x, y), None);
           let b = ink.bounds().unwrap_or_default();
           Size::new(b.right().max(0.0), b.bottom().max(0.0))
         }

@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
 use oxnote_canvas::schedule::WorkQueue;
 use oxnote_canvas::{
-  BlockChange, Canvas, HeaderDate, PdfTileKey, PdfTileRequest, PlacedBlock, Preview, StrokeChange, TipPace, View,
+  BlockChange, Canvas, HeaderDate, PageWork, PdfTileKey, PdfTileRequest, PlacedBlock, Preview, StrokeEvent, TipPace,
+  View,
 };
-use oxnote_core::{AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
+use oxnote_core::{
+  AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, PageResources, Point, Rect, Stroke, StrokeId,
+};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::response_name;
 use oxnote_editor::{
@@ -33,6 +36,8 @@ const PDF_BUDGET_MS: f64 = 8.0;
 const IMAGE_BUDGET_MS: f64 = 8.0;
 /// Time per frame for draining queued multi-step undo/redo bursts.
 const COMMAND_BUDGET_MS: f64 = 8.0;
+/// How long the page is prepared in the call that asks for it: most pages are done by then and show in the next frame.
+const PREPARE_FIRST_MS: f64 = 8.0;
 /// Rows of a tile rendered at once on the main thread: a tile blocks the page a quarter as long.
 const INLINE_ROWS: u32 = 256;
 const FIT_MARGIN_PT: f32 = 18.0;
@@ -161,6 +166,18 @@ pub struct Viewer {
   commands: CommandQueue,
   /// Whether `frame()` drained queued commands (the page then refreshes toolbar/status/focus).
   commands_ran: bool,
+  preparing: Option<Preparing>,
+}
+
+/// The open page while it is laid out in short steps ([`Viewer::prepare_some`]), and the edits it does not have.
+struct Preparing {
+  work: PageWork,
+  /// The page on screen is another one: it takes no edits.
+  switch: bool,
+  /// It is out of date and has to be prepared once more.
+  again: bool,
+  strokes: Vec<StrokeEvent>,
+  blocks: Vec<BlockId>,
 }
 
 #[wasm_bindgen]
@@ -272,6 +289,7 @@ impl Viewer {
       device_lost,
       commands: CommandQueue::new(),
       commands_ran: false,
+      preparing: None,
     })
   }
 
@@ -399,6 +417,7 @@ impl Viewer {
     self.tile_queue.clear();
     self.strips = None;
     self.canvas.clear_notebook();
+    self.preparing = None;
     self.lazy = LazyAssets::default();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
@@ -421,12 +440,32 @@ impl Viewer {
     if opened.editor.open_page(*id).is_err() {
       return;
     }
+    // it asks for what is done below
+    opened.editor.take_delta();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
-    self.prepare();
     self.nav.stop();
-    self.view.show_start(self.bounds);
+    self.start_prepare(true);
+  }
+
+  /// Whether the page is still being laid out: the caller goes on with [`Self::prepare_some`] in tasks of its own, so
+  /// that input and frames come in between. Until then the page on screen stays.
+  pub fn preparing(&self) -> bool {
+    self.preparing.is_some()
+  }
+
+  /// Lays out more of the page for about `ms`; true once it is on the canvas, to be drawn with the next frame.
+  pub fn prepare_some(&mut self, ms: f64) -> bool {
+    let Some(p) = &mut self.preparing else { return false };
+    let end = now_ms() + ms;
+    let Some(page) = self.canvas.go_on(&mut p.work, &mut || now_ms() >= end) else {
+      return false;
+    };
+    let Some(p) = self.preparing.take() else { return false };
+    self.canvas.set_prepared(&self.device, &self.queue, page);
+    self.shown(p);
+    true
   }
 
   /// The sync status of a notebook folder as JSON `{summary, problems, lines: [{level, text}]}` (`level`: `ok`,
@@ -507,6 +546,7 @@ impl Viewer {
   #[allow(clippy::too_many_arguments)]
   pub fn pointer_down(&mut self, kind: &str, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
     self.flush_commands(None);
+    self.finish_switch();
     let kind = pointer_kind(kind);
     if self.refuse_paused() {
       return;
@@ -752,6 +792,7 @@ impl Viewer {
     width: f32,
     height: f32,
   ) -> String {
+    self.finish_switch();
     let device = match pointer_type {
       "pen" => Device::Pen,
       "touch" => Device::Touch,
@@ -835,6 +876,7 @@ impl Viewer {
     if self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
       return false;
     }
+    self.finish_switch();
     self.wheel_view(dx, dy, delta_mode, ctrl, shift, pinch, Point::new(x, y), ticks)
   }
 
@@ -987,6 +1029,7 @@ impl Viewer {
   /// width; returns `pdf` or `image`.
   pub fn insert_file(&mut self, name: String, bytes: Vec<u8>) -> Result<String, JsValue> {
     self.flush_commands(None);
+    self.finish_switch();
     let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?;
     let left = self.view.to_page(Point::ZERO);
     let right = self.view.to_page(Point::new(self.view.size_px.0 as f32, 0.0));
@@ -1115,14 +1158,17 @@ impl Viewer {
   }
 
   pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
+    self.finish_switch();
     self.nav.pan(&mut self.view, dx_px, dy_px);
   }
 
   pub fn zoom_at(&mut self, factor: f32, x_px: f32, y_px: f32) {
+    self.finish_switch();
     self.nav.zoom_by(&mut self.view, factor, Point::new(x_px, y_px));
   }
 
   pub fn fit_width(&mut self) {
+    self.finish_switch();
     self.nav.stop();
     if let Some(b) = self.bounds {
       self.view.fit_width(b, FIT_MARGIN_PT);
@@ -1289,31 +1335,80 @@ impl Viewer {
     self.nav.set_content(self.bounds);
   }
 
-  /// Uploads the open page as the editor has it.
+  /// Lays the open page out as the editor has it, or once more after the one on its way.
   fn prepare(&mut self) {
+    match &mut self.preparing {
+      Some(p) => p.again = true,
+      None => self.start_prepare(false),
+    }
+  }
+
+  fn start_prepare(&mut self, switch: bool) {
+    self.preparing = None;
+    let start = now_ms();
     let Some(opened) = &self.opened else { return };
-    let Some(page) = opened.editor.page() else { return };
-    let context = opened.page_context();
+    let Some(page) = opened.editor.page_snapshot() else {
+      return;
+    };
+    let meta = opened.editor.meta();
+    let resources = PageResources {
+      assets: meta.assets.clone(),
+      documents: meta.documents.clone(),
+    };
+    self.preparing = Some(Preparing {
+      work: self.canvas.start_page(page.into_page(), resources, opened.assets()),
+      switch,
+      again: false,
+      strokes: Vec::new(),
+      blocks: Vec::new(),
+    });
+    self.prepare_some(PREPARE_FIRST_MS - (now_ms() - start));
+  }
+
+  /// Shows the page that was opened now: what the user does on it needs it, and it could not be answered sooner.
+  fn finish_switch(&mut self) {
+    while self.preparing.as_ref().is_some_and(|p| p.switch) {
+      self.prepare_some(f64::INFINITY);
+    }
+  }
+
+  /// The canvas has the page of `p`, without the edits made since it began.
+  fn shown(&mut self, p: Preparing) {
     self
       .canvas
-      .set_page(&self.device, &self.queue, &page, &context, opened.assets());
+      .update_strokes(&self.device, &self.queue, p.strokes.iter().map(StrokeEvent::change));
+    let mut again = p.again;
     // images without a stored size are laid out once their bytes are here
-    for hash in self.canvas.images_waiting_for_size() {
-      if let AssetFetch::Lazy(path) = opened.asset_fetch(&hash) {
-        self.lazy.ask(path);
+    if let Some(opened) = &self.opened {
+      for hash in self.canvas.images_waiting_for_size() {
+        if let AssetFetch::Lazy(path) = opened.asset_fetch(&hash) {
+          self.lazy.ask(path);
+        }
       }
     }
-    self.set_bounds();
     if let Some(rects) = self.canvas.block_rects().cloned()
       && let Some(o) = &mut self.opened
     {
       o.editor.set_block_bounds(rects);
     }
+    again |= self.lay_out(&p.blocks);
+    self.set_bounds();
+    if p.switch {
+      self.nav.stop();
+      self.view.show_start(self.bounds);
+    }
+    self.show_wet();
+    if again {
+      self.start_prepare(false);
+    }
   }
 
   /// Whether the open page has an image waiting for the bytes of `path` (as picked) to be laid out.
   fn waits_for_size(&self, path: &str) -> bool {
-    let waiting = self.canvas.images_waiting_for_size();
+    let mut waiting = self.canvas.images_waiting_for_size();
+    if let Some(p) = &self.preparing {
+      waiting.extend(p.work.images_waiting_for_size());
+    }
     waiting
       .iter()
       .any(|h: &ContentHash| path.ends_with(&oxnote_store::asset_path(h)))
@@ -1476,7 +1571,7 @@ impl Viewer {
   }
 
   /// Runs an editor command and shows what changed: strokes and changed blocks directly on the canvas, the rest by
-  /// preparing the page again (synchronous here: the browser has one thread for us). A drag lifts the selected strokes at its
+  /// preparing the page again, in steps (the browser has one thread for us). A drag lifts the selected strokes at its
   /// start and only moves them on the GPU until the drop.
   fn edit(&mut self, f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>) {
     self.run_editor_no_delta(f);
@@ -1499,22 +1594,25 @@ impl Viewer {
       self.canvas.unlift(&self.device, &self.queue, restore);
     }
     self.dragging = drag.is_some();
-    if delta.reload {
-      self.prepare();
-    } else {
-      let removed = delta.removed_strokes.iter().map(|k| StrokeChange::Remove(*k));
-      let added = delta
-        .added_strokes
-        .iter()
-        .map(|(block, origin, stroke)| StrokeChange::Add(*block, *origin, stroke));
+    let removed = delta.removed_strokes.into_iter().map(StrokeEvent::Remove);
+    let added = delta
+      .added_strokes
+      .into_iter()
+      .map(|(block, origin, stroke)| StrokeEvent::Add(block, origin, stroke));
+    let events: Vec<_> = removed.chain(added).collect();
+    let on_screen = self.preparing.as_ref().is_none_or(|p| !p.switch);
+    let mut prepare = delta.reload;
+    if on_screen {
       self
         .canvas
-        .update_strokes(&self.device, &self.queue, removed.chain(added));
-      if self.lay_out(&delta.changed_blocks) {
-        self.prepare();
-      }
+        .update_strokes(&self.device, &self.queue, events.iter().map(StrokeEvent::change));
+      prepare |= self.lay_out(&delta.changed_blocks);
       // added strokes grow the content, and with it how far the page scrolls
       self.set_bounds();
+    }
+    if let Some(p) = &mut self.preparing {
+      p.strokes.extend(events);
+      p.blocks.extend(delta.changed_blocks);
     }
     if let Some(strokes) = &lift {
       self.canvas.lift(&self.device, &self.queue, strokes);
@@ -1522,11 +1620,17 @@ impl Viewer {
     if let Some(offset) = drag {
       self.canvas.set_lift_offset(&self.queue, offset);
     }
+    if prepare {
+      self.prepare();
+    }
     self.show_wet();
   }
 
   /// The overlay on top of the page: the stroke in progress, lasso, selection frame and the text caret.
   fn show_wet(&mut self) {
+    if self.preparing.as_ref().is_some_and(|p| p.switch) {
+      return;
+    }
     let Some(opened) = &mut self.opened else { return };
     let mut wet = overlay(&mut opened.editor);
     let caret = opened.editor.text_caret();

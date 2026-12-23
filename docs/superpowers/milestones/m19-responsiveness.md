@@ -277,7 +277,7 @@ over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
 
 ### M19-9 Whole-page prepare and coarse ink upload on non-text and first-stroke edits
 
-Status: in progress (found by M19-6, 2026-12-23): blocks alone and the upload of a page done, the web's prepare open.
+Status: implemented (2026-12-23): blocks alone, the upload of a page in portions, the web's prepare in steps.
 
 Two classes of edits remain over the ideal M19 budget on large ink and mixed pages (recorded with `Over budget (M19-9)`
 in `crates/oxnote-canvas/tests/budgets.rs`):
@@ -299,8 +299,8 @@ in `crates/oxnote-canvas/tests/budgets.rs`):
 
 Expected: a key lays out only its text block and shows in the next frame on both hosts; coarse ink buffers are updated
 incrementally or separated from non-ink placeholders (and page-switch uploads staged/chunked). Verify by tightening
-`ALL_INK_KIB` and `type keys` in `crates/oxnote-canvas/tests/budgets.rs`, the text rows of the two host tables, and by
-the `prepare` column of `bench -- --matrix --against`.
+`ALL_INK_KIB` (gone since part 2) and `type keys` in `crates/oxnote-canvas/tests/budgets.rs`, the text rows of the two
+host tables, and by the `prepare` column of `bench -- --matrix --against`.
 
 **Design (2026-12-23).** Three ways were weighed:
 
@@ -339,5 +339,23 @@ frame on, and what is left of its budget (4 MiB, shared with the tiles) takes th
 Ink that is hidden, erased or put back while it waits changes in the waiting copy too. A page opened at a zoom that
 shows all of it still sends the level it draws at once, but only that one. The large pages of the budgets sent 20 to
 23 MiB in the first frame, now no frame sends more than 4 MiB; five more frames follow on a page that is still.
-Test: `ink_sent_in_portions_never_shows`. Open: the web's prepare (part 3).
+Test: `ink_sent_in_portions_never_shows`.
+
+**Part 3, the web's prepare in steps (2026-12-23).** Done. A page is laid out by `Layout` (`oxnote-canvas/src/layout.rs`),
+which can stop after every 4,096 points of ink or 2,000 bytes of text; the desktop's worker runs it to the end. The
+browser gives it 8 ms in the call that asks for the page, so most pages show in the next frame, then tasks of 8 ms (4 ms
+while a frame is asked for) from a `MessageChannel`: input and frames come in between.
+
+- The old page stays on screen until the new one is done. Edits of the page itself go on, and are done again on the
+  prepared page, as on the desktop. Another page chosen meanwhile drops the one on its way.
+- Whatever needs the page that is being opened (a pointer down on it, scrolling, zooming, inserting a file) finishes it
+  at once: it cannot be answered sooner, and must not land on the page still on screen. An undo waits for it.
+- Found on the way, on both hosts: opening a page left the editor's request to load it standing, so the first tool,
+  stroke or key after every page switch prepared the page a second time.
+
+Switching to 8,000 strokes in Chromium was one call of 430 to 510 ms, now the longest are 8 to 11 ms, a few up to 18,
+and the page shows after 220 to 270 ms; 800 strokes: 96 ms, now 12 ms and 50 ms. Reading a page that was not open before from its
+log (`Editor::open_page`) is not part of this. Tests: `steps_make_the_same_page`,
+`a_page_prepared_after_random_edits_looks_new` (half of its background prepares run in steps between the edits),
+`preparedInSteps` in `web/test/budgets.js`, and the `tool` rows of both host tables.
 

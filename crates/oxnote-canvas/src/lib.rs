@@ -12,6 +12,7 @@ mod header;
 mod images;
 mod ink_buffer;
 pub mod ink_tiles;
+mod layout;
 pub mod nav;
 mod owners;
 mod parts;
@@ -32,8 +33,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oxnote_core::{
-  AssetId, AssetSource, Block, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PdfPageContent, Point,
-  Rect, Size, Stroke, StrokeId, TextItem,
+  AssetId, AssetSource, Block, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PageResources,
+  PdfPageContent, Point, Rect, Size, Stroke, StrokeId, TextItem,
 };
 
 pub use blocks::{BlockChange, PlacedBlock};
@@ -54,6 +55,7 @@ use crate::fonts::Fonts;
 pub use render::{DEFAULT_IMAGE_GPU_BUDGET, FrameStats, ShapeStats};
 
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
+use crate::layout::{Layout, Sources};
 use crate::pdf::{Arrived, MAX_WAITING_BYTES, UploadLimits};
 use crate::render::{ImageMark, Renderer, log_error};
 use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
@@ -205,6 +207,21 @@ pub enum StrokeChange<'a> {
   Add(BlockId, Point, &'a Stroke),
 }
 
+/// A [`StrokeChange`] kept until the page being prepared, which does not know of it, is shown.
+pub enum StrokeEvent {
+  Remove((BlockId, StrokeId)),
+  Add(BlockId, Point, Stroke),
+}
+
+impl StrokeEvent {
+  pub fn change(&self) -> StrokeChange<'_> {
+    match self {
+      Self::Remove(key) => StrokeChange::Remove(*key),
+      Self::Add(block, origin, stroke) => StrokeChange::Add(*block, *origin, stroke),
+    }
+  }
+}
+
 struct Added {
   key: (BlockId, StrokeId),
   highlighter: bool,
@@ -300,6 +317,36 @@ impl Canvas {
       &fallback,
     );
     self.set_prepared(device, queue, prepared);
+  }
+
+  /// Begins to do what [`Self::set_page`] does in one go, for a host without a thread for it: [`Self::go_on`] with it
+  /// until it returns the page. Edits made in between are not in it.
+  pub fn start_page(&mut self, page: Page, resources: PageResources, assets: &dyn AssetSource) -> PageWork {
+    let fallback = self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let gathered = gather(self.prep, &page, &resources, assets, &mut self.images, &fallback);
+    let Prep {
+      header_date,
+      ink_tile_threshold,
+      ..
+    } = self.prep;
+    PageWork {
+      layout: Layout::new(&page, &resources, header_date, ink_tile_threshold),
+      page,
+      resources,
+      gathered,
+    }
+  }
+
+  /// Lays out more of a page until `pause`, asked about every millisecond, returns true. The page for
+  /// [`Self::set_prepared`] once it is done; then `work` is used up.
+  pub fn go_on(&mut self, work: &mut PageWork, pause: &mut dyn FnMut() -> bool) -> Option<PreparedPage> {
+    let mut sources = Sources {
+      context: &work.resources,
+      fonts: &mut self.fonts,
+      images: &work.gathered.infos,
+    };
+    let scene = work.layout.go_on(&work.page, &mut sources, Some(pause))?;
+    Some(std::mem::take(&mut work.gathered).page(scene, self.fonts.key))
   }
 
   /// A [`PagePreparer`] for this canvas, to run the CPU half of `set_page` on a worker thread.
@@ -1367,6 +1414,41 @@ impl Prep {
   }
 }
 
+/// What a page needs besides its content.
+#[derive(Default)]
+struct Gathered {
+  infos: HashMap<AssetId, ImageInfo>,
+  missing: HashSet<AssetId>,
+  decoded: Vec<Decoded>,
+}
+
+impl Gathered {
+  fn page(self, mut scene: Scene, fonts_key: u64) -> PreparedPage {
+    (scene.image_infos, scene.images_missing) = (self.infos, self.missing);
+    PreparedPage {
+      scene,
+      decoded: self.decoded,
+      fonts_key,
+    }
+  }
+}
+
+/// A page being prepared bit by bit ([`Canvas::start_page`]).
+pub struct PageWork {
+  page: Page,
+  resources: PageResources,
+  gathered: Gathered,
+  layout: Layout,
+}
+
+impl PageWork {
+  /// As [`Canvas::images_waiting_for_size`] once the page is shown.
+  pub fn images_waiting_for_size(&self) -> impl Iterator<Item = ContentHash> {
+    let infos = self.gathered.infos.values();
+    infos.filter(|i| i.pending_size).map(|i| i.hash)
+  }
+}
+
 fn prepare(
   fonts: &mut Fonts,
   prep: Prep,
@@ -1376,6 +1458,27 @@ fn prepare(
   cache: &mut ImageCpuCache,
   pdf_fallback: &HashSet<AssetId>,
 ) -> PreparedPage {
+  let gathered = gather(prep, page, context, assets, cache, pdf_fallback);
+  let scene = Scene::build(
+    page,
+    context,
+    fonts,
+    &gathered.infos,
+    prep.header_date,
+    prep.ink_tile_threshold,
+  );
+  gathered.page(scene, fonts.key)
+}
+
+/// Decodes the pictures of a page, or on demand only finds out which there are.
+fn gather(
+  prep: Prep,
+  page: &Page,
+  context: &dyn PageContext,
+  assets: &dyn AssetSource,
+  cache: &mut ImageCpuCache,
+  pdf_fallback: &HashSet<AssetId>,
+) -> Gathered {
   // a preview stands in for the PDF page until its tiles arrive: not needed while the PDF is here and renders, nor
   // for a page hidden by a replace or delete
   let keep_preview = |p: &PdfPageContent| {
@@ -1470,13 +1573,11 @@ fn prepare(
       decoded.push(d.clone());
     }
   }
-  let mut scene = Scene::build(page, context, fonts, &infos, prep.header_date, prep.ink_tile_threshold);
   missing.retain(|a| !infos.contains_key(a));
-  (scene.image_infos, scene.images_missing) = (infos, missing);
-  PreparedPage {
-    scene,
+  Gathered {
+    infos,
+    missing,
     decoded,
-    fonts_key: fonts.key,
   }
 }
 

@@ -17,7 +17,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright");
-const { budgetPages, hostBudgets } = require("./budgets.js");
+const { budgetPages, hostBudgets, preparedInSteps } = require("./budgets.js");
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
@@ -2475,6 +2475,7 @@ server.listen(0, async () => {
         extra: [asset, { path: "log/00000000-0000-4000-8000-0000000000dd/00000000.jsonl", bytes: [...Buffer.from(log)] }],
       });
       await hostBudgets(budgetPage, check, await budgetPage.context().newCDPSession(budgetPage));
+      await preparedInSteps(budgetPage, check, await blackPng(budgetPage));
       await budgetPage.close();
     }
 

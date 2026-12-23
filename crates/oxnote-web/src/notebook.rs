@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 
-use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, Notebook, NotebookIndex, PageId, Point};
+use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, NotebookIndex, PageId, Point};
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
 use oxnote_store::{MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path};
@@ -305,15 +305,6 @@ impl Opened {
     }
   }
 
-  /// A notebook with what preparing a page reads besides the page: assets and PDF documents.
-  pub fn page_context(&self) -> Notebook {
-    let state = self.editor.meta();
-    let mut nb = Notebook::new(state.name.clone());
-    nb.assets = state.assets.clone();
-    nb.documents = state.documents.clone();
-    nb
-  }
-
   /// Files written since the notebook was opened (this device's log, new assets), as paths in the picked folder.
   pub fn changed_files(&self) -> Vec<String> {
     let Some(store) = self.editor.store() else {
@@ -572,7 +563,7 @@ fn walk(entries: &[IndexEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut V
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{BlockContent, SectionEntry, Size};
+  use oxnote_core::{BlockContent, Notebook, SectionEntry, Size};
   use std::path::Path;
 
   /// The tree as it was built from the whole notebook before the index.

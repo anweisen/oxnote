@@ -11,9 +11,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use oxnote_canvas::{BlockChange, Canvas, CanvasOptions, PlacedBlock, StrokeChange, View, render_to_rgba};
 use oxnote_core::{
   Alignment, Anchor, AssetStore, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkContent, InkPoint,
-  InkTool, LineSet, ListKind, ListMarker, MarginLine, MemoryAssetStore, Notebook, Page, PageBackground, Paragraph,
-  PdfDocument, PdfPageContent, Point, RuleLines, Section, SectionEntry, Size, Stroke, StrokeId, Table, TableCell,
-  TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
+  InkTool, LineSet, ListKind, ListMarker, MarginLine, MemoryAssetStore, Notebook, Page, PageBackground, PageResources,
+  Paragraph, PdfDocument, PdfPageContent, Point, RuleLines, Section, SectionEntry, Size, Stroke, StrokeId, Table,
+  TableCell, TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -7059,6 +7059,13 @@ fn a_picture_made_larger_is_as_sharp_as_a_new_one() {
 }
 
 /// What a step of [`random_edits`] leaves to look at.
+enum Begun {
+  /// By a thread.
+  Done(Box<oxnote_canvas::PreparedPage>),
+  /// Bit by bit, between the edits.
+  Work(Box<oxnote_canvas::PageWork>),
+}
+
 enum Look {
   Prepare,
   Prepared(Box<(Page, oxnote_canvas::PreparedPage)>),
@@ -7174,6 +7181,12 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
   let mut alone = 0;
   for step in 0..STEPS {
     let (block, at) = (random(2), random(64));
+    if let Some((begun, _)) = &mut preparing
+      && let Begun::Work(w) = begun
+      && let Some(p) = canvas.go_on(w, &mut || true)
+    {
+      *begun = Begun::Done(Box::new(p));
+    }
     let is_lifted = |s: &Stroke, lifted: &[(BlockId, Point, Stroke)]| lifted.iter().any(|(_, _, l)| l.id == s.id);
     let mut check = None;
     let kind = random(34);
@@ -7333,12 +7346,26 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
       }
       18 => {
         // finished later, over what happens until then
-        preparing = Some((preparer.prepare(&now, &nb, &store), now.clone()));
+        let begun = match seed.is_multiple_of(2) {
+          true => Begun::Done(Box::new(preparer.prepare(&now, &nb, &store))),
+          false => {
+            let resources = PageResources {
+              assets: nb.assets.clone(),
+              documents: nb.documents.clone(),
+            };
+            Begun::Work(Box::new(canvas.start_page(now.clone(), resources, &store)))
+          }
+        };
+        preparing = Some((begun, now.clone()));
         since = Some(Vec::new());
         log.push("begin prepare");
       }
       19 => {
-        if let Some((prepared, page)) = preparing.take() {
+        if let Some((begun, page)) = preparing.take() {
+          let prepared = match begun {
+            Begun::Done(p) => *p,
+            Begun::Work(mut w) => canvas.go_on(&mut w, &mut || false).expect("done"),
+          };
           check = Some(Look::Prepared(Box::new((page, prepared))));
           log.push("prepared");
         }

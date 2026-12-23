@@ -42,9 +42,28 @@ function size() {
   return dpr;
 }
 
+// lays the open page out in short tasks: input and frames come in between, and wait no longer than one of them
+const PREPARE_MS = 8;
+const PREPARE_BESIDE_FRAMES_MS = 4;
+const steps = new MessageChannel();
+let stepping = false;
+steps.port1.onmessage = () => {
+  stepping = false;
+  if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
+  prepareMore();
+};
+
+function prepareMore() {
+  if (stepping || !viewer.preparing()) return;
+  stepping = true;
+  steps.port2.postMessage(null);
+}
+
 // draws on the next animation frame; keeps drawing while the viewer wants more frames (PDF tiles, images)
 function redraw() {
-  if (pending || !viewer) return;
+  if (!viewer) return;
+  prepareMore();
+  if (pending) return;
   pending = true;
   const asked = performance.now();
   requestAnimationFrame(() => {
@@ -963,8 +982,8 @@ async function main() {
     pdfMode: () => (worker ? "worker" : "inline"),
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
-    // no frame asked for, no typed text to be written, no tile or asset under way
-    quiet: () => !pending && !tickTimer && workerTickets.size + assetReads + assetQueue.length === 0,
+    // no frame asked for, no page being laid out, no typed text to be written, no tile or asset under way
+    quiet: () => !pending && !tickTimer && !viewer.preparing() && workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,
     ticketsDropped: () => ticketsDropped,
