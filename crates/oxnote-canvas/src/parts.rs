@@ -207,7 +207,10 @@ impl Scene {
 
   /// Whether a part can go in at `at` without coming between ink drawn at once.
   pub fn opens(&self, at: usize) -> bool {
-    !matches!(self.parts.get(at), Some(p) if p.kind == PartKind::Ink { joined: true })
+    // layers that draw nothing do not keep the ones around them apart
+    let silent = |p: &&Part| p.kind == PartKind::Ink { joined: false } && p.counts.cmds == 0;
+    let next = self.parts[at..].iter().find(|p| !silent(p));
+    next.is_none_or(|p| p.kind != PartKind::Ink { joined: true })
   }
 
   /// Takes a part that is not ink off the page.

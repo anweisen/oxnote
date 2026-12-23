@@ -1726,7 +1726,8 @@ impl Renderer {
     self.level_buffers(0).map(InkBuffer::waiting_bytes).sum()
   }
 
-  /// Sends ink that no frame drew yet, after the frame has sent its own, as much as is left of [`crate::Canvas::set_ink_upload_budget`].
+  /// Sends ink that no frame drew yet, after the frame has sent its own, as much as is left of
+  /// [`crate::Canvas::set_ink_upload_budget`].
   fn fill_levels(&mut self, queue: &wgpu::Queue, level: usize) {
     let stats = &self.shape_stats;
     let drawn = stats.tile_upload_bytes + stats.level_upload_bytes;

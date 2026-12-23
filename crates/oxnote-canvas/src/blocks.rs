@@ -41,8 +41,8 @@ enum Shown {
 }
 
 impl Canvas {
-  /// Shows blocks of `page` as they are now, each laid out alone: what that costs depends on the block, not on the page.
-  /// Strokes that came or went are told first ([`Canvas::update_strokes`]), and `changes` also has the blocks of
+  /// Shows blocks of `page` as they are now, each laid out alone: what that costs depends on the block, not on the
+  /// page. Strokes that came or went are told first ([`Canvas::update_strokes`]), and `changes` also has the blocks of
   /// [`Canvas::added_blocks`]: whether what was drawn above the page lies there in its block depends on their strokes.
   ///
   /// Returns whether the page has to be prepared again to look as it should: a change of one block cannot show

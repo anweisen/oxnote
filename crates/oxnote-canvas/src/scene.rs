@@ -550,8 +550,8 @@ impl Scene {
     layout.go_on(page, &mut sources, None).expect("nothing pauses it")
   }
 
-  /// Lays out a block that holds no ink and is no PDF page alone, using the text of part `old` again. `None` if there is
-  /// too much new text for that.
+  /// Lays out a block that holds no ink and is no PDF page alone, using the text of part `old` again. `None` if there
+  /// is too much new text for that.
   pub fn lay_out(
     &mut self,
     old: Option<usize>,
@@ -755,8 +755,12 @@ impl<'a> Builder<'a> {
       let PartKind::Ink { joined } = &mut self.part.kind else {
         return None;
       };
-      *joined = self.scene.parts.last().is_some_and(Part::is_ink)
-        && matches!(self.scene.cmds.last(), Some(Cmd::Shapes(_) | Cmd::InkTiles(_)));
+      if !*joined {
+        // past ink that added no command, not past an empty text: what is typed there lies in between
+        let last = self.scene.parts.iter().rev().find(|p| !p.is_ink() || p.counts.cmds > 0);
+        *joined =
+          last.is_some_and(Part::is_ink) && matches!(self.scene.cmds.last(), Some(Cmd::Shapes(_) | Cmd::InkTiles(_)));
+      }
       if !*joined {
         return None;
       }

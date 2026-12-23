@@ -515,6 +515,9 @@ impl Canvas {
 
   /// Applies [`Canvas::remove_strokes`] and [`Canvas::add_strokes`] in order with at most one upload of the added
   /// strokes: a dropped selection replaces thousands, and an upload each costs quadratic time and GPU memory.
+  ///
+  /// A stroke that was removed and comes back unchanged is drawn where it was: its neighbours in the block must be the
+  /// same as then, as after an undo, else the page has to be prepared again. That is not checked.
   pub fn update_strokes<'a>(
     &mut self,
     device: &wgpu::Device,
@@ -813,7 +816,8 @@ impl Canvas {
     self.renderer.ink_upload_budget = bytes;
   }
 
-  /// Test hook: bytes of CPU shape copies the current page still holds (0 once uploaded, some frames after it is shown).
+  /// Test hook: bytes of CPU shape copies the current page still holds (0 once uploaded, some frames after it is
+  /// shown).
   #[doc(hidden)]
   pub fn cpu_shape_bytes(&self) -> usize {
     self.renderer.waiting_bytes() + self.scene.as_ref().map_or(0, Scene::cpu_shape_bytes)
