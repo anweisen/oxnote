@@ -1257,6 +1257,33 @@ fn each_action_stays_within_its_work_budget() {
   assert!(strokes(&notebook) > before, "strokes were committed");
 }
 
+/// A page is prepared again because text went over new ink, and more is typed before the frame that shows it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn text_typed_as_a_page_arrives_stays_on_screen() {
+  let dir = TempDir::new("typed-on-arrival");
+  let (notebook, first) = host_budget_notebook(&dir);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "page", "index": first}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let before = c.ok(json!({"cmd": "stats"}));
+  let text = |(x, y): (f32, f32), on_arrival: bool| json!({"cmd": "type", "x": x, "y": y, "text": "over ink", "on_arrival": on_arrival});
+  c.ok(text((365.0, 316.0), true));
+  c.ok(text((290.0, 290.0), false));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let after = c.ok(json!({"cmd": "stats"}));
+  let since = |name: &str| after[name].as_u64().unwrap() - before[name].as_u64().unwrap();
+  assert!(
+    since("prepares") >= 2,
+    "both needed the page again: {}",
+    since("prepares")
+  );
+  assert_eq!(since("frames_without_box"), 0);
+  stop(app, c);
+}
+
 /// The actions on page `index`, whose ink has `coarse_kib`, with their budgets and costs.
 fn host_actions(c: &mut Client, index: usize, coarse_kib: u64) -> Vec<(String, Cost, Cost)> {
   let mut out = Vec::new();

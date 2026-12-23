@@ -242,9 +242,9 @@ struct Viewer {
   dragging: bool,
   /// Show the page at 100 % from its origin when the prepared page arrives (page switch, not an edit).
   reset_view: bool,
-  /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
+  /// Stroke changes shown while a page is being prepared, replayed onto it.
   since_prepare: Vec<StrokeEvent>,
-  /// Blocks changed since then: that page has them as they were.
+  /// Blocks changed meanwhile: that page has them as they were.
   changed_since: Vec<BlockId>,
   /// The pen hovers with its side button or eraser end active.
   pen_erases: bool,
@@ -526,6 +526,7 @@ impl Viewer {
           && let Some(ready) = result
         {
           this.ready = Some(ready);
+          this.page_arrived(cx);
           cx.notify();
         }
       });
@@ -637,7 +638,6 @@ impl Viewer {
     self
       .window_ms
       .get_or_insert_with(|| self.started.elapsed().as_secs_f64() * 1000.0);
-    self.request_prepare(window, cx);
     let mut prepare = None;
     if let Some((page, took)) = self.ready.take() {
       self.blank = false;
@@ -645,7 +645,9 @@ impl Viewer {
       let mut page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
       self.redraw = true;
+      // before the next page is asked for: that starts these anew
       let events = std::mem::take(&mut self.since_prepare);
+      let changed = std::mem::take(&mut self.changed_since);
       let mut wet = self
         .doc
         .as_mut()
@@ -661,15 +663,12 @@ impl Viewer {
         rects = canvas.block_rects().cloned();
         page_bounds = canvas.page_bounds();
       });
-      self.since_prepare = events;
       if let (Some(doc), Some(rects)) = (&mut self.doc, rects) {
         doc.editor.set_block_bounds(rects);
       }
-      let changed = self.changed_since.clone();
       if !changed.is_empty() {
         if self.lay_out(&changed) {
           self.prepare_again();
-          window.request_animation_frame();
         }
         self.host.with_canvas(&mut |device, queue, canvas| {
           wet.truncate(own);
@@ -686,6 +685,7 @@ impl Viewer {
       self.prefetch_neighbours(cx);
       self.prepare_hits();
     }
+    self.request_prepare(window, cx);
     let view = self.view;
     self.last_view = Some(view);
     // a glide or fling loads ahead in its direction; other motion is read from the frames by the canvas
@@ -701,8 +701,8 @@ impl Viewer {
       window.request_animation_frame();
     }
     self.shown_overlays = overlays;
-    if let (Some(a), Some(took)) = (&mut self.automation, rendered) {
-      a.frame(took);
+    if let Some(took) = rendered {
+      self.frame_drawn(took);
     }
     self.after_paint(window, cx);
     if let Some(took) = prepare
@@ -1130,8 +1130,8 @@ impl Viewer {
     prepare
   }
 
-  /// Hands the editor's changes to the canvas: strokes and changed blocks directly, the rest by preparing the page again. A drag
-  /// lifts the selected strokes at its start and only moves them on the GPU until the drop.
+  /// Hands the editor's changes to the canvas: strokes and changed blocks directly, the rest by preparing the page
+  /// again. A drag lifts the selected strokes at its start and only moves them on the GPU until the drop.
   fn apply_delta(&mut self, cx: &mut Context<Self>) {
     let Some(doc) = &mut self.doc else { return };
     let delta = doc.editor.take_delta();
@@ -1181,8 +1181,11 @@ impl Viewer {
     if let Some(bounds) = page_bounds {
       self.set_page_bounds(bounds);
     }
-    self.since_prepare.extend(events);
-    self.changed_since.extend(delta.changed_blocks);
+    // one that was asked for and is not shown yet
+    if self.requested > self.prepared || self.ready.is_some() {
+      self.since_prepare.extend(events);
+      self.changed_since.extend(delta.changed_blocks);
+    }
     if prepare {
       self.prepare_again();
     }

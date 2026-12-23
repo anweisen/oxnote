@@ -52,6 +52,9 @@ pub enum Request {
     x: f32,
     y: f32,
     text: String,
+    /// Types when the page that is being prepared is ready, before the frame that shows it.
+    #[serde(default)]
+    on_arrival: bool,
   },
   /// A left click at window point (`x`, `y`) in logical pixels, dispatched as platform input through the whole window
   /// (toolbar, page list and canvas); `state` gives the `toolbar` buttons' and the `canvas` bounds.

@@ -41,6 +41,10 @@ pub struct Automation {
   /// Oldest pending input, measured from handling to host paint return. Excludes native queue and scanout.
   input_at: Option<Instant>,
   inputs: u64,
+  /// To type when a prepared page arrives.
+  on_arrival: Option<(f32, f32, String)>,
+  /// Frames that did not show the text box that is open.
+  without_box: u64,
 }
 
 impl Automation {
@@ -56,6 +60,8 @@ impl Automation {
       input_ms: Samples::default(),
       input_at: None,
       inputs: 0,
+      on_arrival: None,
+      without_box: 0,
     }
   }
 
@@ -209,14 +215,14 @@ impl Viewer {
         }
         Err(e) => Response::err(e.to_string()),
       },
-      Request::Type { x, y, text } => match self.refuse_paused(cx) {
-        true => Response::err(self.status.clone()),
-        false => {
-          self.edit(cx, |e| e.text_click(oxnote_core::Point::new(x, y)));
-          self.write(cx, |e| e.text_insert(&text));
-          Response::ok()
+      Request::Type { .. } if self.refuse_paused(cx) => Response::err(self.status.clone()),
+      Request::Type { x, y, text, on_arrival } => {
+        match &mut self.automation {
+          Some(a) if on_arrival => a.on_arrival = Some((x, y, text)),
+          _ => self.auto_type(x, y, &text, cx),
         }
-      },
+        Response::ok()
+      }
       Request::Modifiers { shift, control } => {
         window.defer(cx, move |window, cx| {
           let event = gpui::ModifiersChangedEvent {
@@ -300,6 +306,29 @@ impl Viewer {
       }
     };
     let _ = reply.send(response);
+  }
+
+  fn auto_type(&mut self, x: f32, y: f32, text: &str, cx: &mut Context<Self>) {
+    self.edit(cx, |e| e.text_click(oxnote_core::Point::new(x, y)));
+    self.write(cx, |e| e.text_insert(text));
+  }
+
+  /// A prepared page is ready and not shown yet.
+  pub(super) fn page_arrived(&mut self, cx: &mut Context<Self>) {
+    if let Some((x, y, text)) = self.automation.as_mut().and_then(|a| a.on_arrival.take()) {
+      self.auto_type(x, y, &text, cx);
+    }
+  }
+
+  /// The canvas was drawn in `took`.
+  pub(super) fn frame_drawn(&mut self, took: Duration) {
+    let Some(a) = &mut self.automation else { return };
+    a.frame(took);
+    if let Some(c) = self.doc.as_ref().and_then(|d| d.editor.text_caret()) {
+      self.host.with_canvas(&mut |_, _, canvas| {
+        a.without_box += u64::from(canvas.caret_rect(c.block, c.caret.item, c.caret.offset).is_none())
+      });
+    }
   }
 
   fn auto_page(&mut self, index: usize, cx: &mut Context<Self>) -> Response {
@@ -656,6 +685,7 @@ impl Viewer {
       "page_renders": page_renders,
       "page_patches": page_patches,
       "prepares": prepares,
+      "frames_without_box": a.without_box,
       "geometry_bytes": geometry_bytes,
       "tree_rows_built": self.tree_rows_built,
       "memory": {
