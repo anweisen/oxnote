@@ -1392,14 +1392,22 @@ impl Renderer {
     !self.pending_images.is_empty()
   }
 
-  /// Uploads images the host delivered until about `budget` bytes went to the GPU, dropping their pixels right after.
-  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64) {
-    let mut sent = 0u64;
-    while sent < budget {
+  /// Uploads images the host delivered until the frame, which already uploaded `sent` bytes, has uploaded about
+  /// `budget`, dropping their pixels right after. The first may be larger if nothing else was uploaded, or it never
+  /// would be. Returns whether one is held back for what was uploaded before.
+  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64, mut sent: u64) -> bool {
+    let shared = sent > 0;
+    while let Some((_, next)) = self.pending_image_uploads.front() {
+      let bytes = next.bytes();
+      if shared && sent + bytes > budget {
+        return true;
+      }
+      if sent >= budget.max(1) {
+        break;
+      }
       let Some((key, d)) = self.pending_image_uploads.pop_front() else {
         break;
       };
-      let bytes = d.bytes();
       sent += bytes;
       self.uploaded.images += bytes;
       let picture = Picture {
@@ -1409,6 +1417,7 @@ impl Renderer {
       drop(d);
       self.image_gpu.insert(key, picture, bytes);
     }
+    false
   }
 
   /// Writes the placeholder shapes of on-demand images whose state changed: `marks` holds (`Scene::images` index,
@@ -2123,6 +2132,13 @@ impl Renderer {
     self.spare.clear();
   }
 
+  /// As [`Renderer::drop_spare`], and workers that still finish tiles of the closed notebook keep nothing.
+  pub fn reset_spare(&mut self) {
+    self.pdf_tiles.dropped.clear();
+    self.spare.close();
+    self.spare = Spare::default();
+  }
+
   /// The format of PDF tile textures.
   pub fn tile_format(&self) -> wgpu::TextureFormat {
     if self.format.has_srgb_suffix() {
@@ -2148,7 +2164,11 @@ impl Renderer {
           .unwrap_or_else(|| self.spare.texture(device, self.tile_format(), size).0);
         match pixels {
           Pixels::Host(write) => write(queue, &texture, upload.rows.clone()),
-          Pixels::Rgba(rgba) => write_rows(queue, &texture, size, rgba, upload.rows.clone()),
+          Pixels::Rgba(rgba) => {
+            let row = 4 * size.0 as usize;
+            let part = &rgba[upload.rows.start as usize * row..upload.rows.end as usize * row];
+            write_rows(queue, &texture, size.0, upload.rows.start, part);
+          }
           Pixels::Staged(_) => {}
         }
         texture

@@ -5162,8 +5162,8 @@ fn a_larger_shown_part_is_drawn_also_for_the_tip() {
   assert!(frame(true) == frame(false));
 }
 
-/// Tiles and images share a frame's upload budget; a frame that uploads nothing else uploads one of them. The image in
-/// view goes before one that is only near, and one that was passed is dropped.
+/// Tiles and images share a frame's upload budget; a frame that uploads nothing else uploads one of them, and they take
+/// turns. The image in view goes before one that is only near, and one that was passed is dropped.
 #[test]
 fn a_frame_uploads_tiles_and_images_within_one_budget() {
   let Some(gpu) = gpu() else { return };
@@ -5193,12 +5193,14 @@ fn a_frame_uploads_tiles_and_images_within_one_budget() {
     oxnote_canvas::render_step_to_rgba(d, q, canvas, v);
     canvas.take_missing().unwrap().1
   };
+  let one = 21_844;
+  let mut turns = Vec::new();
   while canvas.pdf_upload_bytes_waiting() > 0 {
     frame(&mut canvas, &v);
-    assert_eq!(canvas.image_cache_bytes(), 0, "a tile used the frame's budget");
+    let stats = canvas.frame_stats();
+    turns.push((stats.pdf_upload_bytes > 0, stats.image_upload_bytes));
   }
-  let one = 21_844;
-  frame(&mut canvas, &v);
+  assert_eq!(turns[..3], [(true, 0), (false, one), (true, 0)]);
   assert_eq!(canvas.image_cache_bytes(), one);
   let left = canvas.take_missing();
   assert!(left.is_none() && canvas.is_loading(), "the one near waits");
@@ -6324,4 +6326,146 @@ fn the_second_highlighter_layer_goes_when_the_page_needs_none() {
   canvas.set_wet(d, q, &[]);
   render_to_rgba(d, q, &mut canvas, &v);
   assert_eq!(canvas.highlighter_layers(), 1);
+}
+
+/// Closing the notebook and resting free the staging pool, and nothing used before comes back to it later: neither from
+/// the GPU nor from a worker that still finishes a tile.
+#[test]
+fn a_freed_staging_pool_stays_empty() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let rgba = vec![255u8; 512 * 512 * 4];
+  let mut canvas = async_canvas(&gpu);
+
+  // 1. Staged new texture submits copy + schedules map_async; clear_notebook before poll must keep spare empty.
+  let stale = canvas.tile_stager(d, q);
+  let _tile = stale.stage((512, 512), &rgba).unwrap();
+  canvas.clear_notebook();
+  let _ = d.poll(wgpu::PollType::wait_indefinitely());
+  assert_eq!(
+    canvas.spare_bytes(),
+    (0, 0),
+    "pending map_async from before clear_notebook must not repopulate spare"
+  );
+
+  // 2. An in-flight worker from the closed notebook finishing after clear_notebook must not repopulate spare.
+  let _after = stale.stage((512, 512), &rgba);
+  let _ = d.poll(wgpu::PollType::wait_indefinitely());
+  assert_eq!(
+    canvas.spare_bytes(),
+    (0, 0),
+    "stale stager from closed notebook must not repopulate spare"
+  );
+
+  // 3. Canvas::rest() must drop spare even when scene and plan are None (e.g. after clear_page).
+  let fresh = canvas.tile_stager(d, q);
+  let _t = fresh.stage((512, 512), &rgba).unwrap();
+  let _ = d.poll(wgpu::PollType::wait_indefinitely());
+  assert!(canvas.spare_bytes().1 > 0, "fresh stager populates staging buffer pool");
+  canvas.clear_page();
+  canvas.rest();
+  let _ = d.poll(wgpu::PollType::wait_indefinitely());
+  assert_eq!(
+    canvas.spare_bytes(),
+    (0, 0),
+    "rest must drop spare even with no active page or plan"
+  );
+
+  // 4. A buffer the GPU still used while the view came to rest is not kept either.
+  let _t = fresh.stage((512, 512), &rgba).unwrap();
+  canvas.rest();
+  let _ = d.poll(wgpu::PollType::wait_indefinitely());
+  assert_eq!(canvas.spare_bytes(), (0, 0), "in use while resting");
+
+  // 5. The same notebook's stager keeps working normally after rest().
+  let _t2 = fresh.stage((512, 512), &rgba).unwrap();
+  let _ = d.poll(wgpu::PollType::wait_indefinitely());
+  assert!(canvas.spare_bytes().1 > 0, "stager still reuses buffers after rest");
+}
+
+/// An image that does not fit into a frame's upload budget beside its PDF tiles goes up in the next frame, alone.
+#[test]
+fn a_frame_uploads_pdf_tiles_or_a_large_image() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let mut blocks = big_pdf_page(&pdf).blocks;
+  blocks.extend(prefetch_page(&mut nb, &mut store).blocks);
+  let p = page(blocks);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let v0 = view((200, 200), 1.0, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v0);
+  // Upload the 1x page first so the view is covered (non-bare), then zoom in so sharp tiles upload in strips.
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
+  upload_waiting(&gpu, &mut canvas, &v0);
+  let v1 = view((200, 200), 4.0, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v1);
+  // 40 KiB upload budget -> moving frame budget is 20 KiB, PDF strip is 5 KiB, leaving ~15 KiB < 21_844 B image.
+  canvas.set_upload_budget(40 * 1024);
+  let images = canvas.take_image_requests();
+  assert!(!images.is_empty());
+  let img_req = images[0];
+  let decoded =
+    oxnote_canvas::decode_image(store.get(&img_req.key.hash).unwrap(), img_req.key.max_side, false).unwrap();
+  assert!(decoded.bytes() > 20 * 1024, "decoded image {} B", decoded.bytes());
+  canvas.set_image(img_req.key, decoded);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
+  // Moving frame: uploads a ~5 KiB PDF strip; the 21_844 B image must NOT upload in the same frame.
+  let v2 = view((200, 200), 4.0, Point::new(0.0, 10.0));
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v2);
+  let stats = canvas.frame_stats();
+  assert!(
+    stats.pdf_upload_bytes > 0 && stats.pdf_upload_bytes < 20 * 1024,
+    "{stats:?}"
+  );
+  assert_eq!(
+    stats.image_upload_bytes, 0,
+    "image overshot remaining budget after {} B PDF upload: {stats:?}",
+    stats.pdf_upload_bytes
+  );
+  let tiles_left = canvas.pdf_uploads_waiting();
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v2);
+  let stats = canvas.frame_stats();
+  assert!(stats.image_upload_bytes > 0 && stats.pdf_upload_bytes == 0, "{stats:?}");
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v2);
+  assert!(
+    tiles_left > 0 && canvas.frame_stats().pdf_upload_bytes > 0,
+    "the tiles go on"
+  );
+}
+
+/// While zooming, an image near the view is loaded if there is nothing of it to show, and not at every size passed.
+#[test]
+fn zooming_loads_a_near_image_once() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let picture = image::RgbaImage::from_fn(640, 640, |x, y| image::Rgba([(x / 3) as u8, (y / 3) as u8, 0, 255]));
+  let asset = put_png(&mut nb, &mut store, &picture);
+  let p = page(vec![image_block(10.0, 380.0, asset, Size::new(360.0, 360.0))]);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let mut v = view((500, 500), 1.0, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let near = |canvas: &mut Canvas| -> Vec<_> {
+    let requests = canvas.take_image_requests();
+    requests.into_iter().filter(|r| r.priority == 3).collect()
+  };
+  assert!(!near(&mut canvas).is_empty());
+  v.zoom_at(1.05, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let asked = near(&mut canvas);
+  assert!(!asked.is_empty(), "nothing of it could be shown");
+  for r in &asked {
+    let image = oxnote_canvas::decode_image(store.get(&r.key.hash).unwrap(), r.key.max_side, false).unwrap();
+    canvas.set_image(r.key, image);
+  }
+  render_to_rgba(d, q, &mut canvas, &v);
+  v.zoom_at(1.35, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(near(&mut canvas), [], "another size of it can wait");
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(!near(&mut canvas).is_empty(), "the zoom ended");
 }

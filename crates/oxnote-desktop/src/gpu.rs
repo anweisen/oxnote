@@ -107,8 +107,8 @@ mod tests {
         return;
       };
       let grown = report.total_reserved_bytes.saturating_sub(reserved) >> 20;
-      // a block for the tile and one for its upload
-      assert!(grown <= 96, "tile {n} took {grown} MiB at once");
+      // a 16 MiB block for the tile and one for its upload
+      assert!(grown <= 32, "tile {n} took {grown} MiB at once");
       reserved = report.total_reserved_bytes;
     }
   }

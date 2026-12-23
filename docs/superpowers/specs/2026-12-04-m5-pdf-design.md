@@ -193,33 +193,43 @@ depend on hayro: it asks the host for tiles and the host renders them with `oxno
   the block's z-order and annotations anchored to the page draw above them. Blocks of hidden pages
   (`Notebook::is_pdf_page_removed`) and every block anchored to them, directly or through other blocks, are skipped.
 - Per frame (`Canvas::render`): scale bucket = next power of two of the view's pixels per point, clamped to 1/4x..8x;
-  tiles of 1024 x 1024 px (`TILE_PX`; 512 until M19-3, but every tile interprets the whole page, so a page at 4 px/pt
-  took 1.4 to 2 times as long) that intersect the view. Key: `PdfTileKey (asset, source index, pixels per PDF point,
-  tile x, tile y)`, so the same PDF page shown at two sizes gets separate tiles.
+  tiles of 1024 x 1024 px on desktop and 512 x 512 px on web (`TILE_PX`; 512 everywhere until M19-3, but every tile
+  interprets the whole page, so on desktop a page at 4 px/pt took 1.4 to 2 times as long, whereas on web the main
+  thread copies tiles and smaller tiles have less outside the view) that intersect the view. Key: `PdfTileKey (asset,
+  source index, pixels per PDF point, tile x, tile y)`, so the same PDF page shown at two sizes gets separate tiles.
 - While tiles are missing (M19-4): the sharpest tiles at hand are drawn in their place, from the nearest sharper bucket,
   then from coarser ones. They count as drawn, so they are not evicted, and what is on screen never gets less sharp than
   before unless the new zoom needs no more.
 - What to load (M19-3, `schedule.rs`): pages within about 4 s of the view, by its speed and direction, are kept whole
   at 1 px/pt (readable; rendering takes as long as the 1/4x thumbnail it replaces). Order: nothing drawn yet, pages
-  about to come into view, the view not sharp, then sharp tiles ahead (0.75 s, at most 2 views), nearest first.
+  about to come into view, the view not sharp, then sharp tiles ahead (0.75 s, at most 2 views), nearest first. At rest,
+  when the sharp tiles in view cost at most 35 ms (`SOON_MS`), they go before the whole-page stand-in.
 - Host loop: `canvas.take_missing()` after a frame lists everything still missing, and the list replaces the host's
   `WorkQueue`: what is no longer near is dropped before it starts, and the queue never holds more than one frame
   needs. Render each request with `PdfFile::render_each` (one cache per worker) off the UI thread and return it with
-  `canvas.set_pdf_tile(key, (w, h), rgba)` or `canvas.pdf_tile_failed(key)`, then redraw. Uploads are spread over
-  frames (`set_upload_budget`, 8 MiB for tiles and images together; half while the view moves, unless 16 MiB wait).
-  Failed tiles are never asked for again.
+  `canvas.set_staged_pdf_tile(key, tile)` (desktop workers via `TileStager`), `canvas.set_pdf_tile(key, (w, h), rgba)`,
+  `canvas.set_pdf_tile_rows(key, (w, h), writer)` (WebGL), or `canvas.pdf_tile_failed(key)`, then redraw. Unstaged
+  uploads share `set_upload_budget` (8 MiB at rest, 1 MiB row strips while the view moves or a stroke, lasso or drag is
+  active; staged tiles copy on the GPU up to 4 MiB per frame, or 8 MiB when 16 MiB wait). An image that does not fit
+  beside a frame's tiles goes up alone in the next one. Failed tiles are never asked for again.
 - Input frames: a frame drawn without `begin_frame` in which only the wet ink or the hovering tip changed (Windows
   draws them from the pointer message) uploads nothing, scans no list and draws the tiles of the frame before.
-- Desktop: one tile thread per two hardware threads, 1 to 6, below the UI thread's priority (Windows, Linux), several
-  in one PDF, each tile delivered by itself. They pause while 16 MiB of finished tiles wait for their upload, and end
-  with their font and glyph caches after 2 s without work. Web: one worker with a tile to render and the next one, at
-  most 4 tiles in memory, or inline in strips of 256 rows.
+- Desktop: one tile thread per two hardware threads, 1 to 6, below the UI thread's priority (Windows, Linux; a new
+  thread on macOS has it already), several in one PDF, each tile delivered by itself. Workers stage tiles into GPU
+  memory through `TileStager` and a `Spare` pool of evicted textures and staging buffers, 16 MiB each (GPU memory comes
+  in blocks of 16 MiB, and workers submit the copy for newly allocated textures). They pause while 16 MiB of finished
+  tiles wait for their upload, and end with their font and glyph caches after 2 s without work. Web: one worker
+  capped by tiles/time (2 tiles or 16 ms) and 13 MiB on their way, uploading rows directly from JS via `ImageData` on
+  WebGL, or inline in strips of 256 rows.
 - Textures: an LRU with a byte budget (`pdf_cache_bytes` reports usage); after each frame the least recently drawn
   tiles beyond the budget are dropped, tiles drawn in that frame never are. The budget is 12 times the view's pixels,
-  48 to 256 MiB (`budget_for`): tiles have up to four times the view's pixels, so that is the view, as much again
-  ahead, and a third for whole pages. A page switch keeps 24 MiB, whole pages last to go. After 5 s without scrolling
-  `rest` keeps the view, what is near it and 16 MiB of whole pages. Another notebook frees everything
-  (`clear_notebook`).
+  at least 48 MiB (`budget_for`): tiles have up to four times the view's pixels, so that is the view, as much again
+  ahead, and a third for whole pages. Beside that the budget has 48 MiB (`VISITED_BUDGET`, at most half) for tiles last
+  seen in view, which loading ahead does not push out; the two are 96 to 256 MiB together, and nothing is kept above it
+  but the view itself. A page switch keeps 24 MiB, whole pages last to go. After 5 s without scrolling `rest` keeps the
+  view, what is near it, tiles last seen up to 48 MiB with those (`REST_BUDGET`, what was always held before M19-3) and
+  16 MiB of whole pages, and frees the staging pool. Another notebook frees everything (`clear_notebook`), and what
+  workers of the old one still finish is not kept.
 - Tests: GPU-free tile math and cache tests (`src/pdf.rs`); golden `pdf_tiles` on llvmpipe renders a generated
   PDF in a scaled block, checks that the first frame shows the placeholder and asks for exactly the tile and
   the page, that an anchored annotation draws above the tile, that a hidden page and its annotation draw nothing

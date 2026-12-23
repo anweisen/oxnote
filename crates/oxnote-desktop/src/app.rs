@@ -719,7 +719,9 @@ impl Viewer {
   fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let (mut missing, mut loading, mut waiting, mut uploaded) = (None, false, 0, 0);
     self.host.with_canvas(&mut |device, queue, canvas| {
-      self.pdf_tiles.set_stager(canvas.tile_stager(device, queue));
+      if !self.pdf_tiles.has_stager() {
+        self.pdf_tiles.set_stager(canvas.tile_stager(device, queue));
+      }
       missing = canvas.take_missing();
       loading = canvas.is_loading();
       waiting = canvas.pdf_upload_bytes_waiting();

@@ -24,6 +24,7 @@ pub struct StagedTile {
   /// `None`: the worker submitted the copy already.
   buffer: Option<wgpu::Buffer>,
   bytes_per_row: u32,
+  generation: u64,
 }
 
 /// Textures and staging buffers kept for the next tiles, each up to this.
@@ -39,6 +40,10 @@ struct Pool {
   textures: Vec<wgpu::Texture>,
   /// Mapped.
   buffers: Vec<wgpu::Buffer>,
+  /// Counts [`Spare::clear`]: a buffer in use then is not kept when the GPU is done with it.
+  generation: u64,
+  /// Of a closed notebook: keeps nothing any more.
+  closed: bool,
 }
 
 fn texture_bytes(t: &wgpu::Texture) -> u64 {
@@ -58,12 +63,20 @@ impl Spare {
     self.0.lock().unwrap_or_else(|e| e.into_inner())
   }
 
+  fn state(&self) -> (bool, u64) {
+    let pool = self.pool();
+    (pool.closed, pool.generation)
+  }
+
   pub fn put(&self, texture: wgpu::Texture) {
     keep(&mut self.pool().textures, texture, texture_bytes);
   }
 
-  fn put_buffer(&self, buffer: wgpu::Buffer) {
-    keep(&mut self.pool().buffers, buffer, |b| b.size());
+  fn put_buffer(&self, buffer: wgpu::Buffer, generation: u64) {
+    let mut pool = self.pool();
+    if !pool.closed && pool.generation == generation {
+      keep(&mut pool.buffers, buffer, |b| b.size());
+    }
   }
 
   /// A texture for a tile of `size` pixels, and whether it is a new one; what it shows is undefined.
@@ -98,7 +111,15 @@ impl Spare {
   }
 
   pub fn clear(&self) {
-    *self.pool() = Pool::default();
+    let mut pool = self.pool();
+    pool.textures.clear();
+    pool.buffers.clear();
+    pool.generation += 1;
+  }
+
+  pub fn close(&self) {
+    self.clear();
+    self.pool().closed = true;
   }
 
   pub fn bytes(&self) -> (u64, u64) {
@@ -132,6 +153,10 @@ impl TileStager {
 
   /// `rgba` are premultiplied RGBA8 rows of `size` pixels. `None` if they are not or the GPU has no memory left.
   pub fn stage(&self, size: (u32, u32), rgba: &[u8]) -> Option<StagedTile> {
+    let (closed, generation) = self.spare.state();
+    if closed {
+      return None;
+    }
     let row = 4 * size.0 as usize;
     if row == 0 || size.1 == 0 || rgba.len() != row * size.1 as usize {
       return None;
@@ -158,6 +183,7 @@ impl TileStager {
       texture,
       buffer: Some(buffer),
       bytes_per_row,
+      generation,
     };
     if new {
       // may be the first use of new GPU memory, which is slow; other copies cost a frame less than sharing the queue
@@ -201,9 +227,10 @@ impl StagedTile {
     let Some(buffer) = self.buffer.take() else { return };
     let spare = spare.clone();
     let kept = buffer.clone();
+    let generation = self.generation;
     buffer.slice(..).map_async(wgpu::MapMode::Write, move |r| {
       if r.is_ok() {
-        spare.put_buffer(kept);
+        spare.put_buffer(kept, generation);
       }
     });
   }
@@ -232,33 +259,23 @@ fn tile_texture(device: &wgpu::Device, format: wgpu::TextureFormat, size: (u32, 
   })
 }
 
-/// Writes `rows` of a tile of `size` pixels.
-pub(crate) fn write_rows(
-  queue: &wgpu::Queue,
-  texture: &wgpu::Texture,
-  size: (u32, u32),
-  rgba: &[u8],
-  rows: Range<u32>,
-) {
-  let row = 4 * size.0 as usize;
+/// Writes RGBA8 rows of `width` pixels into a tile, from row `first` on.
+pub fn write_rows(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, first: u32, rgba: &[u8]) {
+  let row = 4 * width;
   queue.write_texture(
     wgpu::TexelCopyTextureInfo {
-      origin: wgpu::Origin3d {
-        x: 0,
-        y: rows.start,
-        z: 0,
-      },
+      origin: wgpu::Origin3d { x: 0, y: first, z: 0 },
       ..texture.as_image_copy()
     },
-    &rgba[rows.start as usize * row..rows.end as usize * row],
+    rgba,
     wgpu::TexelCopyBufferLayout {
       offset: 0,
-      bytes_per_row: Some(row as u32),
+      bytes_per_row: Some(row),
       rows_per_image: None,
     },
     wgpu::Extent3d {
-      width: size.0,
-      height: rows.len() as u32,
+      width,
+      height: (rgba.len() / row as usize) as u32,
       depth_or_array_layers: 1,
     },
   );

@@ -29,7 +29,8 @@ fn worker_count(threads: usize) -> usize {
   (threads / 2).clamp(1, 6)
 }
 
-/// Lets the UI thread go first where all cores are busy.
+/// Lets the UI thread go first where all cores are busy. On macOS it does already: a new thread has the default QoS
+/// class, below the main thread's, and a lower one would move it to the slow cores.
 #[allow(unsafe_code, reason = "no thread priorities in std")]
 fn yield_to_ui() {
   #[cfg(windows)]
@@ -301,6 +302,7 @@ impl Shared {
 pub struct PdfTiles {
   shared: Arc<Shared>,
   max_workers: usize,
+  staged: bool,
 }
 
 impl Default for PdfTiles {
@@ -330,6 +332,7 @@ impl PdfTiles {
     Self {
       shared: Arc::default(),
       max_workers,
+      staged: false,
     }
   }
 
@@ -337,9 +340,14 @@ impl PdfTiles {
     self.shared.files.clone()
   }
 
+  pub fn has_stager(&self) -> bool {
+    self.staged
+  }
+
   /// The GPU the tiles are for: from now on the workers put them into its memory.
-  pub fn set_stager(&self, stager: TileStager) {
+  pub fn set_stager(&mut self, stager: TileStager) {
     lock(&self.shared.state).stager = Some(stager);
+    self.staged = true;
   }
 
   /// Renders `requests`, most urgent first, instead of what still waits. `hash` gives the content hash of a PDF, from

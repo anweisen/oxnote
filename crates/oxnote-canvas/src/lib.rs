@@ -130,6 +130,8 @@ pub struct Canvas {
   lifted_current: HashMap<(BlockId, StrokeId), LiftedShapes>,
   /// Image bytes uploaded per frame, see [`Canvas::set_upload_budget`].
   upload_budget: u64,
+  /// An image in view did not fit beside the PDF tiles of the last frame: the next one uploads it and no tiles.
+  image_held: bool,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
   /// Decoded images `set_page` prepared lately.
@@ -241,6 +243,7 @@ impl Canvas {
       lifted_current: HashMap::new(),
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
+      image_held: false,
       images: ImageCpuCache::default(),
       image_requests: Vec::new(),
       missing_listed: false,
@@ -344,7 +347,7 @@ impl Canvas {
   pub fn clear_notebook(&mut self) {
     self.clear_page();
     self.renderer.pdf_tiles.clear();
-    self.renderer.drop_spare();
+    self.renderer.reset_spare();
     self.renderer.image_gpu.clear();
     self.renderer.pending_image_uploads.clear();
     self.image_requests.clear();
@@ -369,13 +372,12 @@ impl Canvas {
   /// The view has not moved for some seconds: frees the PDF tiles loaded ahead of it that are not near it now.
   pub fn rest(&mut self) {
     self.speed.rest();
-    let (Some(plan), Some(scene)) = (&self.plan, &self.scene) else {
-      return;
-    };
-    self
-      .renderer
-      .pdf_tiles
-      .rest(&scene.pdf, plan.view.px_per_pt(), plan.visible);
+    if let (Some(plan), Some(scene)) = (&self.plan, &self.scene) {
+      self
+        .renderer
+        .pdf_tiles
+        .rest(&scene.pdf, plan.view.px_per_pt(), plan.visible);
+    }
     self.renderer.drop_spare();
   }
 
@@ -924,7 +926,11 @@ impl Canvas {
     let slots = self.scene.as_ref().map_or(&[][..], |s| &s.pdf);
     let k = view.px_per_pt();
     self.renderer.pdf_tiles.budget = self.pdf_budget.unwrap_or_else(|| pdf::budget_for(view.size_px));
-    let uploads = self.renderer.pdf_tiles.take_uploads(slots, k, &motion, limits);
+    let uploads = if std::mem::take(&mut self.image_held) {
+      Vec::new()
+    } else {
+      self.renderer.pdf_tiles.take_uploads(slots, k, &motion, limits)
+    };
     let sent = uploads.iter().map(|u| u.bytes()).sum();
     for upload in uploads {
       self.renderer.upload_tile(device, queue, upload);
@@ -979,13 +985,8 @@ impl Canvas {
     pdf_bytes: u64,
     budget: u64,
   ) -> Vec<Option<ImageKey>> {
-    self.rank_delivered_images(motion);
-    let budget = match pdf_bytes {
-      // one goes up however large it is, or it never would
-      0 => budget.max(1),
-      sent => budget.saturating_sub(sent),
-    };
-    self.renderer.upload_delivered(device, queue, budget);
+    let in_view = self.rank_delivered_images(motion);
+    self.image_held = self.renderer.upload_delivered(device, queue, budget, pdf_bytes) && in_view;
     self.image_requests.clear();
     let arrived: HashSet<ImageKey> = self.renderer.pending_image_uploads.iter().map(|(k, _)| *k).collect();
     let gpu = &mut self.renderer.image_gpu;
@@ -1052,6 +1053,8 @@ impl Canvas {
       room -= cost;
       match resident {
         Some(r) => gpu.keep(&r),
+        // the next frames may need another size: only what would show nothing is loaded
+        None if motion.zooming() && gpu.best(&q.hash, side, false).is_some() => {}
         None => wanted.push((3, eta, key(q, side), q.asset)),
       }
     }
@@ -1072,11 +1075,12 @@ impl Canvas {
     draws
   }
 
-  /// Puts the images handed in that are seen soonest first and drops those no longer near the view.
-  fn rank_delivered_images(&mut self, motion: &Motion) {
+  /// Puts the images handed in that are seen soonest first and drops those no longer near the view. Returns whether
+  /// the first is in view.
+  fn rank_delivered_images(&mut self, motion: &Motion) -> bool {
     let waiting = &mut self.renderer.pending_image_uploads;
     if waiting.is_empty() {
-      return;
+      return false;
     }
     let reach = motion.reach(2.0 * IMAGES_AHEAD_SECS, IMAGES_AHEAD_VIEWPORTS);
     let mut due: HashMap<ContentHash, f32> = HashMap::new();
@@ -1090,6 +1094,7 @@ impl Canvas {
     waiting
       .make_contiguous()
       .sort_by(|(a, _), (b, _)| due[&a.hash].total_cmp(&due[&b.hash]));
+    waiting.front().is_some_and(|(key, _)| due[&key.hash] <= 0.0)
   }
 
   /// PDF tiles the last `render` was missing in view or near it, most urgent first. Render each with the host's PDF

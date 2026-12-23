@@ -23,14 +23,18 @@ pub const MAX_BUCKET: i32 = 3;
 /// Whole pages are kept ready at this scale (1 px per point, 2 MB for A4), larger ones at the scale that fits a tile.
 pub const PAGE_BUCKET: i32 = 0;
 /// Bounds of [`budget_for`].
-pub const MIN_BUDGET: u64 = 48 * 1024 * 1024;
+pub const MIN_BUDGET: u64 = MIN_AHEAD + VISITED_BUDGET;
 pub const MAX_BUDGET: u64 = 256 * 1024 * 1024;
+/// The least [`budget_for`] leaves for the view and what is loaded ahead of it.
+const MIN_AHEAD: u64 = 48 * 1024 * 1024;
+/// The part of the budget, at most half, that loading ahead leaves to tiles that were in view, last seen first: going
+/// back to a place just left shows it at once.
+pub const VISITED_BUDGET: u64 = 48 * 1024 * 1024;
 /// PDF tiles kept when another page is shown: enough for the whole pages and the view just left so flipping back is
 /// instant; sharp tiles go first when above it.
 pub const PAGE_SWITCH_BUDGET: u64 = 24 * 1024 * 1024;
-/// Tiles that were in view stay up to this much beside the budget, also once the view rests, last seen first: loading
-/// ahead never makes a place just left come back slower.
-pub const VISITED_BUDGET: u64 = 48 * 1024 * 1024;
+/// Once the view rests, tiles that were in view fill up what it keeps to this.
+const REST_BUDGET: u64 = 48 * 1024 * 1024;
 /// Whole pages kept outside the view once it rests.
 const REST_PAGES_BUDGET: u64 = 16 * 1024 * 1024;
 
@@ -54,12 +58,12 @@ const SHARP_VIEWPORTS: f32 = 2.0;
 /// [`PdfTileRequest::urgency`] of tiles loaded ahead with time to spare.
 pub const NEAR: u8 = 3;
 
-/// Texture memory for the PDF tiles of a view of `size_px`, before the least recently drawn are evicted. Tiles have up
-/// to four times the view's pixels (their scale is a power of two), so this is the view, as much again ahead of it and
-/// [`PAGES_SHARE`] for whole pages.
+/// Texture memory for all PDF tiles of a view of `size_px`, before the least recently drawn are evicted. Tiles have up to
+/// four times the view's pixels (their scale is a power of two), so this is the view, as much again ahead of it and
+/// [`PAGES_SHARE`] for whole pages, and beside them [`VISITED_BUDGET`].
 pub fn budget_for(size_px: (u32, u32)) -> u64 {
   let view = u64::from(size_px.0) * u64::from(size_px.1) * 4;
-  (12 * view).clamp(MIN_BUDGET, MAX_BUDGET)
+  ((12 * view).max(MIN_AHEAD) + VISITED_BUDGET).min(MAX_BUDGET)
 }
 
 /// Identifies one rendered tile: page `index` of PDF `asset` at `scale` (pixels per PDF point), tile column `tx` and
@@ -494,7 +498,8 @@ impl<T> TileCache<T> {
       stand_ins.iter_mut().for_each(|(r, _)| r.urgency = NEAR);
     }
     wanted.append(&mut stand_ins);
-    let for_pages = self.budget / PAGES_SHARE;
+    let ahead = self.budget - self.visited_budget();
+    let for_pages = ahead / PAGES_SHARE;
     let mut used = self.kept + wanted.iter().map(|(r, _)| estimated_bytes(r)).sum::<u64>();
     let mut pages = 0;
     let urgent = |n: &Near| n.page && n.eta < URGENT_SECS;
@@ -511,7 +516,7 @@ impl<T> TileCache<T> {
         .map_or_else(|| estimated_bytes(&n.request), |t| t.bytes);
       let (part, limit) = match n.page {
         true => (&mut pages, for_pages),
-        false => (&mut used, self.budget - for_pages),
+        false => (&mut used, ahead - for_pages),
       };
       if *part + bytes > limit {
         continue;
@@ -730,8 +735,12 @@ impl<T> TileCache<T> {
     }
   }
 
-  /// The tiles seen last that this frame does not keep, up to [`VISITED_BUDGET`] or the budget if that is less.
-  fn visited(&self) -> HashMap<PdfTileKey, u64> {
+  fn visited_budget(&self) -> u64 {
+    VISITED_BUDGET.min(self.budget / 2)
+  }
+
+  /// The tiles seen last that this frame does not keep, up to `limit` bytes.
+  fn visited(&self, limit: u64) -> HashSet<PdfTileKey> {
     let mut seen: Vec<(u64, PdfTileKey, u64)> = self
       .tiles
       .iter()
@@ -739,53 +748,57 @@ impl<T> TileCache<T> {
       .map(|(k, t)| (t.seen, *k, t.bytes))
       .collect();
     seen.sort_by_key(|(frame, _, _)| std::cmp::Reverse(*frame));
-    let mut room = VISITED_BUDGET.min(self.budget);
+    let mut room = limit;
     seen
       .into_iter()
       .map_while(|(_, k, bytes)| {
         room = room.checked_sub(bytes)?;
-        Some((k, bytes))
+        Some(k)
       })
       .collect()
   }
 
-  /// Drop least recently drawn tiles until the cache fits its budget; tiles this frame keeps stay.
+  /// Drop tiles until the cache fits its budget, least recently drawn first and those seen last at the end; tiles this
+  /// frame keeps stay.
   pub fn evict(&mut self) {
     if self.bytes <= self.budget {
       return;
     }
-    let visited = self.visited();
-    let room = self.budget + visited.values().sum::<u64>();
-    let mut old: Vec<(u64, PdfTileKey)> = self
+    let visited = self.visited(self.visited_budget());
+    let mut old: Vec<(bool, u64, PdfTileKey)> = self
       .tiles
       .iter()
-      .filter(|(k, t)| t.last_frame < self.frame && !visited.contains_key(k))
-      .map(|(k, t)| (t.last_frame, *k))
+      .filter(|(_, t)| t.last_frame < self.frame)
+      .map(|(k, t)| match visited.contains(k) {
+        true => (true, t.seen, *k),
+        false => (false, t.last_frame, *k),
+      })
       .collect();
-    old.sort_by_key(|(f, _)| *f);
-    for (_, k) in old {
-      if self.bytes <= room {
+    old.sort_by_key(|(visited, frame, _)| (*visited, *frame));
+    for (_, _, k) in old {
+      if self.bytes <= self.budget {
         break;
       }
       self.remove(&k);
     }
   }
 
-  /// The view rests: keeps what is in view and near it, and whole pages within [`REST_PAGES_BUDGET`].
+  /// The view rests: keeps what is in view and near it, with what was seen last up to [`REST_BUDGET`], and whole pages
+  /// within [`REST_PAGES_BUDGET`].
   pub fn rest(&mut self, slots: &[PdfSlot], px_per_pt: f32, visible: Rect) {
     self.frame(slots, px_per_pt, &Motion::new(visible, oxnote_core::Point::ZERO));
     self.requests.clear();
-    let visited = self.visited();
+    let visited = self.visited(REST_BUDGET.min(self.budget).saturating_sub(self.kept));
     let mut other: Vec<(bool, u64, PdfTileKey)> = self
       .tiles
       .iter()
-      .filter(|(k, t)| t.last_frame < self.frame && !visited.contains_key(k))
+      .filter(|(k, t)| t.last_frame < self.frame && !visited.contains(k))
       .map(|(k, t)| (k.is_page(), t.last_frame, *k))
       .collect();
     other.sort_by_key(|(page, frame, _)| (*page, *frame));
     let mut bytes: u64 = other.iter().map(|(_, _, k)| self.tiles[k].bytes).sum();
     for (page, _, k) in other {
-      if page && bytes <= REST_PAGES_BUDGET {
+      if page && bytes <= REST_PAGES_BUDGET && self.bytes <= self.budget {
         break;
       }
       bytes -= self.tiles[&k].bytes;
@@ -905,10 +918,11 @@ mod tests {
 
   #[test]
   fn defaults_are_reviewed() {
-    assert_eq!((MIN_BUDGET, MAX_BUDGET), (48 * 1024 * 1024, 256 * 1024 * 1024));
+    assert_eq!((MIN_BUDGET, MAX_BUDGET), (96 * 1024 * 1024, 256 * 1024 * 1024));
+    assert_eq!((VISITED_BUDGET, REST_BUDGET), (48 * 1024 * 1024, 48 * 1024 * 1024));
     assert_eq!(PAGE_SWITCH_BUDGET, 24 * 1024 * 1024);
     assert_eq!(budget_for((1280, 720)), MIN_BUDGET);
-    assert_eq!(budget_for((1920, 1080)), 12 * 1920 * 1080 * 4);
+    assert_eq!(budget_for((1920, 1080)), 12 * 1920 * 1080 * 4 + VISITED_BUDGET);
     assert_eq!(budget_for((5120, 2880)), MAX_BUDGET);
   }
 
@@ -961,7 +975,7 @@ mod tests {
     cache.rest(&slots, 4.0, visible(29));
     let after = cache.bytes();
     assert!(
-      before > 150 << 20 && after < (64 << 20) + VISITED_BUDGET,
+      before > 100 << 20 && after <= 64 << 20,
       "{} -> {} MiB",
       before >> 20,
       after >> 20
@@ -1191,8 +1205,12 @@ mod tests {
   fn a_place_just_left_stays_while_loading_ahead() {
     let slots: Vec<_> = (0..60).map(|i| a4(0.0, 850.0 * i as f32)).collect();
     let visible = |y: f32| Rect::new(0.0, y, 595.0, 500.0);
-    for rest in [false, true] {
-      let mut cache = TileCache::<()>::default();
+    // the smaller budget is filled by what is loaded ahead
+    for (budget, rest) in [MIN_BUDGET, 48 << 20].into_iter().flat_map(|b| [(b, false), (b, true)]) {
+      let mut cache = TileCache::<()> {
+        budget,
+        ..Default::default()
+      };
       let start = {
         cache.frame(&slots, 2.0, &still(visible(0.0)));
         fulfill(&mut cache);
@@ -1208,8 +1226,40 @@ mod tests {
         cache.rest(&slots, 2.0, visible(1800.0));
       }
       let back = cache.frame(&slots, 2.0, &still(visible(0.0)));
-      assert_eq!(back, start, "rest: {rest}");
-      assert!(cache.bytes() <= cache.budget + VISITED_BUDGET);
+      assert_eq!(back, start, "{} MiB, rest: {rest}", budget >> 20);
+    }
+  }
+
+  /// The budget is all there is: what was seen is a part of it, whatever the view, and also when it gets smaller. The
+  /// tiles of the view (16 MiB here) stay in any case.
+  #[test]
+  fn seen_tiles_are_within_the_budget() {
+    let slots: Vec<_> = (0..60).map(|i| a4(0.0, 850.0 * i as f32)).collect();
+    let visible = |i: usize| Rect::new(0.0, 60.0 * i as f32, 595.0, 500.0);
+    let mib = 1024 * 1024;
+    for budget in [40 * mib, budget_for((1280, 720)), MAX_BUDGET] {
+      let mut cache = TileCache::<()> {
+        budget,
+        ..Default::default()
+      };
+      let mut most = 0;
+      for i in 0..300 {
+        let motion = Motion::new(visible(i), oxnote_core::Point::new(0.0, 3600.0));
+        cache.frame(&slots, 2.0, &motion);
+        fulfill(&mut cache);
+        cache.evict();
+        most = most.max(cache.bytes());
+      }
+      assert!(
+        most <= budget && most > budget / 4 * 3,
+        "{} of {} MiB",
+        most / mib,
+        budget / mib
+      );
+      cache.budget = 32 * mib;
+      cache.frame(&slots, 2.0, &still(visible(299)));
+      cache.evict();
+      assert!(cache.bytes() <= cache.budget, "{} MiB of 32", cache.bytes() / mib);
     }
   }
 
