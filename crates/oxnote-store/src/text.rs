@@ -27,8 +27,13 @@ use yrs::{Any, ClientID, Doc, Options, Out, ReadTxn, StateVector, Text, TextRef,
 
 use crate::state::BlockState;
 
+#[allow(dead_code, reason = "used once the documents have this format")]
+mod marked;
 mod reading;
 mod writer;
+
+#[cfg(feature = "fuzzing")]
+pub use marked::fuzz_marked_text;
 
 use reading::Journal;
 use writer::TextWriter;
@@ -681,6 +686,10 @@ pub struct SavedTextDocs {
 fn chars(chunks: &[Chunk]) -> impl DoubleEndedIterator<Item = (char, &Chunk)> {
   chunks.iter().flat_map(|c| c.text.chars().map(move |ch| (ch, c)))
 }
+
+#[cfg(test)]
+#[allow(dead_code, reason = "used once the documents have this format")]
+mod testing;
 
 #[cfg(test)]
 mod tests {

@@ -48,6 +48,8 @@ pub use store::{
   DEFAULT_PAGE_CACHE_BYTES, DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, FailedAppend, SNAPSHOT_FORMAT, SeqSet, Store,
   StoreError, Warning, asset_path, notebook_id_in,
 };
+#[cfg(feature = "fuzzing")]
+pub use text::fuzz_marked_text;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use store::{SavedSnapshot, SnapshotJob};

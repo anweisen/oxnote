@@ -39,6 +39,8 @@ jobs:
             seeds: "*.samples"
           - target: pdf_open
             seeds: "*.pdf"
+          # its seeds are in fuzz/regressions, with the inputs that crashed it
+          - target: marked_text
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # rust-toolchain.toml pins stable; cargo-fuzz needs nightly, so the fuzz step uses `+nightly`

@@ -70,3 +70,10 @@ path = "fuzz_targets/pdf_open.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "marked_text"
+path = "fuzz_targets/marked_text.rs"
+test = false
+doc = false
+bench = false
