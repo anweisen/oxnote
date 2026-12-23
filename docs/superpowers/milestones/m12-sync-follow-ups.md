@@ -183,6 +183,12 @@ Status: all three points done, in review (from the re-review of M12-7, 2026-12-2
   is not as it left it. The ids are now made different when a block is written, so the log holds them and all devices
   have the same. No new snapshot format, as replay is as before; blocks written before keep the old behaviour (the
   importer has always given each paragraph its own id).
+- **Open, found on the way (older than M12-8): an own edit can bring in an update that waits.** Seed 2616 of the test
+  `edits_with_a_kept_writer_are_what_the_log_says` (it needs `OXNOTE_TEXT_ROUNDS` over 2616, CI does 24): a paragraph is
+  moved while the document has an update that waits, and gets the level 1 that nobody typed there. Likely cause, not
+  proven: a store keeps its Yrs client id when a block is replaced as a whole, so its new characters get the numbers
+  of old ones, and an update of another device for the old text finds its place in the new one. A client id for each
+  generation of a block would prevent it.
 
 Expected: once all segments are there, an open notebook shows the same text as a reopened one, whatever the order in
 which they came; no update stays half applied. Random store tests with segments out of order show it.
