@@ -10,8 +10,8 @@ use yrs::{Any, Doc, ReadTxn, StateVector, Text, Transact, Update};
 
 use super::marked::{self, Piece};
 use super::{
-  ChangedText, Saved, TEXT, TextDoc, TextDocs, changed_ranges, id_of, mergeable, new_doc, new_version, put_pieces,
-  random_client, read, unique_ids,
+  ChangedText, Saved, TEXT, TextDoc, TextDocs, changed_ranges, clock, id_of, mergeable, new_doc, new_version,
+  put_pieces, random_client, read, unique_ids,
 };
 use crate::state::BlockState;
 
@@ -92,14 +92,14 @@ impl TextWriter {
     let (stored, base) = match docs.docs.get(&block) {
       Some(d) => (Arc::clone(d), None),
       None => {
-        let generation = docs.generations.get(&block).copied().unwrap_or(0);
-        let doc = Arc::new(TextDoc::base(block, generation, old)?);
+        let id = docs.id(block).unwrap_or_default();
+        let doc = Arc::new(TextDoc::base(block, id, old)?);
         (Arc::clone(&doc), Some(doc))
       }
     };
     #[cfg(test)]
     super::tests::count(|c| c.flattened += old.items.len());
-    let loaded = TextDoc::load(stored.saved(), stored.generation, stored.tail, new_doc(client))?;
+    let loaded = TextDoc::load(stored.saved(), stored.tail, new_doc(client))?;
     let raw = loaded.raw();
     if !loaded.is_plain(&raw) {
       return None;
@@ -302,6 +302,14 @@ impl WriterSlot {
     }
   }
 
+  /// How many numbers the client of the last edit has used with it.
+  pub(crate) fn clock(&self) -> u32 {
+    match self {
+      WriterSlot::Ready(w) => clock(&w.doc, w.client),
+      _ => 0,
+    }
+  }
+
   /// Makes the writer for the next edit of a long text ahead, on another thread.
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn prepare(&mut self, docs: &TextDocs, block: &Arc<BlockState>, client: u64) {
@@ -423,7 +431,6 @@ impl TextDocs {
     };
     let first = w.base.is_some();
     if let Some(base) = w.base.take() {
-      self.generations.entry(w.block).or_insert(base.generation);
       self.docs.insert(w.block, base);
     }
     if let Some(as_read) = w.as_read.take() {
@@ -454,7 +461,7 @@ impl TextDocs {
         state,
         updates: Vec::new(),
       };
-      if let Some(whole) = TextDoc::load(whole, doc.generation, doc.tail, new_doc(random_client())) {
+      if let Some(whole) = TextDoc::load(whole, doc.tail, new_doc(random_client())) {
         *doc = whole;
       }
     }

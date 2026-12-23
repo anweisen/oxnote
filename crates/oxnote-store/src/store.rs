@@ -26,17 +26,17 @@ use crate::segment::{device_of, folder_device, original_of, parse_segment, segme
 use crate::state::{BlockState, MetaState, PageData, State};
 use crate::status::clash_text;
 use crate::storage::{FileStat, MemoryStorage, Storage};
-use crate::text::{TextBase, random_client};
+use crate::text::{TextBase, TextId, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
-/// format, M12-7).
-pub const FOLDER_FORMAT: u32 = 3;
+/// format, M12-7; 4: updates name their text, M12-9).
+pub const FOLDER_FORMAT: u32 = 4;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
-/// text documents, M12-7).
-pub const SNAPSHOT_FORMAT: u32 = 9;
+/// text documents, M12-7; 10: ids of texts, M12-9).
+pub const SNAPSHOT_FORMAT: u32 = 10;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -467,10 +467,11 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   own_size: u64,
   next_seq: u64,
   /// Yrs client id of the text typed here.
-  text_client: u64,
   /// The bytes of an append that failed, which can have left complete lines or a torn tail. The log is read again
   /// before more sequence numbers are given out.
   failed: Option<Vec<u8>>,
+  /// The texts it was to write as a whole.
+  failed_texts: Vec<(BlockId, TextId)>,
   /// Operations read since the host last asked ([`Store::take_news`]), whatever made the store read them.
   news: usize,
   segment_limit: u64,
@@ -628,6 +629,7 @@ struct NewOp {
   key: OrderKey,
   time: i64,
   seen: Option<BTreeMap<Uuid, u64>>,
+  text: Option<TextId>,
   op: NewOpBody,
 }
 
@@ -638,6 +640,15 @@ enum NewOpBody {
 }
 
 impl NewOp {
+  /// The block whose text it writes as a whole, and the id of that text.
+  fn whole_text(&self) -> Option<(BlockId, TextId)> {
+    match &self.op {
+      NewOpBody::Op(Op::CreateBlock { block, .. }) => Some((block.id, self.text?)),
+      NewOpBody::Op(Op::UpdateBlock { id, .. }) => Some((*id, self.text?)),
+      _ => None,
+    }
+  }
+
   /// Hash of the line as this version writes it, so equal operations have equal hashes however they were written.
   fn content_hash(&self) -> ContentHash {
     #[derive(Serialize)]
@@ -647,6 +658,8 @@ impl NewOp {
       time: i64,
       #[serde(skip_serializing_if = "Option::is_none")]
       seen: &'a Option<BTreeMap<Uuid, u64>>,
+      #[serde(skip_serializing_if = "Option::is_none")]
+      text: Option<TextId>,
       op: &'a Op,
     }
     match &self.op {
@@ -657,6 +670,7 @@ impl NewOp {
           clock: self.key.clock,
           time: self.time,
           seen: &self.seen,
+          text: self.text,
           op,
         };
         ContentHash::of(&serde_json::to_vec(&line).unwrap_or_default())
@@ -850,8 +864,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_path: self.own_path,
       own_size: self.own_size,
       next_seq: self.next_seq,
-      text_client: self.text_client,
       failed: self.failed,
+      failed_texts: self.failed_texts,
       news: self.news,
       segment_limit: self.segment_limit,
       events: self.events,
@@ -898,8 +912,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       own_path: segment_path(device, 0),
       own_size: 0,
       next_seq: 1,
-      text_client: random_client(),
       failed: None,
+      failed_texts: Vec::new(),
       news: 0,
       segment_limit: DEFAULT_SEGMENT_LIMIT,
       events: Vec::new(),
@@ -1189,14 +1203,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// character (then replace the content with `update_block`) or nothing changed.
   pub fn text_update(&mut self, block: BlockId, new: &TextContent) -> Result<Option<Op>, StoreError> {
     self.load_block(block)?;
-    Ok(self.state.text_update(block, new, self.text_client))
+    Ok(self.state.text_update(block, new))
   }
 
   /// Somebody started to type into `block`: works out on another thread what the first [`Store::text_update`] of a long
   /// text needs, which takes longer than a frame. Without it, or before that is done, `text_update` does it itself.
   pub fn prepare_text_update(&mut self, block: BlockId) {
     #[cfg(not(target_arch = "wasm32"))]
-    self.state.prepare_text(block, self.text_client);
+    self.state.prepare_text(block);
     #[cfg(target_arch = "wasm32")]
     let _ = block;
   }
@@ -1211,13 +1225,20 @@ impl<S: Storage, C: Storage> Store<S, C> {
     new: &TextContent,
   ) -> Result<Vec<Op>, StoreError> {
     self.load_block(block)?;
-    Ok(self.state.text_update_from(block, base, new, self.text_client))
+    Ok(self.state.text_update_from(block, base, new))
   }
 
   /// The text of `block` for [`Store::rebase_text`]; `None` if it is no text block.
   pub fn text_base(&mut self, block: BlockId) -> Result<Option<TextBase>, StoreError> {
     self.load_block(block)?;
     Ok(self.state.text_base(block))
+  }
+
+  /// The text of `block` as the last write that failed was to write it as a whole, with `content`: that may have reached
+  /// the log all the same. What is typed into it is merged once, whether it did or not.
+  pub fn failed_text_base(&self, block: BlockId, content: TextContent) -> TextBase {
+    let id = self.failed_texts.iter().rfind(|t| t.0 == block).map(|t| t.1);
+    TextBase::written(id, content)
   }
 
   /// Whether `base` is still what [`Store::text_base`] gives for `block`.
@@ -1489,6 +1510,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         clock: key.clock,
         time: now_ms,
         seen: seen.take(),
+        text: op.writes_text().then(random_client),
         op,
       };
       let mut line = match serde_json::to_vec(&env) {
@@ -1504,6 +1526,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         key,
         time: env.time,
         seen: env.seen,
+        text: env.text,
         op: NewOpBody::Op(env.op),
       });
     }
@@ -1541,6 +1564,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     if let Err(e) = self.storage.append(&self.own_path, buf) {
       self.failed = Some(std::mem::take(buf));
+      self.failed_texts = pending.iter().filter_map(NewOp::whole_text).collect();
       return Err(io_err(&self.own_path)(e));
     }
     let seg = match self.segments.get_mut(&self.own_path) {
@@ -2181,8 +2205,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Forget everything read and applied (the snapshot cache files stay until the next snapshot replaces them).
   fn reset(&mut self) {
     self.events.retain(|w| !w.path.starts_with("log/"));
-    // the files may have lost text typed here, whose character ids must not be given out again
-    self.text_client = random_client();
+    // and the clients of its texts: the files may have lost what was typed here, whose numbers must not come again
     self.state = State::default();
     self.last = None;
     self.applied.clear();
@@ -2502,19 +2525,25 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let all = parsed
       .ops
       .into_iter()
-      .map(|e| (e.seq, e.clock, e.time, e.seen, NewOpBody::Op(e.op)));
+      .map(|e| (e.seq, e.clock, e.time, e.seen, e.text, NewOpBody::Op(e.op)));
     let all = all.chain(
       parsed
         .skipped
         .into_iter()
-        .map(|s| (s.seq, s.clock, s.time, s.seen, NewOpBody::Skipped(s.hash))),
+        .map(|s| (s.seq, s.clock, s.time, s.seen, None, NewOpBody::Skipped(s.hash))),
     );
-    for (seq, clock, time, seen, op) in all {
+    for (seq, clock, time, seen, text, op) in all {
       seg.seq = seg.seq.max(seq);
       self.clock = self.clock.max(clock);
       self.note_latest(device, seq, clock, time);
       let key = OrderKey { clock, device, seq };
-      out.push(NewOp { key, time, seen, op });
+      out.push(NewOp {
+        key,
+        time,
+        seen,
+        text,
+        op,
+      });
     }
     self.segments.insert(path.to_string(), seg);
     SegmentNews::Read
@@ -2551,7 +2580,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(())
   }
 
-  fn apply_one(&mut self, NewOp { key, seen, op, .. }: NewOp) -> Result<(), StoreError> {
+  fn apply_one(
+    &mut self,
+    NewOp {
+      key, seen, text, op, ..
+    }: NewOp,
+  ) -> Result<(), StoreError> {
     match op {
       NewOpBody::Op(op) => {
         let touched = self.prepare(&op)?;
@@ -2560,7 +2594,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           Op::DeletePage { id } => Some(*id),
           _ => None,
         };
-        let t = self.state.apply(op);
+        let t = self.state.apply(op, text);
         self.pages.dirty.extend(touched);
         if let Some(p) = deleted_page {
           if self.state.pages.contains_key(&p) {

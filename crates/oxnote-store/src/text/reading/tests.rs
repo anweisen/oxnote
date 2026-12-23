@@ -168,7 +168,7 @@ fn check(docs: &TextDocs, shown: &TextContent, one: &OneByOne, at: &str) {
   // loading it again from a journal can leave neighbours in two items that are one here
   let same = |a: &Saved, b: &Saved| {
     let load = |s: &Saved| {
-      let doc = TextDoc::load(s.clone(), 0, NodeId(Uuid::nil()), new_doc(7)).unwrap();
+      let doc = TextDoc::load(s.clone(), NodeId(Uuid::nil()), new_doc(7)).unwrap();
       let raw = doc.raw();
       let again = Update::decode_v1(&doc.encode()).unwrap();
       (raw, again.state_vector(), format!("{:?}", again.delete_set()))

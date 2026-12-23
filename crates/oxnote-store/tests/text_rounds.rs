@@ -406,7 +406,7 @@ fn load(docs: &TextDocs) -> TextDocs {
 fn two_devices(seed: u64, edits: &'static [Edit], undo: bool) -> Styles {
   let t = &mut Typist::new(seed, edits);
   let block = BlockId(Uuid::from_u128(u128::from(seed)));
-  let left = NodeId::derived(block.0, b"tail\0\0\0\0");
+  let left = NodeId::derived(block.0, b"tail\0\0\0\0\0\0\0\0");
   let mut now = to_text(&t.start());
   let mut docs = TextDocs::default();
   let mut styles = Styles::default();

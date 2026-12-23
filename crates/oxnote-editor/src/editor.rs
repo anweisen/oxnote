@@ -10,7 +10,6 @@ use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, Tip, WetStroke, lasso_selects,
 };
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
-use oxnote_store::text::TextBase;
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
 use crate::TEXT_COMMIT_MS;
@@ -2144,10 +2143,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           None => None,
         };
         if let Some(t) = &mut self.text {
-          t.base = Some(match base {
-            Some(base) => base.with_updates(id, updates),
-            None => TextBase::created(t.content.clone()),
-          });
+          t.base = match (base, &self.source) {
+            (Some(base), _) => Some(base.with_updates(id, updates)),
+            (None, Source::Store(s)) => Some(s.failed_text_base(id, t.content.clone())),
+            (None, _) => None,
+          };
         }
         return Err(e);
       }

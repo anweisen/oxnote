@@ -6,14 +6,14 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use oxnote_store::{MemoryStorage, Store};
+use oxnote_store::{FOLDER_FORMAT, MemoryStorage, Store};
 use uuid::Uuid;
 
 fuzz_target!(|data: &[u8]| {
   let mut storage = MemoryStorage::new();
   storage.put(
     "oxnote.json",
-    br#"{"format":1,"notebook":"00000000-0000-0000-0000-00000000b00c"}"#.to_vec(),
+    format!(r#"{{"format":{FOLDER_FORMAT},"notebook":"00000000-0000-0000-0000-00000000b00c"}}"#).into_bytes(),
   );
   // the same bytes from two devices, so ops interleave and replay out of order
   let half = data.len() / 2;

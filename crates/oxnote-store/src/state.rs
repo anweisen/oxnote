@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::conflict::PageConflicts;
 use crate::op::{Op, Patch};
-use crate::text::{TextBase, TextDocs, WriterSlot};
+use crate::text::{TextBase, TextDocs, TextId, WriterSlot, random_client};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 const MAX_DEPTH: usize = 64;
@@ -375,6 +375,8 @@ pub struct State {
   block_pages: HashMap<BlockId, PageId>,
   /// For the next edit of the text block edited last.
   writer: WriterSlot,
+  /// For each text typed in here the Yrs client that writes it, and its next number there: see [`State::client`].
+  numbers: HashMap<TextId, (u64, u32)>,
   /// Updates of text blocks on loaded pages that are not applied yet, in order: see [`State::read_texts`].
   unread: HashMap<BlockId, Vec<Vec<u8>>>,
   /// Bytes in `unread`.
@@ -461,21 +463,39 @@ impl State {
     ps.empty = pd.blocks.is_empty();
   }
 
-  /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`; `None` when
-  /// the block is not loaded or cannot merge per character (then replace the content with `update_block`) or nothing
-  /// changed.
-  pub fn text_update(&mut self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
+  /// The Yrs client that writes to `block`: a new one for the first edit of a text, then the same as long as the text has
+  /// just what that wrote. No number of a client may be used twice in a text: Yrs takes the second character for a
+  /// repeat of the first. So another one goes on when an edit is not in the text, as it was never written, failed (and
+  /// may be in the log all the same) or waits for others.
+  fn client(&mut self, block: BlockId) -> Option<u64> {
+    let texts = &self.pages.get(&self.block_page(block)?)?.texts;
+    let (client, next) = self
+      .numbers
+      .entry(texts.id(block)?)
+      .or_insert_with(|| (random_client(), 0));
+    if texts.clock(block, *client) != *next {
+      (*client, *next) = (random_client(), 0);
+    }
+    Some(*client)
+  }
+
+  /// The `text_update` operation that changes text block `block` to `new`; `None` when the block is not loaded or cannot
+  /// merge per character (then replace the content with `update_block`) or nothing changed.
+  pub fn text_update(&mut self, block: BlockId, new: &TextContent) -> Option<Op> {
+    let client = self.client(block)?;
     // not `State::text`, which would borrow the writer as well
     let page = self.pages.get(&self.block_page(block)?)?;
-    let old = page.blocks.get(&block)?;
+    let (old, text) = (page.blocks.get(&block)?, page.texts.id(block)?);
     let update = page.texts.update_with(&mut self.writer, old, new, client)?;
-    Some(Op::TextUpdate { block, update })
+    self.numbers.insert(text, (client, self.writer.clock()));
+    Some(Op::TextUpdate { block, text, update })
   }
 
   /// Gets the next [`State::text_update`] of a long text ready on another thread.
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn prepare_text(&mut self, block: BlockId, client: u64) {
-    if let Some(page) = self.block_page(block).and_then(|p| self.pages.get(&p))
+  pub(crate) fn prepare_text(&mut self, block: BlockId) {
+    if let Some(client) = self.client(block)
+      && let Some(page) = self.block_page(block).and_then(|p| self.pages.get(&p))
       && let Some(state) = page.blocks.get(&block)
     {
       self.writer.prepare(&page.texts, state, client);
@@ -492,23 +512,21 @@ impl State {
   }
 
   /// [`State::text_update`] for `new` typed into `base`.
-  pub(crate) fn text_update_from(
-    &mut self,
-    block: BlockId,
-    base: &TextBase,
-    new: &TextContent,
-    client: u64,
-  ) -> Vec<Op> {
+  pub(crate) fn text_update_from(&mut self, block: BlockId, base: &TextBase, new: &TextContent) -> Vec<Op> {
     let Some((docs, _, now)) = self.text(block) else {
       return Vec::new();
     };
     if docs.is_base(block, now, base) {
-      return self.text_update(block, new, client).into_iter().collect();
+      return self.text_update(block, new).into_iter().collect();
     }
-    let updates = docs.update_from(block, now, base, new, client);
+    let Some(text) = docs.id(block) else {
+      return Vec::new();
+    };
+    // `base` can be older than what this store has written since
+    let updates = docs.update_from(block, now, base, new, random_client());
     updates
       .into_iter()
-      .map(|update| Op::TextUpdate { block, update })
+      .map(|update| Op::TextUpdate { block, text, update })
       .collect()
   }
 
@@ -551,7 +569,8 @@ impl State {
   /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks). A text update
   /// can be put off, as the next one of the same block costs little more than itself: [`State::read_texts`] before
   /// anything but another operation looks at the text or moves its page out of memory.
-  pub(crate) fn apply(&mut self, op: Op) -> Touched {
+  /// `text`: see [`crate::Envelope::text`].
+  pub(crate) fn apply(&mut self, op: Op, text: Option<TextId>) -> Touched {
     let mut touched = Touched::default();
     let other_text = match &op {
       Op::CreateBlock { block, .. } => Some(block.id),
@@ -732,7 +751,7 @@ impl State {
           data.conflicts.put(id, conflicts);
         }
         data.stroke_pos.remove(&id);
-        data.texts.replaced(id);
+        data.texts.replaced(id, text);
         data.insert(BlockState { page, pos, block });
         self.block_pages.insert(id, page);
         self.sync_stats(page);
@@ -769,7 +788,7 @@ impl State {
             }
             b.block.content = content;
             x.stroke_pos.remove(&id);
-            x.texts.replaced(id);
+            x.texts.replaced(id, text);
           });
           self.sync_stats(page);
         } else {
@@ -842,7 +861,11 @@ impl State {
         self.page_mut(page).remove_strokes_op(block, ids);
         self.sync_stats(page);
       }
-      Op::TextUpdate { block, update } => {
+      Op::TextUpdate {
+        block,
+        text: made_for,
+        update,
+      } => {
         let Some(page) = self.block_page(block) else {
           return touched;
         };
@@ -851,6 +874,10 @@ impl State {
           before: Some(page),
           after: Some(page),
         };
+        if self.pages.get(&page).and_then(|p| p.texts.id(block)) != Some(made_for) {
+          // the text it changes was replaced as a whole
+          return touched;
+        }
         if !self.unread.contains_key(&block)
           && let Some(data) = self.pages.get_mut(&page)
           && data.update_own_text(block, &update, &mut self.writer)
@@ -1253,7 +1280,7 @@ impl State {
   pub fn from_ops(ops: impl IntoIterator<Item = Op>) -> Self {
     let mut state = State::default();
     for op in ops {
-      state.apply(op);
+      state.apply(op, None);
     }
     state
   }
@@ -1262,6 +1289,11 @@ impl State {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn apply(state: &mut State, op: Op) {
+    let text = op.writes_text().then(random_client);
+    state.apply(op, text);
+  }
   use oxnote_core::{InkContent, InkPoint, InkTool, Paragraph, Point, TextRun};
 
   /// The second document of a text goes with its page.
@@ -1278,10 +1310,10 @@ mod tests {
     let blocks = pages.map(|page| {
       let block = Block::new(Point::ZERO, BlockContent::Text(text("a")));
       let (id, pos) = (block.id, "a0".into());
-      state.apply(Op::CreateBlock { page, pos, block });
+      apply(&mut state, Op::CreateBlock { page, pos, block });
       id
     });
-    assert!(state.text_update(blocks[0], &text("ab"), 1).is_some());
+    assert!(state.text_update(blocks[0], &text("ab")).is_some());
     state.remove_page(pages[1]);
     assert!(matches!(state.writer, WriterSlot::Ready(_)));
     state.remove_page(pages[0]);
@@ -1311,17 +1343,20 @@ mod tests {
     let block = BlockId::new();
     let mut state = State::default();
     let initial: Vec<Stroke> = (0..60).map(|i| make_stroke(StrokeId::new(), 5 + (i % 10))).collect();
-    state.apply(Op::CreateBlock {
-      page,
-      pos: "a0".into(),
-      block: Block {
-        id: block,
-        position: Point::ZERO,
-        size: None,
-        anchor: None,
-        content: BlockContent::Ink(InkContent { strokes: initial }),
+    apply(
+      &mut state,
+      Op::CreateBlock {
+        page,
+        pos: "a0".into(),
+        block: Block {
+          id: block,
+          position: Point::ZERO,
+          size: None,
+          anchor: None,
+          content: BlockContent::Ink(InkContent { strokes: initial }),
+        },
       },
-    });
+    );
     state.ensure_stroke_index(block);
 
     for step in 0..200 {
@@ -1335,24 +1370,30 @@ mod tests {
           let strokes = (0..count)
             .map(|_| make_stroke(StrokeId::new(), 3 + (next() % 12) as usize))
             .collect();
-          state.apply(Op::AddStrokes {
-            block,
-            strokes,
-            after: None,
-            revive: true,
-          });
+          apply(
+            &mut state,
+            Op::AddStrokes {
+              block,
+              strokes,
+              after: None,
+              revive: true,
+            },
+          );
         }
         1 => {
           let count = 1 + (next() % 4) as usize;
           let strokes = (0..count)
             .map(|_| make_stroke(StrokeId::new(), 2 + (next() % 8) as usize))
             .collect();
-          state.apply(Op::AddStrokes {
-            block,
-            strokes,
-            after: Some(None),
-            revive: true,
-          });
+          apply(
+            &mut state,
+            Op::AddStrokes {
+              block,
+              strokes,
+              after: Some(None),
+              revive: true,
+            },
+          );
         }
         2 if !cur_ids.is_empty() => {
           let anchor = cur_ids[(next() as usize) % cur_ids.len()];
@@ -1360,12 +1401,15 @@ mod tests {
           let strokes = (0..count)
             .map(|_| make_stroke(StrokeId::new(), 2 + (next() % 8) as usize))
             .collect();
-          state.apply(Op::AddStrokes {
-            block,
-            strokes,
-            after: Some(Some(anchor)),
-            revive: true,
-          });
+          apply(
+            &mut state,
+            Op::AddStrokes {
+              block,
+              strokes,
+              after: Some(Some(anchor)),
+              revive: true,
+            },
+          );
         }
         3 if !cur_ids.is_empty() => {
           let count = (1 + (next() % 5) as usize).min(cur_ids.len());
@@ -1375,33 +1419,39 @@ mod tests {
               make_stroke(id, 1 + (next() % 20) as usize)
             })
             .collect();
-          state.apply(Op::AddStrokes {
-            block,
-            strokes,
-            after: None,
-            revive: false,
-          });
+          apply(
+            &mut state,
+            Op::AddStrokes {
+              block,
+              strokes,
+              after: None,
+              revive: false,
+            },
+          );
         }
         4 if !cur_ids.is_empty() => {
           let k = (1 + (next() % 4) as usize).min(cur_ids.len());
           let ids = cur_ids[cur_ids.len() - k..].to_vec();
-          state.apply(Op::RemoveStrokes { block, ids });
+          apply(&mut state, Op::RemoveStrokes { block, ids });
         }
         _ if !cur_ids.is_empty() => {
           let k = (1 + (next() % 5) as usize).min(cur_ids.len());
           let mut ids: Vec<StrokeId> = (0..k).map(|_| cur_ids[(next() as usize) % cur_ids.len()]).collect();
           ids.push(StrokeId::new());
-          state.apply(Op::RemoveStrokes { block, ids });
+          apply(&mut state, Op::RemoveStrokes { block, ids });
         }
         _ => {
-          state.apply(Op::UpdateBlock {
-            id: block,
-            position: Some(Point::new((step % 20) as f32, 0.0)),
-            size: None,
-            anchor: None,
-            pos: Some(format!("a{step}")),
-            content: None,
-          });
+          apply(
+            &mut state,
+            Op::UpdateBlock {
+              id: block,
+              position: Some(Point::new((step % 20) as f32, 0.0)),
+              size: None,
+              anchor: None,
+              pos: Some(format!("a{step}")),
+              content: None,
+            },
+          );
         }
       }
 

@@ -2,7 +2,7 @@
 
 Item: [M12-7](../milestones/m12-sync-follow-ups.md). Builds on the [store](2026-12-04-m2-store-design.md) (merge rules
 of text), [text-crdt](../../research/text-crdt.md) (why Yrs) and M19-8 in [M19](../milestones/m19-responsiveness.md)
-(`TextWriter`, `Reading`, `Journal`). No new dependency. Folder format 3, snapshot format 9.
+(`TextWriter`, `Reading`, `Journal`). No new dependency. Folder format 4, snapshot format 10.
 
 ## Decision
 
@@ -111,7 +111,7 @@ object    = U+0006 name ":" json U+0002      reserved for future inline objects 
 - The fence `U+0005` closes a paragraph for both reader and writer. It keeps text typed at the end of a paragraph apart
   from a paragraph inserted after it, and keeps text typed into a concurrently deleted paragraph on its own line rather
   than gluing it onto its neighbour.
-- `U+0006` (`OBJECT`) is reserved for future inline objects. Format 3 writes none, skips them on read, and preserves
+- `U+0006` (`OBJECT`) is reserved for future inline objects. The format writes none, skips them on read, and preserves
   them on edits elsewhere in the paragraph.
 - The six control characters `U+0001..=U+0006` in user text become a space. JSON escapes them in values. `\n` is an
   ordinary character: an imported soft line break survives an edit, which turns it into a space on `main`.
@@ -119,8 +119,8 @@ object    = U+0006 name ":" json U+0002      reserved for future inline objects 
 `aB` with a bold `B`, level 1: `<3>AAAA...<4>a<1>bold:true<2>B<1>bold<2><5>`, with the level as `<1>level:1<2>` before
 `<4>`. A plain paragraph costs 25 bytes beside its text.
 
-**Base.** The first `text_update` of a block builds the document from its content, with the client id derived from block
-and generation. Repeated paragraph ids are made different with the `shown_ids` rule below when the block is written
+**Base.** The first `text_update` of a block builds the document from its content, with client id 1.
+The text has a random id (`TextId`, see "Which text an update is for"). Repeated paragraph ids are made different with the `shown_ids` rule below when the block is written
 (`with_unique_ids`, M12-8), so its ids stay the same with the first update, which undo relies on. A log can still hold
 repeated ones from before; the base gets them made different by the same rule, so every device builds the same one. Paragraphs are
 inserted from last to first at index 0, one insertion each, so each stays an item of its own and later edits do not
@@ -129,7 +129,7 @@ construction.
 
 ## Reading
 
-The text alone says what a document shows; the only other input is `tail`, an id made from block and generation
+The text alone says what a document shows; the only other input is `tail`, an id made from block and text id
 (`NodeId::derived`). So the live state, the reopened one and that of another device are the same at any time.
 `text/marked.rs` has one tokenizer (`Tokens`) for reader and writer:
 
@@ -347,9 +347,26 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
 - After a single update only the paragraphs it changed are read (`text/reading.rs`), wherever the text before and behind
   them says by itself that a paragraph begins there (`is_boundary`). Where the paragraphs were is not known yet, after
   opening, everything from the first change to the last one is read.
-- Client ids: the base has `generation + 1`, one byte in each reference to it; writers have a random one with bit 52
-  set, so the two never meet.
+- Client ids: the base has 1, one byte in each reference to it; writers have a random one with bit 52 set, so the two
+  never meet.
 - Gone: the attributes `s` and `p`, their cache, `flatten` and random ids on reading.
+
+## Which text an update is for
+
+(M12-9) Yrs names a character by client id and number. Two characters of one block must never have the same name: an
+update that builds on one of them would find its place at the other, on some devices or on all. Two rules rule it out:
+
+- **A text has an id.** An operation that writes a text as a whole (`create_block`, `update_block` with content) carries
+  a random `text` (`TextId`) in its envelope, and each `text_update` names the one it was made for. An update applies to
+  the text it names and to no other, whatever order the segments come in. Before, a generation number counted the
+  replacements on each device; the base of a text that nobody had typed in and that of its replacement had the same
+  names, so typing into "hello world" went into "quite another text" that replaced it.
+- **A writer has a client id of its own for each text**, and a new one when the text does not have exactly what it wrote
+  last (`State::client`): an edit that was given up, that failed to be written, or that was made from an older base.
+
+What was typed into a text that another device replaced at the same time is not shown, on any device, as before. It
+stays in the log. The conflict report says so as before: an `overwritten` entry if an earlier whole replacement was not
+known to the later one; typing that a replacement did not know of is not reported (M12-2 is about lost edits).
 
 ## Tests
 

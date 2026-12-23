@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":3,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":4,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -79,6 +79,8 @@ One JSON object per line:
 
 - `seq`: per-device counter starting at 1, contiguous across segments. Op id = (device, seq).
 - `clock`: Lamport clock: one more than the largest clock this device had seen (own or remote) when it wrote the op.
+- `text` (M12-9): the id of the text that the op writes as a whole, for `create_block` and `update_block` with text
+  content that can merge. A `text_update` names it. It counts for the content hash below.
 - `time`: wall clock in ms, informational only (never used for ordering).
 - `seen` (optional, M6): `{"<device>": seq, ...}`, the highest seq the writer had applied from each other device.
   Written on the first op of an `apply` batch when it differs from the last `seen` this device wrote (so once after a
@@ -196,7 +198,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
-| `text_update {block, update}` | Yrs update of a text block's text (M6): concurrent typing merges per character |
+| `text_update {block, text, update}` | Yrs update of a text block's text (M6), for the text with id `text` only (M12-9): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
 
@@ -229,9 +231,9 @@ Conflict rules, all following from replay order:
   ignores the tombstone fails it).
 - Text merges per character since 2026-12-04 (M6, `crates/oxnote-store/src/text.rs`, choice in
   `docs/research/text-crdt.md`): a text block whose items are all paragraphs gets a Yrs document with the first
-  `text_update`; its base is built from the block's content by a client id made from the generation, so
-  every device builds the identical base (M12-5). Updates are written with a random client id per store instance (a new one
-  after each full replay), never one made from the device id: two installations sharing a device id would give the same
+  `text_update`; its base is built from the block's content by client id 1, so
+  every device builds the identical base (M12-5). Updates are written with a random client id per store instance and text
+  (M12-9), never one made from the device id: two installations sharing a device id would give the same
   ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). While an update that later
   ones build on is missing (a segment not synced yet), Yrs does not read back what it encodes, so snapshots then hold
   the last complete state and the updates since. Yrs' `cleanup_formatting` is off (M19-8, 2026-12-23): it deletes marks
@@ -241,8 +243,8 @@ Conflict rules, all following from replay order:
   also with updates that do not apply or only in part. Styles and
   paragraph fields are marks in the text itself, Yrs' own formatting is not used (M12-7, 2026-12-23, format, reading and
   writing rules: `2026-12-23-m12-text-format-design.md`). Replacing the content as a whole
-  (`update_block` with content, re-creating the block) starts a new generation, so updates against the old text no
-  longer apply (whole replacements stay last writer wins).
+  (`update_block` with content, re-creating the block) starts a text with a new id, so updates of the old text do
+  not apply (whole replacements stay last writer wins).
   Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored (yrs can panic
   on them: caught on native targets, the document is restored; wasm32 aborts) and can be slow to reject (about 20 ms
   each).
@@ -270,7 +272,8 @@ Conflict rules, all following from replay order:
 - Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format): 2 since M9 (page backgrounds), 3
   for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
   hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
-  their marks (M19-8), 9 for text documents with marks in the text (M12-7). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
+  ids of texts (M12-9). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

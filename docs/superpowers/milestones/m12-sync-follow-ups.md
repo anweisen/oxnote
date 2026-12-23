@@ -183,12 +183,21 @@ Status: all three points done, in review (from the re-review of M12-7, 2026-12-2
   is not as it left it. The ids are now made different when a block is written, so the log holds them and all devices
   have the same. No new snapshot format, as replay is as before; blocks written before keep the old behaviour (the
   importer has always given each paragraph its own id).
-- **Open, found on the way (older than M12-8): an own edit can bring in an update that waits.** Seed 2616 of the test
-  `edits_with_a_kept_writer_are_what_the_log_says` (it needs `OXNOTE_TEXT_ROUNDS` over 2616, CI does 24): a paragraph is
-  moved while the document has an update that waits, and gets the level 1 that nobody typed there. Likely cause, not
-  proven: a store keeps its Yrs client id when a block is replaced as a whole, so its new characters get the numbers
-  of old ones, and an update of another device for the old text finds its place in the new one. A client id for each
-  generation of a block would prevent it.
 
 Expected: once all segments are there, an open notebook shows the same text as a reopened one, whatever the order in
 which they came; no update stays half applied. Random store tests with segments out of order show it.
+
+### M12-9 Typed text lands in the text that replaced its own
+
+Status: in review (2026-12-23; found while M12-8 was made, older than that). Rules:
+[text format](../specs/2026-12-23-m12-text-format-design.md), "Which text an update is for".
+
+- Seed 2616 of `edits_with_a_kept_writer_are_what_the_log_says`: a paragraph got level 1 that nobody typed there. Device
+  0 types, replaces the block as a whole and types again. It kept its Yrs client id and began at number 0 again, so an
+  update that device 1 had made for the old text, which waited, found its place in the new one.
+- Also without any reuse of a client id: the text that replaced one in which nobody had typed was built with the same
+  client id and numbers, so concurrent typing for the old one went into it.
+
+Now each text has a random id in the log, updates name it and apply to no other, and a writer never uses a number twice
+in a text. Folder format 4 and snapshot format 10: folders of format 3 are refused, test notebooks have to be imported
+again.

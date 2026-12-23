@@ -1,6 +1,7 @@
 //! The kept [`TextWriter`] against [`TextDocs::apply`], which reads the whole document back: a store that edits with it
 //! has to hold what any device makes of its log, down to the bytes of the documents.
 
+use std::collections::HashMap;
 use std::io;
 
 use oxnote_core::{Block, NotebookId, PageId, Paragraph, Point, SectionId, TextRun};
@@ -10,6 +11,7 @@ use super::*;
 use crate::text::reading::tests::{GARBAGE, half_an_update};
 use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::{Counts, counted};
+use crate::text::{TextBase, TextId};
 use crate::{FileStat, MemoryStorage, Op, Storage, Store};
 
 const PAGES: [PageId; 2] = [PageId(Uuid::from_u128(1)), PageId(Uuid::from_u128(2))];
@@ -193,8 +195,13 @@ fn new_notes(r: &mut Rng) -> Notes {
   store
 }
 
-/// Every text and its document: as shown, its generation, encoded.
-type Texts = Vec<(BlockId, TextContent, Option<(u32, Vec<u8>)>)>;
+/// Every text and its document: as shown, its id, encoded.
+type Texts = Vec<(BlockId, TextContent, Option<(TextId, Vec<u8>)>)>;
+
+fn text_id(store: &mut Notes, id: BlockId) -> Option<TextId> {
+  let page = store.load_block(id).unwrap()?;
+  store.page_data(page).unwrap().texts.id(id)
+}
 
 fn texts(store: &mut Notes) -> Texts {
   let mut out = Vec::new();
@@ -207,7 +214,11 @@ fn texts(store: &mut Notes) -> Texts {
       panic!("not a text");
     };
     let text = text.clone();
-    let doc = page.texts.docs.get(&id).map(|d| (d.generation, d.saved().state));
+    let doc = page
+      .texts
+      .docs
+      .get(&id)
+      .map(|d| (page.texts.id(id).unwrap(), d.saved().state));
     out.push((id, text, doc));
   }
   out
@@ -222,8 +233,8 @@ fn check(a: &Texts, b: &Texts, at: &str) {
       assert_eq!(p, q, "{at}, paragraph {i}");
     }
     assert_eq!(x.1.items.len(), y.1.items.len(), "{at}: paragraphs");
-    let generation = |t: &(BlockId, TextContent, Option<(u32, Vec<u8>)>)| t.2.as_ref().map(|d| d.0);
-    assert_eq!(generation(x), generation(y), "{at}: generation");
+    let id = |t: &(BlockId, TextContent, Option<(TextId, Vec<u8>)>)| t.2.as_ref().map(|d| d.0);
+    assert_eq!(id(x), id(y), "{at}: text id");
     assert!(x.2 == y.2, "{at}: encoded documents");
   }
 }
@@ -348,7 +359,16 @@ fn round(seed: u64, steps: usize) {
       8 => a.prepare_text_update(id),
       9 => {
         let update = GARBAGE[r.below(GARBAGE.len())].to_vec();
-        a.apply(vec![Op::TextUpdate { block: id, update }], 0).unwrap();
+        let text = text_id(&mut a, id).unwrap();
+        a.apply(
+          vec![Op::TextUpdate {
+            block: id,
+            text,
+            update,
+          }],
+          0,
+        )
+        .unwrap();
       }
       _ => edit_block(r, &mut a, id, true),
     }
@@ -389,7 +409,11 @@ fn history(r: &mut Rng, steps: usize) -> MemoryStorage {
           0 => half_an_update(20 + r.below(100) as u8),
           _ => GARBAGE[r.below(GARBAGE.len())].to_vec(),
         };
-        Some(Op::TextUpdate { block: id, update })
+        text_id(from, id).map(|text| Op::TextUpdate {
+          block: id,
+          text,
+          update,
+        })
       }
       4 => Some(Op::UpdateBlock {
         id,
@@ -864,4 +888,376 @@ fn late_segments(seed: u64) {
 #[test]
 fn segments_in_any_order_give_what_a_reopened_store_shows() {
   on_threads(100, late_segments);
+}
+
+/// The characters that an update brings, by client and number, if they are ASCII and not deleted yet. Yrs only gives
+/// them out as text for debugging: `(<client#number>, len: 2, origin-l: .., origin-r: ..: 'ab')`.
+fn characters(update: &[u8]) -> Vec<((u64, u32), char)> {
+  let text = format!("{:?}", Update::decode_v1(update).unwrap());
+  let mut out = Vec::new();
+  for item in text.split("(<").skip(1) {
+    let (id, rest) = item.split_once(">, len: ").unwrap();
+    let (client, number) = id.split_once('#').unwrap();
+    let (client, number): (u64, u32) = (client.parse().unwrap(), number.parse().unwrap());
+    let len: usize = rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap()]
+      .parse()
+      .unwrap();
+    if let Some((_, content)) = rest.split_once('\'') {
+      out.extend(
+        content
+          .chars()
+          .take(len)
+          .enumerate()
+          .map(|(i, c)| ((client, number + i as u32), c)),
+      );
+    }
+  }
+  out
+}
+
+/// In no text do two characters have the same number of one client, whichever logs they are in.
+fn check_numbers(log: &MemoryStorage, at: &str) {
+  let mut known: HashMap<(TextId, u64, u32), char> = HashMap::new();
+  let lines = log
+    .files()
+    .iter()
+    .flat_map(|(path, data)| data.split(|b| *b == b'\n').map(move |line| (path, line)));
+  for (path, line) in lines {
+    // a write that failed can leave a part of a line
+    let line = serde_json::from_slice::<crate::Envelope>(line);
+    if let Ok(Op::TextUpdate { text, update, .. }) = line.map(|l| l.op) {
+      for ((client, number), c) in characters(&update) {
+        let before = *known.entry((text, client, number)).or_insert(c);
+        assert_eq!(before, c, "{at}: {path}: number {number} of {client} twice");
+      }
+    }
+  }
+}
+
+/// The text of the block, in which all is of one letter: that of the text as it was last written as a whole.
+fn letter(store: &mut Notes, id: BlockId, at: &str) -> Option<char> {
+  let text = shown(store, id).plain_text();
+  let mut letters = text.chars().filter(|c| *c != '\n');
+  let first = letters.next()?;
+  assert!(letters.all(|c| c == first), "{at}: two texts in one: {text:?}");
+  Some(first)
+}
+
+fn letters(r: &mut Rng, c: char, text: &TextContent) -> TextContent {
+  let mut items = text.items.clone();
+  let some = |r: &mut Rng| TextRun::plain(c.to_string().repeat(1 + r.below(3)));
+  let at = r.below(items.len() + 1);
+  let Some(TextItem::Paragraph(p)) = items.get_mut(at).filter(|_| !r.one_in(4)) else {
+    items.insert(at, paragraph(vec![some(r)]));
+    return TextContent { items };
+  };
+  match r.below(5) {
+    0 => p.level = r.below(4) as u8,
+    1 if p.runs.len() > 1 => drop(p.runs.remove(0)),
+    2 => p.runs.iter_mut().for_each(|run| run.style.bold ^= true),
+    _ => p.runs.insert(r.below(p.runs.len() + 1), some(r)),
+  }
+  TextContent { items }
+}
+
+/// Three devices type in a text that each of them now and then replaces as a whole, by a text of another letter. Their
+/// segments reach the others in any order and in part, writes fail or are given up, boxes stay open, stores restart.
+fn replaced_texts(seed: u64) {
+  let r = &mut Rng(seed);
+  let id = BLOCKS[1];
+  let mut next = ('a'..='z').chain('A'..='Z').chain('0'..='9').cycle();
+  let whole = |new| Op::UpdateBlock {
+    id,
+    position: None,
+    size: None,
+    anchor: None,
+    pos: None,
+    content: Some(BlockContent::Text(new)),
+  };
+  let empty = TextContent { items: Vec::new() };
+  let mut stores = vec![new_notes(r)];
+  let first = letters(r, next.next().unwrap(), &empty);
+  stores[0].apply(vec![whole(first)], 0).unwrap();
+  for n in 1..3 {
+    let folder = stores[0].storage().clone();
+    stores.push(Store::open(folder, device(n)).unwrap().with_cache(MemoryStorage::new()));
+  }
+  let mut boxes: [[Option<TextBase>; 2]; 3] = Default::default();
+  for step in 0..40 {
+    let at = format!("seed {seed}, step {step}");
+    let d = r.below(3);
+    if r.one_in(3) {
+      let from = stores[r.below(3)].storage().files.clone();
+      let mut some: Vec<_> = from.files().iter().filter(|_| !r.one_in(3)).collect();
+      let cut;
+      if let Some((path, data)) = some.pop() {
+        cut = data[..data.len() - r.below(data.len().clamp(1, 200))].to_vec();
+        add_files([(path, &cut)], &mut stores[d]);
+      }
+      add_files(some, &mut stores[d]);
+      stores[d].refresh().unwrap();
+    }
+    let store = &mut stores[d];
+    if step < 3 {
+      store.set_segment_limit(300 + r.below(1500) as u64);
+    }
+    let now = letter(store, id, &at);
+    let what = if now.is_none() { 0 } else { r.below(14) };
+    let c = now.unwrap_or('?');
+    let old = shown(store, id);
+    match what {
+      0 | 1 => {
+        let c = next.next().unwrap();
+        let new = letters(r, c, &empty);
+        let state = store.block(id).unwrap().unwrap();
+        let mut block = state.block.clone();
+        block.content = BlockContent::Text(new.clone());
+        let page = if r.one_in(2) { state.page } else { PAGES[r.below(2)] };
+        let pos = state.pos;
+        let op = match r.one_in(2) {
+          true => Op::CreateBlock { page, pos, block },
+          false => whole(new),
+        };
+        store.apply(vec![op], 0).unwrap();
+      }
+      2 => {
+        // may have reached the log in part or as a whole
+        store.prepare_edit().unwrap();
+        if let Some(op) = store.text_update(id, &letters(r, c, &old)).unwrap() {
+          store.storage_mut().fail = Some([0, 50, 100][r.below(3)]);
+          assert!(store.apply_prepared(vec![op], 0).is_err());
+          store.prepare_edit().unwrap();
+        }
+      }
+      3 => drop(store.text_update(id, &letters(r, c, &old)).unwrap()),
+      4 => {
+        // two edits of the same state, both written
+        let edits = [letters(r, c, &old), letters(r, c, &old)];
+        let ops = edits.map(|new| store.text_update(id, &new).unwrap());
+        store.apply(ops.into_iter().flatten().collect(), 0).unwrap();
+      }
+      5 => {
+        let (folder, cache) = (store.storage().clone(), store.cache().unwrap().clone());
+        let cache = if r.one_in(2) { cache } else { MemoryStorage::new() };
+        *store = Store::open_with_cache(folder, cache, device(d as u128)).unwrap();
+      }
+      6 => drop(store.write_snapshot().unwrap()),
+      7 | 8 => {
+        let open = &mut boxes[d][r.below(2)];
+        *open = match open.take() {
+          Some(base) if r.one_in(2) => store.rebase_text(id, &base, base.content()).unwrap(),
+          Some(base) => {
+            // also into a base that is older than what the store has
+            if store.text_base(id).unwrap().is_some_and(|b| b.id == base.id) {
+              let new = letters(r, c, base.content());
+              let ops = store.text_update_from(id, &base, &new).unwrap();
+              store.apply(ops, 0).unwrap();
+            }
+            None
+          }
+          None => store.text_base(id).unwrap(),
+        };
+      }
+      _ => {
+        if let Some(op) = store.text_update(id, &letters(r, c, &old)).unwrap() {
+          store.apply(vec![op], 0).unwrap();
+        }
+      }
+    }
+    letter(store, id, &at);
+  }
+  let at = format!("seed {seed}, all there");
+  let mut all = MemoryStorage::new();
+  for store in &stores {
+    for (path, data) in store.storage().files.files() {
+      if all.files().get(path).is_none_or(|d| d.len() < data.len()) {
+        all.put(path, data.clone());
+      }
+    }
+  }
+  check_numbers(&all, &at);
+  let expected = {
+    let folder = Folder {
+      files: all.clone(),
+      ..Default::default()
+    };
+    without_cuts(texts(
+      &mut Store::open(folder, device(9)).unwrap().with_cache(MemoryStorage::new()),
+    ))
+  };
+  for store in &mut stores {
+    add_files(all.files(), store);
+    store.refresh().unwrap();
+    letter(store, id, &at);
+    check(&without_cuts(texts(store)), &expected, &at);
+    assert!(!left_out(store), "{at}: something is left out");
+    let page = store.load_block(id).unwrap().unwrap();
+    let doc = store.page_data(page).unwrap().texts.docs.get(&id);
+    assert!(!doc.is_some_and(|d| d.is_missing_updates()), "{at}: something waits");
+  }
+}
+
+#[test]
+fn nothing_typed_into_a_text_comes_into_the_one_that_replaced_it() {
+  on_threads(200, replaced_texts);
+}
+
+/// A store whose block `BLOCKS[1]` has one paragraph "aaa".
+fn three_letters() -> Notes {
+  let mut store = new_notes(&mut Rng(1));
+  write_whole(&mut store, "aaa");
+  store
+}
+
+fn write_whole(store: &mut Notes, text: &str) {
+  let content = TextContent {
+    items: vec![paragraph(vec![TextRun::plain(text)])],
+  };
+  let op = Op::UpdateBlock {
+    id: BLOCKS[1],
+    position: None,
+    size: None,
+    anchor: None,
+    pos: None,
+    content: Some(BlockContent::Text(content)),
+  };
+  store.apply(vec![op], 0).unwrap();
+}
+
+/// `text` with `new` at the end of its first paragraph.
+fn with_end(text: &TextContent, new: &str) -> TextContent {
+  let mut text = text.clone();
+  let TextItem::Paragraph(p) = &mut text.items[0] else {
+    panic!()
+  };
+  p.runs[0].text.push_str(new);
+  text
+}
+
+/// Whichever way an edit is not in the text when the next one is made, both are there once all are written.
+#[test]
+fn the_numbers_of_an_edit_are_not_used_again() {
+  let id = BLOCKS[1];
+  let type_in = |store: &mut Notes, new: &str| {
+    let text = with_end(&shown(store, id), new);
+    let op = store.text_update(id, &text).unwrap().unwrap();
+    store.apply_prepared(vec![op], 0)
+  };
+  for way in [
+    "given up",
+    "failed",
+    "behind",
+    "older base",
+    "older base twice",
+    "replayed",
+  ] {
+    let mut store = three_letters();
+    type_in(&mut store, "b").unwrap();
+    let old = shown(&mut store, id);
+    let expected = match way {
+      "given up" => {
+        // the first one is written last
+        let ops = ["c", "d"].map(|new| store.text_update(id, &with_end(&old, new)).unwrap().unwrap());
+        store.apply(ops.into_iter().rev().collect(), 0).unwrap();
+        "aaabcd"
+      }
+      "failed" => {
+        // all of it is in the file, which cannot be read before the next edit
+        store.storage_mut().fail = Some(100);
+        assert!(type_in(&mut store, "c").is_err());
+        let op = store.text_update(id, &with_end(&old, "d")).unwrap().unwrap();
+        store.apply(vec![op], 0).unwrap();
+        "aaabcd"
+      }
+      "behind" => {
+        // two open boxes, one of which does not know what the other one wrote
+        let mut boxes = [(); 2].map(|()| store.text_base(id).unwrap().unwrap());
+        for (base, new) in boxes.iter_mut().zip(["c", "d"]) {
+          let typed = with_end(base.content(), new);
+          *base = store.rebase_text(id, base, &typed).unwrap().unwrap();
+          let ops = store.text_update_from(id, base, base.content()).unwrap();
+          store.apply(ops, 0).unwrap();
+        }
+        "aaabcd"
+      }
+      "older base" => {
+        let base = store.text_base(id).unwrap().unwrap();
+        type_in(&mut store, "c").unwrap();
+        let ops = store.text_update_from(id, &base, &with_end(&old, "d")).unwrap();
+        store.apply(ops, 0).unwrap();
+        // it is told that it types into `base`: what it does not have goes
+        "aaabd"
+      }
+      "older base twice" => {
+        let base = store.text_base(id).unwrap().unwrap();
+        type_in(&mut store, "c").unwrap();
+        let ops = ["d", "e"].map(|new| store.text_update_from(id, &base, &with_end(&old, new)).unwrap());
+        store.apply(ops.concat(), 0).unwrap();
+        "aaabde"
+      }
+      _ => {
+        let (mut other, folder) = (three_letters(), store.storage().clone());
+        other = Store::open(folder, device(2))
+          .unwrap()
+          .with_cache(other.cache().unwrap().clone());
+        type_in(&mut other, "c").unwrap();
+        type_in(&mut store, "d").unwrap();
+        // sorts before what the store has: it starts from the logs again
+        send(&other, &mut store);
+        type_in(&mut store, "e").unwrap();
+        ""
+      }
+    };
+    let text = shown(&mut store, id).plain_text();
+    let mut letters: Vec<char> = text.chars().collect();
+    letters.sort_unstable();
+    let expected = if expected.is_empty() { "aaabcde" } else { expected };
+    assert_eq!(letters.into_iter().collect::<String>(), expected, "{way}");
+    check_numbers(&store.storage().files, way);
+    check(&without_cuts(texts(&mut store)), &without_cuts(replayed(&store)), way);
+  }
+}
+
+/// Two installations with one device id write the same text at the same place of their logs, and each types into it:
+/// these are two texts. One of them stays, the same on every device, with what was typed into it and nothing else.
+#[test]
+fn two_texts_of_a_shared_device_id_are_not_taken_for_one() {
+  let id = BLOCKS[1];
+  let start = new_notes(&mut Rng(1)).storage().clone();
+  let content = TextContent {
+    items: vec![paragraph(vec![TextRun::plain("aaa")])],
+  };
+  let logs = ["bb", "cc"].map(|new| {
+    let mut store = Store::open(start.clone(), device(1))
+      .unwrap()
+      .with_cache(MemoryStorage::new());
+    let op = Op::UpdateBlock {
+      id,
+      position: None,
+      size: None,
+      anchor: None,
+      pos: None,
+      content: Some(BlockContent::Text(content.clone())),
+    };
+    store.apply(vec![op], 0).unwrap();
+    let op = store.text_update(id, &with_end(&content, new)).unwrap().unwrap();
+    store.apply(vec![op], 0).unwrap();
+    let path = format!("log/{}/", device(1));
+    let files = store.storage().files.files();
+    let (path, data) = files.iter().find(|f| f.0.starts_with(&path)).unwrap();
+    (path.clone(), data.clone())
+  });
+  let read = |order: [usize; 2]| {
+    let mut folder = start.clone();
+    let path = &logs[0].0;
+    folder.files.put(path, logs[order[0]].1.clone());
+    folder
+      .files
+      .put(&path.replace(".jsonl", " (1).jsonl"), logs[order[1]].1.clone());
+    let mut store = Store::open(folder, device(3)).unwrap().with_cache(MemoryStorage::new());
+    shown(&mut store, id).plain_text()
+  };
+  let text = read([0, 1]);
+  assert!(["aaabb", "aaacc"].contains(&&*text), "{text}");
+  assert_eq!(read([1, 0]), text);
 }

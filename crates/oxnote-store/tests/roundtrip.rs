@@ -169,7 +169,7 @@ fn pressure_survives_store_reopen() {
 
 #[test]
 fn older_format_folders_are_refused_with_clear_message() {
-  for old in [1u32, 2] {
+  for old in [1u32, 2, 3] {
     let mut storage = MemoryStorage::new();
     storage.put(
       "oxnote.json",
@@ -182,7 +182,7 @@ fn older_format_folders_are_refused_with_clear_message() {
     );
     let msg = err.to_string();
     assert!(
-      msg.contains(&format!("format {old}")) && msg.contains("format 3"),
+      msg.contains(&format!("format {old}")) && msg.contains("format 4"),
       "{msg}"
     );
   }

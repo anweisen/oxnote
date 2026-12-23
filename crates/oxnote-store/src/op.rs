@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+use crate::text::TextId;
+
 /// A field that can be kept (`None`, absent in JSON), cleared (`Some(None)`, `null`) or set.
 pub type Patch<T> = Option<Option<T>>;
 
@@ -143,6 +145,8 @@ pub enum Op {
   /// A Yrs update of a text block's text (M6): concurrent typing merges per character. See [`crate::text`].
   TextUpdate {
     block: BlockId,
+    /// The text it was made for; it applies to no other.
+    text: TextId,
     #[serde(with = "crate::points::bytes64")]
     update: Vec<u8>,
   },
@@ -164,6 +168,16 @@ impl Op {
       Op::AddStrokes { strokes, .. } => strokes.iter_mut().for_each(Stroke::canonicalize),
       _ => {}
     }
+  }
+
+  /// Whether it writes a text as a whole that can merge per character.
+  pub(crate) fn writes_text(&self) -> bool {
+    let content = match self {
+      Op::CreateBlock { block, .. } => &block.content,
+      Op::UpdateBlock { content: Some(c), .. } => c,
+      _ => return false,
+    };
+    matches!(content, BlockContent::Text(t) if crate::text::mergeable(t))
   }
 
   /// See [`crate::text::with_unique_ids`].
@@ -266,6 +280,9 @@ pub struct Envelope {
   /// changed since the last one this device wrote.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub seen: Option<BTreeMap<Uuid, u64>>,
+  /// The id of the text that `op` writes as a whole, see [`Op::writes_text`].
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub text: Option<TextId>,
   pub op: Op,
 }
 
@@ -328,7 +345,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    9,
+    10,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -343,7 +360,7 @@ mod tests {
      DeleteBlock: id\n\
      AddStrokes: block strokes after revive\n\
      RemoveStrokes: block ids\n\
-     TextUpdate: block update\n\
+     TextUpdate: block text update\n\
      AddAsset: asset\n\
      PutDocument: document",
     "Stroke: id tool color width fit_to_curve points\n\
@@ -404,6 +421,7 @@ mod tests {
     assert_eq!(serde_json::from_value::<Op>(v).unwrap(), clear);
 
     let env = Envelope {
+      text: None,
       seq: 12,
       clock: 40,
       time: 1_764_845_000_000,
@@ -415,6 +433,7 @@ mod tests {
       r#"{"seq":12,"clock":40,"time":1764845000000,"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000001"}}"#
     );
     let env = Envelope {
+      text: None,
       seen: Some(BTreeMap::from([(Uuid::from_u128(2), 7)])),
       ..env
     };

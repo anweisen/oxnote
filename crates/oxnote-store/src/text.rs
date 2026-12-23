@@ -40,6 +40,10 @@ pub(crate) use writer::WriterSlot;
 
 const TEXT: &str = "t";
 
+/// Which text a block has: random, made whenever its content is written as a whole, and in the log with it. An update
+/// names the text it was made for and applies to no other: the numbers of its characters mean others there, or none.
+pub type TextId = u64;
+
 /// Whether a block's content can merge per character.
 pub fn mergeable(content: &TextContent) -> bool {
   content.items.iter().all(|i| matches!(i, TextItem::Paragraph(_)))
@@ -203,16 +207,14 @@ fn changed_ranges(old: &[TextItem], new: &[TextItem]) -> Vec<(Range<usize>, Rang
   out
 }
 
-/// Client id of the base document for a block's `generation`. Always distinct from [`random_client`] (which has bit 52
-/// set) and fits in a 1-byte varint so Yrs origins referencing the base stay compact.
-fn base_client(generation: u32) -> u64 {
-  u64::from(generation) + 1
-}
+/// Client id of the base of each document. Never a [`random_client`] (which has bit 52 set), and one byte in each Yrs
+/// origin that names the base.
+const BASE_CLIENT: u64 = 1;
 
 /// Id of every paragraph without a start, the same on every device: what one typed into a paragraph that another deleted.
-fn tail(block: BlockId, generation: u32) -> NodeId {
-  let mut name = *b"tail\0\0\0\0";
-  name[4..].copy_from_slice(&generation.to_le_bytes());
+fn tail(block: BlockId, text: TextId) -> NodeId {
+  let mut name = *b"tail\0\0\0\0\0\0\0\0";
+  name[4..].copy_from_slice(&text.to_le_bytes());
   NodeId::derived(block.0, &name)
 }
 
@@ -221,6 +223,11 @@ fn tail(block: BlockId, generation: u32) -> NodeId {
 /// collides with [`base_client`].
 pub(crate) fn random_client() -> u64 {
   (uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 52) - 1)) | (1 << 52)
+}
+
+/// How many numbers `client` has used in `doc`.
+fn clock(doc: &Doc, client: u64) -> u32 {
+  doc.transact().state_vector().get(&ClientID::new(client))
 }
 
 /// A number that no document had before.
@@ -248,7 +255,6 @@ pub struct TextDoc {
   doc: Doc,
   /// Replaced with every change: documents with the same version hold the same.
   version: u64,
-  generation: u32,
   /// `None` for a document made here until an update from the logs needs it.
   journal: Option<Journal>,
   /// Whether the block shows the text as [`TextDoc::content`] gives it, not as it was before its first update.
@@ -269,11 +275,11 @@ struct Saved {
 
 impl TextDoc {
   /// The deterministic base for `content` (which must be mergeable).
-  fn base(block: BlockId, generation: u32, content: &TextContent) -> Option<Self> {
+  fn base(block: BlockId, text_id: TextId, content: &TextContent) -> Option<Self> {
     if !mergeable(content) {
       return None;
     }
-    let doc = new_doc(base_client(generation));
+    let doc = new_doc(BASE_CLIENT);
     let text = doc.get_or_insert_text(TEXT);
     {
       // one piece per paragraph, from the last to the first: Yrs then keeps them apart, and an edit splits a short one
@@ -288,10 +294,9 @@ impl TextDoc {
     Some(Self {
       doc,
       version: new_version(),
-      generation,
       journal: None,
       as_read: false,
-      tail: tail(block, generation),
+      tail: tail(block, text_id),
       pieces: None,
     })
   }
@@ -334,7 +339,7 @@ impl TextDoc {
     self.journal.as_ref().is_some_and(Journal::is_missing)
   }
 
-  fn load(saved: Saved, generation: u32, tail: NodeId, doc: Doc) -> Option<Self> {
+  fn load(saved: Saved, tail: NodeId, doc: Doc) -> Option<Self> {
     doc.get_or_insert_text(TEXT);
     let mut applying = Applying::new(false);
     for update in std::iter::once(&saved.state).chain(&saved.updates) {
@@ -345,7 +350,6 @@ impl TextDoc {
     Some(Self {
       doc,
       version: new_version(),
-      generation,
       journal: Some(Journal::new(saved, missing)),
       as_read: true,
       tail,
@@ -360,8 +364,8 @@ impl Clone for TextDoc {
     reason = "a document always decodes the state it encoded itself"
   )]
   fn clone(&self) -> Self {
-    let mut copy = Self::load(self.saved(), self.generation, self.tail, new_doc(random_client()))
-      .expect("a document decodes its own state");
+    let mut copy =
+      Self::load(self.saved(), self.tail, new_doc(random_client())).expect("a document decodes its own state");
     copy.version = self.version;
     copy.as_read = self.as_read;
     copy
@@ -370,16 +374,17 @@ impl Clone for TextDoc {
 
 impl std::fmt::Debug for TextDoc {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    write!(f, "TextDoc(generation {})", self.generation)
+    write!(f, "TextDoc(version {})", self.version)
   }
 }
 
-/// The text documents of a notebook's blocks, plus each block's generation (bumped when its content is replaced as a
-/// whole). Part of the state; equality is the blocks' content, so it never makes two states unequal by itself.
+/// The text documents of a notebook's blocks, and the id of each block's text. Part of the state; equality is the
+/// blocks' content, so it never makes two states unequal by itself.
 #[derive(Clone, Debug, Default)]
 pub struct TextDocs {
   docs: HashMap<BlockId, Arc<TextDoc>>,
-  generations: HashMap<BlockId, u32>,
+  /// Of the texts that can merge.
+  ids: HashMap<BlockId, TextId>,
 }
 
 impl PartialEq for TextDocs {
@@ -388,11 +393,11 @@ impl PartialEq for TextDocs {
   }
 }
 
-/// A block's text document and generation, moved with the block to another page.
+/// A block's text document and the id of its text, moved with the block to another page.
 #[derive(Debug, Default)]
 pub(crate) struct BlockText {
   doc: Option<Arc<TextDoc>>,
-  generation: Option<u32>,
+  id: Option<TextId>,
 }
 
 /// A block's text at one moment: what is typed into it can be merged with what the block holds later
@@ -401,7 +406,7 @@ pub(crate) struct BlockText {
 pub struct TextBase {
   content: BaseText,
   doc: Option<Arc<TextDoc>>,
-  generation: u32,
+  id: Option<TextId>,
 }
 
 #[derive(Clone, Debug)]
@@ -412,12 +417,12 @@ enum BaseText {
 }
 
 impl TextBase {
-  /// The text of a block that is only being created with `content`.
-  pub fn created(content: TextContent) -> Self {
+  /// The text `id` as it was written, with `content`.
+  pub(crate) fn written(id: Option<TextId>, content: TextContent) -> Self {
     Self {
       content: BaseText::Own(content),
       doc: None,
-      generation: 0,
+      id,
     }
   }
 
@@ -437,9 +442,7 @@ impl TextBase {
     if let Some(doc) = &self.doc {
       docs.docs.insert(block, doc.clone());
     }
-    if self.generation != 0 {
-      docs.generations.insert(block, self.generation);
-    }
+    docs.ids.extend(self.id.map(|id| (block, id)));
     docs
   }
 
@@ -456,17 +459,27 @@ impl TextBase {
       }
     }
     self.doc = docs.docs.remove(&block);
-    self.generation = docs.generations.get(&block).copied().unwrap_or(0);
     self
   }
 }
 
 impl TextDocs {
+  /// The id of the text of `block`; `None` if it cannot merge.
+  pub(crate) fn id(&self, block: BlockId) -> Option<TextId> {
+    self.ids.get(&block).copied()
+  }
+
+  /// How many numbers `client` has used in the text of `block`.
+  pub(crate) fn clock(&self, block: BlockId, client: u64) -> u32 {
+    let doc = self.docs.get(&block);
+    doc.map_or(0, |d| clock(&d.doc, client))
+  }
+
   /// `block` alone, whose text is `content`.
   fn only(&self, block: BlockId) -> Self {
     Self {
       docs: self.docs.get(&block).map(|d| (block, d.clone())).into_iter().collect(),
-      generations: self.generations.get(&block).map(|g| (block, *g)).into_iter().collect(),
+      ids: self.id(block).map(|id| (block, id)).into_iter().collect(),
     }
   }
 
@@ -479,7 +492,7 @@ impl TextDocs {
     TextBase {
       content,
       doc: self.docs.get(&block).cloned(),
-      generation: self.generations.get(&block).copied().unwrap_or(0),
+      id: self.id(block),
     }
   }
 
@@ -494,7 +507,7 @@ impl TextDocs {
       (None, None) => true,
       _ => false,
     };
-    same_doc && self.generations.get(&block).copied().unwrap_or(0) == base.generation
+    same_doc && self.id(block) == base.id
   }
 
   /// `typed`, an edit of `base`, merged with the text of `block`, now `content`. `None` if they cannot merge: other
@@ -506,8 +519,7 @@ impl TextDocs {
     base: &TextBase,
     typed: &TextContent,
   ) -> Option<TextBase> {
-    let current = self.generations.get(&block).copied().unwrap_or(0);
-    if current != base.generation {
+    if self.id(block) != base.id {
       return None;
     }
     let mut ours = base.to_docs(block);
@@ -518,7 +530,7 @@ impl TextDocs {
     }
     let ours = match ours.docs.get(&block) {
       Some(d) => d.saved(),
-      None => TextDoc::base(block, current, base.content())?.saved(),
+      None => TextDoc::base(block, base.id.unwrap_or_default(), base.content())?.saved(),
     };
     let mut docs = self.only(block);
     let mut merged = content.clone();
@@ -529,14 +541,14 @@ impl TextDocs {
   }
 
   pub fn is_empty(&self) -> bool {
-    self.docs.is_empty() && self.generations.is_empty()
+    self.docs.is_empty() && self.ids.is_empty()
   }
 
   /// Removes and returns what is kept for `block`.
   pub(crate) fn take(&mut self, block: BlockId) -> BlockText {
     BlockText {
       doc: self.docs.remove(&block),
-      generation: self.generations.remove(&block),
+      id: self.ids.remove(&block),
     }
   }
 
@@ -544,16 +556,18 @@ impl TextDocs {
     if let Some(doc) = text.doc {
       self.docs.insert(block, doc);
     }
-    if let Some(generation) = text.generation {
-      self.generations.insert(block, generation);
+    if let Some(id) = text.id {
+      self.ids.insert(block, id);
     }
   }
 
-  /// The block's content was replaced as a whole: updates of the old text no longer apply.
-  pub fn replaced(&mut self, block: BlockId) {
-    if self.docs.remove(&block).is_some() || self.generations.contains_key(&block) {
-      *self.generations.entry(block).or_default() += 1;
-    }
+  /// The content of `block` was written as a whole, as text `id` if it can merge. Updates of another text do not apply.
+  pub(crate) fn replaced(&mut self, block: BlockId, id: Option<TextId>) {
+    self.docs.remove(&block);
+    match id {
+      Some(id) => self.ids.insert(block, id),
+      None => self.ids.remove(&block),
+    };
   }
 
   /// The update that turns `block`'s text (now `old`) into `new`, written as `client`; `None` if either content
@@ -564,7 +578,7 @@ impl TextDocs {
 
   /// Whether an edit of `base` is one of `block`, now `now`, without anything to add or to merge.
   pub(crate) fn is_base(&self, block: BlockId, now: &TextContent, base: &TextBase) -> bool {
-    base.content() == now || self.generations.get(&block).copied().unwrap_or(0) != base.generation
+    base.content() == now || self.id(block) != base.id
   }
 
   /// [`TextDocs::update`] for `new` typed into `base`, which holds everything of `block`, now `now`, and maybe text
@@ -581,13 +595,13 @@ impl TextDocs {
     if self.is_base(block, now, base) {
       return self.update(block, now, new, client).into_iter().collect();
     }
-    let current = base.generation;
+    let text_id = base.id.unwrap_or_default();
     let ahead = |whole: bool| {
       let saved = base.doc.as_ref()?.saved();
       let typed = TextWriter::new(&base.to_docs(block), block, base.content(), client)?.write(base.content(), new);
       let known = match self.docs.get(&block) {
         Some(d) => d.doc.transact().state_vector(),
-        None => TextDoc::base(block, current, now)?.doc.transact().state_vector(),
+        None => TextDoc::base(block, text_id, now)?.doc.transact().state_vector(),
       };
       let complete = Saved {
         state: saved.state,
@@ -596,7 +610,7 @@ impl TextDocs {
       let state = if whole {
         complete.state
       } else {
-        let complete = TextDoc::load(complete, current, tail(block, current), new_doc(random_client()))?.doc;
+        let complete = TextDoc::load(complete, tail(block, text_id), new_doc(random_client()))?.doc;
         complete.transact().encode_diff_v1(&known)
       };
       let mut parts = vec![state];
@@ -637,7 +651,7 @@ impl TextDocs {
       docs,
       waiting,
       unread,
-      generations: self.generations.iter().map(|(b, g)| (*b, *g)).collect(),
+      ids: self.ids.iter().map(|(b, id)| (*b, *id)).collect(),
     }
   }
 
@@ -646,20 +660,20 @@ impl TextDocs {
       .docs
       .into_iter()
       .filter_map(|(b, s)| {
-        let g = saved.generations.get(&b).copied().unwrap_or(0);
+        let id = saved.ids.get(&b).copied().unwrap_or_default();
         let updates = saved.waiting.get(&b).into_iter().flatten();
         let doc = Saved {
           state: crate::points::unbase64(&s)?,
           updates: updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?,
         };
-        let mut doc = TextDoc::load(doc, g, tail(b, g), new_doc(random_client()))?;
+        let mut doc = TextDoc::load(doc, tail(b, id), new_doc(random_client()))?;
         doc.as_read = !saved.unread.contains(&b);
         Some((b, Arc::new(doc)))
       })
       .collect();
     Self {
       docs,
-      generations: saved.generations.into_iter().collect(),
+      ids: saved.ids.into_iter().collect(),
     }
   }
 }
@@ -676,7 +690,7 @@ pub struct SavedTextDocs {
   #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
   unread: BTreeSet<BlockId>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-  generations: BTreeMap<BlockId, u32>,
+  ids: BTreeMap<BlockId, TextId>,
 }
 
 #[cfg(test)]

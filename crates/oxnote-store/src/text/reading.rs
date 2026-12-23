@@ -91,7 +91,7 @@ impl Journal {
           state: self.saved.state.clone(),
           updates: before.to_vec(),
         };
-        let complete = TextDoc::load(complete, 0, NodeId(uuid::Uuid::nil()), new_doc(random_client()))?;
+        let complete = TextDoc::load(complete, NodeId(uuid::Uuid::nil()), new_doc(random_client()))?;
         Some(Saved {
           state: complete.encode(),
           updates: since.to_vec(),
@@ -286,7 +286,7 @@ impl TextDoc {
     }
     journal.back_to(before);
     let saved = journal.saved.clone();
-    if let Some(before) = Self::load(saved, self.generation, self.tail, new_doc(random_client())) {
+    if let Some(before) = Self::load(saved, self.tail, new_doc(random_client())) {
       self.doc = before.doc;
     }
     None
@@ -417,10 +417,10 @@ impl TextDocs {
   /// Applies Yrs updates to `block`, whose content is `content`, in order. Any that do not decode are left out. `None`
   /// if the block cannot merge, or if its text stays as it is.
   pub(crate) fn apply_all(&mut self, block: BlockId, content: &TextContent, updates: &[Vec<u8>]) -> Option<Reading> {
-    let generation = *self.generations.entry(block).or_default();
+    let id = self.id(block).unwrap_or_default();
     let doc = match self.docs.entry(block) {
       std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-      std::collections::hash_map::Entry::Vacant(e) => e.insert(Arc::new(TextDoc::base(block, generation, content)?)),
+      std::collections::hash_map::Entry::Vacant(e) => e.insert(Arc::new(TextDoc::base(block, id, content)?)),
     };
     Arc::make_mut(doc).take_all(content, updates)
   }

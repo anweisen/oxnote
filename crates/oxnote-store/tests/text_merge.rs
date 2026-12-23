@@ -4,8 +4,8 @@ mod common;
 
 use common::*;
 use oxnote_core::{
-  Alignment, Block, BlockContent, BlockId, Color, ListKind, ListMarker, NodeId, Paragraph, Point, Tag, TextContent,
-  TextItem, TextRun, TextStyle,
+  Alignment, Block, BlockContent, BlockId, Color, ListKind, ListMarker, NodeId, PageId, Paragraph, Point, Tag,
+  TextContent, TextItem, TextRun, TextStyle,
 };
 use oxnote_store::text::mergeable;
 use oxnote_store::{MemoryStorage, Op, Store};
@@ -424,7 +424,18 @@ fn typing_merges_whatever_the_import_and_the_logs_hold() {
     a.refresh().unwrap();
     if damaged {
       let update = vec![1, 2, 3, 250];
-      a.apply(vec![Op::TextUpdate { block: id, update }], 3).unwrap();
+      let Some(Op::TextUpdate { text, .. }) = a.text_update(id, &content(&["other"])).unwrap() else {
+        panic!()
+      };
+      a.apply(
+        vec![Op::TextUpdate {
+          block: id,
+          text,
+          update,
+        }],
+        3,
+      )
+      .unwrap();
     }
     exchange(&mut a, &mut b);
     for (store, i, typed) in [(&mut a, 0, " by a"), (&mut b, 2, " by b")] {
@@ -445,5 +456,107 @@ fn typing_merges_whatever_the_import_and_the_logs_hold() {
     let want = ["one by a", "two", "three by b"];
     assert_eq!(plain(&a, id), want, "repeated ids: {repeated}, damaged: {damaged}");
     assert_eq!(restart(&a).notebook(), a.notebook());
+  }
+}
+
+/// How a text can be replaced as a whole.
+#[derive(Clone, Copy, Debug)]
+enum Replace {
+  Update,
+  Create,
+  /// On another page.
+  Move,
+}
+
+const REPLACES: [Replace; 3] = [Replace::Update, Replace::Create, Replace::Move];
+
+/// Replaces the text of the block by paragraphs `new`.
+fn replace(store: &mut Store<MemoryStorage>, id: BlockId, how: Replace, new: &[&str], now: i64) {
+  let old = store.block(id).unwrap().unwrap();
+  let text = BlockContent::Text(content(new));
+  let create = |page| {
+    let mut block = old.block.clone();
+    block.content = text.clone();
+    let pos = old.pos.clone();
+    Op::CreateBlock { page, pos, block }
+  };
+  let ops = match how {
+    Replace::Update => vec![whole(id, text)],
+    Replace::Create => vec![create(old.page)],
+    Replace::Move => {
+      let page = PageId::new();
+      let section = store.meta().pages[&old.page].section;
+      let new_page = Op::CreatePage {
+        id: page,
+        section,
+        pos: "z".into(),
+        title: String::new(),
+        level: 0,
+        created_ms: None,
+        modified_ms: None,
+        author: None,
+        background: None,
+      };
+      vec![new_page, create(page)]
+    }
+  };
+  store.apply(ops, now).unwrap();
+}
+
+/// Raises the clock of `store`, so that what it writes next sorts after what others write now.
+fn get_ahead(store: &mut Store<MemoryStorage>) {
+  for name in ["a", "b", "c", "d"] {
+    let name = Some(name.into());
+    store.apply(vec![Op::SetNotebook { name, color: None }], 3).unwrap();
+  }
+}
+
+/// Seed 2616 of the store's random tests: the first device replaces a text it has typed in and types on, while the
+/// second one changes what the first had typed. Its update names characters of the old text, whose numbers the first
+/// device must not use again.
+#[test]
+fn typing_after_a_replace_does_not_bring_in_an_edit_of_the_old_text() {
+  for how in REPLACES {
+    let (mut a, mut b, id) = pair_with_text(&["one"]);
+    edit(&mut a, id, &[(Some(0), "one"), (None, "typed")], 2);
+    exchange(&mut a, &mut b);
+    let BlockContent::Text(mut text) = b.block(id).unwrap().unwrap().block.content else {
+      panic!()
+    };
+    let TextItem::Paragraph(p) = &mut text.items[1] else {
+      panic!()
+    };
+    p.level = 1;
+    get_ahead(&mut b);
+    let op = b.text_update(id, &text).unwrap().unwrap();
+    b.apply(vec![op], 3).unwrap();
+    replace(&mut a, id, how, &["new"], 3);
+    exchange(&mut a, &mut b);
+    edit(&mut a, id, &[(Some(0), "new"), (None, "again")], 4);
+    exchange(&mut a, &mut b);
+    let BlockContent::Text(text) = a.block(id).unwrap().unwrap().block.content else {
+      panic!()
+    };
+    let levels = text.items.iter().map(|i| match i {
+      TextItem::Paragraph(p) => p.level,
+      _ => panic!(),
+    });
+    assert_eq!(levels.collect::<Vec<_>>(), [0, 0], "{how:?}");
+    assert_eq!(plain(&a, id), ["new", "again"], "{how:?}");
+    assert_eq!(restart(&a).notebook(), a.notebook(), "{how:?}");
+  }
+}
+
+/// The same for a text in which nobody has typed yet.
+#[test]
+fn typing_in_a_text_does_not_go_into_the_one_that_replaced_it() {
+  for how in REPLACES {
+    let (mut a, mut b, id) = pair_with_text(&["hello world"]);
+    get_ahead(&mut b);
+    type_into(&mut b, id, &["hello brave world"], 3);
+    replace(&mut a, id, how, &["quite another text"], 3);
+    exchange(&mut a, &mut b);
+    assert_eq!(plain(&a, id), ["quite another text"], "{how:?}");
+    assert_eq!(restart(&a).notebook(), a.notebook(), "{how:?}");
   }
 }
