@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::conflict::PageConflicts;
 use crate::op::{Op, Patch};
-use crate::text::{TextBase, TextDocs, TextId, WriterSlot, random_client};
+use crate::text::{TextBase, TextDocs, TextId, TextRef, WriterSlot, random_client};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 const MAX_DEPTH: usize = 64;
@@ -488,7 +488,10 @@ impl State {
     let (old, text) = (page.blocks.get(&block)?, page.texts.id(block)?);
     let update = page.texts.update_with(&mut self.writer, old, new, client)?;
     self.numbers.insert(text, (client, self.writer.clock()));
-    Some(Op::TextUpdate { block, text, update })
+    Some(Op::TextUpdate {
+      text: TextRef { block, id: text },
+      update,
+    })
   }
 
   /// Gets the next [`State::text_update`] of a long text ready on another thread.
@@ -519,14 +522,17 @@ impl State {
     if docs.is_base(block, now, base) {
       return self.text_update(block, new).into_iter().collect();
     }
-    let Some(text) = docs.id(block) else {
+    let Some(id) = docs.id(block) else {
       return Vec::new();
     };
     // `base` can be older than what this store has written since
     let updates = docs.update_from(block, now, base, new, random_client());
     updates
       .into_iter()
-      .map(|update| Op::TextUpdate { block, text, update })
+      .map(|update| Op::TextUpdate {
+        text: TextRef { block, id },
+        update,
+      })
       .collect()
   }
 
@@ -862,8 +868,7 @@ impl State {
         self.sync_stats(page);
       }
       Op::TextUpdate {
-        block,
-        text: made_for,
+        text: TextRef { block, id: made_for },
         update,
       } => {
         let Some(page) = self.block_page(block) else {

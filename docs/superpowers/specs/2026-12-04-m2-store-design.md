@@ -198,7 +198,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
-| `text_update {block, text, update}` | Yrs update of a text block's text (M6), for the text with id `text` only (M12-9): concurrent typing merges per character |
+| `text_update {text, update}` | Yrs update of a text block's text (M6), for one text only (M12-9): `text` is base64url of the block id (16 bytes) and the text id (8 bytes, little endian): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
 

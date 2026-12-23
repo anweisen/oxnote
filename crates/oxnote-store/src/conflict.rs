@@ -19,6 +19,7 @@ use uuid::Uuid;
 use crate::op::{Op, OrderKey};
 use crate::state::State;
 use crate::status::{Conflict, ConflictKind};
+use crate::text::TextRef;
 
 /// Conflicts kept for the status; older ones are only counted.
 pub(crate) const KEPT: usize = 200;
@@ -272,7 +273,10 @@ impl ConflictTracker {
           state.conflicts_mut(at).writes.insert(block.id, key);
         }
       }
-      Op::TextUpdate { block, .. } => {
+      Op::TextUpdate {
+        text: TextRef { block, .. },
+        ..
+      } => {
         let page = state.block_page(*block);
         if self.lost_to_delete(key, block.0) || self.page_lost(key, page) {
           return;

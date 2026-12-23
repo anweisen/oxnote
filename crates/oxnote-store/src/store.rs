@@ -26,7 +26,7 @@ use crate::segment::{device_of, folder_device, original_of, parse_segment, segme
 use crate::state::{BlockState, MetaState, PageData, State};
 use crate::status::clash_text;
 use crate::storage::{FileStat, MemoryStorage, Storage};
-use crate::text::{TextBase, TextId, random_client};
+use crate::text::{TextBase, TextId, TextRef, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
 /// format, M12-7; 4: updates name their text, M12-9).
@@ -2642,7 +2642,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       Op::UpdateBlock { id, .. }
       | Op::DeleteBlock { id }
-      | Op::TextUpdate { block: id, .. }
+      | Op::TextUpdate {
+        text: TextRef { block: id, .. },
+        ..
+      }
       | Op::AddStrokes { block: id, .. }
       | Op::RemoveStrokes { block: id, .. } => {
         if let Some(p) = self.resolve_block(*id)? {

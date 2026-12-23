@@ -46,6 +46,39 @@ const TEXT: &str = "t";
 /// names the text it was made for and applies to no other: the numbers of its characters mean others there, or none.
 pub type TextId = u64;
 
+/// The text `id` of `block`. One string in the log, shorter than the block's id alone would be: there is one with each
+/// key typed, and the time to open or refresh goes with the length of the logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRef {
+  pub block: BlockId,
+  pub id: TextId,
+}
+
+impl Serialize for TextRef {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    let mut bytes = [0; 24];
+    let (block, id) = bytes.split_at_mut(16);
+    block.copy_from_slice(self.block.0.as_bytes());
+    id.copy_from_slice(&self.id.to_le_bytes());
+    s.serialize_str(&crate::points::base64(&bytes))
+  }
+}
+
+impl<'de> Deserialize<'de> for TextRef {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    let bytes = crate::points::bytes64::deserialize(d)?;
+    let (Some((block, id)), 24) = (bytes.split_first_chunk(), bytes.len()) else {
+      return Err(serde::de::Error::custom("a text is named by 24 bytes"));
+    };
+    let mut le = [0; 8];
+    le.copy_from_slice(id);
+    Ok(Self {
+      block: BlockId(uuid::Uuid::from_bytes(*block)),
+      id: u64::from_le_bytes(le),
+    })
+  }
+}
+
 /// Whether a block's content can merge per character.
 pub fn mergeable(content: &TextContent) -> bool {
   content.items.iter().all(|i| matches!(i, TextItem::Paragraph(_)))

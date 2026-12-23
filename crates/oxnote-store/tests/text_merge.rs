@@ -427,15 +427,7 @@ fn typing_merges_whatever_the_import_and_the_logs_hold() {
       let Some(Op::TextUpdate { text, .. }) = a.text_update(id, &content(&["other"])).unwrap() else {
         panic!()
       };
-      a.apply(
-        vec![Op::TextUpdate {
-          block: id,
-          text,
-          update,
-        }],
-        3,
-      )
-      .unwrap();
+      a.apply(vec![Op::TextUpdate { text, update }], 3).unwrap();
     }
     exchange(&mut a, &mut b);
     for (store, i, typed) in [(&mut a, 0, " by a"), (&mut b, 2, " by b")] {

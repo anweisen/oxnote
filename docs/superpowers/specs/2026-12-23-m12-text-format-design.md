@@ -364,7 +364,9 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
 update that builds on one of them would find its place at the other, on some devices or on all. Two rules rule it out:
 
 - **A text has an id.** An operation that writes a text as a whole (`create_block`, `update_block` with content) carries
-  a random `text` (`TextId`) in its envelope, and each `text_update` names the one it was made for. An update applies to
+  a random `text` (`TextId`) in its envelope, and each `text_update` names the one it was made for
+  (`TextRef`: block and text in one string of 32 characters, which keeps the line shorter than it was before; a refresh
+  reads all of a segment, so 24 bytes more per key made it up to 19 % slower). An update applies to
   the text it names and to no other, whatever order the segments come in. Before, a generation number counted the
   replacements on each device; the base of a text that nobody had typed in and that of its replacement had the same
   names, so typing into "hello world" went into "quite another text" that replaced it.

@@ -8,6 +8,7 @@ use oxnote_core::{Block, NotebookId, PageId, Paragraph, Point, SectionId, TextRu
 use uuid::Uuid;
 
 use super::*;
+use crate::text::TextRef;
 use crate::text::reading::tests::{GARBAGE, half_an_update};
 use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::{Counts, counted};
@@ -362,8 +363,7 @@ fn round(seed: u64, steps: usize) {
         let text = text_id(&mut a, id).unwrap();
         a.apply(
           vec![Op::TextUpdate {
-            block: id,
-            text,
+            text: TextRef { block: id, id: text },
             update,
           }],
           0,
@@ -410,8 +410,7 @@ fn history(r: &mut Rng, steps: usize) -> MemoryStorage {
           _ => GARBAGE[r.below(GARBAGE.len())].to_vec(),
         };
         text_id(from, id).map(|text| Op::TextUpdate {
-          block: id,
-          text,
+          text: TextRef { block: id, id: text },
           update,
         })
       }
@@ -928,7 +927,7 @@ fn check_numbers(log: &MemoryStorage, at: &str) {
     let line = serde_json::from_slice::<crate::Envelope>(line);
     if let Ok(Op::TextUpdate { text, update, .. }) = line.map(|l| l.op) {
       for ((client, number), c) in characters(&update) {
-        let before = *known.entry((text, client, number)).or_insert(c);
+        let before = *known.entry((text.id, client, number)).or_insert(c);
         assert_eq!(before, c, "{at}: {path}: number {number} of {client} twice");
       }
     }

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
-use crate::text::TextId;
+use crate::text::{TextId, TextRef};
 
 /// A field that can be kept (`None`, absent in JSON), cleared (`Some(None)`, `null`) or set.
 pub type Patch<T> = Option<Option<T>>;
@@ -144,9 +144,8 @@ pub enum Op {
   },
   /// A Yrs update of a text block's text (M6): concurrent typing merges per character. See [`crate::text`].
   TextUpdate {
-    block: BlockId,
     /// The text it was made for; it applies to no other.
-    text: TextId,
+    text: TextRef,
     #[serde(with = "crate::points::bytes64")]
     update: Vec<u8>,
   },
@@ -360,7 +359,7 @@ mod tests {
      DeleteBlock: id\n\
      AddStrokes: block strokes after revive\n\
      RemoveStrokes: block ids\n\
-     TextUpdate: block text update\n\
+     TextUpdate: text update\n\
      AddAsset: asset\n\
      PutDocument: document",
     "Stroke: id tool color width fit_to_curve points\n\
