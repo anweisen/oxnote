@@ -176,7 +176,7 @@ update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full t
 
 ### M12-8 Text updates out of order, half applied, and imports with repeated ids
 
-Status: all three points done, second review (from the re-review of M12-7, 2026-12-23).
+Status: done (2026-12-23, from the re-review of M12-7).
 
 - **Yrs can stay behind after updates out of order**: done 2026-12-23. Of 20,000 random histories of plain Yrs documents
   8 to 909 miss text, depending on their size, none if each client's updates come in order. Cause: of a chain of blocks
@@ -203,7 +203,7 @@ which they came; no update stays half applied. Random store tests with segments 
 
 ### M12-9 Typed text lands in the text that replaced its own
 
-Status: in review (2026-12-23; found while M12-8 was made, older than that). Rules:
+Status: done (2026-12-23; found while M12-8 was made, older than that). Rules:
 [text format](../specs/2026-12-23-m12-text-format-design.md), "Which text an update is for".
 
 - Seed 2616 of `edits_with_a_kept_writer_are_what_the_log_says`: a paragraph got level 1 that nobody typed there. Device

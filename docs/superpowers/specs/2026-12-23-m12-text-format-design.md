@@ -199,7 +199,7 @@ of them for each update, and where one of them fails nothing says which.
 - An update must hold all it needs that may be missing elsewhere, or two can wait for each other for good. One edit
   does. What an open box brings along (`TextDocs::update_from`) is put together from many: if it has characters that
   were not typed in that box, all of the text goes along, which builds on nothing else. That happens once after files of
-  a log went away under an open box with unwritten text.
+  a log went away under an open box with unwritten text, and in the write after a failed one.
 - A document has no gap as far as Yrs knows, so it can be encoded, and a `TextWriter` stays while something is missing.
   Snapshots keep what waits beside the state.
 - Most logs miss nothing: there the updates of a run go into one Yrs transaction, which takes less time than one each.

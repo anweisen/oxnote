@@ -7,7 +7,7 @@ use oxnote_core::{
   Alignment, Block, BlockContent, BlockId, Color, ListKind, ListMarker, NodeId, PageId, Paragraph, Point, Tag,
   TextContent, TextItem, TextRun, TextStyle,
 };
-use oxnote_store::text::mergeable;
+use oxnote_store::text::{TextBase, mergeable};
 use oxnote_store::{MemoryStorage, Op, Store};
 use uuid::Uuid;
 
@@ -644,6 +644,47 @@ fn text_that_two_boxes_bring_along_does_not_wait_for_each_other() {
     &[&edits.files[0], &edits.files[1], &one, &other],
   );
   assert_eq!(plain(&all, edits.id), ["ZxhelloDy"]);
+}
+
+/// As above, but each box's first write failed, so it types on with that update in its base.
+#[test]
+fn text_brought_along_after_a_failed_write_does_not_wait_for_each_other() {
+  let edits = edits("hello", &[(2, "Zhello"), (3, "ZhelloD")]);
+  let id = edits.id;
+  let write = |n: u128, left: usize, first: &str, then: &str| {
+    let with = |new: &str, base: &TextBase| {
+      let mut text = base.content().clone();
+      let TextItem::Paragraph(p) = &mut text.items[0] else {
+        panic!()
+      };
+      p.runs = vec![TextRun::plain(new)];
+      text
+    };
+    let mut all = open(device(n), &edits.start, &edits.files.iter().collect::<Vec<_>>());
+    let base = all.text_base(id).unwrap().unwrap();
+    let mut store = open(device(n), &edits.start, &[&edits.files[left]]);
+    let base = store.rebase_text(id, &base, base.content()).unwrap().unwrap();
+    let failed = store.text_update_from(id, &base, &with(first, &base)).unwrap();
+    let failed: Vec<_> = failed
+      .into_iter()
+      .map(|op| match op {
+        Op::TextUpdate { update, .. } => update,
+        op => panic!("{op:?}"),
+      })
+      .collect();
+    let base = store.text_base(id).unwrap().unwrap().with_updates(id, &failed);
+    let before = store.storage().files().clone();
+    let ops = store.text_update_from(id, &base, &with(then, &base)).unwrap();
+    store.apply(ops, 3).unwrap();
+    assert_eq!(plain(&store, id), [then]);
+    let now = store.storage().files().iter();
+    let new = now.filter(|(p, d)| p.starts_with("log/") && before.get(*p) != Some(d));
+    new.map(|(p, d)| (p.clone(), d.clone())).collect::<Files>()
+  };
+  let one = write(4, 0, "ZxhelloD", "ZxxhelloD");
+  let other = write(5, 1, "ZhelloDy", "ZhelloDyy");
+  let some = open(device(6), &edits.start, &[&one, &other]);
+  assert_eq!(plain(&some, id), ["ZxxhelloDyy"]);
 }
 
 /// With nothing missing, only what was typed is written, however often other devices wrote below the box.

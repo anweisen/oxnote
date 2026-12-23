@@ -498,18 +498,14 @@ impl TextBase {
 
   /// With `updates` in it, [`Op::TextUpdate`](crate::Op::TextUpdate)s of `block` that failed to be written. They may
   /// still have reached the log: merging adds them once either way.
+  ///
+  /// They can hold what others typed, so nothing of them counts as typed here: the next write carries all of the text.
   pub fn with_updates(mut self, block: BlockId, updates: &[Vec<u8>]) -> Self {
     if updates.is_empty() {
       return self;
     }
     let mut docs = self.to_docs(block);
     for update in updates {
-      let new = Incoming::read(update.into()).map(|u| u.new).unwrap_or_default();
-      let typed = |(client, range): &(ClientID, Range<u32>)| {
-        let known = docs.clock(block, client.get());
-        (range.start >= known).then_some((*client, range.start))
-      };
-      self.own.extend(new.iter().filter_map(typed));
       if let Some(edited) = docs.apply(block, self.content(), update) {
         self.content = BaseText::Own(edited);
       }
