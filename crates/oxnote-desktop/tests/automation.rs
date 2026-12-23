@@ -1907,7 +1907,12 @@ fn retry_failed_text_write(action: &str) {
   assert!(answer["error"].as_str().unwrap().contains("Text not saved"), "{answer}");
   assert!(!has_text(&notebook, "keep my draft"));
   std::fs::remove_file(blocker).unwrap();
-  c.ok(request);
+  // a refresh that met the blocker pauses edits until the next one
+  let until = Instant::now() + Duration::from_secs(30);
+  while c.send(&request).unwrap()["ok"] != true {
+    assert!(Instant::now() < until, "still not saved");
+    std::thread::sleep(Duration::from_millis(100));
+  }
   if action == "quit" {
     assert!(app.wait_exit(Duration::from_secs(30)).success());
   } else {
