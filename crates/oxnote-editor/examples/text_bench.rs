@@ -517,11 +517,162 @@ fn bench_removed(name: &str, lines: usize, next_bold: bool) {
   );
 }
 
+/// Select-all + restyle (toggle bold on every paragraph) in `store` and `editor`.
+fn bench_restyle(name: &str, content: TextContent) {
+  let (nb, _, block_id) = make_notebook(content.clone());
+  let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(1)).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  // Warm up document with one small edit so the base is built and writer is ready
+  let mut cur = content.clone();
+  if let TextItem::Paragraph(p) = &mut cur.items[0]
+    && let Some(run) = p.runs.last_mut()
+  {
+    run.text.push('x');
+  }
+  let op = store.text_update(block_id, &cur).unwrap().expect("warm");
+  store.apply(vec![op], 1).unwrap();
+
+  let mut toggled = cur.clone();
+  for item in &mut toggled.items {
+    if let TextItem::Paragraph(p) = item {
+      for r in &mut p.runs {
+        r.style.bold = !r.style.bold;
+      }
+    }
+  }
+  let mut times = Vec::new();
+  for step in 0..5 {
+    let target = if step % 2 == 0 { &toggled } else { &cur };
+    let t0 = Instant::now();
+    let op = store.text_update(block_id, target).unwrap().expect("restyle");
+    store.apply(vec![op], 2 + step as i64).unwrap();
+    times.push(t0.elapsed());
+  }
+  // the first one cuts what was whole paragraphs into runs
+  let (first, later) = (ms(times[0]), stats(&times[1..]).0);
+  println!("restyle {name:<12} first={first:7.3}ms later={later:7.3}ms");
+}
+
+/// Single 200 KB paragraph: typing 1 char, bolding 1 word in the middle, select-all + bold.
+fn bench_big_para() {
+  let content = prose_paragraphs(1, 200 * 1024);
+  let (nb, _, block_id) = make_notebook(content.clone());
+  let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(1)).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+
+  // Warm up document
+  let mut cur = content;
+  if let TextItem::Paragraph(p) = &mut cur.items[0] {
+    p.runs[0].text.push('x');
+  }
+  let op = store.text_update(block_id, &cur).unwrap().expect("warm");
+  store.apply(vec![op], 1).unwrap();
+
+  let mut type_times = Vec::new();
+  for step in 0..10 {
+    if let TextItem::Paragraph(p) = &mut cur.items[0] {
+      p.runs[0].text.insert(100_000, 'a');
+    }
+    let t0 = Instant::now();
+    let op = store.text_update(block_id, &cur).unwrap().expect("type");
+    store.apply(vec![op], 10 + step as i64).unwrap();
+    type_times.push(t0.elapsed());
+  }
+
+  let plain_text = match &cur.items[0] {
+    TextItem::Paragraph(p) => p.runs[0].text.clone(),
+    _ => panic!(),
+  };
+  let mut bold_word = cur.clone();
+  if let TextItem::Paragraph(p) = &mut bold_word.items[0] {
+    let mut mid = TextRun::plain(&plain_text[100_000..100_010]);
+    mid.style.bold = true;
+    p.runs = vec![
+      TextRun::plain(&plain_text[..100_000]),
+      mid,
+      TextRun::plain(&plain_text[100_010..]),
+    ];
+  }
+  let mut word_times = Vec::new();
+  for step in 0..7 {
+    let target = if step % 2 == 0 { &bold_word } else { &cur };
+    let t0 = Instant::now();
+    let op = store.text_update(block_id, target).unwrap().expect("word");
+    store.apply(vec![op], 30 + step as i64).unwrap();
+    word_times.push(t0.elapsed());
+  }
+  // Ensure back to plain
+  let op = store.text_update(block_id, &cur).unwrap().expect("reset");
+  store.apply(vec![op], 40).unwrap();
+
+  let mut all_bold = cur.clone();
+  if let TextItem::Paragraph(p) = &mut all_bold.items[0] {
+    p.runs[0].style.bold = true;
+  }
+  let mut all_times = Vec::new();
+  for step in 0..7 {
+    let target = if step % 2 == 0 { &all_bold } else { &cur };
+    let t0 = Instant::now();
+    let op = store.text_update(block_id, target).unwrap().expect("all");
+    store.apply(vec![op], 50 + step as i64).unwrap();
+    all_times.push(t0.elapsed());
+  }
+
+  println!(
+    "bigpara 200KB        type p50={:7.3}ms | word p50={:7.3}ms | all p50={:7.3}ms",
+    stats(&type_times).0,
+    stats(&word_times).0,
+    stats(&all_times).0,
+  );
+}
+
+/// Many boxes edited in one process followed by 100 key presses in a prose box.
+fn bench_many_boxes_key() {
+  for _ in 0..10 {
+    let content = prose_paragraphs(500, 1024);
+    let (nb, page_id, _) = make_notebook(content);
+    let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(2)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut ed = Editor::new(store);
+    ed.open_page(page_id).unwrap();
+    ed.text_click(Point::new(30.0, 30.0)).unwrap();
+    ed.text_insert("x").unwrap();
+    ed.tick(TEXT_COMMIT_MS + 10).unwrap();
+  }
+  let content = prose_paragraphs(500, 1024);
+  let (nb, page_id, _) = make_notebook(content);
+  let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(2)).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page_id).unwrap();
+  ed.text_click(Point::new(30.0, 30.0)).unwrap();
+  let mut keys = Vec::with_capacity(100);
+  for step in 1..=100 {
+    let pi = edit_para_index(step, 500);
+    ed.text_set_caret(TextPos::new(pi, usize::MAX), false).unwrap();
+    let t0 = Instant::now();
+    ed.text_insert("x").unwrap();
+    keys.push(t0.elapsed());
+  }
+  let (p50, max) = stats(&keys[1..]);
+  println!(
+    "manybox prose        key1={:6.3}ms | key p50={p50:6.3}ms max={max:6.3}ms",
+    ms(keys[0])
+  );
+}
+
 fn main() {
   let mut args = std::env::args().skip(1);
   let what = args.next();
   let lines = args.next().map_or(3000, |n| n.parse().expect("a number of lines"));
   match what.as_deref() {
+    Some("extra") => {
+      bench_restyle("long_fmt", formatted_paragraphs(2000));
+      bench_restyle("long_prose", prose_paragraphs(500, 1024));
+      bench_big_para();
+      bench_many_boxes_key();
+      return;
+    }
     Some("removed") => {
       bench_removed("same_style", lines, false);
       bench_removed("bold_next", lines, true);
