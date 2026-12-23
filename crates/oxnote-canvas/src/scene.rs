@@ -154,6 +154,7 @@ pub struct Scene {
   pub hidden_strokes: HashSet<(BlockId, StrokeId)>,
   /// Highlighter ink, drawn first into its own layer.
   pub highlighter: Vec<Shape>,
+  pub highlighter_runs: Vec<Run>,
   pub texts: Vec<TextBox>,
   pub images: Vec<ImageQuad>,
   pub boxes: Vec<PlaceholderBox>,
@@ -545,6 +546,7 @@ impl Scene {
         }
       }
       scene.motion_tolerance = b.levels.motion_tolerance;
+      scene.highlighter_runs = shape_runs(&scene.highlighter, 0..scene.highlighter.len() as u32);
       scene.runs = std::array::from_fn(|level| {
         scene
           .cmds

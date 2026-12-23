@@ -312,7 +312,7 @@ impl Canvas {
     self.still_frames = 0;
     self.added.clear();
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
-    self.hide_lifted(device, queue);
+    self.hide_lifted(device, queue, None);
   }
 
   /// Drop the current page; `render` then only clears to the background.
@@ -463,9 +463,9 @@ impl Canvas {
       upload = true;
     }
     self.added = added.into_iter().flatten().collect();
-    self.renderer.hide(queue, &hidden);
+    self.renderer.hide(queue, &hidden, None);
     if upload {
-      self.upload_added(device, queue);
+      self.upload_added(device, queue, None);
     }
   }
 
@@ -485,16 +485,27 @@ impl Canvas {
     }
     self.lifted = strokes.iter().map(|(b, _, s)| (*b, s.id)).collect();
     self.lifted_strokes = strokes.to_vec();
-    self.hide_lifted(device, queue);
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
-    for (_, origin, stroke) in strokes {
+    let mut area = None;
+    for (block, origin, stroke) in strokes {
       let out = if stroke.tool == InkTool::Highlighter {
         &mut highlighter
       } else {
         &mut ink
       };
+      let start = out.len();
       shape::expand_stroke(stroke, *origin, out);
+      let at = render::bounds(&out[start..]);
+      area = render::union(area, at);
+      // the page may have the block elsewhere
+      let there = self.scene.as_ref().and_then(|s| s.ink_origins.get(block));
+      if let (Some(there), Some(b)) = (there.filter(|p| *p != origin), at) {
+        let by = Point::new(there.x - origin.x, there.y - origin.y);
+        let moved = Rect::new(b.origin.x + by.x, b.origin.y + by.y, b.size.width, b.size.height);
+        area = render::union(area, Some(moved));
+      }
     }
+    self.hide_lifted(device, queue, area);
     self.renderer.set_lifted(device, queue, &mut ink, &highlighter);
   }
 
@@ -540,7 +551,7 @@ impl Canvas {
     }
     if self.added.iter().any(|a| a.hidden) {
       self.added.iter_mut().for_each(|a| a.hidden = false);
-      self.upload_added(device, queue);
+      self.upload_added(device, queue, None);
     }
   }
 
@@ -559,8 +570,8 @@ impl Canvas {
     self.lifted.iter().all(|k| set.contains(k))
   }
 
-  /// Hides the lifted strokes in the uploaded page and among the added ones.
-  fn hide_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+  /// Hides the lifted strokes in the uploaded page and among the added ones. They lie within `area` if there is one.
+  fn hide_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, area: Option<Rect>) {
     let Some(scene) = &mut self.scene else { return };
     if self.lifted.is_empty() {
       return;
@@ -571,7 +582,7 @@ impl Canvas {
       .filter_map(|k| scene.strokes.get(k).cloned())
       .collect();
     scene.hidden_strokes.extend(self.lifted.iter().copied());
-    self.renderer.hide(queue, &ranges);
+    self.renderer.hide(queue, &ranges, area);
     let mut changed = false;
     for a in &mut self.added {
       let hidden = self.lifted.contains(&a.key);
@@ -579,7 +590,7 @@ impl Canvas {
       a.hidden = hidden;
     }
     if changed {
-      self.upload_added(device, queue);
+      self.upload_added(device, queue, area);
     }
   }
 
@@ -746,6 +757,11 @@ impl Canvas {
     self.renderer.page_patches()
   }
 
+  /// Pixels drawn again by those frames.
+  pub fn patched_px(&self) -> u64 {
+    self.renderer.patched_px()
+  }
+
   /// What the last frame did, for traces.
   pub fn frame_stats(&self) -> FrameStats {
     self.renderer.frame
@@ -775,7 +791,8 @@ impl Canvas {
     }
   }
 
-  fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+  /// What this changes in the page lies within `area` if there is one.
+  fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, area: Option<Rect>) {
     self.added_uploads += 1;
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
     for a in self.added.iter().filter(|a| !a.hidden) {
@@ -785,7 +802,7 @@ impl Canvas {
         ink.extend_from_slice(&a.shapes);
       }
     }
-    self.renderer.set_delta(device, queue, &mut ink, &highlighter);
+    self.renderer.set_delta(device, queue, &mut ink, &highlighter, area);
   }
 
   /// Draw the page. PDF pages draw from tiles the host renders: after a frame, [`Canvas::take_pdf_requests`] lists

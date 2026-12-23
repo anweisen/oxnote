@@ -199,7 +199,7 @@ Status: implemented 2026-12-22 (found by M18-2), review open.
 - 100 printouts with 40 strokes each, 1920x1080, Intel iGPU (`--example bench -- --picture-highlighter`, medians of 4
   alternating runs, before and after): pan p50 2.08 and 2.16 ms at 100 %, 2.04 and 2.08 ms at 50 %, 2.25 and 2.32 ms at
   10 %; p95 2.21 and 2.27, 2.31 and 2.15, 2.31 and 2.44 ms. Image and ink memory unchanged. Dragging highlighter ink
-  with a picture in view draws the page for every move: p50 2.06 instead of 0.45 ms at 50 %.
+  with a picture in view drew the page for every move (p50 2.06 instead of 0.45 ms at 50 %); fixed by M19-7.
 - Highlighter ink is still hidden under attachment boxes.
 
 Problem: pictures are opaque and drawn over the page's highlighter layer, so highlighter ink on them is invisible.

@@ -10,3 +10,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   return textureLoad(layer, vec2<i32>(pos.xy), 0);
 }
+
+// the page cache keeps something else in its alpha (lift.wgsl)
+@fragment
+fn fs_opaque(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  return vec4<f32>(textureLoad(layer, vec2<i32>(pos.xy), 0).rgb, 1.0);
+}

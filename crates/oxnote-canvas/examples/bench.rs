@@ -25,6 +25,9 @@
 //! `bench -- --cases <display scale> [<.one or dir> <page number> [starting y in pt]]` times every action (first page,
 //! page switch, pan, zoom, hover, pen, highlighter, lasso) on a small and a large page: to compare two builds.
 //!
+//! `bench -- --drags [plain | picture | pdf | ink | ink+picture]` picks up, drags and writes highlighter ink over each
+//! kind of page.
+//!
 //! `WGPU_BACKEND` and `WGPU_ADAPTER_NAME` (substring, e.g. `llvmpipe`) pick the adapter.
 
 use std::time::{Duration, Instant};
@@ -113,6 +116,8 @@ fn frame_times(
 
 #[path = "bench/cases.rs"]
 mod cases;
+#[path = "bench/drags.rs"]
+mod drags;
 #[path = "bench/motion.rs"]
 mod motion;
 #[path = "bench/overlays.rs"]
@@ -134,6 +139,10 @@ fn main() {
   }
   if path == "--overlays" {
     overlays::run(args);
+    return;
+  }
+  if path == "--drags" {
+    drags::run(args);
     return;
   }
   if path == "--cases" {

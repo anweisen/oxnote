@@ -4728,7 +4728,7 @@ fn moving_highlighter_ink_draws_only_its_surroundings() {
 
   let lifted = [(ink.id, ink.position, hl)];
   live.lift(d, q, &lifted);
-  assert!(render_to_rgba(d, q, &mut live, &v) == before, "picked up");
+  assert_looks_like(&render_to_rgba(d, q, &mut live, &v), &before, "picked up");
   let renders = live.page_renders();
   for by in [Point::new(4.0, 3.0), Point::new(-15.0, 25.0), Point::new(60.0, 90.0)] {
     live.set_lift_offset(q, by);
@@ -4739,7 +4739,7 @@ fn moving_highlighter_ink_draws_only_its_surroundings() {
     assert!(got == render_to_rgba(d, q, &mut fresh, &v), "dragged by {by:?}");
   }
   assert_eq!(live.page_renders(), renders, "a drag draws no page");
-  assert_eq!(live.page_patches(), 9);
+  assert_eq!(live.page_patches(), 7, "one to pick it up");
 }
 
 /// On Windows the target is as large as the monitor (M10-19): a moving view draws and loads only what is on screen, and
@@ -5240,14 +5240,13 @@ fn highlighter_over_a_pdf_page_looks_the_same_while_it_is_dragged() {
   let mut dragged = canvas(Point::ZERO);
   let before = render_to_rgba(d, q, &mut dragged, &v);
   dragged.lift(d, q, &[(ink.id, ink.position, hl.clone())]);
-  assert!(render_to_rgba(d, q, &mut dragged, &v) == before, "picked up");
+  assert_looks_like(&render_to_rgba(d, q, &mut dragged, &v), &before, "picked up");
   let by = Point::new(-15.0, 25.0);
   dragged.set_lift_offset(q, by);
   let after = render_to_rgba(d, q, &mut canvas(by), &v);
   assert!(after != before);
-  assert!(render_to_rgba(d, q, &mut dragged, &v) == after, "on its way");
+  assert_looks_like(&render_to_rgba(d, q, &mut dragged, &v), &after, "on its way");
   dragged.set_lift_offset(q, Point::ZERO);
-  // only the drag of highlighter ink with a PDF page in view renders the page for each move
   let beside = view(size, 1.0, Point::new(165.0, 0.0));
   let t = target(&gpu, size);
   dragged.render(d, q, &t, &beside);
@@ -5392,6 +5391,185 @@ fn highlighter_on_pictures() {
     .filter(|p| img[p * 4..p * 4 + 3] == [0; 3])
     .all(|p| srgb[p * 4..p * 4 + 3].iter().all(|c| *c < 8));
   assert!(black_stays && at(&srgb, 97.0, 57.0)[2] < 220);
+}
+
+/// Panics unless a drag drawn over the cached page looks like the page drawn with the ink there. Rounding is off by one;
+/// the edge pixels of light ink over dark parts of a picture are off by more, as the cached page has the sum of both.
+fn assert_looks_like(got: &[u8], want: &[u8], what: &str) {
+  assert_eq!(got.len(), want.len());
+  let pixels = got.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0);
+  let off = pixels.map(|(a, b)| (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap());
+  let edges: Vec<u8> = off.filter(|d| *d > 1).collect();
+  let worst = edges.iter().max().copied().unwrap_or(0);
+  assert!(
+    edges.len() <= got.len() / 4 / 500 && worst <= 40,
+    "{what}: {} pixels are off by up to {worst}",
+    edges.len()
+  );
+}
+
+/// Dragging highlighter ink draws neither the page nor a part of it, whatever is below the ink and however much of it
+/// moves, and looks like the page with the ink dropped there. Writing draws the surroundings of the new ink (M19-7).
+#[test]
+fn dragged_highlighter_ink_draws_nothing_of_the_page() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let [scan, card, _] = pictures(&mut nb, &mut store);
+  let picture = image_block(20.0, 20.0, scan, Size::new(160.0, 90.0));
+  let see_through = image_block(20.0, 20.0, card, Size::new(160.0, 90.0));
+  let mut missing = picture.clone();
+  if let BlockContent::Image(i) = &mut missing.content {
+    i.asset = None;
+  }
+  let pen = Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![stroke(
+        InkTool::Pen,
+        Color::rgb(0, 200, 0),
+        4.0,
+        wave(10.0, 80.0, 20, false),
+      )],
+    }),
+  );
+  let lined = PageBackground {
+    color: Some(Color::rgb(200, 220, 240)),
+    lines: Some(RuleLines {
+      horizontal: Some(LineSet {
+        spacing: 9.0,
+        color: Color::rgb(120, 160, 220),
+      }),
+      ..Default::default()
+    }),
+  };
+  let size = (360, 300);
+  let v = view(size, 1.0, Point::ZERO);
+  let rows = |by: Point| -> Vec<Stroke> {
+    (0..5)
+      .map(|i| {
+        let y = 40.0 + 25.0 * i as f32 + by.y;
+        stroke(InkTool::Highlighter, YELLOW, 12.0, wave(10.0 + by.x, y, 20, false))
+      })
+      .collect()
+  };
+  for (what, below, background) in [
+    ("plain", None, None),
+    ("lined", None, Some(&lined)),
+    ("picture", Some(&picture), None),
+    ("picture on a lined page", Some(&picture), Some(&lined)),
+    ("see-through picture", Some(&see_through), None),
+    ("missing picture", Some(&missing), None),
+    ("PDF page", Some(&pdf.blocks[0]), None),
+  ] {
+    // the ink that stays, under the pen ink: with some the page has a highlighter layer of its own
+    for stays in [false, true] {
+      let ink = highlight(0.0, 0.0, YELLOW);
+      let empty = Block {
+        content: BlockContent::Ink(InkContent { strokes: vec![] }),
+        ..ink
+      };
+      let mut blocks: Vec<Block> = below.into_iter().cloned().collect();
+      if stays {
+        blocks.push(highlight(30.0, 60.0, PINK));
+      }
+      blocks.extend([empty.clone(), pen.clone()]);
+      let mut p = page(blocks);
+      p.background = background.cloned();
+      let canvas = |strokes: &[Stroke]| {
+        let mut canvas = plain_canvas(&gpu);
+        canvas.set_page(d, q, &p, &nb, &store);
+        canvas.add_strokes(d, q, empty.id, Point::ZERO, strokes);
+        render_to_rgba(d, q, &mut canvas, &v);
+        fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+        canvas
+      };
+      let what = format!("{what}, stays: {stays}");
+      let strokes = rows(Point::ZERO);
+      let mut live = canvas(&strokes);
+      render_to_rgba(d, q, &mut live, &v);
+      let renders = live.page_renders();
+      let lifted: Vec<_> = strokes.iter().map(|s| (empty.id, Point::ZERO, s.clone())).collect();
+      live.lift(d, q, &lifted);
+      let still = render_to_rgba(d, q, &mut canvas(&strokes), &v);
+      assert_looks_like(
+        &render_to_rgba(d, q, &mut live, &v),
+        &still,
+        &format!("{what}, picked up"),
+      );
+      assert_eq!(
+        live.page_renders(),
+        renders,
+        "{what}: picking up draws the surroundings only"
+      );
+      let before = (live.page_renders(), live.page_patches(), live.patched_px());
+      for by in [Point::new(3.0, 2.0), Point::new(-12.0, 18.0), Point::new(60.0, 50.0)] {
+        live.set_lift_offset(q, by);
+        let got = render_to_rgba(d, q, &mut live, &v);
+        let want = render_to_rgba(d, q, &mut canvas(&rows(by)), &v);
+        assert!(want != still);
+        assert_looks_like(&got, &want, &format!("{what}, by {by:?}"));
+      }
+      assert_eq!(
+        (live.page_renders(), live.page_patches(), live.patched_px()),
+        before,
+        "{what}: a drag draws no page"
+      );
+      live.unlift(d, q, true);
+      assert!(render_to_rgba(d, q, &mut live, &v) == still, "{what}: put back");
+
+      let mut points = wave(20.0, 50.0, 20, false);
+      let all = points.split_off(points.len() - 1);
+      live.set_wet(d, q, &[stroke(InkTool::Highlighter, YELLOW, 12.0, points.clone())]);
+      render_to_rgba(d, q, &mut live, &v);
+      let before = (live.page_renders(), live.patched_px());
+      points.extend(all);
+      live.set_wet(d, q, &[stroke(InkTool::Highlighter, YELLOW, 12.0, points)]);
+      render_to_rgba(d, q, &mut live, &v);
+      assert_eq!(live.page_renders(), before.0, "{what}: writing draws no page");
+      let patched = live.patched_px() - before.1;
+      let all = u64::from(size.0 * size.1);
+      assert!(patched > 0 && patched < all / 20, "{what}: {patched} pixels of {all}");
+    }
+  }
+}
+
+/// Highlighter ink out of view is skipped, and what is in view looks the same without it: ink above and below pictures,
+/// at the start, in the middle and at the end of a long page (M19-7).
+#[test]
+fn highlighter_ink_out_of_view_makes_no_difference() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut nb = Notebook::new("t");
+  let mut store = MemoryAssetStore::new();
+  let [scan, card, _] = pictures(&mut nb, &mut store);
+  let size = (300, 240);
+  let render = |rows: std::ops::Range<usize>, v: &View| {
+    let mut blocks = Vec::new();
+    for i in rows {
+      let y = i as f32 * 60.0;
+      let color = if i % 2 == 0 { YELLOW } else { PINK };
+      let ink = |y| {
+        let s = stroke(InkTool::Highlighter, color, 10.0, wave(10.0, y, 400, false));
+        Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![s] }))
+      };
+      let picture = if i % 3 == 0 { card } else { scan };
+      blocks.extend([
+        ink(y + 20.0),
+        image_block(30.0, y, picture, Size::new(90.0, 50.0)),
+        ink(y + 40.0),
+      ]);
+    }
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &page(blocks), &nb, &store);
+    render_to_rgba(d, q, &mut canvas, v)
+  };
+  for first in [0, 9, 20] {
+    let v = view(size, 1.0, Point::new(0.0, first as f32 * 60.0 + 10.0));
+    let near = first.max(1) - 1..(first + 6).min(24);
+    assert!(render(0..24, &v) == render(near, &v), "from row {first}");
+  }
 }
 
 /// The placeholder of a picture that is missing or still on its way takes highlighter ink like the picture that
