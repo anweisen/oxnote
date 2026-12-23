@@ -12,7 +12,7 @@ use crate::gpu::{self, Gpu};
 use crate::hover::{Hover, frame_time};
 use crate::pen::PenInput;
 use crate::trace;
-use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_to_rgba};
+use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View, render_step_to_rgba};
 
 pub struct ReadbackHost {
   gpu: Option<(Gpu, Canvas)>,
@@ -80,7 +80,7 @@ impl Host for ReadbackHost {
       let t = Instant::now();
       let (gpu, canvas) = self.ensure();
       canvas.time_gpu(&gpu.device, &gpu.queue, trace::on());
-      let mut bytes = render_to_rgba(&gpu.device, &gpu.queue, canvas, view);
+      let mut bytes = render_step_to_rgba(&gpu.device, &gpu.queue, canvas, view);
       if trace::on() {
         let frame = trace::Frame {
           render: t.elapsed(),

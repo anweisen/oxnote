@@ -19,10 +19,10 @@ const WASM_MAX_ALLOC: u64 = 256 * 1024 * 1024;
 /// Longest sides images loaded on demand are decoded at: the smallest one at least as large as shown.
 pub const IMAGE_TIERS: [u32; 5] = [256, 512, 1024, 2048, 4096];
 
-/// Side of the thumbnail an image loaded on demand shows until its sharp tier arrives.
+/// Side of the smallest decode; hosts keep these ([`DEFAULT_IMAGE_CPU_BUDGET`]).
 pub const IMAGE_THUMB_SIDE: u32 = IMAGE_TIERS[0];
 
-/// Decoded pixels a host keeps for images it may hand to the canvas again (mainly thumbnails).
+/// Decoded pixels a host keeps for images it may hand to the canvas again (mainly small ones).
 pub const DEFAULT_IMAGE_CPU_BUDGET: u64 = 16 * 1024 * 1024;
 
 /// Images over this many pixels decode at most [`LARGE_DECODES`] at a time, so a page of photos does not hold eight

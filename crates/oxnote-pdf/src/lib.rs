@@ -72,6 +72,8 @@ pub struct Bitmap {
   pub rgba: Vec<u8>,
 }
 
+pub type RenderResult = Result<Bitmap, PdfError>;
+
 /// A PDF library. hayro ([`Hayro`]) is the only one; a pdfium backend could implement this on desktop later.
 pub trait PdfBackend: Send + Sync {
   fn open(&self, bytes: Vec<u8>) -> Result<Box<dyn PdfFile>, PdfError>;
@@ -94,6 +96,13 @@ pub trait PdfFile: Send + Sync {
   /// tiles of one page or a run of thumbnails.
   fn render_batch(&self, jobs: &[(u32, RenderRequest)]) -> Vec<Result<Bitmap, PdfError>> {
     jobs.iter().map(|(i, r)| self.render(*i, r)).collect()
+  }
+  /// Renders what `next` hands out until it has nothing more, passing each result to `done`: a worker's run on one
+  /// file, sharing font and glyph caches (about a third of the time of single calls with hayro).
+  fn render_each(&self, next: &mut dyn FnMut() -> Option<(u32, RenderRequest)>, done: &mut dyn FnMut(RenderResult)) {
+    while let Some((index, request)) = next() {
+      done(self.render(index, &request));
+    }
   }
   /// Text of several pages sharing font caches.
   fn text_batch(&self, pages: std::ops::Range<u32>) -> Vec<Result<String, PdfError>> {

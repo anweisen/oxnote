@@ -1,10 +1,11 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
-use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, Preview, StrokeChange, TipPace, View};
+use oxnote_canvas::schedule::WorkQueue;
+use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, PdfTileRequest, Preview, StrokeChange, TipPace, View};
 use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::response_name;
@@ -19,7 +20,7 @@ use web_sys::HtmlCanvasElement;
 use crate::keys::{TextKey, text_key};
 use crate::lazy::{LazyAssets, Next};
 use crate::notebook::{AssetFetch, Inserted, Opened, PageStorage, open_files, tree_from_index};
-use crate::tiles::{TicketBook, TileRenderer};
+use crate::tiles::{Strips, TicketBook, TileRenderer, may_start};
 
 /// Time between two displayed frames.
 const DISPLAY_MS: f64 = 1000.0 / 60.0;
@@ -29,8 +30,8 @@ const PDF_BUDGET_MS: f64 = 8.0;
 const IMAGE_BUDGET_MS: f64 = 8.0;
 /// Time per frame for draining queued multi-step undo/redo bursts.
 const COMMAND_BUDGET_MS: f64 = 8.0;
-/// Tiles handed to the PDF worker and not answered yet; more wait in the canvas.
-const MAX_TILES_IN_FLIGHT: usize = 16;
+/// Rows of a tile rendered at once on the main thread: a tile blocks the page a quarter as long.
+const INLINE_ROWS: u32 = 256;
 const FIT_MARGIN_PT: f32 = 18.0;
 /// Wheel scrolling per line (`WheelEvent.deltaMode` 1), in CSS pixels.
 const LINE_PX: f32 = 40.0;
@@ -113,6 +114,12 @@ pub struct Viewer {
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
   bounds: Option<Rect>,
+  /// PDF tiles the last frame missed.
+  tile_queue: WorkQueue<PdfTileKey, PdfTileRequest>,
+  /// Tiles uploaded that the GPU has not finished with.
+  uploading: Arc<AtomicUsize>,
+  /// A tile being rendered in `frame`, a part at a time.
+  strips: Option<Strips>,
   /// PDFs opened for inline tiles, by asset id.
   pdf: TileRenderer,
   /// Tiles the PDF worker renders (`set_pdf_worker(true)`), by ticket.
@@ -235,6 +242,9 @@ impl Viewer {
       opened: None,
       pages: Vec::new(),
       bounds: None,
+      tile_queue: WorkQueue::default(),
+      uploading: Arc::default(),
+      strips: None,
       pdf: TileRenderer::default(),
       tickets: TicketBook::default(),
       pdf_worker: false,
@@ -287,7 +297,7 @@ impl Viewer {
     let Some(opened) = &mut self.opened else { return };
     opened.provide_asset(path, bytes);
     for key in self.lazy.provided(path) {
-      self.canvas.pdf_tile_later(key);
+      self.tile_queue.done(&key);
     }
     if self.waits_for_size(path) {
       self.prepare();
@@ -300,7 +310,7 @@ impl Viewer {
     opened.asset_unavailable(path, error);
     let (tiles, images) = self.lazy.unavailable(path, opened);
     for key in tiles {
-      self.canvas.pdf_tile_failed(key);
+      self.fail_tile(key);
     }
     for r in images {
       self.canvas.image_failed(r.key);
@@ -359,15 +369,12 @@ impl Viewer {
     self.commands_ran = false;
     self.pages = pages;
     self.pdf = TileRenderer::default();
-    // tiles still with the worker or waiting for bytes: the canvas asks for them again (the same folder reopened has
-    // the same keys)
-    let (waiting, images) = self.lazy.reset();
-    for key in self.tickets.drain().into_iter().chain(waiting) {
-      self.canvas.pdf_tile_later(key);
-    }
-    for r in images {
-      self.canvas.image_unavailable(r.key);
-    }
+    // the next frame lists what it misses again; late replies of the worker are ignored
+    self.tickets.clear();
+    self.tile_queue.clear();
+    self.strips = None;
+    self.canvas.clear_notebook();
+    self.lazy = LazyAssets::default();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
@@ -1102,6 +1109,11 @@ impl Viewer {
     self.view.zoom
   }
 
+  /// No frame was drawn for some seconds: frees the PDF tiles that are not near the view.
+  pub fn rest(&mut self) {
+    self.canvas.rest();
+  }
+
   /// The last editing error, if any (cleared when read).
   pub fn take_error(&mut self) -> Option<String> {
     self.error.take()
@@ -1115,13 +1127,15 @@ impl Viewer {
     self.flush_commands(Some(COMMAND_BUDGET_MS));
     // edits are not part of what the tip lags behind
     let start = now_ms();
+    // WebGL tells only when asked that it is done with an upload
+    let _ = self.device.poll(wgpu::PollType::Poll);
     if self.canvas.take_prepare_request() {
       // a PDF could not be rendered: its pages get their preview images back
       self.prepare();
     }
     let start_ms = if start_ms.is_finite() { start_ms } else { now_ms() };
     let moving = self.nav.step(&mut self.view, start_ms + FRAME_MS);
-    self.canvas.set_scroll_velocity(self.nav.velocity_pt_per_s(&self.view));
+    self.canvas.begin_frame(self.nav.velocity_pt_per_s(&self.view));
     let frame = match self.surface.get_current_texture() {
       wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
       _ => {
@@ -1134,6 +1148,7 @@ impl Viewer {
     self.canvas.set_preview(preview);
     let target = frame.texture.create_view(&Default::default());
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
+    self.track_uploads(self.canvas.frame_stats().pdf_uploads);
     self.queue.present(frame);
     self.previewing = preview.is_some();
     // the browser delays animation frames while the GPU is behind; the display's rate is not known
@@ -1141,13 +1156,13 @@ impl Viewer {
     self
       .pace
       .frame(end, (end - start).max(waited_ms - DISPLAY_MS), DISPLAY_MS);
+    self.queue_missing();
     let more_images = self.decode_images();
     let more_cmds = !self.commands.is_empty();
-    if self.pdf_worker {
-      return more_cmds || moving || more_images || self.canvas.is_loading();
-    }
-    let more_tiles = self.render_pdf_tiles();
-    more_cmds || moving || more_tiles || more_images || self.canvas.is_loading()
+    let more_tiles = !self.pdf_worker && self.render_pdf_tiles();
+    // the next tiles start once the GPU is done with the last ones, which a frame finds out
+    let held = self.uploading.load(Ordering::Relaxed) > 0 && self.tile_queue.waiting() > 0;
+    more_cmds || moving || more_images || more_tiles || held || self.canvas.is_loading()
   }
 }
 
@@ -1276,14 +1291,39 @@ impl Viewer {
       .any(|h: &ContentHash| path.ends_with(&oxnote_store::asset_path(h)))
   }
 
+  /// `tiles` were uploaded with the frame just submitted.
+  fn track_uploads(&mut self, tiles: usize) {
+    if tiles > 0 {
+      self.uploading.fetch_add(tiles, Ordering::Relaxed);
+      let uploading = self.uploading.clone();
+      self.queue.on_submitted_work_done(move || {
+        uploading.fetch_sub(tiles, Ordering::Relaxed);
+      });
+    }
+  }
+
+  /// Rendered tiles whose pixels are still in memory.
+  fn tiles_held(&self) -> usize {
+    self.canvas.pdf_uploads_waiting() + self.uploading.load(Ordering::Relaxed)
+  }
+
+  /// Puts what the last frame misses in place of what still waits.
+  fn queue_missing(&mut self) {
+    let Some((tiles, images)) = self.canvas.take_missing() else {
+      return;
+    };
+    self.tile_queue.replace(tiles.into_iter().map(|r| (r.key, r)));
+    if let Some(opened) = &mut self.opened {
+      self.lazy.replace_images(images, opened);
+    }
+  }
+
   /// Decodes the images the canvas asked for, most urgent first, until the time budget is used; asks for the bytes
   /// of those not read yet. Returns whether some wait for the next frame.
   fn decode_images(&mut self) -> bool {
-    let new = self.canvas.take_image_requests();
     let Some(opened) = &mut self.opened else {
       return false;
     };
-    self.lazy.push_images(new, opened);
     let start = now_ms();
     let mut decoded_any = false;
     while !(decoded_any && now_ms() - start > IMAGE_BUDGET_MS) {
@@ -1317,13 +1357,23 @@ impl Viewer {
     }
   }
 
+  fn fail_tile(&mut self, key: PdfTileKey) {
+    self.tile_queue.done(&key);
+    self.canvas.pdf_tile_failed(key);
+  }
+
+  fn set_rendered(&mut self, key: PdfTileKey, size: (u32, u32), rgba: Vec<u8>) {
+    self.tile_queue.done(&key);
+    self.canvas.set_pdf_tile(key, size, rgba);
+  }
+
   /// Tile `key` of PDF `asset` cannot be rendered without its bytes: it waits for them if they are still to be read,
   /// else it fails (the PDF is not in the folder) and its pages show their previews.
   fn tile_without_bytes_of(&mut self, key: PdfTileKey, asset: &str) {
     match self.pdf_fetch(asset) {
       AssetFetch::Lazy(path) => self.lazy.wait_tile(path, key),
-      AssetFetch::Here(_) => self.canvas.pdf_tile_later(key),
-      AssetFetch::Missing => self.canvas.pdf_tile_failed(key),
+      AssetFetch::Here(_) => self.tile_queue.done(&key),
+      AssetFetch::Missing => self.fail_tile(key),
     }
   }
 
@@ -1526,16 +1576,16 @@ impl Viewer {
     self.pdf_worker = on;
   }
 
-  /// Tiles the last frame was missing, as JSON `[{ticket, asset, index, scale, x, y, w, h}]`, at most
-  /// `MAX_TILES_IN_FLIGHT` unanswered at a time; the rest are asked for again in a later frame.
+  /// The next tiles for the worker, as JSON `[{ticket, asset, index, scale, x, y, w, h}]`: the most urgent of those the
+  /// last frame was missing, as far as [`may_start`] goes. Call it after each frame and each
+  /// answer, until it is empty.
   pub fn take_tile_requests(&mut self) -> String {
-    let requests = self.canvas.take_pdf_requests();
     let mut jobs = Vec::new();
-    for r in requests {
-      if self.tickets.in_flight() >= MAX_TILES_IN_FLIGHT {
-        self.canvas.pdf_tile_later(r.key);
-        continue;
-      }
+    // WebGL tells only when asked that it is done with an upload
+    let _ = self.device.poll(wgpu::PollType::Poll);
+    while may_start(self.tickets.in_flight(), self.tiles_held())
+      && let Some((_, r)) = self.tile_queue.pop()
+    {
       jobs.push(TileJob {
         ticket: self.tickets.issue(r.key),
         asset: r.asset.to_string(),
@@ -1569,16 +1619,14 @@ impl Viewer {
   /// The worker rendered `ticket`: RGBA8 rows of `width` x `height` pixels. Unknown tickets are ignored.
   pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: Vec<u8>) {
     if let Some(key) = self.tickets.take(ticket) {
-      self
-        .canvas
-        .set_pdf_tile(&self.device, &self.queue, key, (width, height), &rgba);
+      self.set_rendered(key, (width, height), rgba);
     }
   }
 
   /// The worker could not render `ticket`; the tile is not asked for again.
   pub fn tile_failed(&mut self, ticket: u32) {
     if let Some(key) = self.tickets.take(ticket) {
-      self.canvas.pdf_tile_failed(key);
+      self.fail_tile(key);
     }
   }
 
@@ -1586,7 +1634,7 @@ impl Viewer {
   /// is asked for again in a later frame.
   pub fn tile_unavailable(&mut self, ticket: u32) {
     if let Some(key) = self.tickets.take(ticket) {
-      self.canvas.pdf_tile_later(key);
+      self.tile_queue.done(&key);
     }
   }
 
@@ -1639,39 +1687,40 @@ impl Viewer {
 }
 
 impl Viewer {
-  /// Renders the tiles the last frame asked for until the time budget is used; returns whether some wait.
+  /// Renders the most urgent tiles the last frame was missing until the time budget is used; returns whether another
+  /// frame is needed.
   fn render_pdf_tiles(&mut self) -> bool {
-    let requests = self.canvas.take_pdf_requests();
-    if requests.is_empty() {
-      return false;
-    }
     let start = now_ms();
-    let mut rendered_any = false;
-    for r in &requests {
-      if now_ms() - start > PDF_BUDGET_MS && rendered_any {
-        self.canvas.pdf_tile_later(r.key);
-        continue;
-      }
-      let asset = r.asset.to_string();
+    let mut any = false;
+    while !(any && now_ms() - start > PDF_BUDGET_MS)
+      && may_start(0, self.tiles_held())
+      && let Some(mut strips) = self
+        .strips
+        .take()
+        .or_else(|| self.tile_queue.pop().map(|(_, r)| Strips::new(r, INLINE_ROWS)))
+    {
+      any = true;
+      let r = *strips.request();
+      let (key, asset) = (r.key, r.asset.to_string());
       if !self.pdf.has(&asset) {
         let Some(bytes) = self.pdf_bytes(&asset) else {
-          self.tile_without_bytes_of(r.key, &asset);
+          self.tile_without_bytes_of(key, &asset);
           continue;
         };
         self.pdf.open(&asset, bytes);
       }
-      match self.pdf.render(&asset, r.index, r.scale, r.region) {
-        Ok(b) => {
-          self
-            .canvas
-            .set_pdf_tile(&self.device, &self.queue, r.key, (b.width, b.height), &b.rgba);
-          self.tiles_inline = self.tiles_inline.wrapping_add(1);
-          rendered_any = true;
-        }
-        Err(_) => self.canvas.pdf_tile_failed(r.key),
+      match self.pdf.render(&asset, r.index, r.scale, strips.region()) {
+        Ok(b) => match strips.push(b) {
+          Some(b) => {
+            self.set_rendered(key, (b.width, b.height), b.rgba);
+            self.tiles_inline = self.tiles_inline.wrapping_add(1);
+          }
+          None => self.strips = Some(strips),
+        },
+        Err(_) => self.fail_tile(key),
       }
     }
-    true
+    any
   }
 }
 

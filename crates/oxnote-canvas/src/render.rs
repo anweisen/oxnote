@@ -69,6 +69,8 @@ pub struct FrameStats {
   /// Bytes sent to the GPU since the frame before.
   pub image_upload_bytes: u64,
   pub pdf_upload_bytes: u64,
+  /// PDF tiles sent.
+  pub pdf_uploads: usize,
   /// Ink tiles in view still to upload.
   pub ink_missing: usize,
   /// Decoded images waiting for their upload.
@@ -79,14 +81,21 @@ pub struct FrameStats {
   pub gpu_ms: Option<f32>,
 }
 
+#[derive(Debug, Default)]
+struct Uploaded {
+  images: u64,
+  pdf: u64,
+  pdf_tiles: usize,
+}
+
 /// Pixels of the target: x, y, width, height.
 type PixelRect = [u32; 4];
 
 pub struct Renderer {
   pub shape_stats: ShapeStats,
   pub frame: FrameStats,
-  /// Bytes of images and PDF tiles uploaded since the last frame.
-  uploaded: (u64, u64),
+  /// Since the last frame.
+  uploaded: Uploaded,
   /// Measures the GPU time of the frames while it is set.
   pub timer: Option<GpuTimer>,
   /// The tip of a hovering pointer, drawn last.
@@ -283,6 +292,12 @@ impl ImageGpuCache {
 
   pub fn bytes_of(&self, key: &ImageKey) -> Option<u64> {
     Some(self.entries.get(key)?.bytes)
+  }
+
+  /// Drops every image, whatever the budget.
+  pub fn clear(&mut self) {
+    self.entries.clear();
+    self.bytes = 0;
   }
 
   /// Keeps `key` through this frame's eviction, as if drawn.
@@ -1178,7 +1193,7 @@ impl Renderer {
       owners,
       shape_stats: ShapeStats::default(),
       frame: FrameStats::default(),
-      uploaded: (0, 0),
+      uploaded: Uploaded::default(),
       timer: None,
       preview: None,
       forced_level: None,
@@ -1346,7 +1361,7 @@ impl Renderer {
       let Some((i, d)) = self.pending_images.pop() else { break };
       let bytes = d.levels.iter().map(|l| l.as_raw().len() as u64).sum::<u64>();
       sent += bytes;
-      self.uploaded.0 += bytes;
+      self.uploaded.images += bytes;
       let group = self.image_texture(device, queue, &d);
       if let Some(page) = self.page.as_mut()
         && let Some(slot) = page.textures.get_mut(i)
@@ -1365,27 +1380,23 @@ impl Renderer {
     !self.pending_images.is_empty()
   }
 
-  /// Uploads images the host delivered until about `budget` bytes went to the GPU (at least one), dropping their
-  /// pixels right after; returns the keys uploaded.
-  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64) -> Vec<ImageKey> {
-    let mut done = Vec::new();
+  /// Uploads images the host delivered until about `budget` bytes went to the GPU, dropping their pixels right after.
+  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64) {
     let mut sent = 0u64;
-    while sent < budget.max(1) {
+    while sent < budget {
       let Some((key, d)) = self.pending_image_uploads.pop_front() else {
         break;
       };
       let bytes = d.bytes();
       sent += bytes;
-      self.uploaded.0 += bytes;
+      self.uploaded.images += bytes;
       let picture = Picture {
         group: self.image_texture(device, queue, &d),
         opaque: d.opaque,
       };
       drop(d);
       self.image_gpu.insert(key, picture, bytes);
-      done.push(key);
     }
-    done
   }
 
   /// Writes the placeholder shapes of on-demand images whose state changed: `marks` holds (`Scene::images` index,
@@ -2155,7 +2166,8 @@ impl Renderer {
       self.invalidate("pdf tile");
     }
     let bytes = u64::from(w) * u64::from(h) * 4;
-    self.uploaded.1 += bytes;
+    self.uploaded.pdf += bytes;
+    self.uploaded.pdf_tiles += 1;
     self.pdf_tiles.insert(key, group, bytes);
   }
 
@@ -2203,8 +2215,9 @@ impl Renderer {
   }
 
   /// `pdf[i]` lists the tiles drawn for `Scene::pdf[i]`, bottom first, each with the page rect it covers;
-  /// `images[i]` the decode drawn for on-demand image `Scene::images[i]`; those not uploaded draw nothing. `visible` is
-  /// the page area to load for now, `prefetch` the one to load after it.
+  /// `images[i]` the decode drawn for on-demand image `Scene::images[i]`; those not uploaded draw nothing. `pictures` is
+  /// [`Self::pictures`] of both. `load` is the page area to load ink for now and the one to load after it; with `None`
+  /// nothing is loaded.
   ///
   /// The page (everything below the strokes added since the upload and the wet ones) is rendered into a cache
   /// texture, which is copied to `target` and kept while the view and what it draws stay the same, also while content
@@ -2221,8 +2234,8 @@ impl Renderer {
     fonts: &mut Fonts,
     pdf: &[Vec<(Rect, PdfTileKey)>],
     images: &[Option<ImageKey>],
-    visible: Rect,
-    prefetch: Rect,
+    pictures: u64,
+    load: Option<(Rect, Rect)>,
   ) {
     let size = (view.size_px.0.max(1), view.size_px.1.max(1));
     let k = view.px_per_pt();
@@ -2245,11 +2258,13 @@ impl Renderer {
       level: self.level(view),
       ..Default::default()
     };
-    self.ink_missing = scene.map_or(0, |s| self.upload_ink_tiles(device, queue, s, view, visible, prefetch));
+    if let Some((visible, prefetch)) = load {
+      self.ink_missing = scene.map_or(0, |s| self.upload_ink_tiles(device, queue, s, view, visible, prefetch));
+    }
     let key = PageKey {
       view: *view,
       generation: self.generation,
-      pictures: self.pictures(pdf, images),
+      pictures,
     };
     let dirty = self.dirty.take();
     let full = [0, 0, size.0, size.1];
@@ -2279,8 +2294,9 @@ impl Renderer {
     self.frame = FrameStats {
       redraw: redraw.or(patch).map(|(_, why)| why),
       patch: patch.is_some(),
-      image_upload_bytes: uploaded.0,
-      pdf_upload_bytes: uploaded.1,
+      image_upload_bytes: uploaded.images,
+      pdf_upload_bytes: uploaded.pdf,
+      pdf_uploads: uploaded.pdf_tiles,
       ink_missing: self.ink_missing,
       images_pending: self.pending_images.len() + self.pending_image_uploads.len(),
       submit_ms: 0.0,
@@ -2467,7 +2483,7 @@ impl Renderer {
   }
 
   /// The PDF tiles and images a frame draws, as one number.
-  fn pictures(&self, pdf: &[Vec<(Rect, PdfTileKey)>], images: &[Option<ImageKey>]) -> u64 {
+  pub fn pictures(&self, pdf: &[Vec<(Rect, PdfTileKey)>], images: &[Option<ImageKey>]) -> u64 {
     let mut hash = DefaultHasher::new();
     for (i, tiles) in pdf.iter().enumerate() {
       for (_, key) in tiles.iter().filter(|(_, key)| self.pdf_tiles.get(key).is_some()) {

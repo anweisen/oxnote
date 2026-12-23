@@ -70,8 +70,13 @@ for (const type of ["error", "unhandledrejection"]) {
   window.addEventListener(type, () => ($("stage").style.cursor = toolCursor));
 }
 
+// so long after the last frame, tiles loaded for scrolling are freed
+const REST_MS = 5000;
+let restTimer = 0;
+
 function draw(waited = 0) {
   let more;
+  clearTimeout(restTimer);
   try {
     more = viewer.frame(document.timeline.currentTime ?? performance.now(), waited);
   } catch (e) {
@@ -88,6 +93,7 @@ function draw(waited = 0) {
   }
   fetchAssets();
   if (more) redraw();
+  else restTimer = setTimeout(() => viewer.rest(), REST_MS);
 }
 
 // reads the assets the viewer asked for and hands them over; another notebook opened meanwhile gets nothing of it
@@ -144,21 +150,25 @@ function linesDone({ lines, asset, index, error }) {
   } else viewer.set_pdf_lines(asset, index, lines ?? new Float32Array());
 }
 
-// hands the tiles the last frame was missing to the worker, with each PDF once per notebook
+// keeps the worker busy with the most urgent tiles the last frame was missing, with each PDF once per notebook
 function sendTiles() {
-  for (const t of JSON.parse(viewer.take_tile_requests())) {
-    if (failedAssets.has(t.asset)) {
-      viewer.tile_failed(t.ticket);
-      continue;
+  for (;;) {
+    const jobs = JSON.parse(viewer.take_tile_requests());
+    if (jobs.length === 0) return;
+    for (const t of jobs) {
+      if (failedAssets.has(t.asset)) {
+        viewer.tile_failed(t.ticket);
+        continue;
+      }
+      // not read yet: the tile waits for the bytes; not in the folder: its tiles fail as inline, instead of being
+      // asked for again every frame
+      if (!openInWorker(t.asset)) {
+        viewer.tile_without_bytes(t.ticket, t.asset);
+        continue;
+      }
+      workerTickets.set(t.ticket, t.asset);
+      worker.postMessage({ type: "render", ...t });
     }
-    // not read yet: the tile waits for the bytes; not in the folder: its tiles fail as inline, instead of being
-    // asked for again every frame
-    if (!openInWorker(t.asset)) {
-      viewer.tile_without_bytes(t.ticket, t.asset);
-      continue;
-    }
-    workerTickets.set(t.ticket, t.asset);
-    worker.postMessage({ type: "render", ...t });
   }
 }
 
@@ -174,6 +184,8 @@ function tileDone({ data }) {
     workerAssets.delete(asset);
     viewer.tile_unavailable(data.ticket);
   } else viewer.tile_failed(data.ticket);
+  // the next one at once, not after the next frame
+  sendTiles();
   redraw();
 }
 

@@ -193,26 +193,43 @@ depend on hayro: it asks the host for tiles and the host renders them with `oxno
   the block's z-order and annotations anchored to the page draw above them. Blocks of hidden pages
   (`Notebook::is_pdf_page_removed`) and every block anchored to them, directly or through other blocks, are skipped.
 - Per frame (`Canvas::render`): scale bucket = next power of two of the view's pixels per point, clamped to 1/4x..8x;
-  tiles of 512 x 512 px (`TILE_PX`) that intersect the view. A page whose sharp tiles are not all there also draws
-  its 1/4x thumbnail underneath. Key: `PdfTileKey (asset, source index, pixels per PDF point, tile x, tile y)`, so the
-  same PDF page shown at two sizes gets separate tiles.
-- Host loop: `canvas.take_pdf_requests()` after a frame lists missing tiles (thumbnails first) with `index`, `scale`
-  (pixels per PDF point) and `region` (PDF points); render each with `PdfFile::render(index, &RenderRequest { scale,
-  region: Some(region), .. })` off the UI thread and return it with `canvas.set_pdf_tile(device, queue, key, (w, h),
-  &rgba)` or `canvas.pdf_tile_failed(key)`, then redraw. Requests handed out are not repeated; failed ones are never
-  asked again.
-- Textures: an LRU with a byte budget (`set_pdf_budget`, default 256 MB, `pdf_cache_bytes` reports usage); after
-  each frame the least recently drawn tiles beyond the budget are dropped, tiles drawn in that frame never are.
-- Tests: GPU-free tile math and cache tests (`src/pdf.rs`); golden `pdf_tiles` on llvmpipe renders a generated PDF in
-  a scaled block, checks that the first frame shows the placeholder and asks for exactly the tile and the thumbnail,
-  that an anchored annotation draws above the tile, that a hidden page and its annotation draw nothing (a mutation
-  that skips hiding fails the golden), that zooming in shows the thumbnail until sharp tiles arrive, and eviction.
+  tiles of 1024 x 1024 px (`TILE_PX`; 512 until M19-3, but every tile interprets the whole page, so a page at 4 px/pt
+  took 1.4 to 2 times as long) that intersect the view. Key: `PdfTileKey (asset, source index, pixels per PDF point,
+  tile x, tile y)`, so the same PDF page shown at two sizes gets separate tiles.
+- While tiles are missing (M19-4): the sharpest tiles at hand are drawn in their place, from the nearest sharper bucket,
+  then from coarser ones. They count as drawn, so they are not evicted, and what is on screen never gets less sharp than
+  before unless the new zoom needs no more.
+- What to load (M19-3, `schedule.rs`): pages within about 4 s of the view, by its speed and direction, are kept whole
+  at 1 px/pt (readable; rendering takes as long as the 1/4x thumbnail it replaces). Order: nothing drawn yet, pages
+  about to come into view, the view not sharp, then sharp tiles ahead (0.75 s, at most 2 views), nearest first.
+- Host loop: `canvas.take_missing()` after a frame lists everything still missing, and the list replaces the host's
+  `WorkQueue`: what is no longer near is dropped before it starts, and the queue never holds more than one frame
+  needs. Render each request with `PdfFile::render_each` (one cache per worker) off the UI thread and return it with
+  `canvas.set_pdf_tile(key, (w, h), rgba)` or `canvas.pdf_tile_failed(key)`, then redraw. Uploads are spread over
+  frames (`set_upload_budget`, 8 MiB for tiles and images together; half while the view moves, unless 16 MiB wait).
+  Failed tiles are never asked for again.
+- Input frames: a frame drawn without `begin_frame` in which only the wet ink or the hovering tip changed (Windows
+  draws them from the pointer message) uploads nothing, scans no list and draws the tiles of the frame before.
+- Desktop: one tile thread per two hardware threads, 1 to 6, below the UI thread's priority (Windows, Linux), several
+  in one PDF, each tile delivered by itself. They pause while 16 MiB of finished tiles wait for their upload, and end
+  with their font and glyph caches after 2 s without work. Web: one worker with a tile to render and the next one, at
+  most 4 tiles in memory, or inline in strips of 256 rows.
+- Textures: an LRU with a byte budget (`pdf_cache_bytes` reports usage); after each frame the least recently drawn
+  tiles beyond the budget are dropped, tiles drawn in that frame never are. The budget is 12 times the view's pixels,
+  48 to 256 MiB (`budget_for`): tiles have up to four times the view's pixels, so that is the view, as much again
+  ahead, and a third for whole pages. A page switch keeps 24 MiB, whole pages last to go. After 5 s without scrolling
+  `rest` keeps the view, what is near it and 16 MiB of whole pages. Another notebook frees everything
+  (`clear_notebook`).
+- Tests: GPU-free tile math and cache tests (`src/pdf.rs`); golden `pdf_tiles` on llvmpipe renders a generated
+  PDF in a scaled block, checks that the first frame shows the placeholder and asks for exactly the tile and
+  the page, that an anchored annotation draws above the tile, that a hidden page and its annotation draw nothing
+  (a mutation that skips hiding fails the golden), that zooming in shows the page until sharp tiles arrive, and
+  eviction. `tests/pdf_scroll.rs` simulates workers over 600 pages: shares of placeholder, readable and sharp while
+  scrolling, and zooming.
 - CLI: `oxnote insert-pdf <notebook.oxnote> <file.pdf> --page <n|title> [--at x,y]` places a PDF through the editor;
   `oxnote render` fulfils tile requests inline, so it renders PDF pages (a 12-page PDF at 0.5x: 60 tiles in 1.1 s,
   debug build).
-- Open: the desktop host (`oxnote-desktop`) needs a worker pool that keeps one open `PdfFile` per asset and serves
-  requests newest first; the web host a Web Worker. Pages drawn before their tiles arrive show the thumbnail scaled
-  up, there are no mipmaps for tiles (a tile is drawn at most 2x smaller than rendered).
+- There are no mipmaps for tiles (a tile is drawn at most 2x smaller than rendered, except as a stand-in).
 
 ## Measurements
 

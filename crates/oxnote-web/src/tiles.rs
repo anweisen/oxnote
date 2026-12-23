@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use oxnote_canvas::PdfTileKey;
+use oxnote_canvas::{PdfTileKey, PdfTileRequest};
 use oxnote_core::Rect;
 use oxnote_pdf::{Bitmap, OpenFiles, PageLines, PdfFile, RenderRequest};
 pub use oxnote_pdf::{DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS};
@@ -88,6 +88,70 @@ impl TileRenderer {
   }
 }
 
+/// Tiles with the worker: the one it renders and the next, so it never waits for a frame of the page.
+const WITH_WORKER: usize = 2;
+/// Tiles on their way in all. Each finished one takes 4 MB of wasm memory until it is uploaded and the GPU is done with
+/// it (WebGL keeps a copy), and wasm memory never shrinks.
+const ON_THEIR_WAY: usize = 4;
+
+/// Whether another tile may start while `rendering` are being rendered and `held` finished ones are in memory. The rest
+/// stays a request, which a later frame can still replace.
+pub fn may_start(rendering: usize, held: usize) -> bool {
+  rendering < WITH_WORKER && rendering + held < ON_THEIR_WAY
+}
+
+/// A tile rendered in strips of rows, for the page's own thread: it answers input between them.
+pub struct Strips {
+  request: PdfTileRequest,
+  /// Pixel rows per strip.
+  rows: u32,
+  done: u32,
+  width: u32,
+  rgba: Vec<u8>,
+}
+
+impl Strips {
+  pub fn new(request: PdfTileRequest, rows: u32) -> Self {
+    Self {
+      request,
+      rows,
+      done: 0,
+      width: 0,
+      rgba: Vec::new(),
+    }
+  }
+
+  pub fn request(&self) -> &PdfTileRequest {
+    &self.request
+  }
+
+  fn next_rows(&self) -> u32 {
+    self.rows.min(self.request.size_px.1 - self.done)
+  }
+
+  /// The part of the PDF page to render next.
+  pub fn region(&self) -> Rect {
+    let (r, k) = (self.request.region, self.request.scale);
+    let (y, height) = (self.done as f32 / k, self.next_rows() as f32 / k);
+    Rect::new(r.origin.x, r.origin.y + y, r.size.width, height)
+  }
+
+  /// Takes the strip of [`Strips::region`]; the whole tile after the last one.
+  pub fn push(&mut self, strip: Bitmap) -> Option<Bitmap> {
+    let rows = self.next_rows();
+    // the renderer may round its height up by a row
+    let len = (strip.width * rows * 4) as usize;
+    self.rgba.extend(strip.rgba.iter().take(len));
+    self.width = strip.width;
+    self.done += rows;
+    (self.done >= self.request.size_px.1).then(|| Bitmap {
+      width: self.width,
+      height: self.done,
+      rgba: std::mem::take(&mut self.rgba),
+    })
+  }
+}
+
 /// Tiles handed out for rendering elsewhere, by ticket. Tickets are never reused within one book, so a reply for a
 /// ticket issued before `clear` (another notebook opened) is unknown and dropped.
 pub struct TicketBook<K = PdfTileKey> {
@@ -117,12 +181,6 @@ impl<K> TicketBook<K> {
     self.open.remove(&ticket)
   }
 
-  /// Forgets every open ticket and returns their keys, so the caller can ask for those tiles again; the counter keeps
-  /// going.
-  pub fn drain(&mut self) -> Vec<K> {
-    self.open.drain().map(|(_, k)| k).collect()
-  }
-
   /// Forgets every open ticket; the counter keeps going.
   pub fn clear(&mut self) {
     self.open.clear();
@@ -139,6 +197,70 @@ mod tests {
 
   fn shapes() -> Vec<u8> {
     std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/pdf/shapes.pdf")).unwrap()
+  }
+
+  /// The worker has its next tile when it answers, however slowly frames upload and the GPU finishes.
+  #[test]
+  fn the_worker_is_never_idle_between_two_tiles() {
+    let (mut rendering, mut held) = (0, 0);
+    let mut most = 0;
+    for answer in 0..100 {
+      while may_start(rendering, held) {
+        rendering += 1;
+      }
+      assert!(rendering > 0, "idle after answer {answer}");
+      rendering -= 1;
+      held += 1;
+      most = most.max(held);
+      while may_start(rendering, held) {
+        rendering += 1;
+      }
+      assert!(rendering > 0, "nothing to render after answer {answer}");
+      // a frame uploads the tiles of two answers, the next one finds out that the GPU is done
+      if answer % 2 == 1 {
+        held = 0;
+      }
+    }
+    assert!(most <= 2, "{most}");
+    assert!(
+      !may_start(0, ON_THEIR_WAY),
+      "memory stays bounded where nothing is uploaded"
+    );
+  }
+
+  #[test]
+  fn strips_make_the_same_tile() {
+    let mut r = TileRenderer::default();
+    assert!(r.open("a", shapes()));
+    let slot = oxnote_canvas::pdf::PdfSlot {
+      rect: Rect::new(0.0, 0.0, 300.0, 424.0),
+      asset: oxnote_core::AssetId::new(),
+      index: 0,
+      pdf_size: oxnote_core::Size::new(300.0, 424.0),
+      highlighter_below: 0,
+    };
+    for (request, _) in oxnote_canvas::pdf::tiles(&slot, 2, slot.rect) {
+      let whole = r.render("a", 0, request.scale, request.region).unwrap();
+      let mut strips = Strips::new(request, 256);
+      let mut parts = 0;
+      let tile = loop {
+        let part = r.render("a", 0, request.scale, strips.region()).unwrap();
+        assert!(part.height <= 257);
+        parts += 1;
+        if let Some(tile) = strips.push(part) {
+          break tile;
+        }
+      };
+      assert_eq!(parts, request.size_px.1.div_ceil(256));
+      assert_eq!((tile.width, tile.height), request.size_px);
+      let differ = whole
+        .rgba
+        .iter()
+        .zip(&tile.rgba)
+        .filter(|(a, b)| a.abs_diff(**b) > 8)
+        .count();
+      assert!(differ * 1000 < tile.rgba.len(), "{differ} values differ");
+    }
   }
 
   #[test]
@@ -230,18 +352,5 @@ mod tests {
     let c = book.issue("c");
     assert!(c != a && c != b);
     assert_eq!(book.take(c), Some("c"));
-  }
-
-  #[test]
-  fn drain_returns_open_keys_and_forgets_their_tickets() {
-    let mut book = TicketBook::<&str>::default();
-    let a = book.issue("a");
-    let b = book.issue("b");
-    book.take(a);
-    assert_eq!(book.drain(), vec!["b"]);
-    assert_eq!(book.in_flight(), 0);
-    assert_eq!(book.take(b), None);
-    assert!(book.drain().is_empty());
-    assert!(book.issue("c") > b);
   }
 }

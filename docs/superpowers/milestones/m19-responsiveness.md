@@ -86,6 +86,32 @@ blurred pages, then sharp ones, for nearly every page.
 Expected: at medium scrolling speed pages are at least readable when they come into view and sharp soon after. Fast
 scrolling never leaves a queue of pages that were passed long ago. Images on a page (printouts) follow the same rules.
 
+Done (2026-12-22, waits for a check on Windows): the canvas lists everything a frame lacks, most urgent first by
+distance, direction and speed, and the list replaces the host's queue (`schedule.rs`), so passed pages are dropped
+before they start. Pages within about 4 s are kept whole at 1 px/pt (readable), then sharp tiles ahead. The desktop
+renders on one thread per two hardware threads (1 to 6), below the UI thread's priority, several in one PDF, and shows
+each tile as it is done (one job per frame before). Tiles are 1024 px (512), because every tile interprets its whole
+page. Images are decoded once at the size shown, not first as a thumbnail (16 to 40 ms either way), and follow the same
+order. Tiles and images share 8 MiB of uploads per frame, 4 MiB while the view moves, and frames drawn for a pointer
+event load nothing.
+
+Memory: the tile budget is 12 times the view's pixels, 48 to 256 MiB (48 before): the view, as much ahead and a third
+for whole pages. 5 s after the last scroll only what is near stays, another notebook frees all, and workers pause while
+16 MiB of finished tiles wait for a frame.
+
+Found on the way: a frame that started a new block of GPU memory took about 19 ms on an Intel iGPU, because wgpu takes
+128 MiB at once by default and the driver clears it first. The desktop now takes 8 to 64 MiB (at most 8 ms, the same
+total), test `gpu_memory_grows_in_small_blocks`.
+
+Simulated with the measured render times of a heavy PDF (2.5 ms + 8.6 ms per Mpx, 10 % slower per other worker busy),
+600 pages, share of the view with nothing / readable / sharp: a laptop with 4 workers at half the speed shows 0 / 0 /
+100 % at 2 and 6 pages per second and 0 / 97 / 3 % at 20; a weak one with 2 workers at a third 0 / 0 / 100 % at 2 and 0
+/ 39 / 61 % at 6; 2560x1440 at 200 % 0 / 0 / 100 % at 2 (168 MiB). Test `crates/oxnote-canvas/tests/pdf_scroll.rs`.
+
+Left: the web viewer has the same order and dropping, but one worker without a shared font cache. There scrolling is
+sharp at once (51 ms before), but the first zoom out of a large PDF only after 111 ms (46 before), as whole readable
+pages come first.
+
 ### M19-4 Zooming makes parts blurry before they are sharp again
 
 Status: in progress.
@@ -93,6 +119,11 @@ Status: in progress.
 Report (user, 2026-12-22): while zooming in or out, parts of PDF pages get more blurred and then clear again.
 
 Expected: the sharpest tiles at hand are drawn, whatever zoom they were made for, until those of the new zoom are there.
+
+Done (2026-12-22, waits for a check on Windows): while tiles of the new zoom are missing, the nearest sharper tiles at
+hand are drawn, else the sharpest coarser ones, and they are not evicted meanwhile. The same holds for images. Test: no
+point of the view gets less sharp than it was, unless the zoom needs no more, over 360 zoom steps with slow workers and
+budgets of 48 to 256 and 8 MiB. A tile that stands in at several places is drawn once.
 
 ### M19-5 Scrolling feels less smooth than in OneNote on every page
 

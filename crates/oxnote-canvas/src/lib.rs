@@ -16,6 +16,7 @@ pub mod pdf;
 mod preview;
 mod render;
 mod scene;
+pub mod schedule;
 mod shape;
 mod tip_pace;
 mod view;
@@ -47,8 +48,10 @@ use crate::fonts::Fonts;
 pub use render::{DEFAULT_IMAGE_GPU_BUDGET, FrameStats, ShapeStats};
 
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
+use crate::pdf::{Arrived, MAX_WAITING_BYTES};
 use crate::render::{ImageMark, Renderer, log_error};
 use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
+use crate::schedule::{Motion, Speed};
 use crate::shape::Shape;
 
 /// A stroke's instance ranges with its instances per level.
@@ -88,7 +91,7 @@ impl Default for CanvasOptions {
 pub struct ImageRequest {
   pub key: ImageKey,
   pub asset: AssetId,
-  /// 0 visible thumbnail, 1 visible sharp, 3 near the view (only within the GPU budget left by visible images).
+  /// 0 in view and nothing to draw yet, 1 in view and not sharp, 3 near the view (within the GPU budget left by those).
   pub priority: u8,
   /// The `srgb` argument of [`decode_image`]: whether the canvas renders to an sRGB target.
   pub srgb: bool,
@@ -129,54 +132,55 @@ pub struct Canvas {
   readback: Option<Readback>,
   /// Decoded images `set_page` prepared lately.
   images: ImageCpuCache,
-  /// Images loaded on demand ([`CanvasOptions::async_images`]).
-  loads: ImageLoads,
+  /// On-demand images ([`CanvasOptions::async_images`]) the last frame was missing.
+  image_requests: Vec<ImageRequest>,
+  /// A frame listed what it misses since [`Canvas::take_missing`].
+  missing_listed: bool,
+  /// Not readable: drawn as missing, never asked for again.
+  failed_images: HashSet<ContentHash>,
   /// PDFs whose tiles failed or are not there: their pages show their preview again. Shared with the preparers.
   pdf_fallback: PdfFallback,
   /// A PDF joined `pdf_fallback` while its page showed no preview: see [`Canvas::take_prepare_request`].
   prepare_wanted: bool,
-  /// How fast the host moves the view ([`Canvas::set_scroll_velocity`]).
+  /// How fast the host moves the view ([`Canvas::begin_frame`]).
   scroll_velocity: Point,
-  /// The view of the last frame, to tell how fast it moves when the host does not say.
-  last_view: Option<View>,
+  speed: Speed,
+  /// [`Canvas::begin_frame`] was called for the next frame.
+  begun: bool,
+  /// The wet ink or the hovering tip changed since the last frame.
+  overlay_changed: bool,
+  /// What the last frame that loads draws; `None` once the page is another.
+  plan: Option<Plan>,
+  /// PDF tile budget set by the host, else [`pdf::budget_for`] the view.
+  pdf_budget: Option<u64>,
   /// See [`Canvas::set_shown`].
   shown: Option<(u32, u32)>,
-  /// Frames since the view or the page changed.
+  /// Frames that load since the view or the page changed.
   still_frames: u32,
 }
 
-/// Frames per second assumed where the view's speed is read from two frames.
-const ASSUMED_FRAME_HZ: f32 = 60.0;
+/// The tiles and images a view draws, kept for frames that only change wet ink or the hovering tip.
+struct Plan {
+  view: View,
+  /// See [`Canvas::set_shown`].
+  shown: Option<(u32, u32)>,
+  /// The page area on screen.
+  visible: Rect,
+  pdf: Vec<Vec<(Rect, PdfTileKey)>>,
+  images: Vec<Option<ImageKey>>,
+  /// [`Renderer::pictures`] of both.
+  pictures: u64,
+  /// PDF tiles and images the frame asked for.
+  asked: (usize, usize),
+}
+
 /// Frames without a move after which a view counts as at rest: the wheel sends less than one event per frame.
 const REST_FRAMES: u32 = 6;
+/// Images this far ahead of the view are decoded: a decode takes 15 to 40 ms.
+const IMAGES_AHEAD_SECS: f32 = 1.5;
+const IMAGES_AHEAD_VIEWPORTS: f32 = 6.0;
 
 type PdfFallback = Arc<Mutex<HashSet<AssetId>>>;
-
-/// Bookkeeping of images loaded on demand.
-#[derive(Default)]
-struct ImageLoads {
-  /// Asked for and not uploaded yet, with the most urgent priority asked for.
-  requested: HashMap<ImageKey, u8>,
-  /// Not readable: drawn as missing, never asked for again.
-  failed: HashSet<ContentHash>,
-  requests: Vec<ImageRequest>,
-}
-
-impl ImageLoads {
-  /// Asks for `key` once, and again when it is wanted more urgently than before (a near image came into view).
-  fn request(&mut self, key: ImageKey, asset: AssetId, priority: u8, srgb: bool) {
-    let asked = self.requested.entry(key).or_insert(u8::MAX);
-    if priority < *asked {
-      *asked = priority;
-      self.requests.push(ImageRequest {
-        key,
-        asset,
-        priority,
-        srgb,
-      });
-    }
-  }
-}
 
 /// One step of [`Canvas::update_strokes`].
 #[derive(Clone, Copy, Debug)]
@@ -234,11 +238,17 @@ impl Canvas {
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       images: ImageCpuCache::default(),
-      loads: ImageLoads::default(),
+      image_requests: Vec::new(),
+      missing_listed: false,
+      failed_images: HashSet::new(),
       pdf_fallback: PdfFallback::default(),
       prepare_wanted: false,
       scroll_velocity: Point::ZERO,
-      last_view: None,
+      speed: Speed::default(),
+      begun: false,
+      overlay_changed: false,
+      plan: None,
+      pdf_budget: None,
       shown: None,
       still_frames: 0,
     }
@@ -291,11 +301,9 @@ impl Canvas {
       log_error("set_prepared: page was prepared with another canvas's preparer");
     }
     if self.scene.as_ref().and_then(|s| s.page) != prepared.scene.page {
-      self
-        .renderer
-        .pdf_tiles
-        .trim_to_thumbnails(pdf::PAGE_SWITCH_THUMB_BUDGET);
+      self.renderer.pdf_tiles.trim_to_pages(pdf::PAGE_SWITCH_BUDGET);
     }
+    self.plan = None;
     self.renderer.upload(device, &prepared.scene, prepared.decoded);
     // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
     self
@@ -309,7 +317,6 @@ impl Canvas {
       .collect();
     scene.drop_cpu_shapes();
     self.scene = Some(scene);
-    self.still_frames = 0;
     self.added.clear();
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
     self.hide_lifted(device, queue);
@@ -322,18 +329,47 @@ impl Canvas {
     self.lifted.clear();
     self.lifted_strokes.clear();
     self.lifted_current.clear();
+    self.plan = None;
     self.renderer.clear_page();
+    self.renderer.pdf_tiles.trim_to_pages(pdf::PAGE_SWITCH_BUDGET);
+  }
+
+  /// Another notebook is opened: clears the page and frees every tile and image of this one, also those handed in and
+  /// not uploaded, and forgets what failed.
+  pub fn clear_notebook(&mut self) {
+    self.clear_page();
+    self.renderer.pdf_tiles.clear();
+    self.renderer.image_gpu.clear();
+    self.renderer.pending_image_uploads.clear();
+    self.image_requests.clear();
+    self.images = ImageCpuCache::default();
+    self.failed_images.clear();
+    self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    self.prepare_wanted = false;
+  }
+
+  /// Called before each frame of the host's own frame loop: that frame loads (uploads what was handed in, lists what is
+  /// missing). `velocity_pt_per_s` is how fast the view's origin moves, in page points per second
+  /// ([`nav::Navigator::velocity_pt_per_s`] during a fling): content ahead in that direction is loaded first
+  /// ([`nav::prefetch_rect`]). With zero, the speed between the last two frames counts.
+  ///
+  /// A frame drawn without it in which only [`Canvas::set_wet`] or [`Canvas::set_preview`] changed answers an input
+  /// event: it loads nothing and draws over the page as the last frame had it.
+  pub fn begin_frame(&mut self, velocity_pt_per_s: Point) {
+    self.scroll_velocity = velocity_pt_per_s;
+    self.begun = true;
+  }
+
+  /// The view has not moved for some seconds: frees the PDF tiles loaded ahead of it that are not near it now.
+  pub fn rest(&mut self) {
+    self.speed.rest();
+    let (Some(plan), Some(scene)) = (&self.plan, &self.scene) else {
+      return;
+    };
     self
       .renderer
       .pdf_tiles
-      .trim_to_thumbnails(pdf::PAGE_SWITCH_THUMB_BUDGET);
-  }
-
-  /// How fast the view's origin moves, in page points per second ([`nav::Navigator::velocity_pt_per_s`] during a
-  /// fling): content ahead in that direction is loaded first ([`nav::prefetch_rect`]). Without it (zero), the speed
-  /// between the last two frames counts.
-  pub fn set_scroll_velocity(&mut self, velocity_pt_per_s: Point) {
-    self.scroll_velocity = velocity_pt_per_s;
+      .rest(&scene.pdf, plan.view.px_per_pt(), plan.visible);
   }
 
   /// Images of the current page that wait for their bytes to be laid out (no size is stored): the host prepares the
@@ -360,25 +396,6 @@ impl Canvas {
   #[doc(hidden)]
   pub fn lift_quads(&self) -> u32 {
     self.renderer.lift_quads()
-  }
-
-  /// The area to load ahead in for `visible`: see [`Canvas::set_scroll_velocity`].
-  fn prefetch_rect(&mut self, view: &View, visible: Rect) -> Rect {
-    let last = self.last_view.replace(*view);
-    let mut velocity = self.scroll_velocity;
-    if velocity == Point::ZERO
-      && let Some(last) = last
-      && last.zoom == view.zoom
-      && last.scale == view.scale
-    {
-      let (dx, dy) = (view.origin.x - last.origin.x, view.origin.y - last.origin.y);
-      // a jump of a viewport or more is no scroll
-      if dx.abs() < visible.size.width && dy.abs() < visible.size.height {
-        velocity = Point::new(dx * ASSUMED_FRAME_HZ, dy * ASSUMED_FRAME_HZ);
-      }
-    }
-    self.renderer.scrolling = velocity.x != 0.0 || velocity.y != 0.0;
-    nav::prefetch_rect(visible, velocity)
   }
 
   /// Content bounds of the current page in points.
@@ -600,46 +617,60 @@ impl Canvas {
     }
   }
 
-  /// Whether images of the page are still being uploaded (a few per frame, visible ones first; until then they draw
-  /// nothing), the last frame drew ink of a tile still to upload at a coarser level, or only the part on screen
+  /// Whether images or PDF tiles that are here still wait for their upload (a few MB per frame, visible ones first), the
+  /// last frame drew ink of a tile still to upload at a coarser level, or only the part on screen
   /// ([`Canvas::set_shown`]). Hosts keep requesting frames while this is true.
   pub fn is_loading(&self) -> bool {
     self.renderer.images_pending()
       || !self.renderer.pending_image_uploads.is_empty()
+      || self.pdf_uploads_waiting() > 0
       || self.renderer.ink_missing()
       || self.renderer.partly_drawn()
   }
 
-  /// Images loaded on demand ([`CanvasOptions::async_images`]) the last `render` wanted, visible thumbnails first.
-  /// Decode each with [`decode_image`] off the UI thread and hand it back with [`Canvas::set_image`] (or
-  /// [`Canvas::image_unavailable`], [`Canvas::image_failed`]), then ask for a redraw; requests taken are not
-  /// repeated. Until then an image draws a smaller decode of it or a placeholder box, and [`Canvas::is_loading`]
-  /// stays false.
+  /// PDF tiles handed in and not uploaded yet: a host that must save memory renders no more until they are.
+  pub fn pdf_uploads_waiting(&self) -> usize {
+    self.renderer.pdf_tiles.uploads_waiting()
+  }
+
+  /// Their pixels, in bytes: hosts stop rendering at [`pdf::MAX_WAITING_BYTES`].
+  pub fn pdf_upload_bytes_waiting(&self) -> u64 {
+    self.renderer.pdf_tiles.upload_bytes_waiting()
+  }
+
+  /// Images handed in and not uploaded yet.
+  pub fn image_uploads_waiting(&self) -> usize {
+    self.renderer.pending_image_uploads.len()
+  }
+
+  /// [`Canvas::take_pdf_requests`] and [`Canvas::take_image_requests`] of the last frame, to replace what waits in the
+  /// host's queues; `None` if nothing was drawn since the last call, so they stay as they are.
+  pub fn take_missing(&mut self) -> Option<(Vec<PdfTileRequest>, Vec<ImageRequest>)> {
+    // a host paint that drew nothing leaves `begun` behind: clear it so the next input frame does not load
+    self.begun = false;
+    std::mem::take(&mut self.missing_listed).then(|| (self.take_pdf_requests(), self.take_image_requests()))
+  }
+
+  /// Images loaded on demand ([`CanvasOptions::async_images`]) the last `render` was missing in view or near it, most
+  /// urgent first. Decode each with [`decode_image`] off the UI thread and hand it back with [`Canvas::set_image`] (or
+  /// [`Canvas::image_failed`]), then ask for a redraw. Every frame lists what it still misses, so the list replaces
+  /// the one before ([`schedule::WorkQueue`]). Until then an image draws another decode of it or a placeholder box,
+  /// and [`Canvas::is_loading`] stays false.
   pub fn take_image_requests(&mut self) -> Vec<ImageRequest> {
-    let mut out = std::mem::take(&mut self.loads.requests);
-    out.sort_by_key(|r| r.priority);
-    out
+    std::mem::take(&mut self.image_requests)
   }
 
   /// A decoded image for a request: uploaded in the next frames, a few MB per frame.
   pub fn set_image(&mut self, key: ImageKey, decoded: Decoded) {
-    if self.loads.failed.contains(&key.hash) || self.renderer.image_gpu.contains(&key) {
-      self.loads.requested.remove(&key);
+    if self.failed_images.contains(&key.hash) || self.renderer.image_gpu.contains(&key) {
       return;
     }
     self.renderer.pending_image_uploads.push_back((key, decoded));
   }
 
-  /// The image's bytes are not there yet (a sync client is still delivering them): asked for again in a later
-  /// frame.
-  pub fn image_unavailable(&mut self, key: ImageKey) {
-    self.loads.requested.remove(&key);
-  }
-
   /// The image cannot be decoded: it draws as a missing image and is not asked for again.
   pub fn image_failed(&mut self, key: ImageKey) {
-    self.loads.requested.remove(&key);
-    self.loads.failed.insert(key.hash);
+    self.failed_images.insert(key.hash);
   }
 
   /// GPU memory for images loaded on demand; the least recently drawn beyond it are dropped. Default
@@ -690,8 +721,8 @@ impl Canvas {
     self.renderer.ink_tile_gpu_bytes()
   }
 
-  /// Image bytes uploaded per `render` (at least one image), so `set_prepared` of an image-heavy page does not block
-  /// the UI thread. Default [`DEFAULT_UPLOAD_BUDGET`]; `u64::MAX` uploads everything in the next frame.
+  /// PDF tile and image bytes uploaded per `render` (at least one of them), so `set_prepared` of an image-heavy page does
+  /// not block the UI thread, half as many while the view moves. Default [`DEFAULT_UPLOAD_BUDGET`]; `u64::MAX` uploads everything in the next frame.
   pub fn set_upload_budget(&mut self, bytes: u64) {
     self.upload_budget = bytes;
   }
@@ -715,12 +746,14 @@ impl Canvas {
       shape::expand_stroke(stroke, Point::ZERO, out);
     }
     self.renderer.set_wet(device, queue, &mut ink, &highlighter);
+    self.overlay_changed = true;
   }
 
   /// Shows the tip of a hovering pointer above the page from the next frame on; `None` shows none. It is not part of
   /// the page: a frame that differs only in it reuses the rendered page.
   pub fn set_preview(&mut self, preview: Option<Preview>) {
     self.renderer.preview = preview;
+    self.overlay_changed = true;
   }
 
   pub fn preview(&self) -> Option<Preview> {
@@ -773,14 +806,14 @@ impl Canvas {
     self.renderer.frame
   }
 
-  /// PDF tiles asked for and not delivered yet.
+  /// PDF tiles the last frame that loads asked for, also those for later.
   pub fn pdf_tiles_pending(&self) -> usize {
-    self.renderer.pdf_tiles.pending()
+    self.plan.as_ref().map_or(0, |p| p.asked.0)
   }
 
-  /// Images asked for and not delivered yet.
+  /// Images the last frame that loads asked for, also those for later.
   pub fn images_requested(&self) -> usize {
-    self.loads.requested.len()
+    self.plan.as_ref().map_or(0, |p| p.asked.1)
   }
 
   /// How much of the target is on screen, in pixels from its top left corner; `None` for all of it. Only that part is
@@ -812,19 +845,53 @@ impl Canvas {
   }
 
   /// Draw the page. PDF pages draw from tiles the host renders: after a frame, [`Canvas::take_pdf_requests`] lists
-  /// missing ones; until they arrive a page shows its thumbnail, preview or placeholder.
+  /// missing ones; until they arrive a page shows the best tiles at hand, its preview or a placeholder.
   pub fn render(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, target: &wgpu::TextureView, view: &View) {
-    self.still_frames = match self.last_view == Some(*view) {
+    let begun = std::mem::take(&mut self.begun);
+    let input = std::mem::take(&mut self.overlay_changed) && !begun;
+    let same = |p: &Plan| p.view == *view && p.shown == self.shown;
+    let load = if input && self.plan.as_ref().is_some_and(same) {
+      None
+    } else {
+      Some(self.load(device, queue, view))
+    };
+    let (pdf, images, pictures) = self
+      .plan
+      .as_ref()
+      .map_or((&[][..], &[][..], 0), |p| (&p.pdf, &p.images, p.pictures));
+    self.renderer.render(
+      device,
+      queue,
+      target,
+      view,
+      self.scene.as_ref(),
+      &mut self.fonts,
+      pdf,
+      images,
+      pictures,
+      load,
+    );
+    if load.is_some() {
+      self.renderer.pdf_tiles.evict();
+      self.renderer.image_gpu.evict();
+    }
+  }
+
+  /// Uploads what the host handed in, plans what `view` draws and lists what is missing. Returns the areas whose ink is
+  /// loaded: the one on screen, then the one ahead.
+  fn load(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: &View) -> (Rect, Rect) {
+    let moved = self.plan.as_ref().is_some_and(|p| p.view != *view);
+    self.still_frames = match self.plan.as_ref().is_some_and(|p| p.view == *view) {
       true => self.still_frames.saturating_add(1),
       false => 0,
     };
     let part = self.shown.filter(|_| self.still_frames < REST_FRAMES);
     self.renderer.part = part;
-    let visible = View {
+    let on_screen = View {
       size_px: part.map_or(view.size_px, |(w, h)| (w.min(view.size_px.0), h.min(view.size_px.1))),
       ..*view
-    }
-    .visible();
+    };
+    let visible = on_screen.visible();
     if let Some(scene) = &self.scene
       && self.renderer.images_pending()
     {
@@ -836,74 +903,63 @@ impl Canvas {
         .collect();
       self.renderer.upload_images(device, queue, self.upload_budget, &first);
     }
-    let prefetch = self.prefetch_rect(view, visible);
-    let image_draws = self.load_images(device, queue, view, visible, prefetch);
-    let tiles = &mut self.renderer.pdf_tiles;
-    tiles.begin_frame();
-    let mut draws = Vec::new();
-    if let Some(scene) = &self.scene {
-      let bucket = pdf::bucket_for(view.px_per_pt());
-      for slot in &scene.pdf {
-        let mut list = Vec::new();
-        let sharp = pdf::tiles(slot, bucket, visible);
-        if sharp.is_empty() {
-          if render::intersects(slot.rect, prefetch) {
-            for (req, _) in pdf::tiles(slot, pdf::THUMB_BUCKET, slot.rect) {
-              tiles.prefetch(&req);
-            }
-          }
-          draws.push(list);
-          continue;
-        }
-        let mut complete = true;
-        for (req, rect) in &sharp {
-          let have = tiles.want(req).is_some();
-          complete &= have;
-          list.push((*rect, req.key));
-        }
-        if !complete && bucket != pdf::THUMB_BUCKET {
-          // the thumbnail covers what is still missing; it goes below the sharp tiles
-          let thumbs = pdf::tiles(slot, pdf::THUMB_BUCKET, slot.rect);
-          let mut have = Vec::new();
-          for (req, rect) in &thumbs {
-            if tiles.want(req).is_some() {
-              have.push((*rect, req.key));
-            }
-          }
-          list.splice(0..0, have);
-        }
-        draws.push(list);
-      }
+    // one tile per frame keeps the frames of a moving view short, unless the workers finish more than that
+    let behind = self.renderer.pdf_tiles.upload_bytes_waiting() >= MAX_WAITING_BYTES;
+    let budget = if moved && !behind {
+      self.upload_budget / 2
+    } else {
+      self.upload_budget
+    };
+    let motion = self.speed.next(&on_screen, self.scroll_velocity);
+    self.renderer.scrolling = self.speed.moving();
+    let slots = self.scene.as_ref().map_or(&[][..], |s| &s.pdf);
+    let k = view.px_per_pt();
+    self.renderer.pdf_tiles.budget = self.pdf_budget.unwrap_or_else(|| pdf::budget_for(view.size_px));
+    let tiles = self.renderer.pdf_tiles.take_uploads(slots, k, &motion, budget);
+    let sent = tiles.iter().map(|t| t.rgba.len() as u64).sum();
+    for tile in tiles {
+      self
+        .renderer
+        .upload_tile(device, queue, tile.key, tile.size, &tile.rgba);
     }
-    self.renderer.render(
-      device,
-      queue,
-      target,
-      view,
-      self.scene.as_ref(),
-      &mut self.fonts,
-      &draws,
-      &image_draws,
+    let pdf = self.renderer.pdf_tiles.frame(slots, k, &motion).draws;
+    let images = self.load_images(device, queue, view, &motion, sent, budget);
+    let pictures = self.renderer.pictures(&pdf, &images);
+    self.plan = Some(Plan {
+      view: *view,
+      shown: self.shown,
       visible,
-      prefetch,
-    );
-    self.renderer.pdf_tiles.evict();
-    self.renderer.image_gpu.evict();
+      pdf,
+      images,
+      pictures,
+      asked: (self.renderer.pdf_tiles.requested(), self.image_requests.len()),
+    });
+    self.missing_listed = true;
+    (visible, nav::prefetch_rect(motion.visible, motion.velocity()))
   }
 
   /// Uploads delivered on-demand images, then picks the decode each one in view draws and asks for what is missing
   /// in view or near it. Returns the decode per `Scene::images` entry.
+  ///
+  /// Decoding costs the same at every size, so an image is asked for once, at the size it is shown at.
   fn load_images(
     &mut self,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     view: &View,
-    visible: Rect,
-    near: Rect,
+    motion: &Motion,
+    pdf_bytes: u64,
+    budget: u64,
   ) -> Vec<Option<ImageKey>> {
-    for key in self.renderer.upload_delivered(device, queue, self.upload_budget) {
-      self.loads.requested.remove(&key);
-    }
+    self.rank_delivered_images(motion);
+    let budget = match pdf_bytes {
+      // one goes up however large it is, or it never would
+      0 => budget.max(1),
+      sent => budget.saturating_sub(sent),
+    };
+    self.renderer.upload_delivered(device, queue, budget);
+    self.image_requests.clear();
+    let arrived: HashSet<ImageKey> = self.renderer.pending_image_uploads.iter().map(|(k, _)| *k).collect();
     let gpu = &mut self.renderer.image_gpu;
     gpu.begin_frame();
     let Some(scene) = &self.scene else {
@@ -912,18 +968,28 @@ impl Canvas {
     if scene.images.iter().all(|q| q.texture.is_some()) {
       return Vec::new();
     }
+    let visible = motion.visible;
+    let near = motion.reach(IMAGES_AHEAD_SECS, IMAGES_AHEAD_VIEWPORTS);
     let k = view.px_per_pt();
     let side_of = |q: &scene::ImageQuad| tier_side_for(q.rect.size.width.max(q.rect.size.height) * k, q.max_side);
     let key = |q: &scene::ImageQuad, max_side| ImageKey { hash: q.hash, max_side };
     let mut draws = vec![None; scene.images.len()];
     let mut marks = Vec::new();
+    let mut wanted: Vec<(u8, f32, ImageKey, AssetId)> = Vec::new();
     // images in view first: they are drawn, so they stay even above the budget
     let mut used = 0u64;
+    let mut ahead = Vec::new();
     for (i, q) in scene.images.iter().enumerate() {
-      if q.texture.is_some() || !render::intersects(q.rect, visible) {
+      if q.texture.is_some() {
         continue;
       }
-      let mark = if self.loads.failed.contains(&q.hash) {
+      if !render::intersects(q.rect, visible) {
+        if render::intersects(q.rect, near) && !q.pending_size && !self.failed_images.contains(&q.hash) {
+          ahead.push((motion.eta(q.rect), q));
+        }
+        continue;
+      }
+      let mark = if self.failed_images.contains(&q.hash) {
         ImageMark::Failed
       } else if q.pending_size {
         ImageMark::Loading
@@ -932,11 +998,8 @@ impl Canvas {
         let resident = gpu.best(&q.hash, side, true);
         used += resident.and_then(|r| gpu.bytes_of(&r)).unwrap_or(0);
         if resident.is_none_or(|r| r.max_side < side) {
-          let thumb = IMAGE_THUMB_SIDE.min(side);
-          if resident.is_none() && thumb < side && !gpu.contains(&key(q, thumb)) {
-            self.loads.request(key(q, thumb), q.asset, 0, self.prep.srgb);
-          }
-          self.loads.request(key(q, side), q.asset, 1, self.prep.srgb);
+          let priority = if resident.is_none() { 0 } else { 1 };
+          wanted.push((priority, motion.distance(q.rect), key(q, side), q.asset));
           used += estimated_bytes(q, side);
         }
         draws[i] = resident;
@@ -950,68 +1013,80 @@ impl Canvas {
     }
     // near the view: only what fits the budget left, so nothing asked for now is evicted at the next frame
     let mut room = gpu.budget.saturating_sub(used);
-    for q in &scene.images {
-      if q.texture.is_some()
-        || q.pending_size
-        || render::intersects(q.rect, visible)
-        || !render::intersects(q.rect, near)
-        || self.loads.failed.contains(&q.hash)
-      {
-        continue;
-      }
+    ahead.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    for (eta, q) in ahead {
       let side = side_of(q);
-      let cost = match gpu.best(&q.hash, side, false).filter(|r| r.max_side >= side) {
-        Some(r) => gpu.bytes_of(&r).unwrap_or(0),
-        None => estimated_bytes(q, side),
-      };
+      let resident = gpu.best(&q.hash, side, false).filter(|r| r.max_side >= side);
+      let cost = resident.map_or_else(|| estimated_bytes(q, side), |r| gpu.bytes_of(&r).unwrap_or(0));
       if cost > room {
         continue;
       }
       room -= cost;
-      match gpu.best(&q.hash, side, false).filter(|r| r.max_side >= side) {
+      match resident {
         Some(r) => gpu.keep(&r),
-        None => self.loads.request(key(q, side), q.asset, 3, self.prep.srgb),
+        None => wanted.push((3, eta, key(q, side), q.asset)),
       }
     }
+    wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut asked = arrived;
+    let srgb = self.prep.srgb;
+    self.image_requests = wanted
+      .into_iter()
+      .filter(|(_, _, key, _)| asked.insert(*key))
+      .map(|(priority, _, key, asset)| ImageRequest {
+        key,
+        asset,
+        priority,
+        srgb,
+      })
+      .collect();
     self.renderer.mark_images(queue, scene, &marks);
     draws
   }
 
-  /// PDF tiles the last `render` was missing, thumbnails first. Render each with the host's PDF library
-  /// (`oxnote_pdf::PdfFile::render(index, RenderRequest { scale, region: Some(region), .. })`), off the UI thread,
-  /// and hand it back with [`Canvas::set_pdf_tile`] or [`Canvas::pdf_tile_failed`]; requests taken are not repeated.
+  /// Puts the images handed in that are seen soonest first and drops those no longer near the view.
+  fn rank_delivered_images(&mut self, motion: &Motion) {
+    let waiting = &mut self.renderer.pending_image_uploads;
+    if waiting.is_empty() {
+      return;
+    }
+    let reach = motion.reach(2.0 * IMAGES_AHEAD_SECS, IMAGES_AHEAD_VIEWPORTS);
+    let mut due: HashMap<ContentHash, f32> = HashMap::new();
+    for q in self.scene.iter().flat_map(|s| &s.images) {
+      if render::intersects(q.rect, reach) {
+        let eta = due.entry(q.hash).or_insert(f32::MAX);
+        *eta = eta.min(motion.eta(q.rect));
+      }
+    }
+    waiting.retain(|(key, _)| due.contains_key(&key.hash));
+    waiting
+      .make_contiguous()
+      .sort_by(|(a, _), (b, _)| due[&a.hash].total_cmp(&due[&b.hash]));
+  }
+
+  /// PDF tiles the last `render` was missing in view or near it, most urgent first. Render each with the host's PDF
+  /// library (`oxnote_pdf::PdfFile::render(index, RenderRequest { scale, region: Some(region), .. })`), off the UI
+  /// thread, and hand it back with [`Canvas::set_pdf_tile`] or [`Canvas::pdf_tile_failed`]. Every frame lists what it
+  /// still misses, so the list replaces the one before ([`schedule::WorkQueue`]).
   pub fn take_pdf_requests(&mut self) -> Vec<PdfTileRequest> {
     self.renderer.pdf_tiles.take_requests()
   }
 
-  /// A rendered tile: premultiplied RGBA8 rows of `size` pixels. Ask for a redraw afterwards.
-  pub fn set_pdf_tile(
-    &mut self,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    key: PdfTileKey,
-    size: (u32, u32),
-    rgba: &[u8],
-  ) {
+  /// A rendered tile: premultiplied RGBA8 rows of `size` pixels, uploaded in one of the next frames. Ask for a redraw
+  /// afterwards.
+  pub fn set_pdf_tile(&mut self, key: PdfTileKey, size: (u32, u32), rgba: Vec<u8>) {
     if size.0 == 0 || size.1 == 0 || rgba.len() as u64 != u64::from(size.0) * u64::from(size.1) * 4 {
       log_error("set_pdf_tile: bitmap size does not match its pixels");
       self.pdf_tile_failed(key);
       return;
     }
-    self.renderer.upload_tile(device, queue, key, size, rgba);
+    self.renderer.pdf_tiles.arrive(Arrived { key, size, rgba });
   }
 
-  /// The PDF's bytes are not there yet (a sync client is still delivering them): the tile is requested again in a
-  /// later frame, and the PDF's pages show their previews meanwhile ([`Canvas::take_prepare_request`]).
+  /// The PDF's bytes are not there yet (a sync client is still delivering them): the PDF's pages show their previews
+  /// meanwhile ([`Canvas::take_prepare_request`]). The next frames list the tile again.
   pub fn pdf_tile_unavailable(&mut self, key: PdfTileKey) {
-    self.renderer.pdf_tiles.retry(key);
     self.fall_back_to_previews(key.asset);
-  }
-
-  /// The tile was not rendered for now (the host ran out of time or has too many in flight): it is requested again in
-  /// a later frame. Unlike [`Canvas::pdf_tile_unavailable`] the PDF's pages keep showing no previews.
-  pub fn pdf_tile_later(&mut self, key: PdfTileKey) {
-    self.renderer.pdf_tiles.retry(key);
   }
 
   /// The host could not render this tile; it is not requested again, and the PDF's pages show their previews
@@ -1039,9 +1114,10 @@ impl Canvas {
     std::mem::take(&mut self.prepare_wanted)
   }
 
-  /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default [`pdf::DEFAULT_BUDGET`].
+  /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default [`pdf::budget_for`] the
+  /// view.
   pub fn set_pdf_budget(&mut self, bytes: u64) {
-    self.renderer.pdf_tiles.budget = bytes;
+    self.pdf_budget = Some(bytes);
   }
 
   /// Bytes of PDF tiles currently uploaded.
@@ -1322,7 +1398,7 @@ fn image_assets(page: &Page, keep_preview: &dyn Fn(&PdfPageContent) -> bool) -> 
   out
 }
 
-/// Offscreen helper for tests and the readback host: renders `view` and returns tightly packed RGBA8 rows
+/// Offscreen helper for tests and headless hosts: renders `view` and returns tightly packed RGBA8 rows
 /// (`size_px.0 * size_px.1 * 4` bytes). The canvas format must be an 8-bit RGBA or BGRA format.
 pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
   // headless callers want the finished page, not the first frame of a progressive load
@@ -1330,14 +1406,15 @@ pub fn render_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut C
   let first = HashSet::new();
   while canvas.renderer.upload_images(device, queue, u64::MAX, &first) {}
   let ink = std::mem::replace(&mut canvas.renderer.ink_upload_budget, u64::MAX);
+  canvas.begun = true;
   let out = readback(device, queue, canvas, view);
   canvas.renderer.ink_upload_budget = ink;
   canvas.upload_budget = budget;
   out
 }
 
-/// Test hook: like [`render_to_rgba`], but one frame as a window would draw it, with the upload budgets as set.
-#[doc(hidden)]
+/// Like [`render_to_rgba`], but one frame as a window draws it, within the upload budgets: for a host that shows frames
+/// this way.
 pub fn render_step_to_rgba(device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut Canvas, view: &View) -> Vec<u8> {
   readback(device, queue, canvas, view)
 }

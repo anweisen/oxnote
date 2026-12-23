@@ -33,6 +33,8 @@ impl Gpu {
     .context("no GPU adapter")?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
       required_features: oxnote_canvas::GpuTimer::features(&adapter),
+      // blocks of 8 to 64 MiB: a frame that starts one of the default 128 MiB waits 20 ms until the driver cleared it
+      memory_hints: wgpu::MemoryHints::MemoryUsage,
       ..Default::default()
     }))
     .context("no GPU device")?;
@@ -52,5 +54,56 @@ impl Gpu {
 
   pub fn wait(&self) {
     let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn gpu_memory_grows_in_small_blocks() {
+    let Ok(gpu) = Gpu::new(&instance(wgpu::Backends::PRIMARY), None) else {
+      let required = std::env::var("OXNOTE_REQUIRE_GPU").is_ok_and(|v| v == "1");
+      assert!(!required, "OXNOTE_REQUIRE_GPU=1 but no GPU");
+      return;
+    };
+    let size = wgpu::Extent3d {
+      width: 1024,
+      height: 1024,
+      depth_or_array_layers: 1,
+    };
+    let pixels = vec![255; 4 << 20];
+    let mut tiles = Vec::new();
+    let mut reserved = 0;
+    for n in 0..40 {
+      let tile = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+      });
+      let layout = wgpu::TexelCopyBufferLayout {
+        offset: 0,
+        bytes_per_row: Some(4096),
+        rows_per_image: None,
+      };
+      gpu.queue.write_texture(tile.as_image_copy(), &pixels, layout, size);
+      gpu.queue.submit([]);
+      tiles.push(tile);
+      // Metal has no report
+      let Some(report) = gpu.device.generate_allocator_report() else {
+        return;
+      };
+      let grown = report.total_reserved_bytes.saturating_sub(reserved) >> 20;
+      // a block for the tile and one for its upload
+      assert!(grown <= 96, "tile {n} took {grown} MiB at once");
+      reserved = report.total_reserved_bytes;
+    }
   }
 }

@@ -154,7 +154,7 @@ fn measure(s: &Setup, action: &str) {
             background: [255; 4],
           };
           let b = s.file.as_ref().expect("pdf").render(r.index, &request).expect("tile");
-          canvas.set_pdf_tile(&device, &queue, r.key, (b.width, b.height), &b.rgba);
+          canvas.set_pdf_tile(r.key, (b.width, b.height), b.rgba);
         }
       }
       wait();

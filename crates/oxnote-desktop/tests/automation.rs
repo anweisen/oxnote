@@ -96,7 +96,8 @@ impl App {
 
   fn start_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> App {
     let info = dir.join("automation.json");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_oxnote-desktop"));
+    let this = || env!("CARGO_BIN_EXE_oxnote-desktop").into();
+    let mut command = Command::new(std::env::var_os("OXNOTE_APP").unwrap_or_else(this));
     if cfg!(target_os = "macos") {
       // its config and cache folders have no variables of their own
       command.env("HOME", dir.join("home"));
@@ -165,6 +166,7 @@ impl Client {
   fn connect(port: u16, timeout: Duration) -> std::io::Result<Client> {
     let s = TcpStream::connect(("127.0.0.1", port))?;
     s.set_read_timeout(Some(timeout))?;
+    s.set_nodelay(true)?;
     Ok(Client {
       reader: BufReader::new(s.try_clone()?),
       writer: s,
@@ -186,8 +188,20 @@ impl Client {
 
   /// One request, one answer; `None` once the app closed the connection.
   fn send(&mut self, request: &Value) -> Option<Value> {
-    writeln!(self.writer, "{request}").ok()?;
+    self.post(request)?;
     self.line().map(|answer| serde_json::from_str(&answer).unwrap())
+  }
+
+  /// Sends without waiting, at the rate of a real device: [`Client::answers`] takes the answers.
+  fn post(&mut self, request: &Value) -> Option<()> {
+    self.writer.write_all(format!("{request}\n").as_bytes()).ok()
+  }
+
+  fn answers(&mut self, n: usize) {
+    for _ in 0..n {
+      let answer: Value = serde_json::from_str(&self.line().expect("an answer")).unwrap();
+      assert_eq!(answer["ok"], true, "{answer}");
+    }
   }
 
   /// Sends and requires `{"ok":true,...}`.
@@ -1357,7 +1371,7 @@ fn run_memory_and_scroll(name: &str, full: bool) {
   assert!(peak.store_loaded_pages <= 3, "{peak:?}");
   assert!((1..=34 * MIB).contains(&peak.store_cached_bytes), "{peak:?}");
   assert!(peak.image_cache_bytes <= 64 * MIB, "{peak:?}");
-  assert!(peak.pdf_cache_bytes <= 48 * MIB, "{peak:?}");
+  assert!(peak.pdf_cache_bytes <= 96 * MIB, "{peak:?}");
   assert!((1..=24 * MIB).contains(&peak.ink_tile_gpu_bytes), "{peak:?}");
   if let Some(warm_ms) = warm_ms {
     // M14 Task 1 release baseline for this 24-page fixture.
@@ -1381,6 +1395,117 @@ fn memory_and_scroll_budget() {
 #[ignore = "full 24-page memory and scroll benchmark: run in release with --include-ignored --nocapture"]
 fn memory_and_scroll_full() {
   run_memory_and_scroll("mem-full", true);
+}
+
+/// Frame times and memory with a PDF of many pages and on a page without one, as one line of JSON. The PDF is
+/// `OXNOTE_BENCH_PDF`; `OXNOTE_APP` runs another build, so two can take turns under the same load.
+#[test]
+#[ignore = "benchmark: run in release with --include-ignored --nocapture"]
+fn pdf_frames_full() {
+  use oxnote_editor::{Editor, PdfInsert};
+  let dir = TempDir::new("pdf-frames");
+  let notebook = dir.join("bench.oxnote");
+  let mut nb = oxnote_core::Notebook::new("Bench");
+  let (pdf_page, ink) = (oxnote_core::Page::new("PDF"), ink_page(2_000));
+  let page_id = pdf_page.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![pdf_page, ink],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page_id).unwrap();
+  let pdf =
+    std::env::var_os("OXNOTE_BENCH_PDF").map_or_else(oxnote_pdf::testpdf::lecture_v1, |p| std::fs::read(p).unwrap());
+  ed.insert_pdf(&pdf, oxnote_core::Point::new(0.0, 60.0), PdfInsert::default())
+    .unwrap();
+  drop(ed);
+
+  let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+  let mut app = App::start_with(&dir, &["--readback"]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  let t = Instant::now();
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let mut out = json!({"open_until_idle_ms": ms(t)});
+  let mut stats = |c: &mut Client, name: &str| {
+    c.ok(json!({"cmd": "wait_idle"}));
+    let s = c.ok(json!({"cmd": "stats", "reset": true}));
+    for (key, of) in [("", "frame_ms"), ("_input", "input_to_present_ms")] {
+      for q in ["n", "p50", "p95", "max"] {
+        out[format!("{name}{key}_{q}")] = s[of][q].clone();
+      }
+    }
+    for m in ["rss_bytes", "pdf_cache_bytes"] {
+      out[format!("{name}_{m}")] = s["memory"][m].clone();
+    }
+    out["software"] = s["software_adapter"].clone();
+    s["page_switch_ms"].as_f64().unwrap()
+  };
+  let first = stats(&mut c, "open");
+  let wheel = |c: &mut Client, n: usize, dy: f64, ctrl: bool| {
+    let start = Instant::now();
+    for i in 0..n {
+      c.post(&json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": "pixels", "ctrl": ctrl}));
+      std::thread::sleep(
+        (start + Duration::from_millis(16) * (i as u32 + 1)).saturating_duration_since(Instant::now()),
+      );
+    }
+    c.answers(n);
+  };
+  let write = |c: &mut Client| {
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    for line in 0..6 {
+      let y = 150.0 + 40.0 * line as f32;
+      c.ok(pen("down", &[(100.0, y)]));
+      let start = Instant::now();
+      for i in 1..=60u32 {
+        c.post(&pen(
+          "move",
+          &[(100.0 + 5.0 * i as f32, y + (i as f32 * 0.7).sin() * 12.0)],
+        ));
+        std::thread::sleep((start + Duration::from_millis(8) * i).saturating_duration_since(Instant::now()));
+      }
+      c.answers(60);
+      c.ok(pen("up", &[]));
+    }
+    c.ok(json!({"cmd": "tool", "name": "hand"}));
+  };
+  let mut switches = vec![first];
+  let mut idle = Vec::new();
+  for (page, name) in [(0, "pdf"), (1, "ink")] {
+    c.ok(json!({"cmd": "page", "index": page}));
+    stats(&mut c, "switch");
+    write(&mut c);
+    stats(&mut c, &format!("{name}_write"));
+    wheel(&mut c, 150, -60.0, false);
+    stats(&mut c, &format!("{name}_pan"));
+    if page == 0 {
+      std::thread::sleep(Duration::from_secs(7));
+      stats(&mut c, "idle");
+    }
+    wheel(&mut c, 45, 25.0, true);
+    wheel(&mut c, 45, -25.0, true);
+    stats(&mut c, &format!("{name}_zoom"));
+  }
+  for i in 0..8 {
+    let t = Instant::now();
+    c.ok(json!({"cmd": "page", "index": i % 2}));
+    let shown = stats(&mut c, "switch");
+    if i % 2 == 0 {
+      switches.push(shown);
+      idle.push(ms(t));
+    }
+  }
+  out["pdf_page_switch_ms"] = json!(median(&mut switches));
+  out["pdf_page_switch_until_idle_ms"] = json!(median(&mut idle));
+  println!("BENCH {out}");
+  stop(app, c);
 }
 
 /// Whether `text` is anywhere in the notebook folder's content.
@@ -1549,41 +1674,8 @@ fn edits_reach_the_snapshot_after_an_idle_pause() {
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn unavailable_image_waits_for_sync_between_attempts() {
-  use oxnote_core::{Block, BlockContent, ImageContent, Notebook, Page, Point, Size};
-
   let dir = TempDir::new("image-retry");
-  let notebook = dir.join("sync.oxnote");
-  let mut nb = Notebook::new("Sync");
-  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
-  let mut bytes = Vec::new();
-  image::RgbaImage::new(32, 32)
-    .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
-    .unwrap();
-  let hash = store.put_asset(&bytes).unwrap();
-  let asset = nb.add_asset(hash, bytes.len() as u64, "image/png".into(), None);
-  let page = |title: &str, y| {
-    let mut page = Page::new(title);
-    page.blocks.push(Block::new(
-      Point::new(36.0, y),
-      BlockContent::Image(ImageContent {
-        asset: Some(asset),
-        size: Some(Size::new(32.0, 32.0)),
-        ..Default::default()
-      }),
-    ));
-    page
-  };
-  nb.entries.push(SectionEntry::Section(Section {
-    id: SectionId::new(),
-    name: "Images".into(),
-    color: None,
-    pages: vec![page("Near", 640.0), page("Visible", 120.0)],
-  }));
-  store.apply(into_ops(nb), 0).unwrap();
-  drop(store);
-  // Pass the size check during prepare but fail the worker's hash check.
-  let path = notebook.join(oxnote_store::asset_path(&hash));
-  std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+  let (notebook, path, bytes) = unsynced_image_notebook(&dir);
   let mut app = App::start_with(&dir, &["--readback"]);
   let (port, token) = app.info();
   let mut c = Client::connect(port, ANSWER).unwrap();
@@ -1621,6 +1713,135 @@ fn unavailable_image_waits_for_sync_between_attempts() {
   assert!(restored.elapsed() >= Duration::from_secs(1), "retried too soon");
   c.ok(json!({"cmd": "wait_idle"}));
   assert_eq!(stats(&mut c)["image_decodes"], 3);
+  stop(app, c);
+}
+
+/// A notebook whose only image, near the view of page 0 and in view of page 1, has no readable bytes yet: the notebook,
+/// the image's file and what belongs in it.
+fn unsynced_image_notebook(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+  use oxnote_core::{Block, BlockContent, ImageContent, Notebook, Page, Point, Size};
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("Sync");
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  let mut bytes = Vec::new();
+  image::RgbaImage::new(32, 32)
+    .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+    .unwrap();
+  let hash = store.put_asset(&bytes).unwrap();
+  let asset = nb.add_asset(hash, bytes.len() as u64, "image/png".into(), None);
+  let page = |title: &str, y| {
+    let mut page = Page::new(title);
+    page.blocks.push(Block::new(
+      Point::new(36.0, y),
+      BlockContent::Image(ImageContent {
+        asset: Some(asset),
+        size: Some(Size::new(32.0, 32.0)),
+        ..Default::default()
+      }),
+    ));
+    page
+  };
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Images".into(),
+    color: None,
+    pages: vec![page("Near", 640.0), page("Visible", 120.0)],
+  }));
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  // Pass the size check during prepare but fail the worker's hash check.
+  let path = notebook.join(oxnote_store::asset_path(&hash));
+  std::fs::write(&path, vec![0; bytes.len()]).unwrap();
+  (notebook, path, bytes)
+}
+
+/// The retry of a notebook closed since belongs to it: it does not shorten the wait of the one open now.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_closed_notebook_leaves_no_retry_behind() {
+  let dir = TempDir::new("image-reopen");
+  let (notebook, ..) = unsynced_image_notebook(&dir);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let decodes = |c: &mut Client| c.ok(json!({"cmd": "stats"}))["image_decodes"].as_u64().unwrap();
+  let until = |c: &mut Client, n: u64| {
+    let start = Instant::now();
+    while decodes(c) < n {
+      assert!(start.elapsed() < QUICK, "{n} attempts");
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    Instant::now()
+  };
+  until(&mut c, 1);
+  std::thread::sleep(Duration::from_millis(1000));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  let second = until(&mut c, 2);
+  let third = until(&mut c, 3);
+  let waited = third - second;
+  assert!(waited >= Duration::from_millis(1800), "looked again after {waited:?}");
+  stop(app, c);
+}
+
+/// PDF tiles: a frame uploads a few MB of them, a view that rests keeps those near it, another notebook frees them all.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pdf_tiles_are_uploaded_in_steps_and_freed() {
+  use oxnote_editor::{Editor, PdfInsert};
+  let dir = TempDir::new("pdf-memory");
+  let notebook = dir.join("pdf.oxnote");
+  let mut nb = oxnote_core::Notebook::new("PDF");
+  let page = oxnote_core::Page::new("P");
+  let page_id = page.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(page_id).unwrap();
+  let pages: Vec<_> = (0..40)
+    .map(|i| oxnote_pdf::testpdf::TestPage::a4(oxnote_pdf::testpdf::rect(60.0, 100.0, 400.0, 600.0, i as f32 / 80.0)))
+    .collect();
+  ed.insert_pdf(
+    &oxnote_pdf::testpdf::build(&pages),
+    oxnote_core::Point::new(0.0, 60.0),
+    PdfInsert::default(),
+  )
+  .unwrap();
+  drop(ed);
+
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": 400, "unit": "pixels", "ctrl": true}));
+  for _ in 0..30 {
+    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -5, "unit": "lines"}));
+    std::thread::sleep(Duration::from_millis(16));
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  let stats = |c: &mut Client| c.ok(json!({"cmd": "stats"}));
+  let bytes = |s: &Value| s["memory"]["pdf_cache_bytes"].as_u64().unwrap();
+  let scrolled = stats(&mut c);
+  let most = scrolled["upload_bytes_max"].as_u64().unwrap();
+  assert!(
+    most > 0 && most <= oxnote_canvas::DEFAULT_UPLOAD_BUDGET + (4 << 20),
+    "{} MiB in one frame",
+    mib(most)
+  );
+  let start = Instant::now();
+  while bytes(&stats(&mut c)) >= bytes(&scrolled) {
+    assert!(start.elapsed() < QUICK, "nothing is freed: {scrolled}");
+    std::thread::sleep(Duration::from_millis(100));
+  }
+  assert!(start.elapsed() >= Duration::from_secs(3), "too soon");
+  let rested = bytes(&stats(&mut c));
+  assert!(rested > 0);
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(bytes(&stats(&mut c)), rested, "nothing is loaded again");
+  let other = TempDir::new("other");
+  c.ok(json!({"cmd": "open", "path": fixture_notebook(&other)}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(bytes(&stats(&mut c)), 0, "the closed notebook's");
   stop(app, c);
 }
 

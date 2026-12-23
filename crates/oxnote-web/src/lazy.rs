@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use oxnote_canvas::{ImageRequest, PdfTileKey};
+use oxnote_canvas::{ImageKey, ImageRequest, PdfTileKey};
 
 use crate::notebook::{AssetFetch, Opened};
 
@@ -51,17 +51,31 @@ impl LazyAssets {
     self.ask(path);
   }
 
-  /// Queues image requests by priority. The bytes of each stay in memory once read until it is decoded, so they are
-  /// read once however many other assets come in meanwhile.
-  pub fn push_images(&mut self, new: Vec<ImageRequest>, opened: &mut Opened) {
-    if new.is_empty() {
-      return;
-    }
+  /// Queues the images the last frame misses, most urgent first, in place of those still waiting. The bytes of each
+  /// stay in memory once read until it is decoded or no longer missed, so they are read once however many other assets
+  /// come in meanwhile.
+  pub fn replace_images(&mut self, new: Vec<ImageRequest>, opened: &mut Opened) {
+    let wanted: HashSet<ImageKey> = new.iter().map(|r| r.key).collect();
+    let mut dropped = Vec::new();
+    self.images.retain(|_, jobs| {
+      dropped.extend(jobs.extract_if(.., |j| !wanted.contains(&j.request.key)));
+      !jobs.is_empty()
+    });
+    let reading: HashSet<ImageKey> = self.images.values().flatten().map(|j| j.request.key).collect();
+    let mut queued: HashMap<ImageKey, Job> = self.queue.drain(..).map(|j| (j.request.key, j)).collect();
     for request in new {
-      let pin = opened.pin_asset(&request.key.hash);
+      if reading.contains(&request.key) {
+        continue;
+      }
+      let pin = match queued.remove(&request.key) {
+        Some(job) => job.pin,
+        None => opened.pin_asset(&request.key.hash),
+      };
       self.queue.push_back(Job { request, pin });
     }
-    self.sort();
+    for pin in dropped.iter().chain(queued.values()).filter_map(|j| j.pin.as_deref()) {
+      opened.unpin_asset(pin);
+    }
   }
 
   /// Whether image requests are queued.
@@ -110,21 +124,6 @@ impl LazyAssets {
     (self.tiles.remove(path).unwrap_or_default(), images)
   }
 
-  /// Forgets everything (another notebook opened); returns the tiles and images still waiting or queued.
-  pub fn reset(&mut self) -> (Vec<PdfTileKey>, Vec<ImageRequest>) {
-    let tiles = self.tiles.drain().flat_map(|(_, k)| k).collect();
-    let images = self
-      .images
-      .drain()
-      .flat_map(|(_, j)| j)
-      .chain(self.queue.drain(..))
-      .map(|j| j.request)
-      .collect();
-    self.requests.clear();
-    self.asked.clear();
-    (tiles, images)
-  }
-
   fn sort(&mut self) {
     self.queue.make_contiguous().sort_by_key(|j| j.request.priority);
   }
@@ -134,7 +133,6 @@ impl LazyAssets {
 mod tests {
   use super::*;
   use crate::notebook::open_files;
-  use oxnote_canvas::ImageKey;
   use oxnote_core::{AssetId, ContentHash};
   use oxnote_store::{MemoryStorage, Store};
 
@@ -187,7 +185,7 @@ mod tests {
       .iter()
       .flat_map(|(_, b)| [request(b, 256, 0), request(b, 2048, 1)])
       .collect();
-    lazy.push_images(wanted, &mut opened);
+    lazy.replace_images(wanted, &mut opened);
     for _frame in 0..200 {
       // one decode per frame (a 12 MP photo takes the whole budget)
       if let Some(next) = lazy.next_image(&mut opened) {
@@ -225,7 +223,7 @@ mod tests {
     let (mut opened, assets) = lazy_folder(2, 1000);
     let mut lazy = LazyAssets::default();
     let r = request(&assets[0].1, 256, 0);
-    lazy.push_images(vec![r], &mut opened);
+    lazy.replace_images(vec![r], &mut opened);
     assert!(lazy.next_image(&mut opened).is_none());
     assert_eq!(lazy.take_requests(), [assets[0].0.clone()]);
     opened.asset_unavailable(&assets[0].0, "not downloaded");
@@ -233,5 +231,30 @@ mod tests {
     assert!(tiles.is_empty());
     assert_eq!(images, [r]);
     assert!(!lazy.has_images());
+  }
+
+  #[test]
+  fn images_a_new_frame_does_not_miss_are_dropped() {
+    let (mut opened, assets) = lazy_folder(3, 3_000);
+    let mut lazy = LazyAssets::default();
+    let r: Vec<_> = assets.iter().map(|(_, b)| request(b, 1024, 0)).collect();
+    lazy.replace_images(r[..2].to_vec(), &mut opened);
+    assert!(lazy.next_image(&mut opened).is_none());
+    assert_eq!(lazy.take_requests().len(), 2);
+    // scrolled on before the bytes came: the first is not wanted any more, the second still waits for its bytes
+    lazy.replace_images(r[1..].to_vec(), &mut opened);
+    for (path, bytes) in &assets[..2] {
+      opened.provide_asset(path, bytes.clone());
+      lazy.provided(path);
+    }
+    assert!(matches!(lazy.next_image(&mut opened), Some(Next::Decode(d, _)) if d == r[1]));
+    assert!(lazy.next_image(&mut opened).is_none());
+    assert_eq!(
+      lazy.take_requests(),
+      [assets[2].0.clone()],
+      "read once, the others are here"
+    );
+    lazy.replace_images(Vec::new(), &mut opened);
+    assert!(!lazy.has_images() && lazy.images.is_empty());
   }
 }

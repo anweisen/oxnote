@@ -118,6 +118,34 @@ fn render_rejects_bad_requests() {
   assert!(matches!(f.render(0, &nan), Err(PdfError::BadRequest(_))));
 }
 
+/// A worker's run shares caches between pages, tiles and scales without changing a pixel, and a page that fails does
+/// not end it.
+#[test]
+fn render_each_gives_the_same_pixels_as_single_renders() {
+  let f = lecture(1);
+  let tile = |scale, x| RenderRequest {
+    region: Some(Rect::new(x, 60.0, 128.0, 64.0)),
+    ..RenderRequest::page(scale)
+  };
+  let jobs = [
+    (1, tile(2.0, 60.0)),
+    (1, tile(2.0, 188.0)),
+    (99, RenderRequest::page(1.0)),
+    (2, RenderRequest::page(0.5)),
+    (1, tile(4.0, 60.0)),
+  ];
+  let (mut next, mut results) = (jobs.iter(), Vec::new());
+  f.render_each(&mut || next.next().copied(), &mut |r| results.push(r));
+  assert_eq!(results.len(), jobs.len());
+  for ((index, request), result) in jobs.iter().zip(results) {
+    match (f.render(*index, request), result) {
+      (Ok(a), Ok(b)) => assert!(a.rgba == b.rgba && a.width == b.width, "page {index}"),
+      (Err(_), Err(_)) => assert_eq!(*index, 99),
+      _ => panic!("page {index} differs"),
+    }
+  }
+}
+
 #[test]
 fn render_from_threads() {
   let f: std::sync::Arc<dyn PdfFile> = std::sync::Arc::from(lecture(1));

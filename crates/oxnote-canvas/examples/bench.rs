@@ -538,7 +538,7 @@ fn memory_bench() {
   let budgets = [
     ("full-detail ink tiles", (1..=24 * 1024 * 1024).contains(&peak_tiles)),
     ("images", canvas.image_cache_bytes() <= 64 * 1024 * 1024),
-    ("PDF tiles", canvas.pdf_cache_bytes() <= 48 * 1024 * 1024),
+    ("PDF tiles", canvas.pdf_cache_bytes() <= oxnote_canvas::pdf::MAX_BUDGET),
     (
       "scroll p99",
       !scroll_frames.is_empty() && ms(pct(&scroll_frames, 99)) <= 16.7,
@@ -724,7 +724,7 @@ fn pdf_highlighter() {
           background: [255; 4],
         };
         let b = file.render(r.index, &request).expect("tile");
-        canvas.set_pdf_tile(&device, &queue, r.key, (b.width, b.height), &b.rgba);
+        canvas.set_pdf_tile(r.key, (b.width, b.height), b.rgba);
       }
     }
     pan_and_drag(&device, &queue, &mut canvas, &target, &mut view, (ink.id, &strokes[25]));

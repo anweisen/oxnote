@@ -63,8 +63,8 @@ Measured before any M14 change: Linux x86_64 release (`9be38bb`, Intel iGPU Vulk
   (`FOLDER_FORMAT = 1`).
 - **Bounded CPU and GPU caches:** Images decoded on demand at the displayed mip tier with separate CPU (16 MiB) and GPU
   (64 MiB) LRU budgets, CPU pixels dropped right after GPU upload, PDF printout preview PNGs skipped when a PDF renderer
-  and PDF asset are available, PDF tile GPU cache capped at 48 MiB (trimmed to a 16 MiB thumbnail reserve on page
-  switch), and open `hayro::Pdf` files capped at 32 MiB / 6 files.
+  and PDF asset are available, PDF tile GPU cache capped at 48 MiB (48 to 256 by the size of the view since M19-3; trimmed on page
+  switch and at rest), and open `hayro::Pdf` files capped at 32 MiB / 6 files.
 - **Visible-region GPU ink buffers:** CPU `Scene::shapes` dropped immediately after GPU upload; huge pages build
   spatial Level 0 ink tiles directly from a pre-pass count (avoiding any full-page CPU `Vec<Shape>` allocation) and
   upload visible tiles on demand under a 24 MiB GPU LRU budget while keeping coarse Levels 1 and 2 resident in global
@@ -463,7 +463,8 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     side. The desktop runs at most 4 decode jobs at once, most urgent first; `FolderAssets::has_asset` learns the size
     of an asset added after the open on its first (hashing) check.
 - **PDF tile & `hayro` file LRU caps + `TextRenderer` trim:**
-  - `oxnote_canvas::pdf::DEFAULT_BUDGET` lowered from 256 MiB to **48 MiB** GPU VRAM.
+  - `oxnote_canvas::pdf::DEFAULT_BUDGET` lowered from 256 MiB to **48 MiB** GPU VRAM. (48 to 256 MiB by the size of the view
+    since M19-3, `budget_for`.)
   - On page switch (`set_prepared` / `clear_page`), `TileCache::trim_to_thumbnails(16 * 1024 * 1024)` evicts high-res
     tiles of left-behind pages first while retaining up to 16 MiB of thumbnails for instant return. It is a no-op when
     `self.bytes <= target_bytes` and does NOT clamp against `self.budget`, preserving `pdf_tiles_survive_cached_frames`

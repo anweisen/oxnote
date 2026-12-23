@@ -1260,7 +1260,7 @@ fn wet_strokes_draw_like_dry_ones() {
 }
 
 /// Renders every requested PDF tile with `oxnote-pdf`, like a host would on its workers; returns how many.
-fn fulfill_pdf(gpu: &Gpu, canvas: &mut Canvas, file: &dyn oxnote_pdf::PdfFile) -> usize {
+fn fulfill_pdf(canvas: &mut Canvas, file: &dyn oxnote_pdf::PdfFile) -> usize {
   let requests = canvas.take_pdf_requests();
   for r in &requests {
     let request = oxnote_pdf::RenderRequest {
@@ -1269,7 +1269,7 @@ fn fulfill_pdf(gpu: &Gpu, canvas: &mut Canvas, file: &dyn oxnote_pdf::PdfFile) -
       background: [255, 255, 255, 255],
     };
     match file.render(r.index, &request) {
-      Ok(b) => canvas.set_pdf_tile(&gpu.device, &gpu.queue, r.key, (b.width, b.height), &b.rgba),
+      Ok(b) => canvas.set_pdf_tile(r.key, (b.width, b.height), b.rgba),
       Err(_) => canvas.pdf_tile_failed(r.key),
     }
   }
@@ -1354,10 +1354,10 @@ fn pdf_pages_render_from_tiles() {
   let v = view(size, 1.0, Point::ZERO);
   let before = render_to_rgba(d, q, &mut canvas, &v);
   // the visible page wants its sharp tile (1x) and its thumbnail; the hidden page wants nothing
-  assert_eq!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()), 2);
+  assert_eq!(fulfill_pdf(&mut canvas, file.as_ref()), 2);
   let after = render_to_rgba(d, q, &mut canvas, &v);
   assert_eq!(
-    fulfill_pdf(&gpu, &mut canvas, file.as_ref()),
+    fulfill_pdf(&mut canvas, file.as_ref()),
     0,
     "everything visible is uploaded"
   );
@@ -1380,7 +1380,7 @@ fn pdf_pages_render_from_tiles() {
   // zoomed in, the new tiles are missing: the thumbnail fills in until they arrive
   let zoomed = view(size, 4.0, Point::new(20.0, 20.0));
   let blurry = render_to_rgba(d, q, &mut canvas, &zoomed);
-  assert!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()) >= 1);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) >= 1);
   let sharp = render_to_rgba(d, q, &mut canvas, &zoomed);
   assert!(mismatch(&blurry, &sharp) > 0.0, "sharp tiles replace the thumbnail");
   assert!(
@@ -2207,7 +2207,7 @@ fn cache_invalidated_by_content_changes() {
   let frame = |canvas: &mut Canvas, v: &View| {
     let before = canvas.page_renders();
     canvas.render(d, q, &t, v);
-    fulfill_pdf(&gpu, canvas, file.as_ref());
+    fulfill_pdf(canvas, file.as_ref());
     canvas.page_renders() - before
   };
   // images arrive one per frame, PDF tiles after the first frames; then the page stays cached
@@ -2266,7 +2266,7 @@ fn pdf_tiles_survive_cached_frames() {
   let size = (360, 240);
   let v = view(size, 1.0, Point::ZERO);
   render_to_rgba(d, q, &mut canvas, &v);
-  assert!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()) > 0);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
   // only tiles drawn in the last frame survive eviction
   canvas.set_pdf_budget(0);
   let first = render_to_rgba(d, q, &mut canvas, &v);
@@ -3478,8 +3478,10 @@ fn detailed_image() -> image::RgbaImage {
   })
 }
 
+/// Decoding costs the same at every size, so an image is asked for once at the size shown; meanwhile a decode made for
+/// another zoom stands in.
 #[test]
-fn async_image_draws_thumbnail_until_sharp_arrives() {
+fn async_image_draws_what_is_at_hand_until_sharp_arrives() {
   let Some(gpu) = gpu() else { return };
   let (d, q) = (&gpu.device, &gpu.queue);
   let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
@@ -3490,42 +3492,40 @@ fn async_image_draws_thumbnail_until_sharp_arrives() {
 
   let mut canvas = async_canvas(&gpu);
   canvas.set_page(d, q, &p, &nb, &store);
-  let loading = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  // zoomed out first: a small decode is enough
+  let out = view((320, 320), 0.3, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &out);
+  assert_eq!(fulfill_images(&mut canvas, &store)[0].key.max_side, 256);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &out);
+
+  let blurry = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let renders = canvas.page_renders();
   assert!(
     !canvas.is_loading(),
     "decoding is the host's: no frame loop while it works"
   );
   let requests = canvas.take_image_requests();
   let sides: Vec<_> = requests.iter().map(|r| (r.priority, r.key.max_side)).collect();
-  assert_eq!(
-    sides,
-    vec![(0, 256), (1, 1024)],
-    "visible thumbnail first, then the sharp tier"
-  );
+  assert_eq!(sides, vec![(1, 1024)], "in view and not sharp");
   assert!(requests.iter().all(|r| r.asset == asset && !r.srgb));
-  let renders = canvas.page_renders();
+  assert!(blurry != sync, "the small decode is not sharp");
+  assert!(mismatch(&blurry, &sync) < 0.9, "but shows the image");
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
   assert_eq!(canvas.page_renders(), renders, "a page missing an image is drawn once");
-  assert!(canvas.take_image_requests().is_empty(), "asked once");
+  assert_eq!(canvas.take_image_requests(), requests, "listed until it is here");
 
   let bytes = store.get(&requests[0].key.hash).unwrap().to_vec();
-  let thumb = oxnote_canvas::decode_image(&bytes, 256, false).unwrap();
-  canvas.set_image(requests[0].key, thumb);
-  let blurry = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
-  assert!(
-    mismatch(&blurry, &loading) > 0.5,
-    "the thumbnail replaces the loading box"
-  );
-  assert!(blurry != sync, "the thumbnail is not sharp");
-  assert!(mismatch(&blurry, &sync) < 0.9, "but shows the image");
-
   let sharp = oxnote_canvas::decode_image(&bytes, 1024, false).unwrap();
-  canvas.set_image(requests[1].key, sharp);
+  canvas.set_image(requests[0].key, sharp);
   let done = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
   assert!(done == sync, "the sharp tier draws like a synchronous decode");
+  assert!(canvas.take_image_requests().is_empty());
   let renders = canvas.page_renders();
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
   assert_eq!(canvas.page_renders(), renders, "a complete frame is cached");
+  // zoomed out again, the sharp decode stays on screen
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &out);
+  assert!(canvas.take_image_requests().is_empty(), "nothing smaller is needed");
 }
 
 #[test]
@@ -3640,7 +3640,7 @@ fn prefetch_never_thrashes_a_full_budget() {
   canvas.set_page(d, q, &p, &nb, &store);
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
   let priorities: Vec<_> = canvas.take_image_requests().iter().map(|r| r.priority).collect();
-  assert_eq!(priorities, vec![1, 3], "visible sharp, then near sharp");
+  assert_eq!(priorities, vec![0, 3], "in view, then near");
 
   // the visible image fills the budget: nothing near it is asked for, and a still view goes idle
   let one = 21_844;
@@ -3785,27 +3785,27 @@ fn a_near_request_is_raised_when_it_comes_into_view() {
   canvas.set_page(d, q, &p, &nb, &store);
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::ZERO));
   let first = canvas.take_image_requests();
-  assert_eq!(first.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![1, 3]);
+  assert_eq!(first.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![0, 3]);
   let near = first[1].key;
   // the host has not delivered it yet when the second image comes into view
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 60.0)));
   let second = canvas.take_image_requests();
   assert!(
-    second.iter().any(|r| r.key == near && r.priority == 1),
+    second.iter().any(|r| r.key == near && r.priority == 0),
     "raised to visible: {:?}",
     second
       .iter()
       .map(|r| (r.key.hash == near.hash, r.priority))
       .collect::<Vec<_>>()
   );
-  // one raise: the next frame asks for nothing it asked for before
+  // listed until it is here
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 60.0)));
-  assert!(canvas.take_image_requests().iter().all(|r| r.key != near));
+  assert!(canvas.take_image_requests().iter().any(|r| r.key == near));
 }
 
-/// Images 48 pt square at y 10 (in view), 140 and 260: a 100 px view at 100 % shows 75 pt.
+/// Images 48 pt square at y 10 (in view), 140, 260 and 700: a 100 px view at 100 % shows 75 pt.
 fn velocity_page(nb: &mut Notebook, store: &mut MemoryAssetStore) -> Page {
-  let blocks = [10.0, 140.0, 260.0]
+  let blocks = [10.0, 140.0, 260.0, 700.0]
     .iter()
     .enumerate()
     .map(|(i, y)| {
@@ -3826,7 +3826,7 @@ fn velocity_prefetch_reaches_ahead_in_the_scroll_direction() {
   let asked = |velocity: Point| {
     let mut canvas = async_canvas(&gpu);
     canvas.set_page(d, q, &p, &nb, &store);
-    canvas.set_scroll_velocity(velocity);
+    canvas.begin_frame(velocity);
     oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
     canvas
       .take_image_requests()
@@ -3834,21 +3834,17 @@ fn velocity_prefetch_reaches_ahead_in_the_scroll_direction() {
       .map(|r| r.priority)
       .collect::<Vec<_>>()
   };
-  assert_eq!(
-    asked(Point::ZERO),
-    vec![1],
-    "still: the next image is beyond a quarter view"
-  );
+  assert_eq!(asked(Point::ZERO), vec![0], "still: the next image is not near enough");
   assert_eq!(
     asked(Point::new(0.0, 600.0)),
-    vec![1, 3],
-    "scrolling down: the next image is loaded ahead"
+    vec![0, 3, 3],
+    "scrolling down: what comes next is loaded ahead"
   );
-  assert_eq!(asked(Point::new(0.0, -600.0)), vec![1], "scrolling up: nothing ahead");
+  assert_eq!(asked(Point::new(0.0, -600.0)), vec![0], "scrolling up: nothing ahead");
   assert_eq!(
     asked(Point::new(0.0, 1e6)),
-    vec![1, 3],
-    "at most 1.5 views ahead: not the third image"
+    vec![0, 3, 3],
+    "at most 6 views ahead: not the last image"
   );
 
   // without a velocity from the host, two frames tell the direction
@@ -3856,14 +3852,15 @@ fn velocity_prefetch_reaches_ahead_in_the_scroll_direction() {
   canvas.set_page(d, q, &p, &nb, &store);
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
   assert_eq!(canvas.take_image_requests().len(), 1);
-  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 10.0)));
-  let ahead = canvas.take_image_requests();
-  assert_eq!(ahead.iter().map(|r| r.priority).collect::<Vec<_>>(), vec![3]);
-  // a still view asks for nothing more
-  for _ in 0..3 {
-    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((100, 100), 1.0, Point::new(0.0, 10.0)));
-    assert!(canvas.take_image_requests().is_empty());
-  }
+  let moved = view((100, 100), 1.0, Point::new(0.0, 10.0));
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &moved);
+  assert!(canvas.take_image_requests().iter().any(|r| r.priority == 3));
+  // a view at rest again looks ahead no further than the image just below it
+  let settled = (0..100).any(|_| {
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &moved);
+    canvas.take_image_requests().len() == 2
+  });
+  assert!(settled);
 }
 
 #[test]
@@ -3872,7 +3869,7 @@ fn velocity_prefetch_uploads_ink_tiles_ahead_within_the_budget() {
   let (d, q) = (&gpu.device, &gpu.queue);
   let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
   let (p, ..) = tiled_page(&mut nb, &mut store);
-  // 450 pt tall: the lines from y 2040 down are in a tile of their own, beyond a quarter view below
+  // 450 pt tall: the lines from y 2040 down are in a tile of their own, not near enough below
   let v = view((400, 600), 1.0, Point::new(100.0, 1300.0));
   let run = |velocity: Point, budget: Option<u64>| {
     let mut canvas = tiled_canvas(&gpu, 1);
@@ -3881,7 +3878,7 @@ fn velocity_prefetch_uploads_ink_tiles_ahead_within_the_budget() {
       canvas.set_ink_budget(b);
     }
     canvas.set_page(d, q, &p, &nb, &store);
-    canvas.set_scroll_velocity(velocity);
+    canvas.begin_frame(velocity);
     let rgba = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
     assert!(!canvas.is_loading());
     (canvas.ink_tiles_resident(), rgba)
@@ -3899,27 +3896,34 @@ fn velocity_prefetch_uploads_ink_tiles_ahead_within_the_budget() {
 }
 
 #[test]
-fn velocity_prefetch_asks_for_pdf_thumbnails_ahead() {
+fn velocity_prefetch_asks_for_pdf_pages_ahead() {
   let Some(gpu) = gpu() else { return };
   let (d, q) = (&gpu.device, &gpu.queue);
   let (nb, store, p, _) = pdf_notebook();
-  // the first PDF page block is at y 10..222, below this view
-  let v = view((200, 200), 1.0, Point::new(0.0, -300.0));
-  let asked = |velocity: Point, budget: Option<u64>| {
+  // the first PDF page block is at y 10..222, this view 150 pt tall
+  let asked = |top: f32, velocity: Point, budget: Option<u64>| {
     let mut canvas = plain_canvas(&gpu);
     if let Some(b) = budget {
       canvas.set_pdf_budget(b);
     }
     canvas.set_page(d, q, &p, &nb, &store);
-    canvas.set_scroll_velocity(velocity);
-    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    canvas.begin_frame(velocity);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view((200, 200), 1.0, Point::new(0.0, top)));
     canvas.take_pdf_requests()
   };
-  assert!(asked(Point::ZERO, None).is_empty());
-  let ahead = asked(Point::new(0.0, 1000.0), None);
-  assert!(!ahead.is_empty() && ahead.iter().all(|r| r.key.is_thumb()), "{ahead:?}");
+  let near = asked(-300.0, Point::ZERO, None);
   assert!(
-    asked(Point::new(0.0, 1000.0), Some(0)).is_empty(),
+    !near.is_empty() && near.iter().all(|r| r.key.is_page()),
+    "at rest: {near:?}"
+  );
+  assert!(
+    asked(-1500.0, Point::ZERO, None).is_empty(),
+    "too far for a view at rest"
+  );
+  let ahead = asked(-1500.0, Point::new(0.0, 1000.0), None);
+  assert!(!ahead.is_empty() && ahead.iter().all(|r| r.key.is_page()), "{ahead:?}");
+  assert!(
+    asked(-300.0, Point::new(0.0, 1000.0), Some(0)).is_empty(),
     "only within the budget"
   );
 }
@@ -3954,31 +3958,28 @@ fn page_switch_trims_pdf_tiles_to_thumbnails() {
   let big = big_pdf_page(&small);
   let mut canvas = plain_canvas(&gpu);
   canvas.set_page(d, q, &big, &nb, &store);
-  // 8 px per point: sharp tiles of 512 px, 1 MiB each
+  // 8 px per point: sharp tiles of 1024 px, 4 MiB each
   let at = |x: f32, y: f32| view((1024, 1024), 6.0, Point::new(10.0 + x, 10.0 + y));
-  for y in [0.0, 128.0, 256.0] {
+  for y in [0.0, 128.0, 256.0, 384.0] {
     for x in [0.0, 128.0] {
       oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &at(x, y));
-      fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+      fulfill_pdf(&mut canvas, file.as_ref());
     }
   }
   let bytes = canvas.pdf_cache_bytes();
-  assert!(bytes > oxnote_canvas::pdf::PAGE_SWITCH_THUMB_BUDGET, "{bytes}");
+  assert!(bytes > oxnote_canvas::pdf::PAGE_SWITCH_BUDGET, "{bytes}");
   // the same page prepared again (an edit) keeps its tiles
   canvas.set_page(d, q, &big, &nb, &store);
   assert_eq!(canvas.pdf_cache_bytes(), bytes);
   // another page: down to the thumbnails' share, thumbnails kept
   canvas.set_page(d, q, &small, &nb, &store);
   let kept = canvas.pdf_cache_bytes();
-  assert!(
-    kept > 0 && kept <= oxnote_canvas::pdf::PAGE_SWITCH_THUMB_BUDGET,
-    "{kept}"
-  );
+  assert!(kept > 0 && kept <= oxnote_canvas::pdf::PAGE_SWITCH_BUDGET, "{kept}");
   canvas.set_page(d, q, &big, &nb, &store);
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &at(0.0, 0.0));
   let again = canvas.take_pdf_requests();
   assert!(!again.is_empty(), "the oldest sharp tiles went");
-  assert!(again.iter().all(|r| !r.key.is_thumb()), "the thumbnail stayed");
+  assert!(again.iter().all(|r| !r.key.is_page()), "the thumbnail stayed");
   canvas.clear_page();
   assert!(canvas.pdf_cache_bytes() <= kept);
 }
@@ -4622,13 +4623,10 @@ fn overlays_reuse_a_page_with_missing_content() {
   let step = |canvas: &mut Canvas| oxnote_canvas::render_step_to_rgba(d, q, canvas, &v);
   step(&mut canvas);
   let renders = canvas.page_renders();
-  for r in canvas.take_pdf_requests() {
-    canvas.pdf_tile_later(r.key);
-  }
   let waiting = step(&mut canvas);
-  assert_eq!(canvas.page_renders(), renders, "tiles put off");
+  assert_eq!(canvas.page_renders(), renders, "tiles still to come");
   let file = oxnote_pdf::open(bytes).unwrap();
-  assert!(fulfill_pdf(&gpu, &mut canvas, file.as_ref()) > 0);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
   assert!(step(&mut canvas) != waiting, "shown once there");
   assert_eq!(canvas.page_renders(), renders + 1, "all tiles at once");
 
@@ -4712,7 +4710,7 @@ fn moving_highlighter_ink_draws_only_its_surroundings() {
     let mut canvas = plain_canvas(&gpu);
     canvas.set_page(d, q, &p, &nb, &store);
     render_to_rgba(d, q, &mut canvas, &v);
-    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    fulfill_pdf(&mut canvas, file.as_ref());
     canvas
   };
   let mut live = canvas();
@@ -5074,6 +5072,149 @@ fn highlighter_patch_clips_to_shown_part() {
   );
 }
 
+/// Frames that only move the hovering tip or the wet ink (Windows draws them from the pointer message) upload nothing,
+/// plan nothing and reuse the rendered page, also while tiles are still coming; the host's next frame goes on loading.
+#[test]
+fn frames_of_wet_ink_and_hover_load_nothing() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, p, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  let v = view((360, 240), 1.0, Point::ZERO);
+  let frame = |canvas: &mut Canvas| oxnote_canvas::render_step_to_rgba(d, q, canvas, &v);
+  frame(&mut canvas);
+  let empty = frame(&mut canvas);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
+  canvas.take_missing();
+  let (waiting, renders) = (canvas.pdf_uploads_waiting(), canvas.page_renders());
+  assert!(waiting > 0);
+  let tip = ink_tip(InkTool::Pen, Color::rgb(0, 0, 200), 6.0);
+  // a host paint that drew nothing still clears `begin_frame` in `after_paint`, and an unchanged preview still loads
+  // nothing
+  canvas.begin_frame(Point::ZERO);
+  assert!(canvas.take_missing().is_none());
+  let mut last_preview = None;
+  for i in 0..10 {
+    if i % 2 == 0 {
+      let at = Point::new(20.0 + i as f32, 60.0);
+      last_preview = Some(oxnote_canvas::Preview { tip, at });
+      canvas.set_preview(last_preview);
+    } else {
+      let line = line(Point::new(200.0, 20.0), Point::new(210.0 + i as f32, 40.0), 4, 0.5);
+      canvas.set_wet(d, q, &[stroke(InkTool::Pen, Color::rgb(0, 0, 0), 2.0, line)]);
+    }
+    assert!(frame(&mut canvas) != empty, "the tip or the ink shows");
+  }
+  canvas.set_preview(last_preview);
+  frame(&mut canvas);
+  assert_eq!(canvas.pdf_uploads_waiting(), waiting, "no tile is uploaded");
+  assert_eq!(canvas.page_renders(), renders, "the page is not rendered");
+  assert!(canvas.take_missing().is_none(), "nothing is planned");
+  assert!(canvas.is_loading(), "the host keeps drawing frames of its own");
+  frame(&mut canvas);
+  assert_eq!(canvas.pdf_uploads_waiting(), 0);
+}
+
+/// The window grew since the last frame that loads: a frame for the tip draws what shows now.
+#[test]
+fn a_larger_shown_part_is_drawn_also_for_the_tip() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, p, _) = pdf_notebook();
+  let v = view((360, 240), 1.0, Point::ZERO);
+  let tip = ink_tip(InkTool::Pen, Color::rgb(0, 0, 200), 6.0);
+  let preview = Some(oxnote_canvas::Preview {
+    tip,
+    at: Point::new(20.0, 20.0),
+  });
+  let frame = |grows: bool| {
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    if grows {
+      canvas.set_shown(Some((100, 80)));
+      oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    }
+    canvas.set_shown(Some((360, 240)));
+    canvas.set_preview(preview);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v)
+  };
+  assert!(frame(true) == frame(false));
+}
+
+/// Tiles and images share a frame's upload budget; a frame that uploads nothing else uploads one of them. The image in
+/// view goes before one that is only near, and one that was passed is dropped.
+#[test]
+fn a_frame_uploads_tiles_and_images_within_one_budget() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let mut blocks = big_pdf_page(&pdf).blocks;
+  blocks.extend(prefetch_page(&mut nb, &mut store).blocks);
+  let p = page(blocks);
+  let v = view((100, 100), 1.0, Point::ZERO);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  canvas.set_upload_budget(1);
+  let images = canvas.take_image_requests();
+  assert!(images.len() >= 2 && images[0].priority == 0, "{images:?}");
+  let decode = |r: &oxnote_canvas::ImageRequest| {
+    oxnote_canvas::decode_image(store.get(&r.key.hash).unwrap(), r.key.max_side, false).unwrap()
+  };
+  // the one near the view arrives first
+  for r in images.iter().rev() {
+    canvas.set_image(r.key, decode(r));
+  }
+  let tiles = fulfill_pdf(&mut canvas, file.as_ref());
+  assert!(tiles > 0);
+  let frame = |canvas: &mut Canvas, v: &View| {
+    oxnote_canvas::render_step_to_rgba(d, q, canvas, v);
+    canvas.take_missing().unwrap().1
+  };
+  for _ in 0..tiles {
+    frame(&mut canvas, &v);
+    assert_eq!(canvas.image_cache_bytes(), 0, "a tile used the frame's budget");
+  }
+  let one = 21_844;
+  frame(&mut canvas, &v);
+  assert_eq!(canvas.image_cache_bytes(), one);
+  let left = canvas.take_missing();
+  assert!(left.is_none() && canvas.is_loading(), "the one near waits");
+  // both images are out of reach now
+  let away = view((100, 100), 1.0, Point::new(0.0, 5000.0));
+  frame(&mut canvas, &away);
+  assert_eq!(canvas.image_cache_bytes(), one, "dropped, not uploaded");
+  assert!(!canvas.is_loading());
+}
+
+/// Uploads must not make the frames of a moving view longer: they get half the budget of a still one.
+#[test]
+fn a_moving_view_uploads_half_as_much_per_frame() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let p = big_pdf_page(&pdf);
+  let uploads = [false, true].map(|moving| {
+    let mut canvas = async_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    let mut v = view((200, 200), 4.0, Point::ZERO);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    assert!(fulfill_pdf(&mut canvas, file.as_ref()) >= 2);
+    if moving {
+      v.origin.y += 1.0;
+    }
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    canvas.frame_stats().pdf_upload_bytes
+  });
+  let limit = oxnote_canvas::DEFAULT_UPLOAD_BUDGET;
+  assert!(uploads[0] > limit / 2 && uploads[0] <= limit, "still: {uploads:?}");
+  assert!(uploads[1] > 0 && uploads[1] <= limit / 2, "moving: {uploads:?}");
+}
+
 /// A highlighter drawn over the text of a PDF page (M18-2): one line, an underline, three lines at once, and a diagonal
 /// that stays as drawn. The marks end where the text ends.
 #[test]
@@ -5151,7 +5292,7 @@ fn highlighter_on_pdf_text() {
   let size = (480, 960);
   let v = view(size, 2.0, Point::ZERO);
   render_to_rgba(d, q, &mut canvas, &v);
-  fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+  fulfill_pdf(&mut canvas, file.as_ref());
   let img = render_to_rgba(d, q, &mut canvas, &v);
   check_with("highlighter_on_pdf_text", size, &img, DEFAULT);
   // along the middle of the marked line: yellow up to the last glyph's edge and white after it
@@ -5194,7 +5335,7 @@ fn a_pdf_page_hides_the_highlighter_ink_below_it() {
     let blocks = blocks.iter().map(|b| (*b).clone()).collect();
     canvas.set_page(d, q, &page(blocks), &nb, &store);
     render_to_rgba(d, q, &mut canvas, &v);
-    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    fulfill_pdf(&mut canvas, file.as_ref());
     render_to_rgba(d, q, &mut canvas, &v)
   };
   let got = render(&[&below, &first, &between, &second, &above]);
@@ -5246,7 +5387,7 @@ fn highlighter_over_a_pdf_page_looks_the_same_while_it_is_dragged() {
       canvas.add_strokes(d, q, ink.id, ink.position, &[moved(&hl, by)]);
     }
     render_to_rgba(d, q, &mut canvas, &v);
-    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    fulfill_pdf(&mut canvas, file.as_ref());
     canvas
   };
   let mut dragged = canvas(Point::ZERO);
@@ -5330,7 +5471,7 @@ fn highlighter_on_pictures() {
     });
     canvas.set_page(d, q, &p, &nb, &store);
     render_to_rgba(d, q, &mut canvas, &v);
-    fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+    fulfill_pdf(&mut canvas, file.as_ref());
     render_to_rgba(d, q, &mut canvas, &v)
   };
 
@@ -5500,7 +5641,7 @@ fn dragged_highlighter_ink_draws_nothing_of_the_page() {
         canvas.set_page(d, q, &p, &nb, &store);
         canvas.add_strokes(d, q, empty.id, Point::ZERO, strokes);
         render_to_rgba(d, q, &mut canvas, &v);
-        fulfill_pdf(&gpu, &mut canvas, file.as_ref());
+        fulfill_pdf(&mut canvas, file.as_ref());
         canvas
       };
       let what = format!("{what}, stays: {stays}");
@@ -5785,7 +5926,7 @@ fn dragged_highlighter_ink_blends_with_the_paper_behind_a_see_through_picture() 
           canvas.set_page(d, q, &p, &nb, &store);
           canvas.add_strokes(d, q, ink.id, Point::ZERO, strokes);
           render_to_rgba(d, q, canvas, &v);
-          fulfill_pdf(&gpu, canvas, file.as_ref());
+          fulfill_pdf(canvas, file.as_ref());
           render_to_rgba(d, q, canvas, &v)
         };
         let [live, dropped] = &mut canvases[usize::from(srgb)];

@@ -1,7 +1,6 @@
 //! The GPUI window: notebook tree on the left, canvas on the right.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +38,8 @@ use crate::sync_panel;
 use crate::trace;
 use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::{FrameClock, LINES_PER_NOTCH, ZOOM_PX, notches_of, whole_notches};
-use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PreparedPage, StrokeChange, View};
+use oxnote_canvas::schedule::WorkQueue;
+use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey, PreparedPage, StrokeChange, View};
 
 mod automation;
 
@@ -119,6 +119,8 @@ const IMAGE_JOBS: usize = 4;
 /// Per-frame UI-thread budget for draining multi-step undo/redo bursts, leaving headroom for painting and pointer
 /// input so a huge queued burst never stalls the cursor.
 const COMMAND_BUDGET: Duration = Duration::from_millis(8);
+/// After this long without scrolling, zooming or another page, PDF tiles that are not near the view are freed.
+const TRIM_AFTER: Duration = Duration::from_secs(5);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
@@ -227,7 +229,7 @@ struct Viewer {
   window_ms: Option<f64>,
   first_page_ms: Option<f64>,
   bench: Option<Bench>,
-  /// Open PDFs of the notebook, rendering tiles on the background executor.
+  /// Open PDFs of the notebook and the threads rendering their tiles.
   pdf_tiles: PdfTiles,
   /// `None`: the hand (left drag pans).
   tool: Option<Tool>,
@@ -245,21 +247,22 @@ struct Viewer {
   /// A held pointer may send nothing: see [`Viewer::schedule_hold`].
   rest: RestTimer,
   hold_scheduled: bool,
-  /// Bumped per opened notebook; an older folder watch stops.
+  /// Bumped when a notebook is opened and when it is closed; its folder watch stops, and jobs it started change nothing.
   watch: u64,
+  /// The view as last drawn and since when, to free what was loaded for scrolling once it rests ([`TRIM_AFTER`]).
+  still: Option<(View, Instant)>,
+  trim_scheduled: bool,
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
   sync_open: bool,
   /// Generation of the last prepared page the worker returned.
   prepared: u64,
-  /// PDF tile jobs on the background executor.
+  /// Jobs reading PDF text lines on the background executor.
   pdf_jobs: usize,
   /// Decodes images the canvas asks for, with its thumbnail cache.
   image_worker: ImageWorker,
-  /// Image requests waiting for a decode job, most urgent first.
-  image_queue: std::collections::VecDeque<ImageRequest>,
-  /// Keys being decoded or waiting for the sync retry timer, even across page switches.
-  active_images: HashSet<ImageKey>,
+  /// Images to decode; those whose bytes are missing count as worked on until they are looked for again.
+  image_queue: WorkQueue<ImageKey, ImageRequest>,
   /// Image decode jobs on the background executor, at most [`IMAGE_JOBS`].
   image_jobs: usize,
   /// Decode jobs started so far (automation stats).
@@ -412,8 +415,6 @@ impl Viewer {
     }
     self.title = Some(crate::window_title(Some(&index.name)));
     self.commands.clear();
-    self.pdf_tiles = PdfTiles::default();
-    self.image_worker = ImageWorker::default();
     self.doc = Some(Doc {
       rows: tree::rows(&index),
       index,
@@ -425,6 +426,7 @@ impl Viewer {
     });
     self.update_sync();
     self.watch_folder(cx);
+    self.deliver_pdf_tiles(cx);
     self.select(first, cx);
     if let Some(a) = &mut self.automation {
       a.opened(crate::automation::protocol::Response::ok_with(
@@ -581,9 +583,9 @@ impl Viewer {
   /// show the canvas.
   fn paint_canvas(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
     trace::gpui_paints(trace::Queues {
-      image_queue: self.image_queue.len(),
+      image_queue: self.image_queue.waiting(),
       image_jobs: self.image_jobs,
-      pdf_jobs: self.pdf_jobs,
+      pdf_jobs: self.pdf_jobs + if trace::on() { self.pdf_tiles.pending() } else { 0 },
     });
     self.canvas_bounds = bounds;
     self.set_view_size(bounds, window);
@@ -630,6 +632,7 @@ impl Viewer {
     let mut prepare = None;
     if let Some((page, took)) = self.ready.take() {
       self.blank = false;
+      self.still = None;
       let mut page_bounds = self.host.set_prepared(window, page);
       prepare = Some(took);
       self.redraw = true;
@@ -664,9 +667,7 @@ impl Viewer {
     self.last_view = Some(view);
     // a glide or fling loads ahead in its direction; other motion is read from the frames by the canvas
     let velocity = self.nav.velocity_pt_per_s(&view);
-    self
-      .host
-      .with_canvas(&mut |_, _, canvas| canvas.set_scroll_velocity(velocity));
+    self.host.with_canvas(&mut |_, _, canvas| canvas.begin_frame(velocity));
     self.sync_pen();
     let overlays = std::mem::take(&mut self.overlays);
     let redraw = std::mem::take(&mut self.redraw);
@@ -713,86 +714,128 @@ impl Viewer {
     }
   }
 
-  /// Hands missing PDF tiles and images to the background executor and keeps frames coming while images still
-  /// upload.
+  /// Hands what the last frame misses to the PDF tile workers and the image decoder, in place of what still waited
+  /// there, and keeps frames coming while tiles and images upload.
   fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-    let (mut requests, mut images, mut loading) = (Vec::new(), Vec::new(), false);
+    let (mut missing, mut loading, mut waiting, mut uploaded) = (None, false, 0, 0);
     self.host.with_canvas(&mut |_, _, canvas| {
-      requests = canvas.take_pdf_requests();
-      images = canvas.take_image_requests();
+      missing = canvas.take_missing();
       loading = canvas.is_loading();
+      waiting = canvas.pdf_upload_bytes_waiting();
+      let stats = canvas.frame_stats();
+      uploaded = stats.pdf_upload_bytes + stats.image_upload_bytes;
     });
+    if let Some(a) = &mut self.automation {
+      a.uploaded(uploaded);
+    }
     if loading {
       self.redraw = true;
       window.request_animation_frame();
     }
-    if !images.is_empty() {
-      for r in images {
-        if self.active_images.contains(&r.key) {
-          continue;
-        }
-        // a near image that came into view is asked for again, more urgently
-        match self.image_queue.iter_mut().find(|q| q.key == r.key) {
-          Some(queued) => queued.priority = queued.priority.min(r.priority),
-          None => self.image_queue.push_back(r),
-        }
-      }
-      self.image_queue.make_contiguous().sort_by_key(|r| r.priority);
+    if let (Some(doc), Some((tiles, images))) = (&self.doc, missing) {
+      let state = &doc.editor.meta().assets;
+      let hash = |asset| state.get(&asset).map(|a| a.hash);
+      self.pdf_tiles.replace(tiles, hash, &doc.assets, waiting);
+      self.image_queue.replace(images.into_iter().map(|r| (r.key, r)));
       self.decode_images(cx);
     }
     self.read_pdf_lines(cx);
-    let Some(doc) = &self.doc else { return };
-    if requests.is_empty() {
+    self.trim_when_still(cx);
+  }
+
+  /// Frees the PDF tiles loaded for scrolling once the view has not moved for [`TRIM_AFTER`].
+  fn trim_when_still(&mut self, cx: &mut Context<Self>) {
+    if self.still.is_some_and(|(view, _)| view == self.view) {
       return;
     }
-    // hashes from the notebook as it is now: another device may have added the PDF since it was opened
-    let state = &doc.editor.meta().assets;
-    let hashes: HashMap<_, _> = requests
-      .iter()
-      .filter_map(|r| Some((r.asset, state.get(&r.asset)?.hash)))
-      .collect();
-    let (assets, tiles) = (doc.assets.clone(), self.pdf_tiles.clone());
-    let job = cx
-      .background_executor()
-      .spawn(async move { tiles.render(&requests, &hashes, assets.as_ref()) });
-    self.pdf_jobs += 1;
+    self.still = Some((self.view, Instant::now()));
+    if std::mem::replace(&mut self.trim_scheduled, true) {
+      return;
+    }
     cx.spawn(async move |this, cx| {
-      let rendered = job.await;
-      let mut waiting = false;
-      let _ = this.update(cx, |this, cx| {
-        this.pdf_jobs -= 1;
-        let mut prepare = false;
-        this.host.with_canvas(&mut |device, queue, canvas| {
-          for (key, tile) in &rendered {
-            match tile {
-              Tile::Rendered(b) => canvas.set_pdf_tile(device, queue, *key, (b.width, b.height), &b.rgba),
-              Tile::Unavailable => {
-                canvas.pdf_tile_unavailable(*key);
-                waiting = true;
-              }
-              Tile::Failed => canvas.pdf_tile_failed(*key),
-            }
+      let mut wait = TRIM_AFTER;
+      while !wait.is_zero() {
+        cx.background_executor().timer(wait).await;
+        let left = this.update(cx, |this, _| {
+          let since = this.still.map_or(TRIM_AFTER, |(_, at)| at.elapsed());
+          let left = TRIM_AFTER.saturating_sub(since);
+          if left.is_zero() {
+            this.trim_scheduled = false;
+            this.host.with_canvas(&mut |_, _, canvas| canvas.rest());
           }
-          prepare = canvas.take_prepare_request();
+          left
         });
-        if prepare {
-          // the PDF cannot be shown: its pages get their preview images back
-          this.generation += 1;
-          this.wanted.store(this.generation, Ordering::Relaxed);
-        }
-        this.redraw = true;
-        cx.notify();
-      });
-      if waiting {
-        // look again once the sync client had time to deliver the file
-        cx.background_executor().timer(Duration::from_secs(2)).await;
-        let _ = this.update(cx, |this, cx| {
-          this.redraw = true;
-          cx.notify();
-        });
+        wait = left.unwrap_or_default();
       }
     })
     .detach();
+  }
+
+  /// Passes finished tiles to the canvas until another notebook opens.
+  fn deliver_pdf_tiles(&mut self, cx: &mut Context<Self>) {
+    let watch = self.watch;
+    let results = self.pdf_tiles.results();
+    cx.spawn(async move |this, cx| {
+      while let Some(tiles) = results.next().await {
+        let keep = this.update(cx, |this, cx| {
+          if this.watch != watch {
+            return false;
+          }
+          this.show_pdf_tiles(tiles, cx);
+          true
+        });
+        if !matches!(keep, Ok(true)) {
+          return;
+        }
+      }
+    })
+    .detach();
+  }
+
+  fn show_pdf_tiles(&mut self, mut tiles: Vec<(PdfTileKey, Tile)>, cx: &mut Context<Self>) {
+    let mut waiting = Vec::new();
+    for (key, tile) in &tiles {
+      match tile {
+        Tile::Unavailable => waiting.push(*key),
+        _ => self.pdf_tiles.delivered(key),
+      }
+    }
+    let mut prepare = false;
+    self.host.with_canvas(&mut |_, _, canvas| {
+      for (key, tile) in tiles.drain(..) {
+        match tile {
+          Tile::Rendered(b) => canvas.set_pdf_tile(key, (b.width, b.height), b.rgba),
+          Tile::Unavailable => canvas.pdf_tile_unavailable(key),
+          Tile::Failed => canvas.pdf_tile_failed(key),
+        }
+      }
+      prepare = canvas.take_prepare_request();
+    });
+    if prepare {
+      // the PDF cannot be shown: its pages get their preview images back
+      self.generation += 1;
+      self.wanted.store(self.generation, Ordering::Relaxed);
+    }
+    self.redraw = true;
+    cx.notify();
+    if !waiting.is_empty() {
+      // look again once the sync client had time to deliver the file
+      let watch = self.watch;
+      cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(Duration::from_secs(2)).await;
+        let _ = this.update(cx, |this, cx| {
+          if this.watch != watch {
+            return;
+          }
+          for key in &waiting {
+            this.pdf_tiles.delivered(key);
+          }
+          this.redraw = true;
+          cx.notify();
+        });
+      })
+      .detach();
+    }
   }
 
   /// Reads the text lines a highlighter needs on the PDF pages in view, on the background executor.
@@ -807,10 +850,10 @@ impl Viewer {
     let wanted: Vec<_> = (wanted.into_iter())
       .map(|(asset, index)| (asset, index, state.get(&asset).map(|a| a.hash)))
       .collect();
-    let (assets, tiles) = (doc.assets.clone(), self.pdf_tiles.clone());
+    let (assets, files) = (doc.assets.clone(), self.pdf_tiles.files());
     let job = cx.background_executor().spawn(async move {
       let lines = |(asset, index, hash): (_, _, Option<_>)| {
-        let lines = tiles.lines(asset, index, hash.as_ref(), assets.as_ref());
+        let lines = files.lines(asset, index, hash.as_ref(), assets.as_ref());
         (asset, index, lines)
       };
       wanted.into_iter().map(lines).collect::<Vec<_>>()
@@ -836,15 +879,21 @@ impl Viewer {
   /// canvas and starts the next.
   fn decode_images(&mut self, cx: &mut Context<Self>) {
     let Some(doc) = &self.doc else { return };
+    let watch = self.watch;
+    let mut waiting = 0;
+    self
+      .host
+      .with_canvas(&mut |_, _, canvas| waiting = canvas.image_uploads_waiting());
+    // decoded images wait in memory for their upload: no more than a second round of jobs
     while self.image_jobs < IMAGE_JOBS
-      && let Some(request) = self.image_queue.pop_front()
+      && self.image_jobs + waiting < 2 * IMAGE_JOBS
+      && let Some((_, request)) = self.image_queue.pop()
     {
       let (assets, worker) = (doc.assets.clone(), self.image_worker.clone());
       let job = cx
         .background_executor()
         .spawn(async move { worker.decode(&request, assets.as_ref()) });
       self.image_jobs += 1;
-      self.active_images.insert(request.key);
       self.image_decodes += 1;
       cx.spawn(async move |this, cx| {
         let mut image = Some(job.await);
@@ -852,10 +901,10 @@ impl Viewer {
         let _ = this.update(cx, |this, cx| {
           this.image_jobs -= 1;
           this.decode_images(cx);
-          if waiting {
+          if waiting || this.watch != watch {
             return;
           }
-          this.active_images.remove(&request.key);
+          this.image_queue.done(&request.key);
           this.host.with_canvas(&mut |_, _, canvas| match image.take() {
             Some(Image::Decoded(d)) => canvas.set_image(request.key, d),
             Some(Image::Failed) => canvas.image_failed(request.key),
@@ -868,10 +917,10 @@ impl Viewer {
           // Keep the request pending through intervening paints while the sync client delivers the file.
           cx.background_executor().timer(Duration::from_secs(2)).await;
           let _ = this.update(cx, |this, cx| {
-            this.active_images.remove(&request.key);
-            this
-              .host
-              .with_canvas(&mut |_, _, canvas| canvas.image_unavailable(request.key));
+            if this.watch != watch {
+              return;
+            }
+            this.image_queue.done(&request.key);
             this.redraw = true;
             cx.notify();
           });
@@ -1865,7 +1914,8 @@ impl Viewer {
     self.blank && (open || self.loading.path().is_some())
   }
 
-  /// The page on the canvas is not open any more. A page still being prepared for it is dropped.
+  /// The notebook on the canvas is not open any more: its page, PDF tiles and images are freed, and what is still being
+  /// prepared, rendered or decoded for it is dropped.
   fn clear_canvas(&mut self) {
     self.blank = true;
     self.ready = None;
@@ -1873,9 +1923,14 @@ impl Viewer {
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
     self.host.with_canvas(&mut |device, queue, canvas| {
-      canvas.clear_page();
+      canvas.clear_notebook();
       canvas.set_wet(device, queue, &[]);
     });
+    self.watch += 1;
+    self.still = None;
+    self.pdf_tiles = PdfTiles::default();
+    self.image_worker = ImageWorker::default();
+    self.image_queue = WorkQueue::default();
     self.set_page_bounds(None);
     self.redraw = true;
   }
@@ -2744,6 +2799,8 @@ pub fn run(mut opts: Options) {
               rest: RestTimer::new(Instant::now()),
               hold_scheduled: false,
               watch: 0,
+              still: None,
+              trim_scheduled: false,
               sync: None,
               sync_open: false,
               page_bounds: None,
@@ -2751,7 +2808,6 @@ pub fn run(mut opts: Options) {
               pdf_jobs: 0,
               image_worker: ImageWorker::default(),
               image_queue: Default::default(),
-              active_images: HashSet::new(),
               image_jobs: 0,
               image_decodes: 0,
               prefetch_jobs: 0,

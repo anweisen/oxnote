@@ -9,7 +9,8 @@ use hayro::{RenderCache, RenderSettings, render_into};
 use oxnote_core::{Rect, Size};
 
 use crate::{
-  Bitmap, MAX_PIXELS, MAX_SIDE_PX, PageLines, PdfBackend, PdfError, PdfFile, RenderRequest, fnv1a, guarded, text,
+  Bitmap, MAX_PIXELS, MAX_SIDE_PX, PageLines, PdfBackend, PdfError, PdfFile, RenderRequest, RenderResult, fnv1a,
+  guarded, text,
 };
 
 /// The pure-Rust hayro renderer (`MIT OR Apache-2.0`, builds for wasm32).
@@ -28,6 +29,9 @@ impl PdfBackend for Hayro {
     })
   }
 }
+
+/// Renders that share one font and glyph cache in [`PdfFile::render_each`].
+const RENDERS_PER_CACHE: usize = 256;
 
 struct HayroFile {
   pdf: Pdf,
@@ -75,6 +79,21 @@ impl PdfFile for HayroFile {
       .iter()
       .map(|(index, request)| guarded(|| self.render_with(&cache, *index, request)))
       .collect()
+  }
+
+  fn render_each(&self, next: &mut dyn FnMut() -> Option<(u32, RenderRequest)>, done: &mut dyn FnMut(RenderResult)) {
+    let mut cache = RenderCache::new();
+    let mut used = 0;
+    while let Some((index, request)) = next() {
+      let result = guarded(|| self.render_with(&cache, index, &request));
+      used += 1;
+      // hayro never frees what it cached, and a panic may have left it half filled
+      if used == RENDERS_PER_CACHE || matches!(result, Err(PdfError::Panicked(_))) {
+        cache = RenderCache::new();
+        used = 0;
+      }
+      done(result);
+    }
   }
 
   fn text(&self, index: u32) -> Result<String, PdfError> {

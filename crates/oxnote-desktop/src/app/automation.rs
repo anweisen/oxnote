@@ -35,6 +35,8 @@ pub struct Automation {
   /// An automation gesture goes to the editor.
   inking: bool,
   frame_ms: Samples,
+  /// Most bytes of PDF tiles and images one frame uploaded.
+  upload_bytes_max: u64,
   input_ms: Samples,
   /// Oldest pending input, measured from handling to host paint return. Excludes native queue and scanout.
   input_at: Option<Instant>,
@@ -50,6 +52,7 @@ impl Automation {
       open: None,
       inking: false,
       frame_ms: Samples::default(),
+      upload_bytes_max: 0,
       input_ms: Samples::default(),
       input_at: None,
       inputs: 0,
@@ -67,6 +70,10 @@ impl Automation {
     if let Some(t) = self.input_at.take() {
       self.input_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
+  }
+
+  pub fn uploaded(&mut self, bytes: u64) {
+    self.upload_bytes_max = self.upload_bytes_max.max(bytes);
   }
 
   /// Answers a pending `open`.
@@ -333,10 +340,10 @@ impl Viewer {
     if self.nav.animating() {
       return Some("animating the view");
     }
-    if self.pdf_jobs > 0 {
+    if self.pdf_jobs > 0 || !self.pdf_tiles.is_idle() {
       return Some("rendering PDF tiles");
     }
-    if self.image_jobs > 0 || !self.image_queue.is_empty() {
+    if self.image_jobs > 0 || self.image_queue.waiting() > 0 {
       return Some("decoding images");
     }
     if self.prefetch_jobs > 0 {
@@ -638,6 +645,7 @@ impl Viewer {
       "host": host,
       "software_adapter": software_adapter,
       "frame_ms": summary(&a.frame_ms),
+      "upload_bytes_max": a.upload_bytes_max,
       "input_to_present_ms": summary(&a.input_ms),
       "inputs": a.inputs,
       "page_switch_ms": page_switch_ms,
@@ -659,6 +667,7 @@ impl Viewer {
     });
     if reset {
       a.frame_ms.clear();
+      a.upload_bytes_max = 0;
       a.input_ms.clear();
       a.input_at = None;
       a.inputs = 0;

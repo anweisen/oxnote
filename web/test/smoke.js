@@ -74,7 +74,14 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
         const buf = await (await fetch(f.url)).arrayBuffer();
         list.push({ path: f.path, file: new File([buf], f.path.split("/").pop()) });
       }
+      // the worker gets its tiles only once the next notebook is open: every reply comes too late
+      const post = Worker.prototype.postMessage;
+      const held = [];
       if (pendingTiles) {
+        Worker.prototype.postMessage = function (msg, ...rest) {
+          if (msg?.type === "render") held.push(() => post.call(this, msg, ...rest));
+          else post.call(this, msg, ...rest);
+        };
         const r = document.getElementById("canvas").getBoundingClientRect();
         const [clientX, clientY] = [r.left + r.width * 0.78, r.top + r.height * 0.2];
         const wheel = { deltaY: -500, ctrlKey: true, clientX, clientY, cancelable: true, bubbles: true };
@@ -84,6 +91,8 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
         await new Promise(requestAnimationFrame);
       }
       await window.oxnote.open(list);
+      Worker.prototype.postMessage = post;
+      for (const send of held) send();
     },
     [files, pendingTiles],
   );
@@ -897,7 +906,7 @@ server.listen(0, async () => {
         delete window.__tilePeak;
       });
     }
-    check(most > 0 && most <= 16, `PDF tiles in flight stay capped while zooming (at most ${most})`);
+    check(most > 0 && most <= 2, `PDF tiles in flight stay capped while zooming (at most ${most})`);
     const t0 = Date.now();
     await page.evaluate(() => window.oxnote.viewer().zoom());
     const answer = Date.now() - t0;
