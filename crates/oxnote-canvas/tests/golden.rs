@@ -2034,6 +2034,18 @@ fn plain_canvas(gpu: &Gpu) -> Canvas {
   )
 }
 
+fn srgb_canvas(gpu: &Gpu) -> Canvas {
+  Canvas::with_options(
+    &gpu.device,
+    &gpu.queue,
+    wgpu::TextureFormat::Rgba8UnormSrgb,
+    CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    },
+  )
+}
+
 fn target(gpu: &Gpu, size: (u32, u32)) -> wgpu::TextureView {
   gpu
     .device
@@ -5396,10 +5408,15 @@ fn highlighter_on_pictures() {
 /// Panics unless a drag drawn over the cached page looks like the page drawn with the ink there. Rounding is off by one;
 /// the edge pixels of light ink over dark parts of a picture are off by more, as the cached page has the sum of both.
 fn assert_looks_like(got: &[u8], want: &[u8], what: &str) {
+  assert_close(got, want, 1, what);
+}
+
+/// As [`assert_looks_like`], where all may be off by `rounding`.
+fn assert_close(got: &[u8], want: &[u8], rounding: u8, what: &str) {
   assert_eq!(got.len(), want.len());
   let pixels = got.as_chunks::<4>().0.iter().zip(want.as_chunks::<4>().0);
   let off = pixels.map(|(a, b)| (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap());
-  let edges: Vec<u8> = off.filter(|d| *d > 1).collect();
+  let edges: Vec<u8> = off.filter(|d| *d > rounding).collect();
   let worst = edges.iter().max().copied().unwrap_or(0);
   assert!(
     edges.len() <= got.len() / 4 / 500 && worst <= 40,
@@ -5460,6 +5477,7 @@ fn dragged_highlighter_ink_draws_nothing_of_the_page() {
     ("picture", Some(&picture), None),
     ("picture on a lined page", Some(&picture), Some(&lined)),
     ("see-through picture", Some(&see_through), None),
+    ("see-through picture on a lined page", Some(&see_through), Some(&lined)),
     ("missing picture", Some(&missing), None),
     ("PDF page", Some(&pdf.blocks[0]), None),
   ] {
@@ -5689,4 +5707,314 @@ fn highlighter_over_a_picture_does_not_jump() {
     dragged.set_lift_offset(q, Point::ZERO);
     assert!(render_to_rgba(d, q, &mut dragged, &v) == stored, "{zoom}: put back");
   }
+}
+
+/// Dropped highlighter ink blends over the paper that shows through a picture and tints the picture's own light. A drag
+/// has to look the same, whatever is stacked there.
+#[test]
+fn dragged_highlighter_ink_blends_with_the_paper_behind_a_see_through_picture() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).unwrap();
+  let [scan, card, disc] = pictures(&mut nb, &mut store);
+  let glass = image::RgbaImage::from_fn(40, 40, |x, y| image::Rgba([255, 255, 255, (x * 4 + y * 2) as u8]));
+  let glass = put_png(&mut nb, &mut store, &glass);
+  let at = |asset, x: f32, y: f32| image_block(x, y, asset, Size::new(150.0, 100.0));
+  let pen = stroke(InkTool::Pen, Color::rgb(0, 90, 0), 4.0, wave(10.0, 80.0, 20, false));
+  let lines = RuleLines {
+    horizontal: Some(LineSet {
+      spacing: 9.0,
+      color: Color::rgb(120, 160, 220),
+    }),
+    ..Default::default()
+  };
+  let paper = |r, g, b, lines: Option<&RuleLines>| PageBackground {
+    color: Some(Color::rgb(r, g, b)),
+    lines: lines.cloned(),
+  };
+  let light = paper(200, 220, 240, None);
+  let lined = paper(255, 255, 255, Some(&lines));
+  let dark = paper(40, 60, 80, Some(&lines));
+  let size = (360, 300);
+  let v = view(size, 1.0, Point::ZERO);
+  let rows = |by: Point| -> Vec<Stroke> {
+    (0..5)
+      .map(|i| {
+        let y = 30.0 + 22.0 * i as f32 + by.y;
+        stroke(InkTool::Highlighter, YELLOW, 14.0, wave(10.0 + by.x, y, 20, false))
+      })
+      .collect()
+  };
+  let mut canvases = [
+    [plain_canvas(&gpu), plain_canvas(&gpu)],
+    [srgb_canvas(&gpu), srgb_canvas(&gpu)],
+  ];
+  for (what, below) in [
+    ("a card", vec![at(card, 20.0, 20.0)]),
+    ("a disc", vec![at(disc, 20.0, 20.0)]),
+    ("glass", vec![at(glass, 20.0, 20.0)]),
+    ("glass on a scan", vec![at(scan, 20.0, 20.0), at(glass, 60.0, 40.0)]),
+    ("a scan on glass", vec![at(glass, 20.0, 20.0), at(scan, 60.0, 40.0)]),
+    (
+      "three side by side",
+      vec![at(card, 10.0, 10.0), at(glass, 100.0, 40.0), at(disc, 30.0, 90.0)],
+    ),
+    (
+      "a card over all of it",
+      vec![image_block(-20.0, -20.0, card, Size::new(420.0, 380.0))],
+    ),
+    ("glass on a card", vec![at(card, 20.0, 20.0), at(glass, 60.0, 40.0)]),
+    (
+      "a card on a PDF page",
+      vec![pdf.blocks[0].clone(), at(card, 60.0, 40.0)],
+    ),
+  ] {
+    for (on, background) in [("light", &light), ("lined", &lined), ("dark", &dark)] {
+      for srgb in [false, true] {
+        let ink = Block::new(
+          Point::ZERO,
+          BlockContent::Ink(InkContent {
+            strokes: vec![pen.clone()],
+          }),
+        );
+        let mut p = page(below.iter().cloned().chain([ink.clone()]).collect());
+        p.background = Some(background.clone());
+        let show = |canvas: &mut Canvas, strokes: &[Stroke]| {
+          canvas.clear_page();
+          canvas.set_page(d, q, &p, &nb, &store);
+          canvas.add_strokes(d, q, ink.id, Point::ZERO, strokes);
+          render_to_rgba(d, q, canvas, &v);
+          fulfill_pdf(&gpu, canvas, file.as_ref());
+          render_to_rgba(d, q, canvas, &v)
+        };
+        let [live, dropped] = &mut canvases[usize::from(srgb)];
+        let strokes = rows(Point::ZERO);
+        show(live, &strokes);
+        let lifted: Vec<_> = strokes.into_iter().map(|s| (ink.id, Point::ZERO, s)).collect();
+        live.lift(d, q, &lifted);
+        for by in [Point::ZERO, Point::new(30.0, 11.0)] {
+          live.set_lift_offset(q, by);
+          let got = render_to_rgba(d, q, live, &v);
+          let want = show(dropped, &rows(by));
+          // dark channels blended twice in 8 bits of sRGB
+          let rounding = if srgb { 4 } else { 1 };
+          let what = format!("{what} on {on} paper, srgb: {srgb}, by {by:?}");
+          assert_close(&got, &want, rounding, &what);
+        }
+      }
+    }
+  }
+}
+
+/// Lines closer than 2 px are drawn faded, which a target that blends in linear light does there as well.
+#[test]
+fn dragged_highlighter_ink_takes_the_faded_lines_below_it() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let empty = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![] }));
+  let mut p = page(vec![empty.clone()]);
+  p.background = Some(PageBackground {
+    color: Some(Color::rgb(250, 240, 200)),
+    lines: Some(RuleLines {
+      horizontal: Some(LineSet {
+        spacing: 9.0,
+        color: Color::rgb(20, 40, 120),
+      }),
+      ..Default::default()
+    }),
+  });
+  let size = (300, 300);
+  let v = view(size, 0.13, Point::ZERO);
+  let ink = |y: f32| {
+    let points = line(Point::new(200.0, y), Point::new(1500.0, y), 20, 0.0);
+    stroke(InkTool::Highlighter, YELLOW, 200.0, points)
+  };
+  let mut quads = 0;
+  for srgb in [false, true] {
+    let canvas = |s: &Stroke| {
+      let mut canvas = if srgb { srgb_canvas(&gpu) } else { plain_canvas(&gpu) };
+      canvas.set_page(d, q, &p, &nb, &store);
+      canvas.add_strokes(d, q, empty.id, Point::ZERO, std::slice::from_ref(s));
+      canvas
+    };
+    let s = ink(400.0);
+    let mut live = canvas(&s);
+    render_to_rgba(d, q, &mut live, &v);
+    live.lift(d, q, &[(empty.id, Point::ZERO, s)]);
+    live.set_lift_offset(q, Point::new(0.0, 500.0));
+    let got = render_to_rgba(d, q, &mut live, &v);
+    let want = render_to_rgba(d, q, &mut canvas(&ink(900.0)), &v);
+    assert_looks_like(&got, &want, &format!("srgb: {srgb}"));
+    quads = live.lift_quads();
+  }
+  // 61 px of 300 are inked, with a line every 1.6 px
+  assert!((10..50).contains(&quads), "{quads} quads");
+}
+
+/// The canvas may still show an older version of what the host picks up, e.g. while a page changed by a sync is
+/// prepared.
+#[test]
+fn picking_up_a_stroke_clears_the_older_version_on_the_page() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let v = view((300, 240), 1.0, Point::ZERO);
+  for tool in [InkTool::Pen, InkTool::Highlighter] {
+    let old = stroke(tool, Color::rgb(200, 60, 40), 8.0, wave(10.0, 40.0, 40, false));
+    let mut new = stroke(tool, Color::rgb(200, 60, 40), 8.0, wave(150.0, 130.0, 6, false));
+    new.id = old.id;
+    for added in [false, true] {
+      let strokes = if added { vec![] } else { vec![old.clone()] };
+      let block = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }));
+      let p = page(vec![block.clone()]);
+      let canvas = || {
+        let mut canvas = plain_canvas(&gpu);
+        canvas.set_page(d, q, &p, &nb, &store);
+        if added {
+          canvas.add_strokes(d, q, block.id, Point::ZERO, std::slice::from_ref(&old));
+        }
+        canvas
+      };
+      let lifted = [(block.id, Point::ZERO, new.clone())];
+      let mut live = canvas();
+      render_to_rgba(d, q, &mut live, &v);
+      let renders = live.page_renders();
+      live.lift(d, q, &lifted);
+      let mut fresh = canvas();
+      fresh.lift(d, q, &lifted);
+      assert!(
+        render_to_rgba(d, q, &mut live, &v) == render_to_rgba(d, q, &mut fresh, &v),
+        "{tool:?}, added: {added}: a ghost stays"
+      );
+      assert_eq!(live.page_renders(), renders, "{tool:?}, added: {added}");
+    }
+  }
+}
+
+#[test]
+fn a_picture_hides_the_fringe_of_highlighter_ink_beside_it() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let white = put_png(
+    &mut nb,
+    &mut store,
+    &image::RgbaImage::from_pixel(8, 8, image::Rgba([255; 4])),
+  );
+  let size = (120, 120);
+  let v = view(size, 1.0, Point::ZERO);
+  // from 39.45 px: the picture covers pixel 39, whose centre is within the soft edge of ink that ends just before
+  let left = 39.45 * 0.75;
+  let picture = image_block(left, 0.0, white, Size::new(60.0, 90.0));
+  for gap in [0.05, 0.1, 0.2] {
+    let x = left - 6.0 - gap;
+    let points = vec![InkPoint::new(x, 20.0), InkPoint::new(x, 70.0)];
+    let s = stroke(InkTool::Highlighter, YELLOW, 12.0, points);
+    let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![s] }));
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &page(vec![ink, picture.clone()]), &nb, &store);
+    let got = render_to_rgba(d, q, &mut canvas, &v);
+    let row = &got[60 * size.0 as usize * 4..][..size.0 as usize * 4];
+    let px = row.as_chunks::<4>().0;
+    assert!(px[30] != [255; 4], "ink beside the picture");
+    assert!(px[39..].iter().all(|p| *p == [255; 4]), "gap {gap}: {:?}", &px[38..42]);
+  }
+}
+
+/// With images loaded on demand every image has a placeholder box, which only matters while it shows.
+#[test]
+fn picking_up_ink_beside_a_loaded_picture_draws_no_page() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let [scan, ..] = pictures(&mut nb, &mut store);
+  let picture = image_block(20.0, 20.0, scan, Size::new(120.0, 90.0));
+  let v = view((300, 240), 1.0, Point::ZERO);
+  let pen = stroke(InkTool::Pen, Color::rgb(20, 40, 160), 3.0, wave(10.0, 30.0, 30, true));
+  let marker = stroke(InkTool::Highlighter, YELLOW, 12.0, wave(10.0, 60.0, 20, false));
+  // a box takes highlighter ink only once there is some: then the page draws again
+  for (what, s, loaded, redraws) in [
+    ("pen on a picture", &pen, true, 0),
+    ("highlighter on a picture", &marker, true, 0),
+    ("pen on a placeholder", &pen, false, 0),
+  ] {
+    let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![] }));
+    let mut canvas = async_canvas(&gpu);
+    canvas.set_page(d, q, &page(vec![picture.clone(), ink.clone()]), &nb, &store);
+    canvas.add_strokes(d, q, ink.id, Point::ZERO, std::slice::from_ref(s));
+    render_to_rgba(d, q, &mut canvas, &v);
+    if loaded {
+      while !fulfill_images(&mut canvas, &store).is_empty() {
+        render_to_rgba(d, q, &mut canvas, &v);
+      }
+    }
+    let before = render_to_rgba(d, q, &mut canvas, &v);
+    let renders = canvas.page_renders();
+    canvas.lift(d, q, &[(ink.id, Point::ZERO, s.clone())]);
+    let up = render_to_rgba(d, q, &mut canvas, &v);
+    assert_looks_like(&up, &before, what);
+    canvas.set_lift_offset(q, Point::new(20.0, 10.0));
+    render_to_rgba(d, q, &mut canvas, &v);
+    canvas.unlift(d, q, false);
+    render_to_rgba(d, q, &mut canvas, &v);
+    assert_eq!(canvas.page_renders() - renders, redraws, "{what}");
+  }
+}
+
+/// The page may be drawn for a larger window than is shown: what changes outside of it has to follow.
+#[test]
+fn a_change_outside_of_a_smaller_window_is_drawn_when_it_grows() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let size = (480, 360);
+  let v = view(size, 1.0, Point::ZERO);
+  let s = stroke(InkTool::Pen, Color::rgb(20, 40, 160), 6.0, wave(200.0, 30.0, 20, true));
+  let ink = Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: vec![s.clone()],
+    }),
+  );
+  let p = page(vec![ink.clone()]);
+  let step = |canvas: &mut Canvas| oxnote_canvas::render_step_to_rgba(d, q, canvas, &v);
+  let lifted = [(ink.id, Point::ZERO, s)];
+  let mut live = plain_canvas(&gpu);
+  live.set_page(d, q, &p, &nb, &store);
+  step(&mut live);
+  live.set_shown(Some((240, 240)));
+  live.lift(d, q, &lifted);
+  step(&mut live);
+  live.set_shown(Some(size));
+  let mut fresh = plain_canvas(&gpu);
+  fresh.set_page(d, q, &p, &nb, &store);
+  fresh.lift(d, q, &lifted);
+  assert!(step(&mut live) == step(&mut fresh), "the stroke's old place");
+}
+
+#[test]
+fn the_second_highlighter_layer_goes_when_the_page_needs_none() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![] }));
+  let v = view((300, 240), 1.0, Point::ZERO);
+  let s = stroke(InkTool::Highlighter, YELLOW, 12.0, wave(10.0, 60.0, 20, false));
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &page(vec![ink.clone()]), &nb, &store);
+  canvas.add_strokes(d, q, ink.id, Point::ZERO, std::slice::from_ref(&s));
+  canvas.set_wet(
+    d,
+    q,
+    &[stroke(InkTool::Highlighter, PINK, 12.0, wave(10.0, 120.0, 20, false))],
+  );
+  render_to_rgba(d, q, &mut canvas, &v);
+  canvas.lift(d, q, &[(ink.id, Point::ZERO, s)]);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.highlighter_layers(), 2);
+  canvas.set_wet(d, q, &[]);
+  render_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.highlighter_layers(), 1);
 }

@@ -230,6 +230,8 @@ pub struct StrokeShapes {
   pub highlighter: bool,
   pub ranges: [Range<u32>; LEVELS],
   pub tile: Option<u32>,
+  /// What its instances cover on the page.
+  pub bounds: Option<Rect>,
 }
 
 /// Expands strokes at every level of detail the way `Scene::build` does, reusing its buffers.
@@ -715,6 +717,7 @@ impl Builder<'_> {
       let highlighter = stroke.tool == InkTool::Highlighter;
       let mut ranges: [Range<u32>; LEVELS] = Default::default();
       let mut tile = None;
+      let bounds = shapes_bounds(&lv.out[0]);
       if highlighter {
         let start = self.scene.highlighter.len() as u32;
         for s in lv.out[0].drain(..) {
@@ -735,7 +738,7 @@ impl Builder<'_> {
           *range = start..shapes.len() as u32;
           self.scene.ink.layers[layer].coarse[level].end = range.end;
         }
-        if let Some(b) = shapes_bounds(&lv.out[0]) {
+        if let Some(b) = bounds {
           self.scene.bounds = union(self.scene.bounds, b);
           let key = block.map(|b| (b, stroke.id));
           let source = TileStroke::new(key, offset, stroke);
@@ -760,6 +763,7 @@ impl Builder<'_> {
             highlighter,
             ranges,
             tile,
+            bounds,
           },
         );
       }
@@ -1844,12 +1848,18 @@ mod tests {
     let id = block.id;
     let scene = build(&page(vec![block]), &Notebook::new("t"));
     let r = |i: usize| scene.strokes[&(id, strokes[i].id)].clone();
+    let bounds = |i: usize| {
+      let mut shapes = Vec::new();
+      shape::expand_stroke(&strokes[i], Point::new(7.0, 9.0), &mut shapes);
+      shapes_bounds(&shapes)
+    };
     assert_eq!(
       r(0),
       StrokeShapes {
         highlighter: false,
         ranges: [0..3, 0..1, 0..1, 0..0],
         tile: None,
+        bounds: bounds(0),
       }
     );
     assert_eq!(
@@ -1858,6 +1868,7 @@ mod tests {
         highlighter: true,
         ranges: [0..2, 0..0, 0..0, 0..0],
         tile: None,
+        bounds: bounds(1),
       }
     );
     assert_eq!(
@@ -1866,6 +1877,7 @@ mod tests {
         highlighter: false,
         ranges: [3..4, 1..2, 1..2, 0..0],
         tile: None,
+        bounds: bounds(2),
       }
     );
     assert_eq!(scene.ink_origins[&id], Point::new(7.0, 9.0));

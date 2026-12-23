@@ -29,7 +29,8 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     discard;
   }
   let p = textureLoad(page, at, 0);
-  let before = textureLoad(layer, at, 0);
+  // a page without a layer has one empty pixel for it; a load outside of a texture may return black
+  let before = textureLoad(layer, min(at, vec2<i32>(textureDimensions(layer)) - 1), 0);
   let after = max(before, ink);
   let open = 1.0 - p.a;
   if (i.color.a > 0.0) {

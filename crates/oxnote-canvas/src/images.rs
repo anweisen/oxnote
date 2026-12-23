@@ -36,6 +36,8 @@ pub struct Decoded {
   pub source_size: (u32, u32),
   /// Mip levels, the first one at most `max_side` on each side; shared with the decode cache.
   pub levels: Arc<Vec<RgbaImage>>,
+  /// No pixel lets anything through.
+  pub opaque: bool,
 }
 
 impl Decoded {
@@ -241,6 +243,7 @@ fn decode_limited(bytes: &[u8], max_side: u32, srgb: bool, limits: Option<Limits
   Some(Decoded {
     source_size,
     levels: Arc::new(levels),
+    opaque: !alpha,
   })
 }
 
@@ -546,6 +549,7 @@ mod tests {
     let decoded = |side: u32| Decoded {
       source_size: (side, side),
       levels: Arc::new(vec![RgbaImage::new(side, side)]),
+      opaque: false,
     };
     let key = |n: u8| ImageKey {
       hash: oxnote_core::ContentHash([n; 32]),

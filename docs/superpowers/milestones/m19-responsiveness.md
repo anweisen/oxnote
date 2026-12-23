@@ -123,7 +123,7 @@ in a long box.
 
 ### M19-7 Dragging highlighter ink redraws the page
 
-Status: implemented 2026-12-23, review open.
+Status: implemented 2026-12-23, first review fixed, second open.
 
 With a PDF page (M18-2) or a picture (M18-4) in view, each move of a dragged selection with highlighter ink drew the
 whole page again, as the ink is multiplied over it: 2.06 ms instead of 0.45 ms per frame (p50, Intel iGPU). M19-1 cut
@@ -131,9 +131,12 @@ that to the surroundings of the ink, which is the whole page for a large selecti
 
 Now the dragged ink is put into the cached page in the overlay pass (`lift.wgsl`), over every kind of page: a move draws
 nothing of the page. The alpha of the page cache, unused before, holds how much of a pixel ink and text cover, so they
-keep their colour. The same pixels as after the drop, give or take rounding, but for one case: antialiased edges of
-light or coloured ink over dark parts of a picture (up to 32 of 255 off in the tests, on edge pixels only, until the
-drop). Writing with the highlighter still draws the surroundings of the new ink only, over pictures too.
+keep their colour. On coloured or lined paper a see-through picture is sampled again, so that the ink blends with the
+paper behind it (`lift_through.wgsl`): one draw per picture, more only where several overlap. The same pixels as after
+the drop, give or take rounding, but for two cases, both until the drop: antialiased edges of light or coloured ink over
+dark parts of a picture (up to 32 of 255 off in the tests, on edge pixels only), and pen ink below half see-through
+pixels of a picture (up to 24, or 80 on an sRGB target). Writing with the highlighter still draws the surroundings of
+the new ink only, over pictures too.
 
 Found on the way: picking strokes up drew the whole page, now only their surroundings; every page frame sent all
 highlighter ink of the page to the GPU, now only what is in view (runs, like other ink); and the highlighter layer is
@@ -153,7 +156,9 @@ it is dropped when the lift ends.
 | pan | 0.68 / 0.72 -> 0.61 / 0.72 | 3.62 / 1.98 -> 3.24 / 1.66 |
 
 With M18-4 on M19-1 but without this, dragging one / 40 strokes took 0.92 / 1.32 ms on the large page at 50 %. Tests:
-`dragged_highlighter_ink_draws_nothing_of_the_page`, `highlighter_ink_out_of_view_makes_no_difference`.
+`dragged_highlighter_ink_draws_nothing_of_the_page`,
+`dragged_highlighter_ink_blends_with_the_paper_behind_a_see_through_picture`,
+`highlighter_ink_out_of_view_makes_no_difference`, `picking_up_ink_beside_a_loaded_picture_draws_no_page`.
 
 Expected: the page picture is reused and the moving highlighter is multiplied over it in the overlay pass, with the same
 pixels as after the drop. Verify by `page_renders()` and the existing goldens.

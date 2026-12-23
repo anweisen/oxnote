@@ -82,7 +82,8 @@ A page prepared by another canvas's preparer still uploads but logs an error (it
   PDF page or a placeholder box all of it, under an image by the image's alpha (`fs_hide`). Under half see-through
   pixels one layer cannot be exact: it is for grey pictures over white. A placeholder box takes the ink like the image
   that replaces it. Dragged highlighter ink goes over the cached page (`lift.wgsl`, M19-7), below its ink and text: the
-  cache's alpha says how much those cover. The HTML export multiplies too (`mix-blend-mode`).
+  cache's alpha says how much those cover; on a see-through picture its alpha decides between blending with the paper
+  and tinting (`lift_through.wgsl`). The HTML export multiplies too (`mix-blend-mode`).
 - **Images and PDF previews:** decoded when a page is prepared, one texture each (downscaled above 4096 px by area
   averaging, mips by 2x2 box filter), drawn as quads. Missing assets draw a placeholder box. Textures hold
   premultiplied alpha (drawn with premultiplied blending), so transparent edges get no dark fringe; for sRGB canvas

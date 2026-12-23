@@ -21,6 +21,8 @@ use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::view::View;
 
+/// Pictures that the page colour below lifted highlighter ink leaves out; more cost more parts than they save.
+const MAX_HOLES: usize = 4;
 const COMMON: &str = include_str!("shaders/common.wgsl");
 const HIGHLIGHTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
@@ -120,8 +122,13 @@ pub struct Renderer {
   lift: wgpu::RenderPipeline,
   /// Where it is drawn, with what lies below the highlighter layer there.
   lift_areas: Dynamic,
+  /// The same on see-through pictures (`lift_through.wgsl`).
+  through: Through,
+  lift_through: Dynamic,
+  /// Makes the target opaque again.
+  opaque: wgpu::RenderPipeline,
   /// An empty highlighter layer, for a page without highlighter ink.
-  no_layer: wgpu::BindGroup,
+  no_layer: Layer,
   /// The page as last rendered, below the overlays.
   cache: Option<PageCache>,
   /// Bumped by every change to what the page draws; part of the cache key.
@@ -199,9 +206,59 @@ pub struct ImageGpuCache {
 }
 
 struct GpuImage {
-  group: wgpu::BindGroup,
+  picture: Picture,
   bytes: u64,
   used: u64,
+}
+
+#[derive(Clone)]
+struct Picture {
+  group: wgpu::BindGroup,
+  /// See [`Decoded::opaque`].
+  opaque: bool,
+}
+
+/// Pipelines for lifted highlighter ink on see-through pictures.
+struct Through {
+  inputs: wgpu::BindGroupLayout,
+  /// On one picture over the bare page.
+  single: wgpu::RenderPipeline,
+  /// Where several overlap: what darkens, then what lightens the target.
+  pictures: [wgpu::RenderPipeline; 2],
+  paper: [wgpu::RenderPipeline; 2],
+}
+
+/// Part of a see-through picture over one colour of the bare page.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct Glass {
+  /// In target pixels.
+  rect: [f32; 4],
+  color: [f32; 4],
+  /// Where the whole picture is on the page.
+  picture: [f32; 4],
+}
+
+/// What lies below lifted highlighter ink, as [`Renderer::lift_areas`] cuts it up.
+#[derive(Default)]
+struct LiftAreas {
+  /// The page colour and its lines, then from `pictures` on what covers those (alpha 0).
+  areas: Vec<LineRect>,
+  pictures: u32,
+  /// See-through pictures, bottom first, each with the end of its part of `glass`; the bare page in `stacked` follows.
+  see_through: Vec<(Picture, u32)>,
+  glass: Vec<Glass>,
+  /// The pixels where those overlap.
+  stacked: Option<PixelRect>,
+}
+
+/// Lifted highlighter ink ready to go over the page cache.
+struct Lifted {
+  /// The pixels it can touch.
+  clip: PixelRect,
+  below: LiftAreas,
+  /// The page cache and the layers, with see-through pictures.
+  inputs: Option<wgpu::BindGroup>,
 }
 
 impl Default for ImageGpuCache {
@@ -250,11 +307,11 @@ impl ImageGpuCache {
     Some(key)
   }
 
-  fn insert(&mut self, key: ImageKey, group: wgpu::BindGroup, bytes: u64) {
+  fn insert(&mut self, key: ImageKey, picture: Picture, bytes: u64) {
     if let Some(old) = self.entries.insert(
       key,
       GpuImage {
-        group,
+        picture,
         bytes,
         used: self.frame,
       },
@@ -345,7 +402,7 @@ struct PageGpu {
   highlighter_len: u32,
   quads: Option<wgpu::Buffer>,
   /// `None` until uploaded.
-  textures: Vec<Option<wgpu::BindGroup>>,
+  textures: Vec<Option<Picture>>,
   /// Total RGBA bytes (including mips) of uploaded textures in `textures`.
   image_bytes: u64,
   /// Full-detail ink tiles of a tiled page, uploaded while in view.
@@ -354,8 +411,8 @@ struct PageGpu {
   filling: Option<Filling>,
   /// Per `Scene::images` entry, what its placeholder shapes hold on the GPU (uploaded: `Failed`).
   marks: Vec<ImageMark>,
-  /// The page has placeholder boxes.
-  boxes: bool,
+  /// [`PlaceholderBox::image`] of the page's boxes.
+  boxes: Vec<Option<usize>>,
 }
 
 struct TileGpu {
@@ -374,7 +431,11 @@ struct Filling {
 impl PageGpu {
   /// Whether `b` is drawn: one for an image loaded on demand only until that is there.
   fn shows(&self, b: &PlaceholderBox) -> bool {
-    b.image.is_none_or(|i| self.marks[i] != ImageMark::Hidden)
+    self.shows_box_of(b.image)
+  }
+
+  fn shows_box_of(&self, image: Option<usize>) -> bool {
+    image.is_none_or(|i| self.marks[i] != ImageMark::Hidden)
   }
 
   /// The buffer holding a stroke's instances at `level` and its length: highlighters at level 0 only, full detail of
@@ -427,6 +488,43 @@ fn overlap(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
   let (x, y) = (a[0].max(b[0]), a[1].max(b[1]));
   let (r, l) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
   (r > x && l > y).then(|| [x, y, r - x, l - y])
+}
+
+/// The smallest rectangle around both.
+fn joined(a: PixelRect, b: PixelRect) -> PixelRect {
+  let (x, y) = (a[0].min(b[0]), a[1].min(b[1]));
+  let (r, l) = ((a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3]));
+  [x, y, r - x, l - y]
+}
+
+/// What two rectangles in fractions of pixels share; `None` if nothing. Gives `b` itself where `a` covers it.
+fn cut(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+  let axis = |i: usize| {
+    let (from, to) = (a[i].max(b[i]), (a[i] + a[i + 2]).min(b[i] + b[i + 2]));
+    let size = if from == b[i] && to == b[i] + b[i + 2] {
+      b[i + 2]
+    } else {
+      to - from
+    };
+    (to > from).then_some((from, size))
+  };
+  let ((x, w), (y, h)) = (axis(0)?, axis(1)?);
+  Some([x, y, w, h])
+}
+
+/// `a` without what `hole` covers of it, in up to four parts.
+fn around(a: [f32; 4], hole: [f32; 4]) -> Vec<[f32; 4]> {
+  let Some([x, y, w, h]) = cut(a, hole) else {
+    return vec![a];
+  };
+  let (right, bottom) = (a[0] + a[2], a[1] + a[3]);
+  let parts = [
+    [a[0], a[1], a[2], y - a[1]],
+    [a[0], y + h, a[2], bottom - (y + h)],
+    [a[0], y, x - a[0], h],
+    [x + w, y, right - (x + w), h],
+  ];
+  parts.into_iter().filter(|[.., w, h]| *w > 0.0 && *h > 0.0).collect()
 }
 
 /// Every pixel ink within `rect` can touch.
@@ -602,6 +700,8 @@ fn sized_layer<'a>(
 }
 
 fn shader(device: &wgpu::Device, label: &str, src: &str) -> wgpu::ShaderModule {
+  #[cfg(test)]
+  let src = &tests::strict(src);
   device.create_shader_module(wgpu::ShaderModuleDescriptor {
     label: Some(label),
     source: wgpu::ShaderSource::Wgsl(src.into()),
@@ -929,7 +1029,69 @@ impl Renderer {
       format,
       None,
     );
-    let no_layer = layer(device, &composite_layout, (1, 1)).group;
+    let through_inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("oxnote lifted highlighter on a picture"),
+      entries: &[texture_entry(0), texture_entry(1), texture_entry(2)],
+    });
+    let through_module = shader(
+      device,
+      "oxnote lift through pictures",
+      &format!("{COMMON}\n{}", include_str!("shaders/lift_through.wgsl")),
+    );
+    let share = |operation, alpha| {
+      let color = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::DstAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation,
+      };
+      Some(wgpu::BlendState { color, alpha })
+    };
+    let less = share(
+      wgpu::BlendOperation::ReverseSubtract,
+      blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+    );
+    let more = share(
+      wgpu::BlendOperation::Add,
+      blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
+    );
+    let glass_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
+    let glass_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: std::mem::size_of::<Glass>() as u64,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &glass_attrs,
+    })];
+    let through = |fragment, blend| {
+      pipeline_with(
+        device,
+        "oxnote lifted highlighter on a picture",
+        &[&uniform_layout, &through_inputs, &image_layout],
+        &through_module,
+        fragment,
+        &glass_buffers,
+        format,
+        blend,
+      )
+    };
+    let through = Through {
+      single: through("fs", None),
+      pictures: [("fs_picture_less", less), ("fs_picture", more)].map(|(f, blend)| through(f, blend)),
+      paper: [("fs_paper_less", less), ("fs_paper", more)].map(|(f, blend)| through(f, blend)),
+      inputs: through_inputs,
+    };
+    let opaque = pipeline_with(
+      device,
+      "oxnote opaque",
+      &[&composite_layout],
+      &composite_module,
+      "fs_opaque",
+      &[],
+      format,
+      Some(wgpu::BlendState {
+        color: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+        alpha: blend(wgpu::BlendFactor::One, wgpu::BlendFactor::Zero),
+      }),
+    );
+    let no_layer = layer(device, &composite_layout, (1, 1));
     let background = pipeline(
       device,
       "oxnote background",
@@ -996,6 +1158,9 @@ impl Renderer {
       blit,
       lift,
       lift_areas: Dynamic::default(),
+      through,
+      lift_through: Dynamic::default(),
+      opaque,
       no_layer,
       cache: None,
       generation: 0,
@@ -1131,7 +1296,7 @@ impl Renderer {
       tiles: InkTileCache::new(self.ink_budget),
       filling: None,
       marks: vec![ImageMark::Failed; scene.images.len()],
-      boxes: !scene.boxes.is_empty(),
+      boxes: scene.boxes.iter().map(|b| b.image).collect(),
     });
     self.ink_missing = 0;
     self.overlay.delta.shapes.len = 0;
@@ -1186,7 +1351,10 @@ impl Renderer {
       if let Some(page) = self.page.as_mut()
         && let Some(slot) = page.textures.get_mut(i)
       {
-        *slot = Some(group);
+        *slot = Some(Picture {
+          group,
+          opaque: d.opaque,
+        });
         page.image_bytes += bytes;
       }
     }
@@ -1209,9 +1377,12 @@ impl Renderer {
       let bytes = d.bytes();
       sent += bytes;
       self.uploaded.0 += bytes;
-      let group = self.image_texture(device, queue, &d);
+      let picture = Picture {
+        group: self.image_texture(device, queue, &d),
+        opaque: d.opaque,
+      };
       drop(d);
-      self.image_gpu.insert(key, group, bytes);
+      self.image_gpu.insert(key, picture, bytes);
       done.push(key);
     }
     done
@@ -1239,6 +1410,7 @@ impl Renderer {
         highlighter: false,
         ranges: p.ranges.clone(),
         tile: None,
+        bounds: None,
       };
       writes.push((ranges, std::array::from_fn(|_| shapes.clone())));
     }
@@ -1623,14 +1795,16 @@ impl Renderer {
   /// The lifted strokes (page coordinates), drawn moved by the lift offset; empty slices end the lift.
   pub fn set_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ink: &mut [Shape], highlighter: &[Shape]) {
     self.overlay.lifted.write(device, queue, self.owners.as_ref(), ink);
+    let had = self.overlay.lifted_highlighter.len > 0;
     self.overlay.lifted_highlighter.write(device, queue, highlighter);
     self.lifted_bounds = bounds(highlighter);
     if highlighter.is_empty() {
       self.lift_layer = None;
     }
     self.set_lift_offset(queue, Point::ZERO);
-    // on a page without highlighter ink the boxes do not take any yet (`Cmd::Box`)
-    if self.page.as_ref().is_some_and(|p| p.boxes) && !self.layer_drawn {
+    // on a page without highlighter ink the boxes take lifted ink only while there is some (`Cmd::Box`)
+    let boxes = |p: &PageGpu| p.boxes.iter().any(|b| p.shows_box_of(*b));
+    if had == highlighter.is_empty() && !self.layer_drawn && self.page.as_ref().is_some_and(boxes) {
       self.invalidate("lift");
     }
   }
@@ -1643,6 +1817,14 @@ impl Renderer {
     self.lifted_bounds = None;
     self.lift_layer = None;
     self.invalidate("lift");
+  }
+
+  pub fn highlighter_layers(&self) -> usize {
+    [&self.layer, &self.lift_layer].into_iter().flatten().count()
+  }
+
+  pub fn lift_quads(&self) -> u32 {
+    self.lift_areas.len
   }
 
   pub fn text_renderers(&self) -> usize {
@@ -1697,7 +1879,8 @@ impl Renderer {
     (view, !kept)
   }
 
-  /// Draws the lifted highlighter ink into a layer of its own; the pixels it can touch, `None` if there are none.
+  /// Draws the lifted highlighter ink into a layer of its own; `None` if it touches no pixel.
+  #[allow(clippy::too_many_arguments)]
   fn draw_lifted(
     &mut self,
     device: &wgpu::Device,
@@ -1705,8 +1888,10 @@ impl Renderer {
     encoder: &mut wgpu::CommandEncoder,
     view: &View,
     scene: &Scene,
+    pdf: &[Vec<(Rect, PdfTileKey)>],
+    images: &[Option<ImageKey>],
     part: PixelRect,
-  ) -> Option<PixelRect> {
+  ) -> Option<Lifted> {
     let (b, by) = (self.lifted_bounds?, self.lift_offset);
     let at = Rect::new(b.origin.x + by.x, b.origin.y + by.y, b.size.width, b.size.height);
     let clip = touched_pixels(view, at).and_then(|px| overlap(px, part))?;
@@ -1738,52 +1923,167 @@ impl Renderer {
     pass.set_bind_group(0, &self.lift_group, &[]);
     self.overlay.lifted_highlighter.draw(&mut pass);
     drop(pass);
-    let areas = self.lift_areas(view, scene, clip);
-    self.lift_areas.write(device, queue, &areas);
-    Some(clip)
+    let below = self.lift_areas(view, scene, pdf, images, clip);
+    self.lift_areas.write(device, queue, &below.areas);
+    self.lift_through.write(device, queue, &below.glass);
+    let inputs = (!below.see_through.is_empty()).then(|| {
+      let page = &self.cache.as_ref().expect("page cache").texture;
+      let page = page.create_view(&Default::default());
+      let layer = self.layer.as_ref().expect("layer");
+      let (before, ink) = match self.layer_drawn {
+        true => (layer, self.lift_layer.as_ref().expect("lifted layer")),
+        false => (&self.no_layer, layer),
+      };
+      let views = [&page, &before.view, &ink.view];
+      let entries: [_; 3] = std::array::from_fn(|i| wgpu::BindGroupEntry {
+        binding: i as u32,
+        resource: wgpu::BindingResource::TextureView(views[i]),
+      });
+      device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("oxnote lifted highlighter on a picture"),
+        layout: &self.through.inputs,
+        entries: &entries,
+      })
+    });
+    Some(Lifted { clip, below, inputs })
   }
 
-  /// What lies below the highlighter layer within `clip`: the page colour, its lines, and pictures (alpha 0).
-  fn lift_areas(&self, view: &View, scene: &Scene, clip: PixelRect) -> Vec<LineRect> {
+  /// What lies below the highlighter layer within `clip`.
+  fn lift_areas(
+    &self,
+    view: &View,
+    scene: &Scene,
+    pdf: &[Vec<(Rect, PdfTileKey)>],
+    images: &[Option<ImageKey>],
+    clip: PixelRect,
+  ) -> LiftAreas {
     let rect = clip.map(|v| v as f32);
-    let picture = [0.0; 4];
+    let covered = |rect| LineRect { rect, color: [0.0; 4] };
     let background = scene.background.as_ref();
     let color = background.and_then(|b| b.color).unwrap_or(view.background);
-    let mut lines = background
+    let mut areas = background
       .and_then(|b| b.lines.as_ref())
       .map_or_else(Vec::new, |l| background::line_rects(l, view));
+    let page = self.page.as_ref();
     // blending over white and multiplying it are the same
-    if lines.is_empty() && [color.r, color.g, color.b] == [255; 3] {
-      return vec![LineRect { rect, color: picture }];
+    let white = areas.is_empty() && [color.r, color.g, color.b] == [255; 3];
+    let Some(page) = page.filter(|_| !white) else {
+      return LiftAreas {
+        areas: vec![covered(rect)],
+        ..Default::default()
+      };
+    };
+    let k = view.px_per_pt();
+    let area = page_rect(view, clip);
+    let px = |r: Rect| {
+      let at = view.to_px(r.origin);
+      [at.x, at.y, r.size.width * k, r.size.height * k]
+    };
+    let boxes = scene.boxes.iter().filter(|b| page.shows(b)).map(|b| b.rect);
+    // those not uploaded draw nothing
+    let tiles = |i: &usize| {
+      pdf
+        .get(*i)
+        .is_some_and(|t| t.iter().any(|(_, key)| self.pdf_tiles.get(key).is_some()))
+    };
+    let pages = (0..scene.pdf.len()).filter(tiles).map(|i| scene.pdf[i].rect);
+    let mut solid: Vec<_> = boxes
+      .chain(pages)
+      .filter(|r| intersects(*r, area))
+      .map(|r| covered(px(r)))
+      .collect();
+    let mut see_through = Vec::new();
+    for (i, image) in scene
+      .images
+      .iter()
+      .enumerate()
+      .filter(|(_, i)| cut(rect, px(i.rect)).is_some())
+    {
+      match self.image(page, scene, images, i) {
+        Some(p) if p.opaque => solid.push(covered(px(image.rect))),
+        Some(p) => see_through.push((image.rect, p.clone())),
+        None => {}
+      }
     }
+    // often a scan as large as the page
+    if solid.iter().any(|s| cut(s.rect, rect) == Some(rect)) {
+      return LiftAreas {
+        areas: vec![covered(rect)],
+        ..Default::default()
+      };
+    }
+
     let paper = [color.r, color.g, color.b].map(|c| f32::from(c) / 255.0);
-    for l in &mut lines {
+    let linear = self.format.has_srgb_suffix();
+    areas.retain(|l| cut(l.rect, rect).is_some());
+    for l in &mut areas {
       let [r, g, b, a] = l.color;
-      let over = |c: f32, below: f32| c * a + below * (1.0 - a);
+      let over = |c: f32, below: f32| match linear {
+        true => from_linear(to_linear(c) * a + to_linear(below) * (1.0 - a)),
+        false => c * a + below * (1.0 - a),
+      };
       l.color = [over(r, paper[0]), over(g, paper[1]), over(b, paper[2]), 1.0];
     }
     let [r, g, b] = paper;
-    lines.insert(
-      0,
-      LineRect {
-        rect,
-        color: [r, g, b, 1.0],
-      },
-    );
-    let k = view.px_per_pt();
-    let area = page_rect(view, clip);
-    let pictures = scene.images.iter().map(|i| i.rect);
-    let rects = pictures
-      .chain(scene.pdf.iter().map(|p| p.rect))
-      .chain(scene.boxes.iter().map(|b| b.rect));
-    lines.extend(rects.filter(|r| intersects(*r, area)).map(|r| {
-      let at = view.to_px(r.origin);
-      LineRect {
-        rect: [at.x, at.y, r.size.width * k, r.size.height * k],
-        color: picture,
+    let color = [r, g, b, 1.0];
+    areas.insert(0, LineRect { rect, color });
+    let mut out = LiftAreas::default();
+    for (i, (r, _)) in see_through.iter().enumerate() {
+      let at = px(*r);
+      for (below, _) in &see_through[..i] {
+        let both = cut(at, px(*below)).and_then(|[x, y, w, h]| {
+          let (left, top) = (x.floor().max(0.0) as u32, y.floor().max(0.0) as u32);
+          let (right, bottom) = ((x + w).ceil().max(0.0) as u32, (y + h).ceil().max(0.0) as u32);
+          overlap(
+            [left, top, right.saturating_sub(left), bottom.saturating_sub(top)],
+            clip,
+          )
+        });
+        out.stacked = match (out.stacked, both) {
+          (Some(a), Some(b)) => Some(joined(a, b)),
+          (a, b) => a.or(b),
+        };
       }
-    }));
-    lines
+    }
+    // the page colour only where no picture is, the thin lines everywhere
+    let mut bare = vec![rect];
+    for r in solid
+      .iter()
+      .map(|s| s.rect)
+      .chain(see_through.iter().map(|(r, _)| px(*r)))
+      .take(MAX_HOLES)
+    {
+      bare = bare.into_iter().flat_map(|b| around(b, r)).collect();
+    }
+    for (r, picture) in see_through {
+      let at = px(r);
+      out.glass.extend(areas.iter().filter_map(|a| {
+        Some(Glass {
+          rect: cut(a.rect, at)?,
+          color: a.color,
+          picture: [r.origin.x, r.origin.y, r.size.width, r.size.height],
+        })
+      }));
+      out.see_through.push((picture, out.glass.len() as u32));
+    }
+    if let Some(px) = out.stacked {
+      out.glass.extend(areas.iter().filter_map(|a| {
+        Some(Glass {
+          rect: cut(a.rect, px.map(|v| v as f32))?,
+          color: a.color,
+          picture: [0.0, 0.0, 1.0, 1.0],
+        })
+      }));
+    }
+    let lines = areas.split_off(1);
+    areas = bare.iter().map(|&rect| LineRect { rect, color }).collect();
+    if !bare.is_empty() {
+      areas.extend(lines);
+    }
+    out.pictures = areas.len() as u32;
+    areas.extend(solid);
+    out.areas = areas;
+    out
   }
 
   /// Upload a rendered PDF tile (premultiplied RGBA8) into the tile cache.
@@ -1967,11 +2267,14 @@ impl Renderer {
       Some(_) => None,
     }
     .map(|why| (part, why));
-    let patch = dirty
-      .filter(|_| redraw.is_none())
-      .and_then(|d| touched_pixels(view, d))
-      .and_then(|px| overlap(px, part))
-      .map(|px| (px, "highlighter"));
+    let dirty = dirty.filter(|_| redraw.is_none()).and_then(|d| touched_pixels(view, d));
+    let patch = dirty.and_then(|px| overlap(px, part)).map(|px| (px, "highlighter"));
+    // what changed outside of `part` was drawn for a larger one: no longer
+    if let (Some(px), Some(cache)) = (dirty, &mut self.cache)
+      && overlap(px, cache.drawn) != overlap(px, part)
+    {
+      cache.drawn = part;
+    }
     let uploaded = std::mem::take(&mut self.uploaded);
     self.frame = FrameStats {
       redraw: redraw.or(patch).map(|(_, why)| why),
@@ -2018,7 +2321,7 @@ impl Renderer {
     self.mark.write(device, queue, mark.as_slice());
     let lifted = match scene.filter(|_| self.page.is_some()) {
       Some(scene) if self.overlay.lifted_highlighter.len > 0 => {
-        self.draw_lifted(device, queue, &mut encoder, view, scene, part)
+        self.draw_lifted(device, queue, &mut encoder, view, scene, pdf, images, part)
       }
       _ => None,
     };
@@ -2043,19 +2346,8 @@ impl Renderer {
       pass.set_bind_group(0, &self.cache.as_ref().expect("page cache").group, &[]);
       pass.draw(0..3, 0..1);
       if scene.is_some() && self.page.is_some() {
-        if let Some(clip) = lifted {
-          let layer = self.layer.as_ref().map(|l| &l.group);
-          let (below, ink) = match self.layer_drawn {
-            true => (layer, self.lift_layer.as_ref().map(|l| &l.group)),
-            false => (Some(&self.no_layer), layer),
-          };
-          scissor(&mut pass, clip);
-          pass.set_pipeline(&self.lift);
-          pass.set_bind_group(0, &self.uniform_group, &[]);
-          pass.set_bind_group(1, &self.cache.as_ref().expect("page cache").group, &[]);
-          pass.set_bind_group(2, below.expect("layer"), &[]);
-          pass.set_bind_group(3, ink.expect("lifted layer"), &[]);
-          self.lift_areas.draw(&mut pass);
+        if let Some(lifted) = &lifted {
+          self.composite_lifted(&mut pass, lifted);
           scissor(&mut pass, [0, 0, size.0, size.1]);
         }
         pass.set_pipeline(&self.shapes);
@@ -2090,6 +2382,90 @@ impl Renderer {
     }
   }
 
+  /// Draws the lifted highlighter ink over the page cache copied to the target.
+  fn composite_lifted(&self, pass: &mut wgpu::RenderPass<'_>, lifted: &Lifted) {
+    let Lifted { clip, below, inputs } = lifted;
+    let cache = &self.cache.as_ref().expect("page cache").group;
+    let layer = self.layer.as_ref().map(|l| &l.group);
+    let (before, ink) = match self.layer_drawn {
+      true => (layer, self.lift_layer.as_ref().map(|l| &l.group)),
+      false => (Some(&self.no_layer.group), layer),
+    };
+    let areas = |pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>| {
+      if let Some(buffer) = self.lift_areas.buffer.as_ref().filter(|_| !range.is_empty()) {
+        pass.set_pipeline(&self.lift);
+        pass.set_bind_group(1, cache, &[]);
+        pass.set_bind_group(2, before.expect("layer"), &[]);
+        pass.set_bind_group(3, ink.expect("lifted layer"), &[]);
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        pass.draw(0..6, range);
+      }
+    };
+    scissor(pass, *clip);
+    pass.set_bind_group(0, &self.uniform_group, &[]);
+    areas(pass, 0..below.pictures);
+    if let (Some(inputs), Some(glass)) = (inputs, &self.lift_through.buffer) {
+      let starts = std::iter::once(0).chain(below.see_through.iter().map(|(_, end)| *end));
+      let parts = || {
+        starts
+          .clone()
+          .zip(&below.see_through)
+          .map(|(start, (p, end))| (p, start..*end))
+      };
+      pass.set_bind_group(1, inputs, &[]);
+      pass.set_vertex_buffer(0, glass.slice(..));
+      pass.set_pipeline(&self.through.single);
+      for (picture, part) in parts() {
+        pass.set_bind_group(2, &picture.group, &[]);
+        pass.draw(0..6, part);
+      }
+      if let Some(px) = below.stacked {
+        self.composite_stacked(pass, px, inputs, glass, &parts().collect::<Vec<_>>());
+        scissor(pass, *clip);
+      }
+    }
+    // the light of all that is there, also of see-through pictures above or below
+    areas(pass, below.pictures..below.areas.len() as u32);
+  }
+
+  /// [`Self::composite_lifted`] for the pixels `px` in which see-through pictures overlap, from scratch.
+  fn composite_stacked(
+    &self,
+    pass: &mut wgpu::RenderPass<'_>,
+    px: PixelRect,
+    inputs: &wgpu::BindGroup,
+    glass: &wgpu::Buffer,
+    parts: &[(&Picture, std::ops::Range<u32>)],
+  ) {
+    scissor(pass, px);
+    let copy = |pass: &mut wgpu::RenderPass<'_>, pipeline| {
+      pass.set_pipeline(pipeline);
+      pass.set_bind_group(0, &self.cache.as_ref().expect("page cache").group, &[]);
+      pass.draw(0..3, 0..1);
+    };
+    copy(pass, &self.blit);
+    pass.set_bind_group(0, &self.uniform_group, &[]);
+    pass.set_bind_group(1, inputs, &[]);
+    pass.set_vertex_buffer(0, glass.slice(..));
+    // the first part of each has the page colour and covers all of it
+    for (picture, part) in parts.iter().rev() {
+      pass.set_bind_group(2, &picture.group, &[]);
+      for pipeline in &self.through.pictures {
+        pass.set_pipeline(pipeline);
+        pass.draw(0..6, part.start..part.start + 1);
+      }
+    }
+    // then lines and page; each hides what comes after it, so both draws of one before the next
+    let bare = parts.last().map_or(0, |(_, part)| part.end)..self.lift_through.len;
+    for i in bare.rev() {
+      for pipeline in &self.through.paper {
+        pass.set_pipeline(pipeline);
+        pass.draw(0..6, i..i + 1);
+      }
+    }
+    copy(pass, &self.opaque);
+  }
+
   /// The PDF tiles and images a frame draws, as one number.
   fn pictures(&self, pdf: &[Vec<(Rect, PdfTileKey)>], images: &[Option<ImageKey>]) -> u64 {
     let mut hash = DefaultHasher::new();
@@ -2111,12 +2487,12 @@ impl Renderer {
     scene: &Scene,
     images: &[Option<ImageKey>],
     i: usize,
-  ) -> Option<&'a wgpu::BindGroup> {
+  ) -> Option<&'a Picture> {
     match scene.images[i].texture {
       Some(t) => page.textures.get(t).and_then(Option::as_ref),
       None => {
         let key = images.get(i).copied().flatten()?;
-        self.image_gpu.entries.get(&key).map(|e| &e.group)
+        self.image_gpu.entries.get(&key).map(|e| &e.picture)
       }
     }
   }
@@ -2255,6 +2631,7 @@ impl Renderer {
     let has_highlighter = page.is_some_and(|p| p.highlighter_len > 0 || self.overlay.has_highlighter());
     if !has_highlighter {
       self.layer_drawn = false;
+      self.lift_layer = None;
     } else {
       let (layer, empty) = self.page_layer(device, size);
       let page = self.page.as_ref().expect("page");
@@ -2303,7 +2680,8 @@ impl Renderer {
             Cmd::Box(i) if page.shows(&scene.boxes[*i]) => (scene.boxes[*i].rect, scene.boxes[*i].highlighter_below),
             _ => continue,
           };
-          if !inked_runs.iter().any(|(r, b)| r.start < below && intersects(*b, rect)) {
+          let near = cull_rect(view, rect);
+          if !inked_runs.iter().any(|(r, b)| r.start < below && intersects(*b, near)) {
             continue;
           }
           let Some(hidden) = pixel_rect(view, rect).and_then(|r| overlap(r, clip)) else {
@@ -2323,7 +2701,7 @@ impl Renderer {
           match texture {
             Some((i, texture, quads)) => {
               pass.set_pipeline(&self.images_hide);
-              pass.set_bind_group(1, texture, &[]);
+              pass.set_bind_group(1, &texture.group, &[]);
               pass.set_vertex_buffer(0, quads.slice(..));
               pass.draw(0..6, i..i + 1);
               pass.set_vertex_buffer(0, shapes.slice(..));
@@ -2343,16 +2721,8 @@ impl Renderer {
       self.overlay.wet_highlighter.draw(&mut pass);
     }
     let bg = [page_color.r, page_color.g, page_color.b].map(|c| {
-      let c = c as f64 / 255.0;
-      if linear {
-        if c <= 0.04045 {
-          c / 12.92
-        } else {
-          ((c + 0.055) / 1.055).powf(2.4)
-        }
-      } else {
-        c
-      }
+      let c = f32::from(c) / 255.0;
+      f64::from(if linear { to_linear(c) } else { c })
     });
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
       label: Some("oxnote page"),
@@ -2471,7 +2841,7 @@ impl Renderer {
             continue;
           };
           self.begin_pictures(&mut pass, tinted(scene.images[*i].rect));
-          pass.set_bind_group(1, texture, &[]);
+          pass.set_bind_group(1, &texture.group, &[]);
           pass.set_vertex_buffer(0, quads.slice(..));
           let i = *i as u32;
           pass.draw(0..6, i..i + 1);
@@ -2498,7 +2868,7 @@ impl Renderer {
             scissor(&mut pass, tinted);
             let layer = self.layer.as_ref().filter(|_| has_highlighter);
             pass.set_pipeline(&self.multiply);
-            pass.set_bind_group(0, layer.map_or(&self.no_layer, |l| &l.group), &[]);
+            pass.set_bind_group(0, &layer.unwrap_or(&self.no_layer).group, &[]);
             pass.draw(0..3, 0..1);
             scissor(&mut pass, clip);
           }
@@ -2511,6 +2881,21 @@ impl Renderer {
         }
       }
     }
+  }
+}
+
+/// An sRGB-encoded channel in linear light.
+fn to_linear(c: f32) -> f32 {
+  match c <= 0.04045 {
+    true => c / 12.92,
+    false => ((c + 0.055) / 1.055).powf(2.4),
+  }
+}
+
+fn from_linear(c: f32) -> f32 {
+  match c <= 0.0031308 {
+    true => c * 12.92,
+    false => 1.055 * c.powf(1.0 / 2.4) - 0.055,
   }
 }
 
@@ -2560,4 +2945,116 @@ pub(crate) fn log_error(msg: &str) {
   eprintln!("oxnote-canvas: {msg}");
   #[cfg(target_arch = "wasm32")]
   let _ = msg;
+}
+
+#[cfg(test)]
+mod tests {
+  use std::cell::Cell;
+
+  use oxnote_core::{
+    AssetStore, Block, BlockContent, InkContent, InkPoint, InkTool, MemoryAssetStore, Notebook, Page, Stroke,
+  };
+
+  use super::*;
+  use crate::{Canvas, CanvasOptions, render_to_rgba};
+
+  thread_local! {
+    static STRICT: Cell<bool> = const { Cell::new(false) };
+  }
+
+  /// While `STRICT`, a load outside of a texture returns opaque black: WGSL allows that, our test driver returns zeros.
+  pub fn strict(src: &str) -> String {
+    if !STRICT.get() || !src.contains("textureLoad(") {
+      return src.to_owned();
+    }
+    let load = "fn strict_load(t: texture_2d<f32>, at: vec2<i32>, level: i32) -> vec4<f32> {
+      if (any(at < vec2<i32>(0)) || any(at >= vec2<i32>(textureDimensions(t)))) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+      return textureLoad(t, at, level);
+    }";
+    format!("{}\n{load}", src.replace("textureLoad(", "strict_load("))
+  }
+
+  fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+      backends: wgpu::Backends::VULKAN,
+      ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
+    let adapter = adapters.into_iter().find(|a| a.get_info().driver == "llvmpipe");
+    let required = std::env::var("OXNOTE_REQUIRE_GPU").is_ok_and(|v| v == "1");
+    assert!(
+      adapter.is_some() || !required,
+      "OXNOTE_REQUIRE_GPU=1 but no llvmpipe adapter"
+    );
+    pollster::block_on(adapter?.request_device(&wgpu::DeviceDescriptor::default())).ok()
+  }
+
+  #[test]
+  fn no_shader_depends_on_loads_outside_of_a_texture() {
+    let Some((d, q)) = gpu() else { return };
+    let highlighter = |x: f32| Stroke {
+      id: Default::default(),
+      tool: InkTool::Highlighter,
+      color: oxnote_core::Color::rgb(255, 230, 0),
+      width: 12.0,
+      fit_to_curve: false,
+      points: vec![InkPoint::new(x, 20.0), InkPoint::new(x + 60.0, 70.0)].into(),
+    };
+    let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![] }));
+    // without its asset it shows as a box
+    let picture = Block::new(
+      Point::new(10.0, 10.0),
+      BlockContent::Image(oxnote_core::ImageContent {
+        size: Some(oxnote_core::Size::new(60.0, 40.0)),
+        ..Default::default()
+      }),
+    );
+    let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+    let mut glass = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([90, 200, 160, 120]))
+      .write_to(&mut glass, image::ImageFormat::Png)
+      .expect("png");
+    let glass = glass.into_inner();
+    let len = glass.len() as u64;
+    let glass = Block::new(
+      Point::new(60.0, 30.0),
+      BlockContent::Image(oxnote_core::ImageContent {
+        asset: Some(nb.add_asset(store.put(glass), len, "image/png".into(), None)),
+        size: Some(oxnote_core::Size::new(30.0, 40.0)),
+        ..Default::default()
+      }),
+    );
+    let mut page = Page::new("t");
+    page.blocks = vec![picture, glass, ink.clone()];
+    let view = View {
+      size_px: (160, 120),
+      scale: 1.0,
+      zoom: 1.0,
+      origin: Point::ZERO,
+      background: oxnote_core::Color::rgb(255, 255, 255),
+    };
+    for color in [None, Some(oxnote_core::Color::rgb(200, 220, 240))] {
+      page.background = color.map(|c| oxnote_core::PageBackground {
+        color: Some(c),
+        lines: None,
+      });
+      let draw = |strict: bool| {
+        STRICT.set(strict);
+        let options = CanvasOptions {
+          system_fonts: false,
+          ..Default::default()
+        };
+        let mut canvas = Canvas::with_options(&d, &q, wgpu::TextureFormat::Rgba8Unorm, options);
+        STRICT.set(false);
+        canvas.set_page(&d, &q, &page, &nb, &store);
+        let s = highlighter(20.0);
+        canvas.add_strokes(&d, &q, ink.id, Point::ZERO, std::slice::from_ref(&s));
+        canvas.lift(&d, &q, &[(ink.id, Point::ZERO, s)]);
+        render_to_rgba(&d, &q, &mut canvas, &view)
+      };
+      let (lenient, strict) = (draw(false), draw(true));
+      let off = lenient.iter().zip(&strict).filter(|(a, b)| a != b).count();
+      assert_eq!(off, 0, "bytes that differ on paper {color:?}");
+    }
+  }
 }

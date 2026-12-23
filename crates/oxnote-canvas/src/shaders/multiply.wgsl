@@ -9,6 +9,7 @@ fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 // the factor for what is below: on white the same colour as blending the layer over it, and black stays black
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let c = textureLoad(layer, vec2<i32>(pos.xy), 0);
+  // the layer is one empty pixel on a page without highlighter ink
+  let c = textureLoad(layer, min(vec2<i32>(pos.xy), vec2<i32>(textureDimensions(layer)) - 1), 0);
   return vec4<f32>(mix(vec3<f32>(1.0), c.rgb, c.a), 1.0);
 }

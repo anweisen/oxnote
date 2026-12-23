@@ -6,6 +6,18 @@ use oxnote_core::{AssetStore, Block, BlockId, ImageContent, InkContent, PdfDocum
 const FRAMES: usize = 120;
 /// The fastest pass counts, as in `cases.rs`.
 const PASSES: usize = 5;
+/// `loaded` has a picture loaded on demand and pen ink only, `glass` a see-through picture on coloured paper.
+const PAGES: [&str; 9] = [
+  "plain",
+  "picture",
+  "pdf",
+  "ink",
+  "ink+picture",
+  "loaded",
+  "ink+loaded",
+  "glass",
+  "ink+glass",
+];
 
 struct Setup {
   name: &'static str,
@@ -21,15 +33,16 @@ fn setup(name: &'static str) -> Setup {
   let mut nb = Notebook::new("bench");
   let mut store = MemoryAssetStore::new();
   let mut page = match name {
-    "ink" | "ink+picture" => ink_page(LARGE_STROKES),
+    name if name.starts_with("ink") => ink_page(LARGE_STROKES),
     _ => ink_page(300),
   };
   let mut file = None;
-  let below = match name {
-    "picture" | "ink+picture" => {
-      let img = image::GrayImage::from_fn(1240, 1754, |x, y| {
+  let below = match name.trim_start_matches("ink+") {
+    kind @ ("picture" | "loaded" | "glass") => {
+      let img = image::GrayAlphaImage::from_fn(1240, 1754, |x, y| {
         let text = y % 37 < 15 && (150..1090).contains(&x) && (x / 7 + y / 5) % 3 > 0;
-        image::Luma([if text { 20 } else { 255 }])
+        let clear = kind == "glass" && !text;
+        image::LumaA([if text { 20 } else { 255 }, if clear { 90 } else { 255 }])
       });
       let mut png = std::io::Cursor::new(Vec::new());
       img.write_to(&mut png, image::ImageFormat::Png).expect("png");
@@ -60,7 +73,16 @@ fn setup(name: &'static str) -> Setup {
   if let Some(content) = below {
     page.blocks.insert(0, Block::new(Point::ZERO, content));
   }
-  let strokes = highlighter_rows(0);
+  if name.ends_with("glass") {
+    page.background = Some(oxnote_core::PageBackground {
+      color: Some(Color::rgb(200, 220, 240)),
+      lines: None,
+    });
+  }
+  let mut strokes = highlighter_rows(0);
+  if name.ends_with("loaded") {
+    strokes.iter_mut().for_each(|s| s.tool = InkTool::Pen);
+  }
   let ink = Block::new(
     Point::ZERO,
     BlockContent::Ink(InkContent {
@@ -80,14 +102,12 @@ fn setup(name: &'static str) -> Setup {
   }
 }
 
-/// `--drags [page [action]]`: page is `plain`, `picture`, `pdf`, `ink` or `ink+picture`, action the start of a name below
+/// `--drags [page [action]]`: a page of [`PAGES`], action the start of a name below
 pub(super) fn run(mut args: impl Iterator<Item = String>) {
   let only = args.next();
   let action = args.next().unwrap_or_default();
-  for name in ["plain", "picture", "pdf", "ink", "ink+picture"] {
-    if only.as_ref().is_none_or(|o| o == name) {
-      measure(&setup(name), &action);
-    }
+  for name in PAGES.into_iter().filter(|p| only.as_ref().is_none_or(|o| o == p)) {
+    measure(&setup(name), &action);
   }
 }
 
@@ -110,7 +130,11 @@ fn measure(s: &Setup, action: &str) {
     queue.submit([encoder.finish()]);
     wait();
   };
-  let mut canvas = Canvas::new(&device, &queue, FORMAT);
+  let options = oxnote_canvas::CanvasOptions {
+    async_images: s.name.ends_with("loaded"),
+    ..Default::default()
+  };
+  let mut canvas = Canvas::with_options(&device, &queue, FORMAT, options);
   canvas.set_page(&device, &queue, &s.page, &s.nb, &s.store);
   for zoom in [0.5, 1.0] {
     let mut start = View::new(SIZE, 1.25);
@@ -118,6 +142,11 @@ fn measure(s: &Setup, action: &str) {
     let settle = |canvas: &mut Canvas, view: &View| {
       for _ in 0..40 {
         canvas.render(&device, &queue, &target, view);
+        for r in canvas.take_image_requests() {
+          let bytes = oxnote_core::AssetSource::asset_bytes(&s.store, &r.key.hash).expect("picture");
+          let decoded = oxnote_canvas::decode_image(&bytes, r.key.max_side, r.srgb).expect("decoded");
+          canvas.set_image(r.key, decoded);
+        }
         for r in canvas.take_pdf_requests() {
           let request = oxnote_pdf::RenderRequest {
             scale: r.scale,

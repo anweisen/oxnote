@@ -312,7 +312,7 @@ impl Canvas {
     self.still_frames = 0;
     self.added.clear();
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
-    self.hide_lifted(device, queue, None);
+    self.hide_lifted(device, queue);
   }
 
   /// Drop the current page; `render` then only clears to the background.
@@ -348,6 +348,18 @@ impl Canvas {
   #[doc(hidden)]
   pub fn text_renderers(&self) -> usize {
     self.renderer.text_renderers()
+  }
+
+  /// Test hook: full-size textures kept for highlighter ink.
+  #[doc(hidden)]
+  pub fn highlighter_layers(&self) -> usize {
+    self.renderer.highlighter_layers()
+  }
+
+  /// Test hook: rectangles the last frame drew lifted highlighter ink in.
+  #[doc(hidden)]
+  pub fn lift_quads(&self) -> u32 {
+    self.renderer.lift_quads()
   }
 
   /// The area to load ahead in for `visible`: see [`Canvas::set_scroll_velocity`].
@@ -486,26 +498,15 @@ impl Canvas {
     self.lifted = strokes.iter().map(|(b, _, s)| (*b, s.id)).collect();
     self.lifted_strokes = strokes.to_vec();
     let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
-    let mut area = None;
-    for (block, origin, stroke) in strokes {
+    for (_, origin, stroke) in strokes {
       let out = if stroke.tool == InkTool::Highlighter {
         &mut highlighter
       } else {
         &mut ink
       };
-      let start = out.len();
       shape::expand_stroke(stroke, *origin, out);
-      let at = render::bounds(&out[start..]);
-      area = render::union(area, at);
-      // the page may have the block elsewhere
-      let there = self.scene.as_ref().and_then(|s| s.ink_origins.get(block));
-      if let (Some(there), Some(b)) = (there.filter(|p| *p != origin), at) {
-        let by = Point::new(there.x - origin.x, there.y - origin.y);
-        let moved = Rect::new(b.origin.x + by.x, b.origin.y + by.y, b.size.width, b.size.height);
-        area = render::union(area, Some(moved));
-      }
     }
-    self.hide_lifted(device, queue, area);
+    self.hide_lifted(device, queue);
     self.renderer.set_lifted(device, queue, &mut ink, &highlighter);
   }
 
@@ -570,8 +571,9 @@ impl Canvas {
     self.lifted.iter().all(|k| set.contains(k))
   }
 
-  /// Hides the lifted strokes in the uploaded page and among the added ones. They lie within `area` if there is one.
-  fn hide_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, area: Option<Rect>) {
+  /// Hides the lifted strokes in the uploaded page and among the added ones. What the canvas has of them may differ
+  /// from what is lifted: a page changed by a sync or an undo is still being prepared.
+  fn hide_lifted(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
     let Some(scene) = &mut self.scene else { return };
     if self.lifted.is_empty() {
       return;
@@ -582,11 +584,15 @@ impl Canvas {
       .filter_map(|k| scene.strokes.get(k).cloned())
       .collect();
     scene.hidden_strokes.extend(self.lifted.iter().copied());
+    let area = ranges.iter().fold(None, |a, r| render::union(a, r.bounds));
     self.renderer.hide(queue, &ranges, area);
-    let mut changed = false;
+    let (mut changed, mut area) = (false, None);
     for a in &mut self.added {
       let hidden = self.lifted.contains(&a.key);
-      changed |= a.hidden != hidden;
+      if a.hidden != hidden {
+        changed = true;
+        area = render::union(area, render::bounds(&a.shapes));
+      }
       a.hidden = hidden;
     }
     if changed {
