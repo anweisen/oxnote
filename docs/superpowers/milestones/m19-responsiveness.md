@@ -264,9 +264,10 @@ over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
   wall-clock check `latency_relative`, `latency_full` stays for timing on request) and `web/test/budgets.js`, run by `web/test/smoke.js`. Both also have
   lower bounds: a text that is never prepared, or an edit that is never drawn, fails.
 - **On-request time budgets:** `cargo run --release -p oxnote-canvas --example bench -- --matrix [--quick]
-  [--against <base bench>]` reports frame, input-to-present and background prepare time p50/p95/max per cell (about 40 s
-  with `--quick` on an Intel iGPU) and compares two builds interleaved, flagging only cells slower beyond the measured
-  spread; cells that only one build has are listed, and nothing to compare is an error. Replaces `--cases`.
+  [--against <base bench>]` reports per cell the longest frame, all frames, the time until the input shows and preparing
+  the page of a run, and p50/p95 of a frame (about 40 s with `--quick` on an Intel iGPU; since M19-9, before that
+  p50/p95/max of each time). It compares two builds interleaved, flagging only cells slower beyond the measured spread;
+  cells that only one build has are listed, and nothing to compare is an error. Replaces `--cases`.
 - **Found and fixed:** `Renderer::upload` recreated every ink buffer and tile whenever a page was prepared again (every
   text keystroke sent 12 to 24 MiB of coarse ink and 3.9 MiB of tiles: 83 ms per keystroke on the large mixed page). An
   ink buffer (`ink_buffer.rs`) now knows the fingerprint (`print.rs`) of what it holds: any write other than of exactly
@@ -322,23 +323,31 @@ What follows from it:
 - The whole page is prepared again, in the background, only for what an edit of one block cannot show exactly: ink that
   moves with its block or returns below other ink, content above strokes of the overlay, PDF pages, a picture of unknown
   size, very long text to shape at once.
-- A prepared page that arrives after later edits gets them again, as strokes already did.
+- A prepared page that arrives after later edits gets them again, as strokes already did. It is shown before the next one
+  is asked for, which starts the record of these edits anew.
 - An erased stroke that comes back unchanged goes back into its place in the page's buffers, at every level of detail.
-- What another device changed is told block by block too (`editor/news.rs`), as long as it is no ink and at most 16 blocks.
+- What another device changed is told block by block too (`editor/news.rs`), as long as it is no ink and at most 16
+  blocks. The stroke index of the eraser and lasso stays unless ink came, went or moved.
 
 **Part 1, blocks alone (2026-12-23).** Done. One key on the large ink page (Intel iGPU, 20,000 strokes) is one frame of
 3.5 ms from input to picture; before, 6.2 ms and a prepare of 250 ms. In the browser (800 long strokes, SwiftShader) the
 longest call of a key went from 81 to 5 ms, of the first stroke of a layer from 90 to 3 ms, of an undo from 68 to 6 ms.
-No single-block action of the budgets prepares the page or sends ink any more. `bench --against` calls `type click`,
+No single-block action of the budgets prepares the page or sends ink any more. `bench --against` called `type click`,
 `close` and `after ink` slower by their p50: before, they were a frame that showed nothing new and one that showed the
-text, and the p50 is the first of the two.
+text, and the p50 is the first of the two. It now compares whole runs of an action (longest frame, all frames, until the
+input shows, preparing), and percentiles of frames only where both builds draw as many.
+
+What still prepares the whole page for one edit: a key in a text box that holds ink, or in a paragraph of more than
+20,000 characters; and the cases above. A text box between two layers of ink looks past layers that draw nothing in
+between (empty ones, or with highlighter ink only) to know whether their ink is drawn at once.
 
 **Part 2, the upload of a page (2026-12-23).** Done. The buffers of a page are made at their full size, and what goes in
 them waits (`InkBuffer::later`): a frame first sends the ink it draws, so the picture is the finished one from the first
 frame on, and what is left of its budget (4 MiB, shared with the tiles) takes the rest along, the level on screen first.
 Ink that is hidden, erased or put back while it waits changes in the waiting copy too. A page opened at a zoom that
 shows all of it still sends the level it draws at once, but only that one. The large pages of the budgets sent 20 to
-23 MiB in the first frame, now no frame sends more than 4 MiB; five more frames follow on a page that is still.
+23 MiB in the first frame, now no frame sends more than 4 MiB while the view stays; five more frames follow. Zooming out
+in these frames sends the level it needs at once, up to 7.7 MiB at 12 %, about 1 ms.
 Test: `ink_sent_in_portions_never_shows`.
 
 **Part 3, the web's prepare in steps (2026-12-23).** Done. A page is laid out by `Layout` (`oxnote-canvas/src/layout.rs`),
@@ -348,8 +357,14 @@ while a frame is asked for) from a `MessageChannel`: input and frames come in be
 
 - The old page stays on screen until the new one is done. Edits of the page itself go on, and are done again on the
   prepared page, as on the desktop. Another page chosen meanwhile drops the one on its way.
-- Whatever needs the page that is being opened (a pointer down on it, scrolling, zooming, inserting a file) finishes it
-  at once: it cannot be answered sooner, and must not land on the page still on screen. An undo waits for it.
+- What the user does while a page is being opened is kept for it, in order and with the times of the pointer
+  (`Preparing::kept`), and done when it is there: strokes, clicks, keys, typed text, undo, scrolling, zooming, tools.
+  Nothing of it lays the page out at once, asks for a frame or lands on the page still on screen. Another page or
+  notebook opened meanwhile drops it, but for the tool and pen settings. Inserting a file and Save wait for the page.
+  Copy and cut find nothing to copy before it is there. Test: `inputDuringSwitch` in `web/test/budgets.js`.
+- A table is laid out in one step, and so are the culling runs and fingerprints of a level: 300 rows take 20 ms native.
+  On pages of 8,000 and 20,000 strokes with and without 400 text boxes at most one step takes longer than 11 ms, 20 to
+  27 ms when a buffer of the page grows.
 - Found on the way, on both hosts: opening a page left the editor's request to load it standing, so the first tool,
   stroke or key after every page switch prepared the page a second time.
 

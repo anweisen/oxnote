@@ -178,6 +178,32 @@ struct Preparing {
   again: bool,
   strokes: Vec<StrokeEvent>,
   blocks: Vec<BlockId>,
+  /// What the user did since a switch began, in order: done when the page is there, dropped with it if another one is
+  /// opened.
+  kept: Vec<Kept>,
+  /// A kept click opens a text box: keys go to it.
+  typing: bool,
+}
+
+/// Input for the page that is being opened.
+enum Kept {
+  /// Moves of the pointer, and when the last one came.
+  Moves(Vec<PointerAt>, f64),
+  /// Chosen in the toolbar: these stay when the rest is dropped.
+  Tool(Option<Tool>),
+  Settings(Settings),
+  Do(Box<dyn FnOnce(&mut Viewer)>),
+}
+
+/// A pointer as the page gives it ([`Viewer::pointer_down`]), in canvas pixels.
+#[derive(Clone, Copy)]
+struct PointerAt {
+  x: f32,
+  y: f32,
+  pressure: f32,
+  tilt: f32,
+  azimuth: f32,
+  t_ms: f64,
 }
 
 #[wasm_bindgen]
@@ -440,6 +466,20 @@ impl Viewer {
     if opened.editor.open_page(*id).is_err() {
       return;
     }
+    if let Some(dropped) = self.preparing.take() {
+      for kept in &dropped.kept {
+        let _ = match kept {
+          Kept::Tool(Some(t)) => opened.editor.set_tool(*t),
+          Kept::Settings(settings) => {
+            settings.apply(&mut opened.editor);
+            Ok(())
+          }
+          _ => Ok(()),
+        };
+      }
+      // the page asks again whether a text box is open
+      self.commands_ran |= !dropped.kept.is_empty();
+    }
     // it asks for what is done below
     opened.editor.take_delta();
     if std::mem::take(&mut self.dragging) {
@@ -453,6 +493,12 @@ impl Viewer {
   /// that input and frames come in between. Until then the page on screen stays.
   pub fn preparing(&self) -> bool {
     self.preparing.is_some()
+  }
+
+  /// Whether a page that was opened is not on screen yet: what the user does is kept for it, and no frame shows it
+  /// before.
+  pub fn opening(&self) -> bool {
+    self.preparing.as_ref().is_some_and(|p| p.switch)
   }
 
   /// Lays out more of the page for about `ms`; true once it is on the canvas, to be drawn with the next frame.
@@ -493,7 +539,6 @@ impl Viewer {
   /// `hand`, `pen`, `pencil`, `marker`, `eraser`, `lasso`, `text`; anything else is the hand (mouse and fingers pan, the pen
   /// keeps writing with the last other tool, the pen tool after the text tool).
   pub fn set_tool(&mut self, name: &str) {
-    self.flush_commands(None);
     let tool = match name {
       "pen" => Some(Tool::Pen),
       "pencil" => Some(Tool::Pencil),
@@ -504,18 +549,12 @@ impl Viewer {
       _ => None,
     };
     self.tool = tool;
-    if self.editable() {
-      match tool {
-        Some(t) => self.edit(|e| {
-          e.set_tool(t)?;
-          match t {
-            Tool::Eraser | Tool::Lasso => e.prepare_hits(),
-            _ => Ok(()),
-          }
-        }),
-        // the hand closes an open text box, as every tool but the text tool does
-        None => self.edit(|e| e.text_blur()),
+    match &mut self.preparing {
+      Some(p) if p.switch => {
+        p.typing &= tool == Some(Tool::Text);
+        p.kept.push(Kept::Tool(tool));
       }
+      _ => self.use_tool(tool),
     }
   }
 
@@ -545,31 +584,19 @@ impl Viewer {
   /// negative for none), tilt and azimuth in radians (NaN for none), `t_ms` from `performance.now()`.
   #[allow(clippy::too_many_arguments)]
   pub fn pointer_down(&mut self, kind: &str, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
-    self.flush_commands(None);
-    self.finish_switch();
-    let kind = pointer_kind(kind);
-    if self.refuse_paused() {
-      return;
+    let at = PointerAt {
+      x,
+      y,
+      pressure,
+      tilt,
+      azimuth,
+      t_ms,
+    };
+    let (kind, tool, now) = (pointer_kind(kind), self.tool, now_ms());
+    let types = tool == Some(Tool::Text) && kind != PointerKind::Eraser && self.editable();
+    if !self.keep(Some(types), move |v| v.press(kind, tool, at, now)) {
+      self.press(kind, tool, at, now);
     }
-    let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
-    self.sampled = now_ms();
-    // browsers on Windows round pen positions to whole pixels
-    let pixel = 1.0 / self.view.px_per_pt();
-    if let Some(o) = &mut self.opened {
-      o.editor.set_pen_pixel(Some(pixel));
-    }
-    if self.tool == Some(Tool::Text) && kind != PointerKind::Eraser {
-      self.text_down(Point::new(s.x, s.y));
-      return;
-    }
-    let hand = self.tool.is_none();
-    self.edit(|e| {
-      // with the hand only the pen gets here: it writes with the editor's tool, the pen tool after the text tool
-      if hand && e.tool() != e.pen_tool() {
-        e.set_tool(e.pen_tool())?;
-      }
-      e.pointer_down(kind, s)
-    });
   }
 
   /// How long until a stroke held still from now on snaps to a shape (ms), `undefined` while there is none to wait
@@ -597,14 +624,33 @@ impl Viewer {
 
   /// One pointer move; coalesced samples come as separate calls in order.
   pub fn pointer_move(&mut self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) {
-    let s = self.sample(x, y, pressure, tilt, azimuth, t_ms);
-    self.sampled = now_ms();
-    self.edit(|e| e.pointer_move(&[s]));
+    let at = PointerAt {
+      x,
+      y,
+      pressure,
+      tilt,
+      azimuth,
+      t_ms,
+    };
+    let now = now_ms();
+    let Some(p) = self.preparing.as_mut().filter(|p| p.switch) else {
+      return self.moves(&[at], now);
+    };
+    match p.kept.last_mut() {
+      Some(Kept::Moves(moves, last)) => {
+        moves.push(at);
+        *last = now;
+      }
+      _ => p.kept.push(Kept::Moves(vec![at], now)),
+    }
   }
 
   /// The pointer lifted at `t_ms` (`PointerEvent.timeStamp`, NaN if unknown); a touch stroke counts from then when a
   /// pen arrives.
   pub fn pointer_up(&mut self, t_ms: f64) {
+    if self.keep(None, move |v| v.pointer_up(t_ms)) {
+      return;
+    }
     match t_ms.is_finite() && t_ms >= 0.0 {
       true => self.edit(|e| e.pointer_up_at(t_ms as u32)),
       false => self.edit(|e| e.pointer_up()),
@@ -613,11 +659,17 @@ impl Viewer {
 
   /// Drops the stroke in progress (the browser cancelled the pointer).
   pub fn pointer_cancel(&mut self) {
+    if self.keep(None, |v| v.pointer_cancel()) {
+      return;
+    }
     self.edit(|e| e.pointer_cancel());
   }
 
   /// Drops the touch gesture in progress as if it never happened (a palm).
   fn palm_cancel(&mut self) {
+    if self.keep(None, |v| v.palm_cancel()) {
+      return;
+    }
     self.edit(|e| e.palm_cancel());
   }
 
@@ -691,8 +743,11 @@ impl Viewer {
       return;
     };
     change(Presets::of(tool), self.settings.tool_mut(tool));
-    if let Some(o) = &mut self.opened {
-      self.settings.apply(&mut o.editor);
+    let settings = self.settings;
+    if let Some(p) = self.preparing.as_mut().filter(|p| p.switch) {
+      p.kept.push(Kept::Settings(settings));
+    } else if let Some(o) = &mut self.opened {
+      settings.apply(&mut o.editor);
     }
   }
 
@@ -703,6 +758,9 @@ impl Viewer {
   /// An action of the user's own: finger strokes before it are not a palm. The page calls it for any press or key
   /// outside the drawing stage (toolbar, page list, panels).
   pub fn keep_touch_strokes(&mut self) {
+    if self.keep(None, |v| v.keep_touch_strokes()) {
+      return;
+    }
     if let Some(o) = &mut self.opened {
       o.editor.keep_touch_strokes();
     }
@@ -763,7 +821,10 @@ impl Viewer {
       self.palm_cancel();
     }
     if let Some(since) = palm.retract_since {
-      self.edit(|e| e.retract_touch(since).map(drop));
+      let retract = move |v: &mut Viewer| v.edit(|e| e.retract_touch(since).map(drop));
+      if !self.keep(None, retract) {
+        retract(self);
+      }
     }
     palm
   }
@@ -792,7 +853,6 @@ impl Viewer {
     width: f32,
     height: f32,
   ) -> String {
-    self.finish_switch();
     let device = match pointer_type {
       "pen" => Device::Pen,
       "touch" => Device::Touch,
@@ -831,13 +891,19 @@ impl Viewer {
   pub fn route_move(&mut self, id: u32, x: f32, y: f32, t_ms: f64) -> String {
     let route = self.router.moved(id, (x, y));
     if let Route::View { dx, dy, factor, at } = route {
-      if self.mouse_pan == Some(id) {
-        self.nav.pan(&mut self.view, dx, dy);
-      } else if factor == 1.0 {
-        self.nav.touch_pan(&mut self.view, dx, dy, t_ms);
-      } else {
-        self.nav.pan(&mut self.view, dx, dy);
-        self.nav.zoom_by(&mut self.view, factor, Point::new(at.0, at.1));
+      let mouse = self.mouse_pan == Some(id);
+      let drag = move |v: &mut Viewer| {
+        if mouse {
+          v.nav.pan(&mut v.view, dx, dy);
+        } else if factor == 1.0 {
+          v.nav.touch_pan(&mut v.view, dx, dy, t_ms);
+        } else {
+          v.nav.pan(&mut v.view, dx, dy);
+          v.nav.zoom_by(&mut v.view, factor, Point::new(at.0, at.1));
+        }
+      };
+      if !self.keep(None, drag) {
+        drag(self);
       }
     }
     route_name(route).into()
@@ -850,7 +916,7 @@ impl Viewer {
       self.mouse_pan = None;
     }
     let route = self.router.up(id);
-    if route == Route::Release {
+    if route == Route::Release && !self.keep(None, move |v| v.nav.release(t_ms)) {
       self.nav.release(t_ms);
     }
     route_name(route).into()
@@ -876,17 +942,28 @@ impl Viewer {
     if self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
       return false;
     }
-    self.finish_switch();
+    let kept = self.keep(None, move |v| {
+      v.wheel(dx, dy, delta_mode, ctrl, shift, pinch, x, y, ticks);
+    });
+    if kept {
+      return false;
+    }
     self.wheel_view(dx, dy, delta_mode, ctrl, shift, pinch, Point::new(x, y), ticks)
   }
 
   /// Stops a wheel glide or fling where the view is now; a zoom animation goes on (a key).
   pub fn stop_scroll(&mut self) {
+    if self.keep(None, |v| v.stop_scroll()) {
+      return;
+    }
     self.nav.stop_scroll();
   }
 
   /// Stops a glide, fling or zoom animation where the view is now (any pointer going down).
   pub fn stop_motion(&mut self) {
+    if self.keep(None, |v| v.stop_motion()) {
+      return;
+    }
     self.nav.stop();
   }
 
@@ -907,6 +984,9 @@ impl Viewer {
   }
 
   pub fn undo(&mut self) {
+    if self.keep(Some(false), |v| v.undo()) {
+      return;
+    }
     self.flush_commands(None);
     if self.refuse_paused() {
       return;
@@ -915,6 +995,9 @@ impl Viewer {
   }
 
   pub fn redo(&mut self) {
+    if self.keep(Some(false), |v| v.redo()) {
+      return;
+    }
     self.flush_commands(None);
     if self.refuse_paused() {
       return;
@@ -923,6 +1006,9 @@ impl Viewer {
   }
 
   pub fn delete_selection(&mut self) {
+    if self.keep(None, |v| v.delete_selection()) {
+      return;
+    }
     self.flush_commands(None);
     if self.refuse_paused() {
       return;
@@ -933,6 +1019,11 @@ impl Viewer {
   /// Queues an undo step for the next animation frame, coalesced with any other repeats.
   /// Whether it needs that frame.
   pub fn queue_undo(&mut self, repeat: bool) -> bool {
+    if self.keep(Some(false), move |v| {
+      v.queue_undo(repeat);
+    }) {
+      return false;
+    }
     let opened = self.opened.as_ref();
     opened.is_some_and(|o| self.commands.push_undo_for(repeat, &o.editor))
   }
@@ -940,12 +1031,20 @@ impl Viewer {
   /// Queues a redo step for the next animation frame, coalesced with any other repeats.
   /// Whether it needs that frame.
   pub fn queue_redo(&mut self, repeat: bool) -> bool {
+    if self.keep(Some(false), move |v| {
+      v.queue_redo(repeat);
+    }) {
+      return false;
+    }
     let opened = self.opened.as_ref();
     opened.is_some_and(|o| self.commands.push_redo_for(repeat, &o.editor))
   }
 
   /// Queues deleting the selection for the next animation frame.
   pub fn queue_delete_selection(&mut self, repeat: bool) {
+    if self.keep(None, move |v| v.queue_delete_selection(repeat)) {
+      return;
+    }
     self.commands.push_delete_selection(repeat);
   }
 
@@ -957,6 +1056,12 @@ impl Viewer {
     let Some(k) = text_key(key, ctrl, shift) else {
       return false;
     };
+    if self.opening() {
+      let key = key.to_owned();
+      return self.keep(Some(k != TextKey::Blur), move |v| {
+        v.queue_text_key(&key, ctrl, shift, repeat);
+      });
+    }
     match k {
       TextKey::Enter => self.commands.push_text_enter(repeat),
       TextKey::Backspace => self.commands.push_text_backspace(repeat),
@@ -981,18 +1086,31 @@ impl Viewer {
   /// Queues typed characters for the open text box until the next animation frame.
   pub fn queue_text_input(&mut self, s: &str, repeat: bool) {
     let s: String = s.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
-    if !s.is_empty() && self.editing_text() {
-      self.commands.push_text_insert(&s, repeat);
+    if s.is_empty() || !self.editing_text() {
+      return;
     }
+    if self.opening() {
+      self.keep(None, move |v| v.queue_text_input(&s, repeat));
+      return;
+    }
+    self.commands.push_text_insert(&s, repeat);
   }
 
   /// Queues a Fit width zoom for the next animation frame.
   pub fn queue_fit_width(&mut self) {
+    if self.keep(None, |v| v.queue_fit_width()) {
+      return;
+    }
     self.commands.push_fit_width();
   }
 
   /// Drops pending key-repeat backlog when `key` (`KeyboardEvent.key`) is released.
   pub fn cancel_key_repeats(&mut self, key: &str) {
+    if self.opening() {
+      let key = key.to_owned();
+      self.keep(None, move |v| v.cancel_key_repeats(&key));
+      return;
+    }
     match key.to_ascii_lowercase().as_str() {
       "z" => {
         self.commands.cancel_repeats(KeyGroup::Undo);
@@ -1017,6 +1135,9 @@ impl Viewer {
 
   /// Drops all pending key-repeat backlog (window blur).
   pub fn cancel_all_key_repeats(&mut self) {
+    if self.keep(None, |v| v.cancel_all_key_repeats()) {
+      return;
+    }
     self.commands.cancel_all_repeats();
   }
 
@@ -1046,6 +1167,9 @@ impl Viewer {
 
   /// Whether a text box is open (the page then sends keys and typed text to `text_key` and `text_input`).
   pub fn editing_text(&self) -> bool {
+    if let Some(p) = self.preparing.as_ref().filter(|p| p.switch) {
+      return p.typing;
+    }
     self.opened.as_ref().is_some_and(|o| o.editor.text_caret().is_some()) && !self.commands.closes_text_box()
   }
 
@@ -1057,6 +1181,12 @@ impl Viewer {
     let Some(k) = text_key(key, ctrl, shift) else {
       return false;
     };
+    if self.opening() {
+      let key = key.to_owned();
+      return self.keep(Some(k != TextKey::Blur), move |v| {
+        v.text_key(&key, ctrl, shift);
+      });
+    }
     let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
     if writes && self.refuse_paused() {
       return true;
@@ -1076,6 +1206,11 @@ impl Viewer {
 
   /// Typed or IME-committed text for the open text box.
   pub fn text_input(&mut self, s: &str) {
+    if self.opening() {
+      let s = s.to_owned();
+      self.keep(None, move |v| v.text_input(&s));
+      return;
+    }
     let s: String = s.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
     if !s.is_empty() && self.editing_text() && !self.refuse_paused() {
       self.edit(|e| e.text_insert(&s));
@@ -1103,6 +1238,11 @@ impl Viewer {
   }
 
   pub fn text_paste(&mut self, s: &str) {
+    if self.opening() {
+      let s = s.to_owned();
+      self.keep(None, move |v| v.text_paste(&s));
+      return;
+    }
     self.flush_commands(None);
     let s = s.replace("\r\n", "\n").replace('\r', "\n");
     if !s.is_empty() && self.editing_text() && !self.refuse_paused() {
@@ -1112,6 +1252,9 @@ impl Viewer {
 
   /// Closes the open text box, writing what was typed (Save does this first).
   pub fn text_blur(&mut self) {
+    if self.keep(Some(false), |v| v.text_blur()) {
+      return;
+    }
     self.flush_commands(None);
     if self.editing_text() {
       self.edit(|e| e.text_blur());
@@ -1158,17 +1301,23 @@ impl Viewer {
   }
 
   pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
-    self.finish_switch();
+    if self.keep(None, move |v| v.pan(dx_px, dy_px)) {
+      return;
+    }
     self.nav.pan(&mut self.view, dx_px, dy_px);
   }
 
   pub fn zoom_at(&mut self, factor: f32, x_px: f32, y_px: f32) {
-    self.finish_switch();
+    if self.keep(None, move |v| v.zoom_at(factor, x_px, y_px)) {
+      return;
+    }
     self.nav.zoom_by(&mut self.view, factor, Point::new(x_px, y_px));
   }
 
   pub fn fit_width(&mut self) {
-    self.finish_switch();
+    if self.keep(None, |v| v.fit_width()) {
+      return;
+    }
     self.nav.stop();
     if let Some(b) = self.bounds {
       self.view.fit_width(b, FIT_MARGIN_PT);
@@ -1320,13 +1469,88 @@ impl Viewer {
     true
   }
 
-  fn sample(&self, x: f32, y: f32, pressure: f32, tilt: f32, azimuth: f32, t_ms: f64) -> Sample {
-    let p = self.view.to_page(Point::new(x, y));
-    let mut s = Sample::new(p.x, p.y, t_ms as u32);
-    s.pressure = (pressure >= 0.0).then_some(pressure.min(1.0));
-    s.tilt = tilt.is_finite().then_some(tilt);
-    s.azimuth = azimuth.is_finite().then_some(azimuth);
+  fn sample(&self, at: &PointerAt) -> Sample {
+    let p = self.view.to_page(Point::new(at.x, at.y));
+    let mut s = Sample::new(p.x, p.y, at.t_ms as u32);
+    s.pressure = (at.pressure >= 0.0).then_some(at.pressure.min(1.0));
+    s.tilt = at.tilt.is_finite().then_some(at.tilt);
+    s.azimuth = at.azimuth.is_finite().then_some(at.azimuth);
     s
+  }
+
+  /// Keeps what the user does for the page that is being opened; false: there is none, it is to be done now. `types`:
+  /// whether a text box is open after it, `None` for as before.
+  fn keep(&mut self, types: Option<bool>, f: impl FnOnce(&mut Viewer) + 'static) -> bool {
+    let Some(p) = self.preparing.as_mut().filter(|p| p.switch) else {
+      return false;
+    };
+    p.typing = types.unwrap_or(p.typing);
+    p.kept.push(Kept::Do(Box::new(f)));
+    true
+  }
+
+  fn do_kept(&mut self, kept: Kept) {
+    match kept {
+      Kept::Moves(moves, last) => self.moves(&moves, last),
+      Kept::Tool(tool) => self.use_tool(tool),
+      Kept::Settings(settings) => {
+        if let Some(o) = &mut self.opened {
+          settings.apply(&mut o.editor);
+        }
+      }
+      Kept::Do(f) => f(self),
+    }
+  }
+
+  /// A pointer goes down with `tool` selected, `None` for the hand; it came at `now`.
+  fn press(&mut self, kind: PointerKind, tool: Option<Tool>, at: PointerAt, now: f64) {
+    self.flush_commands(None);
+    if self.refuse_paused() {
+      return;
+    }
+    let s = self.sample(&at);
+    self.sampled = now;
+    // browsers on Windows round pen positions to whole pixels
+    let pixel = 1.0 / self.view.px_per_pt();
+    if let Some(o) = &mut self.opened {
+      o.editor.set_pen_pixel(Some(pixel));
+    }
+    if tool == Some(Tool::Text) && kind != PointerKind::Eraser {
+      self.text_down(Point::new(s.x, s.y));
+      return;
+    }
+    let hand = tool.is_none();
+    self.edit(|e| {
+      // with the hand only the pen gets here: it writes with the editor's tool, the pen tool after the text tool
+      if hand && e.tool() != e.pen_tool() {
+        e.set_tool(e.pen_tool())?;
+      }
+      e.pointer_down(kind, s)
+    });
+  }
+
+  /// The pointer moved on, the last time at `now`.
+  fn moves(&mut self, moves: &[PointerAt], now: f64) {
+    let samples: Vec<_> = moves.iter().map(|at| self.sample(at)).collect();
+    self.sampled = now;
+    self.edit(|e| e.pointer_move(&samples));
+  }
+
+  fn use_tool(&mut self, tool: Option<Tool>) {
+    self.flush_commands(None);
+    if self.editable() {
+      match tool {
+        Some(t) => self.edit(|e| {
+          e.set_tool(t)?;
+          match t {
+            Tool::Eraser | Tool::Lasso => e.prepare_hits(),
+            _ => Ok(()),
+          }
+        }),
+        // the hand closes an open text box, as every tool but the text tool does
+        None => self.edit(|e| e.text_blur()),
+      }
+    }
   }
 
   /// The content bounds as the canvas has them now; scrolling stops at them from now on.
@@ -1361,13 +1585,15 @@ impl Viewer {
       again: false,
       strokes: Vec::new(),
       blocks: Vec::new(),
+      kept: Vec::new(),
+      typing: false,
     });
     self.prepare_some(PREPARE_FIRST_MS - (now_ms() - start));
   }
 
-  /// Shows the page that was opened now: what the user does on it needs it, and it could not be answered sooner.
+  /// Shows the page that was opened now, for what cannot be kept until it is there.
   fn finish_switch(&mut self) {
-    while self.preparing.as_ref().is_some_and(|p| p.switch) {
+    while self.opening() {
       self.prepare_some(f64::INFINITY);
     }
   }
@@ -1400,6 +1626,11 @@ impl Viewer {
     self.show_wet();
     if again {
       self.start_prepare(false);
+    }
+    // the page updates its toolbar and focus
+    self.commands_ran |= !p.kept.is_empty();
+    for kept in p.kept {
+      self.do_kept(kept);
     }
   }
 
@@ -1600,7 +1831,7 @@ impl Viewer {
       .into_iter()
       .map(|(block, origin, stroke)| StrokeEvent::Add(block, origin, stroke));
     let events: Vec<_> = removed.chain(added).collect();
-    let on_screen = self.preparing.as_ref().is_none_or(|p| !p.switch);
+    let on_screen = !self.opening();
     let mut prepare = delta.reload;
     if on_screen {
       self
@@ -1628,7 +1859,7 @@ impl Viewer {
 
   /// The overlay on top of the page: the stroke in progress, lasso, selection frame and the text caret.
   fn show_wet(&mut self) {
-    if self.preparing.as_ref().is_some_and(|p| p.switch) {
+    if self.opening() {
       return;
     }
     let Some(opened) = &mut self.opened else { return };

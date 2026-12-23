@@ -47,11 +47,16 @@ const PREPARE_MS = 8;
 const PREPARE_BESIDE_FRAMES_MS = 4;
 const steps = new MessageChannel();
 let stepping = false;
+// who waits for the page that is being opened
+const arrivals = [];
 steps.port1.onmessage = () => {
   stepping = false;
   if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
+  if (!viewer.opening()) for (const go of arrivals.splice(0)) go();
   prepareMore();
 };
+
+const pageHere = () => viewer.opening() && new Promise((go) => arrivals.push(go));
 
 function prepareMore() {
   if (stepping || !viewer.preparing()) return;
@@ -70,6 +75,11 @@ function redraw() {
     pending = false;
     draw(performance.now() - asked);
   });
+}
+
+// after input: the viewer keeps it while a page is being opened, a frame would show nothing of it and only hold it up
+function redrawInput() {
+  if (!viewer.opening()) redraw();
 }
 
 // the selected tool's cursor, hidden exactly while the frame on screen shows the hovering tip instead
@@ -388,9 +398,16 @@ const insertable = /\.(png|jpe?g|gif|bmp|tiff?|webp|pdf)$/i;
 // places images and PDFs on the open page of an editable notebook
 async function insert(files) {
   if (!viewer?.editable() || paused()) return;
+  const [notebook, page] = [opens, selected];
   for (const file of files) {
     try {
-      viewer.insert_file(file.name, new Uint8Array(await file.arrayBuffer()));
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      await pageHere();
+      if (notebook !== opens || page !== selected) {
+        status(`${file.name} not inserted: another page was opened`);
+        break;
+      }
+      viewer.insert_file(file.name, bytes);
       status(`inserted ${file.name}`);
     } catch (e) {
       status(String(e));
@@ -548,7 +565,7 @@ function afterEdit(requestDraw = true) {
     }, 100);
   }
   awaitHold();
-  if (requestDraw) redraw();
+  if (requestDraw) redrawInput();
 }
 
 // a stroke held still snaps to a shape, also when the pointer sends nothing; one timer, which looks again when due and
@@ -569,19 +586,19 @@ function shortcut(e) {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   if (mod && key === "z") {
-    if (e.shiftKey ? viewer.queue_redo(e.repeat) : viewer.queue_undo(e.repeat)) redraw();
+    if (e.shiftKey ? viewer.queue_redo(e.repeat) : viewer.queue_undo(e.repeat)) redrawInput();
     e.preventDefault();
     return true;
   }
   if (mod && key === "y") {
-    if (viewer.queue_redo(e.repeat)) redraw();
+    if (viewer.queue_redo(e.repeat)) redrawInput();
     e.preventDefault();
     return true;
   }
   if (mod && key === "0") {
     viewer.queue_fit_width();
     e.preventDefault();
-    redraw();
+    redrawInput();
     return true;
   }
   if (mod && key === "s") {
@@ -599,7 +616,7 @@ function textKey(e) {
   if (!viewer || e.isComposing || shortcut(e)) return;
   if (viewer.queue_text_key(e.key, e.ctrlKey || e.metaKey, e.shiftKey, e.repeat)) {
     e.preventDefault();
-    redraw();
+    redrawInput();
   }
 }
 
@@ -612,7 +629,7 @@ function textInput() {
     text.value = "";
     if (s) {
       viewer.queue_text_input(s, repeat);
-      redraw();
+      redrawInput();
     }
   };
   text.addEventListener("keydown", textKey);
@@ -661,6 +678,9 @@ async function fromDirectory(dir, prefix = `${dir.name}/`) {
 // writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker
 async function save() {
   if (!viewer || !folder) return;
+  const before = opens;
+  await pageHere();
+  if (opens !== before) return;
   // what was typed into an open text box goes into the log first
   viewer.text_blur();
   const paths = viewer.changed_files();
@@ -832,7 +852,7 @@ function input() {
     }
     const [x, y] = sample(e);
     const route = viewer.route_move(e.pointerId, x, y, e.timeStamp);
-    if (route === "view") redraw();
+    if (route === "view") redrawInput();
     if (route !== "pointer" || e.pointerId !== active?.id || !inking) return;
     for (const c of e.getCoalescedEvents?.() ?? [e]) viewer.pointer_move(...sample(c));
     afterEdit();
@@ -850,7 +870,7 @@ function input() {
     const route = viewer?.route_up(e.pointerId, e.timeStamp);
     if (route === "release") {
       // only a lifted finger flings, a cancelled one (the browser took the gesture) stops
-      if (e.type === "pointerup") redraw();
+      if (e.type === "pointerup") redrawInput();
       else viewer.stop_motion();
     }
     if (route === "pointer" && e.pointerId === active?.id) end(e.type === "pointercancel", e.timeStamp);
@@ -936,7 +956,7 @@ function input() {
     if (e.key === "Delete" || e.key === "Backspace") {
       viewer.queue_delete_selection(e.repeat);
       e.preventDefault();
-      redraw();
+      redrawInput();
     }
   });
   window.addEventListener("keyup", (e) => viewer?.cancel_key_repeats(e.key));
@@ -944,7 +964,7 @@ function input() {
   $("pick-files").onchange = (e) => open(fromInput(e.target));
   $("fit").onclick = () => {
     viewer?.fit_width();
-    redraw();
+    redrawInput();
   };
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => {
@@ -984,6 +1004,7 @@ async function main() {
     pdfMode: () => (worker ? "worker" : "inline"),
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
+    framePending: () => pending,
     // no frame asked for, no page being laid out, no typed text to be written, no tile or asset under way
     quiet: () => !pending && !tickTimer && !viewer.preparing() && workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,

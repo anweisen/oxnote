@@ -238,8 +238,8 @@ async function hostBudgets(page, check, cdp) {
   }
 }
 
-// a page that takes long to lay out is laid out in tasks (M19-9): what the user does in between is not lost, comes first,
-// and never lands on the page that is still on screen
+// a page that takes long to lay out is laid out in tasks (M19-9): what the user does in between is not lost, comes
+// first, and never lands on the page that is still on screen
 async function preparedInSteps(page, check, picture) {
   const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
   const indexes = [];
@@ -256,17 +256,13 @@ async function preparedInSteps(page, check, picture) {
       step: of(() => v.prepare_some(0)),
       other: of(() => v.show_page(small)),
       again: of(() => v.show_page(large)),
-      key: of(() => v.queue_undo(false)),
-      scrolled: of(() => v.wheel(0, 50, 0, false, false, false, 100, 100, 0)),
     };
-    out.at = JSON.parse(v.view_state()).y;
     return out;
   }, indexes);
   check(
-    `${c.opened} ${c.step} ${c.other} ${c.again} ${c.key}` === "true,0 true,0 false,1 true,1 true,1",
+    `${c.opened} ${c.step} ${c.other} ${c.again}` === "true,0 true,0 false,1 true,1",
     `a large page is laid out in steps, and another one asked for takes its place: ${JSON.stringify(c)}`,
   );
-  check(`${c.scrolled}` === "false,2" && c.at > 0, `scrolling a page that is being opened shows it: ${JSON.stringify(c)}`);
 
   await row("Budget small").click();
   await row("Budget steps").click();
@@ -305,4 +301,158 @@ async function preparedInSteps(page, check, picture) {
   check(written === fresh, "what was erased meanwhile is gone as on the page opened anew");
 }
 
-module.exports = { budgetPages, hostBudgets, preparedInSteps };
+// what the user does while a page is being opened (M19-9): nothing of it lays the page out at once or draws a frame,
+// and when the page is there it looks as if it was done then
+async function inputDuringSwitch(page, check) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  const box = await page.locator("#canvas").boundingBox();
+  const shot = async () => {
+    await quiet(page);
+    return (await page.screenshot({ clip: { x: box.x, y: box.y, width: 700, height: 600 } })).toString("base64");
+  };
+  const open = async (name) => {
+    await row("Budget large").click();
+    await quiet(page);
+    await row(name).click();
+    return shot();
+  };
+  await page.evaluate(() => {
+    const stage = document.getElementById("stage");
+    // the pointers below are made up, the browser cannot capture them
+    stage.setPointerCapture = () => {};
+    const v = window.oxnote.viewer();
+    const canvas = document.getElementById("canvas");
+    const r = canvas.getBoundingClientRect();
+    let t = 0;
+    const pointer = (type, x, y, buttons = 1) => {
+      const at = { clientX: r.left + x, clientY: r.top + y, buttons, button: type === "pointermove" ? -1 : 0 };
+      const e = new PointerEvent(type, { ...at, pointerId: 77, pointerType: "mouse", bubbles: true, cancelable: true });
+      Object.defineProperty(e, "timeStamp", { value: (t += 8) });
+      // a made-up event lists no samples
+      e.getCoalescedEvents = () => [e];
+      canvas.dispatchEvent(e);
+    };
+    const stroke = (y, up = true) => {
+      pointer("pointerdown", 60, y);
+      for (let i = 1; i < 20; i++) pointer("pointermove", 60 + i * 12, y + (i % 3) * 5);
+      if (up) pointer("pointerup", 300, y, 0);
+    };
+    const key = (key, ctrlKey = false) =>
+      (document.activeElement ?? document.body).dispatchEvent(
+        new KeyboardEvent("keydown", { key, ctrlKey, bubbles: true, cancelable: true }),
+      );
+    const type = (s) => {
+      const el = document.activeElement;
+      if (el?.id !== "text-input") return;
+      el.value = s;
+      el.dispatchEvent(new InputEvent("input", { data: s, bubbles: true }));
+    };
+    const wheel = (deltaY) =>
+      canvas.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true, cancelable: true }));
+    // each keeps the order: the undo takes back the stroke before it, what follows the wheel lands lower on the page
+    window.__acts = {
+      hover: () => pointer("pointermove", 200, 200, 0),
+      "pen tool": () => window.oxnote.setTool("pen"),
+      stroke: () => stroke(60),
+      undo: () => key("z", true),
+      "second stroke": () => stroke(100),
+      wheel: () => wheel(50),
+      "third stroke": () => stroke(130),
+      "text tool": () => window.oxnote.setTool("text"),
+      click: () => {
+        pointer("pointerdown", 400, 60);
+        pointer("pointerup", 400, 60, 0);
+      },
+      typing: () => type("kept"),
+      enter: () => key("Enter"),
+      "more typing": () => type("in order"),
+      escape: () => key("Escape"),
+      marker: () => window.oxnote.setTool("marker"),
+      "open stroke": () => stroke(180, false),
+    };
+    // the rest of the open stroke, and nothing under the pointer
+    window.__finish = () => {
+      pointer("pointermove", 330, 220);
+      pointer("pointerup", 330, 220, 0);
+      window.oxnote.setTool("hand");
+    };
+    window.__run = () => {
+      const out = [];
+      for (const [name, act] of Object.entries(window.__acts)) {
+        const before = [v.prepares(), window.__frames];
+        const start = performance.now();
+        act();
+        const ms = performance.now() - start;
+        const [prepares, frames] = [v.prepares() - before[0], window.__frames - before[1]];
+        out.push({ name, ms, opening: v.opening(), prepares, frames });
+      }
+      return out;
+    };
+  });
+  const undoTo = async (wanted) => {
+    // the wheel is not undone
+    await page.evaluate(() => window.oxnote.viewer().pan(0, 50));
+    let now = await shot();
+    for (let i = 0; i < 12 && now !== wanted; i++) {
+      await page.keyboard.press("Control+z");
+      now = await shot();
+    }
+    return now === wanted;
+  };
+  const saved = () =>
+    page.evaluate(() => {
+      const v = window.oxnote.viewer();
+      return v.changed_files().reduce((n, f) => n + v.file_bytes(f).length, 0);
+    });
+  const small = await open("Budget small");
+  const clean = await open("Budget steps");
+
+  await row("Budget small").click();
+  await quiet(page);
+  const index = Number(await row("Budget steps").getAttribute("data-page"));
+  const [acts, asked] = await page.evaluate(async (index) => {
+    document.querySelector(`#tree .page[data-page="${index}"]`).click();
+    const v = window.oxnote.viewer();
+    // the frame that the switch asked for
+    while (window.oxnote.framePending()) await new Promise(requestAnimationFrame);
+    const acts = window.__run();
+    const asked = window.oxnote.framePending();
+    while (v.opening()) await new Promise((go) => setTimeout(go));
+    window.__finish();
+    return [acts, asked];
+  }, index);
+  const bad = acts.filter((a) => !a.opening || a.prepares + a.frames > 0);
+  const slowest = acts.reduce((a, b) => (b.ms > a.ms ? b : a));
+  check(
+    bad.length === 0 && !asked,
+    `web budget (Budget steps, input during a switch): prepares 0, frames 0, longest ${slowest.ms.toFixed(1)} ms ` +
+      `(${slowest.name})${bad.map((a) => `; ${JSON.stringify(a)}`).join("")}${asked ? "; a frame asked for" : ""}`,
+  );
+  const kept = await shot();
+  check(kept !== clean && (await undoTo(clean)), "what was done during a switch can be undone on the new page");
+  check((await open("Budget small")) === small, "nothing of it is on the page before");
+  check((await open("Budget steps")) === clean, "the page is as before");
+  await page.evaluate(() => (window.__run(), window.__finish()));
+  const live = await shot();
+  check(kept === live, "input during a switch gives the same page as after it");
+  await undoTo(clean);
+
+  await row("Budget small").click();
+  await quiet(page);
+  const bytes = await saved();
+  await row("Budget steps").click();
+  const opening = await page.evaluate((index) => {
+    document.querySelector(`#tree .page[data-page="${index}"]`).click();
+    window.__run();
+    const opening = window.oxnote.viewer().opening();
+    document.querySelector(`#tree .page[data-page="0"]`).click();
+    window.__finish();
+    return opening;
+  }, index);
+  await quiet(page);
+  const same = (await saved()) === bytes;
+  check(opening && same, "another page opened meanwhile: nothing is written");
+  check((await open("Budget steps")) === clean, "and nothing shows later");
+}
+
+module.exports = { budgetPages, hostBudgets, inputDuringSwitch, preparedInSteps };
