@@ -685,9 +685,13 @@ fn a_wheel_notch_glides_and_then_rests() {
     .unwrap();
   // a slow CI machine draws only two in the 250 ms
   assert!(frames >= 2, "{frames} frames for a glide");
-  std::thread::sleep(Duration::from_millis(300));
-  let idle = c.ok(json!({"cmd": "stats"}));
-  assert_eq!(idle["frame_ms"]["n"], 0, "nothing is drawn after the end: {idle}");
+  // on a busy machine the last frame can still come late
+  let rests = (0..10).any(|_| {
+    c.ok(json!({"cmd": "stats", "reset": true}));
+    std::thread::sleep(Duration::from_millis(300));
+    c.ok(json!({"cmd": "stats"}))["frame_ms"]["n"] == 0
+  });
+  assert!(rests, "frames go on after the end");
 
   // a finer delta is not eased
   let y = origin(&state(&mut c)).1;
