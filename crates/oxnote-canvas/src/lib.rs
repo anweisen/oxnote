@@ -312,7 +312,8 @@ impl Canvas {
     }
   }
 
-  /// Upload a page prepared by this canvas's [`PagePreparer`]; only creates buffers and textures.
+  /// Shows a page prepared by this canvas's [`PagePreparer`]. This only creates buffers and textures: ink is sent with
+  /// the frames that draw it, the rest within the budget of the frames after ([`Canvas::is_loading`]).
   ///
   /// A page prepared for another canvas still uploads, but its text may draw with the wrong fonts: an error is
   /// logged.
@@ -325,18 +326,17 @@ impl Canvas {
     }
     self.plan = None;
     self.prepares += 1;
-    self.renderer.upload(device, queue, &prepared.scene, prepared.decoded);
-    // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
-    self
-      .renderer
-      .upload_images(device, queue, self.upload_budget, &HashSet::new());
     let mut scene = prepared.scene;
     self.lifted_current = self
       .lifted
       .iter()
       .filter_map(|k| Some((*k, scene.stroke_levels(k)?)))
       .collect();
-    scene.drop_cpu_shapes();
+    self.renderer.upload(device, queue, &mut scene, prepared.decoded);
+    // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
+    self
+      .renderer
+      .upload_images(device, queue, self.upload_budget, &HashSet::new());
     self.scene = Some(scene);
     self.added.clear();
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
@@ -766,10 +766,10 @@ impl Canvas {
     self.renderer.ink_upload_budget = bytes;
   }
 
-  /// Test hook: bytes of CPU shape copies the current page still holds (0 once uploaded).
+  /// Test hook: bytes of CPU shape copies the current page still holds (0 once uploaded, some frames after it is shown).
   #[doc(hidden)]
   pub fn cpu_shape_bytes(&self) -> usize {
-    self.scene.as_ref().map_or(0, Scene::cpu_shape_bytes)
+    self.renderer.waiting_bytes() + self.scene.as_ref().map_or(0, Scene::cpu_shape_bytes)
   }
 
   /// Test hook: bytes of the compact CPU source of full-detail ink tiles.

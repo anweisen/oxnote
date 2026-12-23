@@ -1,29 +1,103 @@
 //! Instance buffers of a page that know whether they still hold what a prepared page put there, so a page prepared
 //! again can go on with them. The buffer is private: a write that says nothing about the page withdraws the claim.
 
-use wgpu::util::DeviceExt;
+use std::cell::RefCell;
+use std::ops::Range;
 
-use crate::owners::SHAPE_BYTES;
+use crate::owners::{NEIGHBOURS, SHAPE_BYTES};
 use crate::shape::Shape;
+
+/// Instances sent at once of a buffer that is filled bit by bit: 48 KiB.
+const CHUNK: u32 = 1024;
+pub const CHUNK_BYTES: u64 = CHUNK as u64 * SHAPE_BYTES;
 
 pub struct InkBuffer {
   buffer: wgpu::Buffer,
   /// [`crate::print`] of the instances it was made for, while every write so far was of those.
   print: Option<u64>,
+  /// What the GPU does not have yet.
+  waiting: RefCell<Option<Waiting>>,
+}
+
+/// All instances of a buffer until the last of them is sent.
+struct Waiting {
+  shapes: Vec<Shape>,
+  /// Per [`CHUNK`].
+  sent: Vec<bool>,
+  /// The chunks before it are sent.
+  next: usize,
+}
+
+impl Waiting {
+  /// Sends the chunks in `chunks` that are not sent; returns the bytes.
+  fn send(&mut self, queue: &wgpu::Queue, buffer: &wgpu::Buffer, chunks: Range<usize>) -> u64 {
+    let mut bytes = 0;
+    let mut from = chunks.start;
+    while from < chunks.end {
+      if self.sent[from] {
+        from += 1;
+        continue;
+      }
+      let run = self.sent[from..chunks.end].iter().take_while(|s| !**s).count();
+      self.sent[from..from + run].fill(true);
+      let at = from * CHUNK as usize;
+      let shapes = &self.shapes[at..self.shapes.len().min(at + run * CHUNK as usize)];
+      queue.write_buffer(buffer, at as u64 * SHAPE_BYTES, bytemuck::cast_slice(shapes));
+      bytes += size_of_val(shapes) as u64;
+      from += run;
+    }
+    while self.sent.get(self.next).is_some_and(|s| *s) {
+      self.next += 1;
+    }
+    bytes
+  }
 }
 
 impl InkBuffer {
-  /// Holding `shapes`, whose fingerprint is `print`.
-  pub fn filled(device: &wgpu::Device, shapes: &[Shape], print: u64, extra: wgpu::BufferUsages) -> Self {
-    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-      label: Some("oxnote shapes"),
-      contents: bytemuck::cast_slice(shapes),
-      usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | extra,
-    });
+  /// For `shapes`, whose fingerprint is `print`: sent as they are drawn ([`Self::need`]), the others when there is time
+  /// ([`Self::fill`]).
+  pub fn later(device: &wgpu::Device, shapes: Vec<Shape>, print: u64, extra: wgpu::BufferUsages) -> Self {
+    let buffer = Self::empty(device, shapes.len() as u32, print, extra);
+    let waiting = Waiting {
+      sent: vec![false; shapes.len().div_ceil(CHUNK as usize)],
+      shapes,
+      next: 0,
+    };
     Self {
-      buffer,
-      print: Some(print),
+      waiting: RefCell::new(Some(waiting)),
+      ..buffer
     }
+  }
+
+  /// Sends what is missing to draw `range`, with what the shader reads around it; returns the bytes.
+  pub fn need(&self, queue: &wgpu::Queue, range: &Range<u32>) -> u64 {
+    let mut waiting = self.waiting.borrow_mut();
+    let Some(w) = waiting.as_mut() else { return 0 };
+    let first = range.start.saturating_sub(NEIGHBOURS) / CHUNK;
+    let end = (range.end + NEIGHBOURS).div_ceil(CHUNK).min(w.sent.len() as u32);
+    let bytes = w.send(queue, &self.buffer, first as usize..end as usize);
+    waiting.take_if(|w| w.next == w.sent.len());
+    bytes
+  }
+
+  /// Sends the next chunks that are missing, `most` of them; returns the bytes.
+  pub fn fill(&self, queue: &wgpu::Queue, most: u64) -> u64 {
+    let mut waiting = self.waiting.borrow_mut();
+    let Some(w) = waiting.as_mut() else { return 0 };
+    let (mut bytes, mut left) = (0, most as usize);
+    while left > 0 && w.next < w.sent.len() {
+      let missing = w.sent[w.next..].iter().take(left).take_while(|s| !**s).count();
+      left -= missing;
+      bytes += w.send(queue, &self.buffer, w.next..w.next + missing);
+    }
+    waiting.take_if(|w| w.next == w.sent.len());
+    bytes
+  }
+
+  /// Bytes kept for instances the GPU does not have yet.
+  pub fn waiting_bytes(&self) -> usize {
+    let waiting = self.waiting.borrow();
+    waiting.as_ref().map_or(0, |w| size_of_val(w.shapes.as_slice()))
   }
 
   /// With room for `len` instances of fingerprint `print`, which [`Self::write_own`] puts in.
@@ -37,6 +111,7 @@ impl InkBuffer {
     Self {
       buffer,
       print: Some(print),
+      waiting: RefCell::new(None),
     }
   }
 
@@ -79,6 +154,10 @@ impl InkBuffer {
 
   /// Writes what the fingerprint stands for, or placeholders of pictures, whose state the page keeps (`marks`).
   pub fn write_own(&self, queue: &wgpu::Queue, at: u32, shapes: &[Shape]) {
+    if let Some(w) = self.waiting.borrow_mut().as_mut() {
+      // sent later, that must not bring back what was there
+      w.shapes[at as usize..][..shapes.len()].copy_from_slice(shapes);
+    }
     queue.write_buffer(&self.buffer, u64::from(at) * SHAPE_BYTES, bytemuck::cast_slice(shapes));
   }
 }

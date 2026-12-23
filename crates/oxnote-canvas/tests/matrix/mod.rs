@@ -350,12 +350,12 @@ impl App {
       w.redraws += 1;
       w.instances = w.instances.max(shapes.instances);
       w.draws = w.draws.max(u64::from(shapes.draws));
-      w.ink_bytes = w.ink_bytes.max(shapes.tile_upload_bytes);
     }
     if self.canvas.page_patches() > patches {
       w.patches += 1;
       w.patch_px = w.patch_px.max(self.canvas.patched_px() - px);
     }
+    w.ink_bytes = w.ink_bytes.max(shapes.tile_upload_bytes + shapes.level_upload_bytes);
     w.image_bytes = w.image_bytes.max(frame.image_upload_bytes);
     w.pdf_bytes = w.pdf_bytes.max(frame.pdf_upload_bytes);
     w.added += self.canvas.added_uploads() - added;

@@ -1284,6 +1284,16 @@ fn fulfill_pdf(canvas: &mut Canvas, file: &dyn oxnote_pdf::PdfFile) -> usize {
   requests.len()
 }
 
+/// Frames until all ink is on the GPU.
+fn upload_ink(gpu: &Gpu, canvas: &mut Canvas, v: &View) {
+  let mut frames = 0;
+  while canvas.cpu_shape_bytes() > 0 {
+    oxnote_canvas::render_step_to_rgba(&gpu.device, &gpu.queue, canvas, v);
+    frames += 1;
+    assert!(frames < 1000, "ink still waits");
+  }
+}
+
 /// Frames until every delivered tile is uploaded; the most bytes one of them uploaded.
 fn upload_waiting(gpu: &Gpu, canvas: &mut Canvas, v: &View) -> u64 {
   let mut most = 0;
@@ -3056,9 +3066,11 @@ fn cpu_shapes_dropped_after_upload() {
       );
     }
     canvas.set_prepared(d, q, prepared);
+    let v = view((480, 360), 1.0, Point::ZERO);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
     assert_eq!(canvas.cpu_shape_bytes(), 0, "threshold {threshold}");
     canvas.set_page(d, q, &p, &nb, &store);
-    assert_eq!(canvas.cpu_shape_bytes(), 0, "threshold {threshold}");
+    assert_eq!(canvas.cpu_shape_bytes(), 0, "threshold {threshold}: the same ink");
   }
 }
 
@@ -3310,7 +3322,7 @@ fn unlift_restore_matches_after_cpu_shapes_dropped() {
   for threshold in [usize::MAX, 1] {
     let mut canvas = tiled_canvas(&gpu, threshold);
     canvas.set_page(d, q, &p, &Notebook::new("t"), &MemoryAssetStore::new());
-    assert_eq!(canvas.cpu_shape_bytes(), 0);
+    upload_ink(&gpu, &mut canvas, &a);
     for (zoom, origin) in [
       (1.0, Point::ZERO),
       (4.0, Point::new(40.0, 75.0)),
@@ -4892,6 +4904,7 @@ fn a_large_ink_tile_uploads_over_several_frames() {
     frames += 1;
   }
   assert!(frames > 5, "{frames} frames");
+  upload_ink(&gpu, &mut canvas, &v);
   assert!(!canvas.is_loading());
   let mut whole = tiled_canvas(&gpu, usize::MAX);
   whole.set_detail_level(Some(0));
@@ -4985,6 +4998,7 @@ fn ink_tile_upload_edge_cases() {
       assert!(canvas.shape_stats().tile_upload_bytes > 0);
     }
   }
+  upload_ink(&gpu, &mut canvas, &v);
   assert!(!canvas.is_loading());
 
   // zooming out mid-fill drops the staging buffer
@@ -6681,9 +6695,10 @@ fn a_page_prepared_again_sends_no_ink_it_has() {
       p.blocks.push(text_block(1000.0, 800.0, 300.0, vec![paragraph]));
       let before = canvas.geometry_bytes();
       canvas.set_page(d, q, p, &nb, &store);
-      let sent = canvas.geometry_bytes() - before;
       let shown = render_to_rgba(d, q, canvas, &view);
       let tiles = canvas.shape_stats().tile_upload_bytes;
+      upload_ink(&gpu, canvas, &view);
+      let sent = canvas.geometry_bytes() - before;
       let mut fresh = tiled_canvas(&gpu, threshold);
       fresh.set_detail_level(Some(0));
       fresh.set_page(d, q, p, &nb, &store);
@@ -7511,4 +7526,96 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
     assert!(rects(&canvas) == rects(&fresh), "seed {seed}, places after {log:?}");
   }
   alone
+}
+
+/// The ink of a page that is opened goes to the GPU in portions, what a frame draws first (M19-9): the first frame shows
+/// what the last one does, wherever the view goes and whatever is erased or undone in between, and no frame sends more
+/// than its budget besides what it draws.
+#[test]
+fn ink_sent_in_portions_never_shows() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let strokes: Vec<Stroke> = (0..1200)
+    .map(|i| {
+      let from = Point::new(10.0 + 330.0 * (i % 3) as f32, 10.0 + 8.0 * (i / 3) as f32);
+      let (tool, alpha) = match i % 5 {
+        0 => (InkTool::Highlighter, 255),
+        1 => (InkTool::Pen, 120),
+        _ => (InkTool::Pen, 255),
+      };
+      let color = Color::rgba((i % 200) as u8, 80, 160, alpha);
+      stroke(
+        tool,
+        color,
+        1.5,
+        line(from, Point::new(from.x + 300.0, from.y + 30.0), 60, 4.0),
+      )
+    })
+    .collect();
+  let ink = Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: strokes.clone(),
+    }),
+  );
+  let p = page(vec![ink.clone()]);
+  let views = [
+    view((400, 300), 1.0, Point::new(0.0, 1500.0)),
+    view((400, 300), 1.0, Point::new(300.0, 2900.0)),
+    view((400, 300), 0.5, Point::new(100.0, 700.0)),
+    view((400, 300), 0.12, Point::ZERO),
+    view((400, 300), 2.0, Point::new(200.0, 20.0)),
+  ];
+  let gone: Vec<_> = [3, 187 * 3, 187 * 3 + 1, 1199]
+    .map(|i| (ink.id, strokes[i].id))
+    .to_vec();
+  let budget = 100_000;
+  for threshold in [usize::MAX, 1] {
+    let mut whole = tiled_canvas(&gpu, threshold);
+    whole.set_page(d, q, &p, &nb, &store);
+    for v in &views {
+      upload_ink(&gpu, &mut whole, v);
+      render_to_rgba(d, q, &mut whole, v);
+    }
+    for (i, first) in views.iter().enumerate() {
+      let mut canvas = tiled_canvas(&gpu, threshold);
+      canvas.set_ink_upload_budget(budget);
+      canvas.set_page(d, q, &p, &nb, &store);
+      let all = canvas.cpu_shape_bytes();
+      assert!(all > 20 * budget as usize, "{all} bytes");
+      let mut erased = false;
+      for (n, v) in std::iter::once(first).chain(&views).chain(&views).enumerate() {
+        if n % 3 == 1 {
+          erased = !erased;
+          for c in [&mut canvas, &mut whole] {
+            match erased {
+              true => c.remove_strokes(d, q, &gone),
+              false => c.set_page(d, q, &p, &nb, &store),
+            }
+          }
+        }
+        let context = format!("{threshold}, first view {i}, frame {n}, erased {erased}");
+        if threshold == usize::MAX {
+          let shown = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, v);
+          assert!(shown == render_to_rgba(d, q, &mut whole, v), "{context}");
+        } else {
+          // tiles come later, over the coarse ink
+          assert!(
+            render_to_rgba(d, q, &mut canvas, v) == render_to_rgba(d, q, &mut whole, v),
+            "{context}"
+          );
+        }
+        let before = canvas.geometry_bytes();
+        oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, v);
+        let sent = canvas.geometry_bytes() - before;
+        assert!(sent <= budget, "{context}: {sent} bytes");
+      }
+      if erased {
+        whole.set_page(d, q, &p, &nb, &store);
+      }
+      upload_ink(&gpu, &mut canvas, first);
+      assert!(render_to_rgba(d, q, &mut canvas, first) == render_to_rgba(d, q, &mut whole, first));
+    }
+  }
 }

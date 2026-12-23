@@ -65,8 +65,6 @@ const PICTURE: u64 = 12 * 1024 * 1024;
 const TILES: u64 = 8 * 1024 * 1024;
 /// Tiles sent in strips while the view moves.
 const STRIPS: u64 = 1024 * 1024;
-/// Over budget (M19-9): the thread that draws sends all coarse ink of a page that is opened at once.
-const ALL_INK_KIB: u64 = 25 * 1024;
 
 /// The most a phase may cost on any page.
 const BUDGETS: &[(&str, Work)] = &[
@@ -344,14 +342,16 @@ const BUDGETS: &[(&str, Work)] = &[
     "switch",
     Work {
       frames: 1,
-      after: 4,
+      // the ink that is not in view follows, a frame's budget at a time
+      after: 7,
       redraws: 2,
       prepares: 1,
       ink_bytes: INK_FRAME,
       pdf_bytes: TILES,
       jobs: 4,
       ui_kib: 5 * 1024,
-      page_kib: ALL_INK_KIB,
+      // pictures' placeholders, not ink
+      page_kib: 256,
       ..PAGE
     },
   ),
@@ -373,13 +373,13 @@ fn budget(kind: Kind, phase: &str) -> Work {
   let prepared = b.prepares > 0;
   if matches!(kind, Kind::Pdf | Kind::Pictures) {
     // a header and the few strokes of the user
-    b.ink_bytes = 0;
+    b.ink_bytes = if prepared { 48 * 1024 } else { 0 };
     b.instances = b.instances.min(800);
     b.draws = b.draws.min(5);
     // placeholders of pages and pictures
     let (page, ui) = match kind {
-      Kind::Pdf => (800, if prepared { 900 } else { 450 }),
-      _ => (300, 300),
+      Kind::Pdf => (256, if prepared { 900 } else { 450 }),
+      _ => (80, 300),
     };
     b.page_kib = b.page_kib.min(page);
     b.ui_kib = b.ui_kib.min(ui);
@@ -403,7 +403,7 @@ fn growth(kind: Kind, phase: &str) -> Work {
     g.ui_kib = 768;
   }
   if budget.prepares > 0 {
-    // coarse ink and placeholders of the whole page (M19-9), and about 1 KiB per block for the list of them
+    // placeholders of the whole page, and about 1 KiB per block for the list of them
     g.page_kib = budget.page_kib;
     g.ui_kib = 896;
   }
@@ -415,6 +415,9 @@ fn growth(kind: Kind, phase: &str) -> Work {
     g.ink_bytes = budget.ink_bytes;
     if budget.ink_bytes == INK_FRAME {
       g.ui_kib = budget.ui_kib;
+    }
+    if phase == "switch" {
+      g.after = 5;
     }
     if phase == "jump" {
       // a second frame for tiles over the 4 MiB of the first

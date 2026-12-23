@@ -156,7 +156,7 @@ pub struct Scene {
   pub parts: Vec<Part>,
   /// Ink per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same strokes in the
   /// same order, simplified. It carries its stroke links ([`crate::owners::link_strokes`]).
-  /// On a tiled page level 0 holds no ink (it is in `ink`). Emptied once uploaded ([`Scene::drop_cpu_shapes`]).
+  /// On a tiled page level 0 holds no ink (it is in `ink`). Taken by the renderer once the page is shown.
   pub shapes: [Vec<Shape>; LEVELS],
   /// All shapes that are not ink; stays, a changed block replaces its own.
   pub flat: Vec<Shape>,
@@ -651,7 +651,7 @@ impl Scene {
     }
   }
 
-  /// Stroke `key` with its instances per level as built; only before [`Self::drop_cpu_shapes`].
+  /// Stroke `key` with its instances per level as built; only before the page is shown.
   pub fn stroke_levels(&self, key: &(BlockId, StrokeId)) -> Option<(StrokeShapes, [Vec<Shape>; LEVELS])> {
     let s = self.strokes.get(key)?;
     let levels = std::array::from_fn(|level| {
@@ -667,12 +667,6 @@ impl Scene {
       }
     });
     Some((s.clone(), levels))
-  }
-
-  /// Frees the CPU copies of uploaded ink. Culling runs, tiles and `flat` stay.
-  pub fn drop_cpu_shapes(&mut self) {
-    self.shapes = Default::default();
-    self.highlighter = Vec::new();
   }
 
   /// Bytes held by `shapes` and `highlighter`.

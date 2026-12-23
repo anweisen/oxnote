@@ -9,7 +9,7 @@ use crate::shape::{SAME_GROUP, Shape};
 
 pub const SHAPE_BYTES: u64 = std::mem::size_of::<Shape>() as u64;
 /// Neighbours the shader reads on each side (`NEIGHBOURS` in owners.wgsl).
-const NEIGHBOURS: u32 = 8;
+pub const NEIGHBOURS: u32 = 8;
 
 /// Stores in `Shape::kind`, above the kind's own byte, how many segments of the same stroke come before (bits 8-15)
 /// and after (bits 16-23), each at most 255, for the shader's check against neighbouring segments.

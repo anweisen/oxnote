@@ -13,7 +13,7 @@ use crate::detail::{self, LEVELS};
 use crate::fonts::Fonts;
 use crate::gpu_timer::GpuTimer;
 use crate::images::{Decoded, ImageKey};
-use crate::ink_buffer::InkBuffer;
+use crate::ink_buffer::{CHUNK_BYTES, InkBuffer};
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::parts::{FLAT_WASTE, Followup};
@@ -47,6 +47,8 @@ pub struct ShapeStats {
   pub instances: u64,
   pub fallback_instances: u64,
   pub tile_upload_bytes: u64,
+  /// Bytes sent of the other ink: coarse levels, highlighter ink, and all of a page without tiles.
+  pub level_upload_bytes: u64,
 }
 
 impl ShapeStats {
@@ -1284,25 +1286,24 @@ impl Renderer {
       .is_some_and(|c| c.key.is_some() && (c.drawn[2], c.drawn[3]) != c.size)
   }
 
-  /// Uploads geometry now, but for what the page before has on the GPU already ([`InkBuffer::holds`]); image textures
-  /// follow in [`Self::upload_images`], a few per frame.
-  pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, decoded: Vec<Decoded>) {
+  /// Makes the buffers of a page, but for what the page before has on the GPU already ([`InkBuffer::holds`]). Ink is
+  /// taken from `scene` and sent with the frames that draw it, the rest bit by bit in [`Self::fill_levels`]; image
+  /// textures follow in [`Self::upload_images`], a few per frame.
+  pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene, decoded: Vec<Decoded>) {
     let extra = self.ink_usage();
-    let prints = &scene.prints;
-    let mut sent = 0;
-    let mut buffer = |shapes: &[Shape], print, usage| {
-      (!shapes.is_empty()).then(|| {
-        sent += size_of_val(shapes) as u64;
-        InkBuffer::filled(device, shapes, print, usage)
-      })
-    };
+    let buffer =
+      |shapes: Vec<Shape>, print, usage| (!shapes.is_empty()).then(|| InkBuffer::later(device, shapes, print, usage));
     let motion = !scene.ink.tiles.is_empty()
       && !scene.shapes[detail::MOTION_LEVEL].is_empty()
       && size_of_val(scene.shapes[detail::MOTION_LEVEL].as_slice()) as u64 <= device.limits().max_buffer_size;
-    let shapes: [&[Shape]; LEVELS] = std::array::from_fn(|level| match level == detail::MOTION_LEVEL && !motion {
-      true => &[],
-      false => scene.shapes[level].as_slice(),
-    });
+    if !motion {
+      scene.shapes[detail::MOTION_LEVEL] = Vec::new();
+    }
+    let mut shapes = std::mem::take(&mut scene.shapes);
+    let highlighter_shapes = std::mem::take(&mut scene.highlighter);
+    let highlighter_len = highlighter_shapes.len() as u32;
+    let (scene, mut sent) = (&*scene, 0);
+    let prints = &scene.prints;
     let old = self.page.take();
     let (old_levels, old_flat, old_highlighter, mut tiles, filling) = match old {
       Some(p) => (
@@ -1323,14 +1324,14 @@ impl Renderer {
         None => shapes[level].is_empty(),
       };
       old.filter(same).unwrap_or_else(|| LevelGpu {
-        shapes: buffer(shapes[level], prints.shapes[level], extra),
+        shapes: buffer(std::mem::take(&mut shapes[level]), prints.shapes[level], extra),
         windows: None,
       })
     });
     let holds = |l: &LevelGpu| l.shapes.as_ref().is_some_and(|b| b.holds(prints.flat));
     let highlighter = old_highlighter
       .filter(|b| b.holds(prints.highlighter))
-      .or_else(|| buffer(&scene.highlighter, prints.highlighter, wgpu::BufferUsages::empty()));
+      .or_else(|| buffer(highlighter_shapes, prints.highlighter, wgpu::BufferUsages::empty()));
     let (flat, marks) = old_flat.filter(|(flat, _)| holds(flat)).unwrap_or_else(|| {
       sent += size_of_val(scene.flat.as_slice()) as u64;
       let flat = flat_gpu(device, queue, scene, extra);
@@ -1347,7 +1348,7 @@ impl Renderer {
       levels,
       flat,
       highlighter,
-      highlighter_len: scene.highlighter.len() as u32,
+      highlighter_len,
       quads,
       textures,
       image_bytes: 0,
@@ -1705,7 +1706,43 @@ impl Renderer {
   }
 
   pub fn ink_missing(&self) -> bool {
-    self.ink_missing > 0
+    self.ink_missing > 0 || self.waiting_bytes() > 0
+  }
+
+  /// The buffers that are filled bit by bit, the one of `level` first.
+  fn level_buffers(&self, level: usize) -> impl Iterator<Item = &InkBuffer> {
+    let page = self.page.iter();
+    page.flat_map(move |p| {
+      let levels = [level]
+        .into_iter()
+        .chain((0..LEVELS).filter(move |l| *l != level))
+        .filter_map(|l| p.levels[l].shapes.as_ref());
+      p.highlighter.iter().chain(levels)
+    })
+  }
+
+  /// Bytes kept of ink that the GPU does not have yet.
+  pub fn waiting_bytes(&self) -> usize {
+    self.level_buffers(0).map(InkBuffer::waiting_bytes).sum()
+  }
+
+  /// Sends ink that no frame drew yet, after the frame has sent its own, as much as is left of [`crate::Canvas::set_ink_upload_budget`].
+  fn fill_levels(&mut self, queue: &wgpu::Queue, level: usize) {
+    let stats = &self.shape_stats;
+    let drawn = stats.tile_upload_bytes + stats.level_upload_bytes;
+    let mut chunks = self.ink_upload_budget.saturating_sub(drawn) / CHUNK_BYTES;
+    if drawn == 0 && self.ink_upload_budget > 0 {
+      // a small budget gets there too
+      chunks = chunks.max(1);
+    }
+    let mut sent = 0;
+    for b in self.level_buffers(level) {
+      let bytes = b.fill(queue, chunks);
+      sent += bytes;
+      chunks -= bytes.div_ceil(CHUNK_BYTES);
+    }
+    self.shape_stats.level_upload_bytes += sent;
+    self.geometry_bytes += self.shape_stats.level_upload_bytes;
   }
 
   pub fn ink_tiles_resident(&self) -> usize {
@@ -2445,6 +2482,7 @@ impl Renderer {
         (cache.key, cache.drawn) = (Some(key), clip);
       }
     }
+    self.fill_levels(queue, self.shape_stats.level);
     let mark = self.preview.map(|p| p.mark(view));
     self.mark.write(device, queue, mark.as_slice());
     let lifted = match scene.filter(|_| self.page.is_some()) {
@@ -2793,11 +2831,13 @@ impl Renderer {
       if let Some(shapes) = &page.highlighter {
         pass.set_vertex_buffer(0, shapes.drawn().slice(..));
         let mut drawn = 0;
-        let draw = |pass: &mut wgpu::RenderPass<'_>, part: std::ops::Range<u32>| {
+        let mut sent = 0;
+        let mut draw = |pass: &mut wgpu::RenderPass<'_>, part: std::ops::Range<u32>| {
           let parts = inked_runs
             .iter()
             .map(|(r, _)| r.start.max(part.start)..r.end.min(part.end));
           for r in merged(parts.filter(|r| !r.is_empty())) {
+            sent += shapes.need(queue, &r);
             pass.draw(0..6, r);
           }
         };
@@ -2845,6 +2885,7 @@ impl Renderer {
           pass.set_pipeline(&self.highlighter);
         }
         draw(&mut pass, drawn..page.highlighter_len);
+        self.shape_stats.level_upload_bytes += sent;
       }
       self.overlay.delta_highlighter.draw(&mut pass);
       self.overlay.wet_highlighter.draw(&mut pass);
@@ -2912,14 +2953,19 @@ impl Renderer {
           match scene.runs[level].get(ci).filter(|r| !r.is_empty()) {
             Some(runs) => {
               for r in visible_runs(runs, cull) {
+                self.shape_stats.level_upload_bytes += buffer.need(queue, &r);
                 self
                   .shape_stats
                   .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), r);
               }
             }
-            None => self
-              .shape_stats
-              .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), ranges[level].clone()),
+            None => {
+              let all = ranges[level].clone();
+              self.shape_stats.level_upload_bytes += buffer.need(queue, &all);
+              self
+                .shape_stats
+                .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), all);
+            }
           }
         }
         Cmd::Flat(_) => {
@@ -2942,6 +2988,7 @@ impl Renderer {
           pass.set_pipeline(&self.shapes);
           pass.set_bind_group(0, &self.uniform_group, &[]);
           for r in visible_runs(&scene.runs[level][ci], cull) {
+            self.shape_stats.level_upload_bytes += buffer.need(queue, &r);
             self
               .shape_stats
               .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), r);
@@ -2976,6 +3023,7 @@ impl Renderer {
                 let coarse = &page.levels[1];
                 if let Some(buffer) = &coarse.shapes {
                   self.shape_stats.fallback_instances += range.len() as u64;
+                  self.shape_stats.level_upload_bytes += buffer.need(queue, &range);
                   self
                     .shape_stats
                     .draw(&mut pass, buffer.drawn(), coarse.windows.as_ref(), range);

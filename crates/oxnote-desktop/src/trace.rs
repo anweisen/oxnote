@@ -221,7 +221,7 @@ pub fn frame(gpu: impl FnOnce() -> serde_json::Value, f: &Frame, view: &View, st
       draws: shapes.draws,
       instances: shapes.instances,
       coarse_instances: shapes.fallback_instances,
-      ink_bytes: shapes.tile_upload_bytes,
+      ink_bytes: shapes.tile_upload_bytes + shapes.level_upload_bytes,
       image_bytes: stats.image_upload_bytes,
       pdf_bytes: stats.pdf_upload_bytes,
       ink_missing: stats.ink_missing,

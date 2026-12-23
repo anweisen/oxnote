@@ -277,7 +277,7 @@ over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
 
 ### M19-9 Whole-page prepare and coarse ink upload on non-text and first-stroke edits
 
-Status: in progress (found by M19-6, 2026-12-23): blocks alone done, opening a page open.
+Status: in progress (found by M19-6, 2026-12-23): blocks alone and the upload of a page done, the web's prepare open.
 
 Two classes of edits remain over the ideal M19 budget on large ink and mixed pages (recorded with `Over budget (M19-9)`
 in `crates/oxnote-canvas/tests/budgets.rs`):
@@ -331,5 +331,13 @@ What follows from it:
 longest call of a key went from 81 to 5 ms, of the first stroke of a layer from 90 to 3 ms, of an undo from 68 to 6 ms.
 No single-block action of the budgets prepares the page or sends ink any more. `bench --against` calls `type click`,
 `close` and `after ink` slower by their p50: before, they were a frame that showed nothing new and one that showed the
-text, and the p50 is the first of the two. Open: opening a page (part 2 its upload, part 3 the web's prepare).
+text, and the p50 is the first of the two.
+
+**Part 2, the upload of a page (2026-12-23).** Done. The buffers of a page are made at their full size, and what goes in
+them waits (`InkBuffer::later`): a frame first sends the ink it draws, so the picture is the finished one from the first
+frame on, and what is left of its budget (4 MiB, shared with the tiles) takes the rest along, the level on screen first.
+Ink that is hidden, erased or put back while it waits changes in the waiting copy too. A page opened at a zoom that
+shows all of it still sends the level it draws at once, but only that one. The large pages of the budgets sent 20 to
+23 MiB in the first frame, now no frame sends more than 4 MiB; five more frames follow on a page that is still.
+Test: `ink_sent_in_portions_never_shows`. Open: the web's prepare (part 3).
 
