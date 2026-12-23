@@ -168,6 +168,8 @@ pub struct App {
   pub frame_times: Vec<Duration>,
   /// From the input to the finished frame, for every frame of the phase.
   pub times: Vec<Duration>,
+  /// Background `PagePreparer::prepare` times during the phase.
+  pub prepare_times: Vec<Duration>,
   /// The same GPU work between any two frames: else it clocks down after light ones, and the faster build looks slower.
   pub busy: Option<[wgpu::Buffer; 2]>,
 }
@@ -242,6 +244,7 @@ impl App {
       work: Work::default(),
       frame_times: Vec::new(),
       times: Vec::new(),
+      prepare_times: Vec::new(),
       busy: None,
     };
     app.apply_delta();
@@ -260,6 +263,7 @@ impl App {
     self.work = Work::default();
     self.frame_times.clear();
     self.times.clear();
+    self.prepare_times.clear();
     let (appends, bytes) = self.appended();
     f(self);
     self.work.frames = self.times.len() as u64;
@@ -400,8 +404,10 @@ impl App {
     }
     if let Some((page, resources)) = self.snapshot.take() {
       self.work.prepares += 1;
+      let start = Instant::now();
       let page = page.into_page();
       self.ready = Some(self.preparer.prepare(&page, &resources, &self.page.assets));
+      self.prepare_times.push(start.elapsed());
     }
   }
 

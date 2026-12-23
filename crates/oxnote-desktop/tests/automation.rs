@@ -1087,58 +1087,54 @@ fn run_latency(name: &str, large_strokes: usize, write_strokes: usize, lassos: u
   result
 }
 
-/// A notebook with a small page (index 0) and a large mixed page (2,000 ink strokes, a PDF page, a picture and a
-/// text box, index 1), for deterministic work-count budgets on the readback host.
+/// Middle of the picture on both pages of the budgets, in points.
+const PICTURE_AT: (f32, f32) = (310.0, 150.0);
+
+/// The fixture with two pages of ink over a PDF page and a picture behind its own, for [`host_actions`]: a small one,
+/// then one with 2,000 strokes. Gives the index of the small one.
 fn host_budget_notebook(dir: &Path) -> (PathBuf, usize) {
   use oxnote_core::{Block, ImageContent, PdfDocument, PdfPageContent, Point, Size};
   let out = dir.join("host-budgets.oxnote");
   let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
   let mut import = oxnote_import_one::import_path(&source).unwrap();
-  let large_index = import.notebook.pages().count();
-  let mut large = ink_page(2_000);
-  // PDF page and picture beside the ink so mixed-page paths run on the real host
-  let pdf_bytes = oxnote_pdf::testpdf::lecture_v1();
-  let pdf_hash = import.assets.put(pdf_bytes.clone());
-  let pdf_asset = import
-    .notebook
-    .add_asset(pdf_hash, pdf_bytes.len() as u64, "application/pdf".into(), None);
-  let doc = PdfDocument::new(pdf_asset, 2);
-  let page_ref = doc.page_ref(0).unwrap();
-  import.notebook.documents.push(doc);
-  large.blocks.insert(
-    0,
-    Block::new(
-      Point::new(0.0, 80.0),
-      BlockContent::PdfPage(PdfPageContent {
-        page: page_ref,
-        size: Some(Size::new(595.0, 842.0)),
-        preview: None,
-        text: None,
-      }),
-    ),
-  );
+  let first = import.notebook.pages().count();
+  let mut add = |bytes: Vec<u8>, mime: &str| {
+    let hash = import.assets.put(bytes.clone());
+    import.notebook.add_asset(hash, bytes.len() as u64, mime.into(), None)
+  };
+  let doc = PdfDocument::new(add(oxnote_pdf::testpdf::lecture_v1(), "application/pdf"), 2);
   let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 220, 220, 255]));
   let mut png = std::io::Cursor::new(Vec::new());
   img.write_to(&mut png, image::ImageFormat::Png).unwrap();
-  let png_bytes = png.into_inner();
-  let img_hash = import.assets.put(png_bytes.clone());
-  let img_asset = import
-    .notebook
-    .add_asset(img_hash, png_bytes.len() as u64, "image/png".into(), None);
-  large.blocks.push(Block::new(
-    Point::new(260.0, 120.0),
-    BlockContent::Image(ImageContent {
-      asset: Some(img_asset),
+  let picture = add(png.into_inner(), "image/png");
+  let page = |ink: usize| {
+    let mut page = ink_page(ink);
+    let pdf = PdfPageContent {
+      page: doc.page_ref(0).unwrap(),
+      size: Some(Size::new(595.0, 842.0)),
+      preview: None,
+      text: None,
+    };
+    let below = Block::new(Point::new(0.0, 80.0), BlockContent::PdfPage(pdf));
+    page.blocks.insert(0, below);
+    let picture = ImageContent {
+      asset: Some(picture),
       size: Some(Size::new(100.0, 60.0)),
       ..Default::default()
-    }),
-  ));
+    };
+    let at = Point::new(PICTURE_AT.0 - 50.0, PICTURE_AT.1 - 30.0);
+    page.blocks.push(Block::new(at, BlockContent::Image(picture)));
+    page
+  };
+  let pages = vec![page(20), page(2_000)];
+  import.notebook.documents.push(doc);
   import.notebook.entries.push(SectionEntry::Section(Section {
     id: SectionId::new(),
     name: "Synthetic".into(),
     color: None,
-    pages: vec![large],
+    pages,
   }));
+
   let device = Uuid::parse_str(DEVICE).unwrap();
   let mut store = Store::create(FsStorage::new(&out), import.notebook.id, device).unwrap();
   for asset in import.notebook.assets.values() {
@@ -1147,164 +1143,318 @@ fn host_budget_notebook(dir: &Path) -> (PathBuf, usize) {
     }
   }
   store.apply(into_ops(import.notebook), 0).unwrap();
-  (out, large_index)
+  (out, first)
 }
 
-/// M19-6: work-count budgets on the readback host across every tool and navigation action, small vs large mixed page.
-/// Replaces the flaky wall-clock timing checks of the old `latency_relative`; timing stays in `latency_full` and
-/// `oxnote-canvas --example bench -- --matrix`.
+/// What one action cost on the host.
+#[derive(Clone, Copy, Debug, Default)]
+struct Cost {
+  frames: u64,
+  /// Of them drew the whole page, and a part of it.
+  redraws: u64,
+  patches: u64,
+  prepares: u64,
+  /// Of ink and shapes, sent because the page was prepared again.
+  geometry_kib: u64,
+  /// The most a frame sent of tiles and pictures.
+  upload_kib: u64,
+  /// Frames after the action was over, in its budget the most of them.
+  at_rest: u64,
+}
+
+impl Cost {
+  const NAMES: [&str; 7] = [
+    "frames",
+    "redraws",
+    "patches",
+    "prepares",
+    "geometry_kib",
+    "upload_kib",
+    "at_rest",
+  ];
+
+  fn values(&self) -> [u64; 7] {
+    let c = self;
+    [
+      c.frames,
+      c.redraws,
+      c.patches,
+      c.prepares,
+      c.geometry_kib,
+      c.upload_kib,
+      c.at_rest,
+    ]
+  }
+}
+
+/// Runs `action` until the app is idle, which it has to stay.
+fn cost(c: &mut Client, action: impl FnOnce(&mut Client)) -> Cost {
+  let read = |c: &mut Client, reset: bool| c.ok(json!({"cmd": "stats", "reset": reset}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let before = read(c, true);
+  action(c);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let after = read(c, false);
+  std::thread::sleep(Duration::from_millis(60));
+  let rest = read(c, false);
+  let at_rest = rest["frame_ms"]["n"].as_u64().unwrap() - after["frame_ms"]["n"].as_u64().unwrap();
+  let since = |name: &str| after[name].as_u64().unwrap() - before[name].as_u64().unwrap();
+  Cost {
+    frames: after["frame_ms"]["n"].as_u64().unwrap(),
+    redraws: since("page_renders"),
+    patches: since("page_patches"),
+    prepares: since("prepares"),
+    geometry_kib: since("geometry_bytes") / 1024,
+    upload_kib: after["upload_bytes_max"].as_u64().unwrap() / 1024,
+    at_rest,
+  }
+}
+
+/// Each on the settled frame of the one before, so that the number of frames does not depend on the machine.
+fn one_by_one(c: &mut Client, requests: impl IntoIterator<Item = Value>) {
+  for r in requests {
+    c.ok(r);
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+}
+
+/// Work budgets of the readback host (M19-6): what the app around the canvas does for each action, on a small page and
+/// on one with much ink, a PDF page and a picture. `oxnote-canvas/tests/budgets.rs` has the canvas on every kind of page
+/// and `latency_full` the times.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
-fn latency_relative() {
+fn each_action_stays_within_its_work_budget() {
   let dir = TempDir::new("host-budgets");
-  let (notebook, large_index) = host_budget_notebook(&dir);
+  let (notebook, first) = host_budget_notebook(&dir);
   let before = strokes(&notebook);
   let (app, mut c) = start_fixture(&dir, &notebook);
+  let mut over = String::new();
+  for (label, index, coarse_kib) in [("small", first, 192), ("large", first + 1, 7 * 1024)] {
+    for (name, most, cost) in host_actions(&mut c, index, coarse_kib) {
+      println!("{label:6} {name:24} {cost:?}");
+      if cost.frames == 0 || (most.redraws > 0 && cost.redraws == 0) {
+        over += &format!("  {label} {name}: did nothing, {cost:?}\n");
+      }
+      for ((what, n), most) in Cost::NAMES.iter().zip(cost.values()).zip(most.values()) {
+        if n > most {
+          over += &format!("  {label} {name}: {what} {n}, budget {most}\n");
+        }
+      }
+    }
+  }
+  stop(app, c);
+  assert!(over.is_empty(), "over budget:\n{over}");
+  assert!(strokes(&notebook) > before, "strokes were committed");
+}
 
-  let counters = |c: &mut Client| {
-    let s = c.ok(json!({"cmd": "stats"}));
-    (
-      s["page_renders"].as_u64().unwrap(),
-      s["page_patches"].as_u64().unwrap(),
-      s["geometry_bytes"].as_u64().unwrap(),
-    )
+/// The actions on page `index`, whose ink has `coarse_kib`, with their budgets and costs.
+fn host_actions(c: &mut Client, index: usize, coarse_kib: u64) -> Vec<(String, Cost, Cost)> {
+  let mut out = Vec::new();
+  let tool = |c: &mut Client, name: &str| {
+    c.ok(json!({"cmd": "tool", "name": name}));
+  };
+  let moves = |n: usize, at: &dyn Fn(f32) -> (f32, f32)| -> Vec<Value> {
+    (1..=n).map(|i| pen("move", &[at(i as f32)])).collect()
+  };
+  // nothing of the page is drawn, sent or prepared
+  let none = |frames| Cost {
+    frames,
+    ..Default::default()
+  };
+  // a frame shows the page as it is now
+  let drawn = |frames, redraws| Cost {
+    redraws,
+    ..none(frames)
+  };
+  let mut run = |c: &mut Client, name: &str, most: Cost, action: &mut dyn FnMut(&mut Client)| {
+    let cost = cost(c, action);
+    out.push((name.to_string(), most, cost));
+    cost
   };
 
-  for (label, index) in [("small", 0), ("large", large_index)] {
+  // its tiles and picture arrive in frames of their own; where workers cannot write tiles into textures (host image
+  // copy), the frame sends them
+  let opened = Cost {
+    prepares: 1,
+    geometry_kib: coarse_kib,
+    upload_kib: 12 * 1024,
+    ..drawn(12, 12)
+  };
+  let open = |c: &mut Client| {
     c.ok(json!({"cmd": "page", "index": index}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    assert!((zoom(&state(&mut c)) - 1.0).abs() < 1e-3, "{label}: at 100 %");
-    let s = state(&mut c);
-    let canvas: Vec<f32> = (0..4).map(|i| s["canvas"][i].as_f64().unwrap() as f32).collect();
-    let (cx, cy) = (canvas[0] + 220.0, canvas[1] + 180.0);
-
-    // 1. Hover with every tool that draws a tip never redraws or patches the page.
-    for tool in ["pen", "pencil", "highlighter", "eraser", "lasso"] {
-      c.ok(json!({"cmd": "tool", "name": tool}));
-      c.ok(json!({"cmd": "hover", "x": cx, "y": cy}));
-      c.ok(json!({"cmd": "wait_idle"}));
-      let (r0, p0, _) = counters(&mut c);
-      for i in 1..=8 {
-        c.ok(json!({"cmd": "hover", "x": cx + i as f32 * 8.0, "y": cy + (i % 2) as f32 * 6.0}));
-        c.ok(json!({"cmd": "wait_idle"}));
-      }
-      let (r1, p1, _) = counters(&mut c);
-      assert_eq!(r1 - r0, 0, "{label} hover {tool} redrew the page");
-      assert_eq!(p1 - p0, 0, "{label} hover {tool} patched the page");
-    }
-
-    // 2. Text typing: preparing the page again for text sends no unchanged ink geometry.
-    let (_, _, g0) = counters(&mut c);
-    c.ok(json!({"cmd": "type", "x": 420.0, "y": 140.0, "text": "budget"}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    let (_, _, g1) = counters(&mut c);
-    assert_eq!(
-      g1 - g0,
-      0,
-      "{label} text edit re-uploaded unchanged ink ({} bytes)",
-      g1 - g0
-    );
-
-    // 3. Pen stroke: first stroke starts the ink layer; steady-state pen moves never redraw the page.
-    c.ok(json!({"cmd": "tool", "name": "pen"}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    pen_stroke(&mut c, json!({}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    c.ok(pen("down", &[(160.0, 220.0)]));
-    c.ok(json!({"cmd": "wait_idle"}));
-    let (r0, _, _) = counters(&mut c);
-    for i in 1..=12 {
-      c.ok(pen("move", &[(160.0 + i as f32 * 8.0, 220.0 + (i % 2) as f32 * 6.0)]));
-      c.ok(json!({"cmd": "wait_idle"}));
-    }
-    let (r1, _, _) = counters(&mut c);
-    assert_eq!(r1 - r0, 0, "{label} pen write moves redrew the page");
-    c.ok(pen("up", &[]));
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    // 4. Highlighter stroke: steady-state moves patch only their surroundings, never redrawing the whole page.
-    c.ok(json!({"cmd": "tool", "name": "highlighter"}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    pen_stroke(&mut c, json!({}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    c.ok(pen("down", &[(160.0, 260.0)]));
-    c.ok(json!({"cmd": "wait_idle"}));
-    let (r0, p0, _) = counters(&mut c);
-    for i in 1..=10 {
-      c.ok(pen("move", &[(160.0 + i as f32 * 8.0, 260.0)]));
-      c.ok(json!({"cmd": "wait_idle"}));
-    }
-    let (r1, p1, _) = counters(&mut c);
-    assert_eq!(r1 - r0, 0, "{label} highlighter write redrew the whole page");
-    assert!(p1 > p0, "{label} highlighter write patched nothing");
-    c.ok(pen("up", &[]));
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    // 5. Lasso and drag: moving the lasso or a lifted selection never redraws the page.
-    c.ok(json!({"cmd": "tool", "name": "lasso"}));
-    c.ok(json!({"cmd": "wait_idle"}));
-    let (lx, ly, rx, ry) = (210.0_f32, 230.0_f32, 90.0_f32, 60.0_f32);
-    c.ok(pen("down", &[(lx + rx, ly)]));
-    c.ok(json!({"cmd": "wait_idle"}));
-    let (r0, _, _) = counters(&mut c);
-    for k in 1..=16 {
-      let a = std::f32::consts::TAU * k as f32 / 16.0;
-      c.ok(pen("move", &[(lx + rx * a.cos(), ly + ry * a.sin())]));
-      c.ok(json!({"cmd": "wait_idle"}));
-    }
-    let (r1, _, _) = counters(&mut c);
-    assert_eq!(r1 - r0, 0, "{label} lasso draw redrew the page");
-    c.ok(pen("up", &[]));
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    c.ok(pen("down", &[(lx, ly)]));
-    c.ok(pen("move", &[(lx + 4.0, ly + 4.0)]));
-    c.ok(json!({"cmd": "wait_idle"}));
-    let (r0, _, _) = counters(&mut c);
-    for k in 2..=12 {
-      c.ok(pen("move", &[(lx + k as f32 * 3.0, ly + k as f32 * 2.0)]));
-      c.ok(json!({"cmd": "wait_idle"}));
-    }
-    let (r1, _, _) = counters(&mut c);
-    assert_eq!(r1 - r0, 0, "{label} drag move redrew the page");
-    c.ok(pen("up", &[]));
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    // 6. Erase, undo/redo burst, wheel glide, pan, fling, zoom: all complete and stop drawing frames at rest.
-    c.ok(json!({"cmd": "tool", "name": "eraser"}));
-    c.ok(pen("down", &[(200.0, 210.0)]));
-    for k in 1..=8 {
-      c.ok(pen("move", &[(200.0, 210.0 + k as f32 * 10.0)]));
-    }
-    c.ok(pen("up", &[]));
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    for keys in ["ctrl-z", "ctrl-z", "ctrl-z", "ctrl-y", "ctrl-y", "ctrl-y"] {
-      c.ok(json!({"cmd": "key", "keys": keys}));
-    }
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    c.ok(json!({"cmd": "tool", "name": "hand"}));
-    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines"}));
-    until_still(&mut c);
-    mouse_drag(&mut c, -20.0, -30.0, json!({"button": "middle"}));
-    touch_fling(&mut c);
-    until_still(&mut c);
-    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": 3, "unit": "lines", "ctrl": true}));
-    until_still(&mut c);
-    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines", "ctrl": true}));
-    until_still(&mut c);
-    c.ok(json!({"cmd": "wait_idle"}));
-
-    // Once settled, no frames are drawn at rest.
-    c.ok(json!({"cmd": "stats", "reset": true}));
-    std::thread::sleep(Duration::from_millis(200));
-    let idle = c.ok(json!({"cmd": "stats"}));
-    assert_eq!(idle["frame_ms"]["n"], 0, "{label}: frames drawn at rest: {idle}");
+  };
+  run(c, "open", opened, &mut |c| open(c));
+  let shown = c.ok(json!({"cmd": "stats"}))["memory"].clone();
+  for what in ["pdf_cache_bytes", "image_cache_bytes"] {
+    assert!(shown[what].as_u64().unwrap() > 0, "{what}: {shown}");
+  }
+  let s = state(c);
+  assert!((zoom(&s) - 1.0).abs() < 1e-3, "at 100 %");
+  let corner = |i: usize| s["canvas"][i].as_f64().unwrap() as f32;
+  let (x, y) = (corner(0) + 220.0, corner(1) + 180.0);
+  for name in ["pen", "pencil", "highlighter", "eraser", "lasso"] {
+    tool(c, name);
+    c.ok(json!({"cmd": "hover", "x": x, "y": y}));
+    run(c, &format!("hover {name}"), none(3), &mut |c| {
+      one_by_one(
+        c,
+        (1..=3).map(|i| json!({"cmd": "hover", "x": x + i as f32 * 8.0, "y": y + (i % 2) as f32 * 6.0})),
+      )
+    });
   }
 
-  stop(app, c);
-  assert!(strokes(&notebook) > before, "strokes were committed");
+  // each text is one more prepare; none of the page's ink is sent for it
+  let relaid = Cost {
+    prepares: 2,
+    ..drawn(6, 4)
+  };
+  let typed = run(c, "type", relaid, &mut |c| {
+    c.ok(json!({"cmd": "type", "x": 420.0, "y": 140.0, "text": "budget"}));
+  });
+  assert!(typed.prepares > 0, "the text was laid out: {typed:?}");
+  assert!(typed.redraws > 0, "the text was shown: {typed:?}");
+
+  // a stroke held still snaps by a timer, on a slow machine only at the lift
+  let snapped = Cost {
+    patches: 1,
+    ..drawn(2, 1)
+  };
+  for (name, y, lift) in [("pen", 220.0, drawn(2, 1)), ("highlighter", 260.0, snapped)] {
+    tool(c, name);
+    // the first one starts a new layer
+    pen_stroke(c, json!({}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(pen("down", &[(160.0, y)]));
+    // two more than moves, for that timer
+    let patches = if name == "pen" { 0 } else { 7 };
+    let write = Cost {
+      patches,
+      at_rest: 1,
+      ..none(7)
+    };
+    let wrote = run(c, &format!("{name} write"), write, &mut |c| {
+      one_by_one(c, moves(5, &|i| (160.0 + i * 20.0, y)))
+    });
+    assert!(wrote.frames > 0, "the stroke was shown: {wrote:?}");
+    run(c, &format!("{name} lift"), lift, &mut |c| {
+      c.ok(pen("up", &[]));
+    });
+  }
+
+  tool(c, "eraser");
+  run(c, "erase", drawn(7, 2), &mut |c| {
+    c.ok(pen("down", &[(200.0, 205.0)]));
+    one_by_one(c, moves(4, &|i| (200.0, 205.0 + i * 6.0)));
+    c.ok(pen("up", &[]));
+  });
+  run(c, "undo", drawn(2, 1), &mut |c| {
+    c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  });
+
+  // around what is dragged, then its middle
+  for (name, at, half) in [
+    ("ink", (210.0, 220.0), (80.0, 14.0)),
+    ("highlighter", (210.0, 260.0), (80.0, 14.0)),
+    ("picture", PICTURE_AT, (62.0, 42.0)),
+  ] {
+    tool(c, "lasso");
+    let around = |i: f32| {
+      let a = std::f32::consts::TAU * i / 8.0;
+      // wide enough for the corners
+      (at.0 + 1.45 * half.0 * a.cos(), at.1 + 1.45 * half.1 * a.sin())
+    };
+    c.ok(pen("down", &[around(0.0)]));
+    run(c, &format!("lasso around {name}"), none(9), &mut |c| {
+      one_by_one(c, moves(8, &around));
+      c.ok(pen("up", &[]));
+    });
+    let moved = |i: f32| (at.0 + i * 3.0, at.1 + i * 2.0);
+    c.ok(pen("down", &[at]));
+    c.ok(pen("move", &[moved(1.0)]));
+    let drag = run(c, &format!("drag {name}"), none(4), &mut |c| {
+      one_by_one(c, moves(4, &|i| moved(2.0 * i + 1.0)))
+    });
+    assert!(drag.frames > 0, "{name} was dragged: {drag:?}");
+    let drop = match name {
+      "picture" => Cost {
+        prepares: 1,
+        // over budget (M19-9): its placeholder lies among the ink
+        geometry_kib: coarse_kib,
+        ..drawn(3, 3)
+      },
+      _ => drawn(2, 1),
+    };
+    let dropped = run(c, &format!("drop {name}"), drop, &mut |c| {
+      c.ok(pen("up", &[]));
+    });
+    assert!(dropped.redraws > 0, "{name} was dropped elsewhere: {dropped:?}");
+    c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  }
+
+  tool(c, "pen");
+  for i in 0..6 {
+    c.ok(pen("down", &[(160.0, 300.0 + i as f32 * 4.0)]));
+    c.ok(pen("move", &[(190.0, 300.0 + i as f32 * 4.0)]));
+    c.ok(pen("up", &[]));
+  }
+  for (name, key) in [("undo burst", "ctrl-z"), ("redo burst", "ctrl-y")] {
+    // a frame for each at most
+    run(c, name, drawn(6, 6), &mut |c| {
+      for _ in 0..6 {
+        c.post(&json!({"cmd": "key", "keys": key})).unwrap();
+      }
+      c.answers(6);
+    });
+  }
+
+  // however long it moves: only tiles and pictures are sent
+  let moving = Cost {
+    upload_kib: 12 * 1024,
+    ..drawn(400, 400)
+  };
+  tool(c, "hand");
+  let wheel =
+    |dy: f32, unit: &str, ctrl: bool| json!({"cmd": "wheel", "x": 400, "y": 300, "dy": dy, "unit": unit, "ctrl": ctrl});
+  type Go<'a> = &'a dyn Fn(&mut Client);
+  let views: [(&str, Go); 6] = [
+    // far enough for sharper tiles
+    ("zoom in", &|c| {
+      c.ok(wheel(15.0, "lines", true));
+    }),
+    ("zoom out", &|c| {
+      c.ok(wheel(-15.0, "lines", true));
+    }),
+    ("wheel", &|c| {
+      c.ok(wheel(-3.0, "lines", false));
+    }),
+    ("pan", &|c| {
+      mouse_drag(c, -20.0, -30.0, json!({"button": "middle"}));
+    }),
+    ("fling", &|c| {
+      touch_fling(c);
+    }),
+    ("jump", &|c| {
+      c.ok(wheel(-9000.0, "pixels", false));
+    }),
+  ];
+  for (name, go) in views {
+    let from = state(c);
+    let cost = run(c, name, moving, &mut |c| {
+      go(c);
+      until_still(c);
+    });
+    let to = state(c);
+    assert!(
+      origin(&from) != origin(&to) || zoom(&from) != zoom(&to),
+      "{name} moved the view"
+    );
+    assert!(cost.redraws > 0, "{name}: {cost:?}");
+  }
+
+  c.ok(json!({"cmd": "page", "index": 0}));
+  let switched = run(c, "switch", opened, &mut |c| open(c));
+  assert!(switched.prepares > 0, "{switched:?}");
+  out
 }
 
 #[test]

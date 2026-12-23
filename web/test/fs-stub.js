@@ -3,7 +3,8 @@
 // own paths do; files already there stay, so a second pick sees what was saved). showDirectoryPicker returns that
 // folder; every write lands in it and in __oxnoteFs.written under the path relative to the picked folder.
 // reset() starts another, empty folder for the next pick (the earlier one keeps its files and handles);
-// files(name) lists a folder by name, the current one without; delayMs slows down every write (saves in progress).
+// files(name) lists a folder by name, the current one without; delayMs slows down every write (saves in progress),
+// and hold, a promise, keeps every write waiting for it.
 // A seeded file with `fail: "message"` cannot be read: its File's arrayBuffer() rejects, as a cloud file that is not
 // downloaded does.
 (() => {
@@ -12,7 +13,7 @@
   let root = { name: "picked", children: new Map() };
   roots.set(root.name, root);
   const written = {};
-  const fs = { seed, written, files, reset, assetReads: [], delayMs: 0 };
+  const fs = { seed, written, files, reset, assetReads: [], delayMs: 0, hold: null };
 
   function dirHandle(node, rel) {
     return {
@@ -77,6 +78,7 @@
             chunks.push(new Uint8Array(await blob.arrayBuffer()));
           },
           async close() {
+            await fs.hold;
             if (fs.delayMs) await new Promise((ok) => setTimeout(ok, fs.delayMs));
             const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
             node.bytes = bytes;

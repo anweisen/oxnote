@@ -628,12 +628,13 @@ impl Viewer {
     let (mut pdf_cache_bytes, mut image_cache_bytes, mut ink_gpu_bytes) = (0u64, 0u64, 0u64);
     let mut ink_tile_gpu_bytes = 0;
     let mut software_adapter = None;
-    let (mut page_renders, mut page_patches, mut geometry_bytes) = (0, 0, 0);
+    let (mut page_renders, mut page_patches, mut prepares, mut geometry_bytes) = (0, 0, 0, 0);
     self.host.with_canvas(&mut |device, _, canvas| {
       software_adapter = Some(device.adapter_info().device_type == wgpu::DeviceType::Cpu);
       ink_tile_gpu_bytes = canvas.ink_tile_gpu_bytes();
       page_renders = canvas.page_renders();
       page_patches = canvas.page_patches();
+      prepares = canvas.prepares();
       geometry_bytes = canvas.geometry_bytes();
       pdf_cache_bytes = canvas.pdf_cache_bytes();
       image_cache_bytes = canvas.image_cache_bytes();
@@ -654,6 +655,7 @@ impl Viewer {
       "image_decodes": self.image_decodes,
       "page_renders": page_renders,
       "page_patches": page_patches,
+      "prepares": prepares,
       "geometry_bytes": geometry_bytes,
       "tree_rows_built": self.tree_rows_built,
       "memory": {

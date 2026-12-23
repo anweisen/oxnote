@@ -23,8 +23,8 @@
 //! lasso and a highlighter over a page at rest, complete and with a picture that never arrives.
 //!
 //! `bench -- --matrix [--quick] [--against <other bench>] [--page <.one or dir> <page>] [filter...]` times the whole
-//! page x action matrix (frame and input-to-present p50/p95/max), and with `--against` compares two builds interleaved
-//! and reports only cells that got slower beyond the measured spread.
+//! page x action matrix: frame, input to picture and preparing the page, p50/p95/max. With `--against` it compares two
+//! builds in turns and reports only what got slower beyond the measured spread; `--quick` leaves the small pages out.
 //!
 //! `bench -- --drags [plain | picture | pdf | ink | ink+picture]` picks up, drags and writes highlighter ink over each
 //! kind of page.

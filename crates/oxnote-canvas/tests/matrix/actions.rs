@@ -40,7 +40,7 @@ pub fn phases(action: &str) -> Vec<String> {
     "hover" => of(&["pen", "pencil", "highlighter", "eraser", "lasso"]),
     "stroke" | "highlighter" => of(&["first", "write", "lift"]),
     "lasso" => of(&["draw", "close"]),
-    "type" => of(&["click", "keys", "commit", "close"]),
+    "type" => of(&["click", "keys", "commit", "close", "after ink"]),
     "undo" => vec!["undo burst".into(), "redo burst".into()],
     a if a.starts_with("drag") => of(&["pick up", "move", "drop"]),
     a => vec![a.into()],
@@ -165,15 +165,29 @@ pub fn run(app: &mut App, action: &str, mut out: impl FnMut(&str, Work, &App)) {
         });
       });
       phase(app, "type close", &mut |a| a.step(|a| a.edit(|e| e.text_blur())));
-      undo = 1;
+      app.set_tool(Some(Tool::Pen));
+      for i in 0..2 {
+        app.gesture(&[wave(i, FREE), wave(i + 1, FREE)]);
+      }
+      app.set_tool(Some(Tool::Text));
+      phase(app, "type after ink", &mut |a| {
+        a.step(|a| a.edit(|e| e.text_click(Point::new(TEXT_AT.0 + 20.0, TEXT_AT.1 + 5.0))))
+      });
+      app.edit(|e| e.text_blur());
+      undo = 3;
     }
     "undo" => {
       app.set_tool(Some(Tool::Pen));
       let strokes = 20;
-      for i in 0..strokes {
-        let from = (FREE.0, FREE.1 + i as f32 * 3.0);
-        app.gesture(&[wave(0, from), wave(1, from), wave(2, from)]);
-      }
+      app.step(|a| {
+        for i in 0..strokes {
+          let from = (FREE.0, FREE.1 + i as f32 * 3.0);
+          a.down(wave(0, from));
+          a.drag_to(wave(1, from));
+          a.drag_to(wave(2, from));
+          a.up();
+        }
+      });
       phase(app, "undo burst", &mut |a| a.step(|a| a.undo(strokes)));
       phase(app, "redo burst", &mut |a| a.step(|a| a.redo(strokes)));
       undo = strokes;

@@ -1,0 +1,233 @@
+// Work budgets of the web host (M19-6): what the app around the canvas does for each action, counted by the viewer, on
+// a small page and on one with much ink, both with a PDF page and a picture. `smoke.js` runs them;
+// `crates/oxnote-canvas/tests/budgets.rs` has the canvas on every kind of page.
+
+const crypto = require("node:crypto");
+
+const PICTURE = { x: 330, y: 120, width: 100, height: 60 };
+const LARGE_COPIES = 60;
+
+// ops that add the two pages, and the picture's bytes; `ink` and `pdf` are blocks of the notebook, so that strokes and
+// pages are encoded as the store does
+function budgetPages({ ink, pdf, png }) {
+  const ops = [];
+  const push = (op) => ops.push(JSON.stringify({ seq: ops.length + 1, clock: 3_000_000 + ops.length, time: 0, op }));
+  const hash = crypto.createHash("sha256").update(png).digest("hex");
+  const picture = crypto.randomUUID();
+  push({
+    type: "add_asset",
+    asset: { id: picture, hash: `sha256:${hash}`, size: png.length, media_type: "image/png" },
+  });
+  const section = crypto.randomUUID();
+  push({ type: "create_section", id: section, pos: "a9", name: "Budgets" });
+  for (const [title, copies] of [["Budget small", 1], ["Budget large", LARGE_COPIES]]) {
+    const page = crypto.randomUUID();
+    push({ type: "create_page", id: page, section, pos: title === "Budget small" ? "a0" : "a1", title });
+    const block = (pos, position, content) =>
+      push({ type: "create_block", page, pos, block: { id: crypto.randomUUID(), position, content } });
+    block("a0", { x: 0, y: 700 }, pdf.content);
+    for (let i = 0; i < copies; i++) {
+      const strokes = ink.content.strokes.map((s) => ({ ...s, id: crypto.randomUUID() }));
+      const pos = `b${String(i).padStart(2, "0")}`;
+      block(pos, { x: 40 + (i % 4) * 150, y: 420 + Math.floor(i / 4) * 160 }, { kind: "ink", strokes });
+    }
+    const { x, y, width, height } = PICTURE;
+    block("c000", { x, y }, { kind: "image", asset: picture, size: { width, height } });
+  }
+  return { log: `${ops.join("\n")}\n`, asset: { path: `assets/${hash.slice(0, 2)}/${hash}`, bytes: [...png] } };
+}
+
+// no frame asked for, no tile or asset under way: what is on screen stays
+async function quiet(page) {
+  await page.waitForFunction(() => window.oxnote.quiet(), null, { polling: 10, timeout: 30000 });
+}
+
+const NAMES = ["frames", "redraws", "patches", "prepares", "geometry"];
+
+// what `action` costs until the page is quiet, and the frames drawn after that
+async function cost(page, action) {
+  const read = () =>
+    page.evaluate(() => {
+      const v = window.oxnote.viewer();
+      return [window.__frames, v.page_renders(), v.page_patches(), v.prepares(), v.geometry_bytes()];
+    });
+  await quiet(page);
+  const before = await read();
+  await action();
+  await quiet(page);
+  const after = await read();
+  await page.waitForTimeout(60);
+  const rest = await read();
+  const of = Object.fromEntries(NAMES.map((n, i) => [n, after[i] - before[i]]));
+  return { ...of, rest: rest[0] - after[0] };
+}
+
+async function hostBudgets(page, check, cdp) {
+  await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    const frame = v.frame.bind(v);
+    window.__frames = 0;
+    v.frame = (...a) => (window.__frames++, frame(...a));
+    v.pace_tip(false);
+  });
+  for (const title of ["Budget small", "Budget large"]) {
+    const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+    await row(title).click();
+    await quiet(page);
+    // of the ink of the page
+    const coarse = title === "Budget small" ? 32 * 1024 : 1200 * 1024;
+    const run = async (name, most, least, action) => {
+      const c = await cost(page, action);
+      const over = NAMES.filter((n) => c[n] > (most[n] ?? 0));
+      const under = Object.entries(least).filter(([n, v]) => c[n] < v);
+      const text = NAMES.filter((n) => c[n] > 0).map((n) => `${n} ${c[n]}`).join(", ");
+      check(
+        over.length + under.length === 0 && c.rest <= (most.rest ?? 0),
+        `web budget (${title}, ${name}): ${text || "nothing"}` +
+          over.map((n) => `; ${n} over ${most[n] ?? 0}`).join("") +
+          under.map(([n, v]) => `; ${n} under ${v}`).join("") +
+          (c.rest > 0 ? `; ${c.rest} frames at rest` : ""),
+      );
+    };
+    const tool = (name) => page.evaluate((t) => window.oxnote.setTool(t), name);
+    const box = await page.locator("#canvas").boundingBox();
+    // page points to window pixels
+    const at = async (x, y) => {
+      const s = await page.evaluate(() => JSON.parse(window.oxnote.viewer().view_state()));
+      const k = (s.zoom * 96) / 72;
+      return [box.x + (x - s.x) * k, box.y + (y - s.y) * k];
+    };
+    const [x, y] = await at(60, 200);
+    const move = async (points) => {
+      for (const [px, py] of points) {
+        await page.mouse.move(px, py);
+        await quiet(page);
+      }
+    };
+    const line = (n, y0) => Array.from({ length: n }, (_, i) => [x + (i + 1) * 8, y0 + (i % 2) * 4]);
+
+    for (const name of ["pen", "pencil", "marker", "eraser", "lasso"]) {
+      await tool(name);
+      await page.mouse.move(x, y);
+      await run(`hover ${name}`, { frames: 8 }, { frames: 1 }, () => move(line(8, y)));
+    }
+
+    // the first stroke of a tool starts a new layer
+    for (const [name, dy] of [["pen", 0], ["marker", 50]]) {
+      await tool(name);
+      const y0 = y + dy;
+      await page.mouse.move(x, y0);
+      await page.mouse.down();
+      await move(line(6, y0));
+      await page.mouse.up();
+      await page.mouse.move(x, y0 + 20);
+      await page.mouse.down();
+      // two more than moves, for the timer that snaps a stroke held still; on a slow machine it fires only at the lift
+      const [patches, snapped] = name === "pen" ? [0, 0] : [12, 1];
+      await run(`${name} write`, { frames: 12, patches, rest: 1 }, { frames: 1 }, () => move(line(10, y0 + 20)));
+      await run(`${name} lift`, { frames: 2, redraws: 1, patches: snapped }, { redraws: 1 }, () => page.mouse.up());
+    }
+
+    await tool("text");
+    // each key prepares the page on the only thread (M19-9), but sends none of its ink
+    await run("text click", { frames: 20, redraws: 3, prepares: 1, geometry: coarse }, { prepares: 1 }, async () =>
+      page.mouse.click(...(await at(60, 330))),
+    );
+    // once more when the text is written, with a frame every 100 ms until then
+    await run("text keys", { frames: 20, redraws: 5, prepares: 4 }, { prepares: 1, redraws: 1 }, () =>
+      page.keyboard.type("box"),
+    );
+    await page.keyboard.press("Escape");
+
+    await tool("eraser");
+    await page.mouse.move(x + 40, y - 20);
+    await run("erase", { frames: 12, redraws: 2 }, { redraws: 1 }, async () => {
+      await page.mouse.down();
+      await move(Array.from({ length: 8 }, (_, i) => [x + 40, y - 20 + i * 3]));
+      await page.mouse.up();
+    });
+    await run("undo", { frames: 2, redraws: 2 }, { redraws: 1 }, () => page.keyboard.press("Control+z"));
+
+    const middle = await at(PICTURE.x + PICTURE.width / 2, PICTURE.y + PICTURE.height / 2);
+    for (const [name, [cx, cy], w, h] of [
+      ["ink", [x + 40, y + 20], 70, 14],
+      ["highlighter", [x + 40, y + 70], 70, 14],
+      ["picture", middle, 80, 55],
+    ]) {
+      await tool("lasso");
+      const loop = [[-w, -h], [w, -h], [w, h], [-w, h], [-w, -h + 2]].map(([dx, dy]) => [cx + dx, cy + dy]);
+      await page.mouse.move(...loop[0]);
+      await page.mouse.down();
+      await run(`lasso around ${name}`, { frames: 7 }, { frames: 1 }, async () => {
+        await move(loop.slice(1));
+        await page.mouse.up();
+      });
+      await page.mouse.move(cx, cy);
+      await page.mouse.down();
+      await page.mouse.move(cx + 6, cy + 4);
+      const drag = Array.from({ length: 8 }, (_, i) => [cx + 10 + i * 4, cy + 6 + i * 2]);
+      await run(`drag ${name}`, { frames: 8 }, { frames: 1 }, () => move(drag));
+      // over budget (M19-9): the placeholder of a picture lies among the ink
+      const relaid = name === "picture" ? { prepares: 1, geometry: coarse } : {};
+      await run(`drop ${name}`, { frames: 2, redraws: 2, ...relaid }, { redraws: 1 }, () => page.mouse.up());
+      await page.keyboard.press("Control+z");
+    }
+
+    await tool("pen");
+    for (let i = 0; i < 6; i++) {
+      await page.mouse.move(x, y + 90 + i * 4);
+      await page.mouse.down();
+      await page.mouse.move(x + 30, y + 90 + i * 4);
+      await page.mouse.up();
+    }
+    // the keys of one task: one frame, however many
+    const burst = (key) =>
+      page.evaluate((key) => {
+        const init = { key, ctrlKey: true, bubbles: true, cancelable: true };
+        for (let i = 0; i < 6; i++) document.body.dispatchEvent(new KeyboardEvent("keydown", init));
+      }, key);
+    await run("undo burst", { frames: 2, redraws: 2 }, { redraws: 1 }, () => burst("z"));
+    await run("redo burst", { frames: 2, redraws: 2 }, { redraws: 1 }, () => burst("y"));
+
+    // a frame each while the view moves, and nothing of the page is prepared or sent
+    const moving = { frames: 400, redraws: 400 };
+    const [mx, my] = [box.x + box.width / 2, box.y + box.height / 2];
+    const zoom = async (deltaY) => {
+      await page.keyboard.down("Control");
+      await page.mouse.wheel(0, deltaY);
+      await page.keyboard.up("Control");
+    };
+    const finger = (type, points) =>
+      cdp.send("Input.dispatchTouchEvent", { type, touchPoints: points.map((p) => ({ x: mx, y: p, id: 0 })) });
+    await tool("hand");
+    await page.mouse.move(mx, my);
+    for (const [name, action] of [
+      ["wheel", () => page.mouse.wheel(0, 240)],
+      ["pan", async () => {
+        await page.mouse.down();
+        await move([[mx - 10, my - 20], [mx - 20, my - 40], [mx - 30, my - 60]]);
+        await page.mouse.up();
+      }],
+      ["fling", async () => {
+        await finger("touchStart", [my + 90]);
+        for (let i = 1; i < 10; i++) {
+          await finger("touchMove", [my + 90 - i * 14]);
+          await page.waitForTimeout(8);
+        }
+        await finger("touchEnd", []);
+      }],
+      ["zoom in", () => zoom(-240)],
+      ["zoom out", () => zoom(240)],
+      ["jump", () => page.mouse.wheel(0, 8000)],
+    ]) {
+      await run(name, moving, { redraws: 1 }, action);
+    }
+
+    await page.locator('#tree .page[data-page="0"]').click();
+    await run("switch", { frames: 40, redraws: 40, prepares: 2, geometry: coarse }, { prepares: 1, redraws: 1 }, () =>
+      row(title).click(),
+    );
+  }
+}
+
+module.exports = { budgetPages, hostBudgets };

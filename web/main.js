@@ -963,6 +963,8 @@ async function main() {
     pdfMode: () => (worker ? "worker" : "inline"),
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
+    // no frame asked for, no typed text to be written, no tile or asset under way
+    quiet: () => !pending && !tickTimer && workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,
     ticketsDropped: () => ticketsDropped,

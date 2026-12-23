@@ -338,6 +338,11 @@ impl Viewer {
     self.canvas.page_patches() as u32
   }
 
+  /// How often the page was prepared so far (tests).
+  pub fn prepares(&self) -> u32 {
+    self.canvas.prepares() as u32
+  }
+
   /// Bytes of prepared page geometry sent to the GPU so far (tests).
   pub fn geometry_bytes(&self) -> f64 {
     self.canvas.geometry_bytes() as f64

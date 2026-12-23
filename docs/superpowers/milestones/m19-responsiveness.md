@@ -257,18 +257,22 @@ over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
 
 - **CI work budgets (no timing):** `crates/oxnote-canvas/tests/budgets.rs` counts redraws, patches, instances, draws,
   upload bytes, jobs, prepares, strokes/blocks touched, log writes, UI-thread allocations and post-action frames on Mesa
-  llvmpipe; readback-host budgets replace the flaky wall-clock checks in `crates/oxnote-desktop/tests/automation.rs`
-  (`latency_relative`, keeping `latency_full` for on-request timing); web-host budgets run in `web/test/smoke.js`.
+  llvmpipe, with budgets per kind of page (a PDF page uploads no ink, an ink page no PDF). The hosts have their own table
+  over the same actions on a small and a large page with ink, a PDF page and a picture:
+  `each_action_stays_within_its_work_budget` in `crates/oxnote-desktop/tests/automation.rs` (readback host; replaces the
+  wall-clock check `latency_relative`, `latency_full` stays for timing on request) and `web/test/budgets.js`, run by `web/test/smoke.js`. Both also have
+  lower bounds: a text that is never prepared, or an edit that is never drawn, fails.
 - **On-request time budgets:** `cargo run --release -p oxnote-canvas --example bench -- --matrix [--quick]
-  [--against <base bench>]` reports frame and input-to-present p50/p95/max per cell (~76 s with `--quick` on an Intel
-  iGPU) and compares two builds interleaved, flagging only cells slower beyond the measured spread; replaces `--cases`.
-- **Found and fixed locally:** `Renderer::upload` recreated every ink buffer and tile cache whenever a page was prepared
-  again (e.g. every text keystroke re-uploaded 12 to 24 MiB of coarse ink and 3.9 MiB of tiles: 83 ms per keystroke on
-  the large mixed page). Fingerprinting each buffer and tile during background prepare (`print.rs`) and tracking hidden
-  strokes per buffer/tile (`levels_hidden`, `highlighter_hidden`, `hidden_tiles`) keeps unchanged buffers and tiles on
-  the GPU: text keystrokes drop from 83 ms to 4.7 ms frame / 7.2 ms input-to-present on the large mixed page (0 ink
-  bytes re-uploaded), and `undo burst` tile uploads drop from 3.9 MiB to 28 KiB (UI allocations 4.7 MiB -> 275 KiB).
-  Regression tests in `crates/oxnote-canvas/tests/golden.rs`.
+  [--against <base bench>]` reports frame, input-to-present and background prepare time p50/p95/max per cell (about 40 s
+  with `--quick` on an Intel iGPU) and compares two builds interleaved, flagging only cells slower beyond the measured
+  spread; cells that only one build has are listed, and nothing to compare is an error. Replaces `--cases`.
+- **Found and fixed:** `Renderer::upload` recreated every ink buffer and tile whenever a page was prepared again (every
+  text keystroke sent 12 to 24 MiB of coarse ink and 3.9 MiB of tiles: 83 ms per keystroke on the large mixed page). An
+  ink buffer (`ink_buffer.rs`) now knows the fingerprint (`print.rs`) of what it holds: any write other than of exactly
+  that content clears it, and an upload keeps only buffers that hold what the prepared page wants. Text keystrokes drop
+  from 83 ms to 4.7 ms frame and 7.2 ms input-to-present there, and `undo burst` tile uploads from 3.9 MiB to 28 KiB.
+  `a_page_prepared_after_random_edits_looks_new` (`tests/golden.rs`) compares random edits, undo, drags, zooms and
+  evictions with a new canvas, pixel by pixel.
 
 ### M19-9 Whole-page prepare and coarse ink upload on non-text and first-stroke edits
 
@@ -277,16 +281,22 @@ Status: open (found by M19-6, 2026-12-23).
 Two classes of edits remain over the ideal M19 budget on large ink and mixed pages (recorded with `Over budget (M19-9)`
 in `crates/oxnote-canvas/tests/budgets.rs`):
 
+- **Per-keystroke whole-page prepare (the urgent one):** every change of a text block prepares the whole page
+  again, and once more when the text is written after a pause: about 245 ms on 20,000 strokes and 165 ms on the large
+  mixed page (release, Intel iGPU machine; 4 ms on the 600-page PDF, 1 ms on pictures). It was as slow before M19-6.
+  - *Desktop:* a worker thread prepares, so scrolling and writing stay smooth, but a letter shows only once its prepare
+    is done: about a quarter of a second after the key, and about four updates a second while typing.
+  - *Web:* the page's only thread prepares, inside the frame: 250 ms per key on 12,000 strokes in Chromium, during which
+    nothing else happens (no scrolling, no pen).
 - **Coarse ink re-upload on block/ink prepare:** `Scene::shapes[1..LEVELS]` puts all coarse ink and image placeholders
-  in one buffer per level. Creating the first stroke layer (`stroke first`), moving a picture (`drag picture drop`), or
-  an `undo burst`/`redo burst` that re-prepares the page changes `scene.shapes` and re-uploads 20 to 23 MiB of coarse
-  ink on the UI thread: Intel iGPU input-to-present p95 14.3 ms (`ink drag picture drop`), 18.2 to 30.9 ms (`stroke
-  first`), 13.2 to 79.7 ms (`undo burst`), 12.0 to 42.1 ms (`redo burst`), 79.3 ms (`mixed drag picture drop`), 81.3 ms
-  (`mixed switch`).
-- **Per-keystroke whole-page prepare:** each text keystroke (`type keys`) prepares the entire page again (3 prepares for
-  3 keys, ~7.2 ms input-to-present on the large mixed page) instead of updating only the edited text block's layout.
+  in one buffer per level. Whatever changes it sends 20 to 23 MiB on the UI thread: creating the first stroke layer
+  (`stroke first`), moving a picture (`drag picture drop`), an `undo burst`/`redo burst` that prepares the page again,
+  and **writing, then typing**: the first key after a stroke (`type after ink`) sends the coarse ink once, because the
+  stroke was appended to the buffers. Intel iGPU input-to-present p95: 9.0 ms (`ink type after ink`), 26.9 ms (`mixed
+  type after ink`), 16.0 to 32.0 ms (`stroke first`), 12.8 to 79.7 ms (`undo burst`), up to 39.6 ms (`redo burst`),
+  78.6 ms (`mixed drag picture drop`), 79.5 ms (`mixed switch`).
 
-Expected: coarse ink buffers are updated incrementally or separated from non-ink placeholders (and page-switch uploads
-staged/chunked), and text keystrokes re-lay out only the active text block without preparing the whole page. Verify by
-tightening `ALL_INK_KIB` and `type keys` in `crates/oxnote-canvas/tests/budgets.rs` and comparing with
-`bench -- --matrix --against`.
+Expected: a key lays out only its text block and shows in the next frame on both hosts; coarse ink buffers are updated
+incrementally or separated from non-ink placeholders (and page-switch uploads staged/chunked). Verify by tightening
+`ALL_INK_KIB` and `type keys` in `crates/oxnote-canvas/tests/budgets.rs`, the text rows of the two host tables, and by
+the `prepare` column of `bench -- --matrix --against`.

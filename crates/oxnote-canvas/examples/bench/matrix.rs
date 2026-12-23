@@ -1,6 +1,6 @@
 //! Frame times of the page x action matrix (`tests/matrix/`), and the same for another build next to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 use super::*;
@@ -13,9 +13,9 @@ mod driver;
 const SCALE: f32 = 1.25;
 /// Passes over the actions of a page in one process.
 const PASSES: usize = 3;
+const QUICK_PASSES: usize = 1;
 /// Processes per build, taking turns.
 const ROUNDS: usize = 5;
-const QUICK_ROUNDS: usize = 3;
 /// A cell that got slower does so in as many further rounds.
 const CONFIRMING_ROUNDS: usize = 5;
 /// Slower by less than both is not reported.
@@ -51,43 +51,57 @@ fn options(mut args: impl Iterator<Item = String>) -> Options {
   o
 }
 
-/// Per cell: frame p50/p95/max and input-to-present p50/p95/max, in ms.
-type Cells = BTreeMap<String, [f64; 6]>;
-const NUMBERS: [&str; 6] = [
-  "frame p50",
-  "frame p95",
-  "frame max",
-  "input p50",
-  "input p95",
-  "input max",
-];
-const COMPARED: [usize; 4] = [0, 1, 3, 4];
+/// Per cell, p50/p95/max in ms of each of [`TIMES`] that it has.
+type Cells = BTreeMap<String, Vec<f64>>;
+/// What the thread that draws needs for a frame, from the input to the picture, and what preparing the page again takes
+/// before that picture shows the edit: on a worker in the desktop, on the only thread on the web.
+const TIMES: [&str; 3] = ["frame", "input", "prepare"];
+const POINTS: [&str; 3] = ["p50", "p95", "max"];
 
 /// `--matrix [--quick] [--against <binary>] [--page <.one or dir> <page number>] [part of a cell's name]...`
 pub(super) fn run(args: impl Iterator<Item = String>) {
   let o = options(args);
   let Some(other) = &o.against else {
     let cells = measure(&o);
+    if cells.is_empty() {
+      eprintln!("no cells matched filter {:?}", o.only);
+      std::process::exit(1);
+    }
     for (name, v) in &cells {
-      match o.raw {
-        true => println!(
-          "cell\t{name}\t{}\t{}\t{}\t{}\t{}\t{}",
-          v[0], v[1], v[2], v[3], v[4], v[5]
-        ),
-        false => println!(
-          "{name:44} frame {:6.3}/{:6.3}/{:6.3}  input {:6.3}/{:6.3}/{:6.3}",
-          v[0], v[1], v[2], v[3], v[4], v[5]
-        ),
+      if o.raw {
+        let v: Vec<_> = v.iter().map(f64::to_string).collect();
+        println!("cell\t{name}\t{}", v.join("\t"));
+        continue;
       }
+      print!("{name:44}");
+      for (time, v) in TIMES.iter().zip(v.chunks(3)) {
+        print!("  {time} {:6.3}/{:6.3}/{:6.3}", v[0], v[1], v[2]);
+      }
+      println!();
     }
     return;
   };
   let this = std::env::current_exe().expect("this binary");
   let this = this.to_str().expect("path");
-  let rounds = if o.quick { QUICK_ROUNDS } else { ROUNDS };
-  let (mut base, mut new) = turns(other, this, &o, &o.only, rounds);
+  let (mut base, mut new) = turns(other, this, &o, &o.only, ROUNDS);
+  // what only one build has is no reason to call the other good
+  let all: BTreeSet<_> = base[0].keys().chain(new[0].keys()).collect();
+  let (both, one): (Vec<_>, Vec<_>) = all
+    .into_iter()
+    .partition(|n| base[0].contains_key(*n) && new[0].contains_key(*n));
+  for name in one {
+    println!("NOT COMPARED {name}: only one build has it");
+  }
+  if both.is_empty() {
+    eprintln!("nothing to compare for {:?}", o.only);
+    std::process::exit(1);
+  }
+  if let Some(name) = both.iter().find(|n| base[0][**n].len() != new[0][**n].len()) {
+    println!("NOT COMPARED all numbers of {name} and maybe others: one build measures fewer");
+  }
+  let compared = both.len();
   let suspects = slower(&base, &new);
-  println!("{} cells, {} to look at again", new[0].len(), suspects.len());
+  println!("{compared} cells compared, {} to look at again", suspects.len());
   if suspects.is_empty() {
     return;
   }
@@ -99,7 +113,8 @@ pub(super) fn run(args: impl Iterator<Item = String>) {
     .filter(|c| suspects.iter().any(|s| (&s.0, s.1) == (&c.0, c.1)))
     .collect();
   for (name, n, before, after) in &confirmed {
-    println!("SLOWER {name:44} {} {before:.3} -> {after:.3} ms", NUMBERS[*n]);
+    let (time, point) = (TIMES[n / 3], POINTS[n % 3]);
+    println!("SLOWER {name:44} {time} {point} {before:.3} -> {after:.3} ms");
   }
   println!("{} cells got slower", confirmed.len());
   if !confirmed.is_empty() {
@@ -139,8 +154,7 @@ fn child(binary: &str, o: &Options, only: &[String]) -> Cells {
   let cells = text.lines().filter_map(|l| l.strip_prefix("cell\t")).map(|l| {
     let mut parts = l.split('\t');
     let name = parts.next().expect("name").to_string();
-    let mut number = || parts.next().expect("number").parse().expect("number");
-    (name, [number(), number(), number(), number(), number(), number()])
+    (name, parts.map(|n| n.parse().expect("number")).collect())
   });
   cells.collect()
 }
@@ -150,14 +164,14 @@ fn child(binary: &str, o: &Options, only: &[String]) -> Cells {
 fn slower(base: &[Cells], new: &[Cells]) -> Vec<(String, usize, f64, f64)> {
   let mut out = Vec::new();
   for name in new[0].keys() {
-    for n in COMPARED {
+    for n in (0..3 * TIMES.len()).filter(|n| POINTS[n % 3] != "max") {
       let sorted = |runs: &[Cells]| {
-        let mut v: Vec<f64> = runs.iter().filter_map(|r| r.get(name)).map(|c| c[n]).collect();
+        let mut v: Vec<f64> = runs.iter().filter_map(|r| r.get(name)?.get(n).copied()).collect();
         v.sort_by(f64::total_cmp);
         v
       };
       let (b, a) = (sorted(base), sorted(new));
-      // a cell the other build does not have
+      // a cell or a number the other build does not have
       let (Some(highest), Some(lowest)) = (b.last(), a.first()) else {
         continue;
       };
@@ -206,29 +220,28 @@ fn measure(o: &Options) -> Cells {
         })
       }),
     );
-    let mut frames: BTreeMap<String, (Vec<Duration>, Vec<Duration>)> = BTreeMap::new();
-    for pass in 0..=PASSES {
+    let passes = if o.quick { QUICK_PASSES } else { PASSES };
+    let mut frames: BTreeMap<String, [Vec<Duration>; 3]> = BTreeMap::new();
+    for pass in 0..=passes {
       for action in &actions {
         actions::run(&mut app, action, |phase, _, app| {
           let cell = format!("{name} {phase}");
           // the first pass warms up
           if pass > 0 && wanted(&o.only, &cell) {
             let entry = frames.entry(cell).or_default();
-            entry.0.extend(&app.frame_times);
-            entry.1.extend(&app.times);
+            for (all, new) in entry.iter_mut().zip([&app.frame_times, &app.times, &app.prepare_times]) {
+              all.extend(new);
+            }
           }
         });
       }
     }
-    for (cell, (mut f, mut i)) in frames {
-      f.sort();
-      i.sort();
-      let f_max = *f.last().expect("frames");
-      let i_max = *i.last().expect("frames");
-      cells.insert(
-        cell,
-        [pct(&f, 50), pct(&f, 95), f_max, pct(&i, 50), pct(&i, 95), i_max].map(ms),
-      );
+    for (cell, times) in frames {
+      let points = times.into_iter().filter(|t| !t.is_empty()).flat_map(|mut t| {
+        t.sort();
+        [pct(&t, 50), pct(&t, 95), t[t.len() - 1]].map(ms)
+      });
+      cells.insert(cell, points.collect());
     }
   };
   if let Some((path, number)) = &o.file {

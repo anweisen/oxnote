@@ -7,14 +7,17 @@
 // restarted without a resend loop and that a PDF missing from the folder is not asked for every frame, and that the
 // Sync button and panel list sync problems (a missing asset, a cloud placeholder, a file that cannot be read) and
 // refuse edits while this browser's own log cannot be read, that a stroke held still snaps to a shape and one drawn
-// during a stall does not, that a hovering pen or mouse shows its tip in place of the cursor, that the pen settings draw and survive a reload, and that a page background (a grid set by
-// another device's log) is drawn. The notebook folder on disk is never written. Needs `sh scripts/build-web.sh` first.
+// during a stall does not, that a hovering pen or mouse shows its tip in place of the cursor, that the pen settings draw
+// and survive a reload, and that a page background (a grid set by another device's log) is drawn. The work budgets of
+// the web host (budgets.js) run on pages of their own. The notebook folder on disk is never written. Needs
+// `sh scripts/build-web.sh` first.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright");
+const { budgetPages, hostBudgets } = require("./budgets.js");
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
@@ -87,7 +90,8 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
         const wheel = { deltaY: -500, ctrlKey: true, clientX, clientY, cancelable: true, bubbles: true };
         document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
       }
-      for (let i = 0; pendingTiles && i < 300 && window.oxnote.tilesInFlight() === 0; i++) {
+      const until = performance.now() + 20000;
+      while (pendingTiles && held.length === 0 && performance.now() < until) {
         await new Promise(requestAnimationFrame);
       }
       await window.oxnote.open(list);
@@ -965,13 +969,16 @@ server.listen(0, async () => {
     check(!(await page.isDisabled("#save")), "the notebook still open can still be saved");
 
     // edits made while Save writes stay unsaved and are written by the next Save
-    await page.evaluate(() => (window.__oxnoteFs.delayMs = 2000));
+    await page.evaluate(() => {
+      window.__oxnoteFs.hold = new Promise((ok) => (window.__letWrite = ok));
+    });
     await page.click("#save");
     await penStroke(page, 0.5, 0.6);
     const during = await page.textContent("#status");
     check(!/^saved/.test(during), `the stroke was drawn while saving (${during})`);
+    await page.evaluate(() => window.__letWrite());
     await page.waitForFunction(() => /^sav(ed|ing failed)/.test(document.getElementById("status").textContent));
-    await page.evaluate(() => (window.__oxnoteFs.delayMs = 0));
+    await page.evaluate(() => (window.__oxnoteFs.hold = null));
     const firstSave = await page.evaluate(() => {
       const out = {};
       for (const [p, bytes] of Object.entries(window.__oxnoteFs.written)) {
@@ -2112,18 +2119,18 @@ server.listen(0, async () => {
         await finger("touchMove", [[fx, fy + 108 - i * 12]], at(i));
       }
       await finger(endType, [], at(19));
-      return Date.now();
     };
-    const ended = await flick();
-    const atEnd = await viewState(flingPage);
-    await flingPage.waitForTimeout(Math.max(0, 50 - (Date.now() - ended)));
-    const at50 = await viewState(flingPage);
-    await flingPage.waitForTimeout(Math.max(0, 200 - (Date.now() - ended)));
-    const at200 = await viewState(flingPage);
+    // read as the finger lifts: on a slow machine the fling is over before a call from here
+    await flingPage.evaluate(() => {
+      const lifted = () => (window.__liftY = JSON.parse(window.oxnote.viewer().view_state()).y);
+      window.addEventListener("pointerup", lifted, { capture: true, once: true });
+    });
+    await flick();
     const rest = await settled(flingPage, 4000);
+    const liftY = await flingPage.evaluate(() => window.__liftY);
     check(
-      at50.y > atEnd.y - 0.01 && at200.y > at50.y + 1,
-      `a flung page keeps moving after the finger lifts (y ${atEnd.y} -> ${at50.y} -> ${at200.y})`,
+      rest.y > liftY + 1,
+      `a flung page keeps moving after the finger lifts (y ${liftY} -> ${rest.y})`,
     );
     check(!rest.animating && rest.ms <= 2000, `the fling comes to rest within 2 s (${rest.ms} ms, y ${rest.y})`);
     check((await takeDowns(flingPage)).length === 0, "the finger does not draw");
@@ -2459,162 +2466,16 @@ server.listen(0, async () => {
       check(peakHeap <= 16 * 1024 * 1024, "JS heap stayed within 16 MiB");
       check(wasmOpen > 0 && (await wasmMb()) <= 32, "wasm memory stayed within 32 MB");
 
-      // M19-6: web host work-count budgets across tools and navigation on the multi-page notebook (page 0: PDF + ink +
-      // image, and the largest ink page): hover, pen write, highlighter write, lasso and drag never redraw the page,
-      // text edits do not re-upload unchanged ink, and frames stop once settled.
-      const inkPageRow = await memPage.evaluate(() =>
-        [...document.querySelectorAll("#tree .page")].find((e) => e.textContent === "Mem Ink 5")?.dataset.page,
-      );
-      const counters = () =>
-        memPage.evaluate(() => {
-          const v = window.oxnote.viewer();
-          return { renders: v.page_renders(), patches: v.page_patches(), geom: v.geometry_bytes() };
-        });
-      const raf = () => memPage.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
-      for (const [label, row] of [["mixed", "0"], ["ink", inkPageRow]]) {
-        await memPage.locator(`#tree .page[data-page="${row}"]`).click();
-        await settle(memPage);
-        await memPage.evaluate(() => window.oxnote.viewer().pace_tip(false));
-        const b = await memPage.locator("#canvas").boundingBox();
-        const [bx, by] = [b.x + b.width * 0.3, b.y + b.height * 0.35];
-
-        // hover with tip tools never redraws or patches the page
-        for (const tool of ["pen", "marker", "eraser", "lasso"]) {
-          await memPage.evaluate((t) => window.oxnote.setTool(t), tool);
-          await memPage.mouse.move(bx, by);
-          await raf();
-          const c0 = await counters();
-          for (let i = 1; i <= 8; i++) {
-            await memPage.mouse.move(bx + i * 8, by + (i % 2) * 5);
-            await raf();
-          }
-          const c1 = await counters();
-          check(
-            c1.renders === c0.renders && c1.patches === c0.patches,
-            `web budget (${label} hover ${tool}): 0 page redraws/patches (${c1.renders - c0.renders}/${c1.patches - c0.patches})`,
-          );
-        }
-
-        // pen stroke: first stroke starts ink layer; steady-state write moves never redraw the page
-        await memPage.evaluate(() => window.oxnote.setTool("pen"));
-        await penStroke(memPage, 0.25, 0.35);
-        await raf();
-        await memPage.mouse.move(bx, by + 60);
-        await memPage.mouse.down();
-        await raf();
-        const pen0 = await counters();
-        for (let i = 1; i <= 10; i++) {
-          await memPage.mouse.move(bx + i * 8, by + 60 + (i % 2) * 8);
-          await raf();
-        }
-        const pen1 = await counters();
-        await memPage.mouse.up();
-        await raf();
-        check(
-          pen1.renders === pen0.renders,
-          `web budget (${label} pen write): 0 page redraws during moves (${pen1.renders - pen0.renders})`,
-        );
-
-        // text edit: typing into a text box does not re-upload unchanged ink geometry
-        await memPage.evaluate(() => window.oxnote.setTool("text"));
-        await memPage.mouse.click(bx + 180, by);
-        await raf();
-        const txt0 = await counters();
-        await memPage.keyboard.type("ok");
-        await raf();
-        const txt1 = await counters();
-        await memPage.keyboard.press("Escape");
-        await raf();
-        check(
-          txt1.geom === txt0.geom,
-          `web budget (${label} text keys): 0 ink geometry re-uploaded (${txt1.geom - txt0.geom} B)`,
-        );
-
-        // highlighter write: moves patch surroundings without redrawing the whole page
-        await memPage.evaluate(() => window.oxnote.setTool("marker"));
-        await memPage.mouse.move(bx, by + 110);
-        await memPage.mouse.down();
-        await memPage.mouse.move(bx + 12, by + 110);
-        await memPage.mouse.up();
-        await raf();
-        await memPage.mouse.move(bx, by + 135);
-        await memPage.mouse.down();
-        await raf();
-        const hi0 = await counters();
-        for (let i = 1; i <= 8; i++) {
-          await memPage.mouse.move(bx + i * 8, by + 135);
-          await raf();
-        }
-        const hi1 = await counters();
-        await memPage.mouse.up();
-        await raf();
-        check(
-          hi1.renders === hi0.renders && hi1.patches > hi0.patches,
-          `web budget (${label} highlighter write): 0 page redraws, patches > 0 (${hi1.renders - hi0.renders}/${hi1.patches - hi0.patches})`,
-        );
-
-        // lasso draw and ink drag moves never redraw the page
-        await memPage.evaluate(() => window.oxnote.setTool("lasso"));
-        const loop = [
-          [bx - 16, by + 40],
-          [bx + 110, by + 40],
-          [bx + 110, by + 90],
-          [bx - 16, by + 90],
-          [bx - 16, by + 42],
-        ];
-        await memPage.mouse.move(...loop[0]);
-        await memPage.mouse.down();
-        await raf();
-        const las0 = await counters();
-        for (const pt of loop.slice(1)) {
-          await memPage.mouse.move(...pt, { steps: 4 });
-          await raf();
-        }
-        const las1 = await counters();
-        await memPage.mouse.up();
-        await raf();
-        check(
-          las1.renders === las0.renders,
-          `web budget (${label} lasso draw): 0 page redraws (${las1.renders - las0.renders})`,
-        );
-        await memPage.mouse.move(bx + 40, by + 65);
-        await memPage.mouse.down();
-        await memPage.mouse.move(bx + 46, by + 69);
-        await raf();
-        const drg0 = await counters();
-        for (let i = 1; i <= 8; i++) {
-          await memPage.mouse.move(bx + 46 + i * 5, by + 69 + i * 3);
-          await raf();
-        }
-        const drg1 = await counters();
-        await memPage.mouse.up();
-        await raf();
-        check(
-          drg1.renders === drg0.renders,
-          `web budget (${label} drag ink move): 0 page redraws (${drg1.renders - drg0.renders})`,
-        );
-
-        // undo/redo burst + wheel + zoom settle with 0 frames drawn at rest
-        for (let i = 0; i < 4; i++) await memPage.keyboard.press("Control+z");
-        for (let i = 0; i < 4; i++) await memPage.keyboard.press("Control+y");
-        await wheelZoom(memPage, 0.5, 0.5, -120);
-        await still(memPage);
-        await wheelZoom(memPage, 0.5, 0.5, 120);
-        await still(memPage);
-        await settle(memPage);
-        const idleFrames = await memPage.evaluate(async () => {
-          const v = window.oxnote.viewer();
-          const f = v.frame.bind(v);
-          let n = 0;
-          v.frame = (...a) => (n++, f(...a));
-          await new Promise((done) => setTimeout(done, 250));
-          delete v.frame;
-          return n;
-        });
-        check(idleFrames === 0, `web budget (${label} rest): 0 frames drawn after settling (${idleFrames})`);
-      }
-
       await memPage.close();
+
+      // M19-6
+      const budgetPage = await start(browser, errors);
+      const { log, asset } = budgetPages({ ink: sampleInk, pdf: samplePdf, png: await blackPng(budgetPage) });
+      await pickFolder(budgetPage, notebook, {
+        extra: [asset, { path: "log/00000000-0000-4000-8000-0000000000dd/00000000.jsonl", bytes: [...Buffer.from(log)] }],
+      });
+      await hostBudgets(budgetPage, check, await budgetPage.context().newCDPSession(budgetPage));
+      await budgetPage.close();
     }
 
     // web/pkg from an older build than the page (cargo build does not build it)

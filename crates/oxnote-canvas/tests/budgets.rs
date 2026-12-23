@@ -47,7 +47,7 @@ const NONE: Work = Work {
 /// A frame that draws the page: what is in view at 100 %.
 const PAGE: Work = Work {
   redraws: 1,
-  instances: 52_000,
+  instances: 38_000,
   draws: 50,
   ..NOTHING
 };
@@ -244,6 +244,16 @@ const BUDGETS: &[(&str, Work)] = &[
     },
   ),
   ("type close", Work { frames: 1, ..RELAID }),
+  // the first text after ink was written
+  (
+    "type after ink",
+    Work {
+      frames: 1,
+      ink_bytes: 64 * 1024,
+      page_kib: ALL_INK_KIB,
+      ..RELAID
+    },
+  ),
   // 20 strokes at once: one write, one frame
   (
     "undo burst",
@@ -279,7 +289,7 @@ const BUDGETS: &[(&str, Work)] = &[
     "wheel",
     Work {
       frames: 20,
-      after: 11,
+      after: 10,
       redraws: 30,
       ink_bytes: INK_FRAME,
       image_bytes: PICTURE,
@@ -315,7 +325,7 @@ const BUDGETS: &[(&str, Work)] = &[
     "zoom in",
     Work {
       frames: 30,
-      after: 14,
+      after: 10,
       redraws: 32,
       ink_bytes: INK_FRAME,
       image_bytes: PICTURE,
@@ -331,8 +341,7 @@ const BUDGETS: &[(&str, Work)] = &[
     Work {
       frames: 30,
       redraws: 30,
-      instances: 240_000,
-      draws: 800,
+      instances: 72_000,
       ink_bytes: INK_FRAME,
       pdf_bytes: STRIPS,
       jobs: 8,
@@ -344,10 +353,9 @@ const BUDGETS: &[(&str, Work)] = &[
     "jump",
     Work {
       frames: 1,
-      after: 6,
+      // PDF tiles come in strips, and the page is drawn once they are all there
+      after: 13,
       redraws: 4,
-      // jumping into unloaded ink tiles alternates resident and coarse runs on the first frame under the 4 MiB cap
-      draws: 80,
       ink_bytes: INK_FRAME,
       image_bytes: PICTURE,
       pdf_bytes: TILES,
@@ -360,7 +368,7 @@ const BUDGETS: &[(&str, Work)] = &[
     "switch",
     Work {
       frames: 1,
-      after: 6,
+      after: 4,
       redraws: 2,
       blocks: 0,
       ink_bytes: INK_FRAME,
@@ -382,31 +390,58 @@ const GROWTH: Work = Work {
   ..NONE
 };
 
+/// The budget of a phase on pages of `kind`: what the page has nothing of costs nothing.
+fn budget(kind: Kind, phase: &str) -> Work {
+  let found = BUDGETS.iter().find(|b| b.0 == phase);
+  let mut b = found.unwrap_or_else(|| panic!("no budget for {phase}")).1;
+  let relaid = b.prepares > 0;
+  if matches!(kind, Kind::Pdf | Kind::Pictures) {
+    // a header and the few strokes of the user
+    b.ink_bytes = 0;
+    b.instances = b.instances.min(800);
+    b.draws = b.draws.min(5);
+    // placeholders of pages and pictures
+    let (page, ui) = match kind {
+      Kind::Pdf => (800, if relaid { 900 } else { 450 }),
+      _ => (300, 300),
+    };
+    b.page_kib = b.page_kib.min(page);
+    b.ui_kib = b.ui_kib.min(ui);
+  }
+  if matches!(kind, Kind::Ink | Kind::Pictures) {
+    b.pdf_bytes = 0;
+  }
+  if matches!(kind, Kind::Ink | Kind::Pdf) {
+    // the user's one small picture
+    b.image_bytes = b.image_bytes.min(1024 * 1024);
+  }
+  b
+}
+
 /// Cells that may grow, and why.
 fn growth(kind: Kind, phase: &str) -> Work {
   let mut g = GROWTH;
+  let budget = budget(kind, phase);
+  // placeholders and coarse ink of the whole page, where any may be sent (M19-9)
+  g.page_kib = budget.page_kib;
   if matches!(kind, Kind::Ink | Kind::Mixed) {
     // A small page keeps all of its ink on the GPU, a large one the tiles in view (`ink_tiles.rs`): it draws whole tiles
     // and loads some as it moves, within the budget of a frame.
-    g.instances = 26_000;
-    g.draws = match phase {
-      "zoom out" => 800,
-      // jumping into unloaded tiles alternates resident tiles with coarse fallback runs on the first frame
-      "jump" => 80,
-      _ => 45,
-    };
-    if phase == "zoom out" {
-      g.instances = 150_000;
+    g.instances = 12_000;
+    g.draws = 45;
+    g.ink_bytes = budget.ink_bytes;
+    if budget.ink_bytes == INK_FRAME {
+      g.ui_kib = budget.ui_kib;
     }
     if phase == "jump" {
-      // the 4 MiB per-frame ink upload cap splits a cold jump across a second frame
+      // a second frame for tiles over the 4 MiB of the first
       g.after = 1;
       g.redraws = 1;
     }
-    g.ink_bytes = INK_FRAME;
-    g.ui_kib = 5 * 1024;
   }
-  g.page_kib = ALL_INK_KIB;
+  if kind == Kind::Pictures {
+    g.ui_kib = 192;
+  }
   g
 }
 
@@ -466,10 +501,10 @@ type Phases = Vec<(String, Work)>;
 
 fn measure(device: &wgpu::Device, queue: &wgpu::Queue, kind: Kind, large: bool) -> Phases {
   let mut amount = Amount::of(kind, large);
-  // more only takes longer: from here on not all ink of a page stays on the GPU
+  // more only takes longer: from here on not all ink of a page stays on the GPU (with 70 it still does)
   amount.ink_bands = amount.ink_bands.min(90);
   let page = MatrixPage::build(kind, amount);
-  let mut app = App::new(device, queue, page, (960, 600), 1.0, || ALLOCATED.with(Cell::get));
+  let mut app = App::new(device, queue, page, (640, 400), 1.0, || ALLOCATED.with(Cell::get));
   let mut phases = Vec::new();
   for action in actions::ACTIONS {
     let known = actions::phases(action);
@@ -490,8 +525,7 @@ fn check(kind: Kind) {
   });
   let (mut over, mut table) = (String::new(), format!("{} (small > large)\n", kind.name()));
   for ((phase, s), (_, l)) in small.iter().zip(&large) {
-    let budget = BUDGETS.iter().find(|b| b.0 == phase);
-    let budget = budget.unwrap_or_else(|| panic!("no budget for {phase}")).1.values();
+    let budget = budget(kind, phase).values();
     let growth = growth(kind, phase).values();
     let _ = write!(table, "  {phase:26}");
     for (i, name) in Work::NAMES.iter().enumerate() {

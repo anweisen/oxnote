@@ -42,10 +42,12 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
   as the price of a feature or a fix. A change to canvas, input, hosts, editor, loading or caches ships with before and
   after numbers for what it touches (small and large page); one that makes a case slower is not merged until that is
   fixed. Compare two builds interleaved with
-  `cargo run --release -p oxnote-canvas --example bench -- --matrix [--quick] --against <base bench>`. Memory is a
-  guideline, not a ceiling: the 300 MB of M14 is an orientation. Decide for each cache what is loaded and kept, when, why
-  and until when, and do not hog memory, above all on weak machines; never save it at the cost of speed. Rules for input
-  and painting: `docs/superpowers/milestones/m19-responsiveness.md`.
+  `cargo run --release -p oxnote-canvas --example bench -- --matrix [--quick] --against <base bench>`, on a quiet
+  machine: with `--quick` about 9 minutes, large pages only; the small pages need the run without `--quick` (give `small`
+  as filter: about 6 minutes). `-- --matrix --quick` alone times one build in 40 s. Memory is a guideline, not a
+  ceiling: the 300 MB of M14 is an orientation. Decide for each cache what is loaded and kept, when, why and until when,
+  and do not hog memory, above all on weak machines; never save it at the cost of speed. Rules for input and painting:
+  `docs/superpowers/milestones/m19-responsiveness.md`.
 - **Keep tests current with every change** (user 2026-12-03): a change ships with its tests, and fixing a known gap removes its `tools/onenote-harness/known-failures.json` entry in the same commit. `.one` interfaces are tested by `tools/onenote-harness`: every change to the importer or a `.one` writer runs `dotnet run -- run` there; new features get a case in `cases/`, and on Windows `--onenote` checks them against real OneNote. CI: `.github/workflows/ci.yml` (hosted: fmt, clippy, tests on 3 OS, MSRV, wasm32, cargo-deny, harness fast tier, the `gate` job, coverage on main), `audit.yml` (daily: advisories, `cargo xtask pins` for git-pinned crates; a new git pin needs a `[workspace.metadata.git-pins.reviewed]` entry), `fuzz.yml` (weekly), `onenote.yml` (self-hosted OneNote runner, manual), `release.yml` (manual release zips, SHA256SUMS, provenance; README "Release builds"). Test map: README "Tests and CI". New parsing code gets a fuzz target; a new sample gets a probe snapshot.
 - **Run `cargo xtask ci` before every commit** (fmt, clippy, tests, text rules, private names, layers, spelling; stops at the first failure). Opt-in git hooks: `cargo xtask hooks` (`pre-commit` runs fmt, text, private names; `commit-msg` checks the Conventional Commits subject and private names in the message). Private-name patterns come from the gitignored `.private-names` or env `OXNOTE_PRIVATE_NAMES`, never from the repo.
 - **Push every commit right away** (user 2026-12-03).
