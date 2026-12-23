@@ -301,11 +301,12 @@ fn is_repeat<'a>(id: NodeId, mut known: impl Iterator<Item = &'a NodeId>) -> boo
   known.any(|k| *k == id || (1..8).any(|n| repeat(k, n)))
 }
 
-/// What an edit on one side, or none, makes of a value.
-fn is_merged<T: PartialEq>(base: &T, a: &T, b: &T, got: &T) -> bool {
-  if a == base {
+/// What an edit on one side, or none, makes of a value. `mid` is what the devices had in between: one that changes a
+/// value and changes it back edited it too.
+fn is_merged<T: PartialEq>(base: &T, a: &T, b: &T, mid: [&T; 2], got: &T) -> bool {
+  if a == base && mid[0] == base {
     got == b
-  } else if b == base {
+  } else if b == base && mid[1] == base {
     got == a
   } else {
     got == a || got == b
@@ -317,6 +318,8 @@ struct Merge<'a> {
   base: &'a [Tok],
   a: &'a [Tok],
   b: &'a [Tok],
+  /// What each of them had after its first edit.
+  mid: [&'a [Tok]; 2],
   got: &'a [Tok],
 }
 
@@ -344,7 +347,10 @@ impl Merge<'_> {
     let mut out = Styles::default();
     for (c, (style, _)) in &got {
       let wrong = match (base.get(c), a.get(c), b.get(c)) {
-        (Some(x), Some(y), Some(z)) => (0..2).any(|i| !is_merged(&x.0[i], &y.0[i], &z.0[i], &style[i])),
+        (Some(x), Some(y), Some(z)) => (0..2).any(|i| {
+          let (y, z) = (&y.0[i], &z.0[i]);
+          !is_merged(&x.0[i], y, z, [y, z], &style[i])
+        }),
         (None, Some(v), _) | (None, _, Some(v)) => v.0 != *style,
         _ => false,
       };
@@ -373,6 +379,7 @@ impl Merge<'_> {
   /// Each paragraph is there once, with the fields that it got, and none that nobody made.
   fn check_paragraphs(&self, left: NodeId) {
     let [base, a, b, got] = [self.base, self.a, self.b, self.got].map(paragraphs);
+    let mid = self.mid.map(paragraphs);
     let starts = self.got.iter().filter(|t| matches!(t, P(_))).count();
     assert_eq!(starts, got.len(), "ids are repeated");
     for id in base.keys().chain(a.keys()).chain(b.keys()) {
@@ -380,11 +387,18 @@ impl Merge<'_> {
       assert!(!stays || got.contains_key(id), "paragraph {id:?} is lost");
     }
     for (id, p) in &got {
-      let same = |a: &Paragraph, b: &Paragraph, c: &Paragraph| {
-        is_merged(&a.level, &b.level, &c.level, &p.level)
-          && is_merged(&a.list, &b.list, &c.list, &p.list)
-          && is_merged(&a.alignment, &b.alignment, &c.alignment, &p.alignment)
-          && is_merged(&a.tags, &b.tags, &c.tags, &p.tags)
+      let same = |x: &Paragraph, y: &Paragraph, z: &Paragraph| {
+        let [m, n] = [(&mid[0], y), (&mid[1], z)].map(|(mid, end)| mid.get(id).copied().unwrap_or(end));
+        is_merged(&x.level, &y.level, &z.level, [&m.level, &n.level], &p.level)
+          && is_merged(&x.list, &y.list, &z.list, [&m.list, &n.list], &p.list)
+          && is_merged(
+            &x.alignment,
+            &y.alignment,
+            &z.alignment,
+            [&m.alignment, &n.alignment],
+            &p.alignment,
+          )
+          && is_merged(&x.tags, &y.tags, &z.tags, [&m.tags, &n.tags], &p.tags)
       };
       let right = match (base.get(id), a.get(id), b.get(id)) {
         (Some(x), Some(y), Some(z)) => same(x, y, z),
@@ -420,7 +434,9 @@ fn two_devices(seed: u64, edits: &'static [Edit], undo: bool) -> Styles {
     let mut device = |n: u64| {
       let (mut docs, mut now, mut toks) = (docs.clone(), now.clone(), base.clone());
       let mut updates = Vec::new();
+      let mut mid = Vec::new();
       for _ in 0..2 {
+        mid.clone_from(&toks);
         if undo && !updates.is_empty() && t.r.one_in(4) {
           toks = base.clone();
         } else {
@@ -431,7 +447,7 @@ fn two_devices(seed: u64, edits: &'static [Edit], undo: bool) -> Styles {
           updates.push(update);
         }
       }
-      (toks, updates)
+      (toks, updates, mid)
     };
     let (a, b) = (device(0), device(1));
     let merge = |updates: [&[Vec<u8>]; 2], saved: bool| {
@@ -452,6 +468,7 @@ fn two_devices(seed: u64, edits: &'static [Edit], undo: bool) -> Styles {
       base: &base,
       a: &a.0,
       b: &b.0,
+      mid: [&a.2, &b.2],
       got: &toks,
     };
     let doubled = merge.doubled();
