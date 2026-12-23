@@ -27,8 +27,8 @@ pub(super) struct Incoming<'a> {
 }
 
 impl<'a> Incoming<'a> {
-  /// `None` if it is damaged: it does not decode, or it puts something inside of a character, which Yrs refuses only
-  /// once that is there and maybe after a part of the update.
+  /// `None` if it is damaged: it does not decode, it has something with one character on both sides, or it puts
+  /// something inside of a character, which Yrs refuses only once that is there and maybe after a part of the update.
   pub(super) fn read(bytes: Cow<'a, [u8]>) -> Option<Self> {
     let mut d = DecoderV1::from(&*bytes);
     let mut new: Vec<(ClientID, Range<u32>)> = Vec::new();
@@ -42,12 +42,15 @@ impl<'a> Incoming<'a> {
         let len = match info {
           BLOCK_GC_REF_NUMBER | BLOCK_SKIP_REF_NUMBER => d.read_len().ok()?,
           _ => {
-            if info & HAS_ORIGIN != 0 {
-              origins.push(d.read_left_id().ok()?);
+            let left = (info & HAS_ORIGIN != 0).then(|| d.read_left_id()).transpose().ok()?;
+            let right = (info & HAS_RIGHT_ORIGIN != 0)
+              .then(|| d.read_right_id())
+              .transpose()
+              .ok()?;
+            if left.is_some() && left == right {
+              return None;
             }
-            if info & HAS_RIGHT_ORIGIN != 0 {
-              origins.push(d.read_right_id().ok()?);
-            }
+            origins.extend(left.into_iter().chain(right));
             if info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0 {
               if !d.read_parent_info().ok()? {
                 return None;

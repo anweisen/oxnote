@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use oxnote_core::{BlockId, NodeId, TextContent};
 use yrs::types::Delta;
 use yrs::types::text::TextEvent;
-use yrs::{Any, Observable, Out, Transact, TransactionMut};
+use yrs::{Any, Doc, Observable, Out, Transact, TransactionMut};
 
 use super::marked::{self, Piece};
 use super::waiting::{Applied, Incoming};
@@ -273,10 +273,12 @@ impl TextDoc {
     text.observe(KEY, move |txn, event| {
       *slot.lock().unwrap_or_else(PoisonError::into_inner) = steps(event, txn);
     });
+    let before = self.doc.clone();
     let applied = self.take(update, journal);
     self.doc.get_or_insert_text(TEXT).unobserve(KEY);
     let steps = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
-    steps.filter(|_| applied == 1)
+    // a document that was made again does not have all that was seen
+    steps.filter(|_| applied == 1 && Doc::ptr_eq(&before, &self.doc))
   }
 
   /// What `steps` made of `old`, whose text had `pieces`; `None` if that takes reading it all.

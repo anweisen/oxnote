@@ -543,6 +543,49 @@ fn a_damaged_update_that_waits_takes_nothing_along() {
   }
 }
 
+/// It can also fail only once what it waits for is there, after a part of it was seen in the text.
+#[test]
+fn an_edit_that_lets_a_damaged_update_fail_is_shown() {
+  let one = paragraph(vec![TextRun::plain("one")]);
+  let mut start = TextContent { items: vec![one] };
+  let mut writer = TextDocs::default();
+  let change = |now: &TextContent, typed: &str| {
+    let mut new = now.clone();
+    let TextItem::Paragraph(p) = &mut new.items[0] else {
+      panic!()
+    };
+    p.runs = vec![TextRun::plain(typed)];
+    new
+  };
+  // the block shows the text of its document from the first update on
+  let first = writer.update(BLOCK, &start, &change(&start, "onE"), 69).unwrap();
+  let mut docs = TextDocs::default();
+  writer.apply(BLOCK, &start, &first).unwrap();
+  start = docs.apply(BLOCK, &start, &first).unwrap();
+  let update = writer.update(BLOCK, &start, &change(&start, "onX"), 70).unwrap();
+  // a character behind the X that is deleted again, and two that stand behind each other
+  let damaged = [
+    vec![3],
+    vec![1, 51, 0, 0x84, 70, 0, 1, b'Y'],
+    vec![1, 52, 0, 0x84, 53, 0, 1, b'P'],
+    vec![1, 53, 0, 0x84, 52, 0, 1, b'Q'],
+    vec![1, 51, 1, 0, 1],
+  ];
+  assert_eq!(docs.apply(BLOCK, &start, &damaged.concat()), None);
+  assert!(docs.docs[&BLOCK].is_missing_updates());
+  let shown = docs.apply(BLOCK, &start, &update).unwrap();
+  assert_eq!(shown.plain_text(), "onX");
+  assert_eq!(docs.docs[&BLOCK].content(), shown);
+}
+
+/// Nothing has the same neighbour on both sides; Yrs would take it, and show another text after a snapshot.
+#[test]
+fn an_update_between_a_character_and_itself_is_damaged() {
+  let between = |left: u8, right: u8| vec![1, 1, 50, 0, 0xc4, 70, left, 70, right, 1, b'Q', 0];
+  assert!(Incoming::read(between(0, 1).into()).is_some());
+  assert!(Incoming::read(between(1, 1).into()).is_none());
+}
+
 /// Neither typing nor opening takes the time of all that waits more than once, also with a damaged update between them.
 #[test]
 fn what_waits_is_tried_once() {
