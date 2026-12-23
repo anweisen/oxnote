@@ -9,6 +9,7 @@ mod fonts;
 mod gpu_timer;
 mod header;
 mod images;
+mod ink_buffer;
 pub mod ink_tiles;
 pub mod nav;
 mod owners;
@@ -121,6 +122,8 @@ pub struct Canvas {
   /// Strokes added since the page was uploaded, in insertion order.
   added: Vec<Added>,
   added_uploads: u64,
+  /// Prepared pages taken.
+  prepares: u64,
   /// Strokes lifted for a drag ([`Canvas::lift`]): hidden where the page draws them.
   lifted: HashSet<(BlockId, StrokeId)>,
   /// The lifted strokes themselves: the page's CPU shapes are gone after the upload, so a restoring
@@ -241,6 +244,7 @@ impl Canvas {
       scene: None,
       added: Vec::new(),
       added_uploads: 0,
+      prepares: 0,
       lifted: HashSet::new(),
       lifted_strokes: Vec::new(),
       lifted_current: HashMap::new(),
@@ -316,6 +320,7 @@ impl Canvas {
       self.renderer.pdf_tiles.trim_to_pages(pdf::PAGE_SWITCH_BUDGET);
     }
     self.plan = None;
+    self.prepares += 1;
     self.renderer.upload(device, &prepared.scene, prepared.decoded);
     // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
     self
@@ -806,6 +811,12 @@ impl Canvas {
   #[doc(hidden)]
   pub fn shape_stats(&self) -> ShapeStats {
     self.renderer.shape_stats
+  }
+
+  /// Test hook: how often a prepared page was taken over so far.
+  #[doc(hidden)]
+  pub fn prepares(&self) -> u64 {
+    self.prepares
   }
 
   /// Test hook: full page renders so far (frames not drawn from the page cache).

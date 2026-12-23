@@ -580,7 +580,6 @@ impl Scene {
       shapes: std::array::from_fn(|level| print(0, bytemuck::cast_slice(&self.shapes[level]))),
       placeholders: print(0, bytemuck::cast_slice(&ranges)),
       highlighter: print(0, bytemuck::cast_slice(&self.highlighter)),
-      tiles: self.ink.tiles.iter().map(|t| t.print).collect(),
     }
   }
 

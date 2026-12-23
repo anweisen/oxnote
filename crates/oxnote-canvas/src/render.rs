@@ -13,11 +13,11 @@ use crate::detail::{self, LEVELS};
 use crate::fonts::Fonts;
 use crate::gpu_timer::GpuTimer;
 use crate::images::{Decoded, ImageKey};
+use crate::ink_buffer::InkBuffer;
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::preview::{Mark, Preview};
-use crate::print::Prints;
 use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::stage::{Pixels, Spare, StagedTile, write_rows};
@@ -413,10 +413,8 @@ struct PageKey {
 }
 
 /// Instances of one level of detail with their storage windows, built the first time the level is drawn.
-#[derive(Default)]
 struct LevelGpu {
-  shapes: Option<wgpu::Buffer>,
-  len: u32,
+  shapes: Option<InkBuffer>,
   /// `None` until drawn, and always without `Renderer::owners`.
   windows: Option<Windows>,
 }
@@ -427,7 +425,7 @@ struct PageGpu {
   /// Ink and other shapes per level of detail.
   levels: [LevelGpu; LEVELS],
   /// Highlighter ink, full detail only.
-  highlighter: Option<wgpu::Buffer>,
+  highlighter: Option<InkBuffer>,
   highlighter_len: u32,
   quads: Option<wgpu::Buffer>,
   /// `None` until uploaded.
@@ -442,22 +440,18 @@ struct PageGpu {
   marks: Vec<ImageMark>,
   /// [`PlaceholderBox::image`] of the page's boxes.
   boxes: Vec<Option<usize>>,
-  /// Of what the buffers hold, unless strokes were hidden in them since.
-  prints: Prints,
-  /// Buffers whose instances were zeroed by [`Renderer::hide`] since upload.
-  levels_hidden: bool,
-  highlighter_hidden: bool,
-  hidden_tiles: HashSet<u32>,
+  /// `Prints::placeholders` of the page: where in the levels `marks` applies.
+  placeholders: u64,
 }
 
 struct TileGpu {
-  shapes: wgpu::Buffer,
+  shapes: InkBuffer,
   windows: Option<Windows>,
 }
 
 struct Filling {
   tile: u32,
-  buffer: wgpu::Buffer,
+  buffer: InkBuffer,
   /// The first stroke and instance still to write.
   stroke: usize,
   at: u32,
@@ -473,30 +467,15 @@ impl PageGpu {
     image.is_none_or(|i| self.marks[i] != ImageMark::Hidden)
   }
 
-  /// The buffer holding a stroke's instances at `level` and its length: highlighters at level 0 only, full detail of
-  /// a tiled stroke in its tile while uploaded.
-  fn buffer(&self, highlighter: bool, level: usize, tile: Option<u32>) -> Option<(&wgpu::Buffer, u32)> {
-    if let Some(t) = tile {
-      return self
-        .tiles
-        .get(t)
-        .map(|g| (&g.shapes, (g.shapes.size() / SHAPE_BYTES) as u32));
+  /// The buffer holding a stroke's instances at `level`: highlighters at level 0 only, full detail of a tiled stroke in
+  /// its tile while uploaded.
+  fn buffer(&mut self, highlighter: bool, level: usize, tile: Option<u32>) -> Option<&mut InkBuffer> {
+    match tile {
+      Some(t) => self.tiles.get_mut(t).map(|g| &mut g.shapes),
+      None if highlighter => self.highlighter.as_mut().filter(|_| level == 0),
+      None => self.levels[level].shapes.as_mut(),
     }
-    if highlighter {
-      return self
-        .highlighter
-        .as_ref()
-        .filter(|_| level == 0)
-        .map(|b| (b, self.highlighter_len));
-    }
-    let l = &self.levels[level];
-    l.shapes.as_ref().map(|b| (b, l.len))
   }
-}
-
-/// Byte offset of instance `i`.
-fn at(i: u32) -> u64 {
-  u64::from(i) * SHAPE_BYTES
 }
 
 /// `v` in points grown by the farthest a shape's quad reaches past its bounds (antialiasing, hairline minimum): what
@@ -1281,72 +1260,60 @@ impl Renderer {
       .is_some_and(|c| c.key.is_some() && (c.drawn[2], c.drawn[3]) != c.size)
   }
 
-  /// Uploads geometry now, but for what the page before has on the GPU already; image textures follow in
-  /// [`Self::upload_images`], a few per frame.
+  /// Uploads geometry now, but for what the page before has on the GPU already ([`InkBuffer::holds`]); image textures
+  /// follow in [`Self::upload_images`], a few per frame.
   pub fn upload(&mut self, device: &wgpu::Device, scene: &Scene, decoded: Vec<Decoded>) {
     let extra = if self.owners.is_some() {
       wgpu::BufferUsages::STORAGE
     } else {
       wgpu::BufferUsages::empty()
     };
-    let mut old = self.page.take();
     let prints = &scene.prints;
     let mut sent = 0;
-    let mut buffer = |shapes: &[Shape], usage| {
+    let mut buffer = |shapes: &[Shape], print, usage| {
       (!shapes.is_empty()).then(|| {
         sent += size_of_val(shapes) as u64;
-        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-          label: Some("oxnote shapes"),
-          contents: bytemuck::cast_slice(shapes),
-          usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | usage,
-        })
+        InkBuffer::filled(device, shapes, print, usage)
       })
     };
     let motion = !scene.ink.tiles.is_empty()
       && !scene.shapes[detail::MOTION_LEVEL].is_empty()
       && size_of_val(scene.shapes[detail::MOTION_LEVEL].as_slice()) as u64 <= device.limits().max_buffer_size;
-    let same = old.as_ref().is_some_and(|p| {
-      !p.levels_hidden && {
-        let of = |p: &Prints| (p.shapes, p.placeholders, p.tiles.is_empty());
-        of(&p.prints) == of(prints)
-      }
+    let shapes: [&[Shape]; LEVELS] = std::array::from_fn(|level| match level == detail::MOTION_LEVEL && !motion {
+      true => &[],
+      false => scene.shapes[level].as_slice(),
     });
-    let (levels, marks) = match old.as_mut().filter(|_| same) {
+    let old = self.page.take();
+    let (mut old_levels, old_highlighter, mut tiles, filling) = match old {
       Some(p) => (
-        std::mem::replace(&mut p.levels, std::array::from_fn(|_| LevelGpu::default())),
-        std::mem::take(&mut p.marks),
+        (p.placeholders == prints.placeholders).then_some((p.levels, p.marks)),
+        p.highlighter,
+        p.tiles,
+        p.filling,
       ),
-      None => {
-        let levels = std::array::from_fn(|level| LevelGpu {
-          shapes: if level == detail::MOTION_LEVEL && !motion {
-            None
-          } else {
-            buffer(&scene.shapes[level], extra)
-          },
-          len: scene.shapes[level].len() as u32,
-          windows: None,
-        });
-        (levels, vec![ImageMark::Failed; scene.images.len()])
-      }
+      None => (None, None, InkTileCache::new(self.ink_budget), None),
     };
-    let highlighter = match old
-      .as_mut()
-      .filter(|p| !p.highlighter_hidden && p.prints.highlighter == prints.highlighter)
-    {
-      Some(p) => p.highlighter.take(),
-      None => buffer(&scene.highlighter, wgpu::BufferUsages::empty()),
-    };
-    let (mut tiles, mut filling) = (InkTileCache::new(self.ink_budget), None);
-    if let Some(p) = old {
-      let kept = |t: u32| {
-        !p.hidden_tiles.contains(&t) && {
-          let of = |p: &Prints| p.tiles.get(t as usize).copied();
-          of(&p.prints).is_some() && of(&p.prints) == of(prints)
-        }
-      };
-      (tiles, filling) = (p.tiles, p.filling.filter(|f| kept(f.tile)));
-      tiles.retain(kept);
-    }
+    // the marks count for all levels, so they are kept together
+    old_levels = old_levels.filter(|(levels, _)| {
+      let mut each = levels.iter().zip(shapes).zip(prints.shapes);
+      each.all(|((old, new), print)| match &old.shapes {
+        Some(buffer) => !new.is_empty() && buffer.holds(print),
+        None => new.is_empty(),
+      })
+    });
+    let (levels, marks) = old_levels.unwrap_or_else(|| {
+      let levels = std::array::from_fn(|level| LevelGpu {
+        shapes: buffer(shapes[level], prints.shapes[level], extra),
+        windows: None,
+      });
+      (levels, vec![ImageMark::Failed; scene.images.len()])
+    });
+    let highlighter = old_highlighter
+      .filter(|b| b.holds(prints.highlighter))
+      .or_else(|| buffer(&scene.highlighter, prints.highlighter, wgpu::BufferUsages::empty()));
+    let same = |t: u32, b: &InkBuffer| scene.ink.tiles.get(t as usize).is_some_and(|n| b.holds(n.print));
+    tiles.retain(|t, gpu| same(t, &gpu.shapes));
+    let filling = filling.filter(|f| same(f.tile, &f.buffer));
     let rects: Vec<[f32; 4]> = scene
       .images
       .iter()
@@ -1373,10 +1340,7 @@ impl Renderer {
       filling,
       marks,
       boxes: scene.boxes.iter().map(|b| b.image).collect(),
-      prints: prints.clone(),
-      levels_hidden: false,
-      highlighter_hidden: false,
-      hidden_tiles: HashSet::new(),
+      placeholders: prints.placeholders,
     });
     self.geometry_bytes += sent;
     self.ink_missing = 0;
@@ -1395,7 +1359,7 @@ impl Renderer {
     if gpu.windows.is_none()
       && let Some(buffer) = &gpu.shapes
     {
-      gpu.windows = Some(owners.windows(device, buffer, gpu.len));
+      gpu.windows = Some(owners.windows(device, buffer.drawn(), buffer.len()));
     }
   }
 
@@ -1473,7 +1437,7 @@ impl Renderer {
   /// state).
   pub fn mark_images(&mut self, queue: &wgpu::Queue, scene: &Scene, marks: &[(usize, ImageMark)]) {
     let Some(page) = &mut self.page else { return };
-    let mut writes = Vec::new();
+    let mut changed = false;
     for &(i, mark) in marks {
       let (Some(old), Some(Some(p))) = (page.marks.get_mut(i), scene.images.get(i).map(|q| &q.placeholder)) else {
         continue;
@@ -1482,22 +1446,27 @@ impl Renderer {
         continue;
       }
       *old = mark;
+      changed = true;
+      let hidden;
       let shapes = match mark {
-        ImageMark::Hidden => vec![Shape::zeroed(); p.failed.len()],
-        ImageMark::Loading => p.loading.clone(),
-        ImageMark::Failed => p.failed.clone(),
+        ImageMark::Hidden => {
+          hidden = vec![Shape::zeroed(); p.failed.len()];
+          &hidden
+        }
+        ImageMark::Loading => &p.loading,
+        ImageMark::Failed => &p.failed,
       };
-      let ranges = StrokeShapes {
-        highlighter: false,
-        ranges: p.ranges.clone(),
-        tile: None,
-        bounds: None,
-      };
-      writes.push((ranges, std::array::from_fn(|_| shapes.clone())));
+      for (gpu, range) in page.levels.iter().zip(&p.ranges) {
+        if let Some(buffer) = &gpu.shapes
+          && range.len() == shapes.len()
+          && range.end <= buffer.len()
+        {
+          buffer.write_own(queue, range.start, shapes);
+        }
+      }
     }
-    if !writes.is_empty() {
-      self.restore(queue, &writes);
-      self.changed = "picture";
+    if changed {
+      self.invalidate("picture");
     }
   }
 
@@ -1511,12 +1480,12 @@ impl Renderer {
         .levels
         .iter()
         .filter_map(|l| l.shapes.as_ref())
-        .map(wgpu::Buffer::size)
+        .map(InkBuffer::bytes)
         .sum();
       levels
-        + p.highlighter.as_ref().map_or(0, wgpu::Buffer::size)
+        + p.highlighter.as_ref().map_or(0, InkBuffer::bytes)
         + p.tiles.bytes()
-        + p.filling.as_ref().map_or(0, |f| f.buffer.size())
+        + p.filling.as_ref().map_or(0, |f| f.buffer.bytes())
     });
     let overlay_bytes = [
       &self.overlay.delta.shapes.buffer,
@@ -1605,43 +1574,27 @@ impl Renderer {
     let Some(page) = &mut self.page else { return };
     let empty = |n: usize| vec![Shape::zeroed(); n];
     for highlighter in [false, true] {
-      let mut wrote = false;
       for level in 0..LEVELS {
-        let Some((buffer, len)) = page.buffer(highlighter, level, None) else {
+        let Some(buffer) = page.buffer(highlighter, level, None) else {
           continue;
         };
+        let len = buffer.len();
         let parts = ranges
           .iter()
           .filter(|r| r.highlighter == highlighter && (level > 0 || r.tile.is_none()))
           .map(|r| r.ranges[level].clone())
           .filter(|r| !r.is_empty() && r.end <= len);
         for range in merged(parts) {
-          wrote = true;
-          queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
-        }
-      }
-      if wrote {
-        if highlighter {
-          page.highlighter_hidden = true;
-        } else {
-          page.levels_hidden = true;
+          buffer.write(queue, range.start, &empty(range.len()));
         }
       }
     }
     for r in ranges.iter().filter(|r| !r.highlighter && !r.ranges[0].is_empty()) {
-      if let Some(t) = r.tile {
-        let wrote = if let Some((buffer, len)) = page.buffer(false, 0, Some(t))
-          && r.ranges[0].end <= len
-        {
-          let range = &r.ranges[0];
-          queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
-          true
-        } else {
-          false
-        };
-        if wrote {
-          page.hidden_tiles.insert(t);
-        }
+      let range = &r.ranges[0];
+      if let Some(buffer) = r.tile.and_then(|t| page.buffer(false, 0, Some(t)))
+        && range.end <= buffer.len()
+      {
+        buffer.write(queue, range.start, &empty(range.len()));
       }
     }
   }
@@ -1654,7 +1607,7 @@ impl Renderer {
     }
     self.invalidate("edit");
     self.restart_filling(strokes.iter().map(|(r, _)| r));
-    let Some(page) = &self.page else { return };
+    let Some(page) = &mut self.page else { return };
     for (r, levels) in strokes {
       for (level, shapes) in levels.iter().enumerate() {
         let range = &r.ranges[level];
@@ -1662,10 +1615,10 @@ impl Renderer {
         if range.is_empty() || shapes.len() != range.len() {
           continue;
         }
-        if let Some((buffer, len)) = page.buffer(r.highlighter, level, tile)
-          && range.end <= len
+        if let Some(buffer) = page.buffer(r.highlighter, level, tile)
+          && range.end <= buffer.len()
         {
-          queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(shapes));
+          buffer.write(queue, range.start, shapes);
         }
       }
     }
@@ -1706,7 +1659,7 @@ impl Renderer {
   /// GPU bytes of full-detail tiles, excluding permanently resident shapes.
   pub fn ink_tile_gpu_bytes(&self) -> u64 {
     self.page.as_ref().map_or(0, |p| {
-      p.tiles.bytes() + p.filling.as_ref().map_or(0, |f| f.buffer.size())
+      p.tiles.bytes() + p.filling.as_ref().map_or(0, |f| f.buffer.bytes())
     })
   }
 
@@ -1809,18 +1762,17 @@ impl Renderer {
         .min(u64::from(tile.shapes)) as usize;
       let mut part = page.filling.take().filter(|f| f.tile == t).unwrap_or_else(|| Filling {
         tile: t,
-        buffer: device.create_buffer(&wgpu::BufferDescriptor {
-          label: Some("oxnote ink tile"),
-          size: tile.gpu_bytes(),
-          usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | usage,
-          mapped_at_creation: false,
-        }),
+        buffer: InkBuffer::empty(device, tile.shapes, tile.print, usage),
         stroke: 0,
         at: 0,
       });
-      part.stroke = tile.expand(&scene.hidden_strokes, part.stroke, room, &mut shapes);
+      let (next, whole) = tile.expand(&scene.hidden_strokes, part.stroke, room, &mut shapes);
+      part.stroke = next;
       if !shapes.is_empty() {
-        queue.write_buffer(&part.buffer, at(part.at), bytemuck::cast_slice(&shapes));
+        match whole {
+          true => part.buffer.write_own(queue, part.at, &shapes),
+          false => part.buffer.write(queue, part.at, &shapes),
+        }
         part.at += shapes.len() as u32;
         *sent += shapes.len() as u64 * SHAPE_BYTES;
       }
@@ -1831,7 +1783,7 @@ impl Renderer {
       let windows = self
         .owners
         .as_ref()
-        .map(|o| o.windows(device, &part.buffer, tile.shapes));
+        .map(|o| o.windows(device, part.buffer.drawn(), tile.shapes));
       let gpu = TileGpu {
         shapes: part.buffer,
         windows,
@@ -2787,7 +2739,7 @@ impl Renderer {
       pass.set_pipeline(&self.highlighter);
       pass.set_bind_group(0, &self.uniform_group, &[]);
       if let Some(shapes) = &page.highlighter {
-        pass.set_vertex_buffer(0, shapes.slice(..));
+        pass.set_vertex_buffer(0, shapes.drawn().slice(..));
         let mut drawn = 0;
         let draw = |pass: &mut wgpu::RenderPass<'_>, part: std::ops::Range<u32>| {
           let parts = inked_runs
@@ -2829,7 +2781,7 @@ impl Renderer {
               pass.set_bind_group(1, &texture.group, &[]);
               pass.set_vertex_buffer(0, quads.slice(..));
               pass.draw(0..6, i..i + 1);
-              pass.set_vertex_buffer(0, shapes.slice(..));
+              pass.set_vertex_buffer(0, shapes.drawn().slice(..));
             }
             None => {
               scissor(&mut pass, hidden);
@@ -2908,12 +2860,14 @@ impl Renderer {
           match scene.runs[level].get(ci).filter(|r| !r.is_empty()) {
             Some(runs) => {
               for r in visible_runs(runs, cull) {
-                self.shape_stats.draw(&mut pass, buffer, gpu.windows.as_ref(), r);
+                self
+                  .shape_stats
+                  .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), r);
               }
             }
             None => self
               .shape_stats
-              .draw(&mut pass, buffer, gpu.windows.as_ref(), ranges[level].clone()),
+              .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), ranges[level].clone()),
           }
         }
         Cmd::InkTiles(_) if level > 0 => {
@@ -2922,7 +2876,9 @@ impl Renderer {
           pass.set_pipeline(&self.shapes);
           pass.set_bind_group(0, &self.uniform_group, &[]);
           for r in visible_runs(&scene.runs[level][ci], cull) {
-            self.shape_stats.draw(&mut pass, buffer, gpu.windows.as_ref(), r);
+            self
+              .shape_stats
+              .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), r);
           }
         }
         Cmd::InkTiles(li) => {
@@ -2948,13 +2904,15 @@ impl Renderer {
                 let gpu = page.tiles.get(t).expect("resident tile");
                 self
                   .shape_stats
-                  .draw(&mut pass, &gpu.shapes, gpu.windows.as_ref(), range);
+                  .draw(&mut pass, gpu.shapes.drawn(), gpu.windows.as_ref(), range);
               }
               None => {
                 let coarse = &page.levels[1];
                 if let Some(buffer) = &coarse.shapes {
                   self.shape_stats.fallback_instances += range.len() as u64;
-                  self.shape_stats.draw(&mut pass, buffer, coarse.windows.as_ref(), range);
+                  self
+                    .shape_stats
+                    .draw(&mut pass, buffer.drawn(), coarse.windows.as_ref(), range);
                 }
               }
             }

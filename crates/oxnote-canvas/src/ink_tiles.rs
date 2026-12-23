@@ -78,28 +78,30 @@ impl TileStroke {
 
   /// `state` continued with everything its instances are made of.
   fn print(&self, state: u64) -> u64 {
-    let s = &self.stroke;
-    let c = s.color;
-    let flags = u32::from_le_bytes([
-      s.tool as u8,
-      u8::from(s.fit_to_curve),
-      u8::from(self.packed.is_some()),
-      0,
-    ]);
+    // every field named: a new one that changes the instances belongs here
+    let Stroke {
+      id: _,
+      tool,
+      color: c,
+      width,
+      fit_to_curve,
+      points,
+    } = &self.stroke;
+    let flags = u32::from_le_bytes([*tool as u8, u8::from(*fit_to_curve), u8::from(self.packed.is_some()), 0]);
     let style = [
       self.offset.x.to_bits(),
       self.offset.y.to_bits(),
-      s.width.to_bits(),
+      width.to_bits(),
       u32::from_le_bytes([c.r, c.g, c.b, c.a]),
       flags,
     ];
     let state = print(state, bytemuck::cast_slice(&style));
     match &self.packed {
-      Some(points) => print(state, points),
+      Some(packed) => print(state, packed),
       None => {
-        let factors: Vec<f32> = (0..s.points.len()).map(|i| s.points.factor_at(i)).collect();
+        let factors: Vec<f32> = (0..points.len()).map(|i| points.factor_at(i)).collect();
         print(
-          print(state, bytemuck::cast_slice(s.points.xy())),
+          print(state, bytemuck::cast_slice(points.xy())),
           bytemuck::cast_slice(&factors),
         )
       }
@@ -167,22 +169,30 @@ impl InkTile {
 
   /// The instances of its strokes from stroke `from` on, in order, until there are `room` (whole strokes, so a few more;
   /// none without room); `hidden` strokes (erased, lifted) as empty instances, which draw nothing. Returns the stroke to
-  /// go on with.
-  pub fn expand(&self, hidden: &HashSet<(BlockId, StrokeId)>, from: usize, room: usize, out: &mut Vec<Shape>) -> usize {
+  /// go on with and whether no hidden stroke was left out.
+  pub fn expand(
+    &self,
+    hidden: &HashSet<(BlockId, StrokeId)>,
+    from: usize,
+    room: usize,
+    out: &mut Vec<Shape>,
+  ) -> (usize, bool) {
     out.clear();
     out.reserve(room.min(self.shapes as usize));
     let mut levels = StrokeLevels::default();
+    let mut whole = true;
     for (i, s) in self.strokes.iter().enumerate().skip(from) {
       if out.len() >= room {
-        return i;
+        return (i, whole);
       }
       if s.key.is_some_and(|k| hidden.contains(&k)) {
+        whole = false;
         out.resize(out.len() + s.range.len(), Shape::zeroed());
       } else {
         s.expand(&mut levels, out);
       }
     }
-    self.strokes.len()
+    (self.strokes.len(), whole)
   }
 }
 
@@ -312,10 +322,10 @@ impl<T> InkTileCache<T> {
   }
 
   /// Drops the tiles that are not to `keep`.
-  pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+  pub fn retain(&mut self, keep: impl Fn(u32, &T) -> bool) {
     let bytes = &mut self.bytes;
     self.tiles.retain(|t, cached| {
-      let kept = keep(*t);
+      let kept = keep(*t, &cached.value);
       *bytes -= if kept { 0 } else { cached.bytes };
       kept
     });
@@ -333,6 +343,10 @@ impl<T> InkTileCache<T> {
 
   pub fn get(&self, tile: u32) -> Option<&T> {
     self.tiles.get(&tile).map(|t| &t.value)
+  }
+
+  pub fn get_mut(&mut self, tile: u32) -> Option<&mut T> {
+    self.tiles.get_mut(&tile).map(|t| &mut t.value)
   }
 
   pub fn insert(&mut self, tile: u32, value: T, bytes: u64) {
@@ -453,17 +467,26 @@ mod tests {
       // the tile's buffer is the strokes' full-detail instances, coverage links intact
       let mut out = Vec::new();
       let all = tile.shapes as usize;
-      assert_eq!(tile.expand(&HashSet::new(), 0, all, &mut out), tile.strokes.len());
+      assert_eq!(
+        tile.expand(&HashSet::new(), 0, all, &mut out),
+        (tile.strokes.len(), true)
+      );
       // the same in parts, never more than a stroke over the room
       let (mut parts, mut part, mut next) = (Vec::new(), Vec::new(), 0);
       while next < tile.strokes.len() {
         let from = next;
-        next = tile.expand(&HashSet::new(), from, 50, &mut part);
+        let (n, whole) = tile.expand(&HashSet::new(), from, 50, &mut part);
+        assert!(whole);
+        next = n;
         assert!(next > from && part.len() < 50 + tile.strokes[next - 1].range.len());
         parts.append(&mut part);
       }
       assert_eq!(parts, out);
-      assert_eq!(tile.expand(&HashSet::new(), 0, 0, &mut part), 0, "no room, no work");
+      assert_eq!(
+        tile.expand(&HashSet::new(), 0, 0, &mut part),
+        (0, true),
+        "no room, no work"
+      );
       let mut relinked = out.clone();
       link_strokes(&mut relinked);
       assert_eq!(out, relinked);

@@ -10,10 +10,10 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use oxnote_canvas::{Canvas, CanvasOptions, StrokeChange, View, render_to_rgba};
 use oxnote_core::{
-  Alignment, Anchor, AssetStore, Block, BlockContent, Color, FileContent, ImageContent, InkContent, InkPoint, InkTool,
-  LineSet, ListKind, ListMarker, MarginLine, MemoryAssetStore, Notebook, Page, PageBackground, Paragraph, PdfDocument,
-  PdfPageContent, Point, RuleLines, Section, SectionEntry, Size, Stroke, StrokeId, Table, TableCell, TableRow, Tag,
-  TextContent, TextItem, TextRun, TextStyle,
+  Alignment, Anchor, AssetStore, Block, BlockContent, BlockId, Color, FileContent, ImageContent, InkContent, InkPoint,
+  InkTool, LineSet, ListKind, ListMarker, MarginLine, MemoryAssetStore, Notebook, Page, PageBackground, Paragraph,
+  PdfDocument, PdfPageContent, Point, RuleLines, Section, SectionEntry, Size, Stroke, StrokeId, Table, TableCell,
+  TableRow, Tag, TextContent, TextItem, TextRun, TextStyle,
 };
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -6772,4 +6772,312 @@ fn a_hidden_stroke_leaves_untouched_ink_tiles_on_the_gpu() {
   fresh.set_detail_level(Some(0));
   fresh.set_page(d, q, &p, &nb, &store);
   assert!(shown == render_to_rgba(d, q, &mut fresh, &view));
+}
+
+/// A tile uploaded while a stroke is erased has a hole: it does not serve the page with the stroke back (M19-6).
+#[test]
+fn a_tile_uploaded_without_an_erased_stroke_is_not_kept_after_undo() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut p, first, _) = tiled_page(&mut nb, &mut store);
+  let mut view = View::new((900, 700), 1.0);
+  view.origin = Point::new(700.0, 700.0);
+  let erased = ink_strokes(&p)[1].clone();
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(1));
+  canvas.set_page(d, q, &p, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &view);
+  assert_eq!(canvas.ink_tiles_resident(), 0);
+  canvas.remove_strokes(d, q, &[(first.id, erased.id)]);
+  canvas.set_detail_level(Some(0));
+  render_to_rgba(d, q, &mut canvas, &view);
+  canvas.add_strokes(d, q, first.id, first.position, std::slice::from_ref(&erased));
+  let paragraph = TextItem::Paragraph(para(vec![TextRun::plain("x")]));
+  p.blocks.push(text_block(1000.0, 800.0, 300.0, vec![paragraph]));
+  canvas.set_page(d, q, &p, &nb, &store);
+  let shown = render_to_rgba(d, q, &mut canvas, &view);
+  let mut fresh = tiled_canvas(&gpu, 1);
+  fresh.set_detail_level(Some(0));
+  fresh.set_page(d, q, &p, &nb, &store);
+  assert!(shown == render_to_rgba(d, q, &mut fresh, &view));
+}
+
+/// The same for a tile that was half uploaded when the stroke was erased.
+#[test]
+fn a_half_filled_tile_with_a_hidden_stroke_is_not_kept_after_undo() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut p, first, _) = tiled_page(&mut nb, &mut store);
+  let mut view = View::new((900, 700), 1.0);
+  view.origin = Point::new(700.0, 700.0);
+  let erased = ink_strokes(&p)[1].clone();
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_ink_upload_budget(1024);
+  canvas.set_detail_level(Some(0));
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view);
+  assert!(canvas.is_loading(), "half uploaded");
+  canvas.remove_strokes(d, q, &[(first.id, erased.id)]);
+  canvas.set_ink_upload_budget(4 * 1024 * 1024);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &view);
+  assert!(!canvas.is_loading(), "whole but for the stroke");
+  canvas.add_strokes(d, q, first.id, first.position, std::slice::from_ref(&erased));
+  let paragraph = TextItem::Paragraph(para(vec![TextRun::plain("x")]));
+  p.blocks.push(text_block(1000.0, 800.0, 300.0, vec![paragraph]));
+  canvas.set_page(d, q, &p, &nb, &store);
+  let shown = render_to_rgba(d, q, &mut canvas, &view);
+  let mut fresh = tiled_canvas(&gpu, 1);
+  fresh.set_detail_level(Some(0));
+  fresh.set_page(d, q, &p, &nb, &store);
+  assert!(shown == render_to_rgba(d, q, &mut fresh, &view));
+}
+
+/// Buffers and tiles go from one prepared page to the next: whatever happened to them in between (erased, undone,
+/// lifted, dropped, restyled, half uploaded, evicted, another page), a prepared page looks as on a new canvas.
+#[test]
+fn a_page_prepared_after_random_edits_looks_new() {
+  let Some(gpu) = gpu() else { return };
+  std::thread::scope(|s| {
+    for seed in 0..12u64 {
+      let gpu = &gpu;
+      s.spawn(move || random_edits(gpu, seed));
+    }
+  });
+}
+
+fn random_edits(gpu: &Gpu, seed: u64) {
+  const STEPS: usize = 90;
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut now, ..) = tiled_page(&mut nb, &mut store);
+  let (other, ..) = tiled_page(&mut nb, &mut store);
+  now.blocks.push(text_block(1000.0, 800.0, 300.0, Vec::new()));
+  // half of the runs with ink tiles, the others with one buffer
+  let threshold = if seed.is_multiple_of(2) { 1 } else { usize::MAX };
+  let new_canvas = || {
+    let mut canvas = async_canvas(gpu);
+    canvas.set_ink_tile_threshold(threshold);
+    canvas
+  };
+  let mut state = seed;
+  let mut random = move |n: usize| {
+    state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((z ^ (z >> 31)) % n as u64) as usize
+  };
+  fn ink(p: &mut Page) -> Vec<(BlockId, &mut Vec<Stroke>)> {
+    let blocks = p.blocks.iter_mut();
+    let ink = blocks.filter_map(|b| match &mut b.content {
+      BlockContent::Ink(ink) => Some((b.id, &mut ink.strokes)),
+      _ => None,
+    });
+    ink.collect()
+  }
+  let mut canvas = new_canvas();
+  canvas.set_page(d, q, &now, &nb, &store);
+  if seed.is_multiple_of(4) {
+    // tiles leave the GPU as soon as they are not drawn
+    canvas.set_ink_budget(1);
+  }
+  let mut erased: Vec<(usize, usize, Stroke)> = Vec::new();
+  let mut lifted: Vec<(BlockId, Point, Stroke)> = Vec::new();
+  let mut offset = Point::ZERO;
+  let mut wet: Vec<Stroke> = Vec::new();
+  let mut preparer = canvas.preparer();
+  let mut preparing = None;
+  let mut log = Vec::new();
+  // the whole page, so every tile
+  let whole = view((330, 330), 0.07, Point::ZERO);
+  for step in 0..STEPS {
+    let (block, at) = (random(2), random(64));
+    let is_lifted = |s: &Stroke, lifted: &[(BlockId, Point, Stroke)]| lifted.iter().any(|(_, _, l)| l.id == s.id);
+    let mut check = None;
+    match random(24) {
+      0..=1 | 20 => {
+        let mut ink = ink(&mut now);
+        let (id, strokes) = &mut ink[block];
+        if !strokes.is_empty() && !is_lifted(&strokes[at % strokes.len()], &lifted) {
+          let i = at % strokes.len();
+          let s = strokes.remove(i);
+          canvas.remove_strokes(d, q, &[(*id, s.id)]);
+          erased.push((block, i, s));
+          log.push("erase");
+        }
+      }
+      2..=3 | 21 => {
+        // all of it, so that tiles are again what they were
+        while let Some((block, i, s)) = erased.pop() {
+          let mut ink = ink(&mut now);
+          let (id, strokes) = &mut ink[block];
+          canvas.add_strokes(d, q, *id, Point::ZERO, std::slice::from_ref(&s));
+          strokes.insert(i.min(strokes.len()), s);
+          log.push("undo");
+        }
+      }
+      4 => {
+        let mut ink = ink(&mut now);
+        let (id, strokes) = &mut ink[block];
+        if !strokes.is_empty() && !is_lifted(&strokes[at % strokes.len()], &lifted) {
+          let i = at % strokes.len();
+          strokes[i].color = Color::rgb((at * 4) as u8, 90, 10);
+          strokes[i].width += random(2) as f32;
+          canvas.add_strokes(d, q, *id, Point::ZERO, &strokes[i..=i]);
+          log.push("restyle");
+        }
+      }
+      5 => {
+        let mut ink = ink(&mut now);
+        let (id, strokes) = &mut ink[block];
+        lifted = strokes
+          .iter()
+          .skip(at % (strokes.len() + 1))
+          .step_by(3)
+          .take(3)
+          .map(|s| (*id, Point::ZERO, s.clone()))
+          .collect();
+        offset = Point::ZERO;
+        canvas.lift(d, q, &lifted);
+        log.push("lift");
+      }
+      6 => {
+        offset = Point::new(at as f32, 20.0);
+        if !lifted.is_empty() {
+          canvas.set_lift_offset(q, offset);
+          log.push("drag");
+        }
+      }
+      7 if random(2) == 0 => {
+        canvas.unlift(d, q, true);
+        lifted.clear();
+        log.push("put back");
+      }
+      7 => {
+        // dropped, as the editor's delta replaces the strokes
+        canvas.unlift(d, q, false);
+        for (id, strokes) in ink(&mut now) {
+          for s in strokes.iter_mut().filter(|s| is_lifted(s, &lifted)) {
+            let points = (0..s.points.len()).map(|i| {
+              let p = s.points.xy()[i];
+              InkPoint::with_pressure(p[0] + offset.x, p[1] + offset.y, 0.5)
+            });
+            s.points = points.collect();
+            canvas.add_strokes(d, q, id, Point::ZERO, std::slice::from_ref(s));
+          }
+        }
+        lifted.clear();
+        log.push("drop");
+      }
+      8 => {
+        let tool = [InkTool::Pen, InkTool::Highlighter][random(2)];
+        let (a, b) = (Point::new(300.0, 500.0), Point::new(900.0, 520.0 + at as f32));
+        wet = vec![stroke(tool, Color::BLACK, 6.0, line(a, b, 30, 3.0)); random(2)];
+        canvas.set_wet(d, q, &wet);
+        log.push("wet");
+      }
+      9..=12 => {
+        canvas.set_detail_level([Some(0), Some(0), Some(1), Some(2), None][random(5)]);
+        canvas.set_ink_upload_budget([1024, 60_000, 4 << 20][random(3)]);
+        let corner = Point::new(random(2000) as f32, random(2000) as f32);
+        let part = [whole, view((120, 90), 0.3, corner), view((120, 90), 1.0, corner)][random(3)];
+        for _ in 0..=random(3) {
+          oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &part);
+        }
+        if random(2) == 0 {
+          fulfill_images(&mut canvas, &store);
+        }
+        log.push("frames");
+      }
+      13..=14 if !seed.is_multiple_of(4) => {
+        canvas.set_ink_budget([1, 300_000, 24 << 20][random(3)]);
+        log.push("budget");
+      }
+      15..=16 => {
+        let text = para(vec![TextRun::plain(["a", "bc", "def"][random(3)])]);
+        let last = now.blocks.last_mut().expect("text");
+        last.content = BlockContent::Text(TextContent {
+          items: vec![TextItem::Paragraph(text)],
+        });
+        check = Some((now.clone(), None));
+        log.push("type");
+      }
+      17 => {
+        if random(4) == 0 {
+          canvas.clear_page();
+          lifted.clear();
+        } else {
+          canvas.set_page(d, q, &other, &nb, &store);
+          canvas.set_ink_upload_budget([1024, 60_000, 4 << 20][random(3)]);
+          for _ in 0..random(4) {
+            oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &whole);
+          }
+        }
+        canvas.set_page(d, q, &now, &nb, &store);
+        log.push("switch");
+      }
+      22..=23 => {
+        // a sync changes ink, and the canvas hears of it with the next prepared page
+        if random(4) == 0 {
+          let b = now
+            .blocks
+            .iter_mut()
+            .filter(|b| matches!(b.content, BlockContent::Ink(_)));
+          b.skip(block).take(1).for_each(|b| b.position.x += 7.0);
+        }
+        let mut ink = ink(&mut now);
+        let (_, strokes) = &mut ink[block];
+        if !strokes.is_empty() && !is_lifted(&strokes[at % strokes.len()], &lifted) {
+          let i = at % strokes.len();
+          match random(3) {
+            0 => strokes[i].color = Color::rgb((at * 4) as u8, 10, 90),
+            1 => strokes[i].width += 3.0,
+            _ => drop(strokes.remove(i)),
+          }
+        }
+        check = Some((now.clone(), None));
+        log.push("sync");
+      }
+      18 => {
+        // finished later, over what happens until then
+        preparing = Some((preparer.prepare(&now, &nb, &store), now.clone()));
+        log.push("begin prepare");
+      }
+      _ => {
+        if let Some((prepared, page)) = preparing.take() {
+          check = Some((page, Some(prepared)));
+          log.push("prepared");
+        }
+      }
+    }
+    if step + 1 == STEPS {
+      check = Some((now.clone(), None));
+    }
+    let Some((page, prepared)) = check else { continue };
+    match prepared {
+      Some(p) => canvas.set_prepared(d, q, p),
+      None => canvas.set_page(d, q, &page, &nb, &store),
+    }
+    let level = [0, 0, 1, 2][random(4)];
+    let mut fresh = new_canvas();
+    fresh.set_page(d, q, &page, &nb, &store);
+    fresh.lift(d, q, &lifted);
+    fresh.set_lift_offset(q, offset);
+    canvas.set_lift_offset(q, offset);
+    fresh.set_wet(d, q, &wet);
+    let shown = |canvas: &mut Canvas, level: usize| {
+      canvas.set_detail_level(Some(level));
+      loop {
+        let out = render_to_rgba(d, q, canvas, &whole);
+        if fulfill_images(canvas, &store).is_empty() {
+          break out;
+        }
+      }
+    };
+    // one level only: the others stay as the edits left them
+    let (a, b) = (shown(&mut canvas, level), shown(&mut fresh, level));
+    let off = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+    assert!(off == 0, "seed {seed}, level {level}: {off} px differ after {log:?}");
+  }
 }

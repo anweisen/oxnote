@@ -10,8 +10,6 @@ pub struct Prints {
   pub shapes: [u64; LEVELS],
   pub placeholders: u64,
   pub highlighter: u64,
-  /// Of the strokes of each ink tile.
-  pub tiles: Vec<u64>,
 }
 
 const LANES: [u64; 4] = [
