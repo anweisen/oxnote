@@ -17,6 +17,7 @@ use crate::fonts::{Fonts, InstalledFont, is_math_font};
 use crate::header;
 use crate::ink_tiles::{InkLayer, InkTiles, TileStroke};
 use crate::pdf::PdfSlot;
+use crate::print::{Prints, print};
 use crate::shape::{self, Shape, rgba};
 
 pub const DEFAULT_FONT_SIZE: f32 = 11.0;
@@ -177,6 +178,7 @@ pub struct Scene {
   /// Per level, one entry per `cmds` entry: a `Cmd::Shapes` range cut into runs of [`RUN_SHAPES`] with their bounds,
   /// so a frame draws only the runs in view; empty for other commands.
   pub runs: [Vec<Vec<Run>>; LEVELS],
+  pub prints: Prints,
 }
 
 /// A range of consecutive shapes and the union of their bounds.
@@ -563,7 +565,22 @@ impl Scene {
           })
           .collect()
       });
+      scene.prints = scene.fingerprints();
       return b.scene;
+    }
+  }
+
+  fn fingerprints(&self) -> Prints {
+    let mut ranges = Vec::new();
+    for p in self.images.iter().map(|i| &i.placeholder) {
+      ranges.push(u32::from(p.is_some()));
+      ranges.extend(p.iter().flat_map(|p| &p.ranges).flat_map(|r| [r.start, r.end]));
+    }
+    Prints {
+      shapes: std::array::from_fn(|level| print(0, bytemuck::cast_slice(&self.shapes[level]))),
+      placeholders: print(0, bytemuck::cast_slice(&ranges)),
+      highlighter: print(0, bytemuck::cast_slice(&self.highlighter)),
+      tiles: self.ink.tiles.iter().map(|t| t.print).collect(),
     }
   }
 

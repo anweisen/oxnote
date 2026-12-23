@@ -22,8 +22,9 @@
 //! `bench -- --overlays <display scale> [<.one or dir> <page number> [starting y in pt]]` moves the hovering tip, a
 //! lasso and a highlighter over a page at rest, complete and with a picture that never arrives.
 //!
-//! `bench -- --cases <display scale> [<.one or dir> <page number> [starting y in pt]]` times every action (first page,
-//! page switch, pan, zoom, hover, pen, highlighter, lasso) on a small and a large page: to compare two builds.
+//! `bench -- --matrix [--quick] [--against <other bench>] [--page <.one or dir> <page>] [filter...]` times the whole
+//! page x action matrix (frame and input-to-present p50/p95/max), and with `--against` compares two builds interleaved
+//! and reports only cells that got slower beyond the measured spread.
 //!
 //! `bench -- --drags [plain | picture | pdf | ink | ink+picture]` picks up, drags and writes highlighter ink over each
 //! kind of page.
@@ -114,10 +115,10 @@ fn frame_times(
   frames
 }
 
-#[path = "bench/cases.rs"]
-mod cases;
 #[path = "bench/drags.rs"]
 mod drags;
+#[path = "bench/matrix.rs"]
+mod matrix;
 #[path = "bench/motion.rs"]
 mod motion;
 #[path = "bench/overlays.rs"]
@@ -126,11 +127,15 @@ mod overlays;
 fn main() {
   let mut args = std::env::args().skip(1);
   let path = args.next().expect(
-    "usage: bench <input> [page|all] [zoom] | bench --synthetic-large | bench --memory | bench --pdf-highlighter | \
-     bench --picture-highlighter",
+    "usage: bench <input> [page|all] [zoom] | bench --matrix [--quick] [--against <other>] | bench --synthetic-large | \
+     bench --memory | bench --pdf-highlighter | bench --picture-highlighter",
   );
   if path == "--synthetic-large" {
     synthetic_large();
+    return;
+  }
+  if path == "--matrix" {
+    matrix::run(args);
     return;
   }
   if path == "--motion" {
@@ -143,10 +148,6 @@ fn main() {
   }
   if path == "--drags" {
     drags::run(args);
-    return;
-  }
-  if path == "--cases" {
-    cases::run(args);
     return;
   }
   if path == "--pdf-highlighter" {

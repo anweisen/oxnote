@@ -6652,3 +6652,124 @@ fn a_large_image_waits_behind_a_small_one() {
     );
   }
 }
+
+/// Every keystroke prepares the page again: ink that is on the GPU already stays there, and draws as if it was sent anew
+/// after whatever happened to the page in between.
+#[test]
+fn a_page_prepared_again_sends_no_ink_it_has() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut p, first, _) = tiled_page(&mut nb, &mut store);
+  let erased = ink_strokes(&p)[1].id;
+  let mut view = View::new((900, 700), 1.0);
+  view.origin = Point::new(700.0, 700.0);
+  for threshold in [usize::MAX, 1] {
+    let mut canvas = tiled_canvas(&gpu, threshold);
+    canvas.set_detail_level(Some(0));
+    let typed = |canvas: &mut Canvas, p: &mut Page, text: &str| {
+      let at = p.blocks.len();
+      let paragraph = TextItem::Paragraph(para(vec![TextRun::plain(text)]));
+      p.blocks.push(text_block(1000.0, 800.0, 300.0, vec![paragraph]));
+      let before = canvas.geometry_bytes();
+      canvas.set_page(d, q, p, &nb, &store);
+      let sent = canvas.geometry_bytes() - before;
+      let shown = render_to_rgba(d, q, canvas, &view);
+      let tiles = canvas.shape_stats().tile_upload_bytes;
+      let mut fresh = tiled_canvas(&gpu, threshold);
+      fresh.set_detail_level(Some(0));
+      fresh.set_page(d, q, p, &nb, &store);
+      assert!(shown == render_to_rgba(d, q, &mut fresh, &view), "{threshold}: {text}");
+      p.blocks.truncate(at);
+      sent + tiles
+    };
+    let all = typed(&mut canvas, &mut p, "o");
+    assert!(all > 100_000, "{threshold}: {all} bytes at first");
+    assert_eq!(typed(&mut canvas, &mut p, "ox"), 0, "{threshold}: only text changed");
+
+    // an erased stroke is gone from the buffers, and back after an undo
+    canvas.remove_strokes(d, q, &[(first.id, erased)]);
+    typed(&mut canvas, &mut p, "erased and undone");
+    assert_eq!(
+      typed(&mut canvas, &mut p, "oxn"),
+      0,
+      "{threshold}: the ink is whole again"
+    );
+
+    // ink that changed is sent, and so is what comes after it in the same buffer
+    let mut other = p.clone();
+    let BlockContent::Ink(ink) = &mut other.blocks[0].content else {
+      panic!("ink first")
+    };
+    ink.strokes[1].color = Color::rgb(0, 200, 0);
+    assert!(typed(&mut canvas, &mut other, "recoloured") > 0);
+
+    // picked up and put back while the page is prepared
+    let lifted = (first.id, Point::ZERO, ink_strokes(&other)[1].clone());
+    canvas.lift(d, q, &[lifted]);
+    canvas.set_page(d, q, &other, &nb, &store);
+    canvas.unlift(d, q, true);
+    typed(&mut canvas, &mut other, "put back");
+  }
+}
+
+/// Of the full-detail ink in view only the tile with a new stroke is sent again.
+#[test]
+fn a_new_stroke_leaves_the_other_ink_tiles_on_the_gpu() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut p, ..) = tiled_page(&mut nb, &mut store);
+  let mut view = View::new((1600, 1200), 1.0);
+  view.origin = Point::new(400.0, 400.0);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
+  canvas.set_page(d, q, &p, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &view);
+  let all = canvas.ink_tile_gpu_bytes();
+  let last = p.blocks.last_mut().expect("ink");
+  let BlockContent::Ink(ink) = &mut last.content else {
+    panic!("ink last")
+  };
+  let (a, b) = (Point::new(500.0, 500.0), Point::new(600.0, 520.0));
+  ink
+    .strokes
+    .push(stroke(InkTool::Pen, Color::BLACK, 2.0, line(a, b, 40, 3.0)));
+  canvas.set_page(d, q, &p, &nb, &store);
+  let shown = render_to_rgba(d, q, &mut canvas, &view);
+  let sent = canvas.shape_stats().tile_upload_bytes;
+  assert!(sent > 0 && sent < all / 4, "{sent} of {all} bytes sent again");
+  let mut fresh = tiled_canvas(&gpu, 1);
+  fresh.set_detail_level(Some(0));
+  fresh.set_page(d, q, &p, &nb, &store);
+  assert!(shown == render_to_rgba(d, q, &mut fresh, &view));
+}
+
+/// Hiding a stroke in one tile (erase or lift) only drops that tile on the next prepare; untouched tiles stay on the GPU.
+#[test]
+fn a_hidden_stroke_leaves_untouched_ink_tiles_on_the_gpu() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let (mut p, first, _) = tiled_page(&mut nb, &mut store);
+  let mut view = View::new((1600, 1200), 1.0);
+  view.origin = Point::new(400.0, 400.0);
+  let mut canvas = tiled_canvas(&gpu, 1);
+  canvas.set_detail_level(Some(0));
+  canvas.set_page(d, q, &p, &nb, &store);
+  render_to_rgba(d, q, &mut canvas, &view);
+  let all = canvas.ink_tile_gpu_bytes();
+  let erased = ink_strokes(&p)[0].id;
+  canvas.remove_strokes(d, q, &[(first.id, erased)]);
+  // preparing again with the stroke still present (e.g. after undo) re-uploads only the tile that had it hidden
+  let paragraph = TextItem::Paragraph(para(vec![TextRun::plain("hi")]));
+  p.blocks.push(text_block(1000.0, 800.0, 300.0, vec![paragraph]));
+  canvas.set_page(d, q, &p, &nb, &store);
+  let shown = render_to_rgba(d, q, &mut canvas, &view);
+  let sent = canvas.shape_stats().tile_upload_bytes;
+  assert!(sent > 0 && sent < all / 2, "{sent} of {all} bytes sent again");
+  let mut fresh = tiled_canvas(&gpu, 1);
+  fresh.set_detail_level(Some(0));
+  fresh.set_page(d, q, &p, &nb, &store);
+  assert!(shown == render_to_rgba(d, q, &mut fresh, &view));
+}

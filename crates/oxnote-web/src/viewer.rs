@@ -328,6 +328,21 @@ impl Viewer {
     self.images_decoded
   }
 
+  /// Frames that drew the whole page so far (tests).
+  pub fn page_renders(&self) -> u32 {
+    self.canvas.page_renders() as u32
+  }
+
+  /// Frames that drew a patch of the page so far (tests).
+  pub fn page_patches(&self) -> u32 {
+    self.canvas.page_patches() as u32
+  }
+
+  /// Bytes of prepared page geometry sent to the GPU so far (tests).
+  pub fn geometry_bytes(&self) -> f64 {
+    self.canvas.geometry_bytes() as f64
+  }
+
   /// A file the browser could not read (`File.arrayBuffer` failed, a cloud file not downloaded), with the error.
   pub fn add_unreadable(&mut self, path: String, error: String) {
     self.unreadable.push((path, error));

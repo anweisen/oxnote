@@ -14,6 +14,7 @@ pub mod nav;
 mod owners;
 pub mod pdf;
 mod preview;
+mod print;
 mod render;
 mod scene;
 pub mod schedule;
@@ -510,6 +511,13 @@ impl Canvas {
     if upload {
       self.upload_added(device, queue, None);
     }
+  }
+
+  /// Test hook: bytes of ink and shapes that prepared pages sent so far. What a page prepared again has in common with
+  /// the one before is not sent.
+  #[doc(hidden)]
+  pub fn geometry_bytes(&self) -> u64 {
+    self.renderer.geometry_bytes()
   }
 
   /// How often the strokes added since the page was uploaded went to the GPU.

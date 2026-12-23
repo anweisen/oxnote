@@ -17,6 +17,7 @@ use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTil
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::preview::{Mark, Preview};
+use crate::print::Prints;
 use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::stage::{Pixels, Spare, StagedTile, write_rows};
@@ -197,6 +198,8 @@ pub struct Renderer {
   lines: Dynamic,
   /// Decoded images of the current page not uploaded yet, by texture index.
   pending_images: Vec<(usize, Decoded)>,
+  /// Of prepared pages, sent so far.
+  geometry_bytes: u64,
   /// Budget of uploaded full-detail ink tiles.
   ink_budget: u64,
   /// Ink tile bytes uploaded per frame.
@@ -410,6 +413,7 @@ struct PageKey {
 }
 
 /// Instances of one level of detail with their storage windows, built the first time the level is drawn.
+#[derive(Default)]
 struct LevelGpu {
   shapes: Option<wgpu::Buffer>,
   len: u32,
@@ -438,6 +442,12 @@ struct PageGpu {
   marks: Vec<ImageMark>,
   /// [`PlaceholderBox::image`] of the page's boxes.
   boxes: Vec<Option<usize>>,
+  /// Of what the buffers hold, unless strokes were hidden in them since.
+  prints: Prints,
+  /// Buffers whose instances were zeroed by [`Renderer::hide`] since upload.
+  levels_hidden: bool,
+  highlighter_hidden: bool,
+  hidden_tiles: HashSet<u32>,
 }
 
 struct TileGpu {
@@ -1227,6 +1237,7 @@ impl Renderer {
       image_gpu: ImageGpuCache::default(),
       pending_image_uploads: VecDeque::new(),
       ink_budget: DEFAULT_INK_GPU_BUDGET,
+      geometry_bytes: 0,
       ink_upload_budget: DEFAULT_INK_UPLOAD_BUDGET,
       ink_missing: 0,
     }
@@ -1270,15 +1281,20 @@ impl Renderer {
       .is_some_and(|c| c.key.is_some() && (c.drawn[2], c.drawn[3]) != c.size)
   }
 
-  /// Uploads geometry now; image textures follow in [`Self::upload_images`], a few per frame.
+  /// Uploads geometry now, but for what the page before has on the GPU already; image textures follow in
+  /// [`Self::upload_images`], a few per frame.
   pub fn upload(&mut self, device: &wgpu::Device, scene: &Scene, decoded: Vec<Decoded>) {
     let extra = if self.owners.is_some() {
       wgpu::BufferUsages::STORAGE
     } else {
       wgpu::BufferUsages::empty()
     };
-    let buffer = |shapes: &[Shape], usage| {
+    let mut old = self.page.take();
+    let prints = &scene.prints;
+    let mut sent = 0;
+    let mut buffer = |shapes: &[Shape], usage| {
       (!shapes.is_empty()).then(|| {
+        sent += size_of_val(shapes) as u64;
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
           label: Some("oxnote shapes"),
           contents: bytemuck::cast_slice(shapes),
@@ -1289,15 +1305,48 @@ impl Renderer {
     let motion = !scene.ink.tiles.is_empty()
       && !scene.shapes[detail::MOTION_LEVEL].is_empty()
       && size_of_val(scene.shapes[detail::MOTION_LEVEL].as_slice()) as u64 <= device.limits().max_buffer_size;
-    let levels = std::array::from_fn(|level| LevelGpu {
-      shapes: if level == detail::MOTION_LEVEL && !motion {
-        None
-      } else {
-        buffer(&scene.shapes[level], extra)
-      },
-      len: scene.shapes[level].len() as u32,
-      windows: None,
+    let same = old.as_ref().is_some_and(|p| {
+      !p.levels_hidden && {
+        let of = |p: &Prints| (p.shapes, p.placeholders, p.tiles.is_empty());
+        of(&p.prints) == of(prints)
+      }
     });
+    let (levels, marks) = match old.as_mut().filter(|_| same) {
+      Some(p) => (
+        std::mem::replace(&mut p.levels, std::array::from_fn(|_| LevelGpu::default())),
+        std::mem::take(&mut p.marks),
+      ),
+      None => {
+        let levels = std::array::from_fn(|level| LevelGpu {
+          shapes: if level == detail::MOTION_LEVEL && !motion {
+            None
+          } else {
+            buffer(&scene.shapes[level], extra)
+          },
+          len: scene.shapes[level].len() as u32,
+          windows: None,
+        });
+        (levels, vec![ImageMark::Failed; scene.images.len()])
+      }
+    };
+    let highlighter = match old
+      .as_mut()
+      .filter(|p| !p.highlighter_hidden && p.prints.highlighter == prints.highlighter)
+    {
+      Some(p) => p.highlighter.take(),
+      None => buffer(&scene.highlighter, wgpu::BufferUsages::empty()),
+    };
+    let (mut tiles, mut filling) = (InkTileCache::new(self.ink_budget), None);
+    if let Some(p) = old {
+      let kept = |t: u32| {
+        !p.hidden_tiles.contains(&t) && {
+          let of = |p: &Prints| p.tiles.get(t as usize).copied();
+          of(&p.prints).is_some() && of(&p.prints) == of(prints)
+        }
+      };
+      (tiles, filling) = (p.tiles, p.filling.filter(|f| kept(f.tile)));
+      tiles.retain(kept);
+    }
     let rects: Vec<[f32; 4]> = scene
       .images
       .iter()
@@ -1315,16 +1364,21 @@ impl Renderer {
     self.page = Some(PageGpu {
       motion_tolerance: scene.motion_tolerance.filter(|_| motion),
       levels,
-      highlighter: buffer(&scene.highlighter, wgpu::BufferUsages::empty()),
+      highlighter,
       highlighter_len: scene.highlighter.len() as u32,
       quads,
       textures,
       image_bytes: 0,
-      tiles: InkTileCache::new(self.ink_budget),
-      filling: None,
-      marks: vec![ImageMark::Failed; scene.images.len()],
+      tiles,
+      filling,
+      marks,
       boxes: scene.boxes.iter().map(|b| b.image).collect(),
+      prints: prints.clone(),
+      levels_hidden: false,
+      highlighter_hidden: false,
+      hidden_tiles: HashSet::new(),
     });
+    self.geometry_bytes += sent;
     self.ink_missing = 0;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
@@ -1548,9 +1602,10 @@ impl Renderer {
     }
     self.touch(area, "edit");
     self.restart_filling(ranges.iter());
-    let Some(page) = &self.page else { return };
+    let Some(page) = &mut self.page else { return };
     let empty = |n: usize| vec![Shape::zeroed(); n];
     for highlighter in [false, true] {
+      let mut wrote = false;
       for level in 0..LEVELS {
         let Some((buffer, len)) = page.buffer(highlighter, level, None) else {
           continue;
@@ -1561,16 +1616,32 @@ impl Renderer {
           .map(|r| r.ranges[level].clone())
           .filter(|r| !r.is_empty() && r.end <= len);
         for range in merged(parts) {
+          wrote = true;
           queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
+        }
+      }
+      if wrote {
+        if highlighter {
+          page.highlighter_hidden = true;
+        } else {
+          page.levels_hidden = true;
         }
       }
     }
     for r in ranges.iter().filter(|r| !r.highlighter && !r.ranges[0].is_empty()) {
-      if let Some((buffer, len)) = r.tile.and_then(|t| page.buffer(false, 0, Some(t)))
-        && r.ranges[0].end <= len
-      {
-        let range = &r.ranges[0];
-        queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
+      if let Some(t) = r.tile {
+        let wrote = if let Some((buffer, len)) = page.buffer(false, 0, Some(t))
+          && r.ranges[0].end <= len
+        {
+          let range = &r.ranges[0];
+          queue.write_buffer(buffer, at(range.start), bytemuck::cast_slice(&empty(range.len())));
+          true
+        } else {
+          false
+        };
+        if wrote {
+          page.hidden_tiles.insert(t);
+        }
       }
     }
   }
@@ -1608,6 +1679,11 @@ impl Renderer {
     {
       page.filling = None;
     }
+  }
+
+  /// See [`crate::Canvas::geometry_bytes`].
+  pub fn geometry_bytes(&self) -> u64 {
+    self.geometry_bytes
   }
 
   /// See [`crate::Canvas::set_ink_budget`].

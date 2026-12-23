@@ -1087,25 +1087,224 @@ fn run_latency(name: &str, large_strokes: usize, write_strokes: usize, lassos: u
   result
 }
 
+/// A notebook with a small page (index 0) and a large mixed page (2,000 ink strokes, a PDF page, a picture and a
+/// text box, index 1), for deterministic work-count budgets on the readback host.
+fn host_budget_notebook(dir: &Path) -> (PathBuf, usize) {
+  use oxnote_core::{Block, ImageContent, PdfDocument, PdfPageContent, Point, Size};
+  let out = dir.join("host-budgets.oxnote");
+  let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
+  let mut import = oxnote_import_one::import_path(&source).unwrap();
+  let large_index = import.notebook.pages().count();
+  let mut large = ink_page(2_000);
+  // PDF page and picture beside the ink so mixed-page paths run on the real host
+  let pdf_bytes = oxnote_pdf::testpdf::lecture_v1();
+  let pdf_hash = import.assets.put(pdf_bytes.clone());
+  let pdf_asset = import
+    .notebook
+    .add_asset(pdf_hash, pdf_bytes.len() as u64, "application/pdf".into(), None);
+  let doc = PdfDocument::new(pdf_asset, 2);
+  let page_ref = doc.page_ref(0).unwrap();
+  import.notebook.documents.push(doc);
+  large.blocks.insert(
+    0,
+    Block::new(
+      Point::new(0.0, 80.0),
+      BlockContent::PdfPage(PdfPageContent {
+        page: page_ref,
+        size: Some(Size::new(595.0, 842.0)),
+        preview: None,
+        text: None,
+      }),
+    ),
+  );
+  let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 220, 220, 255]));
+  let mut png = std::io::Cursor::new(Vec::new());
+  img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+  let png_bytes = png.into_inner();
+  let img_hash = import.assets.put(png_bytes.clone());
+  let img_asset = import
+    .notebook
+    .add_asset(img_hash, png_bytes.len() as u64, "image/png".into(), None);
+  large.blocks.push(Block::new(
+    Point::new(260.0, 120.0),
+    BlockContent::Image(ImageContent {
+      asset: Some(img_asset),
+      size: Some(Size::new(100.0, 60.0)),
+      ..Default::default()
+    }),
+  ));
+  import.notebook.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Synthetic".into(),
+    color: None,
+    pages: vec![large],
+  }));
+  let device = Uuid::parse_str(DEVICE).unwrap();
+  let mut store = Store::create(FsStorage::new(&out), import.notebook.id, device).unwrap();
+  for asset in import.notebook.assets.values() {
+    if let Some(data) = import.assets.get(&asset.hash) {
+      store.put_asset(data).unwrap();
+    }
+  }
+  store.apply(into_ops(import.notebook), 0).unwrap();
+  (out, large_index)
+}
+
+/// M19-6: work-count budgets on the readback host across every tool and navigation action, small vs large mixed page.
+/// Replaces the flaky wall-clock timing checks of the old `latency_relative`; timing stays in `latency_full` and
+/// `oxnote-canvas --example bench -- --matrix`.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn latency_relative() {
-  let r = run_latency("relative", 4_000, 5, 3, 3);
-  // M10-4: writing on the large page stays within the small page's p95 x 1.2 + 2 ms
-  let budget = r.small_write.1 * 1.2 + 2.0;
-  assert!(
-    r.large_write.1 <= budget,
-    "large-page write p95 {:.2} ms over budget {budget:.2} ms",
-    r.large_write.1
-  );
-  // M10-10: lasso and drag follow the pen like writing on the same page
-  let budget = r.large_write.1 * 1.2 + 2.0;
-  for (what, p95) in [("lasso", r.large_lasso.1), ("drag", r.large_drag.1)] {
-    assert!(
-      p95 <= budget,
-      "large-page {what} p95 {p95:.2} ms over budget {budget:.2} ms"
+  let dir = TempDir::new("host-budgets");
+  let (notebook, large_index) = host_budget_notebook(&dir);
+  let before = strokes(&notebook);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+
+  let counters = |c: &mut Client| {
+    let s = c.ok(json!({"cmd": "stats"}));
+    (
+      s["page_renders"].as_u64().unwrap(),
+      s["page_patches"].as_u64().unwrap(),
+      s["geometry_bytes"].as_u64().unwrap(),
+    )
+  };
+
+  for (label, index) in [("small", 0), ("large", large_index)] {
+    c.ok(json!({"cmd": "page", "index": index}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    assert!((zoom(&state(&mut c)) - 1.0).abs() < 1e-3, "{label}: at 100 %");
+    let s = state(&mut c);
+    let canvas: Vec<f32> = (0..4).map(|i| s["canvas"][i].as_f64().unwrap() as f32).collect();
+    let (cx, cy) = (canvas[0] + 220.0, canvas[1] + 180.0);
+
+    // 1. Hover with every tool that draws a tip never redraws or patches the page.
+    for tool in ["pen", "pencil", "highlighter", "eraser", "lasso"] {
+      c.ok(json!({"cmd": "tool", "name": tool}));
+      c.ok(json!({"cmd": "hover", "x": cx, "y": cy}));
+      c.ok(json!({"cmd": "wait_idle"}));
+      let (r0, p0, _) = counters(&mut c);
+      for i in 1..=8 {
+        c.ok(json!({"cmd": "hover", "x": cx + i as f32 * 8.0, "y": cy + (i % 2) as f32 * 6.0}));
+        c.ok(json!({"cmd": "wait_idle"}));
+      }
+      let (r1, p1, _) = counters(&mut c);
+      assert_eq!(r1 - r0, 0, "{label} hover {tool} redrew the page");
+      assert_eq!(p1 - p0, 0, "{label} hover {tool} patched the page");
+    }
+
+    // 2. Text typing: preparing the page again for text sends no unchanged ink geometry.
+    let (_, _, g0) = counters(&mut c);
+    c.ok(json!({"cmd": "type", "x": 420.0, "y": 140.0, "text": "budget"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let (_, _, g1) = counters(&mut c);
+    assert_eq!(
+      g1 - g0,
+      0,
+      "{label} text edit re-uploaded unchanged ink ({} bytes)",
+      g1 - g0
     );
+
+    // 3. Pen stroke: first stroke starts the ink layer; steady-state pen moves never redraw the page.
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    pen_stroke(&mut c, json!({}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(pen("down", &[(160.0, 220.0)]));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let (r0, _, _) = counters(&mut c);
+    for i in 1..=12 {
+      c.ok(pen("move", &[(160.0 + i as f32 * 8.0, 220.0 + (i % 2) as f32 * 6.0)]));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
+    let (r1, _, _) = counters(&mut c);
+    assert_eq!(r1 - r0, 0, "{label} pen write moves redrew the page");
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    // 4. Highlighter stroke: steady-state moves patch only their surroundings, never redrawing the whole page.
+    c.ok(json!({"cmd": "tool", "name": "highlighter"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    pen_stroke(&mut c, json!({}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(pen("down", &[(160.0, 260.0)]));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let (r0, p0, _) = counters(&mut c);
+    for i in 1..=10 {
+      c.ok(pen("move", &[(160.0 + i as f32 * 8.0, 260.0)]));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
+    let (r1, p1, _) = counters(&mut c);
+    assert_eq!(r1 - r0, 0, "{label} highlighter write redrew the whole page");
+    assert!(p1 > p0, "{label} highlighter write patched nothing");
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    // 5. Lasso and drag: moving the lasso or a lifted selection never redraws the page.
+    c.ok(json!({"cmd": "tool", "name": "lasso"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let (lx, ly, rx, ry) = (210.0_f32, 230.0_f32, 90.0_f32, 60.0_f32);
+    c.ok(pen("down", &[(lx + rx, ly)]));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let (r0, _, _) = counters(&mut c);
+    for k in 1..=16 {
+      let a = std::f32::consts::TAU * k as f32 / 16.0;
+      c.ok(pen("move", &[(lx + rx * a.cos(), ly + ry * a.sin())]));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
+    let (r1, _, _) = counters(&mut c);
+    assert_eq!(r1 - r0, 0, "{label} lasso draw redrew the page");
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    c.ok(pen("down", &[(lx, ly)]));
+    c.ok(pen("move", &[(lx + 4.0, ly + 4.0)]));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let (r0, _, _) = counters(&mut c);
+    for k in 2..=12 {
+      c.ok(pen("move", &[(lx + k as f32 * 3.0, ly + k as f32 * 2.0)]));
+      c.ok(json!({"cmd": "wait_idle"}));
+    }
+    let (r1, _, _) = counters(&mut c);
+    assert_eq!(r1 - r0, 0, "{label} drag move redrew the page");
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    // 6. Erase, undo/redo burst, wheel glide, pan, fling, zoom: all complete and stop drawing frames at rest.
+    c.ok(json!({"cmd": "tool", "name": "eraser"}));
+    c.ok(pen("down", &[(200.0, 210.0)]));
+    for k in 1..=8 {
+      c.ok(pen("move", &[(200.0, 210.0 + k as f32 * 10.0)]));
+    }
+    c.ok(pen("up", &[]));
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    for keys in ["ctrl-z", "ctrl-z", "ctrl-z", "ctrl-y", "ctrl-y", "ctrl-y"] {
+      c.ok(json!({"cmd": "key", "keys": keys}));
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    c.ok(json!({"cmd": "tool", "name": "hand"}));
+    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines"}));
+    until_still(&mut c);
+    mouse_drag(&mut c, -20.0, -30.0, json!({"button": "middle"}));
+    touch_fling(&mut c);
+    until_still(&mut c);
+    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": 3, "unit": "lines", "ctrl": true}));
+    until_still(&mut c);
+    c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -3, "unit": "lines", "ctrl": true}));
+    until_still(&mut c);
+    c.ok(json!({"cmd": "wait_idle"}));
+
+    // Once settled, no frames are drawn at rest.
+    c.ok(json!({"cmd": "stats", "reset": true}));
+    std::thread::sleep(Duration::from_millis(200));
+    let idle = c.ok(json!({"cmd": "stats"}));
+    assert_eq!(idle["frame_ms"]["n"], 0, "{label}: frames drawn at rest: {idle}");
   }
+
+  stop(app, c);
+  assert!(strokes(&notebook) > before, "strokes were committed");
 }
 
 #[test]

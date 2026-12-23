@@ -2458,6 +2458,162 @@ server.listen(0, async () => {
       // CDP excludes wasm linear memory. Bound both independently on this small fixture.
       check(peakHeap <= 16 * 1024 * 1024, "JS heap stayed within 16 MiB");
       check(wasmOpen > 0 && (await wasmMb()) <= 32, "wasm memory stayed within 32 MB");
+
+      // M19-6: web host work-count budgets across tools and navigation on the multi-page notebook (page 0: PDF + ink +
+      // image, and the largest ink page): hover, pen write, highlighter write, lasso and drag never redraw the page,
+      // text edits do not re-upload unchanged ink, and frames stop once settled.
+      const inkPageRow = await memPage.evaluate(() =>
+        [...document.querySelectorAll("#tree .page")].find((e) => e.textContent === "Mem Ink 5")?.dataset.page,
+      );
+      const counters = () =>
+        memPage.evaluate(() => {
+          const v = window.oxnote.viewer();
+          return { renders: v.page_renders(), patches: v.page_patches(), geom: v.geometry_bytes() };
+        });
+      const raf = () => memPage.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+      for (const [label, row] of [["mixed", "0"], ["ink", inkPageRow]]) {
+        await memPage.locator(`#tree .page[data-page="${row}"]`).click();
+        await settle(memPage);
+        await memPage.evaluate(() => window.oxnote.viewer().pace_tip(false));
+        const b = await memPage.locator("#canvas").boundingBox();
+        const [bx, by] = [b.x + b.width * 0.3, b.y + b.height * 0.35];
+
+        // hover with tip tools never redraws or patches the page
+        for (const tool of ["pen", "marker", "eraser", "lasso"]) {
+          await memPage.evaluate((t) => window.oxnote.setTool(t), tool);
+          await memPage.mouse.move(bx, by);
+          await raf();
+          const c0 = await counters();
+          for (let i = 1; i <= 8; i++) {
+            await memPage.mouse.move(bx + i * 8, by + (i % 2) * 5);
+            await raf();
+          }
+          const c1 = await counters();
+          check(
+            c1.renders === c0.renders && c1.patches === c0.patches,
+            `web budget (${label} hover ${tool}): 0 page redraws/patches (${c1.renders - c0.renders}/${c1.patches - c0.patches})`,
+          );
+        }
+
+        // pen stroke: first stroke starts ink layer; steady-state write moves never redraw the page
+        await memPage.evaluate(() => window.oxnote.setTool("pen"));
+        await penStroke(memPage, 0.25, 0.35);
+        await raf();
+        await memPage.mouse.move(bx, by + 60);
+        await memPage.mouse.down();
+        await raf();
+        const pen0 = await counters();
+        for (let i = 1; i <= 10; i++) {
+          await memPage.mouse.move(bx + i * 8, by + 60 + (i % 2) * 8);
+          await raf();
+        }
+        const pen1 = await counters();
+        await memPage.mouse.up();
+        await raf();
+        check(
+          pen1.renders === pen0.renders,
+          `web budget (${label} pen write): 0 page redraws during moves (${pen1.renders - pen0.renders})`,
+        );
+
+        // text edit: typing into a text box does not re-upload unchanged ink geometry
+        await memPage.evaluate(() => window.oxnote.setTool("text"));
+        await memPage.mouse.click(bx + 180, by);
+        await raf();
+        const txt0 = await counters();
+        await memPage.keyboard.type("ok");
+        await raf();
+        const txt1 = await counters();
+        await memPage.keyboard.press("Escape");
+        await raf();
+        check(
+          txt1.geom === txt0.geom,
+          `web budget (${label} text keys): 0 ink geometry re-uploaded (${txt1.geom - txt0.geom} B)`,
+        );
+
+        // highlighter write: moves patch surroundings without redrawing the whole page
+        await memPage.evaluate(() => window.oxnote.setTool("marker"));
+        await memPage.mouse.move(bx, by + 110);
+        await memPage.mouse.down();
+        await memPage.mouse.move(bx + 12, by + 110);
+        await memPage.mouse.up();
+        await raf();
+        await memPage.mouse.move(bx, by + 135);
+        await memPage.mouse.down();
+        await raf();
+        const hi0 = await counters();
+        for (let i = 1; i <= 8; i++) {
+          await memPage.mouse.move(bx + i * 8, by + 135);
+          await raf();
+        }
+        const hi1 = await counters();
+        await memPage.mouse.up();
+        await raf();
+        check(
+          hi1.renders === hi0.renders && hi1.patches > hi0.patches,
+          `web budget (${label} highlighter write): 0 page redraws, patches > 0 (${hi1.renders - hi0.renders}/${hi1.patches - hi0.patches})`,
+        );
+
+        // lasso draw and ink drag moves never redraw the page
+        await memPage.evaluate(() => window.oxnote.setTool("lasso"));
+        const loop = [
+          [bx - 16, by + 40],
+          [bx + 110, by + 40],
+          [bx + 110, by + 90],
+          [bx - 16, by + 90],
+          [bx - 16, by + 42],
+        ];
+        await memPage.mouse.move(...loop[0]);
+        await memPage.mouse.down();
+        await raf();
+        const las0 = await counters();
+        for (const pt of loop.slice(1)) {
+          await memPage.mouse.move(...pt, { steps: 4 });
+          await raf();
+        }
+        const las1 = await counters();
+        await memPage.mouse.up();
+        await raf();
+        check(
+          las1.renders === las0.renders,
+          `web budget (${label} lasso draw): 0 page redraws (${las1.renders - las0.renders})`,
+        );
+        await memPage.mouse.move(bx + 40, by + 65);
+        await memPage.mouse.down();
+        await memPage.mouse.move(bx + 46, by + 69);
+        await raf();
+        const drg0 = await counters();
+        for (let i = 1; i <= 8; i++) {
+          await memPage.mouse.move(bx + 46 + i * 5, by + 69 + i * 3);
+          await raf();
+        }
+        const drg1 = await counters();
+        await memPage.mouse.up();
+        await raf();
+        check(
+          drg1.renders === drg0.renders,
+          `web budget (${label} drag ink move): 0 page redraws (${drg1.renders - drg0.renders})`,
+        );
+
+        // undo/redo burst + wheel + zoom settle with 0 frames drawn at rest
+        for (let i = 0; i < 4; i++) await memPage.keyboard.press("Control+z");
+        for (let i = 0; i < 4; i++) await memPage.keyboard.press("Control+y");
+        await wheelZoom(memPage, 0.5, 0.5, -120);
+        await still(memPage);
+        await wheelZoom(memPage, 0.5, 0.5, 120);
+        await still(memPage);
+        await settle(memPage);
+        const idleFrames = await memPage.evaluate(async () => {
+          const v = window.oxnote.viewer();
+          const f = v.frame.bind(v);
+          let n = 0;
+          v.frame = (...a) => (n++, f(...a));
+          await new Promise((done) => setTimeout(done, 250));
+          delete v.frame;
+          return n;
+        });
+        check(idleFrames === 0, `web budget (${label} rest): 0 frames drawn after settling (${idleFrames})`);
+      }
+
       await memPage.close();
     }
 

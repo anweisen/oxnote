@@ -9,6 +9,7 @@ use bytemuck::Zeroable;
 use oxnote_core::ink::packed;
 use oxnote_core::{BlockId, Point, Rect, Stroke, StrokeId, StrokePoints};
 
+use crate::print::print;
 use crate::scene::StrokeLevels;
 use crate::shape::Shape;
 
@@ -75,6 +76,36 @@ impl TileStroke {
     out.extend_from_slice(&levels.out[0]);
   }
 
+  /// `state` continued with everything its instances are made of.
+  fn print(&self, state: u64) -> u64 {
+    let s = &self.stroke;
+    let c = s.color;
+    let flags = u32::from_le_bytes([
+      s.tool as u8,
+      u8::from(s.fit_to_curve),
+      u8::from(self.packed.is_some()),
+      0,
+    ]);
+    let style = [
+      self.offset.x.to_bits(),
+      self.offset.y.to_bits(),
+      s.width.to_bits(),
+      u32::from_le_bytes([c.r, c.g, c.b, c.a]),
+      flags,
+    ];
+    let state = print(state, bytemuck::cast_slice(&style));
+    match &self.packed {
+      Some(points) => print(state, points),
+      None => {
+        let factors: Vec<f32> = (0..s.points.len()).map(|i| s.points.factor_at(i)).collect();
+        print(
+          print(state, bytemuck::cast_slice(s.points.xy())),
+          bytemuck::cast_slice(&factors),
+        )
+      }
+    }
+  }
+
   fn cpu_bytes(&self) -> usize {
     std::mem::size_of::<Self>() + self.packed.as_ref().map_or(0, |p| p.len()) + self.stroke.points.heap_bytes()
   }
@@ -114,6 +145,8 @@ pub struct InkTile {
   /// Instances of all its strokes.
   pub shapes: u32,
   pub strokes: Vec<TileStroke>,
+  /// See [`crate::print`].
+  pub print: u64,
 }
 
 impl InkTile {
@@ -207,6 +240,7 @@ impl InkTiles {
         bounds,
         shapes: 0,
         strokes: Vec::new(),
+        print: 0,
       });
       self.layers[layer].tiles.push(tile);
     }
@@ -215,6 +249,7 @@ impl InkTiles {
     t.shapes += shapes;
     t.bounds = t.bounds.union(&bounds);
     stroke.range = range.clone();
+    t.print = stroke.print(t.print);
     t.strokes.push(stroke);
     let runs = &mut self.layers[layer].runs;
     match runs.last_mut() {
@@ -274,6 +309,16 @@ impl<T> InkTileCache<T> {
       budget,
       frame: 0,
     }
+  }
+
+  /// Drops the tiles that are not to `keep`.
+  pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
+    let bytes = &mut self.bytes;
+    self.tiles.retain(|t, cached| {
+      let kept = keep(*t);
+      *bytes -= if kept { 0 } else { cached.bytes };
+      kept
+    });
   }
 
   pub fn begin_frame(&mut self) {

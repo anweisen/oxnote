@@ -249,8 +249,44 @@ pixels as after the drop. Verify by `page_renders()` and the existing goldens.
 
 ### M19-6 Budgets for all pages, tools and hosts
 
-Status: open, after M19-1 to M19-5.
+Status: implemented (2026-12-23), Windows OneNote check on private samples open.
 
-One benchmark drives every tool (hover, stroke, erase, lasso, drag), wheel, pan, fling and zoom over the synthetic ink
-page, a long PDF page, a page of pictures and a mixed one, and fails when a frame exceeds its budget or work grows with
-the page. Checked on Windows against OneNote on the private samples.
+One page x action matrix drives hover (all tip tools), pen and highlighter strokes, erase, lasso, drags (ink,
+highlighter, picture), text typing and commit, undo/redo burst, wheel, pan, fling, zoom in/out, far jump and page switch
+over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
+
+- **CI work budgets (no timing):** `crates/oxnote-canvas/tests/budgets.rs` counts redraws, patches, instances, draws,
+  upload bytes, jobs, prepares, strokes/blocks touched, log writes, UI-thread allocations and post-action frames on Mesa
+  llvmpipe; readback-host budgets replace the flaky wall-clock checks in `crates/oxnote-desktop/tests/automation.rs`
+  (`latency_relative`, keeping `latency_full` for on-request timing); web-host budgets run in `web/test/smoke.js`.
+- **On-request time budgets:** `cargo run --release -p oxnote-canvas --example bench -- --matrix [--quick]
+  [--against <base bench>]` reports frame and input-to-present p50/p95/max per cell (~76 s with `--quick` on an Intel
+  iGPU) and compares two builds interleaved, flagging only cells slower beyond the measured spread; replaces `--cases`.
+- **Found and fixed locally:** `Renderer::upload` recreated every ink buffer and tile cache whenever a page was prepared
+  again (e.g. every text keystroke re-uploaded 12 to 24 MiB of coarse ink and 3.9 MiB of tiles: 83 ms per keystroke on
+  the large mixed page). Fingerprinting each buffer and tile during background prepare (`print.rs`) and tracking hidden
+  strokes per buffer/tile (`levels_hidden`, `highlighter_hidden`, `hidden_tiles`) keeps unchanged buffers and tiles on
+  the GPU: text keystrokes drop from 83 ms to 4.7 ms frame / 7.2 ms input-to-present on the large mixed page (0 ink
+  bytes re-uploaded), and `undo burst` tile uploads drop from 3.9 MiB to 28 KiB (UI allocations 4.7 MiB -> 275 KiB).
+  Regression tests in `crates/oxnote-canvas/tests/golden.rs`.
+
+### M19-9 Whole-page prepare and coarse ink upload on non-text and first-stroke edits
+
+Status: open (found by M19-6, 2026-12-23).
+
+Two classes of edits remain over the ideal M19 budget on large ink and mixed pages (recorded with `Over budget (M19-9)`
+in `crates/oxnote-canvas/tests/budgets.rs`):
+
+- **Coarse ink re-upload on block/ink prepare:** `Scene::shapes[1..LEVELS]` puts all coarse ink and image placeholders
+  in one buffer per level. Creating the first stroke layer (`stroke first`), moving a picture (`drag picture drop`), or
+  an `undo burst`/`redo burst` that re-prepares the page changes `scene.shapes` and re-uploads 20 to 23 MiB of coarse
+  ink on the UI thread: Intel iGPU input-to-present p95 14.3 ms (`ink drag picture drop`), 18.2 to 30.9 ms (`stroke
+  first`), 13.2 to 79.7 ms (`undo burst`), 12.0 to 42.1 ms (`redo burst`), 79.3 ms (`mixed drag picture drop`), 81.3 ms
+  (`mixed switch`).
+- **Per-keystroke whole-page prepare:** each text keystroke (`type keys`) prepares the entire page again (3 prepares for
+  3 keys, ~7.2 ms input-to-present on the large mixed page) instead of updating only the edited text block's layout.
+
+Expected: coarse ink buffers are updated incrementally or separated from non-ink placeholders (and page-switch uploads
+staged/chunked), and text keystrokes re-lay out only the active text block without preparing the whole page. Verify by
+tightening `ALL_INK_KIB` and `type keys` in `crates/oxnote-canvas/tests/budgets.rs` and comparing with
+`bench -- --matrix --against`.
