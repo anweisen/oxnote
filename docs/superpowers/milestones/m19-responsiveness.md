@@ -363,8 +363,9 @@ while a frame is asked for) from a `MessageChannel`: input and frames come in be
   notebook opened meanwhile drops it, but for the tool and pen settings. Inserting a file and Save wait for the page.
   Copy and cut find nothing to copy before it is there. Test: `inputDuringSwitch` in `web/test/budgets.js`.
 - A table is laid out in one step, and so are the culling runs and fingerprints of a level: 300 rows take 20 ms native.
-  On pages of 8,000 and 20,000 strokes with and without 400 text boxes at most one step takes longer than 11 ms, 20 to
-  27 ms when a buffer of the page grows.
+  On pages of 8,000 strokes no step takes longer than 11 ms on a calm machine. Steps of 20 to 27 ms were seen on a busy
+  one, where plain JavaScript without the viewer stalls as long.
+- What the user does for a page that is still being opened goes if they go on to a third page before it shows.
 - Found on the way, on both hosts: opening a page left the editor's request to load it standing, so the first tool,
   stroke or key after every page switch prepared the page a second time.
 
@@ -374,3 +375,15 @@ log (`Editor::open_page`) is not part of this. Tests: `steps_make_the_same_page`
 `a_page_prepared_after_random_edits_looks_new` (half of its background prepares run in steps between the edits),
 `preparedInSteps` in `web/test/budgets.js`, and the `tool` rows of both host tables.
 
+### M19-10 The first eraser or lasso touch builds the index of the whole page at once
+
+Status: open (from the review of M19-9, 2026-12-23; older than that).
+
+Problem: on the web the stroke index (`Editor::prepare_hits`) is built in one block at the first touch of the eraser or
+lasso after a page switch, or in the step that shows the page if the touch came during the switch: 48 to 58 ms on 8,000
+strokes, 111 to 128 ms on 20,000 (Chromium). Before M19-9 that touch took 860 to 950 ms, as it also prepared the page
+again. The desktop builds it as well, after the page is shown.
+
+Expected: input never waits for the index: it is built in steps between input and frames, as the page is.
+
+Verify: a row for the first eraser touch in `web/test/budgets.js`, large page, no call longer than one step.

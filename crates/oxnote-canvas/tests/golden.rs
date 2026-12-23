@@ -7632,10 +7632,11 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
     let off = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
     let at = a.chunks(4).zip(b.chunks(4)).position(|(a, b)| a != b);
     let at = at.map(|i| (i % whole.size_px.0 as usize, i / whole.size_px.0 as usize));
-    // nobody writes while dragging: the edges of new ink are not blended with highlighter ink that is lifted
+    // the edges of new ink are not blended with highlighter ink that is lifted, which nobody can see
     let marker = lifted.iter().any(|l| l.2.tool == InkTool::Highlighter) && canvas.added_strokes() > 0;
+    let faint = marker && a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 1);
     assert!(
-      off == 0 || marker,
+      off == 0 || faint,
       "seed {seed}, level {level}: {off} px differ from {at:?} on after {log:?}"
     );
     assert_eq!(canvas.page_bounds(), fresh.page_bounds(), "seed {seed} after {log:?}");

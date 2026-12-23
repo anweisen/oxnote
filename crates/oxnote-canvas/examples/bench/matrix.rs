@@ -54,8 +54,8 @@ fn options(mut args: impl Iterator<Item = String>) -> Options {
 /// What one build needs for a cell, in ms.
 #[derive(Clone, Default)]
 struct Cell {
-  /// Frames of a run of the action.
-  frames: usize,
+  /// The frames of a run of the action, the longest first: each the middle one of all runs.
+  frames: Vec<f64>,
   /// Of a run, the middle one of all: [`RUN`].
   run: [f64; RUN.len()],
   /// Of a frame, over all of them: [`FRAME`].
@@ -72,7 +72,7 @@ const RUN: [&str; 4] = ["longest frame", "all frames", "until shown", "prepare"]
 const FRAME: [&str; 4] = ["input p50", "input p95", "draw p50", "draw p95"];
 
 /// A line of `--raw` for a cell: another one whenever its numbers mean something else.
-const RAW: &str = "cell2";
+const RAW: &str = "cell3";
 
 /// The frames of an action, once.
 struct Run {
@@ -95,7 +95,15 @@ fn cell(runs: &[Run]) -> Cell {
     ms(pct(&v, p))
   };
   Cell {
-    frames: runs[0].input.len(),
+    frames: (0..runs[0].input.len())
+      .map(|n| {
+        middle(&|r| {
+          let mut v = r.input.clone();
+          v.sort_by(|a, b| b.cmp(a));
+          v.get(n).copied().unwrap_or_default()
+        })
+      })
+      .collect(),
     run: [
       middle(&|r| longest(&r.input)),
       middle(&|r| r.input.iter().sum()),
@@ -124,10 +132,11 @@ pub(super) fn run(args: impl Iterator<Item = String>) {
       let Cell { frames, run, frame } = v;
       if o.raw {
         let v: Vec<_> = run.iter().chain(frame).map(f64::to_string).collect();
-        println!("{RAW}\t{name}\t{frames}\t{}", v.join("\t"));
+        let frames: Vec<_> = frames.iter().map(f64::to_string).collect();
+        println!("{RAW}\t{name}\t{}\t{}", frames.join(","), v.join("\t"));
         continue;
       }
-      print!("{name:44} {frames:3} frames");
+      print!("{name:44} {:3} frames", frames.len());
       for (what, v) in RUN.iter().zip(run).chain(FRAME.iter().zip(frame)) {
         print!("  {what} {v:.3}");
       }
@@ -154,10 +163,12 @@ pub(super) fn run(args: impl Iterator<Item = String>) {
     std::process::exit(1);
   }
   let compared = both.len();
-  let other_frames = both.iter().filter(|n| base[0][**n].frames != new[0][**n].frames);
+  let other_frames = both
+    .iter()
+    .filter(|n| base[0][**n].frames.len() != new[0][**n].frames.len());
   for name in other_frames {
-    let (before, after) = (base[0][*name].frames, new[0][*name].frames);
-    println!("{name:44} {before} -> {after} frames: only whole runs are compared");
+    let (before, after) = (base[0][*name].frames.len(), new[0][*name].frames.len());
+    println!("{name:44} {before} -> {after} frames: whole runs and as many of the longest frames are compared");
   }
   let suspects = slower(&base, &new);
   println!("{compared} cells compared, {} numbers to look at again", suspects.len());
@@ -213,7 +224,8 @@ fn child(binary: &str, o: &Options, only: &[String]) -> Cells {
   let cells = cells.map(|l| {
     let mut parts = l.split('\t');
     let name = parts.next().expect("name").to_string();
-    let frames = parts.next().and_then(|n| n.parse().ok()).expect("frames");
+    let frames = parts.next().expect("frames").split(',').filter(|n| !n.is_empty());
+    let frames = frames.map(|n| n.parse().expect("number")).collect();
     let v: Vec<f64> = parts.map(|n| n.parse().expect("number")).collect();
     let (run, frame) = v.split_at(RUN.len());
     let cell = Cell {
@@ -251,7 +263,12 @@ fn slower(base: &[Cells], new: &[Cells]) -> Vec<(String, &'static str, f64, f64)
     for (n, what) in RUN.into_iter().enumerate() {
       compare(what, &|c| c.run[n]);
     }
-    if a.iter().chain(&b).all(|c| c.frames == a[0].frames) {
+    let count = |c: &Cell| c.frames.len();
+    let fewest = a.iter().chain(&b).map(count).min().unwrap_or_default();
+    if a.iter().chain(&b).any(|c| count(c) != fewest) {
+      // the light frames of one build have none to be compared with in the other
+      compare("longest frames", &|c| c.frames[..fewest].iter().sum());
+    } else {
       for (n, what) in FRAME.into_iter().enumerate() {
         compare(what, &|c| c.frame[n]);
       }
