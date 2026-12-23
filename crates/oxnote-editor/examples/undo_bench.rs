@@ -397,6 +397,32 @@ fn run_suite<S: Storage>(name: &str, make_storage: impl Fn() -> S, base_page: im
     print_row("text edits: 200 undos (batch)", t_burst, app_burst, bytes_burst);
   }
 
+  // A text box typed into and moved in turns: 1 vs 200 undos
+  {
+    let (mut t_one, mut t_all, mut app, mut size) = (Vec::new(), Vec::new(), [0; 2], [0; 2]);
+    for _ in 0..ROUNDS {
+      let (nb, page_id) = notebook_with(base_page());
+      let (storage, appends, bytes) = CountingStorage::new(make_storage());
+      let mut store = Store::create(storage, nb.id, Uuid::new_v4()).expect("store");
+      store.apply(into_ops(nb), 0).expect("init");
+      let mut ed = Editor::new(store);
+      ed.open_page(page_id).expect("open");
+      type_and_move(&mut ed, BURST + 1);
+      for (steps, times) in [(1, &mut t_one), (BURST, &mut t_all)] {
+        appends.store(0, Ordering::Relaxed);
+        bytes.store(0, Ordering::Relaxed);
+        let t = Instant::now();
+        assert_eq!(ed.undo_many(steps).expect("undo").steps, steps);
+        let _ = ed.take_delta();
+        times.push(t.elapsed());
+        app[usize::from(steps > 1)] = appends.load(Ordering::Relaxed);
+        size[usize::from(steps > 1)] = bytes.load(Ordering::Relaxed);
+      }
+    }
+    print_row("text + box moves: 1 undo", t_one, app[0], size[0]);
+    print_row("text + box moves: 200 undos", t_all, app[1], size[1]);
+  }
+
   // 5. Pasted pictures: 200 inserts -> 1 undo, 200 undos
   {
     let png = tiny_png();
@@ -484,6 +510,35 @@ fn run_suite<S: Storage>(name: &str, make_storage: impl Fn() -> S, base_page: im
     print_row("PDF delete: 1 undo", t_one, app_one, bytes_one);
     print_row("PDF delete: rest undos (batch)", t_all, app_all, bytes_all);
   }
+}
+
+/// `steps` undo steps on one text box: typing and moving it in turns.
+fn type_and_move<S: Storage>(ed: &mut Editor<S>, steps: usize) {
+  let mut now = 0;
+  for i in 0..steps {
+    let page = ed.page().expect("page");
+    let text = page
+      .blocks
+      .iter()
+      .find(|b| matches!(b.content, BlockContent::Text(_)) && b.position.y >= 900.0);
+    match text {
+      Some(b) if i % 2 == 1 => {
+        ed.select(vec![Item::Block(b.id)]);
+        ed.move_selection(1.0, 0.0).expect("move");
+      }
+      _ => {
+        now += 1000;
+        let at = text.map_or(Point::new(900.0, 900.0), |b| b.position);
+        ed.tick(now).expect("tick");
+        ed.set_tool(Tool::Text).expect("tool");
+        ed.text_click(Point::new(at.x + 2.0, at.y + 2.0)).expect("click");
+        ed.text_insert("word ").expect("type");
+        ed.text_blur().expect("blur");
+      }
+    }
+    assert_eq!(ed.undo_len(), i + 1);
+  }
+  ed.take_delta();
 }
 
 fn main() {
@@ -602,6 +657,41 @@ fn main() {
       let _ = ed.take_delta();
       print_row(
         "lasso move 2000: 1 undo",
+        vec![t.elapsed()],
+        appends.load(Ordering::Relaxed),
+        bytes.load(Ordering::Relaxed),
+      );
+    }
+  }
+
+  // The whole ink layer moved and one of its strokes erased, in turns: every second step needs the staged strokes
+  for strokes in [250, LARGE_STROKES] {
+    let (nb, page_id) = notebook_with(single_block_page(strokes));
+    let (storage, appends, bytes) = CountingStorage::new(MemoryStorage::default());
+    let mut store = Store::create(storage, nb.id, Uuid::new_v4()).expect("store");
+    store.apply(into_ops(nb), 0).expect("init");
+    let mut ed = Editor::new(store);
+    ed.open_page(page_id).expect("open");
+    let page = ed.page().expect("page");
+    let block = &page.blocks[0];
+    let BlockContent::Ink(ink) = &block.content else {
+      unreachable!()
+    };
+    for s in &ink.strokes[..10] {
+      ed.select(vec![Item::Block(block.id)]);
+      ed.move_selection(1.0, 0.0).expect("move");
+      ed.select(vec![Item::Stroke(block.id, s.id)]);
+      ed.delete_selection().expect("erase");
+    }
+    ed.take_delta();
+    for steps in [1, 19] {
+      appends.store(0, Ordering::Relaxed);
+      bytes.store(0, Ordering::Relaxed);
+      let t = Instant::now();
+      assert_eq!(ed.undo_many(steps).expect("undo").steps, steps);
+      let _ = ed.take_delta();
+      print_row(
+        &format!("layer moves + erases ({strokes}): {steps}"),
         vec![t.elapsed()],
         appends.load(Ordering::Relaxed),
         bytes.load(Ordering::Relaxed),

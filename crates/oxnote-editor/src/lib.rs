@@ -21,7 +21,7 @@ pub use editor::{
   UndoBatch,
 };
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
-pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand, run_editor_step};
+pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{Presets, Settings, ToolSettings};
 pub use textbox::{Motion, TextCaret, TextPos};

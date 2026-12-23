@@ -1,6 +1,7 @@
 //! Undo steps: what an item looked like before and after an edit.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use oxnote_core::{Anchor, Block, BlockId, DocumentId, PageId, PdfDocument, Stroke, StrokeId};
 
@@ -17,8 +18,8 @@ pub enum Change {
   Block {
     id: BlockId,
     page: PageId,
-    from: Option<Placed>,
-    to: Option<Placed>,
+    from: Option<Arc<Placed>>,
+    to: Option<Arc<Placed>>,
   },
   Stroke {
     block: BlockId,
@@ -80,6 +81,14 @@ impl Change {
       Change::Block { id, from, to, .. } => {
         fix(id);
         for p in [from, to].into_iter().flatten() {
+          let anchor = match p.block.anchor {
+            Some(Anchor::Block { block }) => map.contains_key(&block),
+            _ => false,
+          };
+          if !anchor && !map.contains_key(&p.block.id) {
+            continue;
+          }
+          let p = Arc::make_mut(p);
           fix(&mut p.block.id);
           if let Some(Anchor::Block { block }) = &mut p.block.anchor {
             fix(block);

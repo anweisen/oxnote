@@ -10,8 +10,8 @@ use oxnote_core::{
   SectionEntry, SectionId, Stroke, StrokeId,
 };
 use oxnote_editor::{
-  CommandHost, CommandQueue, Editor, EditorError, Item, KeyGroup, Motion, PdfInsert, PointerKind, QueuedCommand,
-  Sample, Tool, UndoBatch,
+  CommandHost, CommandQueue, Editor, EditorError, InkStyle, Item, KeyGroup, Motion, PdfInsert, PointerKind,
+  QueuedCommand, Sample, Tool, UndoBatch,
 };
 use oxnote_pdf::testpdf;
 use oxnote_store::{FileStat, MemoryStorage, Storage, Store, into_ops};
@@ -1353,7 +1353,16 @@ fn apply_delta_to_canvas_map(
   }
 }
 
-fn run_chaos_seed(seed: u64) {
+/// How often the chaos histories did what they are there for.
+#[derive(Default)]
+struct ChaosCounts {
+  swaps: usize,
+  text_moves: usize,
+  partial: usize,
+  ordered: usize,
+}
+
+fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
   let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
   let mut next = || -> u64 {
     rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -1378,7 +1387,7 @@ fn run_chaos_seed(seed: u64) {
   for step in 0..32 {
     clock += 1000;
     ed.tick(clock).unwrap();
-    let op = next() % 10;
+    let op = next() % 14;
     match op {
       0..=2 => {
         // Draw stroke (half over PDF area at x=420..480, half loose at x=20..120)
@@ -1403,6 +1412,13 @@ fn run_chaos_seed(seed: u64) {
           .insert_pdf(&testpdf::lecture_v1(), Point::new(400.0, 20.0), PdfInsert::default())
           .unwrap();
         pdf_doc = Some(ins.document);
+        ed.set_tool(Tool::Highlighter).unwrap();
+        let all = oxnote_core::Rect::new(-1e6, -1e6, 2e6, 2e6);
+        let file = oxnote_pdf::open(testpdf::lecture_v1()).unwrap();
+        for (asset, index) in ed.pdf_lines_wanted(all).unwrap() {
+          ed.set_pdf_lines(asset, index, file.lines(index).unwrap());
+        }
+        ed.set_tool(Tool::Pen).unwrap();
       }
       4 if pdf_doc.is_some() => {
         let doc = pdf_doc.unwrap();
@@ -1456,6 +1472,50 @@ fn run_chaos_seed(seed: u64) {
       8 => {
         let _ = ed.insert_image(&tiny_png(), (1, 1), Point::new(150.0, 250.0), 40.0, None);
       }
+      9..=11 => {
+        // the same text box typed into and moved, in any order
+        let blocks = ed.page().unwrap().blocks;
+        if let Some(b) = blocks.iter().find(|b| matches!(b.content, BlockContent::Text(_))) {
+          if next() % 2 == 0 {
+            ed.select(vec![Item::Block(b.id)]);
+            ed.move_selection((next() % 9) as f32 - 4.0, 6.0).unwrap();
+            counts.text_moves += 1;
+          } else {
+            ed.set_tool(Tool::Text).unwrap();
+            ed.text_click(Point::new(b.position.x + 2.0, b.position.y + 2.0))
+              .unwrap();
+            match next() % 3 {
+              0 => ed.text_backspace().unwrap(),
+              1 => ed.text_toggle_bold().unwrap(),
+              _ => {}
+            }
+            ed.text_insert(&format!("e{step}")).unwrap();
+            ed.text_blur().unwrap();
+            ed.set_tool(Tool::Pen).unwrap();
+          }
+        }
+      }
+      12 if pdf_doc.is_some() => {
+        ed.set_tool(Tool::Highlighter).unwrap();
+        ed.set_style(InkStyle {
+          width: 40.0,
+          ..InkStyle::highlighter()
+        });
+        // two or three lines of text on one of the first pages
+        let blocks = ed.page().unwrap().blocks;
+        let pages = blocks.iter().filter(|b| matches!(b.content, BlockContent::PdfPage(_)));
+        let at = pages.take(4).last().unwrap().position;
+        let y = at.y + 120.0 + (next() % 200) as f32;
+        let samples: Vec<Sample> = (0..60)
+          .map(|k| Sample::new(at.x + 74.0 + k as f32 * 2.5, y, k * 8))
+          .collect();
+        let before = ed.undo_len();
+        ed.pointer_down(PointerKind::Pen, samples[0]).unwrap();
+        ed.pointer_move(&samples[1..]).unwrap();
+        ed.pointer_up().unwrap();
+        counts.swaps += usize::from(ed.undo_len() > before + 1);
+        ed.set_tool(Tool::Pen).unwrap();
+      }
       _ => {
         // Concurrent second-device edit (draw or delete a stroke) + refresh
         dev2.refresh().unwrap();
@@ -1485,14 +1545,56 @@ fn run_chaos_seed(seed: u64) {
 
   ed.prepare_hits().unwrap();
 
+  // What the page is at every place in the history, step by step. The first sweeps drop the steps that the other
+  // device's edits have made impossible.
+  while ed.undo().unwrap() || ed.can_undo() {}
+  while ed.redo().unwrap() || ed.can_redo() {}
+  while ed.undo().unwrap() || ed.can_undo() {}
+  let mut truth = vec![shape(&ed.page().unwrap())];
+  while ed.redo().unwrap() {
+    truth.push(shape(&ed.page().unwrap()));
+  }
+  let total = truth.len() - 1;
+  assert_eq!((ed.undo_len(), ed.redo_len()), (total, 0), "seed {seed}");
+  // A stroke that comes back behind a neighbour that is gone lands elsewhere among its strokes, in single steps too:
+  // such a history is compared without the order of strokes.
+  let mut ordered = true;
+  for undo in [true, false] {
+    while if undo { ed.undo() } else { ed.redo() }.unwrap() {
+      ordered &= shape(&ed.page().unwrap()) == truth[ed.undo_len()];
+    }
+  }
+  counts.ordered += usize::from(ordered);
+  let sorted = |mut blocks: Vec<Block>| {
+    for b in &mut blocks {
+      if let BlockContent::Ink(ink) = &mut b.content
+        && !ordered
+      {
+        ink.strokes.sort_by_key(|s| s.id);
+      }
+    }
+    blocks
+  };
+  let truth: Vec<Vec<Block>> = truth.into_iter().map(sorted).collect();
+  apply_delta_to_canvas_map(&mut ed, &mut canvas);
+  let in_history = |ed: &Editor<CountingStorage>, what: &str| {
+    assert_eq!(ed.undo_len() + ed.redo_len(), total, "seed {seed} {what}: lost steps");
+    same_blocks(
+      &sorted(shape(&ed.page().unwrap())),
+      &truth[ed.undo_len()],
+      &format!("seed {seed} {what}: page after step {}", ed.undo_len()),
+    );
+  };
+
   // Phase 2: burst undo, undo-redo-undo in ONE frame, verify canvas delta + reopened log + hit index
   for round in 0..5 {
     let u = 1 + (next() as usize % 6);
     let r = 1 + (next() as usize % 4);
     let u2 = 1 + (next() as usize % 3);
-    ed.undo_many(u).unwrap();
-    ed.redo_many(r).unwrap();
-    ed.undo_many(u2).unwrap();
+    for (n, undo) in [(u, true), (r, false), (u2, true)] {
+      let _ = if undo { ed.undo_many(n) } else { ed.redo_many(n) }.unwrap();
+      in_history(&ed, &format!("round {round}"));
+    }
     // Apply ONE frame's combined delta (covers Important 4!)
     apply_delta_to_canvas_map(&mut ed, &mut canvas);
     let fresh = live_strokes_of(&ed.page().unwrap());
@@ -1528,104 +1630,316 @@ fn run_chaos_seed(seed: u64) {
     }
   }
 
-  // Phase 3: settle any remote-conflicted no-op steps with one clean undo+redo sweep, then inject append failures
-  // at positions 1, 2, 3 with a small segment limit (forces segment roll mid-batch).
-  ed.redo_many(100).unwrap();
-  ed.undo_many(100).unwrap();
-  let page_at_bottom = ed.page().unwrap().blocks;
-  ed.redo_many(100).unwrap();
-  let page_at_top = ed.page().unwrap().blocks;
-  apply_delta_to_canvas_map(&mut ed, &mut canvas);
-  ed.store_mut().unwrap().set_segment_limit(700);
-
-  for fail_pos in [1u64, 2, 3] {
-    let before_total = ed.undo_len() + ed.redo_len();
+  // Phase 3: bursts of any length in which one append fails, the log starting a new segment after every few steps.
+  for round in 0..12u64 {
+    let limit = [1, 300, 700, 2000][next() as usize % 4];
+    ed.store_mut().unwrap().set_segment_limit(limit);
+    let undo = ed.undo_len() * 2 > total;
+    let burst = 2 + next() as usize % total.max(1);
+    let fail_pos = 1 + next() % 5;
+    let what = format!("limit {limit}, append {fail_pos} of a burst of {burst} (undo {undo}) fails");
+    let before = ed.undo_len();
     appends.store(0, Ordering::Relaxed);
     fail_on.store(fail_pos, Ordering::Relaxed);
-    let _ = ed.undo_many(10);
-    apply_delta_to_canvas_map(&mut ed, &mut canvas);
+    let res = if undo { ed.undo_many(burst) } else { ed.redo_many(burst) };
     fail_on.store(0, Ordering::Relaxed);
-
-    let fresh = live_strokes_of(&ed.page().unwrap());
+    counts.partial += usize::from(res.is_err() && ed.undo_len() != before);
+    in_history(&ed, &what);
+    apply_delta_to_canvas_map(&mut ed, &mut canvas);
     assert_eq!(
-      canvas, fresh,
-      "seed {seed} fail_pos {fail_pos}: canvas mismatch after error"
+      canvas,
+      live_strokes_of(&ed.page().unwrap()),
+      "seed {seed} {what}: canvas"
     );
-    let reopened = Store::open(
-      storage.clone(),
-      Uuid::from_u128(u128::from(2000 + seed * 10 + fail_pos)),
-    )
-    .unwrap();
-    let mut ed_re = Editor::new(reopened);
+    let device = Uuid::from_u128(u128::from(2000 + seed * 100 + round));
+    let mut ed_re = Editor::new(Store::open(storage.clone(), device).unwrap());
     ed_re.open_page(page_id).unwrap();
     assert_eq!(
       ed.page().unwrap().blocks,
       ed_re.page().unwrap().blocks,
-      "seed {seed} fail_pos {fail_pos}: reopened log mismatch after error"
+      "seed {seed} {what}: reopened log"
     );
-    // No steps dropped (note: a straddling step split into written+unwritten can increase total count by 1).
-    let after_total = ed.undo_len() + ed.redo_len();
-    assert!(
-      after_total >= before_total,
-      "seed {seed} fail_pos {fail_pos}: lost steps ({after_total} < {before_total})"
-    );
-    // Completing undo to bottom and redo to top after recovery must reach exact endpoints!
-    ed.undo_many(100).unwrap();
-    let got_bottom = ed.page().unwrap().blocks;
-    assert_eq!(
-      got_bottom.len(),
-      page_at_bottom.len(),
-      "seed {seed} fail_pos {fail_pos}: bottom block count mismatch\n  got: {:?}\n  exp: {:?}",
-      got_bottom
-        .iter()
-        .map(|b| (
-          b.id,
-          b.anchor,
-          match &b.content {
-            BlockContent::Ink(ink) => format!("Ink({})", ink.strokes.len()),
-            BlockContent::Text(t) => format!("Text({:?})", t.plain_text()),
-            BlockContent::PdfPage(p) => format!("Pdf({:?})", p.page),
-            BlockContent::Image(_) => "Img".into(),
-            BlockContent::File(_) => "File".into(),
-          }
-        ))
-        .collect::<Vec<_>>(),
-      page_at_bottom
-        .iter()
-        .map(|b| (
-          b.id,
-          b.anchor,
-          match &b.content {
-            BlockContent::Ink(ink) => format!("Ink({})", ink.strokes.len()),
-            BlockContent::Text(t) => format!("Text({:?})", t.plain_text()),
-            BlockContent::PdfPage(p) => format!("Pdf({:?})", p.page),
-            BlockContent::Image(_) => "Img".into(),
-            BlockContent::File(_) => "File".into(),
-          }
-        ))
-        .collect::<Vec<_>>(),
-    );
-    ed.redo_many(100).unwrap();
-    assert_eq!(
-      ed.page().unwrap().blocks.len(),
-      page_at_top.len(),
-      "seed {seed} fail_pos {fail_pos}: top block count mismatch after recovery"
-    );
+    // everything is still there: in one burst or step by step to the end the burst was going to
+    if next() % 2 == 0 {
+      while if undo { ed.undo().unwrap() } else { ed.redo().unwrap() } {
+        in_history(&ed, &what);
+      }
+    } else {
+      let _ = if undo { ed.undo_many(1000) } else { ed.redo_many(1000) }.unwrap();
+      in_history(&ed, &what);
+    }
+    assert_eq!(ed.undo_len(), if undo { 0 } else { total }, "seed {seed} {what}");
     apply_delta_to_canvas_map(&mut ed, &mut canvas);
   }
 }
 
+fn run_chaos(seeds: std::ops::RangeInclusive<u64>) {
+  let mut counts = ChaosCounts::default();
+  let n = *seeds.end() as usize;
+  seeds.for_each(|seed| run_chaos_seed(seed, &mut counts));
+  assert!(counts.swaps * 4 > n, "{} swaps", counts.swaps);
+  assert!(counts.text_moves > n, "{} moves of a text box", counts.text_moves);
+  assert!(
+    counts.ordered * 2 > n,
+    "{} histories with a fixed order",
+    counts.ordered
+  );
+  assert!(counts.partial > n, "{} half written bursts", counts.partial);
+}
+
 #[test]
 fn chaos_burst_equivalence_pdfs_devices_deltas_and_faults() {
-  for seed in 1..=60 {
-    run_chaos_seed(seed);
-  }
+  run_chaos(1..=30);
 }
 
 #[test]
 #[ignore]
 fn chaos_burst_equivalence_long_300_seeds() {
-  for seed in 1..=300 {
-    run_chaos_seed(seed);
+  run_chaos(1..=300);
+}
+
+/// The blocks of `page` with their ids replaced by their order: a block that comes back gets a new id.
+fn shape(page: &Page) -> Vec<Block> {
+  let at: std::collections::HashMap<BlockId, BlockId> = (page.blocks.iter().enumerate())
+    .map(|(i, b)| (b.id, BlockId(Uuid::from_u128(i as u128))))
+    .collect();
+  let mut blocks = page.blocks.clone();
+  for b in &mut blocks {
+    b.id = at[&b.id];
+    if let Some(oxnote_core::Anchor::Block { block }) = &mut b.anchor
+      && let Some(n) = at.get(block)
+    {
+      *block = *n;
+    }
+  }
+  blocks
+}
+
+/// Equal, and if not only the blocks that differ in the message.
+#[track_caller]
+fn same_blocks(got: &[Block], expected: &[Block], what: &str) {
+  for (g, e) in got.iter().zip(expected) {
+    assert_eq!(g, e, "{what}");
+  }
+  assert_eq!(got.len(), expected.len(), "{what}: number of blocks");
+}
+
+/// An edit history and what the page looked like after each of its steps.
+struct Script {
+  ed: Editor<CountingStorage>,
+  page: PageId,
+  storage: CountingStorage,
+  appends: Arc<AtomicU64>,
+  fail_on: Arc<AtomicU64>,
+  snaps: Vec<Vec<Block>>,
+}
+
+/// Runs `script`, one letter per edit: `t` types into the text box (the first one creates it), `m` moves the box,
+/// `s` draws a stroke, `i` adds an image, `h` highlights three lines of PDF text (two steps: as drawn, a mark per line), `b` moves an ink
+/// block and a stroke in it together, `c` the same the other way round.
+fn script(script: &str) -> Script {
+  let mut page = Page::new("");
+  page.blocks.push(Block::new(
+    Point::ZERO,
+    BlockContent::Ink(InkContent {
+      strokes: (0..3).map(make_stroke).collect(),
+    }),
+  ));
+  let ink = page.blocks[0].id;
+  let (mut ed, page, storage, appends, fail_on) = editor_with_fault(page);
+  if script.contains('h') {
+    let lines = vec!["n".repeat(40); 10];
+    let page = testpdf::TestPage::a4(testpdf::text_lines("F1", &lines, 100.0, 642.0, 10.0));
+    let pdf = testpdf::build(&[page]);
+    ed.insert_pdf(&pdf, Point::new(500.0, 0.0), PdfInsert::default())
+      .unwrap();
+    ed.set_tool(Tool::Highlighter).unwrap();
+    let all = oxnote_core::Rect::new(-1e6, -1e6, 2e6, 2e6);
+    let file = oxnote_pdf::open(pdf).unwrap();
+    for (asset, index) in ed.pdf_lines_wanted(all).unwrap() {
+      ed.set_pdf_lines(asset, index, file.lines(index).unwrap());
+    }
+  }
+  let base = ed.undo_len();
+  let mut snaps = vec![shape(&ed.page().unwrap())];
+  let is_text = |b: &&Block| matches!(b.content, BlockContent::Text(_));
+  let mut highlights = 0;
+  for (i, c) in script.chars().enumerate() {
+    let blocks = ed.page().unwrap().blocks;
+    let text = blocks.iter().find(is_text);
+    let mut steps = 1;
+    match c {
+      't' => {
+        let at = text.map_or(Point::new(50.0, 300.0), |b| b.position);
+        ed.set_tool(Tool::Text).unwrap();
+        ed.text_click(Point::new(at.x + 2.0, at.y + 2.0)).unwrap();
+        if i % 3 == 2 {
+          ed.text_toggle_bold().unwrap();
+        }
+        ed.text_insert(&format!("w{i} ")).unwrap();
+        ed.text_blur().unwrap();
+      }
+      'm' => {
+        ed.select(vec![Item::Block(text.expect("a text box").id)]);
+        ed.move_selection(15.0, 7.0).unwrap();
+      }
+      's' => ed.add_stroke(make_stroke(10 + i)).unwrap(),
+      'i' => {
+        let at = Point::new(i as f32 * 30.0, 600.0);
+        ed.insert_image(&tiny_png(), (1, 1), at, 40.0, None).unwrap();
+      }
+      'h' => {
+        ed.set_tool(Tool::Highlighter).unwrap();
+        ed.set_style(InkStyle {
+          width: 30.0,
+          ..InkStyle::highlighter()
+        });
+        let y = 236.35 + highlights as f32 * 39.0;
+        highlights += 1;
+        let samples: Vec<Sample> = (0..60).map(|k| Sample::new(612.0 + k as f32 * 2.0, y, k * 8)).collect();
+        ed.pointer_down(PointerKind::Pen, samples[0]).unwrap();
+        ed.pointer_move(&samples[1..]).unwrap();
+        ed.pointer_up().unwrap();
+        steps = 2;
+      }
+      'b' | 'c' => {
+        let Some(BlockContent::Ink(content)) = blocks.iter().find(|b| b.id == ink).map(|b| &b.content) else {
+          unreachable!()
+        };
+        let mut items = vec![Item::Block(ink), Item::Stroke(ink, content.strokes[1].id)];
+        if c == 'c' {
+          items.reverse();
+        }
+        ed.select(items);
+        ed.move_selection(4.0, 3.0).unwrap();
+      }
+      _ => unreachable!(),
+    }
+    if steps == 2 {
+      ed.undo().unwrap();
+      snaps.push(shape(&ed.page().unwrap()));
+      ed.redo().unwrap();
+    }
+    snaps.push(shape(&ed.page().unwrap()));
+    assert_eq!(ed.undo_len() - base + 1, snaps.len(), "{script}: steps of {c}");
+  }
+  // the PDF is not part of the history under test: its step stays below
+  assert!(base <= 1);
+  let (undo, _) = (ed.undo_len(), ed.take_delta());
+  assert_eq!(undo, snaps.len() - 1 + base);
+  Script {
+    ed,
+    page,
+    storage,
+    appends,
+    fail_on,
+    snaps,
+  }
+}
+
+impl Script {
+  fn steps(&self) -> usize {
+    self.snaps.len() - 1
+  }
+
+  /// The page is what it was after step `at`, here and for whoever opens the folder.
+  #[track_caller]
+  fn check(&self, at: usize, what: &str) {
+    let page = self.ed.page().unwrap();
+    same_blocks(&shape(&page), &self.snaps[at], &format!("{what}: page after step {at}"));
+    let mut other = Editor::new(Store::open(self.storage.clone(), Uuid::new_v4()).unwrap());
+    other.open_page(self.page).unwrap();
+    assert_eq!(other.page().unwrap().blocks, page.blocks, "{what}: reopened log");
+  }
+
+  /// Single steps from `at` to the end, to the start and back give every page of the history.
+  #[track_caller]
+  fn walk(&mut self, at: usize, what: &str) {
+    let n = self.steps();
+    let there = |s: &mut Self, i: usize, undo: bool| {
+      let done = if undo { s.ed.undo() } else { s.ed.redo() };
+      assert!(done.unwrap(), "{what}: step to {i} (undo {undo})");
+      let page = shape(&s.ed.page().unwrap());
+      same_blocks(&page, &s.snaps[i], &format!("{what}: step to {i} (undo {undo})"));
+    };
+    (at + 1..=n).for_each(|i| there(self, i, false));
+    (0..n).rev().for_each(|i| there(self, i, true));
+    (1..=n).for_each(|i| there(self, i, false));
+    assert!(!self.ed.can_redo(), "{what}: nothing is left to redo");
+  }
+
+  /// Undoes and redoes the whole history in one burst each while the append number `fail` of it fails: the page is as
+  /// after one of the steps, the stacks agree, and every step is still there.
+  #[track_caller]
+  fn fail_at(&mut self, fail: u64, what: &str) {
+    let (n, base) = (self.steps(), self.ed.undo_len() - self.steps());
+    self.ed.store_mut().unwrap().set_segment_limit(1);
+    for undo in [true, false] {
+      let what = format!("{what}, append {fail} fails, undo {undo}");
+      if !undo {
+        self.ed.undo_many(n).unwrap();
+        self.check(0, &what);
+      }
+      self.appends.store(0, Ordering::Relaxed);
+      self.fail_on.store(fail, Ordering::Relaxed);
+      let res = if undo {
+        self.ed.undo_many(n)
+      } else {
+        self.ed.redo_many(n)
+      };
+      let failed = self.appends.load(Ordering::Relaxed) >= fail;
+      self.fail_on.store(0, Ordering::Relaxed);
+      assert_eq!(res.is_err(), failed, "{what}");
+      let at = self.ed.undo_len() - base;
+      assert_eq!(at + self.ed.redo_len(), n, "{what}: steps on both stacks");
+      self.check(at, &what);
+      self.walk(at, &what);
+    }
+  }
+}
+
+#[test]
+fn bursts_with_text_edits_and_moves_of_one_box_equal_single_steps() {
+  for s in ["tmt", "ttmt", "tmtmt", "ttst", "ttsmit", "tmtt", "tsmtimt", "tmmtst"] {
+    let mut h = script(s);
+    let n = h.steps();
+    for k in 1..=n {
+      let what = format!("{s}, burst of {k}");
+      let before = h.ed.store().unwrap().op_count();
+      h.ed.undo_many(k).unwrap();
+      h.check(n - k, &what);
+      h.ed.redo_many(k).unwrap();
+      h.check(n, &what);
+      let ops = h.ed.store().unwrap().op_count() - before;
+      assert!(ops <= 4 * n as u64, "{what}: {ops} operations");
+      h.walk(n, &what);
+    }
+  }
+}
+
+#[test]
+fn text_steps_written_before_a_failed_segment_keep_their_text() {
+  for s in ["itt", "ittt", "itmt", "sttitt"] {
+    for fail in 1..=4 {
+      script(s).fail_at(fail, s);
+    }
+  }
+}
+
+#[test]
+fn a_swap_is_never_half_written() {
+  for s in ["h", "hh", "shsh"] {
+    for fail in 1..=6 {
+      script(s).fail_at(fail, s);
+    }
+  }
+}
+
+#[test]
+fn a_step_that_needs_two_writes_survives_a_failure_of_the_second() {
+  for s in ["b", "c", "sbi", "tbt", "ibcs", "bb"] {
+    for fail in 1..=6 {
+      script(s).fail_at(fail, s);
+    }
   }
 }

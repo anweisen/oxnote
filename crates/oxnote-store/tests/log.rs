@@ -55,6 +55,23 @@ fn segments_rotate_at_the_limit() {
 }
 
 #[test]
+fn a_segment_ends_only_between_edits_written_together() {
+  let mut a = replica(device(1));
+  let s = SectionId::new();
+  a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
+  a.set_segment_limit(1);
+  a.prepare_edit().unwrap();
+  let (written, res) = a.apply_prepared_edits(pages(6, s), &[1, 4], 2);
+  res.unwrap();
+  assert_eq!(written, 6);
+  let files = a.storage().files();
+  let lines = |p: &String| files[p].iter().filter(|b| **b == b'\n').count();
+  assert_eq!(segments(&a).iter().map(lines).collect::<Vec<_>>(), [1, 1, 3, 2]);
+  let reopened = Store::open(a.storage().clone(), device(1)).unwrap();
+  assert_eq!(reopened.notebook(), a.notebook());
+}
+
+#[test]
 fn torn_tail_waits_for_the_rest() {
   let mut a = replica(device(1));
   let mut b = replica(device(2));

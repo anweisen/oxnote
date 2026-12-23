@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use oxnote_core::{
   Anchor, Asset, AssetId, Block, BlockContent, BlockId, DocumentId, InkContent, PageId, PdfDocument, PdfPageContent,
@@ -62,7 +63,7 @@ pub struct PdfReplacePlan {
 struct Placement {
   block: BlockId,
   page: PageId,
-  placed: Placed,
+  placed: Arc<Placed>,
   height: f32,
 }
 
@@ -161,10 +162,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         out.entry(p.page.page).or_insert_with(|| Placement {
           block: id,
           page,
-          placed: Placed {
+          placed: Arc::new(Placed {
             pos: b.pos.clone(),
             block: b.block.clone(),
-          },
+          }),
           height: page_height(p, &b.block, doc),
         });
       }
@@ -282,10 +283,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           id,
           page,
           from: None,
-          to: Some(Placed {
+          to: Some(Arc::new(Placed {
             pos: self.key_on_top()?,
             block,
-          }),
+          })),
         });
         (id, None, self.origin(target)?)
       }
@@ -375,10 +376,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         id: block.id,
         page,
         from: None,
-        to: Some(Placed {
+        to: Some(Arc::new(Placed {
           pos: pos.clone(),
           block,
-        }),
+        })),
       });
       pos = key_between(Some(&pos), None)?;
     }
@@ -584,17 +585,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !visible.contains(&pl.pdf_page()) {
         continue;
       }
-      let mut to = pl.placed.clone();
+      let mut to = Placed::clone(&pl.placed);
       to.block.position.y += shift(pl.page, pl.placed.block.position.y);
       if let BlockContent::PdfPage(c) = &mut to.block.content {
         update(c);
       }
-      if to != pl.placed {
+      if to != *pl.placed {
         changes.push(Change::Block {
           id: pl.block,
           page: pl.page,
-          from: Some(pl.placed.clone()),
-          to: Some(to),
+          from: Some(Arc::clone(&pl.placed)),
+          to: Some(Arc::new(to)),
         });
       }
     }
@@ -608,7 +609,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         id: block.id,
         page: on,
         from: None,
-        to: Some(Placed { pos, block }),
+        to: Some(Arc::new(Placed { pos, block })),
       });
     }
     self.commit(changes)?;
@@ -740,10 +741,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                       id: lid,
                       page: on,
                       from: None,
-                      to: Some(Placed {
+                      to: Some(Arc::new(Placed {
                         pos: self.top_key_on(on, keys)?,
                         block: layer,
-                      }),
+                      })),
                     });
                     (lid, None)
                   }
@@ -784,8 +785,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             changes.push(Change::Block {
               id,
               page: on,
-              from: Some(cur),
-              to: Some(to),
+              from: Some(Arc::new(cur)),
+              to: Some(Arc::new(to)),
             });
           }
           BlockContent::PdfPage(_) => {}

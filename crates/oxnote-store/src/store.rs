@@ -1401,12 +1401,22 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// [`Store::apply`] directly after [`Store::prepare_edit`]: reads nothing before the first operation is written.
   pub fn apply_prepared(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
-    self.apply_prepared_counting(ops, now_ms).1
+    self.write_ops(ops, |_| true, now_ms).1
   }
 
-  /// Like [`Store::apply_prepared`], and also returns how many leading ops were appended and applied before any I/O
-  /// failure (non-zero when a batch rolled over into a new log segment and a later segment append failed).
-  pub fn apply_prepared_counting(&mut self, ops: Vec<Op>, now_ms: i64) -> (usize, Result<(), StoreError>) {
+  /// [`Store::apply_prepared`] for several edits at once, none of which may be half written: a new log segment, and with
+  /// it a new append, starts only before an operation whose index is in `cuts` (ascending). Also returns how many of the
+  /// operations were written before a failure: none, or as many as one of `cuts` says.
+  pub fn apply_prepared_edits(&mut self, ops: Vec<Op>, cuts: &[usize], now_ms: i64) -> (usize, Result<(), StoreError>) {
+    self.write_ops(ops, |i| cuts.binary_search(&i).is_ok(), now_ms)
+  }
+
+  fn write_ops(
+    &mut self,
+    ops: Vec<Op>,
+    may_cut: impl Fn(usize) -> bool,
+    now_ms: i64,
+  ) -> (usize, Result<(), StoreError>) {
     if self.failed.is_some()
       && let Err(e) = self.prepare_edit()
     {
@@ -1419,9 +1429,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut pending: Vec<NewOp> = Vec::new();
     let mut applied_count = 0usize;
     let mut seen = self.new_frontier();
-    for mut op in ops {
+    for (i, mut op) in ops.into_iter().enumerate() {
       op.canonicalize_ink();
-      if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit {
+      if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit && may_cut(i) {
         let flushed = pending.len();
         if let Err(e) = self.flush(&mut buf, &mut pending, now_ms) {
           return (applied_count, Err(e));

@@ -61,15 +61,17 @@ Expected: one undo costs a time that depends on its own size only, waiting steps
 frame, and the pointer keeps moving. The same for redo, and for every command that key repeat can trigger.
 
 Done: copy-on-write `Arc`-backed `StrokePoints` with canonical-skip in `oxnote-core`, incremental ink stats and O(1)
-stroke index plus partial-write accounting (`apply_counting`) in `oxnote-store`, in-place and free-slot arena reuse
-with fast hashing in `StrokeIndex`, global-order coalesced `Batch` with commit-cost frame budgeting and exact
-partial-failure recovery in `oxnote-editor` (plus `Arc`-backed `page_snapshot`, net `PageDelta` stroke tracking and
-`StrokeIndex` preservation across text/image edits), and shared `CommandQueue::flush` with key-release repeat
-cancellation and history-clamped queuing for desktop and web. Measured interleaved against `origin/main` on the
-20 000-stroke synthetic page (`undo_bench`, release): 1-stroke undo 0.010 to 0.088 ms across all layouts (0.31 to
-0.34 ms while a page snapshot is held; was up to 5.08 ms), 200-step bursts 0.22 to 2.50 ms with 1 log append (was
-1.9 to 54.4 ms and 200+ appends), 2 000-stroke lasso move undo 9.9 to 14.6 ms across all layouts and disk (under one
-60 Hz frame; was 17.8 to 72.7 ms and up to 2 000 appends).
+stroke index plus writes that may start a log segment only between undo steps (`apply_prepared_edits`) in
+`oxnote-store`, in-place and free-slot arena reuse with fast hashing in `StrokeIndex`, global-order coalesced `Batch`
+(one update per text box and burst, so its text updates cannot clash) with commit-cost frame budgeting, where a failed
+write leaves whole steps done and whole steps not, in `oxnote-editor` (plus `Arc`-backed `page_snapshot`, net
+`PageDelta` stroke tracking and `StrokeIndex` preservation across text/image edits), and shared `CommandQueue::flush`
+with key-release repeat cancellation and history-clamped queuing for desktop and web. Undo steps share their blocks
+(`Arc<Placed>`) instead of copying them. Measured interleaved against `main` (`undo_bench`, release, medians of 5 runs):
+200-step bursts on the 20 000-stroke page 0.17 to 1.7 ms with 1 log append (was 1.1 to 16 ms and 200 appends),
+2 000-stroke lasso move undo 9.7 to 14.2 ms across all layouts and disk (was 15.7 to 21.1 ms and up to 2 000 appends),
+19 alternating layer moves and erases 12.4 ms (was 614 ms), one step 0.010 to 0.071 ms (was up to 4.5 ms). The first
+undo of a picture or PDF delete in a session is 2 to 5 µs slower than before.
 
 ### M19-3 PDF pages load only once they are in view
 

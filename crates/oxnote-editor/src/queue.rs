@@ -572,22 +572,6 @@ pub trait CommandHost {
   fn record_result(&mut self, res: Result<(), EditorError>);
 }
 
-/// Default editor execution helper for hosts: sets zoom, advances the clock, runs `f`, and passes the result to
-/// `record`.
-pub fn run_editor_step<S: Storage, C: Storage>(
-  editor: &mut Editor<S, C>,
-  now_ms: i64,
-  zoom: f32,
-  f: impl FnOnce(&mut Editor<S, C>) -> Result<(), EditorError>,
-  record: impl FnOnce(Result<(), EditorError>),
-) -> bool {
-  editor.set_zoom(zoom);
-  let res = editor.tick(now_ms).and_then(|_| f(editor));
-  let ok = res.is_ok();
-  record(res);
-  ok
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;

@@ -1,14 +1,18 @@
 //! Coalesced single-step and multi-step execution for edits, undo and redo.
 //!
-//! Collects store operations across a step (or a multi-step undo/redo burst) in global order into one
-//! `Store::apply_counting` call, merges adjacent compatible mutations, budgets bursts including estimated commit cost,
-//! recovers cleanly from total or partial (segment-roll) append failures, and preserves `StrokeIndex` for non-ink
-//! edits.
+//! Works out every operation of a step (or of a multi-step undo/redo burst) against what the operations staged before
+//! it make of the page, and writes them in global order with one `Store::apply_prepared_edits` call. A log segment may
+//! end only between steps, so a failed write leaves whole steps written and whole steps not. Adjacent operations of one
+//! kind are merged, a text block gets at most one update per batch, and bursts stop before the estimated commit cost
+//! leaves the frame budget.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use oxnote_core::{Anchor, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId};
-use oxnote_store::{Op, Storage};
+use oxnote_ink::{FastMap, FastSet};
+use oxnote_store::state::apply_stroke_ops;
+use oxnote_store::{BlockState, Op, Storage};
 
 use super::{Editor, EditorError, FailedText, Source};
 use crate::change::{Change, Placed, into_inverse_group};
@@ -31,13 +35,15 @@ enum PendingOp {
   CreateBlock {
     id: BlockId,
     page: PageId,
-    placed: Placed,
+    placed: Arc<Placed>,
   },
   UpdateBlock {
     id: BlockId,
     page: PageId,
-    base: Placed,
-    cur: Placed,
+    base: Arc<Placed>,
+    cur: Arc<Placed>,
+    /// Whether one of the merged updates changed the content, which is then part of the estimate.
+    content: bool,
   },
   DeleteBlock {
     id: BlockId,
@@ -50,7 +56,7 @@ enum PendingOp {
   ReplaceStrokes {
     block: BlockId,
     strokes: Vec<Stroke>,
-    index: HashMap<StrokeId, usize>,
+    index: FastMap<StrokeId, usize>,
   },
   InsertStrokes {
     block: BlockId,
@@ -61,14 +67,79 @@ enum PendingOp {
   },
 }
 
+impl PendingOp {
+  /// The operation of one that changes the strokes of a block; `None` for the others.
+  fn into_stroke_op(self) -> Option<Op> {
+    match self {
+      PendingOp::RemoveStrokes { block, ids } => Some(Op::RemoveStrokes { block, ids }),
+      PendingOp::ReplaceStrokes { block, strokes, .. } => Some(Op::AddStrokes {
+        block,
+        strokes,
+        after: None,
+        revive: false,
+      }),
+      PendingOp::InsertStrokes {
+        block,
+        mut strokes,
+        after,
+        reversed,
+      } => {
+        if reversed {
+          strokes.reverse();
+        }
+        Some(Op::AddStrokes {
+          block,
+          strokes,
+          after: Some(after),
+          revive: true,
+        })
+      }
+      _ => None,
+    }
+  }
+
+  /// [`PendingOp::into_stroke_op`] of a copy, for `id` only.
+  fn stroke_op_on(&self, id: BlockId) -> Option<Op> {
+    let copy = match self {
+      PendingOp::RemoveStrokes { block, ids } if *block == id => PendingOp::RemoveStrokes {
+        block: id,
+        ids: ids.clone(),
+      },
+      PendingOp::ReplaceStrokes { block, strokes, .. } if *block == id => PendingOp::ReplaceStrokes {
+        block: id,
+        strokes: strokes.clone(),
+        index: FastMap::default(),
+      },
+      PendingOp::InsertStrokes {
+        block,
+        strokes,
+        after,
+        reversed,
+      } if *block == id => PendingOp::InsertStrokes {
+        block: id,
+        strokes: strokes.clone(),
+        after: *after,
+        reversed: *reversed,
+      },
+      _ => return None,
+    };
+    copy.into_stroke_op()
+  }
+}
+
 struct BlockVirtual {
   page: PageId,
-  base: Option<Placed>,
-  cur: Option<Placed>,
+  base: Option<Arc<Placed>>,
+  cur: Option<Arc<Placed>>,
   /// True if `CreateBlock`, `UpdateBlock`, or `DeleteBlock` was staged for this block.
   touched: bool,
-  /// True if `cur`'s content was created or replaced wholesale (not just metadata).
+  /// True if the strokes to look up are those of `cur`, not the ones in the store: its content was created or
+  /// replaced as a whole, or holds what earlier stroke operations did.
   content_replaced: bool,
+  /// Operations in `Batch::pending_ops` from here on that change strokes of this block are not in `cur` yet.
+  strokes_from: usize,
+  /// The live `CreateBlock` or `UpdateBlock` of this block in `Batch::pending_ops`.
+  op_idx: Option<usize>,
 }
 
 struct DocVirtual {
@@ -83,28 +154,40 @@ struct StrokeEntry {
   touches: u32,
 }
 
+/// A batch as operations of the log.
+struct Lowered {
+  ops: Vec<Op>,
+  /// Per pending operation: how many of `ops` come before it. Empty, as `ends`, for less than two steps.
+  starts: Vec<usize>,
+  /// Per pending operation: the one that does it, a later one if it was merged into that.
+  ends: Vec<usize>,
+  doc_changed: bool,
+  /// What the batch does to the block of the open text box.
+  text_block: Option<Change>,
+}
+
 struct StagedStep {
   original: Vec<Change>,
-  /// Each applied change paired with the index in `Batch::pending_ops` that carries its store operation.
-  applied: Vec<(Change, usize)>,
+  applied: Vec<Change>,
+  /// First and last index in `Batch::pending_ops` the step has a part in; `None` if it does nothing.
+  span: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
 struct Batch {
   pending_ops: Vec<PendingOp>,
-  docs: HashMap<DocumentId, DocVirtual>,
+  docs: FastMap<DocumentId, DocVirtual>,
   /// Index of the first `PendingOp::PutDocument` per document in `pending_ops` (safe to update in place).
-  doc_op_idx: HashMap<DocumentId, usize>,
-  /// Index of the live `PendingOp::CreateBlock` or `PendingOp::UpdateBlock` per block in `pending_ops`.
-  block_op_idx: HashMap<BlockId, usize>,
-  blocks: HashMap<BlockId, BlockVirtual>,
+  doc_op_idx: FastMap<DocumentId, usize>,
+  blocks: FastMap<BlockId, BlockVirtual>,
   block_order: Vec<BlockId>,
-  deleted_blocks: HashSet<BlockId>,
-  stroke_ops_blocks: HashSet<BlockId>,
-  strokes: HashMap<(BlockId, StrokeId), StrokeEntry>,
+  stroke_ops_blocks: FastSet<BlockId>,
+  strokes: FastMap<(BlockId, StrokeId), StrokeEntry>,
   stroke_keys: Vec<(BlockId, StrokeId)>,
-  /// Net stroke count delta per block since the store (or since last wholesale ink content replacement).
-  stroke_delta: HashMap<BlockId, isize>,
+  /// Net stroke count delta per block since the store (or since `BlockVirtual::cur` took the strokes in).
+  stroke_delta: FastMap<BlockId, isize>,
+  /// Positions of the strokes in `BlockVirtual::cur`, for blocks with `content_replaced`; built when needed.
+  replaced_pos: FastMap<BlockId, FastMap<StrokeId, usize>>,
   remap: HashMap<BlockId, BlockId>,
   /// Remaps tagged with the `pending_ops` index of the `CreateBlock` that created them.
   remap_ops: Vec<(BlockId, BlockId, usize)>,
@@ -112,6 +195,8 @@ struct Batch {
   steps: Vec<StagedStep>,
   /// Estimated commit cost (serialize + append + store apply + hit index) in microseconds.
   est_commit_us: u64,
+  /// [`StagedStep::span`] of the step being staged.
+  span: Option<(usize, usize)>,
 }
 
 impl Batch {
@@ -119,98 +204,125 @@ impl Batch {
     self.pending_ops.is_empty()
   }
 
-  fn push_doc(&mut self, doc: PdfDocument) -> usize {
+  /// The step being staged has a part in `pending_ops[idx]`.
+  fn part(&mut self, idx: usize) {
+    self.span = Some(self.span.map_or((idx, idx), |(lo, hi)| (lo.min(idx), hi.max(idx))));
+  }
+
+  fn push(&mut self, op: PendingOp) -> usize {
+    let idx = self.pending_ops.len();
+    self.pending_ops.push(op);
+    self.part(idx);
+    idx
+  }
+
+  fn push_doc(&mut self, doc: PdfDocument) {
     if let Some(&idx) = self.doc_op_idx.get(&doc.id)
       && let Some(PendingOp::PutDocument(prev)) = self.pending_ops.get_mut(idx)
     {
       *prev = doc;
-      return idx;
+      self.part(idx);
+      return;
     }
     self.est_commit_us += 40;
-    let idx = self.pending_ops.len();
-    self.doc_op_idx.insert(doc.id, idx);
-    self.pending_ops.push(PendingOp::PutDocument(doc));
-    idx
+    let id = doc.id;
+    let idx = self.push(PendingOp::PutDocument(doc));
+    self.doc_op_idx.insert(id, idx);
   }
 
-  fn push_create_block(&mut self, id: BlockId, page: PageId, placed: Placed) -> usize {
+  fn push_create_block(&mut self, id: BlockId, page: PageId, placed: Arc<Placed>) -> usize {
     self.est_commit_us += block_cost_us(&placed.block.content);
-    let idx = self.pending_ops.len();
-    self.block_op_idx.insert(id, idx);
-    self.pending_ops.push(PendingOp::CreateBlock { id, page, placed });
+    let idx = self.push(PendingOp::CreateBlock { id, page, placed });
+    self.set_op_idx(id, Some(idx));
     idx
   }
 
-  fn push_update_block(&mut self, id: BlockId, page: PageId, base: Placed, cur: Placed) -> usize {
-    if let Some(&prev_idx) = self.block_op_idx.get(&id) {
-      let len = self.pending_ops.len();
-      match self.pending_ops.get_mut(prev_idx) {
-        Some(PendingOp::CreateBlock { placed, .. }) => {
+  /// Merges with the block's earlier update whatever each of them changed: text updates of one batch are all worked out
+  /// from the text in the store, so a second one for the block would clash with the first.
+  fn push_update_block(
+    &mut self,
+    id: BlockId,
+    page: PageId,
+    mut base: Arc<Placed>,
+    cur: Arc<Placed>,
+    mut content: bool,
+  ) {
+    let mut cost = if content { block_cost_us(&cur.block.content) } else { 15 };
+    if let Some(idx) = self.blocks.get(&id).and_then(|e| e.op_idx) {
+      let next = self.pending_ops.len();
+      match &mut self.pending_ops[idx] {
+        PendingOp::CreateBlock { placed, .. } => {
           *placed = cur;
           self.est_commit_us += 5;
-          return prev_idx;
+          self.part(idx);
+          return;
         }
-        Some(PendingOp::UpdateBlock {
-          base: old_base,
-          cur: old_cur,
-          ..
-        }) if (old_base.block.content == old_cur.block.content) == (base.block.content == cur.block.content) => {
-          if prev_idx + 1 == len {
-            *old_cur = cur;
-            self.est_commit_us += 5;
-            return prev_idx;
+        PendingOp::UpdateBlock {
+          cur: old, content: had, ..
+        } if idx + 1 == next => {
+          *old = cur;
+          self.est_commit_us += if content && !*had { cost } else { 5 };
+          *had |= content;
+          self.part(idx);
+          return;
+        }
+        op @ PendingOp::UpdateBlock { .. } => {
+          if let PendingOp::UpdateBlock {
+            base: first,
+            content: had,
+            ..
+          } = std::mem::replace(op, PendingOp::Redirect(next))
+          {
+            base = first;
+            if had || !content {
+              cost = 5;
+            }
+            content |= had;
           }
-          let orig_base = old_base.clone();
-          let new_idx = len;
-          self.pending_ops[prev_idx] = PendingOp::Redirect(new_idx);
-          self.block_op_idx.insert(id, new_idx);
-          self.est_commit_us += 5;
-          self.pending_ops.push(PendingOp::UpdateBlock {
-            id,
-            page,
-            base: orig_base,
-            cur,
-          });
-          return new_idx;
         }
         _ => {}
       }
     }
-    let same_content = base.block.content == cur.block.content;
-    self.est_commit_us += if same_content {
-      15
-    } else {
-      block_cost_us(&cur.block.content)
-    };
-    let idx = self.pending_ops.len();
-    self.block_op_idx.insert(id, idx);
-    self.pending_ops.push(PendingOp::UpdateBlock { id, page, base, cur });
-    idx
+    self.est_commit_us += cost;
+    let idx = self.push(PendingOp::UpdateBlock {
+      id,
+      page,
+      base,
+      cur,
+      content,
+    });
+    self.set_op_idx(id, Some(idx));
   }
 
-  fn push_delete_block(&mut self, id: BlockId, page: PageId) -> usize {
-    self.block_op_idx.remove(&id);
+  fn set_op_idx(&mut self, id: BlockId, idx: Option<usize>) {
+    if let Some(entry) = self.blocks.get_mut(&id) {
+      entry.op_idx = idx;
+    }
+  }
+
+  fn deletes(&self, id: BlockId) -> bool {
+    self.blocks.get(&id).is_some_and(|e| e.touched && e.cur.is_none())
+  }
+
+  fn push_delete_block(&mut self, id: BlockId, page: PageId) {
+    self.set_op_idx(id, None);
     self.est_commit_us += 15;
-    let idx = self.pending_ops.len();
-    self.pending_ops.push(PendingOp::DeleteBlock { id, page });
-    idx
+    self.push(PendingOp::DeleteBlock { id, page });
   }
 
-  fn push_stroke_remove(&mut self, block: BlockId, id: StrokeId) -> usize {
+  fn push_stroke_remove(&mut self, block: BlockId, id: StrokeId) {
     self.stroke_ops_blocks.insert(block);
     self.est_commit_us += 3;
     if let Some(PendingOp::RemoveStrokes { block: pb, ids }) = self.pending_ops.last_mut()
       && *pb == block
     {
       ids.push(id);
-      return self.pending_ops.len() - 1;
+      return self.part(self.pending_ops.len() - 1);
     }
-    let idx = self.pending_ops.len();
-    self.pending_ops.push(PendingOp::RemoveStrokes { block, ids: vec![id] });
-    idx
+    self.push(PendingOp::RemoveStrokes { block, ids: vec![id] });
   }
 
-  fn push_stroke_replace(&mut self, block: BlockId, t: Stroke) -> usize {
+  fn push_stroke_replace(&mut self, block: BlockId, t: Stroke) {
     self.stroke_ops_blocks.insert(block);
     let cost = stroke_payload_us(&t);
     if let Some(PendingOp::ReplaceStrokes {
@@ -228,21 +340,19 @@ impl Batch {
         strokes.push(t);
         self.est_commit_us += cost;
       }
-      return self.pending_ops.len() - 1;
+      return self.part(self.pending_ops.len() - 1);
     }
     self.est_commit_us += cost;
-    let mut index = HashMap::new();
+    let mut index = FastMap::default();
     index.insert(t.id, 0);
-    let idx = self.pending_ops.len();
-    self.pending_ops.push(PendingOp::ReplaceStrokes {
+    self.push(PendingOp::ReplaceStrokes {
       block,
       strokes: vec![t],
       index,
     });
-    idx
   }
 
-  fn push_stroke_insert(&mut self, block: BlockId, t: Stroke, anchor: Option<StrokeId>) -> usize {
+  fn push_stroke_insert(&mut self, block: BlockId, t: Stroke, anchor: Option<StrokeId>) {
     self.stroke_ops_blocks.insert(block);
     self.est_commit_us += stroke_payload_us(&t);
     if let Some(PendingOp::InsertStrokes {
@@ -256,24 +366,22 @@ impl Batch {
       if *after == anchor && (*reversed || strokes.len() == 1) {
         *reversed = true;
         strokes.push(t);
-        return self.pending_ops.len() - 1;
+        return self.part(self.pending_ops.len() - 1);
       }
       if !*reversed && strokes.last().map(|s| s.id) == anchor {
         strokes.push(t);
-        return self.pending_ops.len() - 1;
+        return self.part(self.pending_ops.len() - 1);
       }
     }
-    let idx = self.pending_ops.len();
-    self.pending_ops.push(PendingOp::InsertStrokes {
+    self.push(PendingOp::InsertStrokes {
       block,
       strokes: vec![t],
       after: anchor,
       reversed: false,
     });
-    idx
   }
 
-  fn ensure_block_virtual(&mut self, id: BlockId, page: PageId, cur: Option<Placed>) -> &mut BlockVirtual {
+  fn ensure_block_virtual(&mut self, id: BlockId, page: PageId, cur: Option<Arc<Placed>>) -> &mut BlockVirtual {
     self.blocks.entry(id).or_insert_with(|| {
       self.block_order.push(id);
       BlockVirtual {
@@ -282,9 +390,89 @@ impl Batch {
         cur,
         touched: false,
         content_replaced: false,
+        strokes_from: 0,
+        op_idx: None,
       }
     })
   }
+
+  /// `BlockVirtual::cur` of `id` is set right after this and holds the staged strokes: nothing else has to know them.
+  fn absorb_strokes(&mut self, id: BlockId) {
+    self.stroke_ops_blocks.remove(&id);
+    self.stroke_delta.remove(&id);
+    self.strokes.retain(|(b, _), _| *b != id);
+    self.stroke_keys.retain(|(b, _)| *b != id);
+    if let Some(entry) = self.blocks.get_mut(&id) {
+      // an update from here on is worked out from the strokes: it cannot move in front of them
+      entry.op_idx = None;
+      entry.content_replaced = true;
+    }
+  }
+
+  /// `id` was created, updated or deleted by the last operation.
+  fn block_staged(&mut self, id: BlockId) {
+    self.replaced_pos.remove(&id);
+    let from = self.pending_ops.len();
+    if let Some(entry) = self.blocks.get_mut(&id) {
+      entry.touched = true;
+      entry.strokes_from = from;
+    }
+  }
+
+  /// Text blocks that are there and changed.
+  fn text_blocks(&self) -> Vec<BlockId> {
+    let changed = |id: &&BlockId| {
+      let e = &self.blocks[*id];
+      let text = matches!(&e.cur, Some(p) if matches!(p.block.content, BlockContent::Text(_)));
+      text && e.touched && e.base != e.cur
+    };
+    self.block_order.iter().filter(changed).copied().collect()
+  }
+
+  fn index_replaced(&mut self, id: BlockId) {
+    if let Some(entry) = self.blocks.get(&id)
+      && entry.content_replaced
+      && let Some(p) = &entry.cur
+      && let BlockContent::Ink(ink) = &p.block.content
+    {
+      self
+        .replaced_pos
+        .entry(id)
+        .or_insert_with(|| ink.strokes.iter().enumerate().map(|(i, s)| (s.id, i)).collect());
+    }
+  }
+}
+
+/// Where a log segment may end between `steps`, as the first operation after it and the number of steps before it.
+/// `starts` holds the first operation of each pending one, `ends` the last pending one it was merged into.
+fn cuts_between(steps: &[StagedStep], starts: &[usize], ends: &[usize]) -> Vec<(usize, usize)> {
+  if steps.len() < 2 {
+    return Vec::new();
+  }
+  let mut first_after = vec![None; steps.len()];
+  let mut first = None;
+  for (i, step) in steps.iter().enumerate().rev() {
+    first = [first, step.span.map(|(lo, _)| lo)].into_iter().flatten().min();
+    first_after[i] = first;
+  }
+  let mut cuts: Vec<(usize, usize)> = Vec::new();
+  let mut last = None;
+  for (i, step) in steps.iter().enumerate() {
+    if let (Some(last), Some(first)) = (last, first_after[i])
+      && last < first
+    {
+      let cut = (starts[first], i);
+      match cuts.last_mut() {
+        Some(c) if c.0 == cut.0 => *c = cut,
+        _ => cuts.push(cut),
+      }
+    }
+    // merged operations are only ever moved back, so the last index of a step is not always its last operation
+    if let Some((lo, hi)) = step.span {
+      last = last.max((lo..=hi).map(|p| ends[p]).max());
+    }
+  }
+  cuts
 }
 
 fn stroke_payload_us(s: &Stroke) -> u64 {
@@ -330,7 +518,17 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
   }
 }
 
-fn is_empty_ink_delete(from: &Option<Placed>, to: &Option<Placed>) -> bool {
+/// Gives a block about to be staged its id and, if it is `new` and not from the history, the ink the store keeps.
+fn own(placed: &mut Arc<Placed>, id: BlockId, new: bool) {
+  if placed.block.id != id {
+    Arc::make_mut(placed).block.id = id;
+  }
+  if new && matches!(placed.block.content, BlockContent::Ink(_)) {
+    Arc::make_mut(placed).block.content.canonicalize_ink();
+  }
+}
+
+fn is_empty_ink_delete(from: &Option<Arc<Placed>>, to: &Option<Arc<Placed>>) -> bool {
   to.is_none()
     && matches!(
       from,
@@ -348,16 +546,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.look()?;
     }
     let mut batch = Batch::default();
-    let mut applied_tagged = Vec::new();
-    self.stage_step(
-      &mut batch,
-      changes,
-      check,
-      &mut applied_tagged,
-      None,
-      (!check).then_some(reads),
-    )?;
-    let mut applied: Vec<Change> = applied_tagged.into_iter().map(|(c, _)| c).collect();
+    let mut applied = Vec::new();
+    self.stage_step(&mut batch, changes, check, &mut applied, (!check).then_some(reads))?;
     self.commit_single(batch, &mut applied)?;
     Ok(applied)
   }
@@ -464,36 +654,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
       }
 
-      // If the next step has a cross-kind dependency with `batch`, flush completed steps cleanly at the step boundary.
-      if !batch.is_empty() {
-        let next_conflicts = match undo {
-          true => self.undo.last(),
-          false => self.redo.last(),
-        }
-        .is_some_and(|g| step_conflicts_with_batch(&batch, g));
-        if next_conflicts {
-          let prev = std::mem::take(&mut batch);
-          any_changed |= self.commit_history_batch(prev, undo)?;
-          // Re-check budget after committing the chunk so we don't overrun the frame.
-          let rem = remaining_budget_us();
-          if rem == 0 {
-            stopped_by_budget = true;
-            break;
-          }
-          if rem < u64::MAX {
-            let next_group = match undo {
-              true => self.undo.last(),
-              false => self.redo.last(),
-            };
-            let next_est = next_group.map_or(0, |g| estimate_inverse_group_us(g, rem));
-            if next_est > rem {
-              stopped_by_budget = true;
-              break;
-            }
-          }
-        }
-      }
-
       let Some(group) = (match undo {
         true => self.undo.pop(),
         false => self.redo.pop(),
@@ -503,8 +663,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       let original = group.clone();
       let inv = into_inverse_group(group);
       let mut applied = Vec::new();
-      if let Err(e) = self.stage_step(&mut batch, inv, true, &mut applied, Some(undo), None) {
-        // Restore this step and any earlier uncommitted steps back onto the source stack.
+      if let Err(e) = self.stage_step(&mut batch, inv, true, &mut applied, None) {
+        // nothing is written yet
         self.push_back_step(undo, original);
         self.restore_staged_steps(undo, &mut batch);
         return Err(e);
@@ -513,7 +673,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !applied.is_empty() {
         any_changed = true;
       }
-      batch.steps.push(StagedStep { original, applied });
+      let span = batch.span.take();
+      batch.steps.push(StagedStep {
+        original,
+        applied,
+        span,
+      });
     }
 
     if !batch.steps.is_empty() {
@@ -556,8 +721,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     batch: &mut Batch,
     changes: Vec<Change>,
     check: bool,
-    applied: &mut Vec<(Change, usize)>,
-    history_undo: Option<bool>,
+    applied: &mut Vec<Change>,
     reads_before: Option<usize>,
   ) -> Result<(), EditorError> {
     let mut iter = changes.into_iter().peekable();
@@ -570,7 +734,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           if !check && reads_before.is_some_and(|r| self.reads != r) && !self.keep_news(id, &from, &mut to)? {
             continue;
           }
-          self.stage_block(batch, id, page, from, to, check, applied, history_undo)?;
+          self.stage_block(batch, id, page, from, to, check, applied)?;
         }
         Change::Document { id, from, to } => {
           self.stage_document(batch, id, from, to, check, applied);
@@ -583,9 +747,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           if !batch.remap.is_empty() {
             swap_changes.iter_mut().for_each(|sc| sc.remap(&batch.remap));
           }
-          self.maybe_flush_for_stroke(batch, block, history_undo)?;
           self.load_block(block)?;
           self.ensure_stroke_index(block);
+          batch.index_replaced(block);
           let swap_changes = if check {
             self.swap_in_batch(batch, swap_changes)
           } else {
@@ -593,15 +757,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           };
           let start = applied.len();
           self.stage_strokes(batch, block, swap_changes, check, applied)?;
-          let done_tagged = applied.split_off(start);
-          if !done_tagged.is_empty() {
-            let max_op = done_tagged.iter().map(|(_, p)| *p).max().unwrap_or(0);
-            let done: Vec<Change> = done_tagged.into_iter().map(|(ch, _)| ch).collect();
-            applied.push((Change::Swap(done), max_op));
+          let done = applied.split_off(start);
+          if !done.is_empty() {
+            applied.push(Change::Swap(done));
           }
         }
         Change::Stroke { block, .. } => {
-          self.maybe_flush_for_stroke(batch, block, history_undo)?;
           let mut group = vec![c];
           while let Some(next) = iter.peek() {
             let same = match next {
@@ -628,50 +789,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  /// If `block` was created/replaced with non-empty ink content in `batch`, flush `batch` before staging stroke ops
-  /// on it so `stroke_of` sees the exact block contents. Creating an empty ink layer needs no flush.
-  fn maybe_flush_for_stroke(
-    &mut self,
-    batch: &mut Batch,
-    block: BlockId,
-    history_undo: Option<bool>,
-  ) -> Result<(), EditorError> {
-    let needs_flush = batch.blocks.get(&block).is_some_and(|entry| {
-      entry.content_replaced
-        && match &entry.cur {
-          Some(p) => match &p.block.content {
-            BlockContent::Ink(ink) => !ink.strokes.is_empty(),
-            _ => true,
-          },
-          None => true,
-        }
-    });
-    if needs_flush {
-      self.flush_mid_batch(batch, history_undo)?;
-    }
-    Ok(())
-  }
-
-  /// Flushes accumulated ops in `batch` to the store mid-step, preserving `batch.remap`.
-  fn flush_mid_batch(&mut self, batch: &mut Batch, history_undo: Option<bool>) -> Result<(), EditorError> {
-    if batch.is_empty() {
-      return Ok(());
-    }
-    let remap = batch.remap.clone();
-    let drained = std::mem::take(batch);
-    match history_undo {
-      Some(undo) => {
-        self.commit_history_batch(drained, undo)?;
-      }
-      None => {
-        let mut dummy = Vec::new();
-        self.commit_single(drained, &mut dummy)?;
-      }
-    }
-    batch.remap = remap;
-    Ok(())
-  }
-
   fn stage_document(
     &self,
     batch: &mut Batch,
@@ -679,7 +796,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     from: Option<PdfDocument>,
     to: Option<PdfDocument>,
     check: bool,
-    applied: &mut Vec<(Change, usize)>,
+    applied: &mut Vec<Change>,
   ) {
     let cur = match batch.docs.get(&id) {
       Some(entry) => entry.cur.clone(),
@@ -692,16 +809,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if cur.as_ref() == Some(&to) {
       return;
     }
-    let p_idx = batch.push_doc(to.clone());
+    batch.push_doc(to.clone());
     batch.docs.insert(id, DocVirtual { cur: Some(to.clone()) });
-    applied.push((
-      Change::Document {
-        id,
-        from: cur,
-        to: Some(to),
-      },
-      p_idx,
-    ));
+    applied.push(Change::Document {
+      id,
+      from: cur,
+      to: Some(to),
+    });
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -710,157 +824,153 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     batch: &mut Batch,
     id: BlockId,
     page: PageId,
-    from: Option<Placed>,
-    to: Option<Placed>,
+    from: Option<Arc<Placed>>,
+    mut to: Option<Arc<Placed>>,
     check: bool,
-    applied: &mut Vec<(Change, usize)>,
-    history_undo: Option<bool>,
+    applied: &mut Vec<Change>,
   ) -> Result<(), EditorError> {
     self.load_block(id)?;
     self.load_page(page)?;
 
+    let has_strokes = batch.stroke_ops_blocks.contains(&id);
     // Fast path: deleting an ink layer after removing all its strokes in the same burst (e.g. undoing back to 0).
-    if batch.stroke_ops_blocks.contains(&id) {
-      if is_empty_ink_delete(&from, &to) {
-        let from_p = from.as_ref().expect("checked");
-        // Compare against pending block metadata in `batch.blocks` first, falling back to the store.
-        let matches_now = match batch.blocks.get(&id) {
-          Some(entry) => match &entry.cur {
-            Some(cur) => {
-              let base_strokes = if entry.content_replaced {
-                match &cur.block.content {
-                  BlockContent::Ink(ink) => ink.strokes.len() as isize,
-                  _ => -1,
-                }
-              } else {
-                match self.loaded(id).map(|b| &b.block.content) {
-                  Some(BlockContent::Ink(ink)) => ink.strokes.len() as isize,
-                  _ => -1,
-                }
-              };
-              let live = base_strokes + batch.stroke_delta.get(&id).copied().unwrap_or(0);
-              live == 0
-                && cur.pos == from_p.pos
-                && cur.block.position == from_p.block.position
-                && cur.block.size == from_p.block.size
-                && cur.block.anchor == from_p.block.anchor
-            }
-            None => false,
-          },
-          None => match self.loaded(id) {
-            Some(b) => {
-              let base_strokes = match &b.block.content {
-                BlockContent::Ink(ink) => ink.strokes.len() as isize,
-                _ => -1,
-              };
-              let live = base_strokes + batch.stroke_delta.get(&id).copied().unwrap_or(0);
-              live == 0
-                && b.pos == from_p.pos
-                && b.block.position == from_p.block.position
-                && b.block.size == from_p.block.size
-                && b.block.anchor == from_p.block.anchor
-            }
-            None => false,
-          },
-        };
-        if !check || matches_now {
-          let cur_store = self.placed(id);
-          let entry = batch.ensure_block_virtual(id, page, cur_store);
-          entry.cur = None;
-          entry.touched = true;
-          batch.deleted_blocks.insert(id);
-          let p_idx = batch.push_delete_block(id, page);
-          applied.push((
-            Change::Block {
-              id,
-              page,
-              from,
-              to: None,
-            },
-            p_idx,
-          ));
-        }
+    if has_strokes && is_empty_ink_delete(&from, &to) {
+      if check && !self.is_empty_layer(batch, id, from.as_ref().expect("checked")) {
         return Ok(());
       }
-      // Any other whole-block op on a block with pending stroke ops: flush first for exact state.
-      self.flush_mid_batch(batch, history_undo)?;
-    }
-
-    let cur = match batch.blocks.get(&id) {
-      Some(entry) => entry.cur.clone(),
-      None => self.placed(id),
-    };
-    if check && cur != from {
+      let stored = self.placed(id);
+      let entry = batch.ensure_block_virtual(id, page, stored);
+      entry.cur = None;
+      entry.touched = true;
+      batch.push_delete_block(id, page);
+      applied.push(Change::Block {
+        id,
+        page,
+        from,
+        to: None,
+      });
       return Ok(());
     }
-    match (cur, to) {
-      (None, None) => Ok(()),
-      (Some(prev), None) => {
-        let entry = batch.ensure_block_virtual(id, page, Some(prev.clone()));
-        entry.cur = None;
-        entry.touched = true;
-        batch.deleted_blocks.insert(id);
-        let p_idx = batch.push_delete_block(id, page);
-        applied.push((
-          Change::Block {
-            id,
-            page,
-            from: Some(prev),
-            to: None,
-          },
-          p_idx,
-        ));
-        Ok(())
+
+    let cur = match (&from, self.loaded(id)) {
+      // the usual undo, without copying what the change holds already
+      (Some(f), Some(b)) if check && !has_strokes && !batch.blocks.contains_key(&id) => {
+        if b.pos != f.pos || b.block != f.block {
+          return Ok(());
+        }
+        from
       }
-      (None, Some(mut t)) => {
-        let deleted = self.meta().deleted.contains(&id.0) || batch.deleted_blocks.contains(&id);
+      _ => {
+        let cur = self.placed_in(batch, id);
+        if (check && cur != from) || (cur.is_none() && to.is_none()) {
+          return Ok(());
+        }
+        cur
+      }
+    };
+    if has_strokes {
+      let stored = self.placed(id);
+      batch.ensure_block_virtual(id, page, stored);
+      batch.absorb_strokes(id);
+    }
+    let now = match to {
+      None => {
+        let entry = batch.ensure_block_virtual(id, page, cur.clone());
+        entry.cur = None;
+        batch.push_delete_block(id, page);
+        id
+      }
+      Some(ref mut t) if cur.is_none() => {
+        let deleted = self.meta().deleted.contains(&id.0) || batch.deletes(id);
         let new = if deleted { BlockId::new() } else { id };
-        t.block.id = new;
-        t.block.content.canonicalize_ink();
+        own(t, new, !check);
+        let placed = Arc::clone(t);
         let entry = batch.ensure_block_virtual(new, page, None);
-        entry.cur = Some(t.clone());
-        entry.touched = true;
+        entry.cur = Some(Arc::clone(&placed));
         entry.content_replaced = true;
         batch.stroke_delta.remove(&new);
-        let p_idx = batch.push_create_block(new, page, t.clone());
+        let idx = batch.push_create_block(new, page, placed);
         if new != id {
           batch.remap.insert(id, new);
-          batch.remap_ops.push((id, new, p_idx));
+          batch.remap_ops.push((id, new, idx));
         }
-        applied.push((
-          Change::Block {
-            id: new,
-            page,
-            from: None,
-            to: Some(t),
-          },
-          p_idx,
-        ));
-        Ok(())
+        new
       }
-      (Some(prev), Some(mut t)) => {
-        t.block.id = id;
-        t.block.content.canonicalize_ink();
+      Some(ref mut t) => {
+        let prev = cur.clone().expect("checked");
+        own(t, id, !check);
+        let next = Arc::clone(t);
         let content_changed = prev.block.content != t.block.content;
-        let entry = batch.ensure_block_virtual(id, page, Some(prev.clone()));
-        entry.cur = Some(t.clone());
-        entry.touched = true;
+        let entry = batch.ensure_block_virtual(id, page, Some(Arc::clone(&prev)));
+        entry.cur = Some(Arc::clone(&next));
         if content_changed {
           entry.content_replaced = true;
           batch.stroke_delta.remove(&id);
         }
-        let p_idx = batch.push_update_block(id, page, prev.clone(), t.clone());
-        applied.push((
-          Change::Block {
-            id,
-            page,
-            from: Some(prev),
-            to: Some(t),
-          },
-          p_idx,
-        ));
-        Ok(())
+        batch.push_update_block(id, page, prev, next, content_changed);
+        id
       }
+    };
+    batch.block_staged(now);
+    applied.push(Change::Block {
+      id: now,
+      page,
+      from: cur,
+      to,
+    });
+    Ok(())
+  }
+
+  /// `id` as the operations staged so far leave it.
+  fn placed_in(&self, batch: &Batch, id: BlockId) -> Option<Arc<Placed>> {
+    let (mut placed, from) = match batch.blocks.get(&id) {
+      Some(entry) => (entry.cur.clone()?, entry.strokes_from),
+      None => (self.placed(id)?, 0),
+    };
+    if batch.stroke_ops_blocks.contains(&id)
+      && let BlockContent::Ink(ink) = &mut Arc::make_mut(&mut placed).block.content
+    {
+      let ops = batch.pending_ops[from..].iter().filter_map(|op| op.stroke_op_on(id));
+      apply_stroke_ops(&mut ink.strokes, ops);
+    }
+    Some(placed)
+  }
+
+  /// Whether ink block `id` is `from`, a block without strokes, once everything staged is done.
+  fn is_empty_layer(&self, batch: &Batch, id: BlockId, from: &Placed) -> bool {
+    let (pos, block) = match (batch.blocks.get(&id), self.loaded(id)) {
+      (Some(entry), _) => match &entry.cur {
+        Some(p) => (&p.pos, &p.block),
+        None => return false,
+      },
+      (None, Some(b)) => (&b.pos, &b.block),
+      (None, None) => return false,
+    };
+    let BlockContent::Ink(ink) = &block.content else {
+      return false;
+    };
+    ink.strokes.len() as isize + batch.stroke_delta.get(&id).copied().unwrap_or(0) == 0
+      && *pos == from.pos
+      && block.position == from.block.position
+      && block.size == from.block.size
+      && block.anchor == from.block.anchor
+  }
+
+  /// A stroke before the batch's own stroke operations on it.
+  fn base_stroke<'a>(&'a self, batch: &'a Batch, block: BlockId, id: StrokeId) -> Option<&'a Stroke> {
+    match batch.blocks.get(&block) {
+      Some(BlockVirtual { cur: None, .. }) => None,
+      Some(BlockVirtual {
+        cur: Some(cur),
+        content_replaced: true,
+        ..
+      }) => {
+        let BlockContent::Ink(ink) = &cur.block.content else {
+          return None;
+        };
+        ink.strokes.get(*batch.replaced_pos.get(&block)?.get(&id)?)
+      }
+      _ => self.stroke_of(block, id).map(|(_, s)| s),
     }
   }
 
@@ -868,7 +978,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if let Some(entry) = batch.strokes.get(&(block, id)) {
       return entry.cur.as_ref();
     }
-    self.stroke_of(block, id).map(|(_, s)| s)
+    self.base_stroke(batch, block, id)
   }
 
   fn swap_in_batch(&self, batch: &Batch, mut changes: Vec<Change>) -> Vec<Change> {
@@ -905,10 +1015,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     block: BlockId,
     group: Vec<Change>,
     check: bool,
-    applied: &mut Vec<(Change, usize)>,
+    applied: &mut Vec<Change>,
   ) -> Result<(), EditorError> {
     self.load_block(block)?;
     self.ensure_stroke_index(block);
+    batch.index_replaced(block);
     let there = match batch.blocks.get(&block) {
       Some(entry) => entry.cur.is_some(),
       None => self.loaded(block).is_some(),
@@ -928,24 +1039,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         t.canonicalize();
       }
       let key = (block, id);
-      let cur_matches = if check {
-        match batch.strokes.get(&key) {
-          Some(entry) => entry.cur == from,
-          None => self.stroke_of(block, id).map(|(_, s)| s) == from.as_ref(),
-        }
-      } else {
-        true
+      let staged = batch.strokes.get(&key);
+      let second = staged.is_some_and(|e| e.touches == 1 && e.base.is_none());
+      let now = match staged {
+        Some(entry) => entry.cur.as_ref(),
+        None => self.base_stroke(batch, block, id),
       };
-      if !cur_matches {
+      if check && now != from.as_ref() {
         continue;
       }
+      let cur_present = now.is_some();
       if !there && !check && from.is_none() {
         return Err(EditorError::NoSuchBlock(block));
       }
-      let cur_present = match batch.strokes.get(&key) {
-        Some(entry) => entry.cur.is_some(),
-        None => self.stroke_of(block, id).is_some(),
-      };
       if !cur_present && to.is_none() {
         continue;
       }
@@ -953,9 +1059,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !cur_present && to.is_some() && (!there || (from.is_some() && !check)) {
         continue;
       }
+      let first = second.then(|| self.base_stroke(batch, block, id).cloned());
       let prev_owned = if let Some(entry) = batch.strokes.get_mut(&key) {
-        if entry.touches == 1 && entry.base.is_none() {
-          entry.base = Some(self.stroke_of(block, id).map(|(_, s)| s.clone()));
+        if first.is_some() {
+          entry.base = first;
         }
         entry.touches += 1;
         std::mem::replace(&mut entry.cur, to.clone())
@@ -963,7 +1070,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let base = if check {
           from
         } else {
-          self.stroke_of(block, id).map(|(_, s)| s.clone())
+          self.base_stroke(batch, block, id).cloned()
         };
         batch.stroke_keys.push(key);
         batch.strokes.insert(
@@ -977,7 +1084,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         );
         base
       };
-      let p_idx = match (prev_owned.is_some(), &to) {
+      match (prev_owned.is_some(), &to) {
         (true, None) => {
           *batch.stroke_delta.entry(block).or_default() -= 1;
           batch.push_stroke_remove(block, id)
@@ -988,48 +1095,37 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           batch.push_stroke_insert(block, t.clone(), anchor)
         }
         (false, None) => continue,
-      };
-      applied.push((
-        Change::Stroke {
-          block,
-          id,
-          from: prev_owned,
-          to,
-          anchor,
-        },
-        p_idx,
-      ));
+      }
+      applied.push(Change::Stroke {
+        block,
+        id,
+        from: prev_owned,
+        to,
+        anchor,
+      });
     }
     Ok(())
   }
 
-  /// Emits `ops` in global order and returns `(ops, op_ranges, doc_changed, text_block_check)` where
-  /// `op_ranges[p_idx] = (start, end)` is the slice of `ops` emitted for `pending_ops[p_idx]`.
-  #[allow(clippy::type_complexity)]
-  fn lower_batch(
-    &mut self,
-    batch: &mut Batch,
-  ) -> Result<
-    (
-      Vec<Op>,
-      Vec<(usize, usize)>,
-      bool,
-      Option<(BlockId, PageId, Option<Placed>, Option<Placed>)>,
-    ),
-    EditorError,
-  > {
-    let mut ops = Vec::with_capacity(batch.pending_ops.len());
-    let mut op_ranges = Vec::with_capacity(batch.pending_ops.len());
-    let mut redirects: Vec<Option<usize>> = Vec::with_capacity(batch.pending_ops.len());
+  /// Turns the pending operations into those of the log, in the same order.
+  fn lower_batch(&mut self, batch: &mut Batch) -> Result<Lowered, EditorError> {
+    let count = batch.pending_ops.len();
+    let mut ops = Vec::with_capacity(count);
+    let tracked = if batch.steps.len() > 1 { count } else { 0 };
+    let mut starts = Vec::with_capacity(tracked);
+    let mut ends: Vec<usize> = (0..tracked).collect();
     let mut doc_changed = false;
-    let mut text_block_check = None;
+    let mut text_block = None;
 
-    for pending in std::mem::take(&mut batch.pending_ops) {
-      let start = ops.len();
-      let mut redir = None;
+    for (i, pending) in std::mem::take(&mut batch.pending_ops).into_iter().enumerate() {
+      if tracked > 0 {
+        starts.push(ops.len());
+      }
       match pending {
         PendingOp::Redirect(target) => {
-          redir = Some(target);
+          if tracked > 0 {
+            ends[i] = target;
+          }
         }
         PendingOp::PutDocument(doc) => {
           ops.push(Op::PutDocument { document: doc });
@@ -1037,15 +1133,23 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
         PendingOp::CreateBlock { id, page, placed } => {
           if self.text.as_ref().is_some_and(|tb| tb.block == id) {
-            text_block_check = Some((id, page, None, Some(placed.clone())));
+            text_block = Some(Change::Block {
+              id,
+              page,
+              from: None,
+              to: Some(Arc::clone(&placed)),
+            });
           }
+          let placed = Arc::unwrap_or_clone(placed);
           ops.push(Op::CreateBlock {
             page,
             pos: placed.pos,
             block: placed.block,
           });
         }
-        PendingOp::UpdateBlock { id, page, base, cur } => {
+        PendingOp::UpdateBlock {
+          id, page, base, cur, ..
+        } => {
           if base != cur {
             let (cb, tb) = (&base.block, &cur.block);
             let text = match (&cb.content, &tb.content, &mut self.source) {
@@ -1077,7 +1181,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
               }
             );
             if self.text.as_ref().is_some_and(|tb| tb.block == id) {
-              text_block_check = Some((id, page, Some(base), Some(cur)));
+              text_block = Some(Change::Block {
+                id,
+                page,
+                from: Some(base),
+                to: Some(cur),
+              });
             }
             if text.is_empty() || !only_text {
               ops.push(op);
@@ -1087,52 +1196,30 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
         PendingOp::DeleteBlock { id, page } => {
           if self.text.as_ref().is_some_and(|tb| tb.block == id) {
-            let base = batch.blocks.get(&id).and_then(|e| e.base.clone());
-            text_block_check = Some((id, page, base, None));
+            let from = batch.blocks.get(&id).and_then(|e| e.base.clone());
+            text_block = Some(Change::Block {
+              id,
+              page,
+              from,
+              to: None,
+            });
           }
           ops.push(Op::DeleteBlock { id });
         }
-        PendingOp::RemoveStrokes { block, ids } if !ids.is_empty() => {
-          ops.push(Op::RemoveStrokes { block, ids });
-        }
-        PendingOp::ReplaceStrokes { strokes, block, .. } if !strokes.is_empty() => {
-          ops.push(Op::AddStrokes {
-            block,
-            strokes,
-            after: None,
-            revive: false,
-          });
-        }
-        PendingOp::InsertStrokes {
-          block,
-          mut strokes,
-          after,
-          reversed,
-        } if !strokes.is_empty() => {
-          if reversed {
-            strokes.reverse();
-          }
-          ops.push(Op::AddStrokes {
-            block,
-            strokes,
-            after: Some(after),
-            revive: true,
-          });
-        }
-        _ => {}
-      }
-      op_ranges.push((start, ops.len()));
-      redirects.push(redir);
-    }
-
-    // Resolve any redirected UpdateBlock slots so their op range matches the emitted op.
-    for i in (0..op_ranges.len()).rev() {
-      if let Some(target) = redirects[i] {
-        op_ranges[i] = op_ranges[target];
+        strokes => ops.extend(strokes.into_stroke_op()),
       }
     }
-
-    Ok((ops, op_ranges, doc_changed, text_block_check))
+    // an update can be merged into a later one more than once
+    for i in (0..tracked).rev() {
+      ends[i] = ends[ends[i]];
+    }
+    Ok(Lowered {
+      ops,
+      starts,
+      ends,
+      doc_changed,
+      text_block,
+    })
   }
 
   /// Commits a single `run()` batch.
@@ -1140,7 +1227,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if batch.is_empty() {
       return Ok(());
     }
-    let (ops, _, doc_changed, text_block_check) = self.lower_batch(&mut batch)?;
+    let Lowered {
+      ops,
+      doc_changed,
+      text_block,
+      ..
+    } = self.lower_batch(&mut batch)?;
     let updates: Vec<Vec<u8>> = if self.writing_text {
       ops
         .iter()
@@ -1155,7 +1247,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     // Release our Arc to the store's TextDoc so apply mutates it in place; the error path recovers it if needed.
     if self.writing_text
       && ops.len() == 1
-      && let Some((id, _, Some(cur), _)) = &text_block_check
+      && let Some(Change::Block {
+        id, from: Some(cur), ..
+      }) = &text_block
       && self.text.as_ref().is_some_and(|t| {
         t.base.as_ref().is_some_and(|b| match &cur.block.content {
           BlockContent::Text(now) => b.content == *now && self.store().is_some_and(|s| s.same_text_base(*id, b)),
@@ -1166,31 +1260,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     {
       t.base = None;
     }
-    let (written, res) = self.apply_ops_counting(ops);
-    if let Err(e) = res {
+    if let Err(e) = self.apply_ops(ops) {
       if self.writing_text
-        && let Some((id, page, from, to)) = text_block_check
+        && let Some(change) = text_block
       {
-        self.failed_text = Some(FailedText {
-          change: Change::Block { id, page, from, to },
-          updates,
-        });
-      }
-      if written > 0 {
-        // Partial segment-roll write: reload page/canvas/index from the store so nothing drifts.
-        self.invalidate(true);
-        self.bounds.clear();
-        self.delta_reload();
+        self.failed_text = Some(FailedText { change, updates });
       }
       return Err(e);
     }
 
     // If writing read remote news that deleted a block we just edited, drop that block change from `applied`.
     applied.retain(|c| match c {
-      Change::Block { id, to: Some(_), .. } => self.placed(*id).is_some(),
+      Change::Block { id, to: Some(_), .. } => self.any_block(*id).is_some(),
       _ => true,
     });
-    self.sync_text_block_changes(&batch, Some(applied), &mut []);
+    self.sync_text_block_changes(&batch.text_blocks(), std::slice::from_mut(applied));
     self.finish_commit_effects(&mut batch, doc_changed);
     Ok(())
   }
@@ -1198,182 +1282,65 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Commits a history batch (`undo_many` / `redo_many`), moving every written step onto the opposite stack and
   /// restoring every unwritten step onto the source stack on total or partial append failure.
   fn commit_history_batch(&mut self, mut batch: Batch, undo: bool) -> Result<bool, EditorError> {
-    if batch.is_empty() {
-      let mut any = false;
-      for step in batch.steps {
-        if !step.applied.is_empty() {
-          any = true;
-          let changes: Vec<Change> = step.applied.into_iter().map(|(c, _)| c).collect();
-          self.push_done_step(undo, changes);
-        }
-      }
-      return Ok(any);
-    }
-    let (ops, op_ranges, doc_changed, text_block_check) = match self.lower_batch(&mut batch) {
-      Ok(v) => v,
+    let Lowered {
+      ops,
+      starts,
+      ends,
+      doc_changed,
+      ..
+    } = match self.lower_batch(&mut batch) {
+      Ok(l) => l,
       Err(e) => {
         self.restore_staged_steps(undo, &mut batch);
         return Err(e);
       }
     };
-    let updates: Vec<Vec<u8>> = if self.writing_text {
-      ops
-        .iter()
-        .filter_map(|op| match op {
-          Op::TextUpdate { update, .. } => Some(update.clone()),
-          _ => None,
-        })
-        .collect()
-    } else {
-      Vec::new()
+    let cuts = cuts_between(&batch.steps, &starts, &ends);
+    let ops_before: Vec<usize> = cuts.iter().map(|c| c.0).collect();
+    let (written, res) = self.apply_edits(ops, &ops_before);
+    let Err(e) = res else {
+      let mut done: Vec<Vec<Change>> = batch.steps.drain(..).map(|s| s.applied).collect();
+      self.sync_text_block_changes(&batch.text_blocks(), &mut done);
+      self.finish_commit_effects(&mut batch, doc_changed);
+      let changed = done.iter().any(|c| !c.is_empty());
+      done.into_iter().for_each(|c| self.push_done_step(undo, c));
+      return Ok(changed);
     };
-    let (written, res) = self.apply_ops_counting(ops);
-    if let Err(e) = res {
-      if self.writing_text
-        && let Some((id, page, from, to)) = text_block_check
-      {
-        self.failed_text = Some(FailedText {
-          change: Change::Block { id, page, from, to },
-          updates,
-        });
-      }
-      if written == 0 {
-        // Nothing reached the store: restore all popped steps untouched.
-        self.restore_staged_steps(undo, &mut batch);
-        return Err(e);
-      }
 
-      // Partial write (segment rolled mid-batch): rebuild canvas, cache and hit index from store state,
-      // push all written steps to the opposite stack, and put all unwritten steps back on the source stack.
+    // A failure where the log moved on to its next segment: the steps before that are written.
+    let steps = match written {
+      0 => 0,
+      n => cuts.iter().rev().find(|c| c.0 <= n).map_or(0, |c| c.1),
+    };
+    let mut done: Vec<Vec<Change>> = batch.steps.drain(..steps).map(|s| s.applied).collect();
+    self.restore_staged_steps(undo, &mut batch);
+    if steps > 0 {
+      let texts: HashSet<BlockId> = done.iter().flatten().filter_map(text_block_of).collect();
+      self.sync_text_block_changes(&texts.into_iter().collect::<Vec<_>>(), &mut done);
+      done.into_iter().for_each(|c| self.push_done_step(undo, c));
+      let new_ids = batch.remap_ops.iter().filter(|(_, _, idx)| starts[*idx] < written);
+      let remap: HashMap<BlockId, BlockId> = new_ids.map(|&(old, new, _)| (old, new)).collect();
+      if !remap.is_empty() {
+        self.remap_all(&remap);
+      }
       self.invalidate(true);
       self.bounds.clear();
       self.delta_reload();
-
-      let op_written = |p_idx: usize| -> bool {
-        let (start, end) = op_ranges[p_idx];
-        if start < end { end <= written } else { end < written }
-      };
-      let written_remap: HashMap<BlockId, BlockId> = batch
-        .remap_ops
-        .iter()
-        .filter(|&&(_, _, p_idx)| op_written(p_idx))
-        .map(|&(old, new, _)| (old, new))
-        .collect();
-      // Any remap whose CreateBlock did NOT reach the store must be reverted on unwritten straddling changes so
-      // retrying them still remaps deeper history entries that reference the original id.
-      let unwritten_unremap: Vec<(BlockId, BlockId)> = batch
-        .remap_ops
-        .iter()
-        .rev()
-        .filter(|&&(_, _, p_idx)| !op_written(p_idx))
-        .map(|&(old, new, _)| (new, old))
-        .collect();
-
-      let mut unwritten_back: Vec<Vec<Change>> = Vec::new();
-      let mut saw_unwritten = false;
-      for step in batch.steps {
-        if step.applied.is_empty() {
-          if saw_unwritten {
-            unwritten_back.push(step.original);
-          }
-          continue;
-        }
-        let all_written = step.applied.iter().all(|&(_, p_idx)| op_written(p_idx));
-        let all_unwritten = step.applied.iter().all(|&(_, p_idx)| !op_written(p_idx));
-        if all_written && !saw_unwritten {
-          let mut changes: Vec<Change> = step.applied.into_iter().map(|(c, _)| c).collect();
-          self.sync_text_block_changes_slice(&changes_text_ids(&changes), &mut changes);
-          self.push_done_step(undo, changes);
-        } else if all_unwritten {
-          saw_unwritten = true;
-          unwritten_back.push(step.original);
-        } else {
-          // Straddling step: split its written changes to the opposite stack and unwritten changes back to source.
-          saw_unwritten = true;
-          let mut written_changes = Vec::new();
-          let mut unwritten_changes = Vec::new();
-          for (ch, p_idx) in step.applied {
-            if op_written(p_idx) {
-              written_changes.push(ch);
-            } else {
-              unwritten_changes.push(ch);
-            }
-          }
-          if !written_changes.is_empty() {
-            self.sync_text_block_changes_slice(&changes_text_ids(&written_changes), &mut written_changes);
-            self.push_done_step(undo, written_changes);
-          }
-          if !unwritten_changes.is_empty() {
-            for &(new, old) in &unwritten_unremap {
-              let one = HashMap::from([(new, old)]);
-              for ch in &mut unwritten_changes {
-                ch.remap(&one);
-              }
-            }
-            unwritten_back.push(into_inverse_group(unwritten_changes));
-          }
-        }
-      }
-      for orig in unwritten_back.into_iter().rev() {
-        self.push_back_step(undo, orig);
-      }
-      if !written_remap.is_empty() {
-        self.remap_all(&written_remap);
-      }
       self.prune_selection();
       let _ = self.trim();
-      return Err(e);
     }
-
-    let mut committed: Vec<Vec<Change>> = batch
-      .steps
-      .iter_mut()
-      .map(|s| s.applied.drain(..).map(|(c, _)| c).collect())
-      .collect();
-    self.sync_text_block_changes(&batch, None, &mut committed);
-    self.finish_commit_effects(&mut batch, doc_changed);
-
-    let mut any_changed = false;
-    for changes in committed {
-      if !changes.is_empty() {
-        any_changed = true;
-        self.push_done_step(undo, changes);
-      }
-    }
-    Ok(any_changed)
+    Err(e)
   }
 
-  fn sync_text_block_changes(&self, batch: &Batch, single_applied: Option<&mut [Change]>, steps: &mut [Vec<Change>]) {
-    let mut text_ids = Vec::new();
-    for &id in &batch.block_order {
-      let entry = &batch.blocks[&id];
-      if !entry.touched || entry.base == entry.cur {
-        continue;
-      }
-      if matches!(&entry.cur, Some(p) if matches!(p.block.content, BlockContent::Text(_))) {
-        text_ids.push(id);
-      }
-    }
-    if text_ids.is_empty() {
-      return;
-    }
-    if let Some(applied) = single_applied {
-      self.sync_text_block_changes_slice(&text_ids, applied);
-    }
-    for id in text_ids {
-      let Some(stored) = self.placed(id) else { continue };
-      for step in steps.iter_mut().rev() {
-        if update_last_block_to(step, id, &stored) {
-          break;
-        }
-      }
-    }
-  }
-
-  fn sync_text_block_changes_slice(&self, text_ids: &[BlockId], applied: &mut [Change]) {
-    for &id in text_ids {
-      if let Some(stored) = self.placed(id) {
-        update_last_block_to(applied, id, &stored);
+  /// The store merges text with what others typed: the last of `steps` that wrote one of the text blocks `ids` takes
+  /// over what is there now, so that its undo finds what it expects.
+  fn sync_text_block_changes(&self, ids: &[BlockId], steps: &mut [Vec<Change>]) {
+    for &id in ids {
+      if let Some(stored) = self.any_block(id) {
+        steps
+          .iter_mut()
+          .rev()
+          .any(|step| update_last_block_to(step, id, &stored));
       }
     }
   }
@@ -1387,7 +1354,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
 
     let open_page = self.page;
-    let open_has_anchored_ink = open_page.is_some_and(|p| self.page_has_anchored_ink(p));
+    // looks at every block of the page, so only when the answer matters
+    let mut anchored_ink = None;
 
     for &id in &batch.block_order {
       let entry = &batch.blocks[&id];
@@ -1400,7 +1368,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         if !self.delta.changed_blocks.contains(&id) {
           self.delta.changed_blocks.push(id);
         }
-        let non_empty_ink = |p: &Option<Placed>| {
+        let non_empty_ink = |p: &Option<Arc<Placed>>| {
           matches!(
             p,
             Some(p) if matches!(&p.block.content, BlockContent::Ink(ink) if !ink.strokes.is_empty())
@@ -1412,11 +1380,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         };
         if non_empty_ink(&entry.base)
           || non_empty_ink(&entry.cur)
-          || (moved && open_has_anchored_ink)
           || (moved && matches!(&entry.base, Some(p) if matches!(p.block.content, BlockContent::Ink(_))))
           || (moved && matches!(&entry.cur, Some(p) if matches!(p.block.content, BlockContent::Ink(_))))
+          || (moved
+            && !drop_index
+            && self.index.is_some()
+            && *anchored_ink.get_or_insert_with(|| open_page.is_some_and(|p| self.page_has_anchored_ink(p))))
         {
           let deleted_now_empty = entry.cur.is_none()
+            && !entry.content_replaced
             && matches!(
               &entry.base,
               Some(p) if matches!(&p.block.content, BlockContent::Ink(ink)
@@ -1439,7 +1411,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
 
     // Emit net stroke deltas and update StrokeIndex once per touched stroke on the open page.
-    let mut origin_cache: HashMap<BlockId, Option<Point>> = HashMap::new();
+    let mut origin_cache: FastMap<BlockId, Option<Point>> = FastMap::default();
     for key in std::mem::take(&mut batch.stroke_keys) {
       let (block, id) = key;
       let Some(entry) = batch.strokes.remove(&key) else {
@@ -1502,63 +1474,25 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 }
 
-/// True if staging the inverse of `group` into `batch` would require flushing `batch` mid-step.
-fn step_conflicts_with_batch(batch: &Batch, group: &[Change]) -> bool {
-  for c in group.iter().rev() {
-    match c {
-      // On invert, `from` and `to` swap.
-      Change::Block { id, from, to, .. } => {
-        let id = batch.remap.get(id).copied().unwrap_or(*id);
-        if batch.stroke_ops_blocks.contains(&id) && !is_empty_ink_delete(to, from) {
-          return true;
-        }
-      }
-      Change::Stroke { block, .. } => {
-        let block = batch.remap.get(block).copied().unwrap_or(*block);
-        if batch.blocks.get(&block).is_some_and(|entry| {
-          entry.content_replaced
-            && match &entry.cur {
-              Some(p) => match &p.block.content {
-                BlockContent::Ink(ink) => !ink.strokes.is_empty(),
-                _ => true,
-              },
-              None => true,
-            }
-        }) {
-          return true;
-        }
-      }
-      Change::Swap(v) => {
-        if step_conflicts_with_batch(batch, v) {
-          return true;
-        }
-      }
-      Change::Document { .. } => {}
-    }
+fn text_block_of(c: &Change) -> Option<BlockId> {
+  match c {
+    Change::Block { id, to: Some(p), .. } if matches!(p.block.content, BlockContent::Text(_)) => Some(*id),
+    _ => None,
   }
-  false
 }
 
-fn changes_text_ids(changes: &[Change]) -> Vec<BlockId> {
-  let mut ids = Vec::new();
-  for c in changes {
-    if let Change::Block { id, to: Some(p), .. } = c
-      && matches!(p.block.content, BlockContent::Text(_))
-      && !ids.contains(id)
-    {
-      ids.push(*id);
-    }
-  }
-  ids
-}
-
-fn update_last_block_to(changes: &mut [Change], id: BlockId, stored: &Placed) -> bool {
+fn update_last_block_to(changes: &mut [Change], id: BlockId, stored: &BlockState) -> bool {
   for c in changes.iter_mut().rev() {
     if let Change::Block { id: bid, to, .. } = c
       && *bid == id
-      && to.is_some()
+      && let Some(to) = to
     {
-      *to = Some(stored.clone());
+      if to.pos != stored.pos || to.block != stored.block {
+        *to = Arc::new(Placed {
+          pos: stored.pos.clone(),
+          block: stored.block.clone(),
+        });
+      }
       return true;
     }
   }

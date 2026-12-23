@@ -439,17 +439,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Writes `ops`, worked out after [`Editor::look`].
   fn apply_ops(&mut self, ops: Vec<Op>) -> Result<(), EditorError> {
-    self.apply_ops_counting(ops).1
+    self.apply_edits(ops, &[]).1
   }
 
-  fn apply_ops_counting(&mut self, ops: Vec<Op>) -> (usize, Result<(), EditorError>) {
+  /// [`Editor::apply_ops`] for several edits, see [`Store::apply_prepared_edits`].
+  fn apply_edits(&mut self, ops: Vec<Op>, cuts: &[usize]) -> (usize, Result<(), EditorError>) {
     if ops.is_empty() {
       return (0, Ok(()));
     }
     let Source::Store(s) = &mut self.source else {
       return (0, Err(EditorError::ReadOnly));
     };
-    let (written, applied) = s.apply_prepared_counting(ops, self.now);
+    let (written, applied) = s.apply_prepared_edits(ops, cuts, self.now);
     let n = s.take_news();
     self.take_in(n);
     (written, applied.map_err(Into::into))
@@ -912,13 +913,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  fn placed(&self, id: BlockId) -> Option<Placed> {
+  fn placed(&self, id: BlockId) -> Option<Arc<Placed>> {
     self.any_block(id).map(|b| {
       let b = b.into_owned();
-      Placed {
+      Arc::new(Placed {
         pos: b.pos,
         block: b.block,
-      }
+      })
     })
   }
 
@@ -959,14 +960,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub(super) fn keep_news(
     &mut self,
     id: BlockId,
-    from: &Option<Placed>,
-    to: &mut Option<Placed>,
+    from: &Option<Arc<Placed>>,
+    to: &mut Option<Arc<Placed>>,
   ) -> Result<bool, EditorError> {
     let (Some(from), Some(to)) = (from, to) else {
       return Ok(true);
     };
     self.load_block(id)?;
-    let Some(cur) = self.placed(id) else { return Ok(false) };
+    let Some(cur) = self.placed(id).map(Arc::unwrap_or_clone) else {
+      return Ok(false);
+    };
+    let to = Arc::make_mut(to);
     fn keep<T: PartialEq>(from: &T, to: &mut T, cur: T) {
       if *from == *to {
         *to = cur;
@@ -1420,10 +1424,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           id,
           page,
           from: None,
-          to: Some(Placed {
+          to: Some(Arc::new(Placed {
             pos: self.key_on_top()?,
             block,
-          }),
+          })),
         });
         self.ink_layers.insert(page, id);
         (id, None)
@@ -1745,13 +1749,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           {
             continue;
           }
-          let mut to = cur.clone();
+          let mut to = Placed::clone(&cur);
           to.block.position = Point::new(cur.block.position.x + dx, cur.block.position.y + dy);
           changes.push(Change::Block {
             id: b,
             page,
             from: Some(cur),
-            to: Some(to),
+            to: Some(Arc::new(to)),
           });
         }
         Item::Stroke(b, s) => {
@@ -1858,7 +1862,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       id,
       page,
       from: None,
-      to: Some(Placed { pos, block }),
+      to: Some(Arc::new(Placed { pos, block })),
     }])?;
     self.selection = vec![Item::Block(id)];
     self.selection_rect = None;
@@ -1888,7 +1892,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         break;
       }
     }
-    let tb = match hit.and_then(|b| self.placed(b)) {
+    let tb = match hit.and_then(|b| self.placed(b)).map(Arc::unwrap_or_clone) {
       Some(Placed { pos, block }) => {
         let BlockContent::Text(content) = block.content else {
           unreachable!("checked above")
@@ -2047,7 +2051,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let (id, page) = (t.block, t.page);
     let to = match closing && t.is_empty() {
       true => None,
-      false => Some(match &cur {
+      false => Some(Arc::new(match &cur {
         Some(c) => Placed {
           pos: c.pos.clone(),
           block: Block {
@@ -2065,7 +2069,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             content: BlockContent::Text(t.content.clone()),
           },
         },
-      }),
+      })),
     };
     if cur != to {
       let cur_stored = cur.is_some();

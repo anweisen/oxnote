@@ -809,6 +809,23 @@ impl State {
   }
 }
 
+/// What the stroke operations of one ink block make of its strokes, for an editor that works out further edits before it
+/// writes them. Other operations are ignored.
+pub fn apply_stroke_ops(list: &mut Vec<Stroke>, ops: impl IntoIterator<Item = Op>) {
+  let mut pos: HashMap<StrokeId, usize> = list.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+  for op in ops {
+    match op {
+      Op::AddStrokes { strokes, after, .. } => {
+        add_strokes(list, Some(&mut pos), strokes, after);
+      }
+      Op::RemoveStrokes { ids, .. } => {
+        remove_strokes(list, Some(&mut pos), ids);
+      }
+      _ => {}
+    }
+  }
+}
+
 /// See [`Op::AddStrokes`]: known ids are replaced in place, new ones inserted after `after` in the given order.
 fn add_strokes(
   list: &mut Vec<Stroke>,

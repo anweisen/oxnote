@@ -11,11 +11,11 @@ use oxnote_core::{Point, Rect, Stroke};
 use crate::hit::capsule_hits;
 use crate::style::radius_at;
 
-/// Fast non-cryptographic hasher for internal spatial-grid cell coordinates and stroke keys (no external crates).
+/// Fast non-cryptographic hasher for grid cell coordinates and random ids (no external crates).
 #[derive(Clone, Copy, Debug, Default)]
-struct FastBuildHasher;
+pub struct FastBuildHasher;
 
-struct FastHasher(u64);
+pub struct FastHasher(u64);
 
 impl BuildHasher for FastBuildHasher {
   type Hasher = FastHasher;
@@ -70,8 +70,8 @@ impl Hasher for FastHasher {
   }
 }
 
-type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
-type FastSet<K> = HashSet<K, FastBuildHasher>;
+pub type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
+pub type FastSet<K> = HashSet<K, FastBuildHasher>;
 
 /// Cell edge in points: a few handwritten letters per cell, an eraser sample touches 1 to 4 cells.
 pub const CELL: f32 = 16.0;

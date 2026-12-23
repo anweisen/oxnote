@@ -13,7 +13,7 @@ pub mod style;
 pub use builder::{Smoothing, StrokeBuilder, THIN_TOLERANCE, WetStroke, thin};
 pub use curve::{CURVE_TOLERANCE_PT, MAX_SUBDIVISIONS, catmull_rom};
 pub use hit::{lasso_selects, point_in_polygon, stroke_hits_point, stroke_hits_segment};
-pub use index::StrokeIndex;
+pub use index::{FastMap, FastSet, StrokeIndex};
 pub use sample::{PointerKind, Sample};
 pub use style::{
   InkStyle, NOMINAL_PRESSURE, PRESSURE_FLOOR, PRESSURE_PEAK, Response, Tip, drawn_pressure, max_radius, mm_to_pt,
