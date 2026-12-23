@@ -272,7 +272,7 @@ mod tests {
       ),
       REVIEWED,
       "Op, Stroke or InkPoint changed: a reader that skips the new op or field builds snapshots without it, so bump \
-       SNAPSHOT_FORMAT (store.rs; CLAUDE.md gotcha) unless replay is unaffected, then update REVIEWED"
+       SNAPSHOT_FORMAT (store.rs; AGENTS.md gotcha) unless replay is unaffected, then update REVIEWED"
     );
   }
 

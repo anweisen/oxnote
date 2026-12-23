@@ -51,7 +51,7 @@ Verify: CI green; a deliberately new-lint toolchain bump on a branch fails only 
 
 Status: done (2026-12-07).
 
-Problem: style and privacy rules live in `CLAUDE.md` and are checked by memory (one em dash already slipped into
+Problem: style and privacy rules live in `AGENTS.md` and are checked by memory (one em dash already slipped into
 `docs/research/`), crate layering is a convention, and parsing crates may `unwrap` on untrusted bytes.
 
 Expected: one entry point (`cargo xtask ci`, plain Rust, no new dependency) that CI, the git hooks and agents run:

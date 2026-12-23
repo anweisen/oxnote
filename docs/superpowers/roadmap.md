@@ -5,13 +5,13 @@ milestone has its own file in `milestones/` with its goal and items; this file l
 commit as the work.
 
 Goal: a GPU-accelerated handwriting and text note app in Rust that replaces OneNote and reads existing OneNote
-notebooks; desktop first, then iPad and web (see `CLAUDE.md`, Overview).
+notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 
 ## How to use this file
 
 - **Milestone** = a goal of 5-10 plan tasks that one fresh supervisor session can finish. Flow per milestone:
   brainstorming -> `specs/YYYY-MM-DD-mN-<slug>-design.md` -> writing-plans -> `plans/YYYY-MM-DD-mN-<slug>.md` ->
-  subagent-driven-development (see `CLAUDE.md`, Workflow). A milestone whose open items do not fit 10 tasks is split.
+  subagent-driven-development (see `AGENTS.md`, Workflow). A milestone whose open items do not fit 10 tasks is split.
 - **Naming:** a milestone's file is `milestones/mN-<slug>.md`; its spec and plan use the same `mN-<slug>` with the
   superpowers skills' names: `specs/YYYY-MM-DD-mN-<slug>-design.md`, `plans/YYYY-MM-DD-mN-<slug>.md`, dated the day
   the file was first committed. A milestone file starts with `# MN Title`, its `Status:` line, `Spec:` and `Plan:`

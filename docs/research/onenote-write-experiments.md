@@ -2,7 +2,7 @@
 
 First runs of the OneNote test harness (`tools/onenote-harness`), 2026-12-03, with desktop OneNote
 16.0.20625.20142 (Microsoft 365, Click-to-Run) and OfficeIMO.OneNote 3.6.2. They test the storage-format rule in
-`CLAUDE.md`: native/hybrid only if writing passes on real notebooks without repair or data loss.
+`AGENTS.md`: native/hybrid only if writing passes on real notebooks without repair or data loss.
 
 ## Results
 

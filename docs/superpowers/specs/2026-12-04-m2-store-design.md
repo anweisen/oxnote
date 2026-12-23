@@ -4,7 +4,7 @@ Status: decided and implemented in `crates/oxnote-store` (2026-12-04). Milestone
 
 ## Decision: own format
 
-The rule in `CLAUDE.md`: native or hybrid `.one` storage only if write experiments pass on 3 real notebooks without
+The rule in `AGENTS.md`: native or hybrid `.one` storage only if write experiments pass on 3 real notebooks without
 repair prompts or data loss, else an own format. They cannot pass today, independent of the notebooks still untested:
 
 - The only open `.one` writer (OfficeIMO.OneNote) crashes OneNote on tables, loses image + ink pages, breaks existing

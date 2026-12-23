@@ -152,7 +152,7 @@ Expected:
   (visible flag, spacing, colour) and the page colour, with their meaning proved against
   `testdata/onenote-oracle/page-backgrounds.xml` (OneNote's page XML for every pattern). The nested list `0x352c`
   (angle, base unit, repeat count, colour) was dropped from scope on 2026-12-09: the sample cannot verify it (Status).
-- Pin it (git pin rule in `CLAUDE.md`; while the PR is open, the fork's `oxnote-pin` merge), map it to
+- Pin it (git pin rule in `AGENTS.md`; while the PR is open, the fork's `oxnote-pin` merge), map it to
   `PageBackground` in `oxnote-import-one` (fields in `specs/2026-12-04-m2-store-design.md`, Operations).
 
 Verify: an importer test on the publishable `.one`, one assertion per page against the oracle XML; a probe snapshot;

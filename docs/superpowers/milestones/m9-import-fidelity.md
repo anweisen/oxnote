@@ -26,7 +26,7 @@ left corner and outline text missing.
 Findings: the symptom came from a stale debug build from before the M3 canvas; current `main` renders the page
 correctly (desktop release, `oxnote render`, web) and `private_sample_p2` passes. Fixed on the way:
 - title and created date drawn by the canvas as a OneNote-style header (`e2fb393`, `5f7c278`; decision in
-  `CLAUDE.md`, numbers in `specs/2026-12-04-m3-viewer-design.md`);
+  `AGENTS.md`, numbers in `specs/2026-12-04-m3-viewer-design.md`);
 - ink container offsets covered by tests (`a98f359`);
 - a cached snapshot of another import of the same notebook could be loaded: snapshots are validated by the segment
   tail hash (`9436fc3`);
@@ -116,7 +116,7 @@ Scope:
 - Compare oxnote and OneNote on the same imported page at several zoom levels (harness oracle on Windows).
 - Anti-aliasing in the stroke shader (MSAA or analytic AA); pressure-to-width mapping for imported and new ink.
 - Tests: golden for thin anti-aliased strokes at low zoom; a test for the imported pressure-to-width mapping.
-- Note: `onenote_parser` gives x/y only for imported ink (no pressure; see `CLAUDE.md` Gotchas), so imported width
+- Note: `onenote_parser` gives x/y only for imported ink (no pressure; see `AGENTS.md` Gotchas), so imported width
   comes from the stroke's drawing attributes until M9-6.
 - Joint darkening (found 2026-12-05): each stroke is drawn as overlapping capsules with normal alpha blending, so
   wherever coverage or alpha is below 1 (thin ink at low zoom, translucent pens) every joint is blended twice and the
@@ -175,7 +175,7 @@ flags: fit to curve, anti-aliased, ignore pressure, raster operation. `onenote_p
 dimension list but exposes only x/y, so imported handwriting has a constant width, no taper and no smoothing hint.
 
 Expected:
-- Upstream first (importer decision in `CLAUDE.md`): a PR to `onenote_parser` that exposes every path dimension
+- Upstream first (importer decision in `AGENTS.md`): a PR to `onenote_parser` that exposes every path dimension
   generically (id, unit, resolution, lower and upper limit, values), not only pressure, plus the four flags; then
   move the pin. A narrow fork only if upstream stalls.
 - Imported strokes use the same ink model as live ink: raw pressure normalised by the dimension's limits, absent when
@@ -213,7 +213,7 @@ sample in the same page.
 
 Problem: the weekly fuzz run on main (run 47833156829, 2026-12-07) found a panic in the pinned `onenote_parser` at
 `crates/parser/src/onestore/desktop/common/file_chunk_reference.rs:22`, reached by the importer on mutated `.one`
-input. Natively `guarded` turns it into an error, but on wasm a parser panic aborts the whole module (`CLAUDE.md`
+input. Natively `guarded` turns it into an error, but on wasm a parser panic aborts the whole module (`AGENTS.md`
 gotcha), so a broken file can take the web viewer down.
 
 Expected:
