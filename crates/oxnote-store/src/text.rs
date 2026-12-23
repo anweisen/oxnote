@@ -21,7 +21,7 @@ use oxnote_core::{BlockId, Paragraph, TextContent, TextItem, TextRun, TextStyle}
 use serde::{Deserialize, Serialize};
 use yrs::types::text::{Diff, YChange};
 use yrs::updates::decoder::Decode;
-use yrs::{Any, Doc, GetString, Out, ReadTxn, StateVector, Text, TextRef, Transact, Update};
+use yrs::{Any, ClientID, Doc, GetString, Options, Out, ReadTxn, StateVector, Text, TextRef, Transact, Update};
 
 const TEXT: &str = "t";
 
@@ -189,6 +189,16 @@ pub(crate) fn random_client() -> u64 {
   uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 53) - 1)
 }
 
+/// An empty document that writes as `client`.
+fn new_doc(client: u64) -> Doc {
+  Doc::with_options(Options {
+    // It drops marks that show nothing whenever an update is applied. Which ones depends on how the updates came, one
+    // by one or as one saved document, and later updates build on them: the same log then gives different texts.
+    cleanup_formatting: false,
+    ..Options::with_client_id(ClientID::new(client))
+  })
+}
+
 /// The text document of one block.
 pub struct TextDoc {
   doc: Doc,
@@ -208,7 +218,7 @@ impl TextDoc {
   /// The deterministic base for `content` (which must be mergeable).
   fn base(block: BlockId, generation: u32, content: &TextContent) -> Option<Self> {
     let chunks = flatten(content)?;
-    let doc = Doc::with_client_id(base_client(block, generation));
+    let doc = new_doc(base_client(block, generation));
     let text = doc.get_or_insert_text(TEXT);
     {
       // prepend each chunk at 0, then set its single attribute: O(K + B) with no splits, and only one attribute is
@@ -259,7 +269,7 @@ impl Clone for TextDoc {
     reason = "a document always decodes the state it encoded itself"
   )]
   fn clone(&self) -> Self {
-    Self::load(self.saved(), self.generation, Doc::new()).expect("a document decodes its own state")
+    Self::load(self.saved(), self.generation, new_doc(random_client())).expect("a document decodes its own state")
   }
 }
 
@@ -459,7 +469,7 @@ impl TextDocs {
       }
       Err(_) => {
         let generation = doc.generation;
-        *doc = TextDoc::load(before, generation, Doc::new())?;
+        *doc = TextDoc::load(before, generation, new_doc(random_client()))?;
         None
       }
     }
@@ -474,7 +484,7 @@ impl TextDocs {
       Some(d) => d.saved(),
       None => TextDoc::base(block, generation, old)?.saved(),
     };
-    let doc = TextDoc::load(current, generation, Doc::with_client_id(client))?.doc;
+    let doc = TextDoc::load(current, generation, new_doc(client))?.doc;
     if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
       // the document and `old` disagree (should not happen): replace as a whole
       return None;
@@ -500,7 +510,7 @@ impl TextDocs {
     let ahead = |whole: bool| {
       let (from, to) = (flatten(&base.content)?, flatten(new)?);
       let saved = base.doc.as_ref()?.saved();
-      let doc = TextDoc::load(saved.clone(), current, Doc::with_client_id(client))?.doc;
+      let doc = TextDoc::load(saved.clone(), current, new_doc(client))?.doc;
       if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
         return None;
       }
@@ -516,7 +526,7 @@ impl TextDocs {
       let state = if whole {
         complete.state
       } else {
-        let complete = TextDoc::load(complete, current, Doc::new())?.doc;
+        let complete = TextDoc::load(complete, current, new_doc(random_client()))?.doc;
         complete.transact().encode_diff_v1(&known)
       };
       let mut parts = vec![state];
@@ -567,7 +577,7 @@ impl TextDocs {
           state: crate::points::unbase64(&s)?,
           updates: updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?,
         };
-        Some((b, Arc::new(TextDoc::load(doc, g, Doc::new())?)))
+        Some((b, Arc::new(TextDoc::load(doc, g, new_doc(random_client()))?)))
       })
       .collect();
     Self {
@@ -595,6 +605,9 @@ fn chars(chunks: &[Chunk]) -> Vec<(char, &Chunk)> {
     .flat_map(|c| c.text.chars().map(move |ch| (ch, c)))
     .collect()
 }
+
+#[cfg(test)]
+mod edit_tests;
 
 #[cfg(test)]
 mod tests {

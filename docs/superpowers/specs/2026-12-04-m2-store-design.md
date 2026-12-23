@@ -234,9 +234,12 @@ Conflict rules, all following from replay order:
   after each full replay), never one made from the device id: two installations sharing a device id would give the same
   ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). While an update that later
   ones build on is missing (a segment not synced yet), Yrs does not read back what it encodes, so snapshots then hold
-  the last complete state and the updates since. Run styles travel as the attribute `s` on characters, paragraph fields
-  as `p` on each paragraph's `\n`. Replacing the content as a whole (`update_block` with content, re-creating the block)
-  starts a new generation, so updates against the old text no longer apply (whole replacements stay last writer wins).
+  the last complete state and the updates since. Yrs' `cleanup_formatting` is off (M19-8, 2026-12-23): it deletes marks
+  that no log names, depending on how the updates arrived, and devices then read different attributes. In return the
+  marks of removed lines stay in the document (numbers in `milestones/m19-responsiveness.md`, M19-8). Run styles travel
+  as the attribute `s` on characters, paragraph fields as `p` on each paragraph's `\n`. Replacing the content as a whole
+  (`update_block` with content, re-creating the block) starts a new generation, so updates against the old text no
+  longer apply (whole replacements stay last writer wins).
   Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored (yrs can panic
   on them: caught on native targets, the document is restored; wasm32 aborts) and can be slow to reject (about 20 ms
   each).
@@ -263,11 +266,12 @@ Conflict rules, all following from replay order:
   does nothing.
 - Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format): 2 since M9 (page backgrounds), 3
   for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
-  hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5). Format 4 snapshots rebuild from logs. The cache directory layout stays
-  `v4/`. A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
-  snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the
-  state is rebuilt from the logs. Bump it whenever an op or field is added that an older reader would leave out of its
-  snapshot (test `snapshot_format_reviewed_for_every_op_and_field` lists `Op`, `Stroke` and `InkPoint`).
+  hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
+  their marks (M19-8). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
+  before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
+  the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test
+  `snapshot_format_reviewed_for_every_op_and_field` lists `Op`, `Stroke` and `InkPoint`).
 - Snapshots stay in M2 (2026-12-04, measured in release on a Linux x86_64 dev machine): with compact strokes a
   snapshot of a freshly imported notebook is barely faster than replay (ink-heavy 540 MB section: 1.27 s vs 1.35 s;
   1.8 GB notebook: 0.67 s vs 0.73 s), because both parse the same amount of JSON. Their value grows with edit

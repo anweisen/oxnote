@@ -373,6 +373,46 @@ mod snapshots {
     assert!(w.len() == 1 && w[0].message.contains("another format"), "{w:?}");
   }
 
+  /// Up to format 7 a text document in a snapshot could lack marks that the log does not say were deleted (M19-8).
+  #[test]
+  fn a_snapshot_from_before_text_documents_kept_their_marks_is_not_used() {
+    let mut a = replica(device(1));
+    let (s, p) = (SectionId::new(), PageId::new());
+    let mut typed = oxnote_core::TextContent {
+      items: vec![oxnote_core::TextItem::Paragraph(Default::default())],
+    };
+    let block = oxnote_core::Block::new(oxnote_core::Point::ZERO, BlockContent::Text(typed.clone()));
+    let id = block.id;
+    a.apply(
+      vec![
+        create_section(s, "a0", "s"),
+        create_page(p, s, "a0", "p"),
+        Op::CreateBlock {
+          page: p,
+          pos: "a0".into(),
+          block,
+        },
+      ],
+      1,
+    )
+    .unwrap();
+    typed.items.push(oxnote_core::TextItem::Paragraph(Default::default()));
+    let typing = a.text_update(id, &typed).unwrap().unwrap();
+    a.apply(vec![typing], 2).unwrap();
+    assert!(a.write_snapshot().unwrap());
+    let name = format!("v4/{}/index.bin", device(1));
+    let mut cache = a.cache().unwrap().clone();
+    let good = cache.files()[&name].clone();
+    cache.put(&name, with_format(&good, 7));
+    let mut reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
+    assert!(!reopened.cache_warm());
+    assert_eq!(reopened.notebook(), a.notebook());
+    assert!(reopened.write_snapshot().unwrap());
+    let again = Store::open_with_cache(a.storage().clone(), reopened.cache().unwrap().clone(), device(1)).unwrap();
+    assert!(again.cache_warm());
+    assert_eq!(again.block(id).unwrap(), a.block(id).unwrap());
+  }
+
   #[test]
   fn old_v3_json_snapshot_ignored_and_rebuilt() {
     let mut a = replica(device(1));
