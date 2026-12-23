@@ -120,8 +120,9 @@ object    = U+0006 name ":" json U+0002      reserved for future inline objects 
 `<4>`. A plain paragraph costs 25 bytes beside its text.
 
 **Base.** The first `text_update` of a block builds the document from its content, with the client id derived from block
-and generation. If an imported block contains repeated paragraph ids, they are deterministically disambiguated with the
-`shown_ids` rule below before encoding the base, so every device builds the same one. Paragraphs are
+and generation. Repeated paragraph ids are made different with the `shown_ids` rule below when the block is written
+(`with_unique_ids`, M12-8), so its ids stay the same with the first update, which undo relies on. A log can still hold
+repeated ones from before; the base gets them made different by the same rule, so every device builds the same one. Paragraphs are
 inserted from last to first at index 0, one insertion each, so each stays an item of its own and later edits do not
 search one huge string. No map is iterated and no mark is formatted, so `the_base_is_the_same_every_time` holds by
 construction.
@@ -180,7 +181,7 @@ does not have to read the document again. If a text cannot be turned into the ne
 tokens from the fuzzer), the paragraphs are written anew.
 
 **When a block does not show its document.** It shows its imported text until the first update that applies. The document
-has other ids where the import repeats one, so an edit is compared with the document and not with the block.
+has other ids where a log from before M12-8 repeats one, so an edit is compared with the document and not with the block.
 
 **An update that fails half way leaves nothing** (M12-8). Yrs has no way back from one that it refuses or panics on after
 a part of it is in, so the document is loaded again from its `Journal`, without that update. A run of updates is tried as
@@ -370,4 +371,5 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
   `OXNOTE_MERGE_ROUNDS` for more. All three tests fail on the format before.
 - `tests/text_merge.rs`: growth after removed lines, paragraphs that both devices bring back, undo beside typing, typing
   on two devices with every combination of repeated imported ids and an update that does not decode.
-- `oxnote-editor/tests/editor.rs`: a key that is taken back does not replace an imported text.
+- `oxnote-editor/tests/editor.rs`: a key that is taken back does not replace an imported text, undo in one
+  that repeats an id.

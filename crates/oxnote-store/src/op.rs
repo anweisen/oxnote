@@ -166,6 +166,18 @@ impl Op {
     }
   }
 
+  /// See [`crate::text::with_unique_ids`].
+  pub(crate) fn make_ids_unique(&mut self) {
+    let content = match self {
+      Op::CreateBlock { block, .. } => &mut block.content,
+      Op::UpdateBlock { content: Some(c), .. } => c,
+      _ => return,
+    };
+    if let Some(unique) = crate::text::with_unique_ids(content) {
+      *content = unique;
+    }
+  }
+
   /// Whether any float outside canonicalized ink points is NaN or infinite (JSON writes those as `null`, so the
   /// serialized op would not read back equal).
   pub(crate) fn has_non_finite(&self) -> bool {

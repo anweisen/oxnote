@@ -166,7 +166,7 @@ update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full t
 
 ### M12-8 Text updates out of order, half applied, and imports with repeated ids
 
-Status: in progress (from the re-review of M12-7, 2026-12-23).
+Status: all three points done, in review (from the re-review of M12-7, 2026-12-23).
 
 - **Yrs can stay behind after updates out of order**: done 2026-12-23. Of 20,000 random histories of plain Yrs documents
   8 to 909 miss text, depending on their size, none if each client's updates come in order. Cause: of a chain of blocks
@@ -178,8 +178,11 @@ Status: in progress (from the re-review of M12-7, 2026-12-23).
 - **An update that Yrs applies only in part** (damaged bytes that still decode): done 2026-12-23. It stayed in the
   document half applied, and typing could then double the own paragraph. The document now goes back to what it was
   before it, as for one that panics; sound updates cost nothing for it.
-- **An undo step that does nothing**: in an imported text that repeats a paragraph id, after an edit from another device.
-  The importer gives each paragraph its own id. Make ids unique when a block is created or replaced.
+- **An undo step that does nothing**, in an imported text that repeats a paragraph id, after an edit from another
+  device: done 2026-12-23. The first update gave the paragraph another id than the box had, and undo leaves alone what
+  is not as it left it. The ids are now made different when a block is written, so the log holds them and all devices
+  have the same. No new snapshot format, as replay is as before; blocks written before keep the old behaviour (the
+  importer has always given each paragraph its own id).
 
 Expected: once all segments are there, an open notebook shows the same text as a reopened one, whatever the order in
 which they came; no update stays half applied. Random store tests with segments out of order show it.

@@ -45,6 +45,21 @@ pub fn mergeable(content: &TextContent) -> bool {
   content.items.iter().all(|i| matches!(i, TextItem::Paragraph(_)))
 }
 
+/// `content` with another id for each paragraph that repeats one, the id that its document shows; `None` if none does.
+/// With the repeated ones a block would change with its first update, and undo leaves alone what is not as it left it.
+pub(crate) fn with_unique_ids(content: &BlockContent) -> Option<BlockContent> {
+  let BlockContent::Text(text) = content else {
+    return None;
+  };
+  if !mergeable(text) {
+    return None;
+  }
+  match unique_ids(&text.items) {
+    Cow::Owned(items) => Some(BlockContent::Text(TextContent { items })),
+    Cow::Borrowed(_) => None,
+  }
+}
+
 /// Paragraphs, and what comes in their place.
 type ChangedText = Vec<(Range<usize>, Vec<TextItem>)>;
 

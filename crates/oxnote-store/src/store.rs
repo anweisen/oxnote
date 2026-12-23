@@ -1417,6 +1417,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
   /// Ink is canonicalized first ([`Op::canonicalize_ink`]): the store keeps points on a fixed grid.
+  /// Paragraphs that repeat an id get another one (`text::with_unique_ids`).
   pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
     self.prepare_edit()?;
     self.apply_prepared(ops, now_ms)
@@ -1466,6 +1467,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut seen = self.new_frontier();
     for (i, mut op) in ops.into_iter().enumerate() {
       op.canonicalize_ink();
+      op.make_ids_unique();
       if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit && may_cut(i) {
         let flushed = pending.len();
         if let Err(e) = self.flush(&mut buf, &mut pending, now_ms) {

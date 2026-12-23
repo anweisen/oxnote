@@ -4,11 +4,12 @@ mod common;
 
 use common::*;
 use oxnote_core::{
-  Alignment, Block, BlockContent, BlockId, Color, ListKind, ListMarker, Paragraph, Point, Tag, TextContent, TextItem,
-  TextRun, TextStyle,
+  Alignment, Block, BlockContent, BlockId, Color, ListKind, ListMarker, NodeId, Paragraph, Point, Tag, TextContent,
+  TextItem, TextRun, TextStyle,
 };
 use oxnote_store::text::mergeable;
 use oxnote_store::{MemoryStorage, Op, Store};
+use uuid::Uuid;
 
 fn para(text: &str) -> TextItem {
   TextItem::Paragraph(Paragraph {
@@ -341,6 +342,61 @@ fn undo_on_one_device_keeps_what_the_other_one_types() {
   assert_eq!(restart(&a).notebook(), a.notebook());
 }
 
+/// Two devices type into paragraphs that came with one id: the block keeps the ids it got when it was written.
+#[test]
+fn a_block_is_written_with_an_id_for_each_paragraph() {
+  let ids = |store: &Store<MemoryStorage>, id| -> Vec<_> {
+    let BlockContent::Text(text) = store.block(id).unwrap().unwrap().block.content else {
+      panic!()
+    };
+    let id_of = |i: &TextItem| match i {
+      TextItem::Paragraph(p) => p.id,
+      _ => panic!(),
+    };
+    text.items.iter().map(id_of).collect()
+  };
+  for created in [true, false] {
+    let (mut a, mut b, mut id) = pair_with_text(&["shared"]);
+    let mut twice = a.block(id).unwrap().unwrap();
+    let BlockContent::Text(text) = &mut twice.block.content else {
+      panic!()
+    };
+    text.items.push(text.items[0].clone());
+    let op = if created {
+      id = BlockId::new();
+      twice.block.id = id;
+      Op::CreateBlock {
+        page: twice.page,
+        pos: twice.pos.clone(),
+        block: twice.block,
+      }
+    } else {
+      whole(id, twice.block.content)
+    };
+    a.apply(vec![op], 2).unwrap();
+    let written = ids(&a, id);
+    assert_ne!(written[0], written[1], "created: {created}");
+    exchange(&mut a, &mut b);
+    type_into(&mut a, id, &["shared by a", "shared"], 3);
+    type_into(&mut b, id, &["shared", "shared by b"], 3);
+    exchange(&mut a, &mut b);
+    assert_eq!(plain(&a, id), ["shared by a", "shared by b"]);
+    assert_eq!(ids(&a, id), written, "created: {created}");
+    assert_eq!(restart(&a).notebook(), a.notebook());
+  }
+}
+
+fn whole(id: BlockId, content: BlockContent) -> Op {
+  Op::UpdateBlock {
+    id,
+    position: None,
+    size: None,
+    anchor: None,
+    pos: None,
+    content: Some(content),
+  }
+}
+
 /// The block as an import can leave it, with or without an update in the logs that no device can read. Both devices
 /// type, and replace the block as a whole only where the store has no update for them, as the editor does.
 #[test]
@@ -348,24 +404,24 @@ fn typing_merges_whatever_the_import_and_the_logs_hold() {
   for (repeated, damaged) in [(false, false), (false, true), (true, false), (true, true)] {
     let (mut a, mut b, id) = pair_with_text(&[]);
     let mut imported = content(&["one", "two", "three"]);
-    if repeated {
-      let TextItem::Paragraph(first) = imported.items[0].clone() else {
-        panic!()
-      };
-      for item in &mut imported.items[1..] {
-        let TextItem::Paragraph(p) = item else { panic!() };
-        p.id = first.id;
-      }
+    let ids = [0, 1, 2].map(Uuid::from_u128);
+    for (item, id) in imported.items.iter_mut().zip(ids) {
+      let TextItem::Paragraph(p) = item else { panic!() };
+      p.id = NodeId(id);
     }
-    let whole = |content: TextContent| Op::UpdateBlock {
-      id,
-      position: None,
-      size: None,
-      anchor: None,
-      pos: None,
-      content: Some(BlockContent::Text(content)),
-    };
-    a.apply(vec![whole(imported)], 2).unwrap();
+    let mut c = Store::open(a.storage().clone(), Uuid::from_u128(0xc)).unwrap();
+    c.apply(vec![whole(id, BlockContent::Text(imported))], 2).unwrap();
+    for (path, data) in c.storage().files() {
+      let mut data = data.clone();
+      if repeated {
+        // a store does not write this any more
+        let text = String::from_utf8(data).unwrap();
+        let first = ids[0].to_string();
+        data = ids.iter().fold(text, |t, id| t.replace(&id.to_string(), &first)).into();
+      }
+      a.storage_mut().put(path, data);
+    }
+    a.refresh().unwrap();
     if damaged {
       let update = vec![1, 2, 3, 250];
       a.apply(vec![Op::TextUpdate { block: id, update }], 3).unwrap();
@@ -379,7 +435,10 @@ fn typing_merges_whatever_the_import_and_the_logs_hold() {
         panic!()
       };
       p.runs[0].text.push_str(typed);
-      let op = store.text_update(id, &now).unwrap().unwrap_or_else(|| whole(now));
+      let op = store
+        .text_update(id, &now)
+        .unwrap()
+        .unwrap_or_else(|| whole(id, BlockContent::Text(now)));
       store.apply(vec![op], 4).unwrap();
     }
     exchange(&mut a, &mut b);

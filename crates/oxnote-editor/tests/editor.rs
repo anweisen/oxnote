@@ -2784,3 +2784,44 @@ fn a_key_that_is_taken_back_does_not_replace_an_imported_text() {
     );
   }
 }
+
+/// Undo leaves a text alone that is not what the step left, ids included. The first update from another device must not
+/// give the paragraphs other ids than the open box has.
+#[test]
+fn undo_takes_back_all_typing_in_an_imported_text_that_repeats_an_id() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  let id = BlockId::new();
+  let mut imported = a.block(block).unwrap().clone();
+  (imported.id, imported.position) = (id, Point::new(30.0, 400.0));
+  let BlockContent::Text(text) = &mut imported.content else {
+    panic!()
+  };
+  text.items.push(text.items[0].clone());
+  let import = Op::CreateBlock {
+    page: a.page_id().unwrap(),
+    pos: "z".into(),
+    block: imported,
+  };
+  let mut store = Store::open(a.store().unwrap().storage().clone(), Uuid::from_u128(0xcccc)).unwrap();
+  store.apply(vec![import], 2000).unwrap();
+  for ed in [&mut a, &mut b] {
+    sync(&store, ed);
+    ed.text_click(Point::new(35.0, 405.0)).unwrap();
+    assert_eq!(ed.text_caret().unwrap().block, id);
+  }
+  a.text_set_caret(TextPos::new(0, usize::MAX), false).unwrap();
+  a.text_insert("A").unwrap();
+  a.tick(5000).unwrap();
+  b.text_set_caret(TextPos::new(1, usize::MAX), false).unwrap();
+  b.text_insert("B").unwrap();
+  b.text_blur().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  a.text_insert("C").unwrap();
+  a.text_blur().unwrap();
+  let mut texts = vec![block_text(&a, id)];
+  for _ in 0..2 {
+    a.undo().unwrap();
+    texts.push(block_text(&a, id));
+  }
+  assert_eq!(texts, ["sharedAC\nsharedB", "sharedA\nsharedB", "shared\nsharedB"]);
+}
