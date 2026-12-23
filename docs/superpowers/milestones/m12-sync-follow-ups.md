@@ -54,10 +54,20 @@ Problem: a delete reports `delete_won` only against the newest write to the dele
 device itself can hide another device's concurrent edit (edit-first order only; the delete-first order reports it).
 Edits under a concurrently deleted section or section group are not reported at all.
 
+Text typed into a text block that another device replaced as a whole at the same time is not reported either (found with
+M12-9). It stays in the log and is shown nowhere: an update applies only to the text it was made for. The editor
+replaces a text as a whole only if it holds something other than paragraphs or if its document does not load.
+
 Expected: a delete is reported against every concurrent write of another device (newest per device), in both orders,
-for blocks, pages, sections and section groups. Reporting only; the merge result does not change.
+for blocks, pages, sections and section groups. A text that was replaced as a whole is reported against every update
+that another device made for the text before and that the replacement did not know of, in both orders. Reporting only;
+the merge result does not change.
 
 Verify: store tests for both orders per level, including the case where the deleting device wrote last.
+For the text: two devices have a text block "hello world". A types "hello brave world", B replaces the content by "quite
+another text" (`update_block`) without having A's edit. Both show "quite another text", in both orders of the clocks,
+and one conflict is reported that names the block and A. Today none is; the text part is
+`typing_in_a_text_does_not_go_into_the_one_that_replaced_it` in `tests/text_merge.rs`.
 
 ### M12-3 Two text changes in one commit are written as one
 
