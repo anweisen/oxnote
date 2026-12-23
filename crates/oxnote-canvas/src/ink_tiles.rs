@@ -76,40 +76,43 @@ impl TileStroke {
     out.extend_from_slice(&levels.out[0]);
   }
 
-  /// `state` continued with everything its instances are made of.
-  fn print(&self, state: u64) -> u64 {
-    // every field named: a new one that changes the instances belongs here
-    let Stroke {
-      id: _,
-      tool,
-      color: c,
-      width,
-      fit_to_curve,
-      points,
-    } = &self.stroke;
-    let flags = u32::from_le_bytes([*tool as u8, u8::from(*fit_to_curve), u8::from(self.packed.is_some()), 0]);
-    let style = [
-      self.offset.x.to_bits(),
-      self.offset.y.to_bits(),
-      width.to_bits(),
-      u32::from_le_bytes([c.r, c.g, c.b, c.a]),
-      flags,
-    ];
-    let state = print(state, bytemuck::cast_slice(&style));
-    match &self.packed {
-      Some(packed) => print(state, packed),
-      None => {
-        let factors: Vec<f32> = (0..points.len()).map(|i| points.factor_at(i)).collect();
-        print(
-          print(state, bytemuck::cast_slice(points.xy())),
-          bytemuck::cast_slice(&factors),
-        )
-      }
-    }
+  /// Of everything its instances are made of.
+  pub fn print(&self) -> u64 {
+    stroke_print(&self.stroke, self.offset, self.packed.as_deref())
   }
 
   fn cpu_bytes(&self) -> usize {
     std::mem::size_of::<Self>() + self.packed.as_ref().map_or(0, |p| p.len()) + self.stroke.points.heap_bytes()
+  }
+}
+
+/// Of everything the instances of `stroke` at `offset` are made of; `packed` holds its points if it has none.
+pub fn stroke_print(stroke: &Stroke, offset: Point, packed: Option<&[u8]>) -> u64 {
+  // every field named: a new one that changes the instances belongs here
+  let Stroke {
+    id: _,
+    tool,
+    color: c,
+    width,
+    fit_to_curve,
+    points,
+  } = stroke;
+  let flags = u32::from_le_bytes([*tool as u8, u8::from(*fit_to_curve), u8::from(packed.is_some()), 0]);
+  let style = [
+    offset.x.to_bits(),
+    offset.y.to_bits(),
+    width.to_bits(),
+    u32::from_le_bytes([c.r, c.g, c.b, c.a]),
+    flags,
+  ];
+  let state = print(0, bytemuck::cast_slice(&style));
+  match packed {
+    Some(packed) => print(state, packed),
+    None => {
+      let factors: Vec<f32> = (0..points.len()).map(|i| points.factor_at(i)).collect();
+      let state = print(state, bytemuck::cast_slice(points.xy()));
+      print(state, bytemuck::cast_slice(&factors))
+    }
   }
 }
 
@@ -238,6 +241,7 @@ impl InkTiles {
     &mut self,
     layer: usize,
     mut stroke: TileStroke,
+    stroke_print: u64,
     shapes: u32,
     coarse: Range<u32>,
     bounds: Rect,
@@ -259,7 +263,7 @@ impl InkTiles {
     t.shapes += shapes;
     t.bounds = t.bounds.union(&bounds);
     stroke.range = range.clone();
-    t.print = stroke.print(t.print);
+    t.print = print(t.print, &stroke_print.to_le_bytes());
     t.strokes.push(stroke);
     let runs = &mut self.layers[layer].runs;
     match runs.last_mut() {

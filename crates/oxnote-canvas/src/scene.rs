@@ -12,10 +12,12 @@ use oxnote_core::{
 };
 
 use crate::HeaderDateFormat;
+use crate::blocks::PlacedBlock;
 use crate::detail::{self, DETAIL_TOLERANCE_PT, LEVELS};
 use crate::fonts::{Fonts, InstalledFont, is_math_font};
 use crate::header;
-use crate::ink_tiles::{InkLayer, InkTiles, TileStroke};
+use crate::ink_tiles::{InkLayer, InkTiles, TileStroke, stroke_print};
+use crate::parts::{Counts, Edges, Laid, Part, PartKind, Pool, flat_runs, no_text};
 use crate::pdf::PdfSlot;
 use crate::print::{Prints, print};
 use crate::shape::{self, Shape, rgba};
@@ -75,8 +77,10 @@ pub struct ImageInfo {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
-  /// Instances of `Scene::shapes[level]`, one range per level.
+  /// Ink: instances of `Scene::shapes[level]`, one range per level.
   Shapes([Range<u32>; LEVELS]),
+  /// Other shapes: instances of `Scene::flat`, the same at every level.
+  Flat(Range<u32>),
   /// Ink layer `Scene::ink.layers[i]` of a tiled page: full detail from its tiles, coarse levels from
   /// `Scene::shapes`.
   InkTiles(usize),
@@ -90,6 +94,8 @@ pub enum Cmd {
 
 pub struct TextBox {
   pub buffer: Buffer,
+  /// Fingerprint of what the buffer was shaped from.
+  pub print: u64,
   pub origin: Point,
   pub size: Size,
 }
@@ -131,10 +137,11 @@ pub struct PlaceholderBox {
   pub highlighter_below: u32,
 }
 
-/// A placeholder box drawn after an on-demand image, at the same place in every level of detail.
+/// A placeholder box drawn after an on-demand image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImagePlaceholder {
-  pub ranges: [Range<u32>; LEVELS],
+  /// In `Scene::flat`.
+  pub range: Range<u32>,
   /// The box with its frame and cross (failed); without the cross while loading.
   pub failed: Vec<Shape>,
   pub loading: Vec<Shape>,
@@ -145,22 +152,35 @@ pub struct Scene {
   pub motion_tolerance: Option<f32>,
   /// The page this was built from.
   pub page: Option<PageId>,
-  /// Per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same shapes in the
-  /// same order with each ink stroke simplified. Ink carries its stroke links ([`crate::owners::link_strokes`]).
+  /// The header and the blocks in drawing order, with what each has in the lists below.
+  pub parts: Vec<Part>,
+  /// Ink per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same strokes in the
+  /// same order, simplified. It carries its stroke links ([`crate::owners::link_strokes`]).
   /// On a tiled page level 0 holds no ink (it is in `ink`). Emptied once uploaded ([`Scene::drop_cpu_shapes`]).
   pub shapes: [Vec<Shape>; LEVELS],
+  /// All shapes that are not ink; stays, a changed block replaces its own.
+  pub flat: Vec<Shape>,
+  /// Shapes of `flat` that no part uses any more.
+  pub flat_waste: usize,
   /// Full-detail ink of a page with more than the tile threshold of segments; empty otherwise.
   pub ink: InkTiles,
   /// Strokes erased or lifted since the upload: tiles uploaded later leave them out.
   pub hidden_strokes: HashSet<(BlockId, StrokeId)>,
+  /// Those erased, and where they come back to when that is undone.
+  pub erased: HashMap<(BlockId, StrokeId), StrokeShapes>,
   /// Highlighter ink, drawn first into its own layer.
   pub highlighter: Vec<Shape>,
   pub highlighter_runs: Vec<Run>,
   pub texts: Vec<TextBox>,
   pub images: Vec<ImageQuad>,
+  /// The pictures of the page as prepared, for blocks laid out again, and those whose bytes were not there.
+  pub image_infos: HashMap<AssetId, ImageInfo>,
+  pub images_missing: HashSet<AssetId>,
   pub boxes: Vec<PlaceholderBox>,
   pub cmds: Vec<Cmd>,
   pub bounds: Option<Rect>,
+  /// The same as the edges it comes from.
+  pub edges: Edges,
   /// Resolved page rectangle of every top-level block.
   pub blocks: HashMap<BlockId, Rect>,
   /// Origin of every top-level ink block, for strokes added later in block coordinates.
@@ -171,12 +191,10 @@ pub struct Scene {
   pub pdf: Vec<PdfSlot>,
   /// PDF assets with a page here whose preview is not drawn (left out for the tiles, or its bytes missing).
   pub pdf_without_preview: HashSet<AssetId>,
-  /// Main buffer (`texts` index) of every top-level paragraph: (text block, item index).
-  pub paragraphs: HashMap<(BlockId, usize), usize>,
   /// Page colour and rule lines, drawn below everything.
   pub background: Option<PageBackground>,
-  /// Per level, one entry per `cmds` entry: a `Cmd::Shapes` range cut into runs of [`RUN_SHAPES`] with their bounds,
-  /// so a frame draws only the runs in view; empty for other commands.
+  /// Per level, one entry per `cmds` entry: the range of an ink command cut into runs of [`RUN_SHAPES`] with their
+  /// bounds, so a frame draws only the runs in view; that of a `Cmd::Flat` at level 0; empty for other commands.
   pub runs: [Vec<Vec<Run>>; LEVELS],
   pub prints: Prints,
 }
@@ -234,6 +252,19 @@ pub struct StrokeShapes {
   pub tile: Option<u32>,
   /// What its instances cover on the page.
   pub bounds: Option<Rect>,
+  /// Of the stroke they were made from, see [`stroke_print`]; of a [`TileStroke`] if it has a tile.
+  pub print: u64,
+}
+
+impl StrokeShapes {
+  /// Whether `stroke` of a block at `origin` is the one they were made from.
+  pub fn is_of(&self, stroke: &oxnote_core::Stroke, origin: Point) -> bool {
+    self.print
+      == match self.tile {
+        Some(_) => TileStroke::new(None, origin, stroke).print(),
+        None => stroke_print(stroke, origin, None),
+      }
+  }
 }
 
 /// Expands strokes at every level of detail the way `Scene::build` does, reusing its buffers.
@@ -293,7 +324,7 @@ impl StrokeLevels {
 }
 
 /// Bounds of the shapes with finite bounds.
-fn shapes_bounds(shapes: &[Shape]) -> Option<Rect> {
+pub(crate) fn shapes_bounds(shapes: &[Shape]) -> Option<Rect> {
   let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
   for r in shapes.iter().map(Shape::bounds).filter(finite) {
     b = [
@@ -348,7 +379,10 @@ impl Scene {
   /// The caret before character `offset` of top-level paragraph `item` of text block `block`, as a zero-width line in
   /// page points (x, top, height). At a soft line break it sits at the start of the next line.
   pub fn caret_rect(&self, block: BlockId, item: usize, offset: usize) -> Option<Rect> {
-    let tb = &self.texts[*self.paragraphs.get(&(block, item))?];
+    let at = self.part_of(block)?;
+    let paragraphs = &self.parts[at].paragraphs;
+    let i = paragraphs.binary_search_by_key(&item, |p| p.0).ok()?;
+    let tb = &self.texts[self.before(at).texts + paragraphs[i].1];
     let text = tb.buffer.lines.first().map_or("", |l| l.text());
     let byte = text.char_indices().nth(offset).map_or(text.len(), |(b, _)| b);
     let mut found: Option<(f32, f32, f32)> = None;
@@ -374,11 +408,12 @@ impl Scene {
 
   /// The top-level paragraph of text block `block` nearest to page point `p`, and the character offset in it.
   pub fn text_hit(&self, block: BlockId, p: Point) -> Option<(usize, usize)> {
-    let (item, tb) = self
+    let at = self.part_of(block)?;
+    let first = self.before(at).texts;
+    let (item, tb) = self.parts[at]
       .paragraphs
       .iter()
-      .filter(|((b, _), _)| *b == block)
-      .map(|((_, item), t)| (*item, &self.texts[*t]))
+      .map(|(item, t)| (*item, &self.texts[first + t]))
       .min_by(|(_, a), (_, b)| {
         // vertical distance from the paragraph's box, 0 inside it
         let d = |t: &TextBox| (t.origin.y - p.y).max(p.y - (t.origin.y + t.size.height)).max(0.0);
@@ -456,6 +491,9 @@ fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
   Some(a.map_or(b, |a| a.union(&b)))
 }
 
+/// Characters to shape at once for a block laid out alone: several pages of text, in 6 ms.
+const MOST_SHAPED: usize = 20_000;
+
 pub struct Builder<'a> {
   fonts: &'a mut Fonts,
   images: &'a HashMap<AssetId, ImageInfo>,
@@ -468,6 +506,12 @@ pub struct Builder<'a> {
   /// Full-detail ink goes into `Scene::ink` tiles instead of `Scene::shapes[0]`.
   tiled: bool,
   levels: StrokeLevels,
+  /// The part being laid out, and what the parts before it have.
+  part: Part,
+  start: Counts,
+  pool: Pool<'a>,
+  /// Characters that may still be shaped; `None` once there were too many.
+  shapes_left: Option<usize>,
 }
 
 impl Scene {
@@ -515,14 +559,8 @@ impl Scene {
         }
       }
       let mut b = Builder {
-        fonts,
-        images,
-        context,
-        scene: Scene::default(),
-        text_block: None,
-        last_paragraph: None,
         tiled,
-        levels: StrokeLevels::default(),
+        ..Builder::new(fonts, images, context)
       };
       if !b.tiled {
         b.scene.shapes[0].reserve(segments);
@@ -531,12 +569,14 @@ impl Scene {
       b.scene.page = Some(page.id);
       b.scene.background = page.background.clone();
       b.header(page, header_date);
+      b.end_part();
       for block in page.blocks.iter().filter(|b| !hidden.contains(&b.id)) {
         let origin = origins.get(&block.id).copied().unwrap_or(block.position);
-        let rect = b.block(block, origin);
+        let rect = b.block_part(block, origin);
         b.scene.blocks.insert(block.id, rect);
       }
       let scene = &mut b.scene;
+      scene.fit();
       scene.ink.finish();
       if b.tiled && (b.levels.motion_tolerance.is_none() || scene.shapes[detail::MOTION_LEVEL].len() > MOTION_SHAPES) {
         // Drop the underestimated build before retrying so page buffers never coexist.
@@ -556,6 +596,7 @@ impl Scene {
           .cmds
           .iter()
           .map(|cmd| match cmd {
+            Cmd::Flat(_) if level == 0 => flat_runs(&scene.flat, cmd),
             _ if scene.shapes[level].is_empty() => Vec::new(),
             Cmd::Shapes(ranges) => shape_runs(&scene.shapes[level], ranges[level].clone()),
             Cmd::InkTiles(i) if level > 0 => {
@@ -570,13 +611,40 @@ impl Scene {
     }
   }
 
+  /// Lays out a block that holds no ink and is no PDF page alone, using the text of part `old` again. `None` if there is
+  /// too much new text for that.
+  pub fn lay_out(
+    &mut self,
+    old: Option<usize>,
+    now: &PlacedBlock<'_>,
+    context: &dyn PageContext,
+    fonts: &mut Fonts,
+  ) -> Option<Laid> {
+    let texts = old.map_or(0..0, |i| {
+      let start = self.before(i).texts;
+      start..start + self.parts[i].counts.texts
+    });
+    let mut b = Builder {
+      pool: Pool::new(&mut self.texts[texts]),
+      shapes_left: Some(MOST_SHAPED),
+      ..Builder::new(fonts, &self.image_infos, context)
+    };
+    let rect = b.block_part(now.block, now.origin);
+    if b.shapes_left.is_none() {
+      b.pool.put_back(b.scene.texts);
+      return None;
+    }
+    Some(Laid { scene: b.scene, rect })
+  }
+
   fn fingerprints(&self) -> Prints {
     let mut ranges = Vec::new();
     for p in self.images.iter().map(|i| &i.placeholder) {
       ranges.push(u32::from(p.is_some()));
-      ranges.extend(p.iter().flat_map(|p| &p.ranges).flat_map(|r| [r.start, r.end]));
+      ranges.extend(p.iter().flat_map(|p| [p.range.start, p.range.end]));
     }
     Prints {
+      flat: print(0, bytemuck::cast_slice(&self.flat)),
       shapes: std::array::from_fn(|level| print(0, bytemuck::cast_slice(&self.shapes[level]))),
       placeholders: print(0, bytemuck::cast_slice(&ranges)),
       highlighter: print(0, bytemuck::cast_slice(&self.highlighter)),
@@ -601,7 +669,7 @@ impl Scene {
     Some((s.clone(), levels))
   }
 
-  /// Frees the CPU copies of what was uploaded: shapes and highlighters. Culling runs and tiles stay.
+  /// Frees the CPU copies of uploaded ink. Culling runs, tiles and `flat` stay.
   pub fn drop_cpu_shapes(&mut self) {
     self.shapes = Default::default();
     self.highlighter = Vec::new();
@@ -614,7 +682,24 @@ impl Scene {
   }
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+  fn new(fonts: &'a mut Fonts, images: &'a HashMap<AssetId, ImageInfo>, context: &'a dyn PageContext) -> Self {
+    Self {
+      fonts,
+      images,
+      context,
+      scene: Scene::default(),
+      text_block: None,
+      last_paragraph: None,
+      tiled: false,
+      levels: StrokeLevels::default(),
+      part: Part::default(),
+      start: Counts::default(),
+      pool: Pool::default(),
+      shapes_left: Some(usize::MAX),
+    }
+  }
+
   /// The title, a rule under it and the created date with the time (see [`header`]); nothing for a page without a
   /// title.
   fn header(&mut self, page: &Page, header_date: HeaderDateFormat) {
@@ -647,30 +732,91 @@ impl Builder<'_> {
   }
 
   /// One line of header text, its size and the distance from its top to its baseline.
-  fn header_text(&mut self, text: &str, size: f32, family: &str, color: Color) -> (Buffer, Size, f32) {
+  fn header_text(&mut self, text: &str, size: f32, family: &str, color: Color) -> (Shaped, Size, f32) {
     let (buffer, measured) = self.styled(text, size, None, Some(family), color);
-    let baseline = buffer.layout_runs().next().map_or(size, |r| r.line_y);
+    let baseline = buffer.buffer.layout_runs().next().map_or(size, |r| r.line_y);
     (buffer, measured, baseline)
   }
 
-  /// A shape that is not ink: the same at every level of detail.
+  /// Lays out `block` as a part of its own.
+  fn block_part(&mut self, block: &Block, origin: Point) -> Rect {
+    let part = &mut self.part;
+    part.block = Some(block.id);
+    part.origin = origin;
+    part.anchor = Part::anchor_of(block);
+    part.kind = match &block.content {
+      BlockContent::Ink(_) => PartKind::Ink { joined: false },
+      BlockContent::PdfPage(_) => PartKind::Fixed,
+      _ => PartKind::Loose,
+    };
+    // the previews left out for the PDF have no info
+    let drawn = |p: &oxnote_core::PdfPageContent| p.preview.is_some_and(|a| self.images.contains_key(&a));
+    crate::block_images(block, &drawn, &mut part.pictures);
+    let rect = self.block(block, origin);
+    self.end_part();
+    rect
+  }
+
+  /// What was laid out since the last call is one part.
+  fn end_part(&mut self) {
+    let (scene, start) = (&mut self.scene, self.start);
+    let mut part = std::mem::take(&mut self.part);
+    let now = Counts {
+      cmds: scene.cmds.len(),
+      texts: scene.texts.len(),
+      images: scene.images.len(),
+      boxes: scene.boxes.len(),
+    };
+    part.counts = Counts {
+      cmds: now.cmds - start.cmds,
+      texts: now.texts - start.texts,
+      images: now.images - start.images,
+      boxes: now.boxes - start.boxes,
+    };
+    let flat = scene.parts.last().map_or(0, |p| p.flat.end);
+    part.flat = flat..scene.flat.len() as u32;
+    part.highlighter_end = scene.highlighter.len() as u32;
+    self.start = now;
+    scene.parts.push(part);
+  }
+
+  /// The last command if ink goes on with it: one of this part, or of the ink block before this one.
+  fn ink_cmd(&mut self) -> Option<&mut Cmd> {
+    if self.scene.cmds.len() == self.start.cmds {
+      let PartKind::Ink { joined } = &mut self.part.kind else {
+        return None;
+      };
+      *joined = self.scene.parts.last().is_some_and(Part::is_ink)
+        && matches!(self.scene.cmds.last(), Some(Cmd::Shapes(_) | Cmd::InkTiles(_)));
+      if !*joined {
+        return None;
+      }
+    }
+    self.scene.cmds.last_mut()
+  }
+
+  fn grow(&mut self, r: Rect) {
+    self.part.bounds.add(r);
+  }
+
+  /// A shape that is not ink.
   fn shape(&mut self, s: Shape) {
-    for level in 0..LEVELS {
-      self.push(level, std::slice::from_ref(&s));
+    self.grow(s.bounds());
+    let at = self.scene.flat.len() as u32;
+    self.scene.flat.push(s);
+    let own = self.scene.cmds.len() > self.start.cmds;
+    match self.scene.cmds.last_mut() {
+      Some(Cmd::Flat(r)) if own => r.end = at + 1,
+      _ => self.scene.cmds.push(Cmd::Flat(at..at + 1)),
     }
   }
 
-  /// Appends `shapes` to one level, extending the current shapes command (or starting one).
+  /// Appends ink to one level, extending the current shapes command (or starting one).
   fn push(&mut self, level: usize, shapes: &[Shape]) {
     if shapes.is_empty() {
       return;
     }
-    if level == 0
-      && let Some(b) = shapes_bounds(shapes)
-    {
-      self.scene.bounds = union(self.scene.bounds, b);
-    }
-    if !matches!(self.scene.cmds.last(), Some(Cmd::Shapes(_))) {
+    if !matches!(self.ink_cmd(), Some(Cmd::Shapes(_))) {
       let ranges = std::array::from_fn(|l| {
         let n = self.scene.shapes[l].len() as u32;
         n..n
@@ -683,34 +829,37 @@ impl Builder<'_> {
     }
   }
 
-  /// A shape slot at every level, filled in later with [`Self::fill`], to draw something below content laid out
-  /// after it.
-  fn reserve(&mut self) -> [usize; LEVELS] {
+  /// A shape slot filled in later with [`Self::fill`], to draw something below content laid out after it.
+  fn reserve(&mut self) -> usize {
     self.shape(Shape::rect(Rect::new(0.0, 0.0, 0.0, 0.0), [0.0; 4]));
-    std::array::from_fn(|l| self.scene.shapes[l].len() - 1)
+    self.scene.flat.len() - 1
   }
 
-  fn fill(&mut self, slots: [usize; LEVELS], s: Shape) {
-    self.scene.bounds = union(self.scene.bounds, s.bounds());
-    for (level, slot) in slots.into_iter().enumerate() {
-      self.scene.shapes[level][slot] = s;
-    }
+  fn fill(&mut self, slot: usize, s: Shape) {
+    self.grow(s.bounds());
+    self.scene.flat[slot] = s;
   }
 
-  fn text(&mut self, buffer: Buffer, origin: Point, size: Size) {
-    let tb = TextBox { buffer, origin, size };
-    self.scene.bounds = union(self.scene.bounds, tb.rect());
+  fn text(&mut self, text: Shaped, origin: Point, size: Size) {
+    let tb = TextBox {
+      buffer: text.buffer,
+      print: text.print,
+      origin,
+      size,
+    };
+    self.grow(tb.rect());
     let i = self.scene.texts.len();
     self.scene.texts.push(tb);
+    let own = self.scene.cmds.len() > self.start.cmds;
     match self.scene.cmds.last_mut() {
-      Some(Cmd::Text(r)) if r.end == i => r.end += 1,
+      Some(Cmd::Text(r)) if own && r.end == i => r.end += 1,
       _ => self.scene.cmds.push(Cmd::Text(i..i + 1)),
     }
   }
 
   /// Appends coarse-level ink to the current `Cmd::InkTiles` layer (or starts one); returns the layer.
   fn ink_layer(&mut self) -> usize {
-    if let Some(Cmd::InkTiles(i)) = self.scene.cmds.last() {
+    if let Some(Cmd::InkTiles(i)) = self.ink_cmd() {
       return *i;
     }
     let i = self.scene.ink.layers.len();
@@ -727,6 +876,9 @@ impl Builder<'_> {
 
   /// Strokes at full detail and simplified per coarse level; highlighters only at full detail.
   fn ink(&mut self, ink: &oxnote_core::InkContent, offset: Point, block: Option<BlockId>) {
+    if block.is_none() {
+      self.part.kind = PartKind::Fixed;
+    }
     let mut lv = std::mem::take(&mut self.levels);
     for stroke in &ink.strokes {
       lv.expand(stroke, offset, true);
@@ -734,12 +886,13 @@ impl Builder<'_> {
       let mut ranges: [Range<u32>; LEVELS] = Default::default();
       let mut tile = None;
       let bounds = shapes_bounds(&lv.out[0]);
+      if let Some(b) = bounds {
+        self.grow(b);
+      }
+      let mut print = None;
       if highlighter {
         let start = self.scene.highlighter.len() as u32;
-        for s in lv.out[0].drain(..) {
-          self.scene.bounds = union(self.scene.bounds, s.bounds());
-          self.scene.highlighter.push(s);
-        }
+        self.scene.highlighter.append(&mut lv.out[0]);
         ranges[0] = start..self.scene.highlighter.len() as u32;
       } else if self.tiled {
         let layer = self.ink_layer();
@@ -755,13 +908,13 @@ impl Builder<'_> {
           self.scene.ink.layers[layer].coarse[level].end = range.end;
         }
         if let Some(b) = bounds {
-          self.scene.bounds = union(self.scene.bounds, b);
           let key = block.map(|b| (b, stroke.id));
           let source = TileStroke::new(key, offset, stroke);
+          let of = *print.insert(source.print());
           let (t, range) = self
             .scene
             .ink
-            .add(layer, source, lv.out[0].len() as u32, ranges[1].clone(), b);
+            .add(layer, source, of, lv.out[0].len() as u32, ranges[1].clone(), b);
           tile = Some(t);
           ranges[0] = range;
         }
@@ -780,6 +933,7 @@ impl Builder<'_> {
             ranges,
             tile,
             bounds,
+            print: print.unwrap_or_else(|| stroke_print(stroke, offset, None)),
           },
         );
       }
@@ -895,7 +1049,7 @@ impl Builder<'_> {
 
   /// An image quad; one loaded on demand gets a placeholder after it, shown while the image is missing.
   fn image_quad(&mut self, rect: Rect, info: ImageInfo) {
-    self.scene.bounds = union(self.scene.bounds, rect);
+    self.grow(rect);
     let index = self.scene.images.len();
     self.scene.images.push(ImageQuad {
       rect,
@@ -910,7 +1064,7 @@ impl Builder<'_> {
     });
     self.scene.cmds.push(Cmd::Image(index));
     if info.texture.is_none() {
-      let start: [u32; LEVELS] = std::array::from_fn(|l| self.scene.shapes[l].len() as u32);
+      let start = self.scene.flat.len() as u32;
       let failed = placeholder_shapes(rect);
       failed.iter().for_each(|s| self.shape(*s));
       let mut loading = failed.clone();
@@ -918,7 +1072,7 @@ impl Builder<'_> {
       let n = loading.len();
       loading[n - 2..].fill(bytemuck::Zeroable::zeroed());
       self.scene.images[index].placeholder = Some(ImagePlaceholder {
-        ranges: std::array::from_fn(|l| start[l]..self.scene.shapes[l].len() as u32),
+        range: start..self.scene.flat.len() as u32,
         failed,
         loading,
       });
@@ -989,7 +1143,7 @@ impl Builder<'_> {
   }
 
   /// One line or paragraph of plain text in the default style.
-  fn plain(&mut self, text: &str, size: f32, width: Option<f32>) -> (Buffer, Size) {
+  fn plain(&mut self, text: &str, size: f32, width: Option<f32>) -> (Shaped, Size) {
     self.styled(text, size, width, None, TEXT_COLOR)
   }
 
@@ -1001,7 +1155,19 @@ impl Builder<'_> {
     width: Option<f32>,
     family: Option<&str>,
     color: Color,
-  ) -> (Buffer, Size) {
+  ) -> (Shaped, Size) {
+    let mut key = TextKey::new(1);
+    key
+      .text(text)
+      .number(size)
+      .size(width)
+      .text(family.unwrap_or_default())
+      .color(Some(color));
+    let print = key.print();
+    if let Some(buffer) = self.shaped_before(print, text.len()) {
+      let size = measure(&buffer, size * LINE_HEIGHT);
+      return (Shaped { buffer, print }, size);
+    }
     let family = self.fonts.installed(family);
     let fs = &mut self.fonts.system;
     let mut buffer = Buffer::new(fs, Metrics::new(size, size * LINE_HEIGHT));
@@ -1017,7 +1183,16 @@ impl Builder<'_> {
     buffer.set_text(text, &attrs, Shaping::Advanced, None);
     buffer.shape_until_scroll(fs, false);
     let size = measure(&buffer, size * LINE_HEIGHT);
-    (buffer, size)
+    (Shaped { buffer, print }, size)
+  }
+
+  /// The buffer the block had for the same text, or an empty one once too much of it is new.
+  fn shaped_before(&mut self, print: u64, len: usize) -> Option<Buffer> {
+    if let Some(buffer) = self.pool.take(print) {
+      return Some(buffer);
+    }
+    self.shapes_left = self.shapes_left.and_then(|left| left.checked_sub(len));
+    self.shapes_left.is_none().then(no_text)
   }
 
   /// Lays out a flow of text items at `origin`; returns the size used.
@@ -1033,8 +1208,8 @@ impl Builder<'_> {
         TextItem::Paragraph(p) => {
           let marker = marker_text(p, &mut numbers);
           let size = self.paragraph(p, marker.as_deref(), Point::new(origin.x, y), width);
-          if let (Some(block), Some(t)) = (self.text_block, self.last_paragraph.take()) {
-            self.scene.paragraphs.insert((block, i), t);
+          if let (Some(_), Some(t)) = (self.text_block, self.last_paragraph.take()) {
+            self.part.paragraphs.push((i, t - self.start.texts));
           }
           size
         }
@@ -1075,15 +1250,15 @@ impl Builder<'_> {
       .filter(|s| *s > 0.0)
       .unwrap_or(DEFAULT_FONT_SIZE);
 
+    let print = paragraph_print(p, text_width, first_size);
     let families: Vec<Option<InstalledFont>> = p
       .runs
       .iter()
       .map(|r| self.fonts.installed(r.style.font.as_deref()))
       .collect();
+    let len = p.runs.iter().map(|r| r.text.len()).sum();
+    let old = self.shaped_before(print, len);
     let fs = &mut self.fonts.system;
-    let mut buffer = Buffer::new(fs, Metrics::new(first_size, first_size * LINE_HEIGHT));
-    buffer.set_wrap(Wrap::WordOrGlyph);
-    buffer.set_size(text_width, None);
     let colors: Vec<Color> = p.runs.iter().map(run_color).collect();
     let attrs = |i: usize| {
       let s = &p.runs[i].style;
@@ -1131,8 +1306,14 @@ impl Builder<'_> {
       Alignment::Justify => Align::Justified,
     };
     let default = Attrs::new().color(text_color(TEXT_COLOR));
-    buffer.set_rich_text(spans, &default, Shaping::Advanced, Some(align));
-    buffer.shape_until_scroll(fs, false);
+    let buffer = old.unwrap_or_else(|| {
+      let mut buffer = Buffer::new(fs, Metrics::new(first_size, first_size * LINE_HEIGHT));
+      buffer.set_wrap(Wrap::WordOrGlyph);
+      buffer.set_size(text_width, None);
+      buffer.set_rich_text(spans, &default, Shaping::Advanced, Some(align));
+      buffer.shape_until_scroll(fs, false);
+      buffer
+    });
     let mut size = measure(&buffer, first_size * LINE_HEIGHT);
     if let Some(w) = text_width {
       size.width = w;
@@ -1223,15 +1404,15 @@ impl Builder<'_> {
     }
     if let Some(marker) = marker {
       let (mut mbuf, mut msize) = self.plain(marker, first_size, None);
-      if has_missing_glyph(&mbuf) {
+      if has_missing_glyph(&mbuf.buffer) {
         (mbuf, msize) = self.plain("\u{2022}", first_size, None);
       }
-      let m_baseline = mbuf.layout_runs().next().map_or(first_size, |r| r.line_y);
+      let m_baseline = mbuf.buffer.layout_runs().next().map_or(first_size, |r| r.line_y);
       let mo = Point::new(origin.x + x_marker, origin.y + first_baseline - m_baseline);
       self.text(mbuf, mo, msize);
     }
     self.last_paragraph = Some(self.scene.texts.len());
-    self.text(buffer, text_origin, size);
+    self.text(Shaped { buffer, print }, text_origin, size);
     for (i, text, at) in scripts {
       let fs = &mut self.fonts.system;
       let a = attrs(i);
@@ -1242,7 +1423,8 @@ impl Builder<'_> {
       let own_baseline = b.layout_runs().next().map_or(0.0, |r| r.line_y);
       let s = measure(&b, 0.0);
       self.text(
-        b,
+        // shaped again each time: few and short
+        Shaped { buffer: b, print: 0 },
         Point::new(text_origin.x + at.x, text_origin.y + at.y - own_baseline),
         s,
       );
@@ -1339,6 +1521,100 @@ impl Builder<'_> {
     }
     Size::new(total, y - origin.y)
   }
+}
+
+/// Laid-out text with the fingerprint of what it was shaped from.
+struct Shaped {
+  buffer: Buffer,
+  print: u64,
+}
+
+/// Collects what text is shaped from.
+struct TextKey(Vec<u8>);
+
+impl TextKey {
+  fn new(kind: u8) -> Self {
+    Self(vec![kind])
+  }
+
+  fn text(&mut self, s: &str) -> &mut Self {
+    self.0.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    self.0.extend_from_slice(s.as_bytes());
+    self
+  }
+
+  fn number(&mut self, v: f32) -> &mut Self {
+    self.0.extend_from_slice(&v.to_bits().to_le_bytes());
+    self
+  }
+
+  fn size(&mut self, v: Option<f32>) -> &mut Self {
+    self.0.push(u8::from(v.is_some()));
+    self.number(v.unwrap_or_default())
+  }
+
+  fn color(&mut self, c: Option<Color>) -> &mut Self {
+    self.0.push(u8::from(c.is_some()));
+    self.0.extend(c.map_or([0; 4], |c| [c.r, c.g, c.b, c.a]));
+    self
+  }
+
+  fn flags(&mut self, flags: &[bool]) -> &mut Self {
+    self.0.extend(flags.iter().map(|f| u8::from(*f)));
+    self
+  }
+
+  /// Never 0, which stands for text that is not used again.
+  fn print(&self) -> u64 {
+    print(0, &self.0).max(1)
+  }
+}
+
+/// Of everything the main buffer of `p` is shaped from. A field that is not named here does not compile.
+fn paragraph_print(p: &Paragraph, width: Option<f32>, first_size: f32) -> u64 {
+  let Paragraph {
+    id: _,
+    level: _,
+    list: _,
+    alignment,
+    runs,
+    tags: _,
+  } = p;
+  let mut key = TextKey::new(2);
+  let align = match alignment {
+    Alignment::Left => 0,
+    Alignment::Center => 1,
+    Alignment::Right => 2,
+    Alignment::Justify => 3,
+  };
+  key.0.push(align);
+  key.size(width).number(first_size);
+  for oxnote_core::TextRun { text, style, link } in runs {
+    let oxnote_core::TextStyle {
+      bold,
+      italic,
+      underline,
+      strikethrough,
+      superscript,
+      subscript,
+      font,
+      size,
+      color,
+      highlight: _,
+    } = style;
+    key.text(text).flags(&[
+      *bold,
+      *italic,
+      *underline,
+      *strikethrough,
+      *superscript,
+      *subscript,
+      link.is_some(),
+      font.is_some(),
+    ]);
+    key.text(font.as_deref().unwrap_or_default()).size(*size).color(*color);
+  }
+  key.print()
 }
 
 /// Size of laid-out text: widest line, bottom of the last line (at least one line).
@@ -1510,7 +1786,7 @@ mod tests {
     assert!((baseline(time) - header::DATE_BASELINE).abs() < 1e-3);
     // the time is set apart from the date's end
     assert!((time.origin.x - (date.origin.x + date.size.width + header::TIME_GAP)).abs() < 1e-3);
-    let rule = scene.shapes[0][0].bounds();
+    let rule = scene.flat[0].bounds();
     assert_eq!(
       rule.origin,
       Point::new(header::LEFT - header::RULE_LEAD, header::RULE_Y)
@@ -1543,11 +1819,11 @@ mod tests {
     // no created time: title and rule only, no date line; no title: no header at all
     p.created_ms = None;
     let scene = build(&p, &nb);
-    assert_eq!((scene.texts.len(), scene.shapes[0].len()), (2, 1));
+    assert_eq!((scene.texts.len(), scene.flat.len()), (2, 1));
     assert_eq!(scene.texts[1].buffer.lines[0].text(), "body");
     p.title = "  ".into();
     let scene = build(&p, &nb);
-    assert_eq!((scene.texts.len(), scene.shapes[0].len()), (1, 0));
+    assert_eq!((scene.texts.len(), scene.flat.len()), (1, 0));
   }
 
   #[test]
@@ -1732,13 +2008,14 @@ mod tests {
     assert_eq!(origins[0], Point::new(CELL_PADDING, CELL_PADDING));
     assert_eq!(origins[1], Point::new(50.0 + CELL_PADDING, CELL_PADDING));
     assert!((origins[2].y - (row + CELL_PADDING)).abs() < 0.01);
-    let bg = scene.shapes[0]
+    let bg = scene
+      .flat
       .iter()
       .find(|s| s.color == [1.0, 0.0, 0.0, 1.0])
       .expect("cell background");
     assert_eq!(bg.kind, crate::shape::KIND_BOX);
     // 3 horizontal and 3 vertical rules
-    let rules = scene.shapes[0].iter().filter(|s| s.ra == BORDER_WIDTH * 0.5).count();
+    let rules = scene.flat.iter().filter(|s| s.ra == BORDER_WIDTH * 0.5).count();
     assert_eq!(rules, 6);
     let b = scene.bounds.unwrap();
     assert!(
@@ -1876,6 +2153,7 @@ mod tests {
         ranges: [0..3, 0..1, 0..1, 0..0],
         tile: None,
         bounds: bounds(0),
+        print: stroke_print(&strokes[0], Point::new(7.0, 9.0), None),
       }
     );
     assert_eq!(
@@ -1885,6 +2163,7 @@ mod tests {
         ranges: [0..2, 0..0, 0..0, 0..0],
         tile: None,
         bounds: bounds(1),
+        print: stroke_print(&strokes[1], Point::new(7.0, 9.0), None),
       }
     );
     assert_eq!(
@@ -1894,6 +2173,7 @@ mod tests {
         ranges: [3..4, 1..2, 1..2, 0..0],
         tile: None,
         bounds: bounds(2),
+        print: stroke_print(&strokes[2], Point::new(7.0, 9.0), None),
       }
     );
     assert_eq!(scene.ink_origins[&id], Point::new(7.0, 9.0));
@@ -1939,10 +2219,10 @@ mod tests {
       && inner.bottom() <= outer.bottom()
   }
 
-  /// Coarse levels simplify ink only: the header rule, a table's cell background (reserved before the cell's own ink)
-  /// and borders are in every level, in the same commands and order.
+  /// The header rule, a table's cell background (below the cell's own ink) and borders are apart from the ink, which
+  /// alone is simplified, in the order of the page.
   #[test]
-  fn non_ink_shapes_in_every_level() {
+  fn other_shapes_are_apart_from_ink() {
     let blue = Color::rgb(0, 0, 255);
     let ink = |y: f32| InkContent {
       strokes: (0..3)
@@ -1984,36 +2264,35 @@ mod tests {
     ]);
     p.title = "levels".into();
     let scene = build(&p, &Notebook::new("t"));
-    let is_ink = |s: &Shape| s.color == rgba(blue);
-    let non_ink = |level: usize| -> Vec<Vec<Shape>> {
-      scene
-        .cmds
-        .iter()
-        .filter_map(|c| match c {
-          Cmd::Shapes(r) => Some(r[level].clone()),
-          _ => None,
-        })
-        .map(|r| {
-          scene.shapes[level][r.start as usize..r.end as usize]
-            .iter()
-            .filter(|s| !is_ink(s))
-            .copied()
-            .collect()
-        })
-        .collect()
-    };
-    let full = non_ink(0);
-    // rule; cell background then 2 + 3 borders
-    assert_eq!(full.iter().map(Vec::len).sum::<usize>(), 7, "{full:?}");
-    assert!(full.iter().flatten().any(|s| s.color == [1.0, 0.0, 0.0, 1.0]));
-    for level in 1..LEVELS {
-      assert_eq!(non_ink(level), full, "level {level}");
-      let count = |l: usize| scene.shapes[l].iter().filter(|s| is_ink(s)).count();
+    // rule; cell background; 2 + 3 borders
+    let flat: Vec<_> = scene
+      .cmds
+      .iter()
+      .filter_map(|c| match c {
+        Cmd::Flat(r) => Some(r.len()),
+        _ => None,
+      })
+      .collect();
+    assert_eq!((flat, scene.flat.len()), (vec![1, 1, 5], 7));
+    let kinds: String = scene
+      .cmds
+      .iter()
+      .map(|c| match c {
+        Cmd::Flat(_) => 'f',
+        Cmd::Shapes(_) => 'i',
+        Cmd::Text(_) => 't',
+        _ => '?',
+      })
+      .collect();
+    assert_eq!(kinds, "tfifitfi");
+    assert!(scene.flat.iter().any(|s| s.color == [1.0, 0.0, 0.0, 1.0]));
+    for level in 0..detail::MOTION_LEVEL {
+      let ink = &scene.shapes[level];
+      assert!(ink.iter().all(|s| s.color == rgba(blue)), "level {level}");
       assert!(
-        count(level) * 4 < count(0),
-        "level {level}: {} of {} ink shapes",
-        count(level),
-        count(0)
+        level == 0 || ink.len() * 4 < scene.shapes[0].len(),
+        "level {level}: {}",
+        ink.len()
       );
     }
   }
@@ -2069,17 +2348,20 @@ mod tests {
     for level in 0..LEVELS {
       assert_eq!(scene.runs[level].len(), scene.cmds.len());
       for (cmd, runs) in scene.cmds.iter().zip(&scene.runs[level]) {
-        let Cmd::Shapes(ranges) = cmd else {
-          assert!(runs.is_empty());
-          continue;
+        let (range, shapes) = match cmd {
+          Cmd::Shapes(ranges) => (&ranges[level], &scene.shapes[level]),
+          Cmd::Flat(range) if level == 0 => (range, &scene.flat),
+          _ => {
+            assert!(runs.is_empty());
+            continue;
+          }
         };
         shape_cmds += 1;
-        let range = &ranges[level];
         let mut next = range.start;
         for (r, bounds) in runs {
           assert_eq!(r.start, next, "runs tile the range in order");
           assert!(r.end > r.start && r.end - r.start <= RUN_SHAPES);
-          for s in &scene.shapes[level][r.start as usize..r.end as usize] {
+          for s in &shapes[r.start as usize..r.end as usize] {
             assert!(contains(*bounds, s.bounds()), "run bounds contain every shape");
           }
           next = r.end;

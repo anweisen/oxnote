@@ -51,12 +51,11 @@ const PAGE: Work = Work {
   draws: 50,
   ..NOTHING
 };
-/// The page prepared again because a block changed, shown one frame later. Nothing of the ink is sent again.
-const RELAID: Work = Work {
-  after: 1,
-  prepares: 1,
+/// A block changed: laid out alone and shown in the same frame. The page is not prepared, nor its ink sent.
+const LAID: Work = Work {
   blocks: 1,
   ui_kib: 640,
+  page_kib: 4,
   ..PAGE
 };
 /// As much ink as a frame may expand and send: the budget, to within a stroke.
@@ -66,7 +65,7 @@ const PICTURE: u64 = 12 * 1024 * 1024;
 const TILES: u64 = 8 * 1024 * 1024;
 /// Tiles sent in strips while the view moves.
 const STRIPS: u64 = 1024 * 1024;
-/// Over budget (M19-9): the thread that draws sends all coarse ink of a page whose ink changed since it was prepared.
+/// Over budget (M19-9): the thread that draws sends all coarse ink of a page that is opened at once.
 const ALL_INK_KIB: u64 = 25 * 1024;
 
 /// The most a phase may cost on any page.
@@ -82,15 +81,12 @@ const BUDGETS: &[(&str, Work)] = &[
     "stroke first",
     Work {
       frames: 3,
-      redraws: 2,
       strokes: 1,
       appends: 1,
       log_bytes: 700,
       added: 1,
-      ink_bytes: 64 * 1024,
-      ui_kib: 1024,
-      page_kib: ALL_INK_KIB,
-      ..RELAID
+      ui_kib: 512,
+      ..LAID
     },
   ),
   ("stroke write", Work { frames: 30, ..NOTHING }),
@@ -110,17 +106,14 @@ const BUDGETS: &[(&str, Work)] = &[
     "highlighter first",
     Work {
       frames: 3,
-      redraws: 2,
       patches: 2,
       patch_px: 1_000,
       strokes: 1,
       appends: 1,
       log_bytes: 700,
       added: 1,
-      ui_kib: 1024,
-      // all highlighter ink of the page
-      page_kib: 4 * 1024,
-      ..RELAID
+      ui_kib: 512,
+      ..LAID
     },
   ),
   // only the surroundings of the new ink are drawn again
@@ -216,21 +209,19 @@ const BUDGETS: &[(&str, Work)] = &[
       frames: 1,
       appends: 1,
       log_bytes: 160,
-      // Over budget (M19-9): moving a picture moves its placeholder in the shared shape buffer, resending all coarse ink
-      page_kib: ALL_INK_KIB,
-      ..RELAID
+      ui_kib: 512,
+      ..LAID
     },
   ),
-  ("type click", Work { frames: 1, ..RELAID }),
-  // Over budget (M19-9): each key prepares the whole page
+  // however much is on the page, only the text box
+  ("type click", Work { frames: 1, ..LAID }),
   (
     "type keys",
     Work {
       frames: 3,
       redraws: 3,
-      prepares: 3,
       blocks: 3,
-      ..RELAID
+      ..LAID
     },
   ),
   (
@@ -239,49 +230,34 @@ const BUDGETS: &[(&str, Work)] = &[
       frames: 1,
       appends: 1,
       log_bytes: 200,
-      ui_kib: 768,
-      ..RELAID
+      ui_kib: 896,
+      ..LAID
     },
   ),
-  ("type close", Work { frames: 1, ..RELAID }),
+  ("type close", Work { frames: 1, ..LAID }),
   // the first text after ink was written
-  (
-    "type after ink",
-    Work {
-      frames: 1,
-      ink_bytes: 64 * 1024,
-      page_kib: ALL_INK_KIB,
-      ..RELAID
-    },
-  ),
+  ("type after ink", Work { frames: 1, ..LAID }),
   // 20 strokes at once: one write, one frame
   (
     "undo burst",
     Work {
       frames: 1,
-      redraws: 2,
       strokes: 20,
       appends: 1,
       log_bytes: 1_100,
       added: 1,
-      ink_bytes: 64 * 1024,
-      page_kib: ALL_INK_KIB,
-      ..RELAID
+      ..LAID
     },
   ),
   (
     "redo burst",
     Work {
       frames: 1,
-      redraws: 2,
       strokes: 20,
       appends: 1,
       log_bytes: 3_700,
       added: 1,
-      ink_bytes: 64 * 1024,
-      ui_kib: 896,
-      page_kib: ALL_INK_KIB,
-      ..RELAID
+      ..LAID
     },
   ),
   // the glide after the last notch ends
@@ -370,13 +346,13 @@ const BUDGETS: &[(&str, Work)] = &[
       frames: 1,
       after: 4,
       redraws: 2,
-      blocks: 0,
+      prepares: 1,
       ink_bytes: INK_FRAME,
       pdf_bytes: TILES,
       jobs: 4,
       ui_kib: 5 * 1024,
       page_kib: ALL_INK_KIB,
-      ..RELAID
+      ..PAGE
     },
   ),
 ];
@@ -385,8 +361,8 @@ const BUDGETS: &[(&str, Work)] = &[
 const GROWTH: Work = Work {
   // ids get longer with the log
   log_bytes: 32,
-  // about 1 KiB per block for the list of blocks a prepared page is made from: 0.1 ms for 1,000
-  ui_kib: 896,
+  // the text of the long box is copied when it is edited
+  ui_kib: 512,
   ..NONE
 };
 
@@ -394,7 +370,7 @@ const GROWTH: Work = Work {
 fn budget(kind: Kind, phase: &str) -> Work {
   let found = BUDGETS.iter().find(|b| b.0 == phase);
   let mut b = found.unwrap_or_else(|| panic!("no budget for {phase}")).1;
-  let relaid = b.prepares > 0;
+  let prepared = b.prepares > 0;
   if matches!(kind, Kind::Pdf | Kind::Pictures) {
     // a header and the few strokes of the user
     b.ink_bytes = 0;
@@ -402,7 +378,7 @@ fn budget(kind: Kind, phase: &str) -> Work {
     b.draws = b.draws.min(5);
     // placeholders of pages and pictures
     let (page, ui) = match kind {
-      Kind::Pdf => (800, if relaid { 900 } else { 450 }),
+      Kind::Pdf => (800, if prepared { 900 } else { 450 }),
       _ => (300, 300),
     };
     b.page_kib = b.page_kib.min(page);
@@ -422,8 +398,15 @@ fn budget(kind: Kind, phase: &str) -> Work {
 fn growth(kind: Kind, phase: &str) -> Work {
   let mut g = GROWTH;
   let budget = budget(kind, phase);
-  // placeholders and coarse ink of the whole page, where any may be sent (M19-9)
-  g.page_kib = budget.page_kib;
+  if phase == "type commit" {
+    // and read and written
+    g.ui_kib = 768;
+  }
+  if budget.prepares > 0 {
+    // coarse ink and placeholders of the whole page (M19-9), and about 1 KiB per block for the list of them
+    g.page_kib = budget.page_kib;
+    g.ui_kib = 896;
+  }
   if matches!(kind, Kind::Ink | Kind::Mixed) {
     // A small page keeps all of its ink on the GPU, a large one the tiles in view (`ink_tiles.rs`): it draws whole tiles
     // and loads some as it moves, within the budget of a frame.

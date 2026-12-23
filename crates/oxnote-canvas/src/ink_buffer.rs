@@ -40,6 +40,19 @@ impl InkBuffer {
     }
   }
 
+  /// Holding `shapes`, with room for `room` in all.
+  pub fn roomy(
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    shapes: &[Shape],
+    room: usize,
+    print: u64,
+    extra: wgpu::BufferUsages,
+  ) -> Self {
+    let buffer = Self::empty(device, room.max(shapes.len()) as u32, print, extra);
+    buffer.write_own(queue, 0, shapes);
+    buffer
+  }
+
   /// Whether everything written so far is part of the instances with fingerprint `print`.
   pub fn holds(&self, print: u64) -> bool {
     self.print == Some(print)

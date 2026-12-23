@@ -39,7 +39,10 @@ use crate::trace;
 use crate::tree::{self, Row, RowKind};
 use oxnote_canvas::nav::{FrameClock, LINES_PER_NOTCH, ZOOM_PX, notches_of, whole_notches};
 use oxnote_canvas::schedule::WorkQueue;
-use oxnote_canvas::{ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey, PreparedPage, StrokeChange, View};
+use oxnote_canvas::{
+  BlockChange, ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey, PlacedBlock, PreparedPage, StrokeChange,
+  View,
+};
 
 mod automation;
 
@@ -241,6 +244,8 @@ struct Viewer {
   reset_view: bool,
   /// Stroke changes shown since the last prepare request, replayed onto the page it returns.
   since_prepare: Vec<StrokeEvent>,
+  /// Blocks changed since then: that page has them as they were.
+  changed_since: Vec<BlockId>,
   /// The pen hovers with its side button or eraser end active.
   pen_erases: bool,
   tick_scheduled: bool,
@@ -448,6 +453,7 @@ impl Viewer {
     self.reset_view = true;
     self.nav.stop();
     self.since_prepare.clear();
+    self.changed_since.clear();
     if std::mem::take(&mut self.dragging) {
       self
         .host
@@ -485,6 +491,7 @@ impl Viewer {
     let assets = doc.assets.clone();
     self.requested = self.generation;
     self.since_prepare.clear();
+    self.changed_since.clear();
     let preparer = match &self.preparer {
       Some(p) => p.clone(),
       None => self
@@ -643,6 +650,7 @@ impl Viewer {
         .map(|d| wet_strokes(&mut d.editor))
         .unwrap_or_default();
       let caret = self.doc.as_ref().and_then(|d| d.editor.text_caret());
+      let own = wet.len();
       let mut rects = None;
       self.host.with_canvas(&mut |device, queue, canvas| {
         replay(&events, device, queue, canvas);
@@ -651,11 +659,24 @@ impl Viewer {
         rects = canvas.block_rects().cloned();
         page_bounds = canvas.page_bounds();
       });
-      self.set_page_bounds(page_bounds);
       self.since_prepare = events;
       if let (Some(doc), Some(rects)) = (&mut self.doc, rects) {
         doc.editor.set_block_bounds(rects);
       }
+      let changed = self.changed_since.clone();
+      if !changed.is_empty() {
+        if self.lay_out(&changed) {
+          self.prepare_again();
+          window.request_animation_frame();
+        }
+        self.host.with_canvas(&mut |device, queue, canvas| {
+          wet.truncate(own);
+          wet.extend(caret_stroke(caret.as_ref(), canvas));
+          canvas.set_wet(device, queue, &wet);
+          page_bounds = canvas.page_bounds();
+        });
+      }
+      self.set_page_bounds(page_bounds);
       if std::mem::take(&mut self.reset_view) {
         self.nav.stop();
         self.view.show_start(self.page_bounds);
@@ -817,8 +838,7 @@ impl Viewer {
     });
     if prepare {
       // the PDF cannot be shown: its pages get their preview images back
-      self.generation += 1;
-      self.wanted.store(self.generation, Ordering::Relaxed);
+      self.prepare_again();
     }
     self.redraw = true;
     cx.notify();
@@ -1066,7 +1086,49 @@ impl Viewer {
     self.update_sync();
   }
 
-  /// Hands the editor's changes to the canvas: strokes directly, changed blocks by preparing the page again. A drag
+  /// Has the page prepared again, in the background.
+  fn prepare_again(&mut self) {
+    self.generation += 1;
+    self.wanted.store(self.generation, Ordering::Relaxed);
+  }
+
+  /// Shows blocks as they are now; whether the page has to be prepared again for them.
+  fn lay_out(&mut self, changed: &[BlockId]) -> bool {
+    let Some(doc) = self.doc.as_mut().filter(|_| !changed.is_empty()) else {
+      return false;
+    };
+    let Some(page) = doc.editor.page_id() else { return false };
+    let mut changed = changed.to_vec();
+    self
+      .host
+      .with_canvas(&mut |_, _, canvas| changed.extend(canvas.added_blocks()));
+    let blocks = doc.editor.shown_blocks(&changed);
+    let changes: Vec<_> = blocks
+      .iter()
+      .map(|(id, now)| BlockChange {
+        id: *id,
+        now: now.as_ref().map(|b| PlacedBlock {
+          block: b,
+          origin: b.origin,
+          below: b.below,
+        }),
+      })
+      .collect();
+    let context = doc.editor.page_context();
+    let (mut prepare, mut rects) = (false, Vec::new());
+    self.host.with_canvas(&mut |device, queue, canvas| {
+      prepare = canvas.update_blocks(device, queue, page, &context, &changes);
+      let all = canvas.block_rects();
+      rects = blocks
+        .iter()
+        .map(|(id, _)| (*id, all.and_then(|r| r.get(id)).copied()))
+        .collect();
+    });
+    doc.editor.update_block_bounds(rects);
+    prepare
+  }
+
+  /// Hands the editor's changes to the canvas: strokes and changed blocks directly, the rest by preparing the page again. A drag
   /// lifts the selected strokes at its start and only moves them on the GPU until the drop.
   fn apply_delta(&mut self, cx: &mut Context<Self>) {
     let Some(doc) = &mut self.doc else { return };
@@ -1101,6 +1163,9 @@ impl Viewer {
         canvas.unlift(device, queue, restore);
       }
       replay(&events, device, queue, canvas);
+    });
+    let prepare = delta.reload || self.lay_out(&delta.changed_blocks);
+    self.host.with_canvas(&mut |device, queue, canvas| {
       if let Some(strokes) = &lift {
         canvas.lift(device, queue, strokes);
       }
@@ -1115,10 +1180,9 @@ impl Viewer {
       self.set_page_bounds(bounds);
     }
     self.since_prepare.extend(events);
-    if delta.reload || !delta.changed_blocks.is_empty() {
-      // a new or changed block is laid out by preparing the page again, in the background
-      self.generation += 1;
-      self.wanted.store(self.generation, Ordering::Relaxed);
+    self.changed_since.extend(delta.changed_blocks);
+    if prepare {
+      self.prepare_again();
     }
     self.redraw = true;
     cx.notify();
@@ -1924,6 +1988,7 @@ impl Viewer {
     self.blank = true;
     self.ready = None;
     self.since_prepare.clear();
+    self.changed_since.clear();
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
     self.host.with_canvas(&mut |device, queue, canvas| {
@@ -2798,6 +2863,7 @@ pub fn run(mut opts: Options) {
               dragging: false,
               reset_view: false,
               since_prepare: Vec::new(),
+              changed_since: Vec::new(),
               pen_erases: false,
               tick_scheduled: false,
               rest: RestTimer::new(Instant::now()),

@@ -6,8 +6,10 @@ use crate::detail::LEVELS;
 /// Of one build of a page, made while it is prepared.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prints {
-  /// `Scene::shapes`, every level, with where the placeholders of pictures are in them.
+  /// `Scene::shapes`, every level.
   pub shapes: [u64; LEVELS],
+  /// `Scene::flat`, and where the placeholders of pictures are in it.
+  pub flat: u64,
   pub placeholders: u64,
   pub highlighter: u64,
 }

@@ -277,7 +277,7 @@ over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
 
 ### M19-9 Whole-page prepare and coarse ink upload on non-text and first-stroke edits
 
-Status: open (found by M19-6, 2026-12-23).
+Status: in progress (found by M19-6, 2026-12-23): blocks alone done, opening a page open.
 
 Two classes of edits remain over the ideal M19 budget on large ink and mixed pages (recorded with `Over budget (M19-9)`
 in `crates/oxnote-canvas/tests/budgets.rs`):
@@ -301,3 +301,35 @@ Expected: a key lays out only its text block and shows in the next frame on both
 incrementally or separated from non-ink placeholders (and page-switch uploads staged/chunked). Verify by tightening
 `ALL_INK_KIB` and `type keys` in `crates/oxnote-canvas/tests/budgets.rs`, the text rows of the two host tables, and by
 the `prepare` column of `bench -- --matrix --against`.
+
+**Design (2026-12-23).** Three ways were weighed:
+
+- *Buffers of its own for each block.* Simple to replace, but a page of a thousand small blocks becomes a thousand buffers
+  and as many draws in every frame: scrolling gets slower.
+- *The edited box as an overlay on top of the page*, like strokes in progress. Cheap, but wrong wherever ink, a picture
+  or another box lies above it.
+- **Parts in shared buffers (chosen).** `Scene::parts` lists what each block has in the shared draw lists. A changed
+  block is laid out alone and takes the place of its part, so the order on the page and the draws of a frame stay as
+  they are. The cost is the block's own layout plus shifting a few indices.
+
+What follows from it:
+
+- Shapes that are not ink (rules, highlights, borders, placeholders) have a buffer of their own, the same for every level
+  of detail. An edit writes only the shapes of its block, and the buffers of coarse ink change only with ink.
+- `Canvas::update_blocks` replaces blocks that hold no ink, takes in new ink blocks and drops deleted ones. Paragraphs
+  that did not change keep their shaped text. Strokes written since the page was prepared stay in the overlay as long as
+  nothing above their block touches them.
+- The whole page is prepared again, in the background, only for what an edit of one block cannot show exactly: ink that
+  moves with its block or returns below other ink, content above strokes of the overlay, PDF pages, a picture of unknown
+  size, very long text to shape at once.
+- A prepared page that arrives after later edits gets them again, as strokes already did.
+- An erased stroke that comes back unchanged goes back into its place in the page's buffers, at every level of detail.
+- What another device changed is told block by block too (`editor/news.rs`), as long as it is no ink and at most 16 blocks.
+
+**Part 1, blocks alone (2026-12-23).** Done. One key on the large ink page (Intel iGPU, 20,000 strokes) is one frame of
+3.5 ms from input to picture; before, 6.2 ms and a prepare of 250 ms. In the browser (800 long strokes, SwiftShader) the
+longest call of a key went from 81 to 5 ms, of the first stroke of a layer from 90 to 3 ms, of an undo from 68 to 6 ms.
+No single-block action of the budgets prepares the page or sends ink any more. `bench --against` calls `type click`,
+`close` and `after ink` slower by their p50: before, they were a frame that showed nothing new and one that showed the
+text, and the p50 is the first of the two. Open: opening a page (part 2 its upload, part 3 the web's prepare).
+

@@ -1313,15 +1313,10 @@ fn host_actions(c: &mut Client, index: usize, coarse_kib: u64) -> Vec<(String, C
     });
   }
 
-  // each text is one more prepare; none of the page's ink is sent for it
-  let relaid = Cost {
-    prepares: 2,
-    ..drawn(6, 4)
-  };
-  let typed = run(c, "type", relaid, &mut |c| {
+  // only the text box is laid out
+  let typed = run(c, "type", drawn(6, 4), &mut |c| {
     c.ok(json!({"cmd": "type", "x": 420.0, "y": 140.0, "text": "budget"}));
   });
-  assert!(typed.prepares > 0, "the text was laid out: {typed:?}");
   assert!(typed.redraws > 0, "the text was shown: {typed:?}");
 
   // a stroke held still snaps by a timer, on a slow machine only at the lift
@@ -1381,16 +1376,7 @@ fn host_actions(c: &mut Client, index: usize, coarse_kib: u64) -> Vec<(String, C
       one_by_one(c, moves(4, &|i| moved(2.0 * i + 1.0)))
     });
     assert!(drag.frames > 0, "{name} was dragged: {drag:?}");
-    let drop = match name {
-      "picture" => Cost {
-        prepares: 1,
-        // over budget (M19-9): its placeholder lies among the ink
-        geometry_kib: coarse_kib,
-        ..drawn(3, 3)
-      },
-      _ => drawn(2, 1),
-    };
-    let dropped = run(c, &format!("drop {name}"), drop, &mut |c| {
+    let dropped = run(c, &format!("drop {name}"), drawn(2, 1), &mut |c| {
       c.ok(pen("up", &[]));
     });
     assert!(dropped.redraws > 0, "{name} was dropped elsewhere: {dropped:?}");

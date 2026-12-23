@@ -129,12 +129,12 @@ async function hostBudgets(page, check, cdp) {
     }
 
     await tool("text");
-    // each key prepares the page on the only thread (M19-9), but sends none of its ink
-    await run("text click", { frames: 20, redraws: 3, prepares: 1, geometry: coarse }, { prepares: 1 }, async () =>
+    // each key lays out only the text box; what is sent of it is the frame around an empty one
+    await run("text click", { frames: 20, redraws: 3, geometry: 1024 }, { redraws: 1 }, async () =>
       page.mouse.click(...(await at(60, 330))),
     );
     // once more when the text is written, with a frame every 100 ms until then
-    await run("text keys", { frames: 20, redraws: 5, prepares: 4 }, { prepares: 1, redraws: 1 }, () =>
+    await run("text keys", { frames: 20, redraws: 5, geometry: 1024 }, { redraws: 1 }, () =>
       page.keyboard.type("box"),
     );
     await page.keyboard.press("Escape");
@@ -167,9 +167,9 @@ async function hostBudgets(page, check, cdp) {
       await page.mouse.move(cx + 6, cy + 4);
       const drag = Array.from({ length: 8 }, (_, i) => [cx + 10 + i * 4, cy + 6 + i * 2]);
       await run(`drag ${name}`, { frames: 8 }, { frames: 1 }, () => move(drag));
-      // over budget (M19-9): the placeholder of a picture lies among the ink
-      const relaid = name === "picture" ? { prepares: 1, geometry: coarse } : {};
-      await run(`drop ${name}`, { frames: 2, redraws: 2, ...relaid }, { redraws: 1 }, () => page.mouse.up());
+      // a picture has a placeholder to move
+      const geometry = name === "picture" ? 4096 : 0;
+      await run(`drop ${name}`, { frames: 2, redraws: 2, geometry }, { redraws: 1 }, () => page.mouse.up());
       await page.keyboard.press("Control+z");
     }
 

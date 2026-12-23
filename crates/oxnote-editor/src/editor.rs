@@ -20,9 +20,12 @@ use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 
 mod batch;
 mod highlight;
+mod news;
 mod pdf;
+mod shown;
 pub use batch::UndoBatch;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
+pub use shown::{Context, ShownBlock};
 
 /// Points per pixel at 96 dpi: a screen pixel at zoom 1, and the size an inserted image gets before it is scaled to
 /// fit.
@@ -454,7 +457,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     };
     let (written, applied) = s.apply_prepared_edits(ops, cuts, self.now);
     let n = s.take_news();
-    self.take_in(n);
+    self.take_in(n, None);
     (written, applied.map_err(Into::into))
   }
 
@@ -603,13 +606,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// A block as it is now (with unwritten text).
   pub fn block(&self, id: BlockId) -> Option<Block> {
     if let Some(t) = self.text.as_ref().filter(|t| t.block == id) {
-      let mut b = match self.any_block(id) {
-        Some(s) => s.into_owned().block,
-        None => Block::new(t.position, BlockContent::Text(TextContent::default())),
-      };
-      b.id = id;
-      b.content = BlockContent::Text(t.content.clone());
-      return Some(b);
+      // the text it had is not copied
+      let written = self.any_block(id);
+      let (position, size, anchor) = written.map_or((t.position, None, None), |s| {
+        let b = &s.block;
+        (b.position, b.size, b.anchor)
+      });
+      return Some(Block {
+        id,
+        position,
+        size,
+        anchor,
+        content: BlockContent::Text(t.content.clone()),
+      });
     }
     self.any_block(id).map(|b| b.into_owned().block)
   }
@@ -713,7 +722,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Read what other devices wrote; returns the number of new operations, also of those the store read by itself since
-  /// the last call. The page is reloaded, and a text box or selection whose block disappeared is dropped. The open text
+  /// the last call. The page is reloaded or the changed blocks are, and a text box or selection whose block disappeared is dropped. The open text
   /// box writes its pending edits first and then shows the merged text, so typing on never overwrites what other
   /// devices wrote. While they cannot be written (edits are paused, [`Store::writable`]) they stay in the box, on top
   /// of what others wrote, until a refresh ends the pause.
@@ -731,11 +740,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn read_logs(&mut self) -> Result<(), EditorError> {
+    let before = self.before_news();
     if let Source::Store(s) = &mut self.source {
       let read = s.refresh();
       let n = read.as_ref().map_or_else(|_| 0, |n| *n) + s.take_news();
       self.settle_failed_steps();
-      self.take_in(n);
+      self.take_in(n, before);
       read?;
     }
     Ok(())
@@ -749,20 +759,23 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let ready = s.prepare_edit();
     let n = s.take_news();
     self.settle_failed_steps();
-    self.take_in(n);
+    self.take_in(n, None);
     Ok(ready?)
   }
 
   /// The store read `n` operations: the page, the open text box and the selection follow, and the next
-  /// [`Editor::refresh`] tells the host.
-  fn take_in(&mut self, n: usize) {
+  /// [`Editor::refresh`] tells the host. With `before` the delta has the changed blocks if they are few.
+  fn take_in(&mut self, n: usize, before: Option<news::Before>) {
     if n == 0 {
       return;
     }
     self.news += n;
     self.reads += 1;
     self.invalidate(true);
-    self.delta.reload = true;
+    match before.and_then(|b| self.changed_since(&b)) {
+      Some(changed) => self.delta.changed_blocks.extend(changed),
+      None => self.delta.reload = true,
+    }
     // while the box is being written, that merges it; if its page cannot be loaded, its next write does or fails
     if !self.writing_text {
       let _ = self.merge_text();

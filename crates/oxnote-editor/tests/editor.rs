@@ -1082,6 +1082,96 @@ fn two_devices_with_a_box() -> (Editor<MemoryStorage>, Editor<MemoryStorage>, Bl
   (a, b, block)
 }
 
+/// What the page has, block by block.
+fn assert_shown_like_the_page(ed: &mut Editor<MemoryStorage>) {
+  let page = ed.page().unwrap();
+  let mut ids: Vec<_> = page.blocks.iter().map(|b| b.id).collect();
+  let gone = BlockId::new();
+  ids.push(gone);
+  let shown = ed.shown_blocks(&[&ids[..], &ids[..]].concat());
+  assert_eq!(shown.len(), ids.len(), "each once");
+  let mut below = None;
+  for ((id, shown), block) in shown.iter().zip(&page.blocks) {
+    let shown = shown.as_ref().unwrap();
+    assert_eq!((*id, &**shown, shown.below), (block.id, block, below));
+    assert_eq!(shown.origin, block.position, "nothing is anchored here");
+    below = Some(block.id);
+  }
+  assert!(shown[page.blocks.len()].1.is_none());
+}
+
+#[test]
+fn blocks_are_shown_one_by_one_as_the_page_has_them() {
+  let mut ed = editor();
+  draw(&mut ed, &[(0.0, 0.0), (10.0, 0.0)]);
+  ed.set_tool(Tool::Text).unwrap();
+  ed.text_click(Point::new(200.0, 10.0)).unwrap();
+  assert_shown_like_the_page(&mut ed);
+  ed.text_insert("not written").unwrap();
+  assert_shown_like_the_page(&mut ed);
+  ed.text_blur().unwrap();
+  ed.text_click(Point::new(10.0, 100.0)).unwrap();
+  ed.text_insert("on top").unwrap();
+  ed.text_blur().unwrap();
+  // an older box, edited
+  ed.text_click(Point::new(202.0, 12.0)).unwrap();
+  ed.text_insert("changed ").unwrap();
+  assert_shown_like_the_page(&mut ed);
+  let (mut rng, mut now) = (Rng(7), 0);
+  for _ in 0..60 {
+    random_edit(&mut ed, &mut rng, &mut now);
+    assert_shown_like_the_page(&mut ed);
+  }
+}
+
+#[test]
+fn a_box_changed_remotely_is_the_only_block_to_show_again() {
+  let (mut a, mut b, block) = two_devices_with_a_box();
+  draw(&mut a, &[(0.0, 200.0), (10.0, 200.0)]);
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_insert(" more").unwrap();
+  b.text_click(Point::new(300.0, 300.0)).unwrap();
+  b.text_insert("new").unwrap();
+  b.text_blur().unwrap();
+  let new = b.page().unwrap().blocks.last().unwrap().id;
+  a.take_delta();
+  sync(b.store().unwrap(), &mut a);
+  let mut delta = a.take_delta();
+  assert!(!delta.reload && delta.added_strokes.is_empty());
+  delta.changed_blocks.sort();
+  let mut both = vec![block, new];
+  both.sort();
+  assert_eq!(delta.changed_blocks, both);
+  // gone
+  b.select(vec![Item::Block(new)]);
+  b.delete_selection().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  let delta = a.take_delta();
+  assert_eq!((delta.reload, delta.changed_blocks), (false, vec![new]));
+  // ink is not told apart by strokes
+  b.set_tool(Tool::Pen).unwrap();
+  draw(&mut b, &[(0.0, 300.0), (10.0, 300.0)]);
+  sync(b.store().unwrap(), &mut a);
+  assert!(a.take_delta().reload);
+}
+
+#[test]
+fn a_page_with_another_background_is_shown_again() {
+  let (mut a, b, _) = two_devices_with_a_box();
+  let mut other = Store::open(b.store().unwrap().storage().clone(), Uuid::from_u128(0xcccc)).unwrap();
+  let page = a.page_id().unwrap();
+  let background = Some(oxnote_core::PageBackground {
+    color: Some(oxnote_core::Color::BLACK),
+    ..Default::default()
+  });
+  other
+    .apply(vec![Op::SetPageBackground { page, background }], 5)
+    .unwrap();
+  a.take_delta();
+  sync(&other, &mut a);
+  assert!(a.take_delta().reload);
+}
+
 fn block_text(ed: &Editor<MemoryStorage>, block: BlockId) -> String {
   match &ed.block(block).unwrap().content {
     BlockContent::Text(t) => t.plain_text(),

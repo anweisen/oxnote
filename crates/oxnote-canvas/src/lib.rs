@@ -4,6 +4,7 @@
 //! [`Canvas::set_page`]; [`Canvas::render`] only updates the view transform and text glyphs.
 
 mod background;
+mod blocks;
 pub mod detail;
 mod fonts;
 mod gpu_timer;
@@ -13,6 +14,7 @@ mod ink_buffer;
 pub mod ink_tiles;
 pub mod nav;
 mod owners;
+mod parts;
 pub mod pdf;
 mod preview;
 mod print;
@@ -30,10 +32,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PdfPageContent, Point, Rect,
-  Size, Stroke, StrokeId, TextItem,
+  AssetId, AssetSource, Block, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PdfPageContent, Point,
+  Rect, Size, Stroke, StrokeId, TextItem,
 };
 
+pub use blocks::{BlockChange, PlacedBlock};
 pub use gpu_timer::GpuTimer;
 pub use header::{HeaderDate, HeaderDateFormat, format_header_date};
 pub use images::{
@@ -207,6 +210,7 @@ struct Added {
   highlighter: bool,
   /// Lifted: drawn by the lifted overlay instead.
   hidden: bool,
+  bounds: Option<Rect>,
   shapes: Vec<Shape>,
 }
 
@@ -321,7 +325,7 @@ impl Canvas {
     }
     self.plan = None;
     self.prepares += 1;
-    self.renderer.upload(device, &prepared.scene, prepared.decoded);
+    self.renderer.upload(device, queue, &prepared.scene, prepared.decoded);
     // pages with few images are complete at once; heavier ones continue in the next frames, visible images first
     self
       .renderer
@@ -478,41 +482,77 @@ impl Canvas {
       .filter_map(|(i, a)| Some((a.as_ref()?.key, i)))
       .collect();
     let mut hidden = Vec::new();
+    let mut restored = Vec::new();
     let mut upload = false;
+    let mut parts: HashMap<BlockId, Option<usize>> = HashMap::new();
+    let mut part_of = |scene: &Scene, b: BlockId| *parts.entry(b).or_insert_with(|| scene.part_of(b));
     for change in changes {
       let key = match change {
         StrokeChange::Remove(key) => key,
         StrokeChange::Add(block, _, stroke) => (block, stroke.id),
       };
+      let mut gone = None;
       if let Some(shapes) = scene.strokes.remove(&key) {
-        hidden.push(shapes);
+        gone = shapes.bounds;
+        hidden.push(shapes.clone());
         scene.hidden_strokes.insert(key);
+        scene.erased.insert(key, shapes);
       }
-      if let Some(i) = index.remove(&key) {
-        added[i] = None;
+      if let Some(a) = index.remove(&key).and_then(|i| added[i].take()) {
+        gone = render::union(gone, a.bounds);
         upload = true;
+      }
+      if let (Some(b), Some(p)) = (gone, part_of(scene, key.0)) {
+        let part = &mut scene.parts[p];
+        part.shrunk |= part.bounds.touched_by(b);
       }
       let StrokeChange::Add(block, origin, stroke) = change else {
         continue;
       };
       scene.ink_origins.entry(block).or_insert(origin);
+      let as_it_was = |s: &&StrokeShapes| !self.lifted.contains(&key) && s.is_of(stroke, origin);
+      if let Some(shapes) = scene.erased.get(&key).filter(as_it_was).cloned() {
+        scene.erased.remove(&key);
+        let part = part_of(scene, block);
+        if let (Some(b), Some(p)) = (shapes.bounds, part) {
+          scene.parts[p].bounds.add(b);
+        }
+        shapes.bounds.into_iter().for_each(|b| scene.edges.add(b));
+        scene.hidden_strokes.remove(&key);
+        scene.strokes.insert(key, shapes);
+        restored.push((key, origin, stroke));
+        continue;
+      }
       let mut shapes = Vec::new();
       shape::expand_stroke(stroke, origin, &mut shapes);
-      for s in &shapes {
-        let b = s.bounds();
-        scene.bounds = Some(scene.bounds.map_or(b, |r| r.union(&b)));
+      let bounds = scene::shapes_bounds(&shapes);
+      if let Some(b) = bounds {
+        scene.edges.add(b);
+        if let Some(p) = part_of(scene, block) {
+          scene.parts[p].bounds.add(b);
+        }
       }
       index.insert(key, added.len());
       added.push(Some(Added {
         key,
         highlighter: stroke.tool == InkTool::Highlighter,
         hidden: self.lifted.contains(&key),
+        bounds,
         shapes,
       }));
       upload = true;
     }
+    scene.bounds = scene.edges.rect();
     self.added = added.into_iter().flatten().collect();
     self.renderer.hide(queue, &hidden, None);
+    let mut levels = StrokeLevels::default();
+    levels.motion_tolerance = scene.motion_tolerance;
+    let restored = restored.into_iter().filter_map(|(key, origin, stroke)| {
+      let shapes = scene.strokes.get(&key)?.clone();
+      levels.expand(stroke, origin, true);
+      Some((shapes, levels.out.clone()))
+    });
+    self.renderer.restore(queue, &restored.collect::<Vec<_>>());
     if upload {
       self.upload_added(device, queue, None);
     }
@@ -1318,6 +1358,15 @@ struct Prep {
   async_images: bool,
 }
 
+impl Prep {
+  /// The largest side to decode a picture at that is shown with its longest side at `side` points.
+  fn cap(&self, side: Option<f32>) -> u32 {
+    side.map_or(self.max_side, |s| {
+      ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, self.max_side)
+    })
+  }
+}
+
 fn prepare(
   fonts: &mut Fonts,
   prep: Prep,
@@ -1344,11 +1393,7 @@ fn prepare(
       None => shown.push((id, side)),
     }
   }
-  let cap = |side: Option<f32>| {
-    side.map_or(prep.max_side, |s| {
-      ((s * DECODE_PX_PER_PT).ceil() as u32).clamp(1, prep.max_side)
-    })
-  };
+  let mut missing: HashSet<AssetId> = shown.iter().map(|(a, _)| *a).collect();
   let mut infos = HashMap::new();
   let mut decoded = Vec::new();
   if prep.async_images {
@@ -1372,7 +1417,7 @@ fn prepare(
         texture: None,
         asset: id,
         hash: asset.hash,
-        max_side: cap(side),
+        max_side: prep.cap(side),
         size_px,
         pending_size: side.is_none() && size_px.is_none(),
       };
@@ -1387,7 +1432,7 @@ fn prepare(
       let Some(asset) = context.asset(id) else { continue };
       let key = ImageKey {
         hash: asset.hash,
-        max_side: cap(side),
+        max_side: prep.cap(side),
       };
       if !found.contains_key(&key) && !source_keys.contains(&key) {
         match cache.get(&key) {
@@ -1425,7 +1470,9 @@ fn prepare(
       decoded.push(d.clone());
     }
   }
-  let scene = Scene::build(page, context, fonts, &infos, prep.header_date, prep.ink_tile_threshold);
+  let mut scene = Scene::build(page, context, fonts, &infos, prep.header_date, prep.ink_tile_threshold);
+  missing.retain(|a| !infos.contains_key(a));
+  (scene.image_infos, scene.images_missing) = (infos, missing);
   PreparedPage {
     scene,
     decoded,
@@ -1476,37 +1523,41 @@ fn decode_all(sources: &[(AssetId, Cow<'_, [u8]>, u32)], srgb: bool) -> Vec<Opti
   out
 }
 
-/// Every asset of a page that is drawn as an image: image blocks, inline images, PDF page previews.
 /// Every image asset of a page with the longest side it is shown at in points, if known: the image's or the block's
 /// size, inline images at most the wrap width of their text block (as the scene lays them out).
 fn image_assets(page: &Page, keep_preview: &dyn Fn(&PdfPageContent) -> bool) -> Vec<(AssetId, Option<f32>)> {
+  let mut out = Vec::new();
+  for block in &page.blocks {
+    block_images(block, keep_preview, &mut out);
+  }
+  out
+}
+
+/// As [`image_assets`], of one block: image blocks, inline images, PDF page previews.
+fn block_images(block: &Block, keep_preview: &dyn Fn(&PdfPageContent) -> bool, out: &mut Vec<(AssetId, Option<f32>)>) {
   let longest = |s: Option<Size>| {
     s.filter(|s| s.width > 0.0 && s.height > 0.0)
       .map(|s| s.width.max(s.height))
   };
-  let mut out = Vec::new();
-  for block in &page.blocks {
-    match &block.content {
-      BlockContent::Image(i) => out.extend(i.asset.map(|a| (a, longest(i.size.or(block.size))))),
-      BlockContent::PdfPage(p) if keep_preview(p) => out.extend(p.preview.map(|a| (a, longest(p.size.or(block.size))))),
-      BlockContent::Text(t) => {
-        let wrap = block.size.map(|s| s.width).filter(|w| *w > 0.0);
-        t.walk(&mut |item| {
-          if let TextItem::Image(i) = item
-            && let Some(a) = i.asset
-          {
-            let side = match (i.size.filter(|s| s.width > 0.0 && s.height > 0.0), wrap) {
-              (Some(s), Some(w)) if s.width > w => Some(w.max(s.height * w / s.width)),
-              (s, _) => longest(s),
-            };
-            out.push((a, side));
-          }
-        })
-      }
-      BlockContent::Ink(_) | BlockContent::File(_) | BlockContent::PdfPage(_) => {}
+  match &block.content {
+    BlockContent::Image(i) => out.extend(i.asset.map(|a| (a, longest(i.size.or(block.size))))),
+    BlockContent::PdfPage(p) if keep_preview(p) => out.extend(p.preview.map(|a| (a, longest(p.size.or(block.size))))),
+    BlockContent::Text(t) => {
+      let wrap = block.size.map(|s| s.width).filter(|w| *w > 0.0);
+      t.walk(&mut |item| {
+        if let TextItem::Image(i) = item
+          && let Some(a) = i.asset
+        {
+          let side = match (i.size.filter(|s| s.width > 0.0 && s.height > 0.0), wrap) {
+            (Some(s), Some(w)) if s.width > w => Some(w.max(s.height * w / s.width)),
+            (s, _) => longest(s),
+          };
+          out.push((a, side));
+        }
+      })
     }
+    BlockContent::Ink(_) | BlockContent::File(_) | BlockContent::PdfPage(_) => {}
   }
-  out
 }
 
 /// Offscreen helper for tests and headless hosts: renders `view` and returns tightly packed RGBA8 rows

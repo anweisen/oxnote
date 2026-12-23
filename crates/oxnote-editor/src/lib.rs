@@ -17,8 +17,8 @@ mod textbox;
 mod textline;
 
 pub use editor::{
-  Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted, PdfReplacePlan, Tool,
-  UndoBatch,
+  Context, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted, PdfReplacePlan,
+  ShownBlock, Tool, UndoBatch,
 };
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
 pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand};

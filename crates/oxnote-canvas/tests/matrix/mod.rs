@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use oxnote_canvas::schedule::WorkQueue;
 use oxnote_canvas::{
-  Canvas, CanvasOptions, Decoded, ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey, PdfTileRequest,
-  PreparedPage, Preview, StrokeChange, View,
+  BlockChange, Canvas, CanvasOptions, Decoded, ImageKey, ImageRequest, Navigator, PagePreparer, PdfTileKey,
+  PdfTileRequest, PlacedBlock, PreparedPage, Preview, StrokeChange, View,
 };
 use oxnote_core::{BlockId, Color, InkPoint, InkTool, PageResources, Point, Stroke, StrokeId};
 use oxnote_editor::{Editor, EditorError, Item, PageSnapshot, PointerKind, Sample, Tool};
@@ -155,6 +155,7 @@ pub struct App {
   /// Taken by the thread that draws, prepared by another.
   snapshot: Option<(PageSnapshot, PageResources)>,
   since_prepare: Vec<Event>,
+  changed_since: Vec<BlockId>,
   ready: Option<PreparedPage>,
   tiles: WorkQueue<PdfTileKey, PdfTileRequest>,
   images: WorkQueue<ImageKey, ImageRequest>,
@@ -234,6 +235,7 @@ impl App {
       wanted: false,
       snapshot: None,
       since_prepare: Vec::new(),
+      changed_since: Vec::new(),
       ready: None,
       tiles: WorkQueue::default(),
       images: WorkQueue::default(),
@@ -322,6 +324,7 @@ impl App {
       };
       self.snapshot = self.editor.page_snapshot().map(|s| (s, resources));
       self.since_prepare.clear();
+      self.changed_since.clear();
     }
     let (renders, patches, px) = self.drawn();
     let added = self.canvas.added_uploads();
@@ -421,6 +424,8 @@ impl App {
     if let Some(rects) = self.canvas.block_rects().cloned() {
       self.editor.set_block_bounds(rects);
     }
+    let changed = self.changed_since.clone();
+    self.lay_out(&changed);
     self.show_wet();
     self.nav.set_content(self.canvas.page_bounds());
   }
@@ -431,6 +436,37 @@ impl App {
       Event::Add(block, origin, stroke) => StrokeChange::Add(*block, *origin, stroke),
     });
     self.canvas.update_strokes(&self.device, &self.queue, changes);
+  }
+
+  /// Shows blocks as they are now, or has the page prepared again.
+  fn lay_out(&mut self, changed: &[BlockId]) {
+    let Some(page) = self.editor.page_id().filter(|_| !changed.is_empty()) else {
+      return;
+    };
+    let sent = self.canvas.geometry_bytes();
+    let changed = [changed, &self.canvas.added_blocks()].concat();
+    let blocks = self.editor.shown_blocks(&changed);
+    let changes: Vec<_> = blocks
+      .iter()
+      .map(|(id, now)| BlockChange {
+        id: *id,
+        now: now.as_ref().map(|b| PlacedBlock {
+          block: b,
+          origin: b.origin,
+          below: b.below,
+        }),
+      })
+      .collect();
+    let context = self.editor.page_context();
+    self.wanted |= self
+      .canvas
+      .update_blocks(&self.device, &self.queue, page, &context, &changes);
+    let rects = self.canvas.block_rects();
+    let rects = blocks
+      .iter()
+      .map(|(id, _)| (*id, rects.and_then(|r| r.get(id)).copied()));
+    self.editor.update_block_bounds(rects.collect::<Vec<_>>());
+    self.work.page_kib = self.work.page_kib.max((self.canvas.geometry_bytes() - sent) / 1024);
   }
 
   pub fn edit(&mut self, f: impl FnOnce(&mut Editor<CountingStorage>) -> Result<(), EditorError>) {
@@ -455,6 +491,9 @@ impl App {
     let added = delta.added_strokes.into_iter().map(|(b, at, s)| Event::Add(b, at, s));
     let events: Vec<_> = removed.chain(added).collect();
     self.replay(&events);
+    if !delta.reload {
+      self.lay_out(&delta.changed_blocks);
+    }
     if let Some(strokes) = &lift {
       self.canvas.lift(&self.device, &self.queue, strokes);
     }
@@ -464,7 +503,8 @@ impl App {
     self.show_wet();
     self.nav.set_content(self.canvas.page_bounds());
     self.since_prepare.extend(events);
-    self.wanted |= delta.reload || !delta.changed_blocks.is_empty();
+    self.changed_since.extend(delta.changed_blocks);
+    self.wanted |= delta.reload;
     self.redraw = true;
   }
 

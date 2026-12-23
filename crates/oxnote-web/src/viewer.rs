@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
 use oxnote_canvas::schedule::WorkQueue;
-use oxnote_canvas::{Canvas, HeaderDate, PdfTileKey, PdfTileRequest, Preview, StrokeChange, TipPace, View};
-use oxnote_core::{AssetId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
+use oxnote_canvas::{
+  BlockChange, Canvas, HeaderDate, PdfTileKey, PdfTileRequest, PlacedBlock, Preview, StrokeChange, TipPace, View,
+};
+use oxnote_core::{AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
 use oxnote_editor::settings::response_name;
 use oxnote_editor::{
@@ -1440,8 +1442,41 @@ impl Viewer {
     }
   }
 
-  /// Runs an editor command and shows what changed: strokes directly on the canvas, changed blocks by preparing the
-  /// page again (synchronous here: the browser has one thread for us). A drag lifts the selected strokes at its
+  /// Shows blocks as they are now; whether the page has to be prepared again for them.
+  fn lay_out(&mut self, changed: &[BlockId]) -> bool {
+    let Some(opened) = self.opened.as_mut().filter(|_| !changed.is_empty()) else {
+      return false;
+    };
+    let Some(page) = opened.editor.page_id() else {
+      return false;
+    };
+    let changed = [changed, &self.canvas.added_blocks()].concat();
+    let blocks = opened.editor.shown_blocks(&changed);
+    let changes: Vec<_> = blocks
+      .iter()
+      .map(|(id, now)| BlockChange {
+        id: *id,
+        now: now.as_ref().map(|b| PlacedBlock {
+          block: b,
+          origin: b.origin,
+          below: b.below,
+        }),
+      })
+      .collect();
+    let context = opened.editor.page_context();
+    let prepare = self
+      .canvas
+      .update_blocks(&self.device, &self.queue, page, &context, &changes);
+    let rects = self.canvas.block_rects();
+    let rect = |id: &BlockId| rects.and_then(|r| r.get(id)).copied();
+    opened
+      .editor
+      .update_block_bounds(blocks.iter().map(|(id, _)| (*id, rect(id))));
+    prepare
+  }
+
+  /// Runs an editor command and shows what changed: strokes and changed blocks directly on the canvas, the rest by
+  /// preparing the page again (synchronous here: the browser has one thread for us). A drag lifts the selected strokes at its
   /// start and only moves them on the GPU until the drop.
   fn edit(&mut self, f: impl FnOnce(&mut Editor<PageStorage>) -> Result<(), EditorError>) {
     self.run_editor_no_delta(f);
@@ -1464,7 +1499,7 @@ impl Viewer {
       self.canvas.unlift(&self.device, &self.queue, restore);
     }
     self.dragging = drag.is_some();
-    if delta.reload || !delta.changed_blocks.is_empty() {
+    if delta.reload {
       self.prepare();
     } else {
       let removed = delta.removed_strokes.iter().map(|k| StrokeChange::Remove(*k));
@@ -1475,6 +1510,9 @@ impl Viewer {
       self
         .canvas
         .update_strokes(&self.device, &self.queue, removed.chain(added));
+      if self.lay_out(&delta.changed_blocks) {
+        self.prepare();
+      }
       // added strokes grow the content, and with it how far the page scrolls
       self.set_bounds();
     }

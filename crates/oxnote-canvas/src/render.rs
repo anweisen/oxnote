@@ -16,6 +16,7 @@ use crate::images::{Decoded, ImageKey};
 use crate::ink_buffer::InkBuffer;
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
+use crate::parts::{FLAT_WASTE, Followup};
 use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::preview::{Mark, Preview};
 use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
@@ -422,8 +423,10 @@ struct LevelGpu {
 /// Static per-page data, uploaded on `set_page`.
 struct PageGpu {
   motion_tolerance: Option<f32>,
-  /// Ink and other shapes per level of detail.
+  /// Ink per level of detail.
   levels: [LevelGpu; LEVELS],
+  /// `Scene::flat`, with room to grow.
+  flat: LevelGpu,
   /// Highlighter ink, full detail only.
   highlighter: Option<InkBuffer>,
   highlighter_len: u32,
@@ -440,8 +443,8 @@ struct PageGpu {
   marks: Vec<ImageMark>,
   /// [`PlaceholderBox::image`] of the page's boxes.
   boxes: Vec<Option<usize>>,
-  /// `Prints::placeholders` of the page: where in the levels `marks` applies.
-  placeholders: u64,
+  /// `Prints::placeholders` of the page: where in `flat` `marks` applies. `None` once blocks were laid out alone.
+  placeholders: Option<u64>,
 }
 
 struct TileGpu {
@@ -476,6 +479,27 @@ impl PageGpu {
       None => self.levels[level].shapes.as_mut(),
     }
   }
+}
+
+fn flat_gpu(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, extra: wgpu::BufferUsages) -> LevelGpu {
+  let n = scene.flat.len();
+  // full once so much of it is unused that it is put together anew
+  let room = n + (n / 2).max(FLAT_WASTE);
+  let shapes = (n > 0).then(|| InkBuffer::roomy((device, queue), &scene.flat, room, scene.prints.flat, extra));
+  LevelGpu { shapes, windows: None }
+}
+
+/// The rects of the page's pictures.
+fn quads(device: &wgpu::Device, scene: &Scene) -> Option<wgpu::Buffer> {
+  let rect = |r: Rect| [r.origin.x, r.origin.y, r.size.width, r.size.height];
+  let rects: Vec<[f32; 4]> = scene.images.iter().map(|q| rect(q.rect)).collect();
+  (!rects.is_empty()).then(|| {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+      label: Some("oxnote image quads"),
+      contents: bytemuck::cast_slice(&rects),
+      usage: wgpu::BufferUsages::VERTEX,
+    })
+  })
 }
 
 /// `v` in points grown by the farthest a shape's quad reaches past its bounds (antialiasing, hairline minimum): what
@@ -1262,12 +1286,8 @@ impl Renderer {
 
   /// Uploads geometry now, but for what the page before has on the GPU already ([`InkBuffer::holds`]); image textures
   /// follow in [`Self::upload_images`], a few per frame.
-  pub fn upload(&mut self, device: &wgpu::Device, scene: &Scene, decoded: Vec<Decoded>) {
-    let extra = if self.owners.is_some() {
-      wgpu::BufferUsages::STORAGE
-    } else {
-      wgpu::BufferUsages::empty()
-    };
+  pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, decoded: Vec<Decoded>) {
+    let extra = self.ink_usage();
     let prints = &scene.prints;
     let mut sent = 0;
     let mut buffer = |shapes: &[Shape], print, usage| {
@@ -1284,53 +1304,48 @@ impl Renderer {
       false => scene.shapes[level].as_slice(),
     });
     let old = self.page.take();
-    let (mut old_levels, old_highlighter, mut tiles, filling) = match old {
+    let (old_levels, old_flat, old_highlighter, mut tiles, filling) = match old {
       Some(p) => (
-        (p.placeholders == prints.placeholders).then_some((p.levels, p.marks)),
+        Some(p.levels),
+        // the marks tell what the placeholders in it are, so they are kept together
+        (p.placeholders == Some(prints.placeholders)).then_some((p.flat, p.marks)),
         p.highlighter,
         p.tiles,
         p.filling,
       ),
-      None => (None, None, InkTileCache::new(self.ink_budget), None),
+      None => (None, None, None, InkTileCache::new(self.ink_budget), None),
     };
-    // the marks count for all levels, so they are kept together
-    old_levels = old_levels.filter(|(levels, _)| {
-      let mut each = levels.iter().zip(shapes).zip(prints.shapes);
-      each.all(|((old, new), print)| match &old.shapes {
-        Some(buffer) => !new.is_empty() && buffer.holds(print),
-        None => new.is_empty(),
-      })
-    });
-    let (levels, marks) = old_levels.unwrap_or_else(|| {
-      let levels = std::array::from_fn(|level| LevelGpu {
+    let mut old_levels = old_levels.map(|l| l.map(Some));
+    let levels = std::array::from_fn(|level| {
+      let old = old_levels.as_mut().and_then(|l| l[level].take());
+      let same = |l: &LevelGpu| match &l.shapes {
+        Some(buffer) => !shapes[level].is_empty() && buffer.holds(prints.shapes[level]),
+        None => shapes[level].is_empty(),
+      };
+      old.filter(same).unwrap_or_else(|| LevelGpu {
         shapes: buffer(shapes[level], prints.shapes[level], extra),
         windows: None,
-      });
-      (levels, vec![ImageMark::Failed; scene.images.len()])
+      })
     });
+    let holds = |l: &LevelGpu| l.shapes.as_ref().is_some_and(|b| b.holds(prints.flat));
     let highlighter = old_highlighter
       .filter(|b| b.holds(prints.highlighter))
       .or_else(|| buffer(&scene.highlighter, prints.highlighter, wgpu::BufferUsages::empty()));
+    let (flat, marks) = old_flat.filter(|(flat, _)| holds(flat)).unwrap_or_else(|| {
+      sent += size_of_val(scene.flat.as_slice()) as u64;
+      let flat = flat_gpu(device, queue, scene, extra);
+      (flat, vec![ImageMark::Failed; scene.images.len()])
+    });
     let same = |t: u32, b: &InkBuffer| scene.ink.tiles.get(t as usize).is_some_and(|n| b.holds(n.print));
     tiles.retain(|t, gpu| same(t, &gpu.shapes));
     let filling = filling.filter(|f| same(f.tile, &f.buffer));
-    let rects: Vec<[f32; 4]> = scene
-      .images
-      .iter()
-      .map(|q| [q.rect.origin.x, q.rect.origin.y, q.rect.size.width, q.rect.size.height])
-      .collect();
-    let quads = (!rects.is_empty()).then(|| {
-      device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("oxnote image quads"),
-        contents: bytemuck::cast_slice(&rects),
-        usage: wgpu::BufferUsages::VERTEX,
-      })
-    });
+    let quads = quads(device, scene);
     let textures = vec![None; decoded.len()];
     self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
       motion_tolerance: scene.motion_tolerance.filter(|_| motion),
       levels,
+      flat,
       highlighter,
       highlighter_len: scene.highlighter.len() as u32,
       quads,
@@ -1340,7 +1355,7 @@ impl Renderer {
       filling,
       marks,
       boxes: scene.boxes.iter().map(|b| b.image).collect(),
-      placeholders: prints.placeholders,
+      placeholders: Some(prints.placeholders),
     });
     self.geometry_bytes += sent;
     self.ink_missing = 0;
@@ -1350,16 +1365,58 @@ impl Renderer {
     self.invalidate("page");
   }
 
-  /// Builds the storage windows of `level` if it has none yet.
+  fn ink_usage(&self) -> wgpu::BufferUsages {
+    match self.owners {
+      Some(_) => wgpu::BufferUsages::STORAGE,
+      None => wgpu::BufferUsages::empty(),
+    }
+  }
+
+  /// Blocks of `scene` were laid out alone; `todo` says what that changed.
+  pub fn update_blocks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, todo: &Followup) {
+    let extra = self.ink_usage();
+    let Some(page) = &mut self.page else { return };
+    for (gone, new) in &todo.images {
+      let new = std::iter::repeat_n(ImageMark::Failed, *new);
+      page.marks.splice(gone.clone(), new);
+    }
+    page.boxes = scene.boxes.iter().map(|b| b.image).collect();
+    page.placeholders = None;
+    if !todo.images.is_empty() {
+      page.quads = quads(device, scene);
+    }
+    let sent = match &mut page.flat.shapes {
+      Some(b) if !todo.flat_all && b.len() as usize >= scene.flat.len() => {
+        let mut sent = 0;
+        for r in &todo.flat {
+          let shapes = &scene.flat[r.start as usize..r.end as usize];
+          b.write(queue, r.start, shapes);
+          sent += size_of_val(shapes);
+        }
+        sent
+      }
+      None if scene.flat.is_empty() => 0,
+      _ => {
+        page.flat = flat_gpu(device, queue, scene, extra);
+        page.marks.fill(ImageMark::Failed);
+        size_of_val(scene.flat.as_slice())
+      }
+    };
+    self.geometry_bytes += sent as u64;
+    self.invalidate("edit");
+  }
+
+  /// Builds the storage windows of the shapes that are not ink, and of `level`, if they have none yet.
   fn level_windows(&mut self, device: &wgpu::Device, level: usize) {
     let (Some(owners), Some(page)) = (&self.owners, &mut self.page) else {
       return;
     };
-    let gpu = &mut page.levels[level];
-    if gpu.windows.is_none()
-      && let Some(buffer) = &gpu.shapes
-    {
-      gpu.windows = Some(owners.windows(device, buffer.drawn(), buffer.len()));
+    for gpu in [&mut page.flat, &mut page.levels[level]] {
+      if gpu.windows.is_none()
+        && let Some(buffer) = &gpu.shapes
+      {
+        gpu.windows = Some(owners.windows(device, buffer.drawn(), buffer.len()));
+      }
     }
   }
 
@@ -1456,13 +1513,11 @@ impl Renderer {
         ImageMark::Loading => &p.loading,
         ImageMark::Failed => &p.failed,
       };
-      for (gpu, range) in page.levels.iter().zip(&p.ranges) {
-        if let Some(buffer) = &gpu.shapes
-          && range.len() == shapes.len()
-          && range.end <= buffer.len()
-        {
-          buffer.write_own(queue, range.start, shapes);
-        }
+      if let Some(buffer) = &page.flat.shapes
+        && p.range.len() == shapes.len()
+        && p.range.end <= buffer.len()
+      {
+        buffer.write_own(queue, p.range.start, shapes);
       }
     }
     if changed {
@@ -1479,6 +1534,7 @@ impl Renderer {
       let levels: u64 = p
         .levels
         .iter()
+        .chain([&p.flat])
         .filter_map(|l| l.shapes.as_ref())
         .map(InkBuffer::bytes)
         .sum();
@@ -1697,6 +1753,7 @@ impl Renderer {
     prefetch: Rect,
   ) -> usize {
     let level = self.level(view);
+    let usage = self.ink_usage();
     let Some(page) = &mut self.page else { return 0 };
     page.tiles.begin_frame();
     if scene.ink.tiles.is_empty() || level != 0 {
@@ -1742,11 +1799,6 @@ impl Renderer {
         page.filling = None;
       }
     }
-    let usage = if self.owners.is_some() {
-      wgpu::BufferUsages::STORAGE
-    } else {
-      wgpu::BufferUsages::empty()
-    };
     let (mut sent, mut shapes) = (0u64, Vec::new());
     let mut fill = |page: &mut PageGpu, t: u32, budget: u64, sent: &mut u64| -> bool {
       if budget == 0 {
@@ -2868,6 +2920,20 @@ impl Renderer {
             None => self
               .shape_stats
               .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), ranges[level].clone()),
+          }
+        }
+        Cmd::Flat(_) => {
+          let Some(buffer) = &page.flat.shapes else { continue };
+          let runs = visible_runs(&scene.runs[0][ci], cull);
+          if runs.is_empty() {
+            continue;
+          }
+          pass.set_pipeline(&self.shapes);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          for r in runs {
+            self
+              .shape_stats
+              .draw(&mut pass, buffer.drawn(), page.flat.windows.as_ref(), r);
           }
         }
         Cmd::InkTiles(_) if level > 0 => {
