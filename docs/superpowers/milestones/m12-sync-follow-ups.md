@@ -106,3 +106,24 @@ a message.
 
 Verified by random edits of formatted text replayed on a second device (24 of 300 histories were wrong, now none),
 comparing 40 builds (incl. 4-byte UTF-8 and adjacent same-style runs), and a format-1 refusal test.
+
+### M12-6 Undo draws a stroke on top after another device erased its neighbour
+
+Status: open (from the second re-review of M19-2, 2026-12-23; older than M12).
+
+Problem: an erased stroke comes back behind the stroke it followed. If another device has erased that one meanwhile, it
+goes to the end of its ink layer instead, on top of strokes that were drawn over it (`apply_stroke_ops` and its callers
+in `oxnote-store/src/state.rs`). It needs a second device and happens with single undo and redo steps as with bursts:
+of 400 random histories with two devices 225 changed their stroke order, in 50 of them strokes that cross.
+
+Reproduction, strokes 1 to 4 crossing each other in one ink layer:
+
+1. This device erases stroke 2 (it followed stroke 1).
+2. The other device erases stroke 1, and this device refreshes.
+3. Undo here gives the order 3, 4, 2: stroke 2 is drawn on top of 3 and 4.
+
+Expected: the order is 2, 3, 4. A stroke whose neighbour is gone goes behind the nearest earlier stroke that is still
+there, else to the start of the layer, and every device gets the same order.
+
+Verify: a store test of the reproduction with both orders of the logs, and the chaos test of `undo_perf` compares every
+history with its stroke order (its `ordered` exception goes).

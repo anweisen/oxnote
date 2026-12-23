@@ -110,6 +110,13 @@ struct Header {
   notebook: NotebookId,
 }
 
+/// Where an append that failed would have put its first operation, see [`Store::failed_append`].
+#[derive(Clone, Copy, Debug)]
+pub struct FailedAppend {
+  device: Uuid,
+  seq: u64,
+}
+
 /// Sequence numbers seen from one device, as sorted inclusive ranges.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -1359,6 +1366,23 @@ impl<S: Storage, C: Storage> Store<S, C> {
       true => Ok(()),
       false => Err(StoreError::OwnLogUnreadable),
     }
+  }
+
+  /// The append that failed last, until the log was read again and [`Store::arrived`] tells what of it arrived.
+  pub fn failed_append(&self) -> Option<FailedAppend> {
+    self.failed.is_some().then_some(FailedAppend {
+      device: self.device,
+      seq: self.next_seq,
+    })
+  }
+
+  /// How many of the `count` operations of `append` reached the log. To be asked before the next edit is written,
+  /// which uses the sequence numbers of the others again.
+  pub fn arrived(&self, append: FailedAppend, count: usize) -> usize {
+    let Some(seqs) = self.applied.get(&append.device) else {
+      return 0;
+    };
+    (append.seq..).take(count).take_while(|seq| seqs.contains(*seq)).count()
   }
 
   fn read_logs(&mut self) -> Result<(), StoreError> {

@@ -30,7 +30,7 @@ pub enum Change {
     anchor: Option<StrokeId>,
   },
   /// The stroke as drawn and the strokes in its place, all in one ink block: never both
-  /// (see `Editor::swap`).
+  /// (see `Editor::swap_in_batch`).
   Swap(Vec<Change>),
   /// A PDF document; documents cannot be deleted, so `to: None` (undo of an insert) leaves it in place.
   Document {

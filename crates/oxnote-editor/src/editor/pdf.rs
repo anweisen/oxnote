@@ -702,6 +702,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           .find(|(t, ..)| inside(t, r))
           .map(|&(_, id, anchor, origin)| (id, anchor, origin))
       };
+      // a point well outside every target tells without the bounds of the whole stroke
+      let near = |x: f32, y: f32| {
+        targets.iter().any(|(t, ..)| {
+          x >= t.origin.x - 1.0 && y >= t.origin.y - 1.0 && x <= t.right() + 1.0 && y <= t.bottom() + 1.0
+        })
+      };
       let loose = blocks.iter().filter(|b| b.anchor.is_none() && !hidden.contains(&b.id));
       let mut layers: HashMap<BlockId, (BlockId, Option<StrokeId>)> = HashMap::new();
       for block in loose {
@@ -713,6 +719,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
               .strokes
               .iter()
               .filter_map(|s| {
+                let [x, y] = *s.points.xy().first()?;
+                if !near(x + origin.x, y + origin.y) {
+                  return None;
+                }
                 let b = s.bounds()?;
                 let b = Rect::new(
                   b.origin.x + origin.x,

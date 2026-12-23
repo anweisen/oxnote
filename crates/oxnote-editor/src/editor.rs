@@ -212,6 +212,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   selection: Vec<Item>,
   text: Option<TextBox>,
   failed_text: Option<FailedText>,
+  /// Undo or redo steps whose write failed.
+  failed_steps: Option<Box<batch::FailedSteps>>,
   /// The open text box is being written.
   writing_text: bool,
   /// Operations the store read that the host was not told of yet ([`Editor::refresh`]).
@@ -269,6 +271,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       selection: Vec::new(),
       text: None,
       failed_text: None,
+      failed_steps: None,
       writing_text: false,
       news: 0,
       reads: 0,
@@ -732,6 +735,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if let Source::Store(s) = &mut self.source {
       let read = s.refresh();
       let n = read.as_ref().map_or_else(|_| 0, |n| *n) + s.take_news();
+      self.settle_failed_steps();
       self.take_in(n);
       read?;
     }
@@ -745,6 +749,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     };
     let ready = s.prepare_edit();
     let n = s.take_news();
+    self.settle_failed_steps();
     self.take_in(n);
     Ok(ready?)
   }
@@ -1052,8 +1057,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       {
         match self.run(inverse(group), true) {
           Ok(applied) => changed |= !applied.is_empty(),
-          // partly applied: the step stays, and undoing it later skips what is already gone; the steps after it are
-          // taken back, their selection too
+          // the step stays, and undoing it later skips what is gone because the write reached the log all the same; the
+          // steps after it are taken back, their selection too
           Err(e) => {
             if let Some(selection) = selection {
               self.select(selection);
@@ -1442,7 +1447,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Adds a finished stroke (page coordinates) after `anchor` to ink block `block` at `origin`, which `changes` create
   /// if needed. Its clean strokes are written alone and get a second undo step, back to the ink as drawn: that has the
-  /// id of the first one, and [`Editor::swap`] keeps the two from ever being side by side.
+  /// id of the first one, and [`Editor::swap_in_batch`] keeps the two from ever being side by side.
   fn commit_stroke(
     &mut self,
     mut changes: Vec<Change>,
@@ -1659,8 +1664,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.ensure_index()?;
     let mut items = Vec::new();
+    let mut at: Option<(BlockId, Point)> = None;
     for (b, s) in self.index.as_ref().expect("built").in_rect(bounds) {
-      let origin = self.origin(b)?;
+      let origin = match at {
+        Some((of, origin)) if of == b => origin,
+        _ => self.origin(b)?,
+      };
+      at = Some((b, origin));
       if let Some((_, stroke)) = self.stroke_of(b, s)
         && lasso_selects(path, stroke, origin)
       {

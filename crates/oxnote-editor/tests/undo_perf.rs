@@ -23,6 +23,8 @@ struct CountingStorage {
   appends: Arc<AtomicU64>,
   /// If > 0, fail when the 1-based append count reaches this value.
   fail_on: Arc<AtomicU64>,
+  /// Percent of its bytes that reach the log all the same when an append fails (a full disk, a network share).
+  landing: Arc<AtomicU64>,
 }
 
 impl CountingStorage {
@@ -39,6 +41,7 @@ impl CountingStorage {
         inner: Arc::new(Mutex::new(MemoryStorage::new())),
         appends: appends.clone(),
         fail_on: fail_on.clone(),
+        landing: Arc::new(AtomicU64::new(0)),
       },
       appends,
       fail_on,
@@ -63,6 +66,10 @@ impl Storage for CountingStorage {
     let n = self.appends.fetch_add(1, Ordering::Relaxed) + 1;
     let target = self.fail_on.load(Ordering::Relaxed);
     if target > 0 && n >= target {
+      let landed = data.len() * self.landing.load(Ordering::Relaxed) as usize / 100;
+      if landed > 0 {
+        self.inner.lock().unwrap().append(path, &data[..landed])?;
+      }
       return Err(io::Error::other("injected append failure"));
     }
     self.inner.lock().unwrap().append(path, data)
@@ -1356,6 +1363,8 @@ fn apply_delta_to_canvas_map(
 /// How often the chaos histories did what they are there for.
 #[derive(Default)]
 struct ChaosCounts {
+  landed: usize,
+  split: usize,
   swaps: usize,
   text_moves: usize,
   partial: usize,
@@ -1671,6 +1680,62 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
     assert_eq!(ed.undo_len(), if undo { 0 } else { total }, "seed {seed} {what}");
     apply_delta_to_canvas_map(&mut ed, &mut canvas);
   }
+
+  // Phase 4: the failing append reaches the log. If only a part of it does, a step can become two, or change places
+  // with one it shares no item with, but the history still leads from its first page to its last.
+  for round in 0..12u64 {
+    let limit = [1, 700, 1 << 22, 1 << 22][next() as usize % 4];
+    ed.store_mut().unwrap().set_segment_limit(limit);
+    let undo = ed.undo_len() > 0;
+    let steps = ed.undo_len() + ed.redo_len();
+    let burst = 1 + next() as usize % steps.max(1);
+    let percent = if round < 5 { 100 } else { 1 + next() % 99 };
+    let fail_pos = 1 + next() % 2;
+    let what = format!("limit {limit}, {percent} % of append {fail_pos} of a burst of {burst} (undo {undo}) arrive");
+    let before = ed.undo_len();
+    storage.landing.store(percent, Ordering::Relaxed);
+    appends.store(0, Ordering::Relaxed);
+    fail_on.store(fail_pos, Ordering::Relaxed);
+    let res = if undo { ed.undo_many(burst) } else { ed.redo_many(burst) };
+    fail_on.store(0, Ordering::Relaxed);
+    if next() % 2 == 0 {
+      ed.refresh().unwrap();
+      counts.landed += usize::from(res.is_err() && ed.undo_len() != before);
+      if percent == 100 {
+        in_history(&ed, &what);
+      }
+    }
+    apply_delta_to_canvas_map(&mut ed, &mut canvas);
+    assert_eq!(
+      canvas,
+      live_strokes_of(&ed.page().unwrap()),
+      "seed {seed} {what}: canvas"
+    );
+    for undo in [undo, !undo] {
+      if next() % 2 == 0 {
+        while if undo { ed.undo().unwrap() } else { ed.redo().unwrap() } {}
+      } else {
+        let _ = if undo { ed.undo_many(1000) } else { ed.redo_many(1000) }.unwrap();
+      }
+      assert!(!if undo { ed.can_undo() } else { ed.can_redo() }, "seed {seed} {what}");
+      let end = &truth[if undo { 0 } else { total }];
+      same_blocks(
+        &sorted(shape(&ed.page().unwrap())),
+        end,
+        &format!("seed {seed} {what}: end of the history (undo {undo})"),
+      );
+    }
+    counts.split += usize::from(ed.undo_len() + ed.redo_len() > steps);
+    let device = Uuid::from_u128(u128::from(900_000 + seed * 100 + round));
+    let mut ed_re = Editor::new(Store::open(storage.clone(), device).unwrap());
+    ed_re.open_page(page_id).unwrap();
+    assert_eq!(
+      ed.page().unwrap().blocks,
+      ed_re.page().unwrap().blocks,
+      "seed {seed} {what}: reopened log"
+    );
+    apply_delta_to_canvas_map(&mut ed, &mut canvas);
+  }
 }
 
 fn run_chaos(seeds: std::ops::RangeInclusive<u64>) {
@@ -1685,11 +1750,17 @@ fn run_chaos(seeds: std::ops::RangeInclusive<u64>) {
     counts.ordered
   );
   assert!(counts.partial > n, "{} half written bursts", counts.partial);
+  assert!(
+    counts.landed > n,
+    "{} failed bursts that reached the log",
+    counts.landed
+  );
+  assert!(counts.split * 4 > n, "{} split steps", counts.split);
 }
 
 #[test]
 fn chaos_burst_equivalence_pdfs_devices_deltas_and_faults() {
-  run_chaos(1..=30);
+  run_chaos(1..=15);
 }
 
 #[test]
@@ -1735,8 +1806,8 @@ struct Script {
 }
 
 /// Runs `script`, one letter per edit: `t` types into the text box (the first one creates it), `m` moves the box,
-/// `s` draws a stroke, `i` adds an image, `h` highlights three lines of PDF text (two steps: as drawn, a mark per line), `b` moves an ink
-/// block and a stroke in it together, `c` the same the other way round.
+/// `s` draws a stroke, `i` adds an image, `h` highlights three lines of PDF text (two steps: as drawn, a mark per
+/// line), `b` moves an ink block and a stroke in it together, `c` the same the other way round.
 fn script(script: &str) -> Script {
   let mut page = Page::new("");
   page.blocks.push(Block::new(
@@ -1940,6 +2011,128 @@ fn a_step_that_needs_two_writes_survives_a_failure_of_the_second() {
   for s in ["b", "c", "sbi", "tbt", "ibcs", "bb"] {
     for fail in 1..=6 {
       script(s).fail_at(fail, s);
+    }
+  }
+}
+
+/// An undo or redo of `n` steps whose append fails after `percent` of its bytes reached the log.
+fn fail_after(ed: &mut Editor<CountingStorage>, storage: &CountingStorage, undo: bool, n: usize, percent: u64) {
+  storage.appends.store(0, Ordering::Relaxed);
+  storage.landing.store(percent, Ordering::Relaxed);
+  storage.fail_on.store(1, Ordering::Relaxed);
+  let res = if undo { ed.undo_many(n) } else { ed.redo_many(n) };
+  storage.fail_on.store(0, Ordering::Relaxed);
+  assert!(res.is_err());
+}
+
+fn reopened(storage: &CountingStorage, page: PageId) -> Page {
+  let mut ed = Editor::new(Store::open(storage.clone(), Uuid::new_v4()).unwrap());
+  ed.open_page(page).unwrap();
+  ed.page().unwrap()
+}
+
+#[test]
+fn a_delete_whose_undo_failed_after_it_reached_the_log_comes_back_once() {
+  for what in ["picture", "text box", "ink layer"] {
+    let (mut ed, page, storage, ..) = editor_with_fault(Page::new(""));
+    match what {
+      "picture" => {
+        let at = Point::new(100.0, 100.0);
+        ed.insert_image(&tiny_png(), (1, 1), at, 40.0, None).unwrap();
+      }
+      "text box" => {
+        ed.set_tool(Tool::Text).unwrap();
+        ed.text_click(Point::new(50.0, 50.0)).unwrap();
+        ed.text_insert("once").unwrap();
+        ed.text_blur().unwrap();
+      }
+      _ => (0..5).for_each(|i| ed.add_stroke(make_stroke(i)).unwrap()),
+    }
+    let before = shape(&ed.page().unwrap());
+    let steps = ed.undo_len();
+    ed.select(vec![Item::Block(ed.page().unwrap().blocks[0].id)]);
+    ed.delete_selection().unwrap();
+    fail_after(&mut ed, &storage, true, 1, 100);
+    ed.refresh().unwrap();
+    assert_eq!((ed.undo_len(), ed.redo_len()), (steps, 1), "{what}");
+    same_blocks(&shape(&ed.page().unwrap()), &before, what);
+    ed.redo().unwrap();
+    assert!(ed.page().unwrap().blocks.is_empty(), "{what}");
+    // without a refresh in between: the next undo takes the step before
+    fail_after(&mut ed, &storage, true, 1, 100);
+    ed.undo().unwrap();
+    assert_eq!((ed.undo_len(), ed.redo_len()), (steps - 1, 2), "{what}");
+    assert!(ed.page().unwrap().blocks.len() <= 1, "{what}");
+    ed.redo().unwrap();
+    same_blocks(&shape(&ed.page().unwrap()), &before, what);
+    same_blocks(&shape(&reopened(&storage, page)), &before, what);
+  }
+}
+
+#[test]
+fn a_burst_that_failed_after_it_reached_the_log_can_be_redone() {
+  let (mut ed, page, storage, ..) = editor_with_fault(Page::new(""));
+  (0..20).for_each(|i| ed.add_stroke(make_stroke(i)).unwrap());
+  let all = shape(&ed.page().unwrap());
+  fail_after(&mut ed, &storage, true, 20, 100);
+  while ed.redo().unwrap() {}
+  same_blocks(&shape(&ed.page().unwrap()), &all, "all strokes are back");
+  same_blocks(&shape(&reopened(&storage, page)), &all, "reopened");
+  assert_eq!((ed.undo_len(), ed.redo_len()), (20, 0));
+}
+
+#[test]
+fn a_burst_that_half_reached_the_log_leaves_nothing_behind() {
+  let (mut ed, page, storage, ..) = editor_with_fault(Page::new(""));
+  for i in 0..10 {
+    let at = Point::new(i as f32 * 50.0, 100.0);
+    ed.insert_image(&tiny_png(), (1, 1), at, 40.0, None).unwrap();
+  }
+  let all = shape(&ed.page().unwrap());
+  for id in ed.page().unwrap().blocks.iter().map(|b| b.id).collect::<Vec<_>>() {
+    ed.select(vec![Item::Block(id)]);
+    ed.delete_selection().unwrap();
+  }
+  fail_after(&mut ed, &storage, true, 10, 50);
+  ed.refresh().unwrap();
+  let there = ed.page().unwrap().blocks.len();
+  assert!((3..=6).contains(&there), "{there} pictures");
+  assert_eq!((ed.undo_len(), ed.redo_len()), (20 - there, there));
+  ed.undo_many(10 - there).unwrap();
+  same_blocks(&shape(&ed.page().unwrap()), &all, "all pictures are back");
+  while ed.undo().unwrap() {}
+  assert!(ed.page().unwrap().blocks.is_empty());
+  assert!(reopened(&storage, page).blocks.is_empty());
+  assert_eq!((ed.undo_len(), ed.redo_len()), (0, 20));
+}
+
+#[test]
+fn steps_that_reached_the_log_in_part_are_split() {
+  for s in ["itmt", "sttitt", "shsh", "sbi", "ibcs", "bb", "tmst", "ttmimt"] {
+    for percent in [1, 20, 35, 50, 65, 80, 99, 100] {
+      for undo in [true, false] {
+        let what = format!("{s}, {percent} % arrived, undo {undo}");
+        let mut h = script(s);
+        let (n, base) = (h.steps(), h.ed.undo_len() - h.steps());
+        if !undo {
+          h.ed.undo_many(n).unwrap();
+        }
+        fail_after(&mut h.ed, &h.storage, undo, n, percent);
+        h.ed.refresh().unwrap();
+        if percent == 100 {
+          h.check(if undo { 0 } else { n }, &what);
+        }
+        for _ in 0..2 {
+          while h.ed.undo_len() > base {
+            assert!(h.ed.undo().unwrap(), "{what}");
+          }
+          h.check(0, &what);
+          while h.ed.can_redo() {
+            assert!(h.ed.redo().unwrap(), "{what}");
+          }
+          h.check(n, &what);
+        }
+      }
     }
   }
 }

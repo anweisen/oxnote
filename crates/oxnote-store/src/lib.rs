@@ -45,8 +45,8 @@ pub use status::{
 pub use storage::FsStorage;
 pub use storage::{FileStat, MemoryStorage, Storage};
 pub use store::{
-  DEFAULT_PAGE_CACHE_BYTES, DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, SNAPSHOT_FORMAT, SeqSet, Store, StoreError, Warning,
-  asset_path, notebook_id_in,
+  DEFAULT_PAGE_CACHE_BYTES, DEFAULT_SEGMENT_LIMIT, FOLDER_FORMAT, FailedAppend, SNAPSHOT_FORMAT, SeqSet, Store,
+  StoreError, Warning, asset_path, notebook_id_in,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

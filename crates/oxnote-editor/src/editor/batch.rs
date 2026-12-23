@@ -12,7 +12,7 @@ use std::sync::Arc;
 use oxnote_core::{Anchor, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId};
 use oxnote_ink::{FastMap, FastSet};
 use oxnote_store::state::apply_stroke_ops;
-use oxnote_store::{BlockState, Op, Storage};
+use oxnote_store::{BlockState, FailedAppend, Op, Storage, Store};
 
 use super::{Editor, EditorError, FailedText, Source};
 use crate::change::{Change, Placed, into_inverse_group};
@@ -157,7 +157,8 @@ struct StrokeEntry {
 /// A batch as operations of the log.
 struct Lowered {
   ops: Vec<Op>,
-  /// Per pending operation: how many of `ops` come before it. Empty, as `ends`, for less than two steps.
+  /// Per pending operation: how many of `ops` come before it. Empty, as `ends`, for an edit and for a single
+  /// step of one operation.
   starts: Vec<usize>,
   /// Per pending operation: the one that does it, a later one if it was merged into that.
   ends: Vec<usize>,
@@ -169,8 +170,82 @@ struct Lowered {
 struct StagedStep {
   original: Vec<Change>,
   applied: Vec<Change>,
-  /// First and last index in `Batch::pending_ops` the step has a part in; `None` if it does nothing.
-  span: Option<(usize, usize)>,
+  /// Where the operations of its changes begin in `Batch::parts`.
+  parts: usize,
+}
+
+/// History steps whose write failed. The log may hold some of their operations all the same.
+pub(super) struct FailedSteps {
+  undo: bool,
+  append: FailedAppend,
+  /// Operations written before the append that failed.
+  written: usize,
+  /// Without [`StagedStep::original`], which is back on its stack.
+  steps: Vec<StagedStep>,
+  /// See [`Batch::parts`].
+  parts: Vec<usize>,
+  /// See [`Lowered`], with the number of operations at the end.
+  starts: Vec<usize>,
+  ends: Vec<usize>,
+  remap: HashMap<BlockId, BlockId>,
+  /// Length of the stack they are on.
+  depth: usize,
+}
+
+impl FailedSteps {
+  /// The steps, or the changes of a step, of which the log holds all operations up to `landed`, and the ones to do
+  /// again. `half`: an operation of which it holds a part, and the block with that part.
+  #[allow(clippy::type_complexity)]
+  fn split(
+    &self,
+    originals: &mut [Vec<Change>],
+    landed: usize,
+    mut half: Option<(usize, Arc<Placed>)>,
+  ) -> (Vec<Vec<Change>>, Vec<Vec<Change>>) {
+    let (mut done, mut rest) = (Vec::new(), Vec::new());
+    let there = |p: &usize| self.starts[self.ends[*p] + 1] <= landed;
+    let all_there = self.starts.last().is_some_and(|total| *total == landed);
+    for (i, (step, original)) in self.steps.iter().zip(originals.iter_mut().rev()).enumerate() {
+      let parts = parts_of(&self.steps, &self.parts, i);
+      let in_half = |p: &usize| half.as_ref().is_some_and(|(op, _)| self.ends[*p] == *op);
+      if all_there || (!parts.is_empty() && parts.iter().all(there)) {
+        done.push(step.applied.clone());
+      } else if !parts.iter().any(|p| there(p) || in_half(p)) {
+        rest.push(std::mem::take(original));
+      } else {
+        let (mut arrived, mut missing) = (Vec::new(), Vec::new());
+        for (change, part) in leaves(&step.applied).zip(parts) {
+          let mut change = change.clone();
+          if there(part) {
+            arrived.push(change);
+            continue;
+          }
+          if let Change::Block { id, page, from, .. } = &mut change
+            && let Some((_, now)) = half.take_if(|(op, _)| *op == self.ends[*part])
+          {
+            arrived.push(Change::Block {
+              id: *id,
+              page: *page,
+              from: from.replace(Arc::clone(&now)),
+              to: Some(now),
+            });
+          }
+          missing.push(change);
+        }
+        done.push(arrived);
+        rest.push(into_inverse_group(missing));
+      }
+    }
+    (done, rest)
+  }
+}
+
+/// `changes` with the strokes of each swap on their own.
+fn leaves(changes: &[Change]) -> impl Iterator<Item = &Change> {
+  changes.iter().flat_map(|c| match c {
+    Change::Swap(strokes) => &strokes[..],
+    c => std::slice::from_ref(c),
+  })
 }
 
 #[derive(Default)]
@@ -195,8 +270,8 @@ struct Batch {
   steps: Vec<StagedStep>,
   /// Estimated commit cost (serialize + append + store apply + hit index) in microseconds.
   est_commit_us: u64,
-  /// [`StagedStep::span`] of the step being staged.
-  span: Option<(usize, usize)>,
+  /// Per applied change (each stroke of a swap counts): the operation in `pending_ops` it went into.
+  parts: Vec<usize>,
 }
 
 impl Batch {
@@ -204,9 +279,9 @@ impl Batch {
     self.pending_ops.is_empty()
   }
 
-  /// The step being staged has a part in `pending_ops[idx]`.
+  /// The change being staged goes into `pending_ops[idx]`.
   fn part(&mut self, idx: usize) {
-    self.span = Some(self.span.map_or((idx, idx), |(lo, hi)| (lo.min(idx), hi.max(idx))));
+    self.parts.push(idx);
   }
 
   fn push(&mut self, op: PendingOp) -> usize {
@@ -443,22 +518,29 @@ impl Batch {
   }
 }
 
+/// The operations step `i` of `steps` went into, from all `parts`.
+fn parts_of<'a>(steps: &[StagedStep], parts: &'a [usize], i: usize) -> &'a [usize] {
+  let end = steps.get(i + 1).map_or(parts.len(), |s| s.parts);
+  &parts[steps[i].parts..end]
+}
+
 /// Where a log segment may end between `steps`, as the first operation after it and the number of steps before it.
 /// `starts` holds the first operation of each pending one, `ends` the last pending one it was merged into.
-fn cuts_between(steps: &[StagedStep], starts: &[usize], ends: &[usize]) -> Vec<(usize, usize)> {
+fn cuts_between(steps: &[StagedStep], parts: &[usize], starts: &[usize], ends: &[usize]) -> Vec<(usize, usize)> {
   if steps.len() < 2 {
     return Vec::new();
   }
   let mut first_after = vec![None; steps.len()];
   let mut first = None;
-  for (i, step) in steps.iter().enumerate().rev() {
-    first = [first, step.span.map(|(lo, _)| lo)].into_iter().flatten().min();
+  for i in (0..steps.len()).rev() {
+    let own = parts_of(steps, parts, i).iter().map(|p| ends[*p]).min();
+    first = [first, own].into_iter().flatten().min();
     first_after[i] = first;
   }
   let mut cuts: Vec<(usize, usize)> = Vec::new();
   let mut last = None;
-  for (i, step) in steps.iter().enumerate() {
-    if let (Some(last), Some(first)) = (last, first_after[i])
+  for (i, first) in first_after.into_iter().enumerate() {
+    if let (Some(last), Some(first)) = (last, first)
       && last < first
     {
       let cut = (starts[first], i);
@@ -467,10 +549,7 @@ fn cuts_between(steps: &[StagedStep], starts: &[usize], ends: &[usize]) -> Vec<(
         _ => cuts.push(cut),
       }
     }
-    // merged operations are only ever moved back, so the last index of a step is not always its last operation
-    if let Some((lo, hi)) = step.span {
-      last = last.max((lo..=hi).map(|p| ends[p]).max());
-    }
+    last = last.max(parts_of(steps, parts, i).iter().map(|p| ends[*p]).max());
   }
   cuts
 }
@@ -661,6 +740,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         break;
       };
       let original = group.clone();
+      let parts = batch.parts.len();
       let inv = into_inverse_group(group);
       let mut applied = Vec::new();
       if let Err(e) = self.stage_step(&mut batch, inv, true, &mut applied, None) {
@@ -673,11 +753,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !applied.is_empty() {
         any_changed = true;
       }
-      let span = batch.span.take();
       batch.steps.push(StagedStep {
         original,
         applied,
-        span,
+        parts,
       });
     }
 
@@ -981,6 +1060,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.base_stroke(batch, block, id)
   }
 
+  /// What of a [`Change::Swap`] can still be done after changes elsewhere. The strokes that are there unchanged go, and
+  /// what replaces them comes once, also if some are gone. If one was changed it stays, or if all are gone nobody wants
+  /// them back: then nothing comes in their place.
   fn swap_in_batch(&self, batch: &Batch, mut changes: Vec<Change>) -> Vec<Change> {
     let (mut there, mut gone, mut changed) = (0, 0, 0);
     for c in &mut changes {
@@ -1111,7 +1193,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   fn lower_batch(&mut self, batch: &mut Batch) -> Result<Lowered, EditorError> {
     let count = batch.pending_ops.len();
     let mut ops = Vec::with_capacity(count);
-    let tracked = if batch.steps.len() > 1 { count } else { 0 };
+    let steps = batch.steps.len();
+    let tracked = if steps > 1 || (steps == 1 && count > 1) {
+      count
+    } else {
+      0
+    };
     let mut starts = Vec::with_capacity(tracked);
     let mut ends: Vec<usize> = (0..tracked).collect();
     let mut doc_changed = false;
@@ -1295,7 +1382,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         return Err(e);
       }
     };
-    let cuts = cuts_between(&batch.steps, &starts, &ends);
+    let total = ops.len();
+    let cuts = cuts_between(&batch.steps, &batch.parts, &starts, &ends);
     let ops_before: Vec<usize> = cuts.iter().map(|c| c.0).collect();
     let (written, res) = self.apply_edits(ops, &ops_before);
     let Err(e) = res else {
@@ -1313,7 +1401,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       n => cuts.iter().rev().find(|c| c.0 <= n).map_or(0, |c| c.1),
     };
     let mut done: Vec<Vec<Change>> = batch.steps.drain(..steps).map(|s| s.applied).collect();
-    self.restore_staged_steps(undo, &mut batch);
+    self.keep_failed_steps(undo, &mut batch, written, total, starts.clone(), ends);
     if steps > 0 {
       let texts: HashSet<BlockId> = done.iter().flatten().filter_map(text_block_of).collect();
       self.sync_text_block_changes(&texts.into_iter().collect::<Vec<_>>(), &mut done);
@@ -1330,6 +1418,92 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       let _ = self.trim();
     }
     Err(e)
+  }
+
+  /// Puts the steps of a failed write back where they were. If their operations may have reached the log all the same,
+  /// [`Editor::settle_failed_steps`] sorts that out.
+  fn keep_failed_steps(
+    &mut self,
+    undo: bool,
+    batch: &mut Batch,
+    written: usize,
+    total: usize,
+    mut starts: Vec<usize>,
+    mut ends: Vec<usize>,
+  ) {
+    let Some(append) = self.store().and_then(Store::failed_append) else {
+      return self.restore_staged_steps(undo, batch);
+    };
+    let mut steps = std::mem::take(&mut batch.steps);
+    for step in steps.iter_mut().rev() {
+      self.push_back_step(undo, std::mem::take(&mut step.original));
+    }
+    if starts.is_empty() {
+      (starts, ends) = (vec![0], vec![0]);
+    }
+    starts.push(total);
+    self.failed_steps = Some(Box::new(FailedSteps {
+      undo,
+      append,
+      written,
+      steps,
+      parts: std::mem::take(&mut batch.parts),
+      starts,
+      ends,
+      remap: batch.remap.clone(),
+      depth: if undo { self.undo.len() } else { self.redo.len() },
+    }));
+  }
+
+  /// Once the log was read again after a failed undo or redo: the steps that reached it are done and move to the other
+  /// stack, the others stay. A step of which only some changes arrived becomes two.
+  pub(super) fn settle_failed_steps(&mut self) {
+    if self.failed_steps.is_none() || self.store().is_none_or(|s| s.failed_append().is_some()) {
+      return;
+    }
+    let (Some(failed), Some(store)) = (self.failed_steps.take(), self.store()) else {
+      return;
+    };
+    let total = failed.starts.last().copied().unwrap_or(0);
+    let landed = failed.written + store.arrived(failed.append, total - failed.written);
+    if landed == failed.written {
+      return;
+    }
+    let undo = failed.undo;
+    let half = self.half_landed(&failed, landed);
+    let stack = if undo { &mut self.undo } else { &mut self.redo };
+    if stack.len() == failed.depth {
+      let mut originals = stack.split_off(failed.depth - failed.steps.len());
+      let (done, rest) = failed.split(&mut originals, landed, half);
+      rest.into_iter().rev().for_each(|c| self.push_back_step(undo, c));
+      done.into_iter().for_each(|c| self.push_done_step(undo, c));
+    }
+    self.remap_all(&failed.remap);
+  }
+
+  /// The text block of which the log holds the first of two operations, its new place without its new text: that
+  /// pending operation, and the block as it is now.
+  fn half_landed(&self, failed: &FailedSteps, landed: usize) -> Option<(usize, Arc<Placed>)> {
+    let op = failed.starts.windows(2).position(|w| w[0] < landed && landed < w[1])?;
+    let changes = failed.steps.iter().flat_map(|s| leaves(&s.applied));
+    let mut own = changes.zip(&failed.parts[failed.steps[0].parts..]);
+    let mut own = own.by_ref().filter(|(_, p)| failed.ends[**p] == op).map(|(c, _)| c);
+    let Change::Block {
+      id,
+      from: Some(from),
+      to,
+      ..
+    } = own.next()?
+    else {
+      return None;
+    };
+    let to = match own.last() {
+      Some(Change::Block { to, .. }) => to,
+      _ => to,
+    };
+    let mut now = Placed::clone(to.as_ref()?);
+    now.block.content = from.block.content.clone();
+    self.placed(*id).filter(|p| **p == now).map(|p| (op, p))
   }
 
   /// The store merges text with what others typed: the last of `steps` that wrote one of the text blocks `ids` takes
