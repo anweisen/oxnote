@@ -72,3 +72,14 @@ Status: needs check (Linux X11 and Wayland, Explorer Small). Windows part done o
 
 Check Explorer Small and Large icon views and the legibility of the mark in Details view. Check icon appearance and
 window grouping in Linux desktop sessions on X11 and Wayland. Run the updated verifier on Windows PowerShell 5.1.
+
+### M17-7 Replace the artwork with the calligraphic mark
+
+Status: needs check (Windows build and appearance of the new icon).
+
+Replace the first artwork with the final `ox.` mark and swash. Add the size variants: a compact dark tile with
+thicker strokes up to 48 px in the Windows icon, frameless light and dark favicons, a PNG favicon fallback and an
+opaque touch icon. The paths stay in one template. Values and outputs per variant are in the spec.
+
+Verify: asset tests, `cargo icons --check`, the browser smoke test, and all sizes on white and black. On Windows, run
+`check-windows-icon.ps1` on a release build and look at Explorer Small, the taskbar and Alt+Tab.

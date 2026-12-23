@@ -17,7 +17,7 @@ const path = require("path");
 const { chromium } = require("playwright");
 
 const [repo, notebook, shots] = process.argv.slice(2);
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
 // while set, the PDF worker is served with a trap in render, as a panic in the PDF renderer traps the wasm instance
 let trapWorker = false;
 // while set, web/pkg is served without this method of Viewer, as if built before the page began to call it
@@ -452,18 +452,30 @@ server.listen(0, async () => {
     for (const colorScheme of ["light", "dark", "light"]) {
       await page.emulateMedia({ colorScheme });
       await page.waitForFunction(
-        (name) => document.querySelector('link[rel="icon"]').href.endsWith("/" + name),
-        `pkg/logo-${colorScheme}.svg`,
+        (name) => document.querySelector('link[type="image/svg+xml"]').href.endsWith("/" + name),
+        `pkg/favicon-${colorScheme}.svg`,
       );
       // Headless Chromium does not fetch tab icons on its own.
       const size = await page.evaluate(async () => {
         const icon = new Image();
-        icon.src = document.querySelector('link[rel="icon"]').href;
+        icon.src = document.querySelector('link[type="image/svg+xml"]').href;
         await icon.decode();
         return [icon.naturalWidth, icon.naturalHeight];
       });
-      check(size.join("x") === "512x512", `${colorScheme} favicon decodes`);
+      check(size.join("x") === "1024x1024", `${colorScheme} favicon decodes`);
     }
+    const pngIcons = await page.evaluate(async () => {
+      const links = document.querySelectorAll('link[rel="icon"][type="image/png"], link[rel="apple-touch-icon"]');
+      return Promise.all(
+        [...links].map(async ({ href }) => {
+          const icon = new Image();
+          icon.src = href;
+          await icon.decode();
+          return icon.naturalWidth;
+        }),
+      );
+    });
+    check(pngIcons.join() === "32,180", `PNG favicon and touch icon decode: ${pngIcons}`);
     const ready = await page.textContent("#status");
     check(ready.startsWith("ready"), `viewer starts: ${ready}`);
     const build = await page.textContent("#build");

@@ -96,9 +96,11 @@ jobs:
           zip="oxnote-${GITHUB_SHA::9}-linux-x86_64.zip"
           mkdir -p stage dist
           cp target/release/oxnote target/release/oxnote-desktop LICENSE-* README.md stage/
-          cp crates/oxnote-desktop/oxnote.desktop tools/icons/generated/oxnote.png stage/
+          cp crates/oxnote-desktop/oxnote.desktop tools/icons/generated/oxnote.png tools/icons/generated/oxnote-48.png stage/
           (cd stage && zip -r "../dist/$zip" .)
-          unzip -p "dist/$zip" oxnote.png | cmp - tools/icons/generated/oxnote.png
+          for icon in oxnote.png oxnote-48.png; do
+            unzip -p "dist/$zip" "$icon" | cmp - "tools/icons/generated/$icon"
+          done
           unzip -p "dist/$zip" oxnote.desktop | cmp - crates/oxnote-desktop/oxnote.desktop
           echo "ZIP=$zip" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -130,7 +132,7 @@ jobs:
           rsync -a --exclude test web/ stage/
           cp LICENSE-* README.md stage/
           (cd stage && zip -r "../dist/$zip" .)
-          for icon in logo-light.svg logo-dark.svg; do
+          for icon in favicon-light.svg favicon-dark.svg favicon-32.png apple-touch-icon.png; do
             unzip -p "dist/$zip" "pkg/$icon" | cmp - "tools/icons/generated/$icon"
           done
           echo "ZIP=$zip" >> "$GITHUB_ENV"

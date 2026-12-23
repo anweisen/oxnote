@@ -149,7 +149,7 @@ absolutely and inline ink as SVG; Markdown links ink as SVG files in `assets/`.
 | canvas geometry: segment expansion, anchors, view transform, text layout boxes, tables, image downscale | `crates/oxnote-canvas/src` | `cargo test`, no GPU |
 | canvas golden images (ink, pen widths per pressure response, snapped shapes, highlighter on PDF text, rich text, table, images/files/PDF previews, anchors + zoom, page backgrounds, a `testdata/` page) | `crates/oxnote-canvas/tests/golden.rs`, PNGs in `tests/golden/` | `cargo test` with Mesa llvmpipe, else skipped; CI Linux installs lavapipe and sets `OXNOTE_REQUIRE_GPU=1`; `OXNOTE_UPDATE_GOLDEN=1` rewrites them |
 | build info: describe and title formats, `oxnote --version`, desktop title and `--version` | `crates/oxnote-buildinfo/src`, `crates/oxnote-cli/tests/version_cli.rs`, `crates/oxnote-desktop/src/main.rs` | `cargo test` |
-| app icons, shared paths, small accents, PNG and ICO sizes and transparency, live favicon changes, embedded Windows frames | `tools/icons/tests`, `web/test/smoke.js`, `scripts/check-windows-icon.ps1` | `cargo test -p oxnote-icons`, `cargo icons --check`, web and Windows CI, release archive checks |
+| app icons: shared paths, matching fill and stroke paints, small accents, open `o`, PNG and ICO sizes and transparency, opaque touch icon, live favicon changes, embedded Windows frames | `tools/icons/tests`, `web/test/smoke.js`, `scripts/check-windows-icon.ps1` | `cargo test -p oxnote-icons`, `cargo icons --check`, web and Windows CI, release archive checks |
 | `oxnote render` on a fixture | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, skipped without an adapter |
 | `oxnote insert-pdf`, then `render` of the PDF pages | `crates/oxnote-cli/tests/render_cli.rs` | `cargo test`, render skipped without an adapter |
 | the gate: text rules on tracked files (no em dash, curly quotes, BOM, CR outside `.bat`/`.cmd`), private names (case-insensitive substrings, one per line, `#` comments; matches print `path:line: private name (pattern #N)`, never the pattern), crate layers, spelling (`typos`, true words in `_typos.toml`), Conventional Commits subjects and private names in commit messages (`commit-msg`) | `xtask/src`, `xtask/tests` | `cargo xtask ci` before every commit; `cargo test -p xtask`; CI job `gate`; opt-in hooks (`cargo xtask hooks`) |
@@ -206,14 +206,15 @@ commit `--version` and the title bar show). The `sums` job writes `SHA256SUMS` o
 build provenance. With `-f publish=true -f tag=<tag>` a last job downloads exactly those zips (no rebuild), checks them
 against `SHA256SUMS` and creates the GitHub release `<tag>` at the run's commit.
 
-Windows embeds the icon in `oxnote-desktop.exe`. The web viewer ships both SVG palettes and follows the browser
-color scheme. To install the Linux launcher from the extracted archive, run these commands with `~/.local/bin`
-on your desktop session's PATH.
+Windows embeds the icon in `oxnote-desktop.exe`. The web viewer ships a light and a dark SVG favicon and
+follows the browser color scheme, with a PNG fallback and a touch icon for iPad and iPhone home screens. To install the
+Linux launcher from the extracted archive, run these commands with `~/.local/bin` on your desktop session's PATH.
 
 ```sh
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 install -Dm755 oxnote-desktop "$HOME/.local/bin/oxnote-desktop"
 install -Dm644 oxnote.png "$data/icons/hicolor/512x512/apps/oxnote.png"
+install -Dm644 oxnote-48.png "$data/icons/hicolor/48x48/apps/oxnote.png"
 install -Dm644 oxnote.desktop "$data/applications/oxnote.desktop"
 ```
 
