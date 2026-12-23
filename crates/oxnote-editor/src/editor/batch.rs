@@ -22,7 +22,7 @@ use crate::change::{Change, Placed, into_inverse_group};
 pub struct UndoBatch {
   /// Number of history steps popped and processed.
   pub steps: usize,
-  /// Whether any step modified the notebook state.
+  /// Whether any step, or what was read before the first one, modified the notebook state.
   pub changed: bool,
   /// True when more steps were requested and available on the history stack, but the frame budget stopped early.
   pub stopped_by_budget: bool,
@@ -695,7 +695,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.text_blur()?;
     self.pointer_cancel()?;
     self.forget_palm();
+    let reads = self.reads;
     self.look()?;
+    let read = self.reads != reads;
 
     let stack_len = match undo {
       true => self.undo.len(),
@@ -703,13 +705,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     };
     let to_take = max_steps.min(stack_len);
     if to_take == 0 {
-      return Ok(UndoBatch::default());
+      return Ok(UndoBatch {
+        changed: read,
+        ..Default::default()
+      });
     }
 
     self.selection_rect = None;
     let mut batch = Batch::default();
     let mut steps_done = 0usize;
-    let mut any_changed = false;
+    let mut any_changed = read;
     let mut stopped_by_budget = false;
 
     while steps_done < to_take {

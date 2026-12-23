@@ -2669,12 +2669,16 @@ fn a_long_page_list_builds_only_the_rows_in_view() {
   assert!(built / 60 < 200, "{} rows a frame", built / 60);
 }
 
-/// Ctrl+Shift+T starts a frame trace in the data folder and ends it. Moving the mouse over a page redraws nothing of it.
+/// Ctrl+Shift+T starts a frame trace in the data folder and ends it. Moving the mouse over a page redraws nothing of
+/// it, and queued commands are input like any other.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_shortcut_traces_frames() {
   let (dir, _, _, app, mut c) = open_fixture("trace");
   c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(pen("down", &[(300.0, 300.0)]));
+  c.ok(pen("move", &[(340.0, 320.0), (380.0, 300.0)]));
+  c.ok(pen("up", &[]));
   c.ok(json!({"cmd": "wait_idle"}));
   c.ok(json!({"cmd": "key", "keys": "ctrl-shift-t"}));
   c.ok(json!({"cmd": "wait_idle"}));
@@ -2686,6 +2690,10 @@ fn a_shortcut_traces_frames() {
     c.ok(json!({"cmd": "wait_idle"}));
   }
   assert_eq!(c.ok(json!({"cmd": "stats"}))["page_renders"], renders);
+  for keys in ["ctrl-z", "ctrl-y"] {
+    c.ok(json!({"cmd": "key", "keys": keys}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
   c.ok(json!({"cmd": "key", "keys": "ctrl-shift-t"}));
   c.ok(json!({"cmd": "wait_idle"}));
   stop(app, c);
@@ -2697,4 +2705,7 @@ fn a_shortcut_traces_frames() {
   let moves: Vec<_> = moves.collect();
   assert!(moves.len() >= 9, "{frames:?}");
   assert!(moves.iter().all(|f| f["redraw"].is_null()), "{moves:?}");
+  // the pointer may move in the same frame and then names it
+  let undone = |f: &Value| f["input"] == "key" && f["redraw"] == "edit" && f["input_to_present_ms"].is_number();
+  assert!(frames.iter().any(undone), "{frames:?}");
 }

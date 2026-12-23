@@ -424,7 +424,11 @@ impl CommandQueue {
                 }
                 host.record_result(Ok(()));
               }
-              Err(e) => host.record_result(Err(e)),
+              Err(e) => {
+                // steps before the failure may be written
+                out.touched_editor |= !matches!(e, EditorError::ReadOnly);
+                host.record_result(Err(e));
+              }
             }
           }
         }
@@ -448,7 +452,11 @@ impl CommandQueue {
                 }
                 host.record_result(Ok(()));
               }
-              Err(e) => host.record_result(Err(e)),
+              Err(e) => {
+                // steps before the failure may be written
+                out.touched_editor |= !matches!(e, EditorError::ReadOnly);
+                host.record_result(Err(e));
+              }
             }
           }
         }

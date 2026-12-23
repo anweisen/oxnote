@@ -274,6 +274,8 @@ struct Viewer {
   last_view: Option<View>,
   /// Repeatable keyboard commands coalesced between frames (undo, redo, delete, text keys, zoom keys).
   commands: CommandQueue,
+  /// The last frame's budget left some of them for the next one.
+  commands_left: bool,
   automation: Option<automation::Automation>,
 }
 
@@ -912,6 +914,7 @@ impl Viewer {
   /// Enqueues a repeatable keyboard command to run on the next frame, coalesced with any other repeats.
   fn queue_command(&mut self, f: impl FnOnce(&mut CommandQueue), cx: &mut Context<Self>) {
     f(&mut self.commands);
+    trace::input("key");
     cx.notify();
   }
 
@@ -921,6 +924,7 @@ impl Viewer {
     } else {
       self.commands.push_undo(repeat);
     }
+    trace::input("key");
     cx.notify();
   }
 
@@ -930,6 +934,7 @@ impl Viewer {
     } else {
       self.commands.push_redo(repeat);
     }
+    trace::input("key");
     cx.notify();
   }
 
@@ -941,6 +946,9 @@ impl Viewer {
       return;
     }
     let started = Instant::now();
+    if std::mem::take(&mut self.commands_left) {
+      trace::input("key");
+    }
     let mut commands = std::mem::take(&mut self.commands);
     let mut host = DesktopCommandHost {
       viewer: self,
@@ -951,6 +959,7 @@ impl Viewer {
       Some(b) => commands.flush(&mut host, || b.saturating_sub(started.elapsed()).as_micros() as u64),
       None => commands.flush_before_input(&mut host),
     };
+    self.commands_left = !commands.is_empty();
     self.commands = commands;
     if res.touched_editor {
       self.apply_delta(cx);
@@ -2754,6 +2763,7 @@ pub fn run(mut opts: Options) {
               flush_backoff: FlushBackoff::default(),
               last_view: None,
               commands: CommandQueue::new(),
+              commands_left: false,
               automation: automation_channel.map(automation::Automation::new),
             };
             if v.automation.is_some() {

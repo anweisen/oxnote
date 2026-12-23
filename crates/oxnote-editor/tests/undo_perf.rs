@@ -2025,6 +2025,44 @@ fn fail_after(ed: &mut Editor<CountingStorage>, storage: &CountingStorage, undo:
   assert!(res.is_err());
 }
 
+/// The host shows what a failed command changed, and what reached the log although its write failed.
+#[test]
+fn a_queued_undo_that_failed_still_updates_the_canvas() {
+  let (mut ed, _, storage, ..) = editor_with_fault(Page::new(""));
+  for i in 0..4 {
+    let at = Point::new(i as f32 * 50.0, 100.0);
+    ed.insert_image(&tiny_png(), (1, 1), at, 40.0, None).unwrap();
+  }
+  ed.store_mut().unwrap().set_segment_limit(1);
+  let mut host = MockHost::new(ed);
+  let mut q = CommandQueue::new();
+  storage.appends.store(0, Ordering::Relaxed);
+  storage.landing.store(0, Ordering::Relaxed);
+  storage.fail_on.store(2, Ordering::Relaxed);
+  // the first one starts a segment and is written alone
+  (0..3).for_each(|_| q.push_undo(false));
+  let res = q.flush(&mut host, || 8_000);
+  assert_eq!(
+    (host.ed.undo_len(), host.ed.redo_len()),
+    (3, 1),
+    "one of the steps is written"
+  );
+  assert!(res.touched_editor);
+
+  storage.fail_on.store(0, Ordering::Relaxed);
+  host.ed.undo_many(2).unwrap();
+  storage.appends.store(0, Ordering::Relaxed);
+  storage.landing.store(100, Ordering::Relaxed);
+  storage.fail_on.store(1, Ordering::Relaxed);
+  q.push_undo(false);
+  assert!(q.flush(&mut host, || 8_000).touched_editor);
+  storage.fail_on.store(0, Ordering::Relaxed);
+  // the only step was done already: this undo finds that out
+  q.push_undo(false);
+  assert!(q.flush(&mut host, || 8_000).touched_editor);
+  assert_eq!((host.ed.undo_len(), host.ed.redo_len()), (0, 4));
+}
+
 fn reopened(storage: &CountingStorage, page: PageId) -> Page {
   let mut ed = Editor::new(Store::open(storage.clone(), Uuid::new_v4()).unwrap());
   ed.open_page(page).unwrap();
