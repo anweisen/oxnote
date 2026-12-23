@@ -111,6 +111,8 @@ function draw(waited = 0) {
     sendTiles();
   }
   fetchAssets();
+  // a queued key may have changed what needs the page laid out again
+  prepareMore();
   if (more) redraw();
   else restTimer = setTimeout(() => viewer.rest(), REST_MS);
 }
