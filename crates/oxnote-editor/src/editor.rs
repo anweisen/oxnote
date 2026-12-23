@@ -722,10 +722,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Read what other devices wrote; returns the number of new operations, also of those the store read by itself since
-  /// the last call. The page is reloaded or the changed blocks are, and a text box or selection whose block disappeared is dropped. The open text
-  /// box writes its pending edits first and then shows the merged text, so typing on never overwrites what other
-  /// devices wrote. While they cannot be written (edits are paused, [`Store::writable`]) they stay in the box, on top
-  /// of what others wrote, until a refresh ends the pause.
+  /// the last call. The page is reloaded or the changed blocks are, and a text box or selection whose block disappeared
+  /// is dropped. The open text box writes its pending edits first and then shows the merged text, so typing on never
+  /// overwrites what other devices wrote. While they cannot be written (edits are paused, [`Store::writable`]) they
+  /// stay in the box, on top of what others wrote, until a refresh ends the pause.
   pub fn refresh(&mut self) -> Result<usize, EditorError> {
     let unwritten = |ed: &Self| ed.text.as_ref().is_some_and(|t| t.stored && t.dirty);
     // twice: the first try may fail after it reached the log, which the second one notices
@@ -771,9 +771,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.news += n;
     self.reads += 1;
-    self.invalidate(true);
-    match before.and_then(|b| self.changed_since(&b)) {
-      Some(changed) => self.delta.changed_blocks.extend(changed),
+    let changed = before.and_then(|b| self.changed_since(&b));
+    self.invalidate(changed.as_ref().is_none_or(|c| c.ink));
+    match changed {
+      Some(changed) => self.delta.changed_blocks.extend(changed.blocks),
       None => self.delta.reload = true,
     }
     // while the box is being written, that merges it; if its page cannot be loaded, its next write does or fails
@@ -860,7 +861,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.delta.changed_blocks.push(id);
     self.record(vec![change]);
-    self.invalidate(true);
+    let ink = self.page.is_some_and(|p| self.carry_ink(p, &[(id, false)]));
+    self.invalidate(ink);
     self.bounds.remove(&id);
   }
 

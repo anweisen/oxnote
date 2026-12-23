@@ -1560,9 +1560,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
 
     let open_page = self.page;
-    // looks at every block of the page, so only when the answer matters
-    let mut anchored_ink = None;
-
+    let mut moved_blocks = Vec::new();
     for &id in &batch.block_order {
       let entry = &batch.blocks[&id];
       if !entry.touched || entry.base == entry.cur {
@@ -1588,10 +1586,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           || non_empty_ink(&entry.cur)
           || (moved && matches!(&entry.base, Some(p) if matches!(p.block.content, BlockContent::Ink(_))))
           || (moved && matches!(&entry.cur, Some(p) if matches!(p.block.content, BlockContent::Ink(_))))
-          || (moved
-            && !drop_index
-            && self.index.is_some()
-            && *anchored_ink.get_or_insert_with(|| open_page.is_some_and(|p| self.page_has_anchored_ink(p))))
         {
           let deleted_now_empty = entry.cur.is_none()
             && !entry.content_replaced
@@ -1608,8 +1602,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           if !deleted_now_empty && !created_empty {
             drop_index = true;
           }
+        } else if moved {
+          let is_pdf =
+            |p: &Option<Arc<Placed>>| matches!(p, Some(p) if matches!(p.block.content, BlockContent::PdfPage(_)));
+          moved_blocks.push((id, is_pdf(&entry.base) || is_pdf(&entry.cur)));
         }
       }
+    }
+    if !drop_index && self.index.is_some() {
+      drop_index = open_page.is_some_and(|p| self.carry_ink(p, &moved_blocks));
     }
 
     if drop_cache || drop_index {
@@ -1669,13 +1670,26 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  fn page_has_anchored_ink(&self, page: PageId) -> bool {
-    let Some(data) = self.loaded_page(page) else {
+  /// Whether ink on `page` lies where it does because of one of `moved` (and whether that is a PDF page), which may be
+  /// gone.
+  pub(super) fn carry_ink(&self, page: PageId, moved: &[(BlockId, bool)]) -> bool {
+    let Some(data) = self.loaded_page(page).filter(|_| !moved.is_empty()) else {
       return false;
     };
-    data.blocks.values().any(|b| {
-      b.block.anchor.is_some() && matches!(b.block.content, BlockContent::Ink(_) | BlockContent::PdfPage(_))
-        || matches!(b.block.anchor, Some(Anchor::Block { .. } | Anchor::PdfPage { .. }))
+    let anchored = data.blocks.values().filter(|b| b.block.anchor.is_some());
+    let mut ink = anchored.filter(|b| matches!(b.block.content, BlockContent::Ink(_)));
+    ink.any(|b| {
+      let mut on = b.block.anchor;
+      for _ in 0..=32 {
+        match on {
+          Some(Anchor::Block { block }) if moved.iter().any(|m| m.0 == block) => return true,
+          Some(Anchor::Block { block }) => on = data.blocks.get(&block).and_then(|b| b.block.anchor),
+          // whichever block shows it: a change of PDF pages takes the whole page anyway
+          Some(Anchor::PdfPage { .. }) => return moved.iter().any(|m| m.1),
+          None => return false,
+        }
+      }
+      true
     })
   }
 }

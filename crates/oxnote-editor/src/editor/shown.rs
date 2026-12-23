@@ -43,8 +43,8 @@ impl PageContext for Context<'_> {
 }
 
 impl<S: Storage, C: Storage> Editor<S, C> {
-  /// Each of `ids` once, as [`Editor::page`] has it now (with unwritten text); `None` if it is not shown. Ink is shared,
-  /// not copied: drop it before the next edit.
+  /// Each of `ids` once, as [`Editor::page`] has it now (with unwritten text); `None` if it is not shown. Ink is
+  /// shared, not copied: drop it before the next edit.
   pub fn shown_blocks(&mut self, ids: &[BlockId]) -> Vec<(BlockId, Option<ShownBlock>)> {
     let mut seen = HashSet::new();
     let ids: Vec<_> = ids.iter().copied().filter(|b| seen.insert(*b)).collect();

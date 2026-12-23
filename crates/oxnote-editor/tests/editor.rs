@@ -1155,6 +1155,129 @@ fn a_box_changed_remotely_is_the_only_block_to_show_again() {
   assert!(a.take_delta().reload);
 }
 
+/// A page with a layer of ink, a text box and ink anchored to the box, open on one device and written by another.
+fn ink_and_a_box_with_ink() -> (Editor<MemoryStorage>, Store<MemoryStorage>, BlockId) {
+  let (mut a, _, text) = two_devices_with_a_box();
+  draw_with(&mut a, Tool::Pen, &[(0.0, 200.0), (50.0, 200.0)]);
+  let mut other = Store::open(a.store().unwrap().storage().clone(), Uuid::from_u128(0xcccc)).unwrap();
+  let points = [(0.0, 50.0), (50.0, 50.0)].map(|(x, y)| oxnote_core::InkPoint::with_pressure(x, y, 0.5));
+  let mut stroke = strokes(&a.page().unwrap())[0].clone();
+  stroke.id = oxnote_core::StrokeId::new();
+  stroke.points = points.into_iter().collect();
+  let ink = oxnote_core::InkContent { strokes: vec![stroke] };
+  let mut block = Block::new(Point::ZERO, BlockContent::Ink(ink));
+  block.anchor = Some(oxnote_core::Anchor::Block { block: text });
+  other
+    .apply(
+      vec![Op::CreateBlock {
+        page: a.page_id().unwrap(),
+        pos: "a5".into(),
+        block,
+      }],
+      5,
+    )
+    .unwrap();
+  sync(&other, &mut a);
+  a.prepare_hits().unwrap();
+  a.take_delta();
+  (a, other, text)
+}
+
+fn draw_with(ed: &mut Editor<MemoryStorage>, tool: Tool, pts: &[(f32, f32)]) {
+  ed.set_tool(tool).unwrap();
+  draw(ed, pts);
+}
+
+/// How many strokes the eraser takes at `y`.
+fn erased_at(ed: &mut Editor<MemoryStorage>, y: f32) -> usize {
+  ed.take_delta();
+  draw_with(ed, Tool::Eraser, &[(30.0, y - 5.0), (30.0, y + 5.0)]);
+  ed.take_delta().removed_strokes.len()
+}
+
+#[test]
+fn text_from_another_device_keeps_the_strokes_ready_for_the_eraser() {
+  let (mut a, mut other, text) = ink_and_a_box_with_ink();
+  let page = a.page_id().unwrap();
+  let mut near = a.block(text).unwrap();
+  (near.id, near.position) = (BlockId::new(), Point::new(300.0, 0.0));
+  let new = near.id;
+  // new, moved, and gone
+  for op in [
+    Op::CreateBlock {
+      page,
+      pos: "a6".into(),
+      block: near,
+    },
+    moved(new, Point::new(320.0, 0.0)),
+    Op::DeleteBlock { id: new },
+  ] {
+    other.apply(vec![op], 6).unwrap();
+    sync(&other, &mut a);
+    let delta = a.take_delta();
+    assert_eq!((delta.reload, delta.changed_blocks), (false, vec![new]));
+    assert!(a.has_hit_index());
+  }
+  // the box that holds ink, typed into
+  let mut b = Editor::new(other);
+  b.open_page(page).unwrap();
+  b.set_tool(Tool::Text).unwrap();
+  b.tick(1000).unwrap();
+  b.text_click(Point::new(30.0, 30.0)).unwrap();
+  b.text_insert("more ").unwrap();
+  b.text_blur().unwrap();
+  sync(b.store().unwrap(), &mut a);
+  assert_eq!(a.take_delta().changed_blocks, [text]);
+  assert!(a.has_hit_index());
+  assert_eq!((erased_at(&mut a, 80.0), erased_at(&mut a, 200.0)), (1, 1));
+}
+
+fn moved(id: BlockId, position: Point) -> Op {
+  Op::UpdateBlock {
+    id,
+    position: Some(position),
+    size: Default::default(),
+    anchor: Default::default(),
+    pos: None,
+    content: None,
+  }
+}
+
+#[test]
+fn the_eraser_finds_ink_that_moved_with_its_box_on_another_device() {
+  let (mut a, mut other, text) = ink_and_a_box_with_ink();
+  other.apply(vec![moved(text, Point::new(30.0, 330.0))], 6).unwrap();
+  sync(&other, &mut a);
+  assert_eq!((erased_at(&mut a, 80.0), erased_at(&mut a, 380.0)), (0, 1));
+  // and none that is gone
+  let (mut a, mut other, _) = ink_and_a_box_with_ink();
+  let ink = a.page().unwrap().blocks[1].id;
+  other.apply(vec![Op::DeleteBlock { id: ink }], 6).unwrap();
+  sync(&other, &mut a);
+  assert_eq!(erased_at(&mut a, 200.0), 0);
+}
+
+/// Only what carries ink takes the strokes' places with it.
+#[test]
+fn moving_a_box_beside_anchored_ink_keeps_the_strokes_ready() {
+  let (mut a, _, text) = ink_and_a_box_with_ink();
+  a.set_tool(Tool::Text).unwrap();
+  a.tick(2000).unwrap();
+  a.text_click(Point::new(300.0, 300.0)).unwrap();
+  a.text_insert("beside").unwrap();
+  a.text_blur().unwrap();
+  assert!(a.has_hit_index(), "written");
+  let new = a.page().unwrap().blocks.last().unwrap().id;
+  a.select(vec![Item::Block(new)]);
+  a.move_selection(5.0, 5.0).unwrap();
+  assert!(a.has_hit_index(), "moved");
+  a.undo().unwrap();
+  assert!(a.has_hit_index(), "undone");
+  a.select(vec![Item::Block(text)]);
+  a.move_selection(0.0, 300.0).unwrap();
+  assert_eq!((erased_at(&mut a, 80.0), erased_at(&mut a, 380.0)), (0, 1));
+}
+
 #[test]
 fn a_page_with_another_background_is_shown_again() {
   let (mut a, b, _) = two_devices_with_a_box();
