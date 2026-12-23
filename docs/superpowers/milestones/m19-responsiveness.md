@@ -78,7 +78,7 @@ undo of a picture or PDF delete in a session is 2 to 5 µs slower than before.
 
 ### M19-3 PDF pages load only once they are in view
 
-Status: in progress.
+Status: implemented (2026-12-23), DX12 and the feel to be checked on the Windows laptop.
 
 Report (user, 2026-12-22): scrolling at medium speed through about 600 PDF pages at Fit width shows placeholders, then
 blurred pages, then sharp ones, for nearly every page.
@@ -89,13 +89,14 @@ scrolling never leaves a queue of pages that were passed long ago. Images on a p
 Done (2026-12-23, waits for a check on Windows): the canvas lists everything a frame lacks, most urgent first by
 distance, direction and speed, and the list replaces the host's queue (`schedule.rs`), so passed pages are dropped
 before they start. Pages within about 4 s are kept whole at 1 px/pt (readable), then sharp tiles ahead; while zooming,
-no sharp tiles are loaded ahead. The desktop renders on one thread per two hardware threads (1 to 6), below the UI
-thread's priority, several in one PDF, stages tiles into GPU memory on the workers (`stage.rs`, reusing textures and
-staging buffers), and shows each tile as it is done (one job per frame before). Tiles are 1024 px on desktop and 512 px
-on web, because every tile interprets its whole page. Images are decoded once at the size shown, not first as a
-thumbnail (16 to 40 ms either way), and follow the same order. Unstaged uploads share 8 MiB per frame at rest and 1 MiB
-in row strips while the view moves or a stroke/lasso/drag is active; an image that does not fit beside the tiles of a
-frame goes up alone in the next one. Frames drawn for a pointer event load nothing.
+no sharp tiles are loaded ahead, nor another size of an image near the view, and one frame after the zoom asks for what
+that left out. The desktop renders on one thread per two hardware threads (1 to 6), below the UI thread's priority,
+several in one PDF, stages tiles into GPU memory on the workers (`stage.rs`, reusing textures and staging buffers), and
+shows each tile as it is done (one job per frame before). Tiles are 1024 px on desktop and 512 px on web, because every
+tile interprets its whole page. Images are decoded once at the size shown, not first as a thumbnail (16 to 40 ms either
+way), and follow the same order. Unstaged uploads share 8 MiB per frame at rest and 1 MiB in row strips while the view
+moves or a stroke/lasso/drag is active; an image that does not fit beside what a frame already uploaded waits for the
+next one, which it has alone if it is in view and tiles were in its way. Frames drawn for a pointer event load nothing.
 
 Memory: the tile budget is 12 times the view's pixels, at least 48 MiB, for the view, as much ahead and a third for
 whole pages, and 48 MiB for tiles last seen, so going back to a place just left shows it at once: 96 to 256 MiB in all
@@ -119,7 +120,7 @@ the small), but still one worker without a shared font cache.
 
 ### M19-4 Zooming makes parts blurry before they are sharp again
 
-Status: in progress.
+Status: implemented (2026-12-23), to be checked on the Windows laptop.
 
 Report (user, 2026-12-22): while zooming in or out, parts of PDF pages get more blurred and then clear again.
 

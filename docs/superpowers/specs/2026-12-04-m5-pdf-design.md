@@ -221,15 +221,15 @@ depend on hayro: it asks the host for tiles and the host renders them with `oxno
   tiles wait for their upload, and end with their font and glyph caches after 2 s without work. Web: one worker
   capped by tiles/time (2 tiles or 16 ms) and 13 MiB on their way, uploading rows directly from JS via `ImageData` on
   WebGL, or inline in strips of 256 rows.
-- Textures: an LRU with a byte budget (`pdf_cache_bytes` reports usage); after each frame the least recently drawn
-  tiles beyond the budget are dropped, tiles drawn in that frame never are. The budget is 12 times the view's pixels,
-  at least 48 MiB (`budget_for`): tiles have up to four times the view's pixels, so that is the view, as much again
-  ahead, and a third for whole pages. Beside that the budget has 48 MiB (`VISITED_BUDGET`, at most half) for tiles last
-  seen in view, which loading ahead does not push out; the two are 96 to 256 MiB together, and nothing is kept above it
-  but the view itself. A page switch keeps 24 MiB, whole pages last to go. After 5 s without scrolling `rest` keeps the
-  view, what is near it, tiles last seen up to 48 MiB with those (`REST_BUDGET`, what was always held before M19-3) and
-  16 MiB of whole pages, and frees the staging pool. Another notebook frees everything (`clear_notebook`), and what
-  workers of the old one still finish is not kept.
+- Textures: an LRU with a byte budget (`pdf_cache_bytes` reports usage); after each frame the least recently drawn tiles
+  beyond the budget are dropped, tiles drawn in that frame never are. The budget is 12 times the view's pixels, at least
+  48 MiB (`budget_for`): tiles have up to four times the view's pixels, so that is the view, as much again ahead, and a
+  third for whole pages. Beside that the budget has 48 MiB (`VISITED_BUDGET`, at most half) for tiles last seen in view,
+  which loading ahead does not push out; the two are 96 to 256 MiB together, and nothing is kept above it but the view
+  itself and, beside a view that fills it, the whole pages next to it. A page switch keeps 24 MiB, whole pages last to
+  go. After 5 s without scrolling `rest` keeps the view, what is near it, tiles last seen up to 48 MiB with those
+  (`REST_BUDGET`, what was always held before M19-3) and 16 MiB of whole pages, and frees the staging pool. Another
+  notebook frees everything (`clear_notebook`), and what workers of the old one still finish is not kept.
 - Tests: GPU-free tile math and cache tests (`src/pdf.rs`); golden `pdf_tiles` on llvmpipe renders a generated
   PDF in a scaled block, checks that the first frame shows the placeholder and asks for exactly the tile and
   the page, that an anchored annotation draws above the tile, that a hidden page and its annotation draw nothing

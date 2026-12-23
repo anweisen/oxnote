@@ -6466,6 +6466,189 @@ fn zooming_loads_a_near_image_once() {
   v.zoom_at(1.35, Point::ZERO);
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
   assert_eq!(near(&mut canvas), [], "another size of it can wait");
+  assert_eq!(frames_until_still(&gpu, &mut canvas, &v), 1, "the zoom ended");
+  let asked = near(&mut canvas);
+  assert_eq!(asked.len(), 1, "its size now");
+  for r in &asked {
+    let image = oxnote_canvas::decode_image(store.get(&r.key.hash).unwrap(), r.key.max_side, false).unwrap();
+    canvas.set_image(r.key, image);
+  }
+  assert_eq!(frames_until_still(&gpu, &mut canvas, &v), 1, "uploaded");
+  assert_eq!(near(&mut canvas), []);
+  v.zoom_at(0.9, Point::ZERO);
   oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
-  assert!(!near(&mut canvas).is_empty(), "the zoom ended");
+  assert!(!canvas.is_loading(), "nothing was held back");
+}
+
+/// Draws frames as a host does without input, while the canvas asks for them; how many.
+fn frames_until_still(gpu: &Gpu, canvas: &mut Canvas, v: &View) -> usize {
+  let mut frames = 0;
+  while canvas.is_loading() {
+    oxnote_canvas::render_step_to_rgba(&gpu.device, &gpu.queue, canvas, v);
+    frames += 1;
+    assert!(frames < 50, "keeps drawing");
+  }
+  frames
+}
+
+/// Sharp PDF tiles near the view wait while zooming; they are asked for once the zoom has ended, without further input.
+#[test]
+fn near_pdf_tiles_follow_when_a_zoom_ends() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &big_pdf_page(&pdf), &nb, &store);
+  let mut v = view((400, 200), 5.5, Point::new(0.0, 98.0));
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  while fulfill_pdf(&mut canvas, file.as_ref()) > 0 {
+    frames_until_still(&gpu, &mut canvas, &v);
+  }
+  // the same tiles fill the view, others come near
+  v.zoom_at(0.8, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert_eq!(canvas.pdf_tiles_pending(), 0, "none ahead of a zoom");
+  assert_eq!(frames_until_still(&gpu, &mut canvas, &v), 1);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0, "the zoom ended");
+  frames_until_still(&gpu, &mut canvas, &v);
+  assert_eq!(canvas.pdf_tiles_pending(), 0);
+  v.zoom_at(1.05, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(!canvas.is_loading(), "nothing was held back");
+  // what a closed page held back is of no interest
+  v.zoom_at(1.02, Point::ZERO);
+  v.origin.y = 225.0;
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(canvas.is_loading());
+  canvas.clear_page();
+  assert!(!canvas.is_loading());
+}
+
+/// The smaller decode of a near image is kept until the one for the new zoom is there.
+#[test]
+fn a_near_image_stays_until_its_new_size_is_there() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let mut picture = |side: u32, y: f32, size: f32| {
+    let img = image::RgbaImage::from_pixel(side, side, image::Rgba([90, 0, 0, 255]));
+    image_block(10.0, y, put_png(&mut nb, &mut store, &img), Size::new(size, size))
+  };
+  let p = page(vec![picture(640, 380.0, 360.0), picture(1024, 6000.0, 760.0)]);
+  let near = view((500, 300), 1.0, Point::ZERO);
+  let v = view((500, 300), 1.5, Point::new(0.0, 200.0));
+  // with the zoom of the frame before it, and with another
+  for (zoom, more) in [(1.5, 0), (1.0, 1)] {
+    let far = view((500, 300), zoom, Point::new(0.0, 6000.0));
+    let mut canvas = async_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    let mut bytes = Vec::new();
+    for at in [&near, &far] {
+      oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, at);
+      assert_eq!(fulfill_images(&mut canvas, &store).len(), 1);
+      frames_until_still(&gpu, &mut canvas, at);
+      bytes.push(canvas.image_cache_bytes());
+    }
+    // no room for both, but for a larger decode of the near one
+    canvas.set_image_budget(bytes[1] - 1);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    assert_eq!(frames_until_still(&gpu, &mut canvas, &v), more);
+    assert_eq!(canvas.image_cache_bytes(), bytes[0], "the far one is dropped");
+    assert_eq!(canvas.images_requested(), 1);
+    let shown = View {
+      origin: Point::new(0.0, 380.0),
+      ..v
+    };
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &shown);
+    let asked = canvas.take_image_requests();
+    let urgency = (asked.len(), asked[0].priority);
+    assert_eq!(urgency, (1, 1), "something of it shows: {asked:?}");
+  }
+}
+
+/// The images of a frame stay within its upload budget: a large one waits for the next frame if a small one went before
+/// it. Only one in view keeps the PDF tiles of that frame back, and none of a closed page.
+#[test]
+fn a_large_image_waits_behind_a_small_one() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store, pdf, bytes) = pdf_notebook();
+  let file = oxnote_pdf::open(bytes).expect("test pdf");
+  let mut blocks = big_pdf_page(&pdf).blocks;
+  let mut put = |px: u32, y: f32| {
+    let img = image::RgbaImage::from_pixel(px, px, image::Rgba([px as u8, 0, 0, 255]));
+    let block = image_block(10.0, y, put_png(&mut nb, &mut store, &img), Size::new(48.0, 48.0));
+    blocks.push(block);
+  };
+  put(16, 10.0);
+  put(64, 30.0);
+  let p = page(blocks);
+  let v = view((200, 100), 4.0, Point::ZERO);
+  let (small, large) = (1364, 21_844);
+  let deliver_tiles = |canvas: &mut Canvas, tiles: &[oxnote_canvas::PdfTileRequest]| {
+    for r in tiles {
+      let (w, h) = r.size_px;
+      canvas.set_pdf_tile(r.key, r.size_px, vec![200; (w * h * 4) as usize]);
+    }
+  };
+  let deliver_images = |canvas: &mut Canvas, budget: u64| {
+    canvas.set_upload_budget(u64::MAX);
+    canvas.set_page(d, q, &p, &nb, &store);
+    oxnote_canvas::render_step_to_rgba(d, q, canvas, &v);
+    canvas.set_upload_budget(budget);
+  };
+  let mut canvas = async_canvas(&gpu);
+  deliver_images(&mut canvas, 20_000);
+  assert_eq!(fulfill_images(&mut canvas, &store).len(), 2);
+  let frame_of = |canvas: &mut Canvas, v: &View| {
+    canvas.begin_frame(Point::ZERO);
+    oxnote_canvas::render_step_to_rgba(d, q, canvas, v);
+    let stats = canvas.frame_stats();
+    (stats.pdf_upload_bytes > 0, stats.image_upload_bytes)
+  };
+  let frame = |canvas: &mut Canvas| frame_of(canvas, &v);
+  assert_eq!(frame(&mut canvas), (false, small), "not both");
+  assert!(canvas.is_loading());
+  assert_eq!(frame(&mut canvas), (false, large), "alone it may exceed the budget");
+
+  // both in view: tiles that arrive after a frame of images take the next turn
+  let both = view((200, 200), 4.0, Point::ZERO);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &p, &nb, &store);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &both);
+  canvas.set_upload_budget(20_000);
+  assert_eq!(fulfill_images(&mut canvas, &store).len(), 2);
+  let tiles = canvas.take_pdf_requests();
+  assert_eq!(frame_of(&mut canvas, &both), (false, small));
+  deliver_tiles(&mut canvas, &tiles);
+  assert_eq!(frame_of(&mut canvas, &both), (true, 0));
+  assert_eq!(frame_of(&mut canvas, &both), (false, large));
+
+  // beside PDF tiles the small image in view fits (or not: `budget`); the large one is only near and keeps no tile back
+  for (budget, close, next) in [(20_000, false, true), (1_500, false, false), (1_500, true, true)] {
+    let mut canvas = async_canvas(&gpu);
+    canvas.set_page(d, q, &p, &nb, &store);
+    let whole = view((200, 200), 1.0, Point::ZERO);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &whole);
+    assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
+    upload_waiting(&gpu, &mut canvas, &whole);
+    deliver_images(&mut canvas, budget);
+    let tiles = canvas.take_pdf_requests();
+    assert!(!tiles.is_empty());
+    deliver_tiles(&mut canvas, &tiles);
+    assert_eq!(fulfill_images(&mut canvas, &store).len(), 2);
+    let fits = if budget == 20_000 { small } else { 0 };
+    assert_eq!(frame(&mut canvas), (true, fits));
+    if close {
+      canvas.clear_page();
+      canvas.set_page(d, q, &p, &nb, &store);
+      deliver_tiles(&mut canvas, &tiles);
+    }
+    assert_eq!(
+      frame(&mut canvas).0,
+      next,
+      "tiles go on, budget {budget}, closed {close}"
+    );
+  }
 }

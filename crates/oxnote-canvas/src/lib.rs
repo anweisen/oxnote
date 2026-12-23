@@ -132,6 +132,8 @@ pub struct Canvas {
   upload_budget: u64,
   /// An image in view did not fit beside the PDF tiles of the last frame: the next one uploads it and no tiles.
   image_held: bool,
+  /// The last frame zoomed and left out what is near the view: the next one asks for it if the zoom has ended.
+  zoom_held: bool,
   /// Offscreen texture and readback buffer of `render_to_rgba`, kept while the size stays.
   readback: Option<Readback>,
   /// Decoded images `set_page` prepared lately.
@@ -244,6 +246,7 @@ impl Canvas {
       readback: None,
       upload_budget: DEFAULT_UPLOAD_BUDGET,
       image_held: false,
+      zoom_held: false,
       images: ImageCpuCache::default(),
       image_requests: Vec::new(),
       missing_listed: false,
@@ -338,6 +341,8 @@ impl Canvas {
     self.lifted_strokes.clear();
     self.lifted_current.clear();
     self.plan = None;
+    self.image_held = false;
+    self.zoom_held = false;
     self.renderer.clear_page();
     self.renderer.pdf_tiles.trim_to_pages(pdf::PAGE_SWITCH_BUDGET);
   }
@@ -628,13 +633,14 @@ impl Canvas {
 
   /// Whether images or PDF tiles that are here still wait for their upload (a few MB per frame, visible ones first), the
   /// last frame drew ink of a tile still to upload at a coarser level, or only the part on screen
-  /// ([`Canvas::set_shown`]). Hosts keep requesting frames while this is true.
+  /// ([`Canvas::set_shown`]), or a zoom left out what is near the view. Hosts keep requesting frames while this is true.
   pub fn is_loading(&self) -> bool {
     self.renderer.images_pending()
       || !self.renderer.pending_image_uploads.is_empty()
       || self.pdf_uploads_waiting() > 0
       || self.renderer.ink_missing()
       || self.renderer.partly_drawn()
+      || self.zoom_held
   }
 
   /// PDF tiles handed in and not uploaded yet: a host that must save memory renders no more until they are.
@@ -935,7 +941,9 @@ impl Canvas {
     for upload in uploads {
       self.renderer.upload_tile(device, queue, upload);
     }
-    let pdf = self.renderer.pdf_tiles.frame(slots, k, &motion).draws;
+    let pdf = self.renderer.pdf_tiles.frame(slots, k, &motion);
+    self.zoom_held = pdf.held;
+    let pdf = pdf.draws;
     let images = self.load_images(device, queue, view, &motion, sent, budget);
     let pictures = self.renderer.pictures(&pdf, &images);
     self.plan = Some(Plan {
@@ -985,8 +993,9 @@ impl Canvas {
     pdf_bytes: u64,
     budget: u64,
   ) -> Vec<Option<ImageKey>> {
-    let in_view = self.rank_delivered_images(motion);
-    self.image_held = self.renderer.upload_delivered(device, queue, budget, pdf_bytes) && in_view;
+    self.rank_delivered_images(motion);
+    self.renderer.upload_delivered(device, queue, budget, pdf_bytes);
+    self.image_held = pdf_bytes > 0 && self.image_waits_in_view(motion);
     self.image_requests.clear();
     let arrived: HashSet<ImageKey> = self.renderer.pending_image_uploads.iter().map(|(k, _)| *k).collect();
     let gpu = &mut self.renderer.image_gpu;
@@ -1053,9 +1062,17 @@ impl Canvas {
       room -= cost;
       match resident {
         Some(r) => gpu.keep(&r),
-        // the next frames may need another size: only what would show nothing is loaded
-        None if motion.zooming() && gpu.best(&q.hash, side, false).is_some() => {}
-        None => wanted.push((3, eta, key(q, side), q.asset)),
+        None => {
+          // shown until its new size is there
+          let smaller = gpu.best(&q.hash, side, false);
+          smaller.inspect(|r| gpu.keep(r));
+          // the next frames may need another size: only what would show nothing is loaded
+          if motion.zooming() && smaller.is_some() {
+            self.zoom_held = true;
+          } else {
+            wanted.push((3, eta, key(q, side), q.asset));
+          }
+        }
       }
     }
     wanted.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
@@ -1075,12 +1092,20 @@ impl Canvas {
     draws
   }
 
-  /// Puts the images handed in that are seen soonest first and drops those no longer near the view. Returns whether
-  /// the first is in view.
-  fn rank_delivered_images(&mut self, motion: &Motion) -> bool {
+  /// Whether the next image to upload is in view.
+  fn image_waits_in_view(&self, motion: &Motion) -> bool {
+    let (Some((next, _)), Some(scene)) = (self.renderer.pending_image_uploads.front(), &self.scene) else {
+      return false;
+    };
+    let shows = |q: &scene::ImageQuad| q.hash == next.hash && motion.eta(q.rect) <= 0.0;
+    scene.images.iter().any(shows)
+  }
+
+  /// Puts the images handed in that are seen soonest first and drops those no longer near the view.
+  fn rank_delivered_images(&mut self, motion: &Motion) {
     let waiting = &mut self.renderer.pending_image_uploads;
     if waiting.is_empty() {
-      return false;
+      return;
     }
     let reach = motion.reach(2.0 * IMAGES_AHEAD_SECS, IMAGES_AHEAD_VIEWPORTS);
     let mut due: HashMap<ContentHash, f32> = HashMap::new();
@@ -1094,7 +1119,6 @@ impl Canvas {
     waiting
       .make_contiguous()
       .sort_by(|(a, _), (b, _)| due[&a.hash].total_cmp(&due[&b.hash]));
-    waiting.front().is_some_and(|(key, _)| due[&key.hash] <= 0.0)
   }
 
   /// PDF tiles the last `render` was missing in view or near it, most urgent first. Render each with the host's PDF

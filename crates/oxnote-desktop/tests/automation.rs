@@ -1882,6 +1882,45 @@ fn a_full_image_budget_goes_idle() {
   stop(app, c);
 }
 
+/// What a zoom left out near the view is loaded once the zoom has ended, without further input, and then the window
+/// rests.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn near_images_follow_when_a_zoom_ends() {
+  let dir = TempDir::new("zoom-ends");
+  let notebook = synthetic_memory_notebook(&dir, false);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let page = c.ok(json!({"cmd": "page", "index": 9}));
+  assert!(page.to_string().contains("Images 1"), "{page}");
+  c.ok(json!({"cmd": "wait_idle"}));
+  let zoom_to = |c: &mut Client, to: f64| {
+    let dy = (to / zoom(&state(c))).ln() * f64::from(oxnote_canvas::nav::ZOOM_PX);
+    c.ok(json!({"cmd": "wheel", "x": 1, "y": 1, "dy": dy, "unit": "pixels", "ctrl": true}));
+  };
+  // all images are small now, but the first two were seen larger
+  zoom_to(&mut c, 0.5);
+  c.ok(json!({"cmd": "wait_idle"}));
+  let stats = |c: &mut Client| c.ok(json!({"cmd": "stats"}));
+  let decodes = |s: &Value| s["image_decodes"].as_u64().unwrap();
+  let before = decodes(&stats(&mut c));
+  zoom_to(&mut c, 0.66);
+  let start = Instant::now();
+  while decodes(&stats(&mut c)) == before {
+    assert!(
+      start.elapsed() < QUICK,
+      "the third image keeps its size: {}",
+      state(&mut c)
+    );
+    std::thread::sleep(Duration::from_millis(10));
+  }
+  c.ok(json!({"cmd": "wait_idle"}));
+  let rested = stats(&mut c);
+  assert_eq!(decodes(&rested), before + 1);
+  std::thread::sleep(Duration::from_millis(300));
+  assert_eq!(stats(&mut c)["frame_ms"], rested["frame_ms"], "no more frames");
+  stop(app, c);
+}
+
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_palm_stroke_just_before_the_pen_is_taken_back() {

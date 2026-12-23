@@ -334,6 +334,8 @@ impl Upload {
 pub struct PdfFrame {
   /// Per slot the tiles to draw, bottom first, each with the page rect it covers.
   pub draws: Vec<Vec<(Rect, PdfTileKey)>>,
+  /// Tiles near the view are missing and not asked for before the zoom has ended.
+  pub held: bool,
 }
 
 /// Uploaded tiles, those waiting for their upload, and what the last frame asks the host for. `T` is the GPU handle (a
@@ -464,7 +466,13 @@ impl<T> TileCache<T> {
       }
       let reach = match page < bucket {
         // the next frames may need another scale
-        true if motion.zooming() => visible,
+        true if motion.zooming() => {
+          out.held = out.held
+            || tiles(slot, bucket, sharp_reach).iter().any(|(r, rect)| {
+              motion.eta(*rect) > 0.0 && !self.tiles.contains_key(&r.key) && !self.failed.contains(&r.key)
+            });
+          visible
+        }
         true => sharp_reach,
         false => pages_reach,
       };

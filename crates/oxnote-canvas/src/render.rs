@@ -1394,15 +1394,11 @@ impl Renderer {
 
   /// Uploads images the host delivered until the frame, which already uploaded `sent` bytes, has uploaded about
   /// `budget`, dropping their pixels right after. The first may be larger if nothing else was uploaded, or it never
-  /// would be. Returns whether one is held back for what was uploaded before.
-  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64, mut sent: u64) -> bool {
-    let shared = sent > 0;
+  /// would be.
+  pub fn upload_delivered(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, budget: u64, mut sent: u64) {
     while let Some((_, next)) = self.pending_image_uploads.front() {
       let bytes = next.bytes();
-      if shared && sent + bytes > budget {
-        return true;
-      }
-      if sent >= budget.max(1) {
+      if sent > 0 && sent + bytes > budget {
         break;
       }
       let Some((key, d)) = self.pending_image_uploads.pop_front() else {
@@ -1417,7 +1413,6 @@ impl Renderer {
       drop(d);
       self.image_gpu.insert(key, picture, bytes);
     }
-    false
   }
 
   /// Writes the placeholder shapes of on-demand images whose state changed: `marks` holds (`Scene::images` index,
