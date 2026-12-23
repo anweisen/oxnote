@@ -15,7 +15,7 @@ use oxnote_store::state::apply_stroke_ops;
 use oxnote_store::{BlockState, FailedAppend, Op, Storage, Store};
 
 use super::{Editor, EditorError, FailedText, Source};
-use crate::change::{Change, Placed, into_inverse_group};
+use crate::change::{Change, Placed, TextEdit, compact, into_inverse_group};
 
 /// Outcome of a multi-step undo/redo batch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -562,9 +562,14 @@ fn stroke_payload_us(s: &Stroke) -> u64 {
 fn block_cost_us(content: &BlockContent) -> u64 {
   match content {
     BlockContent::Ink(ink) => 15 + ink.strokes.iter().map(stroke_payload_us).sum::<u64>(),
-    BlockContent::Text(_) => 40,
+    BlockContent::Text(text) => text_cost_us(text.items.len()),
     _ => 20,
   }
+}
+
+/// Working out an edit copies and compares the text a few times: about 0.2 us per formatted paragraph each.
+fn text_cost_us(items: usize) -> u64 {
+  40 + items as u64
 }
 
 /// Estimates the commit cost (in microseconds) of applying the inverse of `group`, short-circuiting past `cap_us`.
@@ -591,6 +596,7 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
     } if p.block.content == t.block.content => 15,
     Change::Block { from: Some(p), .. } => block_cost_us(&p.block.content),
     Change::Block { from: None, .. } => 15,
+    Change::Text(edit) => text_cost_us(edit.items()),
     Change::Document { from: Some(_), .. } => 40,
     Change::Document { from: None, .. } => 0,
     Change::Swap(v) => estimate_inverse_group_us(v, cap_us),
@@ -777,14 +783,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     })
   }
 
-  fn push_back_step(&mut self, undo: bool, step: Vec<Change>) {
+  fn push_back_step(&mut self, undo: bool, mut step: Vec<Change>) {
+    compact(&mut step);
     match undo {
       true => self.undo.push(step),
       false => self.redo.push(step),
     }
   }
 
-  fn push_done_step(&mut self, undo: bool, step: Vec<Change>) {
+  fn push_done_step(&mut self, undo: bool, mut step: Vec<Change>) {
+    compact(&mut step);
     if !step.is_empty() {
       match undo {
         true => self.redo.push(step),
@@ -819,6 +827,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             continue;
           }
           self.stage_block(batch, id, page, from, to, check, applied)?;
+        }
+        Change::Text(edit) => {
+          self.load_block(edit.id)?;
+          if let Some(cur) = self.placed_in(batch, edit.id)
+            && let Some(next) = edit.on(&cur)
+          {
+            self.stage_block(
+              batch,
+              edit.id,
+              edit.page,
+              Some(cur),
+              Some(Arc::new(next)),
+              check,
+              applied,
+            )?;
+          }
         }
         Change::Document { id, from, to } => {
           self.stage_document(batch, id, from, to, check, applied);
@@ -937,17 +961,29 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
 
     let cur = match (&from, self.loaded(id)) {
-      // the usual undo, without copying what the change holds already
-      (Some(f), Some(b)) if check && !has_strokes && !batch.blocks.contains_key(&id) => {
-        if b.pos != f.pos || b.block != f.block {
-          return Ok(());
-        }
+      // the usual undo and the usual edit of a text, without copying what the change holds already
+      (Some(f), Some(b))
+        if !has_strokes
+          && !batch.blocks.contains_key(&id)
+          && (check || matches!(f.block.content, BlockContent::Text(_)))
+          && (b.pos == f.pos && b.block == f.block) =>
+      {
         from
       }
       _ => {
         let cur = self.placed_in(batch, id);
-        if (check && cur != from) || (cur.is_none() && to.is_none()) {
+        if cur.is_none() && to.is_none() {
           return Ok(());
+        }
+        if check && cur != from {
+          // moved, or edited elsewhere in the text, which `Change::Text` allows for long ones
+          let (Some(now), Some(f), Some(t)) = (&cur, &from, &to) else {
+            return Ok(());
+          };
+          let Some(next) = TextEdit::new(id, page, f, t).and_then(|edit| edit.on(now)) else {
+            return Ok(());
+          };
+          to = Some(Arc::new(next));
         }
         cur
       }
@@ -1336,21 +1372,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     } else {
       Vec::new()
     };
-    // Release our Arc to the store's TextDoc so apply mutates it in place; the error path recovers it if needed.
+    // Release what is shared with the store so that it changes in place; the error path recovers it if needed.
     if self.writing_text
       && ops.len() == 1
-      && let Some(Change::Block {
-        id, from: Some(cur), ..
-      }) = &text_block
-      && self.text.as_ref().is_some_and(|t| {
-        t.base.as_ref().is_some_and(|b| match &cur.block.content {
-          BlockContent::Text(now) => b.content == *now && self.store().is_some_and(|s| s.same_text_base(*id, b)),
-          _ => false,
-        })
-      })
-      && let Some(t) = &mut self.text
+      && let (Some(t), Source::Store(s)) = (&mut self.text, &self.source)
     {
-      t.base = None;
+      t.base.take_if(|b| s.same_text_base(t.block, b));
     }
     if let Err(e) = self.apply_ops(ops) {
       if self.writing_text

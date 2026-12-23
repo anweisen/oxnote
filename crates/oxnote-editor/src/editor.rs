@@ -14,7 +14,7 @@ use oxnote_store::text::TextBase;
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
 use crate::TEXT_COMMIT_MS;
-use crate::change::{Change, Placed, inverse};
+use crate::change::{Change, Placed, compact, inverse};
 use crate::geom;
 use crate::hold::{Finished, InkGesture};
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
@@ -782,6 +782,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return Ok(());
     };
     let id = t.block;
+    if t.stored && t.base.as_ref().is_some_and(|b| s.same_text_base(id, b)) {
+      return Ok(());
+    }
     let Some(now) = s.text_base(id)? else {
       // not deleted: the log that created it is away, or this is an older copy of the folder
       let lost = (t.dirty || s.has_unread_logs()) && !s.meta().deleted.contains(&id.0);
@@ -796,8 +799,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     };
     // also a new box whose write seemed to fail
     t.stored = true;
-    let seen = t.base.as_ref().is_some_and(|b| b.content == now.content);
-    if seen || t.content == now.content {
+    let seen = t.base.as_ref().is_some_and(|b| b.content() == now.content());
+    if seen || t.content == *now.content() {
       t.base = Some(now);
       return Ok(());
     }
@@ -814,8 +817,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       None => now,
     };
-    if base.content != t.content {
-      t.rebase(base.content.clone());
+    if *base.content() != t.content {
+      t.rebase(base.content().clone());
       self.delta.changed_blocks.push(id);
     }
     t.base = Some(base);
@@ -1023,8 +1026,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  fn record(&mut self, applied: Vec<Change>) {
+  fn record(&mut self, mut applied: Vec<Change>) {
     if !applied.is_empty() {
+      compact(&mut applied);
       self.undo.push(applied);
       self.redo.clear();
       self.forget_palm();
@@ -1973,9 +1977,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let now = self.now;
     let t = self.text.as_mut().ok_or(EditorError::NoText)?;
     f(t);
+    let first = t.stored && !t.dirty;
     t.dirty = true;
     t.last_edit = now;
     self.delta.changed_blocks.push(t.block);
+    if first && let Source::Store(s) = &mut self.source {
+      s.prepare_text_update(t.block);
+    }
     self.selection_rect = None;
     Ok(())
   }
@@ -2062,7 +2070,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let missing = |ed: &Self| {
       ed.text
         .as_ref()
-        .is_some_and(|t| t.stored && ed.placed(t.block).is_none())
+        .is_some_and(|t| t.stored && ed.any_block(t.block).is_none())
     };
     if missing(self) && self.store().is_some_and(Store::has_unread_logs) {
       // what created it may only be away for the moment

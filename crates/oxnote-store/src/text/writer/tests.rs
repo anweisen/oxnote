@@ -1,0 +1,624 @@
+//! The kept [`TextWriter`] against [`TextDocs::apply`], which reads the whole document back: a store that edits with it
+//! has to hold what any device makes of its log, down to the bytes of the documents.
+
+use std::collections::HashSet;
+use std::io;
+
+use oxnote_core::{Block, NodeId, NotebookId, PageId, Paragraph, Point, SectionId, TextRun};
+use uuid::Uuid;
+
+use super::*;
+use crate::text::tests::{Counts, counted};
+use crate::{FileStat, MemoryStorage, Op, Storage, Store};
+
+const PAGES: [PageId; 2] = [PageId(Uuid::from_u128(1)), PageId(Uuid::from_u128(2))];
+const BLOCKS: [BlockId; 3] = [
+  BlockId(Uuid::from_u128(11)),
+  BlockId(Uuid::from_u128(12)),
+  BlockId(Uuid::from_u128(13)),
+];
+
+struct Rng(u64);
+
+impl Rng {
+  fn below(&mut self, n: usize) -> usize {
+    self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = self.0;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) % n as u64) as usize
+  }
+
+  fn one_in(&mut self, n: usize) -> bool {
+    self.below(n) == 0
+  }
+}
+
+/// A folder whose next append can fail, with this many percent of it written.
+#[derive(Clone, Default)]
+struct Folder {
+  files: MemoryStorage,
+  fail: Option<usize>,
+}
+
+impl Storage for Folder {
+  fn list(&self, dir: &str) -> io::Result<Vec<String>> {
+    self.files.list(dir)
+  }
+  fn read_from(&self, path: &str, offset: u64) -> io::Result<Option<Vec<u8>>> {
+    self.files.read_from(path, offset)
+  }
+  fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    self.files.len(path)
+  }
+  fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+    self.files.stat(path)
+  }
+  fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    let Some(percent) = self.fail.take() else {
+      return self.files.append(path, data);
+    };
+    self.files.append(path, &data[..data.len() * percent / 100])?;
+    Err(io::Error::other("disk full"))
+  }
+  fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.files.create_new(path, data)
+  }
+  fn replace(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.files.replace(path, data)
+  }
+  fn rename(&mut self, from: &str, to: &str) -> io::Result<()> {
+    self.files.rename(from, to)
+  }
+  fn remove(&mut self, path: &str) -> io::Result<()> {
+    self.files.remove(path)
+  }
+}
+
+type Notes = Store<Folder, MemoryStorage>;
+
+fn device(n: u128) -> Uuid {
+  Uuid::from_u128(0xd0 + n)
+}
+
+fn paragraph(runs: Vec<TextRun>) -> TextItem {
+  TextItem::Paragraph(Paragraph {
+    id: NodeId::new(),
+    runs,
+    ..Default::default()
+  })
+}
+
+/// Characters of one to four bytes, some of which start or end with the same bytes, and some that only show together.
+const PIECES: [&str; 14] = [
+  "a",
+  "b",
+  "ab ",
+  "ä",
+  "ö",
+  "a\u{308}",
+  "\u{308}",
+  "é",
+  "€",
+  "😀",
+  "😁",
+  "👨\u{200d}👩\u{200d}👧",
+  "\u{200d}",
+  "👍🏽",
+];
+
+fn run(r: &mut Rng) -> TextRun {
+  let mut run = TextRun::plain(
+    (0..1 + r.below(3))
+      .map(|_| PIECES[r.below(PIECES.len())])
+      .collect::<String>(),
+  );
+  run.style.bold = r.one_in(3);
+  run.style.italic = r.one_in(4);
+  run
+}
+
+fn text(r: &mut Rng, paragraphs: usize) -> TextContent {
+  let items = (0..paragraphs).map(|_| paragraph((0..r.below(4)).map(|_| run(r)).collect()));
+  TextContent { items: items.collect() }
+}
+
+/// What one commit of a text box can do, in one to three places.
+fn edited(r: &mut Rng, text: &TextContent) -> TextContent {
+  let mut items = text.items.clone();
+  for _ in 0..1 + r.below(3) {
+    let at = r.below(items.len() + 1);
+    match r.below(8) {
+      0 => items.insert(at, paragraph((0..r.below(3)).map(|_| run(r)).collect())),
+      1 if at < items.len() => drop(items.remove(at)),
+      2 if at < items.len() => {
+        let moved = items.remove(at);
+        let to = r.below(items.len() + 1);
+        items.insert(to, moved);
+      }
+      3 if at + 1 < items.len() => {
+        // joins two paragraphs
+        if let (TextItem::Paragraph(p), TextItem::Paragraph(q)) = (items.remove(at + 1), &mut items[at]) {
+          q.runs.extend(p.runs);
+        }
+      }
+      _ => {
+        let Some(TextItem::Paragraph(p)) = items.get_mut(at) else {
+          continue;
+        };
+        match r.below(6) {
+          0 => p.level = r.below(3) as u8,
+          1 => p.runs.push(run(r)),
+          2 if !p.runs.is_empty() => {
+            let i = r.below(p.runs.len());
+            p.runs[i].style.bold ^= true;
+          }
+          _ => {
+            let Some(run) = p.runs.first_mut() else { continue };
+            let chars: Vec<char> = run.text.chars().collect();
+            let from = r.below(chars.len() + 1);
+            let to = from + r.below(chars.len() - from + 1).min(2);
+            let new = if r.one_in(3) { "" } else { PIECES[r.below(PIECES.len())] };
+            run.text = chars[..from].iter().chain(&chars[to..]).collect();
+            let byte = chars[..from].iter().map(|c| c.len_utf8()).sum();
+            run.text.insert_str(byte, new);
+          }
+        }
+      }
+    }
+  }
+  TextContent { items }
+}
+
+fn new_notes(r: &mut Rng) -> Notes {
+  let mut store = Store::create(Folder::default(), NotebookId::new(), device(0))
+    .unwrap()
+    .with_cache(MemoryStorage::new());
+  let section = SectionId::new();
+  let mut ops = vec![Op::CreateSection {
+    id: section,
+    parent: None,
+    pos: "a".into(),
+    name: "s".into(),
+    color: None,
+  }];
+  ops.extend(PAGES.map(|id| Op::CreatePage {
+    id,
+    section,
+    pos: "a".into(),
+    title: "p".into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+    background: None,
+  }));
+  for (i, id) in BLOCKS.into_iter().enumerate() {
+    // one of them long enough for `WriterSlot::prepare`
+    let len = if i == 0 { LONG_TEXT / 2 } else { 1 + r.below(12) };
+    let mut block = Block::new(Point::new(0.0, 0.0), BlockContent::Text(text(r, len)));
+    block.id = id;
+    ops.push(Op::CreateBlock {
+      page: PAGES[i % 2],
+      pos: "a".into(),
+      block,
+    });
+  }
+  store.apply(ops, 0).unwrap();
+  store
+}
+
+/// Every text and its document: as shown, its generation, encoded.
+type Texts = Vec<(BlockId, TextContent, Option<(u32, Vec<u8>)>)>;
+
+/// Ids of paragraphs in an encoded document.
+fn attribute_ids(state: &[u8]) -> HashSet<&[u8]> {
+  let key = b"\"id\":\"";
+  let starts = state.windows(key.len()).enumerate().filter(|(_, w)| w == key);
+  starts
+    .filter_map(|(i, _)| state.get(i + key.len()..i + key.len() + 36))
+    .collect()
+}
+
+fn texts(store: &mut Notes) -> Texts {
+  let mut out = Vec::new();
+  for id in BLOCKS {
+    let Some(page) = store.load_block(id).unwrap() else {
+      continue;
+    };
+    let page = store.page_data(page).unwrap();
+    let BlockContent::Text(text) = &page.blocks[&id].block.content else {
+      panic!("not a text");
+    };
+    let mut text = text.clone();
+    let doc = page.texts.docs.get(&id).map(|d| (d.generation, d.saved().state));
+    if let Some((_, state)) = &doc {
+      let known = attribute_ids(state);
+      // concurrent edits can leave a paragraph without its attribute: it gets another id each time it is read
+      for item in &mut text.items {
+        if let TextItem::Paragraph(p) = item
+          && !known.contains(p.id.0.to_string().as_bytes())
+        {
+          p.id = NodeId(Uuid::nil());
+        }
+      }
+    }
+    out.push((id, text, doc));
+  }
+  out
+}
+
+/// Says what differs, without printing whole texts.
+fn check(a: &Texts, b: &Texts, at: &str) {
+  assert_eq!(a.len(), b.len(), "{at}: blocks");
+  for (x, y) in a.iter().zip(b) {
+    let at = format!("{at}, block {}", x.0.0.as_u128());
+    for (i, (p, q)) in x.1.items.iter().zip(&y.1.items).enumerate() {
+      assert_eq!(p, q, "{at}, paragraph {i}");
+    }
+    assert_eq!(x.1.items.len(), y.1.items.len(), "{at}: paragraphs");
+    let generation = |t: &(BlockId, TextContent, Option<(u32, Vec<u8>)>)| t.2.as_ref().map(|d| d.0);
+    assert_eq!(generation(x), generation(y), "{at}: generation");
+    assert!(x.2 == y.2, "{at}: encoded documents");
+  }
+}
+
+/// What a device makes of the log that never saw the edits being made.
+fn replayed(store: &Notes) -> Texts {
+  let folder = Folder {
+    files: store.storage().files.clone(),
+    fail: None,
+  };
+  texts(&mut Store::open(folder, device(9)).unwrap().with_cache(MemoryStorage::new()))
+}
+
+fn shown(store: &mut Notes, id: BlockId) -> TextContent {
+  match store.block(id).unwrap().unwrap().block.content {
+    BlockContent::Text(text) => text,
+    _ => panic!("not a text"),
+  }
+}
+
+fn same_text(a: &TextContent, b: &TextContent) -> bool {
+  let read = |t: &TextContent| read_back(&flatten(&t.items).unwrap());
+  read(a) == read(b)
+}
+
+fn send(from: &Notes, to: &mut Notes) {
+  for (path, data) in from.storage().files.files() {
+    let files = &mut to.storage_mut().files;
+    if files.files().get(path).is_none_or(|d| d.len() < data.len()) {
+      files.put(path, data.clone());
+    }
+  }
+  to.refresh().unwrap();
+}
+
+/// Edits with `store`, whose folder may fail.
+fn edit_block(r: &mut Rng, store: &mut Notes, id: BlockId, may_fail: bool) {
+  let old = shown(store, id);
+  if r.one_in(4) {
+    store.prepare_text_update(id);
+  }
+  if r.one_in(3) {
+    // an edit that is worked out and never written
+    let _ = store.text_update(id, &edited(r, &old)).unwrap();
+  }
+  let new = edited(r, &old);
+  store.prepare_edit().unwrap();
+  let Some(op) = store.text_update(id, &new).unwrap() else {
+    return;
+  };
+  if may_fail && r.one_in(4) {
+    let before = texts(store);
+    store.storage_mut().fail = Some([0, 50, 100][r.below(3)]);
+    assert!(store.apply_prepared(vec![op], 0).is_err());
+    check(&texts(store), &before, "a failed edit");
+    if r.one_in(2) {
+      store.prepare_edit().unwrap();
+    } else {
+      store.refresh().unwrap();
+      store.prepare_edit().unwrap();
+    }
+    return;
+  }
+  store.apply_prepared(vec![op], 0).unwrap();
+  let now = shown(store, id);
+  assert!(same_text(&now, &new), "typed {new:?}, got {now:?}");
+}
+
+fn round(seed: u64, steps: usize) {
+  let mut r = Rng(seed);
+  let r = &mut r;
+  let mut a = new_notes(r);
+  let mut b = {
+    let folder = a.storage().clone();
+    Store::open(folder, device(1)).unwrap().with_cache(MemoryStorage::new())
+  };
+  let mut id = BLOCKS[0];
+  for step in 0..steps {
+    if r.one_in(4) {
+      id = BLOCKS[r.below(3)];
+    }
+    match r.below(17) {
+      0 => {
+        edit_block(r, &mut b, id, false);
+        if r.one_in(2) {
+          send(&b, &mut a);
+        }
+      }
+      1 => send(&a, &mut b),
+      2 => send(&b, &mut a),
+      3 => {
+        // moves every page but one out of memory
+        a.set_page_cache_limit(1);
+        a.pin_page(Some(PAGES[r.below(2)])).unwrap();
+        a.set_page_cache_limit(usize::MAX);
+      }
+      4 => drop(a.write_snapshot().unwrap()),
+      5 => {
+        let (folder, cache) = (a.storage().clone(), a.cache().unwrap().clone());
+        let cache = if r.one_in(2) { cache } else { MemoryStorage::new() };
+        a = Store::open_with_cache(folder, cache, device(0)).unwrap();
+      }
+      6 => {
+        let content = r.one_in(2).then(|| BlockContent::Text(text(r, 5)));
+        let op = Op::UpdateBlock {
+          id,
+          position: Some(Point::new(r.below(9) as f32, 0.0)),
+          size: None,
+          anchor: None,
+          pos: None,
+          content,
+        };
+        a.apply(vec![op], 0).unwrap();
+      }
+      7 => {
+        let mut block = Block::new(Point::new(0.0, 0.0), BlockContent::Text(shown(&mut a, id)));
+        block.id = id;
+        let page = PAGES[r.below(2)];
+        let pos = "a".into();
+        a.apply(vec![Op::CreateBlock { page, pos, block }], 0).unwrap();
+      }
+      // what comes next may be about another block, or change this one
+      8 => a.prepare_text_update(id),
+      _ => edit_block(r, &mut a, id, true),
+    }
+    check(&texts(&mut a), &replayed(&a), &format!("seed {seed}, step {step}"));
+  }
+  for _ in 0..2 {
+    send(&a, &mut b);
+    send(&b, &mut a);
+  }
+  check(&texts(&mut a), &texts(&mut b), &format!("seed {seed}, two devices"));
+  check(&texts(&mut a), &replayed(&a), &format!("seed {seed}, end"));
+}
+
+#[test]
+fn edits_with_a_kept_writer_are_what_the_log_says() {
+  let rounds = std::env::var("OXNOTE_TEXT_ROUNDS")
+    .ok()
+    .and_then(|n| n.parse::<u64>().ok());
+  std::thread::scope(|s| {
+    for t in 0..4 {
+      s.spawn(move || (0..rounds.unwrap_or(24) / 4).for_each(|n| round(n * 4 + t, 40)));
+    }
+  });
+}
+
+/// The same updates give the same document, whether they came one by one or as a saved document in between.
+#[test]
+fn a_saved_document_goes_on_like_the_live_one() {
+  let id = BLOCKS[1];
+  for seed in 0..80 {
+    let r = &mut Rng(1000 + seed);
+    let mut now = text(r, 6);
+    let mut as_saved = now.clone();
+    let (mut live, mut saved) = (TextDocs::default(), TextDocs::default());
+    for step in 0..40 {
+      let new = edited(r, &now);
+      let Some(update) = live.update(id, &now, &new, 5 + step / 7) else {
+        continue;
+      };
+      if r.one_in(3) {
+        saved = TextDocs::from_saved(saved.to_saved());
+      }
+      now = live.apply(id, &now, &update).unwrap();
+      as_saved = saved.apply(id, &as_saved, &update).unwrap();
+      assert!(same_text(&now, &new), "seed {seed}, step {step}");
+      assert_eq!(now, as_saved, "seed {seed}, step {step}");
+      let state = |docs: &TextDocs| docs.docs[&id].saved().state;
+      assert!(
+        state(&live) == state(&saved),
+        "seed {seed}, step {step}: encoded documents"
+      );
+    }
+  }
+}
+
+/// The first edit reads all of the text, the next ones only what they change.
+#[test]
+fn the_next_edit_of_a_long_text_takes_what_it_changes() {
+  let r = &mut Rng(1);
+  let mut store = new_notes(r);
+  let id = BLOCKS[0];
+  let mut edit = |places: &[usize], failing: bool| {
+    let mut new = shown(&mut store, id);
+    for i in places {
+      if let TextItem::Paragraph(p) = &mut new.items[*i] {
+        p.runs.push(TextRun::plain("x"));
+      }
+    }
+    store.prepare_edit().unwrap();
+    let (_, counts) = counted(|| {
+      let op = store.text_update(id, &new).unwrap().unwrap();
+      store.storage_mut().fail = failing.then_some(0);
+      assert_eq!(store.apply_prepared(vec![op], 0).is_err(), failing);
+    });
+    counts
+  };
+  let first = edit(&[7], false);
+  assert!(first.flattened >= LONG_TEXT / 2, "{first:?}");
+  for places in [&[7][..], &[8], &[200], &[0, 100, 249]] {
+    let expected = Counts {
+      encoded: 0,
+      read: 0,
+      flattened: 2 * places.len(),
+      freed: 0,
+    };
+    assert_eq!(edit(places, false), expected);
+  }
+  edit(&[3], true);
+  assert_eq!(edit(&[3], false).encoded, 1, "the writer holds an edit that failed");
+  assert_eq!(edit(&[3], false).encoded, 0);
+}
+
+fn append(store: &mut Notes, id: BlockId, typed: &str) {
+  let mut new = shown(store, id);
+  if let TextItem::Paragraph(p) = &mut new.items[0] {
+    p.runs.push(TextRun::plain(typed));
+  }
+  let op = store.text_update(id, &new).unwrap().unwrap();
+  store.apply(vec![op], 0).unwrap();
+  assert!(same_text(&shown(store, id), &new));
+}
+
+/// Notes whose first two texts are long, the first one just edited, and what another device has of them.
+fn two_long_texts() -> (Notes, Notes) {
+  let r = &mut Rng(1);
+  let mut store = new_notes(r);
+  let content = Some(BlockContent::Text(text(r, LONG_TEXT)));
+  let op = Op::UpdateBlock {
+    id: BLOCKS[1],
+    position: None,
+    size: None,
+    anchor: None,
+    pos: None,
+    content,
+  };
+  store.apply(vec![op], 0).unwrap();
+  append(&mut store, BLOCKS[0], "a");
+  let other = Store::open(store.storage().clone(), device(1)).unwrap();
+  (store, other.with_cache(MemoryStorage::new()))
+}
+
+/// Whatever makes the kept documents of a long text useless, they are not freed where the user waits for it.
+#[test]
+fn a_long_text_is_freed_on_another_thread() {
+  type Step = fn(&mut Notes);
+  let steps: [(&str, Step); 7] = [
+    ("a key in another long text", |s| s.prepare_text_update(BLOCKS[1])),
+    ("an edit of it without a key before", |s| append(s, BLOCKS[1], "b")),
+    ("an edit of a short text", |s| append(s, BLOCKS[2], "b")),
+    ("its page leaves memory", |s| {
+      s.set_page_cache_limit(1);
+      s.pin_page(Some(PAGES[1])).unwrap();
+      assert_eq!(s.loaded_page_count(), 1);
+    }),
+    ("a key after an edit of another device", |s| {
+      s.refresh().unwrap();
+      s.prepare_text_update(BLOCKS[0]);
+    }),
+    ("an edit after an edit of another device", |s| {
+      s.refresh().unwrap();
+      append(s, BLOCKS[0], "b");
+    }),
+    ("the notebook is closed", |s| {
+      let empty = Store::create(Folder::default(), NotebookId::new(), device(0)).unwrap();
+      *s = empty.with_cache(MemoryStorage::new());
+    }),
+  ];
+  let mut here = Vec::new();
+  for (name, step) in steps {
+    let (mut store, mut other) = two_long_texts();
+    append(&mut other, BLOCKS[0], "c");
+    for (path, data) in other.storage().files.files() {
+      if path.contains(&device(1).to_string()) {
+        store.storage_mut().files.put(path, data.clone());
+      }
+    }
+    let ((), counts) = counted(|| step(&mut store));
+    if counts.freed > 0 {
+      here.push(name);
+    }
+  }
+  assert!(here.is_empty(), "freed where it is waited for: {here:?}");
+}
+
+fn stored(text: TextContent) -> Arc<BlockState> {
+  let mut block = Block::new(Point::ZERO, BlockContent::Text(text));
+  block.id = BLOCKS[0];
+  Arc::new(BlockState {
+    page: PAGES[0],
+    pos: "a".into(),
+    block,
+  })
+}
+
+/// A writer that is made ahead can fail to be: the edit makes its own then.
+#[test]
+fn an_edit_does_without_the_writer_made_ahead() {
+  let mut r = Rng(1);
+  let old = text(&mut r, 6);
+  let mut new = old.clone();
+  new.items.insert(2, paragraph(vec![run(&mut r)]));
+  let block = stored(old.clone());
+  let threads: [fn() -> Option<TextWriter>; 2] = [|| None, || panic!("expected in this test")];
+  for thread in threads {
+    let mut docs = TextDocs::default();
+    let mut slot = WriterSlot::Making(Arc::clone(&block), std::thread::spawn(thread));
+    let update = docs.update_with(&mut slot, &block, &new, 5).unwrap();
+    let mut now = Arc::clone(&block);
+    assert!(docs.apply_own(&mut slot, &mut now, &update));
+    let mut plain = TextDocs::default();
+    let expected = plain.apply(BLOCKS[0], &old, &update).unwrap();
+    assert_eq!(now.block.content, BlockContent::Text(expected));
+  }
+}
+
+/// An update that does not apply after all, whether it is refused or panics, leaves document and text as typed.
+#[test]
+fn a_failed_own_update_loses_nothing() {
+  let mut r = Rng(1);
+  let mut refused = [0; 2];
+  for n in 0..200 {
+    let mut block = stored(text(&mut r, 6));
+    let (mut docs, mut slot) = (TextDocs::default(), WriterSlot::default());
+    for step in 0..3 {
+      let BlockContent::Text(old) = &block.block.content else {
+        panic!("not a text");
+      };
+      let new = edited(&mut r, old);
+      let Some(mut update) = docs.update_with(&mut slot, &block, &new, 5) else {
+        continue;
+      };
+      if step == 1 {
+        let panics = loop {
+          update = (0..r.below(64)).map(|_| r.below(256) as u8).collect();
+          let applied = std::panic::catch_unwind(|| {
+            let update = Update::decode_v1(&update).ok()?;
+            new_doc(9).transact_mut().apply_update(update).ok()
+          });
+          if !matches!(applied, Ok(Some(()))) {
+            break applied.is_err();
+          }
+        };
+        refused[usize::from(panics)] += 1;
+        let WriterSlot::Ready(w) = &mut slot else {
+          panic!("no writer")
+        };
+        w.edit.as_mut().unwrap().update = update.clone();
+      }
+      let own = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        docs.apply_own(&mut slot, &mut block, &update)
+      }));
+      assert!(own.is_ok_and(|own| own), "text {n}, step {step}");
+      let BlockContent::Text(now) = &block.block.content else {
+        panic!("not a text");
+      };
+      assert!(same_text(now, &new), "text {n}, step {step}");
+      assert_eq!(&docs.docs[&BLOCKS[0]].content(), now, "text {n}, step {step}");
+    }
+  }
+  assert!(refused.iter().all(|n| *n > 0), "{refused:?}");
+}

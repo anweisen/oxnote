@@ -15,13 +15,22 @@
 )]
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxnote_core::{BlockId, Paragraph, TextContent, TextItem, TextRun, TextStyle};
+use oxnote_core::{BlockContent, BlockId, NodeId, Paragraph, TextContent, TextItem, TextRun, TextStyle};
 use serde::{Deserialize, Serialize};
 use yrs::types::text::{Diff, YChange};
 use yrs::updates::decoder::Decode;
-use yrs::{Any, ClientID, Doc, GetString, Options, Out, ReadTxn, StateVector, Text, TextRef, Transact, Update};
+use yrs::{Any, ClientID, Doc, Options, Out, ReadTxn, StateVector, Text, TextRef, Transact, TransactionMut, Update};
+
+use crate::state::BlockState;
+
+mod writer;
+
+use writer::TextWriter;
+pub(crate) use writer::WriterSlot;
 
 const TEXT: &str = "t";
 
@@ -41,10 +50,12 @@ struct RunAttr {
   link: Option<String>,
 }
 
-/// The content as chunks, or `None` if it holds anything but paragraphs.
-fn flatten(content: &TextContent) -> Option<Vec<Chunk>> {
+/// `items` as chunks, or `None` if they hold anything but paragraphs.
+fn flatten(items: &[TextItem]) -> Option<Vec<Chunk>> {
+  #[cfg(test)]
+  tests::count(|c| c.flattened += items.len());
   let mut out = Vec::new();
-  for item in &content.items {
+  for item in items {
     let TextItem::Paragraph(p) = item else { return None };
     for run in p.runs.iter().filter(|r| !r.text.is_empty()) {
       let attr = RunAttr {
@@ -70,31 +81,38 @@ fn flatten(content: &TextContent) -> Option<Vec<Chunk>> {
 
 /// Whether a block's content can merge per character.
 pub fn mergeable(content: &TextContent) -> bool {
-  flatten(content).is_some()
+  content.items.iter().all(|i| matches!(i, TextItem::Paragraph(_)))
 }
 
 fn read(text: &TextRef, txn: &impl ReadTxn) -> TextContent {
-  let mut items = Vec::new();
-  let mut runs: Vec<TextRun> = Vec::new();
-  for Diff { insert, attributes, .. } in text.diff(txn, YChange::identity) {
-    let Out::Any(Any::String(s)) = insert else { continue };
+  #[cfg(test)]
+  tests::count(|c| c.read += 1);
+  let diffs = text.diff(txn, YChange::identity);
+  assemble(diffs.iter().filter_map(|Diff { insert, attributes, .. }| {
+    let Out::Any(Any::String(s)) = insert else { return None };
     let attr = |k: &str| match attributes.as_ref().and_then(|a| a.get(k)) {
-      Some(Any::String(v)) => Some(v.clone()),
+      Some(Any::String(v)) => Some(&**v),
       _ => None,
     };
-    let mut rest: &str = &s;
+    Some((&**s, attr("s"), attr("p")))
+  }))
+}
+
+/// The content made of stretches of text with their attributes `s` and `p`.
+fn assemble<'a>(stretches: impl Iterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>) -> TextContent {
+  let mut items = Vec::new();
+  let mut runs: Vec<TextRun> = Vec::new();
+  for (mut rest, run_attr, paragraph_attr) in stretches {
     while !rest.is_empty() {
       let (piece, newline) = match rest.find('\n') {
         Some(i) => (&rest[..i], true),
         None => (rest, false),
       };
       if !piece.is_empty() {
-        let run: RunAttr = attr("s")
-          .and_then(|v| serde_json::from_str(&v).ok())
-          .unwrap_or(RunAttr {
-            style: TextStyle::default(),
-            link: None,
-          });
+        let run: RunAttr = run_attr.and_then(|v| serde_json::from_str(v).ok()).unwrap_or(RunAttr {
+          style: TextStyle::default(),
+          link: None,
+        });
         match runs.last_mut() {
           Some(last) if last.style == run.style && last.link == run.link => last.text.push_str(piece),
           _ => runs.push(TextRun {
@@ -105,8 +123,8 @@ fn read(text: &TextRef, txn: &impl ReadTxn) -> TextContent {
         }
       }
       if newline {
-        let mut p: Paragraph = attr("p")
-          .and_then(|v| serde_json::from_str(&v).ok())
+        let mut p: Paragraph = paragraph_attr
+          .and_then(|v| serde_json::from_str(v).ok())
           .unwrap_or_default();
         p.runs = std::mem::take(&mut runs);
         items.push(TextItem::Paragraph(p));
@@ -129,45 +147,78 @@ fn attrs(chunk: &Chunk) -> yrs::types::Attrs {
   HashMap::from([(Arc::from(chunk.key), Any::String(Arc::from(chunk.value.as_str())))])
 }
 
-/// Changes the text `from` of `doc` into `to`; the update with what that did, `None` if nothing.
-fn edit(doc: &Doc, from: &[Chunk], to: &[Chunk]) -> Option<Vec<u8>> {
-  let text = doc.get_or_insert_text(TEXT);
-  let (a, b) = (chars(from), chars(to));
+/// `chunks` as a document that holds them gives them back.
+fn read_back(chunks: &[Chunk]) -> Vec<TextItem> {
+  let stretches = chunks.iter().map(|c| match c.key {
+    "s" => (c.text.as_str(), Some(c.value.as_str()), None),
+    _ => (c.text.as_str(), None, Some(c.value.as_str())),
+  });
+  assemble(stretches).items
+}
+
+fn text_len(chunks: &[Chunk]) -> usize {
+  chunks.iter().map(|c| c.text.len()).sum()
+}
+
+/// Changes the text `from`, which starts at byte `at`, into `to`. False if they are the same.
+fn edit(text: &TextRef, txn: &mut TransactionMut, at: usize, from: &[Chunk], to: &[Chunk]) -> bool {
   // a character matches when it and its attribute match; which chunk it came from does not matter
   let same = |x: &(char, &Chunk), y: &(char, &Chunk)| x.0 == y.0 && x.1.key == y.1.key && x.1.value == y.1.value;
-  let prefix = a.iter().zip(&b).take_while(|(x, y)| same(x, y)).count();
-  let max_suffix = a.len().min(b.len()) - prefix;
-  let suffix = a
-    .iter()
-    .rev()
-    .zip(b.iter().rev())
-    .take(max_suffix)
-    .take_while(|(x, y)| same(x, y))
-    .count();
-  if prefix == a.len() && prefix == b.len() {
-    return None;
-  }
-  let byte_at = |cs: &[(char, &Chunk)], n: usize| cs.iter().take(n).map(|c| c.0.len_utf8()).sum::<usize>() as u32;
-  let mut txn = doc.transact_mut();
-  let start = byte_at(&a, prefix);
-  let removed = byte_at(&a, a.len() - suffix) - start;
+  let matching = chars(from).zip(chars(to)).take_while(|(x, y)| same(x, y));
+  let prefix: usize = matching.map(|(x, _)| x.0.len_utf8()).sum();
+  let mut left = text_len(from).min(text_len(to)) - prefix;
+  let matching = chars(from).rev().zip(chars(to).rev()).take_while(|(x, y)| {
+    let fits = x.0.len_utf8() <= left && same(x, y);
+    left -= if fits { x.0.len_utf8() } else { 0 };
+    fits
+  });
+  let suffix: usize = matching.map(|(x, _)| x.0.len_utf8()).sum();
+  let (removed, end) = (text_len(from) - suffix - prefix, text_len(to) - suffix);
   if removed > 0 {
-    text.remove_range(&mut txn, start, removed);
+    text.remove_range(txn, (at + prefix) as u32, removed as u32);
   }
-  let mut at = start;
-  let mut i = prefix;
-  let end = b.len() - suffix;
-  while let Some(&(_, chunk)) = b.get(i).filter(|_| i < end) {
-    let mut s = String::new();
-    while let Some(&(c, _)) = b.get(i).filter(|x| i < end && std::ptr::eq(x.1, chunk)) {
-      s.push(c);
-      i += 1;
+  let mut start = 0;
+  for chunk in to {
+    let (first, last) = (prefix.max(start), end.min(start + chunk.text.len()));
+    if first < last
+      && let Some(s) = chunk.text.get(first - start..last - start)
+    {
+      text.insert_with_attributes(txn, (at + first) as u32, s, attrs(chunk));
     }
-    text.insert_with_attributes(&mut txn, at, &s, attrs(chunk));
-    at += s.len() as u32;
+    start += chunk.text.len();
   }
-  // only what this edit did: a diff would repeat every deletion the block has seen
-  Some(txn.encode_update_v1())
+  removed > 0 || prefix < end
+}
+
+/// Where `old` and `new` differ, in order. Paragraphs that are in both, in the same order, stay out of it.
+fn changed_ranges(old: &[TextItem], new: &[TextItem]) -> Vec<(Range<usize>, Range<usize>)> {
+  let start = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+  let rest = old.len().min(new.len()) - start;
+  let backward = old.iter().rev().zip(new.iter().rev()).take(rest);
+  let same_end = backward.take_while(|(a, b)| a == b).count();
+  let (old_end, new_end) = (old.len() - same_end, new.len() - same_end);
+  let id = |items: &[TextItem], i: usize| match items.get(i) {
+    Some(TextItem::Paragraph(p)) => Some(p.id),
+    _ => None,
+  };
+  let places: HashMap<NodeId, usize> = (start..new_end).filter_map(|j| Some((id(new, j)?, j))).collect();
+  let mut out = Vec::new();
+  let (mut o, mut n) = (start, start);
+  for i in start..old_end {
+    let Some(&j) = id(old, i).and_then(|id| places.get(&id)) else {
+      continue;
+    };
+    if j >= n && old.get(i) == new.get(j) {
+      if o < i || n < j {
+        out.push((o..i, n..j));
+      }
+      (o, n) = (i + 1, j + 1);
+    }
+  }
+  if o < old_end || n < new_end {
+    out.push((o..old_end, n..new_end));
+  }
+  out
 }
 
 fn string(chunks: &[Chunk]) -> String {
@@ -189,6 +240,12 @@ pub(crate) fn random_client() -> u64 {
   uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 53) - 1)
 }
 
+/// A number that no document had before.
+fn new_version() -> u64 {
+  static NEXT: AtomicU64 = AtomicU64::new(0);
+  NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// An empty document that writes as `client`.
 fn new_doc(client: u64) -> Doc {
   Doc::with_options(Options {
@@ -202,6 +259,8 @@ fn new_doc(client: u64) -> Doc {
 /// The text document of one block.
 pub struct TextDoc {
   doc: Doc,
+  /// Replaced with every change: documents with the same version hold the same.
+  version: u64,
   generation: u32,
   waiting: Option<Waiting>,
 }
@@ -217,7 +276,7 @@ struct Waiting {
 impl TextDoc {
   /// The deterministic base for `content` (which must be mergeable).
   fn base(block: BlockId, generation: u32, content: &TextContent) -> Option<Self> {
-    let chunks = flatten(content)?;
+    let chunks = flatten(&content.items)?;
     let doc = new_doc(base_client(block, generation));
     let text = doc.get_or_insert_text(TEXT);
     {
@@ -232,6 +291,7 @@ impl TextDoc {
     }
     Some(Self {
       doc,
+      version: new_version(),
       generation,
       waiting: None,
     })
@@ -243,9 +303,13 @@ impl TextDoc {
   }
 
   fn saved(&self) -> Waiting {
-    self.waiting.clone().unwrap_or_else(|| Waiting {
-      state: self.doc.transact().encode_state_as_update_v1(&StateVector::default()),
-      updates: Vec::new(),
+    self.waiting.clone().unwrap_or_else(|| {
+      #[cfg(test)]
+      tests::count(|c| c.encoded += 1);
+      Waiting {
+        state: self.doc.transact().encode_state_as_update_v1(&StateVector::default()),
+        updates: Vec::new(),
+      }
     })
   }
 
@@ -257,6 +321,7 @@ impl TextDoc {
     let waiting = doc.transact().has_missing_updates().then_some(saved);
     Some(Self {
       doc,
+      version: new_version(),
       generation,
       waiting,
     })
@@ -269,7 +334,10 @@ impl Clone for TextDoc {
     reason = "a document always decodes the state it encoded itself"
   )]
   fn clone(&self) -> Self {
-    Self::load(self.saved(), self.generation, new_doc(random_client())).expect("a document decodes its own state")
+    let mut copy =
+      Self::load(self.saved(), self.generation, new_doc(random_client())).expect("a document decodes its own state");
+    copy.version = self.version;
+    copy
   }
 }
 
@@ -304,18 +372,36 @@ pub(crate) struct BlockText {
 /// ([`crate::Store::rebase_text`]).
 #[derive(Clone, Debug)]
 pub struct TextBase {
-  pub content: TextContent,
+  content: BaseText,
   doc: Option<Arc<TextDoc>>,
   generation: u32,
+}
+
+#[derive(Clone, Debug)]
+enum BaseText {
+  /// The text block as the store had it, not copied.
+  Of(Arc<BlockState>),
+  Own(TextContent),
 }
 
 impl TextBase {
   /// The text of a block that is only being created with `content`.
   pub fn created(content: TextContent) -> Self {
     Self {
-      content,
+      content: BaseText::Own(content),
       doc: None,
       generation: 0,
+    }
+  }
+
+  pub fn content(&self) -> &TextContent {
+    static NONE: TextContent = TextContent { items: Vec::new() };
+    match &self.content {
+      BaseText::Own(content) => content,
+      BaseText::Of(block) => match &block.block.content {
+        BlockContent::Text(content) => content,
+        _ => &NONE,
+      },
     }
   }
 
@@ -338,8 +424,8 @@ impl TextBase {
     }
     let mut docs = self.to_docs(block);
     for update in updates {
-      if let Some(edited) = docs.apply(block, &self.content, update) {
-        self.content = edited;
+      if let Some(edited) = docs.apply(block, self.content(), update) {
+        self.content = BaseText::Own(edited);
       }
     }
     self.doc = docs.docs.remove(&block);
@@ -357,17 +443,25 @@ impl TextDocs {
     }
   }
 
-  /// The text of `block`, now `content`.
-  pub(crate) fn base(&self, block: BlockId, content: &TextContent) -> TextBase {
+  /// The text of `block`, a text block.
+  pub(crate) fn base(&self, block: &Arc<BlockState>) -> TextBase {
+    self.base_with(block.block.id, BaseText::Of(Arc::clone(block)))
+  }
+
+  fn base_with(&self, block: BlockId, content: BaseText) -> TextBase {
     TextBase {
-      content: content.clone(),
+      content,
       doc: self.docs.get(&block).cloned(),
       generation: self.generations.get(&block).copied().unwrap_or(0),
     }
   }
 
-  /// Whether `base` holds the exact Yrs document and generation currently stored for `block`.
-  pub(crate) fn same_base(&self, block: BlockId, base: &TextBase) -> bool {
+  /// Whether `base` is what [`TextDocs::base`] would give.
+  pub(crate) fn same_base(&self, block: &Arc<BlockState>, base: &TextBase) -> bool {
+    if !matches!(&base.content, BaseText::Of(b) if Arc::ptr_eq(b, block)) {
+      return false;
+    }
+    let block = block.block.id;
     let same_doc = match (self.docs.get(&block), &base.doc) {
       (Some(a), Some(b)) => Arc::ptr_eq(a, b),
       (None, None) => true,
@@ -390,21 +484,21 @@ impl TextDocs {
       return None;
     }
     let mut ours = base.to_docs(block);
-    if let Some(update) = ours.update(block, &base.content, typed, random_client()) {
-      ours.apply(block, &base.content, &update)?;
-    } else if base.content != *typed {
+    if let Some(update) = ours.update(block, base.content(), typed, random_client()) {
+      ours.apply(block, base.content(), &update)?;
+    } else if base.content() != typed {
       return None;
     }
     let ours = match ours.docs.get(&block) {
       Some(d) => d.saved(),
-      None => TextDoc::base(block, current, &base.content)?.saved(),
+      None => TextDoc::base(block, current, base.content())?.saved(),
     };
     let mut docs = self.only(block);
     let mut merged = content.clone();
     for update in std::iter::once(&ours.state).chain(&ours.updates) {
       merged = docs.apply(block, &merged, update)?;
     }
-    Some(docs.base(block, &merged))
+    Some(docs.base_with(block, BaseText::Own(merged)))
   }
 
   pub fn is_empty(&self) -> bool {
@@ -444,6 +538,7 @@ impl TextDocs {
       std::collections::hash_map::Entry::Vacant(e) => e.insert(Arc::new(TextDoc::base(block, generation, content)?)),
     };
     let doc = Arc::make_mut(doc);
+    doc.version = new_version();
     // yrs panics on some malformed updates (found by the garbage test); a log line from another device must not take
     // the app down, and a half-applied update must not stay. wasm32 cannot catch panics: there it aborts.
     let was_waiting = doc.waiting.take();
@@ -478,18 +573,12 @@ impl TextDocs {
   /// The update that turns `block`'s text (now `old`) into `new`, written as `client`; `None` if either content
   /// cannot merge (the caller replaces the content as a whole then) or nothing changed.
   pub fn update(&self, block: BlockId, old: &TextContent, new: &TextContent, client: u64) -> Option<Vec<u8>> {
-    let (from, to) = (flatten(old)?, flatten(new)?);
-    let generation = self.generations.get(&block).copied().unwrap_or(0);
-    let current = match self.docs.get(&block) {
-      Some(d) => d.saved(),
-      None => TextDoc::base(block, generation, old)?.saved(),
-    };
-    let doc = TextDoc::load(current, generation, new_doc(client))?.doc;
-    if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
-      // the document and `old` disagree (should not happen): replace as a whole
-      return None;
-    }
-    edit(&doc, &from, &to)
+    Some(TextWriter::new(self, block, old, client)?.write(old, new)?.0)
+  }
+
+  /// Whether an edit of `base` is one of `block`, now `now`, without anything to add or to merge.
+  pub(crate) fn is_base(&self, block: BlockId, now: &TextContent, base: &TextBase) -> bool {
+    base.content() == now || self.generations.get(&block).copied().unwrap_or(0) != base.generation
   }
 
   /// [`TextDocs::update`] for `new` typed into `base`, which holds everything of `block`, now `now`, and maybe text
@@ -503,18 +592,14 @@ impl TextDocs {
     new: &TextContent,
     client: u64,
   ) -> Vec<Vec<u8>> {
-    let current = self.generations.get(&block).copied().unwrap_or(0);
-    if base.content == *now || current != base.generation {
+    if self.is_base(block, now, base) {
       return self.update(block, now, new, client).into_iter().collect();
     }
+    let current = base.generation;
     let ahead = |whole: bool| {
-      let (from, to) = (flatten(&base.content)?, flatten(new)?);
+      let to = flatten(&new.items)?;
       let saved = base.doc.as_ref()?.saved();
-      let doc = TextDoc::load(saved.clone(), current, new_doc(client))?.doc;
-      if doc.get_or_insert_text(TEXT).get_string(&doc.transact()) != string(&from) {
-        return None;
-      }
-      let typed = edit(&doc, &from, &to);
+      let typed = TextWriter::new(&base.to_docs(block), block, base.content(), client)?.write(base.content(), new);
       let known = match self.docs.get(&block) {
         Some(d) => d.doc.transact().state_vector(),
         None => TextDoc::base(block, current, now)?.doc.transact().state_vector(),
@@ -531,7 +616,7 @@ impl TextDocs {
       };
       let mut parts = vec![state];
       parts.extend(saved.updates);
-      parts.extend(typed);
+      parts.extend(typed.map(|(update, _)| update));
       if !whole {
         parts = vec![yrs::merge_updates_v1(&parts).ok()?];
       }
@@ -539,7 +624,7 @@ impl TextDocs {
       for update in &parts {
         written = docs.apply(block, &written, update)?;
       }
-      (flatten(&written)? == to).then_some(parts)
+      (flatten(&written.items)? == to).then_some(parts)
     };
     // Where something is missing, the difference leaves out what its writer wrote after it, and one update for all can
     // wait as a whole for what only a part of it builds on.
@@ -599,19 +684,41 @@ pub struct SavedTextDocs {
   generations: BTreeMap<BlockId, u32>,
 }
 
-fn chars(chunks: &[Chunk]) -> Vec<(char, &Chunk)> {
-  chunks
-    .iter()
-    .flat_map(|c| c.text.chars().map(move |ch| (ch, c)))
-    .collect()
+fn chars(chunks: &[Chunk]) -> impl DoubleEndedIterator<Item = (char, &Chunk)> {
+  chunks.iter().flat_map(|c| c.text.chars().map(move |ch| (ch, c)))
 }
-
-#[cfg(test)]
-mod edit_tests;
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Work whose size is that of the whole text.
+  #[derive(Clone, Copy, Debug, Default, PartialEq)]
+  pub(super) struct Counts {
+    pub(super) encoded: usize,
+    pub(super) read: usize,
+    /// Paragraphs.
+    pub(super) flattened: usize,
+    /// Writers, short ones too.
+    pub(super) freed: usize,
+  }
+
+  thread_local! {
+    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, freed: 0 }) };
+  }
+
+  pub(super) fn count(f: impl FnOnce(&mut Counts)) {
+    let mut counts = COUNTS.get();
+    f(&mut counts);
+    COUNTS.set(counts);
+  }
+
+  /// What `f` did of it on this thread.
+  pub(super) fn counted<T>(f: impl FnOnce() -> T) -> (T, Counts) {
+    COUNTS.set(Counts::default());
+    let out = f();
+    (out, COUNTS.get())
+  }
 
   fn content(s: &str, id: oxnote_core::NodeId) -> TextContent {
     TextContent {
@@ -715,7 +822,7 @@ mod tests {
       assert_eq!(behind.plain_text(), shown);
       // all but the first file is gone again when this is written
       let typed = content(typed, id);
-      let base = ahead.base(block, &behind);
+      let base = ahead.base_with(block, BaseText::Own(behind.clone()));
       let (mut docs, mut now) = (docs.clone(), one.clone());
       for update in docs.update_from(block, &one, &base, &typed, 9) {
         now = docs.apply(block, &now, &update).unwrap();
@@ -818,7 +925,7 @@ mod tests {
           continue;
         };
         let got = docs.apply(block, &now, &update).unwrap();
-        if flatten(&got).map(|c| styled(&c)) != flatten(&new).map(|c| styled(&c)) {
+        if flatten(&got.items).map(|c| styled(&c)) != flatten(&new.items).map(|c| styled(&c)) {
           wrong.push((round, step, now.clone(), new, got));
           failed = true;
           break;
@@ -833,15 +940,15 @@ mod tests {
           peer_now = peer.apply(block, &peer_now, u).unwrap();
         }
         assert_eq!(
-          flatten(&peer_now).map(|c| styled(&c)),
-          flatten(&now).map(|c| styled(&c)),
+          flatten(&peer_now.items).map(|c| styled(&c)),
+          flatten(&now.items).map(|c| styled(&c)),
           "round {round} peer replay diverged"
         );
       }
     }
     let first = wrong
       .iter()
-      .min_by_key(|w| flatten(&w.2).unwrap().len() + flatten(&w.3).unwrap().len());
+      .min_by_key(|w| flatten(&w.2.items).unwrap().len() + flatten(&w.3.items).unwrap().len());
     assert!(
       wrong.is_empty(),
       "{} of 300 wrong, one of them: {first:#?}",
@@ -850,10 +957,7 @@ mod tests {
   }
 
   fn styled(chunks: &[Chunk]) -> Vec<(char, String)> {
-    chars(chunks)
-      .into_iter()
-      .map(|(c, chunk)| (c, chunk.value.clone()))
-      .collect()
+    chars(chunks).map(|(c, chunk)| (c, chunk.value.clone())).collect()
   }
 
   /// Updates name characters by their place in the base, so every device has to build the same one.

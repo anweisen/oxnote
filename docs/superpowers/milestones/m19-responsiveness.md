@@ -114,12 +114,42 @@ high-resolution wheel, 60 Hz and faster displays, feel next to OneNote.
 
 ### M19-8 Repeated edits of a very long text box decode and encode the whole document
 
-Status: open (found with M12-5, 2026-12-22; base construction reduced from ~600 ms to ~7.8 ms for 2,000 formatted
-paragraphs by `O(K + B)` reverse-prepend).
+Status: implemented 2026-12-23, first review fixed, second open (found with M12-5, 2026-12-22).
 
-Every commit after the first still decodes and encodes the whole Yrs document on the UI thread. Expected: a pause in
-typing costs no visible frame, however long the text is. Verify with a benchmark of the first and the hundredth commit
-in a long box.
+Every commit built a second Yrs document from the encoded first one to work out the update, encoded the first again as a
+backup, read all of the text back, and the undo history kept the text twice per step. Now the store keeps that second
+document (`TextWriter`) for the text block edited last, one per store, until another block is edited, its page leaves
+memory or the logs are replayed. An edit goes through the changed paragraphs only, and the history keeps only those for
+texts from 64 paragraphs on. The first keystroke in a long text makes the writer on another thread (inline on the web).
+
+Medians of 5 interleaved rounds before and after, in ms (`text_bench`, release, `MemoryStorage`; on disk the same):
+
+| Box | 1st commit | 2nd to 100th | 1 undo | 10 undos at once | 10 redos |
+|---|---|---|---|---|---|
+| 20 formatted paragraphs | 0.50 -> 0.42 | 0.17 -> 0.02 | 0.19 -> 0.03 | 0.47 -> 0.22 | 0.58 -> 0.23 |
+| 2,000 formatted paragraphs | 28.7 -> 3.7 | 20.6 -> 1.5 | 18.7 -> 1.6 | 450 -> 6.4 | 723 -> 6.3 |
+| 500 x 1 KB prose | 9.9 -> 1.0 | 7.3 -> 0.3 | 7.2 -> 0.3 | 31.0 -> 1.7 | 42.8 -> 1.3 |
+
+100 commits in the 2,000 paragraphs take 15 MB instead of 213 MB. The first keystroke pays 0.05 ms for starting the
+thread, also after switching to another long box (commit there 20.4 -> 2.3 ms) or after an update from another device
+(30.8 -> 3.5 ms): what was kept for the old text is freed on a thread as well. A commit before the thread is done waits
+for it, on the web always: up to 23 ms.
+
+Found on the way and fixed: Yrs' `cleanup_formatting` made a document depend on how its updates arrived, so a device
+that had read a snapshot could show other paragraph attributes than one that had read the log. Snapshot format 8, so
+that older snapshots are not used.
+
+Left:
+- An update read from a log (another device, opening without a snapshot) still encodes and reads the whole text: about 4
+  ms each for 2,000 paragraphs, as before.
+- Marks of removed lines stay in the document, about 3 per line, as they did already where the styles of the line and
+  the next one differ. After 3,000 lines removed from a box of 100 paragraphs (`text_bench removed`), before and after:
+  own commit 0.40 -> 0.20 ms, update from another device 0.29 -> 0.74 ms, opening without a snapshot 0.70 -> 1.79 s;
+  with a bold next line 2.5 -> 0.12 ms, 0.59 -> 0.51 ms, 1.48 -> 1.23 s. Yrs offers no way to delete a mark that is
+  safe: text typed behind it on another device at the same time would change its style. A paragraph end as one item with
+  its fields, instead of a character with marks, would leave none, but is a new folder format.
+- Concurrent edits can leave a paragraph without its attribute `p`. It then has default fields and a new random id each
+  time it is read, also before this change.
 
 ### M19-7 Dragging highlighter ink redraws the page
 

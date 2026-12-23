@@ -1190,6 +1190,15 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(self.state.text_update(block, new, self.text_client))
   }
 
+  /// Somebody started to type into `block`: works out on another thread what the first [`Store::text_update`] of a long
+  /// text needs, which takes longer than a frame. Without it, or before that is done, `text_update` does it itself.
+  pub fn prepare_text_update(&mut self, block: BlockId) {
+    #[cfg(not(target_arch = "wasm32"))]
+    self.state.prepare_text(block, self.text_client);
+    #[cfg(target_arch = "wasm32")]
+    let _ = block;
+  }
+
   /// [`Store::text_update`] for `new` typed into `base`, which was merged with what `block` holds now
   /// ([`Store::rebase_text`]). Text of `base` that is missing here goes along, and is there once if it arrives after
   /// all. Several operations then; none in the same cases as there.
@@ -1209,7 +1218,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(self.state.text_base(block))
   }
 
-  /// Whether `base` still shares the exact document currently loaded for `block`.
+  /// Whether `base` is still what [`Store::text_base`] gives for `block`.
   pub fn same_text_base(&self, block: BlockId, base: &TextBase) -> bool {
     self.state.same_text_base(block, base)
   }

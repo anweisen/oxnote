@@ -10,14 +10,14 @@ use std::sync::Arc;
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockCounts, BlockId, Color, FORMAT_VERSION, IndexEntry, IndexGroup,
   IndexSection, Notebook, NotebookId, NotebookIndex, Page, PageBackground, PageId, PageSummary, PdfDocument, Section,
-  SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent,
+  SectionEntry, SectionGroup, SectionGroupId, SectionId, Stroke, StrokeId, TextContent, TextItem,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::conflict::PageConflicts;
 use crate::op::{Op, Patch};
-use crate::text::{TextBase, TextDocs};
+use crate::text::{TextBase, TextDocs, WriterSlot};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 const MAX_DEPTH: usize = 64;
@@ -117,7 +117,15 @@ fn stroke_bytes(s: &Stroke) -> usize {
 fn block_bytes(b: &BlockState) -> usize {
   let content = match &b.block.content {
     BlockContent::Ink(ink) => ink.strokes.iter().map(stroke_bytes).sum(),
-    BlockContent::Text(t) => 256 + t.plain_text().len(),
+    BlockContent::Text(t) => {
+      let mut len = 0;
+      t.walk(&mut |item| {
+        if let TextItem::Paragraph(p) = item {
+          len += p.runs.iter().map(|r| r.text.len()).sum::<usize>() + 1;
+        }
+      });
+      256 + len
+    }
     _ => 256,
   };
   160 + b.pos.len() + content
@@ -257,6 +265,20 @@ impl PageData {
     Some(r)
   }
 
+  /// Applies `Op::TextUpdate`; see [`TextDocs::apply_own`] for what `writer` just wrote.
+  fn update_text(&mut self, id: BlockId, update: &[u8], writer: &mut WriterSlot) {
+    let Some(mut b) = self.blocks.remove(&id) else { return };
+    self.sub_stats(&b);
+    if !self.texts.apply_own(writer, &mut b, update)
+      && let BlockContent::Text(t) = &b.block.content
+      && let Some(merged) = self.texts.apply(id, t, update)
+    {
+      Arc::make_mut(&mut b).block.content = BlockContent::Text(merged);
+    }
+    self.add_stats(&b);
+    self.blocks.insert(id, b);
+  }
+
   /// Updates block metadata without rescanning its content (e.g. moving a block or reflowing PDF pages).
   fn edit_meta(&mut self, id: BlockId, f: impl FnOnce(&mut BlockState)) {
     let Some(b) = self.blocks.get_mut(&id) else { return };
@@ -329,12 +351,14 @@ struct InkStatsDelta {
 }
 
 /// The meta state plus the pages that are in memory.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct State {
   pub meta: MetaState,
   pub pages: HashMap<PageId, PageData>,
   /// Page of every block in `pages`.
   block_pages: HashMap<BlockId, PageId>,
+  /// For the next edit of the text block edited last.
+  writer: WriterSlot,
 }
 
 /// What an operation did to a block: its page before and after (`None`: did not exist, or was deleted).
@@ -386,6 +410,7 @@ impl State {
 
   pub(crate) fn remove_page(&mut self, id: PageId) -> Option<PageData> {
     let data = self.pages.remove(&id)?;
+    self.writer.forget(|b| data.blocks.contains_key(b));
     for b in data.blocks.keys() {
       if self.block_pages.get(b) == Some(&id) {
         self.block_pages.remove(b);
@@ -416,25 +441,47 @@ impl State {
   /// The `text_update` operation that changes text block `block` to `new`, written as Yrs client `client`; `None` when
   /// the block is not loaded or cannot merge per character (then replace the content with `update_block`) or nothing
   /// changed.
-  pub fn text_update(&self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
-    let (docs, old) = self.text(block)?;
-    let update = docs.update(block, old, new, client)?;
+  pub fn text_update(&mut self, block: BlockId, new: &TextContent, client: u64) -> Option<Op> {
+    // not `State::text`, which would borrow the writer as well
+    let page = self.pages.get(&self.block_page(block)?)?;
+    let old = page.blocks.get(&block)?;
+    let update = page.texts.update_with(&mut self.writer, old, new, client)?;
     Some(Op::TextUpdate { block, update })
   }
 
-  fn text(&self, block: BlockId) -> Option<(&TextDocs, &TextContent)> {
+  /// Gets the next [`State::text_update`] of a long text ready on another thread.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn prepare_text(&mut self, block: BlockId, client: u64) {
+    if let Some(page) = self.block_page(block).and_then(|p| self.pages.get(&p))
+      && let Some(state) = page.blocks.get(&block)
+    {
+      self.writer.prepare(&page.texts, state, client);
+    }
+  }
+
+  fn text(&self, block: BlockId) -> Option<(&TextDocs, &Arc<BlockState>, &TextContent)> {
     let page = self.pages.get(&self.block_page(block)?)?;
-    match &page.blocks.get(&block)?.block.content {
-      BlockContent::Text(content) => Some((&page.texts, content)),
+    let state = page.blocks.get(&block)?;
+    match &state.block.content {
+      BlockContent::Text(content) => Some((&page.texts, state, content)),
       _ => None,
     }
   }
 
   /// [`State::text_update`] for `new` typed into `base`.
-  pub(crate) fn text_update_from(&self, block: BlockId, base: &TextBase, new: &TextContent, client: u64) -> Vec<Op> {
-    let Some((docs, now)) = self.text(block) else {
+  pub(crate) fn text_update_from(
+    &mut self,
+    block: BlockId,
+    base: &TextBase,
+    new: &TextContent,
+    client: u64,
+  ) -> Vec<Op> {
+    let Some((docs, _, now)) = self.text(block) else {
       return Vec::new();
     };
+    if docs.is_base(block, now, base) {
+      return self.text_update(block, new, client).into_iter().collect();
+    }
     let updates = docs.update_from(block, now, base, new, client);
     updates
       .into_iter()
@@ -443,16 +490,18 @@ impl State {
   }
 
   pub(crate) fn text_base(&self, block: BlockId) -> Option<TextBase> {
-    let (docs, content) = self.text(block)?;
-    Some(docs.base(block, content))
+    let (docs, state, _) = self.text(block)?;
+    Some(docs.base(state))
   }
 
   pub(crate) fn same_text_base(&self, block: BlockId, base: &TextBase) -> bool {
-    self.text(block).is_some_and(|(docs, _)| docs.same_base(block, base))
+    self
+      .text(block)
+      .is_some_and(|(docs, state, _)| docs.same_base(state, base))
   }
 
   pub(crate) fn rebase_text(&self, block: BlockId, base: &TextBase, typed: &TextContent) -> Option<TextBase> {
-    let (docs, content) = self.text(block)?;
+    let (docs, _, content) = self.text(block)?;
     docs.rebase(block, content, base, typed)
   }
 
@@ -743,13 +792,9 @@ impl State {
           before: Some(page),
           after: Some(page),
         };
-        self.page_mut(page).edit(block, |b, x| {
-          if let BlockContent::Text(t) = &b.block.content
-            && let Some(merged) = x.texts.apply(block, t, &update)
-          {
-            b.block.content = BlockContent::Text(merged);
-          }
-        });
+        if let Some(data) = self.pages.get_mut(&page) {
+          data.update_text(block, &update, &mut self.writer);
+        }
         self.sync_stats(page);
       }
       Op::AddAsset { asset } => {
@@ -1150,7 +1195,31 @@ impl State {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use oxnote_core::{InkContent, InkPoint, InkTool, Point};
+  use oxnote_core::{InkContent, InkPoint, InkTool, Paragraph, Point, TextRun};
+
+  /// The second document of a text goes with its page.
+  #[test]
+  fn the_text_writer_is_dropped_with_its_page() {
+    let text = |s: &str| TextContent {
+      items: vec![TextItem::Paragraph(Paragraph {
+        runs: vec![TextRun::plain(s)],
+        ..Default::default()
+      })],
+    };
+    let mut state = State::default();
+    let pages = [PageId::new(), PageId::new()];
+    let blocks = pages.map(|page| {
+      let block = Block::new(Point::ZERO, BlockContent::Text(text("a")));
+      let (id, pos) = (block.id, "a0".into());
+      state.apply(Op::CreateBlock { page, pos, block });
+      id
+    });
+    assert!(state.text_update(blocks[0], &text("ab"), 1).is_some());
+    state.remove_page(pages[1]);
+    assert!(matches!(state.writer, WriterSlot::Ready(_)));
+    state.remove_page(pages[0]);
+    assert!(matches!(state.writer, WriterSlot::Empty));
+  }
 
   #[test]
   fn incremental_stroke_ops_match_full_rebuild_and_keep_index_exact() {
