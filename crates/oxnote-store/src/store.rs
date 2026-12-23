@@ -35,7 +35,7 @@ pub const FOLDER_FORMAT: u32 = 4;
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
-/// text documents, M12-7; 10: ids of texts, M12-9).
+/// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8).
 pub const SNAPSHOT_FORMAT: u32 = 10;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;

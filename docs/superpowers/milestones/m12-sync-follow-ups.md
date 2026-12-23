@@ -166,23 +166,27 @@ update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full t
 
 ### M12-8 Text updates out of order, half applied, and imports with repeated ids
 
-Status: all three points done, in review (from the re-review of M12-7, 2026-12-23).
+Status: all three points done, second review (from the re-review of M12-7, 2026-12-23).
 
 - **Yrs can stay behind after updates out of order**: done 2026-12-23. Of 20,000 random histories of plain Yrs documents
   8 to 909 miss text, depending on their size, none if each client's updates come in order. Cause: of a chain of blocks
   that wait for each other, Yrs only notes what the last one waits for, so it does not try again when the one that was
   missing comes (0.28.2, the latest release). A notebook with all its segments never showed this, live or reopened, as
   the logs are applied in the order in which they were written. While a segment was missing, an open text box or a log
-  with text that a box brought along could show less than is there; nothing was lost. What waits is now applied again
-  while something is missing.
+  with text that a box brought along could show less than is there; nothing was lost. The store now keeps an update back
+  until all is there that it builds on. A key next to 1,000 updates that wait takes 0.01 ms (3 to 15 before), opening
+  such a page 1.4 to 5 ms (4 to 14), and a damaged update among them costs nothing (up to twice the time before).
 - **An update that Yrs applies only in part** (damaged bytes that still decode): done 2026-12-23. It stayed in the
   document half applied, and typing could then double the own paragraph. The document now goes back to what it was
-  before it, as for one that panics; sound updates cost nothing for it.
+  before it, as for one that panics; sound updates cost nothing for it. One that would fail only once a missing update
+  comes is left out at once, so it takes no sound text along.
 - **An undo step that does nothing**, in an imported text that repeats a paragraph id, after an edit from another
   device: done 2026-12-23. The first update gave the paragraph another id than the box had, and undo leaves alone what
   is not as it left it. The ids are now made different when a block is written, so the log holds them and all devices
-  have the same. No new snapshot format, as replay is as before; blocks written before keep the old behaviour (the
-  importer has always given each paragraph its own id).
+  have the same. Blocks written before keep the old behaviour (the importer has always given each paragraph its own
+  id).
+
+Snapshot format 10 (one step with M12-9): replay leaves out updates that a snapshot of before can hold in part.
 
 Expected: once all segments are there, an open notebook shows the same text as a reopened one, whatever the order in
 which they came; no update stays half applied. Random store tests with segments out of order show it.

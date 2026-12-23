@@ -589,8 +589,8 @@ fn the_next_edit_of_a_long_text_takes_what_it_changes() {
       encoded: 0,
       read: 0,
       flattened: 2 * places.len(),
+      tried: 0,
       freed: 0,
-      behind: 0,
     };
     assert_eq!(edit(places, false), expected);
   }
@@ -773,12 +773,13 @@ fn left_out(store: &mut Notes) -> bool {
     let Some(doc) = store.page_data(page).unwrap().texts.docs.get(&id) else {
       return false;
     };
-    let updates = doc.saved().updates;
-    let mut txn = doc.doc.transact_mut();
-    for update in updates {
-      txn.apply_update(Update::decode_v1(&update).unwrap()).unwrap();
-    }
-    !txn.insert_set().is_empty()
+    doc.waiting.updates().iter().any(|update| {
+      let copy = TextDoc::clone(doc);
+      let mut txn = copy.doc.transact_mut();
+      txn.apply_update(Update::decode_v1(update).unwrap()).unwrap();
+      let changed = !txn.insert_set().is_empty() || !txn.delete_set().is_empty();
+      changed && txn.store().pending_update().is_none()
+    })
   })
 }
 

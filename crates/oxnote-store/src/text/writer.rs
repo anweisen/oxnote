@@ -141,7 +141,7 @@ impl TextWriter {
 
   /// Whether this still is what [`TextWriter::new`] would make.
   fn fits(&self, docs: &TextDocs, block: BlockId, client: u64) -> bool {
-    let same = |d: &Arc<TextDoc>| d.version == self.version && !d.is_missing_updates();
+    let same = |d: &Arc<TextDoc>| d.version == self.version;
     (self.block, self.client) == (block, client) && self.edit.is_none() && docs.docs.get(&block).is_some_and(same)
   }
 
@@ -417,8 +417,9 @@ impl TextDocs {
   /// changed to be all that changed. False, with nothing done, if `update` is another one or either changed since.
   pub(crate) fn apply_own(&mut self, writer: &mut WriterSlot, block: &mut Arc<BlockState>, update: &[u8]) -> bool {
     let WriterSlot::Ready(w) = writer else { return false };
+    // nothing waits for it: what builds on it came later, and changed the version
     let fits = match self.docs.get(&w.block) {
-      Some(d) => w.base.is_none() && d.version == w.version && d.as_read && !d.is_missing_updates(),
+      Some(d) => w.base.is_none() && d.version == w.version && d.as_read,
       None => w.base.is_some(),
     };
     let own = |e: &mut PendingEdit| fits && e.edited.update == update && Arc::ptr_eq(&e.of, block);
@@ -451,7 +452,7 @@ impl TextDocs {
     if matches!(applied, Ok(Some(()))) {
       // a new one is made when an update from the logs needs it
       if let Some(journal) = &mut doc.journal {
-        journal.push(update, false);
+        journal.push(update.to_vec());
       }
       doc.journal.take_if(|j| j.is_long());
     } else {
@@ -462,7 +463,8 @@ impl TextDocs {
         updates: Vec::new(),
       };
       if let Some(whole) = TextDoc::load(whole, doc.tail, new_doc(random_client())) {
-        *doc = whole;
+        doc.doc = whole.doc;
+        doc.journal = whole.journal;
       }
     }
     doc.pieces = Some(w.pieces.clone());

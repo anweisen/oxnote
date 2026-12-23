@@ -234,9 +234,9 @@ Conflict rules, all following from replay order:
   `text_update`; its base is built from the block's content by client id 1, so
   every device builds the identical base (M12-5). Updates are written with a random client id per store instance and text
   (M12-9), never one made from the device id: two installations sharing a device id would give the same
-  ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). While an update that later
-  ones build on is missing (a segment not synced yet), Yrs does not read back what it encodes, so snapshots then hold
-  the last complete state and the updates since. Yrs' `cleanup_formatting` is off (M19-8, 2026-12-23): it deletes marks
+  ids to different characters, and Yrs drops what it takes for a repeat (M12, 2026-12-22). An update that
+  builds on one that is missing (a segment not synced yet) waits outside of Yrs, and snapshots keep it beside the state
+  (`text/waiting.rs`, M12-8). Yrs' `cleanup_formatting` is off (M19-8, 2026-12-23): it deletes marks
   that no log names, depending on how the updates arrived. Updates of
   a block that follow each other in the logs are applied together and its text is read once after them, before anything
   else that reads or replaces it (`text/reading.rs`, M19-8, 2026-12-23); the result is that of applying them one by one,
@@ -273,7 +273,7 @@ Conflict rules, all following from replay order:
   for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
   hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
-  ids of texts (M12-9). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  ids of texts (M12-9) and for updates that wait or fail (M12-8). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

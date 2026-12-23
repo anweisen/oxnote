@@ -10,24 +10,22 @@ use std::sync::{Arc, Mutex, PoisonError};
 use oxnote_core::{BlockId, NodeId, TextContent};
 use yrs::types::Delta;
 use yrs::types::text::TextEvent;
-use yrs::updates::decoder::Decode;
-use yrs::{Any, Doc, Observable, Out, ReadTxn, Transact, TransactionMut, Update};
+use yrs::{Any, Observable, Out, Transact, TransactionMut};
 
 use super::marked::{self, Piece};
+use super::waiting::{Applied, Incoming};
 use super::{
   ChangedText, Saved, TEXT, TextDoc, TextDocs, new_doc, new_version, put_ids, put_pieces, random_client, read,
 };
 
-/// What a document is made of: an encoded state and the updates since. Kept with it from its first update from the logs
-/// or from its snapshot on, for as long as its page is in memory, so that an update costs no encoding. It takes 13 % of
-/// the document's memory with many styles, half of it with plain prose.
+/// What a document is made of: an encoded state and the updates applied since. Kept with it from its first update from
+/// the logs or from its snapshot on, for as long as its page is in memory, so that an update costs no encoding. It
+/// takes 13 % of the document's memory with many styles, half of it with plain prose.
 #[derive(Clone)]
 pub(super) struct Journal {
   pub(super) saved: Saved,
   /// Of the updates.
   bytes: usize,
-  /// The first update since which one that others build on is missing.
-  gap: Option<usize>,
 }
 
 /// Bytes of updates, beside a quarter of the state, from which on a new state is encoded.
@@ -35,114 +33,32 @@ const JOURNAL_BYTES: usize = 16 * 1024;
 
 impl Journal {
   /// Of a document that was just loaded from `saved`.
-  pub(super) fn new(saved: Saved, missing: bool) -> Self {
+  pub(super) fn new(saved: Saved) -> Self {
     Self {
       bytes: saved.updates.iter().map(Vec::len).sum(),
-      gap: missing.then_some(0),
       saved,
     }
   }
 
-  pub(super) fn push(&mut self, update: &[u8], missing: bool) {
-    let n = self.saved.updates.len();
-    self.saved.updates.push(update.to_vec());
+  pub(super) fn push(&mut self, update: Vec<u8>) {
     self.bytes += update.len();
-    self.gap = missing.then(|| self.gap.unwrap_or(n));
+    self.saved.updates.push(update);
   }
 
-  pub(super) fn is_missing(&self) -> bool {
-    self.gap.is_some()
+  /// Forgets all but the first `updates`.
+  fn back_to(&mut self, updates: usize) {
+    let gone = self.saved.updates.drain(updates..);
+    self.bytes -= gone.map(|u| u.len()).sum::<usize>();
   }
 
-  /// The updates since the gap.
-  fn waiting(&self) -> &[Vec<u8>] {
-    let from = self.gap.unwrap_or(self.saved.updates.len());
-    self.saved.updates.get(from..).unwrap_or_default()
-  }
-
-  /// What [`Journal::back_to`] goes back to: how many updates there are, and the gap.
-  fn mark(&self) -> (usize, Option<usize>) {
-    (self.saved.updates.len(), self.gap)
-  }
-
-  /// Forgets the updates since `mark`.
-  fn back_to(&mut self, (updates, gap): (usize, Option<usize>)) {
-    self.bytes -= self.saved.updates.drain(updates..).map(|u| u.len()).sum::<usize>();
-    self.gap = gap;
-  }
-
-  /// Whether going on with it costs more than a new one. One with a gap has to stay.
+  /// Whether going on with it costs more than a new one.
   pub(super) fn is_long(&self) -> bool {
-    self.gap.is_none() && self.bytes > self.saved.state.len() / 4 + JOURNAL_BYTES
+    self.bytes > self.saved.state.len() / 4 + JOURNAL_BYTES
   }
 
-  /// The last complete state and the updates since; `None` if the document has to be encoded for that.
+  /// The state, if it is all.
   pub(super) fn to_saved(&self) -> Option<Saved> {
-    let updates = &self.saved.updates;
-    match self.gap {
-      None if updates.is_empty() => Some(self.saved.clone()),
-      None => None,
-      Some(gap) => {
-        let (before, since) = updates.split_at_checked(gap)?;
-        if before.is_empty() {
-          return Some(self.saved.clone());
-        }
-        let complete = Saved {
-          state: self.saved.state.clone(),
-          updates: before.to_vec(),
-        };
-        let complete = TextDoc::load(complete, NodeId(uuid::Uuid::nil()), new_doc(random_client()))?;
-        Some(Saved {
-          state: complete.encode(),
-          updates: since.to_vec(),
-        })
-      }
-    }
-  }
-}
-
-/// Applies updates to a document in order. Where some wait for each other, Yrs keeps only what the last one of them waits
-/// for, so they can go on waiting when all is there (M12-8): what it leaves out like that is tried again at the end.
-pub(super) struct Applying {
-  /// Whether an update that others build on is missing.
-  pub(super) missing: bool,
-  /// Whether text came in while one was.
-  came: bool,
-}
-
-impl Applying {
-  /// To a document that misses an update or not.
-  pub(super) fn new(missing: bool) -> Self {
-    Self { missing, came: false }
-  }
-
-  /// `None` if it fails, maybe half way.
-  pub(super) fn apply(&mut self, doc: &Doc, update: Update) -> Option<()> {
-    let mut txn = doc.transact_mut();
-    txn.apply_update(update).ok()?;
-    self.missing = txn.has_missing_updates();
-    self.came |= self.missing && !txn.insert_set().is_empty();
-    Some(())
-  }
-
-  /// Applies what of `updates`, all since the first one that waits, Yrs left out. Whether there was any; `None` if one
-  /// fails.
-  pub(super) fn finish(&mut self, doc: &Doc, updates: &[Vec<u8>]) -> Option<bool> {
-    let mut any = false;
-    let mut again = self.missing && self.came;
-    while again {
-      let mut txn = doc.transact_mut();
-      for update in updates {
-        txn.apply_update(Update::decode_v1(update).ok()?).ok()?;
-      }
-      let more = !txn.insert_set().is_empty() || !txn.delete_set().is_empty();
-      any |= more;
-      self.missing = txn.has_missing_updates();
-      again = more && self.missing;
-    }
-    #[cfg(test)]
-    super::tests::count(|c| c.behind += usize::from(any));
-    Some(any)
+    self.saved.updates.is_empty().then(|| self.saved.clone())
   }
 }
 
@@ -261,35 +177,90 @@ fn changed_places(pieces: &[Piece], steps: &[Step], raw: &str) -> Option<Vec<Pla
 }
 
 impl TextDoc {
-  /// Applies `updates` in order, without those that do not decode; `None`, with nothing done, if one fails on the way.
-  /// Whether some had to be applied again at the end.
-  /// Yrs panics on some malformed updates (found by the garbage test) and refuses others half way: a log line from
+  /// Applies `updates` in order, each once all is there that it builds on; how many were applied.
+  /// Yrs panics on some malformed updates (found by the garbage test) and can refuse others half way: a log line from
   /// another device must not take the app down, and a half-applied update must not stay. wasm32 cannot catch panics:
   /// there it aborts.
-  fn take(&mut self, updates: &[Vec<u8>], journal: &mut Journal) -> Option<bool> {
-    let before = journal.mark();
-    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let mut applying = Applying::new(journal.is_missing());
-      for update in updates {
-        let Ok(decoded) = Update::decode_v1(update) else {
-          continue;
-        };
-        applying.apply(&self.doc, decoded)?;
-        journal.push(update, applying.missing);
+  pub(super) fn take(&mut self, updates: &[Vec<u8>], journal: &mut Journal) -> usize {
+    let before = journal.saved.updates.len();
+    if updates.len() > 1 {
+      let waiting = Arc::clone(&self.waiting);
+      if self.take_run(updates, journal) {
+        return journal.saved.updates.len() - before;
       }
-      let again = applying.finish(&self.doc, journal.waiting())?;
-      journal.gap.take_if(|_| !applying.missing);
-      Some(again)
+      journal.back_to(before);
+      self.waiting = waiting;
+      self.go_back(journal);
+    }
+    let mut applied = 0;
+    for update in updates {
+      let mut next: Vec<_> = std::panic::catch_unwind(|| Incoming::read(update.into()))
+        .ok()
+        .flatten()
+        .into_iter()
+        .collect();
+      while let Some(one) = next.pop() {
+        applied += self.take_one(one, &mut next, journal);
+      }
+    }
+    applied
+  }
+
+  /// Applies `updates` in one transaction, which takes less time. False if one fails:
+  /// then the document is of no use.
+  fn take_run(&mut self, updates: &[Vec<u8>], journal: &mut Journal) -> bool {
+    let (doc, waiting) = (&self.doc, Arc::make_mut(&mut self.waiting));
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut txn = doc.transact_mut();
+      let mut next = Vec::new();
+      for update in updates {
+        next.extend(Incoming::read(update.into()));
+        while let Some(one) = next.pop() {
+          if let Applied::Done(update, more) = waiting.apply(&mut txn, one)? {
+            journal.push(update);
+            next.extend(more);
+          }
+        }
+      }
+      Some(())
     }));
-    if let Ok(Some(again)) = taken {
-      return Some(again);
+    matches!(taken, Ok(Some(())))
+  }
+
+  /// Applies `update`, or leaves the document as it was. How many were applied; adds those that waited for it to
+  /// `next`.
+  fn take_one(&mut self, update: Incoming, next: &mut Vec<Incoming>, journal: &mut Journal) -> usize {
+    let (doc, waiting) = (&self.doc, Arc::make_mut(&mut self.waiting));
+    let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      waiting.apply(&mut doc.transact_mut(), update)
+    }));
+    match taken {
+      Ok(Some(Applied::Done(update, more))) => {
+        journal.push(update);
+        next.extend(more);
+        1
+      }
+      Ok(Some(Applied::Not)) => 0,
+      Ok(None) | Err(_) => {
+        self.go_back(journal);
+        0
+      }
     }
-    journal.back_to(before);
+  }
+
+  /// Makes the document again, without what was applied of an update that failed.
+  fn go_back(&mut self, journal: &Journal) {
     let saved = journal.saved.clone();
-    if let Some(before) = Self::load(saved, self.tail, new_doc(random_client())) {
-      self.doc = before.doc;
+    let before = std::panic::catch_unwind(|| Self::load(saved, NodeId(uuid::Uuid::nil()), new_doc(random_client())));
+    match before {
+      Ok(Some(before)) => {
+        self.doc = before.doc;
+        Arc::make_mut(&mut self.waiting).forget_known();
+      }
+      // All of it was applied before, in the same order. If it happens all the same, a part of the update stays until the
+      // page is loaded again.
+      _ => debug_assert!(false, "a document did not take its own updates again"),
     }
-    None
   }
 
   /// [`TextDoc::take`] of one update, with the steps from the text before to the one after, if they say all that
@@ -302,10 +273,10 @@ impl TextDoc {
     text.observe(KEY, move |txn, event| {
       *slot.lock().unwrap_or_else(PoisonError::into_inner) = steps(event, txn);
     });
-    let again = self.take(update, journal);
+    let applied = self.take(update, journal);
     self.doc.get_or_insert_text(TEXT).unobserve(KEY);
     let steps = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
-    steps.filter(|_| again == Some(false))
+    steps.filter(|_| applied == 1)
   }
 
   /// What `steps` made of `old`, whose text had `pieces`; `None` if that takes reading it all.
@@ -371,22 +342,19 @@ impl TextDoc {
     self.version = new_version();
     let mut journal = match self.journal.take() {
       Some(journal) => journal,
-      None => Journal::new(self.to_saved(), false),
+      None => Journal::new(self.to_saved()),
     };
-    let before = journal.mark();
+    let before = journal.saved.updates.len();
     let mut only = None;
     // where the paragraphs are, if the text is to be read in part
     let pieces = self.pieces.take();
-    if updates.len() == 1 && self.as_read && !journal.is_missing() {
+    if updates.len() == 1 && self.as_read {
       only = self.take_watched(updates, &mut journal);
-    } else if self.take(updates, &mut journal).is_none() && updates.len() > 1 {
-      // all but those that fail
-      for update in updates.chunks(1) {
-        self.take(update, &mut journal);
-      }
+    } else {
+      self.take(updates, &mut journal);
     }
     let mut reading = None;
-    if journal.mark() != before {
+    if journal.saved.updates.len() != before {
       let raw = self.raw();
       let plain = self.is_plain(&raw);
       let parts = only.filter(|_| plain).and_then(|steps| match pieces {
@@ -406,7 +374,7 @@ impl TextDoc {
       self.pieces = pieces;
     }
     if journal.is_long() {
-      journal = Journal::new(self.to_saved(), false);
+      journal = Journal::new(self.to_saved());
     }
     self.journal = Some(journal);
     reading
@@ -414,7 +382,7 @@ impl TextDoc {
 }
 
 impl TextDocs {
-  /// Applies Yrs updates to `block`, whose content is `content`, in order. Any that do not decode are left out. `None`
+  /// Applies Yrs updates to `block`, whose content is `content`, in order. Any that are damaged are left out. `None`
   /// if the block cannot merge, or if its text stays as it is.
   pub(crate) fn apply_all(&mut self, block: BlockId, content: &TextContent, updates: &[Vec<u8>]) -> Option<Reading> {
     let id = self.id(block).unwrap_or_default();

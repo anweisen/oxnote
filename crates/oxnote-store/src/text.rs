@@ -22,19 +22,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use oxnote_core::{BlockContent, BlockId, NodeId, TextContent, TextItem};
 use serde::{Deserialize, Serialize};
 use yrs::updates::decoder::Decode;
-use yrs::{ClientID, Doc, GetString, Options, ReadTxn, StateVector, Text, Transact, Update};
+use yrs::{ClientID, Doc, GetString, Options, ReadTxn, StateVector, Text, Transact, Update, WriteTxn};
 
 use crate::state::BlockState;
 
 mod marked;
 mod reading;
+mod waiting;
 mod writer;
 
 #[cfg(feature = "fuzzing")]
 pub use marked::fuzz_marked_text;
 
 use marked::Piece;
-use reading::{Applying, Journal};
+use reading::Journal;
+use waiting::Waiting;
 use writer::TextWriter;
 pub(crate) use writer::WriterSlot;
 
@@ -257,6 +259,7 @@ pub struct TextDoc {
   version: u64,
   /// `None` for a document made here until an update from the logs needs it.
   journal: Option<Journal>,
+  waiting: Arc<Waiting>,
   /// Whether the block shows the text as [`TextDoc::content`] gives it, not as it was before its first update.
   as_read: bool,
   /// See [`tail`].
@@ -265,8 +268,7 @@ pub struct TextDoc {
   pieces: Option<Vec<Piece>>,
 }
 
-/// An encoded document. While updates others build on are missing, Yrs does not read back what it encodes, so this is
-/// the last complete state and the updates since then.
+/// An encoded document and the updates applied to it since.
 #[derive(Clone)]
 struct Saved {
   state: Vec<u8>,
@@ -295,6 +297,7 @@ impl TextDoc {
       doc,
       version: new_version(),
       journal: None,
+      waiting: Arc::default(),
       as_read: false,
       tail: tail(block, text_id),
       pieces: None,
@@ -321,12 +324,18 @@ impl TextDoc {
     journal.unwrap_or_else(|| self.to_saved())
   }
 
-  /// [`TextDoc::saved`] of a document that misses nothing.
   fn to_saved(&self) -> Saved {
     Saved {
       state: self.encode(),
       updates: Vec::new(),
     }
+  }
+
+  /// All of it as updates.
+  fn updates(&self) -> Vec<Vec<u8>> {
+    let mut updates = vec![self.encode()];
+    updates.extend(self.waiting.updates());
+    updates
   }
 
   fn encode(&self) -> Vec<u8> {
@@ -335,22 +344,26 @@ impl TextDoc {
     self.doc.transact().encode_state_as_update_v1(&StateVector::default())
   }
 
+  #[cfg(test)]
   fn is_missing_updates(&self) -> bool {
-    self.journal.as_ref().is_some_and(Journal::is_missing)
+    !self.waiting.is_empty()
   }
 
   fn load(saved: Saved, tail: NodeId, doc: Doc) -> Option<Self> {
     doc.get_or_insert_text(TEXT);
-    let mut applying = Applying::new(false);
     for update in std::iter::once(&saved.state).chain(&saved.updates) {
-      applying.apply(&doc, Update::decode_v1(update).ok()?)?;
+      #[cfg(test)]
+      tests::count(|c| c.tried += 1);
+      let mut txn = doc.transact_mut();
+      txn.apply_update(Update::decode_v1(update).ok()?).ok()?;
+      // what is deleted before it is there waits in the document that this is saved of
+      txn.prune_pending();
     }
-    applying.finish(&doc, &saved.updates)?;
-    let missing = applying.missing;
     Some(Self {
       doc,
       version: new_version(),
-      journal: Some(Journal::new(saved, missing)),
+      journal: Some(Journal::new(saved)),
+      waiting: Arc::default(),
       as_read: true,
       tail,
       pieces: None,
@@ -368,6 +381,7 @@ impl Clone for TextDoc {
       Self::load(self.saved(), self.tail, new_doc(random_client())).expect("a document decodes its own state");
     copy.version = self.version;
     copy.as_read = self.as_read;
+    copy.waiting = Arc::clone(&self.waiting);
     copy
   }
 }
@@ -529,13 +543,13 @@ impl TextDocs {
       return None;
     }
     let ours = match ours.docs.get(&block) {
-      Some(d) => d.saved(),
-      None => TextDoc::base(block, base.id.unwrap_or_default(), base.content())?.saved(),
+      Some(d) => d.updates(),
+      None => TextDoc::base(block, base.id.unwrap_or_default(), base.content())?.updates(),
     };
     let mut docs = self.only(block);
     let mut merged = content.clone();
-    for update in std::iter::once(&ours.state).chain(&ours.updates) {
-      merged = docs.apply(block, &merged, update)?;
+    for update in &ours {
+      merged = docs.apply(block, &merged, update).unwrap_or(merged);
     }
     Some(docs.base_with(block, BaseText::Own(merged)))
   }
@@ -597,36 +611,30 @@ impl TextDocs {
     }
     let text_id = base.id.unwrap_or_default();
     let ahead = |whole: bool| {
-      let saved = base.doc.as_ref()?.saved();
+      let ours = base.doc.as_ref()?;
       let typed = TextWriter::new(&base.to_docs(block), block, base.content(), client)?.write(base.content(), new);
       let known = match self.docs.get(&block) {
         Some(d) => d.doc.transact().state_vector(),
         None => TextDoc::base(block, text_id, now)?.doc.transact().state_vector(),
       };
-      let complete = Saved {
-        state: saved.state,
-        updates: Vec::new(),
-      };
       let state = if whole {
-        complete.state
+        ours.encode()
       } else {
-        let complete = TextDoc::load(complete, tail(block, text_id), new_doc(random_client()))?.doc;
-        complete.transact().encode_diff_v1(&known)
+        ours.doc.transact().encode_diff_v1(&known)
       };
       let mut parts = vec![state];
-      parts.extend(saved.updates);
       parts.extend(typed.map(|e| e.update));
       if !whole {
         parts = vec![yrs::merge_updates_v1(&parts).ok()?];
       }
+      parts.extend(ours.waiting.updates());
       let (mut docs, mut written) = (self.only(block), now.clone());
       for update in &parts {
-        written = docs.apply(block, &written, update)?;
+        written = docs.apply(block, &written, update).unwrap_or(written);
       }
       marked::same_items(&written.items, &new.items).then_some(parts)
     };
-    // Where something is missing, the difference leaves out what its writer wrote after it, and one update for all can
-    // wait as a whole for what only a part of it builds on.
+    // Where something is missing, the difference leaves out what its writer wrote after it.
     ahead(false)
       .or_else(|| ahead(true))
       .unwrap_or_else(|| self.update(block, now, new, client).into_iter().collect())
@@ -640,8 +648,11 @@ impl TextDocs {
     for (b, d) in &self.docs {
       let saved = d.saved();
       docs.insert(*b, crate::points::base64(&saved.state));
-      if !saved.updates.is_empty() {
-        waiting.insert(*b, saved.updates.iter().map(|u| crate::points::base64(u)).collect());
+      if !d.waiting.is_empty() {
+        waiting.insert(
+          *b,
+          d.waiting.updates().iter().map(|u| crate::points::base64(u)).collect(),
+        );
       }
       if !d.as_read {
         unread.insert(*b);
@@ -662,11 +673,16 @@ impl TextDocs {
       .filter_map(|(b, s)| {
         let id = saved.ids.get(&b).copied().unwrap_or_default();
         let updates = saved.waiting.get(&b).into_iter().flatten();
-        let doc = Saved {
+        let updates: Vec<_> = updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?;
+        let state = Saved {
           state: crate::points::unbase64(&s)?,
-          updates: updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?,
+          updates: Vec::new(),
         };
-        let mut doc = TextDoc::load(doc, tail(b, id), new_doc(random_client()))?;
+        let mut doc = TextDoc::load(state, tail(b, id), new_doc(random_client()))?;
+        if let Some(mut journal) = doc.journal.take() {
+          doc.take(&updates, &mut journal);
+          doc.journal = Some(journal);
+        }
         doc.as_read = !saved.unread.contains(&b);
         Some((b, Arc::new(doc)))
       })
@@ -683,7 +699,7 @@ impl TextDocs {
 pub struct SavedTextDocs {
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   docs: BTreeMap<BlockId, String>,
-  /// Updates after the state in `docs`, of documents that miss an update between them.
+  /// Updates that wait for others.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   waiting: BTreeMap<BlockId, Vec<String>>,
   /// Blocks that do not show the text of their document yet, as no update applied.
@@ -712,14 +728,14 @@ mod tests {
     pub(super) read: usize,
     /// Paragraphs.
     pub(super) flattened: usize,
+    /// Updates given to a document.
+    pub(super) tried: usize,
     /// Writers, short ones too.
     pub(super) freed: usize,
-    /// Documents that had to take updates again.
-    pub(super) behind: usize,
   }
 
   thread_local! {
-    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, freed: 0, behind: 0 }) };
+    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, tried: 0, freed: 0 }) };
   }
 
   pub(super) fn count(f: impl FnOnce(&mut Counts)) {
@@ -783,7 +799,7 @@ mod tests {
     let run = |save: bool| {
       let (mut docs, mut now) = (TextDocs::default(), base.clone());
       for update in &updates[1..] {
-        now = docs.apply(block, &now, update).unwrap();
+        now = docs.apply(block, &now, update).unwrap_or(now);
         if save {
           docs = TextDocs::from_saved(docs.clone().to_saved());
         }
@@ -832,7 +848,7 @@ mod tests {
       (&others[..], "ZXhello1", "YZXhello1", "YZXhello123"),
     ] {
       for update in others {
-        behind = ahead.apply(block, &behind, update).unwrap();
+        behind = ahead.apply(block, &behind, update).unwrap_or(behind);
       }
       assert_eq!(behind.plain_text(), shown);
       // all but the first file is gone again when this is written
@@ -840,11 +856,11 @@ mod tests {
       let base = ahead.base_with(block, BaseText::Own(behind.clone()));
       let (mut docs, mut now) = (docs.clone(), one.clone());
       for update in docs.update_from(block, &one, &base, &typed, 9) {
-        now = docs.apply(block, &now, &update).unwrap();
+        now = docs.apply(block, &now, &update).unwrap_or(now);
       }
       assert_eq!(now, typed);
       for update in updates[1..].iter().chain(others) {
-        now = docs.apply(block, &now, update).unwrap();
+        now = docs.apply(block, &now, update).unwrap_or(now);
       }
       assert_eq!(now.plain_text(), end);
     }

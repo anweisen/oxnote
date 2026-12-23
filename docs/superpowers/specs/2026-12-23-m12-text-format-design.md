@@ -120,10 +120,10 @@ object    = U+0006 name ":" json U+0002      reserved for future inline objects 
 `<4>`. A plain paragraph costs 25 bytes beside its text.
 
 **Base.** The first `text_update` of a block builds the document from its content, with client id 1.
-The text has a random id (`TextId`, see "Which text an update is for"). Repeated paragraph ids are made different with the `shown_ids` rule below when the block is written
-(`with_unique_ids`, M12-8), so its ids stay the same with the first update, which undo relies on. A log can still hold
-repeated ones from before; the base gets them made different by the same rule, so every device builds the same one. Paragraphs are
-inserted from last to first at index 0, one insertion each, so each stays an item of its own and later edits do not
+The text has a random id (`TextId`, see "Which text an update is for"). Repeated paragraph ids are made different with
+the `shown_ids` rule below when the block is written (`with_unique_ids`, M12-8), so its ids stay the same with the first
+update, which undo relies on. A log can still hold repeated ones from before; the base gets them made different by the
+same rule, so every device builds the same one. Paragraphs are inserted from last to first at index 0, one insertion each, so each stays an item of its own and later edits do not
 search one huge string. No map is iterated and no mark is formatted, so `the_base_is_the_same_every_time` holds by
 construction.
 
@@ -183,17 +183,24 @@ tokens from the fuzzer), the paragraphs are written anew.
 **When a block does not show its document.** It shows its imported text until the first update that applies. The document
 has other ids where a log from before M12-8 repeats one, so an edit is compared with the document and not with the block.
 
-**An update that fails half way leaves nothing** (M12-8). Yrs has no way back from one that it refuses or panics on after
-a part of it is in, so the document is loaded again from its `Journal`, without that update. A run of updates is tried as
-a whole first: sound ones cost nothing for this.
+**An update applies once all is there that it builds on** (M12-8, `text/waiting.rs`). `Incoming::read` finds the
+characters that an update stands next to, with Yrs' own decoder. If one is not there, the update waits outside of Yrs,
+under that character; when it comes, the update is looked at again. So each update is tried about once for each
+character it lacks, and neither a key nor another update goes through what waits. Yrs could hold them itself, but of a
+chain of blocks that wait it only keeps what the last one waits for and can leave them out for good, it goes through all
+of them for each update, and where one of them fails nothing says which.
 
-**Updates that wait for each other** (M12-8). Yrs 0.28.2 applies updates of one client out of order. Of a chain of blocks
-that wait it only keeps what the last one waits for, and behind a block that waits it does not look at the client's later
-ones. So they can go on waiting although all is there. While an update is missing, those that wait are therefore applied
-again at the end of a run until nothing changes (`Applying::finish`); then the order does not matter. Without a missing
-update this costs nothing. A store applies the logs in the order in which they were written, and starts anew when an
-older operation arrives, so once all segments are there it never needed this. It did while a segment was missing: in an
-open text box, and in logs with text that a box brought along.
+- An update shows whole or not at all, but what it deletes and is not there yet does not hold it up: that is deleted
+  when it comes (`Waiting::deletes`).
+- What a text shows depends on the set of its updates, not on their order or on how they were split into runs.
+- A document has no gap as far as Yrs knows, so it can be encoded, and a `TextWriter` stays while something is missing.
+  Snapshots keep what waits beside the state.
+- Most logs miss nothing: there the updates of a run go into one Yrs transaction, which takes less time than one each.
+
+**A damaged update goes, and nothing else** (M12-8). One that does not decode or that puts something inside of a
+character, which Yrs refuses only once that character is there, is left out before any of it is applied, so also before it waits.
+No update of this app has either. Yrs has no way back from one that fails for another reason after a part of it is in:
+the document is then loaded again from its `Journal`, without that update.
 
 `text_update` gives `None`, and the editor replaces the block as a whole, which loses what another device types at the
 same time, only if
@@ -380,7 +387,10 @@ known to the later one; typing that a replacement did not know of is not reporte
   document, fields that were set twice, embedded items.
 - `text/writer/tests.rs`, `text/reading/tests.rs` (M19-8): stores with failing folders, garbage and missing updates;
   `OXNOTE_TEXT_ROUNDS` for more histories.
-- The same two files (M12-8): updates in any order, with an open text box, against a document that gets them in order;
+- `what_waits_is_tried_once` counts what Yrs is given while updates wait, so that the cost cannot grow with the square
+  unnoticed.
+- The same two files (M12-8): updates in any order, also with damaged ones that would wait, with an open text box,
+  against a document that gets them in order;
   segments of three devices in any order, in part, gone for a while, with restarts, against a store that is opened then.
 - `tests/text_rounds.rs`: random edits on two devices, three merges in a row, and on three stores whose files arrive one
   by one and late. Nothing typed is lost, nothing is doubled without moves, paragraphs are there once with the right

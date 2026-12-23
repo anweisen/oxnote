@@ -2,85 +2,89 @@
 
 use oxnote_core::{TextItem, TextRun};
 use uuid::Uuid;
-use yrs::{Doc, GetString, StateVector, Text};
+use yrs::updates::decoder::Decode;
+use yrs::{Doc, ReadTxn, StateVector, Text, Update, WriteTxn};
 
 use super::*;
-use crate::text::BaseText;
 use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::counted;
 use crate::text::writer::tests::{edited, paragraph, text};
+use crate::text::{BaseText, raw};
 
 const BLOCK: BlockId = BlockId(Uuid::from_u128(1));
 
-/// One update after the other: encodes the document before each and reads it back after each.
+/// One update after the other, each tried on a copy of the document: Yrs says whether it lacks something.
 struct OneByOne {
   doc: Doc,
-  waiting: Option<Saved>,
+  applied: Vec<Vec<u8>>,
+  waiting: Vec<Vec<u8>>,
+  /// Whether something is to be deleted that is not there.
+  late: bool,
   shown: TextContent,
 }
 
-/// Applies `updates` until they change nothing any more, as Yrs can leave some waiting. Whether one is missing.
-fn again<'a>(doc: &Doc, updates: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
-  loop {
-    let mut txn = doc.transact_mut();
-    if txn.has_missing_updates() {
-      for update in updates.clone() {
-        txn.apply_update(Update::decode_v1(update).unwrap()).unwrap();
-      }
-    }
-    if txn.insert_set().is_empty() && txn.delete_set().is_empty() {
-      return txn.has_missing_updates();
-    }
-  }
+fn copy(doc: &Doc) -> Doc {
+  let copy = new_doc(random_client());
+  copy.get_or_insert_text(TEXT);
+  let state = doc.transact().encode_diff_v1(&StateVector::default());
+  copy
+    .transact_mut()
+    .apply_update(Update::decode_v1(&state).unwrap())
+    .unwrap();
+  copy
 }
 
 impl OneByOne {
   fn new(shown: &TextContent) -> Self {
     Self {
       doc: TextDoc::base(BLOCK, 0, shown).unwrap().doc,
-      waiting: None,
+      applied: Vec::new(),
+      waiting: Vec::new(),
+      late: false,
       shown: shown.clone(),
     }
   }
 
-  fn saved(&self) -> Saved {
-    self.waiting.clone().unwrap_or_else(|| Saved {
-      state: self.doc.transact().encode_state_as_update_v1(&StateVector::default()),
-      updates: Vec::new(),
-    })
-  }
-
   fn apply(&mut self, update: &[u8]) {
-    let mut before = self.saved();
-    let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let decoded = Update::decode_v1(update).ok()?;
-      self.doc.transact_mut().apply_update(decoded).ok()?;
-      let waiting = before.updates.iter().map(Vec::as_slice).chain([update]);
-      Some(again(&self.doc, waiting))
-    }));
-    match applied {
-      Ok(Some(missing)) => {
-        self.waiting = missing.then(|| {
-          before.updates.push(update.to_vec());
-          before
-        });
-        let raw = self.doc.get_or_insert_text(TEXT).get_string(&self.doc.transact());
-        self.shown = read(&raw, crate::text::tail(BLOCK, 0)).0;
+    if is_damaged(update) {
+      return;
+    }
+    self.waiting.push(update.to_vec());
+    let before = self.applied.len();
+    let mut at = 0;
+    while at < self.waiting.len() {
+      let doc = copy(&self.doc);
+      let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut txn = doc.transact_mut();
+        txn.apply_update(Update::decode_v1(&self.waiting[at]).ok()?).ok()?;
+        Some(txn.store().pending_update().is_none())
+      }));
+      if let Ok(Some(false)) = tried {
+        at += 1;
+        continue;
       }
-      // whatever of it is in the document goes
-      Ok(None) | Err(_) => self.reload(before),
+      let update = self.waiting.remove(at);
+      if let Ok(Some(true)) = tried {
+        doc.transact_mut().prune_pending();
+        self.doc = doc;
+        self.applied.push(update);
+        self.delete();
+        at = 0;
+      }
+    }
+    if self.applied.len() > before {
+      self.shown = read(&raw(&self.doc), crate::text::tail(BLOCK, 0)).0;
     }
   }
 
-  fn reload(&mut self, saved: Saved) {
-    self.doc = new_doc(random_client());
-    self.doc.get_or_insert_text(TEXT);
-    for update in std::iter::once(&saved.state).chain(&saved.updates) {
-      let update = Update::decode_v1(update).unwrap();
-      self.doc.transact_mut().apply_update(update).unwrap();
+  /// Everything that any update deletes and that is there by now.
+  fn delete(&mut self) {
+    self.late = false;
+    for update in &self.applied {
+      let mut txn = self.doc.transact_mut();
+      txn.apply_update(Update::decode_v1(update).unwrap()).unwrap();
+      self.late |= txn.prune_pending().is_some();
     }
-    let missing = again(&self.doc, saved.updates.iter().map(Vec::as_slice));
-    self.waiting = missing.then_some(saved);
   }
 }
 
@@ -97,6 +101,18 @@ pub(in crate::text) const GARBAGE: [&[u8]; 5] = [
 /// inside the first.
 pub(in crate::text) fn half_an_update(client: u8) -> Vec<u8> {
   vec![1, 2, client, 0, 4, 1, 1, b't', 1, b'Z', 4, 0, client, 0, 1, b'Q', 0]
+}
+
+/// An update that goes inside character `at` of `client` (below 128), which Yrs refuses only once that is there.
+pub(in crate::text) fn into_a_character(client: u8, at: u8) -> Vec<u8> {
+  vec![1, 1, 50, 0, 4, 0, client, at, 1, b'Q', 0]
+}
+
+fn is_damaged(update: &[u8]) -> bool {
+  matches!(
+    update,
+    [1, 1, 50, 0, 4, 0, ..] | [1, 2, _, 0, 4, 1, 1, b't', 1, b'Z', ..]
+  )
 }
 
 #[test]
@@ -152,10 +168,11 @@ fn history(r: &mut Rng, start: &TextContent, steps: usize, tidy: bool) -> Vec<Ve
       break;
     }
     let good = &written[r.below(written.len())];
-    let bytes = match r.below(5) {
+    let bytes = match r.below(6) {
       0 => good.clone(),
       1 => good[..r.below(good.len())].to_vec(),
       2 => half_an_update(20 + r.below(100) as u8),
+      3 => into_a_character(100 + r.below(3) as u8, r.below(60) as u8),
       _ => GARBAGE[r.below(GARBAGE.len())].to_vec(),
     };
     out.insert(r.below(out.len() + 1), bytes);
@@ -164,22 +181,20 @@ fn history(r: &mut Rng, start: &TextContent, steps: usize, tidy: bool) -> Vec<Ve
 }
 
 fn check(docs: &TextDocs, shown: &TextContent, one: &OneByOne, at: &str) {
-  let (a, b) = (docs.docs[&BLOCK].saved(), one.saved());
-  // loading it again from a journal can leave neighbours in two items that are one here
-  let same = |a: &Saved, b: &Saved| {
-    let load = |s: &Saved| {
-      let doc = TextDoc::load(s.clone(), NodeId(Uuid::nil()), new_doc(7)).unwrap();
-      let raw = doc.raw();
-      let again = Update::decode_v1(&doc.encode()).unwrap();
-      (raw, again.state_vector(), format!("{:?}", again.delete_set()))
-    };
-    load(a) == load(b)
+  let doc = &docs.docs[&BLOCK];
+  // neighbours can be two items in one of them and one in the other
+  let held = |doc: &Doc| {
+    let update = Update::decode_v1(&doc.transact().encode_diff_v1(&StateVector::default())).unwrap();
+    (raw(doc), update.insertions(true), format!("{:?}", update.delete_set()))
   };
-  assert!(
-    (a.state == b.state || same(&a, &b)) && a.updates == b.updates,
-    "{at}: documents"
-  );
-  assert_eq!(docs.docs[&BLOCK].is_missing_updates(), one.waiting.is_some(), "{at}");
+  assert!(held(&doc.doc) == held(&one.doc), "{at}: documents");
+  let sorted = |mut updates: Vec<Vec<u8>>| {
+    updates.retain(|u| u[0] > 0);
+    updates.sort();
+    updates
+  };
+  assert_eq!(sorted(doc.waiting.updates()), sorted(one.waiting.clone()), "{at}");
+  assert_eq!(doc.is_missing_updates(), one.late || !one.waiting.is_empty(), "{at}");
   let (a, b) = (shown, &one.shown);
   for (i, (a, b)) in a.items.iter().zip(&b.items).enumerate() {
     assert_eq!(a, b, "{at}: paragraph {i}");
@@ -210,12 +225,10 @@ fn compare(seed: u64, tidy: bool, run: impl Fn(&mut Rng) -> usize) -> (usize, us
     check(&docs, &shown, &one, &at);
     if r.one_in(6) {
       docs = TextDocs::from_saved(docs.to_saved());
-      one.reload(one.saved());
     } else if r.one_in(6) {
       // the store holds a document that somebody else holds too
       let doc = TextDoc::clone(&docs.docs[&BLOCK]);
       docs.docs.insert(BLOCK, Arc::new(doc));
-      one.reload(one.saved());
     }
     rest = later;
   }
@@ -415,7 +428,9 @@ fn updates_that_wait_for_each_other_are_not_left_out() {
   for at_once in 1..5 {
     let (mut docs, mut shown) = (TextDocs::default(), start.clone());
     for now in updates.chunks(at_once) {
-      docs.apply_all(BLOCK, &shown, now).unwrap().put(&mut shown);
+      if let Some(reading) = docs.apply_all(BLOCK, &shown, now) {
+        reading.put(&mut shown);
+      }
     }
     assert_eq!(shown.plain_text(), "rligfrfuqi", "{at_once} at once");
     assert!(!docs.docs[&BLOCK].is_missing_updates());
@@ -426,7 +441,6 @@ fn updates_that_wait_for_each_other_are_not_left_out() {
 /// they came in, also while some are missing.
 #[test]
 fn updates_in_any_order_give_what_the_logs_give() {
-  let behind = std::sync::atomic::AtomicUsize::new(0);
   on_threads(400, |seed| {
     let r = &mut Rng(seed);
     let n = 1 + r.below(4);
@@ -460,9 +474,11 @@ fn updates_in_any_order_give_what_the_logs_give() {
       if r.one_in(4) {
         run.insert(r.below(run.len() + 1), half_an_update(20 + r.below(70) as u8));
       }
-      let (reading, counts) = counted(|| docs.apply_all(BLOCK, &shown, &run));
-      behind.fetch_add(counts.behind, std::sync::atomic::Ordering::Relaxed);
-      if let Some(reading) = reading {
+      if r.one_in(3) {
+        let damaged = into_a_character(100 + r.below(3) as u8, r.below(60) as u8);
+        run.insert(r.below(run.len() + 1), damaged);
+      }
+      if let Some(reading) = docs.apply_all(BLOCK, &shown, &run) {
         reading.put(&mut shown);
       }
       let at = format!("seed {seed}, {} updates left", later.len());
@@ -489,7 +505,9 @@ fn updates_in_any_order_give_what_the_logs_give() {
       }
       let base = ahead.base_with(BLOCK, BaseText::Own(boxed.clone()));
       let merged = docs.rebase(BLOCK, &shown, &base, &boxed).unwrap();
-      assert!(*merged.content() == open(&either).0, "{at}: the open box");
+      // a block shows the runs it was written with until an update applies
+      let same = marked::same_items(&merged.content().items, &open(&either).0.items);
+      assert!(same, "{at}: the open box");
       rest = later;
     }
     assert!(
@@ -497,5 +515,72 @@ fn updates_in_any_order_give_what_the_logs_give() {
       "seed {seed}"
     );
   });
-  println!("left behind by Yrs {behind:?} times");
+}
+
+/// What waits can be damaged. It goes, not what comes for it.
+#[test]
+fn a_damaged_update_that_waits_takes_nothing_along() {
+  let r = &mut Rng(3);
+  let start = text(r, 1);
+  let (mut writer, mut now) = (TextDocs::default(), start.clone());
+  let mut updates = vec![into_a_character(70, 1)];
+  for typed in ["A", "B", "C", "D"] {
+    let mut new = now.clone();
+    new.items.push(paragraph(vec![TextRun::plain(typed)]));
+    let update = writer.update(BLOCK, &now, &new, 70).unwrap();
+    now = writer.apply(BLOCK, &now, &update).unwrap();
+    updates.push(update);
+  }
+  for at_once in 1..=updates.len() {
+    let (mut docs, mut shown) = (TextDocs::default(), start.clone());
+    for run in updates.chunks(at_once) {
+      if let Some(reading) = docs.apply_all(BLOCK, &shown, run) {
+        reading.put(&mut shown);
+      }
+    }
+    assert_eq!(shown, now, "{at_once} at once");
+    assert!(!docs.docs[&BLOCK].is_missing_updates());
+  }
+}
+
+/// Neither typing nor opening takes the time of all that waits more than once, also with a damaged update between them.
+#[test]
+fn what_waits_is_tried_once() {
+  for damaged in [None, Some(into_a_character(5, 200)), Some(half_an_update(50))] {
+    let (start, mut updates, end) = typed(300);
+    let first = updates.remove(0);
+    updates.splice(150..150, damaged);
+    let (mut docs, mut shown) = (TextDocs::default(), start.clone());
+    let (reading, counts) = counted(|| docs.apply_all(BLOCK, &shown, &updates));
+    assert!(counts.tried <= 300, "{counts:?}");
+    if let Some(reading) = reading {
+      reading.put(&mut shown);
+    }
+    assert!(docs.docs[&BLOCK].is_missing_updates());
+    let mut writer = crate::text::WriterSlot::default();
+    let mut block = Arc::new(crate::state::BlockState {
+      block: oxnote_core::Block {
+        id: BLOCK,
+        ..oxnote_core::Block::new(oxnote_core::Point::ZERO, oxnote_core::BlockContent::Text(shown.clone()))
+      },
+      pos: String::new(),
+      page: oxnote_core::PageId::new(),
+    });
+    for n in 0..5 {
+      let mut new = shown.clone();
+      new.items.push(paragraph(vec![TextRun::plain("own")]));
+      let ((), counts) = counted(|| {
+        let update = docs.update_with(&mut writer, &block, &new, 1 << 52).unwrap();
+        assert!(docs.apply_own(&mut writer, &mut block, &update));
+      });
+      assert!(n == 0 || counts.tried == 0, "{counts:?}");
+      shown = new;
+    }
+    let (reading, counts) = counted(|| docs.apply_all(BLOCK, &shown, &[first]));
+    assert!(counts.tried <= 600, "{counts:?}");
+    reading.unwrap().put(&mut shown);
+    shown.items.truncate(shown.items.len() - 5);
+    assert!(marked::same_items(&shown.items, &end.items));
+    assert!(!docs.docs[&BLOCK].is_missing_updates());
+  }
 }
