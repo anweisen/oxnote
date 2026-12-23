@@ -18,7 +18,7 @@ use matrix::pages::{Amount, Kind, MatrixPage};
 use matrix::{App, Work, actions};
 
 const NOTHING: Work = Work {
-  // cloning what is on screen and wgpu's own bookkeeping, also of the pages tested at the same time
+  // cloning what is on screen and wgpu's own bookkeeping
   ui_kib: 128,
   ..NONE
 };
@@ -460,17 +460,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// One device for all tests, as in `golden.rs`.
-fn gpu() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
-  static GPU: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+/// One adapter for all tests, but a device for each page: what a thread submits takes along what others wrote to the
+/// queue and cleans up after them, which counted as its own allocations when the machine was busy.
+fn gpu() -> Option<&'static wgpu::Adapter> {
+  static GPU: OnceLock<Option<wgpu::Adapter>> = OnceLock::new();
   let gpu = GPU.get_or_init(|| {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
       backends: wgpu::Backends::VULKAN,
       ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
-    let adapter = adapters.into_iter().find(|a| a.get_info().driver == "llvmpipe")?;
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+    adapters.into_iter().find(|a| a.get_info().driver == "llvmpipe")
   });
   let required = std::env::var("OXNOTE_REQUIRE_GPU").is_ok_and(|v| v == "1");
   assert!(
@@ -485,7 +485,9 @@ fn gpu() -> Option<&'static (wgpu::Device, wgpu::Queue)> {
 
 type Phases = Vec<(String, Work)>;
 
-fn measure(device: &wgpu::Device, queue: &wgpu::Queue, kind: Kind, large: bool) -> Phases {
+fn measure(adapter: &wgpu::Adapter, kind: Kind, large: bool) -> Phases {
+  let device = adapter.request_device(&wgpu::DeviceDescriptor::default());
+  let (device, queue) = &pollster::block_on(device).expect("device");
   let mut amount = Amount::of(kind, large);
   // more only takes longer: from here on not all ink of a page stays on the GPU (with 70 it still does)
   amount.ink_bands = amount.ink_bands.min(90);
@@ -503,10 +505,10 @@ fn measure(device: &wgpu::Device, queue: &wgpu::Queue, kind: Kind, large: bool) 
 }
 
 fn check(kind: Kind) {
-  let Some((device, queue)) = gpu() else { return };
+  let Some(adapter) = gpu() else { return };
   let (small, large) = std::thread::scope(|s| {
-    let small = s.spawn(|| measure(device, queue, kind, false));
-    let large = measure(device, queue, kind, true);
+    let small = s.spawn(|| measure(adapter, kind, false));
+    let large = measure(adapter, kind, true);
     (small.join().expect("small page"), large)
   });
   let (mut over, mut table) = (String::new(), format!("{} (small > large)\n", kind.name()));
