@@ -21,7 +21,7 @@ use yrs::{ClientID, ID, IdSet, ReadTxn, StateVector, TransactionMut, Update, Wri
 pub(super) struct Incoming<'a> {
   bytes: Cow<'a, [u8]>,
   /// Of its characters.
-  new: Vec<(ClientID, Range<u32>)>,
+  pub(super) new: Vec<(ClientID, Range<u32>)>,
   /// The characters of others that they stand next to.
   origins: Vec<ID>,
 }
@@ -147,6 +147,25 @@ impl Waiting {
       out.push(deletion(&self.deletes));
     }
     out
+  }
+
+  /// Those that lack nothing but what others of them have: no update to come shows them.
+  #[cfg(test)]
+  pub(super) fn for_each_other(&mut self, txn: &TransactionMut) -> usize {
+    let mut all: Vec<_> = self.updates.values().flatten().cloned().collect();
+    loop {
+      let before = all.len();
+      let waiting = all.clone();
+      let has = |id: &ID| {
+        waiting
+          .iter()
+          .any(|u| u.new.iter().any(|(c, r)| *c == id.client && r.contains(&id.clock)))
+      };
+      all.retain(|u| u.origins.iter().all(|id| has(id) || self.is_there(txn, id)));
+      if all.len() == before {
+        return before;
+      }
+    }
   }
 
   /// For a document that was made again.

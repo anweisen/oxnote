@@ -466,7 +466,6 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   own_path: String,
   own_size: u64,
   next_seq: u64,
-  /// Yrs client id of the text typed here.
   /// The bytes of an append that failed, which can have left complete lines or a torn tail. The log is read again
   /// before more sequence numbers are given out.
   failed: Option<Vec<u8>>,

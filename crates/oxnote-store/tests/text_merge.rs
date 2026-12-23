@@ -552,3 +552,126 @@ fn typing_in_a_text_does_not_go_into_the_one_that_replaced_it() {
     assert_eq!(restart(&a).notebook(), a.notebook(), "{how:?}");
   }
 }
+
+type Files = std::collections::BTreeMap<String, Vec<u8>>;
+
+/// A text of one paragraph, and each device's edits of it, one file each.
+struct Edits {
+  id: BlockId,
+  start: MemoryStorage,
+  /// Device, text after the edit. Each has all the files before it.
+  files: Vec<Files>,
+}
+
+fn open(device_id: Uuid, start: &MemoryStorage, files: &[&Files]) -> Store<MemoryStorage> {
+  let mut folder = start.clone();
+  for (path, data) in files.iter().copied().flatten() {
+    folder.put(path, data.clone());
+  }
+  Store::open(folder, device_id).unwrap()
+}
+
+fn edits(start: &str, all: &[(u128, &str)]) -> Edits {
+  let (first, _, id) = pair_with_text(&[start]);
+  let start = first.storage().clone();
+  let mut files: Vec<Files> = Vec::new();
+  for (n, text) in all {
+    let mut store = open(device(*n), &start, &files.iter().collect::<Vec<_>>());
+    store.set_segment_limit(1);
+    let before = store.storage().files().clone();
+    type_into(&mut store, id, &[text], 2);
+    let now = store.storage().files();
+    let new = now
+      .iter()
+      .filter(|(p, d)| p.starts_with("log/") && before.get(*p) != Some(d));
+    files.push(new.map(|(p, d)| (p.clone(), d.clone())).collect());
+  }
+  Edits { id, start, files }
+}
+
+/// `n` has all of `edits` in an open box, of whose files only `left` are there when it types `new`. What it writes.
+fn typed_in_a_box(edits: &Edits, n: u128, left: &[usize], new: &str) -> Files {
+  let id = edits.id;
+  let store = &mut open(device(n), &edits.start, &edits.files.iter().collect::<Vec<_>>());
+  let base = store.text_base(id).unwrap().unwrap();
+  let left: Vec<_> = left.iter().map(|i| &edits.files[*i]).collect();
+  let store = &mut open(device(n), &edits.start, &left);
+  let base = store.rebase_text(id, &base, base.content()).unwrap().unwrap();
+  let mut text = base.content().clone();
+  let TextItem::Paragraph(p) = &mut text.items[0] else {
+    panic!()
+  };
+  p.runs = vec![TextRun::plain(new)];
+  let before = store.storage().files().clone();
+  let ops = store.text_update_from(id, &base, &text).unwrap();
+  store.apply(ops, 3).unwrap();
+  assert_eq!(plain(store, id), [new]);
+  let now = store.storage().files();
+  let new = now
+    .iter()
+    .filter(|(p, d)| p.starts_with("log/") && before.get(*p) != Some(d));
+  new.map(|(p, d)| (p.clone(), d.clone())).collect()
+}
+
+/// A box brings along what others typed and its store lacks. That shows wherever the box's log is, though it stands
+/// next to text whose own update waits for it.
+#[test]
+fn text_that_a_box_brings_along_does_not_wait_for_what_waits_for_it() {
+  let edits = edits(
+    "hello",
+    &[(2, "hello1"), (2, "Xhello1"), (3, "XVhello1"), (2, "XVchello1")],
+  );
+  let own = typed_in_a_box(&edits, 4, &[1, 2], "XVchello1!");
+  // without any file of the second device
+  let some = open(device(5), &edits.start, &[&edits.files[2], &own]);
+  assert_eq!(plain(&some, edits.id), ["XVchello1!"]);
+  let mut all: Vec<_> = edits.files.iter().collect();
+  all.push(&own);
+  assert_eq!(plain(&open(device(5), &edits.start, &all), edits.id), ["XVchello1!"]);
+}
+
+/// Two boxes bring along what the other one's store has: each update would build on the other.
+#[test]
+fn text_that_two_boxes_bring_along_does_not_wait_for_each_other() {
+  let edits = edits("hello", &[(2, "Zhello"), (3, "ZhelloD")]);
+  let one = typed_in_a_box(&edits, 4, &[0], "ZxhelloD");
+  let other = typed_in_a_box(&edits, 5, &[1], "ZhelloDy");
+  let some = open(device(6), &edits.start, &[&one, &other]);
+  assert_eq!(plain(&some, edits.id), ["ZxhelloDy"]);
+  let all = open(
+    device(6),
+    &edits.start,
+    &[&edits.files[0], &edits.files[1], &one, &other],
+  );
+  assert_eq!(plain(&all, edits.id), ["ZxhelloDy"]);
+}
+
+/// With nothing missing, only what was typed is written, however often other devices wrote below the box.
+#[test]
+fn typing_beside_another_device_does_not_write_the_whole_text() {
+  let long = "word ".repeat(1000);
+  let (one, two) = (format!("{long}1"), format!("{long}12"));
+  let edits = edits(&long, &[(2, &one), (2, &two)]);
+  let id = edits.id;
+  let mut base = open(device(4), &edits.start, &[]).text_base(id).unwrap().unwrap();
+  let mut store = open(device(4), &edits.start, &[]);
+  for files in 1..=2 {
+    let mut text = base.content().clone();
+    let TextItem::Paragraph(p) = &mut text.items[0] else {
+      panic!()
+    };
+    p.runs[0].text.insert(0, 'x');
+    store = open(
+      device(4),
+      &edits.start,
+      &edits.files[..files].iter().collect::<Vec<_>>(),
+    );
+    base = store.rebase_text(id, &base, &text).unwrap().unwrap();
+  }
+  let size = |s: &Store<MemoryStorage>| s.storage().files().values().map(Vec::len).sum::<usize>();
+  let before = size(&store);
+  let ops = store.text_update_from(id, &base, base.content()).unwrap();
+  store.apply(ops, 3).unwrap();
+  assert_eq!(plain(&store, id), [format!("xx{two}")]);
+  assert!(size(&store) - before < 500, "{} bytes", size(&store) - before);
+}

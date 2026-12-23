@@ -12,6 +12,7 @@ use crate::text::TextRef;
 use crate::text::reading::tests::{GARBAGE, half_an_update};
 use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::{Counts, counted};
+use crate::text::waiting::Waiting;
 use crate::text::{TextBase, TextId};
 use crate::{FileStat, MemoryStorage, Op, Storage, Store};
 
@@ -1275,4 +1276,63 @@ fn two_texts_of_a_shared_device_id_are_not_taken_for_one() {
   let text = read([0, 1]);
   assert!(["aaabb", "aaacc"].contains(&&*text), "{text}");
   assert_eq!(read([1, 0]), text);
+}
+
+/// Boxes of four devices, open on all that was written so far, of which some files are gone when they write. Wherever
+/// other files are missing, an update only waits for something that is missing there.
+fn boxes_and_missing_files(seed: u64) {
+  let r = &mut Rng(seed);
+  let start = new_notes(r).storage().files.clone();
+  let id = BLOCKS[1];
+  let mut written: Vec<(String, Vec<u8>)> = Vec::new();
+  let open = |n: u128, files: &[(String, Vec<u8>)], r: &mut Rng, some: bool| {
+    let own = format!("log/{}/", device(n));
+    let mut folder = Folder {
+      files: start.clone(),
+      fail: None,
+    };
+    for (path, data) in files {
+      if !some || path.starts_with(&own) || r.one_in(2) {
+        folder.files.put(path, data.clone());
+      }
+    }
+    let mut store = Store::open(folder, device(n)).unwrap().with_cache(MemoryStorage::new());
+    store.set_segment_limit(1);
+    store
+  };
+  for step in 0..10 {
+    let n = 1 + r.below(4) as u128;
+    let base = open(n, &written, r, false).text_base(id).unwrap().unwrap();
+    let some = r.one_in(2);
+    let mut store = open(n, &written, r, some);
+    let new = edited(r, base.content());
+    let base = store.rebase_text(id, &base, &new).unwrap();
+    let base = base.unwrap_or_else(|| store.text_base(id).unwrap().unwrap());
+    let before = store.storage().files.clone();
+    let ops = store.text_update_from(id, &base, base.content()).unwrap();
+    store.apply(ops, 0).unwrap();
+    let at = format!("seed {seed}, step {step}");
+    assert!(same_text(&shown(&mut store, id), base.content()), "{at}: not as typed");
+    for (path, data) in store.storage().files.files() {
+      if before.files().get(path) != Some(data) && path.starts_with("log/") {
+        written.retain(|(p, _)| p != path);
+        written.push((path.clone(), data.clone()));
+      }
+    }
+    for _ in 0..3 {
+      let mut store = open(9, &written, r, true);
+      let page = store.load_block(id).unwrap().unwrap();
+      let Some(doc) = store.page_data(page).unwrap().texts.docs.get(&id) else {
+        continue;
+      };
+      let doc = TextDoc::clone(doc);
+      let waiting = Waiting::clone(&doc.waiting).for_each_other(&doc.doc.transact_mut());
+      assert_eq!(waiting, 0, "{at}: updates that wait for each other");
+    }
+  }
+}
+
+#[test]
+fn what_a_box_brings_along_waits_only_for_what_is_missing() {
+  on_threads(200, boxes_and_missing_files);
 }

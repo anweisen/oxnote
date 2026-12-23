@@ -1,13 +1,13 @@
 //! Per-character merging of text blocks with Yrs (M6, `docs/research/text-crdt.md`).
 //!
 //! A text block whose items are all paragraphs gets a Yrs document once the first `text_update` reaches it. Its
-//! base content is written from the block's content by a client id made from a generation number, so every device
-//! builds the identical base and the updates of all devices apply on top of it. The text is one plain string with
-//! styles and paragraph fields as marks inside it (`text/marked.rs`).
+//! base content is written from the block's content by one fixed client id, so every device builds the identical base
+//! and the updates of all devices apply on top of it. The text is one plain string with styles and paragraph fields as
+//! marks inside it (`text/marked.rs`).
 //!
-//! Replacing a block's content as a whole (`update_block` with content, re-creating the block) starts a new
-//! generation: updates made against the old one no longer apply (last writer wins for whole-content changes, as
-//! before M6). Blocks with tables, images, ink or files inside the text stay last-writer-wins.
+//! Replacing a block's content as a whole (`update_block` with content, re-creating the block) starts a new text with
+//! an id of its own: updates made for the old one do not apply (last writer wins for whole-content changes). Blocks
+//! with tables, images, ink or files inside the text stay last-writer-wins.
 #![cfg_attr(
   not(test),
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
@@ -36,7 +36,7 @@ pub use marked::fuzz_marked_text;
 
 use marked::Piece;
 use reading::Journal;
-use waiting::Waiting;
+use waiting::{Incoming, Waiting};
 use writer::TextWriter;
 pub(crate) use writer::WriterSlot;
 
@@ -255,7 +255,7 @@ fn tail(block: BlockId, text: TextId) -> NodeId {
 
 /// A client id for one writer. Never derived from the device id: two installations with one device id would give the
 /// same ids to different characters, and Yrs drops what it takes for a repeat. Bit 52 is always set so it never
-/// collides with [`base_client`].
+/// collides with [`BASE_CLIENT`].
 pub(crate) fn random_client() -> u64 {
   (uuid::Uuid::new_v4().as_u64_pair().1 & ((1 << 52) - 1)) | (1 << 52)
 }
@@ -454,6 +454,8 @@ pub struct TextBase {
   content: BaseText,
   doc: Option<Arc<TextDoc>>,
   id: Option<TextId>,
+  /// The characters typed here and not known to be in the logs: of each client, from a number on.
+  own: Vec<(ClientID, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -470,6 +472,7 @@ impl TextBase {
       content: BaseText::Own(content),
       doc: None,
       id,
+      own: Vec::new(),
     }
   }
 
@@ -501,6 +504,12 @@ impl TextBase {
     }
     let mut docs = self.to_docs(block);
     for update in updates {
+      let new = Incoming::read(update.into()).map(|u| u.new).unwrap_or_default();
+      let typed = |(client, range): &(ClientID, Range<u32>)| {
+        let known = docs.clock(block, client.get());
+        (range.start >= known).then_some((*client, range.start))
+      };
+      self.own.extend(new.iter().filter_map(typed));
       if let Some(edited) = docs.apply(block, self.content(), update) {
         self.content = BaseText::Own(edited);
       }
@@ -540,6 +549,7 @@ impl TextDocs {
       content,
       doc: self.docs.get(&block).cloned(),
       id: self.id(block),
+      own: Vec::new(),
     }
   }
 
@@ -570,7 +580,10 @@ impl TextDocs {
       return None;
     }
     let mut ours = base.to_docs(block);
-    if let Some(update) = ours.update(block, base.content(), typed, random_client()) {
+    let mut own = base.own.clone();
+    let client = random_client();
+    if let Some(update) = ours.update(block, base.content(), typed, client) {
+      own.push((ClientID::new(client), 0));
       ours.apply(block, base.content(), &update)?;
     } else if base.content() != typed {
       return None;
@@ -584,7 +597,10 @@ impl TextDocs {
     for update in &ours {
       merged = docs.apply(block, &merged, update).unwrap_or(merged);
     }
-    Some(docs.base_with(block, BaseText::Own(merged)))
+    Some(TextBase {
+      own,
+      ..docs.base_with(block, BaseText::Own(merged))
+    })
   }
 
   pub fn is_empty(&self) -> bool {
@@ -643,6 +659,10 @@ impl TextDocs {
       return self.update(block, now, new, client).into_iter().collect();
     }
     let text_id = base.id.unwrap_or_default();
+    let typed_here = |(client, range): &(ClientID, Range<u32>)| {
+      let mut own = base.own.iter();
+      own.any(|(c, from)| c == client && *from <= range.start)
+    };
     let ahead = |whole: bool| {
       let ours = base.doc.as_ref()?;
       let typed = TextWriter::new(&base.to_docs(block), block, base.content(), client)?.write(base.content(), new);
@@ -653,7 +673,10 @@ impl TextDocs {
       let state = if whole {
         ours.encode()
       } else {
-        ours.doc.transact().encode_diff_v1(&known)
+        // what others typed there builds on more than this box can tell, and that can wait for this update in turn
+        let missing = ours.doc.transact().encode_diff_v1(&known);
+        let read = Incoming::read((&missing).into())?;
+        read.new.iter().all(typed_here).then_some(missing)?
       };
       let mut parts = vec![state];
       parts.extend(typed.map(|e| e.update));
@@ -667,7 +690,9 @@ impl TextDocs {
       }
       marked::same_items(&written.items, &new.items).then_some(parts)
     };
-    // Where something is missing, the difference leaves out what its writer wrote after it.
+    // The whole text builds on nothing else. It goes along if others typed some of what is missing, which happens once
+    // after files of a log went away, or if the difference does not give the text: it leaves out what a client wrote
+    // behind a gap.
     ahead(false)
       .or_else(|| ahead(true))
       .unwrap_or_else(|| self.update(block, now, new, client).into_iter().collect())

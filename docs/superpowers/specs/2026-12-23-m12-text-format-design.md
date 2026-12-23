@@ -192,15 +192,23 @@ of them for each update, and where one of them fails nothing says which.
 
 - An update shows whole or not at all, but what it deletes and is not there yet does not hold it up: that is deleted
   when it comes (`Waiting::deletes`).
-- What a text shows depends on the set of its updates, not on their order or on how they were split into runs.
+- What a text shows depends on the set of its updates, not on their order or on how they were split into runs. That
+  holds for updates that Yrs can have written. A damaged one can decode and apply all the same, with a left neighbour
+  that stands behind the right one or with numbers of characters that others have: then the text can be another one
+  after a snapshot (about 6 of 1,000 random damaged histories, 4 before) or, in 4 of 60,000, with other runs.
+- An update must hold all it needs that may be missing elsewhere, or two can wait for each other for good. One edit
+  does. What an open box brings along (`TextDocs::update_from`) is put together from many: if it has characters that
+  were not typed in that box, all of the text goes along, which builds on nothing else. That happens once after files of
+  a log went away under an open box with unwritten text.
 - A document has no gap as far as Yrs knows, so it can be encoded, and a `TextWriter` stays while something is missing.
   Snapshots keep what waits beside the state.
 - Most logs miss nothing: there the updates of a run go into one Yrs transaction, which takes less time than one each.
 
-**A damaged update goes, and nothing else** (M12-8). One that does not decode or that puts something inside of a
-character, which Yrs refuses only once that character is there, is left out before any of it is applied, so also before it waits.
-No update of this app has either. Yrs has no way back from one that fails for another reason after a part of it is in:
-the document is then loaded again from its `Journal`, without that update.
+**A damaged update goes, and nothing else** (M12-8). One that does not decode, that has something with one
+character on both sides, or that puts something inside of a character, which Yrs refuses only once that character is
+there, is left out before any of it is applied, so also before it waits. No update of this app has any of these. Yrs has
+no way back from one that fails for another reason after a part of it is in: the document is then loaded again from its
+`Journal`, without that update.
 
 `text_update` gives `None`, and the editor replaces the block as a whole, which loses what another device types at the
 same time, only if
@@ -338,10 +346,11 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
 
 ## Format numbers
 
-- `FOLDER_FORMAT` 2 -> 3 (`crates/oxnote-store/src/store.rs`). Folders of format 2 are refused with the existing
+- `FOLDER_FORMAT` 2 -> 3 with this format, 3 -> 4 with the ids of texts (M12-9), both in
+  `crates/oxnote-store/src/store.rs`. Folders of format 1 to 3 are refused with the existing
   `UnsupportedFormat` message ("open it with a matching version or import it again"). No reader for the old format, no
   conversion: there are no real notebooks yet.
-- `SNAPSHOT_FORMAT` 8 -> 9 (`crates/oxnote-store/src/store.rs`). Older caches rebuild from logs.
+- `SNAPSHOT_FORMAT` 8 -> 9 with this format, 9 -> 10 with M12-8 and M12-9. Older caches rebuild from logs.
 - A later style or field only needs a new name. An older reader skips it and keeps it across edits elsewhere in the
   paragraph; adding one still bumps `SNAPSHOT_FORMAT` by the existing rule.
 
@@ -375,7 +384,7 @@ update that builds on one of them would find its place at the other, on some dev
 
 What was typed into a text that another device replaced at the same time is not shown, on any device, as before. It
 stays in the log. The conflict report says so as before: an `overwritten` entry if an earlier whole replacement was not
-known to the later one; typing that a replacement did not know of is not reported (M12-2 is about lost edits).
+known to the later one; typing that a replacement did not know of is not reported yet (M12-2).
 
 ## Tests
 
@@ -394,6 +403,8 @@ known to the later one; typing that a replacement did not know of is not reporte
 - The same two files (M12-8): updates in any order, also with damaged ones that would wait, with an open text box,
   against a document that gets them in order;
   segments of three devices in any order, in part, gone for a while, with restarts, against a store that is opened then.
+- `what_a_box_brings_along_waits_only_for_what_is_missing`: boxes of four devices write while files are missing;
+  wherever others are missing, no updates wait only for each other. Two fixed cases in `tests/text_merge.rs`.
 - `tests/text_rounds.rs`: random edits on two devices, three merges in a row, and on three stores whose files arrive one
   by one and late. Nothing typed is lost, nothing is doubled without moves, paragraphs are there once with the right
   fields, and at most 10 % of the histories have a wrong style that no deletion or restyle beside it explains.
