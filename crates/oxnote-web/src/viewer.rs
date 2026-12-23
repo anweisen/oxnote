@@ -1,7 +1,7 @@
 //! The browser side: a wgpu surface on a `<canvas>`, the oxnote canvas, and the calls `web/main.js` makes.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
 use oxnote_canvas::schedule::WorkQueue;
@@ -16,11 +16,12 @@ use oxnote_editor::{
 use oxnote_pdf::PageLines;
 use wasm_bindgen::prelude::*;
 use web_sys::HtmlCanvasElement;
+use web_sys::js_sys::{Uint8Array, Uint8ClampedArray};
 
 use crate::keys::{TextKey, text_key};
 use crate::lazy::{LazyAssets, Next};
 use crate::notebook::{AssetFetch, Inserted, Opened, PageStorage, open_files, tree_from_index};
-use crate::tiles::{Strips, TicketBook, TileRenderer, may_start};
+use crate::tiles::{Rendering, Strips, TicketBook, TileRenderer, may_start};
 
 /// Time between two displayed frames.
 const DISPLAY_MS: f64 = 1000.0 / 60.0;
@@ -108,6 +109,7 @@ pub struct Viewer {
   canvas: Canvas,
   view: View,
   backend: String,
+  webgl: bool,
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,
   installation: oxnote_store::MemoryInstallation,
@@ -117,7 +119,7 @@ pub struct Viewer {
   /// PDF tiles the last frame missed.
   tile_queue: WorkQueue<PdfTileKey, PdfTileRequest>,
   /// Tiles uploaded that the GPU has not finished with.
-  uploading: Arc<AtomicUsize>,
+  uploading: Arc<AtomicU64>,
   /// A tile being rendered in `frame`, a part at a time.
   strips: Option<Strips>,
   /// PDFs opened for inline tiles, by asset id.
@@ -236,6 +238,7 @@ impl Viewer {
       canvas,
       view: View::new((w, h), 1.0),
       backend: format!("{:?} ({})", info.backend, info.name),
+      webgl: info.backend == wgpu::Backend::Gl,
       files: Vec::new(),
       unreadable: Vec::new(),
       installation: oxnote_store::MemoryInstallation::default(),
@@ -1127,8 +1130,7 @@ impl Viewer {
     self.flush_commands(Some(COMMAND_BUDGET_MS));
     // edits are not part of what the tip lags behind
     let start = now_ms();
-    // WebGL tells only when asked that it is done with an upload
-    let _ = self.device.poll(wgpu::PollType::Poll);
+    self.uploads_done();
     if self.canvas.take_prepare_request() {
       // a PDF could not be rendered: its pages get their preview images back
       self.prepare();
@@ -1148,7 +1150,7 @@ impl Viewer {
     self.canvas.set_preview(preview);
     let target = frame.texture.create_view(&Default::default());
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
-    self.track_uploads(self.canvas.frame_stats().pdf_uploads);
+    self.track_uploads(self.canvas.frame_stats().pdf_upload_bytes);
     self.queue.present(frame);
     self.previewing = preview.is_some();
     // the browser delays animation frames while the GPU is behind; the display's rate is not known
@@ -1291,20 +1293,27 @@ impl Viewer {
       .any(|h: &ContentHash| path.ends_with(&oxnote_store::asset_path(h)))
   }
 
-  /// `tiles` were uploaded with the frame just submitted.
-  fn track_uploads(&mut self, tiles: usize) {
-    if tiles > 0 {
-      self.uploading.fetch_add(tiles, Ordering::Relaxed);
+  /// `bytes` of tiles were uploaded with the frame just submitted.
+  fn track_uploads(&mut self, bytes: u64) {
+    if bytes > 0 {
+      self.uploading.fetch_add(bytes, Ordering::Relaxed);
       let uploading = self.uploading.clone();
       self.queue.on_submitted_work_done(move || {
-        uploading.fetch_sub(tiles, Ordering::Relaxed);
+        uploading.fetch_sub(bytes, Ordering::Relaxed);
       });
     }
   }
 
-  /// Rendered tiles whose pixels are still in memory.
-  fn tiles_held(&self) -> usize {
-    self.canvas.pdf_uploads_waiting() + self.uploading.load(Ordering::Relaxed)
+  /// WebGL tells only when asked that it is done with an upload.
+  fn uploads_done(&self) {
+    if self.uploading.load(Ordering::Relaxed) > 0 {
+      let _ = self.device.poll(wgpu::PollType::Poll);
+    }
+  }
+
+  /// Of rendered tiles whose pixels are still in memory.
+  fn tile_bytes_held(&self) -> u64 {
+    self.canvas.pdf_upload_bytes_waiting() + self.uploading.load(Ordering::Relaxed)
   }
 
   /// Puts what the last frame misses in place of what still waits.
@@ -1555,6 +1564,43 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &Canvas) -> Option<Stroke> {
   })
 }
 
+/// Uploads rows of `rgba`, `width` pixels wide, from where the browser has them: through wasm memory WebGL would copy
+/// them three times more.
+fn image_rows(width: u32, rgba: &Uint8Array) -> oxnote_canvas::stage::RowWriter {
+  let (buffer, start) = (rgba.buffer(), rgba.byte_offset());
+  Box::new(move |queue, texture, rows| {
+    let (at, len) = (4 * width * rows.start, 4 * width * rows.len() as u32);
+    let part = Uint8ClampedArray::new_with_byte_offset_and_length(&buffer, start + at, len);
+    let Ok(image) = web_sys::ImageData::new_with_js_u8_clamped_array_and_sh(&part, width, rows.len() as u32) else {
+      return;
+    };
+    queue.copy_external_image_to_texture(
+      &wgpu::CopyExternalImageSourceInfo {
+        source: wgpu::ExternalImageSource::ImageData(image),
+        origin: wgpu::Origin2d::ZERO,
+        flip_y: false,
+      },
+      wgpu::CopyExternalImageDestInfo {
+        texture,
+        mip_level: 0,
+        origin: wgpu::Origin3d {
+          x: 0,
+          y: rows.start,
+          z: 0,
+        },
+        aspect: wgpu::TextureAspect::All,
+        color_space: wgpu::PredefinedColorSpace::Srgb,
+        premultiplied_alpha: false,
+      },
+      wgpu::Extent3d {
+        width,
+        height: rows.len() as u32,
+        depth_or_array_layers: 1,
+      },
+    );
+  })
+}
+
 /// One tile for the PDF worker (`take_tile_requests`).
 #[derive(serde::Serialize)]
 struct TileJob {
@@ -1577,17 +1623,15 @@ impl Viewer {
   }
 
   /// The next tiles for the worker, as JSON `[{ticket, asset, index, scale, x, y, w, h}]`: the most urgent of those the
-  /// last frame was missing, as far as [`may_start`] goes. Call it after each frame and each
-  /// answer, until it is empty.
+  /// last frame was missing, as far as [`may_start`] goes. Call it after each frame and each answer, until it is empty.
   pub fn take_tile_requests(&mut self) -> String {
     let mut jobs = Vec::new();
-    // WebGL tells only when asked that it is done with an upload
-    let _ = self.device.poll(wgpu::PollType::Poll);
-    while may_start(self.tickets.in_flight(), self.tiles_held())
+    self.uploads_done();
+    while may_start(self.tickets.rendering(), self.tile_bytes_held())
       && let Some((_, r)) = self.tile_queue.pop()
     {
       jobs.push(TileJob {
-        ticket: self.tickets.issue(r.key),
+        ticket: self.tickets.issue(r),
         asset: r.asset.to_string(),
         index: r.index,
         scale: r.scale,
@@ -1617,10 +1661,20 @@ impl Viewer {
   }
 
   /// The worker rendered `ticket`: RGBA8 rows of `width` x `height` pixels. Unknown tickets are ignored.
-  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: Vec<u8>) {
-    if let Some(key) = self.tickets.take(ticket) {
-      self.set_rendered(key, (width, height), rgba);
+  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: &Uint8Array) {
+    let Some(key) = self.tickets.take(ticket) else { return };
+    if u64::from(rgba.length()) != u64::from(width) * u64::from(height) * 4 {
+      self.fail_tile(key);
+      return;
     }
+    // WebGPU takes them from wasm memory without another copy
+    if !self.webgl {
+      return self.set_rendered(key, (width, height), rgba.to_vec());
+    }
+    self.tile_queue.done(&key);
+    self
+      .canvas
+      .set_pdf_tile_rows(key, (width, height), image_rows(width, rgba));
   }
 
   /// The worker could not render `ticket`; the tile is not asked for again.
@@ -1693,7 +1747,7 @@ impl Viewer {
     let start = now_ms();
     let mut any = false;
     while !(any && now_ms() - start > PDF_BUDGET_MS)
-      && may_start(0, self.tiles_held())
+      && may_start(Rendering::default(), self.tile_bytes_held())
       && let Some(mut strips) = self
         .strips
         .take()

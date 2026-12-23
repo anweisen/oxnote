@@ -22,6 +22,9 @@ pub fn instance(backends: wgpu::Backends) -> wgpu::Instance {
   wgpu::Instance::new(desc)
 }
 
+/// Bytes of GPU memory taken at once.
+const MEMORY_BLOCK: u64 = 16 * 1024 * 1024;
+
 impl Gpu {
   pub fn new(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self> {
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -33,8 +36,11 @@ impl Gpu {
     .context("no GPU adapter")?;
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
       required_features: oxnote_canvas::GpuTimer::features(&adapter),
-      // blocks of 8 to 64 MiB: a frame that starts one of the default 128 MiB waits 20 ms until the driver cleared it
-      memory_hints: wgpu::MemoryHints::MemoryUsage,
+      // the driver clears a new block at its first use, 5 ms for 32 MiB: a frame waits for that, also where a worker
+      // does it at the same time (the default blocks have 128 MiB)
+      memory_hints: wgpu::MemoryHints::Manual {
+        suballocated_device_memory_block_size: MEMORY_BLOCK..MEMORY_BLOCK,
+      },
       ..Default::default()
     }))
     .context("no GPU device")?;

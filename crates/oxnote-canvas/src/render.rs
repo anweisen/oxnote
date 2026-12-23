@@ -15,10 +15,11 @@ use crate::gpu_timer::GpuTimer;
 use crate::images::{Decoded, ImageKey};
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache};
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
-use crate::pdf::{PdfTileKey, TileCache};
+use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::preview::{Mark, Preview};
 use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
+use crate::stage::{Pixels, Spare, StagedTile, write_rows};
 use crate::view::View;
 
 /// Pictures that the page colour below lifted highlighter ink leaves out; more cost more parts than they save.
@@ -91,11 +92,19 @@ struct Uploaded {
 /// Pixels of the target: x, y, width, height.
 type PixelRect = [u32; 4];
 
+/// An uploaded PDF tile.
+pub struct PdfTile {
+  group: wgpu::BindGroup,
+  texture: wgpu::Texture,
+}
+
 pub struct Renderer {
   pub shape_stats: ShapeStats,
   pub frame: FrameStats,
   /// Since the last frame.
   uploaded: Uploaded,
+  /// Copied into their textures by the next frame.
+  staged: Vec<StagedTile>,
   /// Measures the GPU time of the frames while it is set.
   pub timer: Option<GpuTimer>,
   /// The tip of a hovering pointer, drawn last.
@@ -181,7 +190,8 @@ pub struct Renderer {
   overlay: Overlay,
   marks: wgpu::RenderPipeline,
   mark: Dynamic,
-  pub pdf_tiles: TileCache<wgpu::BindGroup>,
+  pub pdf_tiles: TileCache<PdfTile>,
+  pub spare: Spare,
   pdf_quads: Dynamic,
   /// Background lines of the last frame.
   lines: Dynamic,
@@ -1194,6 +1204,7 @@ impl Renderer {
       shape_stats: ShapeStats::default(),
       frame: FrameStats::default(),
       uploaded: Uploaded::default(),
+      staged: Vec::new(),
       timer: None,
       preview: None,
       forced_level: None,
@@ -1209,6 +1220,7 @@ impl Renderer {
       marks,
       mark: Dynamic::default(),
       pdf_tiles: TileCache::default(),
+      spare: Spare::default(),
       pdf_quads: Dynamic::default(),
       lines: Dynamic::default(),
       pending_images: Vec::new(),
@@ -2097,55 +2109,60 @@ impl Renderer {
     out
   }
 
-  /// Upload a rendered PDF tile (premultiplied RGBA8) into the tile cache.
-  pub fn upload_tile(
-    &mut self,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    key: PdfTileKey,
-    size: (u32, u32),
-    rgba: &[u8],
-  ) {
-    let (w, h) = size;
-    let format = if self.format.has_srgb_suffix() {
+  /// Drops the PDF tiles over the budget; their textures serve the next tiles.
+  pub fn evict_pdf_tiles(&mut self) {
+    self.pdf_tiles.evict();
+    for tile in self.pdf_tiles.dropped.drain(..) {
+      self.spare.put(tile.texture);
+    }
+  }
+
+  /// Frees what waits to be used again.
+  pub fn drop_spare(&mut self) {
+    self.pdf_tiles.dropped.clear();
+    self.spare.clear();
+  }
+
+  /// The format of PDF tile textures.
+  pub fn tile_format(&self) -> wgpu::TextureFormat {
+    if self.format.has_srgb_suffix() {
       wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
       wgpu::TextureFormat::Rgba8Unorm
+    }
+  }
+
+  /// Uploads rows of a rendered PDF tile; with the last ones it goes into the tile cache.
+  pub fn upload_tile(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut upload: Upload) {
+    let bytes = upload.bytes();
+    let (key, size) = (upload.tile.key, upload.tile.size);
+    let texture = match &upload.tile.pixels {
+      // of a device that is gone
+      Pixels::Staged(t) if t.device != *device => return,
+      Pixels::Staged(t) => t.texture.clone(),
+      pixels => {
+        let texture = upload
+          .tile
+          .texture
+          .take()
+          .unwrap_or_else(|| self.spare.texture(device, self.tile_format(), size).0);
+        match pixels {
+          Pixels::Host(write) => write(queue, &texture, upload.rows.clone()),
+          Pixels::Rgba(rgba) => write_rows(queue, &texture, size, rgba, upload.rows.clone()),
+          Pixels::Staged(_) => {}
+        }
+        texture
+      }
     };
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-      label: Some("oxnote pdf tile"),
-      size: wgpu::Extent3d {
-        width: w,
-        height: h,
-        depth_or_array_layers: 1,
-      },
-      mip_level_count: 1,
-      sample_count: 1,
-      dimension: wgpu::TextureDimension::D2,
-      format,
-      usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-      texture_binding_view_dimension: None,
-      view_formats: &[],
-    });
-    queue.write_texture(
-      wgpu::TexelCopyTextureInfo {
-        texture: &texture,
-        mip_level: 0,
-        origin: wgpu::Origin3d::ZERO,
-        aspect: wgpu::TextureAspect::All,
-      },
-      rgba,
-      wgpu::TexelCopyBufferLayout {
-        offset: 0,
-        bytes_per_row: Some(4 * w),
-        rows_per_image: Some(h),
-      },
-      wgpu::Extent3d {
-        width: w,
-        height: h,
-        depth_or_array_layers: 1,
-      },
-    );
+    self.uploaded.pdf += bytes;
+    if !upload.completes() {
+      upload.tile.texture = Some(texture);
+      self.pdf_tiles.uploaded_part(upload);
+      return;
+    }
+    if let Pixels::Staged(tile) = upload.tile.pixels {
+      self.staged.push(tile);
+    }
     let view = texture.create_view(&Default::default());
     let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
       label: Some("oxnote pdf tile"),
@@ -2165,10 +2182,9 @@ impl Renderer {
     if self.pdf_tiles.get(&key).is_some() {
       self.invalidate("pdf tile");
     }
-    let bytes = u64::from(w) * u64::from(h) * 4;
-    self.uploaded.pdf += bytes;
+    let bytes = u64::from(size.0) * u64::from(size.1) * 4;
     self.uploaded.pdf_tiles += 1;
-    self.pdf_tiles.insert(key, group, bytes);
+    self.pdf_tiles.insert(key, PdfTile { group, texture }, bytes);
   }
 
   /// The page cache texture at `size`, created or resized as needed.
@@ -2308,6 +2324,7 @@ impl Renderer {
     if let Some(timer) = &mut self.timer {
       timer.start(&mut encoder);
     }
+    self.staged.iter().for_each(|t| t.copy(&mut encoder));
     if let Some((clip, _)) = redraw.or(patch) {
       let cache = self.cache(device, size);
       let patch = patch.is_some();
@@ -2389,6 +2406,7 @@ impl Renderer {
     let submit = Clock::start();
     queue.submit([commands]);
     self.frame.submit_ms = submit.ms();
+    self.staged.drain(..).for_each(|mut t| t.submitted(&self.spare));
     if let Some(timer) = &mut self.timer {
       timer.submitted();
     }
@@ -2867,7 +2885,9 @@ impl Renderer {
             self.begin_pictures(&mut pass, tinted(scene.pdf[*i].rect));
             pass.set_vertex_buffer(0, buffer.slice(..));
             for (j, (_, key)) in tiles.iter().enumerate() {
-              let Some(group) = self.pdf_tiles.get(key) else { continue };
+              let Some(PdfTile { group, .. }) = self.pdf_tiles.get(key) else {
+                continue;
+              };
               pass.set_bind_group(1, group, &[]);
               let n = pdf_start[*i] + j as u32;
               pass.draw(0..6, n..n + 1);

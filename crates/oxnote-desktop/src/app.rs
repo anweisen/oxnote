@@ -718,7 +718,8 @@ impl Viewer {
   /// there, and keeps frames coming while tiles and images upload.
   fn after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
     let (mut missing, mut loading, mut waiting, mut uploaded) = (None, false, 0, 0);
-    self.host.with_canvas(&mut |_, _, canvas| {
+    self.host.with_canvas(&mut |device, queue, canvas| {
+      self.pdf_tiles.set_stager(canvas.tile_stager(device, queue));
       missing = canvas.take_missing();
       loading = canvas.is_loading();
       waiting = canvas.pdf_upload_bytes_waiting();
@@ -804,6 +805,7 @@ impl Viewer {
     self.host.with_canvas(&mut |_, _, canvas| {
       for (key, tile) in tiles.drain(..) {
         match tile {
+          Tile::Staged(t) => canvas.set_staged_pdf_tile(key, t),
           Tile::Rendered(b) => canvas.set_pdf_tile(key, (b.width, b.height), b.rgba),
           Tile::Unavailable => canvas.pdf_tile_unavailable(key),
           Tile::Failed => canvas.pdf_tile_failed(key),

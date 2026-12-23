@@ -17,6 +17,8 @@ pub struct Motion {
   pub visible: Rect,
   /// Of the view's origin, in points per second.
   velocity: Point,
+  /// The scale changes from frame to frame.
+  zooming: bool,
 }
 
 impl Motion {
@@ -25,7 +27,12 @@ impl Motion {
     Self {
       visible,
       velocity: Point::new(finite(velocity_pt_per_s.x), finite(velocity_pt_per_s.y)),
+      zooming: false,
     }
+  }
+
+  pub fn zooming(&self) -> bool {
+    self.zooming
   }
 
   pub fn velocity(&self) -> Point {
@@ -103,7 +110,9 @@ impl Speed {
   /// Where the next frame's `view` looks and how fast it moves: as `given` by the host, else as seen.
   pub fn next(&mut self, view: &View, given: Point) -> Motion {
     let visible = view.visible();
-    let seen = match self.last.replace(*view) {
+    let last = self.last.replace(*view);
+    let zooming = last.is_some_and(|last| last.px_per_pt() != view.px_per_pt());
+    let seen = match last {
       Some(last) if last.zoom == view.zoom && last.scale == view.scale => {
         let (dx, dy) = (view.origin.x - last.origin.x, view.origin.y - last.origin.y);
         // a jump of a viewport or more is no scroll
@@ -123,7 +132,10 @@ impl Speed {
     self.seen = seen.map_or(Point::ZERO, |v| {
       Point::new(ease(self.seen.x, v.x), ease(self.seen.y, v.y))
     });
-    Motion::new(visible, if given == Point::ZERO { self.seen } else { given })
+    Motion {
+      zooming,
+      ..Motion::new(visible, if given == Point::ZERO { self.seen } else { given })
+    }
   }
 
   /// Whether the view scrolled in the last frame, or is about to.

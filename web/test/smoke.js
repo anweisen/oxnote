@@ -906,7 +906,7 @@ server.listen(0, async () => {
         delete window.__tilePeak;
       });
     }
-    check(most > 0 && most <= 2, `PDF tiles in flight stay capped while zooming (at most ${most})`);
+    check(most > 0 && most <= 8, `PDF tiles in flight stay capped while zooming (at most ${most})`);
     const t0 = Date.now();
     await page.evaluate(() => window.oxnote.viewer().zoom());
     const answer = Date.now() - t0;

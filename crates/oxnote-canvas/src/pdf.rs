@@ -11,9 +11,13 @@ use std::collections::{HashMap, HashSet};
 use oxnote_core::{AssetId, Rect, Size};
 
 use crate::schedule::Motion;
+use crate::stage::Pixels;
 
-/// Interpreting a page costs as much as filling about 700 px square, for every tile of it, so tiles are not smaller.
-pub const TILE_PX: u32 = 1024;
+/// Interpreting a page costs as much as filling about 700 px square, for every tile of it, so tiles are not smaller. In
+/// the browser they are: the page's own thread copies them, and a smaller tile has less outside the view.
+pub const TILE_PX: u32 = if cfg!(target_arch = "wasm32") { 512 } else { PAGE_PX };
+/// A page kept whole is one tile of at most this size.
+const PAGE_PX: u32 = 1024;
 pub const MIN_BUCKET: i32 = -2;
 pub const MAX_BUCKET: i32 = 3;
 /// Whole pages are kept ready at this scale (1 px per point, 2 MB for A4), larger ones at the scale that fits a tile.
@@ -24,6 +28,9 @@ pub const MAX_BUDGET: u64 = 256 * 1024 * 1024;
 /// PDF tiles kept when another page is shown: enough for the whole pages and the view just left so flipping back is
 /// instant; sharp tiles go first when above it.
 pub const PAGE_SWITCH_BUDGET: u64 = 24 * 1024 * 1024;
+/// Tiles that were in view stay up to this much beside the budget, also once the view rests, last seen first: loading
+/// ahead never makes a place just left come back slower.
+pub const VISITED_BUDGET: u64 = 48 * 1024 * 1024;
 /// Whole pages kept outside the view once it rests.
 const REST_PAGES_BUDGET: u64 = 16 * 1024 * 1024;
 
@@ -38,6 +45,8 @@ const PAGES_VIEWPORTS: f32 = 40.0;
 const PAGES_SHARE: u64 = 3;
 /// A page that may come into view this soon goes before the sharp tiles of the view.
 const URGENT_SECS: f32 = 0.5;
+/// Sharp tiles of the view that one thread renders in this time go before a page's readable stand-in.
+const SOON_MS: f32 = 35.0;
 /// Sharp tiles are loaded this far ahead.
 const SHARP_SECS: f32 = 0.75;
 const SHARP_VIEWPORTS: f32 = 2.0;
@@ -92,9 +101,10 @@ impl PdfTileKey {
   fn rect_in(&self, slot: &PdfSlot) -> Rect {
     let (k, made_for) = (self.px_per_pt(slot), 2f32.powi(self.bucket.into()));
     let k = if (k / made_for - 1.0).abs() < 1e-4 { made_for } else { k };
+    let px = tile_px(self.bucket.into());
     let span = |i: u32, extent: f32| {
-      let start = (i * TILE_PX) as f32;
-      let end = (start + TILE_PX as f32).min((extent * k).ceil());
+      let start = (i * px) as f32;
+      let end = (start + px as f32).min((extent * k).ceil());
       (start / k, (end - start).max(0.0) / k)
     };
     let r = slot.rect;
@@ -134,6 +144,11 @@ pub struct PdfSlot {
   pub highlighter_below: u32,
 }
 
+/// The most pixels of a tile of `bucket` along each axis.
+fn tile_px(bucket: i32) -> u32 {
+  if bucket <= PAGE_BUCKET { PAGE_PX } else { TILE_PX }
+}
+
 pub fn bucket_for(px_per_pt: f32) -> i32 {
   if !(px_per_pt.is_finite() && px_per_pt > 0.0) {
     return 0;
@@ -155,12 +170,13 @@ pub fn tiles(slot: &PdfSlot, bucket: i32, visible: Rect) -> Vec<(PdfTileRequest,
   // pixels per PDF point along each axis; RenderRequest takes one scale, so the x factor wins for odd aspect ratios
   let scale = k * r.size.width / slot.pdf_size.width;
   let to_pt = |px: u32| px as f32 / k;
+  let px = tile_px(bucket);
   let span = |lo: f32, hi: f32, origin: f32, total: u32| {
-    let first = (((lo - origin) * k).floor().max(0.0) as u32 / TILE_PX).min(total.saturating_sub(1) / TILE_PX);
+    let first = (((lo - origin) * k).floor().max(0.0) as u32 / px).min(total.saturating_sub(1) / px);
     let last = (((hi - origin) * k).ceil().max(0.0) as u32)
       .min(total)
       .saturating_sub(1)
-      / TILE_PX;
+      / px;
     first..=last
   };
   if visible.right() < r.origin.x || visible.origin.x > r.right() || visible.bottom() < r.origin.y {
@@ -172,8 +188,8 @@ pub fn tiles(slot: &PdfSlot, bucket: i32, visible: Rect) -> Vec<(PdfTileRequest,
   let mut out = Vec::new();
   for ty in span(visible.origin.y, visible.bottom(), r.origin.y, h) {
     for tx in span(visible.origin.x, visible.right(), r.origin.x, w) {
-      let (x0, y0) = (tx * TILE_PX, ty * TILE_PX);
-      let (x1, y1) = ((x0 + TILE_PX).min(w), (y0 + TILE_PX).min(h));
+      let (x0, y0) = (tx * px, ty * px);
+      let (x1, y1) = ((x0 + px).min(w), (y0 + px).min(h));
       let page_rect = Rect::new(
         r.origin.x + to_pt(x0),
         r.origin.y + to_pt(y0),
@@ -213,7 +229,7 @@ pub fn tiles(slot: &PdfSlot, bucket: i32, visible: Rect) -> Vec<(PdfTileRequest,
 fn page_bucket(slot: &PdfSlot) -> i32 {
   let side = slot.rect.size.width.max(slot.rect.size.height);
   (MIN_BUCKET..PAGE_BUCKET).rev().fold(PAGE_BUCKET, |b, lower| {
-    if side * 2f32.powi(b) > TILE_PX as f32 { lower } else { b }
+    if side * 2f32.powi(b) > PAGE_PX as f32 { lower } else { b }
   })
 }
 
@@ -242,13 +258,71 @@ struct Cached<T> {
   value: T,
   bytes: u64,
   last_frame: u64,
+  /// The last frame that drew it in view, 0 if none did.
+  seen: u64,
 }
 
 /// A tile the host rendered, waiting for its upload.
 pub struct Arrived {
   pub key: PdfTileKey,
   pub size: (u32, u32),
-  pub rgba: Vec<u8>,
+  pub pixels: Pixels,
+  /// Rows uploaded so far, into `texture`.
+  rows: u32,
+  pub(crate) texture: Option<wgpu::Texture>,
+}
+
+impl Arrived {
+  pub fn new(key: PdfTileKey, size: (u32, u32), pixels: Pixels) -> Self {
+    Self {
+      key,
+      size,
+      pixels,
+      rows: 0,
+      texture: None,
+    }
+  }
+
+  fn row_bytes(&self) -> u64 {
+    u64::from(self.size.0) * 4
+  }
+
+  /// What a frame has yet to copy.
+  fn bytes_left(&self) -> u64 {
+    match &self.pixels {
+      Pixels::Staged(t) if t.ready() => 0,
+      _ => self.row_bytes() * u64::from(self.size.1 - self.rows),
+    }
+  }
+}
+
+/// Bytes a frame may upload: up to the first for a page in view that shows nothing, then for others in view, then for
+/// what is near.
+#[derive(Clone, Copy, Debug)]
+pub struct UploadLimits {
+  pub bare: u64,
+  pub in_view: u64,
+  pub near: u64,
+}
+
+/// What a frame uploads of a tile.
+pub struct Upload {
+  pub tile: Arrived,
+  pub rows: std::ops::Range<u32>,
+}
+
+impl Upload {
+  /// What the frame copies.
+  pub fn bytes(&self) -> u64 {
+    match self.tile.bytes_left() {
+      0 => 0,
+      _ => self.tile.row_bytes() * u64::from(self.rows.end - self.rows.start),
+    }
+  }
+
+  pub fn completes(&self) -> bool {
+    self.rows.end == self.tile.size.1
+  }
 }
 
 /// What a frame draws of the PDF pages.
@@ -270,9 +344,23 @@ pub struct TileCache<T> {
   /// Bytes of the tiles this frame keeps.
   kept: u64,
   arrived: Vec<Arrived>,
+  /// Tiles dropped from the cache, for the caller to use again.
+  pub dropped: Vec<T>,
   /// The host could not render these; not asked again.
   failed: HashSet<PdfTileKey>,
   requests: Vec<PdfTileRequest>,
+}
+
+impl PdfTileRequest {
+  /// About how long rendering takes on one thread of a fast desktop, for a PDF with much on each page (measured):
+  /// interpreting the page, then filling the pixels.
+  pub fn cost_ms(&self) -> f32 {
+    2.5 + 8.6e-6 * self.size_px.0 as f32 * self.size_px.1 as f32
+  }
+
+  pub fn bytes(&self) -> u64 {
+    u64::from(self.size_px.0) * u64::from(self.size_px.1) * 4
+  }
 }
 
 /// Upper bound of the texture bytes of a requested tile (the host may round its size up by a pixel).
@@ -290,6 +378,7 @@ impl<T> Default for TileCache<T> {
       frame: 0,
       kept: 0,
       arrived: Vec::new(),
+      dropped: Vec::new(),
       failed: HashSet::new(),
       requests: Vec::new(),
     }
@@ -319,6 +408,9 @@ impl<T> TileCache<T> {
     let mut out = PdfFrame::default();
     let mut wanted: Vec<(PdfTileRequest, f32)> = Vec::new();
     let mut near: Vec<Near> = Vec::new();
+    // readable stand-ins for pages in view that show nothing
+    let mut stand_ins: Vec<(PdfTileRequest, f32)> = Vec::new();
+    let mut nothing_shown: HashSet<PdfTileKey> = HashSet::new();
     for slot in slots {
       // a long PDF is mostly out of reach, and this runs every frame
       let r = slot.rect;
@@ -335,7 +427,7 @@ impl<T> TileCache<T> {
       let page = page_bucket(slot).min(bucket);
       let mut bare = false;
       for (request, rect) in tiles(slot, bucket, visible) {
-        if self.keep(&request.key) {
+        if self.show(&request.key) {
           list.push((rect, request.key));
           continue;
         }
@@ -343,6 +435,7 @@ impl<T> TileCache<T> {
         bare |= !covered;
         if !self.failed.contains(&request.key) {
           let urgency = if page == bucket && !covered { 0 } else { 2 };
+          nothing_shown.extend((!covered).then_some(request.key));
           wanted.push((PdfTileRequest { urgency, ..request }, motion.distance(rect)));
         }
       }
@@ -351,7 +444,7 @@ impl<T> TileCache<T> {
           let in_view = overlap(rect, visible);
           if bare && area(in_view) > 0.0 {
             if !self.keep(&request.key) && !self.failed.contains(&request.key) {
-              wanted.push((PdfTileRequest { urgency: 0, ..request }, motion.distance(rect)));
+              stand_ins.push((PdfTileRequest { urgency: 0, ..request }, motion.distance(rect)));
             }
           } else if in_view != rect {
             // what shows of it is covered: it does not go before places in view that are not sharp
@@ -365,7 +458,12 @@ impl<T> TileCache<T> {
           }
         }
       }
-      let reach = if page < bucket { sharp_reach } else { pages_reach };
+      let reach = match page < bucket {
+        // the next frames may need another scale
+        true if motion.zooming() => visible,
+        true => sharp_reach,
+        false => pages_reach,
+      };
       for (request, rect) in tiles(slot, bucket, reach) {
         let eta = motion.eta(rect);
         if eta > 0.0 {
@@ -380,13 +478,22 @@ impl<T> TileCache<T> {
       });
       under.dedup_by_key(|(key, _, _)| *key);
       for (key, _, _) in &under {
-        self.keep(key);
+        self.show(key);
       }
       let mut draws: Vec<_> = under.into_iter().map(|(key, rect, _)| (rect, key)).collect();
       draws.append(&mut list);
       out.draws.push(draws);
     }
 
+    let sharp_ms: f32 = wanted.iter().map(|(r, _)| r.cost_ms()).sum();
+    let sharp_soon = motion.velocity() == oxnote_core::Point::ZERO && sharp_ms <= SOON_MS;
+    if sharp_soon {
+      for (r, _) in &mut wanted {
+        r.urgency = u8::from(!nothing_shown.contains(&r.key));
+      }
+      stand_ins.iter_mut().for_each(|(r, _)| r.urgency = NEAR);
+    }
+    wanted.append(&mut stand_ins);
     let for_pages = self.budget / PAGES_SHARE;
     let mut used = self.kept + wanted.iter().map(|(r, _)| estimated_bytes(r)).sum::<u64>();
     let mut pages = 0;
@@ -411,7 +518,10 @@ impl<T> TileCache<T> {
       }
       *part += bytes;
       if !self.keep(&key) {
-        let urgency = if urgent(&n) { 1 } else { NEAR };
+        let urgency = match urgent(&n) {
+          true => 1 + u8::from(sharp_soon),
+          false => NEAR,
+        };
         wanted.push((PdfTileRequest { urgency, ..n.request }, due(&n)));
       }
     }
@@ -435,6 +545,15 @@ impl<T> TileCache<T> {
       self.kept += t.bytes;
     }
     true
+  }
+
+  /// [`TileCache::keep`] for a tile drawn in view.
+  fn show(&mut self, key: &PdfTileKey) -> bool {
+    let kept = self.keep(key);
+    if let Some(t) = self.tiles.get_mut(key) {
+      t.seen = self.frame;
+    }
+    kept
   }
 
   /// Adds to `under` the uploaded tiles to draw for `cell`, which lacks its own: those of the nearest sharper scale,
@@ -497,12 +616,19 @@ impl<T> TileCache<T> {
   }
 
   pub fn upload_bytes_waiting(&self) -> u64 {
-    self.arrived.iter().map(|t| t.rgba.len() as u64).sum()
+    self.arrived.iter().map(|t| t.row_bytes() * u64::from(t.size.1)).sum()
   }
 
-  /// Takes the tiles to upload in this frame, at most `budget` bytes but at least one, those in view first. Tiles no
-  /// longer near the view, or of a zoom that has passed and not in view, are dropped.
-  pub fn take_uploads(&mut self, slots: &[PdfSlot], px_per_pt: f32, motion: &Motion, budget: u64) -> Vec<Arrived> {
+  /// Takes what to upload in this frame, those in view first: at most the bytes of `limits`, but something. Tiles no
+  /// longer near the view, or of a zoom that has passed and not in view, are dropped. Give an [`Upload`] that does not
+  /// complete its tile back with [`TileCache::uploaded_part`].
+  pub fn take_uploads(
+    &mut self,
+    slots: &[PdfSlot],
+    px_per_pt: f32,
+    motion: &Motion,
+    limits: UploadLimits,
+  ) -> Vec<Upload> {
     if self.arrived.is_empty() {
       return Vec::new();
     }
@@ -531,16 +657,48 @@ impl<T> TileCache<T> {
       .collect();
     ranked.sort_by(|(x, a), (y, b)| x.total_cmp(y).then(a.key.bucket.cmp(&b.key.bucket)));
     let mut sent = 0;
-    let n = ranked
-      .iter()
-      .take_while(|(_, t)| {
-        let first = sent == 0;
-        sent += t.rgba.len() as u64;
-        first || sent <= budget
-      })
-      .count();
-    self.arrived = ranked.split_off(n).into_iter().map(|(_, t)| t).collect();
-    ranked.into_iter().map(|(_, t)| t).collect()
+    let mut uploads = Vec::new();
+    for (eta, tile) in ranked {
+      let bare = !self.pages.contains_key(&(tile.key.asset, tile.key.index));
+      let limit = match eta <= 0.0 {
+        true if bare => limits.bare,
+        true => limits.in_view,
+        false => limits.near,
+      };
+      let left = limit.saturating_sub(sent);
+      let rows = match tile.pixels {
+        Pixels::Staged(_) if left < tile.bytes_left() => 0,
+        Pixels::Staged(_) => tile.size.1,
+        Pixels::Rgba(_) | Pixels::Host(_) => (left / tile.row_bytes()).min(u64::from(tile.size.1 - tile.rows)) as u32,
+      };
+      let rows = match (rows, &tile.pixels) {
+        (0, _) if sent > 0 => {
+          self.arrived.push(tile);
+          continue;
+        }
+        (0, Pixels::Staged(_)) => tile.size.1,
+        (rows, _) => rows.max(1),
+      };
+      let upload = Upload {
+        rows: tile.rows..tile.rows + rows,
+        tile,
+      };
+      sent += upload.bytes();
+      uploads.push(upload);
+    }
+    uploads
+  }
+
+  /// Whether workers prepare the tiles ([`crate::stage::TileStager`]).
+  pub fn staged(&self) -> bool {
+    self.arrived.iter().any(|t| matches!(t.pixels, Pixels::Staged(_)))
+  }
+
+  /// The rows of `upload` are in the tile's texture; the rest follows.
+  pub fn uploaded_part(&mut self, upload: Upload) {
+    let mut tile = upload.tile;
+    tile.rows = upload.rows.end;
+    self.arrived.push(tile);
   }
 
   pub fn insert(&mut self, key: PdfTileKey, value: T, bytes: u64) {
@@ -552,6 +710,7 @@ impl<T> TileCache<T> {
         value,
         bytes,
         last_frame,
+        seen: 0,
       },
     );
     self.pages.entry((key.asset, key.index)).or_default().push(key);
@@ -561,6 +720,7 @@ impl<T> TileCache<T> {
   fn remove(&mut self, key: &PdfTileKey) {
     let Some(t) = self.tiles.remove(key) else { return };
     self.bytes -= t.bytes;
+    self.dropped.push(t.value);
     let page = (key.asset, key.index);
     if let Some(keys) = self.pages.get_mut(&page) {
       keys.retain(|k| k != key);
@@ -570,20 +730,41 @@ impl<T> TileCache<T> {
     }
   }
 
+  /// The tiles seen last that this frame does not keep, up to [`VISITED_BUDGET`] or the budget if that is less.
+  fn visited(&self) -> HashMap<PdfTileKey, u64> {
+    let mut seen: Vec<(u64, PdfTileKey, u64)> = self
+      .tiles
+      .iter()
+      .filter(|(_, t)| t.seen > 0 && t.last_frame < self.frame)
+      .map(|(k, t)| (t.seen, *k, t.bytes))
+      .collect();
+    seen.sort_by_key(|(frame, _, _)| std::cmp::Reverse(*frame));
+    let mut room = VISITED_BUDGET.min(self.budget);
+    seen
+      .into_iter()
+      .map_while(|(_, k, bytes)| {
+        room = room.checked_sub(bytes)?;
+        Some((k, bytes))
+      })
+      .collect()
+  }
+
   /// Drop least recently drawn tiles until the cache fits its budget; tiles this frame keeps stay.
   pub fn evict(&mut self) {
     if self.bytes <= self.budget {
       return;
     }
+    let visited = self.visited();
+    let room = self.budget + visited.values().sum::<u64>();
     let mut old: Vec<(u64, PdfTileKey)> = self
       .tiles
       .iter()
-      .filter(|(_, t)| t.last_frame < self.frame)
+      .filter(|(k, t)| t.last_frame < self.frame && !visited.contains_key(k))
       .map(|(k, t)| (t.last_frame, *k))
       .collect();
     old.sort_by_key(|(f, _)| *f);
     for (_, k) in old {
-      if self.bytes <= self.budget {
+      if self.bytes <= room {
         break;
       }
       self.remove(&k);
@@ -594,10 +775,11 @@ impl<T> TileCache<T> {
   pub fn rest(&mut self, slots: &[PdfSlot], px_per_pt: f32, visible: Rect) {
     self.frame(slots, px_per_pt, &Motion::new(visible, oxnote_core::Point::ZERO));
     self.requests.clear();
+    let visited = self.visited();
     let mut other: Vec<(bool, u64, PdfTileKey)> = self
       .tiles
       .iter()
-      .filter(|(_, t)| t.last_frame < self.frame)
+      .filter(|(k, t)| t.last_frame < self.frame && !visited.contains_key(k))
       .map(|(k, t)| (k.is_page(), t.last_frame, *k))
       .collect();
     other.sort_by_key(|(page, frame, _)| (*page, *frame));
@@ -758,7 +940,7 @@ mod tests {
     assert!(last.size.width >= 0.0 && last.size.height == 0.0, "{last:?}");
   }
 
-  /// Resting frees what was loaded ahead of the scroll, not what is seen, near or a page to come back to.
+  /// Resting frees what was loaded ahead of the scroll, not what is seen, was just seen, or is near.
   #[test]
   fn a_resting_view_keeps_what_is_near() {
     let slots: Vec<_> = (0..60).map(|i| a4(0.0, 850.0 * i as f32)).collect();
@@ -779,7 +961,7 @@ mod tests {
     cache.rest(&slots, 4.0, visible(29));
     let after = cache.bytes();
     assert!(
-      before > 100 << 20 && after < 64 << 20,
+      before > 150 << 20 && after < (64 << 20) + VISITED_BUDGET,
       "{} -> {} MiB",
       before >> 20,
       after >> 20
@@ -799,26 +981,72 @@ mod tests {
     let slot = a4(0.0, 0.0);
     let mut cache = TileCache::<()>::default();
     let motion = still(slot.rect);
-    let first = cache.frame(&[slot], 2.0, &motion);
+    let first = cache.frame(&[slot], 4.0, &motion);
     assert!(first.draws[0].is_empty());
     let asked = cache.take_requests();
     assert_eq!(asked[0].urgency, 0, "nothing is drawn yet: the whole page first");
     assert!(asked[0].key.is_page() && asked[1..].iter().all(|r| r.urgency == 2 && !r.key.is_page()));
-    cache.frame(&[slot], 2.0, &motion);
+    cache.frame(&[slot], 4.0, &motion);
     assert_eq!(cache.take_requests(), asked, "listed again until they are here");
     cache.fail(asked[1].key);
-    cache.arrive(Arrived {
-      key: asked[0].key,
-      size: (1, 1),
-      rgba: vec![0; 4],
-    });
-    cache.frame(&[slot], 2.0, &motion);
+    cache.arrive(Arrived::new(asked[0].key, (1, 1), Pixels::Rgba(vec![0; 4])));
+    cache.frame(&[slot], 4.0, &motion);
     assert_eq!(
       cache.take_requests(),
       asked[2..],
       "neither the failed one nor the one waiting for its upload"
     );
     assert_eq!(fulfill(&mut cache), 0);
+  }
+
+  /// At rest the view gets its sharp tiles first where that is quick, and the pages kept for later after them.
+  #[test]
+  fn sharp_tiles_go_before_stand_ins_where_they_come_soon() {
+    let slots: Vec<_> = (0..4).map(|i| a4(0.0, 850.0 * i as f32)).collect();
+    let view = Rect::new(0.0, 300.0, 595.0, 500.0);
+    let ask = |px_per_pt: f32, motion: Motion| {
+      let mut cache = TileCache::<()>::default();
+      cache.frame(&slots, px_per_pt, &motion);
+      cache.take_requests()
+    };
+    let in_view = |r: &PdfTileRequest| {
+      let slot = slots.iter().find(|s| s.asset == r.asset).unwrap();
+      !r.key.is_page() && area(overlap(r.key.rect_in(slot), view)) > 0.0
+    };
+    let asked = ask(2.0, still(view));
+    let sharp = asked.iter().filter(|r| in_view(r)).count();
+    assert!(sharp >= 2);
+    assert!(asked[..sharp].iter().all(in_view), "{asked:?}");
+    assert!(asked[sharp..].iter().any(|r| r.key.is_page()), "the page follows");
+
+    let page_first = |asked: &[PdfTileRequest]| asked[0].key.is_page() && asked[0].urgency == 0;
+    assert!(page_first(&ask(8.0, still(view))), "many tiles take too long");
+    let scrolling = Motion::new(view, oxnote_core::Point::new(0.0, 3000.0));
+    assert!(page_first(&ask(2.0, scrolling)), "the view is elsewhere soon");
+  }
+
+  /// A zoom passes several scales: only what is in view is asked for at each, and the whole pages all of them show.
+  #[test]
+  fn no_sharp_tiles_are_loaded_ahead_while_zooming() {
+    let slots: Vec<_> = (0..4).map(|i| a4(0.0, 850.0 * i as f32)).collect();
+    let mut speed = crate::schedule::Speed::default();
+    let mut view = crate::View::new((1200, 900), 1.0);
+    view.zoom_at(2.0, oxnote_core::Point::ZERO);
+    let mut outside = |factor: f32| {
+      view.zoom_at(factor, oxnote_core::Point::ZERO);
+      let motion = speed.next(&view, oxnote_core::Point::ZERO);
+      let mut cache = TileCache::<()>::default();
+      cache.frame(&slots, view.px_per_pt(), &motion);
+      let near = |r: &&PdfTileRequest| {
+        let slot = slots.iter().find(|s| s.asset == r.asset).unwrap();
+        !r.key.is_page() && motion.eta(r.key.rect_in(slot)) > 0.0
+      };
+      let asked = cache.take_requests();
+      (asked.iter().filter(near).count(), asked.iter().any(|r| r.key.is_page()))
+    };
+    assert!(outside(1.0).0 > 0);
+    assert_eq!(outside(1.1), (0, true));
+    assert!(outside(1.0).0 > 0, "the zoom rests");
   }
 
   #[test]
@@ -929,21 +1157,60 @@ mod tests {
     let mut cache = TileCache::<()>::default();
     let page = |s: &PdfSlot| tiles(s, 0, s.rect)[0].0.key;
     for s in slots.iter().rev() {
-      cache.arrive(Arrived {
-        key: page(s),
-        size: (10, 10),
-        rgba: vec![0; 400],
-      });
+      cache.arrive(Arrived::new(page(s), (10, 10), Pixels::Rgba(vec![0; 400])));
     }
     let motion = still(slots[0].rect);
-    let mut next = || {
-      let up = cache.take_uploads(&slots, 2.0, &motion, 600);
-      up.iter().map(|t| t.key).collect::<Vec<_>>()
+    let limits = UploadLimits {
+      bare: 240,
+      in_view: 0,
+      near: 200,
     };
-    assert_eq!(next(), [page(&slots[0])], "two would be over the budget");
-    assert_eq!(next(), [page(&slots[1])]);
+    let mut next = || {
+      let up = cache.take_uploads(&slots, 2.0, &motion, limits);
+      let parts: Vec<_> = up.iter().map(|u| (u.tile.key, u.rows.clone())).collect();
+      up.into_iter()
+        .filter(|u| !u.completes())
+        .for_each(|u| cache.uploaded_part(u));
+      parts
+    };
+    let (seen, near) = (page(&slots[0]), page(&slots[1]));
+    assert_eq!(next(), [(seen, 0..6)]);
+    assert_eq!(
+      next(),
+      [(seen, 6..10), (near, 0..1)],
+      "what is left goes to the next one"
+    );
+    assert_eq!(next(), [(near, 1..6)]);
+    assert_eq!(next(), [(near, 6..10)]);
     assert!(next().is_empty(), "the page far away is dropped");
     assert_eq!(cache.uploads_waiting(), 0);
+  }
+
+  /// Loading ahead after a scroll does not push out what was just seen: going back shows it at once, also after a rest.
+  #[test]
+  fn a_place_just_left_stays_while_loading_ahead() {
+    let slots: Vec<_> = (0..60).map(|i| a4(0.0, 850.0 * i as f32)).collect();
+    let visible = |y: f32| Rect::new(0.0, y, 595.0, 500.0);
+    for rest in [false, true] {
+      let mut cache = TileCache::<()>::default();
+      let start = {
+        cache.frame(&slots, 2.0, &still(visible(0.0)));
+        fulfill(&mut cache);
+        cache.frame(&slots, 2.0, &still(visible(0.0)))
+      };
+      for i in 1..=30 {
+        let motion = Motion::new(visible(60.0 * i as f32), oxnote_core::Point::new(0.0, 3600.0));
+        cache.frame(&slots, 2.0, &motion);
+        fulfill(&mut cache);
+        cache.evict();
+      }
+      if rest {
+        cache.rest(&slots, 2.0, visible(1800.0));
+      }
+      let back = cache.frame(&slots, 2.0, &still(visible(0.0)));
+      assert_eq!(back, start, "rest: {rest}");
+      assert!(cache.bytes() <= cache.budget + VISITED_BUDGET);
+    }
   }
 
   /// What is near only uses what the budget leaves, and nothing asked for is evicted by the next frame.

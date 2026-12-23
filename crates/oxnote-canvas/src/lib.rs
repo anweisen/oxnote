@@ -18,6 +18,7 @@ mod render;
 mod scene;
 pub mod schedule;
 mod shape;
+pub mod stage;
 mod tip_pace;
 mod view;
 
@@ -48,11 +49,12 @@ use crate::fonts::Fonts;
 pub use render::{DEFAULT_IMAGE_GPU_BUDGET, FrameStats, ShapeStats};
 
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
-use crate::pdf::{Arrived, MAX_WAITING_BYTES};
+use crate::pdf::{Arrived, MAX_WAITING_BYTES, UploadLimits};
 use crate::render::{ImageMark, Renderer, log_error};
 use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
 use crate::schedule::{Motion, Speed};
 use crate::shape::Shape;
+use crate::stage::{Pixels, StagedTile, TileStager};
 
 /// A stroke's instance ranges with its instances per level.
 type LiftedShapes = (StrokeShapes, [Vec<Shape>; detail::LEVELS]);
@@ -147,6 +149,8 @@ pub struct Canvas {
   speed: Speed,
   /// [`Canvas::begin_frame`] was called for the next frame.
   begun: bool,
+  /// Strokes are in progress.
+  wet: bool,
   /// The wet ink or the hovering tip changed since the last frame.
   overlay_changed: bool,
   /// What the last frame that loads draws; `None` once the page is another.
@@ -246,6 +250,7 @@ impl Canvas {
       scroll_velocity: Point::ZERO,
       speed: Speed::default(),
       begun: false,
+      wet: false,
       overlay_changed: false,
       plan: None,
       pdf_budget: None,
@@ -339,6 +344,7 @@ impl Canvas {
   pub fn clear_notebook(&mut self) {
     self.clear_page();
     self.renderer.pdf_tiles.clear();
+    self.renderer.drop_spare();
     self.renderer.image_gpu.clear();
     self.renderer.pending_image_uploads.clear();
     self.image_requests.clear();
@@ -370,6 +376,7 @@ impl Canvas {
       .renderer
       .pdf_tiles
       .rest(&scene.pdf, plan.view.px_per_pt(), plan.visible);
+    self.renderer.drop_spare();
   }
 
   /// Images of the current page that wait for their bytes to be laid out (no size is stored): the host prepares the
@@ -746,6 +753,7 @@ impl Canvas {
       shape::expand_stroke(stroke, Point::ZERO, out);
     }
     self.renderer.set_wet(device, queue, &mut ink, &highlighter);
+    self.wet = !strokes.is_empty();
     self.overlay_changed = true;
   }
 
@@ -872,7 +880,7 @@ impl Canvas {
       load,
     );
     if load.is_some() {
-      self.renderer.pdf_tiles.evict();
+      self.renderer.evict_pdf_tiles();
       self.renderer.image_gpu.evict();
     }
   }
@@ -903,24 +911,23 @@ impl Canvas {
         .collect();
       self.renderer.upload_images(device, queue, self.upload_budget, &first);
     }
-    // one tile per frame keeps the frames of a moving view short, unless the workers finish more than that
-    let behind = self.renderer.pdf_tiles.upload_bytes_waiting() >= MAX_WAITING_BYTES;
-    let budget = if moved && !behind {
-      self.upload_budget / 2
-    } else {
+    // frames of a moving view or of a stroke in progress stay short
+    let calm = !moved && !self.wet && self.lifted.is_empty();
+    let budget = if calm {
       self.upload_budget
+    } else {
+      self.upload_budget / 2
     };
+    let limits = self.upload_limits(calm);
     let motion = self.speed.next(&on_screen, self.scroll_velocity);
     self.renderer.scrolling = self.speed.moving();
     let slots = self.scene.as_ref().map_or(&[][..], |s| &s.pdf);
     let k = view.px_per_pt();
     self.renderer.pdf_tiles.budget = self.pdf_budget.unwrap_or_else(|| pdf::budget_for(view.size_px));
-    let tiles = self.renderer.pdf_tiles.take_uploads(slots, k, &motion, budget);
-    let sent = tiles.iter().map(|t| t.rgba.len() as u64).sum();
-    for tile in tiles {
-      self
-        .renderer
-        .upload_tile(device, queue, tile.key, tile.size, &tile.rgba);
+    let uploads = self.renderer.pdf_tiles.take_uploads(slots, k, &motion, limits);
+    let sent = uploads.iter().map(|u| u.bytes()).sum();
+    for upload in uploads {
+      self.renderer.upload_tile(device, queue, upload);
     }
     let pdf = self.renderer.pdf_tiles.frame(slots, k, &motion).draws;
     let images = self.load_images(device, queue, view, &motion, sent, budget);
@@ -936,6 +943,27 @@ impl Canvas {
     });
     self.missing_listed = true;
     (visible, nav::prefetch_rect(motion.visible, motion.velocity()))
+  }
+
+  fn upload_limits(&self, calm: bool) -> UploadLimits {
+    let (all, tiles) = (self.upload_budget, &self.renderer.pdf_tiles);
+    if tiles.staged() {
+      // the GPU copies 4 MiB in about 0.2 ms
+      let behind = tiles.upload_bytes_waiting() >= MAX_WAITING_BYTES;
+      let near = if behind { all } else { all / 2 };
+      let in_view = if calm { u64::MAX } else { near };
+      return UploadLimits {
+        bare: in_view,
+        in_view,
+        near,
+      };
+    }
+    let strip = all / 8;
+    UploadLimits {
+      bare: all,
+      in_view: if calm { all } else { strip },
+      near: strip,
+    }
   }
 
   /// Uploads delivered on-demand images, then picks the decode each one in view draws and asks for what is missing
@@ -1080,7 +1108,42 @@ impl Canvas {
       self.pdf_tile_failed(key);
       return;
     }
-    self.renderer.pdf_tiles.arrive(Arrived { key, size, rgba });
+    self
+      .renderer
+      .pdf_tiles
+      .arrive(Arrived::new(key, size, Pixels::Rgba(rgba)));
+  }
+
+  /// As [`Canvas::set_pdf_tile`], for pixels the host holds: `write` writes rows of them into the tile's texture.
+  pub fn set_pdf_tile_rows(&mut self, key: PdfTileKey, size: (u32, u32), write: stage::RowWriter) {
+    if size.0 == 0 || size.1 == 0 {
+      self.pdf_tile_failed(key);
+      return;
+    }
+    self
+      .renderer
+      .pdf_tiles
+      .arrive(Arrived::new(key, size, Pixels::Host(write)));
+  }
+
+  /// Bytes of the tile textures and staging buffers kept for the next tiles.
+  pub fn spare_bytes(&self) -> (u64, u64) {
+    self.renderer.spare.bytes()
+  }
+
+  /// Prepares tiles for [`Canvas::set_staged_pdf_tile`] on worker threads.
+  pub fn tile_stager(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> TileStager {
+    TileStager::new(device, queue, self.renderer.tile_format(), &self.renderer.spare)
+  }
+
+  /// As [`Canvas::set_pdf_tile`], for a tile a [`TileStager`] of this canvas prepared: its frame only has the GPU copy
+  /// it.
+  pub fn set_staged_pdf_tile(&mut self, key: PdfTileKey, tile: StagedTile) {
+    let size = tile.size;
+    self
+      .renderer
+      .pdf_tiles
+      .arrive(Arrived::new(key, size, Pixels::Staged(tile)));
   }
 
   /// The PDF's bytes are not there yet (a sync client is still delivering them): the PDF's pages show their previews

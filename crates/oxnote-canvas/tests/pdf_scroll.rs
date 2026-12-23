@@ -5,9 +5,10 @@
 use std::collections::HashSet;
 
 use oxnote_canvas::pdf::{
-  Arrived, MAX_WAITING_BYTES, PdfFrame, PdfSlot, PdfTileKey, TileCache, bucket_for, budget_for,
+  Arrived, MAX_WAITING_BYTES, PdfFrame, PdfSlot, PdfTileKey, TileCache, Upload, UploadLimits, bucket_for, budget_for,
 };
 use oxnote_canvas::schedule::{Motion, Speed, WorkQueue};
+use oxnote_canvas::stage::Pixels;
 use oxnote_canvas::{DEFAULT_UPLOAD_BUDGET, PdfTileRequest, View};
 use oxnote_core::{AssetId, Point, Rect, Size};
 
@@ -157,11 +158,7 @@ impl Sim {
       if let Some(r) = self.workers[i].1.take() {
         self.queue.done(&r.key);
         let rgba = vec![0; (r.size_px.0 * r.size_px.1 * 4) as usize];
-        self.cache.arrive(Arrived {
-          key: r.key,
-          size: r.size_px,
-          rgba,
-        });
+        self.cache.arrive(Arrived::new(r.key, r.size_px, Pixels::Rgba(rgba)));
       }
       self.most_held = self.most_held.max(self.cache.upload_bytes_waiting());
       let full = self.cache.upload_bytes_waiting() >= MAX_WAITING_BYTES;
@@ -180,15 +177,28 @@ impl Sim {
     self.work(self.now);
     let motion = self.speed.next(&self.view, Point::ZERO);
     let k = self.view.px_per_pt();
-    // as in the canvas: half while the view moves, unless too much waits
+    // as in the canvas for tiles the workers put into GPU memory
     let moved = self.drawn.replace(self.view).is_some_and(|v| v != self.view);
     let behind = self.cache.upload_bytes_waiting() >= MAX_WAITING_BYTES;
-    let budget = DEFAULT_UPLOAD_BUDGET / if moved && !behind { 2 } else { 1 };
-    let uploads = self.cache.take_uploads(&self.slots, k, &motion, budget);
-    let bytes: u64 = uploads.iter().map(|t| t.rgba.len() as u64).sum();
-    self.uploaded_per_frame = self.uploaded_per_frame.max(bytes);
-    for t in uploads {
-      self.cache.insert(t.key, (), t.rgba.len() as u64);
+    let near = DEFAULT_UPLOAD_BUDGET / if behind { 1 } else { 2 };
+    let in_view = if moved { near } else { u64::MAX };
+    let limits = UploadLimits {
+      bare: in_view,
+      in_view,
+      near,
+    };
+    let uploads = self.cache.take_uploads(&self.slots, k, &motion, limits);
+    let bytes: u64 = uploads.iter().map(Upload::bytes).sum();
+    if moved {
+      self.uploaded_per_frame = self.uploaded_per_frame.max(bytes);
+    }
+    for u in uploads {
+      if u.completes() {
+        let (w, h) = u.tile.size;
+        self.cache.insert(u.tile.key, (), u64::from(w * h * 4));
+      } else {
+        self.cache.uploaded_part(u);
+      }
     }
     let frame = self.cache.frame(&self.slots, k, &motion);
     self

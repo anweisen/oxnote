@@ -86,31 +86,33 @@ blurred pages, then sharp ones, for nearly every page.
 Expected: at medium scrolling speed pages are at least readable when they come into view and sharp soon after. Fast
 scrolling never leaves a queue of pages that were passed long ago. Images on a page (printouts) follow the same rules.
 
-Done (2026-12-22, waits for a check on Windows): the canvas lists everything a frame lacks, most urgent first by
+Done (2026-12-23, waits for a check on Windows): the canvas lists everything a frame lacks, most urgent first by
 distance, direction and speed, and the list replaces the host's queue (`schedule.rs`), so passed pages are dropped
-before they start. Pages within about 4 s are kept whole at 1 px/pt (readable), then sharp tiles ahead. The desktop
-renders on one thread per two hardware threads (1 to 6), below the UI thread's priority, several in one PDF, and shows
-each tile as it is done (one job per frame before). Tiles are 1024 px (512), because every tile interprets its whole
-page. Images are decoded once at the size shown, not first as a thumbnail (16 to 40 ms either way), and follow the same
-order. Tiles and images share 8 MiB of uploads per frame, 4 MiB while the view moves, and frames drawn for a pointer
-event load nothing.
+before they start. Pages within about 4 s are kept whole at 1 px/pt (readable), then sharp tiles ahead; while zooming,
+no sharp tiles are loaded ahead. The desktop renders on one thread per two hardware threads (1 to 6), below the UI
+thread's priority, several in one PDF, stages tiles into GPU memory on the workers (`stage.rs`, reusing textures and
+staging buffers), and shows each tile as it is done (one job per frame before). Tiles are 1024 px on desktop and 512 px
+on web, because every tile interprets its whole page. Images are decoded once at the size shown, not first as a
+thumbnail (16 to 40 ms either way), and follow the same order. Unstaged uploads share 8 MiB per frame at rest and 1 MiB
+in row strips while the view moves or a stroke/lasso/drag is active, and frames drawn for a pointer event load nothing.
 
-Memory: the tile budget is 12 times the view's pixels, 48 to 256 MiB (48 before): the view, as much ahead and a third
-for whole pages. 5 s after the last scroll only what is near stays, another notebook frees all, and workers pause while
-16 MiB of finished tiles wait for a frame.
+Memory: the tile budget is 12 times the view's pixels, 48 to 256 MiB (48 before), plus up to 48 MiB of tiles recently
+seen in view so jumping back is instant: the view, as much ahead and a third for whole pages. 5 s after the last scroll
+only what is near or recently seen stays, another notebook frees all, and workers pause while 16 MiB of finished tiles
+wait for a frame.
 
 Found on the way: a frame that started a new block of GPU memory took about 19 ms on an Intel iGPU, because wgpu takes
-128 MiB at once by default and the driver clears it first. The desktop now takes 8 to 64 MiB (at most 8 ms, the same
-total), test `gpu_memory_grows_in_small_blocks`.
+128 MiB at once by default and the driver clears it first. The desktop now takes 16 MiB blocks and workers submit the
+copy for newly allocated textures, keeping worst frames at the base's level (test `gpu_memory_grows_in_small_blocks`).
 
 Simulated with the measured render times of a heavy PDF (2.5 ms + 8.6 ms per Mpx, 10 % slower per other worker busy),
 600 pages, share of the view with nothing / readable / sharp: a laptop with 4 workers at half the speed shows 0 / 0 /
 100 % at 2 and 6 pages per second and 0 / 97 / 3 % at 20; a weak one with 2 workers at a third 0 / 0 / 100 % at 2 and 0
 / 39 / 61 % at 6; 2560x1440 at 200 % 0 / 0 / 100 % at 2 (168 MiB). Test `crates/oxnote-canvas/tests/pdf_scroll.rs`.
 
-Left: the web viewer has the same order and dropping, but one worker without a shared font cache. There scrolling is
-sharp at once (51 ms before), but the first zoom out of a large PDF only after 111 ms (46 before), as whole readable
-pages come first.
+Left: the web viewer has the same order and dropping, byte/time-capped worker concurrency and direct WebGL row uploads
+(11.6 MB wasm memory in smoke, first zoom-out 19 ms against 50 before on the large PDF and 0 against 2 on the small),
+but still one worker without a shared font cache.
 
 ### M19-4 Zooming makes parts blurry before they are sharp again
 

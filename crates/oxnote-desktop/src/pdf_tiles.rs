@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use oxnote_canvas::pdf::MAX_WAITING_BYTES;
 use oxnote_canvas::schedule::WorkQueue;
+use oxnote_canvas::stage::{StagedTile, TileStager};
 use oxnote_canvas::{PdfTileKey, PdfTileRequest};
 use oxnote_core::{AssetId, AssetSource, ContentHash};
 use oxnote_pdf::{Bitmap, OpenFiles, PageLines, PdfFile, RenderRequest};
@@ -58,6 +59,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub type Assets = Arc<dyn AssetSource + Send + Sync>;
 
 pub enum Tile {
+  /// In GPU memory already: the UI thread has nothing to copy.
+  Staged(StagedTile),
   Rendered(Bitmap),
   /// The PDF's bytes have not arrived yet (sync in progress): ask again later.
   Unavailable,
@@ -176,6 +179,8 @@ struct State {
   /// Bytes of finished tiles the canvas has not uploaded yet, as of its last frame, and of those in `done`.
   waiting_bytes: u64,
   done_bytes: u64,
+  /// Once there is a GPU.
+  stager: Option<TileStager>,
   closed: bool,
 }
 
@@ -224,13 +229,24 @@ impl Shared {
     }
   }
 
+  /// A rendered tile, put into GPU memory here and not by the UI thread.
+  fn stage(&self, bitmap: Bitmap) -> Tile {
+    let stager = lock(&self.state).stager.clone();
+    match stager.and_then(|s| s.stage((bitmap.width, bitmap.height), &bitmap.rgba)) {
+      Some(tile) => Tile::Staged(tile),
+      None => Tile::Rendered(bitmap),
+    }
+  }
+
   fn answer(&self, key: PdfTileKey, tile: Tile) {
     let waker = {
       let mut s = lock(&self.state);
       s.busy -= 1;
-      if let Tile::Rendered(b) = &tile {
-        s.done_bytes += b.rgba.len() as u64;
-      }
+      s.done_bytes += match &tile {
+        Tile::Staged(t) => t.bytes(),
+        Tile::Rendered(b) => b.rgba.len() as u64,
+        _ => 0,
+      };
       s.done.push((key, tile));
       s.waker.take()
     };
@@ -273,7 +289,7 @@ impl Shared {
         },
         &mut |result| {
           if let Some(key) = rendering.take() {
-            self.answer(key, result.map_or(Tile::Failed, Tile::Rendered));
+            self.answer(key, result.map_or(Tile::Failed, |b| self.stage(b)));
           }
         },
       );
@@ -319,6 +335,11 @@ impl PdfTiles {
 
   pub fn files(&self) -> PdfFiles {
     self.shared.files.clone()
+  }
+
+  /// The GPU the tiles are for: from now on the workers put them into its memory.
+  pub fn set_stager(&self, stager: TileStager) {
+    lock(&self.shared.state).stager = Some(stager);
   }
 
   /// Renders `requests`, most urgent first, instead of what still waits. `hash` gives the content hash of a PDF, from

@@ -88,16 +88,35 @@ impl TileRenderer {
   }
 }
 
-/// Tiles with the worker: the one it renders and the next, so it never waits for a frame of the page.
-const WITH_WORKER: usize = 2;
-/// Tiles on their way in all. Each finished one takes 4 MB of wasm memory until it is uploaded and the GPU is done with
-/// it (WebGL keeps a copy), and wasm memory never shrinks.
-const ON_THEIR_WAY: usize = 4;
+/// Tiles the worker has not answered yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rendering {
+  pub tiles: usize,
+  pub bytes: u64,
+  /// [`PdfTileRequest::cost_ms`].
+  pub ms: f32,
+}
 
-/// Whether another tile may start while `rendering` are being rendered and `held` finished ones are in memory. The rest
-/// stays a request, which a later frame can still replace.
-pub fn may_start(rendering: usize, held: usize) -> bool {
-  rendering < WITH_WORKER && rendering + held < ON_THEIR_WAY
+impl Rendering {
+  fn add(&mut self, r: &PdfTileRequest) {
+    self.tiles += 1;
+    self.bytes += r.bytes();
+    self.ms += r.cost_ms();
+  }
+}
+
+/// Tiles with the worker: the one it renders and the next, and of small ones about a frame's work, so it never waits for
+/// a frame of the page.
+const WITH_WORKER: usize = 2;
+const WITH_WORKER_MS: f32 = 16.0;
+/// Another tile starts while this much is on its way in all: three tiles, so it may be four. A finished one is in wasm
+/// memory until it is uploaded and the GPU is done with it (WebGL keeps a copy), and wasm memory never shrinks.
+const ON_THEIR_WAY_BYTES: u64 = 13 * 1024 * 1024;
+
+/// Whether another tile may start while `rendering` are being rendered and `held_bytes` of finished ones are in memory.
+/// The rest stays a request, which a later frame can still replace.
+pub fn may_start(rendering: Rendering, held_bytes: u64) -> bool {
+  (rendering.tiles < WITH_WORKER || rendering.ms < WITH_WORKER_MS) && rendering.bytes + held_bytes < ON_THEIR_WAY_BYTES
 }
 
 /// A tile rendered in strips of rows, for the page's own thread: it answers input between them.
@@ -154,31 +173,23 @@ impl Strips {
 
 /// Tiles handed out for rendering elsewhere, by ticket. Tickets are never reused within one book, so a reply for a
 /// ticket issued before `clear` (another notebook opened) is unknown and dropped.
-pub struct TicketBook<K = PdfTileKey> {
+#[derive(Default)]
+pub struct TicketBook {
   next: u32,
-  open: HashMap<u32, K>,
+  open: HashMap<u32, PdfTileRequest>,
 }
 
-impl<K> Default for TicketBook<K> {
-  fn default() -> Self {
-    Self {
-      next: 0,
-      open: HashMap::new(),
-    }
-  }
-}
-
-impl<K> TicketBook<K> {
-  pub fn issue(&mut self, key: K) -> u32 {
+impl TicketBook {
+  pub fn issue(&mut self, request: PdfTileRequest) -> u32 {
     let ticket = self.next;
     self.next = self.next.wrapping_add(1);
-    self.open.insert(ticket, key);
+    self.open.insert(ticket, request);
     ticket
   }
 
-  /// The key of `ticket` if it is still open; a ticket is taken once.
-  pub fn take(&mut self, ticket: u32) -> Option<K> {
-    self.open.remove(&ticket)
+  /// The tile of `ticket` if it is still open; a ticket is taken once.
+  pub fn take(&mut self, ticket: u32) -> Option<PdfTileKey> {
+    self.open.remove(&ticket).map(|r| r.key)
   }
 
   /// Forgets every open ticket; the counter keeps going.
@@ -186,8 +197,10 @@ impl<K> TicketBook<K> {
     self.open.clear();
   }
 
-  pub fn in_flight(&self) -> usize {
-    self.open.len()
+  pub fn rendering(&self) -> Rendering {
+    let mut all = Rendering::default();
+    self.open.values().for_each(|r| all.add(r));
+    all
   }
 }
 
@@ -199,33 +212,66 @@ mod tests {
     std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/pdf/shapes.pdf")).unwrap()
   }
 
+  /// A page of an A4 PDF at `px_per_pt`, as the canvas cuts it.
+  fn page_tiles(px_per_pt: f32) -> Vec<PdfTileRequest> {
+    let rect = Rect::new(0.0, 0.0, 595.0, 842.0);
+    let slot = oxnote_canvas::pdf::PdfSlot {
+      rect,
+      asset: oxnote_core::AssetId::new(),
+      index: 0,
+      pdf_size: rect.size,
+      highlighter_below: 0,
+    };
+    let bucket = oxnote_canvas::pdf::bucket_for(px_per_pt);
+    let tiles = oxnote_canvas::pdf::tiles(&slot, bucket, rect);
+    tiles.into_iter().map(|(r, _)| r).collect()
+  }
+
   /// The worker has its next tile when it answers, however slowly frames upload and the GPU finishes.
   #[test]
   fn the_worker_is_never_idle_between_two_tiles() {
-    let (mut rendering, mut held) = (0, 0);
+    let tile = page_tiles(2.0)[0];
+    assert_eq!(tile.bytes(), 4 << 20);
+    let (mut tickets, mut held) = (TicketBook::default(), 0);
     let mut most = 0;
+    let mut open = std::collections::VecDeque::new();
     for answer in 0..100 {
-      while may_start(rendering, held) {
-        rendering += 1;
+      while may_start(tickets.rendering(), held) {
+        open.push_back(tickets.issue(tile));
       }
-      assert!(rendering > 0, "idle after answer {answer}");
-      rendering -= 1;
-      held += 1;
+      assert!(tickets.take(open.pop_front().unwrap()).is_some());
+      held += tile.bytes();
       most = most.max(held);
-      while may_start(rendering, held) {
-        rendering += 1;
+      while may_start(tickets.rendering(), held) {
+        open.push_back(tickets.issue(tile));
       }
-      assert!(rendering > 0, "nothing to render after answer {answer}");
+      assert!(tickets.rendering().tiles > 0, "nothing to render after answer {answer}");
+      assert!(tickets.rendering().tiles <= 2);
       // a frame uploads the tiles of two answers, the next one finds out that the GPU is done
       if answer % 2 == 1 {
         held = 0;
       }
     }
-    assert!(most <= 2, "{most}");
+    assert!(most <= 2 * tile.bytes(), "{most}");
     assert!(
-      !may_start(0, ON_THEIR_WAY),
+      !may_start(Rendering::default(), 4 * tile.bytes()),
       "memory stays bounded where nothing is uploaded"
     );
+  }
+
+  /// Zoomed out over many pages, each is a small tile: the worker gets a frame's work of them at once, also while the
+  /// GPU still has the last ones, instead of one per frame.
+  #[test]
+  fn small_tiles_go_to_the_worker_together() {
+    let thumbnail = page_tiles(0.25)[0];
+    let mut tickets = TicketBook::default();
+    let held = 8 * thumbnail.bytes();
+    while may_start(tickets.rendering(), held) {
+      tickets.issue(thumbnail);
+    }
+    let with_worker = tickets.rendering();
+    assert!(with_worker.tiles >= 5, "{with_worker:?}");
+    assert!(with_worker.ms < 2.0 * WITH_WORKER_MS, "{with_worker:?}");
   }
 
   #[test]
@@ -338,19 +384,20 @@ mod tests {
 
   #[test]
   fn tickets_are_unique_and_taken_once() {
-    let mut book = TicketBook::<&str>::default();
-    let a = book.issue("a");
-    let b = book.issue("b");
+    let mut book = TicketBook::default();
+    let page = page_tiles(2.0);
+    let a = book.issue(page[0]);
+    let b = book.issue(page[1]);
     assert_ne!(a, b);
-    assert_eq!(book.in_flight(), 2);
-    assert_eq!(book.take(a), Some("a"));
+    assert_eq!(book.rendering().tiles, 2);
+    assert_eq!(book.take(a), Some(page[0].key));
     assert_eq!(book.take(a), None);
-    assert_eq!(book.in_flight(), 1);
+    assert_eq!(book.rendering().tiles, 1);
     book.clear();
-    assert_eq!(book.in_flight(), 0);
+    assert_eq!(book.rendering(), Rendering::default());
     assert_eq!(book.take(b), None);
-    let c = book.issue("c");
+    let c = book.issue(page[2]);
     assert!(c != a && c != b);
-    assert_eq!(book.take(c), Some("c"));
+    assert_eq!(book.take(c), Some(page[2].key));
   }
 }

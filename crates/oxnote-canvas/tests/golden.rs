@@ -1276,6 +1276,16 @@ fn fulfill_pdf(canvas: &mut Canvas, file: &dyn oxnote_pdf::PdfFile) -> usize {
   requests.len()
 }
 
+/// Frames until every delivered tile is uploaded; the most bytes one of them uploaded.
+fn upload_waiting(gpu: &Gpu, canvas: &mut Canvas, v: &View) -> u64 {
+  let mut most = 0;
+  while canvas.pdf_upload_bytes_waiting() > 0 {
+    oxnote_canvas::render_step_to_rgba(&gpu.device, &gpu.queue, canvas, v);
+    most = most.max(canvas.frame_stats().pdf_upload_bytes);
+  }
+  most
+}
+
 fn pdf_notebook() -> (Notebook, MemoryAssetStore, Page, Vec<u8>) {
   use oxnote_pdf::testpdf::{TestPage, build, rect, text_lines};
   let lines = |s: &str| vec![s.to_string(), "second line of text".to_string()];
@@ -2211,8 +2221,12 @@ fn cache_invalidated_by_content_changes() {
     canvas.page_renders() - before
   };
   // images arrive one per frame, PDF tiles after the first frames; then the page stays cached
-  while canvas.is_loading() {
+  while canvas.is_loading() && canvas.pdf_upload_bytes_waiting() == 0 {
     assert_eq!(frame(&mut canvas, &v), 1, "an image upload renders the page");
+  }
+  canvas.set_upload_budget(oxnote_canvas::DEFAULT_UPLOAD_BUDGET);
+  while canvas.is_loading() || canvas.pdf_upload_bytes_waiting() > 0 {
+    frame(&mut canvas, &v);
   }
   frame(&mut canvas, &v);
   frame(&mut canvas, &v);
@@ -2236,7 +2250,11 @@ fn cache_invalidated_by_content_changes() {
   // zoomed in, sharp tiles are missing: a miss until they arrive, then cached again
   let zoomed = view(size, 2.0, Point::new(20.0, 20.0));
   assert_eq!(frame(&mut canvas, &zoomed), 1);
-  assert_eq!(frame(&mut canvas, &zoomed), 1, "set_pdf_tile");
+  let mut renders = 0;
+  while canvas.pdf_upload_bytes_waiting() > 0 {
+    renders += frame(&mut canvas, &zoomed);
+  }
+  assert_eq!(renders, 1, "set_pdf_tile, with its last strip");
   assert_eq!(frame(&mut canvas, &zoomed), 0);
 
   let patches = canvas.page_patches();
@@ -3964,6 +3982,7 @@ fn page_switch_trims_pdf_tiles_to_thumbnails() {
     for x in [0.0, 128.0] {
       oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &at(x, y));
       fulfill_pdf(&mut canvas, file.as_ref());
+      upload_waiting(&gpu, &mut canvas, &at(x, y));
     }
   }
   let bytes = canvas.pdf_cache_bytes();
@@ -5174,7 +5193,7 @@ fn a_frame_uploads_tiles_and_images_within_one_budget() {
     oxnote_canvas::render_step_to_rgba(d, q, canvas, v);
     canvas.take_missing().unwrap().1
   };
-  for _ in 0..tiles {
+  while canvas.pdf_upload_bytes_waiting() > 0 {
     frame(&mut canvas, &v);
     assert_eq!(canvas.image_cache_bytes(), 0, "a tile used the frame's budget");
   }
@@ -5190,29 +5209,176 @@ fn a_frame_uploads_tiles_and_images_within_one_budget() {
   assert!(!canvas.is_loading());
 }
 
-/// Uploads must not make the frames of a moving view longer: they get half the budget of a still one.
-#[test]
-fn a_moving_view_uploads_half_as_much_per_frame() {
-  let Some(gpu) = gpu() else { return };
+/// Renders what the last frame asked for on another thread, up to the GPU's memory.
+fn deliver_staged(gpu: &Gpu, canvas: &mut Canvas) {
+  let (_, _, _, bytes) = pdf_notebook();
+  let stager = canvas.tile_stager(&gpu.device, &gpu.queue);
+  let requests = canvas.take_pdf_requests();
+  let tiles = std::thread::spawn(move || {
+    let file = oxnote_pdf::open(bytes).expect("test pdf");
+    let stage = |r: &oxnote_canvas::PdfTileRequest| {
+      let request = oxnote_pdf::RenderRequest {
+        scale: r.scale,
+        region: Some(r.region),
+        background: [255, 255, 255, 255],
+      };
+      let b = file.render(r.index, &request).unwrap();
+      (r.key, stager.stage((b.width, b.height), &b.rgba).unwrap())
+    };
+    requests.iter().map(stage).collect::<Vec<_>>()
+  });
+  for (key, tile) in tiles.join().unwrap() {
+    canvas.set_staged_pdf_tile(key, tile);
+  }
+}
+
+/// A PDF page at 4 px per point whose whole page, at 1 px per point, is uploaded; its sharp tiles are delivered.
+fn sharp_tiles_waiting(gpu: &Gpu, staged: bool) -> (Canvas, View) {
   let (d, q) = (&gpu.device, &gpu.queue);
   let (nb, store, pdf, bytes) = pdf_notebook();
   let file = oxnote_pdf::open(bytes).expect("test pdf");
-  let p = big_pdf_page(&pdf);
-  let uploads = [false, true].map(|moving| {
-    let mut canvas = async_canvas(&gpu);
-    canvas.set_page(d, q, &p, &nb, &store);
-    let mut v = view((200, 200), 4.0, Point::ZERO);
-    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
-    assert!(fulfill_pdf(&mut canvas, file.as_ref()) >= 2);
-    if moving {
-      v.origin.y += 1.0;
-    }
-    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let mut canvas = async_canvas(gpu);
+  canvas.set_page(d, q, &big_pdf_page(&pdf), &nb, &store);
+  let far = view((200, 200), 1.0, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &far);
+  fulfill_pdf(&mut canvas, file.as_ref());
+  upload_waiting(gpu, &mut canvas, &far);
+  let v = view((1024, 1024), 4.0, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  if staged {
+    deliver_staged(gpu, &mut canvas);
+  }
+  for r in canvas.take_pdf_requests() {
+    let request = oxnote_pdf::RenderRequest {
+      scale: r.scale,
+      region: Some(r.region),
+      background: [255, 255, 255, 255],
+    };
+    let b = file.render(r.index, &request).unwrap();
+    canvas.set_pdf_tile(r.key, (b.width, b.height), b.rgba);
+  }
+  assert!(canvas.pdf_upload_bytes_waiting() > 4 << 20);
+  (canvas, v)
+}
+
+/// Copying pixels must not make the frames of a moving view or of a stroke, lasso or drag longer. At rest, and for a
+/// page that shows nothing, it goes faster.
+#[test]
+fn a_busy_frame_copies_one_mebibyte_of_tiles() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let bytes = |canvas: &mut Canvas, v: &View| {
+    canvas.begin_frame(Point::ZERO);
+    oxnote_canvas::render_step_to_rgba(d, q, canvas, v);
     canvas.frame_stats().pdf_upload_bytes
-  });
-  let limit = oxnote_canvas::DEFAULT_UPLOAD_BUDGET;
-  assert!(uploads[0] > limit / 2 && uploads[0] <= limit, "still: {uploads:?}");
-  assert!(uploads[1] > 0 && uploads[1] <= limit / 2, "moving: {uploads:?}");
+  };
+  let busy = 1 << 20;
+  let (mut canvas, v) = sharp_tiles_waiting(&gpu, false);
+  let still = bytes(&mut canvas, &v);
+  assert!(
+    still > 4 * busy && still <= oxnote_canvas::DEFAULT_UPLOAD_BUDGET,
+    "{still}"
+  );
+
+  let (mut canvas, mut v) = sharp_tiles_waiting(&gpu, false);
+  let mut frames = 0;
+  while canvas.pdf_upload_bytes_waiting() > 0 {
+    v.origin.y += 0.25;
+    let sent = bytes(&mut canvas, &v);
+    assert!(sent > 0 && sent <= busy, "moving: {sent}");
+    frames += 1;
+  }
+  assert!(frames >= 5, "{frames}");
+
+  let (mut canvas, v) = sharp_tiles_waiting(&gpu, false);
+  let (_, pen, ..) = incremental_scene();
+  canvas.set_wet(d, q, std::slice::from_ref(&pen));
+  let sent = bytes(&mut canvas, &v);
+  assert!(sent > 0 && sent <= busy, "a stroke in progress: {sent}");
+  canvas.set_wet(d, q, &[]);
+  assert!(bytes(&mut canvas, &v) > busy, "the stroke is finished");
+
+  let (nb, store, pdf, file) = pdf_notebook();
+  let file = oxnote_pdf::open(file).expect("test pdf");
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_page(d, q, &big_pdf_page(&pdf), &nb, &store);
+  let mut v = view((400, 500), 1.5, Point::ZERO);
+  oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  assert!(fulfill_pdf(&mut canvas, file.as_ref()) > 0);
+  v.origin.y += 1.0;
+  bytes(&mut canvas, &v);
+  assert!(
+    canvas.frame_stats().pdf_uploads > 0,
+    "a page that shows nothing does not wait"
+  );
+}
+
+/// A worker submits the copy into a new texture itself, so all its tiles show in the next frame. A reused texture is
+/// filled by the frame: one tile per frame of a moving view, all of them at rest.
+#[test]
+fn staged_tiles_cost_the_frame_little() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut canvas, mut v) = sharp_tiles_waiting(&gpu, true);
+  let tiles = canvas.pdf_uploads_waiting();
+  v.origin.y += 0.25;
+  let sharp = oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+  let stats = canvas.frame_stats();
+  assert_eq!((stats.pdf_uploads, stats.pdf_upload_bytes), (tiles, 0));
+
+  // the view leaves the page, its textures serve the same tiles again
+  for moving in [true, false] {
+    let away = view((1024, 1024), 4.0, Point::new(0.0, 1e5));
+    canvas.set_pdf_budget(0);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &away);
+    canvas.set_pdf_budget(1 << 30);
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+    let _ = d.poll(wgpu::PollType::wait_indefinitely());
+    let (_, bytes) = canvas.spare_bytes();
+    assert!(bytes > 0, "the staging buffers are kept too");
+    deliver_staged(&gpu, &mut canvas);
+    let waiting = canvas.pdf_uploads_waiting();
+    assert!(waiting >= 2);
+    let mut frames = 0;
+    while canvas.pdf_uploads_waiting() > 0 {
+      let behind = canvas.pdf_upload_bytes_waiting() >= oxnote_canvas::pdf::MAX_WAITING_BYTES;
+      v.origin.y += if moving { 0.25 } else { 0.0 };
+      oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v);
+      frames += 1;
+      let copied = canvas.frame_stats().pdf_upload_bytes;
+      assert!(copied > 0, "no new texture");
+      assert!(!moving || behind || copied <= 4_300_000, "{copied}");
+    }
+    assert!(if moving { frames > 1 } else { frames == 1 }, "{frames} for {waiting}");
+  }
+  v.origin.y = 0.25;
+  assert!(oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &v) == sharp);
+  canvas.rest();
+  assert_eq!(canvas.spare_bytes(), (0, 0), "nothing is kept for later at rest");
+}
+
+/// A tile uploaded in strips shows once it is complete, and as if it had been uploaded at once or by a worker.
+#[test]
+fn tiles_show_when_their_last_strip_is_there() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut whole, v) = sharp_tiles_waiting(&gpu, false);
+  upload_waiting(&gpu, &mut whole, &v);
+  let sharp = oxnote_canvas::render_step_to_rgba(d, q, &mut whole, &v);
+  let (mut staged, _) = sharp_tiles_waiting(&gpu, true);
+  upload_waiting(&gpu, &mut staged, &v);
+  assert!(oxnote_canvas::render_step_to_rgba(d, q, &mut staged, &v) == sharp);
+
+  let (mut strips, _) = sharp_tiles_waiting(&gpu, false);
+  strips.set_upload_budget(300_000);
+  let first = oxnote_canvas::render_step_to_rgba(d, q, &mut strips, &v);
+  assert!(first != sharp);
+  assert_eq!(strips.frame_stats().pdf_uploads, 0);
+  while strips.pdf_upload_bytes_waiting() > 0 {
+    let picture = oxnote_canvas::render_step_to_rgba(d, q, &mut strips, &v);
+    assert!(strips.frame_stats().pdf_uploads > 0 || picture == first || picture == sharp);
+  }
+  assert!(oxnote_canvas::render_step_to_rgba(d, q, &mut strips, &v) == sharp);
 }
 
 /// A highlighter drawn over the text of a PDF page (M18-2): one line, an underline, three lines at once, and a diagonal
