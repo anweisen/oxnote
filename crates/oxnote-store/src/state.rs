@@ -503,7 +503,7 @@ impl State {
   pub(crate) fn prepare_text(&mut self, block: BlockId) {
     if let Some(page) = self.block_page(block).and_then(|p| self.pages.get(&p))
       && let Some(state) = page.blocks.get(&block)
-      && self.writer.client(&page.texts, block).is_none()
+      && self.writer.is_due(&page.texts, state)
       && let Some(client) = Self::client(&mut self.numbers, &self.writer, &page.texts, block)
     {
       self.writer.prepare(&page.texts, state, client);

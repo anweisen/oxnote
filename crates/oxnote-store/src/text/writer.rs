@@ -327,21 +327,24 @@ impl WriterSlot {
     }
   }
 
+  /// Whether [`WriterSlot::prepare`] is worth it for `block`: a long text whose writer is not there or on its way. Asked
+  /// with every key, so before anything is worked out for it.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn is_due(&self, docs: &TextDocs, block: &Arc<BlockState>) -> bool {
+    let there = match self {
+      WriterSlot::Making(of, _) => Arc::ptr_eq(of, block),
+      _ => self.client(docs, block.block.id).is_some(),
+    };
+    match &block.block.content {
+      BlockContent::Text(text) => !there && mergeable(text) && size(&text.items) >= LONG_TEXT,
+      _ => false,
+    }
+  }
+
   /// Makes the writer for the next edit of a long text ahead, on another thread.
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn prepare(&mut self, docs: &TextDocs, block: &Arc<BlockState>, client: u64) {
     let id = block.block.id;
-    let there = match self {
-      WriterSlot::Empty => false,
-      WriterSlot::Making(of, _) => Arc::ptr_eq(of, block),
-      WriterSlot::Ready(w) => w.fits(docs, id, client),
-    };
-    let BlockContent::Text(text) = &block.block.content else {
-      return;
-    };
-    if there || !mergeable(text) || size(&text.items) < LONG_TEXT {
-      return;
-    }
     let mut old = std::mem::take(self);
     let (docs, of) = (docs.only(id), Arc::clone(block));
     let make = move || {
