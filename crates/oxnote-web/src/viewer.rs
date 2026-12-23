@@ -486,13 +486,15 @@ impl Viewer {
     Some((f64::from(due) - (now_ms() - self.sampled)).max(0.0))
   }
 
-  /// Snaps the stroke in progress if the pointer has rested long enough.
-  pub fn hold(&mut self) {
+  /// Snaps the stroke in progress if the pointer has rested long enough; false: nothing changed, no frame is needed.
+  pub fn hold(&mut self) -> bool {
     let rested = (now_ms() - self.sampled) as u32;
     let due = self.opened.as_ref().and_then(|o| o.editor.hold_due());
-    if due.is_some_and(|due| rested >= due) {
+    let held = due.is_some_and(|due| rested >= due);
+    if held {
       self.edit(|e| e.pointer_rested(rested));
     }
+    held
   }
 
   /// Whether the stroke in progress shows as a clean shape.

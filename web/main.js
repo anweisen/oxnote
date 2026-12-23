@@ -512,16 +512,20 @@ function afterEdit() {
       afterEdit();
     }, 100);
   }
-  // a stroke held still snaps to a shape, also when the pointer sends nothing; one timer, which looks again when due
-  const due = holdTimer ? undefined : viewer.hold_due();
-  if (due !== undefined) {
-    holdTimer = setTimeout(() => {
-      holdTimer = null;
-      viewer.hold();
-      afterEdit();
-    }, Math.ceil(due));
-  }
+  awaitHold();
   redraw();
+}
+
+// a stroke held still snaps to a shape, also when the pointer sends nothing; one timer, which looks again when due and
+// draws only what changed: the stroke may have moved on or ended
+function awaitHold() {
+  const due = holdTimer ? undefined : viewer?.hold_due();
+  if (due === undefined) return;
+  holdTimer = setTimeout(() => {
+    holdTimer = null;
+    if (viewer?.hold()) afterEdit();
+    else awaitHold();
+  }, Math.ceil(due));
 }
 
 // shortcuts that work everywhere, also in an open text box (undo closes the box first)

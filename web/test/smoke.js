@@ -229,14 +229,16 @@ async function blankWhileResizing(page, steps) {
     });
     window.__sizes.observe(document.getElementById("stage"));
   });
+  // let the initial observe callback fire before the resize loop so Chromium cannot coalesce it with step 1
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await page.evaluate(() => (window.__blank = []));
   const { width, height } = page.viewportSize();
   for (let i = 1; i <= steps; i++) {
     await page.setViewportSize({ width: width - i * 9, height: height - i * 5 });
     await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   }
   await page.setViewportSize({ width, height });
-  // the first call comes from observing, not from a new size
-  return page.evaluate(() => (window.__sizes.disconnect(), window.__blank.slice(1)));
+  return page.evaluate(() => (window.__sizes.disconnect(), window.__blank));
 }
 
 // ctrl + wheel at a share (fx, fy) of the canvas, as a user zooms
@@ -1387,14 +1389,20 @@ server.listen(0, async () => {
     const tc = await touch.context().newCDPSession(touch);
     const tb = await touch.locator("#canvas").boundingBox();
     const [tx, ty] = [tb.x + tb.width * 0.5, tb.y + tb.height * 0.5];
-    const fingers = (type, points) =>
-      tc.send("Input.dispatchTouchEvent", { type, touchPoints: points.map(([x, y], id) => ({ x, y, id })) });
+    const fingers = (type, points, timestamp) =>
+      tc.send("Input.dispatchTouchEvent", {
+        type,
+        touchPoints: points.map(([x, y], id) => ({ x, y, id })),
+        ...(timestamp !== undefined ? { timestamp } : {}),
+      });
     const drag = async (x, y, dx, dy) => {
       await fingers("touchStart", [[x, y]]);
       for (let i = 1; i <= 10; i++) await fingers("touchMove", [[x + (dx * i) / 10, y + (dy * i) / 10]]);
-      await fingers("touchEnd", []);
+      const end = Date.now() / 1000;
+      await fingers("touchEnd", [], end);
+      return end;
     };
-    const pen = (type, x, y, pressed) =>
+    const pen = (type, x, y, pressed, timestamp) =>
       tc.send("Input.dispatchMouseEvent", {
         type,
         x,
@@ -1404,6 +1412,7 @@ server.listen(0, async () => {
         clickCount: 1,
         pointerType: "pen",
         force: 0.5,
+        ...(timestamp !== undefined ? { timestamp } : {}),
       });
     const taken = () => touch.evaluate(() => window.__calls.splice(0));
     const shot = () => touch.locator("#canvas").screenshot();
@@ -1467,11 +1476,12 @@ server.listen(0, async () => {
     const ink = (y) => inked(touch, band(y));
     await touch.waitForTimeout(100);
     const [blank1, blank2, blank3] = [await ink(100), await ink(150), await ink(200)];
-    await drag(tx + 60, ty + 100, 90, 5);
+    const palmEnd1 = await drag(tx + 60, ty + 100, 90, 5);
     await touch.waitForTimeout(100);
     const palm1 = await ink(100);
     check(palm1 > blank1, `a palm landing before the pen draws at first (${blank1} -> ${palm1})`);
-    await pen("mouseMoved", tx - 200, ty - 150, false);
+    // keep the pen 100 ms after touchEnd in event time so a slow screenshot under load cannot expire PALM_RETRACT_MS
+    await pen("mouseMoved", tx - 200, ty - 150, false, palmEnd1 + 0.1);
     await touch.waitForTimeout(200);
     const back1 = await ink(100);
     check(back1 === blank1, `the pen coming into range takes back the palm stroke from just before (${back1})`);
@@ -1518,10 +1528,11 @@ server.listen(0, async () => {
     await fingers("touchStart", [[tx + 60, ty - 40]]);
     for (let i = 1; i <= 5; i++) await fingers("touchMove", [[tx + 60 + i * 20, ty - 40]]);
     await touch.waitForTimeout(1300);
-    await fingers("touchEnd", []);
+    const palmEnd5 = Date.now() / 1000;
+    await fingers("touchEnd", [], palmEnd5);
     await touch.waitForTimeout(100);
     const held = await ink(-40);
-    await pen("mouseMoved", tx - 200, ty - 150, false);
+    await pen("mouseMoved", tx - 200, ty - 150, false, palmEnd5 + 0.1);
     await touch.waitForTimeout(200);
     const heldBack = await ink(-40);
     check(
@@ -1850,15 +1861,31 @@ server.listen(0, async () => {
     }, [nx, ny]);
     check(zoomStopped[0] && !zoomStopped[1], `pen down stops a zoom animation (${zoomStopped})`);
     await takeDowns(navPage);
+    // the look for a held stroke, due up to half a second after the pen lifted, draws nothing on a page at rest
+    await settle(navPage);
+    await penDrag(nc, nx - 250, ny + 180);
+    const afterStroke = await navPage.evaluate(async () => {
+      const v = window.oxnote.viewer();
+      const f = v.frame;
+      let frames = 0;
+      v.frame = (...a) => (frames++, f.apply(v, a));
+      await new Promise((done) => setTimeout(done, 1000));
+      delete v.frame;
+      return frames;
+    });
+    check(afterStroke === 0, `no frame is drawn once a stroke has ended (${afterStroke})`);
+    await takeDowns(navPage);
     // a wheel notch (wheelDelta 120) glides to its full distance, moves with its first frame and adds up; then no
     // frame is drawn any more
     await navPage.evaluate(() => {
       const v = window.oxnote.viewer();
       const f = v.frame.bind(v);
       window.__ys = [];
-      v.frame = (t) => {
-        const more = f(t);
+      window.__lastMore = null;
+      v.frame = (...a) => {
+        const more = f(...a);
         window.__ys.push(JSON.parse(v.view_state()).y);
+        window.__lastMore = more;
         return more;
       };
       // from the first event on, not a frame still due from before
@@ -1883,10 +1910,14 @@ server.listen(0, async () => {
       Math.abs(g.moved - 120) < 0.1 && g.steps[0] > 12 && g.steps.length > 3 && g.steps.every((d) => d >= -0.01),
       `a wheel notch glides 120 px from its first frame on (${g.moved.toFixed(2)}: ${g.steps.map((d) => d.toFixed(1))})`,
     );
+    // wait for any PDF worker tiles queued during the preceding zoom/glide to finish before checking idle frames
+    await navPage.waitForFunction(() => window.oxnote.tilesInFlight() === 0, null, { timeout: 10000 });
+    await navPage.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const lastMore = await navPage.evaluate(() => window.__lastMore);
     await navPage.evaluate(() => (window.__ys = []));
     await navPage.waitForTimeout(300);
     const idle = await navPage.evaluate(() => window.__ys.length);
-    check(idle === 0, `no frame is drawn after a glide (${idle})`);
+    check(idle === 0 && lastMore === false, `no frame is drawn after a glide (${idle}, more=${lastMore})`);
     g = await glide(3, 40);
     check(Math.abs(g.moved - 360) < 0.1, `three notches add up to 360 px (${g.moved.toFixed(2)})`);
     // a touchpad's step of the same size is applied at once; a key stops a glide, a modifier does not
