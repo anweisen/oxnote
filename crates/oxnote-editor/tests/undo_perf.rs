@@ -2120,6 +2120,21 @@ fn a_burst_that_failed_after_it_reached_the_log_can_be_redone() {
 }
 
 #[test]
+fn the_queue_takes_a_redo_while_a_failed_burst_is_unsettled() {
+  let (mut ed, _, storage, ..) = editor_with_fault(Page::new(""));
+  let mut q = CommandQueue::new();
+  assert!(
+    !q.push_undo_for(false, &ed) && !q.push_redo_for(false, &ed),
+    "no history"
+  );
+  (0..20).for_each(|i| ed.add_stroke(make_stroke(i)).unwrap());
+  assert!(!q.push_redo_for(false, &ed), "nothing to redo");
+  fail_after(&mut ed, &storage, true, 20, 100);
+  assert_eq!(ed.redo_len(), 0);
+  assert!(q.push_redo_for(false, &ed));
+}
+
+#[test]
 fn a_burst_that_half_reached_the_log_leaves_nothing_behind() {
   let (mut ed, page, storage, ..) = editor_with_fault(Page::new(""));
   for i in 0..10 {

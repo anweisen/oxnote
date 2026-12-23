@@ -857,21 +857,17 @@ impl Viewer {
   }
 
   /// Queues an undo step for the next animation frame, coalesced with any other repeats.
-  pub fn queue_undo(&mut self, repeat: bool) {
-    if let Some(opened) = &self.opened {
-      self.commands.push_undo_for(repeat, &opened.editor);
-    } else {
-      self.commands.push_undo(repeat);
-    }
+  /// Whether it needs that frame.
+  pub fn queue_undo(&mut self, repeat: bool) -> bool {
+    let opened = self.opened.as_ref();
+    opened.is_some_and(|o| self.commands.push_undo_for(repeat, &o.editor))
   }
 
   /// Queues a redo step for the next animation frame, coalesced with any other repeats.
-  pub fn queue_redo(&mut self, repeat: bool) {
-    if let Some(opened) = &self.opened {
-      self.commands.push_redo_for(repeat, &opened.editor);
-    } else {
-      self.commands.push_redo(repeat);
-    }
+  /// Whether it needs that frame.
+  pub fn queue_redo(&mut self, repeat: bool) -> bool {
+    let opened = self.opened.as_ref();
+    opened.is_some_and(|o| self.commands.push_redo_for(repeat, &o.editor))
   }
 
   /// Queues deleting the selection for the next animation frame.

@@ -919,23 +919,19 @@ impl Viewer {
   }
 
   fn queue_undo(&mut self, repeat: bool, cx: &mut Context<Self>) {
-    if let Some(doc) = &self.doc {
-      self.commands.push_undo_for(repeat, &doc.editor);
-    } else {
-      self.commands.push_undo(repeat);
+    let doc = self.doc.as_ref();
+    if doc.is_some_and(|doc| self.commands.push_undo_for(repeat, &doc.editor)) {
+      trace::input("key");
+      cx.notify();
     }
-    trace::input("key");
-    cx.notify();
   }
 
   fn queue_redo(&mut self, repeat: bool, cx: &mut Context<Self>) {
-    if let Some(doc) = &self.doc {
-      self.commands.push_redo_for(repeat, &doc.editor);
-    } else {
-      self.commands.push_redo(repeat);
+    let doc = self.doc.as_ref();
+    if doc.is_some_and(|doc| self.commands.push_redo_for(repeat, &doc.editor)) {
+      trace::input("key");
+      cx.notify();
     }
-    trace::input("key");
-    cx.notify();
   }
 
   /// Drains queued repeatable commands in one coalesced batch, producing at most one canvas update and one redraw.

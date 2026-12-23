@@ -1126,6 +1126,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.undo.len()
   }
 
+  /// A burst failed to write and the log has not been read since: `undo_len` and `redo_len` may still change.
+  pub fn history_unsettled(&self) -> bool {
+    self.failed_steps.is_some()
+  }
+
   /// Number of recorded steps currently on the redo stack.
   pub fn redo_len(&self) -> usize {
     self.redo.len()

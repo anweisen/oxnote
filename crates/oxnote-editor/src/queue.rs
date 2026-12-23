@@ -134,44 +134,51 @@ impl CommandQueue {
   }
 
   /// Enqueues an undo, capped to what `editor`'s history can currently provide when no prior mutating command is
-  /// queued.
-  pub fn push_undo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) {
-    let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Undo { .. })) && !editor.needs_tick();
+  /// queued. Whether it added anything: if not, no frame is needed.
+  pub fn push_undo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) -> bool {
+    let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Undo { .. }))
+      && !editor.needs_tick()
+      && !editor.history_unsettled();
     if can_cap {
       let avail = editor.undo_len();
       if avail == 0 {
-        return;
+        return false;
       }
       if let Some(QueuedCommand::Undo { count, repeats }) = self.items.back_mut() {
         self.pushed += 1;
-        if *count < avail {
+        let more = *count < avail;
+        if more {
           *count += 1;
           *repeats += usize::from(repeat);
         }
-        return;
+        return more;
       }
     }
     self.push_undo(repeat);
+    true
   }
 
   /// Enqueues a redo, capped to what `editor`'s redo stack can currently provide when no prior command is queued.
-  pub fn push_redo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) {
-    let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Redo { .. }));
+  /// Whether it added anything.
+  pub fn push_redo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) -> bool {
+    let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Redo { .. })) && !editor.history_unsettled();
     if can_cap {
       let avail = editor.redo_len();
       if avail == 0 {
-        return;
+        return false;
       }
       if let Some(QueuedCommand::Redo { count, repeats }) = self.items.back_mut() {
         self.pushed += 1;
-        if *count < avail {
+        let more = *count < avail;
+        if more {
           *count += 1;
           *repeats += usize::from(repeat);
         }
-        return;
+        return more;
       }
     }
     self.push_redo(repeat);
+    true
   }
 
   pub fn push_undo(&mut self, repeat: bool) {

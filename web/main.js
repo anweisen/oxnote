@@ -536,16 +536,13 @@ function shortcut(e) {
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   if (mod && key === "z") {
-    if (e.shiftKey) viewer.queue_redo(e.repeat);
-    else viewer.queue_undo(e.repeat);
+    if (e.shiftKey ? viewer.queue_redo(e.repeat) : viewer.queue_undo(e.repeat)) redraw();
     e.preventDefault();
-    redraw();
     return true;
   }
   if (mod && key === "y") {
-    viewer.queue_redo(e.repeat);
+    if (viewer.queue_redo(e.repeat)) redraw();
     e.preventDefault();
-    redraw();
     return true;
   }
   if (mod && key === "0") {

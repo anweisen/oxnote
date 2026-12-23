@@ -52,7 +52,8 @@ Frame trace: Ctrl+Shift+T or `OXNOTE_TRACE` (README, Desktop app).
 
 ### M19-2 Undoing many steps in a row freezes the app
 
-Status: implemented (ready for review, 2026-12-22).
+Status: implemented (2026-12-23), feel to be checked on the Windows laptop. Left: a move merged with a text edit whose
+write landed by half leaves an undo step that changes nothing (`FailedSteps::split`).
 
 Report (user, 2026-12-22): pressing undo quickly after much editing freezes even the mouse pointer until every step is
 undone, and each step takes long.
