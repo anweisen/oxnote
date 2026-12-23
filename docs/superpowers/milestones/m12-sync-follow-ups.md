@@ -130,7 +130,7 @@ history with its stroke order (its `ordered` exception goes).
 
 ### M12-7 Text format without leftover marks and without paragraphs that lose their fields
 
-Status: implemented (2026-12-23; from M19-8, the first two problems are older), review open. Format, rules, comparison
+Status: done (2026-12-23; from M19-8, the first two problems are older); follow-ups in M12-8. Format, rules, comparison
 with others, numbers and tests: [text format](../specs/2026-12-23-m12-text-format-design.md).
 
 Before, a paragraph ended with a `\n` whose Yrs mark `p` held its fields, and a run's style was the mark `s` on its
@@ -158,7 +158,25 @@ a wrong id or field (286 merges before). A wrong style is in 206 merges, before 
 other device deletes no longer finds their style. Wrong styles that no deletion or restyle beside them explains are in
 42 instead of 97.
 
-No case of `text_bench` is slower than before, most are faster: 2,000 formatted paragraphs made bold 1,025 -> 87 ms the
+Nearly every case of `text_bench` is faster than before, none by more than 6 us slower (early commits in a small box,
+see the spec): 2,000 formatted paragraphs made bold 1,025 -> 87 ms the
 first time and 1,059 -> 9.1 ms later (the first time is not linear, as it cuts every paragraph into runs), a key in a
 paragraph of 200 KB 0.94 -> 0.07 ms, the first commit after opening those 2,000 paragraphs 23 -> 4.5 ms in the store, an
 update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full tables are in the spec.
+
+### M12-8 Text updates out of order, half applied, and imports with repeated ids
+
+Status: open (from the re-review of M12-7, 2026-12-23).
+
+- **Yrs can stay behind after updates out of order.** Plain Yrs documents that took the same updates of one client in a
+  random order miss text in 96 of 20,000 cases, although all updates are there; applying all of them again puts it
+  right. In oxnote that takes segments of one log that arrive in the wrong order. The random store tests did not run
+  into it, and a reopened notebook reads the logs in order. Older than M12-7.
+- **An update that Yrs applies only in part** (damaged bytes that still decode) stays in the document half applied. Typing
+  can then double the own paragraph. Go back to the document before the update, as for one that panics; `Taken::Partly`
+  and the hidden part of `carried` can go then.
+- **An undo step that does nothing**: in an imported text that repeats a paragraph id, after an edit from another device.
+  The importer gives each paragraph its own id. Make ids unique when a block is created or replaced.
+
+Expected: once all segments are there, an open notebook shows the same text as a reopened one, whatever the order in
+which they came; no update stays half applied. Random store tests with segments out of order show it.

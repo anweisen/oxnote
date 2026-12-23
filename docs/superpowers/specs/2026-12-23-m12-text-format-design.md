@@ -279,7 +279,8 @@ The first three points are about styles only, the others are rare.
 | After 3,000 removed lines: commit, update from another device, open | 0.19 -> 0.01, 0.50 -> 0.09, 18.3 -> 10.1 |
 | Memory while editing 2,000 formatted paragraphs | 14.1 -> 3.3 MB |
 
-Later commits to the small box take as long as before; everything else is faster or the same.
+In a box of 20 paragraphs the first commits after opening take 3 to 6 us longer (2nd: 41 -> 47 us, 10th: 28 -> 32 us), later
+ones less (100th: 38 -> 33 us), as the old format got slower with each edit; everything else is faster or the same.
 
 **The first restyle of a whole text is not linear.** It cuts every paragraph into runs, and Yrs keeps the pieces of one
 client in one list, into which each cut inserts. Later ones find the cuts there and are linear. Bold on or off in all
