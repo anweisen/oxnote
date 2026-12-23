@@ -236,7 +236,10 @@ Conflict rules, all following from replay order:
   ones build on is missing (a segment not synced yet), Yrs does not read back what it encodes, so snapshots then hold
   the last complete state and the updates since. Yrs' `cleanup_formatting` is off (M19-8, 2026-12-23): it deletes marks
   that no log names, depending on how the updates arrived, and devices then read different attributes. In return the
-  marks of removed lines stay in the document (numbers in `milestones/m19-responsiveness.md`, M19-8). Run styles travel
+  marks of removed lines stay in the document (numbers in `milestones/m19-responsiveness.md`, M19-8; M12-7). Updates of
+  a block that follow each other in the logs are applied together and its text is read once after them, before anything
+  else that reads or replaces it (`text/reading.rs`, M19-8, 2026-12-23); the result is that of applying them one by one,
+  also with updates that do not apply or only in part. Run styles travel
   as the attribute `s` on characters, paragraph fields as `p` on each paragraph's `\n`. Replacing the content as a whole
   (`update_block` with content, re-creating the block) starts a new generation, so updates against the old text no
   longer apply (whole replacements stay last writer wins).

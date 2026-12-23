@@ -8,7 +8,7 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Transact, Update};
 
 use super::{
-  TEXT, TextDoc, TextDocs, Waiting, changed_ranges, edit, flatten, mergeable, new_doc, new_version, random_client,
+  Saved, TEXT, TextDoc, TextDocs, changed_ranges, edit, flatten, mergeable, new_doc, new_version, random_client,
   read_back, string, text_len,
 };
 use crate::state::BlockState;
@@ -70,7 +70,7 @@ impl TextWriter {
 
   /// Whether this still is what [`TextWriter::new`] would make.
   fn fits(&self, docs: &TextDocs, block: BlockId, client: u64) -> bool {
-    let same = |d: &Arc<TextDoc>| d.version == self.version && d.waiting.is_none();
+    let same = |d: &Arc<TextDoc>| d.version == self.version && !d.is_missing_updates();
     (self.block, self.client) == (block, client) && self.edit.is_none() && docs.docs.get(&block).is_some_and(same)
   }
 
@@ -230,13 +230,16 @@ fn size(items: &[TextItem]) -> usize {
   items.iter().map(size).sum()
 }
 
-/// Bytes of `items`, which are paragraphs, in a document.
-fn items_len(items: &[TextItem]) -> usize {
-  let len = |i: &TextItem| match i {
+/// Bytes of a paragraph in a document.
+pub(super) fn item_len(item: &TextItem) -> usize {
+  match item {
     TextItem::Paragraph(p) => p.runs.iter().map(|r| r.text.len()).sum::<usize>() + 1,
     _ => 0,
-  };
-  items.iter().map(len).sum()
+  }
+}
+
+pub(super) fn items_len(items: &[TextItem]) -> usize {
+  items.iter().map(item_len).sum()
 }
 
 impl TextDocs {
@@ -267,7 +270,7 @@ impl TextDocs {
   pub(crate) fn apply_own(&mut self, writer: &mut WriterSlot, block: &mut Arc<BlockState>, update: &[u8]) -> bool {
     let WriterSlot::Ready(w) = writer else { return false };
     let fits = match self.docs.get(&w.block) {
-      Some(d) => w.base.is_none() && d.version == w.version && d.waiting.is_none(),
+      Some(d) => w.base.is_none() && d.version == w.version && d.as_read && !d.is_missing_updates(),
       None => w.base.is_some(),
     };
     let own = |e: &mut PendingEdit| fits && e.update == update && Arc::ptr_eq(&e.of, block);
@@ -278,6 +281,7 @@ impl TextDocs {
     let BlockContent::Text(text) = &mut Arc::make_mut(block).block.content else {
       return false;
     };
+    let first = w.base.is_some();
     if let Some((base, as_read)) = w.base.take() {
       self.generations.entry(w.block).or_insert(base.generation);
       self.docs.insert(w.block, base);
@@ -286,15 +290,25 @@ impl TextDocs {
     let Some(doc) = self.docs.get_mut(&w.block) else {
       return false;
     };
+    // a copy always comes with a journal
+    let kept = doc.journal.is_some();
     let doc = Arc::make_mut(doc);
+    doc.journal.take_if(|_| !kept);
+    doc.as_read |= first;
     let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let update = Update::decode_v1(update).ok()?;
       doc.doc.transact_mut().apply_update(update).ok()
     }));
-    if !matches!(applied, Ok(Some(()))) {
+    if matches!(applied, Ok(Some(()))) {
+      // a new one is made when an update from the logs needs it
+      if let Some(journal) = &mut doc.journal {
+        journal.push(update, false);
+      }
+      doc.journal.take_if(|j| j.is_long());
+    } else {
       // Should not happen. The writer's document has all of it, this one maybe a part.
       let state = w.doc.transact().encode_state_as_update_v1(&StateVector::default());
-      let whole = Waiting {
+      let whole = Saved {
         state,
         updates: Vec::new(),
       };
@@ -312,4 +326,4 @@ impl TextDocs {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

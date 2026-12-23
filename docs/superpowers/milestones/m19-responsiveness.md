@@ -114,7 +114,7 @@ high-resolution wheel, 60 Hz and faster displays, feel next to OneNote.
 
 ### M19-8 Repeated edits of a very long text box decode and encode the whole document
 
-Status: implemented 2026-12-23, first review fixed, second open (found with M12-5, 2026-12-22).
+Status: implemented (2026-12-23, found with M12-5, 2026-12-22), first commit in a long box to be measured on the web.
 
 Every commit built a second Yrs document from the encoded first one to work out the update, encoded the first again as a
 backup, read all of the text back, and the undo history kept the text twice per step. Now the store keeps that second
@@ -130,6 +130,8 @@ Medians of 5 interleaved rounds before and after, in ms (`text_bench`, release, 
 | 2,000 formatted paragraphs | 28.7 -> 3.7 | 20.6 -> 1.5 | 18.7 -> 1.6 | 450 -> 6.4 | 723 -> 6.3 |
 | 500 x 1 KB prose | 9.9 -> 1.0 | 7.3 -> 0.3 | 7.2 -> 0.3 | 31.0 -> 1.7 | 42.8 -> 1.3 |
 
+A commit in the box with 3,000 removed lines takes 0.21 ms (was 0.41), 0.11 with a bold next line (was 2.4).
+
 100 commits in the 2,000 paragraphs take 15 MB instead of 213 MB. The first keystroke pays 0.05 ms for starting the
 thread, also after switching to another long box (commit there 20.4 -> 2.3 ms) or after an update from another device
 (30.8 -> 3.5 ms): what was kept for the old text is freed on a thread as well. A commit before the thread is done waits
@@ -139,21 +141,36 @@ Found on the way and fixed: Yrs' `cleanup_formatting` made a document depend on 
 that had read a snapshot could show other paragraph attributes than one that had read the log. Snapshot format 8, so
 that older snapshots are not used.
 
+Updates from the logs (another device, opening without a snapshot) each encoded the document as a way back from an
+update that Yrs panics on, and read all of the text back. Now those of a text that follow each other are applied
+together and the text is read once after them, before anything else reads or replaces it. After a single one only the
+paragraphs it changed are read, named by Yrs' change event. The way back is kept with the document instead of made
+anew: its encoded state and the updates since, renewed when those exceed a quarter of the state plus 16 KB. A document
+has it from its snapshot or its first update from the logs on, until its page leaves memory. That is 0.8 MB beside the
+5.9 MB of the document of 2,000 formatted paragraphs, 0.6 beside 1.2 MB for the prose. Bad updates in between are
+skipped as before, at most 1 MB of updates waits, and conflicts are found per update as before.
+
+Medians of 5 interleaved rounds before M19-8 and now, in ms (`text_bench reads`); "removed" is a box of 100 short
+paragraphs out of which 3,000 lines were deleted over time, the next line in the same style or in bold:
+
+| Box | 1 update | 10 updates | 100 updates | first update after a snapshot | open without a snapshot |
+|---|---|---|---|---|---|
+| 20 formatted paragraphs | 0.06 -> 0.02 | 0.59 -> 0.05 | 6.0 -> 0.25 | 0.06 -> 0.02 | 5.2 -> 0.3 |
+| 2,000 formatted paragraphs | 5.4 -> 0.8 | 48 -> 3.0 | 473 -> 3.7 | 6.2 -> 0.9 | 404 -> 13 |
+| 500 x 1 KB prose | 1.0 -> 0.2 | 8.2 -> 0.5 | 82 -> 0.9 | 1.3 -> 0.2 | 83 -> 2.4 |
+| removed, same style | 0.30 -> 0.53 | 1.4 -> 0.6 | 12.4 -> 1.0 | 0.31 -> 0.69 | 730 -> 16 |
+| removed, bold | 0.60 -> 0.32 | 3.9 -> 0.4 | 36.6 -> 0.5 | 0.61 -> 0.52 | 1,657 -> 17 |
+
 Left:
-- An update read from a log (another device, opening without a snapshot) still encodes and reads the whole text: about 4
-  ms each for 2,000 paragraphs, as before.
 - Marks of removed lines stay in the document, about 3 per line, as they did already where the styles of the line and
-  the next one differ. After 3,000 lines removed from a box of 100 paragraphs (`text_bench removed`), before and after:
-  own commit 0.40 -> 0.20 ms, update from another device 0.29 -> 0.74 ms, opening without a snapshot 0.70 -> 1.79 s;
-  with a bold next line 2.5 -> 0.12 ms, 0.59 -> 0.51 ms, 1.48 -> 1.23 s. Yrs offers no way to delete a mark that is
-  safe: text typed behind it on another device at the same time would change its style. A paragraph end as one item with
-  its fields, instead of a character with marks, would leave none, but is a new folder format.
-- Concurrent edits can leave a paragraph without its attribute `p`. It then has default fields and a new random id each
-  time it is read, also before this change.
+  the next one differ. Yrs' change event goes through all of them, 0.3 ms after 3,000 removed lines. A single update is
+  slower than before only beyond about 1,000 removed lines (both 0.5 ms there). Yrs has no other way to say where an
+  update changed the text and in which style, and deleting marks is unsafe. A text format without them is M12-7.
+- Concurrent edits can leave a paragraph without its attribute `p`, also before this change (M12-7).
 
 ### M19-7 Dragging highlighter ink redraws the page
 
-Status: implemented 2026-12-23, first review fixed, second open.
+Status: implemented (2026-12-23), DX12 to be checked on the Windows laptop.
 
 With a PDF page (M18-2) or a picture (M18-4) in view, each move of a dragged selection with highlighter ink drew the
 whole page again, as the ink is multiplied over it: 2.06 ms instead of 0.45 ms per frame (p50, Intel iGPU). M19-1 cut

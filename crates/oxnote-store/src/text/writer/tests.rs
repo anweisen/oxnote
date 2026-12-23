@@ -8,6 +8,7 @@ use oxnote_core::{Block, NodeId, NotebookId, PageId, Paragraph, Point, SectionId
 use uuid::Uuid;
 
 use super::*;
+use crate::text::reading::tests::{GARBAGE, half_an_update};
 use crate::text::tests::{Counts, counted};
 use crate::{FileStat, MemoryStorage, Op, Storage, Store};
 
@@ -18,10 +19,10 @@ const BLOCKS: [BlockId; 3] = [
   BlockId(Uuid::from_u128(13)),
 ];
 
-struct Rng(u64);
+pub(in crate::text) struct Rng(pub(in crate::text) u64);
 
 impl Rng {
-  fn below(&mut self, n: usize) -> usize {
+  pub(in crate::text) fn below(&mut self, n: usize) -> usize {
     self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = self.0;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -29,9 +30,21 @@ impl Rng {
     ((z ^ (z >> 31)) % n as u64) as usize
   }
 
-  fn one_in(&mut self, n: usize) -> bool {
+  pub(in crate::text) fn one_in(&mut self, n: usize) -> bool {
     self.below(n) == 0
   }
+}
+
+/// Runs `f` with that many seeds, or as many as `OXNOTE_TEXT_ROUNDS` says.
+pub(in crate::text) fn on_threads(rounds: u64, f: impl Fn(u64) + Sync) {
+  let given = std::env::var("OXNOTE_TEXT_ROUNDS").ok().and_then(|n| n.parse().ok());
+  let rounds = given.unwrap_or(rounds);
+  std::thread::scope(|s| {
+    for t in 0..4 {
+      let f = &f;
+      s.spawn(move || (0..rounds / 4).for_each(|n| f(n * 4 + t)));
+    }
+  });
 }
 
 /// A folder whose next append can fail, with this many percent of it written.
@@ -81,7 +94,7 @@ fn device(n: u128) -> Uuid {
   Uuid::from_u128(0xd0 + n)
 }
 
-fn paragraph(runs: Vec<TextRun>) -> TextItem {
+pub(in crate::text) fn paragraph(runs: Vec<TextRun>) -> TextItem {
   TextItem::Paragraph(Paragraph {
     id: NodeId::new(),
     runs,
@@ -118,13 +131,13 @@ fn run(r: &mut Rng) -> TextRun {
   run
 }
 
-fn text(r: &mut Rng, paragraphs: usize) -> TextContent {
+pub(in crate::text) fn text(r: &mut Rng, paragraphs: usize) -> TextContent {
   let items = (0..paragraphs).map(|_| paragraph((0..r.below(4)).map(|_| run(r)).collect()));
   TextContent { items: items.collect() }
 }
 
 /// What one commit of a text box can do, in one to three places.
-fn edited(r: &mut Rng, text: &TextContent) -> TextContent {
+pub(in crate::text) fn edited(r: &mut Rng, text: &TextContent) -> TextContent {
   let mut items = text.items.clone();
   for _ in 0..1 + r.below(3) {
     let at = r.below(items.len() + 1);
@@ -212,7 +225,7 @@ fn new_notes(r: &mut Rng) -> Notes {
 type Texts = Vec<(BlockId, TextContent, Option<(u32, Vec<u8>)>)>;
 
 /// Ids of paragraphs in an encoded document.
-fn attribute_ids(state: &[u8]) -> HashSet<&[u8]> {
+pub(in crate::text) fn attribute_ids(state: &[u8]) -> HashSet<&[u8]> {
   let key = b"\"id\":\"";
   let starts = state.windows(key.len()).enumerate().filter(|(_, w)| w == key);
   starts
@@ -340,7 +353,7 @@ fn round(seed: u64, steps: usize) {
     if r.one_in(4) {
       id = BLOCKS[r.below(3)];
     }
-    match r.below(17) {
+    match r.below(18) {
       0 => {
         edit_block(r, &mut b, id, false);
         if r.one_in(2) {
@@ -382,6 +395,10 @@ fn round(seed: u64, steps: usize) {
       }
       // what comes next may be about another block, or change this one
       8 => a.prepare_text_update(id),
+      9 => {
+        let update = GARBAGE[r.below(GARBAGE.len())].to_vec();
+        a.apply(vec![Op::TextUpdate { block: id, update }], 0).unwrap();
+      }
       _ => edit_block(r, &mut a, id, true),
     }
     check(&texts(&mut a), &replayed(&a), &format!("seed {seed}, step {step}"));
@@ -396,14 +413,147 @@ fn round(seed: u64, steps: usize) {
 
 #[test]
 fn edits_with_a_kept_writer_are_what_the_log_says() {
-  let rounds = std::env::var("OXNOTE_TEXT_ROUNDS")
-    .ok()
-    .and_then(|n| n.parse::<u64>().ok());
-  std::thread::scope(|s| {
-    for t in 0..4 {
-      s.spawn(move || (0..rounds.unwrap_or(24) / 4).for_each(|n| round(n * 4 + t, 40)));
+  on_threads(24, |seed| round(seed, 40));
+}
+
+/// Two devices that edit at the same time, with updates in between that do not apply or only in part.
+fn history(r: &mut Rng, steps: usize) -> MemoryStorage {
+  let mut a = new_notes(r);
+  let folder = a.storage().clone();
+  let mut b = Store::open(folder, device(1)).unwrap().with_cache(MemoryStorage::new());
+  for _ in 0..steps {
+    let (from, to) = if r.one_in(3) {
+      (&mut b, &mut a)
+    } else {
+      (&mut a, &mut b)
+    };
+    let id = BLOCKS[r.below(6).min(2)];
+    let op = match r.below(20) {
+      0 => {
+        send(from, to);
+        continue;
+      }
+      1..=3 => {
+        let update = match r.below(4) {
+          0 => half_an_update(20 + r.below(100) as u8),
+          _ => GARBAGE[r.below(GARBAGE.len())].to_vec(),
+        };
+        Some(Op::TextUpdate { block: id, update })
+      }
+      4 => Some(Op::UpdateBlock {
+        id,
+        position: Some(Point::new(r.below(9) as f32, 0.0)),
+        size: None,
+        anchor: None,
+        pos: None,
+        content: r.one_in(3).then(|| BlockContent::Text(text(r, 5))),
+      }),
+      5 => {
+        let mut block = Block::new(Point::new(0.0, 0.0), BlockContent::Text(text(r, 5)));
+        block.id = id;
+        let page = PAGES[r.below(2)];
+        let pos = "a".into();
+        Some(Op::CreateBlock { page, pos, block })
+      }
+      6 if r.one_in(8) => Some(Op::DeleteBlock { id }),
+      _ => from.block(id).unwrap().and_then(|b| {
+        let BlockContent::Text(old) = b.block.content else {
+          panic!("not a text");
+        };
+        from.text_update(id, &edited(r, &old)).unwrap()
+      }),
+    };
+    from.apply(op.into_iter().collect(), 0).unwrap();
+  }
+  send(&a, &mut b);
+  b.storage().files.clone()
+}
+
+/// The log lines of all devices in the order in which they apply, with their paths.
+fn lines(log: &MemoryStorage) -> Vec<(String, Vec<u8>)> {
+  let mut out = Vec::new();
+  for (path, data) in log.files().iter().filter(|(p, _)| p.starts_with("log/")) {
+    for line in data.split_inclusive(|b| *b == b'\n') {
+      let op: crate::Envelope = serde_json::from_slice(line).unwrap();
+      out.push(((op.clock, path.clone(), op.seq), line.to_vec()));
+    }
+  }
+  out.sort();
+  out.into_iter().map(|((_, path, _), line)| (path, line)).collect()
+}
+
+/// Runs of updates are read once, but nothing between them may see a text without them.
+#[test]
+fn a_log_gives_the_same_op_by_op_and_at_once() {
+  on_threads(100, |seed| {
+    let r = &mut Rng(seed);
+    let log = history(r, 60);
+    let lines = lines(&log);
+    let empty = || {
+      let mut files = MemoryStorage::new();
+      for (path, data) in log.files().iter().filter(|(p, _)| !p.starts_with("log/")) {
+        files.put(path, data.clone());
+      }
+      let folder = Folder { files, fail: None };
+      Store::open(folder, device(9)).unwrap().with_cache(MemoryStorage::new())
+    };
+    let feed = |store: &mut Notes, lines: &[(String, Vec<u8>)]| {
+      for (path, line) in lines {
+        store.storage_mut().files.append(path, line).unwrap();
+      }
+      assert_eq!(store.refresh().unwrap(), lines.len());
+    };
+    let (mut one, mut runs, mut all) = (empty(), empty(), empty());
+    let mut rest = &lines[..];
+    while !rest.is_empty() {
+      let (now, later) = rest.split_at((1 + r.below(12)).min(rest.len()));
+      now.iter().for_each(|line| feed(&mut one, std::slice::from_ref(line)));
+      feed(&mut runs, now);
+      let at = format!("seed {seed}, {} ops left", later.len());
+      check(&texts(&mut runs), &texts(&mut one), &at);
+      if r.one_in(6) {
+        runs.set_page_cache_limit(1);
+        runs.set_page_cache_limit(usize::MAX);
+      }
+      rest = later;
+    }
+    feed(&mut all, &lines);
+    let opened = Folder {
+      files: log.clone(),
+      fail: None,
+    };
+    let mut opened = Store::open(opened, device(9)).unwrap().with_cache(MemoryStorage::new());
+    let (texts_of_one, status) = (texts(&mut one), one.sync_status());
+    for (store, how) in [(&mut runs, "in runs"), (&mut all, "at once"), (&mut opened, "opened")] {
+      check(&texts(store), &texts_of_one, &format!("seed {seed}, {how}"));
+      let now = store.sync_status();
+      assert_eq!(now.conflict_count, status.conflict_count, "seed {seed}, {how}");
+      assert_eq!(now.conflicts, status.conflicts, "seed {seed}, {how}");
     }
   });
+}
+
+/// Opening and refreshing read a text once for all updates that follow each other.
+#[test]
+fn a_run_of_updates_in_the_log_is_read_once() {
+  let r = &mut Rng(3);
+  let mut store = new_notes(r);
+  let folder = store.storage().clone();
+  let mut other = Store::open(folder, device(1)).unwrap().with_cache(MemoryStorage::new());
+  let work = |c: Counts| (c.encoded, c.read);
+  let mut type_and_send = |n: usize, other: &mut Notes| {
+    for i in 0..n {
+      append(&mut store, BLOCKS[i % 2], "x");
+    }
+    work(counted(|| send(&store, other)).1)
+  };
+  assert_eq!(type_and_send(100, &mut other), (2, 2));
+  assert_eq!(type_and_send(20, &mut other), (0, 2));
+  // one update: only the paragraph it changes
+  assert_eq!(type_and_send(1, &mut other), (0, 0));
+  let folder = other.storage().clone();
+  let opened = counted(|| Store::open(folder, device(9)).unwrap()).1;
+  assert_eq!(work(opened), (2, 2));
 }
 
 /// The same updates give the same document, whether they came one by one or as a saved document in between.

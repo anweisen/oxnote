@@ -14,7 +14,7 @@
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,8 +27,10 @@ use yrs::{Any, ClientID, Doc, Options, Out, ReadTxn, StateVector, Text, TextRef,
 
 use crate::state::BlockState;
 
+mod reading;
 mod writer;
 
+use reading::Journal;
 use writer::TextWriter;
 pub(crate) use writer::WriterSlot;
 
@@ -262,13 +264,16 @@ pub struct TextDoc {
   /// Replaced with every change: documents with the same version hold the same.
   version: u64,
   generation: u32,
-  waiting: Option<Waiting>,
+  /// `None` for a document made here until an update from the logs needs it.
+  journal: Option<Journal>,
+  /// Whether the block shows the text as [`TextDoc::content`] gives it, not as it was before its first update.
+  as_read: bool,
 }
 
-/// While updates that others build on are missing, Yrs does not read back what it encodes, so the document is kept as
-/// its last complete state and the updates since then.
+/// An encoded document. While updates others build on are missing, Yrs does not read back what it encodes, so this is
+/// the last complete state and the updates since then.
 #[derive(Clone)]
-struct Waiting {
+struct Saved {
   state: Vec<u8>,
   updates: Vec<Vec<u8>>,
 }
@@ -293,7 +298,8 @@ impl TextDoc {
       doc,
       version: new_version(),
       generation,
-      waiting: None,
+      journal: None,
+      as_read: false,
     })
   }
 
@@ -302,28 +308,46 @@ impl TextDoc {
     read(&text, &self.doc.transact())
   }
 
-  fn saved(&self) -> Waiting {
-    self.waiting.clone().unwrap_or_else(|| {
-      #[cfg(test)]
-      tests::count(|c| c.encoded += 1);
-      Waiting {
-        state: self.doc.transact().encode_state_as_update_v1(&StateVector::default()),
-        updates: Vec::new(),
-      }
-    })
+  fn saved(&self) -> Saved {
+    let journal = self.journal.as_ref().and_then(Journal::to_saved);
+    journal.unwrap_or_else(|| self.to_saved())
   }
 
-  fn load(saved: Waiting, generation: u32, doc: Doc) -> Option<Self> {
+  /// [`TextDoc::saved`] of a document that misses nothing.
+  fn to_saved(&self) -> Saved {
+    Saved {
+      state: self.encode(),
+      updates: Vec::new(),
+    }
+  }
+
+  fn encode(&self) -> Vec<u8> {
+    #[cfg(test)]
+    tests::count(|c| c.encoded += 1);
+    self.doc.transact().encode_state_as_update_v1(&StateVector::default())
+  }
+
+  fn is_missing_updates(&self) -> bool {
+    self.journal.as_ref().is_some_and(Journal::is_missing)
+  }
+
+  /// Whether the block shows what the saved document holds.
+  fn shows_text(&self) -> bool {
+    self.as_read && !self.journal.as_ref().is_some_and(Journal::is_torn)
+  }
+
+  fn load(saved: Saved, generation: u32, doc: Doc) -> Option<Self> {
     doc.get_or_insert_text(TEXT);
     for update in std::iter::once(&saved.state).chain(&saved.updates) {
       doc.transact_mut().apply_update(Update::decode_v1(update).ok()?).ok()?;
     }
-    let waiting = doc.transact().has_missing_updates().then_some(saved);
+    let missing = doc.transact().has_missing_updates();
     Some(Self {
       doc,
       version: new_version(),
       generation,
-      waiting,
+      journal: Some(Journal::new(saved, missing)),
+      as_read: true,
     })
   }
 }
@@ -337,6 +361,7 @@ impl Clone for TextDoc {
     let mut copy =
       Self::load(self.saved(), self.generation, new_doc(random_client())).expect("a document decodes its own state");
     copy.version = self.version;
+    copy.as_read = self.shows_text();
     copy
   }
 }
@@ -529,47 +554,6 @@ impl TextDocs {
     }
   }
 
-  /// Applies a Yrs update to `block` whose content is `content`; returns the merged content, or `None` if the block
-  /// cannot merge or the update does not decode.
-  pub fn apply(&mut self, block: BlockId, content: &TextContent, update: &[u8]) -> Option<TextContent> {
-    let generation = *self.generations.entry(block).or_default();
-    let doc = match self.docs.entry(block) {
-      std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-      std::collections::hash_map::Entry::Vacant(e) => e.insert(Arc::new(TextDoc::base(block, generation, content)?)),
-    };
-    let doc = Arc::make_mut(doc);
-    doc.version = new_version();
-    // yrs panics on some malformed updates (found by the garbage test); a log line from another device must not take
-    // the app down, and a half-applied update must not stay. wasm32 cannot catch panics: there it aborts.
-    let was_waiting = doc.waiting.take();
-    let missed = was_waiting.is_some();
-    let mut before = was_waiting.unwrap_or_else(|| doc.saved());
-    let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let update = Update::decode_v1(update).ok()?;
-      let mut txn = doc.doc.transact_mut();
-      txn.apply_update(update).ok()?;
-      Some(txn.has_missing_updates())
-    }));
-    match applied {
-      Ok(Some(missing)) => {
-        doc.waiting = missing.then(|| {
-          before.updates.push(update.to_vec());
-          before
-        });
-        Some(doc.content())
-      }
-      Ok(None) => {
-        doc.waiting = missed.then_some(before);
-        None
-      }
-      Err(_) => {
-        let generation = doc.generation;
-        *doc = TextDoc::load(before, generation, new_doc(random_client()))?;
-        None
-      }
-    }
-  }
-
   /// The update that turns `block`'s text (now `old`) into `new`, written as `client`; `None` if either content
   /// cannot merge (the caller replaces the content as a whole then) or nothing changed.
   pub fn update(&self, block: BlockId, old: &TextContent, new: &TextContent, client: u64) -> Option<Vec<u8>> {
@@ -604,7 +588,7 @@ impl TextDocs {
         Some(d) => d.doc.transact().state_vector(),
         None => TextDoc::base(block, current, now)?.doc.transact().state_vector(),
       };
-      let complete = Waiting {
+      let complete = Saved {
         state: saved.state,
         updates: Vec::new(),
       };
@@ -637,16 +621,21 @@ impl TextDocs {
   pub fn to_saved(&self) -> SavedTextDocs {
     let mut docs = BTreeMap::new();
     let mut waiting = BTreeMap::new();
+    let mut unread = BTreeSet::new();
     for (b, d) in &self.docs {
       let saved = d.saved();
       docs.insert(*b, crate::points::base64(&saved.state));
       if !saved.updates.is_empty() {
         waiting.insert(*b, saved.updates.iter().map(|u| crate::points::base64(u)).collect());
       }
+      if !d.shows_text() {
+        unread.insert(*b);
+      }
     }
     SavedTextDocs {
       docs,
       waiting,
+      unread,
       generations: self.generations.iter().map(|(b, g)| (*b, *g)).collect(),
     }
   }
@@ -658,11 +647,13 @@ impl TextDocs {
       .filter_map(|(b, s)| {
         let g = saved.generations.get(&b).copied().unwrap_or(0);
         let updates = saved.waiting.get(&b).into_iter().flatten();
-        let doc = Waiting {
+        let doc = Saved {
           state: crate::points::unbase64(&s)?,
           updates: updates.map(|u| crate::points::unbase64(u)).collect::<Option<_>>()?,
         };
-        Some((b, Arc::new(TextDoc::load(doc, g, new_doc(random_client()))?)))
+        let mut doc = TextDoc::load(doc, g, new_doc(random_client()))?;
+        doc.as_read = !saved.unread.contains(&b);
+        Some((b, Arc::new(doc)))
       })
       .collect();
     Self {
@@ -680,6 +671,9 @@ pub struct SavedTextDocs {
   /// Updates after the state in `docs`, of documents that miss an update between them.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   waiting: BTreeMap<BlockId, Vec<String>>,
+  /// Blocks that do not show the text of their document yet, as none or only a part of an update applied.
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  unread: BTreeSet<BlockId>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   generations: BTreeMap<BlockId, u32>,
 }

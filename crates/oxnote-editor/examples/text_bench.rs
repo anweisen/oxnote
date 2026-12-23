@@ -12,6 +12,8 @@
 //! key and commit after switching to another long box or after an update from another device.
 //!
 //! `text_bench removed [n]` measures instead a box out of which `n` (3,000) lines were deleted over time.
+//! `text_bench reads [n]` measures what another device takes for 1, 10 and 100 commits, the first after opening from
+//! a snapshot, and for opening without one, for all of these boxes.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -393,6 +395,89 @@ fn bench_after_remote(name: &str, content: TextContent) {
   print_keys("remote", name, &times[1..]);
 }
 
+fn put_in_and_delete(store: &mut Store<MemoryStorage>, block: BlockId, content: &TextContent, lines: usize) {
+  for i in 0..lines {
+    let mut with = content.clone();
+    let line = Paragraph {
+      id: NodeId::new(),
+      runs: vec![TextRun::plain(format!("line {i}"))],
+      ..Default::default()
+    };
+    with.items.insert(50, TextItem::Paragraph(line));
+    for text in [&with, content] {
+      let op = store.text_update(block, text).unwrap().expect("change");
+      store.apply(vec![op], 1).unwrap();
+    }
+  }
+}
+
+/// What another device takes to read a box that had `removed` lines put in and deleted.
+fn bench_reads(name: &str, mut content: TextContent, removed: usize) {
+  let paragraphs = content.items.len();
+  let (nb, _, block) = make_notebook(content.clone());
+  let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(1)).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  put_in_and_delete(&mut store, block, &content, removed);
+  let reader = Uuid::from_u128(2);
+  let mut step = 0;
+  let mut write = |store: &mut Store<MemoryStorage>, n: usize| {
+    for _ in 0..n {
+      if let TextItem::Paragraph(p) = &mut content.items[edit_para_index(step, paragraphs)]
+        && let Some(run) = p.runs.last_mut()
+      {
+        run.text.push('x');
+      }
+      step += 1;
+      let op = store.text_update(block, &content).unwrap().expect("change");
+      store.apply(vec![op], 1).unwrap();
+    }
+  };
+  let refresh = |other: &mut Store<MemoryStorage>, store: &Store<MemoryStorage>, n: usize| {
+    *other.storage_mut() = store.storage().clone();
+    let t0 = Instant::now();
+    assert_eq!(other.refresh().unwrap(), n);
+    t0.elapsed()
+  };
+  write(&mut store, 100);
+  let opens: Vec<_> = (0..if removed > 0 { 3 } else { 9 })
+    .map(|_| {
+      let folder = store.storage().clone();
+      let t0 = Instant::now();
+      let _opened = Store::open(folder, reader).unwrap();
+      t0.elapsed()
+    })
+    .collect();
+  let mut other = Store::open_with_cache(store.storage().clone(), MemoryStorage::new(), reader).unwrap();
+  other.write_snapshot().unwrap();
+  let firsts: Vec<_> = (0..9)
+    .map(|_| {
+      let cache = other.cache().unwrap().clone();
+      let mut opened = Store::open_with_cache(store.storage().clone(), cache, reader).unwrap();
+      assert!(opened.load_block(block).unwrap().is_some());
+      write(&mut store, 1);
+      let took = refresh(&mut opened, &store, 1);
+      refresh(&mut other, &store, 1);
+      other.write_snapshot().unwrap();
+      took
+    })
+    .collect();
+  let [one, ten, hundred] = [(1, 60), (10, 20), (100, 7)].map(|(n, times)| {
+    let took: Vec<_> = (0..times)
+      .map(|_| {
+        write(&mut store, n);
+        refresh(&mut other, &store, n)
+      })
+      .collect();
+    stats(&took).0
+  });
+  assert_eq!(other.notebook(), store.notebook());
+  println!(
+    "reads  {name:<18} first={:7.3}ms | one={one:7.3}ms | ten={ten:7.3}ms | hundred={hundred:8.3}ms | open={:9.2}ms",
+    stats(&firsts).0,
+    stats(&opens).0,
+  );
+}
+
 /// Lines put in and deleted again leave marks in the document: what a commit, an update from another device and opening
 /// without a cache take after `lines` of them.
 fn bench_removed(name: &str, lines: usize, next_bold: bool) {
@@ -409,17 +494,7 @@ fn bench_removed(name: &str, lines: usize, next_bold: bool) {
     store.apply(vec![op], 1).unwrap();
     t0.elapsed()
   };
-  for i in 0..lines {
-    let mut with = content.clone();
-    let line = Paragraph {
-      id: NodeId::new(),
-      runs: vec![TextRun::plain(format!("line {i}"))],
-      ..Default::default()
-    };
-    with.items.insert(50, TextItem::Paragraph(line));
-    edit(&mut store, &with);
-    edit(&mut store, &content);
-  }
+  put_in_and_delete(&mut store, block, &content, lines);
   let t0 = Instant::now();
   let mut other = Store::open(store.storage().clone(), Uuid::from_u128(2)).unwrap();
   let open = t0.elapsed();
@@ -444,11 +519,27 @@ fn bench_removed(name: &str, lines: usize, next_bold: bool) {
 
 fn main() {
   let mut args = std::env::args().skip(1);
-  if args.next().as_deref() == Some("removed") {
-    let lines = args.next().map_or(3000, |n| n.parse().expect("a number of lines"));
-    bench_removed("same_style", lines, false);
-    bench_removed("bold_next", lines, true);
-    return;
+  let what = args.next();
+  let lines = args.next().map_or(3000, |n| n.parse().expect("a number of lines"));
+  match what.as_deref() {
+    Some("removed") => {
+      bench_removed("same_style", lines, false);
+      bench_removed("bold_next", lines, true);
+      return;
+    }
+    Some("reads") => {
+      bench_reads("small", formatted_paragraphs(20), 0);
+      bench_reads("long_fmt", formatted_paragraphs(2000), 0);
+      bench_reads("long_prose", prose_paragraphs(500, 1024), 0);
+      let mut lines_of = prose_paragraphs(100, 80);
+      bench_reads("removed_same_style", lines_of.clone(), lines);
+      if let TextItem::Paragraph(p) = &mut lines_of.items[50] {
+        p.runs[0].style.bold = true;
+      }
+      bench_reads("removed_bold_next", lines_of, lines);
+      return;
+    }
+    _ => {}
   }
   let small = formatted_paragraphs(20);
   let long_fmt = formatted_paragraphs(2000);

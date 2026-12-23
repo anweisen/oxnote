@@ -33,7 +33,7 @@ pub const FOLDER_FORMAT: u32 = 2;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
-/// of a shared device id, M12; 7: text bases, M12-5).
+/// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8).
 pub const SNAPSHOT_FORMAT: u32 = 8;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -1832,6 +1832,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     self.pages.since_spill = 0;
     let limit = COLD_SPILL_BYTES.min(self.pages.budget.saturating_mul(2));
+    if self.cached_page_bytes() + self.state.unread_bytes() > limit {
+      self.state.read_texts();
+    }
     if self.cached_page_bytes() > limit {
       self.evict_to(self.pages.budget);
     }
@@ -2304,6 +2307,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.apply_one(op)?;
       self.maybe_spill();
     }
+    self.state.read_texts();
     self.note_cut_copies();
     Ok(true)
   }
@@ -2524,6 +2528,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Applies ops in order. `spill`: pages may move out of memory between ops (not for local edits, whose pages the
   /// caller still reads). A broken cache file replays everything from the logs, which includes these ops.
   fn apply_sorted(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
+    let result = self.apply_each(ops, spill);
+    self.state.read_texts();
+    result
+  }
+
+  fn apply_each(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
     for op in ops {
       match self.apply_one(op) {
         Ok(()) => {}

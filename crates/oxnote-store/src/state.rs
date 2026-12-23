@@ -265,18 +265,34 @@ impl PageData {
     Some(r)
   }
 
-  /// Applies `Op::TextUpdate`; see [`TextDocs::apply_own`] for what `writer` just wrote.
-  fn update_text(&mut self, id: BlockId, update: &[u8], writer: &mut WriterSlot) {
-    let Some(mut b) = self.blocks.remove(&id) else { return };
+  /// Applies an `Op::TextUpdate` that `writer` just wrote; false if it did not (see [`TextDocs::apply_own`]).
+  fn update_own_text(&mut self, id: BlockId, update: &[u8], writer: &mut WriterSlot) -> bool {
+    self.edit_text(id, |texts, b| texts.apply_own(writer, b, update))
+  }
+
+  /// Applies the updates of `Op::TextUpdate`s that follow each other.
+  fn update_text(&mut self, id: BlockId, updates: &[Vec<u8>]) {
+    self.edit_text(id, |texts, b| {
+      if let BlockContent::Text(text) = &b.block.content
+        && let Some(reading) = texts.apply_all(id, text, updates)
+        && let BlockContent::Text(text) = &mut Arc::make_mut(b).block.content
+      {
+        reading.put(text);
+      }
+      true
+    });
+  }
+
+  /// False if there is no such block, or as `f` says.
+  fn edit_text(&mut self, id: BlockId, f: impl FnOnce(&mut TextDocs, &mut Arc<BlockState>) -> bool) -> bool {
+    let Some(mut b) = self.blocks.remove(&id) else {
+      return false;
+    };
     self.sub_stats(&b);
-    if !self.texts.apply_own(writer, &mut b, update)
-      && let BlockContent::Text(t) = &b.block.content
-      && let Some(merged) = self.texts.apply(id, t, update)
-    {
-      Arc::make_mut(&mut b).block.content = BlockContent::Text(merged);
-    }
+    let done = f(&mut self.texts, &mut b);
     self.add_stats(&b);
     self.blocks.insert(id, b);
+    done
   }
 
   /// Updates block metadata without rescanning its content (e.g. moving a block or reflowing PDF pages).
@@ -359,7 +375,14 @@ pub struct State {
   block_pages: HashMap<BlockId, PageId>,
   /// For the next edit of the text block edited last.
   writer: WriterSlot,
+  /// Updates of text blocks on loaded pages that are not applied yet, in order: see [`State::read_texts`].
+  unread: HashMap<BlockId, Vec<Vec<u8>>>,
+  /// Bytes in `unread`.
+  unread_bytes: usize,
 }
+
+/// Bytes of text updates that wait to be applied at most.
+const UNREAD_BYTES: usize = 1 << 20;
 
 /// What an operation did to a block: its page before and after (`None`: did not exist, or was deleted).
 #[derive(Clone, Copy, Debug, Default)]
@@ -505,9 +528,45 @@ impl State {
     docs.rebase(block, content, base, typed)
   }
 
-  /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks).
+  /// Applies the text updates that [`State::apply`] put off.
+  pub(crate) fn read_texts(&mut self) {
+    for (block, updates) in std::mem::take(&mut self.unread) {
+      self.read_text(block, &updates);
+    }
+    self.unread_bytes = 0;
+  }
+
+  pub(crate) fn unread_bytes(&self) -> usize {
+    self.unread_bytes
+  }
+
+  fn read_text(&mut self, block: BlockId, updates: &[Vec<u8>]) {
+    let Some(page) = self.block_page(block) else { return };
+    if let Some(data) = self.pages.get_mut(&page) {
+      data.update_text(block, updates);
+    }
+    self.sync_stats(page);
+  }
+
+  /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks). A text update
+  /// can be put off, as the next one of the same block costs little more than itself: [`State::read_texts`] before
+  /// anything but another operation looks at the text or moves its page out of memory.
   pub(crate) fn apply(&mut self, op: Op) -> Touched {
     let mut touched = Touched::default();
+    let other_text = match &op {
+      Op::CreateBlock { block, .. } => Some(block.id),
+      Op::UpdateBlock {
+        id, content: Some(_), ..
+      }
+      | Op::DeleteBlock { id } => Some(*id),
+      _ => None,
+    };
+    if let Some(block) = other_text
+      && let Some(updates) = self.unread.remove(&block)
+    {
+      self.unread_bytes -= updates.iter().map(Vec::len).sum::<usize>();
+      self.read_text(block, &updates);
+    }
     match op {
       Op::SetNotebook { name, color } => {
         if let Some(name) = name {
@@ -792,10 +851,18 @@ impl State {
           before: Some(page),
           after: Some(page),
         };
-        if let Some(data) = self.pages.get_mut(&page) {
-          data.update_text(block, &update, &mut self.writer);
+        if !self.unread.contains_key(&block)
+          && let Some(data) = self.pages.get_mut(&page)
+          && data.update_own_text(block, &update, &mut self.writer)
+        {
+          self.sync_stats(page);
+        } else {
+          self.unread_bytes += update.len();
+          self.unread.entry(block).or_default().push(update);
+          if self.unread_bytes > UNREAD_BYTES {
+            self.read_texts();
+          }
         }
-        self.sync_stats(page);
       }
       Op::AddAsset { asset } => {
         self.meta.assets.insert(asset.id, asset);
