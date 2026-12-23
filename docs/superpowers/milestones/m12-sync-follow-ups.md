@@ -168,10 +168,13 @@ update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full t
 
 Status: in progress (from the re-review of M12-7, 2026-12-23).
 
-- **Yrs can stay behind after updates out of order.** Plain Yrs documents that took the same updates of one client in a
-  random order miss text in 96 of 20,000 cases, although all updates are there; applying all of them again puts it
-  right. In oxnote that takes segments of one log that arrive in the wrong order. The random store tests did not run
-  into it, and a reopened notebook reads the logs in order. Older than M12-7.
+- **Yrs can stay behind after updates out of order**: done 2026-12-23. Of 20,000 random histories of plain Yrs documents
+  8 to 909 miss text, depending on their size, none if each client's updates come in order. Cause: of a chain of blocks
+  that wait for each other, Yrs only notes what the last one waits for, so it does not try again when the one that was
+  missing comes (0.28.2, the latest release). A notebook with all its segments never showed this, live or reopened, as
+  the logs are applied in the order in which they were written. While a segment was missing, an open text box or a log
+  with text that a box brought along could show less than is there; nothing was lost. What waits is now applied again
+  while something is missing.
 - **An update that Yrs applies only in part** (damaged bytes that still decode): done 2026-12-23. It stayed in the
   document half applied, and typing could then double the own paragraph. The document now goes back to what it was
   before it, as for one that panics; sound updates cost nothing for it.

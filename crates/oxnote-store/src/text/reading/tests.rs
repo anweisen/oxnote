@@ -5,6 +5,7 @@ use uuid::Uuid;
 use yrs::{Doc, GetString, StateVector, Text};
 
 use super::*;
+use crate::text::BaseText;
 use crate::text::testing::{Rng, on_threads};
 use crate::text::tests::counted;
 use crate::text::writer::tests::{edited, paragraph, text};
@@ -16,6 +17,21 @@ struct OneByOne {
   doc: Doc,
   waiting: Option<Saved>,
   shown: TextContent,
+}
+
+/// Applies `updates` until they change nothing any more, as Yrs can leave some waiting. Whether one is missing.
+fn again<'a>(doc: &Doc, updates: impl Iterator<Item = &'a [u8]> + Clone) -> bool {
+  loop {
+    let mut txn = doc.transact_mut();
+    if txn.has_missing_updates() {
+      for update in updates.clone() {
+        txn.apply_update(Update::decode_v1(update).unwrap()).unwrap();
+      }
+    }
+    if txn.insert_set().is_empty() && txn.delete_set().is_empty() {
+      return txn.has_missing_updates();
+    }
+  }
 }
 
 impl OneByOne {
@@ -37,10 +53,10 @@ impl OneByOne {
   fn apply(&mut self, update: &[u8]) {
     let mut before = self.saved();
     let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let update = Update::decode_v1(update).ok()?;
-      let mut txn = self.doc.transact_mut();
-      txn.apply_update(update).ok()?;
-      Some(txn.has_missing_updates())
+      let decoded = Update::decode_v1(update).ok()?;
+      self.doc.transact_mut().apply_update(decoded).ok()?;
+      let waiting = before.updates.iter().map(Vec::as_slice).chain([update]);
+      Some(again(&self.doc, waiting))
     }));
     match applied {
       Ok(Some(missing)) => {
@@ -63,7 +79,8 @@ impl OneByOne {
       let update = Update::decode_v1(update).unwrap();
       self.doc.transact_mut().apply_update(update).unwrap();
     }
-    self.waiting = self.doc.transact().has_missing_updates().then_some(saved);
+    let missing = again(&self.doc, saved.updates.iter().map(Vec::as_slice));
+    self.waiting = missing.then_some(saved);
   }
 }
 
@@ -368,4 +385,117 @@ fn an_update_that_panics_half_way_leaves_nothing() {
     check(&docs, &shown, &one, "after a panic");
   }
   assert!(!shown.plain_text().contains("bad"));
+}
+
+/// Of updates that wait for each other Yrs forgets what one of them waits for, and leaves all of them out for good:
+/// here the fourth waits for the third, and that for the second.
+#[test]
+fn updates_that_wait_for_each_other_are_not_left_out() {
+  let write = |doc: &Doc, at: u32, typed: &str| {
+    let text = doc.get_or_insert_text(TEXT);
+    let mut txn = doc.transact_mut();
+    text.insert(&mut txn, at, typed);
+    txn.encode_update_v1()
+  };
+  let (a, b) = (new_doc(10), new_doc(11));
+  let first = write(&a, 0, "ri");
+  let second = write(&a, 1, "uq");
+  for update in [&first, &second] {
+    b.transact_mut()
+      .apply_update(Update::decode_v1(update).unwrap())
+      .unwrap();
+  }
+  let third = write(&b, 1, "lif");
+  a.transact_mut()
+    .apply_update(Update::decode_v1(&third).unwrap())
+    .unwrap();
+  let fourth = write(&a, 3, "gfr");
+  let updates = [fourth, third, first, second];
+  let start = TextContent { items: Vec::new() };
+  for at_once in 1..5 {
+    let (mut docs, mut shown) = (TextDocs::default(), start.clone());
+    for now in updates.chunks(at_once) {
+      docs.apply_all(BLOCK, &shown, now).unwrap().put(&mut shown);
+    }
+    assert_eq!(shown.plain_text(), "rligfrfuqi", "{at_once} at once");
+    assert!(!docs.docs[&BLOCK].is_missing_updates());
+  }
+}
+
+/// A document shows what one shows that is opened again from the same updates in the order of the logs, whatever order
+/// they came in, also while some are missing.
+#[test]
+fn updates_in_any_order_give_what_the_logs_give() {
+  let behind = std::sync::atomic::AtomicUsize::new(0);
+  on_threads(400, |seed| {
+    let r = &mut Rng(seed);
+    let n = 1 + r.below(4);
+    let start = text(r, n);
+    let updates = history(r, &start, 24, true);
+    let open = |there: &[bool]| {
+      let there: Vec<_> = updates
+        .iter()
+        .zip(there)
+        .filter(|u| *u.1)
+        .map(|u| u.0.clone())
+        .collect();
+      let (mut docs, mut shown) = (TextDocs::default(), start.clone());
+      if let Some(reading) = docs.apply_all(BLOCK, &shown, &there) {
+        reading.put(&mut shown);
+      }
+      let missing = docs.docs.get(&BLOCK).is_some_and(|d| d.is_missing_updates());
+      (shown, missing)
+    };
+    let mut order: Vec<usize> = (0..updates.len()).collect();
+    for i in (1..order.len()).rev() {
+      order.swap(i, r.below(i + 1));
+    }
+    let mut there = vec![false; updates.len()];
+    let (mut docs, mut shown) = (TextDocs::default(), start.clone());
+    let mut rest = &order[..];
+    while !rest.is_empty() {
+      let (now, later) = rest.split_at((1 + r.below(4)).min(rest.len()));
+      now.iter().for_each(|i| there[*i] = true);
+      let mut run: Vec<_> = now.iter().map(|i| updates[*i].clone()).collect();
+      if r.one_in(4) {
+        run.insert(r.below(run.len() + 1), half_an_update(20 + r.below(70) as u8));
+      }
+      let (reading, counts) = counted(|| docs.apply_all(BLOCK, &shown, &run));
+      behind.fetch_add(counts.behind, std::sync::atomic::Ordering::Relaxed);
+      if let Some(reading) = reading {
+        reading.put(&mut shown);
+      }
+      let at = format!("seed {seed}, {} updates left", later.len());
+      let (expected, missing) = open(&there);
+      assert!(
+        shown == expected,
+        "{at}: {:?} for {:?}",
+        shown.plain_text(),
+        expected.plain_text()
+      );
+      assert_eq!(docs.docs[&BLOCK].is_missing_updates(), missing, "{at}");
+      if r.one_in(5) {
+        docs = TextDocs::from_saved(docs.to_saved());
+      }
+      // an open text box can have updates that the block does not have
+      let mut either = there.clone();
+      let more: Vec<_> = (0..updates.len()).filter(|_| r.one_in(3)).collect();
+      more.iter().for_each(|i| either[*i] = true);
+      let (mut ahead, mut boxed) = (TextDocs::default(), start.clone());
+      for i in more {
+        if let Some(reading) = ahead.apply_all(BLOCK, &boxed, std::slice::from_ref(&updates[i])) {
+          reading.put(&mut boxed);
+        }
+      }
+      let base = ahead.base_with(BLOCK, BaseText::Own(boxed.clone()));
+      let merged = docs.rebase(BLOCK, &shown, &base, &boxed).unwrap();
+      assert!(*merged.content() == open(&either).0, "{at}: the open box");
+      rest = later;
+    }
+    assert!(
+      !docs.docs.get(&BLOCK).is_some_and(|d| d.is_missing_updates()),
+      "seed {seed}"
+    );
+  });
+  println!("left behind by Yrs {behind:?} times");
 }

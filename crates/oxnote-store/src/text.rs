@@ -34,7 +34,7 @@ mod writer;
 pub use marked::fuzz_marked_text;
 
 use marked::Piece;
-use reading::Journal;
+use reading::{Applying, Journal};
 use writer::TextWriter;
 pub(crate) use writer::WriterSlot;
 
@@ -321,10 +321,12 @@ impl TextDoc {
 
   fn load(saved: Saved, generation: u32, tail: NodeId, doc: Doc) -> Option<Self> {
     doc.get_or_insert_text(TEXT);
+    let mut applying = Applying::new(false);
     for update in std::iter::once(&saved.state).chain(&saved.updates) {
-      doc.transact_mut().apply_update(Update::decode_v1(update).ok()?).ok()?;
+      applying.apply(&doc, Update::decode_v1(update).ok()?)?;
     }
-    let missing = doc.transact().has_missing_updates();
+    applying.finish(&doc, &saved.updates)?;
+    let missing = applying.missing;
     Some(Self {
       doc,
       version: new_version(),
@@ -683,10 +685,12 @@ mod tests {
     pub(super) flattened: usize,
     /// Writers, short ones too.
     pub(super) freed: usize,
+    /// Documents that had to take updates again.
+    pub(super) behind: usize,
   }
 
   thread_local! {
-    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, freed: 0 }) };
+    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, freed: 0, behind: 0 }) };
   }
 
   pub(super) fn count(f: impl FnOnce(&mut Counts)) {

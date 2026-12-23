@@ -566,6 +566,7 @@ fn the_next_edit_of_a_long_text_takes_what_it_changes() {
       read: 0,
       flattened: 2 * places.len(),
       freed: 0,
+      behind: 0,
     };
     assert_eq!(edit(places, false), expected);
   }
@@ -725,4 +726,142 @@ fn a_failed_own_update_loses_nothing() {
   if cfg!(debug_assertions) {
     assert!(refused[1] > 0, "{refused:?}");
   }
+}
+
+/// Two documents with the same updates can differ in where Yrs cuts its items, if one was loaded while an update was
+/// missing: this is what they hold apart from that.
+fn without_cuts(mut texts: Texts) -> Texts {
+  for (_, state) in texts.iter_mut().filter_map(|t| t.2.as_mut()) {
+    let update = Update::decode_v1(state).unwrap();
+    let (known, deleted) = (update.state_vector(), format!("{:?}", update.delete_set()));
+    let known: std::collections::BTreeMap<_, _> = known.iter().map(|(c, n)| (c.get(), *n)).collect();
+    let doc = new_doc(7);
+    doc.transact_mut().apply_update(update).unwrap();
+    *state = format!("{} {known:?} {deleted}", crate::text::raw(&doc)).into_bytes();
+  }
+  texts
+}
+
+/// Updates that are there and could be applied, but are not.
+fn left_out(store: &mut Notes) -> bool {
+  BLOCKS.into_iter().any(|id| {
+    let page = store.load_block(id).unwrap().unwrap();
+    let Some(doc) = store.page_data(page).unwrap().texts.docs.get(&id) else {
+      return false;
+    };
+    let updates = doc.saved().updates;
+    let mut txn = doc.doc.transact_mut();
+    for update in updates {
+      txn.apply_update(Update::decode_v1(&update).unwrap()).unwrap();
+    }
+    !txn.insert_set().is_empty()
+  })
+}
+
+fn add_files<'a>(from: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>, to: &mut Notes) {
+  for (path, data) in from {
+    let files = &mut to.storage_mut().files;
+    if files.files().get(path).is_none_or(|d| d.len() < data.len()) {
+      files.put(path, data.clone());
+    }
+  }
+}
+
+/// Three devices write, and a fourth one, which types as well, gets their segments in any order, some in part first,
+/// and some go again for a while. It shows what a store shows that is opened then, with a snapshot or without.
+fn late_segments(seed: u64) {
+  let r = &mut Rng(seed);
+  let mut writers = vec![new_notes(r)];
+  for n in 1..3 {
+    let folder = writers[0].storage().clone();
+    writers.push(Store::open(folder, device(n)).unwrap().with_cache(MemoryStorage::new()));
+  }
+  let start = writers[0].storage().clone();
+  for w in &mut writers {
+    w.set_segment_limit(200 + r.below(1500) as u64);
+  }
+  for _ in 0..30 {
+    let at = r.below(3);
+    if r.one_in(2) {
+      let from = writers[r.below(3)].storage().files.clone();
+      add_files(from.files(), &mut writers[at]);
+      writers[at].refresh().unwrap();
+    }
+    let id = BLOCKS[1 + r.below(2)];
+    edit_block(r, &mut writers[at], id, false);
+  }
+  let mut late: Vec<(String, Vec<u8>)> = Vec::new();
+  for w in &writers {
+    let own = format!("log/{}/", w.device());
+    for (path, data) in w.storage().files.files().iter().filter(|(p, _)| p.starts_with(&own)) {
+      if start.files.files().get(path) == Some(data) {
+        continue;
+      }
+      if r.one_in(3) {
+        late.push((path.clone(), data[..r.below(data.len())].to_vec()));
+      }
+      late.push((path.clone(), data.clone()));
+    }
+  }
+  for i in (1..late.len()).rev() {
+    late.swap(i, r.below(i + 1));
+  }
+
+  let mut store = Store::open(start, device(8)).unwrap().with_cache(MemoryStorage::new());
+  let id = BLOCKS[1];
+  let mut open_box = None;
+  let mut away: Vec<(String, Vec<u8>)> = Vec::new();
+  while let Some((path, data)) = late.pop().or_else(|| away.pop()) {
+    let goes = !late.is_empty() && r.one_in(5);
+    add_files([(&path, &data)], &mut store);
+    if !goes && r.one_in(3) {
+      continue;
+    }
+    store.refresh().unwrap();
+    let at = format!("seed {seed}, {} segments left", late.len());
+    assert!(!left_out(&mut store), "{at}: something is left out");
+    let expected = without_cuts(replayed(&store));
+    // what was read of a file stays when it goes
+    if away.is_empty() {
+      check(&without_cuts(texts(&mut store)), &expected, &at);
+    }
+    if r.one_in(4) {
+      store.write_snapshot().unwrap();
+      let (folder, cache) = (store.storage().clone(), store.cache().unwrap().clone());
+      store = Store::open_with_cache(folder, cache, store.device()).unwrap();
+      assert!(!left_out(&mut store), "{at}: something is left out after a restart");
+      check(&without_cuts(texts(&mut store)), &expected, &format!("{at}, restarted"));
+    }
+    // a box stays open while the text changes below it, and can then have more than the store
+    open_box = match open_box.take() {
+      Some(base) => store.rebase_text(id, &base, base.content()).unwrap(),
+      None => store.text_base(id).unwrap(),
+    };
+    if r.one_in(6)
+      && let Some(base) = open_box.take()
+    {
+      let new = edited(r, base.content());
+      let ops = store.text_update_from(id, &base, &new).unwrap();
+      store.apply(ops, 0).unwrap();
+    }
+    if goes {
+      let files = &mut store.storage_mut().files;
+      let data = files.files()[&path].clone();
+      files.remove(&path).unwrap();
+      away.push((path, data));
+    }
+  }
+  store.refresh().unwrap();
+  let end = format!("seed {seed}, all there");
+  check(&without_cuts(texts(&mut store)), &without_cuts(replayed(&store)), &end);
+  for id in BLOCKS {
+    let page = store.load_block(id).unwrap().unwrap();
+    let doc = store.page_data(page).unwrap().texts.docs.get(&id);
+    assert!(!doc.is_some_and(|d| d.is_missing_updates()), "{end}: something waits");
+  }
+}
+
+#[test]
+fn segments_in_any_order_give_what_a_reopened_store_shows() {
+  on_threads(100, late_segments);
 }

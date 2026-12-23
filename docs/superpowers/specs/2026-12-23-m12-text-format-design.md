@@ -186,6 +186,14 @@ has other ids where the import repeats one, so an edit is compared with the docu
 a part of it is in, so the document is loaded again from its `Journal`, without that update. A run of updates is tried as
 a whole first: sound ones cost nothing for this.
 
+**Updates that wait for each other** (M12-8). Yrs 0.28.2 applies updates of one client out of order. Of a chain of blocks
+that wait it only keeps what the last one waits for, and behind a block that waits it does not look at the client's later
+ones. So they can go on waiting although all is there. While an update is missing, those that wait are therefore applied
+again at the end of a run until nothing changes (`Applying::finish`); then the order does not matter. Without a missing
+update this costs nothing. A store applies the logs in the order in which they were written, and starts anew when an
+older operation arrives, so once all segments are there it never needed this. It did while a segment was missing: in an
+open text box, and in logs with text that a box brought along.
+
 `text_update` gives `None`, and the editor replaces the block as a whole, which loses what another device types at the
 same time, only if
 
@@ -354,6 +362,8 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
   document, fields that were set twice, embedded items.
 - `text/writer/tests.rs`, `text/reading/tests.rs` (M19-8): stores with failing folders, garbage and missing updates;
   `OXNOTE_TEXT_ROUNDS` for more histories.
+- The same two files (M12-8): updates in any order, with an open text box, against a document that gets them in order;
+  segments of three devices in any order, in part, gone for a while, with restarts, against a store that is opened then.
 - `tests/text_rounds.rs`: random edits on two devices, three merges in a row, and on three stores whose files arrive one
   by one and late. Nothing typed is lost, nothing is doubled without moves, paragraphs are there once with the right
   fields, and at most 10 % of the histories have a wrong style that no deletion or restyle beside it explains.

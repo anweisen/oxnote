@@ -11,7 +11,7 @@ use oxnote_core::{BlockId, NodeId, TextContent};
 use yrs::types::Delta;
 use yrs::types::text::TextEvent;
 use yrs::updates::decoder::Decode;
-use yrs::{Any, Observable, Out, ReadTxn, Transact, TransactionMut, Update};
+use yrs::{Any, Doc, Observable, Out, ReadTxn, Transact, TransactionMut, Update};
 
 use super::marked::{self, Piece};
 use super::{
@@ -54,6 +54,12 @@ impl Journal {
     self.gap.is_some()
   }
 
+  /// The updates since the gap.
+  fn waiting(&self) -> &[Vec<u8>] {
+    let from = self.gap.unwrap_or(self.saved.updates.len());
+    self.saved.updates.get(from..).unwrap_or_default()
+  }
+
   /// What [`Journal::back_to`] goes back to: how many updates there are, and the gap.
   fn mark(&self) -> (usize, Option<usize>) {
     (self.saved.updates.len(), self.gap)
@@ -92,6 +98,51 @@ impl Journal {
         })
       }
     }
+  }
+}
+
+/// Applies updates to a document in order. Where some wait for each other, Yrs keeps only what the last one of them waits
+/// for, so they can go on waiting when all is there (M12-8): what it leaves out like that is tried again at the end.
+pub(super) struct Applying {
+  /// Whether an update that others build on is missing.
+  pub(super) missing: bool,
+  /// Whether text came in while one was.
+  came: bool,
+}
+
+impl Applying {
+  /// To a document that misses an update or not.
+  pub(super) fn new(missing: bool) -> Self {
+    Self { missing, came: false }
+  }
+
+  /// `None` if it fails, maybe half way.
+  pub(super) fn apply(&mut self, doc: &Doc, update: Update) -> Option<()> {
+    let mut txn = doc.transact_mut();
+    txn.apply_update(update).ok()?;
+    self.missing = txn.has_missing_updates();
+    self.came |= self.missing && !txn.insert_set().is_empty();
+    Some(())
+  }
+
+  /// Applies what of `updates`, all since the first one that waits, Yrs left out. Whether there was any; `None` if one
+  /// fails.
+  pub(super) fn finish(&mut self, doc: &Doc, updates: &[Vec<u8>]) -> Option<bool> {
+    let mut any = false;
+    let mut again = self.missing && self.came;
+    while again {
+      let mut txn = doc.transact_mut();
+      for update in updates {
+        txn.apply_update(Update::decode_v1(update).ok()?).ok()?;
+      }
+      let more = !txn.insert_set().is_empty() || !txn.delete_set().is_empty();
+      any |= more;
+      self.missing = txn.has_missing_updates();
+      again = more && self.missing;
+    }
+    #[cfg(test)]
+    super::tests::count(|c| c.behind += usize::from(any));
+    Some(any)
   }
 }
 
@@ -210,34 +261,35 @@ fn changed_places(pieces: &[Piece], steps: &[Step], raw: &str) -> Option<Vec<Pla
 }
 
 impl TextDoc {
-  /// Applies `updates` in order, without those that do not decode; false, with nothing done, if one fails on the way.
+  /// Applies `updates` in order, without those that do not decode; `None`, with nothing done, if one fails on the way.
+  /// Whether some had to be applied again at the end.
   /// Yrs panics on some malformed updates (found by the garbage test) and refuses others half way: a log line from
   /// another device must not take the app down, and a half-applied update must not stay. wasm32 cannot catch panics:
   /// there it aborts.
-  fn take(&mut self, updates: &[Vec<u8>], journal: &mut Journal) -> bool {
+  fn take(&mut self, updates: &[Vec<u8>], journal: &mut Journal) -> Option<bool> {
     let before = journal.mark();
     let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut applying = Applying::new(journal.is_missing());
       for update in updates {
         let Ok(decoded) = Update::decode_v1(update) else {
           continue;
         };
-        let mut txn = self.doc.transact_mut();
-        if txn.apply_update(decoded).is_err() {
-          return false;
-        }
-        journal.push(update, txn.has_missing_updates());
+        applying.apply(&self.doc, decoded)?;
+        journal.push(update, applying.missing);
       }
-      true
+      let again = applying.finish(&self.doc, journal.waiting())?;
+      journal.gap.take_if(|_| !applying.missing);
+      Some(again)
     }));
-    if matches!(taken, Ok(true)) {
-      return true;
+    if let Ok(Some(again)) = taken {
+      return Some(again);
     }
     journal.back_to(before);
     let saved = journal.saved.clone();
     if let Some(before) = Self::load(saved, self.generation, self.tail, new_doc(random_client())) {
       self.doc = before.doc;
     }
-    false
+    None
   }
 
   /// [`TextDoc::take`] of one update, with the steps from the text before to the one after, if they say all that
@@ -250,9 +302,10 @@ impl TextDoc {
     text.observe(KEY, move |txn, event| {
       *slot.lock().unwrap_or_else(PoisonError::into_inner) = steps(event, txn);
     });
-    self.take(update, journal);
+    let again = self.take(update, journal);
     self.doc.get_or_insert_text(TEXT).unobserve(KEY);
-    seen.lock().unwrap_or_else(PoisonError::into_inner).take()
+    let steps = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
+    steps.filter(|_| again == Some(false))
   }
 
   /// What `steps` made of `old`, whose text had `pieces`; `None` if that takes reading it all.
@@ -326,7 +379,7 @@ impl TextDoc {
     let pieces = self.pieces.take();
     if updates.len() == 1 && self.as_read && !journal.is_missing() {
       only = self.take_watched(updates, &mut journal);
-    } else if !self.take(updates, &mut journal) && updates.len() > 1 {
+    } else if self.take(updates, &mut journal).is_none() && updates.len() > 1 {
       // all but those that fail
       for update in updates.chunks(1) {
         self.take(update, &mut journal);
