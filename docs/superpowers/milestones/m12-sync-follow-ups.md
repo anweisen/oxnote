@@ -166,15 +166,15 @@ update from another device after 3,000 removed lines 0.50 -> 0.09 ms. The full t
 
 ### M12-8 Text updates out of order, half applied, and imports with repeated ids
 
-Status: open (from the re-review of M12-7, 2026-12-23).
+Status: in progress (from the re-review of M12-7, 2026-12-23).
 
 - **Yrs can stay behind after updates out of order.** Plain Yrs documents that took the same updates of one client in a
   random order miss text in 96 of 20,000 cases, although all updates are there; applying all of them again puts it
   right. In oxnote that takes segments of one log that arrive in the wrong order. The random store tests did not run
   into it, and a reopened notebook reads the logs in order. Older than M12-7.
-- **An update that Yrs applies only in part** (damaged bytes that still decode) stays in the document half applied. Typing
-  can then double the own paragraph. Go back to the document before the update, as for one that panics; `Taken::Partly`
-  and the hidden part of `carried` can go then.
+- **An update that Yrs applies only in part** (damaged bytes that still decode): done 2026-12-23. It stayed in the
+  document half applied, and typing could then double the own paragraph. The document now goes back to what it was
+  before it, as for one that panics; sound updates cost nothing for it.
 - **An undo step that does nothing**: in an imported text that repeats a paragraph id, after an edit from another device.
   The importer gives each paragraph its own id. Make ids unique when a block is created or replaced.
 

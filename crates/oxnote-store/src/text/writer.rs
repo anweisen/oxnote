@@ -1,7 +1,6 @@
 //! The live second document that makes repeated edits of one text cheap (M19-8).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use oxnote_core::{BlockContent, BlockId, NodeId, TextContent, TextItem};
@@ -27,7 +26,7 @@ pub(crate) struct TextWriter {
   version: u64,
   /// That document, if the store has none yet: the block's first update creates it.
   base: Option<Arc<TextDoc>>,
-  /// Its text, if the block shows another one: as it was imported, or without what a failed update left.
+  /// Its text, if the block shows another one: as it was imported.
   as_read: Option<TextContent>,
   edit: Option<PendingEdit>,
   tail: NodeId,
@@ -81,40 +80,6 @@ fn others(raw: &str, pieces: &[Piece], items: &[TextItem]) -> Option<Vec<Option<
     Some(other(raw.get(from..at)?, piece, item))
   };
   pieces.iter().zip(items).map(one).collect()
-}
-
-/// `new`, typed into `shown`, for a document that holds `held`: what was not touched is as in the document, and what the
-/// block does not show stays there.
-fn carried(shown: &[TextItem], new: &[TextItem], held: &[TextItem]) -> Vec<TextItem> {
-  let (shown, new) = (unique_ids(shown), unique_ids(new));
-  let by_id = |items: &[TextItem]| -> HashMap<Option<NodeId>, usize> {
-    items.iter().enumerate().map(|(i, item)| (id_of(item), i)).collect()
-  };
-  let (shown_at, held_at) = (by_id(&shown), by_id(held));
-  let new_ids: HashSet<Option<NodeId>> = new.iter().map(id_of).collect();
-  // by the paragraph before them
-  let mut hidden: HashMap<Option<NodeId>, Vec<TextItem>> = HashMap::new();
-  let mut before = None;
-  for item in held {
-    let id = id_of(item);
-    if new_ids.contains(&id) {
-      before = id;
-    } else if !shown_at.contains_key(&id) {
-      hidden.entry(before).or_default().push(item.clone());
-    }
-  }
-  let mut out = hidden.remove(&None).unwrap_or_default();
-  for item in new.iter() {
-    let id = id_of(item);
-    let touched = shown_at.get(&id).and_then(|i| shown.get(*i)) != Some(item);
-    match held_at.get(&id).and_then(|i| held.get(*i)) {
-      Some(held) if !touched => out.push(held.clone()),
-      None if !touched => {}
-      _ => out.push(item.clone()),
-    }
-    out.extend(hidden.remove(&id).unwrap_or_default());
-  }
-  out
 }
 
 fn len(pieces: &[Piece]) -> usize {
@@ -187,8 +152,7 @@ impl TextWriter {
       return None;
     }
     let (old, new) = match &self.as_read {
-      Some(held) if self.base.is_some() => (held, unique_ids(&typed.items)),
-      Some(held) => (held, carried(&shown.items, &typed.items, &held.items).into()),
+      Some(held) => (held, unique_ids(&typed.items)),
       None => (shown, Cow::Borrowed(&*typed.items)),
     };
     let mut edits = Vec::new();

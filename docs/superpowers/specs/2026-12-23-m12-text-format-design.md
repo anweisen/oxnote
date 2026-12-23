@@ -179,10 +179,12 @@ them are updated in the others.
 does not have to read the document again. If a text cannot be turned into the new one this way (only seen with broken
 tokens from the fuzzer), the paragraphs are written anew.
 
-**When a block does not show its document.** It shows its imported text until the first update, and also after one that
-does not decode or could only be applied in part. The document then has other ids where the import repeats one, or text
-that is not shown. An edit still goes into the document (`carried`): paragraphs that were not touched stay as the
-document has them, and so do those that the block does not show.
+**When a block does not show its document.** It shows its imported text until the first update that applies. The document
+has other ids where the import repeats one, so an edit is compared with the document and not with the block.
+
+**An update that fails half way leaves nothing** (M12-8). Yrs has no way back from one that it refuses or panics on after
+a part of it is in, so the document is loaded again from its `Journal`, without that update. A run of updates is tried as
+a whole first: sound ones cost nothing for this.
 
 `text_update` gives `None`, and the editor replaces the block as a whole, which loses what another device types at the
 same time, only if
@@ -329,7 +331,7 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
 
 ## What carries over from M19-8
 
-- `Journal`, `take`, `take_all`, half-applied updates, runs of updates, `apply_own`, `prepare` and freeing on another
+- `Journal`, `take_all`, runs of updates, `apply_own`, `prepare` and freeing on another
   thread are as they were.
 - `cleanup_formatting: false` stays, so that an update with formatting from a broken writer cannot make the text depend
   on the order of the updates.

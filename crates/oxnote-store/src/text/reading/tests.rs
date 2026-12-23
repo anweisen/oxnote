@@ -35,7 +35,6 @@ impl OneByOne {
   }
 
   fn apply(&mut self, update: &[u8]) {
-    let missed = self.waiting.is_some();
     let mut before = self.saved();
     let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
       let update = Update::decode_v1(update).ok()?;
@@ -52,8 +51,8 @@ impl OneByOne {
         let raw = self.doc.get_or_insert_text(TEXT).get_string(&self.doc.transact());
         self.shown = read(&raw, crate::text::tail(BLOCK, 0)).0;
       }
-      Ok(None) => self.waiting = missed.then_some(before),
-      Err(_) => self.reload(before),
+      // whatever of it is in the document goes
+      Ok(None) | Err(_) => self.reload(before),
     }
   }
 
@@ -338,7 +337,8 @@ fn a_paragraph_is_read_in_part_wherever_it_changed() {
   );
 }
 
-/// No update is known that Yrs panics on once it is partly in the text; something else panics there instead.
+/// No update is known that Yrs panics on once it is partly in the text; an observer panics there instead, and goes with
+/// the document, so there is one update at a time.
 #[test]
 fn an_update_that_panics_half_way_leaves_nothing() {
   let r = &mut Rng(2);
@@ -351,15 +351,21 @@ fn an_update_that_panics_half_way_leaves_nothing() {
   let (first, bad, last) = (write(5, "first"), write(6, "bad"), write(7, "last"));
   let (mut docs, mut shown) = (TextDocs::default(), start.clone());
   let mut one = OneByOne::new(&start);
-  for (updates, good) in [([first, bad.clone()], 0), ([bad, last], 1)] {
-    one.apply(&updates[good]);
+  for update in [first, bad, last] {
     let base = TextDoc::base(BLOCK, 0, &start).unwrap();
     let doc = docs.docs.entry(BLOCK).or_insert_with(|| Arc::new(base));
     doc.doc.get_or_insert_text(TEXT).observe("panic", |txn, event| {
       let is_bad = |d: &Delta| matches!(d, Delta::Inserted(Out::Any(Any::String(s)), _) if s.contains("bad"));
       assert!(!event.delta(txn).iter().any(is_bad), "half way");
     });
-    docs.apply_all(BLOCK, &shown, &updates).unwrap().put(&mut shown);
+    match docs.apply_all(BLOCK, &shown, std::slice::from_ref(&update)) {
+      Some(reading) => {
+        reading.put(&mut shown);
+        one.apply(&update);
+      }
+      None => assert!(String::from_utf8_lossy(&update).contains("bad")),
+    }
     check(&docs, &shown, &one, "after a panic");
   }
+  assert!(!shown.plain_text().contains("bad"));
 }

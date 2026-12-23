@@ -1,6 +1,6 @@
 //! Updates from the logs: applied to a block's document, and what they changed read back from it (M19-8).
 //!
-//! Both a way back from an update that Yrs panics on and reading the text take time for all of the text, so neither is
+//! Both a way back from an update that fails half way and reading the text take time for all of the text, so neither is
 //! done per update: the way back is a [`Journal`], the text is read once after all updates of a run, and after a single
 //! one only the paragraphs it changed.
 
@@ -28,8 +28,6 @@ pub(super) struct Journal {
   bytes: usize,
   /// The first update since which one that others build on is missing.
   gap: Option<usize>,
-  /// Whether the document also holds a part of an update that failed after the gap.
-  torn: bool,
 }
 
 /// Bytes of updates, beside a quarter of the state, from which on a new state is encoded.
@@ -41,7 +39,6 @@ impl Journal {
     Self {
       bytes: saved.updates.iter().map(Vec::len).sum(),
       gap: missing.then_some(0),
-      torn: false,
       saved,
     }
   }
@@ -57,8 +54,15 @@ impl Journal {
     self.gap.is_some()
   }
 
-  pub(super) fn is_torn(&self) -> bool {
-    self.torn
+  /// What [`Journal::back_to`] goes back to: how many updates there are, and the gap.
+  fn mark(&self) -> (usize, Option<usize>) {
+    (self.saved.updates.len(), self.gap)
+  }
+
+  /// Forgets the updates since `mark`.
+  fn back_to(&mut self, (updates, gap): (usize, Option<usize>)) {
+    self.bytes -= self.saved.updates.drain(updates..).map(|u| u.len()).sum::<usize>();
+    self.gap = gap;
   }
 
   /// Whether going on with it costs more than a new one. One with a gap has to stay.
@@ -108,14 +112,6 @@ impl Reading {
       }
     }
   }
-}
-
-enum Taken {
-  /// Whether an update that others build on is missing now.
-  Whole(bool),
-  Not,
-  /// It failed on the way.
-  Partly,
 }
 
 /// A step through the text before an update, in bytes, to the text after it.
@@ -214,39 +210,39 @@ fn changed_places(pieces: &[Piece], steps: &[Step], raw: &str) -> Option<Vec<Pla
 }
 
 impl TextDoc {
-  /// Yrs panics on some malformed updates (found by the garbage test); a log line from another device must not take the
-  /// app down, and a half-applied update must not stay. wasm32 cannot catch panics: there it aborts.
-  fn take(&mut self, update: &[u8], journal: &mut Journal) -> Taken {
+  /// Applies `updates` in order, without those that do not decode; false, with nothing done, if one fails on the way.
+  /// Yrs panics on some malformed updates (found by the garbage test) and refuses others half way: a log line from
+  /// another device must not take the app down, and a half-applied update must not stay. wasm32 cannot catch panics:
+  /// there it aborts.
+  fn take(&mut self, updates: &[Vec<u8>], journal: &mut Journal) -> bool {
+    let before = journal.mark();
     let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let Ok(update) = Update::decode_v1(update) else {
-        return Taken::Not;
-      };
-      let mut txn = self.doc.transact_mut();
-      match txn.apply_update(update) {
-        Ok(()) => Taken::Whole(txn.has_missing_updates()),
-        Err(_) => Taken::Partly,
+      for update in updates {
+        let Ok(decoded) = Update::decode_v1(update) else {
+          continue;
+        };
+        let mut txn = self.doc.transact_mut();
+        if txn.apply_update(decoded).is_err() {
+          return false;
+        }
+        journal.push(update, txn.has_missing_updates());
       }
+      true
     }));
-    let taken = taken.unwrap_or_else(|_| {
-      if let Some(before) = Self::load(
-        journal.saved.clone(),
-        self.generation,
-        self.tail,
-        new_doc(random_client()),
-      ) {
-        self.doc = before.doc;
-        self.as_read &= !journal.torn;
-      }
-      Taken::Not
-    });
-    if let Taken::Whole(missing) = taken {
-      journal.push(update, missing);
+    if matches!(taken, Ok(true)) {
+      return true;
     }
-    taken
+    journal.back_to(before);
+    let saved = journal.saved.clone();
+    if let Some(before) = Self::load(saved, self.generation, self.tail, new_doc(random_client())) {
+      self.doc = before.doc;
+    }
+    false
   }
 
-  /// [`TextDoc::take`] with the steps from the text before to the one after, if they say all that changed.
-  fn take_watched(&mut self, update: &[u8], journal: &mut Journal) -> (Taken, Option<Vec<Step>>) {
+  /// [`TextDoc::take`] of one update, with the steps from the text before to the one after, if they say all that
+  /// changed.
+  fn take_watched(&mut self, update: &[Vec<u8>], journal: &mut Journal) -> Option<Vec<Step>> {
     const KEY: &str = "reading";
     let seen = Arc::new(Mutex::new(None));
     let text = self.doc.get_or_insert_text(TEXT);
@@ -254,10 +250,9 @@ impl TextDoc {
     text.observe(KEY, move |txn, event| {
       *slot.lock().unwrap_or_else(PoisonError::into_inner) = steps(event, txn);
     });
-    let taken = self.take(update, journal);
+    self.take(update, journal);
     self.doc.get_or_insert_text(TEXT).unobserve(KEY);
-    let steps = seen.lock().unwrap_or_else(PoisonError::into_inner).take();
-    (taken, steps)
+    seen.lock().unwrap_or_else(PoisonError::into_inner).take()
   }
 
   /// What `steps` made of `old`, whose text had `pieces`; `None` if that takes reading it all.
@@ -325,53 +320,20 @@ impl TextDoc {
       Some(journal) => journal,
       None => Journal::new(self.to_saved(), false),
     };
-    let mut reading = None;
-    let mut unread = false;
+    let before = journal.mark();
     let mut only = None;
     // where the paragraphs are, if the text is to be read in part
     let pieces = self.pieces.take();
-    let whole = |doc: &Self| Some(Reading::All(doc.content()));
-    for update in updates {
-      let watched = updates.len() == 1 && self.as_read && !journal.is_missing();
-      let taken = if watched {
-        let (taken, steps) = self.take_watched(update, &mut journal);
-        only = steps;
-        taken
-      } else {
-        self.take(update, &mut journal)
-      };
-      match taken {
-        Taken::Whole(missing) if journal.torn => {
-          reading = whole(self);
-          self.as_read = true;
-          if !missing {
-            journal = Journal::new(self.to_saved(), false);
-          }
-        }
-        Taken::Whole(_) => unread = true,
-        Taken::Not => {}
-        Taken::Partly => {
-          // What is there of it stays, and shows with the next update that applies.
-          if unread {
-            let before = Self::load(
-              journal.saved.clone(),
-              self.generation,
-              self.tail,
-              new_doc(random_client()),
-            );
-            reading = before.as_ref().map_or_else(|| whole(self), whole);
-            unread = false;
-          }
-          self.as_read = false;
-          if journal.is_missing() {
-            journal.torn = true;
-          } else {
-            journal = Journal::new(self.to_saved(), false);
-          }
-        }
+    if updates.len() == 1 && self.as_read && !journal.is_missing() {
+      only = self.take_watched(updates, &mut journal);
+    } else if !self.take(updates, &mut journal) && updates.len() > 1 {
+      // all but those that fail
+      for update in updates.chunks(1) {
+        self.take(update, &mut journal);
       }
     }
-    if unread {
+    let mut reading = None;
+    if journal.mark() != before {
       let raw = self.raw();
       let plain = self.is_plain(&raw);
       let parts = only.filter(|_| plain).and_then(|steps| match pieces {
@@ -387,6 +349,8 @@ impl TextDoc {
         }
       });
       self.as_read = true;
+    } else {
+      self.pieces = pieces;
     }
     if journal.is_long() {
       journal = Journal::new(self.to_saved(), false);

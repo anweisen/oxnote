@@ -596,8 +596,8 @@ fn any_text_is_the_same_live_reopened_and_merged() {
   });
 }
 
-/// A block does not show its document while updates in it failed: none of one applied, a part of one, or a part of one
-/// while another is missing. Typing goes on in the document all the same.
+/// A block does not show its document while none of the updates for it applied. Typing goes on in the document all the
+/// same, and nothing is left of an update that failed on the way.
 #[test]
 fn typing_merges_while_the_block_shows_something_else() {
   let start = |ids: [u128; 3]| {
@@ -661,15 +661,40 @@ fn typing_merges_while_the_block_shows_something_else() {
       for word in ["one by a", "two", "three by b"] {
         assert_eq!(texts[0].matches(word).count(), 1, "{ids:?}, {what}: {texts:?}");
       }
-      // what did not show yet is not taken for deleted
-      assert_eq!(
-        what.contains("half"),
-        texts[0].contains('Z'),
-        "{ids:?}, {what}: {texts:?}"
-      );
+      assert!(!texts[0].contains('Z'), "{ids:?}, {what}: {texts:?}");
       assert_eq!(texts[0], texts[1], "{ids:?}, {what}");
     }
   }
+}
+
+/// Nothing of an update that failed half way is in the document: what is typed cannot replace it, or a paragraph
+/// with the same id that it put in front.
+#[test]
+fn a_half_applied_update_does_not_double_what_is_typed() {
+  let p = |s: &str| {
+    TextItem::Paragraph(Paragraph {
+      id: id(1),
+      runs: vec![TextRun::plain(s)],
+      ..Default::default()
+    })
+  };
+  let start = TextContent {
+    items: vec![p("aaa"), p("bbb")],
+  };
+  // a character of client 50 goes in front, then one inside of it, which fails
+  let hidden = raw("[1]^HHH|");
+  let mut half = vec![1, 2, 50, 0, 4, 1, 1, b't', hidden.len() as u8];
+  half.extend(hidden.as_bytes());
+  half.extend([4, 0, 50, 0, 1, b'Q', 0]);
+  let mut docs = TextDocs::default();
+  let sound = docs.update(BLOCK, &start, &typed(&start, 1, "?"), 60).unwrap();
+  assert_eq!(docs.apply(BLOCK, &start, &half), None);
+  let now = docs.apply(BLOCK, &start, &sound).unwrap();
+  assert_eq!(show(&now), "1:aaa|1':bbb?");
+  assert_eq!(docs.apply(BLOCK, &now, &half), None);
+  let new = typed(&now, 0, "!");
+  let update = docs.update(BLOCK, &now, &new, 61).unwrap();
+  assert_eq!(docs.apply(BLOCK, &now, &update).unwrap(), new);
 }
 
 /// Two devices that set a field at the same time leave two marks: the last one counts, also for the next change.

@@ -291,6 +291,7 @@ impl TextDoc {
     self.doc.get_or_insert_text(TEXT).len(&self.doc.transact()) as usize == raw.len()
   }
 
+  #[cfg(test)]
   fn content(&self) -> TextContent {
     read(&self.raw(), self.tail).0
   }
@@ -316,11 +317,6 @@ impl TextDoc {
 
   fn is_missing_updates(&self) -> bool {
     self.journal.as_ref().is_some_and(Journal::is_missing)
-  }
-
-  /// Whether the block shows what the saved document holds.
-  fn shows_text(&self) -> bool {
-    self.as_read && !self.journal.as_ref().is_some_and(Journal::is_torn)
   }
 
   fn load(saved: Saved, generation: u32, tail: NodeId, doc: Doc) -> Option<Self> {
@@ -350,7 +346,7 @@ impl Clone for TextDoc {
     let mut copy = Self::load(self.saved(), self.generation, self.tail, new_doc(random_client()))
       .expect("a document decodes its own state");
     copy.version = self.version;
-    copy.as_read = self.shows_text();
+    copy.as_read = self.as_read;
     copy
   }
 }
@@ -616,7 +612,7 @@ impl TextDocs {
       if !saved.updates.is_empty() {
         waiting.insert(*b, saved.updates.iter().map(|u| crate::points::base64(u)).collect());
       }
-      if !d.shows_text() {
+      if !d.as_read {
         unread.insert(*b);
       }
     }
@@ -659,7 +655,7 @@ pub struct SavedTextDocs {
   /// Updates after the state in `docs`, of documents that miss an update between them.
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
   waiting: BTreeMap<BlockId, Vec<String>>,
-  /// Blocks that do not show the text of their document yet, as none or only a part of an update applied.
+  /// Blocks that do not show the text of their document yet, as no update applied.
   #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
   unread: BTreeSet<BlockId>,
   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
