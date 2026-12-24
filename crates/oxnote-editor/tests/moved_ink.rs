@@ -676,6 +676,95 @@ fn a_block_alone_goes_above_a_picture_that_would_hide_it() {
   }
 }
 
+/// A picture that lies on a PDF page or on another picture stays on it when that one is moved a little.
+#[test]
+fn what_lies_on_a_moved_picture_stays_on_it() {
+  for pdf in [false, true] {
+    let mut ed = editor();
+    let add = if pdf { pdf_page } else { picture };
+    let p = add(&mut ed, 0.0, 0.0);
+    ed.add_stroke(stroke(0, 20.0, 20.0)).unwrap();
+    let on = ed
+      .insert_image(PNG, (400, 400), Point::new(50.0, 50.0), 40.0, None)
+      .unwrap();
+    ed.clear_selection();
+    let q = picture(&mut ed, 1000.0, 0.0);
+    drag_all(&mut ed, &[B(p)], 3.0, 0.0);
+    assert_eq!(seen(&ed), [B(p), I(0), B(on), B(q)], "PDF page: {pdf}");
+    // onto another one it goes above that
+    drag_all(&mut ed, &[B(p)], 900.0, 0.0);
+    assert_eq!(seen(&ed).last(), Some(&if pdf { I(0) } else { B(p) }));
+  }
+}
+
+/// Notes on a scanned sheet stay in sight when it is moved a little, whether the next sheet touches it, overlaps it or
+/// begins to.
+#[test]
+fn notes_on_a_moved_sheet_stay_in_sight() {
+  let sheets = [
+    (200.0, 2.0, 0.0),
+    (190.0, 0.0, -2.0),
+    (190.0, 0.0, 2.0),
+    (205.0, 0.0, 6.0),
+  ];
+  for (y, dx, dy) in sheets {
+    for ink in [false, true] {
+      let mut ed = editor();
+      let one = picture(&mut ed, 0.0, 0.0);
+      let two = picture(&mut ed, 0.0, y);
+      let note = if ink {
+        ed.add_stroke(stroke(0, 50.0, 60.0)).unwrap();
+        I(0)
+      } else {
+        B(text(&mut ed, 100.0, 60.0))
+      };
+      drag_all(&mut ed, &[B(one)], dx, dy);
+      let what = format!("the next at {y}, by {dx} {dy}, ink: {ink}");
+      assert_eq!(seen(&ed), [B(one), B(two), note], "{what}");
+      ed.undo().unwrap();
+      // put where the next one hides all of it, away from the notes, it goes on top
+      drag_all(&mut ed, &[B(one)], 0.0, y);
+      assert_eq!(seen(&ed), [B(two), note, B(one)], "{what}");
+    }
+  }
+}
+
+/// Only what was in sight on the group keeps it from going up: not what a picture hid, nor what lies where it goes.
+#[test]
+fn hidden_and_other_notes_do_not_keep_a_sheet_below() {
+  let mut ed = editor();
+  let one = picture(&mut ed, 0.0, 0.0);
+  ed.add_stroke(stroke(0, 100.0, 60.0)).unwrap();
+  // hides the stroke, and is on the sheet itself: it does not go below that
+  let small = ed
+    .insert_image(PNG, (400, 400), Point::new(80.0, 40.0), 60.0, None)
+    .unwrap();
+  ed.clear_selection();
+  let two = picture(&mut ed, 230.0, 0.0);
+  ed.add_stroke(stroke(1, 232.0, 60.0)).unwrap();
+  let before = seen(&ed);
+  drag_all(&mut ed, &[B(one)], 40.0, 0.0);
+  assert_eq!(seen(&ed), before, "the small picture is in sight");
+  ed.undo().unwrap();
+  choose(&mut ed, &[B(small), I(0)]);
+  ed.delete_selection().unwrap();
+  drag_all(&mut ed, &[B(one)], 40.0, 0.0);
+  assert_eq!(
+    seen(&ed),
+    [B(two), I(1), B(one)],
+    "the notes of the other sheet do not count"
+  );
+
+  // a stroke below the lower part of the next sheet
+  let mut ed = editor();
+  let one = picture(&mut ed, 0.0, 0.0);
+  ed.add_stroke(stroke(0, 50.0, 60.0)).unwrap();
+  let over = picture(&mut ed, 40.0, 50.0);
+  let two = picture(&mut ed, 0.0, -300.0);
+  drag_all(&mut ed, &[B(one), B(over)], 0.0, -150.0);
+  assert_eq!(seen(&ed), [I(0), B(two), B(one), B(over)]);
+}
+
 /// The ink of a PDF page goes with it, though it is not selected, also what lies beyond its edge.
 #[test]
 fn a_pdf_page_takes_its_ink_on_top() {
@@ -816,9 +905,11 @@ fn raising_again_and_again() {
   drag_all(&mut ed, &group, 0.0, 380.0);
   for round in 0..40 {
     // by turns the picture and the group
-    drag_all(&mut ed, &[B(q)], 0.0, 1.0);
+    drag_all(&mut ed, &[B(q)], 900.0, 0.0);
+    drag_all(&mut ed, &[B(q)], -900.0, 1.0);
     assert_eq!(seen(&ed), [I(0), B(p), I(1), B(t), I(2), B(q)], "round {round}");
-    drag_all(&mut ed, &group, 0.0, 1.0);
+    drag_all(&mut ed, &group, 900.0, 0.0);
+    drag_all(&mut ed, &group, -900.0, 1.0);
     assert_eq!(seen(&ed), [B(q), I(0), B(p), I(1), B(t), I(2)], "round {round}");
   }
   let store = ed.store().unwrap();
@@ -936,8 +1027,9 @@ fn undo_takes_a_page_down_with_ink_that_came_since() {
   assert_eq!(seen(a), [B(q), B(p), I(0), I(1)]);
 }
 
-/// Random pages and drags: what is selected and what is not keep their order, each among itself; either no order
-/// changes at all or what went is on top; and nothing that was in sight ends up below a picture that stays.
+/// Random pages and drags: what is selected and what is not keep their order, each among itself. What went is on top if
+/// a picture that stays newly lies on a part of it, or hides all of one, and nothing in sight on it would be hidden;
+/// else no order changes at all.
 #[test]
 fn random_selections_keep_their_order() {
   let rounds: u64 = std::env::var("OXNOTE_RAISED").map_or(200, |n| n.parse().unwrap());
@@ -1013,18 +1105,69 @@ fn random_drags(seed: u64) -> (u64, u64) {
       let above = order.iter().skip_while(|x| *x != d).skip(1);
       above.filter(|x| hides(x)).copied().collect()
     };
-    let hidden = |d: &Drawn| over(&before, d).iter().any(|h| within(&was[h], &was[d]));
+    // the ink of a PDF page that moves counts as a whole
+    let carried = |b: &Block| {
+      let on = |x: &&Block| match (&x.content, b.anchor) {
+        (BlockContent::PdfPage(p), Some(Anchor::PdfPage { page })) => p.page == page,
+        _ => false,
+      };
+      page.blocks.iter().find(on).is_some_and(|x| chosen.contains(&B(x.id)))
+    };
+    let layers = page.blocks.iter().filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) if carried(b) => Some(ink.strokes.iter().map(|s| I(number(s.id)))),
+      _ => None,
+    });
+    let layers: Vec<Vec<Drawn>> = layers.map(Iterator::collect).collect();
+    let part = |all: &HashMap<Drawn, Rect>, d: &Drawn| {
+      let layer = layers.iter().find(|l| l.contains(d));
+      let rects = layer.map_or(std::slice::from_ref(d), |l| l).iter().map(|x| all[x]);
+      rects.reduce(|a, b| a.union(&b)).unwrap()
+    };
+    let hidden = |d: &Drawn| over(&before, d).iter().any(|h| within(&was[h], &part(&was, d)));
     let same = |f: &dyn Fn(&Drawn) -> bool| {
       let keep = |all: &[Drawn]| all.iter().filter(|d| f(d)).copied().collect::<Vec<_>>();
       assert_eq!(keep(&before), keep(&after), "{what}");
     };
     same(&|d| !moves(d));
     same(&|d| moves(d) && !hidden(d) && !in_background(d));
-    for d in after.iter().filter(|d| moves(d) && !hidden(d) && !in_background(d)) {
-      let covers = over(&after, d).into_iter().filter(|h| !moves(h));
-      assert!(!covers.into_iter().any(|h| meet(&now[&h], &now[d])), "{d:?} {what}");
+    let runs_into = before
+      .iter()
+      .filter(|d| moves(d) && !hidden(d) && !in_background(d))
+      .any(|d| {
+        let mut new = over(&before, d).into_iter().filter(|h| !moves(h));
+        let (then, there) = (part(&was, d), part(&now, d));
+        new.any(|h| meet(&now[&h], &there) && (!meet(&was[&h], &then) || within(&now[&h], &there)))
+      });
+    let place = |d: &Drawn| before.iter().position(|x| x == d).unwrap();
+    // what a picture that stays hides goes only with something it lies on
+    let stays_hidden = |d: &Drawn| {
+      let mut over = over(&before, d).into_iter().filter(|h| !moves(h) || in_background(h));
+      over.any(|h| within(&was[&h], &part(&was, d)))
+    };
+    let blocks =
+      |d: &&Drawn| moves(d) && !in_background(d) && (matches!(d, B(_)) || layers.iter().any(|l| l.contains(d)));
+    let mut went: Vec<&Drawn> = Vec::new();
+    for d in before.iter().filter(blocks) {
+      if !stays_hidden(d) || went.iter().any(|m| meet(&part(&was, m), &part(&was, d))) {
+        went.push(d);
+      }
     }
-    if after == before {
+    went.retain(|d| hides(d));
+    let keeps_it_below = |d: &&Drawn| {
+      let on = before
+        .iter()
+        .take_while(|x| x != d)
+        .filter(|x| matches!(x, B(_)) && moves(x));
+      let spared = went.iter().any(|m| place(m) > place(d) && within(&now[*m], &was[*d]));
+      let hidden_by = |m: &&Drawn| meet(&now[*m], &was[*d]) && !(hides(d) && within(&was[*d], &now[*m]));
+      let mut hidden_by = went.iter().filter(|m| place(m) < place(d) && hidden_by(m));
+      on.into_iter().any(|x| meet(&was[x], &was[*d])) && !spared && hidden_by.next().is_some()
+    };
+    let in_sight = |d: &&Drawn| !over(&before, d).iter().any(|h| within(&was[h], &was[*d]));
+    let mut others = before.iter().filter(|d| !moves(d)).filter(in_sight);
+    let raises = runs_into && !others.any(|d| keeps_it_below(&d));
+    assert_eq!(after != before, raises, "{what}");
+    if !raises {
       kept += 1;
     } else {
       raised += 1;
@@ -1051,7 +1194,7 @@ fn within(outer: &Rect, r: &Rect) -> bool {
 }
 
 fn meet(a: &Rect, b: &Rect) -> bool {
-  a.origin.x <= b.right() && b.origin.x <= a.right() && a.origin.y <= b.bottom() && b.origin.y <= a.bottom()
+  a.origin.x < b.right() && b.origin.x < a.right() && a.origin.y < b.bottom() && b.origin.y < a.bottom()
 }
 
 struct Rng(u64);

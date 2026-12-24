@@ -524,6 +524,33 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     out
   }
 
+  /// Whether `f` is true for a stroke whose ink may touch `rect`; it gets the key and what the ink does not leave, and
+  /// is not asked further then. It may see a stroke more than once.
+  pub fn any_in_rect(&self, rect: Rect, mut f: impl FnMut(K, Rect) -> bool) -> bool {
+    let area = [rect.origin.x, rect.origin.y, rect.right(), rect.bottom()];
+    let mut look = |e: &Entry<K>| {
+      let (b, r) = (e.bounds, e.reach);
+      e.near(area)
+        && f(
+          e.key,
+          Rect::new(
+            b.origin.x - r,
+            b.origin.y - r,
+            b.size.width + 2.0 * r,
+            b.size.height + 2.0 * r,
+          ),
+        )
+    };
+    let ((x0, y0, x1, y1), n) = covered(area);
+    if n > self.entries.len() as i64 {
+      return self.entries.iter().flatten().any(look);
+    }
+    let cells = (y0..=y1).flat_map(|cy| (x0..=x1).map(move |cx| (cx, cy)));
+    let filed = cells.filter_map(|cell| self.cells.get(&cell)).flatten();
+    let mut slots = filed.chain(&self.large);
+    slots.any(|&slot| self.entries[slot as usize].as_ref().is_some_and(&mut look))
+  }
+
   /// Bounds of an indexed stroke's points in page coordinates.
   pub fn bounds(&self, key: K) -> Option<Rect> {
     let slot = *self.slots.get(&key)?;
@@ -559,6 +586,36 @@ mod tests {
       width: 2.0,
       fit_to_curve: false,
       points,
+    }
+  }
+
+  #[test]
+  fn any_in_rect_sees_all_ink_there() {
+    let strokes: Vec<Stroke> = (0..200).map(|i| make_stroke(i, 12)).collect();
+    let index = from_strokes(strokes.iter().map(|s| (s.id, s, Point::ZERO)));
+    for rect in [
+      Rect::new(30.0, 40.0, 60.0, 50.0),
+      Rect::new(-9.0, -9.0, 2000.0, 2000.0),
+      Rect::new(800.0, 0.0, 9.0, 9.0),
+      Rect::new(24.0, 29.5, 0.1, 0.1),
+    ] {
+      let mut seen = HashSet::new();
+      assert!(!index.any_in_rect(rect, |k, _| {
+        seen.insert(k);
+        false
+      }));
+      let [x0, y0, x1, y1] = [rect.origin.x, rect.origin.y, rect.right(), rect.bottom()];
+      let there = strokes.iter().filter(|s| {
+        let a = crate::hit::ink_area(s, Point::ZERO).unwrap();
+        a[0] <= x1 && a[2] >= x0 && a[1] <= y1 && a[3] >= y0
+      });
+      assert_eq!(seen, there.map(|s| s.id).collect());
+      let mut asked = 0;
+      let found = index.any_in_rect(rect, |_, _| {
+        asked += 1;
+        true
+      });
+      assert_eq!((found, asked), (!seen.is_empty(), usize::from(!seen.is_empty())));
     }
   }
 

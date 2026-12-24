@@ -259,6 +259,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(found)
   }
 
+  /// Whether `f` is true for a stroke that may paint in `rect`; it gets where that paints at most. It may see one more
+  /// than once.
+  pub(super) fn any_stroke_in(
+    &mut self,
+    rect: Rect,
+    mut f: impl FnMut(&Self, Key, Rect) -> bool,
+  ) -> Result<bool, EditorError> {
+    self.look_over()?;
+    let hits = self.hits.as_ref().ok_or(EditorError::NoPage)?;
+    let mut waiting = hits.waiting_in([rect.origin.x, rect.origin.y, rect.right(), rect.bottom()]);
+    Ok(
+      hits.index.any_in_rect(rect, |key, ink| f(self, key, ink))
+        || waiting.any(|(key, [x0, y0, x1, y1])| f(self, key, Rect::new(x0, y0, x1 - x0, y1 - y0))),
+    )
+  }
+
   /// The one of `strokes`, all of them at `p`, that lies on top as drawn: the last one of the page, and highlighters
   /// below all other ink, unless a picture or PDF page hides that ink.
   pub(super) fn topmost(&mut self, strokes: Vec<Key>, p: Point) -> Result<Option<Key>, EditorError> {

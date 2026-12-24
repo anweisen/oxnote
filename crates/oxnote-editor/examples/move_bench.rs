@@ -4,7 +4,8 @@
 //! Pages of 8 000 and 20 000 strokes in 200 ink blocks (`few`) or a block each as an imported page has them (`each`),
 //! with 40 pictures on top beside the ink and one below it. The strokes are moved alone (`ink`), with five pictures
 //! between them (`group`) or as the ink of a PDF page that is moved (`pdf`). Dropped beside the pictures, onto one or
-//! above the lowest one, then undone and redone. Arguments pick rows, such as `20000 each 2000 group picture`.
+//! above the lowest one, then undone and redone. A picture below all ink (`sheet`) is also moved a little
+//! onto one. Arguments pick rows, such as `20000 each 2000 group picture`.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -84,6 +85,12 @@ fn page(strokes: usize, each: bool, count: usize, kind: &str, pdf: &PdfDocument)
       page.blocks.push(sheet);
       page.blocks.append(&mut ink);
     }
+    // a scan of 1540 points below all ink, with one to its right 45 points away
+    "sheet" => {
+      let sheet = picture(0.0, 0.0, Size::new(1540.0, 2000.0));
+      own.push(sheet.id);
+      page.blocks.insert(0, sheet);
+    }
     _ => {}
   }
   page
@@ -145,6 +152,12 @@ fn main() {
         for (kind, to, dx) in ["ink", "group", "pdf"]
           .into_iter()
           .flat_map(|k| [(k, "beside", 5.0), (k, "picture", 1600.0), (k, "above", -1600.0)])
+          // strokes on it that do not move keep it below
+          .chain([
+            ("sheet", "beside", 5.0),
+            ("sheet", "picture", 1600.0),
+            ("sheet", "nudged", 100.0),
+          ])
         {
           let row = [
             strokes.to_string().as_str(),
@@ -181,6 +194,8 @@ fn main() {
             let mut ed = Editor::new(store);
             ed.open_page(id).expect("page");
             ed.set_tool(Tool::Lasso).expect("tool");
+            // the host does this in the pauses before the first touch
+            ed.prepare_hits().expect("index");
             let page = ed.page().expect("page");
             let mut items: Vec<Item> = page
               .blocks

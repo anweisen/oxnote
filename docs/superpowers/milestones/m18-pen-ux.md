@@ -286,21 +286,30 @@ devices moving the same ink; an export of two overlapping highlighter blocks mea
 
 Status: implemented, review open (2026-12-24; from the review of M18-5).
 
-- A selection with pictures, text boxes, PDF pages or files goes above everything on the page, in its order, if a
-  picture, PDF page or text box with a picture above it would hide a visible part of it where it is dropped; else
-  nothing changes its order. One undo step. Annotations go with their PDF page. What a selected picture hides stays
-  hidden below it, what another one hides completely stays in its place, and pictures set as background never go up.
+- A selection with pictures, text boxes, PDF pages or files goes above everything on the page, in its order, if it runs
+  into a picture, PDF page or text box with a picture above it that would hide a visible part of it: one that did not
+  lie on that part before, or that hides all of it now. Else nothing changes its order, and neither does it if on top it
+  would hide notes, text or pictures that lay on it in sight and are not selected: a sheet moved by a few points keeps
+  its notes, also if it begins to overlap the next one. One undo step. Annotations go with their PDF page. What a
+  selected picture hides stays hidden below it, what another one hides completely stays in its place, and pictures set
+  as background never go up.
   Rules: `specs/2026-12-04-m4-editor-design.md`.
 - No new operation and no new format: blocks get a new `pos`, ink of a shared layer moves with `move_strokes`. The new
   keys are made from the old ones, so two devices that raise some of the same things agree on their order. A move
   writes position and order together (`specs/2026-12-04-m2-store-design.md`). 20,000 random histories of three devices
-  and 40,000 random pages (`tests/moved_ink.rs`).
-- Drop next to e58039a (`--example move_bench`, fastest of 3 runs, ms, 20,000 strokes in 200 blocks). No order change:
-  200 strokes and 5 pictures 0.85 and 0.83, 2,000 strokes 9.16 and 8.76, a PDF page with 2,000 strokes 0.13 and 0.13.
-  Onto a later picture, where all of it was hidden before: 0.84 and 1.03, 8.41 and 10.43, 0.12 and 0.74. With a block
-  for each stroke a PDF page beside a picture takes 5.96 and 4.21.
+  and 40,000 random pages checked against the rule (`tests/moved_ink.rs`).
+- Drop before M18-6 (b3b0097) and with it (`--example move_bench`, fastest of 5 to 8 runs, ms, 20,000 strokes in 200
+  blocks). Beside a picture, no new order: 200 strokes and 5 pictures 0.98 and 0.99, 2,000 strokes 8.83 and 8.73. Onto a
+  later picture, where all of it was hidden before: 1.27 and 1.34, 10.41 and 10.61, a PDF page with 2,000 strokes 4.42
+  and 5.55. A sheet nudged into the next picture that stays below for its notes: 0.24 and 0.27 with 20 selected strokes,
+  9.80 and 10.11 with 2,000. Picking up is level.
 - The canvas shows the new order at once. If ink drawn as one has to be split for it, the page is prepared in the next
-  pause, not on the drop.
+  pause, not on the drop. Limit: after the undo of such a raise a picture that goes back between ink drawn as one is
+  below all of it until that pause, also below strokes it hides (5,745 wrong pixels in a probe), longer while somebody
+  keeps writing. To draw it right at once the ink command would have to be cut there, in all levels of detail, tiles and
+  highlighter layers.
+- A block that two devices move at once is one lost edit in the sync status: its order is reported only if it was not
+  lost with the position of the same move.
 
 Problem: ink that is moved together with a picture, text box, PDF page or file stays in its layer, and so do they. If
 the group is dropped on a picture that lies above it, all of it is hidden below that picture, though it shows on top

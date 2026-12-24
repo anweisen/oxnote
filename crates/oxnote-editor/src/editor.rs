@@ -190,6 +190,8 @@ struct PageCache {
   hiding: Vec<usize>,
   /// The block that an anchor to a PDF page means.
   printouts: HashMap<PdfPageRef, BlockId>,
+  /// Where in `order` the blocks that are not ink are.
+  solid: Vec<usize>,
   /// Where in `order` the blocks with an anchor are.
   anchored: Vec<usize>,
 }
@@ -908,15 +910,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .collect();
       let blocks: Vec<&Block> = order.iter().filter_map(|b| self.loaded(*b)).map(|b| &b.block).collect();
       let (origins, printouts) = geom::origins(&blocks);
-      let (mut hiding, mut anchored) = (Vec::new(), Vec::new());
+      let (mut hiding, mut solid, mut anchored) = (Vec::new(), Vec::new(), Vec::new());
       for (i, b) in blocks.iter().enumerate() {
-        hiding.extend(geom::hides_ink(&b.content).then_some(i));
+        if !matches!(b.content, BlockContent::Ink(_)) {
+          solid.push(i);
+          hiding.extend(geom::hides_ink(&b.content).then_some(i));
+        }
         anchored.extend(b.anchor.is_some().then_some(i));
       }
       self.cache = Some(PageCache {
         order,
         origins,
         hiding,
+        solid,
         printouts,
         anchored,
       });
@@ -932,8 +938,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       let old = self.cache.take().expect("grown");
       let new = self.cache().expect("open page");
       assert_eq!(
-        (&old.order, &old.origins, &old.hiding, &old.anchored),
-        (&new.order, &new.origins, &new.hiding, &new.anchored)
+        (&old.order, &old.origins, &old.hiding, &old.solid, &old.anchored),
+        (&new.order, &new.origins, &new.hiding, &new.solid, &new.anchored)
       );
     }
     grown

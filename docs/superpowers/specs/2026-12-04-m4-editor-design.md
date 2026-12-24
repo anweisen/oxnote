@@ -121,8 +121,14 @@ reports.
   strokes stay in their layers, also when they leave a picture. The anchor stays: loose ink dropped on a PDF page stays
   loose.
 - A selection that also holds pictures, text boxes, PDF pages or files goes above everything on the page, as a whole
-  and in its order, if one of those pictures would hide a visible part of it where it is dropped (M18-6,
-  `editor/raise.rs`); otherwise nothing changes its order. One undo step.
+  and in its order, if it runs into one of those pictures: that hides a visible part of it where it is dropped and did
+  not lie on that part before, or it hides all of the part now (M18-6, `editor/raise.rs`). Otherwise nothing changes
+  its order. Edges that only touch hide nothing. One undo step. The ink anchored to a moved block counts as one part per
+  layer.
+  - It stays below all the same if on top it would hide something that is not selected, lay on a block of it and was in
+    sight: strokes, text boxes, pictures. A sheet that is moved a little never hides the notes on it, but then a part of
+    it can be below the picture it ran into. A picture that would hide all of the sheet does not keep it below: one of
+    the two has to be hidden.
   - What is anchored to a selected block goes with it, selected or not: the annotations of a PDF page stay on it. Two
     blocks can show the same PDF page, and ink anchored to that page is on the lower one: if that one goes above the
     other, its ink is anchored to the block instead.
@@ -136,7 +142,8 @@ reports.
   - Limit: if another device adds the first ink layer of such a doubly shown PDF page while its lower block goes up, that
     layer is on the other block afterwards.
 - The canvas shows a new order of known blocks at once; if ink drawn as one has to be split for it, the page is prepared
-  in the next pause (M10-21).
+  in the next pause (M10-21). Limit: until then a picture or text box that undo puts back between such ink is below all
+  of it, also below strokes that it hides.
 - The ink layer is one block at (0, 0) on top of the page, created with the first stroke. Undo never deletes an ink
   layer that was made for a stroke, a drop or a PDF page, it leaves it empty: another device may have moved other ink
   into it (M18-5). Such layers are used again. The eraser end of a pen erases with any tool; one gesture is one undo step;

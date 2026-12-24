@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use oxnote_core::{Anchor, BlockContent, BlockId, PageId, PdfPageRef, Point, Rect, Stroke};
-use oxnote_ink::FastMap;
+use oxnote_core::{Anchor, BlockContent, BlockId, PageId, PdfPageRef, Point, Rect, Stroke, StrokeId};
+use oxnote_ink::{FastMap, FastSet};
 use oxnote_store::{Storage, key_above, key_between};
 
 use super::lift::{Moving, inside, moved};
@@ -43,11 +43,17 @@ fn above(at: &[At], place: usize) -> impl Iterator<Item = &Rect> {
   at.iter().filter(move |h| h.0 > place).map(|h| &h.1)
 }
 
+/// Whether they share more than an edge.
+fn covers(a: &Rect, b: &Rect) -> bool {
+  a.origin.x < b.right() && b.origin.x < a.right() && a.origin.y < b.bottom() && b.origin.y < a.bottom()
+}
+
 impl<S: Storage, C: Storage> Editor<S, C> {
   /// What moves the selection by `by` onto the top of the page, in the order it has, if a block above it that does not
-  /// move with it would hide a part of it there. What is anchored to a selected block goes with it. Pictures set as
-  /// background stay in their places, as does what a picture that stays hides completely, unless it lies on something
-  /// that goes. Empty if all keep their places.
+  /// move with it newly lies on a part of it there, or hides all of a part, and if nothing that lay on it and stays
+  /// gets hidden by that. What is anchored to a selected block goes with it. Pictures set as background stay in their
+  /// places, as does what a picture that stays hides completely, unless it lies on something that goes. Empty if all
+  /// keep their places.
   pub(super) fn raise_selection(
     &mut self,
     page: PageId,
@@ -68,7 +74,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         pictures.extend(self.block_rect(*id)?.map(|r| (*i, r)));
       }
     }
-    let below_one = |place: usize, r: Rect| above(&pictures, place).any(|p| geom::overlap(p, &moved(r, by)));
+    let below_one = |place: usize, r: Rect| above(&pictures, place).any(|p| covers(p, &moved(r, by)));
     let mut near = below_one(self.lowest(&selected), before);
     for (i, id) in &anchored {
       if near || pictures.is_empty() {
@@ -101,8 +107,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !members.contains_key(&id)
         && let Some(r) = self.block_rect(id)?
       {
-        now.extend(geom::overlap(&r, &before).then_some((i, r)));
-        then.extend(geom::overlap(&r, &after).then_some((i, r)));
+        now.extend(covers(&r, &before).then_some((i, r)));
+        then.extend(covers(&r, &after).then_some((i, r)));
       }
     }
 
@@ -120,7 +126,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     // the selected blocks come first, from below
     let lies_on = |group: &[Member], place: usize, r: &Rect| {
-      let on = |m: &Member| m.goes && m.place < place && m.rect.is_some_and(|b| geom::overlap(&b, r));
+      let on = |m: &Member| m.goes && m.place < place && m.rect.is_some_and(|b| covers(&b, r));
       group.iter().any(on)
     };
     for i in 0..group.len() {
@@ -134,33 +140,135 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       group[i].goes = goes && !background(self, m.id);
     }
 
-    let (at, mut strokes) = self.selected_at()?;
-    let at: FastMap<BlockId, usize> = at.into_iter().map(|(i, b)| (b, i)).collect();
-    let place = |b: &BlockId| at.get(b).copied().unwrap_or(usize::MAX);
     let hidden_now = |place: usize, r: &Rect| above(&now, place).chain(above(&own, place)).any(|h| inside(h, r));
-    let covered = |place: usize, r: &Rect| above(&then, place).any(|h| geom::overlap(h, &moved(*r, by)));
-    let covers = |place: usize, r: &Rect| covered(place, r) && !hidden_now(place, r);
+    // one that lay on a part before and still shows some of it changes nothing
+    let runs_into = |place: usize, r: &Rect| {
+      let there = moved(*r, by);
+      let mut new = above(&then, place).filter(|h| covers(h, &there) && (!covers(h, r) || inside(h, &there)));
+      new.next().is_some() && !hidden_now(place, r)
+    };
+    let stroke_goes = |place: usize, r: &Rect| !above(&now, place).any(|h| inside(h, r)) || lies_on(&group, place, r);
+    let selected = self.selection.iter().filter_map(|i| match i {
+      Item::Stroke(b, s) if !members.contains_key(b) => Some(*s),
+      _ => None,
+    });
+    let selected: FastSet<StrokeId> = selected.collect();
     let visible = group.iter().filter(|m| m.goes);
     let mut raise = visible
       .filter_map(|m| Some((m.place, m.rect?)))
-      .any(|(i, r)| covers(i, &r));
+      .any(|(i, r)| runs_into(i, &r));
+    if !raise && !selected.is_empty() {
+      // only those that end up below a picture are looked at
+      let back = Point::new(-by.x, -by.y);
+      let mut below = FastSet::default();
+      for (_, h) in &then {
+        self.any_stroke_in(moved(*h, back), |_, (block, id), _| {
+          if selected.contains(&id) {
+            below.insert((block, id));
+          }
+          false
+        })?;
+      }
+      for (block, id) in below {
+        self.ensure_stroke_index(block);
+        let origin = self.origin(block)?;
+        let painted = self.stroke_of(block, id).and_then(|(_, s)| geom::painted(s));
+        if let Some((place, r)) = self.place(block).zip(painted.map(|r| moved(r, origin)))
+          && stroke_goes(place, &r)
+          && runs_into(place, &r)
+        {
+          raise = true;
+          break;
+        }
+      }
+    }
+    if !raise || self.hides_what_lies_on(&group, &selected, &now, &own, by)? {
+      return Ok(Vec::new());
+    }
+
+    let (at, mut strokes) = self.selected_at()?;
+    let at: FastMap<BlockId, usize> = at.into_iter().map(|(i, b)| (b, i)).collect();
     strokes.retain(|(b, origin, s)| {
       if members.contains_key(b) {
         return false;
       }
-      let Some(r) = geom::painted(s).map(|r| moved(r, *origin)) else {
-        return true;
-      };
-      let place = place(b);
-      let goes = !above(&now, place).any(|h| inside(h, &r)) || lies_on(&group, place, &r);
-      raise |= goes && covers(place, &r);
-      goes
+      let painted = (!now.is_empty()).then(|| geom::painted(s)).flatten();
+      let place = at.get(b).copied().unwrap_or(usize::MAX);
+      painted.is_none_or(|r| stroke_goes(place, &moved(r, *origin)))
     });
-    if !raise {
-      return Ok(Vec::new());
-    }
     group.sort_unstable_by_key(|m| m.place);
     self.put_on_top(page, by, &group, strokes, &at)
+  }
+
+  /// Whether `group`, moved by `by`, would hide on top something that stays, lay on a part of it and was in sight. A
+  /// picture that would hide all of such a part does not count: one of the two has to be below. `now` and `own` are
+  /// what hides something before the move.
+  fn hides_what_lies_on(
+    &mut self,
+    group: &[Member],
+    selected: &FastSet<StrokeId>,
+    now: &[At],
+    own: &[At],
+    by: Point,
+  ) -> Result<bool, EditorError> {
+    let (mut on, mut over): (Vec<At>, Vec<At>) = (Vec::new(), Vec::new());
+    for m in group {
+      if let Some((r, b)) = m.rect.zip(self.loaded(m.id))
+        && !matches!(b.block.content, BlockContent::Ink(_))
+      {
+        on.push((m.place, r));
+        over.extend((m.goes && geom::hides_ink(&b.block.content)).then(|| (m.place, moved(r, by))));
+      }
+    }
+    if over.is_empty() {
+      return Ok(false);
+    }
+    let vanishes = |place: usize, r: &Rect, hides: bool| {
+      let mut below = on.iter().filter(|m| m.0 < place);
+      let mut hidden = over.iter().filter(|m| m.0 < place && covers(&m.1, r));
+      below.any(|m| covers(&m.1, r))
+        && hidden.any(|m| !(hides && inside(r, &m.1)))
+        && !above(now, place).chain(above(own, place)).any(|h| inside(h, r))
+        // hidden without going on top
+        && !above(&over, place).any(|h| inside(h, r))
+    };
+    let members: FastSet<BlockId> = group.iter().map(|m| m.id).collect();
+    let cache = self.cache()?;
+    let solid: Vec<(usize, BlockId)> = cache.solid.iter().map(|i| (*i, cache.order[*i])).collect();
+    for (place, id) in solid {
+      if !members.contains(&id)
+        && let Some(r) = self.block_rect(id)?
+        && vanishes(
+          place,
+          &r,
+          self.loaded(id).is_some_and(|b| geom::hides_ink(&b.block.content)),
+        )
+      {
+        return Ok(true);
+      }
+    }
+    let mut places: FastMap<BlockId, Option<usize>> = FastMap::default();
+    for (_, r) in &over {
+      let found = self.any_stroke_in(*r, |ed, (block, id), ink| {
+        let place = *places.entry(block).or_insert_with(|| ed.place(block));
+        let near = place.is_some_and(|place| vanishes(place, &ink, false));
+        // that may be a little too large, and the stroke may be gone
+        let painted = || {
+          let origin = ed.cache.as_ref()?.origins.get(&block)?;
+          geom::painted(ed.stroke_of(block, id)?.1).map(|r| moved(r, *origin))
+        };
+        near
+          && !members.contains(&block)
+          && !selected.contains(&id)
+          && place
+            .zip(painted())
+            .is_some_and(|(place, r)| vanishes(place, &r, false))
+      })?;
+      if found {
+        return Ok(true);
+      }
+    }
+    Ok(false)
   }
 
   fn member(
