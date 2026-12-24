@@ -124,6 +124,7 @@ const REST_MS = 5000;
 let restTimer = 0;
 
 function restSoon() {
+  clearTimeout(restTimer);
   restTimer = setTimeout(() => viewer.rest(), REST_MS);
 }
 
@@ -296,6 +297,7 @@ function startWorker() {
 function select(index) {
   selected = index;
   viewer.show_page(index);
+  showCursor();
   for (const el of $("tree").querySelectorAll(".page")) {
     el.classList.toggle("selected", Number(el.dataset.page) === index);
   }

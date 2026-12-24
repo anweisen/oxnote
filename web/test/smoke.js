@@ -17,7 +17,7 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright");
-const { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps } = require("./budgets.js");
+const { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps, tipDuringSwitch } = require("./budgets.js");
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
@@ -77,7 +77,8 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
         const buf = await (await fetch(f.url)).arrayBuffer();
         list.push({ path: f.path, file: new File([buf], f.path.split("/").pop()) });
       }
-      // the worker gets its tiles only once the next notebook is open: every reply comes too late
+      // the worker gets its tiles only once the next notebook is open: every reply comes too late. The zoom goes further
+      // in than any before, whose tiles may still be there
       const post = Worker.prototype.postMessage;
       const held = [];
       if (pendingTiles) {
@@ -87,7 +88,7 @@ async function open(page, dir, pendingTiles = false, name = path.basename(dir)) 
         };
         const r = document.getElementById("canvas").getBoundingClientRect();
         const [clientX, clientY] = [r.left + r.width * 0.78, r.top + r.height * 0.2];
-        const wheel = { deltaY: -500, ctrlKey: true, clientX, clientY, cancelable: true, bubbles: true };
+        const wheel = { deltaY: -1100, ctrlKey: true, clientX, clientY, cancelable: true, bubbles: true };
         document.getElementById("stage").dispatchEvent(new WheelEvent("wheel", wheel));
       }
       const until = performance.now() + 20000;
@@ -2478,6 +2479,7 @@ server.listen(0, async () => {
       await preparedInSteps(budgetPage, check, await blackPng(budgetPage));
       await inputDuringSwitch(budgetPage, check);
       await framesOfSwitch(budgetPage, check);
+      await tipDuringSwitch(budgetPage, check);
       await budgetPage.close();
     }
 

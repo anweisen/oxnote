@@ -278,7 +278,8 @@ over synthetic ink, 600-page PDF, pictures and mixed pages (small and large).
 
 ### M19-9 Whole-page prepare and coarse ink upload on non-text and first-stroke edits
 
-Status: implemented (2026-12-23): blocks alone, the upload of a page in portions, the web's prepare in steps.
+Status: implemented (2026-12-24): blocks alone, the upload of a page in portions, the web's prepare in steps. Typing on a
+large ink page to be checked on the Windows laptop.
 
 Two classes of edits remain over the ideal M19 budget on large ink and mixed pages (recorded with `Over budget (M19-9)`
 in `crates/oxnote-canvas/tests/budgets.rs`):

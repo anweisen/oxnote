@@ -476,13 +476,16 @@ async function framesOfSwitch(page, check) {
     const send = v.send_ink.bind(v);
     let sends = 0;
     v.send_ink = () => (sends++, send());
+    const frame = v.frame;
+    let early = 0;
+    v.frame = (...a) => ((early += v.opening()), frame(...a));
     const [frames, renders, bytes] = [window.__frames, v.page_renders(), v.geometry_bytes()];
     document.querySelector(`#tree .page[data-page="${index}"]`).click();
     const opening = v.opening();
     while (v.opening()) await new Promise((go) => setTimeout(go));
-    const early = window.__frames - frames;
     while (!window.oxnote.quiet()) await new Promise(requestAnimationFrame);
     delete v.send_ink;
+    v.frame = frame;
     const mb = (v.geometry_bytes() - bytes) / 1e6;
     const rest = { frames: window.__frames - frames, renders: v.page_renders() - renders };
     return { opening, early, ...rest, sends, waiting: v.ink_waiting(), mb: mb.toFixed(1) };
@@ -508,4 +511,59 @@ async function framesOfSwitch(page, check) {
   check(shots[0] === shots[1], "ink sent without a frame is there when the view gets to it");
 }
 
-module.exports = { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps };
+// the tip of a pointer resting on the canvas would stand still while a page is on its way: the cursor shows until the
+// page does, also if something else asks for a frame meanwhile (M19-9)
+async function tipDuringSwitch(page, check) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  await row("Budget small").click();
+  await quiet(page);
+  await page.evaluate(() => window.oxnote.setTool("marker"));
+  const box = await page.locator("#canvas").boundingBox();
+  await page.mouse.move(box.x + 300, box.y + 300);
+  await quiet(page);
+  const index = Number(await row("Budget sent").getAttribute("data-page"));
+  const [before, chosen, drawn, after] = await page.evaluate(async (index) => {
+    const v = window.oxnote.viewer();
+    const cursor = () => `${v.opening()} ${document.getElementById("stage").style.cursor}`;
+    const before = cursor();
+    document.querySelector(`#tree .page[data-page="${index}"]`).click();
+    const chosen = cursor();
+    v.frame(performance.now(), 0);
+    window.oxnote.setTool("marker");
+    const drawn = cursor();
+    while (!window.oxnote.quiet()) await new Promise(requestAnimationFrame);
+    return [before, chosen, drawn, cursor()];
+  }, index);
+  check(
+    before === "false none" && /^true (?!none)/.test(chosen) && drawn === chosen && after === "false none",
+    `the cursor shows while a page is opened, then the tip: ${[before, chosen, drawn, after].join(", ")}`,
+  );
+
+  // a resize draws at once, also with a frame already asked for
+  const timers = await page.evaluate(async () => {
+    const [set, clear] = [window.setTimeout, window.clearTimeout];
+    const rests = new Set();
+    window.setTimeout = (go, ms, ...a) => {
+      const id = set(go, ms, ...a);
+      if (ms === 5000) rests.add(id);
+      return id;
+    };
+    window.clearTimeout = (id) => (rests.delete(id), clear(id));
+    const [stage, canvas] = [document.getElementById("stage"), document.getElementById("canvas")];
+    const r = canvas.getBoundingClientRect();
+    for (let i = 1; i <= 10; i++) {
+      await new Promise(requestAnimationFrame);
+      const at = { clientX: r.left + 100 + i * 5, clientY: r.top + 200 };
+      canvas.dispatchEvent(new PointerEvent("pointermove", { ...at, pointerType: "pen", bubbles: true }));
+      stage.style.maxWidth = `${r.width - i * 9}px`;
+    }
+    stage.style.maxWidth = "";
+    for (let i = 0; i < 3 || !window.oxnote.quiet(); i++) await new Promise(requestAnimationFrame);
+    [window.setTimeout, window.clearTimeout] = [set, clear];
+    return rests.size;
+  });
+  check(timers === 1, `one timer waits for the view to rest after 10 resizes (${timers})`);
+  await page.evaluate(() => window.oxnote.setTool("hand"));
+}
+
+module.exports = { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps, tipDuringSwitch };

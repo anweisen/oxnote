@@ -813,9 +813,10 @@ impl Viewer {
     !self.opening() && self.canvas.preview().is_some()
   }
 
-  /// Whether the frame on screen shows the hovering tip: the page hides the cursor exactly then.
+  /// Whether the frame on screen shows the hovering tip: the page hides the cursor exactly then. Not while a page is
+  /// being opened: no frame follows the pointer then.
   pub fn previewing(&self) -> bool {
-    self.previewing && !self.device_lost.load(Ordering::Relaxed)
+    self.previewing && !self.opening() && !self.device_lost.load(Ordering::Relaxed)
   }
 
   /// Applies what the pen arriving did to touch strokes ([`Palm`]).
@@ -1367,7 +1368,7 @@ impl Viewer {
         return true;
       }
     };
-    let preview = self.preview();
+    let preview = self.preview().filter(|_| !self.opening());
     self.canvas.set_preview(preview);
     let target = frame.texture.create_view(&Default::default());
     self.canvas.render(&self.device, &self.queue, &target, &self.view);
