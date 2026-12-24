@@ -2198,8 +2198,10 @@ fn pdf_tiles_are_uploaded_in_steps_and_freed() {
   let bytes = |s: &Value| s["memory"]["pdf_cache_bytes"].as_u64().unwrap();
   let scrolled = stats(&mut c);
   let most = scrolled["upload_bytes_max"].as_u64().unwrap();
+  assert!(bytes(&scrolled) > 0, "no tiles: {scrolled}");
+  // 0 if a worker's copy of each tile was done before its frame, as on a slow machine
   assert!(
-    most > 0 && most <= oxnote_canvas::DEFAULT_UPLOAD_BUDGET + (4 << 20),
+    most <= oxnote_canvas::DEFAULT_UPLOAD_BUDGET + (4 << 20),
     "{} MiB in one frame",
     mib(most)
   );
