@@ -96,7 +96,9 @@ Gaps:
   nothing. It is saved in the snapshot and stays as long as the logs hold both. Conflict copies themselves are read like
   segments and are no problem.
 - **Display text lives in the store** (`SyncStatus::summary`, `SyncStatus::lines`), so desktop, web and CLI show the
-  same words. The summary appends `, M merged` when there are conflicts (`in sync (2 devices), 3 merged`).
+  same words. The summary appends what became of concurrent edits, lost ones apart from merged typing
+  (`in sync (2 devices), 1 edit lost, 3 merged`; M12-2). Lost is every conflict but `text_merged`: of the others one side
+  is not in the notebook any more. `SyncStatus.merged_count` is the part of `conflict_count` that was merged.
 - **Edits are refused before they start while paused** (Task 4 and 5): desktop and web check `Store::writable()` at
   pointer-down (pen, eraser, lasso, text tool) and show the paused message and the sync panel instead of letting the
   user draw a stroke that cannot be saved.

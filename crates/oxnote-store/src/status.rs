@@ -24,6 +24,8 @@ pub struct SyncStatus {
   /// Newest first, at most 200.
   pub conflicts: Vec<Conflict>,
   pub conflict_count: u64,
+  /// Of `conflict_count` those where nothing was lost: typing that was merged.
+  pub merged_count: u64,
   pub warnings: Vec<Warning>,
   /// [`Store::writable`]: false while this device's own log cannot be read.
   pub writable: bool,
@@ -124,7 +126,8 @@ impl SyncStatus {
     self.missing_assets.len() + self.unreadable.len() + per_device + usize::from(!self.writable)
   }
 
-  /// `in sync (2 devices)`, `1 sync problem` or `3 sync problems`, plus `, M merged` with conflicts.
+  /// `in sync (2 devices)`, `1 sync problem` or `3 sync problems`, plus what became of concurrent edits:
+  /// `, 1 edit lost, 3 merged`.
   pub fn summary(&self) -> String {
     let mut out = match self.problems() {
       0 if self.devices.len() == 1 => "in sync (1 device)".to_string(),
@@ -132,8 +135,13 @@ impl SyncStatus {
       1 => "1 sync problem".to_string(),
       n => format!("{n} sync problems"),
     };
-    if self.conflict_count > 0 {
-      out.push_str(&format!(", {} merged", self.conflict_count));
+    match self.conflict_count.saturating_sub(self.merged_count) {
+      0 => {}
+      1 => out.push_str(", 1 edit lost"),
+      n => out.push_str(&format!(", {n} edits lost")),
+    }
+    if self.merged_count > 0 {
+      out.push_str(&format!(", {} merged", self.merged_count));
     }
     out
   }
@@ -289,7 +297,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut devices: Vec<DeviceStatus> = devices.into_values().collect();
     devices.sort_by_key(|d| !d.this_device);
 
-    let (conflicts, _, conflict_count) = self.conflicts.list();
+    let (conflicts, merged_count, conflict_count) = self.conflicts.list();
     SyncStatus {
       devices,
       missing_assets: self.missing_assets(),
@@ -303,6 +311,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         .collect(),
       conflicts,
       conflict_count,
+      merged_count,
       warnings: self.warnings(),
       writable: self.writable(),
     }
@@ -367,6 +376,7 @@ mod tests {
         conflict(ConflictKind::TextReplaced, None),
       ],
       conflict_count: 250,
+      merged_count: 249,
       warnings: Vec::new(),
       writable: true,
     };
@@ -382,6 +392,11 @@ mod tests {
         info("and 246 earlier"),
       ]
     );
-    assert_eq!(status.summary(), "in sync (0 devices), 250 merged");
+    assert_eq!(status.summary(), "in sync (0 devices), 1 edit lost, 249 merged");
+    let lost = SyncStatus {
+      merged_count: 0,
+      ..status
+    };
+    assert_eq!(lost.summary(), "in sync (0 devices), 250 edits lost");
   }
 }

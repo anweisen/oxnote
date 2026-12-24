@@ -91,6 +91,7 @@ mod tests {
       unreadable: Vec::new(),
       conflicts: Vec::new(),
       conflict_count: 0,
+      merged_count: 0,
       warnings: Vec::new(),
       writable: true,
     }
