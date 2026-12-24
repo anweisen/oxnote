@@ -2193,6 +2193,7 @@ fn pdf_tiles_are_uploaded_in_steps_and_freed() {
     c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": -5, "unit": "lines"}));
     std::thread::sleep(Duration::from_millis(16));
   }
+  let last_input = Instant::now();
   c.ok(json!({"cmd": "wait_idle"}));
   let stats = |c: &mut Client| c.ok(json!({"cmd": "stats"}));
   let bytes = |s: &Value| s["memory"]["pdf_cache_bytes"].as_u64().unwrap();
@@ -2210,7 +2211,7 @@ fn pdf_tiles_are_uploaded_in_steps_and_freed() {
     assert!(start.elapsed() < QUICK, "nothing is freed: {scrolled}");
     std::thread::sleep(Duration::from_millis(100));
   }
-  assert!(start.elapsed() >= Duration::from_secs(3), "too soon");
+  assert!(last_input.elapsed() >= Duration::from_secs(3), "too soon");
   let rested = bytes(&stats(&mut c));
   assert!(rested > 0);
   c.ok(json!({"cmd": "wait_idle"}));
