@@ -709,16 +709,37 @@ impl World {
   /// The limit without Web Locks: tabs that give up an id go on under one new id, and nothing tells the delete of one
   /// from what another wrote as the same device. Whether some log both deletes one of `blocks` and `writes` in it.
   fn one_id_deletes_and_writes(&self, blocks: &BTreeSet<BlockId>, writes: impl Fn(&Op, &BlockId) -> bool) -> bool {
-    let mut by_id: BTreeMap<&str, Vec<Op>> = BTreeMap::new();
-    for (p, data) in self.folder.iter().filter(|(p, _)| p.starts_with("N/log/")) {
-      let ops = parse_segment(data, 1).ops.into_iter().map(|e| e.op);
-      by_id.entry(p.split('/').nth(2).unwrap()).or_default().extend(ops);
-    }
+    let by_id = self.by_id();
     let both = |ops: &Vec<Op>, b: &BlockId| {
       let deleted = ops.iter().any(|o| matches!(o, Op::DeleteBlock { id } if id == b));
       deleted && ops.iter().any(|o| writes(o, b))
     };
     !self.web_locks && blocks.iter().any(|b| by_id.values().any(|ops| both(ops, b)))
+  }
+
+  fn by_id(&self) -> BTreeMap<Uuid, Vec<Op>> {
+    let mut by_id: BTreeMap<Uuid, Vec<Op>> = BTreeMap::new();
+    for (p, data) in self.folder.iter().filter(|(p, _)| p.starts_with("N/log/")) {
+      let ops = parse_segment(data, 1).ops.into_iter().map(|e| e.op);
+      let id = p.split('/').nth(2).unwrap().parse().unwrap();
+      by_id.entry(id).or_default().extend(ops);
+    }
+    by_id
+  }
+
+  /// The limit of an id that two installations wrote as: what one of them had read counts for a delete of the other.
+  /// Whether one of `clashed` deletes one of `blocks`, or puts another text into it.
+  fn clashed_id_takes(&self, clashed: &[Uuid], blocks: &BTreeSet<BlockId>) -> bool {
+    let takes = |op: &Op| match op {
+      Op::DeleteBlock { id } => blocks.contains(id),
+      Op::UpdateBlock { id, content, .. } => content.is_some() && blocks.contains(id),
+      Op::CreateBlock { block, .. } => blocks.contains(&block.id),
+      _ => false,
+    };
+    let by_id = self.by_id();
+    clashed
+      .iter()
+      .any(|d| by_id.get(d).is_some_and(|ops| ops.iter().any(takes)))
   }
 
   fn finish(&mut self) -> Result<Round, String> {
@@ -758,21 +779,20 @@ impl World {
       return Err("other conflicts".into());
     }
     let end = shown(&page_of(&fresh.notebook()));
-    let clash = status.devices.iter().any(|d| !d.clashes.is_empty());
-    let (mut lost, mut one_id) = (0, 0);
+    let clashed = status.devices.iter().filter(|d| !d.clashes.is_empty());
+    let clashed: Vec<Uuid> = clashed.map(|d| d.device).collect();
+    let reported = |blocks: &BTreeSet<BlockId>, kinds: &[ConflictKind]| {
+      let mut all = status.conflicts.iter().filter(|c| kinds.contains(&c.kind));
+      all.any(|c| blocks.iter().any(|b| b.0 == c.item))
+    };
+    let (mut lost, mut one_id, mut by_clash) = (0, 0, 0);
     for s in 0..self.strokes {
       let n = end.strokes.get(&s).copied().unwrap_or(0);
       if n == 1 || self.gone_strokes.contains(&s) {
         continue;
       }
       let layers = self.layer_of.get(&s).cloned().unwrap_or_default();
-      if n == 0
-        && (clash
-          || status
-            .conflicts
-            .iter()
-            .any(|c| c.kind == ConflictKind::DeleteWon && layers.iter().any(|l| l.0 == c.item)))
-      {
+      if n == 0 && reported(&layers, &[ConflictKind::DeleteWon]) {
         lost += 1;
         continue;
       }
@@ -791,8 +811,12 @@ impl World {
         one_id += 1;
         continue;
       }
+      if n == 0 && self.clashed_id_takes(&clashed, &layers) {
+        by_clash += 1;
+        continue;
+      }
       return Err(format!(
-        "stroke {s} is there {n} times, clash {clash}, {:?}",
+        "stroke {s} is there {n} times, clashed {clashed:?}, {:?}",
         status.conflicts
       ));
     }
@@ -802,16 +826,11 @@ impl World {
       if n >= 1 || self.gone_tokens.contains(&c) {
         continue;
       }
-      if clash
-        || status
-          .conflicts
-          .iter()
-          .any(|c| matches!(c.kind, ConflictKind::DeleteWon | ConflictKind::TextReplaced))
-      {
+      let texts = self.text_of.get(&c).cloned().unwrap_or_default();
+      if reported(&texts, &[ConflictKind::DeleteWon, ConflictKind::TextReplaced]) {
         lost += 1;
         continue;
       }
-      let texts = self.text_of.get(&c).cloned().unwrap_or_default();
       let writes = |op: &Op, b: &BlockId| match op {
         Op::TextUpdate { text, .. } => text.block == *b,
         Op::CreateBlock { block, .. } => block.id == *b,
@@ -821,13 +840,21 @@ impl World {
         one_id += 1;
         continue;
       }
-      return Err(format!("token {t} is gone, {:?}", status.conflicts));
+      if self.clashed_id_takes(&clashed, &texts) {
+        by_clash += 1;
+        continue;
+      }
+      return Err(format!(
+        "token {t} is gone, clashed {clashed:?}, {:?}",
+        status.conflicts
+      ));
     }
     Ok(Round {
       things: self.strokes + self.tokens,
       lost,
       one_id,
-      clashes: usize::from(clash),
+      by_clash,
+      clashes: usize::from(!clashed.is_empty()),
     })
   }
 }
@@ -855,6 +882,8 @@ struct Round {
   lost: usize,
   /// Lost to a delete under the same id ([`World::one_id_deletes_and_writes`]).
   one_id: usize,
+  /// Lost to an id that two installations wrote as ([`World::clashed_id_takes`]), which the status shows.
+  by_clash: usize,
   /// Whether an id was used twice.
   clashes: usize,
 }
@@ -912,6 +941,7 @@ fn tabs_and_a_desktop_in_one_folder() {
     run.into_iter().map(|r| r.join().unwrap()).collect()
   });
   let (mut rounds, mut sum) = (0, Round::default());
+  let mut clash_seeds = Vec::new();
   let mut kinds: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
   for (seed, r) in all.into_iter().flatten() {
     rounds += 1;
@@ -920,6 +950,8 @@ fn tabs_and_a_desktop_in_one_folder() {
         sum.things += r.things;
         sum.lost += r.lost;
         sum.one_id += r.one_id;
+        sum.by_clash += r.by_clash;
+        clash_seeds.extend((r.by_clash > 0).then_some(seed));
         sum.clashes += r.clashes;
       }
       Err(e) => {
@@ -930,11 +962,13 @@ fn tabs_and_a_desktop_in_one_folder() {
     }
   }
   println!(
-    "{rounds} rounds, {} failed, {} strokes and tokens, {} lost and reported, {} lost under one id, {} clashes",
+    "{rounds} rounds, {} failed, {} strokes and tokens, {} lost and reported, {} lost under one id, {} to a clash {:?}, {} clashes",
     kinds.values().map(Vec::len).sum::<usize>(),
     sum.things,
     sum.lost,
     sum.one_id,
+    sum.by_clash,
+    clash_seeds.iter().take(20).collect::<Vec<_>>(),
     sum.clashes
   );
   for (k, all) in &kinds {
