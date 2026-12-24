@@ -513,7 +513,8 @@ impl Opened {
     let (notebook, device, read_only) = (store.notebook_id(), store.device(), store.is_read_only());
     let own = own_log(device);
     // the news says it again if it is still so; the id may be another one than when `pause` noted it
-    store.storage_mut().unreadable.retain(|p, _| !p.starts_with("log/"));
+    let listed = &mut store.storage_mut().unreadable;
+    let logs_away: Vec<_> = listed.extract_if(.., |p, _| p.starts_with("log/")).collect();
 
     let rel = |p: &str| p.strip_prefix(&root).map(str::to_string);
     let files = news.files.into_iter().filter_map(|(p, b)| Some((rel(&p)?, b)));
@@ -617,6 +618,11 @@ impl Opened {
     }
     if let Err(e) = read {
       if rewrite && !swapped {
+        // nothing was taken in: what was away before still is
+        if let Some(store) = self.editor.store_mut() {
+          let others = logs_away.into_iter().filter(|(p, _)| !p.starts_with(&own));
+          store.storage_mut().unreadable.extend(others);
+        }
         let stub = sides.keys().any(|p| p.starts_with(&own) && p.ends_with(".icloud"));
         let why = sides
           .iter()
@@ -1435,6 +1441,27 @@ mod tests {
     assert_eq!(opened.editor.store().unwrap().device(), own);
     me.save(&mut opened, false);
     assert_eq!(me.open().1, own, "stored with the save");
+  }
+
+  #[test]
+  fn a_follow_that_fails_keeps_the_other_unreadable_logs_listed() {
+    let (files, _) = notebook_folder("Notes.oxnote/");
+    let other = format!("log/{}/00000000.jsonl", Uuid::from_u128(9));
+    let away = vec![(format!("Notes.oxnote/{other}"), "not downloaded".to_string())];
+    let mut opened = open_files(files, away, &installation(), Vec::new()).unwrap();
+    let page = opened.editor.index().pages().next().unwrap().id;
+    opened.editor.open_page(page).unwrap();
+    stroke(&mut opened.editor, 10.0);
+    let listed = |o: &Opened| o.sync_status().unwrap().unreadable.iter().any(|u| u.path == other);
+    assert!(listed(&opened));
+    let found = FolderNews {
+      unreadable: vec![(opened.changed_files().remove(0), "locked".into())],
+      ..FolderNews::default()
+    };
+    opened.follow(found, None).unwrap_err();
+    assert!(listed(&opened), "nothing changed");
+    opened.follow(FolderNews::default(), None).unwrap();
+    assert!(!listed(&opened), "the news says it again if it is still so");
   }
 
   #[test]
