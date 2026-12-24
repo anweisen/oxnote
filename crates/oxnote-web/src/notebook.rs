@@ -328,6 +328,8 @@ pub struct Opened {
   baseline: HashMap<String, usize>,
   /// The sizes of the log files before this page wrote to them.
   before: HashMap<String, usize>,
+  /// See [`Opened::note_stored`].
+  stored: String,
 }
 
 impl Opened {
@@ -424,7 +426,7 @@ impl Opened {
     Some(
       self
         .installation
-        .merged_json(stored, store.notebook_id(), store.device()),
+        .merged_json(stored, &self.stored, store.notebook_id(), store.device()),
     )
   }
 
@@ -436,6 +438,12 @@ impl Opened {
       store.end_session();
     }
     self.remembered(stored)
+  }
+
+  /// `json` is what the browser remembers from now on. An id that was in it and is gone later was given up by another
+  /// tab; one that never was is only not stored yet. [`Opened::follow`] notes what it is given.
+  pub fn note_stored(&mut self, json: &str) {
+    self.stored = json.to_string();
   }
 
   /// Who writes the notebook; `None` for OneNote files.
@@ -530,9 +538,10 @@ impl Opened {
       // the other tab's records are newer than what this one read when it opened
       let now = match read_only && !stored.is_empty() {
         true => stored.to_string(),
-        false => self.installation.merged_json(stored, notebook, device),
+        false => self.installation.merged_json(stored, &self.stored, notebook, device),
       };
       self.installation.load_json(&now);
+      self.stored = stored.to_string();
     }
     // written by this page, which did not get to note it, or the same bytes with a new date
     let baseline = &mut self.baseline;
@@ -786,6 +795,7 @@ pub fn open_files(
       root,
       before: log_sizes(&baseline),
       baseline,
+      stored: String::new(),
     });
   }
   let mut set = MemoryFiles::new();
@@ -806,6 +816,7 @@ pub fn open_files(
     root: String::new(),
     baseline: HashMap::new(),
     before: HashMap::new(),
+    stored: String::new(),
   })
 }
 
@@ -998,6 +1009,14 @@ mod tests {
 
   impl Browser {
     fn open(&mut self) -> (Opened, uuid::Uuid) {
+      let mut opened = self.open_unnoted();
+      opened.note_stored(&self.stored);
+      let device = opened.editor.store().unwrap().device();
+      (opened, device)
+    }
+
+    /// The page dies, or cannot store, before it knows that the browser has the id.
+    fn open_unnoted(&mut self) -> Opened {
       let me = MemoryInstallation::default();
       me.load_json(&self.stored);
       let files = self.folder.clone().into_iter().collect();
@@ -1005,13 +1024,13 @@ mod tests {
       self.stored = me.to_json();
       let page = opened.editor.materialize().unwrap().pages().next().unwrap().id;
       opened.editor.open_page(page).unwrap();
-      let device = opened.editor.store().unwrap().device();
-      (opened, device)
+      opened
     }
 
     /// Writes back as the page does; `dies` before it remembers the end.
     fn save(&mut self, opened: &mut Opened, dies: bool) {
       self.stored = opened.remembered(&self.stored).unwrap();
+      opened.note_stored(&self.stored);
       for path in opened.changed_files() {
         let bytes = opened.file(&path).unwrap();
         opened.mark_saved(&path, bytes.len());
@@ -1019,6 +1038,7 @@ mod tests {
       }
       if !dies {
         self.stored = opened.remembered_after_saving(&self.stored).unwrap();
+        opened.note_stored(&self.stored);
       }
     }
 
@@ -1338,6 +1358,83 @@ mod tests {
     assert_ne!(opened.editor.store().unwrap().device(), device);
     me.save(&mut opened, false);
     assert_eq!(strokes(&me.open().0) - before, 2);
+  }
+
+  /// A browser whose folder came back from a backup: the notebook is written as an id of its own.
+  fn restored() -> (Browser, Opened, Uuid) {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, first) = me.open();
+    stroke(&mut opened.editor, 10.0);
+    me.save(&mut opened, false);
+    let backup = me.folder.clone();
+    stroke(&mut opened.editor, 40.0);
+    me.save(&mut opened, false);
+    me.folder = backup;
+    let (opened, own) = me.open();
+    assert_ne!(own, first);
+    let now = MemoryInstallation::default();
+    now.load_json(&me.stored);
+    assert_eq!(now.device(), Some(first), "other notebooks keep the browser's id");
+    (me, opened, own)
+  }
+
+  #[test]
+  fn an_id_of_one_notebook_that_another_tab_gave_up_does_not_come_back() {
+    for saved in [false, true] {
+      let (mut me, mut opened, own) = restored();
+      let before = strokes(&opened);
+      stroke(&mut opened.editor, 70.0);
+      if saved {
+        me.save(&mut opened, false);
+      }
+      // a clashed copy of the notebook
+      let mut other = MemoryInstallation::default();
+      other.load_json(&me.stored);
+      other.forget(own).unwrap();
+      me.stored = other.to_json();
+      stroke(&mut opened.editor, 100.0);
+      assert!(opened.id_lost(&me.stored));
+      let new = opened.follow(FolderNews::default(), Some(&me.stored)).unwrap();
+      let device = opened.editor.store().unwrap().device();
+      assert_ne!(device, own, "saved before: {saved}");
+      me.stored = new.expect("a new id to remember");
+      opened.note_stored(&me.stored);
+      me.save(&mut opened, false);
+      let now = MemoryInstallation::default();
+      now.load_json(&me.stored);
+      let notebook = opened.editor.store().unwrap().notebook_id();
+      assert!(!now.knows(notebook, own) && now.knows(notebook, device));
+      let (again, id) = me.open();
+      assert_eq!((id, strokes(&again) - before), (device, 2));
+    }
+  }
+
+  /// The browser could not store the new id, or the page had no chance to.
+  #[test]
+  fn an_id_that_was_never_stored_is_not_taken_for_one_given_up() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, _) = me.open();
+    stroke(&mut opened.editor, 10.0);
+    me.save(&mut opened, false);
+    let backup = me.folder.clone();
+    stroke(&mut opened.editor, 40.0);
+    me.save(&mut opened, false);
+    me.folder = backup;
+    let not_stored = me.stored.clone();
+    let mut opened = me.open_unnoted();
+    let own = opened.editor.store().unwrap().device();
+    me.stored = not_stored;
+    stroke(&mut opened.editor, 70.0);
+    assert_eq!(opened.follow(FolderNews::default(), Some(&me.stored)).unwrap(), None);
+    assert_eq!(opened.editor.store().unwrap().device(), own);
+    me.save(&mut opened, false);
+    assert_eq!(me.open().1, own, "stored with the save");
   }
 
   #[test]

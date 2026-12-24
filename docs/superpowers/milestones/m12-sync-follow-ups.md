@@ -134,6 +134,9 @@ Status: done (2026-12-24; from the M12-1 review, older than M12). Rules and limi
 - If the folder or the log cannot be read then, edits pause, what is not saved stays, and the save is tried again. A tab
   that opens or takes over a notebook whose log cannot be read goes on by itself, with its id, once it can.
 - What a tab may do is one state in `web/main.js`; Save in a tab that only reads writes nothing and says why.
+- (2026-12-25) An id that another tab gave up stays given up, also one that only this notebook has: it came back with the
+  next save, and the tab went on writing as an id that somebody else writes as. What was in the browser's storage when
+  this tab last read or stored it, and is gone now, was given up; an id that never was in it is still to be stored.
 - Left: what another program writes to the log between that look and the end of `close()` is lost. A tab without Web
   Locks has only the look.
 - Measured (Chromium, interleaved with the version before, both orders, medians): save of a 1 MB log 11.9 to 10.2 ms, of

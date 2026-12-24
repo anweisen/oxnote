@@ -513,6 +513,13 @@ impl Viewer {
     self.installation.to_json()
   }
 
+  /// The browser remembers `json` now ([`Opened::note_stored`]).
+  pub fn installation_stored(&mut self, json: &str) {
+    if let Some(opened) = &mut self.opened {
+      opened.note_stored(json);
+    }
+  }
+
   /// To be stored in place of `stored` before the changed files are written back.
   pub fn installation_before_saving(&self, stored: &str) -> Option<String> {
     self.opened.as_ref()?.remembered(stored)

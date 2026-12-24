@@ -828,6 +828,7 @@ function storeInstallation(json) {
     if (!json) return;
     localStorage.setItem("oxnote-installation", json);
     lastStored = json;
+    viewer.installation_stored(json);
   } catch (e) {
     lastStored = null;
     console.warn("device id not saved", e);

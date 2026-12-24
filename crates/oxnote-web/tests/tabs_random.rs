@@ -296,6 +296,7 @@ impl World {
     }
     let mut open = open_files(files.clone().into_iter().collect(), bad, &me, Vec::new())?;
     self.stored = me.to_json();
+    open.note_stored(&self.stored);
     let _ = open.editor.open_page(PAGE);
     let mut t = Tab {
       open,
@@ -345,6 +346,7 @@ impl World {
         t.logs = now;
         if let Some(json) = new {
           self.stored = json;
+          t.open.note_stored(&self.stored);
         }
         let writes = !t.open.editor.store().unwrap().is_read_only();
         self.tend(t, writes);
@@ -379,6 +381,7 @@ impl World {
       let paths = t.open.changed_files();
       if !paths.is_empty() {
         self.stored = t.open.remembered(&self.stored).unwrap();
+        t.open.note_stored(&self.stored);
       }
       let mut foreign = false;
       for path in paths {
@@ -399,6 +402,7 @@ impl World {
       if !foreign {
         if !dies {
           self.stored = t.open.remembered_after_saving(&self.stored).unwrap();
+          t.open.note_stored(&self.stored);
         }
         return Ok(!dies);
       }

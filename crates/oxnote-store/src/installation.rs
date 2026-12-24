@@ -163,14 +163,16 @@ impl MemoryInstallation {
   }
 
   /// `json`, which another tab may have changed, with what this one wrote into `notebook` as `device` put in; not if
-  /// `device` was forgotten there.
-  pub fn merged_json(&self, json: &str, notebook: NotebookId, device: Uuid) -> String {
+  /// `device` was forgotten there: it was in `last`, what this tab read or stored last.
+  pub fn merged_json(&self, json: &str, last: &str, notebook: NotebookId, device: Uuid) -> String {
     let mine = self.stored().clone();
-    let mut stored: Stored = serde_json::from_str(json).unwrap_or_default();
+    let read = |json| serde_json::from_str::<Stored>(json).unwrap_or_default();
+    let has = |s: &Stored| s.device == Some(device) || s.logs.contains_key(&device);
+    let mut stored = read(json);
     if stored.device.is_none() {
       stored = mine;
     } else if let Some(log) = mine.logs.get(&device).and_then(|l| l.get(&notebook))
-      && (stored.device == Some(device) || stored.logs.contains_key(&device) || mine.device != Some(device))
+      && (has(&stored) || !has(&read(last)))
     {
       stored.logs.entry(device).or_default().insert(notebook, log.clone());
     }
