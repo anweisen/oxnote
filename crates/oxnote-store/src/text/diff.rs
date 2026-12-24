@@ -5,6 +5,8 @@
 //! the words that both have say where they belong together ([`landmarks`]), which leaves shorter texts between them to
 //! compare. What two texts have in common by chance goes at the end ([`thin`]).
 
+use std::cell::Cell;
+
 use super::ascending;
 use super::marked::{NEW_BREAK, OLD_BREAK};
 
@@ -103,23 +105,37 @@ pub(super) fn common(a: &str, b: &str) -> (usize, usize) {
   (start, end)
 }
 
-/// How many stretches between two changes may stay in one commit. Yrs takes a text apart around each of them, here and
-/// on every device that reads it, and copies what is behind that place each time.
-pub(super) struct Limit(usize);
+/// How much longer a commit may take than one that writes each paragraph again from its first change to its last. All
+/// is counted in bytes that could be written in the same time, about 2.5 ns each: comparing takes some, and so does what
+/// stays, as Yrs takes the text apart at both ends of it, here and on every device that reads it. What stays is not
+/// written, which pays for that.
+pub(super) struct Budget(pub(super) isize);
 
-impl Limit {
-  /// A stretch of that many bytes takes no longer than writing it again would, so it does not count.
-  const PAYS: usize = 256;
+impl Budget {
+  /// About 0.06 ms: enough for ten places close to each other at the start of 200 KB.
+  const COMMIT: isize = 24_000;
+  /// For each step of [`few_changes`].
+  const STEP: isize = 3;
+  /// So many bytes of each text are compared in the time in which one is written. What one of them has more has to be
+  /// written or deleted anyway.
+  const COMPARED: isize = 2;
+  /// For taking a text apart at one place, and so many bytes behind it, which are copied, for one more.
+  const PLACE: isize = 400;
+  const COPIED: isize = 100;
 
-  /// For a commit into a text of `len` bytes: about 0.1 ms, but enough for an edit in ten places.
-  pub(super) fn of(len: usize) -> Self {
-    Self((400_000 / len.max(1)).clamp(10, 32))
+  pub(super) fn new() -> Self {
+    Self(Self::COMMIT)
+  }
+
+  /// What it takes to take a paragraph apart that goes on for `behind` bytes.
+  fn split(behind: usize) -> isize {
+    Self::PLACE + behind as isize / Self::COPIED
   }
 }
 
-/// The text of `old` that stays in `new`, in order and without empty stretches: what both begin and end with, and the
-/// longest stretches between, as many as `limit` still has.
-pub(super) fn same(old: &str, new: &str, limit: &mut Limit) -> Vec<Same> {
+/// The text of `old` that stays in `new`, in order and without empty stretches: what both begin and end with, and of
+/// what is between as much as `budget` allows, the longest stretches first.
+pub(super) fn same(old: &str, new: &str, budget: &mut Budget) -> Vec<Same> {
   let (start, end) = common(old, new);
   let (old_end, new_end) = (old.len() - end, new.len() - end);
   let mut out = Vec::new();
@@ -129,26 +145,18 @@ pub(super) fn same(old: &str, new: &str, limit: &mut Limit) -> Vec<Same> {
     let texts = Texts {
       old,
       new,
-      most: limit.0,
+      left: Cell::new(budget.0),
     };
     let mut found = Vec::new();
-    if limit.0 > 0 {
+    if budget.0 > 0 {
       texts.compare(part, ROUNDS, &mut found);
     } else {
       found.extend(texts.middle(part));
     }
     texts.cut(&mut found);
     found = thin(&texts, found, part);
-    if limit.0 == 0 {
-      found.retain(|s| s.len >= Limit::PAYS);
-    } else if found.len() > limit.0 {
-      longest(&mut found, limit.0);
-      if found.iter().map(|s| s.len).sum::<usize>() < (old_end - start).min(new_end - start) / FEW {
-        // so little stays that it is not worth taking a long text apart
-        found.clear();
-      }
-    }
-    limit.0 -= found.iter().filter(|s| s.len < Limit::PAYS).count();
+    // what one paragraph saves is not for others to use: these are estimates
+    budget.0 = affordable(&mut found, part, old.len(), texts.left.get()).min(budget.0);
     texts.grow(found, part, &mut out);
   }
   push(&mut out, old_end, new_end, end);
@@ -206,8 +214,8 @@ type Part = [usize; 4];
 struct Texts<'a> {
   old: &'a str,
   new: &'a str,
-  /// How many stretches may stay.
-  most: usize,
+  /// Of the [`Budget`].
+  left: Cell<isize>,
 }
 
 impl Texts<'_> {
@@ -219,7 +227,7 @@ impl Texts<'_> {
   fn compare(&self, part: Part, rounds: usize, out: &mut Vec<Same>) {
     let [from, to, new_from, new_to] = part;
     let (a, b) = self.bytes(part);
-    if a.is_empty() || b.is_empty() || out.len() > self.most {
+    if a.is_empty() || b.is_empty() || self.left.get() < 0 {
       return;
     }
     let at = |s: Same| Same {
@@ -227,11 +235,14 @@ impl Texts<'_> {
       new: s.new + new_from,
       len: s.len,
     };
+    let mut steps = 0;
     let few = if a.is_ascii() && b.is_ascii() {
-      few_changes(a, b)
+      few_changes(a, b, &mut steps)
     } else {
-      self.few_characters(part)
+      self.few_characters(part, &mut steps)
     };
+    let took = steps as isize * Budget::STEP + a.len().min(b.len()) as isize / Budget::COMPARED;
+    self.left.set(self.left.get() - took);
     if let Some(found) = few {
       return out.extend(found.into_iter().map(at));
     }
@@ -257,10 +268,6 @@ impl Texts<'_> {
     let found = thin(self, found, part);
     if found.iter().map(|s| s.len).sum::<usize>() < a.len().min(b.len()) / FEW {
       return;
-    }
-    if found.len() > self.most {
-      // not all of them will stay, so what is between them does not matter
-      return out.extend(found);
     }
     let (mut old_at, mut new_at) = (from, new_from);
     for s in found {
@@ -295,10 +302,10 @@ impl Texts<'_> {
   }
 
   /// [`few_changes`] for text whose characters have several bytes.
-  fn few_characters(&self, [from, to, new_from, new_to]: Part) -> Option<Vec<Same>> {
+  fn few_characters(&self, [from, to, new_from, new_to]: Part, steps: &mut usize) -> Option<Vec<Same>> {
     let old: Vec<char> = self.old.get(from..to)?.chars().collect();
     let new: Vec<char> = self.new.get(new_from..new_to)?.chars().collect();
-    let mut found = few_changes(&old, &new)?;
+    let mut found = few_changes(&old, &new, steps)?;
     let bytes = |s: &[char]| s.iter().map(|c| c.len_utf8()).sum::<usize>();
     let mut last = Same { old: 0, new: 0, len: 0 };
     let (mut old_at, mut new_at) = (0, 0);
@@ -391,23 +398,35 @@ fn thin(texts: &Texts, found: Vec<Same>, [from, to, new_from, new_to]: Part) -> 
   kept.map(|(s, _)| *s).collect()
 }
 
-/// Leaves the `n` longest of `found`.
-fn longest(found: &mut Vec<Same>, n: usize) {
-  if found.len() <= n {
-    return;
-  }
+/// Leaves of `found` what is written faster than the text is taken apart around it, and of the rest, the longest first,
+/// what `left` still pays for. Gives what is left then.
+fn affordable(found: &mut Vec<Same>, [from, to, ..]: Part, len: usize, mut left: isize) -> isize {
   let mut order: Vec<usize> = (0..found.len()).collect();
   order.sort_by_key(|i| std::cmp::Reverse(found.get(*i).map(|s| s.len)));
   let mut stay = vec![false; found.len()];
-  for i in order.into_iter().take(n) {
-    stay.get_mut(i).into_iter().for_each(|s| *s = true);
+  let stays = |stay: &[bool], i: usize| stay.get(i).is_some_and(|s| *s);
+  for i in order {
+    let Some(s) = found.get(i) else { continue };
+    let before = i.checked_sub(1).filter(|i| stays(&stay, *i)).and_then(|i| found.get(i));
+    let behind = found.get(i + 1).filter(|_| stays(&stay, i + 1));
+    // where it is not taken apart anyway
+    let start = (s.old != before.map_or(from, Same::old_end)).then(|| Budget::split(len - s.old));
+    let end = (s.old_end() != behind.map_or(to, |s| s.old)).then(|| Budget::split(len - s.old_end()));
+    let gain = s.len as isize - start.unwrap_or(0) - end.unwrap_or(0);
+    if (gain >= 0 || left + gain >= 0)
+      && let Some(stay) = stay.get_mut(i)
+    {
+      *stay = true;
+      left += gain;
+    }
   }
   let mut stay = stay.into_iter();
   found.retain(|_| stay.next().unwrap_or_default());
+  left
 }
 
 /// What stays if `a` becomes `b` with the fewest changes (Myers' diff); `None` if that are many for texts as long.
-fn few_changes<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<Same>> {
+fn few_changes<T: PartialEq>(a: &[T], b: &[T], steps: &mut usize) -> Option<Vec<Same>> {
   /// After so many changes, texts that belong together have got further than four times as far.
   const EARLY: usize = 16;
   let (n, m) = (a.len(), b.len());
@@ -447,6 +466,7 @@ fn few_changes<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<Same>> {
       furthest = furthest.max(x + y);
     }
     rows.extend_from_slice(&now);
+    *steps = rows.len();
     if found.is_some() {
       break;
     }

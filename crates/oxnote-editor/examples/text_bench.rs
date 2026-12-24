@@ -15,7 +15,10 @@
 //! `text_bench reads [n]` measures what another device takes for 1, 10 and 100 commits, the first after opening from
 //! a snapshot, and for opening without one, for all of these boxes.
 //! `text_bench ranges [n] [case]` measures commits that change several places at once, median of `n` each, and their
-//! size and what opening the folder takes for each (`many`: in all paragraphs, `back` is a letter typed after that); only the cases whose name has `case` in it.
+//! size and what opening the folder takes for each (`many`: in all paragraphs, `back` is a letter typed after that);
+//! only the cases whose name has `case` in it.
+//! `text_bench grid [n] [case] [bytes]` does what `many` does for one change each 10 to 5,000 bytes, in texts of 4 KB to 1 MB (or
+//! only of `bytes`) of paragraphs of 100 bytes to 1 MB.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -751,7 +754,7 @@ fn bench_change(what: &str, text: &str, others: usize, times: usize, change: Cha
 
 /// A commit that makes `change` in all paragraphs of `size` bytes, a letter typed after that, and opening the folder
 /// then, each time with a new store.
-fn bench_many(what: &str, size: usize, count: usize, times: usize, change: fn(&str) -> String) {
+fn bench_many(what: &str, size: usize, count: usize, times: usize, change: impl Fn(&str) -> String) {
   if std::env::args().nth(3).is_some_and(|case| !what.contains(&case)) {
     return;
   }
@@ -860,6 +863,45 @@ fn bench_ranges(times: usize) {
   });
 }
 
+/// Commits that change something each so many bytes: a letter for another one, a word for another one, a word put in.
+fn bench_grid(times: usize) {
+  let only: Option<usize> = std::env::args().nth(4).map(|n| n.parse().expect("a number of bytes"));
+  let texts = [4000, 16_000, 60_000, 200_000, 1_000_000];
+  for &text in texts.iter().filter(|n| only.is_none_or(|only| only == **n)) {
+    for size in [100, 500, 2000, 10_000, 50_000, 200_000, 1_000_000] {
+      if size > text {
+        continue;
+      }
+      for each in [10, 30, 100, 270, 600, 1500, 5000] {
+        if each > size {
+          continue;
+        }
+        let places = |t: &str| {
+          (0..t.len() / each)
+            .map(|n| each * n + each / 2)
+            .rev()
+            .collect::<Vec<_>>()
+        };
+        bench_many(&format!("letter each {each}"), size, text / size, times, |t| {
+          let mut out = t.to_string();
+          for at in places(t) {
+            out.replace_range(at..at + 1, "X");
+          }
+          out
+        });
+        bench_many(&format!("word in each {each}"), size, text / size, times, |t| {
+          let mut out = t.to_string();
+          for at in places(t) {
+            let at = t[at..].find(' ').map_or(t.len(), |n| at + n);
+            out.insert_str(at, " new");
+          }
+          out
+        });
+      }
+    }
+  }
+}
+
 fn main() {
   let mut args = std::env::args().skip(1);
   let what = args.next();
@@ -874,6 +916,10 @@ fn main() {
     }
     Some("ranges") => {
       bench_ranges(lines);
+      return;
+    }
+    Some("grid") => {
+      bench_grid(lines);
       return;
     }
     Some("removed") => {

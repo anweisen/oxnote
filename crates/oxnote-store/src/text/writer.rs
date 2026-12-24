@@ -162,7 +162,7 @@ impl TextWriter {
       Some(held) => (held, unique_ids(&typed.items)),
       None => (shown, Cow::Borrowed(&*typed.items)),
     };
-    let mut limit = diff::Limit::of(self.len);
+    let mut budget = diff::Budget::new();
     let mut edits = Vec::new();
     let mut changed = ChangedText::new();
     let (mut pieces, mut others) = (Vec::new(), Vec::new());
@@ -202,7 +202,7 @@ impl TextWriter {
       let new = new.get(to)?;
       let paired = items.first().zip(new.first()).filter(|(a, b)| id_of(a) == id_of(b));
       let first = paired.and(here.first()).map(|p| p.id);
-      let change = marked::change(&raw, first, new, self.tail, fence, &mut limit)?;
+      let change = marked::change(&raw, first, new, self.tail, fence, &mut budget)?;
       let start = at;
       at += raw.len();
       if change.edits.is_empty() {

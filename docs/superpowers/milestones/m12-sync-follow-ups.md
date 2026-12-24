@@ -92,23 +92,24 @@ Status: implemented, in review (2026-12-24; from the M12-1 review, 2026-12-22; o
 old and the new text (`text/diff.rs`) and writes several ranges; the format is unchanged. How, and what is still written
 again: "What stays between changes" and "What stays imperfect" in `specs/2026-12-23-m12-text-format-design.md`.
 
-- Both ends of a 200 KB paragraph changed: 0.64 -> 0.14 ms, the operation 266,822 -> 147 bytes, reading it 1.27 ->
+- Both ends of a 200 KB paragraph changed: 0.64 -> 0.11 ms, the operation 266,822 -> 147 bytes, reading it 1.22 ->
   0.01 ms. On the web 3.5 -> 2.5 ms. Typing in one place, restyling, refresh and opening take as long as before.
-- Fix round 1 (2026-12-24): a commit has a limit of 10 to 32 ranges beside the first one (`diff::Limit`). Without it, a
-  word replaced all over a 200 KB paragraph took up to 150 ms instead of 0.8, and opening and typing after it were slower
-  too.
+- Fix rounds 1 and 2 (2026-12-24): a commit has a budget for the time that ranges take beside one replacement per
+  paragraph (`diff::Budget`). Without it, a word replaced all over a 200 KB paragraph took up to 150 ms instead of 0.8,
+  a letter each 270 bytes in 1 MB 24 instead of 8, and opening and typing after it were slower too.
 - Slower, once per commit (ms; web = wasm in Node):
 
   | Commit | Before | After | Web before | Web after |
   |---|---|---|---|---|
-  | both ends of 60 bytes | 0.0070 | 0.0074 | | |
   | ten places in 1 KB | 0.006 | 0.022 | | |
-  | 10 KB pasted and both ends changed in 1 KB | 0.022 | 0.029 | | |
-  | another text of 1, 16, 200 KB | 0.007, 0.030, 0.38 | 0.014, 0.046, 0.55 | | |
-  | each e to E in 0.5, 4, 16 KB | 0.013, 0.026, 0.072 | 0.025, 0.092, 0.145 | 0.04, 0.10, 0.31 | 0.09, 0.24, 0.46 |
-  | the same in 60, 200 KB | 0.25, 0.84 | 0.31, 0.98 | 1.06, 3.50 | 1.27, 4.07 |
-  | the same in 20 and 400 paragraphs of 500 bytes | 0.12, 2.78 | 0.18, 2.95 | 6.9 (400) | 7.3 (400) |
-  | "the" to "le" in 400 paragraphs of 500 bytes | 2.59 | 2.86 | 5.5 | 5.9 |
+  | 10 KB pasted and both ends changed in 1 KB | 0.020 | 0.026 | | |
+  | another text of 1, 16, 200 KB | 0.006, 0.029, 0.36 | 0.014, 0.044, 0.52 | | |
+  | each e to E in 0.5, 4, 16 KB | 0.013, 0.025, 0.070 | 0.026, 0.080, 0.118 | 0.04, 0.10, 0.31 | 0.09, 0.23, 0.44 |
+  | the same in 60, 200 KB | 0.25, 0.80 | 0.29, 0.94 | 1.10, 3.54 | 1.30, 4.08 |
+  | the same in 20 and 400 paragraphs of 500 bytes | 0.12, 2.71 | 0.17, 2.93 | 6.2 (400) | 6.7 (400) |
+  | a letter each 270 bytes in 75 paragraphs of 2,700 bytes | | | 3.90 | 4.07 |
+  | a word or letter each 600 to 1,500 bytes in one paragraph of 200 KB | 0.85 to 0.87 | 1.02 to 1.14 | | |
+  | the same in one paragraph of 1 MB | 5.1 to 5.2 | 5.8 to 6.6 | | |
 
 Problem: the editor commits a text box when typing pauses. Changes at its start and its end in one commit are written as
 one replacement of everything between them. When two devices do that at the same time, the merged text holds the

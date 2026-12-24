@@ -598,14 +598,14 @@ pub(super) fn change(
   new: &[TextItem],
   tail: NodeId,
   fence: bool,
-  limit: &mut diff::Limit,
+  budget: &mut diff::Budget,
 ) -> Option<Change> {
   let mut paragraphs = Vec::with_capacity(new.len());
   for (i, item) in new.iter().enumerate() {
     let TextItem::Paragraph(p) = item else { return None };
     paragraphs.push((p, first.filter(|_| i == 0).unwrap_or(p.id)));
   }
-  let mut out = Change::of(raw, edits(raw, first.is_some(), &paragraphs, tail, limit), tail);
+  let mut out = Change::of(raw, edits(raw, first.is_some(), &paragraphs, tail, budget), tail);
   let pairs = out.items.iter().zip(&paragraphs);
   let is_new = |(a, b): (&TextItem, &(&Paragraph, NodeId))| matches!(a, TextItem::Paragraph(p) if same(p, b.0));
   if out.items.len() != new.len() || !pairs.into_iter().all(is_new) {
@@ -1047,7 +1047,7 @@ impl<'a> Edits<'a> {
 }
 
 /// What turns `raw` into a text of `new`; `paired` if the first paragraph of both is the same one.
-fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId, limit: &mut diff::Limit) -> Vec<Edit> {
+fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId, budget: &mut diff::Budget) -> Vec<Edit> {
   let tokens: Vec<Token> = Tokens::new(raw).collect();
   let parts = parts(&tokens, tail);
   let (Some(first), Some((p, _))) = (parts.first(), new.first()) else {
@@ -1106,7 +1106,7 @@ fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId, li
   // paragraphs begun before a place
   let begun = |breaks: &[usize], place: usize| breaks.partition_point(|b| *b < place);
   let part_at = |place: usize| parts.get((begun(&breaks, place) + usize::from(paired)).saturating_sub(1));
-  for s in diff::same(&old, &new.text, limit) {
+  for s in diff::same(&old, &new.text, budget) {
     let (token, to) = find(s.old);
     let want = new.style(s.new);
     let ends = begun(&breaks, old_at) < begun(&breaks, s.old);
@@ -1190,7 +1190,7 @@ pub fn fuzz_marked_text(data: &[u8]) {
         &new,
         tail,
         fence,
-        &mut diff::Limit::of(old.len()),
+        &mut diff::Budget::new(),
       ) else {
         continue;
       };

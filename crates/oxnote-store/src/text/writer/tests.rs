@@ -659,20 +659,44 @@ fn each(text: &str) -> String {
   text.replace("77", "x")
 }
 
-/// (M12-3) However many places change, a commit takes the text apart in a few: each one costs a copy of what is behind
-/// it, here and on every other device.
+/// A letter for another one each `n` bytes.
+fn each_bytes(text: &str, n: usize) -> String {
+  let mut out = text.to_string();
+  for at in (n / 2..text.len()).step_by(n) {
+    out.replace_range(at..at + 1, "x");
+  }
+  out
+}
+
+/// (M12-3) However many places change, a commit takes the text apart in a few beside the one in each paragraph: each
+/// place costs a copy of what is behind it, here and on every other device.
 #[test]
 fn a_commit_writes_a_limited_number_of_ranges() {
-  // of short paragraphs some have a long middle, which does not count
-  for (size, count, most) in [
-    (8000, 1, 33),
-    (16_000, 1, 26),
-    (200_000, 1, 11),
-    (480, 20, 20 + 32),
-    (480, 400, 500),
+  let words = |text: &str| {
+    let word = |(i, w)| if i % 60 == 30 { "another" } else { w };
+    text.split(' ').enumerate().map(word).collect::<Vec<_>>().join(" ")
+  };
+  type Change<'a> = &'a dyn Fn(&str) -> String;
+  let letters: Change = &|text| each_bytes(text, 270);
+  for (size, count, change) in [
+    (8000, 1, &each as Change),
+    (16_000, 1, &each),
+    (200_000, 1, &each),
+    (480, 20, &each),
+    (480, 400, &each),
+    // stretches that are long, but not long enough to pay for themselves
+    (2700, 75, letters),
+    (2700, 370, letters),
+    (200_000, 1, letters),
+    (2000, 100, &words),
+    (2000, 500, &words),
+    (5000, 200, &words),
   ] {
-    let ranges = many_changes(size, count, each).0.ranges;
-    assert!((count..=most).contains(&ranges), "{ranges} in {count} of {size} bytes");
+    let ranges = many_changes(size, count, change).0.ranges;
+    assert!(
+      (count..=count + 50).contains(&ranges),
+      "{ranges} in {count} of {size} bytes"
+    );
   }
   // what is ordinary has a range for each place, wherever it is
   let ten = |text: &str| {

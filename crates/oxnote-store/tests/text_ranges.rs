@@ -137,6 +137,32 @@ fn a_paste_between_two_changes_leaves_the_rest() {
   assert_eq!(got.matches(&b).count(), 1);
 }
 
+/// Ten places in each of two long paragraphs, others on each device.
+#[test]
+fn many_changes_in_long_paragraphs_leave_the_rest() {
+  let paragraph = |n: usize| {
+    (0..12_500)
+      .map(|i| format!("{:07} ", n * 100_000 + i))
+      .collect::<String>()
+  };
+  let old = [paragraph(1), paragraph(2)].join("|");
+  let edit = |word: &str, from: usize| {
+    let mut out = old.clone();
+    for n in (0..20).rev() {
+      let at = 8 * (1250 * n + from) + usize::from(n >= 10);
+      out.replace_range(at..at + 7, word);
+    }
+    out
+  };
+  let got = merged(&old, &edit("mine", 300), &edit("other", 900));
+  let count = |word| got.split([' ', '|']).filter(|w| *w == word).count();
+  assert_eq!((count("mine"), count("other")), (20, 20));
+  let mut rest: Vec<&str> = got.split([' ', '|']).filter(|w| w.len() == 7).collect();
+  assert_eq!(rest.len(), 25_000 - 40);
+  rest.dedup();
+  assert!(rest.is_sorted() && rest.len() == 25_000 - 40);
+}
+
 /// Also when the text that stays has another style, or no spaces.
 #[test]
 fn the_size_of_an_operation_does_not_grow_with_what_stays() {

@@ -200,17 +200,23 @@ between the common start and end is empty in one of the texts.
 4. **An insertion begins where a word does** (`slide`) if it can be said to begin in several places: in `ab |ac |ad`,
    not in `ab a|c a|d`. What another device puts in there does not come into a word then.
 
-5. **A limit for each commit** (`Limit`). Yrs takes a piece of text apart around each stretch that stays, here and on
-   every device that reads it, and copies what is behind that place each time: 5,600 ranges in 200 KB took 150 ms. So
-   32 stretches between changes may stay per commit, fewer in a text of more than 12 KB and 10 from 40 KB on. The
-   longest ones stay. If they are less than an eighth of the text between the first and the last change, none does. One
-   of 256 bytes or more takes no longer than writing it again and does not count. When nothing is left for further
-   paragraphs of the commit, only what is around their middle is looked at, so that a change of both ends still leaves a
-   long middle alone.
+5. **A budget for each commit** (`Budget`). Yrs takes a piece of text apart at both ends of each stretch that stays,
+   here and on every device that reads it, and copies what is behind that place in the piece each time: 5,600 ranges in
+   200 KB took 150 ms. So all is counted in bytes that could be written in the same time (about 2.5 ns each):
+   - Taking a paragraph apart at one place takes as long as 400 bytes and a hundredth of what is behind it there.
+     Comparing takes half of the shorter text and 3 for each step of `few_changes`.
+   - What stays need not be written, which pays for that. A stretch that pays for itself always stays. The others stay,
+     the longest first, while the commit has some of its 24,000 bytes left (0.06 ms).
+   - Once they are used up, further paragraphs are not compared. Only what is around their middle is looked at, and
+     stays if it pays for itself, so that text put in at both ends still leaves a long middle alone.
 
-The comparison takes time linear in both texts, and the limit keeps the rest of the commit so. The operation has the text
-that changed and some 10 bytes for each range. Many small changes close to each other can make it a little larger than
-one replacement: every third word of 300 bytes 534 -> 631 bytes.
+   Measured on a text that was not edited before, in which each paragraph is one piece. In smaller pieces it takes less.
+
+The comparison takes time linear in both texts. Beside it, the budget bounds what a commit takes longer than one
+replacement per paragraph, however many places change; stretches that pay for themselves are not counted, but each of
+them saves at least what it takes. The operation has the text that changed and some 10 bytes for each range. Many small
+changes close to each other can make it a little larger than one replacement: every third word of 300 bytes 534 -> 631
+bytes.
 
 **When a block does not show its document.** It shows its imported text until the first update that applies. The document
 has other ids where a log from before M12-8 repeats one, so an edit is compared with the document and not with the block.
@@ -293,9 +299,11 @@ The first three points are about styles only, the others are rare.
   other one puts a paragraph in right before it at the same time.
 - **Between two changes that are close** (M12-3), letters inside a replaced word, or only spaces, are written again if
   they are no longer than the changes on both sides, and so can be very short text beside a replacement of more than a
-  kilobyte. So is what is between more changes than the limit has: a word replaced all over a long text, or more than
-  about ten places in several paragraphs of one commit. They are doubled if the other device does the same there at the
-  same time. A paragraph that is moved is deleted and written again.
+  kilobyte. So is what the budget does not pay for: a word replaced all over a long text, or several places in many
+  paragraphs of one commit. In paragraphs of 200 to 2,000 bytes it is enough for two places in each of 11 to 13 of them
+  (in all if about 900 bytes are between), for five in 3 and ten in 2; in paragraphs of 10 KB for three places in all,
+  five in 7 and ten in 3; in paragraphs of 100 KB for ten in all. Text that is written again is doubled if the other
+  device does the same there at the same time. A paragraph that is moved is deleted and written again.
 - **Styles where both devices edit within the same few words** (M12-3) are wrong slightly more often than with one
   replacement per commit, as the text between now stays and takes the marks of both (1,807 against 1,313 of 184,116
   words).
@@ -428,8 +436,10 @@ known to the later one, and a `text_replaced` entry for typing that a replacemen
 - `text/marked/tests.rs`: `change` on random texts, what it keeps, linear time (also with many repeated ids). Fuzz
   target `marked_text`: any text is read the same as a whole and in two parts, and can be turned into any other. Its
   seeds and the inputs that once failed are in `fuzz/regressions/marked_text`.
-- `a_commit_writes_a_limited_number_of_ranges` in `text/writer/tests.rs` (M12-3) counts them for one long and many short
-  paragraphs, and that ten places stay ten.
+- `a_commit_writes_a_limited_number_of_ranges` in `text/writer/tests.rs` (M12-3) counts them for changes that are close
+  to each other or some hundred bytes apart, in one paragraph and in up to 500, up to 1 MB: at most 50 more than
+  paragraphs. `text_bench grid` looks for the slowest commits: one change each 10 to 5,000 bytes, in texts of 4 KB to
+  1 MB of paragraphs of 100 bytes to 1 MB.
 - `text/diff/tests.rs` (M12-3): what stays between changes and beside large pastes, words that are not torn apart, any
   two texts, linear time also for texts that repeat themselves.
 - `tests/text_ranges.rs` (M12-3): two devices that change both ends at the same time, the size of an operation, texts
