@@ -51,7 +51,7 @@ pub(crate) fn ink_pad(ink: &InkContent) -> f32 {
 }
 
 /// Uniform strokes use one path. For varying widths each line averages its endpoint diameters.
-fn stroke_svg(stroke: &Stroke, out: &mut String) {
+pub(crate) fn stroke_svg(stroke: &Stroke, out: &mut String) {
   let color = stroke.color.hex_rgb();
   let opacity = stroke.color.opacity();
   let opacity_attr = if opacity < 1.0 {

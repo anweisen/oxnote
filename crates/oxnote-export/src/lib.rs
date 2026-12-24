@@ -5,6 +5,7 @@
 //! - `md` / `html`: `index.<ext>`, one file per page under `<group>/<section>/`, and `assets/` holding referenced
 //!   assets as `<sha256>.<ext>` and rendered ink as `ink-<block id>.svg` (Markdown only; HTML inlines ink).
 
+mod highlight;
 mod html;
 mod markdown;
 mod svg;

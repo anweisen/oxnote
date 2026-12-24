@@ -2,10 +2,11 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use oxnote_core::{
-  Alignment, AssetId, BlockContent, FileContent, ImageContent, InkContent, ListKind, Notebook, Page, PdfPageContent,
-  Point, TextItem, TextRun,
+  Alignment, AssetId, Block, BlockContent, FileContent, ImageContent, InkContent, ListKind, Notebook, Page,
+  PdfPageContent, Point, Rect, TextItem, TextRun,
 };
 
+use crate::highlight::{Cover, layers, text_covers};
 use crate::svg::{has_highlighter, ink_pad, num, svg};
 use crate::{IndexEntry, absolute_positions, url_path};
 
@@ -52,9 +53,14 @@ pub fn page_html(nb: &Notebook, page: &Page, assets_prefix: &str) -> String {
     nb,
     prefix: assets_prefix,
   };
-  for block in &page.blocks {
+  let at = |block: &Block| {
     let p = positions[&block.id];
-    let (x, y) = (p.x + shift.x, p.y + shift.y);
+    Point::new(p.x + shift.x, p.y + shift.y)
+  };
+  let mut highlighter = layers(&page.blocks, at, |b| r.cover(b, at(b)));
+  for block in &page.blocks {
+    let Point { x, y } = at(block);
+    body.extend(highlighter.remove(&block.id));
     let (inner, w, h) = r.block(&block.content, block.size.map(|s| s.width).filter(|w| *w > 0.0));
     max_x = max_x.max(x + w.unwrap_or(300.0));
     max_y = max_y.max(y + h.unwrap_or(40.0));
@@ -110,7 +116,7 @@ impl Renderer<'_> {
       }
       BlockContent::Ink(i) => {
         let b = i.bounds().unwrap_or_default();
-        (self.ink(i), Some(b.size.width), Some(b.size.height))
+        (self.ink(i, false), Some(b.size.width), Some(b.size.height))
       }
       BlockContent::File(f) => (self.file(f), Some(150.0), Some(24.0)),
       BlockContent::PdfPage(p) => {
@@ -204,7 +210,7 @@ impl Renderer<'_> {
           out.push_str("</table>");
         }
         TextItem::Image(i) => out.push_str(&self.image(i)),
-        TextItem::Ink(i) => out.push_str(&self.ink(i)),
+        TextItem::Ink(i) => out.push_str(&self.ink(i, true)),
         TextItem::File(f) => out.push_str(&self.file(f)),
       }
     }
@@ -227,13 +233,32 @@ impl Renderer<'_> {
     }
   }
 
-  fn ink(&self, ink: &InkContent) -> String {
+  /// What `block`, drawn at `at`, does to the highlighter ink below it.
+  fn cover(&self, block: &Block, at: Point) -> Cover {
+    let size = match &block.content {
+      BlockContent::Image(i) => i.size.filter(|_| self.asset_url(i.asset).is_some()),
+      // without a preview only the frame of a page is drawn
+      BlockContent::PdfPage(p) if self.nb.resolve_pdf_page(p.page).is_none() || self.asset_url(p.preview).is_none() => {
+        return Cover::Nothing;
+      }
+      BlockContent::PdfPage(p) => p.size,
+      BlockContent::Text(t) if !text_covers(&t.items) => return Cover::Nothing,
+      BlockContent::Text(_) | BlockContent::File(_) => None,
+      BlockContent::Ink(_) => return Cover::Nothing,
+    };
+    size.map_or(Cover::Unknown, |s| {
+      Cover::Picture(Rect::new(at.x, at.y, s.width, s.height))
+    })
+  }
+
+  /// The strokes of an ink block or of ink in a text. The highlighter ink of blocks is in [`layers`].
+  fn ink(&self, ink: &InkContent, highlighter: bool) -> String {
     // the SVG's viewBox starts at the padded bounds, so shift it back to keep strokes at their block offsets
     let b = ink.bounds().unwrap_or_default();
     let pad = ink_pad(ink);
     let (x, y) = (num(b.origin.x - pad), num(b.origin.y - pad));
     // blending in an SVG stays inside it, so highlighter ink is a layer of its own over the page
-    let highlighter = match has_highlighter(ink) {
+    let highlighter = match highlighter && has_highlighter(ink) {
       true => format!(r#"<div class="highlighter">{}</div>"#, svg(ink, true, false)),
       false => String::new(),
     };
@@ -382,7 +407,7 @@ pub(crate) fn index_html(nb: &Notebook, index: &[IndexEntry]) -> String {
 mod tests {
   use super::*;
   use oxnote_core::{
-    Anchor, Block, Color, ContentHash, InkPoint, InkTool, Paragraph, PdfDocument, Stroke, StrokeId, TextContent,
+    Anchor, Block, Color, ContentHash, InkPoint, InkTool, Paragraph, PdfDocument, Size, Stroke, StrokeId, TextContent,
     TextStyle,
   };
 
@@ -504,19 +529,118 @@ mod tests {
         && !both.contains("z-index"),
       "{both}"
     );
-    // one box carries the margin of both, so they cannot separate below a paragraph
-    let (_, ink) = both
-      .split_once(r#"<div class="strokes" style="margin-left:0pt;margin-top:0pt">"#)
-      .expect("one box for the ink");
-    let ink = ink.strip_prefix(r#"<div class="highlighter"><svg"#).expect("first");
+    let (_, ink) = both.split_once(r#"<div class="block highlighter""#).expect("a layer");
     let (layer, rest) = ink.split_once("</div>").unwrap();
     assert!(
       layer.contains("#ffff00") && layer.contains(r#"<g opacity="0.45">"#),
       "{layer}"
     );
     assert!(!layer.contains("#0000ff"), "{layer}");
-    assert!(rest.starts_with("<svg"), "{rest}");
     assert!(rest.contains("#0000ff") && !rest.contains("#ffff00"), "{rest}");
-    assert!(!html(vec![pen]).contains(r#"class="highlighter""#));
+    assert!(!html(vec![pen.clone()]).contains(r#"highlighter""#));
+
+    // ink inside a text keeps a layer of its own, in the box that carries the margin of both
+    let mut page = Page::new("p");
+    let marker = stroke(InkTool::Highlighter, Color::rgb(255, 255, 0));
+    let items = vec![TextItem::Ink(InkContent {
+      strokes: vec![pen, marker],
+    })];
+    let text = BlockContent::Text(TextContent { items });
+    page.blocks.push(Block::new(Point::ZERO, text));
+    let html = page_html(&Notebook::new("nb"), &page, "");
+    assert!(
+      html.contains(r#"<div class="strokes" style="margin-left:0pt;margin-top:0pt"><div class="highlighter"><svg"#),
+      "{html}"
+    );
+  }
+
+  /// The parts of the page in drawing order: `H` and its strokes for a layer of highlighter ink, else the kind.
+  fn drawn(blocks: Vec<Block>, nb: &Notebook) -> Vec<String> {
+    let mut page = Page::new("p");
+    page.blocks = blocks;
+    let html = page_html(nb, &page, "");
+    let parts = html.split(r#"<div class="block "#).skip(1);
+    let part = |p: &str| {
+      let kind = p.split('"').next().unwrap();
+      let again = p.matches("<use ").map(|_| "again");
+      let widths = p.split("stroke-width=\"").skip(1).map(|w| w.split('"').next().unwrap());
+      let cuts = p.split("url(#").skip(1).map(|c| c.split(')').next().unwrap());
+      match kind {
+        "highlighter" => {
+          assert_eq!(p.matches("<g opacity=").count(), 1, "counted once: {p}");
+          let (widths, cuts): (Vec<_>, Vec<_>) = (widths.chain(again).collect(), cuts.collect());
+          format!("H {} {}", widths.join(","), cuts.join(","))
+            .trim_end()
+            .to_string()
+        }
+        kind => kind.to_string(),
+      }
+    };
+    parts.map(part).collect()
+  }
+
+  /// A highlighter stroke named by its width.
+  fn mark(width: f32, x0: f32, x1: f32) -> Block {
+    let stroke = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Highlighter,
+      color: Color::rgb(255, 255, 0),
+      width,
+      fit_to_curve: false,
+      points: vec![InkPoint::new(x0, 50.0), InkPoint::new(x1, 50.0)].into(),
+    };
+    Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![stroke] }))
+  }
+
+  /// Highlighter ink of several blocks counts once where it overlaps, as on the canvas, and stays above and below the
+  /// pictures it is above and below (M18-5).
+  #[test]
+  fn highlighter_ink_of_several_blocks_counts_once() {
+    let mut nb = Notebook::new("nb");
+    let asset = nb.add_asset(ContentHash::of(b"png"), 3, "image/png".into(), None);
+    let picture = |x: f32, size: Option<Size>| {
+      let content = ImageContent {
+        asset: Some(asset),
+        size,
+        ..Default::default()
+      };
+      Block::new(Point::new(x, 0.0), BlockContent::Image(content))
+    };
+    let at = |x: f32| picture(x, Some(Size::new(100.0, 100.0)));
+    let text = |highlight| {
+      let mut run = TextRun::plain("text");
+      run.style.highlight = highlight;
+      let p = Paragraph {
+        runs: vec![run],
+        ..Default::default()
+      };
+      let items = vec![TextItem::Paragraph(p)];
+      Block::new(Point::ZERO, BlockContent::Text(TextContent { items }))
+    };
+
+    let got = drawn(vec![mark(3.0, 0.0, 50.0), text(None), mark(4.0, 20.0, 90.0)], &nb);
+    assert_eq!(got, ["H 3,4", "ink", "text", "ink"]);
+    // beside the picture, across its edge twice and on it
+    let on = vec![
+      mark(3.0, 0.0, 50.0),
+      at(100.0),
+      mark(4.0, 20.0, 150.0),
+      mark(5.0, 120.0, 180.0),
+    ];
+    let got = drawn(on, &nb);
+    // the one across the edge is written once
+    assert_eq!(got, ["H 3,4 off-0", "ink", "image", "H 5,again on-0", "ink", "ink"]);
+    // on two pictures of which one covers a part of the other, and across the edge between them
+    let got = drawn(
+      vec![at(0.0), mark(3.0, 20.0, 80.0), at(50.0), mark(4.0, 20.0, 90.0)],
+      &nb,
+    );
+    assert_eq!(got, ["image", "H 3,4 off-1", "ink", "image", "H again on-1", "ink"]);
+    // where it is not known what a block covers, the ink above it is above it
+    for block in [picture(0.0, None), text(Some(Color::rgb(0, 255, 0)))] {
+      let kind = block.content.kind_name();
+      let got = drawn(vec![mark(3.0, 0.0, 50.0), block, mark(4.0, 20.0, 90.0)], &nb);
+      assert_eq!(got, ["H 3", "ink", kind, "H 4", "ink"]);
+    }
   }
 }

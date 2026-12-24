@@ -214,7 +214,7 @@ browser test, and the frame cost of a page with 100 printouts.
 
 ### M18-5 Ink moved onto a picture
 
-Status: in progress since 2026-12-24 (found in the review of M18-4, 2026-12-22).
+Status: implemented 2026-12-24, review open (found in the review of M18-4, 2026-12-22).
 
 - Dragged ink that a picture, PDF page or text box with a picture above its layer would hide goes on top when it is
   dropped, in one undo step, and looks as it did while dragged, after a rebuild and after a restart. If that is so for
@@ -235,6 +235,13 @@ Status: in progress since 2026-12-24 (found in the review of M18-4, 2026-12-22).
 - Ink adopted when a PDF is replaced or loses pages stays above and below the pictures and PDF pages that touch it: what
   was hidden goes into a new layer of the page right above the block it was in. Ink drawn before the PDF was put on it
   counts too. 20,000 loose strokes on 12 pages, a page deleted, before and after: 116 and 117 ms, undo 98 and 80 ms.
+- The HTML export draws the highlighter ink of all blocks in shared layers, one on the paper and one on each picture or
+  PDF page with ink above it, cut to it (`oxnote-export/src/highlight.rs`). Chromium shows two overlapping blocks as
+  dark as one: 255 244 141 on paper and 255 244 140 on a picture, before 255 233 77. Limits: ink above a text box with
+  a picture, a background or text highlight, above an attachment, and above a picture of unknown size is counted for
+  itself; ink inside a text too.
+- Export of 20,000 strokes (`--example highlight_pages`, before and after): 147 and 146 ms on paper, 139 and 142 ms on
+  100 pictures, 121 and 134 ms on 1,000 pictures. A stroke across the edge of a picture is written once and used twice.
 
 Problem:
 - Ink dragged or pasted onto a picture that lies above its layer shows on the picture while it is dragged and is hidden
