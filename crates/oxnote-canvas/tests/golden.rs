@@ -6889,7 +6889,7 @@ fn lay_out(gpu: &Gpu, canvas: &mut Canvas, page: &Page, nb: &Notebook, ids: &[Bl
       }
     })
     .collect();
-  canvas.update_blocks(&gpu.device, &gpu.queue, page.id, nb, &changes)
+  canvas.update_blocks(&gpu.device, &gpu.queue, page.id, nb, &changes) | canvas.take_calm_request()
 }
 
 /// Buffers and tiles go from one prepared page to the next, and single blocks change in between: whatever happened
@@ -7159,7 +7159,7 @@ fn strokes_brought_back_at_many_places_ask_for_a_new_page() {
     for one in gone.iter().rev() {
       tell_added(&gpu, &mut canvas, &whole, id, std::slice::from_ref(one));
     }
-    assert_eq!(canvas.take_prepare_request(), asks);
+    assert_eq!(canvas.take_calm_request(), asks);
     if asks {
       canvas.remove_strokes(d, q, &[(id, gone[0].id)]);
       let mut fewer = whole.clone();
@@ -7167,7 +7167,7 @@ fn strokes_brought_back_at_many_places_ask_for_a_new_page() {
       fewer.blocks[0].content = ink(left.cloned().collect());
       assert_looks_new(&gpu, &mut canvas, &fewer, &nb, &store);
       tell_added(&gpu, &mut canvas, &whole, id, &gone[..1]);
-      assert!(!canvas.take_prepare_request(), "asks once for a page");
+      assert!(!canvas.take_calm_request(), "asks once for a page");
       canvas.set_page(d, q, &whole, &nb, &store);
     }
     assert_looks_new(&gpu, &mut canvas, &whole, &nb, &store);

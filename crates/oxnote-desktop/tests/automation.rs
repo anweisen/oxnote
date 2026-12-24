@@ -1257,7 +1257,7 @@ fn each_action_stays_within_its_work_budget() {
   assert!(strokes(&notebook) > before, "strokes were committed");
 }
 
-/// A page is prepared again because text went over new ink, and more is typed before the frame that shows it.
+/// Text is typed as a prepared page arrives, before the frame that shows it, and the page is asked for once more.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn text_typed_as_a_page_arrives_stays_on_screen() {
@@ -1269,17 +1269,11 @@ fn text_typed_as_a_page_arrives_stays_on_screen() {
   pen_stroke(&mut c, json!({}));
   c.ok(json!({"cmd": "wait_idle"}));
   let before = c.ok(json!({"cmd": "stats"}));
-  let text = |(x, y): (f32, f32), on_arrival: bool| json!({"cmd": "type", "x": x, "y": y, "text": "over ink", "on_arrival": on_arrival});
-  c.ok(text((365.0, 316.0), true));
-  c.ok(text((290.0, 290.0), false));
+  c.ok(json!({"cmd": "type", "x": 365.0, "y": 316.0, "text": "over ink", "on_arrival": true}));
   c.ok(json!({"cmd": "wait_idle"}));
   let after = c.ok(json!({"cmd": "stats"}));
   let since = |name: &str| after[name].as_u64().unwrap() - before[name].as_u64().unwrap();
-  assert!(
-    since("prepares") >= 2,
-    "both needed the page again: {}",
-    since("prepares")
-  );
+  assert_eq!(since("prepares"), 2);
   assert_eq!(since("frames_without_box"), 0);
   stop(app, c);
 }
@@ -1331,6 +1325,121 @@ fn the_eraser_does_not_wait_for_the_strokes_of_a_page() {
   until_ready(&mut c);
   let after = quit(app, c, &notebook);
   assert!(after < before, "{after} of {before} strokes left");
+}
+
+/// Strokes brought back all over the page are on top until a page with them at their places is there. That one waits for
+/// a pause: a longer frame may not come while undo is held or a pointer is down (M10-21).
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_page_for_strokes_brought_back_waits_for_a_pause() {
+  const APART: usize = 12;
+  let dir = TempDir::new("places");
+  let (notebook, _) = latency_notebook(&dir, 100);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let prepares = |c: &mut Client| c.ok(json!({"cmd": "stats"}))["prepares"].as_u64().unwrap();
+  let waits = |c: &mut Client| state(c)["for_pause"].as_bool().unwrap();
+  let key = |c: &mut Client, keys: &str| {
+    c.ok(json!({"cmd": "key", "keys": keys}));
+  };
+  let page = |c: &mut Client, index: usize| {
+    c.ok(json!({"cmd": "page", "index": index}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  };
+  let y = |i: usize| 200.0 + i as f32 * 12.0;
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  for i in 0..2 * APART {
+    c.ok(pen("down", &[(200.0, y(i))]));
+    c.ok(pen("move", &[(240.0, y(i))]));
+    c.ok(pen("up", &[]));
+  }
+  c.ok(json!({"cmd": "tool", "name": "eraser"}));
+  for i in 0..APART {
+    c.ok(pen("down", &[(220.0, y(2 * i))]));
+    c.ok(pen("up", &[]));
+  }
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  // prepared without them
+  page(&mut c, 1);
+  page(&mut c, 0);
+  assert!(!waits(&mut c));
+
+  // a pointer rests on the page: no frame comes, but it may move at any time
+  let middle = |phase: &str| pointer("mouse", phase, &[(300.0, 300.0)], json!({"button": "middle"}));
+  let before = prepares(&mut c);
+  c.ok(middle("down"));
+  for _ in 0..APART {
+    key(&mut c, "ctrl-z");
+  }
+  std::thread::sleep(Duration::from_millis(500));
+  assert!(
+    waits(&mut c),
+    "the strokes are at more places than the page draws them at"
+  );
+  assert_eq!(prepares(&mut c), before, "while a pointer is down");
+  c.ok(middle("up"));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(!waits(&mut c));
+  assert_eq!(prepares(&mut c), before + 1, "in the pause, once");
+
+  // undo and redo one after the other; a machine that stalls the test makes a pause of its own
+  let held = (0..5).any(|_| {
+    for _ in 0..APART {
+      key(&mut c, "ctrl-y");
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+    page(&mut c, 1);
+    page(&mut c, 0);
+    let before = prepares(&mut c);
+    let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+    for i in 0..5 * APART {
+      let keys = if (i / APART).is_multiple_of(2) {
+        "ctrl-z"
+      } else {
+        "ctrl-y"
+      };
+      c.post(&json!({"cmd": "key", "keys": keys})).unwrap();
+      std::thread::sleep(Duration::from_millis(12));
+      longest = longest.max(last.elapsed());
+      last = Instant::now();
+    }
+    c.answers(5 * APART);
+    last = Instant::now();
+    let during = prepares(&mut c) - before;
+    let steady = longest.max(last.elapsed()) < Duration::from_millis(90);
+    let waiting = waits(&mut c);
+    c.ok(json!({"cmd": "wait_idle"}));
+    let after = prepares(&mut c) - before;
+    if steady {
+      assert!(waiting);
+      assert_eq!(during, 0, "while undo is held");
+      assert_eq!(after, 1, "in the pause, once");
+    }
+    steady
+  });
+  if !held {
+    eprintln!("the machine was too busy to hold undo without a pause");
+  }
+
+  // another page takes the place of the one that was waited for
+  for _ in 0..APART {
+    key(&mut c, "ctrl-y");
+  }
+  page(&mut c, 1);
+  page(&mut c, 0);
+  c.ok(middle("down"));
+  for _ in 0..APART {
+    key(&mut c, "ctrl-z");
+  }
+  assert!(waits(&mut c));
+  let before = prepares(&mut c);
+  c.ok(json!({"cmd": "page", "index": 1}));
+  c.ok(middle("up"));
+  c.ok(json!({"cmd": "wait_idle"}));
+  std::thread::sleep(Duration::from_millis(300));
+  assert!(!waits(&mut c));
+  assert_eq!(prepares(&mut c), before + 1, "only the page that was opened");
+  stop(app, c);
 }
 
 /// The actions on page `index`, whose ink has `coarse_kib`, with their budgets and costs.

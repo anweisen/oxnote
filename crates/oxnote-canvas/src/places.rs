@@ -290,8 +290,8 @@ impl Canvas {
 
   /// Asks for a new page because of the added strokes, once until it is there: a host drops the page on its way for one
   /// asked for later.
-  fn ask_for_page(&mut self) {
-    self.prepare_wanted |= !self.places_asked;
+  pub(crate) fn ask_for_page(&mut self) {
+    self.places_wanted |= !self.places_asked;
     self.places_asked = true;
   }
 
@@ -339,6 +339,7 @@ impl Canvas {
 
   /// Where the page draws the added strokes. Asks for a new page if that takes many draws.
   pub(crate) fn places(&mut self) -> Places {
+    self.places_found += 1;
     let mut out = Places::default();
     let (mut ink, mut highlighter) = (0, 0);
     let (mut ink_top, mut highlighter_top) = (None, None);

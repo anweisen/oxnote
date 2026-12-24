@@ -20,6 +20,8 @@ use crate::stats::Samples;
 use crate::{trace, tree};
 
 const POLL: Duration = Duration::from_millis(10);
+/// What `wait_idle` waits for when only a page for the next pause is left ([`Viewer::for_pause`]).
+const FOR_PAUSE: &str = "waiting for a pause";
 /// `wait_idle` gives up after this and says what is still pending.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `quit` waits for its answer to reach the client before the app exits.
@@ -218,7 +220,11 @@ impl Viewer {
       Request::Type { .. } if self.refuse_paused(cx) => Response::err(self.status.clone()),
       Request::Type { x, y, text, on_arrival } => {
         match &mut self.automation {
-          Some(a) if on_arrival => a.on_arrival = Some((x, y, text)),
+          Some(a) if on_arrival => {
+            a.on_arrival = Some((x, y, text));
+            self.prepare_again();
+            cx.notify();
+          }
           _ => self.auto_type(x, y, &text, cx),
         }
         Response::ok()
@@ -317,6 +323,7 @@ impl Viewer {
   pub(super) fn page_arrived(&mut self, cx: &mut Context<Self>) {
     if let Some((x, y, text)) = self.automation.as_mut().and_then(|a| a.on_arrival.take()) {
       self.auto_type(x, y, &text, cx);
+      self.prepare_again();
     }
   }
 
@@ -357,7 +364,7 @@ impl Viewer {
       return Some("saving the notebook open before");
     }
     let page_open = self.doc.as_ref().is_some_and(|d| d.editor.page_id().is_some());
-    if self.ready.is_some() || (page_open && self.prepared != self.generation) {
+    if !self.for_pause && (self.ready.is_some() || page_open && self.prepared != self.generation) {
       return Some("preparing the page");
     }
     if !self.commands.is_empty() {
@@ -385,7 +392,10 @@ impl Viewer {
     self
       .host
       .with_canvas(&mut |_, _, canvas| uploading = canvas.is_loading());
-    uploading.then_some("uploading images")
+    if uploading {
+      return Some("uploading images");
+    }
+    (self.for_pause || page_open && self.places_waiting()).then_some(FOR_PAUSE)
   }
 
   fn answer_idle(&mut self, cx: &mut Context<Self>) {
@@ -393,11 +403,12 @@ impl Viewer {
       return;
     }
     let pending = self.pending();
-    if pending.is_none() {
-      self.host.wait_gpu();
-    } else {
+    match pending {
+      None => self.host.wait_gpu(),
+      // frames would put it off
+      Some(FOR_PAUSE) => {}
       // a paint request or prepare only happens in a paint
-      cx.notify();
+      Some(_) => cx.notify(),
     }
     let status = self.status.clone();
     let Some(a) = &mut self.automation else { return };
@@ -614,6 +625,7 @@ impl Viewer {
       "awaits_page": self.awaits_page(),
       "hits_waiting": self.hits_waiting(),
       "hits_steps": self.hits_steps,
+      "for_pause": self.for_pause || self.places_waiting(),
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),

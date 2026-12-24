@@ -31,6 +31,8 @@ pub struct Hover {
   inactive: Cell<bool>,
   /// The last sample of the pen the window procedure saw.
   pen_at: Cell<Option<Instant>>,
+  /// The last time the window procedure saw a pointer hover: its frames are not the app's.
+  moved: Cell<Option<Instant>>,
   pace: Cell<TipPace>,
   /// Show the tip however slow the frames are: tests run on a software GPU.
   unpaced: Cell<bool>,
@@ -68,6 +70,7 @@ impl Hover {
   pub fn pen(&self, at: Option<(PointerKind, (f32, f32))>, now: Instant) {
     self.at.set(at);
     self.pen_at.set(Some(now));
+    self.moved.set(Some(now));
   }
 
   /// A finger touched: the mouse, which does not move with it, no longer shows where something is drawn. A pen in
@@ -76,6 +79,11 @@ impl Hover {
     if self.by_mouse() {
       self.at.set(None);
     }
+  }
+
+  /// Whether the window procedure saw no pointer hover for `calm`.
+  pub fn rests(&self, calm: Duration, now: Instant) -> bool {
+    self.moved.get().is_none_or(|t| now.duration_since(t) >= calm)
   }
 
   fn by_mouse(&self) -> bool {
@@ -105,6 +113,7 @@ impl Hover {
   /// The mouse itself hovers at these canvas pixels; `None` when it was pressed or left. A hovering pen, which moves it
   /// along, goes first, unless it seems to be gone: its leave may have been missed.
   pub fn mouse(&self, at: Option<(f32, f32)>, now: Instant) {
+    self.moved.set(Some(now));
     if let Some((PointerKind::Pen | PointerKind::Eraser, pen)) = self.at.get() {
       let quiet = self.pen_at.get().is_none_or(|t| now.duration_since(t) >= PEN_QUIET);
       let moved = at.is_none_or(|at| (at.0 - pen.0).hypot(at.1 - pen.1) > MOUSE_MOVED);
@@ -234,6 +243,17 @@ mod tests {
     assert_eq!(tip(PointerKind::Eraser), Some((Tip::Eraser { radius: 4.0 }, p)));
     assert_eq!(tip(PointerKind::Mouse), None);
     assert_eq!(tip(PointerKind::Touch), None);
+  }
+
+  #[test]
+  fn a_pointer_the_window_procedure_sees_is_no_pause() {
+    let (hover, now, calm) = (hover(), Instant::now(), Duration::from_millis(100));
+    assert!(hover.rests(calm, now), "none came yet");
+    hover.pen(Some((PointerKind::Pen, (3.0, 4.0))), now);
+    assert!(!hover.rests(calm, now + calm / 2));
+    assert!(hover.rests(calm, now + calm));
+    hover.mouse(Some((9.0, 9.0)), now + calm);
+    assert!(!hover.rests(calm, now + calm));
   }
 
   #[test]

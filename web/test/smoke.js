@@ -25,6 +25,7 @@ const {
   hostBudgets,
   inputDuringSwitch,
   preparedInSteps,
+  placesInPauses,
   strokesBesideInput,
   syncPanelWhileDrawing,
   tipDuringSwitch,
@@ -2503,6 +2504,7 @@ server.listen(0, async () => {
       await framesOfSwitch(budgetPage, check);
       await firstTouch(budgetPage, check);
       await strokesBesideInput(budgetPage, check);
+      await placesInPauses(budgetPage, check);
       await tipDuringSwitch(budgetPage, check);
       await syncPanelWhileDrawing(budgetPage, check);
       await budgetPage.close();

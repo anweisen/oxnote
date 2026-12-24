@@ -36,6 +36,7 @@ const NONE: Work = Work {
   added: 0,
   jobs: 0,
   prepares: 0,
+  early: 0,
   strokes: 0,
   blocks: 0,
   appends: 0,
@@ -259,6 +260,23 @@ const BUDGETS: &[(&str, Work)] = &[
       ..LAID
     },
   ),
+  // the page that puts them all at their places comes in a pause: one, however often that changes
+  (
+    "undo held over scattered strokes",
+    Work {
+      frames: 36,
+      // the pause, then the page's ink again
+      after: 12,
+      redraws: 37,
+      prepares: 1,
+      strokes: 36,
+      appends: 36,
+      log_bytes: 9_800,
+      ink_bytes: INK_FRAME,
+      added: 36,
+      ..LAID
+    },
+  ),
   // the glide after the last notch ends
   (
     "wheel",
@@ -380,7 +398,8 @@ fn budget(kind: Kind, phase: &str) -> Work {
       "drag ink drop" => 1_400,
       _ => 800,
     });
-    b.draws = b.draws.min(5);
+    // each of eight places parts the ink into two draws
+    b.draws = b.draws.min(if phase.starts_with("undo held") { 20 } else { 5 });
     // placeholders of pages and pictures
     let (page, ui) = match kind {
       Kind::Pdf => (256, if prepared { 900 } else { 450 }),
@@ -421,7 +440,7 @@ fn growth(kind: Kind, phase: &str) -> Work {
     if budget.ink_bytes == INK_FRAME {
       g.ui_kib = budget.ui_kib;
     }
-    if phase == "switch" {
+    if phase == "switch" || phase.starts_with("undo held") {
       g.after = 5;
     }
     if phase == "jump" {

@@ -810,12 +810,148 @@ async function strokesBesideInput(page, check) {
   await quiet(page);
 }
 
+// strokes brought back all over a page are on top until a page with them at their places is there (M10-21): that one is
+// laid out and shown only in a pause, once, and dropped when another page is opened
+async function placesInPauses(page, check) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  const [index, other] = [
+    Number(await row("Budget steps").getAttribute("data-page")),
+    Number(await row("Budget small").getAttribute("data-page")),
+  ];
+  await row("Budget steps").click();
+  await quiet(page);
+  const c = await page.evaluate(async ([index, other]) => {
+    const APART = 12;
+    const v = window.oxnote.viewer();
+    document.getElementById("stage").setPointerCapture = () => {};
+    const canvas = document.getElementById("canvas");
+    const r = canvas.getBoundingClientRect();
+    const pointer = (type, pointerType, x, y, ctrlKey = false) => {
+      const button = type === "pointermove" ? -1 : 0;
+      const at = { clientX: r.left + x, clientY: r.top + y, buttons: type === "pointerup" ? 0 : 1, button, ctrlKey };
+      const e = new PointerEvent(type, { ...at, pointerId: 80, pointerType, bubbles: true, cancelable: true });
+      e.getCoalescedEvents = () => [e];
+      canvas.dispatchEvent(e);
+    };
+    const key = (key) => canvas.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true }));
+    const frame = () => new Promise(requestAnimationFrame);
+    const settled = async () => {
+      while (!window.oxnote.quiet()) await frame();
+    };
+    const open = async (index) => {
+      document.querySelector(`#tree .page[data-page="${index}"]`).click();
+      await settled();
+    };
+    const y = (i) => 60 + i * 8;
+    window.oxnote.setTool("pen");
+    for (let i = 0; i < 2 * APART; i++) {
+      pointer("pointerdown", "pen", 60, y(i));
+      pointer("pointermove", "pen", 90, y(i));
+      pointer("pointerup", "pen", 90, y(i));
+    }
+    window.oxnote.setTool("eraser");
+    for (let i = 0; i < APART; i++) {
+      pointer("pointerdown", "pen", 75, y(2 * i));
+      pointer("pointerup", "pen", 75, y(2 * i));
+    }
+    window.oxnote.setTool("hand");
+    await settled();
+    // laid out without them
+    await open(other);
+    await open(index);
+
+    const [some, draw] = [v.places_some.bind(v), v.frame.bind(v)];
+    let log = [];
+    let slow = true;
+    v.places_some = (ms) => {
+      log.push({ step: true, at: performance.now() });
+      // begun but not done, so that some of it is left on any machine
+      return some(slow ? 0 : ms);
+    };
+    v.frame = (...a) => (log.push({ at: performance.now() }), draw(...a));
+    const during = async (act) => {
+      log = [];
+      const before = v.prepares();
+      await act();
+      const out = { frames: 0, steps: 0, wrong: 0, prepares: v.prepares() - before, left: v.places_waiting() };
+      let last = -Infinity;
+      for (const e of log) {
+        if (!e.step) {
+          out.frames++;
+          last = e.at;
+          continue;
+        }
+        out.steps++;
+        if (e.at - last < 99) out.wrong++;
+      }
+      return out;
+    };
+    const held = async (keys) => {
+      for (const k of keys) {
+        for (let i = 0; i < APART; i++) {
+          key(k);
+          await frame();
+        }
+      }
+    };
+    const out = {};
+    out.undo = await during(() => held("zyz"));
+    out.pan = await during(async () => {
+      pointer("pointerdown", "mouse", 200, 200, true);
+      // held still for longer than a pause
+      await new Promise((go) => setTimeout(go, 250));
+      pointer("pointermove", "mouse", 200, 190, true);
+      await frame();
+      pointer("pointerup", "mouse", 200, 190, true);
+    });
+    // begun in a pause, then the view moves on
+    out.begun = await during(async () => {
+      while (v.places_waiting() && !log.some((e) => e.step)) await frame();
+      slow = false;
+      for (let i = 0; i < 20; i++) {
+        canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: i % 2 ? 7.5 : -7.5, bubbles: true, cancelable: true }));
+        await frame();
+      }
+    });
+    out.rest = await during(async () => {
+      await settled();
+      await new Promise((go) => setTimeout(go, 250));
+    });
+    await held("y");
+    await open(other);
+    await open(index);
+    await held("z");
+    out.waits = v.places_waiting();
+    out.other = await during(async () => {
+      await open(other);
+      await new Promise((go) => setTimeout(go, 250));
+    });
+    delete v.places_some;
+    delete v.frame;
+    return out;
+  }, [index, other]);
+  const calls = JSON.stringify(c);
+  const { undo, pan, begun, rest } = c;
+  check(
+    undo.frames > 30 && undo.left && undo.prepares === 0 && undo.wrong === 0,
+    `no page for strokes at their places while undo is held: ${calls}`,
+  );
+  check(pan.left && pan.prepares + pan.steps === 0, `nor while a pointer is down: ${calls}`);
+  check(
+    begun.frames > 10 && begun.left && begun.prepares === 0 && begun.wrong === 0,
+    `a page begun in a pause is not shown while the view moves: ${calls}`,
+  );
+  check(rest.prepares === 1 && rest.wrong === 0 && !rest.left, `it is shown once, in the next pause: ${calls}`);
+  check(c.waits && !c.other.left && c.other.prepares === 1, `another page takes its place: ${calls}`);
+}
+
 module.exports = {
   budgetPages,
   firstTouch,
   framesOfSwitch,
   hostBudgets,
   inputDuringSwitch,
+  placesInPauses,
   preparedInSteps,
   strokesBesideInput,
   syncPanelWhileDrawing,

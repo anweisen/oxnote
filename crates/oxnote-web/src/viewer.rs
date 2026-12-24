@@ -178,6 +178,8 @@ struct Preparing {
   work: PageWork,
   /// The page on screen is another one: it takes no edits.
   switch: bool,
+  /// It only puts strokes at their places: laid out and shown in pauses ([`Viewer::places_some`]).
+  for_pause: bool,
   /// It is out of date and has to be prepared once more.
   again: bool,
   strokes: Vec<StrokeEvent>,
@@ -592,7 +594,22 @@ impl Viewer {
   /// Whether the page is still being laid out: the caller goes on with [`Self::prepare_some`] in tasks of its own, so
   /// that input and frames come in between. Until then the page on screen stays.
   pub fn preparing(&self) -> bool {
-    self.preparing.is_some()
+    self.preparing.as_ref().is_some_and(|p| !p.for_pause)
+  }
+
+  /// Whether strokes are on top that belong between others: the caller goes on with [`Self::places_some`] in tasks of
+  /// its own, but only while no input comes, because the frame that shows them at their places is a long one.
+  pub fn places_waiting(&self) -> bool {
+    let waiting = || self.opened.is_some() && self.canvas.calm_request();
+    self.preparing.as_ref().map_or_else(waiting, |p| p.for_pause)
+  }
+
+  /// Lays out more of the page with those strokes at their places for about `ms`; true once it is on the canvas.
+  pub fn places_some(&mut self, ms: f64) -> bool {
+    if self.preparing.is_none() && self.canvas.take_calm_request() {
+      self.begin_page(false, true);
+    }
+    self.places_waiting() && self.prepare_some(ms)
   }
 
   /// Whether a page that was opened is not on screen yet: what the user does is kept for it, and no frame shows it
@@ -617,7 +634,7 @@ impl Viewer {
   /// Whether the eraser or the lasso has strokes left to look up slowly: the caller goes on with [`Self::hits_some`]
   /// in tasks of its own. Not before the page is there.
   pub fn hits_waiting(&self) -> bool {
-    let Some(opened) = self.opened.as_ref().filter(|_| self.preparing.is_none()) else {
+    let Some(opened) = self.opened.as_ref().filter(|_| !self.preparing()) else {
       return false;
     };
     let ed = &opened.editor;
@@ -1481,7 +1498,7 @@ impl Viewer {
     let start = now_ms();
     self.uploads_done();
     if self.canvas.take_prepare_request() {
-      // a PDF could not be rendered and its pages get their preview images back, or many strokes came between others
+      // a PDF could not be rendered and its pages get their preview images back
       self.prepare();
     }
     let start_ms = if start_ms.is_finite() { start_ms } else { now_ms() };
@@ -1699,14 +1716,19 @@ impl Viewer {
   /// Lays the open page out as the editor has it, or once more after the one on its way.
   fn prepare(&mut self) {
     match &mut self.preparing {
-      Some(p) => p.again = true,
-      None => self.start_prepare(false),
+      Some(p) if !p.for_pause => p.again = true,
+      _ => self.start_prepare(false),
     }
   }
 
   fn start_prepare(&mut self, switch: bool) {
-    self.preparing = None;
     let start = now_ms();
+    self.begin_page(switch, false);
+    self.prepare_some(PREPARE_FIRST_MS - (now_ms() - start));
+  }
+
+  fn begin_page(&mut self, switch: bool, for_pause: bool) {
+    self.preparing = None;
     let Some(opened) = &self.opened else { return };
     let Some(page) = opened.editor.page_snapshot() else {
       return;
@@ -1719,13 +1741,13 @@ impl Viewer {
     self.preparing = Some(Preparing {
       work: self.canvas.start_page(page.into_page(), resources, opened.assets()),
       switch,
+      for_pause,
       again: false,
       strokes: Vec::new(),
       blocks: Vec::new(),
       kept: Vec::new(),
       typing: false,
     });
-    self.prepare_some(PREPARE_FIRST_MS - (now_ms() - start));
   }
 
   /// Shows the page that was opened now, for what cannot be kept until it is there.

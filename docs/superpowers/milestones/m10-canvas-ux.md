@@ -448,12 +448,17 @@ Cause: strokes added since the page was prepared were drawn as one overlay above
 Fix: the editor tells what a stroke lies on (`Editor::stroke_below`), and the canvas draws added strokes at that place
 between the ink of the page (`oxnote-canvas/src/places.rs`); what belongs on top stays in the overlay, so writing costs
 the same. Each place splits a draw: up to 8 cost at most 0.01 ms of CPU per frame, 16 up to 0.07 ms. So with more than 8
-the strokes are on top as before until a page is prepared in the background. It is asked for once: a host drops the page
-on its way for a newer request, so asking with every stroke or letter would hold it back. Highlighter ink has no order
+the strokes are on top as before until a page is prepared in the background. Showing that one takes a long frame (12 ms
+instead of 4 at 20,000 strokes), so it waits for a pause (`Canvas::calm_request`): the hosts prepare it and show it only
+after 100 ms without a frame and with no pointer down, with the timer that makes the strokes ready for the eraser
+(M19-10). An input while it is on its way puts showing it off to the next pause, without preparing it again; a page asked
+for by anything else, or another page, takes its place. Highlighter ink has no order
 among itself, only what hides it counts. Strokes of other devices were right already: they come with a new page.
 
 Verify: `a_stroke_brought_back_lies_where_it_was` (42 cases differ on the old code),
 `strokes_brought_back_at_many_places_ask_for_a_new_page`, `a_page_prepared_after_random_edits_looks_new` (now also right
 after strokes change), `tells_what_a_stroke_lies_on`, `a_stroke_between_tiles_costs_two_draws`, and
-`tests/editor_and_canvas.rs` (random edits in the editor, neighbours that come back together, pages held back).
+`tests/editor_and_canvas.rs` (random edits in the editor, neighbours that come back together, pages held back). For the pause:
+the budget row "undo held over scattered strokes" (no page prepared or shown during input), `places_work.rs` (what finding
+the places costs), `a_page_for_strokes_brought_back_waits_for_a_pause` (desktop), `placesInPauses` in `web/test/budgets.js`.
 `bench --matrix` against the old code: no cell slower.

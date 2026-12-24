@@ -70,7 +70,9 @@ steps.port1.onmessage = () => {
   if (ms) {
     afterFrame = false;
     viewer.hits_some(ms);
-  } else if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
+  } else if (viewer.preparing()) {
+    if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
+  } else if (placesNow() && viewer.places_some(PREPARE_MS)) redraw();
   if (!viewer.opening()) for (const go of arrivals.splice(0)) go();
   prepareMore();
 };
@@ -83,6 +85,9 @@ function strokesMs() {
   return calm ? HITS_MS : HITS_BESIDE_FRAMES_MS;
 }
 
+// whether the page that puts strokes at their places may go on: showing it takes long, so only while no input comes
+const placesNow = () => calm && !due && !pointersDown.size && !viewer.ink_waiting() && viewer.places_waiting();
+
 function frameDrawn() {
   calm = false;
   afterFrame = true;
@@ -94,7 +99,7 @@ function frameDrawn() {
 }
 
 function prepareMore() {
-  if (stepping || !(viewer.preparing() || strokesMs())) return;
+  if (stepping || !(viewer.preparing() || strokesMs() || placesNow())) return;
   stepping = true;
   steps.port2.postMessage(null);
 }
@@ -1578,10 +1583,10 @@ async function main() {
     framePending: () => pending,
     // ends with the last save that was asked for
     saves: () => saving,
-    // no frame asked for, no page being laid out, no strokes being made ready, no typed text to be written, no tile or
-    // asset under way
+    // no frame asked for, no page being laid out or waiting for a pause, no strokes being made ready, no typed text to be
+    // written, no tile or asset under way
     quiet: () =>
-      !(pending || stepping || tickTimer || viewer.preparing() || viewer.hits_waiting()) &&
+      !(pending || stepping || tickTimer || viewer.preparing() || viewer.hits_waiting() || viewer.places_waiting()) &&
       workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,

@@ -163,6 +163,9 @@ pub struct Canvas {
   prepare_wanted: bool,
   /// This page asked for a new one because of its added strokes.
   places_asked: bool,
+  /// The host does not know of that yet.
+  places_wanted: bool,
+  places_found: u64,
   /// How fast the host moves the view ([`Canvas::begin_frame`]).
   scroll_velocity: Point,
   speed: Speed,
@@ -297,6 +300,8 @@ impl Canvas {
       pdf_fallback: PdfFallback::default(),
       prepare_wanted: false,
       places_asked: false,
+      places_wanted: false,
+      places_found: 0,
       scroll_velocity: Point::ZERO,
       speed: Speed::default(),
       begun: false,
@@ -405,6 +410,7 @@ impl Canvas {
     self.scene = Some(scene);
     self.added.clear();
     self.places_asked = false;
+    self.places_wanted = false;
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
     self.hide_lifted(device, queue);
   }
@@ -436,6 +442,8 @@ impl Canvas {
     self.failed_images.clear();
     self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).clear();
     self.prepare_wanted = false;
+    self.places_asked = false;
+    self.places_wanted = false;
   }
 
   /// Called before each frame of the host's own frame loop: that frame loads (uploads what was handed in, lists what is
@@ -972,6 +980,12 @@ impl Canvas {
     self.renderer.shape_stats
   }
 
+  /// Test hook: how often the places of the added strokes were worked out so far.
+  #[doc(hidden)]
+  pub fn places_found(&self) -> u64 {
+    self.places_found
+  }
+
   /// Test hook: how often a prepared page was taken over so far.
   #[doc(hidden)]
   pub fn prepares(&self) -> u64 {
@@ -1385,6 +1399,17 @@ impl Canvas {
   /// so its pages now show the preview images that [`CanvasOptions::prefer_pdf_tiles`] left out.
   pub fn take_prepare_request(&mut self) -> bool {
     std::mem::take(&mut self.prepare_wanted)
+  }
+
+  /// Whether a new page would put added strokes at their places that are on top until then. Showing it takes a longer
+  /// frame, so the host prepares it, and shows it, only while no input came for a while.
+  pub fn calm_request(&self) -> bool {
+    self.places_wanted
+  }
+
+  /// [`Canvas::calm_request`], answered by the page the host prepares now: not told again until a page is shown.
+  pub fn take_calm_request(&mut self) -> bool {
+    std::mem::take(&mut self.places_wanted)
   }
 
   /// Texture memory for PDF tiles; least recently drawn tiles beyond it are dropped. Default [`pdf::budget_for`] the

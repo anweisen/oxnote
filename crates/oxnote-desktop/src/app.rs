@@ -128,7 +128,8 @@ const TRIM_AFTER: Duration = Duration::from_secs(5);
 /// frames in between.
 const HITS_STEP: Duration = Duration::from_millis(1);
 const HITS_PAUSE: Duration = Duration::from_millis(4);
-/// So long after a frame the next step does not wait for another one.
+/// So long after a frame the next step does not wait for another one, and a page that only puts strokes at their places
+/// may be prepared and shown.
 const HITS_CALM: Duration = Duration::from_millis(100);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
@@ -193,6 +194,10 @@ struct Viewer {
   preparer: Option<Arc<Mutex<PagePreparer>>>,
   /// A page prepared on the worker, waiting for upload in the next paint.
   ready: Option<(PreparedPage, Duration)>,
+  /// The page on its way or in `ready` only puts strokes at their places: showing it makes a long frame, so it is shown
+  /// in a pause. `pause_now`: in the next paint, unless something happens before that.
+  for_pause: bool,
+  pause_now: bool,
   /// Window title to set in the next paint (loading finishes outside a window context).
   title: Option<String>,
   /// Set when the canvas has to render again.
@@ -263,7 +268,7 @@ struct Viewer {
   /// The view as last drawn and since when, to free what was loaded for scrolling once it rests ([`TRIM_AFTER`]).
   still: Option<(View, Instant)>,
   trim_scheduled: bool,
-  /// [`Viewer::prepare_hits`] goes on by itself.
+  /// [`Viewer::work_in_pauses`] goes on by itself.
   hits_scheduled: bool,
   /// When the last frame was painted, and whether the strokes had their step after it.
   painted: Instant,
@@ -482,6 +487,7 @@ impl Viewer {
     self.flush_snapshot(cx);
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
+    self.drop_for_pause();
     self.ready = None;
     self.page_switch = Some(Instant::now());
     // the next paint sends the request (the preparer needs the window for the GPU setup)
@@ -489,7 +495,8 @@ impl Viewer {
   }
 
   /// Sends the selected page to the worker if it has not been requested yet.
-  fn request_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+  /// Without a window only once there is a preparer.
+  fn request_prepare(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
     if self.requested == self.generation {
       return;
     }
@@ -504,16 +511,17 @@ impl Viewer {
       documents: meta.documents.clone(),
     };
     let assets = doc.assets.clone();
-    self.requested = self.generation;
-    self.since_prepare.clear();
-    self.changed_since.clear();
-    let preparer = match &self.preparer {
-      Some(p) => p.clone(),
-      None => self
+    let preparer = match (&self.preparer, window) {
+      (Some(p), _) => p.clone(),
+      (None, Some(window)) => self
         .preparer
         .insert(Arc::new(Mutex::new(self.host.preparer(window))))
         .clone(),
+      (None, None) => return,
     };
+    self.requested = self.generation;
+    self.since_prepare.clear();
+    self.changed_since.clear();
     let (generation, wanted) = (self.generation, self.wanted.clone());
     let job = cx.background_executor().spawn(async move {
       if wanted.load(Ordering::Relaxed) != generation {
@@ -540,7 +548,10 @@ impl Viewer {
         {
           this.ready = Some(ready);
           this.page_arrived(cx);
-          cx.notify();
+          match this.for_pause {
+            true => this.work_in_pauses(cx),
+            false => cx.notify(),
+          }
         }
       });
     })
@@ -652,7 +663,10 @@ impl Viewer {
       .window_ms
       .get_or_insert_with(|| self.started.elapsed().as_secs_f64() * 1000.0);
     let mut prepare = None;
-    if let Some((page, took)) = self.ready.take() {
+    let pause = std::mem::take(&mut self.pause_now) && self.undisturbed();
+    let show = pause || !self.for_pause;
+    if let Some((page, took)) = self.ready.take_if(|_| show) {
+      self.for_pause = false;
       self.blank = false;
       self.still = None;
       let mut page_bounds = self.host.set_prepared(window, page);
@@ -698,7 +712,7 @@ impl Viewer {
       }
       self.prefetch_neighbours(cx);
     }
-    self.request_prepare(window, cx);
+    self.request_prepare(Some(window), cx);
     let view = self.view;
     self.last_view = Some(view);
     // a glide or fling loads ahead in its direction; other motion is read from the frames by the canvas
@@ -781,7 +795,7 @@ impl Viewer {
     self.read_pdf_lines(cx);
     self.painted = Instant::now();
     self.hits_after_paint = true;
-    self.prepare_hits(cx);
+    self.work_in_pauses(cx);
     self.trim_when_still(cx);
   }
 
@@ -1072,8 +1086,8 @@ impl Viewer {
     self.apply_delta(cx);
     self.schedule_tick(cx);
     self.schedule_hold(cx);
-    // the end of a stroke may change nothing on screen, so no paint goes on with them
-    self.prepare_hits(cx);
+    // the end of a stroke may change nothing on screen, so no paint goes on with it
+    self.work_in_pauses(cx);
   }
 
   /// [`Viewer::edit`] for a command that writes: refused before it starts while edits are paused.
@@ -1106,8 +1120,16 @@ impl Viewer {
     self.update_sync();
   }
 
+  /// A page that only puts strokes at their places is not needed any more: another one with all of them follows.
+  fn drop_for_pause(&mut self) {
+    if std::mem::take(&mut self.for_pause) {
+      self.ready = None;
+    }
+  }
+
   /// Has the page prepared again, in the background.
   fn prepare_again(&mut self) {
+    self.drop_for_pause();
     self.generation += 1;
     self.wanted.store(self.generation, Ordering::Relaxed);
   }
@@ -1261,24 +1283,56 @@ impl Viewer {
 
   /// Whether the strokes may be made ready: not before the page is there and not during a stroke.
   fn hits_wanted(&self) -> bool {
-    let shown = !self.blank && self.prepared == self.generation && self.ready.is_none();
+    let shown = !self.blank && (self.for_pause || self.prepared == self.generation && self.ready.is_none());
     shown && !self.inking && self.hits_waiting()
   }
 
+  /// Whether the page is to be prepared for the next pause: strokes are on top that belong between others.
+  fn places_waiting(&mut self) -> bool {
+    let mut waiting = false;
+    self
+      .host
+      .with_canvas(&mut |_, _, canvas| waiting = canvas.calm_request());
+    waiting
+  }
+
+  /// Whether a pause has something to do for them: prepare that page, or show it.
+  fn places_wanted(&mut self) -> bool {
+    if self.blank || self.inking || self.pause_now {
+      return false;
+    }
+    match self.for_pause {
+      true => self.ready.is_some(),
+      false => self.prepared == self.generation && self.ready.is_none() && self.places_waiting(),
+    }
+  }
+
+  /// Whether nothing is being done to the page or the view, nor waits for the next paint.
+  fn undisturbed(&self) -> bool {
+    let pressed = match self.host.pen_input() {
+      Some(pen) => pen.router.borrow().pressed(),
+      None => self.router.pressed(),
+    };
+    let moves = pressed || self.inking || self.drag.is_some() || self.nav.animating();
+    !moves && !self.redraw && self.commands.is_empty() && self.host.hover().rests(HITS_CALM, Instant::now())
+  }
+
   /// Makes the page's strokes quick to look up for the eraser and the lasso, a little at a time: once after a frame,
-  /// steadily when none came for a while.
-  fn prepare_hits(&mut self, cx: &mut Context<Self>) {
-    if self.hits_scheduled || !self.hits_wanted() {
+  /// steadily when none came for a while. Then prepares and shows the page that puts strokes at their places.
+  fn work_in_pauses(&mut self, cx: &mut Context<Self>) {
+    if self.hits_scheduled || !(self.hits_wanted() || self.places_wanted()) {
       return;
     }
     self.hits_scheduled = true;
     cx.spawn(async move |this, cx| {
+      let mut wait = HITS_PAUSE;
       loop {
-        cx.background_executor().timer(HITS_PAUSE).await;
-        let more = this.update(cx, |this, _| {
-          this.hits_scheduled = this.hits_wanted();
-          let now = std::mem::take(&mut this.hits_after_paint) || this.painted.elapsed() >= HITS_CALM;
-          if this.hits_scheduled
+        cx.background_executor().timer(wait).await;
+        let more = this.update(cx, |this, cx| {
+          let hits = this.hits_wanted();
+          let left = HITS_CALM.saturating_sub(this.painted.elapsed());
+          let now = std::mem::take(&mut this.hits_after_paint) || left.is_zero();
+          if hits
             && now
             && let Some(doc) = &mut this.doc
           {
@@ -1289,14 +1343,36 @@ impl Viewer {
               .start_hits()
               .and_then(|_| ed.go_on_hits(&mut || start.elapsed() >= HITS_STEP));
           }
-          this.hits_scheduled
+          if !hits && left.is_zero() && this.places_wanted() && this.undisturbed() {
+            this.use_pause(cx);
+          }
+          this.hits_scheduled = hits || this.places_wanted();
+          this
+            .hits_scheduled
+            .then_some(if hits { HITS_PAUSE } else { left.max(HITS_PAUSE) })
         });
-        if !matches!(more, Ok(true)) {
-          return;
+        match more {
+          Ok(Some(next)) => wait = next,
+          _ => return,
         }
       }
     })
     .detach();
+  }
+
+  /// Has the page that puts strokes at their places prepared, or shown if it is there.
+  fn use_pause(&mut self, cx: &mut Context<Self>) {
+    if self.for_pause {
+      self.pause_now = true;
+      cx.notify();
+      return;
+    }
+    self.host.with_canvas(&mut |_, _, canvas| {
+      canvas.take_calm_request();
+    });
+    self.prepare_again();
+    self.for_pause = true;
+    self.request_prepare(None, cx);
   }
 
   /// The tool the toolbar highlights: the eraser while the pen erases, else the selected one.
@@ -2048,6 +2124,7 @@ impl Viewer {
   /// prepared, rendered or decoded for it is dropped.
   fn clear_canvas(&mut self) {
     self.blank = true;
+    self.drop_for_pause();
     self.ready = None;
     self.since_prepare.clear();
     self.changed_since.clear();
@@ -2890,6 +2967,8 @@ pub fn run(mut opts: Options) {
               requested: 0,
               preparer: None,
               ready: None,
+              for_pause: false,
+              pause_now: false,
               title: Some(crate::window_title(None)),
               redraw: true,
               view: View::new((1, 1), 1.0),

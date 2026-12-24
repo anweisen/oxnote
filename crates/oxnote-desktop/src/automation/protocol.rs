@@ -52,7 +52,7 @@ pub enum Request {
     x: f32,
     y: f32,
     text: String,
-    /// Types when the page that is being prepared is ready, before the frame that shows it.
+    /// Has the page prepared again, types once it is ready, before the frame that shows it, and asks for one more.
     #[serde(default)]
     on_arrival: bool,
   },

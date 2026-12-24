@@ -1,13 +1,13 @@
 //! What a user does, as phases whose cost is taken on their own: picking a selection up may cost what moving it may not.
 
-use oxnote_core::Point;
+use oxnote_core::{BlockContent, Point};
 use oxnote_editor::{Item, Tool};
 
 use super::pages::{FREE, OWN_INK, OWN_STROKES, PICTURE_AT, TEXT_AT};
 use super::{App, Work};
 
 /// Name of the action, all its phases.
-pub const ACTIONS: [&str; 17] = [
+pub const ACTIONS: [&str; 18] = [
   "hover",
   "stroke",
   "highlighter",
@@ -25,6 +25,7 @@ pub const ACTIONS: [&str; 17] = [
   "zoom out",
   "jump",
   "switch",
+  "undo held",
 ];
 
 const MOVES: usize = 30;
@@ -42,6 +43,7 @@ pub fn phases(action: &str) -> Vec<String> {
     "lasso" => of(&["draw", "close"]),
     "type" => of(&["click", "keys", "commit", "close", "after ink"]),
     "undo" => vec!["undo burst".into(), "redo burst".into()],
+    "undo held" => vec!["undo held over scattered strokes".into()],
     a if a.starts_with("drag") => of(&["pick up", "move", "drop"]),
     a => vec![a.into()],
   }
@@ -192,6 +194,46 @@ pub fn run(app: &mut App, action: &str, mut out: impl FnMut(&str, Work, &App)) {
       phase(app, "redo burst", &mut |a| a.step(|a| a.redo(strokes)));
       undo = strokes;
     }
+    "undo held" => {
+      app.set_tool(Some(Tool::Pen));
+      let strokes = 24;
+      app.step(|a| {
+        for i in 0..strokes {
+          let from = (FREE.0, FREE.1 + i as f32 * 3.0);
+          a.down(wave(0, from));
+          a.drag_to(wave(1, from));
+          a.up();
+        }
+      });
+      app.settle();
+      // each lay between two that stay: more places than the page draws strokes at
+      let page = app.editor.page().expect("page");
+      let mut last = page.blocks.iter().rev().filter_map(|b| match &b.content {
+        BlockContent::Ink(ink) => Some((b.id, &ink.strokes)),
+        _ => None,
+      });
+      let (block, ink) = last.next().expect("the strokes just written");
+      let ids = ink.iter().rev().take(strokes).skip(1).step_by(2);
+      let apart: Vec<_> = ids.map(|s| Item::Stroke(block, s.id)).collect();
+      assert_eq!(apart.len(), strokes / 2);
+      for item in &apart {
+        app.select(vec![*item]);
+        app.edit(|e| e.delete_selection());
+      }
+      app.reprepare();
+      phase(app, "undo held over scattered strokes", &mut |a| {
+        for _ in &apart {
+          a.step(|a| a.undo(1));
+        }
+        for _ in &apart {
+          a.step(|a| a.redo(1));
+        }
+        for _ in &apart {
+          a.step(|a| a.undo(1));
+        }
+      });
+      undo = strokes;
+    }
     "wheel" => phase(app, "wheel", &mut |a| {
       for _ in 0..4 {
         a.step(|a| {
@@ -243,7 +285,7 @@ pub fn run(app: &mut App, action: &str, mut out: impl FnMut(&str, Work, &App)) {
   app.select(Vec::new());
   if undo > 0 {
     app.undo(undo);
-    if matches!(action, "erase" | "drag ink" | "drag highlighter") {
+    if matches!(action, "erase" | "undo held" | "drag ink" | "drag highlighter") {
       app.reprepare();
     }
   }

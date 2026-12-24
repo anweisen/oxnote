@@ -189,7 +189,7 @@ impl Host {
       .canvas
       .update_strokes(&self.gpu.0, &self.gpu.1, Some(&below), changes);
     drop(below);
-    self.wanted |= self.canvas.take_prepare_request();
+    self.wanted |= self.canvas.take_prepare_request() | self.canvas.take_calm_request();
   }
 
   fn lay_out(&mut self, changed: &[BlockId]) {

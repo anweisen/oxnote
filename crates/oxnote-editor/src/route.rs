@@ -255,6 +255,11 @@ impl InputRouter {
       .is_some_and(|near| (0.0..=PEN_NEAR_MS).contains(&(t - near)))
   }
 
+  /// Whether a pointer that draws, pans or zooms is down.
+  pub fn pressed(&self) -> bool {
+    self.primary.is_some() || !self.fingers.is_empty()
+  }
+
   /// A pointer goes down at pixel `at`.
   pub fn down(&mut self, id: u32, device: Device, at: (f32, f32), t: f64, press: Press) -> Route {
     match device {
@@ -442,6 +447,24 @@ mod tests {
       hand: true,
       ..Default::default()
     }
+  }
+
+  #[test]
+  fn a_pointer_is_pressed_until_the_last_one_lifts() {
+    let mut r = InputRouter::new(TouchMode::Pan, false);
+    assert!(!r.pressed());
+    for press in [draw_press(), hand_press()] {
+      r.down(MOUSE, Device::Mouse, (0.0, 0.0), 0.0, press);
+      assert!(r.pressed());
+      r.up(MOUSE);
+      assert!(!r.pressed());
+    }
+    r.down(F1, Device::Touch, (10.0, 10.0), 10.0, draw_press());
+    r.down(F2, Device::Touch, (50.0, 50.0), 11.0, draw_press());
+    r.up(F1);
+    assert!(r.pressed(), "a finger rests");
+    r.up(F2);
+    assert!(!r.pressed());
   }
 
   #[test]

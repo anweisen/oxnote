@@ -26,6 +26,8 @@ pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const FRAME_MS: f64 = 1000.0 / 60.0;
 /// Jobs of each kind answered per frame, as many as a laptop's workers manage.
 const JOBS_PER_FRAME: usize = 4;
+/// Without input for as long, a page that only puts strokes at their places may be asked for and shown.
+const CALM_MS: f64 = 100.0;
 /// An action whose frames have not stopped by then never does.
 pub const MOST_FRAMES: usize = 400;
 
@@ -71,6 +73,8 @@ counts! {
   jobs,
   /// The page prepared again in the background.
   prepares,
+  /// Pages prepared and pages shown until the action ended: each makes a frame longer that answers an input.
+  early,
   /// Strokes the canvas was told of, and blocks laid out again.
   strokes,
   blocks,
@@ -152,6 +156,11 @@ pub struct App {
   redraw: bool,
   dragging: bool,
   wanted: bool,
+  /// The page on its way only puts strokes at their places: shown in a pause.
+  for_pause: bool,
+  /// The last input or step of an animation, and whether a pointer is down.
+  active_ms: f64,
+  down: bool,
   /// Taken by the thread that draws, prepared by another.
   snapshot: Option<(PageSnapshot, PageResources)>,
   since_prepare: Vec<Event>,
@@ -165,6 +174,8 @@ pub struct App {
   appends: Appends,
   allocated: Allocated,
   work: Work,
+  /// Prepared pages shown in this phase.
+  shows: u64,
   /// Render + GPU wait time for every frame of the phase.
   pub frame_times: Vec<Duration>,
   /// From the input to the finished frame, for every frame of the phase.
@@ -236,6 +247,9 @@ impl App {
       redraw: true,
       dragging: false,
       wanted: false,
+      for_pause: false,
+      active_ms: 0.0,
+      down: false,
       snapshot: None,
       since_prepare: Vec::new(),
       changed_since: Vec::new(),
@@ -247,6 +261,7 @@ impl App {
       appends,
       allocated,
       work: Work::default(),
+      shows: 0,
       frame_times: Vec::new(),
       times: Vec::new(),
       prepare_times: Vec::new(),
@@ -268,6 +283,7 @@ impl App {
   pub fn phase(&mut self, f: impl FnOnce(&mut Self)) -> Work {
     self.settle();
     self.work = Work::default();
+    self.shows = 0;
     self.frame_times.clear();
     self.times.clear();
     self.prepare_times.clear();
@@ -275,6 +291,7 @@ impl App {
     let (appends, bytes) = self.appended();
     f(self);
     self.work.frames = self.times.len() as u64;
+    self.work.early = self.work.prepares + self.shows;
     self.settle();
     let mut work = std::mem::take(&mut self.work);
     let (appends_now, bytes_now) = self.appended();
@@ -303,6 +320,7 @@ impl App {
       || self.nav.animating()
       || self.canvas.is_loading()
       || self.wanted
+      || self.canvas.calm_request()
       || self.snapshot.is_some()
       || self.ready.is_some()
       || self.tiles.waiting() + self.images.waiting() > 0
@@ -315,14 +333,23 @@ impl App {
     self.now_ms += FRAME_MS;
     let allocated = (self.allocated)();
     let start = Instant::now();
+    let view = self.view;
     input(self);
     if self.nav.animating() {
       self.nav.step(&mut self.view, self.now_ms);
     }
-    if let Some(page) = self.ready.take() {
+    if self.view != view {
+      self.active_ms = self.now_ms;
+    }
+    let calm = !self.down && self.now_ms - self.active_ms >= CALM_MS;
+    let show = calm || !self.for_pause;
+    if let Some(page) = self.ready.take_if(|_| show) {
       self.show(page);
     }
-    if std::mem::take(&mut self.wanted) {
+    let for_pause = !self.wanted && calm && self.ready.is_none() && self.canvas.take_calm_request();
+    if std::mem::take(&mut self.wanted) || for_pause {
+      self.for_pause = for_pause;
+      self.ready = None;
       let meta = self.editor.meta();
       let resources = PageResources {
         assets: meta.assets.clone(),
@@ -428,6 +455,7 @@ impl App {
   fn show(&mut self, page: PreparedPage) {
     let before = self.canvas.geometry_bytes();
     self.canvas.set_prepared(&self.device, &self.queue, page);
+    self.shows += 1;
     self.work.page_kib = self.work.page_kib.max((self.canvas.geometry_bytes() - before) / 1024);
     let events = std::mem::take(&mut self.since_prepare);
     self.replay(&events);
@@ -490,6 +518,7 @@ impl App {
   }
 
   pub fn edit(&mut self, f: impl FnOnce(&mut Editor<CountingStorage>) -> Result<(), EditorError>) {
+    self.active_ms = self.now_ms;
     f(&mut self.editor).expect("edit");
     self.apply_delta();
   }
@@ -586,6 +615,7 @@ impl App {
   }
 
   pub fn hover(&mut self, at: Point) {
+    self.active_ms = self.now_ms;
     self.hover = Some(self.view.to_px(at));
   }
 
@@ -597,6 +627,7 @@ impl App {
     self.hover = None;
     let (kind, sample) = (self.kind, self.sample(at));
     self.edit(|e| e.pointer_down(kind, sample));
+    self.down = true;
   }
 
   pub fn drag_to(&mut self, at: Point) {
@@ -607,6 +638,7 @@ impl App {
   pub fn up(&mut self) {
     let t = self.now_ms as u32;
     self.edit(|e| e.pointer_up_at(t));
+    self.down = false;
   }
 
   /// A whole stroke of the selected tool, one frame per point.

@@ -62,7 +62,6 @@ impl Canvas {
     }
     let mut todo = Followup::default();
     let mut exact = true;
-    let (asked, wanted) = (self.places_asked, self.prepare_wanted);
     for c in changes.iter().filter(|c| c.now.is_none()) {
       exact &= self.remove_block(device, queue, c.id, &mut todo);
     }
@@ -90,15 +89,11 @@ impl Canvas {
       self.renderer.update_blocks(device, queue, scene, &todo);
     }
     self.plan = None;
-    if asked {
-      // the page that these strokes wait for is on its way
-      return !(exact && waiting.is_empty());
-    }
     // each new stroke sends all of them
-    self.places_asked |= self.added.len() > MOST_ADDED || self.added.iter().any(|a| a.at.is_none());
-    // told right here
-    self.prepare_wanted = wanted;
-    !(exact && waiting.is_empty()) || self.places_asked
+    if self.added.len() > MOST_ADDED || self.added.iter().any(|a| a.at.is_none()) {
+      self.ask_for_page();
+    }
+    !(exact && waiting.is_empty())
   }
 
   /// The blocks of strokes drawn above the page until it is prepared again.
