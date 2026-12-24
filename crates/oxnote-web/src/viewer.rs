@@ -526,6 +526,12 @@ impl Viewer {
     Some(json.to_string())
   }
 
+  /// How many operations the open notebook folder has: while that stays, no edit changed the sync status.
+  pub fn op_count(&self) -> f64 {
+    let store = self.opened.as_ref().and_then(|o| o.editor.store());
+    store.map_or(0.0, |s| s.op_count() as f64)
+  }
+
   /// Why edits are refused before they start (this device's log cannot be read), `None` while they may start.
   pub fn paused(&self) -> Option<String> {
     self.opened.as_ref()?.edit_refusal()

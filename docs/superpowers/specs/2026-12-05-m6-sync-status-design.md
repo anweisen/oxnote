@@ -148,7 +148,8 @@ All public types derive `Clone, Debug, PartialEq, Serialize` (the web passes the
   refresh that brought ops or failed, on every poll while the panel is open or the status shows a problem (paused
   edits included, so a late asset clears the label), when `writable()` differs from the shown status, and after a
   refused edit.
-- Web: the same button and panel from `Viewer::sync_status()` (JSON). Files the browser fails to read at open are
+- Web: the same button and panel from `Viewer::sync_status()` (JSON). The open panel reads it after a frame if the number
+  of operations changed or an asset arrived, and never while a stroke is drawn (M12-2). Files the browser fails to read at open are
   passed in as unreadable instead of aborting the open: the store reads through a `PageStorage` wrapper
   (`crates/oxnote-web/src/notebook.rs`) that answers them with an I/O error, so they are reported like unreadable
   files on disk and pause edits when one is this browser's own log.

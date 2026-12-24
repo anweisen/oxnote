@@ -566,4 +566,61 @@ async function tipDuringSwitch(page, check) {
   await page.evaluate(() => window.oxnote.setTool("hand"));
 }
 
-module.exports = { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps, tipDuringSwitch };
+// the open sync panel follows edits, but nothing on the way of input reads the status (M12-2)
+async function syncPanelWhileDrawing(page, check) {
+  await page.locator("#tree .page", { hasText: /^Budget small$/ }).click();
+  await quiet(page);
+  await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    const read = v.sync_status.bind(v);
+    window.__reads = 0;
+    v.sync_status = () => (window.__reads++, read());
+    window.oxnote.setTool("pen");
+  });
+  if (await page.locator("#sync").isHidden()) await page.locator("#sync-button").click();
+  await quiet(page);
+  const box = await page.locator("#canvas").boundingBox();
+  const reads = async (action) => {
+    const before = await page.evaluate(() => window.__reads);
+    await action();
+    await quiet(page);
+    return (await page.evaluate(() => window.__reads)) - before;
+  };
+  const ops = () => page.evaluate(() => document.getElementById("sync-lines").textContent.match(/this device: (\d+)/)?.[1]);
+  const move = async (y, n) => {
+    for (let i = 1; i <= n; i++) {
+      await page.mouse.move(box.x + 60 + i * 8, y + (i % 2) * 4);
+      await quiet(page);
+    }
+  };
+  const y = box.y + 220;
+  await page.mouse.move(box.x + 60, y);
+  const before = await ops();
+  const of = {
+    hover: await reads(() => move(y, 6)),
+    tool: await reads(() => page.evaluate(() => window.oxnote.setTool("pen"))),
+    stroke: await reads(async () => {
+      await page.mouse.move(box.x + 60, y);
+      await page.mouse.down();
+      await move(y, 12);
+    }),
+    lift: await reads(() => page.mouse.up()),
+  };
+  const after = await ops();
+  check(
+    of.hover + of.tool + of.stroke === 0 && of.lift === 1 && Number(after) > Number(before ?? 0),
+    `web budget (sync panel open): the status is read once after a stroke: ${JSON.stringify({ ...of, before, after })}`,
+  );
+  await page.evaluate(() => delete window.oxnote.viewer().sync_status);
+  await page.locator("#sync-button").click();
+}
+
+module.exports = {
+  budgetPages,
+  framesOfSwitch,
+  hostBudgets,
+  inputDuringSwitch,
+  preparedInSteps,
+  syncPanelWhileDrawing,
+  tipDuringSwitch,
+};

@@ -17,7 +17,15 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { chromium } = require("playwright");
-const { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps, tipDuringSwitch } = require("./budgets.js");
+const {
+  budgetPages,
+  framesOfSwitch,
+  hostBudgets,
+  inputDuringSwitch,
+  preparedInSteps,
+  syncPanelWhileDrawing,
+  tipDuringSwitch,
+} = require("./budgets.js");
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
@@ -2480,6 +2488,7 @@ server.listen(0, async () => {
       await inputDuringSwitch(budgetPage, check);
       await framesOfSwitch(budgetPage, check);
       await tipDuringSwitch(budgetPage, check);
+      await syncPanelWhileDrawing(budgetPage, check);
       await budgetPage.close();
     }
 

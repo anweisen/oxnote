@@ -147,6 +147,7 @@ function draw(waited = 0) {
     sendTiles();
   }
   fetchAssets();
+  syncAfterEdits();
   // a queued key may have changed what needs the page laid out again
   prepareMore();
   if (more) redraw();
@@ -175,7 +176,7 @@ async function readAsset(path) {
   }
   assetReads--;
   if (notebook === opens) {
-    if (!$("sync").hidden) updateSync();
+    syncStale = true;
     redraw();
   }
   fetchAssets();
@@ -322,10 +323,23 @@ function showTree(rows) {
   }
 }
 
+// an asset arrived since the sync status was read
+let syncStale = false;
+// the operations the notebook had then
+let syncOps = 0;
+
+// the open side panel follows edits and arriving assets with the frame that shows them, but not while a stroke is drawn
+function syncAfterEdits() {
+  if ($("sync").hidden || inking || !(syncStale || viewer.op_count() !== syncOps)) return;
+  updateSync();
+}
+
 // the sync status of the open notebook folder: the header button's label and, while open, the side panel's lines
 // (none for OneNote files)
 function updateSync() {
   const json = viewer?.sync_status();
+  syncStale = false;
+  syncOps = viewer?.op_count();
   const button = $("sync-button");
   button.hidden = !json;
   if (!json) {
@@ -575,7 +589,6 @@ function afterEdit(requestDraw = true) {
   const err = viewer.take_error();
   if (err) status(err);
   if (err && viewer.paused()) showSync(true);
-  else if (!$("sync").hidden) updateSync();
   const n = viewer.changed_files().length;
   const label = n ? `Save (${n})` : "Save";
   // also a text that stays the same makes the browser paint, here with every move of a stroke
@@ -782,9 +795,11 @@ function touchButton() {
   $("touch").classList.toggle("on", draws);
 }
 
+// a stroke is being drawn
+let inking = false;
+
 function input() {
   const stage = $("stage");
-  let inking = false;
   // the pointer that started the stroke or view drag; the router (`viewer.route_*`) keeps others out until it lifts,
   // lets a pen take over from a palm, pans with the hand, Ctrl or the middle button, and turns fingers into pan and
   // zoom once a pen was seen
