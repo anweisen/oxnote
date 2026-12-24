@@ -138,7 +138,7 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [] } = {}) {
     [files, more],
   );
   await page.click("label:has(#pick-folder)");
-  await page.waitForFunction(() => /pages/.test(document.getElementById("status").textContent), null, {
+  await page.waitForFunction(() => /pages|trying again$/.test(document.getElementById("status").textContent), null, {
     timeout: 30000,
   });
   await page.waitForTimeout(1000);

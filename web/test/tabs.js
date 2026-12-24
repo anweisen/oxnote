@@ -587,16 +587,18 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const said = await text(page);
       check(/, trying again$/.test(said), `${kind}: a notebook opened without this device's log says so: ${said}`);
       check((await stroke(page, 0.5)) === 0, "and takes no stroke");
-      check(await staysPaused(page), "nor after new tries that fail");
-      // one that fails before it looks at the folder is not the last one either
+      // one that fails before it looks at the folder is not the last one. Shown again, the tab tries at once and starts
+      // with short pauses
       await page.evaluate(() => {
         const viewer = window.oxnote.viewer();
         viewer.text_blur = () => {
           delete viewer.text_blur;
           throw new Error("no luck");
         };
+        document.dispatchEvent(new Event("visibilitychange"));
       });
       await page.waitForFunction(() => !Object.hasOwn(window.oxnote.viewer(), "text_blur"));
+      check(await staysPaused(page), "nor after new tries that fail");
       await page.evaluate(() => window.__back());
       await page.waitForFunction(() => !window.oxnote.viewer().paused());
       check((await ops(page)) === start + drawn, "it does once the log can be read");
