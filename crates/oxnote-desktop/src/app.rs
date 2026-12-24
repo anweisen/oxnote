@@ -102,6 +102,16 @@ fn idle_flush() -> Duration {
   })
 }
 
+/// How often the notebook folder is looked at.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// So much longer the comparison of the files with what was read takes, as on a slow share: tests set
+/// `OXNOTE_COMPARE_DELAY_MS`.
+fn compare_delay() -> Option<Duration> {
+  let ms = std::env::var("OXNOTE_COMPARE_DELAY_MS").ok()?.parse().ok()?;
+  Some(Duration::from_millis(ms))
+}
+
 struct Bench {
   largest: PageId,
   other: PageId,
@@ -2016,13 +2026,18 @@ impl Viewer {
   }
 
   /// Reads what other devices wrote into the notebook folder (a sync client delivers their logs), every 2 s while
-  /// this notebook is open; changes show like local ones. The files are compared as a whole in the background.
+  /// this notebook is open; changes show like local ones. The files are compared as a whole in the background, which
+  /// the next look does not wait for: a slow share can take long.
   fn watch_folder(&mut self, cx: &mut Context<Self>) {
     self.watch += 1;
     let id = self.watch;
     cx.spawn(async move |this, cx| {
+      let mut comparing: Option<gpui::Task<()>> = None;
+      let mut pause = LOOK;
       loop {
-        cx.background_executor().timer(Duration::from_secs(2)).await;
+        cx.background_executor().timer(pause).await;
+        let busy = comparing.as_ref().is_some_and(|t| !t.is_ready());
+        pause = LOOK;
         let check = this.update(cx, |this, cx| {
           if this.watch != id {
             return None;
@@ -2031,15 +2046,16 @@ impl Viewer {
           if doc.editor.is_read_only() {
             return None;
           }
-          // a gesture in progress finishes first; its stroke is not lost, the next round picks the changes up
+          // a gesture in progress finishes first, but who writes without a pause must not put the look off for long
           if this.inking || !this.commands.is_empty() {
+            pause = LOOK / 10;
             return Some(None);
           }
           let refreshed = doc.editor.refresh();
           let changed = matches!(refreshed, Ok(n) if n > 0);
           let failed = refreshed.is_err();
           let writable = doc.editor.store().map(|s| s.writable());
-          let check = doc.editor.store().and_then(Store::prepare_check);
+          let check = doc.editor.store().filter(|_| !busy).and_then(Store::prepare_check);
           match refreshed {
             Ok(0) => {}
             Ok(n) => {
@@ -2060,14 +2076,23 @@ impl Viewer {
         });
         let Ok(Some(check)) = check else { break };
         if let Some(job) = check {
-          let checked = cx.background_executor().spawn(async move { job.run() }).await;
-          let _ = this.update(cx, |this, _| {
-            if this.watch == id
-              && let Some(store) = this.doc.as_mut().and_then(|d| d.editor.store_mut())
-            {
-              store.finish_check(checked);
+          let checked = cx.background_executor().spawn(async move {
+            if let Some(delay) = compare_delay() {
+              std::thread::sleep(delay);
             }
+            job.run()
           });
+          let this = this.clone();
+          comparing = Some(cx.spawn(async move |cx| {
+            let checked = checked.await;
+            let _ = this.update(cx, |this, _| {
+              if this.watch == id
+                && let Some(store) = this.doc.as_mut().and_then(|d| d.editor.store_mut())
+              {
+                store.finish_check(checked);
+              }
+            });
+          }));
         }
       }
     })

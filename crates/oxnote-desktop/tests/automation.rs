@@ -10,8 +10,11 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use oxnote_core::synthetic::{LARGE_STROKES, ink_page};
-use oxnote_core::{AssetStore, BlockContent, InkTool, Section, SectionEntry, SectionId, Stroke, StrokeId};
-use oxnote_store::{FsStorage, Store, into_ops};
+use oxnote_core::{
+  AssetStore, Block, BlockContent, BlockId, Color, InkContent, InkPoint, InkTool, Notebook, Page, Point, Section,
+  SectionEntry, SectionId, Stroke, StrokeId,
+};
+use oxnote_store::{FsStorage, Op, Store, into_ops};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -2293,7 +2296,6 @@ fn unsynced_image_notebook(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_log_replaced_by_one_of_the_same_length_is_shown() {
-  use oxnote_core::{Block, Color, InkContent, InkPoint, Notebook, Page, Point};
   let dir = TempDir::new("replaced-log");
   let notebook = dir.join("sync.oxnote");
   let mut nb = Notebook::new("Sync");
@@ -2337,6 +2339,114 @@ fn a_log_replaced_by_one_of_the_same_length_is_shown() {
   }
   pen_stroke(&mut c, json!({}));
   assert_eq!(quit(app, c, &notebook), 2);
+}
+
+/// Another device that draws into the page of [`synced_ink`], each time further down.
+struct Other {
+  store: Store<FsStorage>,
+  block: BlockId,
+  y: f32,
+}
+
+impl Other {
+  fn draw(&mut self) {
+    self.y += 300.0;
+    let stroke = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 8.0,
+      fit_to_curve: false,
+      points: [100.0, 300.0].map(|x| InkPoint::new(x, self.y)).to_vec().into(),
+    };
+    let op = Op::AddStrokes {
+      block: self.block,
+      strokes: vec![stroke],
+      after: None,
+      revive: false,
+    };
+    self.store.apply(vec![op], 0).unwrap();
+  }
+
+  /// Draws, and how long it takes until the app shows it.
+  fn shown_after(&mut self, c: &mut Client) -> Duration {
+    self.draw();
+    self.wait(c)
+  }
+
+  fn wait(&self, c: &mut Client) -> Duration {
+    let start = Instant::now();
+    loop {
+      let content = c.ok(json!({"cmd": "state"}))["content"].clone();
+      if content[1].as_f64().unwrap() + content[3].as_f64().unwrap() > f64::from(self.y) {
+        return start.elapsed();
+      }
+      assert!(start.elapsed() < 2 * QUICK, "never shown");
+      std::thread::sleep(Duration::from_millis(20));
+    }
+  }
+}
+
+fn synced_ink(dir: &TempDir, env: &[(&str, &str)]) -> (App, Client, PathBuf, Other) {
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("Sync");
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  let block = Block::new(Point::new(0.0, 0.0), BlockContent::Ink(InkContent::default()));
+  let id = block.id;
+  let mut page = Page::new("One");
+  page.blocks.push(block);
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Ink".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  store.apply(into_ops(nb), 0).unwrap();
+  let mut other = Other {
+    store,
+    block: id,
+    y: 0.0,
+  };
+  other.draw();
+  let mut app = App::start_env(dir, &["--readback"], env);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  (app, c, notebook, other)
+}
+
+/// On a slow share the files take long to compare. What others write shows all the same.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn changes_of_others_do_not_wait_for_the_comparison() {
+  let dir = TempDir::new("slow-compare");
+  let (app, mut c, notebook, mut other) = synced_ink(&dir, &[("OXNOTE_COMPARE_DELAY_MS", "12000")]);
+  // read before the file is old enough to be compared, which starts at the latest after 5 s
+  other.shown_after(&mut c);
+  std::thread::sleep(Duration::from_millis(5500));
+  let took = other.shown_after(&mut c);
+  assert!(took < Duration::from_secs(5), "{took:?}");
+  assert_eq!(quit(app, c, &notebook), 3);
+}
+
+/// The folder is looked at between two strokes, not a whole interval later.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_stroke_puts_the_look_at_the_folder_off_only_while_it_is_drawn() {
+  let dir = TempDir::new("look");
+  let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  other.shown_after(&mut c);
+  // the next look comes 2 s after that one, while the pen is down
+  c.ok(pointer("pen", "down", &[(300.0, 300.0)], json!({})));
+  other.draw();
+  std::thread::sleep(Duration::from_millis(2300));
+  c.ok(pointer("pen", "up", &[(330.0, 330.0)], json!({})));
+  let took = other.wait(&mut c);
+  assert!(took < Duration::from_secs(1), "{took:?}");
+  assert_eq!(quit(app, c, &notebook), 4);
 }
 
 /// The retry of a notebook closed since belongs to it: it does not shorten the wait of the one open now.
