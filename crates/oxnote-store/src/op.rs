@@ -126,8 +126,7 @@ pub enum Op {
     id: BlockId,
   },
   /// Strokes whose id is already on the block replace it in place, erased ones come back where they were. New ones go
-  /// after `after` (absent: at the end, `null`: at the start, an erased one: where that was, an id the block never had:
-  /// at the end).
+  /// right behind `after`, erased or not (absent, or an id the block never had: at the end; `null`: at the start).
   AddStrokes {
     block: BlockId,
     #[serde(with = "crate::compact::strokes")]
@@ -142,6 +141,13 @@ pub enum Op {
   RemoveStrokes {
     block: BlockId,
     ids: Vec<StrokeId>,
+  },
+  /// `block`, which is created next, takes over where the strokes of `from` were, erased ones too: undo makes a deleted
+  /// ink block again under another id, and may bring back more of its strokes later.
+  TakeStrokeOrder {
+    page: PageId,
+    block: BlockId,
+    from: BlockId,
   },
   /// A Yrs update of a text block's text (M6): concurrent typing merges per character. See [`crate::text`].
   TextUpdate {
@@ -263,6 +269,7 @@ impl Op {
       | Op::DeletePage { .. }
       | Op::DeleteBlock { .. }
       | Op::RemoveStrokes { .. }
+      | Op::TakeStrokeOrder { .. }
       | Op::TextUpdate { .. }
       | Op::AddAsset { .. } => false,
     }
@@ -345,7 +352,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    13,
+    14,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -360,6 +367,7 @@ mod tests {
      DeleteBlock: id\n\
      AddStrokes: block strokes after revive\n\
      RemoveStrokes: block ids\n\
+     TakeStrokeOrder: page block from\n\
      TextUpdate: text update\n\
      AddAsset: asset\n\
      PutDocument: document",

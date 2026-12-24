@@ -8,7 +8,7 @@ use oxnote_ink::{radius, stroke_hits_point};
 fn legacy_widths_and_hits() {
   let mut store = fixture::legacy();
   let ink = fixture::ink(&store);
-  assert_eq!(oxnote_store::SNAPSHOT_FORMAT, 13);
+  assert_eq!(oxnote_store::SNAPSHOT_FORMAT, 14);
   assert!(store.write_snapshot().unwrap());
   let mut cache = store.cache().unwrap().clone();
   let path = format!("v4/{}/index.bin", store.device());

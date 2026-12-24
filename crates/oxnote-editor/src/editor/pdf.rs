@@ -228,13 +228,6 @@ fn printout_anchor(first: Option<BlockId>, target: BlockId, page: PdfPageRef) ->
 type PagesRead<'a> = HashMap<PageId, Cow<'a, PageData>>;
 
 impl<S: Storage, C: Storage> Editor<S, C> {
-  fn last_stroke(&self, block: BlockId) -> Result<Option<oxnote_core::StrokeId>, EditorError> {
-    Ok(match self.read_block(block)?.as_deref().map(|b| &b.block.content) {
-      Some(BlockContent::Ink(ink)) => ink.strokes.last().map(|s| s.id),
-      _ => None,
-    })
-  }
-
   /// The topmost visible `PdfPage` block of the open page under `p`, with its page reference.
   pub(super) fn pdf_page_at(&mut self, p: Point) -> Result<Option<(BlockId, PdfPageRef)>, EditorError> {
     let order = self.cache()?.order.clone();
@@ -276,7 +269,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     };
     let mut changes = Vec::new();
     let (layer, last, origin) = match layer {
-      Some(id) => (id, self.last_stroke(id)?, self.origin(id)?),
+      Some(id) => (id, self.last_stroke(id), self.origin(id)?),
       None => {
         let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
         block.anchor = Some(anchor);
@@ -778,10 +771,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                   lid
                 }
               };
-              let last = lasts
-                .get(&layer)
-                .copied()
-                .unwrap_or_else(|| last_stroke_in(data, layer));
+              let last = lasts.get(&layer).copied().unwrap_or_else(|| data.last_stroke(layer));
               let layer_origin = page_origins.get(&layer).copied().unwrap_or(page_origin);
               let mut moved = s.clone();
               moved
@@ -839,12 +829,5 @@ impl Placement {
 
   fn pdf_page(&self) -> PdfPageId {
     self.pdf_ref().page
-  }
-}
-
-fn last_stroke_in(data: &PageData, block: BlockId) -> Option<StrokeId> {
-  match &data.blocks.get(&block)?.block.content {
-    BlockContent::Ink(ink) => ink.strokes.last().map(|s| s.id),
-    _ => None,
   }
 }

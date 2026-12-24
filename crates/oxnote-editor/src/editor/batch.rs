@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use oxnote_core::{Anchor, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId};
 use oxnote_ink::{FastMap, FastSet};
-use oxnote_store::erased::Erased;
 use oxnote_store::state::apply_stroke_ops;
 use oxnote_store::{BlockState, FailedAppend, Op, Storage, Store};
 
@@ -37,6 +36,8 @@ enum PendingOp {
     id: BlockId,
     page: PageId,
     placed: Arc<Placed>,
+    /// The deleted block it is made again for.
+    from: Option<BlockId>,
   },
   UpdateBlock {
     id: BlockId,
@@ -65,6 +66,8 @@ enum PendingOp {
     after: Option<StrokeId>,
     /// True while same-anchor strokes are pushed in reverse order; reversed once on emit for O(K) total work.
     reversed: bool,
+    /// Whether the block had all of them: then each has its own place, whatever `after` is. `None`: not looked up.
+    erased: Option<bool>,
   },
 }
 
@@ -84,6 +87,7 @@ impl PendingOp {
         mut strokes,
         after,
         reversed,
+        ..
       } => {
         if reversed {
           strokes.reverse();
@@ -116,11 +120,13 @@ impl PendingOp {
         strokes,
         after,
         reversed,
+        erased,
       } if *block == id => PendingOp::InsertStrokes {
         block: id,
         strokes: strokes.clone(),
         after: *after,
         reversed: *reversed,
+        erased: *erased,
       },
       _ => return None,
     };
@@ -132,8 +138,12 @@ struct BlockVirtual {
   page: PageId,
   base: Option<Arc<Placed>>,
   cur: Option<Arc<Placed>>,
-  /// The erased strokes that belong to `cur`.
-  erased: Arc<Erased>,
+  /// Every stroke of `cur`, erased or not, in order; `None`: see [`Editor::order_in`].
+  order: Option<Arc<[StrokeId]>>,
+  /// Before it was deleted in this batch.
+  gone: Option<Box<Gone>>,
+  /// The deleted block it was made again for in this batch.
+  again: Option<BlockId>,
   /// True if `CreateBlock`, `UpdateBlock`, or `DeleteBlock` was staged for this block.
   touched: bool,
   /// True if the strokes to look up are those of `cur`, not the ones in the store: its content was created or
@@ -143,6 +153,26 @@ struct BlockVirtual {
   strokes_from: usize,
   /// The live `CreateBlock` or `UpdateBlock` of this block in `Batch::pending_ops`.
   op_idx: Option<usize>,
+}
+
+impl BlockVirtual {
+  /// `end`: of the pending operations so far.
+  fn delete(&mut self, end: usize) {
+    self.gone = self.cur.take().map(|cur| {
+      Box::new(Gone {
+        cur,
+        order: self.order.take(),
+        ops: self.strokes_from..end,
+      })
+    });
+  }
+}
+
+/// An ink block as it was when it was deleted: `cur` with the strokes that `ops` of the pending operations change.
+struct Gone {
+  cur: Arc<Placed>,
+  order: Option<Arc<[StrokeId]>>,
+  ops: std::ops::Range<usize>,
 }
 
 struct DocVirtual {
@@ -308,9 +338,9 @@ impl Batch {
     self.doc_op_idx.insert(id, idx);
   }
 
-  fn push_create_block(&mut self, id: BlockId, page: PageId, placed: Arc<Placed>) -> usize {
+  fn push_create_block(&mut self, id: BlockId, page: PageId, placed: Arc<Placed>, from: Option<BlockId>) -> usize {
     self.est_commit_us += block_cost_us(&placed.block.content);
-    let idx = self.push(PendingOp::CreateBlock { id, page, placed });
+    let idx = self.push(PendingOp::CreateBlock { id, page, placed, from });
     self.set_op_idx(id, Some(idx));
     idx
   }
@@ -430,7 +460,14 @@ impl Batch {
     });
   }
 
-  fn push_stroke_insert(&mut self, block: BlockId, t: Stroke, anchor: Option<StrokeId>) {
+  /// `had`: whether the block had a stroke.
+  fn push_stroke_insert(
+    &mut self,
+    block: BlockId,
+    t: Stroke,
+    anchor: Option<StrokeId>,
+    had: impl Fn(StrokeId) -> bool,
+  ) {
     self.stroke_ops_blocks.insert(block);
     self.est_commit_us += stroke_payload_us(&t);
     if let Some(PendingOp::InsertStrokes {
@@ -438,15 +475,21 @@ impl Batch {
       strokes,
       after,
       reversed,
+      erased,
     }) = self.pending_ops.last_mut()
       && *pb == block
     {
-      if *after == anchor && (*reversed || strokes.len() == 1) {
+      let joined = if *erased == Some(true) {
+        had(t.id)
+      } else if *after == anchor && (*reversed || strokes.len() == 1) {
         *reversed = true;
-        strokes.push(t);
-        return self.part(self.pending_ops.len() - 1);
-      }
-      if !*reversed && strokes.last().map(|s| s.id) == anchor {
+        true
+      } else if !*reversed && strokes.last().map(|s| s.id) == anchor {
+        true
+      } else {
+        had(t.id) && *erased.get_or_insert_with(|| strokes.iter().all(|s| had(s.id)))
+      };
+      if joined {
         strokes.push(t);
         return self.part(self.pending_ops.len() - 1);
       }
@@ -456,6 +499,7 @@ impl Batch {
       strokes: vec![t],
       after: anchor,
       reversed: false,
+      erased: None,
     });
   }
 
@@ -466,7 +510,9 @@ impl Batch {
         page,
         base: cur.clone(),
         cur,
-        erased: Arc::default(),
+        order: None,
+        gone: None,
+        again: None,
         touched: false,
         content_replaced: false,
         strokes_from: 0,
@@ -950,10 +996,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if check && !self.is_empty_layer(batch, id, from.as_ref().expect("checked")) {
         return Ok(());
       }
-      self.keep_order(id, true);
       let stored = self.placed(id);
+      let end = batch.pending_ops.len();
       let entry = batch.ensure_block_virtual(id, page, stored);
-      entry.cur = None;
+      entry.delete(end);
       entry.touched = true;
       batch.push_delete_block(id, page);
       applied.push(Change::Block {
@@ -965,7 +1011,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return Ok(());
     }
 
-    let (cur, mut erased) = match (&from, self.loaded(id)) {
+    let (cur, mut order) = match (&from, self.loaded(id)) {
       // the usual undo and the usual edit of a text, without copying what the change holds already
       (Some(f), Some(b))
         if !has_strokes
@@ -973,10 +1019,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           && (check || matches!(f.block.content, BlockContent::Text(_)))
           && (b.pos == f.pos && b.block == f.block) =>
       {
-        (from, self.erased(id))
+        (from, None)
       }
       _ => {
-        let (cur, erased) = self.placed_in(batch, id).unzip();
+        let (cur, order) = self.placed_in(batch, id).unzip();
         if cur.is_none() && to.is_none() {
           return Ok(());
         }
@@ -990,7 +1036,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           };
           to = Some(Arc::new(next));
         }
-        (cur, erased.unwrap_or_default())
+        (cur, order.flatten())
       }
     };
     if has_strokes {
@@ -1000,27 +1046,28 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let now = match to {
       None => {
-        self.keep_order(id, has_strokes);
+        let end = batch.pending_ops.len();
         let entry = batch.ensure_block_virtual(id, page, cur.clone());
-        entry.cur = None;
+        if has_strokes {
+          (entry.cur, entry.order, entry.strokes_from) = (cur.clone(), order, end);
+        }
+        entry.delete(end);
         batch.push_delete_block(id, page);
         id
       }
       Some(ref mut t) if cur.is_none() => {
         let deleted = self.meta().deleted.contains(&id.0) || batch.deletes(id);
         let new = if deleted { BlockId::new() } else { id };
+        let again = (new != id && matches!(t.block.content, BlockContent::Ink(_))).then_some(id);
         own(t, new, !check);
         let placed = Arc::clone(t);
         let entry = batch.ensure_block_virtual(new, page, None);
         entry.cur = Some(Arc::clone(&placed));
-        entry.erased = Arc::default();
+        (entry.order, entry.again) = (None, again);
         entry.content_replaced = true;
         batch.stroke_delta.remove(&new);
-        let idx = batch.push_create_block(new, page, placed);
+        let idx = batch.push_create_block(new, page, placed, again);
         if new != id {
-          if let Some(order) = self.orders.get(&id) {
-            self.orders.insert(new, Arc::clone(order));
-          }
           batch.remap.insert(id, new);
           batch.remap_ops.push((id, new, idx));
         }
@@ -1033,12 +1080,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let content_changed = prev.block.content != t.block.content;
         let entry = batch.ensure_block_virtual(id, page, Some(Arc::clone(&prev)));
         entry.cur = Some(Arc::clone(&next));
-        if let (true, BlockContent::Ink(old), BlockContent::Ink(new)) =
-          (content_changed, &prev.block.content, &next.block.content)
-        {
-          Arc::make_mut(&mut erased).replaced(&old.strokes, &new.strokes);
+        if content_changed && let BlockContent::Ink(ink) = &next.block.content {
+          let before = order.unwrap_or_else(|| self.stroke_order(page, id).into());
+          order = Some(apply_stroke_ops(&mut ink.strokes.clone(), &before, []).into());
         }
-        entry.erased = erased;
+        entry.order = order;
         if content_changed {
           entry.content_replaced = true;
           batch.stroke_delta.remove(&id);
@@ -1057,57 +1103,52 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  /// `id` as the operations staged so far leave it, with its erased strokes.
-  fn placed_in(&self, batch: &Batch, id: BlockId) -> Option<(Arc<Placed>, Arc<Erased>)> {
-    let (mut placed, mut erased, from) = match batch.blocks.get(&id) {
-      Some(entry) => (entry.cur.clone()?, Arc::clone(&entry.erased), entry.strokes_from),
-      None => (self.placed(id)?, self.erased(id), 0),
+  /// `id` as the operations staged so far leave it, with the order of its strokes where they changed it.
+  #[allow(clippy::type_complexity)]
+  fn placed_in(&self, batch: &Batch, id: BlockId) -> Option<(Arc<Placed>, Option<Arc<[StrokeId]>>)> {
+    let entry = batch.blocks.get(&id);
+    let (mut placed, from) = match entry {
+      Some(entry) => (entry.cur.clone()?, entry.strokes_from),
+      None => (self.placed(id)?, 0),
     };
+    let mut order = entry.and_then(|e| e.order.clone());
     if batch.stroke_ops_blocks.contains(&id)
       && let BlockContent::Ink(ink) = &mut Arc::make_mut(&mut placed).block.content
     {
+      let before = self.order_in(batch, id);
       let ops = batch.pending_ops[from..].iter().filter_map(|op| op.stroke_op_on(id));
-      apply_stroke_ops(&mut ink.strokes, Arc::make_mut(&mut erased), ops);
+      order = Some(apply_stroke_ops(&mut ink.strokes, &before, ops).into());
     }
-    Some((placed, erased))
+    Some((placed, order))
   }
 
-  /// Before ink block `id` is deleted: an undo makes it again as another block, which does not know where the strokes
-  /// were that it comes without. `emptied`: without strokes of the ones it has in the store.
-  fn keep_order(&mut self, id: BlockId, emptied: bool) {
-    let Some(BlockContent::Ink(ink)) = self.loaded(id).map(|b| &b.block.content) else {
-      return;
+  /// Every stroke that ink block `id` has or had, before the stroke operations that `BlockVirtual::cur` is without.
+  fn order_in(&self, batch: &Batch, id: BlockId) -> Arc<[StrokeId]> {
+    let Some(entry) = batch.blocks.get(&id) else {
+      let page = self.loaded(id).map(|b| b.page);
+      return page.map(|p| self.stroke_order(p, id)).unwrap_or_default().into();
     };
-    let (erased, before) = (self.erased(id), self.orders.get(&id));
-    if before.is_none() && erased.is_empty() && !emptied {
-      return;
+    if let Some(order) = &entry.order {
+      return Arc::clone(order);
     }
-    let mut order = erased.order_with(&ink.strokes);
-    if let Some(before) = before {
-      order = merge_orders(before, order);
-    }
-    self.orders.insert(id, order.into());
-  }
-
-  /// The stroke of ink block `block` that `id` comes after: `anchor`, or if the block was made again without that the
-  /// nearest one before it that the block has or had.
-  fn anchor_in(&self, batch: &Batch, block: BlockId, id: StrokeId, anchor: Option<StrokeId>) -> Option<StrokeId> {
-    let (Some(first), Some(order)) = (anchor, self.orders.get(&block)) else {
-      return anchor;
+    // made again: the strokes of the block that was deleted, in this batch or before
+    let Some(old) = entry.again else {
+      return self.stroke_order(entry.page, id).into();
     };
-    let entry = batch.blocks.get(&block);
-    let erased = entry.map_or_else(|| self.erased(block), |e| Arc::clone(&e.erased));
-    let known = |s: StrokeId| {
-      batch.strokes.contains_key(&(block, s)) || erased.contains(s) || self.base_stroke(batch, block, s).is_some()
+    let Some(gone) = batch.blocks.get(&old).and_then(|e| e.gone.as_ref()) else {
+      return self.stroke_order(entry.page, old).into();
     };
-    if known(first) {
-      return anchor;
-    }
-    let find = |s| order.iter().position(|o| *o == s);
-    let Some(i) = find(id).or_else(|| find(first)) else {
-      return anchor;
+    let before = gone.order.clone().unwrap_or_else(|| self.order_in(batch, old));
+    let BlockContent::Ink(ink) = &gone.cur.block.content else {
+      return before;
     };
-    order[..i].iter().rev().copied().find(|s| known(*s))
+    let ops = batch.pending_ops[gone.ops.clone()].iter();
+    apply_stroke_ops(
+      &mut ink.strokes.clone(),
+      &before,
+      ops.filter_map(|op| op.stroke_op_on(old)),
+    )
+    .into()
   }
 
   /// Whether ink block `id` is `from`, a block without strokes, once everything staged is done.
@@ -1201,6 +1242,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Some(entry) => entry.cur.is_some(),
       None => self.loaded(block).is_some(),
     };
+    let data = self.loaded(block).and_then(|b| self.loaded_page(b.page));
     for c in group {
       let Change::Stroke {
         id,
@@ -1237,10 +1279,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         continue;
       }
       let first = second.then(|| self.base_stroke(batch, block, id).cloned());
-      let anchor = match (cur_present, &to) {
-        (false, Some(_)) => self.anchor_in(batch, block, id, anchor),
-        _ => anchor,
-      };
       let prev_owned = if let Some(entry) = batch.strokes.get_mut(&key) {
         if first.is_some() {
           entry.base = first;
@@ -1273,7 +1311,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         (true, Some(t)) => batch.push_stroke_replace(block, t.clone()),
         (false, Some(t)) => {
           *batch.stroke_delta.entry(block).or_default() += 1;
-          batch.push_stroke_insert(block, t.clone(), anchor)
+          let had = |s| data.is_some_and(|p| p.had_stroke(block, s));
+          batch.push_stroke_insert(block, t.clone(), anchor, had)
         }
         (false, None) => continue,
       }
@@ -1317,7 +1356,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           ops.push(Op::PutDocument { document: doc });
           doc_changed = true;
         }
-        PendingOp::CreateBlock { id, page, placed } => {
+        PendingOp::CreateBlock { id, page, placed, from } => {
           if self.text.as_ref().is_some_and(|tb| tb.block == id) {
             text_block = Some(Change::Block {
               id,
@@ -1327,6 +1366,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             });
           }
           let placed = Arc::unwrap_or_clone(placed);
+          ops.extend(from.map(|from| Op::TakeStrokeOrder { page, block: id, from }));
           ops.push(Op::CreateBlock {
             page,
             pos: placed.pos,
@@ -1751,29 +1791,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       true
     })
   }
-}
-
-/// `order` with the strokes that only `before` has, each behind the one it follows there.
-fn merge_orders(before: &[StrokeId], order: Vec<StrokeId>) -> Vec<StrokeId> {
-  let there: FastSet<StrokeId> = order.iter().copied().collect();
-  let mut missing: FastMap<Option<StrokeId>, Vec<StrokeId>> = FastMap::default();
-  let mut last = None;
-  for s in before {
-    if there.contains(s) {
-      last = Some(*s);
-    } else {
-      missing.entry(last).or_default().push(*s);
-    }
-  }
-  if missing.is_empty() {
-    return order;
-  }
-  let mut out = missing.remove(&None).unwrap_or_default();
-  for s in order {
-    out.push(s);
-    out.extend(missing.remove(&Some(s)).into_iter().flatten());
-  }
-  out
 }
 
 fn text_block_of(c: &Change) -> Option<BlockId> {

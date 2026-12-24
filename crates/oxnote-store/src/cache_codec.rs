@@ -16,7 +16,6 @@
 )]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use oxnote_core::hash::Sha256;
 use oxnote_core::ink::packed;
@@ -24,8 +23,8 @@ use oxnote_core::{BlockContent, BlockId, Color, ContentHash, InkContent, InkTool
 use uuid::Uuid;
 
 use crate::conflict::{IdMap, PageConflicts};
-use crate::erased::Erased;
-use crate::state::{BlockState, PageData};
+use crate::state::{BlockState, KeptOrder, PageData};
+use crate::stroke_index::StrokeIndex;
 use crate::text::{SavedTextDocs, TextDocs};
 
 pub(crate) const INDEX_MAGIC: &[u8; 4] = b"OXNI";
@@ -228,50 +227,64 @@ fn tool_of(b: u8) -> Result<InkTool, CodecError> {
   }
 }
 
-/// The runs of erased strokes. Each starts with twice the number of strokes before it, plus one and a length if it is of
-/// more than one.
-fn encode_erased(w: &mut Writer, erased: Option<&Erased>, strokes: &[Stroke]) {
-  let Some(erased) = erased else {
-    w.len(0);
-    return w.len(0);
-  };
-  w.len(erased.len());
-  w.len(erased.runs());
-  let places = std::iter::once(None).chain(strokes.iter().map(|s| Some(s.id)));
-  for (i, place) in places.enumerate() {
-    let (len, run) = erased.run(place);
-    match len {
-      0 => continue,
-      1 => w.len(i * 2),
-      _ => {
-        w.len(i * 2 + 1);
-        w.len(len);
-      }
-    }
-    run.for_each(|id| w.id(id.0));
+/// The erased strokes in order, each with how many of the block's strokes are between it and the one before.
+fn encode_gone(w: &mut Writer, index: Option<&StrokeIndex>, strokes: &[Stroke]) {
+  let gone = index.map(|i| i.gone_in(strokes)).unwrap_or_default();
+  w.len(gone.len());
+  let mut before = 0;
+  for (at, id) in gone {
+    w.len(at - before);
+    w.id(id.0);
+    before = at;
   }
 }
 
-fn decode_erased(r: &mut Reader, strokes: &[Stroke]) -> Result<Erased, CodecError> {
-  let (len, runs) = (r.count(16)?, r.count(16)?);
-  let mut erased = Erased::with_capacity(len, runs);
-  for _ in 0..runs {
-    let head = r.u32()? as usize;
-    let place = match head / 2 {
-      0 => None,
-      i => Some(strokes.get(i - 1).ok_or(CodecError::Truncated)?.id),
-    };
-    if head.is_multiple_of(2) {
-      erased.put_one(place, StrokeId(r.id()?));
-    } else {
-      let run = (0..r.count(16)?).map(|_| r.id().map(StrokeId));
-      erased.put(place, run.collect::<Result<_, _>>()?);
+fn decode_gone(r: &mut Reader, strokes: &[Stroke]) -> Result<Option<StrokeIndex>, CodecError> {
+  let n = r.count(17)?;
+  let mut gone = Vec::with_capacity(n);
+  let mut at = 0usize;
+  for _ in 0..n {
+    at = at.saturating_add(r.u32()? as usize);
+    if at > strokes.len() {
+      return Err(CodecError::Value("place of an erased stroke".into()));
+    }
+    gone.push((at, StrokeId(r.id()?)));
+  }
+  Ok((n > 0).then(|| StrokeIndex::new(strokes, &gone)))
+}
+
+/// The strokes of deleted ink blocks, or which block took them over.
+fn encode_orders(w: &mut Writer, data: &PageData) {
+  let mut orders: Vec<_> = data.kept_orders().iter().collect();
+  orders.sort_unstable_by_key(|(b, _)| **b);
+  w.len(orders.len());
+  for (block, order) in orders {
+    w.id(block.0);
+    match order {
+      KeptOrder::Here(ids) => {
+        w.len(ids.len());
+        ids.iter().for_each(|id| w.id(id.0));
+      }
+      KeptOrder::Moved(to) => {
+        w.len(0);
+        w.id(to.0);
+      }
     }
   }
-  if erased.len() != len || erased.runs() != runs {
-    return Err(CodecError::Value("erased strokes".into()));
+}
+
+fn decode_orders(r: &mut Reader) -> Result<IdMap<BlockId, KeptOrder>, CodecError> {
+  let n = r.count(32)?;
+  let mut orders = IdMap::default();
+  for _ in 0..n {
+    let block = BlockId(r.id()?);
+    let order = match r.count(16)? {
+      0 => KeptOrder::Moved(BlockId(r.id()?)),
+      n => KeptOrder::Here((0..n).map(|_| r.id().map(StrokeId)).collect::<Result<_, _>>()?),
+    };
+    orders.insert(block, order);
   }
-  Ok(erased)
+  Ok(orders)
 }
 
 /// A page file (also the form of a staged page) and its hash.
@@ -301,7 +314,7 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, Conte
           w.u8(u8::from(s.fit_to_curve));
           w.bytes(&packed::encode_raw(&s.points));
         }
-        encode_erased(&mut w, data.erased(*bid).map(Arc::as_ref), &ink.strokes);
+        encode_gone(&mut w, data.stroke_index(*bid), &ink.strokes);
       }
       _ => {
         w.u8(KIND_JSON);
@@ -309,6 +322,7 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, Conte
       }
     }
   }
+  encode_orders(&mut w, data);
   w.json(&data.texts.to_saved())?;
   w.json(&data.conflicts)?;
   Ok(w.finish_hashed())
@@ -320,7 +334,7 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
   let page = PageId(r.id()?);
   let n = r.count(16)?;
   let mut blocks = HashMap::with_capacity(n);
-  let mut erased = IdMap::default();
+  let mut indexes = IdMap::default();
   for _ in 0..n {
     let id = BlockId(r.id()?);
     let on: [u8; 16] = r
@@ -365,10 +379,7 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
             points,
           });
         }
-        let gone = decode_erased(&mut r, &strokes)?;
-        if !gone.is_empty() {
-          erased.insert(id, Arc::new(gone));
-        }
+        indexes.extend(decode_gone(&mut r, &strokes)?.map(|i| (id, i)));
         oxnote_core::Block {
           id,
           position,
@@ -390,12 +401,13 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
       return Err(CodecError::Value("block page or duplicate block".into()));
     }
   }
+  let orders = decode_orders(&mut r)?;
   let texts: SavedTextDocs = r.json()?;
   let conflicts: PageConflicts = r.json()?;
   r.end()?;
   Ok((
     page,
-    PageData::from_parts(blocks, erased, TextDocs::from_saved(texts), conflicts),
+    PageData::from_parts(blocks, indexes, orders, TextDocs::from_saved(texts), conflicts),
   ))
 }
 
@@ -598,11 +610,15 @@ mod tests {
         )
       })
       .collect();
-    let mut erased = Erased::default();
-    erased.put(None, [StrokeId::new(), StrokeId::new()].into());
-    erased.put_one(Some(strokes[0].id), StrokeId::new());
-    let erased = IdMap::from_iter([(id, Arc::new(erased))]);
-    PageData::from_parts(blocks, erased, TextDocs::default(), PageConflicts::default())
+    let gone = [(0, StrokeId::new()), (0, StrokeId::new()), (1, StrokeId::new())];
+    let indexes = IdMap::from_iter([(id, StrokeIndex::new(&strokes, &gone))]);
+    let deleted = BlockId::new();
+    let ids = [StrokeId::new(), StrokeId::new()];
+    let orders = IdMap::from_iter([
+      (deleted, KeptOrder::Here(ids.into())),
+      (BlockId::new(), KeptOrder::Moved(deleted)),
+    ]);
+    PageData::from_parts(blocks, indexes, orders, TextDocs::default(), PageConflicts::default())
   }
 
   #[test]
@@ -616,20 +632,24 @@ mod tests {
     assert_eq!(id, page);
     assert_eq!(back.blocks, data.blocks);
     assert_eq!(back.counts(), data.counts());
-    for (id, b) in &data.blocks {
-      if let BlockContent::Ink(ink) = &b.block.content {
-        let order = |page: &PageData| page.erased(*id).unwrap().order_with(&ink.strokes);
-        assert_eq!(order(&back).len(), 4);
-        assert_eq!(order(&back), order(&data));
-      }
-    }
+    assert_eq!(back.kept_orders(), data.kept_orders());
+    let ink = data
+      .blocks
+      .iter()
+      .find(|(_, b)| matches!(b.block.content, BlockContent::Ink(_)));
+    let ink = *ink.unwrap().0;
+    assert_eq!(back.stroke_order(ink).unwrap().len(), 4);
+    assert_eq!(back.stroke_order(ink), data.stroke_order(ink));
+    assert!(crate::Store::<crate::MemoryStorage>::decode_cached_page(&bytes, hash).is_some());
     for cut in 0..bytes.len() {
       assert!(decode_page(&bytes[..cut]).is_err(), "cut at {cut}");
     }
     for i in 0..bytes.len() {
       let mut bad = bytes.clone();
       bad[i] ^= 0x10;
-      assert_ne!(ContentHash::of(&bad), hash, "flip at {i}");
+      let read = crate::Store::<crate::MemoryStorage>::decode_cached_page(&bad, hash);
+      assert!(read.is_none(), "flip at {i}");
+      // what no hash protects any more must not panic either
       let _ = decode_page(&bad);
     }
   }

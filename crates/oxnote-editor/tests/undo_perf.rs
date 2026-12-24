@@ -237,8 +237,8 @@ fn undo_many_200_drawn_strokes_uses_one_append_and_coalesced_ops() {
   assert_eq!(appends.load(Ordering::Relaxed), 1);
   assert_eq!(
     ed.store().unwrap().op_count() - ops_before,
-    2,
-    "1 CreateBlock + 1 AddStrokes"
+    3,
+    "1 TakeStrokeOrder + 1 CreateBlock + 1 AddStrokes"
   );
   // Recreated ink layer has a new BlockId; strokes match in exact order
   let after = ed.page().unwrap();

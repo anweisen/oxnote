@@ -33,6 +33,12 @@ use crate::text::{TextId, TextRef};
 /// Conflicts kept for the status; older ones are only counted.
 pub(crate) const KEPT: usize = 200;
 
+#[cfg(test)]
+thread_local! {
+  /// Ids looked up on this thread, for tests on how much work something is.
+  pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Hashes ids, which are random already: each operation looks up several, and the standard hash was most of their time.
 #[derive(Clone, Copy, Default)]
 pub struct IdHasher(u64);
@@ -56,6 +62,8 @@ impl Hasher for IdHasher {
   }
 
   fn finish(&self) -> u64 {
+    #[cfg(test)]
+    LOOKUPS.set(LOOKUPS.get() + 1);
     self.0
   }
 }
@@ -1177,7 +1185,7 @@ impl ConflictTracker {
           self.write_block(key, *block, &place, state);
         }
       }
-      Op::AddAsset { .. } | Op::PutDocument { .. } => {}
+      Op::TakeStrokeOrder { .. } | Op::AddAsset { .. } | Op::PutDocument { .. } => {}
     }
   }
 

@@ -9,7 +9,6 @@ use oxnote_core::{
 use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, Tip, WetStroke, lasso_selects,
 };
-use oxnote_store::erased::Erased;
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
@@ -206,9 +205,6 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   palm: Vec<PalmStep>,
   palm_redo: Option<Vec<Vec<Change>>>,
   ink_layers: HashMap<PageId, BlockId>,
-  /// The strokes that ink blocks had, the erased ones too, when they were deleted, in order. Undo makes such a block
-  /// again under another id, where the strokes still in the history belong among these.
-  orders: HashMap<BlockId, Arc<[StrokeId]>>,
   cache: Option<PageCache>,
   hits: Option<hits::Hits>,
   gesture: Option<Gesture>,
@@ -270,7 +266,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       palm: Vec::new(),
       palm_redo: None,
       ink_layers: HashMap::new(),
-      orders: HashMap::new(),
       cache: None,
       hits: None,
       gesture: None,
@@ -934,13 +929,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// The erased strokes of an ink block on a loaded page.
-  fn erased(&self, block: BlockId) -> Arc<Erased> {
-    let erased = match &self.source {
-      Source::Store(s) => s.erased(block),
-      Source::ReadOnly { state, .. } => state.erased(block),
-    };
-    erased.cloned().unwrap_or_default()
+  /// The last stroke of an ink block on a loaded page, also if it is erased: what is drawn next goes behind it, on top
+  /// of all that may come back.
+  fn last_stroke(&self, block: BlockId) -> Option<StrokeId> {
+    match &self.source {
+      Source::Store(s) => s.last_stroke(block),
+      Source::ReadOnly { state, .. } => state.last_stroke(block),
+    }
+  }
+
+  /// See [`PageData::stroke_order`].
+  fn stroke_order(&self, page: PageId, block: BlockId) -> Vec<StrokeId> {
+    let order = self.loaded_page(page).and_then(|p| p.stroke_order(block));
+    order.unwrap_or_default()
   }
 
   fn ensure_stroke_index(&mut self, block: BlockId) {
@@ -1007,7 +1008,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     {
       c.remap(map);
     }
-    self.orders.retain(|b, _| !map.contains_key(b));
     for b in self.ink_layers.values_mut() {
       if let Some(n) = map.get(b) {
         *b = *n;
@@ -1439,13 +1439,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       layer = None;
     }
     let (layer, last) = match layer {
-      Some(id) => {
-        let last = match self.loaded(id).map(|b| &b.block.content) {
-          Some(BlockContent::Ink(ink)) => ink.strokes.last().map(|s| s.id),
-          _ => None,
-        };
-        (id, last)
-      }
+      Some(id) => (id, self.last_stroke(id)),
       None => {
         let block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
         let id = block.id;

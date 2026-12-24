@@ -197,6 +197,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
+| `take_stroke_order {page, block, from}` | `block`, created next, goes on from the deleted ink block `from`: its strokes have the places they had there (M12-6) |
 | `text_update {text, update}` | Yrs update of a text block's text (M6), for one text only (M12-9): `text` is base64url of the block id (16 bytes) and the text id (8 bytes, little endian): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
@@ -221,14 +222,17 @@ Conflict rules, all following from replay order:
 - An item whose parent is missing or deleted is hidden, not lost: it reappears if the parent appears.
 - `add_strokes` with a stroke id that is already on the block replaces that stroke in place (same list position), so
   undo/redo, moving strokes and re-sent ops never duplicate a stroke (M4, 2026-12-04). New ids go after the stroke
-  named by `after` (absent: at the end; `null`: at the start; an id the block never had: at the end).
+  named by `after`, whether that is erased by then or not (`null`: at the start; absent, or an id the block never had:
+  at the end). What is drawn names the last stroke the block ever had, erased ones too, so it is on top of all that may
+  come back.
 - An erased stroke keeps its place (M12-6, 2026-12-24): one that comes back goes there whatever `after` says, so behind
   the nearest earlier stroke that is still there, else to the start, and neighbours that come back later are in order
-  too. A new stroke whose `after` is erased goes where that was. The state keeps the ids of the erased strokes of each
-  ink block between the ones that are there (`oxnote-store/src/erased.rs`, about 150 bytes each in memory, 20 in the
-  page file); the log has nothing new, as every device works it out from the same operations. A whole new content
-  counts what it leaves out as erased. A deleted block takes its places along: undo makes it again under another id, and
-  the editor, which remembers the order for its history, names an `after` that the new block has.
+  too. The state gives every stroke a block ever had a sortable label (`oxnote-store/src/stroke_index.rs`); erasing sets
+  a bit in it, so no other stroke is touched. The page file holds id and place of the erased ones, about 20 bytes each.
+  A whole new content counts what it leaves out as erased.
+- A deleted ink block leaves the order of its strokes in the page (16 bytes each). Undo makes the block again under
+  another id, as a deleted id never comes back, and `take_stroke_order` before its `create_block` hands the order over.
+  If another device took it first, the order comes from the block that has it now.
 - Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries
   `revive: true`, which only an intentional restore sets (undo of an erase, redo, a new stroke). So a stroke moved
   (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does
@@ -278,7 +282,7 @@ Conflict rules, all following from replay order:
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
-  places of erased strokes (M12-6). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  places of erased strokes and 14 for the stroke orders of deleted ink blocks (both M12-6). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

@@ -253,7 +253,8 @@ const BUDGETS: &[(&str, Work)] = &[
       frames: 1,
       strokes: 20,
       appends: 1,
-      log_bytes: 3_700,
+      // 160 of them say whose strokes the ink layer that is made again goes on from (M12-6)
+      log_bytes: 3_800,
       added: 1,
       ..LAID
     },

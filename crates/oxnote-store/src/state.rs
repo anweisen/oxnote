@@ -4,7 +4,7 @@
 //! store loads the pages an operation touches before applying it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use oxnote_core::{
@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::conflict::{IdMap, IdSet, PageConflicts};
-use crate::erased::{self, Erased};
 use crate::op::{Op, Patch};
+use crate::stroke_index::{InkStatsDelta, StrokeIndex, add_to_few, same_ids, stroke_bytes};
 use crate::text::{TextBase, TextDocs, TextId, TextRef, WriterSlot, random_client};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
@@ -97,11 +97,10 @@ pub struct PageData {
   /// Yrs documents of text blocks that received a `text_update`.
   pub(crate) texts: TextDocs,
   pub(crate) conflicts: PageConflicts,
-  /// Stroke index per ink block, built on first mutation or lookup for blocks with many strokes, so lookup,
-  /// replacement, insertion and removal stay O(1) or O(k) instead of scanning every stroke.
-  stroke_pos: IdMap<BlockId, StrokePos>,
-  /// Of the ink blocks that have any.
-  erased: IdMap<BlockId, Arc<Erased>>,
+  /// Per ink block that has erased strokes, or many and one was changed or looked up.
+  strokes: IdMap<BlockId, StrokeIndex>,
+  /// The strokes of ink blocks that are not there any more, see [`Op::TakeStrokeOrder`].
+  orders: IdMap<BlockId, KeptOrder>,
   counts: BlockCounts,
   ink_points: usize,
   bytes: usize,
@@ -109,14 +108,16 @@ pub struct PageData {
   pub(crate) source: Option<oxnote_core::ContentHash>,
 }
 
-/// Minimum strokes in an ink block before a `HashMap<StrokeId, usize>` lookup table pays off over a linear scan.
-const STROKE_INDEX_MIN: usize = 32;
-
-type StrokePos = IdMap<StrokeId, usize>;
-
-fn stroke_bytes(s: &Stroke) -> usize {
-  64 + s.points.len() * 10
+/// The strokes that a deleted ink block had, erased or not.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum KeptOrder {
+  Here(Arc<[StrokeId]>),
+  /// Another block took them over.
+  Moved(BlockId),
 }
+
+/// The strokes of an ink block above which finding one by id is worth an index.
+const STROKE_INDEX_MIN: usize = 32;
 
 /// Rough heap size of a block, for the page cache budget.
 fn block_bytes(b: &BlockState) -> usize {
@@ -140,13 +141,15 @@ impl PageData {
   /// Built from decoded parts, with the derived numbers computed.
   pub(crate) fn from_parts(
     blocks: HashMap<BlockId, BlockState>,
-    erased: IdMap<BlockId, Arc<Erased>>,
+    strokes: IdMap<BlockId, StrokeIndex>,
+    orders: IdMap<BlockId, KeptOrder>,
     texts: TextDocs,
     conflicts: PageConflicts,
   ) -> Self {
     let mut out = PageData {
       blocks: HashMap::new(),
-      erased,
+      strokes,
+      orders,
       texts,
       conflicts,
       ..Default::default()
@@ -163,7 +166,13 @@ impl PageData {
   pub(crate) fn snapshot(&self) -> Self {
     Self {
       blocks: self.blocks.clone(),
-      erased: self.erased.clone(),
+      strokes: self
+        .strokes
+        .iter()
+        .filter(|(_, s)| s.gone() > 0)
+        .map(|(id, s)| (*id, s.snapshot()))
+        .collect(),
+      orders: self.orders.clone(),
       texts: self.texts.clone(),
       conflicts: self.conflicts.clone(),
       ..Default::default()
@@ -180,34 +189,95 @@ impl PageData {
 
   /// Approximate memory held by the page.
   pub fn approx_bytes(&self) -> usize {
-    256 + self.bytes + self.erased.values().map(|e| e.bytes()).sum::<usize>()
+    let orders = self.orders.values().map(|o| match o {
+      KeptOrder::Here(ids) => 64 + ids.len() * 16,
+      KeptOrder::Moved(_) => 40,
+    });
+    let gone = self.strokes.values().map(|s| s.gone() * 40);
+    256 + self.bytes + gone.chain(orders).sum::<usize>()
   }
 
-  /// The erased strokes of an ink block, if it has any.
-  pub fn erased(&self, block: BlockId) -> Option<&Arc<Erased>> {
-    self.erased.get(&block)
+  /// The index of ink block `block`, if it has one.
+  pub(crate) fn stroke_index(&self, block: BlockId) -> Option<&StrokeIndex> {
+    self.strokes.get(&block)
   }
 
-  /// Before `content` takes the place of what `block` holds.
-  fn replace_strokes(&mut self, block: BlockId, content: &BlockContent) {
-    let old = self.blocks.get(&block).map(|b| &b.block.content);
-    match (old, content) {
-      (Some(BlockContent::Ink(old)), BlockContent::Ink(new)) => {
-        let erased = self.erased.entry(block).or_default();
-        Arc::make_mut(erased).replaced(&old.strokes, &new.strokes);
-        if erased.is_empty() {
-          self.erased.remove(&block);
-        }
+  pub(crate) fn kept_orders(&self) -> &IdMap<BlockId, KeptOrder> {
+    &self.orders
+  }
+
+  /// Every stroke that ink block `block` has or had, in order; of a deleted block those it had, or of the one that took
+  /// them over.
+  pub fn stroke_order(&self, mut block: BlockId) -> Option<Vec<StrokeId>> {
+    while let Some(kept) = self.orders.get(&block) {
+      match kept {
+        KeptOrder::Here(ids) => return Some(ids.to_vec()),
+        KeptOrder::Moved(to) => block = *to,
       }
-      _ => {
-        self.erased.remove(&block);
-      }
+    }
+    let list = self.ink(block)?;
+    Some(match self.strokes.get(&block) {
+      Some(index) => index.order(list),
+      None => list.iter().map(|s| s.id).collect(),
+    })
+  }
+
+  /// The last stroke of ink block `block`, also if it is erased: what is drawn next goes on top of all.
+  pub fn last_stroke(&self, block: BlockId) -> Option<StrokeId> {
+    match self.strokes.get(&block) {
+      Some(index) => index.last(),
+      None => self.ink(block)?.last().map(|s| s.id),
+    }
+  }
+
+  /// Whether ink block `block` has or had this stroke, as far as its index knows: erased, it comes back to its place.
+  pub fn had_stroke(&self, block: BlockId, id: StrokeId) -> bool {
+    self.strokes.get(&block).is_some_and(|i| i.knows(id))
+  }
+
+  fn ink(&self, block: BlockId) -> Option<&[Stroke]> {
+    match &self.blocks.get(&block)?.block.content {
+      BlockContent::Ink(ink) => Some(&ink.strokes),
+      _ => None,
+    }
+  }
+
+  /// The index of `block` once it holds `content`: the strokes that are missing there count as erased.
+  fn index_with(&self, block: BlockId, content: &BlockContent) -> Option<StrokeIndex> {
+    let BlockContent::Ink(new) = content else { return None };
+    if let (Some(old), Some(index)) = (self.ink(block), self.strokes.get(&block))
+      && same_ids(old, &new.strokes)
+    {
+      return Some(index.clone());
+    }
+    let index = StrokeIndex::with_order(&new.strokes, &self.stroke_order(block)?);
+    (index.gone() > 0).then_some(index)
+  }
+
+  /// See [`Op::TakeStrokeOrder`].
+  fn take_order(&mut self, block: BlockId, from: BlockId) {
+    if self.blocks.contains_key(&block) || self.orders.contains_key(&block) {
+      return;
+    }
+    let mut owner = from;
+    while let Some(KeptOrder::Moved(to)) = self.orders.get(&owner) {
+      owner = *to;
+    }
+    if self.blocks.contains_key(&owner) {
+      // two devices made the block again, each its own
+      let order = self.stroke_order(owner).filter(|ids| !ids.is_empty());
+      let order = order.map(|ids| KeptOrder::Here(ids.into()));
+      self.orders.extend(order.map(|o| (block, o)));
+    } else if let Some(order) = self.orders.insert(owner, KeptOrder::Moved(block)) {
+      self.orders.insert(block, order);
+    } else {
+      self.orders.remove(&owner);
     }
   }
 
   /// Nothing worth storing: no blocks, text documents or conflict bookkeeping.
   pub fn is_empty(&self) -> bool {
-    self.blocks.is_empty() && self.texts.is_empty() && self.conflicts.is_empty()
+    self.blocks.is_empty() && self.orders.is_empty() && self.texts.is_empty() && self.conflicts.is_empty()
   }
 
   /// Block ids in drawing order (order key, then id).
@@ -250,18 +320,17 @@ impl PageData {
   fn remove(&mut self, id: BlockId) -> Option<Arc<BlockState>> {
     let b = self.blocks.remove(&id)?;
     self.sub_stats(&b);
-    self.stroke_pos.remove(&id);
-    self.erased.remove(&id);
+    self.strokes.remove(&id);
     Some(b)
   }
 
-  /// A stroke of ink block `block` and the id of the stroke before it, using `stroke_pos` when built.
+  /// A stroke of ink block `block` and the id of the stroke before it, using the index if there is one.
   pub fn stroke_at(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &Stroke)> {
     let BlockContent::Ink(ink) = &self.blocks.get(&block)?.block.content else {
       return None;
     };
-    let i = match self.stroke_pos.get(&block) {
-      Some(map) => *map.get(&id)?,
+    let i = match self.strokes.get(&block).filter(|i| i.filled()) {
+      Some(index) => index.position(id)?,
       None => ink.strokes.iter().position(|s| s.id == id)?,
     };
     let stroke = ink.strokes.get(i)?;
@@ -269,18 +338,16 @@ impl PageData {
     Some((prev, stroke))
   }
 
-  /// Builds the `StrokeId -> index` lookup table for ink block `block` if it holds more than [`STROKE_INDEX_MIN`]
-  /// strokes and has none yet.
+  /// Makes the strokes of ink block `block` known by id if they are more than [`STROKE_INDEX_MIN`].
   pub fn ensure_stroke_index(&mut self, block: BlockId) {
-    if self.stroke_pos.contains_key(&block) {
+    if self.strokes.get(&block).is_some_and(StrokeIndex::filled) {
       return;
     }
     if let Some(b) = self.blocks.get(&block)
       && let BlockContent::Ink(ink) = &b.block.content
       && ink.strokes.len() > STROKE_INDEX_MIN
     {
-      let map: StrokePos = ink.strokes.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
-      self.stroke_pos.insert(block, map);
+      index_of(&mut self.strokes, block, &ink.strokes).fill(&ink.strokes);
     }
   }
 
@@ -288,13 +355,7 @@ impl PageData {
   fn edit<R>(&mut self, id: BlockId, f: impl FnOnce(&mut BlockState, &mut PageExtras<'_>) -> R) -> Option<R> {
     let mut b = self.blocks.remove(&id)?;
     self.sub_stats(&b);
-    let r = f(
-      Arc::make_mut(&mut b),
-      &mut PageExtras {
-        texts: &mut self.texts,
-        stroke_pos: &mut self.stroke_pos,
-      },
-    );
+    let r = f(Arc::make_mut(&mut b), &mut PageExtras { texts: &mut self.texts });
     self.add_stats(&b);
     self.blocks.insert(id, b);
     Some(r)
@@ -339,80 +400,45 @@ impl PageData {
     self.bytes = self.bytes.saturating_sub(old_pos_len) + b.pos.len();
   }
 
-  /// Applies `Op::AddStrokes` incrementally, updating stats and `stroke_pos` without scanning the whole block.
   fn add_strokes_op(&mut self, block: BlockId, strokes: Vec<Stroke>, after: Patch<StrokeId>) {
     let Some(b) = self.blocks.get_mut(&block) else { return };
     let BlockContent::Ink(ink) = &mut Arc::make_mut(b).block.content else {
       return;
     };
-    let use_index = self.stroke_pos.contains_key(&block) || ink.strokes.len() + strokes.len() > STROKE_INDEX_MIN;
-    let map = if use_index {
-      Some(
-        self
-          .stroke_pos
-          .entry(block)
-          .or_insert_with(|| ink.strokes.iter().enumerate().map(|(i, s)| (s.id, i)).collect()),
-      )
-    } else {
-      None
+    let list = &mut ink.strokes;
+    let few = list.len() + strokes.len() <= STROKE_INDEX_MIN && !self.strokes.contains_key(&block);
+    let delta = match few {
+      true => add_to_few(list, strokes, after),
+      false => index_of(&mut self.strokes, block, list).add(list, strokes, after),
     };
-    let delta = match self.erased.get_mut(&block) {
-      None => add_strokes(&mut ink.strokes, map, &mut Erased::default(), strokes, after),
-      Some(erased) => {
-        let e = Arc::make_mut(erased);
-        let delta = add_strokes(&mut ink.strokes, map, e, strokes, after);
-        if e.is_empty() {
-          self.erased.remove(&block);
-        }
-        delta
-      }
-    };
-    self.counts.strokes = self.counts.strokes.saturating_add_signed(delta.strokes);
-    self.ink_points = self.ink_points.saturating_add_signed(delta.points);
-    self.bytes = self.bytes.saturating_add_signed(delta.bytes);
+    self.add_delta(delta);
   }
 
-  /// Applies `Op::RemoveStrokes` incrementally: tail removals are O(k), middle removals touch only the suffix.
-  fn remove_strokes_op(&mut self, block: BlockId, ids: Vec<StrokeId>) {
-    if ids.is_empty() {
+  fn remove_strokes_op(&mut self, block: BlockId, ids: &[StrokeId]) {
+    let Some(b) = self.blocks.get_mut(&block).filter(|_| !ids.is_empty()) else {
       return;
-    }
-    let Some(b) = self.blocks.get_mut(&block) else { return };
+    };
     let BlockContent::Ink(ink) = &mut Arc::make_mut(b).block.content else {
       return;
     };
-    let use_index = self.stroke_pos.contains_key(&block) || ink.strokes.len() > STROKE_INDEX_MIN;
-    let map = if use_index {
-      Some(
-        self
-          .stroke_pos
-          .entry(block)
-          .or_insert_with(|| ink.strokes.iter().enumerate().map(|(i, s)| (s.id, i)).collect()),
-      )
-    } else {
-      None
-    };
-    let erased = self.erased.entry(block).or_default();
-    let delta = remove_strokes(&mut ink.strokes, map, Arc::make_mut(erased), ids);
-    if erased.is_empty() {
-      self.erased.remove(&block);
-    }
+    let list = &mut ink.strokes;
+    let delta = index_of(&mut self.strokes, block, list).remove(list, ids);
+    self.add_delta(delta);
+  }
+
+  fn add_delta(&mut self, delta: InkStatsDelta) {
     self.counts.strokes = self.counts.strokes.saturating_add_signed(delta.strokes);
     self.ink_points = self.ink_points.saturating_add_signed(delta.points);
     self.bytes = self.bytes.saturating_add_signed(delta.bytes);
   }
+}
+
+fn index_of<'a>(strokes: &'a mut IdMap<BlockId, StrokeIndex>, block: BlockId, list: &[Stroke]) -> &'a mut StrokeIndex {
+  strokes.entry(block).or_insert_with(|| StrokeIndex::new(list, &[]))
 }
 
 struct PageExtras<'a> {
   texts: &'a mut TextDocs,
-  stroke_pos: &'a mut IdMap<BlockId, StrokePos>,
-}
-
-#[derive(Default)]
-struct InkStatsDelta {
-  strokes: isize,
-  points: isize,
-  bytes: isize,
 }
 
 /// The meta state plus the pages that are in memory.
@@ -469,9 +495,9 @@ impl State {
     self.pages.get(&self.block_page(block)?)?.stroke_at(block, id)
   }
 
-  /// The erased strokes of an ink block on a loaded page, if it has any.
-  pub fn erased(&self, block: BlockId) -> Option<&Arc<Erased>> {
-    self.pages.get(&self.block_page(block)?)?.erased(block)
+  /// The last stroke of an ink block on a loaded page, also if it is erased.
+  pub fn last_stroke(&self, block: BlockId) -> Option<StrokeId> {
+    self.pages.get(&self.block_page(block)?)?.last_stroke(block)
   }
 
   /// Builds the stroke lookup index for `block` if it is loaded and large enough to benefit.
@@ -805,26 +831,25 @@ impl State {
           before,
           after: Some(page),
         };
+        let home = self.pages.get(&before.unwrap_or(page));
+        let index = home.and_then(|data| data.index_with(id, &block.content));
         let mut moved = None;
-        if let Some(data) = before.and_then(|old| self.pages.get_mut(&old)) {
-          data.replace_strokes(id, &block.content);
-        }
         if let Some(old) = before.filter(|old| *old != page)
           && let Some(data) = self.pages.get_mut(&old)
         {
           // a re-created block on another page moves there, with its text document
-          let erased = data.erased.remove(&id);
           data.remove(id);
-          moved = Some((data.texts.take(id), erased));
+          moved = Some(data.texts.take(id));
           self.block_pages.remove(&id);
           self.sync_stats(old);
         }
         let data = self.page_mut(page);
-        if let Some((text, erased)) = moved {
+        if let Some(text) = moved {
           data.texts.put(id, text);
-          data.erased.extend(erased.map(|e| (id, e)));
         }
-        data.stroke_pos.remove(&id);
+        data.orders.remove(&id);
+        data.strokes.remove(&id);
+        data.strokes.extend(index.map(|i| (id, i)));
         data.texts.replaced(id, text);
         data.insert(BlockState { page, pos, block });
         self.block_pages.insert(id, page);
@@ -847,8 +872,11 @@ impl State {
           after: Some(page),
         };
         if let Some(content) = content {
-          self.page_mut(page).replace_strokes(id, &content);
-          self.page_mut(page).edit(id, |b, x| {
+          let data = self.page_mut(page);
+          let index = data.index_with(id, &content);
+          data.strokes.remove(&id);
+          data.strokes.extend(index.map(|i| (id, i)));
+          data.edit(id, |b, x| {
             if let Some(v) = position {
               b.block.position = v;
             }
@@ -862,7 +890,6 @@ impl State {
               b.pos = v;
             }
             b.block.content = content;
-            x.stroke_pos.remove(&id);
             x.texts.replaced(id, text);
           });
           self.sync_stats(page);
@@ -891,6 +918,8 @@ impl State {
             after: None,
           };
           let data = self.page_mut(page);
+          let order = data.stroke_order(id).filter(|ids| !ids.is_empty());
+          data.orders.extend(order.map(|ids| (id, KeptOrder::Here(ids.into()))));
           data.remove(id);
           // a deleted id never comes back, so neither does its text
           data.texts.take(id);
@@ -899,6 +928,7 @@ impl State {
         }
         self.meta.deleted.insert(id.0);
       }
+      Op::TakeStrokeOrder { page, block, from } => self.page_mut(page).take_order(block, from),
       Op::AddStrokes {
         block,
         mut strokes,
@@ -933,7 +963,7 @@ impl State {
           before: Some(page),
           after: Some(page),
         };
-        self.page_mut(page).remove_strokes_op(block, ids);
+        self.page_mut(page).remove_strokes_op(block, &ids);
         self.sync_stats(page);
       }
       Op::TextUpdate {
@@ -1024,243 +1054,25 @@ impl State {
 }
 
 /// What the stroke operations of one ink block make of its strokes, for an editor that works out further edits before it
-/// writes them. Other operations are ignored.
-pub fn apply_stroke_ops(list: &mut Vec<Stroke>, erased: &mut Erased, ops: impl IntoIterator<Item = Op>) {
-  let mut pos: StrokePos = list.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
+/// writes them. `order`: see [`PageData::stroke_order`]; returns that afterwards. Other operations are ignored.
+pub fn apply_stroke_ops(
+  list: &mut Vec<Stroke>,
+  order: &[StrokeId],
+  ops: impl IntoIterator<Item = Op>,
+) -> Vec<StrokeId> {
+  let mut index = StrokeIndex::with_order(list, order);
   for op in ops {
     match op {
       Op::AddStrokes { strokes, after, .. } => {
-        add_strokes(list, Some(&mut pos), erased, strokes, after);
+        index.add(list, strokes, after);
       }
       Op::RemoveStrokes { ids, .. } => {
-        remove_strokes(list, Some(&mut pos), erased, ids);
+        index.remove(list, &ids);
       }
       _ => {}
     }
   }
-}
-
-fn index_of(list: &[Stroke], pos: Option<&StrokePos>, id: StrokeId) -> Option<usize> {
-  match pos {
-    Some(map) => map.get(&id).copied(),
-    None => list.iter().position(|s| s.id == id),
-  }
-}
-
-/// See [`Op::AddStrokes`]: known ids are replaced in place, erased ones come back where they were, new ones are inserted
-/// after `after` in the given order.
-fn add_strokes(
-  list: &mut Vec<Stroke>,
-  mut pos: Option<&mut StrokePos>,
-  erased: &mut Erased,
-  mut strokes: Vec<Stroke>,
-  after: Patch<StrokeId>,
-) -> InkStatsDelta {
-  let mut delta = InkStatsDelta::default();
-  let mut fresh: Vec<Stroke> = Vec::new();
-  let mut fresh_pos: IdMap<StrokeId, usize> = IdMap::default();
-  if let [s] = strokes.as_slice()
-    && index_of(list, pos.as_deref(), s.id).is_none()
-  {
-    std::mem::swap(&mut fresh, &mut strokes);
-  }
-  for s in strokes {
-    if let Some(i) = index_of(list, pos.as_deref(), s.id) {
-      if let Some(slot) = list.get_mut(i) {
-        delta.points += s.points.len() as isize - slot.points.len() as isize;
-        delta.bytes += stroke_bytes(&s) as isize - stroke_bytes(slot) as isize;
-        *slot = s;
-      }
-    } else if let Some(&fi) = fresh_pos.get(&s.id) {
-      if let Some(slot) = fresh.get_mut(fi) {
-        *slot = s;
-      }
-    } else {
-      fresh_pos.insert(s.id, fresh.len());
-      fresh.push(s);
-    }
-  }
-  if fresh.is_empty() {
-    return delta;
-  }
-  for s in &fresh {
-    delta.strokes += 1;
-    delta.points += s.points.len() as isize;
-    delta.bytes += stroke_bytes(s) as isize;
-  }
-  // strokes that go in at `at` next to each other, and the erased ones behind the last of them
-  let mut at = 0;
-  let mut together: Vec<Stroke> = Vec::with_capacity(fresh.len());
-  let mut behind = VecDeque::new();
-  for s in fresh {
-    let last = together.last().map(|l| l.id);
-    let was = erased.revive(s.id);
-    match (last, was) {
-      (None, None) => (at, behind) = new_index(list, pos.as_deref(), erased, after),
-      (Some(_), None) => erased.attach(last, std::mem::take(&mut behind)),
-      (Some(_), Some(_)) if behind.front() == Some(&s.id) => {
-        behind.pop_front();
-      }
-      (_, Some(before)) => {
-        if let Some(i) = erased::index_in(&behind, s.id) {
-          let (mut head, tail) = erased::split(std::mem::take(&mut behind), i + 1);
-          head.pop_back();
-          erased.attach(last, head);
-          behind = tail;
-        } else {
-          erased.attach(last, std::mem::take(&mut behind));
-          insert_strokes(list, pos.as_deref_mut(), at, std::mem::take(&mut together));
-          let index = |id| index_of(list, pos.as_deref(), id);
-          if let Some((place, i)) = erased.find(s.id, before, after, list, index) {
-            behind = erased.take(place, i);
-            at = place.and_then(index).map_or(0, |i| i + 1);
-          } else {
-            (at, behind) = new_index(list, pos.as_deref(), erased, after);
-          }
-        }
-      }
-    }
-    together.push(s);
-  }
-  erased.attach(together.last().map(|l| l.id), behind);
-  insert_strokes(list, pos, at, together);
-  delta
-}
-
-/// Where a stroke that the block never had goes: behind `after` and what was erased between that and the next stroke,
-/// or where `after` was. With the erased strokes that come behind it then.
-fn new_index(
-  list: &[Stroke],
-  pos: Option<&StrokePos>,
-  erased: &mut Erased,
-  after: Patch<StrokeId>,
-) -> (usize, VecDeque<StrokeId>) {
-  let index = |id| index_of(list, pos, id);
-  let after = match after {
-    None => return (list.len(), VecDeque::new()),
-    Some(None) => return (0, VecDeque::new()),
-    Some(Some(after)) => after,
-  };
-  if let Some(i) = index(after) {
-    return (i + 1, VecDeque::new());
-  }
-  let found = erased
-    .before(after)
-    .and_then(|before| erased.find(after, before, None, list, index));
-  let Some((place, i)) = found else {
-    return (list.len(), VecDeque::new());
-  };
-  let (head, tail) = erased::split(erased.detach(place), i + 1);
-  erased.attach(place, head);
-  (place.and_then(index).map_or(0, |i| i + 1), tail)
-}
-
-fn insert_strokes(list: &mut Vec<Stroke>, pos: Option<&mut StrokePos>, at: usize, mut strokes: Vec<Stroke>) {
-  if strokes.is_empty() {
-    return;
-  }
-  if let Some(map) = pos {
-    if at < list.len() {
-      for v in map.values_mut() {
-        if *v >= at {
-          *v += strokes.len();
-        }
-      }
-    }
-    map.extend(strokes.iter().enumerate().map(|(i, s)| (s.id, at + i)));
-  }
-  if at == list.len() {
-    list.append(&mut strokes);
-  } else if strokes.len() == 1 {
-    strokes.pop().into_iter().for_each(|s| list.insert(at, s));
-  } else {
-    list.splice(at..at, strokes);
-  }
-}
-
-/// Removes every stroke whose id is in `ids`, returning the incremental stats change.
-fn remove_strokes(
-  list: &mut Vec<Stroke>,
-  pos: Option<&mut StrokePos>,
-  erased: &mut Erased,
-  ids: Vec<StrokeId>,
-) -> InkStatsDelta {
-  let mut delta = InkStatsDelta::default();
-  let mut count = |s: &Stroke| {
-    delta.strokes -= 1;
-    delta.points -= s.points.len() as isize;
-    delta.bytes -= stroke_bytes(s) as isize;
-  };
-  let Some(map) = pos else {
-    let gone: HashSet<StrokeId> = ids.into_iter().collect();
-    let mut place = None;
-    list.retain(|s| {
-      if gone.contains(&s.id) {
-        count(s);
-        erased.erase_one(place, s.id);
-        false
-      } else {
-        place = Some(s.id);
-        true
-      }
-    });
-    return delta;
-  };
-  // without repeats, as each leaves the map
-  let mut indices: Vec<usize> = ids.iter().filter_map(|id| map.remove(id)).collect();
-  indices.sort_unstable();
-  let Some(&min_idx) = indices.first() else {
-    return delta;
-  };
-  let place_at = |i: usize| i.checked_sub(1).and_then(|i| list.get(i)).map(|s| s.id);
-  erased.reserve(indices.len());
-  for next_to in indices.chunk_by(|a, b| a + 1 == *b) {
-    let place = next_to.first().and_then(|i| place_at(*i));
-    let strokes = next_to.iter().filter_map(|i| list.get(*i));
-    if next_to.len() == 1 {
-      strokes.for_each(|s| {
-        count(s);
-        erased.erase_one(place, s.id);
-      });
-      continue;
-    }
-    let mut run = erased.detach(place);
-    for s in strokes {
-      count(s);
-      erased.erase(place, &mut run, s.id);
-    }
-    erased.attach(place, run);
-  }
-  if min_idx + indices.len() == list.len() {
-    list.truncate(min_idx);
-  } else if indices.len() == 1 {
-    list.remove(min_idx);
-    for v in map.values_mut() {
-      if *v > min_idx {
-        *v -= 1;
-      }
-    }
-  } else {
-    let mut write = min_idx;
-    let mut rem = 0usize;
-    for read in min_idx..list.len() {
-      if indices.get(rem) == Some(&read) {
-        rem += 1;
-        continue;
-      }
-      if write != read {
-        list.swap(write, read);
-      }
-      write += 1;
-    }
-    list.truncate(write);
-    for v in map.values_mut() {
-      if *v > min_idx {
-        *v -= indices.partition_point(|&r| r < *v);
-      }
-    }
-  }
-  delta
+  index.order(list)
 }
 
 /// Children of the tree: groups and sections by parent, pages by section, each sorted by order key then id.
@@ -1601,7 +1413,8 @@ mod tests {
       let pd = state.pages.get(&page).unwrap();
       let rebuilt = PageData::from_parts(
         pd.blocks.iter().map(|(&id, b)| (id, (**b).clone())).collect(),
-        pd.erased.clone(),
+        pd.strokes.clone(),
+        pd.orders.clone(),
         Default::default(),
         Default::default(),
       );

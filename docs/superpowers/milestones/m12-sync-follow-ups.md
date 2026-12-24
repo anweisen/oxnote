@@ -174,13 +174,17 @@ comparing 40 builds (incl. 4-byte UTF-8 and adjacent same-style runs), and a for
 ### M12-6 Undo draws a stroke on top after another device erased its neighbour
 
 Status: implemented (2026-12-24; from the second re-review of M19-2, older than M12). An erased stroke keeps its place in
-its ink block and comes back there; rule and storage: [store design](../specs/2026-12-04-m2-store-design.md) (conflict
-rules). No change to the log or the folder format, snapshot format 13. Tests: `oxnote-store/tests/stroke_order.rs` (the
-reproduction, and random histories of three devices against a plain list of all strokes, 1,500 seeds), the chaos test of
-`undo_perf` with the stroke order of every history (300 seeds). Against the version before, at 800 and 20,000 strokes:
-single steps and replay take the same time (within 0.1 µs a step), steps with many strokes up to 11 % less, writing and
-loading a snapshot 23 to 34 % less (a page file is hashed once instead of twice). Memory: 3.6 % more for a page with
-2,000 erased strokes beside 20,000, 27 % with 20,000.
+its ink block and comes back there, also in a layer that undo made again, and a new stroke is above all that may come
+back; rules and storage: [store design](../specs/2026-12-04-m2-store-design.md) (conflict rules). New op
+`take_stroke_order` (160 bytes for each layer made again), snapshot format 14. Tests, both named `stroke_order.rs`: in
+`oxnote-store` the reproduction and random histories of three devices against a plain list of all strokes (1,500 seeds
+run), in `oxnote-editor` two editors at random with layers deleted and made again (3,000 seeds run); the chaos test of
+`undo_perf` compares the stroke order of every history. Against the version before, at 800 and 20,000 strokes: drawing
+the same; a single erase and its undo and redo 4 to 48 % less at 800, 21 to 90 % at 20,000 (undo 65 to 85 → 10 to 12 µs);
+undoing 200 scattered erases at once 16 → 1.0 ms; undoing a lasso over every third stroke of half the page 434 → 8 ms;
+snapshots 11 to 56 % less to write, 20 to 32 % to load. More: undo beside a neighbour that another device erased 6 → 18 µs
+at 20,000 (it went to the end before, the wrong place); memory 9 % for a page with 2,000 erased strokes beside 20,000,
+16 % with 20,000.
 
 Problem: an erased stroke comes back behind the stroke it followed. If another device has erased that one meanwhile, it
 goes to the end of its ink layer instead, on top of strokes that were drawn over it (`apply_stroke_ops` and its callers

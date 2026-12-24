@@ -36,9 +36,9 @@ pub const FOLDER_FORMAT: u32 = 4;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
-/// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 13: where erased
-/// strokes were, M12-6).
-pub const SNAPSHOT_FORMAT: u32 = 13;
+/// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
+/// erased strokes and those of deleted blocks were, M12-6).
+pub const SNAPSHOT_FORMAT: u32 = 14;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -1004,9 +1004,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.state.stroke_of(block, id)
   }
 
-  /// The erased strokes of an ink block on a loaded page, if it has any.
-  pub fn erased(&self, block: BlockId) -> Option<&std::sync::Arc<crate::erased::Erased>> {
-    self.state.erased(block)
+  /// The last stroke of an ink block on a loaded page, also if it is erased: what is drawn next goes behind it.
+  pub fn last_stroke(&self, block: BlockId) -> Option<StrokeId> {
+    self.state.last_stroke(block)
   }
 
   /// Builds the stroke lookup table for `block` if it is loaded and large enough to benefit.
@@ -2838,6 +2838,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
           self.ensure_loaded(old)?;
           out.push(old);
         }
+        self.ensure_loaded(*page)?;
+        out.push(*page);
+      }
+      Op::TakeStrokeOrder { page, .. } => {
         self.ensure_loaded(*page)?;
         out.push(*page);
       }

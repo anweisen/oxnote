@@ -15,7 +15,6 @@
 mod cache_codec;
 mod compact;
 mod conflict;
-pub mod erased;
 mod import;
 mod installation;
 pub mod key;
@@ -29,6 +28,7 @@ pub mod state;
 mod status;
 mod storage;
 mod store;
+mod stroke_index;
 pub mod text;
 
 #[cfg(feature = "fuzzing")]
