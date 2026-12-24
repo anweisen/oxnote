@@ -1294,6 +1294,7 @@ fn the_eraser_does_not_wait_for_the_strokes_of_a_page() {
   let (app, mut c) = start_fixture(&dir, &notebook);
   let before = strokes(&notebook);
   let waiting = |c: &mut Client| c.ok(json!({"cmd": "state"}))["hits_waiting"].as_bool().unwrap();
+  let steps = |c: &mut Client| c.ok(json!({"cmd": "state"}))["hits_steps"].as_u64().unwrap();
   let until_ready = |c: &mut Client| {
     let start = Instant::now();
     while waiting(c) {
@@ -1305,15 +1306,23 @@ fn the_eraser_does_not_wait_for_the_strokes_of_a_page() {
   c.ok(json!({"cmd": "page", "index": large}));
   c.ok(json!({"cmd": "wait_idle"}));
   assert!(!waiting(&mut c), "writing needs none of it");
+  assert_eq!(steps(&mut c), 0);
   c.ok(json!({"cmd": "tool", "name": "eraser"}));
-  assert!(waiting(&mut c));
   c.ok(pointer("mouse", "down", &[(200.0, 200.0)], json!({})));
+  // a stroke has the thread to itself, however long it takes
+  let before_stroke = steps(&mut c);
+  std::thread::sleep(Duration::from_millis(300));
+  assert!(waiting(&mut c));
   for i in 0..60 {
     let at = (200.0 + (i % 20) as f32 * 30.0, 200.0 + (i / 20) as f32 * 150.0);
     c.ok(pointer("mouse", "move", &[at], json!({})));
   }
+  assert_eq!(steps(&mut c), before_stroke);
   c.ok(pointer("mouse", "up", &[], json!({})));
   until_ready(&mut c);
+  // 1 ms each
+  let took = steps(&mut c);
+  assert!(took >= 10, "{took} steps");
   // another page and back: the tool is still chosen
   c.ok(json!({"cmd": "page", "index": 0}));
   c.ok(json!({"cmd": "wait_idle"}));

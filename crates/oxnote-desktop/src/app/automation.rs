@@ -613,6 +613,7 @@ impl Viewer {
       "content": content,
       "awaits_page": self.awaits_page(),
       "hits_waiting": self.hits_waiting(),
+      "hits_steps": self.hits_steps,
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),

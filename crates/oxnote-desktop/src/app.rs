@@ -128,6 +128,8 @@ const TRIM_AFTER: Duration = Duration::from_secs(5);
 /// frames in between.
 const HITS_STEP: Duration = Duration::from_millis(1);
 const HITS_PAUSE: Duration = Duration::from_millis(4);
+/// So long after a frame the next step does not wait for another one.
+const HITS_CALM: Duration = Duration::from_millis(100);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
@@ -263,6 +265,11 @@ struct Viewer {
   trim_scheduled: bool,
   /// [`Viewer::prepare_hits`] goes on by itself.
   hits_scheduled: bool,
+  /// When the last frame was painted, and whether the strokes had their step after it.
+  painted: Instant,
+  hits_after_paint: bool,
+  /// Steps so far, for tests.
+  hits_steps: u64,
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
   sync_open: bool,
@@ -771,6 +778,8 @@ impl Viewer {
       self.decode_images(cx);
     }
     self.read_pdf_lines(cx);
+    self.painted = Instant::now();
+    self.hits_after_paint = true;
     self.prepare_hits(cx);
     self.trim_when_still(cx);
   }
@@ -1062,6 +1071,8 @@ impl Viewer {
     self.apply_delta(cx);
     self.schedule_tick(cx);
     self.schedule_hold(cx);
+    // the end of a stroke may change nothing on screen, so no paint goes on with them
+    self.prepare_hits(cx);
   }
 
   /// [`Viewer::edit`] for a command that writes: refused before it starts while edits are paused.
@@ -1245,9 +1256,16 @@ impl Viewer {
     ed.hits_waiting() || chosen && ed.page_id().is_some() && !ed.has_hit_index()
   }
 
-  /// Makes the page's strokes quick to look up for the eraser and the lasso, a little at a time.
+  /// Whether the strokes may be made ready: not before the page is there and not during a stroke.
+  fn hits_wanted(&self) -> bool {
+    let shown = !self.blank && self.prepared == self.generation && self.ready.is_none();
+    shown && !self.inking && self.hits_waiting()
+  }
+
+  /// Makes the page's strokes quick to look up for the eraser and the lasso, a little at a time: once after a frame,
+  /// steadily when none came for a while.
   fn prepare_hits(&mut self, cx: &mut Context<Self>) {
-    if self.hits_scheduled || !self.hits_waiting() {
+    if self.hits_scheduled || !self.hits_wanted() {
       return;
     }
     self.hits_scheduled = true;
@@ -1255,10 +1273,13 @@ impl Viewer {
       loop {
         cx.background_executor().timer(HITS_PAUSE).await;
         let more = this.update(cx, |this, _| {
-          this.hits_scheduled = this.hits_waiting();
+          this.hits_scheduled = this.hits_wanted();
+          let now = std::mem::take(&mut this.hits_after_paint) || this.painted.elapsed() >= HITS_CALM;
           if this.hits_scheduled
+            && now
             && let Some(doc) = &mut this.doc
           {
+            this.hits_steps += 1;
             let (ed, start) = (&mut doc.editor, Instant::now());
             // an error comes up again, and is shown, with the touch that needs them
             let _ = ed
@@ -2910,6 +2931,9 @@ pub fn run(mut opts: Options) {
               still: None,
               trim_scheduled: false,
               hits_scheduled: false,
+              painted: Instant::now(),
+              hits_after_paint: false,
+              hits_steps: 0,
               sync: None,
               sync_open: false,
               page_bounds: None,
