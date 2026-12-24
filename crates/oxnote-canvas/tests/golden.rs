@@ -24,12 +24,14 @@ const CHANNEL_TOLERANCE: u8 = 24;
 const MAX_MISMATCH: f64 = 0.002;
 
 struct Gpu {
+  adapter: wgpu::Adapter,
   device: wgpu::Device,
   queue: wgpu::Queue,
 }
 
 /// One device for all tests, used by one test at a time: parallel llvmpipe devices crashed once in CI (SIGSEGV), and a
-/// static is never torn down while other tests still run.
+/// static is never torn down while other tests still run. A test with a device of its own takes the adapter from here:
+/// creating or dropping an instance while others draw is the same race.
 fn gpu() -> Option<MutexGuard<'static, Gpu>> {
   static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
   let gpu = GPU.get_or_init(|| init_gpu().map(Mutex::new)).as_ref();
@@ -58,7 +60,7 @@ fn init_gpu() -> Option<Gpu> {
     return None;
   };
   let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-  Some(Gpu { device, queue })
+  Some(Gpu { adapter, device, queue })
 }
 
 fn golden_dir() -> PathBuf {
@@ -4685,22 +4687,15 @@ fn overlays_reuse_a_page_with_missing_content() {
 /// The GPU time of a frame arrives a few frames later, without waiting for it.
 #[test]
 fn gpu_time_is_measured_when_asked_for() {
-  let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-    backends: wgpu::Backends::VULKAN,
-    ..wgpu::InstanceDescriptor::new_without_display_handle()
-  });
-  let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN));
-  let Some(adapter) = adapters.into_iter().find(|a| a.get_info().driver == "llvmpipe") else {
-    return;
-  };
-  let _one_at_a_time = gpu();
+  let Some(shared) = gpu() else { return };
+  let adapter = shared.adapter.clone();
   let required_features = oxnote_canvas::GpuTimer::features(&adapter);
   let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
     required_features,
     ..Default::default()
   }))
   .unwrap();
-  let gpu = Gpu { device, queue };
+  let gpu = Gpu { adapter, device, queue };
   let mut canvas = plain_canvas(&gpu);
   let v = view((64, 64), 1.0, Point::ZERO);
   let measured = |canvas: &mut Canvas| {
