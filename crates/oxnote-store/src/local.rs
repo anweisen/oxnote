@@ -227,11 +227,15 @@ impl WriterLock {
   /// The lock of `device` in the cache folder `dir` (created if missing); `Ok(None)` while another process holds it.
   /// Tries again for about 100 ms first: a reader's [`Self::held_elsewhere`] probe holds it for a moment.
   pub fn acquire(dir: &Path, device: Uuid) -> io::Result<Option<Self>> {
+    Self::acquire_pausing(dir, device, || std::thread::sleep(ACQUIRE_PAUSE))
+  }
+
+  fn acquire_pausing(dir: &Path, device: Uuid, mut pause: impl FnMut()) -> io::Result<Option<Self>> {
     for _ in 1..ACQUIRE_TRIES {
       if let Some(lock) = Self::try_acquire(dir, device)? {
         return Ok(Some(lock));
       }
-      std::thread::sleep(ACQUIRE_PAUSE);
+      pause();
     }
     Self::try_acquire(dir, device)
   }
@@ -300,16 +304,17 @@ mod tests {
     let dir = std::env::temp_dir().join(format!("oxnote-lock-{}", Uuid::new_v4().simple()));
     let device = Uuid::new_v4();
     // what `held_elsewhere` holds for a moment while a reader checks
-    let probe = WriterLock::acquire(&dir, device).unwrap().expect("free");
-    let release = std::thread::spawn(move || {
-      std::thread::sleep(std::time::Duration::from_millis(30));
-      drop(probe);
+    let mut probe = WriterLock::acquire(&dir, device).unwrap();
+    assert!(probe.is_some(), "free");
+    let mut pauses = 0;
+    let lock = WriterLock::acquire_pausing(&dir, device, || {
+      pauses += 1;
+      if pauses == 3 {
+        probe = None;
+      }
     });
-    assert!(
-      WriterLock::acquire(&dir, device).unwrap().is_some(),
-      "a writer opening during a probe gets the lock"
-    );
-    release.join().unwrap();
+    assert!(lock.unwrap().is_some(), "a writer opening during a probe gets the lock");
+    assert_eq!(pauses, 3);
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
