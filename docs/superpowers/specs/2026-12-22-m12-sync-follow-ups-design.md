@@ -1,7 +1,8 @@
 # M12 Sync follow-ups
 
 Items: [M12](../milestones/m12-sync-follow-ups.md). Builds on the [store](2026-12-04-m2-store-design.md) and the
-[sync status](2026-12-05-m6-sync-status-design.md) designs. No new dependencies, no change to the folder format.
+[sync status](2026-12-05-m6-sync-status-design.md) designs. No new dependencies. The folder format went from 1 to 4
+with M12, for the text items (M12-5, M12-7, M12-9); nothing here needed it.
 
 ## Conflict copies are segments (M12-1)
 
@@ -240,7 +241,7 @@ that arrives later finds its replacement. `delete_won` would name something that
 that was replaced in full; here words are gone from a box that looks fine. Updates that wait or are damaged count like
 others.
 
-The snapshot carries the list and the count (`SNAPSHOT_FORMAT` 11), so a store opened from one reports what a full
+The snapshot carries the list and the count (since `SNAPSHOT_FORMAT` 11), so a store opened from one reports what a full
 replay does. The folder format stays 4. Reporting only: the merged notebook does not change.
 
 ## Edits in files that come late (M12-11)

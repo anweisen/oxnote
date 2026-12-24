@@ -2,7 +2,8 @@
 
 Item: [M12-7](../milestones/m12-sync-follow-ups.md). Builds on the [store](2026-12-04-m2-store-design.md) (merge rules
 of text), [text-crdt](../../research/text-crdt.md) (why Yrs) and M19-8 in [M19](../milestones/m19-responsiveness.md)
-(`TextWriter`, `Reading`, `Journal`). No new dependency. Folder format 4, snapshot format 11 (10 before M12-2).
+(`TextWriter`, `Reading`, `Journal`). No new dependency. Folder format 4 (M12-9); the snapshot
+format has moved on with other items (`SNAPSHOT_FORMAT` in `oxnote-store/src/store.rs`).
 
 ## Decision
 
@@ -313,11 +314,11 @@ The first three points are about styles only, the others are rare.
 
 ## Future extensions (reserved, not built in M12-7)
 
-- **Inline objects and equations:** reserved token `U+0006 name:json U+0002` (`OBJECT`) inside paragraph bodies. Format
-  3 readers skip it without displaying control characters or JSON, and writers keep it intact across edits elsewhere in
+- **Inline objects and equations:** reserved token `U+0006 name:json U+0002` (`OBJECT`) inside paragraph bodies. Today's
+  readers skip it without displaying control characters or JSON, and writers keep it intact across edits elsewhere in
   the paragraph.
-- **Overlapping ranges (comments):** stored out-of-band using Yrs `StickyIndex` anchors on `"t"`. Because Format 3 never
-  deletes and re-inserts restyled characters, anchors survive restyling (unlike `main`). Mapping a raw byte offset to
+- **Overlapping ranges (comments):** stored out-of-band using Yrs `StickyIndex` anchors on `"t"`. Because this format
+  never deletes and re-inserts restyled characters, anchors survive restyling (unlike `main`). Mapping a raw byte offset to
   `(paragraph, char)` scans only the owning paragraph past marks.
 - **Remote cursors:** also via Yrs `StickyIndex` on `"t"`, anchored to visible characters, `BODY`, or `FENCE` (never to
   marks, which `settle` may replace). They survive commits that change several places (M12-3).
@@ -395,7 +396,8 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
   `crates/oxnote-store/src/store.rs`. Folders of format 1 to 3 are refused with the existing
   `UnsupportedFormat` message ("open it with a matching version or import it again"). No reader for the old format, no
   conversion: there are no real notebooks yet.
-- `SNAPSHOT_FORMAT` 8 -> 9 with this format, 9 -> 10 with M12-8 and M12-9, 10 -> 11 with M12-2. Older caches rebuild from logs.
+- `SNAPSHOT_FORMAT` 8 -> 9 with this format, 9 -> 10 with M12-8 and M12-9, 10 -> 11 with M12-2; later ones
+  do not concern text. Older caches rebuild from logs.
 - A later style or field only needs a new name. An older reader skips it and keeps it across edits elsewhere in the
   paragraph; adding one still bumps `SNAPSHOT_FORMAT` by the existing rule.
 

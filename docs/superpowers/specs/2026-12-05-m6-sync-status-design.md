@@ -105,8 +105,9 @@ Gaps:
   pointer-down (pen, eraser, lasso, text tool) and show the paused message and the sync panel instead of letting the
   user draw a stroke that cannot be saved.
 - **Out of scope:** the relay (optional, later), iOS file coordination (`NSFileCoordinator`, M7, needs a Mac),
-  garbage collection of logs and assets, encryption, file watching beyond the desktop's 2 s poll, refresh on the web
-  (the browser gets a copy of the files at open).
+  garbage collection of logs and assets, encryption, file watching beyond the desktop's 2 s poll. The browser
+  reads what changed in the folder when a save finds its log changed and when it takes the notebook over (M12-4, "Web:
+  one writer" in [M12](2026-12-22-m12-sync-follow-ups-design.md)), not while it only shows it.
 
 ## API (`oxnote-store`)
 

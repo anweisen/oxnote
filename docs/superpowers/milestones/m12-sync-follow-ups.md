@@ -26,7 +26,7 @@ fix round (2026-12-22): what an edit makes the store read reaches the open text 
 segment never continues somebody else's file, a failed write is neither lost nor doubled, and after a switch edits build
 only on what is in the folder. Extended random clone test (failing writes, torn lines, tiny segments, Taken locks, open
 typing): 1.56 M rounds (1.44 M before rebase + 119k after), 0 failures; all review seeds clean. Limits: spec, "What this
-cannot see". Open: re-review.
+cannot see". Re-reviewed. Open: closing.
 
 Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
 `00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so
