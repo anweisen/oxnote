@@ -4,7 +4,8 @@ use oxnote_core::{
   Anchor, Block, BlockContent, BlockId, Color, InkContent, InkPoint, InkTool, NotebookId, PageId, Point, SectionId,
   Stroke, StrokeId, TextContent,
 };
-use oxnote_editor::{Editor, Item, PointerKind, Sample, Tool};
+use oxnote_editor::{Editor, Item, PdfInsert, PointerKind, Sample, Tool};
+use oxnote_pdf::testpdf;
 use oxnote_store::{MemoryStorage, Op, Store};
 use uuid::Uuid;
 
@@ -48,9 +49,13 @@ impl Rng {
     let points = points.collect();
     Stroke {
       id: StrokeId::new(),
-      tool: InkTool::Pen,
+      tool: [InkTool::Pen, InkTool::Pen, InkTool::Highlighter][self.below(3)],
       color: Color::BLACK,
-      width: self.f(0.5, 6.0),
+      width: if self.below(20) == 0 {
+        self.f(20.0, 60.0)
+      } else {
+        self.f(0.5, 6.0)
+      },
       fit_to_curve: false,
       points,
     }
@@ -151,14 +156,15 @@ fn seen(ed: &Editor<MemoryStorage>) -> (Vec<Vec<Shape>>, Vec<Place>, usize) {
     BlockContent::Ink(ink) => ink.strokes.clone(),
     _ => Vec::new(),
   };
-  let place = |b: &BlockId| page.blocks.iter().position(|p| p.id == *b).unwrap();
+  // a deleted PDF page may stay selected
+  let place = |b: &BlockId| page.blocks.iter().position(|p| p.id == *b).unwrap_or(usize::MAX);
   let mut selected: Vec<_> = ed
     .selection()
     .iter()
     .map(|item| match item {
       Item::Block(b) => (place(b), None),
       Item::Stroke(b, s) => {
-        let strokes = ink(&page.blocks[place(b)]);
+        let strokes = page.blocks.get(place(b)).map(ink).unwrap_or_default();
         (place(b), strokes.iter().position(|x| x.id == *s))
       }
     })
@@ -181,7 +187,23 @@ fn touches_find_the_same_strokes_while_they_are_made_ready() {
     anchored.anchor = Some(Anchor::Block { block: text.id });
     let blocks = vec![rng.ink(300), text.clone(), anchored, rng.ink(1), rng.ink(400)];
     let (big, small) = (blocks[4].id, blocks[3].id);
-    let files = folder(blocks);
+    let mut files = folder(blocks);
+    // ink on a PDF page is in a layer that goes with the page
+    let pdf = seed % 2 == 0;
+    if pdf {
+      let mut ed = open(&files);
+      ed.insert_pdf(&testpdf::lecture_v1(), Point::ZERO, PdfInsert::default())
+        .unwrap();
+      for _ in 0..40 {
+        let from = rng.point();
+        let to = Point::new(from.x + rng.f(-30.0, 30.0), from.y + rng.f(-30.0, 30.0));
+        gesture(&mut ed, Tool::Pen, &[from, to], 1);
+      }
+      files = ed.store().unwrap().storage().clone();
+      let page = ed.page().unwrap();
+      let on_pdf = |b: &&Block| matches!(b.anchor, Some(Anchor::PdfPage { .. }));
+      assert!(page.blocks.iter().any(|b| on_pdf(&b)));
+    }
     let mut other = Store::open(files.clone(), Uuid::from_u128(2)).unwrap();
     let (mut whole, mut parts) = (open(&files), open(&files));
     for step in 0..50 {
@@ -204,7 +226,9 @@ fn touches_find_the_same_strokes_while_they_are_made_ready() {
       }
       let each = 1 + rng.below(12);
       let (dx, dy, by) = (rng.f(-80.0, 80.0), rng.f(-80.0, 80.0), rng.point());
-      let action = rng.below(13);
+      let action = rng.below(16);
+      let radius = rng.f(0.0, 30.0);
+      let undos = 1 + rng.below(6);
       let remote = match action {
         9 => Some(Op::UpdateBlock {
           id: text.id,
@@ -228,6 +252,7 @@ fn touches_find_the_same_strokes_while_they_are_made_ready() {
       }
       let before = seen(&parts);
       for ed in [&mut whole, &mut parts] {
+        ed.set_eraser_radius(radius);
         match action {
           0..=2 => gesture(ed, Tool::Eraser, &path, each),
           3 => gesture(ed, Tool::Pen, &path, each),
@@ -244,6 +269,38 @@ fn touches_find_the_same_strokes_while_they_are_made_ready() {
           7 => drop(ed.undo().unwrap()),
           8 => drop(ed.redo().unwrap()),
           9..=11 => sync(&other, ed),
+          // much at once, and back
+          12 => {
+            ed.clear_selection();
+            let corners = [(-90.0, -90.0), (250.0, -90.0), (250.0, 900.0), (-90.0, 900.0)];
+            gesture(ed, Tool::Lasso, &corners.map(|(x, y)| Point::new(x, y)), 4);
+            ed.delete_selection().unwrap();
+          }
+          13 => (0..undos).for_each(|_| {
+            ed.undo().unwrap();
+          }),
+          14 if pdf => {
+            let of = |b: &&Block| matches!(b.content, BlockContent::PdfPage(_));
+            let Some((id, content)) = ed
+              .page()
+              .unwrap()
+              .blocks
+              .iter()
+              .find(of)
+              .map(|b| (b.id, b.content.clone()))
+            else {
+              continue;
+            };
+            let BlockContent::PdfPage(p) = content else {
+              unreachable!()
+            };
+            if undos > 2 {
+              ed.select(vec![Item::Block(id)]);
+              ed.move_selection(dx, dy).unwrap();
+            } else {
+              ed.delete_pdf_pages(p.page.document, 0..1).unwrap();
+            }
+          }
           _ => {
             ed.open_page(OTHER_PAGE).unwrap();
             ed.open_page(PAGE).unwrap();
