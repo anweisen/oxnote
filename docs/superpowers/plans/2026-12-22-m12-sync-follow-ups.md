@@ -18,8 +18,8 @@ equal op sets give equal state and equal conflict lists on every device; wasm32 
 
 ### Task 3: Report every edit a delete drops (M12-2)
 
-- [ ] Failing tests for both orders per level.
-- [ ] Newest write per device, containers by walking the tree.
+- [x] Failing tests for both orders per level.
+- [x] Newest write per device, containers by walking the tree.
 
 ### Task 4: Final review and close
 

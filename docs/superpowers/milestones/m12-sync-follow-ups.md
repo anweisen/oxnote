@@ -48,7 +48,7 @@ write.
 
 ### M12-2 Concurrent deletes: report every lost edit
 
-Status: built 2026-12-24, review open. Every edit that a concurrent delete took is reported (the newest of each other
+Status: done (2026-12-24). Every edit that a concurrent delete took is reported (the newest of each other
 device, in both orders, on the first delete that took it), also below deleted sections and groups; a page that moved out
 of the deleted section lost nothing. Typing for a text that was replaced as a whole is the new kind `text_replaced`
 ("typing lost to a replaced text"). The list is in the snapshot (format 11), so it is the same live, opened again and
