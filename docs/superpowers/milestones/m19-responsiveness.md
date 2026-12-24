@@ -348,7 +348,9 @@ Ink that is hidden, erased or put back while it waits changes in the waiting cop
 shows all of it still sends the level it draws at once, but only that one. The large pages of the budgets sent 20 to
 23 MiB in the first frame, now no frame sends more than 4 MiB while the view stays; five more frames follow. Zooming out
 in these frames sends the level it needs at once, up to 7.7 MiB at 12 %, about 1 ms.
-Test: `ink_sent_in_portions_never_shows`.
+Test: `ink_sent_in_portions_never_shows`. The browser sends the rest without frames since 2026-12-24
+(`Canvas::send_ink`, one portion per animation frame): each frame drew and presented what was on screen already,
+which without a fast GPU (SwiftShader) kept about 13 cores busy for longer and held up the next switch by 20 to 30 ms.
 
 **Part 3, the web's prepare in steps (2026-12-23).** Done. A page is laid out by `Layout` (`oxnote-canvas/src/layout.rs`),
 which can stop after every 4,096 points of ink or 2,000 bytes of text; the desktop's worker runs it to the end. The
@@ -359,7 +361,9 @@ while a frame is asked for) from a `MessageChannel`: input and frames come in be
   prepared page, as on the desktop. Another page chosen meanwhile drops the one on its way.
 - What the user does while a page is being opened is kept for it, in order and with the times of the pointer
   (`Preparing::kept`), and done when it is there: strokes, clicks, keys, typed text, undo, scrolling, zooming, tools.
-  Nothing of it lays the page out at once, asks for a frame or lands on the page still on screen. Another page or
+  Nothing of it lays the page out at once, asks for a frame or lands on the page still on screen; neither does the click
+  on the page itself, and the tip of a hovering pen or mouse comes with the page (the cursor shows until then), as a
+  frame beside the layout slows it down where frames are drawn in software. Another page or
   notebook opened meanwhile drops it, but for the tool and pen settings. Inserting a file and Save wait for the page.
   Copy and cut find nothing to copy before it is there. Test: `inputDuringSwitch` in `web/test/budgets.js`.
 - A table is laid out in one step, and so are the culling runs and fingerprints of a level: 300 rows take 20 ms native.
@@ -373,8 +377,8 @@ Switching to 8,000 strokes in Chromium was one call of 430 to 510 ms, now the lo
 and the page shows after 220 to 270 ms; 800 strokes: 96 ms, now 12 ms and 50 ms. Reading a page that was not open before from its
 log (`Editor::open_page`) is not part of this. Tests: `steps_make_the_same_page`,
 `a_page_prepared_after_random_edits_looks_new` (half of its background prepares run in steps between the edits),
-`text_shaped_ahead_is_not_shaped_again`,
-`preparedInSteps` in `web/test/budgets.js`, and the `tool` rows of both host tables.
+`text_shaped_ahead_is_not_shaped_again`, `preparedInSteps` and `framesOfSwitch` in `web/test/budgets.js`, and the `tool`
+rows of both host tables.
 
 ### M19-10 The first eraser or lasso touch builds the index of the whole page at once
 

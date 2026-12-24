@@ -1706,7 +1706,7 @@ impl Renderer {
   }
 
   pub fn ink_missing(&self) -> bool {
-    self.ink_missing > 0 || self.waiting_bytes() > 0
+    self.ink_missing > 0
   }
 
   /// The buffers that are filled bit by bit, the one of `level` first.
@@ -1744,6 +1744,14 @@ impl Renderer {
     }
     self.shape_stats.level_upload_bytes += sent;
     self.geometry_bytes += self.shape_stats.level_upload_bytes;
+  }
+
+  /// [`Self::fill_levels`] on its own.
+  pub fn send_ink(&mut self, queue: &wgpu::Queue) {
+    let stats = &mut self.shape_stats;
+    (stats.tile_upload_bytes, stats.level_upload_bytes) = (0, 0);
+    self.fill_levels(queue, self.shape_stats.level);
+    queue.submit([]);
   }
 
   pub fn ink_tiles_resident(&self) -> usize {

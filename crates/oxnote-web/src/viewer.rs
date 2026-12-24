@@ -794,6 +794,10 @@ impl Viewer {
   /// would do there. Whether the next one differs.
   pub fn hover(&mut self, kind: &str, x: f32, y: f32) -> bool {
     self.hover = Some((pointer_kind(kind), Point::new(x, y)));
+    if self.opening() {
+      // the tip comes with the page, until then there is the cursor
+      return false;
+    }
     self.preview() != self.canvas.preview()
       || self.paced && self.wanted_preview().is_some() && self.pace.probe_due(now_ms())
   }
@@ -806,7 +810,7 @@ impl Viewer {
   /// No pointer hovers any more. Whether the next frame differs.
   pub fn hover_end(&mut self) -> bool {
     self.hover = None;
-    self.canvas.preview().is_some()
+    !self.opening() && self.canvas.preview().is_some()
   }
 
   /// Whether the frame on screen shows the hovering tip: the page hides the cursor exactly then.
@@ -1385,7 +1389,18 @@ impl Viewer {
       self.tile_queue.waiting(),
       self.strips.is_some(),
     );
-    more_cmds || moving || more_images || more_tiles || held || self.canvas.is_loading()
+    more_cmds || moving || more_images || more_tiles || held || self.canvas.wants_frame()
+  }
+
+  /// Whether ink that no frame needs yet still waits: [`Self::send_ink`] once per animation frame without a
+  /// [`Self::frame`].
+  pub fn ink_waiting(&self) -> bool {
+    self.canvas.ink_waiting()
+  }
+
+  /// Sends some of it. The canvas stays as it is, so the browser has nothing to draw.
+  pub fn send_ink(&mut self) {
+    self.canvas.send_ink(&self.queue);
   }
 }
 

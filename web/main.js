@@ -9,6 +9,9 @@ const status = (text) => ($("status").textContent = text);
 let viewer = null;
 let selected = -1;
 let pending = false;
+// whether that animation frame draws, and since when it is asked to
+let due = false;
+let asked = 0;
 // the folder the open notebook was picked from with showDirectoryPicker, which saving writes into; null for a
 // notebook opened any other way (dropped, file inputs), which has nowhere to save
 let folder = null;
@@ -68,18 +71,35 @@ function prepareMore() {
 function redraw() {
   if (!viewer) return;
   prepareMore();
+  if (due) return;
+  due = true;
+  asked = performance.now();
+  nextFrame();
+}
+
+function nextFrame() {
   if (pending) return;
   pending = true;
-  const asked = performance.now();
   requestAnimationFrame(() => {
     pending = false;
-    draw(performance.now() - asked);
+    if (due) draw(performance.now() - asked);
+    else sendInk();
   });
 }
 
-// after input: the viewer keeps it while a page is being opened, a frame would show nothing of it and only hold it up
+// ink outside of the view goes to the GPU bit by bit; nothing on screen changes, so nothing is drawn for it
+function sendInk() {
+  // the page is about to go, the next one comes with a frame
+  if (viewer.opening()) return;
+  viewer.send_ink();
+  if (viewer.ink_waiting()) nextFrame();
+  else restSoon();
+}
+
+// after input, or for another page: while one is being opened a frame would show nothing of it and only hold it up
 function redrawInput() {
-  if (!viewer.opening()) redraw();
+  if (viewer.opening()) prepareMore();
+  else redraw();
 }
 
 // the selected tool's cursor, hidden exactly while the frame on screen shows the hovering tip instead
@@ -103,8 +123,13 @@ for (const type of ["error", "unhandledrejection"]) {
 const REST_MS = 5000;
 let restTimer = 0;
 
+function restSoon() {
+  restTimer = setTimeout(() => viewer.rest(), REST_MS);
+}
+
 function draw(waited = 0) {
   let more;
+  due = false;
   clearTimeout(restTimer);
   try {
     more = viewer.frame(document.timeline.currentTime ?? performance.now(), waited);
@@ -124,7 +149,8 @@ function draw(waited = 0) {
   // a queued key may have changed what needs the page laid out again
   prepareMore();
   if (more) redraw();
-  else restTimer = setTimeout(() => viewer.rest(), REST_MS);
+  else if (viewer.ink_waiting()) nextFrame();
+  else restSoon();
 }
 
 // reads the assets the viewer asked for and hands them over; another notebook opened meanwhile gets nothing of it
@@ -273,7 +299,7 @@ function select(index) {
   for (const el of $("tree").querySelectorAll(".page")) {
     el.classList.toggle("selected", Number(el.dataset.page) === index);
   }
-  redraw();
+  redrawInput();
 }
 
 function showTree(rows) {
@@ -549,7 +575,9 @@ function afterEdit(requestDraw = true) {
   if (err && viewer.paused()) showSync(true);
   else if (!$("sync").hidden) updateSync();
   const n = viewer.changed_files().length;
-  $("save").textContent = n ? `Save (${n})` : "Save";
+  const label = n ? `Save (${n})` : "Save";
+  // also a text that stays the same makes the browser paint, here with every move of a stroke
+  if ($("save").textContent !== label) $("save").textContent = label;
   $("save").disabled = !n || !folder;
   // keys and IME input reach an open text box through the off-screen textarea
   const text = $("text-input");

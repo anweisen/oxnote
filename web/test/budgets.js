@@ -8,6 +8,8 @@ const PICTURE = { x: 330, y: 120, width: 100, height: 60 };
 const LARGE_COPIES = 60;
 // blocks of 20 strokes: what one task lays out is a small part of it
 const STEPS_COPIES = 60;
+// more ink than some frames may send
+const SENT_COPIES = 240;
 
 // ops that add the pages, and the picture's bytes; `ink` and `pdf` are blocks of the notebook, so that strokes and
 // pages are encoded as the store does
@@ -26,6 +28,7 @@ function budgetPages({ ink, pdf, png }) {
     ["Budget small", 1, 1],
     ["Budget large", LARGE_COPIES, 1],
     ["Budget steps", STEPS_COPIES, 20],
+    ["Budget sent", SENT_COPIES, 20],
   ]) {
     const page = crypto.randomUUID();
     push({ type: "create_page", id: page, section, pos: `a${ops.length}`, title });
@@ -34,7 +37,7 @@ function budgetPages({ ink, pdf, png }) {
     block("a0", { x: 0, y: 700 }, pdf.content);
     for (let i = 0; i < copies; i++) {
       const strokes = Array(times).fill(ink.content.strokes).flat().map((s) => ({ ...s, id: crypto.randomUUID() }));
-      const pos = `b${String(i).padStart(2, "0")}`;
+      const pos = `b${String(i).padStart(3, "0")}`;
       block(pos, { x: 40 + (i % 4) * 150, y: 420 + Math.floor(i / 4) * 160 }, { kind: "ink", strokes });
     }
     const { x, y, width, height } = PICTURE;
@@ -353,6 +356,7 @@ async function inputDuringSwitch(page, check) {
     window.__acts = {
       hover: () => pointer("pointermove", 200, 200, 0),
       "pen tool": () => window.oxnote.setTool("pen"),
+      "pen hover": () => pointer("pointermove", 210, 200, 0),
       stroke: () => stroke(60),
       undo: () => key("z", true),
       "second stroke": () => stroke(100),
@@ -410,23 +414,28 @@ async function inputDuringSwitch(page, check) {
   await row("Budget small").click();
   await quiet(page);
   const index = Number(await row("Budget steps").getAttribute("data-page"));
-  const [acts, asked] = await page.evaluate(async (index) => {
+  const [acts, asked, painted] = await page.evaluate(async (index) => {
     document.querySelector(`#tree .page[data-page="${index}"]`).click();
     const v = window.oxnote.viewer();
     // the frame that the switch asked for
     while (window.oxnote.framePending()) await new Promise(requestAnimationFrame);
+    // a write to the button makes the browser paint, even of the same text
+    const writes = new MutationObserver(() => {});
+    writes.observe(document.getElementById("save"), { childList: true, characterData: true, subtree: true });
     const acts = window.__run();
+    const painted = writes.takeRecords().length;
     const asked = window.oxnote.framePending();
     while (v.opening()) await new Promise((go) => setTimeout(go));
     window.__finish();
-    return [acts, asked];
+    return [acts, asked, painted];
   }, index);
   const bad = acts.filter((a) => !a.opening || a.prepares + a.frames > 0);
   const slowest = acts.reduce((a, b) => (b.ms > a.ms ? b : a));
   check(
-    bad.length === 0 && !asked,
+    bad.length === 0 && !asked && painted === 0,
     `web budget (Budget steps, input during a switch): prepares 0, frames 0, longest ${slowest.ms.toFixed(1)} ms ` +
-      `(${slowest.name})${bad.map((a) => `; ${JSON.stringify(a)}`).join("")}${asked ? "; a frame asked for" : ""}`,
+      `(${slowest.name})${bad.map((a) => `; ${JSON.stringify(a)}`).join("")}${asked ? "; a frame asked for" : ""}` +
+      (painted ? `; Save written ${painted} times` : ""),
   );
   const kept = await shot();
   check(kept !== clean && (await undoTo(clean)), "what was done during a switch can be undone on the new page");
@@ -455,4 +464,48 @@ async function inputDuringSwitch(page, check) {
   check((await open("Budget steps")) === clean, "and nothing shows later");
 }
 
-module.exports = { budgetPages, hostBudgets, inputDuringSwitch, preparedInSteps };
+// opening a page draws nothing before it is there, and ink that the view does not need is sent without drawing again
+// what is on screen (M19-9): on a machine without a fast GPU each such frame held up what comes next
+async function framesOfSwitch(page, check) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  await row("Budget small").click();
+  await quiet(page);
+  const index = Number(await row("Budget sent").getAttribute("data-page"));
+  const c = await page.evaluate(async (index) => {
+    const v = window.oxnote.viewer();
+    const send = v.send_ink.bind(v);
+    let sends = 0;
+    v.send_ink = () => (sends++, send());
+    const [frames, renders, bytes] = [window.__frames, v.page_renders(), v.geometry_bytes()];
+    document.querySelector(`#tree .page[data-page="${index}"]`).click();
+    const opening = v.opening();
+    while (v.opening()) await new Promise((go) => setTimeout(go));
+    const early = window.__frames - frames;
+    while (!window.oxnote.quiet()) await new Promise(requestAnimationFrame);
+    delete v.send_ink;
+    const mb = (v.geometry_bytes() - bytes) / 1e6;
+    const rest = { frames: window.__frames - frames, renders: v.page_renders() - renders };
+    return { opening, early, ...rest, sends, waiting: v.ink_waiting(), mb: mb.toFixed(1) };
+  }, index);
+  check(
+    c.opening && c.early === 0 && c.frames <= 3 && c.renders <= 2 && c.sends >= 2 && !c.waiting,
+    `web budget (Budget sent, switch): frames 3, none before the page is there: ${JSON.stringify(c)}`,
+  );
+  // what was sent that way is drawn like what a frame sent for itself
+  const box = await page.locator("#canvas").boundingBox();
+  const clip = { x: box.x, y: box.y, width: 700, height: 600 };
+  const shots = [];
+  for (const atOnce of [false, true]) {
+    await row("Budget small").click();
+    await quiet(page);
+    await row("Budget sent").click();
+    if (!atOnce) await quiet(page);
+    await page.mouse.move(box.x + 400, box.y + 300);
+    await page.mouse.wheel(0, 5000);
+    await quiet(page);
+    shots.push((await page.screenshot({ clip })).toString("base64"));
+  }
+  check(shots[0] === shots[1], "ink sent without a frame is there when the view gets to it");
+}
+
+module.exports = { budgetPages, framesOfSwitch, hostBudgets, inputDuringSwitch, preparedInSteps };

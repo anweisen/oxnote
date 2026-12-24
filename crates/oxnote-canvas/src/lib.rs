@@ -738,12 +738,27 @@ impl Canvas {
   /// last frame drew ink of a tile still to upload at a coarser level, or only the part on screen
   /// ([`Canvas::set_shown`]), or a zoom left out what is near the view. Hosts keep requesting frames while this is true.
   pub fn is_loading(&self) -> bool {
+    self.wants_frame() || self.ink_waiting()
+  }
+
+  /// [`Self::is_loading`] without ink that no frame needed so far: for that [`Self::send_ink`] is enough.
+  pub fn wants_frame(&self) -> bool {
     self.renderer.images_pending()
       || !self.renderer.pending_image_uploads.is_empty()
       || self.pdf_uploads_waiting() > 0
       || self.renderer.ink_missing()
       || self.renderer.partly_drawn()
       || self.zoom_held
+  }
+
+  /// Whether the GPU still lacks ink of the page that no frame needed so far.
+  pub fn ink_waiting(&self) -> bool {
+    self.renderer.waiting_bytes() > 0
+  }
+
+  /// Sends the next portion of that ink without drawing: a frame would do it too, but show what is on screen already.
+  pub fn send_ink(&mut self, queue: &wgpu::Queue) {
+    self.renderer.send_ink(queue);
   }
 
   /// PDF tiles handed in and not uploaded yet: a host that must save memory renders no more until they are.

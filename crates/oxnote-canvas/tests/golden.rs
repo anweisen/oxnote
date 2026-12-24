@@ -7744,4 +7744,28 @@ fn ink_sent_in_portions_never_shows() {
       assert!(render_to_rgba(d, q, &mut canvas, first) == render_to_rgba(d, q, &mut whole, first));
     }
   }
+
+  // the same without frames
+  let mut whole = tiled_canvas(&gpu, usize::MAX);
+  whole.set_page(d, q, &p, &nb, &store);
+  let mut canvas = tiled_canvas(&gpu, usize::MAX);
+  canvas.set_ink_upload_budget(budget);
+  canvas.set_page(d, q, &p, &nb, &store);
+  while canvas.wants_frame() || canvas.page_renders() == 0 {
+    oxnote_canvas::render_step_to_rgba(d, q, &mut canvas, &views[0]);
+  }
+  let renders = canvas.page_renders();
+  while canvas.ink_waiting() {
+    let before = canvas.geometry_bytes();
+    canvas.send_ink(q);
+    let sent = canvas.geometry_bytes() - before;
+    assert!(sent > 0 && sent <= budget, "{sent} bytes");
+  }
+  assert!(!canvas.is_loading());
+  assert_eq!((canvas.page_renders(), canvas.cpu_shape_bytes()), (renders, 0));
+  let sent = canvas.geometry_bytes();
+  for v in &views {
+    assert!(render_to_rgba(d, q, &mut canvas, v) == render_to_rgba(d, q, &mut whole, v));
+  }
+  assert_eq!(canvas.geometry_bytes(), sent, "the frames had all they draw");
 }
