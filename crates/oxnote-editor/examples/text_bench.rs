@@ -15,7 +15,7 @@
 //! `text_bench reads [n]` measures what another device takes for 1, 10 and 100 commits, the first after opening from
 //! a snapshot, and for opening without one, for all of these boxes.
 //! `text_bench ranges [n] [case]` measures commits that change several places at once, median of `n` each, and their
-//! size and what opening the folder takes for each; only the cases whose name has `case` in it.
+//! size and what opening the folder takes for each (`many`: in all paragraphs, `back` is a letter typed after that); only the cases whose name has `case` in it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -749,6 +749,58 @@ fn bench_change(what: &str, text: &str, others: usize, times: usize, change: Cha
   );
 }
 
+/// A commit that makes `change` in all paragraphs of `size` bytes, a letter typed after that, and opening the folder
+/// then, each time with a new store.
+fn bench_many(what: &str, size: usize, count: usize, times: usize, change: fn(&str) -> String) {
+  if std::env::args().nth(3).is_some_and(|case| !what.contains(&case)) {
+    return;
+  }
+  let mut content = prose_paragraphs(count, 0);
+  let each = |content: &mut TextContent, text: &dyn Fn(usize, &str) -> String| {
+    for (i, item) in content.items.iter_mut().enumerate() {
+      if let TextItem::Paragraph(p) = item {
+        p.runs = vec![TextRun::plain(text(i, &p.plain_text()))];
+      }
+    }
+  };
+  each(&mut content, &|i, _| words(1 + i as u64, size).replace('\n', " "));
+  let mut new = content.clone();
+  each(&mut new, &|_, text| change(text));
+  let mut typed = new.clone();
+  if let Some(TextItem::Paragraph(p)) = typed.items.get_mut(count / 2) {
+    let at = p.runs[0].text.len() / 2;
+    p.runs[0].text.insert(at, 'x');
+  }
+  let mut took: [Vec<Duration>; 3] = Default::default();
+  let mut bytes = 0;
+  for _ in 0..times {
+    let (nb, _, block) = make_notebook(content.clone());
+    let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(1)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut commit = |content: &TextContent| {
+      let t0 = Instant::now();
+      let op = store.text_update(block, content).unwrap().expect("change");
+      let update = t0.elapsed();
+      let size = serde_json::to_string(&op).unwrap().len();
+      let t0 = Instant::now();
+      store.apply(vec![op], 1).unwrap();
+      (update + t0.elapsed(), size)
+    };
+    let (time, size) = commit(&new);
+    took[0].push(time);
+    took[1].push(commit(&typed).0);
+    bytes = size;
+    let folder = store.storage().clone();
+    let t0 = Instant::now();
+    let _opened = Store::open(folder, Uuid::from_u128(2)).unwrap();
+    took[2].push(t0.elapsed());
+  }
+  let [commit, typing, open] = took.map(|t| stats(&t).0);
+  println!(
+    "ranges {what:<26} {size:>7} B in {count:>4} paragraphs: {commit:8.4}ms back={typing:8.4}ms read={open:8.4}ms bytes={bytes}"
+  );
+}
+
 fn bench_ranges(times: usize) {
   let one: Change = |t, i| format!("{}{}{}", &t[..t.len() / 2], i % 10, &t[t.len() / 2..]);
   let ends: Change = |t, i| format!("{} new {t} more {}", i % 10, i % 7);
@@ -782,6 +834,24 @@ fn bench_ranges(times: usize) {
     bench_change("another text", &text, 0, times, other);
     bench_change("paste 10 KB", &text, 0, times, paste);
     bench_change("paste 10 KB, both ends", &text, 0, times, paste_and_ends);
+  }
+  let few = times.div_ceil(4);
+  for (size, count) in [
+    (500, 1),
+    (4000, 1),
+    (16_000, 1),
+    (60_000, 1),
+    (200_000, 1),
+    (500, 20),
+    (500, 400),
+  ] {
+    bench_many("many: each e", size, count, few, |t| t.replace('e', "E"));
+    bench_many("many: the to le", size, count, few, |t| t.replace("the ", "le "));
+    bench_many("many: each 30th word", size, count, few, |t| {
+      let word = |(i, w)| if i % 30 == 15 { "changed" } else { w };
+      t.split(' ').enumerate().map(word).collect::<Vec<_>>().join(" ")
+    });
+    bench_many("many: both ends", size, count, few, |t| format!("new {t} end"));
   }
   let long: String = words(3, 20_000).split_whitespace().collect();
   bench_change("one word, both ends", &long, 0, times, inside);

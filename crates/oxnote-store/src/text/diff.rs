@@ -103,20 +103,52 @@ pub(super) fn common(a: &str, b: &str) -> (usize, usize) {
   (start, end)
 }
 
-/// The text of `old` that stays in `new`, in order and without empty stretches.
-pub(super) fn same(old: &str, new: &str) -> Vec<Same> {
+/// How many stretches between two changes may stay in one commit. Yrs takes a text apart around each of them, here and
+/// on every device that reads it, and copies what is behind that place each time.
+pub(super) struct Limit(usize);
+
+impl Limit {
+  /// A stretch of that many bytes takes no longer than writing it again would, so it does not count.
+  const PAYS: usize = 256;
+
+  /// For a commit into a text of `len` bytes: about 0.1 ms, but enough for an edit in ten places.
+  pub(super) fn of(len: usize) -> Self {
+    Self((400_000 / len.max(1)).clamp(10, 32))
+  }
+}
+
+/// The text of `old` that stays in `new`, in order and without empty stretches: what both begin and end with, and the
+/// longest stretches between, as many as `limit` still has.
+pub(super) fn same(old: &str, new: &str, limit: &mut Limit) -> Vec<Same> {
   let (start, end) = common(old, new);
   let (old_end, new_end) = (old.len() - end, new.len() - end);
   let mut out = Vec::new();
   push(&mut out, 0, 0, start);
   if start < old_end && start < new_end {
-    let mut found = Vec::new();
-    let texts = Texts { old, new };
-    texts.compare([start, old_end, start, new_end], ROUNDS, &mut found);
-    texts.cut(&mut found);
     let part = [start, old_end, start, new_end];
-    found = thin(&texts, found, part, 2);
-    found = thin(&texts, found, part, usize::MAX);
+    let texts = Texts {
+      old,
+      new,
+      most: limit.0,
+    };
+    let mut found = Vec::new();
+    if limit.0 > 0 {
+      texts.compare(part, ROUNDS, &mut found);
+    } else {
+      found.extend(texts.middle(part));
+    }
+    texts.cut(&mut found);
+    found = thin(&texts, found, part);
+    if limit.0 == 0 {
+      found.retain(|s| s.len >= Limit::PAYS);
+    } else if found.len() > limit.0 {
+      longest(&mut found, limit.0);
+      if found.iter().map(|s| s.len).sum::<usize>() < (old_end - start).min(new_end - start) / FEW {
+        // so little stays that it is not worth taking a long text apart
+        found.clear();
+      }
+    }
+    limit.0 -= found.iter().filter(|s| s.len < Limit::PAYS).count();
     texts.grow(found, part, &mut out);
   }
   push(&mut out, old_end, new_end, end);
@@ -161,29 +193,6 @@ fn slide(old: &str, new: &str, same: &mut [Same]) {
   }
 }
 
-/// How many bytes before `i` in `a` and `j` in `b` are the same. Stretches of `found` that these cover go: they were in
-/// other text by chance.
-fn before(a: &[u8], b: &[u8], (i, j): (usize, usize), found: &mut Vec<Same>) -> usize {
-  let more = |from: (usize, usize), known: usize| {
-    let (a, b) = (a.get(from.0..i - known), b.get(from.1..j - known));
-    known + a.zip(b).map_or(0, |(a, b)| same_end(a, b))
-  };
-  let end = |s: Option<&Same>| s.map_or((0, 0), |s| (s.old_end(), s.new_end()));
-  let mut known = more(end(found.last()), 0);
-  while let Some((last, rest)) = found.split_last() {
-    if known < (i - last.old_end()).min(j - last.new_end()) {
-      break;
-    }
-    let all = more(end(rest.last()), known);
-    if all < (i - last.old).min(j - last.new) {
-      break;
-    }
-    known = all;
-    found.pop();
-  }
-  known
-}
-
 /// How often the texts between [`landmarks`] are compared again.
 const ROUNDS: usize = 5;
 /// Up to that many bytes, and four times as many in the other text, each word is a landmark.
@@ -197,6 +206,8 @@ type Part = [usize; 4];
 struct Texts<'a> {
   old: &'a str,
   new: &'a str,
+  /// How many stretches may stay.
+  most: usize,
 }
 
 impl Texts<'_> {
@@ -208,7 +219,7 @@ impl Texts<'_> {
   fn compare(&self, part: Part, rounds: usize, out: &mut Vec<Same>) {
     let [from, to, new_from, new_to] = part;
     let (a, b) = self.bytes(part);
-    if a.is_empty() || b.is_empty() {
+    if a.is_empty() || b.is_empty() || out.len() > self.most {
       return;
     }
     let at = |s: Same| Same {
@@ -236,15 +247,20 @@ impl Texts<'_> {
       let (behind, other_behind) = (a.get(i..).unwrap_or_default(), b.get(j..).unwrap_or_default());
       let len = same_start(behind, other_behind);
       if len > 0 {
-        let more = before(a, b, (i, j), &mut found);
+        let before = a.get(last.0..i).unwrap_or_default();
+        let more = same_end(before, b.get(last.1..j).unwrap_or_default());
         push(&mut found, i - more, j - more, more + len);
       }
     }
     let mut found = found.into_iter().map(at).collect();
     self.cut(&mut found);
-    let found = thin(self, found, part, usize::MAX);
+    let found = thin(self, found, part);
     if found.iter().map(|s| s.len).sum::<usize>() < a.len().min(b.len()) / FEW {
       return;
+    }
+    if found.len() > self.most {
+      // not all of them will stay, so what is between them does not matter
+      return out.extend(found);
     }
     let (mut old_at, mut new_at) = (from, new_from);
     for s in found {
@@ -255,6 +271,27 @@ impl Texts<'_> {
     if (old_at, new_at) != (from, new_from) {
       self.compare([old_at, to, new_at, new_to], rounds - 1, out);
     }
+  }
+
+  /// What is around the middle of the old text, if the new one has that at about the same place: most of a text of which
+  /// only the ends change. Takes next to no time.
+  fn middle(&self, part: Part) -> Option<Same> {
+    const KEY: usize = 8;
+    const FAR: usize = 64;
+    let (old, new) = self.bytes(part);
+    let at = old.len() / 2;
+    let key = old.get(at..)?.first_chunk::<KEY>()?;
+    let there = (at + new.len()).saturating_sub(old.len());
+    let from = at.min(there).saturating_sub(FAR);
+    let near = new.get(from..new.len().min(at.max(there) + FAR + KEY))?;
+    let there = from + near.windows(KEY).position(|w| w == key)?;
+    let before = same_end(old.get(..at)?, new.get(..there)?);
+    let [from, _, new_from, _] = part;
+    Some(Same {
+      old: from + at - before,
+      new: new_from + there - before,
+      len: before + same_start(old.get(at..)?, new.get(there..)?),
+    })
   }
 
   /// [`few_changes`] for text whose characters have several bytes.
@@ -336,14 +373,11 @@ impl Texts<'_> {
   }
 }
 
-/// `found` without what the texts seem to have in common by chance: up to `limit` bytes that are shorter than what
-/// goes beside them and than what comes there. That is no more than twice of what changes in all, so an edit stays as
-/// small as what it does. Whole words count more than letters and spaces.
-fn thin(texts: &Texts, found: Vec<Same>, [from, to, new_from, new_to]: Part, limit: usize) -> Vec<Same> {
+/// `found` without what the texts seem to have in common by chance: what is no longer than what goes beside it and than
+/// what comes there. That is no more than twice of what changes in all, so an edit stays as small as what it does. Whole
+/// words count more than letters and spaces.
+fn thin(texts: &Texts, found: Vec<Same>, [from, to, new_from, new_to]: Part) -> Vec<Same> {
   let stays = |(i, s): (usize, &Same)| {
-    if s.len > limit {
-      return true;
-    }
     let before = i.checked_sub(1).and_then(|i| found.get(i));
     let (old_before, new_before) = before.map_or((from, new_from), |s| (s.old_end(), s.new_end()));
     let (old_behind, new_behind) = found.get(i + 1).map_or((to, new_to), |s| (s.old, s.new));
@@ -357,12 +391,27 @@ fn thin(texts: &Texts, found: Vec<Same>, [from, to, new_from, new_to]: Part, lim
   kept.map(|(s, _)| *s).collect()
 }
 
+/// Leaves the `n` longest of `found`.
+fn longest(found: &mut Vec<Same>, n: usize) {
+  if found.len() <= n {
+    return;
+  }
+  let mut order: Vec<usize> = (0..found.len()).collect();
+  order.sort_by_key(|i| std::cmp::Reverse(found.get(*i).map(|s| s.len)));
+  let mut stay = vec![false; found.len()];
+  for i in order.into_iter().take(n) {
+    stay.get_mut(i).into_iter().for_each(|s| *s = true);
+  }
+  let mut stay = stay.into_iter();
+  found.retain(|_| stay.next().unwrap_or_default());
+}
+
 /// What stays if `a` becomes `b` with the fewest changes (Myers' diff); `None` if that are many for texts as long.
 fn few_changes<T: PartialEq>(a: &[T], b: &[T]) -> Option<Vec<Same>> {
   /// After so many changes, texts that belong together have got further than four times as far.
   const EARLY: usize = 16;
   let (n, m) = (a.len(), b.len());
-  let limit = ((n + m) / 3 + 2).min(((n + m) / 16).isqrt().clamp(48, 192));
+  let limit = ((n + m) / 3 + 2).min(((n + m) / 16).isqrt().clamp(48, 96));
   if n.abs_diff(m) > limit {
     return None;
   }
@@ -445,14 +494,15 @@ fn landmarks(a: &[u8], b: &[u8]) -> Vec<(usize, usize)> {
     (words(a), words(b))
   } else {
     // about 64 of them, and 16 of a much shorter one, but no more than each fourth place
-    let share = (256 * 64 / longer).max(256 * 16 / shorter.max(1)).clamp(1, 64) as u8;
+    let share = (256 * 64 / longer).max(256 * 16 / shorter.max(1)).clamp(1, 64);
     (samples(a, share), samples(b, share))
   };
   // for each key in `b` how often it is in both, and its first landmark there, in a table with free places
   let slots = (2 * b.len()).next_power_of_two();
+  let shift = 32u32.saturating_sub(slots.ilog2()).min(31);
   let mut table: Vec<Option<Landmark>> = vec![None; slots];
   let place = |table: &[Option<Landmark>], key: u32| {
-    let mut at = (key.wrapping_mul(0x9e37_79b1) >> 12) as usize & (slots - 1);
+    let mut at = (key.wrapping_mul(0x9e37_79b1) >> shift) as usize & (slots - 1);
     while let Some(Some(l)) = table.get(at)
       && l.key != key
     {
@@ -528,12 +578,21 @@ fn words(s: &[u8]) -> Vec<(u32, usize)> {
   out
 }
 
-/// `share` of 256 places, and what is there as a key.
-fn samples(s: &[u8], share: u8) -> Vec<(u32, usize)> {
+/// About `share` of 256 places, and what is there as a key.
+fn samples(s: &[u8], share: usize) -> Vec<(u32, usize)> {
   const KEY: usize = 8;
+  // the same byte in all eight
+  let all = |b: u8| u64::from_ne_bytes([b; 8]);
+  let words = |s: &[u8; 64]| -> [u64; 8] {
+    let mut out = [0; 8];
+    for (out, w) in out.iter_mut().zip(s.as_chunks::<8>().0) {
+      *out = u64::from_le_bytes(*w);
+    }
+    out
+  };
+  let mask = all((256 / share.next_power_of_two() - 1) as u8);
   let mut out = Vec::new();
   let mut from = 0;
-  let mut picked = [0u8; 64];
   while from + KEY < s.len() {
     // the last ones again together with some before them
     let first = from.min(s.len().saturating_sub(64 + 3));
@@ -541,14 +600,24 @@ fn samples(s: &[u8], share: u8) -> Vec<(u32, usize)> {
     let (Some(a), Some(b), Some(c), Some(d)) = (at(0), at(1), at(2), at(3)) else {
       break;
     };
-    // a loop without a way out, which the compiler turns into a few instructions for all of a block
-    for ((((p, a), b), c), d) in picked.iter_mut().zip(a).zip(b).zip(c).zip(d) {
-      let mix = a.wrapping_add(b << 2) ^ c.wrapping_add(d << 3).rotate_left(3);
-      let mix = mix ^ mix >> 3;
-      *p = u8::from(mix.wrapping_add(mix << 4) < share);
+    // Eight places at a time, as the web has no wider instructions. The bits of letters and digits that differ are moved
+    // to all of a byte. A place is picked if none of those in `mask` is set; that is the highest bit of `picked` then.
+    let mut picked = [0u64; 8];
+    for ((((p, a), b), c), d) in picked
+      .iter_mut()
+      .zip(words(a))
+      .zip(words(b))
+      .zip(words(c))
+      .zip(words(d))
+    {
+      let b = (b & all(0x3f)) << 2;
+      let c = (c & all(0x07)) << 5 | c >> 3 & all(0x1f);
+      let d = (d & all(0x03)) << 6 | d >> 2 & all(0x3f);
+      let mix = (a ^ b ^ c ^ d) & mask;
+      *p = !(((mix & all(0x7f)) + all(0x7f)) | mix | all(0x7f));
     }
-    for (n, eight) in picked.as_chunks::<8>().0.iter().enumerate() {
-      let mut bits = u64::from_le_bytes(*eight);
+    for (n, bits) in picked.iter().enumerate() {
+      let mut bits = *bits;
       while bits != 0 {
         let at = first + 8 * n + bits.trailing_zeros() as usize / 8;
         bits &= bits - 1;

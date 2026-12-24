@@ -783,6 +783,8 @@ mod tests {
     pub(super) read: usize,
     /// Paragraphs.
     pub(super) flattened: usize,
+    /// What commits took out and put in.
+    pub(super) ranges: usize,
     /// Updates given to a document.
     pub(super) tried: usize,
     /// Writers, short ones too.
@@ -790,7 +792,7 @@ mod tests {
   }
 
   thread_local! {
-    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, tried: 0, freed: 0 }) };
+    static COUNTS: std::cell::Cell<Counts> = const { std::cell::Cell::new(Counts { encoded: 0, read: 0, flattened: 0, ranges: 0, tried: 0, freed: 0 }) };
   }
 
   pub(super) fn count(f: impl FnOnce(&mut Counts)) {

@@ -1,6 +1,7 @@
 use oxnote_core::{Alignment, Color, ListKind, ListMarker, NodeId, Paragraph, Tag, TextItem, TextRun, TextStyle};
 use uuid::Uuid;
 
+use super::diff::Limit;
 use super::*;
 use crate::text::testing::{Rng, id, is_linear, raw};
 
@@ -148,7 +149,15 @@ fn unknown_marks_and_reserved_objects_survive_edits_elsewhere() {
   };
   assert_eq!(p.plain_text(), "hello world");
   p.runs[0].text.push('!');
-  let c = change(&s, Some(id(1)), &[TextItem::Paragraph(p)], TAIL, false).unwrap();
+  let c = change(
+    &s,
+    Some(id(1)),
+    &[TextItem::Paragraph(p)],
+    TAIL,
+    false,
+    &mut Limit::of(0),
+  )
+  .unwrap();
   assert_eq!(
     c.raw,
     format!("{}{obj}{}", raw("[1]^hello{future:42} "), raw("world!|"))
@@ -176,7 +185,7 @@ fn replacing_a_paragraph_replaces_start_and_body_atomically() {
     runs: vec![TextRun::plain("hi")],
     ..Default::default()
   };
-  let c = change(&s, None, &[TextItem::Paragraph(p3)], TAIL, false).unwrap();
+  let c = change(&s, None, &[TextItem::Paragraph(p3)], TAIL, false, &mut Limit::of(0)).unwrap();
   assert_eq!(c.raw, raw("[3]{level:1}^hi|"));
   // "hi" is untouched; START(2)+BODY were deleted and START(3)+level+BODY inserted together
   assert_eq!(c.edits.len(), 1);
@@ -194,7 +203,7 @@ fn startless_paragraph_stays_startless_on_edits_and_keeps_text() {
   };
   assert_eq!(p.id, TAIL);
   p.runs[0].text.push('!');
-  let c = change(s, Some(TAIL), &[TextItem::Paragraph(p)], TAIL, false).unwrap();
+  let c = change(s, Some(TAIL), &[TextItem::Paragraph(p)], TAIL, false, &mut Limit::of(0)).unwrap();
   assert_eq!(c.raw, "hello world!");
   assert_eq!(
     c.edits,
@@ -209,7 +218,15 @@ fn startless_paragraph_stays_startless_on_edits_and_keeps_text() {
     id: TAIL,
     ..Default::default()
   };
-  let c = change(s, Some(TAIL), &[TextItem::Paragraph(empty)], TAIL, false).unwrap();
+  let c = change(
+    s,
+    Some(TAIL),
+    &[TextItem::Paragraph(empty)],
+    TAIL,
+    false,
+    &mut Limit::of(0),
+  )
+  .unwrap();
   assert_eq!(c.pieces.len(), 1);
   assert!(c.pieces[0].started);
 }
@@ -233,6 +250,7 @@ fn malformed_start_is_stray_for_both_reader_and_writer() {
     &[TextItem::Paragraph(bold_a), TextItem::Paragraph(p1.clone())],
     TAIL,
     false,
+    &mut Limit::of(0),
   )
   .unwrap();
   assert!(c.raw.contains("hello world and some more text"), "{:?}", c.raw);
@@ -290,7 +308,15 @@ fn equal_text_produces_no_edits() {
   };
   let mut s = String::new();
   encode(&p, p.id, &mut s);
-  let c = change(&s, Some(p.id), &[TextItem::Paragraph(p)], TAIL, false).unwrap();
+  let c = change(
+    &s,
+    Some(p.id),
+    &[TextItem::Paragraph(p)],
+    TAIL,
+    false,
+    &mut Limit::of(0),
+  )
+  .unwrap();
   assert!(c.edits.is_empty());
   assert_eq!(c.raw, s);
 }
@@ -338,7 +364,7 @@ fn ten_thousand_random_paragraph_pairs_roundtrip_cleanly() {
       .first()
       .and_then(|p| matches!(new_ps.first(), Some(TextItem::Paragraph(q)) if q.id == p.id).then_some(p.id));
     let fence = r.one_in(4);
-    let c = change(&raw_old, first, &new_ps, TAIL, fence).unwrap();
+    let c = change(&raw_old, first, &new_ps, TAIL, fence, &mut Limit::of(0)).unwrap();
     assert_eq!(c.items.len(), new_ps.len(), "round {round}");
     for (got, want) in c.items.iter().zip(&new_ps) {
       let (TextItem::Paragraph(g), TextItem::Paragraph(w)) = (got, want) else {
@@ -369,7 +395,7 @@ fn paste_over_many_styles_is_linear() {
       ..Default::default()
     })];
     let t = std::time::Instant::now();
-    let c = change(&s, Some(id(1)), &new, TAIL, false).unwrap();
+    let c = change(&s, Some(id(1)), &new, TAIL, false, &mut Limit::of(0)).unwrap();
     assert_eq!(c.items.len(), 1);
     t.elapsed().as_secs_f64() * 1000.0
   };
@@ -404,7 +430,15 @@ fn a_paragraph_without_a_start_is_there_when_it_is_emptied() {
     (format!("{object}b\u{5}"), format!("{object}\u{5}")),
     ("ab\u{5}".into(), start.clone() + "\u{5}"),
   ] {
-    let done = change(&old, Some(TAIL), &[TextItem::Paragraph(blank(TAIL))], TAIL, false).unwrap();
+    let done = change(
+      &old,
+      Some(TAIL),
+      &[TextItem::Paragraph(blank(TAIL))],
+      TAIL,
+      false,
+      &mut Limit::of(0),
+    )
+    .unwrap();
     assert_eq!(done.raw, new);
   }
   // Enter in front of it
@@ -412,7 +446,7 @@ fn a_paragraph_without_a_start_is_there_when_it_is_emptied() {
   let mut second = blank(id);
   second.runs.push(TextRun::plain("a"));
   let new = [blank(TAIL), second].map(TextItem::Paragraph);
-  let done = change(&old, Some(TAIL), &new, TAIL, false).unwrap();
+  let done = change(&old, Some(TAIL), &new, TAIL, false, &mut Limit::of(0)).unwrap();
   let mut start_of_second = String::new();
   put_start(&mut start_of_second, &blank(id), id);
   assert_eq!(done.raw, format!("{start}\u{5}{start_of_second}{old}"));
@@ -513,10 +547,74 @@ fn only_what_changed_is_written() {
     });
     let raw: String = raw.collect();
     let items = paragraphs(new);
-    let c = change(&raw, Some(id(1)), &items, TAIL, false).unwrap();
+    let c = change(&raw, Some(id(1)), &items, TAIL, false, &mut Limit::of(0)).unwrap();
     assert!(same_items(&c.items, &items));
     let gone: usize = c.edits.iter().map(|e| count(&raw[e.at..e.at + e.remove])).sum();
     let come: usize = c.edits.iter().map(|e| count(&e.insert)).sum();
     assert_eq!((gone, come), (removed, inserted), "{old:?} -> {new:?}: {:?}", c.raw);
+  }
+}
+
+/// (M12-3) Several edits at once in a text with objects and marks that this version does not know: the text is what it
+/// is to be, and what is between two words that stay stays with them.
+#[test]
+fn objects_stay_between_words_that_stay() {
+  let mut r = Rng(12);
+  // unlike each other, or one word becomes the next with less than what it takes to delete it
+  let word = |i: usize| -> String {
+    let mut r = Rng(i as u64);
+    (0..6)
+      .map(|_| char::from(b'a' + r.below(26) as u8))
+      .chain([' '])
+      .collect()
+  };
+  for round in 0..3000 {
+    let n = 10 + r.below(60);
+    let mut raw_old = raw("[1]^");
+    let mut kept = Vec::new();
+    for i in 0..n {
+      raw_old.push_str(&word(i));
+      if r.one_in(6) {
+        let token = if r.one_in(3) {
+          format!("{{unknown{i}:1}}")
+        } else {
+          format!("~ink:{i}}}")
+        };
+        raw_old.push_str(&raw(&token));
+        kept.push((i, raw(&token)));
+      }
+    }
+    raw_old.push(FENCE);
+    let mut words: Vec<Option<String>> = (0..n).map(|i| Some(word(i))).collect();
+    let edits = 1 + r.below(8);
+    for e in 0..edits {
+      let i = r.below(n);
+      words[i] = match r.below(3) {
+        0 => None,
+        1 => Some(format!("other{e} ")),
+        _ => words[i].take().map(|w| format!("{w}more{e} ")),
+      };
+    }
+    let mut runs: Vec<TextRun> = words.iter().flatten().map(TextRun::plain).collect();
+    for run in &mut runs {
+      run.style.bold = r.one_in(5);
+    }
+    let mut p = blank(id(1));
+    p.runs = runs;
+    let new = [TextItem::Paragraph(p)];
+    let mut limit = if r.one_in(4) { Limit::of(1 << 20) } else { Limit::of(0) };
+    let c = change(&raw_old, Some(id(1)), &new, TAIL, false, &mut limit).unwrap();
+    assert!(same_items(&c.items, &new), "round {round}");
+    assert_eq!(apply(&raw_old, &c.edits), c.raw);
+    let stays = |i: usize| words.get(i).is_none_or(|w| w.as_ref() == Some(&word(i)));
+    for (i, token) in &kept {
+      if stays(*i) && stays(i + 1) {
+        assert!(
+          c.raw.contains(token),
+          "round {round}: {token:?} in {raw_old:?} -> {:?}",
+          c.raw
+        );
+      }
+    }
   }
 }

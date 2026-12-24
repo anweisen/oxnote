@@ -7,9 +7,10 @@ use std::collections::{HashMap, HashSet};
 
 use common::*;
 use oxnote_core::{
-  Block, BlockContent, BlockId, NodeId, PageId, Paragraph, Point, SectionId, TextContent, TextItem, TextRun,
+  Block, BlockContent, BlockId, InkContent, NodeId, PageId, Paragraph, Point, SectionId, TextContent, TextItem, TextRun,
 };
 use oxnote_store::{MemoryStorage, Op, Store};
+use uuid::Uuid;
 
 /// `text` with `|` between its paragraphs. The first ones have the ids of `like`.
 fn content(text: &str, like: Option<&TextContent>) -> TextContent {
@@ -222,11 +223,17 @@ fn words_of(text: &TextContent, cjk: bool) -> Vec<String> {
 }
 
 struct Typist {
+  /// Everything but the client ids of Yrs, which are random.
   r: Rng,
   next: u32,
 }
 
 impl Typist {
+  fn start(&mut self) -> Tok {
+    let half = |r: &mut Rng| r.below(usize::MAX) as u64;
+    Start(NodeId(Uuid::from_u64_pair(half(&mut self.r), half(&mut self.r))))
+  }
+
   fn word(&mut self) -> Tok {
     self.next += 1;
     Word(self.next, self.r.below(5) == 0)
@@ -247,7 +254,7 @@ impl Typist {
         let new = [self.word(), self.word()];
         d.splice(at..end, new);
       }
-      5 => d.insert(at, Start(NodeId::new())),
+      5 => d.insert(at, self.start()),
       6 => {
         for t in &mut d[at..end] {
           if let Word(_, bold) = t {
@@ -258,7 +265,7 @@ impl Typist {
       _ => {
         let n = 5 + self.r.below(30);
         let mut new: Vec<_> = (0..n).map(|_| self.word()).collect();
-        new.insert(self.r.below(n), Start(NodeId::new()));
+        new.insert(self.r.below(n), self.start());
         d.splice(at..at, new);
       }
     }
@@ -268,13 +275,9 @@ impl Typist {
 /// `N` devices change several places in one commit at the same time, three times in a row.
 fn history<const N: usize>(seed: u64, cjk: bool) {
   let mut t = Typist { r: Rng(seed), next: 0 };
-  let mut toks = vec![Start(NodeId::new())];
+  let mut toks = vec![t.start()];
   for _ in 0..10 + t.r.below(60) {
-    let new = if t.r.below(9) == 0 {
-      Start(NodeId::new())
-    } else {
-      t.word()
-    };
+    let new = if t.r.below(9) == 0 { t.start() } else { t.word() };
     toks.push(new);
   }
   let (mut stores, id) = stores::<N>(&to_text(&toks, cjk));
@@ -389,4 +392,75 @@ fn what_nobody_deleted_is_there_once() {
       });
     }
   });
+}
+
+/// One device, several edits per commit, in a text that sometimes has a drawing between its paragraphs: that one is
+/// written as a whole. What is shown, also after opening it again and elsewhere, is what was wanted.
+#[test]
+fn what_is_shown_is_what_was_wanted() {
+  let drawing = |n: usize| {
+    let mut content = TextContent {
+      items: vec![TextItem::Ink(InkContent {
+        strokes: (0..=n).map(|i| stroke(i as f32)).collect(),
+      })],
+    };
+    content.canonicalize_ink();
+    content.items.remove(0)
+  };
+  for seed in 0..150 {
+    let mut t = Typist { r: Rng(seed), next: 0 };
+    let mut toks = vec![t.start()];
+    for _ in 0..30 {
+      toks.push(t.word());
+    }
+    let ([mut a, mut b], id) = stores(&to_text(&toks, false));
+    let mut merged = 0;
+    for step in 0..8 {
+      for _ in 0..1 + t.r.below(12) {
+        t.edit(&mut toks);
+      }
+      let mut new = to_text(&toks, false);
+      if t.r.below(4) == 0 {
+        let at = t.r.below(new.items.len() + 1);
+        new.items.insert(at, drawing(t.r.below(4)));
+      }
+      let op = a.text_update(id, &new).unwrap();
+      merged += usize::from(op.is_some());
+      let whole = Op::UpdateBlock {
+        id,
+        position: None,
+        size: None,
+        anchor: None,
+        pos: None,
+        content: Some(BlockContent::Text(new.clone())),
+      };
+      a.apply(vec![op.unwrap_or(whole)], 2 + step).unwrap();
+      sync(&a, &mut b);
+      for store in [&a, &b, &restart(&a)] {
+        assert_eq!(
+          joined(shown(store, id)),
+          joined(new.clone()),
+          "history {seed}, step {step}"
+        );
+      }
+    }
+    assert!(merged > 0);
+  }
+}
+
+/// `text` with neighbouring runs of one style as one.
+fn joined(mut text: TextContent) -> TextContent {
+  for item in &mut text.items {
+    if let TextItem::Paragraph(p) = item {
+      let mut runs: Vec<TextRun> = Vec::new();
+      for run in std::mem::take(&mut p.runs) {
+        match runs.last_mut().filter(|last| last.style == run.style) {
+          Some(last) => last.text.push_str(&run.text),
+          None => runs.push(run),
+        }
+      }
+      p.runs = runs;
+    }
+  }
+  text
 }

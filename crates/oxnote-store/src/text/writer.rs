@@ -8,6 +8,7 @@ use yrs::types::Delta;
 use yrs::updates::decoder::Decode;
 use yrs::{Any, ClientID, Doc, ReadTxn, StateVector, Text, Transact, Update};
 
+use super::diff;
 use super::marked::{self, Piece};
 use super::{
   ChangedText, Saved, TEXT, TextDoc, TextDocs, changed_ranges, clock, id_of, mergeable, new_doc, new_version,
@@ -32,6 +33,8 @@ pub(crate) struct TextWriter {
   as_read: Option<TextContent>,
   edit: Option<PendingEdit>,
   tail: NodeId,
+  /// Bytes of the text in `doc`.
+  len: usize,
   /// The paragraphs as they are in `doc`.
   pieces: Vec<Piece>,
   /// Their text there, where that is not what [`marked::encode`] gives.
@@ -136,6 +139,7 @@ impl TextWriter {
       as_read,
       edit: None,
       tail: stored.tail,
+      len: raw.len(),
       pieces,
       others: others_of,
       size,
@@ -158,6 +162,7 @@ impl TextWriter {
       Some(held) => (held, unique_ids(&typed.items)),
       None => (shown, Cow::Borrowed(&*typed.items)),
     };
+    let mut limit = diff::Limit::of(self.len);
     let mut edits = Vec::new();
     let mut changed = ChangedText::new();
     let (mut pieces, mut others) = (Vec::new(), Vec::new());
@@ -197,7 +202,7 @@ impl TextWriter {
       let new = new.get(to)?;
       let paired = items.first().zip(new.first()).filter(|(a, b)| id_of(a) == id_of(b));
       let first = paired.and(here.first()).map(|p| p.id);
-      let change = marked::change(&raw, first, new, self.tail, fence)?;
+      let change = marked::change(&raw, first, new, self.tail, fence, &mut limit)?;
       let start = at;
       at += raw.len();
       if change.edits.is_empty() {
@@ -230,9 +235,12 @@ impl TextWriter {
     for (range, others) in others.into_iter().rev() {
       self.others.splice(range, others);
     }
+    #[cfg(test)]
+    super::tests::count(|c| c.ranges += edits.len());
     let text = self.doc.get_or_insert_text(TEXT);
     let mut txn = self.doc.transact_mut();
     text.apply_delta(&mut txn, delta(edits));
+    self.len = text.len(&txn) as usize;
     // only what this edit did: a diff would repeat every deletion the block has seen
     let update = txn.encode_update_v1();
     let new = txn.insert_set().get(&ClientID::new(self.client));

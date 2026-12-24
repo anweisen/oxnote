@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::*;
 use crate::text::TextRef;
 use crate::text::reading::tests::{GARBAGE, half_an_update};
-use crate::text::testing::{Rng, on_threads};
+use crate::text::testing::{Rng, is_linear, on_threads};
 use crate::text::tests::{Counts, counted};
 use crate::text::waiting::Waiting;
 use crate::text::{TextBase, TextId};
@@ -604,6 +604,7 @@ fn the_next_edit_of_a_long_text_takes_what_it_changes() {
       encoded: 0,
       read: 0,
       flattened: 2 * places.len(),
+      ranges: places.len(),
       tried: 0,
       freed: 0,
     };
@@ -612,6 +613,89 @@ fn the_next_edit_of_a_long_text_takes_what_it_changes() {
   edit(&[3], true);
   assert_eq!(edit(&[3], false).encoded, 1, "the writer holds an edit that failed");
   assert_eq!(edit(&[3], false).encoded, 0);
+}
+
+/// `count` paragraphs of `size` bytes, and what the commit that makes `change` in each of them counts and takes, in ms.
+fn many_changes(size: usize, count: usize, change: impl Fn(&str) -> String) -> (Counts, f64) {
+  let mut store = new_notes(&mut Rng(1));
+  let id = BLOCKS[0];
+  let mut r = Rng(2);
+  let mut text = || -> String { (0..size / 8).map(|_| format!("{:07} ", r.below(10_000_000))).collect() };
+  let runs: Vec<_> = (0..count).map(|_| text()).collect();
+  let content = |change: &dyn Fn(&str) -> String| TextContent {
+    items: (1..)
+      .zip(&runs)
+      .map(|(n, text)| {
+        TextItem::Paragraph(Paragraph {
+          id: NodeId(Uuid::from_u128(n)),
+          runs: vec![TextRun::plain(change(text))],
+          ..Default::default()
+        })
+      })
+      .collect(),
+  };
+  let op = Op::UpdateBlock {
+    id,
+    position: None,
+    size: None,
+    anchor: None,
+    pos: None,
+    content: Some(BlockContent::Text(content(&str::to_string))),
+  };
+  store.apply(vec![op], 0).unwrap();
+  let new = content(&change);
+  let t = std::time::Instant::now();
+  let ((), counts) = counted(|| {
+    let op = store.text_update(id, &new).unwrap().unwrap();
+    store.apply(vec![op], 0).unwrap();
+  });
+  let time = t.elapsed().as_secs_f64() * 1000.0;
+  assert!(same_text(&shown(&mut store, id), &new));
+  (counts, time)
+}
+
+/// In about each 16th word.
+fn each(text: &str) -> String {
+  text.replace("77", "x")
+}
+
+/// (M12-3) However many places change, a commit takes the text apart in a few: each one costs a copy of what is behind
+/// it, here and on every other device.
+#[test]
+fn a_commit_writes_a_limited_number_of_ranges() {
+  // of short paragraphs some have a long middle, which does not count
+  for (size, count, most) in [
+    (8000, 1, 33),
+    (16_000, 1, 26),
+    (200_000, 1, 11),
+    (480, 20, 20 + 32),
+    (480, 400, 500),
+  ] {
+    let ranges = many_changes(size, count, each).0.ranges;
+    assert!((count..=most).contains(&ranges), "{ranges} in {count} of {size} bytes");
+  }
+  // what is ordinary has a range for each place, wherever it is
+  let ten = |text: &str| {
+    let mut out = text.to_string();
+    for n in (0..10).rev() {
+      out.insert_str(8 * (n + 1), "new ");
+    }
+    out
+  };
+  for size in [100, 4000, 200_000] {
+    assert_eq!(many_changes(size, 1, ten).0.ranges, 10);
+  }
+  // the long middle of a paragraph stays in all of them
+  let ends = |text: &str| format!("new {}end", &text[4..]);
+  assert!((800..=810).contains(&many_changes(480, 400, ends).0.ranges));
+}
+
+/// All of a commit, not only the comparison (`large_texts_take_linear_time`). What Yrs copies for each range is too fast
+/// to show here: that is what the number of ranges is counted for.
+#[test]
+fn many_changes_take_linear_time() {
+  assert!(is_linear(25_000, |n| many_changes(n, 1, each).1));
+  assert!(is_linear(50, |n| many_changes(480, n, each).1));
 }
 
 fn append(store: &mut Notes, id: BlockId, typed: &str) {

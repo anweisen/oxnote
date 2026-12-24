@@ -188,7 +188,7 @@ the texts; the editor does not say which ranges it edited. Undo, a rebase, a pas
 contents, so ranges would have to go through all of them, and typing in one place needs no comparison: what is left
 between the common start and end is empty in one of the texts.
 
-1. **Few changes** are found exactly (`few_changes`, Myers), on characters. It gives up after 48 to 192 changes, after
+1. **Few changes** are found exactly (`few_changes`, Myers), on characters. It gives up after 48 to 96 changes, after
    16 if it has got nowhere by then, or when it has looked at 8 times the text.
 2. **Otherwise landmarks** say what belongs together: each word of a short text, about 64 places of a long one, chosen
    by what is written there, so they are the same in both. Only those that are rare in both count, unless there are no
@@ -200,7 +200,17 @@ between the common start and end is empty in one of the texts.
 4. **An insertion begins where a word does** (`slide`) if it can be said to begin in several places: in `ab |ac |ad`,
    not in `ab a|c a|d`. What another device puts in there does not come into a word then.
 
-All of it takes time linear in both texts.
+5. **A limit for each commit** (`Limit`). Yrs takes a piece of text apart around each stretch that stays, here and on
+   every device that reads it, and copies what is behind that place each time: 5,600 ranges in 200 KB took 150 ms. So
+   32 stretches between changes may stay per commit, fewer in a text of more than 12 KB and 10 from 40 KB on. The
+   longest ones stay. If they are less than an eighth of the text between the first and the last change, none does. One
+   of 256 bytes or more takes no longer than writing it again and does not count. When nothing is left for further
+   paragraphs of the commit, only what is around their middle is looked at, so that a change of both ends still leaves a
+   long middle alone.
+
+The comparison takes time linear in both texts, and the limit keeps the rest of the commit so. The operation has the text
+that changed and some 10 bytes for each range. Many small changes close to each other can make it a little larger than
+one replacement: every third word of 300 bytes 534 -> 631 bytes.
 
 **When a block does not show its document.** It shows its imported text until the first update that applies. The document
 has other ids where a log from before M12-8 repeats one, so an edit is compared with the document and not with the block.
@@ -283,8 +293,12 @@ The first three points are about styles only, the others are rare.
   other one puts a paragraph in right before it at the same time.
 - **Between two changes that are close** (M12-3), letters inside a replaced word, or only spaces, are written again if
   they are no longer than the changes on both sides, and so can be very short text beside a replacement of more than a
-  kilobyte. They are doubled if the other device does the same there at the same time. A paragraph that is moved is
-  deleted and written again.
+  kilobyte. So is what is between more changes than the limit has: a word replaced all over a long text, or more than
+  about ten places in several paragraphs of one commit. They are doubled if the other device does the same there at the
+  same time. A paragraph that is moved is deleted and written again.
+- **Styles where both devices edit within the same few words** (M12-3) are wrong slightly more often than with one
+  replacement per commit, as the text between now stays and takes the marks of both (1,807 against 1,313 of 184,116
+  words).
 - **Two devices that both paste the same text or both undo the same deletion** have it twice, as on `main`. So has a
   paragraph that both move.
 - **Characters outside the list above** that people see as one (Indic conjuncts, a row of flags) can still be cut.
@@ -414,11 +428,14 @@ known to the later one, and a `text_replaced` entry for typing that a replacemen
 - `text/marked/tests.rs`: `change` on random texts, what it keeps, linear time (also with many repeated ids). Fuzz
   target `marked_text`: any text is read the same as a whole and in two parts, and can be turned into any other. Its
   seeds and the inputs that once failed are in `fuzz/regressions/marked_text`.
+- `a_commit_writes_a_limited_number_of_ranges` in `text/writer/tests.rs` (M12-3) counts them for one long and many short
+  paragraphs, and that ten places stay ten.
 - `text/diff/tests.rs` (M12-3): what stays between changes and beside large pastes, words that are not torn apart, any
   two texts, linear time also for texts that repeat themselves.
-- `tests/text_ranges.rs` (M12-3): two devices that change both ends at the same time, the size of an operation, and
-  random histories of two and three devices with several edits per commit: what nobody deleted is there once, in any
-  order of the files. `OXNOTE_RANGE_ROUNDS` for more. All of it fails on one replacement per commit.
+- `tests/text_ranges.rs` (M12-3): two devices that change both ends at the same time, the size of an operation, texts
+  with drawings between their paragraphs, and random histories of two and three devices with several edits per commit:
+  what nobody deleted is there once, in any order of the files. `OXNOTE_RANGE_ROUNDS` for more. All of it fails on one
+  replacement per commit.
 - `text/cases.rs`: whole documents with a given raw text. One test per finding of the design review (repeated ids,
   replaced and joined paragraphs, imported ids and control characters, no start, unknown and broken marks, characters of
   several code points, linear restyling), and random edits of three devices on random raw texts: live, reopened and

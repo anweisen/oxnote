@@ -592,13 +592,20 @@ pub(super) struct Change {
 /// Turns `raw`, whole paragraphs, into a text of `new`. What stays is not written again, however it is styled then, and
 /// marks stay where they still are right. `first` is the id in `raw` of its first paragraph, if that is the first of
 /// `new` too. With `fence`, what follows needs one before it.
-pub(super) fn change(raw: &str, first: Option<NodeId>, new: &[TextItem], tail: NodeId, fence: bool) -> Option<Change> {
+pub(super) fn change(
+  raw: &str,
+  first: Option<NodeId>,
+  new: &[TextItem],
+  tail: NodeId,
+  fence: bool,
+  limit: &mut diff::Limit,
+) -> Option<Change> {
   let mut paragraphs = Vec::with_capacity(new.len());
   for (i, item) in new.iter().enumerate() {
     let TextItem::Paragraph(p) = item else { return None };
     paragraphs.push((p, first.filter(|_| i == 0).unwrap_or(p.id)));
   }
-  let mut out = Change::of(raw, edits(raw, first.is_some(), &paragraphs, tail), tail);
+  let mut out = Change::of(raw, edits(raw, first.is_some(), &paragraphs, tail, limit), tail);
   let pairs = out.items.iter().zip(&paragraphs);
   let is_new = |(a, b): (&TextItem, &(&Paragraph, NodeId))| matches!(a, TextItem::Paragraph(p) if same(p, b.0));
   if out.items.len() != new.len() || !pairs.into_iter().all(is_new) {
@@ -1040,7 +1047,7 @@ impl<'a> Edits<'a> {
 }
 
 /// What turns `raw` into a text of `new`; `paired` if the first paragraph of both is the same one.
-fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId) -> Vec<Edit> {
+fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId, limit: &mut diff::Limit) -> Vec<Edit> {
   let tokens: Vec<Token> = Tokens::new(raw).collect();
   let parts = parts(&tokens, tail);
   let (Some(first), Some((p, _))) = (parts.first(), new.first()) else {
@@ -1099,7 +1106,7 @@ fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId) ->
   // paragraphs begun before a place
   let begun = |breaks: &[usize], place: usize| breaks.partition_point(|b| *b < place);
   let part_at = |place: usize| parts.get((begun(&breaks, place) + usize::from(paired)).saturating_sub(1));
-  for s in diff::same(&old, &new.text) {
+  for s in diff::same(&old, &new.text, limit) {
     let (token, to) = find(s.old);
     let want = new.style(s.new);
     let ends = begun(&breaks, old_at) < begun(&breaks, s.old);
@@ -1177,7 +1184,14 @@ pub fn fuzz_marked_text(data: &[u8]) {
   let (_, new) = read(&new, tail);
   for first in [None, found.first().map(|p| p.id)] {
     for fence in [false, true] {
-      let Some(done) = change(&old, first.filter(|_| !new.is_empty()), &new, tail, fence) else {
+      let Some(done) = change(
+        &old,
+        first.filter(|_| !new.is_empty()),
+        &new,
+        tail,
+        fence,
+        &mut diff::Limit::of(old.len()),
+      ) else {
         continue;
       };
       assert_eq!(apply(&old, &done.edits), done.raw);
