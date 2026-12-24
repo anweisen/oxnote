@@ -373,6 +373,7 @@ Switching to 8,000 strokes in Chromium was one call of 430 to 510 ms, now the lo
 and the page shows after 220 to 270 ms; 800 strokes: 96 ms, now 12 ms and 50 ms. Reading a page that was not open before from its
 log (`Editor::open_page`) is not part of this. Tests: `steps_make_the_same_page`,
 `a_page_prepared_after_random_edits_looks_new` (half of its background prepares run in steps between the edits),
+`text_shaped_ahead_is_not_shaped_again`,
 `preparedInSteps` in `web/test/budgets.js`, and the `tool` rows of both host tables.
 
 ### M19-10 The first eraser or lasso touch builds the index of the whole page at once

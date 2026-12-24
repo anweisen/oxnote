@@ -656,7 +656,15 @@ impl<'a> Builder<'a> {
   pub fn shape_items(mut self, items: &[TextItem], width: Option<f32>) -> Vec<TextBox> {
     for item in items {
       match item {
-        TextItem::Paragraph(p) => drop(self.paragraph(p, None, Point::ZERO, width)),
+        TextItem::Paragraph(p) => {
+          let Shaped { buffer, print } = self.paragraph_text(p, width);
+          self.scene.texts.push(TextBox {
+            buffer,
+            print,
+            origin: Point::ZERO,
+            size: Size::default(),
+          });
+        }
         TextItem::Table(t) => drop(self.table(t, Point::ZERO, width)),
         _ => {}
       }
@@ -1219,79 +1227,9 @@ impl<'a> Builder<'a> {
   fn paragraph(&mut self, p: &Paragraph, marker: Option<&str>, origin: Point, width: Option<f32>) -> Size {
     let x_indent = p.level as f32 * INDENT;
     let x_marker = x_indent + p.tags.len() as f32 * TAG_WIDTH;
-    let x_text = x_marker + if marker.is_some() { MARKER_WIDTH } else { 0.0 };
-    let text_width = width.map(|w| (w - x_text).max(8.0));
-    let first_size = p
-      .runs
-      .first()
-      .and_then(|r| r.style.size)
-      .filter(|s| *s > 0.0)
-      .unwrap_or(DEFAULT_FONT_SIZE);
-
-    let print = paragraph_print(p, text_width, first_size);
-    let families: Vec<Option<InstalledFont>> = p
-      .runs
-      .iter()
-      .map(|r| self.fonts.installed(r.style.font.as_deref()))
-      .collect();
-    let len = p.runs.iter().map(|r| r.text.len()).sum();
-    let old = self.shaped_before(print, len);
-    let fs = &mut self.fonts.system;
-    let colors: Vec<Color> = p.runs.iter().map(run_color).collect();
-    let attrs = |i: usize| {
-      let s = &p.runs[i].style;
-      let size = run_size(s) * if script_shift(s, 1.0) != 0.0 { SCRIPT_SCALE } else { 1.0 };
-      let mut attrs = Attrs::new()
-        .metrics(Metrics::new(size, size * LINE_HEIGHT))
-        .color(text_color(colors[i]))
-        .metadata(i)
-        .weight(match &families[i] {
-          _ if s.bold => Weight::BOLD,
-          Some(InstalledFont { weight: Some(w), .. }) => *w,
-          _ => Weight::NORMAL,
-        })
-        .style(if s.italic && !s.font.as_deref().is_some_and(is_math_font) {
-          Style::Italic
-        } else {
-          Style::Normal
-        });
-      if let Some(font) = &families[i] {
-        attrs = attrs.family(Family::Name(&font.family));
-      }
-      attrs
-    };
-    // sub- and superscripts take their place in the line but are invisible there; they are drawn again, shifted,
-    // as separate text (cosmic-text has no baseline shift)
-    let spans = p.runs.iter().enumerate().map(|(i, run)| {
-      let s = &run.style;
-      let mut a = attrs(i);
-      if script_shift(s, 1.0) != 0.0 {
-        let c = colors[i];
-        a = a.color(glyphon::Color::rgba(c.r, c.g, c.b, 0));
-      }
-      if s.underline || run.link.is_some() {
-        a = a.underline(glyphon::cosmic_text::UnderlineStyle::Single);
-      }
-      if s.strikethrough {
-        a = a.strikethrough();
-      }
-      (run.text.as_str(), a)
-    });
-    let align = match p.alignment {
-      Alignment::Left => Align::Left,
-      Alignment::Center => Align::Center,
-      Alignment::Right => Align::Right,
-      Alignment::Justify => Align::Justified,
-    };
-    let default = Attrs::new().color(text_color(TEXT_COLOR));
-    let buffer = old.unwrap_or_else(|| {
-      let mut buffer = Buffer::new(fs, Metrics::new(first_size, first_size * LINE_HEIGHT));
-      buffer.set_wrap(Wrap::WordOrGlyph);
-      buffer.set_size(text_width, None);
-      buffer.set_rich_text(spans, &default, Shaping::Advanced, Some(align));
-      buffer.shape_until_scroll(fs, false);
-      buffer
-    });
+    let (x_text, text_width) = text_place(p, width);
+    let first_size = first_size(p);
+    let Shaped { buffer, print } = self.paragraph_text(p, width);
     let mut size = measure(&buffer, first_size * LINE_HEIGHT);
     if let Some(w) = text_width {
       size.width = w;
@@ -1392,8 +1330,9 @@ impl<'a> Builder<'a> {
     self.last_paragraph = Some(self.scene.texts.len());
     self.text(Shaped { buffer, print }, text_origin, size);
     for (i, text, at) in scripts {
+      let family = self.fonts.installed(p.runs[i].style.font.as_deref());
+      let a = run_attrs(p, i, family.as_ref());
       let fs = &mut self.fonts.system;
-      let a = attrs(i);
       let size = run_size(&p.runs[i].style) * SCRIPT_SCALE;
       let mut b = Buffer::new(fs, Metrics::new(size, size * LINE_HEIGHT));
       b.set_text(&text, &a, Shaping::Advanced, None);
@@ -1411,6 +1350,53 @@ impl<'a> Builder<'a> {
       self.shape(s);
     }
     Size::new(x_text + size.width, size.height)
+  }
+
+  /// The text of `p` in a box of `width`, without its marker and tags.
+  fn paragraph_text(&mut self, p: &Paragraph, width: Option<f32>) -> Shaped {
+    let (_, text_width) = text_place(p, width);
+    let first_size = first_size(p);
+    let print = paragraph_print(p, text_width, first_size);
+    let len = p.runs.iter().map(|r| r.text.len()).sum();
+    if let Some(buffer) = self.shaped_before(print, len) {
+      return Shaped { buffer, print };
+    }
+    let families: Vec<Option<InstalledFont>> = p
+      .runs
+      .iter()
+      .map(|r| self.fonts.installed(r.style.font.as_deref()))
+      .collect();
+    let fs = &mut self.fonts.system;
+    // sub- and superscripts take their place in the line but are invisible there; they are drawn again, shifted,
+    // as separate text (cosmic-text has no baseline shift)
+    let spans = p.runs.iter().enumerate().map(|(i, run)| {
+      let s = &run.style;
+      let mut a = run_attrs(p, i, families[i].as_ref());
+      if script_shift(s, 1.0) != 0.0 {
+        let c = run_color(run);
+        a = a.color(glyphon::Color::rgba(c.r, c.g, c.b, 0));
+      }
+      if s.underline || run.link.is_some() {
+        a = a.underline(glyphon::cosmic_text::UnderlineStyle::Single);
+      }
+      if s.strikethrough {
+        a = a.strikethrough();
+      }
+      (run.text.as_str(), a)
+    });
+    let align = match p.alignment {
+      Alignment::Left => Align::Left,
+      Alignment::Center => Align::Center,
+      Alignment::Right => Align::Right,
+      Alignment::Justify => Align::Justified,
+    };
+    let default = Attrs::new().color(text_color(TEXT_COLOR));
+    let mut buffer = Buffer::new(fs, Metrics::new(first_size, first_size * LINE_HEIGHT));
+    buffer.set_wrap(Wrap::WordOrGlyph);
+    buffer.set_size(text_width, None);
+    buffer.set_rich_text(spans, &default, Shaping::Advanced, Some(align));
+    buffer.shape_until_scroll(fs, false);
+    Shaped { buffer, print }
   }
 
   /// A tag in front of a paragraph: a checkbox for to-do tags, a dot otherwise. `baseline` is the first line's.
@@ -1545,6 +1531,42 @@ impl TextKey {
   /// Never 0, which stands for text that is not used again.
   fn print(&self) -> u64 {
     print(0, &self.0).max(1)
+  }
+}
+
+/// Where the text of `p` starts in a box of `width`, and how wide it may be.
+fn text_place(p: &Paragraph, width: Option<f32>) -> (f32, Option<f32>) {
+  let marker = if p.list.is_some() { MARKER_WIDTH } else { 0.0 };
+  let x = p.level as f32 * INDENT + p.tags.len() as f32 * TAG_WIDTH + marker;
+  (x, width.map(|w| (w - x).max(8.0)))
+}
+
+fn first_size(p: &Paragraph) -> f32 {
+  let size = p.runs.first().and_then(|r| r.style.size);
+  size.filter(|s| *s > 0.0).unwrap_or(DEFAULT_FONT_SIZE)
+}
+
+fn run_attrs<'f>(p: &Paragraph, i: usize, family: Option<&'f InstalledFont>) -> Attrs<'f> {
+  let run = &p.runs[i];
+  let s = &run.style;
+  let size = run_size(s) * if script_shift(s, 1.0) != 0.0 { SCRIPT_SCALE } else { 1.0 };
+  let attrs = Attrs::new()
+    .metrics(Metrics::new(size, size * LINE_HEIGHT))
+    .color(text_color(run_color(run)))
+    .metadata(i)
+    .weight(match family {
+      _ if s.bold => Weight::BOLD,
+      Some(InstalledFont { weight: Some(w), .. }) => *w,
+      _ => Weight::NORMAL,
+    })
+    .style(if s.italic && !s.font.as_deref().is_some_and(is_math_font) {
+      Style::Italic
+    } else {
+      Style::Normal
+    });
+  match family {
+    Some(font) => attrs.family(Family::Name(&font.family)),
+    None => attrs,
   }
 }
 
@@ -1704,6 +1726,62 @@ mod tests {
     let mut b = Block::new(Point::new(x, y), BlockContent::Text(TextContent { items }));
     b.size = width.map(|w| Size::new(w, 0.0));
     b
+  }
+
+  /// What is shaped ahead is what the block then needs, apart from the short markers of its lists.
+  #[test]
+  fn text_shaped_ahead_is_not_shaped_again() {
+    let list = |kind, start| {
+      Some(ListMarker {
+        kind,
+        start,
+        format: None,
+      })
+    };
+    let item = |text: &str, level, list| Paragraph {
+      runs: vec![TextRun::plain(text)],
+      level,
+      list,
+      ..Default::default()
+    };
+    let mut tagged = item("a tagged one", 1, list(ListKind::Bullet, None));
+    tagged.tags = vec![Tag {
+      label: "To do".into(),
+      checked: Some(false),
+    }];
+    let in_cell = TextItem::Paragraph(item("in a cell", 0, list(ListKind::Bullet, None)));
+    let table = TextItem::Table(Table {
+      rows: vec![TableRow {
+        cells: vec![TableCell {
+          items: vec![in_cell],
+          ..Default::default()
+        }],
+        ..Default::default()
+      }],
+      ..Default::default()
+    });
+    let paragraphs = [
+      item("no list", 0, None),
+      item("a bullet", 0, list(ListKind::Bullet, None)),
+      item("deeper", 2, list(ListKind::Bullet, None)),
+      tagged,
+      item("the seventh", 0, list(ListKind::Ordered, Some(7))),
+      item("the eighth", 0, list(ListKind::Ordered, None)),
+    ];
+    let items: Vec<_> = paragraphs.into_iter().map(TextItem::Paragraph).chain([table]).collect();
+    let markers = 3 * "\u{2022}".len() + "7.".len() + "8.".len();
+    for width in [Some(200.0), None] {
+      let block = text_block(0.0, 0.0, width, items.clone());
+      let (nb, images, mut fonts) = (Notebook::new("t"), HashMap::new(), Fonts::new(false));
+      let mut shaped = Builder::new(&mut fonts, &images, &nb).shape_items(&items, width);
+      let mut b = Builder {
+        pool: Pool::new(&mut shaped),
+        shapes_left: Some(1000),
+        ..Builder::new(&mut fonts, &images, &nb)
+      };
+      b.block_part(&block, Point::ZERO);
+      assert_eq!(b.shapes_left, Some(1000 - markers), "{width:?}");
+    }
   }
 
   fn build(page: &Page, nb: &Notebook) -> Scene {
