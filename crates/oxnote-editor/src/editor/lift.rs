@@ -1,78 +1,122 @@
 //! Moved ink that a picture or PDF page above its layer would hide goes above it, like ink drawn there (M18-5).
 
-use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use oxnote_core::{Anchor, Block, BlockContent, BlockId, InkContent, PageId, PdfPageRef, Point, Rect, Stroke};
+use oxnote_core::{Anchor, Block, BlockContent, BlockId, InkContent, PageId, Point, Rect, Stroke, StrokeId};
 use oxnote_ink::{FastMap, FastSet};
 use oxnote_store::{Storage, key_between};
 
-use super::pdf::{first_printouts, layers_in};
+use super::pdf::layers_in;
 use super::{Editor, EditorError};
 use crate::change::{Change, Placed, Spot};
 use crate::geom;
 
-fn moved(r: Rect, by: Point) -> Rect {
+pub(super) fn moved(r: Rect, by: Point) -> Rect {
   Rect::new(r.origin.x + by.x, r.origin.y + by.y, r.size.width, r.size.height)
 }
 
-fn inside(outer: &Rect, r: &Rect) -> bool {
+pub(super) fn inside(outer: &Rect, r: &Rect) -> bool {
   outer.origin.x <= r.origin.x
     && outer.origin.y <= r.origin.y
     && outer.right() >= r.right()
     && outer.bottom() >= r.bottom()
 }
 
-/// The blocks that a drag moves.
-#[derive(Default)]
-pub(super) struct Moving {
-  pub blocks: HashSet<BlockId>,
-  /// The block an anchor to a PDF page means, once one was asked for.
-  printouts: OnceCell<HashMap<PdfPageRef, BlockId>>,
+/// An ink block that takes strokes of others.
+pub(super) struct Layer {
+  pub id: BlockId,
+  anchor: Option<Anchor>,
+  origin: Point,
+  last: Option<StrokeId>,
 }
 
-impl Moving {
-  pub fn new(blocks: HashSet<BlockId>) -> Self {
-    Moving {
-      blocks,
-      ..Default::default()
-    }
-  }
-}
+/// The blocks that a drag moves.
+pub(super) type Moving = HashSet<BlockId>;
 
 impl<S: Storage, C: Storage> Editor<S, C> {
-  /// Whether a block moves along with one of `moving` because it is anchored to it.
-  pub(super) fn carried(&self, moving: &Moving, id: BlockId) -> bool {
-    if moving.blocks.is_empty() {
-      return false;
+  /// The one of `moving` that a block moves along with because it is anchored to it.
+  pub(super) fn carrier(&self, moving: &Moving, id: BlockId) -> Option<BlockId> {
+    if moving.is_empty() {
+      return None;
     }
     let anchor = |id: BlockId| self.loaded(id).and_then(|b| b.block.anchor);
     let mut at = id;
     for _ in 0..=32 {
       let on = match anchor(at) {
         Some(Anchor::Block { block }) => Some(block),
-        Some(Anchor::PdfPage { page }) => {
-          let find = || {
-            let order = self.cache.iter().flat_map(|c| &c.order);
-            let blocks: Vec<&Block> = order.filter_map(|b| Some(&self.loaded(*b)?.block)).collect();
-            first_printouts(&blocks)
-          };
-          moving.printouts.get_or_init(find).get(&page).copied()
-        }
+        Some(Anchor::PdfPage { page }) => self.cache.as_ref().and_then(|c| c.printouts.get(&page).copied()),
         None => None,
       };
       match on.filter(|on| *on != at) {
-        Some(on) if moving.blocks.contains(&on) => return true,
+        Some(on) if moving.contains(&on) => return Some(on),
         Some(on) => at = on,
-        None => return false,
+        None => return None,
       }
     }
-    false
+    None
+  }
+
+  pub(super) fn is_empty_ink(&self, id: BlockId) -> bool {
+    let content = self.loaded(id).map(|b| &b.block.content);
+    matches!(content, Some(BlockContent::Ink(ink)) if ink.strokes.is_empty())
+  }
+
+  /// An ink block that is there.
+  pub(super) fn layer(&mut self, id: BlockId) -> Result<Layer, EditorError> {
+    Ok(Layer {
+      id,
+      anchor: self.loaded(id).and_then(|b| b.block.anchor),
+      origin: self.origin(id)?,
+      last: self.last_stroke(id),
+    })
+  }
+
+  /// A new ink block for strokes of block `like`, which is at `origin`: with the same anchor.
+  pub(super) fn new_layer(&self, page: PageId, like: BlockId, origin: Point, pos: String) -> (Layer, Change) {
+    let like = self.loaded(like).map(|b| (b.block.anchor, b.block.position));
+    let (anchor, position) = like.unwrap_or((None, origin));
+    let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+    block.anchor = anchor;
+    let layer = Layer {
+      id: block.id,
+      anchor,
+      origin: Point::new(origin.x - position.x, origin.y - position.y),
+      last: None,
+    };
+    let change = Change::Block {
+      id: block.id,
+      page,
+      from: None,
+      to: Some(Arc::new(Placed { pos, block })),
+    };
+    (layer, change)
+  }
+
+  /// Puts `stroke` of `block`, which is at `origin`, on top of `layer`, moved by `by`.
+  pub(super) fn send(
+    &self,
+    layer: &mut Layer,
+    block: BlockId,
+    origin: Point,
+    stroke: Stroke,
+    by: Point,
+  ) -> Option<Change> {
+    let (anchor, _) = self.stroke_of(block, stroke.id)?;
+    let mut there = stroke.clone();
+    let on = layer.origin;
+    there.points.translate(origin.x + by.x - on.x, origin.y + by.y - on.y);
+    let to = Spot {
+      block: layer.id,
+      stroke: there,
+      anchor: layer.last.replace(stroke.id),
+    };
+    let from = Spot { block, stroke, anchor };
+    Some(Change::Move { from, to })
   }
 
   /// Where in the drawing order a block of the open page is.
-  fn place(&self, id: BlockId) -> Option<usize> {
+  pub(super) fn place(&self, id: BlockId) -> Option<usize> {
     let blocks = &self.loaded_page(self.page?)?.blocks;
     let key = |b: BlockId| Some((blocks.get(&b)?.pos.as_str(), b));
     let (order, at) = (&self.cache.as_ref()?.order, key(id));
@@ -158,72 +202,47 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       ink && self.place(*t).is_some_and(|t| Some(t) > highest && clear(t))
     });
     // the empty layers above everything else, which undo leaves
-    let empty = |b: &BlockId| {
-      let content = self.loaded(*b).map(|b| &b.block.content);
-      matches!(content, Some(BlockContent::Ink(ink)) if ink.strokes.is_empty())
-    };
+    let empty = |b: &BlockId| self.is_empty_ink(*b);
     let order = self.cache.iter().flat_map(|c| c.order.iter().rev());
     let mut spare: Vec<BlockId> = order.copied().take_while(empty).collect();
     spare.reverse();
 
     let mut changes = Vec::with_capacity(strokes.len() + 1);
     let mut key = self.key_on_top()?;
-    // the layer that takes them, its anchor, origin and last stroke
-    let mut layer = None;
-    if let Some(t) = top {
-      layer = Some((t, anchor_of(self, t), self.origin(t)?, self.last_stroke(t)));
-    }
+    // the layer that takes them
+    let mut layer = top.map(|t| self.layer(t)).transpose()?;
     let mut source = None;
     for (block, origin, stroke) in strokes {
       if source != Some(block) {
         source = Some(block);
         self.ensure_stroke_index(block);
-        let Some(from) = self.loaded(block).map(|b| &b.block) else {
+        if self.loaded(block).is_none() {
           continue;
-        };
-        let anchor = from.anchor;
-        if layer.is_none_or(|(_, a, ..)| a != anchor) {
+        }
+        let anchor = anchor_of(self, block);
+        if layer.as_ref().is_none_or(|l| l.anchor != anchor) {
           let new = match spare.iter().position(|b| anchor_of(self, *b) == anchor) {
             Some(i) => {
               let id = spare.drain(..=i).next_back().expect("found");
-              (id, anchor, self.origin(id)?, self.last_stroke(id))
+              self.layer(id)?
             }
             None => {
               spare.clear();
-              let on = Point::new(origin.x - from.position.x, origin.y - from.position.y);
-              let mut new = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
-              new.anchor = anchor;
-              let id = new.id;
               let next = key_between(Some(&key), None)?;
-              let pos = std::mem::replace(&mut key, next);
-              changes.push(Change::Block {
-                id,
-                page,
-                from: None,
-                to: Some(Arc::new(Placed { pos, block: new })),
-              });
-              (id, anchor, on, None)
+              let (new, change) = self.new_layer(page, block, origin, std::mem::replace(&mut key, next));
+              changes.push(change);
+              new
             }
           };
           if anchor.is_none() {
-            self.ink_layers.insert(page, new.0);
+            self.ink_layers.insert(page, new.id);
           }
           layer = Some(new);
         }
       }
-      let (Some((to, _, on, last)), Some((anchor, _))) = (&mut layer, self.stroke_of(block, stroke.id)) else {
-        continue;
-      };
-      let mut there = stroke.clone();
-      let (x, y) = (origin.x + by.x - on.x, origin.y + by.y - on.y);
-      there.points.translate(x, y);
-      let to = Spot {
-        block: *to,
-        stroke: there,
-        anchor: last.replace(stroke.id),
-      };
-      let from = Spot { block, stroke, anchor };
-      changes.push(Change::Move { from, to });
+      if let Some(layer) = &mut layer {
+        changes.extend(self.send(layer, block, origin, stroke, by));
+      }
     }
     Ok(changes)
   }

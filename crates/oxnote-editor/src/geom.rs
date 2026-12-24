@@ -5,9 +5,12 @@ use std::collections::HashMap;
 
 use oxnote_core::{Anchor, Block, BlockContent, BlockId, PdfPageRef, Point, Rect, Stroke, TextItem};
 
-/// Page origin of every block: its position plus the origin of what it is anchored to (as the canvas resolves it).
-pub fn origins(blocks: &[&Block]) -> HashMap<BlockId, Point> {
-  let by_id: HashMap<BlockId, &Block> = blocks.iter().map(|b| (b.id, *b)).collect();
+/// Page origin of every block: its position plus the origin of what it is anchored to (as the canvas resolves it). Also
+/// the block that an anchor to a PDF page means.
+pub fn origins(blocks: &[&Block]) -> (HashMap<BlockId, Point>, HashMap<PdfPageRef, BlockId>) {
+  let on_blocks = blocks.iter().any(|b| matches!(b.anchor, Some(Anchor::Block { .. })));
+  let targets = if on_blocks { blocks } else { &[] };
+  let by_id: HashMap<BlockId, &Block> = targets.iter().map(|b| (b.id, *b)).collect();
   let mut pdf_pages: HashMap<PdfPageRef, &Block> = HashMap::new();
   for &b in blocks {
     if let BlockContent::PdfPage(p) = &b.content {
@@ -18,7 +21,7 @@ pub fn origins(blocks: &[&Block]) -> HashMap<BlockId, Point> {
   for b in blocks {
     resolve(b, &by_id, &pdf_pages, &mut out, 0);
   }
-  out
+  (out, pdf_pages.into_iter().map(|(page, b)| (page, b.id)).collect())
 }
 
 fn resolve(

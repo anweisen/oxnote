@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use oxnote_core::{
   Asset, AssetId, Block, BlockContent, BlockId, ImageContent, InkContent, InkTool, Notebook, NotebookId, NotebookIndex,
-  Page, PageBackground, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
+  Page, PageBackground, PageId, PdfPageRef, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle,
+  asset::sniff_media_type,
 };
 use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, Tip, WetStroke, lasso_selects,
@@ -24,6 +25,7 @@ mod hits;
 mod lift;
 mod news;
 mod pdf;
+mod raise;
 mod shown;
 pub use batch::UndoBatch;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
@@ -186,6 +188,10 @@ struct PageCache {
   origins: HashMap<BlockId, Point>,
   /// Where in `order` the blocks that hide ink below them are ([`geom::hides_ink`]).
   hiding: Vec<usize>,
+  /// The block that an anchor to a PDF page means.
+  printouts: HashMap<PdfPageRef, BlockId>,
+  /// Where in `order` the blocks with an anchor are.
+  anchored: Vec<usize>,
 }
 
 /// One editing session over a notebook. Time is an input: call [`Editor::tick`] with a monotonic clock in ms before
@@ -901,10 +907,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .filter(|b| !hidden.contains(b))
         .collect();
       let blocks: Vec<&Block> = order.iter().filter_map(|b| self.loaded(*b)).map(|b| &b.block).collect();
-      let origins = geom::origins(&blocks);
-      let hiding = blocks.iter().enumerate().filter(|(_, b)| geom::hides_ink(&b.content));
-      let hiding = hiding.map(|(i, _)| i).collect();
-      self.cache = Some(PageCache { order, origins, hiding });
+      let (origins, printouts) = geom::origins(&blocks);
+      let (mut hiding, mut anchored) = (Vec::new(), Vec::new());
+      for (i, b) in blocks.iter().enumerate() {
+        hiding.extend(geom::hides_ink(&b.content).then_some(i));
+        anchored.extend(b.anchor.is_some().then_some(i));
+      }
+      self.cache = Some(PageCache {
+        order,
+        origins,
+        hiding,
+        printouts,
+        anchored,
+      });
     }
     Ok(self.cache.as_ref().expect("just built"))
   }
@@ -917,8 +932,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       let old = self.cache.take().expect("grown");
       let new = self.cache().expect("open page");
       assert_eq!(
-        (&old.order, &old.origins, &old.hiding),
-        (&new.order, &new.origins, &new.hiding)
+        (&old.order, &old.origins, &old.hiding, &old.anchored),
+        (&new.order, &new.origins, &new.hiding, &new.anchored)
       );
     }
     grown
@@ -1816,11 +1831,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Moves the selection by (`dx`, `dy`) points: blocks through their position, strokes by replacing them with
   /// moved copies (same ids, same place in their block). If a picture or PDF page would hide one of the strokes there,
-  /// all of them go above it ([`Editor::lift_selection`]).
+  /// all of them go above it ([`Editor::lift_selection`]), and so does a selection with other blocks if a part of it
+  /// would be hidden ([`Editor::raise_selection`]).
   pub fn move_selection(&mut self, dx: f32, dy: f32) -> Result<(), EditorError> {
     self.look()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
-    let selected: HashSet<BlockId> = self
+    let moving: lift::Moving = self
       .selection
       .iter()
       .filter_map(|i| match i {
@@ -1829,22 +1845,27 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       })
       .collect();
     self.cache()?;
-    let moving = lift::Moving::new(selected);
     let layer = self.ink_layers.get(&page).copied();
-    // with pictures or text the ink stays in its layer, so that the group keeps its order
-    let lifted = match moving.blocks.is_empty() {
-      true => self.lift_selection(page, Point::new(dx, dy))?,
-      false => Vec::new(),
+    let by = Point::new(dx, dy);
+    let lifted = match moving.is_empty() {
+      true => self.lift_selection(page, by)?,
+      false => self.raise_selection(page, by, &moving)?,
     };
     let mut changes = Vec::new();
     let mut selection = self.selection.clone();
     if !lifted.is_empty() {
-      let gone = lifted.iter().filter_map(|c| match c {
-        Change::Move { from, .. } => Some(from.stroke.id),
-        _ => None,
+      let (mut blocks, mut strokes) = (HashSet::new(), oxnote_ink::FastSet::default());
+      for c in &lifted {
+        match c {
+          Change::Move { from, .. } => drop(strokes.insert(from.stroke.id)),
+          Change::Block { id, .. } => drop(blocks.insert(*id)),
+          _ => {}
+        }
+      }
+      selection.retain(|i| match i {
+        Item::Block(b) => !blocks.contains(b),
+        Item::Stroke(_, s) => !strokes.contains(s),
       });
-      let gone: oxnote_ink::FastSet<StrokeId> = gone.collect();
-      selection.retain(|i| matches!(i, Item::Stroke(_, s) if !gone.contains(s)));
     }
     for item in &selection {
       if let Item::Stroke(b, _) = *item {
@@ -1854,7 +1875,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     for item in selection {
       match item {
         Item::Block(b) => {
-          if self.carried(&moving, b) {
+          if self.carrier(&moving, b).is_some() {
             continue;
           }
           let Some(cur) = self.placed(b) else { continue };
@@ -1868,7 +1889,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           });
         }
         Item::Stroke(b, s) => {
-          if self.carried(&moving, b) {
+          if self.carrier(&moving, b).is_some() {
             continue;
           }
           let Some((anchor, cur)) = self.stroke_of(b, s) else {

@@ -1,4 +1,5 @@
-//! Ink moved onto a picture or PDF page above its layer goes on top of it (M18-5).
+//! Ink moved onto a picture or PDF page above its layer goes on top of it (M18-5), and so does a selection with
+//! pictures, text or PDF pages (M18-6).
 
 mod common;
 
@@ -224,23 +225,6 @@ fn a_selection_goes_on_top_as_a_whole_and_stays_there() {
   drag(&mut ed, &[1, 2], 100.0, 90.0);
   assert_eq!(order(&ed), [None, Some(vec![0, 3]), Some(vec![1, 2])]);
   check_reopened(&ed);
-}
-
-/// Ink selected together with a picture stays in its layer: only a selection of ink alone is lifted (M18-6).
-#[test]
-fn ink_that_moves_with_a_picture_stays_in_its_layer() {
-  let mut ed = editor();
-  ed.add_stroke(stroke(0, 10.0, 10.0)).unwrap();
-  let p = picture(&mut ed, 100.0, 0.0);
-  picture(&mut ed, 400.0, 0.0);
-  let both = [items(&ed), vec![Item::Block(p)]].concat();
-  ed.select(both.clone());
-  ed.move_selection(100.0, 0.0).unwrap();
-  assert_eq!(order(&ed), [Some(vec![0]), None, None]);
-  // onto the other picture, which hides both
-  ed.move_selection(300.0, 0.0).unwrap();
-  assert_eq!(order(&ed), [Some(vec![0]), None, None]);
-  assert_eq!(places(&mut ed)[&0], (410.0, 10.0));
 }
 
 /// Ink that a picture hides stays hidden when both are moved a little, or only the ink.
@@ -496,6 +480,580 @@ fn a_stroke_erased_while_it_is_moved_onto_a_picture() {
   }
 }
 
+/// What is drawn, from below: strokes, blocks that are not ink.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Drawn {
+  Ink(usize),
+  Block(BlockId),
+}
+use Drawn::{Block as B, Ink as I};
+
+fn seen(ed: &Ed) -> Vec<Drawn> {
+  let mut out = Vec::new();
+  for b in ed.page().unwrap().blocks {
+    match &b.content {
+      BlockContent::Ink(ink) => out.extend(ink.strokes.iter().map(|s| I(number(s.id)))),
+      _ => out.push(B(b.id)),
+    }
+  }
+  out
+}
+
+fn choose(ed: &mut Ed, what: &[Drawn]) {
+  let mut found: Vec<Item> = what
+    .iter()
+    .filter_map(|d| match d {
+      B(b) => Some(Item::Block(*b)),
+      I(_) => None,
+    })
+    .collect();
+  let ink = items(ed);
+  found.extend(ink.into_iter().filter(|i| what.contains(&I(number(s_of(i))))));
+  assert_eq!(found.len(), what.len());
+  ed.select(found);
+}
+
+fn drag_all(ed: &mut Ed, what: &[Drawn], dx: f32, dy: f32) {
+  choose(ed, what);
+  ed.move_selection(dx, dy).unwrap();
+}
+
+fn put(ed: &mut Ed, content: BlockContent, x: f32, y: f32, size: Size) -> BlockId {
+  let page = ed.page_id().unwrap();
+  let pos = format!("d{:0>4}", ed.page().unwrap().blocks.len());
+  let mut block = Block::new(Point::new(x, y), content);
+  block.size = Some(size);
+  let id = block.id;
+  let ops = vec![Op::CreateBlock { page, pos, block }];
+  ed.store_mut().unwrap().apply(ops, 0).unwrap();
+  ed.open_page(page).unwrap();
+  id
+}
+
+fn text(ed: &mut Ed, x: f32, y: f32) -> BlockId {
+  let words = Paragraph {
+    runs: vec![TextRun::plain("words")],
+    ..Default::default()
+  };
+  let items = vec![TextItem::Paragraph(words)];
+  put(
+    ed,
+    BlockContent::Text(TextContent { items }),
+    x,
+    y,
+    Size::new(60.0, 20.0),
+  )
+}
+
+/// Text with a picture in it: ink drawn there goes above it.
+fn card(ed: &mut Ed, x: f32, y: f32) -> BlockId {
+  let items = vec![TextItem::Image(ImageContent::default())];
+  put(
+    ed,
+    BlockContent::Text(TextContent { items }),
+    x,
+    y,
+    Size::new(60.0, 20.0),
+  )
+}
+
+fn background(ed: &mut Ed, x: f32, y: f32) -> BlockId {
+  let size = Size::new(200.0, 200.0);
+  let image = ImageContent {
+    size: Some(size),
+    background: true,
+    ..Default::default()
+  };
+  put(ed, BlockContent::Image(image), x, y, size)
+}
+
+fn pdf_page(ed: &mut Ed, x: f32, y: f32) -> BlockId {
+  let options = PdfInsert {
+    pages: Some(0..1),
+    ..Default::default()
+  };
+  ed.insert_pdf(&testpdf::lecture_v1(), Point::new(x, y), options)
+    .unwrap();
+  ed.clear_selection();
+  let blocks = ed.page().unwrap().blocks;
+  let page = blocks
+    .iter()
+    .rev()
+    .find(|b| matches!(b.content, BlockContent::PdfPage(_)));
+  page.unwrap().id
+}
+
+fn block_at(ed: &Ed, id: BlockId) -> (f32, f32) {
+  let p = ed.block(id).unwrap().position;
+  (p.x, p.y)
+}
+
+/// There and back twice, in one step.
+fn check_undo(ed: &mut Ed, before: &[Drawn], at: &HashMap<usize, (f32, f32)>) {
+  let (there, there_at) = (seen(ed), places(ed));
+  for _ in 0..2 {
+    assert!(ed.undo().unwrap());
+    assert_eq!((&seen(ed)[..], &places(ed)), (before, at), "undone");
+    check_reopened(ed);
+    assert!(ed.redo().unwrap());
+    assert_eq!((seen(ed), places(ed)), (there.clone(), there_at.clone()), "again");
+    check_reopened(ed);
+  }
+}
+
+/// A picture with ink on it and below it, and a text box with ink, dropped where a later picture hides them.
+#[test]
+fn a_selection_with_pictures_and_text_goes_on_top_in_its_order() {
+  let mut ed = editor();
+  // half of it is below the picture
+  ed.add_stroke(stroke(0, 90.0, 20.0)).unwrap();
+  let p = picture(&mut ed, 100.0, 0.0);
+  ed.add_stroke(stroke(2, 120.0, 30.0)).unwrap();
+  let t = card(&mut ed, 120.0, 50.0);
+  ed.add_stroke(stroke(3, 130.0, 60.0)).unwrap();
+  ed.add_stroke(stroke(5, 10.0, 300.0)).unwrap();
+  let q = picture(&mut ed, 100.0, 400.0);
+  ed.add_stroke(stroke(6, 150.0, 420.0)).unwrap();
+  let before = vec![I(0), B(p), I(2), B(t), I(3), I(5), B(q), I(6)];
+  assert_eq!(seen(&ed), before);
+  let at = places(&mut ed);
+
+  let group = [I(0), B(p), I(2), B(t), I(3)];
+  // beside the other picture, and partly on it with what is above it already
+  drag_all(&mut ed, &group, 0.0, 100.0);
+  assert_eq!(seen(&ed), before);
+  ed.undo().unwrap();
+  let steps = ed.undo_len();
+  drag_all(&mut ed, &group, 30.0, 410.0);
+  assert_eq!(seen(&ed), [I(5), B(q), I(6), I(0), B(p), I(2), B(t), I(3)]);
+  assert_eq!(ed.undo_len(), steps + 1);
+  assert_eq!(ed.selection().len(), group.len(), "still selected");
+  assert_eq!(places(&mut ed)[&3], (160.0, 470.0));
+  assert_eq!((block_at(&ed, p), block_at(&ed, t)), ((130.0, 410.0), (150.0, 460.0)));
+  check_undo(&mut ed, &before, &at);
+  assert_eq!((block_at(&ed, p), block_at(&ed, t)), ((130.0, 410.0), (150.0, 460.0)));
+
+  // on top it stays, and what is drawn there is above it
+  let there = seen(&ed);
+  drag_all(&mut ed, &group, 5.0, 5.0);
+  assert_eq!(seen(&ed), there);
+  ed.clear_selection();
+  ed.add_stroke(stroke(9, 200.0, 450.0)).unwrap();
+  assert_eq!(seen(&ed).last(), Some(&I(9)));
+  check_reopened(&ed);
+}
+
+/// Without ink, and each kind of block alone.
+#[test]
+fn a_block_alone_goes_above_a_picture_that_would_hide_it() {
+  for kind in 0..4 {
+    let mut ed = editor();
+    let b = match kind {
+      0 => picture(&mut ed, 0.0, 0.0),
+      1 => text(&mut ed, 0.0, 0.0),
+      2 => pdf_page(&mut ed, 0.0, 0.0),
+      _ => put(
+        &mut ed,
+        BlockContent::File(FileContent {
+          file_name: "a.zip".into(),
+          asset: None,
+        }),
+        0.0,
+        0.0,
+        Size::new(60.0, 20.0),
+      ),
+    };
+    let q = picture(&mut ed, 1000.0, 0.0);
+    drag_all(&mut ed, &[B(b)], 300.0, 0.0);
+    assert_eq!(seen(&ed), [B(b), B(q)], "kind {kind}, beside it");
+    drag_all(&mut ed, &[B(b)], 720.0, 10.0);
+    assert_eq!(seen(&ed), [B(q), B(b)], "kind {kind}");
+    assert_eq!(block_at(&ed, b), (1020.0, 10.0));
+    check_undo(&mut ed, &[B(b), B(q)], &HashMap::new());
+    // a picture dropped on it covers it: nothing hides that picture
+    drag_all(&mut ed, &[B(q)], 5.0, 0.0);
+    assert_eq!(seen(&ed).len(), 2);
+  }
+}
+
+/// The ink of a PDF page goes with it, though it is not selected, also what lies beyond its edge.
+#[test]
+fn a_pdf_page_takes_its_ink_on_top() {
+  let mut ed = editor();
+  let p = pdf_page(&mut ed, 0.0, 0.0);
+  for i in 0..3 {
+    ed.add_stroke(stroke(i, 20.0, 20.0 + 10.0 * i as f32)).unwrap();
+  }
+  // begins on the page and leaves it: that part is what the picture would hide
+  let edge = rect_of(&mut ed, B(p)).right();
+  ed.add_stroke(stroke(3, edge - 5.0, 50.0)).unwrap();
+  let q = picture(&mut ed, 1000.0, 0.0);
+  ed.add_stroke(stroke(4, 1010.0, 10.0)).unwrap();
+  let before = vec![B(p), I(0), I(1), I(2), I(3), B(q), I(4)];
+  assert_eq!(seen(&ed), before);
+  let at = places(&mut ed);
+  // only the stroke at the edge reaches the picture
+  drag_all(&mut ed, &[B(p)], 990.0 - edge, 0.0);
+  let raised = [B(q), I(4), B(p), I(0), I(1), I(2), I(3)];
+  assert_eq!(seen(&ed), raised);
+  assert_eq!(places(&mut ed)[&0], (at[&0].0 + (990.0 - edge).round(), 20.0));
+  check_undo(&mut ed, &before, &at);
+  // with some of its ink selected, too: once each, and moved once
+  ed.undo().unwrap();
+  drag_all(&mut ed, &[B(p), I(1)], 900.0, 0.0);
+  assert_eq!(seen(&ed), raised);
+  assert_eq!(places(&mut ed)[&1], (920.0, 30.0));
+  // new ink of the page goes above it
+  ed.clear_selection();
+  ed.add_stroke(stroke(7, 1050.0, 100.0)).unwrap();
+  assert_eq!(seen(&ed).last(), Some(&I(7)));
+  let page = ed.page().unwrap();
+  assert!(page.blocks.last().unwrap().anchor.is_some());
+  check_reopened(&ed);
+}
+
+/// Two blocks show one PDF page. An anchor to the page means the lower one: its ink stays with it when it goes above
+/// the other.
+#[test]
+fn ink_stays_on_its_copy_of_a_pdf_page() {
+  let mut ed = editor();
+  let p = pdf_page(&mut ed, 0.0, 0.0);
+  ed.add_stroke(stroke(0, 20.0, 20.0)).unwrap();
+  let copy = ed.block(p).unwrap();
+  let size = copy.size.unwrap_or(Size::new(100.0, 100.0));
+  let second = put(&mut ed, copy.content, 2000.0, 0.0, size);
+  ed.add_stroke(stroke(1, 2020.0, 20.0)).unwrap();
+  let (before, at) = (seen(&ed), places(&mut ed));
+  assert_eq!(before, [B(p), I(0), B(second), I(1)]);
+  drag_all(&mut ed, &[B(p)], 1990.0, 0.0);
+  assert_eq!(seen(&ed), [B(second), I(1), B(p), I(0)]);
+  assert_eq!(
+    places(&mut ed),
+    HashMap::from([(0, (2010.0, 20.0)), (1, (2020.0, 20.0))])
+  );
+  check_undo(&mut ed, &before, &at);
+  drag_all(&mut ed, &[B(p)], 0.0, 9.0);
+  assert_eq!(
+    places(&mut ed),
+    HashMap::from([(0, (2010.0, 29.0)), (1, (2020.0, 20.0))])
+  );
+}
+
+/// A picture in the background never comes up, what is on it does, and what it hides stays below it.
+#[test]
+fn a_background_picture_stays_in_its_place() {
+  let mut ed = editor();
+  ed.add_stroke(stroke(0, 50.0, 50.0)).unwrap();
+  let p = background(&mut ed, 0.0, 0.0);
+  ed.add_stroke(stroke(1, 20.0, 20.0)).unwrap();
+  let q = picture(&mut ed, 400.0, 0.0);
+  drag_all(&mut ed, &[B(p)], 400.0, 0.0);
+  assert_eq!(seen(&ed), [I(0), B(p), I(1), B(q)]);
+  assert_eq!(block_at(&ed, p), (400.0, 0.0));
+  ed.undo().unwrap();
+  let (before, at) = (seen(&ed), places(&mut ed));
+  drag_all(&mut ed, &[I(0), B(p), I(1)], 400.0, 0.0);
+  assert_eq!(seen(&ed), [I(0), B(p), B(q), I(1)]);
+  assert_eq!(block_at(&ed, p), (400.0, 0.0));
+  assert_eq!(places(&mut ed)[&0], (450.0, 50.0));
+  check_undo(&mut ed, &before, &at);
+}
+
+/// What a picture that stays hides completely was not in sight: it stays below, unless that is below something it lay
+/// on. What a selected picture hides goes along and stays hidden.
+#[test]
+fn hidden_parts_of_a_selection() {
+  let mut ed = editor();
+  let t = text(&mut ed, 120.0, 120.0);
+  ed.add_stroke(stroke(0, 150.0, 150.0)).unwrap();
+  let p = picture(&mut ed, 100.0, 100.0);
+  let near = picture(&mut ed, 310.0, 100.0);
+  let q = picture(&mut ed, 100.0, 600.0);
+  let before = vec![B(t), I(0), B(p), B(near), B(q)];
+  // `p` hides the text and the ink
+  drag_all(&mut ed, &[B(t), I(0), B(near)], 0.0, 510.0);
+  assert_eq!(seen(&ed), before, "beside it, and what is hidden does not count");
+  ed.undo().unwrap();
+  drag_all(&mut ed, &[B(t), I(0), B(near)], -100.0, 510.0);
+  assert_eq!(seen(&ed), [B(t), I(0), B(p), B(q), B(near)]);
+  ed.undo().unwrap();
+  drag_all(&mut ed, &[B(t), I(0), B(p)], 0.0, 510.0);
+  assert_eq!(seen(&ed), [B(near), B(q), B(t), I(0), B(p)]);
+  ed.undo().unwrap();
+  assert_eq!(seen(&ed), before);
+
+  // on a picture that is in sight beside the one that hides the ink: it stays on it
+  let mut ed = editor();
+  let p = picture(&mut ed, 0.0, 0.0);
+  ed.add_stroke(stroke(0, 150.0, 150.0)).unwrap();
+  let over = picture(&mut ed, 100.0, 100.0);
+  let q = picture(&mut ed, 0.0, 600.0);
+  drag_all(&mut ed, &[B(p), I(0)], 0.0, 600.0);
+  assert_eq!(seen(&ed), [B(over), B(q), B(p), I(0)]);
+}
+
+/// Dragged onto a picture again and again, with undo and redo or without: no layers pile up and keys stay short.
+#[test]
+fn raising_again_and_again() {
+  let mut ed = editor();
+  ed.add_stroke(stroke(0, 10.0, 10.0)).unwrap();
+  let p = picture(&mut ed, 0.0, 0.0);
+  ed.add_stroke(stroke(1, 20.0, 20.0)).unwrap();
+  let t = card(&mut ed, 30.0, 30.0);
+  ed.add_stroke(stroke(2, 35.0, 35.0)).unwrap();
+  let q = picture(&mut ed, 0.0, 400.0);
+  let group = [I(0), B(p), I(1), B(t), I(2)];
+  let before = seen(&ed);
+  let mut blocks = Vec::new();
+  for _ in 0..10 {
+    drag_all(&mut ed, &group, 0.0, 380.0);
+    assert_eq!(seen(&ed), [B(q), I(0), B(p), I(1), B(t), I(2)]);
+    blocks.push(ed.page().unwrap().blocks.len());
+    ed.undo().unwrap();
+    assert_eq!(seen(&ed), before);
+  }
+  assert_eq!(blocks[0], blocks[9]);
+  drag_all(&mut ed, &group, 0.0, 380.0);
+  for round in 0..40 {
+    // by turns the picture and the group
+    drag_all(&mut ed, &[B(q)], 0.0, 1.0);
+    assert_eq!(seen(&ed), [I(0), B(p), I(1), B(t), I(2), B(q)], "round {round}");
+    drag_all(&mut ed, &group, 0.0, 1.0);
+    assert_eq!(seen(&ed), [B(q), I(0), B(p), I(1), B(t), I(2)], "round {round}");
+  }
+  let store = ed.store().unwrap();
+  let page = store.page_data(ed.page_id().unwrap()).unwrap();
+  let longest = page.blocks.values().map(|b| b.pos.len()).max().unwrap();
+  assert!(longest <= 48, "{longest}");
+  check_reopened(&ed);
+}
+
+/// Two devices raise things that they share in part, or one moves them beside the picture: both end up with the same,
+/// each stroke once, and what lay above another thing still does.
+#[test]
+fn two_devices_raise_the_same_things() {
+  for later in [0, 1] {
+    for (n, other) in [
+      vec![0, 1, 2, 3, 4],
+      vec![1, 2, 3],
+      vec![2, 3],
+      vec![3],
+      vec![0, 4],
+      vec![1],
+      vec![4],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+      for (dx, dy) in [(5.0, 400.0), (300.0, 0.0)] {
+        for mine in [vec![0, 1, 2, 3, 4], vec![0, 1, 2], vec![0, 1]] {
+          let mut all = devices(2);
+          let [a, b] = &mut all[..] else { panic!() };
+          // partly below the picture
+          a.add_stroke(stroke(0, -10.0, 10.0)).unwrap();
+          let p = picture(a, 0.0, 0.0);
+          a.add_stroke(stroke(2, 30.0, 30.0)).unwrap();
+          let t = card(a, 25.0, 25.0);
+          a.add_stroke(stroke(4, 35.0, 35.0)).unwrap();
+          let q = picture(a, 0.0, 400.0);
+          sync(a, b);
+          let start = (seen(a), places(a));
+          get_ahead(if later == 0 { a } else { b });
+          let group = [I(0), B(p), I(2), B(t), I(4)];
+          let pick = |of: &[usize]| of.iter().map(|i| group[*i]).collect::<Vec<_>>();
+          drag_all(a, &pick(&mine), 0.0, 380.0);
+          drag_all(b, &pick(&other), dx, dy);
+          let what = format!("later {later}, other {n}, by {dx} {dy}, mine {mine:?}");
+          sync(a, b);
+          sync(b, a);
+          let there = seen(a);
+          assert_eq!((&there, places(a)), (&seen(b), places(b)), "{what}");
+          check_reopened(a);
+          assert_eq!(places(a).len(), 3, "{what}");
+          let place = |d: Drawn| there.iter().position(|x| *x == d).unwrap();
+          let both: Vec<_> = pick(&mine).into_iter().filter(|d| pick(&other).contains(d)).collect();
+          assert!(both.is_sorted_by_key(|d| place(*d)), "{what}: {there:?}");
+          if dy > 0.0 {
+            let up = group
+              .iter()
+              .filter(|d| pick(&mine).contains(d) || pick(&other).contains(d));
+            let up: Vec<_> = up.copied().collect();
+            assert!(up.iter().all(|d| place(*d) > place(B(q))), "{what}: {there:?}");
+          }
+          // both take it back
+          a.undo().unwrap();
+          b.undo().unwrap();
+          sync(a, b);
+          sync(b, a);
+          assert_eq!((seen(a), places(a)), (seen(b), places(b)), "{what}");
+          assert_eq!(places(a).len(), start.1.len(), "{what}");
+          check_reopened(b);
+        }
+      }
+    }
+  }
+}
+
+/// One device puts a PDF page on a picture while another one writes on the page for the first time.
+#[test]
+fn ink_drawn_meanwhile_is_on_the_raised_page() {
+  for later in [0, 1] {
+    let mut all = devices(2);
+    let [a, b] = &mut all[..] else { panic!() };
+    let p = pdf_page(a, 0.0, 0.0);
+    let q = picture(a, 1000.0, 0.0);
+    sync(a, b);
+    get_ahead(if later == 0 { a } else { b });
+    drag_all(a, &[B(p)], 900.0, 0.0);
+    b.add_stroke(stroke(0, 20.0, 20.0)).unwrap();
+    sync(a, b);
+    sync(b, a);
+    assert_eq!(seen(a), [B(q), B(p), I(0)]);
+    assert_eq!(seen(b), seen(a));
+    assert_eq!(places(a)[&0], (920.0, 20.0));
+    a.undo().unwrap();
+    assert_eq!(places(a)[&0], (20.0, 20.0));
+    check_reopened(a);
+  }
+}
+
+/// Undo puts a page back below although another device wrote on it since.
+#[test]
+fn undo_takes_a_page_down_with_ink_that_came_since() {
+  let mut all = devices(2);
+  let [a, b] = &mut all[..] else { panic!() };
+  let p = pdf_page(a, 0.0, 0.0);
+  a.add_stroke(stroke(0, 20.0, 20.0)).unwrap();
+  let q = picture(a, 1000.0, 0.0);
+  sync(a, b);
+  drag_all(a, &[B(p)], 900.0, 0.0);
+  b.add_stroke(stroke(1, 20.0, 40.0)).unwrap();
+  sync(b, a);
+  assert_eq!(seen(a), [B(q), B(p), I(0), I(1)]);
+  a.undo().unwrap();
+  assert_eq!(seen(a), [B(p), I(0), I(1), B(q)]);
+  a.redo().unwrap();
+  assert_eq!(seen(a), [B(q), B(p), I(0), I(1)]);
+}
+
+/// Random pages and drags: what is selected and what is not keep their order, each among itself; either no order
+/// changes at all or what went is on top; and nothing that was in sight ends up below a picture that stays.
+#[test]
+fn random_selections_keep_their_order() {
+  let rounds: u64 = std::env::var("OXNOTE_RAISED").map_or(200, |n| n.parse().unwrap());
+  let found = std::thread::scope(|s| {
+    let runs = [0, 1, 2, 3].map(|t| {
+      s.spawn(move || {
+        let runs = (t..rounds).step_by(4).map(random_drags);
+        runs.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+      })
+    });
+    runs.map(|r| r.join().unwrap())
+  });
+  let (raised, kept) = found.into_iter().fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+  assert!(raised * 8 > rounds && kept * 8 > rounds, "{raised} raised, {kept} kept");
+}
+
+/// How many drags changed the order, and how many did not.
+fn random_drags(seed: u64) -> (u64, u64) {
+  let (mut raised, mut kept) = (0, 0);
+  let mut rng = Rng(seed * 77 + 3);
+  let mut ed = editor();
+  let mut strokes = 0;
+  for _ in 0..4 + rng.below(12) {
+    let (x, y) = (rng.below(500) as f32, rng.below(500) as f32);
+    match rng.below(8) {
+      0..=3 => {
+        ed.add_stroke(stroke(strokes, x, y)).unwrap();
+        strokes += 1;
+      }
+      4 | 5 => drop(picture(&mut ed, x, y)),
+      6 => drop(text(&mut ed, x, y)),
+      _ if rng.below(3) == 0 => drop(pdf_page(&mut ed, x, y)),
+      _ => drop(background(&mut ed, x, y)),
+    }
+  }
+  for step in 0..6 {
+    let before = seen(&ed);
+    let chosen: Vec<_> = before.iter().copied().filter(|_| rng.below(3) == 0).collect();
+    let blocks = chosen.iter().filter(|d| matches!(d, B(_)));
+    if blocks.count() == 0 {
+      continue;
+    }
+    let was: HashMap<Drawn, Rect> = before.iter().map(|d| (*d, rect_of(&mut ed, *d))).collect();
+    let at = places(&mut ed);
+    let (dx, dy) = (rng.below(400) as f32 - 200.0, rng.below(400) as f32 - 200.0);
+    if (dx, dy) == (0.0, 0.0) {
+      // a drop where it was moves nothing (`pointer_up`)
+      continue;
+    }
+    drag_all(&mut ed, &chosen, dx, dy);
+    let after = seen(&ed);
+    let what = format!("seed {seed}, step {step}: {chosen:?}\n{before:?}\n{after:?}");
+    // moves as one, and so does what is anchored to it
+    let now: HashMap<Drawn, Rect> = after.iter().map(|d| (*d, rect_of(&mut ed, *d))).collect();
+    let moves = |d: &Drawn| was[d].origin != now[d].origin;
+    assert!(chosen.iter().all(&moves), "{what}");
+    let page = ed.page().unwrap();
+    let hides = |d: &Drawn| match d {
+      I(_) => false,
+      B(b) => page
+        .blocks
+        .iter()
+        .any(|x| x.id == *b && matches!(x.content, BlockContent::Image(_) | BlockContent::PdfPage(_))),
+    };
+    let in_background = |d: &Drawn| match d {
+      I(_) => false,
+      B(b) => page
+        .blocks
+        .iter()
+        .any(|x| x.id == *b && matches!(&x.content, BlockContent::Image(i) if i.background)),
+    };
+    let over = |order: &[Drawn], d: &Drawn| -> Vec<Drawn> {
+      let above = order.iter().skip_while(|x| *x != d).skip(1);
+      above.filter(|x| hides(x)).copied().collect()
+    };
+    let hidden = |d: &Drawn| over(&before, d).iter().any(|h| within(&was[h], &was[d]));
+    let same = |f: &dyn Fn(&Drawn) -> bool| {
+      let keep = |all: &[Drawn]| all.iter().filter(|d| f(d)).copied().collect::<Vec<_>>();
+      assert_eq!(keep(&before), keep(&after), "{what}");
+    };
+    same(&|d| !moves(d));
+    same(&|d| moves(d) && !hidden(d) && !in_background(d));
+    for d in after.iter().filter(|d| moves(d) && !hidden(d) && !in_background(d)) {
+      let covers = over(&after, d).into_iter().filter(|h| !moves(h));
+      assert!(!covers.into_iter().any(|h| meet(&now[&h], &now[d])), "{d:?} {what}");
+    }
+    if after == before {
+      kept += 1;
+    } else {
+      raised += 1;
+      let went = after.iter().rposition(|d| !moves(d)).map_or(0, |i| i + 1);
+      let top = &after[went..];
+      let sight = after.iter().filter(|d| moves(d) && !hidden(d) && !in_background(d));
+      assert!(sight.into_iter().all(|d| top.contains(d)), "{what}");
+    }
+    check_undo(&mut ed, &before, &at);
+  }
+  (raised, kept)
+}
+
+fn rect_of(ed: &mut Ed, d: Drawn) -> Rect {
+  choose(ed, &[d]);
+  let r = ed.selection_bounds().unwrap().unwrap();
+  ed.clear_selection();
+  r
+}
+
+fn within(outer: &Rect, r: &Rect) -> bool {
+  let (o, i) = (outer.origin, r.origin);
+  o.x <= i.x && o.y <= i.y && outer.right() >= r.right() && outer.bottom() >= r.bottom()
+}
+
+fn meet(a: &Rect, b: &Rect) -> bool {
+  a.origin.x <= b.right() && b.origin.x <= a.right() && a.origin.y <= b.bottom() && b.origin.y <= a.bottom()
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -599,7 +1157,16 @@ fn random_history(seed: u64) {
       3..=6 => {
         let found = items(&all[i]);
         let (at, n) = (rng.below(found.len()), 1 + rng.below(5));
-        all[i].select(found.into_iter().skip(at).take(n).collect());
+        let mut chosen: Vec<_> = found.into_iter().skip(at).take(n).collect();
+        // with some pictures and PDF pages
+        if rng.below(2) == 0 {
+          let blocks = seen(&all[i]).into_iter();
+          chosen.extend(blocks.filter_map(|d| match d {
+            B(b) if rng.below(2) == 0 => Some(Item::Block(b)),
+            _ => None,
+          }));
+        }
+        all[i].select(chosen);
         let (dx, dy) = (rng.below(600) as f32 - 300.0, rng.below(600) as f32 - 300.0);
         all[i].move_selection(dx, dy).unwrap();
         "move"

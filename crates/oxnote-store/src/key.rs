@@ -196,6 +196,23 @@ pub fn key_between(a: Option<&str>, b: Option<&str>) -> Result<String, KeyError>
   }
 }
 
+/// A key after `base` for something that has `key` now. Keys made from one `base` are in the order of what they are made
+/// from, also when two devices make them, and all come before what [`key_between`] puts after `base`.
+pub fn key_above(base: &str, key: &str) -> Result<String, KeyError> {
+  split(base)?;
+  let (int, frac) = split(key)?;
+  // a digit follows a one, the end is less than that: a key that begins like another one stays before it
+  let digits = frac.chars().flat_map(|c| ['1', c]);
+  Ok(
+    base
+      .chars()
+      .chain(int.chars())
+      .chain(digits)
+      .chain(['0', '1'])
+      .collect(),
+  )
+}
+
 /// `n` ascending keys strictly between `a` and `b`, spread evenly so that a bulk insert stays short.
 pub fn keys_between(a: Option<&str>, b: Option<&str>, n: usize) -> Result<Vec<String>, KeyError> {
   let mut out = Vec::with_capacity(n);
@@ -434,5 +451,21 @@ mod tests {
       let _ = keys_between(Some(a), None, 5);
       let _ = keys_between(None, Some(a), 5);
     }
+  }
+
+  #[test]
+  fn keys_above_a_base_keep_their_order() {
+    let mut keys = keys_between(Some("a0"), Some("a1"), 300).unwrap();
+    keys.extend(["Zz", "a0", "a1", "a1V", "a101", "a1001", "a1V01", "az", "b00", "b00V"].map(String::from));
+    keys.sort();
+    keys.dedup();
+    for base in ["Zz", "a3", "a3V", "azz", "b0zV"] {
+      let next = between(Some(base), None);
+      let above: Vec<String> = keys.iter().map(|k| key_above(base, k).unwrap()).collect();
+      assert!(above.iter().all(|k| is_valid(k)), "{base}");
+      assert!(above.windows(2).all(|w| w[0] < w[1]), "{base}");
+      assert!(base < above[0].as_str() && *above.last().unwrap() < next, "{base}");
+    }
+    assert!(key_above("a0", "").is_err() && key_above("a00", "a0").is_err());
   }
 }

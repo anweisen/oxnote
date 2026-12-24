@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use oxnote_core::{Anchor, Block, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Stroke, StrokeId, TextItem};
+use oxnote_core::{
+  Anchor, Block, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId, TextItem,
+};
 
 /// A block with its order key, as the store keeps it.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,6 +33,9 @@ pub enum Change {
   },
   /// A [`Change::Block`] of nothing but text, as the history keeps it (see [`compact`]).
   Text(TextEdit),
+  /// A [`Change::Block`] that only puts an ink block elsewhere, as the history keeps it: it holds no strokes, and undo
+  /// does not mind if some came or went.
+  Place(Move),
   Stroke {
     block: BlockId,
     id: StrokeId,
@@ -50,6 +55,56 @@ pub enum Change {
     from: Option<PdfDocument>,
     to: Option<PdfDocument>,
   },
+}
+
+/// Where an ink block goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Move {
+  pub id: BlockId,
+  pub page: PageId,
+  from: Place,
+  to: Place,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+  pos: String,
+  position: Point,
+  anchor: Option<Anchor>,
+}
+
+impl Place {
+  fn of(p: &Placed) -> Self {
+    Self {
+      pos: p.pos.clone(),
+      position: p.block.position,
+      anchor: p.block.anchor,
+    }
+  }
+}
+
+impl Move {
+  /// `None` if it is no ink or more than its place changed.
+  fn new(id: BlockId, page: PageId, from: &Placed, to: &Placed) -> Option<Self> {
+    let ink = matches!(from.block.content, BlockContent::Ink(_));
+    let same = from.block.size == to.block.size && from.block.id == to.block.id;
+    (ink && same && from.block.content == to.block.content).then(|| Self {
+      id,
+      page,
+      from: Place::of(from),
+      to: Place::of(to),
+    })
+  }
+
+  /// `block` with this done to it; `None` if it is elsewhere now.
+  pub fn on(&self, block: &Placed) -> Option<Placed> {
+    (Place::of(block) == self.from).then(|| {
+      let mut done = block.clone();
+      done.pos.clone_from(&self.to.pos);
+      (done.block.position, done.block.anchor) = (self.to.position, self.to.anchor);
+      done
+    })
+  }
 }
 
 /// The items that an edit of a text block replaced, so that the history does not hold all of a long text twice per step.
@@ -123,7 +178,8 @@ impl TextEdit {
   }
 }
 
-/// Makes a step small enough to be kept: the history can hold hundreds that edit the same long text.
+/// Makes a step small enough to be kept: the history can hold hundreds that edit the same long text or move a page with
+/// all its ink.
 pub fn compact(step: &mut [Change]) {
   let long = |p: &Placed| matches!(&p.block.content, BlockContent::Text(t) if t.items.len() >= LONG_TEXT);
   for c in step {
@@ -133,10 +189,14 @@ pub fn compact(step: &mut [Change]) {
       from: Some(from),
       to: Some(to),
     } = c
-      && (long(from) || long(to))
-      && let Some(edit) = TextEdit::new(*id, *page, from, to)
     {
-      *c = Change::Text(edit);
+      if let Some(place) = Move::new(*id, *page, from, to) {
+        *c = Change::Place(place);
+      } else if (long(from) || long(to))
+        && let Some(edit) = TextEdit::new(*id, *page, from, to)
+      {
+        *c = Change::Text(edit);
+      }
     }
   }
 }
@@ -154,6 +214,11 @@ impl Change {
         from: edit.to,
         to: edit.from,
         ..edit
+      }),
+      Change::Place(place) => Change::Place(Move {
+        from: place.to,
+        to: place.from,
+        ..place
       }),
       Change::Stroke {
         block,
@@ -203,6 +268,14 @@ impl Change {
         }
       }
       Change::Text(edit) => fix(&mut edit.id),
+      Change::Place(place) => {
+        fix(&mut place.id);
+        for p in [&mut place.from, &mut place.to] {
+          if let Some(Anchor::Block { block }) = &mut p.anchor {
+            fix(block);
+          }
+        }
+      }
       Change::Stroke { block, .. } => fix(block),
       Change::Move { from, to } => {
         fix(&mut from.block);

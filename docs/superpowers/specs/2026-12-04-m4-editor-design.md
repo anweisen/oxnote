@@ -114,13 +114,29 @@ reports.
   anchor only matters for strokes the layer never had.
 - Moved ink that a picture, PDF page or text box with a picture above its layer would hide goes above it, like ink drawn
   there (M18-5, `editor/lift.rs`). If that is so for one selected stroke, all of them go, in the order they are drawn
-  in: it looks as it did while dragged. Two exceptions. Ink that lay completely below one picture before the drop stays
-  in its layer, whatever the rest of the selection does: nobody saw it there. And a selection that also holds pictures,
-  text boxes, PDF pages or files stays in its layers as a whole, so that the group keeps its order (M18-6). The ink goes
+  in: it looks as it did while dragged. Ink that lay completely below one picture before the drop stays
+  in its layer, whatever the rest of the selection does: nobody saw it there. The ink goes
   to the topmost layer with the same anchor if that is above all of it and not hidden there, else to an empty layer on
   top of the page, else to a new one; with several anchors, one for each run of strokes with the same one. Otherwise
   strokes stay in their layers, also when they leave a picture. The anchor stays: loose ink dropped on a PDF page stays
   loose.
+- A selection that also holds pictures, text boxes, PDF pages or files goes above everything on the page, as a whole
+  and in its order, if one of those pictures would hide a visible part of it where it is dropped (M18-6,
+  `editor/raise.rs`); otherwise nothing changes its order. One undo step.
+  - What is anchored to a selected block goes with it, selected or not: the annotations of a PDF page stay on it. Two
+    blocks can show the same PDF page, and ink anchored to that page is on the lower one: if that one goes above the
+    other, its ink is anchored to the block instead.
+  - What a selected picture hides goes along and stays hidden below it. What a picture that is not selected hides
+    completely stays in its place in the order, ink or not, unless it lies on something that goes. A text box of which
+    a part shows goes.
+  - Pictures set as background never go up; what lies on them does, what they hide stays below. Files and text boxes
+    without a picture hide nothing, so nothing goes up because of them.
+  - Blocks get a new `pos`; the selected strokes of an ink layer go into other layers (`move_strokes`), one for each run
+    between two blocks of the selection. An ink block that goes as a whole keeps its strokes and its id.
+  - Limit: if another device adds the first ink layer of such a doubly shown PDF page while its lower block goes up, that
+    layer is on the other block afterwards.
+- The canvas shows a new order of known blocks at once; if ink drawn as one has to be split for it, the page is prepared
+  in the next pause (M10-21).
 - The ink layer is one block at (0, 0) on top of the page, created with the first stroke. Undo never deletes an ink
   layer that was made for a stroke, a drop or a PDF page, it leaves it empty: another device may have moved other ink
   into it (M18-5). Such layers are used again. The eraser end of a pen erases with any tool; one gesture is one undo step;

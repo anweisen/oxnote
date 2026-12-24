@@ -157,6 +157,8 @@ pub struct Scene {
   pub page: Option<PageId>,
   /// The header and the blocks in drawing order, with what each has in the lists below.
   pub parts: Vec<Part>,
+  /// Blocks below their place until the page asked for is there: ink around it is drawn at once.
+  pub low: HashSet<BlockId>,
   /// Ink per level of detail ([`crate::detail`]): level 0 is full detail; coarser levels hold the same strokes in the
   /// same order, simplified. It carries its stroke links ([`crate::owners::link_strokes`]).
   /// On a tiled page level 0 holds no ink (it is in `ink`). Taken by the renderer once the page is shown.

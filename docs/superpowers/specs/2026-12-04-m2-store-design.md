@@ -185,7 +185,11 @@ Effect (release, Linux x86_64 dev machine): the ink-heavy 540 MB section went fr
 ### Operations
 
 Ordering of siblings uses fractional index strings (`pos`, compared bytewise, ties by id): an insert between two
-siblings gets a key between theirs, so concurrent inserts never renumber anything.
+siblings gets a key between theirs, so concurrent inserts never renumber anything. Blocks that go on top of a page
+together get keys made from their old ones (`key_above`, M18-6): they keep their order, two devices that raise the same
+blocks agree on it, and what another device put on top of the same page meanwhile stays above them. Such a key
+grows each time; above 48 characters the blocks get short new ones. A move writes `position` and `pos` together, so the
+later of two moves decides both, and nothing ends up at the place of one and in the order of the other.
 
 | Op | Effect |
 |---|---|

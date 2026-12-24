@@ -44,14 +44,19 @@ impl PageContext for Context<'_> {
 
 impl<S: Storage, C: Storage> Editor<S, C> {
   /// Each of `ids` once, as [`Editor::page`] has it now (with unwritten text); `None` if it is not shown. Ink is
-  /// shared, not copied: drop it before the next edit.
+  /// shared, not copied: drop it before the next edit. From below, so that each goes right on one that is in its place
+  /// already.
   pub fn shown_blocks(&mut self, ids: &[BlockId]) -> Vec<(BlockId, Option<ShownBlock>)> {
     let mut seen = HashSet::new();
     let ids: Vec<_> = ids.iter().copied().filter(|b| seen.insert(*b)).collect();
-    ids.into_iter().map(|b| (b, self.shown_block(b))).collect()
+    let mut blocks: Vec<_> = ids.into_iter().map(|b| (b, self.shown_block(b))).collect();
+    // a new box, not written yet, is above what it lies on
+    blocks.sort_by_key(|(_, b)| b.as_ref().map_or(usize::MAX, |(at, _)| *at));
+    blocks.into_iter().map(|(id, b)| (id, b.map(|(_, b)| b))).collect()
   }
 
-  fn shown_block(&mut self, id: BlockId) -> Option<ShownBlock> {
+  /// With where in the drawing order it is, twice that for one between two.
+  fn shown_block(&mut self, id: BlockId) -> Option<(usize, ShownBlock)> {
     let page = self.page?;
     let origin = self.origin(id).ok()?;
     let at = self.cache.as_ref()?.order.iter().rposition(|b| *b == id);
@@ -71,11 +76,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }),
       (None, None) => None,
     };
-    Some(ShownBlock {
+    let place = at.map_or_else(|| below.map_or(0, |i| 2 * i + 2), |i| 2 * i + 1);
+    let shown = ShownBlock {
       below: below.map(|i| order[i]),
       block,
       origin,
-    })
+    };
+    Some((place, shown))
   }
 
   /// Tells for strokes of `blocks` which one is right below in the block now (`Some(None)`: it is the lowest; `None`: it

@@ -129,6 +129,8 @@ struct Host {
   changed: Vec<BlockId>,
   dragging: bool,
   asked: usize,
+  /// Of those, for blocks: they do not wait for a pause.
+  at_once: usize,
   arrived: usize,
 }
 
@@ -160,6 +162,7 @@ impl Host {
       changed: Vec::new(),
       dragging: false,
       asked: 0,
+      at_once: 0,
       arrived: 0,
     };
     host.background(0);
@@ -208,9 +211,11 @@ impl Host {
     });
     let changes: Vec<_> = changes.collect();
     let context = self.ed.page_context();
-    self.wanted |= self
+    let at_once = self
       .canvas
       .update_blocks(&self.gpu.0, &self.gpu.1, page, &context, &changes);
+    self.at_once += usize::from(at_once);
+    self.wanted |= at_once | self.canvas.take_calm_request();
     let rects = self.canvas.block_rects();
     let rects = blocks
       .iter()
@@ -475,6 +480,17 @@ fn some_strokes(ed: &Ed, r: &mut Rng) -> Vec<Item> {
   layer.into_iter().skip(from).take(1 + r.below(3)).collect()
 }
 
+/// Strokes, by turns with pictures, text and PDF pages.
+fn some_things(ed: &Ed, r: &mut Rng) -> Vec<Item> {
+  let mut out = some_strokes(ed, r);
+  if r.one_in(2) {
+    let blocks = ed.page().expect("page").blocks.into_iter();
+    let blocks = blocks.filter(|b| !matches!(b.content, BlockContent::Ink(_)));
+    out.extend(blocks.filter(|_| r.one_in(2)).map(|b| Item::Block(b.id)));
+  }
+  out
+}
+
 fn random_edit(ed: &mut Ed, r: &mut Rng, at: usize) -> &'static str {
   ed.set_tool(Tool::Lasso).expect("tool");
   match r.below(18) {
@@ -529,7 +545,7 @@ fn random_edit(ed: &mut Ed, r: &mut Rng, at: usize) -> &'static str {
       "delete below"
     }
     15..=16 => {
-      ed.select(some_strokes(ed, r));
+      ed.select(some_things(ed, r));
       ed.move_selection(r.f(-20.0, 20.0), r.f(-20.0, 20.0)).expect("move");
       ed.clear_selection();
       "move"
@@ -572,7 +588,7 @@ fn random_steps(gpu: &Gpu, seed: u64) -> (usize, Vec<String>) {
       }
       2..=3 => {
         host.ed.set_tool(Tool::Lasso).expect("tool");
-        host.ed.select(some_strokes(&host.ed, &mut r));
+        host.ed.select(some_things(&host.ed, &mut r));
         host.apply();
         if let Some(b) = host.ed.selection_bounds().expect("bounds") {
           let from = Point::new(b.origin.x + b.size.width / 2.0, b.origin.y + b.size.height / 2.0);
@@ -650,6 +666,93 @@ fn a_page_looks_new_after_random_edits_in_the_editor() {
 
 /// Seed 40 finds neighbours sorted apart.
 const SEEDS: std::ops::Range<u64> = 32..48;
+
+/// Pictures and text with ink on them and below them, dropped on a later picture and taken back: the page looks right
+/// at once and is not prepared for it. Where ink around an old place is drawn at once by now, a pause puts that right.
+#[test]
+fn a_selection_put_on_top_waits_for_no_page() {
+  let Some(gpu) = gpu() else { return };
+  for threshold in [1, usize::MAX] {
+    let (mut nb, mut assets) = (Notebook::new("t"), MemoryAssetStore::new());
+    let id = assets.put(png(255));
+    let asset = nb.add_asset(id, 0, "image/png".into(), None);
+    let picture = |x, y| {
+      let content = ImageContent {
+        asset: Some(asset),
+        size: Some(Size::new(110.0, 80.0)),
+        ..Default::default()
+      };
+      Block::new(Point::new(x, y), BlockContent::Image(content))
+    };
+    let ink = |n: u8, y: f32| {
+      let line = |i: u8| {
+        let y = y + 14.0 * f32::from(i);
+        let color = Color::rgb(60 * n, 40 * i, 90);
+        Stroke {
+          width: 5.0,
+          tool: if i == 1 { InkTool::Highlighter } else { InkTool::Pen },
+          ..bar(Point::new(5.0, y), Point::new(150.0, y), color)
+        }
+      };
+      layer(Point::ZERO, (0..3).map(line).collect())
+    };
+    let words = Paragraph {
+      runs: vec![TextRun::plain("text on it")],
+      ..Default::default()
+    };
+    let items = vec![TextItem::Paragraph(words)];
+    let text = Block::new(Point::new(40.0, 50.0), BlockContent::Text(TextContent { items }));
+    let mut page = Page::new("");
+    page.blocks = vec![ink(1, 20.0), picture(30.0, 20.0), picture(20.0, 35.0), ink(2, 30.0)];
+    page.blocks.extend([text, ink(3, 45.0)]);
+    page
+      .blocks
+      .extend([picture(60.0, 60.0), picture(200.0, 150.0), ink(4, 200.0)]);
+    let ids: Vec<_> = page.blocks.iter().map(|b| b.id).collect();
+    let mut host = Host::new(&gpu, page, nb, assets, threshold);
+    host.ed.set_tool(Tool::Lasso).expect("tool");
+    let ink: Vec<Item> = strokes(&host.ed).into_iter().take(3).flatten().collect();
+    let some = vec![ink[0], ink[3], Item::Block(ids[1]), Item::Block(ids[2])];
+    let all = [ink, [1, 2, 4].map(|i| Item::Block(ids[i])).to_vec()].concat();
+    let start = shown(&gpu, &mut host.canvas, &host.assets);
+    let two = vec![Item::Block(ids[1]), Item::Block(ids[2])];
+    for (what, items) in [("all", all), ("pictures", two), ("pictures and some ink", some)] {
+      let raise = |host: &mut Host| {
+        host.ed.select(items.clone());
+        host.ed.move_selection(180.0, 120.0).expect("move");
+        host.apply();
+      };
+      raise(&mut host);
+      assert_eq!(host.off(), 0, "{what} dropped");
+      let blocks = host.ed.page().expect("page").blocks;
+      let place = |id: BlockId| blocks.iter().position(|b| b.id == id).expect("block");
+      assert!(place(ids[1]) > place(ids[8]), "{what} on top");
+      host.undo();
+      assert_eq!(host.off(), 0, "{what} taken back");
+      host.ed.redo().expect("redo");
+      host.apply();
+      assert_eq!(host.off(), 0, "{what} dropped again");
+      host.undo();
+      assert!(!host.wanted, "{what}: no page is asked for");
+      // the page is prepared while they are on top
+      host.ed.redo().expect("redo");
+      host.apply();
+      host.wanted = true;
+      host.background(0);
+      assert_eq!(host.off(), 0);
+      host.undo();
+      if what != "all" {
+        assert!(host.wanted, "ink is drawn at once where the picture was");
+      }
+      host.background(0);
+      assert_eq!(host.off(), 0, "{what} taken back, then a pause");
+      assert_eq!(host.at_once, 0, "{what}: a page is prepared at once");
+      host.wanted = true;
+      host.background(0);
+    }
+    assert!(shown(&gpu, &mut host.canvas, &host.assets) == start, "as at the start");
+  }
+}
 
 /// An added stroke above two neighbours stays above both when they come back in one step.
 #[test]

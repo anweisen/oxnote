@@ -674,9 +674,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     for on in pages {
       let data = &read[&on];
       let blocks: Vec<&Block> = data.order().iter().map(|(_, id)| &data.blocks[id].block).collect();
-      let first = first_printouts(&blocks);
       let hidden = self.hidden_of(data);
-      let page_origins = geom::origins(&blocks);
+      let (page_origins, first) = geom::origins(&blocks);
       let mut targets = Vec::new();
       for b in &blocks {
         if let BlockContent::PdfPage(p) = &b.content

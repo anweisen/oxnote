@@ -230,8 +230,8 @@ Status: done (2026-12-24; found in the review of M18-4, 2026-12-22).
 - Dragged ink that a picture, PDF page or text box with a picture above its layer would hide goes on top when it is
   dropped, in one undo step, and looks as it did while dragged, after a rebuild and after a restart. If that is so for
   one selected stroke, all of them go, in the order they are drawn in; otherwise all stay in their layers, also when
-  they leave a picture. Ink that a picture hid before the drop stays below, and so does ink selected together with
-  pictures or text (M18-6). Ink keeps its anchor. Rules: `specs/2026-12-04-m4-editor-design.md`. There is no pasting of ink
+  they leave a picture. Ink that a picture hid before the drop stays below. Ink selected together with pictures or text
+  is M18-6. Ink keeps its anchor. Rules: `specs/2026-12-04-m4-editor-design.md`. There is no pasting of ink
   yet: it would add strokes where drawn ones go.
 - Strokes keep their ids in the new operation `move_strokes`, so two devices that move, erase or bring back the same
   ink end up with each stroke once (40,000 random histories of three devices, `tests/moved_ink.rs`). Rules and limits:
@@ -284,7 +284,23 @@ devices moving the same ink; an export of two overlapping highlighter blocks mea
 
 ### M18-6 A selection with pictures or text dropped on a picture
 
-Status: open (2026-12-24, from the review of M18-5).
+Status: implemented, review open (2026-12-24; from the review of M18-5).
+
+- A selection with pictures, text boxes, PDF pages or files goes above everything on the page, in its order, if a
+  picture, PDF page or text box with a picture above it would hide a visible part of it where it is dropped; else
+  nothing changes its order. One undo step. Annotations go with their PDF page. What a selected picture hides stays
+  hidden below it, what another one hides completely stays in its place, and pictures set as background never go up.
+  Rules: `specs/2026-12-04-m4-editor-design.md`.
+- No new operation and no new format: blocks get a new `pos`, ink of a shared layer moves with `move_strokes`. The new
+  keys are made from the old ones, so two devices that raise some of the same things agree on their order. A move
+  writes position and order together (`specs/2026-12-04-m2-store-design.md`). 20,000 random histories of three devices
+  and 40,000 random pages (`tests/moved_ink.rs`).
+- Drop next to e58039a (`--example move_bench`, fastest of 3 runs, ms, 20,000 strokes in 200 blocks). No order change:
+  200 strokes and 5 pictures 0.85 and 0.83, 2,000 strokes 9.16 and 8.76, a PDF page with 2,000 strokes 0.13 and 0.13.
+  Onto a later picture, where all of it was hidden before: 0.84 and 1.03, 8.41 and 10.43, 0.12 and 0.74. With a block
+  for each stroke a PDF page beside a picture takes 5.96 and 4.21.
+- The canvas shows the new order at once. If ink drawn as one has to be split for it, the page is prepared in the next
+  pause, not on the drop.
 
 Problem: ink that is moved together with a picture, text box, PDF page or file stays in its layer, and so do they. If
 the group is dropped on a picture that lies above it, all of it is hidden below that picture, though it shows on top

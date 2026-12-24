@@ -189,6 +189,8 @@ impl Canvas {
       if old.is_some() {
         return match in_place {
           Some(_) if !moved => Shown::Exactly,
+          // what is to be right below waits for the next pause already
+          None if !moved && now.below.is_some_and(|b| scene.low.contains(&b)) => Shown::Exactly,
           _ => Shown::Roughly,
         };
       }
@@ -234,7 +236,9 @@ impl Canvas {
     if !pictures.iter().all(|(a, _)| known(a)) {
       return Shown::Roughly;
     }
-    if in_place.is_none() && scene.after(now.below).is_none() {
+    // one that goes back between ink that is drawn at once by now lies below that ink until the next pause
+    let between = in_place.is_none() && scene.after(now.below).is_none();
+    if between && old.is_none() {
       return Shown::Roughly;
     }
     let Some(laid) = scene.lay_out(old, now, context, &mut self.fonts) else {
@@ -248,7 +252,7 @@ impl Canvas {
     if let Some(i) = old {
       scene.take_part(i, todo);
     }
-    let at = in_place.or_else(|| scene.after(now.below));
+    let at = in_place.or_else(|| scene.after(now.below).or_else(|| scene.opening_below(now.below)));
     scene.put_part(at.expect("looked for above"), laid, todo);
     // pictures are decoded for the largest size the page shows them at
     let same_side = |a: &AssetId| {
@@ -257,10 +261,20 @@ impl Canvas {
       let info = scene.image_infos.get(a);
       largest.is_none_or(|side| info.is_none_or(|i| i.max_side == self.prep.cap(side)))
     };
-    match changed.iter().all(same_side) {
+    let shown = match changed.iter().all(same_side) {
       true => Shown::Exactly,
       false => Shown::Roughly,
+    };
+    // so does what lies on it
+    if between || now.below.is_some_and(|b| scene.low.contains(&b)) {
+      scene.low.insert(id);
+    } else {
+      scene.low.remove(&id);
     }
+    if between {
+      self.ask_for_page();
+    }
+    shown
   }
 
   /// The bounds of the page again, those of ink that lost strokes at its edge from what is left.
@@ -325,5 +339,11 @@ impl Scene {
     // ink blocks that are gone left theirs behind
     let gone = self.parts[first..].iter().take_while(|p| p.block.is_none()).count();
     (first..=first + gone).find(|at| self.opens(*at))
+  }
+
+  /// The next place under the one right above `below` where a part goes in.
+  fn opening_below(&self, below: Option<BlockId>) -> Option<usize> {
+    let first = below.map_or(Some(0), |b| self.part_of(b))? + 1;
+    (1..=first).rev().find(|at| self.opens(*at))
   }
 }

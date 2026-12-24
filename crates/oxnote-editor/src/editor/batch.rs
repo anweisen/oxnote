@@ -729,6 +729,7 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
     Change::Block { from: Some(p), .. } => block_cost_us(&p.block.content),
     Change::Block { from: None, .. } => 15,
     Change::Text(edit) => text_cost_us(edit.items()),
+    Change::Place(_) => 15,
     Change::Document { from: Some(_), .. } => 40,
     Change::Document { from: None, .. } => 0,
     Change::Swap(v) => estimate_inverse_group_us(v, cap_us),
@@ -983,6 +984,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             )?;
           }
         }
+        Change::Place(place) => {
+          self.load_block(place.id)?;
+          if let Some((cur, _)) = self.placed_in(batch, place.id)
+            && let Some(next) = place.on(&cur)
+          {
+            let (cur, next) = (Some(cur), Some(Arc::new(next)));
+            self.stage_block(batch, place.id, place.page, cur, next, check, applied)?;
+          }
+        }
         Change::Document { id, from, to } => {
           self.stage_document(batch, id, from, to, check, applied);
         }
@@ -1176,7 +1186,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       Some(ref mut t) => {
         let prev = cur.clone().expect("checked");
-        own(t, id, !check);
+        // what the store has needs no rounding: a page that moves may carry thousands of strokes
+        own(t, id, !check && prev.block.content != t.block.content);
         let next = Arc::clone(t);
         let content_changed = prev.block.content != t.block.content;
         let entry = batch.ensure_block_virtual(id, page, Some(Arc::clone(&prev)));
@@ -1607,12 +1618,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
               }
               _ => Vec::new(),
             };
+            let moved = cb.position != tb.position;
             let op = Op::UpdateBlock {
               id,
-              position: (cb.position != tb.position).then_some(tb.position),
+              position: moved.then_some(tb.position),
               size: (cb.size != tb.size).then_some(tb.size),
               anchor: (cb.anchor != tb.anchor).then_some(tb.anchor),
-              pos: (base.pos != cur.pos).then(|| cur.pos.clone()),
+              // where it lies goes with where it is: another device may have put it on top at another place
+              pos: (moved || base.pos != cur.pos).then(|| cur.pos.clone()),
               content: (cb.content != tb.content && text.is_empty()).then(|| tb.content.clone()),
             };
             let only_text = matches!(
