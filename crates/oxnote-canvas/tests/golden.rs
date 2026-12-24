@@ -5,6 +5,7 @@
 //! failure. `OXNOTE_UPDATE_GOLDEN=1` rewrites the PNGs. On a mismatch, the actual image and a diff are written next
 //! to the test binary's temp dir and the path is printed.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -2252,7 +2253,7 @@ fn cache_invalidated_by_content_changes() {
   canvas.set_wet(d, q, std::slice::from_ref(&pen));
   assert_eq!(frame(&mut canvas, &v), 0, "set_wet");
   // the desktop hands over every pen sample's changes, usually none
-  canvas.update_strokes(d, q, []);
+  canvas.update_strokes(d, q, None, []);
   canvas.remove_strokes(d, q, &[(ink.id, StrokeId::new())]);
   assert_eq!(frame(&mut canvas, &v), 0, "no stroke changed");
 
@@ -2528,6 +2529,7 @@ fn a_dropped_selection_uploads_once() {
   canvas.update_strokes(
     d,
     q,
+    None,
     removed.clone().chain(dropped.clone()).chain(removed).chain(dropped),
   );
   assert_eq!(canvas.added_uploads(), before + 1);
@@ -2584,6 +2586,7 @@ fn a_coalesced_undo_burst_uploads_and_renders_once() {
   canvas.update_strokes(
     d,
     q,
+    None,
     add_delta
       .added_strokes
       .iter()
@@ -2661,6 +2664,7 @@ fn a_coalesced_undo_burst_uploads_and_renders_once() {
   canvas.update_strokes(
     d,
     q,
+    None,
     delta
       .removed_strokes
       .iter()
@@ -6894,15 +6898,17 @@ fn lay_out(gpu: &Gpu, canvas: &mut Canvas, page: &Page, nb: &Notebook, ids: &[Bl
 #[test]
 fn a_page_prepared_after_random_edits_looks_new() {
   let Some(gpu) = gpu() else { return };
-  let alone: usize = std::thread::scope(|s| {
+  let (alone, at_once) = std::thread::scope(|s| {
     let runs: Vec<_> = (0..16u64)
       .map(|seed| {
         let gpu = &gpu;
         s.spawn(move || random_edits(gpu, seed))
       })
       .collect();
-    runs.into_iter().map(|r| r.join().expect("run")).sum()
+    let done = runs.into_iter().map(|r| r.join().expect("run"));
+    done.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
   });
+  assert!(at_once > 120, "only {at_once} pictures right after strokes changed");
   assert!(alone > 300, "only {alone} pictures of pages with blocks changed alone");
 }
 
@@ -6987,6 +6993,187 @@ fn assert_looks_new(gpu: &Gpu, canvas: &mut Canvas, page: &Page, nb: &Notebook, 
   assert!(off.is_empty(), "{} px differ from {px:?} on", off.len());
 }
 
+/// The stroke below another one in its block on `page`, as the editor tells it.
+fn below_on(page: &Page, block: BlockId, stroke: StrokeId) -> Option<Option<StrokeId>> {
+  let BlockContent::Ink(ink) = &page.blocks.iter().find(|b| b.id == block)?.content else {
+    return None;
+  };
+  let i = ink.strokes.iter().position(|s| s.id == stroke)?;
+  Some(i.checked_sub(1).map(|i| ink.strokes[i].id))
+}
+
+/// Tells `canvas` that `strokes` of layer `id` are new or changed, as a host does: with their places on `page`.
+fn tell_added(gpu: &Gpu, canvas: &mut Canvas, page: &Page, id: BlockId, strokes: &[Stroke]) {
+  let block = page.blocks.iter().find(|b| b.id == id).expect("layer");
+  let origin = origin_of(page, block);
+  let adds = strokes.iter().map(|s| StrokeChange::Add(id, origin, s));
+  let below = |b: BlockId, s: StrokeId| below_on(page, b, s);
+  canvas.update_strokes(&gpu.device, &gpu.queue, Some(&below), adds);
+}
+
+/// Whatever happens to a stroke below others, right after it the page looks as if it was prepared anew: the stroke is
+/// at its place, not above the others until the page is prepared again.
+#[test]
+fn a_stroke_brought_back_lies_where_it_was() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let picture = add_png(&mut nb, &mut store);
+  let (red, blue, green) = (
+    Color::rgb(200, 0, 0),
+    Color::rgba(0, 0, 200, 160),
+    Color::rgb(0, 160, 0),
+  );
+  let draw = |tool, color, y: f32| {
+    let points = line(Point::new(20.0, y), Point::new(330.0, 220.0 - y), 20, 6.0);
+    stroke(tool, color, 14.0, points)
+  };
+  let ink = |strokes: Vec<Stroke>| BlockContent::Ink(InkContent { strokes });
+  let layer = |strokes| Block::new(Point::new(5.0, 5.0), ink(strokes));
+  let words = TextItem::Paragraph(para(vec![run("over the ink", |s| s.size = Some(40.0))]));
+  let mut failed = Vec::new();
+  for (tool, threshold) in [InkTool::Pen, InkTool::Highlighter]
+    .into_iter()
+    .flat_map(|t| [(t, 1), (t, usize::MAX)])
+  {
+    let layers = [
+      vec![
+        draw(tool, red, 40.0),
+        draw(InkTool::Pen, blue, 70.0),
+        draw(tool, green, 100.0),
+      ],
+      vec![draw(InkTool::Pen, Color::BLACK, 130.0)],
+      vec![draw(tool, blue, 150.0)],
+    ];
+    let start = page(vec![
+      layer(layers[0].clone()),
+      image_block(100.0, 60.0, picture, Size::new(80.0, 60.0)),
+      text_block(40.0, 90.0, 300.0, vec![words.clone()]),
+      layer(layers[1].clone()),
+      layer(layers[2].clone()),
+    ]);
+    for (of, strokes) in [0, 3, 4].into_iter().zip(&layers) {
+      let new = || {
+        let mut canvas = async_canvas(&gpu);
+        canvas.set_ink_tile_threshold(threshold);
+        canvas.set_detail_level(Some(0));
+        canvas
+      };
+      let id = start.blocks[of].id;
+      let with = |strokes: &[Stroke]| {
+        let mut p = start.clone();
+        p.blocks[of].content = ink(strokes.to_vec());
+        p
+      };
+      let mut check = |what: &str, canvas: &mut Canvas, p: &Page| {
+        let mut fresh = new();
+        fresh.set_page(d, q, p, &nb, &store);
+        let view = view((400, 260), 1.0, Point::ZERO);
+        let shown = |canvas: &mut Canvas| loop {
+          let out = render_to_rgba(d, q, canvas, &view);
+          if fulfill_images(canvas, &store).is_empty() {
+            break out;
+          }
+        };
+        let (a, b) = (shown(canvas), shown(&mut fresh));
+        let off = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+        if off > 0 {
+          failed.push(format!(
+            "{tool:?}, tiles from {threshold}, layer {of}, {what}: {off} px"
+          ));
+        }
+      };
+      let mut canvas = new();
+      canvas.set_page(d, q, &start, &nb, &store);
+      let lowest = &strokes[..1];
+
+      canvas.remove_strokes(d, q, &[(id, lowest[0].id)]);
+      check("erased", &mut canvas, &with(&strokes[1..]));
+      tell_added(&gpu, &mut canvas, &start, id, lowest);
+      check("undone on the same page", &mut canvas, &start);
+
+      canvas.set_page(d, q, &with(&strokes[1..]), &nb, &store);
+      tell_added(&gpu, &mut canvas, &start, id, lowest);
+      check("undone on a page prepared without it", &mut canvas, &start);
+
+      canvas.set_page(d, q, &start, &nb, &store);
+      let mut changed = strokes.clone();
+      changed[0].points = line(Point::new(20.0, 200.0), Point::new(330.0, 60.0), 20, 6.0).into();
+      let p = with(&changed);
+      tell_added(&gpu, &mut canvas, &p, id, &changed[..1]);
+      check("moved", &mut canvas, &p);
+      changed[0].color = Color::rgb(230, 120, 0);
+      let p = with(&changed);
+      tell_added(&gpu, &mut canvas, &p, id, &changed[..1]);
+      check("recoloured", &mut canvas, &p);
+      tell_added(&gpu, &mut canvas, &start, id, lowest);
+      check("moved back", &mut canvas, &start);
+
+      let mut all = strokes.clone();
+      for y in [180.0, 20.0] {
+        // what was wet ink
+        all.push(draw(tool, if y > 100.0 { red } else { green }, y));
+        let p = with(&all);
+        tell_added(&gpu, &mut canvas, &p, id, &all[all.len() - 1..]);
+        check("written", &mut canvas, &p);
+      }
+      let p = with(&all);
+      let first = all.len() - 2;
+      canvas.remove_strokes(d, q, &[(id, all[first].id)]);
+      tell_added(&gpu, &mut canvas, &p, id, &all[first..=first]);
+      check("written, erased and undone", &mut canvas, &p);
+      let keys: Vec<_> = all.iter().map(|s| (id, s.id)).collect();
+      canvas.remove_strokes(d, q, &keys);
+      let backwards: Vec<_> = all.iter().rev().cloned().collect();
+      tell_added(&gpu, &mut canvas, &p, id, &backwards);
+      check("all erased and undone", &mut canvas, &p);
+    }
+  }
+  assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Many strokes that come back all over a layer would take many draws in each frame: they are on top until the page
+/// asked for once is there.
+#[test]
+fn strokes_brought_back_at_many_places_ask_for_a_new_page() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let strokes: Vec<_> = (0..80)
+    .map(|i| {
+      let x = 20.0 + i as f32 * 4.0;
+      let points = line(Point::new(x, 20.0), Point::new(x + 30.0, 200.0), 10, 3.0);
+      stroke(InkTool::Pen, Color::rgb(i * 3, 200 - i * 2, 90), 6.0, points)
+    })
+    .collect();
+  let ink = |strokes: Vec<Stroke>| BlockContent::Ink(InkContent { strokes });
+  let whole = page(vec![Block::new(Point::new(5.0, 5.0), ink(strokes.clone()))]);
+  let id = whole.blocks[0].id;
+  for (gone, asks) in [(16, false), (17, true)] {
+    let gone: Vec<_> = strokes.iter().skip(1).step_by(4).take(gone).cloned().collect();
+    let mut without = whole.clone();
+    let left = strokes.iter().filter(|s| gone.iter().all(|g| g.id != s.id));
+    without.blocks[0].content = ink(left.cloned().collect());
+    let mut canvas = async_canvas(&gpu);
+    canvas.set_page(d, q, &without, &nb, &store);
+    for one in gone.iter().rev() {
+      tell_added(&gpu, &mut canvas, &whole, id, std::slice::from_ref(one));
+    }
+    assert_eq!(canvas.take_prepare_request(), asks);
+    if asks {
+      canvas.remove_strokes(d, q, &[(id, gone[0].id)]);
+      let mut fewer = whole.clone();
+      let left = strokes.iter().filter(|s| s.id != gone[0].id);
+      fewer.blocks[0].content = ink(left.cloned().collect());
+      assert_looks_new(&gpu, &mut canvas, &fewer, &nb, &store);
+      tell_added(&gpu, &mut canvas, &whole, id, &gone[..1]);
+      assert!(!canvas.take_prepare_request(), "asks once for a page");
+      canvas.set_page(d, q, &whole, &nb, &store);
+    }
+    assert_looks_new(&gpu, &mut canvas, &whole, &nb, &store);
+  }
+}
+
 /// Strokes that an undo brings back in another order lie on each other as in their block.
 #[test]
 fn strokes_above_the_page_are_in_the_order_of_their_block() {
@@ -7011,12 +7198,13 @@ fn strokes_above_the_page_are_in_the_order_of_their_block() {
   }
   assert!(!lay_out(&gpu, &mut canvas, &p, &nb, &[id]));
   assert_looks_new(&gpu, &mut canvas, &p, &nb, &store);
-  // in a layer the page was prepared with, one that belongs below its strokes takes a new page
+  // also in a layer the page was prepared with, below its strokes
   canvas.set_page(d, q, &p, &nb, &store);
   let below = stroke(InkTool::Pen, Color::BLACK, 14.0, line(a, b, 20, 6.0));
   p.blocks[1].content = ink(&[std::slice::from_ref(&below), &strokes[..]].concat());
   canvas.add_strokes(d, q, id, at, &[below]);
-  assert!(lay_out(&gpu, &mut canvas, &p, &nb, &[p.blocks[0].id]));
+  assert!(!lay_out(&gpu, &mut canvas, &p, &nb, &[p.blocks[0].id]));
+  assert_looks_new(&gpu, &mut canvas, &p, &nb, &store);
 }
 
 /// A layer goes on with the ink of one below it past layers that draw nothing in between: nothing goes in there alone.
@@ -7130,6 +7318,8 @@ enum Begun {
 }
 
 enum Look {
+  /// Strokes came or went and nothing else.
+  Strokes,
   Prepare,
   Prepared(Box<(Page, oxnote_canvas::PreparedPage)>),
   /// These blocks changed.
@@ -7186,7 +7376,7 @@ fn random_block(random: &mut impl FnMut(usize) -> usize, picture: oxnote_core::A
   }
 }
 
-fn random_edits(gpu: &Gpu, seed: u64) -> usize {
+fn random_edits(gpu: &Gpu, seed: u64) -> (usize, usize) {
   const STEPS: usize = 120;
   let (d, q) = (&gpu.device, &gpu.queue);
   let (mut nb, mut store) = (Notebook::new("t"), MemoryAssetStore::new());
@@ -7238,13 +7428,18 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
     });
     ink.collect()
   }
+  // every stroke that was ever in a layer, in order: one that comes back goes where it was
+  let mut places: HashMap<BlockId, Vec<StrokeId>> = ink_of(&mut now, [])
+    .iter()
+    .map(|(id, _, strokes)| (*id, strokes.iter().map(|s| s.id).collect()))
+    .collect();
   let mut canvas = new_canvas();
   canvas.set_page(d, q, &now, &nb, &store);
   if seed.is_multiple_of(4) {
     // tiles leave the GPU as soon as they are not drawn
     canvas.set_ink_budget(1);
   }
-  let mut erased: Vec<(BlockId, usize, Stroke)> = Vec::new();
+  let mut erased: Vec<(BlockId, Stroke)> = Vec::new();
   let mut lifted: Vec<(BlockId, Point, Stroke)> = Vec::new();
   let mut offset = Point::ZERO;
   let mut wet: Vec<Stroke> = Vec::new();
@@ -7259,7 +7454,7 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
   // told since `preparing` began, and whether the canvas shows an older page than `now`
   let mut since: Option<Vec<BlockId>> = Some(Vec::new());
   let mut behind = false;
-  let mut alone = 0;
+  let (mut alone, mut at_once) = (0, 0);
   for step in 0..STEPS {
     let (block, at) = (random(2), random(64));
     if let Some((begun, _)) = &mut preparing
@@ -7283,34 +7478,42 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
           let i = at % strokes.len();
           let s = strokes.remove(i);
           canvas.remove_strokes(d, q, &[(*id, s.id)]);
-          erased.push((*id, i, s));
+          erased.push((*id, s));
+          check = Some(Look::Strokes);
           log.push("erase");
         }
       }
       2..=3 | 21 => {
         // all of it, so that tiles are again what they were; not always the last one first
         let any = random(2) == 0;
-        while !erased.is_empty() {
+        let some = if random(2) == 0 { 0 } else { erased.len() / 2 };
+        while erased.len() > some {
           let next = if any { random(erased.len()) } else { erased.len() - 1 };
-          let (block, i, s) = erased.remove(next);
+          let (block, s) = erased.remove(next);
           let mut ink = ink_of(&mut now, []);
-          let Some((id, origin, strokes)) = ink.iter_mut().find(|b| b.0 == block) else {
+          let Some((.., strokes)) = ink.iter_mut().find(|b| b.0 == block) else {
             continue;
           };
-          canvas.add_strokes(d, q, *id, *origin, std::slice::from_ref(&s));
-          strokes.insert(i.min(strokes.len()), s);
+          let earlier = places[&block].iter().take_while(|p| **p != s.id);
+          let at = |p: &StrokeId| strokes.iter().position(|s| s.id == *p);
+          let i = earlier.filter_map(at).last().map_or(0, |i| i + 1);
+          strokes.insert(i, s.clone());
+          tell_added(gpu, &mut canvas, &now, block, &[s]);
           log.push("undo");
+          check = Some(Look::Strokes);
         }
       }
       4 => {
         let mut ink = ink_of(&mut now, layers);
-        let (id, origin, strokes) = &mut ink[block];
+        let (id, _, strokes) = &mut ink[block];
         if !strokes.is_empty() && !is_lifted(&strokes[at % strokes.len()], &lifted) {
           let i = at % strokes.len();
           strokes[i].color = Color::rgb((at * 4) as u8, 90, 10);
           strokes[i].width += random(2) as f32;
-          canvas.add_strokes(d, q, *id, *origin, &strokes[i..=i]);
+          let (id, new) = (*id, strokes[i].clone());
+          tell_added(gpu, &mut canvas, &now, id, &[new]);
           log.push("restyle");
+          check = Some(Look::Strokes);
         }
       }
       5 => {
@@ -7342,16 +7545,21 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
       7 => {
         // dropped, as the editor's delta replaces the strokes
         canvas.unlift(d, q, false);
-        for (id, origin, strokes) in ink_of(&mut now, layers) {
+        let mut dropped = Vec::new();
+        for (id, _, strokes) in ink_of(&mut now, layers) {
           for s in strokes.iter_mut().filter(|s| is_lifted(s, &lifted)) {
             let points = (0..s.points.len()).map(|i| {
               let p = s.points.xy()[i];
               InkPoint::with_pressure(p[0] + offset.x, p[1] + offset.y, 0.5)
             });
             s.points = points.collect();
-            canvas.add_strokes(d, q, id, origin, std::slice::from_ref(s));
+            dropped.push((id, s.clone()));
           }
         }
+        for (id, s) in dropped {
+          tell_added(gpu, &mut canvas, &now, id, &[s]);
+        }
+        check = Some(Look::Strokes);
         lifted.clear();
         log.push("drop");
       }
@@ -7519,12 +7727,12 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
       31 => {
         // the last one back where it was
         if let Some((i, b)) = taken.pop() {
+          let id = b.id;
+          now.blocks.insert(i.min(now.blocks.len()), b.clone());
           if let BlockContent::Ink(ink) = &b.content {
-            canvas.add_strokes(d, q, b.id, b.position, &ink.strokes);
+            tell_added(gpu, &mut canvas, &now, id, &ink.strokes);
             since = None;
           }
-          let id = b.id;
-          now.blocks.insert(i.min(now.blocks.len()), b);
           check = Some(Look::Blocks(vec![id]));
           log.push("undelete");
         }
@@ -7550,23 +7758,35 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
             .push(Block::new(at, BlockContent::Ink(InkContent::default())));
           changed.push(now.blocks.last().expect("block").id);
         }
-        let top = now.blocks.last_mut().expect("block");
-        canvas.add_strokes(d, q, top.id, top.position, std::slice::from_ref(&new));
-        if let BlockContent::Ink(ink) = &mut top.content {
-          ink.strokes.push(new);
-        }
+        let mut ink = ink_of(&mut now, []);
+        // sometimes on a layer below others
+        let of = if random(3) == 0 {
+          random(ink.len())
+        } else {
+          ink.len() - 1
+        };
+        let (id, _, strokes) = &mut ink[of];
+        strokes.push(new.clone());
+        let id = *id;
+        places.entry(id).or_default().push(new.id);
+        tell_added(gpu, &mut canvas, &now, id, &[new]);
         since = None;
-        // undoing takes the new stroke back first: what was erased before it stays away
-        erased.clear();
-        check = Some(Look::Blocks(changed));
+        check = Some(if changed.is_empty() {
+          Look::Strokes
+        } else {
+          Look::Blocks(changed)
+        });
         log.push("write");
       }
     }
     if step + 1 == STEPS {
       check = Some(Look::Prepare);
     }
-    let Some(look) = check else { continue };
+    let Some(look) = check.filter(|c| !matches!(c, Look::Strokes) || !behind && random(2) == 0) else {
+      continue;
+    };
     let mut page = now.clone();
+    let strokes_only = matches!(look, Look::Strokes);
     // the strokes above the page are always drawn in full detail
     let mut levels = 4;
     match look {
@@ -7598,6 +7818,12 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
           }
         }
         since.iter_mut().for_each(|s| s.extend(&ids));
+      }
+      Look::Strokes => {
+        at_once += 1;
+        if canvas.added_strokes() > 0 {
+          levels = 1;
+        }
       }
       Look::Prepare | Look::Blocks(_) => {
         canvas.set_page(d, q, &now, &nb, &store);
@@ -7639,7 +7865,10 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
       off == 0 || faint,
       "seed {seed}, level {level}: {off} px differ from {at:?} on after {log:?}"
     );
-    assert_eq!(canvas.page_bounds(), fresh.page_bounds(), "seed {seed} after {log:?}");
+    let (a, b) = (canvas.page_bounds(), fresh.page_bounds());
+    // they shrink with the next block that changes or page that is prepared
+    let kept = strokes_only && a.zip(b).is_some_and(|(a, b)| a.union(&b) == a);
+    assert!(a == b || kept, "seed {seed}: {a:?}, not {b:?} after {log:?}");
     // nothing asks for those of ink, which follow with the next prepared page
     let rects = |canvas: &Canvas| {
       let mut rects = canvas.block_rects().expect("page").clone();
@@ -7651,7 +7880,7 @@ fn random_edits(gpu: &Gpu, seed: u64) -> usize {
     };
     assert!(rects(&canvas) == rects(&fresh), "seed {seed}, places after {log:?}");
   }
-  alone
+  (alone, at_once)
 }
 
 /// The ink of a page that is opened goes to the GPU in portions, what a frame draws first (M19-9): the first frame

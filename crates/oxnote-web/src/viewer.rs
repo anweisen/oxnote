@@ -1481,7 +1481,7 @@ impl Viewer {
     let start = now_ms();
     self.uploads_done();
     if self.canvas.take_prepare_request() {
-      // a PDF could not be rendered: its pages get their preview images back
+      // a PDF could not be rendered and its pages get their preview images back, or many strokes came between others
       self.prepare();
     }
     let start_ms = if start_ms.is_finite() { start_ms } else { now_ms() };
@@ -1735,11 +1735,19 @@ impl Viewer {
     }
   }
 
-  /// The canvas has the page of `p`, without the edits made since it began.
-  fn shown(&mut self, p: Preparing) {
+  /// Shows strokes that came or went, at their places.
+  fn tell_strokes(&mut self, events: &[StrokeEvent]) {
+    let Some(opened) = &mut self.opened else { return };
+    let below = opened.editor.stroke_below(StrokeEvent::blocks(events));
+    let changes = events.iter().map(StrokeEvent::change);
     self
       .canvas
-      .update_strokes(&self.device, &self.queue, p.strokes.iter().map(StrokeEvent::change));
+      .update_strokes(&self.device, &self.queue, Some(&below), changes);
+  }
+
+  /// The canvas has the page of `p`, without the edits made since it began.
+  fn shown(&mut self, p: Preparing) {
+    self.tell_strokes(&p.strokes);
     let mut again = p.again;
     // images without a stored size are laid out once their bytes are here
     if let Some(opened) = &self.opened {
@@ -1971,9 +1979,7 @@ impl Viewer {
     let on_screen = !self.opening();
     let mut prepare = delta.reload;
     if on_screen {
-      self
-        .canvas
-        .update_strokes(&self.device, &self.queue, events.iter().map(StrokeEvent::change));
+      self.tell_strokes(&events);
       prepare |= self.lay_out(&delta.changed_blocks);
       // added strokes grow the content, and with it how far the page scrolls
       self.set_bounds();

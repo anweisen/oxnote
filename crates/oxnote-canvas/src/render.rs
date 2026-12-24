@@ -18,6 +18,7 @@ use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTil
 use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
 use crate::parts::{FLAT_WASTE, Followup};
 use crate::pdf::{PdfTileKey, TileCache, Upload};
+use crate::places::{Insert, Places};
 use crate::preview::{Mark, Preview};
 use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
 use crate::shape::Shape;
@@ -192,6 +193,8 @@ pub struct Renderer {
   swash: SwashCache,
   page: Option<PageGpu>,
   overlay: Overlay,
+  /// The part of `Overlay::delta` that the page draws.
+  pub places: Places,
   marks: wgpu::RenderPipeline,
   mark: Dynamic,
   pub pdf_tiles: TileCache<PdfTile>,
@@ -643,9 +646,13 @@ impl Dynamic {
   }
 
   fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-    if let Some(buffer) = self.buffer.as_ref().filter(|_| self.len > 0) {
+    self.draw_part(pass, 0..self.len);
+  }
+
+  fn draw_part(&self, pass: &mut wgpu::RenderPass<'_>, part: std::ops::Range<u32>) {
+    if let Some(buffer) = self.buffer.as_ref().filter(|_| !part.is_empty()) {
       pass.set_vertex_buffer(0, buffer.slice(..));
-      pass.draw(0..6, 0..self.len);
+      pass.draw(0..6, part);
     }
   }
 }
@@ -686,8 +693,21 @@ impl Strokes {
   }
 
   fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-    if let Some(buffer) = self.shapes.buffer.as_ref().filter(|_| self.shapes.len > 0) {
-      owners::draw(pass, buffer, self.windows.as_ref(), 0..self.shapes.len);
+    self.draw_from(pass, 0);
+  }
+
+  fn draw_from(&self, pass: &mut wgpu::RenderPass<'_>, first: u32) {
+    if let Some(buffer) = self.shapes.buffer.as_ref().filter(|_| self.shapes.len > first) {
+      owners::draw(pass, buffer, self.windows.as_ref(), first..self.shapes.len);
+    }
+  }
+
+  /// Draws strokes that lie within the page.
+  fn insert(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut ShapeStats, insert: &Insert, visible: Rect) {
+    if let Some(buffer) = &self.shapes.buffer
+      && insert.bounds.is_some_and(|b| intersects(b, visible))
+    {
+      stats.draw(pass, buffer, self.windows.as_ref(), insert.shapes.clone());
     }
   }
 }
@@ -1232,6 +1252,7 @@ impl Renderer {
       swash: SwashCache::new(),
       page: None,
       overlay: Overlay::default(),
+      places: Places::default(),
       marks,
       mark: Dynamic::default(),
       pdf_tiles: TileCache::default(),
@@ -1362,6 +1383,7 @@ impl Renderer {
     self.ink_missing = 0;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
+    self.places = Places::default();
     self.delta_bounds = None;
     self.invalidate("page");
   }
@@ -1991,6 +2013,7 @@ impl Renderer {
     self.ink_missing = 0;
     self.overlay.delta.shapes.len = 0;
     self.overlay.delta_highlighter.len = 0;
+    self.places = Places::default();
     self.delta_bounds = None;
     self.clear_lifted();
   }
@@ -2527,7 +2550,7 @@ impl Renderer {
         }
         pass.set_pipeline(&self.shapes);
         pass.set_bind_group(0, &self.uniform_group, &[]);
-        self.overlay.delta.draw(&mut pass);
+        self.overlay.delta.draw_from(&mut pass, self.places.ink_top);
         if self.overlay.lifted.shapes.len > 0 {
           pass.set_bind_group(0, &self.lift_group, &[]);
           self.overlay.lifted.draw(&mut pass);
@@ -2837,11 +2860,13 @@ impl Renderer {
       }
       pass.set_pipeline(&self.highlighter);
       pass.set_bind_group(0, &self.uniform_group, &[]);
-      if let Some(shapes) = &page.highlighter {
-        pass.set_vertex_buffer(0, shapes.drawn().slice(..));
+      let mut added = &self.places.highlighter[..];
+      if page.highlighter.is_some() || !added.is_empty() {
         let mut drawn = 0;
         let mut sent = 0;
         let mut draw = |pass: &mut wgpu::RenderPass<'_>, part: std::ops::Range<u32>| {
+          let Some(shapes) = &page.highlighter else { return };
+          pass.set_vertex_buffer(0, shapes.drawn().slice(..));
           let parts = inked_runs
             .iter()
             .map(|(r, _)| r.start.max(part.start)..r.end.min(part.end));
@@ -2851,7 +2876,10 @@ impl Renderer {
           }
         };
         // pictures and boxes hide the ink below them, in page order
-        for (scene, cmd) in scene.iter().flat_map(|s| s.cmds.iter().map(move |c| (s, c))) {
+        for (scene, ci, cmd) in scene
+          .iter()
+          .flat_map(|s| s.cmds.iter().enumerate().map(move |(i, c)| (s, i, c)))
+        {
           let (rect, below) = match cmd {
             Cmd::Image(i) => (scene.images[*i].rect, scene.images[*i].highlighter_below),
             Cmd::Pdf(i) => (scene.pdf[*i].rect, scene.pdf[*i].highlighter_below),
@@ -2859,7 +2887,10 @@ impl Renderer {
             _ => continue,
           };
           let near = cull_rect(view, rect);
-          if !inked_runs.iter().any(|(r, b)| r.start < below && intersects(*b, near)) {
+          let covers = |b: &Option<Rect>| b.is_some_and(|b| intersects(b, near));
+          if !inked_runs.iter().any(|(r, b)| r.start < below && intersects(*b, near))
+            && !self.places.highlighter.iter().any(|(at, _, b)| *at <= ci && covers(b))
+          {
             continue;
           }
           let Some(hidden) = pixel_rect(view, rect).and_then(|r| overlap(r, clip)) else {
@@ -2876,13 +2907,16 @@ impl Renderer {
             draw(&mut pass, drawn..below);
             drawn = below;
           }
+          while let Some(((_, shapes, _), rest)) = added.split_first().filter(|((at, ..), _)| *at <= ci) {
+            self.overlay.delta_highlighter.draw_part(&mut pass, shapes.clone());
+            added = rest;
+          }
           match texture {
             Some((i, texture, quads)) => {
               pass.set_pipeline(&self.images_hide);
               pass.set_bind_group(1, &texture.group, &[]);
               pass.set_vertex_buffer(0, quads.slice(..));
               pass.draw(0..6, i..i + 1);
-              pass.set_vertex_buffer(0, shapes.drawn().slice(..));
             }
             None => {
               scissor(&mut pass, hidden);
@@ -2896,7 +2930,9 @@ impl Renderer {
         draw(&mut pass, drawn..page.highlighter_len);
         self.shape_stats.level_upload_bytes += sent;
       }
-      self.overlay.delta_highlighter.draw(&mut pass);
+      let first = added.first().map_or(self.places.highlighter_top, |a| a.1.start);
+      let delta = &self.overlay.delta_highlighter;
+      delta.draw_part(&mut pass, first..delta.len);
       self.overlay.wet_highlighter.draw(&mut pass);
     }
     let bg = [page_color.r, page_color.g, page_color.b].map(|c| {
@@ -2952,7 +2988,35 @@ impl Renderer {
       scissor(&mut pass, clip);
     }
     let mut batch = 0;
+    let mut added = &self.places.ink[..];
     for (ci, cmd) in scene.cmds.iter().enumerate() {
+      let (own, later) = added.split_at(added.iter().take_while(|i| i.cmd <= ci).count());
+      added = later;
+      if !own.is_empty() {
+        pass.set_pipeline(&self.shapes);
+        pass.set_bind_group(0, &self.uniform_group, &[]);
+      }
+      let (before, own) = own.split_at(own.iter().take_while(|i| i.at.is_none()).count());
+      for insert in before {
+        self
+          .overlay
+          .delta
+          .insert(&mut pass, &mut self.shape_stats, insert, cull);
+      }
+      if !own.is_empty() {
+        draw_mixed(
+          &mut pass,
+          page,
+          scene,
+          (ci, level),
+          own,
+          &self.overlay.delta,
+          queue,
+          cull,
+          &mut self.shape_stats,
+        );
+        continue;
+      }
       match cmd {
         Cmd::Shapes(ranges) => {
           let gpu = &page.levels[level];
@@ -3087,6 +3151,98 @@ impl Renderer {
           }
           batch += 1;
         }
+      }
+    }
+  }
+}
+
+/// A piece of an ink command.
+enum Piece<'a> {
+  Added(&'a Insert),
+  Level(usize, std::ops::Range<u32>),
+  Tile(u32, std::ops::Range<u32>),
+}
+
+/// Ink command `ci` at `level` with added strokes between its own.
+#[allow(clippy::too_many_arguments)]
+fn draw_mixed(
+  pass: &mut wgpu::RenderPass<'_>,
+  page: &PageGpu,
+  scene: &Scene,
+  (ci, level): (usize, usize),
+  mut added: &[Insert],
+  delta: &Strokes,
+  queue: &wgpu::Queue,
+  visible: Rect,
+  stats: &mut ShapeStats,
+) {
+  let mut pieces = Vec::new();
+  match &scene.cmds[ci] {
+    Cmd::InkTiles(layer) if level == 0 => {
+      let runs = scene.ink.layers[*layer].runs.iter().enumerate();
+      for (ri, run) in runs.filter(|(_, r)| intersects(r.bounds, visible)) {
+        let (whole, resident) = match page.tiles.get(run.tile) {
+          Some(_) => (run.range.clone(), true),
+          None => (run.coarse.clone(), false),
+        };
+        let piece = |r| match resident {
+          true => Piece::Tile(run.tile, r),
+          false => Piece::Level(1, r),
+        };
+        let mut from = whole.start;
+        while let Some((first, rest)) = added.split_first().filter(|(i, _)| i.run <= ri) {
+          let cut = match (first.run == ri, first.cut, first.at) {
+            (true, Some(cut), _) if resident => cut,
+            (true, Some(_), Some(at)) => at.0[1],
+            _ => from,
+          };
+          if cut > from {
+            pieces.push(piece(from..cut));
+            from = cut;
+          }
+          pieces.push(Piece::Added(first));
+          added = rest;
+        }
+        pieces.push(piece(from..whole.end));
+      }
+    }
+    Cmd::Shapes(_) | Cmd::InkTiles(_) => {
+      for run in visible_runs(&scene.runs[level][ci], visible) {
+        let mut from = run.start;
+        while let Some((first, rest)) = added.split_first() {
+          let at = first.at.map_or(0, |a| a.0[level]);
+          if at >= run.end {
+            break;
+          }
+          if at > from {
+            pieces.push(Piece::Level(level, from..at));
+            from = at;
+          }
+          pieces.push(Piece::Added(first));
+          added = rest;
+        }
+        pieces.push(Piece::Level(level, from..run.end));
+      }
+    }
+    _ => {}
+  }
+  pieces.extend(added.iter().map(Piece::Added));
+  for piece in pieces {
+    match piece {
+      Piece::Added(insert) => delta.insert(pass, stats, insert, visible),
+      Piece::Level(_, range) | Piece::Tile(_, range) if range.is_empty() => {}
+      Piece::Level(l, range) => {
+        let gpu = &page.levels[l];
+        let Some(buffer) = &gpu.shapes else { continue };
+        if l != level {
+          stats.fallback_instances += range.len() as u64;
+        }
+        stats.level_upload_bytes += buffer.need(queue, &range);
+        stats.draw(pass, buffer.drawn(), gpu.windows.as_ref(), range);
+      }
+      Piece::Tile(t, range) => {
+        let gpu = page.tiles.get(t).expect("resident tile");
+        stats.draw(pass, gpu.shapes.drawn(), gpu.windows.as_ref(), range);
       }
     }
   }

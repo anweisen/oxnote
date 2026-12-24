@@ -2,12 +2,13 @@
 //! its strokes in a compact CPU form and expands them into a GPU buffer only while it is in view, under a byte budget.
 //! Coarse levels stay one resident buffer per level ([`crate::detail`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ops::Range;
 
 use bytemuck::Zeroable;
 use oxnote_core::ink::packed;
 use oxnote_core::{BlockId, Point, Rect, Stroke, StrokeId, StrokePoints};
+use oxnote_ink::index::FastSet;
 
 use crate::print::print;
 use crate::scene::StrokeLevels;
@@ -175,7 +176,7 @@ impl InkTile {
   /// go on with and whether no hidden stroke was left out.
   pub fn expand(
     &self,
-    hidden: &HashSet<(BlockId, StrokeId)>,
+    hidden: &FastSet<(BlockId, StrokeId)>,
     from: usize,
     room: usize,
     out: &mut Vec<Shape>,
@@ -449,7 +450,7 @@ mod tests {
     assert!(ink.tiles.len() > 4, "{} tiles", ink.tiles.len());
     assert!(ink.tiles.iter().any(|t| t.strokes.iter().any(|s| s.packed.is_some())));
     let mut levels = StrokeLevels::default();
-    let mut seen = HashSet::new();
+    let mut seen = FastSet::default();
     for (ti, tile) in ink.tiles.iter().enumerate() {
       let mut next = 0;
       for s in &tile.strokes {
@@ -472,14 +473,14 @@ mod tests {
       let mut out = Vec::new();
       let all = tile.shapes as usize;
       assert_eq!(
-        tile.expand(&HashSet::new(), 0, all, &mut out),
+        tile.expand(&FastSet::default(), 0, all, &mut out),
         (tile.strokes.len(), true)
       );
       // the same in parts, never more than a stroke over the room
       let (mut parts, mut part, mut next) = (Vec::new(), Vec::new(), 0);
       while next < tile.strokes.len() {
         let from = next;
-        let (n, whole) = tile.expand(&HashSet::new(), from, 50, &mut part);
+        let (n, whole) = tile.expand(&FastSet::default(), from, 50, &mut part);
         assert!(whole);
         next = n;
         assert!(next > from && part.len() < 50 + tile.strokes[next - 1].range.len());
@@ -487,7 +488,7 @@ mod tests {
       }
       assert_eq!(parts, out);
       assert_eq!(
-        tile.expand(&HashSet::new(), 0, 0, &mut part),
+        tile.expand(&FastSet::default(), 0, 0, &mut part),
         (0, true),
         "no room, no work"
       );

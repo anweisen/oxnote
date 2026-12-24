@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use oxnote_core::{Asset, AssetId, Block, BlockId, DocumentId, PageContext, PdfDocument, Point, Rect};
+use oxnote_core::{Asset, AssetId, Block, BlockId, DocumentId, PageContext, PdfDocument, Point, Rect, StrokeId};
 use oxnote_store::{BlockState, MetaState, Storage};
 
 use super::{Editor, PageSnapshotBlock};
@@ -76,6 +76,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       block,
       origin,
     })
+  }
+
+  /// Tells for strokes of `blocks` which one is right below in the block now (`Some(None)`: it is the lowest; `None`: it
+  /// is not there), at a cost that does not depend on the page.
+  pub fn stroke_below(
+    &mut self,
+    blocks: impl IntoIterator<Item = BlockId>,
+  ) -> impl Fn(BlockId, StrokeId) -> Option<Option<StrokeId>> + '_ {
+    let mut last = None;
+    for block in blocks {
+      if last.replace(block) != Some(block) {
+        self.ensure_stroke_index(block);
+      }
+    }
+    |block, id| self.stroke_of(block, id).map(|(below, _)| below)
   }
 
   pub fn page_context(&self) -> Context<'_> {

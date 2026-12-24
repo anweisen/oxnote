@@ -6,9 +6,9 @@ use oxnote_core::{
   AssetId, Block, BlockContent, BlockId, PageContext, PageId, Point, Rect, Stroke, StrokeId, TextItem,
 };
 
+use crate::Canvas;
 use crate::parts::{Edges, Followup, Part, PartKind};
 use crate::scene::Scene;
-use crate::{Canvas, render};
 
 /// Strokes above the page beyond which it is worth preparing it again: each new one sends all of them.
 const MOST_ADDED: usize = 256;
@@ -43,12 +43,12 @@ enum Shown {
 impl Canvas {
   /// Shows blocks of `page` as they are now, each laid out alone: what that costs depends on the block, not on the
   /// page. Strokes that came or went are told first ([`Canvas::update_strokes`]), and `changes` also has the blocks of
-  /// [`Canvas::added_blocks`]: whether what was drawn above the page lies there in its block depends on their strokes.
+  /// [`Canvas::added_blocks`]: strokes of a block that was not there yet get their places from it.
   ///
   /// Returns whether the page has to be prepared again to look as it should: a change of one block cannot show
-  /// everything (ink that moves with its block, a picture the page did not have, PDF pages, content above strokes that
-  /// are drawn on top until then). While another page is shown nothing happens; the host tells the blocks changed since
-  /// a page was handed to a [`crate::PagePreparer`] again once that is shown.
+  /// everything (ink that moves with its block, a picture the page did not have, PDF pages). While another page is shown
+  /// nothing happens; the host tells the blocks changed since a page was handed to a [`crate::PagePreparer`] again once
+  /// that is shown.
   pub fn update_blocks(
     &mut self,
     device: &wgpu::Device,
@@ -65,19 +65,6 @@ impl Canvas {
     for c in changes.iter().filter(|c| c.now.is_none()) {
       exact &= self.remove_block(device, queue, c.id, &mut todo);
     }
-    let mut reordered = false;
-    let mut in_order = HashSet::new();
-    for (id, now) in changes.iter().filter_map(|c| Some((c.id, c.now?))) {
-      if let BlockContent::Ink(ink) = &now.block.content
-        && let Some(moved) = self.order_added(id, &ink.strokes)
-      {
-        in_order.insert(id);
-        reordered |= moved;
-      }
-    }
-    if reordered {
-      self.upload_added(device, queue, None);
-    }
     let mut waiting: Vec<_> = changes.iter().filter_map(|c| Some((c.id, c.now?))).collect();
     loop {
       let before = waiting.len();
@@ -92,12 +79,19 @@ impl Canvas {
         break;
       }
     }
+    if self.place_added(changes) {
+      self.upload_added(device, queue, None);
+    } else if self.added.iter().any(|a| a.at.is_some()) {
+      self.renderer.places = self.places();
+    }
     self.refit();
     if let Some(scene) = &self.scene {
       self.renderer.update_blocks(device, queue, scene, &todo);
     }
     self.plan = None;
-    !(exact && waiting.is_empty() && self.added_in_place(&in_order))
+    // each new stroke sends all of them
+    let few = self.added.len() <= MOST_ADDED && self.added.iter().all(|a| a.at.is_some());
+    !(exact && waiting.is_empty() && few)
   }
 
   /// The blocks of strokes drawn above the page until it is prepared again.
@@ -106,25 +100,24 @@ impl Canvas {
     blocks.into_iter().collect()
   }
 
-  /// Puts the strokes of ink block `id` that are drawn above the page in the order of `strokes`; whether that moved
-  /// any, or `None` if others of the block belong above them.
-  fn order_added(&mut self, id: BlockId, strokes: &[Stroke]) -> Option<bool> {
-    let own: Vec<usize> = (0..self.added.len()).filter(|i| self.added[*i].key.0 == id).collect();
-    let last = &strokes[strokes.len().checked_sub(own.len())?..];
-    let place: HashMap<StrokeId, usize> = last.iter().enumerate().map(|(i, s)| (s.id, i)).collect();
-    let mut places = own.iter().map(|i| place.get(&self.added[*i].key.1).copied());
-    let places: Vec<usize> = places.by_ref().collect::<Option<_>>()?;
-    if places.is_sorted() {
-      return Some(false);
+  /// Places the added strokes that have no place yet with the blocks in `changes`. Returns whether that changed their
+  /// order.
+  fn place_added(&mut self, changes: &[BlockChange<'_>]) -> bool {
+    let new: Vec<_> = self.added.iter().filter(|a| a.at.is_none()).map(|a| a.key).collect();
+    if new.is_empty() {
+      return false;
     }
-    let mut all: Vec<_> = std::mem::take(&mut self.added).into_iter().map(Some).collect();
-    let mut sorted: Vec<_> = own.iter().zip(places).map(|(i, p)| (p, all[*i].take())).collect();
-    sorted.sort_by_key(|s| s.0);
-    for (i, (_, a)) in own.into_iter().zip(sorted) {
-      all[i] = a;
+    let blocks: HashSet<_> = new.iter().map(|k| k.0).collect();
+    let mut below = HashMap::new();
+    for (id, now) in changes.iter().filter_map(|c| Some((c.id, c.now?))) {
+      if let BlockContent::Ink(ink) = &now.block.content
+        && blocks.contains(&id)
+      {
+        let down = std::iter::once(None).chain(ink.strokes.iter().map(|s| Some(s.id)));
+        below.extend(ink.strokes.iter().zip(down).map(|(s, d)| ((id, s.id), d)));
+      }
     }
-    self.added = all.into_iter().flatten().collect();
-    Some(true)
+    self.place_strokes(&new, &|block, stroke| below.get(&(block, stroke)).copied())
   }
 
   fn remove_block(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: BlockId, todo: &mut Followup) -> bool {
@@ -200,10 +193,9 @@ impl Canvas {
         if part.origin != now.origin || below != now.below {
           return Shown::Roughly;
         }
-        let own = self.added.iter().filter(|a| a.key.0 == id).count();
-        let below = ink.strokes.len().saturating_sub(own);
-        let shown = |s: &Stroke| scene.strokes.contains_key(&(id, s.id));
-        if !ink.strokes[..below].iter().all(shown) {
+        let own: HashSet<_> = self.added.iter().map(|a| a.key).filter(|k| k.0 == id).collect();
+        let shown = |s: &Stroke| scene.strokes.contains_key(&(id, s.id)) || own.contains(&(id, s.id));
+        if !ink.strokes.iter().all(shown) {
           return Shown::Roughly;
         }
         let part = &mut scene.parts[i];
@@ -212,14 +204,15 @@ impl Canvas {
         scene.ink_origins.insert(id, now.origin);
         return Shown::Exactly;
       }
-      // a layer that began since the page was prepared: all its strokes are drawn above the page
+      // a layer that began since the page was prepared: all its strokes are added ones
       let own = || self.added.iter().filter(|a| a.key.0 == id);
       if own().count() != ink.strokes.len() {
         return Shown::Roughly;
       }
-      let Some(at) = scene.after(now.below) else {
-        return Shown::Roughly;
-      };
+      let at = scene.after(now.below).unwrap_or_else(|| {
+        let below = now.below.and_then(|b| scene.part_of(b));
+        below.map_or(0, |i| i + 1)
+      });
       let mut bounds = Edges::default();
       own().filter_map(|a| a.bounds).for_each(|b| bounds.add(b));
       scene.put_ink(at, now, bounds);
@@ -297,33 +290,6 @@ impl Canvas {
       scene.edges.add(b);
     }
     scene.bounds = scene.edges.rect();
-  }
-
-  /// Whether the strokes drawn above the page would look the same in their blocks.
-  fn added_in_place(&self, in_order: &HashSet<BlockId>) -> bool {
-    let Some(scene) = &self.scene else { return true };
-    if self.added.len() > MOST_ADDED || self.added.iter().any(|a| !in_order.contains(&a.key.0)) {
-      return false;
-    }
-    let mut blocks: HashMap<BlockId, Vec<(Rect, bool)>> = HashMap::new();
-    for a in &self.added {
-      let strokes = blocks.entry(a.key.0).or_default();
-      strokes.extend(a.bounds.map(|b| (b, a.highlighter)));
-    }
-    blocks.into_iter().all(|(block, strokes)| {
-      let Some(at) = scene.part_of(block) else { return false };
-      let mut all = Edges::default();
-      strokes.iter().for_each(|s| all.add(s.0));
-      let Some(all) = all.rect() else { return true };
-      scene.parts[at + 1..].iter().all(|p| {
-        let Some(above) = p.bounds.rect().filter(|r| render::intersects(*r, all)) else {
-          return true;
-        };
-        // highlighter ink lies below all ink and text anyway
-        let covers = |s: &(Rect, bool)| (!s.1 || p.hides_highlighter()) && render::intersects(above, s.0);
-        !strokes.iter().any(covers)
-      })
-    })
   }
 }
 

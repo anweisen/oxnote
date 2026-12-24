@@ -10,6 +10,7 @@ use oxnote_core::{
   Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, ContentHash, FileContent, ImageContent, InkTool,
   ListKind, Page, PageBackground, PageContext, PageId, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
 };
+use oxnote_ink::index::{FastMap, FastSet};
 
 use crate::HeaderDateFormat;
 use crate::blocks::PlacedBlock;
@@ -20,6 +21,7 @@ use crate::ink_tiles::{InkLayer, InkTiles, TileStroke, stroke_print};
 use crate::layout::{Layout, Sources};
 use crate::parts::{Counts, Edges, Laid, Part, PartKind, Pool, no_text};
 use crate::pdf::PdfSlot;
+use crate::places::InkAt;
 use crate::print::{Prints, print};
 use crate::shape::{self, Shape, rgba};
 
@@ -166,9 +168,9 @@ pub struct Scene {
   /// Full-detail ink of a page with more than the tile threshold of segments; empty otherwise.
   pub ink: InkTiles,
   /// Strokes erased or lifted since the upload: tiles uploaded later leave them out.
-  pub hidden_strokes: HashSet<(BlockId, StrokeId)>,
+  pub hidden_strokes: FastSet<(BlockId, StrokeId)>,
   /// Those erased, and where they come back to when that is undone.
-  pub erased: HashMap<(BlockId, StrokeId), StrokeShapes>,
+  pub erased: FastMap<(BlockId, StrokeId), StrokeShapes>,
   /// Highlighter ink, drawn first into its own layer.
   pub highlighter: Vec<Shape>,
   pub highlighter_runs: Vec<Run>,
@@ -187,7 +189,7 @@ pub struct Scene {
   /// Origin of every top-level ink block, for strokes added later in block coordinates.
   pub ink_origins: HashMap<BlockId, Point>,
   /// Instances of every stroke of a top-level ink block, so it can be hidden without a rebuild.
-  pub strokes: HashMap<(BlockId, StrokeId), StrokeShapes>,
+  pub strokes: FastMap<(BlockId, StrokeId), StrokeShapes>,
   /// PDF page blocks whose document is known, rendered from tiles the host supplies.
   pub pdf: Vec<PdfSlot>,
   /// PDF assets with a page here whose preview is not drawn (left out for the tiles, or its bytes missing).
@@ -753,6 +755,7 @@ impl<'a> Builder<'a> {
     let flat = scene.parts.last().map_or(0, |p| p.flat.end);
     part.flat = flat..scene.flat.len() as u32;
     part.highlighter_end = scene.highlighter.len() as u32;
+    part.ink_end = InkAt(std::array::from_fn(|l| scene.shapes[l].len() as u32));
     self.start = now;
     scene.parts.push(part);
   }

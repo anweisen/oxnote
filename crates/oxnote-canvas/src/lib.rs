@@ -17,6 +17,7 @@ pub mod nav;
 mod owners;
 mod parts;
 pub mod pdf;
+mod places;
 mod preview;
 mod print;
 mod render;
@@ -36,6 +37,7 @@ use oxnote_core::{
   AssetId, AssetSource, Block, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PageResources,
   PdfPageContent, Point, Rect, Size, Stroke, StrokeId, TextItem,
 };
+use oxnote_ink::index::{FastMap, FastSet};
 
 pub use blocks::{BlockChange, PlacedBlock};
 pub use gpu_timer::GpuTimer;
@@ -46,6 +48,7 @@ pub use images::{
 };
 pub use nav::Navigator;
 pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
+pub use places::StrokeBelow;
 pub use preview::Preview;
 pub use scene::resolve_origins;
 pub use tip_pace::TipPace;
@@ -57,6 +60,7 @@ pub use render::{DEFAULT_IMAGE_GPU_BUDGET, FrameStats, ShapeStats};
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
 use crate::layout::{Layout, Sources};
 use crate::pdf::{Arrived, MAX_WAITING_BYTES, UploadLimits};
+use crate::places::InkAt;
 use crate::render::{ImageMark, Renderer, log_error};
 use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
 use crate::schedule::{Motion, Speed};
@@ -124,7 +128,7 @@ pub struct Canvas {
   fonts: Fonts,
   prep: Prep,
   scene: Option<Scene>,
-  /// Strokes added since the page was uploaded, in insertion order.
+  /// Strokes added since the page was uploaded, in drawing order; those without a place are last.
   added: Vec<Added>,
   added_uploads: u64,
   /// Prepared pages taken.
@@ -157,6 +161,8 @@ pub struct Canvas {
   pdf_fallback: PdfFallback,
   /// A PDF joined `pdf_fallback` while its page showed no preview: see [`Canvas::take_prepare_request`].
   prepare_wanted: bool,
+  /// This page asked for a new one because of the places of its added strokes.
+  places_asked: bool,
   /// How fast the host moves the view ([`Canvas::begin_frame`]).
   scroll_velocity: Point,
   speed: Speed,
@@ -214,6 +220,14 @@ pub enum StrokeEvent {
 }
 
 impl StrokeEvent {
+  /// The ink blocks that `events` add strokes to.
+  pub fn blocks(events: &[Self]) -> impl Iterator<Item = BlockId> + '_ {
+    events.iter().filter_map(|e| match e {
+      Self::Add(block, ..) => Some(*block),
+      Self::Remove(_) => None,
+    })
+  }
+
   pub fn change(&self) -> StrokeChange<'_> {
     match self {
       Self::Remove(key) => StrokeChange::Remove(*key),
@@ -224,6 +238,9 @@ impl StrokeEvent {
 
 struct Added {
   key: (BlockId, StrokeId),
+  /// Its place in the ink of the page, [`Default`] for highlighter ink, whose order does not show. `None`: above
+  /// everything.
+  at: Option<InkAt>,
   highlighter: bool,
   /// Lifted: drawn by the lifted overlay instead.
   hidden: bool,
@@ -279,6 +296,7 @@ impl Canvas {
       failed_images: HashSet::new(),
       pdf_fallback: PdfFallback::default(),
       prepare_wanted: false,
+      places_asked: false,
       scroll_velocity: Point::ZERO,
       speed: Speed::default(),
       begun: false,
@@ -386,6 +404,7 @@ impl Canvas {
       .upload_images(device, queue, self.upload_budget, &HashSet::new());
     self.scene = Some(scene);
     self.added.clear();
+    self.places_asked = false;
     // prepared before the drop: the lifted strokes are still drawn by the lifted overlay
     self.hide_lifted(device, queue);
   }
@@ -492,7 +511,7 @@ impl Canvas {
 
   /// Stop drawing strokes of the current page without preparing it again.
   pub fn remove_strokes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, strokes: &[(BlockId, StrokeId)]) {
-    self.update_strokes(device, queue, strokes.iter().map(|k| StrokeChange::Remove(*k)));
+    self.update_strokes(device, queue, None, strokes.iter().map(|k| StrokeChange::Remove(*k)));
   }
 
   /// Draw strokes of ink block `block` (block coordinates, block origin `origin` on the page) without preparing the
@@ -509,6 +528,7 @@ impl Canvas {
     self.update_strokes(
       device,
       queue,
+      None,
       strokes.iter().map(|s| StrokeChange::Add(block, origin, s)),
     );
   }
@@ -516,23 +536,29 @@ impl Canvas {
   /// Applies [`Canvas::remove_strokes`] and [`Canvas::add_strokes`] in order with at most one upload of the added
   /// strokes: a dropped selection replaces thousands, and an upload each costs quadratic time and GPU memory.
   ///
+  /// `below` tells where the strokes are in their blocks once all changes are made: they are drawn there, below what is
+  /// above them. Without it they are above everything on the page, and so are those of a block that the canvas does not
+  /// know yet, until [`Canvas::update_blocks`].
+  ///
   /// A stroke that was removed and comes back unchanged is drawn where it was: its neighbours in the block must be the
   /// same as then, as after an undo, else the page has to be prepared again. That is not checked.
   pub fn update_strokes<'a>(
     &mut self,
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    below: Option<&StrokeBelow<'_>>,
     changes: impl IntoIterator<Item = StrokeChange<'a>>,
   ) {
     let Some(scene) = &mut self.scene else { return };
     let mut added: Vec<Option<Added>> = std::mem::take(&mut self.added).into_iter().map(Some).collect();
-    let mut index: HashMap<_, usize> = added
+    let mut index: FastMap<_, usize> = added
       .iter()
       .enumerate()
       .filter_map(|(i, a)| Some((a.as_ref()?.key, i)))
       .collect();
     let mut hidden = Vec::new();
     let mut restored = Vec::new();
+    let mut new = Vec::new();
     let mut upload = false;
     let mut parts: HashMap<BlockId, Option<usize>> = HashMap::new();
     let mut part_of = |scene: &Scene, b: BlockId| *parts.entry(b).or_insert_with(|| scene.part_of(b));
@@ -573,6 +599,7 @@ impl Canvas {
         restored.push((key, origin, stroke));
         continue;
       }
+      new.push(key);
       let mut shapes = Vec::new();
       shape::expand_stroke(stroke, origin, &mut shapes);
       let bounds = scene::shapes_bounds(&shapes);
@@ -585,6 +612,7 @@ impl Canvas {
       index.insert(key, added.len());
       added.push(Some(Added {
         key,
+        at: None,
         highlighter: stroke.tool == InkTool::Highlighter,
         hidden: self.lifted.contains(&key),
         bounds,
@@ -595,6 +623,16 @@ impl Canvas {
     scene.bounds = scene.edges.rect();
     self.added = added.into_iter().flatten().collect();
     self.renderer.hide(queue, &hidden, None);
+    if let Some(below) = below
+      && !self.added.is_empty()
+    {
+      new.extend(restored.iter().map(|r| r.0));
+      // told of and gone again
+      let there: FastSet<_> = self.added.iter().filter(|a| a.at.is_none()).map(|a| a.key).collect();
+      new.retain(|k| there.contains(k) || scene.strokes.contains_key(k));
+      upload |= self.place_strokes(&new, below);
+    }
+    let Some(scene) = &self.scene else { return };
     let mut levels = StrokeLevels::default();
     levels.motion_tolerance = scene.motion_tolerance;
     let restored = restored.into_iter().filter_map(|(key, origin, stroke)| {
@@ -605,6 +643,9 @@ impl Canvas {
     self.renderer.restore(queue, &restored.collect::<Vec<_>>());
     if upload {
       self.upload_added(device, queue, None);
+    } else if self.added.iter().any(|a| a.at.is_some()) {
+      // the page is drawn again for what went or came back
+      self.renderer.places = self.places();
     }
   }
 
@@ -982,6 +1023,7 @@ impl Canvas {
         ink.extend_from_slice(&a.shapes);
       }
     }
+    self.renderer.places = self.places();
     self.renderer.set_delta(device, queue, &mut ink, &highlighter, area);
   }
 

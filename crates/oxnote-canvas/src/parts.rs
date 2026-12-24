@@ -8,6 +8,7 @@ use glyphon::{Buffer, Metrics};
 use oxnote_core::{Anchor, AssetId, Block, BlockId, Point, Rect};
 
 use crate::blocks::PlacedBlock;
+use crate::places::InkAt;
 use crate::scene::{Cmd, Run, Scene, TextBox, shape_runs};
 use crate::shape::Shape;
 
@@ -80,6 +81,8 @@ pub struct Part {
   pub flat: Range<u32>,
   /// The end of `Scene::highlighter` after it.
   pub highlighter_end: u32,
+  /// The end of the ink in `Scene::shapes` after it.
+  pub ink_end: InkAt,
   pub bounds: Edges,
   pub kind: PartKind,
   /// A stroke at the edge of `bounds` is gone.
@@ -114,11 +117,6 @@ impl Part {
 
   pub fn is_ink(&self) -> bool {
     matches!(self.kind, PartKind::Ink { .. })
-  }
-
-  /// Whether it hides highlighter ink of parts below it.
-  pub fn hides_highlighter(&self) -> bool {
-    self.counts.images + self.counts.boxes > 0 || self.kind == PartKind::Fixed
   }
 }
 
@@ -243,6 +241,7 @@ impl Scene {
     let n = part.counts;
     let below = at.checked_sub(1).map_or(0, |i| self.parts[i].highlighter_end);
     part.highlighter_end = below;
+    part.ink_end = self.ink_before(at);
     let flat = self.room(scene.flat.len());
     self.flat[flat.start as usize..][..scene.flat.len()].copy_from_slice(&scene.flat);
     if !scene.flat.is_empty() {
@@ -354,6 +353,7 @@ impl Scene {
       block: Some(now.block.id),
       flat: end..end,
       highlighter_end: at.checked_sub(1).map_or(0, |i| self.parts[i].highlighter_end),
+      ink_end: self.ink_before(at),
       bounds,
       kind: PartKind::Ink { joined: false },
       origin: now.origin,

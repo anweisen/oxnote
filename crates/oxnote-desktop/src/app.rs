@@ -669,8 +669,8 @@ impl Viewer {
       let caret = self.doc.as_ref().and_then(|d| d.editor.text_caret());
       let own = wet.len();
       let mut rects = None;
+      let mut again = replay(&events, self.doc.as_mut().map(|d| &mut d.editor), &mut *self.host);
       self.host.with_canvas(&mut |device, queue, canvas| {
-        replay(&events, device, queue, canvas);
         wet.extend(caret_stroke(caret.as_ref(), canvas));
         canvas.set_wet(device, queue, &wet);
         rects = canvas.block_rects().cloned();
@@ -680,15 +680,16 @@ impl Viewer {
         doc.editor.set_block_bounds(rects);
       }
       if !changed.is_empty() {
-        if self.lay_out(&changed) {
-          self.prepare_again();
-        }
+        again |= self.lay_out(&changed);
         self.host.with_canvas(&mut |device, queue, canvas| {
           wet.truncate(own);
           wet.extend(caret_stroke(caret.as_ref(), canvas));
           canvas.set_wet(device, queue, &wet);
           page_bounds = canvas.page_bounds();
         });
+      }
+      if again {
+        self.prepare_again();
       }
       self.set_page_bounds(page_bounds);
       if std::mem::take(&mut self.reset_view) {
@@ -1181,9 +1182,11 @@ impl Viewer {
         let restore = !canvas.lift_covered_by(&added_keys);
         canvas.unlift(device, queue, restore);
       }
-      replay(&events, device, queue, canvas);
     });
-    let prepare = delta.reload || self.lay_out(&delta.changed_blocks);
+    let mut prepare = replay(&events, Some(&mut doc.editor), &mut *self.host) || delta.reload;
+    if !delta.reload {
+      prepare |= self.lay_out(&delta.changed_blocks);
+    }
     self.host.with_canvas(&mut |device, queue, canvas| {
       if let Some(strokes) = &lift {
         canvas.lift(device, queue, strokes);
@@ -3038,8 +3041,16 @@ pub fn run(mut opts: Options) {
 
 type EditResult = Result<(), EditorError>;
 
-fn replay(events: &[StrokeEvent], device: &wgpu::Device, queue: &wgpu::Queue, canvas: &mut oxnote_canvas::Canvas) {
-  canvas.update_strokes(device, queue, events.iter().map(StrokeEvent::change));
+/// Shows strokes that came or went, at their places; whether the page is to be prepared again for them.
+fn replay(events: &[StrokeEvent], editor: Option<&mut NotebookEditor>, host: &mut dyn Host) -> bool {
+  let Some(editor) = editor else { return false };
+  let below = editor.stroke_below(StrokeEvent::blocks(events));
+  let mut prepare = false;
+  host.with_canvas(&mut |device, queue, canvas| {
+    canvas.update_strokes(device, queue, Some(&below), events.iter().map(StrokeEvent::change));
+    prepare = canvas.take_prepare_request();
+  });
+  prepare
 }
 
 /// What the canvas draws on top while a gesture runs: the stroke in progress, the lasso path, the selection frame.

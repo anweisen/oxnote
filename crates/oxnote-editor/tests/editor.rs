@@ -166,6 +166,31 @@ fn erase_then_undo_restores_order() {
   assert_eq!(reopen(&ed), ed.notebook());
 }
 
+/// The canvas draws a stroke that comes back at the place told here (M10-21).
+#[test]
+fn tells_what_a_stroke_lies_on() {
+  let mut ed = editor();
+  for y in [0.0, 20.0, 40.0] {
+    draw(&mut ed, &[(0.0, y), (30.0, y)]);
+  }
+  let page = ed.page().unwrap();
+  let (block, ids) = (
+    page.blocks[0].id,
+    strokes(&page).iter().map(|s| s.id).collect::<Vec<_>>(),
+  );
+  let told = |ed: &mut Editor<MemoryStorage>| {
+    let below = ed.stroke_below([block, block]);
+    ids.iter().map(|s| below(block, *s)).collect::<Vec<_>>()
+  };
+  let all = vec![Some(None), Some(Some(ids[0])), Some(Some(ids[1]))];
+  assert_eq!(told(&mut ed), all);
+  ed.set_tool(Tool::Eraser).unwrap();
+  gesture(&mut ed, PointerKind::Pen, &[(15.0, 15.0), (15.0, 25.0)]);
+  assert_eq!(told(&mut ed), [Some(None), None, Some(Some(ids[0]))]);
+  assert!(ed.undo().unwrap());
+  assert_eq!(told(&mut ed), all);
+}
+
 #[test]
 fn lasso_drag_moves_strokes_and_blocks() {
   let mut ed = editor();

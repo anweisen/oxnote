@@ -375,7 +375,11 @@ fn budget(kind: Kind, phase: &str) -> Work {
   if matches!(kind, Kind::Pdf | Kind::Pictures) {
     // a header and the few strokes of the user
     b.ink_bytes = if prepared { 48 * 1024 } else { 0 };
-    b.instances = b.instances.min(800);
+    b.instances = b.instances.min(match phase {
+      // the page draws the moved strokes, in their place
+      "drag ink drop" => 1_400,
+      _ => 800,
+    });
     b.draws = b.draws.min(5);
     // placeholders of pages and pictures
     let (page, ui) = match kind {

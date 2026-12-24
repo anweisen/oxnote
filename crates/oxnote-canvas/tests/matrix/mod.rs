@@ -446,7 +446,16 @@ impl App {
       Event::Remove(key) => StrokeChange::Remove(*key),
       Event::Add(block, origin, stroke) => StrokeChange::Add(*block, *origin, stroke),
     });
-    self.canvas.update_strokes(&self.device, &self.queue, changes);
+    let blocks = events.iter().filter_map(|e| match e {
+      Event::Add(block, ..) => Some(*block),
+      Event::Remove(_) => None,
+    });
+    let below = self.editor.stroke_below(blocks);
+    self
+      .canvas
+      .update_strokes(&self.device, &self.queue, Some(&below), changes);
+    drop(below);
+    self.wanted |= self.canvas.take_prepare_request();
   }
 
   /// Shows blocks as they are now, or has the page prepared again.
