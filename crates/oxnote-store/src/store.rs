@@ -29,15 +29,15 @@ use crate::storage::{FileStat, MemoryStorage, Storage};
 use crate::text::{TextBase, TextId, TextRef, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
-/// format, M12-7; 4: updates name their text, M12-9).
-pub const FOLDER_FORMAT: u32 = 4;
+/// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5).
+pub const FOLDER_FORMAT: u32 = 5;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
-/// erased strokes and those of deleted blocks were, M12-6).
+/// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5).
 pub const SNAPSHOT_FORMAT: u32 = 15;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -1535,15 +1535,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
         text: op.writes_text().then(random_client),
         op,
       };
-      let mut line = match serde_json::to_vec(&env) {
-        Ok(l) => l,
-        Err(e) => return (applied_count, Err(e.into())),
-      };
-      if let Err(e) = check_round_trip(&line, &env) {
+      let start = buf.len();
+      if let Err(e) = serde_json::to_writer(&mut buf, &env) {
+        return (applied_count, Err(e.into()));
+      }
+      if let Err(e) = check_round_trip(buf.get(start..).unwrap_or_default(), &env) {
         return (applied_count, Err(e));
       }
-      line.push(b'\n');
-      buf.extend_from_slice(&line);
+      buf.push(b'\n');
       pending.push(NewOp {
         key,
         time: env.time,
@@ -2846,8 +2845,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
         out.push(*page);
       }
       Op::MoveStrokes { from, to, .. } => {
-        for id in [from, to] {
-          if let Some(p) = self.resolve_block(*id)? {
+        for id in from.iter().chain(to.iter().map(|t| &t.block)) {
+          if let Some(p) = self.resolve_block(*id)?
+            && !out.contains(&p)
+          {
             self.ensure_loaded(p)?;
             out.push(p);
           }

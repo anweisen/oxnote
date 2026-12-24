@@ -221,13 +221,13 @@ fn undo_many_200_drawn_strokes_uses_one_append_and_coalesced_ops() {
   assert_eq!(appends.load(Ordering::Relaxed), 1);
   assert_eq!(
     ed.store().unwrap().op_count() - ops_before,
-    2,
-    "1 RemoveStrokes + 1 DeleteBlock for the empty ink layer"
+    1,
+    "1 RemoveStrokes, the empty ink layer stays"
   );
   let delta = ed.take_delta();
   assert_eq!(delta.removed_strokes.len(), 200);
   assert!(delta.added_strokes.is_empty());
-  assert!(ed.page().unwrap().blocks.is_empty());
+  assert!(shape(&ed.page().unwrap()).is_empty());
 
   appends.store(0, Ordering::Relaxed);
   let ops_before = ed.store().unwrap().op_count();
@@ -235,12 +235,7 @@ fn undo_many_200_drawn_strokes_uses_one_append_and_coalesced_ops() {
   assert_eq!(batch.steps, 200);
   assert!(batch.changed);
   assert_eq!(appends.load(Ordering::Relaxed), 1);
-  assert_eq!(
-    ed.store().unwrap().op_count() - ops_before,
-    3,
-    "1 TakeStrokeOrder + 1 CreateBlock + 1 AddStrokes"
-  );
-  // Recreated ink layer has a new BlockId; strokes match in exact order
+  assert_eq!(ed.store().unwrap().op_count() - ops_before, 1, "1 AddStrokes");
   let after = ed.page().unwrap();
   fn strokes_of(p: &Page) -> Vec<&Stroke> {
     p.blocks
@@ -860,7 +855,7 @@ fn important4_redo_then_undo_in_same_frame_leaves_no_ghost_stroke() {
 }
 
 #[test]
-fn minor1_burst_undo_of_layer_move_and_empty_delete_removes_layer() {
+fn minor1_burst_redo_of_layer_move_and_empty_delete_removes_layer() {
   let (mut ed, _, _, _, _) = editor_with_fault(Page::new(""));
   // Step 1: draw s1 (creates ink layer at (0, 0))
   let s1 = make_stroke(0);
@@ -873,19 +868,24 @@ fn minor1_burst_undo_of_layer_move_and_empty_delete_removes_layer() {
   // Step 3: move the empty ink layer to (30, 40)
   ed.select(vec![Item::Block(layer)]);
   ed.move_selection(30.0, 40.0).unwrap();
+  // Step 4: delete it
+  ed.select(vec![Item::Block(layer)]);
+  ed.delete_selection().unwrap();
+  assert!(ed.page().unwrap().blocks.is_empty());
   ed.take_delta();
 
-  // Burst undo all 3 steps: undoing move leaves pending pos (0, 0) while store still has (30, 40)
-  ed.undo_many(3).unwrap();
+  ed.undo_many(4).unwrap();
+  let blocks = ed.page().unwrap().blocks;
+  assert!(
+    matches!(&blocks[..], [b] if b.position == Point::ZERO),
+    "the layer stays, at its first place: {blocks:?}"
+  );
+  assert!(shape(&ed.page().unwrap()).is_empty());
+  assert_eq!(ed.redo_many(4).unwrap().steps, 4);
   assert!(
     ed.page().unwrap().blocks.is_empty(),
-    "empty ink layer must be deleted even after undoing a move in the same burst"
+    "empty ink layer must be deleted even after moving it in the same burst"
   );
-  let mut redos = 0;
-  while ed.redo().unwrap() {
-    redos += 1;
-  }
-  assert_eq!(redos, 3);
 }
 
 #[test]
@@ -1776,10 +1776,11 @@ fn chaos_burst_equivalence_long_300_seeds() {
 
 /// The blocks of `page` with their ids replaced by their order: a block that comes back gets a new id.
 fn shape(page: &Page) -> Vec<Block> {
-  let at: std::collections::HashMap<BlockId, BlockId> = (page.blocks.iter().enumerate())
+  let mut blocks = page.blocks.clone();
+  blocks.retain(|b| !matches!(&b.content, BlockContent::Ink(ink) if ink.strokes.is_empty()));
+  let at: std::collections::HashMap<BlockId, BlockId> = (blocks.iter().enumerate())
     .map(|(i, b)| (b.id, BlockId(Uuid::from_u128(i as u128))))
     .collect();
-  let mut blocks = page.blocks.clone();
   for b in &mut blocks {
     b.id = at[&b.id];
     if let Some(oxnote_core::Anchor::Block { block }) = &mut b.anchor

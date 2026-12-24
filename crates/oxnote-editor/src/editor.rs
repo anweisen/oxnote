@@ -1078,6 +1078,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   fn record(&mut self, mut applied: Vec<Change>) {
+    // undo leaves a new layer there, empty: another device may have put other ink into it, which would go with it
+    let empty = |p: &Placed| matches!(&p.block.content, BlockContent::Ink(ink) if ink.strokes.is_empty());
+    applied.retain(|c| !matches!(c, Change::Block { from: None, to: Some(p), .. } if empty(p)));
     if !applied.is_empty() {
       compact(&mut applied);
       self.undo.push(applied);
@@ -1710,6 +1713,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// The selected strokes with the page origin of their block, in page drawing order and stroke order: what a host
   /// draws moved while the selection is dragged.
   pub fn selected_strokes(&mut self) -> Result<Vec<(BlockId, Point, Stroke)>, EditorError> {
+    Ok(self.selected_at()?.1)
+  }
+
+  /// [`Editor::selected_strokes`], with the blocks they are in and where those are in the drawing order.
+  #[allow(clippy::type_complexity)]
+  fn selected_at(&mut self) -> Result<(Vec<(usize, BlockId)>, Vec<(BlockId, Point, Stroke)>), EditorError> {
     let mut by_block: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
     for item in &self.selection {
       if let Item::Stroke(b, s) = item {
@@ -1717,11 +1726,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     if by_block.is_empty() {
-      return Ok(Vec::new());
+      return Ok(Default::default());
     }
-    let order = self.cache()?.order.clone();
+    self.cache()?;
+    let places = self.places(by_block.keys().copied());
     let mut out = Vec::new();
-    for b in order {
+    for &(_, b) in &places {
       let Some(ids) = by_block.get(&b) else { continue };
       let origin = self.origin(b)?;
       let Some(BlockContent::Ink(ink)) = self.loaded(b).map(|s| &s.block.content) else {
@@ -1735,7 +1745,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           .map(|s| (b, origin, s.clone())),
       );
     }
-    Ok(out)
+    Ok((places, out))
   }
 
   fn lasso(&mut self, path: &[Point]) -> Result<(), EditorError> {
@@ -1831,11 +1841,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       .collect();
     self.cache()?;
     let moving = lift::Moving::new(selected);
-    let lifted = self.lift_selection(page, &moving, Point::new(dx, dy))?;
+    // with pictures or text the ink stays in its layer, so that the group keeps its order
+    let lifted = match moving.blocks.is_empty() {
+      true => self.lift_selection(page, Point::new(dx, dy))?,
+      false => Vec::new(),
+    };
     let mut changes = Vec::new();
     let mut selection = self.selection.clone();
     if !lifted.is_empty() {
-      selection.retain(|i| matches!(i, Item::Block(_)));
+      let gone = lifted.iter().filter_map(|c| match c {
+        Change::Move { from, .. } => Some(from.stroke.id),
+        _ => None,
+      });
+      let gone: oxnote_ink::FastSet<StrokeId> = gone.collect();
+      selection.retain(|i| matches!(i, Item::Stroke(_, s) if !gone.contains(s)));
     }
     for item in &selection {
       if let Item::Stroke(b, _) = *item {
@@ -1879,10 +1898,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     changes.extend(lifted);
-    let mut applied = self.run(changes, false)?;
+    let applied = self.run(changes, false)?;
     batch::follow(&mut self.selection, applied.iter());
-    // undo leaves the new layer there, empty: another device may have put ink into it, which would go with it
-    applied.retain(|c| !matches!(c, Change::Block { from: None, .. }));
     self.record(applied);
     Ok(())
   }

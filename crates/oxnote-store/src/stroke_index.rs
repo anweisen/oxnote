@@ -438,10 +438,25 @@ impl StrokeIndex {
 
   /// See [`crate::Op::RemoveStrokes`].
   pub(crate) fn remove(&mut self, list: &mut Vec<Stroke>, ids: &[StrokeId]) -> InkStatsDelta {
+    self.remove_some(list, ids, &mut Vec::new())
+  }
+
+  /// [`Self::remove`]; those that are not there go into `absent`.
+  pub(crate) fn remove_some(
+    &mut self,
+    list: &mut Vec<Stroke>,
+    ids: &[StrokeId],
+    absent: &mut Vec<StrokeId>,
+  ) -> InkStatsDelta {
     self.fill(list);
     let mut delta = InkStatsDelta::default();
     let mut gone: Vec<u64> = Vec::with_capacity(ids.len());
-    gone.extend(ids.iter().filter_map(|id| self.set_gone(*id, true)));
+    for id in ids {
+      match self.set_gone(*id, true) {
+        Some(label) => gone.push(label),
+        None => absent.push(*id),
+      }
+    }
     self.gone += gone.len();
     if !gone.is_sorted() {
       gone.sort_unstable();

@@ -214,21 +214,26 @@ browser test, and the frame cost of a page with 100 printouts.
 
 ### M18-5 Ink moved onto a picture
 
-Status: implemented 2026-12-24, review open (found in the review of M18-4, 2026-12-22).
+Status: implemented 2026-12-24, fix round 1 done, second review open (found in the review of M18-4, 2026-12-22).
 
 - Dragged ink that a picture, PDF page or text box with a picture above its layer would hide goes on top when it is
   dropped, in one undo step, and looks as it did while dragged, after a rebuild and after a restart. If that is so for
   one selected stroke, all of them go, in the order they are drawn in; otherwise all stay in their layers, also when
-  they leave a picture. Ink keeps its anchor. Rules: `specs/2026-12-04-m4-editor-design.md`. There is no pasting of ink
+  they leave a picture. Ink that a picture hid before the drop stays below, and so does ink selected together with
+  pictures or text (M18-6). Ink keeps its anchor. Rules: `specs/2026-12-04-m4-editor-design.md`. There is no pasting of ink
   yet: it would add strokes where drawn ones go.
 - Strokes keep their ids in the new operation `move_strokes`, so two devices that move, erase or bring back the same
-  ink end up with each stroke once (6,000 random histories of three devices, `tests/moved_ink.rs`). Rules and limits:
-  `specs/2026-12-04-m2-store-design.md`. Snapshot format 15.
-- Undo leaves the new layer there, empty.
-- Drop on a picture, 20,000 strokes in 200 blocks, editor part, before and after (`--example move_bench`, medians): 20
-  strokes 0.15 and 0.20 ms, 200 strokes 0.82 and 1.01 ms, 2,000 strokes 8.6 and 11.0 ms; 2,000 strokes of 2,000
-  imported blocks 12.3 and 19.3 ms. Dropped beside a picture, picked up and dragged: unchanged. Up to 256 strokes the
-  page is not prepared again after the drop, which it was before.
+  ink end up with each stroke once (40,000 random histories of three devices, `tests/moved_ink.rs`). Rules and limits:
+  `specs/2026-12-04-m2-store-design.md`. Snapshot format 15, folder format 5: folders of format 4 are refused, test
+  notebooks have to be imported again.
+- Undo leaves a new layer there, empty, also that of a drawing: another device may have moved other ink into it. Empty
+  layers are used again, so none pile up.
+- Drop, undo and redo next to a9c82a4 (`--example move_bench`, 8,000 and 20,000 strokes, in 200 blocks or a block each;
+  medians, ms): 2,000 strokes onto a picture 12.5 and 11.8, of 2,000 blocks 17.3 and 16.6; undo 9.1 and 9.4, 12.9 and
+  13.4. Beside a picture level or faster, picking up ink of many blocks up to 10 times faster. Onto a picture, 20
+  strokes take 0.14 and 0.17 ms, 200 strokes 0.95 and 0.98 ms: once per drop, 0.02 ms to note the strokes in two
+  blocks and 0.015 ms to make the layer. Up to 256 strokes the page is not prepared again after the drop, which it was
+  before.
 - Ink selected together with the PDF page it is on moved twice as far as the page; fixed.
 - A highlighter stroke that starts on a text box with a picture does not mark PDF text below the box any more. The
   whole box counts, as for the layer the ink goes to. Without a picture in it the text is marked as before.
@@ -258,3 +263,17 @@ export is as dark as on the canvas.
 
 Verify: editor tests for ink dragged and pasted onto a later picture (also over a PDF page), undo and redo, and two
 devices moving the same ink; an export of two overlapping highlighter blocks measured in Chromium.
+
+### M18-6 A selection with pictures or text dropped on a picture
+
+Status: open (2026-12-24, from the review of M18-5).
+
+Problem: ink that is moved together with a picture, text box, PDF page or file stays in its layer, and so do they. If
+the group is dropped on a picture that lies above it, all of it is hidden below that picture, though it shows on top
+while it is dragged. Only a selection of ink alone goes on top (M18-5).
+
+Expected: the selection goes on top as a whole, in one undo step, and keeps its order among itself, so ink that lay on a
+selected picture is on it afterwards and ink below it stays below. Two devices that move parts of it at once converge.
+
+Verify: editor tests for a picture with ink on it and below it, for a text box with ink, and for a PDF page with its
+annotations, each dropped on a later picture; undo, redo and two devices; drop and undo as fast as before.

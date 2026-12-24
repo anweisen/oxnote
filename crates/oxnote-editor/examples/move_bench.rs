@@ -2,7 +2,8 @@
 //! `cargo run --release -p oxnote-editor --example move_bench`.
 //!
 //! Pages of 8 000 and 20 000 strokes in 200 ink blocks (`few`) or a block each as an imported page has them (`each`),
-//! with 40 pictures on top beside the ink. Dropped beside the pictures or onto one, then undone and redone.
+//! with 40 pictures on top beside the ink. Dropped beside the pictures or onto one, then undone and redone. Arguments
+//! pick rows, such as `20000 each 2000 picture`.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -12,7 +13,7 @@ use oxnote_core::{
   AssetId, Block, BlockContent, ImageContent, InkContent, Notebook, Page, Point, Section, SectionEntry, SectionId, Size,
 };
 use oxnote_editor::{Editor, Item, PointerKind, Sample, Tool};
-use oxnote_store::{MemoryStorage, Store, into_ops};
+use oxnote_store::{MemoryStorage, Op, Store, into_ops};
 use uuid::Uuid;
 
 const MOVES: usize = 50;
@@ -52,11 +53,22 @@ fn median(mut v: Vec<f64>) -> f64 {
 }
 
 fn main() {
+  let only: Vec<String> = std::env::args().skip(1).collect();
   println!("ms, medians of {ROUNDS}: pick up, a move, drop, undo, redo");
   for strokes in [8_000, 20_000] {
     for each in [false, true] {
       for count in [20, 200, 2_000] {
         for (to, dx) in [("beside", 5.0), ("picture", 1600.0)] {
+          let row = [
+            strokes.to_string().as_str(),
+            if each { "each" } else { "few" },
+            count.to_string().as_str(),
+            to,
+          ]
+          .map(String::from);
+          if only.iter().zip(row.clone()).any(|(o, r)| *o != r) {
+            continue;
+          }
           let mut times = vec![Vec::new(); 5];
           for _ in 0..ROUNDS {
             let page = page(strokes, each);
@@ -70,6 +82,12 @@ fn main() {
             }));
             let mut store = Store::create(MemoryStorage::default(), nb.id, Uuid::from_u128(1)).expect("store");
             store.apply(into_ops(nb), 0).expect("ops");
+            // the first append after a large one may copy the whole log in memory, which a file never does
+            let nothing = Op::SetNotebook {
+              name: None,
+              color: None,
+            };
+            store.apply(vec![nothing], 0).expect("op");
             let mut ed = Editor::new(store);
             ed.open_page(id).expect("page");
             ed.set_tool(Tool::Lasso).expect("tool");
@@ -120,8 +138,14 @@ fn main() {
             });
           }
           let t: Vec<String> = times.into_iter().map(|t| format!("{:8.3}", median(t))).collect();
-          let blocks = if each { "each" } else { "few" };
-          println!("{strokes:>6} {blocks:<4} {count:>5} {to:<8} {}", t.join(" "));
+          println!(
+            "{:>6} {:<4} {:>5} {:<8} {}",
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            t.join(" ")
+          );
         }
       }
     }

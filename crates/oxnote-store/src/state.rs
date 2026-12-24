@@ -4,7 +4,7 @@
 //! store loads the pages an operation touches before applying it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use oxnote_core::{
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::conflict::{IdMap, IdSet, PageConflicts};
-use crate::op::{Op, Patch};
+use crate::op::{MovedStrokes, Op, Patch};
 use crate::stroke_index::{InkStatsDelta, StrokeIndex, add_to_few, same_ids, stroke_bytes};
 use crate::text::{TextBase, TextDocs, TextId, TextRef, WriterSlot, random_client};
 
@@ -87,6 +87,24 @@ pub struct MetaState {
   /// Ids of deleted groups, sections, pages, blocks and strokes; any later operation on them is ignored.
   #[serde(skip)]
   pub deleted: IdSet<Uuid>,
+  /// The strokes erased under the id of a block that was gone by then: one that was moved out of it, or that came back in
+  /// another block, is still there.
+  #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+  pub(crate) missed: BTreeSet<Uuid>,
+}
+
+impl MetaState {
+  /// The strokes in a whole new content are in sight, so they are not erased (any more).
+  fn bring_back(&mut self, content: &BlockContent) {
+    if let BlockContent::Ink(ink) = content
+      && !self.deleted.is_empty()
+    {
+      for s in &ink.strokes {
+        self.deleted.remove(&s.id.0);
+        self.missed.remove(&s.id.0);
+      }
+    }
+  }
 }
 
 /// The blocks whose page is one page id: blocks of a page that is deleted or not created yet are kept too, as the
@@ -199,7 +217,7 @@ impl PageData {
       KeptOrder::Moved(_) => 40,
     });
     let gone = self.strokes.values().map(|s| s.gone() * 40);
-    256 + self.bytes + gone.chain(orders).sum::<usize>()
+    256 + self.bytes + self.moved.len() * 24 + gone.chain(orders).sum::<usize>()
   }
 
   /// The index of ink block `block`, if it has one.
@@ -423,31 +441,56 @@ impl PageData {
     self.add_delta(delta);
   }
 
-  fn remove_strokes_op(&mut self, block: BlockId, ids: &[StrokeId]) {
-    let Some(b) = self.blocks.get_mut(&block).filter(|_| !ids.is_empty()) else {
-      return;
+  /// Returns those that the block does not have.
+  fn remove_strokes_op(&mut self, block: BlockId, ids: &[StrokeId]) -> Vec<StrokeId> {
+    if ids.is_empty() {
+      return Vec::new();
+    }
+    let Some(b) = self.blocks.get_mut(&block) else {
+      return ids.to_vec();
     };
     let BlockContent::Ink(ink) = &mut Arc::make_mut(b).block.content else {
-      return;
+      return ids.to_vec();
     };
     let list = &mut ink.strokes;
-    let delta = index_of(&mut self.strokes, block, list).remove(list, ids);
+    let mut absent = Vec::new();
+    let delta = index_of(&mut self.strokes, block, list).remove_some(list, ids, &mut absent);
     self.add_delta(delta);
+    absent
   }
 
-  /// See [`Op::MoveStrokes`]; none of `strokes` is erased, and all of them are in `moved`.
-  fn move_strokes_op(&mut self, from: BlockId, to: BlockId, strokes: Vec<Stroke>, after: Patch<StrokeId>) {
-    if self.ink(to).is_none() {
-      return;
+  /// See [`Op::MoveStrokes`]; none of the strokes is erased, and all of them are in `moved`.
+  fn move_strokes_op(&mut self, from: &[BlockId], mut to: Vec<MovedStrokes>) {
+    to.retain(|t| self.ink(t.block).is_some());
+    let ids: Vec<StrokeId> = to.iter().flat_map(|t| &t.strokes).map(|s| s.id).collect();
+    let mut absent = match from {
+      [from] => self.remove_strokes_op(*from, &ids),
+      _ => self.take_from(from, ids),
+    };
+    // they are there already, or another device put them elsewhere meanwhile
+    if !absent.is_empty() {
+      let rest: IdSet<StrokeId> = absent.drain(..).collect();
+      for t in &to {
+        let ids = t.strokes.iter().map(|s| s.id).filter(|id| rest.contains(id));
+        absent.extend(self.absent(t.block, &ids.collect::<Vec<_>>()));
+      }
+      self.take_out(&absent);
     }
-    if from != to {
-      let ids: Vec<StrokeId> = strokes.iter().map(|s| s.id).collect();
-      // another device put them elsewhere meanwhile
-      let absent = self.absent(from, &ids);
-      self.remove_strokes_op(from, &ids);
-      self.take_elsewhere(&absent, to);
+    for t in to {
+      self.add_strokes_op(t.block, t.strokes, t.after);
     }
-    self.add_strokes_op(to, strokes, after);
+  }
+
+  /// Takes strokes out of several ink blocks; those that none of them has.
+  fn take_from(&mut self, from: &[BlockId], mut ids: Vec<StrokeId>) -> Vec<StrokeId> {
+    let mut rest: IdSet<StrokeId> = ids.iter().copied().collect();
+    for id in from {
+      let strokes = self.ink(*id).unwrap_or_default().iter();
+      let there: Vec<StrokeId> = strokes.map(|s| s.id).filter(|s| rest.remove(s)).collect();
+      self.remove_strokes_op(*id, &there);
+    }
+    ids.retain(|id| rest.contains(id));
+    ids
   }
 
   /// Those of `ids` that ink block `block` does not have now.
@@ -463,13 +506,13 @@ impl PageData {
     ids.iter().copied().filter(|id| !index.has(*id)).collect()
   }
 
-  /// Those of `ids` that may be in another block than `block`; the ones in `erased` are in none.
-  fn moved_away(&mut self, block: BlockId, ids: impl Iterator<Item = StrokeId>, erased: &IdSet<Uuid>) -> Vec<StrokeId> {
+  /// Those of `ids` that may be in another block than `block`; the erased ones are in none but for the missed.
+  fn moved_away(&mut self, block: BlockId, ids: impl Iterator<Item = StrokeId>, meta: &MetaState) -> Vec<StrokeId> {
     if self.moved.is_empty() {
       return Vec::new();
     }
     let ids: Vec<StrokeId> = ids
-      .filter(|id| self.moved.contains(id) && !erased.contains(&id.0))
+      .filter(|id| self.moved.contains(id) && (!meta.deleted.contains(&id.0) || meta.missed.contains(&id.0)))
       .collect();
     match ids.is_empty() {
       true => ids,
@@ -488,14 +531,20 @@ impl PageData {
     }
   }
 
+  /// Takes strokes out of all ink blocks.
+  fn take_out(&mut self, ids: &[StrokeId]) {
+    self.take_elsewhere(ids, None);
+  }
+
   /// Takes strokes out of all ink blocks but `block`.
-  fn take_elsewhere(&mut self, ids: &[StrokeId], block: BlockId) {
+  fn take_elsewhere(&mut self, ids: &[StrokeId], block: impl Into<Option<BlockId>>) {
     if ids.is_empty() {
       return;
     }
     let ids: IdSet<StrokeId> = ids.iter().copied().collect();
+    let block = block.into();
     let mut found = Vec::new();
-    for id in self.blocks.keys().filter(|b| **b != block) {
+    for id in self.blocks.keys().filter(|b| Some(**b) != block) {
       let strokes = self.ink(*id).unwrap_or_default().iter().map(|s| s.id);
       let there: Vec<StrokeId> = strokes.filter(|s| ids.contains(s)).collect();
       if !there.is_empty() {
@@ -905,6 +954,7 @@ impl State {
         if self.meta.deleted.contains(&block.id.0) {
           return touched;
         }
+        self.meta.bring_back(&block.content);
         let id = block.id;
         let before = self.block_page(id);
         touched = Touched {
@@ -954,6 +1004,7 @@ impl State {
           after: Some(page),
         };
         if let Some(content) = content {
+          self.meta.bring_back(&content);
           let data = self.page_mut(page);
           data.take_strokes_of(id, &content);
           let index = data.index_with(id, &content);
@@ -1021,10 +1072,11 @@ impl State {
         let page = self.block_page(block);
         let data = page.and_then(|p| self.pages.get_mut(&p));
         let ids = strokes.iter().map(|s| s.id);
-        let away = data.map(|d| d.moved_away(block, ids, &self.meta.deleted));
+        let away = data.map(|d| d.moved_away(block, ids, &self.meta));
         if revive {
           strokes.iter().for_each(|s| {
             self.meta.deleted.remove(&s.id.0);
+            self.meta.missed.remove(&s.id.0);
           });
         } else {
           strokes.retain(|s| !self.meta.deleted.contains(&s.id.0));
@@ -1042,36 +1094,36 @@ impl State {
         data.add_strokes_op(block, strokes, after);
         self.sync_stats(page);
       }
-      Op::MoveStrokes {
-        from,
-        to,
-        mut strokes,
-        after,
-      } => {
-        let there = self.block_page(to);
+      Op::MoveStrokes { from, mut to } => {
+        // no operation changes the page of a block, and one that names several is damaged
+        let there = to.iter().find_map(|t| self.block_page(t.block));
         // erased ones as well: another device may bring one back into the block it knows it in
-        if let Some(home) = there.or_else(|| self.block_page(from)) {
+        if let Some(home) = there.or_else(|| from.iter().find_map(|b| self.block_page(*b))) {
           let moved = &mut self.page_mut(home).moved;
-          moved.extend(strokes.iter().map(|s| s.id));
+          moved.extend(to.iter().flat_map(|t| &t.strokes).map(|s| s.id));
         }
-        strokes.retain(|s| !self.meta.deleted.contains(&s.id.0));
-        let Some(page) = there else {
-          return touched;
-        };
-        touched = Touched {
-          block: Some(to),
-          before: Some(page),
-          after: Some(page),
-        };
-        self.page_mut(page).move_strokes_op(from, to, strokes, after);
-        self.sync_stats(page);
+        let mut seen = IdSet::default();
+        let several = to.len() > 1;
+        if several {
+          seen.reserve(to.iter().map(|t| t.strokes.len()).sum());
+        }
+        for t in &mut to {
+          let deleted = &self.meta.deleted;
+          t.strokes
+            .retain(|s| !deleted.contains(&s.id.0) && (!several || seen.insert(s.id)));
+        }
+        if let Some(page) = there {
+          self.page_mut(page).move_strokes_op(&from, to);
+          self.sync_stats(page);
+        }
       }
       Op::RemoveStrokes { block, ids } => {
         let page = self.block_page(block);
         let data = page.and_then(|p| self.pages.get_mut(&p));
-        let away = data.map(|d| d.moved_away(block, ids.iter().copied(), &self.meta.deleted));
+        let away = data.map(|d| d.moved_away(block, ids.iter().copied(), &self.meta));
         self.meta.deleted.extend(ids.iter().map(|id| id.0));
         let Some(page) = page else {
+          self.meta.missed.extend(ids.iter().map(|id| id.0));
           return touched;
         };
         touched = Touched {

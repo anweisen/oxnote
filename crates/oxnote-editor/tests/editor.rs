@@ -1819,11 +1819,11 @@ fn undo_redo_across_evicted_page() {
   ed.open_page(second).unwrap();
   let loaded = |ed: &Editor<MemoryStorage>| ed.store().unwrap().page_data(first).is_some();
   assert!(!loaded(&ed), "the drawn page left memory");
-  // the second stroke, then the first with its ink layer, undone while their page is not in memory
+  // both strokes undone while their page is not in memory
   assert!(ed.undo().unwrap());
   assert!(ed.undo().unwrap());
   let first_page = |nb: &Notebook| nb.pages().find(|p| p.id == first).unwrap().clone();
-  assert!(first_page(&ed.notebook()).blocks.is_empty());
+  assert!(normalized(&first_page(&ed.notebook())).blocks.is_empty());
   assert_eq!(reopen(&ed), ed.notebook());
   ed.open_page(second).unwrap();
   assert!(!loaded(&ed));

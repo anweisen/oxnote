@@ -22,6 +22,17 @@ fn patch<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Patch<T
   Option::<T>::deserialize(d).map(Some)
 }
 
+/// The strokes that an [`Op::MoveStrokes`] puts into one ink block. New ones there go behind `after` as for
+/// [`Op::AddStrokes`]; one that comes back to a block goes to its place there.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovedStrokes {
+  pub block: BlockId,
+  #[serde(with = "crate::compact::strokes")]
+  pub strokes: Vec<Stroke>,
+  #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+  pub after: Patch<StrokeId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Op {
@@ -142,17 +153,13 @@ pub enum Op {
     block: BlockId,
     ids: Vec<StrokeId>,
   },
-  /// Strokes go from ink block `from` to `to` on the same page, as they are here. A stroke is in one ink block at a time:
-  /// whichever operation puts it into one last takes it out of the other, also if another device moved it on meanwhile.
-  /// Erased ones stay erased. New ones in `to` go behind `after` as for [`Op::AddStrokes`]; one that comes back to a
-  /// block goes to its place there.
+  /// Strokes go from the ink blocks `from` to others on the same page, as they are here. A stroke is in one ink block at
+  /// a time: whichever operation puts it into one last takes it out of the others, also of one that `from` does not name
+  /// because another device moved it on meanwhile. Erased ones stay erased.
   MoveStrokes {
-    from: BlockId,
-    to: BlockId,
-    #[serde(with = "crate::compact::strokes")]
-    strokes: Vec<Stroke>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
-    after: Patch<StrokeId>,
+    from: Vec<BlockId>,
+    /// Each stroke once.
+    to: Vec<MovedStrokes>,
   },
   /// `block`, which is created next, takes over where the strokes of `from` were, erased ones too: undo makes a deleted
   /// ink block again under another id, and may bring back more of its strokes later.
@@ -183,8 +190,10 @@ impl Op {
     match self {
       Op::CreateBlock { block, .. } => block.content.canonicalize_ink(),
       Op::UpdateBlock { content: Some(c), .. } => c.canonicalize_ink(),
-      Op::AddStrokes { strokes, .. } | Op::MoveStrokes { strokes, .. } => {
-        strokes.iter_mut().for_each(Stroke::canonicalize)
+      Op::AddStrokes { strokes, .. } => strokes.iter_mut().for_each(Stroke::canonicalize),
+      Op::MoveStrokes { to, .. } => {
+        let strokes = to.iter_mut().flat_map(|t| &mut t.strokes);
+        strokes.for_each(Stroke::canonicalize)
       }
       _ => {}
     }
@@ -269,7 +278,8 @@ impl Op {
         content,
         ..
       } => position.is_some_and(pt) || size.flatten().is_some_and(sz) || content.as_ref().is_some_and(content_bad),
-      Op::AddStrokes { strokes, .. } | Op::MoveStrokes { strokes, .. } => ink(strokes),
+      Op::AddStrokes { strokes, .. } => ink(strokes),
+      Op::MoveStrokes { to, .. } => to.iter().any(|t| ink(&t.strokes)),
       Op::PutDocument { document } => {
         document.pages.iter().any(|p| p.size.is_some_and(sz))
           || document.removed.iter().any(|r| r.page.size.is_some_and(sz))
@@ -381,23 +391,25 @@ mod tests {
      DeleteBlock: id\n\
      AddStrokes: block strokes after revive\n\
      RemoveStrokes: block ids\n\
-     MoveStrokes: from to strokes after\n\
+     MoveStrokes: from to\n\
      TakeStrokeOrder: page block from\n\
      TextUpdate: text update\n\
      AddAsset: asset\n\
      PutDocument: document",
-    "Stroke: id tool color width fit_to_curve points\n\
+    "MovedStrokes: block strokes after\n\
+     Stroke: id tool color width fit_to_curve points\n\
      InkPoint: x y pressure width_factor tilt azimuth t_ms",
   );
 
   #[test]
   fn snapshot_format_reviewed_for_every_op_and_field() {
+    let fields = [
+      struct_fields(include_str!("op.rs"), &["MovedStrokes"]),
+      struct_fields(include_str!("../../oxnote-core/src/ink.rs"), &["Stroke", "InkPoint"]),
+    ]
+    .join("\n");
     assert_eq!(
-      (
-        crate::SNAPSHOT_FORMAT,
-        op_fields().as_str(),
-        struct_fields(include_str!("../../oxnote-core/src/ink.rs"), &["Stroke", "InkPoint"]).as_str(),
-      ),
+      (crate::SNAPSHOT_FORMAT, op_fields().as_str(), fields.as_str(),),
       REVIEWED,
       "Op, Stroke or InkPoint changed: a reader that skips the new op or field builds snapshots without it, so bump \
        SNAPSHOT_FORMAT (store.rs; AGENTS.md gotcha) unless replay is unaffected, then update REVIEWED"

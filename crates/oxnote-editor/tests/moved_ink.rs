@@ -47,7 +47,7 @@ fn devices(n: u128) -> Vec<Ed> {
   store.apply(into_ops(nb), 0).unwrap();
   let folder = store.storage().clone();
   let all = (1..=n).map(|d| {
-    let mut ed = Editor::new(Store::open(folder.clone(), Uuid::from_u128(d)).unwrap());
+    let mut ed = Editor::new(Store::open_with_cache(folder.clone(), MemoryStorage::new(), Uuid::from_u128(d)).unwrap());
     ed.open_page(id).unwrap();
     ed
   });
@@ -78,11 +78,15 @@ fn sync(from: &Ed, to: &mut Ed) {
 
 /// What `ed` writes next sorts after what others write now.
 fn get_ahead(ed: &mut Ed) {
+  write_nothing(ed, 50);
+}
+
+fn write_nothing(ed: &mut Ed, times: usize) {
   let nothing = Op::SetNotebook {
     name: None,
     color: None,
   };
-  ed.store_mut().unwrap().apply(vec![nothing; 50], 0).unwrap();
+  ed.store_mut().unwrap().apply(vec![nothing; times], 0).unwrap();
 }
 
 /// The strokes of each block in drawing order, `None` for what is not ink. Empty ink blocks are left out.
@@ -220,17 +224,142 @@ fn a_selection_goes_on_top_as_a_whole_and_stays_there() {
   check_reopened(&ed);
 }
 
-/// A picture that is moved along hides at its new place, not at its old one.
+/// Ink selected together with a picture stays in its layer: only a selection of ink alone is lifted (M18-6).
 #[test]
-fn a_picture_that_moves_along_counts_where_it_lands() {
+fn ink_that_moves_with_a_picture_stays_in_its_layer() {
   let mut ed = editor();
   ed.add_stroke(stroke(0, 10.0, 10.0)).unwrap();
   let p = picture(&mut ed, 100.0, 0.0);
-  select(&mut ed, &[0]);
-  let both = [ed.selection(), &[Item::Block(p)]].concat();
-  ed.select(both);
+  picture(&mut ed, 400.0, 0.0);
+  let both = [items(&ed), vec![Item::Block(p)]].concat();
+  ed.select(both.clone());
   ed.move_selection(100.0, 0.0).unwrap();
+  assert_eq!(order(&ed), [Some(vec![0]), None, None]);
+  // onto the other picture, which hides both
+  ed.move_selection(300.0, 0.0).unwrap();
+  assert_eq!(order(&ed), [Some(vec![0]), None, None]);
+  assert_eq!(places(&mut ed)[&0], (410.0, 10.0));
+}
+
+/// Ink that a picture hides stays hidden when both are moved a little, or only the ink.
+#[test]
+fn ink_hidden_below_a_picture_stays_hidden() {
+  let mut ed = editor();
+  ed.add_stroke(stroke(0, 150.0, 150.0)).unwrap();
+  let p = picture(&mut ed, 100.0, 100.0);
+  drag(&mut ed, &[0], 3.0, 0.0);
   assert_eq!(order(&ed), [Some(vec![0]), None]);
+  let both = [items(&ed), vec![Item::Block(p)]].concat();
+  ed.select(both);
+  ed.move_selection(5.0, 0.0).unwrap();
+  assert_eq!(order(&ed), [Some(vec![0]), None]);
+}
+
+/// Other ink of the selection goes on top without the ink that was hidden.
+#[test]
+fn hidden_ink_stays_below_when_other_ink_goes_on_top() {
+  let mut ed = editor();
+  ed.add_stroke(stroke(0, 150.0, 150.0)).unwrap();
+  ed.add_stroke(stroke(1, 10.0, 150.0)).unwrap();
+  // half of it is in sight
+  ed.add_stroke(stroke(2, 90.0, 160.0)).unwrap();
+  picture(&mut ed, 100.0, 100.0);
+  drag(&mut ed, &[0, 1, 2], 120.0, 10.0);
+  assert_eq!(order(&ed), [Some(vec![0]), None, Some(vec![1, 2])]);
+  assert_eq!(ed.selection().len(), 3, "still selected");
+  let want = HashMap::from([(0, (270.0, 160.0)), (1, (130.0, 160.0)), (2, (210.0, 170.0))]);
+  assert_eq!(places(&mut ed), want);
+  check_reopened(&ed);
+  ed.undo().unwrap();
+  assert_eq!(order(&ed), [Some(vec![0, 1, 2]), None]);
+  assert_eq!(places(&mut ed)[&0], (150.0, 150.0));
+  ed.redo().unwrap();
+  assert_eq!(places(&mut ed), want);
+  check_reopened(&ed);
+}
+
+/// Undo of a drawing leaves its layer: another device may still have ink of another origin in it.
+#[test]
+fn undo_of_a_drawing_takes_no_other_ink_with_it() {
+  for on_pdf in [false, true] {
+    let mut all = devices(2);
+    let [a, b] = &mut all[..] else { panic!() };
+    if on_pdf {
+      let options = PdfInsert {
+        pages: Some(0..1),
+        ..Default::default()
+      };
+      a.insert_pdf(&testpdf::lecture_v1(), Point::new(0.0, 0.0), options)
+        .unwrap();
+      a.clear_selection();
+    }
+    a.add_stroke(stroke(0, 10.0, 10.0)).unwrap();
+    picture(a, 100.0, 100.0);
+    sync(a, b);
+    b.add_stroke(stroke(1, 150.0, 150.0)).unwrap();
+    drag(b, &[0], 120.0, 120.0);
+    let last = order(b).pop().flatten();
+    assert_eq!(last, Some(vec![1, 0]), "in the layer of the drawing");
+    sync(b, a);
+    b.undo().unwrap();
+    // offline, still in the layer that the drawing made: this sorts between the two undos
+    write_nothing(a, 1);
+    drag(a, &[0], 3.0, 0.0);
+    b.undo().unwrap();
+    sync(a, b);
+    sync(b, a);
+    assert_eq!(
+      places(a).into_keys().collect::<Vec<_>>(),
+      [0],
+      "on a PDF page: {on_pdf}"
+    );
+    assert_eq!(places(a), places(b));
+    check_reopened(a);
+  }
+}
+
+/// However often ink goes onto a picture and back, no layers pile up.
+#[test]
+fn layers_left_by_undo_are_used_again() {
+  let mut ed = editor();
+  let options = PdfInsert {
+    pages: Some(0..1),
+    ..Default::default()
+  };
+  ed.insert_pdf(&testpdf::lecture_v1(), Point::new(300.0, 0.0), options)
+    .unwrap();
+  ed.clear_selection();
+  for i in 0..4 {
+    // by turns beside the page and on it
+    let x = if i % 2 == 0 { 10.0 } else { 350.0 };
+    ed.add_stroke(stroke(i, x, 20.0 + 10.0 * i as f32)).unwrap();
+  }
+  picture(&mut ed, 100.0, 300.0);
+  picture(&mut ed, 400.0, 300.0);
+  let before = (order(&ed), places(&mut ed));
+  let mut most = 0;
+  for round in 0..20 {
+    let strokes: &[usize] = [&[0, 1][..], &[0, 1, 2, 3], &[1], &[2]][round % 4];
+    drag(&mut ed, strokes, 120.0, 320.0);
+    assert_ne!(order(&ed), before.0);
+    let there = places(&mut ed);
+    ed.undo().unwrap();
+    assert_eq!((order(&ed), places(&mut ed)), before, "round {round}");
+    ed.redo().unwrap();
+    assert_eq!(places(&mut ed), there, "round {round}");
+    ed.undo().unwrap();
+    // and a drawing on the picture
+    ed.add_stroke(stroke(10 + round, 150.0, 350.0)).unwrap();
+    ed.add_stroke(stroke(50 + round, 450.0, 350.0)).unwrap();
+    ed.undo_many(2).unwrap();
+    let blocks = ed.page().unwrap().blocks.len();
+    if round < 4 {
+      most = blocks;
+    }
+    assert!(blocks <= most, "{blocks} blocks after round {round}");
+  }
+  assert!(most <= 10, "{most} blocks");
+  check_reopened(&ed);
 }
 
 #[test]
@@ -377,13 +506,54 @@ impl Rng {
   }
 }
 
-/// Three devices move, draw, erase, undo and redo between pictures. No stroke is ever there twice, all devices end up
-/// with what a replay of the logs gives, and only what was erased or taken back is missing.
+/// What a sync client that is not done yet leaves: the start of one log, sometimes also as a conflict copy.
+fn sync_part(rng: &mut Rng, from: &Ed, to: &mut Ed) {
+  let files = from.store().unwrap().storage().clone();
+  let logs: Vec<_> = files.files().iter().filter(|(p, _)| p.starts_with("log/")).collect();
+  let (path, data) = logs[rng.below(logs.len())];
+  let ends: Vec<usize> = (1..=data.len()).filter(|i| data[i - 1] == b'\n').collect();
+  let part = data[..ends[rng.below(ends.len())]].to_vec();
+  let storage = to.store_mut().unwrap().storage_mut();
+  if rng.below(3) == 0 {
+    storage.put(&path.replace(".jsonl", " (conflicted copy).jsonl"), part);
+  } else if storage.files().get(path).is_none_or(|old| old.len() < part.len()) {
+    storage.put(path, part);
+  }
+  to.refresh().unwrap();
+}
+
+/// The app is closed and opened again, from its snapshot.
+fn restart(ed: Ed) -> Ed {
+  let page = ed.page_id().unwrap();
+  let mut store = ed.into_store().unwrap().unwrap();
+  store.write_snapshot().unwrap();
+  let cache = store.cache().unwrap().clone();
+  let store = Store::open_with_cache(store.storage().clone(), cache, store.device()).unwrap();
+  assert!(store.cache_warm());
+  let mut ed = Editor::new(store);
+  ed.open_page(page).unwrap();
+  ed
+}
+
+/// Three devices move, draw, erase, undo and redo between pictures and on a PDF page, delete layers and start again
+/// from their snapshots. No stroke is ever there twice, all devices end up with what a replay of the logs gives, and
+/// only what was erased or taken back is missing. While logs are missing a stroke may show twice: with those it is
+/// looked at once all are there.
 fn random_history(seed: u64) {
   let mut rng = Rng(seed * 31 + 5);
+  let (on_pdf, parts) = (rng.below(2) == 0, rng.below(3) == 0);
   let mut all = devices(3);
   let first = [3, 40][rng.below(2)];
   for i in 0..first {
+    if i == first / 2 && on_pdf {
+      let options = PdfInsert {
+        pages: Some(0..1),
+        ..Default::default()
+      };
+      let at = Point::new(200.0, 50.0);
+      all[0].insert_pdf(&testpdf::lecture_v1(), at, options).unwrap();
+      all[0].clear_selection();
+    }
     let (x, y) = (rng.below(500) as f32, rng.below(500) as f32);
     all[0].add_stroke(stroke(i, x, y)).unwrap();
   }
@@ -396,12 +566,34 @@ fn random_history(seed: u64) {
   let mut trace = Vec::new();
   for step in 0..50 {
     let i = rng.below(3);
-    let what = match rng.below(12) {
+    let what = match rng.below(14) {
       0..=2 => {
         let from = (i + 1 + rng.below(2)) % 3;
         let [to, from] = all.get_disjoint_mut([i, from]).unwrap();
-        sync(from, to);
-        "sync"
+        if parts && rng.below(3) > 0 {
+          sync_part(&mut rng, from, to);
+          "sync in part"
+        } else {
+          sync(from, to);
+          "sync"
+        }
+      }
+      12 if rng.below(2) == 0 => {
+        let ed = restart(all.remove(i));
+        all.insert(i, ed);
+        "restart"
+      }
+      // one device only: a layer that two delete and bring back is there twice, as a picture would be
+      13 if erasing && i == 2 && rng.below(3) == 0 => {
+        let blocks = all[i].page().unwrap().blocks;
+        let layers = blocks.iter().filter(|b| matches!(b.content, BlockContent::Ink(_)));
+        let layers: Vec<_> = layers.map(|b| Item::Block(b.id)).collect();
+        if !layers.is_empty() {
+          let layer = layers[rng.below(layers.len())];
+          all[i].select(vec![layer]);
+          all[i].delete_selection().unwrap();
+        }
+        "delete a layer"
       }
       3..=6 => {
         let found = items(&all[i]);
@@ -443,13 +635,28 @@ fn random_history(seed: u64) {
     let storage = all[i].store().unwrap().storage().clone();
     let fresh = Store::open(storage, Uuid::from_u128(99)).unwrap();
     assert_eq!(fresh.notebook(), all[i].notebook(), "replay, {}", what());
-    let there = items(&all[i]);
-    let ids: HashSet<_> = there.iter().map(s_of).collect();
-    assert_eq!(ids.len(), there.len(), "a stroke is there twice, {}", what());
-    if !erasing {
-      assert_eq!(ids.len(), first, "a stroke is lost, {}", what());
+    if !parts {
+      check_strokes(&all[i], (!erasing).then_some(first), &what());
     }
   }
+  let what = format!("in the end, seed {seed}\n{}", trace.join("\n"));
+  for (from, to) in [(1, 0), (2, 0), (0, 1), (0, 2)] {
+    let [to, from] = all.get_disjoint_mut([to, from]).unwrap();
+    sync(from, to);
+  }
+  for ed in &all {
+    assert_eq!(ed.notebook(), all[0].notebook(), "{what}");
+    check_strokes(ed, (!erasing).then_some(first), &what);
+    check_reopened(ed);
+  }
+}
+
+/// Each is there once, and there are `count` of them.
+fn check_strokes(ed: &Ed, count: Option<usize>, what: &str) {
+  let there = items(ed);
+  let ids: HashSet<_> = there.iter().map(s_of).collect();
+  assert_eq!(ids.len(), there.len(), "a stroke is there twice, {what}");
+  assert!(count.is_none_or(|n| n == ids.len()), "a stroke is lost, {what}");
 }
 
 fn s_of(item: &Item) -> StrokeId {

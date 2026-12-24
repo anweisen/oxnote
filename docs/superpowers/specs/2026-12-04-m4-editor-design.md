@@ -112,12 +112,16 @@ reports.
   had.
 - Moved ink that a picture, PDF page or text box with a picture above its layer would hide goes above it, like ink drawn
   there (M18-5, `editor/lift.rs`). If that is so for one selected stroke, all of them go, in the order they are drawn
-  in: it looks as it did while dragged. They go to the topmost layer with the same anchor if that is above all of them
-  and not hidden there, else to a new one. Otherwise strokes stay in their layers, also when they leave a picture. The
-  anchor stays: loose ink dropped on a PDF page stays loose. Undo moves them back and leaves a new layer empty, as
-  another device may have put ink into it.
-- The ink layer is one block at (0, 0) on top of the page, created in the first stroke's undo step (undoing that
-  stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step;
+  in: it looks as it did while dragged. Two exceptions. Ink that lay completely below one picture before the drop stays
+  in its layer, whatever the rest of the selection does: nobody saw it there. And a selection that also holds pictures,
+  text boxes, PDF pages or files stays in its layers as a whole, so that the group keeps its order (M18-6). The ink goes
+  to the topmost layer with the same anchor if that is above all of it and not hidden there, else to an empty layer on
+  top of the page, else to a new one; with several anchors, one for each run of strokes with the same one. Otherwise
+  strokes stay in their layers, also when they leave a picture. The anchor stays: loose ink dropped on a PDF page stays
+  loose.
+- The ink layer is one block at (0, 0) on top of the page, created with the first stroke. Undo never deletes an ink
+  layer that was made for a stroke, a drop or a PDF page, it leaves it empty: another device may have moved other ink
+  into it (M18-5). Such layers are used again. The eraser end of a pen erases with any tool; one gesture is one undo step;
   a stroke snapped to a shape by holding still is two, the first undo gives the drawn ink back (M18-1).
   A rest taken from silence alone is undone when the next event's time shows that the app had only stalled.
 - Lasso: strokes of any ink block (imported pages have one block per stroke) by the 0.6 point fraction, other blocks

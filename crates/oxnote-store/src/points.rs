@@ -67,14 +67,15 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 fn base64_encode(data: &[u8]) -> String {
   let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
   let (chunks, rem) = data.as_chunks::<3>();
-  for c in chunks {
+  out.resize(chunks.len() * 4, 0);
+  for (c, o) in chunks.iter().zip(out.as_chunks_mut::<4>().0) {
     let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
-    out.extend_from_slice(&[
+    *o = [
       ALPHABET[(n >> 18) as usize & 63],
       ALPHABET[(n >> 12) as usize & 63],
       ALPHABET[(n >> 6) as usize & 63],
       ALPHABET[n as usize & 63],
-    ]);
+    ];
   }
   if !rem.is_empty() {
     let n = (u32::from(rem[0]) << 16) | (u32::from(*rem.get(1).unwrap_or(&0)) << 8);

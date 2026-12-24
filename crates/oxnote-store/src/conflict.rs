@@ -1180,9 +1180,16 @@ impl ConflictTracker {
       Op::DeleteBlock { id } => self.delete_block(key, *id, state),
       Op::CreateBlock { page, block, .. } => self.create_block(key, *page, block.id, state),
       Op::TextUpdate { text, .. } => self.type_text(key, *text, state),
-      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } | Op::MoveStrokes { to: block, .. } => {
+      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
         if let Some(place) = self.place(key, *block, state) {
           self.write_block(key, *block, &place, state);
+        }
+      }
+      Op::MoveStrokes { to, .. } => {
+        for t in to {
+          if let Some(place) = self.place(key, t.block, state) {
+            self.write_block(key, t.block, &place, state);
+          }
         }
       }
       Op::TakeStrokeOrder { .. } | Op::AddAsset { .. } | Op::PutDocument { .. } => {}

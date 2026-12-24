@@ -635,10 +635,22 @@ fn hidden_ink_stays_hidden_when_it_is_adopted() {
       assert!((2..=3).contains(&below), "below the picture, {what}: {inks:?}");
       assert_eq!(below + count(picture, usize::MAX), 2 + shown, "{what}: {inks:?}");
       reopen_equal(&ed);
+      let inked = |mut p: Page| {
+        p.blocks
+          .retain(|b| !matches!(&b.content, BlockContent::Ink(ink) if ink.strokes.is_empty()));
+        p
+      };
       ed.undo().unwrap();
-      assert_eq!(ed.page().unwrap(), before, "{what}");
+      assert_eq!(inked(ed.page().unwrap()), inked(before.clone()), "{what}");
       ed.redo().unwrap();
       assert_eq!(ed.page().unwrap().blocks.len(), page.blocks.len(), "{what}");
+      // the layers that undo leaves are used again
+      for _ in 0..5 {
+        ed.undo().unwrap();
+        ed.delete_pdf_pages(doc, 0..1).unwrap();
+        assert!(ed.page().unwrap().blocks.len() <= page.blocks.len() + 1, "{what}");
+      }
+
       reopen_equal(&ed);
     }
   }

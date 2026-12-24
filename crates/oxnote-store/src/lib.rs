@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! <name>.oxnote/
-//!   oxnote.json                  {"format":4,"notebook":"<uuid>"}
+//!   oxnote.json                  {"format":5,"notebook":"<uuid>"}
 //!   log/<device>/<n>.jsonl       operations of one device, 8-digit segment counter
 //!   assets/<h0h1>/<sha256 hex>   asset bytes
 //! ```
@@ -36,7 +36,7 @@ pub use cache_codec::fuzz_cache_payload;
 pub use import::{into_ops, into_page_op_batches, ops_for_notebook};
 pub use installation::{Installation, Lock, MemoryInstallation, OwnLog};
 pub use key::{KeyError, key_between, keys_between};
-pub use op::{Envelope, Op, OrderKey, Patch};
+pub use op::{Envelope, MovedStrokes, Op, OrderKey, Patch};
 pub use segment::{ParsedSegment, parse_segment};
 pub use state::{BlockState, MetaState, PageData, PageState};
 pub use status::{
