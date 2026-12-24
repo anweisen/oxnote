@@ -173,7 +173,7 @@ comparing 40 builds (incl. 4-byte UTF-8 and adjacent same-style runs), and a for
 
 ### M12-6 Undo draws a stroke on top after another device erased its neighbour
 
-Status: implemented (2026-12-24; from the second re-review of M19-2, older than M12). An erased stroke keeps its place in
+Status: done (2026-12-24; from the second re-review of M19-2, older than M12). An erased stroke keeps its place in
 its ink block and comes back there, also in a layer that undo made again, and a new stroke is above all that may come
 back; rules and storage: [store design](../specs/2026-12-04-m2-store-design.md) (conflict rules). New op
 `take_stroke_order` (160 bytes for each layer made again), snapshot format 14. Tests, both named `stroke_order.rs`: in
@@ -283,7 +283,7 @@ again.
 
 ### M12-10 A section made in a deleted group can land at the top
 
-Status: implemented (2026-12-24, found while M12-2 was made; older than M12). A missing parent is never a cycle, however
+Status: done (2026-12-24, found while M12-2 was made; older than M12). A missing parent is never a cycle, however
 few entries there are; snapshot format 12, as older snapshots can hold the section at the top. Tests in
 `oxnote-store/tests/lost_edits.rs`: a section and a group made in the only group while that is deleted, in both orders,
 and the random histories (3,000 seeds), in which every entry can be deleted now.

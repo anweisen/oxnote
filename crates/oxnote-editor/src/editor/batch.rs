@@ -1066,7 +1066,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         (entry.order, entry.again) = (None, again);
         entry.content_replaced = true;
         batch.stroke_delta.remove(&new);
-        let idx = batch.push_create_block(new, page, placed, again);
+        // nothing to take over if the layer comes back with all it ever had
+        let from = again.filter(|b| batch.deletes(*b) || !self.has_all_strokes(page, *b, &placed.block.content));
+        let idx = batch.push_create_block(new, page, placed, from);
         if new != id {
           batch.remap.insert(id, new);
           batch.remap_ops.push((id, new, idx));

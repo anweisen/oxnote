@@ -232,7 +232,10 @@ Conflict rules, all following from replay order:
   A whole new content counts what it leaves out as erased.
 - A deleted ink block leaves the order of its strokes in the page (16 bytes each). Undo makes the block again under
   another id, as a deleted id never comes back, and `take_stroke_order` before its `create_block` hands the order over.
-  If another device took it first, the order comes from the block that has it now.
+  If another device took it first, the order comes from the block that has it now. Without strokes to hand over (the
+  layer comes back with all it ever had) the operation is not written. Limit: strokes that one device draws in a layer
+  while another deletes it are not in that order. If the first one deletes the layer too, undoes that and draws on, its
+  newest strokes can end up at the bottom of the layer, the same on every device.
 - Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries
   `revive: true`, which only an intentional restore sets (undo of an erase, redo, a new stroke). So a stroke moved
   (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does

@@ -61,6 +61,9 @@ pub(crate) struct StrokeIndex {
   gone: usize,
   /// The last of all strokes and its label.
   last: Option<(u64, StrokeId)>,
+  /// Labels of the strokes that went in between two others last, each with the one that follows it: what another device
+  /// drew meanwhile comes one behind the other, and two others may do so by turns.
+  gaps: [(u64, u64); 2],
 }
 
 impl StrokeIndex {
@@ -92,6 +95,7 @@ impl StrokeIndex {
       filled: false,
       twice: false,
       last,
+      gaps: Default::default(),
     }
   }
 
@@ -321,6 +325,11 @@ impl StrokeIndex {
         self.last = Some((label, s.id));
       }
       (before, next) = (Some(label), Some(high));
+      if high != u64::MAX {
+        // the oldest one goes, but one that ends here now would be wrong
+        let [first, second] = self.gaps;
+        self.gaps = [(label, high), if first.0 == low { second } else { first }];
+      }
       labels.push(label);
       coming.push(s);
     }
@@ -341,6 +350,9 @@ impl StrokeIndex {
   fn after(&self, label: u64, coming: bool) -> u64 {
     if self.last.is_none_or(|l| l.0 <= label) {
       return u64::MAX;
+    }
+    if let Some(gap) = self.gaps.iter().find(|g| g.0 == label && g.1 > label && !coming) {
+      return gap.1;
     }
     let there = self.labels.get(self.labels.partition_point(|l| *l <= label));
     let there = there.copied().unwrap_or(u64::MAX);
@@ -371,6 +383,7 @@ impl StrokeIndex {
     self.recent = IdMap::default();
     self.labels = Arc::new(self.labels.iter().map(|l| new(*l)).collect());
     self.last = self.last.map(|(l, id)| (new(l), id));
+    self.gaps = Default::default();
     new
   }
 
@@ -581,6 +594,31 @@ mod tests {
     };
     let even: Vec<_> = all.iter().step_by(2).map(|s| s.id).collect();
     assert_eq!(ids(&ink.strokes), even);
+  }
+
+  /// Two devices, and three, that drew on the same page without contact: their strokes come by turns.
+  #[test]
+  fn strokes_of_several_devices_look_at_few_strokes() {
+    for devices in [2, 3] {
+      let base = strokes(1000);
+      let mut list = base.clone();
+      let mut index = StrokeIndex::new(&list, &[]);
+      index.remove(&mut list, &[base[3].id]);
+      let mut last = vec![base[999].id; devices];
+      let mut drawn = vec![Vec::new(); devices];
+      LOOKUPS.set(0);
+      for i in 0..1500 {
+        let device = i % devices;
+        let stroke = strokes(1).remove(0);
+        drawn[device].push(stroke.id);
+        index.add(&mut list, vec![stroke.clone()], Some(Some(last[device])));
+        last[device] = stroke.id;
+      }
+      assert!(LOOKUPS.get() < 1500 * 20, "{devices} devices: {}", LOOKUPS.get());
+      // whole runs, the last device first
+      let want: Vec<_> = drawn.into_iter().rev().flatten().collect();
+      assert_eq!(ids(&list)[999..], want);
+    }
   }
 
   #[test]
