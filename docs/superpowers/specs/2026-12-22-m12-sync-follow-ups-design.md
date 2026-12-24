@@ -258,7 +258,9 @@ unknown to the writer, everything else up to `seen` is known: a file that never 
 - **Nothing is read again when a gap becomes known.** The first version cut the operations of a device at the gaps that
   were named, and a store that had read the late operations replayed the whole notebook, on the UI thread, for each new
   one. The price now is one more entry for each further segment in which a device wrote to the same item. A snapshot
-  names the item once for all its writes, so opening costs the same.
+  names the item once for all its writes, so opening costs the same for a device alone. Where several devices write the
+  same pages in many segments (2,000 pages, 3 devices), the snapshot is 2 MB larger, opening it takes 1.5 ms longer on
+  the load thread, preparing it 0.08 ms on the UI thread.
 - **What the newest write still hides.** Within one segment a device can have read an older write and not the newest. If
   it then moves the block out of a deleted page, both count as left behind. Against an oracle that keeps every write, 7
   of 40,000 conflicts are not listed for such reasons (13 before segments counted), none is listed wrongly.
@@ -293,7 +295,9 @@ Limits, on the desktop:
 
 - Another version **of the same length**, or one that is longer and has a line end at the same place, shows about 5 to 7 s
   after the file last changed, not at the next look. While a file changes at least every 3 s: after at most 5 looks and
-  the one that reads it, about 12 s, plus the time a slow share takes to deliver the file.
+  the one that reads it, about 12 s, plus the time a slow share takes to deliver the file. A look that falls into a
+  stroke follows 0.2 s later, but where the last one took over 1 ms (a slow share, hundreds of segments) only if none
+  came for 6 s, so that writing there is not stopped more often: about 30 s then.
 - Until then edits are appended to it. If the version is whole they stay, and if it was another installation's, the id
   is given up as after any clash. If it is **damaged** (a line that cannot be read), every reader stops there: the edits
   of these seconds are in the file, but no device shows them, this one neither once it has noticed. Before the check

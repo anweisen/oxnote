@@ -104,6 +104,10 @@ fn idle_flush() -> Duration {
 
 /// How often the notebook folder is looked at.
 const LOOK: Duration = Duration::from_secs(2);
+/// A look that a stroke put off follows right after it if the last one took less than this. On a slow share it waits for
+/// its turn, but not longer than [`LOOK_AT_LATEST`].
+const QUICK_LOOK: Duration = Duration::from_millis(1);
+const LOOK_AT_LATEST: Duration = Duration::from_secs(6);
 
 /// So much longer the comparison of the files with what was read takes, as on a slow share: tests set
 /// `OXNOTE_COMPARE_DELAY_MS`.
@@ -2034,6 +2038,7 @@ impl Viewer {
     cx.spawn(async move |this, cx| {
       let mut comparing: Option<gpui::Task<()>> = None;
       let mut pause = LOOK;
+      let (mut looked, mut took) = (Instant::now(), Duration::ZERO);
       loop {
         cx.background_executor().timer(pause).await;
         let busy = comparing.as_ref().is_some_and(|t| !t.is_ready());
@@ -2048,10 +2053,14 @@ impl Viewer {
           }
           // a gesture in progress finishes first, but who writes without a pause must not put the look off for long
           if this.inking || !this.commands.is_empty() {
-            pause = LOOK / 10;
+            if took < QUICK_LOOK || looked.elapsed() >= LOOK_AT_LATEST {
+              pause = LOOK / 10;
+            }
             return Some(None);
           }
+          looked = Instant::now();
           let refreshed = doc.editor.refresh();
+          took = looked.elapsed();
           let changed = matches!(refreshed, Ok(n) if n > 0);
           let failed = refreshed.is_err();
           let writable = doc.editor.store().map(|s| s.writable());
