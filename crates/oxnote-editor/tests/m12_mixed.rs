@@ -83,6 +83,18 @@ fn shown(blocks: &[Block]) -> Shown {
   out
 }
 
+fn picture(ed: &mut Ed, x: f32, y: f32) {
+  ed.insert_image(
+    b"\x89PNG\r\n\x1a\n0123456789",
+    (400, 400),
+    Point::new(x, y),
+    200.0,
+    None,
+  )
+  .unwrap();
+  ed.clear_selection();
+}
+
 fn page_blocks(nb: &Notebook) -> Vec<Block> {
   nb.pages()
     .filter(|p| p.id == PAGE)
@@ -238,7 +250,13 @@ impl World {
     let off = |n: &str| std::env::var(n).is_ok_and(|v| v == "0");
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678);
     let origin = MemoryInstallation::new(device(1));
-    let start = written(origin.clone());
+    let start = {
+      let mut ed = open(written(origin.clone()), origin.clone());
+      picture(&mut ed, 60.0, 60.0);
+      let mut store = ed.into_store().unwrap().unwrap();
+      store.end_session();
+      store.into_storage().files
+    };
     let count = 2 + r.below(3);
     let clones = !off("MIXED_CLONES") && r.one_in(2);
     let machines = (0..count)
@@ -266,7 +284,7 @@ impl World {
       touched_tokens: HashSet::new(),
       touched_strokes: HashSet::new(),
       layer_of: HashMap::new(),
-      layers_deleted: false,
+      layers_deleted: true,
       order: HashSet::new(),
       delete_layers: !off("MIXED_LAYERS") && r.one_in(2),
       r,
@@ -389,7 +407,7 @@ impl World {
         }
         format!("draws {ids:?}")
       }
-      10 | 11 => {
+      10 | 11 | 29..=31 => {
         let all: Vec<Item> = before
           .strokes
           .iter()
@@ -398,9 +416,17 @@ impl World {
         let ed = self.machines[i].ed.as_mut().unwrap();
         let (at, n) = (r.below(all.len()), 1 + r.below(3));
         ed.select(all.into_iter().skip(at).take(n).collect());
-        if r.one_in(4) {
-          ed.move_selection(3.0, 0.0).map_err(mix)?;
+        if !r.one_in(4) {
+          let (dx, dy) = if r.one_in(3) {
+            (0.0, 300.0)
+          } else {
+            (r.below(160) as f32, -(r.below(120) as f32))
+          };
+          ed.move_selection(dx, dy).map_err(mix)?;
           "moves strokes".into()
+        } else if r.one_in(6) {
+          picture(ed, r.below(200) as f32, r.below(200) as f32);
+          "adds a picture".into()
         } else {
           ed.delete_selection().map_err(mix)?;
           "erases".into()
