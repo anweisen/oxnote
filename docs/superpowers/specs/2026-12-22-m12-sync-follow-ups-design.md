@@ -148,6 +148,9 @@ twice). The finished list (200) and the counts are kept, so reading the status c
   even if their device had read that delete, as with a page that moves into a deleted section. Out of a page that is
   gone, those its writer had not seen stay behind.
 
+**The count** is exact beyond the 200 that are listed and the same in every order of arrival: each item, page or block
+holds the pairs of field and devices that are counted, and a deleted block the devices whose edits it took.
+
 **Replaced texts** are a kind of their own, `text_replaced` ("typing lost to a replaced text"): the winner is the
 operation that replaced the text as a whole, the loser the newest update of each other device for the text before that
 the replacement had not seen. Each block remembers the ids of its earlier texts with what replaced them, so an update
@@ -177,4 +180,7 @@ replay does. The folder format stays 4. Reporting only: the merged notebook does
   including the case where the deleting device wrote last; moves in and out of what is deleted, undo, waiting and
   damaged updates. Random histories of three devices are compared with an oracle that keeps every write
   (`OXNOTE_LOST_EDITS` for more rounds); live, fresh, from a snapshot and file by file all give one list.
+- The kept list (`oxnote-store/src/conflict.rs`): random operations of up to six devices, some with a device id used
+  twice, on a list of 4; after each one the kept list is the one worked out anew and the one from a snapshot, and the
+  counts are those of a list without a limit (`OXNOTE_KEPT_LIST` for more rounds).
 - The replay fuzz target also reads copies.

@@ -341,14 +341,50 @@ impl SharedWrites {
   }
 }
 
-/// The first delete of an item in the common order, and what it was in then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gone {
+  Container,
+  /// A block whose page was gone already.
+  Hidden,
+  /// A block whose page was there: the delete took its edits, wherever the page goes later.
+  Shown,
+}
+
+/// The first delete of an item in the common order.
 #[derive(Clone, Copy, Debug)]
 struct Deleted {
   key: OrderKey,
-  /// Not of a block whose page was there: the delete took its edits, wherever the page goes later.
-  parent: Option<Uuid>,
-  /// Not a block.
-  container: bool,
+  gone: Gone,
+  /// What the item was in then. Of [`Gone::Shown`] the first device whose lost edits are counted, see
+  /// [`ConflictTracker::more_losers`].
+  of: Option<Uuid>,
+}
+
+impl Deleted {
+  fn parent(&self) -> Option<Uuid> {
+    self.of.filter(|_| self.gone != Gone::Shown)
+  }
+
+  fn container(&self) -> bool {
+    self.gone == Gone::Container
+  }
+}
+
+/// The conflicts of an item that are counted, each once however often it repeats: field (none for merged typing) and the
+/// two devices.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Counted(Vec<(Option<Field>, Uuid, Uuid)>);
+
+impl Counted {
+  /// Whether it is new.
+  fn add(&mut self, field: Option<Field>, a: OrderKey, b: OrderKey) -> bool {
+    let one = (field, a.device.min(b.device), a.device.max(b.device));
+    let new = !self.0.contains(&one);
+    if new {
+      self.0.push(one);
+    }
+    new
+  }
 }
 
 /// A write whose fate depends on where its page, group or section is in the end, beyond what [`Lost`] needs. Made while
@@ -533,6 +569,10 @@ pub(crate) struct ConflictTracker {
   /// Writes that are gone with an item, or with a block that left the page, and that a delete can have taken.
   gone: IdMap<Uuid, Writers>,
   held: IdMap<Uuid, Vec<Held>>,
+  /// Of the fields of groups, sections and pages that are not deleted, and of the notebook.
+  counted: IdMap<Uuid, Counted>,
+  /// Of blocks that lost edits of several devices to their delete, those after the first ([`Deleted::of`]).
+  more_losers: IdMap<Uuid, Vec<Uuid>>,
   /// Per page the deleted blocks that `gone` or `held` has something of.
   gone_blocks: IdMap<Uuid, Vec<Uuid>>,
   /// What was recorded while replaying, newest first, at most [`KEPT`].
@@ -549,6 +589,9 @@ pub(crate) struct ConflictTracker {
   rebuild: bool,
   /// What the operation being applied can have hidden, shown or lost.
   touched: Vec<Uuid>,
+  /// Instead of [`KEPT`].
+  #[cfg(test)]
+  limit: Option<usize>,
 }
 
 /// A key in the snapshot: index of the device, clock, seq. A notebook has tens of thousands of them.
@@ -573,10 +616,15 @@ struct SavedTracker<'a> {
   writes: Vec<(Uuid, SavedKey)>,
   fields: Vec<(Uuid, Field, SavedKey)>,
   page_writes: Vec<(Uuid, SavedKey)>,
+  /// What the item was in, and whether it is a [`Gone::Container`]; without those of [`Gone::Shown`].
   deletes: Vec<(Uuid, SavedKey, Option<Uuid>, bool)>,
+  /// Of [`Gone::Shown`], with the index of the device.
+  shown_deletes: Vec<(Uuid, SavedKey, Option<usize>)>,
   containers: bool,
   gone: Vec<(Uuid, SavedKey)>,
   held: Vec<SavedHeld>,
+  counted: Vec<(Uuid, Cow<'a, Counted>)>,
+  more_losers: Vec<(Uuid, Cow<'a, [Uuid]>)>,
   /// Of [`AllLost`] what nothing can change: block, replacement, typing.
   replaced: Vec<(Uuid, SavedKey, SavedKey)>,
   conflicts: Cow<'a, VecDeque<Conflict>>,
@@ -625,14 +673,25 @@ impl Serialize for ConflictTracker {
         replaced: h.replaced.map(&mut save),
       }));
     }
+    let counted = self.counted.iter();
+    saved.counted.extend(counted.map(|(id, c)| (*id, Cow::Borrowed(c))));
+    let losers = self.more_losers.iter();
+    saved
+      .more_losers
+      .extend(losers.map(|(id, l)| (*id, Cow::Borrowed(l.as_slice()))));
     let replaced = self.lost.finals();
     saved
       .replaced
       .extend(replaced.map(|l| (l.group.item, save(l.winner), save(l.loser))));
-    let deletes = self.deletes.iter();
-    saved
-      .deletes
-      .extend(deletes.map(|(id, d)| (*id, save(d.key), d.parent, d.container)));
+    for (id, d) in &self.deletes {
+      let key = save(d.key);
+      if d.gone == Gone::Shown {
+        let first = d.of.map(|device| save(OrderKey { device, ..d.key }).0);
+        saved.shown_deletes.push((*id, key, first));
+      } else {
+        saved.deletes.push((*id, key, d.of, d.container()));
+      }
+    }
     saved.devices = devices;
     saved.serialize(serializer)
   }
@@ -682,21 +741,30 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
       let lost = Lost::new(true, block, load(by)?, load(typed)?, Uuid::nil());
       out.lost.all.insert(lost);
     }
-    out.deletes.reserve(saved.deletes.len());
-    for (id, key, parent, container) in saved.deletes {
+    let counted = saved.counted.into_iter();
+    out.counted = counted.map(|(id, c)| (id, c.into_owned())).collect();
+    let losers = saved.more_losers.into_iter();
+    out.more_losers = losers.map(|(id, l)| (id, l.into_owned())).collect();
+    out.deletes.reserve(saved.deletes.len() + saved.shown_deletes.len());
+    for (id, key, of, container) in saved.deletes {
       let key = load(key)?;
-      let deleted = Deleted { key, parent, container };
+      let gone = if container { Gone::Container } else { Gone::Hidden };
       if container {
         out.last_delete = out.last_delete.max(Some(key));
       }
-      out.deletes.insert(id, deleted);
+      out.deletes.insert(id, Deleted { key, gone, of });
     }
-    let blocks = |id: &&Uuid| out.deletes.get(id).is_some_and(|d| !d.container);
+    for (id, key, first) in saved.shown_deletes {
+      let of = first.map(|d| load((d, 0, 0))).transpose()?.map(|k| k.device);
+      let (key, gone) = (load(key)?, Gone::Shown);
+      out.deletes.insert(id, Deleted { key, gone, of });
+    }
+    let blocks = |id: &&Uuid| out.deletes.get(id).is_some_and(|d| !d.container());
     let mut gone: Vec<Uuid> = out.gone.keys().chain(out.held.keys()).filter(blocks).copied().collect();
     gone.sort_unstable();
     gone.dedup();
     for id in gone {
-      if let Some(page) = out.deletes.get(&id).and_then(|d| d.parent) {
+      if let Some(page) = out.deletes.get(&id).and_then(Deleted::parent) {
         out.gone_blocks.entry(page).or_default().push(id);
       }
     }
@@ -755,6 +823,8 @@ impl From<SavedPage<'_>> for PageConflicts {
 struct BlockChanges {
   #[serde(rename = "f", default, skip_serializing_if = "Fields::is_empty")]
   fields: Fields,
+  #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
+  counted: Option<Box<Counted>>,
   /// Text updates of the text that the block has now, apart from those in [`Held`].
   #[serde(rename = "t", default, skip_serializing_if = "Writers::is_empty")]
   typed: Writers,
@@ -805,6 +875,14 @@ impl ConflictTracker {
     Self { notebook, ..self }
   }
 
+  fn limit(&self) -> usize {
+    #[cfg(test)]
+    if let Some(limit) = self.limit {
+      return limit;
+    }
+    KEPT
+  }
+
   /// Forget everything (before a full replay).
   pub(crate) fn reset(&mut self) {
     *self = Self {
@@ -825,6 +903,8 @@ impl ConflictTracker {
       containers: self.containers,
       gone: self.gone.clone(),
       held: self.held.clone(),
+      counted: self.counted.clone(),
+      more_losers: self.more_losers.clone(),
       conflicts: self.conflicts.clone(),
       count: self.count,
       merged: self.merged,
@@ -871,7 +951,7 @@ impl ConflictTracker {
     self.list.clear();
     let mut lost = self.lost.listed.values().peekable();
     let mut recorded = self.conflicts.iter().peekable();
-    while self.list.len() < KEPT {
+    while self.list.len() < self.limit() {
       let first = match (recorded.peek(), lost.peek()) {
         (Some(c), Some(l)) => c.winner.max(c.loser) >= l.at,
         (c, _) => c.is_some(),
@@ -897,7 +977,7 @@ impl ConflictTracker {
       // nearly all pages are in sections that are still there: those are not looked up one by one
       let hidden = meta.pages.iter().filter(|(_, p)| !shown.contains(&p.section.0));
       out.extend(hidden.map(|(id, _)| id.0));
-      out.extend(self.deletes.iter().filter(|(_, d)| d.container).map(|(id, _)| *id));
+      out.extend(self.deletes.iter().filter(|(_, d)| d.container()).map(|(id, _)| *id));
     }
     out.sort_unstable();
     out.dedup();
@@ -1059,8 +1139,10 @@ impl ConflictTracker {
         for (field, _) in fields.into_iter().filter(|f| f.1) {
           if let Some(prev) = changes.fields.set(field, key)
             && shown
+            && self.unknown(key, prev)
           {
-            self.report(ConflictKind::Overwritten, id.0, Some(field), key, prev);
+            let new = changes.counted.get_or_insert_default().add(Some(field), key, prev);
+            self.report(ConflictKind::Overwritten, id.0, Some(field), key, prev, new);
           }
         }
         if content.is_some() {
@@ -1097,8 +1179,8 @@ impl ConflictTracker {
     let hidden = page.is_some_and(|p| !self.hidden_by(Some(p.0), &state.meta).is_empty());
     let deleted = Deleted {
       key,
-      parent: page.filter(|_| hidden).map(|p| p.0),
-      container: false,
+      gone: if hidden { Gone::Hidden } else { Gone::Shown },
+      of: page.filter(|_| hidden).map(|p| p.0),
     };
     self.deletes.entry(id.0).or_insert(deleted);
     let Some(page) = page else { return };
@@ -1109,7 +1191,7 @@ impl ConflictTracker {
       let held = held.iter().map(|h| h.write).filter(|w| self.is_lost(*w, key));
       held.for_each(|w| unknown.note(w));
       for w in unknown.all().iter().rev() {
-        self.report(ConflictKind::DeleteWon, id.0, None, key, *w);
+        self.block_lost(id.0, key, *w);
       }
       return self.left(page, &writes, state);
     }
@@ -1199,8 +1281,11 @@ impl ConflictTracker {
     }
     if let Some(last) = last
       && !self.is_deleted(place.page)
+      && self.unknown(key, last)
     {
-      self.report(ConflictKind::TextMerged, id.0, None, key, last);
+      let changes = state.conflicts_mut(place.page).changes(id);
+      let new = changes.counted.get_or_insert_default().add(None, key, last);
+      self.report(ConflictKind::TextMerged, id.0, None, key, last, new);
     }
   }
 
@@ -1267,11 +1352,42 @@ impl ConflictTracker {
     }
   }
 
-  /// Records a conflict if `winner`, the operation being applied, did not know `loser`.
-  fn report(&mut self, kind: ConflictKind, item: Uuid, field: Option<Field>, winner: OrderKey, loser: OrderKey) {
-    if !self.unknown(winner, loser) {
+  /// The delete of a block on a page that was there took `loser`, if one did not know the other.
+  fn block_lost(&mut self, block: Uuid, delete: OrderKey, loser: OrderKey) {
+    if !self.unknown(delete, loser) {
       return;
     }
+    let Some(deleted) = self.deletes.get_mut(&block) else {
+      return;
+    };
+    let new = match deleted.of {
+      None => {
+        deleted.of = Some(loser.device);
+        true
+      }
+      Some(first) if first == loser.device => false,
+      Some(_) => {
+        let more = self.more_losers.entry(block).or_default();
+        let new = !more.contains(&loser.device);
+        if new {
+          more.push(loser.device);
+        }
+        new
+      }
+    };
+    self.report(ConflictKind::DeleteWon, block, None, delete, loser, new);
+  }
+
+  /// Records a conflict of two operations that did not know each other. `new`: not a repeat, which is not counted.
+  fn report(
+    &mut self,
+    kind: ConflictKind,
+    item: Uuid,
+    field: Option<Field>,
+    winner: OrderKey,
+    loser: OrderKey,
+    new: bool,
+  ) {
     let conflict = Conflict {
       kind,
       item,
@@ -1294,16 +1410,15 @@ impl ConflictTracker {
       {
         self.list.remove(i);
       }
-    } else {
-      self.count += 1;
-      self.merged += u64::from(kind == ConflictKind::TextMerged);
     }
+    self.count += u64::from(new);
+    self.merged += u64::from(new && kind == ConflictKind::TextMerged);
     if !self.stale && !self.rebuild {
       self.list.push_front(conflict.clone());
-      self.list.truncate(KEPT);
+      self.list.truncate(self.limit());
     }
     self.conflicts.push_front(conflict);
-    self.conflicts.truncate(KEPT);
+    self.conflicts.truncate(self.limit());
   }
 
   /// `from`, `to`: see [`Self::write`]; `from` is `None` if there is no such item.
@@ -1327,8 +1442,11 @@ impl ConflictTracker {
     };
     let moved = self.write_live(key, item, from, to, meta);
     for (field, _) in set {
-      if let Some(prev) = self.fields.entry(item).or_default().set(*field, key) {
-        self.report(ConflictKind::Overwritten, item, Some(*field), key, prev);
+      if let Some(prev) = self.fields.entry(item).or_default().set(*field, key)
+        && self.unknown(key, prev)
+      {
+        let new = self.counted.entry(item).or_default().add(Some(*field), key, prev);
+        self.report(ConflictKind::Overwritten, item, Some(*field), key, prev, new);
       }
     }
     moved
@@ -1376,10 +1494,10 @@ impl ConflictTracker {
     let Some(deleted) = self.deletes.get(&item).copied() else {
       return;
     };
-    if !deleted.container && deleted.parent.is_none() {
-      return self.report(ConflictKind::DeleteWon, item, None, deleted.key, key);
+    if deleted.gone == Gone::Shown {
+      return self.block_lost(item, deleted.key, key);
     }
-    if let Some(page) = deleted.parent.filter(|_| !deleted.container) {
+    if let Some(page) = deleted.of.filter(|_| deleted.gone == Gone::Hidden) {
       let known = self.gone_blocks.entry(page).or_default();
       if !known.contains(&item) {
         known.push(item);
@@ -1520,14 +1638,15 @@ impl ConflictTracker {
     self.containers = true;
     self.last_delete = self.last_delete.max(Some(key));
     self.fields.remove(&item);
+    self.counted.remove(&item);
     let unknown = self.writes.remove_item(item).filtered(|w| self.is_lost(w, key));
     if !unknown.is_empty() {
       self.gone.entry(item).or_default().note_all(&unknown);
     }
     let deleted = Deleted {
       key,
-      parent,
-      container: true,
+      gone: Gone::Container,
+      of: parent,
     };
     self.deletes.entry(item).or_insert(deleted);
   }
@@ -1545,7 +1664,7 @@ impl ConflictTracker {
           first = out.len();
         }
         out.push((d.key, id));
-        d.parent
+        d.parent()
       } else if let Some(entry) = meta.entries.get(&id) {
         entry.parent
       } else {
@@ -1559,7 +1678,9 @@ impl ConflictTracker {
 
 #[cfg(test)]
 mod tests {
-  use oxnote_core::{Block, BlockContent, InkContent, Point, SectionId};
+  use oxnote_core::{
+    Block, BlockContent, InkContent, Paragraph, Point, SectionGroupId, SectionId, TextContent, TextItem, TextRun,
+  };
 
   use super::*;
 
@@ -1696,5 +1817,241 @@ mod tests {
     assert_eq!(apply(1, draw(blocks[2])), (quiet, 1));
     assert_eq!(apply(1, Op::DeleteBlock { id: blocks[2] }), (quiet, 1));
     assert_eq!(apply(2, Op::DeleteEntry { id: section.0 }).0, (false, true));
+  }
+
+  struct Rng(u64);
+
+  impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+      self.0 ^= self.0 >> 12;
+      self.0 ^= self.0 << 25;
+      self.0 ^= self.0 >> 27;
+      (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n.max(1)
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+      self.below(n) == 0
+    }
+  }
+
+  fn id(kind: u128, n: usize) -> Uuid {
+    Uuid::from_u128((kind << 64) | ((n as u128 + 1) * 0x1_0001))
+  }
+
+  /// Any operation on few items, also on some that are deleted or not there yet. `texts`: those that blocks have or had.
+  fn random_op(r: &mut Rng, kind: usize, of: [usize; 4], texts: &mut Vec<(BlockId, TextId)>) -> (Op, Option<TextId>) {
+    let [group, section] = [id(2, r.below(of[0])), id(3, r.below(of[1]))];
+    let (page, block) = (PageId(id(4, r.below(of[2]))), BlockId(id(5, r.below(of[3]))));
+    let entry = if r.one_in(2) { group } else { section };
+    let parent = (!r.one_in(4)).then(|| SectionGroupId(id(2, r.below(of[0]))));
+    let (pos, name) = ("a0".to_string(), "n".to_string());
+    let mut text = None;
+    let content = if r.one_in(3) {
+      BlockContent::Ink(InkContent::default())
+    } else {
+      let paragraph = Paragraph {
+        runs: vec![TextRun::plain("x")],
+        ..Default::default()
+      };
+      BlockContent::Text(TextContent {
+        items: vec![TextItem::Paragraph(paragraph)],
+      })
+    };
+    if matches!(kind, 9..=13 | 23..=25) && matches!(content, BlockContent::Text(_)) {
+      text = Some(serde_json::from_value(r.below(1 << 30).into()).unwrap());
+      texts.extend(text.map(|t| (block, t)));
+    }
+    let update = |position, pos, content| Op::UpdateBlock {
+      id: block,
+      position,
+      size: None,
+      anchor: None,
+      pos,
+      content,
+    };
+    let op = match kind {
+      0 => Op::SetNotebook {
+        name: r.one_in(2).then_some(name),
+        color: r.one_in(2).then_some(None),
+      },
+      1 => Op::CreateGroup {
+        id: SectionGroupId(group),
+        parent,
+        pos,
+        name,
+      },
+      2 => Op::CreateSection {
+        id: SectionId(section),
+        parent,
+        pos,
+        name,
+        color: None,
+      },
+      3 => Op::DeleteEntry { id: entry },
+      4 => Op::DeletePage { id: page },
+      5 | 6 => Op::CreatePage {
+        id: page,
+        section: SectionId(section),
+        pos,
+        title: name,
+        level: 0,
+        created_ms: None,
+        modified_ms: None,
+        author: None,
+        background: None,
+      },
+      7 | 8 => Op::UpdateEntry {
+        id: entry,
+        name: r.one_in(2).then_some(name),
+        color: None,
+        parent: (!r.one_in(3)).then_some(parent),
+        pos: None,
+      },
+      9..=13 => {
+        let mut new = Block::new(Point::ZERO, content);
+        new.id = block;
+        Op::CreateBlock { page, pos, block: new }
+      }
+      14..=17 => Op::UpdatePage {
+        id: page,
+        title: r.one_in(3).then_some(name),
+        level: None,
+        section: (!r.one_in(3)).then_some(SectionId(section)),
+        pos: None,
+        modified_ms: r.one_in(2).then_some(4),
+      },
+      18 => Op::SetPageBackground { page, background: None },
+      19 | 20 => Op::DeleteBlock { id: block },
+      21 | 22 => update(r.one_in(2).then_some(Point::ZERO), r.one_in(3).then_some(pos), None),
+      23..=25 => update(None, None, Some(content)),
+      26..=28 => Op::AddStrokes {
+        block,
+        strokes: Vec::new(),
+        after: None,
+        revive: false,
+      },
+      29 => Op::RemoveStrokes { block, ids: Vec::new() },
+      _ if texts.is_empty() => Op::SetNotebook {
+        name: Some(name),
+        color: None,
+      },
+      // damaged, for a text that a block has or had
+      _ => {
+        let (block, id) = texts[texts.len() - 1 - r.below(texts.len().min(6))];
+        Op::TextUpdate {
+          text: TextRef { block, id },
+          update: vec![1, 2, 3],
+        }
+      }
+    };
+    (op, text)
+  }
+
+  /// One history: after each operation the list that is kept up to date is the one worked out anew, also from a
+  /// snapshot, and a short list has the same counts as one without a limit. Returns the most lost edits.
+  fn kept_list(seed: u64) -> usize {
+    const LIMIT: usize = 4;
+    let mut r = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let devices = 2 + r.below(5);
+    let of = [1 + r.below(4), 1 + r.below(4), 1 + r.below(5), 1 + r.below(8)];
+    let new = |limit| {
+      let mut t = ConflictTracker::new(id(9, 0));
+      t.limit = Some(limit);
+      (t, State::default())
+    };
+    let mut both = [new(LIMIT), new(usize::MAX)];
+    let mut last = vec![0; devices];
+    let mut read = vec![vec![0; devices]; devices];
+    let mut texts = Vec::new();
+    let (mut clock, mut before, mut most) = (0, None, 0);
+    let batches = r.one_in(3);
+    for step in 0..20 + r.below(150) {
+      let d = r.below(devices);
+      // now and then an operation of another installation with this device id
+      let clash = last[d] > 0 && r.one_in(20);
+      let seq = if clash { 1 + r.below(last[d]) } else { last[d] + 1 };
+      let mut key = key(clock, d as u128 + 1, seq as u64);
+      if clash || before.is_some_and(|b| key <= b) || r.one_in(3) {
+        clock += 1;
+        key.clock = clock;
+      }
+      before = Some(key);
+      last[d] = last[d].max(seq);
+      let seen = (r.one_in(3) || last[d] == 1).then(|| {
+        for o in (0..devices).filter(|o| *o != d) {
+          if r.one_in(2) {
+            read[d][o] += r.below(last[o] - read[d][o] + 1);
+          }
+        }
+        let read = read[d].iter().enumerate().filter(|(_, n)| **n > 0);
+        read
+          .map(|(o, n)| (Uuid::from_u128(o as u128 + 1), *n as u64))
+          .collect::<BTreeMap<_, _>>()
+      });
+      let kind = if step < 3 { [2, 5, 9][step] } else { r.below(40) };
+      let (op, text) = random_op(&mut r, kind, of, &mut texts);
+      let what = format!("seed {seed}, step {step}: {key:?} {op:?}");
+      let (skipped, finish, restart) = (r.one_in(25), !batches || r.one_in(6), r.one_in(30));
+      for (t, state) in &mut both {
+        if clash && seen.is_some() {
+          t.seen_again();
+        }
+        if skipped {
+          t.note_seen(key, seen.as_ref());
+          continue;
+        }
+        t.observe(key, seen.as_ref(), &op, state);
+        state.apply(op.clone(), text);
+        t.applied(&state.meta);
+        if finish {
+          t.finish(&state.meta);
+        }
+        let mut kept = t.clone();
+        kept.finish(&state.meta);
+        let mut anew = t.clone();
+        anew.rebuild = true;
+        let json = serde_json::to_vec(&t.snapshot()).unwrap();
+        let mut saved: ConflictTracker = serde_json::from_slice(&json).unwrap();
+        (saved.notebook, saved.limit) = (t.notebook, t.limit);
+        for (name, other) in [("anew", &mut anew), ("saved", &mut saved)] {
+          other.finish(&state.meta);
+          assert_eq!(kept.list(), other.list(), "{name}, {what}");
+          let lost = |t: &ConflictTracker| -> Vec<_> {
+            let listed = t.lost.listed.values();
+            listed.map(|l| (l.group, l.winner, l.loser)).collect()
+          };
+          assert_eq!(lost(&kept), lost(other), "{name}, {what}");
+        }
+        if restart {
+          *t = saved;
+        }
+        most = most.max(kept.lost.listed.len());
+      }
+      let [short, all] = both.each_ref().map(|(t, state)| {
+        let mut t = t.clone();
+        t.finish(&state.meta);
+        t.list()
+      });
+      assert_eq!((short.1, short.2), (all.1, all.2), "counts, {what}");
+      assert_eq!(short.0, all.0[..all.0.len().min(LIMIT)], "short, {what}");
+      assert_eq!(all.0.len() as u64, all.2, "count, {what}");
+    }
+    most
+  }
+
+  /// `OXNOTE_KEPT_LIST=20000` runs that many histories.
+  #[test]
+  fn the_kept_list_is_the_one_worked_out_anew() {
+    let rounds = std::env::var("OXNOTE_KEPT_LIST").map_or(200, |n| n.parse().unwrap());
+    let next = std::sync::atomic::AtomicU64::new(0);
+    let run = || {
+      let seeds = std::iter::repeat_with(|| next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+      seeds.take_while(|s| *s < rounds).map(kept_list).max().unwrap_or(0)
+    };
+    let most = std::thread::scope(|s| {
+      let threads: Vec<_> = (0..8).map(|_| s.spawn(run)).collect();
+      threads.into_iter().map(|t| t.join().unwrap()).max()
+    });
+    assert!(most > Some(8), "{most:?}");
   }
 }

@@ -767,6 +767,42 @@ fn edits_of_a_block_made_again_on_a_deleted_page_are_reported() {
   }
 }
 
+/// Every block that lost edits counts once, also when far more did than the list keeps.
+#[test]
+fn many_blocks_with_lost_edits_count_once_each() {
+  const N: usize = 300;
+  for delete_wins in [false, true] {
+    let (mut all, ids) = devices(2);
+    let blocks: Vec<_> = (0..N).map(|_| ink_block(Vec::new())).collect();
+    let made = blocks.iter().map(|b| create_block(ids.p, b.clone())).collect();
+    let [one, two] = &mut all[..] else { panic!() };
+    one.apply(made, 2).unwrap();
+    sync(one, two);
+    get_ahead_by(if delete_wins { &mut *two } else { &mut *one }, 3 * N);
+    for x in [1.0, 2.0] {
+      one
+        .apply(blocks.iter().map(|b| move_block(b.id, x)).collect(), 3)
+        .unwrap();
+    }
+    two
+      .apply(blocks.iter().map(|b| Op::DeleteBlock { id: b.id }).collect(), 3)
+      .unwrap();
+    let mut folder = one.storage().clone();
+    copy_files(two.storage(), &mut folder);
+    let fresh = Store::open(folder, device(99)).unwrap();
+    sync(two, one);
+    sync(one, two);
+    for (name, store) in [("one", &*one), ("two", &*two), ("fresh", &fresh)] {
+      let (listed, count) = conflicts(store);
+      assert_eq!(
+        (listed.len(), count),
+        (200, N as u64),
+        "{name}, delete wins: {delete_wins}"
+      );
+    }
+  }
+}
+
 /// Seq, clock, what the writer had read (device and seq) if the line says so, and the op.
 type Line<'a> = (u64, u64, Option<&'a [(u128, u64)]>, Op);
 
