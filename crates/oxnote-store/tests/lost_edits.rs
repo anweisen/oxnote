@@ -767,6 +767,111 @@ fn edits_of_a_block_made_again_on_a_deleted_page_are_reported() {
   }
 }
 
+/// Seq, clock, what the writer had read (device and seq) if the line says so, and the op.
+type Line<'a> = (u64, u64, Option<&'a [(u128, u64)]>, Op);
+
+/// Writes a log file by hand.
+fn put_log(folder: &mut MemoryStorage, writer: u128, file: u32, ops: &[Line]) {
+  let lines = ops.iter().map(|(seq, clock, seen, op)| {
+    let mut line = serde_json::json!({ "seq": seq, "clock": clock, "time": 1, "op": op });
+    if let Some(seen) = seen {
+      let seen: BTreeMap<_, _> = seen.iter().map(|(d, s)| (device(*d), s)).collect();
+      line["seen"] = serde_json::json!(seen);
+    }
+    format!("{line}\n")
+  });
+  let data = lines.collect::<String>().into_bytes();
+  folder.put(&format!("log/{}/{file:08}.jsonl", device(writer)), data);
+}
+
+/// A second installation with the id of device 1 writes an op with a seq that device 1 has used, and had read an edit
+/// that the deleting one had not: what a delete knew is worked out anew.
+#[test]
+fn a_seq_used_twice_lists_the_same_live_as_opened_again() {
+  let (s, p) = (SectionId(Uuid::from_u128(77)), PageId(Uuid::from_u128(78)));
+  let name = |n: &str| Op::SetNotebook {
+    name: Some(n.into()),
+    color: None,
+  };
+  let mut folder = replica(device(9)).storage().clone();
+  put_log(
+    &mut folder,
+    1,
+    0,
+    &[
+      (1, 1, Some(&[]), create_section(s, "a0", "S")),
+      (2, 2, None, create_page(p, s, "a0", "P")),
+      (3, 3, None, name("a")),
+      (4, 4, None, name("b")),
+      (5, 12, None, Op::DeletePage { id: p }),
+    ],
+  );
+  put_log(
+    &mut folder,
+    2,
+    0,
+    &[(1, 10, Some(&[(1, 4)]), update_page(p, Some("edited"), None, None))],
+  );
+  let mut live = Store::open(folder.clone(), device(9)).unwrap();
+  assert_eq!(live.sync_status().conflict_count, 1);
+  for folder in [&mut folder, live.storage_mut()] {
+    put_log(folder, 1, 1, &[(3, 20, Some(&[(2, 1)]), name("c"))]);
+  }
+  live.refresh().unwrap();
+  let fresh = Store::open(folder, device(9)).unwrap();
+  assert_eq!(conflicts(&live), conflicts(&fresh));
+}
+
+/// A page is there before the section it names. The section then turns out to be in a deleted group, and the page with
+/// it is lost.
+#[test]
+fn a_section_that_comes_later_into_a_deleted_group_takes_its_pages_along() {
+  let id = |n: u128| Uuid::from_u128(n);
+  let (g, s, p) = (SectionGroupId(id(76)), SectionId(id(77)), PageId(id(78)));
+  let group = Op::CreateGroup {
+    id: g,
+    parent: None,
+    pos: "a0".into(),
+    name: "G".into(),
+  };
+  // without another section the new one lands at the top (M12-10)
+  let other = create_section(SectionId(id(79)), "a0", "T");
+  let mut folder = replica(device(9)).storage().clone();
+  put_log(
+    &mut folder,
+    1,
+    0,
+    &[
+      (1, 1, Some(&[]), group),
+      (2, 2, None, other),
+      (3, 12, None, delete_entry(g.0)),
+    ],
+  );
+  put_log(
+    &mut folder,
+    2,
+    0,
+    &[(1, 10, Some(&[(1, 2)]), create_page(p, s, "a0", "P"))],
+  );
+  let mut live = Store::open(folder.clone(), device(9)).unwrap();
+  assert_eq!(live.sync_status().conflict_count, 0);
+  let section = Op::CreateSection {
+    id: s,
+    parent: Some(g),
+    pos: "a0".into(),
+    name: "S".into(),
+    color: None,
+  };
+  for folder in [&mut folder, live.storage_mut()] {
+    put_log(folder, 3, 0, &[(1, 20, Some(&[(1, 2)]), section.clone())]);
+  }
+  live.refresh().unwrap();
+  let fresh = Store::open(folder, device(9)).unwrap();
+  let found = conflicts(&fresh).0;
+  assert!(found.iter().any(|c| c.loser.device == device(2)), "{found:?}");
+  assert_eq!(conflicts(&live), conflicts(&fresh));
+}
+
 struct Rng(u64);
 
 impl Rng {

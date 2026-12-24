@@ -962,14 +962,16 @@ impl ConflictTracker {
     self.seen.get(&device)?.values().next_back()
   }
 
+  /// The next op has a `seen`, and its seq is not after all of its device that were applied: it says more about those,
+  /// which were already compared.
+  pub(crate) fn seen_again(&mut self) {
+    self.rebuild = true;
+  }
+
   /// Remember the `seen` an op carried (also for ops that are skipped).
   pub(crate) fn note_seen(&mut self, key: OrderKey, seen: Option<&BTreeMap<Uuid, u64>>) {
     let Some(seen) = seen else { return };
     let of_device = self.seen.entry(key.device).or_default();
-    if of_device.range(key.seq..).next().is_some() {
-      // says more about ops that were already compared
-      self.rebuild = true;
-    }
     of_device.entry(key.seq).or_insert_with(|| seen.clone());
   }
 
@@ -986,13 +988,13 @@ impl ConflictTracker {
         self.update(key, self.notebook, Some(None), &fields, None, meta);
       }
       Op::CreateGroup { id, parent, .. } => {
-        self.write(key, id.0, group_of(id.0).flatten(), Some(parent.map(|p| p.0)), meta)
+        self.rebuild |= self.write(key, id.0, group_of(id.0).flatten(), Some(parent.map(|p| p.0)), meta);
       }
       Op::CreateSection { id, parent, .. } => {
-        self.write(key, id.0, group_of(id.0).flatten(), Some(parent.map(|p| p.0)), meta)
+        self.rebuild |= self.write(key, id.0, group_of(id.0).flatten(), Some(parent.map(|p| p.0)), meta);
       }
       Op::CreatePage { id, section, .. } => {
-        self.write(key, id.0, section_of(id).flatten(), Some(Some(section.0)), meta)
+        self.write(key, id.0, section_of(id).flatten(), Some(Some(section.0)), meta);
       }
       Op::UpdateEntry {
         id,
@@ -1008,7 +1010,7 @@ impl ConflictTracker {
           (Field::Pos, pos.is_some()),
         ];
         let to = parent.map(|p| p.map(|p| p.0));
-        self.update(key, *id, group_of(*id), &fields, to, meta);
+        self.rebuild |= self.update(key, *id, group_of(*id), &fields, to, meta);
       }
       Op::UpdatePage {
         id,
@@ -1313,42 +1315,46 @@ impl ConflictTracker {
     fields: &[(Field, bool)],
     to: Patch<Uuid>,
     meta: &MetaState,
-  ) {
+  ) -> bool {
     let mut set = fields.iter().filter(|f| f.1).peekable();
     if set.peek().is_none() {
-      return;
+      return false;
     }
     // what is there is not deleted
     let Some(from) = from else {
-      return self.late(key, item, meta);
+      self.late(key, item, meta);
+      return false;
     };
-    self.write_live(key, item, from, to, meta);
+    let moved = self.write_live(key, item, from, to, meta);
     for (field, _) in set {
       if let Some(prev) = self.fields.entry(item).or_default().set(*field, key) {
         self.report(ConflictKind::Overwritten, item, Some(*field), key, prev);
       }
     }
+    moved
   }
 
   /// [`Self::write_live`], also to what is deleted or new.
-  fn write(&mut self, key: OrderKey, item: Uuid, from: Option<Uuid>, to: Patch<Uuid>, meta: &MetaState) {
+  fn write(&mut self, key: OrderKey, item: Uuid, from: Option<Uuid>, to: Patch<Uuid>, meta: &MetaState) -> bool {
     match self.deletes.contains_key(&item) {
-      true => self.late(key, item, meta),
+      true => {
+        self.late(key, item, meta);
+        false
+      }
       false => self.write_live(key, item, from, to, meta),
     }
   }
 
   /// A write to a group, section or page itself, or to the notebook. `from`: what the item is in, `to`: what the write
-  /// puts it in.
-  fn write_live(&mut self, key: OrderKey, item: Uuid, from: Option<Uuid>, to: Patch<Uuid>, meta: &MetaState) {
+  /// puts it in. Returns whether that is into what is gone or out of it: of a group or section with all that is in it,
+  /// also if that came before it.
+  fn write_live(&mut self, key: OrderKey, item: Uuid, from: Option<Uuid>, to: Patch<Uuid>, meta: &MetaState) -> bool {
     let to = to.unwrap_or(from);
     let deletes = self.hidden_by(to, meta);
     let moved = to != from && !(deletes.is_empty() && self.hidden_by(from, meta).is_empty());
     if moved || !deletes.is_empty() {
       self.touch(item);
     }
-    // into what is gone or out of it, with all that is in it
-    self.rebuild |= moved && meta.entries.contains_key(&item);
     let knew = self.knew(key, &deletes);
     if knew.is_empty() {
       self.writes.note_item(item, key);
@@ -1362,6 +1368,7 @@ impl ConflictTracker {
       };
       self.hold(item, held);
     }
+    moved
   }
 
   /// A write to an item that is deleted.

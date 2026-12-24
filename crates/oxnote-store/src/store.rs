@@ -2585,6 +2585,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
       key, seen, text, op, ..
     }: NewOp,
   ) -> Result<(), StoreError> {
+    let applied = self.applied.get(&key.device).and_then(SeqSet::max);
+    if seen.is_some() && applied >= Some(key.seq) {
+      self.conflicts.seen_again();
+    }
     match op {
       NewOpBody::Op(op) => {
         let touched = self.prepare(&op)?;
