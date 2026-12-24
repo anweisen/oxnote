@@ -415,7 +415,14 @@ impl World {
           .collect();
         let ed = self.machines[i].ed.as_mut().unwrap();
         let (at, n) = (r.below(all.len()), 1 + r.below(3));
-        ed.select(all.into_iter().skip(at).take(n).collect());
+        let mut chosen: Vec<Item> = all.into_iter().skip(at).take(n).collect();
+        // with some text boxes and pictures
+        for b in ed.page().map(|p| p.blocks).unwrap_or_default() {
+          if !matches!(b.content, BlockContent::Ink(_)) && r.one_in(2) {
+            chosen.push(Item::Block(b.id));
+          }
+        }
+        ed.select(chosen);
         if !r.one_in(4) {
           let (dx, dy) = if r.one_in(3) {
             (0.0, 300.0)

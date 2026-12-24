@@ -1907,6 +1907,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn delete_selection(&mut self) -> Result<(), EditorError> {
     self.look()?;
     self.cancel_drag();
+    // an open box would stay on the page and take typing that nothing writes
+    self.text_blur()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
     let mut selected = Vec::new();
     let mut strokes = Vec::new();

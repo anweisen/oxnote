@@ -676,3 +676,52 @@ fn moved_ink_is_never_lost_or_doubled() {
     }
   });
 }
+
+/// Deleting or moving a selection writes what was typed into a box that is still open, and deleting it closes it.
+#[test]
+fn an_open_text_box_is_written_before_its_selection_changes() {
+  for delete in [true, false] {
+    let mut ed = editor();
+    let page = ed.page_id().unwrap();
+    let words = Paragraph {
+      runs: vec![TextRun::plain("shared")],
+      ..Default::default()
+    };
+    let items = vec![TextItem::Paragraph(words)];
+    let block = Block::new(Point::new(30.0, 30.0), BlockContent::Text(TextContent { items }));
+    let id = block.id;
+    let create = Op::CreateBlock {
+      page,
+      pos: "a0".into(),
+      block,
+    };
+    ed.store_mut().unwrap().apply(vec![create], 0).unwrap();
+    ed.open_page(page).unwrap();
+    ed.set_tool(Tool::Text).unwrap();
+    ed.text_click(Point::new(32.0, 32.0)).unwrap();
+    ed.text_insert("one ").unwrap();
+    ed.select(vec![Item::Block(id)]);
+    if delete {
+      ed.delete_selection().unwrap();
+      assert!(ed.text_caret().is_none());
+      assert!(ed.page().unwrap().blocks.is_empty());
+      ed.undo().unwrap();
+    } else {
+      ed.move_selection(100.0, 0.0).unwrap();
+      ed.text_insert("two ").unwrap();
+      ed.text_blur().unwrap();
+    }
+    let blocks = &ed.page().unwrap().blocks;
+    assert_eq!(blocks.len(), 1);
+    let BlockContent::Text(t) = &blocks[0].content else {
+      panic!("no text")
+    };
+    let TextItem::Paragraph(p) = &t.items[0] else {
+      panic!("no words")
+    };
+    let text: String = p.runs.iter().map(|r| r.text.as_str()).collect();
+    let (x, typed) = if delete { (30.0, "one ") } else { (130.0, "one two ") };
+    assert!(text.contains(typed), "{text:?}");
+    assert_eq!(blocks[0].position.x, x);
+  }
+}

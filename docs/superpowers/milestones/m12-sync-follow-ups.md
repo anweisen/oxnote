@@ -357,3 +357,11 @@ A first try broke two tests of the stroke order.
 
 Verify: store and editor tests for a layer, a PDF page with ink and a picture, deleted and brought back by two and three
 devices in every order of the logs; the random test `moved_ink.rs` with more than one device that deletes layers.
+
+### M12-15 A text box deleted while it is open takes typing that is lost
+
+Status: done (2026-12-24, found in the review of M18-6 by a random test that also deletes boxes; the apps send Delete to
+an open box, so no way for a user to get there is known).
+
+`Editor::delete_selection` left the box open: it stayed on the page, and whatever was typed after the last pause was
+dropped without a report. Now it writes and closes the box first, and undo brings it back with all of its text.
