@@ -110,9 +110,10 @@ impl MemoryStorage {
     self.files.insert(path.to_string(), data);
   }
 
-  pub fn delete(&mut self, path: &str) {
-    self.files.remove(path);
+  /// Returns what the file held.
+  pub fn delete(&mut self, path: &str) -> Option<Vec<u8>> {
     self.versions.remove(path);
+    self.files.remove(path)
   }
 
   /// Random, so that no two processes give one version to different bytes.

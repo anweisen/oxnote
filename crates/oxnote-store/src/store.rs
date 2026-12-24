@@ -501,6 +501,19 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   running: bool,
   /// The id that what is in memory was read for; nil if the installation had none.
   read_as: Option<Uuid>,
+  /// What [`Store::follow_folder`] took out of the log and could not write yet.
+  owed: Vec<Owed>,
+}
+
+/// An operation of this session that may be in no file.
+struct Owed {
+  line: Vec<u8>,
+  /// Its line in a try to write it again that failed, and may have reached the log all the same.
+  tried: Vec<u8>,
+  /// The id it was written as, and what that had seen then.
+  device: Uuid,
+  seen: BTreeMap<Uuid, u64>,
+  env: Envelope,
 }
 
 /// The snapshot cache plus this process's own folder for pages moved out of memory, `v4/<device>/staged/<time>-<id>`:
@@ -883,6 +896,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       foreign: self.foreign,
       running: self.running,
       read_as: self.read_as,
+      owed: self.owed,
     }
   }
 
@@ -934,6 +948,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       foreign: BTreeSet::new(),
       running: false,
       read_as: None,
+      owed: Vec::new(),
     }
   }
 
@@ -1453,7 +1468,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     self.reconcile_append()?;
     self.check_own_end()?;
-    self.may_append()
+    self.may_append()?;
+    self.write_owed()
   }
 
   /// [`Store::apply`] directly after [`Store::prepare_edit`]: reads nothing before the first operation is written.
@@ -1611,6 +1627,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if !was_writable || !self.writable() || self.failed.is_some() || own || other_end || gone || forgotten {
       self.settle_id()?;
     }
+    if self.may_append().is_ok() {
+      self.write_owed()?;
+    }
     self.evict_to(self.pages.budget);
     Ok(self.take_news())
   }
@@ -1637,19 +1656,24 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   /// [`Store::refresh`] for a storage that is a copy of the folder and is written back from time to time (the web),
-  /// after somebody else changed this device's log in the folder. `change` makes the copy equal to the folder. `saved`
-  /// tells how many bytes of an own segment were written back, `before` how many it had when this session began.
+  /// after somebody else changed this device's log in the folder. `swap` makes the copy equal to the folder; called
+  /// again it puts back what was there. `saved` tells how many bytes of an own segment were written back, `before` how
+  /// many it had when this session began.
   ///
   /// The store then finds its log as if it had written only what was saved. What this session wrote and no file of the
   /// log holds is written again, at the end of the log that is its own now.
+  ///
+  /// Fails with [`StoreError::OwnLogUnreadable`] and leaves everything as it was, `swap` included, if this device's log
+  /// cannot be read in the folder. After any other failure the store still has what it could not write, and does so
+  /// with the next refresh or edit that can.
   pub fn follow_folder(
     &mut self,
     saved: impl Fn(&str) -> u64,
     before: impl Fn(&str) -> u64,
-    change: impl FnOnce(&mut S),
+    mut swap: impl FnMut(&mut S),
   ) -> Result<usize, StoreError> {
     let old = self.device;
-    let mut lines: Vec<(Vec<u8>, Envelope)> = Vec::new();
+    let mut owed: Vec<Owed> = Vec::new();
     let mut end: Option<OwnLog> = None;
     let own: Vec<(u32, u64)> = self.plain_segments(old).map(|(n, s)| (n, s.offset)).collect();
     for (n, len) in own.into_iter().filter(|_| !self.read_only) {
@@ -1670,73 +1694,91 @@ impl<S: Storage, C: Storage> Store<S, C> {
           open: true,
         });
       }
-      for line in data
-        .get(before as usize..)
-        .unwrap_or_default()
-        .split_inclusive(|b| *b == b'\n')
-      {
+      let session = data.get(before as usize..).unwrap_or_default();
+      for line in session.split_inclusive(|b| *b == b'\n') {
         if !line.trim_ascii().is_empty() {
-          lines.push((line.to_vec(), serde_json::from_slice(line)?));
+          let env: Envelope = serde_json::from_slice(line)?;
+          owed.push(Owed {
+            line: line.to_vec(),
+            tried: Vec::new(),
+            device: old,
+            seen: self.conflicts.seen_at(old, env.seq).cloned().unwrap_or_default(),
+            env,
+          });
         }
       }
     }
+    swap(&mut self.storage);
+    if !self.own_log_reads() {
+      swap(&mut self.storage);
+      return Err(StoreError::OwnLogUnreadable);
+    }
+    self.owed.append(&mut owed);
     if let (Some(end), Some(written)) = (end, &mut self.written) {
       // the numbers after it are in no file: they are free again
       self.next_seq = end.seq + 1;
       *written = end;
     }
-    let seen = lines.iter().map(|(_, e)| self.conflicts.seen_at(old, e.seq).cloned());
-    let seen: Vec<BTreeMap<Uuid, u64>> = seen.map(Option::unwrap_or_default).collect();
-    change(&mut self.storage);
     let news = self.refresh()?;
-    let found = self.lines_found(old, &lines);
-    let again = lines.into_iter().zip(seen).zip(found);
-    let again: Vec<_> = again
-      .filter(|(_, found)| !found)
-      .map(|(((_, env), seen), _)| (env, seen))
-      .collect();
-    let count = again.len();
-    if count > 0 {
-      self.write_again(old, again)?;
+    if !self.owed.is_empty() {
+      self.may_append()?;
     }
-    Ok(news + count)
+    Ok(news)
   }
 
-  /// Which of these lines some file of the log of `device` holds.
-  fn lines_found(&self, device: Uuid, lines: &[(Vec<u8>, Envelope)]) -> Vec<bool> {
-    let at: HashMap<&[u8], usize> = lines.iter().enumerate().map(|(i, (l, _))| (l.as_slice(), i)).collect();
-    let mut found = vec![false; lines.len()];
-    for path in self.segments.keys().filter(|p| device_of(p) == Some(device)) {
-      let data = self.storage.read(path).ok().flatten().unwrap_or_default();
-      for line in data.split_inclusive(|b| *b == b'\n') {
-        if let Some(found) = at.get(line).and_then(|i| found.get_mut(*i)) {
-          *found = true;
-        }
-      }
-    }
-    found
+  /// Whether the storage has every file of this device's log, as far as it lists them.
+  fn own_log_reads(&self) -> bool {
+    let there = |r: io::Result<Vec<String>>| match r {
+      Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
+      r => r.ok(),
+    };
+    let Some(dirs) = there(self.storage.list("log")) else {
+      return false;
+    };
+    let mut own = dirs.iter().filter(|d| folder_device(d) == Some(self.device));
+    !self.offline()
+      && own.all(|dir| {
+        let dir = format!("log/{dir}");
+        there(self.storage.list(&dir)).is_some_and(|names| {
+          names.iter().all(|name| match placeholder_target(&dir, name) {
+            Some(real) => names.iter().any(|n| real.ends_with(&format!("/{n}"))),
+            None => segment_number(name).is_none() || self.storage.len(&format!("{dir}/{name}")).is_ok(),
+          })
+        })
+      })
   }
 
-  /// Writes operations of `old`, each with what it had seen, at the end of the own log. Texts keep their ids: later
-  /// updates name them.
-  fn write_again(&mut self, old: Uuid, ops: Vec<(Envelope, BTreeMap<Uuid, u64>)>) -> Result<(), StoreError> {
-    self.may_append()?;
-    let moved = old != self.device;
-    let known = ops.first().map_or(0, |(e, _)| e.seq.saturating_sub(1));
+  /// Writes what [`Store::follow_folder`] took out of the log and no file of it holds at the end of the own log, each
+  /// operation with what it had seen. Texts keep their ids: later updates name them.
+  fn write_owed(&mut self) -> Result<(), StoreError> {
+    if self.owed.is_empty() {
+      return Ok(());
+    }
+    let found = self.owed_found();
+    let mut found = found.into_iter();
+    self.owed.retain(|_| !found.next().unwrap_or(false));
+    let mut known: BTreeMap<Uuid, u64> = BTreeMap::new();
     let mut time = 0;
     let (mut buf, mut pending) = (Vec::new(), Vec::new());
-    for (i, (mut env, mut seen)) in ops.into_iter().enumerate() {
+    for (i, o) in self.owed.iter_mut().enumerate() {
+      let mut env = o.env.clone();
       env.seq = self.next_seq + i as u64;
       env.clock = self.clock + 1 + i as u64;
-      if moved && (i == 0 || env.seen.is_some()) {
-        if known > 0 {
-          seen.insert(old, known);
+      if o.device != self.device {
+        let first = !known.contains_key(&o.device);
+        let known = *known.entry(o.device).or_insert(o.env.seq.saturating_sub(1));
+        if first || env.seen.is_some() {
+          let mut seen = o.seen.clone();
+          if known > 0 {
+            seen.insert(o.device, known);
+          }
+          env.seen = Some(seen);
         }
-        env.seen = Some(seen);
       }
       time = env.time;
-      serde_json::to_writer(&mut buf, &env)?;
-      buf.push(b'\n');
+      o.tried = serde_json::to_vec(&env)?;
+      o.tried.push(b'\n');
+      buf.extend_from_slice(&o.tried);
       pending.push(NewOp {
         key: OrderKey {
           clock: env.clock,
@@ -1749,7 +1791,32 @@ impl<S: Storage, C: Storage> Store<S, C> {
         op: NewOpBody::Op(env.op),
       });
     }
-    self.flush(&mut buf, &mut pending, time)
+    let count = pending.len();
+    self.flush(&mut buf, &mut pending, time)?;
+    self.owed.clear();
+    self.news += count;
+    Ok(())
+  }
+
+  /// Which of [`Store::owed`] some file of the logs they were written to holds.
+  fn owed_found(&self) -> Vec<bool> {
+    let lines = |(i, o)| {
+      let Owed { line, tried, .. }: &Owed = o;
+      [(line.as_slice(), i), (tried.as_slice(), i)]
+    };
+    let at: HashMap<&[u8], usize> = self.owed.iter().enumerate().flat_map(lines).collect();
+    let ids: BTreeSet<Uuid> = self.owed.iter().map(|o| o.device).chain([self.device]).collect();
+    let mut found = vec![false; self.owed.len()];
+    let own = |p: &&String| device_of(p).is_some_and(|d| ids.contains(&d));
+    for path in self.segments.keys().filter(own) {
+      let data = self.storage.read(path).ok().flatten().unwrap_or_default();
+      for line in data.split_inclusive(|b| *b == b'\n') {
+        if let Some(found) = at.get(line).and_then(|i| found.get_mut(*i)) {
+          *found = true;
+        }
+      }
+    }
+    found
   }
 
   /// Store asset bytes under their hash (no-op if present) and return the hash. Register the metadata with an
@@ -3006,7 +3073,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut rebuilt = false;
     // bounded: another process can change the ids meanwhile
     for _ in 0..32 {
-      let pick = self.pick_id(installation, &refused);
+      let pick = match self.pick_id(installation, &refused) {
+        // operations that are in no file do not wait for the log of a former id
+        Pick::Paused(..) if !self.owed.is_empty() => Pick::Nothing,
+        pick => pick,
+      };
       let switches = match &pick {
         Pick::Use { device, .. } => *device != before,
         Pick::Nothing => true,

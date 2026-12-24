@@ -579,7 +579,11 @@ server.listen(0, async () => {
   try {
     const errors = [];
     const files = notebookFiles(repo, notebook);
-    await Promise.all(tabChecks({ browser, start, penStroke, check, errors, files }).map((run) => run()));
+    const checks = tabChecks({ browser, start, penStroke, check, errors, files });
+    const next = async () => {
+      for (let run = checks.shift(); run; run = checks.shift()) await run();
+    };
+    await Promise.all([next(), next(), next(), next(), next()]);
     if (process.env.ONLY === "tabs") {
       check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
       return;

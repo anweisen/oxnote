@@ -107,7 +107,10 @@ impl Viewer {
   pub fn writer(&self) -> Option<String>;                                    // {notebook, device, spare, read_only}
   pub fn own_log(&self) -> Option<String>;
   pub fn id_lost(&self, stored: &str) -> bool;
-  pub fn add_gone(&mut self, path: String);
+  pub fn drop_files(&mut self, prefix: &str);                                // added files that are read again
+  pub fn news_file(&mut self, path: String, bytes: Vec<u8>);                 // and news_unreadable, _asset, _gone
+  pub fn is_saved(&self, path: &str, bytes: &[u8]) -> bool;
+  pub fn pause(&mut self, reason: &str);                                     // the folder cannot be read
   pub fn follow(&mut self, stored: Option<String>) -> Result<String, JsValue>; // what changed in the folder
   pub fn warnings(&self) -> usize;
   pub fn show_page(&mut self, index: usize);

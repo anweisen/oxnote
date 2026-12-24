@@ -1511,9 +1511,12 @@ impl Tab {
   fn follow(&mut self, folder: &MemoryStorage) {
     let len = |files: &MemoryStorage, p: &str| files.files().get(p).map_or(0, |d| d.len() as u64);
     let (saved, before) = (&self.saved, &self.before);
-    let news = self
-      .store
-      .follow_folder(|p| len(saved, p), |p| len(before, p), |s| *s = folder.clone());
+    let mut folder_now = folder.clone();
+    let news = self.store.follow_folder(
+      |p| len(saved, p),
+      |p| len(before, p),
+      |s| std::mem::swap(s, &mut folder_now),
+    );
     assert!(news.unwrap() > 0);
     self.saved = folder.clone();
   }
@@ -1692,6 +1695,114 @@ fn unsaved_segments_move_on_together() {
   let fresh = open(tab.save(), &installation(9));
   assert_eq!(titles(&fresh), ["a", "m1", "m2", "m3", "m4", "one", "two"]);
   assert_eq!(problems(&fresh), [""; 0]);
+}
+
+#[test]
+fn a_log_that_cannot_be_read_leaves_everything_as_it_was() {
+  let me = installation(1);
+  let folder = written(&me);
+  let path = log(device(1), 0);
+  let mut stub = folder.clone();
+  stub.delete(&path);
+  stub.put(&path.replace("00000000.jsonl", ".00000000.jsonl.icloud"), vec![1]);
+  let flaky = |inner: &MemoryStorage, fail: &str| Flaky {
+    inner: inner.clone(),
+    fail: BTreeSet::from([fail.to_string()]),
+    ..Flaky::default()
+  };
+  let dir = path.rsplit_once('/').unwrap().0;
+  let grown = grown(&folder, &me, &["a"]);
+  for away in [
+    flaky(&stub, ""),
+    flaky(&grown, &path),
+    flaky(&grown, dir),
+    flaky(&grown, "log"),
+  ] {
+    let me = copy_of(&me);
+    let mut store = open(flaky(&folder, ""), &me);
+    store.end_session();
+    write(&mut store, &["mine"]);
+    let len = |files: &MemoryStorage, p: &str| files.files().get(p).map_or(0, |d| d.len() as u64);
+    let follow = |store: &mut Store<Flaky>, mut now: Flaky| {
+      store.follow_folder(
+        |p| len(&folder, p),
+        |p| len(&folder, p),
+        |s| std::mem::swap(s, &mut now),
+      )
+    };
+    let before = store.storage().inner.files().clone();
+    let read = follow(&mut store, away);
+    assert!(matches!(read, Err(StoreError::OwnLogUnreadable)), "{read:?}");
+    assert_eq!(store.storage().inner.files(), &before);
+    assert_eq!((store.device(), titles(&store).len()), (device(1), 3));
+    write(&mut store, &["more"]);
+    follow(&mut store, flaky(&grown, "")).unwrap();
+    assert_eq!(titles(&store), ["a", "mine", "more", "one", "two"]);
+    assert_eq!(problems(&store), [""; 0]);
+  }
+}
+
+#[test]
+fn what_could_not_be_written_again_is_written_later() {
+  let me = installation(1);
+  let folder = written(&me);
+  let grown = grown(&folder, &me, &["a"]);
+  let parts: [fn(usize) -> usize; 4] = [|_| 0, |n| n / 2, |n| n - 1, |n| n];
+  for (part, edit) in parts.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+    let mut store = open(
+      Full {
+        inner: folder.clone(),
+        part: None,
+      },
+      &copy_of(&me),
+    );
+    store.end_session();
+    write(&mut store, &["mine", "mine too"]);
+    let len = |p: &str| folder.files().get(p).map_or(0, |d| d.len() as u64);
+    let mut now = Full {
+      inner: grown.clone(),
+      part: Some(part),
+    };
+    assert!(store.follow_folder(len, len, |s| std::mem::swap(s, &mut now)).is_err());
+    assert!(store.refresh().is_err() || part(9) == 9);
+    store.storage_mut().part = None;
+    let mut expected = vec!["a", "mine", "mine too", "one", "two"];
+    if edit {
+      write(&mut store, &["later"]);
+      expected.insert(1, "later");
+    }
+    store.refresh().unwrap();
+    assert_eq!(titles(&store), expected);
+    let all = open(store.into_storage().inner, &installation(9));
+    assert_eq!(titles(&all), expected);
+    assert_eq!(all.op_count(), expected.len() as u64 + 1, "once each");
+  }
+}
+
+/// Operations that are in no file any more do not wait for the log of another id this installation once had.
+#[test]
+fn a_former_id_that_is_away_does_not_hold_up_what_was_written() {
+  let me = installation(1);
+  let former = installation(3);
+  let (mut folder, _) = session(written(&me), &former, &["former"]);
+  // one that knows both
+  let json = |i: &MemoryInstallation| serde_json::from_str::<serde_json::Value>(&i.to_json()).unwrap();
+  let (mut both, former) = (json(&me), json(&former));
+  let id = device(3).to_string();
+  both["logs"][&id] = former["logs"][&id].clone();
+  me.load_json(&both.to_string());
+  assert_eq!(me.logs(NOTEBOOK).len(), 2);
+  let mut tab = Tab::open(&folder, &me);
+  assert_eq!(tab.store.device(), device(1));
+  write(&mut tab.store, &["mine"]);
+  tab.save();
+  folder.delete(&log(device(1), 0));
+  let stub = log(device(3), 0).replace("00000000.jsonl", ".00000000.jsonl.icloud");
+  folder.put(&stub, folder.files()[&log(device(3), 0)].clone());
+  folder.delete(&log(device(3), 0));
+  tab.follow(&folder);
+  assert!(tab.store.writable());
+  assert!(tab.save().files().contains_key(&log(tab.store.device(), 0)));
 }
 
 #[test]

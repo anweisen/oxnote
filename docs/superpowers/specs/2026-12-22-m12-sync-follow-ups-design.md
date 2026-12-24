@@ -137,10 +137,30 @@ new bytes beside the log (`createWritable`), looks at size and date again and le
 If they differ, nothing is replaced: the folder's changed files are read and the store follows (`Store::follow_folder`).
 The log is still this device's: the id stays. It is somebody else's: the store goes on under the spare id, and the
 operations no file holds are written again at the end of the new log, with new numbers, the ids of their texts and what
-they had seen, so no clash is reported. The log is only read whole if size or date differ.
+they had seen, so no clash is reported. Only the file that is replaced is looked at. If just its date is new, the save reads and compares that one file and
+goes on. The folder is listed only if the log really changed, and known assets are not looked at then.
+
+**If the log cannot be read** when the store has to follow (a cloud placeholder, an unreadable file, the folder gone),
+nothing changes: edits pause as for any unreadable own log, what is not saved stays and is still to be saved. The page
+tries the save again by itself, after 1 s and then twice as long each time up to a minute, only while the tab is
+visible, and at once when it is shown again. A take-over that fails is tried again the same way; its lock is free
+meanwhile, and the tab says that nobody else writes. Operations the store took out of the old log and could not write
+yet are kept by the store (`Store::owed`) and written with the next refresh or edit that can. They do not wait for the
+log of a former id. A log that is gone or shorter is the store's rule above: a new id, with all this session wrote. So
+a folder that comes back piece by piece, its `oxnote.json` before the log, can cost an id, but no operation.
+
+**A tab that opens while another saves** reads the log and the stored record at two moments. The page reads the record
+before and after the log and takes both again if it changed, so the second tab never takes a log from before the save
+for one that lacks operations.
+
+**The lock and a running save.** A save holds its lock until it ended, also if the tab opens another notebook or takes
+one over meanwhile. The browser asks before it closes a tab that saves.
 
 **What is left.** From the answer to the last look to the end of `close()`, the API has no way to replace a file only if
-it is unchanged: what another program writes then is lost. A log changed to the same size and date is not noticed.
+it is unchanged: what another program writes then is lost. A log changed to the same size and date is not noticed. A tab
+that is closed all the same during a save, or killed, loses its lock at once, while the browser may still put the file
+in place: a tab that goes on right then can have read the old log, and what it saves before that late replacement is
+overwritten until its next save, which finds the change.
 
 **Without Web Locks** (an old browser, a page that is not served securely) every tab opens for writing and saves; only
 the look keeps them apart, and the second to save goes on under a new id.
@@ -219,5 +239,7 @@ replay does. The folder format stays 4. Reporting only: the merged notebook does
 - One writer on the web: `oxnote-store/tests/clones.rs` (`follow_folder`: unsaved operations, typing and segments move
   on, an unchanged log keeps its id, a host with locks writes only under them), `oxnote-web/src/notebook.rs`, and
   `web/test/tabs.js` in the browser on a real shared folder: two and three tabs, a clone's log before and during a save,
-  no Web Locks, a copy, a new date alone. Each counts every operation in the folder.
+  no Web Locks, a copy, a new date alone, a tab opened during a save, hidden tabs, a take-over that fails, the log away
+  in three ways, a save that runs while the tab opens or takes over another notebook or is closed, the files a save
+  looks at with 300 assets. Each counts every operation in the folder.
 - The replay fuzz target also reads copies.

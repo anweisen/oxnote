@@ -121,7 +121,8 @@ pub struct Viewer {
   webgl: bool,
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,
-  gone: Vec<String>,
+  /// What the next [`Self::follow`] takes, apart from the files of a notebook that is being opened meanwhile.
+  news: FolderNews,
   installation: oxnote_store::MemoryInstallation,
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
@@ -289,7 +290,7 @@ impl Viewer {
       webgl: info.backend == wgpu::Backend::Gl,
       files: Vec::new(),
       unreadable: Vec::new(),
-      gone: Vec::new(),
+      news: FolderNews::default(),
       installation: oxnote_store::MemoryInstallation::default(),
       opened: None,
       pages: Vec::new(),
@@ -403,9 +404,41 @@ impl Viewer {
     self.unreadable.push((path, error));
   }
 
-  /// A file that was in the folder is not any more, for [`Self::follow`].
-  pub fn add_gone(&mut self, path: String) {
-    self.gone.push(path);
+  /// Takes back the added files whose path starts with `prefix`: they are read again.
+  pub fn drop_files(&mut self, prefix: &str) {
+    self.files.retain(|(p, _)| !p.starts_with(prefix));
+    self.unreadable.retain(|(p, _)| !p.starts_with(prefix));
+  }
+
+  /// A file of the open notebook as it is in the folder now, for [`Self::follow`].
+  pub fn news_file(&mut self, path: String, bytes: Vec<u8>) {
+    self.news.files.push((path, bytes));
+  }
+
+  pub fn news_unreadable(&mut self, path: String, error: String) {
+    self.news.unreadable.push((path, error));
+  }
+
+  pub fn news_asset(&mut self, path: String, size: f64) {
+    self.news.assets.push((path, size as u64));
+  }
+
+  pub fn news_gone(&mut self, path: String) {
+    self.news.gone.push(path);
+  }
+
+  /// Whether these are the bytes of `path` this page last read or wrote.
+  pub fn is_saved(&self, path: &str, bytes: &[u8]) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.is_saved(path, bytes))
+  }
+
+  /// The folder cannot be read now: edits pause until a [`Self::follow`] can.
+  pub fn pause(&mut self, reason: &str) {
+    self.flush_commands(None);
+    if let Some(opened) = &mut self.opened {
+      opened.pause(reason);
+      self.apply_delta();
+    }
   }
 
   /// This browser's device id and how far the logs go that it wrote, as the page keeps them in `localStorage` (empty:
@@ -453,16 +486,11 @@ impl Viewer {
     self.opened.as_ref().is_some_and(|o| o.id_lost(stored))
   }
 
-  /// Takes the added files as what changed in the folder of the open notebook ([`Opened::follow`]); not while a pointer
+  /// Takes the news as what changed in the folder of the open notebook ([`Opened::follow`]); not while a pointer
   /// draws. Returns JSON `{rows, page, installation}`: the tree, the index of the open page in it, and what to store
   /// if that changed.
   pub fn follow(&mut self, stored: Option<String>) -> Result<String, JsValue> {
-    let news = FolderNews {
-      files: std::mem::take(&mut self.files),
-      unreadable: std::mem::take(&mut self.unreadable),
-      assets: std::mem::take(&mut self.asset_meta),
-      gone: std::mem::take(&mut self.gone),
-    };
+    let news = std::mem::take(&mut self.news);
     self.flush_commands(None);
     let Some(opened) = &mut self.opened else {
       return Err(js_err("no notebook is open"));
@@ -496,7 +524,6 @@ impl Viewer {
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
     let lazy = std::mem::take(&mut self.asset_meta);
-    self.gone.clear();
     let mut opened =
       open_files(files, std::mem::take(&mut self.unreadable), &self.installation, lazy).map_err(js_err)?;
     self.settings.apply(&mut opened.editor);

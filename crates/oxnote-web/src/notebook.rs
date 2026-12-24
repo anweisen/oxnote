@@ -51,6 +51,13 @@ impl Default for PageStorage {
   }
 }
 
+/// One version of a file: neither if there is none.
+#[derive(Debug, Default)]
+struct FileSide {
+  bytes: Option<Vec<u8>>,
+  error: Option<String>,
+}
+
 impl PageStorage {
   /// All readable files in memory with their contents, sorted by path (assets read on demand only while kept).
   pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
@@ -139,16 +146,19 @@ impl PageStorage {
     self.unreadable.insert(path.to_string(), error.to_string());
   }
 
-  /// `path` as it is in the folder now.
-  fn arrived(&mut self, path: &str, bytes: Vec<u8>) {
-    self.unreadable.remove(path);
-    self.files.put(path, bytes);
-  }
-
-  /// `path` is not in the folder any more.
-  fn gone(&mut self, path: &str) {
-    self.unreadable.remove(path);
-    self.files.delete(path);
+  /// Exchanges the log file `path` with `side`: a second time puts back what was there.
+  fn swap(&mut self, path: &str, side: &mut FileSide) {
+    let there = FileSide {
+      bytes: self.files.delete(path),
+      error: self.unreadable.remove(path),
+    };
+    let FileSide { bytes, error } = std::mem::replace(side, there);
+    if let Some(bytes) = bytes {
+      self.files.put(path, bytes);
+    }
+    if let Some(error) = error {
+      self.unreadable.insert(path.to_string(), error);
+    }
   }
 
   fn drop_clean(&mut self, path: &str) {
@@ -444,32 +454,66 @@ impl Opened {
     store.is_some_and(|s| now.device().is_some() && !now.knows(s.notebook_id(), s.device()))
   }
 
+  /// Whether `bytes` are what this page last read or wrote of `path` (as picked).
+  pub fn is_saved(&self, path: &str, bytes: &[u8]) -> bool {
+    let Some(rel) = path.strip_prefix(&self.root) else {
+      return false;
+    };
+    let mine = self.editor.store().and_then(|s| s.storage().files().get(rel));
+    let saved = self.baseline.get(rel).and_then(|n| mine?.get(..*n));
+    saved == Some(bytes)
+  }
+
+  /// The folder or this device's log in it cannot be read now, for `reason`: edits pause, and what is not saved stays
+  /// as it is, until a [`Opened::follow`] can.
+  pub fn pause(&mut self, reason: &str) {
+    let Some(store) = self.editor.store_mut().filter(|s| !s.is_read_only()) else {
+      return;
+    };
+    let own = own_log(store.device());
+    let storage = store.storage_mut();
+    let path = storage.files().keys().rfind(|p| p.starts_with(&own)).cloned();
+    let path = path.unwrap_or_else(|| format!("{own}/00000000.jsonl"));
+    storage.unreadable.insert(path, reason.to_string());
+    // the store finds it unreadable; an open text box keeps what it has
+    let _ = self.editor.refresh();
+  }
+
   /// Reads what somebody else changed in the folder. If that touched this device's log, the store decides whether it is
   /// still its own, and what this page wrote and nobody has goes to the end of the log it writes from then on. A
-  /// read-only notebook becomes writable if the page holds the lock now.
+  /// read-only notebook becomes writable if the page holds the lock now. If this device's log cannot be read, nothing
+  /// changes and edits pause.
   ///
   /// `stored`: what the browser remembers now (`None`: it cannot). Returns what it has to remember, if that changed.
-  pub fn follow(&mut self, mut news: FolderNews, stored: Option<&str>) -> Result<Option<String>, String> {
-    let Some(store) = self.editor.store() else {
+  pub fn follow(&mut self, news: FolderNews, stored: Option<&str>) -> Result<Option<String>, String> {
+    let root = self.root.clone();
+    let Some(store) = self.editor.store_mut() else {
       return Ok(None);
     };
     let (notebook, device, read_only) = (store.notebook_id(), store.device(), store.is_read_only());
-    let root = std::mem::take(&mut self.root);
-    let rel = |p: &String| p.strip_prefix(&root).map(str::to_string);
-    let mut files: Vec<_> = news.files.drain(..).filter_map(|(p, b)| Some((rel(&p)?, b))).collect();
-    let unreadable: Vec<_> = news
-      .unreadable
-      .iter()
-      .filter_map(|(p, e)| Some((rel(p)?, e.clone())))
-      .collect();
-    let assets: Vec<_> = news.assets.iter().filter_map(|(p, n)| Some((rel(p)?, *n))).collect();
-    let gone: Vec<_> = news.gone.iter().filter_map(rel).collect();
-    self.root = root;
-
     let own = own_log(device);
-    if !read_only && unreadable.iter().any(|(p, _)| p.starts_with(&own)) {
-      return Err(StoreError::OwnLogUnreadable.to_string());
+    // the news says it again if it is still so
+    store.storage_mut().unreadable.retain(|p, _| !p.starts_with(&own));
+
+    let rel = |p: &str| p.strip_prefix(&root).map(str::to_string);
+    let files = news.files.into_iter().filter_map(|(p, b)| Some((rel(&p)?, b)));
+    let mut files: Vec<_> = files.collect();
+    let unreadable: BTreeMap<_, _> = news
+      .unreadable
+      .into_iter()
+      .filter_map(|(p, e)| Some((rel(&p)?, e)))
+      .collect();
+    let assets = news.assets.into_iter().filter_map(|(p, n)| Some((rel(&p)?, n)));
+    let gone: Vec<_> = news.gone.iter().filter_map(|p| rel(p)).collect();
+    for (path, size) in assets {
+      let storage = store.storage_mut();
+      if !storage.files().contains_key(&path) && !storage.has_asset_meta(&path) {
+        storage.unreadable.remove(&path);
+        storage.add_asset_meta(&path, size);
+      }
+      self.baseline.entry(path).or_insert(size as usize);
     }
+
     if let Some(stored) = stored {
       // the other tab's records are newer than what this one read when it opened
       let now = match read_only && !stored.is_empty() {
@@ -489,64 +533,79 @@ impl Opened {
       }
       !same
     });
-    let changed = files.iter().map(|(p, _)| p).chain(&gone).any(|p| p.starts_with(&own));
+    let changed = files.iter().map(|(p, _)| p).chain(&gone).chain(unreadable.keys());
+    let changed = changed.into_iter().any(|p| p.starts_with(&own));
     let rewrite = !read_only && (changed || !self.installation.knows(notebook, device));
 
     let saved = self.baseline.clone();
-    let before = self.before.clone();
-    for (path, bytes) in &files {
-      self.baseline.insert(path.clone(), bytes.len());
-    }
-    for path in &gone {
-      self.baseline.remove(path);
-    }
-    for (path, size) in &assets {
-      self.baseline.entry(path.clone()).or_insert(*size as usize);
-    }
-    let left = saved.clone();
-    let change = |storage: &mut PageStorage| {
-      if rewrite {
-        // as the folder has it
-        let mine = storage.files().iter().filter(|(p, _)| p.starts_with(&own));
-        let mine: Vec<_> = mine
-          .map(|(p, b)| (p.clone(), left.get(p).and_then(|n| b.get(..*n)).map(<[u8]>::to_vec)))
-          .collect();
-        for (path, bytes) in mine {
-          match bytes {
-            Some(bytes) => storage.arrived(&path, bytes),
-            None => storage.gone(&path),
-          }
+    let mut sides: BTreeMap<String, FileSide> = BTreeMap::new();
+    if rewrite {
+      // this device's log without what is not saved
+      let mine = store.storage().files().iter().filter(|(p, _)| p.starts_with(&own));
+      for (path, bytes) in mine {
+        let there = saved.get(path).copied();
+        if there != Some(bytes.len()) {
+          let bytes = there.and_then(|n| bytes.get(..n)).map(<[u8]>::to_vec);
+          sides.insert(path.clone(), FileSide { bytes, error: None });
         }
       }
-      for (path, bytes) in files {
-        storage.arrived(&path, bytes);
-      }
-      for path in &gone {
-        storage.gone(path);
-      }
-      for (path, error) in &unreadable {
-        storage.mark_unreadable(path, error);
-      }
-      for (path, size) in assets {
-        if storage.files().contains_key(&path) || storage.has_asset_meta(&path) {
-          continue;
-        }
-        storage.unreadable.remove(&path);
-        storage.add_asset_meta(&path, size);
+    }
+    sides.extend(gone.into_iter().map(|p| (p, FileSide::default())));
+    let away = unreadable.into_iter().map(|(p, e)| {
+      let error = Some(e);
+      (p, FileSide { bytes: None, error })
+    });
+    sides.extend(away);
+    let there = files.into_iter().map(|(p, b)| {
+      let bytes = Some(b);
+      (p, FileSide { bytes, error: None })
+    });
+    sides.extend(there);
+    let after: Vec<_> = sides
+      .iter()
+      .map(|(p, s)| (p.clone(), s.bytes.as_ref().map(Vec::len)))
+      .collect();
+    let mut swapped = false;
+    let swap = |storage: &mut PageStorage| {
+      swapped = !swapped;
+      for (path, side) in &mut sides {
+        storage.swap(path, side);
       }
     };
+
+    let before = &self.before;
     let len = |of: &HashMap<String, usize>, path: &str| of.get(path).map_or(0, |n| *n as u64);
     let read = self.editor.refresh_with(|store| {
       if rewrite {
-        return store.follow_folder(|p| len(&saved, p), |p| len(&before, p), change);
+        return store.follow_folder(|p| len(&saved, p), |p| len(before, p), swap);
       }
-      change(store.storage_mut());
+      let mut swap = swap;
+      swap(store.storage_mut());
       match store.retry_writing()? {
         true => store.refresh(),
         false => Ok(store.take_news()),
       }
     });
-    read.map_err(|e| e.to_string())?;
+    if swapped {
+      for (path, len) in after {
+        match len {
+          Some(len) => self.baseline.insert(path, len),
+          None => self.baseline.remove(&path),
+        };
+      }
+    }
+    if let Err(e) = read {
+      if rewrite && !swapped {
+        let stub = sides.keys().any(|p| p.starts_with(&own) && p.ends_with(".icloud"));
+        let why = sides
+          .iter()
+          .filter(|(p, _)| p.starts_with(&own))
+          .find_map(|(_, s)| s.error.clone());
+        let stub = stub.then(|| "not downloaded yet (cloud placeholder)".to_string());
+        self.pause(&why.or(stub).unwrap_or_else(|| e.to_string()));
+      }
+      return Err(e.to_string());
+    }
     if read_only {
       self.before = log_sizes(&self.baseline);
     }
@@ -1120,6 +1179,116 @@ mod tests {
     assert_eq!((id, strokes(&again) - before), (device, 2));
   }
 
+  fn text_of(o: &Opened) -> String {
+    let page = o.editor.page().unwrap();
+    let blocks = page.blocks.iter();
+    let mut texts: Vec<String> = blocks
+      .filter_map(|b| match &b.content {
+        oxnote_core::BlockContent::Text(t) => Some(t.plain_text()),
+        _ => None,
+      })
+      .collect();
+    texts.sort();
+    texts.join("|")
+  }
+
+  fn add_text(o: &mut Opened, y: f32, text: &str) {
+    o.editor.set_tool(oxnote_editor::Tool::Text).unwrap();
+    o.editor.text_click(Point::new(900.0, y)).unwrap();
+    o.editor.text_insert(text).unwrap();
+    o.editor.text_blur().unwrap();
+    o.editor.set_tool(oxnote_editor::Tool::Pen).unwrap();
+  }
+
+  /// This device's log becomes something the page cannot go on with, and comes back later.
+  #[test]
+  fn unsaved_edits_survive_a_log_that_is_away() {
+    for kind in ["placeholder", "unreadable", "both", "vanished", "shortened", "empty"] {
+      for many in [false, true] {
+        let what = format!("{kind}, {}", if many { "several edits" } else { "one stroke" });
+        let mut me = Browser {
+          folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+          ..Browser::default()
+        };
+        let (mut opened, _) = me.open();
+        let start = strokes(&opened);
+        stroke(&mut opened.editor, 10.0);
+        me.save(&mut opened, false);
+        let path = opened.own_log().unwrap() + "/00000000.jsonl";
+        let log = me.folder[&path].clone();
+        let seen = me.folder.clone();
+        stroke(&mut opened.editor, 40.0);
+        let mut drawn = 2;
+        if many {
+          add_text(&mut opened, 200.0, "typed");
+          stroke(&mut opened.editor, 70.0);
+          drawn = 3;
+        }
+        let text = text_of(&opened);
+
+        me.folder.remove(&path);
+        let mut found = match kind {
+          "shortened" => {
+            let end = log.iter().position(|b| *b == b'\n').unwrap() + 1;
+            me.folder.insert(path.clone(), log[..end].to_vec());
+            news(&opened, &me.folder, &seen)
+          }
+          "empty" => {
+            me.folder.insert(path.clone(), Vec::new());
+            news(&opened, &me.folder, &seen)
+          }
+          _ => news(&opened, &me.folder, &seen),
+        };
+        if matches!(kind, "placeholder" | "both") {
+          let stub = path.replace("00000000.jsonl", ".00000000.jsonl.icloud");
+          found.files.push((stub, b"stub".to_vec()));
+        }
+        if matches!(kind, "unreadable" | "both") {
+          found.gone.clear();
+          found.unreadable.push((path.clone(), "not downloaded".into()));
+        }
+        let away = matches!(kind, "placeholder" | "unreadable" | "both");
+        match opened.follow(found, Some(&me.stored)) {
+          Ok(new) => {
+            assert!(!away, "{what}");
+            me.stored = new.expect("a new id");
+          }
+          Err(e) => assert!(away, "{what}: {e}"),
+        }
+        if away {
+          assert_eq!(strokes(&opened) - start, drawn, "{what}: still shown");
+          assert_eq!(text_of(&opened), text, "{what}");
+          assert_eq!(
+            opened.changed_files(),
+            std::slice::from_ref(&path),
+            "{what}: still to save"
+          );
+          assert!(opened.edit_refusal().is_some(), "{what}: edits pause");
+          assert!(opened.sync_status().unwrap().problems() > 0, "{what}");
+        } else {
+          me.save(&mut opened, false);
+        }
+
+        // the log is back
+        let there = me.folder.clone();
+        me.folder.insert(path.clone(), log.clone());
+        let found = news(&opened, &me.folder, if away { &seen } else { &there });
+        if let Some(new) = opened.follow(found, Some(&me.stored)).unwrap() {
+          me.stored = new;
+        }
+        assert_eq!(opened.edit_refusal(), None, "{what}: edits go on");
+        assert_eq!(strokes(&opened) - start, drawn, "{what}: all there again");
+        stroke(&mut opened.editor, 100.0);
+        me.save(&mut opened, false);
+        assert_eq!(me.devices(), if away { 2 } else { 3 }, "{what}: ids");
+        let (again, _) = me.open();
+        assert_eq!(strokes(&again) - start, drawn + 1, "{what}: opened again");
+        assert_eq!(text_of(&again), text, "{what}");
+        assert_eq!(again.sync_status().unwrap().problems(), 0, "{what}");
+      }
+    }
+  }
+
   #[test]
   fn an_id_that_another_tab_gave_up_is_not_written_any_more() {
     let mut me = Browser {
@@ -1158,7 +1327,8 @@ mod tests {
       opened.follow(found, None),
       Err(StoreError::OwnLogUnreadable.to_string())
     );
-    assert_eq!((opened.changed_files(), opened.edit_refusal()), (changed, None));
+    assert_eq!(opened.changed_files(), changed);
+    assert_eq!(opened.edit_refusal(), Some(StoreError::OwnLogUnreadable.to_string()));
   }
 
   #[test]

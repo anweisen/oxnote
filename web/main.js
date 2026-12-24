@@ -405,10 +405,13 @@ function showSync(open) {
   updateSync();
 }
 
+// why an edit may not start, null if it may
+const pauseReason = () => (viewer?.paused() ? (turnFailed ?? viewer.paused()) : null);
+
 // true (and says why, with the sync panel open) while another tab writes the notebook or this device's log cannot be
 // read: an edit started now could not be saved, so it is refused before it starts
 function paused() {
-  const why = viewer?.paused();
+  const why = pauseReason();
   if (!why) return false;
   status(why);
   showSync(true);
@@ -458,11 +461,13 @@ async function takeLocks(header, mine) {
 // who writes the open notebook if it came from a folder: {notebook, device, spare, read_only}
 const writerNow = () => folder && JSON.parse(viewer.writer() ?? "null");
 
-// after the open notebook got or changed its id: holds that lock and a spare one, and lets go of the others
+// after the open notebook got or changed its id: holds that lock and a spare one, and lets go of the others, but not of
+// the one a save still writes under
 async function tendLocks() {
   if (!navigator.locks) return;
   const writer = writerNow();
   const names = new Set(taking);
+  const kept = (name) => names.has(name) || taking.has(name) || writing?.lock === name;
   if (writer && !writer.read_only) {
     const { notebook, device } = writer;
     const spare = writer.spare ?? crypto.randomUUID();
@@ -475,14 +480,51 @@ async function tendLocks() {
     viewer.set_locks(JSON.stringify({ notebook, devices: [device, spare], spare }), true);
   }
   for (const [name, free] of held) {
-    if (names.has(name) || taking.has(name)) continue;
+    if (kept(name)) continue;
     held.delete(name);
     free();
   }
 }
 
+// something that failed because of the folder and is tried again by itself while this tab can be seen, with growing
+// pauses: {run, timer}
+let again = null;
+const firstPause = 1000;
+const longestPause = 60000;
+let pause = firstPause;
+
+function tryLater(run) {
+  clearTimeout(again?.timer);
+  again = { run, timer: setTimeout(tryAgain, pause) };
+  pause = Math.min(pause * 2, longestPause);
+}
+
+function tryAgain() {
+  if (!again || document.hidden) return;
+  const { run, timer } = again;
+  clearTimeout(timer);
+  again = null;
+  run();
+}
+
+// it worked, or another notebook is open
+function stopTrying() {
+  clearTimeout(again?.timer);
+  again = null;
+  pause = firstPause;
+}
+
+function shownOrHidden() {
+  if (document.hidden) return awaitTurn();
+  pause = firstPause;
+  if (again) tryAgain();
+  else awaitTurn();
+}
+
 // the wait of a read-only tab for the lock of the one that writes
 let turn = null;
+// why this read-only tab does not write although nobody else does
+let turnFailed = null;
 
 // asks for that lock while this tab can be seen: a hidden one, which the browser may freeze, never takes the notebook
 // from a tab somebody looks at
@@ -492,12 +534,18 @@ function awaitTurn() {
   const writer = navigator.locks && writerNow();
   if (!writer?.read_only || document.hidden || taking.has(lockName(writer.notebook, writer.device))) return;
   turn = new AbortController();
+  turn.lock = lockName(writer.notebook, writer.device);
   takeTurn(writer, turn.signal, opens);
 }
 
 async function takeTurn({ notebook, device }, signal, opened) {
   const name = lockName(notebook, device);
-  if (!(await takeLock(name, { signal }))) return;
+  if (!(await takeLock(name, { ifAvailable: true }))) {
+    turnFailed = null;
+    if (!(await takeLock(name, { signal }))) return;
+  }
+  // too late: the wait that came after it uses the lock, or nobody does
+  if (signal.aborted) return turn?.lock === name ? undefined : tendLocks();
   const spare = crypto.randomUUID();
   const mine = [name, lockName(notebook, spare)];
   let failed = null;
@@ -514,7 +562,13 @@ async function takeTurn({ notebook, device }, signal, opened) {
   for (const n of mine) taking.delete(n);
   await tendLocks();
   if (opened !== opens) return;
-  if (failed) return status(`${viewer.paused()} (reading the folder failed: ${failed.message ?? failed})`);
+  if (failed) {
+    turnFailed = `read-only: no other tab writes this notebook, but its folder cannot be read now (${messageOf(failed)})`;
+    status(`${turnFailed}, trying again`);
+    return tryLater(awaitTurn);
+  }
+  turnFailed = null;
+  stopTrying();
   // the one that wrote went on under another id
   if (writerNow()?.read_only) return awaitTurn();
   status("this tab writes the notebook now: the other one let go of it");
@@ -522,8 +576,8 @@ async function takeTurn({ notebook, device }, signal, opened) {
 
 // files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
 // be opened; dir: the folder handle they came from (showDirectoryPicker), which becomes the save target only if they
-// open; locks: what takeLocks gave for it
-async function open(files, dir = null, locks = null) {
+// open; locks: what takeLocks gave for it; stored: the installation as it was before the log was listed
+async function open(files, dir = null, locks = null, stored = storedInstallation()) {
   if (!viewer || files.length === 0) return;
   status(`reading ${files.length} files...`);
   const t0 = performance.now();
@@ -536,36 +590,58 @@ async function open(files, dir = null, locks = null) {
     if (root !== undefined && !error && path.startsWith(`${root}assets/`)) {
       viewer.add_asset_meta(path, file.size);
       lazy.set(path, file);
-      continue;
-    }
-    if (root !== undefined && !error && path.startsWith(`${root}log/`)) logs.set(path, dated(handle, file));
-    wanted.push({ path, file, error });
+    } else wanted.push({ path, file, handle, error });
   }
   // a file that cannot be read (a cloud file not downloaded yet) is reported, the rest still opens
-  const read = async ({ path, file, error } = {}) => {
+  const read = async ({ path, file, handle, error } = {}) => {
     try {
       if (error) throw new Error(error);
       return { path, bytes: file && (await bytesOf(file)) };
     } catch (e) {
-      return { path, error: e?.message || String(e) };
+      // a file that was replaced since it was listed cannot be read any more
+      const now = await handle?.getFile().catch(() => null);
+      return { path, error: messageOf(e), changed: now && !asLeft(now, dated(handle, file)) };
     }
   };
-  // one read ahead: never more than two files in the JS heap
-  let next = read(wanted[0]);
-  for (let i = 1; i <= wanted.length; i++) {
-    const { path, bytes, error } = await next;
-    next = read(wanted[i]);
-    if (error) viewer.add_unreadable(path, error);
-    else viewer.add_file(path, bytes);
+  // false if a log changed after it was listed
+  const readAll = async (wanted) => {
+    let steady = true;
+    // one read ahead: never more than two files in the JS heap
+    let next = read(wanted[0]);
+    for (let i = 1; i <= wanted.length; i++) {
+      const { path, bytes, error, changed } = await next;
+      next = read(wanted[i]);
+      const { handle, file } = wanted[i - 1];
+      const isLog = root !== undefined && path.startsWith(`${root}log/`);
+      if (isLog && file) logs.set(path, dated(handle, file));
+      if (isLog && changed) steady = false;
+      if (error) viewer.add_unreadable(path, error);
+      else viewer.add_file(path, bytes);
+    }
+    return steady;
+  };
+  let steady = await readAll(wanted);
+  // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
+  for (let i = 0; i < 5 && dir && root !== undefined; i++) {
+    const now = storedInstallation();
+    if (steady && now === stored) break;
+    stored = now;
+    viewer.drop_files(`${root}log/`);
+    logs.clear();
+    const again = await logFolder(dir, root).then((log) => fromDirectory(log, `${root}log/`), () => []);
+    steady = again.length === 0 || (await readAll(again));
   }
   try {
-    viewer.set_installation(storedInstallation() ?? undefined);
+    viewer.set_installation(stored ?? undefined);
     if (locks) viewer.set_locks(JSON.stringify(locks), false);
     const rows = JSON.parse(viewer.open());
     // without a folder to save into, nothing is written as this browser
     if (dir) storeInstallation(viewer.installation());
     folder = dir;
     opens++;
+    stopTrying();
+    turnFailed = null;
+    folderFailed = false;
     assetFiles = lazy;
     logFiles = logs;
     assetQueue = [];
@@ -594,10 +670,16 @@ async function open(files, dir = null, locks = null) {
   if (!dir) settleLocks();
 }
 
-// after an open, whether it worked or not; a save that still runs writes under its lock
+// after an open, whether it worked or not
 function settleLocks() {
-  saving.then(tendLocks);
+  tendLocks();
   awaitTurn();
+}
+
+// the log folder of the notebook at `root`, a path that starts with the name of the picked folder
+async function logFolder(dir, root) {
+  for (const name of [...root.split("/").slice(1, -1), "log"]) dir = await dir.getDirectoryHandle(name);
+  return dir;
 }
 
 // the folder of the notebook among `files`: where the shortest path to an oxnote.json leads
@@ -611,25 +693,27 @@ const rootOf = (files) =>
 // that. Everything else is listed meanwhile
 async function openFolder(dir) {
   let locks = null;
+  let stored = storedInstallation();
   const mine = [];
   const rest = fromDirectory(dir, `${dir.name}/`, "log");
   // said below, once it is waited for
   rest.catch(() => {});
   try {
-    const logFolder = dir.getDirectoryHandle("log").catch(() => null);
+    const logs = logFolder(dir, `${dir.name}/`).catch(() => null);
     const header = await dir.getFileHandle("oxnote.json").catch(() => null);
     if (header) locks = await takeLocks(await bytesOf(await header.getFile()).catch(() => new Uint8Array()), mine);
     let files = await rest;
-    const log = await logFolder;
+    const log = await logs;
     if (log) files.push(...(await fromDirectory(log, `${dir.name}/log/`)));
     if (!locks) {
       // the notebook is further down
       const root = rootOf(files);
       const file = files.find(({ path }) => path === `${root}oxnote.json`)?.file;
       locks = file ? await takeLocks(await bytesOf(file).catch(() => new Uint8Array()), mine) : null;
+      stored = storedInstallation();
       if (locks) files = await fromDirectory(dir);
     }
-    await open(files, dir, locks);
+    await open(files, dir, locks, stored);
   } finally {
     for (const name of mine) taking.delete(name);
     settleLocks();
@@ -910,24 +994,29 @@ function textInput() {
   });
 }
 
-// every file under `dir`, the files of one folder looked at together; without the folder `skip`
-async function fromDirectory(dir, prefix = `${dir.name}/`, skip = null) {
+// every file under `dir`, the files of one folder looked at together; without the folder `skip`. A path that is
+// `known` is listed without a look at the file
+async function fromDirectory(dir, prefix = `${dir.name}/`, skip = null, known = null) {
   const files = [];
   const folders = [];
   const look = (path, handle) =>
     handle.getFile().then(
       (file) => ({ path, handle, file }),
-      (e) => ({ path, error: e?.message || String(e) }),
+      (e) => ({ path, error: messageOf(e) }),
     );
   for await (const [name, handle] of dir.entries()) {
-    if (handle.kind === "file") files.push(look(prefix + name, handle));
+    if (handle.kind === "file") {
+      const path = prefix + name;
+      files.push(known?.has(path) ? { path } : look(path, handle));
+    }
     else if (name !== skip) folders.push([handle, `${prefix}${name}/`]);
   }
   const out = await Promise.all(files);
-  for (const [folder, path] of folders) out.push(...(await fromDirectory(folder, path)));
+  for (const [folder, path] of folders) out.push(...(await fromDirectory(folder, path, null, known)));
   return out;
 }
 
+const messageOf = (e) => e?.message || String(e);
 const bytesOf = async (file) => new Uint8Array(await file.arrayBuffer());
 const dated = (handle, file) => ({ handle, size: file.size, date: file.lastModified });
 const asLeft = (file, known) => file.size === known?.size && file.lastModified === known.date;
@@ -941,18 +1030,37 @@ async function idle() {
   }
 }
 
+// the folder could not be followed: the next save does that first
+let folderFailed = false;
+
 // reads what others changed in the open notebook's folder; the store decides what that means for this tab's id and
-// edits (Opened::follow). Fails without a change if the folder or this device's log cannot be read
+// edits (Opened::follow). If the folder or this device's log cannot be read, it fails, what is not saved stays and
+// edits pause
 async function followFolder(notebook) {
+  try {
+    await readNews(notebook);
+    if (notebook === opens) folderFailed = false;
+  } catch (e) {
+    if (notebook === opens) {
+      folderFailed = true;
+      // the page waits for no stroke, but the store must not change under one
+      await idle();
+      if (notebook === opens && !viewer.paused()) viewer.pause(messageOf(e));
+      updateSync();
+    }
+    throw e;
+  }
+}
+
+async function readNews(notebook) {
   const target = folder;
-  const files = await fromDirectory(target);
+  const files = await fromDirectory(target, `${target.name}/`, null, assetFiles);
   const root = rootOf(files);
   if (root === undefined) throw new Error("the notebook is not in its folder any more");
-  const own = viewer.own_log();
   const [changed, logs, assets] = [[], new Map(), []];
   for (const { path, file, handle, error } of files) {
     if (path.startsWith(`${root}assets/`)) {
-      if (!error && !assetFiles.has(path)) assets.push({ path, file });
+      if (file && !assetFiles.has(path)) assets.push({ path, file });
       continue;
     }
     if (!path.startsWith(`${root}log/`)) continue;
@@ -965,25 +1073,25 @@ async function followFolder(notebook) {
       changed.push({ path, bytes: await bytesOf(file) });
       logs.set(path, dated(handle, file));
     } catch (e) {
-      if (path.startsWith(own)) throw e;
-      changed.push({ path, error: e?.message || String(e) });
+      changed.push({ path, error: messageOf(e) });
     }
   }
   const there = new Set(files.map((f) => f.path));
   await idle();
   if (notebook !== opens) return;
   for (const { path, bytes, error } of changed) {
-    if (error) viewer.add_unreadable(path, error);
-    else viewer.add_file(path, bytes);
+    if (error) viewer.news_unreadable(path, error);
+    else viewer.news_file(path, bytes);
   }
   for (const { path, file } of assets) {
-    viewer.add_asset_meta(path, file.size);
+    viewer.news_asset(path, file.size);
     assetFiles.set(path, file);
   }
-  for (const path of logFiles.keys()) if (!there.has(path)) viewer.add_gone(path);
+  for (const path of logFiles.keys()) if (!there.has(path)) viewer.news_gone(path);
   const { rows, page, installation } = JSON.parse(viewer.follow(storedInstallation() ?? undefined));
   logFiles = logs;
   storeInstallation(installation);
+  if (writing?.notebook === notebook) writing.lock = ownLock();
   await tendLocks();
   if (notebook !== opens) return;
   showTree(rows);
@@ -995,12 +1103,30 @@ async function followFolder(notebook) {
 
 // saves run one after the other
 let saving = Promise.resolve();
+// the one that runs, with the lock it writes under: {notebook, lock}
+let writing = null;
+
+const ownLock = () => {
+  const writer = writerNow();
+  return writer && lockName(writer.notebook, writer.device);
+};
 
 // writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker
 function save() {
   if (!viewer || !folder) return;
   const notebook = opens;
-  saving = saving.then(() => writeBack(notebook));
+  saving = saving.then(async () => {
+    if (notebook !== opens) return;
+    writing = { notebook, lock: ownLock() };
+    try {
+      await writeBack(notebook);
+    } catch (e) {
+      status(`saving failed: ${messageOf(e)}`);
+    } finally {
+      writing = null;
+      if (notebook !== opens) await tendLocks().catch(() => {});
+    }
+  });
 }
 
 async function writeBack(notebook) {
@@ -1016,7 +1142,8 @@ async function writeBack(notebook) {
   const looks = [];
   try {
     const stored = storedInstallation();
-    if (lastStored && stored && stored !== lastStored && viewer.id_lost(stored)) await followFolder(notebook);
+    const lost = lastStored && stored && stored !== lastStored && viewer.id_lost(stored);
+    if (folderFailed || lost) await followFolder(notebook);
     for (let round = 1; !moved(); round++) {
       const paths = viewer.changed_files();
       if (paths.length) storeInstallation(viewer.installation_before_saving(storedInstallation() ?? ""));
@@ -1038,10 +1165,13 @@ async function writeBack(notebook) {
       await Promise.all(looks);
       await followFolder(notebook);
     }
+    if (!moved()) stopTrying();
     status(moved() ? "save stopped: another notebook was opened" : `saved ${saved} files`);
     updateSync();
   } catch (e) {
-    status(`saving failed: ${e}`);
+    const later = folderFailed && !moved();
+    status(`saving failed: ${messageOf(e)}${later ? ", trying again" : ""}`);
+    if (later) tryLater(save);
   }
   afterEdit();
   await Promise.all(looks);
@@ -1051,7 +1181,7 @@ async function writeBack(notebook) {
 // gets what still has to end before the file is looked at again
 async function writeFile(target, path, moved, looks) {
   const isLog = path.startsWith(viewer.own_log());
-  const known = logFiles.get(path);
+  let known = logFiles.get(path);
   let handle = known?.handle;
   if (!handle) {
     const parts = path.split("/").slice(1); // the first part is the picked folder itself
@@ -1060,9 +1190,20 @@ async function writeFile(target, path, moved, looks) {
     handle = await dir.getFileHandle(parts.at(-1), { create: true });
   }
   if (moved()) return;
+  // a log with only a new date is compared, and looked at again as that takes time
   const foreign = async () => {
-    const now = isLog && (await handle.getFile());
-    return isLog && !(known ? asLeft(now, known) : now.size === 0);
+    for (let i = 0; isLog && i < 5; i++) {
+      const now = await handle.getFile();
+      if (!known) return now.size > 0;
+      if (asLeft(now, known)) return false;
+      if (now.size !== known.size) return true;
+      const bytes = await bytesOf(now).catch(() => null);
+      if (!bytes) continue;
+      if (moved() || !viewer.is_saved(path, bytes)) return true;
+      known = dated(handle, now);
+      logFiles.set(path, known);
+    }
+    return isLog;
   };
   // a file beside it, which takes its place with close()
   const beside = handle.createWritable();
@@ -1093,9 +1234,10 @@ async function writeFile(target, path, moved, looks) {
   if (moved()) return;
   viewer.mark_saved(path, bytes.length);
   if (isLog) {
-    // of another size already: the next save reads it
+    // without its date, or changed already: the next save compares it
     const look = (file) => {
-      if (!moved()) logFiles.set(path, file?.size === bytes.length ? dated(handle, file) : { handle, size: -1 });
+      const date = file?.size === bytes.length ? file.lastModified : NaN;
+      if (!moved()) logFiles.set(path, { handle, size: bytes.length, date });
     };
     looks.push(handle.getFile().then(look, () => look(null)));
   }
@@ -1358,7 +1500,9 @@ function input() {
     viewer?.fit_width();
     redrawInput();
   };
-  document.addEventListener("visibilitychange", awaitTurn);
+  document.addEventListener("visibilitychange", shownOrHidden);
+  // the browser asks before it closes the tab: with the tab goes the lock, while the file may still be replaced
+  window.addEventListener("beforeunload", (e) => writing && e.preventDefault());
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => {
     if (!viewer) return;
