@@ -1020,3 +1020,34 @@ fn unsaved_edits_stay_when_the_id_was_given_up_and_the_log_is_away() {
   );
   assert_eq!(strokes.len(), 2, "a stroke is lost");
 }
+
+/// Nothing is unsaved, so the tab goes on under the id that another one stored, while the log of its own is away. Then
+/// the browser's storage comes back as it was, with the old id.
+#[test]
+fn a_tab_that_goes_back_to_its_old_id_saves_once_the_log_is_back() {
+  let mut w = World::new(1);
+  w.web_locks = false;
+  w.tabs = vec![None, None];
+  w.open(0).unwrap();
+  let mut first = w.tabs[0].take().unwrap();
+  first.open.editor.add_stroke(stroke(0)).unwrap();
+  assert!(w.save(&mut first, false).unwrap());
+  let id = |t: &Tab| t.open.editor.store().unwrap().device();
+  let old = id(&first);
+  // the site's data is cleared, and a second tab gets an id
+  let older = std::mem::take(&mut w.stored);
+  w.open(1).unwrap();
+  assert_ne!(id(w.tabs[1].as_ref().unwrap()), old);
+
+  w.away = true;
+  assert!(!w.save(&mut first, false).unwrap(), "cannot be saved now");
+  assert_ne!(id(&first), old);
+  w.stored = older;
+  w.away = false;
+  assert!(w.save(&mut first, false).unwrap(), "the log is back");
+  assert_eq!(id(&first), old);
+  first.open.editor.add_stroke(stroke(1)).unwrap();
+  assert!(w.save(&mut first, false).unwrap());
+  let end: Store<MemoryStorage> = Store::open(memory(&w.folder), Uuid::from_u128(99)).unwrap();
+  assert_eq!(shown(&page_of(&end.notebook())).strokes.len(), 2);
+}

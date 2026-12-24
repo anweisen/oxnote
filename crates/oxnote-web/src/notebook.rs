@@ -504,8 +504,8 @@ impl Opened {
     };
     let (notebook, device, read_only) = (store.notebook_id(), store.device(), store.is_read_only());
     let own = own_log(device);
-    // the news says it again if it is still so
-    store.storage_mut().unreadable.retain(|p, _| !p.starts_with(&own));
+    // the news says it again if it is still so; the id may be another one than when `pause` noted it
+    store.storage_mut().unreadable.retain(|p, _| !p.starts_with("log/"));
 
     let rel = |p: &str| p.strip_prefix(&root).map(str::to_string);
     let files = news.files.into_iter().filter_map(|(p, b)| Some((rel(&p)?, b)));
