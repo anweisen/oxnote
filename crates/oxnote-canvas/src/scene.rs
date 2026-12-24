@@ -755,7 +755,7 @@ impl<'a> Builder<'a> {
     let flat = scene.parts.last().map_or(0, |p| p.flat.end);
     part.flat = flat..scene.flat.len() as u32;
     part.highlighter_end = scene.highlighter.len() as u32;
-    part.ink_end = InkAt(std::array::from_fn(|l| scene.shapes[l].len() as u32));
+    part.ink_end = InkAt(std::array::from_fn(|l| scene.shapes[l].len() as u32), None);
     self.start = now;
     scene.parts.push(part);
   }

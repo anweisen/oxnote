@@ -2989,6 +2989,7 @@ impl Renderer {
     }
     let mut batch = 0;
     let mut added = &self.places.ink[..];
+    let mut pieces = Vec::new();
     for (ci, cmd) in scene.cmds.iter().enumerate() {
       let (own, later) = added.split_at(added.iter().take_while(|i| i.cmd <= ci).count());
       added = later;
@@ -3003,43 +3004,22 @@ impl Renderer {
           .delta
           .insert(&mut pass, &mut self.shape_stats, insert, cull);
       }
-      if !own.is_empty() {
-        draw_mixed(
-          &mut pass,
-          page,
-          scene,
-          (ci, level),
-          own,
-          &self.overlay.delta,
-          queue,
-          cull,
-          &mut self.shape_stats,
-        );
-        continue;
-      }
       match cmd {
-        Cmd::Shapes(ranges) => {
-          let gpu = &page.levels[level];
-          let Some(buffer) = &gpu.shapes else { continue };
+        Cmd::Shapes(_) | Cmd::InkTiles(_) => {
           pass.set_pipeline(&self.shapes);
           pass.set_bind_group(0, &self.uniform_group, &[]);
-          match scene.runs[level].get(ci).filter(|r| !r.is_empty()) {
-            Some(runs) => {
-              for r in visible_runs(runs, cull) {
-                self.shape_stats.level_upload_bytes += buffer.need(queue, &r);
-                self
-                  .shape_stats
-                  .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), r);
-              }
-            }
-            None => {
-              let all = ranges[level].clone();
-              self.shape_stats.level_upload_bytes += buffer.need(queue, &all);
-              self
-                .shape_stats
-                .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), all);
-            }
-          }
+          ink_pieces(&mut pieces, page, scene, (ci, level), own, cull);
+          let delta = &self.overlay.delta;
+          draw_pieces(
+            &mut pass,
+            &pieces,
+            page,
+            level,
+            delta,
+            queue,
+            cull,
+            &mut self.shape_stats,
+          );
         }
         Cmd::Flat(_) => {
           let Some(buffer) = &page.flat.shapes else { continue };
@@ -3053,56 +3033,6 @@ impl Renderer {
             self
               .shape_stats
               .draw(&mut pass, buffer.drawn(), page.flat.windows.as_ref(), r);
-          }
-        }
-        Cmd::InkTiles(_) if level > 0 => {
-          let gpu = &page.levels[level];
-          let Some(buffer) = &gpu.shapes else { continue };
-          pass.set_pipeline(&self.shapes);
-          pass.set_bind_group(0, &self.uniform_group, &[]);
-          for r in visible_runs(&scene.runs[level][ci], cull) {
-            self.shape_stats.level_upload_bytes += buffer.need(queue, &r);
-            self
-              .shape_stats
-              .draw(&mut pass, buffer.drawn(), gpu.windows.as_ref(), r);
-          }
-        }
-        Cmd::InkTiles(li) => {
-          let layer = &scene.ink.layers[*li];
-          pass.set_pipeline(&self.shapes);
-          pass.set_bind_group(0, &self.uniform_group, &[]);
-          // runs in page order: full detail from a resident tile, else the same strokes at level 1; runs of one source
-          // with nothing drawn between them are one draw
-          let mut draws: Vec<(Option<u32>, std::ops::Range<u32>)> = Vec::new();
-          for run in layer.runs.iter().filter(|r| intersects(r.bounds, cull)) {
-            let (source, range) = match page.tiles.get(run.tile) {
-              Some(_) => (Some(run.tile), run.range.clone()),
-              None => (None, run.coarse.clone()),
-            };
-            match draws.last_mut() {
-              Some((s, r)) if *s == source && r.end == range.start => r.end = range.end,
-              _ => draws.push((source, range)),
-            }
-          }
-          for (source, range) in draws {
-            match source {
-              Some(t) => {
-                let gpu = page.tiles.get(t).expect("resident tile");
-                self
-                  .shape_stats
-                  .draw(&mut pass, gpu.shapes.drawn(), gpu.windows.as_ref(), range);
-              }
-              None => {
-                let coarse = &page.levels[1];
-                if let Some(buffer) = &coarse.shapes {
-                  self.shape_stats.fallback_instances += range.len() as u64;
-                  self.shape_stats.level_upload_bytes += buffer.need(queue, &range);
-                  self
-                    .shape_stats
-                    .draw(&mut pass, buffer.drawn(), coarse.windows.as_ref(), range);
-                }
-              }
-            }
           }
         }
         Cmd::Image(i) if !intersects(scene.images[*i].rect, cull) => {}
@@ -3159,55 +3089,68 @@ impl Renderer {
 /// A piece of an ink command.
 enum Piece<'a> {
   Added(&'a Insert),
-  Level(usize, std::ops::Range<u32>),
-  Tile(u32, std::ops::Range<u32>),
+  Own(Source, std::ops::Range<u32>),
 }
 
-/// Ink command `ci` at `level` with added strokes between its own.
-#[allow(clippy::too_many_arguments)]
-fn draw_mixed(
-  pass: &mut wgpu::RenderPass<'_>,
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+  Level(usize),
+  Tile(u32),
+}
+
+/// What ink command `ci` draws at `level`, in page order: full detail from a resident tile, else the same strokes at
+/// level 1, with the added strokes between its own. Runs of one source with nothing drawn between them are one draw.
+fn ink_pieces<'a>(
+  out: &mut Vec<Piece<'a>>,
   page: &PageGpu,
   scene: &Scene,
   (ci, level): (usize, usize),
-  mut added: &[Insert],
-  delta: &Strokes,
-  queue: &wgpu::Queue,
+  mut added: &'a [Insert],
   visible: Rect,
-  stats: &mut ShapeStats,
 ) {
-  let mut pieces = Vec::new();
+  out.clear();
+  let own = |out: &mut Vec<Piece<'a>>, source, range: std::ops::Range<u32>| match out.last_mut() {
+    _ if range.is_empty() => {}
+    Some(Piece::Own(s, r)) if *s == source && r.end == range.start => r.end = range.end,
+    _ => out.push(Piece::Own(source, range)),
+  };
+  let put = |out: &mut Vec<Piece<'a>>, insert: &'a Insert| {
+    if insert.bounds.is_some_and(|b| intersects(b, visible)) {
+      out.push(Piece::Added(insert));
+    }
+  };
   match &scene.cmds[ci] {
     Cmd::InkTiles(layer) if level == 0 => {
       let runs = scene.ink.layers[*layer].runs.iter().enumerate();
       for (ri, run) in runs.filter(|(_, r)| intersects(r.bounds, visible)) {
-        let (whole, resident) = match page.tiles.get(run.tile) {
-          Some(_) => (run.range.clone(), true),
-          None => (run.coarse.clone(), false),
-        };
-        let piece = |r| match resident {
-          true => Piece::Tile(run.tile, r),
-          false => Piece::Level(1, r),
+        let (source, whole) = match page.tiles.get(run.tile) {
+          Some(_) => (Source::Tile(run.tile), run.range.clone()),
+          None => (Source::Level(1), run.coarse.clone()),
         };
         let mut from = whole.start;
         while let Some((first, rest)) = added.split_first().filter(|(i, _)| i.run <= ri) {
           let cut = match (first.run == ri, first.cut, first.at) {
-            (true, Some(cut), _) if resident => cut,
+            (true, Some(cut), _) if matches!(source, Source::Tile(_)) => cut,
             (true, Some(_), Some(at)) => at.0[1],
             _ => from,
           };
           if cut > from {
-            pieces.push(piece(from..cut));
+            own(out, source, from..cut);
             from = cut;
           }
-          pieces.push(Piece::Added(first));
+          put(out, first);
           added = rest;
         }
-        pieces.push(piece(from..whole.end));
+        own(out, source, from..whole.end);
       }
     }
-    Cmd::Shapes(_) | Cmd::InkTiles(_) => {
-      for run in visible_runs(&scene.runs[level][ci], visible) {
+    cmd => {
+      let runs = match (scene.runs[level].get(ci).filter(|r| !r.is_empty()), cmd) {
+        (Some(runs), _) => visible_runs(runs, visible),
+        (None, Cmd::Shapes(ranges)) => vec![ranges[level].clone()],
+        _ => Vec::new(),
+      };
+      for run in runs {
         let mut from = run.start;
         while let Some((first, rest)) = added.split_first() {
           let at = first.at.map_or(0, |a| a.0[level]);
@@ -3215,34 +3158,45 @@ fn draw_mixed(
             break;
           }
           if at > from {
-            pieces.push(Piece::Level(level, from..at));
+            own(out, Source::Level(level), from..at);
             from = at;
           }
-          pieces.push(Piece::Added(first));
+          put(out, first);
           added = rest;
         }
-        pieces.push(Piece::Level(level, from..run.end));
+        own(out, Source::Level(level), from..run.end);
       }
     }
-    _ => {}
   }
-  pieces.extend(added.iter().map(Piece::Added));
+  added.iter().for_each(|i| put(out, i));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pieces(
+  pass: &mut wgpu::RenderPass<'_>,
+  pieces: &[Piece<'_>],
+  page: &PageGpu,
+  level: usize,
+  delta: &Strokes,
+  queue: &wgpu::Queue,
+  visible: Rect,
+  stats: &mut ShapeStats,
+) {
   for piece in pieces {
     match piece {
       Piece::Added(insert) => delta.insert(pass, stats, insert, visible),
-      Piece::Level(_, range) | Piece::Tile(_, range) if range.is_empty() => {}
-      Piece::Level(l, range) => {
-        let gpu = &page.levels[l];
+      Piece::Own(Source::Level(l), range) => {
+        let gpu = &page.levels[*l];
         let Some(buffer) = &gpu.shapes else { continue };
-        if l != level {
+        if *l != level {
           stats.fallback_instances += range.len() as u64;
         }
-        stats.level_upload_bytes += buffer.need(queue, &range);
-        stats.draw(pass, buffer.drawn(), gpu.windows.as_ref(), range);
+        stats.level_upload_bytes += buffer.need(queue, range);
+        stats.draw(pass, buffer.drawn(), gpu.windows.as_ref(), range.clone());
       }
-      Piece::Tile(t, range) => {
-        let gpu = page.tiles.get(t).expect("resident tile");
-        stats.draw(pass, gpu.shapes.drawn(), gpu.windows.as_ref(), range);
+      Piece::Own(Source::Tile(t), range) => {
+        let gpu = page.tiles.get(*t).expect("resident tile");
+        stats.draw(pass, gpu.shapes.drawn(), gpu.windows.as_ref(), range.clone());
       }
     }
   }

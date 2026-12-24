@@ -447,10 +447,13 @@ Cause: strokes added since the page was prepared were drawn as one overlay above
 
 Fix: the editor tells what a stroke lies on (`Editor::stroke_below`), and the canvas draws added strokes at that place
 between the ink of the page (`oxnote-canvas/src/places.rs`); what belongs on top stays in the overlay, so writing costs
-the same. Each place splits a draw (about 1 us of CPU per frame), so with more than 16 of them the strokes are on top as
-before until a page asked for once is prepared in the background. Highlighter ink has no order among itself, only what
-hides it counts. Strokes of other devices were right already: they come with a new page.
+the same. Each place splits a draw: up to 8 cost at most 0.01 ms of CPU per frame, 16 up to 0.07 ms. So with more than 8
+the strokes are on top as before until a page is prepared in the background. It is asked for once: a host drops the page
+on its way for a newer request, so asking with every stroke or letter would hold it back. Highlighter ink has no order
+among itself, only what hides it counts. Strokes of other devices were right already: they come with a new page.
 
 Verify: `a_stroke_brought_back_lies_where_it_was` (42 cases differ on the old code),
 `strokes_brought_back_at_many_places_ask_for_a_new_page`, `a_page_prepared_after_random_edits_looks_new` (now also right
-after strokes change), `tells_what_a_stroke_lies_on`. `bench --matrix` against the old code: no cell slower.
+after strokes change), `tells_what_a_stroke_lies_on`, `a_stroke_between_tiles_costs_two_draws`, and
+`tests/editor_and_canvas.rs` (random edits in the editor, neighbours that come back together, pages held back).
+`bench --matrix` against the old code: no cell slower.

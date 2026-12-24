@@ -37,7 +37,7 @@ use oxnote_core::{
   AssetId, AssetSource, Block, BlockContent, BlockId, ContentHash, InkTool, Page, PageContext, PageResources,
   PdfPageContent, Point, Rect, Size, Stroke, StrokeId, TextItem,
 };
-use oxnote_ink::index::{FastMap, FastSet};
+use oxnote_ink::index::FastMap;
 
 pub use blocks::{BlockChange, PlacedBlock};
 pub use gpu_timer::GpuTimer;
@@ -161,7 +161,7 @@ pub struct Canvas {
   pdf_fallback: PdfFallback,
   /// A PDF joined `pdf_fallback` while its page showed no preview: see [`Canvas::take_prepare_request`].
   prepare_wanted: bool,
-  /// This page asked for a new one because of the places of its added strokes.
+  /// This page asked for a new one because of its added strokes.
   places_asked: bool,
   /// How fast the host moves the view ([`Canvas::begin_frame`]).
   scroll_velocity: Point,
@@ -541,7 +541,8 @@ impl Canvas {
   /// know yet, until [`Canvas::update_blocks`].
   ///
   /// A stroke that was removed and comes back unchanged is drawn where it was: its neighbours in the block must be the
-  /// same as then, as after an undo, else the page has to be prepared again. That is not checked.
+  /// same as then, as after an undo. Where `below` shows that they are not, a new page is asked for
+  /// ([`Canvas::take_prepare_request`]); without it that is not checked.
   pub fn update_strokes<'a>(
     &mut self,
     device: &wgpu::Device,
@@ -560,7 +561,7 @@ impl Canvas {
     let mut restored = Vec::new();
     let mut new = Vec::new();
     let mut upload = false;
-    let mut parts: HashMap<BlockId, Option<usize>> = HashMap::new();
+    let mut parts: FastMap<BlockId, Option<usize>> = FastMap::default();
     let mut part_of = |scene: &Scene, b: BlockId| *parts.entry(b).or_insert_with(|| scene.part_of(b));
     for change in changes {
       let key = match change {
@@ -600,7 +601,7 @@ impl Canvas {
         continue;
       }
       new.push(key);
-      let mut shapes = Vec::new();
+      let mut shapes = Vec::with_capacity(stroke.points.len());
       shape::expand_stroke(stroke, origin, &mut shapes);
       let bounds = scene::shapes_bounds(&shapes);
       if let Some(b) = bounds {
@@ -621,16 +622,27 @@ impl Canvas {
       upload = true;
     }
     scene.bounds = scene.edges.rect();
+    if index.len() < added.len() {
+      let mut left = 0;
+      let slot = |a: &Option<Added>| {
+        left += usize::from(a.is_some());
+        left.wrapping_sub(1)
+      };
+      let slots: Vec<usize> = added.iter().map(slot).collect();
+      index.values_mut().for_each(|i| *i = slots[*i]);
+    }
     self.added = added.into_iter().flatten().collect();
     self.renderer.hide(queue, &hidden, None);
+    let mut placed = false;
     if let Some(below) = below
       && !self.added.is_empty()
+      && !self.places_asked
     {
       new.extend(restored.iter().map(|r| r.0));
       // told of and gone again
-      let there: FastSet<_> = self.added.iter().filter(|a| a.at.is_none()).map(|a| a.key).collect();
-      new.retain(|k| there.contains(k) || scene.strokes.contains_key(k));
-      upload |= self.place_strokes(&new, below);
+      new.retain(|k| index.contains_key(k) || scene.strokes.contains_key(k));
+      placed = !new.is_empty();
+      upload |= self.place_strokes(&new, &index, below);
     }
     let Some(scene) = &self.scene else { return };
     let mut levels = StrokeLevels::default();
@@ -643,8 +655,8 @@ impl Canvas {
     self.renderer.restore(queue, &restored.collect::<Vec<_>>());
     if upload {
       self.upload_added(device, queue, None);
-    } else if self.added.iter().any(|a| a.at.is_some()) {
-      // the page is drawn again for what went or came back
+    } else if placed && self.added.iter().any(|a| a.at.is_some()) {
+      // what lies above a stroke that came back may have another place
       self.renderer.places = self.places();
     }
   }
@@ -1015,7 +1027,9 @@ impl Canvas {
   /// What this changes in the page lies within `area` if there is one.
   fn upload_added(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, area: Option<Rect>) {
     self.added_uploads += 1;
-    let (mut ink, mut highlighter) = (Vec::new(), Vec::new());
+    let shapes = |a: &Added| if a.hidden || a.highlighter { 0 } else { a.shapes.len() };
+    let mut ink = Vec::with_capacity(self.added.iter().map(shapes).sum());
+    let mut highlighter = Vec::new();
     for a in self.added.iter().filter(|a| !a.hidden) {
       if a.highlighter {
         highlighter.extend_from_slice(&a.shapes);

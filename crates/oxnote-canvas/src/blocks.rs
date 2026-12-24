@@ -62,6 +62,7 @@ impl Canvas {
     }
     let mut todo = Followup::default();
     let mut exact = true;
+    let (asked, wanted) = (self.places_asked, self.prepare_wanted);
     for c in changes.iter().filter(|c| c.now.is_none()) {
       exact &= self.remove_block(device, queue, c.id, &mut todo);
     }
@@ -89,9 +90,15 @@ impl Canvas {
       self.renderer.update_blocks(device, queue, scene, &todo);
     }
     self.plan = None;
+    if asked {
+      // the page that these strokes wait for is on its way
+      return !(exact && waiting.is_empty());
+    }
     // each new stroke sends all of them
-    let few = self.added.len() <= MOST_ADDED && self.added.iter().all(|a| a.at.is_some());
-    !(exact && waiting.is_empty() && few)
+    self.places_asked |= self.added.len() > MOST_ADDED || self.added.iter().any(|a| a.at.is_none());
+    // told right here
+    self.prepare_wanted = wanted;
+    !(exact && waiting.is_empty()) || self.places_asked
   }
 
   /// The blocks of strokes drawn above the page until it is prepared again.
@@ -104,7 +111,7 @@ impl Canvas {
   /// order.
   fn place_added(&mut self, changes: &[BlockChange<'_>]) -> bool {
     let new: Vec<_> = self.added.iter().filter(|a| a.at.is_none()).map(|a| a.key).collect();
-    if new.is_empty() {
+    if new.is_empty() || self.places_asked {
       return false;
     }
     let blocks: HashSet<_> = new.iter().map(|k| k.0).collect();
@@ -117,7 +124,8 @@ impl Canvas {
         below.extend(ink.strokes.iter().zip(down).map(|(s, d)| ((id, s.id), d)));
       }
     }
-    self.place_strokes(&new, &|block, stroke| below.get(&(block, stroke)).copied())
+    let slots = self.added.iter().enumerate().map(|(i, a)| (a.key, i)).collect();
+    self.place_strokes(&new, &slots, &|block, stroke| below.get(&(block, stroke)).copied())
   }
 
   fn remove_block(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: BlockId, todo: &mut Followup) -> bool {

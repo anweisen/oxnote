@@ -7149,7 +7149,7 @@ fn strokes_brought_back_at_many_places_ask_for_a_new_page() {
   let ink = |strokes: Vec<Stroke>| BlockContent::Ink(InkContent { strokes });
   let whole = page(vec![Block::new(Point::new(5.0, 5.0), ink(strokes.clone()))]);
   let id = whole.blocks[0].id;
-  for (gone, asks) in [(16, false), (17, true)] {
+  for (gone, asks) in [(8, false), (9, true)] {
     let gone: Vec<_> = strokes.iter().skip(1).step_by(4).take(gone).cloned().collect();
     let mut without = whole.clone();
     let left = strokes.iter().filter(|s| gone.iter().all(|g| g.id != s.id));
@@ -7172,6 +7172,58 @@ fn strokes_brought_back_at_many_places_ask_for_a_new_page() {
     }
     assert_looks_new(&gpu, &mut canvas, &whole, &nb, &store);
   }
+}
+
+/// A stroke drawn between the ink of a tiled page splits the draw it lies in, not those of the other tiles, and none if
+/// it is not in view.
+#[test]
+fn a_stroke_between_tiles_costs_two_draws() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  // written in turns at two spots: the runs of the layer change tiles with each stroke
+  let strokes: Vec<_> = (0..200)
+    .map(|i| {
+      let at = Point::new(20.0 + (i % 2) as f32 * 1500.0, 20.0 + i as f32);
+      stroke(
+        InkTool::Pen,
+        Color::BLACK,
+        2.0,
+        line(at, Point::new(at.x + 60.0, at.y), 10, 2.0),
+      )
+    })
+    .collect();
+  let whole = |strokes: &[Stroke]| {
+    let ink = InkContent {
+      strokes: strokes.to_vec(),
+    };
+    let mut layer = Block::new(Point::ZERO, BlockContent::Ink(ink));
+    layer.id = BlockId(uuid::Uuid::from_u128(1));
+    page(vec![layer])
+  };
+  let start = whole(&strokes);
+  let mut canvas = async_canvas(&gpu);
+  canvas.set_ink_tile_threshold(1);
+  canvas.set_detail_level(Some(0));
+  canvas.set_page(d, q, &start, &nb, &store);
+  let draws = |canvas: &mut Canvas, x: f32| {
+    let view = view((400, 300), 0.5, Point::new(x, 0.0));
+    render_to_rgba(d, q, canvas, &view);
+    // a pan by a pixel draws the page again
+    let moved = oxnote_canvas::View {
+      origin: Point::new(x + 2.0, 0.0),
+      ..view
+    };
+    render_to_rgba(d, q, canvas, &moved);
+    canvas.shape_stats().draws
+  };
+  let before = [0.0, 1500.0].map(|x| draws(&mut canvas, x));
+  let mut moved = strokes.clone();
+  moved[100].points = line(Point::new(30.0, 90.0), Point::new(90.0, 100.0), 10, 2.0).into();
+  tell_added(&gpu, &mut canvas, &whole(&moved), start.blocks[0].id, &moved[100..101]);
+  let after = [0.0, 1500.0].map(|x| draws(&mut canvas, x));
+  assert!(after[0] <= before[0] + 2, "{before:?} draws before, {after:?} after");
+  assert_eq!(after[1], before[1], "not in view");
 }
 
 /// Strokes that an undo brings back in another order lie on each other as in their block.
@@ -7487,6 +7539,8 @@ fn random_edits(gpu: &Gpu, seed: u64) -> (usize, usize) {
         // all of it, so that tiles are again what they were; not always the last one first
         let any = random(2) == 0;
         let some = if random(2) == 0 { 0 } else { erased.len() / 2 };
+        let together = random(2) == 0;
+        let mut back: Vec<(BlockId, Vec<Stroke>)> = Vec::new();
         while erased.len() > some {
           let next = if any { random(erased.len()) } else { erased.len() - 1 };
           let (block, s) = erased.remove(next);
@@ -7498,9 +7552,19 @@ fn random_edits(gpu: &Gpu, seed: u64) -> (usize, usize) {
           let at = |p: &StrokeId| strokes.iter().position(|s| s.id == *p);
           let i = earlier.filter_map(at).last().map_or(0, |i| i + 1);
           strokes.insert(i, s.clone());
-          tell_added(gpu, &mut canvas, &now, block, &[s]);
+          match back.iter_mut().find(|b| b.0 == block && together) {
+            Some(b) => b.1.push(s),
+            None => back.push((block, vec![s])),
+          }
+          if !together {
+            let (block, s) = back.pop().expect("stroke");
+            tell_added(gpu, &mut canvas, &now, block, &s);
+          }
           log.push("undo");
           check = Some(Look::Strokes);
+        }
+        for (block, strokes) in back {
+          tell_added(gpu, &mut canvas, &now, block, &strokes);
         }
       }
       4 => {

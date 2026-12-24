@@ -5,9 +5,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use oxnote_core::{BlockId, Rect, StrokeId};
-use oxnote_ink::index::{FastBuildHasher, FastMap};
+use oxnote_ink::index::FastMap;
 
 use crate::detail::LEVELS;
+use crate::ink_tiles::TileRun;
 use crate::render::union;
 use crate::scene::{Cmd, Scene, StrokeShapes};
 use crate::{Added, Canvas};
@@ -19,28 +20,34 @@ type Key = (BlockId, StrokeId);
 
 /// More places than this in the ink of the page are worth a new page in the background, with the strokes on top until
 /// then: each splits a draw, and frames never wait for that.
-const MOST_PLACES: usize = 16;
+const MOST_PLACES: usize = 8;
 /// Strokes to pass at most in search of ones that the canvas knows: highlighter ink, or what others wrote.
 const MOST_STEPS: usize = 20_000;
 
 /// A place in the ink of a page: how many instances of `Scene::shapes` are below it, per level. A tiled page has none at
-/// level 0.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct InkAt(pub [u32; LEVELS]);
+/// level 0: there it is this far in the tile of the stroke right below, if there is one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InkAt(pub [u32; LEVELS], pub Option<u32>);
+
+impl PartialEq for InkAt {
+  fn eq(&self, other: &Self) -> bool {
+    self.0 == other.0
+  }
+}
 
 impl InkAt {
   fn below(s: &StrokeShapes) -> Self {
-    Self(std::array::from_fn(|l| match (l, s.tile) {
-      (0, Some(_)) => 0,
-      _ => s.ranges[l].start,
-    }))
+    Self::new(s, |r| r.start)
   }
 
   fn above(s: &StrokeShapes) -> Self {
-    Self(std::array::from_fn(|l| match (l, s.tile) {
-      (0, Some(_)) => 0,
-      _ => s.ranges[l].end,
-    }))
+    Self::new(s, |r| r.end)
+  }
+
+  fn new(s: &StrokeShapes, at: impl Fn(&Range<u32>) -> u32) -> Self {
+    let mut levels = std::array::from_fn(|l| at(&s.ranges[l]));
+    let tile = s.tile.map(|_| std::mem::take(&mut levels[0]));
+    Self(levels, tile)
   }
 
   /// Orders places. Not every page has the last level.
@@ -83,17 +90,9 @@ enum On {
   New(usize),
 }
 
-/// A stroke that a search may meet.
-#[derive(Default)]
-struct Known {
-  /// In `Canvas::added`.
-  slot: Option<usize>,
-  /// To be placed, and once it is.
-  todo: bool,
-  found: Option<usize>,
-}
-
 struct New {
+  /// Where the strokes that it came with begin: all of them are below what was placed there while they were away.
+  from: InkAt,
   slot: Option<usize>,
   part: usize,
   at: InkAt,
@@ -105,9 +104,10 @@ struct New {
 
 impl Canvas {
   /// Finds the places of `new` strokes: added ones without a place yet, and ones that the page draws again, which may
-  /// belong below added ones. Returns whether that changed the order of the added strokes.
-  pub(crate) fn place_strokes(&mut self, new: &[Key], below: &StrokeBelow<'_>) -> bool {
-    if self.added.is_empty() || new.is_empty() {
+  /// belong below added ones. Returns whether that changed the order of the added strokes. Once a page is asked for none
+  /// get a place any more: they are on top until it is there. `slots` has the index of each added stroke.
+  pub(crate) fn place_strokes(&mut self, new: &[Key], slots: &FastMap<Key, usize>, below: &StrokeBelow<'_>) -> bool {
+    if self.added.is_empty() || new.is_empty() || self.places_asked {
       return false;
     }
     if let Some(moved) = self.place_simply(new, below) {
@@ -116,28 +116,31 @@ impl Canvas {
     let Some(scene) = &self.scene else { return false };
     let mut parts: HashMap<BlockId, Option<usize>> = HashMap::new();
     let mut part_of = |b: BlockId| *parts.entry(b).or_insert_with(|| scene.part_of(b));
-    let mut known: FastMap<Key, Known> =
-      FastMap::with_capacity_and_hasher(self.added.len() + new.len(), FastBuildHasher);
-    for (i, a) in self.added.iter().enumerate() {
-      known.entry(a.key).or_default().slot = Some(i);
-    }
-    new.iter().for_each(|k| known.entry(*k).or_default().todo = true);
+    // the new stroke that each is, by slot, and for those that the page draws again
+    let mut found: Vec<Option<usize>> = vec![None; self.added.len()];
+    let mut back: FastMap<Key, Option<usize>> = FastMap::default();
+    back.extend(new.iter().filter(|k| !slots.contains_key(k)).map(|k| (*k, None)));
     let mut news: Vec<New> = Vec::with_capacity(new.len());
     // what comes first at its place of the page, and right above an added stroke
     let mut lowest = Vec::new();
     let mut above: FastMap<usize, usize> = FastMap::default();
+    let mut spots: Vec<InkAt> = Vec::new();
+    let mut chain: Vec<(Key, Option<usize>)> = Vec::new();
     let (mut steps, mut lost, mut misplaced) = (0, false, false);
     for key in new {
-      let highlighter = match known[key].slot {
-        Some(i) => self.added[i].highlighter,
-        None => scene.strokes.get(key).is_none_or(|s| s.highlighter),
+      let slot = slots.get(key).copied();
+      let (highlighter, done) = match slot {
+        Some(i) => (self.added[i].highlighter, found[i]),
+        None => (scene.strokes.get(key).is_none_or(|s| s.highlighter), back[key]),
       };
-      if highlighter || known[key].found.is_some() {
+      if highlighter || done.is_some() {
         continue;
       }
       let Some(part) = part_of(key.0) else { continue };
       // down to one whose place is known, then up again
-      let (mut chain, mut at) = (vec![*key], *key);
+      chain.clear();
+      chain.push((*key, slot));
+      let mut at = *key;
       let on = loop {
         steps += 1;
         let Some(down) = below(at.0, at.1).filter(|_| steps <= MOST_STEPS) else {
@@ -147,30 +150,44 @@ impl Canvas {
           break Some(On::Page(scene.ink_before(part)));
         };
         at = (key.0, down);
-        let there = known.get(&at);
-        if let Some(i) = there.and_then(|k| k.found) {
-          break Some(On::New(i));
-        }
-        let slot = there.and_then(|k| k.slot);
+        let slot = slots.get(&at).copied();
         let on = match slot {
           Some(i) if self.added[i].highlighter => continue,
-          Some(i) => self.added[i].at.map(|_| On::Added(i)),
-          None => match scene.strokes.get(&at) {
-            Some(s) if s.highlighter => continue,
-            s => s.map(|s| On::Page(InkAt::above(s))),
+          Some(i) => found[i].map(On::New).or(self.added[i].at.map(|_| On::Added(i))),
+          None => match (back.get(&at), scene.strokes.get(&at)) {
+            (_, Some(s)) if s.highlighter => continue,
+            (Some(Some(n)), _) => Some(On::New(*n)),
+            (Some(None), Some(_)) => None,
+            (_, Some(s)) => Some(On::Page(InkAt::above(s))),
+            (_, None) => break None,
           },
         };
-        if there.is_some_and(|k| k.todo) {
-          chain.push(at);
-        } else if on.is_some() || slot.is_none() {
+        if on.is_some() {
           break on;
         }
+        chain.push((at, slot));
       };
       let Some(mut on) = on else {
         lost = true;
         continue;
       };
-      for key in chain.into_iter().rev() {
+      let from = match on {
+        On::Page(at) => at,
+        On::Added(slot) => self.added[slot].at.unwrap_or_default(),
+        On::New(n) => news[n].from,
+      };
+      if let On::Page(at) = on
+        && chain.iter().any(|c| c.1.is_some())
+        && !spots.contains(&at)
+      {
+        spots.push(at);
+        // one of them may be above the whole page
+        if spots.len() > MOST_PLACES + 1 {
+          self.ask_for_page();
+          return false;
+        }
+      }
+      for (key, slot) in chain.drain(..).rev() {
         let i = news.len();
         let at = match on {
           On::Page(at) => {
@@ -186,12 +203,14 @@ impl Canvas {
             news[n].restored.unwrap_or(news[n].at)
           }
         };
-        let own = known.entry(key).or_default();
-        own.found = Some(i);
-        let slot = own.slot;
+        match slot {
+          Some(s) => found[s] = Some(i),
+          None => drop(back.insert(key, Some(i))),
+        }
         let page = scene.strokes.get(&key).filter(|_| slot.is_none());
         misplaced |= page.is_some_and(|s| InkAt::below(s).key() < at.key());
         news.push(New {
+          from,
           slot,
           part,
           at,
@@ -203,52 +222,77 @@ impl Canvas {
     }
 
     // at one place first what lies right on the page there, then the others as they were, each with what lies on it
-    type Entry = (usize, InkAt, Option<usize>, Option<InkAt>);
+    struct Entry {
+      part: usize,
+      from: InkAt,
+      at: InkAt,
+      slot: Option<usize>,
+      restored: Option<InkAt>,
+    }
     let mut order: Vec<Entry> = Vec::with_capacity(self.added.len());
-    let chain = |order: &mut Vec<Entry>, first: Option<usize>| {
+    let with_chain = |order: &mut Vec<Entry>, first: Option<usize>| {
       let mut next = first;
       while let Some(n) = next.map(|i| &news[i]) {
-        order.push((n.part, n.at, n.slot, n.restored));
+        order.push(Entry {
+          part: n.part,
+          from: n.from,
+          at: n.at,
+          slot: n.slot,
+          restored: n.restored,
+        });
         next = n.next;
       }
     };
-    lowest.into_iter().for_each(|i| chain(&mut order, Some(i)));
-    for (slot, a) in self
-      .added
-      .iter()
-      .enumerate()
-      .filter(|(_, a)| known[&a.key].found.is_none())
-    {
+    lowest.into_iter().for_each(|i| with_chain(&mut order, Some(i)));
+    for (slot, a) in self.added.iter().enumerate().filter(|(i, _)| found[*i].is_none()) {
       let part = part_of(a.key.0).filter(|_| a.at.is_some() || a.highlighter);
-      order.push((part.unwrap_or(usize::MAX), a.at.unwrap_or_default(), Some(slot), None));
-      chain(&mut order, above.get(&slot).copied());
+      let at = a.at.unwrap_or_default();
+      order.push(Entry {
+        part: part.unwrap_or(usize::MAX),
+        from: at,
+        at,
+        slot: Some(slot),
+        restored: None,
+      });
+      with_chain(&mut order, above.get(&slot).copied());
     }
-    order.sort_by_key(|(part, at, ..)| (*part, at.key()));
+    order.sort_by_key(|e| (e.part, e.from.key()));
     // what lies above a stroke that the page draws again is above it there, too
     let mut floor = (usize::MAX, InkAt::default());
-    for (part, at, slot, restored) in &mut order {
-      if *part != floor.0 {
-        floor = (*part, InkAt::default());
+    for e in &mut order {
+      if e.part != floor.0 {
+        floor = (e.part, InkAt::default());
       }
-      if at.key() < floor.1.key() && slot.is_none_or(|s| !self.added[s].highlighter) {
-        *at = floor.1;
+      if e.at.key() < floor.1.key() && e.slot.is_none_or(|s| !self.added[s].highlighter) {
+        e.at = floor.1;
       }
-      if let Some(end) = restored.filter(|e| e.key() > floor.1.key()) {
+      if let Some(end) = e.restored.filter(|end| end.key() > floor.1.key()) {
         floor.1 = end;
       }
     }
-    let slots = || order.iter().filter_map(|o| Some((o.2?, o.0, o.1)));
-    let moved = !slots().map(|s| s.0).is_sorted();
-    let mut all: Vec<Option<Added>> = std::mem::take(&mut self.added).into_iter().map(Some).collect();
-    self.added = slots()
-      .filter_map(|(slot, part, at)| {
-        let mut a = all[slot].take()?;
-        a.at = (part != usize::MAX).then_some(at);
-        Some(a)
-      })
-      .collect();
-    self.prepare_wanted |= lost || misplaced;
+    let mut last = None;
+    let mut moved = false;
+    for e in &order {
+      if let Some(slot) = e.slot {
+        moved |= last.replace(slot).is_some_and(|l| l > slot);
+        self.added[slot].at = (e.part != usize::MAX).then_some(e.at);
+      }
+    }
+    if moved {
+      let mut all: Vec<Option<Added>> = std::mem::take(&mut self.added).into_iter().map(Some).collect();
+      self.added = order.iter().filter_map(|e| all[e.slot?].take()).collect();
+    }
+    if lost || misplaced {
+      self.ask_for_page();
+    }
     moved
+  }
+
+  /// Asks for a new page because of the added strokes, once until it is there: a host drops the page on its way for one
+  /// asked for later.
+  fn ask_for_page(&mut self) {
+    self.prepare_wanted |= !self.places_asked;
+    self.places_asked = true;
   }
 
   /// [`Self::place_strokes`] without looking at each added stroke, for the common steps: strokes of the page come back
@@ -343,8 +387,7 @@ impl Canvas {
     if out.ink.len() > MOST_PLACES {
       out.ink.clear();
       out.ink_top = 0;
-      self.prepare_wanted |= !self.places_asked;
-      self.places_asked = true;
+      self.ask_for_page();
     }
     out
   }
@@ -439,6 +482,13 @@ impl<'a> Placing<'a> {
     let Some(run) = runs.get(insert.run).filter(|r| r.coarse.start < at.0[1]) else {
       return insert;
     };
+    insert.cut = at.1.or_else(|| Some(self.cut_in(run, at)));
+    debug_assert_eq!(insert.cut, Some(self.cut_in(run, at)));
+    insert
+  }
+
+  /// How far the ink below `at` goes in the tile of `run`.
+  fn cut_in(&self, run: &TileRun, at: InkAt) -> u32 {
     let strokes = &self.scene.ink.tiles[run.tile as usize].strokes;
     let first = strokes.partition_point(|s| s.range.start < run.range.start);
     let below = |key: &Option<Key>| {
@@ -446,8 +496,7 @@ impl<'a> Placing<'a> {
       shapes.is_some_and(|s| s.ranges[1].start < at.0[1])
     };
     let n = strokes[first..].partition_point(|s| s.range.start < run.range.end && below(&s.key));
-    insert.cut = Some(strokes.get(first + n).map_or(run.range.end, |s| s.range.start));
-    insert
+    strokes.get(first + n).map_or(run.range.end, |s| s.range.start)
   }
 }
 
