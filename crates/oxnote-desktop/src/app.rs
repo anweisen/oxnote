@@ -131,6 +131,8 @@ const HITS_PAUSE: Duration = Duration::from_millis(4);
 /// So long after a frame the next step does not wait for another one, and a page that only puts strokes at their places
 /// may be prepared and shown.
 const HITS_CALM: Duration = Duration::from_millis(100);
+/// How often to look for such a pause while only that page waits.
+const PAUSE_LOOK: Duration = Duration::from_millis(25);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
@@ -1349,7 +1351,7 @@ impl Viewer {
           this.hits_scheduled = hits || this.places_wanted();
           this
             .hits_scheduled
-            .then_some(if hits { HITS_PAUSE } else { left.max(HITS_PAUSE) })
+            .then_some(if hits { HITS_PAUSE } else { PAUSE_LOOK })
         });
         match more {
           Ok(Some(next)) => wait = next,

@@ -437,7 +437,8 @@ Verify: `a_quit_does_not_wait_for_exit_handlers`, with an exit handler that neve
 
 ### M10-21 A stroke brought back by undo lies above the others
 
-Status: in progress.
+Status: done (2026-12-24). Limit: a pen that stays in range on Windows counts as input, so the order is right only once it
+is lifted away (after more than 8 strokes at once).
 
 Problem: undoing an erase on a page that was prepared again meanwhile (and a move, recolour or redo of a stroke) drew the
 stroke on top of all ink, pictures and text until the page was prepared again, which nothing asked for. New strokes on a
