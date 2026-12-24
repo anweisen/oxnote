@@ -31,8 +31,10 @@ fn main() -> ExitCode {
 }
 
 fn repo_root() -> PathBuf {
-  let xtask_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-  xtask_dir.parent().unwrap_or(xtask_dir).to_path_buf()
+  // from `cargo run`: the path built in is another checkout's if both share a target folder
+  let run_in = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+  let xtask_dir = run_in.unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into());
+  xtask_dir.parent().unwrap_or(&xtask_dir).to_path_buf()
 }
 
 type Check = fn(&Path) -> bool;

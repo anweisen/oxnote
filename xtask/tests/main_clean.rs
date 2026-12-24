@@ -256,3 +256,18 @@ fn commit_msg_hook_never_quotes_a_private_name_in_type_or_scope() {
   }
   std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A target folder shared by two checkouts runs an xtask built in the other one.
+#[test]
+fn checks_the_checkout_it_is_run_in() {
+  let dir = scratch("other-checkout");
+  std::fs::write(dir.join("note.md"), "bad \u{2014} dash\n").unwrap();
+  git(&dir, &["init", "-q"]);
+  git(&dir, &["add", "."]);
+  let run = Command::new(env!("CARGO_BIN_EXE_xtask"))
+    .arg("text")
+    .env("CARGO_MANIFEST_DIR", dir.join("xtask"))
+    .status();
+  assert!(!run.unwrap().success());
+  std::fs::remove_dir_all(&dir).unwrap();
+}
