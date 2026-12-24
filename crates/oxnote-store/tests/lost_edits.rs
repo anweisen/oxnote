@@ -686,6 +686,87 @@ fn each_side_of_two_replaced_texts_is_reported() {
   );
 }
 
+/// Drawn on a page that its device knew to be gone. The page comes back, and another device deletes it then.
+#[test]
+fn an_edit_on_a_hidden_page_that_came_back_is_lost_to_the_next_delete() {
+  for typing in [false, true] {
+    let (mut all, ids) = devices(4);
+    let [one, mover, first, second] = &mut all[..] else {
+      panic!()
+    };
+    first.apply(vec![delete_entry(ids.s.0)], 3).unwrap();
+    sync(first, one);
+    match typing {
+      true => typed(one, ids.text, "hello brave world"),
+      false => one.apply(vec![draw(ids.ink)], 3).unwrap(),
+    }
+    get_ahead(mover);
+    mover
+      .apply(vec![update_page(ids.p, None, Some(ids.t), None)], 3)
+      .unwrap();
+    let edit = last_seq(one);
+    get_ahead_by(second, 40);
+    second.apply(vec![Op::DeletePage { id: ids.p }], 3).unwrap();
+    let expected = [
+      (ConflictKind::DeleteWon, ids.p.0, 4, 1, edit),
+      (ConflictKind::DeleteWon, ids.p.0, 4, 2, last_seq(mover)),
+    ];
+    assert_eq!(short(&settle(&mut all)), expected, "typing: {typing}");
+  }
+}
+
+/// Typing whose text was replaced and whose section was deleted is listed once: as what came first in the common order.
+#[test]
+fn typing_that_a_replacement_and_a_delete_take_is_listed_once() {
+  for delete_first in [false, true] {
+    let (mut all, ids) = devices(3);
+    let [one, replacer, deleter] = &mut all[..] else {
+      panic!()
+    };
+    match delete_first {
+      true => {
+        get_ahead(one);
+        get_ahead(replacer);
+      }
+      false => get_ahead(deleter),
+    }
+    typed(one, ids.text, "hello brave world");
+    replace(replacer, ids, Replace::Update, "quite another text");
+    deleter.apply(vec![delete_entry(ids.s.0)], 3).unwrap();
+    let typing = match delete_first {
+      true => (ConflictKind::DeleteWon, ids.s.0, 3, 1, last_seq(one)),
+      false => (ConflictKind::TextReplaced, ids.text.0, 2, 1, last_seq(one)),
+    };
+    let replacement = (ConflictKind::DeleteWon, ids.s.0, 3, 2, last_seq(replacer));
+    let mut expected = vec![typing, replacement];
+    expected.sort_by_key(|c| (c.1, c.2, c.3));
+    assert_eq!(short(&settle(&mut all)), expected, "delete first: {delete_first}");
+  }
+}
+
+/// A block made again on another page takes its edits along, also to a page that is deleted, and also those of a device
+/// that had read that delete.
+#[test]
+fn edits_of_a_block_made_again_on_a_deleted_page_are_reported() {
+  for known in [false, true] {
+    let (mut all, ids) = devices(3);
+    let [one, two, deleter] = &mut all[..] else { panic!() };
+    deleter.apply(vec![Op::DeletePage { id: ids.q }], 3).unwrap();
+    if known {
+      sync(deleter, one);
+    }
+    one.apply(vec![draw(ids.ink)], 3).unwrap();
+    get_ahead(two);
+    let block = two.block(ids.ink).unwrap().unwrap().block;
+    two.apply(vec![create_block(ids.q, block)], 3).unwrap();
+    let expected = [
+      (ConflictKind::DeleteWon, ids.q.0, 3, 1, last_seq(one)),
+      (ConflictKind::DeleteWon, ids.q.0, 3, 2, last_seq(two)),
+    ];
+    assert_eq!(short(&settle(&mut all)), expected, "delete known: {known}");
+  }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -735,7 +816,7 @@ fn random_op(rng: &mut Rng, store: &mut Replica, kept: Uuid) -> Option<Op> {
   let entries: Vec<_> = groups.iter().chain(&sections).copied().collect();
   let parent = rng.pick(&any_group)?;
   let name = format!("n{}", rng.below(1000));
-  Some(match rng.below(24) {
+  Some(match rng.below(26) {
     0 if groups.len() < 5 => Op::CreateGroup {
       id: SectionGroupId(rng.id()),
       parent,
@@ -764,6 +845,17 @@ fn random_op(rng: &mut Rng, store: &mut Replica, kept: Uuid) -> Option<Op> {
       };
       let mut block = Block::new(Point::ZERO, content);
       block.id = BlockId(rng.id());
+      create_block(rng.pick(&pages)?, block)
+    }
+    // made again on any page
+    24 | 25 => {
+      let content = if rng.below(2) == 0 {
+        text(&name)
+      } else {
+        ink_block(Vec::new()).content
+      };
+      let mut block = Block::new(Point::ZERO, content);
+      block.id = rng.pick(&blocks)?.0;
       create_block(rng.pick(&pages)?, block)
     }
     15 | 16 => move_block(rng.pick(&blocks)?.0, rng.below(100) as f32),
@@ -817,6 +909,34 @@ fn chain_of(
   chain
 }
 
+struct Write {
+  /// What it is lost with.
+  item: Uuid,
+  key: Key,
+  /// Deletes its device had read when it wrote to what they hid.
+  knew: Vec<Uuid>,
+  /// The text it was typed into, while a block has that.
+  typed: Option<u64>,
+  /// The block whose text was replaced, by what, and whether its page was there then.
+  replaced: Option<(Uuid, Key, bool)>,
+}
+
+impl Write {
+  fn group(&self) -> (Uuid, Vec<Uuid>) {
+    (self.key.1, self.knew.clone())
+  }
+}
+
+/// The newest edit of a device: it stands for those before it.
+fn newest_of(writes: &[Write], which: impl Fn(&Write) -> bool) -> BTreeMap<(Uuid, Vec<Uuid>), Key> {
+  let mut newest = BTreeMap::new();
+  for w in writes.iter().filter(|w| which(w)) {
+    let k = newest.entry(w.group()).or_insert(w.key);
+    *k = w.key.max(*k);
+  }
+  newest
+}
+
 /// Lost edits worked out from the whole history, keeping every write; of each device the newest.
 fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
   let mut ops = Vec::new();
@@ -843,10 +963,10 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
   };
   let mut parent: BTreeMap<Uuid, Option<Uuid>> = BTreeMap::new();
   let mut deletes: BTreeMap<Uuid, Key> = BTreeMap::new();
-  let mut writes: Vec<(Uuid, Key)> = Vec::new();
-  // of each text: its block, who replaced it, who typed into it
-  let mut texts: BTreeMap<u64, (Uuid, Option<Key>, Vec<Key>)> = BTreeMap::new();
+  let mut writes: Vec<Write> = Vec::new();
+  // the text each block has, and what replaced those before
   let mut current: BTreeMap<Uuid, u64> = BTreeMap::new();
+  let mut replaced: BTreeMap<u64, Key> = BTreeMap::new();
   for (key, text, op) in ops {
     let (item, to, delete) = match &op {
       Op::CreateGroup { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
@@ -863,79 +983,104 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
       Op::DeleteBlock { id } => (id.0, None, true),
       _ => panic!("{op:?}"),
     };
-    // where it is after this
-    let at = if deletes.contains_key(&item) { None } else { to };
-    let chain = chain_of(at.unwrap_or(Some(item)), &parent, &deletes);
+    let before = chain_of(Some(item), &parent, &deletes);
     if delete {
+      // a block that goes from a page that is there is lost with that, wherever the page goes later
+      if matches!(op, Op::DeleteBlock { .. }) && before.is_empty() {
+        parent.insert(item, None);
+      }
       deletes.entry(item).or_insert(key);
       continue;
     }
-    // who has read that an item is gone and writes on loses nothing
-    if chain.iter().all(|(d, _)| unknown(key, *d)) {
-      writes.push((item, key));
-    }
     let live = !deletes.contains_key(&item);
-    if live && let Some(to) = to {
-      // a group cannot go into itself
-      let mut at = to;
-      while let Some(up) = at.filter(|up| *up != item && !deletes.contains_key(up)) {
-        at = parent.get(&up).copied().flatten();
+    // where it is after this
+    let at = if live { to } else { None };
+    let chain = chain_of(at.unwrap_or(Some(item)), &parent, &deletes);
+    let knew = |chain: &[(Key, Uuid)]| {
+      let known = chain.iter().filter(|(d, _)| !unknown(key, *d));
+      known.map(|(_, on)| *on).collect::<Vec<_>>()
+    };
+    let mut write = Write {
+      item,
+      key,
+      knew: knew(&chain),
+      typed: None,
+      replaced: None,
+    };
+    if live {
+      let page = parent.get(&item).copied().flatten();
+      match &op {
+        Op::TextUpdate { text, .. } if current.get(&item) == Some(&text.id) => write.typed = Some(text.id),
+        Op::TextUpdate { text, .. } => {
+          if let Some(by) = replaced.get(&text.id).filter(|by| unknown(**by, key)) {
+            write.replaced = Some((item, *by, chain.is_empty()));
+            write.item = page.unwrap();
+          }
+        }
+        Op::CreateBlock { .. } | Op::UpdateBlock { content: Some(_), .. } => {
+          if let Some(old) = current.remove(&item) {
+            replaced.insert(old, key);
+            let newest = newest_of(&writes, |w| w.typed == Some(old));
+            for w in writes.iter_mut().filter(|w| w.typed == Some(old)) {
+              w.typed = None;
+              if unknown(newest[&w.group()], key) {
+                w.replaced = Some((item, key, before.is_empty()));
+                w.item = page.unwrap();
+              }
+            }
+          }
+          if let Some(new) = text {
+            current.insert(item, new);
+          }
+        }
+        _ => {}
       }
-      if at != Some(item) {
-        parent.insert(item, to);
+      // a block made again elsewhere comes out of what is gone without what its writer did not know
+      if let (Op::CreateBlock { page: new, .. }, Some(page)) = (&op, page)
+        && new.0 != page
+        && !before.is_empty()
+      {
+        let newest = newest_of(&writes, |w| w.item == item);
+        let stays = |w: &&mut Write| w.item == item && unknown(newest[&w.group()], key);
+        writes.iter_mut().filter(stays).for_each(|w| w.item = page);
+      }
+      if let Some(to) = to {
+        // a group cannot go into itself
+        let mut at = to;
+        while let Some(up) = at.filter(|up| *up != item && !deletes.contains_key(up)) {
+          at = parent.get(&up).copied().flatten();
+        }
+        if at != Some(item) {
+          parent.insert(item, to);
+        }
       }
     }
-    let hidden = !live
-      || parent
-        .get(&item)
-        .copied()
-        .flatten()
-        .is_some_and(|p| deletes.contains_key(&p));
-    match &op {
-      Op::TextUpdate { text, .. } if !hidden => {
-        if let Some(t) = texts.get_mut(&text.id) {
-          t.2.push(key);
-        }
-      }
-      Op::CreateBlock { .. } | Op::UpdateBlock { content: Some(_), .. } if live => {
-        if let Some(old) = current.remove(&item)
-          && !hidden
-        {
-          texts.get_mut(&old).unwrap().1.get_or_insert(key);
-        }
-        if let Some(new) = text {
-          current.insert(item, new);
-          texts.insert(new, (item, None, Vec::new()));
-        }
-      }
-      _ => {}
-    }
+    writes.push(write);
   }
-  let mut newest: BTreeMap<(bool, Uuid, Key, Uuid), Key> = BTreeMap::new();
+  let mut newest = BTreeMap::new();
   let mut note = |text, item, by: Key, edit: Key| {
-    let entry = newest.entry((text, item, by, edit.1)).or_insert(edit);
-    *entry = edit.max(*entry);
+    let this = (by.max(edit), edit, by);
+    let entry = newest.entry((text, item, by.1, edit.1)).or_insert(this);
+    *entry = this.max(*entry);
   };
-  for (item, edit) in writes {
-    let chain = chain_of(Some(item), &parent, &deletes);
-    let lost = |d: Key| d.1 != edit.1 && (edit > d || unknown(d, edit));
-    if let Some((delete, on)) = chain.last()
-      && chain.iter().all(|(d, _)| lost(*d))
+  for w in writes {
+    let chain = chain_of(Some(w.item), &parent, &deletes);
+    if let Some((block, by, shown)) = w.replaced
+      && (shown || chain.last().is_none_or(|(d, _)| *d > by.max(w.key)))
     {
-      note(false, *on, *delete, edit);
+      note(true, block, by, w.key);
+      continue;
     }
-  }
-  for (block, by, typed) in texts.into_values() {
-    if let Some(by) = by {
-      typed
-        .into_iter()
-        .filter(|t| unknown(by, *t))
-        .for_each(|t| note(true, block, by, t));
+    let lost = |(d, on): &(Key, Uuid)| d.1 != w.key.1 && !w.knew.contains(on) && (w.key > *d || unknown(*d, w.key));
+    if let Some((delete, on)) = chain.last()
+      && chain.iter().all(lost)
+    {
+      note(false, *on, *delete, w.key);
     }
   }
   newest
     .into_iter()
-    .map(|((text, item, by, _), edit)| (text, item, by, edit))
+    .map(|((text, item, ..), (_, edit, by))| (text, item, by, edit))
     .collect()
 }
 
@@ -980,14 +1125,7 @@ fn random_history(seed: u64) -> [usize; 2] {
     total[usize::from(text)] += 1;
     got.insert((text, c.item, key(c.winner), key(c.loser)));
   }
-  let mut want = lost_edits(all[0].storage());
-  // of the same block and devices only the last replacement is listed
-  let last = |set: &BTreeSet<Lost>, w: &Lost| {
-    let same = set.iter().filter(|o| o.0 && (o.1, o.2.1, o.3.1) == (w.1, w.2.1, w.3.1));
-    same.map(|o| (o.2.max(o.3), o.3)).max() == Some((w.2.max(w.3), w.3))
-  };
-  let all_texts = want.clone();
-  want.retain(|w| !w.0 || last(&all_texts, w));
+  let want = lost_edits(all[0].storage());
   assert_eq!(got, want, "seed {seed}");
   total
 }

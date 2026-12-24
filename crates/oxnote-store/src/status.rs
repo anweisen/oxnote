@@ -289,7 +289,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut devices: Vec<DeviceStatus> = devices.into_values().collect();
     devices.sort_by_key(|d| !d.this_device);
 
-    let (conflicts, conflict_count) = self.conflicts.list(&self.state.meta);
+    let (conflicts, _, conflict_count) = self.conflicts.list();
     SyncStatus {
       devices,
       missing_assets: self.missing_assets(),

@@ -2,8 +2,10 @@
 //! `docs/superpowers/specs/2026-12-05-m6-sync-status-design.md` (Decisions) and
 //! `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md` ("Deletes report every lost edit").
 //!
-//! What meets while replaying (overwritten, merged, replaced) is recorded then. What deletes took is worked out from the
-//! state when somebody asks: a page can still be moved out of a deleted section, or into one.
+//! What meets while replaying (overwritten, merged, a block deleted from a page that is there) is recorded then. What
+//! deleted pages, sections and groups took depends on where things end up, as a page can still be moved out of a deleted
+//! section or into one: it is kept up to date with each operation that hides, shows or writes something hidden
+//! ([`AllLost`]).
 //!
 //! Partitioned like the state: [`ConflictTracker`] keeps what concerns the notebook, groups, sections and pages (plus,
 //! per page, the newest writes to its blocks), [`PageConflicts`] the writers of the blocks of one page, stored with that
@@ -16,7 +18,8 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::OnceLock;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+use std::sync::Arc;
 
 use oxnote_core::{BlockId, PageId};
 use serde::{Deserialize, Serialize, Serializer};
@@ -29,6 +32,35 @@ use crate::text::{TextId, TextRef};
 
 /// Conflicts kept for the status; older ones are only counted.
 pub(crate) const KEPT: usize = 200;
+
+/// Hashes ids, which are random already: each operation looks up several, and the standard hash was most of their time.
+#[derive(Clone, Copy, Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+  fn write(&mut self, bytes: &[u8]) {
+    for part in bytes.chunks(8) {
+      let mut word = [0; 8];
+      word.iter_mut().zip(part).for_each(|(to, from)| *to = *from);
+      self.write_u64(u64::from_le_bytes(word));
+    }
+  }
+
+  fn write_u64(&mut self, n: u64) {
+    let wide = u128::from(self.0 ^ n ^ 0x9e37_79b9_7f4a_7c15) * 0xd6e8_feb8_6659_fd93;
+    self.0 = (wide as u64) ^ (wide >> 64) as u64;
+  }
+
+  fn write_usize(&mut self, n: usize) {
+    self.write_u64(n as u64);
+  }
+
+  fn finish(&self) -> u64 {
+    self.0
+  }
+}
+
+type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
 
 /// Levels looked at above an item: more than groups can show.
 const MAX_LEVELS: usize = 80;
@@ -49,20 +81,10 @@ impl From<ShortKey> for OrderKey {
   }
 }
 
-/// The newest write of each device. An item has nearly always one writer, which takes no allocation.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The newest write of each device, sorted by device.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Vec<ShortKey>", into = "Vec<ShortKey>")]
-enum Writers {
-  One(OrderKey),
-  /// None, or several, sorted by device.
-  Many(Vec<OrderKey>),
-}
-
-impl Default for Writers {
-  fn default() -> Self {
-    Self::Many(Vec::new())
-  }
-}
+struct Writers(Vec<OrderKey>);
 
 impl From<Vec<ShortKey>> for Writers {
   fn from(keys: Vec<ShortKey>) -> Self {
@@ -74,55 +96,41 @@ impl From<Vec<ShortKey>> for Writers {
 
 impl From<Writers> for Vec<ShortKey> {
   fn from(writers: Writers) -> Self {
-    writers.all().iter().map(|k| (*k).into()).collect()
+    writers.0.into_iter().map(Into::into).collect()
   }
 }
 
 impl Writers {
   fn all(&self) -> &[OrderKey] {
-    match self {
-      Self::One(key) => std::slice::from_ref(key),
-      Self::Many(keys) => keys,
-    }
+    &self.0
   }
 
   fn is_empty(&self) -> bool {
-    self.all().is_empty()
+    self.0.is_empty()
   }
 
   /// The newest of all.
   fn last(&self) -> Option<OrderKey> {
-    self.all().iter().max().copied()
+    self.0.iter().max().copied()
   }
 
   fn note(&mut self, key: OrderKey) {
-    match self {
-      Self::One(one) if one.device == key.device => *one = key.max(*one),
-      Self::One(one) => {
-        let mut both = vec![*one, key];
-        both.sort_unstable_by_key(|k| k.device);
-        *self = Self::Many(both);
-      }
-      Self::Many(keys) if keys.is_empty() => *self = Self::One(key),
-      Self::Many(keys) => match keys.binary_search_by_key(&key.device, |k| k.device) {
-        Ok(i) => {
-          if let Some(k) = keys.get_mut(i) {
-            *k = key.max(*k);
-          }
+    match self.0.binary_search_by_key(&key.device, |k| k.device) {
+      Ok(i) => {
+        if let Some(k) = self.0.get_mut(i) {
+          *k = key.max(*k);
         }
-        Err(i) => keys.insert(i, key),
-      },
+      }
+      Err(i) => self.0.insert(i, key),
     }
   }
 
   fn note_all(&mut self, other: &Self) {
-    other.all().iter().for_each(|k| self.note(*k));
+    other.0.iter().for_each(|k| self.note(*k));
   }
 
   fn filtered(&self, keep: impl Fn(OrderKey) -> bool) -> Self {
-    let mut out = Self::default();
-    self.all().iter().filter(|k| keep(**k)).for_each(|k| out.note(*k));
-    out
+    Self(self.0.iter().filter(|k| keep(**k)).copied().collect())
   }
 }
 
@@ -197,20 +205,313 @@ impl Fields {
   }
 }
 
-/// A group, section or page (without its blocks), or the notebook.
+/// Of each key the newest write of each device. Nearly all have one writer: those are plain data, which a snapshot
+/// copies at once.
+#[derive(Clone, Debug, PartialEq)]
+struct WriterMap<K: Eq + Hash> {
+  one: IdMap<K, OrderKey>,
+  /// Those with several writers, with all of them.
+  more: IdMap<K, Writers>,
+}
+
+impl<K: Eq + Hash> Default for WriterMap<K> {
+  fn default() -> Self {
+    Self {
+      one: IdMap::default(),
+      more: IdMap::default(),
+    }
+  }
+}
+
+impl<K: Copy + Eq + Hash> WriterMap<K> {
+  fn is_empty(&self) -> bool {
+    self.one.is_empty() && self.more.is_empty()
+  }
+
+  fn get(&self, k: K) -> &[OrderKey] {
+    match self.one.get(&k) {
+      Some(one) => std::slice::from_ref(one),
+      None if self.more.is_empty() => &[],
+      None => self.more.get(&k).map_or(&[], Writers::all),
+    }
+  }
+
+  fn note(&mut self, k: K, key: OrderKey) {
+    if !self.more.is_empty()
+      && let Some(writers) = self.more.get_mut(&k)
+    {
+      return writers.note(key);
+    }
+    let one = self.one.entry(k).or_insert(key);
+    if one.device == key.device {
+      *one = key.max(*one);
+      return;
+    }
+    let mut writers = Writers::default();
+    writers.note(*one);
+    writers.note(key);
+    self.one.remove(&k);
+    self.more.insert(k, writers);
+  }
+
+  fn remove(&mut self, k: K) -> Writers {
+    match self.one.remove(&k) {
+      Some(one) => Writers(vec![one]),
+      None => self.more.remove(&k).unwrap_or_default(),
+    }
+  }
+
+  fn put(&mut self, k: K, writers: Writers) {
+    self.one.remove(&k);
+    self.more.remove(&k);
+    writers.all().iter().for_each(|w| self.note(k, *w));
+  }
+
+  fn iter(&self) -> impl Iterator<Item = (K, OrderKey)> {
+    let more = self.more.iter().flat_map(|(k, w)| w.all().iter().map(|w| (*k, *w)));
+    self.one.iter().map(|(k, w)| (*k, *w)).chain(more)
+  }
+}
+
+const SHARDS: usize = 16;
+
+/// The newest writes in parts, which a snapshot shares: while it is written, the first write to a part copies that part.
 #[derive(Clone, Debug, Default)]
-struct ItemConflicts {
-  writes: Writers,
-  fields: Fields,
+struct SharedWrites([Option<Arc<Part>>; SHARDS]);
+
+#[derive(Clone, Debug, Default)]
+struct Part {
+  /// Of the notebook (under its id), groups, sections and pages that are not deleted.
+  items: WriterMap<Uuid>,
+  /// Per page, the newest writes to the blocks on it. Of a deleted page those that its delete did not know.
+  blocks: WriterMap<Uuid>,
+}
+
+impl SharedWrites {
+  /// Ids are random, also in their last byte.
+  fn shard(id: Uuid) -> usize {
+    usize::from(id.as_bytes()[15]) % SHARDS
+  }
+
+  fn part(&self, id: Uuid) -> Option<&Part> {
+    self.0.get(Self::shard(id))?.as_deref()
+  }
+
+  fn part_mut(&mut self, id: Uuid) -> Option<&mut Part> {
+    let part = self.0.get_mut(Self::shard(id))?;
+    Some(Arc::make_mut(part.get_or_insert_default()))
+  }
+
+  fn item(&self, id: Uuid) -> &[OrderKey] {
+    self.part(id).map_or(&[], |p| p.items.get(id))
+  }
+
+  fn blocks(&self, page: Uuid) -> &[OrderKey] {
+    self.part(page).map_or(&[], |p| p.blocks.get(page))
+  }
+
+  fn note_item(&mut self, id: Uuid, key: OrderKey) {
+    if let Some(p) = self.part_mut(id) {
+      p.items.note(id, key);
+    }
+  }
+
+  fn note_block(&mut self, page: Uuid, key: OrderKey) {
+    if let Some(p) = self.part_mut(page) {
+      p.blocks.note(page, key);
+    }
+  }
+
+  fn remove_item(&mut self, id: Uuid) -> Writers {
+    self.part_mut(id).map(|p| p.items.remove(id)).unwrap_or_default()
+  }
+
+  fn remove_blocks(&mut self, page: Uuid) -> Writers {
+    self.part_mut(page).map(|p| p.blocks.remove(page)).unwrap_or_default()
+  }
+
+  fn put_blocks(&mut self, page: Uuid, writers: Writers) {
+    if let Some(p) = self.part_mut(page) {
+      p.blocks.put(page, writers);
+    }
+  }
+
+  fn parts(&self) -> impl Iterator<Item = &Part> {
+    self.0.iter().flatten().map(Arc::as_ref)
+  }
 }
 
 /// The first delete of an item in the common order, and what it was in then.
 #[derive(Clone, Copy, Debug)]
 struct Deleted {
   key: OrderKey,
+  /// Not of a block whose page was there: the delete took its edits, wherever the page goes later.
   parent: Option<Uuid>,
   /// Not a block.
   container: bool,
+}
+
+/// A write whose fate depends on where its page, group or section is in the end, beyond what [`Lost`] needs. Made while
+/// that was gone, and rare: apps show nothing of it then.
+#[derive(Clone, Debug, PartialEq)]
+struct Held {
+  write: OrderKey,
+  /// The block written, if this is kept for its page.
+  block: Option<BlockId>,
+  /// What its device had read is deleted, of what the item was in: nothing is lost there.
+  knew: Vec<Uuid>,
+  /// Typed into the text that the block still has.
+  typed: bool,
+  /// What replaced the text it was typed into.
+  replaced: Option<OrderKey>,
+}
+
+/// An edit that a delete took, or typing whose text was replaced. Only the last of a group is listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Lost {
+  group: Group,
+  /// The later of the two.
+  at: OrderKey,
+  loser: OrderKey,
+  winner: OrderKey,
+  /// What it is kept for in [`ConflictTracker`]; nil if nothing can change it.
+  source: Uuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Group {
+  /// Else a delete.
+  replaced: bool,
+  item: Uuid,
+  loser: Uuid,
+  winner: Uuid,
+}
+
+impl Lost {
+  fn new(replaced: bool, item: Uuid, winner: OrderKey, loser: OrderKey, source: Uuid) -> Self {
+    let group = Group {
+      replaced,
+      item,
+      loser: loser.device,
+      winner: winner.device,
+    };
+    Self {
+      group,
+      at: winner.max(loser),
+      loser,
+      winner,
+      source,
+    }
+  }
+
+  fn conflict(&self) -> Conflict {
+    Conflict {
+      kind: match self.group.replaced {
+        true => ConflictKind::TextReplaced,
+        false => ConflictKind::DeleteWon,
+      },
+      item: self.group.item,
+      field: None,
+      winner: self.winner,
+      loser: self.loser,
+    }
+  }
+}
+
+/// Every [`Lost`], and the last of each group from the newest to the oldest.
+#[derive(Clone, Debug, Default)]
+struct AllLost {
+  all: BTreeSet<Lost>,
+  listed: BTreeMap<(Reverse<OrderKey>, Group), Lost>,
+  by_source: IdMap<Uuid, Vec<Lost>>,
+}
+
+impl AllLost {
+  fn from(all: Vec<Lost>) -> Self {
+    let mut out = Self::default();
+    for l in all.iter().filter(|l| !l.source.is_nil()) {
+      out.by_source.entry(l.source).or_default().push(*l);
+    }
+    out.all = all.into_iter().collect();
+    let mut last: Vec<Lost> = Vec::new();
+    for l in &out.all {
+      match last.last_mut() {
+        Some(before) if before.group == l.group => *before = *l,
+        _ => last.push(*l),
+      }
+    }
+    out.listed = last.into_iter().map(|l| ((Reverse(l.at), l.group), l)).collect();
+    out
+  }
+
+  fn last(&self, group: Group) -> Option<Lost> {
+    let end = |device| OrderKey {
+      clock: if device == Uuid::nil() { 0 } else { u64::MAX },
+      device,
+      seq: if device == Uuid::nil() { 0 } else { u64::MAX },
+    };
+    let bound = |device| Lost {
+      group,
+      at: end(device),
+      loser: end(device),
+      winner: end(device),
+      source: device,
+    };
+    let range = bound(Uuid::nil())..=bound(Uuid::max());
+    self.all.range(range).next_back().copied()
+  }
+
+  /// Whether the list is another one now.
+  fn change(&mut self, group: Group, change: impl FnOnce(&mut BTreeSet<Lost>)) -> bool {
+    let before = self.last(group);
+    change(&mut self.all);
+    let after = self.last(group);
+    if before.map(|l| (l.winner, l.loser)) == after.map(|l| (l.winner, l.loser)) {
+      return false;
+    }
+    if let Some(l) = before {
+      self.listed.remove(&(Reverse(l.at), group));
+    }
+    if let Some(l) = after {
+      self.listed.insert((Reverse(l.at), group), l);
+    }
+    true
+  }
+
+  /// Replaces what `source` has lost.
+  fn set(&mut self, source: Uuid, lost: Vec<Lost>) -> bool {
+    let before = self.by_source.get(&source).map_or(&[][..], Vec::as_slice);
+    if before == lost {
+      return false;
+    }
+    let before = self.by_source.remove(&source).unwrap_or_default();
+    let mut changed = false;
+    for l in &lost {
+      changed |= self.change(l.group, |all| _ = all.insert(*l));
+    }
+    for l in before.iter().filter(|l| !lost.contains(l)) {
+      changed |= self.change(l.group, |all| _ = all.remove(l));
+    }
+    if !lost.is_empty() {
+      self.by_source.insert(source, lost);
+    }
+    changed
+  }
+
+  /// One that nothing can change any more.
+  fn add_final(&mut self, lost: Lost) -> bool {
+    self.change(lost.group, |all| {
+      let before = all.range(..lost).next_back().copied();
+      if let Some(before) = before.filter(|b| b.group == lost.group && b.source.is_nil()) {
+        all.remove(&before);
+      }
+      all.insert(lost);
+    })
+  }
+
+  fn finals(&self) -> impl Iterator<Item = &Lost> {
+    self.all.iter().filter(|l| l.source.is_nil())
+  }
 }
 
 /// Per device, the `seen` maps it wrote, by the seq of the op that carried them.
@@ -222,25 +523,47 @@ type Seen = BTreeMap<Uuid, BTreeMap<u64, BTreeMap<Uuid, u64>>>;
 pub(crate) struct ConflictTracker {
   notebook: Uuid,
   seen: Seen,
-  /// Of the notebook (under its id), groups, sections and pages that are not deleted.
-  items: HashMap<Uuid, ItemConflicts>,
-  /// Per page, the newest writes to the blocks on it. Of a deleted page those that its delete did not know.
-  page_writes: HashMap<PageId, Writers>,
-  deletes: HashMap<Uuid, Deleted>,
+  writes: SharedWrites,
+  fields: IdMap<Uuid, Fields>,
+  deletes: IdMap<Uuid, Deleted>,
   /// Whether `deletes` has more than blocks: only then can anything be hidden that is not deleted itself.
   containers: bool,
-  /// Writes that are gone with an item, or no longer the newest there, and that a delete took unknowingly.
-  lost: HashMap<Uuid, Writers>,
+  /// The newest of those deletes.
+  last_delete: Option<OrderKey>,
+  /// Writes that are gone with an item, or with a block that left the page, and that a delete can have taken.
+  gone: IdMap<Uuid, Writers>,
+  held: IdMap<Uuid, Vec<Held>>,
+  /// Per page the deleted blocks that `gone` or `held` has something of.
+  gone_blocks: IdMap<Uuid, Vec<Uuid>>,
   /// What was recorded while replaying, newest first, at most [`KEPT`].
   conflicts: VecDeque<Conflict>,
-  /// All of these, also those no longer kept.
+  /// All of these, also those no longer kept, and how many of them are merged texts.
   count: u64,
-  /// What [`Self::lost_to_deletes`] found, until an operation can change it.
-  lost_now: OnceLock<Vec<Conflict>>,
+  merged: u64,
+  lost: AllLost,
+  /// The list for the status: `conflicts` and `lost`, newest first, at most [`KEPT`].
+  list: VecDeque<Conflict>,
+  /// `list` is not up to date.
+  stale: bool,
+  /// `lost` is not up to date: everything is worked out at the end ([`Self::finish`]).
+  rebuild: bool,
+  /// What the operation being applied can have hidden, shown or lost.
+  touched: Vec<Uuid>,
 }
 
 /// A key in the snapshot: index of the device, clock, seq. A notebook has tens of thousands of them.
 type SavedKey = (usize, u64, u64);
+
+/// [`Held`] in the snapshot.
+#[derive(Serialize, Deserialize)]
+struct SavedHeld {
+  item: Uuid,
+  write: SavedKey,
+  block: Option<BlockId>,
+  knew: Vec<Uuid>,
+  typed: bool,
+  replaced: Option<SavedKey>,
+}
 
 /// [`ConflictTracker`] in the snapshot.
 #[derive(Default, Serialize, Deserialize)]
@@ -249,18 +572,22 @@ struct SavedTracker<'a> {
   devices: Vec<Uuid>,
   writes: Vec<(Uuid, SavedKey)>,
   fields: Vec<(Uuid, Field, SavedKey)>,
-  page_writes: Vec<(PageId, SavedKey)>,
+  page_writes: Vec<(Uuid, SavedKey)>,
   deletes: Vec<(Uuid, SavedKey, Option<Uuid>, bool)>,
   containers: bool,
-  lost: Vec<(Uuid, SavedKey)>,
+  gone: Vec<(Uuid, SavedKey)>,
+  held: Vec<SavedHeld>,
+  /// Of [`AllLost`] what nothing can change: block, replacement, typing.
+  replaced: Vec<(Uuid, SavedKey, SavedKey)>,
   conflicts: Cow<'a, VecDeque<Conflict>>,
   count: u64,
+  merged: u64,
 }
 
 impl Serialize for ConflictTracker {
   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     let mut devices = Vec::new();
-    let mut save = |key: &OrderKey| {
+    let mut save = |key: OrderKey| {
       let known = devices.iter().position(|d| *d == key.device);
       let device = known.unwrap_or_else(|| {
         devices.push(key.device);
@@ -273,25 +600,39 @@ impl Serialize for ConflictTracker {
       containers: self.containers,
       conflicts: Cow::Borrowed(&self.conflicts),
       count: self.count,
+      merged: self.merged,
       ..SavedTracker::default()
     };
-    for (id, item) in &self.items {
-      saved.writes.extend(item.writes.all().iter().map(|k| (*id, save(k))));
+    for part in self.writes.parts() {
+      saved.writes.extend(part.items.iter().map(|(id, k)| (id, save(k))));
       saved
-        .fields
-        .extend(item.fields.0.iter().map(|(f, k)| (*id, *f, save(k))));
+        .page_writes
+        .extend(part.blocks.iter().map(|(id, k)| (id, save(k))));
     }
-    for (id, writes) in &self.page_writes {
-      saved.page_writes.extend(writes.all().iter().map(|k| (*id, save(k))));
+    for (id, fields) in &self.fields {
+      saved.fields.extend(fields.0.iter().map(|(f, k)| (*id, *f, save(*k))));
     }
-    for (id, writes) in &self.lost {
-      saved.lost.extend(writes.all().iter().map(|k| (*id, save(k))));
+    for (id, writes) in &self.gone {
+      saved.gone.extend(writes.all().iter().map(|k| (*id, save(*k))));
     }
-    let deletes = self
+    for (item, held) in &self.held {
+      saved.held.extend(held.iter().map(|h| SavedHeld {
+        item: *item,
+        write: save(h.write),
+        block: h.block,
+        knew: h.knew.clone(),
+        typed: h.typed,
+        replaced: h.replaced.map(&mut save),
+      }));
+    }
+    let replaced = self.lost.finals();
+    saved
+      .replaced
+      .extend(replaced.map(|l| (l.group.item, save(l.winner), save(l.loser))));
+    let deletes = self.deletes.iter();
+    saved
       .deletes
-      .iter()
-      .map(|(id, d)| (*id, save(&d.key), d.parent, d.container));
-    saved.deletes.extend(deletes);
+      .extend(deletes.map(|(id, d)| (*id, save(d.key), d.parent, d.container)));
     saved.devices = devices;
     saved.serialize(serializer)
   }
@@ -311,52 +652,110 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
       containers: saved.containers,
       conflicts: saved.conflicts.into_owned(),
       count: saved.count,
+      merged: saved.merged,
+      rebuild: true,
       ..Self::default()
     };
-    out.items.reserve(saved.writes.len());
     for (id, key) in saved.writes {
-      out.items.entry(id).or_default().writes.note(load(key)?);
+      out.writes.note_item(id, load(key)?);
     }
     for (id, field, key) in saved.fields {
-      out.items.entry(id).or_default().fields.set(field, load(key)?);
+      out.fields.entry(id).or_default().set(field, load(key)?);
     }
-    out.page_writes.reserve(saved.page_writes.len());
     for (id, key) in saved.page_writes {
-      out.page_writes.entry(id).or_default().note(load(key)?);
+      out.writes.note_block(id, load(key)?);
     }
-    for (id, key) in saved.lost {
-      out.lost.entry(id).or_default().note(load(key)?);
+    for (id, key) in saved.gone {
+      out.gone.entry(id).or_default().note(load(key)?);
+    }
+    for h in saved.held {
+      let held = Held {
+        write: load(h.write)?,
+        block: h.block,
+        knew: h.knew,
+        typed: h.typed,
+        replaced: h.replaced.map(load).transpose()?,
+      };
+      out.held.entry(h.item).or_default().push(held);
+    }
+    for (block, by, typed) in saved.replaced {
+      let lost = Lost::new(true, block, load(by)?, load(typed)?, Uuid::nil());
+      out.lost.all.insert(lost);
     }
     out.deletes.reserve(saved.deletes.len());
     for (id, key, parent, container) in saved.deletes {
       let key = load(key)?;
       let deleted = Deleted { key, parent, container };
+      if container {
+        out.last_delete = out.last_delete.max(Some(key));
+      }
       out.deletes.insert(id, deleted);
+    }
+    let blocks = |id: &&Uuid| out.deletes.get(id).is_some_and(|d| !d.container);
+    let mut gone: Vec<Uuid> = out.gone.keys().chain(out.held.keys()).filter(blocks).copied().collect();
+    gone.sort_unstable();
+    gone.dedup();
+    for id in gone {
+      if let Some(page) = out.deletes.get(&id).and_then(|d| d.parent) {
+        out.gone_blocks.entry(page).or_default().push(id);
+      }
     }
     Ok(out)
   }
 }
 
 /// Writers of the blocks of one page.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct PageConflicts(BTreeMap<BlockId, BlockConflicts>);
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-struct BlockConflicts {
-  /// Of any kind, also those that were overwritten since.
-  #[serde(rename = "w")]
-  writes: Writers,
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(from = "SavedPage")]
+pub(crate) struct PageConflicts {
+  /// Writes of any kind, also those that were overwritten since, but not what was typed into the text a block has now.
+  writes: WriterMap<BlockId>,
   /// Most blocks are never changed after they were made.
-  #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
-  changes: Option<Box<BlockChanges>>,
+  changes: IdMap<BlockId, Box<BlockChanges>>,
+}
+
+/// [`PageConflicts`] in the snapshot, sorted.
+#[derive(Serialize, Deserialize)]
+struct SavedPage<'a> {
+  #[serde(rename = "w")]
+  writes: Vec<(BlockId, ShortKey)>,
+  #[serde(rename = "c", default, skip_serializing_if = "Vec::is_empty")]
+  changes: Vec<(BlockId, Cow<'a, BlockChanges>)>,
+}
+
+impl Serialize for PageConflicts {
+  fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    let mut writes: Vec<_> = self.writes.iter().collect();
+    writes.sort_unstable();
+    let mut changes: Vec<_> = self
+      .changes
+      .iter()
+      .map(|(b, c)| (*b, Cow::Borrowed(c.as_ref())))
+      .collect();
+    changes.sort_unstable_by_key(|c| c.0);
+    let writes = writes.into_iter().map(|(b, k)| (b, k.into())).collect();
+    SavedPage { writes, changes }.serialize(serializer)
+  }
+}
+
+impl From<SavedPage<'_>> for PageConflicts {
+  fn from(saved: SavedPage) -> Self {
+    let mut out = Self::default();
+    out.writes.one.reserve(saved.writes.len());
+    for (block, key) in saved.writes {
+      out.writes.note(block, key.into());
+    }
+    let changes = saved.changes.into_iter();
+    out.changes = changes.map(|(b, c)| (b, Box::new(c.into_owned()))).collect();
+    out
+  }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct BlockChanges {
   #[serde(rename = "f", default, skip_serializing_if = "Fields::is_empty")]
   fields: Fields,
-  /// Text updates of the text that the block has now.
+  /// Text updates of the text that the block has now, apart from those in [`Held`].
   #[serde(rename = "t", default, skip_serializing_if = "Writers::is_empty")]
   typed: Writers,
   /// The texts it had before, each with what replaced it: updates made for them can still arrive.
@@ -364,16 +763,33 @@ struct BlockChanges {
   replaced: Vec<(TextId, OrderKey)>,
 }
 
-impl BlockConflicts {
-  fn changes(&mut self) -> &mut BlockChanges {
-    self.changes.get_or_insert_default()
+impl PageConflicts {
+  pub(crate) fn is_empty(&self) -> bool {
+    self.writes.is_empty() && self.changes.is_empty()
+  }
+
+  fn changes(&mut self, block: BlockId) -> &mut BlockChanges {
+    self.changes.entry(block).or_default()
+  }
+
+  /// All writes to `block`, removed with what else is kept for it.
+  fn take(&mut self, block: BlockId) -> (Writers, Option<Box<BlockChanges>>) {
+    let mut writes = self.writes.remove(block);
+    let changes = self.changes.remove(&block);
+    if let Some(changes) = &changes {
+      writes.note_all(&changes.typed);
+    }
+    (writes, changes)
   }
 }
 
-impl PageConflicts {
-  pub(crate) fn is_empty(&self) -> bool {
-    self.0.is_empty()
-  }
+/// Where a write lands.
+struct Place {
+  page: PageId,
+  /// The deletes that hide the page ([`ConflictTracker::deletes_of`]).
+  deletes: Vec<(OrderKey, Uuid)>,
+  /// Those of them that the writer had read.
+  knew: Vec<Uuid>,
 }
 
 impl ConflictTracker {
@@ -391,18 +807,154 @@ impl ConflictTracker {
 
   /// Forget everything (before a full replay).
   pub(crate) fn reset(&mut self) {
-    *self = Self::new(self.notebook);
+    *self = Self {
+      rebuild: true,
+      ..Self::new(self.notebook)
+    };
   }
 
-  /// Newest first, at most [`KEPT`], and how many there are in all.
-  pub(crate) fn list(&self, meta: &MetaState) -> (Vec<Conflict>, u64) {
-    let lost = self.lost_now.get_or_init(|| self.lost_to_deletes(meta));
-    let count = self.count + lost.len() as u64;
-    let mut out: Vec<_> = self.conflicts.iter().cloned().chain(lost.iter().cloned()).collect();
-    // by the op that met the other one
-    out.sort_by_key(|c| Reverse(c.winner.max(c.loser)));
-    out.truncate(KEPT);
-    (out, count)
+  /// A copy to write: without what is worked out when it is read.
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn snapshot(&self) -> Self {
+    Self {
+      notebook: self.notebook,
+      seen: self.seen.clone(),
+      writes: self.writes.clone(),
+      fields: self.fields.clone(),
+      deletes: self.deletes.clone(),
+      containers: self.containers,
+      gone: self.gone.clone(),
+      held: self.held.clone(),
+      conflicts: self.conflicts.clone(),
+      count: self.count,
+      merged: self.merged,
+      lost: AllLost {
+        all: self.lost.finals().copied().collect(),
+        ..AllLost::default()
+      },
+      ..Self::default()
+    }
+  }
+
+  /// Newest first, at most [`KEPT`]; how many edits were merged, and how many conflicts there are in all. As of the last
+  /// [`Self::finish`].
+  pub(crate) fn list(&self) -> (Vec<Conflict>, u64, u64) {
+    let all = self.count + self.lost.listed.len() as u64;
+    let (newer, older) = self.list.as_slices();
+    ([newer, older].concat(), self.merged, all)
+  }
+
+  /// Brings the list up to date, after each batch of operations: reading it is on the way of input.
+  pub(crate) fn finish(&mut self, meta: &MetaState) {
+    if self.rebuild {
+      self.rebuild = false;
+      self.stale = true;
+      let mut all: Vec<Lost> = self.lost.finals().copied().collect();
+      // the pages of a section are gone with the same deletes
+      let mut sections: IdMap<Uuid, Vec<(OrderKey, Uuid)>> = IdMap::default();
+      for source in self.sources(meta) {
+        match meta.pages.get(&PageId(source)) {
+          Some(p) => {
+            let of_section = || self.deletes_of(Some(p.section.0), meta);
+            let deletes = sections.entry(p.section.0).or_insert_with(of_section);
+            self.lost_to(source, deletes, &mut all);
+          }
+          None => self.lost_to(source, &self.deletes_of(Some(source), meta), &mut all),
+        }
+      }
+      self.lost = AllLost::from(all);
+    }
+    if !self.stale {
+      return;
+    }
+    self.stale = false;
+    self.list.clear();
+    let mut lost = self.lost.listed.values().peekable();
+    let mut recorded = self.conflicts.iter().peekable();
+    while self.list.len() < KEPT {
+      let first = match (recorded.peek(), lost.peek()) {
+        (Some(c), Some(l)) => c.winner.max(c.loser) >= l.at,
+        (c, _) => c.is_some(),
+      };
+      let next = match first {
+        true => recorded.next().cloned(),
+        false => lost.next().map(Lost::conflict),
+      };
+      let Some(next) = next else { break };
+      self.list.push_back(next);
+    }
+  }
+
+  /// Everything that can have lost something, for a delete or a replaced text.
+  fn sources(&self, meta: &MetaState) -> Vec<Uuid> {
+    let mut out: Vec<Uuid> = self.gone.keys().chain(self.held.keys()).copied().collect();
+    if self.containers {
+      let shown: BTreeSet<Uuid> = {
+        let shown = |id: &&Uuid| self.deletes_of(Some(**id), meta).is_empty();
+        meta.entries.keys().filter(shown).copied().collect()
+      };
+      out.extend(meta.entries.keys().filter(|id| !shown.contains(id)));
+      // nearly all pages are in sections that are still there: those are not looked up one by one
+      let hidden = meta.pages.iter().filter(|(_, p)| !shown.contains(&p.section.0));
+      out.extend(hidden.map(|(id, _)| id.0));
+      out.extend(self.deletes.iter().filter(|(_, d)| d.container).map(|(id, _)| *id));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+  }
+
+  /// What was lost of what is kept for `source`: a group, section, page or deleted block.
+  fn lost_of(&self, source: Uuid, meta: &MetaState) -> Vec<Lost> {
+    let mut out = Vec::new();
+    self.lost_to(source, &self.deletes_of(Some(source), meta), &mut out);
+    out
+  }
+
+  fn lost_to(&self, source: Uuid, deletes: &[(OrderKey, Uuid)], out: &mut Vec<Lost>) {
+    let delete_took = |write: OrderKey, out: &mut Vec<Lost>| {
+      if let Some((delete, item)) = deletes.last()
+        && deletes.iter().all(|(delete, _)| self.is_lost(write, *delete))
+      {
+        out.push(Lost::new(false, *item, *delete, write, source));
+      }
+    };
+    if !deletes.is_empty() {
+      let writes = self.writes.item(source).iter();
+      let writes = writes.chain(self.writes.blocks(source));
+      let writes = writes.chain(self.gone.get(&source).map_or(&[][..], Writers::all));
+      writes.for_each(|w| delete_took(*w, out));
+    }
+    for h in self.held.get(&source).into_iter().flatten() {
+      match (h.replaced, h.block, deletes.last()) {
+        // what came first took it
+        (Some(by), Some(block), first) if first.is_none_or(|(delete, _)| *delete > by.max(h.write)) => {
+          out.push(Lost::new(true, block.0, by, h.write, source));
+        }
+        _ if deletes.iter().any(|(_, item)| h.knew.contains(item)) => {}
+        _ => delete_took(h.write, out),
+      }
+    }
+  }
+
+  /// Called after the state applied the operation that was observed.
+  pub(crate) fn applied(&mut self, meta: &MetaState) {
+    for source in std::mem::take(&mut self.touched) {
+      if self.rebuild {
+        return;
+      }
+      let blocks = self.gone_blocks.get(&source).cloned().unwrap_or_default();
+      for source in blocks.into_iter().chain([source]) {
+        let lost = self.lost_of(source, meta);
+        self.stale |= self.lost.set(source, lost);
+      }
+    }
+  }
+
+  fn touch(&mut self, source: Uuid) {
+    if !self.rebuild && !self.touched.contains(&source) {
+      self.touched.push(source);
+    }
   }
 
   /// The `seen` map `device` wrote last (with the highest seq).
@@ -416,23 +968,32 @@ impl ConflictTracker {
     let of_device = self.seen.entry(key.device).or_default();
     if of_device.range(key.seq..).next().is_some() {
       // says more about ops that were already compared
-      self.lost_now.take();
+      self.rebuild = true;
     }
     of_device.entry(key.seq).or_insert_with(|| seen.clone());
   }
 
-  /// Called with each op in total order, before `state` applies it; the pages the op touches are loaded.
+  /// Called with each op in total order, before `state` applies it ([`Self::applied`] after that); the pages the op
+  /// touches are loaded.
   pub(crate) fn observe(&mut self, key: OrderKey, seen: Option<&BTreeMap<Uuid, u64>>, op: &Op, state: &mut State) {
     self.note_seen(key, seen);
     let meta = &state.meta;
+    let group_of = |id: Uuid| meta.entries.get(&id).map(|e| e.parent);
+    let section_of = |id: &PageId| meta.pages.get(id).map(|p| Some(p.section.0));
     match op {
       Op::SetNotebook { name, color } => {
         let fields = [(Field::Name, name.is_some()), (Field::Color, color.is_some())];
-        self.update(key, self.notebook, true, &fields, None, meta);
+        self.update(key, self.notebook, Some(None), &fields, None, meta);
       }
-      Op::CreateGroup { id, parent, .. } => self.write(key, id.0, Some(parent.map(|p| p.0)), meta),
-      Op::CreateSection { id, parent, .. } => self.write(key, id.0, Some(parent.map(|p| p.0)), meta),
-      Op::CreatePage { id, section, .. } => self.write(key, id.0, Some(Some(section.0)), meta),
+      Op::CreateGroup { id, parent, .. } => {
+        self.write(key, id.0, group_of(id.0).flatten(), Some(parent.map(|p| p.0)), meta)
+      }
+      Op::CreateSection { id, parent, .. } => {
+        self.write(key, id.0, group_of(id.0).flatten(), Some(parent.map(|p| p.0)), meta)
+      }
+      Op::CreatePage { id, section, .. } => {
+        self.write(key, id.0, section_of(id).flatten(), Some(Some(section.0)), meta)
+      }
       Op::UpdateEntry {
         id,
         name,
@@ -447,7 +1008,7 @@ impl ConflictTracker {
           (Field::Pos, pos.is_some()),
         ];
         let to = parent.map(|p| p.map(|p| p.0));
-        self.update(key, *id, meta.entries.contains_key(id), &fields, to, meta);
+        self.update(key, *id, group_of(*id), &fields, to, meta);
       }
       Op::UpdatePage {
         id,
@@ -464,11 +1025,10 @@ impl ConflictTracker {
           (Field::Pos, pos.is_some()),
         ];
         let to = section.map(|s| Some(s.0));
-        self.update(key, id.0, meta.pages.contains_key(id), &fields, to, meta);
+        self.update(key, id.0, section_of(id), &fields, to, meta);
       }
       Op::SetPageBackground { page, .. } => {
-        let exists = meta.pages.contains_key(page);
-        self.update(key, page.0, exists, &[(Field::Background, true)], None, meta);
+        self.update(key, page.0, section_of(page), &[(Field::Background, true)], None, meta);
       }
       Op::UpdateBlock {
         id,
@@ -485,166 +1045,207 @@ impl ConflictTracker {
           (Field::Pos, pos.is_some()),
           (Field::Content, content.is_some()),
         ];
-        let Some((page, counts)) = fields
-          .iter()
-          .any(|f| f.1)
-          .then(|| self.write_block(key, *id, state))
-          .flatten()
-        else {
+        if !fields.iter().any(|f| f.1) {
+          return;
+        }
+        let Some(place) = self.place(key, *id, state) else {
           return;
         };
-        let text = state.text_id(*id);
-        let block = state.conflicts_mut(page).0.entry(*id).or_default();
-        if counts {
-          block.writes.note(key);
-        }
-        let shown = !self.is_deleted(page);
+        self.write_block(key, *id, &place, state);
+        let shown = !self.is_deleted(place.page);
+        let changes = state.conflicts_mut(place.page).changes(*id);
         for (field, _) in fields.into_iter().filter(|f| f.1) {
-          if let Some(prev) = block.changes().fields.set(field, key)
+          if let Some(prev) = changes.fields.set(field, key)
             && shown
           {
             self.report(ConflictKind::Overwritten, id.0, Some(field), key, prev);
           }
         }
         if content.is_some() {
-          self.replace_text(key, *id, text, block, shown);
+          self.replace_text(key, *id, &place, state);
         }
       }
       Op::DeleteEntry { id } => {
         let parent = meta.entries.get(id).and_then(|e| e.parent);
         self.delete_container(key, *id, parent);
+        // with all that is in it
+        self.rebuild = true;
       }
       Op::DeletePage { id } => {
         let section = meta.pages.get(id).map(|p| p.section.0);
         self.delete_container(key, id.0, section);
-        if let Some(writes) = self.page_writes.remove(id) {
-          let unknown = self.unknown_to_delete(*id, &writes);
-          if !unknown.is_empty() {
-            self.page_writes.insert(*id, unknown);
-          }
-        }
+        let writes = self.writes.remove_blocks(id.0);
+        self.writes.put_blocks(id.0, self.unknown_to_delete(*id, writes));
+        self.touch(id.0);
       }
-      Op::DeleteBlock { id } => {
-        self.lost_now.take();
-        let page = state.block_page(*id);
-        if let Some(page) = page
-          && let Some(block) = state.conflicts_mut(page).0.remove(id)
-        {
-          let unknown = block.writes.filtered(|w| self.is_lost(w, key));
-          if !unknown.is_empty() {
-            self.lost.insert(id.0, unknown);
-          }
-          self.block_left(page, &block.writes, state);
-        }
-        let parent = page.map(|p| p.0);
-        let deleted = Deleted {
-          key,
-          parent,
-          container: false,
-        };
-        self.deletes.entry(id.0).or_insert(deleted);
-      }
+      Op::DeleteBlock { id } => self.delete_block(key, *id, state),
       Op::CreateBlock { page, block, .. } => self.create_block(key, *page, block.id, state),
       Op::TextUpdate { text, .. } => self.type_text(key, *text, state),
       Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
-        if let Some((page, true)) = self.write_block(key, *block, state) {
-          state.conflicts_mut(page).0.entry(*block).or_default().writes.note(key);
+        if let Some(place) = self.place(key, *block, state) {
+          self.write_block(key, *block, &place, state);
         }
       }
       Op::AddAsset { .. } | Op::PutDocument { .. } => {}
     }
   }
 
+  fn delete_block(&mut self, key: OrderKey, id: BlockId, state: &mut State) {
+    let page = state.block_page(id);
+    let hidden = page.is_some_and(|p| !self.hidden_by(Some(p.0), &state.meta).is_empty());
+    let deleted = Deleted {
+      key,
+      parent: page.filter(|_| hidden).map(|p| p.0),
+      container: false,
+    };
+    self.deletes.entry(id.0).or_insert(deleted);
+    let Some(page) = page else { return };
+    let (writes, _) = state.conflicts_mut(page).take(id);
+    let mut unknown = writes.filtered(|w| self.is_lost(w, key));
+    let held = self.take_held(page, |h| h.block == Some(id) && h.replaced.is_none());
+    if !hidden {
+      let held = held.iter().map(|h| h.write).filter(|w| self.is_lost(*w, key));
+      held.for_each(|w| unknown.note(w));
+      for w in unknown.all().iter().rev() {
+        self.report(ConflictKind::DeleteWon, id.0, None, key, *w);
+      }
+      return self.left(page, &writes, state);
+    }
+    if !unknown.is_empty() || !held.is_empty() {
+      self.gone_blocks.entry(page.0).or_default().push(id.0);
+      self.touch(id.0);
+    }
+    if !unknown.is_empty() {
+      self.gone.insert(id.0, unknown);
+    }
+    for h in held {
+      self.hold(id.0, Held { block: None, ..h });
+    }
+    self.left(page, &writes, state);
+    self.touch(page.0);
+  }
+
   fn create_block(&mut self, key: OrderKey, page: PageId, id: BlockId, state: &mut State) {
     if self.deletes.contains_key(&id.0) {
       return self.late(key, id.0, &state.meta);
     }
-    let Some(old) = state.block_page(id) else {
-      let counts = self.write_on_page(key, page, &state.meta);
-      let block = state.conflicts_mut(page).0.entry(id).or_default();
-      if counts {
-        block.writes.note(key);
-      }
-      return;
+    let Some(old) = state.block_page(id).map(|p| self.place_on(key, p, &state.meta)) else {
+      let place = self.place_on(key, page, &state.meta);
+      return self.write_block(key, id, &place, state);
     };
-    // made again, maybe on another page: what is kept for it goes along
-    let text = state.text_id(id);
-    let mut block = state.conflicts_mut(old).0.remove(&id).unwrap_or_default();
-    if old != page {
-      self.lost_now.take();
-      let before = block.writes.clone();
-      let deletes = self.deletes_of(Some(old.0), &state.meta);
-      if !deletes.is_empty() {
-        // it comes out of a deleted page without the edits its writer did not know; typing is reported below
-        let typed = block.changes.as_ref().map(|c| c.typed.clone()).unwrap_or_default();
-        let gone = |w| self.unknown(w, key) && self.is_lost_to_all(w, &deletes) && !typed.all().contains(&w);
-        let gone = before.filtered(gone);
-        if !gone.is_empty() {
-          self.lost.entry(old.0).or_default().note_all(&gone);
-        }
-        block.writes = before.filtered(|w| !self.unknown(w, key));
-      }
-      self.block_left(old, &before, state);
-      for w in block.writes.all() {
-        self.write_on_page(*w, page, &state.meta);
-      }
+    self.replace_text(key, id, &old, state);
+    if old.page != page {
+      self.move_block(key, id, &old, page, state);
     }
-    if self.write_on_page(key, page, &state.meta) {
-      block.writes.note(key);
-    }
-    self.replace_text(key, id, text, &mut block, !self.is_deleted(page));
-    state.conflicts_mut(page).0.insert(id, block);
+    let place = self.place_on(key, page, &state.meta);
+    self.write_block(key, id, &place, state);
   }
 
-  fn type_text(
-    &mut self,
-    key: OrderKey,
-    TextRef {
-      block: id,
-      id: made_for,
-    }: TextRef,
-    state: &mut State,
-  ) {
-    let Some((page, counts)) = self.write_block(key, id, state) else {
+  /// `key` makes `block` again on another page: what is kept for it goes along, wherever that page is. Out of a page
+  /// that is gone it comes without the edits its writer did not know.
+  fn move_block(&mut self, key: OrderKey, id: BlockId, old: &Place, page: PageId, state: &mut State) {
+    let (writes, changes) = state.conflicts_mut(old.page).take(id);
+    let hidden = !old.deletes.is_empty();
+    let stays = |t: &Self, w| hidden && t.unknown(w, key);
+    let left = writes.filtered(|w| stays(self, w));
+    if !left.is_empty() {
+      self.gone.entry(old.page.0).or_default().note_all(&left);
+    }
+    self.left(old.page, &writes, state);
+    for h in self.take_held(old.page, |h| h.block == Some(id) && h.replaced.is_none()) {
+      match stays(self, h.write) {
+        true => self.hold(old.page.0, Held { block: None, ..h }),
+        false => self.hold(page.0, h),
+      }
+    }
+    let to = state.conflicts_mut(page);
+    for w in writes.filtered(|w| !stays(self, w)).all() {
+      to.writes.note(id, *w);
+      self.writes.note_block(page.0, *w);
+    }
+    if let Some(changes) = changes {
+      to.changes.insert(id, changes);
+    }
+    self.touch(old.page.0);
+    self.touch(page.0);
+  }
+
+  fn type_text(&mut self, key: OrderKey, text: TextRef, state: &mut State) {
+    let id = text.block;
+    let Some(place) = self.place(key, id, state) else {
       return;
     };
-    let now = state.text_id(id);
-    let block = state.conflicts_mut(page).0.entry(id).or_default();
-    if counts {
-      block.writes.note(key);
+    let current = state.text_id(id) == Some(text.id);
+    let changes = state.conflicts_mut(place.page).changes(id);
+    if !current {
+      let by = changes.replaced.iter().find(|(before, _)| *before == text.id);
+      match by.map(|(_, by)| *by).filter(|by| self.unknown(key, *by)) {
+        Some(by) => self.typing_lost(key, by, id, &place, place.knew.clone()),
+        None => self.write_block(key, id, &place, state),
+      }
+      return;
     }
-    let changes = block.changes();
-    let met = if now == Some(made_for) {
-      let last = changes.typed.last();
+    let held = self.held.get(&place.page.0).into_iter().flatten();
+    let held = held.filter(|h| h.typed && h.block == Some(id)).map(|h| h.write);
+    let last = held.chain(changes.typed.last()).max();
+    if place.knew.is_empty() {
       changes.typed.note(key);
-      last.map(|last| (ConflictKind::TextMerged, key, last))
+      self.writes.note_block(place.page.0, key);
+      self.touch_place(&place);
     } else {
-      let by = changes.replaced.iter().find(|(text, _)| *text == made_for);
-      by.map(|(_, by)| (ConflictKind::TextReplaced, *by, key))
-    };
-    if let Some((kind, winner, loser)) = met
-      && !self.is_deleted(page)
+      self.hold_block(key, id, &place, true);
+    }
+    if let Some(last) = last
+      && !self.is_deleted(place.page)
     {
-      self.report(kind, id.0, None, winner, loser);
+      self.report(ConflictKind::TextMerged, id.0, None, key, last);
     }
   }
 
-  /// `key` writes the content of `block` as a whole, whose text was `text`.
-  fn replace_text(
-    &mut self,
-    key: OrderKey,
-    id: BlockId,
-    text: Option<TextId>,
-    block: &mut BlockConflicts,
-    shown: bool,
-  ) {
-    let Some(text) = text else { return };
-    let changes = block.changes();
+  /// `key` writes the content of `block` as a whole. What was typed before that and is unknown to it is lost.
+  fn replace_text(&mut self, key: OrderKey, id: BlockId, place: &Place, state: &mut State) {
+    let Some(text) = state.text_id(id) else { return };
+    let of_page = state.conflicts_mut(place.page);
+    let changes = of_page.changes(id);
     changes.replaced.push((text, key));
     let typed = std::mem::take(&mut changes.typed);
-    for typed in typed.all().iter().filter(|_| shown) {
-      self.report(ConflictKind::TextReplaced, id.0, None, key, *typed);
+    let lost = typed.filtered(|w| self.unknown(w, key));
+    for w in typed.filtered(|w| !self.unknown(w, key)).all() {
+      of_page.writes.note(id, *w);
     }
+    if !lost.is_empty() {
+      self.left(place.page, &lost, state);
+      let typed = lost.all().iter();
+      typed.for_each(|w| self.typing_lost(*w, key, id, place, Vec::new()));
+    }
+    if self.held.contains_key(&place.page.0) {
+      for h in self.take_held(place.page, |h| h.typed && h.block == Some(id)) {
+        match self.unknown(h.write, key) {
+          true => self.typing_lost(h.write, key, id, place, h.knew),
+          false => self.hold(place.page.0, Held { typed: false, ..h }),
+        }
+      }
+      self.touch(place.page.0);
+    }
+  }
+
+  /// What `typed` typed into `block` was lost when `by` replaced the text. On a page that is gone that depends on
+  /// whether the page comes back. `knew`: see [`Held::knew`].
+  fn typing_lost(&mut self, typed: OrderKey, by: OrderKey, block: BlockId, place: &Place, knew: Vec<Uuid>) {
+    if place.deletes.is_empty() {
+      let lost = Lost::new(true, block.0, by, typed, Uuid::nil());
+      self.stale |= self.lost.add_final(lost);
+      return;
+    }
+    let held = Held {
+      write: typed,
+      block: Some(block),
+      knew,
+      typed: false,
+      replaced: Some(by),
+    };
+    self.hold(place.page.0, held);
+    self.touch(place.page.0);
   }
 
   /// Of two writes the later one was made without knowing the earlier one.
@@ -664,7 +1265,7 @@ impl ConflictTracker {
     }
   }
 
-  /// Records a conflict if `winner` did not know `loser`.
+  /// Records a conflict if `winner`, the operation being applied, did not know `loser`.
   fn report(&mut self, kind: ConflictKind, item: Uuid, field: Option<Field>, winner: OrderKey, loser: OrderKey) {
     if !self.unknown(winner, loser) {
       return;
@@ -676,151 +1277,245 @@ impl ConflictTracker {
       winner,
       loser,
     };
-    // repeats of one conflict between the same two devices (typing back and forth) are one entry, the newest; of
-    // replaced texts each device can have lost one
+    // repeats of one conflict between the same two devices (typing back and forth) are one entry, the newest
     let pair = |c: &Conflict| {
       let (x, y) = (c.winner.device, c.loser.device);
-      match c.kind {
-        ConflictKind::TextReplaced => (x, y),
-        _ => (x.min(y), x.max(y)),
-      }
+      (x.min(y), x.max(y))
     };
-    let repeat = self.conflicts.iter().position(|c| {
+    let repeats = |c: &Conflict| {
       c.kind == conflict.kind && c.item == conflict.item && c.field == conflict.field && pair(c) == pair(&conflict)
-    });
-    match repeat {
-      Some(i) => {
-        self.conflicts.remove(i);
+    };
+    if let Some(i) = self.conflicts.iter().position(repeats) {
+      self.conflicts.remove(i);
+      if !self.stale
+        && let Some(i) = self.list.iter().position(repeats)
+      {
+        self.list.remove(i);
       }
-      None => self.count += 1,
+    } else {
+      self.count += 1;
+      self.merged += u64::from(kind == ConflictKind::TextMerged);
+    }
+    if !self.stale && !self.rebuild {
+      self.list.push_front(conflict.clone());
+      self.list.truncate(KEPT);
     }
     self.conflicts.push_front(conflict);
     self.conflicts.truncate(KEPT);
   }
 
-  /// `to`: see [`Self::write`].
+  /// `from`, `to`: see [`Self::write`]; `from` is `None` if there is no such item.
   fn update(
     &mut self,
     key: OrderKey,
     item: Uuid,
-    exists: bool,
+    from: Option<Option<Uuid>>,
     fields: &[(Field, bool)],
     to: Patch<Uuid>,
     meta: &MetaState,
   ) {
     let mut set = fields.iter().filter(|f| f.1).peekable();
-    if set.peek().is_none() || !(exists || self.deletes.contains_key(&item)) {
+    if set.peek().is_none() {
       return;
     }
-    self.write(key, item, to, meta);
-    if self.deletes.contains_key(&item) {
-      return;
-    }
+    // what is there is not deleted
+    let Some(from) = from else {
+      return self.late(key, item, meta);
+    };
+    self.write_live(key, item, from, to, meta);
     for (field, _) in set {
-      let kept = self.items.entry(item).or_default();
-      if let Some(prev) = kept.fields.set(*field, key) {
+      if let Some(prev) = self.fields.entry(item).or_default().set(*field, key) {
         self.report(ConflictKind::Overwritten, item, Some(*field), key, prev);
       }
     }
   }
 
-  /// A write to a group, section or page itself, or to the notebook. `to`: what it puts the item in.
-  fn write(&mut self, key: OrderKey, item: Uuid, to: Patch<Uuid>, meta: &MetaState) {
-    if self.deletes.contains_key(&item) {
-      return self.late(key, item, meta);
+  /// [`Self::write_live`], also to what is deleted or new.
+  fn write(&mut self, key: OrderKey, item: Uuid, from: Option<Uuid>, to: Patch<Uuid>, meta: &MetaState) {
+    match self.deletes.contains_key(&item) {
+      true => self.late(key, item, meta),
+      false => self.write_live(key, item, from, to, meta),
     }
-    if to.is_some() {
-      self.lost_now.take();
+  }
+
+  /// A write to a group, section or page itself, or to the notebook. `from`: what the item is in, `to`: what the write
+  /// puts it in.
+  fn write_live(&mut self, key: OrderKey, item: Uuid, from: Option<Uuid>, to: Patch<Uuid>, meta: &MetaState) {
+    let to = to.unwrap_or(from);
+    let deletes = self.hidden_by(to, meta);
+    let moved = to != from && !(deletes.is_empty() && self.hidden_by(from, meta).is_empty());
+    if moved || !deletes.is_empty() {
+      self.touch(item);
     }
-    if self.counts(key, to.unwrap_or(Some(item)), meta) {
-      self.items.entry(item).or_default().writes.note(key);
+    // into what is gone or out of it, with all that is in it
+    self.rebuild |= moved && meta.entries.contains_key(&item);
+    let knew = self.knew(key, &deletes);
+    if knew.is_empty() {
+      self.writes.note_item(item, key);
+    } else {
+      let held = Held {
+        write: key,
+        block: None,
+        knew,
+        typed: false,
+        replaced: None,
+      };
+      self.hold(item, held);
     }
   }
 
   /// A write to an item that is deleted.
   fn late(&mut self, key: OrderKey, item: Uuid, meta: &MetaState) {
-    if self.deletes.contains_key(&item) && self.counts(key, Some(item), meta) {
-      self.lost.entry(item).or_default().note(key);
+    let Some(deleted) = self.deletes.get(&item).copied() else {
+      return;
+    };
+    if !deleted.container && deleted.parent.is_none() {
+      return self.report(ConflictKind::DeleteWon, item, None, deleted.key, key);
     }
+    if let Some(page) = deleted.parent.filter(|_| !deleted.container) {
+      let known = self.gone_blocks.entry(page).or_default();
+      if !known.contains(&item) {
+        known.push(item);
+      }
+    }
+    let knew = self.knew(key, &self.deletes_of(Some(item), meta));
+    if knew.is_empty() {
+      self.gone.entry(item).or_default().note(key);
+    } else if !knew.contains(&item) {
+      let held = Held {
+        write: key,
+        block: None,
+        knew,
+        typed: false,
+        replaced: None,
+      };
+      self.hold(item, held);
+    }
+    self.touch(item);
   }
 
-  /// A write to a block, unless it is deleted or not there: its page, and whether the write counts there.
-  fn write_block(&mut self, key: OrderKey, id: BlockId, state: &State) -> Option<(PageId, bool)> {
+  /// Where `key` writes to a block. `None` if that is deleted, which is noted, or not there.
+  fn place(&mut self, key: OrderKey, id: BlockId, state: &State) -> Option<Place> {
     let Some(page) = state.block_page(id) else {
       self.late(key, id.0, &state.meta);
       return None;
     };
-    Some((page, self.write_on_page(key, page, &state.meta)))
+    Some(self.place_on(key, page, &state.meta))
   }
 
-  fn write_on_page(&mut self, key: OrderKey, page: PageId, meta: &MetaState) -> bool {
-    let counts = self.counts(key, Some(page.0), meta);
-    if counts {
-      self.page_writes.entry(page).or_default().note(key);
-    }
-    counts
+  fn place_on(&self, key: OrderKey, page: PageId, meta: &MetaState) -> Place {
+    let deletes = self.hidden_by(Some(page.0), meta);
+    let knew = self.knew(key, &deletes);
+    Place { page, deletes, knew }
   }
 
-  /// Whether a write to `item` is noted. Not if its device had read that the item is gone: nothing is lost then, and the
-  /// write must not take the place of one from before, which is.
-  fn counts(&mut self, key: OrderKey, item: Option<Uuid>, meta: &MetaState) -> bool {
-    if !self.containers && item.is_none_or(|id| !self.deletes.contains_key(&id)) {
-      return true;
+  fn write_block(&mut self, key: OrderKey, id: BlockId, place: &Place, state: &mut State) {
+    if !place.knew.is_empty() {
+      return self.hold_block(key, id, place, false);
     }
-    let deletes = self.deletes_of(item, meta);
-    if !deletes.is_empty() {
-      self.lost_now.take();
+    state.conflicts_mut(place.page).writes.note(id, key);
+    self.writes.note_block(place.page.0, key);
+    self.touch_place(place);
+  }
+
+  fn hold_block(&mut self, key: OrderKey, id: BlockId, place: &Place, typed: bool) {
+    let held = Held {
+      write: key,
+      block: Some(id),
+      knew: place.knew.clone(),
+      typed,
+      replaced: None,
+    };
+    self.hold(place.page.0, held);
+    self.touch(place.page.0);
+  }
+
+  /// Keeps the newest of those that differ in nothing else. For replaced typing it matters which deletes came later.
+  fn hold(&mut self, item: Uuid, held: Held) {
+    let last_delete = self.last_delete;
+    let all = self.held.entry(item).or_default();
+    let same = |h: &&mut Held| {
+      h.write.device == held.write.device
+        && (h.block, h.typed, h.replaced) == (held.block, held.typed, held.replaced)
+        && h.knew == held.knew
+        && h.replaced.is_none_or(|by| Some(by.max(h.write)) > last_delete)
+    };
+    match all.iter_mut().find(same) {
+      Some(h) => h.write = h.write.max(held.write),
+      None => all.push(held),
     }
-    deletes.iter().all(|(delete, _)| self.unknown(key, *delete))
+  }
+
+  fn take_held(&mut self, page: PageId, which: impl Fn(&Held) -> bool) -> Vec<Held> {
+    let Some(all) = self.held.get_mut(&page.0) else {
+      return Vec::new();
+    };
+    let (out, left) = std::mem::take(all).into_iter().partition(|h| which(h));
+    *all = left;
+    if all.is_empty() {
+      self.held.remove(&page.0);
+    }
+    out
+  }
+
+  fn touch_place(&mut self, place: &Place) {
+    if !place.deletes.is_empty() {
+      self.touch(place.page.0);
+    }
+  }
+
+  /// [`Self::deletes_of`] what is not a deleted block.
+  fn hidden_by(&self, item: Option<Uuid>, meta: &MetaState) -> Vec<(OrderKey, Uuid)> {
+    match self.containers {
+      true => self.deletes_of(item, meta),
+      false => Vec::new(),
+    }
+  }
+
+  fn knew(&self, key: OrderKey, deletes: &[(OrderKey, Uuid)]) -> Vec<Uuid> {
+    let known = deletes.iter().filter(|(delete, _)| !self.unknown(key, *delete));
+    known.map(|(_, item)| *item).collect()
   }
 
   /// Whether `write`, which is gone with `delete`, was not known to it. A write after the delete was made while the item
-  /// was still there for its device ([`Self::counts`]), or before somebody moved it to where it is gone.
+  /// was still there for its device ([`Held`] otherwise), or before somebody moved it to where it is gone.
   fn is_lost(&self, write: OrderKey, delete: OrderKey) -> bool {
     write.device != delete.device && (write > delete || self.concurrent(delete, write))
-  }
-
-  fn is_lost_to_all(&self, write: OrderKey, deletes: &[(OrderKey, Uuid)]) -> bool {
-    deletes.iter().all(|(delete, _)| self.is_lost(write, *delete))
   }
 
   fn is_deleted(&self, page: PageId) -> bool {
     self.containers && self.deletes.contains_key(&page.0)
   }
 
-  /// A block with `writes` is no longer on `page`: neither are they.
-  fn block_left(&mut self, page: PageId, writes: &Writers, state: &State) {
-    let newest = |w: &Writers| writes.all().iter().any(|k| w.all().contains(k));
-    if !self.page_writes.get(&page).is_some_and(newest) {
+  /// `writes` are no longer on `page`: the newest there are others.
+  fn left(&mut self, page: PageId, writes: &Writers, state: &State) {
+    let newest = self.writes.blocks(page.0);
+    if !writes.all().iter().any(|k| newest.contains(k)) {
       return;
     }
     let mut left = Writers::default();
-    for block in state.pages.get(&page).into_iter().flat_map(|p| p.conflicts.0.values()) {
-      left.note_all(&block.writes);
+    if let Some(p) = state.pages.get(&page) {
+      p.conflicts.writes.iter().for_each(|(_, w)| left.note(w));
+      p.conflicts.changes.values().for_each(|c| left.note_all(&c.typed));
     }
-    let left = self.unknown_to_delete(page, &left);
-    match left.is_empty() {
-      true => self.page_writes.remove(&page),
-      false => self.page_writes.insert(page, left),
-    };
+    self.writes.put_blocks(page.0, self.unknown_to_delete(page, left));
   }
 
   /// All of `writes` if `page` is not deleted.
-  fn unknown_to_delete(&self, page: PageId, writes: &Writers) -> Writers {
+  fn unknown_to_delete(&self, page: PageId, writes: Writers) -> Writers {
     match self.deletes.get(&page.0) {
       Some(delete) => writes.filtered(|w| self.is_lost(w, delete.key)),
-      None => writes.clone(),
+      None => writes,
     }
   }
 
   fn delete_container(&mut self, key: OrderKey, item: Uuid, parent: Option<Uuid>) {
-    self.lost_now.take();
     self.containers = true;
-    if let Some(kept) = self.items.remove(&item) {
-      let unknown = kept.writes.filtered(|w| self.is_lost(w, key));
-      if !unknown.is_empty() {
-        self.lost.entry(item).or_default().note_all(&unknown);
-      }
+    self.last_delete = self.last_delete.max(Some(key));
+    self.fields.remove(&item);
+    let unknown = self.writes.remove_item(item).filtered(|w| self.is_lost(w, key));
+    if !unknown.is_empty() {
+      self.gone.entry(item).or_default().note_all(&unknown);
     }
     let deleted = Deleted {
       key,
@@ -853,63 +1548,12 @@ impl ConflictTracker {
     out.truncate(first + 1);
     out
   }
-
-  /// The groups and sections in nothing that was deleted.
-  fn shown_entries(&self, meta: &MetaState) -> BTreeSet<Uuid> {
-    let shown = |id: &&Uuid| self.deletes_of(Some(**id), meta).is_empty();
-    meta.entries.keys().filter(shown).copied().collect()
-  }
-
-  /// Of each device the newest write that a delete took without knowing it, under the item that was deleted.
-  fn lost_to_deletes(&self, meta: &MetaState) -> Vec<Conflict> {
-    let mut newest: BTreeMap<(Uuid, Uuid), (OrderKey, OrderKey)> = BTreeMap::new();
-    let mut note = |item: Uuid, writes: &Writers| {
-      let deletes = self.deletes_of(Some(item), meta);
-      let Some(&(delete, item)) = deletes.last() else { return };
-      for w in writes.all().iter().filter(|w| self.is_lost_to_all(**w, &deletes)) {
-        let (_, edit) = newest.entry((item, w.device)).or_insert((delete, *w));
-        *edit = (*edit).max(*w);
-      }
-    };
-    for (item, writes) in &self.lost {
-      note(*item, writes);
-    }
-    if self.containers {
-      // nearly all is in sections that are still there: those are not looked up one by one
-      let shown = self.shown_entries(meta);
-      for item in meta.entries.keys().filter(|id| !shown.contains(id)) {
-        self.items.get(item).into_iter().for_each(|i| note(*item, &i.writes));
-      }
-      let pages = meta.pages.iter().filter(|(_, p)| !shown.contains(&p.section.0));
-      for (page, _) in pages {
-        self
-          .items
-          .get(&page.0)
-          .into_iter()
-          .for_each(|i| note(page.0, &i.writes));
-        self.page_writes.get(page).into_iter().for_each(|w| note(page.0, w));
-      }
-      for (item, _) in self.deletes.iter().filter(|(_, d)| d.container) {
-        self
-          .page_writes
-          .get(&PageId(*item))
-          .into_iter()
-          .for_each(|w| note(*item, w));
-      }
-    }
-    let conflict = |((item, _), (winner, loser))| Conflict {
-      kind: ConflictKind::DeleteWon,
-      item,
-      field: None,
-      winner,
-      loser,
-    };
-    newest.into_iter().map(conflict).collect()
-  }
 }
 
 #[cfg(test)]
 mod tests {
+  use oxnote_core::{Block, BlockContent, InkContent, Point, SectionId};
+
   use super::*;
 
   fn key(clock: u64, device: u128, seq: u64) -> OrderKey {
@@ -934,7 +1578,8 @@ mod tests {
       t.observe(key(n + 1, d + 1, 1), None, &rename(n), &mut State::default());
       t.observe(key(n + 1, d + 2, 1), None, &rename(n), &mut State::default());
     }
-    let (kept, count) = t.list(&MetaState::default());
+    t.finish(&MetaState::default());
+    let (kept, _, count) = t.list();
     assert_eq!((kept.len(), count), (KEPT, 250));
     assert_eq!(kept[0].winner, key(250, 500, 1));
   }
@@ -951,7 +1596,8 @@ mod tests {
       t.observe(key(n, 2, n), None, &rename, &mut State::default());
     }
     t.observe(key(5, 3, 1), None, &rename, &mut State::default());
-    let (kept, count) = t.list(&MetaState::default());
+    t.finish(&MetaState::default());
+    let (kept, _, count) = t.list();
     assert_eq!(count, 2);
     let pairs: Vec<_> = kept.iter().map(|c| (c.winner, c.loser)).collect();
     assert_eq!(pairs, [(key(5, 3, 1), key(5, 2, 5)), (key(5, 2, 5), key(5, 1, 5))]);
@@ -969,5 +1615,79 @@ mod tests {
     // a `seen` written after b does not count for b
     assert!(t.concurrent(key(3, 2, 2), a));
     assert_eq!(t.last_seen_of(b.device), Some(&BTreeMap::from([(a.device, 1)])));
+  }
+
+  /// The list is worked out again only by what can change it: reading it is on the way of input.
+  #[test]
+  fn only_operations_that_lose_or_hide_something_change_the_list() {
+    let mut t = ConflictTracker::new(Uuid::nil());
+    let mut state = State::default();
+    let (page, section) = (PageId::new(), SectionId::new());
+    let blocks: Vec<BlockId> = (0..3).map(|_| BlockId::new()).collect();
+    let mut clock = 0;
+    let mut apply = |device: u128, op: Op| {
+      clock += 1;
+      let mut op_key = key(clock, device, clock);
+      if device == 2 {
+        // does not know what the first wrote last
+        op_key.clock -= 1;
+      }
+      t.observe(op_key, None, &op, &mut state);
+      state.apply(op, None);
+      t.applied(&state.meta);
+      let work = (t.stale, t.rebuild);
+      t.finish(&state.meta);
+      (work, t.list().2)
+    };
+    let quiet = (false, false);
+    let draw = |block| Op::AddStrokes {
+      block,
+      strokes: Vec::new(),
+      after: None,
+      revive: false,
+    };
+    apply(
+      1,
+      Op::CreateSection {
+        id: section,
+        parent: None,
+        pos: "a0".into(),
+        name: "S".into(),
+        color: None,
+      },
+    );
+    apply(
+      1,
+      Op::CreatePage {
+        id: page,
+        section,
+        pos: "a0".into(),
+        title: "P".into(),
+        level: 0,
+        created_ms: None,
+        modified_ms: None,
+        author: None,
+        background: None,
+      },
+    );
+    for id in &blocks {
+      let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+      block.id = *id;
+      let op = Op::CreateBlock {
+        page,
+        pos: "a0".into(),
+        block,
+      };
+      apply(1, op);
+    }
+    assert_eq!(apply(1, draw(blocks[0])), (quiet, 0));
+    // took nothing: it is of the same device
+    assert_eq!(apply(1, Op::DeleteBlock { id: blocks[0] }), (quiet, 0));
+    apply(1, draw(blocks[1]));
+    // goes into the finished list
+    assert_eq!(apply(2, Op::DeleteBlock { id: blocks[1] }), (quiet, 1));
+    assert_eq!(apply(1, draw(blocks[2])), (quiet, 1));
+    assert_eq!(apply(1, Op::DeleteBlock { id: blocks[2] }), (quiet, 1));
+    assert_eq!(apply(2, Op::DeleteEntry { id: section.0 }).0, (false, true));
   }
 }

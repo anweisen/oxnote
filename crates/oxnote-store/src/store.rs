@@ -2145,6 +2145,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.segments = head.segments;
     self.latest = head.latest;
     self.conflicts = head.conflicts.with_notebook(self.notebook.0);
+    self.conflicts.finish(&self.state.meta);
     let own = self.own_dir();
     let p = &mut self.pages;
     p.hashes = parts.pages.into_iter().collect();
@@ -2269,6 +2270,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       Err(e) => Err(e),
     };
+    self.conflicts.finish(&self.state.meta);
     result.and_then(|()| match self.pages.pinned {
       Some(p) => self.ensure_loaded(p),
       None => Ok(()),
@@ -2556,6 +2558,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// caller still reads). A broken cache file replays everything from the logs, which includes these ops.
   fn apply_sorted(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
     let result = self.apply_each(ops, spill);
+    if !self.pages.rebuilding {
+      self.conflicts.finish(&self.state.meta);
+    }
     self.state.read_texts();
     result
   }
@@ -2585,6 +2590,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         let touched = self.prepare(&op)?;
         self.conflicts.observe(key, seen.as_ref(), &op, &mut self.state);
         let t = self.state.apply(op, text);
+        self.conflicts.applied(&self.state.meta);
         self.pages.dirty.extend(touched);
         if let Some(b) = t.block
           && t.before != t.after
@@ -3311,7 +3317,7 @@ mod background {
       view.clashes = self.clashes.clone();
       view.segments = self.segments.clone();
       view.latest = self.latest.clone();
-      view.conflicts = self.conflicts.clone();
+      view.conflicts = self.conflicts.snapshot();
       view.state.meta = self.state.meta.clone();
       let p = &self.pages;
       view.pages = PageCache {

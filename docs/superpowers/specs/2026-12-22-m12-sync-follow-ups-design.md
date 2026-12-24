@@ -122,28 +122,37 @@ For each item the conflict tracker keeps the newest write **per device**, not on
 overwritten since. Every write that a delete of another device took without having seen it is reported as `delete_won`,
 once per device (its newest), in both orders.
 
-A write to something in a page, section or section group counts for what it is in. What deletes took is not recorded
-while replaying but worked out from the tree when the status is asked for: a page can still move out of a deleted
-section (nothing is lost then), or into one (then it is lost with all edits). The tracker keeps the result until an
-operation can change it. Rules:
+A write to something in a page, section or section group counts for what it is in. What deletes took depends on the tree
+at the end: a page can still move out of a deleted section (nothing is lost then), or into one (then it is lost with all
+edits). The tracker works it out again only for what an operation hides, shows or writes while it is hidden; everything
+is worked out after opening, after a deleted section or group, and after one that moves into or out of what is deleted.
+The finished list (200) and the counts are kept, so reading the status copies them and does nothing else. Rules:
 
 - An edit is lost to the **first** delete, in the common order, of its item or of anything that is in. It is reported on
   what that delete named, once, however many levels were deleted. What a deleted item was in is remembered as it was
-  then.
+  then. The edits of a block that is deleted from a page that is there are lost to that delete for good, wherever the
+  page goes later: they are recorded like `overwritten` and cost nothing after that.
 - Not lost: an edit that one of the deletes up to that first one had seen (somebody removed it knowingly), and an edit
   of a device that had read that the item is gone. The second kind also does not take the place of an older edit that is
-  lost.
+  lost, and it counts only for the deletes that device had read: if the page comes back and somebody else deletes it
+  then, the edit is lost to that delete.
+- One edit is lost once, to what came first in the common order: typing whose text was replaced is `text_replaced`,
+  unless a delete that came before had already taken its page, which makes it `delete_won`. `overwritten` is no part of this: it names
+  one field, a lost edit stands for everything its device wrote there, so one operation can be in both.
+- The newest edit of a device stands for those before it. Where an operation knew the older ones but not the newest,
+  they are all handled like the newest.
 - Creates count (a new page in a deleted section). `update_page` with only `modified_ms`, and updates without a field,
   do not, in either order.
-- A block that is created again on another page takes its edits along. Those its writer had not seen stay with the old
-  page if that is deleted.
+- A block that is created again on another page takes its edits along, also to a page that is gone: they are lost there,
+  even if their device had read that delete, as with a page that moves into a deleted section. Out of a page that is
+  gone, those its writer had not seen stay behind.
 
 **Replaced texts** are a kind of their own, `text_replaced` ("typing lost to a replaced text"): the winner is the
 operation that replaced the text as a whole, the loser the newest update of each other device for the text before that
 the replacement had not seen. Each block remembers the ids of its earlier texts with what replaced them, so an update
 that arrives later finds its replacement. `delete_won` would name something that is still there, `overwritten` a field
 that was replaced in full; here words are gone from a box that looks fine. Updates that wait or are damaged count like
-others. In a page that is gone only the delete is reported.
+others.
 
 The snapshot carries the list and the count (`SNAPSHOT_FORMAT` 11), so a store opened from one reports what a full
 replay does. The folder format stays 4. Reporting only: the merged notebook does not change.
