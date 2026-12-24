@@ -88,7 +88,7 @@ and one conflict is reported that names the block and A. Today none is; the text
 
 ### M12-3 Two text changes in one commit are written as one
 
-Status: implemented, in review (2026-12-24; from the M12-1 review, 2026-12-22; older than M12). The store compares the
+Status: done (2026-12-24; from the M12-1 review, 2026-12-22; older than M12). The store compares the
 old and the new text (`text/diff.rs`) and writes several ranges; the format is unchanged. How, and what is still written
 again: "What stays between changes" and "What stays imperfect" in `specs/2026-12-23-m12-text-format-design.md`.
 
