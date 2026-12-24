@@ -70,3 +70,7 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+
+# loops over every point of a page, at the first touch of the eraser among others (M19-10)
+[profile.web.package.oxnote-ink]
+opt-level = 3
