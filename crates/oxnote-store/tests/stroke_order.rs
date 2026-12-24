@@ -1,0 +1,376 @@
+//! An erased stroke comes back where it was, on every device and however the logs arrive (M12-6).
+
+mod common;
+
+use common::*;
+use oxnote_core::{BlockContent, BlockId, InkContent, PageId, SectionId, Stroke, StrokeId};
+use oxnote_store::{MemoryStorage, Op, Patch, Store, parse_segment};
+use std::collections::HashSet;
+use uuid::Uuid;
+
+type Replica = Store<MemoryStorage>;
+
+/// `n` devices with a page of one ink block that holds `strokes`.
+fn devices(n: u128, strokes: Vec<Stroke>) -> (Vec<Replica>, BlockId) {
+  let mut all: Vec<_> = (1..=n).map(|d| replica(device(d))).collect();
+  let (section, page, block) = (SectionId::new(), PageId::new(), ink_block(strokes));
+  let id = block.id;
+  let ops = vec![
+    create_section(section, "a0", "S"),
+    create_page(page, section, "a0", "P"),
+    Op::CreateBlock {
+      page,
+      pos: "a0".into(),
+      block,
+    },
+  ];
+  let (first, others) = all.split_first_mut().unwrap();
+  first.apply(ops, 1).unwrap();
+  others.iter_mut().for_each(|o| sync(first, o));
+  (all, id)
+}
+
+fn strokes(store: &Replica, block: BlockId) -> Vec<Stroke> {
+  match store.block(block).unwrap().unwrap().block.content {
+    BlockContent::Ink(ink) => ink.strokes,
+    _ => panic!("not ink"),
+  }
+}
+
+fn ids(strokes: &[Stroke]) -> Vec<StrokeId> {
+  strokes.iter().map(|s| s.id).collect()
+}
+
+fn erase(block: BlockId, strokes: &[&Stroke]) -> Op {
+  let ids = strokes.iter().map(|s| s.id).collect();
+  Op::RemoveStrokes { block, ids }
+}
+
+fn revive(block: BlockId, strokes: &[&Stroke], after: Option<&Stroke>) -> Op {
+  Op::AddStrokes {
+    block,
+    strokes: strokes.iter().map(|s| (*s).clone()).collect(),
+    after: Some(after.map(|s| s.id)),
+    revive: true,
+  }
+}
+
+/// Raises the clock of `store`: what it writes next sorts after what others write now.
+fn get_ahead(store: &mut Replica) {
+  let nothing = Op::SetNotebook {
+    name: None,
+    color: None,
+  };
+  store.apply(vec![nothing; 20], 2).unwrap();
+}
+
+/// Everybody gets everything. The strokes that all of them have then, also from a snapshot and by a full replay.
+fn settle(all: &mut [Replica], block: BlockId) -> Vec<StrokeId> {
+  let mut folder = all[0].storage().clone();
+  all.iter().for_each(|s| copy_files(s.storage(), &mut folder));
+  let fresh = Store::open(folder.clone(), device(99)).unwrap();
+  let expected = strokes(&fresh, block);
+  for store in all.iter_mut() {
+    copy_files(&folder, store.storage_mut());
+    store.refresh().unwrap();
+    assert_eq!(strokes(store, block), expected, "live refresh");
+    store.write_snapshot().unwrap();
+    let again = restart(store);
+    assert!(again.cache_warm());
+    assert_eq!(strokes(&again, block), expected, "from a snapshot");
+  }
+  ids(&expected)
+}
+
+/// The report: strokes 1 to 4, this device erases 2 (it followed 1), the other one erases 1, undo here.
+#[test]
+fn a_stroke_whose_neighbour_was_erased_elsewhere_comes_back_to_its_place() {
+  for other_first in [false, true] {
+    // before or after the snapshot is read
+    for restarted in [false, true] {
+      let s: Vec<_> = (0..4).map(|i| stroke(i as f32)).collect();
+      let (mut all, block) = devices(2, s.clone());
+      let [here, there] = &mut all[..] else { panic!() };
+      get_ahead(if other_first { &mut *here } else { &mut *there });
+      here.apply(vec![erase(block, &[&s[1]])], 3).unwrap();
+      there.apply(vec![erase(block, &[&s[0]])], 3).unwrap();
+      sync(there, here);
+      if restarted {
+        here.write_snapshot().unwrap();
+        *here = restart(here);
+        assert!(here.cache_warm());
+      }
+      here.apply(vec![revive(block, &[&s[1]], Some(&s[0]))], 4).unwrap();
+      let what = format!("other first: {other_first}, restarted: {restarted}");
+      assert_eq!(ids(&strokes(here, block)), [s[1].id, s[2].id, s[3].id], "{what}");
+      assert_eq!(settle(&mut all, block), [s[1].id, s[2].id, s[3].id], "{what}");
+      // the neighbour comes back later
+      let [here, there] = &mut all[..] else { panic!() };
+      here.apply(vec![erase(block, &[&s[1]])], 5).unwrap();
+      there.apply(vec![revive(block, &[&s[0]], None)], 5).unwrap();
+      sync(there, here);
+      here.apply(vec![revive(block, &[&s[1]], Some(&s[0]))], 6).unwrap();
+      assert_eq!(settle(&mut all, block), ids(&s), "{what}");
+    }
+  }
+}
+
+#[test]
+fn several_neighbours_gone_and_a_new_stroke_behind_an_erased_one() {
+  let s: Vec<_> = (0..6).map(|i| stroke(i as f32)).collect();
+  let (mut all, block) = devices(1, s.clone());
+  let one = &mut all[0];
+  one.apply(vec![erase(block, &[&s[3], &s[1], &s[2]])], 3).unwrap();
+  let new = stroke(9.0);
+  // behind what was behind stroke 2
+  one.apply(vec![revive(block, &[&new], Some(&s[2]))], 3).unwrap();
+  assert_eq!(ids(&strokes(one, block)), [s[0].id, new.id, s[4].id, s[5].id]);
+  one.apply(vec![erase(block, &[&s[0]])], 3).unwrap();
+  one.apply(vec![revive(block, &[&s[3], &s[1]], Some(&s[2]))], 3).unwrap();
+  let expected = [s[1].id, new.id, s[3].id, s[4].id, s[5].id];
+  assert_eq!(ids(&strokes(one, block)), expected);
+  one.apply(vec![revive(block, &[&s[0], &s[2]], None)], 3).unwrap();
+  let expected = [s[0].id, s[1].id, s[2].id, new.id, s[3].id, s[4].id, s[5].id];
+  assert_eq!(settle(&mut all, block), expected);
+}
+
+struct Rng(u64);
+
+impl Rng {
+  fn below(&mut self, n: usize) -> usize {
+    self.0 ^= self.0 >> 12;
+    self.0 ^= self.0 << 25;
+    self.0 ^= self.0 >> 27;
+    (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n.max(1)
+  }
+
+  fn pick<T: Clone>(&mut self, items: &[T]) -> Option<T> {
+    (!items.is_empty()).then(|| items[self.below(items.len())].clone())
+  }
+}
+
+/// The rule by itself: every stroke the block ever had, in order, and whether it is there.
+#[derive(Default)]
+struct Model {
+  order: Vec<(StrokeId, bool)>,
+  deleted: HashSet<StrokeId>,
+}
+
+impl Model {
+  fn at(&self, id: StrokeId) -> Option<usize> {
+    self.order.iter().position(|s| s.0 == id)
+  }
+
+  /// Before the next stroke that is there.
+  fn end_of_gap(&self, from: usize) -> usize {
+    let next = self.order[from..].iter().position(|s| s.1);
+    next.map_or(self.order.len(), |n| from + n)
+  }
+
+  fn insert(&mut self, id: StrokeId, after: Patch<StrokeId>) {
+    let at = match after {
+      None => self.order.len(),
+      Some(None) => self.end_of_gap(0),
+      Some(Some(a)) => match self.at(a) {
+        None => self.order.len(),
+        Some(i) if self.order[i].1 => self.end_of_gap(i + 1),
+        Some(i) => i + 1,
+      },
+    };
+    self.order.insert(at, (id, true));
+  }
+
+  fn apply(&mut self, op: &Op) {
+    match op {
+      Op::CreateBlock { block, .. } => self.replace(&block.content),
+      Op::UpdateBlock { content: Some(c), .. } => self.replace(c),
+      Op::RemoveStrokes { ids, .. } => {
+        for id in ids {
+          self.deleted.insert(*id);
+          if let Some(i) = self.at(*id) {
+            self.order[i].1 = false;
+          }
+        }
+      }
+      Op::AddStrokes {
+        strokes, after, revive, ..
+      } => {
+        let mut last = None;
+        for s in strokes {
+          if *revive {
+            self.deleted.remove(&s.id);
+          } else if self.deleted.contains(&s.id) {
+            continue;
+          }
+          match self.at(s.id) {
+            Some(i) if self.order[i].1 => continue,
+            Some(i) => self.order[i].1 = true,
+            None => self.insert(s.id, last.map_or(*after, |l| Some(Some(l)))),
+          }
+          last = Some(s.id);
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn replace(&mut self, content: &BlockContent) {
+    let BlockContent::Ink(ink) = content else { panic!() };
+    let old = std::mem::take(&mut self.order);
+    let there = |id: &StrokeId| ink.strokes.iter().any(|s| s.id == *id);
+    // each one that is missing stays behind the one before it
+    let mut last = None;
+    let mut behind = Vec::new();
+    for (id, _) in old {
+      if there(&id) {
+        last = Some(id);
+      } else {
+        behind.push((last, id));
+      }
+    }
+    for place in std::iter::once(None).chain(ink.strokes.iter().map(|s| Some(s.id))) {
+      self.order.extend(place.map(|id| (id, true)));
+      let gone = behind.iter().filter(|(p, _)| *p == place);
+      self.order.extend(gone.map(|(_, id)| (*id, false)));
+    }
+  }
+}
+
+/// All operations of a folder in the common order.
+fn model_of(folder: &MemoryStorage) -> Model {
+  let mut ops = Vec::new();
+  for (path, data) in folder.files().iter().filter(|(p, _)| p.starts_with("log/")) {
+    let device: Uuid = path.split('/').nth(1).unwrap().parse().unwrap();
+    for e in parse_segment(data, 1).ops {
+      ops.push(((e.clock, device, e.seq), e.op));
+    }
+  }
+  ops.sort_by_key(|(key, _)| *key);
+  let mut model = Model::default();
+  ops.iter().for_each(|(_, op)| model.apply(op));
+  model
+}
+
+fn assert_model(store: &Replica, block: BlockId, what: &str) {
+  let model = model_of(store.storage());
+  let list = strokes(store, block);
+  let there: Vec<_> = model.order.iter().filter(|s| s.1).map(|s| s.0).collect();
+  assert_eq!(ids(&list), there, "{what}");
+  let every: Vec<_> = model.order.iter().map(|s| s.0).collect();
+  let page = store.read_page(store.block(block).unwrap().unwrap().page).unwrap();
+  let order = page.unwrap().erased(block).map(|e| e.order_with(&list));
+  assert_eq!(order.unwrap_or(ids(&list)), every, "{what}, with the erased ones");
+}
+
+fn random_history(seed: u64) {
+  let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+  // with and without a lookup table
+  let first = [3, 20, 60][rng.below(3)];
+  let mut known: Vec<Stroke> = (0..first).map(|i| stroke(i as f32)).collect();
+  let (mut all, block) = devices(3, known.clone());
+  // what each device erased, with the neighbours, as an undo history
+  let mut undo: Vec<Vec<(Vec<Stroke>, Option<StrokeId>)>> = vec![Vec::new(); 3];
+  for step in 0..90 {
+    let i = rng.below(3);
+    let what = format!("seed {seed}, step {step}");
+    let now = strokes(&all[i], block);
+    let op = match rng.below(20) {
+      0 | 1 => {
+        let from = all[(i + 1 + rng.below(2)) % 3].storage().clone();
+        copy_files(&from, all[i].storage_mut());
+        all[i].refresh().unwrap();
+        None
+      }
+      2 => {
+        all[i].write_snapshot().unwrap();
+        all[i] = restart(&all[i]);
+        all[i].set_page_cache_budget(rng.below(2) * 1_000_000);
+        None
+      }
+      3..=9 if !now.is_empty() => {
+        // some next to each other, or anywhere
+        let n = 1 + rng.below(4);
+        let from = rng.below(now.len());
+        let gone: Vec<Stroke> = match rng.below(2) {
+          0 => now.iter().skip(from).take(n).cloned().collect(),
+          _ => vec![now[from].clone()],
+        };
+        let anchor = from.checked_sub(1).map(|a| now[a].id);
+        let op = erase(block, &gone.iter().collect::<Vec<_>>());
+        undo[i].push((gone, anchor));
+        Some(op)
+      }
+      10..=14 => undo[i].pop().map(|(back, anchor)| Op::AddStrokes {
+        block,
+        strokes: back,
+        after: Some(anchor),
+        revive: true,
+      }),
+      15..=17 => {
+        let after = match rng.below(4) {
+          0 => None,
+          1 => Some(None),
+          _ => Some(rng.pick(&known).map(|s| s.id)),
+        };
+        let mut strokes: Vec<_> = (0..1 + rng.below(3)).map(|_| stroke(step as f32)).collect();
+        known.extend(strokes.iter().cloned());
+        // and some that are there or were
+        for _ in 0..rng.below(3) {
+          strokes.insert(rng.below(strokes.len() + 1), rng.pick(&known).unwrap());
+        }
+        Some(Op::AddStrokes {
+          block,
+          strokes,
+          after,
+          revive: rng.below(3) > 0,
+        })
+      }
+      18 => {
+        let mut content: Vec<_> = known.iter().filter(|_| rng.below(3) > 0).cloned().collect();
+        if rng.below(2) == 0 {
+          content.reverse();
+        }
+        Some(Op::UpdateBlock {
+          id: block,
+          position: None,
+          size: None,
+          anchor: None,
+          pos: None,
+          content: Some(BlockContent::Ink(InkContent { strokes: content })),
+        })
+      }
+      _ => {
+        let old = all[i].block(block).unwrap().unwrap();
+        let mut again = old.block;
+        if let BlockContent::Ink(ink) = &mut again.content {
+          ink.strokes.truncate(rng.below(2) * 10);
+        }
+        Some(Op::CreateBlock {
+          page: old.page,
+          pos: old.pos,
+          block: again,
+        })
+      }
+    };
+    if let Some(op) = op {
+      all[i].apply(vec![op], step).unwrap();
+    }
+    assert_model(&all[i], block, &what);
+  }
+  settle(&mut all, block);
+  for store in &all {
+    assert_model(store, block, &format!("seed {seed}, end"));
+    assert_model(&restart(store), block, &format!("seed {seed}, restarted"));
+  }
+}
+
+/// `OXNOTE_STROKE_ORDER=5000` runs that many.
+#[test]
+fn random_histories_keep_every_stroke_in_its_place() {
+  let rounds = std::env::var("OXNOTE_STROKE_ORDER").map_or(120, |n| n.parse().unwrap());
+  std::thread::scope(|s| {
+    for t in 0..6 {
+      s.spawn(move || (t..rounds).step_by(6).for_each(random_history));
+    }
+  });
+}

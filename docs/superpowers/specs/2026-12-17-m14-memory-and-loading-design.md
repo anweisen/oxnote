@@ -194,8 +194,8 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
     `page_last_write: HashMap<PageId, OrderKey>`), `page_hashes: HashMap<PageId, ContentHash>` (exact SHA-256 of each
     committed non-empty page file, whose first 16 hex chars form `<hash16>`), and `blocks_hash: Option<ContentHash>`
     (naming `blocks.<hash16>.bin`).
-  - **Every page load verifies `ContentHash::of(bytes) == index.page_hashes[&page_id]`** (in addition to the trailing
-    checksum and strict decode). Any missing file, hash mismatch, or parse failure logs a warning and falls back to
+  - **Every page load verifies `ContentHash::of(bytes) == index.page_hashes[&page_id]`** (which covers the
+    trailing checksum, not checked again since M12-6, and besides the strict decode). Any missing file, hash mismatch, or parse failure logs a warning and falls back to
     `replay_all()`, so a corrupt or partial file never silently loses data or panics. `&self` reads cannot rebuild:
     `Store::notebook(&self)` shows such a page without blocks and adds a warning; callers that need the whole notebook
     (CLI, desktop and web load paths) use `Store::materialize(&mut self) -> Result<Notebook, StoreError>`, which

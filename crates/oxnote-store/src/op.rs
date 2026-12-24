@@ -125,8 +125,9 @@ pub enum Op {
   DeleteBlock {
     id: BlockId,
   },
-  /// Strokes whose id is already on the block replace it in place; new ones go after `after` (absent: at the end,
-  /// `null`: at the start, an id not on the block: at the end).
+  /// Strokes whose id is already on the block replace it in place, erased ones come back where they were. New ones go
+  /// after `after` (absent: at the end, `null`: at the start, an erased one: where that was, an id the block never had:
+  /// at the end).
   AddStrokes {
     block: BlockId,
     #[serde(with = "crate::compact::strokes")]
@@ -344,7 +345,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    12,
+    13,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\

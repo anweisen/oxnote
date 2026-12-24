@@ -348,7 +348,7 @@ fn adding_a_known_stroke_id_replaces_it() {
   };
   assert_eq!(ink.strokes[0].points.xy()[0][0], 50.0);
 
-  // re-adding a removed stroke after its old neighbour restores its place; `null` = front, unknown anchor = end
+  // a removed stroke comes back to its place, whatever `after` says; an anchor the block never had = end
   a.apply(
     vec![
       Op::RemoveStrokes {
@@ -361,11 +361,11 @@ fn adding_a_known_stroke_id_replaces_it() {
     4,
   )
   .unwrap();
-  assert_eq!(ink_ids(&a), [s0.id, s2.id, s1.id]);
+  assert_eq!(ink_ids(&a), [s0.id, s1.id, s2.id]);
   let s3 = stroke(3.0);
   a.apply(vec![add(vec![s3.clone()], Some(Some(oxnote_core::StrokeId::new())))], 5)
     .unwrap();
-  assert_eq!(ink_ids(&a), [s0.id, s2.id, s1.id, s3.id]);
+  assert_eq!(ink_ids(&a), [s0.id, s1.id, s2.id, s3.id]);
   exchange(&mut a, &mut b);
   assert_eq!(restart(&a).notebook(), a.notebook());
 }
@@ -414,7 +414,7 @@ fn a_stroke_moved_while_erased_elsewhere_stays_erased() {
   assert_eq!(ink_ids(&a), [s1.id]);
   a.apply(vec![add(&s0, true)], 5).unwrap();
   exchange(&mut a, &mut b);
-  assert_eq!(ink_ids(&b), [s1.id, s0.id]);
+  assert_eq!(ink_ids(&b), [s0.id, s1.id]);
   assert_eq!(restart(&b).notebook(), b.notebook());
 }
 

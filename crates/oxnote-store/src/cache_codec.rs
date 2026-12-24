@@ -16,12 +16,15 @@
 )]
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use oxnote_core::hash::Sha256;
 use oxnote_core::ink::packed;
 use oxnote_core::{BlockContent, BlockId, Color, ContentHash, InkContent, InkTool, PageId, Point, Stroke, StrokeId};
 use uuid::Uuid;
 
-use crate::conflict::PageConflicts;
+use crate::conflict::{IdMap, PageConflicts};
+use crate::erased::Erased;
 use crate::state::{BlockState, PageData};
 use crate::text::{SavedTextDocs, TextDocs};
 
@@ -93,10 +96,17 @@ impl Writer {
     Ok(())
   }
 
-  fn finish(mut self) -> Vec<u8> {
-    let hash = ContentHash::of(&self.0);
-    self.0.extend_from_slice(&hash.0);
-    self.0
+  fn finish(self) -> Vec<u8> {
+    self.finish_hashed().0
+  }
+
+  /// With the hash of the whole file.
+  fn finish_hashed(mut self) -> (Vec<u8>, ContentHash) {
+    let mut hash = Sha256::default();
+    let own = hash.finish(&self.0);
+    self.0.extend_from_slice(&own);
+    let all = ContentHash(hash.finish(&self.0));
+    (self.0, all)
   }
 }
 
@@ -108,8 +118,17 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
   /// Checks magic, format and checksum; reads the payload after the header.
   fn open(bytes: &'a [u8], magic: &[u8; 4], what: &'static str) -> Result<Self, CodecError> {
+    let r = Self::open_known(bytes, magic, what)?;
+    if ContentHash::of(r.data).0 != bytes.get(r.data.len()..).unwrap_or_default() {
+      return Err(CodecError::Checksum);
+    }
+    Ok(r)
+  }
+
+  /// [`Reader::open`] of a file whose own hash was compared already.
+  fn open_known(bytes: &'a [u8], magic: &[u8; 4], what: &'static str) -> Result<Self, CodecError> {
     let split = bytes.len().checked_sub(HASH_LEN).ok_or(CodecError::Truncated)?;
-    let (payload, tail) = bytes.split_at(split);
+    let (payload, _) = bytes.split_at(split);
     if payload.get(..4) != Some(&magic[..]) {
       return Err(CodecError::Magic(what));
     }
@@ -117,9 +136,6 @@ impl<'a> Reader<'a> {
     let format = r.u32()?;
     if format != crate::store::SNAPSHOT_FORMAT {
       return Err(CodecError::Format(format));
-    }
-    if ContentHash::of(payload).0 != tail {
-      return Err(CodecError::Checksum);
     }
     Ok(r)
   }
@@ -212,8 +228,54 @@ fn tool_of(b: u8) -> Result<InkTool, CodecError> {
   }
 }
 
-/// A page file (also the form of a staged page).
-pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<Vec<u8>, CodecError> {
+/// The runs of erased strokes. Each starts with twice the number of strokes before it, plus one and a length if it is of
+/// more than one.
+fn encode_erased(w: &mut Writer, erased: Option<&Erased>, strokes: &[Stroke]) {
+  let Some(erased) = erased else {
+    w.len(0);
+    return w.len(0);
+  };
+  w.len(erased.len());
+  w.len(erased.runs());
+  let places = std::iter::once(None).chain(strokes.iter().map(|s| Some(s.id)));
+  for (i, place) in places.enumerate() {
+    let (len, run) = erased.run(place);
+    match len {
+      0 => continue,
+      1 => w.len(i * 2),
+      _ => {
+        w.len(i * 2 + 1);
+        w.len(len);
+      }
+    }
+    run.for_each(|id| w.id(id.0));
+  }
+}
+
+fn decode_erased(r: &mut Reader, strokes: &[Stroke]) -> Result<Erased, CodecError> {
+  let (len, runs) = (r.count(16)?, r.count(16)?);
+  let mut erased = Erased::with_capacity(len, runs);
+  for _ in 0..runs {
+    let head = r.u32()? as usize;
+    let place = match head / 2 {
+      0 => None,
+      i => Some(strokes.get(i - 1).ok_or(CodecError::Truncated)?.id),
+    };
+    if head.is_multiple_of(2) {
+      erased.put_one(place, StrokeId(r.id()?));
+    } else {
+      let run = (0..r.count(16)?).map(|_| r.id().map(StrokeId));
+      erased.put(place, run.collect::<Result<_, _>>()?);
+    }
+  }
+  if erased.len() != len || erased.runs() != runs {
+    return Err(CodecError::Value("erased strokes".into()));
+  }
+  Ok(erased)
+}
+
+/// A page file (also the form of a staged page) and its hash.
+pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, ContentHash), CodecError> {
   let mut w = Writer::new(PAGE_MAGIC);
   w.id(id.0);
   let mut blocks: Vec<_> = data.blocks.iter().collect();
@@ -239,6 +301,7 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<Vec<u8>, CodecE
           w.u8(u8::from(s.fit_to_curve));
           w.bytes(&packed::encode_raw(&s.points));
         }
+        encode_erased(&mut w, data.erased(*bid).map(Arc::as_ref), &ink.strokes);
       }
       _ => {
         w.u8(KIND_JSON);
@@ -248,14 +311,16 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<Vec<u8>, CodecE
   }
   w.json(&data.texts.to_saved())?;
   w.json(&data.conflicts)?;
-  Ok(w.finish())
+  Ok(w.finish_hashed())
 }
 
+/// A page file whose hash was compared already.
 pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError> {
-  let mut r = Reader::open(bytes, PAGE_MAGIC, "page")?;
+  let mut r = Reader::open_known(bytes, PAGE_MAGIC, "page")?;
   let page = PageId(r.id()?);
   let n = r.count(16)?;
   let mut blocks = HashMap::with_capacity(n);
+  let mut erased = IdMap::default();
   for _ in 0..n {
     let id = BlockId(r.id()?);
     let on: [u8; 16] = r
@@ -300,6 +365,10 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
             points,
           });
         }
+        let gone = decode_erased(&mut r, &strokes)?;
+        if !gone.is_empty() {
+          erased.insert(id, Arc::new(gone));
+        }
         oxnote_core::Block {
           id,
           position,
@@ -326,7 +395,7 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
   r.end()?;
   Ok((
     page,
-    PageData::from_parts(blocks, TextDocs::from_saved(texts), conflicts),
+    PageData::from_parts(blocks, erased, TextDocs::from_saved(texts), conflicts),
   ))
 }
 
@@ -476,7 +545,7 @@ pub fn fuzz_cache_payload(payload: &[u8]) {
   }
   if let Ok((id, page)) = decode_page(&file(PAGE_MAGIC)) {
     // Block order and JSON spelling can change on write. Compare the decoded page instead.
-    let back = encode_page(id, &page).and_then(|bytes| decode_page(&bytes));
+    let back = encode_page(id, &page).and_then(|(bytes, _)| decode_page(&bytes));
     assert!(back.is_ok_and(|(other, data)| {
       other == id
         && data.order() == page.order()
@@ -508,6 +577,9 @@ mod tests {
         }],
       }),
     };
+    let (id, BlockContent::Ink(InkContent { strokes })) = (ink.id, ink.content.clone()) else {
+      unreachable!()
+    };
     let text = Block::new(
       Point::new(9.0, 9.0),
       BlockContent::Text(oxnote_core::TextContent::default()),
@@ -526,26 +598,39 @@ mod tests {
         )
       })
       .collect();
-    PageData::from_parts(blocks, TextDocs::default(), PageConflicts::default())
+    let mut erased = Erased::default();
+    erased.put(None, [StrokeId::new(), StrokeId::new()].into());
+    erased.put_one(Some(strokes[0].id), StrokeId::new());
+    let erased = IdMap::from_iter([(id, Arc::new(erased))]);
+    PageData::from_parts(blocks, erased, TextDocs::default(), PageConflicts::default())
   }
 
   #[test]
   fn page_round_trips_and_rejects_damage() {
     let page = PageId::new();
     let data = page_data(page);
-    let bytes = encode_page(page, &data).unwrap();
-    assert_eq!(bytes, encode_page(page, &data).unwrap(), "deterministic");
+    let (bytes, hash) = encode_page(page, &data).unwrap();
+    assert_eq!(hash, ContentHash::of(&bytes));
+    assert_eq!(bytes, encode_page(page, &data).unwrap().0, "deterministic");
     let (id, back) = decode_page(&bytes).unwrap();
     assert_eq!(id, page);
     assert_eq!(back.blocks, data.blocks);
     assert_eq!(back.counts(), data.counts());
+    for (id, b) in &data.blocks {
+      if let BlockContent::Ink(ink) = &b.block.content {
+        let order = |page: &PageData| page.erased(*id).unwrap().order_with(&ink.strokes);
+        assert_eq!(order(&back).len(), 4);
+        assert_eq!(order(&back), order(&data));
+      }
+    }
     for cut in 0..bytes.len() {
       assert!(decode_page(&bytes[..cut]).is_err(), "cut at {cut}");
     }
     for i in 0..bytes.len() {
       let mut bad = bytes.clone();
       bad[i] ^= 0x10;
-      assert!(decode_page(&bad).is_err(), "flip at {i}");
+      assert_ne!(ContentHash::of(&bad), hash, "flip at {i}");
+      let _ = decode_page(&bad);
     }
   }
 

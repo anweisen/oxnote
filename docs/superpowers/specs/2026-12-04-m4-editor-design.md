@@ -107,7 +107,9 @@ reports.
 - Moving strokes uses `add_strokes` with the same ids (replace in place, one op, ids and z-order kept) instead of
   remove + add; undoing an erase puts strokes back with `add_strokes.after` at their old place and `revive: true`
   (removed strokes are tombstoned, so a concurrent move on another device cannot bring an erased stroke back). Removal steps anchor
-  each stroke to its nearest neighbour that stays, so restoring in reverse order rebuilds the old order.
+  each stroke to its nearest neighbour that stays. Since M12-6 the store knows the place of an erased stroke, and the
+  anchor only matters in a layer made again under a new id: the editor keeps the stroke order of a deleted layer and
+  names the nearest earlier stroke that the new one has or had.
 - The ink layer is one block at (0, 0) on top of the page, created in the first stroke's undo step (undoing that
   stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step;
   a stroke snapped to a shape by holding still is two, the first undo gives the drawn ink back (M18-1).

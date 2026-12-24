@@ -173,7 +173,14 @@ comparing 40 builds (incl. 4-byte UTF-8 and adjacent same-style runs), and a for
 
 ### M12-6 Undo draws a stroke on top after another device erased its neighbour
 
-Status: open (from the second re-review of M19-2, 2026-12-23; older than M12).
+Status: implemented (2026-12-24; from the second re-review of M19-2, older than M12). An erased stroke keeps its place in
+its ink block and comes back there; rule and storage: [store design](../specs/2026-12-04-m2-store-design.md) (conflict
+rules). No change to the log or the folder format, snapshot format 13. Tests: `oxnote-store/tests/stroke_order.rs` (the
+reproduction, and random histories of three devices against a plain list of all strokes, 1,500 seeds), the chaos test of
+`undo_perf` with the stroke order of every history (300 seeds). Against the version before, at 800 and 20,000 strokes:
+single steps and replay take the same time (within 0.1 µs a step), steps with many strokes up to 11 % less, writing and
+loading a snapshot 23 to 34 % less (a page file is hashed once instead of twice). Memory: 3.6 % more for a page with
+2,000 erased strokes beside 20,000, 27 % with 20,000.
 
 Problem: an erased stroke comes back behind the stroke it followed. If another device has erased that one meanwhile, it
 goes to the end of its ink layer instead, on top of strokes that were drawn over it (`apply_stroke_ops` and its callers

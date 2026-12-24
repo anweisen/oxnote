@@ -15,6 +15,7 @@
 mod cache_codec;
 mod compact;
 mod conflict;
+pub mod erased;
 mod import;
 mod installation;
 pub mod key;

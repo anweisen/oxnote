@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
@@ -35,7 +35,7 @@ pub(crate) const KEPT: usize = 200;
 
 /// Hashes ids, which are random already: each operation looks up several, and the standard hash was most of their time.
 #[derive(Clone, Copy, Default)]
-struct IdHasher(u64);
+pub struct IdHasher(u64);
 
 impl Hasher for IdHasher {
   fn write(&mut self, bytes: &[u8]) {
@@ -60,7 +60,8 @@ impl Hasher for IdHasher {
   }
 }
 
-type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub(crate) type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub(crate) type IdSet<K> = HashSet<K, BuildHasherDefault<IdHasher>>;
 
 /// Levels looked at above an item: more than groups can show.
 const MAX_LEVELS: usize = 80;

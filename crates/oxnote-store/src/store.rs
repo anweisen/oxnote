@@ -36,8 +36,9 @@ pub const FOLDER_FORMAT: u32 = 4;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
-/// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10).
-pub const SNAPSHOT_FORMAT: u32 = 12;
+/// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 13: where erased
+/// strokes were, M12-6).
+pub const SNAPSHOT_FORMAT: u32 = 13;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -1001,6 +1002,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// A stroke of a block on a loaded page and the id of the stroke before it.
   pub fn stroke_of(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &oxnote_core::Stroke)> {
     self.state.stroke_of(block, id)
+  }
+
+  /// The erased strokes of an ink block on a loaded page, if it has any.
+  pub fn erased(&self, block: BlockId) -> Option<&std::sync::Arc<crate::erased::Erased>> {
+    self.state.erased(block)
   }
 
   /// Builds the stroke lookup table for `block` if it is loaded and large enough to benefit.
@@ -2025,8 +2031,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         Some(data) => {
           let written = cache_codec::encode_page(id, data)
             .map_err(|e| e.to_string())
-            .and_then(|bytes| {
-              let hash = ContentHash::of(&bytes);
+            .and_then(|(bytes, hash)| {
               let cache = self.cache.as_mut().ok_or("no cache")?;
               cache.replace(&path, &bytes).map_err(|e| e.to_string())?;
               Ok(hash)
@@ -2110,8 +2115,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       if data.is_empty() {
         continue;
       }
-      let bytes = cache_codec::encode_page(*id, data).map_err(|e| StoreError::Cache(e.to_string()))?;
-      let hash = ContentHash::of(&bytes);
+      let (bytes, hash) = cache_codec::encode_page(*id, data).map_err(|e| StoreError::Cache(e.to_string()))?;
       if foreign || self.pages.hashes.get(id) != Some(&hash) {
         self.cache_write(&page_file(&own, *id, &hash), &bytes)?;
       }

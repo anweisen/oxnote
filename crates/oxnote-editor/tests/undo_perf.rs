@@ -1368,7 +1368,6 @@ struct ChaosCounts {
   swaps: usize,
   text_moves: usize,
   partial: usize,
-  ordered: usize,
 }
 
 fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
@@ -1565,31 +1564,21 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
   }
   let total = truth.len() - 1;
   assert_eq!((ed.undo_len(), ed.redo_len()), (total, 0), "seed {seed}");
-  // A stroke that comes back behind a neighbour that is gone lands elsewhere among its strokes, in single steps too:
-  // such a history is compared without the order of strokes.
-  let mut ordered = true;
   for undo in [true, false] {
     while if undo { ed.undo() } else { ed.redo() }.unwrap() {
-      ordered &= shape(&ed.page().unwrap()) == truth[ed.undo_len()];
+      let at = ed.undo_len();
+      same_blocks(
+        &shape(&ed.page().unwrap()),
+        &truth[at],
+        &format!("seed {seed}: step {at} (undo {undo})"),
+      );
     }
   }
-  counts.ordered += usize::from(ordered);
-  let sorted = |mut blocks: Vec<Block>| {
-    for b in &mut blocks {
-      if let BlockContent::Ink(ink) = &mut b.content
-        && !ordered
-      {
-        ink.strokes.sort_by_key(|s| s.id);
-      }
-    }
-    blocks
-  };
-  let truth: Vec<Vec<Block>> = truth.into_iter().map(sorted).collect();
   apply_delta_to_canvas_map(&mut ed, &mut canvas);
   let in_history = |ed: &Editor<CountingStorage>, what: &str| {
     assert_eq!(ed.undo_len() + ed.redo_len(), total, "seed {seed} {what}: lost steps");
     same_blocks(
-      &sorted(shape(&ed.page().unwrap())),
+      &shape(&ed.page().unwrap()),
       &truth[ed.undo_len()],
       &format!("seed {seed} {what}: page after step {}", ed.undo_len()),
     );
@@ -1720,7 +1709,7 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
       assert!(!if undo { ed.can_undo() } else { ed.can_redo() }, "seed {seed} {what}");
       let end = &truth[if undo { 0 } else { total }];
       same_blocks(
-        &sorted(shape(&ed.page().unwrap())),
+        &shape(&ed.page().unwrap()),
         end,
         &format!("seed {seed} {what}: end of the history (undo {undo})"),
       );
@@ -1739,16 +1728,32 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
 }
 
 fn run_chaos(seeds: std::ops::RangeInclusive<u64>) {
-  let mut counts = ChaosCounts::default();
   let n = *seeds.end() as usize;
-  seeds.for_each(|seed| run_chaos_seed(seed, &mut counts));
+  let next = AtomicU64::new(*seeds.start());
+  let run = || {
+    let mut counts = ChaosCounts::default();
+    loop {
+      let seed = next.fetch_add(1, Ordering::Relaxed);
+      if !seeds.contains(&seed) {
+        return counts;
+      }
+      run_chaos_seed(seed, &mut counts);
+    }
+  };
+  let all = std::thread::scope(|s| {
+    let threads: Vec<_> = (0..6).map(|_| s.spawn(run)).collect();
+    threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+  });
+  let sum = |f: fn(&ChaosCounts) -> usize| all.iter().map(f).sum();
+  let counts = ChaosCounts {
+    landed: sum(|c| c.landed),
+    split: sum(|c| c.split),
+    swaps: sum(|c| c.swaps),
+    text_moves: sum(|c| c.text_moves),
+    partial: sum(|c| c.partial),
+  };
   assert!(counts.swaps * 4 > n, "{} swaps", counts.swaps);
   assert!(counts.text_moves > n, "{} moves of a text box", counts.text_moves);
-  assert!(
-    counts.ordered * 2 > n,
-    "{} histories with a fixed order",
-    counts.ordered
-  );
   assert!(counts.partial > n, "{} half written bursts", counts.partial);
   assert!(
     counts.landed > n,
@@ -2186,6 +2191,60 @@ fn steps_that_reached_the_log_in_part_are_split() {
           h.check(n, &what);
         }
       }
+    }
+  }
+}
+
+/// Undo makes a deleted layer again as another block, which has never had the strokes erased before.
+#[test]
+fn strokes_come_back_to_their_place_in_a_layer_made_again() {
+  let ids = |ed: &Editor<CountingStorage>| -> Vec<StrokeId> {
+    let blocks = ed.page().unwrap().blocks;
+    let ink = blocks.iter().filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(&ink.strokes),
+      _ => None,
+    });
+    ink.flatten().map(|s| s.id).collect()
+  };
+  for burst in [false, true] {
+    let (mut ed, page, storage, ..) = editor_with_fault(Page::new(""));
+    let mut other = Editor::new(Store::open(storage.clone(), Uuid::from_u128(2)).unwrap());
+    let s: Vec<Stroke> = (0..5).map(make_stroke).collect();
+    for s in &s {
+      ed.add_stroke(s.clone()).unwrap();
+    }
+    let block = ed.page().unwrap().blocks[0].id;
+    let erase = |ed: &mut Editor<CountingStorage>, strokes: &[&Stroke]| {
+      ed.select(strokes.iter().map(|s| Item::Stroke(block, s.id)).collect());
+      ed.delete_selection().unwrap();
+    };
+    erase(&mut ed, &[&s[1]]);
+    erase(&mut ed, &[&s[2]]);
+    other.refresh().unwrap();
+    other.open_page(page).unwrap();
+    erase(&mut other, &[&s[0]]);
+    ed.refresh().unwrap();
+    // the rest, and with it the layer
+    erase(&mut ed, &[&s[3], &s[4]]);
+    if ed.page().unwrap().blocks.iter().any(|b| b.id == block) {
+      ed.select(vec![Item::Block(block)]);
+      ed.delete_selection().unwrap();
+    }
+    assert_eq!(ed.page().unwrap().blocks, []);
+    let steps = ed.undo_len() - 5;
+    let step = |ed: &mut Editor<CountingStorage>, undo: bool| {
+      if burst {
+        let _ = if undo { ed.undo_many(steps) } else { ed.redo_many(steps) }.unwrap();
+      } else {
+        (0..steps).for_each(|_| assert!(if undo { ed.undo() } else { ed.redo() }.unwrap()));
+      }
+    };
+    let expected: Vec<_> = s[1..].iter().map(|s| s.id).collect();
+    for round in 0..3 {
+      step(&mut ed, true);
+      assert_eq!(ids(&ed), expected, "burst: {burst}, round {round}");
+      assert_eq!(reopened(&storage, page).blocks, ed.page().unwrap().blocks);
+      step(&mut ed, false);
     }
   }
 }

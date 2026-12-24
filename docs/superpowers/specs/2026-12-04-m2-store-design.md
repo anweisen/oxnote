@@ -221,8 +221,14 @@ Conflict rules, all following from replay order:
 - An item whose parent is missing or deleted is hidden, not lost: it reappears if the parent appears.
 - `add_strokes` with a stroke id that is already on the block replaces that stroke in place (same list position), so
   undo/redo, moving strokes and re-sent ops never duplicate a stroke (M4, 2026-12-04). New ids go after the stroke
-  named by `after` (absent: at the end; `null`: at the start; an id not on the block: at the end), which lets an undo
-  of an erase put strokes back at their old z-order.
+  named by `after` (absent: at the end; `null`: at the start; an id the block never had: at the end).
+- An erased stroke keeps its place (M12-6, 2026-12-24): one that comes back goes there whatever `after` says, so behind
+  the nearest earlier stroke that is still there, else to the start, and neighbours that come back later are in order
+  too. A new stroke whose `after` is erased goes where that was. The state keeps the ids of the erased strokes of each
+  ink block between the ones that are there (`oxnote-store/src/erased.rs`, about 150 bytes each in memory, 20 in the
+  page file); the log has nothing new, as every device works it out from the same operations. A whole new content
+  counts what it leaves out as erased. A deleted block takes its places along: undo makes it again under another id, and
+  the editor, which remembers the order for its history, names an `after` that the new block has.
 - Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries
   `revive: true`, which only an intentional restore sets (undo of an erase, redo, a new stroke). So a stroke moved
   (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does
@@ -271,7 +277,8 @@ Conflict rules, all following from replay order:
   hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
-  conflict list (M12-2), 12 for entries made in a deleted group (M12-10). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
+  places of erased strokes (M12-6). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

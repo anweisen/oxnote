@@ -9,6 +9,7 @@ use oxnote_core::{
 use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, Tip, WetStroke, lasso_selects,
 };
+use oxnote_store::erased::Erased;
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
 
@@ -205,6 +206,9 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   palm: Vec<PalmStep>,
   palm_redo: Option<Vec<Vec<Change>>>,
   ink_layers: HashMap<PageId, BlockId>,
+  /// The strokes that ink blocks had, the erased ones too, when they were deleted, in order. Undo makes such a block
+  /// again under another id, where the strokes still in the history belong among these.
+  orders: HashMap<BlockId, Arc<[StrokeId]>>,
   cache: Option<PageCache>,
   hits: Option<hits::Hits>,
   gesture: Option<Gesture>,
@@ -266,6 +270,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       palm: Vec::new(),
       palm_redo: None,
       ink_layers: HashMap::new(),
+      orders: HashMap::new(),
       cache: None,
       hits: None,
       gesture: None,
@@ -929,6 +934,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
+  /// The erased strokes of an ink block on a loaded page.
+  fn erased(&self, block: BlockId) -> Arc<Erased> {
+    let erased = match &self.source {
+      Source::Store(s) => s.erased(block),
+      Source::ReadOnly { state, .. } => state.erased(block),
+    };
+    erased.cloned().unwrap_or_default()
+  }
+
   fn ensure_stroke_index(&mut self, block: BlockId) {
     match &mut self.source {
       Source::Store(s) => s.ensure_stroke_index(block),
@@ -993,6 +1007,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     {
       c.remap(map);
     }
+    self.orders.retain(|b, _| !map.contains_key(b));
     for b in self.ink_layers.values_mut() {
       if let Some(n) = map.get(b) {
         *b = *n;

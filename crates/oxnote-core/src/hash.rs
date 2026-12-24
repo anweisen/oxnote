@@ -13,60 +13,89 @@ const K: [u32; 64] = [
 ];
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-  let mut h: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-  ];
+  Sha256::default().finish(data)
+}
 
-  let mut tail = Vec::with_capacity(128);
-  let full = data.len() - data.len() % 64;
-  tail.extend_from_slice(&data[full..]);
-  tail.push(0x80);
-  while tail.len() % 64 != 56 {
-    tail.push(0);
-  }
-  tail.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+/// The hash of data that can still grow: what was hashed stays hashed.
+#[derive(Clone)]
+pub struct Sha256 {
+  h: [u32; 8],
+  /// Bytes that are in `h`.
+  done: usize,
+}
 
-  for block in data[..full].as_chunks::<64>().0.iter().chain(tail.as_chunks::<64>().0) {
-    let mut w = [0u32; 64];
-    for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-      w[i] = u32::from_be_bytes(*word);
-    }
-    for i in 16..64 {
-      let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-      let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-    }
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-    for i in 0..64 {
-      let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-      let ch = (e & f) ^ (!e & g);
-      let t1 = hh
-        .wrapping_add(s1)
-        .wrapping_add(ch)
-        .wrapping_add(K[i])
-        .wrapping_add(w[i]);
-      let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-      let maj = (a & b) ^ (a & c) ^ (b & c);
-      let t2 = s0.wrapping_add(maj);
-      hh = g;
-      g = f;
-      f = e;
-      e = d.wrapping_add(t1);
-      d = c;
-      c = b;
-      b = a;
-      a = t1.wrapping_add(t2);
-    }
-    for (slot, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-      *slot = slot.wrapping_add(v);
+impl Default for Sha256 {
+  fn default() -> Self {
+    Self {
+      h: [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+      ],
+      done: 0,
     }
   }
+}
 
-  let mut out = [0u8; 32];
-  for (i, v) in h.iter().enumerate() {
-    out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+impl Sha256 {
+  /// The hash of `data`, which begins with what earlier calls got.
+  pub fn finish(&mut self, data: &[u8]) -> [u8; 32] {
+    let full = data.len() - data.len() % 64;
+    self.blocks(&data[self.done..full]);
+    self.done = full;
+
+    let mut tail = Vec::with_capacity(128);
+    tail.extend_from_slice(&data[full..]);
+    tail.push(0x80);
+    while tail.len() % 64 != 56 {
+      tail.push(0);
+    }
+    tail.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    let mut end = self.clone();
+    end.blocks(&tail);
+
+    let mut out = [0u8; 32];
+    for (i, v) in end.h.iter().enumerate() {
+      out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
   }
-  out
+
+  fn blocks(&mut self, data: &[u8]) {
+    for block in data.as_chunks::<64>().0 {
+      let mut w = [0u32; 64];
+      for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*word);
+      }
+      for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+      }
+      let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
+      for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ (!e & g);
+        let t1 = hh
+          .wrapping_add(s1)
+          .wrapping_add(ch)
+          .wrapping_add(K[i])
+          .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+      }
+      for (slot, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        *slot = slot.wrapping_add(v);
+      }
+    }
+  }
 }
 
 #[cfg(test)]
@@ -75,6 +104,18 @@ mod tests {
 
   fn hex(b: [u8; 32]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+  }
+
+  #[test]
+  fn data_that_grew_has_the_hash_of_all_of_it() {
+    let data: Vec<u8> = (0..400u32).map(|i| (i * 7) as u8).collect();
+    for first in 0..200 {
+      for more in [0, 1, 32, 64, 199] {
+        let mut hash = Sha256::default();
+        assert_eq!(hash.finish(&data[..first]), sha256(&data[..first]));
+        assert_eq!(hash.finish(&data[..first + more]), sha256(&data[..first + more]));
+      }
+    }
   }
 
   #[test]
