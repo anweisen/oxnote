@@ -37,9 +37,9 @@ pub const FOLDER_FORMAT: u32 = 5;
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
-/// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5, and what the writer of an operation
+/// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5; 16: what the writer of an operation
 /// had not read, M12-11).
-pub const SNAPSHOT_FORMAT: u32 = 15;
+pub const SNAPSHOT_FORMAT: u32 = 16;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -162,14 +162,6 @@ impl SeqSet {
     self.0.iter().map(|r| r.1 - r.0 + 1).sum()
   }
 
-  /// Whether one of `ranges` has something of the set.
-  fn overlaps(&self, ranges: &[(u64, u64)]) -> bool {
-    ranges.iter().any(|(a, b)| {
-      let i = self.0.partition_point(|r| r.1 < *a);
-      self.0.get(i).is_some_and(|r| r.0 <= *b)
-    })
-  }
-
   /// [`SeqSet::gaps`] as [`Envelope::missing`] names them.
   fn missing(&self) -> Vec<(u64, u64)> {
     if matches!(self.0.as_slice(), [] | [(..=1, _)]) {
@@ -272,8 +264,6 @@ enum Pick {
 /// How far [`Store::stream_replay`] came.
 enum Streamed {
   All,
-  /// Everything is applied, but what somebody had not read showed only after that ([`Store::note_gaps`]).
-  LateGaps,
   /// A device's ops are not in order in its files; part of the ops is applied.
   Unsorted,
 }
@@ -1685,6 +1675,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     seg.lines += pending.len();
     seg.hash.update(buf);
     let hash = seg.hash.clone();
+    if let (Some(first), 0) = (pending.first(), seg.seq) {
+      self.conflicts.note_segment(first.key.device, first.key.seq);
+    }
     if let Some(NewOp { key, .. }) = pending.last() {
       seg.seq = key.seq;
       self.next_seq = key.seq + 1;
@@ -2564,23 +2557,17 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   fn replay_logs(&mut self) -> Result<(), StoreError> {
-    let result = loop {
-      self.reset();
-      match self.stream_replay() {
-        Ok(Streamed::All) => break Ok(()),
-        // the next time the gaps are known from the start
-        Ok(Streamed::LateGaps) => {}
-        Ok(Streamed::Unsorted) => {
-          // a device's ops are not in file order: read them all, then sort
-          self.reset();
-          break self.read_new().and_then(|new| {
-            let new = new.unwrap_or_default();
-            self.note_gaps(&new);
-            self.apply_sorted(new, true)
-          });
-        }
-        Err(e) => break Err(e),
+    self.reset();
+    let result = match self.stream_replay() {
+      Ok(Streamed::All) => Ok(()),
+      Ok(Streamed::Unsorted) => {
+        // a device's ops are not in file order: read them all, then sort
+        self.reset();
+        self
+          .read_new()
+          .and_then(|new| self.apply_sorted(new.unwrap_or_default(), true))
       }
+      Err(e) => Err(e),
     };
     self.conflicts.finish(&self.state.meta);
     result.and_then(|()| match self.pages.pinned {
@@ -2607,7 +2594,6 @@ impl<S: Storage, C: Storage> Store<S, C> {
         last: None,
       })
       .collect();
-    let mut late_gaps = false;
     loop {
       for i in 0..streams.len() {
         while let Some(s) = streams.get_mut(i)
@@ -2620,7 +2606,6 @@ impl<S: Storage, C: Storage> Store<S, C> {
             self.read_segment(device, &path, &mut ops);
           }
           let ops = sort_ops(ops);
-          late_gaps |= self.note_gaps(&ops);
           let Some(s) = streams.get_mut(i) else { break };
           if let (Some(first), Some(last)) = (ops.first(), s.last)
             && first.key <= last
@@ -2641,9 +2626,6 @@ impl<S: Storage, C: Storage> Store<S, C> {
       s.last = Some(op.key);
       self.apply_one(op)?;
       self.maybe_spill();
-    }
-    if late_gaps {
-      return Ok(Streamed::LateGaps);
     }
     self.state.read_texts();
     self.note_cut_copies();
@@ -2875,6 +2857,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       )
     }));
     for (seq, clock, time, seen, missing, text, op) in all {
+      if seg.seq == 0 {
+        self.conflicts.note_segment(device, seq);
+      }
       seg.seq = seg.seq.max(seq);
       self.clock = self.clock.max(clock);
       self.note_latest(device, seq, clock, time);
@@ -2894,21 +2879,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Applies newly read ops (sorted): on top of the state if they all sort after it, else by a full replay. A repeat
   /// of an applied op never sorts after it, so it is replayed beside the first one, where it is dropped.
   fn apply_new(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
-    if self.note_gaps(&ops) || ops.iter().any(|o| self.last.is_some_and(|last| o.key <= last)) {
+    if ops.iter().any(|o| self.last.is_some_and(|last| o.key <= last)) {
       return self.replay();
     }
     self.apply_sorted(ops, spill)
-  }
-
-  /// Tells the conflict tracker what the writers of `ops` had not read. True if operations it should have kept apart for
-  /// that are applied already: then only a replay finds what was lost.
-  fn note_gaps(&mut self, ops: &[NewOp]) -> bool {
-    let mut late = false;
-    for (device, ranges) in ops.iter().filter_map(|o| o.seen.as_ref()).flat_map(|s| &s.missing) {
-      let new = self.conflicts.note_gaps(*device, ranges);
-      late |= new && self.applied.get(device).is_some_and(|s| s.overlaps(ranges));
-    }
-    late
   }
 
   /// Applies ops in order. `spill`: pages may move out of memory between ops (not for local edits, whose pages the

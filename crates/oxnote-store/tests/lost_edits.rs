@@ -1126,14 +1126,14 @@ fn chain_of(
   chain
 }
 
-type Group = (Uuid, Option<u64>, Vec<Uuid>);
+type Group = (Uuid, u32, Vec<Uuid>);
 
 struct Write {
   /// What it is lost with.
   item: Uuid,
   key: Key,
-  /// Who has read one operation of this part has read all before it in the part.
-  part: Option<u64>,
+  /// The segment it is in: who has read one operation of it has read all before that in there.
+  part: u32,
   /// Deletes its device had read when it wrote to what they hid.
   knew: Vec<Uuid>,
   /// The text it was typed into, while a block has that.
@@ -1148,7 +1148,7 @@ impl Write {
   }
 }
 
-/// The newest edit of a device, and in what somebody had not read: it stands for those before it.
+/// The newest edit of a device in each segment: it stands for those before it.
 fn newest_of(writes: &[Write], which: impl Fn(&Write) -> bool) -> BTreeMap<Group, Key> {
   let mut newest = BTreeMap::new();
   for w in writes.iter().filter(|w| which(w)) {
@@ -1163,22 +1163,19 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
   let mut ops = Vec::new();
   let mut seen: BTreeMap<(Uuid, u64), (BTreeMap<Uuid, u64>, Missing)> = BTreeMap::new();
   let mut last: BTreeMap<Uuid, (BTreeMap<Uuid, u64>, Missing)> = BTreeMap::new();
-  let mut gaps = Missing::new();
   for (path, data) in folder.files() {
     let Some(name) = path.strip_prefix("log/") else {
       continue;
     };
     let writer = Uuid::parse_str(&name[..36]).unwrap();
+    let segment: u32 = name[37..45].parse().unwrap();
     let last = last.entry(writer).or_default();
     for e in parse_segment(data, 1).ops {
       if let Some(seen) = e.seen {
-        for (device, ranges) in &e.missing {
-          gaps.entry(*device).or_default().extend(ranges);
-        }
         *last = (seen, e.missing);
       }
       seen.insert((writer, e.seq), last.clone());
-      ops.push(((e.clock, writer, e.seq), e.text, e.op));
+      ops.push(((e.clock, writer, e.seq), segment, e.text, e.op));
     }
   }
   ops.sort_by_key(|o| o.0);
@@ -1189,19 +1186,13 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
     early.1 != late.1
       && (seen.get(&early.1).is_none_or(|s| *s < early.2) || missing.any(|(a, b)| (*a..=*b).contains(&early.2)))
   };
-  let part = |key: Key| {
-    let gaps = gaps.get(&key.1)?;
-    let inside = gaps.iter().any(|(a, b)| (*a..=*b).contains(&key.2));
-    let cuts = gaps.iter().flat_map(|(a, b)| [*a, b + 1]).filter(|at| *at <= key.2);
-    inside.then(|| cuts.max()).flatten()
-  };
   let mut parent: BTreeMap<Uuid, Option<Uuid>> = BTreeMap::new();
   let mut deletes: BTreeMap<Uuid, Key> = BTreeMap::new();
   let mut writes: Vec<Write> = Vec::new();
   // the text each block has, and what replaced those before
   let mut current: BTreeMap<Uuid, u64> = BTreeMap::new();
   let mut replaced: BTreeMap<u64, Key> = BTreeMap::new();
-  for (key, text, op) in ops {
+  for (key, part, text, op) in ops {
     let (item, to, delete) = match &op {
       Op::CreateGroup { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
       Op::CreateSection { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
@@ -1237,7 +1228,7 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
     let mut write = Write {
       item,
       key,
-      part: part(key),
+      part,
       knew: knew(&chain),
       typed: None,
       replaced: None,

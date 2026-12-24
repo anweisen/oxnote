@@ -251,20 +251,23 @@ in the gap below it counted as known, and what was deleted or overwritten withou
 report. Now the operation also names the gap (`missing`, next to `seen`, only while there is one). An operation in it is
 unknown to the writer, everything else up to `seen` is known: a file that never comes makes nothing after it unknown.
 
-- **The newest write of a device does not stand for an unread one before it.** Every range that any operation names
-  cuts the operations of that device into parts, and the tracker keeps the newest write of each part. Without gaps there
-  is one part, and nothing more is kept or looked up. Each device still counts once per conflict, with its newest lost
-  edit.
-- **A replay finds what was applied before the gap was known.** That is the case when a store that has read the late
-  operations gets an operation that names them as missing: it replays once for each such range (the device that lacked
-  them replays anyway when they come). Opening without a snapshot learns of the gaps as it reads the segments, and reads
-  the logs twice only if a gap shows in a later segment than a device's first, after the operations in it were applied.
+- **The newest write of a device does not stand for an unread one before it.** What somebody has not read is a whole
+  segment or the end of one: whoever has read an operation has read all before it in that segment. So the tracker keeps
+  the newest write of each device in each segment, from the start, and where segments begin
+  (`ConflictTracker::note_segment`). Each device still counts once per conflict, with its newest lost edit.
+- **Nothing is read again when a gap becomes known.** The first version cut the operations of a device at the gaps that
+  were named, and a store that had read the late operations replayed the whole notebook, on the UI thread, for each new
+  one. The price now is one more entry for each further segment in which a device wrote to the same item. A snapshot
+  names the item once for all its writes, so opening costs the same.
+- **What the newest write still hides.** Within one segment a device can have read an older write and not the newest. If
+  it then moves the block out of a deleted page, both count as left behind. Against an oracle that keeps every write, 7
+  of 40,000 conflicts are not listed for such reasons (13 before segments counted), none is listed wrongly.
 - **At most 16 ranges per device** are named (`MAX_MISSING`). A gap is a late file, of 4 MB if it is full, so more are
   rare. Beyond that the oldest gaps become one range from the first to the last of them. What was read between them
   then counts as unread: a delete or an overwrite of it is reported although nothing was lost, never the other way
   round.
 - **Formats.** An older version ignores the field and reports as before, it loses nothing: the folder format stays 4.
-  Snapshots hold what writers had read and the writes of each part: `SNAPSHOT_FORMAT` 15.
+  Snapshots hold what writers had read and the writes in each segment: `SNAPSHOT_FORMAT` 16.
 
 ## A refresh reads only what is new (M12-13)
 
@@ -314,7 +317,8 @@ Numbers (one machine, local disk, three builds in turns, median of three runs; b
 ## Tests
 
 - Late files: `oxnote-store/tests/late_files.rs` (delete, title and replaced text over an edit that came late, a gap
-  that stays, more gaps than are named, a store that learns of a gap from others). The random histories of
+  that stays, more gaps than are named, a store that learns of a gap from others and reads nothing again, the end of a
+  segment that is late). The random histories of
   `lost_edits.rs` leave files out of a delivery, and their oracle keeps every write; `oxnote-editor/tests/m12_mixed.rs`
   runs everything of M12 on two to four machines at random (`MIXED_SECS` for a long run).
 - One store test per naming style with ops only in the copy: they appear exactly once.

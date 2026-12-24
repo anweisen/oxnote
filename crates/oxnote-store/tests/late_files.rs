@@ -200,6 +200,106 @@ fn a_store_that_read_everything_learns_of_a_gap_from_others() {
   }
 }
 
+/// Naming a gap makes nobody read the notebook again, however much of it is there: only what was written.
+#[test]
+fn learning_of_a_gap_reads_only_the_operation_that_names_it() {
+  let (mut a, mut b, p) = pages(2);
+  for n in 1..=3 {
+    a.apply(vec![title(p[0], &format!("{n}"))], n).unwrap();
+  }
+  let whole = Flaky {
+    inner: a.storage().clone(),
+    ..Flaky::default()
+  };
+  let mut c = Store::<Flaky>::open(whole, device(3)).unwrap();
+  sync_without(&a, &mut b, &[2]);
+  for op in [title(p[1], "by B"), Op::DeletePage { id: p[0] }] {
+    let before: u64 = b.storage().files().values().map(|f| f.len() as u64).sum();
+    b.apply(vec![op], 4).unwrap();
+    let written = b.storage().files().values().map(|f| f.len() as u64).sum::<u64>() - before;
+    copy_files(b.storage(), &mut c.storage_mut().inner);
+    c.storage_mut().read.set(0);
+    c.refresh().unwrap();
+    // versions of files in memory are not known, so the file of B is compared too
+    let of_b = c.storage().inner.files()[&format!("log/{}/00000000.jsonl", device(2))].len() as u64;
+    assert!(
+      written <= of_b && c.storage().read.get() <= of_b,
+      "{:?}",
+      c.storage().read
+    );
+  }
+  assert_eq!(c.sync_status().conflict_count, 1);
+}
+
+/// The end of a segment is late, the next one is there: what was read of the first is known, whatever came after it.
+#[test]
+fn only_the_part_of_a_segment_that_was_not_read_is_unknown() {
+  for (second_page, lost) in [(0, 1), (1, 0)] {
+    let (mut a, mut b, p) = pages(2);
+    a.set_segment_limit(u64::MAX);
+    a.apply(vec![title(p[0], "1")], 1).unwrap();
+    let start = a.storage().files()[&file(0)].len();
+    a.apply(vec![title(p[second_page], "2")], 2).unwrap();
+    a.set_segment_limit(1);
+    a.apply(vec![title(p[0], "3")], 3).unwrap();
+    let mut c = replica(device(3));
+    sync(&a, &mut c);
+    let mut there = a.storage().clone();
+    let half = there.files()[&file(0)][..start].to_vec();
+    there.put(&file(0), half);
+    copy_files(&there, b.storage_mut());
+    b.refresh().unwrap();
+    b.apply(vec![Op::DeletePage { id: p[0] }], 4).unwrap();
+    assert_eq!(missing(&b), [vec![(5, 5)]]);
+    sync(&b, &mut c);
+    assert_eq!(count(&c), lost);
+    assert_eq!(settle(&mut a, &mut b), lost);
+  }
+}
+
+/// Writers of a block come out of a snapshot as they went in: their lost edits are listed in the same order.
+#[test]
+fn a_restart_does_not_change_the_order_of_the_list() {
+  let (mut a, mut b, p) = pages(1);
+  let block = ink_block(vec![stroke(1.0)]);
+  let id = block.id;
+  let create = Op::CreateBlock {
+    page: p[0],
+    pos: "a0".into(),
+    block,
+  };
+  a.apply(vec![create], 1).unwrap();
+  let (mut c, mut d) = (replica(device(3)), replica(device(4)));
+  [&mut b, &mut c, &mut d].into_iter().for_each(|to| sync(&a, to));
+  // the second device wrote before the first
+  let draw = |s: &mut Replica| {
+    let op = Op::AddStrokes {
+      block: id,
+      strokes: vec![stroke(2.0)],
+      after: None,
+      revive: false,
+    };
+    s.apply(vec![op], 2).unwrap();
+  };
+  draw(&mut b);
+  draw(&mut a);
+  draw(&mut a);
+  // so that the delete comes after all, and is no reason to replay
+  for _ in 0..5 {
+    c.apply(vec![title(p[0], "x")], 3).unwrap();
+  }
+  [&a, &b, &c].into_iter().for_each(|from| sync(from, &mut d));
+  d.write_snapshot().unwrap();
+  let mut warm = restart(&d);
+  assert!(warm.cache_warm());
+  c.apply(vec![Op::DeleteBlock { id }], 3).unwrap();
+  sync(&c, &mut warm);
+  let fresh = Store::<MemoryStorage>::open(warm.storage().clone(), device(9)).unwrap();
+  let (got, want) = (warm.sync_status().conflicts, fresh.sync_status().conflicts);
+  assert_eq!(want.len(), 2);
+  assert_eq!(got, want);
+}
+
 /// More gaps than an operation names: the oldest are one range, so too much counts as not read, never too little.
 #[test]
 fn many_gaps_report_every_edit_in_them() {

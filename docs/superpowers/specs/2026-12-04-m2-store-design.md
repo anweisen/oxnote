@@ -306,8 +306,8 @@ Conflict rules, all following from replay order:
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
   places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6), 15 for strokes that moved to
-  another block (M18-5) and for what a writer had not read (M12-11). Format 4 snapshots rebuild from logs. The cache
-  directory layout stays `v4/`. A reader from
+  another block (M18-5) and 16 for what a writer had not read and the newest write in each segment (M12-11). Format 4
+  snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

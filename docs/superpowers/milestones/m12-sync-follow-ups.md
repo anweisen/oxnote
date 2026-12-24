@@ -304,8 +304,9 @@ both orders the notebook shows no section and the status lists one `delete_won` 
 
 Status: implemented (2026-12-24, from the final M12 check), review open. An operation names what its writer had not read
 below `seen` (new optional field `missing`), so only edits in such a gap are reported, also if the file never comes; at
-most 16 ranges per device, beyond that too much is reported, never too little. Snapshot format 15, folder format
-unchanged. Rules: spec, "Edits in files that come late".
+most 16 ranges per device, beyond that too much is reported, never too little. A device that has everything reads
+nothing again when another one names a gap. Snapshot format 16, folder format unchanged. Rules: spec, "Edits in files
+that come late".
 
 Problem: `seen` names the highest seq that was read. If a sync client brings a later segment first, a delete, an
 overwrite or a replaced text made in between counted as made with knowledge of the edits in the missing one: they were

@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::convert::Infallible;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
@@ -90,53 +91,35 @@ impl From<ShortKey> for OrderKey {
   }
 }
 
-/// Every range that some operation names as not read ([`crate::Envelope::missing`]), cut where another one begins or
-/// ends: whoever has read an operation in one of these parts has read all of the part that is not newer. Without gaps
-/// that holds for all operations of a device, and its newest write to an item stands for those before it. With them,
-/// the newest write in each part has to be kept too.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Gaps(BTreeMap<Uuid, BTreeMap<u64, u64>>);
+/// The seq that each segment of a device begins with, without the first. What a device has not read of another
+/// ([`crate::Envelope::missing`]) is whole files that are late, or the end of one: of the operations in one segment it
+/// has read all up to some place. So the newest write to an item in each segment stands for those before it in there,
+/// whatever anybody turns out to have missed, and nothing has to be looked up again when that becomes known.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct Segments(BTreeMap<Uuid, Vec<u64>>);
 
-impl Gaps {
-  /// The part that has `key`, by where it begins.
-  fn part(&self, key: OrderKey) -> Option<u64> {
-    let (start, end) = self.0.get(&key.device)?.range(..=key.seq).next_back()?;
-    (key.seq <= *end).then_some(*start)
-  }
-
+impl Segments {
   /// Whether the newer of two writes of one device stands for both.
   fn together(&self, a: OrderKey, b: OrderKey) -> bool {
-    self.0.is_empty() || self.part(a) == self.part(b)
+    let Some(starts) = self.0.get(&a.device) else {
+      return true;
+    };
+    let of = |k: OrderKey| starts.partition_point(|s| *s <= k.seq);
+    // nearly always both are in the last one
+    starts.last().is_some_and(|s| a.seq.min(b.seq) >= *s) || of(a) == of(b)
   }
 
-  /// Whether that makes other parts.
-  fn add(&mut self, device: Uuid, ranges: &[(u64, u64)]) -> bool {
-    let parts = self.0.entry(device).or_default();
-    let mut new = false;
-    for &(start, end) in ranges.iter().filter(|(start, end)| start <= end) {
-      let after = end.saturating_add(1);
-      for at in [start, after] {
-        let cut = parts.range_mut(..at).next_back().filter(|(_, to)| **to >= at);
-        if let Some(to) = cut.map(|(_, to)| std::mem::replace(to, at - 1)) {
-          parts.insert(at, to);
-          new = true;
-        }
-      }
-      let mut free = start;
-      let inside: Vec<(u64, u64)> = parts.range(start..=end).map(|(a, b)| (*a, *b)).collect();
-      for (a, b) in inside.into_iter().chain([(after, end)]) {
-        if free < a {
-          parts.insert(free, a - 1);
-          new = true;
-        }
-        free = b.saturating_add(1);
+  fn add(&mut self, device: Uuid, start: u64) {
+    if start > 1 {
+      let starts = self.0.entry(device).or_default();
+      if let Err(at) = starts.binary_search(&start) {
+        starts.insert(at, start);
       }
     }
-    new
   }
 }
 
-/// The newest write of each device, sorted by device, and the newest in each part of its [`Gaps`].
+/// The newest write of each device in each of its [`Segments`], sorted.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Vec<ShortKey>", into = "Vec<ShortKey>")]
 struct Writers(Vec<OrderKey>);
@@ -181,21 +164,21 @@ impl Writers {
     out
   }
 
-  fn note(&mut self, key: OrderKey, gaps: &Gaps) {
-    let mut at = self.0.partition_point(|k| k.device < key.device);
-    let of_device = self.0.iter_mut().skip(at).take_while(|k| k.device == key.device);
+  fn note(&mut self, key: OrderKey, segments: &Segments) {
+    let end = self.0.partition_point(|k| k.device <= key.device);
+    // from the last segment back
+    let of_device = self.0.iter_mut().take(end).rev().take_while(|k| k.device == key.device);
     for k in of_device {
-      if gaps.together(*k, key) {
+      if segments.together(*k, key) {
         *k = key.max(*k);
         return;
       }
-      at += 1;
     }
-    self.0.insert(at, key);
+    self.0.insert(end, key);
   }
 
-  fn note_all(&mut self, other: &Self, gaps: &Gaps) {
-    other.0.iter().for_each(|k| self.note(*k, gaps));
+  fn note_all(&mut self, other: &Self, segments: &Segments) {
+    other.0.iter().for_each(|k| self.note(*k, segments));
   }
 
   fn filtered(&self, keep: impl Fn(OrderKey) -> bool) -> Self {
@@ -274,7 +257,7 @@ impl Fields {
   }
 }
 
-/// Of each key the newest write of each device. Nearly all have one writer: those are plain data, which a snapshot
+/// Of each key the [`Writers`]. Nearly all have one writer: those are plain data, which a snapshot
 /// copies at once.
 #[derive(Clone, Debug, PartialEq)]
 struct WriterMap<K: Eq + Hash> {
@@ -305,33 +288,33 @@ impl<K: Copy + Eq + Hash> WriterMap<K> {
     }
   }
 
-  fn note(&mut self, k: K, key: OrderKey, gaps: &Gaps) {
+  fn note(&mut self, k: K, key: OrderKey, segments: &Segments) {
     if !self.more.is_empty()
       && let Some(writers) = self.more.get_mut(&k)
     {
-      return writers.note(key, gaps);
+      return writers.note(key, segments);
     }
     let one = self.one.entry(k).or_insert(key);
-    if one.device == key.device && gaps.together(*one, key) {
+    if one.device == key.device && segments.together(*one, key) {
       *one = key.max(*one);
       return;
     }
     let mut writers = Writers::default();
-    writers.note(*one, gaps);
-    writers.note(key, gaps);
+    writers.note(*one, segments);
+    writers.note(key, segments);
     self.one.remove(&k);
     self.more.insert(k, writers);
   }
 
-  /// One of those that were saved, which may be several of a device.
-  fn load(&mut self, k: K, key: OrderKey) {
-    if let Some(writers) = self.more.get_mut(&k) {
-      writers.0.push(key);
-      writers.0.sort_unstable_by_key(|k| (k.device, *k));
-    } else if let Some(one) = self.one.remove(&k) {
-      self.more.insert(k, vec![one.into(), key.into()].into());
-    } else {
-      self.one.insert(k, key);
+  /// All of `k`, as they were saved.
+  fn load(&mut self, k: K, keys: &[OrderKey]) {
+    match keys {
+      [one] => _ = self.one.insert(k, *one),
+      _ => {
+        let mut keys = keys.to_vec();
+        keys.sort_unstable_by_key(|k| (k.device, *k));
+        self.more.insert(k, Writers(keys));
+      }
     }
   }
 
@@ -395,15 +378,15 @@ impl SharedWrites {
     self.part(page).map_or(&[], |p| p.blocks.get(page))
   }
 
-  fn note_item(&mut self, id: Uuid, key: OrderKey, gaps: &Gaps) {
+  fn note_item(&mut self, id: Uuid, key: OrderKey, segments: &Segments) {
     if let Some(p) = self.part_mut(id) {
-      p.items.note(id, key, gaps);
+      p.items.note(id, key, segments);
     }
   }
 
-  fn note_block(&mut self, page: Uuid, key: OrderKey, gaps: &Gaps) {
+  fn note_block(&mut self, page: Uuid, key: OrderKey, segments: &Segments) {
     if let Some(p) = self.part_mut(page) {
-      p.blocks.note(page, key, gaps);
+      p.blocks.note(page, key, segments);
     }
   }
 
@@ -644,8 +627,8 @@ type Seen = BTreeMap<Uuid, BTreeMap<u64, Frontier>>;
 pub(crate) struct ConflictTracker {
   notebook: Uuid,
   seen: Seen,
-  /// Of all in `seen`, and of those that are still to be applied.
-  gaps: Gaps,
+  /// Of all that was read, also of what is still to be applied.
+  segments: Segments,
   writes: SharedWrites,
   fields: IdMap<Uuid, Fields>,
   deletes: IdMap<Uuid, Deleted>,
@@ -699,10 +682,11 @@ struct SavedHeld {
 #[derive(Default, Serialize, Deserialize)]
 struct SavedTracker<'a> {
   seen: Cow<'a, Seen>,
+  segments: Cow<'a, Segments>,
   devices: Vec<Uuid>,
-  writes: Vec<(Uuid, SavedKey)>,
+  writes: SavedWrites<Uuid, SavedKey>,
   fields: Vec<(Uuid, Field, SavedKey)>,
-  page_writes: Vec<(Uuid, SavedKey)>,
+  page_writes: SavedWrites<Uuid, SavedKey>,
   /// What the item was in, and whether it is a [`Gone::Container`]; without those of [`Gone::Shown`].
   deletes: Vec<(Uuid, SavedKey, Option<Uuid>, bool)>,
   /// Of [`Gone::Shown`], with the index of the device.
@@ -732,6 +716,7 @@ impl Serialize for ConflictTracker {
     };
     let mut saved = SavedTracker {
       seen: Cow::Borrowed(&self.seen),
+      segments: Cow::Borrowed(&self.segments),
       containers: self.containers,
       conflicts: Cow::Borrowed(&self.conflicts),
       count: self.count,
@@ -739,10 +724,8 @@ impl Serialize for ConflictTracker {
       ..SavedTracker::default()
     };
     for part in self.writes.parts() {
-      saved.writes.extend(part.items.iter().map(|(id, k)| (id, save(k))));
-      saved
-        .page_writes
-        .extend(part.blocks.iter().map(|(id, k)| (id, save(k))));
+      saved.writes.extend(save_writes(part.items.iter(), &mut save));
+      saved.page_writes.extend(save_writes(part.blocks.iter(), &mut save));
     }
     for (id, fields) in &self.fields {
       saved.fields.extend(fields.0.iter().map(|(f, k)| (*id, *f, save(*k))));
@@ -784,6 +767,41 @@ impl Serialize for ConflictTracker {
   }
 }
 
+/// Writes in a snapshot: those of one item follow each other, and only the first names it.
+type SavedWrites<K, T> = Vec<(Option<K>, T)>;
+
+fn save_writes<K: Copy + PartialEq, T>(
+  all: impl IntoIterator<Item = (K, OrderKey)>,
+  mut save: impl FnMut(OrderKey) -> T,
+) -> impl Iterator<Item = (Option<K>, T)> {
+  let mut last = None;
+  all.into_iter().map(move |(k, key)| {
+    let same = last.replace(k) == Some(k);
+    ((!same).then_some(k), save(key))
+  })
+}
+
+/// Calls `each` with every item and its writes.
+fn load_writes<K, T, E>(
+  saved: SavedWrites<K, T>,
+  load: impl Fn(T) -> Result<OrderKey, E>,
+  mut each: impl FnMut(K, &[OrderKey]),
+) -> Result<(), E> {
+  let mut saved = saved.into_iter().peekable();
+  let mut keys = Vec::new();
+  while let Some((id, key)) = saved.next() {
+    keys.clear();
+    keys.push(load(key)?);
+    while let Some((_, key)) = saved.next_if(|w| w.0.is_none()) {
+      keys.push(load(key)?);
+    }
+    if let Some(id) = id {
+      each(id, &keys);
+    }
+  }
+  Ok(())
+}
+
 impl TryFrom<SavedTracker<'_>> for ConflictTracker {
   type Error = &'static str;
 
@@ -795,6 +813,7 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
     };
     let mut out = Self {
       seen: saved.seen.into_owned(),
+      segments: saved.segments.into_owned(),
       containers: saved.containers,
       conflicts: saved.conflicts.into_owned(),
       count: saved.count,
@@ -802,20 +821,19 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
       rebuild: true,
       ..Self::default()
     };
-    for (device, ranges) in out.seen.values().flat_map(BTreeMap::values).flat_map(|s| &s.missing) {
-      out.gaps.add(*device, ranges);
-    }
-    for (id, key) in saved.writes {
-      out.writes.note_item(id, load(key)?, &out.gaps);
-    }
+    load_writes(saved.writes, load, |id, keys| {
+      let part = out.writes.part_mut(id);
+      part.into_iter().for_each(|p| p.items.load(id, keys));
+    })?;
     for (id, field, key) in saved.fields {
       out.fields.entry(id).or_default().set(field, load(key)?);
     }
-    for (id, key) in saved.page_writes {
-      out.writes.note_block(id, load(key)?, &out.gaps);
-    }
+    load_writes(saved.page_writes, load, |id, keys| {
+      let part = out.writes.part_mut(id);
+      part.into_iter().for_each(|p| p.blocks.load(id, keys));
+    })?;
     for (id, key) in saved.gone {
-      out.gone.entry(id).or_default().note(load(key)?, &out.gaps);
+      out.gone.entry(id).or_default().note(load(key)?, &out.segments);
     }
     for h in saved.held {
       let held = Held {
@@ -876,7 +894,7 @@ pub(crate) struct PageConflicts {
 #[derive(Serialize, Deserialize)]
 struct SavedPage<'a> {
   #[serde(rename = "w")]
-  writes: Vec<(BlockId, ShortKey)>,
+  writes: SavedWrites<BlockId, ShortKey>,
   #[serde(rename = "c", default, skip_serializing_if = "Vec::is_empty")]
   changes: Vec<(BlockId, Cow<'a, BlockChanges>)>,
 }
@@ -891,7 +909,7 @@ impl Serialize for PageConflicts {
       .map(|(b, c)| (*b, Cow::Borrowed(c.as_ref())))
       .collect();
     changes.sort_unstable_by_key(|c| c.0);
-    let writes = writes.into_iter().map(|(b, k)| (b, k.into())).collect();
+    let writes = save_writes(writes, ShortKey::from).collect();
     SavedPage { writes, changes }.serialize(serializer)
   }
 }
@@ -900,9 +918,8 @@ impl From<SavedPage<'_>> for PageConflicts {
   fn from(saved: SavedPage) -> Self {
     let mut out = Self::default();
     out.writes.one.reserve(saved.writes.len());
-    for (block, key) in saved.writes {
-      out.writes.load(block, key.into());
-    }
+    let load = |k: ShortKey| Ok::<_, Infallible>(k.into());
+    let Ok(()) = load_writes(saved.writes, load, |block, keys| out.writes.load(block, keys));
     let changes = saved.changes.into_iter();
     out.changes = changes.map(|(b, c)| (b, Box::new(c.into_owned()))).collect();
     out
@@ -933,11 +950,11 @@ impl PageConflicts {
   }
 
   /// All writes to `block`, removed with what else is kept for it.
-  fn take(&mut self, block: BlockId, gaps: &Gaps) -> (Writers, Option<Box<BlockChanges>>) {
+  fn take(&mut self, block: BlockId, segments: &Segments) -> (Writers, Option<Box<BlockChanges>>) {
     let mut writes = self.writes.remove(block);
     let changes = self.changes.remove(&block);
     if let Some(changes) = &changes {
-      writes.note_all(&changes.typed, gaps);
+      writes.note_all(&changes.typed, segments);
     }
     (writes, changes)
   }
@@ -973,11 +990,10 @@ impl ConflictTracker {
     KEPT
   }
 
-  /// Forget everything but the gaps (before a full replay): knowing more of them than are left changes no report.
+  /// Forget everything (before a full replay).
   pub(crate) fn reset(&mut self) {
     *self = Self {
       rebuild: true,
-      gaps: std::mem::take(&mut self.gaps),
       ..Self::new(self.notebook)
     };
   }
@@ -988,6 +1004,7 @@ impl ConflictTracker {
     Self {
       notebook: self.notebook,
       seen: self.seen.clone(),
+      segments: self.segments.clone(),
       writes: self.writes.clone(),
       fields: self.fields.clone(),
       deletes: self.deletes.clone(),
@@ -1128,10 +1145,9 @@ impl ConflictTracker {
     }
   }
 
-  /// Some operation was written without having read `ranges` of `device`. True if writes in them have to be kept that
-  /// were not until now.
-  pub(crate) fn note_gaps(&mut self, device: Uuid, ranges: &[(u64, u64)]) -> bool {
-    self.gaps.add(device, ranges)
+  /// A segment of `device` begins with its operation `seq`. Called before that is applied.
+  pub(crate) fn note_segment(&mut self, device: Uuid, seq: u64) {
+    self.segments.add(device, seq);
   }
 
   /// What `device` had read when it last wrote that down (with the highest seq).
@@ -1294,12 +1310,12 @@ impl ConflictTracker {
     };
     self.deletes.entry(id.0).or_insert(deleted);
     let Some(page) = page else { return };
-    let (writes, _) = state.conflicts_mut(page).take(id, &self.gaps);
+    let (writes, _) = state.conflicts_mut(page).take(id, &self.segments);
     let mut unknown = writes.filtered(|w| self.is_lost(w, key));
     let held = self.take_held(page, |h| h.block == Some(id) && h.replaced.is_none());
     if !hidden {
       let held = held.iter().map(|h| h.write).filter(|w| self.is_lost(*w, key));
-      held.for_each(|w| unknown.note(w, &self.gaps));
+      held.for_each(|w| unknown.note(w, &self.segments));
       for w in unknown.newest().into_iter().rev() {
         self.block_lost(id.0, key, w);
       }
@@ -1338,12 +1354,12 @@ impl ConflictTracker {
   /// `key` makes `block` again on another page: what is kept for it goes along, wherever that page is. Out of a page
   /// that is gone it comes without the edits its writer did not know.
   fn move_block(&mut self, key: OrderKey, id: BlockId, old: &Place, page: PageId, state: &mut State) {
-    let (writes, changes) = state.conflicts_mut(old.page).take(id, &self.gaps);
+    let (writes, changes) = state.conflicts_mut(old.page).take(id, &self.segments);
     let hidden = !old.deletes.is_empty();
     let stays = |t: &Self, w| hidden && t.unknown(w, key);
     let left = writes.filtered(|w| stays(self, w));
     if !left.is_empty() {
-      self.gone.entry(old.page.0).or_default().note_all(&left, &self.gaps);
+      self.gone.entry(old.page.0).or_default().note_all(&left, &self.segments);
     }
     self.left(old.page, &writes, state);
     for h in self.take_held(old.page, |h| h.block == Some(id) && h.replaced.is_none()) {
@@ -1354,8 +1370,8 @@ impl ConflictTracker {
     }
     let to = state.conflicts_mut(page);
     for w in writes.filtered(|w| !stays(self, w)).all() {
-      to.writes.note(id, *w, &self.gaps);
-      self.writes.note_block(page.0, *w, &self.gaps);
+      to.writes.note(id, *w, &self.segments);
+      self.writes.note_block(page.0, *w, &self.segments);
     }
     if let Some(changes) = changes {
       to.changes.insert(id, changes);
@@ -1383,8 +1399,8 @@ impl ConflictTracker {
     let held = held.filter(|h| h.typed && h.block == Some(id)).map(|h| h.write);
     let last = held.chain(changes.typed.last()).max();
     if place.knew.is_empty() {
-      changes.typed.note(key, &self.gaps);
-      self.writes.note_block(place.page.0, key, &self.gaps);
+      changes.typed.note(key, &self.segments);
+      self.writes.note_block(place.page.0, key, &self.segments);
       self.touch_place(&place);
     } else {
       self.hold_block(key, id, &place, true);
@@ -1408,7 +1424,7 @@ impl ConflictTracker {
     let typed = std::mem::take(&mut changes.typed);
     let lost = typed.filtered(|w| self.unknown(w, key));
     for w in typed.filtered(|w| !self.unknown(w, key)).all() {
-      of_page.writes.note(id, *w, &self.gaps);
+      of_page.writes.note(id, *w, &self.segments);
     }
     if !lost.is_empty() {
       self.left(place.page, &lost, state);
@@ -1585,7 +1601,7 @@ impl ConflictTracker {
     }
     let knew = self.knew(key, &deletes);
     if knew.is_empty() {
-      self.writes.note_item(item, key, &self.gaps);
+      self.writes.note_item(item, key, &self.segments);
     } else {
       let held = Held {
         write: key,
@@ -1615,7 +1631,7 @@ impl ConflictTracker {
     }
     let knew = self.knew(key, &self.deletes_of(Some(item), meta));
     if knew.is_empty() {
-      self.gone.entry(item).or_default().note(key, &self.gaps);
+      self.gone.entry(item).or_default().note(key, &self.segments);
     } else if !knew.contains(&item) {
       let held = Held {
         write: key,
@@ -1648,8 +1664,8 @@ impl ConflictTracker {
     if !place.knew.is_empty() {
       return self.hold_block(key, id, place, false);
     }
-    state.conflicts_mut(place.page).writes.note(id, key, &self.gaps);
-    self.writes.note_block(place.page.0, key, &self.gaps);
+    state.conflicts_mut(place.page).writes.note(id, key, &self.segments);
+    self.writes.note_block(place.page.0, key, &self.segments);
     self.touch_place(place);
   }
 
@@ -1667,11 +1683,11 @@ impl ConflictTracker {
 
   /// Keeps the newest of those that differ in nothing else. For replaced typing it matters which deletes came later.
   fn hold(&mut self, item: Uuid, held: Held) {
-    let (last_delete, gaps) = (self.last_delete, &self.gaps);
+    let (last_delete, segments) = (self.last_delete, &self.segments);
     let all = self.held.entry(item).or_default();
     let same = |h: &&mut Held| {
       h.write.device == held.write.device
-        && gaps.together(h.write, held.write)
+        && segments.together(h.write, held.write)
         && (h.block, h.typed, h.replaced) == (held.block, held.typed, held.replaced)
         && h.knew == held.knew
         && h.replaced.is_none_or(|by| Some(by.max(h.write)) > last_delete)
@@ -1731,9 +1747,12 @@ impl ConflictTracker {
     }
     let mut left = Writers::default();
     if let Some(p) = state.pages.get(&page) {
-      p.conflicts.writes.iter().for_each(|(_, w)| left.note(w, &self.gaps));
+      p.conflicts
+        .writes
+        .iter()
+        .for_each(|(_, w)| left.note(w, &self.segments));
       let typed = p.conflicts.changes.values().map(|c| &c.typed);
-      typed.for_each(|t| left.note_all(t, &self.gaps));
+      typed.for_each(|t| left.note_all(t, &self.segments));
     }
     self.writes.put_blocks(page.0, self.unknown_to_delete(page, left));
   }
@@ -1753,7 +1772,7 @@ impl ConflictTracker {
     self.counted.remove(&item);
     let unknown = self.writes.remove_item(item).filtered(|w| self.is_lost(w, key));
     if !unknown.is_empty() {
-      self.gone.entry(item).or_default().note_all(&unknown, &self.gaps);
+      self.gone.entry(item).or_default().note_all(&unknown, &self.segments);
     }
     let deleted = Deleted {
       key,
@@ -2076,7 +2095,7 @@ mod tests {
       (t, State::default())
     };
     let mut both = [new(LIMIT), new(usize::MAX)];
-    // what some operations have not read, though they have read what came after it
+    // what some operations have not read, though they have read what came after it: ends of segments
     let mut gaps: Vec<Vec<(u64, u64)>> = vec![Vec::new(); devices];
     for (d, gaps) in gaps.iter_mut().enumerate() {
       if r.one_in(2) {
@@ -2089,8 +2108,8 @@ mod tests {
         gaps.push((start, at - 1));
       }
       for (t, _) in &mut both {
-        assert!(t.note_gaps(Uuid::from_u128(d as u128 + 1), gaps));
-        assert!(!t.note_gaps(Uuid::from_u128(d as u128 + 1), gaps));
+        let device = Uuid::from_u128(d as u128 + 1);
+        gaps.iter().for_each(|(_, end)| t.note_segment(device, end + 1));
       }
     }
     let mut last = vec![0; devices];
