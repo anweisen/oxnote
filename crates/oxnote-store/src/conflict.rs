@@ -38,6 +38,8 @@ pub(crate) const KEPT: usize = 200;
 thread_local! {
   /// Ids looked up on this thread, for tests on how much work something is.
   pub(crate) static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  /// Times the writers of all blocks of a page were looked through for the newest.
+  static PAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Hashes ids, which are random already: each operation looks up several, and the standard hash was most of their time.
@@ -662,6 +664,8 @@ pub(crate) struct ConflictTracker {
   rebuild: bool,
   /// What the operation being applied can have hidden, shown or lost.
   touched: Vec<Uuid>,
+  /// Shown pages that a block with the newest write left: `writes` has it until [`Self::settle`].
+  unsettled: IdSet<PageId>,
   /// Instead of [`KEPT`].
   #[cfg(test)]
   limit: Option<usize>,
@@ -1004,6 +1008,7 @@ impl ConflictTracker {
   /// A copy to write: without what is worked out when it is read.
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn snapshot(&self) -> Self {
+    debug_assert!(self.unsettled.is_empty());
     Self {
       notebook: self.notebook,
       seen: self.seen.clone(),
@@ -1036,7 +1041,9 @@ impl ConflictTracker {
   }
 
   /// Brings the list up to date, after each batch of operations: reading it is on the way of input.
-  pub(crate) fn finish(&mut self, meta: &MetaState) {
+  pub(crate) fn finish(&mut self, state: &State) {
+    self.settle(state);
+    let meta = &state.meta;
     if self.rebuild {
       self.rebuild = false;
       self.stale = true;
@@ -1181,6 +1188,10 @@ impl ConflictTracker {
   /// touches are loaded.
   pub(crate) fn observe(&mut self, key: OrderKey, seen: Option<&Frontier>, op: &Op, state: &mut State) {
     self.note_seen(key, seen);
+    if !op.changes_a_block() {
+      // it can hide a page, and what a page lost is worked out from its newest writes
+      self.settle(state);
+    }
     let meta = &state.meta;
     let group_of = |id: Uuid| meta.entries.get(&id).map(|e| e.parent);
     let section_of = |id: &PageId| meta.pages.get(id).map(|p| Some(p.section.0));
@@ -1742,12 +1753,34 @@ impl ConflictTracker {
     self.containers && self.deletes.contains_key(&page.0)
   }
 
-  /// `writes` are no longer on `page`: the newest there are others.
+  /// `writes` are no longer on `page`: the newest there are others. Those of a page that is shown are not read before it
+  /// is hidden, so they are looked for once however many blocks leave it.
   fn left(&mut self, page: PageId, writes: &Writers, state: &State) {
     let newest = self.writes.blocks(page.0);
     if !writes.all().iter().any(|k| newest.contains(k)) {
       return;
     }
+    self.unsettled.insert(page);
+    if !self.hidden_by(Some(page.0), &state.meta).is_empty() {
+      self.settle_page(page, state);
+    }
+  }
+
+  /// Looks for the newest writes of the pages that blocks left.
+  fn settle(&mut self, state: &State) {
+    for page in std::mem::take(&mut self.unsettled) {
+      self.unsettled.insert(page);
+      self.settle_page(page, state);
+    }
+  }
+
+  /// [`Self::settle`] for one page, which has to be loaded: also before it moves out of memory.
+  pub(crate) fn settle_page(&mut self, page: PageId, state: &State) {
+    if !self.unsettled.remove(&page) {
+      return;
+    }
+    #[cfg(test)]
+    PAGE_SCANS.set(PAGE_SCANS.get() + 1);
     let mut left = Writers::default();
     if let Some(p) = state.pages.get(&page) {
       p.conflicts
@@ -1813,10 +1846,12 @@ impl ConflictTracker {
 #[cfg(test)]
 mod tests {
   use oxnote_core::{
-    Block, BlockContent, InkContent, Paragraph, Point, SectionGroupId, SectionId, TextContent, TextItem, TextRun,
+    Block, BlockContent, InkContent, NotebookId, Paragraph, Point, SectionGroupId, SectionId, TextContent, TextItem,
+    TextRun,
   };
 
   use super::*;
+  use crate::{MemoryStorage, Store};
 
   fn key(clock: u64, device: u128, seq: u64) -> OrderKey {
     OrderKey {
@@ -1840,7 +1875,7 @@ mod tests {
       t.observe(key(n + 1, d + 1, 1), None, &rename(n), &mut State::default());
       t.observe(key(n + 1, d + 2, 1), None, &rename(n), &mut State::default());
     }
-    t.finish(&MetaState::default());
+    t.finish(&State::default());
     let (kept, _, count) = t.list();
     assert_eq!((kept.len(), count), (KEPT, 250));
     assert_eq!(kept[0].winner, key(250, 500, 1));
@@ -1858,7 +1893,7 @@ mod tests {
       t.observe(key(n, 2, n), None, &rename, &mut State::default());
     }
     t.observe(key(5, 3, 1), None, &rename, &mut State::default());
-    t.finish(&MetaState::default());
+    t.finish(&State::default());
     let (kept, _, count) = t.list();
     assert_eq!(count, 2);
     let pairs: Vec<_> = kept.iter().map(|c| (c.winner, c.loser)).collect();
@@ -1883,6 +1918,50 @@ mod tests {
     assert_eq!(t.last_seen_of(b.device), Some(&read));
   }
 
+  /// Deleting a PDF page deletes the ink blocks on it one by one. Those that one operation moved were all written last,
+  /// and redo deletes the newest first: neither looks through what is left of the page for every block (M19-11).
+  #[test]
+  fn deleting_many_blocks_scans_the_page_once() {
+    let page = PageId::new();
+    for newest_first in [false, true] {
+      let store = Store::create(MemoryStorage::default(), NotebookId::new(), Uuid::from_u128(1));
+      let mut store = store.unwrap();
+      let ink = || Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+      let mut ids = Vec::new();
+      let create = |block: Block| Op::CreateBlock {
+        page,
+        pos: "a0".into(),
+        block,
+      };
+      let kept = ink();
+      let kept_id = kept.id;
+      store.apply(vec![create(kept)], 0).unwrap();
+      for _ in 0..50 {
+        let block = ink();
+        ids.push(block.id);
+        store.apply(vec![create(block)], 0).unwrap();
+      }
+      if newest_first {
+        ids.reverse();
+      } else {
+        let to = ids.iter().map(|id| crate::MovedStrokes {
+          block: *id,
+          strokes: Vec::new(),
+          after: None,
+        });
+        let op = Op::MoveStrokes {
+          from: vec![kept_id],
+          to: to.collect(),
+        };
+        store.apply(vec![op], 0).unwrap();
+      }
+      PAGE_SCANS.set(0);
+      let deletes = ids.iter().map(|id| Op::DeleteBlock { id: *id });
+      store.apply(deletes.collect(), 0).unwrap();
+      assert_eq!(PAGE_SCANS.get(), 1, "newest first: {newest_first}");
+    }
+  }
+
   /// The list is worked out again only by what can change it: reading it is on the way of input.
   #[test]
   fn only_operations_that_lose_or_hide_something_change_the_list() {
@@ -1902,7 +1981,7 @@ mod tests {
       state.apply(op, None);
       t.applied(&state.meta);
       let work = (t.stale, t.rebuild);
-      t.finish(&state.meta);
+      t.finish(&state);
       (work, t.list().2)
     };
     let quiet = (false, false);
@@ -2167,17 +2246,29 @@ mod tests {
         state.apply(op.clone(), text);
         t.applied(&state.meta);
         if finish {
-          t.finish(&state.meta);
+          t.finish(state);
         }
         let mut kept = t.clone();
-        kept.finish(&state.meta);
+        kept.finish(state);
         let mut anew = t.clone();
         anew.rebuild = true;
-        let json = serde_json::to_vec(&t.snapshot()).unwrap();
+        let mut settled = t.clone();
+        settled.settle(state);
+        for page in state
+          .pages
+          .keys()
+          .filter(|p| t.deletes_of(Some(p.0), &state.meta).is_empty())
+        {
+          let mut anew = settled.clone();
+          anew.unsettled.insert(*page);
+          anew.settle_page(*page, state);
+          assert_eq!(settled.writes.blocks(page.0), anew.writes.blocks(page.0), "{what}");
+        }
+        let json = serde_json::to_vec(&settled.snapshot()).unwrap();
         let mut saved: ConflictTracker = serde_json::from_slice(&json).unwrap();
         (saved.notebook, saved.limit) = (t.notebook, t.limit);
         for (name, other) in [("anew", &mut anew), ("saved", &mut saved)] {
-          other.finish(&state.meta);
+          other.finish(state);
           assert_eq!(kept.list(), other.list(), "{name}, {what}");
           let lost = |t: &ConflictTracker| -> Vec<_> {
             let listed = t.lost.listed.values();
@@ -2192,7 +2283,7 @@ mod tests {
       }
       let [short, all] = both.each_ref().map(|(t, state)| {
         let mut t = t.clone();
-        t.finish(&state.meta);
+        t.finish(state);
         t.list()
       });
       assert_eq!((short.1, short.2), (all.1, all.2), "counts, {what}");

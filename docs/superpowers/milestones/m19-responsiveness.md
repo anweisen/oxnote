@@ -440,7 +440,19 @@ Tests: `touches_find_the_same_strokes_while_they_are_made_ready` (random, agains
 
 ### M19-11 Deleting a PDF page with thousands of ink blocks
 
-Status: open (2026-12-24, found in the re-review of M18-5; older than that).
+Status: done (2026-12-24).
+
+- Cause: the conflict tracker keeps the newest write to a page, and looked through the writers of all blocks left on it
+  each time a block with that write went. Strokes moved in one operation are all written last, so every block did that.
+  Redo did it on every page, as it deletes the newest block first, and opening such a log as well. Now the newest write
+  is looked for once, after all deletes (`ConflictTracker::settle`, test `deleting_many_blocks_scans_the_page_once`:
+  50 looks before, 1 now). The list of blocks for the canvas was also searched for each block.
+- Before and after (`--example delete_bench`, ink blocks that were moved and moved back, beside 20,000 other strokes):
+  1,000 blocks: delete 6.4 and 1.4 ms, undo 1.9 and 1.8, redo 5.2 and 0.9, open 38 and 30. 2,000 blocks: 18.5 and
+  2.9 ms, 4.1 and 3.6, 15.0 and 2.0, 70 and 41. 8,000 blocks: 226 and 13 ms, 26 and 15, 173 and 9, 464 and 105.
+  Not moved before, 2,000 blocks: delete 3.2 and 2.7 ms, redo 14.5 and 1.9. Single edits are level.
+- Left: moving the ink and deleting the page redone in one batch still grows faster than the blocks (2,000: 20 ms).
+  Hosts do not get there: a second step joins only if its estimate fits the frame, which is up to about 500 blocks.
 
 Problem: deleting a PDF page takes longer than its ink blocks explain once their strokes were edited: 4.5 ms with 1,000
 blocks and 13 ms with 2,000, against 1.3 and 3 ms when they were not. It runs on the UI thread, once per deletion.

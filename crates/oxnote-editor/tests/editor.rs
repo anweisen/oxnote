@@ -1153,6 +1153,20 @@ fn blocks_are_shown_one_by_one_as_the_page_has_them() {
 }
 
 #[test]
+fn a_block_changed_by_several_edits_is_told_once() {
+  let mut ed = editor();
+  draw(&mut ed, &[(10.0, 10.0), (20.0, 15.0), (30.0, 10.0)]);
+  let layer = ed.page().unwrap().blocks[0].id;
+  ed.take_delta();
+  for dx in [5.0, 7.0] {
+    ed.select(vec![Item::Block(layer)]);
+    ed.move_selection(dx, 0.0).unwrap();
+  }
+  ed.undo_many(2).unwrap();
+  assert_eq!(ed.take_delta().changed_blocks, [layer]);
+}
+
+#[test]
 fn a_box_changed_remotely_is_the_only_block_to_show_again() {
   let (mut a, mut b, block) = two_devices_with_a_box();
   draw(&mut a, &[(0.0, 200.0), (10.0, 200.0)]);

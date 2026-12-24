@@ -206,7 +206,9 @@ at the end: a page can still move out of a deleted section (nothing is lost then
 edits). The tracker works it out again only for what an operation hides, shows or writes while it is hidden; everything
 is worked out after opening, after a deleted section or group, after one that moves into or out of what is deleted or is
 made there, and after an operation with a `seen` whose seq is not after all applied ones of its device (a device id used
-twice). The finished list (200) and the counts are kept, so reading the status copies them and does nothing else. Rules:
+twice). The newest writes to the blocks of a page are looked for once after blocks left it, before an operation that is
+not about blocks, at the end of a batch and before the page moves out of memory (M19-11); at once if the page is hidden.
+The finished list (200) and the counts are kept, so reading the status copies them and does nothing else. Rules:
 
 - An edit is lost to the **first** delete, in the common order, of its item or of anything that is in. It is reported on
   what that delete named, once, however many levels were deleted. What a deleted item was in is remembered as it was

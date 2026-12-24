@@ -2149,6 +2149,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       self.pages.dirty.remove(&id);
     }
+    self.conflicts.settle_page(id, &self.state);
     self.state.remove_page(id);
     self.pages.lru.remove(&id);
     true
@@ -2452,7 +2453,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.segments = head.segments;
     self.latest = head.latest;
     self.conflicts = head.conflicts.with_notebook(self.notebook.0);
-    self.conflicts.finish(&self.state.meta);
+    self.conflicts.finish(&self.state);
     let own = self.own_dir();
     let p = &mut self.pages;
     p.hashes = parts.pages.into_iter().collect();
@@ -2583,7 +2584,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       Err(e) => Err(e),
     };
-    self.conflicts.finish(&self.state.meta);
+    self.conflicts.finish(&self.state);
     self.split = false;
     result.and_then(|()| match self.pages.pinned {
       Some(p) => self.ensure_loaded(p),
@@ -2906,7 +2907,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn apply_sorted(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
     let result = self.apply_each(ops, spill);
     if !self.pages.rebuilding {
-      self.conflicts.finish(&self.state.meta);
+      self.conflicts.finish(&self.state);
     }
     self.state.read_texts();
     result

@@ -1434,3 +1434,33 @@ fn random_histories_report_what_was_lost() {
   let sums = [sum(0), sum(1), sum(2)];
   assert!(sums[0] > 300 && sums[1] > 30 && sums[2] > 50, "{sums:?}");
 }
+
+/// The newest writes of a page are looked for after all of its deletes, and the page can move out of memory in between:
+/// a delete of the page reports the same lost edit (M19-11).
+#[test]
+fn a_page_that_moves_out_of_memory_between_deletes_keeps_its_newest_write() {
+  let (mut all, ids) = devices(2);
+  let blocks: Vec<Block> = (0..700).map(|_| ink_block(Vec::new())).collect();
+  let made: Vec<BlockId> = blocks.iter().map(|b| b.id).collect();
+  let create = blocks.into_iter().map(|b| create_block(ids.p, b));
+  all[0].apply(create.collect(), 1).unwrap();
+  // the newest first, more of them than are applied between two looks at the memory
+  let deletes = made[10..].iter().rev().map(|id| Op::DeleteBlock { id: *id });
+  all[0].apply(deletes.collect(), 1).unwrap();
+  get_ahead_by(&mut all[1], 2000);
+  all[1].apply(vec![Op::DeletePage { id: ids.p }], 2).unwrap();
+
+  let mut folder = all[0].storage().clone();
+  copy_files(all[1].storage(), &mut folder);
+  let expected = conflicts(&Store::open(folder.clone(), device(9)).unwrap());
+  let last_kept = last_seq(&all[0]) - 690 - 690;
+  assert_eq!(
+    short(&expected.0),
+    [(ConflictKind::DeleteWon, ids.p.0, 2, 1, last_kept)]
+  );
+  let mut late = replica(device(9));
+  late.set_page_cache_budget(0);
+  copy_files(&folder, late.storage_mut());
+  late.refresh().unwrap();
+  assert_eq!(conflicts(&late), expected);
+}

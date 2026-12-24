@@ -199,6 +199,31 @@ impl Op {
     }
   }
 
+  /// Whether it concerns the blocks of a page and nothing above them.
+  pub(crate) fn changes_a_block(&self) -> bool {
+    match self {
+      Op::CreateBlock { .. }
+      | Op::UpdateBlock { .. }
+      | Op::DeleteBlock { .. }
+      | Op::TakeStrokeOrder { .. }
+      | Op::AddStrokes { .. }
+      | Op::MoveStrokes { .. }
+      | Op::RemoveStrokes { .. }
+      | Op::TextUpdate { .. } => true,
+      Op::SetNotebook { .. }
+      | Op::CreateGroup { .. }
+      | Op::CreateSection { .. }
+      | Op::UpdateEntry { .. }
+      | Op::DeleteEntry { .. }
+      | Op::CreatePage { .. }
+      | Op::UpdatePage { .. }
+      | Op::SetPageBackground { .. }
+      | Op::DeletePage { .. }
+      | Op::AddAsset { .. }
+      | Op::PutDocument { .. } => false,
+    }
+  }
+
   /// Whether it writes a text as a whole that can merge per character.
   pub(crate) fn writes_text(&self) -> bool {
     let content = match self {
