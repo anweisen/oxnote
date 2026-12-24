@@ -344,7 +344,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    11,
+    12,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\

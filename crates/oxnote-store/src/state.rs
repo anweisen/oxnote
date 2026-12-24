@@ -942,7 +942,8 @@ impl State {
         None => return false,
       }
     }
-    true
+    // the last step may have left the entries: a missing parent is no cycle
+    cur.is_some()
   }
 
   /// Order key of a group, section, page or block on a loaded page.

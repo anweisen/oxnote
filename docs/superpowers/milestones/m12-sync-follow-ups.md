@@ -272,7 +272,10 @@ again.
 
 ### M12-10 A section made in a deleted group can land at the top
 
-Status: open (found while M12-2 was made, 2026-12-24; older than M12).
+Status: implemented (2026-12-24, found while M12-2 was made; older than M12). A missing parent is never a cycle, however
+few entries there are; snapshot format 12, as older snapshots can hold the section at the top. Tests in
+`oxnote-store/tests/lost_edits.rs`: a section and a group made in the only group while that is deleted, in both orders,
+and the random histories (3,000 seeds), in which every entry can be deleted now.
 
 Problem: one device deletes a group, another makes a section in it at the same time. The section is hidden with the group
 as long as the notebook has another group or section. If it has none, the section shows at the top: `State::would_cycle`

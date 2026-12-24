@@ -271,7 +271,7 @@ Conflict rules, all following from replay order:
   hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
-  conflict list (M12-2). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  conflict list (M12-2), 12 for entries made in a deleted group (M12-10). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

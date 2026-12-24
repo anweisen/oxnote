@@ -948,6 +948,43 @@ fn a_section_that_comes_later_into_a_deleted_group_takes_its_pages_along() {
   assert_eq!(conflicts(&live), conflicts(&fresh));
 }
 
+/// Whatever else the notebook has, here nothing.
+#[test]
+fn an_entry_made_in_the_only_group_while_that_is_deleted_is_hidden() {
+  let group = SectionGroupId::new();
+  let create_group = |id, parent| Op::CreateGroup {
+    id,
+    parent,
+    pos: "a0".into(),
+    name: "G".into(),
+  };
+  let made = [
+    Op::CreateSection {
+      id: SectionId::new(),
+      parent: Some(group),
+      pos: "a0".into(),
+      name: "S".into(),
+      color: None,
+    },
+    create_group(SectionGroupId::new(), Some(group)),
+  ];
+  for made in made {
+    for delete_first in [false, true] {
+      let mut all: Vec<_> = (1..=2).map(|d| replica(device(d))).collect();
+      all[0].apply(vec![create_group(group, None)], 1).unwrap();
+      let [deleter, writer] = &mut all[..] else { panic!() };
+      sync(deleter, writer);
+      get_ahead(if delete_first { writer } else { deleter });
+      deleter.apply(vec![delete_entry(group.0)], 2).unwrap();
+      writer.apply(vec![made.clone()], 2).unwrap();
+      let expected = [(ConflictKind::DeleteWon, group.0, 1, 2, last_seq(writer))];
+      let what = format!("{made:?}, delete first: {delete_first}");
+      assert_eq!(short(&settle(&mut all)), expected, "{what}");
+      assert_eq!(all[0].notebook().entries, [], "{what}");
+    }
+  }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -967,8 +1004,7 @@ impl Rng {
   }
 }
 
-/// `kept` is never deleted: without any entry the state takes a create in a deleted group for a cycle.
-fn random_op(rng: &mut Rng, store: &mut Replica, kept: Uuid) -> Option<Op> {
+fn random_op(rng: &mut Rng, store: &mut Replica) -> Option<Op> {
   let meta = store.meta();
   let mut groups = Vec::new();
   let mut sections = Vec::new();
@@ -1013,7 +1049,7 @@ fn random_op(rng: &mut Rng, store: &mut Replica, kept: Uuid) -> Option<Op> {
     },
     2 => update_entry(rng.pick(&entries)?, Some(&name), None, None),
     3 | 4 => update_entry(rng.pick(&entries)?, None, Some(parent), None),
-    5 => delete_entry(rng.pick(&entries).filter(|id| *id != kept)?),
+    5 => delete_entry(rng.pick(&entries)?),
     6 | 7 => create_page(PageId(rng.id()), SectionId(rng.pick(&sections)?), &pos, &name),
     8 => update_page(rng.pick(&pages)?, Some(&name), None, None),
     9 | 10 => update_page(rng.pick(&pages)?, None, Some(SectionId(rng.pick(&sections)?)), None),
@@ -1269,7 +1305,7 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
 fn random_history(seed: u64) -> [usize; 2] {
   let mut total = [0, 0];
   let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-  let (mut all, ids) = devices(3);
+  let (mut all, _) = devices(3);
   all.iter_mut().for_each(|s| s.set_segment_limit(3000));
   for step in 0..120 {
     let i = rng.below(3);
@@ -1286,7 +1322,7 @@ fn random_history(seed: u64) -> [usize; 2] {
         all[i].set_page_cache_budget(rng.below(2) * 1_000_000);
       }
       _ => {
-        if let Some(op) = random_op(&mut rng, &mut all[i], ids.t.0) {
+        if let Some(op) = random_op(&mut rng, &mut all[i]) {
           all[i].apply(vec![op], step).unwrap();
         }
       }
