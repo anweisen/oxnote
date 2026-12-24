@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use oxnote_core::AssetId;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::op::OrderKey;
@@ -72,7 +72,7 @@ pub struct Unreadable {
 }
 
 /// An edit that lost to, or was merged with, a concurrent edit from another device.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Conflict {
   pub kind: ConflictKind,
   pub item: Uuid,
@@ -81,12 +81,14 @@ pub struct Conflict {
   pub loser: OrderKey,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictKind {
   Overwritten,
   DeleteWon,
   TextMerged,
+  /// Typed into a text that the winner replaced as a whole.
+  TextReplaced,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -199,6 +201,7 @@ impl SyncStatus {
         ConflictKind::Overwritten => "edited on two devices, later edit kept",
         ConflictKind::DeleteWon => "edit lost to a delete",
         ConflictKind::TextMerged => "typed on two devices, merged",
+        ConflictKind::TextReplaced => "typing lost to a replaced text",
       };
       let field = c.field.as_ref().map(|f| format!(" {f}")).unwrap_or_default();
       push(
@@ -286,6 +289,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut devices: Vec<DeviceStatus> = devices.into_values().collect();
     devices.sort_by_key(|d| !d.this_device);
 
+    let (conflicts, conflict_count) = self.conflicts.list(&self.state.meta);
     SyncStatus {
       devices,
       missing_assets: self.missing_assets(),
@@ -297,8 +301,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
           error: error.clone(),
         })
         .collect(),
-      conflicts: self.conflicts.conflicts().iter().cloned().collect(),
-      conflict_count: self.conflicts.count(),
+      conflicts,
+      conflict_count,
       warnings: self.warnings(),
       writable: self.writable(),
     }
@@ -360,6 +364,7 @@ mod tests {
         conflict(ConflictKind::Overwritten, Some("title")),
         conflict(ConflictKind::DeleteWon, None),
         conflict(ConflictKind::TextMerged, None),
+        conflict(ConflictKind::TextReplaced, None),
       ],
       conflict_count: 250,
       warnings: Vec::new(),
@@ -373,7 +378,8 @@ mod tests {
         info("edited on two devices, later edit kept on abcdef12 title: device 00000022 over device 00000011"),
         info("edit lost to a delete on abcdef12: device 00000022 over device 00000011"),
         info("typed on two devices, merged on abcdef12: device 00000022 over device 00000011"),
-        info("and 247 earlier"),
+        info("typing lost to a replaced text on abcdef12: device 00000022 over device 00000011"),
+        info("and 246 earlier"),
       ]
     );
     assert_eq!(status.summary(), "in sync (0 devices), 250 merged");

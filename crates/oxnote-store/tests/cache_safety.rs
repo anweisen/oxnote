@@ -967,7 +967,7 @@ fn old_cache_cleanup_does_not_follow_links_to_the_notebook() {
 }
 
 #[test]
-fn loading_a_deleted_page_during_save_keeps_its_conflict_cleanup_dirty() {
+fn loading_a_deleted_page_during_save_leaves_nothing_to_save() {
   let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
   let mut store = Store::create(FsStorage::new(root.join("book")), NOTEBOOK, device(1))
     .unwrap()
@@ -980,7 +980,7 @@ fn loading_a_deleted_page_during_save_keeps_its_conflict_cleanup_dirty() {
   let job = store.prepare_snapshot().unwrap();
   store.pin_page(Some(id)).unwrap();
   store.finish_snapshot(job.write()).unwrap();
-  assert!(store.needs_snapshot());
+  assert!(!store.needs_snapshot());
   drop(store);
   std::fs::remove_dir_all(root).unwrap();
 }

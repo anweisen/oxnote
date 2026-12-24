@@ -76,8 +76,7 @@ fn own_page(store: &mut Reader, title: &str) -> Result<(), StoreError> {
   store.apply(vec![create_page(PageId::new(), S, "b0", title)], 5)
 }
 
-/// How `store` differs from a fresh reader of its folder. Edits it pauses are its own business, and conflicts that a
-/// snapshot covers are not listed.
+/// How `store` differs from a fresh reader of its folder. Edits it pauses are its own business.
 fn difference(store: &Reader) -> Option<String> {
   let fresh = open(store.storage().clone(), store.device());
   let (a, b) = (store.notebook(), fresh.notebook());
@@ -88,7 +87,7 @@ fn difference(store: &Reader) -> Option<String> {
   if a.devices != b.devices {
     return Some(format!("devices\n  {:?}\n  {:?}", a.devices, b.devices));
   }
-  if !store.cache_warm() && (&a.conflicts, a.conflict_count) != (&b.conflicts, b.conflict_count) {
+  if (&a.conflicts, a.conflict_count) != (&b.conflicts, b.conflict_count) {
     return Some(format!("conflicts\n  {:?}\n  {:?}", a.conflicts, b.conflicts));
   }
   if store.writable() && problems(store) != problems(&fresh) {

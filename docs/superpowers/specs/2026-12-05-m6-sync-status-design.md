@@ -66,19 +66,22 @@ Gaps:
     update what it has seen created), nor are bookkeeping timestamps such as `update_page.modified_ms` (changed
     during Task 3: every edit bumps them, so they would flood the list).
   - `delete_won`: an op on a deleted item is ignored and the delete was concurrent to it, or a delete removes an item
-    whose last update was concurrent to the delete. The delete is named the winner in both orders (Task 3).
+    with an edit that was concurrent to the delete. The delete is named the winner in both orders (Task 3). Since M12-2
+    the newest edit of every other device is reported, and edits below a deleted section or group on that:
+    `2026-12-22-m12-sync-follow-ups-design.md` ("Deletes report every lost edit").
     Stroke ops and block creates count as writes of their block here (they never overwrite each other, strokes
     merge). The content of a page counts as part of the page: a block create, update, stroke or text op on a page
     deleted concurrently is reported on the page, in both orders (fix wave after the final review).
   - `text_merged`: a `text_update` applied to a block whose previous `text_update` came from a concurrent op (both
     kept, merged per character).
+  - `text_replaced` (M12-2): a `text_update` for a text that a concurrent op replaced as a whole. It is shown nowhere;
+    the replacement is the winner in both orders.
 - Conflicts are what this store instance saw while replaying (at open and on refresh), newest first, at most 200 kept
   plus a total count. Repeats of one conflict (same kind, item and field between the same two devices, in either
   role, such as two devices typing in one block by turns) are one entry: the newest replaces the older one and the
-  count does not grow (fix wave after the final review). With a snapshot from the cache, conflicts among the ops the
-  snapshot covers are not listed; snapshots written before the conflict tracker existed load with an empty one, so
-  later ops are not checked against the ops such a snapshot covers.
-  Equal op sets replayed from scratch give equal conflict lists on every device.
+  count does not grow (fix wave after the final review). Of `text_replaced` each of the two can have lost one. The
+  snapshot carries the list (M12-2). Equal op sets give equal conflict lists on every device, in any order of arrival,
+  live, opened again or from a snapshot.
 - **Status details** (accepted during Task 2): `problems()` counts missing assets, unreadable files, placeholders,
   seq gaps, torn and broken segments, device id clashes, plus 1 while edits are paused (`writable` false, Problem line
   `edits paused: this device's log cannot be read` right after the device lines). Summary `in sync (1 device)` /
@@ -126,7 +129,7 @@ pub struct MissingAsset { pub asset: AssetId, pub path: String, pub problem: Ass
 pub enum AssetProblem { Absent, Placeholder, Incomplete { have: u64, want: u64 }, Unreadable(String) }
 pub struct Unreadable { pub path: String, pub error: String }
 pub struct Conflict { pub kind: ConflictKind, pub item: Uuid, pub field: Option<String>, pub winner: OrderKey, pub loser: OrderKey }
-pub enum ConflictKind { Overwritten, DeleteWon, TextMerged }
+pub enum ConflictKind { Overwritten, DeleteWon, TextMerged, TextReplaced }
 pub struct StatusLine { pub level: Level, pub text: String }
 pub enum Level { Ok, Info, Problem }
 
@@ -154,8 +157,8 @@ All public types derive `Clone, Debug, PartialEq, Serialize` (the web passes the
 - Store: unreadable segment and log folder (a failing `Storage` wrapper) leave the rest loaded and heal on refresh;
   placeholders for a middle and a last segment and for an asset; missing, incomplete and placeholder assets;
   per-device numbers; `seen` written once per change and read back; each conflict kind, the Lamport fallback, no
-  conflict for sequential edits across devices; the 3-replica convergence test also checks equal conflict lists after
-  a fresh open.
+  conflict for sequential edits across devices; the 3-replica convergence test also checks equal conflict lists:
+  live, after a fresh open and from a snapshot.
 - CLI `status` on a folder with a removed asset and a torn segment.
 - Desktop: under Xvfb, the panel lists a missing asset and a torn segment (checked by hand with screenshots during
   Task 4, as all desktop GUI checks; rows and label are unit tests in `crates/oxnote-desktop/src/sync_panel.rs`).

@@ -35,8 +35,9 @@ pub const FOLDER_FORMAT: u32 = 4;
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
 /// of a shared device id, M12; 7: text bases, M12-5; 8: text documents that keep their marks, M19-8; 9: in-band marked
-/// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8).
-pub const SNAPSHOT_FORMAT: u32 = 10;
+/// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
+/// newest write of each device and the conflicts found, M12-2).
+pub const SNAPSHOT_FORMAT: u32 = 11;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -1719,13 +1720,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.pages.lru.insert(id, self.pages.tick);
   }
 
-  fn insert_loaded(&mut self, id: PageId, mut data: PageData) {
-    if self.conflicts.forget_pending.remove(&id) {
-      // the page was deleted while this copy was stored: its blocks' bookkeeping goes as the full replay drops it
-      data.conflicts.clear();
-      self.pages.revision += 1;
-      self.pages.dirty.insert(id);
-    }
+  fn insert_loaded(&mut self, id: PageId, data: PageData) {
     self.state.insert_page(id, data);
     self.touch(id);
   }
@@ -2589,24 +2584,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
       NewOpBody::Op(op) => {
         let touched = self.prepare(&op)?;
         self.conflicts.observe(key, seen.as_ref(), &op, &mut self.state);
-        let deleted_page = match &op {
-          Op::DeletePage { id } => Some(*id),
-          _ => None,
-        };
         let t = self.state.apply(op, text);
         self.pages.dirty.extend(touched);
-        if let Some(p) = deleted_page {
-          if self.state.pages.contains_key(&p) {
-            self.pages.dirty.insert(p);
-          } else if !self.has_stored(p) {
-            self.conflicts.forget_pending.remove(&p);
-          }
-        }
-        if let Some(b) = t.block {
-          if t.before != t.after && self.cache.is_some() {
-            self.pages.pending_blocks.insert(b, t.after);
-          }
-          self.conflicts.block_changed(b, t.before, t.after, &self.state);
+        if let Some(b) = t.block
+          && t.before != t.after
+          && self.cache.is_some()
+        {
+          self.pages.pending_blocks.insert(b, t.after);
         }
       }
       NewOpBody::Skipped(_) => self.conflicts.note_seen(key, seen.as_ref()),

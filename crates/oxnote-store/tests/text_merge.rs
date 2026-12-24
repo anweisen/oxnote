@@ -8,7 +8,7 @@ use oxnote_core::{
   TextContent, TextItem, TextRun, TextStyle,
 };
 use oxnote_store::text::{TextBase, mergeable};
-use oxnote_store::{MemoryStorage, Op, Store};
+use oxnote_store::{ConflictKind, MemoryStorage, Op, Store};
 use uuid::Uuid;
 
 fn para(text: &str) -> TextItem {
@@ -543,13 +543,25 @@ fn typing_after_a_replace_does_not_bring_in_an_edit_of_the_old_text() {
 #[test]
 fn typing_in_a_text_does_not_go_into_the_one_that_replaced_it() {
   for how in REPLACES {
-    let (mut a, mut b, id) = pair_with_text(&["hello world"]);
-    get_ahead(&mut b);
-    type_into(&mut b, id, &["hello brave world"], 3);
-    replace(&mut a, id, how, &["quite another text"], 3);
-    exchange(&mut a, &mut b);
-    assert_eq!(plain(&a, id), ["quite another text"], "{how:?}");
-    assert_eq!(restart(&a).notebook(), a.notebook(), "{how:?}");
+    for typed_later in [true, false] {
+      let (mut a, mut b, id) = pair_with_text(&["hello world"]);
+      get_ahead(if typed_later { &mut b } else { &mut a });
+      type_into(&mut b, id, &["hello brave world"], 3);
+      replace(&mut a, id, how, &["quite another text"], 3);
+      exchange(&mut a, &mut b);
+      assert_eq!(plain(&a, id), ["quite another text"], "{how:?}");
+      let again = restart(&a);
+      assert_eq!(again.notebook(), a.notebook(), "{how:?}");
+      for store in [&a, &b, &again] {
+        let found = store.sync_status().conflicts;
+        let found: Vec<_> = found
+          .iter()
+          .map(|c| (c.kind, c.item, c.winner.device, c.loser.device))
+          .collect();
+        let lost = (ConflictKind::TextReplaced, id.0, a.device(), b.device());
+        assert_eq!(found, [lost], "{how:?}, typed later: {typed_later}");
+      }
+    }
   }
 }
 

@@ -48,7 +48,12 @@ write.
 
 ### M12-2 Concurrent deletes: report every lost edit
 
-Status: open (from the M6 final review).
+Status: built 2026-12-24, review open. Every edit that a concurrent delete took is reported (the newest of each other
+device, in both orders, on the first delete that took it), also below deleted sections and groups; a page that moved out
+of the deleted section lost nothing. Typing for a text that was replaced as a whole is the new kind `text_replaced`
+("typing lost to a replaced text"). The list is in the snapshot (format 11), so it is the same live, opened again and
+from a snapshot; folder format stays 4, merges are unchanged. Checked with 25,000 random histories of three devices
+against an oracle. Rules: spec, "Deletes report every lost edit".
 
 Problem: a delete reports `delete_won` only against the newest write to the deleted item, so a write of the deleting
 device itself can hide another device's concurrent edit (edit-first order only; the delete-first order reports it).

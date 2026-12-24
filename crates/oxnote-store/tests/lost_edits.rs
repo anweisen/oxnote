@@ -1,0 +1,1017 @@
+//! Edits that a delete or a replaced text drops are reported, each once and on every device alike (M12-2).
+
+mod common;
+
+use common::*;
+use oxnote_core::{Block, BlockContent, BlockId, PageId, Point, SectionGroupId, SectionId, TextContent, TextItem};
+use oxnote_store::{Conflict, ConflictKind, MemoryStorage, Op, Store, key_between, parse_segment};
+use std::collections::{BTreeMap, BTreeSet};
+use uuid::Uuid;
+
+type Replica = Store<MemoryStorage>;
+
+/// Group `g` > section `s` > page `p` > ink `ink` and text `text`; page `q` beside `p`, section `t` at the top.
+#[derive(Clone, Copy)]
+struct Ids {
+  g: SectionGroupId,
+  s: SectionId,
+  t: SectionId,
+  p: PageId,
+  q: PageId,
+  ink: BlockId,
+  text: BlockId,
+}
+
+fn create_block(page: PageId, block: Block) -> Op {
+  Op::CreateBlock {
+    page,
+    pos: "a0".into(),
+    block,
+  }
+}
+
+/// `n` devices that have the same tree, written by the first.
+fn devices(n: u128) -> (Vec<Replica>, Ids) {
+  let mut all: Vec<_> = (1..=n).map(|d| replica(device(d))).collect();
+  let mut ink = ink_block(vec![stroke(0.0)]);
+  let mut words = Block::new(Point::ZERO, text("hello world"));
+  // fixed, so that a seed of the random test is one history
+  let id = |n: u128| Uuid::from_u128(0x100 + n);
+  (ink.id, words.id) = (BlockId(id(6)), BlockId(id(7)));
+  let ids = Ids {
+    g: SectionGroupId(id(1)),
+    s: SectionId(id(2)),
+    t: SectionId(id(3)),
+    p: PageId(id(4)),
+    q: PageId(id(5)),
+    ink: ink.id,
+    text: words.id,
+  };
+  let ops = vec![
+    Op::CreateGroup {
+      id: ids.g,
+      parent: None,
+      pos: "a0".into(),
+      name: "G".into(),
+    },
+    Op::CreateSection {
+      id: ids.s,
+      parent: Some(ids.g),
+      pos: "a0".into(),
+      name: "S".into(),
+      color: None,
+    },
+    create_section(ids.t, "a1", "T"),
+    create_page(ids.p, ids.s, "a0", "P"),
+    create_page(ids.q, ids.s, "a1", "Q"),
+    create_block(ids.p, ink),
+    create_block(ids.p, words),
+  ];
+  let (first, others) = all.split_first_mut().unwrap();
+  first.apply(ops, 1).unwrap();
+  others.iter_mut().for_each(|o| sync(first, o));
+  (all, ids)
+}
+
+/// Raises the clock of `store`: what it writes next sorts after what others write now.
+fn get_ahead(store: &mut Replica) {
+  get_ahead_by(store, 20);
+}
+
+fn get_ahead_by(store: &mut Replica, ops: usize) {
+  let nothing = Op::SetNotebook {
+    name: None,
+    color: None,
+  };
+  store.apply(vec![nothing; ops], 2).unwrap();
+}
+
+fn conflicts(store: &Replica) -> (Vec<Conflict>, u64) {
+  let status = store.sync_status();
+  (status.conflicts, status.conflict_count)
+}
+
+/// Everybody gets everything. What all of them report, however it reached them.
+fn settle(all: &mut [Replica]) -> Vec<Conflict> {
+  let mut folder = all[0].storage().clone();
+  all.iter().for_each(|s| copy_files(s.storage(), &mut folder));
+  let fresh = Store::open(folder.clone(), device(99)).unwrap();
+  let expected = conflicts(&fresh);
+  assert_eq!(expected.0.len() as u64, expected.1);
+  for store in all.iter_mut() {
+    copy_files(&folder, store.storage_mut());
+    store.sync_status();
+    store.refresh().unwrap();
+    assert_eq!(store.notebook(), fresh.notebook());
+    assert_eq!(conflicts(store), expected, "live refresh");
+    store.write_snapshot().unwrap();
+    let again = restart(store);
+    assert!(again.cache_warm());
+    assert_eq!(conflicts(&again), expected, "from a snapshot");
+  }
+  // one file after the other, with every page out of memory
+  let files: Vec<_> = folder.files().iter().filter(|(p, _)| p.starts_with("log/")).collect();
+  for backwards in [false, true] {
+    let mut late = replica(device(98));
+    late.set_page_cache_budget(0);
+    for i in 0..files.len() {
+      let (path, data) = files[if backwards { files.len() - 1 - i } else { i }];
+      late.storage_mut().put(path, data.clone());
+      late.refresh().unwrap();
+      late.write_snapshot().unwrap();
+      late = restart(&late);
+      late.set_page_cache_budget(0);
+    }
+    assert_eq!(conflicts(&late), expected, "file by file, backwards: {backwards}");
+  }
+  expected.0
+}
+
+/// Kind, item, device of the winner, device and seq of the loser.
+type Short = (ConflictKind, Uuid, u128, u128, u64);
+
+fn short(found: &[Conflict]) -> Vec<Short> {
+  let mut out: Vec<_> = found
+    .iter()
+    .map(|c| {
+      let (winner, loser) = (c.winner.device.as_u128(), c.loser.device.as_u128());
+      (c.kind, c.item, winner, loser, c.loser.seq)
+    })
+    .collect();
+  out.sort_by_key(|c| (c.1, c.2, c.3));
+  out
+}
+
+fn last_seq(store: &Replica) -> u64 {
+  let status = store.sync_status();
+  let own = status.devices.iter().find(|d| d.device == store.device());
+  own.unwrap().last_seq.unwrap()
+}
+
+fn delete_entry(id: Uuid) -> Op {
+  Op::DeleteEntry { id }
+}
+
+fn update_page(id: PageId, title: Option<&str>, section: Option<SectionId>, pos: Option<&str>) -> Op {
+  Op::UpdatePage {
+    id,
+    title: title.map(Into::into),
+    level: None,
+    section,
+    pos: pos.map(Into::into),
+    modified_ms: None,
+  }
+}
+
+fn update_entry(id: Uuid, name: Option<&str>, parent: Option<Option<SectionGroupId>>, pos: Option<&str>) -> Op {
+  Op::UpdateEntry {
+    id,
+    name: name.map(Into::into),
+    color: None,
+    parent,
+    pos: pos.map(Into::into),
+  }
+}
+
+fn move_block(id: BlockId, x: f32) -> Op {
+  Op::UpdateBlock {
+    id,
+    position: Some(Point::new(x, 0.0)),
+    size: None,
+    anchor: None,
+    pos: None,
+    content: None,
+  }
+}
+
+fn draw(block: BlockId) -> Op {
+  Op::AddStrokes {
+    block,
+    strokes: vec![stroke(5.0)],
+    after: None,
+    revive: false,
+  }
+}
+
+fn typed(store: &mut Replica, block: BlockId, new: &str) {
+  let BlockContent::Text(mut now) = store.block(block).unwrap().unwrap().block.content else {
+    panic!("not text")
+  };
+  let TextItem::Paragraph(p) = &mut now.items[0] else {
+    panic!("not a paragraph")
+  };
+  p.runs = vec![oxnote_core::TextRun::plain(new)];
+  let op = store.text_update(block, &now).unwrap().unwrap();
+  store.apply(vec![op], 3).unwrap();
+}
+
+/// Each kind of delete, the item it names and a write to that item.
+fn deletes(ids: Ids) -> Vec<(Op, Uuid, Op)> {
+  let (g, s, p) = (ids.g.0, ids.s.0, ids.p.0);
+  vec![
+    (Op::DeleteBlock { id: ids.ink }, ids.ink.0, move_block(ids.ink, 9.0)),
+    (
+      Op::DeletePage { id: ids.p },
+      p,
+      update_page(ids.p, Some("mine"), None, None),
+    ),
+    (delete_entry(s), s, update_entry(s, Some("mine"), None, None)),
+    (delete_entry(g), g, update_entry(g, Some("mine"), None, None)),
+  ]
+}
+
+type Edit = fn(&mut Replica, Ids);
+
+/// Edits, and how many of [`deletes`], from the group down, take them along.
+const EDITS: [(&str, usize, Edit); 13] = [
+  ("draw", 4, |s, ids| s.apply(vec![draw(ids.ink)], 3).unwrap()),
+  ("move block", 4, |s, ids| {
+    s.apply(vec![move_block(ids.ink, 5.0)], 3).unwrap()
+  }),
+  ("type", 3, |s, ids| typed(s, ids.text, "hello brave world")),
+  ("new block", 3, |s, ids| {
+    s.apply(vec![create_block(ids.p, ink_block(vec![stroke(1.0)]))], 3)
+      .unwrap()
+  }),
+  ("retitle", 3, |s, ids| {
+    s.apply(vec![update_page(ids.p, Some("new"), None, None)], 3).unwrap()
+  }),
+  ("reorder page", 3, |s, ids| {
+    s.apply(vec![update_page(ids.p, None, None, Some("a5"))], 3).unwrap()
+  }),
+  ("background", 3, |s, ids| {
+    let (page, background) = (ids.p, None);
+    s.apply(vec![Op::SetPageBackground { page, background }], 3).unwrap()
+  }),
+  ("new page", 2, |s, ids| {
+    s.apply(vec![create_page(PageId::new(), ids.s, "a7", "new")], 3)
+      .unwrap()
+  }),
+  ("rename section", 2, |s, ids| {
+    s.apply(vec![update_entry(ids.s.0, Some("new"), None, None)], 3)
+      .unwrap()
+  }),
+  ("reorder section", 2, |s, ids| {
+    s.apply(vec![update_entry(ids.s.0, None, None, Some("a5"))], 3).unwrap()
+  }),
+  ("move a page in", 2, |s, ids| {
+    // `q` is there already, so this is a write like any other
+    s.apply(vec![update_page(ids.q, None, Some(ids.s), None)], 3).unwrap()
+  }),
+  ("new section", 1, |s, ids| {
+    let (id, parent) = (SectionId::new(), Some(ids.g));
+    let (pos, name, color) = ("a7".into(), "new".into(), None);
+    let op = Op::CreateSection {
+      id,
+      parent,
+      pos,
+      name,
+      color,
+    };
+    s.apply(vec![op], 3).unwrap()
+  }),
+  ("rename group", 1, |s, ids| {
+    s.apply(vec![update_entry(ids.g.0, Some("new"), None, None)], 3)
+      .unwrap()
+  }),
+];
+
+#[test]
+fn a_delete_reports_the_newest_edit_of_each_device_in_both_orders() {
+  for level in 0..4 {
+    for (what, lost_to, edit) in EDITS {
+      if lost_to < 4 - level {
+        continue;
+      }
+      for (delete_first, wrote_last) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("{what}, level {level}, delete first: {delete_first}, wrote last: {wrote_last}");
+        let (mut all, ids) = devices(3);
+        let (delete, item, own) = deletes(ids).swap_remove(level);
+        let [one, two, deleter] = &mut all[..] else { panic!() };
+        // two devices edit, the first twice; the third deletes, maybe after an edit of its own
+        if !delete_first {
+          get_ahead(deleter);
+        } else {
+          get_ahead(one);
+          get_ahead(two);
+        }
+        edit(one, ids);
+        one
+          .apply(vec![update_entry(ids.t.0, Some("else"), None, None)], 3)
+          .unwrap();
+        edit(two, ids);
+        let expected = [
+          (ConflictKind::DeleteWon, item, 3, 1, last_seq(one) - 1),
+          (ConflictKind::DeleteWon, item, 3, 2, last_seq(two)),
+        ];
+        if wrote_last {
+          deleter.apply(vec![own], 3).unwrap();
+        }
+        deleter.apply(vec![delete], 4).unwrap();
+        let found = settle(&mut all);
+        let lost: Vec<_> = found
+          .into_iter()
+          .filter(|c| c.kind == ConflictKind::DeleteWon)
+          .collect();
+        assert_eq!(short(&lost), expected, "{what}");
+      }
+    }
+  }
+}
+
+#[test]
+fn a_delete_does_not_report_what_its_device_had_seen() {
+  for level in 0..4 {
+    for (what, _, edit) in EDITS {
+      let (mut all, ids) = devices(2);
+      edit(&mut all[0], ids);
+      let [one, deleter] = &mut all[..] else { panic!() };
+      sync(one, deleter);
+      let (delete, ..) = deletes(ids).swap_remove(level);
+      deleter.apply(vec![delete], 4).unwrap();
+      assert_eq!(settle(&mut all), [], "{what}, level {level}");
+    }
+  }
+}
+
+/// Only bookkeeping: the page is no other for it.
+#[test]
+fn a_modified_time_is_no_edit_that_a_delete_drops() {
+  for delete_first in [false, true] {
+    let (mut all, ids) = devices(2);
+    get_ahead(&mut all[usize::from(!delete_first)]);
+    let touch = Op::UpdatePage {
+      id: ids.p,
+      title: None,
+      level: None,
+      section: None,
+      pos: None,
+      modified_ms: Some(5),
+    };
+    all[0].apply(vec![touch], 3).unwrap();
+    all[1].apply(vec![Op::DeletePage { id: ids.p }], 3).unwrap();
+    assert_eq!(settle(&mut all), []);
+  }
+}
+
+#[test]
+fn a_page_moved_out_of_the_deleted_section_takes_its_edits_along() {
+  for delete_first in [false, true] {
+    // moved by the device that edits, or by another one that knows the edit
+    for other in [false, true] {
+      let (mut all, ids) = devices(3);
+      let [one, two, deleter] = &mut all[..] else { panic!() };
+      if delete_first {
+        get_ahead(one);
+      } else {
+        get_ahead(deleter);
+      }
+      one.apply(vec![draw(ids.ink)], 3).unwrap();
+      sync(one, two);
+      let mover = if other { two } else { one };
+      mover
+        .apply(vec![update_page(ids.p, None, Some(ids.t), None)], 3)
+        .unwrap();
+      deleter.apply(vec![delete_entry(ids.s.0)], 3).unwrap();
+      assert_eq!(settle(&mut all), [], "delete first: {delete_first}, other: {other}");
+      assert_eq!(all[0].notebook().pages().count(), 1);
+    }
+  }
+}
+
+#[test]
+fn a_page_moved_into_the_deleted_section_is_lost_with_all_edits() {
+  for delete_first in [false, true] {
+    let (mut all, ids) = devices(3);
+    let page = PageId::new();
+    let ink = ink_block(vec![stroke(0.0)]);
+    let block = ink.id;
+    all[0]
+      .apply(vec![create_page(page, ids.t, "a0", "R"), create_block(page, ink)], 2)
+      .unwrap();
+    let [one, two, deleter] = &mut all[..] else { panic!() };
+    sync(one, two);
+    sync(one, deleter);
+    if delete_first {
+      get_ahead(one);
+    } else {
+      get_ahead(deleter);
+    }
+    one.apply(vec![update_page(page, None, Some(ids.s), None)], 3).unwrap();
+    two.apply(vec![draw(block)], 3).unwrap();
+    deleter.apply(vec![delete_entry(ids.s.0)], 3).unwrap();
+    let expected = [
+      (ConflictKind::DeleteWon, ids.s.0, 3, 1, last_seq(one)),
+      (ConflictKind::DeleteWon, ids.s.0, 3, 2, last_seq(two)),
+    ];
+    assert_eq!(short(&settle(&mut all)), expected, "delete first: {delete_first}");
+  }
+}
+
+/// Block, page, section and group, each deleted by another device: the first delete in the common order took the edit.
+#[test]
+fn an_edit_below_several_deletes_is_reported_once() {
+  let order = |n: usize| -> Vec<usize> {
+    let mut left = vec![0, 1, 2, 3];
+    let mut n = n;
+    (1..=4).rev().map(|k| (left.remove(n % k), n /= k).0).collect()
+  };
+  for n in 0..24 {
+    for edit_at in 0..=4 {
+      let (mut all, ids) = devices(5);
+      let mut clock = 0;
+      let mut write = |store: &mut Replica, op: Op| {
+        clock += 3;
+        get_ahead_by(store, clock);
+        store.apply(vec![op], 3).unwrap();
+      };
+      let order = order(n);
+      for (i, level) in order.iter().enumerate() {
+        if i == edit_at {
+          write(&mut all[0], draw(ids.ink));
+        }
+        write(&mut all[level + 1], deletes(ids).swap_remove(*level).0);
+      }
+      if edit_at == 4 {
+        write(&mut all[0], draw(ids.ink));
+      }
+      let item = deletes(ids).swap_remove(order[0]).1;
+      let expected = [(
+        ConflictKind::DeleteWon,
+        item,
+        order[0] as u128 + 2,
+        1,
+        last_seq(&all[0]),
+      )];
+      assert_eq!(short(&settle(&mut all)), expected, "{order:?}, edit at {edit_at}");
+    }
+  }
+}
+
+/// The page stays open on the device that edits: it reads the delete and writes on.
+#[test]
+fn an_edit_after_the_delete_was_read_does_not_hide_the_one_before() {
+  for delete in [
+    |ids: Ids| delete_entry(ids.s.0),
+    |ids: Ids| Op::DeletePage { id: ids.p },
+  ] {
+    for delete_first in [false, true] {
+      let (mut all, ids) = devices(2);
+      get_ahead(&mut all[usize::from(!delete_first)]);
+      all[0]
+        .apply(vec![draw(ids.ink), update_page(ids.p, Some("new"), None, None)], 3)
+        .unwrap();
+      all[1].apply(vec![delete(ids)], 3).unwrap();
+      let before = short(&settle(&mut all));
+      assert_eq!(before.len(), 1);
+      all[0]
+        .apply(vec![draw(ids.ink), update_page(ids.p, Some("newer"), None, None)], 5)
+        .unwrap();
+      assert_eq!(short(&settle(&mut all)), before);
+    }
+  }
+}
+
+/// A deleted id never comes back: undo makes the item again under another one. A page made again takes blocks along that
+/// were not deleted themselves.
+#[test]
+fn undoing_a_delete_does_not_hide_the_edit_it_dropped() {
+  for section in [false, true] {
+    for edit_first in [false, true] {
+      let (mut all, ids) = devices(2);
+      if edit_first {
+        get_ahead(&mut all[1]);
+      }
+      all[0].apply(vec![draw(ids.ink)], 3).unwrap();
+      let deleter = &mut all[1];
+      let old = deleter.block(ids.ink).unwrap().unwrap().block;
+      let (delete, item) = match section {
+        true => (delete_entry(ids.s.0), ids.s.0),
+        false => (Op::DeletePage { id: ids.p }, ids.p.0),
+      };
+      deleter.apply(vec![delete], 3).unwrap();
+      let again = PageId::new();
+      deleter
+        .apply(vec![create_page(again, ids.t, "a0", "P"), create_block(again, old)], 4)
+        .unwrap();
+      let found = short(&settle(&mut all));
+      let strokes = match all[0].block(ids.ink).unwrap().unwrap().block.content {
+        BlockContent::Ink(ink) => ink.strokes.len(),
+        _ => panic!(),
+      };
+      // the drawing that sorts after the undo goes into the block that is there again
+      if strokes == 1 {
+        assert_eq!(found, [(ConflictKind::DeleteWon, item, 2, 1, last_seq(&all[0]))]);
+      } else {
+        assert!(!edit_first);
+        assert_eq!(found, []);
+      }
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Replace {
+  Update,
+  Create,
+  /// On another page.
+  Move,
+  /// By something that does not merge.
+  Table,
+}
+
+const REPLACES: [Replace; 4] = [Replace::Update, Replace::Create, Replace::Move, Replace::Table];
+
+fn replace(store: &mut Replica, ids: Ids, how: Replace, new: &str) {
+  let old = store.block(ids.text).unwrap().unwrap();
+  let update = |content| Op::UpdateBlock {
+    id: ids.text,
+    position: None,
+    size: None,
+    anchor: None,
+    pos: None,
+    content: Some(content),
+  };
+  let block = Block {
+    content: text(new),
+    ..old.block
+  };
+  let op = match how {
+    Replace::Update => update(text(new)),
+    Replace::Create => create_block(old.page, block),
+    Replace::Move => create_block(ids.q, block),
+    Replace::Table => update(BlockContent::Text(TextContent {
+      items: vec![TextItem::Table(Default::default())],
+    })),
+  };
+  store.apply(vec![op], 3).unwrap();
+}
+
+#[test]
+fn a_replaced_text_reports_the_typing_it_drops_in_both_orders() {
+  for how in REPLACES {
+    for replace_first in [false, true] {
+      let what = format!("{how:?}, replace first: {replace_first}");
+      let (mut all, ids) = devices(3);
+      let [one, two, replacer] = &mut all[..] else { panic!() };
+      // the first has typed before, and all have seen that
+      typed(one, ids.text, "hello brave world");
+      sync(one, two);
+      sync(one, replacer);
+      if replace_first {
+        get_ahead(one);
+        get_ahead(two);
+      } else {
+        get_ahead(replacer);
+      }
+      typed(one, ids.text, "hello brave new world");
+      typed(one, ids.text, "hello brave new world!");
+      typed(two, ids.text, "oh hello brave world");
+      replace(replacer, ids, how, "quite another text");
+      let expected = [
+        (ConflictKind::TextReplaced, ids.text.0, 3, 1, last_seq(one)),
+        (ConflictKind::TextReplaced, ids.text.0, 3, 2, last_seq(two)),
+      ];
+      // typing in the new text is no loss
+      if !matches!(how, Replace::Table) {
+        typed(replacer, ids.text, "quite another long text");
+      }
+      let found = settle(&mut all);
+      let lost: Vec<_> = found
+        .iter()
+        .filter(|c| c.kind == ConflictKind::TextReplaced)
+        .cloned()
+        .collect();
+      assert_eq!(short(&lost), expected, "{what}");
+      // the two that typed at the same time merged before that, or not at all
+      let others = found.iter().filter(|c| c.kind != ConflictKind::TextReplaced);
+      let others: Vec<_> = others.map(|c| (c.kind, c.winner.device, c.loser.device)).collect();
+      match replace_first {
+        true => assert_eq!(others, [], "{what}"),
+        false => assert_eq!(others, [(ConflictKind::TextMerged, device(1), device(2))], "{what}"),
+      }
+    }
+  }
+}
+
+#[test]
+fn a_replaced_text_does_not_report_typing_its_device_had_seen() {
+  for how in REPLACES {
+    let (mut all, ids) = devices(2);
+    typed(&mut all[0], ids.text, "hello brave world");
+    let [one, replacer] = &mut all[..] else { panic!() };
+    sync(one, replacer);
+    replace(replacer, ids, how, "quite another text");
+    assert_eq!(settle(&mut all), [], "{how:?}");
+  }
+}
+
+/// The first replacement dropped the typing, whatever came after it.
+#[test]
+fn typing_in_a_text_replaced_twice_is_lost_to_the_first() {
+  for typed_at in 0..3 {
+    let (mut all, ids) = devices(2);
+    let [one, replacer] = &mut all[..] else { panic!() };
+    for n in 0..3 {
+      if n == typed_at {
+        typed(one, ids.text, "hello brave world");
+      }
+      get_ahead(one);
+      get_ahead(replacer);
+      if n < 2 {
+        replace(replacer, ids, Replace::Update, &format!("text {n}"));
+      }
+    }
+    let found = settle(&mut all);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kind, ConflictKind::TextReplaced);
+    assert_eq!(found[0].winner.seq, 21, "typed at {typed_at}");
+  }
+}
+
+/// An update whose predecessor is not there yet shows nowhere, and is lost all the same.
+#[test]
+fn typing_that_waits_when_the_text_is_replaced_is_reported() {
+  for replace_first in [false, true] {
+    let (mut all, ids) = devices(3);
+    let [one, two, replacer] = &mut all[..] else { panic!() };
+    typed(two, ids.text, "hello brave world");
+    sync(two, one);
+    get_ahead(if replace_first { one } else { replacer });
+    typed(one, ids.text, "hello brave new world");
+    replace(replacer, ids, Replace::Update, "quite another text");
+    let mut reader = replica(device(9));
+    sync(&all[0], &mut reader);
+    let two = format!("log/{}/", device(2));
+    let gone: Vec<_> = reader
+      .storage()
+      .files()
+      .keys()
+      .filter(|p| p.starts_with(&two))
+      .cloned()
+      .collect();
+    let mut folder = reader.storage().clone();
+    for path in gone {
+      oxnote_store::Storage::remove(&mut folder, &path).unwrap();
+    }
+    let mut reader = Store::open_with_cache(folder, MemoryStorage::new(), device(9)).unwrap();
+    // the update waits when the text is replaced, also in a snapshot
+    reader.write_snapshot().unwrap();
+    let mut reader = restart(&reader);
+    sync(&all[2], &mut reader);
+    let lost = (ConflictKind::TextReplaced, ids.text.0, 3, 1, last_seq(&all[0]));
+    assert_eq!(short(&conflicts(&reader).0), [lost]);
+    let found = short(&settle(&mut all));
+    assert_eq!(found[0], lost);
+    assert_eq!(found[1].3, 2);
+  }
+}
+
+#[test]
+fn each_side_of_two_replaced_texts_is_reported() {
+  let (mut all, ids) = devices(2);
+  typed(&mut all[0], ids.text, "typed by one");
+  replace(&mut all[1], ids, Replace::Update, "text of two");
+  settle(&mut all);
+  typed(&mut all[1], ids.text, "typed by two");
+  replace(&mut all[0], ids, Replace::Update, "text of one");
+  let found = settle(&mut all);
+  let lost: Vec<_> = found.iter().map(|c| (c.kind, c.loser.device)).collect();
+  assert_eq!(
+    lost,
+    [
+      (ConflictKind::TextReplaced, device(2)),
+      (ConflictKind::TextReplaced, device(1))
+    ]
+  );
+}
+
+struct Rng(u64);
+
+impl Rng {
+  fn below(&mut self, n: usize) -> usize {
+    self.0 ^= self.0 >> 12;
+    self.0 ^= self.0 << 25;
+    self.0 ^= self.0 >> 27;
+    (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % n.max(1)
+  }
+
+  fn pick<T: Copy>(&mut self, items: &[T]) -> Option<T> {
+    (!items.is_empty()).then(|| items[self.below(items.len())])
+  }
+
+  fn id(&mut self) -> Uuid {
+    Uuid::from_u128((self.below(1 << 31) as u128) << 64 | self.below(1 << 31) as u128)
+  }
+}
+
+/// `kept` is never deleted: without any entry the state takes a create in a deleted group for a cycle.
+fn random_op(rng: &mut Rng, store: &mut Replica, kept: Uuid) -> Option<Op> {
+  let meta = store.meta();
+  let mut groups = Vec::new();
+  let mut sections = Vec::new();
+  for (id, e) in &meta.entries {
+    match e.kind {
+      oxnote_store::state::EntryKind::Group => groups.push(*id),
+      _ => sections.push(*id),
+    }
+  }
+  groups.sort();
+  sections.sort();
+  let mut pages: Vec<_> = meta.pages.keys().copied().collect();
+  pages.sort();
+  let mut blocks: Vec<_> = store
+    .blocks()
+    .unwrap()
+    .into_iter()
+    .map(|b| (b.block.id, b.page))
+    .collect();
+  blocks.sort();
+  let pos = key_between(None, None).unwrap();
+  let any_group = [None]
+    .into_iter()
+    .chain(groups.iter().map(|g| Some(SectionGroupId(*g))))
+    .collect::<Vec<_>>();
+  let entries: Vec<_> = groups.iter().chain(&sections).copied().collect();
+  let parent = rng.pick(&any_group)?;
+  let name = format!("n{}", rng.below(1000));
+  Some(match rng.below(24) {
+    0 if groups.len() < 5 => Op::CreateGroup {
+      id: SectionGroupId(rng.id()),
+      parent,
+      pos,
+      name,
+    },
+    1 if sections.len() < 6 => Op::CreateSection {
+      id: SectionId(rng.id()),
+      parent,
+      pos,
+      name,
+      color: None,
+    },
+    2 => update_entry(rng.pick(&entries)?, Some(&name), None, None),
+    3 | 4 => update_entry(rng.pick(&entries)?, None, Some(parent), None),
+    5 => delete_entry(rng.pick(&entries).filter(|id| *id != kept)?),
+    6 | 7 => create_page(PageId(rng.id()), SectionId(rng.pick(&sections)?), &pos, &name),
+    8 => update_page(rng.pick(&pages)?, Some(&name), None, None),
+    9 | 10 => update_page(rng.pick(&pages)?, None, Some(SectionId(rng.pick(&sections)?)), None),
+    11 => Op::DeletePage { id: rng.pick(&pages)? },
+    12..=14 => {
+      let content = if rng.below(2) == 0 {
+        text(&name)
+      } else {
+        ink_block(Vec::new()).content
+      };
+      let mut block = Block::new(Point::ZERO, content);
+      block.id = BlockId(rng.id());
+      create_block(rng.pick(&pages)?, block)
+    }
+    15 | 16 => move_block(rng.pick(&blocks)?.0, rng.below(100) as f32),
+    17 | 18 => draw(rng.pick(&blocks)?.0),
+    19 => Op::DeleteBlock {
+      id: rng.pick(&blocks)?.0,
+    },
+    20 => Op::UpdateBlock {
+      id: rng.pick(&blocks)?.0,
+      position: None,
+      size: None,
+      anchor: None,
+      pos: None,
+      content: Some(text(&name)),
+    },
+    _ => {
+      let id = rng.pick(&blocks)?.0;
+      let BlockContent::Text(mut now) = store.block(id).unwrap()?.block.content else {
+        return None;
+      };
+      let TextItem::Paragraph(p) = &mut now.items[0] else {
+        panic!()
+      };
+      p.runs = vec![oxnote_core::TextRun::plain(name)];
+      store.text_update(id, &now).unwrap()?
+    }
+  })
+}
+
+type Key = (u64, Uuid, u64);
+
+/// `(text, item, delete or replacement, edit)`.
+type Lost = (bool, Uuid, Key, Key);
+
+/// The deletes of `item` and what it is in, up to the first one.
+fn chain_of(
+  item: Option<Uuid>,
+  parent: &BTreeMap<Uuid, Option<Uuid>>,
+  deletes: &BTreeMap<Uuid, Key>,
+) -> Vec<(Key, Uuid)> {
+  let mut chain = Vec::new();
+  let mut at = item;
+  for _ in 0..50 {
+    let Some(id) = at else { break };
+    chain.extend(deletes.get(&id).map(|d| (*d, id)));
+    at = parent.get(&id).copied().flatten();
+  }
+  let first = chain.iter().min().copied();
+  let end = chain.iter().position(|c| Some(*c) == first).map_or(0, |i| i + 1);
+  chain.truncate(end);
+  chain
+}
+
+/// Lost edits worked out from the whole history, keeping every write; of each device the newest.
+fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
+  let mut ops = Vec::new();
+  let mut seen: BTreeMap<(Uuid, u64), BTreeMap<Uuid, u64>> = BTreeMap::new();
+  let mut last: BTreeMap<Uuid, BTreeMap<Uuid, u64>> = BTreeMap::new();
+  for (path, data) in folder.files() {
+    let Some(name) = path.strip_prefix("log/") else {
+      continue;
+    };
+    let writer = Uuid::parse_str(&name[..36]).unwrap();
+    let last = last.entry(writer).or_default();
+    for e in parse_segment(data, 1).ops {
+      if let Some(seen) = &e.seen {
+        last.clone_from(seen);
+      }
+      seen.insert((writer, e.seq), last.clone());
+      ops.push(((e.clock, writer, e.seq), e.text, e.op));
+    }
+  }
+  ops.sort_by_key(|o| o.0);
+  let unknown = |a: Key, b: Key| {
+    let (early, late) = (a.min(b), a.max(b));
+    early.1 != late.1 && seen[&(late.1, late.2)].get(&early.1).is_none_or(|s| *s < early.2)
+  };
+  let mut parent: BTreeMap<Uuid, Option<Uuid>> = BTreeMap::new();
+  let mut deletes: BTreeMap<Uuid, Key> = BTreeMap::new();
+  let mut writes: Vec<(Uuid, Key)> = Vec::new();
+  // of each text: its block, who replaced it, who typed into it
+  let mut texts: BTreeMap<u64, (Uuid, Option<Key>, Vec<Key>)> = BTreeMap::new();
+  let mut current: BTreeMap<Uuid, u64> = BTreeMap::new();
+  for (key, text, op) in ops {
+    let (item, to, delete) = match &op {
+      Op::CreateGroup { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
+      Op::CreateSection { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
+      Op::UpdateEntry { id, parent, .. } => (*id, parent.map(|p| p.map(|p| p.0)), false),
+      Op::CreatePage { id, section, .. } => (id.0, Some(Some(section.0)), false),
+      Op::UpdatePage { id, section, .. } => (id.0, section.map(|s| Some(s.0)), false),
+      Op::CreateBlock { page, block, .. } => (block.id.0, Some(Some(page.0)), false),
+      Op::UpdateBlock { id, .. } => (id.0, None, false),
+      Op::AddStrokes { block, .. } => (block.0, None, false),
+      Op::TextUpdate { text, .. } => (text.block.0, None, false),
+      Op::DeleteEntry { id } => (*id, None, true),
+      Op::DeletePage { id } => (id.0, None, true),
+      Op::DeleteBlock { id } => (id.0, None, true),
+      _ => panic!("{op:?}"),
+    };
+    // where it is after this
+    let at = if deletes.contains_key(&item) { None } else { to };
+    let chain = chain_of(at.unwrap_or(Some(item)), &parent, &deletes);
+    if delete {
+      deletes.entry(item).or_insert(key);
+      continue;
+    }
+    // who has read that an item is gone and writes on loses nothing
+    if chain.iter().all(|(d, _)| unknown(key, *d)) {
+      writes.push((item, key));
+    }
+    let live = !deletes.contains_key(&item);
+    if live && let Some(to) = to {
+      // a group cannot go into itself
+      let mut at = to;
+      while let Some(up) = at.filter(|up| *up != item && !deletes.contains_key(up)) {
+        at = parent.get(&up).copied().flatten();
+      }
+      if at != Some(item) {
+        parent.insert(item, to);
+      }
+    }
+    let hidden = !live
+      || parent
+        .get(&item)
+        .copied()
+        .flatten()
+        .is_some_and(|p| deletes.contains_key(&p));
+    match &op {
+      Op::TextUpdate { text, .. } if !hidden => {
+        if let Some(t) = texts.get_mut(&text.id) {
+          t.2.push(key);
+        }
+      }
+      Op::CreateBlock { .. } | Op::UpdateBlock { content: Some(_), .. } if live => {
+        if let Some(old) = current.remove(&item)
+          && !hidden
+        {
+          texts.get_mut(&old).unwrap().1.get_or_insert(key);
+        }
+        if let Some(new) = text {
+          current.insert(item, new);
+          texts.insert(new, (item, None, Vec::new()));
+        }
+      }
+      _ => {}
+    }
+  }
+  let mut newest: BTreeMap<(bool, Uuid, Key, Uuid), Key> = BTreeMap::new();
+  let mut note = |text, item, by: Key, edit: Key| {
+    let entry = newest.entry((text, item, by, edit.1)).or_insert(edit);
+    *entry = edit.max(*entry);
+  };
+  for (item, edit) in writes {
+    let chain = chain_of(Some(item), &parent, &deletes);
+    let lost = |d: Key| d.1 != edit.1 && (edit > d || unknown(d, edit));
+    if let Some((delete, on)) = chain.last()
+      && chain.iter().all(|(d, _)| lost(*d))
+    {
+      note(false, *on, *delete, edit);
+    }
+  }
+  for (block, by, typed) in texts.into_values() {
+    if let Some(by) = by {
+      typed
+        .into_iter()
+        .filter(|t| unknown(by, *t))
+        .for_each(|t| note(true, block, by, t));
+    }
+  }
+  newest
+    .into_iter()
+    .map(|((text, item, by, _), edit)| (text, item, by, edit))
+    .collect()
+}
+
+/// One history of three devices; how many deletes and replaced texts took an edit.
+fn random_history(seed: u64) -> [usize; 2] {
+  let mut total = [0, 0];
+  let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+  let (mut all, ids) = devices(3);
+  all.iter_mut().for_each(|s| s.set_segment_limit(3000));
+  for step in 0..120 {
+    let i = rng.below(3);
+    match rng.below(10) {
+      0 => {
+        let from = all[(i + 1 + rng.below(2)) % 3].storage().clone();
+        copy_files(&from, all[i].storage_mut());
+        all[i].refresh().unwrap();
+      }
+      1 if rng.below(3) == 0 => {
+        all[i].write_snapshot().unwrap();
+        all[i] = restart(&all[i]);
+        all[i].set_segment_limit(3000);
+        all[i].set_page_cache_budget(rng.below(2) * 1_000_000);
+      }
+      _ => {
+        if let Some(op) = random_op(&mut rng, &mut all[i], ids.t.0) {
+          all[i].apply(vec![op], step).unwrap();
+        }
+      }
+    }
+    // what is kept of the list meets later operations
+    all[i].sync_status();
+  }
+  let found = settle(&mut all);
+  let key = |k: oxnote_store::OrderKey| (k.clock, k.device, k.seq);
+  let mut got = BTreeSet::new();
+  for c in found {
+    let text = match c.kind {
+      ConflictKind::DeleteWon => false,
+      ConflictKind::TextReplaced => true,
+      _ => continue,
+    };
+    total[usize::from(text)] += 1;
+    got.insert((text, c.item, key(c.winner), key(c.loser)));
+  }
+  let mut want = lost_edits(all[0].storage());
+  // of the same block and devices only the last replacement is listed
+  let last = |set: &BTreeSet<Lost>, w: &Lost| {
+    let same = set.iter().filter(|o| o.0 && (o.1, o.2.1, o.3.1) == (w.1, w.2.1, w.3.1));
+    same.map(|o| (o.2.max(o.3), o.3)).max() == Some((w.2.max(w.3), w.3))
+  };
+  let all_texts = want.clone();
+  want.retain(|w| !w.0 || last(&all_texts, w));
+  assert_eq!(got, want, "seed {seed}");
+  total
+}
+
+/// Random trees, moves, deletes and texts. `OXNOTE_LOST_EDITS=5000` runs that many.
+#[test]
+fn random_histories_report_what_was_lost() {
+  let rounds = std::env::var("OXNOTE_LOST_EDITS").map_or(150, |n| n.parse().unwrap());
+  let next = std::sync::atomic::AtomicU64::new(0);
+  let run = || {
+    let mut total = [0, 0];
+    loop {
+      let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+      if seed >= rounds {
+        return total;
+      }
+      let [deletes, texts] = random_history(seed);
+      total = [total[0] + deletes, total[1] + texts];
+    }
+  };
+  let totals = std::thread::scope(|s| {
+    let threads: Vec<_> = (0..8).map(|_| s.spawn(run)).collect();
+    threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+  });
+  let sum = |i: usize| totals.iter().map(|t| t[i]).sum::<usize>();
+  assert!(sum(0) > 300 && sum(1) > 30, "{} {}", sum(0), sum(1));
+}

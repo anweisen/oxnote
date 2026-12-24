@@ -269,7 +269,8 @@ to `4` (old `<device>.json` files are ignored with a warning and rebuilt automat
   - `Store::needs_snapshot(&self) -> bool` returns `true` when the store was opened cold (or rebuilt) or has dirty/
     staged changes since the last `write_snapshot()`, so callers never trigger unnecessary `fsync`s on clean page
     switches.
-- **Partitioned `ConflictTracker` (100 % M6 `DeleteWon` parity):**
+- **Partitioned `ConflictTracker` (100 % M6 `DeleteWon` parity)** (what it keeps and how deletes are reported changed
+  with M12-2, see `2026-12-22-m12-sync-follow-ups-design.md`; the split stays):
   - Splits into global `ConflictTracker` (always in `Store`: `seen`, `deletes`, notebook/entry/page `fields`/`writes`,
     `page_last_write: HashMap<PageId, OrderKey>`, `conflicts` ring of 200, `count`) and per-page `PageConflicts` (block
     `fields`, `texts`, `writes`, stored in `PageData` and `pages/<page_id>.<hash16>.bin`).

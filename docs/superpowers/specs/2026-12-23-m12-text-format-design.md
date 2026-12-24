@@ -2,7 +2,7 @@
 
 Item: [M12-7](../milestones/m12-sync-follow-ups.md). Builds on the [store](2026-12-04-m2-store-design.md) (merge rules
 of text), [text-crdt](../../research/text-crdt.md) (why Yrs) and M19-8 in [M19](../milestones/m19-responsiveness.md)
-(`TextWriter`, `Reading`, `Journal`). No new dependency. Folder format 4, snapshot format 10.
+(`TextWriter`, `Reading`, `Journal`). No new dependency. Folder format 4, snapshot format 11 (10 before M12-2).
 
 ## Decision
 
@@ -350,7 +350,7 @@ formatted paragraphs, 1.24 -> 0.65 MB for the prose.
   `crates/oxnote-store/src/store.rs`. Folders of format 1 to 3 are refused with the existing
   `UnsupportedFormat` message ("open it with a matching version or import it again"). No reader for the old format, no
   conversion: there are no real notebooks yet.
-- `SNAPSHOT_FORMAT` 8 -> 9 with this format, 9 -> 10 with M12-8 and M12-9. Older caches rebuild from logs.
+- `SNAPSHOT_FORMAT` 8 -> 9 with this format, 9 -> 10 with M12-8 and M12-9, 10 -> 11 with M12-2. Older caches rebuild from logs.
 - A later style or field only needs a new name. An older reader skips it and keeps it across edits elsewhere in the
   paragraph; adding one still bumps `SNAPSHOT_FORMAT` by the existing rule.
 
@@ -384,7 +384,7 @@ update that builds on one of them would find its place at the other, on some dev
 
 What was typed into a text that another device replaced at the same time is not shown, on any device, as before. It
 stays in the log. The conflict report says so as before: an `overwritten` entry if an earlier whole replacement was not
-known to the later one; typing that a replacement did not know of is not reported yet (M12-2).
+known to the later one, and a `text_replaced` entry for typing that a replacement did not know of (M12-2).
 
 ## Tests
 

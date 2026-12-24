@@ -858,10 +858,12 @@ fn conflicts_after_a_snapshot_are_reported() {
   // b's edit sorts after the snapshot; a's edit it overwrites is inside it
   sync(&b, &mut a);
   assert_eq!(conflicts(&a).len(), 1);
-  // conflicts among ops a snapshot covers are not listed
+  // and one that a snapshot covers
   sync(&a, &mut b);
   b.write_snapshot().unwrap();
-  assert_eq!(conflicts(&restart(&b)), []);
+  let b = restart(&b);
+  assert!(b.cache_warm());
+  assert_eq!(conflicts(&b), conflicts(&a));
 }
 
 #[test]
@@ -1036,8 +1038,8 @@ fn delete_page_conflict_after_snapshot_reopen_with_deleted_block() {
   let mut later = restart(&a);
   b.apply(vec![add_strokes(id)], 6).unwrap();
   sync(&b, &mut later);
-  // conflicts among ops the snapshot covers are not listed; the content matches
   assert_eq!(later.notebook(), full_replay(&later).notebook());
+  assert_eq!(conflicts(&later), conflicts(&full_replay(&later)));
 }
 
 #[test]

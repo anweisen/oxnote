@@ -118,16 +118,35 @@ read-only (app) or is refused (CLI), so app and CLI one after the other keep one
 
 ## Deletes report every lost edit (M12-2)
 
-For each item the conflict tracker keeps the newest write **per device**, not only the newest one. A delete is checked
-against each other device's entry; every one the deleting device had not seen is reported as `delete_won`, once per
-device, in both orders.
+For each item the conflict tracker keeps the newest write **per device**, not only the newest one, whatever was
+overwritten since. Every write that a delete of another device took without having seen it is reported as `delete_won`,
+once per device (its newest), in both orders.
 
-A write inside a page, section or section group counts for its containers, as block writes already do for pages. The
-containers are found by walking the tree when the delete applies (delete last) or up from the written item (delete
-first), so nothing extra is stored for them. An edit below several deleted levels is reported once, on the outermost
-item removed by that delete.
+A write to something in a page, section or section group counts for what it is in. What deletes took is not recorded
+while replaying but worked out from the tree when the status is asked for: a page can still move out of a deleted
+section (nothing is lost then), or into one (then it is lost with all edits). The tracker keeps the result until an
+operation can change it. Rules:
 
-Reporting only: the merged notebook does not change.
+- An edit is lost to the **first** delete, in the common order, of its item or of anything that is in. It is reported on
+  what that delete named, once, however many levels were deleted. What a deleted item was in is remembered as it was
+  then.
+- Not lost: an edit that one of the deletes up to that first one had seen (somebody removed it knowingly), and an edit
+  of a device that had read that the item is gone. The second kind also does not take the place of an older edit that is
+  lost.
+- Creates count (a new page in a deleted section). `update_page` with only `modified_ms`, and updates without a field,
+  do not, in either order.
+- A block that is created again on another page takes its edits along. Those its writer had not seen stay with the old
+  page if that is deleted.
+
+**Replaced texts** are a kind of their own, `text_replaced` ("typing lost to a replaced text"): the winner is the
+operation that replaced the text as a whole, the loser the newest update of each other device for the text before that
+the replacement had not seen. Each block remembers the ids of its earlier texts with what replaced them, so an update
+that arrives later finds its replacement. `delete_won` would name something that is still there, `overwritten` a field
+that was replaced in full; here words are gone from a box that looks fine. Updates that wait or are damaged count like
+others. In a page that is gone only the delete is reported.
+
+The snapshot carries the list and the count (`SNAPSHOT_FORMAT` 11), so a store opened from one reports what a full
+replay does. The folder format stays 4. Reporting only: the merged notebook does not change.
 
 ## Tests
 
@@ -144,5 +163,8 @@ Reporting only: the merged notebook does not change.
   add pages while any call can fail, appends land not at all, half or whole, segments are tiny, logs are away, and
   profiles and folders are restored. The oracle reads raw log lines: what was acknowledged appears exactly once in every
   store, all converge, none stays paused with a readable log, one undisturbed machine keeps one id.
-- Deletes: both orders for block, page, section and group, including the case where the deleting device wrote last.
+- Deletes and replaced texts (`oxnote-store/tests/lost_edits.rs`): both orders for block, page, section and group,
+  including the case where the deleting device wrote last; moves in and out of what is deleted, undo, waiting and
+  damaged updates. Random histories of three devices are compared with an oracle that keeps every write
+  (`OXNOTE_LOST_EDITS` for more rounds); live, fresh, from a snapshot and file by file all give one list.
 - The replay fuzz target also reads copies.

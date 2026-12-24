@@ -295,21 +295,22 @@ fn run(seed: u64, steps: usize) -> u64 {
   replicas[2].write_snapshot().unwrap();
   let from_snapshot = restart(&replicas[2]);
   assert!(from_snapshot.notebook() == expected, "seed {seed}: snapshot diverged");
-  // equal op sets replayed from scratch give equal conflicts on every device
-  let conflicts = |i: usize| {
-    let status = Store::open(replicas[i].storage().clone(), replicas[i].device())
-      .unwrap()
-      .sync_status();
+  // equal op sets give equal conflicts on every device, however they came
+  let conflicts = |store: &Store<MemoryStorage>| {
+    let status = store.sync_status();
     (status.conflicts, status.conflict_count)
   };
-  let expected = conflicts(0);
-  for i in 1..3 {
+  let expected = conflicts(&fresh);
+  for (i, r) in replicas.iter().enumerate() {
+    assert_eq!(conflicts(r), expected, "seed {seed}: replica {i} reports others");
+    let again = Store::open(r.storage().clone(), r.device()).unwrap();
     assert_eq!(
-      conflicts(i),
+      conflicts(&again),
       expected,
-      "seed {seed}: replica {i} reports other conflicts"
+      "seed {seed}: replica {i} opened again reports others"
     );
   }
+  assert_eq!(conflicts(&from_snapshot), expected, "seed {seed}: snapshot");
   expected.1
 }
 

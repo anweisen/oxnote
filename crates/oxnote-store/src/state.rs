@@ -410,6 +410,11 @@ impl State {
     self.pages.get(&self.block_page(id)?)?.blocks.get(&id).map(Arc::as_ref)
   }
 
+  /// The id of the text of a block on a loaded page.
+  pub(crate) fn text_id(&self, id: BlockId) -> Option<TextId> {
+    self.pages.get(&self.block_page(id)?)?.texts.id(id)
+  }
+
   /// A stroke of a block on a loaded page and the id of the stroke before it.
   pub fn stroke_of(&self, block: BlockId, id: StrokeId) -> Option<(Option<StrokeId>, &Stroke)> {
     self.pages.get(&self.block_page(block)?)?.stroke_at(block, id)
@@ -750,16 +755,15 @@ impl State {
         if let Some(old) = before.filter(|old| *old != page)
           && let Some(data) = self.pages.get_mut(&old)
         {
-          // a re-created block on another page moves there, with its text document and conflict bookkeeping
+          // a re-created block on another page moves there, with its text document
           data.remove(id);
-          moved = Some((data.texts.take(id), data.conflicts.take(id)));
+          moved = Some(data.texts.take(id));
           self.block_pages.remove(&id);
           self.sync_stats(old);
         }
         let data = self.page_mut(page);
-        if let Some((text, conflicts)) = moved {
+        if let Some(text) = moved {
           data.texts.put(id, text);
-          data.conflicts.put(id, conflicts);
         }
         data.stroke_pos.remove(&id);
         data.texts.replaced(id, text);

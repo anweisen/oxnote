@@ -107,14 +107,13 @@ One JSON object per line:
   `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*`, `set_notebook` or
   `set_page_background` field, named as in the op JSON, whose value came from a concurrent op; one per field;
   bookkeeping timestamps such as `update_page.modified_ms` and creates are not tracked),
-  `delete_won` (an op on an item deleted by a concurrent delete, or a delete of an item whose last update,
-  `text_update`, stroke op or block create was concurrent; ops on the blocks of a deleted page count for the page;
+  `delete_won` (per other device the newest write to an item, or to anything in it, that its delete did not know;
   the winner is the delete), `text_merged` (a `text_update` on a block whose previous
-  `text_update` was concurrent). Item = the id the op names (the notebook id for `set_notebook`); otherwise the winner
+  `text_update` was concurrent), `text_replaced` (a `text_update` for a text that a concurrent op replaced as a whole;
+  the winner is the replacement). Item = the id the op names (the notebook id for `set_notebook`); otherwise the winner
   is the later op in total order. Repeats of one kind, item and field between the same two devices are one entry, the
-  newest. The newest 200 are kept plus a total count; a full replay starts over. Snapshots carry the last writers and
-  the `seen` maps but not the list, so conflicts among ops a snapshot covers are not listed while later ops are still
-  checked against them.
+  newest. The newest 200 are kept plus a total count; a full replay starts over. Snapshots carry the last writers, the
+  `seen` maps and the list. Rules for deletes: `2026-12-22-m12-sync-follow-ups-design.md`.
 - An op that would not read back the same (NaN or infinite numbers outside ink points, which JSON cannot hold) is
   refused by `apply`.
 
@@ -265,15 +264,14 @@ Conflict rules, all following from replay order:
   warning when unreadable, of another notebook or format, or when a segment it has read is now missing or does not
   start with the bytes that were read (a replaced segment, or a different copy of the same notebook, e.g. a backup next
   to the synced folder or the same `.one` imported again).
-  Snapshots written before M6 lack the conflict tracker (last writers, `seen` maps) and the per-device `latest`
-  envelope; they still load, with both empty: conflicts with the ops they cover are not found, and a device's last
-  clock and time stay unknown until new ops arrive. Without a cache the store replays every log and `write_snapshot`
+  Without a cache the store replays every log and `write_snapshot`
   does nothing.
 - Snapshot format (`SNAPSHOT_FORMAT`, separate from the folder format): 2 since M9 (page backgrounds), 3
   for stroke `fit_to_curve`, 4 for the binary cache, 5 for point `width_factor` (M15-6), 6 for device id clashes and the
   hash of what was read per segment (M12-1), 7 for deterministic text bases (M12-5), 8 for text documents that keep all
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
-  ids of texts (M12-9) and for updates that wait or fail (M12-8). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
+  conflict list (M12-2). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test
