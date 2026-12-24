@@ -1366,8 +1366,16 @@ impl ConflictTracker {
         };
         self.write_block(key, *id, &place, state);
         let changes = state.conflicts_mut(place.home).changes(*id);
+        // a move writes the order with the position: that is one lost edit
+        let mut moved = None;
         for (field, _) in fields.into_iter().filter(|f| f.1) {
-          if let Some(prev) = changes.fields.set(field, key) {
+          let prev = changes.fields.set(field, key);
+          if field == Field::Position {
+            moved = prev;
+          }
+          if let Some(prev) = prev
+            && !(field == Field::Pos && moved == Some(prev))
+          {
             self.overlap(key, prev, Some(field), *id, &place, changes);
           }
         }

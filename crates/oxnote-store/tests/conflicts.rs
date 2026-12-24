@@ -227,6 +227,43 @@ fn text_is_replaced_as_a_whole() {
   assert_eq!(t.plain_text(), "hello there");
 }
 
+/// A move writes where a block is and its place in the order: that is one lost edit, not two. A new order alone is lost
+/// on its own.
+#[test]
+fn a_lost_move_counts_once() {
+  let moved = |id, at: Option<f32>, pos: &str| Op::UpdateBlock {
+    id,
+    position: at.map(|x| oxnote_core::Point::new(x, 0.0)),
+    size: None,
+    anchor: None,
+    pos: Some(pos.into()),
+    content: None,
+  };
+  for (first, lost) in [
+    (vec![(Some(1.0), "a1")], vec!["position"]),
+    (vec![(None, "a1")], vec!["pos"]),
+    // the order was changed again after the move
+    (vec![(Some(1.0), "a1"), (None, "a2")], vec!["pos", "position"]),
+  ] {
+    let (mut a, mut b, p, id) = pair_with_ink();
+    let ops = first.iter().map(|(at, pos)| moved(id, *at, pos)).collect();
+    a.apply(ops, 3).unwrap();
+    b.apply(vec![op_far_ahead(p); 5], 3).unwrap();
+    b.apply(vec![moved(id, Some(2.0), "a0")], 3).unwrap();
+    exchange(&mut a, &mut b);
+    for store in [&a, &b, &full_replay(&a)] {
+      let mut fields: Vec<_> = conflicts(store).into_iter().map(|c| c.field.unwrap()).collect();
+      fields.sort_unstable();
+      assert_eq!(fields, lost);
+    }
+  }
+}
+
+/// Only moves the clock on.
+fn op_far_ahead(page: PageId) -> Op {
+  Op::SetPageBackground { page, background: None }
+}
+
 #[test]
 fn concurrent_strokes_all_survive() {
   let (mut a, mut b, _, p) = pair();
