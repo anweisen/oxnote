@@ -1852,8 +1852,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let open_page = self.page;
     let mut moved_blocks = Vec::new();
     let mut new_ink = Vec::new();
-    // what the host was to be told of before; `block_order` has each block once
-    let mut told: Option<FastSet<BlockId>> = None;
+    // what the host was to be told of before, if it is asked often; `block_order` has each block once
+    let many = batch.block_order.len() > 16;
+    let told: Option<FastSet<BlockId>> = many.then(|| self.delta.changed_blocks.iter().copied().collect());
     for &id in &batch.block_order {
       let entry = &batch.blocks[&id];
       if !entry.touched || entry.base == entry.cur {
@@ -1865,8 +1866,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         _ => drop_cache = true,
       }
       if Some(entry.page) == open_page {
-        let told = told.get_or_insert_with(|| self.delta.changed_blocks.iter().copied().collect());
-        if !told.contains(&id) {
+        let known = match &told {
+          Some(told) => told.contains(&id),
+          None => self.delta.changed_blocks.contains(&id),
+        };
+        if !known {
           self.delta.changed_blocks.push(id);
         }
         let non_empty_ink = |p: &Option<Arc<Placed>>| {

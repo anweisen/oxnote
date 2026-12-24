@@ -712,6 +712,7 @@ struct SavedTracker<'a> {
 
 impl Serialize for ConflictTracker {
   fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    debug_assert!(self.unsettled.is_empty());
     let mut devices = Vec::new();
     let mut save = |key: OrderKey| {
       let known = devices.iter().position(|d| *d == key.device);
@@ -2148,6 +2149,14 @@ mod tests {
         revive: false,
       },
       29 => Op::RemoveStrokes { block, ids: Vec::new() },
+      30..=32 => Op::MoveStrokes {
+        from: vec![block],
+        to: vec![crate::MovedStrokes {
+          block: BlockId(id(5, r.below(of[3]))),
+          strokes: Vec::new(),
+          after: None,
+        }],
+      },
       _ if texts.is_empty() => Op::SetNotebook {
         name: Some(name),
         color: None,
