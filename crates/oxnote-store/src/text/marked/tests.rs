@@ -248,11 +248,11 @@ fn diff_edges_do_not_cut_grapheme_clusters() {
     ("\u{1f44d}\u{1f3fb}", "\u{1f44d}\u{1f3ff}"),
     ("a\u{fe0f}", "a\u{fe0e}"),
   ] {
-    let (start, end) = common(old, new);
+    let (start, end) = diff::common(old, new);
     assert_eq!((start, end), (0, 0), "{old:?} vs {new:?}");
   }
   // 4-byte UTF-8 chars that share leading UTF-8 bytes
-  let (start, end) = common("😀", "😁");
+  let (start, end) = diff::common("😀", "😁");
   assert_eq!((start, end), (0, 0));
 }
 
@@ -456,5 +456,67 @@ fn fuzz_inputs_of_before_hold() {
   for input in inputs {
     println!("{}", input.display());
     fuzz_marked_text(&std::fs::read(input).unwrap());
+  }
+}
+
+/// Paragraphs with their ids, and `|` between runs. Those with `*` before them are bold.
+fn paragraphs(texts: &[(u128, &str)]) -> Vec<TextItem> {
+  let run = |text: &str| {
+    let mut run = TextRun::plain(text.trim_start_matches('*'));
+    run.style.bold = text.starts_with('*');
+    run
+  };
+  let paragraph = |(n, text): &(u128, &str)| {
+    let mut p = blank(id(*n));
+    p.runs = text.split('|').map(run).collect();
+    TextItem::Paragraph(p)
+  };
+  texts.iter().map(paragraph).collect()
+}
+
+/// (M12-3) What an edit takes out and puts in is only what is another text or style then.
+#[test]
+fn only_what_changed_is_written() {
+  let count = |s: &str| {
+    Tokens::new(s)
+      .filter(|t| t.kind == Kind::Text)
+      .map(|t| t.text.len())
+      .sum::<usize>()
+  };
+  type Texts<'a> = &'a [(u128, &'a str)];
+  let cases: [(Texts, Texts, usize, usize); 9] = [
+    // both ends
+    (&[(1, "a middle of it b")], &[(1, "c middle of it d")], 2, 2),
+    // another style over text that stays, with and without a change in it
+    (&[(1, "a middle of it b")], &[(1, "a |*middle| of it b")], 0, 0),
+    (&[(1, "a middle of it b")], &[(1, "c |*middle of it| d")], 2, 2),
+    (&[(1, "a |*middle of it| b")], &[(1, "a middle of it d")], 1, 1),
+    // split, joined, and both ends changed with that
+    (&[(1, "a middle of it b")], &[(1, "a middle"), (2, " of it b")], 0, 0),
+    (&[(1, "a middle"), (2, " of it b")], &[(1, "a middle of it b")], 0, 0),
+    (&[(1, "a middle of it b")], &[(1, "c middle"), (2, " of it d")], 2, 2),
+    (&[(1, "a middle"), (2, " of it b")], &[(1, "c middle of it d")], 2, 2),
+    // a paragraph between the halves of another
+    (
+      &[(1, "one two three")],
+      &[(1, "one two"), (2, "new"), (3, " three")],
+      0,
+      3,
+    ),
+  ];
+  for (old, new, removed, inserted) in cases {
+    let raw = old.iter().zip(paragraphs(old)).map(|((n, _), p)| {
+      let TextItem::Paragraph(p) = p else { unreachable!() };
+      let mut s = String::new();
+      encode(&p, id(*n), &mut s);
+      s
+    });
+    let raw: String = raw.collect();
+    let items = paragraphs(new);
+    let c = change(&raw, Some(id(1)), &items, TAIL, false).unwrap();
+    assert!(same_items(&c.items, &items));
+    let gone: usize = c.edits.iter().map(|e| count(&raw[e.at..e.at + e.remove])).sum();
+    let come: usize = c.edits.iter().map(|e| count(&e.insert)).sum();
+    assert_eq!((gone, come), (removed, inserted), "{old:?} -> {new:?}: {:?}", c.raw);
   }
 }

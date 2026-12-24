@@ -165,9 +165,10 @@ them are updated in the others.
   of the old one and stays. A paragraph that is moved or brought back is a new one with the id that it was shown with.
 - **A paragraph without a start is edited in place.** It only gets a start when it is emptied, as it would be gone
   otherwise. If the paragraph before it goes, a fence has to stay between them.
-- **Text.** What old and new text begin and end with stays (`common`), whatever its style. A cut never separates what
-  people see as one character: combining marks, joiners, variation selectors, skin tones, tags, Hangul vowels and pairs
-  of regional indicators (`is_cut`). This is a short list, not all of UAX #29, which would need a new dependency.
+- **Text.** What stays is found by `text/diff.rs` (M12-3), whatever its style: what both begin and end with, and of the
+  rest the stretches that are in both. [How](#what-stays-between-changes). A cut never separates what people see as one
+  character: combining marks, joiners, variation selectors, skin tones, tags, Hangul vowels and pairs of regional
+  indicators (`is_cut`). This is a short list, not all of UAX #29, which would need a new dependency.
 - **Marks.** Where nothing changes beside them and the wanted style holds, they are not touched. Elsewhere one mark per
   style stays if it says what is wanted, also if it is not needed, as another device may be changing what makes it so;
   the others go. That includes marks in deleted text: one that opens the style of the text behind it stays.
@@ -179,6 +180,27 @@ them are updated in the others.
 `TextWriter` keeps the pieces and, for paragraphs that are not as `encode` would write them, their raw text, so that it
 does not have to read the document again. If a text cannot be turned into the new one this way (only seen with broken
 tokens from the fuzzer), the paragraphs are written anew.
+
+### What stays between changes
+
+(M12-3) A commit writes several ranges, and text between them is neither deleted nor written again. The store compares
+the texts; the editor does not say which ranges it edited. Undo, a rebase, a paste and a restyle all hand over whole
+contents, so ranges would have to go through all of them, and typing in one place needs no comparison: what is left
+between the common start and end is empty in one of the texts.
+
+1. **Few changes** are found exactly (`few_changes`, Myers), on characters. It gives up after 48 to 192 changes, after
+   16 if it has got nowhere by then, or when it has looked at 8 times the text.
+2. **Otherwise landmarks** say what belongs together: each word of a short text, about 64 places of a long one, chosen
+   by what is written there, so they are the same in both. Only those that are rare in both count, unless there are no
+   others. The longest run in the same order stays, grown as far as the texts are alike, and what is between two of them
+   is compared again, up to 5 times.
+3. **Few and long ranges rather than many tiny ones** (`thin`): a stretch goes that is no longer than what is taken out
+   and what is put in beside it, unless it holds a whole word. Two texts that have less than an eighth in common, and
+   more than a few changes, are different ones. So "house" to "boat" is one replacement.
+4. **An insertion begins where a word does** (`slide`) if it can be said to begin in several places: in `ab |ac |ad`,
+   not in `ab a|c a|d`. What another device puts in there does not come into a word then.
+
+All of it takes time linear in both texts.
 
 **When a block does not show its document.** It shows its imported text until the first update that applies. The document
 has other ids where a log from before M12-8 repeats one, so an edit is compared with the document and not with the block.
@@ -259,9 +281,10 @@ The first three points are about styles only, the others are rare.
   typing device gave it at that time, not those of the deleted paragraph. If another such paragraph comes before it, it
   is shown with another id from then on. A field or style that one device sets at its very beginning is lost if the
   other one puts a paragraph in right before it at the same time.
-- **Several changes in one paragraph in one commit** (M12-3: a replacement of several words, many undo steps at once):
-  what lies between the first and the last of them is written again, as on `main`, and is doubled if the other device
-  does the same there at the same time. A finer comparison can come later without a new format.
+- **Between two changes that are close** (M12-3), letters inside a replaced word, or only spaces, are written again if
+  they are no longer than the changes on both sides, and so can be very short text beside a replacement of more than a
+  kilobyte. They are doubled if the other device does the same there at the same time. A paragraph that is moved is
+  deleted and written again.
 - **Two devices that both paste the same text or both undo the same deletion** have it twice, as on `main`. So has a
   paragraph that both move.
 - **Characters outside the list above** that people see as one (Indic conjuncts, a row of flags) can still be cut.
@@ -275,7 +298,7 @@ The first three points are about styles only, the others are rare.
   deletes and re-inserts restyled characters, anchors survive restyling (unlike `main`). Mapping a raw byte offset to
   `(paragraph, char)` scans only the owning paragraph past marks.
 - **Remote cursors:** also via Yrs `StickyIndex` on `"t"`, anchored to visible characters, `BODY`, or `FENCE` (never to
-  marks, which `settle` may replace). Multi-change commits in one paragraph still rewrite the middle until M12-3 lands.
+  marks, which `settle` may replace). They survive commits that change several places (M12-3).
 - **Tables:** sibling root types in the same Yrs `Doc` (since `"t"` is just one root key).
 
 ## Time and size
@@ -391,6 +414,11 @@ known to the later one, and a `text_replaced` entry for typing that a replacemen
 - `text/marked/tests.rs`: `change` on random texts, what it keeps, linear time (also with many repeated ids). Fuzz
   target `marked_text`: any text is read the same as a whole and in two parts, and can be turned into any other. Its
   seeds and the inputs that once failed are in `fuzz/regressions/marked_text`.
+- `text/diff/tests.rs` (M12-3): what stays between changes and beside large pastes, words that are not torn apart, any
+  two texts, linear time also for texts that repeat themselves.
+- `tests/text_ranges.rs` (M12-3): two devices that change both ends at the same time, the size of an operation, and
+  random histories of two and three devices with several edits per commit: what nobody deleted is there once, in any
+  order of the files. `OXNOTE_RANGE_ROUNDS` for more. All of it fails on one replacement per commit.
 - `text/cases.rs`: whole documents with a given raw text. One test per finding of the design review (repeated ids,
   replaced and joined paragraphs, imported ids and control characters, no start, unknown and broken marks, characters of
   several code points, linear restyling), and random edits of three devices on random raw texts: live, reopened and

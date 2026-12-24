@@ -26,6 +26,7 @@ use yrs::{ClientID, Doc, GetString, Options, ReadTxn, StateVector, Text, Transac
 
 use crate::state::BlockState;
 
+mod diff;
 mod marked;
 mod reading;
 mod waiting;

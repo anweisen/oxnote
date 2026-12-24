@@ -14,6 +14,8 @@
 //! `text_bench removed [n]` measures instead a box out of which `n` (3,000) lines were deleted over time.
 //! `text_bench reads [n]` measures what another device takes for 1, 10 and 100 commits, the first after opening from
 //! a snapshot, and for opening without one, for all of these boxes.
+//! `text_bench ranges [n] [case]` measures commits that change several places at once, median of `n` each, and their
+//! size and what opening the folder takes for each; only the cases whose name has `case` in it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -661,6 +663,133 @@ fn bench_many_boxes_key() {
   );
 }
 
+/// `n` bytes of text with frequent and rare words.
+fn words(seed: u64, n: usize) -> String {
+  let mut state = seed;
+  let mut next = || {
+    state = state
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    (state >> 33) as usize
+  };
+  let common = [
+    "the", "of", "and", "a", "to", "in", "is", "that", "it", "for", "with", "as",
+  ];
+  let mut out = String::with_capacity(n + 16);
+  while out.len() < n {
+    if next() % 5 < 2 {
+      out.push_str(common[next() % common.len()]);
+    } else {
+      // a third of them from few words, the others from many
+      let mut word = if next() % 3 == 0 {
+        next() % 60
+      } else {
+        60 + next() % 6000
+      } * 7919
+        + 26 * 26 * 26;
+      while word > 0 {
+        out.push(char::from(b'a' + (word % 26) as u8));
+        word /= 26;
+      }
+    }
+    out.push(if next() % 12 == 0 { '\n' } else { ' ' });
+  }
+  out.truncate(n);
+  out
+}
+
+type Change = fn(&str, usize) -> String;
+
+/// Time and size of a commit that makes `change` in a paragraph of `text` among `others` more, in turns with the
+/// commit that takes it back.
+fn bench_change(what: &str, text: &str, others: usize, times: usize, change: Change) {
+  if std::env::args().nth(3).is_some_and(|case| !what.contains(&case)) {
+    return;
+  }
+  let mut content = prose_paragraphs(others + 1, 80);
+  let at = others / 2;
+  let set = |content: &mut TextContent, text: String| {
+    if let TextItem::Paragraph(p) = &mut content.items[at] {
+      p.runs = vec![TextRun::plain(text)];
+    }
+  };
+  set(&mut content, text.into());
+  let (nb, _, block) = make_notebook(content.clone());
+  let mut store = Store::create(MemoryStorage::new(), nb.id, Uuid::from_u128(1)).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  let (mut took, mut back, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
+  for i in 0..times {
+    for (new, times) in [(change(text, i), &mut took), (text.to_string(), &mut back)] {
+      set(&mut content, new);
+      let t0 = Instant::now();
+      let op = store.text_update(block, &content).unwrap().expect("change");
+      let update = t0.elapsed();
+      sizes.push(serde_json::to_string(&op).unwrap().len());
+      let t0 = Instant::now();
+      store.apply(vec![op], 1).unwrap();
+      times.push(update + t0.elapsed());
+    }
+  }
+  let reads: Vec<_> = (0..5)
+    .map(|_| {
+      let folder = store.storage().clone();
+      let t0 = Instant::now();
+      let _opened = Store::open(folder, Uuid::from_u128(2)).unwrap();
+      t0.elapsed() / (2 * times as u32)
+    })
+    .collect();
+  println!(
+    "ranges {what:<26} {:>7} B in {:>4} paragraphs: {:8.4}ms back={:8.4}ms read={:8.4}ms bytes={}",
+    text.len(),
+    others + 1,
+    stats(&took[1..]).0,
+    stats(&back[1..]).0,
+    stats(&reads).0,
+    sizes[2],
+  );
+}
+
+fn bench_ranges(times: usize) {
+  let one: Change = |t, i| format!("{}{}{}", &t[..t.len() / 2], i % 10, &t[t.len() / 2..]);
+  let ends: Change = |t, i| format!("{} new {t} more {}", i % 10, i % 7);
+  let inside: Change = |t, i| format!("X{}{}Y", i % 10, &t[1..t.len() - 1]);
+  let other: Change = |t, i| words(1000 + i as u64, t.len());
+  let paste: Change = |t, i| {
+    let (a, b) = t.split_at(t.len() / 2);
+    format!("{a}{}{b}", words(2000 + i as u64, 10_000))
+  };
+  let paste_and_ends: Change = |t, i| {
+    let (a, b) = t.split_at(t.len() / 2);
+    format!("start {a}{}{b} end", words(2000 + i as u64, 10_000))
+  };
+  let ten: Change = |t, i| {
+    let mut out = t.to_string();
+    for n in (0..10).rev() {
+      let at = t.len() * (2 * n + 1) / 20;
+      out.replace_range(at..at + 2, &format!("{} {n}", i % 10));
+    }
+    out
+  };
+  for (others, size) in [(0, 60), (19, 60), (999, 60), (0, 1000), (0, 200_000)] {
+    let text = words(1, size);
+    bench_change("one character", &text, others, times, one);
+    bench_change("both ends", &text, others, times, ends);
+  }
+  for size in [1000, 16_000, 200_000] {
+    let text = words(1, size);
+    bench_change("first and last letter", &text, 0, times, inside);
+    bench_change("ten places", &text, 0, times, ten);
+    bench_change("another text", &text, 0, times, other);
+    bench_change("paste 10 KB", &text, 0, times, paste);
+    bench_change("paste 10 KB, both ends", &text, 0, times, paste_and_ends);
+  }
+  let long: String = words(3, 20_000).split_whitespace().collect();
+  bench_change("one word, both ends", &long, 0, times, inside);
+  bench_change("one word, another one", &long, 0, times, |t, i| {
+    words(1000 + i as u64, t.len()).split_whitespace().collect()
+  });
+}
+
 fn main() {
   let mut args = std::env::args().skip(1);
   let what = args.next();
@@ -671,6 +800,10 @@ fn main() {
       bench_restyle("long_prose", prose_paragraphs(500, 1024));
       bench_big_para();
       bench_many_boxes_key();
+      return;
+    }
+    Some("ranges") => {
+      bench_ranges(lines);
       return;
     }
     Some("removed") => {

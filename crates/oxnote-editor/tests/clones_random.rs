@@ -113,8 +113,6 @@ struct Machine {
   ed: Option<Ed>,
   synced: Files,
   now: i64,
-  /// Types in front of the text.
-  front: bool,
   /// The folder of the open editor lost operations of other ids for good, while the editor wrote as this one. It keeps
   /// what it read of logs that are gone, so what it writes can build on that, until it takes another id or is opened
   /// again.
@@ -328,7 +326,6 @@ impl World {
         ed: None,
         synced: start.files().clone(),
         now: 1_000,
-        front: false,
         stale: None,
         swapped: false,
       })
@@ -383,12 +380,7 @@ impl World {
   }
 
   fn type_into_box(&mut self, i: usize) -> Result<(), String> {
-    // at one end until it is written: an update is one changed stretch of text (M12-3)
-    let pending = |t: &Token| t.machine == i && matches!(t.fate, Fate::Typed);
-    if !self.tokens.iter().any(pending) {
-      self.machines[i].front = self.r.one_in(3);
-    }
-    let front = self.machines[i].front;
+    let front = self.r.one_in(3);
     let text = self.token(i, Fate::Typed);
     let ed = self.machines[i].ed.as_mut().unwrap();
     // opening another box writes the one before

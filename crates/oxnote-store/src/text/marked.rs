@@ -17,6 +17,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+use super::diff;
+
 const MARK: char = '\u{1}';
 const END: char = '\u{2}';
 const START: char = '\u{3}';
@@ -706,11 +708,13 @@ struct New<'a> {
   text: String,
   /// Where each ends.
   runs: Vec<(usize, What)>,
+  /// Where the breaks are.
+  breaks: Vec<usize>,
 }
 
 /// Stand for the start of a paragraph that is to go, and of one to come: they never match.
-const OLD_BREAK: char = START;
-const NEW_BREAK: char = BODY;
+pub(super) const OLD_BREAK: char = START;
+pub(super) const NEW_BREAK: char = BODY;
 static PLAIN: Values = Values::new();
 
 impl<'a> New<'a> {
@@ -719,9 +723,11 @@ impl<'a> New<'a> {
       paragraphs,
       text: String::new(),
       runs: Vec::new(),
+      breaks: Vec::new(),
     };
     for (n, (p, _)) in paragraphs.iter().enumerate() {
       if n > 0 || !paired {
+        out.breaks.push(out.text.len());
         out.text.push(NEW_BREAK);
         out.runs.push((out.text.len(), What::Break(n)));
       }
@@ -775,65 +781,6 @@ impl<'a> New<'a> {
     }
     now
   }
-}
-
-/// Whether `c` belongs to the character before it: the usual combining marks, emoji and Hangul.
-fn joins(c: char) -> bool {
-  matches!(c,
-    '\u{300}'..='\u{36f}' | '\u{483}'..='\u{489}' | '\u{591}'..='\u{5bd}' | '\u{64b}'..='\u{65f}'
-    | '\u{1160}'..='\u{11ff}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200d}'
-    | '\u{20d0}'..='\u{20ff}' | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}'
-    | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
-}
-
-/// Whether what is before and after `at` are no parts of one character as people see it.
-fn is_cut(s: &str, at: usize) -> bool {
-  let Some((before, after)) = s.split_at_checked(at) else {
-    return false;
-  };
-  let (Some(a), Some(b)) = (before.chars().next_back(), after.chars().next()) else {
-    return true;
-  };
-  let flag = |c| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
-  matches!(a, OLD_BREAK | NEW_BREAK)
-    || matches!(b, OLD_BREAK | NEW_BREAK)
-    || !(joins(b) || a == '\u{200d}' || flag(a) && flag(b))
-}
-
-/// Bytes that `a` and `b` have in common at the start and, of the rest, at the end.
-fn common(a: &str, b: &str) -> (usize, usize) {
-  let (x, y) = (a.as_bytes(), b.as_bytes());
-  let blocks = x
-    .as_chunks::<64>()
-    .0
-    .iter()
-    .zip(y.as_chunks::<64>().0.iter())
-    .take_while(|(x, y)| x == y)
-    .count()
-    * 64;
-  let mut start = blocks + x.iter().zip(y).skip(blocks).take_while(|(x, y)| x == y).count();
-  while !(is_cut(a, start) && is_cut(b, start)) {
-    start -= 1;
-  }
-  let (x, y) = (x.get(start..).unwrap_or_default(), y.get(start..).unwrap_or_default());
-  let blocks = x
-    .rchunks_exact(64)
-    .zip(y.rchunks_exact(64))
-    .take_while(|(x, y)| x == y)
-    .count()
-    * 64;
-  let mut end = blocks
-    + x
-      .iter()
-      .rev()
-      .zip(y.iter().rev())
-      .skip(blocks)
-      .take_while(|(x, y)| x == y)
-      .count();
-  while !(is_cut(a, a.len() - end) && is_cut(b, b.len() - end)) {
-    end -= 1;
-  }
-  (start, end)
 }
 
 fn push(out: &mut Vec<Edit>, at: usize, remove: usize, insert: &str) {
@@ -970,15 +917,28 @@ impl<'a> Edits<'a> {
     self.settled(&settled, at);
   }
 
-  /// Text that stays, bytes `raw` among `tokens` and from byte `at` of the new text on. What holds after it, and the
-  /// marks that follow.
-  fn keep(
+  /// The rest of the paragraph `part`, from byte `raw_at` in token `from` on, becomes bytes `put` of the new text. Its
+  /// fence stays its own: what another device types before it stays in front of what comes behind it here. Where what
+  /// follows the fence begins.
+  fn end(
     &mut self,
-    tokens: Range<usize>,
-    raw: Range<usize>,
-    mut at: usize,
-    mut now: &'a Values,
-  ) -> (&'a Values, Vec<&'a Token<'a>>) {
+    from: usize,
+    raw_at: usize,
+    put: Range<usize>,
+    now: &Values,
+    part: Option<&Part>,
+  ) -> (usize, usize) {
+    let Some(part) = part else { return (from, raw_at) };
+    let last = self.tokens(0..part.body.end).last().map_or(0, Token::end);
+    self.replace(from..part.body.end, raw_at..last, put, false, now, &PLAIN);
+    match self.tokens.get(part.body.end).filter(|t| t.kind == Kind::Fence) {
+      Some(fence) => (part.body.end + 1, fence.end()),
+      None => (part.body.end, last),
+    }
+  }
+
+  /// Text that stays, bytes `raw` among `tokens` and from byte `at` of the new text on. What holds after it.
+  fn keep(&mut self, tokens: Range<usize>, raw: Range<usize>, mut at: usize, mut now: &'a Values) -> &'a Values {
     let mut marks = Vec::new();
     let new = self.new;
     for t in self.tokens(tokens) {
@@ -1008,7 +968,7 @@ impl<'a> Edits<'a> {
         }
       }
     }
-    (now, marks)
+    now
   }
 
   /// Bytes `raw` among `tokens` become bytes `put` of the new text, between a text in which `now` holds and one that
@@ -1083,7 +1043,7 @@ impl<'a> Edits<'a> {
 fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId) -> Vec<Edit> {
   let tokens: Vec<Token> = Tokens::new(raw).collect();
   let parts = parts(&tokens, tail);
-  let ((Some(first), Some(last)), Some((p, _))) = ((parts.first(), parts.last()), new.first()) else {
+  let (Some(first), Some((p, _))) = (parts.first(), new.first()) else {
     let mut out = Vec::new();
     push(
       &mut out,
@@ -1100,10 +1060,12 @@ fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId) ->
   let has_object = new.len() == 1 && ends.iter().flatten().any(|t| t.kind == Kind::Object);
   let paired = paired && (first.started || p.runs.iter().any(|r| !r.text.is_empty()) || has_object);
   let mut old = String::with_capacity(raw.len());
-  // where a token's text is in `old`
+  // where a token's text is in `old`, and where the breaks are
   let mut texts: Vec<(usize, usize)> = Vec::new();
+  let mut breaks: Vec<usize> = Vec::new();
   for (n, part) in parts.iter().enumerate() {
     if n > 0 || !paired {
+      breaks.push(old.len());
       old.push(OLD_BREAK);
     }
     for (i, t) in part.body.clone().zip(tokens.get(part.body.clone()).unwrap_or_default()) {
@@ -1114,85 +1076,62 @@ fn edits(raw: &str, paired: bool, new: &[(&Paragraph, NodeId)], tail: NodeId) ->
     }
   }
   let new = New::of(new, paired);
-  let (start, end) = common(&old, &new.text);
   let at = |token: usize| tokens.get(token).map_or(raw.len(), |t| t.at);
-  let token_at = |place: usize| {
-    let n = texts.partition_point(|t| t.0 <= place).checked_sub(1)?;
-    texts.get(n).map(|(from, token)| (*token, at(*token) + place - from))
+  // the token at a place in `old`, and where that is in `raw`
+  let find = |place: usize| {
+    let n = texts.partition_point(|t| t.0 <= place).saturating_sub(1);
+    let (from, token) = texts.get(n).copied().unwrap_or_default();
+    (token, at(token) + place - from)
   };
   let mut e = Edits {
     tokens: &tokens,
     new: &new,
     out: Vec::new(),
   };
-  let mut now = &PLAIN;
-  // the text that both begin with
-  let mut same_to = 0;
+  // What is done so far: the texts up to these places, and in `raw` with what holds there. No paragraph is open before
+  // the first one if that goes.
+  let (mut old_at, mut new_at) = (0, 0);
+  let mut here = None;
   if paired {
     e.fields(first.head.clone(), at(first.head.end), p);
-    let from = at(first.body.start);
-    same_to = if start == 0 {
-      from
-    } else {
-      token_at(start - 1).map_or(from, |t| t.1 + 1)
-    };
-    now = e.keep(first.body.clone(), from..same_to, 0, &first.style).0;
+    here = Some((first.body.start, at(first.body.start), &first.style));
   }
-  let new_end = new.text.len() - end;
-  // the text that both end with
-  let tail = if end > 0 { token_at(old.len() - end) } else { None };
-  let single = parts.len() == 1 || new.paragraphs.len() == 1;
-  if !paired {
-    match tail {
-      Some((token, to)) => e.replace(0..token + 1, 0..to, 0..new_end, true, now, new.style(new_end)),
-      None => push(&mut e.out, 0, raw.len(), &encode_all(new.paragraphs)),
-    }
-  } else if let Some((token, to)) = tail.filter(|_| single) {
-    let tokens = first.body.start..token + 1;
-    e.replace(tokens, same_to..to, start..new_end, false, now, new.style(new_end));
-  } else {
-    // its fence stays its own: what another device types before it stays in front of what comes behind it here
-    let breaks = new.runs.iter().find(|r| matches!(r.1, What::Break(_)));
-    let first_end = breaks.map_or(new.text.len(), |r| r.0 - NEW_BREAK.len_utf8());
-    e.replace(
-      first.body.clone(),
-      same_to..at(first.body.end),
-      start..first_end,
-      false,
-      now,
-      &PLAIN,
-    );
-    let fence = tokens.get(first.body.end).filter(|t| t.kind == Kind::Fence);
-    let rest = parts
-      .get(1)
-      .map_or(fence.map_or(at(first.body.end), Token::end), |p| at(p.first));
-    match (tail, parts.get(1)) {
-      (Some((token, to)), Some(second)) => {
-        e.replace(
-          second.first..token + 1,
-          rest..to,
-          first_end..new_end,
-          true,
-          &PLAIN,
-          new.style(new_end),
-        );
+  // paragraphs begun before a place
+  let begun = |breaks: &[usize], place: usize| breaks.partition_point(|b| *b < place);
+  let part_at = |place: usize| parts.get((begun(&breaks, place) + usize::from(paired)).saturating_sub(1));
+  for s in diff::same(&old, &new.text) {
+    let (token, to) = find(s.old);
+    let want = new.style(s.new);
+    let ends = begun(&breaks, old_at) < begun(&breaks, s.old);
+    let comes = new.breaks.get(begun(&new.breaks, new_at)).filter(|b| **b < s.new);
+    match (here, comes) {
+      (None, _) => e.replace(0..token + 1, 0..to, 0..s.new, true, &PLAIN, want),
+      (Some((from, raw_at, now)), Some(end)) if ends => {
+        let rest = e.end(from, raw_at, new_at..*end, now, part_at(old_at));
+        let next = parts.get(begun(&breaks, old_at) + usize::from(paired));
+        let next = next.map_or(rest, |p| (p.first, at(p.first)));
+        e.replace(next.0..token + 1, next.1..to, *end..s.new, true, &PLAIN, want);
       }
-      (_, second) => {
-        let remove = second.map_or(0, |_| raw.len() - rest);
-        push(
-          &mut e.out,
-          rest,
-          remove,
-          &encode_all(new.paragraphs.get(1..).unwrap_or_default()),
-        );
-      }
+      (Some((from, raw_at, now)), _) => e.replace(from..token + 1, raw_at..to, new_at..s.new, false, now, want),
     }
+    (old_at, new_at) = (s.old_end(), s.new_end());
+    let (last, end) = find(old_at - 1);
+    here = Some((last, end + 1, e.keep(token..last + 1, to..end + 1, s.new, want)));
   }
-  if let Some((token, from)) = tail {
-    let to = at(last.body.end);
-    let (now, marks) = e.keep(token..last.body.end, from..to, new_end, new.style(new_end));
-    e.untouched(&marks, now, &PLAIN, to);
+  let Some((from, raw_at, now)) = here else {
+    push(&mut e.out, 0, raw.len(), &encode_all(new.paragraphs));
+    return e.out;
+  };
+  let comes = begun(&new.breaks, new_at);
+  let end = new.breaks.get(comes).copied().unwrap_or(new.text.len());
+  let (_, mut rest) = e.end(from, raw_at, new_at..end, now, part_at(old_at));
+  let mut remove = 0;
+  if let Some(next) = parts.get(begun(&breaks, old_at) + usize::from(paired)) {
+    rest = at(next.first);
+    remove = raw.len() - rest;
   }
+  let come = new.paragraphs.get(comes + usize::from(paired)..).unwrap_or_default();
+  push(&mut e.out, rest, remove, &encode_all(come));
   e.out
 }
 

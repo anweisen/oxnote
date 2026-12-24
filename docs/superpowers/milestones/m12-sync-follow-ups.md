@@ -88,7 +88,15 @@ and one conflict is reported that names the block and A. Today none is; the text
 
 ### M12-3 Two text changes in one commit are written as one
 
-Status: open (from the M12-1 review, 2026-12-22; older than M12).
+Status: implemented, in review (2026-12-24; from the M12-1 review, 2026-12-22; older than M12). The store compares the
+old and the new text (`text/diff.rs`) and writes several ranges; the format is unchanged. How, and what is still written
+again: "What stays between changes" and "What stays imperfect" in `specs/2026-12-23-m12-text-format-design.md`.
+
+- Both ends of a 200 KB paragraph changed: 0.67 -> 0.15 ms, the operation 266,822 -> 147 bytes, reading it 1.20 ->
+  0.01 ms. Typing in one place, restyling, refresh and opening take as long as before.
+- Slower, once per commit: another text in place of 1, 16 and 200 KB (+0.005, +0.010, +0.07 ms), ten places in 1 KB
+  (+0.015 ms), a paste of 10 KB and both ends changed in 1 KB (+0.015 ms). Yrs takes about 0.001 ms per range, the rest
+  is the comparison.
 
 Problem: the editor commits a text box when typing pauses. Changes at its start and its end in one commit are written as
 one replacement of everything between them. When two devices do that at the same time, the merged text holds the
