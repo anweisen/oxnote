@@ -110,6 +110,12 @@ reports.
   each stroke to its nearest neighbour that stays. Since M12-6 the store knows the place of an erased stroke, also in a
   layer that undo made again under a new id (`take_stroke_order`), so the anchor only matters for strokes the layer never
   had.
+- Moved ink that a picture, PDF page or text box with a picture above its layer would hide goes above it, like ink drawn
+  there (M18-5, `editor/lift.rs`). If that is so for one selected stroke, all of them go, in the order they are drawn
+  in: it looks as it did while dragged. They go to the topmost layer with the same anchor if that is above all of them
+  and not hidden there, else to a new one. Otherwise strokes stay in their layers, also when they leave a picture. The
+  anchor stays: loose ink dropped on a PDF page stays loose. Undo moves them back and leaves a new layer empty, as
+  another device may have put ink into it.
 - The ink layer is one block at (0, 0) on top of the page, created in the first stroke's undo step (undoing that
   stroke removes it again). The eraser end of a pen erases with any tool; one gesture is one undo step;
   a stroke snapped to a shape by holding still is two, the first undo gives the drawn ink back (M18-1).

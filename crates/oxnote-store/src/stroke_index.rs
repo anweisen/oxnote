@@ -174,6 +174,11 @@ impl StrokeIndex {
     self.get(id).is_some()
   }
 
+  /// Whether the stroke is there; for a filled index.
+  pub(crate) fn has(&self, id: StrokeId) -> bool {
+    self.get(id).is_some_and(|v| v & GONE == 0)
+  }
+
   fn get(&self, id: StrokeId) -> Option<u64> {
     let recent = match self.recent.is_empty() {
       true => None,

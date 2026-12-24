@@ -194,7 +194,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
 /// The ink blocks of a page with `anchor` (a PDF page or a PDF page block), in drawing order. There is more than one
 /// when ink went above a picture that lies over the first.
-fn layers_in(data: &PageData, anchor: Anchor) -> Vec<BlockId> {
+pub(super) fn layers_in(data: &PageData, anchor: Anchor) -> Vec<BlockId> {
   let mut layers: Vec<(&str, BlockId)> = data
     .blocks
     .iter()
@@ -206,7 +206,7 @@ fn layers_in(data: &PageData, anchor: Anchor) -> Vec<BlockId> {
 }
 
 /// A logical page anchor resolves to the first printout in drawing order.
-fn first_printouts(blocks: &[&Block]) -> HashMap<PdfPageRef, BlockId> {
+pub(super) fn first_printouts(blocks: &[&Block]) -> HashMap<PdfPageRef, BlockId> {
   let mut first = HashMap::new();
   for b in blocks {
     if let BlockContent::PdfPage(p) = &b.content {

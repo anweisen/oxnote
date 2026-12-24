@@ -142,6 +142,18 @@ pub enum Op {
     block: BlockId,
     ids: Vec<StrokeId>,
   },
+  /// Strokes go from ink block `from` to `to` on the same page, as they are here. A stroke is in one ink block at a time:
+  /// whichever operation puts it into one last takes it out of the other, also if another device moved it on meanwhile.
+  /// Erased ones stay erased. New ones in `to` go behind `after` as for [`Op::AddStrokes`]; one that comes back to a
+  /// block goes to its place there.
+  MoveStrokes {
+    from: BlockId,
+    to: BlockId,
+    #[serde(with = "crate::compact::strokes")]
+    strokes: Vec<Stroke>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "patch")]
+    after: Patch<StrokeId>,
+  },
   /// `block`, which is created next, takes over where the strokes of `from` were, erased ones too: undo makes a deleted
   /// ink block again under another id, and may bring back more of its strokes later.
   TakeStrokeOrder {
@@ -171,7 +183,9 @@ impl Op {
     match self {
       Op::CreateBlock { block, .. } => block.content.canonicalize_ink(),
       Op::UpdateBlock { content: Some(c), .. } => c.canonicalize_ink(),
-      Op::AddStrokes { strokes, .. } => strokes.iter_mut().for_each(Stroke::canonicalize),
+      Op::AddStrokes { strokes, .. } | Op::MoveStrokes { strokes, .. } => {
+        strokes.iter_mut().for_each(Stroke::canonicalize)
+      }
       _ => {}
     }
   }
@@ -255,7 +269,7 @@ impl Op {
         content,
         ..
       } => position.is_some_and(pt) || size.flatten().is_some_and(sz) || content.as_ref().is_some_and(content_bad),
-      Op::AddStrokes { strokes, .. } => ink(strokes),
+      Op::AddStrokes { strokes, .. } | Op::MoveStrokes { strokes, .. } => ink(strokes),
       Op::PutDocument { document } => {
         document.pages.iter().any(|p| p.size.is_some_and(sz))
           || document.removed.iter().any(|r| r.page.size.is_some_and(sz))
@@ -352,7 +366,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    14,
+    15,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -367,6 +381,7 @@ mod tests {
      DeleteBlock: id\n\
      AddStrokes: block strokes after revive\n\
      RemoveStrokes: block ids\n\
+     MoveStrokes: from to strokes after\n\
      TakeStrokeOrder: page block from\n\
      TextUpdate: text update\n\
      AddAsset: asset\n\

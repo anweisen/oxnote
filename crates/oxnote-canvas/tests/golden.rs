@@ -5611,6 +5611,134 @@ fn highlighter_over_a_pdf_page_looks_the_same_while_it_is_dragged() {
   assert!(render_to_rgba(d, q, &mut dragged, &v) == before, "put back");
 }
 
+/// Ink dragged from below a picture onto it looks the same while it is dragged, after the drop, when the page is prepared
+/// again and after a restart; undo and redo as well. The drop draws nothing twice and needs no prepare (M18-5).
+#[test]
+fn ink_dropped_on_a_picture_looks_as_it_did_while_dragged() {
+  use oxnote_editor::{Editor, Item};
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mut nb = Notebook::new("t");
+  let mut assets = MemoryAssetStore::new();
+  let [scan, card, _] = pictures(&mut nb, &mut assets);
+  let rows: Vec<_> = [
+    (InkTool::Pen, 3.0, 20.0),
+    (InkTool::Highlighter, 14.0, 26.0),
+    (InkTool::Pen, 3.0, 44.0),
+  ]
+  .into_iter()
+  .map(|(tool, width, y)| {
+    let color = if tool == InkTool::Pen {
+      Color::rgb(20, 60, 160)
+    } else {
+      YELLOW
+    };
+    stroke(tool, color, width, wave(10.0, y, 12, false))
+  })
+  .collect();
+  let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: rows.clone() }));
+  let mut p = page(vec![
+    ink.clone(),
+    image_block(120.0, 80.0, scan, Size::new(120.0, 90.0)),
+    image_block(180.0, 110.0, card, Size::new(90.0, 90.0)),
+  ]);
+  p.background = Default::default();
+  let id = p.id;
+  nb.entries.push(SectionEntry::Section(Section {
+    id: oxnote_core::SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![p],
+  }));
+  let mut store =
+    oxnote_store::Store::create(oxnote_store::MemoryStorage::new(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+  store.apply(oxnote_store::into_ops(nb), 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(id).unwrap();
+  let size = (380, 300);
+  let v = view(size, 1.0, Point::ZERO);
+  let fresh = |ed: &Editor<oxnote_store::MemoryStorage>| {
+    let mut canvas = plain_canvas(&gpu);
+    canvas.set_page(d, q, &ed.page().unwrap(), &ed.notebook(), &assets);
+    render_to_rgba(d, q, &mut canvas, &v)
+  };
+  let mut canvas = plain_canvas(&gpu);
+  canvas.set_page(d, q, &ed.page().unwrap(), &ed.notebook(), &assets);
+  let start = render_to_rgba(d, q, &mut canvas, &v);
+  ed.take_delta();
+  // as the hosts do it; whether the drop showed the originals again
+  let show = |ed: &mut Editor<oxnote_store::MemoryStorage>, canvas: &mut Canvas, dropped: bool| {
+    let delta = ed.take_delta();
+    assert!(!delta.reload);
+    if dropped {
+      let added: Vec<_> = delta.added_strokes.iter().map(|(b, _, s)| (*b, s.id)).collect();
+      assert!(canvas.lift_covered_by(&added), "every lifted stroke is replaced");
+      canvas.unlift(d, q, false);
+    }
+    let removed = delta.removed_strokes.iter().map(|k| StrokeChange::Remove(*k));
+    let added = delta
+      .added_strokes
+      .iter()
+      .map(|(b, at, s)| StrokeChange::Add(*b, *at, s));
+    {
+      let below = ed.stroke_below(delta.added_strokes.iter().map(|(b, ..)| *b));
+      canvas.update_strokes(d, q, Some(&below), removed.chain(added));
+    }
+    let changed = [delta.changed_blocks, canvas.added_blocks()].concat();
+    let blocks = ed.shown_blocks(&changed);
+    let changes: Vec<_> = blocks
+      .iter()
+      .map(|(id, now)| BlockChange {
+        id: *id,
+        now: now.as_ref().map(|b| PlacedBlock {
+          block: b,
+          origin: b.origin,
+          below: b.below,
+        }),
+      })
+      .collect();
+    let page = ed.page_id().unwrap();
+    let prepare = canvas.update_blocks(d, q, page, &ed.page_context(), &changes);
+    assert!(!prepare, "the page is prepared again");
+  };
+  // from the paper onto both pictures, further on them, and one stroke back off them
+  let mut looks = vec![start];
+  for (n, by) in [(3, (130.0, 80.0)), (3, (20.0, 15.0)), (1, (-140.0, 90.0))] {
+    let at = ed.page().unwrap();
+    let strokes = at.blocks.iter().filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes.iter().map(|s| Item::Stroke(b.id, s.id))),
+      _ => None,
+    });
+    let items: Vec<_> = strokes.flatten().take(n).collect();
+    assert_eq!(items.len(), n);
+    ed.select(items);
+    canvas.lift(d, q, &ed.selected_strokes().unwrap());
+    let by = Point::new(by.0, by.1);
+    canvas.set_lift_offset(q, by);
+    let dragged = render_to_rgba(d, q, &mut canvas, &v);
+    ed.move_selection(by.x, by.y).unwrap();
+    show(&mut ed, &mut canvas, true);
+    let dropped = render_to_rgba(d, q, &mut canvas, &v);
+    assert_looks_like(&dropped, &dragged, "dropped");
+    assert_looks_like(&fresh(&ed), &dropped, "prepared again");
+    let storage = ed.store().unwrap().storage().clone();
+    let mut again = Editor::new(oxnote_store::Store::open(storage, uuid::Uuid::from_u128(1)).unwrap());
+    again.open_page(id).unwrap();
+    assert!(fresh(&again) == fresh(&ed), "opened again");
+    looks.push(dropped);
+  }
+  for back in [true, false] {
+    let steps: Vec<usize> = if back { vec![2, 1, 0] } else { vec![1, 2, 3] };
+    for i in steps {
+      if back { ed.undo() } else { ed.redo() }.unwrap();
+      show(&mut ed, &mut canvas, false);
+      let what = format!("back: {back}, {i} steps");
+      assert_looks_like(&render_to_rgba(d, q, &mut canvas, &v), &looks[i], &what);
+      assert_looks_like(&fresh(&ed), &looks[i], &format!("{what}, prepared again"));
+    }
+  }
+}
+
 /// A white 80x60 scan with black bars, a grey card half see-through at the right and [`disc_png`], as assets.
 fn pictures(nb: &mut Notebook, store: &mut MemoryAssetStore) -> [oxnote_core::AssetId; 3] {
   let png = |img: image::RgbaImage| {

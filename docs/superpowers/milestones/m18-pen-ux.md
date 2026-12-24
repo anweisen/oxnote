@@ -214,7 +214,22 @@ browser test, and the frame cost of a page with 100 printouts.
 
 ### M18-5 Ink moved onto a picture
 
-Status: open (found in the review of M18-4, 2026-12-22).
+Status: in progress since 2026-12-24 (found in the review of M18-4, 2026-12-22).
+
+- Dragged ink that a picture, PDF page or text box with a picture above its layer would hide goes on top when it is
+  dropped, in one undo step, and looks as it did while dragged, after a rebuild and after a restart. If that is so for
+  one selected stroke, all of them go, in the order they are drawn in; otherwise all stay in their layers, also when
+  they leave a picture. Ink keeps its anchor. Rules: `specs/2026-12-04-m4-editor-design.md`. There is no pasting of ink
+  yet: it would add strokes where drawn ones go.
+- Strokes keep their ids in the new operation `move_strokes`, so two devices that move, erase or bring back the same
+  ink end up with each stroke once (6,000 random histories of three devices, `tests/moved_ink.rs`). Rules and limits:
+  `specs/2026-12-04-m2-store-design.md`. Snapshot format 15.
+- Undo leaves the new layer there, empty.
+- Drop on a picture, 20,000 strokes in 200 blocks, editor part, before and after (`--example move_bench`, medians): 20
+  strokes 0.15 and 0.20 ms, 200 strokes 0.82 and 1.01 ms, 2,000 strokes 8.6 and 11.0 ms; 2,000 strokes of 2,000
+  imported blocks 12.3 and 19.3 ms. Dropped beside a picture, picked up and dragged: unchanged. Up to 256 strokes the
+  page is not prepared again after the drop, which it was before.
+- Ink selected together with the PDF page it is on moved twice as far as the page; fixed.
 
 Problem:
 - Ink dragged or pasted onto a picture that lies above its layer shows on the picture while it is dragged and is hidden

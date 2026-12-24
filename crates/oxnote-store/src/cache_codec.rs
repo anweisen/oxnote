@@ -22,7 +22,7 @@ use oxnote_core::ink::packed;
 use oxnote_core::{BlockContent, BlockId, Color, ContentHash, InkContent, InkTool, PageId, Point, Stroke, StrokeId};
 use uuid::Uuid;
 
-use crate::conflict::{IdMap, PageConflicts};
+use crate::conflict::{IdMap, IdSet, PageConflicts};
 use crate::state::{BlockState, KeptOrder, PageData};
 use crate::stroke_index::StrokeIndex;
 use crate::text::{SavedTextDocs, TextDocs};
@@ -323,6 +323,10 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, Conte
     }
   }
   encode_orders(&mut w, data);
+  let mut moved: Vec<_> = data.moved().iter().collect();
+  moved.sort_unstable();
+  w.len(moved.len());
+  moved.iter().for_each(|id| w.id(id.0));
   w.json(&data.texts.to_saved())?;
   w.json(&data.conflicts)?;
   Ok(w.finish_hashed())
@@ -402,12 +406,14 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
     }
   }
   let orders = decode_orders(&mut r)?;
+  let n = r.count(16)?;
+  let moved: IdSet<StrokeId> = (0..n).map(|_| r.id().map(StrokeId)).collect::<Result<_, _>>()?;
   let texts: SavedTextDocs = r.json()?;
   let conflicts: PageConflicts = r.json()?;
   r.end()?;
   Ok((
     page,
-    PageData::from_parts(blocks, indexes, orders, TextDocs::from_saved(texts), conflicts),
+    PageData::from_parts(blocks, indexes, orders, moved, TextDocs::from_saved(texts), conflicts),
   ))
 }
 
@@ -618,7 +624,15 @@ mod tests {
       (deleted, KeptOrder::Here(ids.into())),
       (BlockId::new(), KeptOrder::Moved(deleted)),
     ]);
-    PageData::from_parts(blocks, indexes, orders, TextDocs::default(), PageConflicts::default())
+    let moved = IdSet::from_iter(ids);
+    PageData::from_parts(
+      blocks,
+      indexes,
+      orders,
+      moved,
+      TextDocs::default(),
+      PageConflicts::default(),
+    )
   }
 
   #[test]
@@ -633,6 +647,7 @@ mod tests {
     assert_eq!(back.blocks, data.blocks);
     assert_eq!(back.counts(), data.counts());
     assert_eq!(back.kept_orders(), data.kept_orders());
+    assert_eq!(back.moved(), data.moved());
     let ink = data
       .blocks
       .iter()

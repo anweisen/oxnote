@@ -157,6 +157,50 @@ fn a_block_that_holds_a_stroke_twice_comes_back_from_a_snapshot() {
   }
 }
 
+/// One device erases a stroke before another one moves it to a second block, and takes that back. The move is the later
+/// one and does nothing then, but what the second device does with the stroke afterwards names the second block.
+#[test]
+fn a_stroke_that_was_erased_when_it_was_moved_comes_back_once() {
+  let s: Vec<_> = (0..2).map(|i| stroke(i as f32)).collect();
+  let (mut all, block) = devices(2, s.clone());
+  let [here, there] = &mut all[..] else { panic!() };
+  let page = here.block(block).unwrap().unwrap().page;
+  let layer = ink_block(Vec::new());
+  let to = layer.id;
+  let pos = "a1".into();
+  let create = Op::CreateBlock {
+    page,
+    pos,
+    block: layer,
+  };
+  there.apply(vec![erase(block, &[&s[0]])], 3).unwrap();
+  get_ahead(here);
+  let strokes_of = |s: &Stroke| vec![s.clone()];
+  let go = Op::MoveStrokes {
+    from: block,
+    to,
+    strokes: strokes_of(&s[0]),
+    after: None,
+  };
+  here.apply(vec![create, go], 3).unwrap();
+  let before = here.storage().clone();
+  // brought back where it was by the one, then changed in the new layer by the other
+  copy_files(&before, there.storage_mut());
+  there.refresh().unwrap();
+  there.apply(vec![revive(block, &[&s[0]], None)], 4).unwrap();
+  get_ahead(here);
+  get_ahead(here);
+  let add = Op::AddStrokes {
+    block: to,
+    strokes: strokes_of(&s[0]),
+    after: None,
+    revive: false,
+  };
+  here.apply(vec![add], 5).unwrap();
+  assert_eq!(settle(&mut all, block), [s[1].id]);
+  assert_eq!(settle(&mut all, to), [s[0].id]);
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -234,9 +278,36 @@ struct PageModel {
   kept: HashMap<BlockId, Result<Vec<StrokeId>, BlockId>>,
   erased: HashSet<StrokeId>,
   deleted: HashSet<BlockId>,
+  /// The strokes that went from one block to another, or were to.
+  moved: HashSet<StrokeId>,
 }
 
 impl PageModel {
+  /// Of `ids` those that were moved and that `block` has not, though nobody erased them.
+  fn moved_away(&self, block: BlockId, ids: impl Iterator<Item = StrokeId>) -> Vec<StrokeId> {
+    let Some(m) = self.blocks.get(&block) else {
+      return Vec::new();
+    };
+    let has = |id| m.at(id).is_some_and(|i| m.order[i].1);
+    ids
+      .filter(|id| self.moved.contains(id) && !has(*id) && !self.erased.contains(id))
+      .collect()
+  }
+
+  fn take_elsewhere(&mut self, ids: &[StrokeId], block: BlockId) {
+    let others = self.blocks.iter_mut().filter(|(id, _)| **id != block);
+    for s in others.flat_map(|(_, m)| &mut m.order) {
+      s.1 &= !ids.contains(&s.0);
+    }
+  }
+
+  fn take_strokes_of(&mut self, block: BlockId, content: &BlockContent) {
+    let BlockContent::Ink(ink) = content else { panic!() };
+    let mut ids = ids(&ink.strokes);
+    ids.retain(|id| self.moved.contains(id));
+    self.take_elsewhere(&ids, block);
+  }
+
   /// The block that has the strokes of a deleted one now.
   fn owner(&self, mut block: BlockId) -> BlockId {
     while let Some(Err(to)) = self.kept.get(&block) {
@@ -256,6 +327,7 @@ impl PageModel {
   fn apply(&mut self, op: &Op) {
     match op {
       Op::CreateBlock { block, .. } if !self.deleted.contains(&block.id) => {
+        self.take_strokes_of(block.id, &block.content);
         // another device may have taken them over since
         let kept = self.order_of(self.owner(block.id)).unwrap_or_default();
         self.kept.remove(&block.id);
@@ -266,7 +338,8 @@ impl PageModel {
       }
       Op::UpdateBlock {
         id, content: Some(c), ..
-      } => {
+      } if self.blocks.contains_key(id) => {
+        self.take_strokes_of(*id, c);
         self.blocks.get_mut(id).into_iter().for_each(|m| m.replace(c));
       }
       Op::DeleteBlock { id } => {
@@ -288,7 +361,35 @@ impl PageModel {
         }
         self.kept.insert(*block, Ok(order));
       }
+      Op::MoveStrokes {
+        from,
+        to,
+        strokes,
+        after,
+      } => {
+        if self.blocks.contains_key(to) || self.blocks.contains_key(from) {
+          self.moved.extend(strokes.iter().map(|s| s.id));
+        }
+        let mut strokes = strokes.clone();
+        strokes.retain(|s| !self.erased.contains(&s.id));
+        if !self.blocks.contains_key(to) {
+          return;
+        }
+        if from != to {
+          let mut absent = ids(&strokes);
+          for s in self.blocks.get_mut(from).into_iter().flat_map(|m| &mut m.order) {
+            if s.1 && absent.contains(&s.0) {
+              s.1 = false;
+              absent.retain(|id| *id != s.0);
+            }
+          }
+          self.take_elsewhere(&absent, *to);
+        }
+        self.blocks.get_mut(to).unwrap().add(&strokes, *after);
+      }
       Op::RemoveStrokes { block, ids } => {
+        let away = self.moved_away(*block, ids.iter().copied());
+        self.take_elsewhere(&away, *block);
         self.erased.extend(ids);
         for s in self.blocks.get_mut(block).into_iter().flat_map(|m| &mut m.order) {
           s.1 &= !ids.contains(&s.0);
@@ -300,6 +401,8 @@ impl PageModel {
         after,
         revive,
       } => {
+        let away = self.moved_away(*block, strokes.iter().map(|s| s.id));
+        self.take_elsewhere(&away, *block);
         let mut strokes = strokes.clone();
         match revive {
           true => self.erased.retain(|id| !strokes.iter().any(|s| s.id == *id)),
@@ -370,7 +473,7 @@ fn random_history(seed: u64) {
     } else {
       strokes(&all[i], block)
     };
-    let op = match rng.below(23) {
+    let op = match rng.below(29) {
       0 | 1 => {
         let from = all[(i + 1 + rng.below(2)) % 3].storage().clone();
         copy_files(&from, all[i].storage_mut());
@@ -463,6 +566,30 @@ fn random_history(seed: u64) {
         take
       }),
       _ if blocks.is_empty() => None,
+      23 if blocks.len() < 4 => {
+        let mut second = ink_block(Vec::new());
+        second.id = BlockId(Uuid::from_u128(1000 + step as u128));
+        let pos = "a2".into();
+        Some(Op::CreateBlock {
+          page,
+          pos,
+          block: second,
+        })
+      }
+      24..=28 => {
+        // from where they are or were, now and then to a block that is gone
+        let mut strokes: Vec<_> = now.iter().skip(rng.below(now.len())).take(3).cloned().collect();
+        strokes.extend((0..rng.below(2)).map(|_| rng.pick(&known).unwrap()));
+        let gone: Vec<_> = gone.iter().map(|b| b.id).collect();
+        let others = if rng.below(6) == 0 { &gone } else { &blocks };
+        let after = (rng.below(2) == 0).then(|| rng.pick(&known).map(|s| s.id));
+        rng.pick(others).map(|to| Op::MoveStrokes {
+          from: block,
+          to,
+          strokes,
+          after,
+        })
+      }
       _ => {
         let old = all[i].block(block).unwrap().unwrap();
         let mut again = old.block;

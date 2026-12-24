@@ -197,6 +197,7 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` | tombstone |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
+| `move_strokes {from, to, strokes, after?}` | strokes go from ink block `from` to `to` and keep their ids (M18-5), see below |
 | `take_stroke_order {page, block, from}` | `block`, created next, goes on from the deleted ink block `from`: its strokes have the places they had there (M12-6) |
 | `text_update {text, update}` | Yrs update of a text block's text (M6), for one text only (M12-9): `text` is base64url of the block id (16 bytes) and the text id (8 bytes, little endian): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
@@ -230,6 +231,13 @@ Conflict rules, all following from replay order:
   too. The state gives every stroke a block ever had a sortable label (`oxnote-store/src/stroke_index.rs`); erasing sets
   a bit in it, so no other stroke is touched. The page file holds id and place of the erased ones, about 20 bytes each.
   A whole new content counts what it leaves out as erased.
+- A stroke is in one ink block at a time (M18-5, 2026-12-24): the later of two `move_strokes` decides where, and takes
+  it out of wherever it was. An erased stroke stays erased; a move to a block that is gone does nothing. What another
+  device writes for a stroke in the block it knew it in (`add_strokes`, `remove_strokes`, a whole new content) holds for
+  the stroke where it is by then: a later change brings it back to that block, an erase erases it. For this a page keeps
+  the ids of the strokes a `move_strokes` ever named, erased ones too (16 bytes each); a page without any does no extra
+  work. Limits: ink moved into a layer that another device deletes at the same time goes with it, and an erase that
+  names a deleted block does not reach a stroke that was moved out of it.
 - A deleted ink block leaves the order of its strokes in the page (16 bytes each). Undo makes the block again under
   another id, as a deleted id never comes back, and `take_stroke_order` before its `create_block` hands the order over.
   If another device took it first, the order comes from the block that has it now. Without strokes to hand over (the
@@ -285,7 +293,8 @@ Conflict rules, all following from replay order:
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
-  places of erased strokes and 14 for the stroke orders of deleted ink blocks (both M12-6). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6) and 15 for strokes that moved to
+  another block (M18-5). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

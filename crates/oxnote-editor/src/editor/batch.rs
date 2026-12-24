@@ -14,8 +14,8 @@ use oxnote_ink::{FastMap, FastSet};
 use oxnote_store::state::apply_stroke_ops;
 use oxnote_store::{BlockState, FailedAppend, Op, Storage, Store};
 
-use super::{Editor, EditorError, FailedText, Source};
-use crate::change::{Change, Placed, TextEdit, compact, into_inverse_group};
+use super::{Editor, EditorError, FailedText, Item, Source};
+use crate::change::{Change, Placed, Spot, TextEdit, compact, into_inverse_group};
 
 /// Outcome of a multi-step undo/redo batch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +62,8 @@ enum PendingOp {
   },
   InsertStrokes {
     block: BlockId,
+    /// The ink block they come from.
+    from: Option<BlockId>,
     strokes: Vec<Stroke>,
     after: Option<StrokeId>,
     /// True while same-anchor strokes are pushed in reverse order; reversed once on emit for O(K) total work.
@@ -84,6 +86,7 @@ impl PendingOp {
       }),
       PendingOp::InsertStrokes {
         block,
+        from,
         mut strokes,
         after,
         reversed,
@@ -91,6 +94,14 @@ impl PendingOp {
       } => {
         if reversed {
           strokes.reverse();
+        }
+        if let Some(from) = from {
+          return Some(Op::MoveStrokes {
+            from,
+            to: block,
+            strokes,
+            after: Some(after),
+          });
         }
         Some(Op::AddStrokes {
           block,
@@ -116,13 +127,23 @@ impl PendingOp {
         index: FastMap::default(),
       },
       PendingOp::InsertStrokes {
+        from: Some(from),
+        strokes,
+        ..
+      } if *from == id => PendingOp::RemoveStrokes {
+        block: id,
+        ids: strokes.iter().map(|s| s.id).collect(),
+      },
+      PendingOp::InsertStrokes {
         block,
         strokes,
         after,
         reversed,
         erased,
+        ..
       } if *block == id => PendingOp::InsertStrokes {
         block: id,
+        from: None,
         strokes: strokes.clone(),
         after: *after,
         reversed: *reversed,
@@ -460,24 +481,27 @@ impl Batch {
     });
   }
 
-  /// `had`: whether the block had a stroke.
+  /// `from`: the block it comes from. `had`: whether the block had a stroke.
   fn push_stroke_insert(
     &mut self,
     block: BlockId,
+    from: Option<BlockId>,
     t: Stroke,
     anchor: Option<StrokeId>,
     had: impl Fn(StrokeId) -> bool,
   ) {
     self.stroke_ops_blocks.insert(block);
+    self.stroke_ops_blocks.extend(from);
     self.est_commit_us += stroke_payload_us(&t);
     if let Some(PendingOp::InsertStrokes {
       block: pb,
+      from: pf,
       strokes,
       after,
       reversed,
       erased,
     }) = self.pending_ops.last_mut()
-      && *pb == block
+      && (*pb, *pf) == (block, from)
     {
       let joined = if *erased == Some(true) {
         had(t.id)
@@ -496,6 +520,7 @@ impl Batch {
     }
     self.push(PendingOp::InsertStrokes {
       block,
+      from,
       strokes: vec![t],
       after: anchor,
       reversed: false,
@@ -639,6 +664,7 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
     // On invert, `from` becomes `to`.
     Change::Stroke { from: Some(s), .. } => stroke_payload_us(s),
     Change::Stroke { from: None, .. } => 3,
+    Change::Move { from, .. } => 3 + stroke_payload_us(&from.stroke),
     Change::Block {
       from: Some(p),
       to: Some(t),
@@ -823,6 +849,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
     if !batch.steps.is_empty() {
       any_changed |= self.commit_history_batch(batch, undo)?;
+      let stack = if undo { &self.redo } else { &self.undo };
+      let moves = stack.iter().rev().take(steps_done).rev().flatten();
+      follow(&mut self.selection, moves);
     }
     self.prune_selection();
     self.trim()?;
@@ -896,6 +925,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
         Change::Document { id, from, to } => {
           self.stage_document(batch, id, from, to, check, applied);
+        }
+        Change::Move { from, to } => {
+          let mut group = vec![(from, to)];
+          while let Some(Change::Move { .. }) = iter.peek()
+            && let Some(mut next) = iter.next()
+          {
+            if !batch.remap.is_empty() {
+              next.remap(&batch.remap);
+            }
+            if let Change::Move { from, to } = next {
+              group.push((from, to));
+            }
+          }
+          self.stage_moves(batch, group, check, applied)?;
         }
         Change::Swap(mut swap_changes) => {
           let Some(Change::Stroke { block, .. }) = swap_changes.first() else {
@@ -1314,7 +1357,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         (false, Some(t)) => {
           *batch.stroke_delta.entry(block).or_default() += 1;
           let had = |s| data.is_some_and(|p| p.had_stroke(block, s));
-          batch.push_stroke_insert(block, t.clone(), anchor, had)
+          batch.push_stroke_insert(block, None, t.clone(), anchor, had)
         }
         (false, None) => continue,
       }
@@ -1327,6 +1370,75 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       });
     }
     Ok(())
+  }
+
+  /// Strokes that go from one ink block to another. One that is not where it comes from any more, or whose new block is
+  /// gone, stays as it is.
+  fn stage_moves(
+    &mut self,
+    batch: &mut Batch,
+    group: Vec<(Spot, Spot)>,
+    check: bool,
+    applied: &mut Vec<Change>,
+  ) -> Result<(), EditorError> {
+    let mut ready = None;
+    for (mut from, mut to) in group {
+      if ready != Some((from.block, to.block)) {
+        for block in [from.block, to.block] {
+          self.load_block(block)?;
+          self.ensure_stroke_index(block);
+          batch.index_replaced(block);
+        }
+        ready = Some((from.block, to.block));
+      }
+      let there = match batch.blocks.get(&to.block) {
+        Some(entry) => entry.cur.is_some(),
+        None => self.loaded(to.block).is_some(),
+      };
+      let id = from.stroke.id;
+      match self.virtual_stroke(batch, from.block, id) {
+        Some(now) if there && (!check || *now == from.stroke) => {
+          if !check {
+            from.stroke = now.clone();
+            to.stroke.canonicalize();
+          }
+        }
+        _ => continue,
+      }
+      self.set_stroke(batch, (from.block, id), None);
+      self.set_stroke(batch, (to.block, id), Some(to.stroke.clone()));
+      let data = self.loaded(to.block).and_then(|b| self.loaded_page(b.page));
+      let had = |s| data.is_some_and(|p| p.had_stroke(to.block, s));
+      batch.push_stroke_insert(to.block, Some(from.block), to.stroke.clone(), to.anchor, had);
+      applied.push(Change::Move { from, to });
+    }
+    Ok(())
+  }
+
+  /// Notes that a stroke is `to` from here on.
+  fn set_stroke(&self, batch: &mut Batch, key: (BlockId, StrokeId), to: Option<Stroke>) {
+    let base = self.base_stroke(batch, key.0, key.1).cloned();
+    let change = isize::from(to.is_some());
+    let was = match batch.strokes.get_mut(&key) {
+      Some(entry) => {
+        entry.base.get_or_insert(base);
+        entry.touches += 1;
+        std::mem::replace(&mut entry.cur, to).is_some()
+      }
+      None => {
+        let base_present = base.is_some();
+        batch.stroke_keys.push(key);
+        let entry = StrokeEntry {
+          base_present,
+          base: None,
+          cur: to,
+          touches: 1,
+        };
+        batch.strokes.insert(key, entry);
+        base_present
+      }
+    };
+    *batch.stroke_delta.entry(key.0).or_default() += change - isize::from(was);
   }
 
   /// Turns the pending operations into those of the log, in the same order.
@@ -1661,13 +1773,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
     let open_page = self.page;
     let mut moved_blocks = Vec::new();
+    let mut new_ink = Vec::new();
     for &id in &batch.block_order {
       let entry = &batch.blocks[&id];
       if !entry.touched || entry.base == entry.cur {
         continue;
       }
-      drop_cache = true;
       self.bounds.remove(&id);
+      match &entry.cur {
+        Some(p) if entry.base.is_none() && matches!(p.block.content, BlockContent::Ink(_)) => new_ink.push(id),
+        _ => drop_cache = true,
+      }
       if Some(entry.page) == open_page {
         if !self.delta.changed_blocks.contains(&id) {
           self.delta.changed_blocks.push(id);
@@ -1713,6 +1829,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       drop_index = open_page.is_some_and(|p| self.carry_ink(p, &moved_blocks));
     }
 
+    drop_cache = drop_cache || !self.cache_new_ink(&new_ink);
     if drop_cache || drop_index {
       self.invalidate(drop_index);
     }
@@ -1792,6 +1909,30 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       true
     })
+  }
+}
+
+/// Selected strokes that went to another block stay selected.
+pub(super) fn follow<'a>(selection: &mut [Item], changes: impl Iterator<Item = &'a Change>) {
+  if selection.is_empty() {
+    return;
+  }
+  let mut at: Option<FastMap<StrokeId, usize>> = None;
+  for c in changes {
+    let Change::Move { from, to } = c else { continue };
+    let at = at.get_or_insert_with(|| {
+      let strokes = selection.iter().enumerate();
+      let strokes = strokes.filter_map(|(i, item)| match item {
+        Item::Stroke(_, id) => Some((*id, i)),
+        Item::Block(_) => None,
+      });
+      strokes.collect()
+    });
+    if let Some(Item::Stroke(block, _)) = at.get(&from.stroke.id).and_then(|i| selection.get_mut(*i))
+      && *block == from.block
+    {
+      *block = to.block;
+    }
   }
 }
 

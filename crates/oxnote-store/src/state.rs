@@ -101,6 +101,8 @@ pub struct PageData {
   strokes: IdMap<BlockId, StrokeIndex>,
   /// The strokes of ink blocks that are not there any more, see [`Op::TakeStrokeOrder`].
   orders: IdMap<BlockId, KeptOrder>,
+  /// The strokes that an [`Op::MoveStrokes`] named: only these can be elsewhere than an operation says.
+  moved: IdSet<StrokeId>,
   counts: BlockCounts,
   ink_points: usize,
   bytes: usize,
@@ -143,6 +145,7 @@ impl PageData {
     blocks: HashMap<BlockId, BlockState>,
     strokes: IdMap<BlockId, StrokeIndex>,
     orders: IdMap<BlockId, KeptOrder>,
+    moved: IdSet<StrokeId>,
     texts: TextDocs,
     conflicts: PageConflicts,
   ) -> Self {
@@ -150,6 +153,7 @@ impl PageData {
       blocks: HashMap::new(),
       strokes,
       orders,
+      moved,
       texts,
       conflicts,
       ..Default::default()
@@ -173,6 +177,7 @@ impl PageData {
         .map(|(id, s)| (*id, s.snapshot()))
         .collect(),
       orders: self.orders.clone(),
+      moved: self.moved.clone(),
       texts: self.texts.clone(),
       conflicts: self.conflicts.clone(),
       ..Default::default()
@@ -204,6 +209,10 @@ impl PageData {
 
   pub(crate) fn kept_orders(&self) -> &IdMap<BlockId, KeptOrder> {
     &self.orders
+  }
+
+  pub(crate) fn moved(&self) -> &IdSet<StrokeId> {
+    &self.moved
   }
 
   /// Every stroke that ink block `block` has or had, in order; of a deleted block those it had, or of the one that took
@@ -424,6 +433,78 @@ impl PageData {
     let list = &mut ink.strokes;
     let delta = index_of(&mut self.strokes, block, list).remove(list, ids);
     self.add_delta(delta);
+  }
+
+  /// See [`Op::MoveStrokes`]; none of `strokes` is erased, and all of them are in `moved`.
+  fn move_strokes_op(&mut self, from: BlockId, to: BlockId, strokes: Vec<Stroke>, after: Patch<StrokeId>) {
+    if self.ink(to).is_none() {
+      return;
+    }
+    if from != to {
+      let ids: Vec<StrokeId> = strokes.iter().map(|s| s.id).collect();
+      // another device put them elsewhere meanwhile
+      let absent = self.absent(from, &ids);
+      self.remove_strokes_op(from, &ids);
+      self.take_elsewhere(&absent, to);
+    }
+    self.add_strokes_op(to, strokes, after);
+  }
+
+  /// Those of `ids` that ink block `block` does not have now.
+  fn absent(&mut self, block: BlockId, ids: &[StrokeId]) -> Vec<StrokeId> {
+    let Some(b) = self.blocks.get(&block) else {
+      return ids.to_vec();
+    };
+    let BlockContent::Ink(ink) = &b.block.content else {
+      return ids.to_vec();
+    };
+    let index = index_of(&mut self.strokes, block, &ink.strokes);
+    index.fill(&ink.strokes);
+    ids.iter().copied().filter(|id| !index.has(*id)).collect()
+  }
+
+  /// Those of `ids` that may be in another block than `block`; the ones in `erased` are in none.
+  fn moved_away(&mut self, block: BlockId, ids: impl Iterator<Item = StrokeId>, erased: &IdSet<Uuid>) -> Vec<StrokeId> {
+    if self.moved.is_empty() {
+      return Vec::new();
+    }
+    let ids: Vec<StrokeId> = ids
+      .filter(|id| self.moved.contains(id) && !erased.contains(&id.0))
+      .collect();
+    match ids.is_empty() {
+      true => ids,
+      false => self.absent(block, &ids),
+    }
+  }
+
+  /// `block` gets `content` as a whole: its strokes are nowhere else then.
+  fn take_strokes_of(&mut self, block: BlockId, content: &BlockContent) {
+    if let BlockContent::Ink(ink) = content
+      && !self.moved.is_empty()
+    {
+      let ids = ink.strokes.iter().map(|s| s.id);
+      let ids: Vec<StrokeId> = ids.filter(|id| self.moved.contains(id)).collect();
+      self.take_elsewhere(&ids, block);
+    }
+  }
+
+  /// Takes strokes out of all ink blocks but `block`.
+  fn take_elsewhere(&mut self, ids: &[StrokeId], block: BlockId) {
+    if ids.is_empty() {
+      return;
+    }
+    let ids: IdSet<StrokeId> = ids.iter().copied().collect();
+    let mut found = Vec::new();
+    for id in self.blocks.keys().filter(|b| **b != block) {
+      let strokes = self.ink(*id).unwrap_or_default().iter().map(|s| s.id);
+      let there: Vec<StrokeId> = strokes.filter(|s| ids.contains(s)).collect();
+      if !there.is_empty() {
+        found.push((*id, there));
+      }
+    }
+    for (id, there) in found {
+      self.remove_strokes_op(id, &there);
+    }
   }
 
   fn add_delta(&mut self, delta: InkStatsDelta) {
@@ -847,6 +928,7 @@ impl State {
         if let Some(text) = moved {
           data.texts.put(id, text);
         }
+        data.take_strokes_of(id, &block.content);
         data.orders.remove(&id);
         data.strokes.remove(&id);
         data.strokes.extend(index.map(|i| (id, i)));
@@ -873,6 +955,7 @@ impl State {
         };
         if let Some(content) = content {
           let data = self.page_mut(page);
+          data.take_strokes_of(id, &content);
           let index = data.index_with(id, &content);
           data.strokes.remove(&id);
           data.strokes.extend(index.map(|i| (id, i)));
@@ -935,6 +1018,10 @@ impl State {
         after,
         revive,
       } => {
+        let page = self.block_page(block);
+        let data = page.and_then(|p| self.pages.get_mut(&p));
+        let ids = strokes.iter().map(|s| s.id);
+        let away = data.map(|d| d.moved_away(block, ids, &self.meta.deleted));
         if revive {
           strokes.iter().for_each(|s| {
             self.meta.deleted.remove(&s.id.0);
@@ -942,7 +1029,7 @@ impl State {
         } else {
           strokes.retain(|s| !self.meta.deleted.contains(&s.id.0));
         }
-        let Some(page) = self.block_page(block) else {
+        let Some(page) = page else {
           return touched;
         };
         touched = Touched {
@@ -950,12 +1037,41 @@ impl State {
           before: Some(page),
           after: Some(page),
         };
-        self.page_mut(page).add_strokes_op(block, strokes, after);
+        let data = self.page_mut(page);
+        data.take_elsewhere(&away.unwrap_or_default(), block);
+        data.add_strokes_op(block, strokes, after);
+        self.sync_stats(page);
+      }
+      Op::MoveStrokes {
+        from,
+        to,
+        mut strokes,
+        after,
+      } => {
+        let there = self.block_page(to);
+        // erased ones as well: another device may bring one back into the block it knows it in
+        if let Some(home) = there.or_else(|| self.block_page(from)) {
+          let moved = &mut self.page_mut(home).moved;
+          moved.extend(strokes.iter().map(|s| s.id));
+        }
+        strokes.retain(|s| !self.meta.deleted.contains(&s.id.0));
+        let Some(page) = there else {
+          return touched;
+        };
+        touched = Touched {
+          block: Some(to),
+          before: Some(page),
+          after: Some(page),
+        };
+        self.page_mut(page).move_strokes_op(from, to, strokes, after);
         self.sync_stats(page);
       }
       Op::RemoveStrokes { block, ids } => {
+        let page = self.block_page(block);
+        let data = page.and_then(|p| self.pages.get_mut(&p));
+        let away = data.map(|d| d.moved_away(block, ids.iter().copied(), &self.meta.deleted));
         self.meta.deleted.extend(ids.iter().map(|id| id.0));
-        let Some(page) = self.block_page(block) else {
+        let Some(page) = page else {
           return touched;
         };
         touched = Touched {
@@ -963,7 +1079,9 @@ impl State {
           before: Some(page),
           after: Some(page),
         };
-        self.page_mut(page).remove_strokes_op(block, &ids);
+        let data = self.page_mut(page);
+        data.take_elsewhere(&away.unwrap_or_default(), block);
+        data.remove_strokes_op(block, &ids);
         self.sync_stats(page);
       }
       Op::TextUpdate {
@@ -1415,6 +1533,7 @@ mod tests {
         pd.blocks.iter().map(|(&id, b)| (id, (**b).clone())).collect(),
         pd.strokes.clone(),
         pd.orders.clone(),
+        pd.moved.clone(),
         Default::default(),
         Default::default(),
       );

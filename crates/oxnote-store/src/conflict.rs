@@ -1180,7 +1180,7 @@ impl ConflictTracker {
       Op::DeleteBlock { id } => self.delete_block(key, *id, state),
       Op::CreateBlock { page, block, .. } => self.create_block(key, *page, block.id, state),
       Op::TextUpdate { text, .. } => self.type_text(key, *text, state),
-      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
+      Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } | Op::MoveStrokes { to: block, .. } => {
         if let Some(place) = self.place(key, *block, state) {
           self.write_block(key, *block, &place, state);
         }

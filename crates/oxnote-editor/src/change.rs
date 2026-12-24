@@ -12,6 +12,14 @@ pub struct Placed {
   pub block: Block,
 }
 
+/// A stroke in an ink block, behind `anchor` (`None`: first).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spot {
+  pub block: BlockId,
+  pub stroke: Stroke,
+  pub anchor: Option<StrokeId>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Change {
@@ -31,6 +39,8 @@ pub enum Change {
     /// The stroke before it in its block (`None`: first), where it goes back when it is added again.
     anchor: Option<StrokeId>,
   },
+  /// A stroke that goes to another ink block and keeps its id.
+  Move { from: Spot, to: Spot },
   /// The stroke as drawn and the strokes in its place, all in one ink block: never both
   /// (see `Editor::swap_in_batch`).
   Swap(Vec<Change>),
@@ -158,6 +168,7 @@ impl Change {
         to: from,
         anchor,
       },
+      Change::Move { from, to } => Change::Move { from: to, to: from },
       Change::Swap(changes) => Change::Swap(into_inverse_group(changes)),
       Change::Document { id, from, to } => Change::Document { id, from: to, to: from },
     }
@@ -193,6 +204,10 @@ impl Change {
       }
       Change::Text(edit) => fix(&mut edit.id),
       Change::Stroke { block, .. } => fix(block),
+      Change::Move { from, to } => {
+        fix(&mut from.block);
+        fix(&mut to.block);
+      }
       Change::Swap(changes) => changes.iter_mut().for_each(|c| c.remap(map)),
       Change::Document { .. } => {}
     }

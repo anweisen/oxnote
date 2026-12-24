@@ -756,14 +756,14 @@ impl Canvas {
     !self.lifted.is_empty()
   }
 
-  /// Whether strokes are lifted and every lifted stroke appears in `keys` (e.g. a move delta replacing them all, so
-  /// [`Canvas::unlift`] can skip restoring the hidden originals).
+  /// Whether strokes are lifted and every lifted stroke appears in `keys`, in its block or another one (e.g. a move delta
+  /// replacing them all, so [`Canvas::unlift`] can skip restoring the hidden originals).
   pub fn lift_covered_by(&self, keys: &[(BlockId, StrokeId)]) -> bool {
     if self.lifted.is_empty() || keys.len() < self.lifted.len() {
       return false;
     }
-    let set: HashSet<(BlockId, StrokeId)> = keys.iter().copied().collect();
-    self.lifted.iter().all(|k| set.contains(k))
+    let set: HashSet<StrokeId> = keys.iter().map(|k| k.1).collect();
+    self.lifted.iter().all(|k| set.contains(&k.1))
   }
 
   /// Hides the lifted strokes in the uploaded page and among the added ones. What the canvas has of them may differ

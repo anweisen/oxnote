@@ -21,6 +21,7 @@ use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 mod batch;
 mod highlight;
 mod hits;
+mod lift;
 mod news;
 mod pdf;
 mod shown;
@@ -183,6 +184,8 @@ impl PageSnapshot {
 struct PageCache {
   order: Vec<BlockId>,
   origins: HashMap<BlockId, Point>,
+  /// Where in `order` the blocks that hide ink below them are ([`geom::hides_ink`]).
+  hiding: Vec<usize>,
 }
 
 /// One editing session over a notebook. Time is an input: call [`Editor::tick`] with a monotonic clock in ms before
@@ -899,9 +902,41 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .collect();
       let blocks: Vec<&Block> = order.iter().filter_map(|b| self.loaded(*b)).map(|b| &b.block).collect();
       let origins = geom::origins(&blocks);
-      self.cache = Some(PageCache { order, origins });
+      let hiding = blocks.iter().enumerate().filter(|(_, b)| geom::hides_ink(&b.content));
+      let hiding = hiding.map(|(i, _)| i).collect();
+      self.cache = Some(PageCache { order, origins, hiding });
     }
     Ok(self.cache.as_ref().expect("just built"))
+  }
+
+  /// Adds new ink blocks to the cache. False if they do not simply go on top.
+  fn cache_new_ink(&mut self, ids: &[BlockId]) -> bool {
+    let grown = ids.iter().all(|id| self.cache_on_top(*id));
+    #[cfg(debug_assertions)]
+    if grown && !ids.is_empty() {
+      let old = self.cache.take().expect("grown");
+      let new = self.cache().expect("open page");
+      assert_eq!(
+        (&old.order, &old.origins, &old.hiding),
+        (&new.order, &new.origins, &new.hiding)
+      );
+    }
+    grown
+  }
+
+  fn cache_on_top(&mut self, id: BlockId) -> bool {
+    let Some(b) = self.loaded(id) else { return false };
+    let position = b.block.position;
+    let last = self.cache.as_ref().and_then(|c| c.order.last());
+    let above = last.and_then(|l| self.loaded(*l)).is_some_and(|l| l.pos < b.pos);
+    if !above || b.block.anchor.is_some() || !matches!(b.block.content, BlockContent::Ink(_)) {
+      return false;
+    }
+    if let Some(cache) = &mut self.cache {
+      cache.order.push(id);
+      cache.origins.insert(id, position);
+    }
+    true
   }
 
   fn origin(&mut self, block: BlockId) -> Result<Point, EditorError> {
@@ -1781,7 +1816,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Moves the selection by (`dx`, `dy`) points: blocks through their position, strokes by replacing them with
-  /// moved copies (same ids, same place in their block).
+  /// moved copies (same ids, same place in their block). If a picture or PDF page would hide one of the strokes there,
+  /// all of them go above it ([`Editor::lift_selection`]).
   pub fn move_selection(&mut self, dx: f32, dy: f32) -> Result<(), EditorError> {
     self.look()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
@@ -1793,8 +1829,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         Item::Stroke(..) => None,
       })
       .collect();
+    self.cache()?;
+    let moving = lift::Moving::new(selected);
+    let lifted = self.lift_selection(page, &moving, Point::new(dx, dy))?;
     let mut changes = Vec::new();
-    let selection = self.selection.clone();
+    let mut selection = self.selection.clone();
+    if !lifted.is_empty() {
+      selection.retain(|i| matches!(i, Item::Block(_)));
+    }
     for item in &selection {
       if let Item::Stroke(b, _) = *item {
         self.ensure_stroke_index(b);
@@ -1803,12 +1845,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     for item in selection {
       match item {
         Item::Block(b) => {
-          let Some(cur) = self.placed(b) else { continue };
-          if let Some(oxnote_core::Anchor::Block { block }) = cur.block.anchor
-            && selected.contains(&block)
-          {
+          if self.carried(&moving, b) {
             continue;
           }
+          let Some(cur) = self.placed(b) else { continue };
           let mut to = Placed::clone(&cur);
           to.block.position = Point::new(cur.block.position.x + dx, cur.block.position.y + dy);
           changes.push(Change::Block {
@@ -1819,6 +1859,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           });
         }
         Item::Stroke(b, s) => {
+          if self.carried(&moving, b) {
+            continue;
+          }
           let Some((anchor, cur)) = self.stroke_of(b, s) else {
             continue;
           };
@@ -1835,7 +1878,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
       }
     }
-    self.commit(changes)
+    changes.extend(lifted);
+    let mut applied = self.run(changes, false)?;
+    batch::follow(&mut self.selection, applied.iter());
+    // undo leaves the new layer there, empty: another device may have put ink into it, which would go with it
+    applied.retain(|c| !matches!(c, Change::Block { from: None, .. }));
+    self.record(applied);
+    Ok(())
   }
 
   pub fn delete_selection(&mut self) -> Result<(), EditorError> {

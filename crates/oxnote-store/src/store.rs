@@ -38,7 +38,7 @@ pub const FOLDER_FORMAT: u32 = 4;
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
 /// erased strokes and those of deleted blocks were, M12-6).
-pub const SNAPSHOT_FORMAT: u32 = 14;
+pub const SNAPSHOT_FORMAT: u32 = 15;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -2844,6 +2844,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Op::TakeStrokeOrder { page, .. } => {
         self.ensure_loaded(*page)?;
         out.push(*page);
+      }
+      Op::MoveStrokes { from, to, .. } => {
+        for id in [from, to] {
+          if let Some(p) = self.resolve_block(*id)? {
+            self.ensure_loaded(p)?;
+            out.push(p);
+          }
+        }
       }
       Op::UpdateBlock { id, .. }
       | Op::DeleteBlock { id }
