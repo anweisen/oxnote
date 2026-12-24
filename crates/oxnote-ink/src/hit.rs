@@ -3,7 +3,7 @@
 
 use oxnote_core::{Point, Stroke};
 
-use crate::style::radius_at;
+use crate::style::{radius, radius_at};
 
 /// A lasso selects a stroke when at least this fraction of its points lies inside.
 pub const LASSO_FRACTION: f32 = 0.6;
@@ -83,6 +83,34 @@ pub(crate) fn capsule_hits(p: [f32; 2], q: [f32; 2], rp: f32, rq: f32, a: P, b: 
   }
   let (d, s, _) = segment_segment((p[0], p[1]), (q[0], q[1]), a, b);
   d <= rp + s * (rq - rp) + radius
+}
+
+/// `x0, y0, x1, y1` that the ink of `stroke` drawn at `origin` does not leave, none without points. Meant for looking
+/// through all strokes of a page: it may be a little too large where the width changes.
+pub fn ink_area(stroke: &Stroke, origin: Point) -> Option<[f32; 4]> {
+  let (mut lo, mut hi) = ([[f32::INFINITY; 2]; 4], [[f32::NEG_INFINITY; 2]; 4]);
+  let mut take = |i: usize, p: [f32; 2]| {
+    for k in 0..2 {
+      lo[i][k] = if p[k] < lo[i][k] { p[k] } else { lo[i][k] };
+      hi[i][k] = if p[k] > hi[i][k] { p[k] } else { hi[i][k] };
+    }
+  };
+  let (fours, rest) = stroke.points.xy().as_chunks::<4>();
+  for four in fours {
+    for (i, p) in four.iter().enumerate() {
+      take(i, *p);
+    }
+  }
+  rest.iter().for_each(|p| take(0, *p));
+  let [x0, y0] = [0, 1].map(|k| lo.iter().map(|p| p[k]).fold(f32::INFINITY, f32::min));
+  let [x1, y1] = [0, 1].map(|k| hi.iter().map(|p| p[k]).fold(f32::NEG_INFINITY, f32::max));
+  let r = radius(stroke.width, stroke.points.factor_at_most());
+  (x0 <= x1).then_some([
+    x0 + origin.x - r,
+    y0 + origin.y - r,
+    x1 + origin.x + r,
+    y1 + origin.y + r,
+  ])
 }
 
 /// Whether a capsule of `radius` around `a..b` (page points) touches `stroke` drawn at `origin`.

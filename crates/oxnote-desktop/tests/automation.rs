@@ -1284,6 +1284,46 @@ fn text_typed_as_a_page_arrives_stays_on_screen() {
   stop(app, c);
 }
 
+/// The strokes of a page are made ready for the eraser bit by bit, without any input, and a touch before that erases
+/// (M19-10).
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_eraser_does_not_wait_for_the_strokes_of_a_page() {
+  let dir = TempDir::new("first-touch");
+  let (notebook, large) = latency_notebook(&dir, 20_000);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let before = strokes(&notebook);
+  let waiting = |c: &mut Client| c.ok(json!({"cmd": "state"}))["hits_waiting"].as_bool().unwrap();
+  let until_ready = |c: &mut Client| {
+    let start = Instant::now();
+    while waiting(c) {
+      assert!(start.elapsed() < Duration::from_secs(60), "it goes on by itself");
+      std::thread::sleep(Duration::from_millis(5));
+    }
+  };
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "page", "index": large}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(!waiting(&mut c), "writing needs none of it");
+  c.ok(json!({"cmd": "tool", "name": "eraser"}));
+  assert!(waiting(&mut c));
+  c.ok(pointer("mouse", "down", &[(200.0, 200.0)], json!({})));
+  for i in 0..60 {
+    let at = (200.0 + (i % 20) as f32 * 30.0, 200.0 + (i / 20) as f32 * 150.0);
+    c.ok(pointer("mouse", "move", &[at], json!({})));
+  }
+  c.ok(pointer("mouse", "up", &[], json!({})));
+  until_ready(&mut c);
+  // another page and back: the tool is still chosen
+  c.ok(json!({"cmd": "page", "index": 0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "page", "index": large}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  until_ready(&mut c);
+  let after = quit(app, c, &notebook);
+  assert!(after < before, "{after} of {before} strokes left");
+}
+
 /// The actions on page `index`, whose ink has `coarse_kib`, with their budgets and costs.
 fn host_actions(c: &mut Client, index: usize, coarse_kib: u64) -> Vec<(String, Cost, Cost)> {
   let mut out = Vec::new();

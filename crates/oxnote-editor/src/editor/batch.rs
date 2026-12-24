@@ -1609,7 +1609,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
       }
     }
-    if !drop_index && self.index.is_some() {
+    if !drop_index && self.hits.is_some() {
       drop_index = open_page.is_some_and(|p| self.carry_ink(p, &moved_blocks));
     }
 
@@ -1617,13 +1617,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       self.invalidate(drop_index);
     }
 
-    // Emit net stroke deltas and update StrokeIndex once per touched stroke on the open page.
+    // Emit net stroke deltas and update the hit index once per touched stroke on the open page.
     let mut origin_cache: FastMap<BlockId, Option<Point>> = FastMap::default();
     for key in std::mem::take(&mut batch.stroke_keys) {
       let (block, id) = key;
       let Some(entry) = batch.strokes.remove(&key) else {
         continue;
       };
+      if let Some(hits) = &mut self.hits {
+        hits.reordered(block);
+      }
       if let Some(base) = &entry.base
         && *base == entry.cur
       {
@@ -1638,12 +1641,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         if entry.base_present {
           self.delta_remove_stroke(block, id);
         }
-        if let Some(index) = &mut self.index {
+        if let Some(hits) = &mut self.hits {
           match &entry.cur {
-            Some(t) => index.insert((block, id), t, origin),
-            None => {
-              index.remove((block, id));
-            }
+            Some(t) => hits.insert((block, id), t, origin),
+            None => hits.remove((block, id)),
           }
         }
         if let Some(t) = entry.cur {
@@ -1659,8 +1660,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         {
           self.delta_remove_stroke(block, id);
         }
-        if let Some(index) = &mut self.index {
-          index.remove((block, id));
+        if let Some(hits) = &mut self.hits {
+          hits.remove((block, id));
         }
       }
     }

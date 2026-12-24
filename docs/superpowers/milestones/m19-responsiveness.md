@@ -383,13 +383,47 @@ rows of both host tables.
 
 ### M19-10 The first eraser or lasso touch builds the index of the whole page at once
 
-Status: open (from the review of M19-9, 2026-12-23; older than that).
+Status: implemented (2026-12-24), to be checked on the Windows laptop with the eraser on a large ink page.
 
-Problem: on the web the stroke index (`Editor::prepare_hits`) is built in one block at the first touch of the eraser or
+Problem: on the web the stroke index (`Editor::prepare_hits`) was built in one block at the first touch of the eraser or
 lasso after a page switch, or in the step that shows the page if the touch came during the switch: 48 to 58 ms on 8,000
 strokes, 111 to 128 ms on 20,000 (Chromium). Before M19-9 that touch took 860 to 950 ms, as it also prepared the page
-again. The desktop builds it as well, after the page is shown.
+again. The desktop built it on the UI thread as well, after the page was shown and when the tool was chosen.
 
-Expected: input never waits for the index: it is built in steps between input and frames, as the page is.
+**Design (2026-12-24, `oxnote-editor/src/editor/hits.rs`).** The index is filled in steps, and a touch never waits for it:
 
-Verify: a row for the first eraser touch in `web/test/budgets.js`, large page, no call longer than one step.
+- `start_hits` and `go_on_hits` take the strokes in, block by block, until the host's time is up. The browser does it in
+  tasks of 6 ms, 2 ms after a frame while frames are drawn, and never before a frame that is asked for, a page on its way
+  or ink that is still being sent to the GPU (steps beside it made the next page switch wait). The desktop does 1 ms every 5 ms. Both begin when the eraser or lasso is chosen, once the page is there.
+- The first touch before that notes where the waiting strokes lie (one pass over their points, dropped when the index is
+  complete). Each touch then takes in the strokes near it before it looks them up, so it goes through the same index and
+  the same edits as later: nothing is missed or erased twice, and undo is the same single step. The lasso looks at the
+  same list.
+- Edits, undo and strokes that move put theirs in at once. A stroke that comes or goes in the block that is half done has
+  its strokes gone through again; those already in are skipped. What drops the index (ink from another device, a moved
+  layer) drops the unfinished one, and the next touch or step starts anew.
+
+Weighed against it: a worker thread (none on the web, and edits would have to be merged in), and testing the waiting
+strokes directly at each touch (reads all points of the page again for each sample, a second way to hit test).
+
+Found on the way: a tap with the lasso on two strokes that cross selected either of them, depending on the order in the
+index; now the one drawn last. The first lasso on a large layer looked each stroke up by going through the layer.
+
+Numbers (2026-12-24, before -> after, median ms of the longest call; Chromium with a software GPU on a shared machine,
+8 each, stalls of 25 to 45 ms at random places in both builds):
+
+| Touch | 800 | 8,000 | 20,000 | 8,000 mixed |
+|---|---|---|---|---|
+| eraser, right after the switch | 2.2 -> 2.9 | 24.5 -> 6.0 | 51.8 -> 29.0 | 17.4 -> 6.1 |
+| eraser, later | 3.0 -> 0.3 | 52.8 -> 0.6 | 82.5 -> 0.4 | 49.8 -> 0.4 |
+| lasso, right after the switch | 1.9 -> 2.0 | 18.0 -> 6.1 | 46.4 -> 7.6 | 17.5 -> 6.1 |
+| lasso, later | 2.5 -> 0.4 | 58.5 -> 0.3 | 89.1 -> 0.4 | 39.4 -> 0.5 |
+| native, eraser at once | 1.4 -> 0.2 | 13.2 -> 2.6 | 32.7 -> 8.3 | |
+| page there, eraser chosen | 30 -> 30 | 230 -> 228 | 448 -> 426 | 385 -> 379 |
+
+A touch during the switch also contains the step that shows the page, as before. The index of 20,000 strokes takes 2 %
+more memory (41.5 -> 42.2 MB). Frames: `bench --matrix --quick` 148 cells and `--matrix small` 148 cells, none slower.
+
+Tests: `touches_find_the_same_strokes_while_they_are_made_ready` (random, against the complete index),
+`the_first_touch_takes_in_only_the_strokes_near_it`, `a_tap_selects_the_stroke_drawn_last`,
+`the_eraser_does_not_wait_for_the_strokes_of_a_page` (desktop) and `firstTouch` in `web/test/budgets.js`.

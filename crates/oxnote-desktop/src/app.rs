@@ -124,6 +124,10 @@ const IMAGE_JOBS: usize = 4;
 const COMMAND_BUDGET: Duration = Duration::from_millis(8);
 /// After this long without scrolling, zooming or another page, PDF tiles that are not near the view are freed.
 const TRIM_AFTER: Duration = Duration::from_secs(5);
+/// How long the strokes of the page are made ready for the eraser and the lasso at a time, and the time left to input and
+/// frames in between.
+const HITS_STEP: Duration = Duration::from_millis(1);
+const HITS_PAUSE: Duration = Duration::from_millis(4);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
@@ -257,6 +261,8 @@ struct Viewer {
   /// The view as last drawn and since when, to free what was loaded for scrolling once it rests ([`TRIM_AFTER`]).
   still: Option<(View, Instant)>,
   trim_scheduled: bool,
+  /// [`Viewer::prepare_hits`] goes on by itself.
+  hits_scheduled: bool,
   /// Sync status of the open notebook folder; `None` for a OneNote import.
   sync: Option<SyncStatus>,
   sync_open: bool,
@@ -683,7 +689,6 @@ impl Viewer {
         self.view.show_start(self.page_bounds);
       }
       self.prefetch_neighbours(cx);
-      self.prepare_hits();
     }
     self.request_prepare(window, cx);
     let view = self.view;
@@ -766,6 +771,7 @@ impl Viewer {
       self.decode_images(cx);
     }
     self.read_pdf_lines(cx);
+    self.prepare_hits(cx);
     self.trim_when_still(cx);
   }
 
@@ -1204,7 +1210,6 @@ impl Viewer {
         e.set_tool(t)
       }),
     }
-    self.prepare_hits();
     // the window procedure may see the pen before the next paint
     self.sync_pen();
     // `edit` does nothing without a notebook; the toolbar still shows the new tool
@@ -1231,14 +1236,43 @@ impl Viewer {
     self.settings_file.save(&self.settings);
   }
 
-  /// Has the page's strokes ready to look up before the eraser or lasso touches them.
-  fn prepare_hits(&mut self) {
-    if matches!(self.shown_tool(), Some(Tool::Eraser | Tool::Lasso))
-      && let Some(doc) = &mut self.doc
-    {
-      // an error comes up again, and is shown, with the gesture that needs them
-      let _ = doc.editor.prepare_hits();
+  /// Whether the eraser or the lasso has strokes left to look up slowly.
+  fn hits_waiting(&self) -> bool {
+    let Some(ed) = self.doc.as_ref().map(|d| &d.editor) else {
+      return false;
+    };
+    let chosen = matches!(self.shown_tool(), Some(Tool::Eraser | Tool::Lasso)) && !ed.is_read_only();
+    ed.hits_waiting() || chosen && ed.page_id().is_some() && !ed.has_hit_index()
+  }
+
+  /// Makes the page's strokes quick to look up for the eraser and the lasso, a little at a time.
+  fn prepare_hits(&mut self, cx: &mut Context<Self>) {
+    if self.hits_scheduled || !self.hits_waiting() {
+      return;
     }
+    self.hits_scheduled = true;
+    cx.spawn(async move |this, cx| {
+      loop {
+        cx.background_executor().timer(HITS_PAUSE).await;
+        let more = this.update(cx, |this, _| {
+          this.hits_scheduled = this.hits_waiting();
+          if this.hits_scheduled
+            && let Some(doc) = &mut this.doc
+          {
+            let (ed, start) = (&mut doc.editor, Instant::now());
+            // an error comes up again, and is shown, with the touch that needs them
+            let _ = ed
+              .start_hits()
+              .and_then(|_| ed.go_on_hits(&mut || start.elapsed() >= HITS_STEP));
+          }
+          this.hits_scheduled
+        });
+        if !matches!(more, Ok(true)) {
+          return;
+        }
+      }
+    })
+    .detach();
   }
 
   /// The tool the toolbar highlights: the eraser while the pen erases, else the selected one.
@@ -1592,7 +1626,6 @@ impl Viewer {
       }
       PenEvent::Erases(on) => {
         self.pen_erases = on;
-        self.prepare_hits();
         cx.notify();
       }
       PenEvent::Retract(since) => self.edit(cx, |ed| ed.retract_touch(since).map(drop)),
@@ -2876,6 +2909,7 @@ pub fn run(mut opts: Options) {
               watch: 0,
               still: None,
               trim_scheduled: false,
+              hits_scheduled: false,
               sync: None,
               sync_open: false,
               page_bounds: None,

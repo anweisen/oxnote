@@ -566,6 +566,102 @@ async function tipDuringSwitch(page, check) {
   await page.evaluate(() => window.oxnote.setTool("hand"));
 }
 
+// the first touch of the eraser or the lasso on a page does not make all its strokes ready for it (M19-10), and it finds
+// the same ones as later: right after a switch, during it, and when everything is ready
+async function firstTouch(page, check) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  const index = Number(await row("Budget sent").getAttribute("data-page"));
+  const box = await page.locator("#canvas").boundingBox();
+  const clip = { x: box.x, y: box.y, width: 700, height: 600 };
+  const shot = async () => {
+    await quiet(page);
+    return (await page.screenshot({ clip })).toString("base64");
+  };
+  await page.evaluate(() => {
+    document.getElementById("stage").setPointerCapture = () => {};
+    const canvas = document.getElementById("canvas");
+    const r = canvas.getBoundingClientRect();
+    const mouse = { pointerId: 78, pointerType: "mouse", bubbles: true, cancelable: true };
+    window.__path = (points) =>
+      points.forEach(([x, y], i) => {
+        const type = i === 0 ? "pointerdown" : "pointermove";
+        const at = { clientX: r.left + x, clientY: r.top + y, buttons: 1, button: i === 0 ? 0 : -1 };
+        const e = new PointerEvent(type, { ...at, ...mouse });
+        e.getCoalescedEvents = () => [e];
+        canvas.dispatchEvent(e);
+      });
+    window.__lift = () => canvas.dispatchEvent(new PointerEvent("pointerup", mouse));
+  });
+  for (const [tool, path] of [
+    ["eraser", Array.from({ length: 30 }, (_, i) => [60 + i * 20, 545 + i * 2])],
+    ["lasso", [[30, 530], [460, 530], [460, 720], [30, 720]]],
+  ]) {
+    const shots = [];
+    for (const when of ["during", "after", "ready"]) {
+      await page.evaluate(() => window.oxnote.setTool("hand"));
+      await row("Budget small").click();
+      await quiet(page);
+      const c = await page.evaluate(async ([index, tool, when, path]) => {
+        const v = window.oxnote.viewer();
+        const timed = (f) => {
+          const start = performance.now();
+          f();
+          return performance.now() - start;
+        };
+        const touch = () => (window.__path(path), window.__lift());
+        window.oxnote.setTool(tool);
+        while (!window.oxnote.quiet()) await new Promise(requestAnimationFrame);
+        const some = v.hits_some.bind(v);
+        const steps = [];
+        let beside = 0;
+        v.hits_some = (ms) => {
+          beside += v.ink_waiting();
+          steps.push(timed(() => some(ms)));
+        };
+        document.querySelector(`#tree .page[data-page="${index}"]`).click();
+        const opening = v.opening();
+        if (when === "during") touch();
+        // the page's own tasks do not run in between
+        while (v.opening()) v.prepare_some(8);
+        // the task that shows a page asks for its frame
+        window.oxnote.setTool(tool);
+        if (when === "ready") while (v.hits_waiting()) some(8);
+        const ms = when === "during" ? 0 : timed(touch);
+        const left = v.hits_waiting();
+        some(0);
+        const stops = v.hits_waiting();
+        let sent = 0;
+        while (!window.oxnote.quiet()) {
+          sent += v.ink_waiting();
+          await new Promise(requestAnimationFrame);
+        }
+        delete v.hits_some;
+        const longest = Math.max(0, ...steps).toFixed(1);
+        return { opening, ms: ms.toFixed(1), left, stops, steps: steps.length, longest, sent, beside };
+      }, [index, tool, when, path]);
+      const waits = when !== "ready";
+      check(
+        c.opening && c.left === waits && c.stops === waits && c.steps > 0 === waits,
+        `web budget (Budget sent, first touch of the ${tool}, ${when}): the strokes are made ready in steps: ` +
+          JSON.stringify(c),
+      );
+      check(c.sent > 0 && c.beside === 0, `the strokes wait until the ink is sent (${tool}, ${when}): ${c.beside} steps`);
+      if (tool === "lasso") await page.keyboard.press("Delete");
+      // the hand shows no tip
+      await page.evaluate(() => window.oxnote.setTool("hand"));
+      shots.push(await shot());
+      await page.keyboard.press("Control+z");
+      shots.push(await shot());
+    }
+    const [touched, untouched] = shots;
+    check(
+      touched !== untouched && shots.every((s, i) => s === shots[i % 2]),
+      `the first touch of the ${tool} finds the same strokes whenever it comes, and undo is one step`,
+    );
+  }
+  await page.evaluate(() => window.oxnote.setTool("hand"));
+}
+
 // the open sync panel follows edits, but nothing on the way of input reads the status (M12-2)
 async function syncPanelWhileDrawing(page, check) {
   await page.locator("#tree .page", { hasText: /^Budget small$/ }).click();
@@ -617,6 +713,7 @@ async function syncPanelWhileDrawing(page, check) {
 
 module.exports = {
   budgetPages,
+  firstTouch,
   framesOfSwitch,
   hostBudgets,
   inputDuringSwitch,

@@ -1,6 +1,5 @@
 //! A uniform grid over stroke bounds, so erasing and lasso selection only look at strokes near the pointer. Strokes
-//! are filed whole: the first erase on a page builds the index, and filing every segment stalled it for 0.1 to 0.3 s
-//! on huge pages.
+//! are filed whole: filing every segment took 0.1 to 0.3 s on huge pages.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -196,35 +195,14 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     Self::default()
   }
 
-  /// Bulk-build an index from an iterator of `(key, stroke, origin)` and shrink cell vectors to fit.
-  pub fn from_strokes<'a>(iter: impl IntoIterator<Item = (K, &'a Stroke, Point)>) -> Self {
-    let iter = iter.into_iter();
-    let cap = iter.size_hint().0;
-    let mut index = Self {
-      pts: Vec::new(),
-      cells: FastMap::default(),
-      large: Vec::new(),
-      entries: Vec::with_capacity(cap),
-      slots: FastMap::with_capacity_and_hasher(cap, FastBuildHasher),
-      free: Vec::new(),
-      dead: 0,
-      dead_pts: 0,
-      segments: 0,
-    };
-    for (key, stroke, origin) in iter {
-      index.insert(key, stroke, origin);
+  /// Room for `strokes` strokes with `points` points, so that taking them in one by one never copies what is there.
+  pub fn with_capacity(strokes: usize, points: usize) -> Self {
+    Self {
+      pts: Vec::with_capacity(points),
+      entries: Vec::with_capacity(strokes),
+      slots: FastMap::with_capacity_and_hasher(strokes, FastBuildHasher),
+      ..Self::default()
     }
-    if index.dead > 0 {
-      index.compact();
-    }
-    for list in index.cells.values_mut() {
-      list.shrink_to_fit();
-    }
-    index.pts.shrink_to_fit();
-    index.entries.shrink_to_fit();
-    index.cells.shrink_to_fit();
-    index.slots.shrink_to_fit();
-    index
   }
 
   pub fn len(&self) -> usize {
@@ -554,6 +532,12 @@ mod tests {
   use super::*;
   use crate::hit::stroke_hits_segment;
 
+  fn from_strokes<'a, K: Copy + Eq + Hash>(strokes: impl Iterator<Item = (K, &'a Stroke, Point)>) -> StrokeIndex<K> {
+    let mut index = StrokeIndex::with_capacity(strokes.size_hint().0, 0);
+    strokes.for_each(|(k, s, o)| index.insert(k, s, o));
+    index
+  }
+
   fn make_stroke(seed: u32, n: usize) -> Stroke {
     let bx = (seed % 20) as f32 * 25.0;
     let by = (seed / 20) as f32 * 25.0;
@@ -571,37 +555,11 @@ mod tests {
   }
 
   #[test]
-  fn from_strokes_matches_incremental_insert() {
-    let strokes: Vec<(u32, Stroke, Point)> = (0..60u32)
-      .map(|k| (k, make_stroke(k, 8 + (k as usize % 7)), Point::new(5.0, -3.0)))
-      .collect();
-    let bulk = StrokeIndex::from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
-    let mut inc = StrokeIndex::new();
-    for (k, s, o) in &strokes {
-      inc.insert(*k, s, *o);
-    }
-    assert_eq!(bulk.len(), inc.len());
-    assert_eq!(bulk.segment_count(), inc.segment_count());
-    for (k, _, _) in &strokes {
-      assert_eq!(bulk.bounds(*k), inc.bounds(*k));
-    }
-    let rect = Rect::new(20.0, 10.0, 180.0, 120.0);
-    let bulk_rect: HashSet<u32> = bulk.in_rect(rect).into_iter().collect();
-    let inc_rect: HashSet<u32> = inc.in_rect(rect).into_iter().collect();
-    assert_eq!(bulk_rect, inc_rect);
-    let a = Point::new(0.0, 0.0);
-    let b = Point::new(300.0, 80.0);
-    let bulk_hit: HashSet<u32> = bulk.hit_segment(a, b, 3.0).into_iter().collect();
-    let inc_hit: HashSet<u32> = inc.hit_segment(a, b, 3.0).into_iter().collect();
-    assert_eq!(bulk_hit, inc_hit);
-  }
-
-  #[test]
   fn strokes_are_filed_whole() {
     // a page of handwriting costs a few cells per stroke, not one per segment
     let strokes: Vec<Stroke> = (0..60).map(|k| make_stroke(k, 400)).collect();
     let filed = |s: &[Stroke]| {
-      let index = StrokeIndex::from_strokes(s.iter().enumerate().map(|(k, s)| (k, s, Point::ZERO)));
+      let index = from_strokes(s.iter().enumerate().map(|(k, s)| (k, s, Point::ZERO)));
       (index.cells.values().map(Vec::len).sum::<usize>(), index)
     };
     let (n, index) = filed(&strokes);
@@ -628,7 +586,7 @@ mod tests {
     let strokes: Vec<(u32, Stroke, Point)> = (0..200u32)
       .map(|k| (k, make_stroke(k, 5 + (k as usize % 12)), Point::new(10.0, 20.0)))
       .collect();
-    let mut idx = StrokeIndex::from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
+    let mut idx = from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
     // Removing 101 of 200 triggers auto-compact (dead 101 > 64 and 101 > 99).
     for k in 0..101u32 {
       assert!(idx.remove(k));
@@ -702,7 +660,7 @@ mod tests {
   #[test]
   fn replacing_existing_stroke_reuses_arena_in_place() {
     let strokes: Vec<(u32, Stroke, Point)> = (0..200u32).map(|k| (k, make_stroke(k, 20), Point::ZERO)).collect();
-    let mut idx = StrokeIndex::from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
+    let mut idx = from_strokes(strokes.iter().map(|(k, s, o)| (*k, s, *o)));
     let pts_before = idx.pts.len();
     let entries_before = idx.entries.len();
     for (k, s, _) in strokes.iter().take(20) {

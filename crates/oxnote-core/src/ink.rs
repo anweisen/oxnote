@@ -210,6 +210,13 @@ impl StrokePoints {
       .unwrap_or_else(|| legacy_factor(self.pressure_at(i)))
   }
 
+  /// No [`Self::factor_at`] is larger; found without looking at each pressure.
+  pub fn factor_at_most(&self) -> f32 {
+    let stored = self.inner.extras.as_ref().and_then(|e| e.width_factor.as_ref());
+    let stored = stored.into_iter().flatten().flatten().copied();
+    stored.fold(legacy_factor(Some(1.0)), f32::max)
+  }
+
   pub fn pressure_at(&self, i: usize) -> Option<f32> {
     if let Some(ep) = self.inner.extras.as_ref().and_then(|e| e.exact_pressure.as_ref()) {
       return ep.get(i).copied().flatten();

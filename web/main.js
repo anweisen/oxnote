@@ -48,21 +48,29 @@ function size() {
 // lays the open page out in short tasks: input and frames come in between, and wait no longer than one of them
 const PREPARE_MS = 8;
 const PREPARE_BESIDE_FRAMES_MS = 4;
+// strokes for the eraser and the lasso: once after each frame while frames are drawn
+const HITS_MS = 6;
+const HITS_BESIDE_FRAMES_MS = 2;
 const steps = new MessageChannel();
 let stepping = false;
 // who waits for the page that is being opened
 const arrivals = [];
 steps.port1.onmessage = () => {
   stepping = false;
-  if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
+  if (strokesLeft()) viewer.hits_some(due ? HITS_BESIDE_FRAMES_MS : HITS_MS);
+  else if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
   if (!viewer.opening()) for (const go of arrivals.splice(0)) go();
   prepareMore();
 };
 
 const pageHere = () => viewer.opening() && new Promise((go) => arrivals.push(go));
 
+// ink still on its way to the GPU goes before the strokes
+const strokesLeft = () => !viewer.ink_waiting() && viewer.hits_waiting();
+
 function prepareMore() {
-  if (stepping || !viewer.preparing()) return;
+  // a frame that is asked for goes before the strokes
+  if (stepping || !(viewer.preparing() || (!due && strokesLeft()))) return;
   stepping = true;
   steps.port2.postMessage(null);
 }
@@ -70,9 +78,10 @@ function prepareMore() {
 // draws on the next animation frame; keeps drawing while the viewer wants more frames (PDF tiles, images)
 function redraw() {
   if (!viewer) return;
-  prepareMore();
-  if (due) return;
+  const first = !due;
   due = true;
+  prepareMore();
+  if (!first) return;
   asked = performance.now();
   nextFrame();
 }
@@ -92,8 +101,9 @@ function sendInk() {
   // the page is about to go, the next one comes with a frame
   if (viewer.opening()) return;
   viewer.send_ink();
-  if (viewer.ink_waiting()) nextFrame();
-  else restSoon();
+  if (viewer.ink_waiting()) return nextFrame();
+  prepareMore();
+  restSoon();
 }
 
 // after input, or for another page: while one is being opened a frame would show nothing of it and only hold it up
@@ -1050,8 +1060,11 @@ async function main() {
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
     framePending: () => pending,
-    // no frame asked for, no page being laid out, no typed text to be written, no tile or asset under way
-    quiet: () => !pending && !tickTimer && !viewer.preparing() && workerTickets.size + assetReads + assetQueue.length === 0,
+    // no frame asked for, no page being laid out, no strokes being made ready, no typed text to be written, no tile or
+    // asset under way
+    quiet: () =>
+      !(pending || stepping || tickTimer || viewer.preparing() || viewer.hits_waiting()) &&
+      workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,
     ticketsDropped: () => ticketsDropped,

@@ -7,7 +7,7 @@ use oxnote_core::{
   Page, PageBackground, PageId, Point, Rect, Size, Stroke, StrokeId, TextContent, TextStyle, asset::sniff_media_type,
 };
 use oxnote_ink::{
-  InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, StrokeIndex, Tip, WetStroke, lasso_selects,
+  InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, Tip, WetStroke, lasso_selects,
 };
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
 use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
@@ -20,6 +20,7 @@ use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 
 mod batch;
 mod highlight;
+mod hits;
 mod news;
 mod pdf;
 mod shown;
@@ -205,7 +206,7 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   palm_redo: Option<Vec<Vec<Change>>>,
   ink_layers: HashMap<PageId, BlockId>,
   cache: Option<PageCache>,
-  index: Option<StrokeIndex<(BlockId, StrokeId)>>,
+  hits: Option<hits::Hits>,
   gesture: Option<Gesture>,
   /// Size of a screen pixel in page points, see [`Editor::set_zoom`].
   pixel: f32,
@@ -266,7 +267,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       palm_redo: None,
       ink_layers: HashMap::new(),
       cache: None,
-      index: None,
+      hits: None,
       gesture: None,
       pixel: PT_PER_PX,
       pen_pixel: None,
@@ -866,11 +867,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.bounds.remove(&id);
   }
 
-  fn invalidate(&mut self, index: bool) {
+  fn invalidate(&mut self, hits: bool) {
     self.cache = None;
     self.selection_rect = None;
-    if index {
-      self.index = None;
+    if hits {
+      self.hits = None;
     }
   }
 
@@ -896,43 +897,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let stored = self.cache()?.origins.get(&block).copied();
     // an open text box may not be stored, or its log is away
     Ok(stored.or(open).unwrap_or(Point::ZERO))
-  }
-
-  /// Whether the open page currently has a built spatial hit index (for tests).
-  pub fn has_hit_index(&self) -> bool {
-    self.index.is_some()
-  }
-
-  /// Builds what erasing and lasso selection look strokes up in, if the open page has none yet. Takes up to 0.1 s on a
-  /// huge page: hosts call it when the user reaches for such a tool, so the first touch does not wait for it.
-  pub fn prepare_hits(&mut self) -> Result<(), EditorError> {
-    match self.page {
-      Some(_) => self.ensure_index(),
-      None => Ok(()),
-    }
-  }
-
-  fn ensure_index(&mut self) -> Result<(), EditorError> {
-    if self.index.is_some() {
-      return Ok(());
-    }
-    self.cache()?;
-    let cache = self.cache.as_ref().expect("built above");
-    let index = StrokeIndex::from_strokes(
-      cache
-        .order
-        .iter()
-        .filter_map(|id| {
-          let BlockContent::Ink(ink) = &self.loaded(*id)?.block.content else {
-            return None;
-          };
-          let origin = cache.origins[id];
-          Some(ink.strokes.iter().map(move |s| ((*id, s.id), s, origin)))
-        })
-        .flatten(),
-    );
-    self.index = Some(index);
-    Ok(())
   }
 
   fn placed(&self, id: BlockId) -> Option<Arc<Placed>> {
@@ -1196,7 +1160,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Tool::Eraser => {
         self.writable()?;
         self.gesture = Some(Gesture::Erase(p));
-        self.erase(p, p)?;
+        self.reach_hits(&[p, p], self.eraser_radius)?;
+        self.erase(&[p, p])?;
       }
       Tool::Lasso => {
         if !self.selection.is_empty() && self.selection_bounds()?.is_some_and(|r| geom::contains(&r, p)) {
@@ -1226,14 +1191,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     match &mut self.gesture {
       None => {}
       Some(Gesture::Ink(ink)) => ink.push(samples, self.pixel),
-      Some(Gesture::Erase(_)) => {
-        for s in samples.iter().filter(|s| !s.predicted) {
-          let Some(Gesture::Erase(last)) = self.gesture else {
-            break;
-          };
-          let p = Point::new(s.x, s.y);
-          self.gesture = Some(Gesture::Erase(p));
-          self.erase(last, p)?;
+      Some(Gesture::Erase(last)) => {
+        let samples = samples.iter().filter(|s| !s.predicted);
+        let path: Vec<Point> = std::iter::once(*last)
+          .chain(samples.map(|s| Point::new(s.x, s.y)))
+          .collect();
+        self.reach_hits(&path, self.eraser_radius)?;
+        for i in 1..path.len() {
+          self.gesture = Some(Gesture::Erase(path[i]));
+          self.erase(&path[i - 1..])?;
         }
       }
       Some(Gesture::Lasso(path)) => path.extend(samples.iter().filter(|s| !s.predicted).map(|s| Point::new(s.x, s.y))),
@@ -1550,17 +1516,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  fn erase(&mut self, a: Point, b: Point) -> Result<(), EditorError> {
-    self.ensure_index()?;
-    let hits = self
-      .index
-      .as_ref()
-      .expect("built")
-      .hit_segment(a, b, self.eraser_radius);
+  /// Erases along the first segment of `path`; the strokes along all of it are within reach.
+  fn erase(&mut self, path: &[Point]) -> Result<(), EditorError> {
+    if self.hits.is_none() {
+      // the segment before took in changes of other devices
+      self.reach_hits(path, self.eraser_radius)?;
+    }
+    let hits = self.strokes_at(path[0], path[1], self.eraser_radius);
     if hits.is_empty() {
       return Ok(());
     }
-    let changes = self.removals(&hits.into_iter().collect::<Vec<_>>())?;
+    let changes = self.removals(&hits)?;
     let applied = self.run(changes, false)?;
     self.pending.extend(applied);
     Ok(())
@@ -1712,13 +1678,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if bounds.size.width < 2.0 && bounds.size.height < 2.0 {
       return self.tap_select(path[0]);
     }
-    self.ensure_index()?;
     let mut items = Vec::new();
     let mut at: Option<(BlockId, Point)> = None;
-    for (b, s) in self.index.as_ref().expect("built").in_rect(bounds) {
+    for (b, s) in self.strokes_in(bounds)? {
       let origin = match at {
         Some((of, origin)) if of == b => origin,
-        _ => self.origin(b)?,
+        _ => {
+          // looking a stroke up is slow without it
+          self.ensure_stroke_index(b);
+          self.origin(b)?
+        }
       };
       at = Some((b, origin));
       if let Some((_, stroke)) = self.stroke_of(b, s)
@@ -1756,14 +1725,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn tap_select(&mut self, p: Point) -> Result<(), EditorError> {
     self.cancel_drag();
     self.selection_rect = None;
-    self.ensure_index()?;
-    let hits = self.index.as_ref().expect("built").hit_point(p, TAP_RADIUS);
-    let order = self.cache()?.order.clone();
-    let rank: HashMap<BlockId, usize> = order.iter().enumerate().map(|(i, b)| (*b, i)).collect();
-    if let Some((b, s)) = hits.into_iter().max_by_key(|(b, _)| rank.get(b).copied()) {
+    self.reach_hits(&[p, p], TAP_RADIUS)?;
+    let hits = self.strokes_at(p, p, TAP_RADIUS);
+    if let Some((b, s)) = self.topmost(hits)? {
       self.selection = vec![Item::Stroke(b, s)];
       return Ok(());
     }
+    let order = self.cache()?.order.clone();
     self.selection.clear();
     for b in order.into_iter().rev() {
       if matches!(
@@ -2246,14 +2214,63 @@ mod tests {
     store.apply(into_ops(nb), 0).unwrap();
     let mut ed = Editor::new(store);
     ed.prepare_hits().unwrap();
-    assert!(ed.index.is_none(), "no page is open");
+    assert!(!ed.has_hit_index(), "no page is open");
     ed.open_page(page_id).unwrap();
-    assert!(ed.index.is_none(), "viewing needs none");
+    assert!(!ed.has_hit_index(), "viewing needs none");
     ed.prepare_hits().unwrap();
-    assert_eq!(ed.index.as_ref().map(StrokeIndex::len), Some(50));
+    assert_eq!(ed.hits.as_ref().map(hits::Hits::len), Some(50));
     ed.open_page(other_id).unwrap();
     ed.prepare_hits().unwrap();
-    assert_eq!(ed.index.as_ref().map(StrokeIndex::len), Some(5));
+    assert_eq!(ed.hits.as_ref().map(hits::Hits::len), Some(5));
+  }
+
+  /// Neither a touch nor choosing the tool reads the whole page into the index, whatever its size (M19-10).
+  #[test]
+  fn the_first_touch_takes_in_only_the_strokes_near_it() {
+    let page = oxnote_core::synthetic::ink_page(5_000);
+    let page_id = page.id;
+    let at = page.blocks.iter().find_map(|b| match &b.content {
+      BlockContent::Ink(ink) => ink.strokes.first().and_then(|s| s.points.first()).map(|p| {
+        let (x, y) = (p.x + b.position.x, p.y + b.position.y);
+        (x, y)
+      }),
+      _ => None,
+    });
+    let (x, y) = at.unwrap();
+    let mut nb = Notebook::new("t");
+    nb.entries.push(SectionEntry::Section(Section {
+      id: SectionId::new(),
+      name: "S".into(),
+      color: None,
+      pages: vec![page],
+    }));
+    let mut store = Store::create(MemoryStorage::default(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut ed = Editor::new(store);
+    ed.open_page(page_id).unwrap();
+    let len = |ed: &Editor<MemoryStorage>| ed.hits.as_ref().map(hits::Hits::len);
+    ed.set_tool(Tool::Eraser).unwrap();
+    ed.start_hits().unwrap();
+    assert_eq!(len(&ed), Some(0));
+    ed.pointer_down(PointerKind::Pen, Sample::new(x, y, 0)).unwrap();
+    assert!(!ed.take_delta().removed_strokes.is_empty(), "it erases");
+    assert!(ed.hits_waiting() && len(&ed).unwrap() < 100, "{:?}", len(&ed));
+    ed.pointer_up().unwrap();
+    // a step ends when the host says so
+    let mut steps = 0;
+    while ed.hits_waiting() {
+      let before = len(&ed).unwrap();
+      ed.go_on_hits(&mut || true).unwrap();
+      assert!((1..100).contains(&(len(&ed).unwrap() - before)));
+      steps += 1;
+    }
+    let page = ed.page().unwrap();
+    let left = page.blocks.iter().map(|b| match &b.content {
+      BlockContent::Ink(ink) => ink.strokes.len(),
+      _ => 0,
+    });
+    assert_eq!(len(&ed), Some(left.sum()));
+    assert!(steps > 100, "{steps}");
   }
 
   #[test]

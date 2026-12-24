@@ -514,6 +514,27 @@ impl Viewer {
     true
   }
 
+  /// Whether the eraser or the lasso has strokes left to look up slowly: the caller goes on with [`Self::hits_some`]
+  /// in tasks of its own. Not before the page is there.
+  pub fn hits_waiting(&self) -> bool {
+    let Some(opened) = self.opened.as_ref().filter(|_| self.preparing.is_none()) else {
+      return false;
+    };
+    let ed = &opened.editor;
+    let chosen = matches!(self.tool, Some(Tool::Eraser | Tool::Lasso)) && !ed.is_read_only();
+    ed.hits_waiting() || chosen && ed.page_id().is_some() && !ed.has_hit_index()
+  }
+
+  /// Makes more strokes quick to look up, for about `ms`.
+  pub fn hits_some(&mut self, ms: f64) {
+    let end = now_ms() + ms;
+    if let Some(o) = &mut self.opened {
+      let ed = &mut o.editor;
+      // an error comes up again, and is shown, with the touch that needs them
+      let _ = ed.start_hits().and_then(|_| ed.go_on_hits(&mut || now_ms() >= end));
+    }
+  }
+
   /// The sync status of a notebook folder as JSON `{summary, problems, lines: [{level, text}]}` (`level`: `ok`,
   /// `info`, `problem`); `None` for OneNote files.
   pub fn sync_status(&self) -> Option<String> {
@@ -1562,13 +1583,7 @@ impl Viewer {
     self.flush_commands(None);
     if self.editable() {
       match tool {
-        Some(t) => self.edit(|e| {
-          e.set_tool(t)?;
-          match t {
-            Tool::Eraser | Tool::Lasso => e.prepare_hits(),
-            _ => Ok(()),
-          }
-        }),
+        Some(t) => self.edit(|e| e.set_tool(t)),
         // the hand closes an open text box, as every tool but the text tool does
         None => self.edit(|e| e.text_blur()),
       }

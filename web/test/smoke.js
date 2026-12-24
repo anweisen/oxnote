@@ -19,6 +19,7 @@ const path = require("path");
 const { chromium } = require("playwright");
 const {
   budgetPages,
+  firstTouch,
   framesOfSwitch,
   hostBudgets,
   inputDuringSwitch,
@@ -2487,6 +2488,7 @@ server.listen(0, async () => {
       await preparedInSteps(budgetPage, check, await blackPng(budgetPage));
       await inputDuringSwitch(budgetPage, check);
       await framesOfSwitch(budgetPage, check);
+      await firstTouch(budgetPage, check);
       await tipDuringSwitch(budgetPage, check);
       await syncPanelWhileDrawing(budgetPage, check);
       await budgetPage.close();
