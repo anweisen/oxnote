@@ -24,6 +24,7 @@ const {
   hostBudgets,
   inputDuringSwitch,
   preparedInSteps,
+  strokesBesideInput,
   syncPanelWhileDrawing,
   tipDuringSwitch,
 } = require("./budgets.js");
@@ -2489,6 +2490,7 @@ server.listen(0, async () => {
       await inputDuringSwitch(budgetPage, check);
       await framesOfSwitch(budgetPage, check);
       await firstTouch(budgetPage, check);
+      await strokesBesideInput(budgetPage, check);
       await tipDuringSwitch(budgetPage, check);
       await syncPanelWhileDrawing(budgetPage, check);
       await budgetPage.close();

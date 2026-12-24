@@ -711,6 +711,105 @@ async function syncPanelWhileDrawing(page, check) {
   await page.locator("#sync-button").click();
 }
 
+// the strokes are made ready for the eraser without getting in the way (M19-10): nothing while a pointer is down, one
+// short step after a frame while frames are drawn, and all the rest once none came for a while
+async function strokesBesideInput(page, check) {
+  const row = (name) => page.locator("#tree .page", { hasText: new RegExp(`^${name}$`) });
+  const index = Number(await row("Budget sent").getAttribute("data-page"));
+  await page.evaluate(() => window.oxnote.setTool("hand"));
+  await row("Budget small").click();
+  await quiet(page);
+  const c = await page.evaluate(async (index) => {
+    const v = window.oxnote.viewer();
+    document.getElementById("stage").setPointerCapture = () => {};
+    const canvas = document.getElementById("canvas");
+    const r = canvas.getBoundingClientRect();
+    const pointer = (type, pointerType, x, y, ctrlKey = false) => {
+      const button = type === "pointermove" ? -1 : 0;
+      const at = { clientX: r.left + x, clientY: r.top + y, buttons: type === "pointerup" ? 0 : 1, button, ctrlKey };
+      const e = new PointerEvent(type, { ...at, pointerId: 79, pointerType, bubbles: true, cancelable: true });
+      e.getCoalescedEvents = () => [e];
+      canvas.dispatchEvent(e);
+    };
+    const frame = () => new Promise(requestAnimationFrame);
+    window.oxnote.setTool("eraser");
+    while (!window.oxnote.quiet()) await frame();
+    const [some, draw] = [v.hits_some.bind(v), v.frame.bind(v)];
+    let log = [];
+    let slow = true;
+    v.hits_some = (ms) => {
+      log.push({ ms, at: performance.now() });
+      // as little as possible, so that some are left to the end of the test on any machine
+      some(slow ? 0 : ms);
+    };
+    v.frame = (...a) => (log.push({ frame: true, at: performance.now() }), draw(...a));
+    const during = async (act) => {
+      log = [];
+      await act();
+      const [out, left] = [{ frames: 0, steps: 0, wrong: 0 }, v.hits_waiting()];
+      let last = null;
+      for (const e of log) {
+        if (e.frame) {
+          out.frames++;
+          last = { at: e.at, stepped: false };
+          continue;
+        }
+        out.steps++;
+        const calm = !last || e.at - last.at >= 99;
+        const beside = last && !last.stepped && e.ms <= 2;
+        if (!beside && !calm) out.wrong++;
+        if (last) last.stepped = true;
+      }
+      return { ...out, left };
+    };
+    document.querySelector(`#tree .page[data-page="${index}"]`).click();
+    while (v.opening() || v.ink_waiting()) await frame();
+    const out = {};
+    const drag = (type, ctrl) => async () => {
+      pointer("pointerdown", type, 100, 100, ctrl);
+      log = [];
+      for (let i = 0; i < 20; i++) {
+        pointer("pointermove", type, 100 + i * 5, 100 + i * 3, ctrl);
+        await frame();
+      }
+      // held still for longer than the frames are waited for
+      await new Promise((go) => setTimeout(go, 250));
+      await frame();
+      const held = log;
+      pointer("pointerup", type, 200, 160, ctrl);
+      log = held.slice();
+    };
+    out.stroke = await during(drag("pen", false));
+    out.pan = await during(drag("mouse", true));
+    out.wheel = await during(async () => {
+      for (let i = 0; i < 20; i++) {
+        canvas.dispatchEvent(new WheelEvent("wheel", { deltaY: 7.5, bubbles: true, cancelable: true }));
+        await frame();
+      }
+    });
+    slow = false;
+    out.rest = await during(async () => {
+      while (!window.oxnote.quiet()) await frame();
+    });
+    delete v.hits_some;
+    delete v.frame;
+    return out;
+  }, index);
+  const calls = JSON.stringify(c);
+  for (const held of [c.stroke, c.pan]) {
+    check(held.frames > 0 && held.steps === 0 && held.left, `no strokes are made ready while a pointer is down: ${calls}`);
+  }
+  const { wheel, rest } = c;
+  check(
+    wheel.frames > 0 && wheel.steps > 0 && wheel.wrong === 0 && wheel.left,
+    `while frames are drawn the strokes get one short step after each: ${calls}`,
+  );
+  check(rest.steps > 0 && rest.wrong === 0 && !rest.left, `the strokes are all ready in the end: ${calls}`);
+  await page.evaluate(() => window.oxnote.setTool("hand"));
+  await page.keyboard.press("Control+z");
+  await quiet(page);
+}
+
 module.exports = {
   budgetPages,
   firstTouch,
@@ -718,6 +817,7 @@ module.exports = {
   hostBudgets,
   inputDuringSwitch,
   preparedInSteps,
+  strokesBesideInput,
   syncPanelWhileDrawing,
   tipDuringSwitch,
 };

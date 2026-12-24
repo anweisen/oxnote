@@ -48,29 +48,51 @@ function size() {
 // lays the open page out in short tasks: input and frames come in between, and wait no longer than one of them
 const PREPARE_MS = 8;
 const PREPARE_BESIDE_FRAMES_MS = 4;
-// strokes for the eraser and the lasso: once after each frame while frames are drawn
+// strokes for the eraser and the lasso: one short step after each frame, one after the other once no frame came for a
+// while, and none while a pointer is down
 const HITS_MS = 6;
 const HITS_BESIDE_FRAMES_MS = 2;
+const CALM_MS = 100;
+let calm = true;
+let calmTimer = 0;
+// the last frame has not had its step
+let afterFrame = false;
+const pointersDown = new Set();
 const steps = new MessageChannel();
 let stepping = false;
 // who waits for the page that is being opened
 const arrivals = [];
 steps.port1.onmessage = () => {
   stepping = false;
-  if (strokesLeft()) viewer.hits_some(due ? HITS_BESIDE_FRAMES_MS : HITS_MS);
-  else if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
+  const ms = strokesMs();
+  if (ms) {
+    afterFrame = false;
+    viewer.hits_some(ms);
+  } else if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
   if (!viewer.opening()) for (const go of arrivals.splice(0)) go();
   prepareMore();
 };
 
 const pageHere = () => viewer.opening() && new Promise((go) => arrivals.push(go));
 
-// ink still on its way to the GPU goes before the strokes
-const strokesLeft = () => !viewer.ink_waiting() && viewer.hits_waiting();
+// how long the strokes may take now, 0 for not now: input, frames and ink still on its way to the GPU go before them
+function strokesMs() {
+  if (pointersDown.size || !(calm ? !due : afterFrame) || viewer.ink_waiting() || !viewer.hits_waiting()) return 0;
+  return calm ? HITS_MS : HITS_BESIDE_FRAMES_MS;
+}
+
+function frameDrawn() {
+  calm = false;
+  afterFrame = true;
+  clearTimeout(calmTimer);
+  calmTimer = setTimeout(() => {
+    calm = true;
+    prepareMore();
+  }, CALM_MS);
+}
 
 function prepareMore() {
-  // a frame that is asked for goes before the strokes
-  if (stepping || !(viewer.preparing() || (!due && strokesLeft()))) return;
+  if (stepping || !(viewer.preparing() || strokesMs())) return;
   stepping = true;
   steps.port2.postMessage(null);
 }
@@ -158,6 +180,7 @@ function draw(waited = 0) {
   }
   fetchAssets();
   syncAfterEdits();
+  frameDrawn();
   // a queued key may have changed what needs the page laid out again
   prepareMore();
   if (more) redraw();
@@ -874,6 +897,7 @@ function input() {
     if (seen !== viewer.pen_seen()) saveSettings();
     if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
+    pointersDown.add(e.pointerId);
     if (route === "gesture") return;
     // a palm stroke that landed before the pen was dropped by the viewer; a mouse stroke ends
     if (route === "cancel") inking = false;
@@ -921,7 +945,11 @@ function input() {
       afterEdit();
     }
   };
+  const lifted = (e) => {
+    if (pointersDown.delete(e.pointerId) && viewer) prepareMore();
+  };
   const up = (e) => {
+    lifted(e);
     const route = viewer?.route_up(e.pointerId, e.timeStamp);
     if (route === "release") {
       // only a lifted finger flings, a cancelled one (the browser took the gesture) stops
