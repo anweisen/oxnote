@@ -47,6 +47,11 @@ pub trait Storage {
   }
   /// Append to `path`, creating it (and its folders) if needed.
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()>;
+  /// [`Storage::append`] to a file that is `known` (`None`: missing). Returns its version afterwards if it surely was
+  /// that file until then: nothing but `data` changed.
+  fn append_to(&mut self, path: &str, data: &[u8], _known: Option<FileStat>) -> io::Result<Option<u128>> {
+    self.append(path, data).map(|()| None)
+  }
   /// Makes sure that what was written to `path` survives a power cut; a missing file is fine.
   fn sync(&self, _path: &str) -> io::Result<()> {
     Ok(())
@@ -165,6 +170,12 @@ impl Storage for MemoryStorage {
     self.changed(path);
     self.files.entry(path.to_string()).or_default().extend_from_slice(data);
     Ok(())
+  }
+
+  fn append_to(&mut self, path: &str, data: &[u8], known: Option<FileStat>) -> io::Result<Option<u128>> {
+    let same = self.stat(path)? == known;
+    self.append(path, data)?;
+    Ok(self.versions.get(path).copied().filter(|_| same))
   }
 
   fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {

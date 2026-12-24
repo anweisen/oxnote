@@ -2016,29 +2016,30 @@ impl Viewer {
   }
 
   /// Reads what other devices wrote into the notebook folder (a sync client delivers their logs), every 2 s while
-  /// this notebook is open; changes show like local ones.
+  /// this notebook is open; changes show like local ones. The files are compared as a whole in the background.
   fn watch_folder(&mut self, cx: &mut Context<Self>) {
     self.watch += 1;
     let id = self.watch;
     cx.spawn(async move |this, cx| {
       loop {
         cx.background_executor().timer(Duration::from_secs(2)).await;
-        let keep = this.update(cx, |this, cx| {
+        let check = this.update(cx, |this, cx| {
           if this.watch != id {
-            return false;
+            return None;
           }
-          let Some(doc) = &mut this.doc else { return false };
+          let doc = this.doc.as_mut()?;
           if doc.editor.is_read_only() {
-            return false;
+            return None;
           }
           // a gesture in progress finishes first; its stroke is not lost, the next round picks the changes up
           if this.inking || !this.commands.is_empty() {
-            return true;
+            return Some(None);
           }
           let refreshed = doc.editor.refresh();
           let changed = matches!(refreshed, Ok(n) if n > 0);
           let failed = refreshed.is_err();
           let writable = doc.editor.store().map(|s| s.writable());
+          let check = doc.editor.store().and_then(Store::prepare_check);
           match refreshed {
             Ok(0) => {}
             Ok(n) => {
@@ -2055,10 +2056,18 @@ impl Viewer {
           if this.last_edit.elapsed() >= idle_flush() && this.flush_backoff.due(Instant::now()) {
             this.flush_snapshot(cx);
           }
-          true
+          Some(check)
         });
-        if !matches!(keep, Ok(true)) {
-          break;
+        let Ok(Some(check)) = check else { break };
+        if let Some(job) = check {
+          let checked = cx.background_executor().spawn(async move { job.run() }).await;
+          let _ = this.update(cx, |this, _| {
+            if this.watch == id
+              && let Some(store) = this.doc.as_mut().and_then(|d| d.editor.store_mut())
+            {
+              store.finish_check(checked);
+            }
+          });
         }
       }
     })

@@ -329,7 +329,9 @@ Conflict rules, all following from replay order:
   always equals a fresh replay of the same files. To keep the 2 s poll cheap, `Storage::stat` gives a `version` with the
   length: if it is the one the bytes were read from, the file is not opened. For `FsStorage` that is the modification
   time plus the change time (Unix) or creation time (elsewhere), and none while either is younger than 3 s (coarse file
-  times); without a version the whole segment (4 MiB) is read and compared. The hash is a fast 256-bit one
+  times); without a version the whole segment (4 MiB) is read and compared. On the desktop's UI thread only the new bytes
+  are read and the comparison follows in the background
+  ([M12](2026-12-22-m12-sync-follow-ups-design.md), "A refresh reads only what is new"). The hash is a fast 256-bit one
   (`prefix.rs`), as SHA-256 would nearly double the time a large log takes to open (150 ms on top of 185 ms for 24 MB).
   An unreadable or incomplete end is parsed again whenever the file changes.
 - A segment that was read and is not in the folder any more (a share that is offline, a sync client between delete and
@@ -348,8 +350,9 @@ Conflict rules, all following from replay order:
 ## Crate `oxnote-store`
 
 - `Storage` trait with `list`, `read`, `read_from` (offset), `len`, `stat` (length and version), `append`, `create_new`
-  (fails if present), `replace` (atomic, own files only), `rename`, `remove`, `sync` (flushed to disk); `FsStorage` (std, not on wasm32) and
-  `MemoryStorage` (tests, web).
+  (fails if present), `replace` (atomic, own files only), `rename`, `remove`, `sync` (flushed to disk), `append_to` (an
+  append that can tell the version of the file after it); `FsStorage` (std, not on wasm32) and `MemoryStorage` (tests,
+  web).
 - `Store<S, C = MemoryStorage>` (`C` = snapshot cache): `create`, `open`, `open_with_cache`, `with_cache`,
   `notebook()`, `apply`, `refresh`, `put_asset`, `asset_bytes`, `write_snapshot`, `warnings()`, `sync_status()` and
   `writable()` (M6), `open_as`, `create_as`, `open_read_only_as` and `end_session` for an `Installation` (M12:

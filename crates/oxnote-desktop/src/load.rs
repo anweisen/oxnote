@@ -110,6 +110,8 @@ fn open_store(
     warnings.push(StoreError::ReadOnly.to_string());
   }
   store.set_page_cache_limit(LOADED_PAGES);
+  // `watch_folder` refreshes on the UI thread
+  store.set_checks_apart(true);
   if store.needs_snapshot()
     && let Err(e) = store.write_snapshot()
   {

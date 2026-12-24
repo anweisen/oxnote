@@ -2288,6 +2288,57 @@ fn unsynced_image_notebook(dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
   (notebook, path, bytes)
 }
 
+/// A sync client puts another version of a log in place, with the same length and time: only the look at the whole file
+/// in the background can tell.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_log_replaced_by_one_of_the_same_length_is_shown() {
+  use oxnote_core::{Block, Color, InkContent, InkPoint, Notebook, Page, Point};
+  let dir = TempDir::new("replaced-log");
+  let notebook = dir.join("sync.oxnote");
+  let mut nb = Notebook::new("Sync");
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  let mut page = Page::new("One");
+  page.blocks.push(Block::new(
+    Point::new(0.0, 0.0),
+    BlockContent::Ink(InkContent {
+      strokes: vec![Stroke {
+        id: StrokeId::new(),
+        tool: InkTool::Pen,
+        color: Color::rgb(0, 100, 0),
+        width: 8.0,
+        fit_to_curve: false,
+        points: vec![InkPoint::new(100.0, 200.0), InkPoint::new(300.0, 200.0)].into(),
+      }],
+    }),
+  ));
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "Ink".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let segment = notebook.join(format!("log/{DEVICE}/00000000.jsonl"));
+  let text = std::fs::read_to_string(&segment).unwrap();
+  let blank = red_pixels(&canvas_png(&mut c, &dir));
+  let red = text.replace(r#""r":0,"g":100"#, r#""r":200,"g":0"#);
+  assert!(red != text && red.len() == text.len());
+  let time = std::fs::metadata(&segment).unwrap().modified().unwrap();
+  std::fs::write(&segment, red).unwrap();
+  let file = std::fs::File::options().write(true).open(&segment).unwrap();
+  file.set_modified(time).unwrap();
+  let start = Instant::now();
+  while red_pixels(&canvas_png(&mut c, &dir)) <= blank + 20 {
+    assert!(start.elapsed() < 2 * QUICK, "never shown");
+    std::thread::sleep(Duration::from_millis(200));
+  }
+  pen_stroke(&mut c, json!({}));
+  assert_eq!(quit(app, c, &notebook), 2);
+}
+
 /// The retry of a notebook closed since belongs to it: it does not shorten the wait of the one open now.
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]

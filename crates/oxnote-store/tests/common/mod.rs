@@ -108,6 +108,8 @@ pub struct Flaky {
   pub fail: BTreeSet<String>,
   /// Does not know whether a file changed.
   pub no_versions: bool,
+  /// Knows that nobody else changes a file while it appends to it.
+  pub alone: bool,
   /// Bytes handed out by `read_from`.
   pub read: Cell<u64>,
 }
@@ -152,6 +154,11 @@ impl Storage for Flaky {
 
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
     self.inner.append(path, data)
+  }
+
+  fn append_to(&mut self, path: &str, data: &[u8], known: Option<FileStat>) -> io::Result<Option<u128>> {
+    let version = self.inner.append_to(path, data, known)?;
+    Ok(version.filter(|_| self.alone && !self.no_versions))
   }
 
   fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {

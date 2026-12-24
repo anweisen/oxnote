@@ -265,6 +265,51 @@ unknown to the writer, everything else up to `seen` is known: a file that never 
 - **Formats.** An older version ignores the field and reports as before, it loses nothing: the folder format stays 4.
   Snapshots hold what writers had read and the writes of each part: `SNAPSHOT_FORMAT` 15.
 
+## A refresh reads only what is new (M12-13)
+
+The desktop looks at the folder every 2 s, on its UI thread. A file has no version for 3 s after a change (coarse file
+times), so while somebody wrote, each look read the last segment whole (up to 4 MB) to compare it with what was read
+before. Now the two are apart (`Store::set_checks_apart`, set by the desktop after opening):
+
+- **The refresh** reads what follows the bytes that were read, and one byte before it. A file that is shorter, or has
+  no line end there, was replaced: everything is read again, as before. A file of the same length is not opened.
+- **The check** (`Store::prepare_check`, `CheckJob::run`, `Store::finish_check`) reads and hashes the rest on a
+  background thread, once the file has a version, so after about 3 s without a change. It takes up to about one full
+  segment per look; the next look goes on. It counts only if the file has the same version before and after. If the
+  bytes are others, the next refresh reads the file whole and the store is built from the logs again.
+- Whatever compares the own log with the installation's record, takes the lock, or follows a failed append reads
+  everything first, as before. So do opening, the command line and the tests, which have no second look.
+- **Opening** compares the snapshot with the files and then reads only what follows; it read such a file twice.
+- **In the browser** the page's own copy of the folder knows its versions, also after an own append
+  (`Storage::append_to`): a refresh reads only files that changed, and nothing is left to check.
+
+Limits, on the desktop:
+
+- Another version **of the same length**, or one that is longer and has a line end at the same place, shows about 3 to 7 s
+  after the file last changed, not at the next look. For as long as a file changes at least every 3 s, not before it
+  rests. Until then edits can be appended to it. Nothing is lost by that: they stay in the file, and if the
+  version was another installation's, the id is given up as after any clash.
+- What such a longer version adds is shown before the check, on top of what was read before.
+- Each pause in writing costs one read of the last segment (up to 4 MB) in the background, also on a network share.
+- After a file that really was replaced, building from the logs still runs on the UI thread, as before.
+- Opening within 3 s of the last edit reads the last segment once, on the thread that loads; before M12 nothing was
+  compared.
+
+Numbers (one machine, local disk, three builds in turns, median of three runs; bytes read in brackets):
+
+| | Before M12 | M12 before this | Now |
+|---|---|---|---|
+| Refresh after an own stroke, last segment 3.7 MB | 8 us (0) | 420 us (3.6 MB) | 9 us (0) |
+| The same, 1 MB | 12 us (0) | 124 us (1 MB) | 13 us (0) |
+| The same, small | 9 us (0) | 24 us (50 KB) | 14 us (0) |
+| 8 files of 1 MB delivered at once | 309 us (7 KB) | 839 us (7.8 MB) | 134 us (7 KB) |
+| The look after that | 44 us (0) | 796 us (7.9 MB) | 49 us (0) |
+| Idle refresh, small / 25 MB | 7 / 14 us (0) | 8 / 15 us (0) | 8 / 16 us (0) |
+| Open from the snapshot, small / 25 MB | 57 / 96 us | 60 / 82 us | 55 / 79 us |
+| Open within 3 s of an edit, last segment 3.7 MB | 0.1 ms (2 KB) | 1.6 ms (7.2 MB) | 1.0 ms (3.6 MB) |
+| The check in the background, one full segment | | | 1.0 ms (3.8 MB) |
+| Browser: refresh after an own stroke, 2 MB of log | | 180 us | 1 us |
+
 ## Tests
 
 - Late files: `oxnote-store/tests/late_files.rs` (delete, title and replaced text over an edit that came late, a gap
@@ -288,6 +333,9 @@ unknown to the writer, everything else up to `seen` is known: a file that never 
   including the case where the deleting device wrote last; moves in and out of what is deleted, undo, waiting and
   damaged updates. Random histories of three devices are compared with an oracle that keeps every write
   (`OXNOTE_LOST_EDITS` for more rounds); live, fresh, from a snapshot and file by file all give one list.
+- Checks apart (`oxnote-store/tests/replaced.rs`): bytes read after an own edit and a delivery, each kind of
+  replacement with and without a version, checks that an edit or another version overtook; half of the random histories
+  there and in `m12_mixed.rs` run this way and equal a fresh replay after the check.
 - The kept list (`oxnote-store/src/conflict.rs`): random operations of up to six devices, some with a device id used
   twice, on a list of 4; after each one the kept list is the one worked out anew and the one from a snapshot, and the
   counts are those of a list without a limit (`OXNOTE_KEPT_LIST` for more rounds).

@@ -229,6 +229,10 @@ pub(crate) struct SegmentRead {
   /// `line <n>: <error>`.
   #[serde(skip)]
   pub(crate) broken: Option<String>,
+  /// A [`CheckJob`] found other bytes in the file, or it could not be read when the store opened: all of it is read
+  /// at the next look.
+  #[serde(skip)]
+  suspect: bool,
 }
 
 /// How a log compares with what this installation remembers of it.
@@ -290,6 +294,13 @@ impl SegmentRead {
   /// Whether `stat` is surely the file these bytes were read from.
   fn is_version(&self, stat: &FileStat) -> bool {
     stat.version.is_some() && self.version == stat.version
+  }
+
+  /// The file whose first `offset` bytes nobody compared with what was read, once it has a version.
+  fn unchecked(&self) -> Option<FileStat> {
+    self
+      .looked
+      .filter(|s| self.offset > 0 && s.version.is_some() && s.version != self.version && !self.suspect)
   }
 
   /// The 1-based line a broken segment stops being readable at.
@@ -534,6 +545,12 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   read_as: Option<Uuid>,
   /// What [`Store::follow_folder`] took out of the log and could not write yet.
   owed: Vec<Owed>,
+  /// See [`Store::set_checks_apart`].
+  checks_apart: bool,
+  /// This read of the folder takes for granted what was read before: a [`CheckJob`] compares it, or just did.
+  only_new: bool,
+  /// Written to the own log since the folder was read: a copy that ends in the middle of a line can have it whole there.
+  appended: bool,
 }
 
 /// An operation of this session that may be in no file.
@@ -857,7 +874,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if !read_only && let Some(cache) = store.cache_mut() {
       remove_obsolete(cache);
     }
-    let new = if warm { store.read_new()? } else { None };
+    // the snapshot was compared with the files just now
+    store.only_new = warm;
+    let new = if warm { store.read_new() } else { Ok(None) };
+    store.only_new = false;
+    let new = new?;
     // a file the snapshot covers is gone, which a failing call hid when the snapshot was checked
     let lost = !store.away.is_empty() && !store.unreadable.contains_key("log");
     match new.filter(|_| !lost) {
@@ -931,6 +952,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       running: self.running,
       read_as: self.read_as,
       owed: self.owed,
+      checks_apart: self.checks_apart,
+      only_new: self.only_new,
+      appended: self.appended,
     }
   }
 
@@ -983,12 +1007,22 @@ impl<S: Storage, C: Storage> Store<S, C> {
       running: false,
       read_as: None,
       owed: Vec::new(),
+      checks_apart: false,
+      only_new: false,
+      appended: false,
     }
   }
 
   /// Segment size limit in bytes (tests use small ones).
   pub fn set_segment_limit(&mut self, bytes: u64) {
     self.segment_limit = bytes.max(1);
+  }
+
+  /// For a host that refreshes on a thread that must not wait: [`Store::refresh`] then reads only what is new in a
+  /// file that changed. Whether the rest is still what was read before is for [`Store::prepare_check`], which the host
+  /// has to call after each refresh.
+  pub fn set_checks_apart(&mut self, apart: bool) {
+    self.checks_apart = apart;
   }
 
   pub fn device(&self) -> Uuid {
@@ -1624,16 +1658,30 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if buf.is_empty() {
       return Ok(());
     }
-    if let Err(e) = self.storage.append(&self.own_path, buf) {
-      self.failed = Some(std::mem::take(buf));
-      self.failed_texts = pending.iter().filter_map(NewOp::whole_text).collect();
-      return Err(io_err(&self.own_path)(e));
-    }
+    let known = self.segments.get(&self.own_path).map(|s| FileStat {
+      len: s.offset,
+      version: s.version,
+    });
+    let version = match self.storage.append_to(&self.own_path, buf, known) {
+      Ok(version) => version,
+      Err(e) => {
+        self.failed = Some(std::mem::take(buf));
+        self.failed_texts = pending.iter().filter_map(NewOp::whole_text).collect();
+        return Err(io_err(&self.own_path)(e));
+      }
+    };
     let seg = match self.segments.get_mut(&self.own_path) {
       Some(seg) => seg,
       None => self.segments.entry(self.own_path.clone()).or_default(),
     };
     seg.offset += buf.len() as u64;
+    if version.is_some() {
+      seg.version = version;
+      seg.looked = Some(FileStat {
+        len: seg.offset,
+        version,
+      });
+    }
     seg.lines += pending.len();
     seg.hash.update(buf);
     let hash = seg.hash.clone();
@@ -1644,6 +1692,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       let key = *key;
       self.note_latest(key.device, key.seq, key.clock, now_ms);
     }
+    self.appended = true;
     self.own_size += buf.len() as u64;
     self.note_written_with(Some(&hash));
     buf.clear();
@@ -1659,7 +1708,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let (installation, device) = (&self.installation, self.device);
     let forgotten = self.recorded && installation.as_ref().is_some_and(|i| !i.knows(self.notebook, device));
     let mut own = false;
-    match self.read_new()? {
+    self.only_new = self.checks_apart && self.failed.is_none();
+    let new = self.read_new();
+    self.only_new = false;
+    match new? {
       Some(new) => {
         own = new.iter().any(|o| o.key.device == self.device);
         self.apply_new(new, true)?;
@@ -2411,7 +2463,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
     for (path, seg) in segments {
       // an unreadable segment cannot be checked; refresh does once it heals
       let stat = match self.storage.stat(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+          seg.suspect = true;
+          continue;
+        }
         r => r.map_err(io_err(path))?,
       };
       let Some(stat) = stat.filter(|s| s.len >= seg.offset) else {
@@ -2421,7 +2476,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
         continue;
       }
       let data = match self.storage.read(path) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+          seg.suspect = true;
+          continue;
+        }
         r => r.map_err(io_err(path))?.unwrap_or_default(),
       };
       if data.get(..seg.offset as usize).map(PrefixHash::of).as_ref() != Some(&seg.hash) {
@@ -2693,7 +2751,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if self.note_away(&listed) {
       return Ok(None);
     }
-    if news {
+    if std::mem::take(&mut self.appended) || news {
       self.note_cut_copies();
     }
     self.news += out.len();
@@ -2751,7 +2809,26 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     let mut seg = seg.cloned().unwrap_or_default();
     let unchanged = seg.offset == 0 || seg.is_version(&stat);
-    let from = if unchanged { seg.offset } else { 0 };
+    let only_new = self.only_new && !unchanged && !seg.suspect;
+    if only_new && seg.looked == Some(stat) && stat.version.is_some() {
+      return SegmentNews::Nothing;
+    }
+    if only_new && seg.offset == stat.len {
+      let news = match seg.torn || seg.broken.is_some() {
+        true => SegmentNews::Read,
+        false => SegmentNews::Nothing,
+      };
+      seg.looked = Some(stat);
+      (seg.torn, seg.cut, seg.broken) = (false, false, None);
+      self.segments.insert(path.to_string(), seg);
+      return news;
+    }
+    let from = match (unchanged, only_new) {
+      (true, _) => seg.offset,
+      // with the end of the last line taken: most other versions have none there
+      (_, true) => seg.offset - 1,
+      _ => 0,
+    };
     let data = self.storage.read_from(path, from);
     let Some(Some(data)) = self.readable(path, data) else {
       return SegmentNews::Nothing;
@@ -2759,7 +2836,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let Some((before, rest)) = data.split_at_checked((seg.offset - from) as usize) else {
       return SegmentNews::Replaced;
     };
-    if !unchanged && PrefixHash::of(before) != seg.hash {
+    let as_before = match only_new {
+      true => before == b"\n",
+      false => unchanged || PrefixHash::of(before) == seg.hash,
+    };
+    if !as_before {
       return SegmentNews::Replaced;
     }
     let parsed = parse_segment(rest, seg.lines + 1);
@@ -2767,7 +2848,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
     seg.offset += taken.len() as u64;
     seg.lines += taken.iter().filter(|&&b| b == b'\n').count();
     seg.hash.update(taken);
-    seg.version = stat.version;
+    if !only_new {
+      seg.version = stat.version;
+      seg.suspect = false;
+    }
     seg.looked = Some(stat);
     seg.torn = parsed.torn;
     seg.cut = false;
@@ -3587,6 +3671,81 @@ mod tests {
       placeholder_target("assets/ab", &format!(".{}.icloud", "AB".repeat(32))),
       None
     );
+  }
+}
+
+/// Compares files with what a store read of them before, for a [`Store::refresh`] that did not
+/// ([`Store::set_checks_apart`]). It reads up to about one full segment; the rest is for the next job.
+pub struct CheckJob<S> {
+  storage: S,
+  files: Vec<Unchecked>,
+}
+
+struct Unchecked {
+  path: String,
+  stat: FileStat,
+  offset: u64,
+  hash: PrefixHash,
+}
+
+/// What a [`CheckJob`] found, for [`Store::finish_check`].
+pub struct Checked(Vec<(Unchecked, bool)>);
+
+impl<S: Storage> CheckJob<S> {
+  pub fn run(self) -> Checked {
+    let is = |f: &Unchecked| matches!(self.storage.stat(&f.path), Ok(Some(s)) if s == f.stat);
+    let mut read = 0;
+    let mut out = Vec::new();
+    for file in self.files {
+      if read >= DEFAULT_SEGMENT_LIMIT {
+        break;
+      }
+      if !is(&file) {
+        continue;
+      }
+      let Ok(Some(data)) = self.storage.read(&file.path) else {
+        continue;
+      };
+      read += data.len() as u64;
+      let same = data.get(..file.offset as usize).map(PrefixHash::of).as_ref() == Some(&file.hash);
+      if is(&file) {
+        out.push((file, same));
+      }
+    }
+    Checked(out)
+  }
+}
+
+impl<S: Storage + Clone, C: Storage> Store<S, C> {
+  /// The work that refreshes left, once the files have not changed for a while; `None` if there is none.
+  pub fn prepare_check(&self) -> Option<CheckJob<S>> {
+    let files = self.segments.iter().filter_map(|(path, seg)| {
+      Some(Unchecked {
+        path: path.clone(),
+        stat: seg.unchecked()?,
+        offset: seg.offset,
+        hash: seg.hash.clone(),
+      })
+    });
+    let files: Vec<Unchecked> = files.collect();
+    (!files.is_empty()).then(|| CheckJob {
+      storage: self.storage.clone(),
+      files,
+    })
+  }
+
+  /// The next refresh reads a file again that did not hold what was read of it, and builds everything from the logs.
+  pub fn finish_check(&mut self, checked: Checked) {
+    for (file, same) in checked.0 {
+      let Some(seg) = self.segments.get_mut(&file.path) else {
+        continue;
+      };
+      if !same {
+        seg.suspect = true;
+      } else if (seg.offset, &seg.hash) == (file.offset, &file.hash) {
+        seg.version = file.stat.version;
+      }
+    }
   }
 }
 

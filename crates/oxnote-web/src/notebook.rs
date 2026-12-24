@@ -9,8 +9,8 @@ use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, NotebookId, Not
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
 use oxnote_store::{
-  Installation, MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path,
-  notebook_id_in,
+  FileStat, Installation, MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable,
+  asset_path, notebook_id_in,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -223,10 +223,22 @@ impl Storage for PageStorage {
     }
   }
 
+  fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
+    self.check(path)?;
+    Ok(self.files.stat(path)?.or_else(|| {
+      let len = self.asset_sizes.get(path).copied()?;
+      Some(FileStat { len, version: None })
+    }))
+  }
+
   fn append(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
+    self.append_to(path, data, None).map(drop)
+  }
+
+  fn append_to(&mut self, path: &str, data: &[u8], known: Option<FileStat>) -> io::Result<Option<u128>> {
     self.check(path)?;
     self.written(path);
-    self.files.append(path, data)
+    self.files.append_to(path, data, known)
   }
 
   fn create_new(&mut self, path: &str, data: &[u8]) -> io::Result<()> {
@@ -898,6 +910,20 @@ mod tests {
       assert_eq!(from_index, tree(&opened.editor.materialize().unwrap()));
     }
     assert_eq!(tree_from_index(&folder.editor.index()), tree(&original));
+  }
+
+  /// So that a refresh reads only what somebody else changed.
+  #[test]
+  fn the_store_knows_which_files_changed() {
+    let mut storage = PageStorage::default();
+    storage.append("log/a", b"one").unwrap();
+    let known = storage.stat("log/a").unwrap();
+    assert!(known.unwrap().version.is_some());
+    let version = storage.append_to("log/a", b"two", known).unwrap();
+    assert!(version.is_some());
+    assert_eq!(storage.stat("log/a").unwrap(), Some(FileStat { len: 6, version }));
+    // changed in between
+    assert_eq!(storage.append_to("log/a", b"three", known).unwrap(), None);
   }
 
   fn folder(dir: &Path, prefix: &str) -> Vec<(String, Vec<u8>)> {

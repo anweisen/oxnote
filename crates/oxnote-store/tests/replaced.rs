@@ -108,6 +108,21 @@ fn assert_like_a_full_replay(store: &Reader, what: &str) {
   }
 }
 
+/// The check of what a refresh did not read, once the files have settled. Whether there was anything to do.
+fn settle(store: &mut Reader) -> bool {
+  let unsettled = std::mem::take(&mut store.storage_mut().no_versions);
+  store.refresh().unwrap();
+  let mut jobs = 0;
+  while let Some(job) = store.prepare_check() {
+    jobs += 1;
+    assert!(jobs < 4, "never done");
+    store.finish_check(job.run());
+    store.refresh().unwrap();
+  }
+  store.storage_mut().no_versions = unsettled;
+  jobs > 0
+}
+
 /// What a sync client leaves of a conflict: version A as a copy and version B under the plain name.
 fn replacements() -> (String, [(&'static str, String); 5]) {
   let s = section_line();
@@ -302,6 +317,170 @@ fn an_idle_refresh_reads_no_file() {
     "{:?}",
     warm.storage().read
   );
+}
+
+#[test]
+fn a_refresh_with_checks_apart_reads_only_what_is_new() {
+  let (a, _) = replacements();
+  // later than everything else
+  let next = page_line(40, 14, "four");
+  let theirs = format!("log/{}/00000000.jsonl", device(2));
+  for no_versions in [false, true] {
+    let mut start = folder(&[(plain(0), a.clone()), (theirs.clone(), a.clone())]);
+    start.no_versions = no_versions;
+    let mut store = open(start, device(1));
+    store.set_checks_apart(true);
+    let refresh = |store: &mut Reader| {
+      store.storage_mut().read.set(0);
+      store.refresh().unwrap();
+      store.storage().read.get()
+    };
+    for title in ["mine", "more"] {
+      own_page(&mut store, title).unwrap();
+      assert_eq!(refresh(&mut store), 0, "after an own edit");
+    }
+    // another device's file comes with one line more
+    put(&mut store, &theirs, &format!("{a}{next}"));
+    let read = refresh(&mut store);
+    assert_eq!(read, next.len() as u64 + 1, "with the line end before it");
+    assert_eq!(refresh(&mut store), 0);
+    assert!(settle(&mut store));
+    assert_eq!(refresh(&mut store), 0);
+    assert!(store.prepare_check().is_none(), "checked once");
+    assert_like_a_full_replay(&store, "checked");
+  }
+}
+
+#[test]
+fn an_append_to_a_storage_of_ones_own_needs_no_check() {
+  let (a, _) = replacements();
+  let mut start = folder(&[(plain(0), a)]);
+  start.alone = true;
+  let mut store = open(start, device(1));
+  own_page(&mut store, "mine").unwrap();
+  store.storage_mut().read.set(0);
+  assert_eq!(store.refresh().unwrap(), 0);
+  assert_eq!(store.storage().read.get(), 0);
+  // the same length, put there by somebody else
+  let mine = String::from_utf8(store.storage().inner.files()[&plain(0)].clone()).unwrap();
+  put(&mut store, &plain(0), &mine.replace("a two", "b two"));
+  store.refresh().unwrap();
+  assert_eq!(titles(&store), ["a three", "b two", "mine"]);
+}
+
+#[test]
+fn opening_reads_a_file_that_changed_just_now_once() {
+  let (a, _) = replacements();
+  let next = page_line(4, 14, "four");
+  let mut start = folder(&[(plain(0), a.clone())]);
+  start.no_versions = true;
+  let mut store = open(start, device(9));
+  store.write_snapshot().unwrap();
+  store.storage_mut().read.set(0);
+  put(&mut store, &plain(0), &format!("{a}{next}"));
+  let warm = reopen(&store);
+  assert!(warm.cache_warm());
+  let read = warm.storage().read.get();
+  let twice = (2 * a.len() + next.len()) as u64;
+  assert!(read < twice, "{read} bytes of {twice}");
+  assert_like_a_full_replay(&warm, "opened");
+}
+
+/// The end of a copy that was cut off comes with an own edit: nobody waits for it any more.
+#[test]
+fn an_own_edit_can_complete_a_line_that_a_copy_has_half() {
+  let (a, _) = replacements();
+  let edit = |store: &mut Reader| {
+    let page = PageId(Uuid::from_u128(77));
+    store.apply(vec![create_page(page, S, "b0", "mine")], 5).unwrap();
+  };
+  let mut first = open(folder(&[(plain(0), a.clone())]), device(1));
+  edit(&mut first);
+  let whole = String::from_utf8(first.storage().inner.files()[&plain(0)].clone()).unwrap();
+  for (apart, alone) in [(false, false), (false, true), (true, false), (true, true)] {
+    let mut files = folder(&[(plain(0), a.clone()), (copy(0), whole[..whole.len() - 9].into())]);
+    files.alone = alone;
+    let mut store = open(files, device(1));
+    store.set_checks_apart(apart);
+    assert_eq!(problems(&store).len(), 1);
+    edit(&mut store);
+    store.refresh().unwrap();
+    assert_eq!(problems(&store), [""; 0], "apart {apart}, alone {alone}");
+    assert_like_a_full_replay(&store, "completed");
+  }
+}
+
+#[test]
+fn a_replaced_segment_is_noticed_by_the_check() {
+  let (a, versions) = replacements();
+  for (name, b) in versions {
+    for (me, unsettled) in [(9, false), (9, true), (1, false), (1, true)] {
+      let what = format!("{name}, reader {me}, unsettled {unsettled}");
+      let mut start = folder(&[(plain(0), a.clone())]);
+      start.no_versions = unsettled;
+      let mut store = open(start, device(me));
+      store.set_checks_apart(true);
+      put(&mut store, &plain(0), &b);
+      if ["shorter", "longer, otherwise"].contains(&name) {
+        store.refresh().unwrap();
+        assert_like_a_full_replay(&store, &format!("{what}, seen without the check"));
+      }
+      settle(&mut store);
+      assert!(titles(&store).iter().any(|t| t.starts_with("b two")), "{what}");
+      assert_like_a_full_replay(&store, &what);
+      // and again, with an edit before the check
+      put(&mut store, &plain(0), &a);
+      if me == 1 {
+        store.refresh().unwrap();
+        own_page(&mut store, "mine").unwrap();
+      }
+      settle(&mut store);
+      assert!(titles(&store).iter().any(|t| t == "a two"), "{what}");
+      assert_like_a_full_replay(&store, &format!("{what}, back"));
+    }
+  }
+}
+
+/// A job that was overtaken: by an edit, by another version of the file, by a replay.
+#[test]
+fn a_late_check_says_nothing_wrong() {
+  let (a, versions) = replacements();
+  let same_length = &versions[1].1;
+  let start = || {
+    let mut store = open(folder(&[(plain(0), a.clone())]), device(1));
+    store.set_checks_apart(true);
+    own_page(&mut store, "mine").unwrap();
+    store.refresh().unwrap();
+    store
+  };
+  let mut store = start();
+  let checked = store.prepare_check().unwrap().run();
+  own_page(&mut store, "more").unwrap();
+  store.finish_check(checked);
+  settle(&mut store);
+  assert_like_a_full_replay(&store, "an edit");
+
+  // the file changes under the job: `MemoryStorage` was copied before
+  let mut store = start();
+  let job = store.prepare_check().unwrap();
+  let mine = String::from_utf8(store.storage().inner.files()[&plain(0)].clone()).unwrap();
+  put(&mut store, &plain(0), &mine.replace(&a, same_length));
+  store.finish_check(job.run());
+  settle(&mut store);
+  assert!(titles(&store).iter().any(|t| t == "b two"), "{:?}", titles(&store));
+  assert_like_a_full_replay(&store, "another version");
+
+  // found wrong, but right again when the store looks
+  let mut store = start();
+  let good = store.storage().inner.files()[&plain(0)].clone();
+  put(&mut store, &plain(0), &mine.replace(&a, same_length));
+  store.refresh().unwrap();
+  let checked = store.prepare_check().unwrap().run();
+  store.storage_mut().inner.put(&plain(0), good);
+  store.finish_check(checked);
+  assert_eq!(store.refresh().unwrap(), 0);
+  settle(&mut store);
+  assert_like_a_full_replay(&store, "right again");
 }
 
 /// Without an installation there is no other id to go on with, but a number is not given out twice while running.
@@ -653,6 +832,7 @@ fn change_files(r: &mut Rng, files: &mut MemoryStorage, written: &Written) -> St
 struct Counts {
   rounds: u64,
   refreshes: u64,
+  checks: u64,
   restarts: u64,
   warm: u64,
   edits: u64,
@@ -669,9 +849,12 @@ fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
   let storage = Flaky {
     inner: start,
     no_versions: r.one_in(2),
+    alone: r.one_in(2),
     ..Flaky::default()
   };
   let mut reader = open(storage, me);
+  let apart = r.one_in(2);
+  reader.set_checks_apart(apart);
   let budget = if r.one_in(3) { 0 } else { 1 << 20 };
   reader.set_page_cache_budget(budget);
   let mut steps = Vec::new();
@@ -690,6 +873,7 @@ fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
     if r.one_in(5) {
       reader = reopen(&reader);
       reader.set_page_cache_budget(budget);
+      reader.set_checks_apart(apart);
       counts.restarts += 1;
       counts.warm += u64::from(reader.cache_warm());
       steps.push(format!("restart, warm {}", reader.cache_warm()));
@@ -698,6 +882,19 @@ fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
       reader.refresh().unwrap();
       counts.refreshes += 1;
       steps.push("refresh".into());
+      if apart {
+        if r.one_in(3) {
+          // nothing looked at all of the files yet: more changes, edits and snapshots come on top
+          if me == device(1) && reader.writable() && r.one_in(2) {
+            let op = create_page(page(80 + step), S, "a9", &format!("early {step}"));
+            reader.apply(vec![op], 1).unwrap();
+            steps.push("own edit before the check".into());
+          }
+          continue;
+        }
+        counts.checks += u64::from(settle(&mut reader));
+        steps.push("check".into());
+      }
       check(&reader, &steps)?;
       if reader.refresh().unwrap() != 0 {
         return Err(format!("seed {seed}: read again\n  {}", steps.join("\n  ")));
@@ -724,6 +921,9 @@ fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
     }
   }
   reader.refresh().unwrap();
+  if apart {
+    settle(&mut reader);
+  }
   check(&reader, &steps)?;
   counts.rounds += 1;
   counts.clashes += u64::from(reader.sync_status().devices.iter().any(|d| !d.clashes.is_empty()));
@@ -766,8 +966,8 @@ fn a_running_store_equals_a_fresh_replay() {
   let mut report = String::new();
   for (c, failed) in &results {
     println!(
-      "{} rounds, {} with clashes, {} refreshes, {} restarts ({} warm), {} own edits, {} times paused",
-      c.rounds, c.clashes, c.refreshes, c.restarts, c.warm, c.edits, c.paused
+      "{} rounds, {} with clashes, {} refreshes, {} checks, {} restarts ({} warm), {} own edits, {} times paused",
+      c.rounds, c.clashes, c.refreshes, c.checks, c.restarts, c.warm, c.edits, c.paused
     );
     for (kind, (n, e)) in failed {
       report.push_str(&format!("{kind}: {n} rounds, e.g. {e}\n"));

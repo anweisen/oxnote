@@ -90,6 +90,19 @@ fn page_blocks(nb: &Notebook) -> Vec<Block> {
     .collect()
 }
 
+/// A refresh and the check of what it did not read, as the desktop's loop does both.
+fn refresh(ed: &mut Ed) -> Result<usize, String> {
+  let mut news = ed.refresh().map_err(mix)?;
+  for _ in 0..8 {
+    let Some(job) = ed.store().unwrap().prepare_check() else {
+      return Ok(news);
+    };
+    ed.store_mut().unwrap().finish_check(job.run());
+    news += ed.refresh().map_err(mix)?;
+  }
+  Err("the check is never done".into())
+}
+
 impl Machine {
   fn folder(&mut self) -> &mut MemoryStorage {
     match &mut self.ed {
@@ -110,6 +123,7 @@ impl Machine {
       return Err("read-only".into());
     }
     store.set_segment_limit(300 + 700 * r.below(4) as u64);
+    store.set_checks_apart(r.one_in(2));
     let mut ed = Editor::new(store);
     ed.open_page(PAGE).map_err(|e| e.to_string())?;
     ed.set_tool(Tool::Text).map_err(|e| e.to_string())?;
@@ -453,8 +467,14 @@ impl World {
         "crashes".into()
       }
       17..=20 => {
-        self.machines[i].ed.as_mut().unwrap().refresh().map_err(mix)?;
-        "refreshes".into()
+        let ed = self.machines[i].ed.as_mut().unwrap();
+        if r.one_in(3) {
+          ed.refresh().map_err(mix)?;
+          "looks for news".into()
+        } else {
+          refresh(ed)?;
+          "refreshes".into()
+        }
       }
       21 | 22 => {
         let n = 1 + r.below(6);
@@ -658,9 +678,9 @@ impl World {
       self.machines[i].unstash();
       self.machines[i].open(&mut self.r)?;
       let ed = self.machines[i].ed.as_mut().unwrap();
-      ed.refresh().map_err(mix)?;
+      refresh(ed)?;
       ed.text_blur().map_err(mix)?;
-      ed.refresh().map_err(mix)?;
+      refresh(ed)?;
     }
     let mut calm = 0;
     for _ in 0..14 {
@@ -668,7 +688,7 @@ impl World {
       let mut news = 0;
       for m in &mut self.machines {
         m.sync(&mut self.server, &mut self.r, true);
-        news += m.ed.as_mut().unwrap().refresh().map_err(mix)?;
+        news += refresh(m.ed.as_mut().unwrap())?;
       }
       calm = if news == 0 && before == self.server {
         calm + 1
