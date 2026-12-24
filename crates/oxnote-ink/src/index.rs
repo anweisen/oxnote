@@ -111,6 +111,8 @@ pub struct StrokeIndex<K> {
   dead: usize,
   dead_pts: usize,
   segments: usize,
+  /// Strokes and points it was made for: as long as most of them are still to come, few are left without being dead.
+  room: [usize; 2],
 }
 
 impl<K> Default for StrokeIndex<K> {
@@ -125,6 +127,7 @@ impl<K> Default for StrokeIndex<K> {
       dead: 0,
       dead_pts: 0,
       segments: 0,
+      room: [0, 0],
     }
   }
 }
@@ -201,6 +204,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       pts: Vec::with_capacity(points),
       entries: Vec::with_capacity(strokes),
       slots: FastMap::with_capacity_and_hasher(strokes, FastBuildHasher),
+      room: [strokes, points],
       ..Self::default()
     }
   }
@@ -377,7 +381,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   }
 
   /// Remove `key` from the index. Automatically compacts once dead strokes exceed both 64 and live strokes, or dead
-  /// points exceed both 4096 and live points, bounding arena overhead to at most ~2x live points plus 4096 points.
+  /// points exceed both 4096 and live points (or half of what it was made for), bounding arena overhead to at most ~2x live points plus 4096 points.
   pub fn remove(&mut self, key: K) -> bool {
     let Some(slot) = self.slots.remove(&key) else {
       return false;
@@ -397,8 +401,10 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       self.free.push((slot, e.range));
     }
     self.dead += 1;
-    let live_pts = self.pts.len() - self.dead_pts;
-    if (self.dead > 64 && self.dead > self.slots.len()) || (self.dead_pts > 4096 && self.dead_pts > live_pts) {
+    // an index that is still being filled keeps its room, or the rest would grow it copy by copy
+    let live = self.slots.len().max(self.room[0].saturating_sub(self.dead));
+    let live_pts = (self.pts.len() - self.dead_pts).max(self.room[1].saturating_sub(self.dead_pts));
+    if (self.dead > 64 && self.dead > live) || (self.dead_pts > 4096 && self.dead_pts > live_pts) {
       self.compact();
     }
     true
@@ -418,6 +424,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     self.free.clear();
     self.dead = 0;
     self.dead_pts = 0;
+    self.room = [0, 0];
     for mut e in old_entries.into_iter().flatten() {
       debug_assert!(self.pts.len() <= u32::MAX as usize);
       let start = self.pts.len() as u32;
@@ -655,6 +662,26 @@ mod tests {
     assert_eq!(idx.dead_pts, 0);
     assert_eq!(idx.entries.capacity(), 4);
     assert!(idx.slots.capacity() <= 8);
+  }
+
+  /// Erasing on a page whose strokes have only begun to come in (M19-10).
+  #[test]
+  fn an_index_that_is_being_filled_keeps_its_room() {
+    let mut idx = StrokeIndex::with_capacity(1000, 100_000);
+    for k in 0..100u32 {
+      idx.insert(k, &make_stroke(k, 100), Point::ZERO);
+    }
+    for k in 0..90u32 {
+      idx.remove(k);
+    }
+    assert!(idx.pts.capacity() >= 100_000 && idx.entries.capacity() >= 1000);
+    for k in 100..1000u32 {
+      idx.insert(k, &make_stroke(k, 100), Point::ZERO);
+    }
+    for k in 100..700u32 {
+      idx.remove(k);
+    }
+    assert!(idx.pts.capacity() < 60_000, "{}", idx.pts.capacity());
   }
 
   #[test]

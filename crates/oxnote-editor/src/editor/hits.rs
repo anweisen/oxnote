@@ -1,5 +1,6 @@
 //! What the eraser and the lasso look strokes up in. It is built in steps that the host fits in between input and
-//! frames. A touch never waits for them: it takes in the strokes near it first, so it finds what it would find later.
+//! frames: first where every stroke lies, then the strokes themselves. A touch never waits for them: it takes in the
+//! strokes near it first, so it finds what it would find later.
 
 use std::collections::HashSet;
 
@@ -11,6 +12,8 @@ use super::{Editor, EditorError, PageCache};
 
 /// Points taken in before the clock is read again.
 const POINTS: usize = 2048;
+/// The same while only the areas are noted, which is several times faster.
+const POINTS_NOTED: usize = 16 * 1024;
 
 type Key = (BlockId, StrokeId);
 type Area = [f32; 4];
@@ -21,11 +24,14 @@ pub(super) struct Hits {
   rest: Vec<BlockId>,
   /// The strokes before this one of the next block are in it.
   from: usize,
-  /// How many strokes there were.
-  strokes: usize,
-  /// Where the strokes lie that were not in it at the first touch. Some may be in it now, or gone; no others are
-  /// missing, as edits put theirs in.
+  /// Where the strokes lie, until all are in it. Some may be in it already, or gone; no others are missing once
+  /// `unseen` is empty, as edits put theirs in.
   areas: Vec<(Key, Area)>,
+  /// Ink blocks whose strokes are not or only partly in `areas`, the next one last.
+  unseen: Vec<BlockId>,
+  /// The strokes before this one of the next unseen block are in `areas`, from `areas_from` on.
+  seen: usize,
+  areas_from: usize,
 }
 
 impl Hits {
@@ -35,6 +41,11 @@ impl Hits {
 
   pub fn remove(&mut self, key: Key) {
     self.index.remove(key);
+  }
+
+  #[cfg(test)]
+  pub fn all_noted(&self) -> bool {
+    self.unseen.is_empty()
   }
 
   #[cfg(test)]
@@ -52,6 +63,10 @@ impl Hits {
   pub fn reordered(&mut self, block: BlockId) {
     if self.rest.last() == Some(&block) {
       self.from = 0;
+    }
+    if self.unseen.last() == Some(&block) {
+      self.seen = 0;
+      self.areas.truncate(self.areas_from);
     }
   }
 }
@@ -89,10 +104,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.hits = Some(Hits {
       index: StrokeIndex::with_capacity(strokes, points),
+      unseen: rest.clone(),
       rest,
       from: 0,
-      strokes,
-      areas: Vec::new(),
+      areas: Vec::with_capacity(strokes),
+      seen: 0,
+      areas_from: 0,
     });
     Ok(())
   }
@@ -111,9 +128,37 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let Some(mut hits) = self.hits.take() else {
       return Ok(());
     };
-    self.take_in_more(&mut hits, stop);
+    if self.note_more(&mut hits, stop) {
+      self.take_in_more(&mut hits, stop);
+    }
     self.hits = Some(hits);
     Ok(())
+  }
+
+  /// Notes where more strokes lie; true once that is known of all.
+  fn note_more(&self, hits: &mut Hits, stop: &mut dyn FnMut() -> bool) -> bool {
+    let mut points = 0;
+    while let Some(&id) = hits.unseen.last() {
+      if let Some(BlockContent::Ink(ink)) = self.loaded(id).map(|b| &b.block.content) {
+        let origin = origin_of(self.cache.as_ref(), id);
+        for s in ink.strokes.iter().skip(hits.seen) {
+          if points >= POINTS_NOTED {
+            points = 0;
+            if stop() {
+              return false;
+            }
+          }
+          hits.seen += 1;
+          hits.areas.extend(ink_area(s, origin).map(|area| ((id, s.id), area)));
+          // a dot costs more than its one point
+          points += s.points.len() + 16;
+        }
+      }
+      hits.unseen.pop();
+      hits.seen = 0;
+      hits.areas_from = hits.areas.len();
+    }
+    true
   }
 
   fn take_in_more(&self, hits: &mut Hits, stop: &mut dyn FnMut() -> bool) {
@@ -147,25 +192,17 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.go_on_hits(&mut || false)
   }
 
-  /// Where the strokes lie that were not taken in when this was first asked for. Reads every point of them, once.
+  /// Notes where the rest of the strokes lie, for a touch that comes before the steps did.
   fn look_over(&mut self) -> Result<(), EditorError> {
     self.start_hits()?;
-    let Some(hits) = self.hits.as_ref().filter(|h| !h.rest.is_empty() && h.areas.is_empty()) else {
+    if self.hits.as_ref().is_none_or(|h| h.unseen.is_empty()) {
       return Ok(());
-    };
-    let mut from = hits.from;
-    let mut areas = Vec::with_capacity(hits.strokes - hits.index.len().min(hits.strokes));
-    self.cache()?;
-    let hits = self.hits.as_ref().expect("started");
-    for id in hits.rest.iter().rev() {
-      if let Some(BlockContent::Ink(ink)) = self.loaded(*id).map(|b| &b.block.content) {
-        let origin = origin_of(self.cache.as_ref(), *id);
-        let strokes = ink.strokes.iter().skip(from);
-        areas.extend(strokes.filter_map(|s| Some(((*id, s.id), ink_area(s, origin)?))));
-      }
-      from = 0;
     }
-    self.hits.as_mut().expect("started").areas = areas;
+    self.cache()?;
+    if let Some(mut hits) = self.hits.take() {
+      self.note_more(&mut hits, &mut || false);
+      self.hits = Some(hits);
+    }
     Ok(())
   }
 

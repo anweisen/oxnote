@@ -114,7 +114,16 @@ fn main() {
       t.of("lasso up, again", || ed.pointer_up().expect("up"));
 
       anew(&mut ed, Tool::Eraser);
-      steps(&mut ed, &mut t);
+      steps(&mut ed, &mut t, "step of 1 ms", "all steps");
+
+      // the strokes erased first must not make the steps longer
+      anew(&mut ed, Tool::Eraser);
+      ed.pointer_down(PointerKind::Pen, sample(at)).expect("down");
+      ed.pointer_move(&[sample(Point::new(at.x + 300.0, at.y + 100.0))])
+        .expect("move");
+      ed.pointer_up().expect("up");
+      steps(&mut ed, &mut t, "step after erasing", "all steps after erasing");
+      while ed.undo().expect("undo") {}
     }
     println!("{strokes} strokes");
     for (name, all) in &mut t.0 {
@@ -127,15 +136,17 @@ fn main() {
 }
 
 /// The page's strokes taken in 1 ms at a time, as the desktop does.
-fn steps(ed: &mut Editor<MemoryStorage>, t: &mut Times) {
-  t.of("tool chosen", || ed.start_hits().expect("start"));
+fn steps(ed: &mut Editor<MemoryStorage>, t: &mut Times, step: &'static str, whole: &'static str) {
+  if !ed.has_hit_index() {
+    t.of("tool chosen", || ed.start_hits().expect("start"));
+  }
   let mut all = Duration::ZERO;
   while ed.hits_waiting() {
     let start = Instant::now();
     ed.go_on_hits(&mut || start.elapsed() >= Duration::from_millis(1))
       .expect("step");
-    t.add("step of 1 ms", start.elapsed());
+    t.add(step, start.elapsed());
     all += start.elapsed();
   }
-  t.add("all steps", all);
+  t.add(whole, all);
 }

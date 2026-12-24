@@ -2220,6 +2220,7 @@ mod tests {
     ed.prepare_hits().unwrap();
     assert_eq!(ed.hits.as_ref().map(hits::Hits::len), Some(50));
     ed.open_page(other_id).unwrap();
+    assert!(ed.hits.is_none(), "its memory is free once the page is left");
     ed.prepare_hits().unwrap();
     assert_eq!(ed.hits.as_ref().map(hits::Hits::len), Some(5));
   }
@@ -2252,6 +2253,14 @@ mod tests {
     ed.set_tool(Tool::Eraser).unwrap();
     ed.start_hits().unwrap();
     assert_eq!(len(&ed), Some(0));
+    // where the strokes lie comes first, so soon a touch reads no others
+    let mut noting = 0;
+    while !ed.hits.as_ref().unwrap().all_noted() {
+      assert_eq!(len(&ed), Some(0));
+      ed.go_on_hits(&mut || true).unwrap();
+      noting += 1;
+    }
+    assert!(noting > 10, "{noting}");
     ed.pointer_down(PointerKind::Pen, Sample::new(x, y, 0)).unwrap();
     assert!(!ed.take_delta().removed_strokes.is_empty(), "it erases");
     assert!(ed.hits_waiting() && len(&ed).unwrap() < 100, "{:?}", len(&ed));
