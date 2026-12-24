@@ -121,6 +121,8 @@ pub struct PageData {
   orders: IdMap<BlockId, KeptOrder>,
   /// The strokes that an [`Op::MoveStrokes`] named: only these can be elsewhere than an operation says.
   moved: IdSet<StrokeId>,
+  /// Those of `moved` that are on the page, and maybe some that are not any more; `None` until a new block needs it.
+  held: Option<IdSet<StrokeId>>,
   counts: BlockCounts,
   ink_points: usize,
   bytes: usize,
@@ -217,7 +219,10 @@ impl PageData {
       KeptOrder::Moved(_) => 40,
     });
     let gone = self.strokes.values().map(|s| s.gone() * 40);
-    256 + self.bytes + self.moved.len() * 24 + gone.chain(orders).sum::<usize>()
+    256
+      + self.bytes
+      + (self.moved.len() + self.held.as_ref().map_or(0, |h| h.len())) * 24
+      + gone.chain(orders).sum::<usize>()
   }
 
   /// The index of ink block `block`, if it has one.
@@ -428,6 +433,9 @@ impl PageData {
   }
 
   fn add_strokes_op(&mut self, block: BlockId, strokes: Vec<Stroke>, after: Patch<StrokeId>) {
+    if let Some(held) = &mut self.held {
+      held.extend(strokes.iter().map(|s| s.id).filter(|id| self.moved.contains(id)));
+    }
     let Some(b) = self.blocks.get_mut(&block) else { return };
     let BlockContent::Ink(ink) = &mut Arc::make_mut(b).block.content else {
       return;
@@ -520,14 +528,29 @@ impl PageData {
     }
   }
 
+  fn moved_here(&self) -> IdSet<StrokeId> {
+    #[cfg(test)]
+    tests::PAGE_SCANS.with(|n| n.set(n.get() + 1));
+    let inks = self.blocks.keys().filter_map(|id| self.ink(*id));
+    let ids = inks.flatten().map(|s| s.id);
+    ids.filter(|id| self.moved.contains(id)).collect()
+  }
+
   /// `block` gets `content` as a whole: its strokes are nowhere else then.
   fn take_strokes_of(&mut self, block: BlockId, content: &BlockContent) {
     if let BlockContent::Ink(ink) = content
       && !self.moved.is_empty()
     {
       let ids = ink.strokes.iter().map(|s| s.id);
-      let ids: Vec<StrokeId> = ids.filter(|id| self.moved.contains(id)).collect();
+      let mut ids: Vec<StrokeId> = ids.filter(|id| self.moved.contains(id)).collect();
+      if ids.is_empty() {
+        return;
+      }
+      let mut held = self.held.take().unwrap_or_else(|| self.moved_here());
+      // a scan of the page only for those that may be there: undo makes many blocks at once
+      ids.retain(|id| !held.insert(*id));
       self.take_elsewhere(&ids, block);
+      self.held = Some(held);
     }
   }
 
@@ -541,6 +564,8 @@ impl PageData {
     if ids.is_empty() {
       return;
     }
+    #[cfg(test)]
+    tests::PAGE_SCANS.with(|n| n.set(n.get() + 1));
     let ids: IdSet<StrokeId> = ids.iter().copied().collect();
     let block = block.into();
     let mut found = Vec::new();
@@ -1055,6 +1080,7 @@ impl State {
           let order = data.stroke_order(id).filter(|ids| !ids.is_empty());
           data.orders.extend(order.map(|ids| (id, KeptOrder::Here(ids.into()))));
           data.remove(id);
+          data.held = None;
           // a deleted id never comes back, so neither does its text
           data.texts.take(id);
           self.block_pages.remove(&id);
@@ -1099,8 +1125,9 @@ impl State {
         let there = to.iter().find_map(|t| self.block_page(t.block));
         // erased ones as well: another device may bring one back into the block it knows it in
         if let Some(home) = there.or_else(|| from.iter().find_map(|b| self.block_page(*b))) {
-          let moved = &mut self.page_mut(home).moved;
-          moved.extend(to.iter().flat_map(|t| &t.strokes).map(|s| s.id));
+          let data = self.page_mut(home);
+          data.held = None;
+          data.moved.extend(to.iter().flat_map(|t| &t.strokes).map(|s| s.id));
         }
         let mut seen = IdSet::default();
         let several = to.len() > 1;
@@ -1415,11 +1442,70 @@ impl State {
 mod tests {
   use super::*;
 
+  thread_local! {
+    /// How often all strokes of a page were looked through for moved ones.
+    pub static PAGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+  }
+
   fn apply(state: &mut State, op: Op) {
     let text = op.writes_text().then(random_client);
     state.apply(op, text);
   }
   use oxnote_core::{InkContent, InkPoint, InkTool, Paragraph, Point, TextRun};
+
+  /// Undo of a deleted PDF page makes each ink block on it again. If their strokes were moved before, that does not look
+  /// through the whole page for every block (M18-5).
+  #[test]
+  fn making_blocks_again_scans_the_page_once() {
+    let make = |i: usize| Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Pen,
+      color: Color::BLACK,
+      width: 1.5,
+      fit_to_curve: false,
+      points: vec![InkPoint::new(i as f32, 0.0)].into(),
+    };
+    let strokes: Vec<Stroke> = (0..50).map(make).collect();
+    let page = PageId::new();
+    let ink = |strokes: Vec<Stroke>| Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }));
+    let create = |i: usize, block: Block| Op::CreateBlock {
+      page,
+      pos: format!("a{i:03}"),
+      block,
+    };
+    let mut state = State::default();
+    let old: Vec<Block> = strokes.iter().map(|s| ink(vec![s.clone()])).collect();
+    let ids: Vec<BlockId> = old.iter().map(|b| b.id).collect();
+    for (i, block) in old.into_iter().enumerate() {
+      apply(&mut state, create(i, block));
+    }
+    let top = ink(Vec::new());
+    let top_id = top.id;
+    apply(&mut state, create(900, top));
+    let put = |block: BlockId, strokes: &[Stroke]| crate::MovedStrokes {
+      block,
+      strokes: strokes.to_vec(),
+      after: None,
+    };
+    let to = vec![put(top_id, &strokes)];
+    apply(&mut state, Op::MoveStrokes { from: ids.clone(), to });
+    let back = ids.iter().zip(&strokes);
+    let to = back.map(|(id, s)| put(*id, std::slice::from_ref(s))).collect();
+    let from = vec![top_id];
+    apply(&mut state, Op::MoveStrokes { from, to });
+    ids.iter().for_each(|id| apply(&mut state, Op::DeleteBlock { id: *id }));
+
+    PAGE_SCANS.set(0);
+    for (i, s) in strokes.iter().enumerate() {
+      apply(&mut state, create(i, ink(vec![s.clone()])));
+    }
+    assert_eq!(PAGE_SCANS.get(), 1);
+    // one that is on the page is still found, and taken out of where it was
+    apply(&mut state, create(901, ink(vec![strokes[0].clone()])));
+    assert_eq!(PAGE_SCANS.get(), 2);
+    let data = state.pages.get(&page).unwrap();
+    assert_eq!(data.counts().strokes, strokes.len());
+  }
 
   /// The second document of a text goes with its page.
   #[test]

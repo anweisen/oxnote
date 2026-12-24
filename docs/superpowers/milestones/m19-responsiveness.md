@@ -437,3 +437,15 @@ Tests: `touches_find_the_same_strokes_while_they_are_made_ready` (random, agains
 `a_tap_selects_a_highlighter_only_without_other_ink`, `an_index_that_is_being_filled_keeps_its_room`,
 `the_eraser_does_not_wait_for_the_strokes_of_a_page` (desktop), `firstTouch` and `strokesBesideInput` in
 `web/test/budgets.js`.
+
+### M19-11 Deleting a PDF page with thousands of ink blocks
+
+Status: open (2026-12-24, found in the re-review of M18-5; older than that).
+
+Problem: deleting a PDF page takes longer than its ink blocks explain once their strokes were edited: 4.5 ms with 1,000
+blocks and 13 ms with 2,000, against 1.3 and 3 ms when they were not. It runs on the UI thread, once per deletion.
+Imported printouts have an ink block for each drawing.
+
+Expected: the time grows with the number of blocks, whatever was done to them before.
+
+Verify: a work count test, and the same deletion measured before and after with 1,000 and 2,000 blocks.

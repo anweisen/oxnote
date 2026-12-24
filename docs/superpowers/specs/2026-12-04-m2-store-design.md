@@ -243,7 +243,8 @@ Conflict rules, all following from replay order:
   After an erase that missed it, the stroke stays in sight while its id counts as erased: a later `add_strokes` without
   `revive`, such as a new width, is ignored; erasing it again works, and an undo that
   brings it back in another layer takes it out of this one. That needs three edits at once: ink moved out of a
-  layer, the layer deleted, and the ink erased under the id of that layer.
+  layer, the layer deleted, and the ink erased under the id of that layer. A move that finds none of its blocks, neither
+  a source nor a target, leaves no trace, so a later undo on two devices could show such a stroke twice.
 - A deleted ink block leaves the order of its strokes in the page (16 bytes each). Undo makes the block again under
   another id, as a deleted id never comes back, and `take_stroke_order` before its `create_block` hands the order over.
   If another device took it first, the order comes from the block that has it now. Without strokes to hand over (the

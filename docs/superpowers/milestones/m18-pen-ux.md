@@ -214,7 +214,7 @@ browser test, and the frame cost of a page with 100 printouts.
 
 ### M18-5 Ink moved onto a picture
 
-Status: implemented 2026-12-24, fix round 1 done, second review open (found in the review of M18-4, 2026-12-22).
+Status: done (2026-12-24; found in the review of M18-4, 2026-12-22).
 
 - Dragged ink that a picture, PDF page or text box with a picture above its layer would hide goes on top when it is
   dropped, in one undo step, and looks as it did while dragged, after a rebuild and after a restart. If that is so for
@@ -247,6 +247,11 @@ Status: implemented 2026-12-24, fix round 1 done, second review open (found in t
   itself; ink inside a text too.
 - Export of 20,000 strokes (`--example highlight_pages`, before and after): 147 and 146 ms on paper, 139 and 142 ms on
   100 pictures, 121 and 134 ms on 1,000 pictures. A stroke across the edge of a picture is written once and used twice.
+
+- Undoing the deletion of a PDF page whose ink had been moved before made each ink block look through the whole page;
+  now it is done once (2,000 ink blocks and 20,000 other strokes: 262 and 5 ms, test
+  `making_blocks_again_scans_the_page_once`). Deleting that page takes 0.4 to 2.5 ms longer than before in that case
+  (4.5 and 4.9 ms with 1,000 ink blocks, 13.3 and 15.9 ms with 2,000); the larger part is older, see M19-11.
 
 Problem:
 - Ink dragged or pasted onto a picture that lies above its layer shows on the picture while it is dragged and is hidden
