@@ -408,7 +408,8 @@ Weighed against it: a worker thread (none on the web, and edits would have to be
 strokes directly at each touch (reads all points of the page again for each sample, a second way to hit test).
 
 Found on the way: a tap with the lasso on two strokes that cross selected either of them, depending on the order in the
-index; now the one that lies on top as drawn (highlighters are below all other ink). The first lasso on a large layer
+index; now the one that lies on top as drawn (highlighters are below all other ink, unless a picture or PDF page hides
+that ink). The first lasso on a large layer
 looked each stroke up by going through the layer.
 
 Numbers (2026-12-24, before -> after, median ms of the longest call; Chromium with a software GPU, the `web` profile, a

@@ -381,7 +381,8 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
   }
 
   /// Remove `key` from the index. Automatically compacts once dead strokes exceed both 64 and live strokes, or dead
-  /// points exceed both 4096 and live points (or half of what it was made for), bounding arena overhead to at most ~2x live points plus 4096 points.
+  /// points exceed both 4096 and live points (or half of what it was made for). That keeps the arena below about twice
+  /// the larger of its live points and what it was made for, plus 4096 points.
   pub fn remove(&mut self, key: K) -> bool {
     let Some(slot) = self.slots.remove(&key) else {
       return false;

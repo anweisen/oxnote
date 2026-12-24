@@ -1727,7 +1727,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.selection_rect = None;
     self.reach_hits(&[p, p], TAP_RADIUS)?;
     let hits = self.strokes_at(p, p, TAP_RADIUS);
-    if let Some((b, s)) = self.topmost(hits)? {
+    if let Some((b, s)) = self.topmost(hits, p)? {
       self.selection = vec![Item::Stroke(b, s)];
       return Ok(());
     }

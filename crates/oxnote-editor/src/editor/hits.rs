@@ -2,13 +2,14 @@
 //! frames: first where every stroke lies, then the strokes themselves. A touch never waits for them: it takes in the
 //! strokes near it first, so it finds what it would find later.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use oxnote_core::{BlockContent, BlockId, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_ink::{StrokeIndex, hit::ink_area};
 use oxnote_store::Storage;
 
 use super::{Editor, EditorError, PageCache};
+use crate::geom;
 
 /// Points taken in before the clock is read again.
 const POINTS: usize = 2048;
@@ -256,22 +257,43 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(found)
   }
 
-  /// The one of `strokes` that lies on top: the last one drawn, and highlighters below all other ink of the page.
-  pub(super) fn topmost(&mut self, strokes: Vec<Key>) -> Result<Option<Key>, EditorError> {
-    let strokes: HashSet<Key> = strokes.into_iter().collect();
-    let blocks: HashSet<BlockId> = strokes.iter().map(|(b, _)| *b).collect();
+  /// The one of `strokes`, all of them at `p`, that lies on top as drawn: the last one of the page, and highlighters
+  /// below all other ink, unless a picture or PDF page hides that ink.
+  pub(super) fn topmost(&mut self, strokes: Vec<Key>, p: Point) -> Result<Option<Key>, EditorError> {
+    if strokes.len() < 2 {
+      return Ok(strokes.first().copied());
+    }
+    let mut left: HashMap<BlockId, HashSet<StrokeId>> = HashMap::new();
+    for (block, id) in strokes {
+      left.entry(block).or_default().insert(id);
+    }
     let mut marker = None;
-    self.cache()?;
-    let order = &self.cache.as_ref().expect("built above").order;
-    for id in order.iter().rev().filter(|b| blocks.contains(b)) {
-      let Some(BlockContent::Ink(ink)) = self.loaded(*id).map(|b| &b.block.content) else {
-        continue;
-      };
-      for s in ink.strokes.iter().rev().filter(|s| strokes.contains(&(*id, s.id))) {
-        if s.tool != InkTool::Highlighter {
-          return Ok(Some((*id, s.id)));
+    for id in self.cache()?.order.clone().into_iter().rev() {
+      if left.is_empty() {
+        break;
+      }
+      let hides = match self.loaded(id).map(|b| &b.block.content) {
+        Some(BlockContent::Ink(ink)) => {
+          let mut hits = left.remove(&id).unwrap_or_default();
+          let mut strokes = ink.strokes.iter().rev();
+          while !hits.is_empty()
+            && let Some(s) = strokes.next()
+          {
+            if !hits.remove(&s.id) {
+              continue;
+            }
+            if s.tool != InkTool::Highlighter {
+              return Ok(Some((id, s.id)));
+            }
+            marker.get_or_insert((id, s.id));
+          }
+          false
         }
-        marker.get_or_insert((*id, s.id));
+        Some(content) => marker.is_some() && geom::hides_ink(content),
+        None => false,
+      };
+      if hides && self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p)) {
+        break;
       }
     }
     Ok(marker)

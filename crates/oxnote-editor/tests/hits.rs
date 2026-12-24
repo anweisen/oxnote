@@ -1,8 +1,8 @@
 //! The eraser and the lasso while the strokes of the page are still being made ready for them (M19-10).
 
 use oxnote_core::{
-  Anchor, Block, BlockContent, BlockId, Color, InkContent, InkPoint, InkTool, NotebookId, PageId, Point, SectionId,
-  Stroke, StrokeId, TextContent,
+  Anchor, Block, BlockContent, BlockId, Color, ImageContent, InkContent, InkPoint, InkTool, NotebookId, PageId, Point,
+  SectionId, Size, Stroke, StrokeId, TextContent,
 };
 use oxnote_editor::{Editor, Item, PdfInsert, PointerKind, Sample, Tool};
 use oxnote_pdf::testpdf;
@@ -380,4 +380,23 @@ fn a_tap_selects_a_highlighter_only_without_other_ink() {
   };
   assert_eq!(tap(20.0), [Item::Stroke(ids[0], pen.id)]);
   assert_eq!(tap(70.0), [Item::Stroke(ids[1], top.id)]);
+
+  // a picture hides the pen below it, the highlighter above it is seen
+  let picture = BlockContent::Image(ImageContent {
+    size: Some(Size::new(30.0, 30.0)),
+    ..Default::default()
+  });
+  let blocks = [
+    layer(std::slice::from_ref(&pen)),
+    Block::new(Point::ZERO, picture),
+    layer(std::slice::from_ref(&top)),
+  ];
+  let ids = [blocks[0].id, blocks[2].id];
+  let mut ed = open(&folder(blocks.to_vec()));
+  let mut tap = |x: f32| {
+    ed.tap_select(Point::new(x, 10.5)).unwrap();
+    ed.selection().to_vec()
+  };
+  assert_eq!(tap(20.0), [Item::Stroke(ids[1], top.id)]);
+  assert_eq!(tap(40.0), [Item::Stroke(ids[0], pen.id)]);
 }
