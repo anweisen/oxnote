@@ -545,6 +545,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   read_as: Option<Uuid>,
   /// What [`Store::follow_folder`] took out of the log and could not write yet.
   owed: Vec<Owed>,
+  /// A segment that was read begins at an operation that was applied before.
+  split: bool,
   /// See [`Store::set_checks_apart`].
   checks_apart: bool,
   /// This read of the folder takes for granted what was read before: a [`CheckJob`] compares it, or just did.
@@ -952,6 +954,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       running: self.running,
       read_as: self.read_as,
       owed: self.owed,
+      split: false,
       checks_apart: self.checks_apart,
       only_new: self.only_new,
       appended: self.appended,
@@ -1007,6 +1010,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       running: false,
       read_as: None,
       owed: Vec::new(),
+      split: false,
       checks_apart: false,
       only_new: false,
       appended: false,
@@ -2580,6 +2584,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Err(e) => Err(e),
     };
     self.conflicts.finish(&self.state.meta);
+    self.split = false;
     result.and_then(|()| match self.pages.pinned {
       Some(p) => self.ensure_loaded(p),
       None => Ok(()),
@@ -2867,8 +2872,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       )
     }));
     for (seq, clock, time, seen, missing, text, op) in all {
-      if seg.seq == 0 {
-        self.conflicts.note_segment(device, seq);
+      if seg.seq == 0 && self.conflicts.note_segment(device, seq) {
+        // another writer with this id: writes that one entry stands for can be on both sides of it
+        self.split |= self.applied.get(&device).and_then(SeqSet::max) >= Some(seq);
       }
       seg.seq = seg.seq.max(seq);
       self.clock = self.clock.max(clock);
@@ -2889,7 +2895,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// Applies newly read ops (sorted): on top of the state if they all sort after it, else by a full replay. A repeat
   /// of an applied op never sorts after it, so it is replayed beside the first one, where it is dropped.
   fn apply_new(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
-    if ops.iter().any(|o| self.last.is_some_and(|last| o.key <= last)) {
+    if std::mem::take(&mut self.split) || ops.iter().any(|o| self.last.is_some_and(|last| o.key <= last)) {
       return self.replay();
     }
     self.apply_sorted(ops, spill)

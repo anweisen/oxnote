@@ -898,6 +898,50 @@ fn a_seq_used_twice_lists_the_same_live_as_opened_again() {
   assert_eq!(conflicts(&live), conflicts(&fresh));
 }
 
+/// A clone with the id of device 1 left a conflict copy that begins in the middle of a segment. A store that read the
+/// segment before the copy came lists what one does that reads both at once.
+#[test]
+fn a_copy_that_begins_inside_a_segment_lists_the_same_live_as_opened_again() {
+  let (s, p) = (SectionId(Uuid::from_u128(77)), PageId(Uuid::from_u128(78)));
+  let name = |n: &str| Op::SetNotebook {
+    name: Some(n.into()),
+    color: None,
+  };
+  let title = |n: &str| update_page(p, Some(n), None, None);
+  let mut folder = replica(device(9)).storage().clone();
+  let start = [
+    (1, 1, Some(&[][..]), create_section(s, "a0", "S")),
+    (2, 2, None, create_page(p, s, "a0", "P")),
+  ];
+  put_log(&mut folder, 1, 0, &start);
+  let own = [
+    (3, 3, None, title("3")),
+    (4, 4, None, name("4")),
+    (5, 5, None, title("5")),
+  ];
+  put_log(&mut folder, 1, 1, &own);
+  let mut live = Store::open(folder.clone(), device(9)).unwrap();
+  let mut other = MemoryStorage::new();
+  let clone = [(4, 20, Some(&[][..]), name("clone 4")), (5, 21, None, name("clone 5"))];
+  put_log(&mut other, 1, 1, &clone);
+  let copy = other.files().values().next().unwrap().clone();
+  put_log(&mut other, 2, 0, &[(1, 30, Some(&[(1, 5)]), Op::DeletePage { id: p })]);
+  // it read the copy, but not the segment
+  let delete = String::from_utf8(other.files().last_key_value().unwrap().1.clone()).unwrap();
+  let missing = format!(r#""missing":{{"{}":[[3,3]]}},"op":"#, device(1));
+  let delete = delete.replacen(r#""op":"#, &missing, 1);
+  let copy_path = format!("log/{}/00000001 (conflicted copy).jsonl", device(1));
+  let delete_path = format!("log/{}/00000000.jsonl", device(2));
+  for (path, data) in [(copy_path, copy), (delete_path, delete.into_bytes())] {
+    folder.put(&path, data.clone());
+    live.storage_mut().put(&path, data);
+    live.refresh().unwrap();
+  }
+  let fresh = Store::open(folder, device(9)).unwrap();
+  assert_eq!(conflicts(&fresh).1, 1);
+  assert_eq!(conflicts(&live), conflicts(&fresh));
+}
+
 /// A page is there before the section it names. The section then turns out to be in a deleted group, and the page with
 /// it is lost.
 #[test]

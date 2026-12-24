@@ -109,13 +109,16 @@ impl Segments {
     starts.last().is_some_and(|s| a.seq.min(b.seq) >= *s) || of(a) == of(b)
   }
 
-  fn add(&mut self, device: Uuid, start: u64) {
+  /// Whether it is new.
+  fn add(&mut self, device: Uuid, start: u64) -> bool {
     if start > 1 {
       let starts = self.0.entry(device).or_default();
       if let Err(at) = starts.binary_search(&start) {
         starts.insert(at, start);
+        return true;
       }
     }
+    false
   }
 }
 
@@ -1145,9 +1148,9 @@ impl ConflictTracker {
     }
   }
 
-  /// A segment of `device` begins with its operation `seq`. Called before that is applied.
-  pub(crate) fn note_segment(&mut self, device: Uuid, seq: u64) {
-    self.segments.add(device, seq);
+  /// A segment of `device` begins with its operation `seq`. Called before that is applied. Whether that is new.
+  pub(crate) fn note_segment(&mut self, device: Uuid, seq: u64) -> bool {
+    self.segments.add(device, seq)
   }
 
   /// What `device` had read when it last wrote that down (with the highest seq).
@@ -2109,7 +2112,9 @@ mod tests {
       }
       for (t, _) in &mut both {
         let device = Uuid::from_u128(d as u128 + 1);
-        gaps.iter().for_each(|(_, end)| t.note_segment(device, end + 1));
+        for (_, end) in gaps.iter() {
+          t.note_segment(device, end + 1);
+        }
       }
     }
     let mut last = vec![0; devices];
