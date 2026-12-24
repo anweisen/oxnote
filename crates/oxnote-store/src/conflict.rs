@@ -2271,7 +2271,15 @@ mod tests {
           let mut anew = settled.clone();
           anew.unsettled.insert(*page);
           anew.settle_page(*page, state);
-          assert_eq!(settled.writes.blocks(page.0), anew.writes.blocks(page.0), "{what}");
+          // several of one device, one for each segment, have no order among themselves
+          let newest = |t: &ConflictTracker| {
+            t.writes
+              .blocks(page.0)
+              .iter()
+              .copied()
+              .collect::<std::collections::BTreeSet<_>>()
+          };
+          assert_eq!(newest(&settled), newest(&anew), "{what}");
         }
         let json = serde_json::to_vec(&settled.snapshot()).unwrap();
         let mut saved: ConflictTracker = serde_json::from_slice(&json).unwrap();
