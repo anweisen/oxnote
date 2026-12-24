@@ -123,7 +123,7 @@ size of a text operation does not grow with the unchanged text.
 
 ### M12-4 Two browser tabs saving one folder overwrite each other
 
-Status: in progress, implemented 2026-12-24, review open (from the M12-1 review, older than M12). Rules and limits:
+Status: done (2026-12-24; from the M12-1 review, older than M12). Rules and limits:
 `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md` (Web: one writer).
 
 - One tab writes a notebook as this browser's device (Web Locks). Another one opens it read-only with the desktop's
