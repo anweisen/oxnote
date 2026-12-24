@@ -3108,6 +3108,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       let device = self.device;
       let state = match seen {
         Some(state) => state,
+        // also for an id that was given up meanwhile: what this store shows of it could not be read again
+        None if !self.writable() => OwnState::Unreadable(None),
         None if self.recorded && !installation.knows(self.notebook, device) => OwnState::Foreign,
         None => match self.after_failed_append(&log) {
           Ok(after) => self.own_state(device, &log, after),

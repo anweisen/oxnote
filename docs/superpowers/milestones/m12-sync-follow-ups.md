@@ -314,3 +314,16 @@ gone on all devices, and all said "in sync". Older than M12.
 Verify: `oxnote-store/tests/late_files.rs`; the random histories of `lost_edits.rs` deliver files out of order and
 compare with an oracle that keeps every write; `oxnote-editor/tests/m12_mixed.rs` (28 of 232,675 rounds lost a stroke
 without a report before, now 0 of 229,127).
+
+### M12-12 Unsaved edits are lost when the id was given up while the log cannot be read
+
+Status: implemented (2026-12-24, from the final M12 check), review open. A log that cannot be read pauses edits before the
+store asks whether its id is still remembered. Rules: spec, "An id given up elsewhere".
+
+Problem: another tab, or another open notebook on the desktop, finds a clone and gives the device id up. A store that
+has the log open and cannot read it at that moment took the new id at once, without the operations of the old log: they
+left the screen, and what a tab had not saved was gone for good, without a message.
+
+Verify: `oxnote-store/tests/clones.rs` (`an_id_given_up_elsewhere_...`); `oxnote-web/tests/tabs_random.rs`, which fails for
+each lost edit, except one that was, without Web Locks, deleted under the id it was made with; `web/test/tabs.js`
+(`givenUpWhileAway`).

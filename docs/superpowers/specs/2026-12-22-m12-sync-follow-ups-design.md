@@ -72,6 +72,10 @@ looks again without waiting for a refresh, so saving once more after the cause i
 history stay. Between that look and the append, and for another writer whose file has not synced yet, clashes stay
 possible: both ops are kept and reported (above), and the id is given up at the next check.
 
+**An id given up elsewhere is left only once its log reads (M12-12).** Until then edits pause under the old id, also if
+this installation already remembers another one: what the store shows, and what a tab has not saved, could not be read
+again.
+
 **The folder decides after a switch or a pause.** Before a running store writes under another id, or again after a pause
 in which it had to give up its lock, it reads the folder once more. If it goes on under another id and any log is gone
 or unreadable, it replays everything: new operations must not build on operations that are in no file, as nobody else
@@ -113,6 +117,8 @@ read-only (app) or is refused (CLI), so app and CLI one after the other keep one
   hidden elsewhere until those logs return.
 - A box that was lost with an older folder and written as a new one stands beside the old one when that comes back, with
   the text both have. The same if it was closed while the log that created it was unreadable.
+- What two writers under one id lose to each other: a delete and an edit then look like the work of one device that knew
+  both. The status shows only the clash, if there is one, not what was lost.
 - Web: a log that another program changes to the same size and date, or between the last look and the end of the
   save, is overwritten (below).
 
@@ -184,7 +190,9 @@ in place: a tab that goes on right then can have read the old log, and what it s
 overwritten until its next save, which finds the change.
 
 **Without Web Locks** (an old browser, a page that is not served securely) every tab opens for writing and saves; only
-the look keeps them apart, and the second to save goes on under a new id.
+the look keeps them apart, and the second to save goes on under a new id. That is the id the first one stored, if the
+old one was given up for both: two tabs then write as one device, one after the other. What one deletes takes the
+other's edits in it along without a report, since nobody can tell the two apart (see "What this cannot see").
 
 ## Deletes report every lost edit (M12-2)
 

@@ -696,6 +696,43 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await ops(second)) === start + drawn, "the next try opens all of it");
     });
 
+  // unsaved strokes, the id given up by a second tab, the log unreadable at the save
+  const givenUpWhileAway = () =>
+    withContext(async (context) => {
+      const first = await tab(context);
+      await seed(first, "one");
+      await pick(first);
+      const start = await ops(first);
+      let drawn = await stroke(first, 0.5);
+      await save(first);
+      const { device } = await writer(first);
+      await cloneWrites(first, device);
+      drawn += await stroke(first, 0.6);
+      const second = await tab(context);
+      await pick(second);
+      check((await writer(second)).device !== device, "a second tab gives the id up");
+      // a file of the log can be listed, not read
+      await first.evaluate(() => {
+        const read = File.prototype.arrayBuffer;
+        window.__mend = () => (File.prototype.arrayBuffer = read);
+        File.prototype.arrayBuffer = async function () {
+          if (this.name.endsWith(".jsonl")) throw new DOMException("the drive is away", "NotReadableError");
+          return read.call(this);
+        };
+      });
+      await pressSave(first);
+      await saves(first);
+      check((await ops(first)) === start + drawn, "nothing leaves the page while the log cannot be read");
+      await first.evaluate(() => window.__mend());
+      await pressSave(first);
+      await saves(first);
+      // with the one of the clone
+      const all = start + drawn + 1;
+      const there = await opsInFolder(first);
+      check(there === all, `every operation is in the folder (${there} of ${all})`);
+      check((await problems(first)) === 0, "no problem is shown");
+    });
+
   // files looked at, read and folders listed by a save; what it takes must not depend on the number of assets
   const workOfASave = () =>
     withContext(async (context) => {
@@ -893,6 +930,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     waitsNoMore,
     closeDuringSave,
     saveAfterAFailure,
+    givenUpWhileAway,
   ].filter((run) => !process.env.CHECK || new RegExp(process.env.CHECK).test(`${run.name}${run}`));
 }
 

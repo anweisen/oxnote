@@ -531,6 +531,58 @@ fn a_switch_in_one_notebook_reaches_the_other_open_one() {
 }
 
 #[test]
+fn an_id_given_up_elsewhere_is_not_left_while_the_log_cannot_be_read() {
+  type Break = fn(&mut Flaky);
+  let ways: [(&str, Break); 3] = [
+    ("segment", |s| {
+      s.fail.insert(log(device(1), 0));
+    }),
+    ("folder", |s| {
+      s.fail.insert(format!("log/{}", device(1)));
+    }),
+    ("offline", |s| s.inner = MemoryStorage::new()),
+  ];
+  for (what, damage) in ways {
+    let me = installation(1);
+    let start = written(&me);
+    let whole = Flaky {
+      inner: start.clone(),
+      ..Flaky::default()
+    };
+    let mut store = open(whole, &me);
+    write(&mut store, &["three"]);
+    let there = store.storage().inner.clone();
+    // another notebook of this installation finds a clone and gives the id up
+    let mut other = open(start.clone(), &me);
+    let (theirs, _) = session(start, &copy_of(&me), &["theirs"]);
+    let path = log(device(1), 0);
+    other.storage_mut().put(&path, theirs.files()[&path].clone());
+    other.refresh().unwrap();
+    let new = other.device();
+    assert_ne!(new, device(1));
+
+    damage(store.storage_mut());
+    for _ in 0..2 {
+      store.refresh().unwrap();
+      assert!(!store.writable(), "{what}");
+      assert_eq!(store.device(), device(1), "{what}");
+      assert_eq!(titles(&store), ["one", "three", "two"], "{what}");
+    }
+    let edit = store.apply(vec![create_section(SectionId::new(), "a1", "T")], 0);
+    assert!(matches!(edit, Err(StoreError::OwnLogUnreadable)), "{what}");
+
+    let storage = store.storage_mut();
+    storage.fail.clear();
+    storage.inner = there;
+    store.refresh().unwrap();
+    assert_eq!(store.device(), new, "{what}");
+    write(&mut store, &["four"]);
+    assert_eq!(titles(&store), ["four", "one", "three", "two"], "{what}");
+    assert_eq!(problems(&store), [""; 0], "{what}");
+  }
+}
+
+#[test]
 fn reading_changes_nothing_and_names_the_own_id() {
   let none = MemoryInstallation::default();
   let me = installation(1);
