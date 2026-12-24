@@ -226,3 +226,19 @@ Status: done (2026-12-23; found while M12-8 was made, older than that). Rules:
 Now each text has a random id in the log, updates name it and apply to no other, and a writer never uses a number twice
 in a text. Folder format 4 and snapshot format 10: folders of format 3 are refused, test notebooks have to be imported
 again.
+
+### M12-10 A section made in a deleted group can land at the top
+
+Status: open (found while M12-2 was made, 2026-12-24; older than M12).
+
+Problem: one device deletes a group, another makes a section in it at the same time. The section is hidden with the group
+as long as the notebook has another group or section. If it has none, the section shows at the top: `State::would_cycle`
+gives up after one step more than there are entries, which is one step here, and takes the missing group for a cycle. The same
+goes for a group made there. All devices agree on it, nothing is lost.
+
+Expected: the section is hidden with its group whatever else the notebook has, and the edit is reported as lost to the
+delete.
+
+Verify: a store test with a notebook of one group: A deletes the group, B makes a section in it without knowing that. In
+both orders the notebook shows no section and the status lists one `delete_won` on the group. The random test in
+`oxnote-store/tests/lost_edits.rs` passes without its section that is never deleted (`kept`).
