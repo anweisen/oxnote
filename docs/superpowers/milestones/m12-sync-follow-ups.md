@@ -7,7 +7,7 @@ Plan: [Sync follow-ups](../plans/2026-12-22-m12-sync-follow-ups.md).
 
 ### M12-1 Conflict copies of log segments and cloned device ids
 
-Status: in progress. Reading copies is implemented (2026-12-22, Task 1): any `<8 digits>*.jsonl` and any folder starting
+Status: done (2026-12-24). Reading copies is implemented (2026-12-22, Task 1): any `<8 digits>*.jsonl` and any folder starting
 with a device id is read, equal ops count once, different ops with one (device, seq) all apply in one order and show as
 a problem naming the device; snapshot format 6. Text typed by two installations with one device id merges like that of
 two devices (random Yrs client ids). A segment replaced or cut after it was read is noticed on the next refresh or open
@@ -26,7 +26,7 @@ fix round (2026-12-22): what an edit makes the store read reaches the open text 
 segment never continues somebody else's file, a failed write is neither lost nor doubled, and after a switch edits build
 only on what is in the folder. Extended random clone test (failing writes, torn lines, tiny segments, Taken locks, open
 typing): 1.56 M rounds (1.44 M before rebase + 119k after), 0 failures; all review seeds clean. Limits: spec, "What this
-cannot see". Re-reviewed. Open: closing.
+cannot see". Re-reviewed.
 
 Problem: a sync client that keeps both versions of a file creates names like `00000003 (1).jsonl`,
 `00000003-<host>.jsonl`, `.sync-conflict-...` or `... conflicted copy ...`. The store ignores unknown file names, so
@@ -65,7 +65,7 @@ Second fix round (2026-12-24, after a re-review without blockers): the count is 
 blocks edited twice and deleted counted 600 in one order), the live list is worked out anew after a device id used twice
 and after a section or group made in a deleted one, and the summary says "N conflicts with lost edits", because it counts
 conflicts, not edits. A random test compares the kept list with one worked out anew after every operation. Nothing got
-slower. Open: closing.
+slower.
 
 Problem: a delete reports `delete_won` only against the newest write to the deleted item, so a write of the deleting
 device itself can hide another device's concurrent edit (edit-first order only; the delete-first order reports it).
@@ -302,7 +302,7 @@ both orders the notebook shows no section and the status lists one `delete_won` 
 
 ### M12-11 An edit in a file that came late is lost without a report
 
-Status: implemented (2026-12-24, from the final M12 check), review open. An operation names what its writer had not read
+Status: done (2026-12-24, from the final M12 check). An operation names what its writer had not read
 below `seen` (new optional field `missing`), so only edits in such a gap are reported, also if the file never comes; at
 most 16 ranges per device, beyond that too much is reported, never too little. A device that has everything reads
 nothing again when another one names a gap. Snapshot format 16, folder format unchanged. Rules: spec, "Edits in files
@@ -318,7 +318,7 @@ without a report before, now 0 of 229,127).
 
 ### M12-12 Unsaved edits are lost when the id was given up while the log cannot be read
 
-Status: implemented (2026-12-24, from the final M12 check), review open. A log that cannot be read pauses edits before the
+Status: done (2026-12-24, from the final M12 check). A log that cannot be read pauses edits before the
 store asks whether its id is still remembered. Rules: spec, "An id given up elsewhere".
 
 Problem: another tab, or another open notebook on the desktop, finds a clone and gives the device id up. A store that
@@ -331,7 +331,7 @@ each lost edit, except one that was, without Web Locks, deleted under the id it 
 
 ### M12-13 Each look at the folder reads the whole last segment while somebody writes
 
-Status: implemented (2026-12-24, from the final M12 check), review open. A refresh on the UI thread reads only what is
+Status: done (2026-12-24, from the final M12 check). A refresh on the UI thread reads only what is
 new; the comparison of the rest runs in the background once the file rests, and every fifth look if it never does, so
 that edits do not go behind a damaged line for longer than about 12 s. In the browser a refresh reads only files
 that changed. Rules, limits and numbers: spec, "A refresh reads only what is new".
