@@ -296,3 +296,31 @@ fn a_tap_selects_the_stroke_drawn_last() {
   ed.tap_select(Point::new(20.0, 10.5)).unwrap();
   assert_eq!(ed.selection(), [Item::Stroke(block, strokes[1].id)]);
 }
+
+/// Highlighters are drawn below all other ink of the page, also when they came later or are in a layer above.
+#[test]
+fn a_tap_selects_a_highlighter_only_without_other_ink() {
+  let line = |tool, y: f32, to: f32| Stroke {
+    id: StrokeId::new(),
+    tool,
+    color: Color::BLACK,
+    width: 6.0,
+    fit_to_curve: false,
+    points: [InkPoint::new(0.0, y), InkPoint::new(to, y)].into_iter().collect(),
+  };
+  let layer = |strokes: &[Stroke]| {
+    let strokes = strokes.to_vec();
+    Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes }))
+  };
+  let pen = line(InkTool::Pen, 10.0, 50.0);
+  let [same, above, top] = [90.0, 90.0, 130.0].map(|to| line(InkTool::Highlighter, 11.0, to));
+  let blocks = [layer(&[pen.clone(), same]), layer(&[above.clone(), top.clone()])];
+  let ids = [blocks[0].id, blocks[1].id];
+  let mut ed = open(&folder(blocks.to_vec()));
+  let mut tap = |x: f32| {
+    ed.tap_select(Point::new(x, 10.5)).unwrap();
+    ed.selection().to_vec()
+  };
+  assert_eq!(tap(20.0), [Item::Stroke(ids[0], pen.id)]);
+  assert_eq!(tap(70.0), [Item::Stroke(ids[1], top.id)]);
+}

@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use oxnote_core::{BlockContent, BlockId, Point, Rect, Stroke, StrokeId};
+use oxnote_core::{BlockContent, BlockId, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_ink::{StrokeIndex, hit::ink_area};
 use oxnote_store::Storage;
 
@@ -256,19 +256,25 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(found)
   }
 
-  /// The one of `strokes` drawn last.
+  /// The one of `strokes` that lies on top: the last one drawn, and highlighters below all other ink of the page.
   pub(super) fn topmost(&mut self, strokes: Vec<Key>) -> Result<Option<Key>, EditorError> {
     let strokes: HashSet<Key> = strokes.into_iter().collect();
     let blocks: HashSet<BlockId> = strokes.iter().map(|(b, _)| *b).collect();
-    let order = &self.cache()?.order;
-    let Some(top) = order.iter().rev().find(|b| blocks.contains(b)).copied() else {
-      return Ok(None);
-    };
-    let Some(BlockContent::Ink(ink)) = self.loaded(top).map(|b| &b.block.content) else {
-      return Ok(None);
-    };
-    let last = ink.strokes.iter().rev().find(|s| strokes.contains(&(top, s.id)));
-    Ok(last.map(|s| (top, s.id)))
+    let mut marker = None;
+    self.cache()?;
+    let order = &self.cache.as_ref().expect("built above").order;
+    for id in order.iter().rev().filter(|b| blocks.contains(b)) {
+      let Some(BlockContent::Ink(ink)) = self.loaded(*id).map(|b| &b.block.content) else {
+        continue;
+      };
+      for s in ink.strokes.iter().rev().filter(|s| strokes.contains(&(*id, s.id))) {
+        if s.tool != InkTool::Highlighter {
+          return Ok(Some((*id, s.id)));
+        }
+        marker.get_or_insert((*id, s.id));
+      }
+    }
+    Ok(marker)
   }
 }
 
