@@ -123,10 +123,24 @@ not see the folder. Two things keep writers apart; what follows from them is dec
 
 **The lock.** A tab holds the Web Lock `oxnote <notebook id> <device id>` for the notebook it writes. Copies of a
 notebook share both ids, as on the desktop: a copy whose log is whole opens read-only while the other is open, one that
-lacks operations gets an id of its own and both write. Web Locks answer later, the store asks at once: so the page
-takes the locks it may need before it reads the log, and one for a **spare** id nobody has yet, which is the store's next
-new id (`MemoryInstallation::set_locks`). A tab without the lock opens read-only and waits. It gets the lock when the
-writer closes, crashes or opens another notebook, reads the folder and says that it writes now, without a click.
+lacks operations gets an id of its own and both write. Web Locks answer later, the store asks at once: so the page takes
+the locks it may need before it reads the log, and one for a **spare** id nobody has yet, which is the store's next new
+id (`MemoryInstallation::set_locks`). A tab without the lock opens read-only and waits. It gets the lock when the writer
+closes, crashes or opens another notebook, reads the folder and says that it writes now, without a click.
+
+**One state.** What a tab may do is one value in `web/main.js` (`right`, changed only by `setRight`); the locks it
+holds, what it tells the store, the message, Save and the retry follow from it. After an open and after each look at the
+folder it is what the store says (`rightFromStore`).
+
+| State | Lock | Store writes | Save | Goes on by itself |
+|---|---|---|---|---|
+| `none` (no notebook that is written) | no | no | nothing to save | no |
+| `reading` (does not wait, as while hidden) | no | no | says why it does not save | when shown |
+| `waiting` (another tab writes) | waits for it | no | says why | when the lock is free |
+| `taking` (has the lock, reads the folder) | yes | not yet | says why | is at it |
+| `failed` (the folder could not be listed) | given back | no | says nobody writes, and why | takes the lock again |
+| `writing` | yes | yes | saves | |
+| `paused` (this device's log cannot be read) | yes | no | reads the log first | looks again |
 
 **Hidden tabs.** Only a visible tab waits for the lock, so a hidden one, which the browser may freeze, never takes the
 notebook from the tab somebody looks at. A hidden or frozen tab that writes keeps its lock: its unsaved edits are in its
@@ -137,17 +151,24 @@ new bytes beside the log (`createWritable`), looks at size and date again and le
 If they differ, nothing is replaced: the folder's changed files are read and the store follows (`Store::follow_folder`).
 The log is still this device's: the id stays. It is somebody else's: the store goes on under the spare id, and the
 operations no file holds are written again at the end of the new log, with new numbers, the ids of their texts and what
-they had seen, so no clash is reported. Only the file that is replaced is looked at. If just its date is new, the save reads and compares that one file and
-goes on. The folder is listed only if the log really changed, and known assets are not looked at then.
+they had seen, so no clash is reported. Only the file that is replaced is looked at. If just its date is new, the save
+reads and compares that one file and goes on. The folder is listed only if the log really changed, and known assets are
+not looked at then.
 
 **If the log cannot be read** when the store has to follow (a cloud placeholder, an unreadable file, the folder gone),
 nothing changes: edits pause as for any unreadable own log, what is not saved stays and is still to be saved. The page
 tries the save again by itself, after 1 s and then twice as long each time up to a minute, only while the tab is
-visible, and at once when it is shown again. A take-over that fails is tried again the same way; its lock is free
-meanwhile, and the tab says that nobody else writes. Operations the store took out of the old log and could not write
-yet are kept by the store (`Store::owed`) and written with the next refresh or edit that can. They do not wait for the
-log of a former id. A log that is gone or shorter is the store's rule above: a new id, with all this session wrote. So
-a folder that comes back piece by piece, its `oxnote.json` before the log, can cost an id, but no operation.
+visible, and at once when it is shown again. A tab that opens the notebook or takes it over while the log cannot be read
+keeps the lock, says so, and writes by itself once the log is back, under the same id. A file that could not be read is
+never known: each look reads it again, also if size and date are the same. A take-over that cannot even list the folder
+is tried again the same way; its lock is free meanwhile, and the tab says that nobody else writes. Operations the store
+took out of the old log and could not write yet are kept by the store (`Store::owed`) and written with the next refresh
+or edit that can. They do not wait for the log of a former id. A log that is gone or shorter is the store's rule above:
+a new id, with all this session wrote. So a folder that comes back piece by piece, its `oxnote.json` before the log, can
+cost an id, but no operation.
+
+**A log folder that cannot be listed** when a notebook is opened is an error: nothing opens. Only a notebook without a
+`log` folder is an empty one.
 
 **A tab that opens while another saves** reads the log and the stored record at two moments. The page reads the record
 before and after the log and takes both again if it changed, so the second tab never takes a log from before the save
@@ -238,8 +259,9 @@ replay does. The folder format stays 4. Reporting only: the merged notebook does
   counts are those of a list without a limit (`OXNOTE_KEPT_LIST` for more rounds).
 - One writer on the web: `oxnote-store/tests/clones.rs` (`follow_folder`: unsaved operations, typing and segments move
   on, an unchanged log keeps its id, a host with locks writes only under them), `oxnote-web/src/notebook.rs`, and
-  `web/test/tabs.js` in the browser on a real shared folder: two and three tabs, a clone's log before and during a save,
-  no Web Locks, a copy, a new date alone, a tab opened during a save, hidden tabs, a take-over that fails, the log away
-  in three ways, a save that runs while the tab opens or takes over another notebook or is closed, the files a save
-  looks at with 300 assets. Each counts every operation in the folder.
+  `web/test/tabs.js` in the browser on a real shared folder: two and three tabs, a clone's log before and during a
+  save, no Web Locks, a copy, a new date alone, a tab opened during a save, hidden tabs, a take-over that fails, Save
+  in a tab without the right to write, the log away in three ways at a save and in two at an open and a take-over, a
+  log folder that cannot be listed, a save that throws, a save that runs while the tab opens or takes over another
+  notebook or is closed, the files a save looks at with 300 assets. Each counts every operation in the folder.
 - The replay fuzz target also reads copies.

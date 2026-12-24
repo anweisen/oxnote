@@ -131,12 +131,14 @@ Status: in progress, implemented 2026-12-24, review open (from the M12-1 review,
 - A save looks at size and date of the log right before it replaces it. A changed log is read first; if it is somebody
   else's, the tab goes on under a new id and takes what it had not saved along (`Store::follow_folder`). A log with only
   a new date is compared and the save goes on.
-- If the folder or the log cannot be read then, edits pause, what is not saved stays, and the save is tried again.
+- If the folder or the log cannot be read then, edits pause, what is not saved stays, and the save is tried again. A tab
+  that opens or takes over a notebook whose log cannot be read goes on by itself, with its id, once it can.
+- What a tab may do is one state in `web/main.js`; Save in a tab that only reads writes nothing and says why.
 - Left: what another program writes to the log between that look and the end of `close()` is lost. A tab without Web
   Locks has only the look.
-- Measured (Chromium, interleaved with the version before, medians, busy machine): save of a 1 MB log 14.7 to 10.3 ms, of
-  a 50 MB log 17.0 to 15.4 ms, longest task in it 0.9 to 1.2 and 1.3 to 1.4 ms (lowest the same); opening 29 to 31 and
-  169 to 164 ms; strokes, typing and memory unchanged. With 2,000 assets a save of a small log whose date is new takes
+- Measured (Chromium, interleaved with the version before, both orders, medians): save of a 1 MB log 11.9 to 10.2 ms, of
+  a 50 MB log 21.2 to 18.6 ms, longest task in it 0.8 and 1.8 to 1.7 ms; opening 29 and 191 to 182 ms; strokes, typing
+  and memory unchanged. With 2,000 assets a save of a small log whose date is new takes
   9.0 to 11.9 ms, of a log that somebody else continued 142 ms.
 
 Problem: the web saves its log by replacing the whole file. Two tabs with the same folder, or a tab and a sync client

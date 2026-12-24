@@ -406,7 +406,7 @@ function showSync(open) {
 }
 
 // why an edit may not start, null if it may
-const pauseReason = () => (viewer?.paused() ? (turnFailed ?? viewer.paused()) : null);
+const pauseReason = () => (viewer?.paused() ? (right.reason ?? viewer.paused()) : null);
 
 // true (and says why, with the sync panel open) while another tab writes the notebook or this device's log cannot be
 // read: an edit started now could not be saved, so it is refused before it starts
@@ -418,12 +418,63 @@ function paused() {
   return true;
 }
 
+// This page's right to write the open notebook. Which locks it holds and what the store knows of them (tendLocks), what
+// it says (pauseReason), whether Save does anything and what is tried again by itself follow from it. Only setRight
+// changes it.
+//   none     nothing is open that can be saved
+//   reading  another tab writes
+//   waiting  the same, and this tab gets the lock when that one lets go of it
+//   taking   it has the lock and reads what the other one wrote
+//   failed   it had the lock, but the folder cannot be read: it let go of it and tries again
+//   writing
+//   paused   it has the lock, but the folder or this device's log in it cannot be read: it tries again
+let right = { state: "none", reason: null };
+const hasLock = () => ["taking", "writing", "paused"].includes(right.state);
+const mayStillWrite = () => ["writing", "paused"].includes(right.state);
+const retries = { failed: awaitTurn, paused: () => save(false) };
+
+// what failed is tried again only while this tab can be seen, with growing pauses (ms)
+const firstPause = 1000;
+const longestPause = 60000;
+let pause = firstPause;
+let retryTimer = null;
+
+function setRight(state, reason = null) {
+  right = { state, reason };
+  clearTimeout(retryTimer);
+  if (retries[state]) {
+    retryTimer = setTimeout(tryAgain, pause);
+    pause = Math.min(pause * 2, longestPause);
+  } else if (state !== "taking") pause = firstPause;
+}
+
+// the state the store is in, after an open or after it followed the folder
+function rightFromStore() {
+  const writer = writerNow();
+  if (!writer) return setRight("none");
+  if (writer.read_only) return setRight("reading");
+  setRight(viewer.paused() ? "paused" : "writing");
+}
+
+function tryAgain() {
+  clearTimeout(retryTimer);
+  if (!document.hidden) retries[right.state]?.();
+}
+
+function shownOrHidden() {
+  if (document.hidden) return awaitTurn();
+  pause = firstPause;
+  if (retries[right.state]) tryAgain();
+  else awaitTurn();
+}
+
 // One writer per notebook and device id among this browser's tabs (Web Locks): the store writes only as an id whose
-// lock is in `held` (name -> what lets go of it). A lock is asked for before the store needs it, one more is kept for an
-// id nobody has yet. Without Web Locks every tab writes, and only the look at the log before a save keeps them apart.
+// lock is in `held` (name -> what lets go of it). A lock is asked for before the store needs it, one more is kept for
+// an id nobody has yet. Without Web Locks every tab writes, and only the look at the log before a save keeps them
+// apart.
 const held = new Map();
-// names an open in progress has taken
-const taking = new Set();
+// names an open in progress asked for
+const openLocks = new Set();
 const lockName = (notebook, device) => `oxnote ${notebook} ${device}`;
 
 // false if another tab has the lock (`ifAvailable`) or the wait for it was given up (`signal`)
@@ -450,7 +501,7 @@ async function takeLocks(header, mine) {
   const locks = { notebook, devices: [], spare: crypto.randomUUID() };
   const take = async (device) => {
     const name = lockName(notebook, device);
-    taking.add(name);
+    openLocks.add(name);
     mine.push(name);
     if (await takeLock(name, { ifAvailable: true })) locks.devices.push(device);
   };
@@ -461,23 +512,28 @@ async function takeLocks(header, mine) {
 // who writes the open notebook if it came from a folder: {notebook, device, spare, read_only}
 const writerNow = () => folder && JSON.parse(viewer.writer() ?? "null");
 
-// after the open notebook got or changed its id: holds that lock and a spare one, and lets go of the others, but not of
-// the one a save still writes under
+// makes the locks fit the state, and tells the store which it has: this device's and a spare one with the right to
+// write, else none. An open in progress keeps those it asked for, a save that runs the one it writes under
 async function tendLocks() {
   if (!navigator.locks) return;
   const writer = writerNow();
-  const names = new Set(taking);
-  const kept = (name) => names.has(name) || taking.has(name) || writing?.lock === name;
-  if (writer && !writer.read_only) {
+  const names = new Set(openLocks);
+  const kept = (name) => names.has(name) || openLocks.has(name) || running?.lock === name;
+  if (writer) {
     const { notebook, device } = writer;
-    const spare = writer.spare ?? crypto.randomUUID();
     const notebooks = opens;
-    for (const id of [device, spare]) {
-      names.add(lockName(notebook, id));
-      await takeLock(lockName(notebook, id), { ifAvailable: true });
+    const locks = { notebook, devices: [], spare: null };
+    if (hasLock()) {
+      const spare = writer.spare ?? crypto.randomUUID();
+      for (const id of [device, spare]) {
+        names.add(lockName(notebook, id));
+        if (await takeLock(lockName(notebook, id), { ifAvailable: true })) locks.devices.push(id);
+      }
+      // the state it was for is over: whatever ended it tends the locks again
+      if (notebooks !== opens || !hasLock()) return;
+      if (locks.devices.includes(spare)) locks.spare = spare;
     }
-    if (notebooks !== opens) return;
-    viewer.set_locks(JSON.stringify({ notebook, devices: [device, spare], spare }), true);
+    viewer.set_locks(JSON.stringify(locks), true);
   }
   for (const [name, free] of held) {
     if (kept(name)) continue;
@@ -486,91 +542,48 @@ async function tendLocks() {
   }
 }
 
-// something that failed because of the folder and is tried again by itself while this tab can be seen, with growing
-// pauses: {run, timer}
-let again = null;
-const firstPause = 1000;
-const longestPause = 60000;
-let pause = firstPause;
-
-function tryLater(run) {
-  clearTimeout(again?.timer);
-  again = { run, timer: setTimeout(tryAgain, pause) };
-  pause = Math.min(pause * 2, longestPause);
-}
-
-function tryAgain() {
-  if (!again || document.hidden) return;
-  const { run, timer } = again;
-  clearTimeout(timer);
-  again = null;
-  run();
-}
-
-// it worked, or another notebook is open
-function stopTrying() {
-  clearTimeout(again?.timer);
-  again = null;
-  pause = firstPause;
-}
-
-function shownOrHidden() {
-  if (document.hidden) return awaitTurn();
-  pause = firstPause;
-  if (again) tryAgain();
-  else awaitTurn();
-}
-
-// the wait of a read-only tab for the lock of the one that writes
+// the wait of a tab that reads for the lock of the one that writes
 let turn = null;
-// why this read-only tab does not write although nobody else does
-let turnFailed = null;
 
 // asks for that lock while this tab can be seen: a hidden one, which the browser may freeze, never takes the notebook
 // from a tab somebody looks at
 function awaitTurn() {
+  if (!["reading", "waiting", "failed"].includes(right.state)) return;
   turn?.abort();
   turn = null;
+  if (right.state === "waiting") setRight("reading");
   const writer = navigator.locks && writerNow();
-  if (!writer?.read_only || document.hidden || taking.has(lockName(writer.notebook, writer.device))) return;
+  if (!writer || document.hidden || openLocks.has(lockName(writer.notebook, writer.device))) return;
   turn = new AbortController();
   turn.lock = lockName(writer.notebook, writer.device);
-  takeTurn(writer, turn.signal, opens);
+  takeTurn(turn.lock, turn.signal, opens);
 }
 
-async function takeTurn({ notebook, device }, signal, opened) {
-  const name = lockName(notebook, device);
+async function takeTurn(name, signal, opened) {
   if (!(await takeLock(name, { ifAvailable: true }))) {
-    turnFailed = null;
+    if (signal.aborted) return;
+    setRight("waiting");
     if (!(await takeLock(name, { signal }))) return;
   }
   // too late: the wait that came after it uses the lock, or nobody does
-  if (signal.aborted) return turn?.lock === name ? undefined : tendLocks();
-  const spare = crypto.randomUUID();
-  const mine = [name, lockName(notebook, spare)];
-  let failed = null;
-  for (const n of mine) taking.add(n);
+  if (signal.aborted || opened !== opens) return turn?.lock === name ? undefined : tendLocks();
+  setRight("taking", "this tab takes the notebook over, it reads what the other one wrote");
   try {
-    await takeLock(mine[1], { ifAvailable: true });
-    if (opened === opens) {
-      viewer.set_locks(JSON.stringify({ notebook, devices: [device, spare], spare }), true);
-      await followFolder(opened);
-    }
+    await tendLocks();
+    await followFolder(opened);
   } catch (e) {
-    failed = e;
+    if (opened !== opens) return;
+    // it has taken over, and something failed after that
+    if (right.state !== "taking") return status(messageOf(e));
+    const why = `read-only: no other tab writes this notebook, but its folder cannot be read now (${messageOf(e)})`;
+    setRight("failed", why);
+    status(`${why}, trying again`);
+    return tendLocks();
   }
-  for (const n of mine) taking.delete(n);
-  await tendLocks();
   if (opened !== opens) return;
-  if (failed) {
-    turnFailed = `read-only: no other tab writes this notebook, but its folder cannot be read now (${messageOf(failed)})`;
-    status(`${turnFailed}, trying again`);
-    return tryLater(awaitTurn);
-  }
-  turnFailed = null;
-  stopTrying();
   // the one that wrote went on under another id
-  if (writerNow()?.read_only) return awaitTurn();
+  if (right.state === "reading") return awaitTurn();
+  if (right.state === "paused") return status(`${pauseReason()}, trying again`);
   status("this tab writes the notebook now: the other one let go of it");
 }
 
@@ -613,7 +626,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       next = read(wanted[i]);
       const { handle, file } = wanted[i - 1];
       const isLog = root !== undefined && path.startsWith(`${root}log/`);
-      if (isLog && file) logs.set(path, dated(handle, file));
+      if (isLog) logs.set(path, error ? unread(handle) : dated(handle, file));
       if (isLog && changed) steady = false;
       if (error) viewer.add_unreadable(path, error);
       else viewer.add_file(path, bytes);
@@ -622,14 +635,20 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   };
   let steady = await readAll(wanted);
   // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
-  for (let i = 0; i < 5 && dir && root !== undefined; i++) {
-    const now = storedInstallation();
-    if (steady && now === stored) break;
-    stored = now;
-    viewer.drop_files(`${root}log/`);
-    logs.clear();
-    const again = await logFolder(dir, root).then((log) => fromDirectory(log, `${root}log/`), () => []);
-    steady = again.length === 0 || (await readAll(again));
+  try {
+    for (let i = 0; i < 5 && dir && root !== undefined; i++) {
+      const now = storedInstallation();
+      if (steady && now === stored) break;
+      stored = now;
+      const again = await listLogs(dir, root);
+      if (!again.length && logs.size) throw new Error("the notebook's log is not in its folder any more");
+      viewer.drop_files(`${root}log/`);
+      logs.clear();
+      steady = !again.length || (await readAll(again));
+    }
+  } catch (e) {
+    viewer.drop_files("");
+    return status(`not opened: ${messageOf(e)}`);
   }
   try {
     viewer.set_installation(stored ?? undefined);
@@ -639,9 +658,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     if (dir) storeInstallation(viewer.installation());
     folder = dir;
     opens++;
-    stopTrying();
-    turnFailed = null;
-    folderFailed = false;
+    rightFromStore();
     assetFiles = lazy;
     logFiles = logs;
     assetQueue = [];
@@ -656,7 +673,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     const ms = Math.round(performance.now() - t0);
     status(`${pages} pages, ${viewer.warnings()} warnings, opened in ${ms} ms | ${viewer.backend()}`);
     // another tab writes this notebook
-    if (writerNow()?.read_only) status(viewer.paused());
+    if (right.state === "reading") status(pauseReason());
     selected = pages > 0 ? 0 : -1;
     if (selected >= 0) select(0);
   } catch (e) {
@@ -676,10 +693,16 @@ function settleLocks() {
   awaitTurn();
 }
 
-// the log folder of the notebook at `root`, a path that starts with the name of the picked folder
-async function logFolder(dir, root) {
-  for (const name of [...root.split("/").slice(1, -1), "log"]) dir = await dir.getDirectoryHandle(name);
-  return dir;
+// the log files of the notebook at `root`, a path that starts with the name of the picked folder. Only a notebook that
+// has no log folder has none: one that cannot be listed is an error, not an empty notebook
+async function listLogs(dir, root) {
+  try {
+    for (const name of [...root.split("/").slice(1, -1), "log"]) dir = await dir.getDirectoryHandle(name);
+  } catch (e) {
+    if (e.name === "NotFoundError") return [];
+    throw e;
+  }
+  return fromDirectory(dir, `${root}log/`);
 }
 
 // the folder of the notebook among `files`: where the shortest path to an oxnote.json leads
@@ -699,12 +722,10 @@ async function openFolder(dir) {
   // said below, once it is waited for
   rest.catch(() => {});
   try {
-    const logs = logFolder(dir, `${dir.name}/`).catch(() => null);
     const header = await dir.getFileHandle("oxnote.json").catch(() => null);
     if (header) locks = await takeLocks(await bytesOf(await header.getFile()).catch(() => new Uint8Array()), mine);
     let files = await rest;
-    const log = await logs;
-    if (log) files.push(...(await fromDirectory(log, `${dir.name}/log/`)));
+    files.push(...(await listLogs(dir, `${dir.name}/`)));
     if (!locks) {
       // the notebook is further down
       const root = rootOf(files);
@@ -715,7 +736,7 @@ async function openFolder(dir) {
     }
     await open(files, dir, locks, stored);
   } finally {
-    for (const name of mine) taking.delete(name);
+    for (const name of mine) openLocks.delete(name);
     settleLocks();
   }
 }
@@ -1008,8 +1029,7 @@ async function fromDirectory(dir, prefix = `${dir.name}/`, skip = null, known = 
     if (handle.kind === "file") {
       const path = prefix + name;
       files.push(known?.has(path) ? { path } : look(path, handle));
-    }
-    else if (name !== skip) folders.push([handle, `${prefix}${name}/`]);
+    } else if (name !== skip) folders.push([handle, `${prefix}${name}/`]);
   }
   const out = await Promise.all(files);
   for (const [folder, path] of folders) out.push(...(await fromDirectory(folder, path, null, known)));
@@ -1019,6 +1039,8 @@ async function fromDirectory(dir, prefix = `${dir.name}/`, skip = null, known = 
 const messageOf = (e) => e?.message || String(e);
 const bytesOf = async (file) => new Uint8Array(await file.arrayBuffer());
 const dated = (handle, file) => ({ handle, size: file.size, date: file.lastModified });
+// there, but never as left: every look says again that it cannot be read
+const unread = (handle) => ({ handle });
 const asLeft = (file, known) => file.size === known?.size && file.lastModified === known.date;
 
 // until no stroke is drawn and the page that was opened is there
@@ -1030,23 +1052,21 @@ async function idle() {
   }
 }
 
-// the folder could not be followed: the next save does that first
-let folderFailed = false;
-
-// reads what others changed in the open notebook's folder; the store decides what that means for this tab's id and
-// edits (Opened::follow). If the folder or this device's log cannot be read, it fails, what is not saved stays and
-// edits pause
+// reads what others changed in the open notebook's folder; the store decides what that means for this tab's id, edits
+// and right to write (Opened::follow). If the folder or this device's log cannot be read, it fails and what is not
+// saved stays; edits pause in a tab that writes
 async function followFolder(notebook) {
   try {
     await readNews(notebook);
-    if (notebook === opens) folderFailed = false;
   } catch (e) {
-    if (notebook === opens) {
-      folderFailed = true;
+    if (notebook === opens && mayStillWrite()) {
       // the page waits for no stroke, but the store must not change under one
       await idle();
-      if (notebook === opens && !viewer.paused()) viewer.pause(messageOf(e));
-      updateSync();
+      if (notebook === opens) {
+        if (!viewer.paused()) viewer.pause(messageOf(e));
+        setRight("paused");
+        updateSync();
+      }
     }
     throw e;
   }
@@ -1074,6 +1094,7 @@ async function readNews(notebook) {
       logs.set(path, dated(handle, file));
     } catch (e) {
       changed.push({ path, error: messageOf(e) });
+      logs.set(path, unread(handle));
     }
   }
   const there = new Set(files.map((f) => f.path));
@@ -1091,7 +1112,8 @@ async function readNews(notebook) {
   const { rows, page, installation } = JSON.parse(viewer.follow(storedInstallation() ?? undefined));
   logFiles = logs;
   storeInstallation(installation);
-  if (writing?.notebook === notebook) writing.lock = ownLock();
+  rightFromStore();
+  if (running?.notebook === notebook) running.lock = ownLock();
   await tendLocks();
   if (notebook !== opens) return;
   showTree(rows);
@@ -1104,35 +1126,37 @@ async function readNews(notebook) {
 // saves run one after the other
 let saving = Promise.resolve();
 // the one that runs, with the lock it writes under: {notebook, lock}
-let writing = null;
+let running = null;
 
 const ownLock = () => {
   const writer = writerNow();
   return writer && lockName(writer.notebook, writer.device);
 };
 
-// writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker
-function save() {
+// writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker, if
+// this tab may write there. `pressed`: somebody asked for it, else it is a new try while writing is paused
+function save(pressed = true) {
   if (!viewer || !folder) return;
   const notebook = opens;
   saving = saving.then(async () => {
     if (notebook !== opens) return;
-    writing = { notebook, lock: ownLock() };
     try {
-      await writeBack(notebook);
+      // a tab that only reads says why
+      if (!mayStillWrite()) return void paused();
+      running = { notebook, lock: ownLock() };
+      await writeBack(notebook, pressed);
     } catch (e) {
       status(`saving failed: ${messageOf(e)}`);
     } finally {
-      writing = null;
+      running = null;
       if (notebook !== opens) await tendLocks().catch(() => {});
     }
   });
 }
 
-async function writeBack(notebook) {
+async function writeBack(notebook, pressed) {
   // the notebook and folder this save is for: another one opened meanwhile gets nothing of it
   const moved = () => opens !== notebook;
-  if (moved()) return;
   await pageHere();
   if (moved()) return;
   // what was typed into an open text box goes into the log first
@@ -1143,7 +1167,9 @@ async function writeBack(notebook) {
   try {
     const stored = storedInstallation();
     const lost = lastStored && stored && stored !== lastStored && viewer.id_lost(stored);
-    if (folderFailed || lost) await followFolder(notebook);
+    const waited = right.state === "paused";
+    if (waited || lost) await followFolder(notebook);
+    if (right.state === "paused") throw new Error(viewer.paused());
     for (let round = 1; !moved(); round++) {
       const paths = viewer.changed_files();
       if (paths.length) storeInstallation(viewer.installation_before_saving(storedInstallation() ?? ""));
@@ -1165,13 +1191,16 @@ async function writeBack(notebook) {
       await Promise.all(looks);
       await followFolder(notebook);
     }
-    if (!moved()) stopTrying();
-    status(moved() ? "save stopped: another notebook was opened" : `saved ${saved} files`);
+    if (moved()) status("save stopped: another notebook was opened");
+    else if (saved || pressed) status(`saved ${saved} files`);
+    else if (waited) status("this device's log can be read again, edits go on");
     updateSync();
   } catch (e) {
-    const later = folderFailed && !moved();
-    status(`saving failed: ${messageOf(e)}${later ? ", trying again" : ""}`);
-    if (later) tryLater(save);
+    // a new try with nothing to save fails without a word: it was said when writing paused
+    const later = right.state === "paused" && !moved();
+    if (pressed || viewer.changed_files().length || !later) {
+      status(`saving failed: ${messageOf(e)}${later ? ", trying again" : ""}`);
+    }
   }
   afterEdit();
   await Promise.all(looks);
@@ -1502,7 +1531,7 @@ function input() {
   };
   document.addEventListener("visibilitychange", shownOrHidden);
   // the browser asks before it closes the tab: with the tab goes the lock, while the file may still be replaced
-  window.addEventListener("beforeunload", (e) => writing && e.preventDefault());
+  window.addEventListener("beforeunload", (e) => running && e.preventDefault());
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => {
     if (!viewer) return;
@@ -1542,6 +1571,8 @@ async function main() {
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
     framePending: () => pending,
+    // ends with the last save that was asked for
+    saves: () => saving,
     // no frame asked for, no page being laid out, no strokes being made ready, no typed text to be written, no tile or
     // asset under way
     quiet: () =>

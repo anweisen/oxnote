@@ -408,6 +408,7 @@ impl Viewer {
   pub fn drop_files(&mut self, prefix: &str) {
     self.files.retain(|(p, _)| !p.starts_with(prefix));
     self.unreadable.retain(|(p, _)| !p.starts_with(prefix));
+    self.asset_meta.retain(|(p, _)| !p.starts_with(prefix));
   }
 
   /// A file of the open notebook as it is in the folder now, for [`Self::follow`].
