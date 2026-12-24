@@ -1,5 +1,7 @@
 //! What the tests of the text format share.
 
+use std::time::{Duration, Instant};
+
 use oxnote_core::{NodeId, Paragraph};
 use uuid::Uuid;
 
@@ -68,15 +70,32 @@ pub(in crate::text) fn raw(s: &str) -> String {
   out
 }
 
-/// Whether `time` of eight times as much, in ms, is far from 64 times that of `small`. Both get a few
-/// measurements, as something else can run on the machine.
+/// Whether `time` of eight times as much, in ms, is far from 64 times that of `small`. Measured until it is, for up to
+/// 20 s: something else can run on the machine, or a container's CPU limit pause the test over and over.
 pub(in crate::text) fn is_linear(small: usize, time: impl Fn(usize) -> f64) -> bool {
+  is_linear_within(Duration::from_secs(20), small, time)
+}
+
+fn is_linear_within(limit: Duration, small: usize, time: impl Fn(usize) -> f64) -> bool {
   let mut a = (0..5).map(|_| time(small)).fold(f64::MAX, f64::min);
   let mut b = f64::MAX;
-  let linear = (0..15).any(|_| {
+  let start = Instant::now();
+  let linear = loop {
     (a, b) = (a.min(time(small)), b.min(time(8 * small)));
-    b < a * 28. + 2.
-  });
+    if b < a * 28. + 2. {
+      break true;
+    }
+    if start.elapsed() >= limit {
+      break false;
+    }
+    std::thread::sleep(Duration::from_millis(20));
+  };
   println!("{small}: {a:.2} -> {b:.2} ms");
   linear
+}
+
+#[test]
+fn quadratic_time_is_not_linear() {
+  assert!(is_linear(10, |n| n as f64));
+  assert!(!is_linear_within(Duration::from_millis(50), 10, |n| (n * n) as f64));
 }
