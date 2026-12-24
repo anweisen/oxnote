@@ -242,7 +242,7 @@ that was replaced in full; here words are gone from a box that looks fine. Updat
 others.
 
 The snapshot carries the list and the count (since `SNAPSHOT_FORMAT` 11), so a store opened from one reports what a full
-replay does. The folder format stays 4. Reporting only: the merged notebook does not change.
+replay does. The folder format did not change for it. Reporting only: the merged notebook does not change.
 
 ## Edits in files that come late (M12-11)
 
@@ -266,7 +266,7 @@ unknown to the writer, everything else up to `seen` is known: a file that never 
   rare. Beyond that the oldest gaps become one range from the first to the last of them. What was read between them
   then counts as unread: a delete or an overwrite of it is reported although nothing was lost, never the other way
   round.
-- **Formats.** An older version ignores the field and reports as before, it loses nothing: the folder format stays 4.
+- **Formats.** An older version ignores the field and reports as before, it loses nothing: the folder format did not change for it.
   Snapshots hold what writers had read and the writes in each segment: `SNAPSHOT_FORMAT` 16.
 
 ## A refresh reads only what is new (M12-13)

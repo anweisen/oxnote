@@ -341,3 +341,19 @@ UI thread: 0.4 ms for a nearly full one on a local disk, up to 4 MB over a netwo
 the length.
 
 Verify: `oxnote-store/tests/checks_apart.rs`, `oxnote-store/tests/replaced.rs` (`OXNOTE_REPLAY_SECS`), `m12_mixed.rs`.
+
+### M12-14 A layer or page that two devices delete and both bring back is there twice
+
+Status: open (2026-12-24, found in the random tests of M18-5; older than that).
+
+Problem: undo of a deletion makes the block again under a new id, as a deleted id never comes back. If two devices delete
+the same ink layer, PDF page or picture without knowing of each other and both undo it, the page has it twice, with every
+stroke in both. Nothing is reported.
+
+Expected: it is there once on every device, with the strokes and edits of both, at its place in the order.
+
+Idea from the review of M18-5: an id derived from the deleted one, and a create that only adds what the block never had.
+A first try broke two tests of the stroke order.
+
+Verify: store and editor tests for a layer, a PDF page with ink and a picture, deleted and brought back by two and three
+devices in every order of the logs; the random test `moved_ink.rs` with more than one device that deletes layers.
