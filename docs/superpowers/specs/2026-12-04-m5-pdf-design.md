@@ -40,7 +40,9 @@ on instead (M10-8).
 
 A page has more than one layer when a picture (or another PDF page) lies over its layer: a stroke that this would hide
 starts another layer above it, with the same anchor, and later strokes go to the topmost one (M18-4). Adoption moves
-loose ink into the next layer above it, else into the topmost one, or into a new one if a picture lies between.
+loose ink into the next layer above it, else into the topmost one, or into a new one on top. Nothing that hides ink may
+lie on the stroke between where it was and where it goes, the PDF page itself included: hidden ink gets a new layer
+right above the block it was in and stays hidden (M18-5).
 
 Unanchored content that lies completely inside a PDF page block (OneNote printouts import their ink this way, and
 content from before M5) is **adopted** before a replace or delete reflows pages: strokes of unanchored ink blocks move

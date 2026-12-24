@@ -14,8 +14,8 @@ use oxnote_pdf::{PdfError, PdfFile, ReplacePlan};
 use oxnote_store::state::PageData;
 use oxnote_store::{Op, key_between};
 
-use super::{Editor, EditorError, Source, removals_of};
-use crate::change::{Change, Placed};
+use super::{Editor, EditorError, Source};
+use crate::change::{Change, Placed, Spot};
 use crate::geom;
 use crate::hold::Finished;
 use oxnote_store::Storage;
@@ -661,6 +661,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Changes that move loose content lying completely on a visible page of `placements` onto that page: strokes of
   /// unanchored ink blocks into the page's annotation layer, unanchored text, image and file blocks get an anchor.
+  /// Ink stays above and below the pictures and PDF pages that it touches (M18-5).
   fn adoption(
     &self,
     placements: &HashMap<PdfPageId, Placement>,
@@ -705,8 +706,21 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       };
       let loose = blocks.iter().filter(|b| b.anchor.is_none() && !hidden.contains(&b.id));
       let at: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+      let hiding = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| geom::hides_ink(&b.content) && !hidden.contains(&b.id));
+      let hiding: Vec<(usize, Rect)> = hiding
+        .filter_map(|(i, b)| Some((i, self.rect_in(on, data, &page_origins, b.id)?)))
+        .collect();
+      // whether nothing after `from` and before `to` lies on `ink`
+      let clear = |from: usize, to: usize, ink: &Rect| {
+        let start = hiding.partition_point(|h| h.0 <= from);
+        let between = hiding[start..].iter().take_while(|h| h.0 < to);
+        !between.into_iter().any(|h| geom::overlap(&h.1, ink))
+      };
       let mut layers: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-      // the layers made here, and the last stroke of every layer used
+      // the layers made here on top, those right above the ink they take, and the last stroke of every layer used
       let mut made: HashMap<BlockId, BlockId> = HashMap::new();
       let mut lasts: HashMap<BlockId, Option<StrokeId>> = HashMap::new();
       for block in loose {
@@ -714,10 +728,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let origin = page_origins.get(&id).copied().unwrap_or(Point::ZERO);
         match &block.content {
           BlockContent::Ink(ink) => {
-            let moving: Vec<_> = ink
-              .strokes
-              .iter()
-              .filter_map(|s| {
+            let before = std::iter::once(None).chain(ink.strokes.iter().map(|s| Some(s.id)));
+            let moving: Vec<_> = before
+              .zip(&ink.strokes)
+              .filter_map(|(before, s)| {
                 let [x, y] = *s.points.xy().first()?;
                 if !near(x + origin.x, y + origin.y) {
                   return None;
@@ -729,46 +743,73 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                   b.size.width,
                   b.size.height,
                 );
-                target_of(&b).map(|target| (s, target))
+                target_of(&b).map(|target| (before, s, target))
               })
               .collect();
             if moving.is_empty() {
               continue;
             }
-            let gone: HashSet<StrokeId> = moving.iter().map(|(s, ..)| s.id).collect();
-            changes.extend(removals_of(id, ink, &gone));
-            for (s, (target, anchor, page_origin)) in moving {
-              // the next layer above the ink, else the topmost one, unless what lies between would hide the ink there
+            let here = at[&id];
+            let mut low: HashMap<BlockId, Option<BlockId>> = HashMap::new();
+            // layer by layer: strokes next to each other are written together
+            let mut moves: Vec<(BlockId, Vec<Change>)> = Vec::new();
+            for (before, s, (target, anchor, page_origin)) in moving {
+              let Some(mut painted) = geom::painted(s) else { continue };
+              painted.origin = Point::new(painted.origin.x + origin.x, painted.origin.y + origin.y);
+              // the next layer above the ink, else the topmost one below it
               let existing = layers.entry(target).or_insert_with(|| layers_in(data, anchor));
-              let above = existing.iter().find(|l| at[*l] > at[&id]).copied();
-              let layer = above.or_else(|| {
-                let top = *existing.last()?;
-                let mut ink = geom::painted(s)?;
-                ink.origin = Point::new(ink.origin.x + origin.x, ink.origin.y + origin.y);
-                let hidden = blocks[at[&top] + 1..at[&id]].iter().any(|b| {
-                  !hidden.contains(&b.id)
-                    && geom::hides_ink(&b.content)
-                    && (self.rect_in(on, data, &page_origins, b.id)).is_some_and(|r| geom::overlap(&r, &ink))
-                });
-                (!hidden).then_some(top)
-              });
-              let layer = match layer.or_else(|| made.get(&target).copied()) {
-                Some(l) => l,
+              let next = existing.iter().find(|l| at[*l] > here);
+              let above = next.filter(|l| clear(here, at[*l], &painted));
+              let below = || {
+                existing
+                  .last()
+                  .filter(|l| next.is_none() && clear(at[*l], here, &painted))
+              };
+              let layer = match above.or_else(below) {
+                Some(l) => *l,
                 None => {
-                  let mut layer = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
-                  layer.anchor = Some(anchor);
-                  let lid = layer.id;
-                  changes.push(Change::Block {
-                    id: lid,
-                    page: on,
-                    from: None,
-                    to: Some(Arc::new(Placed {
-                      pos: self.top_key_on(on, keys)?,
-                      block: layer,
-                    })),
-                  });
-                  made.insert(target, lid);
-                  lid
+                  let on_top = clear(here, blocks.len(), &painted);
+                  let known = match on_top {
+                    true => made.get(&target).copied().map(Some),
+                    false => low.get(&target).copied(),
+                  };
+                  let new = match known {
+                    Some(l) => l,
+                    None => {
+                      let pos = match on_top {
+                        true => Some(self.top_key_on(on, keys)?),
+                        // two blocks another device put at the same place leave no room: the ink stays where it is
+                        false => {
+                          let pos = |i: usize| {
+                            blocks
+                              .get(i)
+                              .and_then(|b| data.blocks.get(&b.id))
+                              .map(|b| b.pos.as_str())
+                          };
+                          key_between(pos(here), pos(here + 1)).ok()
+                        }
+                      };
+                      let new = pos.map(|pos| {
+                        let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+                        block.anchor = Some(anchor);
+                        let id = block.id;
+                        changes.push(Change::Block {
+                          id,
+                          page: on,
+                          from: None,
+                          to: Some(Arc::new(Placed { pos, block })),
+                        });
+                        id
+                      });
+                      match (on_top, new) {
+                        (true, Some(l)) => _ = made.insert(target, l),
+                        _ => _ = low.insert(target, new),
+                      }
+                      new
+                    }
+                  };
+                  let Some(l) = new else { continue };
+                  l
                 }
               };
               let last = lasts.get(&layer).copied().unwrap_or_else(|| data.last_stroke(layer));
@@ -779,14 +820,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
                 .translate(origin.x - layer_origin.x, origin.y - layer_origin.y);
               moved.canonicalize();
               lasts.insert(layer, Some(moved.id));
-              changes.push(Change::Stroke {
+              let from = Spot {
+                block: id,
+                stroke: s.clone(),
+                anchor: before,
+              };
+              let to = Spot {
                 block: layer,
-                id: moved.id,
-                from: None,
-                to: Some(moved),
+                stroke: moved,
                 anchor: last,
-              });
+              };
+              match moves.iter_mut().find(|m| m.0 == layer) {
+                Some(m) => m.1.push(Change::Move { from, to }),
+                None => moves.push((layer, vec![Change::Move { from, to }])),
+              }
             }
+            changes.extend(moves.into_iter().flat_map(|m| m.1));
           }
           BlockContent::Text(_) | BlockContent::Image(_) | BlockContent::File(_) => {
             let Some(rect) = self.rect_in(on, data, &page_origins, id) else {

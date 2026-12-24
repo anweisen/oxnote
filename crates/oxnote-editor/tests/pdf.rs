@@ -568,6 +568,82 @@ fn loose_ink_over_a_picture_is_adopted_above_it() {
   ink_where_written(&mut ed, &[(60.0, 130.0), (200.0, 330.0)]);
 }
 
+/// Ink hidden under a picture or under the PDF page itself stays hidden when it is adopted, and moves with the page (M18-5).
+#[test]
+fn hidden_ink_stays_hidden_when_it_is_adopted() {
+  for replace in [false, true] {
+    for with_layer in [false, true] {
+      let mut ed = editor();
+      let y = 30.0 + STEP;
+      // below the PDF that comes later, on its second page
+      draw(&mut ed, &[(60.0, y + 600.0), (100.0, y + 600.0)]);
+      let doc = insert_v1(&mut ed);
+      // on the PDF page, two of them below the picture that comes on top and one beside it
+      let mut rows = Block::new(Point::ZERO, BlockContent::Ink(Default::default()));
+      if let BlockContent::Ink(ink) = &mut rows.content {
+        let mut other = editor();
+        for dy in [230.0, 240.0, 60.0] {
+          draw(&mut other, &[(170.0, y + dy), (210.0, y + dy)]);
+        }
+        let BlockContent::Ink(drawn) = other.page().unwrap().blocks.remove(0).content else {
+          panic!()
+        };
+        *ink = drawn;
+      }
+      let (page, top) = (ed.page_id().unwrap(), ed.page().unwrap().blocks.last().unwrap().id);
+      let store = ed.store_mut().unwrap();
+      let top = store.block(top).unwrap().unwrap().pos.clone();
+      let pos = oxnote_store::key_between(Some(&top), None).unwrap();
+      store
+        .apply(vec![Op::CreateBlock { page, pos, block: rows }], 0)
+        .unwrap();
+      ed.open_page(page).unwrap();
+      picture(&mut ed, 150.0, y + 200.0);
+      ed.set_tool(Tool::Pen).unwrap();
+      if with_layer {
+        draw(&mut ed, &[(170.0, y + 260.0), (210.0, y + 260.0)]);
+      }
+      let before = ed.page().unwrap();
+      if replace {
+        let plan = ed.replace_pdf_plan(doc, testpdf::lecture_v2()).unwrap();
+        ed.apply_replace(&plan, true).unwrap();
+      } else {
+        ed.delete_pdf_pages(doc, 0..1).unwrap();
+      }
+      let page = ed.page().unwrap();
+      let what = format!("replace: {replace}, with a layer: {with_layer}");
+      let on = page_ref(&block_of(&page, 1, &ed));
+      let at = |f: &dyn Fn(&Block) -> bool| page.blocks.iter().position(f).unwrap();
+      let printout = at(&|b| matches!(&b.content, BlockContent::PdfPage(p) if p.page == on));
+      let picture = at(&|b| matches!(b.content, BlockContent::Image(_)));
+      let inks = page.blocks.iter().enumerate().filter_map(|(i, b)| match &b.content {
+        BlockContent::Ink(ink) if !ink.strokes.is_empty() => Some((i, b.anchor, ink.strokes.len())),
+        _ => None,
+      });
+      let inks: Vec<_> = inks.collect();
+      let anchor = Some(Anchor::PdfPage { page: on });
+      let count = |from: usize, to: usize| -> usize {
+        let there = inks.iter().filter(|(i, a, _)| *a == anchor && (from..to).contains(i));
+        there.map(|(.., n)| n).sum()
+      };
+      assert_eq!(count(0, printout), 1, "below the page, {what}: {inks:?}");
+      let shown = if with_layer { 2 } else { 1 };
+      let total: usize = inks.iter().map(|i| i.2).sum();
+      assert_eq!(total, 3 + shown, "{what}: {inks:?}");
+      // the one beside the picture may be on either side of it
+      let below = count(printout, picture);
+      assert!((2..=3).contains(&below), "below the picture, {what}: {inks:?}");
+      assert_eq!(below + count(picture, usize::MAX), 2 + shown, "{what}: {inks:?}");
+      reopen_equal(&ed);
+      ed.undo().unwrap();
+      assert_eq!(ed.page().unwrap(), before, "{what}");
+      ed.redo().unwrap();
+      assert_eq!(ed.page().unwrap().blocks.len(), page.blocks.len(), "{what}");
+      reopen_equal(&ed);
+    }
+  }
+}
+
 /// A PDF page inserted after the ink hides it like a picture, also for a stroke that starts beside it.
 #[test]
 fn ink_onto_a_later_pdf_page_goes_above_it() {
@@ -673,6 +749,21 @@ fn shared_pdf_replace_adopts_once_into_each_existing_layer() {
   let mut ed = editor();
   let loose = [pen_line(&mut ed, 100.0, 100.0), pen_line(&mut ed, 800.0, 100.0)];
   let mut ed = two_printouts(ed);
+  // above the printouts: ink below them stays below
+  let page = ed.page().unwrap();
+  let (ink, top) = (page.blocks[0].id, page.blocks.last().unwrap().id);
+  let store = ed.store_mut().unwrap();
+  let top = store.block(top).unwrap().unwrap().pos.clone();
+  let up = Op::UpdateBlock {
+    id: ink,
+    position: None,
+    size: None,
+    anchor: None,
+    pos: Some(oxnote_store::key_between(Some(&top), None).unwrap()),
+    content: None,
+  };
+  store.apply(vec![up], 0).unwrap();
+  ed.open_page(page.id).unwrap();
   let left = pen_line(&mut ed, 100.0, 200.0);
   let right = pen_line(&mut ed, 800.0, 200.0);
   let layer = ed

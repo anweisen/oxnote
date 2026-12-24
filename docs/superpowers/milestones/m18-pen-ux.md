@@ -232,6 +232,9 @@ Status: in progress since 2026-12-24 (found in the review of M18-4, 2026-12-22).
 - Ink selected together with the PDF page it is on moved twice as far as the page; fixed.
 - A highlighter stroke that starts on a text box with a picture does not mark PDF text below the box any more. The
   whole box counts, as for the layer the ink goes to. Without a picture in it the text is marked as before.
+- Ink adopted when a PDF is replaced or loses pages stays above and below the pictures and PDF pages that touch it: what
+  was hidden goes into a new layer of the page right above the block it was in. Ink drawn before the PDF was put on it
+  counts too. 20,000 loose strokes on 12 pages, a page deleted, before and after: 116 and 117 ms, undo 98 and 80 ms.
 
 Problem:
 - Ink dragged or pasted onto a picture that lies above its layer shows on the picture while it is dragged and is hidden
