@@ -739,8 +739,8 @@ async function strokesBesideInput(page, check) {
     let slow = true;
     v.hits_some = (ms) => {
       log.push({ ms, at: performance.now() });
-      // as little as possible, so that some are left to the end of the test on any machine
-      some(slow ? 0 : ms);
+      // none at first, so that some are left to the end of the test on any machine
+      if (!slow) some(ms);
     };
     v.frame = (...a) => (log.push({ frame: true, at: performance.now() }), draw(...a));
     const during = async (act) => {
