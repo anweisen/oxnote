@@ -15,8 +15,8 @@ read**, and a folder whose name starts with a device id belongs to that device. 
 - Two different ops with the same (device, seq) are a **device id clash**. Both apply. The total order becomes
   (`clock`, `device`, `seq`, hash of the line's content), so every device orders them alike whichever file it reads
   first. The clash is a problem in `SyncStatus` and `oxnote status`, naming the device.
-- `seen` names only a seq, so after a clash it can claim more than the writer knew. That affects only which conflicts
-  are reported, never the merge.
+- `seen` names only seqs, so after a clash it can claim more than the writer knew. That affects only which conflicts
+  are reported, never the merge. A gap in what was read is named (below, M12-11).
 - A copy that is a shorter version of the segment adds nothing and is no problem line.
 - The copy and the new version under the plain name arrive in any order, so a segment that was read can turn into
   another one. What a store remembers of a segment describes the bytes it read, and a segment that does not start with
@@ -235,8 +235,34 @@ others.
 The snapshot carries the list and the count (`SNAPSHOT_FORMAT` 11), so a store opened from one reports what a full
 replay does. The folder format stays 4. Reporting only: the merged notebook does not change.
 
+## Edits in files that come late (M12-11)
+
+A sync client can bring a later segment before an earlier one. `seen` names the highest seq that was read, so an edit
+in the gap below it counted as known, and what was deleted or overwritten without having read it was lost without a
+report. Now the operation also names the gap (`missing`, next to `seen`, only while there is one). An operation in it is
+unknown to the writer, everything else up to `seen` is known: a file that never comes makes nothing after it unknown.
+
+- **The newest write of a device does not stand for an unread one before it.** Every range that any operation names
+  cuts the operations of that device into parts, and the tracker keeps the newest write of each part. Without gaps there
+  is one part, and nothing more is kept or looked up. Each device still counts once per conflict, with its newest lost
+  edit.
+- **A replay finds what was applied before the gap was known.** That is the case when a store that has read the late
+  operations gets an operation that names them as missing: it replays once for each such range (the device that lacked
+  them replays anyway when they come). Opening without a snapshot learns of the gaps as it reads the segments, and reads
+  the logs twice only if a gap shows in a later segment than a device's first, after the operations in it were applied.
+- **At most 16 ranges per device** are named (`MAX_MISSING`). A gap is a late file, of 4 MB if it is full, so more are
+  rare. Beyond that the oldest gaps become one range from the first to the last of them. What was read between them
+  then counts as unread: a delete or an overwrite of it is reported although nothing was lost, never the other way
+  round.
+- **Formats.** An older version ignores the field and reports as before, it loses nothing: the folder format stays 4.
+  Snapshots hold what writers had read and the writes of each part: `SNAPSHOT_FORMAT` 15.
+
 ## Tests
 
+- Late files: `oxnote-store/tests/late_files.rs` (delete, title and replaced text over an edit that came late, a gap
+  that stays, more gaps than are named, a store that learns of a gap from others). The random histories of
+  `lost_edits.rs` leave files out of a delivery, and their oracle keeps every write; `oxnote-editor/tests/m12_mixed.rs`
+  runs everything of M12 on two to four machines at random (`MIXED_SECS` for a long run).
 - One store test per naming style with ops only in the copy: they appear exactly once.
 - Clash: two op sets with equal (device, seq), read in both orders and through a snapshot: equal state, one problem.
 - Clone: copy the installation's files, write on both sides, sync both ways: the second to notice changes its id before

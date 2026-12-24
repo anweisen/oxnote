@@ -300,6 +300,31 @@ impl Op {
   }
 }
 
+/// Inclusive ranges of sequence numbers for each device.
+pub type Missing = BTreeMap<Uuid, Vec<(u64, u64)>>;
+
+/// Ranges of one device that an operation names in [`Envelope::missing`]. A gap is a file that is late, so there are few.
+pub const MAX_MISSING: usize = 16;
+
+/// What a device had read of the others: [`Envelope::seen`] and [`Envelope::missing`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Frontier {
+  pub(crate) seen: BTreeMap<Uuid, u64>,
+  #[serde(default, skip_serializing_if = "Missing::is_empty")]
+  pub(crate) missing: Missing,
+}
+
+impl Frontier {
+  pub(crate) fn new(seen: Option<BTreeMap<Uuid, u64>>, missing: Missing) -> Option<Self> {
+    seen.map(|seen| Self { seen, missing })
+  }
+
+  pub(crate) fn has(&self, key: OrderKey) -> bool {
+    let missing = || self.missing.get(&key.device).into_iter().flatten();
+    self.seen.get(&key.device).is_some_and(|s| *s >= key.seq) && !missing().any(|(a, b)| (*a..=*b).contains(&key.seq))
+  }
+}
+
 /// One line of a log segment.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -311,6 +336,10 @@ pub struct Envelope {
   /// changed since the last one this device wrote.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub seen: Option<BTreeMap<Uuid, u64>>,
+  /// With `seen`: what the writer had not read of the operations below that seq, as inclusive ranges. At most
+  /// [`MAX_MISSING`] for each device, the oldest in one range that also names what was read between them.
+  #[serde(default, skip_serializing_if = "Missing::is_empty")]
+  pub missing: Missing,
   /// The id of the text that `op` writes as a whole, see [`Op::writes_text`].
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub text: Option<TextId>,
@@ -456,6 +485,7 @@ mod tests {
     assert_eq!(serde_json::from_value::<Op>(v).unwrap(), clear);
 
     let env = Envelope {
+      missing: Missing::new(),
       text: None,
       seq: 12,
       clock: 40,

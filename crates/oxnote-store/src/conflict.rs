@@ -25,7 +25,7 @@ use oxnote_core::{BlockId, PageId};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
-use crate::op::{Op, OrderKey, Patch};
+use crate::op::{Frontier, Op, OrderKey, Patch};
 use crate::state::{MetaState, State};
 use crate::status::{Conflict, ConflictKind};
 use crate::text::{TextId, TextRef};
@@ -90,16 +90,62 @@ impl From<ShortKey> for OrderKey {
   }
 }
 
-/// The newest write of each device, sorted by device.
+/// Every range that some operation names as not read ([`crate::Envelope::missing`]), cut where another one begins or
+/// ends: whoever has read an operation in one of these parts has read all of the part that is not newer. Without gaps
+/// that holds for all operations of a device, and its newest write to an item stands for those before it. With them,
+/// the newest write in each part has to be kept too.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Gaps(BTreeMap<Uuid, BTreeMap<u64, u64>>);
+
+impl Gaps {
+  /// The part that has `key`, by where it begins.
+  fn part(&self, key: OrderKey) -> Option<u64> {
+    let (start, end) = self.0.get(&key.device)?.range(..=key.seq).next_back()?;
+    (key.seq <= *end).then_some(*start)
+  }
+
+  /// Whether the newer of two writes of one device stands for both.
+  fn together(&self, a: OrderKey, b: OrderKey) -> bool {
+    self.0.is_empty() || self.part(a) == self.part(b)
+  }
+
+  /// Whether that makes other parts.
+  fn add(&mut self, device: Uuid, ranges: &[(u64, u64)]) -> bool {
+    let parts = self.0.entry(device).or_default();
+    let mut new = false;
+    for &(start, end) in ranges.iter().filter(|(start, end)| start <= end) {
+      let after = end.saturating_add(1);
+      for at in [start, after] {
+        let cut = parts.range_mut(..at).next_back().filter(|(_, to)| **to >= at);
+        if let Some(to) = cut.map(|(_, to)| std::mem::replace(to, at - 1)) {
+          parts.insert(at, to);
+          new = true;
+        }
+      }
+      let mut free = start;
+      let inside: Vec<(u64, u64)> = parts.range(start..=end).map(|(a, b)| (*a, *b)).collect();
+      for (a, b) in inside.into_iter().chain([(after, end)]) {
+        if free < a {
+          parts.insert(free, a - 1);
+          new = true;
+        }
+        free = b.saturating_add(1);
+      }
+    }
+    new
+  }
+}
+
+/// The newest write of each device, sorted by device, and the newest in each part of its [`Gaps`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Vec<ShortKey>", into = "Vec<ShortKey>")]
 struct Writers(Vec<OrderKey>);
 
 impl From<Vec<ShortKey>> for Writers {
   fn from(keys: Vec<ShortKey>) -> Self {
-    let mut out = Self::default();
-    keys.into_iter().for_each(|k| out.note(k.into()));
-    out
+    let mut keys: Vec<OrderKey> = keys.into_iter().map(Into::into).collect();
+    keys.sort_unstable_by_key(|k| (k.device, *k));
+    Self(keys)
   }
 }
 
@@ -123,19 +169,33 @@ impl Writers {
     self.0.iter().max().copied()
   }
 
-  fn note(&mut self, key: OrderKey) {
-    match self.0.binary_search_by_key(&key.device, |k| k.device) {
-      Ok(i) => {
-        if let Some(k) = self.0.get_mut(i) {
-          *k = key.max(*k);
-        }
+  /// The newest of each device, sorted by device.
+  fn newest(&self) -> Vec<OrderKey> {
+    let mut out: Vec<OrderKey> = Vec::with_capacity(self.0.len());
+    for k in &self.0 {
+      match out.last_mut() {
+        Some(last) if last.device == k.device => *last = *k.max(last),
+        _ => out.push(*k),
       }
-      Err(i) => self.0.insert(i, key),
     }
+    out
   }
 
-  fn note_all(&mut self, other: &Self) {
-    other.0.iter().for_each(|k| self.note(*k));
+  fn note(&mut self, key: OrderKey, gaps: &Gaps) {
+    let mut at = self.0.partition_point(|k| k.device < key.device);
+    let of_device = self.0.iter_mut().skip(at).take_while(|k| k.device == key.device);
+    for k in of_device {
+      if gaps.together(*k, key) {
+        *k = key.max(*k);
+        return;
+      }
+      at += 1;
+    }
+    self.0.insert(at, key);
+  }
+
+  fn note_all(&mut self, other: &Self, gaps: &Gaps) {
+    other.0.iter().for_each(|k| self.note(*k, gaps));
   }
 
   fn filtered(&self, keep: impl Fn(OrderKey) -> bool) -> Self {
@@ -245,22 +305,34 @@ impl<K: Copy + Eq + Hash> WriterMap<K> {
     }
   }
 
-  fn note(&mut self, k: K, key: OrderKey) {
+  fn note(&mut self, k: K, key: OrderKey, gaps: &Gaps) {
     if !self.more.is_empty()
       && let Some(writers) = self.more.get_mut(&k)
     {
-      return writers.note(key);
+      return writers.note(key, gaps);
     }
     let one = self.one.entry(k).or_insert(key);
-    if one.device == key.device {
+    if one.device == key.device && gaps.together(*one, key) {
       *one = key.max(*one);
       return;
     }
     let mut writers = Writers::default();
-    writers.note(*one);
-    writers.note(key);
+    writers.note(*one, gaps);
+    writers.note(key, gaps);
     self.one.remove(&k);
     self.more.insert(k, writers);
+  }
+
+  /// One of those that were saved, which may be several of a device.
+  fn load(&mut self, k: K, key: OrderKey) {
+    if let Some(writers) = self.more.get_mut(&k) {
+      writers.0.push(key);
+      writers.0.sort_unstable_by_key(|k| (k.device, *k));
+    } else if let Some(one) = self.one.remove(&k) {
+      self.more.insert(k, vec![one.into(), key.into()].into());
+    } else {
+      self.one.insert(k, key);
+    }
   }
 
   fn remove(&mut self, k: K) -> Writers {
@@ -273,7 +345,11 @@ impl<K: Copy + Eq + Hash> WriterMap<K> {
   fn put(&mut self, k: K, writers: Writers) {
     self.one.remove(&k);
     self.more.remove(&k);
-    writers.all().iter().for_each(|w| self.note(k, *w));
+    match writers.all() {
+      [] => {}
+      [one] => _ = self.one.insert(k, *one),
+      _ => _ = self.more.insert(k, writers),
+    }
   }
 
   fn iter(&self) -> impl Iterator<Item = (K, OrderKey)> {
@@ -319,15 +395,15 @@ impl SharedWrites {
     self.part(page).map_or(&[], |p| p.blocks.get(page))
   }
 
-  fn note_item(&mut self, id: Uuid, key: OrderKey) {
+  fn note_item(&mut self, id: Uuid, key: OrderKey, gaps: &Gaps) {
     if let Some(p) = self.part_mut(id) {
-      p.items.note(id, key);
+      p.items.note(id, key, gaps);
     }
   }
 
-  fn note_block(&mut self, page: Uuid, key: OrderKey) {
+  fn note_block(&mut self, page: Uuid, key: OrderKey, gaps: &Gaps) {
     if let Some(p) = self.part_mut(page) {
-      p.blocks.note(page, key);
+      p.blocks.note(page, key, gaps);
     }
   }
 
@@ -559,8 +635,8 @@ impl AllLost {
   }
 }
 
-/// Per device, the `seen` maps it wrote, by the seq of the op that carried them.
-type Seen = BTreeMap<Uuid, BTreeMap<u64, BTreeMap<Uuid, u64>>>;
+/// Per device, what it had read each time it wrote that down, by the seq of the op that carried it.
+type Seen = BTreeMap<Uuid, BTreeMap<u64, Frontier>>;
 
 /// Saved in the snapshot, so that a notebook opened from one reports what a full replay does.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -568,6 +644,8 @@ type Seen = BTreeMap<Uuid, BTreeMap<u64, BTreeMap<Uuid, u64>>>;
 pub(crate) struct ConflictTracker {
   notebook: Uuid,
   seen: Seen,
+  /// Of all in `seen`, and of those that are still to be applied.
+  gaps: Gaps,
   writes: SharedWrites,
   fields: IdMap<Uuid, Fields>,
   deletes: IdMap<Uuid, Deleted>,
@@ -724,17 +802,20 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
       rebuild: true,
       ..Self::default()
     };
+    for (device, ranges) in out.seen.values().flat_map(BTreeMap::values).flat_map(|s| &s.missing) {
+      out.gaps.add(*device, ranges);
+    }
     for (id, key) in saved.writes {
-      out.writes.note_item(id, load(key)?);
+      out.writes.note_item(id, load(key)?, &out.gaps);
     }
     for (id, field, key) in saved.fields {
       out.fields.entry(id).or_default().set(field, load(key)?);
     }
     for (id, key) in saved.page_writes {
-      out.writes.note_block(id, load(key)?);
+      out.writes.note_block(id, load(key)?, &out.gaps);
     }
     for (id, key) in saved.gone {
-      out.gone.entry(id).or_default().note(load(key)?);
+      out.gone.entry(id).or_default().note(load(key)?, &out.gaps);
     }
     for h in saved.held {
       let held = Held {
@@ -820,7 +901,7 @@ impl From<SavedPage<'_>> for PageConflicts {
     let mut out = Self::default();
     out.writes.one.reserve(saved.writes.len());
     for (block, key) in saved.writes {
-      out.writes.note(block, key.into());
+      out.writes.load(block, key.into());
     }
     let changes = saved.changes.into_iter();
     out.changes = changes.map(|(b, c)| (b, Box::new(c.into_owned()))).collect();
@@ -852,11 +933,11 @@ impl PageConflicts {
   }
 
   /// All writes to `block`, removed with what else is kept for it.
-  fn take(&mut self, block: BlockId) -> (Writers, Option<Box<BlockChanges>>) {
+  fn take(&mut self, block: BlockId, gaps: &Gaps) -> (Writers, Option<Box<BlockChanges>>) {
     let mut writes = self.writes.remove(block);
     let changes = self.changes.remove(&block);
     if let Some(changes) = &changes {
-      writes.note_all(&changes.typed);
+      writes.note_all(&changes.typed, gaps);
     }
     (writes, changes)
   }
@@ -892,10 +973,11 @@ impl ConflictTracker {
     KEPT
   }
 
-  /// Forget everything (before a full replay).
+  /// Forget everything but the gaps (before a full replay): knowing more of them than are left changes no report.
   pub(crate) fn reset(&mut self) {
     *self = Self {
       rebuild: true,
+      gaps: std::mem::take(&mut self.gaps),
       ..Self::new(self.notebook)
     };
   }
@@ -1046,13 +1128,19 @@ impl ConflictTracker {
     }
   }
 
-  /// The `seen` map `device` wrote last (with the highest seq).
-  pub(crate) fn last_seen_of(&self, device: Uuid) -> Option<&BTreeMap<Uuid, u64>> {
+  /// Some operation was written without having read `ranges` of `device`. True if writes in them have to be kept that
+  /// were not until now.
+  pub(crate) fn note_gaps(&mut self, device: Uuid, ranges: &[(u64, u64)]) -> bool {
+    self.gaps.add(device, ranges)
+  }
+
+  /// What `device` had read when it last wrote that down (with the highest seq).
+  pub(crate) fn last_seen_of(&self, device: Uuid) -> Option<&Frontier> {
     self.seen.get(&device)?.values().next_back()
   }
 
   /// What `device` had seen when it wrote its operation `seq`.
-  pub(crate) fn seen_at(&self, device: Uuid, seq: u64) -> Option<&BTreeMap<Uuid, u64>> {
+  pub(crate) fn seen_at(&self, device: Uuid, seq: u64) -> Option<&Frontier> {
     let (_, seen) = self.seen.get(&device)?.range(..=seq).next_back()?;
     Some(seen)
   }
@@ -1064,7 +1152,7 @@ impl ConflictTracker {
   }
 
   /// Remember the `seen` an op carried (also for ops that are skipped).
-  pub(crate) fn note_seen(&mut self, key: OrderKey, seen: Option<&BTreeMap<Uuid, u64>>) {
+  pub(crate) fn note_seen(&mut self, key: OrderKey, seen: Option<&Frontier>) {
     let Some(seen) = seen else { return };
     let of_device = self.seen.entry(key.device).or_default();
     of_device.entry(key.seq).or_insert_with(|| seen.clone());
@@ -1072,7 +1160,7 @@ impl ConflictTracker {
 
   /// Called with each op in total order, before `state` applies it ([`Self::applied`] after that); the pages the op
   /// touches are loaded.
-  pub(crate) fn observe(&mut self, key: OrderKey, seen: Option<&BTreeMap<Uuid, u64>>, op: &Op, state: &mut State) {
+  pub(crate) fn observe(&mut self, key: OrderKey, seen: Option<&Frontier>, op: &Op, state: &mut State) {
     self.note_seen(key, seen);
     let meta = &state.meta;
     let group_of = |id: Uuid| meta.entries.get(&id).map(|e| e.parent);
@@ -1206,14 +1294,14 @@ impl ConflictTracker {
     };
     self.deletes.entry(id.0).or_insert(deleted);
     let Some(page) = page else { return };
-    let (writes, _) = state.conflicts_mut(page).take(id);
+    let (writes, _) = state.conflicts_mut(page).take(id, &self.gaps);
     let mut unknown = writes.filtered(|w| self.is_lost(w, key));
     let held = self.take_held(page, |h| h.block == Some(id) && h.replaced.is_none());
     if !hidden {
       let held = held.iter().map(|h| h.write).filter(|w| self.is_lost(*w, key));
-      held.for_each(|w| unknown.note(w));
-      for w in unknown.all().iter().rev() {
-        self.block_lost(id.0, key, *w);
+      held.for_each(|w| unknown.note(w, &self.gaps));
+      for w in unknown.newest().into_iter().rev() {
+        self.block_lost(id.0, key, w);
       }
       return self.left(page, &writes, state);
     }
@@ -1250,12 +1338,12 @@ impl ConflictTracker {
   /// `key` makes `block` again on another page: what is kept for it goes along, wherever that page is. Out of a page
   /// that is gone it comes without the edits its writer did not know.
   fn move_block(&mut self, key: OrderKey, id: BlockId, old: &Place, page: PageId, state: &mut State) {
-    let (writes, changes) = state.conflicts_mut(old.page).take(id);
+    let (writes, changes) = state.conflicts_mut(old.page).take(id, &self.gaps);
     let hidden = !old.deletes.is_empty();
     let stays = |t: &Self, w| hidden && t.unknown(w, key);
     let left = writes.filtered(|w| stays(self, w));
     if !left.is_empty() {
-      self.gone.entry(old.page.0).or_default().note_all(&left);
+      self.gone.entry(old.page.0).or_default().note_all(&left, &self.gaps);
     }
     self.left(old.page, &writes, state);
     for h in self.take_held(old.page, |h| h.block == Some(id) && h.replaced.is_none()) {
@@ -1266,8 +1354,8 @@ impl ConflictTracker {
     }
     let to = state.conflicts_mut(page);
     for w in writes.filtered(|w| !stays(self, w)).all() {
-      to.writes.note(id, *w);
-      self.writes.note_block(page.0, *w);
+      to.writes.note(id, *w, &self.gaps);
+      self.writes.note_block(page.0, *w, &self.gaps);
     }
     if let Some(changes) = changes {
       to.changes.insert(id, changes);
@@ -1295,8 +1383,8 @@ impl ConflictTracker {
     let held = held.filter(|h| h.typed && h.block == Some(id)).map(|h| h.write);
     let last = held.chain(changes.typed.last()).max();
     if place.knew.is_empty() {
-      changes.typed.note(key);
-      self.writes.note_block(place.page.0, key);
+      changes.typed.note(key, &self.gaps);
+      self.writes.note_block(place.page.0, key, &self.gaps);
       self.touch_place(&place);
     } else {
       self.hold_block(key, id, &place, true);
@@ -1320,7 +1408,7 @@ impl ConflictTracker {
     let typed = std::mem::take(&mut changes.typed);
     let lost = typed.filtered(|w| self.unknown(w, key));
     for w in typed.filtered(|w| !self.unknown(w, key)).all() {
-      of_page.writes.note(id, *w);
+      of_page.writes.note(id, *w, &self.gaps);
     }
     if !lost.is_empty() {
       self.left(place.page, &lost, state);
@@ -1368,7 +1456,7 @@ impl ConflictTracker {
       return false;
     }
     match self.seen.get(&b.device).and_then(|m| m.range(..=b.seq).next_back()) {
-      Some((_, seen)) => seen.get(&a.device).is_none_or(|&s| s < a.seq),
+      Some((_, seen)) => !seen.has(a),
       // certain under Lamport clocks; a higher clock may or may not have seen `a`, so it is not reported
       None => b.clock <= a.clock,
     }
@@ -1497,7 +1585,7 @@ impl ConflictTracker {
     }
     let knew = self.knew(key, &deletes);
     if knew.is_empty() {
-      self.writes.note_item(item, key);
+      self.writes.note_item(item, key, &self.gaps);
     } else {
       let held = Held {
         write: key,
@@ -1527,7 +1615,7 @@ impl ConflictTracker {
     }
     let knew = self.knew(key, &self.deletes_of(Some(item), meta));
     if knew.is_empty() {
-      self.gone.entry(item).or_default().note(key);
+      self.gone.entry(item).or_default().note(key, &self.gaps);
     } else if !knew.contains(&item) {
       let held = Held {
         write: key,
@@ -1560,8 +1648,8 @@ impl ConflictTracker {
     if !place.knew.is_empty() {
       return self.hold_block(key, id, place, false);
     }
-    state.conflicts_mut(place.page).writes.note(id, key);
-    self.writes.note_block(place.page.0, key);
+    state.conflicts_mut(place.page).writes.note(id, key, &self.gaps);
+    self.writes.note_block(place.page.0, key, &self.gaps);
     self.touch_place(place);
   }
 
@@ -1579,10 +1667,11 @@ impl ConflictTracker {
 
   /// Keeps the newest of those that differ in nothing else. For replaced typing it matters which deletes came later.
   fn hold(&mut self, item: Uuid, held: Held) {
-    let last_delete = self.last_delete;
+    let (last_delete, gaps) = (self.last_delete, &self.gaps);
     let all = self.held.entry(item).or_default();
     let same = |h: &&mut Held| {
       h.write.device == held.write.device
+        && gaps.together(h.write, held.write)
         && (h.block, h.typed, h.replaced) == (held.block, held.typed, held.replaced)
         && h.knew == held.knew
         && h.replaced.is_none_or(|by| Some(by.max(h.write)) > last_delete)
@@ -1642,8 +1731,9 @@ impl ConflictTracker {
     }
     let mut left = Writers::default();
     if let Some(p) = state.pages.get(&page) {
-      p.conflicts.writes.iter().for_each(|(_, w)| left.note(w));
-      p.conflicts.changes.values().for_each(|c| left.note_all(&c.typed));
+      p.conflicts.writes.iter().for_each(|(_, w)| left.note(w, &self.gaps));
+      let typed = p.conflicts.changes.values().map(|c| &c.typed);
+      typed.for_each(|t| left.note_all(t, &self.gaps));
     }
     self.writes.put_blocks(page.0, self.unknown_to_delete(page, left));
   }
@@ -1663,7 +1753,7 @@ impl ConflictTracker {
     self.counted.remove(&item);
     let unknown = self.writes.remove_item(item).filtered(|w| self.is_lost(w, key));
     if !unknown.is_empty() {
-      self.gone.entry(item).or_default().note_all(&unknown);
+      self.gone.entry(item).or_default().note_all(&unknown, &self.gaps);
     }
     let deleted = Deleted {
       key,
@@ -1758,13 +1848,17 @@ mod tests {
     let mut t = ConflictTracker::new(Uuid::nil());
     let a = key(1, 1, 1);
     let b = key(5, 2, 3);
-    t.note_seen(key(2, 2, 1), Some(&BTreeMap::new()));
+    t.note_seen(key(2, 2, 1), Some(&Frontier::default()));
     assert!(t.concurrent(b, a));
-    t.note_seen(key(4, 2, 3), Some(&BTreeMap::from([(a.device, 1)])));
+    let read = Frontier {
+      seen: BTreeMap::from([(a.device, 1)]),
+      ..Default::default()
+    };
+    t.note_seen(key(4, 2, 3), Some(&read));
     assert!(!t.concurrent(b, a));
     // a `seen` written after b does not count for b
     assert!(t.concurrent(key(3, 2, 2), a));
-    assert_eq!(t.last_seen_of(b.device), Some(&BTreeMap::from([(a.device, 1)])));
+    assert_eq!(t.last_seen_of(b.device), Some(&read));
   }
 
   /// The list is worked out again only by what can change it: reading it is on the way of input.
@@ -1982,6 +2076,23 @@ mod tests {
       (t, State::default())
     };
     let mut both = [new(LIMIT), new(usize::MAX)];
+    // what some operations have not read, though they have read what came after it
+    let mut gaps: Vec<Vec<(u64, u64)>> = vec![Vec::new(); devices];
+    for (d, gaps) in gaps.iter_mut().enumerate() {
+      if r.one_in(2) {
+        continue;
+      }
+      let mut at = 1;
+      for _ in 0..1 + r.below(3) {
+        let start = at + r.below(6) as u64;
+        at = start + 1 + r.below(4) as u64;
+        gaps.push((start, at - 1));
+      }
+      for (t, _) in &mut both {
+        assert!(t.note_gaps(Uuid::from_u128(d as u128 + 1), gaps));
+        assert!(!t.note_gaps(Uuid::from_u128(d as u128 + 1), gaps));
+      }
+    }
     let mut last = vec![0; devices];
     let mut read = vec![vec![0; devices]; devices];
     let mut texts = Vec::new();
@@ -2005,10 +2116,16 @@ mod tests {
             read[d][o] += r.below(last[o] - read[d][o] + 1);
           }
         }
-        let read = read[d].iter().enumerate().filter(|(_, n)| **n > 0);
-        read
-          .map(|(o, n)| (Uuid::from_u128(o as u128 + 1), *n as u64))
-          .collect::<BTreeMap<_, _>>()
+        let mut frontier = Frontier::default();
+        for (o, n) in read[d].iter().enumerate().filter(|(_, n)| **n > 0) {
+          let (device, n) = (Uuid::from_u128(o as u128 + 1), *n as u64);
+          frontier.seen.insert(device, n);
+          let missing: Vec<_> = gaps[o].iter().filter(|g| g.1 < n && r.one_in(2)).copied().collect();
+          if !missing.is_empty() {
+            frontier.missing.insert(device, missing);
+          }
+        }
+        frontier
       });
       let kind = if step < 3 { [2, 5, 9][step] } else { r.below(40) };
       let (op, text) = random_op(&mut r, kind, of, &mut texts);

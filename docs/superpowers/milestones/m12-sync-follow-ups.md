@@ -299,3 +299,18 @@ delete.
 Verify: a store test with a notebook of one group: A deletes the group, B makes a section in it without knowing that. In
 both orders the notebook shows no section and the status lists one `delete_won` on the group. The random test in
 `oxnote-store/tests/lost_edits.rs` passes without its section that is never deleted (`kept`).
+
+### M12-11 An edit in a file that came late is lost without a report
+
+Status: implemented (2026-12-24, from the final M12 check), review open. An operation names what its writer had not read
+below `seen` (new optional field `missing`), so only edits in such a gap are reported, also if the file never comes; at
+most 16 ranges per device, beyond that too much is reported, never too little. Snapshot format 15, folder format
+unchanged. Rules: spec, "Edits in files that come late".
+
+Problem: `seen` names the highest seq that was read. If a sync client brings a later segment first, a delete, an
+overwrite or a replaced text made in between counted as made with knowledge of the edits in the missing one: they were
+gone on all devices, and all said "in sync". Older than M12.
+
+Verify: `oxnote-store/tests/late_files.rs`; the random histories of `lost_edits.rs` deliver files out of order and
+compare with an oracle that keeps every write; `oxnote-editor/tests/m12_mixed.rs` (28 of 232,675 rounds lost a stroke
+without a report before, now 0 of 229,127).

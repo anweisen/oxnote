@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use oxnote_core::ContentHash;
 
-use crate::op::Envelope;
+use crate::op::{Envelope, Missing};
 
 /// Segment number of a file in a device's log folder. Sync clients keep the eight digits and the extension when they
 /// put a second version beside a segment (`00000003 (1).jsonl`, `00000003-LAPTOP.jsonl`), so any such name is one to
@@ -56,6 +56,7 @@ pub struct SkippedOp {
   pub clock: u64,
   pub time: i64,
   pub seen: Option<BTreeMap<Uuid, u64>>,
+  pub missing: Missing,
   pub line: usize,
   pub error: String,
   /// Hash of the line as JSON with sorted keys and no white space.
@@ -91,6 +92,8 @@ struct RawEnvelope {
   time: i64,
   #[serde(default)]
   seen: Option<BTreeMap<Uuid, u64>>,
+  #[serde(default)]
+  missing: Missing,
   #[allow(dead_code)]
   op: IgnoredAny,
 }
@@ -121,6 +124,7 @@ pub fn parse_segment(data: &[u8], first_line: usize) -> ParsedSegment {
           clock: raw.clock,
           time: raw.time,
           seen: raw.seen,
+          missing: raw.missing,
           line: line_no,
           error: op_error.to_string(),
           hash: json_hash(line_trimmed),

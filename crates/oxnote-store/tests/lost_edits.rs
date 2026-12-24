@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use oxnote_core::{Block, BlockContent, BlockId, PageId, Point, SectionGroupId, SectionId, TextContent, TextItem};
-use oxnote_store::{Conflict, ConflictKind, MemoryStorage, Op, Store, key_between, parse_segment};
+use oxnote_store::{Conflict, ConflictKind, MemoryStorage, Missing, Op, Store, key_between, parse_segment};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -1126,10 +1126,14 @@ fn chain_of(
   chain
 }
 
+type Group = (Uuid, Option<u64>, Vec<Uuid>);
+
 struct Write {
   /// What it is lost with.
   item: Uuid,
   key: Key,
+  /// Who has read one operation of this part has read all before it in the part.
+  part: Option<u64>,
   /// Deletes its device had read when it wrote to what they hid.
   knew: Vec<Uuid>,
   /// The text it was typed into, while a block has that.
@@ -1139,13 +1143,13 @@ struct Write {
 }
 
 impl Write {
-  fn group(&self) -> (Uuid, Vec<Uuid>) {
-    (self.key.1, self.knew.clone())
+  fn group(&self) -> Group {
+    (self.key.1, self.part, self.knew.clone())
   }
 }
 
-/// The newest edit of a device: it stands for those before it.
-fn newest_of(writes: &[Write], which: impl Fn(&Write) -> bool) -> BTreeMap<(Uuid, Vec<Uuid>), Key> {
+/// The newest edit of a device, and in what somebody had not read: it stands for those before it.
+fn newest_of(writes: &[Write], which: impl Fn(&Write) -> bool) -> BTreeMap<Group, Key> {
   let mut newest = BTreeMap::new();
   for w in writes.iter().filter(|w| which(w)) {
     let k = newest.entry(w.group()).or_insert(w.key);
@@ -1157,8 +1161,9 @@ fn newest_of(writes: &[Write], which: impl Fn(&Write) -> bool) -> BTreeMap<(Uuid
 /// Lost edits worked out from the whole history, keeping every write; of each device the newest.
 fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
   let mut ops = Vec::new();
-  let mut seen: BTreeMap<(Uuid, u64), BTreeMap<Uuid, u64>> = BTreeMap::new();
-  let mut last: BTreeMap<Uuid, BTreeMap<Uuid, u64>> = BTreeMap::new();
+  let mut seen: BTreeMap<(Uuid, u64), (BTreeMap<Uuid, u64>, Missing)> = BTreeMap::new();
+  let mut last: BTreeMap<Uuid, (BTreeMap<Uuid, u64>, Missing)> = BTreeMap::new();
+  let mut gaps = Missing::new();
   for (path, data) in folder.files() {
     let Some(name) = path.strip_prefix("log/") else {
       continue;
@@ -1166,8 +1171,11 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
     let writer = Uuid::parse_str(&name[..36]).unwrap();
     let last = last.entry(writer).or_default();
     for e in parse_segment(data, 1).ops {
-      if let Some(seen) = &e.seen {
-        last.clone_from(seen);
+      if let Some(seen) = e.seen {
+        for (device, ranges) in &e.missing {
+          gaps.entry(*device).or_default().extend(ranges);
+        }
+        *last = (seen, e.missing);
       }
       seen.insert((writer, e.seq), last.clone());
       ops.push(((e.clock, writer, e.seq), e.text, e.op));
@@ -1176,7 +1184,16 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
   ops.sort_by_key(|o| o.0);
   let unknown = |a: Key, b: Key| {
     let (early, late) = (a.min(b), a.max(b));
-    early.1 != late.1 && seen[&(late.1, late.2)].get(&early.1).is_none_or(|s| *s < early.2)
+    let (seen, missing) = &seen[&(late.1, late.2)];
+    let mut missing = missing.get(&early.1).into_iter().flatten();
+    early.1 != late.1
+      && (seen.get(&early.1).is_none_or(|s| *s < early.2) || missing.any(|(a, b)| (*a..=*b).contains(&early.2)))
+  };
+  let part = |key: Key| {
+    let gaps = gaps.get(&key.1)?;
+    let inside = gaps.iter().any(|(a, b)| (*a..=*b).contains(&key.2));
+    let cuts = gaps.iter().flat_map(|(a, b)| [*a, b + 1]).filter(|at| *at <= key.2);
+    inside.then(|| cuts.max()).flatten()
   };
   let mut parent: BTreeMap<Uuid, Option<Uuid>> = BTreeMap::new();
   let mut deletes: BTreeMap<Uuid, Key> = BTreeMap::new();
@@ -1220,6 +1237,7 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
     let mut write = Write {
       item,
       key,
+      part: part(key),
       knew: knew(&chain),
       typed: None,
       replaced: None,
@@ -1301,9 +1319,10 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
     .collect()
 }
 
-/// One history of three devices; how many deletes and replaced texts took an edit.
-fn random_history(seed: u64) -> [usize; 2] {
-  let mut total = [0, 0];
+/// One history of three devices; how many deletes and replaced texts took an edit, and how many operations name what
+/// they have not read.
+fn random_history(seed: u64) -> [usize; 3] {
+  let mut total = [0, 0, 0];
   let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
   let (mut all, _) = devices(3);
   all.iter_mut().for_each(|s| s.set_segment_limit(3000));
@@ -1312,7 +1331,13 @@ fn random_history(seed: u64) -> [usize; 2] {
     match rng.below(10) {
       0 => {
         let from = all[(i + 1 + rng.below(2)) % 3].storage().clone();
-        copy_files(&from, all[i].storage_mut());
+        // some of the files come later
+        let late = if rng.below(2) == 0 { 0 } else { 1 + rng.below(3) };
+        let mut there = MemoryStorage::new();
+        for (path, data) in from.files().iter().filter(|_| rng.below(4) >= late) {
+          there.put(path, data.clone());
+        }
+        copy_files(&there, all[i].storage_mut());
         all[i].refresh().unwrap();
       }
       1 if rng.below(3) == 0 => {
@@ -1342,6 +1367,9 @@ fn random_history(seed: u64) -> [usize; 2] {
     total[usize::from(text)] += 1;
     got.insert((text, c.item, key(c.winner), key(c.loser)));
   }
+  let logs = all[0].storage().files().iter().filter(|(p, _)| p.starts_with("log/"));
+  let ops = logs.flat_map(|(_, data)| parse_segment(data, 1).ops);
+  total[2] = ops.filter(|e| !e.missing.is_empty()).count();
   let want = lost_edits(all[0].storage());
   assert_eq!(got, want, "seed {seed}");
   total
@@ -1353,14 +1381,14 @@ fn random_histories_report_what_was_lost() {
   let rounds = std::env::var("OXNOTE_LOST_EDITS").map_or(150, |n| n.parse().unwrap());
   let next = std::sync::atomic::AtomicU64::new(0);
   let run = || {
-    let mut total = [0, 0];
+    let mut total = [0; 3];
     loop {
       let seed = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
       if seed >= rounds {
         return total;
       }
-      let [deletes, texts] = random_history(seed);
-      total = [total[0] + deletes, total[1] + texts];
+      let found = random_history(seed);
+      total.iter_mut().zip(found).for_each(|(t, n)| *t += n);
     }
   };
   let totals = std::thread::scope(|s| {
@@ -1368,5 +1396,6 @@ fn random_histories_report_what_was_lost() {
     threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
   });
   let sum = |i: usize| totals.iter().map(|t| t[i]).sum::<usize>();
-  assert!(sum(0) > 300 && sum(1) > 30, "{} {}", sum(0), sum(1));
+  let sums = [sum(0), sum(1), sum(2)];
+  assert!(sums[0] > 300 && sums[1] > 30 && sums[2] > 50, "{sums:?}");
 }

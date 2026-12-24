@@ -87,6 +87,10 @@ One JSON object per line:
   refresh that brought ops, and `{}` on a device's first batch); absent otherwise and in logs written before M6. The
   `seen` for an op is the latest one its device wrote at or before its seq. Readers that do not know it ignore it, so
   the format stays 1. It is only used for the conflict report below, never for ordering or merging.
+- `missing` (optional, only with `seen`, M12-11): `{"<device>": [[first, last], ...], ...}`, what the writer had not
+  read below the seq that `seen` names, because a file came late. At most 16 ranges for each device; if there are more,
+  the oldest are one range that also covers what was read between them. Rules:
+  `2026-12-22-m12-sync-follow-ups-design.md`, "Edits in files that come late".
 - Total order of all ops: (`clock`, `device`, `seq`, content hash). The hash (SHA-256 of the line as the reader would
   write it: field order, white space and unknown fields do not count) matters only for different ops with one key and is
   computed only for those. Every device replays all ops it has in this order, so equal op
@@ -103,7 +107,8 @@ One JSON object per line:
   the device (M12).
 - Conflict report (M6, `crates/oxnote-store/src/conflict.rs`, shown by `Store::sync_status`): during replay, before
   an op applies, the store checks it against the last writer of what it touches. Op B did not know an earlier op A
-  of another device if B's `seen` has no entry for A's device or one below A's seq; without any `seen` for B, only if
+  of another device if B's `seen` has no entry for A's device or one below A's seq, or its `missing` has A's seq; without
+  any `seen` for B, only if
   `B.clock <= A.clock` (otherwise unknown, not reported). Kinds: `overwritten` (an `update_*`, `set_notebook` or
   `set_page_background` field, named as in the op JSON, whose value came from a concurrent op; one per field;
   bookkeeping timestamps such as `update_page.modified_ms` and creates are not tracked),
@@ -300,8 +305,9 @@ Conflict rules, all following from replay order:
   their marks (M19-8), 9 for text documents with marks in the text (M12-7), 10 for
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
-  places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6) and 15 for strokes that moved to
-  another block (M18-5). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
+  places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6), 15 for strokes that moved to
+  another block (M18-5) and for what a writer had not read (M12-11). Format 4 snapshots rebuild from logs. The cache
+  directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
   the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

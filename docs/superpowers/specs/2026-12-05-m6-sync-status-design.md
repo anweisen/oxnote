@@ -57,7 +57,8 @@ Gaps:
   cost is one small map per refresh, not per op. Format stays 1: readers ignore unknown envelope fields, and older
   logs without `seen` fall back to the Lamport rule below.
 - **Concurrent:** op B did not know op A (A from another device) if the latest `seen` B's device wrote at or before
-  B's seq has no entry for A's device or one below A's seq. Without any `seen` for B: concurrent only if
+  B's seq has no entry for A's device or one below A's seq, or names A's seq as missing (M12-11). Without any `seen` for
+  B: concurrent only if
   `B.clock <= A.clock` (certain under Lamport); otherwise unknown and not reported.
 - **A conflict** is recorded during replay when an op from one device meets the effect of a concurrent op from
   another device:
