@@ -57,7 +57,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       document.getElementById("status").textContent = "";
     }, folder);
     await page.click("label:has(#pick-folder)");
-    await page.waitForFunction(() => /pages|read-only/.test(document.getElementById("status").textContent));
+    await page.waitForFunction(() =>
+      /pages|read-only|trying again$/.test(document.getElementById("status").textContent),
+    );
     await page.waitForFunction(() => !window.oxnote.viewer().opening());
   }
 
@@ -263,6 +265,15 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     return text(page);
   };
 
+  // makes the copy in `folder` a notebook of its own
+  const otherNotebook = (page, folder) =>
+    page.evaluate(async (folder) => {
+      const file = await (await window.__dir([folder])).getFileHandle("oxnote.json");
+      const header = await (await file.getFile()).text();
+      const id = "11111111-1111-4111-8111-111111111111";
+      await window.__put(`${folder}/oxnote.json`, header.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/, id));
+    }, folder);
+
   // folders cannot be listed in this page until __mend()
   const breakFolders = (page) =>
     page.evaluate(() => {
@@ -312,6 +323,28 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     until(page, async (name) => (await navigator.locks.query()).pending.some((l) => l.name === name), name);
   const isFree = (page, name) =>
     until(page, async (name) => !(await navigator.locks.query()).held.some((l) => l.name === name), name);
+
+  // a tab that waits for one notebook and opens another
+  const waitsNoMore = () =>
+    withContext(async (context) => {
+      const first = await tab(context);
+      await seed(first, "one");
+      await seed(first, "two");
+      await otherNotebook(first, "two");
+      await pick(first);
+      const { notebook, device } = await writer(first);
+      const second = await tab(context);
+      await pick(second);
+      await waitsFor(second, `oxnote ${notebook} ${device}`);
+      await pick(second, "two");
+      check((await stroke(second, 0.5)) > 0, "a tab that waited for one notebook writes another one");
+      await save(second);
+      await first.close();
+      const third = await tab(context);
+      await pick(third);
+      await third.waitForFunction(() => !JSON.parse(window.oxnote.viewer().writer()).read_only);
+      check((await stroke(third, 0.5)) > 0, "and leaves the first one to others");
+    });
 
   // the second tab reads the log before the first one saves and the stored id after it
   const openDuringSave = () =>
@@ -551,8 +584,19 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const { device } = await writer(page);
       await takeAway(page, kind, device);
       await pick(page);
-      check((await stroke(page, 0.5)) === 0, `${kind}: a notebook opened without this device's log takes no stroke`);
+      const said = await text(page);
+      check(/, trying again$/.test(said), `${kind}: a notebook opened without this device's log says so: ${said}`);
+      check((await stroke(page, 0.5)) === 0, "and takes no stroke");
       check(await staysPaused(page), "nor after new tries that fail");
+      // one that fails before it looks at the folder is not the last one either
+      await page.evaluate(() => {
+        const viewer = window.oxnote.viewer();
+        viewer.text_blur = () => {
+          delete viewer.text_blur;
+          throw new Error("no luck");
+        };
+      });
+      await page.waitForFunction(() => !Object.hasOwn(window.oxnote.viewer(), "text_blur"));
       await page.evaluate(() => window.__back());
       await page.waitForFunction(() => !window.oxnote.viewer().paused());
       check((await ops(page)) === start + drawn, "it does once the log can be read");
@@ -574,8 +618,17 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await breakFolders(second);
       await first.close();
       await status(second, "no other tab writes.*trying again");
-      const said = await pressSave(second);
-      check(/no other tab writes.*the drive is away/.test(said), `after a failed take-over too: ${said}`);
+      // new tries say the same with "trying again" behind it, maybe right before or after
+      await second.evaluate(() => {
+        window.__said = [];
+        const line = document.getElementById("status");
+        new MutationObserver(() => window.__said.push(line.textContent)).observe(line, { childList: true });
+      });
+      await second.keyboard.press("Control+s");
+      await second.waitForFunction(() =>
+        window.__said.some((s) => /no other tab writes.*the drive is away\)$/.test(s)),
+      );
+      check(true, "after a failed take-over too");
       const third = await tab(context);
       // a try of the second one may have the lock at that moment
       await pick(third);
@@ -742,12 +795,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const other = await tab(context);
       await seed(other, "one");
       await seed(other, "two");
-      const id = "11111111-1111-4111-8111-111111111111";
-      await other.evaluate(async (id) => {
-        const file = await (await window.__dir(["two"])).getFileHandle("oxnote.json");
-        const header = await (await file.getFile()).text();
-        await window.__put("two/oxnote.json", header.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/, id));
-      }, id);
+      await otherNotebook(other, "two");
       await pick(other, "two");
       const page = await tab(context);
       await pick(page, "one");
@@ -840,6 +888,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     workOfASave,
     followDuringOpen,
     lockUntilSaved,
+    waitsNoMore,
     closeDuringSave,
     saveAfterAFailure,
   ].filter((run) => !process.env.CHECK || new RegExp(process.env.CHECK).test(`${run.name}${run}`));

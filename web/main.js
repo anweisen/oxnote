@@ -548,9 +548,10 @@ let turn = null;
 // asks for that lock while this tab can be seen: a hidden one, which the browser may freeze, never takes the notebook
 // from a tab somebody looks at
 function awaitTurn() {
-  if (!["reading", "waiting", "failed"].includes(right.state)) return;
+  // whatever this tab does now, it no longer waits for the notebook it did
   turn?.abort();
   turn = null;
+  if (!["reading", "waiting", "failed"].includes(right.state)) return;
   if (right.state === "waiting") setRight("reading");
   const writer = navigator.locks && writerNow();
   if (!writer || document.hidden || openLocks.has(lockName(writer.notebook, writer.device))) return;
@@ -561,7 +562,7 @@ function awaitTurn() {
 
 async function takeTurn(name, signal, opened) {
   if (!(await takeLock(name, { ifAvailable: true }))) {
-    if (signal.aborted) return;
+    if (signal.aborted || opened !== opens) return;
     setRight("waiting");
     if (!(await takeLock(name, { signal }))) return;
   }
@@ -658,6 +659,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     if (dir) storeInstallation(viewer.installation());
     folder = dir;
     opens++;
+    pause = firstPause;
     rightFromStore();
     assetFiles = lazy;
     logFiles = logs;
@@ -672,8 +674,9 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     const pages = rows.filter((r) => r.page !== null).length;
     const ms = Math.round(performance.now() - t0);
     status(`${pages} pages, ${viewer.warnings()} warnings, opened in ${ms} ms | ${viewer.backend()}`);
-    // another tab writes this notebook
+    // another tab writes this notebook, or its log cannot be read
     if (right.state === "reading") status(pauseReason());
+    if (right.state === "paused") status(`${pauseReason()}, trying again`);
     selected = pages > 0 ? 0 : -1;
     if (selected >= 0) select(0);
   } catch (e) {
@@ -1147,6 +1150,8 @@ function save(pressed = true) {
       await writeBack(notebook, pressed);
     } catch (e) {
       status(`saving failed: ${messageOf(e)}`);
+      // it may have failed before it came to a new try
+      if (right.state === "paused" && notebook === opens) setRight("paused", right.reason);
     } finally {
       running = null;
       if (notebook !== opens) await tendLocks().catch(() => {});
