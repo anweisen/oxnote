@@ -278,9 +278,11 @@ before. Now the two are apart (`Store::set_checks_apart`, set by the desktop aft
 - **The refresh** reads what follows the bytes that were read, and one byte before it. A file that is shorter, or has
   no line end there, was replaced: everything is read again, as before. A file of the same length is not opened.
 - **The check** (`Store::prepare_check`, `CheckJob::run`, `Store::finish_check`) reads and hashes the rest on a
-  background thread, once the file has a version, so after about 3 s without a change. It takes up to about one full
-  segment per look; the next look goes on. It counts only if the file has the same version before and after. If the
-  bytes are others, the next refresh reads the file whole and the store is built from the logs again.
+  background thread, once the file has a version, so after about 3 s without a change. A file that never rests is
+  compared at every fifth look all the same (`CHECK_RESTLESS`): only equal bytes need a version to be remembered, a
+  difference counts at once. It takes up to about one full segment per look, the own log first; the next look goes on.
+  If the bytes are others, or cannot be read, the next refresh reads the file whole, and the store is built from the
+  logs again or says that the file cannot be read. The next look does not wait for a check that a slow share delays.
 - Whatever compares the own log with the installation's record, takes the lock, or follows a failed append reads
   everything first, as before. So do opening, the command line and the tests, which have no second look.
 - **Opening** compares the snapshot with the files and then reads only what follows; it read such a file twice.
@@ -289,10 +291,14 @@ before. Now the two are apart (`Store::set_checks_apart`, set by the desktop aft
 
 Limits, on the desktop:
 
-- Another version **of the same length**, or one that is longer and has a line end at the same place, shows about 3 to 7 s
-  after the file last changed, not at the next look. For as long as a file changes at least every 3 s, not before it
-  rests. Until then edits can be appended to it. Nothing is lost by that: they stay in the file, and if the
-  version was another installation's, the id is given up as after any clash.
+- Another version **of the same length**, or one that is longer and has a line end at the same place, shows about 5 to 7 s
+  after the file last changed, not at the next look. While a file changes at least every 3 s: after at most 5 looks and
+  the one that reads it, about 12 s, plus the time a slow share takes to deliver the file.
+- Until then edits are appended to it. If the version is whole they stay, and if it was another installation's, the id
+  is given up as after any clash. If it is **damaged** (a line that cannot be read), every reader stops there: the edits
+  of these seconds are in the file, but no device shows them, this one neither once it has noticed. Before the check
+  was apart that was the time to the next look.
+- While somebody writes without a pause the last segment is read every 10 s in the background.
 - What such a longer version adds is shown before the check, on top of what was read before.
 - Each pause in writing costs one read of the last segment (up to 4 MB) in the background, also on a network share.
 - After a file that really was replaced, building from the logs still runs on the UI thread, as before.
@@ -338,7 +344,10 @@ Numbers (one machine, local disk, three builds in turns, median of three runs; b
   including the case where the deleting device wrote last; moves in and out of what is deleted, undo, waiting and
   damaged updates. Random histories of three devices are compared with an oracle that keeps every write
   (`OXNOTE_LOST_EDITS` for more rounds); live, fresh, from a snapshot and file by file all give one list.
-- Checks apart (`oxnote-store/tests/replaced.rs`): bytes read after an own edit and a delivery, each kind of
+- Checks apart (`oxnote-store/tests/checks_apart.rs`): the own log is damaged or replaced while the user writes, however
+  the file is kept from resting; a file that cannot be read; an older version that comes back with its times. In the
+  app (`oxnote-desktop/tests/automation.rs`): changes show while a check takes long, and right after a stroke. In
+  `oxnote-store/tests/replaced.rs`: bytes read after an own edit and a delivery, each kind of
   replacement with and without a version, checks that an edit or another version overtook; half of the random histories
   there and in `m12_mixed.rs` run this way and equal a fresh replay after the check.
 - The kept list (`oxnote-store/src/conflict.rs`): random operations of up to six devices, some with a device id used

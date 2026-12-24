@@ -225,7 +225,14 @@ pub(crate) struct SegmentRead {
   /// at the next look.
   #[serde(skip)]
   suspect: bool,
+  /// Refreshes in a row that left its first `offset` bytes to a [`CheckJob`], since one compared them.
+  #[serde(skip)]
+  restless: u32,
 }
+
+/// Refreshes after which a file that never rests is compared all the same: edits may be going behind bytes at which every
+/// reader stops.
+const CHECK_RESTLESS: u32 = 5;
 
 /// How a log compares with what this installation remembers of it.
 #[derive(Debug, PartialEq, Eq)]
@@ -286,11 +293,14 @@ impl SegmentRead {
     stat.version.is_some() && self.version == stat.version
   }
 
-  /// The file whose first `offset` bytes nobody compared with what was read, once it has a version.
+  /// The file whose first `offset` bytes nobody compared with what was read, once it has a version, or has had none
+  /// for too long: a difference counts also then.
   fn unchecked(&self) -> Option<FileStat> {
-    self
-      .looked
-      .filter(|s| self.offset > 0 && s.version.is_some() && s.version != self.version && !self.suspect)
+    let due = |s: &FileStat| match s.version {
+      Some(_) => s.version != self.version,
+      None => self.restless >= CHECK_RESTLESS,
+    };
+    self.looked.filter(|s| self.offset > 0 && !self.suspect && due(s))
   }
 
   /// The 1-based line a broken segment stops being readable at.
@@ -2795,6 +2805,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if only_new && seg.looked == Some(stat) && stat.version.is_some() {
       return SegmentNews::Nothing;
     }
+    seg.restless = if only_new { seg.restless + 1 } else { 0 };
     if only_new && seg.offset == stat.len {
       let news = match seg.torn || seg.broken.is_some() {
         true => SegmentNews::Read,
@@ -2830,10 +2841,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     seg.offset += taken.len() as u64;
     seg.lines += taken.iter().filter(|&&b| b == b'\n').count();
     seg.hash.update(taken);
-    if !only_new {
-      seg.version = stat.version;
-      seg.suspect = false;
-    }
+    // an older version can come back with its times, and with more behind `offset` than was read since
+    seg.version = stat.version.filter(|_| !only_new);
+    seg.suspect &= only_new;
     seg.looked = Some(stat);
     seg.torn = parsed.torn;
     seg.cut = false;
@@ -3649,7 +3659,7 @@ mod tests {
 }
 
 /// Compares files with what a store read of them before, for a [`Store::refresh`] that did not
-/// ([`Store::set_checks_apart`]). It reads up to about one full segment; the rest is for the next job.
+/// ([`Store::set_checks_apart`]). It reads up to about one full segment, the own log first; the rest is for the next job.
 pub struct CheckJob<S> {
   storage: S,
   files: Vec<Unchecked>,
@@ -3667,31 +3677,34 @@ pub struct Checked(Vec<(Unchecked, bool)>);
 
 impl<S: Storage> CheckJob<S> {
   pub fn run(self) -> Checked {
-    let is = |f: &Unchecked| matches!(self.storage.stat(&f.path), Ok(Some(s)) if s == f.stat);
     let mut read = 0;
     let mut out = Vec::new();
-    for file in self.files {
+    for mut file in self.files {
       if read >= DEFAULT_SEGMENT_LIMIT {
         break;
       }
-      if !is(&file) {
-        continue;
-      }
-      let Ok(Some(data)) = self.storage.read(&file.path) else {
-        continue;
+      let same = match self.storage.read(&file.path) {
+        Ok(Some(data)) => {
+          read += data.len() as u64;
+          data.get(..file.offset as usize).map(PrefixHash::of).as_ref() == Some(&file.hash)
+        }
+        Ok(None) => continue,
+        // the next refresh reads it too, and says why it cannot
+        Err(_) => false,
       };
-      read += data.len() as u64;
-      let same = data.get(..file.offset as usize).map(PrefixHash::of).as_ref() == Some(&file.hash);
-      if is(&file) {
-        out.push((file, same));
+      if !matches!(self.storage.stat(&file.path), Ok(Some(s)) if s == file.stat) {
+        // it had these bytes a moment ago, but which version that was is not known
+        file.stat.version = None;
       }
+      out.push((file, same));
     }
     Checked(out)
   }
 }
 
 impl<S: Storage + Clone, C: Storage> Store<S, C> {
-  /// The work that refreshes left, once the files have not changed for a while; `None` if there is none.
+  /// The work that refreshes left, once the files have not changed for a while or have been changing for too long;
+  /// `None` if there is none.
   pub fn prepare_check(&self) -> Option<CheckJob<S>> {
     let files = self.segments.iter().filter_map(|(path, seg)| {
       Some(Unchecked {
@@ -3701,7 +3714,8 @@ impl<S: Storage + Clone, C: Storage> Store<S, C> {
         hash: seg.hash.clone(),
       })
     });
-    let files: Vec<Unchecked> = files.collect();
+    let mut files: Vec<Unchecked> = files.collect();
+    files.sort_by_key(|f| device_of(&f.path) != Some(self.device));
     (!files.is_empty()).then(|| CheckJob {
       storage: self.storage.clone(),
       files,
@@ -3716,7 +3730,10 @@ impl<S: Storage + Clone, C: Storage> Store<S, C> {
       };
       if !same {
         seg.suspect = true;
-      } else if (seg.offset, &seg.hash) == (file.offset, &file.hash) {
+        continue;
+      }
+      seg.restless = 0;
+      if file.stat.version.is_some() && (seg.offset, &seg.hash) == (file.offset, &file.hash) {
         seg.version = file.stat.version;
       }
     }

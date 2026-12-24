@@ -332,11 +332,12 @@ each lost edit, except one that was, without Web Locks, deleted under the id it 
 ### M12-13 Each look at the folder reads the whole last segment while somebody writes
 
 Status: implemented (2026-12-24, from the final M12 check), review open. A refresh on the UI thread reads only what is
-new; the comparison of the rest runs in the background once the file rests. In the browser a refresh reads only files
+new; the comparison of the rest runs in the background once the file rests, and every fifth look if it never does, so
+that edits do not go behind a damaged line for longer than about 12 s. In the browser a refresh reads only files
 that changed. Rules, limits and numbers: spec, "A refresh reads only what is new".
 
 Problem: since M12 a refresh within 3 s of a change read and hashed the last segment from the start, every 2 s on the
 UI thread: 0.4 ms for a nearly full one on a local disk, up to 4 MB over a network share. Before M12 it asked only for
 the length.
 
-Verify: `oxnote-store/tests/replaced.rs` (`OXNOTE_REPLAY_SECS`), `m12_mixed.rs`.
+Verify: `oxnote-store/tests/checks_apart.rs`, `oxnote-store/tests/replaced.rs` (`OXNOTE_REPLAY_SECS`), `m12_mixed.rs`.
