@@ -192,7 +192,7 @@ fn failed_import_leaves_empty_destination_intact() {
   assert!(!failed.status.success());
   assert!(String::from_utf8_lossy(&failed.stderr).contains("is writing this notebook"));
   assert!(std::fs::read_dir(&dest).unwrap().next().is_none());
-  drop(lock);
+  lock.unlock().unwrap();
   ok(import(&dest));
   std::fs::remove_dir_all(home).unwrap();
 }
@@ -335,7 +335,9 @@ fn insert_pdf_honors_no_cache_and_updates_v4_cache() {
   std::fs::remove_dir_all(&home).unwrap();
 }
 
-/// What the desktop app holds while it has the notebook open for `device` (`oxnote_store::local::WriterLock`).
+/// What the desktop app holds while it has the notebook open for `device` (`oxnote_store::local::WriterLock`). To
+/// let go, `unlock` it: a process that another test starts at that moment shares the open file until it runs its own
+/// program, so closing it here is not enough.
 fn hold_writer_lock(home: &Path, store: &Path, device: &str) -> std::fs::File {
   let dir = snapshot_dir(home, store);
   std::fs::create_dir_all(&dir).unwrap();
@@ -393,7 +395,7 @@ fn insert_pdf_is_refused_while_another_process_writes_as_this_device() {
     .status
     .success()
   );
-  drop(lock);
+  lock.unlock().unwrap();
   ok(insert());
   assert_ne!(log(&store), before);
   std::fs::remove_dir_all(&home).unwrap();
@@ -425,7 +427,7 @@ fn readers_leave_the_cache_alone_while_another_process_writes() {
   ok(oxnote(&home, &[&"status", &store]));
   ok(oxnote(&home, &[&"probe", &store]));
   assert!(file.is_file(), "a reader swept the writer's cache folder");
-  drop(lock);
+  lock.unlock().unwrap();
   ok(oxnote(&home, &[&"info", &store]));
   assert!(!stale.exists(), "without a writer, readers still tidy up");
   std::fs::remove_dir_all(&home).unwrap();
@@ -504,7 +506,7 @@ fn info_warms_a_cold_cache_only_with_the_lock() {
   let lock = hold_writer_lock(&home, &store, &device.to_string());
   let expected = ok(oxnote(&home, &[&"info", &store]));
   assert!(!cache.join("v4").exists());
-  drop(lock);
+  lock.unlock().unwrap();
   assert_eq!(ok(oxnote(&home, &[&"info", &store])), expected);
   let opened = oxnote_store::Store::open_read_only(
     oxnote_store::FsStorage::new(&store),
@@ -534,7 +536,7 @@ fn status_never_takes_the_devices_writer_lock() {
   // the same answer beside a running app, and from a warm cache
   let held = hold_writer_lock(&home, &store, device.trim());
   assert_eq!(ok(oxnote(&home, &[&"status", &store])), cold);
-  drop(held);
+  held.unlock().unwrap();
   ok(oxnote(&home, &[&"info", &store]));
   assert_eq!(ok(oxnote(&home, &[&"status", &store])), cold);
   std::fs::remove_dir_all(&home).unwrap();
