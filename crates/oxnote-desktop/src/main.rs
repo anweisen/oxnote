@@ -378,6 +378,23 @@ fn run_main() {
     std::process::exit(1);
   }
   app::run(opts);
+  #[cfg(target_os = "linux")]
+  end_process();
+}
+
+/// Ends the process without exit handlers. GPUI frees its OpenGL context on a thread of its own, which can still run now;
+/// Mesa's exit handler waits for the same driver threads as that one, and both can wait forever. Everything is saved and
+/// joined by the time the app has quit.
+#[cfg(target_os = "linux")]
+#[cfg_attr(not(gui), allow(dead_code))]
+#[allow(unsafe_code)]
+fn end_process() -> ! {
+  unsafe extern "C" {
+    safe fn _exit(status: std::ffi::c_int) -> !;
+  }
+  use std::io::Write;
+  let _ = std::io::stdout().flush();
+  _exit(0)
 }
 
 #[cfg(not(gui))]
@@ -393,6 +410,43 @@ fn run_main() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  /// Runs itself again as the app that quits, with an exit handler that never comes back.
+  #[test]
+  #[cfg(target_os = "linux")]
+  #[allow(unsafe_code)]
+  fn a_quit_does_not_wait_for_exit_handlers() {
+    use std::time::{Duration, Instant};
+    const CHILD: &str = "OXNOTE_TEST_END_PROCESS";
+    unsafe extern "C" {
+      safe fn atexit(handler: extern "C" fn()) -> std::ffi::c_int;
+    }
+    extern "C" fn stuck() {
+      std::thread::sleep(Duration::from_secs(600));
+    }
+    if std::env::var_os(CHILD).is_some() {
+      assert_eq!(atexit(stuck), 0);
+      end_process();
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "tests::a_quit_does_not_wait_for_exit_handlers"])
+      .env(CHILD, "1")
+      .spawn()
+      .unwrap();
+    let start = Instant::now();
+    let status = loop {
+      if let Some(status) = child.try_wait().unwrap() {
+        break status;
+      }
+      if start.elapsed() > Duration::from_secs(20) {
+        child.kill().unwrap();
+        child.wait().unwrap();
+        panic!("the process did not end");
+      }
+      std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+  }
 
   #[test]
   fn title_ends_with_build() {

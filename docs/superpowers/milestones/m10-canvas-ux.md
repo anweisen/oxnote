@@ -421,3 +421,16 @@ comparing every composed frame with the page at rest.
 
 Tests: `resizing_the_window_renders_no_frame` (GUI), `child_rect` and `surface_size` units, "stays drawn while the
 window is resized" in `web/test/smoke.js`; both end-to-end tests fail on the old code.
+
+### M10-20 The app sometimes never ends after it was closed (Linux)
+
+Status: done (2026-12-24).
+
+Problem: about one in 900 quits of the desktop tests hung, on GitHub and locally: the window was gone and everything saved,
+but the process stayed. GPUI frees its OpenGL context on a thread of its own (`wgpu-atlas-reclaim`), which can still run
+when `main` returns; Mesa's exit handler ends the same driver threads, and both wait for each other.
+
+Expected: the process ends once the app has quit. On Linux it now ends without exit handlers (`end_process` in
+`crates/oxnote-desktop/src/main.rs`).
+
+Verify: `a_quit_does_not_wait_for_exit_handlers`, with an exit handler that never returns.
