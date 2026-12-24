@@ -787,7 +787,7 @@ impl World {
     };
     for s in 0..self.strokes {
       let n = count.get(&s).copied().unwrap_or(0);
-      if n > 1 && !self.touched_strokes.contains(&s) {
+      if n > 1 {
         return Err(format!("stroke {s} is there {n} times"));
       }
       if n >= 1 || self.touched_strokes.contains(&s) {

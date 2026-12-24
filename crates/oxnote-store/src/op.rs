@@ -133,7 +133,13 @@ pub enum Op {
     )]
     content: Option<BlockContent>,
   },
+  /// The block is out of sight from here on, not lost: every operation still applies to it.
   DeleteBlock {
+    id: BlockId,
+  },
+  /// Shows a deleted block again, with all that happened to it meanwhile. Of deletes and restores the one with the
+  /// highest [`Envelope::turn`] counts, in whatever order they come.
+  RestoreBlock {
     id: BlockId,
   },
   /// Strokes whose id is already on the block replace it in place, erased ones come back where they were. New ones go
@@ -160,13 +166,6 @@ pub enum Op {
     from: Vec<BlockId>,
     /// Each stroke once.
     to: Vec<MovedStrokes>,
-  },
-  /// `block`, which is created next, takes over where the strokes of `from` were, erased ones too: undo makes a deleted
-  /// ink block again under another id, and may bring back more of its strokes later.
-  TakeStrokeOrder {
-    page: PageId,
-    block: BlockId,
-    from: BlockId,
   },
   /// A Yrs update of a text block's text (M6): concurrent typing merges per character. See [`crate::text`].
   TextUpdate {
@@ -199,13 +198,21 @@ impl Op {
     }
   }
 
+  /// The block that it deletes or restores.
+  pub(crate) fn turns(&self) -> Option<BlockId> {
+    match self {
+      Op::DeleteBlock { id } | Op::RestoreBlock { id } => Some(*id),
+      _ => None,
+    }
+  }
+
   /// Whether it concerns the blocks of a page and nothing above them.
   pub(crate) fn changes_a_block(&self) -> bool {
     match self {
       Op::CreateBlock { .. }
       | Op::UpdateBlock { .. }
       | Op::DeleteBlock { .. }
-      | Op::TakeStrokeOrder { .. }
+      | Op::RestoreBlock { .. }
       | Op::AddStrokes { .. }
       | Op::MoveStrokes { .. }
       | Op::RemoveStrokes { .. }
@@ -318,7 +325,7 @@ impl Op {
       | Op::DeletePage { .. }
       | Op::DeleteBlock { .. }
       | Op::RemoveStrokes { .. }
-      | Op::TakeStrokeOrder { .. }
+      | Op::RestoreBlock { .. }
       | Op::TextUpdate { .. }
       | Op::AddAsset { .. } => false,
     }
@@ -368,7 +375,27 @@ pub struct Envelope {
   /// The id of the text that `op` writes as a whole, see [`Op::writes_text`].
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub text: Option<TextId>,
+  /// How often the block that `op` deletes or restores was that, with this one: odd is deleted. One more than what the
+  /// writer had read, so what does not know of each other has the same number and is one step.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub turn: Option<u32>,
   pub op: Op,
+}
+
+impl Envelope {
+  pub(crate) fn stamp(&self) -> Stamp {
+    Stamp {
+      text: self.text,
+      turn: self.turn,
+    }
+  }
+}
+
+/// What the store adds to an operation: [`Envelope::text`] and [`Envelope::turn`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Stamp {
+  pub(crate) text: Option<TextId>,
+  pub(crate) turn: Option<u32>,
 }
 
 /// Total order of all operations: Lamport clock, then device, then the device's sequence number. Two installations
@@ -430,7 +457,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    16,
+    18,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -443,10 +470,10 @@ mod tests {
      CreateBlock: page pos block\n\
      UpdateBlock: id position size anchor pos content\n\
      DeleteBlock: id\n\
+     RestoreBlock: id\n\
      AddStrokes: block strokes after revive\n\
      RemoveStrokes: block ids\n\
      MoveStrokes: from to\n\
-     TakeStrokeOrder: page block from\n\
      TextUpdate: text update\n\
      AddAsset: asset\n\
      PutDocument: document",
@@ -512,6 +539,7 @@ mod tests {
     let env = Envelope {
       missing: Missing::new(),
       text: None,
+      turn: None,
       seq: 12,
       clock: 40,
       time: 1_764_845_000_000,
@@ -528,6 +556,15 @@ mod tests {
       ..env
     };
     let line = r#"{"seq":12,"clock":40,"time":1764845000000,"seen":{"00000000-0000-0000-0000-000000000002":7},"op":{"type":"delete_page","id":"00000000-0000-0000-0000-000000000001"}}"#;
+    assert_eq!(serde_json::to_string(&env).unwrap(), line);
+    assert_eq!(serde_json::from_str::<Envelope>(line).unwrap(), env);
+    let env = Envelope {
+      seen: None,
+      turn: Some(2),
+      op: Op::RestoreBlock { id: BlockId(id) },
+      ..env
+    };
+    let line = r#"{"seq":12,"clock":40,"time":1764845000000,"turn":2,"op":{"type":"restore_block","id":"00000000-0000-0000-0000-000000000001"}}"#;
     assert_eq!(serde_json::to_string(&env).unwrap(), line);
     assert_eq!(serde_json::from_str::<Envelope>(line).unwrap(), env);
   }

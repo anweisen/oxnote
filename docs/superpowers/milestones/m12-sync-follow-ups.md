@@ -176,15 +176,15 @@ comparing 40 builds (incl. 4-byte UTF-8 and adjacent same-style runs), and a for
 Status: done (2026-12-24; from the second re-review of M19-2, older than M12). An erased stroke keeps its place in
 its ink block and comes back there, also in a layer that undo made again, and a new stroke is above all that may come
 back; rules and storage: [store design](../specs/2026-12-04-m2-store-design.md) (conflict rules). New op
-`take_stroke_order` (160 bytes for each layer made again), snapshot format 14. Tests, both named `stroke_order.rs`: in
-`oxnote-store` the reproduction and random histories of three devices against a plain list of all strokes (1,500 seeds
-run), in `oxnote-editor` two editors at random with layers deleted and made again (3,000 seeds run); the chaos test of
-`undo_perf` compares the stroke order of every history. Against the version before, at 800 and 20,000 strokes: drawing
-the same; a single erase and its undo and redo 4 to 48 % less at 800, 21 to 90 % at 20,000 (undo 65 to 85 → 10 to 12 µs);
-undoing 200 scattered erases at once 16 → 1.0 ms; undoing a lasso over every third stroke of half the page 434 → 8 ms;
-snapshots 11 to 56 % less to write, 20 to 32 % to load. More: undo beside a neighbour that another device erased 6 → 18 µs
-at 20,000 (it went to the end before, the wrong place); memory 9 % for a page with 2,000 erased strokes beside 20,000,
-16 % with 20,000.
+`take_stroke_order` (160 bytes for each layer made again; gone since M12-14), snapshot format 14. Tests, both named
+`stroke_order.rs`: in `oxnote-store` the reproduction and random histories of three devices against a plain list of all
+strokes (1,500 seeds run), in `oxnote-editor` two editors at random with layers deleted and made again (3,000 seeds
+run); the chaos test of `undo_perf` compares the stroke order of every history. Against the version before, at 800 and
+20,000 strokes: drawing the same; a single erase and its undo and redo 4 to 48 % less at 800, 21 to 90 % at 20,000 (undo
+65 to 85 → 10 to 12 µs); undoing 200 scattered erases at once 16 → 1.0 ms; undoing a lasso over every third stroke of
+half the page 434 → 8 ms; snapshots 11 to 56 % less to write, 20 to 32 % to load. More: undo beside a neighbour that
+another device erased 6 → 18 µs at 20,000 (it went to the end before, the wrong place); memory 9 % for a page with 2,000
+erased strokes beside 20,000, 16 % with 20,000.
 
 Problem: an erased stroke comes back behind the stroke it followed. If another device has erased that one meanwhile, it
 goes to the end of its ink layer instead, on top of strokes that were drawn over it (`apply_stroke_ops` and its callers
@@ -344,19 +344,32 @@ Verify: `oxnote-store/tests/checks_apart.rs`, `oxnote-store/tests/replaced.rs` (
 
 ### M12-14 A layer or page that two devices delete and both bring back is there twice
 
-Status: open (2026-12-24, found in the random tests of M18-5; older than that).
+Status: implemented (2026-12-24; found in the random tests of M18-5, older than that). A deleted block keeps its id and
+its content out of sight, every operation still reaches it there, and undo shows it again (`restore_block`) instead of
+making a copy. So it is there once, with the strokes, moves and typing of all devices. How often a block was deleted and
+restored (`turn` in the log) decides whether it is there, in any order of the files. Rules: store design, "A deleted
+block is hidden". `take_stroke_order` and the kept stroke orders (M12-6) and two limits of M18-5 (an erase or a move
+that names a deleted layer) are gone. What was reported as lost to a delete is not reported any more once the block is
+back. Folder format 6 (folders of format 5 are refused, test notebooks have to be imported again), snapshot format 18.
 
-Problem: undo of a deletion makes the block again under a new id, as a deleted id never comes back. If two devices delete
-the same ink layer, PDF page or picture without knowing of each other and both undo it, the page has it twice, with every
-stroke in both. Nothing is reported.
+Numbers against b3b0097, medians: undo of a layer of 20,000 strokes 56 → 0.2 ms, redo 22 → 0.1 ms, and the undo writes
+0.1 KB to the log instead of all strokes (10 times delete, undo, redo, undo: 349 MB → 5 KB, opening from the logs 2.5 →
+0.12 s); 2,000 blocks: delete 2.4 → 2.3, undo 3.1 → 2.3, redo 1.8 → 1.7 ms. Drawing, erasing and dropping moved ink
+as before.
+
+Limit: PDF documents are replaced as a whole, the later one wins, as before; what is on their pages follows the new
+rule.
+
+Problem: undo of a deletion made the block again under a new id, as a deleted id never came back. If two devices deleted
+the same ink layer, PDF page or picture without knowing of each other and both undid it, the page had it twice, with
+every stroke in both. Nothing was reported.
 
 Expected: it is there once on every device, with the strokes and edits of both, at its place in the order.
 
-Idea from the review of M18-5: an id derived from the deleted one, and a create that only adds what the block never had.
-A first try broke two tests of the stroke order.
-
-Verify: store and editor tests for a layer, a PDF page with ink and a picture, deleted and brought back by two and three
-devices in every order of the logs; the random test `moved_ink.rs` with more than one device that deletes layers.
+Verify: `oxnote-store/tests/restore.rs`, `oxnote-editor/tests/deleted_twice.rs` (layer, PDF page with ink, picture, text
+box; two and three devices, every order of the logs, late files, conflict copies, restarts); random: `moved_ink.rs` and
+`m12_mixed.rs` with every device deleting layers, `stroke_order.rs`, `lost_edits.rs`, `convergence.rs`.
+Times: `--example delete_bench`.
 
 ### M12-15 A text box deleted while it is open takes typing that is lost
 
@@ -365,3 +378,20 @@ an open box, so no way for a user to get there is known).
 
 `Editor::delete_selection` left the box open: it stayed on the page, and whatever was typed after the last pause was
 dropped without a report. Now it writes and closes the box first, and undo brings it back with all of its text.
+
+### M12-16 An installation takes a new device id though nobody else wrote
+
+Status: open (2026-12-25, `clones.rs` seeds 9590 and 205940, each in some runs only; older than M12-14).
+
+No edit is lost. Each needless id stays in what every later operation names as seen.
+
+### M12-17 Findings of a second review of storage and sync
+
+Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of them seen by a user).
+
+- An append on disk leaves the old file version noted, so a replaced file of the right length and that very time would be
+  missed.
+- A revive aimed at a deleted block lifts the deletion of a stroke that lives in another block.
+- A failed undo counts as written if a clone wrote under the same number.
+- A cold open can miss a lost edit that an open store reports (two segments of one device that overlap).
+- A look at the folder that brings nothing costs the editor time that grows with the page and the PDFs of the notebook.

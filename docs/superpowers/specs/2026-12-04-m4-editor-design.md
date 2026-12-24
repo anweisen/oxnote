@@ -102,14 +102,16 @@ reports.
 - Time is an input: `tick(now_ms)` before events and from a timer while `needs_tick()`; no clock inside.
 - Undo steps are lists of changes (`from`/`to` of one block or one stroke). Undo and redo apply the inverse of a
   step item by item and skip an item whose current state is not the step's `to` (changed by another device since);
-  the applied items become the redo (undo) step. A recreated block gets a new id and every step, the selection and
-  the ink-layer map are remapped.
+  the applied items become the redo (undo) step. A deleted block comes back under its id with `restore_block`, as the
+  store has it, so with what other devices did to it meanwhile (M12-14). If another device brought it back already, the
+  undo changes nothing in sight and can be redone. Only a text box that is open while its creation is
+  undone, or that an older copy of the folder no longer has, goes on under a new id, and every step, the selection and
+  the ink-layer map are remapped for the second.
 - Moving strokes uses `add_strokes` with the same ids (replace in place, one op, ids and z-order kept) instead of
   remove + add; undoing an erase puts strokes back with `add_strokes.after` at their old place and `revive: true`
   (removed strokes are tombstoned, so a concurrent move on another device cannot bring an erased stroke back). Removal steps anchor
-  each stroke to its nearest neighbour that stays. Since M12-6 the store knows the place of an erased stroke, also in a
-  layer that undo made again under a new id (`take_stroke_order`), so the anchor only matters for strokes the layer never
-  had.
+  each stroke to its nearest neighbour that stays. Since M12-6 the store knows the place of an erased stroke, so the
+  anchor only matters for strokes the layer never had.
 - Moved ink that a picture, PDF page or text box with a picture above its layer would hide goes above it, like ink drawn
   there (M18-5, `editor/lift.rs`). If that is so for one selected stroke, all of them go, in the order they are drawn
   in: it looks as it did while dragged. Two exceptions. Ink that lay completely below one picture before the drop stays

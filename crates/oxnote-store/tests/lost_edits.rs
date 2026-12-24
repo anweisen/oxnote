@@ -472,7 +472,7 @@ fn an_edit_after_the_delete_was_read_does_not_hide_the_one_before() {
   }
 }
 
-/// A deleted id never comes back: undo makes the item again under another one. A page made again takes blocks along that
+/// A deleted page or section never comes back: undo makes it again under another id. A page made again takes blocks along that
 /// were not deleted themselves.
 #[test]
 fn undoing_a_delete_does_not_hide_the_edit_it_dropped() {
@@ -1048,7 +1048,7 @@ impl Rng {
   }
 }
 
-fn random_op(rng: &mut Rng, store: &mut Replica) -> Option<Op> {
+fn random_op(rng: &mut Rng, store: &mut Replica, gone: &mut Vec<BlockId>) -> Option<Op> {
   let meta = store.meta();
   let mut groups = Vec::new();
   let mut sections = Vec::new();
@@ -1077,7 +1077,7 @@ fn random_op(rng: &mut Rng, store: &mut Replica) -> Option<Op> {
   let entries: Vec<_> = groups.iter().chain(&sections).copied().collect();
   let parent = rng.pick(&any_group)?;
   let name = format!("n{}", rng.below(1000));
-  Some(match rng.below(26) {
+  Some(match rng.below(28) {
     0 if groups.len() < 5 => Op::CreateGroup {
       id: SectionGroupId(rng.id()),
       parent,
@@ -1121,9 +1121,17 @@ fn random_op(rng: &mut Rng, store: &mut Replica) -> Option<Op> {
     }
     15 | 16 => move_block(rng.pick(&blocks)?.0, rng.below(100) as f32),
     17 | 18 => draw(rng.pick(&blocks)?.0),
-    19 => Op::DeleteBlock {
-      id: rng.pick(&blocks)?.0,
-    },
+    19 => {
+      let id = rng.pick(&blocks)?.0;
+      gone.push(id);
+      Op::DeleteBlock { id }
+    }
+    // also one that is there: another device was faster
+    26 | 27 => {
+      let id = rng.pick(gone)?;
+      let known = store.meta().deleted.contains(&id.0) || store.block(id).unwrap().is_some();
+      known.then_some(Op::RestoreBlock { id })?
+    }
     20 => Op::UpdateBlock {
       id: rng.pick(&blocks)?.0,
       position: None,
@@ -1180,15 +1188,19 @@ struct Write {
   part: u32,
   /// Deletes its device had read when it wrote to what they hid.
   knew: Vec<Uuid>,
+  /// The same as if the block it wrote to had not been deleted itself.
+  knew_restored: Vec<Uuid>,
   /// The text it was typed into, while a block has that.
   typed: Option<u64>,
   /// The block whose text was replaced, by what, and whether its page was there then.
   replaced: Option<(Uuid, Key, bool)>,
+  /// What replaced the text while the block was deleted.
+  replaced_if_restored: Option<Key>,
 }
 
 impl Write {
   fn group(&self) -> Group {
-    (self.key.1, self.part, self.knew.clone())
+    (self.key.1, self.part, self.knew_restored.clone())
   }
 }
 
@@ -1219,7 +1231,7 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
         *last = (seen, e.missing);
       }
       seen.insert((writer, e.seq), last.clone());
-      ops.push(((e.clock, writer, e.seq), segment, e.text, e.op));
+      ops.push(((e.clock, writer, e.seq), segment, e.text, e.turn, e.op));
     }
   }
   ops.sort_by_key(|o| o.0);
@@ -1236,7 +1248,10 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
   // the text each block has, and what replaced those before
   let mut current: BTreeMap<Uuid, u64> = BTreeMap::new();
   let mut replaced: BTreeMap<u64, Key> = BTreeMap::new();
-  for (key, part, text, op) in ops {
+  // of blocks, also while they are deleted
+  let mut page_of: BTreeMap<Uuid, Uuid> = BTreeMap::new();
+  let mut turns: BTreeMap<Uuid, u32> = BTreeMap::new();
+  for (key, part, text, turn, op) in ops {
     let (item, to, delete) = match &op {
       Op::CreateGroup { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
       Op::CreateSection { id, parent, .. } => (id.0, Some(parent.map(|p| p.0)), false),
@@ -1250,8 +1265,29 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
       Op::DeleteEntry { id } => (*id, None, true),
       Op::DeletePage { id } => (id.0, None, true),
       Op::DeleteBlock { id } => (id.0, None, true),
+      Op::RestoreBlock { id } => (id.0, None, false),
       _ => panic!("{op:?}"),
     };
+    let turned = turn.is_some_and(|t| t > turns.get(&item).copied().unwrap_or(0));
+    if turned {
+      turns.insert(item, turn.unwrap());
+      if !delete {
+        // all is as if it had never been deleted
+        deletes.remove(&item);
+        let page = page_of[&item];
+        parent.insert(item, Some(page));
+        let shown = chain_of(Some(page), &parent, &deletes).is_empty();
+        for w in writes.iter_mut().filter(|w| w.item == item) {
+          w.knew = w.knew_restored.clone();
+          if let Some(by) = w.replaced_if_restored.take() {
+            w.replaced = Some((item, by, shown));
+            w.item = page;
+          }
+        }
+      }
+    } else if matches!(op, Op::DeleteBlock { .. }) {
+      continue;
+    }
     let before = chain_of(Some(item), &parent, &deletes);
     if delete {
       // a block that goes from a page that is there is lost with that, wherever the page goes later
@@ -1274,17 +1310,28 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
       key,
       part,
       knew: knew(&chain),
+      knew_restored: knew(&chain),
       typed: None,
       replaced: None,
+      replaced_if_restored: None,
     };
-    if live {
-      let page = parent.get(&item).copied().flatten();
+    let page = page_of.get(&item).copied();
+    if !live && let Some(page) = page {
+      write.knew_restored = knew(&chain_of(Some(page), &parent, &deletes));
+    }
+    if live || page.is_some() {
+      let replaced_by = |w: &mut Write, by: Key, shown: bool| match live {
+        true => {
+          w.replaced = Some((item, by, shown));
+          w.item = page.unwrap();
+        }
+        false => w.replaced_if_restored = Some(by),
+      };
       match &op {
         Op::TextUpdate { text, .. } if current.get(&item) == Some(&text.id) => write.typed = Some(text.id),
         Op::TextUpdate { text, .. } => {
           if let Some(by) = replaced.get(&text.id).filter(|by| unknown(**by, key)) {
-            write.replaced = Some((item, *by, chain.is_empty()));
-            write.item = page.unwrap();
+            replaced_by(&mut write, *by, chain.is_empty());
           }
         }
         Op::CreateBlock { .. } | Op::UpdateBlock { content: Some(_), .. } => {
@@ -1294,8 +1341,7 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
             for w in writes.iter_mut().filter(|w| w.typed == Some(old)) {
               w.typed = None;
               if unknown(newest[&w.group()], key) {
-                w.replaced = Some((item, key, before.is_empty()));
-                w.item = page.unwrap();
+                replaced_by(w, key, before.is_empty());
               }
             }
           }
@@ -1305,6 +1351,8 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
         }
         _ => {}
       }
+    }
+    if live {
       // a block made again elsewhere comes out of what is gone without what its writer did not know
       if let (Op::CreateBlock { page: new, .. }, Some(page)) = (&op, page)
         && new.0 != page
@@ -1324,6 +1372,9 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
           parent.insert(item, to);
         }
       }
+    }
+    if let Op::CreateBlock { page, .. } = &op {
+      page_of.insert(item, page.0);
     }
     writes.push(write);
   }
@@ -1361,6 +1412,7 @@ fn random_history(seed: u64) -> [usize; 3] {
   let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
   let (mut all, _) = devices(3);
   all.iter_mut().for_each(|s| s.set_segment_limit(3000));
+  let mut gone = Vec::new();
   for step in 0..120 {
     let i = rng.below(3);
     match rng.below(10) {
@@ -1382,7 +1434,7 @@ fn random_history(seed: u64) -> [usize; 3] {
         all[i].set_page_cache_budget(rng.below(2) * 1_000_000);
       }
       _ => {
-        if let Some(op) = random_op(&mut rng, &mut all[i]) {
+        if let Some(op) = random_op(&mut rng, &mut all[i], &mut gone) {
           all[i].apply(vec![op], step).unwrap();
         }
       }

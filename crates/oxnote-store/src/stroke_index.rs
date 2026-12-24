@@ -174,11 +174,6 @@ impl StrokeIndex {
     self.get(id).is_some()
   }
 
-  /// Whether the stroke is there; for a filled index.
-  pub(crate) fn has(&self, id: StrokeId) -> bool {
-    self.get(id).is_some_and(|v| v & GONE == 0)
-  }
-
   fn get(&self, id: StrokeId) -> Option<u64> {
     let recent = match self.recent.is_empty() {
       true => None,
@@ -558,6 +553,7 @@ mod tests {
   use super::*;
   use crate::Op;
   use crate::conflict::LOOKUPS;
+  use crate::op::Stamp;
   use crate::state::State;
   use oxnote_core::{Block, BlockContent, BlockId, Color, InkContent, InkPoint, InkTool, PageId, Point};
 
@@ -591,12 +587,12 @@ mod tests {
         pos: "a0".into(),
         block,
       },
-      None,
+      Stamp::default(),
     );
     for i in (0..4000).rev() {
       // even and odd ones by turns, so that at the end all are erased in one run
       let ids = vec![all[i ^ 1].id];
-      state.apply(Op::RemoveStrokes { block: id, ids }, None);
+      state.apply(Op::RemoveStrokes { block: id, ids }, Stamp::default());
     }
     LOOKUPS.set(0);
     for i in (0..4000).step_by(2) {
@@ -606,7 +602,7 @@ mod tests {
         after: Some(i.checked_sub(1).map(|i| all[i].id)),
         revive: true,
       };
-      state.apply(back, None);
+      state.apply(back, Stamp::default());
     }
     assert!(LOOKUPS.get() < 2000 * 20, "{} for 2000 strokes", LOOKUPS.get());
     let BlockContent::Ink(ink) = &state.block(id).unwrap().block.content else {

@@ -3,8 +3,9 @@
 //! `printout`: a PDF page with an ink block for each drawing, as imported ones have, next to other ink. The drawings
 //! were not edited (`plain`), or moved onto a picture and back (`moved`). Deleted, undone, redone, then opened from
 //! the log; `two` is moving them a little and deleting the page, undone and redone at once. `edits`: a picture
-//! deleted and undone, a stroke drawn and undone, a stroke erased and undone. Arguments pick rows, such as
-//! `printout 2000 8000 moved` or `edits 200`.
+//! deleted and undone, a stroke drawn and undone, a stroke erased and undone. `layer`: an ink layer deleted, undone,
+//! redone and undone, then opened from the log and from a snapshot, with the size of both, after `rounds` deletes and
+//! undos. Arguments pick rows, such as `printout 2000 8000 moved`, `edits 200` or `layer 20000`.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -172,6 +173,72 @@ fn printout_row(drawings: usize, others: usize, moved: bool) -> [f64; 6] {
   times.map(|t| if t.is_empty() { f64::NAN } else { median(t) })
 }
 
+/// Milliseconds, and the bytes of the log after the page itself and of the snapshot in KB.
+fn layer_row(strokes: usize, rounds: usize) -> [f64; 8] {
+  let mut times: [Vec<f64>; 8] = Default::default();
+  for _ in 0..ROUNDS {
+    let mut page = ink_page(strokes);
+    let all = page.blocks.drain(..).flat_map(|b| match b.content {
+      BlockContent::Ink(ink) => ink.strokes,
+      _ => Vec::new(),
+    });
+    let ink = InkContent { strokes: all.collect() };
+    let block = Block::new(Point::ZERO, BlockContent::Ink(ink));
+    let mut layer = block.id;
+    page.blocks.push(block);
+    let (ed, id) = open(page);
+    let store = ed.into_store().expect("close").expect("store");
+    let mut store =
+      Store::open_with_cache(store.into_storage(), MemoryStorage::new(), Uuid::from_u128(1)).expect("open");
+    store.set_segment_limit(1 << 30);
+    let size = |files: &MemoryStorage| files.files().values().map(Vec::len).sum::<usize>() as f64 / 1024.0;
+    let before = size(store.storage());
+    let mut ed = Editor::new(store);
+    ed.open_page(id).expect("page");
+    ed.set_tool(Tool::Lasso).expect("tool");
+    ed.take_delta();
+    for round in 0..rounds {
+      ed.select(vec![Item::Block(layer)]);
+      let mut first = Vec::new();
+      let [delete, undo, redo, again, ..] = &mut times;
+      let delete = if round == 0 { delete } else { &mut first };
+      time(delete, || {
+        ed.delete_selection().expect("delete");
+        black_box(ed.take_delta());
+      });
+      let mut step = |times: &mut Vec<f64>, undo: bool| {
+        let (mut ids, mut later) = (Vec::new(), Vec::new());
+        time(if round == 0 { times } else { &mut later }, || {
+          let done = if undo { ed.undo() } else { ed.redo() };
+          assert!(done.expect("step"));
+          ids = ed.take_delta().changed_blocks;
+        });
+        if undo {
+          layer = *ids.last().expect("layer");
+        }
+      };
+      step(undo, true);
+      step(redo, false);
+      step(again, true);
+    }
+    let mut store = ed.into_store().expect("close").expect("store");
+    store.write_snapshot().expect("snapshot");
+    let (log, cache) = (store.storage().clone(), store.cache().expect("cache").clone());
+    times[6].push(size(&log) - before);
+    times[7].push(size(&cache));
+    let again = log.clone();
+    time(&mut times[4], || {
+      let mut store = Store::open(again, Uuid::from_u128(9)).expect("open");
+      black_box(store.page(id).expect("page"));
+    });
+    time(&mut times[5], || {
+      let mut store = Store::open_with_cache(log, cache, Uuid::from_u128(1)).expect("open");
+      black_box(store.page(id).expect("page"));
+    });
+  }
+  times.map(median)
+}
+
 fn edits_row(strokes: usize) -> [f64; 6] {
   let mut page = ink_page(strokes);
   let layer = page.blocks.iter().rev().find_map(|b| match &b.content {
@@ -236,6 +303,15 @@ fn main() {
     if picked(&["edits", &strokes.to_string()]) {
       let t = edits_row(strokes).map(|t| format!("{:8.1}", t * 1e3));
       println!("edits {strokes:>5} {}", t.join(" "));
+    }
+  }
+  println!("layer, ms: delete, undo, redo, undo, open, from a snapshot; KB: log, snapshot");
+  for strokes in [200, 20_000] {
+    for rounds in [1, 10] {
+      if picked(&["layer", &strokes.to_string(), &rounds.to_string()]) {
+        let t = layer_row(strokes, rounds).map(|t| format!("{t:8.2}"));
+        println!("layer {strokes:>5} {rounds:>2} {}", t.join(" "));
+      }
     }
   }
 }

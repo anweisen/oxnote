@@ -12,25 +12,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId, StrokeId, TextContent,
+  AssetId, AssetSource, BlockContent, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId,
+  StrokeId, TextContent,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::cache_codec::{self, BlockIndex, IndexParts, hash16};
-use crate::conflict::ConflictTracker;
+use crate::conflict::{ConflictTracker, IdMap};
 use crate::installation::{Installation, Lock, OwnLog};
-use crate::op::{Envelope, Frontier, MAX_MISSING, Missing, Op, OrderKey};
+use crate::op::{Envelope, Frontier, MAX_MISSING, Missing, Op, OrderKey, Stamp};
 use crate::prefix::PrefixHash;
 use crate::segment::{device_of, folder_device, original_of, parse_segment, segment_number, segment_path};
-use crate::state::{BlockState, MetaState, PageData, State};
+use crate::state::{BlockState, MetaState, PageData, State, next_turn};
 use crate::status::clash_text;
 use crate::storage::{FileStat, MemoryStorage, Storage};
 use crate::text::{TextBase, TextId, TextRef, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
-/// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5).
-pub const FOLDER_FORMAT: u32 = 5;
+/// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5; 6: deleted blocks can be
+/// restored, M12-14).
+pub const FOLDER_FORMAT: u32 = 6;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
@@ -38,8 +40,8 @@ pub const FOLDER_FORMAT: u32 = 5;
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
 /// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5; 16: what the writer of an operation
-/// had not read, M12-11).
-pub const SNAPSHOT_FORMAT: u32 = 16;
+/// had not read, M12-11; 18: deleted blocks with their content, M12-14).
+pub const SNAPSHOT_FORMAT: u32 = 18;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -330,6 +332,9 @@ struct IndexHead {
   #[serde(default)]
   latest: BTreeMap<Uuid, Latest>,
   meta: MetaState,
+  /// See [`State::open_trash`].
+  #[serde(default)]
+  trash: Option<PageId>,
   #[serde(default)]
   conflicts: ConflictTracker,
 }
@@ -344,6 +349,7 @@ struct IndexHeadRef<'a> {
   segments: &'a BTreeMap<String, SegmentRead>,
   latest: &'a BTreeMap<Uuid, Latest>,
   meta: &'a MetaState,
+  trash: Option<PageId>,
   conflicts: &'a ConflictTracker,
 }
 
@@ -659,8 +665,8 @@ struct PageCache {
   /// The committed blocks file and, once read, its contents (both until the next snapshot or rebuild).
   blocks_hash: Option<ContentHash>,
   blocks: Option<BlockIndex>,
-  /// Blocks created, moved or deleted since the snapshot.
-  pending_blocks: HashMap<BlockId, Option<PageId>>,
+  /// Blocks created, moved, deleted or restored since the snapshot, with their [`State::home`].
+  pending_blocks: IdMap<BlockId, PageId>,
   /// `v4/<device>` of the snapshot the committed files belong to.
   dir: Option<String>,
   lru: HashMap<PageId, u64>,
@@ -692,7 +698,7 @@ struct NewOp {
   key: OrderKey,
   time: i64,
   seen: Option<Frontier>,
-  text: Option<TextId>,
+  stamp: Stamp,
   op: NewOpBody,
 }
 
@@ -706,8 +712,8 @@ impl NewOp {
   /// The block whose text it writes as a whole, and the id of that text.
   fn whole_text(&self) -> Option<(BlockId, TextId)> {
     match &self.op {
-      NewOpBody::Op(Op::CreateBlock { block, .. }) => Some((block.id, self.text?)),
-      NewOpBody::Op(Op::UpdateBlock { id, .. }) => Some((*id, self.text?)),
+      NewOpBody::Op(Op::CreateBlock { block, .. }) => Some((block.id, self.stamp.text?)),
+      NewOpBody::Op(Op::UpdateBlock { id, .. }) => Some((*id, self.stamp.text?)),
       _ => None,
     }
   }
@@ -725,6 +731,8 @@ impl NewOp {
       missing: Option<&'a Missing>,
       #[serde(skip_serializing_if = "Option::is_none")]
       text: Option<TextId>,
+      #[serde(skip_serializing_if = "Option::is_none")]
+      turn: Option<u32>,
       op: &'a Op,
     }
     match &self.op {
@@ -736,13 +744,22 @@ impl NewOp {
           time: self.time,
           seen: self.seen.as_ref().map(|s| &s.seen),
           missing: self.seen.as_ref().map(|s| &s.missing).filter(|m| !m.is_empty()),
-          text: self.text,
+          text: self.stamp.text,
+          turn: self.stamp.turn,
           op,
         };
         ContentHash::of(&serde_json::to_vec(&line).unwrap_or_default())
       }
     }
   }
+}
+
+fn strokes_in(content: &BlockContent) -> impl Iterator<Item = StrokeId> {
+  let strokes = match content {
+    BlockContent::Ink(ink) => &ink.strokes[..],
+    _ => &[],
+  };
+  strokes.iter().map(|s| s.id)
 }
 
 /// Sorts ops into the total order and drops repeats: an op also found in a copy counts once. Only ops that share
@@ -916,7 +933,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       ..PageCache::default()
     };
     pages.dirty = self.state.pages.keys().copied().collect();
-    pages.pending_blocks = self.state.loaded_blocks().map(|(b, p)| (b, Some(p))).collect();
+    pages.pending_blocks = self.state.loaded_blocks().collect();
     Store {
       storage: self.storage,
       cache: Some(CacheDir::new(cache, self.device)),
@@ -1188,7 +1205,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }))
   }
 
-  /// Every block, also of hidden pages (deleted, or not in the tree yet), reading pages that are not in memory.
+  /// Every block that is not deleted, also of hidden pages (deleted, or not in the tree yet), reading pages that are not
+  /// in memory.
   /// For tests and tools: on a large notebook this is everything.
   pub fn blocks(&self) -> Result<Vec<BlockState>, StoreError> {
     let mut ids: BTreeSet<PageId> = self.state.pages.keys().copied().collect();
@@ -1196,7 +1214,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     ids.extend(self.pages.staged.iter().filter(|(_, h)| h.is_some()).map(|(p, _)| *p));
     let mut out = Vec::new();
     for id in ids {
-      if let Some(d) = self.read_page(id)? {
+      if let Some(d) = self.read_page(id)?.filter(|d| !d.trash) {
         out.extend(d.blocks.into_values().map(std::sync::Arc::unwrap_or_clone));
       }
     }
@@ -1208,11 +1226,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
     if let Some(p) = self.state.block_page(id) {
       return Ok(Some(p));
     }
-    if self.cache.is_none() {
+    if self.cache.is_none() || self.state.meta.deleted.contains(&id.0) {
       return Ok(None);
     }
     if let Some(p) = self.pages.pending_blocks.get(&id) {
-      return Ok(*p);
+      return Ok(Some(*p));
     }
     match (&self.pages.blocks, self.pages.blocks_hash) {
       (Some(index), _) => Ok(index.get(id)),
@@ -1242,9 +1260,36 @@ impl<S: Storage, C: Storage> Store<S, C> {
     )
   }
 
+  /// Loads what a deleted block was when it was deleted, with what others did to it since, see
+  /// [`Store::deleted_block`]. False if there is nothing of it to restore.
+  pub fn load_deleted(&mut self, block: BlockId) -> Result<bool, StoreError> {
+    if !self.state.meta.deleted.contains(&block.0) {
+      return Ok(false);
+    }
+    let mut home = Vec::new();
+    self.rebuilding_on_cache_error(|s| s.load_home(block, &mut home))?;
+    Ok(!home.is_empty())
+  }
+
+  /// A deleted block that [`Store::load_deleted`] found.
+  pub fn deleted_block(&self, block: BlockId) -> Option<&BlockState> {
+    let deleted = self.state.meta.deleted.contains(&block.0);
+    let block = self.state.any_block(block).filter(|_| deleted);
+    block.map(std::sync::Arc::as_ref)
+  }
+
+  /// [`PageData::stroke_order`] of a [`Store::deleted_block`].
+  pub fn deleted_stroke_order(&self, block: BlockId) -> Option<Vec<StrokeId>> {
+    self.deleted_block(block)?;
+    self.state.pages.get(&self.state.home(block)?)?.stroke_order(block)
+  }
+
   /// Loads the page of `block` and returns it.
   pub fn load_block(&mut self, block: BlockId) -> Result<Option<PageId>, StoreError> {
-    let (page, _) = self.rebuilding_on_cache_error(|s| s.resolve_block(block))?;
+    if self.state.block_page(block).is_none() && self.state.meta.deleted.contains(&block.0) {
+      return Ok(None);
+    }
+    let (page, _) = self.rebuilding_on_cache_error(|s| s.resolve_home(block))?;
     if let Some(page) = page {
       self.load_page(page)?;
     }
@@ -1294,7 +1339,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// The `text_update` operation that changes text block `block` to `new`; `None` when the block cannot merge per
   /// character (then replace the content with `update_block`) or nothing changed.
   pub fn text_update(&mut self, block: BlockId, new: &TextContent) -> Result<Option<Op>, StoreError> {
-    self.load_block(block)?;
+    if !self.load_deleted(block)? {
+      self.load_block(block)?;
+    }
     Ok(self.state.text_update(block, new))
   }
 
@@ -1352,7 +1399,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Number of pages in memory.
   pub fn loaded_page_count(&self) -> usize {
-    self.state.pages.len()
+    self.state.pages.values().filter(|d| !d.trash).count()
   }
 
   /// Approximate memory of the pages in memory.
@@ -1579,6 +1626,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut pending: Vec<NewOp> = Vec::new();
     let mut applied_count = 0usize;
     let mut seen = self.new_frontier();
+    let mut turns: IdMap<BlockId, u32> = IdMap::default();
     for (i, mut op) in ops.into_iter().enumerate() {
       op.canonicalize_ink();
       op.make_ids_unique();
@@ -1599,6 +1647,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
         seq: self.next_seq + pending.len() as u64,
       };
       let frontier = seen.take();
+      let turn = op.turns().map(|block| {
+        let staged = turns.entry(block).or_default();
+        *staged = next_turn(&op, self.state.meta.turn_of(block).max(*staged));
+        *staged
+      });
       let env = Envelope {
         seq: key.seq,
         clock: key.clock,
@@ -1606,6 +1659,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         missing: frontier.as_ref().map(|s| s.missing.clone()).unwrap_or_default(),
         seen: frontier.map(|s| s.seen),
         text: op.writes_text().then(random_client),
+        turn,
         op,
       };
       let start = buf.len();
@@ -1619,8 +1673,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       pending.push(NewOp {
         key,
         time: env.time,
+        stamp: env.stamp(),
         seen: Frontier::new(env.seen, env.missing),
-        text: env.text,
         op: NewOpBody::Op(env.op),
       });
     }
@@ -1891,8 +1945,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
           seq: env.seq,
         },
         time,
+        stamp: env.stamp(),
         seen: Frontier::new(env.seen, env.missing),
-        text: env.text,
         op: NewOpBody::Op(env.op),
       });
     }
@@ -2045,16 +2099,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(())
   }
 
-  /// The page of a block (see [`Store::block_page`]), keeping the blocks file in memory until the ops are applied.
-  fn resolve_block(&mut self, id: BlockId) -> Result<Option<PageId>, StoreError> {
-    if let Some(p) = self.state.block_page(id) {
+  /// The [`State::home`] of a block, keeping the blocks file in memory until the ops are applied.
+  fn resolve_home(&mut self, id: BlockId) -> Result<Option<PageId>, StoreError> {
+    if let Some(p) = self.state.home(id) {
       return Ok(Some(p));
     }
     if self.cache.is_none() {
       return Ok(None);
     }
     if let Some(p) = self.pages.pending_blocks.get(&id) {
-      return Ok(*p);
+      return Ok(Some(*p));
     }
     let Some(hash) = self.pages.blocks_hash else {
       return Ok(None);
@@ -2063,6 +2117,15 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.pages.blocks = Some(self.read_blocks(&hash).map_err(StoreError::Cache)?);
     }
     Ok(self.pages.blocks.as_ref().and_then(|b| b.get(id)))
+  }
+
+  /// Loads the [`State::home`] of a block and adds it to `out`.
+  fn load_home(&mut self, id: BlockId, out: &mut Vec<PageId>) -> Result<(), StoreError> {
+    if let Some(home) = self.resolve_home(id)?.filter(|p| !out.contains(p)) {
+      self.ensure_loaded(home)?;
+      out.push(home);
+    }
+    Ok(())
   }
 
   /// A cache file is unusable: say so and rebuild from the logs. Moves no page out after the replay: the caller still
@@ -2087,7 +2150,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return;
     }
     let mut total = self.cached_page_bytes();
-    let mut count = self.state.pages.len();
+    let mut count = self.loaded_page_count();
     let max = self.pages.limit.unwrap_or(usize::MAX);
     if total <= limit && count <= max {
       return;
@@ -2106,12 +2169,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
       if total <= limit && count <= max {
         break;
       }
-      let bytes = self.state.pages.get(&id).map_or(0, PageData::approx_bytes);
+      let data = self.state.pages.get(&id);
+      let (bytes, trash) = data.map_or((0, false), |d| (d.approx_bytes(), d.trash));
       if !self.evict(id) {
         break;
       }
       total = total.saturating_sub(bytes);
-      count -= 1;
+      count -= usize::from(!trash);
     }
   }
 
@@ -2251,12 +2315,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         (None, Some(hash)) => self.read_blocks(&hash).map_err(StoreError::Cache)?.iter().collect(),
         (None, None) => HashMap::new(),
       };
-      for (b, p) in &self.pages.pending_blocks {
-        match p {
-          Some(p) => entries.insert(*b, *p),
-          None => entries.remove(b),
-        };
-      }
+      entries.extend(&self.pages.pending_blocks);
       if entries.is_empty() {
         None
       } else {
@@ -2279,15 +2338,19 @@ impl<S: Storage, C: Storage> Store<S, C> {
       segments: &self.segments,
       latest: &self.latest,
       meta: &self.state.meta,
+      trash: self.state.open_trash,
       conflicts: &self.conflicts,
     })?;
     let mut deleted: Vec<Uuid> = self.state.meta.deleted.iter().copied().collect();
     deleted.sort_unstable();
+    let mut turns: Vec<(Uuid, u32)> = self.state.meta.turns.iter().map(|(b, t)| (*b, *t)).collect();
+    turns.sort_unstable();
     let mut pages: Vec<(PageId, ContentHash)> = hashes.iter().map(|(p, h)| (*p, *h)).collect();
     pages.sort_unstable();
     let index = cache_codec::encode_index(&IndexParts {
       head,
       deleted,
+      turns,
       pages,
       blocks: blocks_hash,
     });
@@ -2444,7 +2507,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     let mut meta = head.meta;
     meta.deleted = parts.deleted.into_iter().collect();
+    meta.turns = parts.turns.into_iter().collect();
     self.state = State::default();
+    self.state.open_trash = head.trash;
     self.state.meta = meta;
     self.last = head.last;
     self.clock = head.clock;
@@ -2857,22 +2922,29 @@ impl<S: Storage, C: Storage> Store<S, C> {
     for s in &parsed.skipped {
       self.event(path, &format!("line {}: operation skipped: {}", s.line, s.error));
     }
-    let all = parsed
-      .ops
-      .into_iter()
-      .map(|e| (e.seq, e.clock, e.time, e.seen, e.missing, e.text, NewOpBody::Op(e.op)));
+    let all = parsed.ops.into_iter().map(|e| {
+      (
+        e.seq,
+        e.clock,
+        e.time,
+        e.stamp(),
+        e.seen,
+        e.missing,
+        NewOpBody::Op(e.op),
+      )
+    });
     let all = all.chain(parsed.skipped.into_iter().map(|s| {
       (
         s.seq,
         s.clock,
         s.time,
+        Stamp::default(),
         s.seen,
         s.missing,
-        None,
         NewOpBody::Skipped(s.hash),
       )
     }));
-    for (seq, clock, time, seen, missing, text, op) in all {
+    for (seq, clock, time, stamp, seen, missing, op) in all {
       if seg.seq == 0 && self.conflicts.note_segment(device, seq) {
         // another writer with this id: writes that one entry stands for can be on both sides of it
         self.split |= self.applied.get(&device).and_then(SeqSet::max) >= Some(seq);
@@ -2885,7 +2957,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         key,
         time,
         seen: Frontier::new(seen, missing),
-        text,
+        stamp,
         op,
       });
     }
@@ -2930,7 +3002,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn apply_one(
     &mut self,
     NewOp {
-      key, seen, text, op, ..
+      key, seen, stamp, op, ..
     }: NewOp,
   ) -> Result<(), StoreError> {
     let applied = self.applied.get(&key.device).and_then(SeqSet::max);
@@ -2940,15 +3012,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
     match op {
       NewOpBody::Op(op) => {
         let touched = self.prepare(&op)?;
-        self.conflicts.observe(key, seen.as_ref(), &op, &mut self.state);
-        let t = self.state.apply(op, text);
+        self
+          .conflicts
+          .observe(key, seen.as_ref(), (&op, stamp), &mut self.state);
+        let moved = self.state.apply(op, stamp);
         self.conflicts.applied(&self.state.meta);
         self.pages.dirty.extend(touched);
-        if let Some(b) = t.block
-          && t.before != t.after
-          && self.cache.is_some()
-        {
-          self.pages.pending_blocks.insert(b, t.after);
+        if self.cache.is_some() {
+          self.pages.pending_blocks.extend(moved);
         }
       }
       NewOpBody::Skipped(_) => self.conflicts.note_seen(key, seen.as_ref()),
@@ -2974,43 +3045,81 @@ impl<S: Storage, C: Storage> Store<S, C> {
         }
       }
       Op::CreateBlock { page, block, .. } => {
-        if let Some(old) = self.resolve_block(block.id)? {
-          self.ensure_loaded(old)?;
-          out.push(old);
+        self.load_home(block.id, &mut out)?;
+        if out.is_empty() && self.state.meta.deleted.contains(&block.id.0) {
+          self.load_trash(&mut out)?;
         }
-        self.ensure_loaded(*page)?;
-        out.push(*page);
+        self.load_strokes(*page, block.id, &mut strokes_in(&block.content), &mut out)?;
       }
-      Op::TakeStrokeOrder { page, .. } => {
-        self.ensure_loaded(*page)?;
-        out.push(*page);
-      }
-      Op::MoveStrokes { from, to, .. } => {
+      Op::MoveStrokes { from, to } => {
         for id in from.iter().chain(to.iter().map(|t| &t.block)) {
-          if let Some(p) = self.resolve_block(*id)?
-            && !out.contains(&p)
-          {
-            self.ensure_loaded(p)?;
-            out.push(p);
+          self.load_home(*id, &mut out)?;
+        }
+        for t in to {
+          if let Some(page) = self.state.any_block(t.block).map(|b| b.page) {
+            self.load_strokes(page, t.block, &mut t.strokes.iter().map(|s| s.id), &mut out)?;
           }
         }
       }
+      Op::DeleteBlock { id } => {
+        self.load_home(*id, &mut out)?;
+        if self.state.block_page(*id).is_some() {
+          self.load_trash(&mut out)?;
+        }
+      }
+      Op::RestoreBlock { id } => {
+        self.load_home(*id, &mut out)?;
+        if let Some(page) = self.state.any_block(*id).map(|b| b.page) {
+          self.ensure_loaded(page)?;
+          out.push(page);
+        }
+      }
       Op::UpdateBlock { id, .. }
-      | Op::DeleteBlock { id }
       | Op::TextUpdate {
         text: TextRef { block: id, .. },
         ..
       }
       | Op::AddStrokes { block: id, .. }
       | Op::RemoveStrokes { block: id, .. } => {
-        if let Some(p) = self.resolve_block(*id)? {
-          self.ensure_loaded(p)?;
-          out.push(p);
+        self.load_home(*id, &mut out)?;
+        let strokes: &mut dyn Iterator<Item = StrokeId> = match op {
+          Op::UpdateBlock { content: Some(c), .. } => &mut strokes_in(c),
+          Op::AddStrokes { strokes, .. } => &mut strokes.iter().map(|s| s.id),
+          Op::RemoveStrokes { ids, .. } => &mut ids.iter().copied(),
+          _ => return Ok(out),
+        };
+        if let Some(page) = self.state.any_block(*id).map(|b| b.page) {
+          self.load_strokes(page, *id, strokes, &mut out)?;
         }
       }
       _ => {}
     }
     Ok(out)
+  }
+
+  fn load_trash(&mut self, out: &mut Vec<PageId>) -> Result<(), StoreError> {
+    let trash = self.state.trash();
+    self.ensure_loaded(trash)?;
+    out.push(trash);
+    Ok(())
+  }
+
+  /// Loads `page`, on which `block` is, and what holds those of its strokes `ids` that were moved to other blocks.
+  fn load_strokes(
+    &mut self,
+    page: PageId,
+    block: BlockId,
+    ids: &mut dyn Iterator<Item = StrokeId>,
+    out: &mut Vec<PageId>,
+  ) -> Result<(), StoreError> {
+    if !out.contains(&page) {
+      self.ensure_loaded(page)?;
+      out.push(page);
+    }
+    for block in self.state.moved_from(page, block, ids) {
+      self.load_home(block, out)?;
+    }
+    Ok(())
   }
 
   /// Whether this device can write: false while the `log` folder, this device's log folder, one of its segments or a
@@ -3788,6 +3897,7 @@ mod background {
       view.latest = self.latest.clone();
       view.conflicts = self.conflicts.snapshot();
       view.state.meta = self.state.meta.clone();
+      view.state.open_trash = self.state.open_trash;
       let p = &self.pages;
       view.pages = PageCache {
         revision: p.revision,

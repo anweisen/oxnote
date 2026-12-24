@@ -1774,7 +1774,7 @@ fn chaos_burst_equivalence_long_300_seeds() {
   run_chaos(1..=300);
 }
 
-/// The blocks of `page` with their ids replaced by their order: a block that comes back gets a new id.
+/// The blocks of `page` with their ids replaced by their order, to compare notebooks that were made apart.
 fn shape(page: &Page) -> Vec<Block> {
   let mut blocks = page.blocks.clone();
   blocks.retain(|b| !matches!(&b.content, BlockContent::Ink(ink) if ink.strokes.is_empty()));

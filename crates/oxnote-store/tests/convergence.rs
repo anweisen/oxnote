@@ -59,7 +59,8 @@ fn random_pos(rng: &mut Rng, store: &Store<MemoryStorage>) -> String {
   key_between(a, keys.get(i).copied()).unwrap()
 }
 
-fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
+/// `made`: the blocks that any device made.
+fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>, made: &mut Vec<BlockId>) -> Op {
   let st = store.meta();
   let entries = sorted(st.entries.keys().copied());
   let groups = sorted(
@@ -84,7 +85,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
   } else {
     None
   };
-  match rng.below(16) {
+  match rng.below(17) {
     0 => Op::SetNotebook {
       name: Some(name),
       color: rng.chance(50).then(|| Some(Color::rgb(n as u8, 0, 0))),
@@ -157,6 +158,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
           ink_block((0..rng.below(4)).map(|i| stroke(i as f32)).collect())
         };
         block.id = BlockId(rng.uuid());
+        made.push(block.id);
         Op::CreateBlock { page, pos, block }
       }
       None => Op::SetNotebook {
@@ -210,6 +212,25 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>) -> Op {
         color: None,
       },
     },
+    16 => {
+      made.sort();
+      let gone: Vec<_> = made.iter().copied().filter(|id| st.deleted.contains(&id.0)).collect();
+      match rng.pick(&gone) {
+        Some(id) if rng.chance(50) => Op::RestoreBlock { id },
+        Some(id) => Op::UpdateBlock {
+          id,
+          position: Some(Point::new(1.0, (n % 97) as f32)),
+          size: None,
+          anchor: None,
+          pos: None,
+          content: rng.chance(50).then(|| text(&name)),
+        },
+        None => Op::SetNotebook {
+          name: None,
+          color: None,
+        },
+      }
+    }
     _ => Op::SetNotebook {
       name: Some(name),
       color: None,
@@ -242,11 +263,12 @@ fn run(seed: u64, steps: usize) -> u64 {
   for r in &mut replicas {
     r.set_segment_limit(1500);
   }
+  let mut made = Vec::new();
   for step in 0..steps {
     let i = rng.below(3);
     if rng.chance(70) {
       let ops: Vec<Op> = (0..1 + rng.below(3))
-        .map(|_| random_op(&mut rng, &replicas[i]))
+        .map(|_| random_op(&mut rng, &replicas[i], &mut made))
         .collect();
       replicas[i].apply(ops, step as i64).unwrap();
     } else {

@@ -83,7 +83,7 @@ fn strokes(page: &Page) -> Vec<&Stroke> {
     .collect()
 }
 
-/// The page with block ids replaced by their index (undo of a delete recreates a block under a new id).
+/// The page with block ids replaced by their index (two editors that do the same make different ids).
 /// Undo leaves a layer that was made for moved ink (M18-5), empty: not part of what is compared.
 fn normalized(page: &Page) -> Page {
   let mut p = page.clone();
@@ -253,11 +253,10 @@ fn tap_selects_and_delete_undo_recreates() {
   assert_eq!(ed.page().unwrap().blocks.len(), 1, "image gone, empty layer stays");
   assert!(ed.undo().unwrap());
   let after = ed.page().unwrap();
-  assert_ne!(after, before, "the image came back under a new id");
-  assert_eq!(normalized(&after), normalized(&before));
+  assert_eq!(after, before);
   assert!(ed.redo().unwrap());
   assert!(ed.undo().unwrap());
-  assert_eq!(normalized(&ed.page().unwrap()), normalized(&before));
+  assert_eq!(ed.page().unwrap(), before);
   assert_eq!(reopen(&ed), ed.notebook());
 }
 

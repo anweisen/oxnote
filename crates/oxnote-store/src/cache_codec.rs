@@ -7,7 +7,7 @@
 //! v4/<device>/
 //!   index.bin                       notebook state without blocks, written last
 //!   blocks.<hash16>.bin             (block, page) pairs sorted by block
-//!   pages/<page>.<hash16>.bin       blocks, text documents and conflict bookkeeping of one page
+//!   pages/<page>.<hash16>.bin       blocks, text documents and conflict bookkeeping of one page, or of deleted blocks
 //!   staged/<time>-<id>/<page>.bin   a changed page one process moved out of memory before the next snapshot
 //! ```
 #![cfg_attr(
@@ -15,15 +15,13 @@
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-use std::collections::HashMap;
-
 use oxnote_core::hash::Sha256;
 use oxnote_core::ink::packed;
 use oxnote_core::{BlockContent, BlockId, Color, ContentHash, InkContent, InkTool, PageId, Point, Stroke, StrokeId};
 use uuid::Uuid;
 
-use crate::conflict::{IdMap, IdSet, PageConflicts};
-use crate::state::{BlockState, KeptOrder, PageData};
+use crate::conflict::{IdMap, PageConflicts};
+use crate::state::{BlockState, PageData};
 use crate::stroke_index::StrokeIndex;
 use crate::text::{SavedTextDocs, TextDocs};
 
@@ -150,6 +148,14 @@ impl<'a> Reader<'a> {
     Ok(self.take(1)?.first().copied().unwrap_or(0))
   }
 
+  fn flag(&mut self, what: &str) -> Result<bool, CodecError> {
+    match self.u8()? {
+      0 => Ok(false),
+      1 => Ok(true),
+      v => Err(CodecError::Value(format!("{what} {v}"))),
+    }
+  }
+
   fn u32(&mut self) -> Result<u32, CodecError> {
     let b: [u8; 4] = self.take(4)?.try_into().map_err(|_| CodecError::Truncated)?;
     Ok(u32::from_le_bytes(b))
@@ -253,44 +259,11 @@ fn decode_gone(r: &mut Reader, strokes: &[Stroke]) -> Result<Option<StrokeIndex>
   Ok((n > 0).then(|| StrokeIndex::new(strokes, &gone)))
 }
 
-/// The strokes of deleted ink blocks, or which block took them over.
-fn encode_orders(w: &mut Writer, data: &PageData) {
-  let mut orders: Vec<_> = data.kept_orders().iter().collect();
-  orders.sort_unstable_by_key(|(b, _)| **b);
-  w.len(orders.len());
-  for (block, order) in orders {
-    w.id(block.0);
-    match order {
-      KeptOrder::Here(ids) => {
-        w.len(ids.len());
-        ids.iter().for_each(|id| w.id(id.0));
-      }
-      KeptOrder::Moved(to) => {
-        w.len(0);
-        w.id(to.0);
-      }
-    }
-  }
-}
-
-fn decode_orders(r: &mut Reader) -> Result<IdMap<BlockId, KeptOrder>, CodecError> {
-  let n = r.count(32)?;
-  let mut orders = IdMap::default();
-  for _ in 0..n {
-    let block = BlockId(r.id()?);
-    let order = match r.count(16)? {
-      0 => KeptOrder::Moved(BlockId(r.id()?)),
-      n => KeptOrder::Here((0..n).map(|_| r.id().map(StrokeId)).collect::<Result<_, _>>()?),
-    };
-    orders.insert(block, order);
-  }
-  Ok(orders)
-}
-
 /// A page file (also the form of a staged page) and its hash.
 pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, ContentHash), CodecError> {
   let mut w = Writer::new(PAGE_MAGIC);
   w.id(id.0);
+  w.u8(u8::from(data.trash));
   let mut blocks: Vec<_> = data.blocks.iter().collect();
   blocks.sort_unstable_by_key(|(b, _)| **b);
   w.len(blocks.len());
@@ -322,11 +295,13 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, Conte
       }
     }
   }
-  encode_orders(&mut w, data);
   let mut moved: Vec<_> = data.moved().iter().collect();
   moved.sort_unstable();
   w.len(moved.len());
-  moved.iter().for_each(|id| w.id(id.0));
+  for (stroke, block) in moved {
+    w.id(stroke.0);
+    w.id(block.0);
+  }
   w.json(&data.texts.to_saved())?;
   w.json(&data.conflicts)?;
   Ok(w.finish_hashed())
@@ -336,8 +311,9 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, Conte
 pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError> {
   let mut r = Reader::open_known(bytes, PAGE_MAGIC, "page")?;
   let page = PageId(r.id()?);
+  let trash = r.flag("trash")?;
   let n = r.count(16)?;
-  let mut blocks = HashMap::with_capacity(n);
+  let mut blocks = IdMap::with_capacity_and_hasher(n, Default::default());
   let mut indexes = IdMap::default();
   for _ in 0..n {
     let id = BlockId(r.id()?);
@@ -368,11 +344,7 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
             _ => return Err(CodecError::Truncated),
           };
           let width = r.f32()?;
-          let fit_to_curve = match r.u8()? {
-            0 => false,
-            1 => true,
-            v => return Err(CodecError::Value(format!("fit to curve {v}"))),
-          };
+          let fit_to_curve = r.flag("fit to curve")?;
           let points = packed::decode_raw(r.bytes()?).map_err(|e| CodecError::Value(e.to_string()))?;
           strokes.push(Stroke {
             id: sid,
@@ -401,20 +373,19 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
       }
       k => return Err(CodecError::Value(format!("block kind {k}"))),
     };
-    if on != page || blocks.insert(id, BlockState { page: on, pos, block }).is_some() {
+    if (on != page && !trash) || blocks.insert(id, BlockState { page: on, pos, block }).is_some() {
       return Err(CodecError::Value("block page or duplicate block".into()));
     }
   }
-  let orders = decode_orders(&mut r)?;
-  let n = r.count(16)?;
-  let moved: IdSet<StrokeId> = (0..n).map(|_| r.id().map(StrokeId)).collect::<Result<_, _>>()?;
+  let n = r.count(32)?;
+  let moved = (0..n).map(|_| Ok((StrokeId(r.id()?), BlockId(r.id()?))));
+  let moved: IdMap<StrokeId, BlockId> = moved.collect::<Result<_, CodecError>>()?;
   let texts: SavedTextDocs = r.json()?;
   let conflicts: PageConflicts = r.json()?;
   r.end()?;
-  Ok((
-    page,
-    PageData::from_parts(blocks, indexes, orders, moved, TextDocs::from_saved(texts), conflicts),
-  ))
+  let mut data = PageData::from_parts(blocks, indexes, moved, TextDocs::from_saved(texts), conflicts);
+  data.trash = trash;
+  Ok((page, data))
 }
 
 /// `blocks.<hash16>.bin`: every block's page, sorted by block.
@@ -489,6 +460,8 @@ impl BlockIndex {
 pub(crate) struct IndexParts {
   pub(crate) head: Vec<u8>,
   pub(crate) deleted: Vec<Uuid>,
+  /// Of the blocks that were brought back once ([`crate::Envelope::turn`]).
+  pub(crate) turns: Vec<(Uuid, u32)>,
   pub(crate) pages: Vec<(PageId, ContentHash)>,
   pub(crate) blocks: Option<ContentHash>,
 }
@@ -499,6 +472,11 @@ pub(crate) fn encode_index(parts: &IndexParts) -> Vec<u8> {
   w.len(parts.deleted.len());
   for id in &parts.deleted {
     w.id(*id);
+  }
+  w.len(parts.turns.len());
+  for (id, turn) in &parts.turns {
+    w.id(*id);
+    w.u32(*turn);
   }
   w.len(parts.pages.len());
   for (p, h) in &parts.pages {
@@ -523,6 +501,11 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<IndexParts, CodecError> {
   for _ in 0..n {
     deleted.push(r.id()?);
   }
+  let n = r.count(20)?;
+  let mut turns = Vec::with_capacity(n);
+  for _ in 0..n {
+    turns.push((r.id()?, r.u32()?));
+  }
   let n = r.count(48)?;
   let mut pages = Vec::with_capacity(n);
   for _ in 0..n {
@@ -537,6 +520,7 @@ pub(crate) fn decode_index(bytes: &[u8]) -> Result<IndexParts, CodecError> {
   Ok(IndexParts {
     head,
     deleted,
+    turns,
     pages,
     blocks,
   })
@@ -619,20 +603,8 @@ mod tests {
     let gone = [(0, StrokeId::new()), (0, StrokeId::new()), (1, StrokeId::new())];
     let indexes = IdMap::from_iter([(id, StrokeIndex::new(&strokes, &gone))]);
     let deleted = BlockId::new();
-    let ids = [StrokeId::new(), StrokeId::new()];
-    let orders = IdMap::from_iter([
-      (deleted, KeptOrder::Here(ids.into())),
-      (BlockId::new(), KeptOrder::Moved(deleted)),
-    ]);
-    let moved = IdSet::from_iter(ids);
-    PageData::from_parts(
-      blocks,
-      indexes,
-      orders,
-      moved,
-      TextDocs::default(),
-      PageConflicts::default(),
-    )
+    let moved = IdMap::from_iter([(StrokeId::new(), deleted), (StrokeId::new(), id)]);
+    PageData::from_parts(blocks, indexes, moved, TextDocs::default(), PageConflicts::default())
   }
 
   #[test]
@@ -646,7 +618,6 @@ mod tests {
     assert_eq!(id, page);
     assert_eq!(back.blocks, data.blocks);
     assert_eq!(back.counts(), data.counts());
-    assert_eq!(back.kept_orders(), data.kept_orders());
     assert_eq!(back.moved(), data.moved());
     let ink = data
       .blocks
@@ -670,6 +641,17 @@ mod tests {
   }
 
   #[test]
+  fn a_trash_page_has_blocks_of_other_pages() {
+    let mut data = page_data(PageId::new());
+    let id = PageId::new();
+    assert!(decode_page(&encode_page(id, &data).unwrap().0).is_err());
+    data.trash = true;
+    let (_, back) = decode_page(&encode_page(id, &data).unwrap().0).unwrap();
+    assert!(back.trash);
+    assert_eq!(back.blocks, data.blocks);
+  }
+
+  #[test]
   fn blocks_index_finds_every_block() {
     let mut entries: Vec<(BlockId, PageId)> = (0..50).map(|_| (BlockId::new(), PageId::new())).collect();
     let bytes = encode_blocks(&mut entries);
@@ -689,14 +671,15 @@ mod tests {
     let parts = IndexParts {
       head: b"{}".to_vec(),
       deleted: vec![Uuid::from_u128(1)],
+      turns: vec![(Uuid::from_u128(1), 3), (Uuid::from_u128(4), 2)],
       pages: vec![(PageId(Uuid::from_u128(2)), ContentHash::of(b"x"))],
       blocks: Some(ContentHash::of(b"y")),
     };
     let bytes = encode_index(&parts);
     let back = decode_index(&bytes).unwrap();
     assert_eq!(
-      (back.head, back.deleted, back.pages, back.blocks),
-      (parts.head, parts.deleted, parts.pages, parts.blocks)
+      (back.head, back.deleted, back.turns, back.pages, back.blocks),
+      (parts.head, parts.deleted, parts.turns, parts.pages, parts.blocks)
     );
     assert!(decode_index(&bytes[..bytes.len() - 1]).is_err());
     assert_eq!(decode_index(b"garbage").err(), Some(CodecError::Truncated));

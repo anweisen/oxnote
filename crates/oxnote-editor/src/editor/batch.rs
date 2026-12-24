@@ -6,8 +6,8 @@
 //! kind are merged, a text block gets at most one update per batch, and bursts stop before the estimated commit cost
 //! leaves the frame budget.
 
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use oxnote_core::{Anchor, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId};
@@ -37,8 +37,12 @@ enum PendingOp {
     id: BlockId,
     page: PageId,
     placed: Arc<Placed>,
-    /// The deleted block it is made again for.
-    from: Option<BlockId>,
+  },
+  RestoreBlock {
+    id: BlockId,
+    page: PageId,
+    /// If the notebook has only its delete, but not the block.
+    made: Option<Arc<Placed>>,
   },
   UpdateBlock {
     id: BlockId,
@@ -164,8 +168,6 @@ struct BlockVirtual {
   order: Option<Arc<[StrokeId]>>,
   /// Before it was deleted in this batch.
   gone: Option<Box<Gone>>,
-  /// The deleted block it was made again for in this batch.
-  again: Option<BlockId>,
   /// True if `CreateBlock`, `UpdateBlock`, or `DeleteBlock` was staged for this block.
   touched: bool,
   /// True if the strokes to look up are those of `cur`, not the ones in the store: its content was created or
@@ -190,7 +192,7 @@ impl BlockVirtual {
   }
 }
 
-/// An ink block as it was when it was deleted: `cur` with the strokes that `ops` of the pending operations change.
+/// A block as it was when it was deleted: `cur` with the strokes that `ops` of the pending operations change.
 struct Gone {
   cur: Arc<Placed>,
   order: Option<Arc<[StrokeId]>>,
@@ -242,7 +244,6 @@ pub(super) struct FailedSteps {
   /// See [`Lowered`], with the number of operations at the end.
   starts: Vec<usize>,
   ends: Vec<usize>,
-  remap: HashMap<BlockId, BlockId>,
   /// Length of the stack they are on.
   depth: usize,
 }
@@ -320,9 +321,6 @@ struct Batch {
   again: bool,
   /// Positions of the strokes in `BlockVirtual::cur`, for blocks with `content_replaced`; built when needed.
   replaced_pos: FastMap<BlockId, FastMap<StrokeId, usize>>,
-  remap: HashMap<BlockId, BlockId>,
-  /// Remaps tagged with the `pending_ops` index of the `CreateBlock` that created them.
-  remap_ops: Vec<(BlockId, BlockId, usize)>,
   /// Steps staged into this batch, in execution order.
   steps: Vec<StagedStep>,
   /// Estimated commit cost (serialize + append + store apply + hit index) in microseconds.
@@ -362,11 +360,21 @@ impl Batch {
     self.doc_op_idx.insert(id, idx);
   }
 
-  fn push_create_block(&mut self, id: BlockId, page: PageId, placed: Arc<Placed>, from: Option<BlockId>) -> usize {
+  fn push_create_block(&mut self, id: BlockId, page: PageId, placed: Arc<Placed>) {
     self.est_commit_us += block_cost_us(&placed.block.content);
-    let idx = self.push(PendingOp::CreateBlock { id, page, placed, from });
+    let idx = self.push(PendingOp::CreateBlock { id, page, placed });
     self.set_op_idx(id, Some(idx));
-    idx
+  }
+
+  /// `now`: the block as it is then.
+  fn push_restore_block(&mut self, id: BlockId, page: PageId, now: &Placed, made: Option<Arc<Placed>>) {
+    // what changes it after this is an operation of its own: others may have changed it as well
+    self.set_op_idx(id, None);
+    self.est_commit_us += match made {
+      Some(_) => block_cost_us(&now.block.content),
+      None => restore_cost_us(&now.block.content),
+    };
+    self.push(PendingOp::RestoreBlock { id, page, made });
   }
 
   /// Merges with the block's earlier update whatever each of them changed: text updates of one batch are all worked out
@@ -542,7 +550,6 @@ impl Batch {
         cur,
         order: None,
         gone: None,
-        again: None,
         touched: false,
         content_replaced: false,
         strokes_from: 0,
@@ -678,6 +685,14 @@ fn block_cost_us(content: &BlockContent) -> u64 {
   }
 }
 
+/// The content is in the store already.
+fn restore_cost_us(content: &BlockContent) -> u64 {
+  match content {
+    BlockContent::Ink(ink) => 15 + ink.strokes.len() as u64 / 64,
+    _ => 15,
+  }
+}
+
 /// Working out an edit copies and compares the text a few times: about 0.2 us per formatted paragraph each.
 fn text_cost_us(items: usize) -> u64 {
   40 + items as u64
@@ -706,6 +721,11 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
       to: Some(t),
       ..
     } if p.block.content == t.block.content => 15,
+    Change::Block {
+      from: Some(p),
+      to: None,
+      ..
+    } => restore_cost_us(&p.block.content),
     Change::Block { from: Some(p), .. } => block_cost_us(&p.block.content),
     Change::Block { from: None, .. } => 15,
     Change::Text(edit) => text_cost_us(edit.items()),
@@ -939,10 +959,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     batch.strokes.reserve(strokes);
     batch.stroke_keys.reserve(strokes);
     let mut iter = changes.into_iter().peekable();
-    while let Some(mut c) = iter.next() {
-      if !batch.remap.is_empty() {
-        c.remap(&batch.remap);
-      }
+    while let Some(c) = iter.next() {
       match c {
         Change::Block { id, page, from, mut to } => {
           if !check && reads_before.is_some_and(|r| self.reads != r) && !self.keep_news(id, &from, &mut to)? {
@@ -973,24 +990,18 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           let mut ready = None;
           self.stage_move(batch, (from, to), &mut ready, check, applied)?;
           while let Some(Change::Move { .. }) = iter.peek()
-            && let Some(mut next) = iter.next()
+            && let Some(next) = iter.next()
           {
-            if !batch.remap.is_empty() {
-              next.remap(&batch.remap);
-            }
             if let Change::Move { from, to } = next {
               self.stage_move(batch, (from, to), &mut ready, check, applied)?;
             }
           }
         }
-        Change::Swap(mut swap_changes) => {
+        Change::Swap(swap_changes) => {
           let Some(Change::Stroke { block, .. }) = swap_changes.first() else {
             continue;
           };
           let block = *block;
-          if !batch.remap.is_empty() {
-            swap_changes.iter_mut().for_each(|sc| sc.remap(&batch.remap));
-          }
           self.load_block(block)?;
           self.ensure_stroke_index(block);
           batch.index_replaced(block);
@@ -1008,24 +1019,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
         Change::Stroke { block, .. } => {
           let mut group = vec![c];
-          while let Some(next) = iter.peek() {
-            let same = match next {
-              Change::Stroke { block: b, .. } => {
-                let mapped = batch.remap.get(b).copied().unwrap_or(*b);
-                mapped == block
-              }
-              _ => false,
-            };
-            if same {
-              let mut next = iter.next().expect("peeked");
-              if !batch.remap.is_empty() {
-                next.remap(&batch.remap);
-              }
-              group.push(next);
-            } else {
-              break;
-            }
-          }
+          let same = |c: &Change| matches!(c, Change::Stroke { block: b, .. } if *b == block);
+          group.extend(std::iter::from_fn(|| iter.next_if(same)));
           self.stage_strokes(batch, block, group, check, applied)?;
         }
       }
@@ -1112,6 +1107,20 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         if cur.is_none() && to.is_none() {
           return Ok(());
         }
+        if check
+          && from.is_none()
+          && let (Some(now), Some(_)) = (&cur, &to)
+        {
+          // another device was faster: redo deletes it all the same, and a delete of a third one is taken back
+          batch.push_restore_block(id, page, now, None);
+          applied.push(Change::Block {
+            id,
+            page,
+            from,
+            to: cur,
+          });
+          return Ok(());
+        }
         if check && cur != from {
           // moved, or edited elsewhere in the text, which `Change::Text` allows for long ones
           let (Some(now), Some(f), Some(t)) = (&cur, &from, &to) else {
@@ -1130,7 +1139,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       batch.ensure_block_virtual(id, page, stored);
       batch.absorb_strokes(id);
     }
-    let now = match to {
+    match to {
       None => {
         let end = batch.pending_ops.len();
         let entry = batch.ensure_block_virtual(id, page, cur.clone());
@@ -1139,27 +1148,31 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
         entry.delete(end);
         batch.push_delete_block(id, page);
-        id
       }
       Some(ref mut t) if cur.is_none() => {
-        let deleted = self.meta().deleted.contains(&id.0) || batch.deletes(id);
-        let new = if deleted { BlockId::new() } else { id };
-        let again = (new != id && matches!(t.block.content, BlockContent::Ink(_))).then_some(id);
-        own(t, new, !check);
-        let placed = Arc::clone(t);
-        let entry = batch.ensure_block_virtual(new, page, None);
-        entry.cur = Some(Arc::clone(&placed));
-        (entry.order, entry.again) = (None, again);
-        entry.content_replaced = true;
-        batch.stroke_delta.remove(&new);
-        // nothing to take over if the layer comes back with all it ever had
-        let from = again.filter(|b| batch.deletes(*b) || !self.has_all_strokes(page, *b, &placed.block.content));
-        let idx = batch.push_create_block(new, page, placed, from);
-        if new != id {
-          batch.remap.insert(id, new);
-          batch.remap_ops.push((id, new, idx));
+        let deleted = batch.deletes(id) || self.meta().deleted.contains(&id.0);
+        if deleted && !check {
+          return Ok(());
         }
-        new
+        let kept = match deleted {
+          true => self.deleted_in(batch, id, t)?,
+          false => None,
+        };
+        let made = deleted && kept.is_none();
+        match kept {
+          // with what others did to it
+          Some((placed, kept)) => (*t, order) = (placed, Some(kept)),
+          None => own(t, id, !check),
+        }
+        let placed = Arc::clone(t);
+        let entry = batch.ensure_block_virtual(id, page, None);
+        (entry.cur, entry.order) = (Some(Arc::clone(&placed)), order);
+        entry.content_replaced = true;
+        batch.stroke_delta.remove(&id);
+        match deleted {
+          true => batch.push_restore_block(id, page, &placed, made.then(|| Arc::clone(&placed))),
+          false => batch.push_create_block(id, page, placed),
+        }
       }
       Some(ref mut t) => {
         let prev = cur.clone().expect("checked");
@@ -1178,17 +1191,59 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           batch.stroke_delta.remove(&id);
         }
         batch.push_update_block(id, page, prev, next, content_changed);
-        id
       }
-    };
-    batch.block_staged(now);
+    }
+    batch.block_staged(id);
     applied.push(Change::Block {
-      id: now,
+      id,
       page,
       from: cur,
       to,
     });
     Ok(())
+  }
+
+  /// What of a deleted block comes back, and every stroke it has or had: mostly just `known`. `None` if the notebook
+  /// has nothing of it.
+  #[allow(clippy::type_complexity)]
+  fn deleted_in(
+    &mut self,
+    batch: &Batch,
+    id: BlockId,
+    known: &Arc<Placed>,
+  ) -> Result<Option<(Arc<Placed>, Arc<[StrokeId]>)>, EditorError> {
+    if let Some(gone) = batch.blocks.get(&id).and_then(|e| e.gone.as_deref()) {
+      let mut order = match &gone.order {
+        Some(order) => Arc::clone(order),
+        None => self.order_in(batch, id),
+      };
+      let mut placed = Arc::clone(&gone.cur);
+      if !gone.ops.is_empty()
+        && let BlockContent::Ink(ink) = &mut Arc::make_mut(&mut placed).block.content
+      {
+        let ops = batch.pending_ops[gone.ops.clone()].iter();
+        order = apply_stroke_ops(&mut ink.strokes, &order, ops.filter_map(|op| op.stroke_op_on(id))).into();
+      }
+      return Ok(Some((placed, order)));
+    }
+    let Source::Store(store) = &mut self.source else {
+      return Ok(None);
+    };
+    store.load_deleted(id)?;
+    let Some(b) = store.deleted_block(id) else {
+      return Ok(None);
+    };
+    let placed = match b.pos == known.pos && b.block == known.block {
+      true => Arc::clone(known),
+      false => Arc::new(Placed {
+        pos: b.pos.clone(),
+        block: b.block.clone(),
+      }),
+    };
+    Ok(Some((
+      placed,
+      store.deleted_stroke_order(id).unwrap_or_default().into(),
+    )))
   }
 
   /// `id` as the operations staged so far leave it, with the order of its strokes where they changed it.
@@ -1219,24 +1274,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if let Some(order) = &entry.order {
       return Arc::clone(order);
     }
-    // made again: the strokes of the block that was deleted, in this batch or before
-    let Some(old) = entry.again else {
-      return self.stroke_order(entry.page, id).into();
-    };
-    let Some(gone) = batch.blocks.get(&old).and_then(|e| e.gone.as_ref()) else {
-      return self.stroke_order(entry.page, old).into();
-    };
-    let before = gone.order.clone().unwrap_or_else(|| self.order_in(batch, old));
-    let BlockContent::Ink(ink) = &gone.cur.block.content else {
-      return before;
-    };
-    let ops = batch.pending_ops[gone.ops.clone()].iter();
-    apply_stroke_ops(
-      &mut ink.strokes.clone(),
-      &before,
-      ops.filter_map(|op| op.stroke_op_on(old)),
-    )
-    .into()
+    self.stroke_order(entry.page, id).into()
   }
 
   /// Whether ink block `id` is `from`, a block without strokes, once everything staged is done.
@@ -1531,7 +1569,15 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           ops.push(Op::PutDocument { document: doc });
           doc_changed = true;
         }
-        PendingOp::CreateBlock { id, page, placed, from } => {
+        PendingOp::RestoreBlock { id, page, made } => {
+          ops.extend(made.map(Arc::unwrap_or_clone).map(|placed| Op::CreateBlock {
+            page,
+            pos: placed.pos,
+            block: placed.block,
+          }));
+          ops.push(Op::RestoreBlock { id });
+        }
+        PendingOp::CreateBlock { id, page, placed } => {
           if self.text.as_ref().is_some_and(|tb| tb.block == id) {
             text_block = Some(Change::Block {
               id,
@@ -1541,7 +1587,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             });
           }
           let placed = Arc::unwrap_or_clone(placed);
-          ops.extend(from.map(|from| Op::TakeStrokeOrder { page, block: id, from }));
           ops.push(Op::CreateBlock {
             page,
             pos: placed.pos,
@@ -1723,16 +1768,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       n => cuts.iter().rev().find(|c| c.0 <= n).map_or(0, |c| c.1),
     };
     let mut done: Vec<Vec<Change>> = batch.steps.drain(..steps).map(|s| s.applied).collect();
-    self.keep_failed_steps(undo, &mut batch, written, total, starts.clone(), ends);
+    self.keep_failed_steps(undo, &mut batch, written, total, starts, ends);
     if steps > 0 {
       let texts: HashSet<BlockId> = done.iter().flatten().filter_map(text_block_of).collect();
       self.sync_text_block_changes(&texts.into_iter().collect::<Vec<_>>(), &mut done);
       done.into_iter().for_each(|c| self.push_done_step(undo, c));
-      let new_ids = batch.remap_ops.iter().filter(|(_, _, idx)| starts[*idx] < written);
-      let remap: HashMap<BlockId, BlockId> = new_ids.map(|&(old, new, _)| (old, new)).collect();
-      if !remap.is_empty() {
-        self.remap_all(&remap);
-      }
       self.invalidate(true);
       self.bounds.clear();
       self.delta_reload();
@@ -1772,7 +1812,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       parts: std::mem::take(&mut batch.parts),
       starts,
       ends,
-      remap: batch.remap.clone(),
       depth: if undo { self.undo.len() } else { self.redo.len() },
     }));
   }
@@ -1800,7 +1839,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       rest.into_iter().rev().for_each(|c| self.push_back_step(undo, c));
       done.into_iter().for_each(|c| self.push_done_step(undo, c));
     }
-    self.remap_all(&failed.remap);
   }
 
   /// The text block of which the log holds the first of two operations, its new place without its new text: that
@@ -1841,7 +1879,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// Updates page cache, bounds, delta, spatial index and remaps once after a successful store write.
+  /// Updates page cache, bounds, delta and spatial index once after a successful store write.
   fn finish_commit_effects(&mut self, batch: &mut Batch, doc_changed: bool) {
     let mut drop_cache = doc_changed;
     let mut drop_index = doc_changed;
@@ -1966,10 +2004,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           hits.remove((block, id));
         }
       }
-    }
-
-    if !batch.remap.is_empty() {
-      self.remap_all(&batch.remap);
     }
   }
 

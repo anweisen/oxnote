@@ -2,7 +2,8 @@
 
 Items: [M12](../milestones/m12-sync-follow-ups.md). Builds on the [store](2026-12-04-m2-store-design.md) and the
 [sync status](2026-12-05-m6-sync-status-design.md) designs. No new dependencies. The folder format went from 1 to 4
-with M12, for the text items (M12-5, M12-7, M12-9); nothing here needed it.
+with M12, for the text items (M12-5, M12-7, M12-9), and to 6 for blocks that come back (M12-14, rules in the store
+design); nothing else here needed it.
 
 ## Conflict copies are segments (M12-1)
 
@@ -212,8 +213,10 @@ The finished list (200) and the counts are kept, so reading the status copies th
 
 - An edit is lost to the **first** delete, in the common order, of its item or of anything that is in. It is reported on
   what that delete named, once, however many levels were deleted. What a deleted item was in is remembered as it was
-  then. The edits of a block that is deleted from a page that is there are lost to that delete for good, wherever the
-  page goes later: they are recorded like `overwritten` and cost nothing after that.
+  then. The edits of a block that is deleted from a page that is there are lost to that delete wherever the page goes
+  later, and cost nothing after that.
+- **A block that is brought back** (M12-14) has all its edits again, so what was lost to its delete is not lost any
+  more: the entries and their count go away. For later deletes of its page the restore counts as a write.
 - Not lost: an edit that one of the deletes up to that first one had seen (somebody removed it knowingly), and an edit
   of a device that had read that the item is gone. The second kind also does not take the place of an older edit that is
   lost, and it counts only for the deletes that device had read: if the page comes back and somebody else deletes it

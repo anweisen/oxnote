@@ -626,7 +626,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(key)
   }
 
-  /// Delete annotations before their printout so undo can restore the printout and remap its id first.
+  /// Annotations are deleted before their printout, so undo brings the printout back first.
   pub(super) fn printout_annotations(&self, page: PageId, selected: &[BlockId]) -> Vec<BlockId> {
     let printouts: HashSet<_> = selected
       .iter()

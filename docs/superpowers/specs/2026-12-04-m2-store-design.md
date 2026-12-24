@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":5,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":6,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -200,10 +200,9 @@ siblings gets a key between theirs, so concurrent inserts never renumber anythin
 | `set_page_background {page, background}` | replace the page background as a whole (`null`: none); M9, see below |
 | `create_block {page, pos, block}` | full `Block` (z-order = `pos`, later is on top) |
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
-| `delete_block {id}` | tombstone |
+| `delete_block {id}` / `restore_block {id}` | hide a block, show it again with all that happened to it meanwhile (M12-14, folder format 6), see below |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
 | `move_strokes {from, to}` | strokes go from the ink blocks `from` (a list) to others and keep their ids; `to` is a list of `{block, strokes, after?}` (M18-5, folder format 5), see below |
-| `take_stroke_order {page, block, from}` | `block`, created next, goes on from the deleted ink block `from`: its strokes have the places they had there (M12-6) |
 | `text_update {text, update}` | Yrs update of a text block's text (M6), for one text only (M12-9): `text` is base64url of the block id (16 bytes) and the text id (8 bytes, little endian): concurrent typing merges per character |
 | `add_asset {asset}` | asset metadata (bytes are in `assets/`) |
 | `put_document {document}` | create or replace a `PdfDocument` (replace_asset and retain_pages produce a new one) |
@@ -217,13 +216,23 @@ ignores `create_page.background` and skips `set_page_background` as an unknown o
 `set_page_background` is last writer wins; the conflict report names its field `background`.
 
 Optional fields that can be cleared (`color`, `size`, `anchor`, `update_entry.parent`) use `null` to clear and absence
-to keep. A create for an id that exists replaces that item's fields (so re-importing is idempotent); a create for a
-deleted id is ignored.
+to keep. A create for an id that exists replaces that item's fields (so re-importing is idempotent), of a deleted block
+too, which stays deleted; a create for any other deleted id is ignored.
 
 Conflict rules, all following from replay order:
 
 - Same field edited on two devices: the later op in total order wins.
-- Delete wins: ops on a tombstoned item are ignored, also if they come later. Undo of a delete is a new create.
+- Delete wins: ops on a deleted page, section or group are ignored, also if they come later.
+- **A deleted block is hidden and keeps its id and content** (M12-14, 2026-12-24). Every op still applies to it, out of
+  sight, and `restore_block`, which is what undo writes, shows what came out: the strokes, moves and typing of all
+  devices, once, at its place. Nothing is copied, so two devices that bring the same block back have nothing to merge.
+  `turn` in the log envelope counts the changes: a delete writes 1, the restore after it 2, the next delete 3, always
+  one more than what the writer sees. The highest one holds, odd is deleted. That is a maximum, so neither the order of
+  the logs nor a late file matters: both delete, one or both restore: there; one deletes again after that: gone.
+  Deleted blocks are in pages of their own (`PageData::trash`, 256 KB of blocks each, or one larger block), which are
+  in the snapshot cache like any page and are loaded only when an op names a block in them, so a page with much deleted
+  ink opens no slower. They are never cleaned up: the log holds their content anyway. A PDF document is still replaced
+  as a whole (`put_document`): only the blocks and layers on its pages follow this rule.
 - A move that would put a group inside itself or its descendants is ignored.
 - An item whose parent is missing or deleted is hidden, not lost: it reappears if the parent appears.
 - `add_strokes` with a stroke id that is already on the block replaces that stroke in place (same list position), so
@@ -235,27 +244,16 @@ Conflict rules, all following from replay order:
   the nearest earlier stroke that is still there, else to the start, and neighbours that come back later are in order
   too. The state gives every stroke a block ever had a sortable label (`oxnote-store/src/stroke_index.rs`); erasing sets
   a bit in it, so no other stroke is touched. The page file holds id and place of the erased ones, about 20 bytes each.
-  A whole new content counts what it leaves out as erased, and what it has as there again: ink that
-  another device erased comes back with an undone layer deletion, and is not erased any more.
+  A whole new content counts what it leaves out as erased, and what it has as there again.
 - A stroke is in one ink block at a time (M18-5, 2026-12-24): the later of two `move_strokes` decides where, and takes
-  it out of wherever it was. An erased stroke stays erased; a move to a block that is gone does nothing. What another
-  device writes for a stroke in the block it knew it in (`add_strokes`, `remove_strokes`, a whole new content) holds for
-  the stroke where it is by then: a later change brings it back to that block, an erase erases it. For this a page keeps
-  the ids of the strokes a `move_strokes` ever named, erased ones too (16 bytes each); a page without any does no extra
-  work. Limits: ink moved into a layer that another device deletes at the same time goes with it, and an erase that
-  names a deleted block does not reach a stroke that was moved out of it. While the log with the move is missing, or
-  only a part of it is there, a stroke can show in both blocks, or in the one it left; with that log it is right again.
-  After an erase that missed it, the stroke stays in sight while its id counts as erased: a later `add_strokes` without
-  `revive`, such as a new width, is ignored; erasing it again works, and an undo that
-  brings it back in another layer takes it out of this one. That needs three edits at once: ink moved out of a
-  layer, the layer deleted, and the ink erased under the id of that layer. A move that finds none of its blocks, neither
-  a source nor a target, leaves no trace, so a later undo on two devices could show such a stroke twice.
-- A deleted ink block leaves the order of its strokes in the page (16 bytes each). Undo makes the block again under
-  another id, as a deleted id never comes back, and `take_stroke_order` before its `create_block` hands the order over.
-  If another device took it first, the order comes from the block that has it now. Without strokes to hand over (the
-  layer comes back with all it ever had) the operation is not written. Limit: strokes that one device draws in a layer
-  while another deletes it are not in that order. If the first one deletes the layer too, undoes that and draws on, its
-  newest strokes can end up at the bottom of the layer, the same on every device.
+  it out of wherever it was. An erased stroke stays erased; a move to a block that nobody made does nothing. What
+  another device writes for a stroke in the block it knew it in (`add_strokes`, `remove_strokes`, a whole new content)
+  holds for the stroke where it is by then: a later change brings it back to that block, an erase erases it. For this a
+  page keeps the ids of the strokes a `move_strokes` ever named, erased ones too, with the block each is in (32 bytes
+  each); a page without any does no extra work. Deleted blocks count like others (M12-14): ink moved into a layer that
+  another device deletes at the same time goes with it (reported) and is back with it, and an erase that names a deleted
+  block reaches a stroke that was moved out of it. While the log with the move is missing, or only a part of it is
+  there, a stroke can show in both blocks, or in the one it left; with that log it is right again.
 - Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries
   `revive: true`, which only an intentional restore sets (undo of an erase, redo, a new stroke). So a stroke moved
   (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does
@@ -306,7 +304,8 @@ Conflict rules, all following from replay order:
   ids of texts (M12-9) and for updates that wait or fail (M12-8), 11 for the newest write of each device and the
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
   places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6), 15 for strokes that moved to
-  another block (M18-5) and 16 for what a writer had not read and the newest write in each segment (M12-11). Format 4
+  another block (M18-5), 16 for what a writer had not read and the newest write in each segment (M12-11) and 18 for
+  deleted blocks and their turns (M12-14; 17 was given to M18-6). Format 4
   snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
   before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
   before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from

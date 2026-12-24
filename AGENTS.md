@@ -87,6 +87,9 @@ Edit this file (`AGENTS.md`); `CLAUDE.md` only imports it for Claude Code (2026-
   for writing are opened with an `Installation` (`Store::open_as`), which holds the id, the records of the own logs and the
   writer lock; call `Store::end_session` after the last edit, or it counts as a crash. `Store::open(device)` is for tests
   and `--device`. Rules and limits: `docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md`.
+- (2026-12-24) A deleted block is hidden, not gone (M12-14): it keeps its id and content and every op still applies to
+  it, undo writes `restore_block`, and the highest `turn` in the logs decides whether it is there. Never copy a block
+  under a new id to bring it back: two devices would make two. Pages, sections and groups still end with their delete.
 
 ## Gotchas
 

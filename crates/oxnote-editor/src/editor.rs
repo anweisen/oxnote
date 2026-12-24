@@ -979,17 +979,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     order.unwrap_or_default()
   }
 
-  /// Whether `content` has every stroke that ink block `block` has or had, in its order.
-  fn has_all_strokes(&self, page: PageId, block: BlockId, content: &BlockContent) -> bool {
-    match content {
-      BlockContent::Ink(ink) => self
-        .stroke_order(page, block)
-        .iter()
-        .eq(ink.strokes.iter().map(|s| &s.id)),
-      _ => true,
-    }
-  }
-
   fn ensure_stroke_index(&mut self, block: BlockId) {
     match &mut self.source {
       Source::Store(s) => s.ensure_stroke_index(block),

@@ -281,8 +281,7 @@ fn random_history(seed: u64) {
   }
 }
 
-/// `OXNOTE_LAYER_ORDER=3000` runs that many. Seeds 7065 and 19286 fail: both devices delete a layer in which one drew
-/// after the other had deleted it (a known limit, see "conflict rules" in the store design).
+/// `OXNOTE_LAYER_ORDER=3000` runs that many.
 #[test]
 fn two_editors_never_see_strokes_change_places() {
   let rounds = std::env::var("OXNOTE_LAYER_ORDER").map_or(200, |n| n.parse().unwrap());

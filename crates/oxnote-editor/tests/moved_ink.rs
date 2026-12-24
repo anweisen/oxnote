@@ -583,8 +583,7 @@ fn random_history(seed: u64) {
         all.insert(i, ed);
         "restart"
       }
-      // one device only: a layer that two delete and bring back is there twice, as a picture would be
-      13 if erasing && i == 2 && rng.below(3) == 0 => {
+      13 if erasing && rng.below(3) > 0 => {
         let blocks = all[i].page().unwrap().blocks;
         let layers = blocks.iter().filter(|b| matches!(b.content, BlockContent::Ink(_)));
         let layers: Vec<_> = layers.map(|b| Item::Block(b.id)).collect();
