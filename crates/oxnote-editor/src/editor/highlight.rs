@@ -125,11 +125,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Some((doc.asset, doc.page(page.page)?.source_index))
   }
 
-  /// Whether a picture above block `block` is at `p`.
+  /// Whether a picture above block `block` is at `p`; a text box with one counts as a whole ([`geom::hides_ink`]).
   pub(super) fn picture_above(&mut self, block: BlockId, p: Point) -> Result<bool, EditorError> {
     let above = self.cache()?.order.iter().rev().take_while(|b| **b != block);
     for id in above.copied().collect::<Vec<_>>() {
-      if matches!(self.loaded(id), Some(b) if matches!(b.block.content, BlockContent::Image(_)))
+      if self.loaded(id).is_some_and(|b| geom::hides_ink(&b.block.content))
         && self.block_rect(id)?.is_some_and(|r| geom::contains(&r, p))
       {
         return Ok(true);

@@ -230,6 +230,8 @@ Status: in progress since 2026-12-24 (found in the review of M18-4, 2026-12-22).
   imported blocks 12.3 and 19.3 ms. Dropped beside a picture, picked up and dragged: unchanged. Up to 256 strokes the
   page is not prepared again after the drop, which it was before.
 - Ink selected together with the PDF page it is on moved twice as far as the page; fixed.
+- A highlighter stroke that starts on a text box with a picture does not mark PDF text below the box any more. The
+  whole box counts, as for the layer the ink goes to. Without a picture in it the text is marked as before.
 
 Problem:
 - Ink dragged or pasted onto a picture that lies above its layer shows on the picture while it is dragged and is hidden

@@ -1,6 +1,11 @@
 //! The highlighter on PDF text (M18-2): what becomes a mark on the line, and what stays as drawn.
 
-use oxnote_core::{BlockContent, InkTool, NotebookId, PageId, Point, Rect, SectionId, Size, Stroke, StrokeId};
+use std::collections::HashMap;
+
+use oxnote_core::{
+  Block, BlockContent, InkTool, NotebookId, PageId, Point, Rect, SectionId, Size, Stroke, StrokeId, TextContent,
+  TextItem,
+};
 use oxnote_editor::{Editor, InkStyle, Item, PdfInsert, PointerKind, Sample, Tool};
 use oxnote_pdf::testpdf::{self, TestPage, text_lines};
 use oxnote_pdf::{PageLines, TextLine};
@@ -824,4 +829,37 @@ fn a_picture_over_the_text_is_not_marked_through() {
   assert_eq!(layers(&h), [1, 2], "the drawn ink");
   assert!(h.ed.undo().unwrap());
   assert_eq!(layers(&h), [1, 1]);
+}
+
+/// The same for a picture inside a text box, where the whole box counts, as for the layer the ink goes to (M18-5).
+#[test]
+fn a_picture_in_a_text_box_is_not_marked_through() {
+  for with_picture in [true, false] {
+    let mut h = host(text()).ready();
+    let page = h.ed.page_id().unwrap();
+    let mut items = vec![TextItem::Paragraph(Default::default())];
+    if with_picture {
+      items.push(TextItem::Image(Default::default()));
+    }
+    let at = Point::new(AT.x, AT.y + mid(3) - 4.0);
+    let block = Block::new(at, BlockContent::Text(TextContent { items }));
+    let id = block.id;
+    let pos = "a5".to_string();
+    let op = Op::CreateBlock { page, pos, block };
+    h.ed.store_mut().unwrap().apply(vec![op], 0).unwrap();
+    h.ed.open_page(page).unwrap();
+    h.ed
+      .set_block_bounds(HashMap::from([(id, Rect::new(at.x, at.y, 400.0, 100.0))]));
+    h.read_lines();
+    let y = mid(5) + 2.0;
+    let drawn = path((x(3), y), (x(20), y), |_| (0.0, 0.0));
+    let s = h.draw(&drawn);
+    match with_picture {
+      true => assert!((s[0].bounds().unwrap().origin.y - y).abs() < 0.06, "as drawn"),
+      false => covers(&s[0], (x(3), x(20)), mark(5)),
+    }
+    // beside the box
+    let s = h.draw(&along(1, x(3), x(20)));
+    covers(&s[0], (x(3), x(20)), mark(1));
+  }
 }
