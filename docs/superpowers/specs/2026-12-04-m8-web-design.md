@@ -166,7 +166,8 @@ serve. `wasm-bindgen-cli` must match the `wasm-bindgen` version in `Cargo.lock`.
 
 ## Download size (2026-12-05)
 
-The `web` profile (`opt-level = "z"`, `oxnote-ink` at 3 since M19-10, fat LTO, one codegen unit, stripped) is what `build-web.sh` builds by default
+The `web` profile (`opt-level = "z"`, `oxnote-ink` at 3 since M19-10, fat LTO, one codegen unit, stripped) is what
+`build-web.sh` builds by default
 and what ships; `panic = "abort"` is already the wasm32 default. Measured on a 16-core dev machine (Rust 1.98.1,
 fresh target dir, `gzip -9` of `oxnote_web_bg.wasm` after `wasm-bindgen`; about 4.5 MB of it is data, mostly embedded
 fonts):

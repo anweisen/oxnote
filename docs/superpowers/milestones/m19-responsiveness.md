@@ -392,13 +392,14 @@ again. The desktop built it on the UI thread as well, after the page was shown a
 
 **Design (2026-12-24, `oxnote-editor/src/editor/hits.rs`).** The index is filled in steps, and a touch never waits for it:
 
-- `start_hits` and `go_on_hits` take the strokes in, block by block, until the host's time is up. The browser does it in
-  tasks of 6 ms, 2 ms after a frame while frames are drawn, and never before a frame that is asked for, a page on its way
-  or ink that is still being sent to the GPU (steps beside it made the next page switch wait). The desktop does 1 ms every 5 ms. Both begin when the eraser or lasso is chosen, once the page is there.
-- The first touch before that notes where the waiting strokes lie (one pass over their points, dropped when the index is
-  complete). Each touch then takes in the strokes near it before it looks them up, so it goes through the same index and
-  the same edits as later: nothing is missed or erased twice, and undo is the same single step. The lasso looks at the
-  same list.
+- `start_hits` and `go_on_hits` work until the host's time is up: first they note where every stroke lies, then they take
+  the strokes in, block by block. They begin when the eraser or lasso is chosen, once the page is there.
+- Input and frames go before them. Browser: nothing while a pointer is down or ink is still being sent to the GPU, one
+  step of 2 ms right after each frame, and steps of 6 ms one after the other only once no frame came for 100 ms. Desktop:
+  steps of 1 ms, one after each frame, every 5 ms once no frame came for 100 ms, none during a stroke.
+- A touch before the areas are noted notes the rest of them itself (one pass over their points). Each touch then takes in
+  the strokes near it before it looks them up, so it goes through the same index and the same edits as later: nothing is
+  missed or erased twice, and undo is the same single step. The lasso looks at the same areas.
 - Edits, undo and strokes that move put theirs in at once. A stroke that comes or goes in the block that is half done has
   its strokes gone through again; those already in are skipped. What drops the index (ink from another device, a moved
   layer) drops the unfinished one, and the next touch or step starts anew.
@@ -407,23 +408,31 @@ Weighed against it: a worker thread (none on the web, and edits would have to be
 strokes directly at each touch (reads all points of the page again for each sample, a second way to hit test).
 
 Found on the way: a tap with the lasso on two strokes that cross selected either of them, depending on the order in the
-index; now the one drawn last. The first lasso on a large layer looked each stroke up by going through the layer.
+index; now the one that lies on top as drawn (highlighters are below all other ink). The first lasso on a large layer
+looked each stroke up by going through the layer.
 
-Numbers (2026-12-24, before -> after, median ms of the longest call; Chromium with a software GPU on a shared machine,
-8 each, stalls of 25 to 45 ms at random places in both builds):
+Numbers (2026-12-24, before -> after, median ms of the longest call; Chromium with a software GPU, the `web` profile, a
+shared machine whose CPU quota stops everything for 20 to 35 ms now and then, in both builds):
 
 | Touch | 800 | 8,000 | 20,000 | 8,000 mixed |
 |---|---|---|---|---|
-| eraser, right after the switch | 2.2 -> 2.9 | 24.5 -> 6.0 | 51.8 -> 29.0 | 17.4 -> 6.1 |
-| eraser, later | 3.0 -> 0.3 | 52.8 -> 0.6 | 82.5 -> 0.4 | 49.8 -> 0.4 |
-| lasso, right after the switch | 1.9 -> 2.0 | 18.0 -> 6.1 | 46.4 -> 7.6 | 17.5 -> 6.1 |
-| lasso, later | 2.5 -> 0.4 | 58.5 -> 0.3 | 89.1 -> 0.4 | 39.4 -> 0.5 |
-| native, eraser at once | 1.4 -> 0.2 | 13.2 -> 2.6 | 32.7 -> 8.3 | |
-| page there, eraser chosen | 30 -> 30 | 230 -> 228 | 448 -> 426 | 385 -> 379 |
+| eraser, right after the switch | 3.8 -> 2.0 | 26.3 -> 6.0 | 71.2 -> 31.9 | 29.2 -> 25.7 |
+| eraser, later | 3.9 -> 0.4 | 45.4 -> 0.6 | 111.8 -> 0.4 | 48.7 -> 0.8 |
+| lasso, right after the switch | 3.4 -> 2.0 | 26.6 -> 6.0 | 69.8 -> 34.3 | 29.7 -> 27.1 |
+| lasso, later | 3.7 -> 0.4 | 52.4 -> 0.5 | 102.3 -> 0.5 | 31.9 -> 0.7 |
+| native, eraser at once | 1.4 -> 0.1 | 11.3 -> 1.4 | 29.9 -> 5.5 | |
+| page there, eraser chosen | 41 -> 40 | 346 -> 321 | 619 -> 646 (base again 640) | 634 -> 606 |
 
-A touch during the switch also contains the step that shows the page, as before. The index of 20,000 strokes takes 2 %
-more memory (41.5 -> 42.2 MB). Frames: `bench --matrix --quick` 148 cells and `--matrix small` 148 cells, none slower.
+The 32 ms at 20,000 strokes are not the touch: it takes 6.6 to 12 ms, and one of the steps after it is stopped by the CPU
+quota, as is plain JavaScript that spins in their place. The touch took 12.5 ms in the shipped profile (optimised for
+size) before `oxnote-ink` got `opt-level = 3` there (9 KB more download). Frames right after the switch, 2 s of panning,
+wheel and writing on 20,000 strokes: no difference beyond that between two runs of the same build. `bench --matrix
+--quick`: 148 cells, none slower. Memory: 42 to 43 MB for 20,000 strokes (2 % more than before) for each page opened with
+the eraser or lasso chosen, also when it is only looked at. Speed goes before memory here; it is freed when the page or
+the notebook is left.
 
 Tests: `touches_find_the_same_strokes_while_they_are_made_ready` (random, against the complete index),
 `the_first_touch_takes_in_only_the_strokes_near_it`, `a_tap_selects_the_stroke_drawn_last`,
-`the_eraser_does_not_wait_for_the_strokes_of_a_page` (desktop) and `firstTouch` in `web/test/budgets.js`.
+`a_tap_selects_a_highlighter_only_without_other_ink`, `an_index_that_is_being_filled_keeps_its_room`,
+`the_eraser_does_not_wait_for_the_strokes_of_a_page` (desktop), `firstTouch` and `strokesBesideInput` in
+`web/test/budgets.js`.
