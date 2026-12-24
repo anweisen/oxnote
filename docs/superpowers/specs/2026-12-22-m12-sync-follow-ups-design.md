@@ -113,8 +113,37 @@ read-only (app) or is refused (CLI), so app and CLI one after the other keep one
   hidden elsewhere until those logs return.
 - A box that was lost with an older folder and written as a new one stands beside the old one when that comes back, with
   the text both have. The same if it was closed while the log that created it was unreadable.
-- Two browser tabs that save the same folder overwrite each other's log file, as before M12: the web has no lock
-  (M12-4).
+- Web: a log that another program changes to the same size and date, or between the last look and the end of the
+  save, is overwritten (below).
+
+## Web: one writer (M12-4)
+
+The web keeps its edits in memory and replaces whole files when it saves, so the checks the store makes at an append do
+not see the folder. Two things keep writers apart; what follows from them is decided by the store's rules above.
+
+**The lock.** A tab holds the Web Lock `oxnote <notebook id> <device id>` for the notebook it writes. Copies of a
+notebook share both ids, as on the desktop: a copy whose log is whole opens read-only while the other is open, one that
+lacks operations gets an id of its own and both write. Web Locks answer later, the store asks at once: so the page
+takes the locks it may need before it reads the log, and one for a **spare** id nobody has yet, which is the store's next
+new id (`MemoryInstallation::set_locks`). A tab without the lock opens read-only and waits. It gets the lock when the
+writer closes, crashes or opens another notebook, reads the folder and says that it writes now, without a click.
+
+**Hidden tabs.** Only a visible tab waits for the lock, so a hidden one, which the browser may freeze, never takes the
+notebook from the tab somebody looks at. A hidden or frozen tab that writes keeps its lock: its unsaved edits are in its
+memory only, and the other tabs read until it is closed or discarded. Nothing is lost by the wait.
+
+**The look before a save.** The page remembers size and date of each log file as it read or wrote it. A save writes the
+new bytes beside the log (`createWritable`), looks at size and date again and lets them take the log's place (`close`).
+If they differ, nothing is replaced: the folder's changed files are read and the store follows (`Store::follow_folder`).
+The log is still this device's: the id stays. It is somebody else's: the store goes on under the spare id, and the
+operations no file holds are written again at the end of the new log, with new numbers, the ids of their texts and what
+they had seen, so no clash is reported. The log is only read whole if size or date differ.
+
+**What is left.** From the answer to the last look to the end of `close()`, the API has no way to replace a file only if
+it is unchanged: what another program writes then is lost. A log changed to the same size and date is not noticed.
+
+**Without Web Locks** (an old browser, a page that is not served securely) every tab opens for writing and saves; only
+the look keeps them apart, and the second to save goes on under a new id.
 
 ## Deletes report every lost edit (M12-2)
 
@@ -187,4 +216,8 @@ replay does. The folder format stays 4. Reporting only: the merged notebook does
 - The kept list (`oxnote-store/src/conflict.rs`): random operations of up to six devices, some with a device id used
   twice, on a list of 4; after each one the kept list is the one worked out anew and the one from a snapshot, and the
   counts are those of a list without a limit (`OXNOTE_KEPT_LIST` for more rounds).
+- One writer on the web: `oxnote-store/tests/clones.rs` (`follow_folder`: unsaved operations, typing and segments move
+  on, an unchanged log keeps its id, a host with locks writes only under them), `oxnote-web/src/notebook.rs`, and
+  `web/test/tabs.js` in the browser on a real shared folder: two and three tabs, a clone's log before and during a save,
+  no Web Locks, a copy, a new date alone. Each counts every operation in the folder.
 - The replay fuzz target also reads copies.

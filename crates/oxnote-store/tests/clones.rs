@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use oxnote_core::{NotebookId, PageId, SectionId};
 use oxnote_store::{
-  FOLDER_FORMAT, Installation, Level, Lock, MemoryInstallation, MemoryStorage, OwnLog, Storage, Store, StoreError,
+  FOLDER_FORMAT, Installation, Level, Lock, MemoryInstallation, MemoryStorage, Op, OwnLog, Storage, Store, StoreError,
 };
 use uuid::Uuid;
 
@@ -1483,4 +1483,257 @@ fn an_older_folder_is_noticed_right_after_a_full_segment() {
   store.storage_mut().inner = old;
   write(&mut store, &["new"]);
   assert_ne!(store.device(), device(1));
+}
+
+/// A store whose storage is a copy of `folder`, saved now and then, as in a browser tab.
+struct Tab {
+  store: Store<MemoryStorage>,
+  before: MemoryStorage,
+  saved: MemoryStorage,
+}
+
+impl Tab {
+  fn open(folder: &MemoryStorage, me: &MemoryInstallation) -> Self {
+    let mut store = open(folder.clone(), me);
+    store.end_session();
+    Self {
+      store,
+      before: folder.clone(),
+      saved: folder.clone(),
+    }
+  }
+
+  fn save(&mut self) -> MemoryStorage {
+    self.saved = self.store.storage().clone();
+    self.saved.clone()
+  }
+
+  fn follow(&mut self, folder: &MemoryStorage) {
+    let len = |files: &MemoryStorage, p: &str| files.files().get(p).map_or(0, |d| d.len() as u64);
+    let (saved, before) = (&self.saved, &self.before);
+    let news = self
+      .store
+      .follow_folder(|p| len(saved, p), |p| len(before, p), |s| *s = folder.clone());
+    assert!(news.unwrap() > 0);
+    self.saved = folder.clone();
+  }
+}
+
+fn grown(folder: &MemoryStorage, profile: &MemoryInstallation, titles: &[&str]) -> MemoryStorage {
+  let (folder, device) = session(folder.clone(), &copy_of(profile), titles);
+  assert_eq!(device, self::device(1));
+  folder
+}
+
+#[test]
+fn unsaved_operations_move_on_when_a_clone_continued_the_log() {
+  let me = installation(1);
+  let folder = written(&me);
+  // less and more than what is not saved
+  for theirs in [&["a"][..], &["a", "b", "c", "d"]] {
+    let me = copy_of(&me);
+    let mut tab = Tab::open(&folder, &me);
+    let folder = grown(&folder, &me, theirs);
+    write(&mut tab.store, &["mine", "mine too"]);
+    tab.follow(&folder);
+    assert_ne!(tab.store.device(), device(1));
+    write(&mut tab.store, &["later"]);
+    let saved = tab.save();
+    assert_eq!(
+      saved.files().get(&log(device(1), 0)),
+      folder.files().get(&log(device(1), 0)),
+      "their log is left alone"
+    );
+    let mut all = vec!["later", "mine", "mine too", "one", "two"];
+    all.extend(theirs);
+    all.sort();
+    for store in [&tab.store, &open(saved.clone(), &installation(9))] {
+      assert_eq!(
+        (titles(store), problems(store)),
+        (all.iter().map(|t| t.to_string()).collect(), vec![])
+      );
+    }
+    tab.store.end_session();
+    assert_eq!(
+      open(saved, &me).device(),
+      tab.store.device(),
+      "the next session goes on as the new one"
+    );
+  }
+}
+
+#[test]
+fn an_edit_that_moved_on_knows_what_it_was_made_on() {
+  let me = installation(1);
+  let folder = written(&me);
+  let page = PageId(Uuid::new_v5(&S.0, b"one"));
+  let rename = |title: &str| Op::UpdatePage {
+    id: page,
+    title: Some(title.into()),
+    level: None,
+    section: None,
+    pos: None,
+    modified_ms: None,
+  };
+  let mut tab = Tab::open(&folder, &me);
+  tab.store.apply(vec![rename("mine")], 0).unwrap();
+  tab.follow(&grown(&folder, &me, &["a"]));
+  assert_eq!(
+    tab.store.sync_status().conflict_count,
+    0,
+    "it had seen the page it renames"
+  );
+  // and not what the clone did with it
+  let me = copy_of(&me);
+  let mut tab = Tab::open(&folder, &me);
+  let mut clone = open(folder.clone(), &copy_of(&me));
+  clone.apply(vec![rename("theirs")], 0).unwrap();
+  tab.store.apply(vec![rename("mine")], 0).unwrap();
+  tab.follow(clone.storage());
+  assert_eq!(tab.store.sync_status().conflict_count, 1);
+  assert!(titles(&tab.store).contains(&"mine".into()));
+}
+
+#[test]
+fn typing_that_is_not_saved_moves_on_with_its_text() {
+  let me = installation(1);
+  let folder = written(&me);
+  let mut tab = Tab::open(&folder, &me);
+  let page = PageId(Uuid::new_v5(&S.0, b"one"));
+  let block = oxnote_core::Block::new(oxnote_core::Point::ZERO, text("hello"));
+  let id = block.id;
+  let pos = "a0".into();
+  tab.store.apply(vec![Op::CreateBlock { page, pos, block }], 0).unwrap();
+  let shown = |s: &Store<MemoryStorage>| s.block(id).unwrap().unwrap().block.content;
+  let oxnote_core::BlockContent::Text(mut now) = shown(&tab.store) else {
+    panic!()
+  };
+  let oxnote_core::TextItem::Paragraph(p) = &mut now.items[0] else {
+    panic!()
+  };
+  p.runs[0].text.push_str(" world");
+  let typed = tab.store.text_update(id, &now).unwrap().unwrap();
+  tab.store.apply(vec![typed], 0).unwrap();
+  let before = shown(&tab.store);
+  tab.follow(&grown(&folder, &me, &["a"]));
+  assert_eq!(shown(&tab.store), before);
+  assert_eq!(shown(&open(tab.save(), &installation(9))), before);
+}
+
+#[test]
+fn what_was_saved_and_overwritten_is_written_again() {
+  let me = installation(1);
+  let folder = written(&me);
+  let mut tab = Tab::open(&folder, &me);
+  write(&mut tab.store, &["saved"]);
+  tab.save();
+  write(&mut tab.store, &["unsaved"]);
+  // somebody replaced the file with a version that has other operations, the old one or none
+  let mut gone = folder.clone();
+  gone.delete(&log(device(1), 0));
+  for (folder, left) in [
+    (
+      grown(&folder, &me, &["a"]),
+      &["a", "one", "saved", "two", "unsaved"][..],
+    ),
+    (folder.clone(), &["one", "saved", "two", "unsaved"]),
+    (gone, &[]),
+  ] {
+    let mut tab = Tab {
+      store: Store::open_as(tab.store.storage().clone(), Some(MemoryStorage::new()), copy_of(&me)).unwrap(),
+      before: tab.before.clone(),
+      saved: tab.saved.clone(),
+    };
+    tab.follow(&folder);
+    assert_ne!(tab.store.device(), device(1));
+    match left {
+      // their section is gone too, but the pages are in the log for when it returns
+      [] => assert_eq!(tab.store.op_count(), 2),
+      _ => assert_eq!(
+        (titles(&tab.store), problems(&tab.store)),
+        (left.iter().map(|t| t.to_string()).collect(), vec![])
+      ),
+    }
+  }
+}
+
+#[test]
+fn an_unchanged_log_keeps_its_id_and_the_unsaved_operations() {
+  let me = installation(1);
+  let folder = written(&me);
+  let mut tab = Tab::open(&folder, &me);
+  write(&mut tab.store, &["mine"]);
+  let mut theirs = folder.clone();
+  let (other, _) = session(folder, &installation(2), &["other"]);
+  copy_files(&other, &mut theirs);
+  tab.follow(&theirs);
+  write(&mut tab.store, &["later"]);
+  assert_eq!(tab.store.device(), device(1));
+  let folder = tab.save();
+  assert_eq!(
+    titles(&open(folder.clone(), &installation(9))),
+    ["later", "mine", "one", "other", "two"]
+  );
+  assert_eq!(problems(&open(folder, &installation(9))), [""; 0]);
+}
+
+#[test]
+fn unsaved_segments_move_on_together() {
+  let me = installation(1);
+  let folder = written(&me);
+  let mut tab = Tab::open(&folder, &me);
+  tab.store.set_segment_limit(1);
+  write(&mut tab.store, &["m1", "m2"]);
+  tab.save();
+  write(&mut tab.store, &["m3", "m4"]);
+  let theirs = grown(&tab.saved, &me, &["a"]);
+  tab.follow(&theirs);
+  assert_ne!(tab.store.device(), device(1));
+  let fresh = open(tab.save(), &installation(9));
+  assert_eq!(titles(&fresh), ["a", "m1", "m2", "m3", "m4", "one", "two"]);
+  assert_eq!(problems(&fresh), [""; 0]);
+}
+
+#[test]
+fn a_host_with_locks_writes_only_under_them() {
+  let me = installation(1);
+  let folder = written(&me);
+  let spare = device(50);
+  me.set_locks(NOTEBOOK, [spare], Some(spare));
+  let mut second = open(folder.clone(), &me);
+  assert!(second.is_read_only());
+  assert_eq!(second.device(), device(1), "the one to wait for");
+  assert_eq!(me.spare(), Some(spare));
+  // the first one saved and closed
+  let first = copy_of(&me);
+  *second.storage_mut() = session(folder.clone(), &first, &["first"]).0;
+  me.load_json(&first.to_json());
+  assert!(!second.retry_writing().unwrap(), "not without the lock");
+  me.set_locks(NOTEBOOK, [device(1), spare], Some(spare));
+  assert!(second.retry_writing().unwrap());
+  assert!(second.take_news() > 0);
+  write(&mut second, &["second"]);
+  assert_eq!(titles(&second), ["first", "one", "second", "two"]);
+  assert_eq!(second.device(), device(1));
+  // a clone's operations arrive: the id that is locked already is the next one, then one the host has to lock
+  for id in [Some(spare), None] {
+    let log = log(second.device(), 0);
+    let mut data = second.storage().files()[&log].clone();
+    let line = data.split_inclusive(|b| *b == b'\n').next_back().unwrap().to_vec();
+    let line = String::from_utf8(line).unwrap();
+    let env: oxnote_store::Envelope = serde_json::from_str(&line).unwrap();
+    let env = oxnote_store::Envelope {
+      seq: env.seq + 1,
+      clock: env.clock + 1,
+      ..env
+    };
+    data.extend(serde_json::to_vec(&env).unwrap());
+    data.push(b'\n');
+    second.storage_mut().put(&log, data);
+    second.refresh().unwrap();
+    assert!(!second.is_read_only());
+    assert_eq!(id.unwrap_or(second.device()), second.device());
+    assert_eq!(me.spare(), None);
+    write(&mut second, &["third", "fourth"]);
+  }
 }

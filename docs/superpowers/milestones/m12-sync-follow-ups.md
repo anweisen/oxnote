@@ -123,7 +123,18 @@ size of a text operation does not grow with the unchanged text.
 
 ### M12-4 Two browser tabs saving one folder overwrite each other
 
-Status: open (from the M12-1 review, 2026-12-22; older than M12).
+Status: in progress, implemented 2026-12-24, review open (from the M12-1 review, older than M12). Rules and limits:
+`docs/superpowers/specs/2026-12-22-m12-sync-follow-ups-design.md` (Web: one writer).
+
+- One tab writes a notebook as this browser's device (Web Locks). Another one opens it read-only with the desktop's
+  words and goes on by itself, with what the first one saved, once that closes or opens another notebook.
+- A save looks at size and date of the log right before it replaces it. A changed log is read first; if it is somebody
+  else's, the tab goes on under a new id and takes what it had not saved along (`Store::follow_folder`).
+- Left: what another program writes to the log between that look and the end of `close()` is lost. A tab without Web
+  Locks has only the look.
+- Measured (Chromium, interleaved with the version before, medians): save of a 1 MB log 13.9 to 10.4 ms, of a 50 MB log
+  18.2 to 15.0 ms, longest task in it 0.7 to 0.8 and 1.3 to 1.4 ms (lowest 0.6 and 0.6, 1.0 and 1.1); opening 35 to
+  32 and 190 to 177 ms; strokes, typing and memory unchanged.
 
 Problem: the web saves its log by replacing the whole file. Two tabs with the same folder, or a tab and a sync client
 that delivers a clone's log meanwhile, overwrite each other's operations. The web has no writer lock, and it does not

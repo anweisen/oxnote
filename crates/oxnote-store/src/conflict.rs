@@ -1042,6 +1042,12 @@ impl ConflictTracker {
     self.seen.get(&device)?.values().next_back()
   }
 
+  /// What `device` had seen when it wrote its operation `seq`.
+  pub(crate) fn seen_at(&self, device: Uuid, seq: u64) -> Option<&BTreeMap<Uuid, u64>> {
+    let (_, seen) = self.seen.get(&device)?.range(..=seq).next_back()?;
+    Some(seen)
+  }
+
   /// The next op has a `seen`, and its seq is not after all of its device that were applied: it says more about those,
   /// which were already compared.
   pub(crate) fn seen_again(&mut self) {

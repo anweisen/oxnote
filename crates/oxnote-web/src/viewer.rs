@@ -25,7 +25,9 @@ use web_sys::js_sys::{Uint8Array, Uint8ClampedArray};
 
 use crate::keys::{TextKey, text_key};
 use crate::lazy::{LazyAssets, Next};
-use crate::notebook::{AssetFetch, Inserted, Opened, PageStorage, open_files, tree_from_index};
+use crate::notebook::{
+  AssetFetch, FolderNews, HeldLocks, Inserted, Opened, PageStorage, lock_candidates, open_files, tree_from_index,
+};
 use crate::tiles::{Rendering, Strips, TicketBook, TileRenderer, may_start};
 
 /// Time between two displayed frames.
@@ -119,6 +121,7 @@ pub struct Viewer {
   webgl: bool,
   files: Vec<(String, Vec<u8>)>,
   unreadable: Vec<(String, String)>,
+  gone: Vec<String>,
   installation: oxnote_store::MemoryInstallation,
   opened: Option<Opened>,
   pages: Vec<oxnote_core::PageId>,
@@ -286,6 +289,7 @@ impl Viewer {
       webgl: info.backend == wgpu::Backend::Gl,
       files: Vec::new(),
       unreadable: Vec::new(),
+      gone: Vec::new(),
       installation: oxnote_store::MemoryInstallation::default(),
       opened: None,
       pages: Vec::new(),
@@ -399,11 +403,78 @@ impl Viewer {
     self.unreadable.push((path, error));
   }
 
+  /// A file that was in the folder is not any more, for [`Self::follow`].
+  pub fn add_gone(&mut self, path: String) {
+    self.gone.push(path);
+  }
+
   /// This browser's device id and how far the logs go that it wrote, as the page keeps them in `localStorage` (empty:
-  /// none yet). To be set before every `open`, which may take a new id. The page must not parse and write it again:
-  /// it holds numbers that JavaScript rounds.
-  pub fn set_installation(&mut self, stored: &str) {
-    self.installation.load_json(stored);
+  /// none yet; `None`: it has no storage). To be set before every `open`, which may take a new id. The page must not
+  /// parse and write it again: it holds numbers that JavaScript rounds.
+  pub fn set_installation(&mut self, stored: Option<String>) {
+    let stored = stored.unwrap_or_else(|| {
+      let last = self.opened.as_ref().map_or(&self.installation, |o| o.installation());
+      last.to_json()
+    });
+    // the open notebook keeps its own until another one is open
+    self.installation = Default::default();
+    self.installation.load_json(&stored);
+  }
+
+  /// The ids whose locks to take before the notebook with this `oxnote.json` is read, as JSON `{notebook, devices}`.
+  pub fn lock_candidates(&self, header: Vec<u8>, stored: &str) -> Option<String> {
+    let (notebook, devices) = lock_candidates(header, stored)?;
+    Some(serde_json::json!({ "notebook": notebook, "devices": devices }).to_string())
+  }
+
+  /// The locks the page holds, as JSON `{notebook, devices, spare}`: for the notebook that is opened next
+  /// (`open_now`: for the open one). Without this call every id can be written as.
+  pub fn set_locks(&mut self, json: &str, open_now: bool) -> Result<(), JsValue> {
+    let locks: HeldLocks = serde_json::from_str(json).map_err(js_err)?;
+    match (&self.opened, open_now) {
+      (Some(o), true) => locks.give(o.installation()),
+      _ => locks.give(&self.installation),
+    }
+    Ok(())
+  }
+
+  /// Who writes the open notebook folder, as JSON `{notebook, device, spare, read_only}`.
+  pub fn writer(&self) -> Option<String> {
+    serde_json::to_string(&self.opened.as_ref()?.writer()?).ok()
+  }
+
+  /// What the paths of this device's log start with.
+  pub fn own_log(&self) -> Option<String> {
+    self.opened.as_ref()?.own_log()
+  }
+
+  /// Whether another tab gave up the id this one writes as.
+  pub fn id_lost(&self, stored: &str) -> bool {
+    self.opened.as_ref().is_some_and(|o| o.id_lost(stored))
+  }
+
+  /// Takes the added files as what changed in the folder of the open notebook ([`Opened::follow`]); not while a pointer
+  /// draws. Returns JSON `{rows, page, installation}`: the tree, the index of the open page in it, and what to store
+  /// if that changed.
+  pub fn follow(&mut self, stored: Option<String>) -> Result<String, JsValue> {
+    let news = FolderNews {
+      files: std::mem::take(&mut self.files),
+      unreadable: std::mem::take(&mut self.unreadable),
+      assets: std::mem::take(&mut self.asset_meta),
+      gone: std::mem::take(&mut self.gone),
+    };
+    self.flush_commands(None);
+    let Some(opened) = &mut self.opened else {
+      return Err(js_err("no notebook is open"));
+    };
+    let installation = opened.follow(news, stored.as_deref()).map_err(js_err);
+    let (rows, pages) = tree_from_index(&opened.editor.index());
+    let page = opened.editor.page_id();
+    self.pages = pages;
+    self.apply_delta();
+    let page = self.pages.iter().position(|p| Some(*p) == page);
+    let json = serde_json::json!({ "rows": rows, "page": page, "installation": installation? });
+    Ok(json.to_string())
   }
 
   /// To be stored after `open` if the notebook can be saved.
@@ -425,6 +496,7 @@ impl Viewer {
   pub fn open(&mut self) -> Result<String, JsValue> {
     let files = std::mem::take(&mut self.files);
     let lazy = std::mem::take(&mut self.asset_meta);
+    self.gone.clear();
     let mut opened =
       open_files(files, std::mem::take(&mut self.unreadable), &self.installation, lazy).map_err(js_err)?;
     self.settings.apply(&mut opened.editor);

@@ -11,6 +11,7 @@
 // and survive a reload, and that a page background (a grid set by another device's log) is drawn. The work budgets of
 // the web host (budgets.js) run on pages of their own. The notebook folder on disk is never written. Needs
 // `sh scripts/build-web.sh` first.
+// Several writers on one folder (tabs.js) run beside each other in contexts of their own; `ONLY=tabs` runs just them.
 // Usage: node smoke.js <repo> <notebook folder relative to repo> [screenshot dir]
 const http = require("http");
 const crypto = require("crypto");
@@ -28,6 +29,7 @@ const {
   syncPanelWhileDrawing,
   tipDuringSwitch,
 } = require("./budgets.js");
+const { notebookFiles, tabChecks } = require("./tabs.js");
 
 const [repo, notebook, shots] = process.argv.slice(2);
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".svg": "image/svg+xml", ".png": "image/png" };
@@ -576,6 +578,12 @@ server.listen(0, async () => {
   const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args:["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
   try {
     const errors = [];
+    const files = notebookFiles(repo, notebook);
+    await Promise.all(tabChecks({ browser, start, penStroke, check, errors, files }).map((run) => run()));
+    if (process.env.ONLY === "tabs") {
+      check(errors.length === 0, `no page errors${errors.length ? `: ${errors.join(" | ")}` : ""}`);
+      return;
+    }
     const page = await start(browser, errors);
     for (const colorScheme of ["light", "dark", "light"]) {
       await page.emulateMedia({ colorScheme });

@@ -14,7 +14,9 @@ and PDFs can be inserted (the Insert button or a drop on the page). Saving write
 segments and new assets, compared with the sizes last saved) back through the File System Access API into the
 folder the open notebook was picked from; a notebook opened any other way (dropped, file inputs) and browsers without
 the API keep edits in the page. Each browser has its own device id (`localStorage`), so its log never collides with
-another device's; it also remembers how far its logs go, and a copied profile takes a new id (M12). Not in the web app yet: PDF replace.
+another device's; it also remembers how far its logs go, and a copied profile takes a new id (M12). One tab writes a
+notebook, others open it read-only, and a save looks whether the log changed before it replaces it (M12-4,
+`2026-12-22-m12-sync-follow-ups-design.md`). Not in the web app yet: PDF replace.
 
 ## Decisions
 
@@ -94,11 +96,19 @@ impl Viewer {
   pub async fn create(canvas: HtmlCanvasElement, webgl: bool) -> Result<Viewer, JsValue>; // WebGPU, or WebGL2
   pub fn backend(&self) -> String;                                           // for the status line
   pub fn add_file(&mut self, path: String, bytes: Vec<u8>);                  // one per picked file
-  pub fn set_installation(&mut self, stored: &str);                          // device id and own logs (localStorage)
+  pub fn set_installation(&mut self, stored: Option<String>);                // device id and own logs (localStorage)
   pub fn open(&mut self) -> Result<String, JsValue>;                         // tree as JSON, first page shown
   pub fn installation(&self) -> String;                                      // to store after open, before/after a save:
   pub fn installation_before_saving(&self, stored: &str) -> Option<String>;
   pub fn installation_after_saving(&mut self, stored: &str) -> Option<String>;
+  // one writer (M12-4)
+  pub fn lock_candidates(&self, header: Vec<u8>, stored: &str) -> Option<String>; // {notebook, devices}
+  pub fn set_locks(&mut self, json: &str, open_now: bool) -> Result<(), JsValue>; // {notebook, devices, spare}
+  pub fn writer(&self) -> Option<String>;                                    // {notebook, device, spare, read_only}
+  pub fn own_log(&self) -> Option<String>;
+  pub fn id_lost(&self, stored: &str) -> bool;
+  pub fn add_gone(&mut self, path: String);
+  pub fn follow(&mut self, stored: Option<String>) -> Result<String, JsValue>; // what changed in the folder
   pub fn warnings(&self) -> usize;
   pub fn show_page(&mut self, index: usize);
   // editing (notebook folders only)
@@ -203,7 +213,8 @@ the release dependencies under a key that does not change with the profile and s
 - CI job `web` (Playwright, user-approved test tooling): builds the viewer, makes a notebook folder with the CLI
   (import + `insert-pdf`) and runs `web/test/smoke.js` in headless Chromium (WebGL2 on SwiftShader). The folder is
   opened through a stubbed directory picker (`web/test/fs-stub.js`), so Save writes into memory and the folder on disk
-  is never written. Checks:
+  is never written. The checks with several tabs (`web/test/tabs.js`) use a real folder in the browser's private file
+  system instead; `ONLY=tabs` runs just them. Checks:
   - open: a OneNote fixture folder and the notebook folder both open and draw; Insert is off with no notebook and
     with a OneNote import;
   - worker tiles: PDF tiles come from the worker, none on the main thread, and look as with `?pdf=inline`; tiles in

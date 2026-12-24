@@ -5,11 +5,15 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 
-use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, NotebookIndex, PageId, Point};
+use oxnote_core::{AssetSource, BlockId, ContentHash, IndexEntry, NotebookId, NotebookIndex, PageId, Point};
 use oxnote_editor::{Editor, PdfInsert, PdfInserted};
 use oxnote_import_one::MemoryFiles;
-use oxnote_store::{MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path};
-use serde::Serialize;
+use oxnote_store::{
+  Installation, MemoryInstallation, MemoryStorage, Storage, Store, StoreError, SyncStatus, Unreadable, asset_path,
+  notebook_id_in,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// Bytes of assets read on demand that stay in memory; the least recently read beyond it are dropped (and read again
 /// when needed).
@@ -135,6 +139,18 @@ impl PageStorage {
     self.unreadable.insert(path.to_string(), error.to_string());
   }
 
+  /// `path` as it is in the folder now.
+  fn arrived(&mut self, path: &str, bytes: Vec<u8>) {
+    self.unreadable.remove(path);
+    self.files.put(path, bytes);
+  }
+
+  /// `path` is not in the folder any more.
+  fn gone(&mut self, path: &str) {
+    self.unreadable.remove(path);
+    self.files.delete(path);
+  }
+
   fn drop_clean(&mut self, path: &str) {
     let clean = self.clean.get_mut();
     if let Some(i) = clean.iter().position(|p| p == path) {
@@ -230,6 +246,53 @@ impl Storage for PageStorage {
   }
 }
 
+/// The locks the page holds for a notebook (Web Locks), one per device id it may write as, and one more for the next
+/// new id.
+#[derive(Debug, Deserialize)]
+pub struct HeldLocks {
+  notebook: NotebookId,
+  devices: Vec<Uuid>,
+  spare: Option<Uuid>,
+}
+
+impl HeldLocks {
+  pub fn give(self, installation: &MemoryInstallation) {
+    installation.set_locks(self.notebook, self.devices, self.spare);
+  }
+}
+
+/// Who writes the open notebook, for the locks the page has to hold.
+#[derive(Debug, Serialize)]
+pub struct Writer {
+  notebook: NotebookId,
+  /// The id written as, or, while read-only, the one another tab writes as.
+  device: Uuid,
+  spare: Option<Uuid>,
+  read_only: bool,
+}
+
+/// The ids this browser may write the notebook with this `oxnote.json` as: the locks to try before it is read.
+pub fn lock_candidates(header: Vec<u8>, stored: &str) -> Option<(NotebookId, Vec<Uuid>)> {
+  let mut storage = MemoryStorage::new();
+  storage.put("oxnote.json", header);
+  let notebook = notebook_id_in(&storage).ok()?;
+  let installation = MemoryInstallation::default();
+  installation.load_json(stored);
+  let mut devices: Vec<Uuid> = installation.logs(notebook).into_keys().collect();
+  devices.extend(installation.device().filter(|d| !devices.contains(d)));
+  Some((notebook, devices))
+}
+
+/// What is different in the picked folder since the page read or wrote it last, with paths as picked.
+#[derive(Debug, Default)]
+pub struct FolderNews {
+  pub files: Vec<(String, Vec<u8>)>,
+  pub unreadable: Vec<(String, String)>,
+  /// Assets by size, also those that are known.
+  pub assets: Vec<(String, u64)>,
+  pub gone: Vec<String>,
+}
+
 pub struct Opened {
   /// Writable for a notebook folder, read-only for OneNote files.
   pub editor: Editor<PageStorage>,
@@ -241,6 +304,8 @@ pub struct Opened {
   /// Folder prefix of the notebook in the picked paths, and each file's size when it was opened.
   root: String,
   baseline: HashMap<String, usize>,
+  /// The sizes of the log files before this page wrote to them.
+  before: HashMap<String, usize>,
 }
 
 impl Opened {
@@ -351,6 +416,153 @@ impl Opened {
     self.remembered(stored)
   }
 
+  /// Who writes the notebook; `None` for OneNote files.
+  pub fn writer(&self) -> Option<Writer> {
+    let store = self.editor.store()?;
+    Some(Writer {
+      notebook: store.notebook_id(),
+      device: store.device(),
+      spare: self.installation.spare(),
+      read_only: store.is_read_only(),
+    })
+  }
+
+  pub fn installation(&self) -> &MemoryInstallation {
+    &self.installation
+  }
+
+  /// What the paths of this device's log start with, as picked.
+  pub fn own_log(&self) -> Option<String> {
+    Some(format!("{}{}", self.root, own_log(self.editor.store()?.device())))
+  }
+
+  /// Whether another tab gave up the id this one writes as (`stored`: what the browser remembers now).
+  pub fn id_lost(&self, stored: &str) -> bool {
+    let now = MemoryInstallation::default();
+    now.load_json(stored);
+    let store = self.editor.store().filter(|s| !s.is_read_only());
+    store.is_some_and(|s| now.device().is_some() && !now.knows(s.notebook_id(), s.device()))
+  }
+
+  /// Reads what somebody else changed in the folder. If that touched this device's log, the store decides whether it is
+  /// still its own, and what this page wrote and nobody has goes to the end of the log it writes from then on. A
+  /// read-only notebook becomes writable if the page holds the lock now.
+  ///
+  /// `stored`: what the browser remembers now (`None`: it cannot). Returns what it has to remember, if that changed.
+  pub fn follow(&mut self, mut news: FolderNews, stored: Option<&str>) -> Result<Option<String>, String> {
+    let Some(store) = self.editor.store() else {
+      return Ok(None);
+    };
+    let (notebook, device, read_only) = (store.notebook_id(), store.device(), store.is_read_only());
+    let root = std::mem::take(&mut self.root);
+    let rel = |p: &String| p.strip_prefix(&root).map(str::to_string);
+    let mut files: Vec<_> = news.files.drain(..).filter_map(|(p, b)| Some((rel(&p)?, b))).collect();
+    let unreadable: Vec<_> = news
+      .unreadable
+      .iter()
+      .filter_map(|(p, e)| Some((rel(p)?, e.clone())))
+      .collect();
+    let assets: Vec<_> = news.assets.iter().filter_map(|(p, n)| Some((rel(p)?, *n))).collect();
+    let gone: Vec<_> = news.gone.iter().filter_map(rel).collect();
+    self.root = root;
+
+    let own = own_log(device);
+    if !read_only && unreadable.iter().any(|(p, _)| p.starts_with(&own)) {
+      return Err(StoreError::OwnLogUnreadable.to_string());
+    }
+    if let Some(stored) = stored {
+      // the other tab's records are newer than what this one read when it opened
+      let now = match read_only && !stored.is_empty() {
+        true => stored.to_string(),
+        false => self.installation.merged_json(stored, notebook, device),
+      };
+      self.installation.load_json(&now);
+    }
+    // written by this page, which did not get to note it, or the same bytes with a new date
+    let baseline = &mut self.baseline;
+    files.retain(|(path, bytes)| {
+      let mine = store.storage().files().get(path).filter(|_| path.starts_with(&own));
+      let known = baseline.get(path).copied().unwrap_or(0);
+      let same = mine.is_some_and(|m| bytes.len() >= known && m.starts_with(bytes));
+      if same {
+        baseline.insert(path.clone(), bytes.len());
+      }
+      !same
+    });
+    let changed = files.iter().map(|(p, _)| p).chain(&gone).any(|p| p.starts_with(&own));
+    let rewrite = !read_only && (changed || !self.installation.knows(notebook, device));
+
+    let saved = self.baseline.clone();
+    let before = self.before.clone();
+    for (path, bytes) in &files {
+      self.baseline.insert(path.clone(), bytes.len());
+    }
+    for path in &gone {
+      self.baseline.remove(path);
+    }
+    for (path, size) in &assets {
+      self.baseline.entry(path.clone()).or_insert(*size as usize);
+    }
+    let left = saved.clone();
+    let change = |storage: &mut PageStorage| {
+      if rewrite {
+        // as the folder has it
+        let mine = storage.files().iter().filter(|(p, _)| p.starts_with(&own));
+        let mine: Vec<_> = mine
+          .map(|(p, b)| (p.clone(), left.get(p).and_then(|n| b.get(..*n)).map(<[u8]>::to_vec)))
+          .collect();
+        for (path, bytes) in mine {
+          match bytes {
+            Some(bytes) => storage.arrived(&path, bytes),
+            None => storage.gone(&path),
+          }
+        }
+      }
+      for (path, bytes) in files {
+        storage.arrived(&path, bytes);
+      }
+      for path in &gone {
+        storage.gone(path);
+      }
+      for (path, error) in &unreadable {
+        storage.mark_unreadable(path, error);
+      }
+      for (path, size) in assets {
+        if storage.files().contains_key(&path) || storage.has_asset_meta(&path) {
+          continue;
+        }
+        storage.unreadable.remove(&path);
+        storage.add_asset_meta(&path, size);
+      }
+    };
+    let len = |of: &HashMap<String, usize>, path: &str| of.get(path).map_or(0, |n| *n as u64);
+    let read = self.editor.refresh_with(|store| {
+      if rewrite {
+        return store.follow_folder(|p| len(&saved, p), |p| len(&before, p), change);
+      }
+      change(store.storage_mut());
+      match store.retry_writing()? {
+        true => store.refresh(),
+        false => Ok(store.take_news()),
+      }
+    });
+    read.map_err(|e| e.to_string())?;
+    if read_only {
+      self.before = log_sizes(&self.baseline);
+    }
+    // edits reach the folder only when saved
+    let logs = format!("{}log/", self.root);
+    let unsaved = self.changed_files().iter().any(|p| p.starts_with(&logs));
+    let Some(store) = self.editor.store_mut() else {
+      return Ok(None);
+    };
+    if !unsaved {
+      store.end_session();
+    }
+    let new = store.device() != device || read_only && !store.is_read_only();
+    Ok(new.then(|| self.installation.to_json()))
+  }
+
   /// What is missing, unreadable or merged in a notebook folder; `None` for OneNote files, which have no folder to
   /// sync. Files the browser could not read are listed even where the store never looks.
   pub fn sync_status(&self) -> Option<SyncStatus> {
@@ -370,14 +582,14 @@ impl Opened {
     Some(status)
   }
 
-  /// Why an edit may not start: this device's own log cannot be read, so it could not be saved. `None` when edits
-  /// may start (OneNote files are refused by the editor itself).
+  /// Why an edit may not start: another tab writes the notebook, or this device's own log cannot be read, so it could
+  /// not be saved. `None` when edits may start (OneNote files are refused by the editor itself).
   pub fn edit_refusal(&self) -> Option<String> {
-    self
-      .editor
-      .store()
-      .filter(|s| !s.writable())
-      .map(|_| StoreError::OwnLogUnreadable.to_string())
+    let store = self.editor.store()?;
+    if store.is_read_only() {
+      return Some(StoreError::ReadOnly.to_string());
+    }
+    (!store.writable()).then(|| StoreError::OwnLogUnreadable.to_string())
   }
 
   /// Bytes of a file named by [`Opened::changed_files`].
@@ -420,6 +632,16 @@ impl Opened {
       .map(Inserted::Image)
       .map_err(|e| e.to_string())
   }
+}
+
+/// What the paths of the log of `device` start with, copies included.
+fn own_log(device: Uuid) -> String {
+  format!("log/{device}")
+}
+
+fn log_sizes(files: &HashMap<String, usize>) -> HashMap<String, usize> {
+  let logs = files.iter().filter(|(p, _)| p.starts_with("log/"));
+  logs.map(|(p, n)| (p.clone(), *n)).collect()
 }
 
 /// Where an asset's bytes are: see [`Opened::asset_fetch`].
@@ -491,6 +713,7 @@ pub fn open_files(
       editor: Editor::new(store),
       imported: None,
       root,
+      before: log_sizes(&baseline),
       baseline,
     });
   }
@@ -511,6 +734,7 @@ pub fn open_files(
     imported: Some(Box::new(import.assets)),
     root: String::new(),
     baseline: HashMap::new(),
+    before: HashMap::new(),
   })
 }
 
@@ -768,6 +992,173 @@ mod tests {
     assert_eq!(me.devices(), 2, "the importer's and this browser's");
     // 1 saved, 1 saved while dying, 2 saved, 1 of 2 saved
     assert_eq!(strokes(&opened) - before, 5);
+  }
+
+  /// `folder` as it is now against what `opened` knows, as the page finds it by size and date.
+  fn news(opened: &Opened, folder: &BTreeMap<String, Vec<u8>>, seen: &BTreeMap<String, Vec<u8>>) -> FolderNews {
+    let (assets, logs): (Vec<_>, Vec<_>) = folder.iter().partition(|(p, _)| p.contains("/assets/"));
+    assert!(opened.own_log().is_some());
+    FolderNews {
+      files: logs
+        .into_iter()
+        .filter(|(p, b)| seen.get(*p) != Some(*b))
+        .map(|(p, b)| (p.clone(), b.clone()))
+        .collect(),
+      unreadable: Vec::new(),
+      assets: assets.into_iter().map(|(p, b)| (p.clone(), b.len() as u64)).collect(),
+      gone: seen.keys().filter(|p| !folder.contains_key(*p)).cloned().collect(),
+    }
+  }
+
+  fn strokes(o: &Opened) -> usize {
+    o.editor.index().pages().map(|p| p.counts.strokes).sum()
+  }
+
+  #[test]
+  fn a_log_that_grew_is_read_and_unsaved_strokes_go_to_a_new_one() {
+    let mut me = Browser {
+      folder: notebook_folder("picked/Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, first) = me.open();
+    let before = strokes(&opened);
+    stroke(&mut opened.editor, 10.0);
+    me.save(&mut opened, false);
+    let seen = me.folder.clone();
+    let mut clone = me.clone();
+    let (mut theirs, _) = clone.open();
+    stroke(&mut theirs.editor, 40.0);
+    clone.save(&mut theirs, false);
+    stroke(&mut opened.editor, 70.0);
+    me.folder = clone.folder.clone();
+    // the page finds it before it writes
+    let found = news(&opened, &me.folder, &seen);
+    let stored = opened.follow(found, Some(&me.stored)).unwrap();
+    me.stored = stored.expect("a new id to remember");
+    let new = opened.editor.store().unwrap().device();
+    assert_ne!(new, first);
+    assert_eq!(strokes(&opened) - before, 3);
+    let changed = opened.changed_files();
+    assert!(
+      changed.len() == 1 && changed[0].contains(&new.to_string()),
+      "{changed:?}"
+    );
+    me.save(&mut opened, false);
+    let (again, device) = me.open();
+    assert_eq!((device, strokes(&again) - before), (new, 3));
+    assert_eq!(again.sync_status().unwrap().problems(), 0);
+  }
+
+  #[test]
+  fn bytes_of_this_page_are_no_news() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, device) = me.open();
+    stroke(&mut opened.editor, 10.0);
+    // written, but the page could not note it
+    let path = opened.changed_files().remove(0);
+    let bytes = opened.file(&path).unwrap();
+    stroke(&mut opened.editor, 40.0);
+    for _ in 0..2 {
+      let mut found = FolderNews::default();
+      found.files.push((path.clone(), bytes.clone()));
+      assert_eq!(opened.follow(found, Some(&me.stored)).unwrap(), None);
+    }
+    assert_eq!(opened.editor.store().unwrap().device(), device);
+    assert_eq!(opened.changed_files(), std::slice::from_ref(&path), "the second stroke");
+    opened.mark_saved(&path, opened.file(&path).unwrap().len());
+    assert!(opened.changed_files().is_empty());
+  }
+
+  #[test]
+  fn a_second_tab_reads_until_it_has_the_lock() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut first, device) = me.open();
+    let before = strokes(&first);
+    let header = me.folder["Notes.oxnote/oxnote.json"].clone();
+    let (notebook, devices) = lock_candidates(header, &me.stored).unwrap();
+    assert_eq!(devices, [device]);
+    assert!(lock_candidates(b"{}".to_vec(), &me.stored).is_none());
+    let spare = Uuid::from_u128(77);
+    let held = |devices: &[Uuid]| HeldLocks {
+      notebook,
+      devices: devices.to_vec(),
+      spare: Some(spare),
+    };
+    let theirs = MemoryInstallation::default();
+    theirs.load_json(&me.stored);
+    held(&[spare]).give(&theirs);
+    let seen = me.folder.clone();
+    let mut second = open_files(seen.clone().into_iter().collect(), Vec::new(), &theirs, Vec::new()).unwrap();
+    let writer = second.writer().unwrap();
+    assert!(writer.read_only && writer.device == device);
+    assert_eq!(second.edit_refusal(), Some(StoreError::ReadOnly.to_string()));
+    let page = second.editor.index().pages().next().unwrap().id;
+    second.editor.open_page(page).unwrap();
+
+    stroke(&mut first.editor, 10.0);
+    first
+      .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 50.0)
+      .unwrap();
+    me.save(&mut first, false);
+    held(&[device, spare]).give(second.installation());
+    let found = news(&second, &me.folder, &seen);
+    me.stored = second.follow(found, Some(&me.stored)).unwrap().unwrap();
+    assert_eq!(second.edit_refusal(), None);
+    assert_eq!(second.editor.store().unwrap().device(), device);
+    assert_eq!(strokes(&second) - before, 1);
+    assert_eq!(second.sync_status().unwrap().problems(), 0, "the new asset is known");
+    assert!(second.changed_files().is_empty());
+    stroke(&mut second.editor, 40.0);
+    me.save(&mut second, false);
+    let (again, id) = me.open();
+    assert_eq!((id, strokes(&again) - before), (device, 2));
+  }
+
+  #[test]
+  fn an_id_that_another_tab_gave_up_is_not_written_any_more() {
+    let mut me = Browser {
+      folder: notebook_folder("Notes.oxnote/").0.into_iter().collect(),
+      ..Browser::default()
+    };
+    let (mut opened, device) = me.open();
+    let before = strokes(&opened);
+    stroke(&mut opened.editor, 10.0);
+    me.save(&mut opened, false);
+    assert!(!opened.id_lost(&me.stored) && !opened.id_lost(""));
+    // another notebook showed that somebody else writes as it
+    let mut other = MemoryInstallation::default();
+    other.load_json(&me.stored);
+    other.replace_device(Some(device), Uuid::from_u128(5)).unwrap();
+    me.stored = other.to_json();
+    assert!(opened.id_lost(&me.stored));
+    stroke(&mut opened.editor, 40.0);
+    me.stored = opened.follow(FolderNews::default(), Some(&me.stored)).unwrap().unwrap();
+    assert!(!opened.id_lost(&me.stored));
+    assert_ne!(opened.editor.store().unwrap().device(), device);
+    me.save(&mut opened, false);
+    assert_eq!(strokes(&me.open().0) - before, 2);
+  }
+
+  #[test]
+  fn a_log_that_cannot_be_read_changes_nothing() {
+    let mut opened = opened_notebook();
+    stroke(&mut opened.editor, 10.0);
+    let changed = opened.changed_files();
+    let found = FolderNews {
+      unreadable: vec![(changed[0].clone(), "not downloaded".into())],
+      ..FolderNews::default()
+    };
+    assert_eq!(
+      opened.follow(found, None),
+      Err(StoreError::OwnLogUnreadable.to_string())
+    );
+    assert_eq!((opened.changed_files(), opened.edit_refusal()), (changed, None));
   }
 
   #[test]

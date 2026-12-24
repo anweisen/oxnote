@@ -728,26 +728,38 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// overwrites what other devices wrote. While they cannot be written (edits are paused, [`Store::writable`]) they
   /// stay in the box, on top of what others wrote, until a refresh ends the pause.
   pub fn refresh(&mut self) -> Result<usize, EditorError> {
+    self.refresh_with(Store::refresh)
+  }
+
+  /// [`Editor::refresh`] for a host with another way to `read` the folder ([`Store::follow_folder`],
+  /// [`Store::retry_writing`]).
+  pub fn refresh_with<E: Into<EditorError>>(
+    &mut self,
+    read: impl FnOnce(&mut Store<S, C>) -> Result<usize, E>,
+  ) -> Result<usize, EditorError> {
     let unwritten = |ed: &Self| ed.text.as_ref().is_some_and(|t| t.stored && t.dirty);
     // twice: the first try may fail after it reached the log, which the second one notices
     if unwritten(self) && self.commit_text(false).is_err() {
       let _ = self.commit_text(false);
     }
-    self.read_logs()?;
+    self.read_logs(read)?;
     if unwritten(self) && self.store_writable() {
       self.commit_text(false)?;
     }
     Ok(std::mem::take(&mut self.news))
   }
 
-  fn read_logs(&mut self) -> Result<(), EditorError> {
+  fn read_logs<E: Into<EditorError>>(
+    &mut self,
+    read: impl FnOnce(&mut Store<S, C>) -> Result<usize, E>,
+  ) -> Result<(), EditorError> {
     let before = self.before_news();
     if let Source::Store(s) = &mut self.source {
-      let read = s.refresh();
+      let read = read(s);
       let n = read.as_ref().map_or_else(|_| 0, |n| *n) + s.take_news();
       self.settle_failed_steps();
       self.take_in(n, before);
-      read?;
+      read.map_err(Into::into)?;
     }
     Ok(())
   }
@@ -2059,7 +2071,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !closing {
         return Ok(());
       }
-      let _ = self.read_logs();
+      let _ = self.read_logs(Store::refresh);
       self.look()?;
       self.merge_text()?;
     }

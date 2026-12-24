@@ -38,7 +38,7 @@
         if (child && child.children) throw error("TypeMismatchError", `${rel}${name} is a folder`);
         if (!child) {
           if (!create) throw error("NotFoundError", `${rel}${name} not found`);
-          node.children.set(name, (child = { name, bytes: new Uint8Array(0) }));
+          node.children.set(name, (child = { name, bytes: new Uint8Array(0), modified: Date.now() }));
         }
         return fileHandle(child, `${rel}${name}`);
       },
@@ -61,7 +61,7 @@
       name: node.name,
       async getFile() {
         if (node.fail) return new UnreadableFile(node.bytes, node.name, node.fail);
-        const file = new File([node.bytes], node.name);
+        const file = new File([node.bytes], node.name, { lastModified: node.modified });
         if (rel.startsWith("assets/")) {
           file.arrayBuffer = () => {
             fs.assetReads.push(rel);
@@ -77,11 +77,13 @@
             const blob = data instanceof Blob ? data : new Blob([data]);
             chunks.push(new Uint8Array(await blob.arrayBuffer()));
           },
+          async abort() {},
           async close() {
             await fs.hold;
             if (fs.delayMs) await new Promise((ok) => setTimeout(ok, fs.delayMs));
             const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
             node.bytes = bytes;
+            node.modified = Date.now();
             written[rel] = bytes;
           },
         };
@@ -102,7 +104,8 @@
         if (!node.children.has(p)) node.children.set(p, { name: p, children: new Map() });
         node = node.children.get(p);
       }
-      node.children.set(parts.at(-1), { name: parts.at(-1), bytes: new Uint8Array(bytes), fail });
+      const name = parts.at(-1);
+      node.children.set(name, { name, bytes: new Uint8Array(bytes), modified: Date.now(), fail });
     }
   }
 

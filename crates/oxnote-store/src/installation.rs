@@ -6,7 +6,7 @@
   deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -62,6 +62,10 @@ pub trait Installation: Send {
   fn in_use(&self, _notebook: NotebookId, _device: Uuid) -> bool {
     false
   }
+  /// An id nobody has written as.
+  fn new_id(&mut self) -> Uuid {
+    Uuid::new_v4()
+  }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,12 +86,23 @@ struct Stored {
   logs: BTreeMap<Uuid, BTreeMap<NotebookId, OwnLog>>,
 }
 
+/// The locks a host holds that can only take them ahead (Web Locks answer later): the store writes `notebook` only as
+/// one of these.
+#[derive(Clone, Debug)]
+struct HostLocks {
+  notebook: NotebookId,
+  held: BTreeSet<Uuid>,
+  /// An id nobody has written as, locked for the next [`Installation::new_id`].
+  spare: Option<Uuid>,
+}
+
 /// An installation in memory, for tests and for the web, where the page keeps it as one JSON document in browser
-/// storage. Clones share it. Its lock keeps nobody out, but is taken like a real one, so that stores do the same with
-/// both.
+/// storage. Clones share it. Its lock keeps nobody out unless the host names the locks it holds
+/// ([`MemoryInstallation::set_locks`]), but is taken like a real one, so that stores do the same with both.
 #[derive(Debug, Default)]
 pub struct MemoryInstallation {
   stored: Arc<Mutex<Stored>>,
+  locks: Arc<Mutex<Option<HostLocks>>>,
   held: Option<(NotebookId, Uuid)>,
 }
 
@@ -95,6 +110,7 @@ impl Clone for MemoryInstallation {
   fn clone(&self) -> Self {
     Self {
       stored: self.stored.clone(),
+      locks: self.locks.clone(),
       held: None,
     }
   }
@@ -109,12 +125,31 @@ impl MemoryInstallation {
     };
     Self {
       stored: Arc::new(Mutex::new(stored)),
-      held: None,
+      ..Self::default()
     }
   }
 
   fn stored(&self) -> MutexGuard<'_, Stored> {
     self.stored.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  fn locks(&self) -> MutexGuard<'_, Option<HostLocks>> {
+    self.locks.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// From now on `notebook` is written only as one of `held`, or as `spare` once a new id is needed: the host holds
+  /// the locks of all of them.
+  pub fn set_locks(&self, notebook: NotebookId, held: impl IntoIterator<Item = Uuid>, spare: Option<Uuid>) {
+    *self.locks() = Some(HostLocks {
+      notebook,
+      held: held.into_iter().collect(),
+      spare,
+    });
+  }
+
+  /// The id locked for later, if it was not needed yet.
+  pub fn spare(&self) -> Option<Uuid> {
+    self.locks().as_ref()?.spare
   }
 
   /// Everything as JSON. Opaque: it holds numbers that JavaScript would round.
@@ -189,9 +224,29 @@ impl Installation for MemoryInstallation {
   }
 
   fn lock(&mut self, notebook: NotebookId, device: Uuid) -> io::Result<Lock> {
+    if self.in_use(notebook, device) {
+      return Ok(Lock::Busy);
+    }
     match self.held.replace((notebook, device)) == Some((notebook, device)) {
       true => Ok(Lock::Held),
       false => Ok(Lock::Taken),
     }
+  }
+
+  fn in_use(&self, notebook: NotebookId, device: Uuid) -> bool {
+    let locks = self.locks();
+    let locks = locks.as_ref();
+    locks.is_some_and(|l| l.notebook != notebook || !l.held.contains(&device))
+  }
+
+  fn new_id(&mut self) -> Uuid {
+    let mut locks = self.locks();
+    let Some(locks) = locks.as_mut() else {
+      return Uuid::new_v4();
+    };
+    // without a spare the host locks it afterwards: nobody else knows it
+    let id = locks.spare.take().unwrap_or_else(Uuid::new_v4);
+    locks.held.insert(id);
+    id
   }
 }
