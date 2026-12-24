@@ -472,7 +472,7 @@ fn concurrent_title_edits_report_one_overwrite() {
   assert_eq!(conflicts(&a), expected);
   assert_eq!(conflicts(&b), expected);
   let status = a.sync_status();
-  assert_eq!(status.summary(), "in sync (2 devices), 1 edit lost");
+  assert_eq!(status.summary(), "in sync (2 devices), 1 conflict with lost edits");
   let info: Vec<_> = status.lines().into_iter().filter(|l| l.level == Level::Info).collect();
   let short = &p.0.simple().to_string()[..8];
   assert_eq!(
@@ -751,7 +751,10 @@ fn repeated_conflicts_on_one_item_are_one_entry() {
   let mut want = vec![(ids[0].0, None), (ids[1].0, None), (p.0, Some("title".to_string()))];
   want.sort();
   assert_eq!(items, want, "{found:?}");
-  assert_eq!(a.sync_status().summary(), "in sync (2 devices), 1 edit lost, 2 merged");
+  assert_eq!(
+    a.sync_status().summary(),
+    "in sync (2 devices), 1 conflict with lost edits, 2 merged"
+  );
   // the entry is the newest of its repeats
   let title = found.iter().find(|c| c.item == p.0).unwrap();
   assert_eq!((title.winner.device, title.loser.device), (device(2), device(1)));

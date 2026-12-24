@@ -149,7 +149,11 @@ twice). The finished list (200) and the counts are kept, so reading the status c
   gone, those its writer had not seen stay behind.
 
 **The count** is exact beyond the 200 that are listed and the same in every order of arrival: each item, page or block
-holds the pairs of field and devices that are counted, and a deleted block the devices whose edits it took.
+holds the pairs of field and devices that are counted, and a deleted block the devices whose edits it took. It counts
+conflicts, not edits, and the summary says so ("3 conflicts with lost edits"): moving a page writes its section,
+position and level in one operation, and each can be overwritten on its own; an edit can also be overwritten and lost to a
+delete. Counting operations would need every losing operation, or a mark on every kept write, and the number would no
+longer fit the list.
 
 **Replaced texts** are a kind of their own, `text_replaced` ("typing lost to a replaced text"): the winner is the
 operation that replaced the text as a whole, the loser the newest update of each other device for the text before that

@@ -59,7 +59,13 @@ First fix round (2026-12-24): reading the status copies a finished list instead 
 as with 5,000 lost edits, also after deletes and moves (5,000 unchanged took 480 us before). An edit on a page that comes
 back and is deleted again is reported, one lost edit is listed once, blocks made again on a deleted page are covered,
 and the summary counts lost edits apart from merged ones. The web reads the status after a stroke instead of with every
-move of it. Open: re-review.
+move of it.
+
+Second fix round (2026-12-24, after a re-review without blockers): the count is exact beyond 200 and in every order (300
+blocks edited twice and deleted counted 600 in one order), the live list is worked out anew after a device id used twice
+and after a section or group made in a deleted one, and the summary says "N conflicts with lost edits", because it counts
+conflicts, not edits. A random test compares the kept list with one worked out anew after every operation. Nothing got
+slower. Open: closing.
 
 Problem: a delete reports `delete_won` only against the newest write to the deleted item, so a write of the deleting
 device itself can hide another device's concurrent edit (edit-first order only; the delete-first order reports it).

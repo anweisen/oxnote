@@ -127,7 +127,7 @@ impl SyncStatus {
   }
 
   /// `in sync (2 devices)`, `1 sync problem` or `3 sync problems`, plus what became of concurrent edits:
-  /// `, 1 edit lost, 3 merged`.
+  /// `, 1 conflict with lost edits, 3 merged`. Counted are conflicts, not edits: one edit can lose in several fields.
   pub fn summary(&self) -> String {
     let mut out = match self.problems() {
       0 if self.devices.len() == 1 => "in sync (1 device)".to_string(),
@@ -137,8 +137,8 @@ impl SyncStatus {
     };
     match self.conflict_count.saturating_sub(self.merged_count) {
       0 => {}
-      1 => out.push_str(", 1 edit lost"),
-      n => out.push_str(&format!(", {n} edits lost")),
+      1 => out.push_str(", 1 conflict with lost edits"),
+      n => out.push_str(&format!(", {n} conflicts with lost edits")),
     }
     if self.merged_count > 0 {
       out.push_str(&format!(", {} merged", self.merged_count));
@@ -392,11 +392,14 @@ mod tests {
         info("and 246 earlier"),
       ]
     );
-    assert_eq!(status.summary(), "in sync (0 devices), 1 edit lost, 249 merged");
+    assert_eq!(
+      status.summary(),
+      "in sync (0 devices), 1 conflict with lost edits, 249 merged"
+    );
     let lost = SyncStatus {
       merged_count: 0,
       ..status
     };
-    assert_eq!(lost.summary(), "in sync (0 devices), 250 edits lost");
+    assert_eq!(lost.summary(), "in sync (0 devices), 250 conflicts with lost edits");
   }
 }

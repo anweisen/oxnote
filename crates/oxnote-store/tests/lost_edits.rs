@@ -803,6 +803,46 @@ fn many_blocks_with_lost_edits_count_once_each() {
   }
 }
 
+/// The summary counts conflicts, not edits: one move of a page writes several fields, each a conflict of its own, and an
+/// edit that was overwritten can be lost to a delete as well.
+#[test]
+fn the_summary_counts_conflicts_with_lost_edits() {
+  let (mut all, ids) = devices(2);
+  let [one, two] = &mut all[..] else { panic!() };
+  one
+    .apply(vec![update_page(ids.p, None, Some(ids.t), Some("b0"))], 3)
+    .unwrap();
+  two
+    .apply(vec![update_page(ids.p, None, Some(ids.t), Some("b1"))], 3)
+    .unwrap();
+  settle(&mut all);
+  assert_eq!(
+    all[0].sync_status().summary(),
+    "in sync (2 devices), 2 conflicts with lost edits"
+  );
+
+  let (mut all, ids) = devices(2);
+  let [one, two] = &mut all[..] else { panic!() };
+  one.apply(vec![update_page(ids.p, Some("one"), None, None)], 3).unwrap();
+  get_ahead(two);
+  two
+    .apply(
+      vec![
+        update_page(ids.p, Some("two"), None, None),
+        Op::DeletePage { id: ids.p },
+      ],
+      3,
+    )
+    .unwrap();
+  let found: Vec<_> = settle(&mut all).iter().map(|c| (c.kind, c.loser)).collect();
+  assert_eq!(found.len(), 2);
+  assert_eq!(found[0].1, found[1].1);
+  assert_eq!(
+    all[0].sync_status().summary(),
+    "in sync (2 devices), 2 conflicts with lost edits"
+  );
+}
+
 /// Seq, clock, what the writer had read (device and seq) if the line says so, and the op.
 type Line<'a> = (u64, u64, Option<&'a [(u128, u64)]>, Op);
 
