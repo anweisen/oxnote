@@ -137,6 +137,8 @@ Status: done (2026-12-24; from the M12-1 review, older than M12). Rules and limi
 - (2026-12-25) An id that another tab gave up stays given up, also one that only this notebook has: it came back with the
   next save, and the tab went on writing as an id that somebody else writes as. What was in the browser's storage when
   this tab last read or stored it, and is gone now, was given up; an id that never was in it is still to be stored.
+- (2026-12-25) After a refresh that failed, the unreadable logs of other devices stay listed. A folder picked while
+  another one is still read wins: the first is given up with its files and locks.
 - Left: what another program writes to the log between that look and the end of `close()` is lost. A tab without Web
   Locks has only the look.
 - Measured (Chromium, interleaved with the version before, both orders, medians): save of a 1 MB log 11.9 to 10.2 ms, of

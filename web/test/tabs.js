@@ -828,6 +828,50 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await ops(page)) === start, "with what is in it");
     });
 
+  // the user picks another folder while a slow one is still read: the last one picked opens, with only its files
+  const openDuringOpen = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await otherNotebook(page, "two");
+      await pick(page);
+      const { notebook } = await writer(page);
+      const start = await ops(page);
+      await page.evaluate(() => {
+        const read = File.prototype.arrayBuffer;
+        const held = new Promise((go) => (window.__go = go));
+        File.prototype.arrayBuffer = async function () {
+          if (this.name.endsWith(".jsonl") && !window.__reading) {
+            window.__reading = true;
+            await held;
+          }
+          return read.call(this);
+        };
+        window.__folder = "two";
+      });
+      await page.click("label:has(#pick-folder)");
+      await page.waitForFunction(() => window.__reading);
+      await pick(page);
+      const said = await text(page);
+      await page.evaluate(() => window.__go());
+      await page.waitForTimeout(500);
+      const [now, right] = [await writer(page), await text(page)];
+      check(now.notebook === notebook && !now.read_only, `the folder picked last is open: ${said}`);
+      check(right === said && (await ops(page)) === start, `the other one is given up: ${right}`);
+      const drawn = await stroke(page, 0.5);
+      await save(page);
+      check((await opsInFolder(page)) === start + drawn, "and this one is saved");
+      const locks = await page.evaluate(async () => (await navigator.locks.query()).held.map((l) => l.name));
+      check(
+        locks.length === 2 && locks.every((l) => l.includes(notebook)),
+        `with no lock on the other: ${locks.length} held`,
+      );
+      const second = await tab(context);
+      await pick(second, "two");
+      check(!(await writer(second)).read_only, "which another tab writes");
+    });
+
   // a tab that opened another notebook still saves the first one when it becomes the writer of the other
   const lockUntilSaved = () =>
     withContext(async (context) => {
@@ -926,6 +970,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     () => noLogFolder(true),
     workOfASave,
     followDuringOpen,
+    openDuringOpen,
     lockUntilSaved,
     waitsNoMore,
     closeDuringSave,

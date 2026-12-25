@@ -483,8 +483,9 @@ function shownOrHidden() {
 // an id nobody has yet. Without Web Locks every tab writes, and only the look at the log before a save keeps them
 // apart.
 const held = new Map();
-// names an open in progress asked for
-const openLocks = new Set();
+// names the last open asked for while it is in progress. Each open has a set of its own: one that finds another here is
+// given up, the user picked something else meanwhile
+let openLocks = new Set();
 const lockName = (notebook, device) => `oxnote ${notebook} ${device}`;
 
 // false if another tab has the lock (`ifAvailable`) or the wait for it was given up (`signal`)
@@ -502,17 +503,30 @@ function takeLock(name, options) {
   });
 }
 
+// begins an open: one still in progress ends, and what it handed to the viewer goes
+function beginOpen() {
+  viewer.drop_files("");
+  openLocks = new Set();
+  return openLocks;
+}
+
+// opens take their locks one after the other: a name asked for twice at once would seem to be another tab's
+let locksTaken = Promise.resolve(null);
+function takeLocks(header, mine) {
+  locksTaken = locksTaken.catch(() => {}).then(() => (mine === openLocks ? locksFor(header, mine) : null));
+  return locksTaken;
+}
+
 // takes the locks for the notebook with this oxnote.json, whose names go into `mine`: {notebook, devices, spare}, null
 // without a notebook or without Web Locks
-async function takeLocks(header, mine) {
+async function locksFor(header, mine) {
   const known = navigator.locks && viewer.lock_candidates(header, storedInstallation() ?? "");
   if (!known) return null;
   const { notebook, devices } = JSON.parse(known);
   const locks = { notebook, devices: [], spare: crypto.randomUUID() };
   const take = async (device) => {
     const name = lockName(notebook, device);
-    openLocks.add(name);
-    mine.push(name);
+    mine.add(name);
     if (await takeLock(name, { ifAvailable: true })) locks.devices.push(device);
   };
   await Promise.all([...devices, locks.spare].map(take));
@@ -600,9 +614,11 @@ async function takeTurn(name, signal, opened) {
 
 // files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
 // be opened; dir: the folder handle they came from (showDirectoryPicker), which becomes the save target only if they
-// open; locks: what takeLocks gave for it; stored: the installation as it was before the log was listed
-async function open(files, dir = null, locks = null, stored = storedInstallation()) {
+// open; locks: what takeLocks gave for it; stored: the installation as it was before the log was listed; mine: what
+// beginOpen gave
+async function open(files, dir = null, locks = null, stored = storedInstallation(), mine = null) {
   if (!viewer || files.length === 0) return;
+  mine ??= beginOpen();
   status(`reading ${files.length} files...`);
   const t0 = performance.now();
   // a notebook folder (the shortest path ending in oxnote.json) reads its assets on demand
@@ -634,6 +650,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     let next = read(wanted[0]);
     for (let i = 1; i <= wanted.length; i++) {
       const { path, bytes, error, changed } = await next;
+      if (mine !== openLocks) return false;
       next = read(wanted[i]);
       const { handle, file } = wanted[i - 1];
       const isLog = root !== undefined && path.startsWith(`${root}log/`);
@@ -645,6 +662,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     return steady;
   };
   let steady = await readAll(wanted);
+  if (mine !== openLocks) return;
   // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
   try {
     for (let i = 0; i < 5 && dir && root !== undefined; i++) {
@@ -652,12 +670,15 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       if (steady && now === stored) break;
       stored = now;
       const again = await listLogs(dir, root);
+      if (mine !== openLocks) return;
       if (!again.length && logs.size) throw new Error("the notebook's log is not in its folder any more");
       viewer.drop_files(`${root}log/`);
       logs.clear();
       steady = !again.length || (await readAll(again));
+      if (mine !== openLocks) return;
     }
   } catch (e) {
+    if (mine !== openLocks) return;
     viewer.drop_files("");
     return status(`not opened: ${messageOf(e)}`);
   }
@@ -731,7 +752,7 @@ const rootOf = (files) =>
 async function openFolder(dir) {
   let locks = null;
   let stored = storedInstallation();
-  const mine = [];
+  const mine = beginOpen();
   const rest = fromDirectory(dir, `${dir.name}/`, "log");
   // said below, once it is waited for
   rest.catch(() => {});
@@ -739,6 +760,7 @@ async function openFolder(dir) {
     const header = await dir.getFileHandle("oxnote.json").catch(() => null);
     if (header) locks = await takeLocks(await bytesOf(await header.getFile()).catch(() => new Uint8Array()), mine);
     let files = await rest;
+    if (mine !== openLocks) return;
     files.push(...(await listLogs(dir, `${dir.name}/`)));
     if (!locks) {
       // the notebook is further down
@@ -748,9 +770,11 @@ async function openFolder(dir) {
       stored = storedInstallation();
       if (locks) files = await fromDirectory(dir);
     }
-    await open(files, dir, locks, stored);
+    if (mine === openLocks) await open(files, dir, locks, stored, mine);
+  } catch (e) {
+    if (mine === openLocks) throw e;
   } finally {
-    for (const name of mine) openLocks.delete(name);
+    mine.clear();
     settleLocks();
   }
 }
