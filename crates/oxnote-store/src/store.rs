@@ -3011,13 +3011,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     match op {
       NewOpBody::Op(op) => {
-        let touched = self.prepare(&op)?;
+        let touched = self.prepare(&op, stamp)?;
         self
           .conflicts
           .observe(key, seen.as_ref(), (&op, stamp), &mut self.state);
         let moved = self.state.apply(op, stamp);
         self.conflicts.applied(&self.state.meta);
-        self.pages.dirty.extend(touched);
+        self.pages.dirty.extend(touched.iter().copied());
+        if moved.is_some() {
+          touched.into_iter().for_each(|p| self.drop_spent(p));
+        }
         if self.cache.is_some() {
           self.pages.pending_blocks.extend(moved);
         }
@@ -3036,7 +3039,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   /// Loads the pages `op` reads or changes; returns those it may change.
-  fn prepare(&mut self, op: &Op) -> Result<Vec<PageId>, StoreError> {
+  fn prepare(&mut self, op: &Op, stamp: Stamp) -> Result<Vec<PageId>, StoreError> {
     let mut out = Vec::new();
     match op {
       Op::CreatePage { id, .. } => {
@@ -3056,20 +3059,20 @@ impl<S: Storage, C: Storage> Store<S, C> {
           self.load_home(*id, &mut out)?;
         }
         for t in to {
-          if let Some(page) = self.state.any_block(t.block).map(|b| b.page) {
+          if let Some(page) = self.state.page_of(t.block) {
             self.load_strokes(page, t.block, &mut t.strokes.iter().map(|s| s.id), &mut out)?;
           }
         }
       }
       Op::DeleteBlock { id } => {
         self.load_home(*id, &mut out)?;
-        if self.state.block_page(*id).is_some() {
+        if self.state.block_page(*id).is_some() && self.state.meta.turned(op, stamp.turn).is_some() {
           self.load_trash(&mut out)?;
         }
       }
       Op::RestoreBlock { id } => {
         self.load_home(*id, &mut out)?;
-        if let Some(page) = self.state.any_block(*id).map(|b| b.page) {
+        if let Some(page) = self.state.page_of(*id) {
           self.ensure_loaded(page)?;
           out.push(page);
         }
@@ -3088,7 +3091,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           Op::RemoveStrokes { ids, .. } => &mut ids.iter().copied(),
           _ => return Ok(out),
         };
-        if let Some(page) = self.state.any_block(*id).map(|b| b.page) {
+        if let Some(page) = self.state.page_of(*id) {
           self.load_strokes(page, *id, strokes, &mut out)?;
         }
       }
@@ -3097,9 +3100,27 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(out)
   }
 
+  /// Forgets a trash page whose blocks were all restored, unless the next deleted one goes there.
+  fn drop_spent(&mut self, id: PageId) {
+    if !self.state.is_spent(id) {
+      return;
+    }
+    if self.has_stored(id) {
+      self.evict(id);
+      return;
+    }
+    self.state.remove_page(id);
+    self.pages.lru.remove(&id);
+    self.pages.dirty.remove(&id);
+  }
+
   fn load_trash(&mut self, out: &mut Vec<PageId>) -> Result<(), StoreError> {
     let trash = self.state.trash();
     self.ensure_loaded(trash)?;
+    if let Some(data) = self.state.pages.get_mut(&trash) {
+      // a new one, or it was stored without a block
+      data.trash = true;
+    }
     out.push(trash);
     Ok(())
   }

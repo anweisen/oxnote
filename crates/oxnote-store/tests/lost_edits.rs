@@ -1444,6 +1444,26 @@ fn random_history(seed: u64) -> [usize; 3] {
   }
   let found = settle(&mut all);
   let key = |k: oxnote_store::OrderKey| (k.clock, k.device, k.seq);
+  let logs = all[0].storage().files().iter().filter(|(p, _)| p.starts_with("log/"));
+  let ops: Vec<_> = logs.flat_map(|(_, data)| parse_segment(data, 1).ops).collect();
+  let blocks: BTreeSet<_> = ops
+    .iter()
+    .filter_map(|e| match &e.op {
+      Op::CreateBlock { block, .. } => Some(block.id.0),
+      _ => None,
+    })
+    .collect();
+  let took = found.iter().filter(|c| c.kind == ConflictKind::DeleteWon);
+  let took: BTreeSet<_> = took.map(|c| (c.item, key(c.loser))).collect();
+  for c in found.iter().filter(|c| blocks.contains(&c.item)) {
+    let edits = match c.kind {
+      ConflictKind::Overwritten => vec![c.loser],
+      ConflictKind::TextMerged => vec![c.loser, c.winner],
+      _ => continue,
+    };
+    let twice = edits.iter().any(|k| took.contains(&(c.item, key(*k))));
+    assert!(!twice, "seed {seed}, listed as deleted too: {c:?}");
+  }
   let mut got = BTreeSet::new();
   for c in found {
     let text = match c.kind {
@@ -1454,9 +1474,7 @@ fn random_history(seed: u64) -> [usize; 3] {
     total[usize::from(text)] += 1;
     got.insert((text, c.item, key(c.winner), key(c.loser)));
   }
-  let logs = all[0].storage().files().iter().filter(|(p, _)| p.starts_with("log/"));
-  let ops = logs.flat_map(|(_, data)| parse_segment(data, 1).ops);
-  total[2] = ops.filter(|e| !e.missing.is_empty()).count();
+  total[2] = ops.iter().filter(|e| !e.missing.is_empty()).count();
   let want = lost_edits(all[0].storage());
   assert_eq!(got, want, "seed {seed}");
   total
@@ -1466,6 +1484,10 @@ fn random_history(seed: u64) -> [usize; 3] {
 #[test]
 fn random_histories_report_what_was_lost() {
   let rounds = std::env::var("OXNOTE_LOST_EDITS").map_or(150, |n| n.parse().unwrap());
+  // a deleted block on a page that is deleted too, and moves out of that (M12-14)
+  for seed in [986, 1363] {
+    random_history(seed);
+  }
   let next = std::sync::atomic::AtomicU64::new(0);
   let run = || {
     let mut total = [0; 3];

@@ -22,7 +22,7 @@ use std::convert::Infallible;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
-use oxnote_core::{BlockId, PageId};
+use oxnote_core::{BlockContent, BlockId, PageId, Stroke};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
@@ -443,6 +443,76 @@ impl Counted {
   }
 }
 
+/// A field of a block that was overwritten, or merged typing (no field), of two devices that did not know each other.
+#[derive(Clone, Debug, PartialEq)]
+struct Overlap {
+  field: Option<Field>,
+  winner: OrderKey,
+  loser: OrderKey,
+  /// Not reported while the block is deleted: made since then, or the delete took the edit, which is reported as that.
+  waits: bool,
+}
+
+impl Overlap {
+  fn kind(&self) -> ConflictKind {
+    match self.field {
+      Some(_) => ConflictKind::Overwritten,
+      None => ConflictKind::TextMerged,
+    }
+  }
+
+  /// Two of the same are one conflict, the newest.
+  fn repeats(&self, other: &Self) -> bool {
+    let pair = |o: &Self| {
+      let (a, b) = (o.winner.device, o.loser.device);
+      (o.field, a.min(b), a.max(b))
+    };
+    pair(self) == pair(other)
+  }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(
+  from = "Vec<(Option<Field>, ShortKey, ShortKey, bool)>",
+  into = "Vec<(Option<Field>, ShortKey, ShortKey, bool)>"
+)]
+struct Overlaps(Vec<Overlap>);
+
+impl From<Vec<(Option<Field>, ShortKey, ShortKey, bool)>> for Overlaps {
+  fn from(saved: Vec<(Option<Field>, ShortKey, ShortKey, bool)>) -> Self {
+    let load = |(field, winner, loser, waits): (_, ShortKey, ShortKey, _)| Overlap {
+      field,
+      winner: winner.into(),
+      loser: loser.into(),
+      waits,
+    };
+    Self(saved.into_iter().map(load).collect())
+  }
+}
+
+impl From<Overlaps> for Vec<(Option<Field>, ShortKey, ShortKey, bool)> {
+  fn from(overlaps: Overlaps) -> Self {
+    let save = |o: Overlap| (o.field, o.winner.into(), o.loser.into(), o.waits);
+    overlaps.0.into_iter().map(save).collect()
+  }
+}
+
+impl Overlaps {
+  /// Whether it is new.
+  fn add(&mut self, new: Overlap) -> bool {
+    match self.0.iter_mut().find(|o| o.waits == new.waits && o.repeats(&new)) {
+      Some(before) => {
+        *before = new;
+        false
+      }
+      None => {
+        self.0.push(new);
+        true
+      }
+    }
+  }
+}
+
 /// A write whose fate depends on where its page, group or section is in the end, beyond what [`Lost`] needs. Made while
 /// that was gone, and rare: apps show nothing of it then.
 #[derive(Clone, Debug, PartialEq)]
@@ -634,6 +704,9 @@ pub(crate) struct ConflictTracker {
   gone_blocks: IdMap<Uuid, Vec<Uuid>>,
   /// What was recorded while replaying, newest first, at most [`KEPT`].
   conflicts: VecDeque<Conflict>,
+  /// The newest that was dropped from `conflicts` for the limit. Those before it are only counted, also when there is
+  /// room again: the list has no gaps.
+  dropped: Option<OrderKey>,
   /// All of these, also those no longer kept, and how many of them are merged texts.
   count: u64,
   merged: u64,
@@ -687,6 +760,7 @@ struct SavedTracker<'a> {
   /// Of [`AllLost`] what nothing can change: block, replacement, typing.
   replaced: Vec<(Uuid, SavedKey, SavedKey)>,
   conflicts: Cow<'a, VecDeque<Conflict>>,
+  dropped: Option<ShortKey>,
   count: u64,
   merged: u64,
 }
@@ -708,6 +782,7 @@ impl Serialize for ConflictTracker {
       segments: Cow::Borrowed(&self.segments),
       containers: self.containers,
       conflicts: Cow::Borrowed(&self.conflicts),
+      dropped: self.dropped.map(ShortKey::from),
       count: self.count,
       merged: self.merged,
       ..SavedTracker::default()
@@ -800,6 +875,7 @@ impl TryFrom<SavedTracker<'_>> for ConflictTracker {
       segments: saved.segments.into_owned(),
       containers: saved.containers,
       conflicts: saved.conflicts.into_owned(),
+      dropped: saved.dropped.map(OrderKey::from),
       count: saved.count,
       merged: saved.merged,
       rebuild: true,
@@ -912,7 +988,7 @@ struct BlockChanges {
   #[serde(rename = "f", default, skip_serializing_if = "Fields::is_empty")]
   fields: Fields,
   #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
-  counted: Option<Box<Counted>>,
+  overlaps: Option<Box<Overlaps>>,
   /// Text updates of the text that the block has now, apart from those in [`Held`].
   #[serde(rename = "t", default, skip_serializing_if = "Writers::is_empty")]
   typed: Writers,
@@ -951,6 +1027,10 @@ struct OfBlock {
 }
 
 impl OfBlock {
+  fn overlaps(&mut self) -> Option<&mut Overlaps> {
+    self.changes.as_mut()?.overlaps.as_deref_mut()
+  }
+
   /// All writes to the block.
   fn all(&self, segments: &Segments) -> Cow<'_, Writers> {
     match &self.changes {
@@ -1029,6 +1109,7 @@ impl ConflictTracker {
       held: self.held.clone(),
       counted: self.counted.clone(),
       conflicts: self.conflicts.clone(),
+      dropped: self.dropped,
       count: self.count,
       merged: self.merged,
       lost: AllLost {
@@ -1077,6 +1158,9 @@ impl ConflictTracker {
     let mut lost = self.lost.listed.values().peekable();
     let mut recorded = self.conflicts.iter().peekable();
     while self.list.len() < self.limit() {
+      if recorded.peek().is_none() && lost.peek().is_some_and(|l| self.dropped >= Some(l.at)) {
+        break;
+      }
       let first = match (recorded.peek(), lost.peek()) {
         (Some(c), Some(l)) => c.winner.max(c.loser) >= l.at,
         (c, _) => c.is_some(),
@@ -1281,16 +1365,14 @@ impl ConflictTracker {
           return;
         };
         self.write_block(key, *id, &place, state);
-        let shown = !self.is_deleted(place.page);
         let changes = state.conflicts_mut(place.home).changes(*id);
         for (field, _) in fields.into_iter().filter(|f| f.1) {
-          if let Some(prev) = changes.fields.set(field, key)
-            && shown
-            && self.unknown(key, prev)
-          {
-            let new = changes.counted.get_or_insert_default().add(Some(field), key, prev);
-            self.report(ConflictKind::Overwritten, id.0, Some(field), key, prev, new);
+          if let Some(prev) = changes.fields.set(field, key) {
+            self.overlap(key, prev, Some(field), *id, &place, changes);
           }
+        }
+        if let Some(BlockContent::Ink(ink)) = content {
+          self.sent_on(key, *id, ink.strokes.iter(), state);
         }
         if content.is_some() {
           self.replace_text(key, *id, &place, state);
@@ -1317,6 +1399,7 @@ impl ConflictTracker {
       Op::RestoreBlock { id } => self.restore_block(key, *id, meta.turned(op, stamp.turn).is_some(), state),
       Op::CreateBlock { page, block, .. } => self.create_block(key, *page, block.id, state),
       Op::TextUpdate { text, .. } => self.type_text(key, *text, state),
+      Op::AddStrokes { block, strokes, .. } if self.sent_on(key, *block, strokes.iter(), state) => {}
       Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
         if let Some(place) = self.place(key, *block, state) {
           self.write_block(key, *block, &place, state);
@@ -1343,7 +1426,15 @@ impl ConflictTracker {
     };
     self.deletes.entry(id.0).or_insert(deleted);
     let Some(page) = page else { return };
-    let of_block = state.conflicts_mut(page).take(id);
+    let mut of_block = state.conflicts_mut(page).take(id);
+    if let Some(overlaps) = of_block.overlaps() {
+      for o in &mut overlaps.0 {
+        if !o.waits && (self.is_lost(o.loser, key) || o.field.is_none() && self.is_lost(o.winner, key)) {
+          o.waits = true;
+          self.withdraw(id, o);
+        }
+      }
+    }
     let writes = of_block.all(&self.segments);
     let mut unknown = writes.filtered(|w| self.is_lost(w, key));
     self.left(page, &writes, state);
@@ -1388,8 +1479,11 @@ impl ConflictTracker {
       }
       self.touch(id.0);
       let held = self.held.remove(&id.0).unwrap_or_default();
-      if let (Some(home), Some(page)) = (state.home(id), state.any_block(id).map(|b| b.page)) {
-        let of_block = state.conflicts_mut(home).take(id);
+      if let (Some(home), Some(page)) = (state.home(id), state.page_of(id)) {
+        let mut of_block = state.conflicts_mut(home).take(id);
+        if let Some(overlaps) = of_block.overlaps() {
+          self.list_again(id, overlaps);
+        }
         let writes = of_block.all(&self.segments);
         let writes = writes.all().iter();
         writes.for_each(|w| self.writes.note_block(page.0, *w, &self.segments));
@@ -1409,6 +1503,33 @@ impl ConflictTracker {
     }
     if let Some(place) = self.place(key, id, state) {
       self.write_block(key, id, &place, state);
+    }
+  }
+
+  /// No longer reports a conflict of a block, as it is deleted.
+  fn withdraw(&mut self, id: BlockId, o: &Overlap) {
+    let same = |c: &Conflict| {
+      (c.item, c.kind, c.winner, c.loser) == (id.0, o.kind(), o.winner, o.loser)
+        && c.field.as_deref() == o.field.map(|f| f.name())
+    };
+    if let Some(i) = self.conflicts.iter().position(same) {
+      self.conflicts.remove(i);
+      self.stale = true;
+    }
+    self.count = self.count.saturating_sub(1);
+    self.merged = self.merged.saturating_sub(u64::from(o.field.is_none()));
+  }
+
+  /// Reports what waited while the block was deleted.
+  fn list_again(&mut self, id: BlockId, overlaps: &mut Overlaps) {
+    let (waited, listed) = std::mem::take(&mut overlaps.0).into_iter().partition(|o| o.waits);
+    overlaps.0 = listed;
+    // not the newest: they go into the list where they belong
+    self.stale = true;
+    for o in waited {
+      let o = Overlap { waits: false, ..o };
+      let new = overlaps.add(o.clone());
+      self.report_overlap(id, &o, new);
     }
   }
 
@@ -1486,14 +1607,59 @@ impl ConflictTracker {
     } else {
       self.hold_block(key, id, &place, true);
     }
-    if let Some(last) = last
-      && !self.is_deleted(place.page)
-      && self.unknown(key, last)
-    {
+    if let Some(last) = last {
       let changes = state.conflicts_mut(place.home).changes(id);
-      let new = changes.counted.get_or_insert_default().add(None, key, last);
-      self.report(ConflictKind::TextMerged, id.0, None, key, last, new);
+      self.overlap(key, last, None, id, &place, changes);
     }
+  }
+
+  /// `key` overwrote `field` of a block, which `prev` had written, or typed (no field) into the text that `prev` typed
+  /// into. A conflict if they did not know each other.
+  fn overlap(
+    &mut self,
+    key: OrderKey,
+    prev: OrderKey,
+    field: Option<Field>,
+    id: BlockId,
+    place: &Place,
+    changes: &mut BlockChanges,
+  ) {
+    if self.is_deleted(place.page) || !self.unknown(key, prev) {
+      return;
+    }
+    let overlap = Overlap {
+      field,
+      winner: key,
+      loser: prev,
+      waits: place.hidden.is_some(),
+    };
+    let new = changes.overlaps.get_or_insert_default().add(overlap.clone());
+    if !overlap.waits {
+      self.report_overlap(id, &overlap, new);
+    }
+  }
+
+  fn report_overlap(&mut self, id: BlockId, o: &Overlap, new: bool) {
+    self.report(o.kind(), id.0, o.field, o.winner, o.loser, new);
+  }
+
+  /// `key` writes strokes to `block`: those that were moved out of it are written where they are, see
+  /// [`State::moved_away`]. Whether that is all of them.
+  fn sent_on<'a>(
+    &mut self,
+    key: OrderKey,
+    block: BlockId,
+    strokes: impl ExactSizeIterator<Item = &'a Stroke>,
+    state: &mut State,
+  ) -> bool {
+    let all = strokes.len();
+    let away = state.moved_away(block, strokes.map(|s| s.id));
+    for to in away.keys() {
+      if let Some(place) = self.place(key, *to, state) {
+        self.write_block(key, *to, &place, state);
+      }
+    }
+    all > 0 && away.values().map(Vec::len).sum::<usize>() == all
   }
 
   /// `key` writes the content of `block` as a whole. What was typed before that and is unknown to it is lost.
@@ -1601,8 +1767,15 @@ impl ConflictTracker {
       self.list.push_front(conflict.clone());
       self.list.truncate(self.limit());
     }
-    self.conflicts.push_front(conflict);
-    self.conflicts.truncate(self.limit());
+    let at = |c: &Conflict| c.winner.max(c.loser);
+    if self.dropped > Some(at(&conflict)) {
+      return;
+    }
+    let newer = self.conflicts.iter().take_while(|c| at(c) > at(&conflict)).count();
+    self.conflicts.insert(newer, conflict);
+    if self.conflicts.len() > self.limit() {
+      self.dropped = self.conflicts.pop_back().map(|c| at(&c)).max(self.dropped);
+    }
   }
 
   /// `from`, `to`: see [`Self::write`]; `from` is `None` if there is no such item.
@@ -1702,9 +1875,12 @@ impl ConflictTracker {
 
   /// Where `key` writes to a block. `None` if that is not there. The write to a deleted one is noted.
   fn place(&mut self, key: OrderKey, id: BlockId, state: &State) -> Option<Place> {
+    if let Some(page) = state.block_page(id) {
+      return Some(self.place_on(key, page, &state.meta));
+    }
     self.late(key, id.0, &state.meta);
     let home = state.home(id)?;
-    let place = self.place_on(key, state.any_block(id)?.page, &state.meta);
+    let place = self.place_on(key, state.page_of(id)?, &state.meta);
     let hidden = self.deletes.contains_key(&id.0).then_some(id);
     Some(Place { home, hidden, ..place })
   }
@@ -2366,7 +2542,8 @@ mod tests {
         t.list()
       });
       assert_eq!((short.1, short.2), (all.1, all.2), "counts, {what}");
-      assert_eq!(short.0, all.0[..all.0.len().min(LIMIT)], "short, {what}");
+      // shorter if a delete took some of it, see `dropped`
+      assert!(all.0.starts_with(&short.0), "short, {what}: {:?} {:?}", short.0, all.0);
       assert_eq!(all.0.len() as u64, all.2, "count, {what}");
     }
     most
@@ -2381,6 +2558,8 @@ mod tests {
       let seeds = std::iter::repeat_with(|| next.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
       seeds.take_while(|s| *s < rounds).map(kept_list).max().unwrap_or(0)
     };
+    // a delete takes entries out of a full list, and older ones come back (M12-14)
+    kept_list(2150);
     let most = std::thread::scope(|s| {
       let threads: Vec<_> = (0..8).map(|_| s.spawn(run)).collect();
       threads.into_iter().map(|t| t.join().unwrap()).max()

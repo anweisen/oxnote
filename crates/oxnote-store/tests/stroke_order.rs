@@ -449,13 +449,35 @@ impl PageModel {
     }
   }
 
+  /// What is written to a deleted block for strokes that were moved out of it is for them where they are: one write for
+  /// each block, that begins behind `after` if the stroke is there. Returns the others.
+  fn send_on(&mut self, block: BlockId, strokes: &[Stroke], after: Patch<StrokeId>) -> Vec<Stroke> {
+    if !self.is_deleted(block) {
+      return strokes.to_vec();
+    }
+    let (mut rest, mut away) = (Vec::new(), BTreeMap::<BlockId, Vec<Stroke>>::new());
+    for s in strokes {
+      match self.moved.get(&s.id).filter(|to| **to != block) {
+        Some(to) => away.entry(*to).or_default().push(s.clone()),
+        None => rest.push(s.clone()),
+      }
+    }
+    for (to, strokes) in away {
+      let after = after.filter(Option::is_some);
+      self.blocks.get_mut(&to).unwrap().add(&strokes, after);
+    }
+    rest
+  }
+
   fn put(&mut self, block: BlockId, content: &BlockContent) {
     let BlockContent::Ink(ink) = content else { panic!() };
-    let ids = ids(&ink.strokes);
     // in sight again
-    self.erased.retain(|id| !ids.contains(id));
-    self.claim(block, &ids);
-    self.blocks.entry(block).or_default().replace(content);
+    let all = ids(&ink.strokes);
+    self.erased.retain(|id| !all.contains(id));
+    let strokes = self.send_on(block, &ink.strokes, None);
+    self.claim(block, &ids(&strokes));
+    let content = BlockContent::Ink(InkContent { strokes });
+    self.blocks.entry(block).or_default().replace(&content);
   }
 
   fn apply(&mut self, op: &Op, turn: Option<u32>) {
@@ -509,11 +531,12 @@ impl PageModel {
         revive,
       } => {
         let mut strokes = strokes.clone();
-        match revive {
-          true => strokes.iter().for_each(|s| _ = self.erased.remove(&s.id)),
-          false => strokes.retain(|s| !self.erased.contains(&s.id)),
-        }
         if self.blocks.contains_key(block) {
+          match revive {
+            true => strokes.iter().for_each(|s| _ = self.erased.remove(&s.id)),
+            false => strokes.retain(|s| !self.erased.contains(&s.id)),
+          }
+          strokes = self.send_on(*block, &strokes, *after);
           self.claim(*block, &ids(&strokes));
           self.blocks.get_mut(block).unwrap().add(&strokes, *after);
         }

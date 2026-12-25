@@ -351,6 +351,9 @@ restored (`turn` in the log) decides whether it is there, in any order of the fi
 block is hidden". `take_stroke_order` and the kept stroke orders (M12-6) and two limits of M18-5 (an erase or a move
 that names a deleted layer) are gone. What was reported as lost to a delete is not reported any more once the block is
 back. Folder format 6 (folders of format 5 are refused, test notebooks have to be imported again), snapshot format 18.
+Since the review (2026-12-25): a write to a deleted layer for strokes that were moved out of it, a revive too, reaches
+them where they are, one to a block that is no layer changes nothing; an edit that the delete of its block took is
+listed once; empty trash pages do not stay in memory.
 
 Numbers against b3b0097, medians: undo of a layer of 20,000 strokes 56 → 0.2 ms, redo 22 → 0.1 ms, and the undo writes
 0.1 KB to the log instead of all strokes (10 times delete, undo, redo, undo: 349 MB → 5 KB, opening from the logs 2.5 →
@@ -391,7 +394,6 @@ Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of
 
 - An append on disk leaves the old file version noted, so a replaced file of the right length and that very time would be
   missed.
-- A revive aimed at a deleted block lifts the deletion of a stroke that lives in another block.
 - A failed undo counts as written if a clone wrote under the same number.
 - A cold open can miss a lost edit that an open store reports (two segments of one device that overlap).
 - A look at the folder that brings nothing costs the editor time that grows with the page and the PDFs of the notebook.

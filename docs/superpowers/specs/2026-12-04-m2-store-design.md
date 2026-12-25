@@ -228,11 +228,12 @@ Conflict rules, all following from replay order:
   devices, once, at its place. Nothing is copied, so two devices that bring the same block back have nothing to merge.
   `turn` in the log envelope counts the changes: a delete writes 1, the restore after it 2, the next delete 3, always
   one more than what the writer sees. The highest one holds, odd is deleted. That is a maximum, so neither the order of
-  the logs nor a late file matters: both delete, one or both restore: there; one deletes again after that: gone.
-  Deleted blocks are in pages of their own (`PageData::trash`, 256 KB of blocks each, or one larger block), which are
-  in the snapshot cache like any page and are loaded only when an op names a block in them, so a page with much deleted
-  ink opens no slower. They are never cleaned up: the log holds their content anyway. A PDF document is still replaced
-  as a whole (`put_document`): only the blocks and layers on its pages follow this rule.
+  the logs nor a late file matters: both delete, one or both restore: there; one deletes again after that: gone. Deleted
+  blocks are in pages of their own (`PageData::trash`, 256 KB of blocks each, or one larger block), which are in the
+  snapshot cache like any page and are loaded only when an op names a block in them, so a page with much deleted ink
+  opens no slower. What is in them is never cleaned up: the log holds it anyway. One whose blocks were all restored
+  takes the next deleted ones or is dropped. A PDF document is still replaced as a whole (`put_document`): only the
+  blocks and layers on its pages follow this rule.
 - A move that would put a group inside itself or its descendants is ignored.
 - An item whose parent is missing or deleted is hidden, not lost: it reappears if the parent appears.
 - `add_strokes` with a stroke id that is already on the block replaces that stroke in place (same list position), so
@@ -252,8 +253,17 @@ Conflict rules, all following from replay order:
   page keeps the ids of the strokes a `move_strokes` ever named, erased ones too, with the block each is in (32 bytes
   each); a page without any does no extra work. Deleted blocks count like others (M12-14): ink moved into a layer that
   another device deletes at the same time goes with it (reported) and is back with it, and an erase that names a deleted
-  block reaches a stroke that was moved out of it. While the log with the move is missing, or only a part of it is
-  there, a stroke can show in both blocks, or in the one it left; with that log it is right again.
+  block reaches a stroke that was moved out of it.
+- **A deleted block takes no stroke out of another block** (M12-14, 2026-12-25). What `add_strokes`, a revive too, or a
+  whole new content writes to a deleted block for a stroke that was moved out of it holds for the stroke in the block it
+  was moved to, at its place there: written to the deleted one, ink that somebody sees would vanish. One that was erased
+  when it was moved has no place there yet: it goes above `after`, if that is there, else on top. If that block is
+  deleted as well, the stroke is there all the same and comes back with it. A stroke that never left the deleted block
+  is written there and seen once the block is restored. The order of the log decides between a revive and an erase, as
+  everywhere. Strokes for a block that nobody made, or that is no ink, change nothing, and a revive among them lifts no
+  tombstone.
+- While the log with the move is missing, or only a part of it is there, a stroke can show in both blocks, or in the one
+  it left; with that log it is right again.
 - Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries
   `revive: true`, which only an intentional restore sets (undo of an erase, redo, a new stroke). So a stroke moved
   (replaced) on one device while another device erased it stays erased in every order, and re-importing a file does

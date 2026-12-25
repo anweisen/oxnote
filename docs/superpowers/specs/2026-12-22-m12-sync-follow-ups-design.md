@@ -223,7 +223,10 @@ The finished list (200) and the counts are kept, so reading the status copies th
   then, the edit is lost to that delete.
 - One edit is lost once, to what came first in the common order: typing whose text was replaced is `text_replaced`,
   unless a delete that came before had already taken its page, which makes it `delete_won`. `overwritten` is no part of this: it names
-  one field, a lost edit stands for everything its device wrote there, so one operation can be in both.
+  one field, a lost edit stands for everything its device wrote there, so one operation can be in both. Not on a deleted
+  block (M12-14): what its delete took is not listed as overwritten or merged too, and what is overwritten or merged in
+  it while it is deleted is not listed. A restore lists both again (`Overlaps`), at their place in the order. Until then
+  the list can be shorter than 200 though more are counted: what was once dropped for the limit does not come back.
 - The newest edit of a device stands for those before it. Where an operation knew the older ones but not the newest,
   they are all handled like the newest.
 - Creates count (a new page in a deleted section). `update_page` with only `modified_ms`, and updates without a field,
@@ -235,9 +238,9 @@ The finished list (200) and the counts are kept, so reading the status copies th
 **The count** is exact beyond the 200 that are listed and the same in every order of arrival: each item, page or block
 holds the pairs of field and devices that are counted, and a deleted block the devices whose edits it took. It counts
 conflicts, not edits, and the summary says so ("3 conflicts with lost edits"): moving a page writes its section,
-position and level in one operation, and each can be overwritten on its own; an edit can also be overwritten and lost to a
-delete. Counting operations would need every losing operation, or a mark on every kept write, and the number would no
-longer fit the list.
+position and level in one operation, and each can be overwritten on its own; an edit can also be overwritten and lost to
+the delete of its page. Counting operations would need every losing operation, or a mark on every kept write, and the
+number would no longer fit the list.
 
 **Replaced texts** are a kind of their own, `text_replaced` ("typing lost to a replaced text"): the winner is the
 operation that replaced the text as a whole, the loser the newest update of each other device for the text before that
