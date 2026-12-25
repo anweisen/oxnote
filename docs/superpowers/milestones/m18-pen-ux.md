@@ -282,3 +282,38 @@ selected picture is on it afterwards and ink below it stays below. Two devices t
 
 Verify: editor tests for a picture with ink on it and below it, for a text box with ink, and for a PDF page with its
 annotations, each dropped on a later picture; undo, redo and two devices; drop and undo as fast as before.
+
+### M18-7 Undo while a stroke is being drawn loses the stroke
+
+Status: open (user, 2026-12-25, real pen on Windows).
+
+Problem: after Ctrl+Z the stroke under the pen flickers and is gone at the lift. `Editor::step_many` cancels the gesture,
+while the wet ink of the window procedure goes on.
+
+Expected: ink under a pen that is down is never lost. The stroke goes on, the undo takes back the steps before it, and at the
+lift the stroke is there as the newest step. The same for touch, mouse and the web.
+
+Verify: editor tests (undo and redo during a stroke, held undo, a snapped shape, eraser, lasso drag), a host test that wet
+ink and editor agree after each command, the browser test.
+
+### M18-8 Ink gets angular when the pen lifts
+
+Status: open (user, 2026-12-25, real pen on Windows).
+
+Problem: wet ink has every sample and looks smooth. At the lift the stroke is thinned to 0.1 pt and drawn as straight pieces
+between fewer points, which is visible.
+
+Expected: no visible change at the lift, at any zoom that is usual for writing, with no more stored points than now. No frame
+gets slower.
+
+Verify: the largest distance and the largest angle between the raw samples and what is drawn, for real handwriting sizes;
+golden tests; instances and frame time before and after on a page full of ink.
+
+### M18-9 The pen tip trails the pen while hovering
+
+Status: open (user, 2026-12-25, real pen on Windows; input to present 2.2/14.1/17.7 ms p50/p95/p99 in the app).
+
+Problem: the drawn tip visibly follows behind and catches up.
+
+Expected: it sticks to the pen like the system's cursor does. Candidate: give the tip to the system as the cursor image, as
+it is not delayed by composition.

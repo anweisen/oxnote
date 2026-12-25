@@ -461,3 +461,19 @@ Imported printouts have an ink block for each drawing.
 Expected: the time grows with the number of blocks, whatever was done to them before.
 
 Verify: a work count test, and the same deletion measured before and after with 1,000 and 2,000 blocks.
+
+### M19-12 The lasso and a finger pan trail by a frame
+
+Status: open (laptop trace, 2026-12-25: input to present 16.1/18.1/22.9 ms, of which 10 to 14.5 ms in GPUI and 1.2 in the canvas).
+
+Expected: like pen ink, drawn from the window procedure.
+
+### M19-13 Rare long holes without a frame
+
+Status: open (laptop traces, 2026-12-25).
+
+- 255 ms once when a highlighter stroke ended on a read-only page.
+- 1.1 and 2.2 s without a frame while Undo was tapped very fast on the touchpad (6 and 9 undos waiting, all done in the one
+  frame after it). OneNote freezes the pointer there, too. Not reproduced with injected clicks.
+
+Next: the trace gets the longest message handler and the time since the last vsync signal, then trace again.

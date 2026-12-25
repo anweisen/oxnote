@@ -46,3 +46,12 @@ reaches. Tilt and azimuth are recorded but unused (a possible input for a pencil
 
 Verify: width presets and a pressure-response setting per writing tool, persisted; a golden test per preset; checked
 with the real pen on Windows.
+
+### M16-3 The pressure response is too prominent in the toolbar
+
+Status: open (user, 2026-12-25).
+
+Problem: Off, Normal and Strong take a place in the toolbar that no other app gives them, and Strong makes the width jitter.
+
+Expected: Normal is the default and the choice is in a settings place, on desktop and web. Look at a light smoothing of the
+pressure alone, without a change of the curve constants (they are OneNote measurements).

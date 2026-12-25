@@ -463,3 +463,14 @@ after strokes change), `tells_what_a_stroke_lies_on`, `a_stroke_between_tiles_co
 the budget row "undo held over scattered strokes" (no page prepared or shown during input), `places_work.rs` (what finding
 the places costs), `a_page_for_strokes_brought_back_waits_for_a_pause` (desktop), `placesInPauses` in `web/test/budgets.js`.
 `bench --matrix` against the old code: no cell slower.
+
+### M10-22 Two fingers neither pan nor zoom while finger drawing is on
+
+Status: open (user, 2026-12-25, Windows with "Touch: draw").
+
+Problem: the first finger gets the stroke and the second is ignored.
+
+Expected: two fingers move and zoom the page in both modes; what the first finger began to draw goes away without a trace.
+
+Verify: router tests for the second finger early and late in a stroke, for a third one, for a pen that is down; desktop
+and web.
