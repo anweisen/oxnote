@@ -576,8 +576,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
 /// An operation of this session that may be in no file.
 struct Owed {
   line: Vec<u8>,
-  /// Its line in a try to write it again that failed, and may have reached the log all the same.
-  tried: Vec<u8>,
+  /// Its line in the last try to write it again under each id, which failed and may have reached the log all the same.
+  tried: BTreeMap<Uuid, Vec<u8>>,
   /// The id it was written as, and what that had seen then.
   device: Uuid,
   seen: Frontier,
@@ -1920,7 +1920,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           let env: Envelope = serde_json::from_slice(line)?;
           owed.push(Owed {
             line: line.to_vec(),
-            tried: Vec::new(),
+            tried: BTreeMap::new(),
             device: old,
             seen: self.conflicts.seen_at(old, env.seq).cloned().unwrap_or_default(),
             env,
@@ -1996,9 +1996,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
         }
       }
       time = env.time;
-      o.tried = serde_json::to_vec(&env)?;
-      o.tried.push(b'\n');
-      buf.extend_from_slice(&o.tried);
+      let mut line = serde_json::to_vec(&env)?;
+      line.push(b'\n');
+      buf.extend_from_slice(&line);
+      o.tried.insert(self.device, line);
       pending.push(NewOp {
         key: OrderKey {
           clock: env.clock,
@@ -2018,14 +2019,16 @@ impl<S: Storage, C: Storage> Store<S, C> {
     Ok(())
   }
 
-  /// Which of [`Store::owed`] some file of the logs they were written to holds.
+  /// Which of [`Store::owed`] some file of the logs they were written to, or tried to, holds.
   fn owed_found(&self) -> Vec<bool> {
-    let lines = |(i, o)| {
-      let Owed { line, tried, .. }: &Owed = o;
-      [(line.as_slice(), i), (tried.as_slice(), i)]
-    };
-    let at: HashMap<&[u8], usize> = self.owed.iter().enumerate().flat_map(lines).collect();
-    let ids: BTreeSet<Uuid> = self.owed.iter().map(|o| o.device).chain([self.device]).collect();
+    let (mut at, mut ids) = (HashMap::new(), BTreeSet::from([self.device]));
+    for (i, o) in self.owed.iter().enumerate() {
+      let tried = o.tried.iter().map(|(id, line)| (*id, line));
+      for (id, line) in tried.chain([(o.device, &o.line)]) {
+        at.insert(line.as_slice(), i);
+        ids.insert(id);
+      }
+    }
     let mut found = vec![false; self.owed.len()];
     let own = |p: &&String| device_of(p).is_some_and(|d| ids.contains(&d));
     for path in self.segments.keys().filter(own) {

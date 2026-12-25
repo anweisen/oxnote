@@ -1856,6 +1856,42 @@ fn what_could_not_be_written_again_is_written_later() {
   }
 }
 
+/// The write under a new id reaches its log and fails all the same, then a clone goes on there: under the next id
+/// nothing is written a second time.
+#[test]
+fn what_reached_the_log_of_an_id_in_between_is_not_written_again() {
+  let me = installation(1);
+  let folder = written(&me);
+  let grown = grown(&folder, &me, &["a"]);
+  let mut store = open(
+    Full {
+      inner: folder.clone(),
+      part: None,
+    },
+    &me,
+  );
+  store.end_session();
+  write(&mut store, &["mine", "mine too"]);
+  let len = |p: &str| folder.files().get(p).map_or(0, |d| d.len() as u64);
+  let mut now = Full {
+    inner: grown,
+    part: Some(|n| n),
+  };
+  assert!(store.follow_folder(len, len, |s| std::mem::swap(s, &mut now)).is_err());
+  store.storage_mut().part = None;
+  let between = store.device();
+  let (theirs, id) = session(store.storage().inner.clone(), &copy_of(&me), &["b"]);
+  assert_eq!(id, between);
+  store.storage_mut().inner = theirs;
+  store.refresh().unwrap();
+  assert!(![device(1), between].contains(&store.device()));
+  let expected = ["a", "b", "mine", "mine too", "one", "two"];
+  assert_eq!(titles(&store), expected);
+  let all = open(store.into_storage().inner, &installation(9));
+  assert_eq!(titles(&all), expected);
+  assert_eq!(all.op_count(), expected.len() as u64 + 1, "once each");
+}
+
 /// Operations that are in no file any more do not wait for the log of another id this installation once had.
 #[test]
 fn a_former_id_that_is_away_does_not_hold_up_what_was_written() {
