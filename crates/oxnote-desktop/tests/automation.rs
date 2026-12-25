@@ -3406,6 +3406,42 @@ fn the_pen_input_draws_the_snapped_shape() {
   stop(app, c);
 }
 
+fn start_with_pen_input(dir: &Path) -> (App, Client) {
+  let mut app = App::start_env(dir, &["--readback"], &[("OXNOTE_PEN_INPUT", "1")]);
+  let (port, token) = app.info();
+  let mut c = Client::connect(port, ANSWER).unwrap();
+  c.ok(json!({"token": token}));
+  (app, c)
+}
+
+/// M18-3: the Windows window procedure draws no ink on a OneNote import, where no stroke is kept, and the pen says why
+/// as the mouse does.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pen_on_a_read_only_notebook_draws_nothing_and_says_so() {
+  let dir = TempDir::new("pen-read-only");
+  let (app, mut c) = start_with_pen_input(&dir);
+  let import = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/onenote-rs/New Section 1.one");
+  for kind in ["mouse", "pen"] {
+    c.ok(json!({"cmd": "open", "path": import}));
+    let status = |c: &mut Client| {
+      c.ok(json!({"cmd": "wait_idle"}))["status"]
+        .as_str()
+        .unwrap()
+        .to_string()
+    };
+    assert!(!status(&mut c).contains("read-only"));
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    c.ok(pointer_at(kind, "down", (300.0, 300.0), 1000));
+    c.ok(pointer_at(kind, "move", (340.0, 320.0), 1008));
+    assert_eq!(state(&mut c)["pen_wet"], Value::Null, "{kind}");
+    c.ok(pointer_at(kind, "up", (340.0, 320.0), 1016));
+    let said = status(&mut c);
+    assert!(said.contains("read-only"), "{kind}: {said}");
+  }
+  stop(app, c);
+}
+
 /// Moves the mouse to window point `at` until the canvas shows `tip` there (null: none). Repeated, because windows of
 /// other tests on the same display come between.
 fn hover(c: &mut Client, at: (f32, f32), tip: impl Into<Value>, what: &str) -> Value {

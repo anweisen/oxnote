@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use oxnote_canvas::{Preview, TipPace};
 use oxnote_core::Point;
-use oxnote_editor::{PointerKind, Tip};
+use oxnote_editor::{Editor, InkStyle, PointerKind, Tip, Tool};
+use oxnote_store::Storage;
+
+use crate::sync_panel::edit_refusal;
 
 /// A pen in range that sent nothing for this long may have left without a word: the mouse can take over.
 const PEN_QUIET: Duration = Duration::from_millis(200);
@@ -21,6 +24,25 @@ pub struct Tips {
   /// The pen with its side button or eraser end.
   pub eraser: Option<Tip>,
   pub mouse: Option<Tip>,
+}
+
+/// What `editor` takes from the pointers now with `tool` selected: their tips, and the style of the wet ink that the
+/// window procedure draws for a pen before the editor has seen the stroke. Nothing where it would refuse the touch.
+pub fn taken<S: Storage, C: Storage>(editor: Option<&Editor<S, C>>, tool: Option<Tool>) -> (Tips, Option<InkStyle>) {
+  let Some(editor) = editor.filter(|e| edit_refusal(e.store()).is_none()) else {
+    return Default::default();
+  };
+  let tip = |kind| editor.hover_tip(kind, tool);
+  let tips = Tips {
+    pen: tip(PointerKind::Pen),
+    eraser: tip(PointerKind::Eraser),
+    mouse: tip(PointerKind::Mouse),
+  };
+  let wet = match tips.pen {
+    Some(Tip::Ink { tool, .. }) => Some(editor.style(tool)),
+    _ => None,
+  };
+  (tips, wet)
 }
 
 #[derive(Default)]
@@ -218,6 +240,9 @@ pub fn from_pen_or_touch(extra: isize) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use oxnote_core::{InkTool, Notebook, NotebookId, SectionId};
+  use oxnote_store::{MemoryStorage, Op, Store};
+  use uuid::Uuid;
 
   fn hover() -> Hover {
     let hover = Hover::default();
@@ -227,6 +252,48 @@ mod tests {
       mouse: None,
     });
     hover
+  }
+
+  /// The notebook is an import, is written by another process, or this device's own log cannot be read: a pen that
+  /// touches draws no wet ink, as the editor will refuse the stroke (M18-3).
+  #[test]
+  fn wet_ink_only_where_the_editor_takes_the_stroke() {
+    let device = Uuid::from_u128(1);
+    let open = |folder| Editor::new(Store::open_with_cache(folder, MemoryStorage::new(), device).unwrap());
+    let mut store = Store::create(MemoryStorage::new(), NotebookId::new(), device).unwrap();
+    let op = Op::CreateSection {
+      id: SectionId::new(),
+      parent: None,
+      pos: "a0".into(),
+      name: "a".into(),
+      color: None,
+    };
+    store.apply(vec![op], 1).unwrap();
+    let folder = store.storage().clone();
+    let mut writes = open(folder.clone());
+    let (tips, wet) = taken(Some(&writes), Some(Tool::Pen));
+    assert!(matches!(tips.pen, Some(Tip::Ink { .. })), "{tips:?}");
+    assert_eq!(wet, Some(writes.style(InkTool::Pen)));
+    let (tips, wet) = taken(Some(&writes), None);
+    assert_eq!((tips.mouse, wet), (None, Some(writes.style(InkTool::Pen))), "the hand");
+    writes.set_tool(Tool::Lasso).unwrap();
+    let (tips, wet) = taken(Some(&writes), Some(Tool::Lasso));
+    assert_eq!((tips.pen, wet), (Some(Tip::Lasso), None));
+
+    let import: Editor<MemoryStorage, MemoryStorage> = Editor::without_store_owned(Notebook::new("n"));
+    let elsewhere = Store::open_read_only(folder.clone(), None::<MemoryStorage>, device).unwrap();
+    let mut away = folder;
+    away.put(&format!("log/{device}/.00000001.jsonl.icloud"), b"bplist00".to_vec());
+    for (what, editor) in [
+      ("import", import),
+      ("written elsewhere", Editor::new(elsewhere)),
+      ("paused", open(away)),
+    ] {
+      let (tips, wet) = taken(Some(&editor), Some(Tool::Pen));
+      assert_eq!((tips, wet), (Tips::default(), None), "{what}");
+    }
+    let none = None::<&Editor<MemoryStorage, MemoryStorage>>;
+    assert_eq!(taken(none, Some(Tool::Pen)), (Tips::default(), None));
   }
 
   #[test]

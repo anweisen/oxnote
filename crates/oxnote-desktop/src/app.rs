@@ -26,7 +26,7 @@ use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
 use crate::host::{Host, default_host};
-use crate::hover::Tips;
+use crate::hover;
 use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
@@ -1767,24 +1767,15 @@ impl Viewer {
   /// Tells the host what the pointers do now and how ink looks.
   fn sync_pen(&self) {
     let routed = !self.space && self.tool != Some(Tool::Text);
-    let paused = self.blank || sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_some();
-    // no tip where a touch would be refused
-    let tip = |kind| {
-      let doc = self.doc.as_ref().filter(|_| routed && !paused)?;
-      doc.editor.hover_tip(kind, self.tool)
-    };
-    self.host.hover().set_tips(Tips {
-      pen: tip(PointerKind::Pen),
-      eraser: tip(PointerKind::Eraser),
-      mouse: tip(PointerKind::Mouse).filter(|_| !self.ctrl),
-    });
-    let Some(pen) = self.host.pen_input() else { return };
-    // no style: the window procedure draws no wet ink for a stroke the editor will refuse
-    let style = self.doc.as_ref().filter(|_| !paused).and_then(|d| {
-      let ink = d.editor.pen_tool().ink()?;
-      Some(d.editor.style(ink))
-    });
-    pen.set_tool(routed, self.tool.is_some(), style);
+    let editor = self.doc.as_ref().filter(|_| routed && !self.blank).map(|d| &d.editor);
+    let (mut tips, wet) = hover::taken(editor, self.tool);
+    if self.ctrl {
+      tips.mouse = None;
+    }
+    self.host.hover().set_tips(tips);
+    if let Some(pen) = self.host.pen_input() {
+      pen.set_tool(routed, self.tool.is_some(), wet);
+    }
   }
 
   /// Keys while a text box is open; returns whether the key was used.
