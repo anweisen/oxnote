@@ -2160,6 +2160,10 @@ impl Viewer {
   /// prepared, rendered or decoded for it is dropped.
   fn clear_canvas(&mut self) {
     self.blank = true;
+    if let Some(pen) = self.host.pen_input() {
+      pen.forget_stroke();
+    }
+    self.sync_pen();
     self.drop_for_pause();
     self.ready = None;
     self.since_prepare.clear();

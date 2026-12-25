@@ -3442,6 +3442,28 @@ fn a_pen_on_a_read_only_notebook_draws_nothing_and_says_so() {
   stop(app, c);
 }
 
+/// M14-6: a notebook that is closed takes the ink of the pen that is still down with it.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_closed_notebook_leaves_no_ink_of_the_pen() {
+  let dir = TempDir::new("pen-closed");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_with_pen_input(&dir);
+  c.ok(json!({"cmd": "open", "path": notebook}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(pointer_at("pen", "down", (300.0, 300.0), 1000));
+  c.ok(pointer_at("pen", "move", (340.0, 320.0), 1008));
+  assert_eq!(state(&mut c)["pen_wet"], 2);
+  // opening it again closes it first, then fails
+  std::fs::write(notebook.join("oxnote.json"), b"damaged").unwrap();
+  let answer = c.send(&json!({"cmd": "open", "path": notebook})).unwrap();
+  assert_eq!(answer["ok"], false, "{answer}");
+  assert_eq!(state(&mut c)["pen_wet"], Value::Null);
+  c.ok(pointer_at("pen", "up", (340.0, 320.0), 1016));
+  stop(app, c);
+}
+
 /// Moves the mouse to window point `at` until the canvas shows `tip` there (null: none). Repeated, because windows of
 /// other tests on the same display come between.
 fn hover(c: &mut Client, at: (f32, f32), tip: impl Into<Value>, what: &str) -> Value {

@@ -233,7 +233,8 @@ under a nonblocking lock, `status` never does. Writable opens remove obsolete ca
 `status` holding the app's lock, temporary files left behind, and switching back to a notebook still being saved
 (it opened read-only, pen input was lost meanwhile). Open: the first edit during a save copies the blocks it touches,
 0.05 ms for a stroke but 11-14 ms for an edit in all 200 blocks at once (0.3-0.8 ms without a save), over the 8 ms
-limit (accepted: one frame, rare). Split from M10-4, M10-18 and M14-1.
+limit (accepted: one frame, rare). Split from M10-4, M10-18 and M14-1. 2026-12-25: a notebook that is closed or
+switched takes the stroke of the pen along; its wet ink was still drawn on the empty canvas.
 
 Problem: 5 s after the last edit the snapshot cache is written, which blocks the synthetic page (20 000 strokes) for
 0.5-0.8 s (21 ms on P2's largest page). `oxnote info` never writes the cache, so every cold run replays the logs. The
