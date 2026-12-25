@@ -348,6 +348,15 @@ async function hoverChecks(browser, errors) {
   await is(true, "none", "the tool chosen under a resting mouse shows its tip");
   const tip = await inked(page, clip);
   check(tip > empty + 0.005, `hover: the tip is drawn (${empty} -> ${tip})`);
+  // chosen with the keyboard, the pointer rests over the page (M18-3)
+  const look = async () => (await page.waitForTimeout(100), (await page.screenshot({ clip })).toString("base64"));
+  const looks = [await look()];
+  for (const kind of ["color", "width"]) {
+    await page.locator(`#pen-row .${kind}:not(.on)`).last().focus();
+    await page.keyboard.press("Enter");
+    looks.push(await look());
+  }
+  check(new Set(looks).size === 3, "hover: the resting tip takes a new colour and width at once");
   if (shots) await page.screenshot({ path: path.join(shots, "web-hover.png") });
 
   // a resting pointer asks for no frames, many moves for at most one per displayed frame

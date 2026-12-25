@@ -890,6 +890,8 @@ function penRow() {
       saveSettings();
       const at = [...$("pen-row").children].indexOf(el);
       penRow();
+      // the pointer may rest over the page with its tip
+      redrawInput();
       // the row was rebuilt: the keyboard stays on the control
       $("pen-row").children[at]?.focus();
     };

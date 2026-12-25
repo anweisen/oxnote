@@ -165,6 +165,7 @@ Status: implemented 2026-12-22, open until checked with a real pen on Windows.
 - Windows and web hide the cursor exactly while the frame on screen has the tip. A crashed web viewer or a lost WebGPU
   device gives it back. GPUI has no hidden cursor, so the
   readback host shows a crosshair on the tip instead.
+- (2026-12-25) On the web a tip at rest takes a colour, width or pressure chosen with the keyboard at once.
 
 Request (user, 2026-12-21): a hovering stylus shows a preview of the selected pen, including its thickness and
 colour, instead of a plain cursor dot.
