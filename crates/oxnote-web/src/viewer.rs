@@ -1156,6 +1156,9 @@ impl Viewer {
     if self.refuse_paused() {
       return;
     }
+    if let Some(o) = &self.opened {
+      self.commands.pressed(&o.editor);
+    }
     self.edit(|e| e.undo().map(|_| ()));
   }
 
@@ -1166,6 +1169,9 @@ impl Viewer {
     self.flush_commands(None);
     if self.refuse_paused() {
       return;
+    }
+    if let Some(o) = &self.opened {
+      self.commands.pressed(&o.editor);
     }
     self.edit(|e| e.redo().map(|_| ()));
   }

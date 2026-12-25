@@ -100,6 +100,8 @@ pub struct CommandQueue {
   items: VecDeque<QueuedCommand>,
   /// Total raw events pushed (for tests and diagnostics).
   pushed: u64,
+  /// [`Editor::lifts`] when the undo or redo key was last pressed.
+  pressed_at: Option<u64>,
 }
 
 impl CommandQueue {
@@ -133,9 +135,27 @@ impl CommandQueue {
     })
   }
 
+  /// An undo or redo that runs at once was pressed: its repeats may follow through the queue.
+  pub fn pressed<S: Storage, C: Storage>(&mut self, editor: &Editor<S, C>) {
+    self.pressed_at = Some(editor.lifts());
+  }
+
+  /// Whether an undo or redo key acts: one held on past a lift would take back what was just drawn, so it needs a new
+  /// press.
+  fn key_acts<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) -> bool {
+    let lifts = editor.lifts();
+    if !repeat {
+      self.pressed(editor);
+    }
+    *self.pressed_at.get_or_insert(lifts) == lifts
+  }
+
   /// Enqueues an undo, capped to what `editor`'s history can currently provide when no prior mutating command is
   /// queued. Whether it added anything: if not, no frame is needed.
   pub fn push_undo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) -> bool {
+    if !self.key_acts(repeat, editor) {
+      return false;
+    }
     let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Undo { .. }))
       && !editor.needs_tick()
       // what it removed so far becomes a step first
@@ -163,6 +183,9 @@ impl CommandQueue {
   /// Enqueues a redo, capped to what `editor`'s redo stack can currently provide when no prior command is queued.
   /// Whether it added anything.
   pub fn push_redo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) -> bool {
+    if !self.key_acts(repeat, editor) {
+      return false;
+    }
     let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Redo { .. })) && !editor.history_unsettled();
     if can_cap {
       let avail = editor.redo_len();

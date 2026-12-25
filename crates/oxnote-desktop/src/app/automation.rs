@@ -210,11 +210,20 @@ impl Viewer {
         self.wheel(delta, (x, y), ctrl, shift, window, cx);
         Response::ok()
       }
-      Request::Key { keys } => match gpui::Keystroke::parse(keys.leak()) {
+      Request::Key { keys, held } => match gpui::Keystroke::parse(keys.leak()) {
         Ok(keystroke) => {
           // it reaches the viewer again, which is borrowed now
-          window.defer(cx, |window, cx| {
-            window.dispatch_keystroke(keystroke, cx);
+          window.defer(cx, move |window, cx| {
+            if held {
+              let event = gpui::KeyDownEvent {
+                keystroke,
+                is_held: true,
+                prefer_character_input: false,
+              };
+              window.dispatch_event(PlatformInput::KeyDown(event), cx);
+            } else {
+              window.dispatch_keystroke(keystroke, cx);
+            }
           });
           Response::ok()
         }

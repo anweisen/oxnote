@@ -74,6 +74,9 @@ pub enum Request {
   /// A key press such as `ctrl-shift-t`, dispatched through the window.
   Key {
     keys: String,
+    /// A repeat of the key that is held down.
+    #[serde(default)]
+    held: bool,
   },
   /// Dispatch a modifier change through the window without an ordinary key press.
   Modifiers {

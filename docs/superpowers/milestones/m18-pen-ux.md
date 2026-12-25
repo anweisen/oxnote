@@ -330,8 +330,9 @@ which that undo takes back. A dragged selection goes back to where it was, then 
 another notebook on the desktop, quitting and a lost lift store the stroke on its page; tool changes, Delete and changes
 of other devices do not touch it. On the web, opening another notebook stores the stroke and saves it into the folder of
 its own notebook first; if that cannot be written, it is lost with the notebook, as before. Keys and lifts keep their
-order: undo pressed before the lift runs before the stroke is recorded. Ctrl+Z still held after the lift goes on undoing,
-the new stroke first. Pen sample, lift and undo cost what they did (50 and 20 000 strokes).
+order: undo pressed before the lift runs before the stroke is recorded. A key (or a button on the web, with Enter) held
+since before a lift stops at it, so it never takes back the stroke just written; a new press does. Pen sample, lift and
+undo cost what they did (50 and 20 000 strokes).
 
 Problem: after Ctrl+Z the stroke under the pen flickers and is gone at the lift. `Editor::step_many` cancels the gesture,
 while the wet ink of the window procedure goes on.

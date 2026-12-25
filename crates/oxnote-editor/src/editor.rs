@@ -211,6 +211,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   pending: Vec<Change>,
   /// The gesture in progress comes from touch: when it last moved or lifted, and the selection before it.
   touch: Option<(u32, Vec<Item>)>,
+  /// Gestures that ended with a lift.
+  lifts: u64,
   /// Touch gestures since the last action of the user's own, newest last (see [`Editor::retract_touch`]), and the
   /// redo history the first recorded one cleared.
   palm: Vec<PalmStep>,
@@ -274,6 +276,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       redo: Vec::new(),
       pending: Vec::new(),
       touch: None,
+      lifts: 0,
       palm: Vec::new(),
       palm_redo: None,
       ink_layers: HashMap::new(),
@@ -1328,6 +1331,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Ends the gesture: stores the stroke (snapped to its shape or, for a highlighter, to PDF text: the ink as drawn is
   /// one undo away), closes the erase step, selects what the lasso holds, moves a dragged selection.
   pub fn pointer_up(&mut self) -> Result<(), EditorError> {
+    self.lifts += u64::from(self.gesture.is_some());
     let Some((end, selection)) = self.touch.take() else {
       return self.gesture_up();
     };
@@ -1462,6 +1466,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Whether a pointer is down and draws, erases, selects or drags.
   pub fn in_gesture(&self) -> bool {
     self.gesture.is_some()
+  }
+
+  /// How many gestures ended with a lift, or as if with one: a key held since before the last one stops
+  /// ([`crate::CommandQueue::push_undo_for`]).
+  pub fn lifts(&self) -> u64 {
+    self.lifts
   }
 
   /// Whether an erase gesture is currently running.

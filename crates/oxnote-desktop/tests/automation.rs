@@ -2695,6 +2695,38 @@ fn undo_and_a_page_switch_during_a_stroke_keep_it() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_held_undo_key_stops_at_the_lift() {
+  let (_dir, notebook, before, app, mut c) = open_fixture("held-undo");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let key = |c: &mut Client, held: bool| {
+    c.ok(json!({"cmd": "key", "keys": "ctrl-z", "held": held}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  };
+  let draw = |c: &mut Client, y: f32, undo: bool| {
+    c.ok(pen("down", &[(300.0, y)]));
+    c.ok(pen("move", &[(320.0, y)]));
+    if undo {
+      key(c, false);
+      key(c, true);
+    }
+    c.ok(pen("up", &[(340.0, y)]));
+  };
+  for y in [300.0, 320.0, 340.0] {
+    draw(&mut c, y, false);
+  }
+  // takes back two of three
+  draw(&mut c, 360.0, true);
+  for _ in 0..3 {
+    key(&mut c, true);
+  }
+  // both that are left; then a new press takes back the last one
+  draw(&mut c, 380.0, false);
+  key(&mut c, false);
+  assert_eq!(quit(app, c, &notebook), before + 2);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_second_finger_zooms_and_leaves_no_ink() {
   let dir = TempDir::new("two-fingers");
   let notebook = fixture_notebook(&dir);

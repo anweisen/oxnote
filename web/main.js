@@ -1566,8 +1566,12 @@ function input() {
   for (const tool of tools) {
     $(`t-${tool}`).onclick = () => setTool(tool);
   }
-  $("undo").onclick = () => (viewer.undo(), afterEdit());
-  $("redo").onclick = () => (viewer.redo(), afterEdit());
+  // Enter held on a button clicks it again and again
+  let repeats = false;
+  window.addEventListener("keydown", (e) => (repeats = e.repeat), true);
+  for (const type of ["keyup", "pointerdown", "blur"]) window.addEventListener(type, () => (repeats = false), true);
+  $("undo").onclick = () => (repeats ? viewer.queue_undo(true) : viewer.undo(), afterEdit());
+  $("redo").onclick = () => (repeats ? viewer.queue_redo(true) : viewer.redo(), afterEdit());
   $("save").onclick = save;
   $("sync-button").onclick = () => showSync($("sync").hidden);
   window.addEventListener("keydown", (e) => {

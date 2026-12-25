@@ -1440,7 +1440,26 @@ server.listen(0, async () => {
       await holdInput("pen", "up", hx + 150, hy + 60);
       check((await afterHold()).equals(alone), "nor does the lift in the same frame change that");
       await hold.keyboard.press("Control+z");
-      await afterHold();
+      const none = await afterHold();
+      // a key, or the button with Enter, held on past the lift does not take back the stroke just written
+      await line(20, 10, true);
+      for (const key of ["z", "Enter"]) {
+        const button = key === "Enter";
+        await line(60, 5, false);
+        if (button) await hold.focus("#undo");
+        else await hold.keyboard.down("Control");
+        await hold.keyboard.down(key);
+        for (let i = 6; i <= 10; i++) await holdInput("pen", "move", hx + i * 15, hy + 60);
+        await holdInput("pen", "up", hx + 150, hy + 60);
+        await hold.waitForTimeout(50);
+        for (let i = 0; i < 3; i++) await hold.keyboard.down(key);
+        check((await afterHold()).equals(alone), `${button ? "a held button" : "held undo"} stops at the lift`);
+        await hold.keyboard.up(key);
+        await hold.keyboard.down(key);
+        check((await afterHold()).equals(none), "a new press takes it back");
+        await hold.keyboard.up(key);
+        if (!button) await hold.keyboard.up("Control");
+      }
     }
 
     await crookedBox("pen");

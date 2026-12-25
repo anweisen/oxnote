@@ -2837,6 +2837,34 @@ fn the_undo_key_takes_back_an_erase_in_progress_without_older_steps() {
 }
 
 #[test]
+fn a_held_undo_key_stops_at_the_lift() {
+  let mut ed = drawing(PointerKind::Pen);
+  let mut keys = oxnote_editor::CommandQueue::new();
+  for repeat in [false, true] {
+    assert!(keys.push_undo_for(repeat, &ed), "goes on while the pen is down");
+    keys.clear();
+    ed.undo().unwrap();
+  }
+  assert_eq!(heights(&ed), [10.0]);
+  lift_at_50(&mut ed);
+  for _ in 0..3 {
+    assert!(!keys.push_undo_for(true, &ed) && !keys.push_redo_for(true, &ed));
+  }
+  assert!(keys.is_empty(), "no frame, no work");
+  // a new press, and what it repeats
+  for repeat in [false, true] {
+    assert!(keys.push_undo_for(repeat, &ed));
+  }
+  // as does a stroke that ends without its lift
+  let mut ed = drawing(PointerKind::Pen);
+  keys.clear();
+  assert!(keys.push_undo_for(false, &ed));
+  keys.clear();
+  ed.pointer_down(PointerKind::Pen, Sample::new(0.0, 60.0, 2000)).unwrap();
+  assert!(!keys.push_undo_for(true, &ed));
+}
+
+#[test]
 fn undo_during_a_lasso_leaves_the_path_alone() {
   let mut ed = editor();
   for y in [10.0, 20.0, 30.0] {
