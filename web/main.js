@@ -337,6 +337,11 @@ function startWorker() {
 
 function select(index) {
   viewer.show_page(index);
+  pageShown(index);
+}
+
+// the viewer has another page open
+function pageShown(index) {
   showCursor();
   markSelected(index);
   redrawInput();
@@ -682,8 +687,9 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     // another tab writes this notebook, or its log cannot be read
     if (right.state === "reading") status(pauseReason());
     if (right.state === "paused") status(`${pauseReason()}, trying again`);
-    selected = pages > 0 ? 0 : -1;
-    if (selected >= 0) select(0);
+    selected = -1;
+    // it opened the first page already
+    if (pages > 0) pageShown(0);
   } catch (e) {
     status(String(e));
   }

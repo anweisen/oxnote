@@ -373,6 +373,11 @@ while a frame is asked for) from a `MessageChannel`: input and frames come in be
 - What the user does for a page that is still being opened goes if they go on to a third page before it shows.
 - Found on the way, on both hosts: opening a page left the editor's request to load it standing, so the first tool,
   stroke or key after every page switch prepared the page a second time.
+- (2026-12-25) Opening a notebook on the web began the layout of its first page twice: `Viewer::open` did, and the host
+  then chose that page again. The second beginning cost 8 to 9 ms in the task that opens the notebook. Now the host only
+  marks the page. From the opened notebook to the end of that task: 21 ms, now 11 (240 blocks of ink, Chromium,
+  alternating runs on a calm machine; a small notebook 19.5 and 13.5). The page shows as soon as before. Test:
+  `openedOnce`.
 
 Switching to 8,000 strokes in Chromium was one call of 430 to 510 ms, now the longest are 8 to 11 ms, a few up to 18,
 and the page shows after 220 to 270 ms; 800 strokes: 96 ms, now 12 ms and 50 ms. Reading a page that was not open before from its

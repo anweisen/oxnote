@@ -24,6 +24,7 @@ const {
   framesOfSwitch,
   hostBudgets,
   inputDuringSwitch,
+  openedOnce,
   preparedInSteps,
   placesInPauses,
   strokesBesideInput,
@@ -2495,9 +2496,15 @@ server.listen(0, async () => {
       // M19-6
       const budgetPage = await start(browser, errors);
       const { log, asset } = budgetPages({ ink: sampleInk, pdf: samplePdf, png: await blackPng(budgetPage) });
-      await pickFolder(budgetPage, notebook, {
-        extra: [asset, { path: "log/00000000-0000-4000-8000-0000000000dd/00000000.jsonl", bytes: [...Buffer.from(log)] }],
-      });
+      const pick = () =>
+        pickFolder(budgetPage, notebook, {
+          extra: [
+            asset,
+            { path: "log/00000000-0000-4000-8000-0000000000dd/00000000.jsonl", bytes: [...Buffer.from(log)] },
+          ],
+        });
+      await pick();
+      await openedOnce(budgetPage, check, pick);
       await hostBudgets(budgetPage, check, await budgetPage.context().newCDPSession(budgetPage));
       await preparedInSteps(budgetPage, check, await blackPng(budgetPage));
       await inputDuringSwitch(budgetPage, check);

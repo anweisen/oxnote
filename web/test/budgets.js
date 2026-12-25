@@ -304,6 +304,39 @@ async function preparedInSteps(page, check, picture) {
   check(written === fresh, "what was erased meanwhile is gone as on the page opened anew");
 }
 
+// `open` picks a notebook while another one is open: its first page is begun once (it was twice), and it looks and is
+// marked like one that was chosen (M19-9)
+async function openedOnce(page, check, open) {
+  await page.evaluate(() => window.oxnote.setTool("pen"));
+  await page.evaluate(() => {
+    const v = Object.getPrototypeOf(window.oxnote.viewer());
+    const show = v.show_page;
+    window.__shows = 0;
+    v.show_page = function (...a) {
+      window.__shows++;
+      return show.apply(this, a);
+    };
+  });
+  await open();
+  await quiet(page);
+  const c = await page.evaluate(() => {
+    const v = window.oxnote.viewer();
+    const rows = [...document.querySelectorAll("#tree .page")];
+    return {
+      again: window.__shows,
+      prepares: v.prepares(),
+      drawn: v.page_renders() > 0,
+      marked: rows.map((r, i) => (r.classList.contains("selected") ? i : -1)).filter((i) => i >= 0),
+      cursor: document.getElementById("stage").style.cursor,
+      status: / pages, .* opened in /.test(document.getElementById("status").textContent),
+    };
+  });
+  check(
+    c.again === 0 && c.drawn && `${c.marked}` === "0" && c.cursor === "crosshair" && c.status,
+    `web budget (open): the first page is begun once, drawn and marked: ${JSON.stringify(c)}`,
+  );
+}
+
 // what the user does while a page is being opened (M19-9): nothing of it lays the page out at once or draws a frame,
 // and when the page is there it looks as if it was done then
 async function inputDuringSwitch(page, check) {
@@ -951,6 +984,7 @@ module.exports = {
   framesOfSwitch,
   hostBudgets,
   inputDuringSwitch,
+  openedOnce,
   placesInPauses,
   preparedInSteps,
   strokesBesideInput,
