@@ -477,7 +477,7 @@ Status: implemented 2026-12-25, the check on the Windows touch screen is open (u
 (`TWO_FINGERS_MS`), or later while the first one has stayed within 16 canvas pixels of where it landed
 (`TWO_FINGERS_PX`: a dot at most); what the first one drew or erased goes without an undo step. A stroke that went on
 longer and further stays and the second finger is ignored, as are palms (over 20 mm), a third finger and fingers beside a
-pen. Not covered: on Windows with the text tool the first finger acts as the mouse, so two fingers do not zoom there.
+pen. Not covered: the text tool on Windows (M10-24).
 
 Problem: the first finger gets the stroke and the second is ignored.
 
@@ -498,3 +498,20 @@ editor the rectangle from before the move. Now it notes the new place at once (d
 
 Verify: `the_selection_outline_stays_with_a_moved_block` in `oxnote-canvas/tests/editor_and_canvas.rs` (pictures, text, PDF
 pages; moves and undo, before and after the page arrives).
+
+### M10-24 Two fingers do not zoom with the text tool on Windows
+
+Status: open (2026-12-25, found by M10-22).
+
+Problem: with "Touch: draw" and the text tool the first finger is handed to Windows, which makes mouse messages from it
+(`PenInput::promote` in `oxnote-desktop/src/pen.rs`), and leaves the router. The second finger finds no first one there:
+it is handed over, too, or ignored. The web is not affected: there the router sees both.
+
+Expected: two fingers move and zoom the page with every tool; a tap with one finger still sets the caret, a drag still
+selects text.
+
+Why not in the router: once a finger is handed over, Windows goes on making a press, moves and a lift from it, which set
+the caret. Either those are swallowed from the second finger on, or touch no longer goes through the mouse with the text
+tool and the window procedure sends taps and drags itself.
+
+Verify: a unit test with `PenInput` (first finger with the text tool, second one early and late), the touch screen.

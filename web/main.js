@@ -612,6 +612,14 @@ async function takeTurn(name, signal, opened) {
   status("this tab writes the notebook now: the other one let go of it");
 }
 
+// a stroke in progress when another notebook opens is stored in its own one and written there, if this tab may
+async function keepStroke() {
+  if (!inking || !folder || !mayStillWrite()) return;
+  endStroke();
+  save(false);
+  await saving;
+}
+
 // files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
 // be opened; dir: the folder handle they came from (showDirectoryPicker), which becomes the save target only if they
 // open; locks: what takeLocks gave for it; stored: the installation as it was before the log was listed; mine: what
@@ -662,6 +670,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     return steady;
   };
   let steady = await readAll(wanted);
+  // before the log is compared below: the notebook may be the same one
+  await keepStroke();
   if (mine !== openLocks) return;
   // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
   try {
@@ -675,6 +685,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       viewer.drop_files(`${root}log/`);
       logs.clear();
       steady = !again.length || (await readAll(again));
+      await keepStroke();
       if (mine !== openLocks) return;
     }
   } catch (e) {
@@ -1351,8 +1362,9 @@ function touchButton() {
   $("touch").classList.toggle("on", draws);
 }
 
-// a stroke is being drawn
+// a stroke is being drawn, and what ends it as a lift does
 let inking = false;
+let endStroke = () => {};
 
 function input() {
   const stage = $("stage");
@@ -1476,6 +1488,7 @@ function input() {
       afterEdit();
     }
   };
+  endStroke = end;
   const lifted = (e) => {
     if (pointersDown.delete(e.pointerId) && viewer) prepareMore();
   };

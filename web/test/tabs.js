@@ -733,6 +733,51 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await problems(first)) === 0, "no problem is shown");
     });
 
+  // a stroke still being drawn when another notebook opens, the same one again, or one whose folder takes no writes
+  const strokeWhileOpening = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await pick(page);
+      const start = await ops(page);
+      await page.evaluate(() => window.oxnote.setTool("pen"));
+      const box = await page.locator("#canvas").boundingBox();
+      const [x, y] = [box.x + box.width * 0.4, box.y + box.height * 0.6];
+      const drawAndPick = async (folder) => {
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        for (let i = 1; i <= 12; i++) await page.mouse.move(x + i * 8, y + (i % 2) * 20);
+        await page.evaluate((folder) => {
+          window.__folder = folder;
+          document.getElementById("status").textContent = "";
+          document.getElementById("pick-folder").parentElement.click();
+        }, folder);
+        await status(page, "pages, ");
+        await page.waitForFunction(() => !window.oxnote.viewer().opening());
+        await page.mouse.up();
+        await saves(page);
+      };
+      await drawAndPick("two");
+      const one = await opsInFolder(page, "one");
+      check(one > start, `a stroke being drawn is saved before another notebook opens (${start} -> ${one})`);
+      check((await ops(page)) === start, "and is not in that one");
+      await pick(page, "one");
+      await drawAndPick("one");
+      const again = await opsInFolder(page, "one");
+      check(again > one && (await ops(page)) === again, `the same one opens with it (${one} -> ${again})`);
+      check((await problems(page)) === 0, "no problem is shown");
+      await page.evaluate(() => {
+        const proto = FileSystemFileHandle.prototype;
+        const create = proto.createWritable;
+        window.__mend = () => (proto.createWritable = create);
+        proto.createWritable = () => Promise.reject(new DOMException("the drive is full", "QuotaExceededError"));
+      });
+      await drawAndPick("two");
+      check((await ops(page)) === start, "a folder that takes no writes does not keep the other one from opening");
+      await page.evaluate(() => window.__mend());
+    });
+
   // files looked at, read and folders listed by a save; what it takes must not depend on the number of assets
   const workOfASave = () =>
     withContext(async (context) => {
@@ -956,6 +1001,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     withoutLocks,
     copiesAndDates,
     openDuringSave,
+    strokeWhileOpening,
     hiddenTab,
     failedTakeOver,
     () => logAway("a placeholder"),
