@@ -1,5 +1,7 @@
 //! Ink moved onto a picture or PDF page above its layer goes on top of it (M18-5).
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 
 use oxnote_core::*;
@@ -723,4 +725,28 @@ fn an_open_text_box_is_written_before_its_selection_changes() {
     assert!(text.contains(typed), "{text:?}");
     assert_eq!(blocks[0].position.x, x);
   }
+}
+
+/// The layer that the ink would have got is not there: what is drawn next goes on in the one before.
+#[test]
+fn a_move_that_cannot_be_written_leaves_the_layer_to_draw_in() {
+  let start = editor();
+  let page = start.page_id().unwrap();
+  let files = common::Folder::new(start.store().unwrap().storage().clone());
+  let mut ed: Editor<common::Folder> = Editor::new(Store::open(files, Uuid::from_u128(1)).unwrap());
+  ed.open_page(page).unwrap();
+  ed.add_stroke(stroke(0, 0.0, 0.0)).unwrap();
+  ed.insert_image(PNG, (100, 100), Point::new(200.0, 0.0), 100.0, None)
+    .unwrap();
+  let layer = ed.page().unwrap().blocks[0].id;
+  ed.select(vec![Item::Stroke(layer, id(0))]);
+  ed.store_mut().unwrap().storage_mut().full = Some(common::Lands::Nothing);
+  ed.move_selection(210.0, 10.0).unwrap_err();
+  ed.store_mut().unwrap().storage_mut().full = None;
+  ed.add_stroke(stroke(3, 0.0, 50.0)).unwrap();
+  let blocks = ed.page().unwrap().blocks;
+  let BlockContent::Ink(ink) = &blocks[0].content else {
+    panic!()
+  };
+  assert_eq!((blocks.len(), ink.strokes.len()), (2, 2), "one layer and the picture");
 }

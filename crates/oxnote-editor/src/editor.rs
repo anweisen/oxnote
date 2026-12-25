@@ -1830,6 +1830,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       .collect();
     self.cache()?;
     let moving = lift::Moving::new(selected);
+    let layer = self.ink_layers.get(&page).copied();
     // with pictures or text the ink stays in its layer, so that the group keeps its order
     let lifted = match moving.blocks.is_empty() {
       true => self.lift_selection(page, Point::new(dx, dy))?,
@@ -1887,7 +1888,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     changes.extend(lifted);
-    let applied = self.run(changes, false)?;
+    let applied = self.run(changes, false).inspect_err(|_| {
+      // not the layer that was to come
+      match layer {
+        Some(b) => self.ink_layers.insert(page, b),
+        None => self.ink_layers.remove(&page),
+      };
+    })?;
     batch::follow(&mut self.selection, applied.iter());
     self.record(applied);
     Ok(())

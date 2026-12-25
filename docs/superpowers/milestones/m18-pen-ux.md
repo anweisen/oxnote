@@ -237,6 +237,8 @@ Status: done (2026-12-24; found in the review of M18-4, 2026-12-22).
   ink end up with each stroke once (40,000 random histories of three devices, `tests/moved_ink.rs`). Rules and limits:
   `specs/2026-12-04-m2-store-design.md`. Snapshot format 15, folder format 5: folders of format 4 are refused, test
   notebooks have to be imported again.
+- (2026-12-25) If the drop cannot be written, the page keeps the layer that is drawn in: the next stroke went into a new
+  block, as the one meant for the moved ink was never made.
 - Undo leaves a new layer there, empty, also that of a drawing: another device may have moved other ink into it. Empty
   layers are used again, so none pile up.
 - Drop, undo and redo next to a9c82a4 (`--example move_bench`, 8,000 and 20,000 strokes, in 200 blocks or a block each;
