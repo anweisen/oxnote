@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
-use oxnote_core::NotebookId;
+use oxnote_core::{BlockContent, Color, InkPoint, InkTool, NotebookId, Stroke, StrokeId};
 use oxnote_editor::{Editor, Motion, TextPos, Tool};
 use oxnote_store::{Installation, Lock, MemoryInstallation, MemoryStorage, Op, OwnLog, Store};
 use uuid::Uuid;
@@ -748,4 +748,127 @@ fn nothing_acknowledged_is_lost_or_doubled() {
       sum.rounds
     );
   }
+}
+
+/// Undos and redos of which many fail, beside a clone that uses the same numbers: the page always shows the strokes that
+/// are not undone.
+fn undo_round(seed: u64) -> Result<usize, String> {
+  let mut r = Rng::new(seed);
+  let me = MemoryInstallation::new(device(1));
+  let mut mine = open(written(me.clone()), me.clone());
+  let mut clone = open(files(&mine), copy_of(&me));
+  for ed in [&mut mine, &mut clone] {
+    ed.store_mut().unwrap().set_segment_limit(600 + 600 * r.below(4) as u64);
+  }
+  let (mut drawn, mut failures, mut titles) = (Vec::new(), 0, 0);
+  for step in 0..25 {
+    if r.one_in(3) {
+      folder(&mut mine).full = Some([Lands::Nothing, Lands::Half, Lands::All][r.below(3)]);
+    }
+    let what = match r.below(8) {
+      0 | 1 => {
+        folder(&mut mine).full = None;
+        let (id, y) = (StrokeId::new(), 20.0 * step as f32);
+        let points = (0..2 + r.below(8)).map(|x| InkPoint::new(400.0 + x as f32, y));
+        mine.refresh().map_err(|e| e.to_string())?;
+        drawn.truncate(mine.undo_len());
+        drawn.push(id);
+        let stroke = Stroke {
+          id,
+          tool: InkTool::Pen,
+          color: Color::BLACK,
+          width: 1.5,
+          fit_to_curve: false,
+          points: points.collect(),
+        };
+        format!("draws: {:?}", mine.add_stroke(stroke).map_err(|e| e.to_string()))
+      }
+      2 | 3 => {
+        let n = 1 + r.below(3);
+        let done = mine.undo_many(n).map(drop).map_err(|e| e.to_string());
+        failures += usize::from(done.is_err());
+        format!("undoes {n}: {done:?}")
+      }
+      4 => {
+        let n = 1 + r.below(3);
+        let done = mine.redo_many(n).map(drop).map_err(|e| e.to_string());
+        failures += usize::from(done.is_err());
+        format!("redoes {n}: {done:?}")
+      }
+      5 => {
+        for _ in 0..1 + r.below(4) {
+          titles += 1;
+          let title = Op::SetNotebook {
+            name: Some(titles.to_string()),
+            color: None,
+          };
+          clone.store_mut().unwrap().apply(vec![title], 0).unwrap();
+        }
+        "the clone writes".into()
+      }
+      6 => {
+        let theirs = files(&clone);
+        for (path, theirs) in theirs.files().iter().filter(|(p, _)| p.starts_with("log/")) {
+          let f = &mut folder(&mut mine).files;
+          let copy = path.replace(".jsonl", &format!(" ({step}).jsonl"));
+          match f.files().get(path).cloned() {
+            Some(ours) if theirs.starts_with(&ours) => f.put(path, theirs.clone()),
+            Some(ours) if ours.starts_with(theirs) => {}
+            Some(ours) if r.one_in(2) => {
+              f.put(&copy, ours);
+              f.put(path, theirs.clone());
+            }
+            Some(_) => f.put(&copy, theirs.clone()),
+            None => f.put(path, theirs.clone()),
+          }
+        }
+        "the clone's logs arrive".into()
+      }
+      _ => "waits".into(),
+    };
+    folder(&mut mine).full = None;
+    if r.one_in(2) {
+      continue;
+    }
+    mine.refresh().map_err(|e| format!("{step} {what}: {e}"))?;
+    let page = mine.page().unwrap();
+    let ink = page.blocks.iter().filter_map(|b| match &b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes.iter().map(|s| s.id)),
+      _ => None,
+    });
+    let shown: BTreeSet<StrokeId> = ink.flatten().collect();
+    let kept: BTreeSet<StrokeId> = drawn.iter().take(mine.undo_len()).copied().collect();
+    if shown != kept || mine.undo_len() + mine.redo_len() != drawn.len() {
+      let (undo, redo) = (mine.undo_len(), mine.redo_len());
+      return Err(format!(
+        "seed {seed} step {step} {what}: shows {}, undo {undo} redo {redo}",
+        shown.len()
+      ));
+    }
+  }
+  Ok(failures)
+}
+
+#[test]
+fn the_undo_steps_fit_the_page_when_writes_fail_beside_a_clone() {
+  let secs = std::env::var("OXNOTE_CLONE_SECS").ok().and_then(|v| v.parse().ok());
+  let start = Instant::now();
+  let (mut failures, mut errors) = (0, Vec::new());
+  let mut rounds = 0;
+  for seed in 1.. {
+    if secs.map_or(seed > 400, |s| start.elapsed() > Duration::from_secs(s)) {
+      break;
+    }
+    rounds += 1;
+    match undo_round(seed) {
+      Ok(n) => failures += n,
+      Err(e) => errors.push(e),
+    }
+  }
+  println!(
+    "{rounds} rounds, {failures} failed undos or redos, {} wrong",
+    errors.len()
+  );
+  assert!(errors.is_empty(), "{} of {rounds}: {}", errors.len(), errors[0]);
+  assert!(failures > 100);
 }

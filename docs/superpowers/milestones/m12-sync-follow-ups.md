@@ -402,6 +402,7 @@ Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of
 - Done (2026-12-25): an append on disk left the old file version noted, so a replaced file of the right length and that
   very time would be missed. The version is unknown now until the next look. The check of the own segment after a pause in
   writing stays, as file times are too coarse to spare it: 0.25 ms for 0.9 MB on a background thread.
-- A failed undo counts as written if a clone wrote under the same number.
+- Done (2026-12-25): an undo or redo that failed counted as done when a clone had written under the same numbers. Once
+  the store has moved to another id, only the very lines of the failed write count, in its file or in a conflict copy.
 - A cold open can miss a lost edit that an open store reports (two segments of one device that overlap).
 - A look at the folder that brings nothing costs the editor time that grows with the page and the PDFs of the notebook.

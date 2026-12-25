@@ -1843,7 +1843,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return;
     };
     let total = failed.starts.last().copied().unwrap_or(0);
-    let landed = failed.written + store.arrived(failed.append, total - failed.written);
+    let landed = failed.written + store.arrived(&failed.append, total - failed.written);
     if landed == failed.written {
       return;
     }

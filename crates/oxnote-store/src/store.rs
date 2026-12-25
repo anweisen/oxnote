@@ -9,7 +9,7 @@ use std::fmt;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use oxnote_core::{
   AssetId, AssetSource, BlockContent, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId,
@@ -117,11 +117,19 @@ struct Header {
   notebook: NotebookId,
 }
 
-/// Where an append that failed would have put its first operation, see [`Store::failed_append`].
-#[derive(Clone, Copy, Debug)]
-pub struct FailedAppend {
+/// An append that failed, see [`Store::failed_append`].
+#[derive(Clone, Debug)]
+pub struct FailedAppend(Arc<FailedWrite>);
+
+#[derive(Debug)]
+struct FailedWrite {
   device: Uuid,
+  /// Of the first operation.
   seq: u64,
+  path: String,
+  /// Where in the file the first one belongs.
+  offset: u64,
+  lines: Vec<u8>,
 }
 
 /// Sequence numbers seen from one device, as sorted inclusive ranges.
@@ -517,7 +525,7 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   next_seq: u64,
   /// The bytes of an append that failed, which can have left complete lines or a torn tail. The log is read again
   /// before more sequence numbers are given out.
-  failed: Option<Vec<u8>>,
+  failed: Option<Arc<FailedWrite>>,
   /// The texts it was to write as a whole.
   failed_texts: Vec<(BlockId, TextId)>,
   /// Operations read since the host last asked ([`Store::take_news`]), whatever made the store read them.
@@ -1541,19 +1549,40 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// The append that failed last, until the log was read again and [`Store::arrived`] tells what of it arrived.
   pub fn failed_append(&self) -> Option<FailedAppend> {
-    self.failed.is_some().then_some(FailedAppend {
-      device: self.device,
-      seq: self.next_seq,
-    })
+    self.failed.clone().map(FailedAppend)
   }
 
   /// How many of the `count` operations of `append` reached the log. To be asked before the next edit is written,
   /// which uses the sequence numbers of the others again.
-  pub fn arrived(&self, append: FailedAppend, count: usize) -> usize {
-    let Some(seqs) = self.applied.get(&append.device) else {
+  pub fn arrived(&self, append: &FailedAppend, count: usize) -> usize {
+    let write = &append.0;
+    let Some(seqs) = self.applied.get(&write.device) else {
       return 0;
     };
-    (append.seq..).take(count).take_while(|seq| seqs.contains(*seq)).count()
+    let count = match self.device == write.device {
+      true => count,
+      // under an id that was given up somebody else can have used the same numbers
+      false => count.min(self.lines_in_folder(write)),
+    };
+    (write.seq..).take(count).take_while(|seq| seqs.contains(*seq)).count()
+  }
+
+  /// How many lines of `write` are where it put them, in its file or in a copy of that.
+  fn lines_in_folder(&self, write: &FailedWrite) -> usize {
+    let lines = |data: &[u8]| {
+      let (ours, theirs) = (
+        write.lines.split_inclusive(|b| *b == b'\n'),
+        data.split_inclusive(|b| *b == b'\n'),
+      );
+      ours.zip(theirs).take_while(|(a, b)| a == b).count()
+    };
+    let files = self.segments.keys();
+    files
+      .filter(|p| **p == write.path || original_of(p).as_ref() == Some(&write.path))
+      .filter_map(|p| self.storage.read_from(p, write.offset).ok()?)
+      .map(|data| lines(&data))
+      .max()
+      .unwrap_or(0)
   }
 
   fn read_logs(&mut self) -> Result<(), StoreError> {
@@ -1723,7 +1752,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let version = match self.storage.append_to(&self.own_path, buf, known) {
       Ok(version) => version,
       Err(e) => {
-        self.failed = Some(std::mem::take(buf));
+        self.failed = Some(Arc::new(FailedWrite {
+          device: self.device,
+          seq: self.next_seq,
+          path: self.own_path.clone(),
+          offset: self.own_size,
+          lines: std::mem::take(buf),
+        }));
         self.failed_texts = pending.iter().filter_map(NewOp::whole_text).collect();
         return Err(io_err(&self.own_path)(e));
       }
@@ -3183,7 +3218,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Err(e) if e.kind() != io::ErrorKind::NotFound => return Err((path, e.to_string())),
       rest => rest.ok().flatten().unwrap_or_default(),
     };
-    match failed.starts_with(&rest) {
+    match failed.lines.starts_with(&rest) {
       true => Ok(After::FailedAppend),
       false => Ok(After::Nothing),
     }

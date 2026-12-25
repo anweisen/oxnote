@@ -183,6 +183,54 @@ fn a_write_that_fails_after_the_switch_keeps_both_texts() {
   }
 }
 
+/// An undo or redo whose write failed while a clone wrote under the same numbers: it is done if what it wrote is in the
+/// folder, in a conflict copy too, and to be done otherwise.
+#[test]
+fn what_a_clone_wrote_does_not_count_as_a_failed_undo() {
+  for lands in [Lands::Nothing, Lands::Half, Lands::All] {
+    for redo in [false, true] {
+      for foreign in [false, true] {
+        let what = format!("{lands:?} redo {redo} foreign {foreign}");
+        let me = MemoryInstallation::new(device(1));
+        let start = written(me.clone());
+        let mut mine = open(start.clone(), me.clone());
+        write_box(&mut mine, ELSEWHERE, "mine");
+        if redo {
+          mine.undo().unwrap();
+        }
+        let mut clone = open(files(&mine), copy_of(&me));
+        let title = Op::SetNotebook {
+          name: Some("clone".into()),
+          color: None,
+        };
+        let titles = vec![title; 3];
+        clone.store_mut().unwrap().apply(titles, 0).unwrap();
+        folder(&mut mine).full = Some(lands);
+        assert!(if redo { mine.redo() } else { mine.undo() }.is_err());
+        folder(&mut mine).full = None;
+        if foreign {
+          let path = own_log();
+          let ours = files(&mine).files()[&path].clone();
+          folder(&mut mine).files.put(&path.replace(".jsonl", " (1).jsonl"), ours);
+          deliver(&clone, device(1), &mut mine);
+        }
+        mine.refresh().unwrap();
+        assert_eq!(mine.store().unwrap().device() != device(1), foreign, "{what}");
+        let left = usize::from(lands != Lands::All);
+        let depths = [mine.undo_len(), mine.redo_len()];
+        assert_eq!(depths[usize::from(redo)], left, "{what} {depths:?}");
+        assert_eq!(depths[usize::from(!redo)], 1 - left, "{what} {depths:?}");
+        if left > 0 {
+          if redo { mine.redo() } else { mine.undo() }.unwrap();
+        }
+        let expected = if redo { vec!["mine", "shared"] } else { vec!["shared"] };
+        assert_eq!(read_elsewhere(&mine), expected, "{what}");
+        assert_eq!(shown(&mine), expected, "{what}");
+      }
+    }
+  }
+}
+
 /// A failed write, then the own log is away while another device's older edit has all logs read again, then it is back:
 /// the box is in a segment before the last one.
 #[test]
