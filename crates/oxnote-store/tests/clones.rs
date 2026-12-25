@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1104,6 +1106,15 @@ impl Rng {
   }
 }
 
+/// The title written under each number of an id, by any machine, and the ids with a number that was given to two: by two
+/// machines, or by one before and after its folder was restored. Such an id has to be given up, also while one of the
+/// two is only on the server.
+#[derive(Default)]
+struct Given {
+  titles: BTreeMap<(Uuid, u64), String>,
+  twice: BTreeSet<Uuid>,
+}
+
 /// A sync client: the bytes of each file it last agreed on with the server.
 type Synced = BTreeMap<String, Vec<u8>>;
 
@@ -1120,6 +1131,7 @@ struct Machine {
   ids: BTreeSet<Uuid>,
   /// The id of the last session, and the titles in its log when it ended.
   last: Option<(Uuid, BTreeSet<String>)>,
+  given: Rc<RefCell<Given>>,
 }
 
 struct Backup {
@@ -1202,14 +1214,12 @@ impl Machine {
     store.set_segment_limit(700);
     if let Some((id, held)) = self.last.take() {
       let now = titles_of(store.storage(), id);
-      // a session that crashed before its folder was restored is not remembered: its own operations can clash
-      let status = store.sync_status().devices;
-      let clash = status.iter().any(|d| d.device == id && !d.clashes.is_empty());
+      let twice = self.given.borrow().twice.contains(&id);
       // only in a conflict copy: another version, maybe with a torn line of its writer, took the place of its segment
       let files = store.storage().files().iter();
       let plain = files.filter(|(p, _)| p.starts_with(&format!("log/{id}")) && !p.contains('('));
       let whole = plain.flat_map(|(_, d)| titles_in(d)).collect::<BTreeSet<_>>() == held;
-      if now == held && whole && held.is_subset(&self.own) && !clash && !self.ids.contains(&store.device()) {
+      if now == held && whole && held.is_subset(&self.own) && !twice && !self.ids.contains(&store.device()) {
         return Err("a new id though nobody else wrote".into());
       }
     }
@@ -1271,6 +1281,18 @@ impl Machine {
     }
     write(store, &[title]);
     self.own.insert(title.into());
+    let id = store.device();
+    let dir = format!("log/{id}");
+    let files = store.storage().files().iter().filter(|(p, _)| p.starts_with(&dir));
+    let ops = files.flat_map(|(_, d)| oxnote_store::parse_segment(d, 1).ops);
+    let seq = ops
+      .filter(|e| matches!(&e.op, Op::CreatePage { title: t, .. } if t == title))
+      .map(|e| e.seq)
+      .max();
+    let mut given = self.given.borrow_mut();
+    if given.titles.insert((id, seq.unwrap()), title.into()).is_some() {
+      given.twice.insert(id);
+    }
     Ok(())
   }
 }
@@ -1281,6 +1303,7 @@ fn random_round(seed: u64) -> Result<(usize, usize), String> {
   let start = written(&origin);
   let own: BTreeSet<String> = ["one", "two"].map(String::from).into();
   let mut server: BTreeMap<String, Vec<u8>> = start.files().clone();
+  let given: Rc<RefCell<Given>> = Rc::default();
   let mut machines: Vec<Machine> = (0..2 + r.below(2))
     .map(|_| Machine {
       profile: copy_of(&origin),
@@ -1292,6 +1315,7 @@ fn random_round(seed: u64) -> Result<(usize, usize), String> {
       crashed: false,
       ids: BTreeSet::new(),
       last: None,
+      given: given.clone(),
     })
     .collect();
   let mut backups: Vec<Option<Backup>> = machines.iter().map(|_| None).collect();
@@ -1421,7 +1445,8 @@ fn cloned_installations_lose_nothing_and_part_for_good() {
   } else {
     0..200
   };
-  for seed in seeds {
+  // numbers given twice, and only a part of the older ones is back
+  for seed in [205_940, 2_035_357].into_iter().chain(seeds) {
     if secs.is_some_and(|s| start.elapsed().as_secs() >= s) {
       break;
     }

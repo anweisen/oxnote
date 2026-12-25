@@ -389,9 +389,11 @@ dropped without a report. Now it writes and closes the box first, and undo bring
 
 ### M12-16 An installation takes a new device id though nobody else wrote
 
-Status: open (2026-12-25, `clones.rs` seeds 9590 and 205940, each in some runs only; older than M12-14).
-
-No edit is lost. Each needless id stays in what every later operation names as seen.
+Status: done (2026-12-25): the test was wrong, the new id is needed. In all failing rounds a machine had its folder
+restored without its profile and gave the numbers after it out again. Then later segments from before the restore came
+back through the server, without the one that shows the clash: the log had a gap or held half of each version. The test
+took that for a log nobody else wrote. It now keeps its own books of the numbers given to two operations; 530,000 random
+rounds find no needless id (before: about one in 35,000).
 
 ### M12-17 Findings of a second review of storage and sync
 
