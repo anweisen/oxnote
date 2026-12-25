@@ -284,7 +284,7 @@ devices moving the same ink; an export of two overlapping highlighter blocks mea
 
 ### M18-6 A selection with pictures or text dropped on a picture
 
-Status: implemented, review open (2026-12-24; from the review of M18-5).
+Status: done (2026-12-25; from the review of M18-5).
 
 - A selection with pictures, text boxes, PDF pages or files goes above everything on the page, in its order, if it runs
   into a picture, PDF page or text box with a picture above it that would hide a visible part of it: one that did not

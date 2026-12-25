@@ -91,7 +91,7 @@ impl Chosen {
     if self.asked <= FEW {
       return selection.iter().any(|i| matches!(i, Item::Stroke(_, s) if *s == id));
     }
-    if self.all.is_empty() {
+    if self.asked == FEW + 1 {
       self.all.reserve(selection.len());
       self.all.extend(selection.iter().filter_map(|i| match i {
         Item::Stroke(_, s) => Some(*s),
@@ -134,7 +134,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if near || pictures.is_empty() {
         break;
       }
-      near = self.block_rect(*id)?.is_some_and(|r| below_one(*i, r)) && self.carrier(moving, *id).is_some();
+      near = self.carrier(moving, *id).is_some() && self.block_rect(*id)?.is_some_and(|r| below_one(*i, r));
     }
     if !near {
       return Ok(Vec::new());
@@ -209,8 +209,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Item::Stroke(b, s) if !members.contains_key(b) => Some((*b, *s)),
       _ => None,
     });
-    let some: Vec<(BlockId, StrokeId)> = ink.take(SOME + 1).collect();
-    if !raise && !some.is_empty() {
+    let some: Vec<(BlockId, StrokeId)> = ink.take(if raise { 0 } else { SOME + 1 }).collect();
+    if !some.is_empty() {
       let runs_in = |ed: &Self, (block, id): (BlockId, StrokeId)| {
         let painted = || {
           let origin = ed.cache.as_ref()?.origins.get(&block)?;
