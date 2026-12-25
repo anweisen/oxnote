@@ -337,6 +337,51 @@ async function openedOnce(page, check, open) {
   );
 }
 
+// another device deletes every page while the open one is laid out again (M19-9): it does not come back
+async function deletedWhilePrepared(page, check, ids, shown) {
+  await page.locator("#tree .page", { hasText: /^Budget steps$/ }).click();
+  await quiet(page);
+  const box = await page.locator("#canvas").boundingBox();
+  const clip = { x: box.x, y: box.y, width: 700, height: 600 };
+  const shot = async () => (await page.screenshot({ clip })).toString("base64");
+  const drawn = await shot();
+  const c = await page.evaluate(([ids, shown]) => {
+    const v = window.oxnote.viewer();
+    const own = v.own_log();
+    const path = `${own.slice(0, own.indexOf("log/"))}log/00000000-0000-4000-8000-0000000000de/00000000.jsonl`;
+    const op = (op, i) => `${JSON.stringify({ seq: i + 1, clock: 5_000_000 + i, time: 0, op })}\n`;
+    const follow = (ops) => {
+      v.news_file(path, new TextEncoder().encode(ops.map(op).join("")));
+      return JSON.parse(v.follow(undefined)).rows.filter((r) => r.page !== null).length;
+    };
+    const color = { r: 255, g: 240, b: 200, a: 255 };
+    const paper = { type: "set_page_background", page: shown, background: { color } };
+    const out = { pages: [follow([paper])], preparing: [v.preparing()] };
+    out.pages.push(follow([paper, ...ids.map((id) => ({ type: "delete_page", id }))]));
+    out.preparing.push(v.preparing());
+    while (v.preparing()) v.prepare_some(1000);
+    return out;
+  }, [ids, shown]);
+  // drawn once more
+  await page.setViewportSize({ width: 1201, height: 800 });
+  await quiet(page);
+  const after = await shot();
+  const blank = await page.evaluate(async (png) => {
+    const img = new Image();
+    img.src = `data:image/png;base64,${png}`;
+    await img.decode();
+    const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+    c.drawImage(img, 0, 0);
+    const d = c.getImageData(0, 0, img.width, img.height).data;
+    // the background is one colour
+    return d.every((x, i) => x === d[i % 4]);
+  }, after);
+  check(
+    c.pages[1] === 0 && `${c.preparing}` === "true,false" && drawn !== after && blank,
+    `a page deleted elsewhere while it is laid out again is not shown any more: ${JSON.stringify({ ...c, blank })}`,
+  );
+}
+
 // what the user does while a page is being opened (M19-9): nothing of it lays the page out at once or draws a frame,
 // and when the page is there it looks as if it was done then
 async function inputDuringSwitch(page, check) {
@@ -980,6 +1025,7 @@ async function placesInPauses(page, check) {
 
 module.exports = {
   budgetPages,
+  deletedWhilePrepared,
   firstTouch,
   framesOfSwitch,
   hostBudgets,

@@ -575,27 +575,33 @@ impl Viewer {
     if opened.editor.open_page(*id).is_err() {
       return;
     }
-    if let Some(dropped) = self.preparing.take() {
-      for kept in &dropped.kept {
-        let _ = match kept {
-          Kept::Tool(Some(t)) => opened.editor.set_tool(*t),
-          Kept::Settings(settings) => {
-            settings.apply(&mut opened.editor);
-            Ok(())
-          }
-          _ => Ok(()),
-        };
-      }
-      // the page asks again whether a text box is open
-      self.commands_ran |= !dropped.kept.is_empty();
-    }
     // it asks for what is done below
     opened.editor.take_delta();
+    self.drop_preparing();
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
     self.nav.stop();
     self.start_prepare(true);
+  }
+
+  /// Gives up the page being laid out; what was chosen in the toolbar meanwhile stays.
+  fn drop_preparing(&mut self) {
+    let (Some(dropped), Some(opened)) = (self.preparing.take(), &mut self.opened) else {
+      return;
+    };
+    for kept in &dropped.kept {
+      let _ = match kept {
+        Kept::Tool(Some(t)) => opened.editor.set_tool(*t),
+        Kept::Settings(settings) => {
+          settings.apply(&mut opened.editor);
+          Ok(())
+        }
+        _ => Ok(()),
+      };
+    }
+    // the page asks again whether a text box is open
+    self.commands_ran |= !dropped.kept.is_empty();
   }
 
   /// Whether the page is still being laid out: the caller goes on with [`Self::prepare_some`] in tasks of its own, so
@@ -1722,6 +1728,19 @@ impl Viewer {
 
   /// Lays the open page out as the editor has it, or once more after the one on its way.
   fn prepare(&mut self) {
+    let gone = |o: &Opened| {
+      let page = o.editor.page_id();
+      page.is_none_or(|p| !o.editor.meta().pages.contains_key(&p))
+    };
+    if self.opened.as_ref().is_some_and(gone) {
+      // deleted by another device; the one before stays on screen until the page opens another, if there is one
+      self.drop_preparing();
+      if self.pages.is_empty() {
+        self.canvas.clear_page();
+        self.set_bounds();
+      }
+      return;
+    }
     match &mut self.preparing {
       Some(p) if !p.for_pause => p.again = true,
       _ => self.start_prepare(false),

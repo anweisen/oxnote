@@ -378,6 +378,8 @@ while a frame is asked for) from a `MessageChannel`: input and frames come in be
   marks the page. From the opened notebook to the end of that task: 21 ms, now 11 (240 blocks of ink, Chromium,
   alternating runs on a calm machine; a small notebook 19.5 and 13.5). The page shows as soon as before. Test:
   `openedOnce`.
+- (2026-12-25) A page that another device deletes while it is laid out again is dropped, and the canvas is empty if no
+  page is left: it came back once its layout was done. Test: `deletedWhilePrepared`.
 
 Switching to 8,000 strokes in Chromium was one call of 430 to 510 ms, now the longest are 8 to 11 ms, a few up to 18,
 and the page shows after 220 to 270 ms; 800 strokes: 96 ms, now 12 ms and 50 ms. Reading a page that was not open before from its

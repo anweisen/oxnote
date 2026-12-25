@@ -20,6 +20,7 @@ const path = require("path");
 const { chromium } = require("playwright");
 const {
   budgetPages,
+  deletedWhilePrepared,
   firstTouch,
   framesOfSwitch,
   hostBudgets,
@@ -2514,6 +2515,10 @@ server.listen(0, async () => {
       await placesInPauses(budgetPage, check);
       await tipDuringSwitch(budgetPage, check);
       await syncPanelWhileDrawing(budgetPage, check);
+      const ops = nbFiles.filter((p) => p.endsWith(".jsonl")).map((p) => fs.readFileSync(path.join(nbDir, p), "utf8"));
+      const pages = [...ops, log].join("").matchAll(/"type":"create_page","id":"([^"]+)"/g);
+      const steps = JSON.parse(log.split("\n").find((l) => l.includes('"Budget steps"'))).op.id;
+      await deletedWhilePrepared(budgetPage, check, [...pages].map((m) => m[1]), steps);
       await budgetPage.close();
     }
 
