@@ -136,6 +136,19 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await stroke(second, 0.5)) === 0, "and takes no stroke");
       check((await text(second)) === READ_ONLY, "but says why again");
       check(await second.isVisible("#sync"), "with the sync panel");
+      await second.evaluate(() => {
+        document.getElementById("status").textContent = "";
+        const { x, y, width, height } = document.getElementById("canvas").getBoundingClientRect();
+        const at = { clientX: x + width / 2, clientY: y + height / 2, pointerId: 7, pointerType: "pen", bubbles: true };
+        const stage = document.getElementById("stage");
+        const capture = stage.setPointerCapture;
+        stage.setPointerCapture = () => {};
+        stage.dispatchEvent(new PointerEvent("pointerdown", { ...at, buttons: 1, pressure: 0.5 }));
+        stage.dispatchEvent(new PointerEvent("pointerup", at));
+        stage.setPointerCapture = capture;
+      });
+      check((await text(second)) === READ_ONLY, "also to a pen");
+      check(await second.isEnabled("#insert-file"), "Insert can be pressed there");
 
       const drawn = (await stroke(first, 0.6)) + (await stroke(first, 0.7));
       check(drawn > 0, "the first tab draws");
@@ -149,6 +162,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check(more > 0, "it draws now");
       await save(second);
       check((await opsInFolder(second)) === start + drawn + more, "every operation of both is in the folder");
+      check(await second.isEnabled("#insert-file"), "and Insert can be used");
 
       // the next one waits until another notebook is opened there
       const third = await tab(context);
@@ -1085,6 +1099,51 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await opsInFolder(page)) === start + drawn, "the save ends");
     });
 
+  // `atOpen`: the browser stores nothing when the notebook opens, else when it is saved; then another tab gives the id up
+  const idLostAfterAFailure = (atOpen) =>
+    withContext(async (context) => {
+      let page = await tab(context);
+      await seed(page, "one");
+      await pick(page);
+      const start = await ops(page);
+      let drawn = await stroke(page, 0.4);
+      await save(page);
+      const { device } = await writer(page);
+      const failing = (on) =>
+        page.evaluate((on) => {
+          const set = Storage.prototype.setItem;
+          if (on) window.__setItem = set;
+          Storage.prototype.setItem = on
+            ? () => {
+                throw new DOMException("no room", "QuotaExceededError");
+              }
+            : window.__setItem;
+        }, on);
+      if (atOpen) {
+        await page.close();
+        page = await tab(context);
+      }
+      await failing(true);
+      if (atOpen) await pick(page);
+      else {
+        drawn += await stroke(page, 0.5);
+        await save(page);
+      }
+      await failing(false);
+      await page.evaluate(
+        ([device, other]) => {
+          const now = localStorage.getItem("oxnote-installation");
+          localStorage.setItem("oxnote-installation", now.replaceAll(device, other));
+        },
+        [device, "22222222-2222-4222-8222-222222222222"],
+      );
+      drawn += await stroke(page, 0.6);
+      await save(page);
+      const what = atOpen ? "at the open" : "at a save";
+      check((await writer(page)).device !== device, `${what} nothing was stored: an id given up is still noticed`);
+      check((await opsInFolder(page)) === start + drawn, "and everything is saved");
+    });
+
   const saveAfterAFailure = () =>
     withContext(async (context) => {
       const page = await tab(context);
@@ -1138,6 +1197,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     waitsNoMore,
     closeDuringSave,
     saveAfterAFailure,
+    () => idLostAfterAFailure(false),
+    () => idLostAfterAFailure(true),
     givenUpWhileAway,
   ].filter((run) => !process.env.CHECK || new RegExp(process.env.CHECK).test(`${run.name}${run}`));
 }

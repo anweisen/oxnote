@@ -441,7 +441,7 @@ impl Opened {
   }
 
   /// `json` is what the browser remembers from now on. An id that was in it and is gone later was given up by another
-  /// tab; one that never was is only not stored yet. [`Opened::follow`] notes what it is given.
+  /// tab; one that never was is only not stored yet. [`open_files`] and [`Opened::follow`] note what they are given.
   pub fn note_stored(&mut self, json: &str) {
     self.stored = json.to_string();
   }
@@ -468,10 +468,8 @@ impl Opened {
 
   /// Whether another tab gave up the id this one writes as (`stored`: what the browser remembers now).
   pub fn id_lost(&self, stored: &str) -> bool {
-    let now = MemoryInstallation::default();
-    now.load_json(stored);
     let store = self.editor.store().filter(|s| !s.is_read_only());
-    store.is_some_and(|s| now.device().is_some() && !now.knows(s.notebook_id(), s.device()))
+    store.is_some_and(|s| MemoryInstallation::gave_up(stored, &self.stored, s.device()))
   }
 
   /// Whether `bytes` are what this page last read or wrote of `path` (as picked).
@@ -790,6 +788,7 @@ pub fn open_files(
         baseline.insert(rel.to_string(), size as usize);
       }
     }
+    let stored = installation.to_json();
     let mut store = Store::open_as(storage, None, installation.clone()).map_err(|e| e.to_string())?;
     // edits reach the folder only when saved: until then its log ends here
     store.end_session();
@@ -801,7 +800,7 @@ pub fn open_files(
       root,
       before: log_sizes(&baseline),
       baseline,
-      stored: String::new(),
+      stored,
     });
   }
   let mut set = MemoryFiles::new();
@@ -1441,6 +1440,33 @@ mod tests {
     assert_eq!(opened.editor.store().unwrap().device(), own);
     me.save(&mut opened, false);
     assert_eq!(me.open().1, own, "stored with the save");
+  }
+
+  /// The browser could not store what the open brought, but it had the id before.
+  #[test]
+  fn an_id_that_was_there_at_the_open_is_given_up_with_another_tab() {
+    let (mut me, _, own) = restored();
+    let mut opened = me.open_unnoted();
+    assert_eq!(opened.editor.store().unwrap().device(), own);
+    let mut other = MemoryInstallation::default();
+    other.load_json(&me.stored);
+    other.forget(own).unwrap();
+    me.stored = other.to_json();
+    assert!(opened.id_lost(&me.stored));
+    opened.follow(FolderNews::default(), Some(&me.stored)).unwrap();
+    assert_ne!(opened.editor.store().unwrap().device(), own);
+  }
+
+  #[test]
+  fn an_id_that_was_never_stored_is_not_lost() {
+    let (mut me, _, own) = restored();
+    let other = MemoryInstallation::default();
+    other.load_json(&me.stored);
+    other.clone().forget(own).unwrap();
+    me.stored = other.to_json();
+    let opened = me.open_unnoted();
+    assert_ne!(opened.editor.store().unwrap().device(), own);
+    assert!(!opened.id_lost(&other.to_json()));
   }
 
   #[test]

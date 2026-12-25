@@ -399,7 +399,7 @@ rounds find no needless id (before: about one in 35,000).
 
 ### M12-17 Findings of a second review of storage and sync
 
-Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of them seen by a user).
+Status: done (2026-12-25, review of M12-1 to M12-13 by another provider; none of them seen by a user).
 
 - Done (2026-12-25): an append on disk left the old file version noted, so a replaced file of the right length and that
   very time would be missed. The version is unknown now until the next look. The check of the own segment after a pause in
@@ -417,3 +417,7 @@ Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of
 - Done (2026-12-25): the sync status asked the folder for the length of every asset, on the desktop on the thread that
   draws and every 2 s while a problem showed. The background job of each look does that now, once for an asset that is
   there; a missing one is looked for again every 2 s. What is missing shows with the first look, 2 s after opening.
+- Done (2026-12-25): web, an id that another tab gave up was written again when the browser could not store it at the
+  open or at the last save. Whether it was given up follows from what the page was given or stored last, in one place.
+- No bug (2026-12-25): a pen on a folder that another tab writes says why nothing is drawn, and Insert works after a
+  tab has taken over. Such a notebook is `editable`, only OneNote files are not; the browser test checks both now.

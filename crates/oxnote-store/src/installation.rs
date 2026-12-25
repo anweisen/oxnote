@@ -86,6 +86,17 @@ struct Stored {
   logs: BTreeMap<Uuid, BTreeMap<NotebookId, OwnLog>>,
 }
 
+impl Stored {
+  fn has(&self, device: Uuid) -> bool {
+    self.device == Some(device) || self.logs.contains_key(&device)
+  }
+
+  /// Whether `device` is not in here, but was in `last`.
+  fn gave_up(&self, last: &str, device: Uuid) -> bool {
+    !self.has(device) && serde_json::from_str::<Stored>(last).is_ok_and(|l| l.has(device))
+  }
+}
+
 /// The locks a host holds that can only take them ahead (Web Locks answer later): the store writes `notebook` only as
 /// one of these.
 #[derive(Clone, Debug)]
@@ -166,17 +177,21 @@ impl MemoryInstallation {
   /// `device` was forgotten there: it was in `last`, what this tab read or stored last.
   pub fn merged_json(&self, json: &str, last: &str, notebook: NotebookId, device: Uuid) -> String {
     let mine = self.stored().clone();
-    let read = |json| serde_json::from_str::<Stored>(json).unwrap_or_default();
-    let has = |s: &Stored| s.device == Some(device) || s.logs.contains_key(&device);
-    let mut stored = read(json);
+    let mut stored: Stored = serde_json::from_str(json).unwrap_or_default();
     if stored.device.is_none() {
       stored = mine;
     } else if let Some(log) = mine.logs.get(&device).and_then(|l| l.get(&notebook))
-      && (has(&stored) || !has(&read(last)))
+      && !stored.gave_up(last, device)
     {
       stored.logs.entry(device).or_default().insert(notebook, log.clone());
     }
     serde_json::to_string(&stored).unwrap_or_default()
+  }
+
+  /// Whether `device` was forgotten in `json`: see [`MemoryInstallation::merged_json`].
+  pub fn gave_up(json: &str, last: &str, device: Uuid) -> bool {
+    let stored: Stored = serde_json::from_str(json).unwrap_or_default();
+    stored.device.is_some() && stored.gave_up(last, device)
   }
 }
 

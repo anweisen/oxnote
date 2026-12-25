@@ -868,7 +868,7 @@ function storedInstallation() {
 
 // what this tab stored last: something else there is from another tab
 let lastStored = null;
-// not stored: the next visit takes a new id
+// not stored: the browser keeps what it had
 function storeInstallation(json) {
   try {
     if (!json) return;
@@ -876,7 +876,6 @@ function storeInstallation(json) {
     lastStored = json;
     viewer.installation_stored(json);
   } catch (e) {
-    lastStored = null;
     console.warn("device id not saved", e);
   }
 }
@@ -1225,7 +1224,7 @@ async function writeBack(notebook, pressed) {
   const looks = [];
   try {
     const stored = storedInstallation();
-    const lost = lastStored && stored && stored !== lastStored && viewer.id_lost(stored);
+    const lost = stored && stored !== lastStored && viewer.id_lost(stored);
     const waited = right.state === "paused";
     if (waited || lost) await followFolder(notebook);
     if (right.state === "paused") throw new Error(viewer.paused());
