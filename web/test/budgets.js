@@ -309,7 +309,8 @@ async function preparedInSteps(page, check, picture) {
 async function openedOnce(page, check, open) {
   await page.evaluate(() => window.oxnote.setTool("pen"));
   await page.evaluate(() => {
-    const v = Object.getPrototypeOf(window.oxnote.viewer());
+    // on this one viewer, until it is looked at
+    const v = window.oxnote.viewer();
     const show = v.show_page;
     window.__shows = 0;
     v.show_page = function (...a) {
@@ -321,6 +322,7 @@ async function openedOnce(page, check, open) {
   await quiet(page);
   const c = await page.evaluate(() => {
     const v = window.oxnote.viewer();
+    delete v.show_page;
     const rows = [...document.querySelectorAll("#tree .page")];
     return {
       again: window.__shows,
