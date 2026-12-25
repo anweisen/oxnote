@@ -184,6 +184,16 @@ fn windows_refocus_snapshot_is_not_a_modifier_press() {
   assert!(state.pressed(&shift));
 }
 
+/// Whether the page on its way or in `Viewer::ready` waits for a pause.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum ForPause {
+  #[default]
+  No,
+  Waits,
+  /// Shown in the next paint, unless something happens before that.
+  Due,
+}
+
 struct Viewer {
   focus: FocusHandle,
   last_modifiers: ModifierState,
@@ -211,9 +221,8 @@ struct Viewer {
   /// A page prepared on the worker, waiting for upload in the next paint.
   ready: Option<(PreparedPage, Duration)>,
   /// The page on its way or in `ready` only puts strokes at their places: showing it makes a long frame, so it is shown
-  /// in a pause. `pause_now`: in the next paint, unless something happens before that.
-  for_pause: bool,
-  pause_now: bool,
+  /// in a pause.
+  for_pause: ForPause,
   /// Window title to set in the next paint (loading finishes outside a window context).
   title: Option<String>,
   /// Set when the canvas has to render again.
@@ -565,8 +574,8 @@ impl Viewer {
           this.ready = Some(ready);
           this.page_arrived(cx);
           match this.for_pause {
-            true => this.work_in_pauses(cx),
-            false => cx.notify(),
+            ForPause::No => cx.notify(),
+            _ => this.work_in_pauses(cx),
           }
         }
       });
@@ -679,10 +688,16 @@ impl Viewer {
       .window_ms
       .get_or_insert_with(|| self.started.elapsed().as_secs_f64() * 1000.0);
     let mut prepare = None;
-    let pause = std::mem::take(&mut self.pause_now) && self.undisturbed();
-    let show = pause || !self.for_pause;
+    let show = match self.for_pause {
+      ForPause::No => true,
+      ForPause::Waits => false,
+      ForPause::Due => self.undisturbed(),
+    };
+    if self.for_pause == ForPause::Due {
+      self.for_pause = ForPause::Waits;
+    }
     if let Some((page, took)) = self.ready.take_if(|_| show) {
-      self.for_pause = false;
+      self.for_pause = ForPause::No;
       self.blank = false;
       self.still = None;
       let mut page_bounds = self.host.set_prepared(window, page);
@@ -1138,7 +1153,7 @@ impl Viewer {
 
   /// A page that only puts strokes at their places is not needed any more: another one with all of them follows.
   fn drop_for_pause(&mut self) {
-    if std::mem::take(&mut self.for_pause) {
+    if std::mem::take(&mut self.for_pause) != ForPause::No {
       self.ready = None;
     }
   }
@@ -1299,7 +1314,8 @@ impl Viewer {
 
   /// Whether the strokes may be made ready: not before the page is there and not during a stroke.
   fn hits_wanted(&self) -> bool {
-    let shown = !self.blank && (self.for_pause || self.prepared == self.generation && self.ready.is_none());
+    let shown =
+      !self.blank && (self.for_pause != ForPause::No || self.prepared == self.generation && self.ready.is_none());
     shown && !self.inking && self.hits_waiting()
   }
 
@@ -1314,12 +1330,13 @@ impl Viewer {
 
   /// Whether a pause has something to do for them: prepare that page, or show it.
   fn places_wanted(&mut self) -> bool {
-    if self.blank || self.inking || self.pause_now {
+    if self.blank || self.inking {
       return false;
     }
     match self.for_pause {
-      true => self.ready.is_some(),
-      false => self.prepared == self.generation && self.ready.is_none() && self.places_waiting(),
+      ForPause::Due => false,
+      ForPause::Waits => self.ready.is_some(),
+      ForPause::No => self.prepared == self.generation && self.ready.is_none() && self.places_waiting(),
     }
   }
 
@@ -1378,8 +1395,8 @@ impl Viewer {
 
   /// Has the page that puts strokes at their places prepared, or shown if it is there.
   fn use_pause(&mut self, cx: &mut Context<Self>) {
-    if self.for_pause {
-      self.pause_now = true;
+    if self.for_pause != ForPause::No {
+      self.for_pause = ForPause::Due;
       cx.notify();
       return;
     }
@@ -1387,7 +1404,7 @@ impl Viewer {
       canvas.take_calm_request();
     });
     self.prepare_again();
-    self.for_pause = true;
+    self.for_pause = ForPause::Waits;
     self.request_prepare(None, cx);
   }
 
@@ -3007,8 +3024,7 @@ pub fn run(mut opts: Options) {
               requested: 0,
               preparer: None,
               ready: None,
-              for_pause: false,
-              pause_now: false,
+              for_pause: ForPause::No,
               title: Some(crate::window_title(None)),
               redraw: true,
               view: View::new((1, 1), 1.0),

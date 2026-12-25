@@ -12,7 +12,7 @@ use oxnote_editor::route::{Device, Press, Route};
 use oxnote_editor::{Tip, Tool};
 use serde_json::{Value, json};
 
-use super::Viewer;
+use super::{ForPause, Viewer};
 use crate::automation::protocol::{Phase, Request, Response, WheelUnit, WireButton, WireKind, WireSample, WireTool};
 use crate::automation::server::{Requests, Server};
 use crate::pen::PenEvent;
@@ -364,7 +364,7 @@ impl Viewer {
       return Some("saving the notebook open before");
     }
     let page_open = self.doc.as_ref().is_some_and(|d| d.editor.page_id().is_some());
-    if !self.for_pause && (self.ready.is_some() || page_open && self.prepared != self.generation) {
+    if self.for_pause == ForPause::No && (self.ready.is_some() || page_open && self.prepared != self.generation) {
       return Some("preparing the page");
     }
     if !self.commands.is_empty() {
@@ -395,7 +395,7 @@ impl Viewer {
     if uploading {
       return Some("uploading images");
     }
-    (self.for_pause || page_open && self.places_waiting()).then_some(FOR_PAUSE)
+    (self.for_pause != ForPause::No || page_open && self.places_waiting()).then_some(FOR_PAUSE)
   }
 
   fn answer_idle(&mut self, cx: &mut Context<Self>) {
@@ -625,7 +625,7 @@ impl Viewer {
       "awaits_page": self.awaits_page(),
       "hits_waiting": self.hits_waiting(),
       "hits_steps": self.hits_steps,
-      "for_pause": self.for_pause || self.places_waiting(),
+      "for_pause": self.for_pause != ForPause::No || self.places_waiting(),
       "viewport_pt": [view.size_px.0 as f32 / k, view.size_px.1 as f32 / k],
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),
