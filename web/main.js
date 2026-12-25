@@ -612,12 +612,14 @@ async function takeTurn(name, signal, opened) {
   status("this tab writes the notebook now: the other one let go of it");
 }
 
-// a stroke in progress when another notebook opens is stored in its own one and written there, if this tab may
+// a stroke in progress when another notebook opens is stored in its own one and written there, if this tab may; true
+// if there was one: its log is not as it was read any more
 async function keepStroke() {
-  if (!inking || !folder || !mayStillWrite()) return;
+  if (!inking || !folder || !mayStillWrite()) return false;
   endStroke();
   save(false);
   await saving;
+  return true;
 }
 
 // files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
@@ -670,8 +672,9 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     return steady;
   };
   let steady = await readAll(wanted);
+  if (mine !== openLocks) return;
   // before the log is compared below: the notebook may be the same one
-  await keepStroke();
+  if (await keepStroke()) steady = false;
   if (mine !== openLocks) return;
   // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
   try {
@@ -685,7 +688,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       viewer.drop_files(`${root}log/`);
       logs.clear();
       steady = !again.length || (await readAll(again));
-      await keepStroke();
+      if (mine !== openLocks) return;
+      if (await keepStroke()) steady = false;
       if (mine !== openLocks) return;
     }
   } catch (e) {
@@ -697,6 +701,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     viewer.set_installation(stored ?? undefined);
     if (locks) viewer.set_locks(JSON.stringify(locks), false);
     const rows = JSON.parse(viewer.open());
+    forgetStroke();
     // without a folder to save into, nothing is written as this browser
     if (dir) storeInstallation(viewer.installation());
     folder = dir;
@@ -1365,6 +1370,8 @@ function touchButton() {
 // a stroke is being drawn, and what ends it as a lift does
 let inking = false;
 let endStroke = () => {};
+// a pointer that is still down draws nothing in the notebook that opened meanwhile
+let forgetStroke = () => {};
 
 function input() {
   const stage = $("stage");
@@ -1489,6 +1496,10 @@ function input() {
     }
   };
   endStroke = end;
+  forgetStroke = () => {
+    active = null;
+    inking = false;
+  };
   const lifted = (e) => {
     if (pointersDown.delete(e.pointerId) && viewer) prepareMore();
   };
@@ -1570,8 +1581,18 @@ function input() {
   let repeats = false;
   window.addEventListener("keydown", (e) => (repeats = e.repeat), true);
   for (const type of ["keyup", "pointerdown", "blur"]) window.addEventListener(type, () => (repeats = false), true);
-  $("undo").onclick = () => (repeats ? viewer.queue_undo(true) : viewer.undo(), afterEdit());
-  $("redo").onclick = () => (repeats ? viewer.queue_redo(true) : viewer.redo(), afterEdit());
+  $("undo").onclick = () => {
+    if (!repeats) {
+      viewer.undo();
+      afterEdit();
+    } else if (viewer.queue_undo(true)) redrawInput();
+  };
+  $("redo").onclick = () => {
+    if (!repeats) {
+      viewer.redo();
+      afterEdit();
+    } else if (viewer.queue_redo(true)) redrawInput();
+  };
   $("save").onclick = save;
   $("sync-button").onclick = () => showSync($("sync").hidden);
   window.addEventListener("keydown", (e) => {

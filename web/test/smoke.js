@@ -1454,12 +1454,34 @@ server.listen(0, async () => {
         await hold.waitForTimeout(50);
         for (let i = 0; i < 3; i++) await hold.keyboard.down(key);
         check((await afterHold()).equals(alone), `${button ? "a held button" : "held undo"} stops at the lift`);
+        if (button) {
+          const frame = await hold.evaluate(() => {
+            const undo = document.getElementById("undo");
+            undo.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true }));
+            undo.click();
+            return window.oxnote.framePending();
+          });
+          check(!frame, "and asks for no frame");
+        }
         await hold.keyboard.up(key);
         await hold.keyboard.down(key);
         check((await afterHold()).equals(none), "a new press takes it back");
         await hold.keyboard.up(key);
         if (!button) await hold.keyboard.up("Control");
       }
+      await line(20, 10, true);
+      await line(60, 10, true);
+      await hold.click("#undo");
+      const one = await afterHold();
+      await hold.evaluate(() => {
+        const undo = document.getElementById("undo");
+        undo.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true }));
+        undo.click();
+        undo.dispatchEvent(new KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+      });
+      check((await afterHold()).equals(one), "letting go of the button drops the repeats that wait");
+      await hold.click("#undo");
+      await afterHold();
     }
 
     await crookedBox("pen");

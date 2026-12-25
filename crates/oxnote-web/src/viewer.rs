@@ -1300,6 +1300,12 @@ impl Viewer {
         self.commands.cancel_repeats(KeyGroup::TextMove);
       }
       "0" => self.commands.cancel_repeats(KeyGroup::Zoom),
+      // held on the undo or redo button it clicks again and again
+      "enter" => {
+        self.commands.cancel_repeats(KeyGroup::Undo);
+        self.commands.cancel_repeats(KeyGroup::Redo);
+        self.commands.cancel_repeats(KeyGroup::TextEdit);
+      }
       _ => self.commands.cancel_repeats(KeyGroup::TextEdit),
     }
   }

@@ -733,6 +733,25 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await problems(first)) === 0, "no problem is shown");
     });
 
+  // opens a folder during a stroke, which lifts only after that
+  const drawAndPick = async (page, folder) => {
+    await page.evaluate(() => window.oxnote.setTool("pen"));
+    const box = await page.locator("#canvas").boundingBox();
+    const [x, y] = [box.x + box.width * 0.4, box.y + box.height * 0.6];
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) await page.mouse.move(x + i * 8, y + (i % 2) * 20);
+    await page.evaluate((folder) => {
+      window.__folder = folder;
+      document.getElementById("status").textContent = "";
+      document.getElementById("pick-folder").parentElement.click();
+    }, folder);
+    await status(page, "pages, |read-only");
+    await page.waitForFunction(() => !window.oxnote.viewer().opening());
+    await page.mouse.up();
+    await saves(page);
+  };
+
   // a stroke still being drawn when another notebook opens, the same one again, or one whose folder takes no writes
   const strokeWhileOpening = () =>
     withContext(async (context) => {
@@ -741,29 +760,12 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await seed(page, "two");
       await pick(page);
       const start = await ops(page);
-      await page.evaluate(() => window.oxnote.setTool("pen"));
-      const box = await page.locator("#canvas").boundingBox();
-      const [x, y] = [box.x + box.width * 0.4, box.y + box.height * 0.6];
-      const drawAndPick = async (folder) => {
-        await page.mouse.move(x, y);
-        await page.mouse.down();
-        for (let i = 1; i <= 12; i++) await page.mouse.move(x + i * 8, y + (i % 2) * 20);
-        await page.evaluate((folder) => {
-          window.__folder = folder;
-          document.getElementById("status").textContent = "";
-          document.getElementById("pick-folder").parentElement.click();
-        }, folder);
-        await status(page, "pages, ");
-        await page.waitForFunction(() => !window.oxnote.viewer().opening());
-        await page.mouse.up();
-        await saves(page);
-      };
-      await drawAndPick("two");
+      await drawAndPick(page, "two");
       const one = await opsInFolder(page, "one");
       check(one > start, `a stroke being drawn is saved before another notebook opens (${start} -> ${one})`);
       check((await ops(page)) === start, "and is not in that one");
       await pick(page, "one");
-      await drawAndPick("one");
+      await drawAndPick(page, "one");
       const again = await opsInFolder(page, "one");
       check(again > one && (await ops(page)) === again, `the same one opens with it (${one} -> ${again})`);
       check((await problems(page)) === 0, "no problem is shown");
@@ -773,9 +775,115 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         window.__mend = () => (proto.createWritable = create);
         proto.createWritable = () => Promise.reject(new DOMException("the drive is full", "QuotaExceededError"));
       });
-      await drawAndPick("two");
+      await drawAndPick(page, "two");
       check((await ops(page)) === start, "a folder that takes no writes does not keep the other one from opening");
       await page.evaluate(() => window.__mend());
+    });
+
+  // without storage nothing says that the save changed the log
+  const strokeWithoutStorage = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await page.evaluate(() => {
+        Storage.prototype.getItem = Storage.prototype.setItem = () => {
+          throw new DOMException("no storage", "SecurityError");
+        };
+      });
+      await pick(page);
+      const start = await ops(page);
+      await drawAndPick(page, "one");
+      const now = await ops(page);
+      check(now > start, `the same notebook opens with the stroke without storage, too (${start} -> ${now})`);
+    });
+
+  // an open that was given up for another one touches nothing of what the user does in that one
+  const strokeAfterGivenUpOpen = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await pick(page);
+      await page.evaluate(() => {
+        const read = File.prototype.arrayBuffer;
+        window.__reached = false;
+        const gate = new Promise((go) => (window.__go = go));
+        File.prototype.arrayBuffer = async function () {
+          if (this.name.endsWith(".jsonl")) {
+            File.prototype.arrayBuffer = read;
+            window.__reached = true;
+            await gate;
+          }
+          return read.call(this);
+        };
+        window.__folder = "two";
+        document.getElementById("pick-folder").parentElement.click();
+      });
+      await page.waitForFunction(() => window.__reached);
+      await pick(page, "one");
+      const start = await ops(page);
+      await page.evaluate(() => window.oxnote.setTool("pen"));
+      const box = await page.locator("#canvas").boundingBox();
+      const [x, y] = [box.x + box.width * 0.4, box.y + box.height * 0.6];
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 40, y);
+      await page.evaluate(() => window.__go());
+      await page.waitForTimeout(500);
+      check((await ops(page)) === start, "an open that was given up does not end a stroke");
+      await page.mouse.move(x + 80, y);
+      await page.mouse.up();
+      check((await ops(page)) > start, "which is there after its lift");
+    });
+
+  // a notebook without a folder cannot be saved: its stroke goes with it, or stays with it if no other one opens
+  const strokeWithoutFolder = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      const open = (broken = false) =>
+        page.evaluate(
+          async ([files, broken]) => {
+            const list = [];
+            for (const f of files) {
+              const bytes = await (await fetch(f.url)).arrayBuffer();
+              const header = broken && f.path === "oxnote.json";
+              list.push({ path: `n/${f.path}`, file: new File([header ? "{" : bytes], f.path.split("/").at(-1)) });
+            }
+            await window.oxnote.open(list);
+          },
+          [files, broken],
+        );
+      await open();
+      await page.waitForFunction(() => !window.oxnote.viewer().opening());
+      const start = await ops(page);
+      await page.evaluate(() => {
+        window.oxnote.setTool("pen");
+        const v = window.oxnote.viewer();
+        window.__calls = [];
+        for (const name of ["pointer_move", "pointer_up", "pointer_cancel"]) {
+          const f = v[name].bind(v);
+          v[name] = (...a) => (window.__calls.push(name), f(...a));
+        }
+      });
+      const box = await page.locator("#canvas").boundingBox();
+      const [x, y] = [box.x + box.width * 0.4, box.y + box.height * 0.6];
+      const drawAndOpen = async (broken) => {
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + 40, y);
+        await open(broken);
+        await page.waitForFunction(() => !window.oxnote.viewer().opening());
+        await page.evaluate(() => (window.__calls = []));
+        await page.mouse.move(x + 80, y);
+        await page.mouse.up();
+        return page.evaluate(() => window.__calls.join(" "));
+      };
+      const kept = await drawAndOpen(true);
+      check(/pointer_up$/.test(kept), `a stroke goes on when the other notebook does not open: ${kept}`);
+      check((await ops(page)) > start, "and is stored");
+      const crossed = await drawAndOpen(false);
+      check(crossed === "", `a stroke does not go on in another notebook: ${crossed}`);
+      check((await ops(page)) === start, "which has nothing of it");
     });
 
   // files looked at, read and folders listed by a save; what it takes must not depend on the number of assets
@@ -1002,6 +1110,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     copiesAndDates,
     openDuringSave,
     strokeWhileOpening,
+    strokeWithoutStorage,
+    strokeAfterGivenUpOpen,
+    strokeWithoutFolder,
     hiddenTab,
     failedTakeOver,
     () => logAway("a placeholder"),
