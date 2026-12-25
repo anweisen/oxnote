@@ -52,6 +52,8 @@ two synthetic hands).
   40 px high; a J of 30 px passes for two lines in 9 % of cases. From 60 px high these fit: D 100 %, J 34 to 56 %,
   5 40 %, 3 22 to 32 %, e up to 10 %, U up to 1 %.
 - Parts are cut at corners only: a line that runs smoothly into an arc (a U) is not split there.
+- **Real-pen check (user, 2026-12-25, Windows):** works only in a primitive way; real drawn and wanted shape examples
+  have been collected on the laptop for tuning once evaluated.
 
 Request (user, 2026-12-21): drawing a line or shape and briefly holding the pen still snaps it to clean geometry,
 as in OneNote and GoodNotes. oxnote should do more than those apps by also correcting freehand shapes, not just
@@ -111,6 +113,11 @@ strokes.
   of 12 runs, with and without the multiply pass): 100 % zoom p50 1.18 and 1.19 ms, p95 1.35 and 1.41 ms; 50 % zoom p50
   1.08 and 1.10 ms, p95 1.37 and 1.25 ms: no difference above the noise. Dragging highlighter ink with a PDF page in
   view now draws the page for every move, so that it looks as before: p50 1.09 instead of 0.57 ms.
+- **Real-pen check (user, 2026-12-25, Windows):** does not fit how the user marks yet. Fast, imprecise marks should snap
+  to whole words (never starting or ending inside a word), while slow, deliberate marks keep glyph precision and may mark
+  part of a word; diagonals stay as drawn. Today `textline.rs` knows no stroke speed and snaps to glyph edges only. Real
+  fast and slow examples have been collected on the laptop (slow 82-215 pt/s, fast 206-2442 pt/s, overlapping around
+  210-250 pt/s) for tuning once evaluated.
 
 Request (user, 2026-12-21): a highlighter drawn over PDF text snaps to the text line and takes the text's height.
 It still counts when the pen drifts off the line, but it must not produce false positives. The user asked how

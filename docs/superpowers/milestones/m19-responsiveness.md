@@ -475,5 +475,7 @@ Status: open (laptop traces, 2026-12-25).
 - 255 ms once when a highlighter stroke ended on a read-only page.
 - 1.1 and 2.2 s without a frame while Undo was tapped very fast on the touchpad (6 and 9 undos waiting, all done in the one
   frame after it). OneNote freezes the pointer there, too. Not reproduced with injected clicks.
+- Flaky low frame rate when scrolling after the window was open for a long time and switched between windows several times
+  (user, 2026-12-25, Windows; no trace yet, user will record Ctrl+Shift+T when it recurs).
 
 Next: the trace gets the longest message handler and the time since the last vsync signal, then trace again.

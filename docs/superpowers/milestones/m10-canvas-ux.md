@@ -474,3 +474,16 @@ Expected: two fingers move and zoom the page in both modes; what the first finge
 
 Verify: router tests for the second finger early and late in a stroke, for a third one, for a pen that is down; desktop
 and web.
+
+### M10-23 Selection outline of a moved PDF page jumps back to the old place after drop
+
+Status: open (user, 2026-12-25, Windows).
+
+Problem: clicking a whole PDF page to select it and dragging it moves the page itself, but after the drop the selection
+outline goes back to the old position.
+
+Cause to check: `Editor::selection_bounds` reads `block_rect`, so the cached layout bounds may still hold the position from
+before the drop.
+
+Verify: editor test selecting and dragging a PDF page block, checking `selection_bounds` right after the drop and after
+undo/redo; desktop GUI or canvas check.
