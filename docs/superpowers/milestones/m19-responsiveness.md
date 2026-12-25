@@ -408,8 +408,9 @@ again. The desktop built it on the UI thread as well, after the page was shown a
   the strokes near it before it looks them up, so it goes through the same index and the same edits as later: nothing is
   missed or erased twice, and undo is the same single step. The lasso looks at the same areas.
 - Edits, undo and strokes that move put theirs in at once. A stroke that comes or goes in the block that is half done has
-  its strokes gone through again; those already in are skipped. What drops the index (ink from another device, a moved
-  layer) drops the unfinished one, and the next touch or step starts anew.
+  its strokes gone through again; those already in are skipped, and count for the time (2026-12-25: 30,000 of them were
+  one step of 0.64 ms, now 15 of at most 0.07). What drops the index (ink from another device, a moved layer) drops the
+  unfinished one, and the next touch or step starts anew.
 
 Weighed against it: a worker thread (none on the web, and edits would have to be merged in), and testing the waiting
 strokes directly at each touch (reads all points of the page again for each sample, a second way to hit test).

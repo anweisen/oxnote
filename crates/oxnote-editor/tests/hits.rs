@@ -400,3 +400,44 @@ fn a_tap_selects_a_highlighter_only_without_other_ink() {
   assert_eq!(tap(20.0), [Item::Stroke(ids[1], top.id)]);
   assert_eq!(tap(40.0), [Item::Stroke(ids[0], pen.id)]);
 }
+
+/// An edit in a block that is half made ready has its strokes looked at from the first one on again: also those that
+/// are ready ask for the time.
+#[test]
+fn strokes_that_are_ready_are_passed_in_steps() {
+  let mut r = Rng(11);
+  let files = folder(vec![r.ink(30_000)]);
+  let (mut whole, mut all) = (open(&files), 0);
+  whole.start_hits().unwrap();
+  whole
+    .go_on_hits(&mut || {
+      all += 1;
+      false
+    })
+    .unwrap();
+  let mut ed = open(&files);
+  ed.start_hits().unwrap();
+  let mut asked = 0;
+  // all but the last few
+  ed.go_on_hits(&mut || {
+    asked += 1;
+    asked == all
+  })
+  .unwrap();
+  assert!(ed.hits_waiting(), "some are left");
+  let block = ed.page().unwrap().blocks[0].id;
+  let BlockContent::Ink(ink) = &ed.page().unwrap().blocks[0].content else {
+    panic!()
+  };
+  ed.select(vec![Item::Stroke(block, ink.strokes[5].id)]);
+  ed.delete_selection().unwrap();
+  let (mut steps, mut longest) = (0, 0.0f64);
+  while ed.hits_waiting() {
+    let started = std::time::Instant::now();
+    ed.go_on_hits(&mut || true).unwrap();
+    longest = longest.max(started.elapsed().as_secs_f64() * 1000.0);
+    steps += 1;
+  }
+  println!("{steps} steps, the longest {longest:.2} ms");
+  assert!(steps >= 14, "{steps} steps for 30000 strokes");
+}

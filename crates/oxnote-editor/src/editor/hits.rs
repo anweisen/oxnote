@@ -178,6 +178,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           if !hits.index.contains((id, s.id)) {
             hits.index.insert((id, s.id), s, origin);
             points += s.points.len();
+          } else {
+            points += 1;
           }
         }
       }
