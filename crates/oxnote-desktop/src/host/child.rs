@@ -67,8 +67,11 @@ use crate::tip_cursor::{self, Cursors, Pointer, Way};
 use crate::trace;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
 
-/// `SetTimer` id: the mouse stopped after a move that was not drawn, or the swap chain took no frame.
+/// `SetTimer` id: the mouse stopped after a move that was not drawn, a pan frame was deferred, or the swap chain took
+/// no frame.
 const HOVER_TIMER: usize = 1;
+/// `SetTimer` id: checks whether Windows shows our cursor under a stationary hovering pen; armed only while asking.
+const CURSOR_TIMER: usize = 2;
 /// Ask the swap chain again after this many ms, unless something else does before.
 const RETRY_MS: u32 = 5;
 
@@ -122,6 +125,8 @@ struct Shared {
   cursors: RefCell<Cursors<HCURSOR>>,
   /// The one of `pointer`, if that is a tip.
   cursor: std::cell::Cell<Option<HCURSOR>>,
+  /// Whether `CURSOR_TIMER` is currently armed.
+  cursor_timer: std::cell::Cell<bool>,
   /// `None` where Windows has none: gestures then arrive as wheel messages.
   touchpad: RefCell<Option<Rc<Touchpad>>>,
 }
@@ -157,6 +162,7 @@ impl Default for ChildWindowHost {
       pointer: Default::default(),
       cursors: Default::default(),
       cursor: Default::default(),
+      cursor_timer: Default::default(),
       touchpad: Default::default(),
     });
     let direct = std::env::var(crate::pen::DIRECT_ENV);
@@ -227,6 +233,13 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         {
           return LRESULT(0);
         }
+        render_moved(&shared, hwnd);
+        show_hover(&shared, hwnd);
+        return LRESULT(0);
+      }
+      WM_TIMER if wparam.0 == CURSOR_TIMER => {
+        let _ = unsafe { KillTimer(Some(hwnd), CURSOR_TIMER) };
+        shared.cursor_timer.set(false);
         show_hover(&shared, hwnd);
         return LRESULT(0);
       }
@@ -238,7 +251,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
           _ => "button",
         });
         mouse_hover(&shared, hwnd, msg, wparam, lparam);
-        if msg == WM_MOUSEMOVE && shared.hover.look().is_some() {
+        if msg == WM_MOUSEMOVE && trace::on() && shared.hover.look().is_some() {
           trace::needs_none(waited);
         }
         forward(&shared, hwnd, msg, wparam, lparam);
@@ -325,7 +338,7 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
       let taken = pen(shared, hwnd, msg, id);
       // a stroke that began has drawn a frame without the tip already
       show_hover(shared, hwnd);
-      if shared.hover.look().is_some() {
+      if trace::on() && shared.hover.look().is_some() {
         trace::needs_none(waited);
       }
       taken
@@ -639,6 +652,20 @@ fn more_samples(hwnd: HWND) -> bool {
   unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_POINTERUPDATE, WM_POINTERUPDATE, PM_NOREMOVE) }.as_bool()
 }
 
+/// Whether a new pointer contact already waits: ink stays ahead of pan frames. Runs sent messages first; nothing may be
+/// borrowed.
+fn pointer_down_waiting(hwnd: HWND) -> bool {
+  let mut msg = MSG::default();
+  // SAFETY: `msg` outlives the call, which leaves the message in the queue
+  unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_POINTERDOWN, WM_POINTERDOWN, PM_NOREMOVE) }.as_bool()
+}
+
+fn schedule_hover_timer(hwnd: HWND, wait: Duration) {
+  let ms = (wait.as_millis() as u32).saturating_add(1);
+  // SAFETY: `hwnd` is our child window on this thread
+  let _ = unsafe { SetTimer(Some(hwnd), HOVER_TIMER, ms, None) };
+}
+
 /// Sample in page points, sub-pixel from the himetric position where the device reports its rectangles.
 fn sample(p: &POINTER_INFO, client: POINT, view: &View) -> Sample {
   let (mut dev, mut disp) = (RECT::default(), RECT::default());
@@ -674,15 +701,35 @@ fn pen_sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
 /// Shows the page where the finger has moved it, right from the window procedure. The app moves its view with its next
 /// frame, which draws only what this one did not.
 fn render_moved(shared: &Shared, hwnd: HWND) {
-  let since = shared.presented.get().map(|t| t.elapsed());
+  // ink stays first: never draw a pan frame during a stroke
+  if shared.inking.get().is_some() {
+    return;
+  }
   let Some(view) = shared.pen.moved_view() else { return };
-  if !crate::pen::pan_due(frame_time(shared, hwnd), since) {
+  let stale = shared
+    .surface
+    .try_borrow()
+    .is_ok_and(|s| s.as_ref().is_some_and(|s| s.shown != Some(s.full(&view))));
+  if !stale {
+    return;
+  }
+  let since = shared.presented.get().map(|t| t.elapsed());
+  match crate::pen::pan_frame(frame_time(shared, hwnd), since, false) {
+    crate::pen::PanFrame::After(wait) => {
+      schedule_hover_timer(hwnd, wait);
+      return;
+    }
+    crate::pen::PanFrame::Draw => {}
+  }
+  // let a waiting pen contact (or second finger) run ahead of a pan frame; retry shortly if it turned out to be a palm
+  if pointer_down_waiting(hwnd) {
+    schedule_hover_timer(hwnd, Duration::from_millis(u64::from(RETRY_MS)));
     return;
   }
   let Ok(mut s) = shared.surface.try_borrow_mut() else {
     return;
   };
-  // at the edge of the page it stays
+  // at the edge of the page it stays; re-checked after PeekMessageW
   if let Some(s) = s.as_mut()
     && s.shown != Some(s.full(&view))
   {
@@ -732,6 +779,31 @@ fn show_hover(shared: &Shared, hwnd: HWND) {
     }
   });
   settle_pointer(shared);
+  sync_cursor_timer(shared, hwnd);
+}
+
+/// Arms `CURSOR_TIMER` only while the cursor is actively asked for under a hovering pen, never at rest.
+fn sync_cursor_timer(shared: &Shared, hwnd: HWND) {
+  let wait = matches!(shared.pointer.get(), Pointer::Tip(_))
+    .then(|| shared.hover.ask_wait(Instant::now()))
+    .flatten();
+  match wait {
+    Some(wait) => {
+      if !shared.cursor_timer.get() {
+        let ms = (wait.as_millis() as u32).max(1).saturating_add(1);
+        // SAFETY: `hwnd` is our child window on this thread
+        if unsafe { SetTimer(Some(hwnd), CURSOR_TIMER, ms, None) } != 0 {
+          shared.cursor_timer.set(true);
+        }
+      }
+    }
+    None => {
+      if shared.cursor_timer.replace(false) {
+        // SAFETY: as above
+        let _ = unsafe { KillTimer(Some(hwnd), CURSOR_TIMER) };
+      }
+    }
+  }
 }
 
 /// Asks the system whether it shows the tip's cursor under the pen, until it says so or the tip is drawn instead.
@@ -953,6 +1025,7 @@ impl ChildWindowHost {
     self.shared.tickets.borrow_mut().spent();
     drop(self.shared.touchpad.take());
     self.shared.hwnd.set(None);
+    self.shared.cursor_timer.set(false);
     if let Some(hwnd) = self.hwnd.take() {
       self.shared.pointer.set(Pointer::System);
       self.shared.cursor.set(None);
@@ -1172,7 +1245,7 @@ impl Host for ChildWindowHost {
     let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
     let parent = self.shared.parent.get()?;
     self.watch.set(trace::on(), parent);
-    let (stale, size) = {
+    let (urgent, view_stale, size) = {
       let mut s = self.shared.surface.borrow_mut();
       let s = s.as_mut()?;
       let old = [s.config.width, s.config.height];
@@ -1184,9 +1257,35 @@ impl Host for ChildWindowHost {
         s.shown = None;
       }
       let hovered = s.canvas.preview() != self.shared.hover.preview();
-      (hovered || s.shown != Some(s.full(view)), size)
+      let full = s.full(view);
+      let view_stale = s.shown != Some(full);
+      let panned_only = s.shown.is_some_and(|shown| {
+        shown != full
+          && View {
+            origin: full.origin,
+            ..shown
+          } == full
+      });
+      (redraw || hovered || (view_stale && !panned_only), view_stale, size)
     };
-    let took = (redraw || stale).then(|| self.render(view)).flatten();
+    let took = if urgent || view_stale {
+      let direct_pan = !urgent && self.shared.pen.moved_view().is_some();
+      let since = self.shared.presented.get().map(|t| t.elapsed());
+      let ft = self
+        .hwnd
+        .map_or(hover::frame_time(0), |hwnd| frame_time(&self.shared, hwnd));
+      match crate::pen::pan_frame(ft, since, !direct_pan) {
+        crate::pen::PanFrame::Draw => self.render(view),
+        crate::pen::PanFrame::After(wait) => {
+          if let Some(hwnd) = self.hwnd {
+            schedule_hover_timer(hwnd, wait);
+          }
+          None
+        }
+      }
+    } else {
+      None
+    };
     self.place(child_rect(rect, client_size(parent), size));
     let holes = overlays
       .iter()
@@ -1202,6 +1301,9 @@ impl Host for ChildWindowHost {
     self.cut_out(holes);
     // another tool, zoom or window in front, which needs no frame
     settle_pointer(&self.shared);
+    if let Some(hwnd) = self.hwnd {
+      sync_cursor_timer(&self.shared, hwnd);
+    }
     took
   }
 

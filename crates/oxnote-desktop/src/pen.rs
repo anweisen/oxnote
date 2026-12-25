@@ -183,10 +183,41 @@ impl PenInput {
     }
   }
 
+  /// Updates the lasso bounds and active-line flag from `editor`.
+  pub fn sync_lasso<S: oxnote_store::Storage, C: oxnote_store::Storage>(
+    &self,
+    editor: &mut oxnote_editor::Editor<S, C>,
+    active: bool,
+  ) {
+    self.set_lasso(match active.then(|| editor.selection_bounds()) {
+      Some(Ok(selection)) => Lasso::On(selection),
+      _ => Lasso::Off,
+    });
+    self.set_lassoing(editor.lasso_path().is_some());
+  }
+
+  /// Syncs the window procedure's gesture state from `editor` after an edit, before the next paint.
+  pub fn sync_after_edit<S: oxnote_store::Storage, C: oxnote_store::Storage>(
+    &self,
+    editor: &mut oxnote_editor::Editor<S, C>,
+    tool: Option<oxnote_editor::Tool>,
+    routed: bool,
+    snapped: Option<Stroke>,
+  ) {
+    self.set_snapped(snapped);
+    let lasso = routed && crate::hover::taken(Some(&*editor), tool).0.pen == Some(oxnote_editor::Tip::Lasso);
+    self.sync_lasso(editor, lasso);
+  }
+
+  /// Whether a one-finger pan is currently drawn directly from the window procedure.
+  pub fn direct_pan(&self) -> bool {
+    self.direct.get() && !self.zoomed.get()
+  }
+
   /// The view to show now, without waiting for the app; `None` if only the app knows it.
   #[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
   pub fn moved_view(&self) -> Option<View> {
-    self.view.get().filter(|_| self.direct.get() && !self.zoomed.get())
+    self.view.get().filter(|_| self.direct_pan())
   }
 
   pub fn set_lasso(&self, lasso: Lasso) {
@@ -417,11 +448,25 @@ pub fn draws_now(more: bool, since: Option<Duration>) -> bool {
   !more || since.is_none_or(|s| s >= WET_MAX_DELAY)
 }
 
-/// Whether to show a page moved by a finger now: the last frame was `since` ago, the display shows one every `frame`.
-/// Else the next sample does, or the app's frame after the last one. A little early counts: samples come in steps.
+/// What a host does with a pending frame during a one-finger pan.
 #[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
-pub fn pan_due(frame: Duration, since: Option<Duration>) -> bool {
-  since.is_none_or(|s| s >= frame * 9 / 10)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanFrame {
+  Draw,
+  After(Duration),
+}
+
+/// Decides whether to present a pan frame now or defer it; `urgent` is true for edits, tiles, zoom, resize or hover.
+#[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+pub fn pan_frame(frame: Duration, since: Option<Duration>, urgent: bool) -> PanFrame {
+  if urgent {
+    return PanFrame::Draw;
+  }
+  let due = frame * 9 / 10;
+  match since.and_then(|s| due.checked_sub(s)).filter(|w| !w.is_zero()) {
+    Some(wait) => PanFrame::After(wait),
+    None => PanFrame::Draw,
+  }
 }
 
 /// What ends the gesture a new contact takes over from (`route` from [`InputRouter::down`]): a stroke drawn in the
@@ -864,7 +909,8 @@ mod tests {
     let pen = PenInput::default();
     pen.set_tool(true, true, None);
     pen.set_direct(true);
-    // what the app does with the events and then tells
+    pen.set_lasso(Lasso::On(None));
+    // what the app does in drain_pen + apply_delta (without waiting for paint / sync_pen)
     let feed = |ed: &mut Editor<MemoryStorage>| {
       for e in pen.drain() {
         match e {
@@ -876,9 +922,8 @@ mod tests {
           e => panic!("{e:?}"),
         }
         .unwrap();
+        pen.sync_after_edit(ed, Some(Tool::Lasso), true, None);
       }
-      pen.set_lasso(Lasso::On(ed.selection_bounds().unwrap()));
-      pen.set_lassoing(ed.lasso_path().is_some());
     };
     let agree = |ed: &Editor<MemoryStorage>, what: &str| {
       let wet = pen
@@ -932,11 +977,31 @@ mod tests {
     feed(&mut ed);
     assert!(!agree(&ed, "drag") && ed.drag_offset().is_some());
     pen.push(PenEvent::Cancel);
+    feed(&mut ed);
+    // tap outside clears selection without a paint: next press inside the old bounds must draw a direct lasso line
+    down(200.0, 200.0);
+    pen.push(PenEvent::UpAt(600));
+    feed(&mut ed);
+    assert!(ed.selection_bounds().unwrap().is_none());
+    down(51.0, 50.0);
+    assert!(
+      pen.wet().is_some(),
+      "cleared selection allows direct lasso in old bounds"
+    );
+    pen.push(PenEvent::Cancel);
+    feed(&mut ed);
+
     down(200.0, 200.0);
     feed(&mut ed);
     line(&[(210.0, 200.0)]);
     feed(&mut ed);
+    assert!(agree(&ed, "direct line after clear"));
     // begun behind a lift the app had not seen: drawn by the app alone
+    pen.push(PenEvent::Cancel);
+    down(200.0, 200.0);
+    feed(&mut ed);
+    line(&[(210.0, 200.0)]);
+    feed(&mut ed);
     assert!(pen.wet().is_none() && ed.lasso_path().is_some());
     for end in [PenEvent::Cancel, PenEvent::PalmCancel] {
       pen.push(PenEvent::Cancel);
@@ -1084,7 +1149,7 @@ mod tests {
       for i in 0..n {
         now = now.max(i as f64 * every);
         let since = last.map(|l| Duration::from_secs_f64((now - l) / 1000.0));
-        if pan_due(frame, since) {
+        if pan_frame(frame, since, false) == PanFrame::Draw {
           late = late.max(now - i as f64 * every);
           now += cost;
           last = Some(now);
@@ -1095,6 +1160,136 @@ mod tests {
       assert!(frames >= 25, "{frames} frames with a report every {every} ms");
       assert!(late <= cost + 1.0, "{late} ms behind the finger");
     }
+  }
+
+  #[test]
+  fn a_pan_with_interleaved_app_paints_draws_at_most_one_frame_per_refresh() {
+    let frame = Duration::from_micros(16_667);
+    let period = 16.667f64;
+    let min_gap = (frame * 9 / 10).as_secs_f64() * 1000.0 - 0.01;
+    // digitizers of 60, 120, 240 and 1000 Hz; small and large pages; arbitrary GPUI vsync phases
+    for (every, cost) in [(16.6, 1.5), (8.3, 1.5), (4.2, 1.5), (4.2, 12.0), (1.0, 1.5)] {
+      for phase in [0.0, 2.0, 5.0, 8.3, 12.0, 15.0] {
+        let mut now = 0.0f64;
+        let mut last_present: Option<f64> = None;
+        let mut shown = 0usize;
+        let mut current = 0usize;
+        let mut timer: Option<f64> = None;
+        let mut frames = 0usize;
+        let mut gpui_frames = 0usize;
+        let mut min_seen_gap = f64::INFINITY;
+        let n = (1000.0 / every) as usize;
+        let mut next_sample = 1usize;
+        let mut next_paint = phase;
+
+        let present = |now: &mut f64,
+                       last_present: &mut Option<f64>,
+                       shown: &mut usize,
+                       current: usize,
+                       frames: &mut usize,
+                       min_seen_gap: &mut f64| {
+          if let Some(prev) = *last_present {
+            *min_seen_gap = min_seen_gap.min(*now - prev);
+          }
+          *now += cost;
+          *last_present = Some(*now);
+          *shown = current;
+          *frames += 1;
+        };
+
+        loop {
+          let t_sample = (next_sample <= n).then_some(next_sample as f64 * every);
+          let t_paint = (next_paint <= 1050.0).then_some(next_paint);
+          let t_timer = timer;
+          let Some(next) = [t_sample, t_paint, t_timer].into_iter().flatten().reduce(f64::min) else {
+            break;
+          };
+          now = now.max(next);
+          if t_sample == Some(next) {
+            current = next_sample;
+            next_sample += 1;
+            let since = last_present.map(|l| Duration::from_secs_f64((now - l).max(0.0) / 1000.0));
+            if shown != current {
+              match pan_frame(frame, since, false) {
+                PanFrame::Draw => {
+                  timer = None;
+                  present(
+                    &mut now,
+                    &mut last_present,
+                    &mut shown,
+                    current,
+                    &mut frames,
+                    &mut min_seen_gap,
+                  );
+                }
+                PanFrame::After(wait) => {
+                  timer = Some(now + wait.as_secs_f64() * 1000.0 + 1.0);
+                }
+              }
+            }
+          } else if t_timer == Some(next) {
+            timer = None;
+            let since = last_present.map(|l| Duration::from_secs_f64((now - l).max(0.0) / 1000.0));
+            if shown != current {
+              match pan_frame(frame, since, false) {
+                PanFrame::Draw => {
+                  present(
+                    &mut now,
+                    &mut last_present,
+                    &mut shown,
+                    current,
+                    &mut frames,
+                    &mut min_seen_gap,
+                  );
+                }
+                PanFrame::After(wait) => {
+                  timer = Some(now + wait.as_secs_f64() * 1000.0 + 1.0);
+                }
+              }
+            }
+          } else {
+            next_paint += period;
+            let since = last_present.map(|l| Duration::from_secs_f64((now - l).max(0.0) / 1000.0));
+            if shown != current {
+              match pan_frame(frame, since, false) {
+                PanFrame::Draw => {
+                  timer = None;
+                  present(
+                    &mut now,
+                    &mut last_present,
+                    &mut shown,
+                    current,
+                    &mut frames,
+                    &mut min_seen_gap,
+                  );
+                  gpui_frames += 1;
+                }
+                PanFrame::After(wait) => {
+                  timer = Some(now + wait.as_secs_f64() * 1000.0 + 1.0);
+                }
+              }
+            }
+          }
+        }
+        assert!(
+          min_seen_gap >= min_gap,
+          "double present: min gap {min_seen_gap:.2} ms < {min_gap:.2} ms (every={every}, cost={cost}, phase={phase})"
+        );
+        assert!(
+          frames <= 68,
+          "{frames} frames in 1s (every={every}, cost={cost}, phase={phase}, gpui={gpui_frames})"
+        );
+        assert_eq!(
+          shown, n,
+          "last sample must be shown (every={every}, cost={cost}, phase={phase})"
+        );
+      }
+    }
+    assert_eq!(
+      pan_frame(frame, Some(Duration::ZERO), true),
+      PanFrame::Draw,
+      "urgent redraws never wait"
+    );
   }
 
   #[test]

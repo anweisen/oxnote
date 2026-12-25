@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
   CallWindowProcW, DefWindowProcW, FindWindowExW, GWLP_WNDPROC, GetWindowLongPtrW, GetWindowThreadProcessId,
-  HWND_MESSAGE, SetWindowLongPtrW, WNDPROC,
+  HWND_MESSAGE, SetWindowLongPtrW, WM_NCDESTROY, WNDPROC,
 };
 use windows::core::{PCWSTR, w};
 
@@ -34,6 +34,9 @@ unsafe extern "system" fn watch(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
     CallWindowProcW(own, hwnd, msg, wparam, lparam)
   };
   trace::handled(name, msg, since);
+  if msg == WM_NCDESTROY {
+    WATCHED.with_borrow_mut(|w| w.retain(|e| e.0 != hwnd));
+  }
   result
 }
 
@@ -73,13 +76,16 @@ impl Watch {
     }
     self.on = true;
     add(main, "gpui");
-    let mut last = None;
-    // SAFETY: only asks; the class name is a constant
-    while let Ok(hwnd) = unsafe { FindWindowExW(Some(HWND_MESSAGE), last, APP_WINDOW, None) } {
-      if unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() } {
-        add(hwnd, "app");
+    // GPUI creates `Zed::PlatformWindow` as a hidden top-level window; check message-only as well in case that changes
+    for parent in [None, Some(HWND_MESSAGE)] {
+      let mut last = None;
+      // SAFETY: only asks; the class name is a constant
+      while let Ok(hwnd) = unsafe { FindWindowExW(parent, last, APP_WINDOW, None) } {
+        if unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() } {
+          add(hwnd, "app");
+        }
+        last = Some(hwnd);
       }
-      last = Some(hwnd);
     }
   }
 

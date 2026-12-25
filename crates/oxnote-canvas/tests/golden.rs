@@ -4555,10 +4555,11 @@ fn the_cursor_picture_of_a_tip_is_the_drawn_tip() {
         true => std::array::from_fn(|c| f32::from(picture[((y * side + x) * 4) as usize + c])),
         false => [0.0; 4],
       };
+      let alpha = a / 255.0;
       let shown = [
-        r + 120.0 * (1.0 - a / 255.0),
-        g + 180.0 * (1.0 - a / 255.0),
-        b + 90.0 * (1.0 - a / 255.0),
+        r * alpha + 120.0 * (1.0 - alpha),
+        g * alpha + 180.0 * (1.0 - alpha),
+        b * alpha + 90.0 * (1.0 - alpha),
       ];
       for (c, want) in shown.into_iter().enumerate() {
         assert!(

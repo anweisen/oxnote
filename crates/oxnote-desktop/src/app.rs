@@ -1230,10 +1230,7 @@ impl Viewer {
     };
     self.dragging = drag.is_some();
     let mut wet = wet_strokes(&mut doc.editor);
-    if let Some(pen) = self.host.pen_input() {
-      pen.set_snapped(doc.editor.snapped().then(|| wet[0].clone()));
-      pen.set_lassoing(doc.editor.lasso_path().is_some());
-    }
+    let snapped = doc.editor.snapped().then(|| wet[0].clone());
     let caret = doc.editor.text_caret();
     let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
     for (block, origin, stroke) in delta.added_strokes {
@@ -1263,6 +1260,10 @@ impl Viewer {
     });
     if let Some(bounds) = page_bounds {
       self.set_page_bounds(bounds);
+    }
+    if let (Some(doc), Some(pen)) = (&mut self.doc, self.host.pen_input()) {
+      let routed = !self.space && !self.blank && self.tool != Some(Tool::Text);
+      pen.sync_after_edit(&mut doc.editor, self.tool, routed, snapped);
     }
     // one that was asked for and is not shown yet
     if self.requested > self.prepared || self.ready.is_some() {
@@ -1690,8 +1691,12 @@ impl Viewer {
   fn drain_pen(&mut self, cx: &mut Context<Self>) {
     let Some(pen) = self.host.pen_input() else { return };
     let mut moved = false;
+    let mut direct_pan = pen.direct_pan();
     for e in pen.drain() {
-      moved |= matches!(e, PenEvent::View { .. });
+      if let PenEvent::View { factor, .. } = e {
+        moved = true;
+        direct_pan &= factor == 1.0;
+      }
       if e == PenEvent::PenSeen {
         self.save_touch();
         cx.notify();
@@ -1700,7 +1705,11 @@ impl Viewer {
       self.pen_event(e, cx);
     }
     if moved {
-      self.view_moved();
+      if !direct_pan {
+        self.view_moved();
+      } else if !self.host.shows(&self.view) {
+        self.mark_input("pan");
+      }
     }
   }
 
@@ -1823,16 +1832,14 @@ impl Viewer {
     self.host.hover().set_tips(tips);
     if let Some(pen) = self.host.pen_input() {
       pen.set_tool(routed, self.tool.is_some(), wet);
-      let editor = self
-        .doc
-        .as_mut()
-        .filter(|_| tips.pen == Some(Tip::Lasso))
-        .map(|d| &mut d.editor);
-      pen.set_lasso(match editor.map(|e| e.selection_bounds()) {
-        Some(Ok(selection)) => Lasso::On(selection),
-        _ => Lasso::Off,
-      });
-      pen.set_lassoing(self.doc.as_ref().is_some_and(|d| d.editor.lasso_path().is_some()));
+      let lasso = tips.pen == Some(Tip::Lasso);
+      match self.doc.as_mut() {
+        Some(doc) => pen.sync_lasso(&mut doc.editor, lasso),
+        None => {
+          pen.set_lasso(Lasso::Off);
+          pen.set_lassoing(false);
+        }
+      }
     }
   }
 

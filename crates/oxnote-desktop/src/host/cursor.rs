@@ -62,9 +62,17 @@ pub fn make(look: &TipLook) -> Option<HCURSOR> {
   unsafe {
     let mut bits = std::ptr::null_mut();
     let color = CreateDIBSection(None, &raw const info, DIB_RGB_COLORS, &raw mut bits, None, 0).ok()?;
+    if bits.is_null() {
+      let _ = DeleteObject(color.into());
+      return None;
+    }
     std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
     let mask = CreateBitmap(side, side, 1, 1, Some(mask.as_ptr().cast()));
-    let was = scaling.map(|set| set(CURSOR_CREATION_SCALING_NONE));
+    if mask.is_invalid() {
+      let _ = DeleteObject(color.into());
+      return None;
+    }
+    let was = scaling.map(|set| set(CURSOR_CREATION_SCALING_NONE)).filter(|&w| w != 0);
     let cursor = CreateIconIndirect(&ICONINFO {
       fIcon: false.into(),
       xHotspot: look.hotspot(),

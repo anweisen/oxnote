@@ -124,7 +124,11 @@ struct Line {
 }
 
 fn ms(d: Duration) -> f32 {
-  (d.as_secs_f64() * 1e6).round() as f32 / 1000.0
+  round_ms(d.as_secs_f64() * 1000.0)
+}
+
+fn round_ms(ms: f64) -> f32 {
+  (ms * 1000.0).round() as f32 / 1000.0
 }
 
 pub fn on() -> bool {
@@ -282,7 +286,7 @@ fn message_name(msg: u32) -> Cow<'static, str> {
     0x0247 => "pointer up",
     0x02a3 => "mouse leave",
     0x02e0 => "scale",
-    0x0400.. => return Cow::Owned(format!("own {}", msg - 0x0400)),
+    0x0400..0x8000 => return Cow::Owned(format!("own {}", msg - 0x0400)),
     _ => return Cow::Owned(format!("{msg:#06x}")),
   })
 }
@@ -324,8 +328,8 @@ pub fn frame(gpu: impl FnOnce() -> serde_json::Value, f: &Frame, view: &View, st
       messages: messages.count,
       handler: messages.longest.map(|l| format!("{}: {}", l.1, message_name(l.2))),
       handler_ms: messages.longest.map(|l| ms(l.0)),
-      vsync_ms: refresh.map(|r| r.0 as f32),
-      refresh_ms: refresh.map(|r| r.1 as f32),
+      vsync_ms: refresh.map(|r| round_ms(r.0)),
+      refresh_ms: refresh.map(|r| round_ms(r.1)),
       active: ACTIVE.get(),
       refused: std::mem::take(&mut t.refused),
       owed_ms: ms(f.owed),
@@ -415,6 +419,11 @@ mod tests {
     assert!(lines[2]["messages"] == 0 && lines[2]["handler"].is_null() && lines[2]["handler_ms"].is_null());
     assert!(lines[0].get("vsync_ms").is_some() && lines[0].get("refresh_ms").is_some());
     assert_eq!(message_name(0x0402), "own 2");
+    assert_eq!(message_name(0x7fff), "own 31743");
+    assert_eq!(message_name(0x8000), "0x8000");
+    assert_eq!(message_name(0xc012), "0xc012");
+    assert_eq!(round_ms(16.666_666), 16.667);
+    assert_eq!(round_ms(-5.123_6), -5.124);
   }
 
   #[test]

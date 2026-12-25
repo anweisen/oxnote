@@ -107,6 +107,17 @@ impl Hover {
     !self.by_mouse() && self.look().is_some() && self.way.get().asks()
   }
 
+  /// How long to wait before asking the system again for a stationary hovering pen; `None` at rest or once settled.
+  pub fn ask_wait(&self, now: Instant) -> Option<Duration> {
+    self.asks().then(|| self.way.get().ask_wait(now)).flatten()
+  }
+
+  fn stop_pen_watch(&self) {
+    let mut way = self.way.get();
+    way.pen_stopped();
+    self.way.set(way);
+  }
+
   pub fn answer(&self, shows: bool, now: Instant) -> Option<bool> {
     let mut way = self.way.get();
     let settled = way.answer(shows, now);
@@ -125,6 +136,9 @@ impl Hover {
   /// A pointer hovers at these canvas pixels; `None` when it touched, left or is over something else.
   pub fn point(&self, at: Option<(PointerKind, (f32, f32))>) {
     self.at.set(at);
+    if at.is_none() {
+      self.stop_pen_watch();
+    }
   }
 
   /// The window procedure saw a pen hover at these canvas pixels; `None` when it touched or left.
@@ -132,6 +146,9 @@ impl Hover {
     self.at.set(at);
     self.pen_at.set(Some(now));
     self.moved.set(Some(now));
+    if at.is_none() {
+      self.stop_pen_watch();
+    }
   }
 
   /// A finger touched: the mouse, which does not move with it, no longer shows where something is drawn. A pen in
@@ -187,6 +204,9 @@ impl Hover {
 
   pub fn set_active(&self, active: bool) {
     self.inactive.set(!active);
+    if !active {
+      self.stop_pen_watch();
+    }
   }
 
   pub fn set_unpaced(&self) {
@@ -636,6 +656,36 @@ mod tests {
     assert!(!hover.asks());
     hover.mouse(None, now);
     assert_eq!(shown(&hover), (false, false));
+  }
+
+  #[test]
+  fn stroke_time_does_not_count_toward_cursor_fallback() {
+    let ms = Duration::from_millis;
+    let (hover, t) = pen_and_mouse();
+    hover.set_way(Way::parse(None));
+    hover.set_view(View::new((800, 600), 1.0));
+    assert!(hover.asks() && hover.look().is_some());
+    // briefly suppressed after a finger pan, then the pen touches down to write a long stroke
+    assert_eq!(hover.answer(false, t), None);
+    hover.pen(None, t + ms(10));
+    hover.pen(Some((PointerKind::Pen, (50.0, 50.0))), t + ms(1010));
+    assert_eq!(
+      hover.answer(false, t + ms(1015)),
+      None,
+      "stroke time does not trip the 100 ms hover timeout"
+    );
+    assert!(hover.look().is_some());
+    assert_eq!(hover.answer(false, t + ms(1114)), None);
+    assert_eq!(hover.answer(false, t + ms(1115)), Some(false));
+    assert!(hover.look().is_none());
+    assert_eq!(hover.ask_wait(t + ms(1115)), None, "no timer after fallback");
+    hover.pen_left();
+    hover.pen(Some((PointerKind::Pen, (50.0, 50.0))), t + ms(2000));
+    assert!(hover.ask_wait(t + ms(2000)).is_some());
+    hover.pen(None, t + ms(2010));
+    assert_eq!(hover.ask_wait(t + ms(2010)), None, "no timer while pen is down");
+    hover.mouse(Some((50.0, 50.0)), t + ms(2020));
+    assert_eq!(hover.ask_wait(t + ms(2020)), None, "no timer for mouse");
   }
 
   #[test]

@@ -67,22 +67,46 @@ impl Way {
     }
   }
 
+  /// The pen is no longer hovering (touched down, cancelled, or window inactive): stop counting missing time.
+  pub fn pen_stopped(&mut self) {
+    if let Self::Cursor(w) = self {
+      w.missing = None;
+    }
+  }
+
   /// Whether to ask the system about the cursor under a pen.
   pub fn asks(&self) -> bool {
     matches!(self, Self::Cursor(w) if !w.drawn && !w.confirmed)
   }
 
+  /// How long to wait before asking the system again if no pointer move comes; `None` once settled or off.
+  pub fn ask_wait(&self, now: Instant) -> Option<Duration> {
+    let Self::Cursor(w) = self else { return None };
+    if w.drawn || w.confirmed {
+      return None;
+    }
+    Some(match w.missing {
+      Some(since) => REFUSED.saturating_sub(now.duration_since(since)),
+      None => Duration::from_millis(25),
+    })
+  }
+
   /// The system says whether it `shows` the cursor under the pen; the answer that settles it, if this one does.
   pub fn answer(&mut self, shows: bool, now: Instant) -> Option<bool> {
     let Self::Cursor(w) = self else { return None };
+    if w.confirmed || w.drawn {
+      return None;
+    }
     if shows {
       w.confirmed = true;
+      w.missing = None;
       return Some(true);
     }
     if now.duration_since(*w.missing.get_or_insert(now)) < REFUSED {
       return None;
     }
     w.drawn = true;
+    w.missing = None;
     w.failed += 1;
     Some(false)
   }
@@ -198,6 +222,29 @@ mod tests {
     assert!(forced.cursor(true));
     let drawn = Way::parse(Some("drawn"));
     assert!(!drawn.cursor(true) && !drawn.cursor(false) && !drawn.asks());
+    assert_eq!(forced.ask_wait(t), None);
+    assert_eq!(drawn.ask_wait(t), None);
+  }
+
+  #[test]
+  fn pen_contact_clears_missing_time_and_ask_wait_stops_once_settled() {
+    let ms = Duration::from_millis;
+    let t = Instant::now();
+    let mut way = Way::parse(None);
+    assert_eq!(way.ask_wait(t), Some(ms(25)));
+    assert_eq!(way.answer(false, t), None);
+    assert_eq!(way.ask_wait(t + ms(40)), Some(ms(60)));
+    // pen touches down and writes for 1 s: missing timer resets
+    way.pen_stopped();
+    assert_eq!(way.ask_wait(t + ms(1010)), Some(ms(25)));
+    assert_eq!(way.answer(false, t + ms(1010)), None);
+    assert_eq!(way.answer(false, t + ms(1109)), None);
+    assert_eq!(way.ask_wait(t + ms(1109)), Some(ms(1)));
+    assert_eq!(way.answer(false, t + ms(1110)), Some(false));
+    assert_eq!(way.ask_wait(t + ms(1110)), None, "no timer after falling back");
+    way.pen_left();
+    assert_eq!(way.answer(true, t + ms(2000)), Some(true));
+    assert_eq!(way.ask_wait(t + ms(2000)), None, "no timer after confirmed");
   }
 
   #[test]

@@ -43,7 +43,7 @@ impl TipLook {
     2 * self.hotspot()
   }
 
-  /// Rows from the top, premultiplied BGRA: what `shaders/preview.wgsl` draws.
+  /// Rows from the top, straight (unpremultiplied) BGRA, as Windows `CreateIconIndirect` expects.
   pub fn bgra(&self) -> Vec<u8> {
     let (side, hot) = (self.side() as usize, self.hotspot() as usize);
     let mut out = vec![0; side * side * 4];
@@ -99,7 +99,12 @@ impl TipLook {
         *to += c * a * share;
       }
     }
-    px.map(|c| (c * 255.0).round() as u8)
+    let a = (px[3] * 255.0).round() as u8;
+    if a == 0 {
+      return [0; 4];
+    }
+    let straight = |c: f32| ((c / px[3]).clamp(0.0, 1.0) * 255.0).round() as u8;
+    [straight(px[0]), straight(px[1]), straight(px[2]), a]
   }
 }
 
@@ -152,5 +157,20 @@ mod tests {
     assert_eq!(side(1.0, 1.0), Some(30));
     assert!(side(4.0, 1.0).is_some_and(|s| s <= MAX_SIDE));
     assert_eq!((side(6.0, 1.0), side(3.0, 2.0)), (None, None));
+  }
+
+  #[test]
+  fn translucent_highlighter_uses_straight_alpha() {
+    let tip = Tip::Ink {
+      tool: InkTool::Highlighter,
+      color: Color::rgb(255, 235, 0),
+      width: 11.25,
+    };
+    let look = TipLook::new(tip, &view(1.0, 2.0)).unwrap();
+    let (side, hot, picture) = (look.side() as usize, look.hotspot() as usize, look.bgra());
+    let center = &picture[(hot * side + hot) * 4..][..4];
+    // Windows CreateIconIndirect expects straight BGRA; premultiplied would darken (255, 235, 0) to ~(115, 106, 0)
+    assert_eq!(&center[..3], &[0, 235, 255], "straight BGRA: {center:?}");
+    assert!((100..=130).contains(&center[3]), "translucent alpha: {center:?}");
   }
 }
