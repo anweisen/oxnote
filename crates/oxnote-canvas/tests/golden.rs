@@ -7255,6 +7255,66 @@ fn a_stroke_brought_back_lies_where_it_was() {
   assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A stroke that was erased comes back unchanged, but above one that the page draws above it (its place was changed
+/// meanwhile, here or elsewhere): the page draws it where it was, so a new one is asked for.
+#[test]
+fn a_stroke_brought_back_above_another_asks_for_a_new_page() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let (nb, store) = (Notebook::new("t"), MemoryAssetStore::new());
+  let draw = |tool, color, a: Point, b: Point| stroke(tool, color, 16.0, line(a, b, 12, 0.0));
+  let (left, right) = (Point::new(20.0, 100.0), Point::new(300.0, 100.0));
+  let red = draw(InkTool::Pen, Color::rgb(220, 0, 0), left, right);
+  let yellow = draw(InkTool::Highlighter, Color::rgb(250, 240, 0), left, right);
+  let (top, bottom) = (Point::new(160.0, 20.0), Point::new(160.0, 180.0));
+  let blue = draw(InkTool::Pen, Color::rgb(0, 0, 220), top, bottom);
+  let aside = draw(
+    InkTool::Pen,
+    Color::BLACK,
+    Point::new(340.0, 20.0),
+    Point::new(340.0, 180.0),
+  );
+  let block = |strokes: &[&Stroke]| {
+    let strokes = strokes.iter().map(|s| (*s).clone()).collect();
+    Block::new(Point::new(5.0, 5.0), BlockContent::Ink(InkContent { strokes }))
+  };
+  let start = page(vec![block(&[&red, &yellow, &blue])]);
+  let id = start.blocks[0].id;
+  let with = |strokes: &[&Stroke]| {
+    let mut p = start.clone();
+    p.blocks[0].content = block(strokes).content;
+    p
+  };
+  for threshold in [1, usize::MAX] {
+    for added in [false, true] {
+      let mut canvas = async_canvas(&gpu);
+      canvas.set_ink_tile_threshold(threshold);
+      canvas.set_page(d, q, &start, &nb, &store);
+      let mut order = vec![&red, &yellow, &blue];
+      if added {
+        order.push(&aside);
+        tell_added(&gpu, &mut canvas, &with(&order), id, std::slice::from_ref(&aside));
+      }
+      canvas.remove_strokes(d, q, &[(id, red.id)]);
+      tell_added(&gpu, &mut canvas, &with(&order), id, std::slice::from_ref(&red));
+      assert!(!canvas.calm_request(), "{threshold}, {added}: it is where it was");
+
+      canvas.remove_strokes(d, q, &[(id, red.id)]);
+      // right above the highlighter, that above the blue one
+      order.retain(|s| s.id != red.id && s.id != yellow.id);
+      order.splice(1..1, [&yellow, &red]);
+      let now = with(&order);
+      tell_added(&gpu, &mut canvas, &now, id, std::slice::from_ref(&red));
+      assert!(
+        canvas.take_calm_request(),
+        "{threshold}, {added}: red belongs above blue"
+      );
+      canvas.set_page(d, q, &now, &nb, &store);
+      assert_looks_new(&gpu, &mut canvas, &now, &nb, &store);
+    }
+  }
+}
+
 /// Many strokes that come back all over a layer would take many draws in each frame: they are on top until the page
 /// asked for once is there.
 #[test]

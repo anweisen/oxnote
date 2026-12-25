@@ -110,7 +110,7 @@ impl Canvas {
     if self.added.is_empty() || new.is_empty() || self.places_asked {
       return false;
     }
-    if let Some(moved) = self.place_simply(new, below) {
+    if let Some(moved) = self.place_simply(new, slots, below) {
       return moved;
     }
     let Some(scene) = &self.scene else { return false };
@@ -295,19 +295,52 @@ impl Canvas {
     self.places_asked = true;
   }
 
+  /// Asks for a new page if one of `restored`, which the page draws where they were, now belongs above ink that it draws
+  /// above them.
+  pub(crate) fn check_restored(&mut self, restored: &[Key], slots: &FastMap<Key, usize>, below: &StrokeBelow<'_>) {
+    let Some(scene) = &self.scene else { return };
+    let mut steps = 0;
+    let moved_up = restored.iter().any(|key| {
+      let Some(shapes) = scene.strokes.get(key).filter(|s| !s.highlighter) else {
+        return false;
+      };
+      let mut at = *key;
+      while let Some(Some(down)) = below(at.0, at.1) {
+        at.1 = down;
+        let (highlighter, end) = match (slots.get(&at), scene.strokes.get(&at)) {
+          (Some(i), _) => (self.added[*i].highlighter, self.added[*i].at),
+          (None, Some(s)) => (s.highlighter, Some(InkAt::above(s))),
+          (None, None) => return false,
+        };
+        if !highlighter {
+          return end.is_none_or(|end| InkAt::below(shapes).key() < end.key());
+        }
+        steps += 1;
+        if steps > MOST_STEPS {
+          return false;
+        }
+      }
+      false
+    });
+    if moved_up {
+      self.ask_for_page();
+    }
+  }
+
   /// [`Self::place_strokes`] without looking at each added stroke, for the common steps: strokes of the page come back
   /// below all added ones, or one stroke is added to a block that has all the others. `None` if it is neither.
-  fn place_simply(&mut self, new: &[Key], below: &StrokeBelow<'_>) -> Option<bool> {
+  fn place_simply(&mut self, new: &[Key], slots: &FastMap<Key, usize>, below: &StrokeBelow<'_>) -> Option<bool> {
     let scene = self.scene.as_ref()?;
     let (last, before) = self.added.split_last()?;
     if last.at.is_some() {
       let ink = self.added.iter().filter(|a| !a.highlighter);
       let lowest = ink.map(|a| a.at.map_or((0, 0), InkAt::key)).min();
       let clear = |s: &StrokeShapes| s.highlighter || lowest.is_none_or(|l| InkAt::above(s).key() <= l);
-      return new
-        .iter()
-        .all(|k| scene.strokes.get(k).is_some_and(clear))
-        .then_some(false);
+      if !new.iter().all(|k| scene.strokes.get(k).is_some_and(clear)) {
+        return None;
+      }
+      self.check_restored(new, slots, below);
+      return Some(false);
     }
     let [key] = new else { return None };
     if last.key != *key || before.iter().any(|a| a.key.0 != key.0 || a.at.is_none()) {

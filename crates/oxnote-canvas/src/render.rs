@@ -5,7 +5,7 @@ use glyphon::{Cache, ColorMode, Resolution, SwashCache, TextArea, TextAtlas, Tex
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use oxnote_core::{ContentHash, Point, Rect};
+use oxnote_core::{ContentHash, Point, Rect, Stroke};
 use wgpu::util::DeviceExt;
 
 use crate::background::{self, LineRect};
@@ -20,7 +20,7 @@ use crate::parts::{FLAT_WASTE, Followup};
 use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::places::{Insert, Places};
 use crate::preview::{Mark, Preview};
-use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeShapes, visible_runs};
+use crate::scene::{Cmd, PlaceholderBox, Run, Scene, StrokeLevels, StrokeShapes, visible_runs};
 use crate::shape::Shape;
 use crate::stage::{Pixels, Spare, StagedTile, write_rows};
 use crate::view::View;
@@ -482,6 +482,21 @@ impl PageGpu {
       Some(t) => self.tiles.get_mut(t).map(|g| &mut g.shapes),
       None if highlighter => self.highlighter.as_mut().filter(|_| level == 0),
       None => self.levels[level].shapes.as_mut(),
+    }
+  }
+
+  fn put_back(&mut self, queue: &wgpu::Queue, r: &StrokeShapes, levels: &[Vec<Shape>; LEVELS]) {
+    for (level, shapes) in levels.iter().enumerate() {
+      let range = &r.ranges[level];
+      let tile = if level == 0 && !r.highlighter { r.tile } else { None };
+      if range.is_empty() || shapes.len() != range.len() {
+        continue;
+      }
+      if let Some(buffer) = self.buffer(r.highlighter, level, tile)
+        && range.end <= buffer.len()
+      {
+        buffer.write(queue, range.start, shapes);
+      }
     }
   }
 }
@@ -1681,26 +1696,34 @@ impl Renderer {
   /// Writes strokes hidden by [`Self::hide`] back: each with its instances per level, expanded again as
   /// `Scene::build` did. A full-detail tile not uploaded now expands without them hidden when it is.
   pub fn restore(&mut self, queue: &wgpu::Queue, strokes: &[(StrokeShapes, [Vec<Shape>; LEVELS])]) {
-    if strokes.is_empty() {
+    if let Some(page) = self.page_to_restore(strokes.iter().map(|(r, _)| r)) {
+      strokes.iter().for_each(|(r, levels)| page.put_back(queue, r, levels));
+    }
+  }
+
+  /// [`Self::restore`], expanding each stroke, moved by its offset, when it is written.
+  pub fn restore_strokes(
+    &mut self,
+    queue: &wgpu::Queue,
+    strokes: &[(&StrokeShapes, Point, &Stroke)],
+    levels: &mut StrokeLevels,
+  ) {
+    let Some(page) = self.page_to_restore(strokes.iter().map(|(r, ..)| *r)) else {
       return;
+    };
+    for (r, offset, stroke) in strokes {
+      levels.expand(stroke, *offset, true);
+      page.put_back(queue, r, &levels.out);
+    }
+  }
+
+  fn page_to_restore<'a>(&mut self, strokes: impl ExactSizeIterator<Item = &'a StrokeShapes>) -> Option<&mut PageGpu> {
+    if strokes.len() == 0 {
+      return None;
     }
     self.invalidate("edit");
-    self.restart_filling(strokes.iter().map(|(r, _)| r));
-    let Some(page) = &mut self.page else { return };
-    for (r, levels) in strokes {
-      for (level, shapes) in levels.iter().enumerate() {
-        let range = &r.ranges[level];
-        let tile = if level == 0 && !r.highlighter { r.tile } else { None };
-        if range.is_empty() || shapes.len() != range.len() {
-          continue;
-        }
-        if let Some(buffer) = page.buffer(r.highlighter, level, tile)
-          && range.end <= buffer.len()
-        {
-          buffer.write(queue, range.start, shapes);
-        }
-      }
-    }
+    self.restart_filling(strokes);
+    self.page.as_mut()
   }
 
   /// A tile half written holds `strokes` as they were: it starts over.

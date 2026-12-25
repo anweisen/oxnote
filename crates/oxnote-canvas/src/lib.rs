@@ -643,24 +643,27 @@ impl Canvas {
     self.renderer.hide(queue, &hidden, None);
     let mut placed = false;
     if let Some(below) = below
-      && !self.added.is_empty()
       && !self.places_asked
     {
       new.extend(restored.iter().map(|r| r.0));
-      // told of and gone again
-      new.retain(|k| index.contains_key(k) || scene.strokes.contains_key(k));
-      placed = !new.is_empty();
-      upload |= self.place_strokes(&new, &index, below);
+      if self.added.is_empty() {
+        self.check_restored(&new, &index, below);
+      } else {
+        // told of and gone again
+        new.retain(|k| index.contains_key(k) || scene.strokes.contains_key(k));
+        placed = !new.is_empty();
+        upload |= self.place_strokes(&new, &index, below);
+      }
     }
     let Some(scene) = &self.scene else { return };
     let mut levels = StrokeLevels::default();
     levels.motion_tolerance = scene.motion_tolerance;
-    let restored = restored.into_iter().filter_map(|(key, origin, stroke)| {
-      let shapes = scene.strokes.get(&key)?.clone();
-      levels.expand(stroke, origin, true);
-      Some((shapes, levels.out.clone()))
-    });
-    self.renderer.restore(queue, &restored.collect::<Vec<_>>());
+    let restored = restored
+      .into_iter()
+      .filter_map(|(key, origin, stroke)| Some((scene.strokes.get(&key)?, origin, stroke)));
+    self
+      .renderer
+      .restore_strokes(queue, &restored.collect::<Vec<_>>(), &mut levels);
     if upload {
       self.upload_added(device, queue, None);
     } else if placed && self.added.iter().any(|a| a.at.is_some()) {

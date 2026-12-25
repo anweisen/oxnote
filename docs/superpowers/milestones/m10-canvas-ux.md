@@ -456,6 +456,12 @@ after 100 ms without a frame and with no pointer down, with the timer that makes
 for by anything else, or another page, takes its place. Highlighter ink has no order
 among itself, only what hides it counts. Strokes of other devices were right already: they come with a new page.
 
+2026-12-25: a stroke that comes back unchanged, but above ink that the page draws above it, asks for a new page (it was
+drawn at its old place for good); one that belongs lower than before is still not noticed. Looking costs 2.2 ms for
+10,000 strokes at once; writing them back without copies saves more (67.6 to 62.6 ms in all, 250 strokes 1.66 to
+1.53 ms, llvmpipe). Test: `a_stroke_brought_back_above_another_asks_for_a_new_page`. The desktop's page for a pause has
+one state instead of two flags, so dropping it leaves nothing behind that holds up the next one.
+
 Verify: `a_stroke_brought_back_lies_where_it_was` (42 cases differ on the old code),
 `strokes_brought_back_at_many_places_ask_for_a_new_page`, `a_page_prepared_after_random_edits_looks_new` (now also right
 after strokes change), `tells_what_a_stroke_lies_on`, `a_stroke_between_tiles_costs_two_draws`, and
