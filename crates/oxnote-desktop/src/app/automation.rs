@@ -521,7 +521,12 @@ impl Viewer {
     let mut mouse_view = None;
     let name = match route {
       Route::Ignore => "ignored",
-      Route::Gesture => "gesture",
+      Route::Gesture => {
+        if phase == Phase::Down {
+          events.push(PenEvent::Contact);
+        }
+        "gesture"
+      }
       Route::Release => {
         // a cancelled gesture never flings
         if phase == Phase::Up {
@@ -529,7 +534,12 @@ impl Viewer {
         }
         "gesture"
       }
-      Route::Pan => "pan",
+      Route::Pan => {
+        if phase == Phase::Down {
+          events.push(PenEvent::Contact);
+        }
+        "pan"
+      }
       Route::View { dx, dy, factor, at } => {
         if kind == WireKind::Touch {
           events.push(PenEvent::View {

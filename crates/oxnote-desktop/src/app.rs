@@ -1776,6 +1776,10 @@ impl Viewer {
         at,
         t_ms,
       } => {
+        if self.settings_open {
+          self.dismiss_settings();
+          self.redraw = true;
+        }
         self.view_input(dx, dy, factor, at, Some(t_ms));
         if self.host.pen_input().is_none() {
           self.view_moved();
@@ -1790,6 +1794,10 @@ impl Viewer {
         cx.notify();
       }
       PenEvent::Contact => {
+        if self.settings_open {
+          self.dismiss_settings();
+          self.redraw = true;
+        }
         self.nav.stop();
         cx.notify();
       }
@@ -2113,7 +2121,18 @@ impl Viewer {
     self.settings_items.borrow_mut().clear();
   }
 
+  fn editing_text(&self) -> bool {
+    self
+      .doc
+      .as_ref()
+      .is_some_and(|d| d.editor.text_caret().is_some() && !self.commands.closes_text_box())
+  }
+
   fn open_settings(&mut self, from_button: bool, window: &mut Window, cx: &mut Context<Self>) {
+    if self.editing_text() {
+      self.flush_commands(Some(window), None, cx);
+      self.edit(cx, |e| e.text_blur());
+    }
     self.sync_open = false;
     self.settings_open = true;
     self.settings_return_focus = Some(if from_button {
@@ -2128,10 +2147,13 @@ impl Viewer {
 
   fn close_settings(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
     let target = self.settings_return_focus.take();
+    let had_option_focus = self.focused_pressure_index(window).is_some();
     self.dismiss_settings();
     if restore_focus {
       let back = target.unwrap_or_else(|| self.settings_button_focus.clone());
       window.focus(&back, cx);
+    } else if had_option_focus {
+      window.focus(&self.focus, cx);
     }
     self.redraw = true;
     cx.notify();
@@ -2222,10 +2244,16 @@ impl Viewer {
     }
     let panel_bounds = self.settings_panel.clone();
     let item_bounds = self.settings_items.clone();
+    let win_w = f32::from(window.viewport_size().width);
+    let panel_w = if win_w > 0.0 && win_w < 600.0 {
+      (win_w - 280.0).clamp(200.0, 320.0)
+    } else {
+      320.0
+    };
     div()
       .id("settings-panel")
       .relative()
-      .w(px(320.0))
+      .w(px(panel_w))
       .flex_none()
       .h_full()
       .overflow_y_scroll()
@@ -2937,6 +2965,10 @@ impl Render for Viewer {
   fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     trace::gpui_begins();
     self.host.hover().begins(Some(Instant::now()));
+    // Non-window close paths (PenEvent::Down/Contact/View, toggle_sync, show_paused) unmount the panel: recover focus.
+    if !self.settings_open && self.focused_pressure_index(window).is_some() {
+      window.focus(&self.focus, cx);
+    }
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
     let rows = self.doc.as_ref().map_or(0, |d| d.rows.len());
@@ -2997,20 +3029,45 @@ impl Render for Viewer {
           }
           if let Some(i) = this.focused_pressure_index(window) {
             let n = PRESSURE_OPTIONS.len();
-            let next = match (k.key.as_str(), ctrl) {
-              ("down" | "right", false) => Some((i + 1) % n),
-              ("up" | "left", false) => Some((i + n - 1) % n),
-              ("home", false) => Some(0),
-              ("end", false) => Some(n - 1),
-              ("enter" | "space", false) => Some(i),
-              _ => None,
-            };
-            if let Some(next) = next {
-              this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
-              window.focus(&this.settings_option_focus[next], cx);
-              return;
+            match (k.key.as_str(), ctrl) {
+              ("down" | "right", false) => {
+                let next = (i + 1) % n;
+                this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
+                window.focus(&this.settings_option_focus[next], cx);
+              }
+              ("up" | "left", false) => {
+                let next = (i + n - 1) % n;
+                this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
+                window.focus(&this.settings_option_focus[next], cx);
+              }
+              ("home", false) => {
+                this.set_pressure_response(PRESSURE_OPTIONS[0].response, cx);
+                window.focus(&this.settings_option_focus[0], cx);
+              }
+              ("end", false) => {
+                this.set_pressure_response(PRESSURE_OPTIONS[n - 1].response, cx);
+                window.focus(&this.settings_option_focus[n - 1], cx);
+              }
+              ("enter" | "space", false) => {
+                this.set_pressure_response(PRESSURE_OPTIONS[i].response, cx);
+              }
+              ("tab", false) => {
+                if k.modifiers.shift {
+                  window.focus_prev(cx);
+                } else {
+                  window.focus_next(cx);
+                }
+                cx.notify();
+              }
+              (",", true) if !repeat => this.close_settings(true, window, cx),
+              _ => {}
             }
+            // Do not leak unhandled keys into text_key or canvas shortcuts while focused inside Settings.
+            return;
           }
+        }
+        if this.text_key(e, window, cx) {
+          return;
         }
         if this.settings_button_focus.is_focused(window) && !ctrl && matches!(k.key.as_str(), "enter" | "space") {
           if !repeat {
@@ -3018,12 +3075,9 @@ impl Render for Viewer {
           }
           return;
         }
-        if this.text_key(e, window, cx) {
-          return;
-        }
         match (k.key.as_str(), ctrl) {
           (",", true) if !repeat => this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx),
-          ("tab", false) => {
+          ("tab", false) if !this.editing_text() => {
             if k.modifiers.shift {
               window.focus_prev(cx);
             } else {

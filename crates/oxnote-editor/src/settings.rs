@@ -199,9 +199,21 @@ impl Settings {
   /// Never fails: a field that is missing or invalid gets its default and leaves the others alone.
   pub fn parse(json: &str) -> Self {
     let v: Value = serde_json::from_str(json).unwrap_or_default();
+    let mut pen = ToolSettings::read(InkTool::Pen, &v["pen"]);
+    let mut pencil = ToolSettings::read(InkTool::Pencil, &v["pencil"]);
+    // One shared pen-pressure setting: reconcile existing configs where pen and pencil differed.
+    let pen_raw = v["pen"]["response"]
+      .as_str()
+      .and_then(|n| Presets::of(InkTool::Pen).response(n));
+    let pencil_raw = v["pencil"]["response"]
+      .as_str()
+      .and_then(|n| Presets::of(InkTool::Pencil).response(n));
+    let shared = pen_raw.or(pencil_raw).unwrap_or_default();
+    pen.response = Some(shared);
+    pencil.response = Some(shared);
     Self {
-      pen: ToolSettings::read(InkTool::Pen, &v["pen"]),
-      pencil: ToolSettings::read(InkTool::Pencil, &v["pencil"]),
+      pen,
+      pencil,
       highlighter: ToolSettings::read(InkTool::Highlighter, &v["highlighter"]),
       touch: v["touch"].as_str().and_then(TouchMode::parse).unwrap_or_default(),
       pen_seen: v["pen_seen"].as_bool().unwrap_or_default(),
@@ -245,7 +257,10 @@ impl Settings {
       tool,
       color: t.color.color,
       width: mm_to_pt(t.width_mm),
-      response: t.response.unwrap_or(Response::Off),
+      response: match tool {
+        InkTool::Pen | InkTool::Pencil => self.pressure_response(),
+        InkTool::Highlighter => Response::Off,
+      },
     }
   }
 
@@ -265,8 +280,7 @@ mod tests {
     let mut s = Settings::default();
     s.pen.color = Presets::of(InkTool::Pen).color("red").unwrap();
     s.pen.width_mm = 0.35;
-    s.pen.response = Some(Response::Strong);
-    s.pencil.response = Some(Response::Off);
+    s.set_pressure_response(Response::Strong);
     s.highlighter.width_mm = 8.0;
     s.highlighter.color = Presets::of(InkTool::Highlighter).color("pink").unwrap();
     s.touch = TouchMode::Pan;
@@ -308,7 +322,7 @@ mod tests {
         assert_eq!(Settings::parse(&s.to_json()), s);
       }
       for response in presets.responses {
-        s.tool_mut(tool).response = Some(*response);
+        s.set_pressure_response(*response);
         assert_eq!(Settings::parse(&s.to_json()), s);
       }
     }
@@ -325,15 +339,12 @@ mod tests {
     let fields = [
       "/pen/color",
       "/pen/width_mm",
-      "/pen/response",
       "/pencil/color",
       "/pencil/width_mm",
-      "/pencil/response",
       "/highlighter/color",
       "/highlighter/width_mm",
       "/touch",
       "/pen_seen",
-      "/pen",
     ];
     for field in fields {
       let mut want = good.clone();
@@ -356,6 +367,17 @@ mod tests {
         let got: Value = serde_json::from_str(&Settings::parse(&v.to_string()).to_json()).unwrap();
         assert_eq!(got, want, "{field} in {v}");
       }
+    }
+    // Bad or missing shared pressure response falls back to Normal without disturbing other fields.
+    let mut want_default_resp = good.clone();
+    want_default_resp["pen"]["response"] = default["pen"]["response"].clone();
+    want_default_resp["pencil"]["response"] = default["pencil"]["response"].clone();
+    for value in [Value::Null, "chartreuse".into(), (-3).into(), Value::Array(vec![])] {
+      let mut v = good.clone();
+      v["pen"]["response"] = value.clone();
+      v["pencil"]["response"] = value;
+      let got: Value = serde_json::from_str(&Settings::parse(&v.to_string()).to_json()).unwrap();
+      assert_eq!(got, want_default_resp, "response in {v}");
     }
   }
 
@@ -385,7 +407,16 @@ mod tests {
 
     let stored = Settings::parse(r#"{"pen":{"response":"strong"},"pencil":{"response":"off"}}"#);
     assert_eq!(stored.pen.response, Some(Response::Strong));
-    assert_eq!(stored.pencil.response, Some(Response::Off));
+    assert_eq!(stored.pencil.response, Some(Response::Strong));
+    assert_eq!(stored.style(InkTool::Pen).response, Response::Strong);
+    assert_eq!(stored.style(InkTool::Pencil).response, Response::Strong);
     assert_eq!(stored.pressure_response(), Response::Strong);
+
+    let pencil_only = Settings::parse(r#"{"pencil":{"response":"strong"}}"#);
+    assert_eq!(pencil_only.pen.response, Some(Response::Strong));
+    assert_eq!(pencil_only.pencil.response, Some(Response::Strong));
+    assert_eq!(pencil_only.style(InkTool::Pen).response, Response::Strong);
+    assert_eq!(pencil_only.style(InkTool::Pencil).response, Response::Strong);
+    assert_eq!(pencil_only.pressure_response(), Response::Strong);
   }
 }

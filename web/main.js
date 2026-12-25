@@ -468,12 +468,12 @@ function renderSettings() {
   if (focused) container.querySelector(`[data-choice="${focused}"]`)?.focus();
 }
 
-function showSettings(open, restoreFocus = false) {
+function showSettings(open, restoreFocus = false, opener = null) {
   const panel = $("settings");
   const button = $("settings-button");
   if (open) {
     if (!$("sync").hidden) showSync(false);
-    const active = document.activeElement;
+    const active = opener ?? document.activeElement;
     settingsOpener = active instanceof HTMLElement && active !== document.body ? active : button;
     panel.hidden = false;
     button.classList.add("on");
@@ -1731,7 +1731,7 @@ function input() {
   };
   $("save").onclick = save;
   $("sync-button").onclick = () => showSync($("sync").hidden);
-  $("settings-button").onclick = () => showSettings($("settings").hidden, true);
+  $("settings-button").onclick = () => showSettings($("settings").hidden, true, $("settings-button"));
   window.addEventListener("keydown", (e) => {
     if (!$("settings").hidden && e.key === "Escape") {
       e.preventDefault();

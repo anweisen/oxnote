@@ -3178,6 +3178,15 @@ fn settings_panel_keyboard_escape_click_outside_and_narrow_fit() {
       "{name}: {r:?}"
     );
   }
+  // below 600 px the Settings panel shrinks to stay inside the window
+  c.ok(json!({"cmd": "resize", "width": 540.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let very_narrow = state(&mut c);
+  let panel = very_narrow["settings_panel"].as_array().unwrap();
+  assert!(
+    panel[0].as_f64().unwrap() >= 0.0 && panel[0].as_f64().unwrap() + panel[2].as_f64().unwrap() <= 540.5,
+    "settings panel fits below 600 px: {panel:?}"
+  );
   stop(app, c);
 }
 
@@ -3193,6 +3202,164 @@ fn choosing_a_colour_keeps_the_finger_stroke_before_it() {
 fn opening_settings_keeps_the_finger_stroke_before_it() {
   let (added, ..) = finger_stroke_then_click("palm-settings", |s| centre(&s["settings_button"]));
   assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn settings_close_restores_viewer_focus_and_shortcuts() {
+  let (_dir, notebook, _, app, mut c) = open_fixture("settings-focus-close");
+  let initial = strokes(&notebook);
+
+  // 1. Ctrl+, toggles Settings open and returns focus to viewer on close
+  c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], true);
+  assert_eq!(state(&mut c)["focus"], "response:normal");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false);
+  assert_eq!(state(&mut c)["focus"], "viewer");
+
+  // 2. Click outside on non-canvas chrome (toolbar Fit width) closes Settings and restores viewer focus
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  click_settings_button(&mut c);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  let (fx, fy) = centre(&state(&mut c)["toolbar"][2]);
+  c.ok(json!({"cmd": "click", "x": fx, "y": fy}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let after_chrome = state(&mut c);
+  assert_eq!(after_chrome["settings_open"], false);
+  assert_eq!(
+    after_chrome["focus"], "viewer",
+    "non-canvas chrome click restores viewer focus"
+  );
+  // shortcut still works after chrome close
+  c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], true, "Ctrl+, works after chrome close");
+
+  // 3. Pen stroke on canvas closes Settings, restores viewer focus, and Ctrl+Z undoes the stroke
+  c.ok(
+    json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [{"x": 160.0, "y": 160.0, "pressure": 0.4}]}),
+  );
+  c.ok(
+    json!({"cmd": "pointer", "kind": "pen", "phase": "move", "samples": [{"x": 220.0, "y": 170.0, "pressure": 0.4}]}),
+  );
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up", "samples": []}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false);
+  assert_eq!(state(&mut c)["focus"], "viewer", "pen down restores viewer focus");
+  assert_eq!(strokes(&notebook), initial + 1);
+  c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(strokes(&notebook), initial, "Ctrl+Z works after pen-down close");
+
+  // 4. Touch pan on canvas (after pen was seen -> Pan mode) closes Settings and restores viewer focus
+  click_settings_button(&mut c);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  let td = c.ok(
+    json!({"cmd": "pointer", "kind": "touch", "phase": "down", "samples": [{"x": 200.0, "y": 200.0, "t_ms": 2000.0}]}),
+  );
+  assert_eq!(td["route"], "gesture");
+  let tm = c.ok(
+    json!({"cmd": "pointer", "kind": "touch", "phase": "move", "samples": [{"x": 200.0, "y": 240.0, "t_ms": 2016.0}]}),
+  );
+  assert_eq!(tm["route"], "view");
+  c.ok(
+    json!({"cmd": "pointer", "kind": "touch", "phase": "up", "samples": [{"x": 200.0, "y": 240.0, "t_ms": 2032.0}]}),
+  );
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false, "touch pan closes settings");
+  assert_eq!(state(&mut c)["focus"], "viewer", "touch pan restores viewer focus");
+
+  // 5. Clicking Sync button closes Settings (mutual exclusion) and keeps viewer focus
+  click_settings_button(&mut c);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  let tb = state(&mut c)["toolbar"].as_array().unwrap().clone();
+  // Sync button sits immediately before info and gear button
+  let (sx, sy) = centre(&tb[tb.len() - 3]);
+  c.ok(json!({"cmd": "click", "x": sx, "y": sy}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false, "Sync closes Settings");
+  assert_eq!(state(&mut c)["focus"], "viewer", "Sync click keeps viewer focus");
+
+  // 6. Changing pressure while Hand is selected applies to Pencil strokes
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  click_settings_button(&mut c);
+  click_settings_item(&mut c, "response:strong");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let before = new_strokes(&notebook, &[]);
+  c.ok(json!({"cmd": "tool", "name": "pencil"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  pressed_zigzag(&mut c, 320.0);
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let added = new_strokes(&notebook, &before);
+  assert_eq!(added.len(), 1);
+  assert_eq!(added[0].tool, InkTool::Pencil);
+  for p in added[0].points.iter() {
+    assert_eq!(p.factor(), oxnote_editor::Response::Strong.factor(p.pressure.unwrap()));
+  }
+
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn settings_does_not_interfere_with_text_box_keys() {
+  let (_dir, notebook, _, app, mut c) = open_fixture("settings-textbox");
+  let text_of = |nb: &Path| -> String {
+    let store = Store::open(FsStorage::new(nb), Uuid::new_v4()).unwrap();
+    let nb = store.notebook();
+    nb.pages()
+      .flat_map(|p| &p.blocks)
+      .filter_map(|b| match &b.content {
+        BlockContent::Text(t) => Some(t.plain_text()),
+        _ => None,
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+  };
+
+  // Start typing in a new text box; Tab must not focus the gear button or let Space hijack typing
+  c.ok(json!({"cmd": "type", "x": 140.0, "y": 420.0, "text": "hello"}));
+  c.ok(json!({"cmd": "key", "keys": "tab"}));
+  c.ok(json!({"cmd": "key", "keys": "space"}));
+  c.ok(json!({"cmd": "key", "keys": "w"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(
+    state(&mut c)["settings_open"],
+    false,
+    "Tab + Space during text edit does not open Settings"
+  );
+  assert!(
+    text_of(&notebook).contains("hello w"),
+    "text kept: {}",
+    text_of(&notebook)
+  );
+
+  // Open Settings while text box is active, press keys that must not mutate the text box
+  click_settings_button(&mut c);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  c.ok(json!({"cmd": "key", "keys": "x"}));
+  c.ok(json!({"cmd": "key", "keys": "backspace"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], true);
+  let after = text_of(&notebook);
+  assert!(
+    after.contains("hello w") && !after.contains("hello wx"),
+    "text untouched while Settings open: {after}"
+  );
+
+  // Escape closes Settings and returns focus cleanly to gear button
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false);
+  assert_eq!(state(&mut c)["focus"], "settings_button");
+  stop(app, c);
 }
 
 #[test]
