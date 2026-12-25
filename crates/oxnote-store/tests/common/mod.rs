@@ -6,7 +6,7 @@ use oxnote_core::{
 };
 use oxnote_store::{FileStat, MemoryStorage, Op, Storage, Store};
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use uuid::Uuid;
 
@@ -112,6 +112,8 @@ pub struct Flaky {
   pub alone: bool,
   /// Bytes handed out by `read_from`.
   pub read: Cell<u64>,
+  /// Versions that files show instead of their own, as if somebody had put the old times back.
+  pub old_times: BTreeMap<String, u128>,
 }
 
 impl Flaky {
@@ -146,8 +148,9 @@ impl Storage for Flaky {
   fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
     self.check(path)?;
     let stat = self.inner.stat(path)?;
+    let old = self.old_times.get(path).copied();
     Ok(stat.map(|s| FileStat {
-      version: s.version.filter(|_| !self.no_versions),
+      version: old.or(s.version).filter(|_| !self.no_versions),
       ..s
     }))
   }
@@ -157,6 +160,7 @@ impl Storage for Flaky {
   }
 
   fn append_to(&mut self, path: &str, data: &[u8], known: Option<FileStat>) -> io::Result<Option<u128>> {
+    self.old_times.remove(path);
     let version = self.inner.append_to(path, data, known)?;
     Ok(version.filter(|_| self.alone && !self.no_versions))
   }

@@ -1733,13 +1733,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
       None => self.segments.entry(self.own_path.clone()).or_default(),
     };
     seg.offset += buf.len() as u64;
-    if version.is_some() {
-      seg.version = version;
-      seg.looked = Some(FileStat {
-        len: seg.offset,
-        version,
-      });
-    }
+    // unknown: the one before says nothing about these bytes
+    seg.version = version;
+    seg.looked = version.map(|_| FileStat {
+      len: seg.offset,
+      version,
+    });
     seg.lines += pending.len();
     seg.hash.update(buf);
     let hash = seg.hash.clone();

@@ -368,6 +368,34 @@ fn an_append_to_a_storage_of_ones_own_needs_no_check() {
   assert_eq!(titles(&store), ["a three", "b two", "mine"]);
 }
 
+/// The version of the file before an own append says nothing about the bytes after it, also not from a snapshot.
+#[test]
+fn an_append_does_not_leave_the_version_before_it() {
+  for (apart, warm) in [(false, false), (true, false), (false, true), (true, true)] {
+    let (a, _) = replacements();
+    let mut store = open(folder(&[(plain(0), a)]), device(1));
+    store.set_checks_apart(apart);
+    let before = store.storage().stat(&plain(0)).unwrap().unwrap().version.unwrap();
+    own_page(&mut store, "mine").unwrap();
+    if warm {
+      store.write_snapshot().unwrap();
+    }
+    let mine = String::from_utf8(store.storage().inner.files()[&plain(0)].clone()).unwrap();
+    put(&mut store, &plain(0), &mine.replace("mine", "ours"));
+    store.storage_mut().old_times.insert(plain(0), before);
+    if warm {
+      store = reopen(&store);
+    }
+    store.refresh().unwrap();
+    settle(&mut store);
+    assert_eq!(
+      titles(&store),
+      ["a three", "a two", "ours"],
+      "apart {apart}, warm {warm}"
+    );
+  }
+}
+
 #[test]
 fn opening_reads_a_file_that_changed_just_now_once() {
   let (a, _) = replacements();
@@ -838,6 +866,7 @@ struct Counts {
   edits: u64,
   paused: u64,
   clashes: u64,
+  old_times: u64,
 }
 
 fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
@@ -864,6 +893,7 @@ fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
   };
   for step in 0..4 + r.below(16) {
     for _ in 0..1 + r.below(2) {
+      reader.storage_mut().old_times.clear();
       steps.push(change_files(&mut r, &mut reader.storage_mut().inner, &written));
     }
     if r.one_in(6) {
@@ -903,9 +933,32 @@ fn round(seed: u64, counts: &mut Counts) -> Result<(), String> {
         match reader.writable() {
           true => {
             let op = create_page(page(50 + step), S, "a9", &format!("own {step}"));
+            let paths: Vec<String> = reader.storage().inner.files().keys().cloned().collect();
+            let version = |p: &String| Some((p.clone(), reader.storage().stat(p).unwrap()?.version?));
+            let times: BTreeMap<String, u128> = paths.iter().filter_map(version).collect();
             reader.apply(vec![op], 1).unwrap();
             counts.edits += 1;
             steps.push("own edit".into());
+            if r.one_in(3) {
+              // another version of the same length takes its place, with the times from before the edit
+              let own = format!("own {step}");
+              let files = &mut reader.storage_mut().inner;
+              let holds = |d: &[u8]| String::from_utf8_lossy(d).contains(&own);
+              let there = files.files().iter().find(|(p, d)| p.starts_with("log/") && holds(d));
+              let (path, data) = there
+                .map(|(p, d)| (p.clone(), String::from_utf8_lossy(d).into_owned()))
+                .unwrap();
+              if let Some(version) = times.get(&path) {
+                files.put(&path, data.replace(&own, &format!("OWN {step}")).into_bytes());
+                reader.storage_mut().old_times.insert(path, *version);
+                counts.old_times += 1;
+                steps.push("own edit replaced".into());
+                reader.refresh().unwrap();
+                if apart {
+                  settle(&mut reader);
+                }
+              }
+            }
             if reader.refresh().unwrap() != 0 {
               return Err(format!("seed {seed}: own edit read again\n  {}", steps.join("\n  ")));
             }
@@ -966,8 +1019,9 @@ fn a_running_store_equals_a_fresh_replay() {
   let mut report = String::new();
   for (c, failed) in &results {
     println!(
-      "{} rounds, {} with clashes, {} refreshes, {} checks, {} restarts ({} warm), {} own edits, {} times paused",
-      c.rounds, c.clashes, c.refreshes, c.checks, c.restarts, c.warm, c.edits, c.paused
+      "{} rounds, {} with clashes, {} refreshes, {} checks, {} restarts ({} warm), {} own edits ({} replaced), \
+       {} times paused",
+      c.rounds, c.clashes, c.refreshes, c.checks, c.restarts, c.warm, c.edits, c.old_times, c.paused
     );
     for (kind, (n, e)) in failed {
       report.push_str(&format!("{kind}: {n} rounds, e.g. {e}\n"));
