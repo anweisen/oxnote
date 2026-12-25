@@ -1256,7 +1256,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         self.erase(&[p, p])?;
       }
       Tool::Lasso => {
-        if !self.selection.is_empty() && self.selection_bounds()?.is_some_and(|r| geom::contains(&r, p)) {
+        if !self.selection.is_empty() && geom::picks_up(self.selection_bounds()?, p) {
           self.gesture = Some(Gesture::Drag {
             start: p,
             offset: Point::ZERO,

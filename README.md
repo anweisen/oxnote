@@ -375,7 +375,8 @@ How the canvas gets into the GPUI window (`src/host`): on Windows a child window
 and mouse and wheel input is forwarded to GPUI. Pen input comes from `WM_POINTER` in the child window (coalesced
 history, pressure, tilt, eraser end and barrel button as eraser); the window procedure queues it for the editor
 (`src/pen.rs`) and draws the stroke in progress itself, so ink does not wait for a GPUI frame (14.7 ms p50, 23 ms p95
-from injected pen input to DWM present on an Iris Xe laptop). The pen writes with every tool but Text (with the Hand it
+from injected pen input to DWM present on an Iris Xe laptop). The line of the lasso and the page under one finger are shown
+the same way; `OXNOTE_DIRECT=0` leaves both to the GPUI frame. The pen writes with every tool but Text (with the Hand it
 uses the last other tool); with the Text tool it is promoted to mouse input. Pen, touch and the mouse share one input
 router per window, which starts in pen mode (fingers pan) when Windows reports a pen digitizer. Teardown order
 matters: wgpu surface and device, then the child window, then GPUI (otherwise the process hangs in the driver).

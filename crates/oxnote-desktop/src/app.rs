@@ -20,7 +20,7 @@ use oxnote_core::{
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{
   CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PdfInsert, PointerKind, Presets, Response, Sample,
-  Settings, TextCaret, TextPos, Tool, ToolSettings, UndoBatch,
+  Settings, TextCaret, TextPos, Tip, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
@@ -30,7 +30,7 @@ use crate::hover;
 use crate::image_worker::{Image, ImageWorker};
 use crate::load::{Claim, Claims, FlushBackoff, Loaded, Loads, NotebookEditor, is_store, load};
 use crate::pdf_tiles::{PdfTiles, Tile};
-use crate::pen::{PadGesture, PenEvent};
+use crate::pen::{Lasso, PadGesture, PenEvent, guide};
 use crate::rest::RestTimer;
 use crate::settings::SettingsFile;
 use crate::stats::Samples;
@@ -638,6 +638,9 @@ impl Viewer {
   fn set_page_bounds(&mut self, bounds: Option<oxnote_core::Rect>) {
     self.page_bounds = bounds;
     self.nav.set_content(bounds);
+    if let Some(pen) = self.host.pen_input() {
+      pen.set_content(bounds);
+    }
   }
 
   /// Called from the canvas element's paint: steps navigation animations, uploads a new page, then lets the host
@@ -1229,6 +1232,7 @@ impl Viewer {
     let mut wet = wet_strokes(&mut doc.editor);
     if let Some(pen) = self.host.pen_input() {
       pen.set_snapped(doc.editor.snapped().then(|| wet[0].clone()));
+      pen.set_lassoing(doc.editor.lasso_path().is_some());
     }
     let caret = doc.editor.text_caret();
     let mut events: Vec<StrokeEvent> = delta.removed_strokes.iter().map(|k| StrokeEvent::Remove(*k)).collect();
@@ -1618,7 +1622,6 @@ impl Viewer {
   /// A pan by (`dx`, `dy`) pixels, then a zoom by `factor` at `at`, from a drag or a touch gesture; a one-finger
   /// touch pan (`touch_ms`, its input time) may fling when the finger lifts.
   fn view_input(&mut self, dx: f32, dy: f32, factor: f32, at: (f32, f32), touch_ms: Option<f64>) {
-    self.mark_input("pan");
     match touch_ms {
       Some(t) if factor == 1.0 => self.nav.touch_pan(&mut self.view, dx, dy, t),
       _ => {
@@ -1630,7 +1633,17 @@ impl Viewer {
         }
       }
     }
-    self.redraw = true;
+    if touch_ms.is_none() {
+      self.view_moved();
+    }
+  }
+
+  /// The view is another one: a frame for it, unless the host was faster.
+  fn view_moved(&mut self) {
+    if !self.host.shows(&self.view) {
+      self.mark_input("pan");
+      self.redraw = true;
+    }
   }
 
   fn pointer_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1676,13 +1689,18 @@ impl Viewer {
   /// Pen input the host received outside GPUI (Windows `WM_POINTER`), fed to the editor like the mouse.
   fn drain_pen(&mut self, cx: &mut Context<Self>) {
     let Some(pen) = self.host.pen_input() else { return };
+    let mut moved = false;
     for e in pen.drain() {
+      moved |= matches!(e, PenEvent::View { .. });
       if e == PenEvent::PenSeen {
         self.save_touch();
         cx.notify();
         continue;
       }
       self.pen_event(e, cx);
+    }
+    if moved {
+      self.view_moved();
     }
   }
 
@@ -1734,6 +1752,9 @@ impl Viewer {
         t_ms,
       } => {
         self.view_input(dx, dy, factor, at, Some(t_ms));
+        if self.host.pen_input().is_none() {
+          self.view_moved();
+        }
         cx.notify();
       }
       PenEvent::Release { t_ms } => {
@@ -1792,7 +1813,7 @@ impl Viewer {
   }
 
   /// Tells the host what the pointers do now and how ink looks.
-  fn sync_pen(&self) {
+  fn sync_pen(&mut self) {
     let routed = !self.space && self.tool != Some(Tool::Text);
     let editor = self.doc.as_ref().filter(|_| routed && !self.blank).map(|d| &d.editor);
     let (mut tips, wet) = hover::taken(editor, self.tool);
@@ -1802,6 +1823,15 @@ impl Viewer {
     self.host.hover().set_tips(tips);
     if let Some(pen) = self.host.pen_input() {
       pen.set_tool(routed, self.tool.is_some(), wet);
+      let editor = self
+        .doc
+        .as_mut()
+        .filter(|_| tips.pen == Some(Tip::Lasso))
+        .map(|d| &mut d.editor);
+      pen.set_lasso(match editor.map(|e| e.selection_bounds()) {
+        Some(Ok(selection)) => Lasso::On(selection),
+        _ => Lasso::Off,
+      });
     }
   }
 
@@ -3200,14 +3230,6 @@ fn replay(events: &[StrokeEvent], editor: Option<&mut NotebookEditor>, host: &mu
 
 /// What the canvas draws on top while a gesture runs: the stroke in progress, the lasso path, the selection frame.
 fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
-  let guide = |points: Vec<InkPoint>| Stroke {
-    id: StrokeId(uuid::Uuid::nil()),
-    tool: InkTool::Pen,
-    color: Color::rgba(60, 110, 210, 220),
-    width: 1.0,
-    fit_to_curve: false,
-    points: points.into(),
-  };
   let mut out = Vec::new();
   if let Some(w) = editor.wet() {
     out.push(Stroke {

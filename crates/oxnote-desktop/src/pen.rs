@@ -10,10 +10,14 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use oxnote_canvas::View;
-use oxnote_core::{InkPoint, Stroke, StrokeId};
+use oxnote_canvas::{View, nav};
+use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
 use oxnote_editor::route::{InputRouter, Palm, Route, TouchMode};
-use oxnote_editor::{InkStyle, PointerKind, Response, Sample};
+use oxnote_editor::{InkStyle, PointerKind, Response, Sample, picks_up};
+
+/// `0`: the lasso line and a finger's pan wait for the app's frame, as they did before the window procedure drew them.
+#[cfg_attr(not(windows), allow(dead_code, reason = "only the Windows host draws them"))]
+pub const DIRECT_ENV: &str = "OXNOTE_DIRECT";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PenEvent {
@@ -79,6 +83,35 @@ pub fn pad_gesture(last: [f32; 3], now: [f32; 3]) -> Option<PadGesture> {
   (!pinched && dx.is_finite() && dy.is_finite() && (dx, dy) != (0.0, 0.0)).then_some(PadGesture::Pan(dx, dy))
 }
 
+/// What a pen that touches does with the lasso.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Lasso {
+  /// Another tool, or the editor would refuse it.
+  #[default]
+  Off,
+  /// It draws a line, or drags the selection if it touches it, which has these bounds.
+  On(Option<Rect>),
+}
+
+/// The gesture in progress as drawn from the window procedure.
+struct Wet {
+  stroke: Stroke,
+  /// The pressure response ink started with; `None` is the line of the lasso.
+  ink: Option<Response>,
+}
+
+/// A thin line that helps to select, not ink.
+pub fn guide(points: Vec<InkPoint>) -> Stroke {
+  Stroke {
+    id: StrokeId(uuid::Uuid::nil()),
+    tool: InkTool::Pen,
+    color: Color::rgba(60, 110, 210, 220),
+    width: 1.0,
+    fit_to_curve: false,
+    points: points.into(),
+  }
+}
+
 /// Shared between the window procedure and the GPUI side, on the UI thread.
 #[derive(Default)]
 pub struct PenInput {
@@ -86,12 +119,18 @@ pub struct PenInput {
   waker: RefCell<Option<Waker>>,
   /// The view the canvas last showed, to map pixels to page points.
   view: Cell<Option<View>>,
+  /// The window procedure draws the lasso line and moves the view with a finger.
+  direct: Cell<bool>,
+  /// Bounds of the page, which a finger does not leave.
+  content: Cell<Option<Rect>>,
+  /// Two fingers zoomed since `view`: only the app knows where that leads.
+  zoomed: Cell<bool>,
+  lasso: Cell<Lasso>,
   /// Pen input goes to the editor (any tool but text, also the hand); otherwise it acts as a mouse.
   routed: Cell<bool>,
   /// Style of the current ink tool, to draw the stroke in progress without waiting for GPUI.
   style: Cell<Option<InkStyle>>,
-  /// The stroke in progress as drawn from the window procedure, with the pressure response it started with.
-  wet: RefCell<Option<(Stroke, Response)>>,
+  wet: RefCell<Option<Wet>>,
   /// The shape the editor shows in place of the stroke in progress (hold to snap).
   snapped: RefCell<Option<Stroke>>,
   /// A tool other than the hand is selected (touch may draw or act as the mouse).
@@ -106,12 +145,60 @@ pub struct PenInput {
 }
 
 impl PenInput {
+  /// The app shows `view`. Moves it has not seen yet go on from there.
   pub fn set_view(&self, view: View) {
     self.view.set(Some(view));
+    self.zoomed.set(false);
+    for e in self.events.borrow().iter() {
+      self.moves(e);
+    }
   }
 
   pub fn view(&self) -> Option<View> {
     self.view.get()
+  }
+
+  pub fn set_direct(&self, direct: bool) {
+    self.direct.set(direct);
+  }
+
+  pub fn set_content(&self, content: Option<Rect>) {
+    self.content.set(content);
+  }
+
+  /// Moves the view as the app will when it sees `e`.
+  fn moves(&self, e: &PenEvent) {
+    let PenEvent::View { dx, dy, factor, .. } = e else {
+      return;
+    };
+    if *factor != 1.0 {
+      self.zoomed.set(true);
+    }
+    if self.direct.get()
+      && !self.zoomed.get()
+      && let Some(mut view) = self.view.get()
+    {
+      nav::drag_by(&mut view, *dx, *dy, self.content.get());
+      self.view.set(Some(view));
+    }
+  }
+
+  /// The view to show now, without waiting for the app; `None` if only the app knows it.
+  #[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+  pub fn moved_view(&self) -> Option<View> {
+    self.view.get().filter(|_| self.direct.get() && !self.zoomed.get())
+  }
+
+  pub fn set_lasso(&self, lasso: Lasso) {
+    self.lasso.set(lasso);
+  }
+
+  /// Whether the editor draws a lasso line. If it does something else, so does the window procedure; events still
+  /// queued may have started the line: then the editor says so again once it has seen them.
+  pub fn set_lassoing(&self, lassoing: bool) {
+    if !lassoing && self.events.borrow().is_empty() {
+      self.wet.borrow_mut().take_if(|w| w.ink.is_none());
+    }
   }
 
   /// What the pen does now: `routed` sends it to the editor, `tool` is a tool other than the hand, `style` lets the
@@ -187,26 +274,33 @@ impl PenInput {
   pub fn push(&self, e: PenEvent) {
     {
       let mut wet = self.wet.borrow_mut();
+      if matches!(e, PenEvent::Down(..)) {
+        // the lift of the last stroke may never have come
+        *self.snapped.borrow_mut() = None;
+      }
       match &e {
-        PenEvent::Down(kind, s) => {
-          // the lift of the last stroke may never have come
-          *self.snapped.borrow_mut() = None;
-          *wet = self.style.get().filter(|_| *kind != PointerKind::Eraser).map(|style| {
-            let stroke = Stroke {
+        PenEvent::Down(PointerKind::Eraser, _) => *wet = None,
+        PenEvent::Down(_, s) => {
+          let ink = self.style.get().map(|style| Wet {
+            stroke: Stroke {
               id: StrokeId(uuid::Uuid::nil()),
               tool: style.tool,
               color: style.color,
               width: style.width,
               fit_to_curve: false,
               points: vec![point(s, style.response)].into(),
-            };
-            (stroke, style.response)
-          })
+            },
+            ink: Some(style.response),
+          });
+          *wet = ink.or_else(|| self.lasso_line(s));
         }
         PenEvent::Move(samples) => {
-          if let Some((w, response)) = wet.as_mut() {
+          if let Some(Wet { stroke, ink }) = wet.as_mut() {
             let drawn = samples.iter().filter(|s| !s.predicted);
-            w.points.extend(drawn.map(|s| point(s, *response)));
+            stroke.points.extend(drawn.map(|s| match ink {
+              Some(response) => point(s, *response),
+              None => InkPoint::new(s.x, s.y),
+            }));
           }
         }
         PenEvent::Up | PenEvent::UpAt(_) | PenEvent::Cancel | PenEvent::PalmCancel => {
@@ -222,16 +316,42 @@ impl PenInput {
         | PenEvent::Retract(_) => {}
       }
     }
+    self.moves(&e);
     self.events.borrow_mut().push_back(e);
     if let Some(w) = self.waker.borrow_mut().take() {
       w.wake();
     }
   }
 
-  /// The stroke in progress, as far as the window procedure has seen it, or the shape it snapped to.
+  /// The line that a lasso touching at `s` begins, if it does.
+  fn lasso_line(&self, s: &Sample) -> Option<Wet> {
+    let Lasso::On(selection) = self.lasso.get() else {
+      return None;
+    };
+    // what is still queued may change the selection
+    let known = self.direct.get() && self.gesture_seen();
+    (known && !picks_up(selection, Point::new(s.x, s.y))).then(|| Wet {
+      stroke: guide(vec![InkPoint::new(s.x, s.y)]),
+      ink: None,
+    })
+  }
+
+  /// Whether the app has seen the end of the gesture before.
+  fn gesture_seen(&self) -> bool {
+    let ends = |e: &PenEvent| {
+      matches!(
+        e,
+        PenEvent::Up | PenEvent::UpAt(_) | PenEvent::Cancel | PenEvent::PalmCancel | PenEvent::Retract(_)
+      )
+    };
+    !self.events.borrow().iter().any(ends)
+  }
+
+  /// The stroke in progress, as far as the window procedure has seen it, or the shape it snapped to; or the line of the
+  /// lasso.
   pub fn wet(&self) -> Option<Stroke> {
     let wet = self.wet.borrow();
-    let (drawn, _) = wet.as_ref()?;
+    let drawn = &wet.as_ref()?.stroke;
     Some(self.snapped.borrow().as_ref().unwrap_or(drawn).clone())
   }
 
@@ -295,6 +415,13 @@ const WET_MAX_DELAY: Duration = Duration::from_millis(33);
 #[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
 pub fn draws_now(more: bool, since: Option<Duration>) -> bool {
   !more || since.is_none_or(|s| s >= WET_MAX_DELAY)
+}
+
+/// Whether to show a page moved by a finger now: the last frame was `since` ago, the display shows one every `frame`.
+/// Else the next sample does, or the app's frame after the last one. A little early counts: samples come in steps.
+#[cfg_attr(not(windows), allow(dead_code, reason = "drawn by the Windows host"))]
+pub fn pan_due(frame: Duration, since: Option<Duration>) -> bool {
+  since.is_none_or(|s| s >= frame * 9 / 10)
 }
 
 /// What ends the gesture a new contact takes over from (`route` from [`InputRouter::down`]): a stroke drawn in the
@@ -707,6 +834,267 @@ mod tests {
     assert!(pen.wet().is_none());
     feed(&mut ed);
     assert!(ed.wet().is_none() && stored(&ed) == 2);
+  }
+
+  /// The lasso line the window procedure draws and the one of the editor, through the same events.
+  #[test]
+  fn the_lasso_line_and_the_editor_agree_after_every_command() {
+    use oxnote_editor::{Editor, Tool};
+    use oxnote_store::{MemoryStorage, Store, into_ops};
+    let mut nb = oxnote_core::Notebook::new("t");
+    let pages = [oxnote_core::Page::new("a"), oxnote_core::Page::new("b")];
+    let ids = [pages[0].id, pages[1].id];
+    nb.entries
+      .push(oxnote_core::SectionEntry::Section(oxnote_core::Section {
+        id: oxnote_core::SectionId::new(),
+        name: "S".into(),
+        color: None,
+        pages: pages.into(),
+      }));
+    let mut store = Store::create(MemoryStorage::default(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut ed = Editor::new(store);
+    ed.open_page(ids[0]).unwrap();
+    // a dot to select
+    ed.pointer_down(PointerKind::Pen, Sample::new(50.0, 50.0, 0)).unwrap();
+    ed.pointer_move(&[Sample::new(52.0, 50.0, 8)]).unwrap();
+    ed.pointer_up().unwrap();
+    ed.set_tool(Tool::Lasso).unwrap();
+
+    let pen = PenInput::default();
+    pen.set_tool(true, true, None);
+    pen.set_direct(true);
+    // what the app does with the events and then tells
+    let feed = |ed: &mut Editor<MemoryStorage>| {
+      for e in pen.drain() {
+        match e {
+          PenEvent::Down(kind, s) => ed.pointer_down(kind, s),
+          PenEvent::Move(s) => ed.pointer_move(&s),
+          PenEvent::UpAt(t) => ed.pointer_up_at(t),
+          PenEvent::Cancel => ed.pointer_cancel(),
+          PenEvent::PalmCancel => ed.palm_cancel(),
+          e => panic!("{e:?}"),
+        }
+        .unwrap();
+      }
+      pen.set_lasso(Lasso::On(ed.selection_bounds().unwrap()));
+      pen.set_lassoing(ed.lasso_path().is_some());
+    };
+    let agree = |ed: &Editor<MemoryStorage>, what: &str| {
+      let wet = pen
+        .wet()
+        .map(|w| w.points.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>());
+      let path = ed
+        .lasso_path()
+        .map(|p| p.iter().map(|p| (p.x, p.y)).collect::<Vec<_>>());
+      assert_eq!(wet, path, "{what}");
+      wet.is_some()
+    };
+    let sample = |x: f32, y: f32| Sample::with_pressure(x, y, 0.7, (x + y) as u32);
+    let down = |x: f32, y: f32| pen.push(PenEvent::Down(PointerKind::Pen, sample(x, y)));
+    let line = |points: &[(f32, f32)]| pen.push(PenEvent::Move(points.iter().map(|p| sample(p.0, p.1)).collect()));
+    feed(&mut ed);
+
+    // around the dot; what the editor will show is there before it saw a thing
+    down(20.0, 20.0);
+    line(&[(80.0, 20.0), (80.0, 80.0)]);
+    assert_eq!(pen.wet().unwrap().points.len(), 3);
+    assert_eq!(pen.wet().unwrap(), guide(pen.wet().unwrap().points.iter().collect()));
+    feed(&mut ed);
+    assert!(agree(&ed, "drawn"));
+    type Command = fn(&mut Editor<MemoryStorage>);
+    let commands: [(&str, Command); 3] = [
+      ("undo", |ed| _ = ed.undo().unwrap()),
+      ("redo", |ed| _ = ed.redo().unwrap()),
+      ("the lasso again", |ed| ed.set_tool(Tool::Lasso).unwrap()),
+    ];
+    for (i, (name, command)) in commands.into_iter().enumerate() {
+      command(&mut ed);
+      line(&[(70.0 - i as f32, 80.0)]);
+      feed(&mut ed);
+      assert!(agree(&ed, name), "{name}");
+    }
+    line(&[(20.0, 80.0)]);
+    pen.push(PenEvent::UpAt(500));
+    assert!(pen.wet().is_none());
+    // down again before the editor saw the lift: nobody knows yet what is selected
+    down(51.0, 50.0);
+    assert!(pen.wet().is_none());
+    feed(&mut ed);
+    assert!(!agree(&ed, "drags what it selected") && ed.drag_offset().is_some());
+    pen.push(PenEvent::Cancel);
+    feed(&mut ed);
+
+    // in the selection it drags, beside it a new line
+    down(51.0, 50.0);
+    line(&[(60.0, 50.0)]);
+    assert!(pen.wet().is_none());
+    feed(&mut ed);
+    assert!(!agree(&ed, "drag") && ed.drag_offset().is_some());
+    pen.push(PenEvent::Cancel);
+    down(200.0, 200.0);
+    feed(&mut ed);
+    line(&[(210.0, 200.0)]);
+    feed(&mut ed);
+    // begun behind a lift the app had not seen: drawn by the app alone
+    assert!(pen.wet().is_none() && ed.lasso_path().is_some());
+    for end in [PenEvent::Cancel, PenEvent::PalmCancel] {
+      pen.push(PenEvent::Cancel);
+      feed(&mut ed);
+      down(200.0, 200.0);
+      feed(&mut ed);
+      assert!(agree(&ed, "a new line"));
+      pen.push(end);
+      assert!(pen.wet().is_none());
+      feed(&mut ed);
+      assert!(!agree(&ed, "cancelled"));
+    }
+
+    // the selection the pen knew of was not the editor's any more
+    down(300.0, 300.0);
+    assert!(pen.wet().is_some());
+    pen.drain();
+    pen.set_lassoing(false);
+    assert!(pen.wet().is_none(), "the editor has no line");
+    line(&[(310.0, 300.0)]);
+    assert!(pen.wet().is_none());
+    pen.drain();
+
+    // another page
+    down(20.0, 20.0);
+    feed(&mut ed);
+    assert!(agree(&ed, "before the switch"));
+    ed.open_page(ids[1]).unwrap();
+    pen.forget_stroke();
+    line(&[(30.0, 20.0)]);
+    feed(&mut ed);
+    assert!(!agree(&ed, "after it"));
+
+    // the eraser end, and the old way
+    pen.push(PenEvent::Down(PointerKind::Eraser, sample(20.0, 20.0)));
+    assert!(pen.wet().is_none());
+    pen.push(PenEvent::Cancel);
+    pen.drain();
+    pen.set_direct(false);
+    down(20.0, 20.0);
+    assert!(pen.wet().is_none());
+  }
+
+  /// The page as a finger moves it in the window procedure is where the app takes it, whenever the app looks.
+  #[test]
+  fn a_page_moved_by_a_finger_is_where_the_app_comes_to() {
+    let content = Some(Rect::new(0.0, 0.0, 900.0, 1500.0));
+    let mut rng = 7u32;
+    let mut random = |n: u32| {
+      rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+      (rng >> 16) % n
+    };
+    let pen = PenInput::default();
+    pen.set_direct(true);
+    pen.set_content(content);
+    let mut nav = oxnote_canvas::Navigator::default();
+    nav.set_content(content);
+    let mut app = View::new((800, 600), 1.5);
+    pen.set_view(app);
+    let apply = |app: &mut View, nav: &mut oxnote_canvas::Navigator| {
+      for e in pen.drain() {
+        if let PenEvent::View {
+          dx,
+          dy,
+          factor,
+          at,
+          t_ms,
+        } = e
+        {
+          match factor == 1.0 {
+            true => nav.touch_pan(app, dx, dy, t_ms),
+            false => {
+              nav.pan(app, dx, dy);
+              nav.zoom_by(app, factor, Point::new(at.0, at.1));
+            }
+          }
+        }
+      }
+    };
+    let (mut direct, mut clamped) = (0, 0);
+    let mut t = 0.0;
+    for _ in 0..5000 {
+      t += 4.0;
+      match random(8) {
+        // the app takes what is there, and paints or not
+        0 => apply(&mut app, &mut nav),
+        1 => {
+          apply(&mut app, &mut nav);
+          let painted = app;
+          // a sample that comes while it paints
+          if random(2) == 0 {
+            pen.push(PenEvent::View {
+              dx: 3.25,
+              dy: -7.5,
+              factor: 1.0,
+              at: (0.0, 0.0),
+              t_ms: t,
+            });
+          }
+          pen.set_view(painted);
+        }
+        k => {
+          let factor = if k == 2 && random(6) == 0 { 1.01 } else { 1.0 };
+          let before = pen.view();
+          pen.push(PenEvent::View {
+            dx: random(400) as f32 / 8.0 - 25.0,
+            dy: random(400) as f32 / 8.0 - 25.0,
+            factor,
+            at: (300.0, 200.0),
+            t_ms: t,
+          });
+          clamped += usize::from(pen.view() == before);
+        }
+      }
+      if let Some(shown) = pen.moved_view() {
+        let (mut then, mut nav) = (app, nav.clone());
+        let queued = pen.events.borrow().clone();
+        apply(&mut then, &mut nav);
+        *pen.events.borrow_mut() = queued;
+        assert_eq!(shown, then);
+        direct += 1;
+      }
+    }
+    assert!(direct > 2000 && clamped < 2000, "{direct} {clamped}");
+
+    pen.set_direct(false);
+    pen.set_view(app);
+    pen.push(PenEvent::View {
+      dx: 5.0,
+      dy: 5.0,
+      factor: 1.0,
+      at: (0.0, 0.0),
+      t_ms: t,
+    });
+    assert_eq!((pen.view(), pen.moved_view()), (Some(app), None), "the old way");
+  }
+
+  #[test]
+  fn a_pan_draws_no_more_frames_than_the_display_shows() {
+    let frame = Duration::from_micros(16_667);
+    // digitizers of 60, 120, 240 and 1000 reports a second; a frame takes 1.5 or 20 ms
+    for (every, cost) in [(16.6, 1.5), (8.3, 1.5), (4.2, 1.5), (1.0, 1.5), (4.2, 20.0)] {
+      let (mut now, mut last, mut frames, mut late) = (0.0f64, None::<f64>, 0, 0.0f64);
+      let n = (1000.0 / every) as usize;
+      for i in 0..n {
+        now = now.max(i as f64 * every);
+        let since = last.map(|l| Duration::from_secs_f64((now - l) / 1000.0));
+        if pan_due(frame, since) {
+          late = late.max(now - i as f64 * every);
+          now += cost;
+          last = Some(now);
+          frames += 1;
+        }
+      }
+      assert!(frames <= 67, "{frames} frames with a report every {every} ms");
+      assert!(frames >= 25, "{frames} frames with a report every {every} ms");
+      assert!(late <= cost + 1.0, "{late} ms behind the finger");
+    }
   }
 
   #[test]

@@ -9,7 +9,7 @@
 //! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Contacts that draw go
 //! to the editor (with the coalesced history): the pen with every tool but text (with the hand it writes with the
 //! editor's tool), touch with a drawing tool; the stroke in progress is drawn and presented right in the window
-//! procedure, without waiting for GPUI. Mouse messages, and pen or touch acting as a mouse otherwise (the text tool,
+//! procedure, without waiting for GPUI, and so are the line of the lasso and the page moved by one finger. Mouse messages, and pen or touch acting as a mouse otherwise (the text tool,
 //! touch with the hand), are posted to the GPUI window with its coordinates, where the mouse meets the same router.
 //!
 //! The tip of a hovering pen or mouse ([`Hover`]) is the system cursor, which follows the pointer without a frame. Where
@@ -24,6 +24,7 @@
 )]
 
 use std::cell::{RefCell, RefMut};
+use std::ops::Not;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,8 @@ struct Shared {
   inking: std::cell::Cell<Option<u32>>,
   /// What the pen in contact does, and when it touched or last switched (`dwTime`).
   pen_contact: std::cell::Cell<Option<(PointerKind, u32)>>,
+  /// When a frame was last handed to the display.
+  presented: std::cell::Cell<Option<Instant>>,
   /// When the window procedure last drew the stroke in progress.
   wet_drawn: std::cell::Cell<Option<Instant>>,
   hover: Rc<Hover>,
@@ -140,6 +143,7 @@ impl Default for ChildWindowHost {
       parent: Default::default(),
       inking: Default::default(),
       pen_contact: Default::default(),
+      presented: Default::default(),
       wet_drawn: Default::default(),
       hover: Default::default(),
       pen_id: Default::default(),
@@ -152,6 +156,8 @@ impl Default for ChildWindowHost {
       cursor: Default::default(),
       touchpad: Default::default(),
     });
+    let direct = std::env::var(crate::pen::DIRECT_ENV);
+    shared.pen.set_direct(direct.is_ok_and(|v| v == "0").not());
     let way = std::env::var(tip_cursor::ENV).ok();
     shared.hover.set_way(Way::parse(way.as_deref()));
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
@@ -519,6 +525,7 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
         at,
         t_ms: info.dwTime as f64,
       });
+      render_moved(shared, hwnd);
       return true;
     }
     _ => {}
@@ -653,7 +660,26 @@ fn pen_sample(info: &POINTER_PEN_INFO, client: POINT, view: &View) -> Sample {
   }
 }
 
-/// Draws the page with the stroke in progress and presents it, right from the window procedure.
+/// Shows the page where the finger has moved it, right from the window procedure. The app moves its view with its next
+/// frame, which draws only what this one did not.
+fn render_moved(shared: &Shared, hwnd: HWND) {
+  let since = shared.presented.get().map(|t| t.elapsed());
+  let Some(view) = shared.pen.moved_view() else { return };
+  if !crate::pen::pan_due(frame_time(shared, hwnd), since) {
+    return;
+  }
+  let Ok(mut s) = shared.surface.try_borrow_mut() else {
+    return;
+  };
+  // at the edge of the page it stays
+  if let Some(s) = s.as_mut()
+    && s.shown != Some(s.full(&view))
+  {
+    present(shared, s, &view, true);
+  }
+}
+
+/// Draws the page with the stroke or lasso line in progress and presents it, right from the window procedure.
 fn render_wet(shared: &Shared) {
   let (Some(stroke), Some(view)) = (shared.pen.wet(), shared.pen.view()) else {
     return;
@@ -814,6 +840,7 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
   let end = Instant::now();
   shared.tickets.borrow_mut().spent();
   s.shown = Some(view);
+  shared.presented.set(Some(end));
   shared.hover.drawn(owed + (end - start), display, end);
   set_pointer(shared, preview.is_some());
   if trace::on() {
@@ -1185,6 +1212,11 @@ impl Host for ChildWindowHost {
 
   fn owes_frame(&self) -> bool {
     self.shared.tickets.borrow().owes_frame()
+  }
+
+  fn shows(&self, view: &View) -> bool {
+    let s = self.shared.surface.borrow();
+    s.as_ref().is_some_and(|s| s.shown == Some(s.full(view)))
   }
 
   fn wait_gpu(&self) {

@@ -87,6 +87,10 @@ pub trait Host {
   fn owes_frame(&self) -> bool {
     false
   }
+  /// The frame on screen shows this view already: the window procedure moved it with a finger.
+  fn shows(&self, _view: &View) -> bool {
+    false
+  }
   /// Blocks until the GPU finished the submitted work (for measurements).
   fn wait_gpu(&self);
   /// Releases the GPU resources, then any native window, before GPUI shuts down.

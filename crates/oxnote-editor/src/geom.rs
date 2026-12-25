@@ -118,6 +118,11 @@ pub fn contains(r: &Rect, p: Point) -> bool {
   p.x >= r.origin.x && p.x <= r.right() && p.y >= r.origin.y && p.y <= r.bottom()
 }
 
+/// Whether the lasso touching at `p` picks up the selection, which has these bounds, instead of drawing a line.
+pub fn picks_up(selection: Option<Rect>, p: Point) -> bool {
+  selection.is_some_and(|r| contains(&r, p))
+}
+
 #[cfg(test)]
 mod tests {
   use oxnote_core::{InkContent, InkPoint, InkTool, StrokeId};

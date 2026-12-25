@@ -472,9 +472,21 @@ Verify: a work count test, and the same deletion measured before and after with 
 
 ### M19-12 The lasso and a finger pan trail by a frame
 
-Status: open (laptop trace, 2026-12-25: input to present 16.1/18.1/22.9 ms, of which 10 to 14.5 ms in GPUI and 1.2 in the canvas).
+Status: built, to be tried on the laptop (trace before, 2026-12-25: input to present 16.1/18.1/22.9 ms, of which 10 to
+14.5 ms in GPUI and 1.2 in the canvas).
 
 Expected: like pen ink, drawn from the window procedure.
+
+Built (2026-12-25, `oxnote-desktop/src/pen.rs`, Windows host): the editor and the app still get every sample in order; the
+window procedure works out the same line and the same view from the same samples.
+
+- Lasso: the line is drawn with each sample, paced like ink. Not where the touch picks up the selection, nor while a lift
+  waits for the app, as nobody knows the selection then; if the editor has no line, the drawn one goes.
+- One finger: at most one frame for each the display shows, the app's next frame draws only what that one did not. Its
+  frame loads tiles and images as before. Two fingers zoom with the app's frame as before.
+- Text cursor, selection and lasso line are canvas strokes in page coordinates and move with the page; GPUI draws only the
+  zoom badge and "Loading..." over the canvas, which stay with the window.
+- `OXNOTE_DIRECT=0` is the way before, for a comparison.
 
 ### M19-13 Rare long holes without a frame
 

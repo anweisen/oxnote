@@ -20,6 +20,7 @@ pub use editor::{
   Context, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted, PdfReplacePlan,
   ShownBlock, Tool, UndoBatch,
 };
+pub use geom::picks_up;
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
 pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};

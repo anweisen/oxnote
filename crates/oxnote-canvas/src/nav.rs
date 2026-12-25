@@ -160,6 +160,12 @@ pub fn clamp(view: &mut View, content: Option<Rect>) {
   view.origin.y = view.origin.y.clamp(*ry.start(), *ry.end());
 }
 
+/// Moves the page along with a finger by this many pixels, as far as `content` goes.
+pub fn drag_by(view: &mut View, dx_px: f32, dy_px: f32, content: Option<Rect>) {
+  view.pan_px(dx_px, dy_px);
+  clamp(view, content);
+}
+
 fn zoom_to(view: &mut View, target: f32, anchor_px: Point) {
   let target = target.clamp(MIN_ZOOM, MAX_ZOOM);
   let anchored = anchor_px.x.is_finite() && anchor_px.y.is_finite();
@@ -361,8 +367,7 @@ impl Navigator {
   pub fn touch_pan(&mut self, view: &mut View, dx_px: f32, dy_px: f32, t_ms: f64) {
     self.fling = None;
     self.stop_glide();
-    view.pan_px(dx_px, dy_px);
-    clamp(view, self.content);
+    drag_by(view, dx_px, dy_px, self.content);
     if !self.reduced_motion {
       let cutoff = t_ms - FLING_WINDOW_MS;
       while self.samples.front().is_some_and(|s| s.t_ms < cutoff) {
