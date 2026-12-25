@@ -1126,6 +1126,205 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check(drawn > start && (await ops(page)) === drawn, "and the next one opens with it");
     });
 
+  // an open that arrives after mark_saved while looks/installation_after_saving finish still waits, and a failing
+  // in-flight save is not chained a second time nor forces a re-read of the target folder
+  const openWhileLooksAndDoubleFail = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await otherNotebook(page, "two");
+      await pick(page, "one");
+      const mine = await writer(page);
+      await stroke(page, 0.4);
+      // pause writeBack inside Promise.all(looks), after w.close() and viewer.mark_saved()
+      await page.evaluate(() => {
+        const close = FileSystemWritableFileStream.prototype.close;
+        const getFile = FileSystemFileHandle.prototype.getFile;
+        window.__afterClose = false;
+        window.__inLooks = false;
+        const gate = new Promise((go) => (window.__releaseLooks = go));
+        window.__restoreLooks = () => {
+          FileSystemWritableFileStream.prototype.close = close;
+          FileSystemFileHandle.prototype.getFile = getFile;
+        };
+        FileSystemWritableFileStream.prototype.close = async function () {
+          const r = await close.call(this);
+          window.__afterClose = true;
+          return r;
+        };
+        FileSystemFileHandle.prototype.getFile = async function () {
+          if (window.__afterClose && this.name.endsWith(".jsonl")) {
+            window.__afterClose = false;
+            window.__inLooks = true;
+            await gate;
+          }
+          return getFile.call(this);
+        };
+      });
+      await page.click("#save");
+      await page.waitForFunction(() => window.__inLooks);
+      check(!(await page.evaluate(() => window.oxnote.viewer().unsaved())), "unsaved is already false after mark_saved");
+      await page.evaluate(() => (window.__folder = "two"));
+      await page.click("label:has(#pick-folder)");
+      await status(page, "^saving one before the other notebook opens");
+      check((await writer(page)).notebook === mine.notebook, "open waits while looks finish");
+      await page.evaluate(() => {
+        window.__restoreLooks();
+        window.__releaseLooks();
+      });
+      await status(page, "pages, ");
+      check((await writer(page)).notebook !== mine.notebook, "then the other notebook opens cleanly");
+      const msg = await page.locator("#status").textContent();
+      check(!msg.includes("save stopped"), `status is not clobbered by the old save: ${msg}`);
+
+      // a failing in-flight save is awaited once (not retried) and does not re-list the target folder
+      await pick(page, "one");
+      await stroke(page, 0.5);
+      await page.evaluate(() => {
+        const create = FileSystemFileHandle.prototype.createWritable;
+        const entries = FileSystemDirectoryHandle.prototype.entries;
+        window.__createCalls = 0;
+        window.__twoLogLists = 0;
+        const gate = new Promise((go) => (window.__releaseFail = go));
+        window.__restoreFail = () => {
+          FileSystemFileHandle.prototype.createWritable = create;
+          FileSystemDirectoryHandle.prototype.entries = entries;
+        };
+        FileSystemFileHandle.prototype.createWritable = async function () {
+          window.__createCalls++;
+          await gate;
+          throw new DOMException("the drive is full", "QuotaExceededError");
+        };
+        FileSystemDirectoryHandle.prototype.entries = function () {
+          if (this.name === "log" && window.__folder === "two") window.__twoLogLists++;
+          return entries.call(this);
+        };
+      });
+      const said = [];
+      page.answer = (d) => said.push(d.message()) && d.dismiss();
+      await page.click("#save");
+      await page.waitForFunction(() => window.__createCalls === 1);
+      await page.evaluate(() => {
+        window.__folder = "two";
+        document.getElementById("status").textContent = "";
+      });
+      await page.click("label:has(#pick-folder)");
+      await status(page, "^saving one before the other notebook opens");
+      await page.evaluate(() => window.__releaseFail());
+      await status(page, "^not opened");
+      const counts = await page.evaluate(() => ({
+        creates: window.__createCalls,
+        lists: window.__twoLogLists,
+      }));
+      await page.evaluate(() => window.__restoreFail());
+      check(said.length === 1 && /the drive is full/.test(said[0]), `asked once with reason: ${said}`);
+      check(counts.creates === 1, `failing in-flight save is not run twice (createWritable=${counts.creates})`);
+      check(counts.lists === 1, `target logs are not re-listed after an immediate failure (lists=${counts.lists})`);
+    });
+
+  // a second stroke started during saveEdits while opening dropped files (dir === null) is also saved
+  const secondStrokeBeforeDrop = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await pick(page, "one");
+      const start = await ops(page);
+      const first = await stroke(page, 0.35);
+      await holdSaves(page);
+      const openDrop = page.evaluate(async (files) => {
+        const list = files.map(async ({ path, url }) => {
+          const file = new File([await (await fetch(url)).arrayBuffer()], path.split("/").at(-1));
+          return { path: `drop/${path}`, file };
+        });
+        return window.oxnote.open(await Promise.all(list));
+      }, files);
+      await status(page, "^saving one before the other notebook opens");
+      await page.waitForFunction(() => window.__closing);
+      // start a second stroke while the first save is in flight (left in progress for saveEdits to end and save)
+      await page.evaluate(() => window.oxnote.setTool("pen"));
+      const box = await page.locator("#canvas").boundingBox();
+      await page.mouse.move(box.x + box.width * 0.35, box.y + box.height * 0.65);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width * 0.55, box.y + box.height * 0.68);
+      await page.evaluate(() => window.__release());
+      await openDrop;
+      await page.mouse.up();
+      check(page.asked.length === 0, `no prompt when both strokes save before dropped files open: ${page.asked}`);
+      check(
+        (await opsInFolder(page, "one")) > start + first,
+        "a second stroke begun during saveEdits is saved before dropped files open",
+      );
+    });
+
+  // clicking Open folder, panning, wheeling or Fit width during page layout on a dropped or read-only notebook is not
+  // an unsaved edit and triggers no confirm or beforeunload
+  const nonEditsNotUnsaved = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await otherNotebook(page, "two");
+      // 1. dropped notebook (dir === null)
+      await page.evaluate(async (files) => {
+        const list = files.map(async ({ path, url }) => {
+          const file = new File([await (await fetch(url)).arrayBuffer()], path.split("/").at(-1));
+          return { path: `one/${path}`, file };
+        });
+        await window.oxnote.open(await Promise.all(list));
+      }, files);
+      await page.waitForFunction(() => !window.oxnote.viewer().opening());
+      const box = await page.locator("#canvas").boundingBox();
+      const holdPreparing = (p) =>
+        p.evaluate(() => {
+          const v = window.oxnote.viewer();
+          v.prepare_some = () => false;
+          const now = performance.now.bind(performance);
+          let t = now();
+          performance.now = () => (t += 100);
+          try {
+            v.show_page(0);
+          } finally {
+            performance.now = now;
+          }
+          return v.opening();
+        });
+      check(await holdPreparing(page), "dropped: page is preparing");
+      await page.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
+      await page.mouse.wheel(0, 60);
+      await page.keyboard.press("Control+0");
+      await page.evaluate(() => window.oxnote.viewer().pan(10, 10));
+      check(
+        !(await page.evaluate(() => window.oxnote.viewer().unsaved())),
+        "dropped: nav/FitWidth while opening is not unsaved",
+      );
+      await page.evaluate(() => {
+        window.__folder = "two";
+        document.getElementById("status").textContent = "";
+      });
+      await page.click("label:has(#pick-folder)");
+      await status(page, "pages, ");
+      check(page.asked.length === 0, `dropped: clicking Open folder while preparing triggers no confirm: ${page.asked}`);
+
+      // 2. read-only second tab (another tab holds the lock)
+      const second = await tab(context);
+      await pick(second, "two");
+      check((await writer(second)).read_only, "second tab is read-only");
+      check(await holdPreparing(second), "read-only tab: page is preparing");
+      await second.evaluate(() => {
+        const v = window.oxnote.viewer();
+        v.keep_touch_strokes();
+        v.pan(10, 10);
+        v.queue_fit_width();
+        v.queue_delete_selection(false);
+      });
+      check(
+        !(await second.evaluate(() => window.oxnote.viewer().unsaved())),
+        "read-only tab: queued inputs are not unsaved",
+      );
+      check(await closes(second), "read-only tab: closes without a spurious beforeunload prompt");
+    });
+
   // closes the page as a user does; false if the browser asks first, and it stays then
   async function closes(page) {
     const asked = new Promise((ok) => (page.answer = (d) => d.dismiss().then(() => ok(false))));
@@ -1376,6 +1575,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     lockUntilSaved,
     waitsNoMore,
     strokeAfterGivenUpWait,
+    openWhileLooksAndDoubleFail,
+    secondStrokeBeforeDrop,
+    nonEditsNotUnsaved,
     closeDuringSave,
     unsavedEdits,
     () => unsavedEditsStay(true),

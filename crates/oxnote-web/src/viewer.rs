@@ -189,6 +189,8 @@ struct Preparing {
   kept: Vec<Kept>,
   /// A kept click opens a text box: keys go to it.
   typing: bool,
+  /// Whether any kept action edits the notebook (not navigation, focus or repeat cancellation).
+  has_edits: bool,
 }
 
 /// Input for the page that is being opened.
@@ -751,7 +753,8 @@ impl Viewer {
     };
     let (kind, tool, now) = (pointer_kind(kind), self.tool, now_ms());
     let types = tool == Some(Tool::Text) && kind != PointerKind::Eraser && self.editable();
-    if !self.keep(Some(types), move |v| v.press(kind, tool, at, now)) {
+    let edits = self.paused().is_none();
+    if !self.keep(edits, Some(types), move |v| v.press(kind, tool, at, now)) {
       self.press(kind, tool, at, now);
     }
   }
@@ -805,7 +808,7 @@ impl Viewer {
   /// The pointer lifted at `t_ms` (`PointerEvent.timeStamp`, NaN if unknown); a touch stroke counts from then when a
   /// pen arrives.
   pub fn pointer_up(&mut self, t_ms: f64) {
-    if self.keep(None, move |v| v.pointer_up(t_ms)) {
+    if self.keep(true, None, move |v| v.pointer_up(t_ms)) {
       return;
     }
     // undo pressed before the lift runs before the stroke is recorded, never after
@@ -818,7 +821,7 @@ impl Viewer {
 
   /// Drops the stroke in progress (the browser cancelled the pointer).
   pub fn pointer_cancel(&mut self) {
-    if self.keep(None, |v| v.pointer_cancel()) {
+    if self.keep(false, None, |v| v.pointer_cancel()) {
       return;
     }
     self.edit(|e| e.pointer_cancel());
@@ -826,7 +829,7 @@ impl Viewer {
 
   /// Drops the touch gesture in progress as if it never happened (a palm, or the first of two fingers).
   fn palm_cancel(&mut self) {
-    if self.keep(None, |v| v.palm_cancel()) {
+    if self.keep(false, None, |v| v.palm_cancel()) {
       return;
     }
     self.edit(|e| e.palm_cancel());
@@ -917,7 +920,7 @@ impl Viewer {
   /// An action of the user's own: finger strokes before it are not a palm. The page calls it for any press or key
   /// outside the drawing stage (toolbar, page list, panels).
   pub fn keep_touch_strokes(&mut self) {
-    if self.keep(None, |v| v.keep_touch_strokes()) {
+    if self.keep(false, None, |v| v.keep_touch_strokes()) {
       return;
     }
     if let Some(o) = &mut self.opened {
@@ -986,7 +989,7 @@ impl Viewer {
     }
     if let Some(since) = palm.retract_since {
       let retract = move |v: &mut Viewer| v.edit(|e| e.retract_touch(since).map(drop));
-      if !self.keep(None, retract) {
+      if !self.keep(true, None, retract) {
         retract(self);
       }
     }
@@ -1067,7 +1070,7 @@ impl Viewer {
           v.nav.zoom_by(&mut v.view, factor, Point::new(at.0, at.1));
         }
       };
-      if !self.keep(None, drag) {
+      if !self.keep(false, None, drag) {
         drag(self);
       }
     }
@@ -1081,7 +1084,7 @@ impl Viewer {
       self.mouse_pan = None;
     }
     let route = self.router.up(id);
-    if route == Route::Release && !self.keep(None, move |v| v.nav.release(t_ms)) {
+    if route == Route::Release && !self.keep(false, None, move |v| v.nav.release(t_ms)) {
       self.nav.release(t_ms);
     }
     route_name(route).into()
@@ -1107,7 +1110,7 @@ impl Viewer {
     if self.opened.as_ref().is_some_and(|o| o.editor.in_gesture()) {
       return false;
     }
-    let kept = self.keep(None, move |v| {
+    let kept = self.keep(false, None, move |v| {
       v.wheel(dx, dy, delta_mode, ctrl, shift, pinch, x, y, ticks);
     });
     if kept {
@@ -1118,7 +1121,7 @@ impl Viewer {
 
   /// Stops a wheel glide or fling where the view is now; a zoom animation goes on (a key).
   pub fn stop_scroll(&mut self) {
-    if self.keep(None, |v| v.stop_scroll()) {
+    if self.keep(false, None, |v| v.stop_scroll()) {
       return;
     }
     self.nav.stop_scroll();
@@ -1126,7 +1129,7 @@ impl Viewer {
 
   /// Stops a glide, fling or zoom animation where the view is now (any pointer going down).
   pub fn stop_motion(&mut self) {
-    if self.keep(None, |v| v.stop_motion()) {
+    if self.keep(false, None, |v| v.stop_motion()) {
       return;
     }
     self.nav.stop();
@@ -1149,7 +1152,7 @@ impl Viewer {
   }
 
   pub fn undo(&mut self) {
-    if self.keep(Some(false), |v| v.undo()) {
+    if self.keep(true, Some(false), |v| v.undo()) {
       return;
     }
     self.flush_commands(None);
@@ -1163,7 +1166,7 @@ impl Viewer {
   }
 
   pub fn redo(&mut self) {
-    if self.keep(Some(false), |v| v.redo()) {
+    if self.keep(true, Some(false), |v| v.redo()) {
       return;
     }
     self.flush_commands(None);
@@ -1177,7 +1180,7 @@ impl Viewer {
   }
 
   pub fn delete_selection(&mut self) {
-    if self.keep(None, |v| v.delete_selection()) {
+    if self.keep(true, None, |v| v.delete_selection()) {
       return;
     }
     self.flush_commands(None);
@@ -1190,7 +1193,7 @@ impl Viewer {
   /// Queues an undo step for the next animation frame, coalesced with any other repeats.
   /// Whether it needs that frame.
   pub fn queue_undo(&mut self, repeat: bool) -> bool {
-    if self.keep(Some(false), move |v| {
+    if self.keep(true, Some(false), move |v| {
       v.queue_undo(repeat);
     }) {
       return false;
@@ -1202,7 +1205,7 @@ impl Viewer {
   /// Queues a redo step for the next animation frame, coalesced with any other repeats.
   /// Whether it needs that frame.
   pub fn queue_redo(&mut self, repeat: bool) -> bool {
-    if self.keep(Some(false), move |v| {
+    if self.keep(true, Some(false), move |v| {
       v.queue_redo(repeat);
     }) {
       return false;
@@ -1213,7 +1216,7 @@ impl Viewer {
 
   /// Queues deleting the selection for the next animation frame.
   pub fn queue_delete_selection(&mut self, repeat: bool) {
-    if self.keep(None, move |v| v.queue_delete_selection(repeat)) {
+    if self.keep(true, None, move |v| v.queue_delete_selection(repeat)) {
       return;
     }
     self.commands.push_delete_selection(repeat);
@@ -1229,7 +1232,8 @@ impl Viewer {
     };
     if self.opening() {
       let key = key.to_owned();
-      return self.keep(Some(k != TextKey::Blur), move |v| {
+      let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
+      return self.keep(writes, Some(k != TextKey::Blur), move |v| {
         v.queue_text_key(&key, ctrl, shift, repeat);
       });
     }
@@ -1261,7 +1265,7 @@ impl Viewer {
       return;
     }
     if self.opening() {
-      self.keep(None, move |v| v.queue_text_input(&s, repeat));
+      self.keep(true, None, move |v| v.queue_text_input(&s, repeat));
       return;
     }
     self.commands.push_text_insert(&s, repeat);
@@ -1269,7 +1273,7 @@ impl Viewer {
 
   /// Queues a Fit width zoom for the next animation frame.
   pub fn queue_fit_width(&mut self) {
-    if self.keep(None, |v| v.queue_fit_width()) {
+    if self.keep(false, None, |v| v.queue_fit_width()) {
       return;
     }
     self.commands.push_fit_width();
@@ -1279,7 +1283,7 @@ impl Viewer {
   pub fn cancel_key_repeats(&mut self, key: &str) {
     if self.opening() {
       let key = key.to_owned();
-      self.keep(None, move |v| v.cancel_key_repeats(&key));
+      self.keep(false, None, move |v| v.cancel_key_repeats(&key));
       return;
     }
     match key.to_ascii_lowercase().as_str() {
@@ -1312,7 +1316,7 @@ impl Viewer {
 
   /// Drops all pending key-repeat backlog (window blur).
   pub fn cancel_all_key_repeats(&mut self) {
-    if self.keep(None, |v| v.cancel_all_key_repeats()) {
+    if self.keep(false, None, |v| v.cancel_all_key_repeats()) {
       return;
     }
     self.commands.cancel_all_repeats();
@@ -1358,13 +1362,13 @@ impl Viewer {
     let Some(k) = text_key(key, ctrl, shift) else {
       return false;
     };
+    let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
     if self.opening() {
       let key = key.to_owned();
-      return self.keep(Some(k != TextKey::Blur), move |v| {
+      return self.keep(writes, Some(k != TextKey::Blur), move |v| {
         v.text_key(&key, ctrl, shift);
       });
     }
-    let writes = !matches!(k, TextKey::Move(..) | TextKey::Vertical { .. } | TextKey::Blur);
     if writes && self.refuse_paused() {
       return true;
     }
@@ -1384,8 +1388,9 @@ impl Viewer {
   /// Typed or IME-committed text for the open text box.
   pub fn text_input(&mut self, s: &str) {
     if self.opening() {
+      let edits = s.chars().any(|c| c == '\n' || !c.is_control());
       let s = s.to_owned();
-      self.keep(None, move |v| v.text_input(&s));
+      self.keep(edits, None, move |v| v.text_input(&s));
       return;
     }
     let s: String = s.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
@@ -1416,8 +1421,9 @@ impl Viewer {
 
   pub fn text_paste(&mut self, s: &str) {
     if self.opening() {
+      let edits = !s.is_empty();
       let s = s.to_owned();
-      self.keep(None, move |v| v.text_paste(&s));
+      self.keep(edits, None, move |v| v.text_paste(&s));
       return;
     }
     self.flush_commands(None);
@@ -1429,7 +1435,7 @@ impl Viewer {
 
   /// Closes the open text box, writing what was typed (Save does this first).
   pub fn text_blur(&mut self) {
-    if self.keep(Some(false), |v| v.text_blur()) {
+    if self.keep(false, Some(false), |v| v.text_blur()) {
       return;
     }
     self.flush_commands(None);
@@ -1456,12 +1462,11 @@ impl Viewer {
     self.opened.as_ref().map_or_else(Vec::new, |o| o.changed_files())
   }
 
-  /// Whether edits would be lost with this page: what is not in the folder ([`Opened::unsaved`]), and input that is not
-  /// an edit yet. A stroke that is being drawn is not counted.
+  /// Whether edits would be lost with this page: what is not in the folder ([`Opened::unsaved`]), and queued editing
+  /// input that is not an edit yet. A stroke that is being drawn is not counted.
   pub fn unsaved(&self) -> bool {
-    let kept = |p: &Preparing| p.kept.iter().any(|k| matches!(k, Kept::Do(_)));
-    let waiting = !self.commands.is_empty() || self.preparing.as_ref().is_some_and(kept);
-    self.opened.as_ref().is_some_and(|o| o.unsaved()) || (waiting && self.editable())
+    let waiting = self.commands.has_edits() || self.preparing.as_ref().is_some_and(|p| p.has_edits);
+    self.opened.as_ref().is_some_and(|o| o.unsaved()) || (waiting && self.editable() && self.paused().is_none())
   }
 
   /// The page wrote the first `len` bytes of `path` (from `changed_files`, bytes from `file_bytes`) into the folder.
@@ -1486,21 +1491,21 @@ impl Viewer {
   }
 
   pub fn pan(&mut self, dx_px: f32, dy_px: f32) {
-    if self.keep(None, move |v| v.pan(dx_px, dy_px)) {
+    if self.keep(false, None, move |v| v.pan(dx_px, dy_px)) {
       return;
     }
     self.nav.pan(&mut self.view, dx_px, dy_px);
   }
 
   pub fn zoom_at(&mut self, factor: f32, x_px: f32, y_px: f32) {
-    if self.keep(None, move |v| v.zoom_at(factor, x_px, y_px)) {
+    if self.keep(false, None, move |v| v.zoom_at(factor, x_px, y_px)) {
       return;
     }
     self.nav.zoom_by(&mut self.view, factor, Point::new(x_px, y_px));
   }
 
   pub fn fit_width(&mut self) {
-    if self.keep(None, |v| v.fit_width()) {
+    if self.keep(false, None, |v| v.fit_width()) {
       return;
     }
     self.nav.stop();
@@ -1674,12 +1679,13 @@ impl Viewer {
     s
   }
 
-  /// Keeps what the user does for the page that is being opened; false: there is none, it is to be done now. `types`:
-  /// whether a text box is open after it, `None` for as before.
-  fn keep(&mut self, types: Option<bool>, f: impl FnOnce(&mut Viewer) + 'static) -> bool {
+  /// Keeps what the user does for the page that is being opened; false: there is none, it is to be done now. `edits`:
+  /// whether it can change the notebook. `types`: whether a text box is open after it, `None` for as before.
+  fn keep(&mut self, edits: bool, types: Option<bool>, f: impl FnOnce(&mut Viewer) + 'static) -> bool {
     let Some(p) = self.preparing.as_mut().filter(|p| p.switch) else {
       return false;
     };
+    p.has_edits |= edits;
     p.typing = types.unwrap_or(p.typing);
     p.kept.push(Kept::Do(Box::new(f)));
     true
@@ -1796,6 +1802,7 @@ impl Viewer {
       blocks: Vec::new(),
       kept: Vec::new(),
       typing: false,
+      has_edits: false,
     });
   }
 

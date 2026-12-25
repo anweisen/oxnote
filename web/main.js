@@ -618,18 +618,27 @@ const unsaved = () => inking || viewer.unsaved();
 // when that open is given up. Returns why it is not saved, and whether something was written: the log is not as it was
 // read any more then
 async function saveEdits(wanted) {
+  const start = filesSaved;
   let wrote = false;
+  for (let w = 0; w < 5 && wanted() && (running?.notebook === opens || savingFor?.notebook === opens); w++) {
+    status(`saving ${folder.name} before the other notebook opens...`);
+    const active = running;
+    const why = await saving;
+    if (active?.wrote || filesSaved !== start) wrote = true;
+    if (!wanted()) return { wrote, why: null };
+    if (why && unsaved()) return { wrote, why };
+  }
   // edits go on while it writes
   for (let i = 0; i < 5 && wanted() && unsaved(); i++) {
     // a stroke that cannot be saved goes on: the other notebook may not open
     if (!folder) return { wrote, why: "it was not opened from a folder this page may write to" };
     if (inking && mayStillWrite()) endStroke();
     status(`saving ${folder.name} before the other notebook opens...`);
-    wrote = true;
     const why = await save(false);
+    if (filesSaved !== start) wrote = true;
     if (why) return { wrote, why };
   }
-  return { wrote, why: wanted() && unsaved() ? "somebody still edits it" : null };
+  return { wrote: wrote || filesSaved !== start, why: wanted() && unsaved() ? "somebody still edits it" : null };
 }
 
 // files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
@@ -688,6 +697,19 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   let { wrote, why } = await saveEdits(wanted);
   if (wrote) steady = false;
   if (mine !== openLocks) return;
+  let dropped = false;
+  const keepOrDrop = () => {
+    if (dropped || !unsaved()) return true;
+    if (confirm(`Edits of the open notebook cannot be saved: ${why}. Open the other one and lose them?`)) {
+      return (dropped = true);
+    }
+    viewer.drop_files("");
+    status(`not opened: the open notebook has edits that are not saved (${why})`);
+    if (!dir) settleLocks();
+    return false;
+  };
+  // ask before re-listing the target folder when saving already failed
+  if (why && !keepOrDrop()) return;
   // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
   try {
     for (let i = 0; i < 5 && dir && root !== undefined; i++) {
@@ -712,12 +734,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     viewer.drop_files("");
     return status(`not opened: ${messageOf(e)}`);
   }
-  if (unsaved() && !confirm(`Edits of the open notebook cannot be saved: ${why}. Open the other one and lose them?`)) {
-    viewer.drop_files("");
-    status(`not opened: the open notebook has edits that are not saved (${why})`);
-    if (!dir) settleLocks();
-    return;
-  }
+  if (!keepOrDrop()) return;
   try {
     viewer.set_installation(stored ?? undefined);
     if (locks) viewer.set_locks(JSON.stringify(locks), false);
@@ -1202,8 +1219,12 @@ async function readNews(notebook) {
 
 // saves run one after the other
 let saving = Promise.resolve();
-// the one that runs, with the lock it writes under: {notebook, lock}
+// the one that runs, with the lock it writes under: {notebook, lock, wrote}
 let running = null;
+// the newest queued save, set synchronously so an open never races ahead before its microtask starts
+let savingFor = null;
+// total files written back across saves, so saveEdits knows whether anything actually reached disk
+let filesSaved = 0;
 
 const ownLock = () => {
   const writer = writerNow();
@@ -1216,12 +1237,17 @@ const ownLock = () => {
 function save(pressed = true) {
   if (!viewer || !folder) return;
   const notebook = opens;
+  const pending = { notebook };
+  savingFor = pending;
   saving = saving.then(async () => {
-    if (notebook !== opens) return;
+    if (notebook !== opens) {
+      if (savingFor === pending) savingFor = null;
+      return;
+    }
     try {
       // a tab that only reads says why
       if (!mayStillWrite()) return paused() ? pauseReason() : undefined;
-      running = { notebook, lock: ownLock() };
+      running = { notebook, lock: ownLock(), wrote: false };
       return await writeBack(notebook, pressed);
     } catch (e) {
       status(`saving failed: ${messageOf(e)}`);
@@ -1230,6 +1256,7 @@ function save(pressed = true) {
       return messageOf(e);
     } finally {
       running = null;
+      if (savingFor === pending) savingFor = null;
       if (notebook !== opens) await tendLocks().catch(() => {});
     }
   });
@@ -1260,7 +1287,11 @@ async function writeBack(notebook, pressed) {
       for (const path of paths) {
         if (moved()) break;
         const done = await writeFile(target, path, moved, looks);
-        if (done) saved++;
+        if (done) {
+          saved++;
+          filesSaved++;
+          if (running) running.wrote = true;
+        }
         foreign = done === false;
         if (foreign) break;
       }
@@ -1647,7 +1678,7 @@ function input() {
   document.addEventListener("visibilitychange", shownOrHidden);
   // the browser asks before it closes the tab: with the tab goes what is not saved, and the lock, while the file may
   // still be replaced
-  window.addEventListener("beforeunload", (e) => (running || (viewer && unsaved())) && e.preventDefault());
+  window.addEventListener("beforeunload", (e) => (running || savingFor || (viewer && unsaved())) && e.preventDefault());
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => {
     if (!viewer) return;

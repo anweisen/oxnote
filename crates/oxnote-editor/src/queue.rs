@@ -125,6 +125,25 @@ impl CommandQueue {
     self.items.clear();
   }
 
+  /// Whether any queued command edits the notebook (excludes navigation, caret motion and focus changes).
+  pub fn has_edits(&self) -> bool {
+    self.items.iter().any(|c| match c {
+      QueuedCommand::Undo { .. }
+      | QueuedCommand::Redo { .. }
+      | QueuedCommand::DeleteSelection { .. }
+      | QueuedCommand::TextInsert { .. }
+      | QueuedCommand::TextEnter { .. }
+      | QueuedCommand::TextBackspace { .. }
+      | QueuedCommand::TextDelete { .. }
+      | QueuedCommand::TextToggleBold
+      | QueuedCommand::TextToggleItalic => true,
+      QueuedCommand::TextMove { .. }
+      | QueuedCommand::TextVertical { .. }
+      | QueuedCommand::TextBlur
+      | QueuedCommand::FitWidth => false,
+    })
+  }
+
   /// True when a queued command will close any currently open text box before subsequent keys execute.
   pub fn closes_text_box(&self) -> bool {
     self.items.iter().any(|c| {
@@ -702,5 +721,33 @@ mod tests {
     assert_eq!(q.len(), 2);
     assert_eq!(q.pop_front(), Some(QueuedCommand::Undo { count: 2, repeats: 1 }));
     assert_eq!(q.pop_front(), Some(QueuedCommand::Redo { count: 1, repeats: 0 }));
+  }
+
+  #[test]
+  fn has_edits_ignores_navigation_and_focus_commands() {
+    let mut q = CommandQueue::new();
+    assert!(!q.has_edits());
+    q.push_fit_width();
+    q.push_text_move(Motion::Left, false, false);
+    q.push_text_vertical(true, false, false);
+    q.push_text_blur();
+    assert!(!q.has_edits());
+
+    let mutating: [fn(&mut CommandQueue); 9] = [
+      |q| q.push_undo(false),
+      |q| q.push_redo(false),
+      |q| q.push_delete_selection(false),
+      |q| q.push_text_insert("x", false),
+      |q| q.push_text_enter(false),
+      |q| q.push_text_backspace(false),
+      |q| q.push_text_delete(false),
+      |q| q.push_text_toggle_bold(),
+      |q| q.push_text_toggle_italic(),
+    ];
+    for push in mutating {
+      let mut q = CommandQueue::new();
+      push(&mut q);
+      assert!(q.has_edits());
+    }
   }
 }
