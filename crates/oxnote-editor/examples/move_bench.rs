@@ -157,6 +157,8 @@ fn main() {
             ("sheet", "beside", 5.0),
             ("sheet", "picture", 1600.0),
             ("sheet", "nudged", 100.0),
+            // only strokes reach a picture, not the pictures with them
+            ("group", "nudged", 100.0),
           ])
         {
           let row = [

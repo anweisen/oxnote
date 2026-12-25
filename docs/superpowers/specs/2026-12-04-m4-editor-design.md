@@ -125,10 +125,14 @@ reports.
   not lie on that part before, or it hides all of the part now (M18-6, `editor/raise.rs`). Otherwise nothing changes
   its order. Edges that only touch hide nothing. One undo step. The ink anchored to a moved block counts as one part per
   layer.
-  - It stays below all the same if on top it would hide something that is not selected, lay on a block of it and was in
-    sight: strokes, text boxes, pictures. A sheet that is moved a little never hides the notes on it, but then a part of
-    it can be below the picture it ran into. A picture that would hide all of the sheet does not keep it below: one of
-    the two has to be hidden.
+  - It stays below all the same if on top it would hide something that is not selected, was in sight and lay on a
+    visible part of a block of it that goes up: strokes, text boxes, pictures. A sheet that is moved a little never
+    hides the notes on it, but then a part of it can be below the picture it ran into. These keep nothing below:
+    - a note that lies on the sheet only where other pictures hide the sheet, such as one on the margin of the next
+      sheet, which overlaps this one: it lies on that one. Several pictures count together;
+    - a note on a selected block that nobody sees or that does not go up;
+    - what would be hidden without going on top, too, as by a picture above both;
+    - a picture that would hide all of the sheet: one of the two has to be hidden.
   - What is anchored to a selected block goes with it, selected or not: the annotations of a PDF page stay on it. Two
     blocks can show the same PDF page, and ink anchored to that page is on the lower one: if that one goes above the
     other, its ink is anchored to the block instead.

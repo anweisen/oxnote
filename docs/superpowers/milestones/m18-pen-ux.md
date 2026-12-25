@@ -289,10 +289,10 @@ Status: implemented, review open (2026-12-24; from the review of M18-5).
 - A selection with pictures, text boxes, PDF pages or files goes above everything on the page, in its order, if it runs
   into a picture, PDF page or text box with a picture above it that would hide a visible part of it: one that did not
   lie on that part before, or that hides all of it now. Else nothing changes its order, and neither does it if on top it
-  would hide notes, text or pictures that lay on it in sight and are not selected: a sheet moved by a few points keeps
-  its notes, also if it begins to overlap the next one. One undo step. Annotations go with their PDF page. What a
-  selected picture hides stays hidden below it, what another one hides completely stays in its place, and pictures set
-  as background never go up.
+  would hide notes, text or pictures that lay on a visible part of it in sight and are not selected: a sheet moved by a
+  few points keeps its notes, also if it begins to overlap the next one. Notes on another sheet between do not count.
+  One undo step. Annotations go with their PDF page. What a selected picture hides stays hidden below it, what another
+  one hides completely stays in its place, and pictures set as background never go up.
   Rules: `specs/2026-12-04-m4-editor-design.md`.
 - No new operation and no new format: blocks get a new `pos`, ink of a shared layer moves with `move_strokes`. The new
   keys are made from the old ones, so two devices that raise some of the same things agree on their order. A move
@@ -301,8 +301,9 @@ Status: implemented, review open (2026-12-24; from the review of M18-5).
 - Drop before M18-6 (b3b0097) and with it (`--example move_bench`, fastest of 5 to 8 runs, ms, 20,000 strokes in 200
   blocks). Beside a picture, no new order: 200 strokes and 5 pictures 0.98 and 0.99, 2,000 strokes 8.83 and 8.73. Onto a
   later picture, where all of it was hidden before: 1.27 and 1.34, 10.41 and 10.61, a PDF page with 2,000 strokes 4.42
-  and 5.55. A sheet nudged into the next picture that stays below for its notes: 0.24 and 0.27 with 20 selected strokes,
-  9.80 and 10.11 with 2,000. Picking up is level.
+  and 5.55. Picking up is level. The look at the order alone (2026-12-25, both page sizes) takes 0.006 to 0.02 ms beside
+  a picture and 0.02 to 0.03 ms for a sheet nudged into the next picture that stays below for its notes, with 20 as with
+  2,000 selected strokes: of a drop of 0.3 and 10 ms.
 - The canvas shows the new order at once. If ink drawn as one has to be split for it, the page is prepared in the next
   pause, not on the drop. Limit: after the undo of such a raise a picture that goes back between ink drawn as one is
   below all of it until that pause, also below strokes it hides (5,745 wrong pixels in a probe), longer while somebody

@@ -1187,9 +1187,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Some(ref mut t) => {
         let prev = cur.clone().expect("checked");
         // what the store has needs no rounding: a page that moves may carry thousands of strokes
-        own(t, id, !check && prev.block.content != t.block.content);
-        let next = Arc::clone(t);
         let content_changed = prev.block.content != t.block.content;
+        own(t, id, !check && content_changed);
+        let next = Arc::clone(t);
         let entry = batch.ensure_block_virtual(id, page, Some(Arc::clone(&prev)));
         entry.cur = Some(Arc::clone(&next));
         if content_changed && let BlockContent::Ink(ink) = &next.block.content {
