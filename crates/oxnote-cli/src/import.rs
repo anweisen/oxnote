@@ -7,7 +7,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use oxnote_core::ContentHash;
-use oxnote_import_one::{AssetSink, ImportError, import_path_with_sink};
+use oxnote_import_one::{AssetSink, ImportError, ImportOptions, import_path_with_sink_and_options};
 use oxnote_store::{FsStorage, Storage, Store, asset_path, into_page_op_batches};
 use uuid::Uuid;
 
@@ -162,7 +162,7 @@ fn apply_import<C: Storage>(mut store: Store<FsStorage, C>, nb: oxnote_core::Not
   Ok(count)
 }
 
-pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> Result<()> {
+pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool, options: &ImportOptions) -> Result<()> {
   if out.is_symlink() || (out.exists() && (!out.is_dir() || fs::read_dir(out)?.next().is_some())) {
     bail!("{} exists and is not an empty folder", out.display());
   }
@@ -189,7 +189,8 @@ pub fn import(source: &Path, out: &Path, device: Option<Uuid>, cache: bool) -> R
   }
   let pending = PendingImport(tmp);
   let mut sink = StoreAssetSink(FsStorage::new(&pending.0));
-  let import = import_path_with_sink(source, &mut sink).with_context(|| format!("importing {}", source.display()))?;
+  let import = import_path_with_sink_and_options(source, &mut sink, options)
+    .with_context(|| format!("importing {}", source.display()))?;
   for w in &import.warnings {
     eprintln!("warning: {w}");
   }

@@ -2028,4 +2028,28 @@ mod tests {
       .is_err()
     );
   }
+
+  #[test]
+  fn open_files_imports_onenote_backup_folder() {
+    let older = std::fs::read(testdata("onenote-rs/New Section 1.one")).unwrap();
+    let newer = std::fs::read(testdata("onenote-oracle/page-backgrounds.one")).unwrap();
+    let files = vec![
+      ("Backup/Physics (On 2025-11-01).one".into(), newer),
+      ("Backup/Physics (On 2025-11-15).one".into(), older.clone()),
+      ("Backup/Lectures/Week 1 (Am 01.11.2025).one".into(), older),
+      ("Backup/Lectures/Week 1 (Am 15.11.2025).one".into(), b"corrupt".to_vec()),
+    ];
+    let opened = open_files(files, Vec::new(), &installation(), Vec::new()).unwrap();
+    let (rows, pages) = tree_from_index(&opened.editor.index());
+    let labels: Vec<&str> = rows
+      .iter()
+      .filter(|r| r.page.is_none())
+      .map(|r| r.label.as_str())
+      .collect();
+    assert_eq!(labels, vec!["Lectures", "Week 1", "Physics"]);
+    // 1 page in Week 1 (fallback from corrupt newest copy) + 16 pages in Physics (newest by content).
+    assert_eq!(pages.len(), 17);
+    assert!(opened.warnings.iter().any(|w| w.contains("newest by content")));
+    assert!(opened.warnings.iter().any(|w| w.contains("fallback")));
+  }
 }

@@ -665,3 +665,58 @@ fn a_cloned_installation_writes_as_a_new_device() {
   std::fs::remove_dir_all(&home).unwrap();
   std::fs::remove_dir_all(&clone).unwrap();
 }
+
+#[test]
+fn import_and_info_on_onenote_backup_folder() {
+  let home = temp_dir("backup-cli");
+  let backup = home.join("CloudBackup");
+  std::fs::create_dir_all(backup.join("Group")).unwrap();
+  let older = testdata("onenote-rs/New Section 1.one");
+  let newer = testdata("onenote-oracle/page-backgrounds.one");
+  let lab_older = testdata("onenote-rs/New Section Group/New Section 2.one");
+  let lab_newer = testdata("joplin-converter/Printout.one");
+  // Newer content has an older filename date; default import picks by content, --backup-date picks by date.
+  std::fs::copy(&newer, backup.join("Physics (On 2025-11-01).one")).unwrap();
+  std::fs::copy(&older, backup.join("Physics (On 2025-11-15).one")).unwrap();
+  std::fs::copy(&lab_older, backup.join("Group/Lab (Am 01.11.2025).one")).unwrap();
+  std::fs::copy(&lab_newer, backup.join("Group/Lab (Am 15.11.2025).one")).unwrap();
+
+  std::fs::copy(&newer, backup.join("Group/Other (On 2025-11-01).one")).unwrap();
+  let store_default = home.join("Default.oxnote");
+  ok(oxnote(&home, &[&"import", &backup, &store_default]));
+  let info_default = ok(oxnote(&home, &[&"info", &store_default]));
+  assert!(info_default.contains("section \"Physics\" (16 pages"), "{info_default}");
+  assert!(info_default.contains("section \"Other\" (16 pages"), "{info_default}");
+  assert!(info_default.contains("group \"Group\""), "{info_default}");
+  assert!(info_default.contains("section \"Lab\" (1 pages"), "{info_default}");
+  assert!(info_default.contains("1 pdf pages"), "{info_default}");
+  assert!(!info_default.contains("(On "), "{info_default}");
+  assert!(!info_default.contains("(Am "), "{info_default}");
+
+  // With --backup-date 2025-11-05, Lab selects the 2025-11-01 copy (2 pages) instead of 2025-11-15 (1 pdf page).
+  let store_dated = home.join("Dated.oxnote");
+  ok(oxnote(
+    &home,
+    &[&"import", &backup, &store_dated, &"--backup-date", &"2025-11-05"],
+  ));
+  let info_dated = ok(oxnote(&home, &[&"info", &store_dated]));
+  assert!(info_dated.contains("section \"Lab\" (2 pages"), "{info_dated}");
+
+  // `info --backup-date` matches the imported notebook and rejects --backup-date on an oxnote store folder.
+  let info_direct = ok(oxnote(
+    &home,
+    &[&"info", &backup, &"--backup-date", &"2025-11-05", &"--warnings"],
+  ));
+  assert!(info_direct.contains("section \"Lab\" (2 pages"), "{info_direct}");
+  assert!(info_direct.contains("no backup copy on 2025-11-05"), "{info_direct}");
+
+  let bad = oxnote(&home, &[&"info", &store_dated, &"--backup-date", &"2025-11-05"]);
+  assert!(!bad.status.success());
+  assert!(
+    String::from_utf8_lossy(&bad.stderr).contains("--backup-date only applies to OneNote backup folders"),
+    "{}",
+    String::from_utf8_lossy(&bad.stderr)
+  );
+
+  std::fs::remove_dir_all(&home).unwrap();
+}

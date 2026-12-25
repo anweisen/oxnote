@@ -13,6 +13,7 @@ mkdir -p fuzz/corpus/import_notebook && cp testdata/**/*.onetoc2 fuzz/corpus/imp
 |---|---|
 | `import_section` | bytes as a `.one` section through `import_section_bytes`, then JSON/Markdown/HTML export |
 | `import_notebook` | bytes as a `.onetoc2` in a `MemoryFiles` set next to two real sections, through `import_files` |
+| `backup_names` | UTF-8 strings as OneNote backup filenames, `--backup-date` values and `MemoryFiles` backup groups through `parse_backup_stem` and `import_files_with_options` |
 | `replay_segment` | bytes as a log segment of a notebook folder (from two devices, read in two steps) through `oxnote_store::Store`: open, refresh, materialize, and a snapshot must reopen to the same notebook; seeds are segments of fresh imports |
 | `cache_codec` | snapshot payloads from a public ink import, stripped of the 8-byte header and 32-byte checksum. The target restores both for each reader and checks index and page round trips and block lookups. |
 | `stroke_builder` | bytes as pen, mouse or touch events (coalesced and predicted samples, NaN and huge values) through `oxnote_ink::StrokeBuilder`: no panic, finite wet points, canonical stored stroke |

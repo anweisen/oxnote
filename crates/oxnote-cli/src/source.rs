@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use oxnote_core::{AssetSource, Notebook, NotebookId, NotebookIndex, Page, PageId};
-use oxnote_import_one::{Import, import_path};
+use oxnote_import_one::{Import, ImportOptions, import_path_with_options};
 use oxnote_store::local::{LocalInstallation, WriterLock};
 use oxnote_store::{FsStorage, Storage, Store, notebook_id_in};
 use uuid::Uuid;
@@ -25,11 +25,19 @@ pub fn is_store(path: &Path) -> bool {
 
 /// With `cache`, a notebook folder starts from a fitting snapshot in the snapshot cache and updates it when idle.
 pub fn load(path: &Path, cache: bool) -> Result<Opened> {
+  load_with_options(path, cache, &ImportOptions::default())
+}
+
+/// Like [`load`], forwarding [`ImportOptions`] when reading a OneNote source.
+pub fn load_with_options(path: &Path, cache: bool, options: &ImportOptions) -> Result<Opened> {
   if is_store(path) {
+    if options.backup_date.is_some() {
+      bail!("--backup-date only applies to OneNote backup folders");
+    }
     // A reader needs no installation id. Its own cache uses the nil device.
     return Ok(Opened::Store(Box::new(open_reader(path, cache)?)));
   }
-  let import = import_path(path).with_context(|| format!("importing {}", path.display()))?;
+  let import = import_path_with_options(path, options).with_context(|| format!("importing {}", path.display()))?;
   Ok(Opened::Imported(import))
 }
 

@@ -40,3 +40,5 @@ sav = "sav"
 ot = "ot"
 # TME_LEAVE (Win32 TrackMouseEvent)
 tme = "tme"
+# Czech/Slovenian OneNote backup date prefix ("on")
+dne = "dne"

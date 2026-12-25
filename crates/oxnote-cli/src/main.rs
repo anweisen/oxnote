@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use oxnote_core::{BlockCounts, IndexEntry, NotebookIndex};
 use oxnote_export::{Format, Selection};
+use oxnote_import_one::{BackupDate, ImportOptions};
 use uuid::Uuid;
 
 /// clap wants a `&'static str` without its `string` feature.
@@ -43,6 +44,9 @@ enum Command {
     /// Also list every import warning.
     #[arg(long)]
     warnings: bool,
+    /// For a OneNote backup folder, inspect the copy on or before this date (YYYY-MM-DD) instead of newest by content.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    backup_date: Option<BackupDate>,
   },
   /// Convert to JSON (the oxnote model), Markdown or HTML.
   Convert {
@@ -64,6 +68,9 @@ enum Command {
     /// Device id to write as; default: the one in the config directory, created on first use.
     #[arg(long)]
     device: Option<Uuid>,
+    /// For a OneNote backup folder, import the copy on or before this date (YYYY-MM-DD) instead of newest by content.
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    backup_date: Option<BackupDate>,
   },
   /// Place the pages of a PDF on a page of an oxnote notebook folder, stacked downwards (one undo step in the app).
   InsertPdf {
@@ -126,8 +133,13 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<()> {
   let cache = !cli.no_cache;
   match cli.command {
-    Command::Info { path, warnings } => {
-      let opened = source::load(&path, cache)?;
+    Command::Info {
+      path,
+      warnings,
+      backup_date,
+    } => {
+      let options = ImportOptions { backup_date };
+      let opened = source::load_with_options(&path, cache, &options)?;
       let index = opened.index();
       let found = opened.warnings();
       print_tree(&index);
@@ -168,7 +180,15 @@ fn run(cli: Cli) -> Result<()> {
       println!("{}", serde_json::to_string_pretty(&probe::probe(&path, cache))?);
     }
     Command::Status { path } => status(&path, cache)?,
-    Command::Import { source, out, device } => import::import(&source, &out, device, cache)?,
+    Command::Import {
+      source,
+      out,
+      device,
+      backup_date,
+    } => {
+      let options = ImportOptions { backup_date };
+      import::import(&source, &out, device, cache, &options)?
+    }
     Command::InsertPdf {
       notebook,
       pdf,

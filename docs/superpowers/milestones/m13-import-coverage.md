@@ -1,6 +1,6 @@
 # M13 Import coverage
 
-Status: open (after M9). Goal: everything a OneNote user has can be imported or is clearly reported.
+Status: in progress (after M9). Goal: everything a OneNote user has can be imported or is clearly reported.
 
 Spec: none.
 Plan: none.
@@ -24,7 +24,7 @@ colour and width.
 
 ### M13-3 Import from OneNote's local backup folder
 
-Status: open.
+Status: done.
 
 Problem: for notebooks that live only in the cloud, OneNote's local backup folder is often the only local copy; it
 holds dated section copies without a `.onetoc2`, which the importer does not understand.
@@ -32,6 +32,15 @@ holds dated section copies without a `.onetoc2`, which the importer does not und
 Expected: dated copies are grouped per section and the newest by content (latest revision, not the file name) is
 taken, or the user picks a date; folders become section groups; the backup folder is only read. Verify: a synthetic
 folder of renamed public samples.
+
+Result: `oxnote-import-one` (`src/backup.rs`, shared across `NativeFs` and `MemoryFiles` for CLI, desktop and web)
+conservatively parses OneNote dated backup stems (`<base> (<prefix> <date>)` across localized prefixes and numeric
+`YYYY-MM-DD`/`DD.MM.YYYY`/`M-D-YYYY` formats, leaving plain parenthesized names untouched), groups copies per folder
+and base name, selects the newest readable copy by parsed section content/revision timestamps before asset conversion
+(falling back to older readable copies with warnings on corrupt files, and inferring DMY/MDY folder order), maps
+subfolders to section groups (skipping `OneNote_*` and `*_onefiles`), and supports `--backup-date <YYYY-MM-DD>` on
+`oxnote import` and `oxnote info` (newest copy on or before the date). Verified with unit/integration tests across
+`oxnote-import-one`, `oxnote-cli` and `oxnote-web`, plus the `backup_names` fuzz target.
 
 ### M13-4 Password-protected sections reported
 

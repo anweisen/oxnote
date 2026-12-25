@@ -60,7 +60,13 @@ opening, never synced) live in `oxnote/snapshots/<notebook>/v4/<device>/` under 
 ## OneNote import
 
 Input: a `.onetoc2` notebook, a single `.one` section, or a directory (its `.onetoc2`, otherwise all `.one` files and
-subdirectories). Ids are derived from OneNote's own GUIDs, so importing the same file twice gives the same ids.
+subdirectories). OneNote local backup folders (no `.onetoc2`, dated section copies such as
+`Section (On 2025-11-01).one` or `Section (Am 01.11.2025).one`) are grouped per folder and section name, keeping the
+newest readable copy by content revision (not by file name) and turning subfolders into section groups without writing
+to the backup folder. `--backup-date <YYYY-MM-DD>` selects the newest copy on or before that date instead.
+Ambiguous dash dates follow unambiguous dates with the same prefix in the folder. Without clear evidence the importer
+warns and uses month first for `On` and day first for other prefixes. Ids are
+derived from OneNote's own GUIDs, so importing the same file twice gives the same ids.
 Anything that cannot be mapped becomes a warning (`oxnote info --warnings`), never a panic; a panic inside `onenote_parser` on a corrupt file becomes an error, and a directory whose sections all fail reports their parse errors.
 
 Without a file system (the web target) the same rules apply to files held in memory: `import_files` takes a
@@ -106,9 +112,11 @@ cargo run -p oxnote-cli -- render testdata/joplin-converter/ink.one --page 1 --o
 Which build is running: `oxnote --version` and `oxnote-desktop --version` print
 `oxnote 0.1.0 (<commit>[-dirty], <profile>)`; the desktop title bar and the web viewer's footer show it too.
 
-`oxnote import <onenote> <folder>` creates a notebook folder from a OneNote notebook or section; the folder must not
-exist or be empty. It writes a snapshot into the cache. Reading commands also refresh a missing or stale snapshot
-when they can take the writer lock immediately; `status` never writes one.
+`oxnote import <onenote> <folder> [--backup-date YYYY-MM-DD]` creates a notebook folder from a OneNote notebook,
+backup folder or section; the folder must not exist or be empty. With `--backup-date`, a OneNote backup folder selects
+for each section the copy on that date or the newest copy on or before it (also accepted by `oxnote info`). It writes
+a snapshot into the cache. Reading commands also refresh a missing or stale snapshot when they can take the writer lock
+immediately; `status` never writes one.
 
 `oxnote render <input> --page <n or title> --out page.png [--zoom 1] [--margin 18] [--bundled-font]` draws one
 page with the canvas, headless, and prints upload and frame times. The page is a 1-based number in `info` order or a

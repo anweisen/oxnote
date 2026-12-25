@@ -77,3 +77,10 @@ path = "fuzz_targets/marked_text.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "backup_names"
+path = "fuzz_targets/backup_names.rs"
+test = false
+doc = false
+bench = false
