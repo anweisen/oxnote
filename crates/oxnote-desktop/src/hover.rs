@@ -4,12 +4,13 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::time::{Duration, Instant};
 
-use oxnote_canvas::{Preview, TipPace};
+use oxnote_canvas::{Preview, TipLook, TipPace, View};
 use oxnote_core::Point;
 use oxnote_editor::{Editor, InkStyle, PointerKind, Tip, Tool};
 use oxnote_store::Storage;
 
 use crate::sync_panel::edit_refusal;
+use crate::tip_cursor::Way;
 
 /// A pen in range that sent nothing for this long may have left without a word: the mouse can take over.
 const PEN_QUIET: Duration = Duration::from_millis(200);
@@ -56,6 +57,9 @@ pub struct Hover {
   /// The last time the window procedure saw a pointer hover: its frames are not the app's.
   moved: Cell<Option<Instant>>,
   pace: Cell<TipPace>,
+  /// Who shows the tip, and the view last painted: how large the cursor has to be.
+  way: Cell<Way>,
+  view: Cell<Option<View>>,
   /// Show the tip however slow the frames are: tests run on a software GPU.
   unpaced: Cell<bool>,
   /// The frame being drawn began here, before its host drew the canvas.
@@ -81,6 +85,41 @@ pub enum Next {
 impl Hover {
   pub fn set_tips(&self, tips: Tips) {
     self.tips.set(tips);
+  }
+
+  pub fn set_way(&self, way: Way) {
+    self.way.set(way);
+  }
+
+  pub fn set_view(&self, view: View) {
+    self.view.set(Some(view));
+  }
+
+  /// The pen went out of range.
+  pub fn pen_left(&self) {
+    let mut way = self.way.get();
+    way.pen_left();
+    self.way.set(way);
+  }
+
+  /// Whether to ask the system if it shows the cursor under the pen; see [`Way::answer`].
+  pub fn asks(&self) -> bool {
+    !self.by_mouse() && self.look().is_some() && self.way.get().asks()
+  }
+
+  pub fn answer(&self, shows: bool, now: Instant) -> Option<bool> {
+    let mut way = self.way.get();
+    let settled = way.answer(shows, now);
+    self.way.set(way);
+    settled
+  }
+
+  /// The cursor to show for the hovering pointer, instead of [`Hover::preview`].
+  pub fn look(&self) -> Option<TipLook> {
+    if !self.way.get().cursor(!self.by_mouse()) {
+      return None;
+    }
+    TipLook::new(self.wanted()?.tip, &self.view.get()?)
   }
 
   /// A pointer hovers at these canvas pixels; `None` when it touched, left or is over something else.
@@ -178,14 +217,14 @@ impl Hover {
 
   /// The pointer moves without its tip because frames were slow: draw one to see whether they still are.
   pub fn probe_due(&self, now: Instant) -> bool {
-    !self.unpaced.get() && self.wanted().is_some() && self.pace.get().probe_due(self.ms(now))
+    !self.unpaced.get() && self.wanted().is_some() && self.look().is_none() && self.pace.get().probe_due(self.ms(now))
   }
 
   /// What the canvas should show now.
   pub fn preview(&self) -> Option<Preview> {
     self
       .wanted()
-      .filter(|_| self.unpaced.get() || self.pace.get().keeps_up())
+      .filter(|_| self.look().is_none() && (self.unpaced.get() || self.pace.get().keeps_up()))
   }
 
   fn wanted(&self) -> Option<Preview> {
@@ -552,6 +591,51 @@ mod tests {
       });
       assert_eq!((presented.get(), *canvas.borrow()), (1, now));
     }
+  }
+
+  #[test]
+  fn a_tip_is_the_cursor_or_drawn_but_not_both() {
+    let (hover, now) = pen_and_mouse();
+    hover.set_way(Way::parse(None));
+    assert!(hover.look().is_none() && hover.preview().is_some(), "size unknown yet");
+    let mut view = View::new((800, 600), 1.0);
+    let shown = |hover: &Hover| {
+      let (cursor, drawn) = (hover.look().is_some(), hover.preview().is_some());
+      assert!(!(cursor && drawn));
+      (cursor, drawn)
+    };
+    hover.set_view(view);
+    assert_eq!(shown(&hover), (true, false));
+    // slow frames do not matter to it
+    for i in 1..4 {
+      hover.drawn(
+        Duration::from_millis(80),
+        frame_time(60),
+        now + Duration::from_millis(80 * i),
+      );
+    }
+    assert_eq!(shown(&hover), (true, false));
+    assert!(!hover.probe_due(now + Duration::from_secs(5)));
+    hover.set_unpaced();
+    view.zoom = 60.0;
+    hover.set_view(view);
+    assert_eq!(shown(&hover), (false, true), "too large");
+    view.zoom = 1.0;
+    hover.set_view(view);
+    // the system shows no cursor under the pen
+    assert!(hover.asks());
+    hover.answer(false, now);
+    assert_eq!(hover.answer(false, now + Duration::from_millis(150)), Some(false));
+    assert_eq!(shown(&hover), (false, true));
+    hover.set_active(false);
+    assert_eq!(shown(&hover), (false, false));
+    hover.set_active(true);
+    hover.pen(None, now);
+    hover.mouse(Some((3.0, 4.0)), now);
+    assert_eq!(shown(&hover), (true, false), "the mouse");
+    assert!(!hover.asks());
+    hover.mouse(None, now);
+    assert_eq!(shown(&hover), (false, false));
   }
 
   #[test]

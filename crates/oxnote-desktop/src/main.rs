@@ -37,6 +37,7 @@ mod stats;
 mod sync_panel;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod tickets;
+mod tip_cursor;
 #[cfg_attr(not(gui), allow(dead_code))]
 mod trace;
 mod tree;

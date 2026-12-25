@@ -13,8 +13,8 @@ const MIN_DIAMETER_PX: f32 = 2.0;
 const ARM: f32 = 9.0;
 
 const KIND_INK: u32 = 0;
-const KIND_ERASER: u32 = 1;
-const KIND_CROSSHAIR: u32 = 2;
+pub(crate) const KIND_ERASER: u32 = 1;
+pub(crate) const KIND_CROSSHAIR: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preview {
@@ -29,21 +29,32 @@ pub struct Preview {
 pub(crate) struct Mark {
   at: [f32; 2],
   /// Of the tip; arm length of the crosshair.
-  radius: f32,
+  pub radius: f32,
   /// Width of each of the two outline rings.
-  line: f32,
-  kind: u32,
+  pub line: f32,
+  pub kind: u32,
   /// Straight-alpha sRGB.
-  color: [f32; 4],
+  pub color: [f32; 4],
 }
 
 impl Preview {
   pub(crate) fn mark(&self, view: &View) -> Mark {
+    let mut mark = Mark::new(self.tip, view);
+    mark.at = [self.at.x, self.at.y];
+    if mark.kind == KIND_CROSSHAIR {
+      mark.at = mark.at.map(|v| Mark::crosshair_at(v, mark.line));
+    }
+    mark
+  }
+}
+
+impl Mark {
+  /// `tip` at the corner of the canvas.
+  pub fn new(tip: Tip, view: &View) -> Self {
     let display = view.scale / PX_PER_PT;
     let line = display.round().max(1.0);
     let radius = |r: f32| (r * view.px_per_pt()).max(MIN_DIAMETER_PX / 2.0);
-    let mut at = [self.at.x, self.at.y];
-    let (kind, radius, color) = match self.tip {
+    let (kind, radius, color) = match tip {
       Tip::Ink { tool, color, width } => {
         let mut color = rgba(color);
         if tool == InkTool::Highlighter {
@@ -52,20 +63,20 @@ impl Preview {
         (KIND_INK, radius(width / 2.0), color)
       }
       Tip::Eraser { radius: r } => (KIND_ERASER, radius(r), [0.0; 4]),
-      Tip::Lasso => {
-        // whole pixels, or its thin lines blur
-        let half = line / 2.0;
-        at = at.map(|v| (v - half).round() + half);
-        (KIND_CROSSHAIR, ARM * line + line / 2.0, [0.0; 4])
-      }
+      Tip::Lasso => (KIND_CROSSHAIR, ARM * line + line / 2.0, [0.0; 4]),
     };
-    Mark {
-      at,
+    Self {
+      at: [0.0; 2],
       radius,
       line,
       kind,
       color,
     }
+  }
+
+  /// Where the centre of a crosshair goes: on whole pixels, or its thin lines blur.
+  pub fn crosshair_at(v: f32, line: f32) -> f32 {
+    (v - line / 2.0).round() + line / 2.0
   }
 }
 

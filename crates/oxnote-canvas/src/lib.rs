@@ -25,6 +25,7 @@ mod scene;
 pub mod schedule;
 mod shape;
 pub mod stage;
+mod tip_look;
 mod tip_pace;
 mod view;
 
@@ -51,6 +52,7 @@ pub use pdf::{PdfTileKey, PdfTileRequest, TILE_PX};
 pub use places::StrokeBelow;
 pub use preview::Preview;
 pub use scene::resolve_origins;
+pub use tip_look::TipLook;
 pub use tip_pace::TipPace;
 pub use view::{PX_PER_PT, View, start_origin};
 

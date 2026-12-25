@@ -19,14 +19,20 @@ thread_local! {
   static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
 }
 
+/// Oldest input since the last frame, the newest kind and how many.
+type Input = Option<(Instant, &'static str, u32)>;
+
+/// Input that waits for a frame; see [`needs_none`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct Waiting(Input);
+
 struct Trace {
   path: PathBuf,
   started: Instant,
   lines: Sender<String>,
   writer: JoinHandle<()>,
   knows_gpu: bool,
-  /// Oldest input since the last frame, the newest kind and how many.
-  input: Option<(Instant, &'static str, u32)>,
+  input: Input,
   /// GPUI began to build the window.
   gpui: Option<Instant>,
   gpui_ms: Option<f32>,
@@ -167,11 +173,40 @@ pub fn stop() -> Option<(PathBuf, JoinHandle<()>)> {
   Some((trace.path, trace.writer))
 }
 
-/// Input arrived that will need a frame.
-pub fn input(kind: &'static str) {
+/// Input arrived that will need a frame. Returns what waited for one before it.
+pub fn input(kind: &'static str) -> Waiting {
+  let mut before = Waiting(None);
   with(|t| {
+    before = Waiting(t.input);
     let (first, _, n) = t.input.unwrap_or((Instant::now(), kind, 0));
     t.input = Some((first, kind, n + 1));
+  });
+  before
+}
+
+/// The input after `before` needed no frame, if none came since.
+#[cfg_attr(
+  not(windows),
+  allow(dead_code, reason = "the Windows host sees input before the app")
+)]
+pub fn needs_none(before: Waiting) {
+  let count = |i: Input| i.map_or(0, |i| i.2);
+  with(|t| {
+    if count(t.input) == count(before.0) + 1 {
+      t.input = before.0;
+    }
+  });
+}
+
+/// Something worth a line of its own.
+#[cfg_attr(not(windows), allow(dead_code, reason = "said by the Windows host"))]
+pub fn event(what: impl FnOnce() -> serde_json::Value) {
+  with(|t| {
+    let mut line = serde_json::json!({"t_ms": ms(t.started.elapsed())});
+    if let (Some(line), serde_json::Value::Object(what)) = (line.as_object_mut(), what()) {
+      line.extend(what);
+    }
+    let _ = t.lines.send(line.to_string());
   });
 }
 
@@ -270,10 +305,16 @@ mod tests {
       shown: (200, 100),
       ..Default::default()
     });
+    // moved the system's cursor: not input of the next frame, nor in place of the wheel before it
+    needs_none(input("pen"));
     draw(Frame {
       direct: true,
       ..Default::default()
     });
+    event(|| serde_json::json!({"hover_tip": "cursor"}));
+    input("wheel");
+    needs_none(input("pen"));
+    draw(Frame::default());
     let (at, writer) = stop().unwrap();
     writer.join().unwrap();
     input("late");
@@ -282,7 +323,7 @@ mod tests {
     let text = std::fs::read_to_string(&path).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
     let lines: Vec<serde_json::Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    assert_eq!(lines.len(), 4, "{text}");
+    assert_eq!(lines.len(), 6, "{text}");
     assert_eq!(lines[0]["trace"], 1);
     assert_eq!(lines[1]["adapter"], "test");
     let first = &lines[2];
@@ -297,5 +338,7 @@ mod tests {
     let second = &lines[3];
     assert_eq!((&second["by"], &second["refused"]), (&"window".into(), &0.into()));
     assert!(second["input"].is_null() && second["gpui_ms"].is_null());
+    assert!(lines[4]["hover_tip"] == "cursor" && lines[4]["t_ms"].is_number());
+    assert_eq!((&lines[5]["input"], &lines[5]["inputs"]), (&"wheel".into(), &1.into()));
   }
 }

@@ -367,6 +367,9 @@ the start. Two head lines (version, OS; adapter, driver), then one JSON line per
 | `ink_missing`, `images_pending`, `images_requested`, `pdf_pending`, `image_queue`, `image_jobs`, `pdf_jobs` | work still waiting |
 | `tip`, `zoom`, `scale`, `size`, `shown` | hovering tip drawn, the view, surface size and the part of it on screen |
 
+A line with `hover_tip` instead (Windows) says that the system shows the pen's tip as its `cursor`, or that it is `drawn`
+from then on because the system does not (`cursor_flags`: 0 hidden, 1 shown, 2 suppressed for a pen or finger).
+
 How the canvas gets into the GPUI window (`src/host`): on Windows a child window with its own DX12 surface
 (Mailbox) sits at the canvas bounds; GPUI elements over the canvas (the zoom badge) are cut out of its window region,
 and mouse and wheel input is forwarded to GPUI. Pen input comes from `WM_POINTER` in the child window (coalesced
@@ -376,6 +379,9 @@ from injected pen input to DWM present on an Iris Xe laptop). The pen writes wit
 uses the last other tool); with the Text tool it is promoted to mouse input. Pen, touch and the mouse share one input
 router per window, which starts in pen mode (fingers pan) when Windows reports a pen digitizer. Teardown order
 matters: wgpu surface and device, then the child window, then GPUI (otherwise the process hangs in the driver).
+The tip of a hovering pen or mouse is the system cursor, made from the tip's picture (`src/tip_cursor.rs`), so it follows
+the pointer without a frame. Tips over 128 pixels wide are drawn on the canvas, and so are those of a pen where Windows
+shows no cursor for it; `OXNOTE_HOVER_TIP=drawn` draws all of them, `cursor` never asks Windows.
 Everywhere else, and on Windows with `--readback`, the canvas renders offscreen and is copied into a GPUI image.
 Background: `docs/research/gpui-wgpu-embedding.md`.
 

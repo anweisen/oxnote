@@ -358,9 +358,16 @@ golden tests; instances and frame time before and after on a page full of ink.
 
 ### M18-9 The pen tip trails the pen while hovering
 
-Status: open (user, 2026-12-25, real pen on Windows; input to present 2.2/14.1/17.7 ms p50/p95/p99 in the app).
+Status: built, to be tried on the laptop (user report 2026-12-25, real pen on Windows; input to present 2.2/14.1/17.7 ms p50/p95/p99 in the app).
 
 Problem: the drawn tip visibly follows behind and catches up.
 
 Expected: it sticks to the pen like the system's cursor does. Candidate: give the tip to the system as the cursor image, as
 it is not delayed by composition.
+
+Built (2026-12-25): on Windows the system cursor is made from the tip's picture (`oxnote-canvas/src/tip_look.rs`, the same
+pixels as the shader within 3 of 255, tested) and a hover move needs no frame. One cursor per tool, colour, width in quarter
+pixels and display scale, made in 1 to 91 us, the last 8 are kept while the window is there. Tips over 128 px stay drawn.
+Microsoft does not document whether a program's cursor shows under a hovering pen (`CURSOR_SUPPRESSED` says that it may
+not): `GetCursorInfo` is asked until it is shown, after 100 ms without it the canvas draws the tip as before.
+`OXNOTE_HOVER_TIP=drawn` or `cursor` sets one of them for a comparison.

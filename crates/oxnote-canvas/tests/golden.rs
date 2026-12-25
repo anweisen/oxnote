@@ -4525,6 +4525,51 @@ fn hover_previews() {
   check_with("hover_previews", sheet.dimensions(), sheet.as_raw(), DEFAULT);
 }
 
+/// The picture a host gives to the system as the cursor is the tip as the canvas draws it.
+#[test]
+fn the_cursor_picture_of_a_tip_is_the_drawn_tip() {
+  let Some(gpu) = gpu() else { return };
+  let at = Point::new(80.0, 70.0);
+  for (tip, zoom, display) in [
+    (ink_tip(InkTool::Pen, Color::rgb(231, 18, 36), 6.0), 1.0, 1.0),
+    (ink_tip(InkTool::Pen, Color::BLACK, 0.7), 1.0, 1.5),
+    (ink_tip(InkTool::Highlighter, Color::rgb(255, 235, 0), 11.25), 1.0, 2.0),
+    (oxnote_ink::Tip::Eraser { radius: 4.5 }, 1.0, 1.0),
+    (oxnote_ink::Tip::Eraser { radius: 4.5 }, 2.0, 2.0),
+    (oxnote_ink::Tip::Lasso, 1.0, 1.0),
+    (oxnote_ink::Tip::Lasso, 3.0, 2.0),
+  ] {
+    let mut canvas = plain_canvas(&gpu);
+    let mut view = View::new((160, 140), display);
+    view.zoom = zoom;
+    view.background = Color::rgb(120, 180, 90);
+    canvas.set_preview(Some(oxnote_canvas::Preview { tip, at }));
+    let drawn = render_to_rgba(&gpu.device, &gpu.queue, &mut canvas, &view);
+    let look = oxnote_canvas::TipLook::new(tip, &view).unwrap();
+    let (side, hot, picture) = (look.side() as i32, look.hotspot() as i32, look.bgra());
+    assert_eq!(picture.len(), (side * side * 4) as usize);
+    for (i, px) in drawn.as_chunks::<4>().0.iter().enumerate() {
+      let (x, y) = (i as i32 % 160 - at.x as i32 + hot, i as i32 / 160 - at.y as i32 + hot);
+      let inside = (0..side).contains(&x) && (0..side).contains(&y);
+      let [b, g, r, a] = match inside {
+        true => std::array::from_fn(|c| f32::from(picture[((y * side + x) * 4) as usize + c])),
+        false => [0.0; 4],
+      };
+      let shown = [
+        r + 120.0 * (1.0 - a / 255.0),
+        g + 180.0 * (1.0 - a / 255.0),
+        b + 90.0 * (1.0 - a / 255.0),
+      ];
+      for (c, want) in shown.into_iter().enumerate() {
+        assert!(
+          (f32::from(px[c]) - want).abs() <= 3.0,
+          "{tip:?} at {x} {y}: {px:?}, not {shown:?}"
+        );
+      }
+    }
+  }
+}
+
 /// The dot covers what a stroke starting there covers.
 #[test]
 fn hover_preview_matches_the_stroke() {

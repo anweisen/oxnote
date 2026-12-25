@@ -12,10 +12,12 @@
 //! procedure, without waiting for GPUI. Mouse messages, and pen or touch acting as a mouse otherwise (the text tool,
 //! touch with the hand), are posted to the GPUI window with its coordinates, where the mouse meets the same router.
 //!
-//! The tip of a hovering pen or mouse ([`Hover`]) is drawn from the window procedure as well; the system cursor is
-//! hidden exactly while the frame on screen has it.
+//! The tip of a hovering pen or mouse ([`Hover`]) is the system cursor, which follows the pointer without a frame. Where
+//! it cannot be ([`tip_cursor`]) it is drawn from the window procedure as well; the cursor is hidden exactly while the
+//! frame on screen has it.
 //!
 //! [`InputRouter`]: oxnote_editor::route::InputRouter
+//! [`tip_cursor`]: crate::tip_cursor
 #![allow(
   unsafe_code,
   reason = "Win32 FFI: window procedure, pointer input, raw handle for the wgpu surface"
@@ -52,12 +54,14 @@ use windows::Win32::UI::Input::Pointer::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use super::cursor;
 use super::touchpad::Touchpad;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::hover::{self, Hover, Next, from_pen_or_touch};
 use crate::pen::{PenEvent, PenInput};
 use crate::tickets::Tickets;
+use crate::tip_cursor::{self, Cursors, Pointer, Way};
 use crate::trace;
 use oxnote_canvas::{Canvas, PagePreparer, PreparedPage, View};
 
@@ -108,8 +112,11 @@ struct Shared {
   frame_time: std::cell::Cell<Option<(Duration, HMONITOR, Instant)>>,
   hwnd: std::cell::Cell<Option<HWND>>,
   tickets: RefCell<Tickets>,
-  /// The frame on screen shows the hovering tip: the cursor is hidden.
-  previewing: std::cell::Cell<bool>,
+  pointer: std::cell::Cell<Pointer>,
+  /// Kept while the window is there: a tool, colour, width or zoom used again needs no new one.
+  cursors: RefCell<Cursors<HCURSOR>>,
+  /// The one of `pointer`, if that is a tip.
+  cursor: std::cell::Cell<Option<HCURSOR>>,
   /// `None` where Windows has none: gestures then arrive as wheel messages.
   touchpad: RefCell<Option<Rc<Touchpad>>>,
 }
@@ -140,9 +147,13 @@ impl Default for ChildWindowHost {
       frame_time: Default::default(),
       hwnd: Default::default(),
       tickets: Default::default(),
-      previewing: Default::default(),
+      pointer: Default::default(),
+      cursors: Default::default(),
+      cursor: Default::default(),
       touchpad: Default::default(),
     });
+    let way = std::env::var(tip_cursor::ENV).ok();
+    shared.hover.set_way(Way::parse(way.as_deref()));
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
     Self {
       shared,
@@ -179,8 +190,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
       }
       WM_INPUT_DEVICE_CHANGE => pen_switch::forget_devices(),
-      WM_SETCURSOR if shared.previewing.get() && (lparam.0 & 0xffff) as u32 == HTCLIENT => {
-        unsafe { SetCursor(None) };
+      WM_SETCURSOR if shared.pointer.get() != Pointer::System && (lparam.0 & 0xffff) as u32 == HTCLIENT => {
+        // SAFETY: a cursor of `cursors`, or none
+        unsafe { SetCursor(shared.cursor.get()) };
         return LRESULT(1);
       }
       WM_MOUSELEAVE => {
@@ -203,12 +215,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
       }
       WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONUP
       | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-        trace::input(match msg {
+        let waited = trace::input(match msg {
           WM_MOUSEMOVE => "mouse",
           WM_MOUSEWHEEL | WM_MOUSEHWHEEL => "wheel",
           _ => "button",
         });
         mouse_hover(&shared, hwnd, msg, wparam, lparam);
+        if msg == WM_MOUSEMOVE && shared.hover.look().is_some() {
+          trace::needs_none(waited);
+        }
         forward(&shared, hwnd, msg, wparam, lparam);
         return LRESULT(0);
       }
@@ -289,10 +304,13 @@ fn pointer(shared: &Shared, hwnd: HWND, msg: u32, wparam: WPARAM) -> bool {
   }
   match ty {
     PT_PEN => {
-      trace::input("pen");
+      let waited = trace::input("pen");
       let taken = pen(shared, hwnd, msg, id);
       // a stroke that began has drawn a frame without the tip already
       show_hover(shared, hwnd);
+      if shared.hover.look().is_some() {
+        trace::needs_none(waited);
+      }
       taken
     }
     PT_TOUCH => {
@@ -322,6 +340,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
   if msg == WM_POINTERLEAVE {
     shared.hover.pen(None, Instant::now());
+    shared.hover.pen_left();
     pen.promoted(id, true);
     pen.router.borrow_mut().pen_leave();
     pen.set_switches(None);
@@ -648,12 +667,14 @@ fn render_wet(shared: &Shared) {
   present(shared, s, &view, true);
 }
 
-/// Draws the hovering tip, or the page without it, where the frame on screen differs; the page itself is reused.
+/// Shows the hovering tip as the cursor, or draws it, or the page without it, where the frame on screen differs; the page
+/// itself is reused.
 fn show_hover(shared: &Shared, hwnd: HWND) {
+  ask_cursor(shared);
   let stale = |s: &Surface| {
     let wanted = shared.hover.preview();
     s.canvas.preview() != wanted
-      || shared.previewing.get() != wanted.is_some()
+      || (shared.pointer.get() == Pointer::Hidden) != wanted.is_some()
       || shared.hover.probe_due(Instant::now())
   };
   let draws = || {
@@ -673,6 +694,31 @@ fn show_hover(shared: &Shared, hwnd: HWND) {
       present(shared, s, &view, true);
     }
   });
+  settle_pointer(shared);
+}
+
+/// Asks the system whether it shows the tip's cursor under the pen, until it says so or the tip is drawn instead.
+fn ask_cursor(shared: &Shared) {
+  if !shared.hover.asks() || !matches!(shared.pointer.get(), Pointer::Tip(_)) {
+    return;
+  }
+  let Some((shows, flags)) = cursor::shown(shared.cursor.get()) else {
+    return;
+  };
+  if let Some(shows) = shared.hover.answer(shows, Instant::now()) {
+    let by = if shows { "cursor" } else { "drawn" };
+    trace::event(|| serde_json::json!({"hover_tip": by, "cursor_flags": flags}));
+  }
+}
+
+/// Sets the cursor that goes with the frame on screen.
+fn settle_pointer(shared: &Shared) {
+  let on_screen = match shared.surface.try_borrow() {
+    Ok(s) => s.as_ref().is_some_and(|s| s.canvas.preview().is_some()),
+    // being drawn: it settles that itself
+    Err(_) => return,
+  };
+  set_pointer(shared, on_screen);
 }
 
 /// Time between two frames of the display `hwnd` is on. Reading it can take ms: again for another display, and now and
@@ -732,7 +778,7 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
       if owed > display {
         // the tip on screen falls behind: better the cursor
         shared.hover.drawn(owed, display, start);
-        hide_cursor(shared, shared.previewing.get() && shared.hover.preview().is_some());
+        set_pointer(shared, s.canvas.preview().is_some());
       }
       if let Some(hwnd) = shared.hwnd.get() {
         unsafe { SetTimer(Some(hwnd), HOVER_TIMER, RETRY_MS, None) };
@@ -745,7 +791,7 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
   let frame = match s.surface.get_current_texture() {
     wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
     _ => {
-      hide_cursor(shared, false);
+      set_pointer(shared, false);
       s.surface.configure(&s.gpu.device, &s.config);
       shared.tickets.borrow_mut().spent();
       s.shown = None;
@@ -769,7 +815,7 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
   shared.tickets.borrow_mut().spent();
   s.shown = Some(view);
   shared.hover.drawn(owed + (end - start), display, end);
-  hide_cursor(shared, preview.is_some());
+  set_pointer(shared, preview.is_some());
   if trace::on() {
     let frame = trace::Frame {
       direct,
@@ -788,13 +834,39 @@ fn present(shared: &Shared, s: &mut Surface, view: &View, direct: bool) -> Prese
   Presented::Yes
 }
 
-/// Hides the cursor or gives it back at once, also under a pointer that rests; `WM_SETCURSOR` does the same with every
-/// move. Asks no window what is under the pointer: that sends messages, and GPUI may be painting.
-fn hide_cursor(shared: &Shared, hide: bool) {
-  if shared.previewing.replace(hide) != hide {
-    // SAFETY: the arrow is a shared system cursor
-    unsafe { SetCursor(if hide { None } else { LoadCursorW(None, IDC_ARROW).ok() }) };
+/// Sets the cursor at once, also under a pointer that rests; `WM_SETCURSOR` does the same with every move. `on_screen`:
+/// the frame on screen has a tip. Asks no window what is under the pointer: that sends messages, and GPUI may be painting.
+fn set_pointer(shared: &Shared, on_screen: bool) {
+  let hover = &shared.hover;
+  let mut pointer = tip_cursor::pointer(hover.look(), hover.preview().is_some(), on_screen);
+  if shared.pointer.get() == pointer {
+    return;
   }
+  let mut old = None;
+  let cursor = match pointer {
+    // SAFETY: the arrow is a shared system cursor
+    Pointer::System => unsafe { LoadCursorW(None, IDC_ARROW) }.ok(),
+    Pointer::Hidden => None,
+    Pointer::Tip(look) => match shared.cursors.borrow_mut().get(look, cursor::make) {
+      Some((cursor, unused)) => {
+        old = unused;
+        Some(cursor)
+      }
+      None => {
+        // drawn from the next move on
+        hover.set_way(Way::Drawn);
+        trace::event(|| serde_json::json!({"hover_tip": "drawn", "cursor_flags": null}));
+        pointer = Pointer::System;
+        // SAFETY: as above
+        unsafe { LoadCursorW(None, IDC_ARROW) }.ok()
+      }
+    },
+  };
+  shared.pointer.set(pointer);
+  shared.cursor.set(cursor.filter(|_| pointer != Pointer::System));
+  // SAFETY: the arrow, or a cursor of `cursors`
+  unsafe { SetCursor(cursor) };
+  cursor::destroy(old);
 }
 
 /// Size of the surface for a canvas of `canvas` pixels on a monitor of `monitor`: it never shrinks below `old`.
@@ -843,7 +915,11 @@ impl ChildWindowHost {
     drop(self.shared.touchpad.take());
     self.shared.hwnd.set(None);
     if let Some(hwnd) = self.hwnd.take() {
-      hide_cursor(&self.shared, false);
+      self.shared.pointer.set(Pointer::System);
+      self.shared.cursor.set(None);
+      // SAFETY: the arrow is a shared system cursor; those destroyed next are no longer set
+      unsafe { SetCursor(LoadCursorW(None, IDC_ARROW).ok()) };
+      cursor::destroy(self.shared.cursors.take().take());
       unsafe {
         let _ = DestroyWindow(hwnd);
       }
@@ -1050,6 +1126,7 @@ impl Host for ChildWindowHost {
     let rect = physical(bounds, scale);
     drop(self.ensure(window, rect).expect("canvas surface"));
     self.shared.pen.set_view(*view);
+    self.shared.hover.set_view(*view);
     if let Some(hwnd) = self.hwnd {
       frame_time(&self.shared, hwnd);
     }
@@ -1083,6 +1160,8 @@ impl Host for ChildWindowHost {
       })
       .collect();
     self.cut_out(holes);
+    // another tool, zoom or window in front, which needs no frame
+    settle_pointer(&self.shared);
     took
   }
 
