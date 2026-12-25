@@ -353,6 +353,12 @@ impl AssetLooks {
     new.cloned().collect()
   }
 
+  /// Drops assets that are no longer in `assets` (after a replay).
+  pub(crate) fn retain(&mut self, assets: &BTreeMap<AssetId, Asset>) {
+    self.whole.retain(|id| assets.contains_key(id));
+    self.missing.retain(|id, _| assets.contains_key(id));
+  }
+
   /// Takes in what a look at some of `assets` found; whether that changed what is missing.
   pub(crate) fn note(
     &mut self,
@@ -361,6 +367,9 @@ impl AssetLooks {
   ) -> bool {
     let mut changed = false;
     for (id, missing) in looked {
+      if !assets.contains_key(&id) {
+        continue;
+      }
       changed |= self.missing.get(&id) != missing.as_ref();
       match missing {
         Some(m) => {
@@ -373,8 +382,7 @@ impl AssetLooks {
       }
     }
     // a replay can have lost some
-    self.whole.retain(|id| assets.contains_key(id));
-    self.missing.retain(|id, _| assets.contains_key(id));
+    self.retain(assets);
     changed
   }
 }

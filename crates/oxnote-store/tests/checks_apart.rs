@@ -345,3 +345,100 @@ fn the_status_asks_a_slow_folder_for_nothing() {
   while check(&mut s) == Some(false) {}
   assert_eq!(missing(&s), [new]);
 }
+
+fn test_asset(data: &[u8]) -> (Asset, String) {
+  let mut tmp = Store::open(disk(), device(99)).unwrap();
+  let hash = tmp.put_asset(data).unwrap();
+  let path = asset_path(&hash);
+  let asset = Asset {
+    id: AssetId::for_hash(&hash),
+    hash,
+    size: data.len() as u64,
+    media_type: "image/png".into(),
+    file_name: None,
+  };
+  (asset, path)
+}
+
+/// A replay that swaps an asset for an absent one must check the new asset instead of trusting stale `AssetLooks` counts.
+#[test]
+fn a_replay_that_swaps_an_asset_checks_the_new_one() {
+  let check = |s: &mut Store<Disk>| {
+    s.refresh().unwrap();
+    s.prepare_check().map(|job| s.finish_check(job.run()))
+  };
+  let missing =
+    |s: &Store<Disk>| -> Vec<String> { s.sync_status().missing_assets.into_iter().map(|m| m.path).collect() };
+
+  let d = disk();
+  let (a1, p1) = test_asset(b"first-asset");
+  let (a2, p2) = test_asset(b"second-asset");
+  let mut w = Store::open(d.clone(), device(2)).unwrap();
+  w.put_asset(b"first-asset").unwrap();
+  w.apply(vec![Op::AddAsset { asset: a1 }], 0).unwrap();
+  drop(w);
+  d.age(1);
+
+  let mut s = Store::open(d.clone(), device(1)).unwrap();
+  s.set_checks_apart(true);
+  assert_eq!(check(&mut s), Some(false));
+  assert_eq!(missing(&s), Vec::<String>::new());
+  assert_eq!(check(&mut s), None);
+
+  // Replace device 2's log with one that adds A2 instead of A1 (A2 is absent on disk).
+  let d2 = disk();
+  let mut w2 = Store::open(d2.clone(), device(2)).unwrap();
+  w2.apply(vec![Op::AddAsset { asset: a2 }], 0).unwrap();
+  drop(w2);
+  d.put(&log(2), d2.get(&log(2)), 2);
+
+  for _ in 0..4 {
+    check(&mut s);
+  }
+  assert_eq!(missing(&s), vec![p2], "replay swap from {p1} must report missing A2");
+}
+
+/// A replay that removes a missing asset must prune `AssetLooks` so an absent asset added later is checked.
+#[test]
+fn a_replay_that_removes_a_missing_asset_still_checks_one_added_later() {
+  let check = |s: &mut Store<Disk>| {
+    s.refresh().unwrap();
+    s.prepare_check().map(|job| s.finish_check(job.run()))
+  };
+  let missing =
+    |s: &Store<Disk>| -> Vec<String> { s.sync_status().missing_assets.into_iter().map(|m| m.path).collect() };
+
+  let d = disk();
+  let (a1, p1) = test_asset(b"missing-first");
+  let (a2, p2) = test_asset(b"missing-second");
+  let mut w = Store::open(d.clone(), device(2)).unwrap();
+  w.apply(vec![Op::AddAsset { asset: a1 }], 0).unwrap();
+  drop(w);
+  d.age(1);
+
+  let mut s = Store::open(d.clone(), device(1)).unwrap();
+  s.set_checks_apart(true);
+  assert_eq!(check(&mut s), Some(true));
+  assert_eq!(missing(&s), vec![p1]);
+
+  // Replace device 2's log with an empty section (drops A1 on replay).
+  let d2 = disk();
+  let mut w2 = Store::open(d2.clone(), device(2)).unwrap();
+  w2.apply(vec![create_section(S, "a0", "S")], 0).unwrap();
+  drop(w2);
+  d.put(&log(2), d2.get(&log(2)), 2);
+  for _ in 0..4 {
+    check(&mut s);
+  }
+  assert_eq!(missing(&s), Vec::<String>::new());
+
+  // Device 3 now adds absent A2.
+  let mut w3 = Store::open(d.clone(), device(3)).unwrap();
+  w3.apply(vec![Op::AddAsset { asset: a2 }], 0).unwrap();
+  drop(w3);
+  d.age(3);
+  for _ in 0..4 {
+    check(&mut s);
+  }
+  assert_eq!(missing(&s), vec![p2], "remove-then-add must report missing A2");
+}

@@ -3,10 +3,8 @@
 
 mod common;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1106,9 +1104,9 @@ impl Rng {
   }
 }
 
-/// The title written under each number of an id, by any machine, and the ids with a number that was given to two: by two
-/// machines, or by one before and after its folder was restored. Such an id has to be given up, also while one of the
-/// two is only on the server.
+/// The title written under each number of an id by this machine (or adopted after a crash), and the ids with a number
+/// that was given to two: before and after a restore, or across a clash it adopted. Such an id has to be given up, also
+/// while one of the two is only on the server.
 #[derive(Default)]
 struct Given {
   titles: BTreeMap<(Uuid, u64), String>,
@@ -1131,7 +1129,7 @@ struct Machine {
   ids: BTreeSet<Uuid>,
   /// The id of the last session, and the titles in its log when it ended.
   last: Option<(Uuid, BTreeSet<String>)>,
-  given: Rc<RefCell<Given>>,
+  given: Given,
 }
 
 struct Backup {
@@ -1214,7 +1212,7 @@ impl Machine {
     store.set_segment_limit(700);
     if let Some((id, held)) = self.last.take() {
       let now = titles_of(store.storage(), id);
-      let twice = self.given.borrow().twice.contains(&id);
+      let twice = self.given.twice.contains(&id);
       // only in a conflict copy: another version, maybe with a torn line of its writer, took the place of its segment
       let files = store.storage().files().iter();
       let plain = files.filter(|(p, _)| p.starts_with(&format!("log/{id}")) && !p.contains('('));
@@ -1226,6 +1224,7 @@ impl Machine {
     if self.crashed {
       // whatever continues the log after a crash passes for the own operations
       self.own.extend(titles_of(store.storage(), store.device()));
+      self.note_given(store.storage(), store.device());
     }
     self.ids.insert(store.device());
     self.store = Some(store);
@@ -1289,11 +1288,26 @@ impl Machine {
       .filter(|e| matches!(&e.op, Op::CreatePage { title: t, .. } if t == title))
       .map(|e| e.seq)
       .max();
-    let mut given = self.given.borrow_mut();
-    if given.titles.insert((id, seq.unwrap()), title.into()).is_some() {
-      given.twice.insert(id);
+    if let Some(prev) = self.given.titles.insert((id, seq.unwrap()), title.into())
+      && prev != title
+    {
+      self.given.twice.insert(id);
     }
     Ok(())
+  }
+
+  fn note_given(&mut self, storage: &MemoryStorage, id: Uuid) {
+    let dir = format!("log/{id}");
+    let files = storage.files().iter().filter(|(p, _)| p.starts_with(&dir));
+    let ops = files.flat_map(|(_, d)| oxnote_store::parse_segment(d, 1).ops);
+    for e in ops {
+      if let Op::CreatePage { title, .. } = e.op
+        && let Some(prev) = self.given.titles.insert((id, e.seq), title.clone())
+        && prev != title
+      {
+        self.given.twice.insert(id);
+      }
+    }
   }
 }
 
@@ -1303,7 +1317,6 @@ fn random_round(seed: u64) -> Result<(usize, usize), String> {
   let start = written(&origin);
   let own: BTreeSet<String> = ["one", "two"].map(String::from).into();
   let mut server: BTreeMap<String, Vec<u8>> = start.files().clone();
-  let given: Rc<RefCell<Given>> = Rc::default();
   let mut machines: Vec<Machine> = (0..2 + r.below(2))
     .map(|_| Machine {
       profile: copy_of(&origin),
@@ -1315,7 +1328,7 @@ fn random_round(seed: u64) -> Result<(usize, usize), String> {
       crashed: false,
       ids: BTreeSet::new(),
       last: None,
-      given: given.clone(),
+      given: Given::default(),
     })
     .collect();
   let mut backups: Vec<Option<Backup>> = machines.iter().map(|_| None).collect();
@@ -1446,7 +1459,7 @@ fn cloned_installations_lose_nothing_and_part_for_good() {
     0..200
   };
   // numbers given twice, and only a part of the older ones is back
-  for seed in [205_940, 2_035_357].into_iter().chain(seeds) {
+  for seed in [205_940, 9_590, 2_035_357].into_iter().chain(seeds) {
     if secs.is_some_and(|s| start.elapsed().as_secs() >= s) {
       break;
     }

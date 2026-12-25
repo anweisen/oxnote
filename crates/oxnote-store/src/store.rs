@@ -1203,10 +1203,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.before = None;
   }
 
-  /// What the watched page was like when [`Store::watch_page`] was called, which ends with this. `None` if it was not in
-  /// memory.
+  /// What the watched page was like before the first change since [`Store::watch_page`], which ends with this. `None`
+  /// if it was not in memory or nothing changed yet.
   pub fn page_before(&mut self) -> Option<PageBefore> {
-    self.note_before();
+    self.watched = None;
     self.before.take()
   }
 
@@ -1597,7 +1597,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     (write.seq..).take(count).take_while(|seq| seqs.contains(*seq)).count()
   }
 
-  /// How many lines of `write` are where it put them, in its file or in a copy of that.
+  /// How many lines of `write` were read from where it put them, in its file or in a copy of that.
   fn lines_in_folder(&self, write: &FailedWrite) -> usize {
     let lines = |data: &[u8]| {
       let (ours, theirs) = (
@@ -1606,11 +1606,15 @@ impl<S: Storage, C: Storage> Store<S, C> {
       );
       ours.zip(theirs).take_while(|(a, b)| a == b).count()
     };
-    let files = self.segments.keys();
-    files
-      .filter(|p| **p == write.path || original_of(p).as_ref() == Some(&write.path))
-      .filter_map(|p| self.storage.read_from(p, write.offset).ok()?)
-      .map(|data| lines(&data))
+    self
+      .segments
+      .iter()
+      .filter(|(p, s)| s.offset > write.offset && (**p == write.path || original_of(p).as_ref() == Some(&write.path)))
+      .filter_map(|(p, s)| {
+        let len = usize::try_from(s.offset - write.offset).ok()?;
+        let data = self.storage.read_from(p, write.offset).ok()??;
+        Some(lines(data.get(..len).unwrap_or(&data)))
+      })
       .max()
       .unwrap_or(0)
   }
@@ -2718,6 +2722,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
       Err(e) => Err(e),
     };
+    self.asset_looks.retain(&self.state.meta.assets);
     self.conflicts.finish(&self.state);
     result.and_then(|()| match self.pages.pinned {
       Some(p) => self.ensure_loaded(p),

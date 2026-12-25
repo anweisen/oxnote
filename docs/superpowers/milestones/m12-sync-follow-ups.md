@@ -1,6 +1,26 @@
 # M12 Sync follow-ups
 
-Status: in progress. Goal: no edit is ever lost silently, also when sync clients or copied installations misbehave.
+Status: closed 2026-12-25. Goal: no edit is ever lost silently, also when sync clients or copied installations misbehave.
+
+Result: conflict copies are read and deduplicated, cloned or restored installations switch device id before writing,
+deleted blocks keep their id and content for restore, every lost edit (including late files and replaced texts) is
+reported accurately, text uses the mark-free plain-string format with multi-range diffs and per-text ids, the web viewer
+enforces one writer with Web Locks and saves or asks before dropping unsaved edits, and desktop refreshes stay fast by
+moving segment hashes and asset checks off the UI thread (folder format 6, snapshot format 18).
+
+Known limits (details in the specs):
+- Clones and restores: a clone continuing an open or crashed session passes for own ops until both write and clash; a
+  whole-machine restore (profile and folder together) shows only once newer ops sync in; replacing only other devices'
+  logs while open stays unseen until reopen.
+- Desktop background checks: a same-length replaced segment is noticed after it rests (5 to 7 s) or every fifth look
+  while writing continues (~12 s, or ~30 s on a slow share); missing assets show with the first look (~2 s after
+  opening), and an asset deleted while the notebook is open is noticed at the next open.
+- Web viewer: external writes to the log between the pre-save look and `close()` (or keeping the same size and date) are
+  overwritten; without Web Locks only the pre-save look separates tabs; a hanging save holds the next notebook up while
+  the status names the notebook being saved.
+- Merges and reporting: PDF documents are replaced as a whole (later wins, page annotations follow the restore rule);
+  text typed into deleted styled words loses their style; beyond 16 missing ranges per device, gaps collapse to one
+  range (over-reporting, never under-reporting).
 
 Spec: [Sync follow-ups](../specs/2026-12-22-m12-sync-follow-ups-design.md).
 Plan: [Sync follow-ups](../plans/2026-12-22-m12-sync-follow-ups.md).
@@ -405,7 +425,8 @@ Status: done (2026-12-25, review of M12-1 to M12-13 by another provider; none of
   very time would be missed. The version is unknown now until the next look. The check of the own segment after a pause in
   writing stays, as file times are too coarse to spare it: 0.25 ms for 0.9 MB on a background thread.
 - Done (2026-12-25): an undo or redo that failed counted as done when a clone had written under the same numbers. Once
-  the store has moved to another id, only the very lines of the failed write count, in its file or in a conflict copy.
+  the store has moved to another id, only the very lines of the failed write that were actually read (within
+  `seg.offset`) count, in its file or in a conflict copy.
 - Done (2026-12-25): a replay from the logs missed a lost edit when a second segment of a device began inside what was
   applied already. It reads all segments first then, as for logs out of order. Without such a clash an open costs the
   same (48,000 strokes of 3 devices: 199 and 200 ms).
@@ -416,7 +437,8 @@ Status: done (2026-12-25, review of M12-1 to M12-13 by another provider; none of
   reached the log, failed all the same, and the id changed once more. Every id they were tried under is searched now.
 - Done (2026-12-25): the sync status asked the folder for the length of every asset, on the desktop on the thread that
   draws and every 2 s while a problem showed. The background job of each look does that now, once for an asset that is
-  there; a missing one is looked for again every 2 s. What is missing shows with the first look, 2 s after opening.
+  there (pruned across replays so newly arrived missing assets are still checked); a missing one is looked for again
+  every 2 s. What is missing shows with the first look, 2 s after opening.
 - Done (2026-12-25): web, an id that another tab gave up was written again when the browser could not store it at the
   open or at the last save. Whether it was given up follows from what the page was given or stored last, in one place.
 - No bug (2026-12-25): a pen on a folder that another tab writes says why nothing is drawn, and Insert works after a

@@ -231,6 +231,90 @@ fn what_a_clone_wrote_does_not_count_as_a_failed_undo() {
   }
 }
 
+/// A failed undo line that sits behind a broken earlier line in a conflict copy was never applied: `arrived` must not
+/// count it just because a clone used the same sequence number in the plain segment. Nor may bytes appended to a copy
+/// after `refresh` count before they are read.
+#[test]
+fn a_failed_undo_past_seg_offset_does_not_count() {
+  let me = MemoryInstallation::new(device(1));
+  let start = written(me.clone());
+  let mut mine = open(start, me.clone());
+  write_box(&mut mine, ELSEWHERE, "mine");
+  let mut clone = open(files(&mine), copy_of(&me));
+  let title = Op::SetNotebook {
+    name: Some("clone".into()),
+    color: None,
+  };
+  clone.store_mut().unwrap().apply(vec![title; 3], 0).unwrap();
+
+  // Undo lands in our own log, then the append reports an error.
+  folder(&mut mine).full = Some(Lands::All);
+  assert!(mine.undo().is_err());
+  folder(&mut mine).full = None;
+
+  // Put our log in a conflict copy, corrupting an earlier line at the same byte length so parsing stops before the
+  // failed undo line, while the clone's log takes the plain path with the same sequence number.
+  let path = own_log();
+  let mut broken = files(&mine).files()[&path].clone();
+  let first_nl = broken.iter().position(|&b| b == b'\n').unwrap();
+  broken[first_nl - 2] = b'!';
+  let copy = path.replace(".jsonl", " (1).jsonl");
+  folder(&mut mine).files.put(&copy, broken);
+  deliver(&clone, device(1), &mut mine);
+
+  mine.refresh().unwrap();
+  assert_ne!(mine.store().unwrap().device(), device(1));
+  assert_eq!(
+    mine.undo_len(),
+    1,
+    "unapplied undo line in broken copy must not pop undo"
+  );
+  assert_eq!(mine.redo_len(), 0);
+  assert_eq!(shown(&mine), vec!["mine", "shared"]);
+  mine.undo().unwrap();
+  assert_eq!(read_elsewhere(&mine), vec!["shared"]);
+  assert_eq!(shown(&mine), vec!["shared"]);
+
+  // Also check bytes appended after refresh (past seg.offset) directly via Store::arrived.
+  let me2 = MemoryInstallation::new(device(1));
+  let start2 = written(me2.clone());
+  let mut mine2 = open(start2, me2.clone());
+  write_box(&mut mine2, ELSEWHERE, "mine");
+  let mut clone2 = open(files(&mine2), copy_of(&me2));
+  clone2
+    .store_mut()
+    .unwrap()
+    .apply(
+      vec![
+        Op::SetNotebook {
+          name: Some("clone".into()),
+          color: None,
+        };
+        3
+      ],
+      0,
+    )
+    .unwrap();
+  folder(&mut mine2).full = Some(Lands::All);
+  assert!(mine2.undo().is_err());
+  folder(&mut mine2).full = None;
+  let failed = mine2.store().unwrap().failed_append().unwrap();
+  let ours = files(&mine2).files()[&path].clone();
+  let prefix_len = ours.len() - ours.split_inclusive(|&b| b == b'\n').next_back().unwrap().len();
+  // Copy holds only the prefix during refresh (seg.offset == write.offset), clone holds the plain segment.
+  folder(&mut mine2).files.put(&copy, ours[..prefix_len].to_vec());
+  deliver(&clone2, device(1), &mut mine2);
+  mine2.store_mut().unwrap().refresh().unwrap();
+  assert_ne!(mine2.store().unwrap().device(), device(1));
+  // Now append our undo line to the copy AFTER refresh, without refreshing again.
+  folder(&mut mine2).files.put(&copy, ours);
+  assert_eq!(
+    mine2.store().unwrap().arrived(&failed, 1),
+    0,
+    "bytes appended past seg.offset after refresh must not count as applied"
+  );
+}
+
 /// A failed write, then the own log is away while another device's older edit has all logs read again, then it is back:
 /// the box is in a segment before the last one.
 #[test]
