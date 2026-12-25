@@ -1417,10 +1417,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  /// Drops a touch gesture in progress as if it never happened (a palm, [`crate::route::Palm::cancel`]): what its
-  /// eraser removed comes back without an undo step and the selection is as before it. Other gestures cancel as with
-  /// [`Editor::pointer_cancel`].
+  /// Drops a touch gesture in progress as if it never happened (a palm or the first of two fingers,
+  /// [`crate::route::Palm::cancel`]): what its eraser removed comes back without an undo step, the selection is as
+  /// before it and a text box with nothing in it closes. Other gestures cancel as with [`Editor::pointer_cancel`].
   pub fn palm_cancel(&mut self) -> Result<(), EditorError> {
+    if self.text.as_ref().is_some_and(|t| !t.stored && t.is_empty()) {
+      self.text_blur()?;
+    }
     let Some((_, selection)) = self.touch.take() else {
       return self.pointer_cancel();
     };

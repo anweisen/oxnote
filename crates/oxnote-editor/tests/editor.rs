@@ -2939,6 +2939,18 @@ fn other_commands_leave_the_stroke_alone() {
 }
 
 #[test]
+fn a_finger_that_goes_on_to_zoom_leaves_no_empty_text_box() {
+  let mut ed = editor();
+  ed.text_click(Point::new(10.0, 10.0)).unwrap();
+  ed.palm_cancel().unwrap();
+  assert!(ed.text_caret().is_none());
+  ed.text_click(Point::new(10.0, 10.0)).unwrap();
+  ed.text_insert("a").unwrap();
+  ed.palm_cancel().unwrap();
+  assert!(ed.text_caret().is_some(), "a box with text stays open");
+}
+
+#[test]
 fn a_snapped_palm_stroke_goes_with_its_drawn_one() {
   let mut ed = ink_and_redo();
   let before = normalized(&ed.page().unwrap());

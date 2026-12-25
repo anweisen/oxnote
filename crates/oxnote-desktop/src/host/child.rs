@@ -469,14 +469,18 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
       // a contact that grows into a palm stops drawing and panning
       let mut router = pen.router.borrow_mut();
       router.touch_size(id, contact_mm(id));
-      if router.take_palm().cancel && shared.inking.get() == Some(id) {
-        shared.inking.set(None);
-        pen.push(PenEvent::PalmCancel);
-      }
       router.moved(id, at)
     }
     _ => pen.router.borrow_mut().up(id),
   };
+  // that palm, or the first of two fingers: what it drew goes
+  let palm = pen.router.borrow_mut().take_palm();
+  for e in crate::pen::palm_events(palm, shared.inking.get().is_some(), false) {
+    if e == PenEvent::PalmCancel {
+      shared.inking.set(None);
+    }
+    pen.push(e);
+  }
   match route {
     Route::Ignore | Route::Gesture => return true,
     Route::Release => {

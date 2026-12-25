@@ -23,7 +23,7 @@ pub enum PenEvent {
   /// The pointer lifted at this time (`dwTime`), maybe later than its last sample.
   UpAt(u32),
   Cancel,
-  /// The touch gesture in progress was a palm: dropped as if it never happened.
+  /// The touch gesture in progress was a palm or the first of two fingers: dropped as if it never happened.
   PalmCancel,
   /// Touch pan/zoom in physical pixels: pan by (`dx`, `dy`), then zoom by `factor` at `at` (canvas pixels); `t_ms` is
   /// the input event's time.
@@ -305,9 +305,9 @@ pub fn takeover(route: Route, inking: bool) -> Option<PenEvent> {
   }
 }
 
-/// What the pen arriving (or a touch contact growing into a palm) does to the touch strokes before it
-/// ([`InputRouter::take_palm`]; `takeover`: the pen touched down as [`Route::CancelThenPointer`]): the touch stroke being
-/// drawn (`inking_touch`) is dropped first, then finished ones from just before are taken back.
+/// What the pen arriving (or a touch contact growing into a palm, or a second finger) does to the touch strokes before
+/// it ([`InputRouter::take_palm`]; `takeover`: the pen touched down as [`Route::CancelThenPointer`]): the touch stroke
+/// being drawn (`inking_touch`) is dropped first, then finished ones from just before are taken back.
 pub fn palm_events(palm: Palm, inking_touch: bool, takeover: bool) -> Vec<PenEvent> {
   let cancel = ((palm.cancel || takeover) && inking_touch).then_some(PenEvent::PalmCancel);
   cancel
@@ -628,6 +628,7 @@ mod tests {
           PenEvent::Down(kind, s) => ed.pointer_down(kind, s),
           PenEvent::Move(s) => ed.pointer_move(&s),
           PenEvent::UpAt(t) => ed.pointer_up_at(t),
+          PenEvent::PalmCancel => ed.palm_cancel(),
           e => panic!("{e:?}"),
         }
         .unwrap();
@@ -685,6 +686,19 @@ mod tests {
     feed(&mut ed);
     ed.open_page(ids[0]).unwrap();
     assert_eq!((before, stored(&ed)), (1, 2));
+
+    // two fingers
+    let mut router = InputRouter::new(TouchMode::Draw, true);
+    router.down(5, Device::Touch, (0.0, 0.0), 0.0, Press::default());
+    at(Some(PointerKind::Touch));
+    feed(&mut ed);
+    router.down(6, Device::Touch, (90.0, 0.0), 80.0, Press::default());
+    for e in palm_events(router.take_palm(), true, false) {
+      pen.push(e);
+    }
+    assert!(pen.wet().is_none());
+    feed(&mut ed);
+    assert!(ed.wet().is_none() && stored(&ed) == 2);
   }
 
   #[test]

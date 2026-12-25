@@ -472,7 +472,12 @@ the places costs), `a_page_for_strokes_brought_back_waits_for_a_pause` (desktop)
 
 ### M10-22 Two fingers neither pan nor zoom while finger drawing is on
 
-Status: open (user, 2026-12-25, Windows with "Touch: draw").
+Status: implemented 2026-12-25, the check on the Windows touch screen is open (user, 2026-12-25, Windows with
+"Touch: draw"). The second finger makes the two pan and zoom if it lands within 300 ms of the first one
+(`TWO_FINGERS_MS`), or later while the first one has stayed within 16 canvas pixels of where it landed
+(`TWO_FINGERS_PX`: a dot at most); what the first one drew or erased goes without an undo step. A stroke that went on
+longer and further stays and the second finger is ignored, as are palms (over 20 mm), a third finger and fingers beside a
+pen. Not covered: on Windows with the text tool the first finger acts as the mouse, so two fingers do not zoom there.
 
 Problem: the first finger gets the stroke and the second is ignored.
 

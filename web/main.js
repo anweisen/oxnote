@@ -1421,7 +1421,15 @@ function input() {
     if (route === "ignore") return;
     stage.setPointerCapture(e.pointerId);
     pointersDown.add(e.pointerId);
-    if (route === "gesture") return;
+    if (route === "gesture") {
+      // a second finger: the viewer dropped what the first one began to draw, the two move the page
+      if (active) {
+        active = null;
+        inking = false;
+        afterEdit();
+      }
+      return;
+    }
     // a palm stroke that landed before the pen was dropped by the viewer; a mouse stroke ends
     if (route === "cancel") inking = false;
     if (route === "end") end(false, e.timeStamp);

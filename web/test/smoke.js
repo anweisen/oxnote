@@ -207,6 +207,28 @@ async function penStroke(page, fx, fy) {
 
 const pageCount = (page) => page.evaluate(() => document.querySelectorAll("#tree .page").length);
 
+// how many pixels two screenshots of one size show clearly different
+function changedPixels(page, a, b) {
+  return page.evaluate(
+    async (shots) => {
+      const [p, q] = await Promise.all(
+        shots.map(async (png) => {
+          const img = new Image();
+          img.src = `data:image/png;base64,${png}`;
+          await img.decode();
+          const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+          c.drawImage(img, 0, 0);
+          return c.getImageData(0, 0, img.width, img.height).data;
+        }),
+      );
+      let n = 0;
+      for (let i = 0; i < p.length; i += 4) n += [0, 1, 2].some((k) => Math.abs(p[i + k] - q[i + k]) > 64);
+      return n;
+    },
+    [a.toString("base64"), b.toString("base64")],
+  );
+}
+
 // share of canvas pixels (or of `clip`, page pixels) that are not white, from a screenshot (a WebGL canvas cannot be
 // read back after present)
 async function inked(page, clip) {
@@ -1670,6 +1692,38 @@ server.listen(0, async () => {
     got = await taken();
     check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
     check((await stored()).touch === "draw", "the toggle is remembered");
+    // M10-22: a second finger turns what the first one began into pan and zoom, a later one leaves the stroke alone
+    await touch.waitForTimeout(200);
+    const beforeTwo = await shot();
+    const zoom2 = await touch.evaluate(() => window.oxnote.viewer().zoom());
+    const t2 = Date.now() / 1000;
+    await fingers("touchStart", [[tx - 60, ty]], t2);
+    await fingers("touchMove", [[tx - 50, ty]], t2 + 0.03);
+    await fingers("touchStart", [[tx - 50, ty], [tx + 50, ty]], t2 + 0.1);
+    const spread = (from, to) => [[tx - from - (to - from), ty], [tx + from + (to - from), ty]];
+    for (let i = 1; i <= 10; i++) await fingers("touchMove", spread(50, 50 + i * 5), t2 + 0.1 + i * 0.01);
+    await touch.waitForTimeout(100);
+    const zoom3 = await touch.evaluate(() => window.oxnote.viewer().zoom());
+    for (let i = 9; i >= 0; i--) await fingers("touchMove", spread(50, 50 + i * 5), t2 + 0.3 - i * 0.01);
+    await fingers("touchEnd", [], t2 + 0.4);
+    await touch.waitForTimeout(200);
+    got = await taken();
+    check(Math.abs(zoom3 / zoom2 - 2) < 0.05, `"Touch: draw": two fingers zoom (${zoom2} -> ${zoom3})`);
+    check(!got.some((c) => c[0] === "pointer_up"), `the first finger's stroke is not stored: ${JSON.stringify(got)}`);
+    // the zoom comes back rounded, which moves edge pixels by a shade
+    const leftOver = await changedPixels(touch, beforeTwo, await shot());
+    check(leftOver === 0, `and leaves nothing on the page (${leftOver} pixels)`);
+    await fingers("touchStart", [[tx - 100, ty - 60]], t2 + 1);
+    await fingers("touchMove", [[tx - 60, ty - 60]], t2 + 1.4);
+    await fingers("touchStart", [[tx - 60, ty - 60], [tx + 100, ty]], t2 + 1.5);
+    await fingers("touchMove", [[tx - 40, ty - 60], [tx + 120, ty]], t2 + 1.6);
+    await fingers("touchEnd", [], t2 + 1.7);
+    got = await taken();
+    const zoom4 = await touch.evaluate(() => window.oxnote.viewer().zoom());
+    check(got.at(-1)?.[0] === "pointer_up", `a stroke drawn for a while stays: ${JSON.stringify(got)}`);
+    check(Math.abs(zoom4 / zoom2 - 1) < 0.01, `and the page where it was (${zoom2} -> ${zoom4})`);
+    await touch.click("#undo");
+    await touch.waitForTimeout(400);
     // M10-3 with "Touch: draw": a palm stroke that ended just before the pen comes into range is taken back, one in
     // progress when the pen hovers is dropped, and a contact larger than a finger draws nothing. Ink is measured where
     // each one goes (the pen hovering draws its own pointer elsewhere).

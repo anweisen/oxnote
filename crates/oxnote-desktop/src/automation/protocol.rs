@@ -28,6 +28,9 @@ pub enum Request {
     button: WireButton,
     #[serde(default)]
     ctrl: bool,
+    /// Which finger, for `touch`.
+    #[serde(default)]
+    finger: u8,
     /// `x`, `y` are canvas pixels instead of page points.
     #[serde(default)]
     px: bool,
@@ -313,6 +316,7 @@ mod tests {
           eraser: false,
           button: WireButton::Left,
           ctrl: false,
+          finger: 0,
           px: false,
         },
       ),
@@ -325,6 +329,7 @@ mod tests {
           eraser: false,
           button: WireButton::Left,
           ctrl: false,
+          finger: 0,
           px: false,
         },
       ),
@@ -337,6 +342,7 @@ mod tests {
           eraser: true,
           button: WireButton::Middle,
           ctrl: true,
+          finger: 0,
           px: true,
         },
       ),

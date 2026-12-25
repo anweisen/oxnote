@@ -107,10 +107,10 @@ pub fn start_polling(window: &Window, cx: &mut Context<Viewer>) {
 }
 
 /// Router pointer ids for automation input, far from real `WM_POINTER` ids; each mouse button is its own pointer.
-fn pointer_id(kind: WireKind, button: WireButton) -> u32 {
+fn pointer_id(kind: WireKind, button: WireButton, finger: u8) -> u32 {
   match (kind, button) {
     (WireKind::Pen, _) => 0xa000_0001,
-    (WireKind::Touch, _) => 0xa000_0002,
+    (WireKind::Touch, _) => 0xa000_0100 + u32::from(finger),
     (WireKind::Mouse, WireButton::Left) => 0xa000_0003,
     (WireKind::Mouse, WireButton::Middle) => 0xa000_0004,
     (WireKind::Mouse, WireButton::Right) => 0xa000_0005,
@@ -124,6 +124,7 @@ struct Gesture {
   eraser: bool,
   button: WireButton,
   ctrl: bool,
+  finger: u8,
   px: bool,
 }
 
@@ -180,6 +181,7 @@ impl Viewer {
         eraser,
         button,
         ctrl,
+        finger,
         px: in_px,
       } => {
         let gesture = Gesture {
@@ -187,6 +189,7 @@ impl Viewer {
           eraser,
           button,
           ctrl,
+          finger,
           px: in_px,
         };
         self.auto_pointer(gesture, phase, &samples, cx)
@@ -470,7 +473,7 @@ impl Viewer {
       WireKind::Touch => Device::Touch,
       WireKind::Mouse => Device::Mouse,
     };
-    let id = pointer_id(kind, g.button);
+    let id = pointer_id(kind, g.button, g.finger);
     let hand = self.tool.is_none();
     let routed = !self.space
       && match kind {

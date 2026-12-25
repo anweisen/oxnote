@@ -2695,6 +2695,45 @@ fn undo_and_a_page_switch_during_a_stroke_keep_it() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_second_finger_zooms_and_leaves_no_ink() {
+  let dir = TempDir::new("two-fingers");
+  let notebook = fixture_notebook(&dir);
+  let before = strokes(&notebook);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let at = |phase: &str, finger: u8, x: f32, t: f64| {
+    json!({"cmd": "pointer", "kind": "touch", "phase": phase, "px": true, "finger": finger,
+      "samples": [{"x": x, "y": 400.0, "t_ms": t}]})
+  };
+  let zoom0 = zoom(&state(&mut c));
+  let first = c.ok(at("down", 0, 380.0, 1000.0));
+  assert_eq!((&first["route"], &first["inking"]), (&json!("pointer"), &json!(true)));
+  c.ok(at("move", 0, 400.0, 1020.0));
+  assert!(state(&mut c)["pen_wet"].as_u64().is_some());
+  let second = c.ok(at("down", 1, 500.0, 1100.0));
+  assert_eq!(
+    (&second["route"], &second["inking"]),
+    (&json!("gesture"), &json!(false))
+  );
+  assert_eq!(state(&mut c)["pen_wet"], Value::Null);
+  c.ok(at("move", 0, 350.0, 1120.0));
+  c.ok(at("move", 1, 550.0, 1120.0));
+  let zoomed = zoom(&state(&mut c)) / zoom0;
+  assert!((zoomed - 2.0).abs() < 0.02, "{zoomed}");
+  c.ok(at("up", 0, 350.0, 1130.0));
+  c.ok(at("up", 1, 550.0, 1130.0));
+  // a stroke drawn for a while goes on beside a second finger
+  c.ok(at("down", 0, 300.0, 3000.0));
+  c.ok(at("move", 0, 360.0, 3400.0));
+  assert_eq!(c.ok(at("down", 1, 600.0, 3500.0))["route"], "ignored");
+  c.ok(at("move", 0, 400.0, 3600.0));
+  c.ok(at("up", 1, 600.0, 3700.0));
+  c.ok(at("up", 0, 400.0, 3800.0));
+  assert_eq!(quit(app, c, &notebook), before + 1);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_palm_erasing_takes_nothing_when_the_pen_touches_down() {
   let (_dir, notebook, before, app, mut c) = open_fixture("palm-eraser");
   c.ok(json!({"cmd": "tool", "name": "pen"}));

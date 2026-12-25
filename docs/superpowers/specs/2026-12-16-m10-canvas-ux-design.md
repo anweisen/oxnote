@@ -129,6 +129,8 @@ hosts without automation would get a fresh router per event). Each mouse button 
   on desktop as it does on the web. A read-only notebook (web) treats mouse and finger as the hand.
 - **Touch:** pen mode: one finger pans, two zoom (with any tool). Otherwise: with a tool, one finger draws; with the
   hand, fingers pan and zoom. Palm rules of M10-3 unchanged.
+- **Two fingers where touch draws (M10-22, 2026-12-25).** The second finger takes over the first one's stroke while it has
+  just begun (300 ms, or no further than 16 canvas pixels); the stroke is dropped through `Palm::cancel`.
 - **Palm before the pen (M10-3, 2026-12-21, Windows W2 with "Touch: draw").** The pen arriving (hover or contact) takes
   back touch input from just before it: `InputRouter::take_palm` after every pen event gives `Palm { cancel,
   retract_since }`. `cancel` (at contact: `Route::CancelThenPointer`): the touch gesture in progress is dropped first

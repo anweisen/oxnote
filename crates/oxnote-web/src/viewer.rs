@@ -824,7 +824,7 @@ impl Viewer {
     self.edit(|e| e.pointer_cancel());
   }
 
-  /// Drops the touch gesture in progress as if it never happened (a palm).
+  /// Drops the touch gesture in progress as if it never happened (a palm, or the first of two fingers).
   fn palm_cancel(&mut self) {
     if self.keep(None, |v| v.palm_cancel()) {
       return;
@@ -999,7 +999,8 @@ impl Viewer {
 
   /// A pointer (`pointerType` `mouse`, `pen`, `touch`) goes down at canvas pixel (`x`, `y`): `ignore`, `pointer` (to
   /// `pointer_down`), `cancel` or `end` (the stroke in progress is cancelled or ended first, then as `pointer`), `pan`
-  /// (drags the view; later moves return `view` and lift returns `pointer`), `gesture` (part of a touch pan/zoom).
+  /// (drags the view; later moves return `view` and lift returns `pointer`), `gesture` (part of a touch pan/zoom; the
+  /// stroke of the first finger, if it had begun one, is dropped: end it without `pointer_up`).
   /// `button` as `PointerEvent.button` (0 left, 1 middle, 2 right, 5 pen eraser); `ctrl`: Ctrl or Cmd held (a left
   /// drag pans). A read-only notebook pans with mouse and finger as the hand does. `width`, `height`: the contact
   /// size in CSS pixels (`PointerEvent.width`, `height`; 1 where the browser does not know it): a touch larger than a
