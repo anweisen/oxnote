@@ -189,6 +189,8 @@ impl PenInput {
       let mut wet = self.wet.borrow_mut();
       match &e {
         PenEvent::Down(kind, s) => {
+          // the lift of the last stroke may never have come
+          *self.snapped.borrow_mut() = None;
           *wet = self.style.get().filter(|_| *kind != PointerKind::Eraser).map(|style| {
             let stroke = Stroke {
               id: StrokeId(uuid::Uuid::nil()),
@@ -507,7 +509,13 @@ mod tests {
     assert_eq!(pen.wet(), None);
     pen.set_snapped(Some(shape.clone()));
     pen.push(PenEvent::Down(PointerKind::Pen, at(50.0, 700)));
+    pen.set_snapped(Some(shape.clone()));
+    assert_eq!(points(&pen), Some(1));
+
+    // nor when the lift got lost
+    pen.drain();
     pen.set_snapped(Some(shape));
+    pen.push(PenEvent::Down(PointerKind::Pen, at(90.0, 900)));
     assert_eq!(points(&pen), Some(1));
   }
 

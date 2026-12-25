@@ -1273,6 +1273,8 @@ impl Viewer {
   }
 
   fn set_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+    // a lift that waits belongs to the old tool
+    self.drain_pen(cx);
     self.flush_commands(None, None, cx);
     self.tool = tool;
     match tool {
@@ -2184,9 +2186,6 @@ impl Viewer {
   /// The notebook on the canvas is not open any more: its page, PDF tiles and images are freed, and what is still being
   /// prepared, rendered or decoded for it is dropped.
   fn clear_canvas(&mut self) {
-    if let Some(pen) = self.host.pen_input() {
-      pen.forget_stroke();
-    }
     self.blank = true;
     if let Some(pen) = self.host.pen_input() {
       pen.forget_stroke();
