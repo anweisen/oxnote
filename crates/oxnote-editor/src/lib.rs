@@ -24,7 +24,7 @@ pub use geom::picks_up;
 pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
 pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
-pub use settings::{Presets, Settings, ToolSettings};
+pub use settings::{PRESSURE_OPTIONS, Presets, PressureOption, Settings, ToolSettings};
 pub use textbox::{Motion, TextCaret, TextPos};
 
 /// Typing pause after which a text box's edits are written to the store.

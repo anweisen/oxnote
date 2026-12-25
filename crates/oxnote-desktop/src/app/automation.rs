@@ -300,7 +300,13 @@ impl Viewer {
         });
         return;
       }
-      Request::State => self.auto_state(),
+      Request::Resize { width, height } => {
+        window.resize(gpui::size(px(width), px(height)));
+        self.redraw = true;
+        cx.notify();
+        Response::ok()
+      }
+      Request::State => self.auto_state(window),
       Request::WaitIdle => {
         if let Some(a) = &mut self.automation {
           a.idle.push((Instant::now(), reply));
@@ -603,7 +609,7 @@ impl Viewer {
   }
 
   /// Pan, zoom, tools and pen mode as the viewer has them now.
-  fn auto_state(&mut self) -> Response {
+  fn auto_state(&mut self, window: &Window) -> Response {
     let Some(view) = self.current_view() else {
       return Response::err("the canvas has not been painted yet");
     };
@@ -613,6 +619,19 @@ impl Viewer {
       let row = self.pen_row.borrow();
       row.iter().map(|(name, b)| (name.clone(), rect(*b))).collect()
     };
+    let settings_items: serde_json::Map<_, _> = if self.settings_open {
+      let items = self.settings_items.borrow();
+      items.iter().map(|(name, b)| (name.clone(), rect(*b))).collect()
+    } else {
+      serde_json::Map::new()
+    };
+    let settings_button = self.settings_button.borrow().map(rect);
+    let settings_panel = self
+      .settings_open
+      .then(|| *self.settings_panel.borrow())
+      .flatten()
+      .map(rect);
+    let focus = self.focused_control_name(window);
     let content = self
       .page_bounds
       .map(|r| json!([r.origin.x, r.origin.y, r.size.width, r.size.height]));
@@ -642,6 +661,11 @@ impl Viewer {
       "size_px": [view.size_px.0, view.size_px.1],
       "canvas": rect(self.canvas_bounds),
       "settings": self.settings,
+      "settings_open": self.settings_open,
+      "settings_button": settings_button,
+      "settings_panel": settings_panel,
+      "settings_items": settings_items,
+      "focus": focus,
       "pen_row": pen_row,
       "toolbar": self.toolbar.borrow().iter().map(|b| rect(*b)).collect::<Vec<_>>(),
     }))

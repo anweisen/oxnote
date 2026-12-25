@@ -49,7 +49,21 @@ with the real pen on Windows.
 
 ### M16-3 The pressure response is too prominent in the toolbar
 
-Status: open (user, 2026-12-25).
+Status: in progress (implemented 2026-12-25; open: review and check on Windows).
+
+Done (2026-12-25):
+
+- Removed Off, Normal and Strong from the second toolbar row on desktop and web; the row keeps only colour and width
+  presets at its fixed height (36 px desktop, 40 px web).
+- Added a gear button at the end of the toolbar and a right-hand Settings panel matching the Sync panel on both hosts
+  (keyboard navigation, Escape with focus return, click outside to close, mouse/pen/touch reachable, fits 1280 px and
+  narrow windows). The row reads "Pen pressure" with a short plain description for each choice, Normal as default, and
+  stored user choices stay valid.
+- Evaluated causal pressure smoothing (one-pole EMA 0.25-0.50, causal 3-sample median, and combined) across 289,223
+  real pressure strokes (25.3 M points) and synthetic noise: real strokes are already smooth sample-to-sample (median
+  adjacent factor delta 0.0027-0.0031 Normal, isolated spikes >= 0.05 under 0.007 %), while every causal filter added
+  lift-tail thickening (p95 tail error 0.16-0.39 Normal, 0.28-0.67 Strong) and clipped 29-51 % of short accents. Built
+  no pressure filter; curve constants and per-sample cost are unchanged.
 
 Problem: Off, Normal and Strong take a place in the toolbar that no other app gives them, and Strong makes the width jitter.
 

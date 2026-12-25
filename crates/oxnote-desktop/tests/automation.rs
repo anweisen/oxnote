@@ -2961,6 +2961,20 @@ fn click_pen_row(c: &mut Client, name: &str) {
   c.ok(json!({"cmd": "wait_idle"}));
 }
 
+fn click_settings_button(c: &mut Client) {
+  let state = state(c);
+  let (x, y) = centre(&state["settings_button"]);
+  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+  c.ok(json!({"cmd": "wait_idle"}));
+}
+
+fn click_settings_item(c: &mut Client, name: &str) {
+  let state = state(c);
+  let (x, y) = centre(&state["settings_items"][name]);
+  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+  c.ok(json!({"cmd": "wait_idle"}));
+}
+
 /// Presses the pen and draws a zigzag with a rising pressure; the caller lifts it.
 fn pressed_zigzag(c: &mut Client, y: f32) {
   let at =
@@ -2999,20 +3013,27 @@ fn pen_settings_draw_and_survive_a_restart() {
   let (app, mut c) = start_fixture(&dir, &notebook);
   let defaults: Value = serde_json::from_str(&oxnote_editor::Settings::default().to_json()).unwrap();
   assert_eq!(state(&mut c)["settings"], defaults, "a broken file is the defaults");
-  c.ok(json!({"cmd": "tool", "name": "pencil"}));
-  c.ok(json!({"cmd": "wait_idle"}));
-  click_pen_row(&mut c, "response:off");
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   c.ok(json!({"cmd": "wait_idle"}));
-  for control in ["color:red", "width:1", "response:strong"] {
+  let pen_row = state(&mut c)["pen_row"].clone();
+  for k in pen_row.as_object().unwrap().keys() {
+    assert!(!k.starts_with("response:"), "pressure left the toolbar: {k}");
+  }
+  for control in ["color:red", "width:1"] {
     click_pen_row(&mut c, control);
   }
+  click_settings_button(&mut c);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  click_settings_item(&mut c, "response:strong");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false);
   let chosen = state(&mut c)["settings"].clone();
   assert_eq!(
     chosen["pen"],
     json!({"color": "red", "width_mm": 1.0, "response": "strong"})
   );
-  assert_eq!(chosen["pencil"]["response"], "off");
+  assert_eq!(chosen["pencil"]["response"], "strong");
   assert_eq!(
     chosen["pencil"]["color"], defaults["pencil"]["color"],
     "each tool has its own"
@@ -3064,9 +3085,9 @@ fn the_canvas_stays_when_the_tool_changes() {
   let hand = state(&mut c);
   assert_eq!(hand["pen_row"], json!({}), "the hand has nothing to choose");
   for (tool, controls) in [
-    ("pen", 17),
+    ("pen", 13),
     ("eraser", 0),
-    ("pencil", 17),
+    ("pencil", 13),
     ("highlighter", 9),
     ("text", 0),
   ] {
@@ -3081,8 +3102,96 @@ fn the_canvas_stays_when_the_tool_changes() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn settings_panel_keyboard_escape_click_outside_and_narrow_fit() {
+  let (_dir, _, _, app, mut c) = open_fixture("settings-panel");
+  let s0 = state(&mut c);
+  assert_eq!(s0["settings_open"], false);
+  assert_eq!(s0["settings"]["pen"]["response"], "normal");
+
+  // gear button sits at the end of the toolbar and fits inside 1280x800
+  let gear = s0["settings_button"].as_array().unwrap();
+  let gx = gear[0].as_f64().unwrap();
+  let gw = gear[2].as_f64().unwrap();
+  assert!(gx > 1000.0 && gx + gw <= 1280.0, "gear at toolbar end: {gear:?}");
+
+  // keyboard: Tab to gear button, Enter opens panel and focuses Normal, ArrowDown selects Strong, Escape returns focus
+  c.ok(json!({"cmd": "key", "keys": "tab"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["focus"], "settings_button");
+  c.ok(json!({"cmd": "key", "keys": "enter"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let open = state(&mut c);
+  assert_eq!(open["settings_open"], true);
+  assert_eq!(open["focus"], "response:normal");
+  c.ok(json!({"cmd": "key", "keys": "down"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let after_down = state(&mut c);
+  assert_eq!(after_down["focus"], "response:strong");
+  assert_eq!(after_down["settings"]["pen"]["response"], "strong");
+  assert_eq!(after_down["settings"]["pencil"]["response"], "strong");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let closed = state(&mut c);
+  assert_eq!(closed["settings_open"], false);
+  assert_eq!(closed["focus"], "settings_button", "Escape returns focus to the opener");
+
+  // reopen with Space on the focused gear button, then click outside on the canvas closes it
+  c.ok(json!({"cmd": "key", "keys": "space"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], true);
+  let (cx, cy) = centre(&state(&mut c)["canvas"]);
+  c.ok(json!({"cmd": "click", "x": cx, "y": cy}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false, "click outside closes settings");
+
+  // pen down on canvas also closes an open settings panel
+  click_settings_button(&mut c);
+  assert_eq!(state(&mut c)["settings_open"], true);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(
+    json!({"cmd": "pointer", "kind": "pen", "phase": "down", "samples": [{"x": 120.0, "y": 120.0, "pressure": 0.4}]}),
+  );
+  c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "up", "samples": []}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false, "pen down closes settings");
+
+  // narrow window: gear button and settings panel stay within the window bounds
+  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 700.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  click_settings_button(&mut c);
+  let narrow = state(&mut c);
+  assert_eq!(narrow["settings_open"], true);
+  let gear = narrow["settings_button"].as_array().unwrap();
+  let panel = narrow["settings_panel"].as_array().unwrap();
+  assert!(
+    gear[0].as_f64().unwrap() + gear[2].as_f64().unwrap() <= 800.5,
+    "gear fits narrow window: {gear:?}"
+  );
+  assert!(
+    panel[0].as_f64().unwrap() >= 0.0 && panel[0].as_f64().unwrap() + panel[2].as_f64().unwrap() <= 800.5,
+    "settings panel fits narrow window: {panel:?}"
+  );
+  for name in ["response:off", "response:normal", "response:strong"] {
+    let r = narrow["settings_items"][name].as_array().unwrap();
+    assert!(
+      r[2].as_f64().unwrap() > 100.0 && r[3].as_f64().unwrap() > 20.0,
+      "{name}: {r:?}"
+    );
+  }
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn choosing_a_colour_keeps_the_finger_stroke_before_it() {
   let (added, ..) = finger_stroke_then_click("palm-colour", |s| centre(&s["pen_row"]["color:red"]));
+  assert_eq!(added, 2, "the finger stroke and the pen stroke");
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn opening_settings_keeps_the_finger_stroke_before_it() {
+  let (added, ..) = finger_stroke_then_click("palm-settings", |s| centre(&s["settings_button"]));
   assert_eq!(added, 2, "the finger stroke and the pen stroke");
 }
 

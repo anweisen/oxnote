@@ -43,8 +43,9 @@
   #pen-row .color.on { background: none; border-color: var(--fg); }
   #pen-row .color i { width: 20px; height: 20px; border: 1px solid #6a7080; border-radius: 50%; }
   #pen-row .width i { background: var(--fg); border-radius: 50%; }
-  #pen-row .response { padding: 0 10px; background: #2b2f36; }
   #pen-row .group { flex: none; margin-left: 12px; color: var(--dim); }
+  #settings-button { display: inline-flex; align-items: center; justify-content: center; padding: 6px 8px; }
+  #settings-button:focus-visible { outline: 2px solid #88b4e8; outline-offset: 1px; }
   main { flex: 1; display: flex; min-height: 0; }
   nav { width: 260px; flex: none; overflow-y: auto; border-right: 1px solid var(--line); padding: 4px 0; }
   nav div { padding: 3px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -67,8 +68,26 @@
   aside div { padding: 3px 10px; overflow-wrap: anywhere; }
   aside .ok { color: var(--dim); }
   aside .problem { color: #e5a50a; }
+  #settings .setting-group { padding: 4px 10px 10px; }
+  #settings .setting-title { padding: 0 0 6px; font-weight: 600; color: var(--fg); }
+  #settings .setting-options { padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  #settings .setting-option { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left;
+    padding: 8px 10px; border: 2px solid transparent; border-radius: 6px; background: #2b2f36; color: var(--fg);
+    font: inherit; cursor: pointer; }
+  #settings .setting-option:hover { background: #363b45; }
+  #settings .setting-option.on { background: var(--sel); }
+  #settings .setting-option.on:hover { background: #4a6c98; }
+  #settings .setting-option:focus-visible { outline: none; border-color: #88b4e8; }
+  #settings .opt-head { display: flex; align-items: center; gap: 8px; padding: 0; font-weight: 600; }
+  #settings .opt-dot { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid var(--dim);
+    display: grid; place-items: center; }
+  #settings .setting-option.on .opt-dot { border-color: var(--fg); }
+  #settings .setting-option.on .opt-dot::after { content: ""; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--fg); }
+  #settings .opt-desc { padding: 0 0 0 22px; font-size: 12px; color: var(--dim); }
+  #settings .setting-option.on .opt-desc { color: #d0d6e0; }
   #build { flex: none; padding: 2px 8px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11px; }
-  @media (max-width: 640px) { nav { width: 40%; } }
+  @media (max-width: 640px) { nav { width: 40%; } aside { width: min(320px, 60%); } }
 </style>
 </head>
 <body>
@@ -85,6 +104,9 @@
   <button id="save" disabled>Save</button>
   <button id="sync-button" hidden>Sync</button>
   <span id="status">loading...</span>
+  <button id="settings-button" type="button" title="Settings" aria-label="Settings" aria-expanded="false"
+    aria-controls="settings"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"
+    aria-hidden="true"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.55-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.5.39 1.04.71 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.12-.55 1.62-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg></button>
 </header>
 <div id="pen-row" role="toolbar" aria-label="pen settings"></div>
 <main>
@@ -96,6 +118,13 @@
       Nothing leaves this browser.</div>
   </div>
   <aside id="sync" hidden><h2>Sync</h2><div id="sync-lines"></div></aside>
+  <aside id="settings" hidden aria-label="Settings">
+    <h2>Settings</h2>
+    <div class="setting-group">
+      <div class="setting-title" id="pressure-label">Pen pressure</div>
+      <div id="pressure-options" class="setting-options" role="radiogroup" aria-labelledby="pressure-label"></div>
+    </div>
+  </aside>
 </main>
 <footer id="build"></footer>
 <script type="module">

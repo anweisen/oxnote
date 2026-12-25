@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use gpui::{
   App, Bounds, ClipboardItem, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, HitboxBehavior, KeyDownEvent,
   KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels,
-  ScrollDelta, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, size,
-  uniform_list,
+  ScrollDelta, ScrollEvent, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb, rgba, size,
+  svg, uniform_list,
 };
 use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
@@ -19,8 +19,8 @@ use oxnote_core::{
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{
-  CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PdfInsert, PointerKind, Presets, Response, Sample,
-  Settings, TextCaret, TextPos, Tip, Tool, ToolSettings, UndoBatch,
+  CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind, Presets,
+  Response, Sample, Settings, TextCaret, TextPos, Tip, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
@@ -150,6 +150,9 @@ const PAUSE_LOOK: Duration = Duration::from_millis(25);
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
+/// Same 24x24 gear icon as `web/index.html`, tinted via `text_color`.
+const GEAR_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.1 7.1 0 0 0-1.62-.94l-.36-2.54a.49.49 0 0 0-.49-.42h-3.84a.49.49 0 0 0-.49.42l-.36 2.54c-.58.23-1.12.55-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.71 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.31.6.22l2.39-.96c.5.39 1.04.71 1.62.94l.36 2.54c.05.24.25.42.49.42h3.84c.24 0 .44-.18.49-.42l.36-2.54c.58-.23 1.12-.55 1.62-.94l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/></svg>"#;
+
 struct ModifierState(Option<gpui::ModifiersChangedEvent>);
 
 impl ModifierState {
@@ -242,6 +245,13 @@ struct Viewer {
   pen_row: Rc<RefCell<NamedBounds>>,
   settings: Settings,
   settings_file: SettingsFile,
+  settings_open: bool,
+  settings_button: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  settings_panel: Rc<RefCell<Option<Bounds<Pixels>>>>,
+  settings_items: Rc<RefCell<NamedBounds>>,
+  settings_button_focus: FocusHandle,
+  settings_option_focus: [FocusHandle; 3],
+  settings_return_focus: Option<FocusHandle>,
   overlays: Vec<Bounds<Pixels>>,
   /// The overlays of the last paint: no preview over them.
   shown_overlays: Vec<Bounds<Pixels>>,
@@ -1156,6 +1166,7 @@ impl Viewer {
   fn show_paused(&mut self, why: String) {
     self.status = why;
     self.sync_open = true;
+    self.dismiss_settings();
     self.redraw = true;
     self.update_sync();
   }
@@ -1721,6 +1732,11 @@ impl Viewer {
     }
     match e {
       PenEvent::Down(kind, sample) => {
+        if self.settings_open {
+          self.dismiss_settings();
+          self.redraw = true;
+          cx.notify();
+        }
         // a stroke during a fling or zoom draws where it touched
         self.nav.stop();
         // refused: the rest of this gesture finds no gesture in the editor and does nothing
@@ -2057,10 +2073,192 @@ impl Viewer {
   fn toggle_sync(&mut self, cx: &mut Context<Self>) {
     self.sync_open = !self.sync_open;
     if self.sync_open {
+      self.dismiss_settings();
       self.update_sync();
     }
     self.redraw = true;
     cx.notify();
+  }
+
+  fn pressure_index(&self) -> usize {
+    let current = self.settings.pressure_response();
+    PRESSURE_OPTIONS.iter().position(|o| o.response == current).unwrap_or(1)
+  }
+
+  fn focused_pressure_index(&self, window: &Window) -> Option<usize> {
+    self.settings_option_focus.iter().position(|f| f.is_focused(window))
+  }
+
+  pub(super) fn focused_control_name(&self, window: &Window) -> Option<&'static str> {
+    if self.settings_button_focus.is_focused(window) {
+      return Some("settings_button");
+    }
+    if let Some(i) = self.focused_pressure_index(window) {
+      return Some(match PRESSURE_OPTIONS[i].response {
+        Response::Off => "response:off",
+        Response::Normal => "response:normal",
+        Response::Strong => "response:strong",
+      });
+    }
+    if self.focus.is_focused(window) {
+      return Some("viewer");
+    }
+    None
+  }
+
+  fn dismiss_settings(&mut self) {
+    self.settings_open = false;
+    self.settings_return_focus = None;
+    *self.settings_panel.borrow_mut() = None;
+    self.settings_items.borrow_mut().clear();
+  }
+
+  fn open_settings(&mut self, from_button: bool, window: &mut Window, cx: &mut Context<Self>) {
+    self.sync_open = false;
+    self.settings_open = true;
+    self.settings_return_focus = Some(if from_button {
+      self.settings_button_focus.clone()
+    } else {
+      self.focus.clone()
+    });
+    window.focus(&self.settings_option_focus[self.pressure_index()], cx);
+    self.redraw = true;
+    cx.notify();
+  }
+
+  fn close_settings(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+    let target = self.settings_return_focus.take();
+    self.dismiss_settings();
+    if restore_focus {
+      let back = target.unwrap_or_else(|| self.settings_button_focus.clone());
+      window.focus(&back, cx);
+    }
+    self.redraw = true;
+    cx.notify();
+  }
+
+  fn toggle_settings(&mut self, from_button: bool, window: &mut Window, cx: &mut Context<Self>) {
+    if self.settings_open {
+      self.close_settings(true, window, cx);
+    } else {
+      self.open_settings(from_button, window, cx);
+    }
+  }
+
+  fn set_pressure_response(&mut self, response: Response, cx: &mut Context<Self>) {
+    self.settings.set_pressure_response(response);
+    if let Some(doc) = &mut self.doc {
+      self.settings.apply(&mut doc.editor);
+    }
+    self.sync_pen();
+    self.settings_file.save(&self.settings);
+    self.redraw = true;
+    cx.notify();
+  }
+
+  fn settings_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    let current = self.settings.pressure_response();
+    let mut names = Vec::with_capacity(PRESSURE_OPTIONS.len());
+    let mut options = Vec::with_capacity(PRESSURE_OPTIONS.len());
+    for (i, opt) in PRESSURE_OPTIONS.iter().copied().enumerate() {
+      let selected = opt.response == current;
+      let focused = self.settings_option_focus[i].is_focused(window);
+      names.push(format!("response:{}", opt.name));
+      let [base, hover] = if selected {
+        [0x3d5a80, 0x4a6c98]
+      } else {
+        [0x2b2f36, 0x363b45]
+      };
+      options.push(
+        div()
+          .id(("settings-response", i))
+          .track_focus(&self.settings_option_focus[i])
+          .w_full()
+          .px(px(10.0))
+          .py(px(8.0))
+          .rounded_md()
+          .border_2()
+          .border_color(if focused { rgb(0x88b4e8) } else { rgba(0) })
+          .bg(rgb(base))
+          .hover(move |s| s.bg(rgb(hover)))
+          .cursor_pointer()
+          .flex()
+          .flex_col()
+          .gap(px(2.0))
+          .child(
+            div()
+              .flex()
+              .items_center()
+              .gap_2()
+              .font_weight(gpui::FontWeight::SEMIBOLD)
+              .child(
+                div()
+                  .size(px(14.0))
+                  .flex_none()
+                  .rounded_full()
+                  .border_2()
+                  .border_color(rgb(if selected { 0xe6e6e6 } else { 0x9aa0aa }))
+                  .flex()
+                  .items_center()
+                  .justify_center()
+                  .when(selected, |d| {
+                    d.child(div().size(px(6.0)).rounded_full().bg(rgb(0xe6e6e6)))
+                  }),
+              )
+              .child(opt.label),
+          )
+          .child(
+            div()
+              .pl(px(22.0))
+              .text_xs()
+              .text_color(rgb(if selected { 0xd0d6e0 } else { 0x9aa0aa }))
+              .child(opt.description),
+          )
+          .on_click(cx.listener(move |this, _, window, cx| {
+            this.set_pressure_response(opt.response, cx);
+            window.focus(&this.settings_option_focus[i], cx);
+          })),
+      );
+    }
+    let panel_bounds = self.settings_panel.clone();
+    let item_bounds = self.settings_items.clone();
+    div()
+      .id("settings-panel")
+      .relative()
+      .w(px(320.0))
+      .flex_none()
+      .h_full()
+      .overflow_y_scroll()
+      .border_l_1()
+      .border_color(rgb(0x30343c))
+      .px(px(10.0))
+      .py(px(6.0))
+      .flex()
+      .flex_col()
+      .gap_3()
+      .child(bounds_probe(panel_bounds))
+      .child(
+        div()
+          .text_xs()
+          .font_weight(gpui::FontWeight::SEMIBOLD)
+          .text_color(rgb(0x9aa0aa))
+          .child("Settings"),
+      )
+      .child(
+        div()
+          .flex()
+          .flex_col()
+          .gap(px(6.0))
+          .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Pen pressure"))
+          .child(
+            div()
+              .flex()
+              .flex_col()
+              .gap(px(6.0))
+              .on_children_prepainted(move |b, _, _| *item_bounds.borrow_mut() = names.iter().cloned().zip(b).collect())
+              .children(options),
+          ),
+      )
   }
 
   fn sync_panel(&self) -> impl IntoElement {
@@ -2478,8 +2676,8 @@ impl Viewer {
     toggle(id, label, self.shown_tool() == tool).on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
 
-  /// Colour, width and pressure response of the selected writing tool. The row keeps its place while another tool is
-  /// selected: the canvas would jump with every tool change.
+  /// Colour and width of the selected writing tool. The row keeps its place while another tool is selected: the canvas
+  /// would jump with every tool change.
   fn pen_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
     let mut names = Vec::new();
     let mut items = Vec::new();
@@ -2529,31 +2727,6 @@ impl Viewer {
                 .bg(rgb(0xe6e6e6)),
             )
             .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx)))
-            .into_any_element(),
-        );
-      }
-      if !presets.responses.is_empty() {
-        names.push("label".into());
-        items.push(
-          div()
-            .ml_3()
-            .text_color(rgb(0x9aa0aa))
-            .child("Pressure")
-            .into_any_element(),
-        );
-      }
-      for response in presets.responses.iter().copied() {
-        let (id, label) = match response {
-          Response::Off => ("response:off", "Off"),
-          Response::Normal => ("response:normal", "Normal"),
-          Response::Strong => ("response:strong", "Strong"),
-        };
-        names.push(id.into());
-        items.push(
-          toggle(id, label, chosen.response == Some(response))
-            .on_click(cx.listener(move |this, _, _, cx| {
-              this.set_tool_settings(tool, |t| t.response = Some(response), cx);
-            }))
             .into_any_element(),
         );
       }
@@ -2715,6 +2888,8 @@ fn button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
 
 fn toggle(id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
   highlight(div().id(id), selected, 0x3a3f4b)
+    .flex_none()
+    .whitespace_nowrap()
     .px_2()
     .py_1()
     .rounded_md()
@@ -2749,8 +2924,17 @@ fn overlay_probe(viewer: Entity<Viewer>) -> impl IntoElement {
   .size_full()
 }
 
+/// Records the bounds of the element it fills into `slot` (for click-outside detection and automation).
+fn bounds_probe(slot: Rc<RefCell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+  canvas(move |b, _, _| *slot.borrow_mut() = Some(b), |_, _, _, _| {})
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 impl Render for Viewer {
-  fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+  fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
     trace::gpui_begins();
     self.host.hover().begins(Some(Instant::now()));
     self.shown_zoom = self.view.zoom;
@@ -2777,7 +2961,16 @@ impl Render for Viewer {
       .text_sm()
       // any press or key anywhere in the window, chrome included, is the user's own action: finger strokes before it
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
-      .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| this.keep_touch_strokes()))
+      .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
+        this.keep_touch_strokes();
+        if this.settings_open {
+          let inside_panel = this.settings_panel.borrow().is_some_and(|b| b.contains(&e.position));
+          let inside_button = this.settings_button.borrow().is_some_and(|b| b.contains(&e.position));
+          if !inside_panel && !inside_button {
+            this.close_settings(false, window, cx);
+          }
+        }
+      }))
       .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
       .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, cx| {
         if this.last_modifiers.pressed(e) {
@@ -2794,12 +2987,50 @@ impl Render for Viewer {
         if !e.is_held {
           this.nav.stop_scroll();
         }
+        let k = &e.keystroke;
+        let repeat = e.is_held;
+        let ctrl = k.modifiers.control || k.modifiers.platform;
+        if this.settings_open {
+          if k.key == "escape" {
+            this.close_settings(true, window, cx);
+            return;
+          }
+          if let Some(i) = this.focused_pressure_index(window) {
+            let n = PRESSURE_OPTIONS.len();
+            let next = match (k.key.as_str(), ctrl) {
+              ("down" | "right", false) => Some((i + 1) % n),
+              ("up" | "left", false) => Some((i + n - 1) % n),
+              ("home", false) => Some(0),
+              ("end", false) => Some(n - 1),
+              ("enter" | "space", false) => Some(i),
+              _ => None,
+            };
+            if let Some(next) = next {
+              this.set_pressure_response(PRESSURE_OPTIONS[next].response, cx);
+              window.focus(&this.settings_option_focus[next], cx);
+              return;
+            }
+          }
+        }
+        if this.settings_button_focus.is_focused(window) && !ctrl && matches!(k.key.as_str(), "enter" | "space") {
+          if !repeat {
+            this.toggle_settings(true, window, cx);
+          }
+          return;
+        }
         if this.text_key(e, window, cx) {
           return;
         }
-        let k = &e.keystroke;
-        let repeat = e.is_held;
-        match (k.key.as_str(), k.modifiers.control || k.modifiers.platform) {
+        match (k.key.as_str(), ctrl) {
+          (",", true) if !repeat => this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx),
+          ("tab", false) => {
+            if k.modifiers.shift {
+              window.focus_prev(cx);
+            } else {
+              window.focus_next(cx);
+            }
+            cx.notify();
+          }
           ("space", false) => this.pan_keys(true, this.ctrl, cx),
           ("o", true) if !repeat => this.prompt_open(k.modifiers.shift, cx),
           ("0", true) => this.queue_command(|q| q.push_fit_width(), cx),
@@ -2830,12 +3061,14 @@ impl Render for Viewer {
       )
       .child(
         div()
-          .h(px(36.0))
+          .min_h(px(36.0))
           .flex()
+          .flex_wrap()
           .flex_none()
           .items_center()
           .gap_1()
           .px_2()
+          .py(px(4.0))
           .border_b_1()
           .border_color(rgb(0x30343c))
           .on_children_prepainted({
@@ -2876,6 +3109,7 @@ impl Render for Viewer {
               div()
                 .id("sync")
                 .flex_none()
+                .whitespace_nowrap()
                 .px_2()
                 .py_1()
                 .map(|d| highlight(d, self.sync_open, 0x3a3f4b))
@@ -2886,7 +3120,36 @@ impl Render for Viewer {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sync(cx))),
             )
           })
-          .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(info)),
+          .child(
+            div()
+              .flex_1()
+              .min_w_0()
+              .overflow_hidden()
+              .whitespace_nowrap()
+              .text_ellipsis()
+              .child(info),
+          )
+          .child({
+            let gear_bounds = self.settings_button.clone();
+            let gear_focused = self.settings_button_focus.is_focused(window);
+            div()
+              .id("settings")
+              .relative()
+              .track_focus(&self.settings_button_focus)
+              .flex_none()
+              .size(px(28.0))
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded_md()
+              .border_2()
+              .border_color(if gear_focused { rgb(0x88b4e8) } else { rgba(0) })
+              .cursor_pointer()
+              .map(|d| highlight(d, self.settings_open, 0x3a3f4b))
+              .child(bounds_probe(gear_bounds))
+              .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(0xe6e6e6)))
+              .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)))
+          }),
       )
       .child(self.pen_row(cx))
       .when_some(self.trace_note.clone(), |d, note| {
@@ -3026,7 +3289,8 @@ impl Render for Viewer {
                   .child(format!("{:.0}%", self.view.zoom * 100.0)),
               ),
           )
-          .when(self.sync_open && self.doc.is_some(), |d| d.child(self.sync_panel())),
+          .when(self.sync_open && self.doc.is_some(), |d| d.child(self.sync_panel()))
+          .when(self.settings_open, |d| d.child(self.settings_panel(window, cx))),
       )
   }
 }
@@ -3064,7 +3328,7 @@ pub fn run(mut opts: Options) {
             let settings_file = SettingsFile::new(oxnote_store::local::settings_file());
             let settings = settings_file.load();
             let mut v = Viewer {
-              focus: cx.focus_handle(),
+              focus: cx.focus_handle().tab_stop(false),
               last_modifiers: ModifierState(Some(gpui::ModifiersChangedEvent {
                 modifiers: window.modifiers(),
                 capslock: window.capslock(),
@@ -3097,6 +3361,13 @@ pub fn run(mut opts: Options) {
               pen_row: Rc::default(),
               settings,
               settings_file,
+              settings_open: false,
+              settings_button: Rc::default(),
+              settings_panel: Rc::default(),
+              settings_items: Rc::default(),
+              settings_button_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+              settings_option_focus: [2, 3, 4].map(|i| cx.focus_handle().tab_stop(true).tab_index(i)),
+              settings_return_focus: None,
               overlays: Vec::new(),
               shown_overlays: Vec::new(),
               drag: None,

@@ -105,6 +105,40 @@ pub fn response_name(response: Response) -> &'static str {
   }
 }
 
+/// One choice in the Settings panel's "Pen pressure" row, shared by desktop and web.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PressureOption {
+  pub response: Response,
+  pub name: &'static str,
+  pub label: &'static str,
+  pub description: &'static str,
+}
+
+pub const PRESSURE_OPTIONS: [PressureOption; 3] = [
+  PressureOption {
+    response: Response::Off,
+    name: "off",
+    label: "Off",
+    description: "Constant width, ignores pressure.",
+  },
+  PressureOption {
+    response: Response::Normal,
+    name: "normal",
+    label: "Normal",
+    description: "Balanced response, like OneNote.",
+  },
+  PressureOption {
+    response: Response::Strong,
+    name: "strong",
+    label: "Strong",
+    description: "More variation for light-pressure pens.",
+  },
+];
+
+pub fn parse_response(name: &str) -> Option<Response> {
+  PRESSURE_OPTIONS.iter().find(|o| o.name == name).map(|o| o.response)
+}
+
 /// The chosen presets of one writing tool.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ToolSettings {
@@ -192,6 +226,17 @@ impl Settings {
       InkTool::Pencil => &mut self.pencil,
       InkTool::Highlighter => &mut self.highlighter,
     }
+  }
+
+  /// Pen pressure response (pen and pencil). Reads from pen so stored choices stay valid.
+  pub fn pressure_response(&self) -> Response {
+    self.pen.response.unwrap_or_default()
+  }
+
+  /// Sets the pen pressure response for both pressure-sensitive writing tools (pen and pencil).
+  pub fn set_pressure_response(&mut self, response: Response) {
+    self.pen.response = Some(response);
+    self.pencil.response = Some(response);
   }
 
   pub fn style(&self, tool: InkTool) -> InkStyle {
@@ -319,5 +364,28 @@ mod tests {
     for text in ["", "{", "[]", "7", "null", "\u{0}\u{1}", "touch=pan\npen=1\n"] {
       assert_eq!(Settings::parse(text), Settings::default(), "{text:?}");
     }
+  }
+
+  #[test]
+  fn pressure_setting_applies_to_pen_and_pencil_and_keeps_stored_choices() {
+    let mut s = Settings::default();
+    assert_eq!(s.pressure_response(), Response::Normal);
+    assert_eq!(PRESSURE_OPTIONS.len(), Response::ALL.len());
+    for (opt, want) in PRESSURE_OPTIONS.iter().zip(Response::ALL) {
+      assert_eq!(opt.response, want);
+      assert_eq!(opt.name, response_name(want));
+      assert!(!opt.label.is_empty() && !opt.description.is_empty());
+    }
+
+    s.set_pressure_response(Response::Strong);
+    assert_eq!(s.pressure_response(), Response::Strong);
+    assert_eq!(s.pen.response, Some(Response::Strong));
+    assert_eq!(s.pencil.response, Some(Response::Strong));
+    assert_eq!(s.highlighter.response, None);
+
+    let stored = Settings::parse(r#"{"pen":{"response":"strong"},"pencil":{"response":"off"}}"#);
+    assert_eq!(stored.pen.response, Some(Response::Strong));
+    assert_eq!(stored.pencil.response, Some(Response::Off));
+    assert_eq!(stored.pressure_response(), Response::Strong);
   }
 }

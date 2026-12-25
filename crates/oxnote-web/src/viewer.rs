@@ -13,7 +13,7 @@ use oxnote_core::{
   AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, PageResources, Point, Rect, Stroke, StrokeId,
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, TouchMode};
-use oxnote_editor::settings::response_name;
+use oxnote_editor::settings::{PRESSURE_OPTIONS, parse_response};
 use oxnote_editor::{
   CommandHost, CommandQueue, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings, TextCaret,
   TextPos, Tool, ToolSettings, UndoBatch,
@@ -866,13 +866,12 @@ impl Viewer {
   }
 
   /// What the selected writing tool offers and has chosen, as JSON `{colors: [{name, css, on}], widths: [{mm, dot,
-  /// on}], responses: [{name, on}]}` (`dot`: size relative to the widest); `None` for the other tools.
+  /// on}]}` (`dot`: size relative to the widest); `None` for the other tools.
   pub fn pen_row(&self) -> Option<String> {
     let tool = self.tool?.ink()?;
     let (presets, chosen) = (Presets::of(tool), self.settings.tool(tool));
     let colors = presets.colors.iter();
     let widths = presets.widths_mm.iter();
-    let responses = presets.responses.iter();
     let row = serde_json::json!({
       "colors": colors
         .map(|c| serde_json::json!({"name": c.name, "css": c.color.hex_rgb(), "on": *c == chosen.color}))
@@ -880,11 +879,25 @@ impl Viewer {
       "widths": widths
         .map(|w| serde_json::json!({"mm": w, "dot": presets.dot(*w), "on": *w == chosen.width_mm}))
         .collect::<Vec<_>>(),
-      "responses": responses
-        .map(|r| serde_json::json!({"name": response_name(*r), "on": Some(*r) == chosen.response}))
-        .collect::<Vec<_>>(),
     });
     Some(row.to_string())
+  }
+
+  /// Pen pressure choices for the Settings panel, as JSON `[{name, label, description, on}]`.
+  pub fn pressure_options(&self) -> String {
+    let current = self.settings.pressure_response();
+    let options: Vec<_> = PRESSURE_OPTIONS
+      .iter()
+      .map(|o| {
+        serde_json::json!({
+          "name": o.name,
+          "label": o.label,
+          "description": o.description,
+          "on": o.response == current,
+        })
+      })
+      .collect();
+    serde_json::Value::Array(options).to_string()
   }
 
   /// Chooses from `pen_row` for the selected writing tool, from its next stroke on; anything else changes nothing.
@@ -896,8 +909,13 @@ impl Viewer {
     self.choose(|presets, t| t.width_mm = presets.width(mm).unwrap_or(t.width_mm));
   }
 
+  /// Sets pen pressure for pen and pencil from the Settings panel, regardless of the active tool.
   pub fn choose_response(&mut self, name: &str) {
-    self.choose(|presets, t| t.response = presets.response(name).or(t.response));
+    let Some(response) = parse_response(name) else {
+      return;
+    };
+    self.settings.set_pressure_response(response);
+    self.apply_settings();
   }
 
   fn choose(&mut self, change: impl FnOnce(Presets, &mut ToolSettings)) {
@@ -905,6 +923,10 @@ impl Viewer {
       return;
     };
     change(Presets::of(tool), self.settings.tool_mut(tool));
+    self.apply_settings();
+  }
+
+  fn apply_settings(&mut self) {
     let settings = self.settings;
     if let Some(p) = self.preparing.as_mut().filter(|p| p.switch) {
       p.kept.push(Kept::Settings(settings));

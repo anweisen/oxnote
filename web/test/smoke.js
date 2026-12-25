@@ -1584,20 +1584,97 @@ server.listen(0, async () => {
     await reload();
     const chosen = () =>
       inkPage.evaluate(() => [...document.querySelectorAll("#pen-row .on")].map((e) => e.dataset.choice).join());
+    const chosenPressure = () =>
+      inkPage.evaluate(() => document.querySelector('#settings [aria-checked="true"]')?.dataset.choice ?? "");
     const stage = () => inkPage.locator("#canvas").boundingBox();
+    const penRowBox = () => inkPage.locator("#pen-row").boundingBox();
     const withPen = await stage();
-    check((await chosen()) === "black,0.5,normal", `broken settings are the defaults: ${await chosen()}`);
-    for (const [tool, want] of [["marker", "yellow,4"], ["pencil", "dark_grey,0.5,normal"], ["hand", ""]]) {
+    const penRowHeight = (await penRowBox()).height;
+    check(
+      (await inkPage.locator("#pen-row .response").count()) === 0,
+      "pressure choices left the toolbar on web",
+    );
+    check((await chosen()) === "black,0.5", `broken settings are the defaults (pen row): ${await chosen()}`);
+    check((await chosenPressure()) === "normal", `default pen pressure is normal: ${await chosenPressure()}`);
+    for (const [tool, want] of [["marker", "yellow,4"], ["pencil", "dark_grey,0.5"], ["hand", ""]]) {
       await inkPage.click(`#t-${tool}`);
-      const [got, box] = [await chosen(), await stage()];
-      const same = box.y === withPen.y && box.height === withPen.height;
+      const [got, box, rowBox] = [await chosen(), await stage(), await penRowBox()];
+      const same = box.y === withPen.y && box.height === withPen.height && rowBox.height === penRowHeight;
       check(got === want && same, `${tool} shows its own settings and the canvas stays: ${got} (${box.y}, ${box.height})`);
     }
+    // gear button at the end of the toolbar, reachable by mouse, pen, touch and keyboard, with Escape + focus back + click outside
+    await inkPage.click("#t-hand");
+    await inkPage.locator("#settings-button").focus();
+    await inkPage.keyboard.press("Enter");
+    check(
+      await inkPage.evaluate(() => !document.getElementById("settings").hidden),
+      "keyboard Enter on gear button opens settings",
+    );
+    check(
+      await inkPage.evaluate(() => document.activeElement?.dataset?.choice === "normal"),
+      "opening settings focuses the selected pressure choice",
+    );
+    await inkPage.keyboard.press("ArrowDown");
+    check((await chosenPressure()) === "strong", `ArrowDown selects strong: ${await chosenPressure()}`);
+    await inkPage.keyboard.press("Escape");
+    check(
+      await inkPage.evaluate(() => document.getElementById("settings").hidden),
+      "Escape closes settings",
+    );
+    check(
+      await inkPage.evaluate(() => document.activeElement?.id === "settings-button"),
+      "Escape returns focus to the gear button",
+    );
+    // reachable by pen pointer
+    const ic = await inkPage.context().newCDPSession(inkPage);
+    const penClick = async (selector) => {
+      const b = await inkPage.locator(selector).boundingBox();
+      const [px, py] = [b.x + b.width / 2, b.y + b.height / 2];
+      await ic.send("Input.dispatchMouseEvent", { type: "mousePressed", x: px, y: py, button: "left", buttons: 1, clickCount: 1, pointerType: "pen" });
+      await ic.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: px, y: py, button: "left", buttons: 0, clickCount: 1, pointerType: "pen" });
+    };
+    await penClick("#settings-button");
+    check(await inkPage.evaluate(() => !document.getElementById("settings").hidden), "pen opens settings");
+    await penClick('#settings [data-choice="off"]');
+    check((await chosenPressure()) === "off", `pen selects off: ${await chosenPressure()}`);
+    // click outside closes settings
+    await inkPage.mouse.click(withPen.x + 40, withPen.y + 40);
+    check(await inkPage.evaluate(() => document.getElementById("settings").hidden), "click outside closes settings");
+    // reachable by touch tap
+    const touchTap = async (selector) => {
+      const b = await inkPage.locator(selector).boundingBox();
+      const [tx, ty] = [b.x + b.width / 2, b.y + b.height / 2];
+      await ic.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: tx, y: ty, id: 1 }] });
+      await ic.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    await touchTap("#settings-button");
+    check(await inkPage.evaluate(() => !document.getElementById("settings").hidden), "touch opens settings");
+    await touchTap('#settings [data-choice="strong"]');
+    check((await chosenPressure()) === "strong", `touch selects strong: ${await chosenPressure()}`);
+    // fit at 1280 and in a narrow viewport
+    for (const [vw, vh] of [[1280, 800], [640, 700]]) {
+      await inkPage.setViewportSize({ width: vw, height: vh });
+      const gearBox = await inkPage.locator("#settings-button").boundingBox();
+      const panelBox = await inkPage.locator("#settings").boundingBox();
+      const rowBox = await penRowBox();
+      check(
+        gearBox && gearBox.x >= 0 && gearBox.x + gearBox.width <= vw + 1,
+        `web gear button fits at ${vw}x${vh}`,
+      );
+      check(
+        panelBox && panelBox.x >= 0 && panelBox.x + panelBox.width <= vw + 1 && panelBox.height > 100,
+        `web settings panel fits at ${vw}x${vh}`,
+      );
+      check(rowBox.height === penRowHeight, `web pen row keeps its height at ${vw}x${vh}`);
+    }
+    await inkPage.setViewportSize({ width: 1280, height: 800 });
+    await inkPage.keyboard.press("Escape");
     await inkPage.click("#t-pen");
-    for (const choice of ["red", "1", "strong"]) await inkPage.click(`#pen-row [data-choice="${choice}"]`);
+    for (const choice of ["red", "1"]) await inkPage.click(`#pen-row [data-choice="${choice}"]`);
     await inkPage.click("#t-eraser");
     await inkPage.click("#t-pen");
-    check((await chosen()) === "red,1,strong", `the pen's settings are back after the eraser: ${await chosen()}`);
+    check((await chosen()) === "red,1", `the pen's settings are back after the eraser: ${await chosen()}`);
+    check((await chosenPressure()) === "strong", `pen pressure stays strong: ${await chosenPressure()}`);
     if (shots) await inkPage.screenshot({ path: path.join(shots, "web-pen-row.png") });
     // red pixels of the canvas
     const redInk = async () => {
@@ -1615,7 +1692,6 @@ server.listen(0, async () => {
       }, shot);
     };
     const noRed = await redInk();
-    const ic = await inkPage.context().newCDPSession(inkPage);
     const press = (type, i) =>
       ic.send("Input.dispatchMouseEvent", {
         type,
@@ -1641,7 +1717,10 @@ server.listen(0, async () => {
     const inkLog = Object.entries(await saveAndRead(inkPage));
     check(/"width_factor"/.test(inkLog[0][1]), "the log keeps the widths of the strong response");
     await reload(inkLog.map(([p, text]) => ({ path: p, bytes: [...Buffer.from(text)] })));
-    check((await chosen()) === "red,1,strong", `the settings survive a reload: ${await chosen()}`);
+    check(
+      (await chosen()) === "red,1" && (await chosenPressure()) === "strong",
+      `the settings survive a reload: ${await chosen()}, ${await chosenPressure()}`,
+    );
     const reopenedRed = (await redInk()) - noRed;
     check(reopenedRed === drawnRed, `reopened ink looks as drawn (${drawnRed}, ${reopenedRed} pixels)`);
     await inkPage.close();

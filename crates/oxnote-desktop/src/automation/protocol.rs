@@ -83,6 +83,11 @@ pub enum Request {
     shift: bool,
     control: bool,
   },
+  /// Resizes the window to logical `width` by `height` pixels.
+  Resize {
+    width: f32,
+    height: f32,
+  },
   State,
   WaitIdle,
   Screenshot {
@@ -374,6 +379,13 @@ mod tests {
         },
       ),
       (r#"{"cmd":"hover","x":1,"y":2}"#, Request::Hover { x: 1.0, y: 2.0 }),
+      (
+        r#"{"cmd":"resize","width":800,"height":700}"#,
+        Request::Resize {
+          width: 800.0,
+          height: 700.0,
+        },
+      ),
       (r#"{"cmd":"state"}"#, Request::State),
       (r#"{"cmd":"stats","reset":true}"#, Request::Stats { reset: true }),
       (r#"{"cmd":"wait_idle"}"#, Request::WaitIdle),

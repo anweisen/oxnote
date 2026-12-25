@@ -410,9 +410,85 @@ function updateSync() {
 }
 
 function showSync(open) {
+  if (open) showSettings(false, false);
   $("sync").hidden = !open;
   $("sync-button").classList.toggle("on", open);
   updateSync();
+}
+
+let settingsOpener = null;
+
+function renderSettings() {
+  if (!viewer) return;
+  const options = JSON.parse(viewer.pressure_options());
+  const container = $("pressure-options");
+  const focused = container.contains(document.activeElement) ? document.activeElement.dataset.choice : null;
+  const items = options.map((o, i) => {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "setting-option";
+    el.setAttribute("role", "radio");
+    el.setAttribute("aria-checked", String(o.on));
+    el.dataset.choice = o.name;
+    el.classList.toggle("on", o.on);
+    const head = document.createElement("span");
+    head.className = "opt-head";
+    const dot = document.createElement("span");
+    dot.className = "opt-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const label = document.createElement("span");
+    label.textContent = o.label;
+    head.append(dot, label);
+    const desc = document.createElement("span");
+    desc.className = "opt-desc";
+    desc.textContent = o.description;
+    el.append(head, desc);
+    const pick = (name) => {
+      viewer.choose_response(name);
+      saveSettings();
+      renderSettings();
+      redrawInput();
+      container.querySelector(`[data-choice="${name}"]`)?.focus();
+    };
+    el.onclick = () => pick(o.name);
+    el.onkeydown = (e) => {
+      let next = null;
+      if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (i + 1) % options.length;
+      else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (i + options.length - 1) % options.length;
+      else if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = options.length - 1;
+      else if (e.key === "Enter" || e.key === " ") next = i;
+      if (next === null) return;
+      e.preventDefault();
+      pick(options[next].name);
+    };
+    return el;
+  });
+  container.replaceChildren(...items);
+  if (focused) container.querySelector(`[data-choice="${focused}"]`)?.focus();
+}
+
+function showSettings(open, restoreFocus = false) {
+  const panel = $("settings");
+  const button = $("settings-button");
+  if (open) {
+    if (!$("sync").hidden) showSync(false);
+    const active = document.activeElement;
+    settingsOpener = active instanceof HTMLElement && active !== document.body ? active : button;
+    panel.hidden = false;
+    button.classList.add("on");
+    button.setAttribute("aria-expanded", "true");
+    renderSettings();
+    $("pressure-options").querySelector('[aria-checked="true"]')?.focus();
+  } else {
+    const wasOpen = !panel.hidden;
+    panel.hidden = true;
+    button.classList.remove("on");
+    button.setAttribute("aria-expanded", "false");
+    const back = settingsOpener;
+    settingsOpener = null;
+    if (wasOpen && restoreFocus) (back?.isConnected ? back : button).focus();
+  }
 }
 
 // why an edit may not start, null if it may
@@ -928,7 +1004,7 @@ function setTool(tool) {
   afterEdit();
 }
 
-// colour, width and pressure response of the selected writing tool; empty for the others
+// colour and width of the selected writing tool; empty for the others
 function penRow() {
   const row = JSON.parse(viewer?.pen_row() ?? "null");
   const button = (kind, label, on, choose) => {
@@ -970,13 +1046,6 @@ function penRow() {
       const el = button("width", `${w.mm} mm`, w.on, () => viewer.choose_width(w.mm));
       el.dataset.choice = w.mm;
       el.append(dot(16 * w.dot));
-      items.push(el);
-    }
-    if (row.responses.length) items.push(group("Pressure"));
-    for (const r of row.responses) {
-      const el = button("response", `pressure ${r.name}`, r.on, () => viewer.choose_response(r.name));
-      el.dataset.choice = r.name;
-      el.textContent = r.name[0].toUpperCase() + r.name.slice(1);
       items.push(el);
     }
   }
@@ -1398,6 +1467,7 @@ function loadSettings() {
   } catch {}
   viewer.set_settings(json);
   touchButton();
+  renderSettings();
 }
 
 let settingsTimer = null;
@@ -1446,6 +1516,15 @@ function input() {
     if (viewer && !stage.contains(e.target)) viewer.keep_touch_strokes();
   };
   window.addEventListener("pointerdown", own, true);
+  window.addEventListener(
+    "pointerdown",
+    (e) => {
+      if (!$("settings").hidden && !$("settings").contains(e.target) && !$("settings-button").contains(e.target)) {
+        showSettings(false, false);
+      }
+    },
+    true,
+  );
   window.addEventListener("keydown", own, true);
   // Assistive activation can send a click without a preceding pointer or key event.
   window.addEventListener("click", own, true);
@@ -1652,9 +1731,21 @@ function input() {
   };
   $("save").onclick = save;
   $("sync-button").onclick = () => showSync($("sync").hidden);
+  $("settings-button").onclick = () => showSettings($("settings").hidden, true);
   window.addEventListener("keydown", (e) => {
+    if (!$("settings").hidden && e.key === "Escape") {
+      e.preventDefault();
+      showSettings(false, true);
+      return;
+    }
     // the text box's textarea handles its own keys
     if (!viewer || e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === "," && !e.repeat) {
+      e.preventDefault();
+      showSettings($("settings").hidden, true);
+      return;
+    }
+    if (!$("settings").hidden && $("settings").contains(e.target)) return;
     if (viewer.editing_text()) {
       // the focus went elsewhere (a toolbar button) with the box still open: the key and what follows go to the box
       $("text-input").focus({ preventScroll: true });
