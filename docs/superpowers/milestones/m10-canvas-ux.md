@@ -501,7 +501,11 @@ pages; moves and undo, before and after the page arrives).
 
 ### M10-24 Two fingers do not zoom with the text tool on Windows
 
-Status: open (2026-12-25, found by M10-22).
+Status: implemented 2026-12-25, the check on the Windows touch screen is open. Touch with the text tool now stays in
+`InputRouter` (`PenInput::route_touch` with `touch_routed`) instead of promoting to Windows mouse messages, and
+`TextTouch` holds a single-finger text gesture until it commits past the 300 ms / 16 px window or lifts, so a second
+finger cancels it with no stray caret, text box or selection change while single-finger tap sets the caret and
+single-finger drag selects text.
 
 Problem: with "Touch: draw" and the text tool the first finger is handed to Windows, which makes mouse messages from it
 (`PenInput::promote` in `oxnote-desktop/src/pen.rs`), and leaves the router. The second finger finds no first one there:
@@ -511,7 +515,9 @@ Expected: two fingers move and zoom the page with every tool; a tap with one fin
 selects text.
 
 Why not in the router: once a finger is handed over, Windows goes on making a press, moves and a lift from it, which set
-the caret. Either those are swallowed from the second finger on, or touch no longer goes through the mouse with the text
-tool and the window procedure sends taps and drags itself.
+the caret. Touch now stays in the router with the text tool (only Space drag still promotes to mouse) and feeds
+`PenEvent` -> `TextTouch` directly.
 
-Verify: a unit test with `PenInput` (first finger with the text tool, second one early and late), the touch screen.
+Verify: `text_tool_two_fingers_pan_and_zoom_with_touch_draw` in `oxnote-desktop/src/pen.rs` (early and late second
+finger, drag past 16 px / 300 ms, single-finger tap and fast drag, palm, third finger, pen down, Space promote),
+`two_fingers_pan_and_zoom_with_the_text_tool` in `oxnote-desktop/tests/automation.rs`, and the Windows touch screen.

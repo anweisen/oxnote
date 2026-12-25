@@ -61,7 +61,7 @@ use super::watch::Watch;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::hover::{self, Hover, Next, from_pen_or_touch};
-use crate::pen::{PenEvent, PenInput};
+use crate::pen::{PenEvent, PenInput, TouchAction, TouchPhase};
 use crate::tickets::Tickets;
 use crate::tip_cursor::{self, Cursors, Pointer, Way};
 use crate::trace;
@@ -496,71 +496,25 @@ fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     return false;
   }
   let flags = info.pointerFlags;
-  // a finger acting as the mouse: Windows makes the mouse moves and the button up from these
-  if msg != WM_POINTERDOWN && pen.promoted(id, msg == WM_POINTERUP || flags.contains(POINTER_FLAG_CANCELED)) {
-    return false;
-  }
-  let at = client_px(&info, hwnd);
-  let route = match msg {
-    WM_POINTERDOWN => pen.router.borrow_mut().down(
-      id,
-      Device::Touch,
-      at,
-      info.dwTime as f64,
-      Press {
-        hand: !pen.tool(),
-        button: Button::Primary,
-        ctrl: false,
-        contact_mm: contact_mm(id),
-      },
-    ),
-    WM_POINTERUPDATE if !flags.contains(POINTER_FLAG_CANCELED) => {
-      // a contact that grows into a palm stops drawing and panning
-      let mut router = pen.router.borrow_mut();
-      router.touch_size(id, contact_mm(id));
-      router.moved(id, at)
-    }
-    _ => pen.router.borrow_mut().up(id),
+  let phase = match msg {
+    WM_POINTERDOWN => TouchPhase::Down,
+    WM_POINTERUPDATE if flags.contains(POINTER_FLAG_CANCELED) => TouchPhase::Cancel,
+    WM_POINTERUPDATE => TouchPhase::Move,
+    _ if flags.contains(POINTER_FLAG_CANCELED) => TouchPhase::Cancel,
+    _ => TouchPhase::Up,
   };
-  // that palm, or the first of two fingers: what it drew goes
-  let palm = pen.router.borrow_mut().take_palm();
-  for e in crate::pen::palm_events(palm, shared.inking.get().is_some(), false) {
-    if e == PenEvent::PalmCancel {
-      shared.inking.set(None);
-    }
-    pen.push(e);
-  }
-  match route {
-    Route::Ignore | Route::Gesture => return true,
-    Route::Release => {
-      // a cancelled gesture never flings
-      if msg == WM_POINTERUP && !flags.contains(POINTER_FLAG_CANCELED) {
-        pen.push(PenEvent::Release {
-          t_ms: info.dwTime as f64,
-        });
-      }
-      return true;
-    }
-    Route::View { dx, dy, factor, at } => {
-      pen.push(PenEvent::View {
-        dx,
-        dy,
-        factor,
-        at,
-        t_ms: info.dwTime as f64,
-      });
+  let at = client_px(&info, hwnd);
+  let mm = matches!(phase, TouchPhase::Down | TouchPhase::Move)
+    .then(|| contact_mm(id))
+    .flatten();
+  match pen.route_touch(id, phase, at, info.dwTime as f64, mm, &shared.inking) {
+    TouchAction::Handled => return true,
+    TouchAction::Moved => {
       render_moved(shared, hwnd);
       return true;
     }
-    _ => {}
-  }
-  let inking = shared.inking.get() == Some(id);
-  if msg == WM_POINTERDOWN && !pen.routed() {
-    pen.promote(id);
-    return false;
-  }
-  if !inking && msg != WM_POINTERDOWN {
-    return false;
+    TouchAction::Promote => return false,
+    TouchAction::Pointer => {}
   }
   let Some(view) = pen.view() else { return false };
   let mut n = 0u32;
@@ -636,10 +590,12 @@ fn ink(
       return true;
     }
   }
-  let since = shared.wet_drawn.get().map(|t| t.elapsed());
-  if crate::pen::draws_now(more_samples(hwnd), since) {
-    shared.wet_drawn.set(Some(Instant::now()));
-    render_wet(shared);
+  if shared.pen.has_wet() {
+    let since = shared.wet_drawn.get().map(|t| t.elapsed());
+    if crate::pen::draws_now(more_samples(hwnd), since) {
+      shared.wet_drawn.set(Some(Instant::now()));
+      render_wet(shared);
+    }
   }
   true
 }

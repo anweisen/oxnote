@@ -493,7 +493,8 @@ impl Viewer {
     let routed = !self.space
       && match kind {
         WireKind::Pen => self.tool != Some(Tool::Text),
-        WireKind::Touch | WireKind::Mouse => self.tool.is_some_and(|t| t != Tool::Text),
+        WireKind::Touch => self.tool.is_some(),
+        WireKind::Mouse => self.tool.is_some_and(|t| t != Tool::Text),
       };
     let press = Press {
       hand,
@@ -651,8 +652,18 @@ impl Viewer {
     self
       .host
       .with_canvas(&mut |_, _, canvas| preview = canvas.preview().map(preview_json));
+    let text_caret = self.doc.as_ref().and_then(|d| {
+      let tc = d.editor.text_caret()?;
+      Some(json!({
+        "block": tc.block.0.to_string(),
+        "caret": [tc.caret.item, tc.caret.offset],
+        "anchor": tc.anchor.map(|a| [a.item, a.offset]),
+        "selected": d.editor.text_copy(),
+      }))
+    });
     Response::ok_with(json!({
       "preview": preview,
+      "text_caret": text_caret,
       "zoom": self.view.zoom,
       "shown_zoom": self.shown_zoom,
       "origin": [self.view.origin.x, self.view.origin.y],

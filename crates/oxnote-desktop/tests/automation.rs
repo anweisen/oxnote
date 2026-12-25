@@ -2766,6 +2766,158 @@ fn a_second_finger_zooms_and_leaves_no_ink() {
 
 #[test]
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn two_fingers_pan_and_zoom_with_the_text_tool() {
+  let dir = TempDir::new("text-two-fingers");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  // create a stored text box on empty canvas (fixture content ends around x=509), then close it by switching tools
+  c.ok(json!({"cmd": "type", "x": 520.0, "y": 300.0, "text": "hello world"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["text_caret"], Value::Null);
+
+  let to_px = |s: &Value, x: f64, y: f64| -> (f32, f32) {
+    let (ox, oy) = origin(s);
+    let k = px_per_pt(s);
+    (((x - ox) * k) as f32, ((y - oy) * k) as f32)
+  };
+  let touch = |phase: &str, finger: u8, p: (f32, f32), t: f64| {
+    json!({"cmd": "pointer", "kind": "touch", "phase": phase, "px": true, "finger": finger,
+      "samples": [{"x": p.0, "y": p.1, "t_ms": t}]})
+  };
+
+  // early second finger (< 300 ms) on the closed text box: zooms and pans, opens no text box
+  let s0 = state(&mut c);
+  let (bx, by) = to_px(&s0, 535.0, 308.0);
+  let zoom0 = zoom(&s0);
+  let origin0 = origin(&s0);
+  let first = c.ok(touch("down", 0, (bx, by), 1000.0));
+  assert_eq!((&first["route"], &first["inking"]), (&json!("pointer"), &json!(true)));
+  // even after moving > 16 px within 300 ms, a second finger cancels and zooms
+  c.ok(touch("move", 0, (bx + 24.0, by), 1020.0));
+  let second = c.ok(touch("down", 1, (bx + 124.0, by), 1100.0));
+  assert_eq!(
+    (&second["route"], &second["inking"]),
+    (&json!("gesture"), &json!(false))
+  );
+  // pan both fingers together (up-left so the page moves right/down from the origin bound)
+  c.ok(touch("move", 0, (bx - 16.0, by - 20.0), 1110.0));
+  c.ok(touch("move", 1, (bx + 84.0, by - 20.0), 1110.0));
+  let panned = state(&mut c);
+  assert_ne!(origin(&panned), origin0, "two fingers panned the page");
+  // spread apart to pinch-zoom
+  c.ok(touch("move", 0, (bx - 66.0, by - 20.0), 1120.0));
+  c.ok(touch("move", 1, (bx + 134.0, by - 20.0), 1120.0));
+  let zoomed = zoom(&state(&mut c)) / zoom0;
+  assert!((zoomed - 2.0).abs() < 0.05, "zoomed {zoomed}");
+  // third finger ignored during pinch
+  assert_eq!(c.ok(touch("down", 2, (bx, by + 80.0), 1130.0))["route"], "ignored");
+  c.ok(touch("up", 2, (bx, by + 80.0), 1135.0));
+  // pinch back near 1x so coordinates stay comfortably in view
+  c.ok(touch("move", 0, (bx + 24.0, by), 1140.0));
+  c.ok(touch("move", 1, (bx + 124.0, by), 1140.0));
+  c.ok(touch("up", 0, (bx + 24.0, by), 1150.0));
+  c.ok(touch("up", 1, (bx + 124.0, by), 1150.0));
+  assert_eq!(
+    state(&mut c)["text_caret"],
+    Value::Null,
+    "pinch must not open a text box"
+  );
+
+  // single-finger tap on the existing text box opens it and sets the caret without selection
+  let s1 = state(&mut c);
+  let tap = to_px(&s1, 540.0, 308.0);
+  c.ok(touch("down", 0, tap, 2000.0));
+  c.ok(touch("move", 0, (tap.0 + 2.0, tap.1), 2030.0));
+  c.ok(touch("up", 0, (tap.0 + 2.0, tap.1), 2060.0));
+  let after_tap = state(&mut c);
+  assert!(
+    after_tap["text_caret"].is_object(),
+    "tap opens the text box: {after_tap}"
+  );
+  assert_eq!(after_tap["text_caret"]["anchor"], Value::Null);
+  assert_eq!(after_tap["text_caret"]["selected"], Value::Null);
+
+  // first finger stays within 16 px + second finger after > 300 ms: zooms and leaves caret untouched
+  let caret_before = after_tap["text_caret"].clone();
+  let zoom1 = zoom(&after_tap);
+  let p0 = to_px(&after_tap, 550.0, 308.0);
+  c.ok(touch("down", 0, p0, 3000.0));
+  c.ok(touch("move", 0, (p0.0 + 8.0, p0.1), 3200.0));
+  let late_second = c.ok(touch("down", 1, (p0.0 + 108.0, p0.1), 3600.0));
+  assert_eq!(late_second["route"], "gesture", "{late_second}");
+  c.ok(touch("move", 0, (p0.0 - 42.0, p0.1), 3620.0));
+  c.ok(touch("move", 1, (p0.0 + 158.0, p0.1), 3620.0));
+  assert!(zoom(&state(&mut c)) > zoom1 * 1.5);
+  c.ok(touch("move", 0, (p0.0 + 8.0, p0.1), 3640.0));
+  c.ok(touch("move", 1, (p0.0 + 108.0, p0.1), 3640.0));
+  c.ok(touch("up", 0, (p0.0 + 8.0, p0.1), 3650.0));
+  c.ok(touch("up", 1, (p0.0 + 108.0, p0.1), 3650.0));
+  assert_eq!(
+    state(&mut c)["text_caret"],
+    caret_before,
+    "late pinch within 16 px must not move the caret or change selection"
+  );
+
+  // single-finger drag > 16 px past 300 ms selects text; a second finger is ignored and selection stays
+  let s2 = state(&mut c);
+  let zoom2 = zoom(&s2);
+  let start = to_px(&s2, 522.0, 308.0);
+  let end = to_px(&s2, 575.0, 308.0);
+  assert!((end.0 - start.0) > 16.0);
+  c.ok(touch("down", 0, start, 5000.0));
+  c.ok(touch("move", 0, end, 5400.0));
+  let during_drag = state(&mut c);
+  let selected = during_drag["text_caret"]["selected"]
+    .as_str()
+    .unwrap_or_else(|| panic!("drag selected text: after_tap={after_tap} during_drag={during_drag}"))
+    .to_string();
+  assert!(
+    !selected.is_empty() && "hello world".contains(&selected),
+    "selected {selected:?}"
+  );
+  assert_eq!(
+    c.ok(touch("down", 1, (end.0 + 120.0, end.1), 5500.0))["route"],
+    "ignored"
+  );
+  c.ok(touch("move", 1, (end.0 + 180.0, end.1), 5550.0));
+  c.ok(touch("up", 1, (end.0 + 180.0, end.1), 5580.0));
+  c.ok(touch("up", 0, end, 5600.0));
+  let after_drag = state(&mut c);
+  assert!((zoom(&after_drag) / zoom2 - 1.0).abs() < 0.01);
+  assert_eq!(after_drag["text_caret"]["selected"], json!(selected));
+
+  // fast single-finger drag (< 300 ms) also selects text on lift
+  let fast_start = to_px(&after_drag, 522.0, 308.0);
+  let fast_end = to_px(&after_drag, 550.0, 308.0);
+  c.ok(touch("down", 0, fast_start, 6000.0));
+  c.ok(touch("move", 0, fast_end, 6080.0));
+  c.ok(touch("up", 0, fast_end, 6120.0));
+  let after_fast = state(&mut c);
+  let fast_sel = after_fast["text_caret"]["selected"]
+    .as_str()
+    .expect("fast drag selected text");
+  assert!(
+    !fast_sel.is_empty() && "hello world".contains(fast_sel),
+    "fast drag selected {fast_sel:?}"
+  );
+
+  // single-finger tap on empty canvas opens a new text box
+  let empty = to_px(&after_fast, 520.0, 420.0);
+  let old_block = after_fast["text_caret"]["block"].clone();
+  c.ok(touch("down", 0, empty, 7000.0));
+  c.ok(touch("up", 0, empty, 7050.0));
+  let new_box = state(&mut c);
+  assert!(new_box["text_caret"].is_object());
+  assert_ne!(new_box["text_caret"]["block"], old_block);
+
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn a_palm_erasing_takes_nothing_when_the_pen_touches_down() {
   let (_dir, notebook, before, app, mut c) = open_fixture("palm-eraser");
   c.ok(json!({"cmd": "tool", "name": "pen"}));
