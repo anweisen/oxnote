@@ -11,7 +11,9 @@ use oxnote_ink::{
   InkStyle, NOMINAL_PRESSURE, PointerKind, Sample, Smoothing, StrokeBuilder, Tip, WetStroke, lasso_selects,
 };
 use oxnote_store::state::{BlockState, MetaState, PageData, State};
-use oxnote_store::{KeyError, MemoryStorage, Op, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook};
+use oxnote_store::{
+  KeyError, MemoryStorage, Op, PageBefore, Storage, Store, StoreError, into_ops, key_between, ops_for_notebook,
+};
 
 use crate::TEXT_COMMIT_MS;
 use crate::change::{Change, Placed, compact, inverse};
@@ -768,10 +770,12 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     &mut self,
     read: impl FnOnce(&mut Store<S, C>) -> Result<usize, E>,
   ) -> Result<(), EditorError> {
-    let before = self.before_news();
     if let Source::Store(s) = &mut self.source {
+      s.watch_page(self.page);
       let read = read(s);
       let n = read.as_ref().map_or_else(|_| 0, |n| *n) + s.take_news();
+      let before = if n > 0 { s.page_before() } else { None };
+      s.watch_page(None);
       self.settle_failed_steps();
       self.take_in(n, before);
       read.map_err(Into::into)?;
@@ -793,7 +797,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// The store read `n` operations: the page, the open text box and the selection follow, and the next
   /// [`Editor::refresh`] tells the host. With `before` the delta has the changed blocks if they are few.
-  fn take_in(&mut self, n: usize, before: Option<news::Before>) {
+  fn take_in(&mut self, n: usize, before: Option<PageBefore>) {
     if n == 0 {
       return;
     }

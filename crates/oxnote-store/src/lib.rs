@@ -12,6 +12,7 @@
 //! Snapshots (a cache for faster opening, and where pages not in use wait) live outside the folder, in a second
 //! [`Storage`] the caller provides.
 
+mod before;
 mod cache_codec;
 mod compact;
 mod conflict;
@@ -31,6 +32,7 @@ mod store;
 mod stroke_index;
 pub mod text;
 
+pub use before::{BlockBefore, PageBefore, PageFrame};
 #[cfg(feature = "fuzzing")]
 pub use cache_codec::fuzz_cache_payload;
 pub use import::{into_ops, into_page_op_batches, ops_for_notebook};

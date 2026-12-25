@@ -18,6 +18,7 @@ use oxnote_core::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::before::PageBefore;
 use crate::cache_codec::{self, BlockIndex, IndexParts, hash16};
 use crate::conflict::{ConflictTracker, IdMap};
 use crate::installation::{Installation, Lock, OwnLog};
@@ -561,6 +562,9 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   owed: Vec<Owed>,
   /// A segment that was read begins at an operation that was applied before.
   split: bool,
+  /// The page to note in `before` once something changes.
+  watched: Option<PageId>,
+  before: Option<PageBefore>,
   /// See [`Store::set_checks_apart`].
   checks_apart: bool,
   /// This read of the folder takes for granted what was read before: a [`CheckJob`] compares it, or just did.
@@ -980,6 +984,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       read_as: self.read_as,
       owed: self.owed,
       split: false,
+      watched: None,
+      before: None,
       checks_apart: self.checks_apart,
       only_new: self.only_new,
       appended: self.appended,
@@ -1036,6 +1042,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
       read_as: None,
       owed: Vec::new(),
       split: false,
+      watched: None,
+      before: None,
       checks_apart: false,
       only_new: false,
       appended: false,
@@ -1184,6 +1192,25 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// A loaded page's data.
   pub fn page_data(&self, id: PageId) -> Option<&PageData> {
     self.state.pages.get(&id)
+  }
+
+  /// Notes what `page` is like before the next change, for [`Store::page_before`]. Costs nothing until then.
+  pub fn watch_page(&mut self, page: Option<PageId>) {
+    self.watched = page;
+    self.before = None;
+  }
+
+  /// What the watched page was like when [`Store::watch_page`] was called, which ends with this. `None` if it was not in
+  /// memory.
+  pub fn page_before(&mut self) -> Option<PageBefore> {
+    self.note_before();
+    self.before.take()
+  }
+
+  fn note_before(&mut self) {
+    if let Some(page) = self.watched.take() {
+      self.before = PageBefore::of(&self.state, page);
+    }
   }
 
   /// A page with its blocks (loads it).
@@ -2612,6 +2639,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// Forget everything read and applied (the snapshot cache files stay until the next snapshot replaces them).
   fn reset(&mut self) {
+    self.note_before();
     self.events.retain(|w| !w.path.starts_with("log/"));
     // and the clients of its texts: the files may have lost what was typed here, whose numbers must not come again
     self.state = State::default();
@@ -3019,6 +3047,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
   }
 
   fn apply_each(&mut self, ops: Vec<NewOp>, spill: bool) -> Result<(), StoreError> {
+    if !ops.is_empty() {
+      self.note_before();
+    }
     for op in ops {
       match self.apply_one(op) {
         Ok(()) => {}

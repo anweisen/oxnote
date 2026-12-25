@@ -407,4 +407,6 @@ Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of
 - Done (2026-12-25): a replay from the logs missed a lost edit when a second segment of a device began inside what was
   applied already. It reads all segments first then, as for logs out of order. Without such a clash an open costs the
   same (48,000 strokes of 3 devices: 199 and 200 ms).
-- A look at the folder that brings nothing costs the editor time that grows with the page and the PDFs of the notebook.
+- Done (2026-12-25): a look at the folder that brings nothing cost the editor time that grew with the page and the PDFs
+  of the notebook. The store notes the open page only when it is about to change it (`Store::watch_page`): 0.5 to 0.8 us
+  on every page, was 75 us with 2,000 blocks and 0.9 ms with 20,000 blocks and 20 PDFs of 1,000 pages.
