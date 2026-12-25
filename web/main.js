@@ -612,14 +612,24 @@ async function takeTurn(name, signal, opened) {
   status("this tab writes the notebook now: the other one let go of it");
 }
 
-// a stroke in progress when another notebook opens is stored in its own one and written there, if this tab may; true
-// if there was one: its log is not as it was read any more
-async function keepStroke() {
-  if (!inking || !folder || !mayStillWrite()) return false;
-  endStroke();
-  save(false);
-  await saving;
-  return true;
+const unsaved = () => inking || viewer.unsaved();
+
+// before another notebook opens, what is not saved of the open one is written into its own folder; `wanted` turns false
+// when that open is given up. Returns why it is not saved, and whether something was written: the log is not as it was
+// read any more then
+async function saveEdits(wanted) {
+  let wrote = false;
+  // edits go on while it writes
+  for (let i = 0; i < 5 && wanted() && unsaved(); i++) {
+    // a stroke that cannot be saved goes on: the other notebook may not open
+    if (!folder) return { wrote, why: "it was not opened from a folder this page may write to" };
+    if (inking && mayStillWrite()) endStroke();
+    status(`saving ${folder.name} before the other notebook opens...`);
+    wrote = true;
+    const why = await save(false);
+    if (why) return { wrote, why };
+  }
+  return { wrote, why: wanted() && unsaved() ? "somebody still edits it" : null };
 }
 
 // files: [{path, file}] with paths relative to what was picked or dropped, or {path, error} for a file that could not
@@ -629,18 +639,19 @@ async function keepStroke() {
 async function open(files, dir = null, locks = null, stored = storedInstallation(), mine = null) {
   if (!viewer || files.length === 0) return;
   mine ??= beginOpen();
+  const wanted = () => mine === openLocks;
   status(`reading ${files.length} files...`);
   const t0 = performance.now();
   // a notebook folder (the shortest path ending in oxnote.json) reads its assets on demand
   const root = rootOf(files);
   const lazy = new Map();
   const logs = new Map();
-  const wanted = [];
+  const listed = [];
   for (const { path, file, handle, error } of files) {
     if (root !== undefined && !error && path.startsWith(`${root}assets/`)) {
       viewer.add_asset_meta(path, file.size);
       lazy.set(path, file);
-    } else wanted.push({ path, file, handle, error });
+    } else listed.push({ path, file, handle, error });
   }
   // a file that cannot be read (a cloud file not downloaded yet) is reported, the rest still opens
   const read = async ({ path, file, handle, error } = {}) => {
@@ -654,15 +665,15 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     }
   };
   // false if a log changed after it was listed
-  const readAll = async (wanted) => {
+  const readAll = async (listed) => {
     let steady = true;
     // one read ahead: never more than two files in the JS heap
-    let next = read(wanted[0]);
-    for (let i = 1; i <= wanted.length; i++) {
+    let next = read(listed[0]);
+    for (let i = 1; i <= listed.length; i++) {
       const { path, bytes, error, changed } = await next;
       if (mine !== openLocks) return false;
-      next = read(wanted[i]);
-      const { handle, file } = wanted[i - 1];
+      next = read(listed[i]);
+      const { handle, file } = listed[i - 1];
       const isLog = root !== undefined && path.startsWith(`${root}log/`);
       if (isLog) logs.set(path, error ? unread(handle) : dated(handle, file));
       if (isLog && changed) steady = false;
@@ -671,10 +682,11 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     }
     return steady;
   };
-  let steady = await readAll(wanted);
+  let steady = await readAll(listed);
   if (mine !== openLocks) return;
   // before the log is compared below: the notebook may be the same one
-  if (await keepStroke()) steady = false;
+  let { wrote, why } = await saveEdits(wanted);
+  if (wrote) steady = false;
   if (mine !== openLocks) return;
   // a save of another tab replaces the log and stores how far it goes: both have to be from before it or from after it
   try {
@@ -689,13 +701,22 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       logs.clear();
       steady = !again.length || (await readAll(again));
       if (mine !== openLocks) return;
-      if (await keepStroke()) steady = false;
+      // what could not be written is not tried again, the user decides
+      if (!why) ({ wrote, why } = await saveEdits(wanted));
+      else wrote = false;
+      if (wrote) steady = false;
       if (mine !== openLocks) return;
     }
   } catch (e) {
     if (mine !== openLocks) return;
     viewer.drop_files("");
     return status(`not opened: ${messageOf(e)}`);
+  }
+  if (unsaved() && !confirm(`Edits of the open notebook cannot be saved: ${why}. Open the other one and lose them?`)) {
+    viewer.drop_files("");
+    status(`not opened: the open notebook has edits that are not saved (${why})`);
+    if (!dir) settleLocks();
+    return;
   }
   try {
     viewer.set_installation(stored ?? undefined);
@@ -1190,7 +1211,8 @@ const ownLock = () => {
 };
 
 // writes the changed files (this device's log, new assets) back into the folder picked with showDirectoryPicker, if
-// this tab may write there. `pressed`: somebody asked for it, else it is a new try while writing is paused
+// this tab may write there. `pressed`: somebody asked for it, else it is a new try while writing is paused, or another
+// notebook is about to open. Returns, once it ends, why it failed
 function save(pressed = true) {
   if (!viewer || !folder) return;
   const notebook = opens;
@@ -1198,18 +1220,20 @@ function save(pressed = true) {
     if (notebook !== opens) return;
     try {
       // a tab that only reads says why
-      if (!mayStillWrite()) return void paused();
+      if (!mayStillWrite()) return paused() ? pauseReason() : undefined;
       running = { notebook, lock: ownLock() };
-      await writeBack(notebook, pressed);
+      return await writeBack(notebook, pressed);
     } catch (e) {
       status(`saving failed: ${messageOf(e)}`);
       // it may have failed before it came to a new try
       if (right.state === "paused" && notebook === opens) setRight("paused", right.reason);
+      return messageOf(e);
     } finally {
       running = null;
       if (notebook !== opens) await tendLocks().catch(() => {});
     }
   });
+  return saving;
 }
 
 async function writeBack(notebook, pressed) {
@@ -1221,6 +1245,7 @@ async function writeBack(notebook, pressed) {
   viewer.text_blur();
   const target = folder;
   let saved = 0;
+  let why;
   const looks = [];
   try {
     const stored = storedInstallation();
@@ -1256,12 +1281,14 @@ async function writeBack(notebook, pressed) {
   } catch (e) {
     // a new try with nothing to save fails without a word: it was said when writing paused
     const later = right.state === "paused" && !moved();
+    why = messageOf(e);
     if (pressed || viewer.changed_files().length || !later) {
-      status(`saving failed: ${messageOf(e)}${later ? ", trying again" : ""}`);
+      status(`saving failed: ${why}${later ? ", trying again" : ""}`);
     }
   }
   afterEdit();
   await Promise.all(looks);
+  return why;
 }
 
 // replaces one file of the folder; false, and nothing written, if it is a log that is not as this page left it. `looks`
@@ -1618,8 +1645,9 @@ function input() {
     redrawInput();
   };
   document.addEventListener("visibilitychange", shownOrHidden);
-  // the browser asks before it closes the tab: with the tab goes the lock, while the file may still be replaced
-  window.addEventListener("beforeunload", (e) => running && e.preventDefault());
+  // the browser asks before it closes the tab: with the tab goes what is not saved, and the lock, while the file may
+  // still be replaced
+  window.addEventListener("beforeunload", (e) => (running || (viewer && unsaved())) && e.preventDefault());
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => {
     if (!viewer) return;

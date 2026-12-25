@@ -421,3 +421,15 @@ Status: done (2026-12-25, review of M12-1 to M12-13 by another provider; none of
   open or at the last save. Whether it was given up follows from what the page was given or stored last, in one place.
 - No bug (2026-12-25): a pen on a folder that another tab writes says why nothing is drawn, and Insert works after a
   tab has taken over. Such a notebook is `editable`, only OneNote files are not; the browser test checks both now.
+
+### M12-18 The web viewer drops unsaved edits when another notebook opens
+
+Status: done (2026-12-25, found in M18-7, older than that). Before another notebook opens, or the same one again, what
+is not saved is written into the folder of the open one, also typed text, a stroke in progress and a save that runs. If
+that fails, or the notebook was opened without a folder to save into, the user decides; with "no" it stays open with its
+edits. The browser asks before it closes or reloads the tab while something is not saved, and only then. With nothing to
+save an open costs what it did (48,000 strokes: 492 ms before, 439 ms after, on a busy machine; the look takes 0.4 us).
+Limit: a save that hangs, say on a network drive that does not answer, holds the next notebook up until it ends; the
+status names the notebook that is being saved.
+
+Problem: opening another notebook, closing or reloading the tab lost every edit since the last save without a word.

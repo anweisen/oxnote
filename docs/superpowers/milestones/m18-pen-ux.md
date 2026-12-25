@@ -329,7 +329,7 @@ Undo and redo leave ink and a lasso path in progress alone. An eraser in progres
 which that undo takes back. A dragged selection goes back to where it was, then the step before is undone. A page switch,
 another notebook on the desktop, quitting and a lost lift store the stroke on its page; tool changes, Delete and changes
 of other devices do not touch it. On the web, opening another notebook stores the stroke and saves it into the folder of
-its own notebook first; if that cannot be written, it is lost with the notebook, as before. Keys and lifts keep their
+its own notebook first; if that cannot be written, the user is asked (M12-18). Keys and lifts keep their
 order: undo pressed before the lift runs before the stroke is recorded. A key (or a button on the web, with Enter) held
 since before a lift stops at it, so it never takes back the stroke just written; a new press does. Pen sample, lift and
 undo cost what they did (50 and 20 000 strokes).

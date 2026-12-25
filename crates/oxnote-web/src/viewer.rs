@@ -1456,6 +1456,14 @@ impl Viewer {
     self.opened.as_ref().map_or_else(Vec::new, |o| o.changed_files())
   }
 
+  /// Whether edits would be lost with this page: what is not in the folder ([`Opened::unsaved`]), and input that is not
+  /// an edit yet. A stroke that is being drawn is not counted.
+  pub fn unsaved(&self) -> bool {
+    let kept = |p: &Preparing| p.kept.iter().any(|k| matches!(k, Kept::Do(_)));
+    let waiting = !self.commands.is_empty() || self.preparing.as_ref().is_some_and(kept);
+    self.opened.as_ref().is_some_and(|o| o.unsaved()) || (waiting && self.editable())
+  }
+
   /// The page wrote the first `len` bytes of `path` (from `changed_files`, bytes from `file_bytes`) into the folder.
   pub fn mark_saved(&mut self, path: &str, len: usize) {
     if let Some(o) = &mut self.opened {

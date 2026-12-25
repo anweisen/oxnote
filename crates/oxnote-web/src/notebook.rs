@@ -399,15 +399,20 @@ impl Opened {
     let Some(store) = self.editor.store() else {
       return Vec::new();
     };
-    let mut out: Vec<String> = store
-      .storage()
-      .files()
-      .iter()
-      .filter(|(p, b)| self.baseline.get(*p) != Some(&b.len()))
-      .map(|(p, _)| format!("{}{p}", self.root))
-      .collect();
+    let changed = store.storage().files().iter().filter(|f| self.is_changed(f));
+    let mut out: Vec<String> = changed.map(|(p, _)| format!("{}{p}", self.root)).collect();
     out.sort();
     out
+  }
+
+  fn is_changed(&self, (path, bytes): &(&String, &Vec<u8>)) -> bool {
+    self.baseline.get(*path) != Some(&bytes.len())
+  }
+
+  /// Whether the folder lacks something: a changed file, or typed text that is not in one yet.
+  pub fn unsaved(&self) -> bool {
+    let files = self.editor.store().map(|s| s.storage().files());
+    self.editor.needs_tick() || files.is_some_and(|f| f.iter().any(|f| self.is_changed(&f)))
   }
 
   /// The first `len` bytes of `path` (as [`Opened::changed_files`] names it) were written back. Only what was written

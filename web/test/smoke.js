@@ -255,6 +255,13 @@ async function start(browser, errors, query = "") {
   await page.addInitScript({ path: path.join(__dirname, "fs-stub.js") });
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  // what the browser asks before edits are lost; a check may answer in another way
+  page.asked = [];
+  page.answer = (dialog) => dialog.accept();
+  page.on("dialog", (dialog) => {
+    page.asked.push(dialog.type());
+    return page.answer(dialog);
+  });
   await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl${query}`);
   await page.waitForFunction(() => /ready|no WebGPU/.test(document.getElementById("status").textContent), null, {
     timeout: 60000,
@@ -994,6 +1001,10 @@ server.listen(0, async () => {
     await pickFolder(page, notebook);
     const folderName = path.basename(notebook);
     await open(page, notebook, false, "Copy.oxnote");
+    // what the opens before it saved
+    await page.evaluate(() => {
+      for (const p of Object.keys(window.__oxnoteFs.written)) delete window.__oxnoteFs.written[p];
+    });
     await penStroke(page, 0.5, 0.3);
     const copyChanged = await page.evaluate(() => window.oxnote.viewer().changed_files());
     const copyOk = copyChanged.length === 1 && copyChanged[0].startsWith("Copy.oxnote/");
@@ -1023,7 +1034,9 @@ server.listen(0, async () => {
     });
     const notOpened = await page.textContent("#status");
     check(!/pages/.test(notOpened), `a folder without a notebook does not open: ${notOpened}`);
-    check(!(await page.isDisabled("#save")), "the notebook still open can still be saved");
+    check(await page.isDisabled("#save"), "the notebook still open was saved");
+    await penStroke(page, 0.5, 0.4);
+    check(!(await page.isDisabled("#save")), "and can still be saved");
 
     // edits made while Save writes stay unsaved and are written by the next Save
     await page.evaluate(() => {
@@ -1062,11 +1075,11 @@ server.listen(0, async () => {
       `the next Save writes it (${firstLog.length} -> ${secondLog.length} bytes)`,
     );
 
-    // another folder picked while Save writes: the save stops, nothing of the first notebook lands in the second
+    // another folder picked while Save writes: the save ends first, nothing of the first notebook lands in the second
     const twoFiles = await dropFile(page, "late.png", await blackPng(page, 40));
     const pendingTwo = await page.evaluate(() => window.oxnote.viewer().changed_files());
     check(pendingTwo.length === 2, `an inserted image leaves two files to save (${twoFiles}): ${pendingTwo}`);
-    await page.evaluate(() => (window.__oxnoteFs.delayMs = 4000));
+    await page.evaluate(() => (window.__oxnoteFs.delayMs = 1000));
     await page.click("#save");
     const otherFiles = walk(path.join(repo, notebook)).map((f) => ({
       url: `/${rel(repo, f)}`,
@@ -1086,12 +1099,7 @@ server.listen(0, async () => {
     await page.waitForFunction(() => /pages/.test(document.getElementById("status").textContent), null, {
       timeout: 30000,
     });
-    await page.waitForFunction(() => /^save/.test(document.getElementById("status").textContent), null, {
-      timeout: 30000,
-    });
     await page.evaluate(() => (window.__oxnoteFs.delayMs = 0));
-    const stopped = await page.textContent("#status");
-    check(/^save stopped/.test(stopped), `a save cut short by another notebook stops: ${stopped}`);
     const otherAfter = await page.evaluate(() =>
       window.__oxnoteFs.files("Other.oxnote").map((f) => `${f.path}:${f.bytes.length}`),
     );
@@ -1103,8 +1111,8 @@ server.listen(0, async () => {
       Object.entries(window.__oxnoteFs.written).map(([p, b]) => `${p}:${b.length}`),
     );
     check(
-      lateWrites.length === 1 && /^assets\/.*:[1-9]/.test(lateWrites[0]),
-      `only the file in progress was written, into the first folder: ${lateWrites}`,
+      lateWrites.length === 2 && lateWrites.every((w) => /^(assets|log)\/.*:[1-9]/.test(w)),
+      `both files were written, into the first folder: ${lateWrites}`,
     );
     const otherChanged = await page.evaluate(() => window.oxnote.viewer().changed_files());
     check(otherChanged.length === 0, `the new notebook has nothing marked or pending: ${otherChanged}`);

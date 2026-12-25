@@ -56,8 +56,11 @@ notebook, others open it read-only, and a save looks whether the log changed bef
   `showDirectoryPicker` when its files open, none for any other open. A picked folder that does not open leaves the
   open notebook and its save folder as they were. Save marks exactly the bytes it wrote (`mark_saved(path, len)`, read
   with `file_bytes` before the write), so edits made while it writes stay listed by `changed_files` for the next Save.
-  The folder is taken when Save starts; a notebook opened while it writes stops it (status `save stopped`), nothing
-  more is written or marked saved, and a file whose bytes are gone is skipped, never written empty.
+  The folder is taken when Save starts, and a file whose bytes are gone is skipped, never written empty. Another
+  notebook opens once what is not saved of the open one is in its folder (M12-18): it waits for a save that runs and
+  starts one if needed, also for typed text and a stroke in progress (`Viewer::unsaved`); the status says so. If that
+  fails, or the notebook has no save folder, the user decides (`confirm`); `beforeunload` makes the browser ask before
+  the tab is closed.
 - **Text input through an off-screen textarea:** while a text box is open (`editing_text`), the page focuses a hidden
   `<textarea id="text-input">`. Its keydown goes to `text_key` (Enter, Backspace, Delete, arrows, Home/End, Escape,
   Ctrl+B/I; the mapping is `keys.rs`, as on desktop), its `input` event (and `compositionend` for IME) to `text_input`,

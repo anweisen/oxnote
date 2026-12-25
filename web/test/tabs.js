@@ -795,8 +795,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         window.__mend = () => (proto.createWritable = create);
         proto.createWritable = () => Promise.reject(new DOMException("the drive is full", "QuotaExceededError"));
       });
+      check(page.asked.length === 0, "nobody is asked");
       await drawAndPick(page, "two");
-      check((await ops(page)) === start, "a folder that takes no writes does not keep the other one from opening");
+      check(page.asked.length === 1 && (await ops(page)) === start, "if its folder takes no writes the user decides");
       await page.evaluate(() => window.__mend());
     });
 
@@ -1045,15 +1046,13 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check(!(await writer(second)).read_only, "which another tab writes");
     });
 
-  // a tab that opened another notebook still saves the first one when it becomes the writer of the other
+  // another notebook opens once the save of the first one has ended, whose lock nobody else gets meanwhile
   const lockUntilSaved = () =>
     withContext(async (context) => {
-      const other = await tab(context);
-      await seed(other, "one");
-      await seed(other, "two");
-      await otherNotebook(other, "two");
-      await pick(other, "two");
       const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await otherNotebook(page, "two");
       await pick(page, "one");
       const start = await ops(page);
       const drawn = await stroke(page, 0.5);
@@ -1062,17 +1061,205 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await holdSaves(page);
       await page.click("#save");
       await page.waitForFunction(() => window.__closing);
-      await pick(page, "two");
-      check((await writer(page)).read_only, "the other notebook is written elsewhere");
-      await other.close();
-      await status(page, "^this tab writes");
-      check((await locksHeld(page)).held.includes(lock), "the lock stays with the save that runs");
+      await page.evaluate(() => (window.__folder = "two"));
+      await page.click("label:has(#pick-folder)");
+      await status(page, "^saving one before the other notebook opens");
       const next = await tab(context);
       await pick(next, "one");
+      check((await writer(page)).notebook === mine.notebook, "another notebook waits for the save that runs");
+      check((await locksHeld(page)).held.includes(lock), "the lock stays with it");
       check((await writer(next)).read_only, "so nobody else writes meanwhile");
       await page.evaluate(() => window.__release());
+      await status(page, "pages, ");
+      check((await writer(page)).notebook !== mine.notebook, "then it opens");
       await status(next, "^this tab writes");
       check((await ops(next)) === start + drawn, "the next one goes on with what was saved");
+    });
+
+  // an open that waits for a save is given up for another one: it no longer ends a stroke either
+  const strokeAfterGivenUpWait = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await pick(page);
+      await stroke(page, 0.4);
+      const start = await ops(page);
+      const open = (folder) =>
+        page.evaluate((folder) => {
+          window.__folder = folder;
+          document.getElementById("pick-folder").parentElement.click();
+        }, folder);
+      await holdSaves(page);
+      await open("two");
+      await status(page, "^saving one before");
+      // the next one waits for its log
+      await page.evaluate(() => {
+        const read = File.prototype.arrayBuffer;
+        const gate = new Promise((go) => (window.__go = go));
+        window.__reached = false;
+        File.prototype.arrayBuffer = async function () {
+          if (this.name.endsWith(".jsonl")) {
+            window.__reached = true;
+            await gate;
+          }
+          return read.call(this);
+        };
+      });
+      await open("one");
+      await page.waitForFunction(() => window.__reached);
+      await page.evaluate(() => window.oxnote.setTool("pen"));
+      const box = await page.locator("#canvas").boundingBox();
+      const [x, y] = [box.x + box.width * 0.4, box.y + box.height * 0.6];
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 40, y);
+      await page.evaluate(() => window.__release());
+      await saves(page);
+      await page.waitForTimeout(300);
+      check((await ops(page)) === start, "an open that was given up while it waited for a save does not end a stroke");
+      await page.mouse.move(x + 80, y);
+      await page.mouse.up();
+      const drawn = await ops(page);
+      await page.evaluate(() => window.__go());
+      await status(page, "pages, ");
+      check(drawn > start && (await ops(page)) === drawn, "and the next one opens with it");
+    });
+
+  // closes the page as a user does; false if the browser asks first, and it stays then
+  async function closes(page) {
+    const asked = new Promise((ok) => (page.answer = (d) => d.dismiss().then(() => ok(false))));
+    const closed = page.waitForEvent("close").then(
+      () => true,
+      () => false,
+    );
+    await page.close({ runBeforeUnload: true });
+    return Promise.race([asked, closed]);
+  }
+
+  // types `s` into a new text box, which stays open
+  async function type(page, s) {
+    const box = await page.locator("#canvas").boundingBox();
+    await page.evaluate(() => window.oxnote.setTool("text"));
+    await page.mouse.click(box.x + box.width * 0.6, box.y + box.height * 0.7);
+    await page.waitForFunction(() => window.oxnote.viewer().editing_text());
+    await page.keyboard.type(s);
+    await page.waitForFunction(() => window.oxnote.viewer().needs_tick());
+  }
+
+  const inFolder = async (page, s) => Object.values(await logs(page)).some((log) => log.includes(s));
+
+  // another notebook, or the same one again, is opened with edits that were not saved
+  const unsavedEdits = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await otherNotebook(page, "two");
+      await pick(page);
+      const start = await ops(page);
+      let drawn = await stroke(page, 0.4);
+      await pick(page, "two");
+      check((await opsInFolder(page)) === start + drawn, "what is not saved is written before another notebook opens");
+      check((await opsInFolder(page, "two")) === start && (await ops(page)) === start, "into its own folder");
+      await pick(page);
+      drawn += await stroke(page, 0.5);
+      await pick(page);
+      check((await ops(page)) === start + drawn, "the same notebook opens again with it");
+      check((await problems(page)) === 0, "without a problem");
+      await type(page, "typed last");
+      await pick(page, "two");
+      check(await inFolder(page, "typed last"), "text of an open box too");
+      check(page.asked.length === 0, `and nobody is asked: ${page.asked}`);
+    });
+
+  // ... and cannot be: the folder takes no writes, or the notebook was opened without one
+  const unsavedEditsStay = (withFolder) =>
+    withContext(async (context) => {
+      const what = withFolder ? "a folder that takes no writes" : "no folder to save into";
+      const page = await tab(context);
+      await seed(page, "one");
+      await seed(page, "two");
+      await otherNotebook(page, "two");
+      if (withFolder) await pick(page);
+      else {
+        await page.evaluate(async (files) => {
+          const list = files.map(async ({ path, url }) => {
+            const file = new File([await (await fetch(url)).arrayBuffer()], path.split("/").at(-1));
+            return { path: `one/${path}`, file };
+          });
+          await window.oxnote.open(await Promise.all(list));
+        }, files);
+        await page.waitForFunction(() => !window.oxnote.viewer().opening());
+      }
+      const { notebook } = await writer(page);
+      const start = await ops(page);
+      const drawn = await stroke(page, 0.4);
+      await page.evaluate(() => {
+        const proto = FileSystemFileHandle.prototype;
+        const create = proto.createWritable;
+        window.__mend = () => (proto.createWritable = create);
+        proto.createWritable = () => Promise.reject(new DOMException("the drive is full", "QuotaExceededError"));
+      });
+      const said = [];
+      page.answer = (d) => said.push(d.message()) && d.dismiss();
+      const openTwo = async () => {
+        await page.evaluate(() => {
+          window.__folder = "two";
+          document.getElementById("status").textContent = "";
+        });
+        await page.click("label:has(#pick-folder)");
+        await status(page, "^not opened|pages, ");
+      };
+      await openTwo();
+      check(said.length === 1, `${what}: the user is asked once before edits are lost: ${said}`);
+      if (withFolder) check(/the drive is full/.test(said[0]), "and why");
+      const now = await writer(page);
+      check(now?.notebook === notebook && (await ops(page)) === start + drawn, "no: the notebook stays open");
+      check((await stroke(page, 0.5)) > 0, "and takes edits");
+      const { held } = await locksHeld(page);
+      check(held.length === (withFolder ? 2 : 0) && held.every((l) => l.includes(notebook)), "with its own locks only");
+      if (withFolder) {
+        await page.evaluate(() => window.__mend());
+        await save(page);
+        await stroke(page, 0.6);
+        await page.evaluate(() => {
+          FileSystemFileHandle.prototype.createWritable = () => Promise.reject(new DOMException("gone", "AbortError"));
+        });
+      }
+      page.answer = (d) => d.accept();
+      await openTwo();
+      check((await writer(page)).notebook !== notebook && (await ops(page)) === start, "yes: the other one opens");
+      await page.evaluate(() => window.__mend());
+      check(await closes(page), "nothing of it is left to ask about");
+    });
+
+  // the browser asks before it closes or reloads the tab while something is not saved, and only then
+  const closeUnsaved = () =>
+    withContext(async (context) => {
+      const page = await tab(context);
+      await seed(page, "one");
+      await pick(page);
+      await stroke(page, 0.4);
+      check(!(await closes(page)), "the browser asks before it closes a tab with edits that are not saved");
+      if (page.isClosed()) return;
+      await save(page);
+      // the clock stands: what is typed is not written yet
+      await page.evaluate(() => (window.oxnote.viewer().tick = () => true));
+      await type(page, "typed last");
+      check(!(await closes(page)), "and with text that was just typed");
+      await page.evaluate(() => delete window.oxnote.viewer().tick);
+      await save(page);
+      const box = await page.locator("#canvas").boundingBox();
+      await page.evaluate(() => window.oxnote.setTool("pen"));
+      await page.mouse.move(box.x + 300, box.y + 300);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 400, box.y + 330);
+      check(!(await closes(page)), "and with a stroke that is being drawn");
+      await page.mouse.up();
+      await save(page);
+      await saves(page);
+      check(await closes(page), "but not once all is saved");
     });
 
   const closeDuringSave = () =>
@@ -1085,15 +1272,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await holdSaves(page);
       await page.click("#save");
       await page.waitForFunction(() => window.__closing);
-      const asked = page.waitForEvent("dialog").then(
-        (d) => d.dismiss().then(() => true),
-        () => false,
-      );
-      const closed = page.waitForEvent("close").then(() => false);
-      await page.close({ runBeforeUnload: true });
-      const stays = await Promise.race([asked, closed]);
-      check(stays, "the browser asks before it closes a tab that saves");
-      if (!stays) return;
+      check(!(await closes(page)), "the browser asks before it closes a tab that saves");
+      if (page.isClosed()) return;
       await page.evaluate(() => window.__release());
       await status(page, "^saved 1");
       check((await opsInFolder(page)) === start + drawn, "the save ends");
@@ -1195,7 +1375,12 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     openDuringOpen,
     lockUntilSaved,
     waitsNoMore,
+    strokeAfterGivenUpWait,
     closeDuringSave,
+    unsavedEdits,
+    () => unsavedEditsStay(true),
+    () => unsavedEditsStay(false),
+    closeUnsaved,
     saveAfterAFailure,
     () => idLostAfterAFailure(false),
     () => idLostAfterAFailure(true),
