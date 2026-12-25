@@ -1,6 +1,7 @@
 //! Frame trace: one JSON line per frame, for finding out on the user's machine why frames are late. Always compiled in;
 //! while it is off, a call costs one flag. Never contains titles, paths or content.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ pub const ENV: &str = "OXNOTE_TRACE";
 
 thread_local! {
   static ON: Cell<bool> = const { Cell::new(false) };
+  static ACTIVE: Cell<Option<bool>> = const { Cell::new(None) };
   static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) };
 }
 
@@ -38,6 +40,15 @@ struct Trace {
   gpui_ms: Option<f32>,
   queues: Queues,
   refused: u32,
+  messages: Messages,
+}
+
+/// The window messages handled since the last frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Messages {
+  count: u32,
+  /// The one that took longest, of which window.
+  longest: Option<(Duration, &'static str, u32)>,
 }
 
 /// Work waiting in the background.
@@ -73,6 +84,15 @@ struct Line {
   inputs: u32,
   input_to_present_ms: Option<f32>,
   gpui_ms: Option<f32>,
+  /// Window messages handled since the last frame, and the one that took longest, with those that ran inside it.
+  messages: u32,
+  handler: Option<String>,
+  handler_ms: Option<f32>,
+  /// Since the display's last refresh, and the time between two.
+  vsync_ms: Option<f32>,
+  refresh_ms: Option<f32>,
+  /// GPUI has the window as the active one.
+  active: Option<bool>,
   refused: u32,
   owed_ms: f32,
   acquire_ms: f32,
@@ -160,6 +180,7 @@ pub fn start(path: &Path) -> std::io::Result<()> {
     gpui_ms: None,
     queues: Queues::default(),
     refused: 0,
+    messages: Messages::default(),
   };
   TRACE.with_borrow_mut(|t| *t = Some(trace));
   ON.set(true);
@@ -210,6 +231,62 @@ pub fn event(what: impl FnOnce() -> serde_json::Value) {
   });
 }
 
+/// The window became the active one, or no longer is. Kept also while the trace is off.
+pub fn active(active: bool) {
+  ACTIVE.set(Some(active));
+}
+
+/// A window message is about to be handled: when, for [`handled`]. `None` while the trace is off.
+#[cfg_attr(not(windows), allow(dead_code, reason = "window messages are of Windows"))]
+pub fn handling() -> Option<Instant> {
+  on().then(Instant::now)
+}
+
+/// The message `msg` of `window` has been handled `since` then.
+#[cfg_attr(not(windows), allow(dead_code, reason = "window messages are of Windows"))]
+pub fn handled(window: &'static str, msg: u32, since: Option<Instant>) {
+  let Some(took) = since.map(|t| t.elapsed()) else { return };
+  with(|t| {
+    let m = &mut t.messages;
+    m.count += 1;
+    if m.longest.is_none_or(|l| took > l.0) {
+      m.longest = Some((took, window, msg));
+    }
+  });
+}
+
+/// A window message by its number.
+fn message_name(msg: u32) -> Cow<'static, str> {
+  Cow::Borrowed(match msg {
+    0x0003 => "move",
+    0x0005 => "size",
+    0x0006 => "activate",
+    0x000f => "paint",
+    0x001c => "activate app",
+    0x0020 => "set cursor",
+    0x0046 | 0x0047 => "window position",
+    0x0084 => "hit test",
+    0x00a1 => "title bar button",
+    0x00ff => "raw input",
+    0x0100 | 0x0104 => "key down",
+    0x0101 | 0x0105 => "key up",
+    0x0112 => "system command",
+    0x0113 => "timer",
+    0x0200 => "mouse move",
+    0x0201 | 0x0203 | 0x0204 | 0x0207 => "button down",
+    0x0202 | 0x0205 | 0x0208 => "button up",
+    0x020a | 0x020e => "wheel",
+    0x0218 => "power",
+    0x0245 => "pointer move",
+    0x0246 => "pointer down",
+    0x0247 => "pointer up",
+    0x02a3 => "mouse leave",
+    0x02e0 => "scale",
+    0x0400.. => return Cow::Owned(format!("own {}", msg - 0x0400)),
+    _ => return Cow::Owned(format!("{msg:#06x}")),
+  })
+}
+
 /// GPUI starts to build the window's elements.
 pub fn gpui_begins() {
   with(|t| t.gpui = Some(Instant::now()));
@@ -235,6 +312,8 @@ pub fn frame(gpu: impl FnOnce() -> serde_json::Value, f: &Frame, view: &View, st
       let _ = t.lines.send(gpu().to_string());
     }
     let input = t.input.take();
+    let messages = std::mem::take(&mut t.messages);
+    let refresh = crate::refresh::last();
     let line = Line {
       t_ms: ms(t.started.elapsed()),
       by: if f.direct { "window" } else { "gpui" },
@@ -242,6 +321,12 @@ pub fn frame(gpu: impl FnOnce() -> serde_json::Value, f: &Frame, view: &View, st
       inputs: input.map_or(0, |i| i.2),
       input_to_present_ms: input.map(|i| ms(i.0.elapsed())),
       gpui_ms: t.gpui_ms.take().filter(|_| !f.direct),
+      messages: messages.count,
+      handler: messages.longest.map(|l| format!("{}: {}", l.1, message_name(l.2))),
+      handler_ms: messages.longest.map(|l| ms(l.0)),
+      vsync_ms: refresh.map(|r| r.0 as f32),
+      refresh_ms: refresh.map(|r| r.1 as f32),
+      active: ACTIVE.get(),
       refused: std::mem::take(&mut t.refused),
       owed_ms: ms(f.owed),
       acquire_ms: ms(f.acquire),
@@ -281,6 +366,55 @@ mod tests {
 
   fn adapter() -> serde_json::Value {
     serde_json::json!({"adapter": "test"})
+  }
+
+  #[test]
+  fn a_frame_names_the_message_that_took_longest_before_it() {
+    let path = std::env::temp_dir().join(format!("oxnote-trace-test-{}.jsonl", uuid::Uuid::new_v4().simple()));
+    let view = View::new((300, 200), 1.0);
+    let draw = || {
+      let f = Frame::default();
+      frame(adapter, &f, &view, FrameStats::default(), ShapeStats::default());
+    };
+    assert!(handling().is_none(), "no clock is read while it is off");
+    handled("canvas", 0x0f, handling());
+    active(true);
+    start(&path).unwrap();
+    let now = Instant::now();
+    let ago = |ms| now.checked_sub(Duration::from_millis(ms));
+    handled("canvas", 0x0245, ago(300));
+    // the paint in which GPUI ran something else ends after it
+    handled("app", 0x0402, ago(700));
+    handled("gpui", 0x000f, ago(2000));
+    handled("gpui", 0x0201, ago(1));
+    draw();
+    active(false);
+    handled("gpui", 0x02ff, ago(5));
+    draw();
+    draw();
+    let (_, writer) = stop().unwrap();
+    writer.join().unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<serde_json::Value> = text.lines().skip(2).map(|l| serde_json::from_str(l).unwrap()).collect();
+    let took = |i: usize| lines[i]["handler_ms"].as_f64().unwrap();
+    assert_eq!(
+      (&lines[0]["messages"], &lines[0]["handler"]),
+      (&4.into(), &"gpui: paint".into())
+    );
+    assert!(took(0) >= 2000.0 && lines[0]["active"] == true, "{}", lines[0]);
+    assert_eq!(
+      (&lines[1]["messages"], &lines[1]["handler"]),
+      (&1.into(), &"gpui: 0x02ff".into())
+    );
+    assert!(
+      (5.0..2000.0).contains(&took(1)) && lines[1]["active"] == false,
+      "{}",
+      lines[1]
+    );
+    assert!(lines[2]["messages"] == 0 && lines[2]["handler"].is_null() && lines[2]["handler_ms"].is_null());
+    assert!(lines[0].get("vsync_ms").is_some() && lines[0].get("refresh_ms").is_some());
+    assert_eq!(message_name(0x0402), "own 2");
   }
 
   #[test]

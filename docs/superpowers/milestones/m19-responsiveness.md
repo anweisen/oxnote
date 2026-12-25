@@ -498,4 +498,25 @@ Status: open (laptop traces, 2026-12-25).
 - Flaky low frame rate when scrolling after the window was open for a long time and switched between windows several times
   (user, 2026-12-25, Windows; no trace yet, user will record Ctrl+Shift+T when it recurs).
 
-Next: the trace gets the longest message handler and the time since the last vsync signal, then trace again.
+Done (2026-12-25):
+
+- Trace: `messages`, `handler`, `handler_ms` (canvas window, GPUI window and the window GPUI runs its tasks in), `vsync_ms`,
+  `refresh_ms`, `active`. The GPUI windows are watched only while a trace runs.
+- Fixed: GPUI draws at most 30 frames a second in a window that is not the active one and in battery saver
+  (`inactive_frame_interval`, `low_power_frame_interval`, both on by default), unless GPUI input changes something 60 times
+  a second. That halves wheel glides, flings and page loads beside another window, which the wheel scrolls too, or on a
+  low battery. Both are off now. Whether it is what the user saw is open.
+- Undo taps keep to the 8 ms a frame has for commands (`undo_perf.rs`). It covers undoing and writing, not showing the
+  result, and one large step is never split.
+
+Not proven, for the next trace:
+
+- Many `messages` in a hole without a long `handler_ms`: GPUI paints with `WM_PAINT`, which comes after all other messages.
+  Few: Windows sent nothing, as in OneNote.
+- `vsync_ms` far over `refresh_ms`: the compositor stood still. GPUI's frame thread waits for it with `DwmFlush` and, when
+  that returns at once, sleeps for the refresh time it read at the start instead.
+- `active` false while the window is in front: GPUI drops the activation if one arrives while it handles another.
+- `refused` and `owed_ms` near 250 in every frame: the swap chain's tickets are lost (`src/tickets.rs`). One is given up
+  when the surface has to be configured again after a ticket was taken.
+
+Next: trace again.

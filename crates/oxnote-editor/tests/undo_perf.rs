@@ -1167,8 +1167,8 @@ fn important3_held_undo_past_start_leaves_nothing_for_next_pen_stroke() {
   );
 }
 
-#[test]
-fn important5_frame_budget_bounds_large_lasso_moves_to_one_step_per_frame() {
+/// An editor with five moves of 2000 strokes to undo.
+fn five_large_moves() -> MockHost<CountingStorage> {
   // 2000 strokes across 20 blocks (100 strokes each), 40 pts per stroke -> ~22 ms estimated per move
   let mut page = Page::new("");
   let mut all_items = Vec::with_capacity(2000);
@@ -1204,9 +1204,28 @@ fn important5_frame_budget_bounds_large_lasso_moves_to_one_step_per_frame() {
     ed.move_selection(5.0, 0.0).unwrap();
   }
   ed.take_delta();
+  MockHost::new(ed)
+}
 
+/// Undo tapped faster than frames come: each frame has its share, and no tap is lost (M19-13).
+#[test]
+fn taps_of_undo_keep_to_the_frame_budget() {
+  let mut host = five_large_moves();
+  let mut q = CommandQueue::new();
+  for _ in 0..5 {
+    assert!(q.push_undo_for(false, &host.ed));
+  }
+  q.cancel_repeats(KeyGroup::Undo);
+  for left in (0..5).rev() {
+    q.flush(&mut host, || 8_000);
+    assert_eq!((host.ed.undo_len(), q.is_empty()), (left, left == 0));
+  }
+}
+
+#[test]
+fn important5_frame_budget_bounds_large_lasso_moves_to_one_step_per_frame() {
   // With an 8 ms budget, each flush must stop after 1 large move (not pile 3-4 moves into one frame!)
-  let mut host = MockHost::new(ed);
+  let mut host = five_large_moves();
   let mut q = CommandQueue::new();
   q.push_undo_for(false, &host.ed);
   for _ in 1..5 {

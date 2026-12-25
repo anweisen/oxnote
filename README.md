@@ -358,6 +358,9 @@ the start. Two head lines (version, OS; adapter, driver), then one JSON line per
 | `t_ms`, `by` | end of the frame since the start of the trace; drawn in a `gpui` paint or directly by the `window` procedure |
 | `input`, `inputs`, `input_to_present_ms` | newest kind and number of inputs since the last frame, time from the oldest of them to the present |
 | `gpui_ms` | GPUI building and laying out the window before it paints the canvas |
+| `messages`, `handler`, `handler_ms` | Windows: messages handled since the last frame, and the one that took longest (`canvas`, `gpui` or GPUI's task window `app`), with what ran inside it; a paint counts for the frame after it |
+| `vsync_ms`, `refresh_ms` | Windows: since the display's last refresh, and the time between two |
+| `active` | whether the window is the active one, null until that changes |
 | `refused`, `owed_ms` | how often the swap chain took no frame yet, and for how long |
 | `acquire_ms`, `render_ms`, `submit_ms`, `present_ms` | the canvas frame on the CPU; `submit_ms` is part of `render_ms` |
 | `gpu_ms` | GPU time of a recent frame, null without timestamp queries |

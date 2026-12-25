@@ -1832,6 +1832,7 @@ impl Viewer {
         Some(Ok(selection)) => Lasso::On(selection),
         _ => Lasso::Off,
       });
+      pen.set_lassoing(self.doc.as_ref().is_some_and(|d| d.editor.lasso_path().is_some()));
     }
   }
 
@@ -3021,6 +3022,16 @@ impl Render for Viewer {
   }
 }
 
+/// GPUI draws 30 frames a second in a window beside the active one, which the wheel scrolls too, and in battery saver.
+/// A page at rest draws none, so that would save nothing but smooth scrolling.
+fn unlimited_frames() -> WindowOptions {
+  WindowOptions {
+    inactive_frame_interval: None,
+    low_power_frame_interval: None,
+    ..Default::default()
+  }
+}
+
 pub fn run(mut opts: Options) {
   let automation_channel = opts.automation.take();
   gpui_platform::application().run(move |cx: &mut App| {
@@ -3037,7 +3048,7 @@ pub fn run(mut opts: Options) {
               .into_rgba8(),
           )),
           window_bounds: Some(WindowBounds::Windowed(bounds)),
-          ..Default::default()
+          ..unlimited_frames()
         },
         |window, cx| {
           cx.new(|cx| {
@@ -3162,6 +3173,7 @@ pub fn run(mut opts: Options) {
                 this.commands.cancel_all_repeats();
               }
               this.host.hover().set_active(active);
+              trace::active(window.is_window_active());
               this.pan_keys(
                 this.space,
                 window.modifiers().control || window.modifiers().platform,
@@ -3414,6 +3426,15 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn scrolling_beside_another_window_or_on_battery_has_every_frame() {
+    let options = unlimited_frames();
+    assert_eq!(
+      (options.inactive_frame_interval, options.low_power_frame_interval),
+      (None, None)
+    );
+  }
 
   /// The pointer still rests on a control after a tap: it must look selected under it too.
   #[test]

@@ -12,6 +12,9 @@ mod readback;
 #[cfg(windows)]
 #[allow(unsafe_code, reason = "Win32 COM: Direct Manipulation")]
 mod touchpad;
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 FFI: window procedures")]
+mod watch;
 
 use std::rc::Rc;
 use std::time::Duration;

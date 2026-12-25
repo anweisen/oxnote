@@ -9,8 +9,9 @@
 //! [`PenInput`]: once a pen was seen fingers pan and zoom, a palm next to the pen is swallowed. Contacts that draw go
 //! to the editor (with the coalesced history): the pen with every tool but text (with the hand it writes with the
 //! editor's tool), touch with a drawing tool; the stroke in progress is drawn and presented right in the window
-//! procedure, without waiting for GPUI, and so are the line of the lasso and the page moved by one finger. Mouse messages, and pen or touch acting as a mouse otherwise (the text tool,
-//! touch with the hand), are posted to the GPUI window with its coordinates, where the mouse meets the same router.
+//! procedure, without waiting for GPUI, and so are the line of the lasso and the page moved by one finger. Mouse
+//! messages, and pen or touch acting as a mouse otherwise (the text tool, touch with the hand), are posted to the GPUI
+//! window with its coordinates, where the mouse meets the same router.
 //!
 //! The tip of a hovering pen or mouse ([`Hover`]) is the system cursor, which follows the pointer without a frame. Where
 //! it cannot be ([`tip_cursor`]) it is drawn from the window procedure as well; the cursor is hidden exactly while the
@@ -24,7 +25,6 @@
 )]
 
 use std::cell::{RefCell, RefMut};
-use std::ops::Not;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,7 @@ use windows::core::{PCWSTR, w};
 
 use super::cursor;
 use super::touchpad::Touchpad;
+use super::watch::Watch;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::hover::{self, Hover, Next, from_pen_or_touch};
@@ -115,6 +116,7 @@ struct Shared {
   frame_time: std::cell::Cell<Option<(Duration, HMONITOR, Instant)>>,
   hwnd: std::cell::Cell<Option<HWND>>,
   tickets: RefCell<Tickets>,
+  /// What the cursor is while it is over the canvas.
   pointer: std::cell::Cell<Pointer>,
   /// Kept while the window is there: a tool, colour, width or zoom used again needs no new one.
   cursors: RefCell<Cursors<HCURSOR>>,
@@ -133,6 +135,7 @@ pub struct ChildWindowHost {
   hwnd: Option<HWND>,
   pos: [i32; 4],
   holes: Vec<[i32; 4]>,
+  watch: Watch,
 }
 
 impl Default for ChildWindowHost {
@@ -157,7 +160,7 @@ impl Default for ChildWindowHost {
       touchpad: Default::default(),
     });
     let direct = std::env::var(crate::pen::DIRECT_ENV);
-    shared.pen.set_direct(direct.is_ok_and(|v| v == "0").not());
+    shared.pen.set_direct(direct.as_deref() != Ok("0"));
     let way = std::env::var(tip_cursor::ENV).ok();
     shared.hover.set_way(Way::parse(way.as_deref()));
     SHARED.with(|s| *s.borrow_mut() = Some(shared.clone()));
@@ -166,6 +169,7 @@ impl Default for ChildWindowHost {
       hwnd: None,
       pos: [0; 4],
       holes: Vec::new(),
+      watch: Watch::default(),
     }
   }
 }
@@ -177,6 +181,13 @@ impl Drop for ChildWindowHost {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+  let since = trace::handling();
+  let result = handle(hwnd, msg, wparam, lparam);
+  trace::handled("canvas", msg, since);
+  result
+}
+
+fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   let shared = SHARED.with(|s| s.borrow().clone());
   if let Some(shared) = shared {
     match msg {
@@ -936,6 +947,7 @@ fn monitor_size(hwnd: HWND) -> [i32; 2] {
 
 impl ChildWindowHost {
   fn teardown(&mut self) {
+    self.watch.end();
     // taken out first: dropping them calls DXGI and COM, which may run other messages
     drop(self.shared.surface.take());
     self.shared.tickets.borrow_mut().spent();
@@ -1159,6 +1171,7 @@ impl Host for ChildWindowHost {
     }
     let rect = [rect[0], rect[1], rect[2].max(1), rect[3].max(1)];
     let parent = self.shared.parent.get()?;
+    self.watch.set(trace::on(), parent);
     let (stale, size) = {
       let mut s = self.shared.surface.borrow_mut();
       let s = s.as_mut()?;
@@ -1215,8 +1228,8 @@ impl Host for ChildWindowHost {
   }
 
   fn shows(&self, view: &View) -> bool {
-    let s = self.shared.surface.borrow();
-    s.as_ref().is_some_and(|s| s.shown == Some(s.full(view)))
+    let s = self.shared.surface.try_borrow();
+    s.is_ok_and(|s| s.as_ref().is_some_and(|s| s.shown == Some(s.full(view))))
   }
 
   fn wait_gpu(&self) {
