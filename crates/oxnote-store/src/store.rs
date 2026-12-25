@@ -2621,6 +2621,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.segments.clear();
     self.latest.clear();
     self.conflicts.reset();
+    self.split = false;
     self
       .read_failures
       .get_mut()
@@ -2675,7 +2676,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let result = match self.stream_replay() {
       Ok(Streamed::All) => Ok(()),
       Ok(Streamed::Unsorted) => {
-        // a device's ops are not in file order: read them all, then sort
+        // a device's ops are not in file order, or two writers used its id: read them all, then sort
         self.reset();
         self
           .read_new()
@@ -2684,7 +2685,6 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Err(e) => Err(e),
     };
     self.conflicts.finish(&self.state);
-    self.split = false;
     result.and_then(|()| match self.pages.pinned {
       Some(p) => self.ensure_loaded(p),
       None => Ok(()),
@@ -2722,9 +2722,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
           }
           let ops = sort_ops(ops);
           let Some(s) = streams.get_mut(i) else { break };
-          if let (Some(first), Some(last)) = (ops.first(), s.last)
-            && first.key <= last
-          {
+          let behind = matches!((ops.first(), s.last), (Some(first), Some(last)) if first.key <= last);
+          if behind || self.split {
             return Ok(Streamed::Unsorted);
           }
           s.buf = ops.into();

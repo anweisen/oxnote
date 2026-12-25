@@ -942,6 +942,45 @@ fn a_copy_that_begins_inside_a_segment_lists_the_same_live_as_opened_again() {
   assert_eq!(conflicts(&live), conflicts(&fresh));
 }
 
+/// Two installations with the id of device 1 wrote one after the other, the second from a number on that the first had
+/// used: a delete that had not read an edit before that number lists it, however the segments came in.
+#[test]
+fn a_segment_that_begins_inside_the_one_before_lists_the_same_live_as_opened_again() {
+  let (s, p) = (SectionId(Uuid::from_u128(77)), PageId(Uuid::from_u128(78)));
+  let title = |n: &str| update_page(p, Some(n), None, None);
+  let first = [
+    (1, 1, Some(&[][..]), create_section(s, "a0", "S")),
+    (2, 2, None, create_page(p, s, "a0", "P")),
+    (3, 3, None, title("3")),
+    (4, 4, None, title("4")),
+  ];
+  let second = [(4, 10, Some(&[][..]), title("another 4"))];
+  let mut other = MemoryStorage::new();
+  put_log(&mut other, 1, 0, &first);
+  put_log(&mut other, 1, 1, &second);
+  put_log(&mut other, 2, 0, &[(1, 30, Some(&[(1, 4)]), Op::DeletePage { id: p })]);
+  let delete_path = format!("log/{}/00000000.jsonl", device(2));
+  let delete = String::from_utf8(other.files()[&delete_path].clone()).unwrap();
+  let missing = format!(r#""missing":{{"{}":[[3,3]]}},"op":"#, device(1));
+  other.put(&delete_path, delete.replacen(r#""op":"#, &missing, 1).into_bytes());
+  let base = replica(device(9)).storage().clone();
+  let mut folder = base.clone();
+  copy_files(&other, &mut folder);
+  let fresh = Store::open(folder, device(9)).unwrap();
+  let (list, count) = conflicts(&fresh);
+  assert_eq!(count, 1);
+  assert_eq!(list[0].loser.seq, 3);
+  let paths: Vec<_> = other.files().keys().collect();
+  for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+    let mut live = Store::open(base.clone(), device(9)).unwrap();
+    for i in order {
+      live.storage_mut().put(paths[i], other.files()[paths[i]].clone());
+      live.refresh().unwrap();
+    }
+    assert_eq!(conflicts(&live), conflicts(&fresh), "{order:?}");
+  }
+}
+
 /// A page is there before the section it names. The section then turns out to be in a deleted group, and the page with
 /// it is lost.
 #[test]

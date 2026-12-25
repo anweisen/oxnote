@@ -404,5 +404,7 @@ Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of
   writing stays, as file times are too coarse to spare it: 0.25 ms for 0.9 MB on a background thread.
 - Done (2026-12-25): an undo or redo that failed counted as done when a clone had written under the same numbers. Once
   the store has moved to another id, only the very lines of the failed write count, in its file or in a conflict copy.
-- A cold open can miss a lost edit that an open store reports (two segments of one device that overlap).
+- Done (2026-12-25): a replay from the logs missed a lost edit when a second segment of a device began inside what was
+  applied already. It reads all segments first then, as for logs out of order. Without such a clash an open costs the
+  same (48,000 strokes of 3 devices: 199 and 200 ms).
 - A look at the folder that brings nothing costs the editor time that grows with the page and the PDFs of the notebook.
