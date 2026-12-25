@@ -477,13 +477,13 @@ and web.
 
 ### M10-23 Selection outline of a moved PDF page jumps back to the old place after drop
 
-Status: open (user, 2026-12-25, Windows).
+Status: done (2026-12-25; user report from Windows, look at it there once more).
 
 Problem: clicking a whole PDF page to select it and dragging it moves the page itself, but after the drop the selection
 outline goes back to the old position.
 
-Cause to check: `Editor::selection_bounds` reads `block_rect`, so the cached layout bounds may still hold the position from
-before the drop.
+Cause: a PDF page moves on the canvas only with the whole page prepared again. Until that arrived, the canvas gave the
+editor the rectangle from before the move. Now it notes the new place at once (desktop and web).
 
-Verify: editor test selecting and dragging a PDF page block, checking `selection_bounds` right after the drop and after
-undo/redo; desktop GUI or canvas check.
+Verify: `the_selection_outline_stays_with_a_moved_block` in `oxnote-canvas/tests/editor_and_canvas.rs` (pictures, text, PDF
+pages; moves and undo, before and after the page arrives).

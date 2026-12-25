@@ -166,6 +166,10 @@ impl Canvas {
     };
     let old = scene.part_of(id);
     let is_ink = matches!(now.block.content, BlockContent::Ink(_));
+    // the editor asks where it is, also while it waits for the page
+    if !is_ink && let Some(rect) = scene.blocks.get_mut(&id) {
+      rect.origin = now.origin;
+    }
     let fixed = |p: &Part| p.kind == PartKind::Fixed || p.is_ink() != is_ink;
     if holds_fixed(&now.block.content) || old.is_some_and(|i| fixed(&scene.parts[i])) {
       return Shown::Roughly;

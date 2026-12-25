@@ -744,3 +744,40 @@ fn typing_does_not_restart_a_page_that_strokes_wait_for() {
     assert_eq!(host.off(), 0);
   }
 }
+
+/// What the canvas can only move with the whole page (M10-23).
+#[test]
+fn the_selection_outline_stays_with_a_moved_block() {
+  let Some(gpu) = gpu() else { return };
+  let (page, nb, assets) = random_page(&mut Rng(0x5eed));
+  let blocks: Vec<_> = page.blocks.iter().filter(|b| b.anchor.is_none()).cloned().collect();
+  let mut host = Host::new(&gpu, page, nb, assets, usize::MAX);
+  let mut pdf_pages = 0;
+  for b in blocks {
+    if matches!(b.content, BlockContent::Ink(_)) {
+      continue;
+    }
+    pdf_pages += matches!(b.content, BlockContent::PdfPage(_)) as usize;
+    host.ed.select(vec![Item::Block(b.id)]);
+    let outline = |h: &mut Host| h.ed.selection_bounds().expect("bounds").expect("selected");
+    let before = outline(&mut host);
+    for n in 1..=2 {
+      host.ed.move_selection(30.0, 40.0).expect("move");
+      host.apply();
+      let now = outline(&mut host);
+      let by = (now.origin.x - before.origin.x, now.origin.y - before.origin.y);
+      let n = n as f32;
+      assert!(
+        (by.0 - 30.0 * n).abs() < 0.01 && (by.1 - 40.0 * n).abs() < 0.01,
+        "{by:?} after {n}"
+      );
+    }
+    host.undo();
+    host.undo();
+    host.ed.select(vec![Item::Block(b.id)]);
+    assert_eq!(outline(&mut host), before);
+    host.background(0);
+    assert_eq!(outline(&mut host), before);
+  }
+  assert!(pdf_pages > 0);
+}
