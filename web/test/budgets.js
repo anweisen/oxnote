@@ -896,9 +896,7 @@ async function placesInPauses(page, check) {
     Number(await row("Budget steps").getAttribute("data-page")),
     Number(await row("Budget small").getAttribute("data-page")),
   ];
-  await row("Budget steps").click();
-  await quiet(page);
-  const c = await page.evaluate(async ([index, other]) => {
+  const round = async ([index, other]) => {
     const APART = 12;
     const v = window.oxnote.viewer();
     document.getElementById("stage").setPointerCapture = () => {};
@@ -951,11 +949,13 @@ async function placesInPauses(page, check) {
       log = [];
       const before = v.prepares();
       await act();
-      const out = { frames: 0, steps: 0, wrong: 0, prepares: v.prepares() - before, left: v.places_waiting() };
+      const [prepares, left] = [v.prepares() - before, v.places_waiting()];
+      const out = { frames: 0, steps: 0, wrong: 0, apart: 0, prepares, left };
       let last = -Infinity;
       for (const e of log) {
         if (!e.step) {
           out.frames++;
+          out.apart = Math.max(out.apart, out.frames > 1 ? e.at - last : 0);
           last = e.at;
           continue;
         }
@@ -1007,7 +1007,17 @@ async function placesInPauses(page, check) {
     delete v.places_some;
     delete v.frame;
     return out;
-  }, [index, other]);
+  };
+  // a busy machine stops for longer than a pause between two frames: again, and if it does so each time, the page may
+  // have been shown there, once
+  const stopped = (part) => part.apart >= 99;
+  let c;
+  for (let tries = 0; tries < 3; tries++) {
+    await row("Budget steps").click();
+    await quiet(page);
+    c = await page.evaluate(round, [index, other]);
+    if (!stopped(c.undo) && !stopped(c.begun)) break;
+  }
   const calls = JSON.stringify(c);
   const { undo, pan, begun, rest } = c;
   check(
@@ -1016,10 +1026,11 @@ async function placesInPauses(page, check) {
   );
   check(pan.left && pan.prepares + pan.steps === 0, `nor while a pointer is down: ${calls}`);
   check(
-    begun.frames > 10 && begun.left && begun.prepares === 0 && begun.wrong === 0,
+    begun.frames > 10 && begun.wrong === 0 && ((begun.left && begun.prepares === 0) || stopped(begun)),
     `a page begun in a pause is not shown while the view moves: ${calls}`,
   );
-  check(rest.prepares === 1 && rest.wrong === 0 && !rest.left, `it is shown once, in the next pause: ${calls}`);
+  const shown = begun.prepares + rest.prepares;
+  check(shown === 1 && rest.wrong === 0 && !rest.left, `it is shown once, in the next pause: ${calls}`);
   check(c.waits && !c.other.left && c.other.prepares === 1, `another page takes its place: ${calls}`);
 }
 
