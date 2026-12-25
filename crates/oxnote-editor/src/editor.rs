@@ -526,13 +526,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.page
   }
 
-  /// Switch to a page: text is written, the selection and any gesture dropped, the delta asks for a reload.
+  /// Switch to a page: text is written, a stroke in progress is stored where it was drawn, the selection and any other
+  /// gesture are dropped, the delta asks for a reload.
   pub fn open_page(&mut self, page: PageId) -> Result<(), EditorError> {
     if !self.meta().pages.contains_key(&page) {
       return Err(EditorError::NoSuchPage(page));
     }
     self.text_blur()?;
-    self.pointer_cancel()?;
+    self.end_gesture()?;
     if let Source::Store(s) = &mut self.source {
       s.pin_page(Some(page))?;
     }
@@ -1205,7 +1206,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 
   /// Reverts the latest step of this session (pending text is written and closed first). Items changed by another
-  /// device since are left as they are. Returns whether anything changed.
+  /// device since are left as they are. A stroke or lasso in progress goes on; an eraser stops, and what it removed is
+  /// the latest step; a dragged selection goes back to where it was. Returns whether anything changed.
   pub fn undo(&mut self) -> Result<bool, EditorError> {
     self.step(true)
   }
@@ -1218,7 +1220,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Starts a gesture with the current tool (or the eraser for [`PointerKind::Eraser`]).
   pub fn pointer_down(&mut self, kind: PointerKind, sample: Sample) -> Result<(), EditorError> {
-    self.pointer_cancel()?;
+    // still there: its lift got lost
+    self.end_gesture()?;
     self.page.ok_or(EditorError::NoPage)?;
     match kind {
       PointerKind::Touch => self.touch = Some((sample.t_ms, self.selection.clone())),
@@ -1392,6 +1395,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub(super) fn cancel_drag(&mut self) {
     if matches!(self.gesture, Some(Gesture::Drag { .. })) {
       self.gesture = None;
+    }
+  }
+
+  /// Ends the gesture for something else than its lift: ink that shows is stored, the others are cancelled.
+  fn end_gesture(&mut self) -> Result<(), EditorError> {
+    match self.gesture {
+      Some(Gesture::Ink(_)) => self.pointer_up(),
+      _ => self.pointer_cancel(),
     }
   }
 

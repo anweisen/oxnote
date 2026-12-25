@@ -808,6 +808,8 @@ impl Viewer {
     if self.keep(None, move |v| v.pointer_up(t_ms)) {
       return;
     }
+    // undo pressed before the lift runs before the stroke is recorded, never after
+    self.flush_commands(None);
     match t_ms.is_finite() && t_ms >= 0.0 {
       true => self.edit(|e| e.pointer_up_at(t_ms as u32)),
       false => self.edit(|e| e.pointer_up()),

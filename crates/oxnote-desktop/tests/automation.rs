@@ -316,15 +316,19 @@ fn open_fixture(name: &str) -> (TempDir, PathBuf, usize, App, Client) {
   (dir, notebook, before, app, c)
 }
 
-/// The app with `--readback` and `notebook` open and painted.
-fn start_fixture(dir: &Path, notebook: &Path) -> (App, Client) {
-  let mut app = App::start_with(dir, &["--readback"]);
+fn start_fixture_env(dir: &Path, notebook: &Path, env: &[(&str, &str)]) -> (App, Client) {
+  let mut app = App::start_env(dir, &["--readback"], env);
   let (port, token) = app.info();
   let mut c = Client::connect(port, ANSWER).unwrap();
   c.ok(json!({"token": token}));
   c.ok(json!({"cmd": "open", "path": notebook}));
   c.ok(json!({"cmd": "wait_idle"}));
   (app, c)
+}
+
+/// The app with `--readback` and `notebook` open and painted.
+fn start_fixture(dir: &Path, notebook: &Path) -> (App, Client) {
+  start_fixture_env(dir, notebook, &[])
 }
 
 /// Quits and returns the strokes in the store.
@@ -2643,6 +2647,50 @@ fn a_palm_stroke_just_before_the_pen_is_taken_back() {
     before + 2,
     "the early finger stroke and the pen stroke"
   );
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn undo_and_a_page_switch_during_a_stroke_keep_it() {
+  let dir = TempDir::new("undo-stroke");
+  let notebook = fixture_notebook(&dir);
+  let before = strokes(&notebook);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let wet = |c: &mut Client| state(c)["pen_wet"].as_u64();
+  for y in [300.0, 320.0] {
+    c.ok(pen("down", &[(300.0, y)]));
+    c.ok(pen("move", &[(340.0, y)]));
+    c.ok(pen("up", &[(340.0, y)]));
+  }
+  c.ok(pen("down", &[(300.0, 340.0)]));
+  c.ok(pen("move", &[(320.0, 340.0)]));
+  let drawn = wet(&mut c);
+  assert!(drawn.is_some());
+  c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(wet(&mut c), drawn);
+  c.ok(pen("move", &[(340.0, 340.0)]));
+  c.ok(pen("up", &[(340.0, 340.0)]));
+  // undo queued in the same frame as the lift takes back the stroke before, never the lifted one
+  c.ok(pen("down", &[(300.0, 350.0)]));
+  c.ok(pen("move", &[(340.0, 350.0)]));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  c.ok(pen("up", &[(340.0, 350.0)]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-y"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  // the first one and this one; then one that is in progress when its page goes
+  c.ok(pen("down", &[(300.0, 360.0)]));
+  c.ok(pen("move", &[(340.0, 360.0)]));
+  c.ok(json!({"cmd": "page", "index": 0}));
+  assert_eq!(wet(&mut c), None);
+  c.ok(pen("up", &[(340.0, 360.0)]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  // and one that is when the app quits
+  c.ok(pen("down", &[(300.0, 380.0)]));
+  c.ok(pen("move", &[(340.0, 380.0)]));
+  assert_eq!(quit(app, c, &notebook), before + 4);
 }
 
 #[test]

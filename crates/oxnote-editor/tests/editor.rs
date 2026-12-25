@@ -2696,15 +2696,246 @@ fn undo_goes_back_to_the_drawn_stroke_first() {
   }
 }
 
-#[test]
-fn undo_while_the_preview_shows_drops_the_stroke() {
+// ---- commands while a pointer is down (M18-7)
+
+fn heights(ed: &Editor<MemoryStorage>) -> Vec<f32> {
+  let page = ed.page().unwrap();
+  strokes(&page).iter().map(|s| s.points.first().unwrap().y).collect()
+}
+
+/// Three strokes, then a fourth one at y 40 that goes on.
+fn drawing(kind: PointerKind) -> Editor<MemoryStorage> {
   let mut ed = editor();
+  for y in [10.0, 20.0, 30.0] {
+    draw(&mut ed, &[(0.0, y), (50.0, y)]);
+  }
+  ed.take_delta();
+  ed.pointer_down(kind, Sample::new(0.0, 40.0, 1000)).unwrap();
+  ed.pointer_move(&[Sample::new(20.0, 40.0, 1010)]).unwrap();
+  ed
+}
+
+fn lift_at_50(ed: &mut Editor<MemoryStorage>) {
+  assert_eq!(ed.wet().unwrap().committed, 2, "the stroke goes on");
+  ed.pointer_move(&[Sample::new(50.0, 40.0, 1020)]).unwrap();
+  ed.pointer_up_at(1030).unwrap();
+}
+
+#[test]
+fn undo_during_a_stroke_takes_back_the_steps_before_it() {
+  for kind in [PointerKind::Pen, PointerKind::Mouse, PointerKind::Touch] {
+    let mut ed = drawing(kind);
+    assert!(ed.undo().unwrap());
+    assert_eq!(heights(&ed), [10.0, 20.0], "{kind:?}: not the stroke under the pointer");
+    assert_eq!(ed.take_delta().removed_strokes.len(), 1);
+    lift_at_50(&mut ed);
+    assert_eq!(heights(&ed), [10.0, 20.0, 40.0]);
+    let page = ed.page().unwrap();
+    assert_eq!(strokes(&page)[2].points.last().unwrap().x, 50.0, "with all its ink");
+    assert!(!ed.can_redo(), "as after any stroke");
+    assert_eq!(reopen(&ed), ed.notebook());
+    // the newest step
+    assert!(ed.undo().unwrap());
+    assert_eq!(heights(&ed), [10.0, 20.0]);
+    assert!(ed.redo().unwrap());
+    assert_eq!(heights(&ed), [10.0, 20.0, 40.0]);
+  }
+}
+
+#[test]
+fn redo_during_a_stroke_goes_below_it() {
+  let mut ed = drawing(PointerKind::Pen);
+  assert_eq!(ed.undo_many(2).unwrap().steps, 2);
+  assert!(ed.redo().unwrap());
+  assert_eq!(heights(&ed), [10.0, 20.0]);
+  lift_at_50(&mut ed);
+  assert_eq!(heights(&ed), [10.0, 20.0, 40.0]);
+  assert!(!ed.can_redo());
+}
+
+#[test]
+fn a_held_undo_leaves_the_stroke_alone() {
+  let mut ed = drawing(PointerKind::Pen);
+  // down to the empty page and on, also past the ink layer the stroke would have gone into
+  for i in 0..6 {
+    ed.undo().unwrap();
+    ed.pointer_move(&[Sample::new(21.0 + i as f32, 40.0, 1011 + i)])
+      .unwrap();
+  }
+  assert!(heights(&ed).is_empty() && !ed.can_undo());
+  assert_eq!(ed.wet().unwrap().committed, 8);
+  ed.pointer_up().unwrap();
+  assert_eq!(heights(&ed), [40.0]);
+  assert_eq!(reopen(&ed), ed.notebook());
+  assert!(ed.undo().unwrap() && !ed.can_undo());
+  assert!(heights(&ed).is_empty());
+}
+
+#[test]
+fn undo_while_the_preview_shows_keeps_the_shape() {
+  let mut ed = editor();
+  draw(&mut ed, &[(0.0, 10.0), (50.0, 10.0)]);
   trace(&mut ed, PointerKind::Pen, &LINE, 0);
   ed.pointer_rested(450).unwrap();
-  assert!(!ed.undo().unwrap());
-  assert!(ed.wet().is_none() && !ed.snapped());
+  let shape = ed.wet().unwrap().points.clone();
+  assert!(ed.undo().unwrap());
+  assert!(ed.snapped() && ed.wet().unwrap().points == shape);
   ed.pointer_up().unwrap();
-  assert!(strokes(&ed.page().unwrap()).is_empty());
+  assert_eq!(only_stroke(&ed).points.len(), 2);
+  // back to the ink as drawn, then to nothing
+  assert!(ed.undo().unwrap());
+  assert!(only_stroke(&ed).points.len() > 2);
+  assert!(ed.undo().unwrap() && !ed.can_undo());
+}
+
+#[test]
+fn a_palm_stroke_with_an_undo_in_it_goes_without_a_trace() {
+  let mut ed = drawing(PointerKind::Touch);
+  assert!(ed.undo().unwrap());
+  ed.palm_cancel().unwrap();
+  assert!(ed.wet().is_none());
+  assert!(ed.redo().unwrap(), "it cleared no history");
+  assert_eq!(heights(&ed), [10.0, 20.0, 30.0]);
+}
+
+#[test]
+fn undo_during_an_erase_gives_back_what_it_erased() {
+  for kind in [PointerKind::Pen, PointerKind::Touch] {
+    let mut ed = editor();
+    for y in [10.0, 20.0, 30.0] {
+      draw(&mut ed, &[(0.0, y), (50.0, y)]);
+    }
+    ed.set_tool(Tool::Eraser).unwrap();
+    ed.pointer_down(kind, Sample::new(25.0, 30.0, 0)).unwrap();
+    ed.pointer_move(&[Sample::new(25.0, 20.0, 5)]).unwrap();
+    assert_eq!(heights(&ed), [10.0]);
+    assert!(ed.undo().unwrap());
+    assert_eq!(heights(&ed), [10.0, 20.0, 30.0]);
+    assert!(!ed.erasing(), "nothing more goes before the next touch");
+    ed.pointer_move(&[Sample::new(25.0, 10.0, 10)]).unwrap();
+    ed.pointer_up_at(20).unwrap();
+    assert_eq!(heights(&ed), [10.0, 20.0, 30.0]);
+    assert!(ed.redo().unwrap(), "{kind:?}: one step, which can be done again");
+    assert_eq!(heights(&ed), [10.0]);
+  }
+}
+
+#[test]
+fn the_undo_key_takes_back_an_erase_in_progress_without_older_steps() {
+  let mut ed = editor();
+  draw(&mut ed, &[(0.0, 10.0), (50.0, 10.0)]);
+  // nothing to undo any more, as in a notebook just opened
+  let mut ed = Editor::new(ed.into_store().unwrap().unwrap());
+  let page = *ed.meta().pages.keys().next().unwrap();
+  ed.open_page(page).unwrap();
+  let mut keys = oxnote_editor::CommandQueue::new();
+  assert!(!keys.push_undo_for(false, &ed), "no frame is needed");
+  ed.set_tool(Tool::Eraser).unwrap();
+  ed.pointer_down(PointerKind::Pen, Sample::new(25.0, 10.0, 0)).unwrap();
+  assert!(heights(&ed).is_empty());
+  assert!(keys.push_undo_for(false, &ed));
+}
+
+#[test]
+fn undo_during_a_lasso_leaves_the_path_alone() {
+  let mut ed = editor();
+  for y in [10.0, 20.0, 30.0] {
+    draw(&mut ed, &[(0.0, y), (50.0, y)]);
+  }
+  ed.set_tool(Tool::Lasso).unwrap();
+  let path = rect_lasso(-10.0, 0.0, 70.0, 40.0);
+  ed.pointer_down(PointerKind::Pen, Sample::new(path[0].0, path[0].1, 0))
+    .unwrap();
+  ed.pointer_move(&[Sample::new(path[1].0, path[1].1, 1)]).unwrap();
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.lasso_path().map(<[Point]>::len), Some(2));
+  for (i, p) in path.iter().enumerate().skip(2) {
+    ed.pointer_move(&[Sample::new(p.0, p.1, i as u32)]).unwrap();
+  }
+  ed.pointer_up().unwrap();
+  assert_eq!(ed.selection().len(), 2, "what is there at the lift");
+}
+
+#[test]
+fn undo_during_a_drag_leaves_the_selection_where_it_was() {
+  let mut ed = editor();
+  draw(&mut ed, &[(0.0, 10.0), (50.0, 10.0)]);
+  draw(&mut ed, &[(0.0, 20.0), (50.0, 20.0)]);
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Pen, &rect_lasso(-10.0, 0.0, 70.0, 15.0));
+  ed.pointer_down(PointerKind::Pen, Sample::new(25.0, 10.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(25.0, 90.0, 5)]).unwrap();
+  assert!(ed.drag_offset().is_some());
+  assert!(ed.undo().unwrap());
+  assert_eq!(ed.drag_offset(), None);
+  ed.pointer_move(&[Sample::new(25.0, 95.0, 10)]).unwrap();
+  ed.pointer_up().unwrap();
+  assert_eq!(heights(&ed), [10.0]);
+  assert_eq!(ed.selection().len(), 1);
+}
+
+#[test]
+fn a_stroke_in_progress_is_stored_on_its_page_when_another_opens() {
+  let (mut store, first) = new_store(DEVICE);
+  let second = PageId::new();
+  let section = store.meta().pages[&first].section;
+  let page = Op::CreatePage {
+    id: second,
+    section,
+    pos: "a1".into(),
+    title: "Q".into(),
+    level: 0,
+    created_ms: None,
+    modified_ms: None,
+    author: None,
+    background: None,
+  };
+  store.apply(vec![page], 0).unwrap();
+  let mut ed = Editor::new(store);
+  ed.open_page(first).unwrap();
+  ed.pointer_down(PointerKind::Pen, Sample::new(0.0, 40.0, 0)).unwrap();
+  ed.pointer_move(&[Sample::new(50.0, 40.0, 5)]).unwrap();
+  assert!(ed.open_page(PageId::new()).is_err());
+  assert!(ed.wet().is_some(), "no page to go to");
+  ed.open_page(second).unwrap();
+  assert!(ed.wet().is_none());
+  // the pen is still down
+  ed.pointer_move(&[Sample::new(90.0, 40.0, 10)]).unwrap();
+  ed.pointer_up().unwrap();
+  assert!(heights(&ed).is_empty());
+  ed.open_page(first).unwrap();
+  assert_eq!(heights(&ed), [40.0]);
+}
+
+#[test]
+fn a_stroke_whose_lift_got_lost_stays() {
+  let mut ed = drawing(PointerKind::Pen);
+  ed.pointer_down(PointerKind::Pen, Sample::new(0.0, 60.0, 2000)).unwrap();
+  ed.pointer_up().unwrap();
+  assert_eq!(heights(&ed), [10.0, 20.0, 30.0, 40.0, 60.0]);
+}
+
+#[test]
+fn other_commands_leave_the_stroke_alone() {
+  let mut ed = drawing(PointerKind::Pen);
+  ed.set_tool(Tool::Eraser).unwrap();
+  ed.set_tool(Tool::Text).unwrap();
+  ed.set_tool(Tool::Lasso).unwrap();
+  let page = ed.page().unwrap();
+  let (block, id) = (page.blocks[0].id, strokes(&page)[0].id);
+  ed.select(vec![Item::Stroke(block, id)]);
+  ed.delete_selection().unwrap();
+  // another device erases one
+  let mut other = Store::open(ed.store().unwrap().storage().clone(), Uuid::from_u128(2)).unwrap();
+  let gone = Op::RemoveStrokes {
+    block,
+    ids: vec![strokes(&page)[1].id],
+  };
+  other.apply(vec![gone], 5).unwrap();
+  sync(&other, &mut ed);
+  assert_eq!(heights(&ed), [30.0]);
+  lift_at_50(&mut ed);
+  assert_eq!(heights(&ed), [30.0, 40.0]);
 }
 
 #[test]

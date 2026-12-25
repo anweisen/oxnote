@@ -138,6 +138,8 @@ impl CommandQueue {
   pub fn push_undo_for<S: Storage, C: Storage>(&mut self, repeat: bool, editor: &Editor<S, C>) -> bool {
     let can_cap = self.items.iter().all(|c| matches!(c, QueuedCommand::Undo { .. }))
       && !editor.needs_tick()
+      // what it removed so far becomes a step first
+      && !editor.erasing()
       && !editor.history_unsettled();
     if can_cap {
       let avail = editor.undo_len();

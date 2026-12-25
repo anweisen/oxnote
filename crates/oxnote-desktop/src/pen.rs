@@ -601,6 +601,92 @@ mod tests {
     );
   }
 
+  /// The stroke the window procedure draws and the one of the editor, through the same events.
+  #[test]
+  fn wet_ink_and_editor_agree_after_every_command() {
+    use oxnote_editor::{Editor, Tool};
+    use oxnote_store::{MemoryStorage, Store, into_ops};
+    let mut nb = oxnote_core::Notebook::new("t");
+    let pages = [oxnote_core::Page::new("a"), oxnote_core::Page::new("b")];
+    let ids = [pages[0].id, pages[1].id];
+    nb.entries
+      .push(oxnote_core::SectionEntry::Section(oxnote_core::Section {
+        id: oxnote_core::SectionId::new(),
+        name: "S".into(),
+        color: None,
+        pages: pages.into(),
+      }));
+    let mut store = Store::create(MemoryStorage::default(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
+    store.apply(into_ops(nb), 0).unwrap();
+    let mut ed = Editor::new(store);
+    ed.open_page(ids[0]).unwrap();
+    let pen = PenInput::default();
+    pen.set_tool(true, true, Some(InkStyle::pen()));
+    let feed = |ed: &mut Editor<MemoryStorage>| {
+      for e in pen.drain() {
+        match e {
+          PenEvent::Down(kind, s) => ed.pointer_down(kind, s),
+          PenEvent::Move(s) => ed.pointer_move(&s),
+          PenEvent::UpAt(t) => ed.pointer_up_at(t),
+          e => panic!("{e:?}"),
+        }
+        .unwrap();
+      }
+    };
+    let stored = |ed: &Editor<MemoryStorage>| {
+      let ink = |b: &oxnote_core::Block| match &b.content {
+        oxnote_core::BlockContent::Ink(ink) => ink.strokes.len(),
+        _ => 0,
+      };
+      ed.page().unwrap().blocks.iter().map(ink).sum::<usize>()
+    };
+    type Command = fn(&mut Editor<MemoryStorage>);
+    let commands: [(&str, Command); 5] = [
+      ("undo", |ed| _ = ed.undo().unwrap()),
+      ("undo again", |ed| _ = ed.undo().unwrap()),
+      ("redo", |ed| _ = ed.redo().unwrap()),
+      ("another tool", |ed| ed.set_tool(Tool::Eraser).unwrap()),
+      ("the pen", |ed| ed.set_tool(Tool::Pen).unwrap()),
+    ];
+    let mut t = 0;
+    let mut at = |kind: Option<PointerKind>| {
+      t += 8;
+      let s = Sample::with_pressure(t as f32, 40.0, 0.5, t);
+      match kind {
+        Some(kind) => pen.push(PenEvent::Down(kind, s)),
+        None => pen.push(PenEvent::Move(vec![s])),
+      }
+      t
+    };
+    for _ in 0..2 {
+      at(Some(PointerKind::Pen));
+      let t = at(None);
+      pen.push(PenEvent::UpAt(t));
+    }
+    at(Some(PointerKind::Pen));
+    feed(&mut ed);
+    for (name, command) in commands {
+      command(&mut ed);
+      at(None);
+      feed(&mut ed);
+      let wet = pen.wet().map(|w| w.points.len());
+      assert_eq!(wet, ed.wet().map(|w| w.committed), "{name}");
+      assert!(wet.is_some(), "{name}");
+    }
+    let before = stored(&ed);
+    // another page: gone from both, and stored
+    ed.open_page(ids[1]).unwrap();
+    pen.forget_stroke();
+    at(None);
+    feed(&mut ed);
+    assert!(pen.wet().is_none() && ed.wet().is_none());
+    let end = at(None);
+    pen.push(PenEvent::UpAt(end));
+    feed(&mut ed);
+    ed.open_page(ids[0]).unwrap();
+    assert_eq!((before, stored(&ed)), (1, 2));
+  }
+
   #[test]
   fn side_button_pressed_in_range_erases() {
     use PointerKind::{Eraser, Pen};

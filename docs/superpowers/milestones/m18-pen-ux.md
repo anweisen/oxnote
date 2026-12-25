@@ -324,7 +324,13 @@ annotations, each dropped on a later picture; undo, redo and two devices; drop a
 
 ### M18-7 Undo while a stroke is being drawn loses the stroke
 
-Status: open (user, 2026-12-25, real pen on Windows).
+Status: implemented 2026-12-25, the check with the real pen on Windows is open (user, 2026-12-25, real pen on Windows).
+Undo and redo leave ink and a lasso path in progress alone. An eraser in progress stops: what it removed becomes a step,
+which that undo takes back. A dragged selection goes back to where it was, then the step before is undone. A page switch,
+another notebook on the desktop, quitting and a lost lift store the stroke on its page; tool changes, Delete and changes
+of other devices do not touch it. Keys and lifts keep their order: undo pressed before the lift runs before the stroke is
+recorded. Ctrl+Z still held after the lift goes on undoing, the new stroke first. Pen sample, lift and undo cost what
+they did (50 and 20 000 strokes).
 
 Problem: after Ctrl+Z the stroke under the pen flickers and is gone at the lift. `Editor::step_many` cancels the gesture,
 while the wet ink of the window procedure goes on.

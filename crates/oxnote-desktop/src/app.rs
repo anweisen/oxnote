@@ -485,6 +485,8 @@ impl Viewer {
 
   /// Shows `page` once it is prepared; the current page stays visible until then.
   fn select(&mut self, page: Option<PageId>, cx: &mut Context<Self>) {
+    // the stroke in progress is stored with all of it
+    self.drain_pen(cx);
     self.flush_commands(None, None, cx);
     if !trace::on() {
       self.trace_note = None;
@@ -1049,12 +1051,15 @@ impl Viewer {
 
   /// Enqueues a repeatable keyboard command to run on the next frame, coalesced with any other repeats.
   fn queue_command(&mut self, f: impl FnOnce(&mut CommandQueue), cx: &mut Context<Self>) {
+    // a lift from before the key counts first
+    self.drain_pen(cx);
     f(&mut self.commands);
     trace::input("key");
     cx.notify();
   }
 
   fn queue_undo(&mut self, repeat: bool, cx: &mut Context<Self>) {
+    self.drain_pen(cx);
     let doc = self.doc.as_ref();
     if doc.is_some_and(|doc| self.commands.push_undo_for(repeat, &doc.editor)) {
       trace::input("key");
@@ -1063,6 +1068,7 @@ impl Viewer {
   }
 
   fn queue_redo(&mut self, repeat: bool, cx: &mut Context<Self>) {
+    self.drain_pen(cx);
     let doc = self.doc.as_ref();
     if doc.is_some_and(|doc| self.commands.push_redo_for(repeat, &doc.editor)) {
       trace::input("key");
@@ -1660,6 +1666,7 @@ impl Viewer {
 
   fn pointer_up(&mut self, cx: &mut Context<Self>) {
     if std::mem::take(&mut self.inking) {
+      self.flush_commands(None, None, cx);
       self.edit(cx, |ed| ed.pointer_up());
     }
   }
@@ -1679,7 +1686,8 @@ impl Viewer {
 
   /// One pen, touch or automation event for the editor or the view.
   fn pen_event(&mut self, e: PenEvent, cx: &mut Context<Self>) {
-    if matches!(e, PenEvent::Down(..)) {
+    // undo pressed before the lift runs before the stroke is recorded, never after
+    if matches!(e, PenEvent::Down(..) | PenEvent::Up | PenEvent::UpAt(..)) {
       self.flush_commands(None, None, cx);
     }
     match e {
@@ -2133,6 +2141,9 @@ impl Viewer {
   }
 
   fn close_doc(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+    // input still queued and a stroke in progress belong to the page they were made on
+    self.drain_pen(cx);
+    self.pointer_up(cx);
     self.flush_commands(None, None, cx);
     if let Err(e) = self.save_doc() {
       let message = format!("Text not saved. Notebook kept open. Fix the write error and try again. {e}");
@@ -2147,9 +2158,6 @@ impl Viewer {
 
   /// Lets go of the open notebook, which finishes its writes in the background; false if it has to stay open.
   fn close_for_open(&mut self, cx: &mut Context<Self>) -> bool {
-    // input still queued and a stroke in progress belong to the page they were made on
-    self.drain_pen(cx);
-    self.pointer_up(cx);
     if let Err(message) = self.close_doc(cx) {
       if let Some(a) = &mut self.automation {
         a.opened(crate::automation::protocol::Response::err(message));
@@ -2176,6 +2184,9 @@ impl Viewer {
   /// The notebook on the canvas is not open any more: its page, PDF tiles and images are freed, and what is still being
   /// prepared, rendered or decoded for it is dropped.
   fn clear_canvas(&mut self) {
+    if let Some(pen) = self.host.pen_input() {
+      pen.forget_stroke();
+    }
     self.blank = true;
     if let Some(pen) = self.host.pen_input() {
       pen.forget_stroke();

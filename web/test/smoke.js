@@ -1388,6 +1388,39 @@ server.listen(0, async () => {
       await hold.waitForTimeout(200);
       check((await holdShot()).equals(before), `${kind}: one undo removes it`);
     }
+    // M18-7: undo while the pen draws takes back the stroke before, not the one under the pen
+    {
+      const line = async (y, steps, lift) => {
+        await holdInput("pen", "down", hx, hy + y);
+        for (let i = 1; i <= steps; i++) await holdInput("pen", "move", hx + i * 15, hy + y);
+        if (lift) await holdInput("pen", "up", hx + steps * 15, hy + y);
+      };
+      const afterHold = async () => (await hold.waitForTimeout(200), holdShot());
+      await line(60, 10, true);
+      const alone = await afterHold();
+      await hold.click("#undo");
+      await line(20, 10, true);
+      await line(60, 5, false);
+      await hold.keyboard.press("Control+z");
+      for (let i = 6; i <= 10; i++) await holdInput("pen", "move", hx + i * 15, hy + 60);
+      await holdInput("pen", "up", hx + 150, hy + 60);
+      check((await afterHold()).equals(alone), "undo during a stroke leaves only that stroke");
+      await hold.keyboard.press("Control+z");
+      await afterHold();
+      await line(20, 10, true);
+      await line(60, 10, false);
+      await hold.waitForTimeout(50);
+      await hold.evaluate(() => {
+        const v = window.oxnote.viewer();
+        v.queue_undo(false);
+        v.pointer_up(NaN);
+      });
+      await holdInput("pen", "up", hx + 150, hy + 60);
+      check((await afterHold()).equals(alone), "nor does the lift in the same frame change that");
+      await hold.keyboard.press("Control+z");
+      await afterHold();
+    }
+
     await crookedBox("pen");
     await hold.waitForFunction(() => window.oxnote.viewer().snapped(), null, { timeout: 5000 }).catch(() => {});
     await holdInput("pen", "move", hx + 60, hy + 40);

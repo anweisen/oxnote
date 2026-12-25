@@ -15,7 +15,7 @@ use oxnote_ink::{FastMap, FastSet};
 use oxnote_store::state::apply_stroke_ops;
 use oxnote_store::{BlockState, FailedAppend, MovedStrokes, Op, Storage, Store};
 
-use super::{Editor, EditorError, FailedText, Item, Source};
+use super::{Editor, EditorError, FailedText, Gesture, Item, Source};
 use crate::change::{Change, Placed, Spot, TextEdit, compact, into_inverse_group};
 
 /// Outcome of a multi-step undo/redo batch.
@@ -832,7 +832,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     self.writable()?;
     self.text_blur()?;
-    self.pointer_cancel()?;
+    match self.gesture {
+      // not a step before its lift, and then the newest one
+      Some(Gesture::Ink(_) | Gesture::Lasso(_)) => {}
+      _ => self.pointer_cancel()?,
+    }
     self.forget_palm();
     let reads = self.reads;
     self.look()?;
