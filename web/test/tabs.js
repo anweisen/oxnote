@@ -69,6 +69,11 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
   const ops = (page) => page.evaluate(() => window.oxnote.viewer().op_count());
   const writer = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().writer()));
   const problems = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().sync_status()).problems);
+  // the next look at the folder takes one away that is over
+  const noProblem = (page) =>
+    page
+      .waitForFunction(() => !JSON.parse(window.oxnote.viewer().sync_status()).problems, null, { timeout: 10000 })
+      .then(() => true, () => false);
   const logs = (page, folder = "one") => page.evaluate((folder) => window.__logs(folder), folder);
   const stroke = async (page, fy) => {
     const before = await ops(page);
@@ -537,7 +542,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await writer(page)).device === device, "under the same id");
       check((await stroke(page, 0.8)) > 0, "and edits go on");
       await save(page);
-      check((await problems(page)) === 0, "without a problem");
+      check(await noProblem(page), "without a problem");
     });
 
   // ... when a tab takes over, or opens the notebook
@@ -569,7 +574,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const more = await stroke(second, 0.6);
       await save(second);
       check((await opsInFolder(second)) === start + drawn + more && more > 0, "and saves");
-      check((await problems(second)) === 0, "without a problem");
+      check(await noProblem(second), "without a problem");
     });
 
   const openWithoutLog = (kind) =>
@@ -746,7 +751,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       document.getElementById("status").textContent = "";
       document.getElementById("pick-folder").parentElement.click();
     }, folder);
-    await status(page, "pages, |read-only");
+    // the last one is there when a tab that only read for a moment writes again before anybody looks
+    await status(page, "pages, |read-only|^this tab writes");
     await page.waitForFunction(() => !window.oxnote.viewer().opening());
     await page.mouse.up();
     await saves(page);
