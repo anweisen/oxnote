@@ -22,7 +22,7 @@ use std::convert::Infallible;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::Arc;
 
-use oxnote_core::{BlockContent, BlockId, PageId, Stroke};
+use oxnote_core::{Block, BlockContent, BlockId, PageId, StrokeId};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 
@@ -1380,7 +1380,7 @@ impl ConflictTracker {
           }
         }
         if let Some(BlockContent::Ink(ink)) = content {
-          self.sent_on(key, *id, ink.strokes.iter(), state);
+          self.sent_on(key, *id, None, ink.strokes.iter().map(|s| s.id), state);
         }
         if content.is_some() {
           self.replace_text(key, *id, &place, state);
@@ -1405,9 +1405,12 @@ impl ConflictTracker {
         }
       }
       Op::RestoreBlock { id } => self.restore_block(key, *id, meta.turned(op, stamp.turn).is_some(), state),
-      Op::CreateBlock { page, block, .. } => self.create_block(key, *page, block.id, state),
+      Op::CreateBlock { page, block, .. } => self.create_block(key, *page, block, state),
       Op::TextUpdate { text, .. } => self.type_text(key, *text, state),
-      Op::AddStrokes { block, strokes, .. } if self.sent_on(key, *block, strokes.iter(), state) => {}
+      Op::AddStrokes { block, strokes, .. }
+        if state.is_deleted_ink(*block) && self.sent_on(key, *block, None, strokes.iter().map(|s| s.id), state) => {}
+      Op::RemoveStrokes { block, ids }
+        if state.is_deleted_ink(*block) && self.sent_on(key, *block, None, ids.iter().copied(), state) => {}
       Op::AddStrokes { block, .. } | Op::RemoveStrokes { block, .. } => {
         if let Some(place) = self.place(key, *block, state) {
           self.write_block(key, *block, &place, state);
@@ -1541,8 +1544,12 @@ impl ConflictTracker {
     }
   }
 
-  fn create_block(&mut self, key: OrderKey, page: PageId, id: BlockId, state: &mut State) {
+  fn create_block(&mut self, key: OrderKey, page: PageId, block: &Block, state: &mut State) {
+    let id = block.id;
     let deleted = self.deletes.contains_key(&id.0);
+    if let (true, BlockContent::Ink(ink)) = (deleted, &block.content) {
+      self.sent_on(key, id, Some(page), ink.strokes.iter().map(|s| s.id), state);
+    }
     let Some(old) = self.place(key, id, state) else {
       let mut place = self.place_on(key, page, &state.meta);
       if deleted {
@@ -1651,17 +1658,18 @@ impl ConflictTracker {
     self.report(o.kind(), id.0, o.field, o.winner, o.loser, new);
   }
 
-  /// `key` writes strokes to `block`: those that were moved out of it are written where they are, see
+  /// `key` writes strokes to `block`, or erases them: those that were moved out of it are written where they are, see
   /// [`State::moved_away`]. Whether that is all of them.
-  fn sent_on<'a>(
+  fn sent_on(
     &mut self,
     key: OrderKey,
     block: BlockId,
-    strokes: impl ExactSizeIterator<Item = &'a Stroke>,
+    page: Option<PageId>,
+    strokes: impl ExactSizeIterator<Item = StrokeId>,
     state: &mut State,
   ) -> bool {
     let all = strokes.len();
-    let away = state.moved_away(block, strokes.map(|s| s.id));
+    let away = state.moved_away(block, page, strokes);
     for to in away.keys() {
       if let Some(place) = self.place(key, *to, state) {
         self.write_block(key, *to, &place, state);

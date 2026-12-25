@@ -680,3 +680,91 @@ fn an_edit_that_a_delete_took_is_listed_once() {
     }
   }
 }
+
+/// A layer that is made after its delete, as when the log of the first create is missing: a stroke in it that was moved
+/// elsewhere stays there and gets the change, which is lost with that block.
+#[test]
+fn a_layer_made_after_its_delete_takes_no_ink_out_of_sight() {
+  let (s, new) = (stroke(0.0), stroke(1.0));
+  let changed = Stroke {
+    width: 9.0,
+    ..s.clone()
+  };
+  let (one, two) = (ink_block(vec![s.clone()]), ink_block(vec![]));
+  let mut again = ink_block(vec![changed, new.clone()]);
+  again.id = BlockId::new();
+  for made_twice in [false, true] {
+    let mut all = devices(3, &[one.clone(), two.clone()]);
+    let ops = vec![Op::DeleteBlock { id: again.id }, move_stroke(one.id, two.id, &s)];
+    all[0].apply(ops, 2).unwrap();
+    settle(&mut all, two.id);
+    if made_twice {
+      let mut empty = ink_block(vec![]);
+      empty.id = again.id;
+      write(&mut all[0], create(&empty, "a5"));
+      settle(&mut all, two.id);
+    }
+    write(&mut all[1], create(&again, "a5"));
+    write(&mut all[2], Op::DeleteBlock { id: two.id });
+    let (_, lost) = settle(&mut all, two.id);
+    let two_lost: Vec<_> = lost.iter().filter(|c| c.item == two.id.0).collect();
+    assert_eq!(two_lost.len(), 1, "{made_twice} {lost:?}");
+    assert_eq!(
+      (two_lost[0].kind, two_lost[0].loser.device),
+      (ConflictKind::DeleteWon, device(2))
+    );
+    write(&mut all[0], Op::RestoreBlock { id: two.id });
+    let (found, _) = settle(&mut all, two.id);
+    let BlockContent::Ink(ink) = found.unwrap().block.content else {
+      panic!()
+    };
+    assert_eq!((ink.strokes.len(), ink.strokes[0].width), (1, 9.0), "{made_twice}");
+    write(&mut all[0], Op::RestoreBlock { id: again.id });
+    assert_eq!(ids_of(settle(&mut all, again.id).0), [new.id], "{made_twice}");
+  }
+}
+
+/// Strokes written to a deleted block that is no layer are nowhere, so they are no edit of the block that has one of
+/// them.
+#[test]
+fn strokes_for_a_deleted_text_are_no_edit_of_a_layer() {
+  let s = stroke(0.0);
+  let (one, two) = (ink_block(vec![s.clone()]), ink_block(vec![]));
+  let text = Block::new(Point::new(0.0, 0.0), text("t"));
+  let mut all = devices(3, &[one.clone(), two.clone(), text.clone()]);
+  let ops = vec![move_stroke(one.id, two.id, &s), Op::DeleteBlock { id: text.id }];
+  all[0].apply(ops, 2).unwrap();
+  settle(&mut all, two.id);
+  write(&mut all[1], put(text.id, &s, false));
+  write(&mut all[2], Op::DeleteBlock { id: two.id });
+  let (_, lost) = settle(&mut all, two.id);
+  assert!(lost.iter().all(|c| c.item != two.id.0), "{lost:?}");
+}
+
+/// An erase that names the deleted layer a stroke was moved out of takes it where it is: nothing is lost, unless that
+/// block is deleted too.
+#[test]
+fn an_erase_through_a_deleted_layer_is_not_lost() {
+  for stays in [false, true] {
+    let (s, kept) = (stroke(0.0), stroke(1.0));
+    let mut in_one = vec![s.clone()];
+    in_one.extend(stays.then(|| kept.clone()));
+    let (one, two) = (ink_block(in_one), ink_block(vec![]));
+    let mut all = devices(2, &[one.clone(), two.clone()]);
+    let ops = vec![move_stroke(one.id, two.id, &s), Op::DeleteBlock { id: one.id }];
+    all[0].apply(ops, 2).unwrap();
+    get_ahead(&mut all[1]);
+    let ids = [s.id].into_iter().chain(stays.then_some(kept.id)).collect();
+    write(&mut all[1], Op::RemoveStrokes { block: one.id, ids });
+    let (found, lost) = settle(&mut all, two.id);
+    assert_eq!(ids_of(found), []);
+    let lost: Vec<_> = lost.iter().map(|c| (c.kind, c.item)).collect();
+    // the one that never left is deleted with its layer
+    let expected = if stays {
+      vec![(ConflictKind::DeleteWon, one.id.0)]
+    } else {
+      vec![]
+    };
+    assert_eq!(lost, expected);
+  }
+}

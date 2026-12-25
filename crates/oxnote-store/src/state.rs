@@ -641,23 +641,25 @@ impl State {
   }
 
   /// The strokes among `ids` that were moved out of `block`, which is deleted, with the blocks that have them now. What
-  /// is written for them in `block` is for them there: a deleted block takes nothing out of another one.
+  /// is written for them in `block` is for them there: a deleted block takes nothing out of another one. `page`: where
+  /// it is made now, if it was deleted before anybody made it.
   pub(crate) fn moved_away(
     &self,
     block: BlockId,
+    page: Option<PageId>,
     ids: impl IntoIterator<Item = StrokeId>,
   ) -> IdMap<BlockId, Vec<StrokeId>> {
     if self.block_pages.contains_key(&block) {
       return IdMap::default();
     }
-    let page = self.page_of(block).and_then(|p| self.pages.get(&p));
+    let page = self.page_of(block).or(page).and_then(|p| self.pages.get(&p));
     page.map_or_else(IdMap::default, |data| data.elsewhere(block, ids.into_iter()))
   }
 
   /// Puts the [`Self::moved_away`] ones among strokes written to `block` where they are. One that was erased when it was
   /// moved has no place there yet: it goes above `after`, if that is there, else on top.
-  fn send_on(&mut self, block: BlockId, strokes: &mut Vec<Stroke>, after: Patch<StrokeId>) {
-    for (to, ids) in self.moved_away(block, strokes.iter().map(|s| s.id)) {
+  fn send_on(&mut self, block: BlockId, page: Option<PageId>, strokes: &mut Vec<Stroke>, after: Patch<StrokeId>) {
+    for (to, ids) in self.moved_away(block, page, strokes.iter().map(|s| s.id)) {
       let ids: IdSet<StrokeId> = ids.into_iter().collect();
       let theirs = strokes.extract_if(.., |s| ids.contains(&s.id)).collect();
       if let Some(data) = self.home(to).and_then(|p| self.pages.get_mut(&p)) {
@@ -665,6 +667,10 @@ impl State {
         data.add_strokes_op(to, theirs, after.filter(Option::is_some));
       }
     }
+  }
+
+  pub(crate) fn is_deleted_ink(&self, id: BlockId) -> bool {
+    self.hidden.contains_key(&id) && self.is_ink(id)
   }
 
   fn is_ink(&self, id: BlockId) -> bool {
@@ -1023,11 +1029,12 @@ impl State {
       Op::CreateBlock { page, pos, mut block } => {
         self.meta.bring_back(&block.content);
         let id = block.id;
+        let deleted = self.meta.deleted.contains(&id.0);
         if let BlockContent::Ink(ink) = &mut block.content {
-          self.send_on(id, &mut ink.strokes, None);
+          self.send_on(id, deleted.then_some(page), &mut ink.strokes, None);
         }
         let before = self.home(id);
-        let home = match self.meta.deleted.contains(&id.0) {
+        let home = match deleted {
           true => before.unwrap_or_else(|| self.trash()),
           false => page,
         };
@@ -1065,7 +1072,7 @@ impl State {
           if let BlockContent::Ink(ink) = &mut content
             && let Some(page) = self.page_of(id)
           {
-            self.send_on(id, &mut ink.strokes, None);
+            self.send_on(id, None, &mut ink.strokes, None);
             self.claim(page, id, ink.strokes.iter().map(|s| s.id));
             self.sync_stats(page);
           }
@@ -1140,7 +1147,7 @@ impl State {
           strokes.retain(|s| !self.meta.deleted.contains(&s.id.0));
         }
         if home != page {
-          self.send_on(block, &mut strokes, after);
+          self.send_on(block, None, &mut strokes, after);
         }
         self.claim(page, block, strokes.iter().map(|s| s.id));
         self.page_mut(home).add_strokes_op(block, strokes, after);

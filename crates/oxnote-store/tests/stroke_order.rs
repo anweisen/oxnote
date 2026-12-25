@@ -601,6 +601,8 @@ fn random_history(seed: u64) {
   let mut undo: Vec<Vec<Erased>> = vec![Vec::new(); 3];
   let page = all[0].block(block).unwrap().unwrap().page;
   let mut gone = Vec::new();
+  // deleted before anybody made them: the create is in a log that comes late, or has a clock behind
+  let mut early = Vec::new();
   for step in 0..90 {
     let i = rng.below(3);
     let what = format!("seed {seed}, step {step}");
@@ -614,7 +616,7 @@ fn random_history(seed: u64) {
     } else {
       strokes(&all[i], block)
     };
-    let op = match rng.below(29) {
+    let op = match rng.below(30) {
       0 | 1 => {
         let from = all[(i + 1 + rng.below(2)) % 3].storage().clone();
         copy_files(&from, all[i].storage_mut());
@@ -685,9 +687,20 @@ fn random_history(seed: u64) {
       }
       20 | 21 => rng.pick(&gone).map(|id| Op::RestoreBlock { id }),
       _ if blocks.is_empty() => None,
+      29 => {
+        let id = BlockId(Uuid::from_u128(2000 + step as u128));
+        early.push(id);
+        gone.push(id);
+        Some(Op::DeleteBlock { id })
+      }
       23 if blocks.len() < 4 => {
         let mut second = ink_block(Vec::new());
         second.id = BlockId(Uuid::from_u128(1000 + step as u128));
+        if !early.is_empty() && rng.below(2) == 0 {
+          let content = known.iter().filter(|_| rng.below(4) == 0).cloned().collect();
+          second = ink_block(content);
+          second.id = early.swap_remove(rng.below(early.len()));
+        }
         let pos = "a2".into();
         Some(Op::CreateBlock {
           page,

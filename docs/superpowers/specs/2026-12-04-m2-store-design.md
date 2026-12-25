@@ -259,13 +259,13 @@ Conflict rules, all following from replay order:
   another device deletes at the same time goes with it (reported) and is back with it, and an erase that names a deleted
   block reaches a stroke that was moved out of it.
 - **A deleted block takes no stroke out of another block** (M12-14, 2026-12-25). What `add_strokes`, a revive too, or a
-  whole new content writes to a deleted block for a stroke that was moved out of it holds for the stroke in the block it
-  was moved to, at its place there: written to the deleted one, ink that somebody sees would vanish. One that was erased
-  when it was moved has no place there yet: it goes above `after`, if that is there, else on top. If that block is
-  deleted as well, the stroke is there all the same and comes back with it. A stroke that never left the deleted block
-  is written there and seen once the block is restored. The order of the log decides between a revive and an erase, as
-  everywhere. Strokes for a block that nobody made, or that is no ink, change nothing, and a revive among them lifts no
-  tombstone.
+  whole new content (a create that comes after the delete as well) writes to a deleted block for a stroke that was moved
+  out of it holds for the stroke in the block it was moved to, at its place there: written to the deleted one, ink that
+  somebody sees would vanish. One that was erased when it was moved has no place there yet: it goes above `after`, if
+  that is there, else on top. If that block is deleted as well, the stroke is there all the same and comes back with it.
+  A stroke that never left the deleted block is written there and seen once the block is restored. The order of the log
+  decides between a revive and an erase, as everywhere. Strokes for a block that nobody made, or that is no ink, change
+  nothing, and a revive among them lifts no tombstone.
 - While the log with the move is missing, or only a part of it is there, a stroke can show in both blocks, or in the one
   it left; with that log it is right again.
 - Removed strokes leave a tombstone (2026-12-04): `add_strokes` of a removed id is ignored unless the op carries

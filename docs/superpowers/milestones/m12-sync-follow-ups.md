@@ -349,7 +349,7 @@ Verify: `oxnote-store/tests/checks_apart.rs`, `oxnote-store/tests/replaced.rs` (
 
 ### M12-14 A layer or page that two devices delete and both bring back is there twice
 
-Status: implemented (2026-12-24; found in the random tests of M18-5, older than that). A deleted block keeps its id and
+Status: done (2026-12-25; found in the random tests of M18-5, older than that). A deleted block keeps its id and
 its content out of sight, every operation still reaches it there, and undo shows it again (`restore_block`) instead of
 making a copy. So it is there once, with the strokes, moves and typing of all devices. How often a block was deleted and
 restored (`turn` in the log) decides whether it is there, in any order of the files. Rules: store design, "A deleted
@@ -358,7 +358,9 @@ that names a deleted layer) are gone. What was reported as lost to a delete is n
 back. Folder format 6 (folders of format 5 are refused, test notebooks have to be imported again), snapshot format 18.
 Since the review (2026-12-25): a write to a deleted layer for strokes that were moved out of it, a revive too, reaches
 them where they are, one to a block that is no layer changes nothing; an edit that the delete of its block took is
-listed once; empty trash pages do not stay in memory.
+listed once; empty trash pages do not stay in memory. The same holds for a layer that is only made after its delete (the
+log of the first create came late), and an erase that names a deleted layer is not listed as lost for a stroke that it
+took where that is by now.
 
 Numbers against b3b0097, medians: undo of a layer of 20,000 strokes 56 → 0.2 ms, redo 22 → 0.1 ms, and the undo writes
 0.1 KB to the log instead of all strokes (10 times delete, undo, redo, undo: 349 MB → 5 KB, opening from the logs 2.5 →
