@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use oxnote_core::{PageId, SectionId};
+use oxnote_core::{Asset, AssetId, PageId, SectionId};
 use oxnote_store::*;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -21,6 +21,8 @@ struct Disk {
   files: Rc<RefCell<Files>>,
   read: Rc<Cell<u64>>,
   no_read: Rc<RefCell<Vec<String>>>,
+  /// How often the length of an asset was asked for.
+  asked: Rc<Cell<u32>>,
 }
 
 impl Disk {
@@ -61,6 +63,9 @@ impl Storage for Disk {
     Ok(d)
   }
   fn len(&self, path: &str) -> io::Result<Option<u64>> {
+    self
+      .asked
+      .set(self.asked.get() + u32::from(path.starts_with("assets/")));
     Ok(self.files.borrow().get(path).map(|d| d.0.len() as u64))
   }
   fn stat(&self, path: &str) -> io::Result<Option<FileStat>> {
@@ -211,7 +216,9 @@ fn a_file_that_never_rests_is_compared_now_and_then() {
     assert_eq!(disk.read.get(), 0);
     let job = s.prepare_check();
     jobs += u32::from(job.is_some());
-    job.into_iter().for_each(|j| s.finish_check(j.run()));
+    if let Some(job) = job {
+      s.finish_check(job.run());
+    }
   }
   assert_eq!(jobs, 10);
 }
@@ -269,4 +276,72 @@ fn a_check_that_cannot_read_says_so() {
     look(&mut s);
   }
   assert!(s.has_unread_logs());
+}
+
+/// The status is worked out where the notebook is drawn, and a share can take long for each file: the job asks for the
+/// assets, for one that is there only once.
+#[test]
+fn the_status_asks_a_slow_folder_for_nothing() {
+  let d = disk();
+  let mut s = Store::open(d.clone(), device(1)).unwrap();
+  s.set_checks_apart(true);
+  let add = |s: &mut Store<Disk>, data: &[u8]| {
+    let hash = s.put_asset(data).unwrap();
+    let path = asset_path(&hash);
+    let asset = Asset {
+      id: AssetId::for_hash(&hash),
+      hash,
+      size: data.len() as u64,
+      media_type: "image/png".into(),
+      file_name: None,
+    };
+    s.apply(vec![Op::AddAsset { asset }], 0).unwrap();
+    path
+  };
+  let paths: Vec<_> = (0..20u8).map(|i| add(&mut s, &[i; 9])).collect();
+  drop(s);
+  d.age(1);
+  let (away, short) = (paths[3].clone(), paths[4].clone());
+  let bytes = d.files.borrow_mut().remove(&away).unwrap();
+  d.put(&short, vec![4; 5], 1);
+
+  let mut s = Store::open(d.clone(), device(1)).unwrap();
+  s.set_checks_apart(true);
+  let missing = |s: &Store<Disk>| -> Vec<String> {
+    let before = d.asked.get();
+    let status = s.sync_status();
+    assert_eq!(d.asked.get(), before, "the status asks for no file");
+    status.missing_assets.into_iter().map(|m| m.path).collect()
+  };
+  // whether the list changed
+  let check = |s: &mut Store<Disk>| {
+    s.refresh().unwrap();
+    s.prepare_check().map(|job| s.finish_check(job.run()))
+  };
+  d.asked.set(0);
+  assert_eq!(missing(&s).len(), 0, "not known yet");
+  assert_eq!(check(&mut s), Some(true));
+  let mut both = vec![away.clone(), short.clone()];
+  both.sort();
+  assert_eq!(missing(&s), both);
+  let first = d.asked.get();
+  assert!(first >= 20);
+  // only what is missing is asked for again: itself, and one that is not there also under its cloud name
+  assert_eq!(check(&mut s), Some(false));
+  assert_eq!(d.asked.get() - first, 3);
+  d.files.borrow_mut().insert(away, bytes);
+  assert_eq!(check(&mut s), Some(true));
+  assert_eq!(missing(&s), std::slice::from_ref(&short));
+  d.put(&short, vec![4; 9], 1);
+  assert_eq!(check(&mut s), Some(true));
+  assert_eq!(missing(&s).len(), 0);
+  assert_eq!(check(&mut s), None, "nothing left to ask for");
+  // a new one from elsewhere
+  let mut other = Store::open(d.clone(), device(2)).unwrap();
+  let new = add(&mut other, b"new");
+  d.age(2);
+  d.files.borrow_mut().remove(&new);
+  s.refresh().unwrap();
+  while check(&mut s) == Some(false) {}
+  assert_eq!(missing(&s), [new]);
 }

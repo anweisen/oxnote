@@ -2150,11 +2150,13 @@ impl Viewer {
           let this = this.clone();
           comparing = Some(cx.spawn(async move |cx| {
             let checked = checked.await;
-            let _ = this.update(cx, |this, _| {
+            let _ = this.update(cx, |this, cx| {
               if this.watch == id
                 && let Some(store) = this.doc.as_mut().and_then(|d| d.editor.store_mut())
+                && store.finish_check(checked)
               {
-                store.finish_check(checked);
+                this.update_sync();
+                cx.notify();
               }
             });
           }));

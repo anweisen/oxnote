@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use oxnote_core::{
-  AssetId, AssetSource, BlockContent, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId,
+  Asset, AssetId, AssetSource, BlockContent, BlockId, ContentHash, Notebook, NotebookId, NotebookIndex, Page, PageId,
   StrokeId, TextContent,
 };
 use serde::{Deserialize, Serialize};
@@ -26,7 +26,7 @@ use crate::op::{Envelope, Frontier, MAX_MISSING, Missing, Op, OrderKey, Stamp};
 use crate::prefix::PrefixHash;
 use crate::segment::{device_of, folder_device, original_of, parse_segment, segment_number, segment_path};
 use crate::state::{BlockState, MetaState, PageData, State, next_turn};
-use crate::status::clash_text;
+use crate::status::{AssetLooks, MissingAsset, clash_text, missing_asset};
 use crate::storage::{FileStat, MemoryStorage, Storage};
 use crate::text::{TextBase, TextId, TextRef, random_client};
 
@@ -566,7 +566,8 @@ pub struct Store<S: Storage, C: Storage = MemoryStorage> {
   watched: Option<PageId>,
   before: Option<PageBefore>,
   /// See [`Store::set_checks_apart`].
-  checks_apart: bool,
+  pub(crate) checks_apart: bool,
+  pub(crate) asset_looks: AssetLooks,
   /// This read of the folder takes for granted what was read before: a [`CheckJob`] compares it, or just did.
   only_new: bool,
   /// Written to the own log since the folder was read: a copy that ends in the middle of a line can have it whole there.
@@ -987,6 +988,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       watched: None,
       before: None,
       checks_apart: self.checks_apart,
+      asset_looks: self.asset_looks,
       only_new: self.only_new,
       appended: self.appended,
     }
@@ -1045,6 +1047,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       watched: None,
       before: None,
       checks_apart: false,
+      asset_looks: AssetLooks::default(),
       only_new: false,
       appended: false,
     }
@@ -1057,7 +1060,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
 
   /// For a host that refreshes on a thread that must not wait: [`Store::refresh`] then reads only what is new in a
   /// file that changed. Whether the rest is still what was read before is for [`Store::prepare_check`], which the host
-  /// has to call after each refresh.
+  /// has to call after each refresh, and so is which assets are missing.
   pub fn set_checks_apart(&mut self, apart: bool) {
     self.checks_apart = apart;
   }
@@ -3864,9 +3867,11 @@ mod tests {
 
 /// Compares files with what a store read of them before, for a [`Store::refresh`] that did not
 /// ([`Store::set_checks_apart`]). It reads up to about one full segment, the own log first; the rest is for the next job.
+/// Without such files it looks which assets are missing.
 pub struct CheckJob<S> {
   storage: S,
   files: Vec<Unchecked>,
+  assets: Vec<Asset>,
 }
 
 struct Unchecked {
@@ -3877,7 +3882,10 @@ struct Unchecked {
 }
 
 /// What a [`CheckJob`] found, for [`Store::finish_check`].
-pub struct Checked(Vec<(Unchecked, bool)>);
+pub struct Checked {
+  files: Vec<(Unchecked, bool)>,
+  assets: Vec<(AssetId, Option<MissingAsset>)>,
+}
 
 impl<S: Storage> CheckJob<S> {
   pub fn run(self) -> Checked {
@@ -3902,7 +3910,11 @@ impl<S: Storage> CheckJob<S> {
       }
       out.push((file, same));
     }
-    Checked(out)
+    let assets = self.assets.iter().map(|a| (a.id, missing_asset(&self.storage, a)));
+    Checked {
+      files: out,
+      assets: assets.collect(),
+    }
   }
 }
 
@@ -3920,15 +3932,21 @@ impl<S: Storage + Clone, C: Storage> Store<S, C> {
     });
     let mut files: Vec<Unchecked> = files.collect();
     files.sort_by_key(|f| device_of(&f.path) != Some(self.device));
-    (!files.is_empty()).then(|| CheckJob {
+    let assets = match self.checks_apart && files.is_empty() {
+      true => self.asset_looks.due(&self.state.meta.assets),
+      false => Vec::new(),
+    };
+    (!files.is_empty() || !assets.is_empty()).then(|| CheckJob {
       storage: self.storage.clone(),
       files,
+      assets,
     })
   }
 
   /// The next refresh reads a file again that did not hold what was read of it, and builds everything from the logs.
-  pub fn finish_check(&mut self, checked: Checked) {
-    for (file, same) in checked.0 {
+  /// Returns whether other assets are missing now ([`Store::sync_status`]).
+  pub fn finish_check(&mut self, checked: Checked) -> bool {
+    for (file, same) in checked.files {
       let Some(seg) = self.segments.get_mut(&file.path) else {
         continue;
       };
@@ -3941,6 +3959,7 @@ impl<S: Storage + Clone, C: Storage> Store<S, C> {
         seg.version = file.stat.version;
       }
     }
+    !checked.assets.is_empty() && self.asset_looks.note(checked.assets, &self.state.meta.assets)
   }
 }
 

@@ -412,3 +412,6 @@ Status: open (2026-12-25, review of M12-1 to M12-13 by another provider; none of
   on every page, was 75 us with 2,000 blocks and 0.9 ms with 20,000 blocks and 20 PDFs of 1,000 pages.
 - Done (2026-12-25): operations of a tab that had to be written again under a new id were written twice when that write
   reached the log, failed all the same, and the id changed once more. Every id they were tried under is searched now.
+- Done (2026-12-25): the sync status asked the folder for the length of every asset, on the desktop on the thread that
+  draws and every 2 s while a problem showed. The background job of each look does that now, once for an asset that is
+  there; a missing one is looked for again every 2 s. What is missing shows with the first look, 2 s after opening.

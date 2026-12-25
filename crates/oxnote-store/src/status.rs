@@ -1,10 +1,10 @@
 //! What is missing or was merged in a notebook folder, for the sync panel and `oxnote status`. The display text lives
 //! here so every frontend shows the same words.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 
-use oxnote_core::AssetId;
+use oxnote_core::{Asset, AssetId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -257,8 +257,8 @@ fn device_entry(devices: &mut BTreeMap<Uuid, DeviceStatus>, device: Uuid, this: 
 }
 
 impl<S: Storage, C: Storage> Store<S, C> {
-  /// Per-device progress and everything missing, incomplete or unreadable right now. Cheap: assets are checked by
-  /// length only, never hashed.
+  /// Per-device progress and everything missing, incomplete or unreadable right now. Assets are checked by
+  /// length only, never hashed, and with checks apart ([`Store::set_checks_apart`]) not in here.
   pub fn sync_status(&self) -> SyncStatus {
     let mut devices: BTreeMap<Uuid, DeviceStatus> = BTreeMap::new();
     let this = self.device;
@@ -317,33 +317,90 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
+  /// With checks apart what the last [`crate::CheckJob`] found, else it asks the folder for every asset.
   fn missing_assets(&self) -> Vec<MissingAsset> {
-    let mut out = Vec::new();
-    for asset in self.state.meta.assets.values() {
-      let path = asset_path(&asset.hash);
-      let problem = match self.storage.len(&path) {
-        Ok(Some(have)) if have == asset.size => continue,
-        Ok(Some(have)) => AssetProblem::Incomplete { have, want: asset.size },
-        Ok(None) => self.absent_or_placeholder(&path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => self.absent_or_placeholder(&path),
-        Err(e) => AssetProblem::Unreadable(e.to_string()),
-      };
-      out.push(MissingAsset {
-        asset: asset.id,
-        path,
-        problem,
-      });
-    }
+    let assets = &self.state.meta.assets;
+    let mut out: Vec<MissingAsset> = match self.checks_apart {
+      true => {
+        let missing = self.asset_looks.missing.values();
+        missing.filter(|m| assets.contains_key(&m.asset)).cloned().collect()
+      }
+      false => assets
+        .values()
+        .filter_map(|a| missing_asset(&self.storage, a))
+        .collect(),
+    };
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
   }
+}
 
-  fn absent_or_placeholder(&self, path: &str) -> AssetProblem {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    match self.storage.len(&format!("{dir}/.{name}.icloud")) {
-      Ok(Some(_)) => AssetProblem::Placeholder,
-      _ => AssetProblem::Absent,
+/// What looks in the background found of the assets.
+#[derive(Default)]
+pub(crate) struct AssetLooks {
+  /// The files do not change: these are not looked at again.
+  whole: HashSet<AssetId>,
+  missing: BTreeMap<AssetId, MissingAsset>,
+}
+
+impl AssetLooks {
+  /// The assets to look at now.
+  pub(crate) fn due(&self, assets: &BTreeMap<AssetId, Asset>) -> Vec<Asset> {
+    if self.whole.len() + self.missing.len() == assets.len() {
+      return self.missing.keys().filter_map(|id| assets.get(id)).cloned().collect();
     }
+    let new = assets.values().filter(|a| !self.whole.contains(&a.id));
+    new.cloned().collect()
+  }
+
+  /// Takes in what a look at some of `assets` found; whether that changed what is missing.
+  pub(crate) fn note(
+    &mut self,
+    looked: Vec<(AssetId, Option<MissingAsset>)>,
+    assets: &BTreeMap<AssetId, Asset>,
+  ) -> bool {
+    let mut changed = false;
+    for (id, missing) in looked {
+      changed |= self.missing.get(&id) != missing.as_ref();
+      match missing {
+        Some(m) => {
+          self.missing.insert(id, m);
+        }
+        None => {
+          self.missing.remove(&id);
+          self.whole.insert(id);
+        }
+      }
+    }
+    // a replay can have lost some
+    self.whole.retain(|id| assets.contains_key(id));
+    self.missing.retain(|id, _| assets.contains_key(id));
+    changed
+  }
+}
+
+/// What is wrong with the file of `asset`, by its length.
+pub(crate) fn missing_asset(storage: &impl Storage, asset: &Asset) -> Option<MissingAsset> {
+  let path = asset_path(&asset.hash);
+  let problem = match storage.len(&path) {
+    Ok(Some(have)) if have == asset.size => return None,
+    Ok(Some(have)) => AssetProblem::Incomplete { have, want: asset.size },
+    Ok(None) => absent_or_placeholder(storage, &path),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => absent_or_placeholder(storage, &path),
+    Err(e) => AssetProblem::Unreadable(e.to_string()),
+  };
+  Some(MissingAsset {
+    asset: asset.id,
+    path,
+    problem,
+  })
+}
+
+fn absent_or_placeholder(storage: &impl Storage, path: &str) -> AssetProblem {
+  let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+  match storage.len(&format!("{dir}/.{name}.icloud")) {
+    Ok(Some(_)) => AssetProblem::Placeholder,
+    _ => AssetProblem::Absent,
   }
 }
 
