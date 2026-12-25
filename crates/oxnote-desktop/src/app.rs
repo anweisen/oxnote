@@ -510,9 +510,7 @@ impl Viewer {
     if let Some(pen) = self.host.pen_input() {
       pen.forget_stroke();
     }
-    if self.text_touch.take().is_some() {
-      self.inking = false;
-    }
+    self.cancel_text_touch();
     self.text_selecting = false;
     self.selected = page;
     self.reset_view = true;
@@ -1302,9 +1300,7 @@ impl Viewer {
     // a lift that waits belongs to the old tool
     self.drain_pen(cx);
     self.flush_commands(None, None, cx);
-    if self.text_touch.take().is_some() {
-      self.inking = false;
-    }
+    self.cancel_text_touch();
     self.text_selecting = false;
     self.tool = tool;
     match tool {
@@ -1708,12 +1704,28 @@ impl Viewer {
     }
   }
 
-  fn apply_text_touch(&mut self, effect: TextTouchEffect, cx: &mut Context<Self>) {
+  fn cancel_text_touch(&mut self) {
+    if self.text_touch.take().is_some() {
+      self.inking = false;
+    }
+  }
+
+  fn ignore_pending_text_touch(&mut self) {
+    if matches!(self.text_touch, Some(TextTouch::Pending { .. })) {
+      self.text_touch = Some(TextTouch::Ignored);
+      self.inking = false;
+    }
+  }
+
+  fn apply_text_touch(&mut self, effect: TextTouchEffect, down: bool, cx: &mut Context<Self>) {
     if matches!(effect, TextTouchEffect::None) {
       return;
     }
     if self.refuse_paused(cx) {
-      self.text_touch = None;
+      self.inking = false;
+      if down {
+        self.text_touch = Some(TextTouch::Ignored);
+      }
       return;
     }
     match effect {
@@ -1809,7 +1821,7 @@ impl Viewer {
           }
           self.inking = true;
           self.host.hover().point(None);
-          self.text_touch = Some(TextTouch::down(sample, &self.view));
+          self.text_touch = Some(TextTouch::down(sample));
           return;
         }
         // refused: the rest of this gesture finds no gesture in the editor and does nothing
@@ -1824,7 +1836,7 @@ impl Viewer {
       PenEvent::Move(samples) => {
         if let Some(touch) = &mut self.text_touch {
           let effect = touch.moved(&samples, &self.view);
-          self.apply_text_touch(effect, cx);
+          self.apply_text_touch(effect, true, cx);
           return;
         }
         trace::input("draw");
@@ -1835,7 +1847,7 @@ impl Viewer {
         self.inking = false;
         if let Some(touch) = self.text_touch.take() {
           let effect = touch.up();
-          self.apply_text_touch(effect, cx);
+          self.apply_text_touch(effect, false, cx);
           return;
         }
         self.edit(cx, |ed| ed.pointer_up());
@@ -1844,7 +1856,7 @@ impl Viewer {
         self.inking = false;
         if let Some(touch) = self.text_touch.take() {
           let effect = touch.up();
-          self.apply_text_touch(effect, cx);
+          self.apply_text_touch(effect, false, cx);
           return;
         }
         self.edit(cx, |ed| ed.pointer_up_at(t_ms));
@@ -1986,7 +1998,10 @@ impl Viewer {
       ("end", _) => self.queue_command(|q| q.push_text_move(Motion::End, shift, repeat), cx),
       ("up", false) => self.queue_command(|q| q.push_text_vertical(false, shift, repeat), cx),
       ("down", false) => self.queue_command(|q| q.push_text_vertical(true, shift, repeat), cx),
-      ("escape", _) => self.queue_command(|q| q.push_text_blur(), cx),
+      ("escape", _) => {
+        self.ignore_pending_text_touch();
+        self.queue_command(|q| q.push_text_blur(), cx);
+      }
       ("b", true) => {
         if !repeat {
           self.queue_command(|q| q.push_text_toggle_bold(), cx);
@@ -2509,9 +2524,7 @@ impl Viewer {
   fn close_doc(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
     // input still queued and a stroke in progress belong to the page they were made on
     self.drain_pen(cx);
-    if self.text_touch.take().is_some() {
-      self.inking = false;
-    }
+    self.cancel_text_touch();
     self.text_selecting = false;
     self.pointer_up(cx);
     self.flush_commands(None, None, cx);
@@ -2555,9 +2568,7 @@ impl Viewer {
   /// prepared, rendered or decoded for it is dropped.
   fn clear_canvas(&mut self) {
     self.blank = true;
-    if self.text_touch.take().is_some() {
-      self.inking = false;
-    }
+    self.cancel_text_touch();
     self.text_selecting = false;
     if let Some(pen) = self.host.pen_input() {
       pen.forget_stroke();
@@ -3183,6 +3194,7 @@ impl Render for Viewer {
           return;
         }
         match (k.key.as_str(), ctrl) {
+          ("escape", false) => this.ignore_pending_text_touch(),
           (",", true) if !repeat => this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx),
           ("tab", false) if !this.editing_text() => {
             if k.modifiers.shift {
@@ -3615,6 +3627,13 @@ pub fn run(mut opts: Options) {
               let active = window.is_window_active() || this.automation.is_some();
               if !window.is_window_active() {
                 this.commands.cancel_all_repeats();
+              }
+              if !active {
+                if let Some(id) = this.mouse.take() {
+                  this.with_router(|r| r.up(id));
+                }
+                this.cancel_text_touch();
+                this.text_selecting = false;
               }
               this.host.hover().set_active(active);
               trace::active(window.is_window_active());

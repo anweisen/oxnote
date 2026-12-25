@@ -122,7 +122,6 @@ pub enum TouchPhase {
   Move,
   Up,
   Cancel,
-  Leave,
 }
 
 /// What the host window does after [`PenInput::route_touch`].
@@ -148,7 +147,6 @@ const TEXT_DRAG_PX: f32 = 6.0;
 pub enum TextTouch {
   Pending {
     start: Point,
-    start_px: (f32, f32),
     last: Point,
     since_ms: u32,
     far: bool,
@@ -156,6 +154,8 @@ pub enum TextTouch {
   },
   /// Committed past the two-finger window: the anchor is placed and moves extend the selection live.
   Dragging,
+  /// Refused (edits paused) or cancelled (`Escape`): swallows remaining moves until lift or cancel.
+  Ignored,
 }
 
 /// Editor action produced by [`TextTouch`].
@@ -174,12 +174,10 @@ pub enum TextTouchEffect {
 }
 
 impl TextTouch {
-  pub fn down(sample: Sample, view: &View) -> Self {
+  pub fn down(sample: Sample) -> Self {
     let start = Point::new(sample.x, sample.y);
-    let px = view.to_px(start);
     TextTouch::Pending {
       start,
-      start_px: (px.x, px.y),
       last: start,
       since_ms: sample.t_ms,
       far: false,
@@ -192,17 +190,16 @@ impl TextTouch {
     match self {
       TextTouch::Pending {
         start,
-        start_px,
         last,
         since_ms,
         far,
         dragged,
       } => {
+        let k = view.px_per_pt();
         let mut last_ms = *since_ms;
         for s in samples.iter().filter(|s| !s.predicted) {
           let p = Point::new(s.x, s.y);
-          let px = view.to_px(p);
-          let d = (px.x - start_px.0).hypot(px.y - start_px.1);
+          let d = ((p.x - start.x) * k).hypot((p.y - start.y) * k);
           *far |= d > TWO_FINGERS_PX;
           *dragged |= d > TEXT_DRAG_PX;
           *last = p;
@@ -227,6 +224,7 @@ impl TextTouch {
         }
         latest.map_or(TextTouchEffect::None, TextTouchEffect::Extend)
       }
+      TextTouch::Ignored => TextTouchEffect::None,
     }
   }
 
@@ -241,7 +239,7 @@ impl TextTouch {
           TextTouchEffect::Tap(start)
         }
       }
-      TextTouch::Dragging => TextTouchEffect::None,
+      TextTouch::Dragging | TextTouch::Ignored => TextTouchEffect::None,
     }
   }
 }
@@ -262,8 +260,8 @@ pub struct PenInput {
   lasso: Cell<Lasso>,
   /// Pen input goes to the editor (any tool but text, also the hand); otherwise it acts as a mouse.
   routed: Cell<bool>,
-  /// Touch input stays in the router and goes to the editor (false only while Space is held for mouse drag-pan).
-  touch_routed: Cell<bool>,
+  /// Touch input promotes to Windows mouse messages (only while Space is held for mouse drag-pan).
+  touch_promoted: Cell<bool>,
   /// Style of the current ink tool, to draw the stroke in progress without waiting for GPUI.
   style: Cell<Option<InkStyle>>,
   wet: RefCell<Option<Wet>>,
@@ -378,15 +376,32 @@ impl PenInput {
 
   /// Whether touch input goes through [`PenEvent`] instead of Windows mouse promotion.
   pub fn set_touch_routed(&self, routed: bool) {
-    self.touch_routed.set(routed);
+    self.touch_promoted.set(!routed);
   }
 
   pub fn touch_routed(&self) -> bool {
-    self.touch_routed.get()
+    !self.touch_promoted.get()
   }
 
   pub fn has_wet(&self) -> bool {
     self.wet.borrow().is_some()
+  }
+
+  /// Cleans up a pointer whose capture was stolen (`WM_POINTERCAPTURECHANGED` or missed lift on leave) without
+  /// needing `GetPointerInfo`: forgets promoted state, removes `id` from [`InputRouter`], and cancels any in-flight
+  /// gesture on `id`. Returns true when `id` was tracked by oxnote rather than promoted to Windows.
+  #[cfg_attr(not(windows), allow(dead_code, reason = "called by the Windows host"))]
+  pub fn capture_lost(&self, id: u32, inking: &Cell<Option<u32>>) -> bool {
+    if self.promoted(id, true) {
+      return false;
+    }
+    let route = self.router.borrow_mut().up(id);
+    if inking.get() == Some(id) {
+      inking.set(None);
+      self.push(PenEvent::Cancel);
+      return true;
+    }
+    route != Route::Ignore
   }
 
   /// Routes one touch pointer message through [`InputRouter`], handling promoted pointers, palm/two-finger
@@ -401,10 +416,6 @@ impl PenInput {
     contact_mm: Option<f32>,
     inking: &Cell<Option<u32>>,
   ) -> TouchAction {
-    if phase == TouchPhase::Leave {
-      self.promoted(id, true);
-      return TouchAction::Promote;
-    }
     if phase != TouchPhase::Down && self.promoted(id, matches!(phase, TouchPhase::Up | TouchPhase::Cancel)) {
       return TouchAction::Promote;
     }
@@ -427,7 +438,6 @@ impl PenInput {
         router.moved(id, at_px)
       }
       TouchPhase::Up | TouchPhase::Cancel => self.router.borrow_mut().up(id),
-      TouchPhase::Leave => unreachable!(),
     };
     let palm = self.router.borrow_mut().take_palm();
     for e in palm_events(palm, inking.get().is_some(), false) {
@@ -1605,6 +1615,11 @@ mod tests {
   }
 
   #[test]
+  fn pen_input_default_routes_touch() {
+    assert!(PenInput::default().touch_routed());
+  }
+
+  #[test]
   fn text_tool_two_fingers_pan_and_zoom_with_touch_draw() {
     let pen = PenInput::default();
     pen.set_touch(TouchMode::Draw, true);
@@ -1634,7 +1649,6 @@ mod tests {
             inking.set(None);
             pen.push(PenEvent::Cancel);
           }
-          TouchPhase::Leave => {}
         }
       }
       action
@@ -1699,7 +1713,7 @@ mod tests {
     for e in events {
       let effect = match e {
         PenEvent::Down(PointerKind::Touch, s) => {
-          tt = Some(TextTouch::down(s, &view));
+          tt = Some(TextTouch::down(s));
           TextTouchEffect::None
         }
         PenEvent::Move(samples) => tt.as_mut().map_or(TextTouchEffect::None, |t| t.moved(&samples, &view)),
@@ -1751,7 +1765,7 @@ mod tests {
     for e in events {
       let effect = match e {
         PenEvent::Down(PointerKind::Touch, s) => {
-          tt = Some(TextTouch::down(s, &view));
+          tt = Some(TextTouch::down(s));
           TextTouchEffect::None
         }
         PenEvent::Move(samples) => tt.as_mut().map_or(TextTouchEffect::None, |t| t.moved(&samples, &view)),
@@ -1775,7 +1789,7 @@ mod tests {
       for e in events {
         let effect = match e {
           PenEvent::Down(PointerKind::Touch, s) => {
-            tt = Some(TextTouch::down(s, &view));
+            tt = Some(TextTouch::down(s));
             TextTouchEffect::None
           }
           PenEvent::Move(samples) => tt.as_mut().map_or(TextTouchEffect::None, |t| t.moved(&samples, &view)),
@@ -1832,14 +1846,14 @@ mod tests {
     );
 
     // 4. Single-finger tap (with small jitter) -> Tap; fast single-finger drag (< 300 ms) -> Select on lift
-    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 6000), &view);
+    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 6000));
     assert_eq!(
       tt.moved(&[Sample::new(102.0, 101.0, 6020)], &view),
       TextTouchEffect::None
     );
     assert_eq!(tt.up(), TextTouchEffect::Tap(Point::new(100.0, 100.0)));
 
-    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 7000), &view);
+    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 7000));
     assert_eq!(
       tt.moved(&[Sample::new(140.0, 100.0, 7100)], &view),
       TextTouchEffect::None
@@ -1897,5 +1911,107 @@ mod tests {
       feed(1, TouchPhase::Up, (210.0, 200.0), 9550.0, None),
       TouchAction::Promote
     );
+  }
+
+  #[test]
+  fn capture_lost_and_cancel_unwedge_router_inking_and_text_touch() {
+    let pen = PenInput::default();
+    pen.set_touch(TouchMode::Draw, true);
+    pen.set_tool(false, true, None);
+    let view = View::new((800, 600), 1.0);
+    pen.set_view(view);
+    let inking = Cell::new(None);
+
+    // Capture loss during single-finger Text touch clears router, inking, and emits Cancel
+    assert_eq!(
+      pen.route_touch(10, TouchPhase::Down, (100.0, 100.0), 1000.0, None, &inking),
+      TouchAction::Pointer
+    );
+    inking.set(Some(10));
+    pen.push(PenEvent::Down(PointerKind::Touch, Sample::new(75.0, 75.0, 1000)));
+    pen.drain();
+    assert!(pen.capture_lost(10, &inking));
+    assert_eq!(inking.get(), None);
+    assert!(!pen.router.borrow().pressed(), "router unwedged");
+    assert_eq!(pen.drain(), vec![PenEvent::Cancel]);
+    // Subsequent touch works normally
+    assert_eq!(
+      pen.route_touch(11, TouchPhase::Down, (120.0, 120.0), 1200.0, None, &inking),
+      TouchAction::Pointer
+    );
+    inking.set(Some(11));
+    // TouchPhase::Cancel also clears router and lets host emit Cancel
+    assert_eq!(
+      pen.route_touch(11, TouchPhase::Cancel, (120.0, 120.0), 1250.0, None, &inking),
+      TouchAction::Pointer
+    );
+    inking.set(None);
+    pen.push(PenEvent::Cancel);
+    assert!(!pen.router.borrow().pressed());
+    assert_eq!(pen.drain(), vec![PenEvent::Cancel]);
+
+    // Capture loss during wet ink stroke clears wet ink as well
+    pen.set_tool(true, true, Some(InkStyle::pen()));
+    assert_eq!(
+      pen.route_touch(12, TouchPhase::Down, (100.0, 100.0), 2000.0, None, &inking),
+      TouchAction::Pointer
+    );
+    inking.set(Some(12));
+    pen.push(PenEvent::Down(PointerKind::Touch, Sample::new(75.0, 75.0, 2000)));
+    assert!(pen.has_wet());
+    assert!(pen.capture_lost(12, &inking));
+    assert_eq!(inking.get(), None);
+    assert!(!pen.has_wet(), "wet ink cleared on capture loss");
+    assert!(!pen.router.borrow().pressed());
+    pen.drain();
+
+    // Capture loss during one-finger pan removes finger without emitting Release (no fling)
+    pen.set_touch(TouchMode::Pan, true);
+    assert_eq!(
+      pen.route_touch(13, TouchPhase::Down, (100.0, 100.0), 3000.0, None, &inking),
+      TouchAction::Handled
+    );
+    assert_eq!(
+      pen.route_touch(13, TouchPhase::Move, (140.0, 100.0), 3020.0, None, &inking),
+      TouchAction::Moved
+    );
+    pen.drain();
+    assert!(pen.capture_lost(13, &inking));
+    assert!(!pen.router.borrow().pressed());
+    assert!(pen.drain().is_empty(), "capture loss never flings");
+
+    // Capture loss for a promoted pointer forgets it and returns false so Windows cleans up mouse state
+    pen.set_touch(TouchMode::Draw, true);
+    pen.set_touch_routed(false);
+    assert_eq!(
+      pen.route_touch(14, TouchPhase::Down, (100.0, 100.0), 4000.0, None, &inking),
+      TouchAction::Promote
+    );
+    assert!(!pen.capture_lost(14, &inking));
+    assert!(!pen.promoted(14, false));
+
+    // Duplicate capture_lost / leave after lift is a harmless no-op
+    assert!(!pen.capture_lost(14, &inking));
+    assert!(pen.drain().is_empty());
+  }
+
+  #[test]
+  fn text_touch_ignored_swallows_events_and_view_origin_shift_keeps_tap() {
+    let mut view = View::new((800, 600), 1.0);
+    let mut tt = TextTouch::Ignored;
+    assert_eq!(
+      tt.moved(&[Sample::new(200.0, 100.0, 5000)], &view),
+      TextTouchEffect::None
+    );
+    assert_eq!(tt.up(), TextTouchEffect::None);
+
+    // Shifting view.origin mid-Pending must not make a stationary finger look like a drag
+    let mut tt = TextTouch::down(Sample::new(100.0, 100.0, 1000));
+    view.origin = Point::new(50.0, 50.0);
+    assert_eq!(
+      tt.moved(&[Sample::new(101.0, 100.0, 1500)], &view),
+      TextTouchEffect::None
+    );
+    assert_eq!(tt.up(), TextTouchEffect::Tap(Point::new(100.0, 100.0)));
   }
 }

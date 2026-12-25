@@ -2913,6 +2913,84 @@ fn two_fingers_pan_and_zoom_with_the_text_tool() {
   assert!(new_box["text_caret"].is_object());
   assert_ne!(new_box["text_caret"]["block"], old_block);
 
+  // Escape during a pending single-finger touch cancels it so lifting does not reopen a text box
+  let esc_pt = to_px(&new_box, 520.0, 460.0);
+  c.ok(touch("down", 0, esc_pt, 8000.0));
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(touch("up", 0, esc_pt, 8050.0));
+  assert_eq!(
+    state(&mut c)["text_caret"],
+    Value::Null,
+    "lifting after Escape must not reopen a text box"
+  );
+
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn text_tool_touch_on_paused_notebook_pans_and_refuses_cleanly() {
+  let dir = TempDir::new("text-paused");
+  let notebook = fixture_notebook(&dir);
+  let config = match cfg!(target_os = "macos") {
+    true => dir.join("home/Library/Application Support"),
+    false => dir.join("config"),
+  };
+  let device = Uuid::new_v4().to_string();
+  std::fs::create_dir_all(config.join("oxnote")).unwrap();
+  std::fs::write(config.join("oxnote").join("device-id"), &device).unwrap();
+  let own = notebook.join("log").join(device);
+  std::fs::create_dir_all(&own).unwrap();
+  std::fs::write(own.join(".00000000.jsonl.icloud"), "").unwrap();
+
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_PEN_INPUT", "1")]);
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let touch = |phase: &str, finger: u8, p: (f32, f32), t: f64| {
+    json!({"cmd": "pointer", "kind": "touch", "phase": phase, "px": true, "finger": finger,
+      "samples": [{"x": p.0, "y": p.1, "t_ms": t}]})
+  };
+
+  // two-finger pinch works on a paused notebook without refusing edits or opening the sync panel
+  let zoom0 = zoom(&state(&mut c));
+  c.ok(touch("down", 0, (400.0, 300.0), 1000.0));
+  let second = c.ok(touch("down", 1, (500.0, 300.0), 1050.0));
+  assert_eq!(second["route"], "gesture");
+  c.ok(touch("move", 0, (350.0, 300.0), 1080.0));
+  c.ok(touch("move", 1, (550.0, 300.0), 1080.0));
+  assert!(zoom(&state(&mut c)) > zoom0 * 1.5);
+  c.ok(touch("up", 0, (350.0, 300.0), 1100.0));
+  c.ok(touch("up", 1, (550.0, 300.0), 1100.0));
+  let idle = c.ok(json!({"cmd": "wait_idle"}));
+  let status_after_pinch = idle["status"].as_str().unwrap();
+  assert!(
+    !status_after_pinch.contains("paused") && !status_after_pinch.contains("unreadable"),
+    "pinch must not refuse edits: {status_after_pinch}"
+  );
+
+  // single-finger drag past 16 px and 300 ms is refused once: inking clears and later moves do not redraw
+  c.ok(touch("down", 0, (400.0, 300.0), 3000.0));
+  let committed = c.ok(touch("move", 0, (460.0, 300.0), 3400.0));
+  assert_eq!(
+    committed["inking"], false,
+    "refused drag must clear inking: {committed}"
+  );
+  c.ok(json!({"cmd": "wait_idle"}));
+  let before_extra = c.ok(json!({"cmd": "stats", "reset": true}));
+  let extra1 = c.ok(touch("move", 0, (480.0, 300.0), 3450.0));
+  let extra2 = c.ok(touch("move", 0, (500.0, 300.0), 3500.0));
+  assert_eq!(extra1["inking"], false);
+  assert_eq!(extra2["inking"], false);
+  c.ok(touch("up", 0, (500.0, 300.0), 3550.0));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let after_extra = c.ok(json!({"cmd": "stats"}));
+  assert_eq!(
+    after_extra["frame_ms"]["n"], 0,
+    "swallowed moves after refusal must not trigger redraws: before={before_extra} after={after_extra}"
+  );
+  assert_eq!(state(&mut c)["text_caret"], Value::Null);
+
   stop(app, c);
 }
 

@@ -200,6 +200,16 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
       WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERLEAVE if pointer(&shared, hwnd, msg, wparam) => {
         return LRESULT(0);
       }
+      WM_POINTERCAPTURECHANGED => {
+        let id = (wparam.0 & 0xffff) as u32;
+        if shared.pen_id.get() == Some(id) {
+          shared.pen_contact.set(None);
+        }
+        if shared.pen.capture_lost(id, &shared.inking) {
+          show_hover(&shared, hwnd);
+          return LRESULT(0);
+        }
+      }
       WM_INPUT => {
         if let Some(erase) = pen_switch::erases(lparam) {
           shared.pen.set_switches(Some(erase));
@@ -490,9 +500,12 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
 /// A finger: pans and zooms, or draws like the pen, or acts as the mouse (returns false), as the router says.
 fn touch(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let pen = &shared.pen;
+  if msg == WM_POINTERLEAVE {
+    pen.capture_lost(id, &shared.inking);
+    return false;
+  }
   let mut info = POINTER_INFO::default();
-  if msg == WM_POINTERLEAVE || unsafe { GetPointerInfo(id, &mut info) }.is_err() {
-    pen.promoted(id, msg == WM_POINTERLEAVE);
+  if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
     return false;
   }
   let flags = info.pointerFlags;
