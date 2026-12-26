@@ -7,7 +7,9 @@ Plan: none.
 
 ### M13-1 OneNote feature parity table
 
-Status: open.
+Status: done (2026-12-26). The [coverage table](../../onenote-parity.md) maps import behaviour to fixture tests,
+probe snapshots and gaps. [Real-file observations](../../research/onenote-format.md#real-files-and-the-specification)
+cover PDF page numbers, display dimensions and missing properties.
 
 Expected: `docs/onenote-parity.md`, one row per OneNote content and page feature (ink kinds, highlighter, page
 backgrounds, tags, tables, equations, audio, attachments, printouts, links, protected sections, ...) with status

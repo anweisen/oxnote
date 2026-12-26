@@ -127,7 +127,7 @@ Source: [packages/onenote-converter](https://github.com/laurent22/joplin/tree/de
   2. an `Outline` containing an `EmbeddedFile` `"test4.pdf"` whose data starts with `%PDF-1.7` (`25504446...`), with a PNG icon.
 - So, for a one-page PDF: one rasterised PNG image node carrying the page number and OCR text, plus the original PDF as an embedded file.
 - **UNVERIFIED:**
-  - "one image per page" for multi-page PDFs (the sample has one page);
+  - how other producers encode multi-page PDFs (see [the eight-page check](#real-files-and-the-specification));
   - whether the attachment is optional (the user can choose a printout without the file, but that was not confirmed here);
   - why `DisplayedPageNumber` is 1 when the spec says it is zero-based (it could be 1-based in practice, or the PDF's page 2; one sample cannot tell);
   - XPS or other printout sources.
@@ -170,11 +170,31 @@ The evidence is Joplin's `Printout.one`, dumped raw with `inspect --onestore` an
 - **Sniff per file, not per notebook.** Read `guidFileFormat` at offset 48. Mixed notebooks exist (FSSHTTPB sections next to a revision-store `.onetoc2`).
 - **Risks:**
   - `<file>` attachments in `*_onefiles/*.onebin` are unsupported upstream and have no fixture. We would need our own resolver (the format is documented) and a real sample.
-  - Printouts: treat an image with `image_filename` and `displayed_page_number` next to an embedded PDF as a printout heuristically. The spec has no flag, so this is a guess. Get multi-page samples.
+  - Printouts: match image names to embedded PDFs heuristically. The spec has no printout flag.
   - Encrypted sections and the open parser bug #39 (copied outlines).
   - OneNote for the web, Mac, and Windows 10 export packaging is unverified. We need real exports from each.
   - Patent cover: MS-ONE and MS-ONESTORE are under the OSP, but MS-FSSHTTPB, which the 2.8 packaging depends on, is not on the OSP list. Get a legal check before shipping.
 - **Export back to OneNote (if ever wanted):** no Rust option is usable. Notecraft's writer has no license and has never been opened in OneNote. OfficeIMO (MIT, .NET) is the only open writer that claims OneNote round-trips, and it would be the reference to study or validate against. Expect real OneNote testing on Windows to be mandatory.
+
+## Real files and the specification
+
+These observations explain the [import coverage](../onenote-parity.md). They describe specific files and OneNote
+behaviour. They do not establish new requirements for other producers.
+
+- **PDF page numbers.** MS-ONE 2.3.95 describes a zero-based index into a multi-page image. In `Printout.one`,
+  the image is a single PNG and its `DisplayedPageNumber` is 1 for the only page of the attached PDF. The
+  [importer](../../crates/oxnote-import-one/src/printout.rs) prefers the one-based suffix in `test4_1.pdf`,
+  falling back to the stored number as-is and then zero. The [fixture tests](../../crates/oxnote-import-one/tests/fixtures.rs)
+  check index 0 in `printout_becomes_pdf_document` and eight image blocks mapped to indices 0 through 7 in
+  `multi_page_printout` (optional large desktop sample). This leaves unsuffixed names less certain.
+- **Display dimensions.** The stored layout box alone underestimates a printout's displayed width and height
+  by 1.44 pt each in OneNote's page XML. The [M15 measurements](../superpowers/milestones/m15-ink-fidelity.md#m15-4-images-not-matched-by-position-against-onenote)
+  include resized printouts. Ordinary pictures keep their layout dimensions. See `image_sizes_match_onenote_oracle`.
+- **Missing properties.** In `ink.one`, a text run refers to a missing style and an ink stroke lacks ink bias.
+  The parser defaults the bias to `Both` and reports both issues in the
+  [probe snapshot](../../crates/oxnote-cli/tests/snapshots/probe_snapshots__joplin_ink.snap).
+  By contrast, the [OfficeIMO cases](../../tools/onenote-harness/known-failures.json) lack an original author
+  on outline elements. The parser rejects these sections even when OneNote can read them.
 
 ## What was run
 
