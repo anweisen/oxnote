@@ -26,7 +26,7 @@ fn decode(bytes: &[u8], size: u32) -> tiny_skia::Pixmap {
 }
 
 fn draw(svg: &str, size: u32) -> tiny_skia::Pixmap {
-  let tree = usvg::Tree::from_str(svg, &Default::default()).unwrap();
+  let tree = usvg::Tree::from_str(svg, &Default::default(), &Default::default()).unwrap();
   let mut image = tiny_skia::Pixmap::new(size, size).unwrap();
   let scale = size as f32 / 1024.;
   resvg::render(
@@ -100,7 +100,7 @@ fn favicons_share_geometry_and_stroke_every_part_in_its_own_paint() {
   let mut geometry = Vec::new();
   for svg in FAVICONS {
     assert!(!svg.contains('$'));
-    let tree = usvg::Tree::from_str(svg, &Default::default()).unwrap();
+    let tree = usvg::Tree::from_str(svg, &Default::default(), &Default::default()).unwrap();
     let mut paths = Vec::new();
     collect(tree.root(), &mut paths);
     assert_eq!(paths.len(), 5, "no tile behind the mark");
