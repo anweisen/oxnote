@@ -1821,8 +1821,12 @@ server.listen(0, async () => {
     check(got.length === 2 && got[0][1] === "touch", `"Touch: draw" lets a finger draw: ${JSON.stringify(got)}`);
     check((await stored()).touch === "draw", "the toggle is remembered");
     // M10-22: a second finger turns what the first one began into pan and zoom, a later one leaves the stroke alone
-    await touch.waitForTimeout(200);
-    const beforeTwo = await shot();
+    const fittedShot = async () => {
+      await touch.click("#fit");
+      await touch.waitForFunction(() => window.oxnote.quiet());
+      return shot();
+    };
+    const beforeTwo = await fittedShot();
     const zoom2 = await touch.evaluate(() => window.oxnote.viewer().zoom());
     const t2 = Date.now() / 1000;
     await fingers("touchStart", [[tx - 60, ty]], t2);
@@ -1838,8 +1842,8 @@ server.listen(0, async () => {
     got = await taken();
     check(Math.abs(zoom3 / zoom2 - 2) < 0.05, `"Touch: draw": two fingers zoom (${zoom2} -> ${zoom3})`);
     check(!got.some((c) => c[0] === "pointer_up"), `the first finger's stroke is not stored: ${JSON.stringify(got)}`);
-    // the zoom comes back rounded, which moves edge pixels by a shade
-    const leftOver = await changedPixels(touch, beforeTwo, await shot());
+    // Fit both views before comparing pixels: reversing a pinch can leave a rounded viewport.
+    const leftOver = await changedPixels(touch, beforeTwo, await fittedShot());
     check(leftOver === 0, `and leaves nothing on the page (${leftOver} pixels)`);
     await fingers("touchStart", [[tx - 100, ty - 60]], t2 + 1);
     await fingers("touchMove", [[tx - 60, ty - 60]], t2 + 1.4);
