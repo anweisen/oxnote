@@ -7145,8 +7145,7 @@ dependencies = [
 [[package]]
 name = "zbus"
 version = "5.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+source = "git+https://github.com/anweisen/zbus?rev=87275be0c91cdc1ed0e2082fb90287d5cd13a4da#87275be0c91cdc1ed0e2082fb90287d5cd13a4da"
 dependencies = [
  "async-broadcast",
  "async-executor",
