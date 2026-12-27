@@ -47,4 +47,5 @@ allow-git = [
   # onenote_parser: our upstream PR commit, or the oxnote-pin merge of several, on the fork while they are open
   # (AGENTS.md, importer decision)
   "https://github.com/anweisen/onenote.rs",
+  "https://github.com/anweisen/zbus",
 ]

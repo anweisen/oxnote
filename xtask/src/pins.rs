@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 type Version = (u64, u64, u64);
+const ZBUS_BACKPORT: &str = "87275be0c91cdc1ed0e2082fb90287d5cd13a4da";
 
 /// `[workspace.metadata.git-pins]` in the root `Cargo.toml`.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -58,6 +59,16 @@ pub fn from_git(metadata: &Value) -> BTreeSet<(String, String)> {
     .filter(|p| is_git(&p["source"]))
     .filter_map(|p| Some((p["name"].as_str()?.to_string(), p["version"].as_str()?.to_string())))
     .collect()
+}
+
+fn has_zbus_backport(metadata: &[Value]) -> bool {
+  let patched = format!("git+https://github.com/anweisen/zbus?rev={ZBUS_BACKPORT}#{ZBUS_BACKPORT}");
+  let mut sources = metadata
+    .iter()
+    .flat_map(packages)
+    .filter(|p| p["name"] == "zbus" && p["version"] == "5.19.0")
+    .map(|p| &p["source"]);
+  sources.next().is_some_and(|source| *source == patched) && sources.all(|source| *source == patched)
 }
 
 /// Direct pins without a valid `reviewed` entry and entries without a pin.
@@ -134,6 +145,7 @@ pub fn advisory_problems(
   packages: &BTreeSet<(String, String)>,
   answer: &Value,
   ignored: &BTreeSet<String>,
+  zbus_backport: bool,
 ) -> Result<Vec<String>, String> {
   let results = answer["results"].as_array().ok_or("OSV answered without results")?;
   if results.len() != packages.len() {
@@ -143,7 +155,8 @@ pub fn advisory_problems(
   for ((name, version), result) in packages.iter().zip(results) {
     for vuln in result["vulns"].as_array().into_iter().flatten() {
       let id = vuln["id"].as_str().ok_or("OSV listed an advisory without an id")?;
-      if !ignored.contains(id) {
+      let backported = zbus_backport && name == "zbus" && version == "5.19.0" && id == "RUSTSEC-2026-0724";
+      if !backported && !ignored.contains(id) {
         problems.push(format!("{name} {version}: {id} (https://osv.dev/vulnerability/{id})"));
       }
     }
@@ -203,7 +216,12 @@ pub fn run(metadata: &[Value]) -> Result<Vec<String>, String> {
       Some(&osv_query(&packages).to_string()),
     )?;
     let answer = serde_json::from_str(&answer).map_err(|e| format!("OSV answered invalid JSON: {e}"))?;
-    problems.extend(advisory_problems(&packages, &answer, &config.ignored_advisories)?);
+    problems.extend(advisory_problems(
+      &packages,
+      &answer,
+      &config.ignored_advisories,
+      has_zbus_backport(metadata),
+    )?);
   }
   Ok(problems)
 }
@@ -280,11 +298,30 @@ mod tests {
     let answer = json!({"results": [{}, {"vulns": [{"id": "GHSA-x"}, {"id": "RUSTSEC-1"}]}]});
     let ignored = config(&sample()).ignored_advisories;
     assert_eq!(
-      advisory_problems(&packages, &answer, &ignored).unwrap(),
+      advisory_problems(&packages, &answer, &ignored, false).unwrap(),
       ["helper 1.0.0: RUSTSEC-1 (https://osv.dev/vulnerability/RUSTSEC-1)"]
     );
-    assert!(advisory_problems(&packages, &json!({"results": [{}]}), &ignored).is_err());
-    assert!(advisory_problems(&packages, &json!({}), &ignored).is_err());
+    assert!(advisory_problems(&packages, &json!({"results": [{}]}), &ignored, false).is_err());
+    assert!(advisory_problems(&packages, &json!({}), &ignored, false).is_err());
+  }
+
+  #[test]
+  fn zbus_advisory_requires_the_exact_backport_source() {
+    let source = format!("git+https://github.com/anweisen/zbus?rev={ZBUS_BACKPORT}#{ZBUS_BACKPORT}");
+    let patched = json!({"packages": [{"name": "zbus", "version": "5.19.0", "source": source}]});
+    let unpatched = json!({"packages": [{
+      "name": "zbus", "version": "5.19.0", "source": "registry+https://github.com/rust-lang/crates.io-index"
+    }]});
+    let packages = from_git(&patched);
+    let answer = json!({"results": [{"vulns": [{"id": "RUSTSEC-2026-0724"}, {"id": "RUSTSEC-new"}]}]});
+    let run = |metadata: &[Value]| {
+      advisory_problems(&packages, &answer, &BTreeSet::new(), has_zbus_backport(metadata)).unwrap()
+    };
+    assert_eq!(
+      run(std::slice::from_ref(&patched)),
+      ["zbus 5.19.0: RUSTSEC-new (https://osv.dev/vulnerability/RUSTSEC-new)"]
+    );
+    assert!(run(&[patched, unpatched])[0].contains("RUSTSEC-2026-0724"));
   }
 
   #[test]
