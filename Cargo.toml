@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "tools/icons", "xtask"]
-exclude = ["spikes"]
+exclude = ["spikes", "vendor/zbus"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +9,10 @@ edition = "2024"
 rust-version = "1.95"
 publish = false
 license = "MIT OR Apache-2.0"
+
+[patch.crates-io]
+# RUSTSEC-2026-0724 backport until the Linux desktop dependencies can use zbus >= 6.9.0.
+zbus = { path = "vendor/zbus" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

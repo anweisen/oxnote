@@ -9,3 +9,4 @@
 /web/pkg/
 /web/test/node_modules/
 /.private-names
+/vendor/zbus/target/

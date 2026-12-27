@@ -2,6 +2,7 @@
 [files]
 extend-exclude = [
   "testdata/",
+  "vendor/zbus/",
   "fuzz/corpus/",
   "*.lock",
   "*.png",

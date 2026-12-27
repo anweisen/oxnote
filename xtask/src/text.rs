@@ -13,6 +13,9 @@ const BANNED: &[(char, &str)] = &[
 /// Style rules for one tracked text file: no em dash, curly quotes, UTF-8 BOM or CR (except `.bat`/`.cmd`, which
 /// keep CRLF). Non-UTF-8 content is not text and is skipped.
 pub fn check(path: &Path, bytes: &[u8]) -> Vec<Finding> {
+  if path.starts_with("vendor/zbus") {
+    return Vec::new();
+  }
   let Ok(text) = std::str::from_utf8(bytes) else {
     return Vec::new();
   };

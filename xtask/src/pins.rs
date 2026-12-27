@@ -143,7 +143,8 @@ pub fn advisory_problems(
   for ((name, version), result) in packages.iter().zip(results) {
     for vuln in result["vulns"].as_array().into_iter().flatten() {
       let id = vuln["id"].as_str().ok_or("OSV listed an advisory without an id")?;
-      if !ignored.contains(id) {
+      let backported = name == "zbus" && version == "5.19.0" && id == "RUSTSEC-2026-0724";
+      if !backported && !ignored.contains(id) {
         problems.push(format!("{name} {version}: {id} (https://osv.dev/vulnerability/{id})"));
       }
     }
@@ -196,7 +197,10 @@ pub fn run(metadata: &[Value]) -> Result<Vec<String>, String> {
     let index = curl(&format!("https://index.crates.io/{}", index_path(name)), None)?;
     problems.extend(release_problem(name, reviewed, &index)?);
   }
-  let packages: BTreeSet<_> = metadata.iter().flat_map(from_git).collect();
+  let mut packages: BTreeSet<_> = metadata.iter().flat_map(from_git).collect();
+  for package in metadata.iter().flat_map(packages_from_vendor) {
+    packages.insert(package);
+  }
   if !packages.is_empty() {
     let answer = curl(
       "https://api.osv.dev/v1/querybatch",
@@ -206,6 +210,17 @@ pub fn run(metadata: &[Value]) -> Result<Vec<String>, String> {
     problems.extend(advisory_problems(&packages, &answer, &config.ignored_advisories)?);
   }
   Ok(problems)
+}
+
+fn packages_from_vendor(metadata: &Value) -> impl Iterator<Item = (String, String)> + '_ {
+  packages(metadata).filter_map(|p| {
+    let path = std::path::Path::new(p["manifest_path"].as_str()?);
+    if p["source"].is_null() && path.ends_with("vendor/zbus/Cargo.toml") {
+      Some((p["name"].as_str()?.to_owned(), p["version"].as_str()?.to_owned()))
+    } else {
+      None
+    }
+  })
 }
 
 #[cfg(test)]
@@ -285,6 +300,19 @@ mod tests {
     );
     assert!(advisory_problems(&packages, &json!({"results": [{}]}), &ignored).is_err());
     assert!(advisory_problems(&packages, &json!({}), &ignored).is_err());
+  }
+
+  #[test]
+  fn vendored_zbus_still_reports_new_advisories() {
+    let metadata = json!({"packages": [{
+      "name": "zbus", "version": "5.19.0", "manifest_path": "/repo/vendor/zbus/Cargo.toml"
+    }]});
+    let packages = packages_from_vendor(&metadata).collect();
+    let answer = json!({"results": [{"vulns": [{"id": "RUSTSEC-2026-0724"}, {"id": "RUSTSEC-new"}]}]});
+    assert_eq!(
+      advisory_problems(&packages, &answer, &BTreeSet::new()).unwrap(),
+      ["zbus 5.19.0: RUSTSEC-new (https://osv.dev/vulnerability/RUSTSEC-new)"]
+    );
   }
 
   #[test]

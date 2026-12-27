@@ -199,6 +199,7 @@ jobs:
           libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libxcb1-dev
           libvulkan1 pkg-config xvfb mesa-vulkan-drivers
       - run: cargo clippy -p oxnote-desktop --features linux-gui --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path vendor/zbus/Cargo.toml --locked --lib message::
       # OXNOTE_GUI_TEST=1 turns on the tests in tests/automation.rs that start the real app
       - run: xvfb-run -a cargo test -p oxnote-desktop --features linux-gui --locked
         env:
