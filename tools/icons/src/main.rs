@@ -111,7 +111,7 @@ fn svg(variant: &Variant, theme: &str, palette: &Palette) -> Result<String> {
 }
 
 fn render(svg: &str, size: u32) -> Result<tiny_skia::Pixmap> {
-  let tree = usvg::Tree::from_str(svg, &Default::default())?;
+  let tree = usvg::Tree::from_str(svg, &Default::default(), &Default::default())?;
   let mut pixmap = tiny_skia::Pixmap::new(size, size).context("allocate icon")?;
   let scale = size as f32 / 1024.;
   resvg::render(
