@@ -315,7 +315,7 @@ during and after; a check with the real pen on Windows.
 Side button pressed in range (user, 2026-12-21): it erased only when held before the pen came near. Windows fixes the
 eraser flags of a pointer at range entry; the pen's own HID reports do switch. The Windows host now reads those
 (`host/pen_switch.rs`): the toolbar follows while hovering, and a press or release while drawing ends the stroke and
-goes on with the other tool. Confirmed by the user with an S Pen. Browsers get only the fixed flags.
+goes on with the other tool. Confirmed by the user with an S Pen. The web is M18-13.
 
 ### M10-12 Pen width and pressure settings
 

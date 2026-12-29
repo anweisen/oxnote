@@ -497,3 +497,26 @@ a highlighter stroke over such a box stays ink and the eraser leaves its highlig
 Expected: the highlighter and the eraser work in table cells as in other text, once cells merge per character.
 
 Verify: two devices, one marks a cell while the other one types in the same and in another cell.
+
+### M18-13 The side button of the pen erases in the web app as on the desktop
+
+Status: open (user, 2026-12-29). The desktop half was fixed on 2026-12-21 (M10-11).
+
+Report: in the web app the eraser is only chosen if the side button is held before the pen comes near the screen. Pressed
+while the pen hovers or draws, it is ignored.
+
+What the code does:
+
+- The desktop erases with the side button (barrel) and with the eraser flags, and a press or release while drawing ends
+  the stroke and goes on with the other tool (`pen_kind`, `switched` in `oxnote-desktop/src/pen.rs`).
+- The web has a rule of its own (`kindOf` in `web/main.js`): only the eraser flag erases (`buttons & 32`), the side button
+  (`buttons & 2`) draws, and the tool is chosen once, when the pen touches.
+- Windows fixes the eraser flags of a pointer when the pen comes into range. The desktop reads the reports of the pen
+  itself for that. That browsers get no more than the fixed flags is concluded from this, not measured.
+
+Expected: one rule for all platforms in `oxnote-editor`: what the buttons mean, while hovering, at the touch and while
+drawing. The hosts only pass on what the system reports. What a browser does not report is written down as measured, per
+browser and system.
+
+Verify: one table of button sequences, run against the shared rule and through the input of the desktop and of the web;
+the real pen in the browser, first with a page that lists the raw events.

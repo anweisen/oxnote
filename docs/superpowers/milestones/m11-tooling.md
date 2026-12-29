@@ -124,3 +124,20 @@ Verify: desktop tests on all three systems, the GUI tests, and a Windows check o
 
 Approved by the user (2026-12-05, test tooling only): line coverage with `cargo-llvm-cov` (reported, not gated) and a
 spelling check on docs and identifiers.
+
+### M11-8 Behaviour that differs between the platforms is found by a test
+
+Status: open (user, 2026-12-29, after M18-13).
+
+The desktop fix of the side button (M10-11) left the web as it was, with a sentence in the milestone and no open item.
+Input is read twice, in `oxnote-desktop/src/pen.rs` and `web/main.js`, and no test compares the two.
+
+Expected:
+
+- A list of the platform behaviour that both shells decide for themselves (pen, touch, mouse, keys, menus, notices,
+  settings), each row either moved to a shared crate, or with a reason and a test on both sides.
+- Input sequences as data (events in, expected edits and shown tool out), run through the automation channel of the
+  desktop and the browser test. A sequence that only one platform runs fails the check unless its reason is in the list.
+- A fix for one platform names the others: done, not affected (why), or an open item.
+
+Verify: undoing the rule of M18-13 on one platform turns the check red.
