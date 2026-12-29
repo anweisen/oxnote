@@ -2,13 +2,12 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use oxnote_editor::{Settings, settings::LanguageTag};
+use oxnote_editor::{Settings, settings::SettingsChanges};
 use oxnote_store::{FsStorage, Storage};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -27,22 +26,38 @@ pub struct Appearance {
   pub dock: Dock,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct Preferences {
+  #[serde(flatten)]
+  pub settings: Settings,
+  pub appearance: Appearance,
+}
+
+impl Preferences {
+  fn parse(json: &Value) -> Self {
+    Self {
+      settings: Settings::from_value(json),
+      appearance: serde_json::from_value(json["appearance"].clone()).unwrap_or_default(),
+    }
+  }
+
+  fn json(self) -> Value {
+    serde_json::to_value(self).expect("plain settings")
+  }
+}
+
+enum Request {
+  Save(Box<(Preferences, Preferences)>),
+  Read(Sender<Option<Preferences>>),
+}
+
 /// Without a path (no config directory) the settings last until the app closes.
 pub struct SettingsFile {
   pub appearance: Appearance,
   path: Option<PathBuf>,
-  writer: Option<(Sender<String>, JoinHandle<()>)>,
-  /// How often something was saved, and how much of it is through.
-  saves: u64,
-  written: Arc<AtomicU64>,
-  /// The language the file had when it was last looked at.
-  language: Option<LanguageTag>,
-}
-
-/// The language in the file at `path`, `None` if there is no such file to read.
-pub fn stored_language(path: &Path) -> Option<Option<LanguageTag>> {
-  let json = std::fs::read_to_string(path).ok()?;
-  Some(Settings::parse(&json).language)
+  writer: Option<(Sender<Request>, JoinHandle<()>)>,
+  previous: Preferences,
+  pub revision: u64,
 }
 
 impl SettingsFile {
@@ -50,81 +65,57 @@ impl SettingsFile {
     Self {
       path,
       writer: None,
-      saves: 0,
-      written: Arc::default(),
-      language: None,
+      previous: Preferences::default(),
+      revision: 0,
       appearance: Appearance::default(),
     }
   }
 
-  pub fn path(&self) -> Option<&Path> {
-    self.path.as_deref()
+  pub fn load(&mut self) -> Settings {
+    let prefs = self
+      .path
+      .as_deref()
+      .and_then(|path| read(path, &SettingsChanges::default()))
+      .unwrap_or_default();
+    self.accept(prefs);
+    prefs.settings
   }
 
-  /// The stored settings; what cannot be read is logged and gets the defaults.
-  pub fn load(&mut self) -> Settings {
-    let Some(path) = &self.path else {
-      return Settings::default();
-    };
-    match std::fs::read(path) {
-      Ok(bytes) => {
-        #[derive(Default, serde::Deserialize)]
-        struct Preferences {
-          #[serde(default)]
-          appearance: Appearance,
-        }
-        self.appearance = serde_json::from_slice::<Preferences>(&bytes)
-          .unwrap_or_default()
-          .appearance;
-        let settings = Settings::parse(&String::from_utf8_lossy(&bytes));
-        self.language = settings.language;
-        settings
-      }
-      Err(e) => {
-        if e.kind() != ErrorKind::NotFound {
-          eprintln!("settings not read, using the defaults: {}: {e}", path.display());
-        }
-        Settings::default()
-      }
+  pub fn accept(&mut self, prefs: Preferences) {
+    self.previous = prefs;
+    self.appearance = prefs.appearance;
+  }
+
+  /// Queue a read behind any writes already made here. Run the returned function off the UI thread.
+  pub fn reader(&self) -> impl FnOnce() -> Option<Preferences> + use<> {
+    let path = self.path.clone();
+    let reply = self.writer.as_ref().map(|(writer, _)| {
+      let (tx, rx) = channel();
+      let _ = writer.send(Request::Read(tx));
+      rx
+    });
+    move || match reply {
+      Some(rx) => rx.recv().ok().flatten(),
+      None => activated(&path?, &SettingsChanges::default()),
     }
   }
 
-  /// Writes `settings` in the background; of several waiting ones only the last. A failure is logged.
   pub fn save(&mut self, settings: &Settings) {
     let Some(path) = &self.path else { return };
     let (tx, _) = self.writer.get_or_insert_with(|| {
       let (tx, rx) = channel();
-      let (path, written) = (path.clone(), self.written.clone());
-      (tx, std::thread::spawn(move || write_all(&path, &rx, &written)))
+      let path = path.clone();
+      (tx, std::thread::spawn(move || write_all(&path, &rx)))
     });
-    #[derive(serde::Serialize)]
-    struct Preferences<'a> {
-      #[serde(flatten)]
-      settings: &'a Settings,
-      appearance: Appearance,
-    }
-    let data = Preferences {
-      settings,
+    let next = Preferences {
+      settings: *settings,
       appearance: self.appearance,
     };
-    let _ = tx.send(serde_json::to_string_pretty(&data).expect("plain settings"));
-    self.saves += 1;
+    let _ = tx.send(Request::Save(Box::new((self.previous, next))));
+    self.previous = next;
+    self.revision += 1;
   }
 
-  pub fn saves(&self) -> u64 {
-    self.saves
-  }
-
-  /// Whether `stored`, read after `saves` saves, is a change by another process. What was read while a save of this one
-  /// was on its way may be older than the choice made here, and a save that failed is no reason to take it back.
-  pub fn changed_elsewhere(&mut self, saves: u64, stored: Option<LanguageTag>) -> bool {
-    if saves != self.saves || self.written.load(Ordering::Acquire) != saves {
-      return false;
-    }
-    std::mem::replace(&mut self.language, stored) != stored
-  }
-
-  /// Waits until everything saved is written: before the app exits.
   pub fn finish(&mut self) {
     if let Some((tx, thread)) = self.writer.take() {
       drop(tx);
@@ -133,27 +124,121 @@ impl SettingsFile {
   }
 }
 
-fn write_all(path: &Path, rx: &Receiver<String>, written: &AtomicU64) {
-  while let Ok(first) = rx.recv() {
-    let mut count = 1;
-    let json = rx.try_iter().inspect(|_| count += 1).last().unwrap_or(first);
-    if let Err(e) = write(path, &json) {
-      eprintln!("settings not saved: {}: {e}", path.display());
-    }
-    written.fetch_add(count, Ordering::Release);
+fn object(bytes: &[u8]) -> Option<Value> {
+  serde_json::from_slice::<Value>(bytes).ok().filter(Value::is_object)
+}
+
+fn activated(path: &Path, changes: &SettingsChanges) -> Option<Preferences> {
+  // A single activation read must see the result of a replacement already in progress.
+  let lock = std::fs::File::open(path.with_added_extension("lock")).ok();
+  if let Some(lock) = &lock {
+    unlocked_too(lock.lock_shared());
+  }
+  read(path, changes)
+}
+
+/// Some network folders have no file locks. Going on without one risks a change of another window made at the same
+/// moment, giving up would save nothing at all.
+fn unlocked_too(locked: std::io::Result<()>) {
+  if let Err(e) = locked {
+    eprintln!("settings used without a lock: {e}");
   }
 }
 
-fn write(path: &Path, json: &str) -> std::io::Result<()> {
+fn read(path: &Path, changes: &SettingsChanges) -> Option<Preferences> {
+  let bytes = match std::fs::read(path) {
+    Ok(bytes) => bytes,
+    Err(e) => {
+      if e.kind() != ErrorKind::NotFound {
+        eprintln!("settings not read: {}: {e}", path.display());
+      }
+      return None;
+    }
+  };
+  let mut json = object(&bytes)?;
+  changes.apply(&mut json);
+  Some(Preferences::parse(&json))
+}
+
+fn write_all(path: &Path, rx: &Receiver<Request>) {
+  let mut changes = SettingsChanges::default();
+  let mut failed = None;
+  let mut next = rx.recv().ok();
+  while let Some(request) = next.take() {
+    match request {
+      Request::Read(reply) => {
+        let _ = reply.send(activated(path, &changes));
+      }
+      Request::Save(pair) => {
+        let (before, mut current) = *pair;
+        changes.record(&before.json(), &current.json());
+        while let Ok(request) = rx.try_recv() {
+          let Request::Save(pair) = request else {
+            next = Some(request);
+            break;
+          };
+          let (before, after) = *pair;
+          changes.record(&before.json(), &after.json());
+          current = after;
+        }
+        match write(path, &changes, current) {
+          Ok(()) => {
+            changes = SettingsChanges::default();
+            failed = None;
+          }
+          Err(e) => {
+            eprintln!("settings not saved: {}: {e}", path.display());
+            failed = Some(current);
+          }
+        }
+      }
+    }
+    next = next.or_else(|| rx.recv().ok());
+  }
+  if let Some(current) = failed
+    && let Err(e) = write(path, &changes, current)
+  {
+    eprintln!("settings not saved at exit: {}: {e}", path.display());
+  }
+}
+
+fn write(path: &Path, changes: &SettingsChanges, current: Preferences) -> std::io::Result<()> {
   let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
     return Err(ErrorKind::InvalidInput.into());
   };
-  FsStorage::new(dir).replace(name, json.as_bytes())
+  std::fs::create_dir_all(dir)?;
+  // Replacing the document changes its inode, so all processes lock a permanent sibling.
+  let lock = std::fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .write(true)
+    .open(path.with_added_extension("lock"))?;
+  unlocked_too(lock.lock());
+  let mut storage = FsStorage::new(dir);
+  let json = match std::fs::read(path) {
+    Ok(bytes) => match object(&bytes) {
+      Some(mut json) => {
+        changes.apply(&mut json);
+        json
+      }
+      None => {
+        let backup = format!("{name}.broken");
+        if !dir.join(&backup).try_exists()? {
+          storage.replace(&backup, &bytes)?;
+        }
+        current.json()
+      }
+    },
+    Err(e) if e.kind() == ErrorKind::NotFound => current.json(),
+    Err(e) => return Err(e),
+  };
+  storage.replace(name, &serde_json::to_vec_pretty(&json)?)
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+  use oxnote_editor::settings::LanguageTag;
 
   fn temp() -> PathBuf {
     std::env::temp_dir().join(format!("oxnote-settings-{}", uuid::Uuid::new_v4().simple()))
@@ -208,50 +293,173 @@ mod tests {
     );
     assert_eq!(
       std::fs::read_dir(dir.join("oxnote")).unwrap().count(),
-      1,
-      "no temporary file stays"
+      2,
+      "only the settings and their lock stay"
     );
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
+  fn pair(path: &Path) -> (SettingsFile, Settings) {
+    let mut file = SettingsFile::new(Some(path.to_owned()));
+    let settings = file.load();
+    (file, settings)
+  }
+
   #[test]
-  fn only_another_process_changes_the_language() {
-    let tag = LanguageTag::new;
+  fn independent_writers_merge_in_either_order() {
+    for reverse in [true, false] {
+      let dir = temp();
+      let path = dir.join("settings.json");
+      let (mut a, mut x) = pair(&path);
+      let (mut b, mut y) = pair(&path);
+      a.appearance.light = true;
+      x.pen.width_mm = 1.0;
+      b.appearance.dock = Dock::Right;
+      y.pen.color = oxnote_editor::Presets::of(oxnote_core::InkTool::Pen)
+        .color("red")
+        .unwrap();
+      y.language = LanguageTag::new("de");
+      let mut saves = [(&mut a, x), (&mut b, y)];
+      if reverse {
+        saves.reverse();
+      }
+      for (file, value) in saves {
+        file.save(&value);
+        file.finish();
+      }
+      let (file, result) = pair(&path);
+      assert_eq!(result.pen.width_mm, x.pen.width_mm);
+      assert_eq!(result.pen.color, y.pen.color);
+      assert_eq!(result.language, y.language);
+      assert!(file.appearance.light);
+      assert_eq!(file.appearance.dock, Dock::Right);
+      std::fs::remove_dir_all(dir).unwrap();
+    }
+  }
+
+  #[test]
+  fn unknown_fields_survive_including_inside_a_pen() {
     let dir = temp();
+    std::fs::create_dir(&dir).unwrap();
     let path = dir.join("settings.json");
-    let mut file = SettingsFile::new(Some(path.clone()));
-    let mut settings = file.load();
-    assert_eq!(stored_language(&path), None, "no file yet");
-    settings.language = tag("de");
-    let before = file.saves();
+    std::fs::write(&path, r#"{"extra":42,"pen":{"future":true},"appearance":{"alpha":1}}"#).unwrap();
+    let (mut file, mut settings) = pair(&path);
+    settings.pen.width_mm = 1.0;
+    file.appearance.light = true;
     file.save(&settings);
-    assert!(!file.changed_elsewhere(before, tag("en")), "read before the save");
     file.finish();
-    assert_eq!(stored_language(&path), Some(tag("de")));
-    assert!(
-      !file.changed_elsewhere(before, tag("en")),
-      "read before the save, looked at after it"
-    );
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(json["extra"], 42);
+    assert_eq!(json["pen"]["future"], true);
+    assert_eq!(json["appearance"]["alpha"], 1);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
 
-    settings.language = None;
-    let mut other = SettingsFile::new(Some(path.clone()));
-    other.load();
-    other.save(&settings);
-    other.finish();
-    file.changed_elsewhere(file.saves(), tag("de"));
-    assert!(file.changed_elsewhere(file.saves(), stored_language(&path).unwrap()));
-    assert!(!file.changed_elsewhere(file.saves(), None), "told once");
-    std::fs::remove_dir_all(&dir).unwrap();
+  #[test]
+  fn delayed_writer_reads_after_locking() {
+    let dir = temp();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let (mut file, mut settings) = pair(&path);
+    let lock = std::fs::File::create(dir.join("settings.json.lock")).unwrap();
+    lock.lock().unwrap();
+    settings.language = LanguageTag::new("de");
+    file.save(&settings);
+    let (tx, rx) = channel();
+    let join = std::thread::spawn(move || {
+      file.finish();
+      tx.send(()).unwrap();
+    });
+    let early = rx.recv_timeout(std::time::Duration::from_millis(100));
+    std::fs::write(&path, r#"{"pen_seen":true}"#).unwrap();
+    drop(lock);
+    join.join().unwrap();
+    assert!(early.is_err());
+    let (_, saved) = pair(&path);
+    assert!(saved.pen_seen);
+    assert_eq!(saved.language, settings.language);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
 
+  #[test]
+  fn activation_waits_for_a_replacement_in_progress() {
+    let dir = temp();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    std::fs::write(&path, "{}").unwrap();
+    let (file, _) = pair(&path);
+    let lock = std::fs::File::create(dir.join("settings.json.lock")).unwrap();
+    lock.lock().unwrap();
+    let read = file.reader();
+    let (tx, rx) = channel();
+    let join = std::thread::spawn(move || tx.send(read().unwrap().settings.language).unwrap());
+    let early = rx.recv_timeout(std::time::Duration::from_millis(100));
+    std::fs::write(&path, r#"{"language":"de"}"#).unwrap();
+    drop(lock);
+    join.join().unwrap();
+    assert!(early.is_err(), "activation read the previous file");
+    assert_eq!(rx.recv().unwrap(), LanguageTag::new("de"));
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn broken_file_is_kept_once_and_repaired_from_the_window() {
+    let dir = temp();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    std::fs::write(&path, r#"{"pen_seen":true}"#).unwrap();
+    let (mut file, mut settings) = pair(&path);
+    for broken in ["{", "", "[]"] {
+      std::fs::write(&path, broken).unwrap();
+      assert!(file.reader()().is_none());
+      settings.language = LanguageTag::new("de");
+      file.save(&settings);
+      file.finish();
+      assert_eq!(std::fs::read(dir.join("settings.json.broken")).unwrap(), b"{");
+      assert_eq!(pair(&path).1, settings);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn failed_save_retries_at_exit() {
+    let dir = temp();
     std::fs::write(&dir, "").unwrap();
-    settings.language = tag("de");
+    let path = dir.join("settings.json");
+    let (mut file, mut settings) = pair(&path);
+    settings.language = LanguageTag::new("de");
     file.save(&settings);
-    file.finish();
-    assert!(
-      !file.changed_elsewhere(file.saves(), None),
-      "a failed save keeps the choice"
-    );
+    assert!(file.reader()().is_none());
     std::fs::remove_file(&dir).unwrap();
+    file.finish();
+    assert_eq!(pair(&path).1.language, settings.language);
+    std::fs::remove_dir_all(dir).unwrap();
+  }
+
+  #[test]
+  fn failed_fields_win_on_activation_and_retry_on_the_next_edit() {
+    let dir = temp();
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("settings.json");
+    let (mut file, mut settings) = pair(&path);
+    let blocked = dir.join("settings.json.lock");
+    std::fs::create_dir(&blocked).unwrap();
+    settings.language = LanguageTag::new("de");
+    file.save(&settings);
+    assert!(file.reader()().is_none());
+    std::fs::remove_dir(&blocked).unwrap();
+    std::fs::write(&path, r#"{"pen_seen":true,"language":"en"}"#).unwrap();
+    let observed = file.reader()().unwrap();
+    assert_eq!(observed.settings.language, settings.language);
+    assert!(observed.settings.pen_seen);
+    file.accept(observed);
+    file.appearance.light = true;
+    file.save(&observed.settings);
+    file.finish();
+    let (reopened, saved) = pair(&path);
+    assert!(reopened.appearance.light);
+    assert_eq!(saved, observed.settings);
+    std::fs::remove_dir_all(dir).unwrap();
   }
 
   #[test]

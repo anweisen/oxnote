@@ -218,6 +218,7 @@ impl Viewer {
       #[cfg(gui_test)]
       Request::Activation { active } => {
         self.activation_changed(active, window, cx);
+        self.read_settings(active, window, cx);
         Response::ok()
       }
       #[cfg(gui_test)]
@@ -796,7 +797,7 @@ impl Viewer {
       row.iter().map(|(name, b)| (name.clone(), rect(*b))).collect()
     };
     let settings_items: serde_json::Map<_, _> = if self.settings_open {
-      let languages = self.language_items.borrow();
+      let languages = self.language_items.as_ref().expect("automation").borrow();
       let items = self.settings_items.borrow();
       items
         .iter()

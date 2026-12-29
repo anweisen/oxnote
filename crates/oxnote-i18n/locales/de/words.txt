@@ -5,7 +5,6 @@ OneNote
 Pink
 Radierer
 Strg
-Sync
 Textmarker
 Touch
 UTF

@@ -127,9 +127,6 @@ fn idle_flush() -> Duration {
   })
 }
 
-/// How soon a window behind another one takes over the language chosen there.
-const LANGUAGE_LOOK: Duration = Duration::from_millis(500);
-
 /// How often the notebook folder is looked at.
 const LOOK: Duration = Duration::from_secs(2);
 /// A look that a stroke put off follows right after it if the last one took less than this. On a slow share it waits for
@@ -305,8 +302,8 @@ struct Viewer {
   pen_row: Rc<RefCell<NamedBounds>>,
   lang: Lang,
   system_lang: Lang,
-  language_watch: gpui::Task<()>,
-  language_items: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+  activation: u64,
+  language_items: Option<Rc<RefCell<Vec<Bounds<Pixels>>>>>,
   settings: Settings,
   settings_file: SettingsFile,
   settings_open: bool,
@@ -1479,6 +1476,7 @@ impl Viewer {
     }
     let mut commands = std::mem::take(&mut self.commands);
     let mut host = DesktopCommandHost {
+      failure: msg::not_undone,
       viewer: self,
       window,
       cx,
@@ -2978,42 +2976,52 @@ impl Viewer {
     });
   }
 
-  /// Every window is a process of its own. The one in front is where a language is chosen, so only the others look
-  /// again and again, and each looks once when it comes to the front.
-  fn watch_language(&mut self, front: bool, cx: &mut Context<Self>) {
-    let Some(path) = self.settings_file.path().map(PathBuf::from) else {
+  fn read_settings(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+    self.activation += 1;
+    if !active {
       return;
-    };
-    self.language_watch = cx.spawn(async move |this, cx| {
-      loop {
-        let Ok(saves) = this.update(cx, |this, _| this.settings_file.saves()) else {
-          return;
-        };
-        let path = path.clone();
-        let stored = cx
-          .background_executor()
-          .spawn(async move { crate::settings::stored_language(&path) })
-          .await;
-        let looked = this.update(cx, |this, cx| {
-          // a new language can move the canvas, but not under a pointer
-          if this.touched() {
-            return false;
-          }
-          if let Some(stored) = stored
-            && this.settings_file.changed_elsewhere(saves, stored)
-            && this.settings.language != stored
-          {
-            this.settings.language = stored;
-            this.apply_language(cx);
-          }
-          true
-        });
-        if front && looked.unwrap_or(true) {
+    }
+    let activation = self.activation;
+    let revision = self.settings_file.revision;
+    let read = self.settings_file.reader();
+    cx.spawn_in(window, async move |this, cx| {
+      let Some(prefs) = cx.background_executor().spawn(async move { read() }).await else {
+        return;
+      };
+      let _ = this.update_in(cx, |this, window, cx| {
+        if this.activation != activation {
           return;
         }
-        cx.background_executor().timer(LANGUAGE_LOOK).await;
-      }
-    });
+        this.lay_out_by(window, cx, move |this, window, cx| {
+          if this.activation != activation {
+            return;
+          }
+          if this.settings_file.revision != revision {
+            // A local edit overtook the read. Queue a fresh one behind it.
+            this.read_settings(true, window, cx);
+            return;
+          }
+          if this.settings == prefs.settings && this.settings_file.appearance == prefs.appearance {
+            return;
+          }
+          let language_changed = this.settings.language != prefs.settings.language;
+          this.settings_file.accept(prefs);
+          this.settings = prefs.settings;
+          this.with_router(|router| router.apply_touch_settings(prefs.settings.touch, prefs.settings.pen_seen));
+          if let Some(doc) = &mut this.doc {
+            this.settings.apply(&mut doc.editor);
+          }
+          this.sync_pen();
+          if language_changed {
+            this.apply_language(cx);
+          } else {
+            this.redraw = true;
+            cx.notify();
+          }
+        });
+      });
+    })
+    .detach();
   }
 
   fn apply_language(&mut self, cx: &mut Context<Self>) {
@@ -3105,14 +3113,11 @@ impl Viewer {
     let selected = choice(&self.settings);
     let languages = std::iter::once((None, "system", msg::language_system(self.lang)))
       .chain(LANGUAGES.iter().map(|&(lang, tag, name)| (Some(lang), tag, name)));
-    let buttons = languages
-      .map(|(lang, tag, name)| {
-        p.toggle(tag, name, lang == selected)
-          .tab_index(7)
-          .on_click(cx.listener(move |this, _, window, cx| this.set_language(lang, window, cx)))
-      })
-      .collect::<Vec<_>>();
-    let language_items = self.language_items.clone();
+    let buttons = languages.map(|(lang, tag, name)| {
+      p.toggle(tag, name, lang == selected)
+        .tab_index(7)
+        .on_click(cx.listener(move |this, _, window, cx| this.set_language(lang, window, cx)))
+    });
     let panel_bounds = self.settings_panel.clone();
     let item_bounds = self.settings_items.clone();
     div()
@@ -3174,7 +3179,9 @@ impl Viewer {
                   .flex()
                   .flex_wrap()
                   .gap_1()
-                  .on_children_prepainted(move |bounds, _, _| *language_items.borrow_mut() = bounds)
+                  .when_some(self.language_items.clone(), |row, items| {
+                    row.on_children_prepainted(move |bounds, _, _| *items.borrow_mut() = bounds)
+                  })
                   .children(buttons),
               ),
           ),
@@ -4775,8 +4782,8 @@ pub fn run(mut opts: Options) {
               settings,
               lang,
               system_lang,
-              language_watch: gpui::Task::ready(()),
-              language_items: Rc::default(),
+              activation: 0,
+              language_items: automation_channel.as_ref().map(|_| Rc::default()),
               settings_file,
               settings_open: false,
               settings_closing: false,
@@ -4877,7 +4884,6 @@ pub fn run(mut opts: Options) {
               commands_left: false,
               automation: automation_channel.map(automation::Automation::new),
             };
-            v.watch_language(false, cx);
             if v.automation.is_some() {
               v.host.hover().set_unpaced();
               automation::start_polling(window, cx);
@@ -4920,8 +4926,9 @@ pub fn run(mut opts: Options) {
                 this.commands.cancel_all_repeats();
               }
               this.activation_changed(active, window, cx);
-              // driven windows are all in front for the rest of the app, not here
-              this.watch_language(window.is_window_active() && this.automation.is_none(), cx);
+              if this.automation.is_none() {
+                this.read_settings(active, window, cx);
+              }
               trace::active(window.is_window_active());
               this.last_modifiers.activation_changed(
                 window.is_window_active(),
@@ -5034,6 +5041,7 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Op
 }
 
 struct DesktopCommandHost<'a, 'b, 'c> {
+  failure: fn(Lang, &str) -> String,
   viewer: &'a mut Viewer,
   window: Option<&'b Window>,
   cx: &'a mut Context<'c, Viewer>,
@@ -5053,6 +5061,7 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
     count: usize,
     remaining_budget_us: &mut dyn FnMut() -> u64,
   ) -> Option<Result<UndoBatch, EditorError>> {
+    self.failure = msg::not_undone;
     self
       .viewer
       .with_editor(|e| e.undo_many_budget(count, remaining_budget_us))
@@ -5063,6 +5072,7 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
     count: usize,
     remaining_budget_us: &mut dyn FnMut() -> u64,
   ) -> Option<Result<UndoBatch, EditorError>> {
+    self.failure = msg::not_redone;
     self
       .viewer
       .with_editor(|e| e.redo_many_budget(count, remaining_budget_us))
@@ -5153,7 +5163,7 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
 
   fn record_result(&mut self, res: Result<(), EditorError>) {
     self.viewer.made += 1;
-    self.viewer.edit_ended(res, Some(&msg::not_undone));
+    self.viewer.edit_ended(res, Some(&self.failure));
   }
 }
 

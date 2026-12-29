@@ -60,8 +60,9 @@ The web migration also needs singular forms for file, page and warning counts wh
 Status: desktop built 2026-12-29, web open (task 3). System language on Windows, macOS, Linux and in browsers, with regional forms (de-AT, de-CH) falling back
 to German and unknown ones to English. The setting search finds words of the shown language and English ones.
 
-Desktop: the setting System, Deutsch, English changes every open window without a restart (rules in the spec, "Desktop
-shell"). The desktop has no setting search.
+The desktop offers System, Deutsch and English. The active window changes immediately. Other windows pick up the
+saved settings when activated, without polling or restarting. Each save merges only the changed fields under a
+file lock (see the spec, "Desktop shell"). The desktop has no setting search.
 The bars of a frame in which nothing changed, against `f7c95a4` (interleaved on one core, median): 2.00 us after
 2.04 us before on a page with 1 stroke, 1.99 us after 1.98 us before with 5,000 strokes.
 Not tested: the system language and the look on real Windows and macOS.

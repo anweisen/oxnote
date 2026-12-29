@@ -185,6 +185,14 @@ impl InputRouter {
     self.touch_drew = false;
   }
 
+  /// Adopt another window's preferences without resetting hover or device detection.
+  pub fn apply_touch_settings(&mut self, mode: TouchMode, pen_seen: bool) {
+    if self.mode != mode {
+      self.set_mode(mode);
+    }
+    self.pen_seen = pen_seen;
+  }
+
   pub fn pen_seen(&self) -> bool {
     self.pen_seen
   }

@@ -623,7 +623,7 @@ impl Viewer {
     Palette::new(self.settings_file.appearance.light)
   }
 
-  pub(super) fn appearance_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+  pub(super) fn appearance_controls(&self, cx: &Context<Self>) -> impl IntoElement {
     let p = self.palette();
     let prefs = self.settings_file.appearance;
     div()

@@ -3236,15 +3236,43 @@ fn click_settings_item(c: &mut Client, name: &str) {
 fn language_changes_in_the_open_window() {
   let (dir, notebook, before, app, mut c) = open_fixture("language");
   let (second, mut other) = start_fixture(&dir, &notebook);
-  click_settings_button(&mut c);
-  for (tag, lang, word) in [("de", "De", "Seite"), ("system", "En", "page"), ("de", "De", "Seite")] {
-    click_settings_item(&mut c, tag);
-    let shown = state(&mut c);
+  activation(&mut other, false);
+  let config = if cfg!(target_os = "macos") {
+    "home/Library/Application Support"
+  } else {
+    "config"
+  };
+  let path = dir.join(config).join("oxnote/settings.json");
+  let switch = |c: &mut Client, other: &mut Client, tag: &str, lang: &str, word: &str| {
+    if state(c)["settings_open"] != true {
+      click_settings_button(c);
+    }
+    click_settings_item(c, tag);
+    let shown = state(c);
     assert_eq!(shown["settings_open"], true);
     assert!(shown["status"].as_str().unwrap().contains(word), "{shown}");
     let start = Instant::now();
     loop {
-      if state(&mut other)["title_bar"]
+      if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(saved) = serde_json::from_slice::<Value>(&bytes)
+        && saved["language"] == shown["settings"]["language"]
+      {
+        break;
+      }
+      assert!(start.elapsed() < Duration::from_secs(3), "language not saved");
+      std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(650));
+    assert_ne!(
+      state(other)["settings"]["language"],
+      shown["settings"]["language"],
+      "background window polled"
+    );
+    activation(c, false);
+    activation(other, true);
+    let start = Instant::now();
+    loop {
+      if state(other)["title_bar"]
         .as_str()
         .unwrap()
         .contains(&format!("lang: {lang}"))
@@ -3264,7 +3292,10 @@ fn language_changes_in_the_open_window() {
         shown[part]
       );
     }
-  }
+  };
+  switch(&mut c, &mut other, "de", "De", "Seite");
+  switch(&mut other, &mut c, "system", "En", "read-only");
+  switch(&mut c, &mut other, "de", "De", "Seite");
   stop(second, other);
   assert_eq!(quit(app, c, &notebook), before);
   let (app, mut c) = start_fixture(&dir, &notebook);
@@ -7033,7 +7064,7 @@ fn an_undo_that_cannot_be_written_is_refused() {
   let segment = notebook.join("log").join(own.trim()).join("00000000.jsonl");
   let closed = ClosedLog::of(segment);
   c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
-  let s = until_failure(&mut c, "Not undone");
+  let s = until_failure(&mut c, "Could not undo the change");
   assert!(!s["failures"].to_string().contains(WAITING), "{s}");
   drop(closed);
   std::thread::sleep(Duration::from_millis(2300));

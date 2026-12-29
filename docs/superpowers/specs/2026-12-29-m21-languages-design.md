@@ -279,9 +279,17 @@ Built 2026-12-29:
 - `Settings::language` in `oxnote-editor` is an optional tag (`LanguageTag`, at most 35 ASCII letters, digits and
   hyphens, `Copy` like the rest of the settings). `oxnote_i18n::choice` and `set_choice` are the shared rule for
   reading and writing it: absent or unknown means the system. An unknown tag stays in the file until the user chooses.
-- Every desktop window is a process of its own. The window in front is where a language is chosen. The others read
-  `settings.json` every 500 ms, off the UI thread, and once more when they come to the front. A window ignores
-  what it read while a save of its own was on its way, and a save that failed does not take the choice back.
+- Every desktop window runs in its own process. A change shows immediately in that window. Other windows keep
+  their settings in the background. On activation each reads `settings.json` once off the UI thread, after its
+  queued writes and any replacement holding the lock. A later activation invalidates an earlier read. If a local
+  edit overtakes the read, the window reads again after the edit. There is no settings timer.
+- The writer holds an exclusive lock on the permanent `settings.json.lock` beside the file while reading, merging
+  and atomically replacing the document. The shared `oxnote_editor::settings::SettingsChanges` compares the old
+  and new window preferences by field, including individual pen properties. Fields from other windows and unknown
+  fields survive. Failed changes take precedence on activation and are retried on the next save and once at exit.
+- Missing, empty or malformed files leave a running window alone. A save creates a missing file from the window's
+  preferences. Before replacing a broken file with those preferences, the writer keeps the first broken copy as
+  `settings.json.broken`.
 - A language can change the size of the bars, so it waits for the end of a stroke like every command that moves the
   canvas.
 - Notices, errors and unsaved-work messages keep their text in every language (`Text`), because the error or file they

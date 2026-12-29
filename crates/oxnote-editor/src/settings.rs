@@ -224,10 +224,68 @@ impl Default for Settings {
   }
 }
 
+/// Changes to a settings document, including any host-specific fields. Accumulate until a write succeeds.
+/// A missing optional field (for example, switching back to the system language) removes its old value.
+#[derive(Default)]
+pub struct SettingsChanges {
+  fields: std::collections::BTreeMap<Vec<String>, Option<Value>>,
+}
+
+impl SettingsChanges {
+  pub fn record(&mut self, before: &Value, after: &Value) {
+    self.compare(&mut Vec::new(), before, after);
+  }
+
+  fn compare(&mut self, path: &mut Vec<String>, before: &Value, after: &Value) {
+    if before == after {
+      return;
+    }
+    if let (Some(old), Some(new)) = (before.as_object(), after.as_object()) {
+      for key in old.keys().chain(new.keys().filter(|k| !old.contains_key(*k))) {
+        path.push(key.clone());
+        if let Some(value) = new.get(key) {
+          self.compare(path, &before[key], value);
+        } else {
+          self.fields.insert(path.clone(), None);
+        }
+        path.pop();
+      }
+    } else {
+      self.fields.insert(path.clone(), Some(after.clone()));
+    }
+  }
+
+  pub fn apply(&self, document: &mut Value) {
+    for (path, value) in &self.fields {
+      let Some((key, parents)) = path.split_last() else {
+        continue;
+      };
+      let mut target = &mut *document;
+      for name in parents {
+        if !target.is_object() {
+          *target = Value::Object(Default::default());
+        }
+        target = &mut target[name];
+      }
+      if !target.is_object() {
+        *target = Value::Object(Default::default());
+      }
+      if let Some(value) = value {
+        target[key] = value.clone();
+      } else if let Some(object) = target.as_object_mut() {
+        object.remove(key);
+      }
+    }
+  }
+}
+
 impl Settings {
   /// Never fails: a field that is missing or invalid gets its default and leaves the others alone.
   pub fn parse(json: &str) -> Self {
-    let v: Value = serde_json::from_str(json).unwrap_or_default();
+    Self::from_value(&serde_json::from_str(json).unwrap_or_default())
+  }
+
+  pub fn from_value(v: &Value) -> Self {
     let mut pen = ToolSettings::read(InkTool::Pen, &v["pen"]);
     let mut pencil = ToolSettings::read(InkTool::Pencil, &v["pencil"]);
     // One shared pen-pressure setting: reconcile existing configs where pen and pencil differed.
