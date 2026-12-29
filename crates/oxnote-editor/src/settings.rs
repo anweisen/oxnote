@@ -181,12 +181,41 @@ impl ToolSettings {
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Settings {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub language: Option<LanguageTag>,
   pub pen: ToolSettings,
   pub pencil: ToolSettings,
   pub highlighter: ToolSettings,
   pub touch: TouchMode,
   /// A pen was used here before, so touch pans from the start in [`TouchMode::Auto`].
   pub pen_seen: bool,
+}
+
+/// Keep settings Copy on the input path. Language support is decided by the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanguageTag([u8; 35]);
+
+impl LanguageTag {
+  pub fn new(tag: &str) -> Option<Self> {
+    let mut bytes = [0; 35];
+    if tag.is_empty() || !tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+      return None;
+    }
+    bytes.get_mut(..tag.len())?.copy_from_slice(tag.as_bytes());
+    Some(Self(bytes))
+  }
+
+  pub fn as_str(&self) -> &str {
+    std::str::from_utf8(&self.0)
+      .expect("ASCII tag")
+      .trim_end_matches(char::from(0))
+  }
+}
+
+impl Serialize for LanguageTag {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(self.as_str())
+  }
 }
 
 impl Default for Settings {
@@ -212,6 +241,7 @@ impl Settings {
     pen.response = Some(shared);
     pencil.response = Some(shared);
     Self {
+      language: v["language"].as_str().and_then(LanguageTag::new),
       pen,
       pencil,
       highlighter: ToolSettings::read(InkTool::Highlighter, &v["highlighter"]),

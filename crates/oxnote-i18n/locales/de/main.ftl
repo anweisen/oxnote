@@ -126,3 +126,116 @@ sync-earlier = { $n ->
     [one] und 1 früherer Konflikt
    *[other] und { $n } frühere Konflikte
   }
+
+settings = Einstellungen
+language = Sprache
+language-system = System
+appearance = Darstellung
+dark = Dunkel
+light = Hell
+pen-dock = Stiftleiste
+top = Oben
+left = Links
+right = Rechts
+pen-pressure = Stiftdruck
+cmd-open-file = Datei öffnen
+cmd-open-folder = Ordner öffnen
+cmd-fit-width = Seitenbreite
+touch-draw = Touch: Zeichnen
+touch-pan = Touch: Verschieben
+cmd-insert = Einfügen...
+cmd-replace-pdf = PDF ersetzen...
+cmd-undo = Rückgängig
+cmd-redo = Wiederholen
+tool-hand = Hand
+tool-pen = Stift
+tool-pencil = Bleistift
+tool-marker = Textmarker
+tool-eraser = Radierer
+tool-lasso = Lasso
+tool-text = Text
+tool-temp = Temporär
+temporary-eraser = Temporärer Radierer
+dismiss = Schließen
+close-lose = Änderungen verwerfen und schließen
+notebook-navigation = Notizbuchnavigation
+notebook = Notizbuch
+more = Mehr
+untitled = Ohne Titel
+toggle-item = { $name } ein- oder ausklappen
+minimize = Minimieren
+maximize = Maximieren
+close = Schließen
+read-only = Schreibgeschützt
+sync = Synchronisieren
+sync-alert = Sync !
+sync-lost-edits = Sync: Änderungen verloren
+sync-label = Synchronisierung: { $status }
+sync-read-only = Synchronisierung: schreibgeschützt
+sync-import = Dieses Notizbuch wurde aus OneNote importiert und wird nicht synchronisiert.
+no-notebook = Kein Notizbuch
+no-pages = Dieses Notizbuch enthält keine Seiten.
+loading = Wird geladen...
+loading-file = { $name } wird geladen...
+loading-path = { $path } wird geladen
+key-ctrl = Strg
+key-shift = Umschalt
+key-command = ⌘
+key-mac-shift = ⇧
+open-hint = Öffnen Sie einen .oxnote-Ordner, eine .one- oder .onetoc2-Datei oder einen Ordner mit diesen Dateien ({ $ctrl }+O, { $ctrl }+{ $shift }+O).
+loaded = { $pages }, { $warnings }, in { NUMBER($ms) } ms geladen
+more-count = { NUMBER($n) } weitere
+page-not-opened = Seite nicht geöffnet. { $error }
+not-erased = Nicht radiert. { $error }
+nothing-selected = Nichts ausgewählt. { $error }
+text-not-opened = Der Text wurde nicht geöffnet. { $error }
+stroke-not-drawn = Der letzte Strich wurde nicht gezeichnet. { $error }
+hand-ink-not-removed = Die mit der Hand gezeichneten Striche wurden nicht entfernt. { $error }
+not-deleted = Nicht gelöscht. { $error }
+not-undone = Weder rückgängig gemacht noch wiederholt. { $error }
+not-inserted = { $name } nicht eingefügt. { $error }
+insert-closed = { $name } nicht eingefügt: Die Seite wurde geschlossen, bevor die Datei gelesen wurde.
+not-image-pdf = { $path }: Kein Bild und keine PDF-Datei
+select-pdf = Wählen Sie mit dem Lasso eine PDF-Seite aus, um die PDF-Datei zu ersetzen.
+replace-closed = PDF-Datei nicht durch { $name } ersetzt: Das Notizbuch wurde geschlossen, bevor die Datei gelesen wurde.
+pdf-not-replaced = PDF-Datei nicht ersetzt. { $error }
+last-change = Die letzte Änderung wurde nicht gespeichert. Wiederholen Sie die Änderung. { $error }
+save-retrying = Änderungen stehen zum Speichern aus. oxnote versucht es weiter. ({ $cause })
+kept-open = Notizbuch bleibt geöffnet
+close-failed = { $error } Das Notizbuch bleibt geöffnet.
+reading = Wird noch gelesen: { $names }.
+save-reading = { $error } Wird noch gelesen: { $names }.
+text-not-saved = Text nicht gespeichert. { $error }.
+changes-not-saved = Änderungen nicht gespeichert. { $error }
+save-failed = Die letzten Änderungen konnten nicht gespeichert werden.
+cache-write = Fehler beim Schreiben des Zwischenspeichers: { $error }
+open-error = Fehler beim Öffnen von { $path }: { $error }
+import-error = Fehler beim Importieren von { $path }: { $error }
+device-location = Speicherort für die Geräte-ID nicht gefunden: { $error }
+trace-saved = Bildprotokoll gespeichert: { $path }
+trace-started = Bildprotokoll wird in { $path } gespeichert (mit { $ctrl }+{ $shift }+T beenden)
+trace-failed = Kein Bildprotokoll: { $path }: { $error }
+import-unsupported = { $path }: Nicht unterstützte Eingabe (erwartet wird eine .one- oder .onetoc2-Datei oder ein Ordner mit diesen Dateien)
+import-no-sections = { $path }: Kein Abschnitt konnte gelesen werden: { $errors }
+import-parser = { $path }: Fehler beim Lesen des Dateiformats: { $error }
+import-path = { $path }: Pfad ist kein gültiges UTF-8
+import-backup = { $path }: Keine Sicherungskopie vom { $date } oder früher gefunden
+import-invalid = { $path }: Ungültiger Pfad im Dateisatz: { $reason }
+import-missing = Importierte Datei { $id } kann nicht mehr gelesen werden
+page-count = { $n ->
+    [one] 1 Seite
+   *[other] { $n } Seiten
+    }
+warning-count = { $n ->
+    [one] 1 Warnung
+   *[other] { $n } Warnungen
+    }
+pdf-replaced = { $removed ->
+    [one] PDF-Datei ersetzt: { NUMBER($same) } unveränderte, { NUMBER($changed) } geänderte, { NUMBER($added) } neue, 1 ausgeblendete Seite
+   *[other] PDF-Datei ersetzt: { NUMBER($same) } unveränderte, { NUMBER($changed) } geänderte, { NUMBER($added) } neue, { $removed } ausgeblendete Seiten
+    }
+zoom-level = { NUMBER($percent) } %
+view-info = { $status } | { $host } | Zoom { NUMBER($zoom) } %
+view-switch = { $status } | { $host } | Zoom { NUMBER($zoom) } % | Seitenwechsel { $ms } ms
+host-readback = Rücklesen
+host-child-window = Unterfenster

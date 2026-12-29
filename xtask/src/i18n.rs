@@ -7,11 +7,6 @@ use std::{
 };
 
 const ALLOWED: &[(&str, usize)] = &[
-  ("crates/oxnote-desktop/src/app.rs", 68),
-  ("crates/oxnote-desktop/src/app/chrome.rs", 14),
-  ("crates/oxnote-desktop/src/app/messages.rs", 1),
-  ("crates/oxnote-desktop/src/load.rs", 6),
-  ("crates/oxnote-desktop/src/sync_panel.rs", 2),
   ("crates/oxnote-web/src/notebook.rs", 4),
   ("crates/oxnote-web/src/viewer.rs", 5),
   ("web/index.html", 94),

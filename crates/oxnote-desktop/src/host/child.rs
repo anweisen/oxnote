@@ -1155,8 +1155,8 @@ impl ChildWindowHost {
 }
 
 impl Host for ChildWindowHost {
-  fn name(&self) -> &'static str {
-    "child window"
+  fn name(&self, lang: oxnote_i18n::Lang) -> &'static str {
+    oxnote_i18n::msg::host_child_window(lang)
   }
 
   fn step_touchpad(&mut self) -> bool {

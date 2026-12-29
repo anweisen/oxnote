@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
 use oxnote_core::{AssetSource, ContentHash};
 use oxnote_editor::Editor;
+use oxnote_i18n::{Lang, format, msg};
+use oxnote_import_one::ImportError;
 use oxnote_store::local::LocalInstallation;
 use oxnote_store::{FsStorage, Store, StoreError, asset_path, notebook_id_in};
 
@@ -71,15 +72,79 @@ pub fn is_store(path: &Path) -> bool {
   path.join("oxnote.json").is_file()
 }
 
+#[derive(Debug)]
+pub enum LoadError {
+  Device(std::io::Error),
+  Open(PathBuf, StoreError),
+  Import(PathBuf, ImportError),
+}
+
+impl LoadError {
+  pub fn message(&self, lang: Lang) -> String {
+    match self {
+      Self::Device(e) => msg::device_location(lang, &e.to_string()),
+      Self::Open(path, e) => msg::open_error(
+        lang,
+        msg::OpenError {
+          path: &path.to_string_lossy(),
+          error: &format::store_error(lang, e),
+        },
+      ),
+      Self::Import(path, e) => msg::import_error(
+        lang,
+        msg::ImportError {
+          path: &path.to_string_lossy(),
+          error: &import_error(lang, e),
+        },
+      ),
+    }
+  }
+}
+
+fn import_error(lang: Lang, e: &ImportError) -> String {
+  match e {
+    ImportError::Parse { .. } | ImportError::Io(..) => e.to_string(),
+    ImportError::ParserPanic { path, message } => msg::import_parser(
+      lang,
+      msg::ImportParser {
+        path: &path.to_string_lossy(),
+        error: message,
+      },
+    ),
+    ImportError::NoReadableSections { path, failures } => msg::import_no_sections(
+      lang,
+      msg::ImportNoSections {
+        path: &path.to_string_lossy(),
+        errors: &failures
+          .iter()
+          .map(|e| import_error(lang, e))
+          .collect::<Vec<_>>()
+          .join("; "),
+      },
+    ),
+    ImportError::NoBackupForDate { path, date } => msg::import_backup(
+      lang,
+      msg::ImportBackup {
+        path: &path.to_string_lossy(),
+        date: &date.to_string(),
+      },
+    ),
+    ImportError::Unsupported(path) => msg::import_unsupported(lang, &path.to_string_lossy()),
+    ImportError::NonUtf8Path(path) => msg::import_path(lang, &path.to_string_lossy()),
+    ImportError::InvalidPath { path, reason } => msg::import_invalid(lang, msg::ImportInvalid { path, reason }),
+    ImportError::MissingAsset(hash) => msg::import_missing(lang, &hash.to_string()),
+  }
+}
+
 /// Opens `path` with an editor: writable for a notebook folder (as this installation's device), read-only for
 /// OneNote files, which are imported in memory.
-pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor)> {
+pub fn load(path: &Path) -> Result<(Loaded, NotebookEditor), LoadError> {
   if is_store(path) {
-    let installation = LocalInstallation::new().context("finding a place for this device's id")?;
-    let notebook = notebook_id_in(&FsStorage::new(path)).with_context(|| format!("opening {}", path.display()))?;
+    let installation = LocalInstallation::new().map_err(LoadError::Device)?;
+    let notebook = notebook_id_in(&FsStorage::new(path)).map_err(|e| LoadError::Open(path.into(), e))?;
     return open_store(path, oxnote_store::local::snapshot_dir(notebook), installation);
   }
-  let import = oxnote_import_one::import_path(path).with_context(|| format!("importing {}", path.display()))?;
+  let import = oxnote_import_one::import_path(path).map_err(|e| LoadError::Import(path.into(), e))?;
   let loaded = Loaded {
     warnings: import.warnings.iter().map(ToString::to_string).collect(),
     assets: Box::new(import.assets),
@@ -95,17 +160,17 @@ fn open_store(
   path: &Path,
   cache: Option<PathBuf>,
   installation: LocalInstallation,
-) -> Result<(Loaded, NotebookEditor)> {
+) -> Result<(Loaded, NotebookEditor), LoadError> {
   let mut warnings = Vec::new();
   let cache = cache.filter(|dir| match std::fs::create_dir_all(dir) {
     Ok(()) => true,
     Err(e) => {
-      warnings.push(format!("snapshot cache {}: {e}", dir.display()));
+      warnings.push(format!("snapshot cache {}: {e}", dir.display())); // i18n-ok: log only
       false
     }
   });
   let opened = Store::open_as(FsStorage::new(path), cache.map(FsStorage::new), installation);
-  let mut store = opened.with_context(|| format!("opening {}", path.display()))?;
+  let mut store = opened.map_err(|e| LoadError::Open(path.into(), e))?;
   if store.is_read_only() {
     warnings.push(StoreError::ReadOnly.to_string());
   }
@@ -115,7 +180,7 @@ fn open_store(
   if store.needs_snapshot()
     && let Err(e) = store.write_snapshot()
   {
-    warnings.push(format!("writing the snapshot cache: {e}"));
+    warnings.push(format!("writing the snapshot cache: {e}")); // i18n-ok: log only
   }
   warnings.extend(store.warnings().iter().map(ToString::to_string));
   let sizes = store.meta().assets.values().map(|a| (a.hash, a.size)).collect();
@@ -299,6 +364,40 @@ mod tests {
     let path = dir.join("nb.oxnote");
     crate::write_synthetic_memory_notebook(&path, false).unwrap();
     path
+  }
+
+  #[test]
+  fn english_import_errors_read_like_the_importer() {
+    use oxnote_import_one::{BackupDate, ImportError::*};
+    let path = || PathBuf::from("a/b.one");
+    let io = || Io(path(), std::io::ErrorKind::NotFound.into());
+    let date: BackupDate = "2026-01-02".parse().unwrap();
+    for e in [
+      io(),
+      ParserPanic {
+        path: path(),
+        message: "x".into(),
+      },
+      NoReadableSections {
+        path: path(),
+        failures: vec![io(), Unsupported(path())],
+      },
+      NoBackupForDate { path: path(), date },
+      Unsupported(path()),
+      NonUtf8Path(path()),
+      InvalidPath {
+        path: "../x".into(),
+        reason: "leaves it",
+      },
+      MissingAsset(ContentHash::of(b"x")),
+    ] {
+      assert_eq!(import_error(Lang::En, &e), e.to_string());
+    }
+    let e = LoadError::Import(path(), Unsupported(path()));
+    assert_eq!(
+      e.message(Lang::En),
+      "importing a/b.one: a/b.one: unsupported input (expected a .one, .onetoc2 or a directory containing them)"
+    );
   }
 
   #[test]

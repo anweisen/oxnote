@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::language;
 use chrome::Palette;
 use gestures::{Gestures, Pad};
 use gpui::{
@@ -15,16 +16,17 @@ use gpui::{
   ScrollDelta, ScrollEvent, SharedString, Window, WindowBounds, WindowOptions, canvas, div, point, prelude::*, px, rgb,
   rgba, size, svg, uniform_list,
 };
-use messages::{Message, Messages};
+use messages::{Message, Messages, Text};
 use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
   Stroke, StrokeId,
 };
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{
-  CommandHost, CommandQueue, Dropped, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind,
-  Presets, Response, Sample, Settings, TextCaret, TextLinesRequest, TextPos, Tip, Tool, ToolSettings, UndoBatch,
+  CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind, Presets,
+  Response, Sample, Settings, TextCaret, TextLinesRequest, TextPos, Tip, Tool, ToolSettings, UndoBatch,
 };
+use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
 use crate::clock::EditClock;
@@ -86,15 +88,15 @@ struct Doc {
 
 impl Doc {
   /// A page that is away for the moment keeps its title.
-  fn title_for(&mut self, selected: Option<PageId>) {
+  fn title_for(&mut self, lang: Lang, selected: Option<PageId>) {
     match selected.map(|id| self.index.page(id)) {
-      Some(Some(page)) => self.page_title = page.display_title().to_owned(),
+      Some(Some(page)) => self.page_title = page.title.clone(),
       Some(None) => {}
       None => self.page_title.clear(),
     }
-    self.title = match self.page_title.as_str() {
-      "" => self.index.name.clone().into(),
-      page => format!("{page}  ·  {}", self.index.name).into(),
+    self.title = match selected {
+      None => self.index.name.clone().into(),
+      Some(_) => format!("{}  ·  {}", language::title(lang, &self.page_title), self.index.name).into(),
     };
   }
 
@@ -124,6 +126,9 @@ fn idle_flush() -> Duration {
     Duration::from_millis(ms.unwrap_or(5_000))
   })
 }
+
+/// How soon a window behind another one takes over the language chosen there.
+const LANGUAGE_LOOK: Duration = Duration::from_millis(500);
 
 /// How often the notebook folder is looked at.
 const LOOK: Duration = Duration::from_secs(2);
@@ -298,6 +303,10 @@ struct Viewer {
   toolbar: Rc<RefCell<Vec<Bounds<Pixels>>>>,
   /// Names and bounds of the pen row's controls, for automation.
   pen_row: Rc<RefCell<NamedBounds>>,
+  lang: Lang,
+  system_lang: Lang,
+  language_watch: gpui::Task<()>,
+  language_items: Rc<RefCell<Vec<Bounds<Pixels>>>>,
   settings: Settings,
   settings_file: SettingsFile,
   settings_open: bool,
@@ -331,16 +340,16 @@ struct Viewer {
   layout_commands: Vec<LayoutCommand>,
   gestures: Gestures,
   /// The error of the last look at the notebook folder: shown once, not with every look.
-  refresh_error: Option<String>,
+  refresh_error: Option<Text>,
   /// Why something waits to be stored, and the message about it, until nothing does.
-  waiting: Option<(String, SharedString)>,
+  waiting: Option<(Text, Text)>,
   closing: Option<Closing>,
   /// [`Viewer::made`] when the user was asked whether to lose what is not saved, `None` once it is saved.
   at_stake: Option<Made>,
   /// Gestures begun, undo steps and files accepted, to tell later ones from those the user was asked about.
   made: u64,
   /// Files accepted for the open notebook and not read yet: the number and names of each request.
-  reading: Vec<(u64, String)>,
+  reading: Vec<(u64, Text)>,
   /// How often something the user made was not stored.
   losses: u64,
   /// How many looks at the folder a gesture put off, and how long the last one that brought something had waited.
@@ -348,15 +357,16 @@ struct Viewer {
   looks: (u32, Duration),
   /// What the notebook was opened with, or that it is read-only.
   summary: SharedString,
+  opened: Option<(usize, usize, u64)>,
   /// Why edits are paused, as `sync` says that they are.
   paused: Option<SharedString>,
   /// One was refused since then.
   refused: bool,
   /// The notebook on its way, for as long as `loading` has one.
   loading_line: SharedString,
-  close_error: Option<SharedString>,
+  close_error: Option<Text>,
   /// Where a frame trace goes or went.
-  trace_note: Option<SharedString>,
+  trace_note: Option<Text>,
   /// Stopped trace writers kept so `shutdown` waits for their final flush.
   trace_writers: Vec<std::thread::JoinHandle<()>>,
   /// Rows of the page list built so far (automation stats).
@@ -494,11 +504,13 @@ fn failed(e: &EditorError) -> Failed {
   }
 }
 
+type Failure<'a> = &'a dyn Fn(Lang, &str) -> String;
+
 /// Why the same write may go through later: without the file, which every try can change.
-fn cause(e: &EditorError) -> String {
+fn cause(lang: Lang, e: &EditorError) -> String {
   match e {
     EditorError::Store(StoreError::Io { source, .. }) => source.to_string(),
-    e => e.to_string(),
+    e => format::editor_error(lang, e),
   }
 }
 
@@ -525,10 +537,10 @@ fn file_name(path: &std::path::Path) -> String {
 }
 
 /// The first ones by name.
-fn file_names(paths: &[PathBuf]) -> String {
+fn file_names(lang: Lang, paths: &[PathBuf]) -> String {
   let mut names: Vec<_> = paths.iter().take(3).map(|p| file_name(p)).collect();
   if let more @ 1.. = paths.len() - names.len() {
-    names.push(format!("{more} more"));
+    names.push(msg::more_count(lang, more as u64));
   }
   names.join(", ")
 }
@@ -559,7 +571,7 @@ impl Viewer {
       }
       self.selected = None;
     }
-    self.loading_line = format!("loading {}", path.display()).into();
+    self.loading_line = msg::loading_path(self.lang, &path.to_string_lossy()).into();
     let id = self.loading.start(path.clone());
     let claims = self.claims.clone();
     let t = Instant::now();
@@ -590,7 +602,7 @@ impl Viewer {
 
   fn loaded(
     &mut self,
-    result: anyhow::Result<(Loaded, NotebookEditor)>,
+    result: Result<(Loaded, NotebookEditor), crate::load::LoadError>,
     claim: Option<Claim>,
     took: Duration,
     cx: &mut Context<Self>,
@@ -598,9 +610,9 @@ impl Viewer {
     let (loaded, mut editor) = match result {
       Ok(opened) => opened,
       Err(e) => {
-        let why = format!("{e:#}");
+        let why = e.message(Lang::En);
         eprintln!("{why}");
-        self.fail(why.clone());
+        self.fail(Text::new(|l| e.message(l)));
         if let Some(a) = &mut self.automation {
           a.opened(crate::automation::protocol::Response::err(why));
         }
@@ -616,20 +628,12 @@ impl Viewer {
     }
     let index = editor.index();
     let pages = tree::pages(&index);
-    self.notices = Messages::default();
+    self.notices = Messages::new(self.lang);
     self.failures.clear();
     self.refresh_error = None;
     self.refused = false;
-    self.summary = format!(
-      "{} pages, {} warnings, loaded in {} ms",
-      pages.len(),
-      loaded.warnings.len(),
-      took.as_millis()
-    )
-    .into();
-    if editor.store().is_some_and(|s| s.is_read_only()) {
-      self.summary = StoreError::ReadOnly.to_string().into();
-    }
+    self.opened = Some((pages.len(), loaded.warnings.len(), took.as_millis() as u64));
+    self.update_summary(editor.store().is_some_and(|s| s.is_read_only()));
     for w in &loaded.warnings {
       eprintln!("warning: {w}");
     }
@@ -697,7 +701,7 @@ impl Viewer {
         Ok(()) => drop(doc.editor.take_delta()),
         Err(e) => {
           let stays = doc.editor.page_id().is_some();
-          self.edit_failed(&e, Some("Page not opened"));
+          self.edit_failed(&e, Some(&msg::page_not_opened));
           // what could not be saved stays in sight, on its page
           if stays {
             self.apply_delta(cx);
@@ -708,7 +712,7 @@ impl Viewer {
     }
     self.selected = page;
     if let Some(doc) = &mut self.doc {
-      doc.title_for(page);
+      doc.title_for(self.lang, page);
     }
     self.reset_view = true;
     self.nav.stop();
@@ -1250,40 +1254,40 @@ impl Viewer {
   }
 
   /// Takes the place of the last one, but not of one that waits for its turn.
-  fn feedback(&mut self, message: String) {
+  fn feedback(&mut self, message: Text) {
     if let Some(seen) = &self.around.notice {
       self.notices.remove(&seen.text);
     }
     self.notices.push(message);
   }
 
-  fn fail(&mut self, message: String) {
+  fn fail(&mut self, message: Text) {
     let gone = self.failures.push(message);
     // pushed out, not dismissed: the next look tells it again
-    if gone.is_some() && gone.as_deref() == self.refresh_error.as_deref() {
+    if gone.is_some() && gone.as_deref() == self.refresh_error.as_ref().map(|e| e.get(self.lang)).as_deref() {
       self.refresh_error = None;
     }
   }
 
   /// Something the user made was not stored: told until it is dismissed.
-  fn lose(&mut self, message: String) {
+  fn lose(&mut self, message: Text) {
     self.losses += 1;
     self.failures.push_lost(message);
   }
 
   /// Tells `e`, the end of any call into the editor. `undone`: what a command did not do, `None` for a gesture, typing
   /// and what stores them, which the editor keeps if it can and stores later.
-  fn edit_failed(&mut self, e: &EditorError, undone: Option<&str>) {
+  fn edit_failed(&mut self, e: &EditorError, undone: Option<Failure<'_>>) {
     let failed = failed(e);
     let kept = undone.is_none() && self.doc.as_ref().is_some_and(|d| d.editor.has_pending_input());
     match (failed, undone) {
-      (Failed::Notice, _) => self.feedback(e.to_string()),
-      (Failed::Failure, None) => self.fail(e.to_string()),
-      (Failed::Failure, Some(undone)) => self.fail(format!("{undone}. {e}")),
-      (_, Some(undone)) => self.lose(format!("{undone}. {}", cause(e))),
-      (Failed::Unstored, None) if kept => self.wait_for(&cause(e)),
+      (Failed::Notice, _) => self.feedback(Text::new(|l| format::editor_error(l, e))),
+      (Failed::Failure, None) => self.fail(Text::new(|l| format::editor_error(l, e))),
+      (Failed::Failure, Some(undone)) => self.fail(Text::new(|l| undone(l, &format::editor_error(l, e)))),
+      (_, Some(undone)) => self.lose(Text::new(|l| undone(l, &cause(l, e)))),
+      (Failed::Unstored, None) if kept => self.wait_for(Text::new(|l| cause(l, e))),
       (Failed::Unstored, None) => {
-        self.lose(format!("The last change was not saved and has to be done again. {e}"));
+        self.lose(Text::new(|l| msg::last_change(l, &format::editor_error(l, e))));
       }
       (Failed::Paused, None) => {}
     }
@@ -1297,21 +1301,19 @@ impl Viewer {
   }
 
   /// Once for each cause: it is tried again and again.
-  fn wait_for(&mut self, cause: &str) {
-    if self.waiting.as_ref().is_some_and(|(told, _)| told == cause) {
+  fn wait_for(&mut self, cause: Text) {
+    if self.waiting.as_ref().is_some_and(|(told, _)| told == &cause) {
       return;
     }
     self.waits_no_more();
-    let text = SharedString::from(format!(
-      "Changes are waiting to be saved. oxnote keeps trying. ({cause})"
-    ));
+    let text = Text::new(|l| msg::save_retrying(l, &cause.get(l)));
     self.failures.push_lost(text.clone());
-    self.waiting = Some((cause.into(), text));
+    self.waiting = Some((cause, text));
   }
 
   fn waits_no_more(&mut self) {
     if let Some((_, text)) = self.waiting.take() {
-      self.failures.remove(&text);
+      self.failures.remove(&text.get(self.lang));
     }
   }
 
@@ -1340,7 +1342,7 @@ impl Viewer {
     } else if self.loading.path().is_some() {
       self.loading_line.clone()
     } else if self.close_error.is_some() {
-      SharedString::new_static("Notebook kept open")
+      SharedString::new_static(msg::kept_open(self.lang))
     } else {
       self.summary.clone()
     }
@@ -1359,15 +1361,15 @@ impl Viewer {
     if (
       a.notice.as_ref(),
       a.failure.as_ref(),
-      &a.close_error,
-      &a.trace_note,
+      a.close_error.as_ref(),
+      a.trace_note.as_ref(),
       a.sync,
       a.nav,
     ) == (
       self.notices.newest(),
       self.failures.newest(),
-      &self.close_error,
-      &self.trace_note,
+      self.close_error.as_ref().map(|t| t.at(self.lang)),
+      self.trace_note.as_ref().map(|t| t.at(self.lang)),
       self.sync_open,
       nav,
     ) {
@@ -1379,8 +1381,8 @@ impl Viewer {
     self.around = Around {
       notice: self.notices.newest().cloned(),
       failure: self.failures.newest().cloned(),
-      close_error: self.close_error.clone(),
-      trace_note: self.trace_note.clone(),
+      close_error: self.close_error.as_ref().map(|t| t.get(self.lang)),
+      trace_note: self.trace_note.as_ref().map(|t| t.get(self.lang)),
       sync: self.sync_open,
       nav,
     };
@@ -1427,7 +1429,7 @@ impl Viewer {
     .detach();
   }
 
-  fn edit_ended(&mut self, result: EditResult, undone: Option<&str>) {
+  fn edit_ended(&mut self, result: EditResult, undone: Option<Failure<'_>>) {
     match result {
       Ok(()) => self.look_what_waits(),
       Err(e) => {
@@ -1527,14 +1529,14 @@ impl Viewer {
   fn command(
     &mut self,
     cx: &mut Context<Self>,
-    undone: &str,
+    undone: impl Fn(Lang, &str) -> String,
     f: impl FnOnce(&mut NotebookEditor) -> EditResult,
   ) -> bool {
     let Some(result) = self.with_editor(f) else {
       return false;
     };
     let done = result.is_ok();
-    self.edit_ended(result, Some(undone));
+    self.edit_ended(result, Some(&undone));
     self.edited(cx);
     done
   }
@@ -1561,7 +1563,7 @@ impl Viewer {
     if self.blank {
       return true;
     }
-    if sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store())).is_none() {
+    if sync_panel::edit_refusal(self.lang, self.doc.as_ref().and_then(|d| d.editor.store())).is_none() {
       return false;
     }
     self.show_paused();
@@ -2229,12 +2231,12 @@ impl Viewer {
     let editor = self.doc.as_ref().map(|d| &d.editor);
     let began = editor.is_some_and(|e| e.in_gesture());
     self.made += u64::from(began);
-    let undone = match editor.map(|e| e.tool()) {
-      _ if kind == PointerKind::Eraser => "Not erased",
-      Some(Tool::Eraser) => "Not erased",
-      Some(Tool::Lasso) => "Nothing selected",
-      Some(Tool::Text) => "The text was not opened",
-      _ => "The last stroke was not drawn",
+    let undone: Failure<'_> = match editor.map(|e| e.tool()) {
+      _ if kind == PointerKind::Eraser => &msg::not_erased,
+      Some(Tool::Eraser) => &msg::not_erased,
+      Some(Tool::Lasso) => &msg::nothing_selected,
+      Some(Tool::Text) => &msg::text_not_opened,
+      _ => &msg::stroke_not_drawn,
     };
     // nothing begins while a gesture before it waits
     let refused = result.is_err() && !began;
@@ -2426,9 +2428,7 @@ impl Viewer {
         cx.notify();
       }
       PenEvent::Retract(since) => {
-        self.command(cx, "The ink of the hand was not removed", |ed| {
-          ed.retract_touch(since).map(drop)
-        });
+        self.command(cx, msg::hand_ink_not_removed, |ed| ed.retract_touch(since).map(drop));
       }
       PenEvent::PenSeen => {}
     }
@@ -2638,10 +2638,7 @@ impl Viewer {
     if self.place() == place {
       return true;
     }
-    self.lose(format!(
-      "{} not inserted: the page was closed before the file was read",
-      file_names(paths)
-    ));
+    self.lose(Text::new(|l| msg::insert_closed(l, &file_names(l, paths))));
     cx.notify();
     false
   }
@@ -2651,7 +2648,7 @@ impl Viewer {
     if !self.inserts_at(place, &paths, cx) || self.refuse_paused(cx) {
       return;
     }
-    let reading = self.reads(file_names(&paths));
+    let reading = self.reads(Text::new(|l| file_names(l, &paths)));
     let read = cx.background_executor().spawn(async move {
       let bytes: Vec<_> = paths.iter().map(std::fs::read).collect();
       (paths, bytes)
@@ -2664,7 +2661,7 @@ impl Viewer {
           for (path, bytes) in paths.iter().zip(bytes) {
             match bytes {
               Ok(bytes) => this.insert_file(path, &bytes, cx),
-              Err(e) => this.fail(format!("{}: {e}", path.display())),
+              Err(e) => this.fail(format!("{}: {e}", path.display()).into()),
             }
           }
         }
@@ -2676,7 +2673,7 @@ impl Viewer {
   }
 
   /// Until it is taken out of [`Viewer::reading`] the notebook closes only if the user gives it up.
-  fn reads(&mut self, names: String) -> u64 {
+  fn reads(&mut self, names: Text) -> u64 {
     self.made += 1;
     self.reading.push((self.made, names));
     self.made
@@ -2685,23 +2682,23 @@ impl Viewer {
   fn insert_file(&mut self, path: &std::path::Path, bytes: &[u8], cx: &mut Context<Self>) {
     self.flush_commands(None, None, cx);
     let name = file_name(path);
-    let undone = format!("{name} not inserted");
+    let undone = |l, error: &str| msg::not_inserted(l, msg::NotInserted { name: &name, error });
     let at = oxnote_core::Point::new(self.view.origin.x + 24.0, self.view.origin.y + 24.0);
     if bytes.starts_with(b"%PDF") {
       let options = PdfInsert {
         file_name: Some(name.clone()),
         ..Default::default()
       };
-      self.command(cx, &undone, |e| e.insert_pdf(bytes, at, options).map(drop));
+      self.command(cx, undone, |e| e.insert_pdf(bytes, at, options).map(drop));
       return;
     }
     let Some(dims) = oxnote_canvas::image_size(bytes) else {
-      self.feedback(format!("{}: not an image or PDF", path.display()));
+      self.feedback(Text::new(|l| msg::not_image_pdf(l, &path.to_string_lossy())));
       return;
     };
     // at most 80 % of the visible width
     let visible = f32::from(self.canvas_bounds.size.width) / (oxnote_canvas::PX_PER_PT * self.view.zoom.max(0.01));
-    self.command(cx, &undone, |e| {
+    self.command(cx, undone, |e| {
       e.insert_image(bytes, dims, at, visible * 0.8, Some(name.as_str()))
         .map(drop)
     });
@@ -2713,8 +2710,8 @@ impl Viewer {
       .as_ref()
       .and_then(|d| d.editor.store())
       .map(|s| s.sync_status());
-    self.sync_label = chrome::SyncButton::of(self.sync.as_ref());
-    let why = sync_panel::edit_refusal(self.doc.as_ref().and_then(|d| d.editor.store()));
+    self.sync_label = chrome::SyncButton::of(self.lang, self.sync.as_ref());
+    let why = sync_panel::edit_refusal(self.lang, self.doc.as_ref().and_then(|d| d.editor.store()));
     self.refused &= why.is_some();
     self.paused = why.map(Into::into);
   }
@@ -2912,7 +2909,7 @@ impl Viewer {
         })
         .when_some(a.close_error.clone(), |d, message| {
           let give_up = cx.listener(|this, _, window, cx| this.give_up(window, cx));
-          let button = p.button("give-up", "Close and lose them").on_click(give_up);
+          let button = p.button("give-up", msg::close_lose(self.lang)).on_click(give_up);
           d.child(
             div()
               .flex()
@@ -2932,6 +2929,7 @@ impl Viewer {
             cx.notify();
           });
           d.child(p.banner(
+            self.lang,
             ["failure", "dismiss-failure"],
             message,
             self.banners[0].clone(),
@@ -2944,7 +2942,13 @@ impl Viewer {
             this.notices.remove(&shown);
             cx.notify();
           });
-          d.child(p.banner(["notice", "dismiss-notice"], message, self.banners[1].clone(), dismiss))
+          d.child(p.banner(
+            self.lang,
+            ["notice", "dismiss-notice"],
+            message,
+            self.banners[1].clone(),
+            dismiss,
+          ))
         }),
     )
   }
@@ -2956,6 +2960,82 @@ impl Viewer {
       96.
     };
     px((f32::from(window.viewport_size().width) - dock - 112.).clamp(220., 320.))
+  }
+
+  fn update_summary(&mut self, read_only: bool) {
+    self.summary = match self.opened {
+      None => msg::no_notebook(self.lang).into(),
+      Some(_) if read_only => format::store_error(self.lang, &StoreError::ReadOnly).into(),
+      Some((pages, warnings, ms)) => language::loaded(self.lang, pages, warnings, ms).into(),
+    };
+  }
+
+  fn set_language(&mut self, selected: Option<Lang>, window: &mut Window, cx: &mut Context<Self>) {
+    self.lay_out_by(window, cx, move |this, _, cx| {
+      set_choice(&mut this.settings, selected);
+      this.settings_file.save(&this.settings);
+      this.apply_language(cx);
+    });
+  }
+
+  /// Every window is a process of its own. The one in front is where a language is chosen, so only the others look
+  /// again and again, and each looks once when it comes to the front.
+  fn watch_language(&mut self, front: bool, cx: &mut Context<Self>) {
+    let Some(path) = self.settings_file.path().map(PathBuf::from) else {
+      return;
+    };
+    self.language_watch = cx.spawn(async move |this, cx| {
+      loop {
+        let Ok(saves) = this.update(cx, |this, _| this.settings_file.saves()) else {
+          return;
+        };
+        let path = path.clone();
+        let stored = cx
+          .background_executor()
+          .spawn(async move { crate::settings::stored_language(&path) })
+          .await;
+        let looked = this.update(cx, |this, cx| {
+          // a new language can move the canvas, but not under a pointer
+          if this.touched() {
+            return false;
+          }
+          if let Some(stored) = stored
+            && this.settings_file.changed_elsewhere(saves, stored)
+            && this.settings.language != stored
+          {
+            this.settings.language = stored;
+            this.apply_language(cx);
+          }
+          true
+        });
+        if front && looked.unwrap_or(true) {
+          return;
+        }
+        cx.background_executor().timer(LANGUAGE_LOOK).await;
+      }
+    });
+  }
+
+  fn apply_language(&mut self, cx: &mut Context<Self>) {
+    self.lang = choice(&self.settings).unwrap_or(self.system_lang);
+    if let Some(doc) = &mut self.doc {
+      doc.title_for(self.lang, self.selected);
+    }
+    if let Some(path) = self.loading.path() {
+      self.loading_line = msg::loading_path(self.lang, &path.to_string_lossy()).into();
+    }
+    self.update_sync();
+    self.update_summary(
+      self
+        .doc
+        .as_ref()
+        .and_then(|d| d.editor.store())
+        .is_some_and(|s| s.is_read_only()),
+    );
+    self.failures.translate(self.lang);
+    self.notices.translate(self.lang);
+    self.redraw = true;
+    cx.notify();
   }
 
   fn settings_panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2973,7 +3053,7 @@ impl Viewer {
           .id(("settings-response", i))
           .track_focus(&self.settings_option_focus[i])
           .role(gpui::Role::RadioButton)
-          .aria_label(opt.label)
+          .aria_label(format::pressure(self.lang, opt.response))
           .aria_selected(selected)
           .w_full()
           .px(px(10.0))
@@ -3007,14 +3087,14 @@ impl Viewer {
                     d.child(div().size(px(6.0)).rounded_full().bg(rgb(p.text)))
                   }),
               )
-              .child(opt.label),
+              .child(format::pressure(self.lang, opt.response)),
           )
           .child(
             div()
               .pl(px(22.0))
               .text_xs()
               .text_color(rgb(if selected { p.text } else { p.muted }))
-              .child(opt.description),
+              .child(format::pressure_description(self.lang, opt.response)),
           )
           .on_click(cx.listener(move |this, _, window, cx| {
             this.set_pressure_response(opt.response, cx);
@@ -3022,6 +3102,17 @@ impl Viewer {
           })),
       );
     }
+    let selected = choice(&self.settings);
+    let languages = std::iter::once((None, "system", msg::language_system(self.lang)))
+      .chain(LANGUAGES.iter().map(|&(lang, tag, name)| (Some(lang), tag, name)));
+    let buttons = languages
+      .map(|(lang, tag, name)| {
+        p.toggle(tag, name, lang == selected)
+          .tab_index(7)
+          .on_click(cx.listener(move |this, _, window, cx| this.set_language(lang, window, cx)))
+      })
+      .collect::<Vec<_>>();
+    let language_items = self.language_items.clone();
     let panel_bounds = self.settings_panel.clone();
     let item_bounds = self.settings_items.clone();
     div()
@@ -3047,7 +3138,7 @@ impl Viewer {
             div()
               .font_weight(gpui::FontWeight::SEMIBOLD)
               .text_size(px(16.))
-              .child("Settings"),
+              .child(msg::settings(self.lang)),
           )
           .child(self.appearance_controls(cx))
           .child(
@@ -3055,7 +3146,11 @@ impl Viewer {
               .flex()
               .flex_col()
               .gap(px(6.0))
-              .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Pen pressure"))
+              .child(
+                div()
+                  .font_weight(gpui::FontWeight::SEMIBOLD)
+                  .child(msg::pen_pressure(self.lang)),
+              )
               .child(
                 div()
                   .flex()
@@ -3066,16 +3161,47 @@ impl Viewer {
                   })
                   .children(options),
               ),
+          )
+          .child(
+            div()
+              .flex()
+              .flex_none()
+              .flex_col()
+              .gap_1()
+              .child(msg::language(self.lang))
+              .child(
+                div()
+                  .flex()
+                  .flex_wrap()
+                  .gap_1()
+                  .on_children_prepainted(move |bounds, _, _| *language_items.borrow_mut() = bounds)
+                  .children(buttons),
+              ),
           ),
       )
   }
 
   fn sync_panel(&self, window: &Window) -> impl IntoElement {
     let p = self.palette();
-    let rows = self.sync.as_ref().map(SyncStatus::lines).unwrap_or_default();
+    let rows = self
+      .sync
+      .as_ref()
+      .map(|s| {
+        format::sync_lines(
+          self.lang,
+          s,
+          self
+            .doc
+            .as_ref()
+            .and_then(|d| d.editor.store())
+            .and_then(|s| s.header_error())
+            .as_ref(),
+        )
+      })
+      .unwrap_or_default();
     let summary = self.sync.as_ref().map_or_else(
-      || "This notebook is imported from OneNote and is not synced.".to_string(),
-      |s| s.summary(),
+      || msg::sync_import(self.lang).to_string(),
+      |s| format::sync_summary(self.lang, s),
     );
     div()
       .id("sync-panel")
@@ -3093,7 +3219,7 @@ impl Viewer {
         div()
           .text_size(px(16.))
           .font_weight(gpui::FontWeight::SEMIBOLD)
-          .child("Sync"),
+          .child(msg::sync(self.lang)),
       )
       .child(div().pb_1().child(summary))
       .child(
@@ -3222,7 +3348,7 @@ impl Viewer {
         self.refreshed(None);
         self.edit_failed(&e, None);
       }
-      Err(e) => self.refreshed(Some(e.to_string())),
+      Err(e) => self.refreshed(Some(Text::new(|l| format::editor_error(l, &e)))),
     }
     done
   }
@@ -3230,20 +3356,16 @@ impl Viewer {
   /// Says what another device deleted the text box or page of before it was stored. No call into the editor fails for it.
   fn tell_dropped(&mut self) -> bool {
     let Some(doc) = &mut self.doc else { return false };
-    let Dropped { texts, strokes } = doc.editor.take_dropped();
-    let message = match (texts, strokes) {
-      (0, 0) => return false,
-      (_, 0) => "Your last text was not saved: its text box or page was deleted on another device.",
-      (0, 1) => "Your last stroke was not saved: its page was deleted on another device.",
-      (0, _) => "Your last strokes were not saved: their page was deleted on another device.",
-      _ => "Your last text and strokes were not saved: what they were on was deleted on another device.",
+    let dropped = doc.editor.take_dropped();
+    let Some(message) = format::dropped(Lang::En, dropped) else {
+      return false;
     };
     eprintln!("{message}");
-    self.lose(message.into());
+    self.lose(Text::new(|l| format::dropped(l, dropped).expect("nonempty")));
     true
   }
 
-  fn refreshed(&mut self, error: Option<String>) {
+  fn refreshed(&mut self, error: Option<Text>) {
     if self.refresh_error != error
       && let Some(e) = &error
     {
@@ -3261,44 +3383,58 @@ impl Viewer {
     let page = doc.editor.page_id();
     if page.is_some() {
       self.selected = page;
-      doc.title_for(page);
+      doc.title_for(self.lang, page);
     } else if let Some(first) = tree::pages(&doc.index).first().copied() {
       self.select(Some(first), cx);
     } else {
       self.selected = None;
-      doc.title_for(None);
+      doc.title_for(self.lang, None);
       if !self.blank {
         self.clear_canvas();
       }
     }
   }
 
-  fn save_doc(&mut self) -> Result<(), String> {
+  fn save_doc(&mut self) -> Result<(), Text> {
     let saved = self.save_edits();
     self.tell_dropped();
     if !self.reading.is_empty() {
-      let names: Vec<_> = self.reading.iter().map(|(_, names)| names.as_str()).collect();
-      let reading = format!("Still being read: {}.", names.join(", "));
-      return Err(match saved {
-        Ok(()) => reading,
-        Err(e) => format!("{e} {reading}"),
-      });
+      return Err(Text::new(|l| {
+        let names = &self
+          .reading
+          .iter()
+          .map(|(_, names)| names.get(l))
+          .collect::<Vec<_>>()
+          .join(", ");
+        match &saved {
+          Ok(()) => msg::reading(l, names),
+          Err(e) => msg::save_reading(
+            l,
+            msg::SaveReading {
+              error: &e.get(l),
+              names,
+            },
+          ),
+        }
+      }));
     }
     saved?;
     self.close_error = None;
     Ok(())
   }
 
-  fn save_edits(&mut self) -> Result<(), String> {
+  fn save_edits(&mut self) -> Result<(), Text> {
     if let Some(doc) = &mut self.doc {
       if let Err(e) = doc.editor.text_blur() {
-        return Err(format!("Text not saved. {e}."));
+        return Err(Text::new(|l| msg::text_not_saved(l, &format::editor_error(l, &e))));
       }
       if doc.editor.has_pending_input() {
-        let why = sync_panel::edit_refusal(doc.editor.store());
-        let why = why.or(self.waiting.as_ref().map(|(cause, _)| format!("{cause}.")));
-        let why = why.unwrap_or_else(|| EditorError::NotStored.to_string());
-        return Err(format!("Changes not saved. {why}"));
+        return Err(Text::new(|l| {
+          let why = sync_panel::edit_refusal(l, doc.editor.store())
+            .or_else(|| self.waiting.as_ref().map(|(cause, _)| format!("{}.", cause.get(l))))
+            .unwrap_or_else(|| format::editor_error(l, &EditorError::NotStored));
+          msg::changes_not_saved(l, &why)
+        }));
       }
     }
     Ok(())
@@ -3321,20 +3457,20 @@ impl Viewer {
     }
     // what was made last is lost: said before the window is gone, the next try closes
     if saved.is_ok() && self.losses != losses {
-      saved = Err("The last changes could not be saved.".into());
+      saved = Err(Text::new(|l| msg::save_failed(l).into()));
     }
     if let Err(e) = saved {
       // the editor shows the stroke that ended here; the pen may still be down
       if let Some(pen) = self.host.pen_input() {
         pen.forget_stroke();
       }
-      let message = format!("{e} Notebook kept open.");
-      eprintln!("{message}");
+      let message = Text::new(|l| msg::close_failed(l, &e.get(l)));
+      eprintln!("{}", message.get(Lang::En));
       self.closing = Some(closing);
       self.at_stake = Some(self.made_by_now());
-      self.close_error = Some(message.clone().into());
+      self.close_error = Some(message.clone());
       cx.notify();
-      return Err(message);
+      return Err(message.get(self.lang).to_string());
     }
     Ok(())
   }
@@ -3458,7 +3594,7 @@ impl Viewer {
                 }
               }
               Err(e) => {
-                this.fail(format!("writing the snapshot cache: {e}"));
+                this.fail(Text::new(|l| msg::cache_write(l, &format::store_error(l, &e))));
                 this.flush_backoff.failed(Instant::now());
               }
             }
@@ -3584,7 +3720,7 @@ impl Viewer {
     });
     if let Some(result) = result {
       self.made += 1;
-      self.edit_ended(result, Some("Not deleted"));
+      self.edit_ended(result, Some(&msg::not_deleted));
     }
     true
   }
@@ -3596,7 +3732,7 @@ impl Viewer {
       return;
     }
     let Some((document, _)) = self.split_selection().0.first().copied() else {
-      self.feedback("Select a PDF page with Lasso to replace its PDF.".into());
+      self.feedback(Text::new(|l| msg::select_pdf(l).into()));
       cx.notify();
       return;
     };
@@ -3619,7 +3755,7 @@ impl Viewer {
   /// document stays where it is.
   fn replace_pdf_by(&mut self, document: DocumentId, path: PathBuf, watch: u64, cx: &mut Context<Self>) {
     // chosen in the dialog for a notebook that is closed by now: nothing here waits for it
-    let reading = (self.watch == watch).then(|| self.reads(file_name(&path)));
+    let reading = (self.watch == watch).then(|| self.reads(file_name(&path).into()));
     let read = cx.background_executor().spawn(async move {
       let bytes = std::fs::read(&path);
       (path, bytes)
@@ -3631,12 +3767,10 @@ impl Viewer {
         match bytes {
           _ if this.watch != watch => {
             let name = file_name(&path);
-            this.lose(format!(
-              "PDF not replaced by {name}: its notebook was closed before the file was read"
-            ));
+            this.lose(Text::new(|l| msg::replace_closed(l, &name)));
           }
           Ok(bytes) => this.replace_pdf(document, bytes, cx),
-          Err(e) => this.fail(format!("{}: {e}", path.display())),
+          Err(e) => this.fail(format!("{}: {e}", path.display()).into()),
         }
         this.look_what_waits();
         cx.notify();
@@ -3646,23 +3780,30 @@ impl Viewer {
   }
 
   fn replace_pdf(&mut self, document: DocumentId, bytes: Vec<u8>, cx: &mut Context<Self>) {
-    const UNDONE: &str = "PDF not replaced";
     self.flush_commands(None, None, cx);
     let Some(doc) = &self.doc else { return };
     // the plan reads both PDFs' text; fine for lecture-sized files on the UI thread, a worker later for huge ones
     let plan = match doc.editor.replace_pdf_plan(document, bytes) {
       Ok(plan) => plan,
       Err(e) => {
-        self.edit_failed(&e, Some(UNDONE));
+        self.edit_failed(&e, Some(&msg::pdf_not_replaced));
         cx.notify();
         return;
       }
     };
     let (same, changed, new, removed) = plan.plan.counts();
-    if self.command(cx, UNDONE, |e| e.apply_replace(&plan, true)) {
-      self.feedback(format!(
-        "PDF replaced: {same} unchanged, {changed} changed, {new} new, {removed} hidden pages"
-      ));
+    if self.command(cx, msg::pdf_not_replaced, |e| e.apply_replace(&plan, true)) {
+      self.feedback(Text::new(|l| {
+        msg::pdf_replaced(
+          l,
+          msg::PdfReplaced {
+            same: same as u64,
+            changed: changed as u64,
+            added: new as u64,
+            removed: removed as u64,
+          },
+        )
+      }));
     }
   }
 
@@ -3673,24 +3814,25 @@ impl Viewer {
     tool: Option<Tool>,
     cx: &mut Context<Self>,
   ) -> impl IntoElement {
+    let compact = s.place == Dock::Top && s.width < 610.;
     Palette::new(s.light)
       .toggle(
         id,
         if tool == Some(Tool::Eraser) && s.shown != s.tool {
-          if label.is_empty() { "*" } else { "Temp" }
+          if compact { "*" } else { msg::tool_temp(s.lang) }
+        } else if compact {
+          ""
         } else {
           label
         },
         s.shown == tool,
       )
       .aria_label(if tool == Some(Tool::Eraser) && s.shown != s.tool {
-        "Temporary eraser"
+        msg::temporary_eraser(s.lang)
       } else {
-        id.trim_start_matches("t-")
+        label
       })
-      .when(tool == Some(Tool::Eraser), |d| {
-        d.w(px(if label.is_empty() { 44. } else { 84. }))
-      })
+      .when(tool == Some(Tool::Eraser), |d| d.w(px(if compact { 44. } else { 84. })))
       .when(s.place != Dock::Top, |d| d.w(px(92.)))
       .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
   }
@@ -3709,15 +3851,15 @@ impl Viewer {
       .flex_wrap()
       .min_w_0()
       .child(
-        p.button("open-file", "Open file")
+        p.button("open-file", msg::cmd_open_file(self.lang))
           .on_click(cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
       )
       .child(
-        p.button("open-folder", "Open folder")
+        p.button("open-folder", msg::cmd_open_folder(self.lang))
           .on_click(cx.listener(|this, _, _, cx| this.prompt_open(true, cx))),
       )
       .child(
-        p.button("fit", "Fit width")
+        p.button("fit", msg::cmd_fit_width(self.lang))
           .on_click(cx.listener(|this, _, window, cx| {
             this.fit_width(window);
             cx.notify();
@@ -3726,24 +3868,32 @@ impl Viewer {
       .when_some(self.host.pen_input(), |d, pen| {
         let draws = pen.router.borrow().touch_draws();
         d.child(
-          p.toggle("touch", if draws { "Touch: draw" } else { "Touch: pan" }, draws)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
+          p.toggle(
+            "touch",
+            if draws {
+              msg::touch_draw(self.lang)
+            } else {
+              msg::touch_pan(self.lang)
+            },
+            draws,
+          )
+          .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
         )
       })
       .child(
-        p.button("insert", "Insert...")
+        p.button("insert", msg::cmd_insert(self.lang))
           .on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
       )
       .child(
-        p.button("replace-pdf", "Replace PDF...")
+        p.button("replace-pdf", msg::cmd_replace_pdf(self.lang))
           .on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
       )
       .child(
-        p.button("undo", "Undo")
+        p.button("undo", msg::cmd_undo(self.lang))
           .on_click(cx.listener(|this, _, _, cx| this.queue_undo(false, cx))),
       )
       .child(
-        p.button("redo", "Redo")
+        p.button("redo", msg::cmd_redo(self.lang))
           .on_click(cx.listener(|this, _, _, cx| this.queue_redo(false, cx))),
       )
   }
@@ -3751,7 +3901,6 @@ impl Viewer {
   fn pen_row(&self, s: &chrome::DockState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let (p, width) = (Palette::new(s.light), s.width);
     let side = s.place != Dock::Top;
-    let compact = !side && width < 610.;
     let mut names = Vec::new();
     let mut items = Vec::new();
     if let Some((tool, chosen)) = s.pen {
@@ -3766,7 +3915,7 @@ impl Viewer {
             .tab_index(12)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .role(gpui::Role::Button)
-            .aria_label(color.name)
+            .aria_label(format::color(s.lang, color))
             .aria_selected(chosen.color == color)
             .flex_none()
             .focus_visible(move |s| s.bg(rgb(p.accent)))
@@ -3796,7 +3945,7 @@ impl Viewer {
             .tab_index(13)
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .role(gpui::Role::Button)
-            .aria_label(format!("{width} mm"))
+            .aria_label(format!("{width} mm")) // i18n-ok: SI unit
             .aria_selected(chosen.width_mm == width)
             .flex_none()
             .border_2()
@@ -3830,7 +3979,7 @@ impl Viewer {
               .items_center()
               .child(p.stroke_sample(chosen.color.color, chosen.width_mm)),
           )
-          .child(format!("{} mm", chosen.width_mm))
+          .child(format!("{} mm", chosen.width_mm)) // i18n-ok: SI unit
           .into_any_element(),
       );
     }
@@ -3865,52 +4014,46 @@ impl Viewer {
           .flex_none()
           .gap(px(2.))
           .when(side, |d| d.flex_col())
-          .child(Self::tool_button(
-            s,
-            "t-hand",
-            if compact { "" } else { "Hand" },
-            None,
-            cx,
-          ))
+          .child(Self::tool_button(s, "t-hand", msg::tool_hand(s.lang), None, cx))
           .child(Self::tool_button(
             s,
             "t-pen",
-            if compact { "" } else { "Pen" },
+            msg::tool_pen(s.lang),
             Some(Tool::Pen),
             cx,
           ))
           .child(Self::tool_button(
             s,
             "t-pencil",
-            if compact { "" } else { "Pencil" },
+            msg::tool_pencil(s.lang),
             Some(Tool::Pencil),
             cx,
           ))
           .child(Self::tool_button(
             s,
             "t-marker",
-            if compact { "" } else { "Marker" },
+            msg::tool_marker(s.lang),
             Some(Tool::Highlighter),
             cx,
           ))
           .child(Self::tool_button(
             s,
             "t-eraser",
-            if compact { "" } else { "Eraser" },
+            msg::tool_eraser(s.lang),
             Some(Tool::Eraser),
             cx,
           ))
           .child(Self::tool_button(
             s,
             "t-lasso",
-            if compact { "" } else { "Lasso" },
+            msg::tool_lasso(s.lang),
             Some(Tool::Lasso),
             cx,
           ))
           .child(Self::tool_button(
             s,
             "t-text",
-            if compact { "" } else { "Text" },
+            msg::tool_text(s.lang),
             Some(Tool::Text),
             cx,
           )),
@@ -3948,7 +4091,7 @@ impl Viewer {
     }
     let b = self.bench.as_mut().unwrap();
     if b.frames >= BENCH_FRAMES {
-      println!("host: {}", self.host.name());
+      println!("host: {}", self.host.name(Lang::En));
       if let Some(doc) = &self.doc
         && let Some(page) = tree::page(&doc.index, b.largest)
       {
@@ -3959,17 +4102,17 @@ impl Viewer {
           page.ink_points
         );
       }
-      let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0} ms"));
+      let ms = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.0} ms")); // i18n-ok: benchmark output
       println!(
         "since start: window painted {}, first page shown {} (incl. notebook load, GPU and font setup)",
         ms(self.window_ms),
         ms(self.first_page_ms)
       );
       b.switch_ms
-        .print("page switch to largest page (click to first frame with it, GPU idle)");
-      b.prepare_ms.print("  of which prepare on the worker");
-      b.render_ms.print("frame: set view + render + GPU idle");
-      b.interval_ms.print("frame interval while animating");
+        .print("page switch to largest page (click to first frame with it, GPU idle)"); // i18n-ok: benchmark output
+      b.prepare_ms.print("  of which prepare on the worker"); // i18n-ok: benchmark output
+      b.render_ms.print("frame: set view + render + GPU idle"); // i18n-ok: benchmark output
+      b.interval_ms.print("frame interval while animating"); // i18n-ok: benchmark output
       self.bench = None;
       self.try_shutdown(window, cx);
       return;
@@ -4020,19 +4163,37 @@ impl Viewer {
     let note = match trace::stop() {
       Some((path, writer)) => {
         self.trace_writers.push(writer);
-        format!("Frame trace saved: {}", path.display())
+        Text::new(|l| msg::trace_saved(l, &path.to_string_lossy()))
       }
       None => {
         let secs = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
         let dir = oxnote_store::local::settings_file().unwrap_or_else(|| std::env::temp_dir().join("settings.json"));
         let path = dir.with_file_name("traces").join(format!("frames-{secs}.jsonl"));
         match trace::start(&path) {
-          Ok(()) => format!("Tracing frames to {} (Ctrl+Shift+T ends it)", path.display()),
-          Err(e) => format!("No frame trace: {}: {e}", path.display()),
+          Ok(()) => Text::new(|l| {
+            let (ctrl, shift) = language::keys(l);
+            msg::trace_started(
+              l,
+              msg::TraceStarted {
+                ctrl,
+                shift,
+                path: &path.to_string_lossy(),
+              },
+            )
+          }),
+          Err(e) => Text::new(|l| {
+            msg::trace_failed(
+              l,
+              msg::TraceFailed {
+                path: &path.to_string_lossy(),
+                error: &e.to_string(),
+              },
+            )
+          }),
         }
       }
     };
-    self.trace_note = Some(note.into());
+    self.trace_note = Some(note);
     self.redraw = true;
     cx.notify();
   }
@@ -4111,6 +4272,7 @@ impl Viewer {
   fn row(&self, i: usize, tree: &Tree, focused: bool, cx: &mut Context<Self>) -> impl IntoElement {
     let p = self.palette();
     let row = &tree.rows[i];
+    let label = row.display(self.lang);
     let kind = row.kind;
     let selected = matches!(kind, RowKind::Page(id) if Some(id) == self.selected);
     let branch = tree.rows.get(i + 1).is_some_and(|next| next.depth > row.depth);
@@ -4151,7 +4313,7 @@ impl Viewer {
           .when(branch, |d| {
             d.role(gpui::Role::Button)
               .aria_expanded(expanded)
-              .aria_label(format!("Toggle {}", row.label))
+              .aria_label(msg::toggle_item(self.lang, label))
               .focus_visible(move |s| s.bg(rgb(p.selected)))
               .cursor_pointer()
               .text_color(rgb(p.muted))
@@ -4170,8 +4332,8 @@ impl Viewer {
           .border_color(if focused { rgb(p.accent) } else { rgba(0) })
           .rounded(px(4.))
           .focus_visible(move |s| s.border_color(rgb(p.accent)))
-          .aria_label(row.label.clone())
-          .child(row.label.clone())
+          .aria_label(label.to_owned())
+          .child(label.to_owned())
           .when(branch || matches!(kind, RowKind::Page(_)), |d| {
             d.role(gpui::Role::TreeItem)
               .aria_selected(selected)
@@ -4487,7 +4649,7 @@ impl Render for Viewer {
                     .rounded_md()
                     .bg(rgb(p.rail))
                     .child(overlay_probe(entity.clone()))
-                    .child("Loading..."),
+                    .child(msg::loading(self.lang)),
                 )
               })
               .child(
@@ -4500,7 +4662,7 @@ impl Render for Viewer {
                   .rounded_md()
                   .bg(rgb(p.rail))
                   .child(overlay_probe(entity))
-                  .child(format!("{:.0}%", self.view.zoom * 100.0)),
+                  .child(msg::zoom_level(self.lang, (self.view.zoom * 100.0).round() as u64)),
               ),
           )
           .children(right)
@@ -4566,6 +4728,8 @@ pub fn run(mut opts: Options) {
           cx.new(|cx| {
             let mut settings_file = SettingsFile::new(oxnote_store::local::settings_file());
             let settings = settings_file.load();
+            let system_lang = language::system();
+            let lang = choice(&settings).unwrap_or(system_lang);
             let mut v = Viewer {
               title_drag: Default::default(),
               tree_focus: cx.focus_handle().tab_stop(true).tab_index(20),
@@ -4609,6 +4773,10 @@ pub fn run(mut opts: Options) {
               toolbar: Rc::default(),
               pen_row: Rc::default(),
               settings,
+              lang,
+              system_lang,
+              language_watch: gpui::Task::ready(()),
+              language_items: Rc::default(),
               settings_file,
               settings_open: false,
               settings_closing: false,
@@ -4625,8 +4793,8 @@ pub fn run(mut opts: Options) {
               ctrl: false,
               router: InputRouter::default(),
               mouse: None,
-              notices: Messages::default(),
-              failures: Messages::default(),
+              notices: Messages::new(lang),
+              failures: Messages::new(lang),
               around: Around {
                 nav: true,
                 ..Default::default()
@@ -4643,7 +4811,8 @@ pub fn run(mut opts: Options) {
               at_stake: None,
               made: 0,
               reading: Vec::new(),
-              summary: "no notebook".into(),
+              summary: msg::no_notebook(lang).into(),
+              opened: None,
               paused: None,
               refused: false,
               loading_line: SharedString::default(),
@@ -4691,7 +4860,7 @@ pub fn run(mut opts: Options) {
               hits_after_paint: false,
               hits_steps: 0,
               sync: None,
-              sync_label: chrome::SyncButton::of(None),
+              sync_label: chrome::SyncButton::of(lang, None),
               sync_open: false,
               page_bounds: None,
               prepared: 0,
@@ -4708,6 +4877,7 @@ pub fn run(mut opts: Options) {
               commands_left: false,
               automation: automation_channel.map(automation::Automation::new),
             };
+            v.watch_language(false, cx);
             if v.automation.is_some() {
               v.host.hover().set_unpaced();
               automation::start_polling(window, cx);
@@ -4750,6 +4920,8 @@ pub fn run(mut opts: Options) {
                 this.commands.cancel_all_repeats();
               }
               this.activation_changed(active, window, cx);
+              // driven windows are all in front for the rest of the app, not here
+              this.watch_language(window.is_window_active() && this.automation.is_none(), cx);
               trace::active(window.is_window_active());
               this.last_modifiers.activation_changed(
                 window.is_window_active(),
@@ -4763,7 +4935,7 @@ pub fn run(mut opts: Options) {
             // A platform quit can bypass window close. GPUI no longer allows a veto here.
             cx.on_app_quit(|this, _| {
               if let Err(e) = this.save_doc() {
-                eprintln!("Exiting with unsaved changes: {e}");
+                eprintln!("Exiting with unsaved changes: {}", e.get(Lang::En));
               }
               // blocks: GPUI gives up on a returned future after 200 ms, and a large page takes longer to save
               pollster::block_on(async {
@@ -4981,7 +5153,7 @@ impl CommandHost for DesktopCommandHost<'_, '_, '_> {
 
   fn record_result(&mut self, res: Result<(), EditorError>) {
     self.viewer.made += 1;
-    self.viewer.edit_ended(res, Some("Not undone or redone"));
+    self.viewer.edit_ended(res, Some(&msg::not_undone));
   }
 }
 

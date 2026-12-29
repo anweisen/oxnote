@@ -86,14 +86,12 @@ impl<S: PartState> Part<S> {
 
   pub fn show(&mut self, state: S, window: &Window) -> gpui::AnyElement {
     // GPUI collects the accessibility tree while building: a piece that is not built is missing in it
-    let same = self.shown.as_ref() == Some(&state) && !window.is_a11y_active();
-    let size = state.size();
-    self.shown = Some(state);
-    match same {
-      true => self.view.clone().cached(size).into_any_element(),
-      // a frame has begun, too late for a notify: without the cache it is built in any case
-      false => self.view.clone().into_any_element(),
+    if self.shown.as_ref() == Some(&state) && !window.is_a11y_active() {
+      return self.view.clone().cached(state.size()).into_any_element();
     }
+    // A frame has begun, too late for a notify. Without the cache it is built in any case.
+    self.shown = Some(state);
+    self.view.clone().into_any_element()
   }
 
   /// Built again in the next frame.
@@ -120,16 +118,16 @@ pub(super) struct SyncButton {
 
 impl SyncButton {
   /// `None` is a OneNote import. A lost edit is no problem of the folder, but the panel may be closed when it happens.
-  pub fn of(status: Option<&SyncStatus>) -> Self {
+  pub fn of(lang: Lang, status: Option<&SyncStatus>) -> Self {
     let (label, warns) = match status {
-      None => ("Read-only", false),
-      Some(s) if s.problems() > 0 => ("Sync !", true),
-      Some(s) if s.conflict_count > s.merged_count => ("Sync: lost edits", true),
-      Some(_) => ("Sync", false),
+      None => (msg::read_only(lang), false),
+      Some(s) if s.problems() > 0 => (msg::sync_alert(lang), true),
+      Some(s) if s.conflict_count > s.merged_count => (msg::sync_lost_edits(lang), true),
+      Some(_) => (msg::sync(lang), false),
     };
     Self {
       label,
-      summary: sync_panel::label(status).into(),
+      summary: sync_panel::label(lang, status).into(),
       warns,
     }
   }
@@ -137,6 +135,7 @@ impl SyncButton {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TitleState {
+  pub lang: Lang,
   light: bool,
   nav: bool,
   compact: bool,
@@ -156,6 +155,7 @@ pub(super) struct TitleState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TreeState {
+  pub lang: Lang,
   light: bool,
   width: f32,
   open: bool,
@@ -174,6 +174,7 @@ pub(super) struct TreeState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct DockState {
+  pub lang: Lang,
   pub light: bool,
   pub place: Dock,
   pub width: f32,
@@ -365,6 +366,7 @@ impl Palette {
   /// What happened, below the canvas, until it is dismissed.
   pub fn banner(
     self,
+    lang: Lang,
     [id, dismiss]: [&'static str; 2],
     Message { text, more }: Message,
     bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
@@ -392,7 +394,7 @@ impl Palette {
       .when(!more.is_empty(), |d| {
         d.child(div().flex_none().py(px(7.)).text_color(rgb(self.muted)).child(more))
       })
-      .child(self.button(dismiss, "Dismiss").on_click(on_dismiss))
+      .child(self.button(dismiss, msg::dismiss(lang)).on_click(on_dismiss))
   }
 
   pub fn toggle(self, id: &'static str, label: &'static str, selected: bool) -> gpui::Stateful<gpui::Div> {
@@ -417,6 +419,7 @@ impl Viewer {
       client |= std::env::var_os("OXNOTE_CAPTION").is_some();
     }
     TitleState {
+      lang: self.lang,
       light: self.settings_file.appearance.light,
       nav,
       compact,
@@ -439,6 +442,7 @@ impl Viewer {
   pub(super) fn tree_state(&self, width: f32, window: &Window) -> TreeState {
     let tree = self.doc.as_ref().map(|d| &d.tree);
     TreeState {
+      lang: self.lang,
       light: self.settings_file.appearance.light,
       width,
       open: tree.is_some(),
@@ -457,6 +461,7 @@ impl Viewer {
   pub(super) fn dock_state(&self, width: f32) -> DockState {
     let pen = self.tool.and_then(Tool::ink);
     DockState {
+      lang: self.lang,
       light: self.settings_file.appearance.light,
       place: self.settings_file.appearance.dock,
       width,
@@ -487,7 +492,7 @@ impl Viewer {
         6.
       }))
       .child(
-        p.toggle("navigation", "Notebook navigation", s.nav)
+        p.toggle("navigation", msg::notebook_navigation(s.lang), s.nav)
           .relative()
           .track_focus(&self.nav_focus)
           .child(bounds_probe(self.nav_button.clone()))
@@ -496,7 +501,7 @@ impl Viewer {
       )
       .when(s.compact, |d| {
         d.child(
-          p.toggle("more", "More", s.more)
+          p.toggle("more", msg::more(s.lang), s.more)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_more(window, cx))),
         )
       })
@@ -520,7 +525,7 @@ impl Viewer {
           .size(px(28.0))
           .px_0()
           .when(s.gear_focused, |d| d.border_color(rgb(p.accent)))
-          .aria_label("Settings")
+          .aria_label(msg::settings(s.lang))
           .aria_expanded(s.settings_open)
           .child(bounds_probe(gear_bounds))
           .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(p.text)))
@@ -535,21 +540,28 @@ impl Viewer {
       return div().into_any_element();
     };
     let p = Palette::new(s.light);
-    let switch = s.last_switch_ms.map(|ms| format!(" | page switch {ms:.1} ms"));
-    let info = format!(
-      "{} | {} | zoom {}%{}",
-      s.status,
-      self.host.name(),
-      s.zoom_percent,
-      switch.unwrap_or_default()
-    );
+    let status = &s.status;
+    let host = self.host.name(s.lang);
+    let zoom = s.zoom_percent as u64;
+    let info = match s.last_switch_ms {
+      None => msg::view_info(s.lang, msg::ViewInfo { status, host, zoom }),
+      Some(ms) => msg::view_switch(
+        s.lang,
+        msg::ViewSwitch {
+          status,
+          host,
+          zoom,
+          ms: &format!("{ms:.1}"),
+        },
+      ),
+    };
     div()
       .id("navigation-pane")
       .bg(rgb(p.rail))
       .when(s.rows > 0, |d| {
         d.track_focus(&self.tree_focus)
           .role(gpui::Role::Tree)
-          .aria_label("Notebook")
+          .aria_label(msg::notebook(s.lang))
           .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
       })
       .flex()
@@ -579,13 +591,11 @@ impl Viewer {
       )
       .when(s.rows == 0, |d| {
         let hint = match self.loading.path().filter(|_| s.loading.is_some()) {
-          Some(path) => format!(
-            "Loading {}...",
-            path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()
-          ),
-          None if s.open => "This notebook has no pages.".to_string(),
+          Some(path) => msg::loading_file(s.lang, &path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()),
+          None if s.open => msg::no_pages(s.lang).to_owned(),
           None => {
-            "Open a .oxnote folder, a .one or .onetoc2 file or a folder of them (Ctrl+O, Ctrl+Shift+O)".to_string()
+            let (ctrl, shift) = crate::language::keys(s.lang);
+            msg::open_hint(s.lang, msg::OpenHint { ctrl, shift })
           }
         };
         d.child(
@@ -621,53 +631,57 @@ impl Viewer {
       .flex_col()
       .flex_none()
       .gap_2()
-      .child("Appearance")
-      .child(
-        div()
-          .flex()
-          .gap_1()
-          .children([("Dark", false), ("Light", true)].map(|(label, light)| {
-            p.toggle(label, label, prefs.light == light)
-              .relative()
-              .child(bounds_probe(self.choices[usize::from(light)].clone()))
-              .tab_index(5)
-              .flex_1()
-              .on_click(cx.listener(move |this, _, _, cx| {
-                this.settings_file.appearance.light = light;
-                this.settings_file.save(&this.settings);
-                cx.notify();
-              }))
-          })),
-      )
-      .child(div().mt_2().child("Pen dock"))
+      .child(msg::appearance(self.lang))
       .child(
         div()
           .flex()
           .gap_1()
           .children(
-            [("Top", Dock::Top), ("Left", Dock::Left), ("Right", Dock::Right)].map(|(label, dock)| {
-              p.toggle(label, label, prefs.dock == dock)
+            [(msg::dark(self.lang), false), (msg::light(self.lang), true)].map(|(label, light)| {
+              p.toggle(label, label, prefs.light == light)
                 .relative()
-                .child(bounds_probe(
-                  self.choices[match dock {
-                    Dock::Top => 2,
-                    Dock::Left => 3,
-                    Dock::Right => 4,
-                  }]
-                  .clone(),
-                ))
-                .tab_index(6)
+                .child(bounds_probe(self.choices[usize::from(light)].clone()))
+                .tab_index(5)
                 .flex_1()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                  this.lay_out_by(window, cx, move |this, _, cx| {
-                    this.settings_file.appearance.dock = dock;
-                    this.settings_file.save(&this.settings);
-                    this.redraw = true;
-                    cx.notify();
-                  })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                  this.settings_file.appearance.light = light;
+                  this.settings_file.save(&this.settings);
+                  cx.notify();
                 }))
             }),
           ),
+      )
+      .child(div().mt_2().child(msg::pen_dock(self.lang)))
+      .child(
+        div().flex().gap_1().children(
+          [
+            (msg::top(self.lang), Dock::Top),
+            (msg::left(self.lang), Dock::Left),
+            (msg::right(self.lang), Dock::Right),
+          ]
+          .map(|(label, dock)| {
+            p.toggle(label, label, prefs.dock == dock)
+              .relative()
+              .child(bounds_probe(
+                self.choices[match dock {
+                  Dock::Top => 2,
+                  Dock::Left => 3,
+                  Dock::Right => 4,
+                }]
+                .clone(),
+              ))
+              .tab_index(6)
+              .flex_1()
+              .on_click(cx.listener(move |this, _, window, cx| {
+                this.lay_out_by(window, cx, move |this, _, cx| {
+                  this.settings_file.appearance.dock = dock;
+                  this.settings_file.save(&this.settings);
+                  this.redraw = true;
+                  cx.notify();
+                })
+              }))
+          }),
+        ),
       )
   }
   fn caption(&self, s: &TitleState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -687,7 +701,11 @@ impl Viewer {
             .id(id)
             .group(id)
             .role(gpui::Role::Button)
-            .aria_label(id)
+            .aria_label(match id {
+              "minimize" => msg::minimize(s.lang), // i18n-ok: control id
+              "maximize" => msg::maximize(s.lang),
+              _ => msg::close(s.lang),
+            })
             .occlude()
             .flex()
             .items_center()
@@ -890,7 +908,7 @@ mod tests {
     let store = Store::create(MemoryStorage::new(), nb.id, uuid::Uuid::from_u128(1)).unwrap();
     let mut status = store.sync_status();
     let button = |s: &SyncStatus| {
-      let b = SyncButton::of(Some(s));
+      let b = SyncButton::of(Lang::En, Some(s));
       (b.label, b.warns)
     };
     assert_eq!(button(&status), ("Sync", false));
@@ -899,13 +917,13 @@ mod tests {
     status.conflict_count = 3;
     assert_eq!(button(&status), ("Sync: lost edits", true));
     assert!(
-      SyncButton::of(Some(&status))
+      SyncButton::of(Lang::En, Some(&status))
         .summary
         .contains("1 conflict with lost edits")
     );
     status.writable = false;
     assert_eq!(button(&status), ("Sync !", true));
-    assert_eq!(SyncButton::of(None).label, "Read-only");
+    assert_eq!(SyncButton::of(Lang::En, None).label, "Read-only");
   }
 
   fn contrast(a: gpui::Rgba, b: gpui::Rgba) -> f32 {

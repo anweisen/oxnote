@@ -1,18 +1,19 @@
 //! What the sync panel shows: the header button's label and one colored row per status line.
 
+use oxnote_i18n::{Lang, format, msg};
 use oxnote_store::{Storage, Store, SyncStatus};
 
 /// `None` is a OneNote import: it has no folder to sync.
-pub fn label(status: Option<&SyncStatus>) -> String {
+pub fn label(lang: Lang, status: Option<&SyncStatus>) -> String {
   match status {
-    Some(s) => format!("Sync: {}", s.summary()),
-    None => "Sync: read-only".into(),
+    Some(s) => msg::sync_label(lang, &format::sync_summary(lang, s)),
+    None => msg::sync_read_only(lang).into(),
   }
 }
 
 /// Why the store cannot save an edit now. A OneNote import has no store and the editor refuses its edits itself.
-pub fn edit_refusal<S: Storage, C: Storage>(store: Option<&Store<S, C>>) -> Option<String> {
-  Some(store?.pause_reason()?.to_string())
+pub fn edit_refusal<S: Storage, C: Storage>(lang: Lang, store: Option<&Store<S, C>>) -> Option<String> {
+  Some(format::store_error(lang, &store?.pause_reason()?))
 }
 
 /// Whether a folder poll recomputes the cached status. `writable`: the store's `writable()` now (`None` without a
@@ -97,7 +98,7 @@ mod tests {
     let rows = s.lines();
     assert_eq!(rows[1].text, "edits paused: this device's log cannot be read");
     assert_eq!(rows[1].level, Level::Problem);
-    assert_eq!(label(Some(&s)), "Sync: 1 sync problem");
+    assert_eq!(label(Lang::En, Some(&s)), "Sync: 1 sync problem");
   }
 
   #[test]
@@ -146,14 +147,14 @@ mod tests {
       color: None,
     };
     s.apply(vec![op], 1).unwrap();
-    assert_eq!(edit_refusal(Some(&s)), None);
-    assert_eq!(edit_refusal::<MemoryStorage, MemoryStorage>(None), None);
+    assert_eq!(edit_refusal(Lang::En, Some(&s)), None);
+    assert_eq!(edit_refusal::<MemoryStorage, MemoryStorage>(Lang::En, None), None);
 
     let mut folder = s.storage().clone();
     folder.put(&format!("log/{device}/.00000001.jsonl.icloud"), b"bplist00".to_vec());
     let paused = store(folder, device);
     assert_eq!(
-      edit_refusal(Some(&paused)).as_deref(),
+      edit_refusal(Lang::En, Some(&paused)).as_deref(),
       Some("this device's log cannot be read right now, edits are paused until it can")
     );
   }
@@ -174,18 +175,21 @@ mod tests {
     ] {
       s.storage_mut().put("oxnote.json", bad.into_bytes());
       let _ = s.refresh();
-      let refusal = edit_refusal(Some(&s)).unwrap();
+      let refusal = edit_refusal(Lang::En, Some(&s)).unwrap();
       assert!(refusal.starts_with(&why), "{refusal}");
     }
   }
 
   #[test]
   fn label_of_a_clean_folder() {
-    assert_eq!(label(Some(&status(vec![device(true)]))), "Sync: in sync (1 device)");
+    assert_eq!(
+      label(Lang::En, Some(&status(vec![device(true)]))),
+      "Sync: in sync (1 device)"
+    );
   }
 
   #[test]
   fn label_of_a_onenote_import() {
-    assert_eq!(label(None), "Sync: read-only");
+    assert_eq!(label(Lang::En, None), "Sync: read-only");
   }
 }

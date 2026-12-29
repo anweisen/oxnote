@@ -51,8 +51,8 @@ impl ReadbackHost {
 }
 
 impl Host for ReadbackHost {
-  fn name(&self) -> &'static str {
-    "readback"
+  fn name(&self, lang: oxnote_i18n::Lang) -> &'static str {
+    oxnote_i18n::msg::host_readback(lang)
   }
 
   #[cfg(gui_test)]

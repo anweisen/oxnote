@@ -19,6 +19,16 @@ pub struct Row {
   pub kind: RowKind,
 }
 
+impl Row {
+  pub fn display(&self, lang: oxnote_i18n::Lang) -> &str {
+    if matches!(self.kind, RowKind::Page(_)) && self.label.is_empty() {
+      oxnote_i18n::msg::untitled(lang)
+    } else {
+      &self.label
+    }
+  }
+}
+
 pub fn rows(index: &NotebookIndex) -> Vec<Row> {
   let mut out = Vec::new();
   walk(&index.entries, 0, &mut out);
@@ -45,7 +55,11 @@ fn walk(entries: &[IndexEntry], depth: usize, out: &mut Vec<Row>) {
         for page in &s.pages {
           out.push(Row {
             depth: depth + 1 + page.level as usize,
-            label: page.display_title().to_string(),
+            label: if page.title.trim().is_empty() {
+              String::new()
+            } else {
+              page.title.clone()
+            },
             kind: RowKind::Page(page.id),
           });
         }
@@ -220,7 +234,10 @@ mod tests {
     nb.entries.push(SectionEntry::Group(group));
     let index = nb.index();
     let rows = rows(&index);
-    let shape: Vec<_> = rows.iter().map(|r| (r.depth, r.label.as_str())).collect();
+    let shape: Vec<_> = rows
+      .iter()
+      .map(|r| (r.depth, r.display(oxnote_i18n::Lang::En)))
+      .collect();
     assert_eq!(
       shape,
       [

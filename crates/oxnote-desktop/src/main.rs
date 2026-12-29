@@ -21,6 +21,7 @@ mod host;
 mod hover;
 #[cfg_attr(not(gui), allow(dead_code))]
 mod image_worker;
+mod language;
 mod load;
 #[cfg_attr(not(gui), allow(dead_code))]
 mod mem;

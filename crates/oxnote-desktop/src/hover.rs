@@ -9,7 +9,6 @@ use oxnote_core::Point;
 use oxnote_editor::{Editor, InkStyle, PointerKind, Tip, Tool};
 use oxnote_store::Storage;
 
-use crate::sync_panel::edit_refusal;
 use crate::tip_cursor::Way;
 
 /// A pen in range that sent nothing for this long may have left without a word: the mouse can take over.
@@ -30,7 +29,7 @@ pub struct Tips {
 /// What `editor` takes from the pointers now with `tool` selected: their tips, and the style of the wet ink that the
 /// window procedure draws for a pen before the editor has seen the stroke. Nothing where it would refuse the touch.
 pub fn taken<S: Storage, C: Storage>(editor: Option<&Editor<S, C>>, tool: Option<Tool>) -> (Tips, Option<InkStyle>) {
-  let Some(editor) = editor.filter(|e| edit_refusal(e.store()).is_none()) else {
+  let Some(editor) = editor.filter(|e| e.store().is_none_or(|s| s.pause_reason().is_none())) else {
     return Default::default();
   };
   let tip = |kind| editor.hover_tip(kind, tool);

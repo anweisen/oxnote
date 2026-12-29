@@ -3,6 +3,20 @@
 pub mod format;
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
+use oxnote_editor::{Settings, settings::LanguageTag};
+
+/// An absent or unsupported override follows the system.
+pub fn choice(settings: &Settings) -> Option<Lang> {
+  Lang::from_tag(settings.language?.as_str())
+}
+
+pub fn set_choice(settings: &mut Settings, choice: Option<Lang>) {
+  settings.language = LANGUAGES
+    .iter()
+    .find(|(lang, ..)| Some(*lang) == choice)
+    .and_then(|(_, tag, _)| LanguageTag::new(tag));
+}
+
 impl Lang {
   /// Only a supported, exact tag overrides the system preference.
   pub fn from_tag(tag: &str) -> Option<Self> {
@@ -44,6 +58,23 @@ fn one(n: u64) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+  #[test]
+  fn language_setting() {
+    let mut settings = Settings::parse(r#"{"pen_seen":true}"#);
+    assert!(settings.pen_seen);
+    assert_eq!(choice(&settings), None);
+    for value in [Some(Lang::De), Some(Lang::En), None] {
+      set_choice(&mut settings, value);
+      assert_eq!(choice(&Settings::parse(&settings.to_json())), value);
+    }
+    let unknown = Settings::parse(r#"{"language":"xx","pen_seen":true}"#);
+    assert!(unknown.pen_seen);
+    assert_eq!(choice(&unknown).unwrap_or_else(|| resolve(["de"])), Lang::De);
+    for (_, tag, _) in LANGUAGES {
+      assert!(LanguageTag::new(tag).is_some());
+    }
+  }
+
   #[test]
   fn preferences() {
     assert_eq!(resolve(["fr", "DE_AT.UTF-8@euro", "en"]), Lang::De);

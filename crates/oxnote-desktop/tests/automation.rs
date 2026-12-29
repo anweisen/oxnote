@@ -98,7 +98,7 @@ impl App {
   }
 
   fn start_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> App {
-    let info = dir.join("automation.json");
+    let info = dir.join(format!("automation-{}.json", Uuid::new_v4().simple()));
     let this = || env!("CARGO_BIN_EXE_oxnote-desktop").into();
     let mut command = Command::new(std::env::var_os("OXNOTE_APP").unwrap_or_else(this));
     if cfg!(target_os = "macos") {
@@ -108,6 +108,7 @@ impl App {
     let child = command
       .args(args)
       .env("OXNOTE_PEN_EXPECTED", "0")
+      .env("OXNOTE_TEST_LANGUAGE", "en")
       .envs(env.iter().copied())
       .arg("--automation")
       .arg(&info)
@@ -3014,7 +3015,7 @@ fn text_tool_touch_on_paused_notebook_pans_and_refuses_cleanly() {
     assert!(start.elapsed() < Duration::from_secs(10), "still {paused}");
     std::thread::sleep(Duration::from_millis(50));
   }
-  assert!(state(&mut c)["status"].as_str().unwrap().contains("pages"));
+  assert!(state(&mut c)["status"].as_str().unwrap().contains("1 page, "));
 
   stop(app, c);
 }
@@ -3228,6 +3229,63 @@ fn click_settings_item(c: &mut Client, name: &str) {
   let (x, y) = centre(&state["settings_items"][name]);
   c.ok(json!({"cmd": "click", "x": x, "y": y}));
   c.ok(json!({"cmd": "wait_idle"}));
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn language_changes_in_the_open_window() {
+  let (dir, notebook, before, app, mut c) = open_fixture("language");
+  let (second, mut other) = start_fixture(&dir, &notebook);
+  click_settings_button(&mut c);
+  for (tag, lang, word) in [("de", "De", "Seite"), ("system", "En", "page"), ("de", "De", "Seite")] {
+    click_settings_item(&mut c, tag);
+    let shown = state(&mut c);
+    assert_eq!(shown["settings_open"], true);
+    assert!(shown["status"].as_str().unwrap().contains(word), "{shown}");
+    let start = Instant::now();
+    loop {
+      if state(&mut other)["title_bar"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("lang: {lang}"))
+      {
+        break;
+      }
+      assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "second window still in old language"
+      );
+      std::thread::sleep(Duration::from_millis(25));
+    }
+    for part in ["title_bar", "tree_pane", "dock"] {
+      assert!(
+        shown[part].as_str().unwrap().contains(&format!("lang: {lang}")),
+        "{part}: {}",
+        shown[part]
+      );
+    }
+  }
+  stop(second, other);
+  assert_eq!(quit(app, c, &notebook), before);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  assert_eq!(state(&mut c)["settings"]["language"], "de");
+  assert_eq!(quit(app, c, &notebook), before);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn pseudo_language_reaches_the_window() {
+  let dir = TempDir::new("pseudo");
+  let notebook = fixture_notebook(&dir);
+  let (app, mut c) = start_fixture_env(&dir, &notebook, &[("OXNOTE_TEST_LANGUAGE", "pseudo")]);
+  let shown = state(&mut c);
+  assert!(shown["status"].as_str().unwrap().starts_with('['));
+  assert!(shown["title_bar"].as_str().unwrap().contains("label: \"["));
+  for part in ["title_bar", "tree_pane", "dock"] {
+    assert!(shown[part].as_str().unwrap().contains("lang: Pseudo"));
+  }
+  stop(app, c);
 }
 
 /// Presses the pen and draws a zigzag with a rising pressure; the caller lifts it.
@@ -5847,7 +5905,7 @@ fn failures_follow_one_another_and_leave_the_status_alone() {
   let (app, mut c) = start_fixture(&dir, &source);
   let full = state(&mut c)["canvas"].clone();
   let status = state(&mut c)["status"].clone();
-  assert!(status.as_str().unwrap().contains("pages"), "{status}");
+  assert!(status.as_str().unwrap().starts_with("1 page, 1 warning, "), "{status}");
   for error in ["disk full (code 28)", "disk full", "share gone", "disk full"] {
     c.ok(json!({"cmd": "refreshed", "error": error}));
     c.ok(json!({"cmd": "wait_idle"}));
@@ -7230,7 +7288,7 @@ fn a_stroke_whose_page_was_deleted_in_a_pause_is_told() {
 #[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
 fn text_whose_box_or_page_was_deleted_is_told() {
   let of_box = "Your last text was not saved: its text box or page was deleted on another device.";
-  let of_page = "Your last text and strokes were not saved: what they were on was deleted on another device.";
+  let of_page = "Your last text and stroke were not saved: what they were on was deleted on another device.";
   for (page_too, told) in [(false, of_box), (true, of_page)] {
     let dir = TempDir::new("gone-text");
     let (app, mut c, notebook, mut other) = synced_ink(&dir, &[]);
@@ -7377,4 +7435,26 @@ fn highlighter_marks_typed_text_and_eraser_removes_it() {
   c.ok(json!({"cmd": "wait_idle"}));
   assert!(!has_highlight(), "eraser removes text highlight");
   stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn one_page_has_a_singular_opening_status() {
+  let dir = TempDir::new("one-page");
+  let notebook = dir.join("one.oxnote");
+  let mut nb = Notebook::new("One");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![ink_page(1)],
+  }));
+  let mut store = Store::create(FsStorage::new(&notebook), nb.id, Uuid::parse_str(DEVICE).unwrap()).unwrap();
+  store.apply(into_ops(nb), 0).unwrap();
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  let shown = state(&mut c);
+  stop(app, c);
+  let status = shown["status"].as_str().unwrap();
+  assert!(status.starts_with("1 page, "), "{status}");
 }

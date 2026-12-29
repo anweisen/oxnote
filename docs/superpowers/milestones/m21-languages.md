@@ -43,6 +43,9 @@ The 84 messages and language resolver add 12,096 bytes gzip in isolation (roughl
 same rate holds). With all formatters and tables the isolated increase is 22,206 bytes, of which 3,107 bytes are
 the second language. Keep both embedded and measure the actual web download again after task 3.
 
+2026-12-29: Task 4 done. The desktop has no text of its own left, its allowances are gone. The pseudo-language in a real
+window showed the last one, the zoom badge.
+
 For task 3, translate the visible labels first, then mark the remaining technical tokens with a same-line
 `// i18n-ok:` reason. The check currently includes the following web cases.
 
@@ -50,13 +53,21 @@ For task 3, translate the visible labels first, then mark the remaining technica
 - `shell.js` width unit (23) and section kind (181), `tree.js` CSS classes (65) and page kind (82).
 - `menu.js` tick icon (99), `notices.js` CSS classes (47) and warning icon (50).
 
-The shell migrations also need singular forms for page and warning counts in desktop opening feedback and web
-file, page and warning counts while opening and saving. The delete dialog plan is in the spec.
+The web migration also needs singular forms for file, page and warning counts while opening and saving. The delete dialog plan is in the spec.
 
 ### M21-3 German and the language setting
 
-Status: open. System language on Windows, macOS, Linux and in browsers, with regional forms (de-AT, de-CH) falling back
+Status: desktop built 2026-12-29, web open (task 3). System language on Windows, macOS, Linux and in browsers, with regional forms (de-AT, de-CH) falling back
 to German and unknown ones to English. The setting search finds words of the shown language and English ones.
+
+Desktop: the setting System, Deutsch, English changes every open window without a restart (rules in the spec, "Desktop
+shell"). The desktop has no setting search.
+The bars of a frame in which nothing changed, against `f7c95a4` (interleaved on one core, median): 2.00 us after
+2.04 us before on a page with 1 stroke, 1.99 us after 1.98 us before with 5,000 strokes.
+Not tested: the system language and the look on real Windows and macOS.
+
+For the web: use `oxnote_i18n::choice` and `set_choice` with the same `Settings` JSON. The messages the desktop added
+(tools, commands, settings, notices, key names) are named by meaning and are there to be shared.
 
 ### M21-4 Layout with longer texts
 

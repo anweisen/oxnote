@@ -182,7 +182,7 @@ impl Viewer {
       }
       #[cfg(gui_test)]
       Request::Refreshed { error } => {
-        self.refreshed(error);
+        self.refreshed(error.map(Into::into));
         cx.notify();
         Response::ok()
       }
@@ -309,9 +309,9 @@ impl Viewer {
       #[cfg(gui_test)]
       Request::Notice { message, .. } => {
         if let Some(message) = message {
-          self.feedback(message);
+          self.feedback(message.into());
         } else {
-          self.notices = Messages::default();
+          self.notices = Messages::new(self.lang);
         }
         cx.notify();
         Response::ok()
@@ -796,10 +796,17 @@ impl Viewer {
       row.iter().map(|(name, b)| (name.clone(), rect(*b))).collect()
     };
     let settings_items: serde_json::Map<_, _> = if self.settings_open {
+      let languages = self.language_items.borrow();
       let items = self.settings_items.borrow();
       items
         .iter()
         .map(|(name, b)| (name.clone(), rect(*b)))
+        .chain(
+          std::iter::once("system")
+            .chain(oxnote_i18n::LANGUAGES.iter().map(|(_, tag, _)| *tag))
+            .zip(languages.iter())
+            .map(|(tag, b)| (tag.to_owned(), rect(*b))),
+        )
         .chain(
           ["dark", "light", "top", "left", "right"]
             .into_iter()
@@ -840,7 +847,7 @@ impl Viewer {
       "selection_count":self.doc.as_ref().map(|d|d.editor.selection().len()),
       "notice": self.notices.newest().map(|m| m.text.as_ref()),
       "failure": self.failures.newest().map(|m| m.text.as_ref()),
-      "close_error": self.close_error.as_ref().map(AsRef::<str>::as_ref),
+      "close_error": self.close_error.as_ref().map(|t|t.get(self.lang).to_string()),
       "more": self.more,
       "preview": preview,
       "text_caret": text_caret,
@@ -864,7 +871,7 @@ impl Viewer {
       "settings": self.settings,
       "appearance": self.settings_file.appearance,
       "tree_rows": self.doc.as_ref().map(|d| d.tree.visible.len()),
-      "tree_cursor": self.doc.as_ref().and_then(|d| Some(&d.tree.rows.get(*d.tree.visible.get(d.tree.cursor)?)?.label)),
+      "tree_cursor": self.doc.as_ref().and_then(|d| Some(d.tree.rows.get(*d.tree.visible.get(d.tree.cursor)?)?.display(self.lang))),
       "page": self.doc.as_ref().map(|d| &d.page_title),
       "sync_button": self.sync_button.borrow().map(rect),
       "nav_button": self.nav_button.borrow().map(rect),
@@ -896,7 +903,7 @@ impl Viewer {
       let marked = self.doc.as_ref().and_then(|d| {
         let rows = d.tree.visible.iter().map(|i| &d.tree.rows[*i]);
         let mut marked = rows.filter(|r| matches!(r.kind, tree::RowKind::Page(id) if Some(id) == self.selected));
-        marked.next().map(|r| &r.label)
+        marked.next().map(|r| r.display(self.lang))
       });
       state["marked_row"] = json!(marked);
       state["blank"] = json!(self.blank);
@@ -942,7 +949,7 @@ impl Viewer {
   }
 
   fn auto_stats(&mut self, reset: bool, _cx: &Context<Self>) -> Response {
-    let host = self.host.name();
+    let host = self.host.name(oxnote_i18n::Lang::En);
     let page_switch_ms = self.last_switch_ms;
     let store = self.doc.as_ref().and_then(|d| d.editor.store());
     let store_cache_warm = store.is_some_and(|s| s.cache_warm());

@@ -56,7 +56,7 @@ notebooks; desktop first, then iPad and web (see `AGENTS.md`, Overview).
 | M18 | Pen UX | in progress | [m18](milestones/m18-pen-ux.md) | [spec](specs/2026-12-22-m18-pen-ux-design.md) | [plan](plans/2026-12-22-m18-pen-ux.md) |
 | M19 | Responsiveness | in progress | [m19](milestones/m19-responsiveness.md) | none | none |
 | M20 | UI redesign | in progress | [m20](milestones/m20-ui-redesign.md) | [spec](specs/2026-12-28-m20-ui-redesign-design.md) | [plan](plans/2026-12-28-m20-ui-redesign.md) |
-| M21 | Languages | in progress (shared messages and shell check built) | [m21](milestones/m21-languages.md) | [spec](specs/2026-12-29-m21-languages-design.md) | in the spec |
+| M21 | Languages | in progress (desktop in German and English, web next) | [m21](milestones/m21-languages.md) | [spec](specs/2026-12-29-m21-languages-design.md) | in the spec |
 | M22 | Dark pages | open | [m22](milestones/m22-dark-pages.md) | none | none |
 
 Suggested order (2026-12-22): M19 first (user reports), then M15 (ink fidelity, split off M9), M10 (includes the M10-4 frame-time work), M14,

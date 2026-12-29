@@ -39,6 +39,7 @@ oxnote-import-one = { path = "crates/oxnote-import-one" }
 oxnote-export = { path = "crates/oxnote-export" }
 oxnote-store = { path = "crates/oxnote-store" }
 oxnote-ink = { path = "crates/oxnote-ink" }
+oxnote-i18n = { path = "crates/oxnote-i18n" }
 oxnote-editor = { path = "crates/oxnote-editor" }
 oxnote-pdf = { path = "crates/oxnote-pdf" }
 oxnote-buildinfo = { path = "crates/oxnote-buildinfo" }

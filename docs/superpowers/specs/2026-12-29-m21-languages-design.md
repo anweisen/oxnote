@@ -274,6 +274,22 @@ Hot-path measurement in Chromium: 1,000 plain lookups across the JS <-> wasm bou
   dock, sync panel and settings panel on the next frame with no restart. Plain messages return `&'static str`, so
   GPUI's `SharedString::new_static` allocates nothing.
 
+Built 2026-12-29:
+
+- `Settings::language` in `oxnote-editor` is an optional tag (`LanguageTag`, at most 35 ASCII letters, digits and
+  hyphens, `Copy` like the rest of the settings). `oxnote_i18n::choice` and `set_choice` are the shared rule for
+  reading and writing it: absent or unknown means the system. An unknown tag stays in the file until the user chooses.
+- Every desktop window is a process of its own. The window in front is where a language is chosen. The others read
+  `settings.json` every 500 ms, off the UI thread, and once more when they come to the front. A window ignores
+  what it read while a save of its own was on its way, and a save that failed does not take the choice back.
+- A language can change the size of the bars, so it waits for the end of a stroke like every command that moves the
+  canvas.
+- Notices, errors and unsaved-work messages keep their text in every language (`Text`), because the error or file they
+  came from is gone when the language changes.
+- Page lists hold the stored title. A page without one shows "Untitled", in the shown language, when it is drawn. Nothing
+  compares a title with that word: a page the user named "Untitled" keeps its name in every language. The desktop
+  creates no pages, sections or groups yet, so it writes no default names.
+
 ### Future iPad shell (SwiftUI)
 
 - **Recommended path:** SwiftUI reads texts from the same Rust `oxnote-i18n` crate over the shared FFI bridge: one
@@ -304,11 +320,12 @@ Each shell collects an ordered list of BCP-47 tags and hands them to `oxnote_i18
 - **Windows:** `GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, ...)` (full user-ordered fallback list, e.g.
   `["de-AT", "de-DE", "en-US"]`). Note `oxnote-desktop` already enables `Win32_Globalization`.
 - **macOS (and later iPad):** `CFLocaleCopyPreferredLanguages` / `Locale.preferredLanguages`.
-- **Linux:** `LANGUAGE` (colon-separated list, ignored if `LC_ALL`/`LANG` is `C` or `POSIX`), then `LC_ALL`,
-  `LC_MESSAGES`, `LANG`, converting POSIX tags (`de_AT.UTF-8@euro` -> `de-AT`) and skipping `C`/`POSIX`.
+- **Linux:** as gettext does it: the first of `LC_ALL`, `LC_MESSAGES` and `LANG` that is set names the locale. `C` or
+  `POSIX` there (also `C.UTF-8`) means English, whatever `LANGUAGE` says. Otherwise `LANGUAGE` (colon-separated list)
+  comes first, then `LC_ALL`, `LC_MESSAGES`, `LANG`, converting POSIX tags (`de_AT.UTF-8@euro` -> `de-AT`).
 - **Browser:** `navigator.languages` (falling back to `[navigator.language]`).
-- Native desktop can call `sys_locale::get_locales()` (**`sys-locale 0.3.2` is already in `oxnote/Cargo.lock`** via
-  `cosmic-text`, 0 new crates) or use a 60-line platform module in `oxnote-desktop` for zero direct dependency.
+- The desktop calls `sys_locale::get_locales()` on Windows and macOS and reads the variables itself on Linux, because
+  `sys-locale` does not treat `C` as English there.
 
 ### Fallback chain
 
@@ -383,8 +400,10 @@ number of removals and additions in one file can cancel out, so review new liter
 
 - **`fluent-syntax = "0.12.0"`** (`Apache-2.0 OR MIT`, MSRV 1.64, build-dependency of `oxnote-i18n` only): official
   Mozilla Fluent `.ftl` parser. Never linked into desktop, web wasm, or iPad binaries. Approved by the user 2026-12-29.
-- **Optional (already in `Cargo.lock`):** promoting `sys-locale = "0.3.2"` (`MIT OR Apache-2.0`, MSRV 1.56, already
-  pulled by `cosmic-text`) to a direct dependency of `oxnote-desktop` adds 0 crates to `Cargo.lock`.
+- **`sys-locale = "0.3.2"`** (`MIT OR Apache-2.0`, MSRV 1.56, direct dependency of `oxnote-desktop` since M21-3): asks
+  Windows and macOS for the user's ordered list of languages. It replaces about 60 lines of own FFI for two systems.
+  Size: 0 new crates in `Cargo.lock`, no dependencies of its own on the desktop systems, and `cosmic-text` already
+  links it. On Linux nothing calls it from the desktop. The few bytes on Windows and macOS are not measured. `cargo deny` passes.
 
 ### Best way with zero new dependencies
 

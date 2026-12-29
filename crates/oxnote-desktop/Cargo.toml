@@ -14,6 +14,8 @@ license.workspace = true
 linux-gui = ["dep:gpui", "dep:gpui_platform", "dep:pollster", "gpui_platform/wayland", "gpui_platform/x11"]
 
 [dependencies]
+oxnote-i18n.workspace = true
+sys-locale = "0.3.2"
 oxnote-core.workspace = true
 oxnote-canvas.workspace = true
 oxnote-pdf.workspace = true

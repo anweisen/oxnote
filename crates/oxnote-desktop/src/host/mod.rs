@@ -54,7 +54,7 @@ fn new_canvas(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureF
 }
 
 pub trait Host {
-  fn name(&self) -> &'static str;
+  fn name(&self, lang: oxnote_i18n::Lang) -> &'static str;
   /// A preparer for this host's canvas (creates the GPU resources on first use). Pages it prepares on another
   /// thread go to [`Host::set_prepared`].
   fn preparer(&mut self, window: &mut Window) -> PagePreparer;
