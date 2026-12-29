@@ -2,6 +2,7 @@
 //! that replace it. Everything here is in page points. When in doubt the answer is no: the stroke stays as drawn.
 
 use oxnote_core::{BlockId, Rect};
+use oxnote_pdf::{GLYPH_BREAK, GLYPH_WORD};
 
 /// Steepest direction, as rise over run: 12 degrees.
 const MAX_SLOPE: f32 = 0.2126;
@@ -25,6 +26,19 @@ const MAX_OVERRUN: usize = 1;
 const PADDING: f32 = 0.05;
 /// Points along the stroke that are looked at, evenly spaced.
 const SAMPLES: usize = 128;
+/// Below this speed (pt/s) a mark is slow and keeps letter precision (measured slow pen: 82-215 pt/s).
+const WORD_SPEED_LOW: f32 = 200.0;
+/// Above this speed (pt/s) a mark is fast and snaps to whole words (measured fast pen: 206-2442 pt/s, overlap around
+/// 206-250 pt/s).
+const WORD_SPEED_HIGH: f32 = 260.0;
+/// In the overlap between [`WORD_SPEED_LOW`] and [`WORD_SPEED_HIGH`], prefer whole words when a cut end lies nearer to
+/// its word's edge than this share of the word's width.
+const WORD_EDGE_SHARE: f32 = 0.20;
+/// Fraction of path length trimmed at each end when measuring speed, so touchdown/lift dwells and hold pauses do not
+/// skew the speed.
+const SPEED_TRIM: f32 = 0.1;
+/// Visual gap (in line heights) treated as a word break when per-glyph flags are absent.
+const SPACE_GAP: f32 = 0.15;
 
 /// A line of horizontal text on the page.
 pub(crate) struct Line {
@@ -38,6 +52,8 @@ pub(crate) struct Line {
   pub descent: f32,
   /// Left and right edge of every glyph but spaces, left to right.
   pub glyphs: Vec<[f32; 2]>,
+  /// Per-glyph flags ([`GLYPH_WORD`], [`GLYPH_BREAK`]), matching `glyphs`.
+  pub flags: Vec<u8>,
 }
 
 impl Line {
@@ -89,9 +105,18 @@ impl Match<'_> {
   }
 }
 
-/// What a stroke along `path` of `width` marks in `block`, given all lines near it; `None` if it stays as drawn.
-pub(crate) fn matched<'a>(path: &[[f32; 2]], width: f32, lines: &'a [Line], block: BlockId) -> Option<Match<'a>> {
-  let samples = resample(path)?;
+/// What a stroke along `path` (with sample timestamps `times` in ms from touchdown) of `width` marks in `block`, given
+/// all lines near it; `None` if it stays as drawn.
+pub(crate) fn matched<'a>(
+  path: &[[f32; 2]],
+  times: &[Option<u32>],
+  width: f32,
+  lines: &'a [Line],
+  block: BlockId,
+) -> Option<Match<'a>> {
+  let steps = steps(path);
+  let total = steps.iter().sum();
+  let samples = resample(path, &steps, total)?;
   let y = median(samples.iter().map(|p| p[1]));
   let own = || lines.iter().filter(|l| l.block == block);
   let line = own()
@@ -99,7 +124,7 @@ pub(crate) fn matched<'a>(path: &[[f32; 2]], width: f32, lines: &'a [Line], bloc
     .filter(|(_, l)| on_line(&samples, y, width, l))
     .min_by(|a, b| a.0.total_cmp(&b.0))?
     .1;
-  if !straight(&samples, length(path), line.height()) {
+  if !straight(&samples, total, line.height()) {
     return None;
   }
   let (x0, x1) = extent(path);
@@ -109,9 +134,11 @@ pub(crate) fn matched<'a>(path: &[[f32; 2]], width: f32, lines: &'a [Line], bloc
   if x1 - x0 < glyph || backtrack(path) > glyph || over_other_text(&samples, width, line, lines) {
     return None;
   }
+  let stroke_speed = speed(times, &steps, total);
   let thickness = width / line.height();
   let underline = thickness < UNDERLINE;
   if thickness <= SEVERAL {
+    let (left, right) = snap_words(line, (left, right), x0, x1, stroke_speed);
     return Some(Match {
       underline,
       lines: vec![(line, left, right)],
@@ -122,9 +149,112 @@ pub(crate) fn matched<'a>(path: &[[f32; 2]], width: f32, lines: &'a [Line], bloc
     // the same column
     overlap(l, y, width) > 0.5 * l.height() && l.span().is_some_and(|(a, b)| a < to && b > from)
   };
-  let mark = |l: &'a Line| covered(l, x0, x1).map(|(a, b)| (l, a, b));
+  let mark = |l: &'a Line| {
+    let range = covered(l, x0, x1)?;
+    let (a, b) = snap_words(l, range, x0, x1, stroke_speed);
+    Some((l, a, b))
+  };
   let lines: Vec<_> = own().filter(covers).filter_map(mark).collect();
   (!lines.is_empty()).then_some(Match { underline, lines })
+}
+
+/// Stroke speed in page points per second over the moving middle of a path of `total` length in `steps`
+/// (`SPEED_TRIM..1-SPEED_TRIM` of arc length). Returns `None` when real monotonic times are missing.
+fn speed(times: &[Option<u32>], steps: &[f32], total: f32) -> Option<f32> {
+  if steps.is_empty() || times.len() != steps.len() + 1 {
+    return None;
+  }
+  let t0 = (*times.first()?)?;
+  let (s0, s1) = (SPEED_TRIM * total, (1.0 - SPEED_TRIM) * total);
+  let (mut at0, mut at1) = (None, None);
+  let (mut done, mut before) = (0.0f32, 0i32);
+  for (&l, &t) in steps.iter().zip(times.get(1..)?) {
+    let now = t?.wrapping_sub(t0) as i32;
+    if now < before {
+      return None;
+    }
+    if l > 0.0 {
+      let time_at = |target: f32| {
+        let f = ((target - done) / l).clamp(0.0, 1.0);
+        before as f32 + f * (now - before) as f32
+      };
+      if at0.is_none() && done + l >= s0 {
+        at0 = Some(time_at(s0));
+      }
+      if at1.is_none() && done + l >= s1 {
+        at1 = Some(time_at(s1));
+      }
+    }
+    done += l;
+    before = now;
+  }
+  let end = before as f32;
+  let dt_ms = at1.unwrap_or(end) - at0.unwrap_or(end);
+  (dt_ms.is_finite() && dt_ms > 0.0).then(|| (s1 - s0) / (dt_ms / 1000.0))
+}
+
+/// First and last glyph index of the word (glyphs with [`GLYPH_WORD`] and no break between them) containing `idx`;
+/// `None` if `idx` is punctuation at the edge of a word or a symbol.
+fn word_bounds(l: &Line, idx: usize) -> Option<(usize, usize)> {
+  let n = l.glyphs.len();
+  if idx >= n {
+    return None;
+  }
+  let has_flags = l.flags.len() == n;
+  let is_word = |i: usize| !has_flags || (l.flags[i] & GLYPH_WORD != 0);
+  let has_break = |i: usize| {
+    if i == 0 {
+      return true;
+    }
+    if has_flags {
+      l.flags[i] & GLYPH_BREAK != 0
+    } else {
+      l.glyphs[i][0] - l.glyphs[i - 1][1] > SPACE_GAP * l.height()
+    }
+  };
+  if !is_word(idx) {
+    return None;
+  }
+  let mut start = idx;
+  while start > 0 && !has_break(start) && is_word(start - 1) {
+    start -= 1;
+  }
+  let mut end = idx;
+  while end + 1 < n && !has_break(end + 1) && is_word(end + 1) {
+    end += 1;
+  }
+  Some((start, end))
+}
+
+/// Expands `(left, right)` to whole words for fast marks, keeps letters for slow marks or when times are absent, and in
+/// the overlap band prefers whole words when a cut end lies nearer to its word's edge than [`WORD_EDGE_SHARE`].
+fn snap_words(l: &Line, (left, right): (usize, usize), x0: f32, x1: f32, stroke_speed: Option<f32>) -> (usize, usize) {
+  let Some(v) = stroke_speed else {
+    return (left, right);
+  };
+  if v < WORD_SPEED_LOW {
+    return (left, right);
+  }
+  let lw = word_bounds(l, left);
+  let rw = word_bounds(l, right);
+  let whole = if v > WORD_SPEED_HIGH {
+    true
+  } else {
+    let near_edge = |w: Option<(usize, usize)>, cuts: bool, x: f32| {
+      let Some((ws, we)) = w.filter(|_| cuts) else {
+        return false;
+      };
+      let (wx0, wx1) = (l.glyphs[ws][0], l.glyphs[we][1]);
+      let ww = wx1 - wx0;
+      ww > 0.0 && (x - wx0).min(wx1 - x).max(0.0) < WORD_EDGE_SHARE * ww
+    };
+    near_edge(lw, lw.is_some_and(|(ws, _)| left > ws), x0) || near_edge(rw, rw.is_some_and(|(_, we)| right < we), x1)
+  };
+  if whole {
+    (lw.map_or(left, |(ws, _)| ws), rw.map_or(right, |(_, we)| we))
+  } else {
+    (left, right)
+  }
 }
 
 /// How much of the height of `l` a stroke at height `y` covers.
@@ -237,25 +367,24 @@ fn extent(path: &[[f32; 2]]) -> (f32, f32) {
   })
 }
 
-fn length(path: &[[f32; 2]]) -> f32 {
+/// The distances from each point of `path` to the next.
+fn steps(path: &[[f32; 2]]) -> Vec<f32> {
   path
     .windows(2)
     .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
-    .sum()
+    .collect()
 }
 
 /// [`SAMPLES`] points evenly spaced along `path`, so that slow parts with many points do not weigh more.
-fn resample(path: &[[f32; 2]]) -> Option<Vec<[f32; 2]>> {
-  let total = length(path);
+fn resample(path: &[[f32; 2]], steps: &[f32], total: f32) -> Option<Vec<[f32; 2]>> {
   if !(total.is_finite() && total > 0.0) {
     return None;
   }
   let step = total / (SAMPLES - 1) as f32;
   let mut out = Vec::with_capacity(SAMPLES);
   let mut done = 0.0;
-  for w in path.windows(2) {
+  for (w, &l) in path.windows(2).zip(steps) {
     let (a, b) = (w[0], w[1]);
-    let l = (b[0] - a[0]).hypot(b[1] - a[1]);
     while out.len() < SAMPLES && l > 0.0 && out.len() as f32 * step <= done + l {
       let t = (out.len() as f32 * step - done) / l;
       out.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
@@ -271,6 +400,6 @@ fn resample(path: &[[f32; 2]]) -> Option<Vec<[f32; 2]>> {
 
 fn median(values: impl Iterator<Item = f32>) -> f32 {
   let mut v: Vec<f32> = values.collect();
-  v.sort_by(f32::total_cmp);
-  v[v.len() / 2]
+  let mid = v.len() / 2;
+  *v.select_nth_unstable_by(mid, f32::total_cmp).1
 }

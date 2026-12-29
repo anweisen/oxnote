@@ -1540,6 +1540,7 @@ mod tests {
       color: Color::BLACK,
       width: 1.5,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(1.0, 0.0)].into(),
     }
   }
@@ -1615,6 +1616,7 @@ mod tests {
       color: Color::BLACK,
       width: 1.5,
       fit_to_curve: false,
+      flat_ends: false,
       points: (0..pts).map(|i| InkPoint::new(i as f32, 0.0)).collect(),
     };
 

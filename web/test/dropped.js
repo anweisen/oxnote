@@ -7,6 +7,8 @@ const path = require("node:path");
 const NOTEBOOK = "0575dd0a-5612-d746-b82b-983f7a80b282";
 const uuid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const [LARGE, SMALL] = [uuid(1), uuid(2)];
+const STORE = fs.readFileSync(path.join(__dirname, "../../crates/oxnote-store/src/store.rs"), "utf8");
+const FORMAT = Number(STORE.match(/FOLDER_FORMAT: u32 = (\d+)/)[1]);
 
 // a section with a page of much ink and one with an empty page; the strokes are encoded as the store does
 function logOf({ notebook }) {
@@ -32,12 +34,12 @@ function logOf({ notebook }) {
 
 // `t`: what the cases do with the viewer
 const prepare = (page, tools) =>
-  page.evaluate(([log, notebook, device]) => {
+  page.evaluate(([log, notebook, device, current]) => {
     const v = window.oxnote.viewer();
     const bytes = (s) => new TextEncoder().encode(s);
     v.set_installation(undefined);
     v.set_locks(JSON.stringify({ notebook, devices: [], spare: device }), true);
-    v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: 8, notebook })));
+    v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: current, notebook })));
     v.add_file("n/log/00000000-0000-4000-8000-0000000000cc/00000000.jsonl", bytes(log));
     const rows = JSON.parse(v.open());
     const header = (format) => v.news_file("n/oxnote.json", bytes(JSON.stringify({ format, notebook })));
@@ -63,7 +65,7 @@ const prepare = (page, tools) =>
         return !t.follow();
       },
       resume() {
-        header(8);
+        header(current);
         return t.follow();
       },
       gone(id) {
@@ -98,7 +100,7 @@ const prepare = (page, tools) =>
     t.finish();
     t.show("small");
     t.finish();
-  }, [logOf(tools), NOTEBOOK, uuid(43690)]);
+  }, [logOf(tools), NOTEBOOK, uuid(43690), FORMAT]);
 
 const run = async (page, tools, act, arg) => {
   await prepare(page, tools);
@@ -277,7 +279,7 @@ const cases = {
 
   async "opening another notebook clears uncollected dropped counts"(page, tools) {
     await prepare(page, tools);
-    const left = await page.evaluate(([log, notebook, device, large]) => {
+    const left = await page.evaluate(([log, notebook, device, large, current]) => {
       const { t } = window;
       const v = window.oxnote.viewer();
       t.show("large");
@@ -287,11 +289,11 @@ const cases = {
       // Open a fresh notebook without collecting take_dropped() first
       const bytes = (s) => new TextEncoder().encode(s);
       v.set_locks(JSON.stringify({ notebook, devices: [], spare: device }), true);
-      v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: 8, notebook })));
+      v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: current, notebook })));
       v.add_file("n/log/00000000-0000-4000-8000-0000000000cc/00000000.jsonl", bytes(log));
       v.open();
       return v.take_dropped();
-    }, [logOf(tools), NOTEBOOK, uuid(43690), LARGE]);
+    }, [logOf(tools), NOTEBOOK, uuid(43690), LARGE, FORMAT]);
     assert.equal(left, 0);
   },
 };

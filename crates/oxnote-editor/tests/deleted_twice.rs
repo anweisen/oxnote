@@ -24,6 +24,7 @@ fn stroke(i: usize, x: f32, y: f32) -> Stroke {
     color: Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![InkPoint::new(x, y), InkPoint::new(x + 20.0, y)].into(),
   }
 }

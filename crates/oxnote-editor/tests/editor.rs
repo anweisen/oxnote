@@ -558,6 +558,7 @@ fn read_only_rejects_edits() {
     color: oxnote_core::Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![
       oxnote_core::InkPoint::new(0.0, 0.0),
       oxnote_core::InkPoint::new(10.0, 0.0),
@@ -1807,6 +1808,7 @@ fn selected_strokes_with_their_block_origins() {
     color: oxnote_core::Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![
       oxnote_core::InkPoint::new(0.0, 0.0),
       oxnote_core::InkPoint::new(10.0, 0.0),
@@ -1819,6 +1821,7 @@ fn selected_strokes_with_their_block_origins() {
     color: oxnote_core::Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![
       oxnote_core::InkPoint::new(0.0, 5.0),
       oxnote_core::InkPoint::new(10.0, 5.0),

@@ -492,7 +492,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    20,
+    21,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -513,7 +513,7 @@ mod tests {
      AddAsset: asset\n\
      PutDocument: document",
     "MovedStrokes: block strokes after\n\
-     Stroke: id tool color width fit_to_curve points\n\
+     Stroke: id tool color width fit_to_curve flat_ends points\n\
      InkPoint: x y pressure width_factor tilt azimuth t_ms",
   );
 
@@ -699,6 +699,7 @@ mod tests {
           color: Color::BLACK,
           width: f32::NEG_INFINITY,
           fit_to_curve: false,
+          flat_ends: false,
           points: Default::default(),
         }],
         after: None,

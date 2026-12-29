@@ -1,7 +1,8 @@
 # M18 Pen UX
 
 Items and their requests: [M18](../milestones/m18-pen-ux.md). This file holds what was decided beyond them. M18-1 is
-described in its item. No new dependencies, no new op and no change to the folder format.
+described in its item. No new dependencies and no new op; M18-10 adds the optional `flat_ends` field on `Stroke`
+(omitted when false, folder format 9, snapshot format 21).
 
 ## Highlighter on PDF text (M18-2)
 
@@ -23,7 +24,17 @@ described in its item. No new dependencies, no new op and no change to the folde
   all the text there. Parts of the lines above and below that a thick tip touched do lose their ink.
 - **Several lines by one long stroke** (drawn along a line, back, and along the next) stay as drawn. The split named in
   the item is left out: it needs a guess where one line ends, and a wrong guess changes what the user marked.
-- **Storage:** ordinary highlighter strokes in the ink layer of the PDF page. Several lines are one undo step.
+- **Storage:** highlighter strokes in the ink layer of the PDF page with `flat_ends: true` (M18-10), running from the
+  left glyph edge to the right glyph edge at the full height of the mark (no round-cap inset and no upright special
+  case for narrow marks). Marks drawn freely and wet strokes keep round ends (`flat_ends: false`). Several lines are
+  one undo step.
+- **Whole words vs letters by speed (M18-2, M18-10):** shared in `oxnote-editor/src/textline.rs` for PDF and typed text
+  alike, measured from sample times over the middle 80 % of path length (trimming touchdown/lift dwells and hold pauses;
+  missing or flat timestamps keep letter precision as before). Below `WORD_SPEED_LOW` (200 pt/s) a mark keeps exact
+  glyph edges; above `WORD_SPEED_HIGH` (260 pt/s) it snaps to whole words; in the overlap band (200-260 pt/s) it snaps
+  to whole words when a cut end lies nearer to its word's edge than `WORD_EDGE_SHARE` (20 %) of the word's width, else
+  keeps letters. A word is a contiguous run of letters and digits with the single signs inside it
+  (apostrophe, hyphen, dot, comma, colon: "don't", "E-Mail", "3.14"); punctuation at its edge is included only when the pen covered it.
 - **Undo after another device changed the marks:** the drawn stroke and its marks are never there together. Undo takes
   back the marks that are still there and returns the drawn stroke once, also if some marks were deleted. If one was
   moved or changed, it stays, the others go and the drawn stroke does not return. If all were deleted, nothing comes
@@ -53,8 +64,9 @@ described in its item. No new dependencies, no new op and no change to the folde
 - **When a stroke snaps:** the rules of M18-2, from the same code for PDF and typed text (`textline.rs`): within 12
   degrees, 60 % of it on the line, no way back, at least a glyph long, not over text beside the line. Up to 1.5 line
   heights it marks one line, above that all lines it covers in the column.
-- **What it marks:** exactly the glyphs under it, in as many ranges as that takes in text of both directions, and the
-  spaces between them. Words are not completed: that is for M18-10, for both kinds of text.
+- **What it marks:** by the shared speed rule of M18-2 (`textline.rs`), slow marks keep exact glyphs (and the spaces
+  between them, in as many ranges as text of both directions takes), fast marks expand to whole words, and the overlap
+  band prefers whole words when a cut end is near a word edge.
 - **What stays ink:** a stroke thinner than a third of the line (a text highlight is always as high as its line), one
   over a second text box or a PDF page beside the text, one that reaches text under a picture or PDF page, and one over a
   box that does not merge per character (tables, pictures, files, drawings). Such a box is replaced as a whole with every

@@ -1945,7 +1945,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
             if (kind === "missing") throw new DOMException("gone", "NotFoundError");
             const text = await file.text();
             const other = {
-              format: text.replace(/"format":\d/, '"format":9'),
+              format: text.replace(/"format":\d+/, '"format":10'),
               notebook: text.replace(/[0-9a-f]{8}-/, "11111111-"),
               unreadable: text.replace("{", "["),
               // JSON.parse takes these, the store does not
@@ -2223,7 +2223,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       return (await file.getFile()).text();
     });
   const putHeader = (page, s) => page.evaluate((s) => window.__put("one/oxnote.json", s), s);
-  const nextFormat = (s) => s.replace(/"format":(\d)/, (_, n) => `"format":${Number(n) + 1}`);
+  const nextFormat = (s) => s.replace(/"format":(\d+)/, (_, n) => `"format":${Number(n) + 1}`);
   const saveNow = (page) =>
     page.evaluate(async () => {
       window.oxnote.save(false);

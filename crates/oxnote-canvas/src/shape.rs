@@ -2,10 +2,18 @@
 
 use bytemuck::{Pod, Zeroable};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokePoints};
-use oxnote_ink::{CURVE_TOLERANCE_PT, HIGHLIGHTER_OPACITY, catmull_rom, point_factor, radius, radius_at};
+use oxnote_ink::{
+  CURVE_TOLERANCE_PT, HIGHLIGHTER_OPACITY, catmull_rom, point_factor, radius, radius_at, segment_bounds,
+};
 
 pub const KIND_CAPSULE: u32 = 0;
 pub const KIND_BOX: u32 = 1;
+/// Flat-ended stroke segment with both ends flat (`Stroke::flat_ends`); axis-aligned ends snap to pixel edges.
+pub const KIND_FLAT_BOX: u32 = 2;
+/// Multi-segment flat-ended stroke: flat at `a`, round at `b`.
+pub const KIND_FLAT_A: u32 = 3;
+/// Multi-segment flat-ended stroke: round at `a`, flat at `b`.
+pub const KIND_FLAT_B: u32 = 4;
 
 /// `Shape::group` of a segment that continues the previous instance's stroke.
 pub const SAME_GROUP: u32 = 0;
@@ -21,8 +29,9 @@ pub struct Shape {
   pub b: [f32; 2],
   pub ra: f32,
   pub rb: f32,
-  /// [`KIND_CAPSULE`] or [`KIND_BOX`]; stroke links go above the low byte ([`crate::owners::link_strokes`]), stored
-  /// by `Scene::build` while the page is prepared and by the renderer when it uploads an overlay.
+  /// [`KIND_CAPSULE`], [`KIND_BOX`], [`KIND_FLAT_BOX`], [`KIND_FLAT_A`] or [`KIND_FLAT_B`]; stroke links go above the
+  /// low byte ([`crate::owners::link_strokes`]), stored by `Scene::build` while the page is prepared and by the
+  /// renderer when it uploads an overlay.
   pub kind: u32,
   /// [`NEW_GROUP`] or [`SAME_GROUP`]: the instances of one stroke are drawn as one coverage, so pixels where its
   /// segments overlap are not blended twice.
@@ -82,23 +91,10 @@ impl Shape {
 
   /// Bounding box in points.
   pub fn bounds(&self) -> Rect {
-    if self.kind == KIND_BOX {
-      let (dx, dy) = (self.b[0] - self.a[0], self.b[1] - self.a[1]);
-      let len = (dx * dx + dy * dy).sqrt();
-      let (nx, ny) = if len > 0.0 {
-        (-dy / len * self.ra, dx / len * self.ra)
-      } else {
-        (0.0, self.ra)
-      };
-      let corners = [(self.a, 1.0), (self.a, -1.0), (self.b, 1.0), (self.b, -1.0)]
-        .map(|(p, s)| Point::new(p[0] + s * nx, p[1] + s * ny));
-      return Rect::bounding(corners).expect("four corners");
-    }
-    let r = self.ra.max(self.rb);
-    let x0 = self.a[0].min(self.b[0]) - r;
-    let y0 = self.a[1].min(self.b[1]) - r;
-    let x1 = self.a[0].max(self.b[0]) + r;
-    let y1 = self.a[1].max(self.b[1]) + r;
+    let kind = self.kind & 0xff;
+    let flat_a = matches!(kind, KIND_BOX | KIND_FLAT_BOX | KIND_FLAT_A);
+    let flat_b = matches!(kind, KIND_BOX | KIND_FLAT_BOX | KIND_FLAT_B);
+    let [x0, y0, x1, y1] = segment_bounds(self.a, self.b, self.ra, self.rb, flat_a, flat_b);
     Rect::new(x0, y0, x1 - x0, y1 - y0)
   }
 }
@@ -149,13 +145,33 @@ pub(crate) fn expand_polyline(stroke: &Stroke, points: StrokePolyline<'_>, offse
   }
 }
 
+fn segment_kind(flat_ends: bool, i: usize, n: usize) -> u32 {
+  if !flat_ends {
+    KIND_CAPSULE
+  } else if n <= 2 {
+    KIND_FLAT_BOX
+  } else if i == 1 {
+    KIND_FLAT_A
+  } else if i == n - 1 {
+    KIND_FLAT_B
+  } else {
+    KIND_CAPSULE
+  }
+}
+
 fn expand_stored(stroke: &Stroke, points: &StrokePoints, offset: Point, out: &mut Vec<Shape>) {
   let color = stroke_color(stroke);
   let xy = points.xy();
   let pt = |i: usize| Point::new(xy[i][0] + offset.x, xy[i][1] + offset.y);
   match xy.len() {
     0 => {}
-    1 => out.push(Shape::dot(pt(0), radius_at(stroke.width, points, 0), color)),
+    1 => {
+      let mut s = Shape::dot(pt(0), radius_at(stroke.width, points, 0), color);
+      if stroke.flat_ends {
+        s.kind = KIND_FLAT_BOX;
+      }
+      out.push(s);
+    }
     n => {
       for i in 1..n {
         let mut s = Shape::tapered(
@@ -165,6 +181,7 @@ fn expand_stored(stroke: &Stroke, points: &StrokePoints, offset: Point, out: &mu
           radius_at(stroke.width, points, i),
           color,
         );
+        s.kind = segment_kind(stroke.flat_ends, i, n);
         if i > 1 {
           s.group = SAME_GROUP;
         }
@@ -183,7 +200,13 @@ pub fn expand_points(stroke: &Stroke, points: &[InkPoint], offset: Point, out: &
   };
   match points.len() {
     0 => {}
-    1 => out.push(Shape::dot(pt(0), radius(stroke.width, point_factor(&points[0])), color)),
+    1 => {
+      let mut s = Shape::dot(pt(0), radius(stroke.width, point_factor(&points[0])), color);
+      if stroke.flat_ends {
+        s.kind = KIND_FLAT_BOX;
+      }
+      out.push(s);
+    }
     n => {
       for i in 1..n {
         let mut s = Shape::tapered(
@@ -193,6 +216,7 @@ pub fn expand_points(stroke: &Stroke, points: &[InkPoint], offset: Point, out: &
           radius(stroke.width, point_factor(&points[i])),
           color,
         );
+        s.kind = segment_kind(stroke.flat_ends, i, n);
         if i > 1 {
           s.group = SAME_GROUP;
         }
@@ -215,6 +239,7 @@ mod tests {
       color: Color::rgb(255, 0, 0),
       width: 4.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: points.into(),
     }
   }

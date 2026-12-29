@@ -34,6 +34,7 @@ fn many_places_are_not_all_looked_up() {
       color: Color::BLACK,
       width: 2.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(i as f32, 0.0), InkPoint::new(i as f32, 9.0)].into(),
     })
     .collect();

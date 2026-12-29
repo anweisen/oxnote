@@ -1459,8 +1459,8 @@ server.listen(0, async () => {
       if (shots) fs.writeFileSync(path.join(shots, `web-hold-${kind}.png`), preview);
       await holdInput(kind, "up", hx, hy + 2);
       await hold.waitForTimeout(200);
-      // where its edge falls on a pixel decides whether one is rounded another way
-      const off = await changedPixels(hold, await holdShot(), preview, 1);
+      // stored points are rounded to 1/256 pt: up to 0.003 px, which is 4 levels on a dark edge pixel (sRGB)
+      const off = await changedPixels(hold, await holdShot(), preview, 4);
       check(off === 0, `${kind}: the stored shape looks like its preview (${off} pixels differ)`);
       const shape = await pointsSize();
       await hold.click("#undo");
@@ -1630,18 +1630,18 @@ server.listen(0, async () => {
         `${what}: the highlight shows on the PDF page and its text stays black ` +
           `(${pct(marked.yellow)} % yellow, darkest pixel ${plain.dark} before, ${marked.dark} after)`,
       );
-      const widths = [];
+      const marks = [];
       const visit = (o) => {
         if (!o || typeof o !== "object") return;
-        if (o.tool === "highlighter" && o.width) widths.push(o.width);
+        if (o.tool === "highlighter" && o.width) marks.push({ width: o.width, flat_ends: !!o.flat_ends });
         Object.values(o).forEach(visit);
       };
       const log = Object.values(await saveAndRead(text)).join("\n");
       for (const line of log.split("\n").filter(Boolean)) visit(JSON.parse(line));
       const want = query ? (4 * 72) / 25.4 : 1.1 * 0.97 * 11;
       check(
-        widths.length === 1 && Math.abs(widths[0] - want) < 0.02,
-        `${what}: the stroke is ${widths} pt wide, not ${want.toFixed(2)}`,
+        marks.length === 1 && Math.abs(marks[0].width - want) < 0.02 && marks[0].flat_ends === !query,
+        `${what}: the stroke is ${JSON.stringify(marks)}, expected width ${want.toFixed(2)} and flat_ends=${!query}`,
       );
       await text.close();
     }

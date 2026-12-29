@@ -312,7 +312,15 @@ impl StrokeLevels {
         unreachable!()
       };
       if level == 1 {
-        detail::coarsen(&points, &points, 0.0, DETAIL_TOLERANCE_PT[0], width, coarse);
+        detail::coarsen(
+          &points,
+          &points,
+          0.0,
+          DETAIL_TOLERANCE_PT[0],
+          width,
+          stroke.flat_ends,
+          coarse,
+        );
       } else {
         detail::coarsen(
           &points,
@@ -320,6 +328,7 @@ impl StrokeLevels {
           DETAIL_TOLERANCE_PT[level - 2],
           DETAIL_TOLERANCE_PT[level - 1],
           width,
+          stroke.flat_ends,
           coarse,
         );
       }
@@ -2351,6 +2360,7 @@ mod tests {
           color: Color::rgb(255, 255, 0),
           width: 10.0,
           fit_to_curve: false,
+          flat_ends: false,
           points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(50.0, 0.0)].into(),
         },
         Stroke {
@@ -2359,6 +2369,7 @@ mod tests {
           color: Color::BLACK,
           width: 2.0,
           fit_to_curve: false,
+          flat_ends: false,
           points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(10.0, 30.0)].into(),
         },
       ],
@@ -2380,6 +2391,7 @@ mod tests {
       color: Color::BLACK,
       width: 2.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: (0..n).map(|i| InkPoint::new(i as f32, 0.0)).collect(),
     };
     let strokes = vec![s(InkTool::Pen, 4), s(InkTool::Highlighter, 3), s(InkTool::Pen, 1)];
@@ -2483,6 +2495,7 @@ mod tests {
           color: blue,
           width: 1.0,
           fit_to_curve: j == 1,
+          flat_ends: false,
           points: (0..200)
             .map(|i| InkPoint::new(i as f32 * 0.5, y + j as f32 * 15.0 + (i as f32 * 0.2).sin() * 4.0))
             .collect(),
@@ -2559,6 +2572,7 @@ mod tests {
           color: Color::BLACK,
           width: 2.,
           fit_to_curve: false,
+          flat_ends: false,
           points: (0..1000)
             .map(|i| InkPoint::with_pressure(i as f32, 0., if index < prefix { 1.0 } else { (i % 2) as f32 }))
             .collect(),
@@ -2589,6 +2603,7 @@ mod tests {
         color: Color::BLACK,
         width: 2.0,
         fit_to_curve: false,
+        flat_ends: false,
         points,
       }],
     };

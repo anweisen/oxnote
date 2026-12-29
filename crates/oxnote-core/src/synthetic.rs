@@ -74,6 +74,7 @@ pub fn ink_page(strokes: usize) -> Page {
       color,
       width,
       fit_to_curve: false,
+      flat_ends: false,
       points,
     });
   }

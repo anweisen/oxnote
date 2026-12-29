@@ -57,6 +57,7 @@ impl Rng {
         self.f(0.5, 6.0)
       },
       fit_to_curve: false,
+      flat_ends: false,
       points,
     }
   }
@@ -332,6 +333,7 @@ fn a_tap_selects_the_stroke_drawn_last() {
     color: Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: [InkPoint::new(0.0, y), InkPoint::new(50.0, y)].into_iter().collect(),
   };
   let ink = Block::new(
@@ -363,6 +365,7 @@ fn a_tap_selects_a_highlighter_only_without_other_ink() {
     color: Color::BLACK,
     width: 6.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: [InkPoint::new(0.0, y), InkPoint::new(to, y)].into_iter().collect(),
   };
   let layer = |strokes: &[Stroke]| {

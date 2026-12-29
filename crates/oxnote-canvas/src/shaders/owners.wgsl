@@ -24,10 +24,10 @@ fn seg_dist(s: Seg, p: vec2<f32>) -> f32 {
 // Ties go to the earlier segment. A neighbour is skipped once the segments between it and this one are longer than
 // both reach: on a stroke that does not curl back within a few pixels, it cannot cover the pixel.
 fn owns(i: Out) -> bool {
-  if ((i.tag & (1u << 30u)) == 0u) {
+  if ((i.tag & (1u << 28u)) == 0u) {
     return true;
   }
-  let index = i.tag & 0x3fffffffu;
+  let index = i.tag & 0x0fffffffu;
   let links = links_of(index);
   let back = min(links & 255u, NEIGHBOURS);
   let ahead = min((links >> 8u) & 255u, NEIGHBOURS);
@@ -65,7 +65,7 @@ fn owns(i: Out) -> bool {
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
   let c = coverage(i);
-  if (c <= 0.0 || !owns(i)) {
+  if (c < 0.001 || !owns(i)) {
     discard;
   }
   return vec4<f32>(i.color.rgb, i.color.a * c);

@@ -51,7 +51,7 @@ thread_local! {
 /// point needed so that no input point is farther than `tolerance` from the output polyline. Kept points keep their
 /// factor.
 pub fn simplify(points: &[InkPoint], tolerance: f32, out: &mut Vec<InkPoint>) {
-  coarsen(points, points, 0.0, tolerance, None, out);
+  coarsen(points, points, 0.0, tolerance, None, false, out);
 }
 
 pub(crate) trait PointList {
@@ -167,6 +167,7 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
   finer_tolerance: f32,
   tolerance: f32,
   width: Option<f32>,
+  keep_ends: bool,
   out: &mut Vec<InkPoint>,
 ) {
   debug_assert!(finer_tolerance <= tolerance, "coarsen: the finer level is coarser");
@@ -175,7 +176,7 @@ pub(crate) fn coarsen<P: PointList + ?Sized, F: PointList + ?Sized>(
     return;
   }
   let first = points.get_point(0);
-  if points.all_within([first.x, first.y], tolerance * tolerance) {
+  if (!keep_ends || points.len() == 1) && points.all_within([first.x, first.y], tolerance * tolerance) {
     // a dot where the collapse was measured, as wide as the hardest point (which lies within the tolerance)
     if width.is_some() {
       let widest = (1..points.len()).map(|i| points.get_point(i)).fold(first, |best, p| {
@@ -508,6 +509,7 @@ mod tests {
       color: oxnote_core::Color::BLACK,
       width,
       fit_to_curve: false,
+      flat_ends: false,
       points: points.to_vec().into(),
     };
     let mut shapes = Vec::new();
@@ -523,13 +525,22 @@ mod tests {
   /// Both coarse levels, the second from the first as the scene builds them, with their tolerances.
   fn coarse_levels(points: &[InkPoint], width: f32) -> [(Vec<InkPoint>, f32); 2] {
     let (mut one, mut two) = (Vec::new(), Vec::new());
-    coarsen(points, points, 0.0, DETAIL_TOLERANCE_PT[0], Some(width), &mut one);
+    coarsen(
+      points,
+      points,
+      0.0,
+      DETAIL_TOLERANCE_PT[0],
+      Some(width),
+      false,
+      &mut one,
+    );
     coarsen(
       points,
       &one[..],
       DETAIL_TOLERANCE_PT[0],
       DETAIL_TOLERANCE_PT[1],
       Some(width),
+      false,
       &mut two,
     );
     [(one, DETAIL_TOLERANCE_PT[0]), (two, DETAIL_TOLERANCE_PT[1])]
@@ -695,6 +706,7 @@ mod tests {
             DETAIL_TOLERANCE_PT[0],
             tolerance,
             None,
+            false,
             &mut out,
           );
         } else {
@@ -768,8 +780,8 @@ mod tests {
         .collect();
       let stored = StrokePoints::from(vec_pts.clone());
       for tol in DETAIL_TOLERANCE_PT {
-        coarsen(&vec_pts[..], &vec_pts[..], 0.0, tol, Some(3.0), &mut from_slice);
-        coarsen(&stored, &stored, 0.0, tol, Some(3.0), &mut from_stored);
+        coarsen(&vec_pts[..], &vec_pts[..], 0.0, tol, Some(3.0), false, &mut from_slice);
+        coarsen(&stored, &stored, 0.0, tol, Some(3.0), false, &mut from_stored);
         assert_eq!(from_stored, from_slice);
       }
     }

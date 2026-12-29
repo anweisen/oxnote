@@ -87,6 +87,7 @@ fn measure(scale: f32, y: f32, mut page: Page, mut nb: Notebook, mut assets: Mem
               color: Color::rgb(255, 235, 0),
               width: if highlighter { 12.0 } else { 1.0 },
               fit_to_curve: false,
+              flat_ends: false,
               points: points.clone().into(),
             };
             canvas.set_wet(&device, &queue, &[stroke]);

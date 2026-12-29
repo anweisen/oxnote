@@ -4821,6 +4821,7 @@ fn wet_strokes(editor: &mut NotebookEditor) -> Vec<Stroke> {
       color: w.style.color,
       width: w.style.width,
       fit_to_curve: false,
+      flat_ends: false,
       points: w.points.as_slice().into(),
     });
   }
@@ -4851,6 +4852,7 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &oxnote_canvas::Canvas) -> Op
     color: Color::rgb(20, 20, 20),
     width: 1.2,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![
       InkPoint::new(r.origin.x, r.origin.y),
       InkPoint::new(r.origin.x, r.origin.y + r.size.height),

@@ -41,6 +41,7 @@ fn random_stroke(rng: &mut Rng) -> Stroke {
     color: Color::BLACK,
     width: rng.f(0.5, 8.0),
     fit_to_curve: false,
+    flat_ends: false,
     points,
   }
 }
@@ -131,6 +132,7 @@ fn lasso_fraction_threshold() {
     color: Color::BLACK,
     width: 1.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: (0..n_in)
       .map(|i| InkPoint::new(1.0 + i as f32, 5.0))
       .chain((0..n_out).map(|i| InkPoint::new(20.0 + i as f32, 5.0)))

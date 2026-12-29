@@ -19,7 +19,7 @@ use oxnote_core::{Rect, Size};
 
 pub use align::{Applied, PlanEntry, ReplacePlan, align};
 pub use hayro_backend::Hayro;
-pub use lines::{PageLines, TextLine};
+pub use lines::{GLYPH_BREAK, GLYPH_WORD, PageLines, TextLine, glyph_flags, join_words};
 pub use open_files::{DEFAULT_PDF_FILE_BUDGET, MAX_OPEN_PDFS, OpenFiles};
 pub use signature::{PageSignature, signature, signatures, similarity};
 

@@ -10,7 +10,7 @@ use oxnote_core::{
   TextBlockLines, TextBoxLine, TextItem, text_layout,
 };
 use oxnote_ink::{Sample, highlighter_text_color};
-use oxnote_pdf::PageLines;
+use oxnote_pdf::{GLYPH_BREAK, PageLines, glyph_flags, join_words};
 use oxnote_store::Storage;
 use oxnote_store::text::{TextNames, mergeable};
 
@@ -426,27 +426,65 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// All lines of text that a stroke painting `painted` can be on, of PDF pages and of `boxes`.
   fn lines_near(&mut self, painted: Rect, boxes: &[Place]) -> Result<Vec<Line>, EditorError> {
     let mut out = Vec::new();
-    let mut add = |block: BlockId, index: usize, at: Point, scale: f32, y: [f32; 3], glyphs: &[[f32; 2]]| {
-      let [baseline, ascent, descent] = y;
-      let mut line = Line {
-        block,
-        index,
-        baseline: at.y + baseline * scale,
-        ascent: ascent * scale,
-        descent: descent * scale,
-        glyphs: Vec::new(),
+    let mut add =
+      |block: BlockId, index: usize, at: Point, scale: f32, y: [f32; 3], glyphs: &[[f32; 2]], flags: &[u8]| {
+        let [baseline, ascent, descent] = y;
+        let mut line = Line {
+          block,
+          index,
+          baseline: at.y + baseline * scale,
+          ascent: ascent * scale,
+          descent: descent * scale,
+          glyphs: Vec::new(),
+          flags: Vec::new(),
+        };
+        let h = line.ascent + line.descent;
+        if line.bottom() + h >= painted.origin.y && line.top() - h <= painted.bottom() {
+          let glyphs = glyphs.iter().map(|[a, b]| [at.x + a * scale, at.x + b * scale]);
+          line.glyphs = glyphs.collect();
+          line.flags = flags.to_vec();
+          out.push(line);
+        }
       };
-      let h = line.ascent + line.descent;
-      if line.bottom() + h >= painted.origin.y && line.top() - h <= painted.bottom() {
-        let glyphs = glyphs.iter().map(|[a, b]| [at.x + a * scale, at.x + b * scale]);
-        line.glyphs = glyphs.collect();
-        out.push(line);
-      }
-    };
     for b in boxes.iter().filter(|b| b.merges) {
       let at = self.origin(b.block)?;
-      for (i, l) in self.lines_now(b.block)?.iter().flat_map(|l| l.lines.iter().enumerate()) {
-        add(b.block, i, at, 1.0, [l.baseline, l.ascent, l.descent], &l.glyphs);
+      let near = |l: &TextBoxLine| {
+        let h = l.height();
+        at.y + l.bottom() + h >= painted.origin.y && at.y + l.top() - h <= painted.bottom()
+      };
+      let box_lines: Vec<(usize, TextBoxLine)> = (self.lines_now(b.block)?.iter())
+        .flat_map(|l| l.lines.iter().enumerate())
+        .filter(|(_, l)| near(l))
+        .map(|(i, l)| (i, l.clone()))
+        .collect();
+      let para_chars = |item: usize| -> Vec<char> {
+        match self.loaded(b.block).map(|b| &b.block.content) {
+          Some(BlockContent::Text(t)) => match t.items.get(item) {
+            Some(TextItem::Paragraph(p)) => p.runs.iter().flat_map(|r| r.text.chars()).collect(),
+            _ => Vec::new(),
+          },
+          _ => Vec::new(),
+        }
+      };
+      let mut cached_item: Option<(usize, Vec<char>)> = None;
+      for (i, l) in &box_lines {
+        let text = match &cached_item {
+          Some((item, chars)) if *item == l.item => chars,
+          _ => {
+            cached_item = Some((l.item, para_chars(l.item)));
+            &cached_item.as_ref().expect("set above").1
+          }
+        };
+        let flags = typed_glyph_flags(l, text);
+        add(
+          b.block,
+          *i,
+          at,
+          1.0,
+          [l.baseline, l.ascent, l.descent],
+          &l.glyphs,
+          &flags,
+        );
       }
     }
     if self.lines.pages.is_empty() {
@@ -478,6 +516,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           scale,
           [l.baseline, l.ascent, l.descent],
           &l.glyphs,
+          &l.flags,
         );
       }
     }
@@ -502,13 +541,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       return Ok(Snapped::Ink);
     }
     let mut widths: Vec<f32> = (0..drawn.points.len()).map(|i| drawn.points.factor_at(i)).collect();
-    widths.sort_by(f32::total_cmp);
-    let width = drawn.width * widths.get(widths.len() / 2).copied().unwrap_or(1.0);
+    let mid = widths.len() / 2;
+    let width = match widths.is_empty() {
+      true => drawn.width,
+      false => drawn.width * *widths.select_nth_unstable_by(mid, f32::total_cmp).1,
+    };
 
     let typed = boxes.iter().rev().map(|b| b.block);
     let pdf = self.pdf_page_at(Point::new(first.x, first.y))?.map(|(block, _)| block);
     for block in typed.chain(pdf) {
-      let Some(found) = matched(&stroke.path, width, &lines, block) else {
+      let Some(found) = matched(&stroke.path, &stroke.times, width, &lines, block) else {
         continue;
       };
       let is_pdf = Some(block) == pdf;
@@ -682,6 +724,34 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 }
 
+/// Per-glyph word/break flags for a laid-out line of a text box, from its paragraph's characters.
+fn typed_glyph_flags(l: &TextBoxLine, text: &[char]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(l.glyphs.len());
+  let space_gap = 0.15 * l.height();
+  for i in 0..l.glyphs.len() {
+    let (a, b) = l.chars.get(i).copied().unwrap_or((0, 0));
+    let mut f = glyph_flags(text.get(a as usize..b as usize).unwrap_or_default().iter().copied());
+    if i > 0 {
+      let (pa, pb) = l.chars.get(i - 1).copied().unwrap_or((0, 0));
+      let has_ws = (pb < a
+        && text
+          .get(pb as usize..a as usize)
+          .is_some_and(|s| s.iter().any(|c| c.is_whitespace())))
+        || (b < pa
+          && text
+            .get(b as usize..pa as usize)
+            .is_some_and(|s| s.iter().any(|c| c.is_whitespace())))
+        || l.glyphs[i][0] - l.glyphs[i - 1][1] > space_gap;
+      if has_ws {
+        f |= GLYPH_BREAK;
+      }
+    }
+    out.push(f);
+  }
+  join_words(&mut out);
+  out
+}
+
 /// The letters of a line and the spaces between two of them: from where to where, which characters, and whether it is
 /// spaces.
 fn glyphs_and_gaps(l: &TextBoxLine) -> impl Iterator<Item = ([f32; 2], (u32, u32), bool)> {
@@ -808,22 +878,16 @@ fn reach(a: Point, b: Point, r: f32, top: f32, bottom: f32) -> Option<(f32, f32)
   out
 }
 
-/// A stroke like `drawn` that fills `r`. Strokes end in half discs, so it runs from the middle of one to the middle of
-/// the other, along the longer side.
+/// A flat-ended stroke like `drawn` that fills `r` exactly from its left edge to its right edge over its full height.
 fn filling(r: Rect, drawn: &Stroke, id: StrokeId) -> Stroke {
-  let width = r.size.width.min(r.size.height);
-  let h = 0.5 * width;
-  let (cx, cy) = (r.origin.x + 0.5 * r.size.width, r.origin.y + 0.5 * r.size.height);
-  let points = match r.size.width >= r.size.height {
-    true => [InkPoint::new(r.origin.x + h, cy), InkPoint::new(r.right() - h, cy)],
-    false => [InkPoint::new(cx, r.origin.y + h), InkPoint::new(cx, r.bottom() - h)],
-  };
+  let cy = r.origin.y + 0.5 * r.size.height;
   Stroke {
     id,
     tool: drawn.tool,
     color: drawn.color,
-    width,
+    width: r.size.height,
     fit_to_curve: false,
-    points: points.to_vec().into(),
+    flat_ends: true,
+    points: vec![InkPoint::new(r.origin.x, cy), InkPoint::new(r.right(), cy)].into(),
   }
 }

@@ -31,6 +31,7 @@ fn line(tool: InkTool, (x0, y): (f32, f32), x1: f32) -> Stroke {
     },
     width: if tool == InkTool::Highlighter { 14.0 } else { 1.5 },
     fit_to_curve: false,
+    flat_ends: false,
     points: (0..=n).map(point).collect::<Vec<_>>().into(),
   }
 }

@@ -12,7 +12,7 @@ use hayro::hayro_interpret::{
 use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use oxnote_core::Size;
 
-use crate::lines::{Collector, PageLines, PlacedGlyph};
+use crate::lines::{Collector, GLYPH_WORD, PageLines, PlacedGlyph, glyph_flags};
 
 /// Glyph widths are in 1/1000 of the font size (hayro's `UNITS_PER_EM`).
 const UNITS: f64 = 1000.0;
@@ -144,10 +144,9 @@ struct LineDevice {
 }
 
 impl LineDevice {
-  fn push_glyph(&mut self, t: Affine, advance: f64) {
-    let origin = t * Point::ZERO;
-    let dir = t * Point::new(advance, 0.0) - origin;
-    let up = t * Point::new(0.0, UNITS) - origin;
+  fn push_glyph(&mut self, t: Affine, advance: f64, flags: u8) {
+    let [a, b, c, d, x, y] = t.as_coeffs();
+    let (origin, dir, up) = (Point::new(x, y), Vec2::new(a, b) * advance, Vec2::new(c, d) * UNITS);
     let size = up.hypot();
     let on_page =
       (0.0..=f64::from(self.size.width)).contains(&origin.x) && (0.0..=f64::from(self.size.height)).contains(&origin.y);
@@ -158,6 +157,7 @@ impl LineDevice {
         x1: (origin.x + dir.x) as f32,
         baseline: origin.y as f32,
         size: size as f32,
+        flags,
       });
     }
   }
@@ -177,14 +177,14 @@ impl<'a> Device<'a> for LineDevice {
     }
     // text both filled and stroked comes twice: the lines merge doubled glyphs
     for g in run.glyphs() {
-      let space = match g.as_unicode() {
-        Some(BfString::Char(c)) => c.is_whitespace() || c == '\0',
-        Some(BfString::String(s)) => s.chars().all(char::is_whitespace),
-        None => false,
+      let (space, flags) = match g.as_unicode() {
+        Some(BfString::Char(c)) => (c.is_whitespace() || c == '\0', glyph_flags([c])),
+        Some(BfString::String(s)) => (s.chars().all(char::is_whitespace), glyph_flags(s.chars())),
+        None => (false, GLYPH_WORD),
       };
       if !space {
         let advance = g.advance_width().map_or(UNITS / 2.0, f64::from);
-        self.push_glyph(props.transform * g.transform(), advance);
+        self.push_glyph(props.transform * g.transform(), advance, flags);
       }
     }
   }

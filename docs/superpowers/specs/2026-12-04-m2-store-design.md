@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":8,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":9,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -134,7 +134,8 @@ One JSON object per line:
 
 Ink dominates real notebooks (an ink-heavy 540 MB OneNote section is 180k strokes), so a stroke's points are not a
 JSON object per point but one string per stroke. Everything else in a block or stroke (`id`, `tool`, `color`,
-`width`, and `fit_to_curve`, written only when true and read as false when absent, M15) is the core model's JSON;
+`width`, `fit_to_curve` (M15) and `flat_ends` (M18-10, folder format 9), both written only when true and read as
+false when absent) is the core model's JSON;
 inline ink in text and table cells uses the same form, in log lines and snapshots.
 
 ```json
@@ -327,8 +328,8 @@ Conflict rules, all following from replay order:
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
   places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6), 15 for strokes that moved to
   another block (M18-5), 16 for what a writer had not read and the newest write in each segment (M12-11), 18 for
-  deleted blocks and their turns (M12-14; 17 was given to M18-6), 19 for edits of the tree in one op (M20) and 20 for
-  steps of several operations (M20-9). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`.
+  deleted blocks and their turns (M12-14; 17 was given to M18-6), 19 for edits of the tree in one op (M20), 20 for
+  steps of several operations (M20-9) and 21 for strokes with flat ends (M18-10). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`.
   A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
   snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the
   state is rebuilt from the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test

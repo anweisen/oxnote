@@ -97,6 +97,7 @@ fn make_stroke(i: usize) -> Stroke {
     color: Color::BLACK,
     width: 1.5,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![InkPoint::new(x, y), InkPoint::new(x + 12.0, y + 3.0)].into(),
   }
 }
@@ -368,6 +369,7 @@ fn undo_many_matches_step_by_step_on_random_history() {
             color: Color::BLACK,
             width: 1.5,
             fit_to_curve: false,
+            flat_ends: false,
             points: vec![InkPoint::new(x, y), InkPoint::new(x + 12.0, y + 3.0)].into(),
           };
           batched.add_stroke(s.clone()).unwrap();
@@ -638,6 +640,7 @@ fn critical1_pdf_layer_migration_burst_undo_keeps_stroke_editable() {
     color: Color::BLACK,
     width: 1.5,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![InkPoint::new(450.0, 100.0), InkPoint::new(470.0, 100.0)].into(),
   };
   let s_id = s.id;
@@ -653,6 +656,7 @@ fn critical1_pdf_layer_migration_burst_undo_keeps_stroke_editable() {
     color: Color::BLACK,
     width: 1.5,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![InkPoint::new(420.0, 50.0), InkPoint::new(440.0, 50.0)].into(),
   })
   .unwrap();
@@ -665,6 +669,7 @@ fn critical1_pdf_layer_migration_burst_undo_keeps_stroke_editable() {
     color: Color::BLACK,
     width: 1.5,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![InkPoint::new(20.0, 700.0), InkPoint::new(40.0, 700.0)].into(),
   })
   .unwrap();
@@ -1186,6 +1191,7 @@ fn five_large_moves() -> MockHost<CountingStorage> {
           color: Color::BLACK,
           width: 1.5,
           fit_to_curve: false,
+          flat_ends: false,
           points: pts.into(),
         }
       })
@@ -1428,6 +1434,7 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
           color: Color::BLACK,
           width: 1.5,
           fit_to_curve: false,
+          flat_ends: false,
           points: vec![InkPoint::new(x, y), InkPoint::new(x + 15.0, y + 4.0)].into(),
         };
         ed.add_stroke(s).unwrap();

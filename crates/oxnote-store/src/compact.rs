@@ -101,6 +101,8 @@ struct WireStroke {
   width: f32,
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   fit_to_curve: bool,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  flat_ends: bool,
   points: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   width_factor: Option<String>,
@@ -114,6 +116,7 @@ impl StrokeDef {
       color,
       width,
       fit_to_curve,
+      flat_ends,
       points,
     } = stroke;
     let mut factors = Vec::new();
@@ -124,6 +127,7 @@ impl StrokeDef {
       color: *color,
       width: *width,
       fit_to_curve: *fit_to_curve,
+      flat_ends: *flat_ends,
       points: crate::points::base64(&oxnote_core::ink::packed::encode_base(points)),
       width_factor: (!factors.is_empty()).then(|| crate::points::base64(&factors)),
     }
@@ -138,6 +142,7 @@ impl StrokeDef {
       color,
       width,
       fit_to_curve,
+      flat_ends,
       points,
       width_factor,
     } = WireStroke::deserialize(d)?;
@@ -153,6 +158,7 @@ impl StrokeDef {
       color,
       width,
       fit_to_curve,
+      flat_ends,
       points,
     })
   }
@@ -241,6 +247,7 @@ mod tests {
         color: Color::rgb(1, 2, 3),
         width: 2.5,
         fit_to_curve: false,
+        flat_ends: false,
         points: points.into(),
       }],
     }
@@ -330,6 +337,23 @@ mod tests {
     ink.strokes[0].fit_to_curve = true;
     let v = serde_json::to_value(W(block.clone())).unwrap();
     assert_eq!(v["content"]["strokes"][0]["fit_to_curve"], true);
+    assert_eq!(serde_json::from_value::<W>(v).unwrap(), W(block));
+  }
+
+  #[test]
+  fn flat_ends_round_trips_and_costs_nothing_when_false() {
+    let mut block = Block::new(
+      Point::new(0.0, 0.0),
+      BlockContent::Ink(ink(vec![InkPoint::new(1.0, 1.0), InkPoint::new(10.0, 1.0)])),
+    );
+    let v = serde_json::to_value(W(block.clone())).unwrap();
+    assert!(v["content"]["strokes"][0].get("flat_ends").is_none(), "{v}");
+    let BlockContent::Ink(ink) = &mut block.content else {
+      unreachable!()
+    };
+    ink.strokes[0].flat_ends = true;
+    let v = serde_json::to_value(W(block.clone())).unwrap();
+    assert_eq!(v["content"]["strokes"][0]["flat_ends"], true);
     assert_eq!(serde_json::from_value::<W>(v).unwrap(), W(block));
   }
 

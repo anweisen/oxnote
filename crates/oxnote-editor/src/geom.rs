@@ -50,18 +50,12 @@ fn resolve(
 pub fn estimate(block: &Block, origin: Point) -> Rect {
   let at = |w: f32, h: f32| Rect::new(origin.x, origin.y, w.max(1.0), h.max(1.0));
   match &block.content {
-    BlockContent::Ink(ink) => match ink.bounds() {
-      Some(r) => {
-        let m = ink.strokes.iter().map(oxnote_ink::max_radius).fold(0.0, f32::max);
-        Rect::new(
-          r.origin.x + origin.x - m,
-          r.origin.y + origin.y - m,
-          r.size.width + 2.0 * m,
-          r.size.height + 2.0 * m,
-        )
-      }
-      None => at(0.0, 0.0),
-    },
+    BlockContent::Ink(ink) => ink
+      .strokes
+      .iter()
+      .filter_map(|s| oxnote_ink::stroke_bounds(s, origin))
+      .reduce(|a, b| a.union(&b))
+      .unwrap_or_else(|| at(0.0, 0.0)),
     BlockContent::Image(i) => {
       let s = i.size.or(block.size);
       at(s.map_or(100.0, |s| s.width), s.map_or(100.0, |s| s.height))
@@ -85,15 +79,9 @@ pub fn estimate(block: &Block, origin: Point) -> Rect {
   }
 }
 
-/// What `stroke` paints: its bounds and half its width around them.
+/// What `stroke` paints: its exact painted bounds (flat-ended strokes have no cap overhang past their ends).
 pub fn painted(stroke: &Stroke) -> Option<Rect> {
-  let (r, m) = (stroke.bounds()?, oxnote_ink::max_radius(stroke));
-  Some(Rect::new(
-    r.origin.x - m,
-    r.origin.y - m,
-    r.size.width + 2.0 * m,
-    r.size.height + 2.0 * m,
-  ))
+  oxnote_ink::stroke_bounds(stroke, Point::ZERO)
 }
 
 /// Whether a block hides ink below it: pictures, PDF pages, and text boxes with a picture (the whole box, where in it
@@ -137,6 +125,7 @@ mod tests {
       color: oxnote_core::Color::BLACK,
       width: 2.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![
         InkPoint::with_pressure(0.0, 0.0, 1.0),
         InkPoint::with_pressure(10.0, 0.0, 1.0),

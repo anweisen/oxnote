@@ -359,6 +359,7 @@ mod tests {
       color: oxnote_core::Color::BLACK,
       width: 1.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![
         oxnote_core::InkPoint::new(x, 10.0),
         oxnote_core::InkPoint::new(x + 5.0, 20.0),

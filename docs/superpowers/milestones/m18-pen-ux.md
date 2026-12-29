@@ -96,8 +96,18 @@ strokes.
   size alone. Text whose size and advances do not fit together is left out. A page with over 30,000 glyphs never snaps.
 - Which glyphs count follows the path of the pen, not the edge of its tip. The drawn samples are judged before thinning,
   as thinning loses a stroke that goes back along a straight line.
-- Round caps: the ends are inset by the radius, so the highlight ends at the glyph edge and the corners of the first
-  and last glyph stay uncovered. A mark narrower than high is one vertical stroke.
+- Round caps: superseded by M18-10 (2026-12-29). Snapped PDF highlights now use `flat_ends: true`, running from left to
+  right glyph edge over the full mark height with no inset and no upright special case for narrow marks. Marks drawn
+  freely, marks made before, and wet strokes keep round ends.
+- **Whole words vs letters by speed (2026-12-29, shared in `textline.rs` for PDF and typed text):** fast marks snap to
+  whole words (never starting or ending inside a word), slow marks keep letter precision. Measured speed comes from
+  sample times over the middle 80 % of path length (trimming touchdown/lift dwells and hold pauses; missing or flat
+  timestamps keep letter precision). Below `WORD_SPEED_LOW` (200 pt/s) keeps letters, above `WORD_SPEED_HIGH` (260 pt/s)
+  snaps to whole words, and in the 200-260 pt/s overlap band snaps to whole words when a cut end lies nearer to its
+  word's edge than `WORD_EDGE_SHARE` (20 %) of the word's width, else keeps letters. A word is a contiguous run of
+  letters and digits (`is_alphanumeric`) with the single signs inside it (apostrophe, hyphen, dot, comma, colon:
+  "don't", "E-Mail", "3.14"; `join_words` in `oxnote-pdf`); punctuation at its edge is included only when the pen
+  covered it. Real-pen tuning on Windows remains open.
 - A stroke over two table cells or columns stays as drawn. The rules for this, for thick strokes between lines and for
   undo after changes on another device are in the spec.
 - Lines are read only while the highlighter is chosen, for at most 16 pages in view, and kept up to 4 MiB (least
@@ -376,7 +386,44 @@ not): `GetCursorInfo` is asked until it is shown, after 100 ms without it the ca
 
 ### M18-10 A snapped highlight covers the first and last letter fully
 
-Status: open (user, 2026-12-29).
+Status: implemented (2026-12-29), open for the check with the real pen on Windows.
+
+- **Format & model:** optional `Stroke::flat_ends: bool` (defaults to `false`, omitted in JSON when false so all other
+  strokes cost 0 extra bytes in logs). Folder format bumped 8 -> 9 and snapshot format 20 -> 21 (older folders refused
+  as before; binary cache packs `fit_to_curve` and `flat_ends` into the existing 1-byte stroke flags).
+- **Shared geometry:** `oxnote_ink::segment_bounds` and `stroke_bounds` compute exact flat-ended bounds; `hit.rs` and
+  `StrokeIndex` use exact oriented box / convex quad distance for hit testing and erasing at flat corners, and
+  `lasso_selects` samples across the painted width of flat strokes. `oxnote-editor` (`geom.rs`, `editor.rs`,
+  `editor/highlight.rs`) and `oxnote-export` (SVG `stroke-linecap="butt"` and HTML layers/bounds) reuse them. The
+  upright-stroke special case in `editor/highlight.rs::filling` is removed; freehand marks, prior marks and wet strokes
+  keep round ends.
+- **Canvas & shaders:** `Shape` stays 48 bytes (`KIND_FLAT_BOX = 2`, `KIND_FLAT_A = 3`, `KIND_FLAT_B = 4` in the low
+  byte of `Shape::kind`; `tag` in `shapes.wgsl` packs 3 kind bits, 1 `owns` bit, and 28 index bits). Pen strokes stay
+  on the single-branch `kind == 0` path. Axis-aligned flat marks snap their flat ends to pixel edges,
+  unless both are the same edge (golden `touching_flat_highlights_leave_no_seam`), so adjacent marks neither overlap nor leave a half-coverage seam under `Max` blending; flat-end quads trim the round-cap
+  overhang. The fragment shader takes the exact pixel centre, not an interpolated place: that is off by up to 0.1 px
+  on a renderer with few subpixel steps (SwiftShader) and would open seams at the snapped ends. Both WebGPU (storage buffer) and WebGL2 (data texture) paths match pixel-for-pixel (golden
+  `flat_end_highlights_cover_first_and_last_letter_both_paths` at 200 %, 100 % and 50 % zoom, plus updated
+  `highlighter_on_pdf_text`). Coarse detail levels keep endpoints on flat strokes (`keep_ends`), and `stroke_print` /
+  `TileStroke` include `flat_ends`.
+- **Speed rule (M18-2 open point):** implemented in `oxnote-editor/src/textline.rs` for PDF (`oxnote-pdf` `TextLine.flags`
+  with `GLYPH_WORD`/`GLYPH_BREAK`, packed in `to_numbers`/`from_numbers` for the web worker) and typed text alike;
+  sample timestamps verified on Windows (`WM_POINTER` `dwTime`), desktop mouse (`started.elapsed()`), and web
+  (`PointerEvent.timeStamp`).
+- **Review (2026-12-29):** a quick mark ended inside "don't", "3.14" or "E-Mail" (now one word), and a mark narrower
+  than a pixel left a seam to its neighbours. The speed of a mark took 2 us per lift and the letter flags 1-3 % per
+  page read, won back by measuring the path once and not sorting equal sizes. `highlight_bench` against the base, 20
+  interleaved pairs on a quiet machine, median: lift on a PDF line -3 to -6 %, 12 lines at once 0 %, 2,000 typed
+  paragraphs within noise, reading the lines of a page -0.3 % (1,000 pages of a lecture).
+- **Open for the user:** whether a quick mark that touches only the first letter of the next word takes that word (it
+  does now) or leaves it out, and whether words joined by a hyphen count as one (they do now).
+- **Performance (interleaved against `4dfd590` on Intel ARL Vulkan):**
+  - `bench --matrix --quick --against`: 152 cells compared, 0 slower.
+  - `bench --matrix small --against`: 152 cells compared, 0 slower.
+  - `bench --pdf-highlighter` (5 rounds): pan 100 % p50 1.590 -> 1.579 ms, pan 50 % 1.388 -> 1.379 ms, drag 50 % 0.643 -> 0.637 ms.
+  - `bench --picture-highlighter` (5 rounds, 4,000 highlights across 100 printouts): pan 100 % p50 1.182 -> 1.221 ms (p95 2.265 -> 2.103), pan 50 % 1.168 -> 1.223 ms (p95 3.066 -> 2.553), drag 50 % 0.653 -> 0.653 ms, pan 10 % 2.659 -> 2.748 ms (p95 6.236 -> 4.666), drag 10 % 0.654 -> 0.636 ms. Again with 36 interleaved rounds and the old build against itself as control: -1 to +1 % in the median, control -3 to 0 %.
+  - `bench --flat-highlighter` (5 rounds, 4,000 highlights on one page, 192,000 B GPU ink): upload 1.40 vs 1.42 ms; pan 100 % p50 1.040 -> 0.984 ms, pan 50 % 0.891 -> 0.876 ms, pan 20 % 0.822 -> 0.811 ms.
+  - `step_bench lift` (21 rounds, core 0): `lift_50` median 11.11 -> 11.07 us (log 188,544 -> 188,544 B), `lift_5000` median 12.38 -> 12.29 us (log 188,652 -> 188,652 B).
 
 Problem: the highlighter has round ends. A snapped mark (M18-2) is inset by their radius so that it does not reach into
 the next word, and so leaves the corners of its first and last letter uncovered.

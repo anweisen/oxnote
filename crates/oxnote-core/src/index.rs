@@ -200,6 +200,7 @@ mod tests {
               color: Color::BLACK,
               width: 1.0,
               fit_to_curve: false,
+              flat_ends: false,
               points: StrokePoints::from(vec![InkPoint::new(0.0, 0.0), InkPoint::new(1.0, 1.0)]),
             }],
           }),
@@ -215,6 +216,7 @@ mod tests {
           color: Color::BLACK,
           width: 2.0,
           fit_to_curve: false,
+          flat_ends: false,
           points: StrokePoints::from(vec![
             InkPoint::with_pressure(0.0, 0.0, 0.5),
             InkPoint::with_pressure(5.0, 5.0, 0.5),

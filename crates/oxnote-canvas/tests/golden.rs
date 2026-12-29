@@ -268,6 +268,7 @@ fn stroke(tool: InkTool, color: Color, width: f32, points: Vec<InkPoint>) -> Str
     color,
     width,
     fit_to_curve: false,
+    flat_ends: false,
     points: points.into(),
   }
 }
@@ -2045,6 +2046,7 @@ fn fit_to_curve() {
       strokes: vec![
         Stroke {
           fit_to_curve: flag,
+          flat_ends: false,
           ..pen(zigzag(6.0))
         },
         pen(zigzag(54.0)),
@@ -2700,6 +2702,7 @@ fn a_coalesced_undo_burst_uploads_and_renders_once() {
       color: Color::BLACK,
       width: 1.5,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(10.0, y), InkPoint::new(60.0, y)].into(),
     })
     .unwrap();
@@ -4761,6 +4764,7 @@ fn hover_preview_matches_the_stroke() {
     color: red,
     width: 9.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: Default::default(),
   };
   let p = view.to_page(at);
@@ -5693,15 +5697,19 @@ fn highlighter_on_pdf_text() {
   fulfill_pdf(&mut canvas, file.as_ref());
   let img = render_to_rgba(d, q, &mut canvas, &v);
   check_with("highlighter_on_pdf_text", size, &img, DEFAULT);
-  // along the middle of the marked line: yellow up to the last glyph's edge and white after it
+  // along the marked line (middle AND top/bottom corners): yellow up to the first and last glyph's edge, white outside
   let k = v.px_per_pt();
-  let yellow = |x: f32| {
-    let (px, py) = ((x * k) as u32, (mid(1) * k) as u32);
+  let yellow_at = |x: f32, y: f32| {
+    let (px, py) = ((x * k) as u32, (y * k) as u32);
     let i = ((py * size.0 + px) * 4) as usize;
     img[i + 2] < 200 && img[i] > 230
   };
-  assert!((yellow(end(1) - 0.5), yellow(end(1) + 0.5)) == (true, false));
-  assert!((yellow(20.0 + 0.5), yellow(20.0 - 0.5)) == (true, false));
+  let line_top = top + boxes.lines[1].top();
+  let line_bot = top + boxes.lines[1].bottom();
+  for y in [mid(1), line_top + 0.5, line_bot - 0.5] {
+    assert_eq!((yellow_at(end(1) - 0.5, y), yellow_at(end(1) + 0.5, y)), (true, false));
+    assert_eq!((yellow_at(20.0 + 0.5, y), yellow_at(20.0 - 0.5, y)), (true, false));
+  }
 }
 
 /// A PDF page hides highlighter ink of the blocks below it, as it hides everything else there, and shows what is above
@@ -8453,4 +8461,198 @@ fn ink_sent_in_portions_never_shows() {
     assert!(render_to_rgba(d, q, &mut canvas, v) == render_to_rgba(d, q, &mut whole, v));
   }
   assert_eq!(canvas.geometry_bytes(), sent, "the frames had all they draw");
+}
+
+/// Flat-ended highlights (M18-10): first and last letter corners are covered on both WebGPU (storage buffer) and
+/// WebGL2 (data texture) paths, zoomed in and out, across all highlighter widths, and marks beside each other neither
+/// overlap nor leave a gap.
+#[test]
+fn flat_end_highlights_cover_first_and_last_letter_both_paths() {
+  let Some(gpu) = gpu() else { return };
+  let mut limits = gpu.adapter.limits();
+  limits.max_storage_buffers_per_shader_stage = 0;
+  limits.max_storage_buffer_binding_size = 0;
+  let (d_gl, q_gl) = pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+    required_limits: limits,
+    ..Default::default()
+  }))
+  .expect("webgl-limits llvmpipe device");
+  let (d_gpu, q_gpu) = (&gpu.device, &gpu.queue);
+  let nb = Notebook::new("t");
+  let store = MemoryAssetStore::new();
+
+  let make_flat = |tool: InkTool, color: Color, width: f32, x0: f32, x1: f32, y: f32| Stroke {
+    id: StrokeId::new(),
+    tool,
+    color,
+    width,
+    fit_to_curve: false,
+    flat_ends: true,
+    points: vec![InkPoint::new(x0, y), InkPoint::new(x1, y)].into(),
+  };
+
+  let yellow = Color::rgb(255, 235, 0);
+  let cyan = Color::rgb(0, 220, 255);
+  let pink = Color::rgba(255, 0, 128, 128);
+
+  // All highlighter width presets (in pt: 3.5 mm = 9.92, 5.5 mm = 15.59, 8.0 mm = 22.68, plus thin underline 3.0)
+  // plus a narrow full-stop mark (width 2.0, height 14.0), two same-colour adjacent marks meeting at a half-pixel
+  // boundary (100.375 pt * 4/3 = 133.83 -> at 2x zoom 267.67; 75.375 * 4/3 = 100.5 px exact half-pixel!),
+  // two different-colour adjacent marks meeting at 75.375 pt, and a translucent flat-ended pen stroke (exercises
+  // the storage-buffer / WebGL2 data-texture `owners` shader path too).
+  let mut p = Page::new("");
+  let strokes = vec![
+    // same-colour adjacent marks meeting at x = 75.375 (100.5 px at 100 % zoom)
+    make_flat(InkTool::Highlighter, yellow, 16.0, 20.0, 75.375, 40.0),
+    make_flat(InkTool::Highlighter, yellow, 16.0, 75.375, 130.0, 40.0),
+    // different-colour adjacent marks meeting at x = 75.375
+    make_flat(InkTool::Highlighter, yellow, 16.0, 20.0, 75.375, 70.0),
+    make_flat(InkTool::Highlighter, cyan, 16.0, 75.375, 130.0, 70.0),
+    // narrow single-glyph / full-stop mark (2.0 wide, 16.0 high)
+    make_flat(InkTool::Highlighter, yellow, 16.0, 20.0, 22.0, 100.0),
+    // all highlighter width presets
+    make_flat(InkTool::Highlighter, yellow, 3.0, 40.0, 130.0, 96.0),
+    make_flat(InkTool::Highlighter, yellow, 9.92, 40.0, 130.0, 114.0),
+    make_flat(InkTool::Highlighter, yellow, 15.59, 40.0, 130.0, 134.0),
+    make_flat(InkTool::Highlighter, yellow, 22.68, 40.0, 130.0, 160.0),
+    // translucent flat-ended pen stroke (goes through `shapes` pipeline: WebGPU storage vs WebGL2 data texture)
+    make_flat(InkTool::Pen, pink, 12.0, 20.0, 120.0, 190.0),
+  ];
+  p.blocks
+    .push(Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes })));
+
+  let render = |d: &wgpu::Device, q: &wgpu::Queue, size: (u32, u32), zoom: f32| {
+    let mut canvas = Canvas::with_options(
+      d,
+      q,
+      FORMAT,
+      CanvasOptions {
+        system_fonts: false,
+        ..Default::default()
+      },
+    );
+    canvas.set_page(d, q, &p, &nb, &store);
+    let v = view(size, zoom, Point::ZERO);
+    (render_to_rgba(d, q, &mut canvas, &v), v.px_per_pt())
+  };
+
+  for (label, size, zoom) in [
+    ("zoomed_in", (480, 640), 2.0f32),
+    ("100", (240, 320), 1.0f32),
+    ("zoomed_out", (120, 160), 0.5f32),
+  ] {
+    let (img_gpu, k) = render(d_gpu, q_gpu, size, zoom);
+    let (img_gl, _) = render(&d_gl, &q_gl, size, zoom);
+    assert_eq!(
+      img_gpu, img_gl,
+      "{label}: WebGL2 path must match WebGPU path pixel-for-pixel"
+    );
+    if label == "zoomed_in" {
+      check_with("flat_end_highlights", size, &img_gpu, DEFAULT);
+    }
+    let px = |x: f32, y: f32| -> [u8; 4] {
+      let (ix, iy) = ((x * k).floor() as u32, (y * k).floor() as u32);
+      let i = ((iy * size.0 + ix) * 4) as usize;
+      [img_gpu[i], img_gpu[i + 1], img_gpu[i + 2], img_gpu[i + 3]]
+    };
+    let is_yellow = |c: [u8; 4]| c[0] > 240 && c[1] > 230 && c[2] < 160;
+    let is_cyan = |c: [u8; 4]| c[0] < 160 && c[1] > 230 && c[2] > 240;
+    let is_white = |c: [u8; 4]| c[0] > 250 && c[1] > 250 && c[2] > 250;
+
+    // 1. First and last letter corners of the yellow mark [20, 75.375] x [32, 48] are covered; outside is white
+    if zoom >= 1.0 {
+      let eps = 1.0 / k;
+      assert!(is_yellow(px(20.0 + eps, 32.0 + eps)), "{label}: top-left corner");
+      assert!(is_yellow(px(20.0 + eps, 48.0 - eps)), "{label}: bottom-left corner");
+      assert!(is_white(px(20.0 - 2.0 * eps, 40.0)), "{label}: left of flat edge");
+      assert!(is_yellow(px(130.0 - eps, 32.0 + eps)), "{label}: top-right corner");
+      assert!(is_yellow(px(130.0 - eps, 48.0 - eps)), "{label}: bottom-right corner");
+      assert!(is_white(px(130.0 + 2.0 * eps, 40.0)), "{label}: right of flat edge");
+    }
+
+    // 2. Same-colour adjacent marks at y = 40: NO gap along the entire span x in (22..128)
+    let row = (40.0 * k).floor() as u32;
+    let x_start = (22.0 * k).ceil() as u32;
+    let x_end = (128.0 * k).floor() as u32;
+    for ix in x_start..x_end {
+      let i = ((row * size.0 + ix) * 4) as usize;
+      let c = [img_gpu[i], img_gpu[i + 1], img_gpu[i + 2], img_gpu[i + 3]];
+      assert!(
+        is_yellow(c),
+        "{label}: gap at pixel x={ix} between same-colour marks: {c:?}"
+      );
+    }
+
+    // 3. Different-colour adjacent marks at y = 70: every pixel is either pure yellow or pure cyan (no white/mixed seam)
+    let row2 = (70.0 * k).floor() as u32;
+    let mut saw_yellow = false;
+    let mut saw_cyan = false;
+    for ix in x_start..x_end {
+      let i = ((row2 * size.0 + ix) * 4) as usize;
+      let c = [img_gpu[i], img_gpu[i + 1], img_gpu[i + 2], img_gpu[i + 3]];
+      if is_yellow(c) {
+        assert!(!saw_cyan, "{label}: yellow after cyan at x={ix}");
+        saw_yellow = true;
+      } else if is_cyan(c) {
+        saw_cyan = true;
+      } else {
+        panic!("{label}: overlap or gap between yellow and cyan at x={ix}: {c:?}");
+      }
+    }
+    assert!(saw_yellow && saw_cyan, "{label}: both adjacent colours visible");
+
+    // 4. Translucent flat-ended pen stroke at y = 190: corners covered, outside white
+    if zoom >= 1.0 {
+      let eps = 1.0 / k;
+      let c_in = px(20.0 + eps, 184.0 + eps);
+      let c_out = px(20.0 - 2.0 * eps, 190.0);
+      assert!(c_in[1] < 200, "{label}: pen top-left corner covered: {c_in:?}");
+      assert!(is_white(c_out), "{label}: left of pen flat end white: {c_out:?}");
+    }
+  }
+}
+
+/// Highlights that touch leave no seam at any zoom and place, also around one that is narrower than a pixel.
+#[test]
+fn touching_flat_highlights_leave_no_seam() {
+  let Some(gpu) = gpu() else { return };
+  let (d, q) = (&gpu.device, &gpu.queue);
+  let mark = |w: &[f32]| Stroke {
+    flat_ends: true,
+    ..stroke(
+      InkTool::Highlighter,
+      Color::rgb(255, 220, 0),
+      16.0,
+      vec![InkPoint::new(w[0], 40.0), InkPoint::new(w[1], 40.0)],
+    )
+  };
+  let strokes = [10.0f32, 33.3, 41.17, 41.9, 60.05, 77.77, 120.0].windows(2).map(mark);
+  let ink = InkContent {
+    strokes: strokes.collect(),
+  };
+  let mut page = Page::new("");
+  page.blocks.push(Block::new(Point::ZERO, BlockContent::Ink(ink)));
+  let options = CanvasOptions {
+    system_fonts: false,
+    ..Default::default()
+  };
+  let mut canvas = Canvas::with_options(d, q, FORMAT, options);
+  canvas.set_page(d, q, &page, &Notebook::new("t"), &MemoryAssetStore::new());
+  let size = (700, 300);
+  for zoom in [0.1f32, 0.33, 0.5, 0.7, 1.0, 1.37, 2.0, 3.3] {
+    for step in 0..12 {
+      let v = view(size, zoom, Point::new(step as f32 * 0.37, step as f32 * 0.21));
+      let img = render_to_rgba(d, q, &mut canvas, &v);
+      let px = |x: f32| v.to_px(Point::new(x, 40.0));
+      let blue = |x: u32| img[((px(0.0).y as u32 * size.0 + x) * 4 + 2) as usize];
+      let (from, to) = (px(10.0).x.ceil() as u32 + 1, px(120.0).x.min(size.0 as f32) as u32 - 1);
+      let inside = blue(px(100.0).x as u32);
+      for x in from..to {
+        assert!(
+          blue(x).abs_diff(inside) <= 2,
+          "zoom {zoom}, step {step}: seam at pixel {x}"
+        );
+      }
+    }
+  }
 }

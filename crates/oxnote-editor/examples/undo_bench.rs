@@ -114,6 +114,7 @@ fn make_stroke(i: usize) -> Stroke {
     color: Color::BLACK,
     width: 1.5,
     fit_to_curve: false,
+    flat_ends: false,
     points,
   }
 }

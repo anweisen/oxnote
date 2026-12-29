@@ -1,20 +1,29 @@
 use std::fmt::Write;
 
-use oxnote_core::{InkContent, InkTool, Stroke};
-use oxnote_ink::{HIGHLIGHTER_OPACITY, max_radius, radius_at};
+use oxnote_core::{InkContent, InkTool, Point, Rect, Stroke};
+use oxnote_ink::{HIGHLIGHTER_OPACITY, max_radius, radius_at, stroke_bounds};
 
-/// Render ink as a standalone SVG. Coordinates stay in points; the SVG is sized to the ink's extent plus the
-/// largest stroke width so round caps are not clipped. Highlighter ink is translucent and below the other strokes.
+/// Painted bounding box of all strokes in `ink`, matching the canvas (flat-ended strokes have no cap overhang).
+pub(crate) fn ink_painted_bounds(ink: &InkContent) -> Rect {
+  ink
+    .strokes
+    .iter()
+    .filter_map(|s| stroke_bounds(s, Point::ZERO))
+    .reduce(|a, b| a.union(&b))
+    .unwrap_or_default()
+}
+
+/// Render ink as a standalone SVG. Coordinates stay in points; the SVG is sized to the ink's painted extent so caps
+/// are not clipped. Highlighter ink is translucent and below the other strokes.
 pub fn ink_svg(ink: &InkContent) -> String {
   svg(ink, true, true)
 }
 
 /// [`ink_svg`] with only the highlighter strokes, only the others or both, at the same size.
 pub(crate) fn svg(ink: &InkContent, highlighter: bool, other: bool) -> String {
-  let bounds = ink.bounds().unwrap_or_default();
-  let pad = ink_pad(ink);
-  let (x, y) = (bounds.origin.x - pad, bounds.origin.y - pad);
-  let (w, h) = (bounds.size.width + 2.0 * pad, bounds.size.height + 2.0 * pad);
+  let bounds = ink_painted_bounds(ink);
+  let (x, y) = (bounds.origin.x, bounds.origin.y);
+  let (w, h) = (bounds.size.width, bounds.size.height);
   let mut out = format!(
     r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}pt" height="{}pt" viewBox="{} {} {} {}" fill="none" stroke-linecap="round" stroke-linejoin="round">"#,
     num(w.max(1.0)),
@@ -45,11 +54,6 @@ pub(crate) fn has_highlighter(ink: &InkContent) -> bool {
   ink.strokes.iter().any(|s| s.tool == InkTool::Highlighter)
 }
 
-/// Margin around the ink's points in [`ink_svg`], so round caps of the widest stroke are not clipped.
-pub(crate) fn ink_pad(ink: &InkContent) -> f32 {
-  ink.strokes.iter().map(max_radius).fold(0.0, f32::max)
-}
-
 /// Uniform strokes use one path. For varying widths each line averages its endpoint diameters.
 pub(crate) fn stroke_svg(stroke: &Stroke, out: &mut String) {
   let color = stroke.color.hex_rgb();
@@ -59,8 +63,8 @@ pub(crate) fn stroke_svg(stroke: &Stroke, out: &mut String) {
   } else {
     String::new()
   };
-  let cap = if stroke.tool == InkTool::Highlighter {
-    r#" stroke-linecap="square""#
+  let cap = if stroke.flat_ends {
+    r#" stroke-linecap="butt""#
   } else {
     ""
   };
@@ -122,6 +126,7 @@ mod tests {
       color: Color::rgb(0, 0, 255),
       width: 2.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: points.into(),
     }
   }
@@ -231,5 +236,28 @@ mod tests {
       svg.contains(r#"viewBox="-0.38 -0.38 2.75 2.75""#),
       "round caps fit: {svg}"
     );
+  }
+
+  #[test]
+  fn flat_ends_uses_butt_cap_and_round_highlighter_keeps_round_ends() {
+    let mut flat = stroke(
+      vec![InkPoint::new(10.0, 27.0), InkPoint::new(50.0, 27.0)],
+      InkTool::Highlighter,
+    );
+    flat.width = 14.0;
+    flat.flat_ends = true;
+    let svg = ink_svg(&InkContent { strokes: vec![flat] });
+    assert!(svg.contains(r#"stroke-linecap="butt""#), "{svg}");
+    assert!(svg.contains(r#"viewBox="10 20 40 14""#), "tight flat bounds: {svg}");
+
+    let mut round = stroke(
+      vec![InkPoint::new(10.0, 27.0), InkPoint::new(50.0, 27.0)],
+      InkTool::Highlighter,
+    );
+    round.width = 14.0;
+    let svg = ink_svg(&InkContent { strokes: vec![round] });
+    assert!(!svg.contains(r#"stroke-linecap="square""#), "{svg}");
+    assert!(!svg.contains(r#"stroke-linecap="butt""#), "{svg}");
+    assert!(svg.contains(r#"viewBox="3 20 54 14""#), "round cap bounds: {svg}");
   }
 }

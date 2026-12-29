@@ -203,6 +203,7 @@ mod tests {
       color: Color::BLACK,
       width: 1.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(1.0, 1.0)].into(),
     };
     inked.blocks.push(Block::new(

@@ -420,6 +420,43 @@ mod snapshots {
     assert!(w.len() == 1 && w[0].message.contains("another format"), "{w:?}");
   }
 
+  #[test]
+  fn flat_ends_round_trips_through_log_and_snapshot() {
+    let mut a = replica(device(1));
+    let s = SectionId::new();
+    let p = PageId::new();
+    let mut flat = stroke(1.0);
+    flat.flat_ends = true;
+    let round = stroke(2.0);
+    let block = ink_block(vec![flat, round]);
+    let id = block.id;
+    a.apply(
+      vec![
+        create_section(s, "a0", "s"),
+        create_page(p, s, "a0", "p"),
+        Op::CreateBlock {
+          page: p,
+          pos: "a0".into(),
+          block,
+        },
+      ],
+      1,
+    )
+    .unwrap();
+    assert!(a.write_snapshot().unwrap());
+    let from_log = Store::open(a.storage().clone(), device(2)).unwrap();
+    let BlockContent::Ink(ink) = from_log.block(id).unwrap().unwrap().block.content else {
+      panic!("ink block");
+    };
+    assert_eq!((ink.strokes[0].flat_ends, ink.strokes[1].flat_ends), (true, false));
+    let from_cache = Store::open_with_cache(a.storage().clone(), a.cache().unwrap().clone(), device(1)).unwrap();
+    assert!(from_cache.cache_warm());
+    let BlockContent::Ink(ink) = from_cache.block(id).unwrap().unwrap().block.content else {
+      panic!("ink block");
+    };
+    assert_eq!((ink.strokes[0].flat_ends, ink.strokes[1].flat_ends), (true, false));
+  }
+
   /// A build of folder format 7 that runs while the folder gets format 8 takes the first operation of a step for all of
   /// it and writes a snapshot that says it has read the line.
   #[test]

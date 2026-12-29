@@ -90,8 +90,9 @@ impl Host {
   }
 
   fn down_and_move(&mut self, path: &[(f32, f32)]) {
+    // 20 ms per sample (~100-180 pt/s on test lines): slow/deliberate speed for glyph-level tests
     let samples: Vec<Sample> = (path.iter().enumerate())
-      .map(|(i, (x, y))| Sample::new(AT.x + x, AT.y + y, i as u32 * 8))
+      .map(|(i, (x, y))| Sample::new(AT.x + x, AT.y + y, i as u32 * 20))
       .collect();
     self.ed.pointer_down(PointerKind::Pen, samples[0]).unwrap();
     self.ed.pointer_move(&samples[1..]).unwrap();
@@ -119,14 +120,7 @@ impl Host {
 
 /// What a stroke covers on the page.
 fn drawn_rect(s: &Stroke) -> Rect {
-  let r = s.bounds().unwrap();
-  let m = oxnote_ink::max_radius(s);
-  Rect::new(
-    r.origin.x - m,
-    r.origin.y - m,
-    r.size.width + 2.0 * m,
-    r.size.height + 2.0 * m,
-  )
+  oxnote_ink::stroke_bounds(s, Point::ZERO).unwrap()
 }
 
 /// Whether the stroke covers x `x0..x1` and y `y0..y1`, up to the grid ink is stored on.
@@ -773,6 +767,7 @@ fn pages_in_view_keep_their_lines_whatever_they_take() {
         ascent: 7.5,
         descent: 2.2,
         glyphs: vec![[100.0, 105.0]].into(),
+        flags: vec![oxnote_pdf::GLYPH_WORD].into(),
       })
       .collect(),
   };
@@ -861,5 +856,224 @@ fn a_picture_in_a_text_box_is_not_marked_through() {
     // beside the box
     let s = h.draw(&along(1, x(3), x(20)));
     covers(&s[0], (x(3), x(20)), mark(1));
+  }
+}
+
+/// Draw `path` at a given speed in pt/s (`None` = all samples at `t_ms = 0`, no real time).
+fn draw_at_speed(h: &mut Host, pts: &[(f32, f32)], speed_pt_per_s: Option<f32>) -> Vec<Stroke> {
+  let before = h.strokes().len();
+  let mut dist = 0.0f32;
+  let mut samples = Vec::with_capacity(pts.len());
+  for (i, &(px, py)) in pts.iter().enumerate() {
+    if i > 0 {
+      dist += (px - pts[i - 1].0).hypot(py - pts[i - 1].1);
+    }
+    let t = speed_pt_per_s.map_or(0, |v| (dist / v * 1000.0).round() as u32);
+    samples.push(Sample::new(AT.x + px, AT.y + py, t));
+  }
+  h.ed.pointer_down(PointerKind::Pen, samples[0]).unwrap();
+  h.ed.pointer_move(&samples[1..]).unwrap();
+  h.ed.pointer_up().unwrap();
+  h.strokes().split_off(before)
+}
+
+#[test]
+fn snapped_pdf_mark_has_flat_ends_and_no_upright_stroke() {
+  // one letter, a full stop, several lines and mixed sizes
+  let content = [
+    "BT /F1 10 Tf 100 642 Td (a. b) Tj ET".to_string(),
+    "BT /F1 20 Tf 100 600 Td (Big word) Tj ET".to_string(),
+    "BT /F1 10 Tf 100 570 Td (small line) Tj ET".to_string(),
+  ]
+  .join("\n");
+  let pdf = testpdf::build(&[TestPage::a4(content)]);
+  let file = oxnote_pdf::open(pdf.clone()).unwrap();
+  let lines = file.lines(0).unwrap();
+  let mut h = host(pdf).ready();
+
+  // single narrow letter 'a' and full stop '.': horizontal flat-ended stroke, never upright
+  let l0 = &lines.lines[0];
+  let cy0 = 0.5 * (l0.top() + l0.bottom());
+  for g_idx in [0usize, 1] {
+    let [gx0, gx1] = l0.glyphs[g_idx];
+    assert!(gx1 - gx0 < l0.height(), "narrower than high");
+    let s = draw_at_speed(&mut h, &path((gx0, cy0), (gx1, cy0), |_| (0.0, 0.0)), Some(100.0));
+    assert_eq!(s.len(), 1);
+    assert!(s[0].flat_ends, "snapped mark must have flat ends");
+    let xy = s[0].points.xy();
+    assert_eq!(xy.len(), 2);
+    assert!(
+      (xy[0][1] - xy[1][1]).abs() < 0.06,
+      "narrow mark must stay horizontal, not upright: {xy:?}"
+    );
+    assert!(
+      (xy[0][0] - gx0).abs() < 0.06 && (xy[1][0] - gx1).abs() < 0.06,
+      "endpoints at exact glyph edges: {xy:?} vs {gx0}..{gx1}"
+    );
+  }
+
+  // mixed sizes: big line and small line each take their own height with flat ends
+  let l1 = &lines.lines[1];
+  let cy1 = 0.5 * (l1.top() + l1.bottom());
+  h.thickness(l1.height());
+  let s_big = draw_at_speed(
+    &mut h,
+    &path((l1.glyphs[0][0], cy1), (l1.glyphs[2][1], cy1), |_| (0.0, 0.0)),
+    Some(100.0),
+  );
+  assert_eq!(s_big.len(), 1);
+  assert!(s_big[0].flat_ends);
+  assert!((s_big[0].width - l1.height() * 1.1).abs() < 0.15);
+
+  // several lines at once: every mark has flat ends
+  h.thickness(45.0);
+  let l2 = &lines.lines[2];
+  let cy_mid = 0.5 * (l1.bottom() + l2.top());
+  let s_multi = draw_at_speed(
+    &mut h,
+    &path((100.0, cy_mid), (150.0, cy_mid), |_| (0.0, 0.0)),
+    Some(100.0),
+  );
+  assert!(s_multi.len() >= 2 && s_multi.iter().all(|s| s.flat_ends));
+
+  // freely drawn diagonal stays round-ended
+  h.thickness(H);
+  let diag = draw_at_speed(
+    &mut h,
+    &path((100.0, 150.0), (160.0, 210.0), |_| (0.0, 0.0)),
+    Some(100.0),
+  );
+  assert_eq!(diag.len(), 1);
+  assert!(!diag[0].flat_ends, "freehand mark keeps round ends");
+}
+
+#[test]
+fn speed_rule_whole_words_and_overlap_on_pdf() {
+  let content = text_lines(
+    "F1",
+    &["Hello, understanding world! 123.".to_string()],
+    100.0,
+    642.0,
+    SIZE,
+  );
+  let pdf = testpdf::build(&[TestPage::a4(content)]);
+  let file = oxnote_pdf::open(pdf.clone()).unwrap();
+  let l = &file.lines(0).unwrap().lines[0];
+  let cy = 0.5 * (l.top() + l.bottom());
+  let mut h = host(pdf).ready();
+
+  // non-space glyphs:
+  // 0..=4: Hello, 5: ',', 6..=18: understanding (6=u, 7=n, 8=d, 9=e, 10=r, 11=s, 12=t, 13=a, 14=n, 15=d, 16=i, 17=n, 18=g),
+  // 19..=23: world, 24: '!', 25..=27: 123, 28: '.'
+  let span_of = |a: usize, b: usize| (l.glyphs[a][0], l.glyphs[b][1]);
+  let mid_of = |i: usize| 0.5 * (l.glyphs[i][0] + l.glyphs[i][1]);
+  let check_x = |s: &[Stroke], (wx0, wx1): (f32, f32), label: &str| {
+    assert_eq!(s.len(), 1, "{label}");
+    assert!(s[0].flat_ends, "{label}");
+    let xy = s[0].points.xy();
+    assert!(
+      (xy[0][0] - wx0).abs() < 0.08 && (xy[1][0] - wx1).abs() < 0.08,
+      "{label}: got {:?}..{:?}, want {wx0}..{wx1}",
+      xy[0][0],
+      xy[1][0]
+    );
+  };
+
+  // 100 pt/s (slow): marks "stand" (11..=15) inside "understanding"
+  let stand_path = path((l.glyphs[11][0], cy), (l.glyphs[15][1], cy), |_| (0.0, 0.0));
+  check_x(
+    &draw_at_speed(&mut h, &stand_path, Some(100.0)),
+    span_of(11, 15),
+    "100 pt/s slow",
+  );
+
+  // no time = as today (letters)
+  check_x(&draw_at_speed(&mut h, &stand_path, None), span_of(11, 15), "no time");
+
+  // 500 and 2000 pt/s (fast): expands "stand" to whole word "understanding" (6..=18)
+  for speed in [500.0, 2000.0] {
+    check_x(
+      &draw_at_speed(&mut h, &stand_path, Some(speed)),
+      span_of(6, 18),
+      &format!("{speed} pt/s fast whole word"),
+    );
+  }
+
+  // overlap (215 and 230 pt/s): middle of word ("stand") keeps letters; near word edges ("nderstandin") snaps to whole word
+  let near_edges = path((l.glyphs[7][0], cy), (l.glyphs[17][1], cy), |_| (0.0, 0.0));
+  let prefix = path((l.glyphs[6][0], cy), (l.glyphs[10][1], cy), |_| (0.0, 0.0));
+  for speed in [215.0, 230.0] {
+    check_x(
+      &draw_at_speed(&mut h, &stand_path, Some(speed)),
+      span_of(11, 15),
+      &format!("{speed} pt/s overlap mid-word keeps letters"),
+    );
+    check_x(
+      &draw_at_speed(&mut h, &prefix, Some(speed)),
+      span_of(6, 10),
+      &format!("{speed} pt/s overlap prefix keeps letters"),
+    );
+    check_x(
+      &draw_at_speed(&mut h, &near_edges, Some(speed)),
+      span_of(6, 18),
+      &format!("{speed} pt/s overlap near edges snaps to whole word"),
+    );
+  }
+
+  // punctuation at edge: excluded if not covered, included if covered; digits are a word
+  let hello_inner = path((mid_of(1) - 1.0, cy), (mid_of(3) + 1.0, cy), |_| (0.0, 0.0));
+  check_x(
+    &draw_at_speed(&mut h, &hello_inner, Some(500.0)),
+    span_of(0, 4),
+    "fast Hello without comma",
+  );
+  let hello_with_comma = path((mid_of(1) - 1.0, cy), (l.glyphs[5][1], cy), |_| (0.0, 0.0));
+  check_x(
+    &draw_at_speed(&mut h, &hello_with_comma, Some(500.0)),
+    span_of(0, 5),
+    "fast Hello with covered comma",
+  );
+  let digits_inner = path((l.glyphs[25][0], cy), (l.glyphs[26][1], cy), |_| (0.0, 0.0));
+  check_x(
+    &draw_at_speed(&mut h, &digits_inner, Some(500.0)),
+    span_of(25, 27),
+    "fast 123 without period",
+  );
+  let digits_with_dot = path((l.glyphs[25][0], cy), (l.glyphs[28][1], cy), |_| (0.0, 0.0));
+  check_x(
+    &draw_at_speed(&mut h, &digits_with_dot, Some(500.0)),
+    span_of(25, 28),
+    "fast 123 with covered period",
+  );
+}
+
+/// Punctuation inside a word belongs to it, so a quick mark never ends in the middle of "don't".
+#[test]
+fn a_quick_mark_takes_words_with_their_inner_punctuation_on_pdf() {
+  // Helvetica with WinAnsiEncoding: \\374 is a u with umlaut
+  let text = "Don't f@r 3.14 E-Mail one, two--three";
+  let content = text_lines("F1", &[text.into()], 100.0, 642.0, SIZE).replace('@', "\\374");
+  let pdf = testpdf::build(&[TestPage::a4(content)]);
+  let l = oxnote_pdf::open(pdf.clone()).unwrap().lines(0).unwrap().lines[0].clone();
+  let cy = 0.5 * (l.top() + l.bottom());
+  let mut h = host(pdf).ready();
+  // glyphs: 0..=4 Don't, 5..=7 fuer, 8..=11 3.14, 12..=17 E-Mail, 18..=20 one, 21 comma, 22..=24 two, 25 and 26 --
+  for ((from, to), want) in [
+    ((0, 1), (0, 4)),
+    ((4, 5), (0, 7)),
+    ((6, 6), (5, 7)),
+    ((8, 8), (8, 11)),
+    ((12, 13), (12, 17)),
+    ((18, 19), (18, 20)),
+    ((22, 23), (22, 24)),
+  ] {
+    let (x0, x1) = (l.glyphs[from][0], l.glyphs[to][1]);
+    let s = draw_at_speed(&mut h, &path((x0, cy), (x1, cy), |_| (0.0, 0.0)), Some(500.0));
+    let xy = s[0].points.xy();
+    let (a, b) = (l.glyphs[want.0][0], l.glyphs[want.1][1]);
+    assert!(
+      (xy[0][0] - a).abs() < 0.08 && (xy[1][0] - b).abs() < 0.08,
+      "{from}..={to}: {xy:?}, want {a}..{b}"
+    );
   }
 }

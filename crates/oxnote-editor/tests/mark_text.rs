@@ -2003,3 +2003,116 @@ fn undo_finds_words_that_were_deleted_and_came_back() {
     assert_eq!((h.strokes().len(), marked_text(&h, id, 1)), (0, "news".into()));
   }
 }
+
+/// Speed rule on typed text (M18-2 / M18-10): slow keeps letters, fast snaps to whole words (letters and digits;
+/// edge punctuation only when covered), overlap prefers whole words near a word edge, no time keeps letters.
+#[test]
+fn speed_rule_whole_words_and_overlap_on_typed_text() {
+  let draw_speed = |h: &mut Host, x0: f32, x1: f32, y: f32, width: f32, speed: Option<f32>| {
+    let color = h.ed.style(InkTool::Highlighter).color;
+    h.set_highlighter(color, width);
+    let steps = 40usize;
+    let total = (x1 - x0).abs();
+    let samples: Vec<Sample> = (0..=steps)
+      .map(|i| {
+        let t = i as f32 / steps as f32;
+        let x = x0 + t * (x1 - x0);
+        let ms = speed.map_or(0, |v| ((total * t) / v * 1000.0).round() as u32);
+        Sample::new(x, y, ms)
+      })
+      .collect();
+    h.ed.pointer_down(PointerKind::Pen, samples[0]).unwrap();
+    h.ed.pointer_move(&samples[1..]).unwrap();
+    h.sync_text_lines_for_lift();
+    h.ed.pointer_up().unwrap();
+  };
+
+  let text = "Hello, understanding world! 123.";
+  let glyph_for = |h: &mut Host, id: BlockId, byte_char: usize| -> [f32; 2] {
+    let lines = h.lines_of(id);
+    let l = &lines[0];
+    let i = l
+      .chars
+      .iter()
+      .position(|&(a, b)| (a as usize) <= byte_char && byte_char < (b as usize))
+      .expect("char glyph");
+    [AT.x + l.glyphs[i][0], AT.x + l.glyphs[i][1]]
+  };
+
+  let run_case = |a: usize, b: usize, speed: Option<f32>| -> String {
+    let mut h = new_host();
+    let id = h.add_text("a0", AT, Some(500.0), vec![para(text)]);
+    let (_, _, y, height) = h.line_mid(id, 0, 0);
+    let ga = glyph_for(&mut h, id, a);
+    let gb = glyph_for(&mut h, id, b);
+    draw_speed(&mut h, ga[0], gb[1], y, height, speed);
+    marked_text(&h, id, 0)
+  };
+
+  // "understanding" is chars 7..20 ("stand" = 12..17, "under" = 7..12, "nderstandin" = 8..19)
+  assert_eq!(run_case(12, 16, Some(100.0)), "stand", "100 pt/s slow");
+  assert_eq!(run_case(12, 16, None), "stand", "no time = letters");
+  assert_eq!(run_case(12, 16, Some(500.0)), "understanding", "500 pt/s fast");
+  assert_eq!(run_case(12, 16, Some(2000.0)), "understanding", "2000 pt/s fast");
+
+  for speed in [215.0, 230.0] {
+    assert_eq!(run_case(12, 16, Some(speed)), "stand", "{speed} overlap mid-word");
+    assert_eq!(run_case(7, 11, Some(speed)), "under", "{speed} overlap prefix");
+    assert_eq!(
+      run_case(8, 18, Some(speed)),
+      "understanding",
+      "{speed} overlap near edges"
+    );
+  }
+
+  // punctuation only when covered; digits form a word
+  assert_eq!(run_case(1, 3, Some(500.0)), "Hello", "comma not covered");
+  assert_eq!(run_case(1, 5, Some(500.0)), "Hello,", "comma covered");
+  assert_eq!(run_case(28, 29, Some(500.0)), "123", "digits without period");
+  assert_eq!(run_case(28, 31, Some(500.0)), "123.", "digits with period");
+}
+
+/// Punctuation inside a word belongs to it, letters with accents and right-to-left letters are letters.
+#[test]
+fn a_quick_mark_takes_words_with_their_inner_punctuation_in_typed_text() {
+  let run = |text: &str, from: usize, to: usize| {
+    let mut h = new_host();
+    let id = h.add_text("a0", AT, Some(500.0), vec![para(text)]);
+    let (_, _, y, height) = h.line_mid(id, 0, 0);
+    let l = h.lines_of(id)[0].clone();
+    let glyph = |c: usize| {
+      let at = l.chars.iter().position(|&(a, b)| (a as usize..b as usize).contains(&c));
+      l.glyphs[at.expect("a glyph")]
+    };
+    let (a, b) = (glyph(from), glyph(to));
+    let (x0, x1) = (AT.x + a[0].min(b[0]), AT.x + a[1].max(b[1]));
+    let color = h.ed.style(InkTool::Highlighter).color;
+    h.set_highlighter(color, height);
+    let at = |i: u32| {
+      Sample::new(
+        x0 + (x1 - x0) * i as f32 / 40.0,
+        y,
+        ((x1 - x0) * i as f32 / 40.0 * 2.0) as u32,
+      )
+    };
+    h.ed.pointer_down(PointerKind::Pen, at(0)).unwrap();
+    h.ed.pointer_move(&(1..=40).map(at).collect::<Vec<_>>()).unwrap();
+    h.sync_text_lines_for_lift();
+    h.ed.pointer_up().unwrap();
+    marked_text(&h, id, 0)
+  };
+  let text = "Don\u{2019}t f\u{fc}r u\u{308}ben 3.14 E-Mail one, two--three";
+  for (from, to, want) in [
+    (0, 1, "Don\u{2019}t"),
+    (4, 7, "Don\u{2019}t f\u{fc}r"),
+    (12, 13, "u\u{308}ben"),
+    (16, 16, "3.14"),
+    (21, 22, "E-Mail"),
+    (28, 29, "one"),
+    (33, 34, "two"),
+  ] {
+    assert_eq!(run(text, from, to), want, "{from}..={to}");
+  }
+  let hebrew = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}";
+  assert_eq!(run(hebrew, 1, 2), "\u{5e9}\u{5dc}\u{5d5}\u{5dd}");
+}

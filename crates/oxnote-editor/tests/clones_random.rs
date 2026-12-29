@@ -779,6 +779,7 @@ fn undo_round(seed: u64) -> Result<usize, String> {
           color: Color::BLACK,
           width: 1.5,
           fit_to_curve: false,
+          flat_ends: false,
           points: points.collect(),
         };
         format!("draws: {:?}", mine.add_stroke(stroke).map_err(|e| e.to_string()))

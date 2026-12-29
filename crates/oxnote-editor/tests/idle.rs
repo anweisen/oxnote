@@ -83,6 +83,7 @@ fn editor(blocks: usize, documents: usize) -> Editor<MemoryStorage> {
         color: Color::BLACK,
         width: 2.0,
         fit_to_curve: false,
+        flat_ends: false,
         points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(5.0, 0.0)].into(),
       }],
     })
@@ -130,6 +131,7 @@ fn a_refresh_after_a_cache_rebuild_reloads_the_open_page() {
         color: Color::BLACK,
         width: 2.0,
         fit_to_curve: false,
+        flat_ends: false,
         points: vec![InkPoint::new(0.0, 0.0), InkPoint::new(5.0, 0.0)].into(),
       }],
     })

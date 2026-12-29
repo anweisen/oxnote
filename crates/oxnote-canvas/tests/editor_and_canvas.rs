@@ -98,6 +98,7 @@ fn bar(a: Point, b: Point, color: Color) -> Stroke {
     color,
     width: 14.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: points.collect(),
   }
 }

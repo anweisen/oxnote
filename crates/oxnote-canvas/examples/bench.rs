@@ -15,6 +15,8 @@
 //!
 //! `bench -- --picture-highlighter` does the same over 100 printouts as pictures, each with highlighter ink above it.
 //!
+//! `bench -- --flat-highlighter` compares 4,000 flat-ended highlights against 4,000 round-ended ones on one page.
+//!
 //! `bench -- --motion <display scale> [--large | <.one or dir> <page number> [starting y in pt]]` measures dense ink
 //! motion at absolute zoom. Try scales 1, 1.25 and 2. `--large` keeps the dense synthetic page long enough to exceed
 //! the optional detail buffer budget. Use a starting y to keep the view on writing for the full scroll.
@@ -157,6 +159,10 @@ fn main() {
   }
   if path == "--picture-highlighter" {
     picture_highlighter();
+    return;
+  }
+  if path == "--flat-highlighter" {
+    flat_highlighter();
     return;
   }
   if path == "--memory" {
@@ -362,6 +368,7 @@ fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, la
     color: Color::BLACK,
     width: 2.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: oxnote_core::StrokePoints::new(),
   };
   let pen_points: Vec<InkPoint> = (0..MEASURED_FRAMES)
@@ -390,6 +397,7 @@ fn measure_synthetic(device: &wgpu::Device, queue: &wgpu::Queue, page: &Page, la
     color: Color::rgba(60, 110, 210, 220),
     width: 1.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: oxnote_core::StrokePoints::new(),
   };
   let (cx, cy) = (static_view.origin.x + 500.0, static_view.origin.y + 380.0);
@@ -567,6 +575,7 @@ fn highlighter_rows(page: u32) -> Vec<Stroke> {
         color: Color::rgb(255, 235, 0),
         width: 11.0,
         fit_to_curve: false,
+        flat_ends: false,
         points: (0..100)
           .map(|k| InkPoint::new(72.0 + k as f32 * 4.0, y + (k as f32 * 0.2).sin()))
           .collect::<Vec<_>>()
@@ -730,5 +739,61 @@ fn pdf_highlighter() {
       }
     }
     pan_and_drag(&device, &queue, &mut canvas, &target, &mut view, (ink.id, &strokes[25]));
+  }
+}
+
+/// 4,000 two-point highlights on one page (200 rows x 20 marks): compares round ends against flat ends (M18-10).
+fn flat_highlighter() {
+  use oxnote_core::{Block, InkContent};
+  let make_page = |flat_ends: bool| {
+    let mut page = Page::new("");
+    let strokes: Vec<Stroke> = (0..4000u32)
+      .map(|i| {
+        let (row, col) = (i / 20, i % 20);
+        let x = 40.0 + col as f32 * 45.0;
+        let y = 60.0 + row as f32 * 16.0;
+        Stroke {
+          id: StrokeId::new(),
+          tool: InkTool::Highlighter,
+          color: Color::rgb(255, 235, 0),
+          width: 11.74,
+          fit_to_curve: false,
+          flat_ends,
+          points: vec![InkPoint::new(x, y), InkPoint::new(x + 38.0, y)].into(),
+        }
+      })
+      .collect();
+    page
+      .blocks
+      .push(Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes })));
+    page
+  };
+  let nb = Notebook::new("bench");
+  let store = MemoryAssetStore::new();
+  let (device, queue) = gpu();
+  let target = target(&device);
+  for (label, flat) in [("round", false), ("flat", true)] {
+    let page = make_page(flat);
+    let mut canvas = Canvas::new(&device, &queue, FORMAT);
+    let t = Instant::now();
+    canvas.set_page(&device, &queue, &page, &nb, &store);
+    let upload = t.elapsed();
+    println!("{label}: upload {:.2} ms, ink {} B", ms(upload), canvas.ink_gpu_bytes());
+    for zoom in [1.0, 0.5, 0.2] {
+      let mut view = View {
+        zoom,
+        origin: Point::new(0.0, 200.0),
+        ..View::new(SIZE, 1.0)
+      };
+      frame_times(&device, &queue, &mut canvas, &target, &mut view, 30);
+      let frames = frame_times(&device, &queue, &mut canvas, &target, &mut view, 300);
+      let at = |q: usize| ms(frames[frames.len() * q / 100]);
+      println!(
+        "  {label} pan at {:.0} %: p50 {:.3} ms, p95 {:.3} ms",
+        zoom * 100.0,
+        at(50),
+        at(95)
+      );
+    }
   }
 }

@@ -284,7 +284,7 @@ pub(crate) fn encode_page(id: PageId, data: &PageData) -> Result<(Vec<u8>, Conte
           w.u8(tool_byte(s.tool));
           w.0.extend_from_slice(&[s.color.r, s.color.g, s.color.b, s.color.a]);
           w.f32(s.width);
-          w.u8(u8::from(s.fit_to_curve));
+          w.u8(u8::from(s.fit_to_curve) | (u8::from(s.flat_ends) << 1));
           w.bytes(&packed::encode_raw(&s.points));
         }
         encode_gone(&mut w, data.stroke_index(*bid), &ink.strokes);
@@ -344,7 +344,12 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
             _ => return Err(CodecError::Truncated),
           };
           let width = r.f32()?;
-          let fit_to_curve = r.flag("fit to curve")?;
+          let flags = r.u8()?;
+          if flags & !0b11 != 0 {
+            return Err(CodecError::Value(format!("stroke flags {flags}")));
+          }
+          let fit_to_curve = flags & 1 != 0;
+          let flat_ends = flags & 2 != 0;
           let points = packed::decode_raw(r.bytes()?).map_err(|e| CodecError::Value(e.to_string()))?;
           strokes.push(Stroke {
             id: sid,
@@ -352,6 +357,7 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<(PageId, PageData), CodecError
             color,
             width,
             fit_to_curve,
+            flat_ends,
             points,
           });
         }
@@ -575,6 +581,7 @@ mod tests {
           color: Color::rgb(1, 2, 3),
           width: 2.5,
           fit_to_curve: true,
+          flat_ends: false,
           points: StrokePoints::from(vec![InkPoint::new(0.0, 0.0), InkPoint::with_pressure(1.0, 2.0, 0.5)]),
         }],
       }),

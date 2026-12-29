@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 
 use oxnote_core::{Block, BlockContent, BlockId, InkTool, Point, Rect, Stroke, TextItem};
-use oxnote_ink::{HIGHLIGHTER_OPACITY, max_radius};
+use oxnote_ink::{HIGHLIGHTER_OPACITY, stroke_bounds};
 
 use crate::svg::{num, stroke_svg};
 
@@ -104,13 +104,9 @@ pub(crate) fn layers<'a>(
     };
     let origin = at(block);
     for stroke in ink.strokes.iter().filter(|s| s.tool == InkTool::Highlighter) {
-      let (Some(b), m) = (stroke.bounds(), max_radius(stroke)) else {
+      let Some(painted) = stroke_bounds(stroke, origin) else {
         continue;
       };
-      // square caps reach further than round ones, at most by the half diagonal
-      let m = m * std::f32::consts::SQRT_2;
-      let (x, y) = (b.origin.x + origin.x - m, b.origin.y + origin.y - m);
-      let painted = Rect::new(x, y, b.size.width + 2.0 * m, b.size.height + 2.0 * m);
       let on = pictures.iter().enumerate().skip(start);
       let on: Vec<usize> = on.filter(|(_, r)| overlap(r, &painted)).map(|(i, _)| i).collect();
       // the page itself, then every picture below the ink

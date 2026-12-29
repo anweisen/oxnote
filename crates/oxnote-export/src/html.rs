@@ -7,7 +7,7 @@ use oxnote_core::{
 };
 
 use crate::highlight::{Cover, layers, text_covers};
-use crate::svg::{has_highlighter, ink_pad, num, svg};
+use crate::svg::{has_highlighter, ink_painted_bounds, num, svg};
 use crate::{IndexEntry, absolute_positions, url_path};
 
 /// The canvas size above is an estimate (text height is unknown without layout); with scripts enabled, fit it to the
@@ -253,10 +253,9 @@ impl Renderer<'_> {
 
   /// The strokes of an ink block or of ink in a text. The highlighter ink of blocks is in [`layers`].
   fn ink(&self, ink: &InkContent, highlighter: bool) -> String {
-    // the SVG's viewBox starts at the padded bounds, so shift it back to keep strokes at their block offsets
-    let b = ink.bounds().unwrap_or_default();
-    let pad = ink_pad(ink);
-    let (x, y) = (num(b.origin.x - pad), num(b.origin.y - pad));
+    // the SVG's viewBox starts at the painted bounds, so shift it back to keep strokes at their block offsets
+    let b = ink_painted_bounds(ink);
+    let (x, y) = (num(b.origin.x), num(b.origin.y));
     // blending in an SVG stays inside it, so highlighter ink is a layer of its own over the page
     let highlighter = match highlighter && has_highlighter(ink) {
       true => format!(r#"<div class="highlighter">{}</div>"#, svg(ink, true, false)),
@@ -474,6 +473,7 @@ mod tests {
           color: Color::rgb(0, 0, 255),
           width: 2.0,
           fit_to_curve: false,
+          flat_ends: false,
           points: vec![
             InkPoint::with_pressure(0.0, 0.0, 0.5),
             InkPoint::with_pressure(10.0, 10.0, 1.0),
@@ -514,6 +514,7 @@ mod tests {
       color,
       width: 2.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(1.0, 1.0), InkPoint::new(9.0, 1.0)].into(),
     };
     let marker = stroke(InkTool::Highlighter, Color::rgb(255, 255, 0));
@@ -591,6 +592,7 @@ mod tests {
       color: Color::rgb(255, 255, 0),
       width,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(x0, 50.0), InkPoint::new(x1, 50.0)].into(),
     };
     Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![stroke] }))
@@ -646,5 +648,38 @@ mod tests {
       let got = drawn(vec![mark(3.0, 0.0, 50.0), block, mark(4.0, 20.0, 90.0)], &nb);
       assert_eq!(got, ["H 3", "ink", kind, "H 4", "ink"]);
     }
+  }
+
+  #[test]
+  fn flat_ended_highlighter_exports_with_butt_cap_and_exact_bounds_in_html() {
+    let nb = Notebook::new("nb");
+    let mut flat = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Highlighter,
+      color: Color::rgb(255, 235, 0),
+      width: 14.0,
+      fit_to_curve: false,
+      flat_ends: true,
+      points: vec![InkPoint::new(12.0, 27.0), InkPoint::new(60.0, 27.0)].into(),
+    };
+    let mut page = Page::new("P");
+    page.blocks.push(Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent {
+        strokes: vec![flat.clone()],
+      }),
+    ));
+    let html = page_html(&nb, &page, "");
+    assert!(html.contains(r#"stroke-linecap="butt""#), "{html}");
+    // 24 pt page margin + 12 pt stroke start = 36 pt, width 48 pt (no round-cap overhang)
+    assert!(
+      html.contains(r#"left:36pt;top:42pt"#) && html.contains(r#"width="48pt""#),
+      "{html}"
+    );
+    flat.flat_ends = false;
+    page.blocks[0] = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![flat] }));
+    let html = page_html(&nb, &page, "");
+    assert!(!html.contains(r#"stroke-linecap="butt""#), "{html}");
+    assert!(!html.contains(r#"stroke-linecap="square""#), "{html}");
   }
 }

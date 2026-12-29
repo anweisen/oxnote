@@ -3905,6 +3905,7 @@ mod tests {
       color: oxnote_core::Color::rgb(255, 230, 0),
       width: 12.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: vec![InkPoint::new(x, 20.0), InkPoint::new(x + 60.0, 70.0)].into(),
     };
     let ink = Block::new(Point::ZERO, BlockContent::Ink(InkContent { strokes: vec![] }));

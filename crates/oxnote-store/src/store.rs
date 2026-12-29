@@ -35,8 +35,8 @@ use crate::text::{TextBase, TextId, TextNames, TextRef, random_client};
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
 /// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5; 6: deleted blocks can be
 /// restored, M12-14; 7: edits of the tree that belong together are one operation, M20; 8: any step of several operations
-/// is one line, M20-9).
-pub const FOLDER_FORMAT: u32 = 8;
+/// is one line, M20-9; 9: strokes with flat ends, M18-10).
+pub const FOLDER_FORMAT: u32 = 9;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
@@ -45,10 +45,10 @@ pub const FOLDER_FORMAT: u32 = 8;
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
 /// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5; 16: what the writer of an operation
 /// had not read, M12-11; 18: deleted blocks with their content, M12-14; 19: edits of the tree in one operation, M20;
-/// 20: steps of several operations, M20-9).
+/// 20: steps of several operations, M20-9; 21: strokes with flat ends, M18-10).
 /// Bumped also when the folder format is: a reader that runs while the folder moves on can skip lines of the new format
 /// before it sees the new header.
-pub const SNAPSHOT_FORMAT: u32 = 20;
+pub const SNAPSHOT_FORMAT: u32 = 21;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.

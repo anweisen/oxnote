@@ -34,6 +34,8 @@ pub(crate) struct Finished {
   pub clean: Vec<Stroke>,
   /// Where a highlighter went, before thinning: that drops a way back along a straight line.
   pub path: Vec<[f32; 2]>,
+  /// Sample times along `path` (ms from the first sample), for the fast-word vs slow-letter speed rule (M18-2).
+  pub times: Vec<Option<u32>>,
   /// The new layer that a try that failed was to make for it: should that arrive later, the stroke is there once.
   pub layer: Option<BlockId>,
 }
@@ -141,9 +143,12 @@ impl InkGesture {
 
   pub fn finish(self, id: StrokeId) -> Option<Finished> {
     let wet = self.builder.wet();
-    let path = match wet.style.tool {
-      InkTool::Highlighter => wet.points[..wet.committed].iter().map(|p| [p.x, p.y]).collect(),
-      InkTool::Pen | InkTool::Pencil => Vec::new(),
+    let (path, times) = match wet.style.tool {
+      InkTool::Highlighter => (
+        wet.points[..wet.committed].iter().map(|p| [p.x, p.y]).collect(),
+        wet.points[..wet.committed].iter().map(|p| p.t_ms).collect(),
+      ),
+      InkTool::Pen | InkTool::Pencil => (Vec::new(), Vec::new()),
     };
     let drawn = self.builder.finish(id)?;
     let clean = match self.hold {
@@ -158,6 +163,7 @@ impl InkGesture {
       drawn,
       clean,
       path,
+      times,
       layer: None,
     })
   }

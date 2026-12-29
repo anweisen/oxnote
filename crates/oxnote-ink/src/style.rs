@@ -208,6 +208,7 @@ mod tests {
         color: Color::BLACK,
         width: 4.,
         fit_to_curve: false,
+        flat_ends: false,
         points: vec![point].into()
       }),
       5.

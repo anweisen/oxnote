@@ -4,6 +4,8 @@
 //! its font size alone. Where the size cannot be right either (Type 3 fonts may keep it in their own matrix), the
 //! line is left out.
 
+use std::cell::Cell;
+
 use oxnote_core::Size;
 
 /// Height above and below the baseline in font sizes: covers b, d, brackets and capitals, and g, p, q of text fonts.
@@ -23,8 +25,47 @@ const PLAUSIBLE_WIDTH: (f32, f32) = (0.1, 1.6);
 const MAX_GLYPHS: usize = 30_000;
 /// Above this many pieces scripts are not looked for (it is quadratic).
 const MAX_PIECES: usize = 4096;
+/// Glyphs to make room for at the start of a piece: most lines of text fit without growing.
+const ROOM: usize = 128;
 /// Rows a glyph is compared with, latest first.
 const OPEN_ROWS: usize = 16;
+
+/// A gap wider than this many font sizes separates words on a line (same as `text.rs`).
+const SPACE_GAP: f32 = 0.15;
+/// Per-glyph flag in [`TextLine::flags`]: the glyph is part of a word: a letter, a digit, or what [`join_words`] adds.
+pub const GLYPH_WORD: u8 = 1;
+/// Per-glyph flag in [`TextLine::flags`]: a space or word break precedes this glyph.
+pub const GLYPH_BREAK: u8 = 2;
+/// From [`glyph_flags`] until [`join_words`]: part of a word only between two letters or digits.
+const GLYPH_JOIN: u8 = 4;
+
+/// The flags of a glyph that shows `chars`, before [`join_words`].
+pub fn glyph_flags(chars: impl IntoIterator<Item = char>) -> u8 {
+  // apostrophes, hyphens (no dashes), the signs in "3.14", "12:30" and "z.B", and accents drawn as glyphs of their own
+  let joins = |c| {
+    matches!(
+      c,
+      '\'' | '\u{2019}' | '\u{2bc}' | '-' | '\u{ad}' | '\u{2010}' | '\u{2011}' | '.' | ',' | ':' | '_'
+    ) || matches!(c, '\u{b7}' | '`' | '\u{a8}' | '\u{b4}' | '\u{2c6}'..='\u{2dd}' | '\u{300}'..='\u{36f}')
+  };
+  chars.into_iter().fold(0, |f, c| match c {
+    c if c.is_alphanumeric() => f | GLYPH_WORD,
+    c if joins(c) => f | GLYPH_JOIN,
+    _ => f,
+  })
+}
+
+/// Makes single punctuation inside a word part of it ("don't", "3.14", "E-Mail"). At the edge of a word it stays out.
+pub fn join_words(flags: &mut [u8]) {
+  for w in Cell::from_mut(&mut *flags).as_slice_of_cells().windows(3) {
+    let [before, at, after] = w else { continue };
+    let inside = (at.get() | after.get()) & GLYPH_BREAK == 0 && before.get() & after.get() & GLYPH_WORD != 0;
+    if inside && at.get() & GLYPH_JOIN != 0 {
+      at.set(at.get() | GLYPH_WORD);
+    }
+  }
+  flags.iter_mut().for_each(|f| *f &= !GLYPH_JOIN);
+}
 
 /// One line of horizontal text, page points of the displayed PDF page (y down).
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +76,8 @@ pub struct TextLine {
   pub descent: f32,
   /// Left and right edge of every glyph but spaces, left to right.
   pub glyphs: Box<[[f32; 2]]>,
+  /// Per-glyph flags ([`GLYPH_WORD`], [`GLYPH_BREAK`]), same length as `glyphs`.
+  pub flags: Box<[u8]>,
 }
 
 impl TextLine {
@@ -66,7 +109,11 @@ pub struct PageLines {
 impl PageLines {
   /// Heap and own size, for memory budgets.
   pub fn bytes(&self) -> usize {
-    let glyphs: usize = self.lines.iter().map(|l| size_of_val(&*l.glyphs)).sum();
+    let glyphs: usize = self
+      .lines
+      .iter()
+      .map(|l| size_of_val(&*l.glyphs) + size_of_val(&*l.flags))
+      .sum();
     size_of::<Self>() + self.lines.capacity() * size_of::<TextLine>() + glyphs
   }
 
@@ -76,6 +123,14 @@ impl PageLines {
     for l in &self.lines {
       out.extend([l.baseline, l.ascent, l.descent, l.glyphs.len() as f32]);
       out.extend(l.glyphs.iter().flatten());
+      // Pack 12 two-bit glyph flags per float (24 bits fits exactly in an IEEE-754 f32 integer).
+      for chunk in l.flags.chunks(12) {
+        let mut word = 0u32;
+        for (k, &f) in chunk.iter().enumerate() {
+          word |= u32::from(f & 3) << (2 * k);
+        }
+        out.push(word as f32);
+      }
     }
     out
   }
@@ -86,12 +141,24 @@ impl PageLines {
     let mut lines = Vec::new();
     while !rest.is_empty() {
       let (&[baseline, ascent, descent, count], tail) = rest.split_first_chunk()?;
-      let (glyphs, tail) = tail.split_at_checked((count as usize).checked_mul(2)?)?;
+      let count = count as usize;
+      let (glyphs, tail) = tail.split_at_checked(count.checked_mul(2)?)?;
+      let flag_words = count.div_ceil(12);
+      let (packed, tail) = tail.split_at_checked(flag_words)?;
+      let mut flags = Vec::with_capacity(count);
+      for (i, &w) in packed.iter().enumerate() {
+        let bits = w as u32;
+        let take = (count - i * 12).min(12);
+        for k in 0..take {
+          flags.push(((bits >> (2 * k)) & 3) as u8);
+        }
+      }
       lines.push(TextLine {
         baseline,
         ascent,
         descent,
         glyphs: glyphs.as_chunks::<2>().0.into(),
+        flags: flags.into(),
       });
       rest = tail;
     }
@@ -110,6 +177,8 @@ pub(crate) struct PlacedGlyph {
   pub baseline: f32,
   /// Font size as displayed.
   pub size: f32,
+  /// From [`glyph_flags`].
+  pub flags: u8,
 }
 
 /// Collects glyphs up to [`MAX_GLYPHS`].
@@ -174,19 +243,25 @@ fn group(mut glyphs: Vec<PlacedGlyph>) -> Vec<TextLine> {
 fn split(mut row: Vec<PlacedGlyph>) -> Vec<Piece> {
   row.sort_by(|a, b| a.x0.total_cmp(&b.x0));
   let mut out: Vec<Piece> = Vec::new();
-  for g in row {
+  let count = row.len();
+  for (i, g) in row.into_iter().enumerate() {
     match out.last_mut() {
       Some(p) if g.x0 - p.x1 <= MAX_GAP * (ASCENT + DESCENT) * g.size.max(p.size) => {
         p.x1 = p.x1.max(g.x1);
         p.glyphs.push(g);
       }
-      _ => out.push(Piece {
-        baseline: g.baseline,
-        size: g.size,
-        x0: g.x0,
-        x1: g.x1,
-        glyphs: vec![g],
-      }),
+      _ => {
+        let mut glyphs = Vec::with_capacity((count - i).min(ROOM));
+        let (baseline, size, x0, x1) = (g.baseline, g.size, g.x0, g.x1);
+        glyphs.push(g);
+        out.push(Piece {
+          baseline,
+          size,
+          x0,
+          x1,
+          glyphs,
+        });
+      }
     }
   }
   for p in &mut out {
@@ -196,7 +271,13 @@ fn split(mut row: Vec<PlacedGlyph>) -> Vec<Piece> {
   out
 }
 
-fn median(values: impl Iterator<Item = f32>) -> f32 {
+fn median(values: impl Iterator<Item = f32> + Clone) -> f32 {
+  // most lines have one size and one baseline
+  if let Some(first) = values.clone().next()
+    && values.clone().all(|v| v.to_bits() == first.to_bits())
+  {
+    return first;
+  }
   let mut v: Vec<f32> = values.collect();
   let mid = v.len() / 2;
   match v.is_empty() {
@@ -240,18 +321,31 @@ fn attach_scripts(pieces: &mut Vec<Piece>) {
 fn line(mut piece: Piece) -> Option<TextLine> {
   piece.glyphs.sort_by(|a, b| a.x0.total_cmp(&b.x0));
   let mut glyphs: Vec<[f32; 2]> = Vec::with_capacity(piece.glyphs.len());
+  let mut flags: Vec<u8> = Vec::with_capacity(piece.glyphs.len());
+  let space = SPACE_GAP * piece.size;
   for g in &piece.glyphs {
     match glyphs.last_mut() {
       // drawn twice, slightly moved: bold or a shadow
-      Some(last) if g.x0 - last[0] < 0.25 * (last[1] - last[0]) => last[1] = last[1].max(g.x1),
+      Some(last) if g.x0 - last[0] < 0.25 * (last[1] - last[0]) => {
+        last[1] = last[1].max(g.x1);
+        if let Some(f) = flags.last_mut() {
+          *f |= g.flags;
+        }
+      }
       last => {
+        let mut f = g.flags;
         if let Some(last) = last {
+          if g.x0 - last[1] > space {
+            f |= GLYPH_BREAK;
+          }
           last[1] = last[1].min(g.x0);
         }
         glyphs.push([g.x0, g.x1]);
+        flags.push(f);
       }
     }
   }
+  join_words(&mut flags);
   let mean = glyphs.iter().map(|[a, b]| b - a).sum::<f32>() / glyphs.len().max(1) as f32;
   let plausible = (PLAUSIBLE_WIDTH.0..=PLAUSIBLE_WIDTH.1).contains(&(mean / piece.size));
   plausible.then(|| TextLine {
@@ -259,6 +353,7 @@ fn line(mut piece: Piece) -> Option<TextLine> {
     ascent: ASCENT * piece.size,
     descent: DESCENT * piece.size,
     glyphs: glyphs.into(),
+    flags: flags.into(),
   })
 }
 
@@ -273,10 +368,13 @@ mod tests {
       ascent: 7.5,
       descent: 2.2,
       glyphs: (0..n).map(|i| [i as f32, i as f32 + 0.5]).collect(),
+      flags: (0..n)
+        .map(|i| (u8::from(i % 2 == 0) * GLYPH_WORD) | (u8::from(i % 3 == 0) * GLYPH_BREAK))
+        .collect(),
     };
     let lines = PageLines {
       size: Size::new(595.0, 842.0),
-      lines: vec![line(10.0, 3), line(20.0, 1)],
+      lines: vec![line(10.0, 15), line(20.0, 1)],
     };
     let n = lines.to_numbers();
     assert_eq!(PageLines::from_numbers(&n), Some(lines));
@@ -296,6 +394,7 @@ mod tests {
           x1: (i % 100) as f32 * 5.0 + 5.0,
           baseline: (i / 100) as f32 * 12.0,
           size: 10.0,
+          flags: GLYPH_WORD,
         });
       }
       c.finish(Size::new(500.0, 5000.0))

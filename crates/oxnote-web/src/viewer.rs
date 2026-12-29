@@ -3020,6 +3020,7 @@ fn overlay(editor: &mut Editor<PageStorage>) -> Vec<Stroke> {
     color: Color::rgba(60, 110, 210, 220),
     width: 1.0,
     fit_to_curve: false,
+    flat_ends: false,
     points: points.into(),
   };
   let mut out = Vec::new();
@@ -3030,6 +3031,7 @@ fn overlay(editor: &mut Editor<PageStorage>) -> Vec<Stroke> {
       color: w.style.color,
       width: w.style.width,
       fit_to_curve: false,
+      flat_ends: false,
       points: w.points.as_slice().into(),
     });
   }
@@ -3060,6 +3062,7 @@ fn caret_stroke(caret: Option<&TextCaret>, canvas: &Canvas) -> Option<Stroke> {
     color: Color::rgb(20, 20, 20),
     width: 1.2,
     fit_to_curve: false,
+    flat_ends: false,
     points: vec![
       InkPoint::new(r.origin.x, r.origin.y),
       InkPoint::new(r.origin.x, r.origin.y + r.size.height),

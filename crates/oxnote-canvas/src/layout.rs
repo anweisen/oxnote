@@ -304,6 +304,7 @@ mod tests {
       color: Color::BLACK,
       width: 1.5,
       fit_to_curve: false,
+      flat_ends: false,
       points: (0..300)
         .map(|p| InkPoint::new(p as f32, 9.0 * i as f32 + (p as f32 * 0.2).sin() * 8.0))
         .collect::<Vec<_>>()

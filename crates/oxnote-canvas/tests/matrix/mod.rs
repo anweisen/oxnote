@@ -565,6 +565,7 @@ impl App {
       color: Color::rgba(60, 110, 210, 220),
       width: 1.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: points.into(),
     };
     let mut wet = Vec::new();

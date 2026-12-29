@@ -52,6 +52,10 @@ pub struct Stroke {
   /// OneNote's fit-to-curve: drawn as a smooth curve through the points.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub fit_to_curve: bool,
+  /// Straight ends at the first and last point instead of round caps (M18-10). Made only for marks of two points: in a
+  /// longer stroke the round joint next to an end can reach past it, as with butt caps in SVG.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub flat_ends: bool,
   pub points: StrokePoints,
 }
 
@@ -1361,6 +1365,7 @@ mod tests {
       color: Color::BLACK,
       width: 1.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: pts.iter().map(|&(x, y)| InkPoint::new(x, y)).collect(),
     };
     let mut ink = InkContent {

@@ -219,6 +219,7 @@ fn line(tool: InkTool, x: f32, y: f32) -> Stroke {
     color,
     width,
     fit_to_curve: false,
+    flat_ends: false,
     points: (0..=60)
       .map(|i| InkPoint::new(x + i as f32 * 2.0, y + (i as f32 * 0.4).sin() * 2.0))
       .collect::<Vec<_>>()

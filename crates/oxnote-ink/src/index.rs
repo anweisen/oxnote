@@ -7,7 +7,7 @@ use std::ops::Range;
 
 use oxnote_core::{Point, Rect, Stroke};
 
-use crate::hit::capsule_hits;
+use crate::hit::{segment_hits, stroke_bounds};
 use crate::style::radius_at;
 
 /// Fast non-cryptographic hasher for grid cell coordinates and random ids (no external crates).
@@ -83,9 +83,10 @@ struct Entry<K> {
   key: K,
   /// Slice in `StrokeIndex::pts` (page coordinates and radius per point).
   range: Range<u32>,
-  /// Bounds of the points; the ink reaches up to `reach` further.
+  /// Bounds of the points (or painted box for `flat_ends`); the ink reaches up to `reach` further.
   bounds: Rect,
   reach: f32,
+  flat_ends: bool,
 }
 
 impl<K> Entry<K> {
@@ -185,7 +186,10 @@ fn fill_points(
       max_y = max_y.max(py);
     }
   }
-  let bounds = if xy.is_empty() {
+  let bounds = if stroke.flat_ends {
+    reach = 0.0;
+    stroke_bounds(stroke, origin).unwrap_or_default()
+  } else if xy.is_empty() {
     Rect::default()
   } else {
     Rect::new(min_x, min_y, max_x - min_x, max_y - min_y)
@@ -257,6 +261,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         range,
         bounds,
         reach,
+        flat_ends: stroke.flat_ends,
       };
       if covered(old_area) != covered(new_area) {
         self.refile(slot, old_area, new_area);
@@ -282,6 +287,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         range,
         bounds,
         reach,
+        flat_ends: stroke.flat_ends,
       };
       self.file(slot, &entry);
       self.entries[slot as usize] = Some(entry);
@@ -301,6 +307,7 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
       range,
       bounds,
       reach,
+      flat_ends: stroke.flat_ends,
     };
     self.file(slot, &entry);
     self.entries.push(Some(entry));
@@ -486,8 +493,10 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
     let mut out = Vec::new();
     self.candidates(area, |e| {
       let pts = &self.pts[e.range.start as usize..e.range.end as usize];
-      let hit = (0..segs(pts.len())).any(|i| {
-        let (p, q) = (pts[i], pts[(i + 1).min(pts.len() - 1)]);
+      let n = segs(pts.len());
+      let hit = (0..n).any(|i| {
+        let j = (i + 1).min(pts.len() - 1);
+        let (p, q) = (pts[i], pts[j]);
         let w = p[2].max(q[2]);
         if p[0].min(q[0]) - w > area[2]
           || p[0].max(q[0]) + w < area[0]
@@ -496,7 +505,17 @@ impl<K: Copy + Eq + Hash> StrokeIndex<K> {
         {
           return false;
         }
-        capsule_hits([p[0], p[1]], [q[0], q[1]], p[2], q[2], (a.x, a.y), (b.x, b.y), r)
+        segment_hits(
+          [p[0], p[1]],
+          [q[0], q[1]],
+          p[2],
+          q[2],
+          e.flat_ends && i == 0,
+          e.flat_ends && j == pts.len() - 1,
+          (a.x, a.y),
+          (b.x, b.y),
+          r,
+        )
       });
       if hit {
         out.push(e.key);
@@ -585,6 +604,7 @@ mod tests {
       color: Color::BLACK,
       width: 2.0,
       fit_to_curve: false,
+      flat_ends: false,
       points,
     }
   }
@@ -767,5 +787,39 @@ mod tests {
     assert!(idx.hit_point(Point::new(p[0], p[1]), 2.0).contains(&0));
     let old_p = strokes[0].1.points.xy()[0];
     assert!(!idx.hit_point(Point::new(old_p[0], old_p[1]), 1.0).contains(&0));
+  }
+
+  #[test]
+  fn flat_ends_indexed_hits_match_direct() {
+    let flat = Stroke {
+      id: StrokeId::new(),
+      tool: InkTool::Highlighter,
+      color: Color::rgb(255, 235, 0),
+      width: 14.0,
+      fit_to_curve: false,
+      flat_ends: true,
+      points: vec![InkPoint::new(10.0, 27.0), InkPoint::new(50.0, 27.0)].into(),
+    };
+    let mut idx = StrokeIndex::new();
+    idx.insert(7u32, &flat, Point::ZERO);
+    // inside flat corner hits, just past flat end misses
+    assert_eq!(idx.hit_point(Point::new(10.2, 20.2), 0.0), vec![7]);
+    assert_eq!(idx.hit_point(Point::new(49.8, 33.8), 0.0), vec![7]);
+    assert!(idx.hit_point(Point::new(9.5, 27.0), 0.0).is_empty());
+    assert!(idx.hit_point(Point::new(50.5, 27.0), 0.0).is_empty());
+    // eraser segment near flat corner hits, past flat end misses
+    assert_eq!(
+      idx.hit_segment(Point::new(9.2, 19.2), Point::new(9.2, 19.2), 1.2),
+      vec![7]
+    );
+    assert!(
+      idx
+        .hit_segment(Point::new(8.0, 20.0), Point::new(8.0, 34.0), 1.0)
+        .is_empty()
+    );
+    // in_rect finds the flat highlight when touching its corner band
+    assert_eq!(idx.in_rect(Rect::new(10.0, 20.0, 4.0, 4.0)), vec![7]);
+    // any_in_rect reports exact flat bounds (no horizontal overhang)
+    assert!(!idx.any_in_rect(Rect::new(5.0, 20.0, 4.5, 14.0), |_, _| true));
   }
 }

@@ -2314,6 +2314,7 @@ fn a_log_replaced_by_one_of_the_same_length_is_shown() {
         color: Color::rgb(0, 100, 0),
         width: 8.0,
         fit_to_curve: false,
+        flat_ends: false,
         points: vec![InkPoint::new(100.0, 200.0), InkPoint::new(300.0, 200.0)].into(),
       }],
     }),
@@ -2361,6 +2362,7 @@ impl Other {
       color: Color::BLACK,
       width: 8.0,
       fit_to_curve: false,
+      flat_ends: false,
       points: [100.0, 300.0].map(|x| InkPoint::new(x, self.y)).to_vec().into(),
     };
     let op = Op::AddStrokes {

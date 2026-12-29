@@ -75,6 +75,7 @@ impl<S: crate::AssetSink> PageCtx<'_, '_, S> {
       color: Color::rgba(r, g, b, alpha),
       width: if width > 0.0 { width } else { 1.0 },
       fit_to_curve: stroke.fit_to_curve(),
+      flat_ends: false,
       points,
     })
   }

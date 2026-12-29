@@ -94,9 +94,15 @@ pub fn stroke_print(stroke: &Stroke, offset: Point, packed: Option<&[u8]>) -> u6
     color: c,
     width,
     fit_to_curve,
+    flat_ends,
     points,
   } = stroke;
-  let flags = u32::from_le_bytes([*tool as u8, u8::from(*fit_to_curve), u8::from(packed.is_some()), 0]);
+  let flags = u32::from_le_bytes([
+    *tool as u8,
+    u8::from(*fit_to_curve),
+    u8::from(packed.is_some()),
+    u8::from(*flat_ends),
+  ]);
   let style = [
     offset.x.to_bits(),
     offset.y.to_bits(),
@@ -138,6 +144,7 @@ impl WithoutPoints for Stroke {
       color: self.color,
       width: self.width,
       fit_to_curve: self.fit_to_curve,
+      flat_ends: self.flat_ends,
       points: StrokePoints::new(),
     }
   }
@@ -404,6 +411,7 @@ mod tests {
       color,
       width: 1.5,
       fit_to_curve: false,
+      flat_ends: false,
       points: (0..40)
         .map(|i| InkPoint::new(x + len * i as f32 / 39.0, y + (i as f32 * 0.4).sin() * 6.0))
         .collect(),

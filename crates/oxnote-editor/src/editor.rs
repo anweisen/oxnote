@@ -1671,6 +1671,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       drawn: stroke,
       clean: Vec::new(),
       path: Vec::new(),
+      times: Vec::new(),
       layer: None,
     })
   }
@@ -2016,14 +2017,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         continue;
       };
       for s in ink.strokes.iter().filter(|s| ids.contains(&s.id)) {
-        let Some(r) = s.bounds() else { continue };
-        let m = oxnote_ink::max_radius(s);
-        add(Rect::new(
-          r.origin.x + origin.x - m,
-          r.origin.y + origin.y - m,
-          r.size.width + 2.0 * m,
-          r.size.height + 2.0 * m,
-        ));
+        if let Some(r) = oxnote_ink::stroke_bounds(s, origin) {
+          add(r);
+        }
       }
     }
     self.selection_rect = Some(out);
