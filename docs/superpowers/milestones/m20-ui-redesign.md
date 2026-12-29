@@ -104,6 +104,10 @@ snapshot, also for a single unknown operation), and a text update that cannot be
 told. Checking each update took 4 % more at open; reading base64 with a table and without a copy more than pays for it,
 for ink too.
 
+Also from the review: a text box whose words were in a segment that had not arrived looked empty, and clicking into it
+and leaving deleted it, words included. Now leaving deletes a box only if this user made or emptied it in this visit
+([M4](../specs/2026-12-04-m4-editor-design.md), "Text").
+
 ### M20-10 Theme follows the system
 
 Status: in progress (user 2026-12-29; web done, desktop open).

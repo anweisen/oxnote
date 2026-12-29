@@ -62,6 +62,9 @@ pub struct TextBox {
   pub last_edit: i64,
   /// The stored text that `content` was typed into; `None` for a box that was never written.
   pub base: Option<TextBase>,
+  /// Whether it is this user's doing if nothing is in the box: they made it in this visit, or something was in it when
+  /// they opened it, when another device last changed it, or since.
+  ours_if_empty: bool,
 }
 
 impl TextBox {
@@ -79,7 +82,9 @@ impl TextBox {
       dirty: false,
       last_edit: 0,
       base: None,
+      ours_if_empty: !stored,
     };
+    t.ours_if_empty |= !t.is_empty();
     if !t.content.items.iter().any(|i| matches!(i, TextItem::Paragraph(_))) {
       t.content.items.push(TextItem::Paragraph(Paragraph::default()));
     }
@@ -138,6 +143,12 @@ impl TextBox {
       TextItem::Paragraph(p) => p.runs.iter().all(|r| r.text.is_empty()),
       _ => false,
     })
+  }
+
+  /// Whether the box is deleted when the user leaves it. One that was empty before they opened it stays: its words may
+  /// be in a log that is not here yet.
+  pub fn goes_when_left(&self) -> bool {
+    self.ours_if_empty && self.is_empty()
   }
 
   /// The selected range, ordered, if it is not empty.
@@ -206,7 +217,12 @@ impl TextBox {
       n => pairs[n - 1].1 + 1,
     };
     let (caret, anchor) = (map(self.linear(self.caret)), self.anchor.map(|p| map(self.linear(p))));
+    let was_empty = self.is_empty();
     self.content = content;
+    self.ours_if_empty = match self.is_empty() {
+      true => was_empty && self.ours_if_empty,
+      false => true,
+    };
     if !self.content.items.iter().any(|i| matches!(i, TextItem::Paragraph(_))) {
       self.content.items.push(TextItem::Paragraph(Paragraph::default()));
     }
@@ -278,6 +294,7 @@ impl TextBox {
       let c = self.caret;
       text::insert(self.para_mut(c.item), c.offset, &line, &style);
       self.caret.offset += line.chars().count();
+      self.ours_if_empty = true;
     }
   }
 

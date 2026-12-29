@@ -330,6 +330,130 @@ fn empty_boxes_are_not_kept() {
   assert_eq!(ed.page().unwrap().blocks.len(), 1);
 }
 
+/// An empty box and a second device that has it.
+fn an_empty_box() -> (Editor<MemoryStorage>, Editor<MemoryStorage>) {
+  let mut a = editor();
+  a.set_tool(Tool::Text).unwrap();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert("x").unwrap();
+  a.text_blur().unwrap();
+  a.text_click(Point::new(32.0, 35.0)).unwrap();
+  a.text_backspace().unwrap();
+  a.tick(1_000_000).unwrap();
+  let store = Store::open(a.store().unwrap().storage().clone(), Uuid::from_u128(2)).unwrap();
+  let mut b = Editor::new(store);
+  b.open_page(a.page_id().unwrap()).unwrap();
+  b.set_tool(Tool::Text).unwrap();
+  (a, b)
+}
+
+#[test]
+fn a_box_goes_only_if_this_user_left_it_empty() {
+  let boxes = |ed: &Editor<MemoryStorage>| ed.page().unwrap().blocks.len();
+  let at = Point::new(32.0, 35.0);
+
+  // emptied, also if the pause in typing wrote that before it is left
+  let (mut a, mut b) = an_empty_box();
+  assert_eq!((boxes(&a), boxes(&b)), (1, 1));
+  a.text_blur().unwrap();
+  assert_eq!(boxes(&a), 0, "emptied by the user");
+  assert!(a.undo().unwrap());
+  assert_eq!(boxes(&a), 1);
+  assert!(a.undo().unwrap());
+  let BlockContent::Text(t) = &a.page().unwrap().blocks[0].content else {
+    panic!()
+  };
+  assert_eq!(t.plain_text(), "x");
+
+  // empty when it was opened
+  b.text_click(at).unwrap();
+  b.text_blur().unwrap();
+  assert_eq!((boxes(&b), b.can_undo()), (1, false), "only looked at");
+  b.text_click(at).unwrap();
+  b.text_insert("y").unwrap();
+  b.tick(1_000_000).unwrap();
+  b.text_backspace().unwrap();
+  b.tick(2_000_000).unwrap();
+  b.text_blur().unwrap();
+  assert_eq!(boxes(&b), 0, "typed into and emptied again");
+  assert!(b.undo().unwrap());
+  assert_eq!(boxes(&b), 1);
+
+  // made in this visit
+  let mut c = editor();
+  c.set_tool(Tool::Text).unwrap();
+  c.text_click(at).unwrap();
+  c.text_enter().unwrap();
+  c.tick(1_000_000).unwrap();
+  assert_eq!(boxes(&c), 1);
+  c.text_blur().unwrap();
+  assert_eq!(boxes(&c), 0, "a new box with nothing in it");
+  assert!(c.undo().unwrap());
+
+  // emptied by another device while it is open here
+  let mut a = editor();
+  a.set_tool(Tool::Text).unwrap();
+  a.text_click(Point::new(30.0, 30.0)).unwrap();
+  a.text_insert("x").unwrap();
+  a.text_blur().unwrap();
+  let store = Store::open(a.store().unwrap().storage().clone(), Uuid::from_u128(2)).unwrap();
+  let mut b = Editor::new(store);
+  b.open_page(a.page_id().unwrap()).unwrap();
+  b.set_tool(Tool::Text).unwrap();
+  b.text_click(at).unwrap();
+  a.text_click(at).unwrap();
+  a.text_backspace().unwrap();
+  a.tick(1_000_000).unwrap();
+  sync(a.store().unwrap(), &mut b);
+  assert_eq!(b.text_caret().unwrap().caret, TextPos::new(0, 0));
+  b.text_blur().unwrap();
+  assert_eq!((boxes(&b), b.can_undo()), (1, false), "emptied by another device");
+}
+
+/// Each device has the box open; who emptied it last decides whether it goes.
+#[test]
+fn a_box_that_another_device_emptied_after_this_one_stays() {
+  let boxes = |ed: &Editor<MemoryStorage>| ed.page().unwrap().blocks.len();
+  let (mut a, mut b) = an_empty_box();
+  b.text_click(Point::new(32.0, 35.0)).unwrap();
+  b.text_insert("y").unwrap();
+  b.tick(1_000_000).unwrap();
+  sync(b.store().unwrap(), &mut a);
+  b.text_backspace().unwrap();
+  b.tick(2_000_000).unwrap();
+  sync(b.store().unwrap(), &mut a);
+  a.text_blur().unwrap();
+  assert_eq!(boxes(&a), 1, "emptied by the other device");
+  b.text_insert("z").unwrap();
+  b.tick(3_000_000).unwrap();
+  sync(a.store().unwrap(), &mut b);
+  assert_eq!(boxes(&b), 1);
+
+  // the other way round: what the other device typed is erased here
+  let (mut a, mut b) = an_empty_box();
+  b.text_click(Point::new(32.0, 35.0)).unwrap();
+  a.text_insert("y").unwrap();
+  a.tick(2_000_000).unwrap();
+  sync(a.store().unwrap(), &mut b);
+  b.text_move(Motion::DocEnd, false).unwrap();
+  b.text_backspace().unwrap();
+  b.text_blur().unwrap();
+  assert_eq!(boxes(&b), 0, "emptied by this user");
+}
+
+#[test]
+fn an_empty_box_can_be_selected_and_deleted() {
+  let (_, mut ed) = an_empty_box();
+  let id = ed.page().unwrap().blocks[0].id;
+  // as the canvas lays it out: a line high and without a width
+  ed.set_block_bounds(HashMap::from([(id, Rect::new(30.0, 30.0, 0.0, 13.2))]));
+  ed.set_tool(Tool::Lasso).unwrap();
+  gesture(&mut ed, PointerKind::Mouse, &rect_lasso(10.0, 10.0, 200.0, 100.0));
+  assert_eq!(ed.selection(), [Item::Block(id)]);
+  ed.delete_selection().unwrap();
+  assert!(ed.page().unwrap().blocks.is_empty());
+}
+
 #[test]
 fn image_insert_scales_to_the_width() {
   let mut ed = editor();

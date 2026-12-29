@@ -159,7 +159,9 @@ reports.
   rectangles come from the host (`set_block_bounds`, the canvas scene has them) or an estimate.
 - Text: the open box is a copy of the block's content; `page()`/`block()` show it, `PageDelta.changed_blocks` names it
   per keystroke. Written as one `create_block`/`update_block` per 500 ms pause or on blur (`text_blur`, tool change,
-  page change, undo); a new box left empty is never written, an existing box left empty is deleted. Caret positions
+  page change, undo); a new box left empty is never written. A box left empty is deleted if this user made it or
+  emptied it in this visit; one that was empty when it was opened stays, because its words may be in a log that is not
+  here yet (M20-9). It shows nothing; a lasso around it selects it, and Delete removes it. Caret positions
   are (top-level paragraph, char offset); up/down and line-wise home/end need the layout, so the host sends
   `text_set_caret`.
 - Images: `insert_image(bytes, pixel_size, at, max_width, file_name)`: the host passes the pixel size (decoding stays

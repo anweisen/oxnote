@@ -471,3 +471,43 @@ fn what_shows_in_part_for_want_of_a_segment_heals() {
     }
   }
 }
+
+/// A box can look empty only because the segment with its words is not there yet.
+#[test]
+fn an_empty_box_that_was_only_looked_at_gets_its_words() {
+  let mut a = editor();
+  text(&mut a, 30.0, 30.0, "before");
+  a.store_mut().unwrap().set_segment_limit(1);
+  a.text_click(Point::new(32.0, 32.0)).unwrap();
+  a.text_move(Motion::DocStart, false).unwrap();
+  a.text_move(Motion::DocEnd, true).unwrap();
+  a.text_backspace().unwrap();
+  a.tick(1_000_000).unwrap();
+  a.text_insert("new words").unwrap();
+  a.tick(2_000_000).unwrap();
+  a.text_blur().unwrap();
+  let late = a.store().unwrap().storage().files()[&segment(ME, 2)].clone();
+
+  type Leave = fn(&mut Ed);
+  let ways: [(&str, Leave); 4] = [
+    ("blur", |ed| ed.text_blur().unwrap()),
+    ("another tool", |ed| ed.set_tool(Tool::Pen).unwrap()),
+    ("the next box", |ed| ed.text_click(Point::new(300.0, 300.0)).unwrap()),
+    ("backspace", |ed| {
+      ed.text_backspace().unwrap();
+      ed.text_blur().unwrap();
+    }),
+  ];
+  for (way, leave) in ways {
+    let mut b = without(&a, &[2]);
+    assert_eq!((words(&b).as_str(), b.page().unwrap().blocks.len()), ("", 1), "{way}");
+    b.set_tool(Tool::Text).unwrap();
+    b.text_click(Point::new(32.0, 32.0)).unwrap();
+    leave(&mut b);
+    b.text_blur().unwrap();
+    assert!(!b.can_undo(), "{way}: nothing was done");
+    b.store_mut().unwrap().storage_mut().put(&segment(ME, 2), late.clone());
+    b.refresh().unwrap();
+    assert_eq!(words(&b), "new words", "{way}");
+  }
+}

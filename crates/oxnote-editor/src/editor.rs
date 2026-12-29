@@ -2432,7 +2432,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.edit_text(|t| t.toggle(|s: &TextStyle| s.italic, |s, v| s.italic = v))
   }
 
-  /// The text box loses focus: pending edits are written; a box left empty is deleted. If that fails, it stays open.
+  /// The text box loses focus: pending edits are written, and a box that this user made or emptied in
+  /// this visit and leaves empty is deleted. If that fails, it stays open.
   pub fn text_blur(&mut self) -> Result<(), EditorError> {
     match self.text_left() {
       true => self.settle_waiting(),
@@ -2450,7 +2451,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn commit_text(&mut self, closing: bool) -> Result<(), EditorError> {
     let Some(t) = &self.text else { return Ok(()) };
-    if t.dirty || (closing && t.stored && t.is_empty()) {
+    if t.dirty || (closing && t.stored && t.goes_when_left()) {
       self.write_text(closing)?;
     }
     if closing && let Some(t) = self.text.take() {
@@ -2496,7 +2497,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     let Some(t) = &self.text else { return Ok(()) };
     let (id, page) = (t.block, t.page);
-    let to = match closing && t.is_empty() {
+    let to = match closing && t.goes_when_left() {
       true => None,
       false => Some(Arc::new(match &cur {
         Some(c) => Placed {

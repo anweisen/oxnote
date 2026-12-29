@@ -144,7 +144,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     if self.text_left() {
       return self.settle_waiting();
     }
-    match t.dirty || t.stored && t.is_empty() {
+    match t.dirty || t.stored && t.goes_when_left() {
       true => self.enter(self.lifted(page, Work::Text)),
       false => self.commit_text(true),
     }
