@@ -4,7 +4,9 @@ use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use oxnote_core::{Asset, AssetId, Block, BlockId, DocumentId, PageContext, PdfDocument, Point, Rect, StrokeId};
+use oxnote_core::{
+  Asset, AssetId, Block, BlockContent, BlockId, DocumentId, PageContext, PdfDocument, Point, Rect, StrokeId,
+};
 use oxnote_store::{BlockState, MetaState, Storage};
 
 use super::{Editor, PageSnapshotBlock};
@@ -107,6 +109,11 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// As [`Editor::set_block_bounds`], only for blocks that were laid out again; `None` if they are gone.
   pub fn update_block_bounds(&mut self, rects: impl IntoIterator<Item = (BlockId, Option<Rect>)>) {
     for (id, rect) in rects {
+      // ink hides nothing
+      let is_ink = |b: &BlockState| matches!(b.block.content, BlockContent::Ink(_));
+      if self.bounds.get(&id) != rect.as_ref() && !self.loaded(id).is_some_and(is_ink) {
+        self.typed.moved(id, rect);
+      }
       match rect {
         Some(r) => self.bounds.insert(id, r),
         None => self.bounds.remove(&id),

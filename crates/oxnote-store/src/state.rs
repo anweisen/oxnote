@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::conflict::{IdMap, IdSet, PageConflicts};
 use crate::op::{Op, Patch, Stamp};
 use crate::stroke_index::{InkStatsDelta, StrokeIndex, add_to_few, same_ids, stroke_bytes};
-use crate::text::{TextBase, TextDocs, TextId, TextRef, WriterSlot, random_client};
+use crate::text::{TextBase, TextDocs, TextId, TextNames, TextRef, WriterSlot, random_client};
 
 /// Deeper group nesting is hidden; protects the recursive walks against hostile logs.
 pub const MAX_DEPTH: usize = 64;
@@ -852,6 +852,15 @@ impl State {
   pub(crate) fn text_base(&self, block: BlockId) -> Option<TextBase> {
     let (docs, state, _) = self.text(block)?;
     Some(docs.base(state))
+  }
+
+  pub(crate) fn text_names(&self, block: BlockId) -> Option<TextNames> {
+    let (docs, _, content) = self.text(block)?;
+    docs.names(block, content)
+  }
+
+  pub(crate) fn same_text_names(&self, block: BlockId, names: &TextNames) -> bool {
+    self.text(block).is_some_and(|(docs, ..)| docs.same_names(block, names))
   }
 
   pub(crate) fn same_text_base(&self, block: BlockId, base: &TextBase) -> bool {

@@ -30,7 +30,7 @@ use crate::segment::{
 use crate::state::{BlockState, MetaState, PageData, State, next_turn};
 use crate::status::{AssetLooks, MissingAsset, clash_text, missing_asset};
 use crate::storage::{FileStat, MemoryStorage, Storage};
-use crate::text::{TextBase, TextId, TextRef, random_client};
+use crate::text::{TextBase, TextId, TextNames, TextRef, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
 /// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5; 6: deleted blocks can be
@@ -1550,6 +1550,17 @@ impl<S: Storage, C: Storage> Store<S, C> {
   pub fn text_base(&mut self, block: BlockId) -> Result<Option<TextBase>, StoreError> {
     self.load_block(block)?;
     Ok(self.state.text_base(block))
+  }
+
+  /// Which characters text block `block` has now; `None` if it cannot merge per character.
+  pub fn text_names(&mut self, block: BlockId) -> Result<Option<TextNames>, StoreError> {
+    self.load_block(block)?;
+    Ok(self.state.text_names(block))
+  }
+
+  /// Whether `names` still are what [`Store::text_names`] gives for `block`, which takes longer.
+  pub fn same_text_names(&self, block: BlockId, names: &TextNames) -> bool {
+    self.state.same_text_names(block, names)
   }
 
   /// The text of `block` as the last write that failed was to write it as a whole, with `content`: that may have reached

@@ -320,7 +320,11 @@ fn runs(runs: &[TextRun]) -> String {
       let _ = write!(css, "color:{};", c.hex_rgb());
     }
     if let Some(c) = s.highlight {
-      let _ = write!(css, "background:{};", c.hex_rgb());
+      if c.a == 255 {
+        let _ = write!(css, "background:{};", c.hex_rgb());
+      } else {
+        let _ = write!(css, "background:rgba({},{},{},{:.3});", c.r, c.g, c.b, c.opacity());
+      }
     }
     let mut html = escape(&run.text);
     for (on, tag) in [

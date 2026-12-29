@@ -28,6 +28,6 @@ pub use ink::{InkContent, InkPoint, InkTool, Stroke, StrokePoints};
 pub use notebook::{BlockCounts, FORMAT_VERSION, Notebook, Page, Section, SectionEntry, SectionGroup};
 pub use pdf::{PdfDocument, PdfPage, PdfPageRef, RemovedPdfPage, RemovedReason};
 pub use text::{
-  Alignment, ListKind, ListMarker, Paragraph, Table, TableCell, TableRow, Tag, TextContent, TextItem, TextRun,
-  TextStyle,
+  Alignment, ListKind, ListMarker, Paragraph, Table, TableCell, TableRow, Tag, TextBlockLines, TextBoxLine,
+  TextContent, TextItem, TextRun, TextStyle, text_layout,
 };

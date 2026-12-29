@@ -23,7 +23,7 @@ use oxnote_core::{
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
 use oxnote_editor::{
   CommandHost, CommandQueue, Dropped, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind,
-  Presets, Response, Sample, Settings, TextCaret, TextPos, Tip, Tool, ToolSettings, UndoBatch,
+  Presets, Response, Sample, Settings, TextCaret, TextLinesRequest, TextPos, Tip, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
 
@@ -2196,7 +2196,33 @@ impl Viewer {
     self.start_gesture(PointerKind::Mouse, sample, cx);
   }
 
+  /// Hands the editor the laid-out lines of typed text that it asks for (M18-11).
+  fn sync_text_lines(
+    &mut self,
+    wanted: impl FnOnce(&mut NotebookEditor) -> Result<Vec<TextLinesRequest>, EditorError>,
+  ) {
+    let Some(doc) = &mut self.doc else { return };
+    let wanted = wanted(&mut doc.editor).unwrap_or_default();
+    if wanted.is_empty() {
+      return;
+    }
+    self.host.with_canvas(&mut |_, _, canvas| {
+      for (id, band) in &wanted {
+        if let Some(lines) = canvas.text_lines(*id, *band) {
+          doc.editor.set_text_lines(*id, lines);
+        }
+      }
+    });
+  }
+
   fn start_gesture(&mut self, kind: PointerKind, sample: Sample, cx: &mut Context<Self>) {
+    if kind == PointerKind::Eraser
+      || self.doc.as_ref().is_some_and(|d| {
+        d.editor.tool() == Tool::Eraser || (kind == PointerKind::Pen && d.editor.pen_tool() == Tool::Eraser)
+      })
+    {
+      self.sync_text_lines(|ed| ed.text_lines_for_eraser(&[sample]));
+    }
     let Some(result) = self.with_editor(|ed| ed.pointer_down(kind, sample)) else {
       return;
     };
@@ -2223,12 +2249,14 @@ impl Viewer {
     let sample = self.sample(e.position, window);
     self.rest.sample(Instant::now());
     trace::input("draw");
+    self.sync_text_lines(|ed| ed.text_lines_for_eraser(&[sample]));
     self.edit(cx, |ed| ed.pointer_move(&[sample]));
   }
 
   fn pointer_up(&mut self, cx: &mut Context<Self>) {
     if std::mem::take(&mut self.inking) {
       self.flush_commands(None, None, cx);
+      self.sync_text_lines(|ed| ed.text_lines_for_lift());
       self.edit(cx, |ed| ed.pointer_up());
     }
   }
@@ -2300,6 +2328,7 @@ impl Viewer {
         }
         trace::input("draw");
         self.rest.sample(Instant::now());
+        self.sync_text_lines(|ed| ed.text_lines_for_eraser(&samples));
         self.edit(cx, |ed| ed.pointer_move(&samples));
       }
       PenEvent::Up => {
@@ -2309,6 +2338,7 @@ impl Viewer {
           self.apply_text_touch(effect, false, cx);
           return;
         }
+        self.sync_text_lines(|ed| ed.text_lines_for_lift());
         self.edit(cx, |ed| ed.pointer_up());
       }
       PenEvent::UpAt(t_ms) => {
@@ -2318,6 +2348,7 @@ impl Viewer {
           self.apply_text_touch(effect, false, cx);
           return;
         }
+        self.sync_text_lines(|ed| ed.text_lines_for_lift());
         self.edit(cx, |ed| ed.pointer_up_at(t_ms));
       }
       PenEvent::PalmCancel => {

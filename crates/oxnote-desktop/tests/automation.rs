@@ -7325,3 +7325,54 @@ fn undo_takes_back_a_stroke_that_waits_for_a_pause_to_end() {
   until_state(&mut c, "status", status);
   assert_eq!(quit(app, c, &notebook), stored);
 }
+
+/// Highlighting typed text stores it as text highlight style with no ink; first undo restores the drawn stroke,
+/// redo restores the text highlight, and the eraser removes it (M18-11).
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn highlighter_marks_typed_text_and_eraser_removes_it() {
+  let dir = TempDir::new("mark-typed-text");
+  let (app, mut c, notebook, _other) = synced_ink(&dir, &[]);
+  let before_strokes = strokes(&notebook);
+  c.ok(json!({"cmd": "type", "x": 100.0, "y": 420.0, "text": "Hello desktop highlight"}));
+  c.ok(json!({"cmd": "tool", "name": "highlighter"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let y = 427.0f32;
+  let pts: Vec<(f32, f32)> = (0..=20).map(|i| (102.0 + i as f32 * 5.0, y)).collect();
+  c.ok(pen("down", &pts[..1]));
+  c.ok(pen("move", &pts[1..]));
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(strokes(&notebook), before_strokes, "marking typed text adds no ink");
+  let has_highlight = || {
+    let store = Store::open(FsStorage::new(&notebook), Uuid::new_v4()).unwrap();
+    store.notebook().pages().any(|p| {
+      p.blocks.iter().any(|b| match &b.content {
+        BlockContent::Text(t) => t.items.iter().any(|i| match i {
+          oxnote_core::TextItem::Paragraph(p) => p.runs.iter().any(|r| r.style.highlight.is_some()),
+          _ => false,
+        }),
+        _ => false,
+      })
+    })
+  };
+  assert!(has_highlight(), "text highlight stored");
+  // First undo restores the drawn stroke and removes the text highlight.
+  c.ok(json!({"cmd": "key", "keys": "ctrl-z"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(!has_highlight(), "undo removes text highlight");
+  assert_eq!(strokes(&notebook), before_strokes + 1, "undo restores drawn stroke");
+  // Redo puts the text highlight back and removes the drawn stroke.
+  c.ok(json!({"cmd": "key", "keys": "ctrl-y"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(has_highlight(), "redo restores text highlight");
+  assert_eq!(strokes(&notebook), before_strokes);
+  // Eraser removes the text highlight.
+  c.ok(json!({"cmd": "tool", "name": "eraser"}));
+  c.ok(pen("down", &pts[..1]));
+  c.ok(pen("move", &pts[1..]));
+  c.ok(pen("up", &[]));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert!(!has_highlight(), "eraser removes text highlight");
+  stop(app, c);
+}

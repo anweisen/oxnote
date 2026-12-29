@@ -462,6 +462,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         Change::Block { page, .. } => Some(*page),
         Change::Text(edit) => Some(edit.page),
         Change::Place(place) => Some(place.page),
+        Change::Marks(_) | Change::TextSwap(_) => change.marks().map(|m| m.page),
         _ => block_of(change).and_then(|b| pages.get(&b).copied().flatten()),
       };
       page.is_none_or(|p| !gone.contains(&p))
@@ -477,14 +478,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   }
 }
 
-/// The ink block whose strokes a change is about.
+/// The block whose existence `change` depends on.
 pub(super) fn block_of(change: &Change) -> Option<BlockId> {
   match change {
     Change::Stroke { block, .. } => Some(*block),
     // both blocks are on one page
     Change::Move { from, .. } => Some(from.block),
     Change::Swap(changes) => changes.first().and_then(block_of),
-    _ => None,
+    _ => change.marks().map(|m| m.id),
   }
 }
 

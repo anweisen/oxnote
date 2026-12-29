@@ -13,6 +13,12 @@ pub const NOMINAL_PRESSURE: f32 = 0.5;
 /// Opacity of highlighter ink (times the stroke colour's own alpha).
 pub const HIGHLIGHTER_OPACITY: f32 = 0.45;
 
+/// Translucent text-highlight colour matching highlighter ink of `color` on the page (M18-11).
+pub fn highlighter_text_color(color: Color) -> Color {
+  let a = (f32::from(color.a) * HIGHLIGHTER_OPACITY).round().clamp(0.0, 255.0) as u8;
+  Color::rgba(color.r, color.g, color.b, a)
+}
+
 /// The pressure `pressure` is drawn with: clamped to 0..1, [`NOMINAL_PRESSURE`] when missing or not finite.
 pub fn drawn_pressure(pressure: Option<f32>) -> f32 {
   match pressure {
@@ -245,5 +251,12 @@ mod tests {
     }
     // pressure-free ink is drawn at the nominal width (4.008 pt for a 4 pt pen in OneNote's PDF export)
     assert_eq!(radius(4.0, point_factor(&InkPoint::default())) * 2.0, 4.0);
+  }
+
+  #[test]
+  fn highlighter_text_color_matches_ink_opacity() {
+    let hl = highlighter_text_color(Color::rgb(255, 235, 0));
+    assert_eq!(hl, Color::rgba(255, 235, 0, 115));
+    assert!((hl.opacity() - HIGHLIGHTER_OPACITY).abs() < 0.005);
   }
 }

@@ -94,6 +94,8 @@ pub struct Part {
   pub pictures: Vec<(AssetId, Option<f32>)>,
   /// Top-level paragraphs: item index and main buffer, counted from the part's first text.
   pub paragraphs: Vec<(usize, usize)>,
+  /// [`oxnote_core::text_layout`] of the text it shows.
+  pub layout: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

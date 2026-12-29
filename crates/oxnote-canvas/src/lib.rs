@@ -557,6 +557,12 @@ impl Canvas {
     self.scene.as_ref()?.text_hit(block, p)
   }
 
+  /// Laid-out visual lines of text block `block` in block-local points, for snapping a highlighter or erasing text
+  /// marks (M18-11).
+  pub fn text_lines(&self, block: BlockId, band: Option<(f32, f32)>) -> Option<oxnote_core::TextBlockLines> {
+    self.scene.as_ref()?.text_lines(block, band)
+  }
+
   /// Page rectangle of every top-level block of the current page, as laid out (text height included).
   pub fn block_rects(&self) -> Option<&HashMap<BlockId, Rect>> {
     Some(&self.scene.as_ref()?.blocks)
@@ -1537,6 +1543,24 @@ pub struct PagePreparer {
 }
 
 impl PagePreparer {
+  /// A standalone CPU-only preparer (no GPU device needed), e.g. for tests and benchmarks that read laid-out bounds
+  /// or text lines without rendering.
+  pub fn without_gpu(options: CanvasOptions) -> Self {
+    Self {
+      fonts: Fonts::new(options.system_fonts),
+      prep: Prep {
+        max_side: MAX_TEXTURE_SIDE,
+        srgb: false,
+        header_date: options.header_date,
+        ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+        prefer_pdf_tiles: options.prefer_pdf_tiles,
+        async_images: options.async_images,
+      },
+      images: ImageCpuCache::new(DEFAULT_IMAGE_CPU_BUDGET),
+      pdf_fallback: Arc::new(Mutex::new(HashSet::new())),
+    }
+  }
+
   /// Decodes the page's images (in parallel on native targets) and lays out its content.
   pub fn prepare(&mut self, page: &Page, context: &impl PageContext, assets: &dyn AssetSource) -> PreparedPage {
     let fallback = self.pdf_fallback.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1563,6 +1587,16 @@ impl PreparedPage {
   /// Content bounds in points, as [`Canvas::page_bounds`] reports them after upload.
   pub fn bounds(&self) -> Option<Rect> {
     self.scene.bounds
+  }
+
+  /// Page rectangle of every top-level block of the prepared page, as laid out.
+  pub fn block_rects(&self) -> &HashMap<BlockId, Rect> {
+    &self.scene.blocks
+  }
+
+  /// Laid-out visual lines of text block `block` in block-local points (M18-11).
+  pub fn text_lines(&self, block: BlockId, band: Option<(f32, f32)>) -> Option<oxnote_core::TextBlockLines> {
+    self.scene.text_lines(block, band)
   }
 
   /// Test hook: bytes of the shapes to upload; a tiled page holds no full-detail ink here.

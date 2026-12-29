@@ -16,7 +16,7 @@ use oxnote_editor::route::{Button, Device, InputRouter, Palm, Press, Route, Touc
 use oxnote_editor::settings::{PRESSURE_OPTIONS, parse_response};
 use oxnote_editor::{
   CommandHost, CommandQueue, Dropped, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings,
-  TextCaret, TextPos, Tool, ToolSettings, UndoBatch,
+  TextCaret, TextLinesRequest, TextPos, Tool, ToolSettings, UndoBatch,
 };
 use oxnote_pdf::PageLines;
 use wasm_bindgen::prelude::*;
@@ -1219,6 +1219,9 @@ impl Viewer {
       if let Some(o) = &mut v.opened {
         o.editor.set_pen_pixel(Some(pixel));
       }
+      if kind == PointerKind::Eraser || kept.how().tool == Tool::Eraser {
+        v.sync_text_lines(|e| e.text_lines_for_eraser(&[s]));
+      }
       v.edit(|e| kept.go_on(e, kind, s, &settings));
     };
     match self.preparing.as_ref().is_some_and(|p| p.switch) {
@@ -1281,6 +1284,7 @@ impl Viewer {
     }
     // undo pressed before the lift runs before the stroke is recorded, never after
     self.flush_commands(None);
+    self.sync_text_lines(|e| e.text_lines_for_lift());
     match t_ms.is_finite() && t_ms >= 0.0 {
       true => self.edit(|e| e.pointer_up_at(t_ms as u32)),
       false => self.edit(|e| e.pointer_up()),
@@ -2338,6 +2342,16 @@ impl Viewer {
       return;
     }
     let hand = tool.is_none();
+    let erasing = kind == PointerKind::Eraser
+      || tool == Some(Tool::Eraser)
+      || (hand
+        && self
+          .opened
+          .as_ref()
+          .is_some_and(|o| o.editor.pen_tool() == Tool::Eraser));
+    if erasing {
+      self.sync_text_lines(|e| e.text_lines_for_eraser(&[s]));
+    }
     self.edit(|e| {
       // with the hand only the pen gets here: it writes with the editor's tool, the pen tool after the text tool
       if hand && e.tool() != e.pen_tool() {
@@ -2347,10 +2361,24 @@ impl Viewer {
     });
   }
 
+  /// Hands the editor the laid-out lines of typed text that it asks for (M18-11).
+  fn sync_text_lines(
+    &mut self,
+    wanted: impl FnOnce(&mut Editor<PageStorage>) -> Result<Vec<TextLinesRequest>, EditorError>,
+  ) {
+    let Some(opened) = &mut self.opened else { return };
+    for (id, band) in wanted(&mut opened.editor).unwrap_or_default() {
+      if let Some(lines) = self.canvas.text_lines(id, band) {
+        opened.editor.set_text_lines(id, lines);
+      }
+    }
+  }
+
   /// The pointer moved on, the last time at `now`.
   fn moves(&mut self, moves: &[PointerAt], now: f64) {
     let samples: Vec<_> = moves.iter().map(|at| self.sample(at)).collect();
     self.sampled = now;
+    self.sync_text_lines(|e| e.text_lines_for_eraser(&samples));
     self.edit(|e| e.pointer_move(&samples));
   }
 

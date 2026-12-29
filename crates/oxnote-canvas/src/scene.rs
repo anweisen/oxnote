@@ -8,7 +8,8 @@ use glyphon::cosmic_text::Align;
 use glyphon::{Attrs, Buffer, Family, Metrics, Shaping, Style, Weight, Wrap};
 use oxnote_core::{
   Alignment, Anchor, AssetId, Block, BlockContent, BlockId, Color, ContentHash, FileContent, ImageContent, InkTool,
-  ListKind, Page, PageBackground, PageContext, PageId, Paragraph, Point, Rect, Size, StrokeId, Table, Tag, TextItem,
+  ListKind, Page, PageBackground, PageContext, PageId, Paragraph, Point, Rect, Size, StrokeId, Table, Tag,
+  TextBlockLines, TextBoxLine, TextItem, text_layout,
 };
 use oxnote_ink::index::{FastMap, FastSet};
 
@@ -432,6 +433,104 @@ impl Scene {
     };
     Some((item, text[..byte].chars().count()))
   }
+
+  /// Laid-out lines of text block `block` in its own points, for a highlighter or eraser on it (M18-11), of a long text
+  /// only those near `band` (from, to). `None` for a text with more than paragraphs in it, which neither changes.
+  pub fn text_lines(&self, block: BlockId, band: Option<(f32, f32)>) -> Option<TextBlockLines> {
+    const SHORT: usize = 32;
+    let at = self.part_of(block)?;
+    let part = &self.parts[at];
+    let layout = part.layout?;
+    let band = band.filter(|_| part.paragraphs.len() > SHORT);
+    let first = self.before(at).texts;
+    let text = |(item, t): &(usize, usize)| (*item, &self.texts[first + t]);
+    let (y0, y1) = band.map_or((f32::MIN, f32::MAX), |(a, b)| (part.origin.y + a, part.origin.y + b));
+    let from = part.paragraphs.partition_point(|p| {
+      let (_, t) = text(p);
+      t.origin.y + t.size.height < y0
+    });
+    let mut lines = Vec::new();
+    for (item, t) in part.paragraphs[from..]
+      .iter()
+      .map(text)
+      .take_while(|(_, t)| t.origin.y <= y1)
+    {
+      box_lines(t, item, part.origin, (y0, y1), &mut lines);
+    }
+    Some(TextBlockLines {
+      layout,
+      origin: part.origin,
+      band,
+      lines,
+    })
+  }
+}
+
+/// The lines of paragraph `item`, laid out as `tb`, that reach into `y0..y1`, relative to `origin`.
+fn box_lines(tb: &TextBox, item: usize, origin: Point, (y0, y1): (f32, f32), out: &mut Vec<TextBoxLine>) {
+  let (ox, oy) = (tb.origin.x - origin.x, tb.origin.y - origin.y);
+  // the characters before each part between soft breaks
+  let mut before = Vec::with_capacity(tb.buffer.lines.len());
+  let mut chars = 0;
+  for l in &tb.buffer.lines {
+    before.push(chars);
+    chars += l.text().chars().count() + l.ending().as_str().chars().count().max(1);
+  }
+  // one glyph is mostly beside the last one: counted on from there
+  let mut seen = (usize::MAX, 0, 0);
+  let mut char_at = |line: usize, text: &str, byte: usize| {
+    let (_, at, chars) = if seen.0 == line { seen } else { (line, 0, before[line]) };
+    let chars = match at <= byte {
+      true => chars + text[at..byte].chars().count(),
+      false => chars - text[byte..at].chars().count(),
+    };
+    seen = (line, byte, chars);
+    chars as u32
+  };
+  for run in tb.buffer.layout_runs() {
+    let (top, bottom) = (oy + run.line_top, oy + run.line_top + run.line_height);
+    if bottom < y0 - origin.y || top > y1 - origin.y {
+      continue;
+    }
+    let shown = |g: &&glyphon::cosmic_text::LayoutGlyph| {
+      let text = run.text.get(g.start..g.end).unwrap_or_default();
+      g.w > 0.0 && g.w.is_finite() && g.x.is_finite() && !text.trim().is_empty()
+    };
+    let mut found: Vec<([f32; 2], (u32, u32))> = (run.glyphs.iter().filter(shown))
+      .map(|g| {
+        let chars = (
+          char_at(run.line_i, run.text, g.start),
+          char_at(run.line_i, run.text, g.end),
+        );
+        ([ox + g.x, ox + g.x + g.w], chars)
+      })
+      .collect();
+    if found.is_empty() {
+      continue;
+    }
+    found.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+    // as the lines of a PDF: an accent goes with its letter, and none reaches into the next
+    found.dedup_by(|(g, c), (last, chars)| {
+      let same = g[0] - last[0] < 0.25 * (last[1] - last[0]);
+      if same {
+        last[1] = last[1].max(g[1]);
+        *chars = (chars.0.min(c.0), chars.1.max(c.1));
+      } else {
+        last[1] = last[1].min(g[0]);
+      }
+      same
+    });
+    let (glyphs, chars): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    let baseline = oy + run.line_y;
+    out.push(TextBoxLine {
+      item,
+      baseline,
+      ascent: (baseline - top).max(0.1),
+      descent: (bottom - baseline).max(0.1),
+      glyphs: glyphs.into(),
+      chars: chars.into(),
+    });
+  }
 }
 
 fn caret(tb: &TextBox, x: f32, top: f32, height: f32) -> Rect {
@@ -728,6 +827,7 @@ impl<'a> Builder<'a> {
     part.block = Some(block.id);
     part.origin = origin;
     part.anchor = Part::anchor_of(block);
+    part.layout = text_layout(block);
     part.kind = match &block.content {
       BlockContent::Ink(_) => PartKind::Ink { joined: false },
       BlockContent::PdfPage(_) => PartKind::Fixed,
@@ -1960,6 +2060,96 @@ mod tests {
     // far below or above picks the nearest paragraph
     assert_eq!(scene.text_hit(id, Point::new(15.0, 5000.0)).map(|h| h.0), Some(2));
     assert_eq!(scene.text_hit(id, Point::new(10.5, -50.0)), Some((0, 0)));
+  }
+
+  #[test]
+  fn text_lines_cover_wrapped_lists_and_mixed_sizes() {
+    use oxnote_core::{ListMarker, TextRun, TextStyle};
+    let wrapped = "the quick brown fox jumps over the lazy dog and runs away";
+    let list_para = Paragraph {
+      level: 1,
+      list: Some(ListMarker {
+        kind: ListKind::Bullet,
+        format: None,
+        start: None,
+      }),
+      runs: vec![TextRun::plain("list item äöü")],
+      ..Default::default()
+    };
+    let mixed_para = Paragraph {
+      runs: vec![
+        TextRun {
+          text: "small ".into(),
+          style: TextStyle {
+            size: Some(10.0),
+            ..Default::default()
+          },
+          link: None,
+        },
+        TextRun {
+          text: "BIG".into(),
+          style: TextStyle {
+            size: Some(24.0),
+            ..Default::default()
+          },
+          link: None,
+        },
+      ],
+      ..Default::default()
+    };
+    let soft_break = Paragraph {
+      runs: vec![TextRun::plain("line one\nline two")],
+      ..Default::default()
+    };
+    let items = vec![
+      para(wrapped),
+      TextItem::Paragraph(list_para),
+      TextItem::Paragraph(mixed_para),
+      TextItem::Paragraph(soft_break),
+    ];
+    let block = text_block(50.0, 80.0, Some(180.0), items);
+    let id = block.id;
+    let layout = text_layout(&block);
+    let BlockContent::Text(content) = block.content.clone() else {
+      unreachable!()
+    };
+    let mut with_table = text_block(0.0, 0.0, None, vec![para("beside"), TextItem::Table(Table::default())]);
+    with_table.id = BlockId::new();
+    let table = with_table.id;
+    let scene = build(&page(vec![block, with_table]), &Notebook::new("t"));
+    assert!(scene.text_lines(table, None).is_none(), "its characters do not merge");
+    let extracted = scene.text_lines(id, None).unwrap();
+    assert_eq!((extracted.band, Some(extracted.layout)), (None, layout));
+    assert_eq!(extracted.origin, Point::new(50.0, 80.0));
+    for l in &extracted.lines {
+      let TextItem::Paragraph(p) = &content.items[l.item] else {
+        panic!("no paragraph")
+      };
+      let chars: Vec<char> = p.plain_text().chars().collect();
+      assert_eq!(l.glyphs.len(), l.chars.len());
+      assert!(!l.glyphs.is_empty());
+      for (&[x0, x1], &(c0, c1)) in l.glyphs.iter().zip(l.chars.iter()) {
+        assert!(x1 > x0);
+        let slice: String = chars[c0 as usize..c1 as usize].iter().collect();
+        assert!(!slice.is_empty() && !slice.chars().all(char::is_whitespace));
+      }
+    }
+    // Wrapped paragraph splits into at least 2 visual lines with non-overlapping char ranges.
+    let wrapped_lines: Vec<_> = extracted.lines.iter().filter(|l| l.item == 0).collect();
+    assert!(wrapped_lines.len() >= 2, "{wrapped_lines:?}");
+    assert!(wrapped_lines[1].baseline > wrapped_lines[0].baseline + 10.0);
+    assert!(wrapped_lines[1].chars[0].0 > wrapped_lines[0].chars.last().unwrap().0);
+    // List item is indented past level + marker width.
+    let list_line = extracted.lines.iter().find(|l| l.item == 1).unwrap();
+    assert!(list_line.glyphs[0][0] >= INDENT + MARKER_WIDTH - 0.5);
+    // Mixed size line is taller than normal 11 pt text.
+    let mixed_line = extracted.lines.iter().find(|l| l.item == 2).unwrap();
+    assert!(mixed_line.height() > 24.0, "{}", mixed_line.height());
+    // Soft break produces 2 lines with exact char offsets across `\n`.
+    let sb_lines: Vec<_> = extracted.lines.iter().filter(|l| l.item == 3).collect();
+    assert_eq!(sb_lines.len(), 2);
+    assert_eq!(sb_lines[0].chars[0].0, 0);
+    assert_eq!(sb_lines[1].chars[0].0, 9);
   }
 
   #[test]

@@ -393,7 +393,38 @@ widths, zoomed and resized; bench of a page full of highlights before and after.
 
 ### M18-11 The highlighter marks typed text
 
-Status: open (user, 2026-12-29).
+Status: implemented 2026-12-29 (fixes after three reviews the same day). Open: the check with the real pen on Windows.
+Rules and reasons: spec, "Highlighter on typed text".
+
+- **Where:** `oxnote-editor/src/textline.rs` decides for PDF and typed text alike, `editor/highlight.rs` finds what is
+  marked or erased, `marks.rs` holds a mark as an undo step and does it to the text, `oxnote-store/src/text/names.rs`
+  tells characters apart by the numbers Yrs gave them. `Canvas::text_lines` gives the
+  laid-out lines, `oxnote_core::text_layout` the number that tells whether they still fit. The hosts only hand the lines
+  in at a lift and for the eraser (`sync_text_lines`).
+- **Tables stay as they are** (decided 2026-12-29): see M18-12.
+- **Review of the first version:** erasing after a pause wrote back an old copy of the text and lost what another device
+  had typed; a mark in a table did the same to other cells; lines of an old layout were used when only styles, alignment
+  or place had changed; one eraser move cleared only the first of several wrapped lines; text of both directions was
+  marked beside the stroke; text under a picture was marked. Each has a test in `tests/mark_text.rs` that fails on that
+  version.
+- **Second review:** undo, redo and an erase tried again after a pause guessed from the text before and after where their
+  characters went, and took old highlights or missed their word after two edits. They name them now. Lines of another
+  text with the same number crashed the eraser; erasing beside a picture cleared letters below it; a move over ink and
+  marks wrote twice, and looked at all text boxes of the page.
+- **Third review:** undo looked for the marked phrase as a whole, so it took an old highlight from a word that stood in
+  a longer mark, and refused everything because of "newspaper" beside "news". It goes word by word now. Erasing a word
+  of many lines cleared it under a picture further down.
+- **Speed** (`highlight_bench`, a box of 2,000 paragraphs, median of 7 runs; the limit is what a typed character takes in
+  the same box): typed character 0.67 ms, mark at the lift 0.67 ms, slowest event of an eraser pass over marks 0.69 ms.
+  Reading the numbers of the characters takes 0.2 ms of it. Right after the text changed: 0.78, 0.97 and 0.69 ms, so
+  that one mark takes longer than a character.
+- **2,000 text boxes** (`highlight_bench`, median of 5 runs, a move of 4 samples with asking for lines): over empty space
+  0.29 us, over marked text 4.1 us, 0.03 ms at p99. `aca94b0`, which leaves text alone: 0.13 us. The boxes are listed
+  once after a change of the page, 0.25 ms when the eraser comes down.
+- **Everything else** (in turns with `aca94b0`): `bench --matrix` 152 cells on large and 152 on small pages, none slower;
+  `step_bench lift`, 100 runs each in turns, median: 11.86 -> 11.86 us with 50 strokes and 13.29 -> 13.29 us with 5,000
+  on one core, 8.97 -> 8.96 and 10.06 -> 10.06 us on a faster one, same bytes in the log. The highlighter has its own
+  function (`add_highlight`) for that: as a part of `work` it cost each pen lift 0.1 us.
 
 Request: the highlighter snaps to text typed with the keyboard as it does to text of a PDF.
 
@@ -407,3 +438,15 @@ look the same, what a second pass with the same colour does, and tables.
 
 Verify: editor tests with wrapped, mixed and moved text, the shared negative examples of M18-2, both hosts, frame and
 lift times.
+
+### M18-12 Marks on text in tables
+
+Status: open (follow-up of M18-11, 2026-12-29).
+
+A text box with a table, a picture, a file or a drawing in it does not merge per character: every change replaces its
+whole content, and the last device wins. A mark there would take back what another device typed in any cell meanwhile, so
+a highlighter stroke over such a box stays ink and the eraser leaves its highlights alone, also those from an import.
+
+Expected: the highlighter and the eraser work in table cells as in other text, once cells merge per character.
+
+Verify: two devices, one marks a cell while the other one types in the same and in another cell.

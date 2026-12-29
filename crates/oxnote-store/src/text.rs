@@ -28,6 +28,7 @@ use crate::state::BlockState;
 
 mod diff;
 mod marked;
+mod names;
 mod reading;
 mod waiting;
 mod writer;
@@ -36,6 +37,7 @@ mod writer;
 pub use marked::fuzz_marked_text;
 
 use marked::Piece;
+pub use names::{CharRun, KnownChars, TextNames};
 use reading::Journal;
 pub(crate) use reading::is_update;
 use waiting::{Incoming, Waiting};

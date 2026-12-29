@@ -1,9 +1,13 @@
-//! Text lines and highlighter snapping (M18-2): time to read a page's lines, their memory, and the time of a lift.
+//! Text lines and highlighter snapping (M18-2 PDF and M18-11 typed text): time to read lines, memory, and lift times.
 //! `cargo run --release -p oxnote-editor --example highlight_bench [file.pdf]`
 
 use std::time::Instant;
 
-use oxnote_core::{Notebook, Page, Point, Rect, Section, SectionEntry, SectionId};
+use oxnote_canvas::{CanvasOptions, PagePreparer};
+use oxnote_core::{
+  Block, BlockContent, Color, MemoryAssetStore, Notebook, Page, Paragraph, Point, Rect, Section, SectionEntry,
+  SectionId, Size, TextContent, TextItem, TextRun,
+};
 use oxnote_editor::{Editor, InkStyle, PdfInsert, PointerKind, Sample, Tool};
 use oxnote_pdf::testpdf::{TestPage, build, text_lines};
 use oxnote_store::{MemoryStorage, Store, into_ops};
@@ -127,4 +131,222 @@ fn main() {
     times.push(ms(t));
   }
   percentiles("pages wanted by a frame, 1000 PDF pages", times);
+  bench_typed_text();
+  bench_text_boxes();
+}
+
+/// M18-11: a page with much typed text (2,000 paragraphs).
+fn bench_typed_text() {
+  let items: Vec<TextItem> = (0..2000)
+    .map(|i| {
+      TextItem::Paragraph(Paragraph {
+        runs: vec![TextRun::plain(format!(
+          "Paragraph {i:04} with several words of typed lecture notes on the page"
+        ))],
+        ..Default::default()
+      })
+    })
+    .collect();
+  let mut block = Block::new(Point::new(40.0, 80.0), BlockContent::Text(TextContent { items }));
+  block.size = Some(Size::new(420.0, 0.0));
+  let text_id = block.id;
+  let mut page = Page::new("TextBench");
+  let page_id = page.id;
+  page.blocks.push(block);
+  let mut nb = Notebook::new("bench");
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  let mut store = Store::create(MemoryStorage::new(), nb.id, SectionId::new().0).expect("store");
+  store.apply(into_ops(nb), 0).expect("apply");
+  let mut ed = Editor::new(store);
+  ed.open_page(page_id).expect("open");
+  let mut preparer = PagePreparer::without_gpu(CanvasOptions {
+    system_fonts: false,
+    ..Default::default()
+  });
+  let mut prepare = |ed: &mut Editor<MemoryStorage>| {
+    let page = ed.page().expect("page");
+    let prepared = preparer.prepare(&page, &ed.page_context(), &MemoryAssetStore::default());
+    ed.set_block_bounds(prepared.block_rects().clone());
+    prepared
+  };
+  let prepared = prepare(&mut ed);
+  let band = Some((14_000.0, 14_300.0));
+  let mut extracts = Vec::new();
+  for _ in 0..100 {
+    let t = Instant::now();
+    prepared.text_lines(text_id, band).expect("lines");
+    extracts.push(ms(t));
+  }
+  percentiles("typed text band extract (2,000 paragraphs)", extracts);
+
+  ed.set_tool(Tool::Pen).expect("pen");
+  let mut pen = Vec::new();
+  for i in 0..100 {
+    let at = |k: u32| Sample::new(520.0 + k as f32 * 2.0, 14_200.0 + (i % 20) as f32 * 4.0, k * 4);
+    ed.pointer_down(PointerKind::Pen, at(0)).expect("down");
+    ed.pointer_move(&(1..=40).map(at).collect::<Vec<_>>()).expect("move");
+    let t = Instant::now();
+    ed.pointer_up().expect("up");
+    pen.push(ms(t));
+  }
+  percentiles("pen lift beside 2,000 paragraphs", pen);
+
+  // typing a character is what a mark and an erase may take at most, so all three take turns
+  let marked = |ed: &mut Editor<MemoryStorage>| {
+    let BlockContent::Text(text) = ed.block(text_id).expect("block").content else {
+      unreachable!()
+    };
+    let runs = text.items.iter().flat_map(|i| match i {
+      TextItem::Paragraph(p) => p.runs.as_slice(),
+      _ => &[],
+    });
+    let marked = runs.filter(|r| r.style.highlight.is_some());
+    marked.map(|r| r.text.chars().count()).sum::<usize>()
+  };
+  let (mut typed, mut marks, mut erases) = (Vec::new(), Vec::new(), Vec::new());
+  let (mut first_typed, mut first_marks, mut first_erases) = (Vec::new(), Vec::new(), Vec::new());
+  let mut now = 0;
+  for round in 0..10 {
+    ed.set_tool(Tool::Text).expect("text");
+    ed.text_click(Point::new(60.0, 14_300.0)).expect("click");
+    for i in 0..10 {
+      now += 1000;
+      let t = Instant::now();
+      ed.text_insert("x").expect("insert");
+      ed.tick(now).expect("tick");
+      match i {
+        0 => first_typed.push(ms(t)),
+        _ => typed.push(ms(t)),
+      }
+    }
+    ed.text_blur().expect("blur");
+    let prepared = prepare(&mut ed);
+    let lines = prepared.text_lines(text_id, band).expect("lines").lines;
+    for (i, line) in lines.iter().take(10).enumerate() {
+      let (x0, x1) = line.span().expect("span");
+      let y = 80.0 + line.top() + 0.5 * line.height();
+      let at = |k: u32| Sample::new(40.0 + x0 + (x1 - x0) * k as f32 / 40.0, y, k * 4);
+      let before = marked(&mut ed);
+      ed.set_tool(Tool::Highlighter).expect("highlighter");
+      ed.set_style(InkStyle::highlighter());
+      ed.pointer_down(PointerKind::Pen, at(0)).expect("down");
+      ed.pointer_move(&(1..=40).map(at).collect::<Vec<_>>()).expect("move");
+      let t = Instant::now();
+      for (id, band) in ed.text_lines_for_lift().expect("wanted") {
+        ed.set_text_lines(id, prepared.text_lines(id, band).expect("lines"));
+      }
+      ed.pointer_up().expect("up");
+      let marking = ms(t);
+      let after = marked(&mut ed);
+      assert!(after > before + 20, "round {round}, line {i}: nothing was marked");
+
+      ed.set_tool(Tool::Eraser).expect("eraser");
+      let path: Vec<Sample> = (1..=40).map(at).collect();
+      let t = Instant::now();
+      for (id, band) in ed.text_lines_for_eraser(&path).expect("wanted") {
+        ed.set_text_lines(id, prepared.text_lines(id, band).expect("lines"));
+      }
+      ed.pointer_down(PointerKind::Pen, at(0)).expect("down");
+      let down = ms(t);
+      let t = Instant::now();
+      ed.pointer_move(&path).expect("move");
+      let moved = ms(t);
+      let t = Instant::now();
+      ed.pointer_up().expect("up");
+      let erasing = down.max(moved).max(ms(t));
+      assert_eq!(marked(&mut ed), before, "round {round}, line {i}: not erased");
+      let (m, e) = match i {
+        0 => (&mut first_marks, &mut first_erases),
+        _ => (&mut marks, &mut erases),
+      };
+      m.push(marking);
+      e.push(erasing);
+    }
+  }
+  percentiles("limit: a typed character in 2,000 paragraphs", typed);
+  percentiles("  the first after another canvas layout", first_typed);
+  percentiles("highlighter lift on 2,000 paragraphs (incl. sync)", marks);
+  percentiles("  the first after a change of the text", first_marks);
+  percentiles(
+    "eraser over marks in 2,000 paragraphs, slowest event (incl. sync)",
+    erases,
+  );
+  percentiles("  the first after a change of the text", first_erases);
+}
+
+/// An eraser on a page with 2,000 text boxes in 4 columns, half of them marked: over empty space, and over marks.
+fn bench_text_boxes() {
+  let (mut nb, mut page) = (Notebook::new("bench"), Page::new("Boxes"));
+  let id = page.id;
+  for i in 0..2000 {
+    let mut run = TextRun::plain(format!("Box {i:04} with several words"));
+    run.style.highlight = (i % 2 == 0).then_some(Color::rgb(255, 235, 0));
+    let paragraph = Paragraph {
+      runs: vec![run],
+      ..Default::default()
+    };
+    let at = Point::new(40.0 + (i % 4) as f32 * 300.0, 80.0 + (i / 4) as f32 * 40.0);
+    let items = vec![TextItem::Paragraph(paragraph)];
+    page
+      .blocks
+      .push(Block::new(at, BlockContent::Text(TextContent { items })));
+  }
+  nb.entries.push(SectionEntry::Section(Section {
+    id: SectionId::new(),
+    name: "S".into(),
+    color: None,
+    pages: vec![page],
+  }));
+  let mut store = Store::create(MemoryStorage::new(), nb.id, SectionId::new().0).expect("store");
+  store.apply(into_ops(nb), 0).expect("apply");
+  let mut ed = Editor::new(store);
+  ed.open_page(id).expect("open");
+  let mut preparer = PagePreparer::without_gpu(CanvasOptions {
+    system_fonts: false,
+    ..Default::default()
+  });
+  let page = ed.page().expect("page");
+  let prepared = preparer.prepare(&page, &ed.page_context(), &MemoryAssetStore::default());
+  ed.set_block_bounds(prepared.block_rects().clone());
+  ed.set_tool(Tool::Eraser).expect("eraser");
+  ed.prepare_hits().expect("hits");
+  // between two rows of boxes, and through every row
+  for (name, off) in [("empty space", 30.0), ("marked text", 10.0)] {
+    let (mut downs, mut moves) = (Vec::new(), Vec::new());
+    for row in 0..200 {
+      let y = 80.0 + (row * 2) as f32 * 40.0 + off;
+      let at = |k: u32| Sample::new(30.0 + k as f32 * 8.0, y, k * 4);
+      let t = Instant::now();
+      ed.text_lines_for_eraser(&[at(0)]).expect("wanted");
+      ed.pointer_down(PointerKind::Pen, at(0)).expect("down");
+      downs.push(ms(t));
+      for k in (1..=36).step_by(4) {
+        let samples: Vec<Sample> = (k..k + 4).map(at).collect();
+        let t = Instant::now();
+        for (id, band) in ed.text_lines_for_eraser(&samples).expect("wanted") {
+          ed.set_text_lines(id, prepared.text_lines(id, band).expect("lines"));
+        }
+        ed.pointer_move(&samples).expect("move");
+        moves.push(ms(t));
+      }
+      ed.pointer_up().expect("up");
+    }
+    percentiles(&format!("eraser move over {name}, 2,000 text boxes"), moves);
+    percentiles("  coming down", downs);
+  }
+  let shown = ed.page().expect("page").blocks;
+  let marked = shown.iter().filter(|b| match &b.content {
+    BlockContent::Text(t) => t.items.iter().any(|i| match i {
+      TextItem::Paragraph(p) => p.runs.iter().any(|r| r.style.highlight.is_some()),
+      _ => false,
+    }),
+    _ => false,
+  });
+  // the first column of every second row
+  assert_eq!(marked.count(), 1000 - 200, "marks erased");
 }

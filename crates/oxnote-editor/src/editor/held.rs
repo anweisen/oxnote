@@ -3,10 +3,11 @@
 
 use std::collections::HashSet;
 
-use oxnote_core::{BlockContent, BlockId, PageId, Point, StrokeId};
+use oxnote_core::{BlockContent, BlockId, InkTool, PageId, Point, StrokeId};
 use oxnote_ink::WetStroke;
 use oxnote_store::{FailedAppend, Storage, Store, StoreError};
 
+use super::highlight::Snapped;
 use super::{Editor, EditorError, FailedText, Gesture, Item, PalmStep, Touch, batch, cause, tree, wet_of};
 use crate::change::{Change, inverse};
 use crate::hold::Finished;
@@ -55,6 +56,14 @@ pub(super) struct Erased {
   pub(super) done: Vec<Change>,
   /// Refused, and all after that: they go together.
   pub(super) missed: HashSet<(BlockId, StrokeId)>,
+  /// The same of marks on typed text.
+  pub(super) missed_marks: Vec<Change>,
+}
+
+impl Erased {
+  pub(super) fn has_missed(&self) -> bool {
+    !self.missed.is_empty() || !self.missed_marks.is_empty()
+  }
 }
 
 /// A write that failed. It may be in the log all the same, and is not to be written twice.
@@ -91,9 +100,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub(super) fn lift(&mut self, work: Work, tried: Option<Tried>) -> Result<(), EditorError> {
     let touch = self.touch.take();
     let Some(page) = self.page else { return Ok(()) };
-    let told = matches!(&work, Work::Erase(e) if !e.missed.is_empty());
+    let told = matches!(&work, Work::Erase(e) if e.has_missed());
     let work = match work {
-      Work::Erase(e) if e.done.is_empty() && e.missed.is_empty() => Work::Nothing,
+      Work::Erase(e) if e.done.is_empty() && !e.has_missed() => Work::Nothing,
       Work::Drag(Point::ZERO, _) => Work::Nothing,
       work => work,
     };
@@ -360,7 +369,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       changes.splice(..0, inverse(&write.changes));
     }
     let missing = match work {
-      Work::Erase(erased) => !erased.missed.is_empty(),
+      Work::Erase(erased) => erased.has_missed(),
       Work::Drag(_, items) => *items != self.selection,
       _ => false,
     };
@@ -384,15 +393,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       Work::Lasso(path) => self.lasso(path)?,
       Work::Back(changes) => drop(self.run(changes.clone(), true)?),
       Work::Ink(stroke, _) => match landed {
+        Some(changes) if matches!(changes[..], [Change::Marks(_)]) => self.record_marks(changes, stroke)?,
         Some(changes) => self.record_stroke(changes, stroke)?,
         None => {
-          let mut marks = self.marks_for(stroke)?;
-          if !marks.is_empty() {
-            // as in the try before
-            marks.iter_mut().zip(&stroke.clean).for_each(|(m, old)| m.id = old.id);
-            stroke.clean = marks;
+          if !*waited {
+            self.look()?;
           }
-          self.add_finished(stroke)?;
+          match stroke.drawn.tool {
+            InkTool::Highlighter => self.add_highlight(stroke)?,
+            _ => self.add_finished(stroke)?,
+          }
         }
       },
       Work::Drag(by, items) => {
@@ -415,8 +425,9 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
       Work::Erase(erased) => {
         erased.done.extend(landed.into_iter().flatten());
-        if !erased.missed.is_empty() {
-          let changes = self.removals(erased.missed.iter())?;
+        if erased.has_missed() {
+          let mut changes = self.removals(erased.missed.iter())?;
+          changes.extend(erased.missed_marks.iter().cloned());
           let applied = self.run(changes, false)?;
           erased.done.extend(applied);
         }
@@ -426,16 +437,36 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(true)
   }
 
+  /// Not a part of [`Editor::work`], which every stroke of a pen goes through.
+  #[inline(never)]
+  fn add_highlight(&mut self, stroke: &mut Finished) -> Result<(), EditorError> {
+    match self.snap(stroke)? {
+      Snapped::Nothing => Ok(()),
+      Snapped::Text(marks) => self.add_marks(marks, stroke),
+      Snapped::Ink => self.add_finished(stroke),
+      Snapped::Strokes(mut marks) => {
+        // as in the try before
+        marks.iter_mut().zip(&stroke.clean).for_each(|(m, old)| m.id = old.id);
+        stroke.clean = marks;
+        self.add_finished(stroke)
+      }
+    }
+  }
+
   /// Whether nothing that `work` changes is missing without having been deleted.
   fn all_there(&mut self, work: &Work) -> bool {
     match work {
       Work::Nothing | Work::Lasso(_) | Work::Text | Work::Ink(..) => true,
       Work::Drag(_, items) => items.iter().all(|i| !self.is_away(*i)),
-      Work::Erase(erased) => erased.missed.iter().all(|(b, s)| !self.is_away(Item::Stroke(*b, *s))),
+      Work::Erase(erased) => {
+        erased.missed.iter().all(|(b, s)| !self.is_away(Item::Stroke(*b, *s)))
+          && !self.back_is_away(&erased.missed_marks)
+      }
       Work::Back(changes) => !self.back_is_away(changes),
     }
   }
 
+  /// Whether something that `changes` are about is missing without having been deleted.
   pub(super) fn back_is_away(&mut self, changes: &[Change]) -> bool {
     let mut blocks = changes.iter().filter_map(tree::block_of);
     blocks.any(|b| self.is_away(Item::Block(b)))
@@ -600,7 +631,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     for l in waiting {
       changes.extend(l.tried.iter_mut().flat_map(|t| &mut t.changes));
       match &mut l.work {
-        Work::Erase(erased) => changes.extend(&mut erased.done),
+        Work::Erase(erased) => changes.extend(erased.done.iter_mut().chain(&mut erased.missed_marks)),
         Work::Back(back) => changes.extend(back),
         Work::Drag(_, moved) => items.extend(moved),
         _ => {}

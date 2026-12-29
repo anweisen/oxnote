@@ -434,6 +434,12 @@ pub(super) fn pieces(raw: &str, tail: NodeId) -> Vec<Piece> {
   split.pieces(raw)
 }
 
+/// The parts of `raw`, one paragraph of a text, that are the characters shown of it.
+pub(super) fn shown_text(raw: &str) -> impl Iterator<Item = Range<usize>> {
+  let text = Tokens::new(raw).filter(|t| t.kind == Kind::Text);
+  text.map(|t| t.at..t.end())
+}
+
 /// The bytes before the first paragraph.
 pub(super) fn lead(raw: &str, tail: NodeId) -> usize {
   let mut split = Split::new(tail);

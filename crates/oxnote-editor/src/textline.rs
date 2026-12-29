@@ -1,8 +1,7 @@
-//! Whether a highlighter stroke marks lines of PDF text, and the clean marks that replace it (M18-2). Everything here
-//! is in points of the PDF page. When in doubt the answer is no: the stroke stays as drawn.
+//! Whether a highlighter stroke marks lines of text, those of a PDF (M18-2) or typed ones (M18-11), and the clean marks
+//! that replace it. Everything here is in page points. When in doubt the answer is no: the stroke stays as drawn.
 
-use oxnote_core::Rect;
-use oxnote_pdf::{PageLines, TextLine};
+use oxnote_core::{BlockId, Rect};
 
 /// Steepest direction, as rise over run: 12 degrees.
 const MAX_SLOPE: f32 = 0.2126;
@@ -27,17 +26,75 @@ const PADDING: f32 = 0.05;
 /// Points along the stroke that are looked at, evenly spaced.
 const SAMPLES: usize = 128;
 
-/// The marks for a stroke along `path` of `width`, top to bottom; empty if it stays as drawn.
-pub(crate) fn marks(path: &[[f32; 2]], width: f32, page: &PageLines) -> Vec<Rect> {
-  decide(path, width, page).unwrap_or_default()
+/// A line of horizontal text on the page.
+pub(crate) struct Line {
+  /// The PDF page or text box it is in.
+  pub block: BlockId,
+  /// Which of its lines.
+  pub index: usize,
+  pub baseline: f32,
+  /// Distances from the baseline, both positive.
+  pub ascent: f32,
+  pub descent: f32,
+  /// Left and right edge of every glyph but spaces, left to right.
+  pub glyphs: Vec<[f32; 2]>,
 }
 
-fn decide(path: &[[f32; 2]], width: f32, page: &PageLines) -> Option<Vec<Rect>> {
+impl Line {
+  pub fn top(&self) -> f32 {
+    self.baseline - self.ascent
+  }
+
+  pub fn bottom(&self) -> f32 {
+    self.baseline + self.descent
+  }
+
+  fn height(&self) -> f32 {
+    self.ascent + self.descent
+  }
+
+  fn span(&self) -> Option<(f32, f32)> {
+    Some((self.glyphs.first()?[0], self.glyphs.last()?[1]))
+  }
+
+  /// What of the line glyphs `first..=last` take.
+  pub fn rect(&self, first: usize, last: usize) -> Rect {
+    let (x0, x1) = (self.glyphs[first][0], self.glyphs[last][1]);
+    Rect::new(x0, self.top(), x1 - x0, self.height())
+  }
+}
+
+/// What a stroke marks: at least one line.
+pub(crate) struct Match<'a> {
+  /// It is so thin that it goes below the text, not over it.
+  pub underline: bool,
+  /// The lines, top to bottom, with the first and last glyph.
+  pub lines: Vec<(&'a Line, usize, usize)>,
+}
+
+impl Match<'_> {
+  /// The clean marks for a stroke of `width`.
+  pub fn rects(&self, width: f32) -> Vec<Rect> {
+    let rect = |(l, a, b): &(&Line, usize, usize)| {
+      let mut r = l.rect(*a, *b);
+      if self.underline {
+        (r.origin.y, r.size.height) = (l.baseline - 0.5 * width, width);
+      } else {
+        r.origin.y -= PADDING * l.height();
+        r.size.height *= 1.0 + 2.0 * PADDING;
+      }
+      r
+    };
+    self.lines.iter().map(rect).collect()
+  }
+}
+
+/// What a stroke along `path` of `width` marks in `block`, given all lines near it; `None` if it stays as drawn.
+pub(crate) fn matched<'a>(path: &[[f32; 2]], width: f32, lines: &'a [Line], block: BlockId) -> Option<Match<'a>> {
   let samples = resample(path)?;
   let y = median(samples.iter().map(|p| p[1]));
-  let line = page
-    .lines
-    .iter()
+  let own = || lines.iter().filter(|l| l.block == block);
+  let line = own()
     .filter_map(|l| Some((distance(l, y, width)?, l)))
     .filter(|(_, l)| on_line(&samples, y, width, l))
     .min_by(|a, b| a.0.total_cmp(&b.0))?
@@ -49,56 +106,56 @@ fn decide(path: &[[f32; 2]], width: f32, page: &PageLines) -> Option<Vec<Rect>> 
   let (left, right) = covered(line, x0, x1)?;
   let glyphs = line.glyphs.get(left..=right)?;
   let glyph = glyphs.iter().map(|g| g[1] - g[0]).sum::<f32>() / glyphs.len() as f32;
-  if x1 - x0 < glyph || backtrack(path) > glyph || over_other_text(&samples, width, line, page) {
+  if x1 - x0 < glyph || backtrack(path) > glyph || over_other_text(&samples, width, line, lines) {
     return None;
   }
   let thickness = width / line.height();
-  let ends = |l: &TextLine| {
-    let (a, b) = covered(l, x0, x1)?;
-    Some((l.glyphs.get(a)?[0], l.glyphs.get(b)?[1]))
-  };
-  if thickness < UNDERLINE {
-    let (a, b) = ends(line)?;
-    return Some(vec![Rect::new(a, line.baseline - 0.5 * width, b - a, width)]);
-  }
-  let mark = |l: &TextLine| {
-    let (a, b) = ends(l)?;
-    let h = l.height();
-    Some(Rect::new(a, l.top() - PADDING * h, b - a, (1.0 + 2.0 * PADDING) * h))
-  };
+  let underline = thickness < UNDERLINE;
   if thickness <= SEVERAL {
-    return Some(vec![mark(line)?]);
+    return Some(Match {
+      underline,
+      lines: vec![(line, left, right)],
+    });
   }
   let (from, to) = line.span()?;
-  let covers = |l: &&TextLine| {
+  let covers = |l: &&Line| {
     // the same column
     overlap(l, y, width) > 0.5 * l.height() && l.span().is_some_and(|(a, b)| a < to && b > from)
   };
-  Some(page.lines.iter().filter(covers).filter_map(mark).collect())
+  let mark = |l: &'a Line| covered(l, x0, x1).map(|(a, b)| (l, a, b));
+  let lines: Vec<_> = own().filter(covers).filter_map(mark).collect();
+  (!lines.is_empty()).then_some(Match { underline, lines })
 }
 
 /// How much of the height of `l` a stroke at height `y` covers.
-fn overlap(l: &TextLine, y: f32, width: f32) -> f32 {
+fn overlap(l: &Line, y: f32, width: f32) -> f32 {
   l.bottom().min(y + 0.5 * width) - l.top().max(y - 0.5 * width)
 }
 
-/// Whether the ink also covers text left or right of `line`, which no mark would cover then: another column or cell.
-fn over_other_text(samples: &[[f32; 2]], width: f32, line: &TextLine, page: &PageLines) -> bool {
+/// Whether the ink also covers text left or right of `line`, which no mark would cover then: another column, box or
+/// page. What lies behind `line` does not count.
+fn over_other_text(samples: &[[f32; 2]], width: f32, line: &Line, lines: &[Line]) -> bool {
   let Some((from, to)) = line.span() else { return false };
-  let covers = |l: &TextLine, y: f32| overlap(l, y, width) > SLACK * l.height() || distance(l, y, width).is_some();
-  page.lines.iter().any(|l| {
-    if l.span().is_none_or(|(a, b)| a < to && b > from) {
+  let covers = |l: &Line, y: f32| overlap(l, y, width) > SLACK * l.height() || distance(l, y, width).is_some();
+  lines.iter().any(|l| {
+    if l.block == line.block && l.span().is_none_or(|(a, b)| a < to && b > from) {
       return false;
     }
     let on = samples.iter().filter(|p| covers(l, p[1])).map(|p| p[0]);
     let (x0, x1) = on.fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
-    covered(l, x0, x1).is_some_and(|(a, b)| b - a >= MAX_OVERRUN || b - a + 1 == l.glyphs.len())
+    let Some((a, b)) = covered(l, x0, x1) else { return false };
+    let beside = l.glyphs[a..=b]
+      .iter()
+      .map(|g| 0.5 * (g[0] + g[1]))
+      .filter(|x| *x < from || *x > to);
+    let beside = beside.count();
+    beside > MAX_OVERRUN || beside > 0 && beside == l.glyphs.len()
   })
 }
 
 /// How far a stroke at height `y` is from the line it would mark, `None` if it is not on it: the pen has to be on the
 /// line, or a stroke over several lines has to cover more than half of it.
-fn distance(l: &TextLine, y: f32, width: f32) -> Option<f32> {
+fn distance(l: &Line, y: f32, width: f32) -> Option<f32> {
   let h = l.height();
   if width > SEVERAL * h {
     return (overlap(l, y, width) > 0.5 * h).then(|| (y - 0.5 * (l.top() + l.bottom())).abs());
@@ -113,7 +170,7 @@ fn distance(l: &TextLine, y: f32, width: f32) -> Option<f32> {
 
 /// Whether enough of the stroke, at the median height `y`, runs along `l`. A stroke over several lines only has to
 /// keep its height.
-fn on_line(samples: &[[f32; 2]], y: f32, width: f32, l: &TextLine) -> bool {
+fn on_line(samples: &[[f32; 2]], y: f32, width: f32, l: &Line) -> bool {
   let Some((x0, x1)) = l.span() else { return false };
   let glyph = (x1 - x0) / l.glyphs.len() as f32;
   let several = width > SEVERAL * l.height();
@@ -152,10 +209,11 @@ fn straight(samples: &[[f32; 2]], length: f32, height: f32) -> bool {
 }
 
 /// First and last glyph of `l` whose middle lies between `x0` and `x1`.
-fn covered(l: &TextLine, x0: f32, x1: f32) -> Option<(usize, usize)> {
+fn covered(l: &Line, x0: f32, x1: f32) -> Option<(usize, usize)> {
+  let glyphs = &l.glyphs;
   let middle = |g: &[f32; 2]| 0.5 * (g[0] + g[1]);
-  let first = l.glyphs.partition_point(|g| middle(g) < x0);
-  let end = l.glyphs.partition_point(|g| middle(g) <= x1);
+  let first = glyphs.partition_point(|g| middle(g) < x0);
+  let end = glyphs.partition_point(|g| middle(g) <= x1);
   (first < end).then(|| (first, end - 1))
 }
 

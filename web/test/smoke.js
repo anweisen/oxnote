@@ -1646,6 +1646,96 @@ server.listen(0, async () => {
       await text.close();
     }
 
+    // a highlighter along typed text becomes the text's own highlight style (no ink), undo #1 brings back the drawn
+    // stroke, redo restores the text highlight, and the eraser removes it (M18-11)
+    {
+      const mark = await start(browser, errors);
+      await pickFolder(mark, notebook);
+      await mark.click("#t-text");
+      const v = await viewState(mark);
+      const box = await mark.locator("#canvas").boundingBox();
+      const css = (x, y) => [box.x + ((x - v.x) * v.zoom * 4) / 3, box.y + ((y - v.y) * v.zoom * 4) / 3];
+      // a box of its own: the one on the left has tables, where a mark stays ink
+      const [tx, ty] = [530, 420];
+      await mark.mouse.click(...css(tx, ty));
+      await mark.keyboard.type("Hello marked world");
+      await mark.click("#t-marker");
+      await mark.waitForTimeout(150);
+      const y = ty + 7;
+      const strip = async () => {
+        const [[x0, y0], [x1, y1]] = [css(tx + 2, ty + 1), css(tx + 92, ty + 12)];
+        const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+        const shot = (await mark.screenshot({ clip, style: PAGE_ONLY })).toString("base64");
+        return mark.evaluate(async (png) => {
+          const img = new Image();
+          img.src = `data:image/png;base64,${png}`;
+          await img.decode();
+          const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+          c.drawImage(img, 0, 0);
+          const d = c.getImageData(0, 0, img.width, img.height).data;
+          let [yellow, dark] = [0, 255];
+          for (let i = 0; i < d.length; i += 4) {
+            yellow += d[i] > 230 && d[i + 1] > 210 && d[i + 2] < 200;
+            dark = Math.min(dark, Math.max(d[i], d[i + 1], d[i + 2]));
+          }
+          return { yellow: yellow / (d.length / 4), dark };
+        }, shot);
+      };
+      const plain = await strip();
+      await mark.mouse.move(...css(tx + 2, y));
+      await mark.mouse.down();
+      for (let i = 1; i <= 20; i++) await mark.mouse.move(...css(tx + 2 + i * 4.5, y));
+      await mark.mouse.up();
+      await mark.waitForTimeout(200);
+      const marked = await strip();
+      check(
+        plain.yellow === 0 && marked.yellow > 0.3 && marked.dark <= plain.dark + 10,
+        `typed text highlight shows at once and keeps text black ` +
+          `(${pct(marked.yellow)} % yellow, darkest ${plain.dark} -> ${marked.dark})`,
+      );
+      // log has no add_strokes op: only the text highlight style was written
+      const logOps = async () => {
+        const out = [];
+        for (const text of Object.values(await saveAndRead(mark))) {
+          for (const line of text.split("\n").filter(Boolean)) {
+            const env = JSON.parse(line);
+            for (const entry of [env, ...(env.more ?? [])]) if (entry.op) out.push(entry.op);
+          }
+        }
+        return out;
+      };
+      const afterMark = await logOps();
+      check(
+        !afterMark.some((op) => op.type === "add_strokes"),
+        "marking typed text writes no ink strokes to the log",
+      );
+      // undo #1 gives back the raw drawn ink stroke; redo restores the text highlight
+      await mark.keyboard.press("Control+z");
+      await mark.waitForTimeout(200);
+      const afterUndo = await logOps();
+      check(
+        afterUndo.some((op) => op.type === "add_strokes"),
+        "first undo of a typed text mark restores the drawn highlighter stroke",
+      );
+      await mark.keyboard.press("Control+y");
+      await mark.waitForTimeout(200);
+      const redone = await strip();
+      check(redone.yellow > 0.3, `redo restores typed text highlight (${pct(redone.yellow)} % yellow)`);
+      // eraser removes the text highlight where it passes
+      await mark.click("#t-eraser");
+      await mark.mouse.move(...css(tx + 2, y));
+      await mark.mouse.down();
+      for (let i = 1; i <= 20; i++) await mark.mouse.move(...css(tx + 2 + i * 4.5, y));
+      await mark.mouse.up();
+      await mark.waitForTimeout(200);
+      const erased = await strip();
+      check(
+        erased.yellow < 0.02,
+        `eraser removes typed text highlight (${pct(erased.yellow)} % yellow left)`,
+      );
+      await mark.close();
+    }
+
     // colour, width and pressure response of the writing tools: broken settings are the defaults, what is chosen draws,
     // is there after a reload, and the saved ink looks the same then
     const inkPage = await start(browser, errors);

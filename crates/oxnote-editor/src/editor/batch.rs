@@ -10,13 +10,16 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
-use oxnote_core::{Anchor, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId};
+use oxnote_core::{
+  Anchor, Block, BlockContent, BlockId, DocumentId, InkContent, PageId, PdfDocument, Point, Stroke, StrokeId,
+};
 use oxnote_ink::{FastMap, FastSet};
 use oxnote_store::state::apply_stroke_ops;
-use oxnote_store::{BlockState, FailedAppend, MovedStrokes, Op, Storage, Store};
+use oxnote_store::{BlockState, FailedAppend, MovedStrokes, Op, Storage, Store, key_between};
 
 use super::{Editor, EditorError, FailedText, Gesture, Item, Source};
-use crate::change::{Change, Placed, Spot, TextEdit, compact, into_inverse_group};
+use crate::change::{Change, Placed, Spot, TextEdit, TextSwap, compact, into_inverse_group};
+use crate::marks::Marks;
 
 /// Outcome of a multi-step undo/redo batch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,6 +173,8 @@ struct BlockVirtual {
   gone: Option<Box<Gone>>,
   /// True if `CreateBlock`, `UpdateBlock`, or `DeleteBlock` was staged for this block.
   touched: bool,
+  /// Nothing but highlights of its text changed.
+  only_marks: bool,
   /// True if the strokes to look up are those of `cur`, not the ones in the store: its content was created or
   /// replaced as a whole, or holds what earlier stroke operations did.
   content_replaced: bool,
@@ -489,6 +494,7 @@ impl Batch {
         order: None,
         gone: None,
         touched: false,
+        only_marks: false,
         content_replaced: false,
         strokes_from: 0,
         op_idx: None,
@@ -514,9 +520,14 @@ impl Batch {
     self.replaced_pos.remove(&id);
     let from = self.pending_ops.len();
     if let Some(entry) = self.blocks.get_mut(&id) {
-      entry.touched = true;
+      (entry.touched, entry.only_marks) = (true, false);
       entry.strokes_from = from;
     }
+  }
+
+  /// Whether more than highlights of `id` changes.
+  fn has_new_text(&self, id: BlockId) -> bool {
+    self.blocks.get(&id).is_some_and(|e| e.touched && !e.only_marks)
   }
 
   /// Text blocks that are there and changed.
@@ -682,6 +693,8 @@ fn estimate_inverse_change_us(c: &Change, cap_us: u64) -> u64 {
     Change::Document { from: Some(_), .. } => 40,
     Change::Document { from: None, .. } => 0,
     Change::Swap(v) => estimate_inverse_group_us(v, cap_us),
+    Change::Marks(marks) => text_cost_us(marks.items),
+    Change::TextSwap(swap) => text_cost_us(swap.marks.items) + stroke_payload_us(&swap.stroke) + 15,
   }
 }
 
@@ -898,6 +911,19 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         }
       }
 
+      let next = match undo {
+        true => self.undo.last(),
+        false => self.redo.last(),
+      };
+      // marks find their characters in the stored text
+      if next
+        .into_iter()
+        .flatten()
+        .filter_map(Change::marks)
+        .any(|m| batch.has_new_text(m.id))
+      {
+        break;
+      }
       let Some(group) = (match undo {
         true => self.undo.pop(),
         false => self.redo.pop(),
@@ -1043,6 +1069,16 @@ impl<S: Storage, C: Storage> Editor<S, C> {
             applied.push(Change::Swap(done));
           }
         }
+        Change::Marks(marks) => {
+          let id = marks.id;
+          let mut group = vec![marks];
+          while let Some(Change::Marks(next)) = iter.next_if(|c| matches!(c, Change::Marks(m) if m.id == id)) {
+            group.push(next);
+          }
+          let done = self.stage_marks(batch, &group, check, false)?;
+          applied.extend(done.into_iter().map(Change::Marks));
+        }
+        Change::TextSwap(swap) => self.stage_text_swap(batch, *swap, check, applied)?,
         Change::Stroke { block, .. } => {
           let mut group = vec![c];
           let same = |c: &Change| matches!(c, Change::Stroke { block: b, .. } if *b == block);
@@ -1052,6 +1088,118 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     Ok(())
+  }
+
+  /// Does all of `group`, highlights in one text, to what is there now, however long ago they were worked out. A text
+  /// that does not merge per character stays as it is: it would be replaced as a whole, with what others typed. `whole`:
+  /// nothing is done unless all can be.
+  fn stage_marks(
+    &mut self,
+    batch: &mut Batch,
+    group: &[Marks],
+    check: bool,
+    whole: bool,
+  ) -> Result<Vec<Marks>, EditorError> {
+    let Some(Marks { id, page, .. }) = group.first() else {
+      return Ok(Vec::new());
+    };
+    self.load_block(*id)?;
+    let Some((cur, _)) = self.placed_in(batch, *id) else {
+      return Ok(Vec::new());
+    };
+    let mut next = Placed::clone(&cur);
+    let names = self.text_names(*id)?;
+    let (Some(names), BlockContent::Text(text)) = (names, &mut next.block.content) else {
+      return Ok(Vec::new());
+    };
+    // the names are those of the stored text
+    if batch.has_new_text(*id) {
+      return Ok(Vec::new());
+    }
+    let mut done = Vec::with_capacity(group.len());
+    for marks in group {
+      let (some, all) = marks.apply(text, &names, check);
+      if whole && !all {
+        return Ok(Vec::new());
+      }
+      done.extend(some);
+    }
+    if !done.is_empty() {
+      let only = batch.blocks.get(id).is_none_or(|e| e.only_marks);
+      let (cur, next) = (Some(cur), Some(Arc::new(next)));
+      self.stage_block(batch, *id, *page, cur, next, false, &mut Vec::new())?;
+      if let Some(entry) = batch.blocks.get_mut(id) {
+        entry.only_marks = only;
+      }
+    }
+    Ok(done)
+  }
+
+  /// Both or nothing: the marks and the ink they replace are never there together.
+  fn stage_text_swap(
+    &mut self,
+    batch: &mut Batch,
+    swap: TextSwap,
+    check: bool,
+    applied: &mut Vec<Change>,
+  ) -> Result<(), EditorError> {
+    let page = swap.marks.page;
+    self.load_block(swap.ink_block)?;
+    self.ensure_stroke_index(swap.ink_block);
+    batch.index_replaced(swap.ink_block);
+    let there = self.virtual_stroke(batch, swap.ink_block, swap.stroke.id);
+    if there != swap.to_text.then_some(&swap.stroke) {
+      return Ok(());
+    }
+    let Some(marks) = self
+      .stage_marks(batch, std::slice::from_ref(&swap.marks), check, true)?
+      .pop()
+    else {
+      return Ok(());
+    };
+    if !swap.to_text && self.placed_in(batch, swap.ink_block).is_none() {
+      let mut block = Block::new(Point::ZERO, BlockContent::Ink(InkContent::default()));
+      block.id = swap.ink_block;
+      let layer = Placed {
+        pos: self.key_on_top_of(page)?,
+        block,
+      };
+      self.stage_block(
+        batch,
+        swap.ink_block,
+        page,
+        None,
+        Some(Arc::new(layer)),
+        check,
+        &mut Vec::new(),
+      )?;
+      self.ink_layers.entry(page).or_insert(swap.ink_block);
+    }
+    let (from, to) = match swap.to_text {
+      true => (Some(swap.stroke.clone()), None),
+      false => (None, Some(swap.stroke.clone())),
+    };
+    let stroke = Change::Stroke {
+      block: swap.ink_block,
+      id: swap.stroke.id,
+      from,
+      to,
+      anchor: swap.anchor,
+    };
+    self.stage_strokes(batch, swap.ink_block, vec![stroke], false, &mut Vec::new())?;
+    applied.push(Change::TextSwap(Box::new(TextSwap { marks, ..swap })));
+    Ok(())
+  }
+
+  fn key_on_top_of(&mut self, page: PageId) -> Result<String, EditorError> {
+    if self.page == Some(page) {
+      return self.key_on_top();
+    }
+    self.load_page(page)?;
+    let last = self
+      .loaded_page(page)
+      .and_then(|p| p.order().last().map(|(pos, _)| (*pos).to_string()));
+    Ok(key_between(last.as_deref(), None)?)
   }
 
   fn stage_document(
@@ -1756,7 +1904,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
     // If writing read remote news that deleted a block we just edited, drop that block change from `applied`.
     applied.retain(|c| match c {
-      Change::Block { id, to: Some(_), .. } => self.any_block(*id).is_some(),
+      Change::Block { id, to: Some(_), .. } | Change::Marks(Marks { id, .. }) => self.any_block(*id).is_some(),
       _ => true,
     });
     self.sync_text_block_changes(&batch.text_blocks(), std::slice::from_mut(applied));
@@ -1889,8 +2037,13 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if !entry.touched || entry.base == entry.cur {
         continue;
       }
-      self.bounds.remove(&id);
+      if entry.only_marks {
+        self.typed.highlighted(id);
+      } else {
+        self.bounds.remove(&id);
+      }
       match &entry.cur {
+        _ if entry.only_marks => {}
         Some(p) if entry.base.is_none() && matches!(p.block.content, BlockContent::Ink(_)) => new_ink.push(id),
         _ => drop_cache = true,
       }
@@ -2066,17 +2219,21 @@ fn text_block_of(c: &Change) -> Option<BlockId> {
 
 fn update_last_block_to(changes: &mut [Change], id: BlockId, stored: &BlockState) -> bool {
   for c in changes.iter_mut().rev() {
-    if let Change::Block { id: bid, to, .. } = c
-      && *bid == id
-      && let Some(to) = to
-    {
-      if to.pos != stored.pos || to.block != stored.block {
-        *to = Arc::new(Placed {
-          pos: stored.pos.clone(),
-          block: stored.block.clone(),
-        });
+    match c {
+      Change::Block {
+        id: bid, to: Some(to), ..
+      } if *bid == id => {
+        if to.pos != stored.pos || to.block != stored.block {
+          *to = Arc::new(Placed {
+            pos: stored.pos.clone(),
+            block: stored.block.clone(),
+          });
+        }
+        return true;
       }
-      return true;
+      // what is there now is from this one, which needs not be told
+      c if c.marks().is_some_and(|m| m.id == id) => return true,
+      _ => {}
     }
   }
   false

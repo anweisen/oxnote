@@ -18,9 +18,10 @@ use oxnote_store::{
 };
 
 use crate::TEXT_COMMIT_MS;
-use crate::change::{Change, Placed, compact, inverse};
+use crate::change::{Change, Placed, TextSwap, compact, inverse};
 use crate::geom;
 use crate::hold::{Finished, InkGesture};
+use crate::marks::Marks;
 use crate::textbox::{Motion, TextBox, TextCaret, TextPos};
 use held::{Erased, Lifted, Tried, Work};
 
@@ -35,6 +36,7 @@ mod raise;
 mod shown;
 mod tree;
 pub use batch::UndoBatch;
+pub use highlight::TextLinesRequest;
 pub use pdf::{PDF_PAGE_GAP, PdfInsert, PdfInserted, PdfReplacePlan};
 pub use shown::{Context, ShownBlock};
 pub use tree::{TreeEdit, TreeFacts};
@@ -240,6 +242,8 @@ struct PageCache {
   printouts: HashMap<PdfPageRef, BlockId>,
   /// Where in `order` the blocks that are not ink are.
   solid: Vec<usize>,
+  /// Where in `order` the text blocks are.
+  texts: Vec<usize>,
   /// Where in `order` the blocks with an anchor are.
   anchored: Vec<usize>,
 }
@@ -307,6 +311,8 @@ pub struct Editor<S: Storage, C: Storage = MemoryStorage> {
   bounds: HashMap<BlockId, Rect>,
   /// Text lines of PDF pages, for the highlighter.
   lines: highlight::LineCache,
+  /// The typed text of the open page, for the highlighter and the eraser.
+  typed: highlight::TypedText,
   /// [`Editor::selection_bounds`] until the selection or what it covers changes.
   selection_rect: Option<Option<Rect>>,
   /// Times the selection bounds were computed.
@@ -370,6 +376,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       delta_removed: HashSet::new(),
       bounds: HashMap::new(),
       lines: Default::default(),
+      typed: Default::default(),
       selection_rect: None,
       #[cfg(test)]
       bounds_computed: 0,
@@ -630,6 +637,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.page = page;
     self.forget_palm();
     self.selection.clear();
+    self.typed.clear();
     self.invalidate(true);
     self.delta = PageDelta {
       reload: true,
@@ -817,6 +825,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   /// Laid-out page rectangles of blocks (the canvas knows text heights); used for clicks and the lasso. Blocks
   /// without an entry use an estimate.
   pub fn set_block_bounds(&mut self, bounds: HashMap<BlockId, Rect>) {
+    self.typed.all_moved(&bounds);
     self.bounds = bounds;
     self.selection_rect = None;
   }
@@ -1032,6 +1041,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   fn invalidate(&mut self, hits: bool) {
     self.cache = None;
+    self.typed.changed();
     self.selection_rect = None;
     if hits {
       self.hits = None;
@@ -1050,11 +1060,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         .collect();
       let blocks: Vec<&Block> = order.iter().filter_map(|b| self.loaded(*b)).map(|b| &b.block).collect();
       let (origins, printouts) = geom::origins(&blocks);
-      let (mut hiding, mut solid, mut anchored) = (Vec::new(), Vec::new(), Vec::new());
+      let (mut hiding, mut solid, mut texts, mut anchored) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
       for (i, b) in blocks.iter().enumerate() {
         if !matches!(b.content, BlockContent::Ink(_)) {
           solid.push(i);
           hiding.extend(geom::hides_ink(&b.content).then_some(i));
+          if matches!(b.content, BlockContent::Text(_)) {
+            texts.push(i);
+          }
         }
         anchored.extend(b.anchor.is_some().then_some(i));
       }
@@ -1063,6 +1076,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         origins,
         hiding,
         solid,
+        texts,
         printouts,
         anchored,
       });
@@ -1078,8 +1092,22 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       let old = self.cache.take().expect("grown");
       let new = self.cache().expect("open page");
       assert_eq!(
-        (&old.order, &old.origins, &old.hiding, &old.solid, &old.anchored),
-        (&new.order, &new.origins, &new.hiding, &new.solid, &new.anchored)
+        (
+          &old.order,
+          &old.origins,
+          &old.hiding,
+          &old.solid,
+          &old.texts,
+          &old.anchored
+        ),
+        (
+          &new.order,
+          &new.origins,
+          &new.hiding,
+          &new.solid,
+          &new.texts,
+          &new.anchored
+        )
       );
     }
     grown
@@ -1429,7 +1457,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           erased: Erased::default(),
           tried: None,
         });
-        self.reach_hits(&[p, p], self.eraser_radius)?;
         self.erase(&[p, p])?;
       }
       Tool::Lasso => {
@@ -1466,18 +1493,10 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let path: Vec<Point> = std::iter::once(*last)
           .chain(samples.map(|s| Point::new(s.x, s.y)))
           .collect();
-        self.reach_hits(&path, self.eraser_radius)?;
-        let mut result = Ok(());
-        for i in 1..path.len() {
-          // it ends if the page is gone
-          let Some(Gesture::Erase { last, .. }) = &mut self.gesture else {
-            break;
-          };
-          *last = path[i];
-          // one that is refused does not end it: the first error tells
-          result = result.and(self.erase(&path[i - 1..]));
+        if let Some(end) = path.last() {
+          *last = *end;
         }
-        return result;
+        return self.erase(&path);
       }
       Some(Gesture::Lasso(path)) => path.extend(samples.iter().filter(|s| !s.predicted).map(|s| Point::new(s.x, s.y))),
       Some(Gesture::Drag { start, offset, .. }) => {
@@ -1542,23 +1561,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       ink.heard(t_ms);
     }
     self.pointer_up()
-  }
-
-  /// The strokes on PDF text that a highlighter stroke becomes, none if it stays as drawn.
-  fn marks_for(&mut self, finished: &Finished) -> Result<Vec<Stroke>, EditorError> {
-    // judged by the drawn ink, also when it was held and is a straight line by now
-    let Some(first) = finished.drawn.points.first() else {
-      return Ok(Vec::new());
-    };
-    let first = Point::new(first.x, first.y);
-    if finished.drawn.tool != InkTool::Highlighter {
-      return Ok(Vec::new());
-    }
-    match self.pdf_page_at(first)? {
-      // on a picture that lies on the page, its text is not what is marked
-      Some((block, page)) if !self.picture_above(block, first)? => self.text_marks(block, page, finished),
-      _ => Ok(Vec::new()),
-    }
   }
 
   /// Ends an active selection drag without changing the store or other gestures.
@@ -1664,6 +1666,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
   /// Stores a finished stroke (page coordinates) in the page's ink layer, creating the layer on first use.
   pub fn add_stroke(&mut self, stroke: Stroke) -> Result<(), EditorError> {
+    self.look()?;
     self.add_finished(&Finished {
       drawn: stroke,
       clean: Vec::new(),
@@ -1680,14 +1683,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
   pub fn has_pending_input(&self) -> bool {
     let running = match &self.gesture {
       Some(Gesture::Ink(_) | Gesture::Drag { .. }) => true,
-      Some(Gesture::Erase { erased, .. }) => !erased.missed.is_empty(),
+      Some(Gesture::Erase { erased, .. }) => erased.has_missed(),
       Some(Gesture::Lasso(_)) | None => false,
     };
     running || self.needs_tick() || self.has_waiting()
   }
 
+  /// Not without a look before ([`Editor::run_looked`]).
   fn add_finished(&mut self, stroke: &Finished) -> Result<(), EditorError> {
-    self.look()?;
     let page = self.page.ok_or(EditorError::NoPage)?;
     // a shape goes where the pen came down, like the ink it replaces
     if let Some(first) = stroke.drawn.points.first()
@@ -1819,30 +1822,87 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     Ok(())
   }
 
-  /// Erases along the first segment of `path`; the strokes along all of it are within reach.
-  fn erase(&mut self, path: &[Point]) -> Result<(), EditorError> {
-    if self.hits.is_none() {
-      // the segment before took in changes of other devices
-      self.reach_hits(path, self.eraser_radius)?;
+  /// Marks typed text instead of storing `stroke`, right after a look.
+  fn add_marks(&mut self, marks: Marks, stroke: &Finished) -> Result<(), EditorError> {
+    let applied = self.run_looked(vec![Change::Marks(marks)], false, self.reads)?;
+    match applied.is_empty() {
+      // another device was faster and the text is gone
+      true => self.add_finished(stroke),
+      false => self.record_marks(applied, stroke),
     }
-    let hits = self.strokes_at(path[0], path[1], self.eraser_radius);
-    if hits.is_empty() {
+  }
+
+  /// Two undo steps: the first gives the ink back as it was drawn, the next one takes that away.
+  fn record_marks(&mut self, applied: Vec<Change>, stroke: &Finished) -> Result<(), EditorError> {
+    let Some(page) = self.page else { return Ok(()) };
+    let mut layer = self.ink_layers.get(&page).copied().filter(
+      |b| matches!(self.loaded(*b), Some(s) if s.page == page && matches!(s.block.content, BlockContent::Ink(_))),
+    );
+    if let Some(id) = layer
+      && self.hidden_in(id, stroke)?
+    {
+      layer = None;
+    }
+    let (ink_block, anchor, origin) = match layer {
+      Some(id) => (id, self.last_stroke(id), self.origin(id)?),
+      None => (self.layer_for(stroke).id, None, Point::ZERO),
+    };
+    let drawn = local(stroke.drawn.clone(), origin);
+    for change in applied {
+      let Change::Marks(marks) = change else { continue };
+      self.record(vec![Change::Stroke {
+        block: ink_block,
+        id: drawn.id,
+        from: None,
+        to: Some(drawn.clone()),
+        anchor,
+      }]);
+      self.record(vec![Change::TextSwap(Box::new(TextSwap {
+        marks,
+        ink_block,
+        stroke: drawn.clone(),
+        anchor,
+        to_text: true,
+      }))]);
+    }
+    Ok(())
+  }
+
+  /// Erases the strokes and the marks on typed text along `path`, in one edit.
+  fn erase(&mut self, path: &[Point]) -> Result<(), EditorError> {
+    self.reach_hits(path, self.eraser_radius)?;
+    let mut hits = Vec::new();
+    for s in path.windows(2) {
+      hits.extend(self.strokes_at(s[0], s[1], self.eraser_radius));
+    }
+    let marks = self.marks_touched(path)?;
+    if hits.is_empty() && marks.is_empty() {
       return Ok(());
     }
+    self.erase_now(hits, marks.into_iter().map(Change::Marks).collect())
+  }
+
+  /// What is refused waits for the lift, and all after it.
+  fn erase_now(&mut self, hits: Vec<(BlockId, StrokeId)>, marks: Vec<Change>) -> Result<(), EditorError> {
     if let Some(Gesture::Erase { erased, .. }) = &mut self.gesture
-      && !erased.missed.is_empty()
+      && erased.has_missed()
     {
       erased.missed.extend(hits);
+      erased.missed_marks.extend(marks);
       return Ok(());
     }
     self.failed_edit = None;
-    let applied = self.removals(&hits).and_then(|changes| self.run(changes, false));
+    let applied = self.removals(&hits).and_then(|mut changes| {
+      changes.extend(marks.iter().cloned());
+      self.run(changes, false)
+    });
     let waits = applied.as_ref().is_err_and(|e| self.can_wait(e));
     if let Some(Gesture::Erase { erased, tried, .. }) = &mut self.gesture {
       match &applied {
         Ok(_) => {}
         Err(_) if waits => {
           erased.missed.extend(hits);
+          erased.missed_marks.extend(marks);
           *tried = self.failed_edit.take();
           self.told = applied.as_ref().err().map(cause);
         }

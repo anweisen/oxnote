@@ -7,6 +7,8 @@ use oxnote_core::{
   Anchor, Block, BlockContent, BlockId, DocumentId, PageId, PdfDocument, Point, Stroke, StrokeId, TextItem,
 };
 
+use crate::marks::Marks;
+
 /// A block with its order key, as the store keeps it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placed {
@@ -49,12 +51,27 @@ pub enum Change {
   /// The stroke as drawn and the strokes in its place, all in one ink block: never both
   /// (see `Editor::swap_in_batch`).
   Swap(Vec<Change>),
+  /// Highlights put on or taken from typed text.
+  Marks(Marks),
+  /// A highlighter stroke and the marks on typed text in its place: never both.
+  TextSwap(Box<TextSwap>),
   /// A PDF document; documents cannot be deleted, so `to: None` (undo of an insert) leaves it in place.
   Document {
     id: DocumentId,
     from: Option<PdfDocument>,
     to: Option<PdfDocument>,
   },
+}
+
+/// Does `marks` and takes `stroke` out of `ink_block`, or the inverse, which makes that block if there is none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextSwap {
+  pub marks: Marks,
+  pub ink_block: BlockId,
+  pub stroke: Stroke,
+  /// See [`Change::Stroke`].
+  pub anchor: Option<StrokeId>,
+  pub to_text: bool,
 }
 
 /// Where an ink block goes.
@@ -235,7 +252,22 @@ impl Change {
       },
       Change::Move { from, to } => Change::Move { from: to, to: from },
       Change::Swap(changes) => Change::Swap(into_inverse_group(changes)),
+      Change::Marks(marks) => Change::Marks(marks.into_inverse()),
+      Change::TextSwap(swap) => Change::TextSwap(Box::new(TextSwap {
+        marks: swap.marks.into_inverse(),
+        to_text: !swap.to_text,
+        ..*swap
+      })),
       Change::Document { id, from, to } => Change::Document { id, from: to, to: from },
+    }
+  }
+
+  /// The marks on typed text in it.
+  pub fn marks(&self) -> Option<&Marks> {
+    match self {
+      Change::Marks(marks) => Some(marks),
+      Change::TextSwap(swap) => Some(&swap.marks),
+      _ => None,
     }
   }
 
@@ -268,6 +300,7 @@ impl Change {
         }
       }
       Change::Text(edit) => fix(&mut edit.id),
+      Change::Marks(marks) => fix(&mut marks.id),
       Change::Place(place) => {
         fix(&mut place.id);
         for p in [&mut place.from, &mut place.to] {
@@ -282,6 +315,10 @@ impl Change {
         fix(&mut to.block);
       }
       Change::Swap(changes) => changes.iter_mut().for_each(|c| c.remap(map)),
+      Change::TextSwap(swap) => {
+        fix(&mut swap.marks.id);
+        fix(&mut swap.ink_block);
+      }
       Change::Document { .. } => {}
     }
   }

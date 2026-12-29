@@ -47,3 +47,50 @@ described in its item. No new dependencies, no new op and no change to the folde
   error or a lost device.
 - A pointer that rests costs no frames. A hover move redraws the overlay, not the page: tiles and ink are reused.
 - The side button and the pen's eraser end show the eraser while hovering, where the system reports them.
+
+## Highlighter on typed text (M18-11)
+
+- **When a stroke snaps:** the rules of M18-2, from the same code for PDF and typed text (`textline.rs`): within 12
+  degrees, 60 % of it on the line, no way back, at least a glyph long, not over text beside the line. Up to 1.5 line
+  heights it marks one line, above that all lines it covers in the column.
+- **What it marks:** exactly the glyphs under it, in as many ranges as that takes in text of both directions, and the
+  spaces between them. Words are not completed: that is for M18-10, for both kinds of text.
+- **What stays ink:** a stroke thinner than a third of the line (a text highlight is always as high as its line), one
+  over a second text box or a PDF page beside the text, one that reaches text under a picture or PDF page, and one over a
+  box that does not merge per character (tables, pictures, files, drawings). Such a box is replaced as a whole with every
+  change: a mark would take back what another device typed in it (M18-12).
+- **Real lines:** the canvas gives the lines as laid out, in block points, of a long text only those near the stroke.
+  With them comes a number for all that places glyphs (`text_layout`: text, paragraph fields, styles, width; not colours
+  or highlights) and where the block was. The editor compares both with the block as it is, once after each change, and
+  checks that the lines only name characters that are there. Other lines are dropped and the stroke stays ink.
+- **Colour:** highlighter ink is drawn at 45 % opacity, so the text gets the pen colour with 45 % of its alpha
+  (`highlighter_text_color`): both look the same on white, coloured and ruled paper. HTML export writes `rgba()`.
+- **Second pass:** the same colour again changes nothing and leaves no undo step; taking marks away is the eraser's job.
+  Another colour replaces the highlight on what the stroke covers. No other style changes.
+- **How a mark is stored:** only as the highlight of the text, a `text_update` that merges with typing and styles of
+  other devices. In memory it is a list of characters and their colours before and after (`Marks`). **A character is named
+  by who wrote it and its number, as Yrs does** (`TextNames`), not by its place. The new text is worked out when the change
+  is staged, after the logs were read, from the text that is there then. That holds for the lift, the eraser, what waited
+  for a pause, undo and redo. Characters that are gone are left out, and new ones between them are not touched. Undo of
+  a deletion writes the characters again, as others, and so does a text replaced as a whole: they are found by their
+  place if the paragraph has exactly the text and highlights that the step left, else the marks stay as they are.
+- **Undo:** the first step gives back the ink as drawn, the second takes it away. Mark and ink are swapped both or not at
+  all, so they are never there together. Each character gets the colour back that it had, if it still has the one the
+  step gave it. What was typed since goes with it only if it stands in the mark: its colour is that of a marked character
+  before it, or behind it at the start of the mark if the text before has another colour.
+- **Limits of undo.** Both come from what the log holds, not from how undo looks at it:
+  - What another device types right behind a mark and then gives the same colour on purpose looks as if it had been typed
+    into the mark. The text is the same, so undo takes that colour too.
+  - The store compares texts and does not know where somebody edited (M12-3). If a word stands there twice with the same
+    colour and one of them goes, the log can name the wrong one. So each word of a mark counts on its own: if the same
+    word stood within 1,000 characters of the mark, not changed by it, with the colour the marked one has now, and is
+    gone, the marked one stays as it is and the rest is undone. A word is a run of letters and digits. What slips
+    through: a sign or symbol that is there twice, a word further away, and one of two marked words that had different
+    colours before the mark.
+- **Eraser:** takes the highlight from the words it touches and the spaces around them, as far as they can be seen: what
+  a picture or PDF page hides of a word stays marked. Of a long text only the lines near the eraser are known: if
+  something lies on the box, a word that goes on beyond them keeps its mark there. All of a pointer move is one edit,
+  ink and marks together, and the gesture is one undo step.
+- **Cost:** a lift or an eraser event may not cost more than typing one character into the same box. The text boxes of
+  the page are listed once after a change, by rows of 256 points, and only those near the stroke are looked at. What
+  hides a box is looked up when it is touched for the first time, and again once something moved.

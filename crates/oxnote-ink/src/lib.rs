@@ -17,5 +17,5 @@ pub use index::{FastMap, FastSet, StrokeIndex};
 pub use sample::{PointerKind, Sample};
 pub use style::{
   HIGHLIGHTER_OPACITY, InkStyle, NOMINAL_PRESSURE, PRESSURE_FLOOR, PRESSURE_PEAK, Response, Tip, drawn_pressure,
-  max_radius, mm_to_pt, point_factor, pressure_width, radius, radius_at,
+  highlighter_text_color, max_radius, mm_to_pt, point_factor, pressure_width, radius, radius_at,
 };

@@ -9,6 +9,7 @@ mod change;
 mod editor;
 mod geom;
 mod hold;
+mod marks;
 pub mod queue;
 pub mod route;
 pub mod settings;
@@ -18,10 +19,11 @@ mod textline;
 
 pub use editor::{
   Context, Dropped, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted,
-  PdfReplacePlan, ShownBlock, Tool, TreeEdit, TreeFacts, UndoBatch,
+  PdfReplacePlan, ShownBlock, TextLinesRequest, Tool, TreeEdit, TreeFacts, UndoBatch,
 };
 pub use geom::picks_up;
-pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke};
+pub use oxnote_core::{TextBlockLines, TextBoxLine};
+pub use oxnote_ink::{InkStyle, PointerKind, Response, Sample, Tip, WetStroke, highlighter_text_color};
 pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand};
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{PRESSURE_OPTIONS, Presets, PressureOption, Settings, ToolSettings};
