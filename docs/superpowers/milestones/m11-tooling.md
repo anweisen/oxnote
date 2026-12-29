@@ -149,6 +149,12 @@ cases somebody thought of; one implementation cannot differ from itself.
 5. **Check in `cargo xtask ci`:** decisions on raw input in a shell (buttons, keys, pointer types outside the translating
    file) fail like texts outside the catalog do, with a count per file that may only go down.
 
+**Speed comes first** (user, 2026-12-29): a move into shared code lands only if nothing gets slower: time spent per pen
+event, pen event to frame (p50, p95), frames per second, start and download, each interleaved against the version before,
+on a small and a large page. In the browser that means: no more calls into wasm per event than today, numbers instead of
+JSON or strings, no allocation per event, coalesced samples in one call. What stays slower stays separate, with its
+number in the list.
+
 Order: the pen (with M18-13), then touch, mouse and keys, then the rest of the list.
 
 Verify: undoing the rule of M18-13 on one host turns the check red; adding a capability without an answer from every host

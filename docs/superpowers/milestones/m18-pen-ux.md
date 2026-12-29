@@ -513,14 +513,18 @@ What the code does:
   (`buttons & 2`) draws, and the tool is chosen once, when the pen touches.
 - Windows fixes the eraser flags of a pointer when the pen comes into range. The desktop reads the reports of the pen
   itself for that.
-- Measured (user, Chrome 159 on Windows, 2026-12-29, page with the raw events): pressed while the pen hovers or draws, the
-  button changes neither `buttons` nor `button` and sends no event of its own. Windows opens pens exclusively, so WebHID
-  is not expected to read their reports; to be tried once.
+- Measured (user, S Pen, Chrome 159 on Windows, 2026-12-29, page with the raw events): pressed while the pen hovers or
+  draws, the button changes neither `buttons` nor `button` and sends no event of its own. Held before the pen comes near,
+  every touch is `button` 5, `buttons` 32, but the pen in the air still says 0: the eraser cannot be shown before the
+  touch there. After a long touch comes a `contextmenu`, which the app already drops for a pen.
+- WebHID is no way out: the browser offers only the other collections of the device (configuration and vendor), not the
+  pen, and no report arrives.
 
 Expected: one rule for all platforms in `oxnote-editor`: what the buttons mean, while hovering, at the touch and while
 drawing. The hosts only pass on what the system reports (tip, side button, eraser, and on Windows the pen's own report).
 The web then erases with pens whose side button the browser reports, also when it changes while drawing. Where the
 browser reports nothing, another way to the eraser is decided with the user.
+A pen's side button must then not open the menu of the right mouse button as well (`web/menu.js`, `button === 2`).
 
 Verify: one table of button sequences, run against the shared rule and through the input of the desktop and of the web;
 the real pen in the browser, first with a page that lists the raw events.
