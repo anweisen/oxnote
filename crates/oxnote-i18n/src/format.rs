@@ -1,6 +1,9 @@
 //! Strings shared by the shells. Diagnostic details from libraries and file names pass through unchanged.
 
-use oxnote_editor::{Dropped, EditorError, Response, settings::InkColor};
+use std::borrow::Cow;
+
+use oxnote_editor::shortcuts::{Action, Cap, Combo, Group, Key};
+use oxnote_editor::{Dropped, EditorError, Response, Tool, settings::InkColor};
 use oxnote_pdf::PdfError;
 use oxnote_store::{AssetProblem, ConflictKind, FOLDER_FORMAT, KeyError, Level, StatusLine, StoreError, SyncStatus};
 use uuid::Uuid;
@@ -46,6 +49,117 @@ pub fn dropped(lang: Lang, d: Dropped) -> Option<String> {
     (0, n) => Some(msg::dropped_strokes(lang, n as u64)),
     (_, n) => Some(msg::dropped_both(lang, n as u64)),
   }
+}
+
+pub fn tool(lang: Lang, tool: Option<Tool>) -> &'static str {
+  match tool {
+    None => msg::tool_hand(lang),
+    Some(Tool::Pen) => msg::tool_pen(lang),
+    Some(Tool::Pencil) => msg::tool_pencil(lang),
+    Some(Tool::Highlighter) => msg::tool_marker(lang),
+    Some(Tool::Eraser) => msg::tool_eraser(lang),
+    Some(Tool::Lasso) => msg::tool_lasso(lang),
+    Some(Tool::Text) => msg::tool_text(lang),
+  }
+}
+
+/// The name of a row in the list of shortcuts.
+pub fn shortcut(lang: Lang, action: Action) -> &'static str {
+  match action {
+    Action::Pen | Action::Pencil | Action::Highlighter | Action::Eraser | Action::Lasso | Action::Text => {
+      tool(lang, action.tool())
+    }
+    Action::Hand => tool(lang, None),
+    Action::OpenFile => msg::cmd_open_file(lang),
+    Action::OpenFolder => msg::cmd_open_folder(lang),
+    Action::NewPage => msg::new_page(lang),
+    Action::NewSubpage => msg::new_subpage(lang),
+    Action::RenameEntry => msg::shortcut_rename(lang),
+    Action::DeleteEntry => msg::shortcut_delete(lang),
+    Action::Save => msg::save(lang),
+    Action::Undo => msg::cmd_undo(lang),
+    Action::Redo => msg::cmd_redo(lang),
+    Action::DeleteSelection => msg::delete_selection(lang),
+    // one row for both
+    Action::Bold | Action::Italic => msg::bold_italic(lang),
+    Action::Cut => msg::cut(lang),
+    Action::Copy => msg::copy(lang),
+    Action::Paste => msg::paste(lang),
+    Action::FitWidth => msg::cmd_fit_width(lang),
+    Action::Zoom => msg::zoom(lang),
+    Action::Pan => msg::pan(lang),
+    Action::ScrollSideways => msg::scroll_sideways(lang),
+    Action::ContextMenu => msg::context_menu(lang),
+    Action::Settings => msg::settings(lang),
+    Action::SearchSettings => msg::search_the_settings(lang),
+    Action::Trace => msg::frame_trace(lang),
+  }
+}
+
+/// What the search of the settings finds a row by, beside its name.
+pub fn shortcut_words(lang: Lang, action: Action) -> &'static str {
+  match action {
+    Action::Highlighter => msg::words_highlighter(lang),
+    Action::Pen | Action::Pencil | Action::Eraser | Action::Lasso | Action::Text => msg::words_tool(lang),
+    Action::Hand | Action::Pan => msg::words_pan(lang),
+    Action::OpenFile | Action::OpenFolder => msg::words_open(lang),
+    Action::NewPage => msg::words_add(lang),
+    Action::NewSubpage => msg::words_add_child(lang),
+    Action::RenameEntry => msg::words_rename(lang),
+    Action::DeleteEntry => msg::words_delete(lang),
+    Action::Save => msg::words_save(lang),
+    Action::Undo => msg::words_undo(lang),
+    Action::Redo => msg::words_redo(lang),
+    Action::DeleteSelection => msg::words_delete_selection(lang),
+    // not listed
+    Action::Cut | Action::Copy | Action::Paste => "",
+    Action::Bold | Action::Italic => msg::words_format(lang),
+    Action::FitWidth => msg::words_fit(lang),
+    Action::Zoom => msg::words_zoom(lang),
+    Action::ScrollSideways => msg::words_sideways(lang),
+    Action::ContextMenu => msg::words_context(lang),
+    Action::Settings => msg::words_settings(lang),
+    Action::SearchSettings => msg::words_find(lang),
+    Action::Trace => msg::words_trace(lang),
+  }
+}
+
+pub fn shortcut_group(lang: Lang, group: Group) -> &'static str {
+  match group {
+    Group::Tools => msg::tools(lang),
+    Group::General => msg::general(lang),
+  }
+}
+
+/// What stands on a key cap.
+pub fn key(lang: Lang, mac: bool, cap: Cap) -> Cow<'static, str> {
+  Cow::Borrowed(match cap {
+    Cap::Ctrl if mac => msg::key_command(lang),
+    Cap::Ctrl => msg::key_ctrl(lang),
+    Cap::Alt if mac => msg::key_mac_alt(lang),
+    Cap::Alt => msg::key_alt(lang),
+    Cap::Shift if mac => msg::key_mac_shift(lang),
+    Cap::Shift => msg::key_shift(lang),
+    Cap::Key(Key::Char(c)) => return Cow::Owned(c.to_uppercase().collect()),
+    Cap::Key(Key::Space) => msg::key_space(lang),
+    Cap::Key(Key::Delete) => msg::key_delete(lang),
+    Cap::Key(Key::Backspace) => msg::key_backspace(lang),
+    Cap::Key(Key::F2) => "F2",
+    Cap::Key(Key::F10) => "F10",
+    Cap::Key(Key::ContextMenu) => msg::key_context_menu(lang),
+    Cap::Key(Key::Wheel) => msg::key_wheel(lang),
+    Cap::Key(Key::Drag) => msg::key_drag(lang),
+    Cap::Key(Key::Middle) => msg::key_middle(lang),
+  })
+}
+
+/// A combination in a sentence.
+pub fn keys(lang: Lang, mac: bool, combo: Combo) -> String {
+  combo
+    .caps()
+    .map(|cap| key(lang, mac, cap))
+    .collect::<Vec<_>>()
+    .join("+")
 }
 
 /// The web notice accumulates losses across several edits.

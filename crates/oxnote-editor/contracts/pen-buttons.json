@@ -3,11 +3,14 @@
     "Raw pen events and what every host makes of them. Fields that are left out are false or none.",
     "t: ms. tip: air, lands or on. barrel, eraser: the flags of the pointer. report: what the pen itself reports, from",
     "then on (true erases, null: away). lost: the contact is over without an event of its own.",
-    "kind: what the pen does. step: what becomes of its stroke. shows: the eraser is shown as the tool."
+    "kind: what the pen does. step: what becomes of its stroke. shows: the eraser is shown as the tool.",
+    "strokes: how many strokes of the pen the case leaves, each event at another place.",
+    "needs: what a system has to report for it (`capability.rs`); a host skips only a case whose need it lacks."
   ],
   "cases": [
     {
       "name": "the tip draws",
+      "strokes": 1,
       "events": [
         { "t": 0, "tip": "air", "kind": "pen", "step": "air" },
         { "t": 10, "tip": "lands", "kind": "pen", "step": "begins" },
@@ -17,6 +20,7 @@
     },
     {
       "name": "the side button held before the touch erases, in the air already",
+      "strokes": 0,
       "events": [
         { "t": 0, "tip": "air", "barrel": true, "kind": "eraser", "step": "air", "shows": true },
         { "t": 10, "tip": "lands", "barrel": true, "kind": "eraser", "step": "begins", "shows": true },
@@ -27,6 +31,7 @@
     },
     {
       "name": "the eraser end erases",
+      "strokes": 0,
       "events": [
         { "t": 0, "tip": "air", "eraser": true, "kind": "eraser", "step": "air", "shows": true },
         { "t": 10, "tip": "lands", "eraser": true, "kind": "eraser", "step": "begins", "shows": true },
@@ -35,6 +40,7 @@
     },
     {
       "name": "a browser that tells of the button only at the touch",
+      "strokes": 0,
       "events": [
         { "t": 0, "tip": "air", "kind": "pen", "step": "air" },
         { "t": 10, "tip": "lands", "eraser": true, "kind": "eraser", "step": "begins", "shows": true },
@@ -44,6 +50,7 @@
     },
     {
       "name": "pressed and released while drawing: the other tool goes on from there",
+      "strokes": 2,
       "events": [
         { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
         { "t": 100, "tip": "on", "barrel": true, "kind": "eraser", "step": "switches", "shows": true },
@@ -54,6 +61,7 @@
     },
     {
       "name": "a button told right after the touch belongs to it: no dot of the wrong tool",
+      "strokes": 1,
       "events": [
         { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
         { "t": 49, "tip": "on", "barrel": true, "kind": "eraser", "step": "restarts", "shows": true },
@@ -64,6 +72,8 @@
     },
     {
       "name": "the clock wraps right after the touch",
+      "needs": ["event-time"],
+      "strokes": 0,
       "events": [
         { "t": 4294967295, "tip": "lands", "kind": "pen", "step": "begins" },
         { "t": 4, "tip": "on", "barrel": true, "kind": "eraser", "step": "restarts", "shows": true },
@@ -72,6 +82,8 @@
     },
     {
       "name": "the report of the pen wins over the eraser flag that Windows keeps",
+      "needs": ["pen-report"],
+      "strokes": 1,
       "events": [
         { "t": 0, "tip": "air", "report": true, "kind": "eraser", "step": "air", "shows": true },
         { "t": 10, "tip": "lands", "kind": "eraser", "step": "begins", "shows": true },
@@ -83,6 +95,7 @@
     },
     {
       "name": "a lift that got lost: the next touch is a new stroke",
+      "strokes": 1,
       "events": [
         { "t": 0, "tip": "lands", "barrel": true, "kind": "eraser", "step": "begins", "shows": true },
         { "t": 500, "tip": "lands", "kind": "pen", "step": "begins" },
@@ -92,6 +105,7 @@
     },
     {
       "name": "a contact taken for over that goes on is a new stroke, with the buttons as they are then",
+      "strokes": 1,
       "events": [
         { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
         { "t": 10, "tip": "air", "kind": "pen", "step": "lifts" },
@@ -102,6 +116,7 @@
     },
     {
       "name": "a button pressed and released in the air changes the tool shown, no stroke",
+      "strokes": 1,
       "events": [
         { "t": 0, "tip": "air", "kind": "pen", "step": "air" },
         { "t": 10, "tip": "air", "barrel": true, "kind": "eraser", "step": "air", "shows": true },

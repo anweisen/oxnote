@@ -8,6 +8,8 @@ use gpui::{
   Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta, Window, point, px,
 };
 use oxnote_canvas::Preview;
+#[cfg(gui_test)]
+use oxnote_editor::hint::By;
 use oxnote_editor::route::{Device, Press, Route};
 use oxnote_editor::{Tip, Tool};
 use serde_json::{Value, json};
@@ -304,8 +306,9 @@ impl Viewer {
         None => Response::err("no PDF page is selected"),
       },
       #[cfg(gui_test)]
-      Request::KeyUp { keys } => match gpui::Keystroke::parse(keys.leak()) {
+      Request::KeyUp { keys, t_ms } => match gpui::Keystroke::parse(keys.leak()) {
         Ok(keystroke) => {
+          self.key_time = t_ms;
           window.defer(cx, move |window, cx| {
             window.dispatch_event(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
           });
@@ -324,7 +327,7 @@ impl Viewer {
         Response::ok()
       }
       Request::Tool { name } => {
-        self.set_tool(name.tool(), cx);
+        self.choose_tool(name.tool(), cx);
         Response::ok()
       }
       Request::Pointer {
@@ -371,15 +374,28 @@ impl Viewer {
         self.wheel(delta, None, (x, y), modifiers, window, cx);
         Response::ok()
       }
-      Request::Key { keys, held } => match gpui::Keystroke::parse(keys.leak()) {
+      Request::Key {
+        keys,
+        held,
+        #[cfg(gui_test)]
+        t_ms,
+        #[cfg(gui_test)]
+        types,
+      } => match gpui::Keystroke::parse(keys.leak()) {
         Ok(keystroke) => {
+          #[cfg(gui_test)]
+          {
+            self.key_time = t_ms;
+          }
           // it reaches the viewer again, which is borrowed now
+          #[cfg(not(gui_test))]
+          let types = false;
           window.defer(cx, move |window, cx| {
-            if held {
+            if held || types {
               let event = gpui::KeyDownEvent {
                 keystroke,
-                is_held: true,
-                prefer_character_input: false,
+                is_held: held,
+                prefer_character_input: types,
               };
               window.dispatch_event(PlatformInput::KeyDown(event), cx);
             } else {
@@ -417,15 +433,28 @@ impl Viewer {
         });
         return;
       }
-      Request::Hover { x, y } => {
+      Request::Hover {
+        x,
+        y,
+        #[cfg(gui_test)]
+        by,
+      } => {
         let position = point(px(x), px(y));
         window.defer(cx, move |window, cx| {
+          #[cfg(gui_test)]
+          crate::pen::TEST_POINTER.set(by.map(|by| match by {
+            WireKind::Pen => By::Pen,
+            WireKind::Touch => By::Finger,
+            WireKind::Mouse => By::Mouse,
+          }));
           let event = MouseMoveEvent {
             position,
             pressed_button: None,
             modifiers: Default::default(),
           };
           window.dispatch_event(PlatformInput::MouseMove(event), cx);
+          #[cfg(gui_test)]
+          crate::pen::TEST_POINTER.set(None);
           let _ = reply.send(Response::ok());
         });
         return;
@@ -775,8 +804,12 @@ impl Viewer {
               // as in the window procedure: the other tool goes on from here
               Some(end) => {
                 events.push(end);
-                events.push(PenEvent::Down(pointer, samples[0]));
-                events.push(PenEvent::Move(samples[1..].to_vec()));
+                if let Some((first, rest)) = samples.split_first() {
+                  events.push(PenEvent::Down(pointer, *first));
+                  if !rest.is_empty() {
+                    events.push(PenEvent::Move(rest.to_vec()));
+                  }
+                }
               }
               None => events.push(PenEvent::Move(samples)),
             }
@@ -929,6 +962,8 @@ impl Viewer {
     {
       let at = window.mouse_position();
       let told = self.caption_told.iter();
+      state["tooltip"] = self.tooltip_state();
+      state["controls"] = self.control_bounds();
       state["looks"] = json!({"put_off": self.looks.0, "waited_ms": self.looks.1.as_millis() as u64});
       state["notices"] = json!(self.notices.texts());
       state["failures"] = json!(self.failures.texts());

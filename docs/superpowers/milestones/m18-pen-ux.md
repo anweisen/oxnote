@@ -547,7 +547,47 @@ the real pen in the browser, first with a page that lists the raw events.
 
 ### M18-14 Keys for the tools, held for a moment or pressed to stay
 
-Status: open, letters decided (user, 2026-12-29).
+Status: shared code and desktop implemented (2026-12-29); the web half is open.
+
+Built:
+
+- `oxnote-editor/src/shortcuts.rs`: the table of all shortcuts (action, keys, group, where they work, and on which host,
+  with the reason if not on all). It feeds the key handling, tooltips, the row behind "More" and the settings of the
+  desktop. The names are in the catalog (`oxnote_i18n::format::shortcut`), a row without one does not compile.
+- `oxnote-editor/src/tool_keys.rs`: the state machine. A tap is at most 200 ms (`TAP_MS`, the time Photoshop is reported
+  to use for its spring-loaded tools). Cases: `oxnote-editor/contracts/tool-keys.json`, run against the shared code with
+  a real editor and through the automation channel of the app.
+- A combination that types a character is typing, everywhere (`shortcuts::mods`, `TYPES`): AltGr is Ctrl and Alt on
+  Windows, so AltGr+0 (`}` on a German keyboard) fitted the page and AltGr+Z (Polish `ż`) undid, and neither could be
+  typed in a text box; that was so before the table as well. Alt therefore counts: Ctrl+Alt+Z no longer undoes,
+  Ctrl+Alt+N on the web stays. The system says whether a combination types (GPUI on Windows, `getModifierState("AltGraph")`
+  on the web). `Key::pressed` takes the letter on the key where Option on a Mac makes another character of it. Cases:
+  `oxnote-editor/contracts/shortcuts.json`.
+- With the focus anywhere in the settings the keys of the page do nothing, those of the window work.
+- Rules the request left open: two tool keys at once always count as held, so letting go goes back to the tool before the
+  first one, also if the second is pressed right when a drag or a text box ends. While a stroke or a drag of the
+  selection is under way, or a text box is open that the held T made, the tool from before comes back when that ends.
+  Other tool keys during a drag of the selection do nothing.
+- `oxnote-editor/src/hint.rs`: when a tooltip shows (after 500 ms, the next one at once within 300 ms), where, and the
+  measures of tooltip and key cap. `oxnote-desktop/src/app/hints.rs` draws both, the only ones of the app. They go with a
+  press, a key, a scroll, a pinch and lost focus, and cause no frame of the canvas. A pen in the air gets them like a
+  mouse; a finger, a pen that touches, and any drag or stroke do not. The last pointer event decides, as GPUI also tells
+  of a hover while it paints. Names wrap at 320 px.
+- The settings of the desktop are one panel without pages and search: the shortcuts are its last section. In windows
+  lower than 480 px the row behind "More" has no key caps (they would take a row of the canvas) but tooltips.
+
+Measured on Linux (readback host, software rendering, window 900 x 500, against the commit before M18-13, strokes in
+turns, 2026-12-29): pen event to present p50 12.6 before and 12.1 ms after on a small page, 14.1 and 13.4 ms on one with
+many strokes; CPU time per event 15.3 and 15.0 ms, 16.8 and 16.4 ms. The differences are within the noise.
+
+Open, web half: key down, key up and lost focus go to `ToolKeys`, key matching to the table; the tooltips replace the
+`title` attributes; the Shortcuts page and the menus read the table and are found by the search; Space for the hand (the
+row says desktop only until then); the contract cases run in the browser.
+
+Open, checks: Windows with the real app (key times come from the message, tooltips over the canvas window, which is a
+window of its own, none for a finger, some for a pen in the air; AltGr with a German and a Polish layout); macOS (key
+names and the Command key, a held letter with the accent menu of the system). On Linux and macOS GPUI does not say
+whether a mouse event came from a pen or a finger: a finger gets tooltips there.
 
 Request: shortcuts for the pens, the eraser and the other tools as in GIMP or Photoshop. A key that is held gives its tool
 only for that time, then the tool from before comes back.

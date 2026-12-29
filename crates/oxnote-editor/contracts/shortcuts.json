@@ -1,0 +1,41 @@
+{
+  "about": [
+    "One key press each and what the table of shortcuts makes of it.",
+    "place: where the focus is (page, text, settings). held: ctrl, alt, shift, meta (Cmd). key: its name; code: of the",
+    "physical key (`KeyboardEvent.code`). types: the system says that what is held makes this character of the key",
+    "(`getModifierState(\"AltGraph\")`, on Windows Ctrl and Alt with a character of their own).",
+    "desktop, web: the action, null for none."
+  ],
+  "cases": [
+    { "name": "German AltGr+0", "place": "text", "held": ["ctrl", "alt"], "key": "0", "types": "}", "desktop": null, "web": null },
+    { "name": "German AltGr+0", "place": "page", "held": ["ctrl", "alt"], "key": "0", "types": "}", "desktop": null, "web": null },
+    { "name": "German AltGr+0", "place": "settings", "held": ["ctrl", "alt"], "key": "0", "types": "}", "desktop": null, "web": null },
+    { "name": "German AltGr+7", "place": "text", "held": ["ctrl", "alt"], "key": "7", "types": "{", "desktop": null, "web": null },
+    { "name": "German AltGr+Q", "place": "text", "held": ["ctrl", "alt"], "key": "q", "types": "@", "desktop": null, "web": null },
+    { "name": "German AltGr+E", "place": "page", "held": ["ctrl", "alt"], "key": "e", "types": "€", "desktop": null, "web": null },
+    { "name": "Polish AltGr+Z", "place": "text", "held": ["ctrl", "alt"], "key": "z", "types": "ż", "desktop": null, "web": null },
+    { "name": "Polish AltGr+C", "place": "text", "held": ["ctrl", "alt"], "key": "c", "types": "ć", "desktop": null, "web": null },
+    { "name": "Polish AltGr+X", "place": "text", "held": ["ctrl", "alt"], "key": "x", "types": "ź", "desktop": null, "web": null },
+    { "name": "Polish AltGr+S", "place": "text", "held": ["ctrl", "alt"], "key": "s", "types": "ś", "desktop": null, "web": null },
+    { "name": "Polish AltGr+O", "place": "text", "held": ["ctrl", "alt"], "key": "o", "types": "ó", "desktop": null, "web": null },
+    { "name": "Polish AltGr+N", "place": "text", "held": ["ctrl", "alt"], "key": "n", "types": "ń", "desktop": null, "web": null },
+    { "name": "Polish AltGr+L", "place": "text", "held": ["ctrl", "alt"], "key": "l", "types": "ł", "desktop": null, "web": null },
+    { "name": "Polish AltGr+Shift+Z", "place": "text", "held": ["ctrl", "alt", "shift"], "key": "z", "types": "Ż", "desktop": null, "web": null },
+    { "name": "Polish AltGr+Z", "place": "page", "held": ["ctrl", "alt"], "key": "z", "types": "ż", "desktop": null, "web": null },
+    { "name": "AltGr in a browser: no Ctrl and Alt, the letter is another one already", "place": "page", "held": [], "key": "ł", "code": "KeyL", "types": "ł", "desktop": null, "web": null },
+    { "name": "AltGr with a key that types nothing there", "place": "page", "held": [], "key": "l", "code": "KeyL", "types": "l", "desktop": null, "web": null },
+    { "name": "Ctrl+Alt that types nothing is a shortcut", "place": "page", "held": ["ctrl", "alt"], "key": "n", "code": "KeyN", "desktop": null, "web": "NewPage" },
+    { "name": "Ctrl+Alt+Shift+N", "place": "page", "held": ["ctrl", "alt", "shift"], "key": "N", "code": "KeyN", "desktop": null, "web": "NewSubpage" },
+    { "name": "Option changes the letter on a Mac", "place": "page", "held": ["meta", "alt"], "key": "˜", "code": "KeyN", "desktop": null, "web": "NewPage" },
+    { "name": "Option makes a dead key of it", "place": "page", "held": ["meta", "alt"], "key": "Dead", "code": "KeyN", "desktop": null, "web": "NewPage" },
+    { "name": "Firefox calls Option AltGraph", "place": "page", "held": ["meta", "alt"], "key": "˜", "code": "KeyN", "types": "˜", "desktop": null, "web": "NewPage" },
+    { "name": "Alt beside Ctrl is no undo", "place": "page", "held": ["ctrl", "alt"], "key": "z", "code": "KeyZ", "desktop": null, "web": null },
+    { "name": "Ctrl+0", "place": "text", "held": ["ctrl"], "key": "0", "desktop": "FitWidth", "web": "FitWidth" },
+    { "name": "Ctrl+Z in the settings", "place": "settings", "held": ["ctrl"], "key": "z", "desktop": "Undo", "web": "Undo" },
+    { "name": "a tool key in the settings", "place": "settings", "held": [], "key": "p", "desktop": null, "web": null },
+    { "name": "Space in the settings", "place": "settings", "held": [], "key": " ", "desktop": null, "web": null },
+    { "name": "Delete in the settings", "place": "settings", "held": [], "key": "Delete", "desktop": null, "web": null },
+    { "name": "the context menu key", "place": "page", "held": [], "key": "ContextMenu", "desktop": null, "web": "ContextMenu" },
+    { "name": "Shift+F10", "place": "page", "held": ["shift"], "key": "F10", "desktop": null, "web": "ContextMenu" }
+  ]
+}

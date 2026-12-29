@@ -1,0 +1,294 @@
+{
+  "about": [
+    "Keys of the tools and what every host makes of them, one step after the other.",
+    "start: the tool at first. t: ms. press, release, repeat: a letter; mods: what is held with it. stroke: a pointer",
+    "begins or ends one; drew: the tool it was drawn with. choose: a tool is chosen in the toolbar. text: a text box opens",
+    "or closes. selects: the lasso picks what was drawn; drag: that is dragged. undone: Ctrl+Z took back a stroke of this",
+    "tool. settings: they open with the focus in them, or close. focus: the window lost it. tool: the selected tool after",
+    "the step. at_once: the next step follows before the host had time for anything, so the tool is not looked at.",
+    "needs: what a system has to report for it (`capability.rs`); a host skips only a case whose need it lacks."
+  ],
+  "cases": [
+    {
+      "name": "a tap switches at once and stays",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "e", "tool": "eraser" },
+        { "t": 100, "release": "e", "tool": "eraser" },
+        { "t": 900, "press": "l", "tool": "lasso" },
+        { "t": 1100, "release": "l", "tool": "lasso" }
+      ]
+    },
+    {
+      "name": "held longer than a tap without use: the tool from before is back",
+      "start": "pencil",
+      "events": [
+        { "t": 0, "press": "e", "tool": "eraser" },
+        { "t": 201, "release": "e", "tool": "pencil" }
+      ]
+    },
+    {
+      "name": "used while held, however short",
+      "start": "highlighter",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 20, "stroke": "begins", "tool": "pen" },
+        { "t": 80, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 120, "release": "p", "tool": "highlighter" }
+      ]
+    },
+    {
+      "name": "let go during a stroke: it is finished with the tool it began with",
+      "start": "pencil",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 50, "stroke": "begins", "tool": "pen" },
+        { "t": 400, "release": "p", "tool": "pencil" },
+        { "t": 500, "stroke": "ends", "drew": "pen", "tool": "pencil" },
+        { "t": 600, "stroke": "begins", "tool": "pencil" },
+        { "t": 700, "stroke": "ends", "drew": "pencil", "tool": "pencil" }
+      ]
+    },
+    {
+      "name": "pressed during a stroke: that one is finished with its tool, and does not count as use",
+      "start": "pen",
+      "events": [
+        { "t": 0, "stroke": "begins", "tool": "pen" },
+        { "t": 100, "press": "h", "tool": "highlighter" },
+        { "t": 180, "release": "h", "tool": "highlighter" },
+        { "t": 300, "stroke": "ends", "drew": "pen", "tool": "highlighter" }
+      ]
+    },
+    {
+      "name": "key repeat does nothing",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "n", "tool": "pencil" },
+        { "t": 500, "repeat": "n", "tool": "pencil" },
+        { "t": 530, "repeat": "n", "tool": "pencil" },
+        { "t": 600, "release": "n", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "two keys at once: the last one wins, letting go gives the tool from before the first",
+      "start": "text",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 300, "press": "e", "tool": "eraser" },
+        { "t": 900, "release": "e", "tool": "text" },
+        { "t": 1000, "release": "p", "tool": "text" }
+      ]
+    },
+    {
+      "name": "two keys at once, the first is let go first",
+      "start": "lasso",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 50, "press": "e", "tool": "eraser" },
+        { "t": 90, "release": "p", "tool": "eraser" },
+        { "t": 120, "release": "e", "tool": "lasso" }
+      ]
+    },
+    {
+      "name": "the focus is lost while a key is held",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "e", "tool": "eraser" },
+        { "t": 50, "focus": "lost", "tool": "pen" },
+        { "t": 80, "release": "e", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "a tool chosen while a key is held stays",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "e", "tool": "eraser" },
+        { "t": 300, "choose": "lasso", "tool": "lasso" },
+        { "t": 900, "release": "e", "tool": "lasso" }
+      ]
+    },
+    {
+      "name": "the key of the selected tool changes nothing",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 900, "release": "p", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "the hand comes back",
+      "start": "hand",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 900, "release": "p", "tool": "hand" }
+      ]
+    },
+    {
+      "name": "Shift does not matter",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "e", "mods": "shift", "tool": "eraser" },
+        { "t": 100, "release": "e", "tool": "eraser" }
+      ]
+    },
+    {
+      "name": "letters with Ctrl or Alt are no tool keys",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "e", "mods": "ctrl", "tool": "pen" },
+        { "t": 50, "release": "e", "tool": "pen" },
+        { "t": 100, "press": "l", "mods": "alt", "tool": "pen" },
+        { "t": 150, "release": "l", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "a release that got lost: the next press begins anew",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "e", "tool": "eraser" },
+        { "t": 5000, "press": "e", "tool": "eraser" },
+        { "t": 5100, "release": "e", "tool": "eraser" }
+      ]
+    },
+    {
+      "name": "letters are text in a text box",
+      "start": "text",
+      "events": [
+        { "t": 0, "text": "opens", "tool": "text" },
+        { "t": 100, "press": "p", "tool": "text" },
+        { "t": 150, "release": "p", "tool": "text" },
+        { "t": 200, "text": "closes", "tool": "text" },
+        { "t": 300, "press": "p", "tool": "pen" },
+        { "t": 350, "release": "p", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "a text box opened with the key held stays open; the tool from before comes with its end",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "t", "tool": "text" },
+        { "t": 100, "text": "opens", "tool": "text" },
+        { "t": 500, "repeat": "t", "tool": "text" },
+        { "t": 600, "release": "t", "tool": "text" },
+        { "t": 700, "press": "e", "tool": "text" },
+        { "t": 750, "release": "e", "tool": "text" },
+        { "t": 900, "text": "closes", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "the clock wraps while a key is held",
+      "needs": ["event-time"],
+      "start": "pen",
+      "events": [
+        { "t": 4294967290, "press": "e", "tool": "eraser" },
+        { "t": 90, "release": "e", "tool": "eraser" }
+      ]
+    },
+    {
+      "name": "a key held for a drag of the selection: let go meanwhile, the tool from before comes with its end",
+      "start": "pen",
+      "events": [
+        { "t": 0, "stroke": "begins", "tool": "pen" },
+        { "t": 50, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 100, "press": "l", "tool": "lasso" },
+        { "t": 300, "selects": true, "tool": "lasso" },
+        { "t": 600, "drag": "begins", "tool": "lasso" },
+        { "t": 800, "release": "l", "tool": "lasso" },
+        { "t": 900, "drag": "ends", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "another tool key during such a drag does nothing",
+      "start": "pen",
+      "events": [
+        { "t": 0, "stroke": "begins", "tool": "pen" },
+        { "t": 50, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 100, "press": "l", "tool": "lasso" },
+        { "t": 300, "selects": true, "tool": "lasso" },
+        { "t": 600, "drag": "begins", "tool": "lasso" },
+        { "t": 700, "press": "e", "tool": "lasso" },
+        { "t": 720, "release": "e", "tool": "lasso" },
+        { "t": 800, "drag": "ends", "tool": "lasso" },
+        { "t": 900, "release": "l", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "the next tool key right after such a drag lends from the own tool",
+      "start": "pen",
+      "events": [
+        { "t": 0, "stroke": "begins", "tool": "pen" },
+        { "t": 50, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 100, "press": "l", "tool": "lasso" },
+        { "t": 300, "selects": true, "tool": "lasso" },
+        { "t": 600, "drag": "begins", "tool": "lasso" },
+        { "t": 800, "release": "l", "tool": "lasso" },
+        { "t": 900, "drag": "ends", "at_once": true },
+        { "t": 901, "press": "e", "tool": "eraser" },
+        { "t": 1300, "release": "e", "tool": "pen" }
+      ]
+    },
+    {
+      "name": "tapped right after such a drag, the new tool stays",
+      "start": "pen",
+      "events": [
+        { "t": 0, "stroke": "begins", "tool": "pen" },
+        { "t": 50, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 100, "press": "l", "tool": "lasso" },
+        { "t": 300, "selects": true, "tool": "lasso" },
+        { "t": 600, "drag": "begins", "tool": "lasso" },
+        { "t": 800, "release": "l", "tool": "lasso" },
+        { "t": 900, "drag": "ends", "at_once": true },
+        { "t": 901, "press": "e", "tool": "eraser" },
+        { "t": 950, "release": "e", "tool": "eraser" }
+      ]
+    },
+    {
+      "name": "the next tool key right after a text box lends from the own tool",
+      "start": "pencil",
+      "events": [
+        { "t": 0, "press": "t", "tool": "text" },
+        { "t": 100, "text": "opens", "tool": "text" },
+        { "t": 600, "release": "t", "tool": "text" },
+        { "t": 900, "text": "closes", "at_once": true },
+        { "t": 901, "press": "h", "tool": "highlighter" },
+        { "t": 1300, "release": "h", "tool": "pencil" }
+      ]
+    },
+    {
+      "name": "undo while a key is held: the key still lends",
+      "start": "highlighter",
+      "events": [
+        { "t": 0, "press": "p", "tool": "pen" },
+        { "t": 100, "stroke": "begins", "tool": "pen" },
+        { "t": 200, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 300, "press": "z", "mods": "ctrl", "undone": "pen", "tool": "pen" },
+        { "t": 350, "release": "z", "tool": "pen" },
+        { "t": 500, "release": "p", "tool": "highlighter" }
+      ]
+    },
+    {
+      "name": "no tool key works in the settings, undo does",
+      "start": "pen",
+      "events": [
+        { "t": 0, "stroke": "begins", "tool": "pen" },
+        { "t": 50, "stroke": "ends", "drew": "pen", "tool": "pen" },
+        { "t": 100, "settings": "opens", "tool": "pen" },
+        { "t": 200, "press": "e", "tool": "pen" },
+        { "t": 600, "release": "e", "tool": "pen" },
+        { "t": 700, "press": "z", "mods": "ctrl", "undone": "pen", "tool": "pen" },
+        { "t": 750, "release": "z", "tool": "pen" },
+        { "t": 800, "settings": "closes", "tool": "pen" },
+        { "t": 900, "press": "e", "tool": "eraser" },
+        { "t": 950, "release": "e", "tool": "eraser" }
+      ]
+    },
+    {
+      "name": "AltGr makes another character of a letter: no tool key",
+      "start": "pen",
+      "events": [
+        { "t": 0, "press": "l", "mods": "altgr", "tool": "pen" },
+        { "t": 50, "release": "l", "tool": "pen" }
+      ]
+    }
+  ]
+}

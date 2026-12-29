@@ -24,6 +24,20 @@ impl EditClock {
   }
 }
 
+/// When the message that is handled now was posted (ms, wraps), where the system tells: a slow frame before it does not
+/// count.
+#[cfg(windows)]
+#[allow(unsafe_code, reason = "Win32 GetMessageTime FFI")]
+pub fn message_ms() -> Option<u32> {
+  // SAFETY: no pointers
+  Some(unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageTime() } as u32)
+}
+
+#[cfg(not(windows))]
+pub fn message_ms() -> Option<u32> {
+  None
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

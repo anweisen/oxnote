@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use oxnote_canvas::{View, nav};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
+use oxnote_editor::hint::By;
 use oxnote_editor::pen::{PenButtons, PenStep, PenTip};
 use oxnote_editor::route::{
   Button, Device, InputRouter, Palm, Press, Route, TWO_FINGERS_MS, TWO_FINGERS_PX, TouchMode,
@@ -751,6 +752,36 @@ pub fn input_waiting() -> bool {
 #[cfg(not(windows))]
 pub fn input_waiting() -> bool {
   false
+}
+
+/// What the mouse message that is handled now was made from. Other systems than Windows do not tell.
+pub fn pointed_by() -> By {
+  #[cfg(gui_test)]
+  if let Some(by) = TEST_POINTER.get() {
+    return by;
+  }
+  #[cfg(windows)]
+  #[allow(unsafe_code, reason = "Win32 GetMessageExtraInfo FFI")]
+  // SAFETY: no pointers
+  return signed_by(unsafe { windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo() }.0 as u32);
+  #[cfg(not(windows))]
+  By::Mouse
+}
+
+#[cfg(gui_test)]
+thread_local! {
+  /// What a test points with, while its event is handled.
+  pub static TEST_POINTER: Cell<Option<By>> = const { Cell::new(None) };
+}
+
+/// Windows marks the mouse messages it makes from a pen (`0xFF5157xx`), and those from a finger with one more bit.
+#[cfg_attr(not(windows), allow(dead_code, reason = "Windows signs its mouse messages"))]
+pub fn signed_by(extra: u32) -> By {
+  match (extra & 0xffff_ff00 == 0xff51_5700, extra & 0x80 != 0) {
+    (true, true) => By::Finger,
+    (true, false) => By::Pen,
+    _ => By::Mouse,
+  }
 }
 
 #[cfg(not(windows))]
@@ -1554,6 +1585,15 @@ mod tests {
       }
     }
     assert_eq!(pen_tip(false, true, true), PenTip::Air, "cancelled");
+  }
+
+  #[test]
+  fn a_finger_is_told_from_a_pen_and_a_mouse() {
+    assert_eq!(signed_by(0xff51_5780), By::Finger);
+    assert_eq!(signed_by(0xff51_578c), By::Finger);
+    assert_eq!(signed_by(0xff51_5702), By::Pen);
+    assert_eq!(signed_by(0), By::Mouse);
+    assert_eq!(signed_by(0x80), By::Mouse);
   }
 
   #[test]

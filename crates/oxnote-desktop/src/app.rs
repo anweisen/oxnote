@@ -21,10 +21,12 @@ use oxnote_core::{
   AssetSource, BlockContent, BlockId, Color, DocumentId, InkPoint, InkTool, NotebookIndex, PageId, PageResources,
   Stroke, StrokeId,
 };
+use oxnote_editor::hint::Side;
 use oxnote_editor::route::{Button, Device, InputRouter, Press, Route, TouchMode};
+use oxnote_editor::shortcuts::{self, Action, Key, Place as KeyPlace};
 use oxnote_editor::{
   CommandHost, CommandQueue, EditorError, Item, KeyGroup, Motion, PRESSURE_OPTIONS, PdfInsert, PointerKind, Presets,
-  Response, Sample, Settings, TextCaret, TextLinesRequest, TextPos, Tip, Tool, ToolSettings, UndoBatch,
+  Response, Sample, Settings, TextCaret, TextLinesRequest, TextPos, Tip, Tool, ToolKeys, ToolSettings, UndoBatch,
 };
 use oxnote_i18n::{LANGUAGES, Lang, choice, format, msg, set_choice};
 use oxnote_store::{FsStorage, Store, StoreError, SyncStatus};
@@ -52,6 +54,7 @@ use oxnote_canvas::{
 mod automation;
 mod chrome;
 mod gestures;
+mod hints;
 mod messages;
 use crate::settings::Dock;
 
@@ -181,6 +184,19 @@ const HITS_PAUSE: Duration = Duration::from_millis(4);
 const HITS_CALM: Duration = Duration::from_millis(100);
 /// How often to look for such a pause while only that page waits.
 const PAUSE_LOOK: Duration = Duration::from_millis(25);
+
+/// In lower windows the caps of the keys would take a row of the canvas: the controls there have tooltips.
+const MENU_KEYS_MIN_HEIGHT: f32 = 480.;
+/// In the order of the dock.
+const TOOLS: [Option<Tool>; 7] = [
+  None,
+  Some(Tool::Pen),
+  Some(Tool::Pencil),
+  Some(Tool::Highlighter),
+  Some(Tool::Eraser),
+  Some(Tool::Lasso),
+  Some(Tool::Text),
+];
 
 type NamedBounds = Vec<(String, Bounds<Pixels>)>;
 
@@ -314,6 +330,8 @@ struct Viewer {
   settings_items: Rc<RefCell<NamedBounds>>,
   settings_button_focus: FocusHandle,
   settings_option_focus: [FocusHandle; 3],
+  /// Of the whole panel: something in it has the focus.
+  settings_focus: FocusHandle,
   settings_return_focus: Option<FocusHandle>,
   overlays: Vec<Bounds<Pixels>>,
   /// The overlays of the last paint: no preview over them.
@@ -394,6 +412,11 @@ struct Viewer {
   pdf_tiles: PdfTiles,
   /// `None`: the hand (left drag pans).
   tool: Option<Tool>,
+  tool_keys: ToolKeys,
+  /// Set by tests in place of the clock.
+  #[cfg(gui_test)]
+  key_time: Option<u32>,
+  tooltips: hints::Tooltips,
   /// A left-button gesture is going to the editor.
   inking: bool,
   /// A single-finger touch gesture with the Text tool, held until it commits or lifts.
@@ -457,6 +480,23 @@ struct Viewer {
   /// The last frame's budget left some of them for the next one.
   commands_left: bool,
   automation: Option<automation::Automation>,
+}
+
+/// What is held with a key. On Windows AltGr is Ctrl and Alt, and GPUI says whether they make another character.
+fn mods_of(e: &KeyDownEvent) -> u8 {
+  let m = &e.keystroke.modifiers;
+  let types = e.prefer_character_input && (m.control || m.alt);
+  shortcuts::mods(m.control, m.platform, m.alt, m.shift, types)
+}
+
+/// What the table of shortcuts has for a key at `place`.
+fn action_of(e: &KeyDownEvent, place: KeyPlace) -> Option<Action> {
+  shortcuts::find(place, mods_of(e), Key::named(&e.keystroke.key)?, true)
+}
+
+/// The tool whose key this is, whatever is held with it by now.
+fn tool_of(k: &gpui::Keystroke) -> Option<Tool> {
+  shortcuts::find(KeyPlace::Page, 0, Key::named(&k.key)?, true)?.tool()
 }
 
 /// Router pointer id and button of a mouse button: left, middle and right are ids 1, 2 and 3 above a base far from
@@ -1714,6 +1754,57 @@ impl Viewer {
     cx.notify();
   }
 
+  /// A tool chosen in the toolbar: it stays, also while the key of another one is held.
+  fn choose_tool(&mut self, tool: Option<Tool>, cx: &mut Context<Self>) {
+    self.tool_keys.chosen();
+    self.set_tool(tool, cx);
+  }
+
+  /// Whether another tool would end what is being done: it closes a text box and lets go of a dragged selection.
+  fn keeps_tool(&self) -> bool {
+    let drags = |d: &Doc| d.editor.in_gesture() && d.editor.drag_offset().is_some();
+    self.editing_text() || self.doc.as_ref().is_some_and(drags)
+  }
+
+  fn tool_key_down(&mut self, tool: Tool, cx: &mut Context<Self>) {
+    // what the pen did before the key counts first
+    self.drain_pen(cx);
+    let (t, keeps) = (self.key_ms(), self.keeps_tool());
+    if let Some(tool) = self.tool_keys.press(tool, self.tool, keeps, t) {
+      self.set_tool(Some(tool), cx);
+    }
+  }
+
+  fn tool_key_up(&mut self, tool: Tool, cx: &mut Context<Self>) {
+    if !self.tool_keys.holds(tool) {
+      return;
+    }
+    self.drain_pen(cx);
+    let (t, keeps) = (self.key_ms(), self.keeps_tool());
+    if let Some(back) = self.tool_keys.release(tool, t, keeps) {
+      self.set_tool(back, cx);
+    }
+  }
+
+  /// The tool from before a held key, once nothing keeps the other one any more.
+  fn give_tool_back(&mut self, cx: &mut Context<Self>) {
+    if self.tool_keys.waits()
+      && !self.keeps_tool()
+      && let Some(back) = self.tool_keys.freed()
+    {
+      self.set_tool(back, cx);
+    }
+  }
+
+  /// When the key that is handled now was pressed or let go.
+  fn key_ms(&self) -> u32 {
+    #[cfg(gui_test)]
+    if let Some(t) = self.key_time {
+      return t;
+    }
+    crate::clock::message_ms().unwrap_or_else(|| self.started.elapsed().as_millis() as u32)
+  }
+
   /// Changes the settings of a writing tool: they hold from the next stroke on, also after a restart.
   fn set_tool_settings(&mut self, tool: InkTool, change: impl FnOnce(&mut ToolSettings), cx: &mut Context<Self>) {
     change(self.settings.tool_mut(tool));
@@ -2004,6 +2095,11 @@ impl Viewer {
       self.gestures.clear();
       self.cancel_text_touch();
       self.text_selecting = false;
+      self.dismiss_tooltip(cx);
+      let keeps = self.keeps_tool();
+      if let Some(back) = self.tool_keys.blur(keeps) {
+        self.set_tool(back, cx);
+      }
     }
     self.host.hover().set_active(active);
     let ctrl = window.modifiers().control || window.modifiers().platform;
@@ -2185,6 +2281,7 @@ impl Viewer {
     if self.refuse_paused(cx) {
       return;
     }
+    self.tool_keys.used();
     let sample = self.sample(e.position, window);
     if self.tool == Some(Tool::Text) {
       self.text_down(oxnote_core::Point::new(sample.x, sample.y), cx);
@@ -2295,6 +2392,8 @@ impl Viewer {
     }
     match e {
       PenEvent::Down(kind, sample) => {
+        self.tool_keys.used();
+        self.dismiss_tooltip(cx);
         self.focus_canvas = true;
         if self.settings_open {
           self.dismiss_for_canvas();
@@ -2392,6 +2491,7 @@ impl Viewer {
         cx.notify();
       }
       PenEvent::Contact => {
+        self.dismiss_tooltip(cx);
         if self.settings_open {
           self.dismiss_for_canvas();
         }
@@ -2478,7 +2578,9 @@ impl Viewer {
     }
     let k = &e.keystroke;
     let repeat = e.is_held;
-    let (ctrl, shift) = (k.modifiers.control || k.modifiers.platform, k.modifiers.shift);
+    let (mods, shift) = (mods_of(e), k.modifiers.shift);
+    let ctrl = mods & (shortcuts::CTRL | shortcuts::TYPES) == shortcuts::CTRL;
+    let action = action_of(e, KeyPlace::TextBox);
     match (k.key.as_str(), ctrl) {
       ("enter", false) => self.queue_command(|q| q.push_text_enter(repeat), cx),
       // GPUI reports space without a key_char on some platforms
@@ -2495,23 +2597,23 @@ impl Viewer {
         self.ignore_pending_text_touch();
         self.queue_command(|q| q.push_text_blur(), cx);
       }
-      ("b", true) => {
+      _ if action == Some(Action::Bold) => {
         if !repeat {
           self.queue_command(|q| q.push_text_toggle_bold(), cx);
         }
       }
-      ("i", true) => {
+      _ if action == Some(Action::Italic) => {
         if !repeat {
           self.queue_command(|q| q.push_text_toggle_italic(), cx);
         }
       }
-      ("c", true) => {
+      _ if action == Some(Action::Copy) => {
         self.flush_commands(Some(window), None, cx);
         if let Some(s) = self.doc.as_ref().and_then(|d| d.editor.text_copy()) {
           cx.write_to_clipboard(ClipboardItem::new_string(s));
         }
       }
-      ("x", true) => {
+      _ if action == Some(Action::Cut) => {
         self.flush_commands(Some(window), None, cx);
         let mut cut = None;
         self.write(cx, |e| {
@@ -2522,7 +2624,7 @@ impl Viewer {
           cx.write_to_clipboard(ClipboardItem::new_string(s));
         }
       }
-      ("v", true) => {
+      _ if action == Some(Action::Paste) => {
         self.flush_commands(Some(window), None, cx);
         if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
           self.write(cx, |e| e.text_paste(&s));
@@ -3122,6 +3224,7 @@ impl Viewer {
     let item_bounds = self.settings_items.clone();
     div()
       .id("settings-panel")
+      .track_focus(&self.settings_focus)
       .relative()
       .w(self.panel_width(window))
       .flex_none()
@@ -3184,7 +3287,8 @@ impl Viewer {
                   })
                   .children(buttons),
               ),
-          ),
+          )
+          .child(self.shortcut_list()),
       )
   }
 
@@ -3814,15 +3918,19 @@ impl Viewer {
     }
   }
 
-  fn tool_button(
-    s: &chrome::DockState,
-    id: &'static str,
-    label: &'static str,
-    tool: Option<Tool>,
-    cx: &mut Context<Self>,
-  ) -> impl IntoElement {
+  fn tool_button(s: &chrome::DockState, tool: Option<Tool>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let id = match tool {
+      None => "t-hand",
+      Some(Tool::Pen) => "t-pen",
+      Some(Tool::Pencil) => "t-pencil",
+      Some(Tool::Highlighter) => "t-marker",
+      Some(Tool::Eraser) => "t-eraser",
+      Some(Tool::Lasso) => "t-lasso",
+      Some(Tool::Text) => "t-text",
+    };
+    let label = format::tool(s.lang, tool);
     let compact = s.place == Dock::Top && s.width < 610.;
-    Palette::new(s.light)
+    let button = Palette::new(s.light)
       .toggle(
         id,
         if tool == Some(Tool::Eraser) && s.shown != s.tool {
@@ -3841,11 +3949,32 @@ impl Viewer {
       })
       .when(tool == Some(Tool::Eraser), |d| d.w(px(if compact { 44. } else { 84. })))
       .when(s.place != Dock::Top, |d| d.w(px(92.)))
-      .on_click(cx.listener(move |this, _, _, cx| this.set_tool(tool, cx)))
+      .on_click(cx.listener(move |this, _, _, cx| this.choose_tool(tool, cx)));
+    let action = tool.map_or(Action::Hand, Action::of_tool);
+    hints::hinted(
+      button,
+      (id, 0),
+      label,
+      Some(action),
+      (chrome::hint_side(s.place), 2.),
+      cx,
+    )
   }
 
-  fn commands(&self, cx: &mut Context<Self>) -> impl IntoElement {
-    let p = self.palette();
+  /// The commands of the title bar and of the row that More opens: with their keys at the right, else with tooltips.
+  fn commands(&self, show_keys: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    let (p, lang) = (self.palette(), self.lang);
+    let command =
+      |button: gpui::Stateful<gpui::Div>, id: &'static str, label: &'static str, action, cx: &Context<Self>| {
+        let keys = Option::and_then(action, hints::keys_of);
+        match show_keys {
+          true => hints::says_keys(button, keys).children(keys.map(|keys| p.key_caps(lang, keys))),
+          false => hints::hinted(button, (id, 0), label, action, (Side::Below, 2.), cx),
+        }
+      };
+    let button = |id: &'static str, label: &'static str, action: Option<Action>, cx: &Context<Self>| {
+      command(p.button(id, label), id, label, action, cx)
+    };
     div()
       .on_children_prepainted({
         let toolbar = self.toolbar.clone();
@@ -3858,56 +3987,56 @@ impl Viewer {
       .flex_wrap()
       .min_w_0()
       .child(
-        p.button("open-file", msg::cmd_open_file(self.lang))
+        button("open-file", msg::cmd_open_file(lang), Some(Action::OpenFile), cx)
           .on_click(cx.listener(|this, _, _, cx| this.prompt_open(false, cx))),
       )
       .child(
-        p.button("open-folder", msg::cmd_open_folder(self.lang))
+        button("open-folder", msg::cmd_open_folder(lang), Some(Action::OpenFolder), cx)
           .on_click(cx.listener(|this, _, _, cx| this.prompt_open(true, cx))),
       )
       .child(
-        p.button("fit", msg::cmd_fit_width(self.lang))
-          .on_click(cx.listener(|this, _, window, cx| {
+        button("fit", msg::cmd_fit_width(lang), Some(Action::FitWidth), cx).on_click(cx.listener(
+          |this, _, window, cx| {
             this.fit_width(window);
             cx.notify();
-          })),
+          },
+        )),
       )
       .when_some(self.host.pen_input(), |d, pen| {
         let draws = pen.router.borrow().touch_draws();
+        let label = if draws {
+          msg::touch_draw(lang)
+        } else {
+          msg::touch_pan(lang)
+        };
         d.child(
-          p.toggle(
-            "touch",
-            if draws {
-              msg::touch_draw(self.lang)
-            } else {
-              msg::touch_pan(self.lang)
-            },
-            draws,
-          )
-          .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
+          command(p.toggle("touch", label, draws), "touch", label, None, cx)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_touch(cx))),
         )
       })
       .child(
-        p.button("insert", msg::cmd_insert(self.lang))
+        button("insert", msg::cmd_insert(lang), None, cx)
           .on_click(cx.listener(|this, _, _, cx| this.prompt_insert(cx))),
       )
       .child(
-        p.button("replace-pdf", msg::cmd_replace_pdf(self.lang))
+        button("replace-pdf", msg::cmd_replace_pdf(lang), None, cx)
           .on_click(cx.listener(|this, _, _, cx| this.prompt_replace_pdf(cx))),
       )
       .child(
-        p.button("undo", msg::cmd_undo(self.lang))
+        button("undo", msg::cmd_undo(lang), Some(Action::Undo), cx)
           .on_click(cx.listener(|this, _, _, cx| this.queue_undo(false, cx))),
       )
       .child(
-        p.button("redo", msg::cmd_redo(self.lang))
+        button("redo", msg::cmd_redo(lang), Some(Action::Redo), cx)
           .on_click(cx.listener(|this, _, _, cx| this.queue_redo(false, cx))),
       )
   }
+
   /// Reserve the same space for every tool, even when it has no presets.
   fn pen_row(&self, s: &chrome::DockState, cx: &mut Context<Self>) -> impl IntoElement + use<> {
     let (p, width) = (Palette::new(s.light), s.width);
     let side = s.place != Dock::Top;
+    let tips = chrome::hint_side(s.place);
     let mut names = Vec::new();
     let mut items = Vec::new();
     if let Some((tool, chosen)) = s.pen {
@@ -3917,58 +4046,72 @@ impl Viewer {
         let c = color.color;
         let ring = if chosen.color == color { p.accent } else { p.panel };
         items.push(
-          div()
-            .id(("color", i))
-            .tab_index(12)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .role(gpui::Role::Button)
-            .aria_label(format::color(s.lang, color))
-            .aria_selected(chosen.color == color)
-            .flex_none()
-            .focus_visible(move |s| s.bg(rgb(p.accent)))
-            .p(px(2.0))
-            .border_2()
-            .border_color(rgb(ring))
-            .rounded_full()
-            .cursor_pointer()
-            .child(
-              div()
-                .size(px(18.0))
-                .rounded_full()
-                .border_1()
-                .border_color(rgb(0x6a7080))
-                .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
-            )
-            .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.color = color, cx)))
-            .into_any_element(),
+          hints::hinted(
+            div()
+              .id(("color", i))
+              .tab_index(12)
+              .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+              .role(gpui::Role::Button)
+              .aria_label(format::color(s.lang, color))
+              .aria_selected(chosen.color == color)
+              .flex_none()
+              .focus_visible(move |s| s.bg(rgb(p.accent)))
+              .p(px(2.0))
+              .border_2()
+              .border_color(rgb(ring))
+              .rounded_full()
+              .cursor_pointer()
+              .child(
+                div()
+                  .size(px(18.0))
+                  .rounded_full()
+                  .border_1()
+                  .border_color(rgb(0x6a7080))
+                  .bg(rgb(u32::from_be_bytes([0, c.r, c.g, c.b]))),
+              )
+              .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.color = color, cx))),
+            ("color", i),
+            format::color(s.lang, color),
+            None,
+            (tips, 2.),
+            cx,
+          )
+          .into_any_element(),
         );
       }
       for (i, width) in presets.widths_mm.iter().copied().enumerate() {
         let [base, hover] = p.fills(chosen.width_mm == width);
         names.push(format!("width:{width}"));
         items.push(
-          div()
-            .id(("width", i))
-            .tab_index(13)
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .role(gpui::Role::Button)
-            .aria_label(format!("{width} mm")) // i18n-ok: SI unit
-            .aria_selected(chosen.width_mm == width)
-            .flex_none()
-            .border_2()
-            .border_color(rgba(0))
-            .focus_visible(move |s| s.border_color(rgb(p.accent)))
-            .size(px(26.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(base)
-            .hover(move |s| s.bg(hover))
-            .child(div().size(px(16.0 * presets.dot(width))).rounded_full().bg(rgb(p.text)))
-            .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx)))
-            .into_any_element(),
+          hints::hinted(
+            div()
+              .id(("width", i))
+              .tab_index(13)
+              .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+              .role(gpui::Role::Button)
+              .aria_label(format!("{width} mm")) // i18n-ok: SI unit
+              .aria_selected(chosen.width_mm == width)
+              .flex_none()
+              .border_2()
+              .border_color(rgba(0))
+              .focus_visible(move |s| s.border_color(rgb(p.accent)))
+              .size(px(26.0))
+              .flex()
+              .items_center()
+              .justify_center()
+              .rounded_md()
+              .cursor_pointer()
+              .bg(base)
+              .hover(move |s| s.bg(hover))
+              .child(div().size(px(16.0 * presets.dot(width))).rounded_full().bg(rgb(p.text)))
+              .on_click(cx.listener(move |this, _, _, cx| this.set_tool_settings(tool, |t| t.width_mm = width, cx))),
+            ("width", i),
+            format!("{width} mm"), // i18n-ok: SI unit
+            None,
+            (tips, 2.),
+            cx,
+          )
+          .into_any_element(),
         );
       }
       items.push(
@@ -4021,49 +4164,7 @@ impl Viewer {
           .flex_none()
           .gap(px(2.))
           .when(side, |d| d.flex_col())
-          .child(Self::tool_button(s, "t-hand", msg::tool_hand(s.lang), None, cx))
-          .child(Self::tool_button(
-            s,
-            "t-pen",
-            msg::tool_pen(s.lang),
-            Some(Tool::Pen),
-            cx,
-          ))
-          .child(Self::tool_button(
-            s,
-            "t-pencil",
-            msg::tool_pencil(s.lang),
-            Some(Tool::Pencil),
-            cx,
-          ))
-          .child(Self::tool_button(
-            s,
-            "t-marker",
-            msg::tool_marker(s.lang),
-            Some(Tool::Highlighter),
-            cx,
-          ))
-          .child(Self::tool_button(
-            s,
-            "t-eraser",
-            msg::tool_eraser(s.lang),
-            Some(Tool::Eraser),
-            cx,
-          ))
-          .child(Self::tool_button(
-            s,
-            "t-lasso",
-            msg::tool_lasso(s.lang),
-            Some(Tool::Lasso),
-            cx,
-          ))
-          .child(Self::tool_button(
-            s,
-            "t-text",
-            msg::tool_text(s.lang),
-            Some(Tool::Text),
-            cx,
-          )),
+          .children(TOOLS.map(|tool| Self::tool_button(s, tool, cx))),
       )
       .child(
         div()
@@ -4178,12 +4279,10 @@ impl Viewer {
         let path = dir.with_file_name("traces").join(format!("frames-{secs}.jsonl"));
         match trace::start(&path) {
           Ok(()) => Text::new(|l| {
-            let (ctrl, shift) = language::keys(l);
             msg::trace_started(
               l,
               msg::TraceStarted {
-                ctrl,
-                shift,
+                keys: &language::keys(l, Action::Trace),
                 path: &path.to_string_lossy(),
               },
             )
@@ -4326,6 +4425,10 @@ impl Viewer {
               .text_color(rgb(p.muted))
               .child(if expanded { "⌄" } else { "›" })
               .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+              .map(|d| {
+                let name = msg::toggle_item(self.lang, label);
+                hints::hinted(d, ("expand", i), name, None, (Side::Below, 0.), cx)
+              })
           }),
       )
       .child(
@@ -4399,6 +4502,7 @@ impl Render for Viewer {
     }
     let width = f32::from(window.viewport_size().width);
     self.narrow = width < 820.;
+    self.give_tool_back(cx);
     self.settle(window, cx);
     self.shown_zoom = self.view.zoom;
     let entity = cx.entity();
@@ -4425,6 +4529,7 @@ impl Render for Viewer {
       // are not a palm (pen and touch on the Windows canvas come as pointer input, not as presses here)
       .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, window, cx| {
         this.title_drag.set(false);
+        this.dismiss_tooltip(cx);
         // fingers that press do not pan
         this.gestures.clear();
         this.keep_touch_strokes();
@@ -4449,10 +4554,14 @@ impl Render for Viewer {
         MouseButton::Left,
         cx.listener(|this, _, window, cx| this.released_beside_canvas(window, cx)),
       )
-      .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, _| this.keep_touch_strokes()))
+      .capture_key_down(cx.listener(|this, _: &KeyDownEvent, _, cx| {
+        this.keep_touch_strokes();
+        this.dismiss_tooltip(cx);
+      }))
       .on_modifiers_changed(cx.listener(|this, e: &gpui::ModifiersChangedEvent, _, cx| {
         if this.last_modifiers.pressed(e) {
           this.keep_touch_strokes();
+          this.dismiss_tooltip(cx);
         }
         let ctrl = e.modifiers.control || e.modifiers.platform;
         if !ctrl {
@@ -4468,6 +4577,9 @@ impl Render for Viewer {
         let k = &e.keystroke;
         let repeat = e.is_held;
         let ctrl = k.modifiers.control || k.modifiers.platform;
+        if repeat && tool_of(k).is_some_and(|tool| this.tool_keys.holds(tool)) {
+          return;
+        }
         if this.settings_open {
           if k.key == "escape" {
             this.close_panel(window, cx);
@@ -4475,6 +4587,7 @@ impl Render for Viewer {
           }
           if let Some(i) = this.focused_pressure_index(window) {
             let n = PRESSURE_OPTIONS.len();
+            let mut handled = true;
             match (k.key.as_str(), ctrl) {
               ("down" | "right", false) => {
                 let next = (i + 1) % n;
@@ -4505,11 +4618,11 @@ impl Render for Viewer {
                 }
                 cx.notify();
               }
-              (",", true) if !repeat => this.toggle_settings(false, window, cx),
-              _ => {}
+              _ => handled = false,
             }
-            // Do not leak unhandled keys into text_key or canvas shortcuts while focused inside Settings.
-            return;
+            if handled {
+              return;
+            }
           }
         }
         if !ctrl && this.tree_focus.is_focused(window) && !this.editing_text() && this.tree_key(&k.key, cx) {
@@ -4525,55 +4638,71 @@ impl Render for Viewer {
           }
           return;
         }
+        let place = if this.settings_open && this.settings_focus.contains_focused(window, cx) {
+          KeyPlace::Settings
+        } else if this.editing_text() {
+          KeyPlace::TextBox
+        } else {
+          KeyPlace::Page
+        };
         match (k.key.as_str(), ctrl) {
           ("escape", false) if this.sync_open || this.more || !this.layout_commands.is_empty() => {
-            this.close_panel(window, cx)
+            return this.close_panel(window, cx);
           }
-          ("space", false) if this.tree_focus.is_focused(window) => this.pan_keys(true, this.ctrl, cx),
-          ("space" | "enter", false) if !this.focus.is_focused(window) => {}
-          ("escape", false) => this.ignore_pending_text_touch(),
-          (",", true) if !repeat => this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx),
-          ("tab", false) if !this.editing_text() => {
+          ("escape", false) => return this.ignore_pending_text_touch(),
+          ("space" | "enter", false) if !canvas_focused && !this.tree_focus.is_focused(window) => return,
+          ("tab", false) if place != KeyPlace::TextBox => {
             if k.modifiers.shift {
               window.focus_prev(cx);
             } else {
               window.focus_next(cx);
             }
-            cx.notify();
-          }
-          ("space", false) => this.pan_keys(true, this.ctrl, cx),
-          ("o", true) if !repeat => this.prompt_open(k.modifiers.shift, cx),
-          ("0", true) => this.queue_command(|q| q.push_fit_width(), cx),
-          ("z", true) if k.modifiers.shift => this.queue_redo(repeat, cx),
-          ("z", true) => this.queue_undo(repeat, cx),
-          ("t", true) if k.modifiers.shift => this.toggle_trace(cx),
-          ("y", true) => this.queue_redo(repeat, cx),
-          ("delete" | "backspace", false) if canvas_focused => {
-            this.queue_command(|q| q.push_delete_selection(repeat), cx)
+            return cx.notify();
           }
           _ => {}
         }
+        match action_of(e, place) {
+          Some(Action::Hand) => this.pan_keys(true, this.ctrl, cx),
+          Some(Action::Settings) if !repeat => {
+            this.toggle_settings(this.settings_button_focus.is_focused(window), window, cx)
+          }
+          Some(Action::OpenFile) if !repeat => this.prompt_open(false, cx),
+          Some(Action::OpenFolder) if !repeat => this.prompt_open(true, cx),
+          Some(Action::FitWidth) => this.queue_command(|q| q.push_fit_width(), cx),
+          Some(Action::Undo) => this.queue_undo(repeat, cx),
+          Some(Action::Redo) => this.queue_redo(repeat, cx),
+          Some(Action::Trace) => this.toggle_trace(cx),
+          Some(Action::DeleteSelection) if canvas_focused => {
+            this.queue_command(|q| q.push_delete_selection(repeat), cx)
+          }
+          Some(action) if !repeat && let Some(tool) = action.tool() => this.tool_key_down(tool, cx),
+          _ => {}
+        }
       }))
-      .on_key_up(
-        cx.listener(|this, e: &KeyUpEvent, _, cx| match e.keystroke.key.as_str() {
-          "space" => this.pan_keys(false, this.ctrl, cx),
-          "z" => {
-            this.commands.cancel_repeats(KeyGroup::Undo);
-            this.commands.cancel_repeats(KeyGroup::Redo);
+      .on_key_up(cx.listener(|this, e: &KeyUpEvent, _, cx| {
+        if let Some(tool) = tool_of(&e.keystroke) {
+          this.tool_key_up(tool, cx);
+        }
+        for action in Key::named(&e.keystroke.key).into_iter().flat_map(shortcuts::all_of) {
+          match action {
+            Action::Hand => this.pan_keys(false, this.ctrl, cx),
+            Action::Undo => this.commands.cancel_repeats(KeyGroup::Undo),
+            Action::Redo => this.commands.cancel_repeats(KeyGroup::Redo),
+            Action::DeleteSelection => this.commands.cancel_repeats(KeyGroup::Delete),
+            Action::FitWidth => this.commands.cancel_repeats(KeyGroup::Zoom),
+            _ => {}
           }
-          "y" => this.commands.cancel_repeats(KeyGroup::Redo),
-          "delete" | "backspace" => {
-            this.commands.cancel_repeats(KeyGroup::Delete);
-            this.commands.cancel_repeats(KeyGroup::TextEdit);
-          }
-          "left" | "right" | "up" | "down" | "home" | "end" => this.commands.cancel_repeats(KeyGroup::TextMove),
-          "0" => this.commands.cancel_repeats(KeyGroup::Zoom),
-          _ => this.commands.cancel_repeats(KeyGroup::TextEdit),
-        }),
-      )
+        }
+        this.commands.cancel_repeats(match e.keystroke.key.as_str() {
+          "left" | "right" | "up" | "down" | "home" | "end" => KeyGroup::TextMove,
+          _ => KeyGroup::TextEdit,
+        });
+      }))
       .child(title_bar)
       .when(cfg!(any(windows, gui_test)), |d| d.child(self.caption_areas(cx)))
-      .when(compact && self.more, |d| d.child(self.commands(cx)))
+      .when(compact && self.more, |d| {
+        d.child(self.commands(window.viewport_size().height >= px(MENU_KEYS_MIN_HEIGHT), cx))
+      })
       .children(top)
       .child(
         div()
@@ -4603,6 +4732,7 @@ impl Render for Viewer {
               }))
               .on_pinch(cx.listener(|this, e: &PinchEvent, window, cx| {
                 this.gestures.event(Pad::Pinch, e.phase, true, Instant::now());
+                this.dismiss_tooltip(cx);
                 this.drain_pen(cx);
                 if this.inking {
                   return;
@@ -4682,6 +4812,7 @@ impl Render for Viewer {
       .children(self.messages(window, cx))
       .children(chrome::resize_edges(window))
       .map(|d| {
+        let d = d.child(self.tooltip_layer(window, cx));
         #[cfg(gui_test)]
         let d = d.child(self.refreshes.clone().cached(chrome::Refreshes::size()));
         d
@@ -4791,6 +4922,7 @@ pub fn run(mut opts: Options) {
               settings_panel: Rc::default(),
               settings_items: Rc::default(),
               settings_button_focus: cx.focus_handle().tab_stop(true).tab_index(1),
+              settings_focus: cx.focus_handle(),
               settings_option_focus: [2, 3, 4].map(|i| cx.focus_handle().tab_stop(true).tab_index(i)),
               settings_return_focus: None,
               overlays: Vec::new(),
@@ -4857,6 +4989,10 @@ pub fn run(mut opts: Options) {
               changed_since: Vec::new(),
               pen_erases: false,
               tick_scheduled: false,
+              tool_keys: ToolKeys::default(),
+              #[cfg(gui_test)]
+              key_time: None,
+              tooltips: Default::default(),
               rest: RestTimer::new(Instant::now()),
               hold_scheduled: false,
               watch: 0,

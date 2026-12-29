@@ -127,7 +127,12 @@ spelling check on docs and identifiers.
 
 ### M11-8 One implementation, and a test for what still differs
 
-Status: open (user, 2026-12-29, after M18-13).
+Status: in progress (user, 2026-12-29, after M18-13). Done on 2026-12-29 for shared code and desktop: the buttons of the
+pen (M18-13), and the keys, tool keys and tooltip times (M18-14), with contract cases as data files in
+`oxnote-editor/contracts/` that run against the shared code and through the desktop (point 3). Capabilities (4) are
+`oxnote-editor/src/capability.rs`: a case names what it needs (`needs`), `missing` says for each host why it lacks that,
+and only then may the host skip the case; so far the pen's own report and event times that a test chooses. Shortcuts have
+their hosts in the table. The web half of both, the list (1), the other moves (2) and the check (5) are open.
 
 The desktop fix of the side button (M10-11) left the web as it was, with a sentence in the milestone and no open item.
 What pen events mean is decided twice, in `oxnote-desktop/src/pen.rs` and in `web/main.js` with `web/contacts.js`, and no

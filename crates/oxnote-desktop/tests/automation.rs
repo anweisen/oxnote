@@ -511,9 +511,11 @@ fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
   let (_dir, notebook, _, app, mut c) = open_fixture("pen-buttons");
   c.ok(json!({"cmd": "tool", "name": "pen"}));
   let cases: Value = serde_json::from_str(include_str!("../../oxnote-editor/contracts/pen-buttons.json")).unwrap();
-  for case in cases["cases"].as_array().unwrap() {
+  let cases = cases["cases"].as_array().unwrap();
+  let row = |i: usize| 300.0 + 40.0 * i as f32;
+  for (i, case) in cases.iter().enumerate() {
     let mut down = false;
-    for e in case["events"].as_array().unwrap() {
+    for (n, e) in case["events"].as_array().unwrap().iter().enumerate() {
       let phase = match e["tip"].as_str().unwrap() {
         _ if e["lost"] == true => "cancel",
         "lands" => "down",
@@ -533,7 +535,7 @@ fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
       let is = |name: &str| e[name] == true;
       let t = &e["t"];
       let event = json!({"cmd": "pointer", "kind": "pen", "phase": phase, "eraser": is("eraser"),
-        "barrel": is("barrel"), "report": report, "samples": [{"x": 700.0, "y": 700.0, "t_ms": t}]});
+        "barrel": is("barrel"), "report": report, "samples": [{"x": 700.0 + 40.0 * n as f32, "y": row(i), "t_ms": t}]});
       if phase == "down" && was_down {
         // a system that lost a lift takes the contact back before the next one
         c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
@@ -546,6 +548,14 @@ fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
     }
   }
   quit(app, c, &notebook);
+  // a stroke that a button ended stays, one that it took back does not
+  let strokes = stroke_starts(&notebook);
+  for (i, case) in cases.iter().enumerate() {
+    let left = strokes
+      .iter()
+      .filter(|(_, at)| at.0 > 690.0 && (at.1 - row(i)).abs() < 1.0);
+    assert_eq!(case["strokes"], left.count(), "{}", case["name"]);
+  }
 }
 
 #[test]
@@ -4642,7 +4652,8 @@ fn shell_scrolled_pressure() {
   click_settings_button(&mut c);
   let panel = state(&mut c)["settings_panel"].clone();
   let (x, y) = centre(&panel);
-  c.ok(json!({"cmd":"scroll_window","x":x,"y":y,"dy":-600.}));
+  let below = centre(&state(&mut c)["settings_items"]["response:strong"]).1 - y;
+  c.ok(json!({"cmd":"scroll_window","x":x,"y":y,"dy":-below}));
   c.ok(json!({"cmd":"wait_idle"}));
   let strong = state(&mut c)["settings_items"]["response:strong"].clone();
   assert!(centre(&strong).1 < 320., "{strong}");
@@ -7532,4 +7543,471 @@ fn one_page_has_a_singular_opening_status() {
   stop(app, c);
   let status = shown["status"].as_str().unwrap();
   assert!(status.starts_with("1 page, "), "{status}");
+}
+
+/// The same cases as in `oxnote-editor/tests/contracts.rs`, through the keyboard of the app.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_keys_of_the_tools_do_what_the_shared_cases_say() {
+  let (_dir, notebook, _, app, mut c) = open_fixture("tool-keys");
+  let cases: Value = serde_json::from_str(include_str!("../../oxnote-editor/contracts/tool-keys.json")).unwrap();
+  for case in cases["cases"].as_array().unwrap() {
+    c.ok(json!({"cmd": "tool", "name": case["start"]}));
+    for e in case["events"].as_array().unwrap() {
+      let t = &e["t"];
+      // with the character that a system sends along: it is typed where nothing takes the key
+      let key = |name: &str| {
+        let k = e[name].as_str()?;
+        Some(match e["mods"].as_str() {
+          None => format!("{k}->{k}"),
+          Some("altgr") => format!("ctrl-alt-{k}->ł"),
+          Some(m) => format!("{m}-{k}"),
+        })
+      };
+      let caret = state(&mut c)["text_caret"].clone();
+      if let Some(keys) = key("press") {
+        c.ok(json!({"cmd": "key", "keys": keys, "t_ms": t, "types": e["mods"] == "altgr"}));
+      } else if let Some(keys) = key("repeat") {
+        c.ok(json!({"cmd": "key", "keys": keys, "held": true, "t_ms": t}));
+        c.ok(json!({"cmd": "wait_idle"}));
+        assert_eq!(state(&mut c)["text_caret"], caret, "nothing is typed, {}", case["name"]);
+      } else if let Some(keys) = key("release") {
+        c.ok(json!({"cmd": "key_up", "keys": keys, "t_ms": t}));
+      } else if let Some(name) = e["choose"].as_str() {
+        click_control(&mut c, &format!("t-{name}:0"));
+      } else if e["focus"] == "lost" {
+        c.ok(json!({"cmd": "activation", "active": false}));
+        c.ok(json!({"cmd": "activation", "active": true}));
+      } else if e["text"] == "opens" {
+        let canvas = rect_of(&state(&mut c)["canvas"]);
+        let (x, y) = (canvas[0] + canvas[2] - 120., canvas[1] + canvas[3] - 160.);
+        c.ok(json!({"cmd": "click", "x": x, "y": y}));
+      } else if e["text"] == "closes" || e["settings"] == "closes" {
+        c.ok(json!({"cmd": "key", "keys": "escape"}));
+      } else if e["settings"] == "opens" {
+        c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+        c.ok(json!({"cmd": "wait_idle"}));
+        // beyond the choices of the pressure
+        c.ok(json!({"cmd": "key", "keys": "tab"}));
+      } else if e["selects"] == true {
+        c.ok(pointer("pen", "down", &[(520.0, 700.0)], json!({})));
+        c.ok(pointer("pen", "up", &[(520.0, 700.0)], json!({})));
+        c.ok(json!({"cmd": "wait_idle"}));
+        assert_eq!(state(&mut c)["selection_count"], 1, "{}", case["name"]);
+      } else if e["drag"] == "begins" {
+        c.ok(pointer("pen", "down", &[(520.0, 700.0)], json!({})));
+        c.ok(pointer("pen", "move", &[(620.0, 700.0)], json!({})));
+      } else if e["drag"] == "ends" {
+        c.ok(pointer("pen", "up", &[(620.0, 700.0)], json!({})));
+      } else {
+        let phase = if e["stroke"] == "begins" { "down" } else { "up" };
+        let x = if phase == "down" { 500.0 } else { 540.0 };
+        c.ok(pointer("pen", phase, &[(x, 700.0)], json!({})));
+      }
+      if e["at_once"] == true {
+        continue;
+      }
+      c.ok(json!({"cmd": "wait_idle"}));
+      let s = state(&mut c);
+      assert_eq!(s["tool"], e["tool"], "{}: {e}", case["name"]);
+      if e.get("text").is_some() {
+        assert_eq!(
+          s["text_caret"].is_object(),
+          e["text"] == "opens",
+          "{}: {e}",
+          case["name"]
+        );
+      }
+    }
+    assert!(state(&mut c)["text_caret"].is_null(), "{}", case["name"]);
+  }
+  let expected = |tool: &str| {
+    let events = cases["cases"].as_array().unwrap().iter();
+    let events = events.flat_map(|case| case["events"].as_array().unwrap());
+    let (drew, undone): (Vec<_>, Vec<_>) = events
+      .filter(|e| e["drew"] == tool || e["undone"] == tool)
+      .partition(|e| e["drew"] == tool);
+    drew.len() - undone.len()
+  };
+  let count = |tool: InkTool| {
+    let store = Store::open(FsStorage::new(&notebook), Uuid::new_v4()).unwrap();
+    let blocks = store
+      .notebook()
+      .pages()
+      .flat_map(|p| p.blocks.clone())
+      .collect::<Vec<_>>();
+    let strokes = blocks.into_iter().filter_map(|b| match b.content {
+      BlockContent::Ink(ink) => Some(ink.strokes),
+      _ => None,
+    });
+    // the strokes of the test alone are there
+    strokes
+      .flatten()
+      .filter(|s| s.tool == tool && s.points.iter().any(|p| p.y > 690.0 && p.y < 710.0))
+      .count()
+  };
+  stop(app, c);
+  assert_eq!(
+    [InkTool::Pen, InkTool::Pencil].map(count),
+    ["pen", "pencil"].map(expected)
+  );
+}
+
+fn rect_of(v: &Value) -> [f64; 4] {
+  std::array::from_fn(|i| v[i].as_f64().unwrap_or_else(|| panic!("no rectangle: {v}")))
+}
+
+fn center_of(c: &mut Client, control: &str) -> (f64, f64) {
+  let [x, y, w, h] = rect_of(&state(c)["controls"][control]);
+  (x + w / 2.0, y + h / 2.0)
+}
+
+fn click_control(c: &mut Client, control: &str) {
+  let (x, y) = center_of(c, control);
+  c.ok(json!({"cmd": "click", "x": x, "y": y}));
+}
+
+fn hover_control(c: &mut Client, control: &str) {
+  let (x, y) = center_of(c, control);
+  c.ok(json!({"cmd": "hover", "x": x, "y": y}));
+}
+
+/// Waits for the tooltip with this name; an empty one: for none.
+fn tooltip(c: &mut Client, name: &str) -> Value {
+  let started = Instant::now();
+  loop {
+    let tip = state(c)["tooltip"].clone();
+    // drawn as well
+    if tip["name"].as_str().unwrap_or("") == name && (name.is_empty() || !tip["bounds"].is_null()) {
+      return tip;
+    }
+    assert!(started.elapsed() < QUICK, "{name:?} expected, there is {tip}");
+    std::thread::sleep(Duration::from_millis(20));
+  }
+}
+
+fn canvas_frames(c: &mut Client) -> u64 {
+  c.ok(json!({"cmd": "stats"}))["frame_ms"]["n"].as_u64().unwrap()
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn tooltips_name_the_controls_and_their_keys() {
+  let (_dir, _notebook, _, app, mut c) = open_fixture("tooltips");
+  for (dock, width) in [("top", 1500.0), ("left", 1200.0), ("right", 1200.0), ("top", 600.0)] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
+    click_control(&mut c, "settings:0");
+    c.ok(json!({"cmd": "wait_idle"}));
+    let [x, y, w, h] = rect_of(&state(&mut c)["settings_items"][dock]);
+    c.ok(json!({"cmd": "click", "x": x + w / 2.0, "y": y + h / 2.0}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    c.ok(json!({"cmd": "key", "keys": "escape"}));
+    c.ok(json!({"cmd": "tool", "name": "pen"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let frames = canvas_frames(&mut c);
+    let mut controls = vec![
+      ("t-hand:0", "Hand", json!(["Space"])),
+      ("t-pen:0", "Pen", json!(["P"])),
+      ("t-pencil:0", "Pencil", json!(["N"])),
+      ("t-marker:0", "Highlighter", json!(["H"])),
+      ("t-eraser:0", "Eraser", json!(["E"])),
+      ("t-lasso:0", "Lasso", json!(["L"])),
+      ("t-text:0", "Text", json!(["T"])),
+      ("color:1", "Dark grey", Value::Null),
+      ("width:0", "0.25 mm", Value::Null),
+      ("settings:0", "Settings", json!(["Ctrl", ","])),
+      ("navigation:0", "Notebook navigation", Value::Null),
+    ];
+    if width > 1140.0 {
+      controls.push(("redo:0", "Redo", json!(["Ctrl", "Shift", "Z"])));
+      controls.push(("insert:0", "Insert...", Value::Null));
+    }
+    for (control, name, keys) in controls {
+      hover_control(&mut c, control);
+      let tip = tooltip(&mut c, name);
+      assert_eq!(tip["keys"], keys, "{tip}");
+      let [a, b] = ["control", "bounds"].map(|k| rect_of(&tip[k]));
+      assert!(
+        b[0] >= 0.0 && b[1] >= 0.0 && b[0] + b[2] <= width && b[1] + b[3] <= 800.0,
+        "{dock} {tip}"
+      );
+      let apart = b[0] >= a[0] + a[2] || b[0] + b[2] <= a[0] || b[1] >= a[1] + a[3] || b[1] + b[3] <= a[1];
+      assert!(apart, "{dock} {tip}");
+    }
+    assert_eq!(canvas_frames(&mut c), frames, "the canvas is not drawn again for them");
+  }
+  // a low window has no room for key caps in the row of commands
+  c.ok(json!({"cmd": "resize", "width": 800.0, "height": 400.0}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  click_control(&mut c, "more:0");
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["more"], true);
+  hover_control(&mut c, "undo:0");
+  assert_eq!(tooltip(&mut c, "Undo")["keys"], json!(["Ctrl", "Z"]));
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_tooltip_of_a_long_name_wraps() {
+  let dir = TempDir::new("long-name");
+  let notebook = dir.join("long.oxnote");
+  let mut store = Store::create(FsStorage::new(&notebook), Notebook::new("N").id, Uuid::from_u128(1)).unwrap();
+  for (name, pos) in [("many short words ".repeat(12), "a0"), ("one".repeat(60), "a1")] {
+    let section = SectionId::new();
+    let mut op = section_op(section, &name);
+    if let Op::CreateSection { pos: at, .. } = &mut op {
+      *at = pos.into();
+    }
+    store.apply(vec![op, page_op(section, "Page", "a0")], 0).unwrap();
+  }
+  drop(store);
+  let (app, mut c) = start_fixture(&dir, &notebook);
+  for width in [1200.0, 600.0] {
+    c.ok(json!({"cmd": "resize", "width": width, "height": 800.0}));
+    c.ok(json!({"cmd": "wait_idle"}));
+    let shown = state(&mut c)["controls"].clone();
+    let rows = shown.as_object().unwrap().keys().filter(|k| k.starts_with("expand:"));
+    let mut wrapped = 0;
+    for row in rows {
+      c.ok(json!({"cmd": "hover", "x": width - 20.0, "y": 500.0}));
+      hover_control(&mut c, row);
+      let started = Instant::now();
+      let tip = loop {
+        let tip = state(&mut c)["tooltip"].clone();
+        if !tip["bounds"].is_null() {
+          break tip;
+        }
+        assert!(started.elapsed() < QUICK, "{row}: {tip}");
+        std::thread::sleep(Duration::from_millis(20));
+      };
+      let [x, y, w, h] = rect_of(&tip["bounds"]);
+      assert!(x >= 0.0 && x + w <= width && y >= 0.0 && y + h <= 800.0, "{tip}");
+      assert!(w <= f64::from(oxnote_editor::hint::look::MAX_WIDTH), "{tip}");
+      wrapped += usize::from(h > 40.0);
+    }
+    assert_eq!(wrapped, 2, "{shown}");
+  }
+  stop(app, c);
+}
+
+/// What the combinations of `contracts/shortcuts.json` do in a text box, and in the settings.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn alt_gr_types_and_the_settings_keep_the_keys_of_the_page() {
+  let (_dir, _notebook, _, app, mut c) = open_fixture("alt-gr");
+  let cases: Value = serde_json::from_str(include_str!("../../oxnote-editor/contracts/shortcuts.json")).unwrap();
+  let cases = cases["cases"].as_array().unwrap();
+  let press = |c: &mut Client, case: &Value| {
+    let held = case["held"].as_array().unwrap().iter();
+    let held: String = held.map(|h| format!("{}-", h.as_str().unwrap())).collect();
+    let key = case["key"].as_str().unwrap().to_lowercase().replace(' ', "space");
+    let types = case["types"].as_str();
+    let char = types.map_or(String::new(), |t| format!("->{t}"));
+    c.ok(json!({"cmd": "key", "keys": format!("{held}{key}{char}"), "types": types.is_some()}));
+    c.ok(json!({"cmd": "key_up", "keys": format!("{held}{key}")}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  };
+  c.ok(json!({"cmd": "wheel", "x": 400, "y": 300, "dy": 1, "unit": "lines", "ctrl": true}));
+  until_still(&mut c);
+  let before = state(&mut c);
+  let mut expected = String::from("a");
+  c.ok(json!({"cmd": "tool", "name": "text"}));
+  c.ok(json!({"cmd": "type", "x": 300.0, "y": 700.0, "text": "a"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  for case in cases.iter().filter(|case| case["place"] == "text") {
+    let Some(char) = case["types"].as_str() else { continue };
+    press(&mut c, case);
+    expected += char;
+  }
+  c.ok(json!({"cmd": "key", "keys": "shift-home"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let s = state(&mut c);
+  assert_eq!(s["text_caret"]["selected"], expected);
+  assert_eq!(s["zoom"], before["zoom"], "AltGr+0 does not fit the page");
+  c.ok(json!({"cmd": "key", "keys": "escape"}));
+
+  c.ok(json!({"cmd": "tool", "name": "lasso"}));
+  c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  // from the choices of the pressure through everything else that is in the panel
+  for _ in 0..4 {
+    for case in cases.iter().filter(|case| case["place"] == "settings") {
+      if !case["desktop"].is_null() {
+        continue;
+      }
+      press(&mut c, case);
+      let s = state(&mut c);
+      assert_eq!((&s["tool"], &s["zoom"]), (&json!("lasso"), &before["zoom"]), "{case}");
+      assert_eq!(s["settings_open"], true);
+    }
+    c.ok(json!({"cmd": "key", "keys": "tab"}));
+    c.ok(json!({"cmd": "wait_idle"}));
+  }
+  // a shortcut of the window works there
+  c.ok(json!({"cmd": "key", "keys": "ctrl-0"}));
+  until_still(&mut c);
+  assert_ne!(state(&mut c)["zoom"], before["zoom"]);
+  c.ok(json!({"cmd": "key", "keys": "ctrl-,"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["settings_open"], false);
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_pen_in_the_air_gets_tooltips_a_finger_and_a_drag_do_not() {
+  let (_dir, _notebook, _, app, mut c) = open_fixture("tooltip-by");
+  let by = |c: &mut Client, control: &str, by: &str| {
+    let (x, y) = center_of(c, control);
+    c.ok(json!({"cmd": "hover", "x": x, "y": y, "by": by}));
+  };
+  let none = |c: &mut Client, what: &str| {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(700) {
+      assert!(state(c)["tooltip"].is_null(), "{what}: {}", state(c)["tooltip"]);
+      std::thread::sleep(Duration::from_millis(20));
+    }
+  };
+  by(&mut c, "t-pencil:0", "pen");
+  tooltip(&mut c, "Pencil");
+  c.ok(json!({"cmd": "hover", "x": 700.0, "y": 500.0}));
+  tooltip(&mut c, "");
+  std::thread::sleep(Duration::from_millis(350));
+  by(&mut c, "t-pencil:0", "touch");
+  none(&mut c, "a finger");
+
+  // where the finger was, another control comes: GPUI tells of it without an event of the system
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  let (x, y) = center_of(&mut c, "color:1");
+  c.ok(json!({"cmd": "tool", "name": "hand"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  c.ok(json!({"cmd": "hover", "x": x, "y": y, "by": "touch"}));
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  none(&mut c, "a control under a finger that is gone");
+
+  // from the canvas onto the toolbar with the button down
+  let (x, y) = center_of(&mut c, "t-pencil:0");
+  for (phase, x, y) in [("down", 700.0, 500.0), ("move", 690.0, 400.0), ("move", x, y)] {
+    c.ok(json!({"cmd": "mouse", "phase": phase, "x": x, "y": y}));
+  }
+  none(&mut c, "a drag");
+  c.ok(json!({"cmd": "mouse", "phase": "up", "x": x, "y": y}));
+  c.ok(json!({"cmd": "hover", "x": 700.0, "y": 500.0}));
+
+  // a pen that draws while the mouse is moved
+  c.ok(pen("down", &[(500.0, 700.0)]));
+  hover_control(&mut c, "t-pencil:0");
+  none(&mut c, "a stroke");
+  c.ok(pen("up", &[(500.0, 700.0)]));
+
+  // and the mouse has them again
+  c.ok(json!({"cmd": "hover", "x": 700.0, "y": 500.0}));
+  hover_control(&mut c, "t-pencil:0");
+  tooltip(&mut c, "Pencil");
+  let (x, y) = (700.0, 500.0);
+  c.ok(json!({"cmd": "trackpad", "pad": "pinch", "phase": "down", "x": x, "y": y}));
+  tooltip(&mut c, "");
+  stop(app, c);
+}
+
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_tooltip_waits_for_the_pointer_and_goes_with_a_press_a_key_or_a_scroll() {
+  let (_dir, _notebook, _, app, mut c) = open_fixture("tooltip-goes");
+  let away = |c: &mut Client| c.ok(json!({"cmd": "hover", "x": 700.0, "y": 500.0}));
+  let none_for = |c: &mut Client, ms: u64| {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(ms) {
+      assert!(state(c)["tooltip"].is_null(), "{}", state(c)["tooltip"]);
+      std::thread::sleep(Duration::from_millis(20));
+    }
+  };
+  let started = Instant::now();
+  hover_control(&mut c, "t-pen:0");
+  let first = state(&mut c)["tooltip"].clone();
+  assert!(
+    first.is_null() || started.elapsed() >= Duration::from_millis(500),
+    "{first}"
+  );
+  tooltip(&mut c, "Pen");
+  assert!(started.elapsed() >= Duration::from_millis(500));
+  // the next one at once: it is there with the first answer
+  hover_control(&mut c, "t-pencil:0");
+  c.ok(json!({"cmd": "modifiers", "shift": false, "control": false}));
+  assert_eq!(state(&mut c)["tooltip"]["name"], "Pencil");
+  away(&mut c);
+  tooltip(&mut c, "");
+
+  for what in ["press", "key", "modifier", "scroll", "menu", "focus", "pen"] {
+    // so long ago that the next one waits
+    std::thread::sleep(Duration::from_millis(350));
+    hover_control(&mut c, "t-pen:0");
+    tooltip(&mut c, "Pen");
+    let (x, y) = center_of(&mut c, "t-pen:0");
+    match what {
+      "press" => drop(c.ok(json!({"cmd": "click", "x": x, "y": y}))),
+      "key" => drop(c.ok(json!({"cmd": "key", "keys": "x"}))),
+      "modifier" => drop(c.ok(json!({"cmd": "modifiers", "shift": false, "control": true}))),
+      "scroll" => drop(c.ok(json!({"cmd": "scroll_window", "x": x, "y": y, "dy": -10.0}))),
+      "menu" => drop(c.ok(json!({"cmd": "key", "keys": "ctrl-,"}))),
+      "focus" => drop(c.ok(json!({"cmd": "activation", "active": false}))),
+      _ => drop(c.ok(pen("down", &[(500.0, 700.0)]))),
+    }
+    tooltip(&mut c, "");
+    none_for(&mut c, 700);
+    match what {
+      "modifier" => drop(c.ok(json!({"cmd": "modifiers", "shift": false, "control": false}))),
+      "menu" => drop(c.ok(json!({"cmd": "key", "keys": "escape"}))),
+      "focus" => drop(c.ok(json!({"cmd": "activation", "active": true}))),
+      "pen" => drop(c.ok(pen("up", &[(500.0, 700.0)]))),
+      _ => {}
+    }
+    c.ok(json!({"cmd": "wait_idle"}));
+    away(&mut c);
+  }
+
+  // pressed before it showed: none comes
+  std::thread::sleep(Duration::from_millis(350));
+  hover_control(&mut c, "t-pen:0");
+  click_control(&mut c, "t-pen:0");
+  none_for(&mut c, 700);
+  stop(app, c);
+}
+
+/// A selection dragged with the key of the lasso held is dropped where the pointer lets go, then the tool goes back.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn a_tool_key_does_not_end_a_drag_of_the_selection() {
+  let (_dir, _notebook, _, app, mut c) = open_fixture("key-drag");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  pen_stroke(&mut c, json!({}));
+  c.ok(json!({"cmd": "key", "keys": "l", "t_ms": 0}));
+  // a tap on the stroke selects it, the next touch drags it
+  c.ok(pointer("pen", "down", &[(350.0, 315.0)], json!({})));
+  c.ok(pointer("pen", "up", &[(350.0, 315.0)], json!({})));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["selection_count"], 1);
+  c.ok(pointer("pen", "down", &[(350.0, 315.0)], json!({})));
+  c.ok(pointer("pen", "move", &[(350.0, 415.0)], json!({})));
+  c.ok(json!({"cmd": "key", "keys": "e", "t_ms": 500}));
+  c.ok(json!({"cmd": "key_up", "keys": "e", "t_ms": 550}));
+  assert_eq!(state(&mut c)["tool"], "lasso", "another key does nothing now");
+  c.ok(json!({"cmd": "key_up", "keys": "l", "t_ms": 900}));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["tool"], "lasso", "until the drag is over");
+  c.ok(pointer("pen", "up", &[(350.0, 415.0)], json!({})));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["tool"], "pen");
+  // it is where it was dropped
+  c.ok(json!({"cmd": "tool", "name": "lasso"}));
+  c.ok(pointer("pen", "down", &[(350.0, 700.0)], json!({})));
+  c.ok(pointer("pen", "up", &[(350.0, 700.0)], json!({})));
+  c.ok(pointer("pen", "down", &[(350.0, 415.0)], json!({})));
+  c.ok(pointer("pen", "up", &[(350.0, 415.0)], json!({})));
+  c.ok(json!({"cmd": "wait_idle"}));
+  assert_eq!(state(&mut c)["selection_count"], 1);
+  stop(app, c);
 }

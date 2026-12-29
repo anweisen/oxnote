@@ -1,4 +1,5 @@
-use oxnote_i18n::{Lang, msg, resolve};
+use oxnote_editor::shortcuts::Action;
+use oxnote_i18n::{Lang, format, msg, resolve};
 
 pub fn system() -> Lang {
   #[cfg(gui_test)]
@@ -36,12 +37,10 @@ fn environment(languages: &str, all: &str, messages: &str, lang: &str) -> Lang {
   resolve(languages.split(':').filter(|s| !s.is_empty()).chain(set()))
 }
 
-pub fn keys(lang: Lang) -> (&'static str, &'static str) {
-  if cfg!(target_os = "macos") {
-    (msg::key_command(lang), msg::key_mac_shift(lang))
-  } else {
-    (msg::key_ctrl(lang), msg::key_shift(lang))
-  }
+/// The keys of `action`, for a sentence.
+pub fn keys(lang: Lang, action: Action) -> String {
+  let combo = action.combo();
+  combo.map_or_else(String::new, |c| format::keys(lang, cfg!(target_os = "macos"), c))
 }
 
 pub fn title(lang: Lang, title: &str) -> &str {
@@ -81,6 +80,14 @@ mod tests {
     assert_eq!(environment("de", "", "de_DE.UTF-8", "C"), Lang::De);
     assert_eq!(environment("de", "", "", ""), Lang::De);
     assert_eq!(environment("", "", "", ""), Lang::En);
+  }
+
+  #[test]
+  #[cfg(not(target_os = "macos"))]
+  fn sentences_name_the_keys_of_the_table() {
+    assert_eq!(keys(Lang::En, Action::OpenFile), "Ctrl+O");
+    assert_eq!(keys(Lang::De, Action::OpenFolder), "Strg+Umschalt+O");
+    assert_eq!(keys(Lang::De, Action::Trace), "Strg+Umschalt+T");
   }
 
   #[test]

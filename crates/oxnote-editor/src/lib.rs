@@ -5,18 +5,22 @@
 //!
 //! [`Store`]: oxnote_store::Store
 
+pub mod capability;
 mod change;
 mod editor;
 mod geom;
+pub mod hint;
 mod hold;
 mod marks;
 pub mod pen;
 pub mod queue;
 pub mod route;
 pub mod settings;
+pub mod shortcuts;
 mod text;
 mod textbox;
 mod textline;
+mod tool_keys;
 
 pub use editor::{
   Context, Dropped, Editor, EditorError, Item, PDF_PAGE_GAP, PageDelta, PageSnapshot, PdfInsert, PdfInserted,
@@ -29,6 +33,7 @@ pub use queue::{CommandHost, CommandQueue, FlushResult, KeyGroup, QueuedCommand}
 pub use route::{Button, Device, InputRouter, Press, Route, TouchMode};
 pub use settings::{PRESSURE_OPTIONS, Presets, PressureOption, Settings, ToolSettings};
 pub use textbox::{Motion, TextCaret, TextPos};
+pub use tool_keys::{TAP_MS, ToolKeys};
 
 /// Typing pause after which a text box's edits are written to the store.
 pub const TEXT_COMMIT_MS: i64 = 500;

@@ -62,6 +62,9 @@ pub enum Request {
   #[cfg(gui_test)]
   KeyUp {
     keys: String,
+    /// When, instead of now.
+    #[serde(default)]
+    t_ms: Option<u32>,
   },
   Open {
     path: std::path::PathBuf,
@@ -137,6 +140,10 @@ pub enum Request {
   Hover {
     x: f32,
     y: f32,
+    /// What Windows made the mouse event from, while it is handled.
+    #[cfg(gui_test)]
+    #[serde(default)]
+    by: Option<WireKind>,
   },
   /// A key press such as `ctrl-shift-t`, dispatched through the window.
   Key {
@@ -144,6 +151,14 @@ pub enum Request {
     /// A repeat of the key that is held down.
     #[serde(default)]
     held: bool,
+    /// When, instead of now.
+    #[cfg(gui_test)]
+    #[serde(default)]
+    t_ms: Option<u32>,
+    /// What is held chooses the character (`ctrl-alt-7->{`), as Windows says for AltGr.
+    #[cfg(gui_test)]
+    #[serde(default)]
+    types: bool,
   },
   /// Dispatch a modifier change through the window without an ordinary key press.
   Modifiers {
@@ -472,7 +487,15 @@ mod tests {
           shift: true,
         },
       ),
-      (r#"{"cmd":"hover","x":1,"y":2}"#, Request::Hover { x: 1.0, y: 2.0 }),
+      (
+        r#"{"cmd":"hover","x":1,"y":2}"#,
+        Request::Hover {
+          x: 1.0,
+          y: 2.0,
+          #[cfg(gui_test)]
+          by: None,
+        },
+      ),
       (
         r#"{"cmd":"resize","width":800,"height":700}"#,
         Request::Resize {

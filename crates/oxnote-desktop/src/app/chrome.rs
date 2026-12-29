@@ -1,3 +1,4 @@
+use super::hints::hinted;
 use super::*;
 use gpui::WindowControlArea;
 
@@ -184,6 +185,15 @@ pub(super) struct DockState {
 }
 
 const TITLE_HEIGHT: f32 = 36.;
+
+/// Tooltips open towards the page.
+pub(super) fn hint_side(dock: Dock) -> Side {
+  match dock {
+    Dock::Top => Side::Below,
+    Dock::Left => Side::Right,
+    Dock::Right => Side::Left,
+  }
+}
 
 /// The rest of the title bar moves the window.
 const CAPTION: [WindowControlArea; 4] = [
@@ -491,35 +501,51 @@ impl Viewer {
       } else {
         6.
       }))
-      .child(
+      .child(hinted(
         p.toggle("navigation", msg::notebook_navigation(s.lang), s.nav)
           .relative()
           .track_focus(&self.nav_focus)
           .child(bounds_probe(self.nav_button.clone()))
           .aria_expanded(s.nav)
           .on_click(cx.listener(|this, _, window, cx| this.toggle_navigation(window, cx))),
-      )
+        ("navigation", 0),
+        msg::notebook_navigation(s.lang),
+        None,
+        (Side::Below, 2.),
+        cx,
+      ))
       .when(s.compact, |d| {
-        d.child(
+        d.child(hinted(
           p.toggle("more", msg::more(s.lang), s.more)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_more(window, cx))),
-        )
+          ("more", 0),
+          msg::more(s.lang),
+          None,
+          (Side::Below, 2.),
+          cx,
+        ))
       })
-      .when(!s.compact, |d| d.child(self.commands(cx)))
+      .when(!s.compact, |d| d.child(self.commands(false, cx)))
       .child(self.drag_area(&s.name))
       .when_some(s.sync.as_ref(), |d, sync| {
-        d.child(
+        d.child(hinted(
           p.toggle("sync", sync.label, s.sync_open)
             .relative()
             .child(bounds_probe(self.sync_button.clone()))
             .aria_label(sync.summary.clone())
             .when(sync.warns, |b| b.text_color(rgb(p.warning)))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_sync(window, cx))),
-        )
+          ("sync", 0),
+          sync.summary.clone(),
+          None,
+          (Side::Below, 2.),
+          cx,
+        ))
       })
       .child({
         let gear_bounds = self.settings_button.clone();
-        p.toggle("settings", "", s.settings_open)
+        let gear = p
+          .toggle("settings", "", s.settings_open)
           .relative()
           .track_focus(&self.settings_button_focus)
           .size(px(28.0))
@@ -529,7 +555,16 @@ impl Viewer {
           .aria_expanded(s.settings_open)
           .child(bounds_probe(gear_bounds))
           .child(svg().data(GEAR_SVG.as_bytes()).size(px(16.0)).text_color(rgb(p.text)))
-          .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)))
+          .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(true, window, cx)));
+        let name = msg::settings(s.lang);
+        hinted(
+          gear,
+          ("settings", 0),
+          name,
+          Some(Action::Settings),
+          (Side::Below, 2.),
+          cx,
+        )
       })
       .child(self.caption(s, cx))
       .into_any_element()
@@ -594,8 +629,14 @@ impl Viewer {
           Some(path) => msg::loading_file(s.lang, &path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()),
           None if s.open => msg::no_pages(s.lang).to_owned(),
           None => {
-            let (ctrl, shift) = crate::language::keys(s.lang);
-            msg::open_hint(s.lang, msg::OpenHint { ctrl, shift })
+            let [file, folder] = [Action::OpenFile, Action::OpenFolder].map(|a| crate::language::keys(s.lang, a));
+            msg::open_hint(
+              s.lang,
+              msg::OpenHint {
+                file: &file,
+                folder: &folder,
+              },
+            )
           }
         };
         d.child(
@@ -697,15 +738,16 @@ impl Viewer {
           let [hover, pressed] = p.caption_fills(id == "close");
           let look = |[fill, text]: [gpui::Rgba; 2]| move |s: gpui::StyleRefinement| s.bg(fill).text_color(text);
           let glyph = |[_, text]: [gpui::Rgba; 2]| move |s: gpui::StyleRefinement| s.text_color(text);
+          let name = match id {
+            "minimize" => msg::minimize(s.lang), // i18n-ok: control id
+            "maximize" => msg::maximize(s.lang),
+            _ => msg::close(s.lang),
+          };
           div()
             .id(id)
             .group(id)
             .role(gpui::Role::Button)
-            .aria_label(match id {
-              "minimize" => msg::minimize(s.lang), // i18n-ok: control id
-              "maximize" => msg::maximize(s.lang),
-              _ => msg::close(s.lang),
-            })
+            .aria_label(name)
             .occlude()
             .flex()
             .items_center()
@@ -740,6 +782,7 @@ impl Viewer {
                 d.children(svg)
               }
             })
+            .map(|d| hinted(d, (id, 0), name, None, (Side::Below, 0.), cx))
         }),
       )
     })
