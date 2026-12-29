@@ -24,6 +24,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # git dependencies through git itself: Cargo retries a failed connection then, its own git gives up on a TLS error
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "5"
 
 jobs:
   windows:
