@@ -210,7 +210,7 @@
 <script type="module">
   // the scripts and the wasm module only work together: a browser cache must not mix versions after an update
   const scripts = ["main.js", "contacts.js", "shell.js", "icons.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
-    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "pkg/oxnote_web.js"];
+    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "beat-switch.js", "gpu.js", "pkg/oxnote_web.js"];
   // most of what the page waits for: under way while the scripts load. main.js says what went wrong with it
   const load = () => fetch("pkg/oxnote_web_bg.wasm", { cache: "no-cache" });
   const { compileStreaming } = WebAssembly;

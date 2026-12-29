@@ -11,6 +11,11 @@ const STEP_MS = 8;
 // a switch that takes longer is given up, also when only a file or a PDF page does not come; time in which it has to
 // stand back for input does not count
 const LIMIT_MS = 20000;
+// if there is no canvas: a new one that shows nothing within this time gives way to one of the other kind. Twice as long
+// with each try, however slow the device is, and time in which the page is laid out does not count
+const SHOW_MS = 5000;
+// a canvas lost again so soon after a new one: the next try is with the other kind
+const AGAIN_MS = 10000;
 // so long a new canvas may wait for its pictures if the one on the page is lost
 const RESCUE_MS = 1000;
 // between two tries to get a canvas again, doubled each time
@@ -176,6 +181,7 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
   let lostOnce = false;
   // to get a canvas again that failed: every other one with WebGL2
   let tries = 0;
+  let savedAt = -Infinity;
   let last = null;
   let wake = null;
   let drawnAt = 0;
@@ -209,9 +215,12 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
     return !app.due() || (since < 6 && drawnMs < STEP_MS) || since > 120;
   }
 
+  // a try to get a canvas again may take longer than the one before
+  const patience = (ms) => (here.dead ? ms * 2 ** tries : ms);
+
   // returns when a step may come. `gl`: of the new canvas, whose GPU work has to be done: a step would block for it
   async function rest(me, gl = null) {
-    const fence = gl && fenceOf(gl, STEP_LIMIT_MS);
+    const fence = gl && fenceOf(gl, patience(STEP_LIMIT_MS));
     for (await turn(); !me.stop && fence?.busy(); ) await sleep(2);
     fence?.drop();
     for (me.stands = true; !me.stop && !mayStep(); await turn()) await nap();
@@ -224,8 +233,8 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
     return me.watch.run(phase, work);
   }
 
-  // false with WebGPU
-  const isLost = ({ drawn }) => !!drawn.getContext("webgl2")?.isContextLost();
+  const isLost = (side) =>
+    (side === here && app.viewer().lost()) || !!side.drawn.getContext("webgl2")?.isContextLost();
 
   function guard(side, me = null) {
     side.drawn.addEventListener("webglcontextlost", () => {
@@ -255,18 +264,21 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
     broken ||= !lost;
     lostOnce = true;
     side.dead = true;
+    app.viewer().lose();
+    tries = performance.now() - savedAt > AGAIN_MS ? 0 : tries + 1;
     side.worker?.stop();
     [asked, inFlight, again, fences] = [false, 0, false, []];
     if (wanted) pageFrame(app.frame);
-    for (let ms = PAUSE_MS[0]; here === side; ms = Math.min(ms * 2, PAUSE_MS[1])) {
+    for (; here === side; tries++) {
+      if (tries) {
+        await sleep(PAUSE_MS[0]);
+        await pause(Math.min(PAUSE_MS[0] * 2 ** (tries - 1), PAUSE_MS[1]));
+      }
       if (run?.to === "worker") {
         run.halt(CANCELLED);
         await run.over;
       }
-      if (await (run?.over ?? go("direct"))) return;
-      tries++;
-      await sleep(PAUSE_MS[0]);
-      await pause(ms);
+      if (await (run?.over ?? go("direct"))) return void (savedAt = performance.now());
     }
   }
 
@@ -307,9 +319,13 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
 
   async function through(me, halted, unwatch) {
     const { next, watch } = me;
-    let left = LIMIT_MS;
+    let spent = 0;
     const limit = setInterval(() => {
-      if (!me.stands && !document.hidden && (left -= 500) <= 0) me.halt(new Error("the page does not get ready"));
+      const moves = me.laid && here.dead;
+      me.laid = false;
+      if (me.stands || moves || document.hidden) return;
+      const most = here.dead && !me.shows ? patience(SHOW_MS) : patience(LIMIT_MS);
+      if ((spent += 500) >= most) me.halt(new Error("the page does not get ready"));
     }, 500);
     try {
       await Promise.race([prepare(me), halted]);
@@ -369,7 +385,11 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
     for (;;) {
       const phase = await step(me, (did) => did, () => viewer.step_switch(STEP_MS), gl);
       if (phase === "none") throw new Error("the new canvas cannot be drawn to");
-      if (here.dead && performance.now() - me.from > RESCUE_MS && viewer.switch_ready(true)) return;
+      me.laid ||= phase === "layout";
+      if (here.dead && viewer.switch_ready(true) && !isLost(next)) {
+        me.shows = true;
+        if (performance.now() - me.from > RESCUE_MS) return;
+      }
       watch.run("asks", app.asks);
       if (phase === "wait") await nap();
       if (phase !== "ready") continue;
@@ -455,12 +475,15 @@ export function createSwitch(app, { size, monitor, times, pageFrame, cancelFrame
   }
 
   guard(here);
-  if (isLost(here)) rescue(here, new Error("the context is lost"));
+  const lost = () => void (isLost(here) && rescue(here, new Error("the device is lost")));
+  lost();
   tell();
   return {
     on,
     target: () => run?.to ?? (on() ? "worker" : "direct"),
     broken: () => broken,
+    // the viewer's device, maybe
+    lost,
     busy: () => !!run || here.dead || inFlight > 0,
     // for tests: the canvas the viewer draws into
     surface: () => here.drawn,

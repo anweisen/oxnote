@@ -197,6 +197,7 @@ pub struct Viewer {
   /// Hide the tip while frames are slow; tests on a software GPU turn it off.
   paced: bool,
   device_lost: Arc<AtomicBool>,
+  pulse: Pulse,
   /// Repeatable keyboard commands coalesced until the next animation frame.
   commands: CommandQueue,
   /// Whether `frame()` drained queued commands (the page then refreshes toolbar/status/focus).
@@ -238,6 +239,32 @@ struct Side {
   lazy: LazyAssets,
   previewing: bool,
   wet_due: bool,
+  pulse: Pulse,
+}
+
+/// Whether the GPU still shows what it is given. A browser may stop doing so without saying that the device is lost.
+#[derive(Default)]
+struct Pulse {
+  /// Frames in a row without a texture to draw into.
+  blank: u32,
+  /// Set once the GPU is done with what it had when it was asked; `None`: not asked.
+  answered: Option<Arc<AtomicBool>>,
+  asked: f64,
+  /// Time of frames without the answer.
+  silent: f64,
+  last: f64,
+}
+
+/// So many frames in a row without a texture, or so long without an answer from the GPU: the device counts as lost.
+const BLANK_FRAMES: u32 = 60;
+const SILENT_MS: f64 = 4000.0;
+/// The GPU is asked no more often.
+const PULSE_MS: f64 = 1000.0;
+
+fn tell_lost() {
+  if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new("oxnote-device-lost")) {
+    let _ = window.dispatch_event(&event);
+  }
 }
 
 /// The canvas element that is to take over, made ready in short steps ([`Viewer::step_switch`]) while the one on the
@@ -254,6 +281,8 @@ struct Fill {
   work: Option<PageWork>,
   /// The view of the picture in it; `None` if that has to be drawn again.
   drawn: Option<View>,
+  /// Set once the GPU was done with a picture of the page: it can be drawn to.
+  shown: Option<Arc<AtomicBool>>,
   /// Nothing that is here waits for another frame.
   complete: bool,
 }
@@ -395,11 +424,17 @@ impl Gpu {
     let lost = device_lost.clone();
     device.set_device_lost_callback(move |_, _| {
       lost.store(true, Ordering::Relaxed);
-      // no frame may come any more: the page gives the cursor back now
-      if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new("oxnote-device-lost")) {
-        let _ = window.dispatch_event(&event);
-      }
+      tell_lost();
     });
+    if info.backend == wgpu::Backend::Gl {
+      // wgpu panics otherwise, which ends the viewer: a lost context makes any call fail
+      let lost = device_lost.clone();
+      device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        if !lost.load(Ordering::Relaxed) {
+          web_sys::console::error_1(&JsValue::from_str(&e.to_string()));
+        }
+      }));
+    }
     let config = surface
       .get_default_config(&adapter, w.max(1), h.max(1))
       .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?;
@@ -479,6 +514,7 @@ impl Viewer {
       pace: TipPace::default(),
       paced: true,
       device_lost,
+      pulse: Pulse::default(),
       commands: CommandQueue::new(),
       commands_ran: false,
       preparing: None,
@@ -520,10 +556,12 @@ impl Viewer {
               lazy: LazyAssets::default(),
               previewing: false,
               wet_due: false,
+              pulse: Pulse::default(),
             },
             changes: None,
             work: None,
             drawn: None,
+            shown: None,
             complete: false,
           })),
           _ => Switch::Build(Box::new((gpu, builder))),
@@ -547,8 +585,8 @@ impl Viewer {
   }
 
   /// Whether the new canvas may take over: it has a picture of the page as it is now, and nothing that is on screen is
-  /// missing in it or less sharp. `anyhow`: the one on screen is lost, so the page laid out is enough and the rest comes
-  /// with the next frames.
+  /// missing in it or less sharp. `anyhow`: the one on screen is lost, so it is enough that the page is laid out and that
+  /// a picture was drawn; the rest comes with the next frames.
   pub fn switch_ready(&self, anyhow: bool) -> bool {
     let fill = match &self.switch {
       Some(Switch::Fill(fill)) => fill,
@@ -559,6 +597,8 @@ impl Viewer {
       && !self.opening()
       && self.preparing.as_ref().is_none_or(|p| p.for_pause);
     laid_out
+      && !fill.side.gpu.device_lost.load(Ordering::Relaxed)
+      && fill.shown.as_ref().is_some_and(|s| s.load(Ordering::Relaxed))
       && (anyhow
         || fill.complete
           && fill.drawn == Some(self.view)
@@ -595,6 +635,18 @@ impl Viewer {
     }
     self.show_wet();
     true
+  }
+
+  /// Whether nothing drawn into the canvas shows any more: its device or context is gone.
+  pub fn lost(&self) -> bool {
+    self.device_lost.load(Ordering::Relaxed)
+  }
+
+  /// The page knows that it is lost: nothing is drawn until another canvas takes over. Edits go on and still lay the
+  /// page out; a destroyed device takes no calls for that, which a lost WebGL2 context may answer in ways that panic.
+  pub fn lose(&mut self) {
+    self.device_lost.store(true, Ordering::Relaxed);
+    self.device.destroy();
   }
 
   pub fn cancel_switch(&mut self) {
@@ -2135,10 +2187,12 @@ impl Viewer {
     let start_ms = if start_ms.is_finite() { start_ms } else { now_ms() };
     let moving = self.nav.step(&mut self.view, start_ms + FRAME_MS);
     if !self.draw() {
-      return true;
+      // without a device the page goes on, and asks for no frames that show nothing
+      return moving || !self.commands.is_empty() || !self.lost();
     }
     // the browser delays animation frames while the GPU is behind; the display's rate is not known
     let end = now_ms();
+    self.feel_pulse(end);
     self
       .pace
       .frame(end, (end - start).max(waited_ms - DISPLAY_MS), DISPLAY_MS);
@@ -2158,12 +2212,14 @@ impl Viewer {
   /// Whether ink that no frame needs yet still waits: [`Self::send_ink`] once per animation frame without a
   /// [`Self::frame`].
   pub fn ink_waiting(&self) -> bool {
-    self.canvas.ink_waiting()
+    self.canvas.ink_waiting() && !self.lost()
   }
 
   /// Sends some of it. The canvas stays as it is, so the browser has nothing to draw.
   pub fn send_ink(&mut self) {
-    self.canvas.send_ink(&self.queue);
+    if !self.lost() {
+      self.canvas.send_ink(&self.queue);
+    }
   }
 }
 
@@ -2401,6 +2457,10 @@ impl Viewer {
 
   /// Draws the page into the canvas; false if that has no picture to draw into.
   fn draw(&mut self) -> bool {
+    if self.lost() {
+      self.previewing = false;
+      return false;
+    }
     self.send_wet();
     self.canvas.begin_frame(self.nav.velocity_pt_per_s(&self.view));
     let frame = match self.surface.get_current_texture() {
@@ -2408,6 +2468,10 @@ impl Viewer {
       _ => {
         self.surface.configure(&self.device, &self.config);
         self.previewing = false;
+        self.pulse.blank += 1;
+        if self.pulse.blank >= BLANK_FRAMES {
+          self.found_lost();
+        }
         return false;
       }
     };
@@ -2418,7 +2482,51 @@ impl Viewer {
     self.track_uploads(self.canvas.frame_stats().pdf_upload_bytes);
     self.queue.present(frame);
     self.previewing = preview.is_some();
+    self.pulse.blank = 0;
     true
+  }
+
+  fn found_lost(&mut self) {
+    self.lose();
+    tell_lost();
+  }
+
+  /// Asks the GPU now and then whether it is done, and counts the frames without an answer. A lost context of WebGL2 is
+  /// always told.
+  fn feel_pulse(&mut self, now: f64) {
+    if self.webgl {
+      return;
+    }
+    let pulse = &mut self.pulse;
+    // a page that was hidden or rested did not wait
+    let passed = (now - pulse.last).min(50.0);
+    pulse.last = now;
+    match &pulse.answered {
+      Some(answered) if !answered.load(Ordering::Relaxed) => {
+        pulse.silent += passed;
+        if pulse.silent > SILENT_MS {
+          self.found_lost();
+        }
+      }
+      Some(_) if now - pulse.asked < PULSE_MS => {}
+      _ => {
+        let answered = Arc::new(AtomicBool::new(false));
+        let (done, lost) = (answered.clone(), self.device_lost.clone());
+        // not the callback of wgpu: it is called for a promise that was refused, too
+        if let Some(queue) = self.queue.as_webgpu() {
+          let promise = JsFuture::from(queue.on_submitted_work_done());
+          wasm_bindgen_futures::spawn_local(async move {
+            if promise.await.is_ok() {
+              done.store(true, Ordering::Relaxed);
+            } else {
+              lost.store(true, Ordering::Relaxed);
+              tell_lost();
+            }
+          });
+        }
+        (pulse.answered, pulse.asked, pulse.silent) = (Some(answered), now, 0.0);
+      }
+    }
   }
 
   /// Exchanges the canvas and what belongs to it.
@@ -2439,6 +2547,7 @@ impl Viewer {
     swap(&mut self.lazy, &mut side.lazy);
     swap(&mut self.previewing, &mut side.previewing);
     swap(&mut self.wet_due, &mut side.wet_due);
+    swap(&mut self.pulse, &mut side.pulse);
   }
 
   /// Has `f` see the canvas that is to take over, if there is one, in place of the one on the page.
@@ -2489,6 +2598,7 @@ impl Viewer {
       changes,
       work,
       drawn,
+      shown,
       complete,
     } = fill;
     if *changes != Some(self.changes) {
@@ -2520,13 +2630,25 @@ impl Viewer {
         self.surface.configure(&self.device, &self.config);
       }
       self.show_wet();
-      let shown = self.draw();
+      // it is not enough that this one was drawn: it goes over once the GPU has said so
+      self.pulse.answered = None;
+      let done = self.draw();
+      if done {
+        self.feel_pulse(now_ms());
+        let answered = self.pulse.answered.clone();
+        shown.get_or_insert_with(|| answered.unwrap_or_else(|| Arc::new(AtomicBool::new(true))));
+      }
       self.queue_missing();
-      *drawn = shown.then_some(self.view);
-      *complete = shown && !self.canvas.wants_frame();
+      *drawn = done.then_some(self.view);
+      *complete = done && !self.canvas.wants_frame();
       "picture"
     } else if *complete && self.canvas.shows_all_of(&side.canvas) {
-      "ready"
+      let answered = self.pulse.answered.as_ref();
+      if self.webgl || answered.is_some_and(|a| a.load(Ordering::Relaxed)) {
+        "ready"
+      } else {
+        "wait"
+      }
     } else if self.lazy.has_images() {
       self.decode_images();
       *drawn = None;

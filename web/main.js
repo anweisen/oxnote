@@ -4,6 +4,7 @@ import init, { Gpu, Viewer, build_info } from "./pkg/oxnote_web.js";
 
 import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
+import { sturdyBuffers, sturdyContexts } from "./gpu.js";
 import { ask, modalOpen } from "./modal.js";
 import { holdNotices, notice, noticed, solved } from "./notices.js";
 import { scrollBars } from "./scrollbars.js";
@@ -65,7 +66,9 @@ let assetReadsPeak = 0;
 
 function onContextLost() {
   contextLost = true;
+  viewer?.lose();
   showCursor();
+  presenter.lost();
 }
 
 // ?webgl forces WebGL2 (a broken WebGPU, tests)
@@ -95,7 +98,7 @@ const presenter = createPresenter({
     canvas = next;
     forgetRect();
     contextLost = false;
-    // a frame asked for in the canvas before does not come: `due` left would hold up every later one
+    // a frame asked for in the canvas before does not come
     pending = due = false;
     if (!fits) resized();
     else if (now) draw(0);
@@ -204,11 +207,10 @@ function prepareMore() {
 // draws on the next animation frame; keeps drawing while the viewer wants more frames (PDF tiles, images)
 function redraw() {
   if (!viewer) return;
-  const first = !due;
+  if (!due) asked = performance.now();
   due = true;
   prepareMore();
-  if (!first) return;
-  asked = performance.now();
+  // also if it was due before: `pending` alone says that a frame comes
   nextFrame();
 }
 
@@ -262,12 +264,62 @@ function showCursor() {
   $("stage").style.cursor = cursor;
 }
 
-// a lost WebGPU device draws no more frames (the viewer says so)
-window.addEventListener("oxnote-device-lost", showCursor);
+// A WebGPU device is lost, maybe one that was given up (the viewer says so, also from within a call of it): its canvas
+// draws no more frames
+window.addEventListener("oxnote-device-lost", () => {
+  try {
+    showCursor();
+  } catch {}
+  setTimeout(() => viewer?.lost() && presenter.lost());
+});
 // after a crash of the viewer every call fails, before a frame or a move could give the cursor back; after any other
 // error the next one hides it again
 for (const type of ["error", "unhandledrejection"]) {
-  window.addEventListener(type, () => ($("stage").style.cursor = shownCursor = toolCursor));
+  window.addEventListener(type, (e) => {
+    $("stage").style.cursor = shownCursor = toolCursor;
+    const why = e.error ?? e.reason;
+    // a call from within another one says that too, and does no harm
+    if (why instanceof WebAssembly.RuntimeError || /recursive use of an object/.test(why?.message))
+      setTimeout(() => gone() && crashed());
+  });
+}
+
+// whether the viewer crashed within a call: no other one that changes it works any more
+function gone() {
+  try {
+    viewer?.drop_retired();
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+// said again after it was put away, but only for the next press or key: that fails as well
+let crashIsTold = false;
+for (const type of ["pointerdown", "keydown"])
+  window.addEventListener(type, (e) => $("notices").contains(e.target) || (crashIsTold = false), true);
+
+function crashed() {
+  if (crashIsTold) return;
+  crashIsTold = true;
+  // a save that waits for a page finds out, too
+  for (const go of arrivals.splice(0)) go();
+  if (leaving) return;
+  holdNotices(false);
+  status("oxnote stopped working. What was not saved is lost. The page has to be loaded again", "problem", {
+    about: "crash",
+    action: { label: "Load again", run: loadAgain },
+  });
+}
+
+// a save that still runs may have all it needs, however long it takes
+let leaving = false;
+async function loadAgain() {
+  leaving = true;
+  if (running || savingFor)
+    status("saving still goes on. The page is loaded again as soon as it is done", "problem", { about: "crash" });
+  for (let last; last !== saving; ) await Promise.allSettled([(last = saving)]);
+  location.reload();
 }
 
 // so long after the last frame, tiles loaded for scrolling are freed
@@ -1628,8 +1680,9 @@ const soon = () => new Promise((go) => setTimeout(go, 50));
 // until no stroke is drawn and the page that was opened is there
 async function idle() {
   for (;;) {
-    if (inking) await soon();
-    else if (viewer.opening()) await pageHere();
+    // fails if the viewer crashed: what is drawn then never ends
+    if (viewer.opening()) await pageHere();
+    else if (inking) await soon();
     else return;
   }
 }
@@ -2305,20 +2358,80 @@ function input() {
     redrawInput();
   };
   document.addEventListener("visibilitychange", shownOrHidden);
+  // what was on the canvas may be gone by then
+  const back = () => {
+    if (document.hidden || !viewer) return;
+    if (pending) presenter.again(onFrame);
+    redraw();
+  };
+  document.addEventListener("visibilitychange", back);
+  window.addEventListener("pageshow", (e) => e.persisted && back());
   // the browser asks before it closes the tab: with the tab goes what is not saved, and the lock, while the file may
   // still be replaced
-  window.addEventListener("beforeunload", (e) => (running || savingFor || (viewer && unsaved())) && e.preventDefault());
+  window.addEventListener("beforeunload", (e) => {
+    if (running || savingFor || (viewer && !gone() && unsaved())) e.preventDefault();
+  });
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
   new ResizeObserver(() => viewer && resized()).observe(stage);
 }
 
+// a WebGPU that fails or never answers gives way to WebGL2, a WebGL2 that fails to the next one; each has a canvas of its
+// own. A context that was lost is no reason to give up, as many as it takes
+const START_MS = 10000;
+const START_TRIES = 3;
+const START_PAUSE_MS = [250, 8000];
+async function newViewer() {
+  let left = window.WebGL2RenderingContext ? START_TRIES : 1;
+  let had = false;
+  for (let gl = webgl, ms = START_PAUSE_MS[0]; ; gl = true) {
+    const over = new AbortController();
+    // the WebGL2 context the viewer draws with, also where it takes one for want of WebGPU
+    let context = null;
+    canvas.getContext = function (kind, ...a) {
+      const got = HTMLCanvasElement.prototype.getContext.call(this, kind, ...a);
+      if (kind === "webgl2") context = got;
+      return got;
+    };
+    const made = Viewer.create(canvas, gl);
+    let timer = 0;
+    // a viewer that crashes over a lost context never answers
+    const failed = new Promise((_, fail) => {
+      canvas.addEventListener("webglcontextlost", () => fail(), over);
+      if (!gl) timer = setTimeout(fail, START_MS);
+    });
+    try {
+      const v = await Promise.race([made, failed]);
+      if (!context?.isContextLost()) return v;
+      throw undefined;
+    } catch (e) {
+      console.warn(`${gl ? "WebGL2" : "WebGPU"} does not start:`, e ?? "it is lost, or does not answer");
+      made.then((v) => v.free(), () => {});
+      if (gl && (context ? !context.isContextLost() : !had) && --left <= 0) throw e;
+      had ||= !!context;
+    } finally {
+      clearTimeout(timer);
+      over.abort();
+      delete canvas.getContext;
+    }
+    if (gl || context) {
+      await new Promise((done) => setTimeout(done, ms));
+      ms = Math.min(ms * 2, START_PAUSE_MS[1]);
+    }
+    const next = canvas.cloneNode();
+    canvas.replaceWith(next);
+    canvas = next;
+  }
+}
+
 async function main() {
+  sturdyBuffers();
+  sturdyContexts();
   const early = presenter.early();
   const wasm = await init({ module_or_path: window.wasmModule });
   $("build").textContent = `oxnote ${build_info()}`;
   [canvas.width, canvas.height] = presenter.size();
   try {
-    viewer = await Viewer.create(canvas, webgl);
+    viewer = await newViewer();
   } catch (e) {
     status(`no WebGPU or WebGL2: ${e}`);
     $("hint").textContent = "This browser cannot draw notebooks: it has neither WebGPU nor WebGL2.";

@@ -13,6 +13,15 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 
+// WebGPU in software; without Vulkan the device is lost with the first frame that is to be shown
+const GPU_ARGS = [
+  "--use-angle=swiftshader",
+  "--enable-unsafe-swiftshader",
+  "--enable-unsafe-webgpu",
+  "--use-webgpu-adapter=swiftshader",
+  "--enable-features=Vulkan",
+  "--use-vulkan=swiftshader",
+];
 const PAGE_ONLY = "#over, #beattimes { opacity: 0 !important }";
 
 async function quiet(page) {
@@ -139,7 +148,7 @@ const CAPTURE_OFFSCREEN_INIT = () => {
   window.OffscreenCanvas.prototype = Real.prototype;
 };
 
-module.exports = Object.assign(beatChecks, { quiet, PAGE_ONLY, THROTTLE_INIT, CAPTURE_OFFSCREEN_INIT, turned });
+module.exports = Object.assign(beatChecks, { quiet, PAGE_ONLY, THROTTLE_INIT, CAPTURE_OFFSCREEN_INIT, GPU_ARGS, turned });
 
 async function beatChecks({
   browser,
@@ -177,7 +186,7 @@ async function beatChecks({
     await page.close();
   }
 
-  // 1. Normal 60 Hz device: stays direct, never spawns beat-worker, never fetches beat-switch.js or beat-worker.js
+  // 1. Normal 60 Hz device: stays direct, never spawns or fetches beat-worker.js
   {
     const beatRequests = [];
     setBeatRoute((req) => {
@@ -200,7 +209,7 @@ async function beatChecks({
     if (stats) {
       check(stats.mode === "direct", `beat default: normal 60 Hz stays direct (${stats.mode})`);
       check(!stats.loaded && !stats.worker, `beat default: no worker spawned (${JSON.stringify(stats)})`);
-      check(beatRequests.length === 0, `beat default: beat-switch.js and beat-worker.js never fetched (${beatRequests.length})`);
+      check(beatRequests.length === 0, `beat default: beat-worker.js never fetched (${beatRequests.length})`);
     }
     const sends = await page.evaluate(() => {
       const v = window.oxnote.viewer(), gl = WebGL2RenderingContext.prototype, was = {};

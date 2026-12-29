@@ -10,7 +10,7 @@ const ALLOWED: &[(&str, usize)] = &[
   ("crates/oxnote-web/src/notebook.rs", 4),
   ("crates/oxnote-web/src/viewer.rs", 5),
   ("web/index.html", 94),
-  ("web/main.js", 78),
+  ("web/main.js", 81),
   ("web/menu.js", 1),
   ("web/notices.js", 4),
   ("web/settings.js", 27),

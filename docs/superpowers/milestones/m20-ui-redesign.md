@@ -121,4 +121,6 @@ Status: built 2026-12-29, last check on a phone open.
 
 Browsers of iOS halve the page's frame rate in battery saver. While they do, a worker gives the beat and shows the
 pictures the page draws. Everywhere else nothing changes. Measured on a phone at 60 frames per second.
+A canvas that is lost or stands still is replaced since 2026-12-29, with WebGPU and WebGL2; before, the next upload to a
+lost WebGPU device ended the viewer.
 Design, switch rules and tests: `docs/superpowers/specs/2026-12-04-m8-web-design.md`.

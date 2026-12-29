@@ -53,7 +53,7 @@ const types = {
 let trapWorker = false;
 // while set, web/pkg is served without this method of Viewer, as if built before the page began to call it
 let oldPkg = null;
-// while set, sees requests for web/beat-worker.js and web/beat-switch.js, and answers those it returns true for
+// while set, sees requests for web/beat-worker.js, and answers those it returns true for
 let beatRoute = null;
 const trap = 'if (data.type === "render") throw new WebAssembly.RuntimeError("unreachable");';
 // paths answered with 404; an installed Edge or Chrome asks for /favicon.ico, the headless shell does not
@@ -75,7 +75,7 @@ const server = http.createServer((req, res) => {
     check(patched !== src, "the PDF worker can be patched to trap");
     return res.end(patched);
   }
-  if (beatRoute && /beat-(worker|switch)\.js$/.test(p)) {
+  if (beatRoute && p.endsWith("beat-worker.js")) {
     if (beatRoute(req, res, p, fs)) return;
   }
   if (oldPkg && p.endsWith("oxnote_web.js")) {
@@ -296,7 +296,8 @@ async function start(browser, errors, query = "", initScripts = []) {
     };
   });
   const beat = process.env.BEAT && !query.includes("beat=") ? `&beat=${process.env.BEAT}` : "";
-  await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl${beat}${query}`);
+  const gpu = query.includes("&webgpu") ? "" : "webgl";
+  await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?${gpu}${beat}${query}`);
   await page.waitForFunction(() => /ready|no WebGPU/.test(document.getElementById("status").textContent), null, {
     timeout: 60000,
   });
@@ -535,8 +536,14 @@ async function hoverChecks(browser, errors) {
   check(lost === "grab", `hover: a lost WebGPU device gives the cursor back at once (${lost})`);
   await penAt("mouseMoved", x + 30, y, false);
   await is(true, "none", "the pen's tip");
-  await page.evaluate(() => window.oxnote.presenter.surface().dispatchEvent(new Event("webglcontextlost")));
-  await is(true, "grab", "a lost context gives the cursor back");
+  const gone = await page.evaluate(() => {
+    window.oxnote.presenter.surface().dispatchEvent(new Event("webglcontextlost"));
+    return document.getElementById("stage").style.cursor;
+  });
+  check(gone === "grab", `hover: a lost context gives the cursor back (${gone})`);
+  await page.waitForFunction(() => window.oxnote.presenter.stats().switches && window.oxnote.quiet(), null, { polling: 20 });
+  await penAt("mouseMoved", x + 34, y, false);
+  await is(true, "none", "the tip shows in the canvas that took its place");
   await page.close();
 }
 
@@ -672,7 +679,7 @@ server.listen(0, async () => {
       check(errors.length === 0, errors.join(" | ") || "no page errors");
       return;
     }
-    for (const part of ["beat", "faults", "table"].filter((name) => !only || only === name)) {
+    for (const part of ["beat", "faults", "losses", "table"].filter((name) => !only || only === name)) {
       await require(`./${part}.js`)({
         browser,
         start,
@@ -687,7 +694,7 @@ server.listen(0, async () => {
         setBeatRoute: (fn) => (beatRoute = fn),
       });
     }
-    if (["beat", "faults", "table"].includes(only)) {
+    if (["beat", "faults", "losses", "table"].includes(only)) {
       check(errors.length === 0, errors.join(" | ") || "no page errors");
       return;
     }

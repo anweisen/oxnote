@@ -1,8 +1,11 @@
 // Browsers that save battery (iOS) halve the page's animation frames, but not those of a worker. This tells such a
-// halving from slow frames and slow displays, and only then loads beat-switch.js, which moves the canvas over to a
-// worker's frames and back. Else the page draws as without it.
+// halving from slow frames and slow displays, and only then has beat-switch.js move the canvas over to a worker's
+// frames and back. Else the page draws as without it.
 //
 // Only a halving to 30 frames a second counts. 120 to 60 is not worth another canvas: 60 is smooth.
+//
+// beat-switch.js is there from the start: a canvas that is lost needs it, and the network may be gone by then.
+import { createSwitch } from "./beat-switch.js";
 
 // two frames at 60 Hz, with some room; anything slower is not a halving
 const HALVED_MS = [27, 52];
@@ -12,6 +15,8 @@ const PROBE_FRAMES = 8;
 const PROBE_SETTLES = 2;
 // a frame that takes this long says nothing about the display
 const HEAVY_MS = 8;
+// a load of beat-worker.js that takes longer has failed
+const LOAD_MS = 10000;
 // so many frames in a row that are 33 ms apart make a probe worth it
 const STREAK = 8;
 const STREAK_GAP_MS = 5000;
@@ -111,7 +116,7 @@ export function createPresenter(app) {
     "transferControlToOffscreen" in HTMLCanvasElement.prototype &&
     "transferToImageBitmap" in OffscreenCanvas.prototype;
   const monitor = createMonitor();
-  // beat-switch.js, once it is needed
+  // made once it is needed
   let far = null;
   let loading = null;
   let probing = false;
@@ -125,15 +130,17 @@ export function createPresenter(app) {
     return [Math.max(1, Math.round(r.width * dpr)), Math.max(1, Math.round(r.height * dpr)), dpr];
   };
 
+  const switcher = () =>
+    (far ??= createSwitch(app, { size, monitor, times: params.has("beattimes"), pageFrame, cancelFrame }));
+
+  // only a switch to the worker needs this
   function load() {
-    loading ??= (async () => {
-      // like index.html does for the scripts of the start
-      const files = ["beat-switch.js", "beat-worker.js"].map((f) => new URL(f, import.meta.url));
-      await Promise.all(files.map((f) => fetch(f, { cache: "no-cache" }).then((r) => r.arrayBuffer())));
-      const { createSwitch } = await import("./beat-switch.js");
-      far = createSwitch(app, { size, monitor, times: params.has("beattimes"), pageFrame, cancelFrame });
-      return far;
-    })();
+    if (loading) return loading;
+    // like index.html does for the scripts of the start
+    const fresh = { cache: "no-cache", signal: AbortSignal.timeout(LOAD_MS) };
+    loading = fetch(new URL("beat-worker.js", import.meta.url), fresh)
+      .then((r) => r.arrayBuffer())
+      .then(switcher);
     // a load that failed is tried again at the next need
     loading.catch(() => (loading = null));
     return loading;
@@ -175,7 +182,13 @@ export function createPresenter(app) {
     }
   }
 
+  // the canvas on the page may be lost: then there has to be another one, whatever it takes
+  function lost() {
+    if (app.viewer().lost()) switcher().lost();
+  }
+
   return {
+    lost,
     // on the worker's side
     far: () => far?.on() ?? false,
     busy: () => far?.busy() ?? !!loading,
@@ -186,6 +199,9 @@ export function createPresenter(app) {
 
     // once the viewer is there
     ready(early) {
+      // a context lost while the viewer was made: nobody listened yet
+      if (app.canvas().getContext("webgl2")?.isContextLost()) app.contextLost();
+      else lost();
       if (!able) return;
       if (params.has("beattimes")) load();
       if (policy === "worker") load().then((f) => f.go("worker"));
@@ -198,6 +214,13 @@ export function createPresenter(app) {
     schedule(frame) {
       if (far?.on()) far.schedule();
       else pageFrame(frame);
+    },
+
+    // the page is there again: a frame that was asked for before may never come
+    again(frame) {
+      if (far?.on()) return;
+      cancelFrame();
+      pageFrame(frame);
     },
 
     // the page's own work besides frames

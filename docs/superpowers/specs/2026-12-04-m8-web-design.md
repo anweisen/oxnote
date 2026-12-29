@@ -292,10 +292,10 @@ In battery saver iOS gives a page only every second animation frame (30 a second
 While that is so, the page draws into an `OffscreenCanvas` and a worker shows the pictures and gives the beat.
 
 - **Who gets it:** only pages whose frames are halved to 30 a second. 120 to 60 is not worth another canvas. All others
-  draw into the canvas on the page as before: no worker, no `OffscreenCanvas`, only `web/beat.js` is loaded, which
+  draw into the canvas on the page as before: no worker, no `OffscreenCanvas`, only `web/beat.js` runs, which
   looks at the time between frames that are drawn anyway, and at eight empty ones at the start and when the page comes
   back to the front. Frames that took long, a page being opened and a hidden tab say nothing. If it looks like a
-  halving, `web/beat-switch.js` is loaded and a worker's frames are compared (below 22 ms and the page's at least 1.6
+  halving, `web/beat-worker.js` is loaded and a worker's frames are compared (below 22 ms and the page's at least 1.6
   times as long: else it is a slow display).
 - **Drawing:** always WebGL2: with WebGPU taking the picture took 44 ms on an iPhone 12 mini (19 frames a second), with
   WebGL2 2 ms (60). A picture goes to `web/beat-worker.js`, which shows it in a `bitmaprenderer` canvas; at most one is
@@ -318,10 +318,30 @@ While that is so, the page draws into an `OffscreenCanvas` and a worker shows th
   there is one: after 0.25 to 8 s, at once if the user does something, every other time with WebGL2. This one takes over
   with the page laid out, at the latest after 1 s: what is missing comes with its frames. After that the page stays
   with its own frames, except after the first lost context.
+- **A lost canvas (2026-12-29)** is replaced on every side and in every browser, also where nothing was switched before:
+  what that takes (`web/beat-switch.js`) is loaded with the page, so it needs no network. The viewer knows whether the device it draws
+  with is lost (`Viewer::lost`): told by the browser, after 60 frames in a row without a texture, or after 4 s of frames
+  in which a WebGPU gave no answer. It draws nothing until another canvas is there; input, edits and saving go on.
+  A new canvas goes over only after it was drawn to and, with WebGPU, the GPU was done with it. One that does not get
+  there (5 s for the first, twice as long with each, without a limit) gives way to the other kind; after the first try
+  there is a pause, longer each time. Time in which the page is laid out does not count, so a slow device gets there,
+  too. A WebGPU that refuses an answer is lost at once (wgpu calls back for that as if it were done, so the viewer asks
+  the browser itself).
+- **At the start** a WebGPU that fails or does not answer for 10 s gives way to WebGL2. A WebGL2 context lost at any time
+  until the viewer is there is replaced by one in a new canvas, after 0.25 to 8 s, as many as it takes. That the browser
+  cannot draw is only said if it gives no context three times and never gave one, or if one that is not lost fails.
+- **No call may panic** on a lost device: a panic ends the viewer for good. wgpu and glyphon unwrap what mapped buffers
+  throw, so `web/gpu.js` gives them memory of the page in that case, and an object made before where a lost WebGL2 context
+  makes none; errors of a WebGL2 device are logged. One place
+  keeps calls away from a lost device: `Viewer::lose` destroys it, and wgpu refuses them before they reach the browser.
+  What lays a page out must not map a buffer at creation, which panics on a destroyed device; text does, but only while
+  drawing. If the viewer ends nevertheless, a notice says so and offers to load the page again, after a save that runs, however long that takes.
+- **One flag asks for frames:** `pending` in `web/main.js`. After any switch or loss, input leads to a frame.
 - **For tests:** `?beat=worker` and `?beat=direct` force a side, `?beattimes` shows what a switch took. Checks:
-  `web/test/beat.js`, `web/test/faults.js` and `web/test/table.js`, which has every fault happen at every step of a
-  switch (`ONLY=beat`, `ONLY=faults`, `ONLY=table`, 3 to 4 minutes); `BEAT=worker` runs all other browser checks
-  on the worker's side.
+  `web/test/beat.js`, `web/test/faults.js`, `web/test/losses.js` (also with WebGPU, in software) and
+  `web/test/table.js`, which has every fault happen at every step of a switch (`ONLY=beat`, `ONLY=faults`,
+  `ONLY=losses`, `ONLY=table`, the last one 5 to 8 minutes); `BEAT=worker` runs all other browser checks on the
+  worker's side.
 - **Cost without battery saver:** ink on WebGL2 now has the coverage shader of the other platforms, which takes about
   2 ms more to compile at the start (5 to 10 at a fourth of the CPU speed). The wasm module is therefore fetched and
   compiled along with the scripts instead of after them, which makes up for it, and saves about 100 ms at 30 ms latency

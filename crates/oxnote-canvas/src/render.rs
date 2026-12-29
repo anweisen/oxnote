@@ -510,16 +510,20 @@ fn flat_gpu(device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>,
   LevelGpu { shapes, windows: None }
 }
 
-/// The rects of the page's pictures.
-fn quads(device: &wgpu::Device, scene: &Scene) -> Option<wgpu::Buffer> {
+/// The rects of the page's pictures. Not mapped: a lost device gives no memory for that, and wgpu panics then.
+fn quads(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene) -> Option<wgpu::Buffer> {
   let rect = |r: Rect| [r.origin.x, r.origin.y, r.size.width, r.size.height];
   let rects: Vec<[f32; 4]> = scene.images.iter().map(|q| rect(q.rect)).collect();
   (!rects.is_empty()).then(|| {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    let bytes = bytemuck::cast_slice(&rects);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
       label: Some("oxnote image quads"),
-      contents: bytemuck::cast_slice(&rects),
-      usage: wgpu::BufferUsages::VERTEX,
-    })
+      size: bytes.len() as u64,
+      usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+      mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytes);
+    buffer
   })
 }
 
@@ -1955,7 +1959,7 @@ impl Renderer {
     let same = |t: u32, b: &InkBuffer| scene.ink.tiles.get(t as usize).is_some_and(|n| b.holds(n.print));
     tiles.retain(|t, gpu| same(t, &gpu.shapes));
     let filling = filling.filter(|f| same(f.tile, &f.buffer));
-    let quads = quads(device, scene);
+    let quads = quads(device, queue, scene);
     let textures = vec![None; decoded.len()];
     self.pending_images = decoded.into_iter().enumerate().collect();
     self.page = Some(PageGpu {
@@ -1993,7 +1997,7 @@ impl Renderer {
     page.boxes = scene.boxes.iter().map(|b| b.image).collect();
     page.placeholders = None;
     if !todo.images.is_empty() {
-      page.quads = quads(device, scene);
+      page.quads = quads(device, queue, scene);
     }
     let sent = match &mut page.flat.shapes {
       Some(b) if !todo.flat_all && b.len() as usize >= scene.flat.len() => {

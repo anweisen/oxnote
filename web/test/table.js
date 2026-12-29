@@ -2,6 +2,7 @@
 // "direct, picture, an edit"): at the end there is one canvas of the size of the stage that shows what is drawn, and a
 // swap lacks nothing that comes later.
 const { cpus } = require("node:os");
+const { GPU_ARGS } = require("./beat.js");
 const { COUNT_WORKERS_INIT } = require("./faults.js");
 
 // what may happen to a switch, at any of its steps. Each one gets what `TABLE_INIT` keeps: the contexts and canvases, the
@@ -29,6 +30,14 @@ const FAULTS = {
   },
   "an edit": (t) => t.stroke(300),
 };
+// with WebGPU in place of WebGL2 on the page's side
+const WITH_WEBGPU = [
+  "the new context is lost",
+  "the old context is lost",
+  "no context for a while",
+  "the stage gets another size",
+  "an edit",
+];
 const LOST = ["the old context is lost", "no context for a while"];
 const STEPS = ["start", "begin", "pipelines", "warmup", "layout", "picture", "ready", "commit", "after"];
 const WORKER_STEPS = ["canvas", "take", "shown"];
@@ -49,6 +58,16 @@ const TABLE_INIT = () => {
       const gl = real.call(this, kind, ...a);
       if (gl && !known) t.contexts.push(gl);
       return gl;
+    };
+  }
+  // a device is lost and refused like a context
+  if (window.GPUAdapter) {
+    const request = GPUAdapter.prototype.requestDevice;
+    GPUAdapter.prototype.requestDevice = async function (...a) {
+      if (performance.now() < t.refuse) throw new Error("simulated");
+      const device = await request.apply(this, a);
+      t.contexts.push({ getExtension: () => ({ loseContext: () => device.destroy() }) });
+      return device;
     };
   }
   const gl = WebGL2RenderingContext.prototype;
@@ -104,7 +123,7 @@ const TABLE_INIT = () => {
   t.pixels = () => {
     const from = document.getElementById("canvas");
     // what the browser has painted is gone from a canvas on the page
-    if (window.oxnote.presenter.stats().mode === "direct") t.viewer.frame(performance.now(), 0);
+    if (window.oxnote.presenter.stats().mode === "direct") t.frame(performance.now(), 0);
     const c = document.createElement("canvas");
     [c.width, c.height] = [from.width, from.height];
     const g = c.getContext("2d", { willReadFrequently: true });
@@ -133,13 +152,18 @@ const TABLE_INIT = () => {
     const wrong = [];
     if (to === "direct" && !(await presenter.go("worker"))) return ["no worker at first"];
     if (!(await t.settled(8000))) return ["not quiet at first"];
-    t.old = presenter.surface().getContext("webgl2");
+    t.old = presenter.surface().getContext("webgl2") ?? t.contexts.at(-1);
+    t.frame = v.frame.bind(v);
+    let frames = 0;
+    v.frame = (...a) => (frames++, t.frame(...a));
     for (const name of ["begin_switch", "step_switch", "commit_switch"]) {
       const real = v[name].bind(v);
       v[name] = (...a) => {
         if (name !== "step_switch") step(name.split("_")[0]);
         const did = real(...a);
         if (name === "step_switch") step(did);
+        // the canvas that goes has a frame to come yet
+        if (name === "commit_switch") window.oxnote.setTool("hand");
         return did;
       };
     }
@@ -166,6 +190,12 @@ const TABLE_INIT = () => {
     }
     if (px < 50) wrong.push("a stroke does not show");
     await t.settled(15000);
+    frames = 0;
+    window.oxnote.setTool("hand");
+    for (const end = performance.now() + 5000; !frames && performance.now() < end; )
+      await new Promise((done) => setTimeout(done, 20));
+    if (!frames) wrong.push("input does not lead to a frame");
+    await t.settled(15000);
     const stats = presenter.stats();
     const stage = document.getElementById("stage").getBoundingClientRect();
     const canvas = document.getElementById("canvas");
@@ -184,21 +214,27 @@ module.exports = async function tableChecks({ browser, start, check, pickFolder,
   const rows = [];
   for (const to of ["worker", "direct"])
     for (const when of to === "worker" ? [...STEPS, ...WORKER_STEPS] : STEPS)
-      for (const what of Object.keys(FAULTS)) rows.push([to, when, what]);
+      for (const what of Object.keys(FAULTS)) {
+        rows.push([to, when, what, "WebGL2"]);
+        if (WITH_WEBGPU.includes(what)) rows.push([to, when, what, "WebGPU"]);
+      }
   const failed = [];
   const table = rows.filter((row) => row.join(", ").includes(process.env.CASE ?? ""));
   let done = 0;
   // a browser each: its canvases share one software GPU
   const lane = async () => {
-    const own = await browser.browserType().launch({ args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+    const own = await browser.browserType().launch({ args: GPU_ARGS });
     for (let row; (row = table.shift()); done++) {
-      const [to, when, what] = row;
+      const [to, when, what, gpu] = row;
       let wrong;
-      const page = await start(own, errors, "&beat=direct", [COUNT_WORKERS_INIT, TABLE_INIT]);
+      const page = await start(own, errors, `&beat=direct${gpu === "WebGPU" ? "&webgpu" : ""}`, [COUNT_WORKERS_INIT, TABLE_INIT]);
       try {
         await pickFolder(page, notebook);
         await page.click("#fit");
-        const whole = !LOST.includes(what) && !["commit", "after"].includes(when) && what !== "the stage gets another size";
+        // a device lost right before the swap: nobody can know
+        const late = gpu === "WebGPU" && when === "ready" && what === "the new context is lost";
+        const same = !LOST.includes(what) && what !== "the stage gets another size";
+        const whole = same && !late && !["commit", "after"].includes(when);
         wrong = await page.evaluate(
           ([to, when, what, code, whole]) => window.table.row(to, when, (0, eval)(code), whole),
           [to, when, what, String(FAULTS[what]), whole],
