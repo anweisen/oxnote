@@ -19,16 +19,20 @@ env:
   # git dependencies through git itself: Cargo retries a failed connection then, its own git gives up on a TLS error
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_NET_RETRY: "5"
+  # file and line in backtraces stay; without the rest target/ and its cache are far smaller (10 GB for all caches)
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
-  # Prose-only changes (*.md, docs/, LICENSE*) skip the Rust jobs. An unknown range (new branch, force push, manual
-  # run) runs everything.
+  # Prose-only changes (*.md, docs/, LICENSE*) skip the Rust and the web jobs, changes in web/ alone the Rust jobs: no
+  # Rust code reads web/ but `xtask i18n`, which the gate runs. An unknown range (new branch, force push, manual run)
+  # runs everything.
   changes:
     name: changes
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      web: ${{ steps.diff.outputs.web }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,6 +46,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           rust=true
+          web=true
           range=
           case "$EVENT" in
             push)
@@ -53,14 +58,14 @@ jobs:
                 range="$PR_BASE...$PR_HEAD"
               fi ;;
           esac
-          if [ -n "$range" ] && files=$(git diff --name-only "$range") && [ -n "$files" ]; then
+          if [ -n "$range" ] && files=$(git diff --no-renames --name-only "$range") && [ -n "$files" ]; then
             printf '%s\n' "$files"
-            if ! printf '%s\n' "$files" | grep -qvE '(\.md$|^docs/|^LICENSE)'; then
-              rust=false
-            fi
+            code=$(printf '%s\n' "$files" | grep -vE '(\.md$|^docs/|^LICENSE)' || true)
+            [ -n "$code" ] || web=false
+            [ -n "$(printf '%s\n' "$code" | grep -v '^web/' || true)" ] || rust=false
           fi
-          echo "range=${range:-unknown} rust=$rust"
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "range=${range:-unknown} rust=$rust web=$web"
+          printf 'rust=%s\nweb=%s\n' "$rust" "$web" >> "$GITHUB_OUTPUT"
 
   # The repository gate (`cargo xtask`): runs on every push and PR, also prose-only ones. Commit messages are checked
   # for the commits new in this push or PR only; an unknown range (new branch, force push, manual run) checks HEAD.
@@ -75,6 +80,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: gate
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
@@ -127,9 +133,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        # macOS minutes are expensive on private repos: only on main, not on every PR push.
-        exclude:
-          - os: ${{ github.event_name == 'pull_request' && 'macos-latest' || 'none' }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -137,6 +140,8 @@ jobs:
       # rustup installs the toolchain pinned in rust-toolchain.toml
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Mesa llvmpipe (lavapipe): a software Vulkan adapter, so the canvas golden-image tests run here
       - name: install lavapipe
         if: matrix.os == 'ubuntu-latest'
@@ -174,13 +179,15 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # rust-toolchain.toml pins a newer stable; this job overrides it with `+1.95`
+      # rust-toolchain.toml pins a newer stable; this job overrides it with `+1.95`. The tests run with it weekly
+      # (weekly.yml): the same ones run here on every push with the pinned toolchain
       - run: rustup toolchain install 1.95 --profile minimal
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: msrv
       # on Linux this builds the oxnote-desktop stub; the GUI build needs Zed's (newer) toolchain
-      - run: cargo +1.95 test --workspace --locked
+      - run: cargo +1.95 check --workspace --all-targets --locked
 
   # Without `linux-gui` the desktop crate builds a stub on Linux, so the rust job needs no GUI libraries.
   # This job builds the real app with the libraries GPUI links on Linux.
@@ -195,6 +202,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: desktop-linux
       # xvfb and Mesa (lavapipe) let the app start for the automation-channel tests
       - name: install GPUI build dependencies
@@ -210,24 +218,10 @@ jobs:
           # fail, not skip, when the app tests were compiled out (feature or OXNOTE_GUI_TEST dropped)
           OXNOTE_REQUIRE_GUI: "1"
 
-  wasm:
-    name: wasm32 (web target)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: wasm
-      - run: cargo build --locked -p oxnote-buildinfo -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-i18n -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
-
   web:
     name: web viewer (build)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -235,12 +229,15 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: web
       - name: wasm-bindgen-cli matching Cargo.lock
         run: |
           v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           cargo install wasm-bindgen-cli --version "$v" --locked
       - run: PROFILE=release sh scripts/build-web.sh
+      # the shared crates the viewer does not use (yet)
+      - run: cargo build --release --locked -p oxnote-export -p oxnote-i18n --target wasm32-unknown-unknown
       - name: a notebook folder with a PDF for the test
         run: |
           # rust-cache restores target/, including the folder from the last run
@@ -272,13 +269,14 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: web-build
-      - working-directory: web/test
+      - name: install Chromium
+        working-directory: web/test
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: browser tests
+        working-directory: web/test
         env:
           ONLY: ${{ matrix.part }}
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
-          node smoke.js "$GITHUB_WORKSPACE" target/webtest/smoke.oxnote
+        run: node smoke.js "$GITHUB_WORKSPACE" target/webtest/smoke.oxnote
 
   deny:
     name: cargo deny (licenses, advisories, sources)
@@ -305,6 +303,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: harness
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
@@ -324,34 +323,3 @@ jobs:
           name: harness-results
           path: ${{ runner.temp }}/harness
           retention-days: 7
-
-  # Line coverage of the workspace tests, informational only: pushes to main with Rust changes.
-  coverage:
-    name: coverage
-    needs: changes
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.outputs.rust == 'true'
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: rustup toolchain install && rustup component add llvm-tools-preview
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: coverage
-      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
-        with:
-          tool: cargo-llvm-cov@0.9.3
-      - run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
-      - name: summary
-        run: |
-          {
-            echo '```text'
-            cargo llvm-cov report --summary-only
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: lcov
-          path: lcov.info
-          retention-days: 14
