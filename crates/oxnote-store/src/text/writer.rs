@@ -305,6 +305,11 @@ pub(crate) enum WriterSlot {
 const LONG_TEXT: usize = 500;
 
 impl WriterSlot {
+  /// Whether `update` is what [`TextDocs::update_with`] made last.
+  pub(crate) fn made(&self, update: &[u8]) -> bool {
+    matches!(self, WriterSlot::Ready(w) if w.edit.as_ref().is_some_and(|e| e.edited.update == update))
+  }
+
   /// Drops what is kept for the blocks that `gone` names.
   pub(crate) fn forget(&mut self, gone: impl Fn(&BlockId) -> bool) {
     let block = match self {

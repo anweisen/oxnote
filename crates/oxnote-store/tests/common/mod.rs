@@ -4,13 +4,19 @@ use oxnote_core::{
   Block, BlockContent, Color, InkContent, InkPoint, InkTool, NotebookId, PageId, Paragraph, Point, SectionId, Stroke,
   StrokeId, TextContent, TextItem, TextRun,
 };
-use oxnote_store::{FileStat, MemoryStorage, Op, Storage, Store};
+use oxnote_store::{FileStat, MemoryStorage, Op, Storage, Store, StoreError};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use uuid::Uuid;
 
 pub const NOTEBOOK: NotebookId = NotebookId(Uuid::from_u128(0xb00c));
+
+/// Writes `ops` as one step.
+pub fn step<S: Storage, C: Storage>(store: &mut Store<S, C>, ops: Vec<Op>, now: i64) -> Result<(), StoreError> {
+  store.prepare_edit()?;
+  store.apply_prepared_edits(ops, &[], now).1
+}
 
 pub fn device(n: u128) -> Uuid {
   Uuid::from_u128(n)

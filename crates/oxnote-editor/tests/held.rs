@@ -1190,7 +1190,7 @@ fn a_gesture_whose_append_fails_waits_and_is_stored_once() {
   }
 }
 
-/// Every place where the file can end: a write is cut between or within operations.
+/// Wherever the file ends.
 #[test]
 fn a_write_cut_anywhere_is_completed() {
   let (name, begin) = GESTURES[3];
@@ -1205,8 +1205,8 @@ fn a_write_cut_anywhere_is_completed() {
   let start = files(&probe.ed).files()[&log].len();
   let lines = whole.iter().enumerate().skip(start).filter(|(_, c)| **c == b'\n');
   let ends: Vec<usize> = lines.map(|(i, _)| i + 1 - start).collect();
-  assert!(ends.len() > 1, "{name}: more than one operation");
-  for cut in ends.iter().flat_map(|n| [n - 1, *n, n + 1]) {
+  assert_eq!(ends.len(), 1, "{name}: one line");
+  for cut in (0..ends[0]).step_by(41).chain([ends[0] - 1, ends[0], ends[0] + 1]) {
     let mut b = Bench::new();
     begin(&mut b);
     folder(&mut b.ed).full = Some(Lands::Bytes(cut));

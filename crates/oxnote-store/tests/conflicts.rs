@@ -1210,7 +1210,7 @@ fn edits_lost_with_a_delete_of_several_pages_are_all_listed() {
   a.apply(vec![create_page(q, s, "a9", "q")], 2).unwrap();
   exchange(&mut a, &mut b);
   let edits = [p, q].map(|id| Op::DeletePage { id });
-  a.apply(vec![Op::TreeEdits { edits: edits.into() }], 3).unwrap();
+  step(&mut a, edits.into(), 3).unwrap();
   let title = |id| Op::UpdatePage {
     id,
     title: Some("late".into()),

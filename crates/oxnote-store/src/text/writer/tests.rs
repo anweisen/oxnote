@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::*;
 use crate::text::TextRef;
+use crate::text::is_update;
 use crate::text::reading::tests::{GARBAGE, half_an_update};
 use crate::text::testing::{Rng, is_linear, on_threads};
 use crate::text::tests::{Counts, counted};
@@ -377,14 +378,17 @@ fn round(seed: u64, steps: usize) {
       9 => {
         let update = GARBAGE[r.below(GARBAGE.len())].to_vec();
         let text = text_id(&mut a, id).unwrap();
-        a.apply(
-          vec![Op::TextUpdate {
-            text: TextRef { block: id, id: text },
-            update,
-          }],
-          0,
-        )
-        .unwrap();
+        // from another device: this one writes none
+        let op = Op::TextUpdate {
+          text: TextRef { block: id, id: text },
+          update,
+        };
+        let op = serde_json::to_string(&op).unwrap();
+        let n = step + 1;
+        let line = format!("{{\"seq\":{n},\"clock\":{},\"time\":0,\"op\":{op}}}\n", n * 1000);
+        let path = format!("log/{}/{step:08}.jsonl", device(8));
+        a.storage_mut().files.put(&path, line.into_bytes());
+        a.refresh().unwrap();
       }
       _ => edit_block(r, &mut a, id, true),
     }
@@ -453,7 +457,9 @@ fn history(r: &mut Rng, steps: usize) -> MemoryStorage {
         from.text_update(id, &edited(r, &old)).unwrap()
       }),
     };
-    from.apply(op.into_iter().collect(), 0).unwrap();
+    // a line with one that cannot be read is skipped as a whole
+    let readable = |op: &Op| !matches!(op, Op::TextUpdate { update, .. } if !is_update(update));
+    from.apply(op.into_iter().filter(readable).collect(), 0).unwrap();
   }
   send(&a, &mut b);
   b.storage().files.clone()

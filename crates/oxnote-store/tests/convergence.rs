@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use oxnote_core::{BlockId, Color, PageId, Point, SectionGroupId, SectionId, Size};
-use oxnote_store::{MemoryStorage, Op, Store, key_between};
+use oxnote_store::{Envelope, MemoryStorage, More, Op, Store, key_between, parse_segment};
 use uuid::Uuid;
 
 struct Rng(u64);
@@ -85,7 +85,7 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>, made: &mut Vec<BlockId
   } else {
     None
   };
-  match rng.below(18) {
+  match rng.below(17) {
     0 => Op::SetNotebook {
       name: Some(name),
       color: rng.chance(50).then(|| Some(Color::rgb(n as u8, 0, 0))),
@@ -231,32 +231,11 @@ fn random_op(rng: &mut Rng, store: &Store<MemoryStorage>, made: &mut Vec<BlockId
         },
       }
     }
-    17 => {
-      let edits = (0..12).map(|_| random_op(rng, store, made));
-      let edits = edits.filter(edits_the_tree).collect();
-      Op::together(edits).unwrap_or(Op::SetNotebook {
-        name: None,
-        color: None,
-      })
-    }
     _ => Op::SetNotebook {
       name: Some(name),
       color: None,
     },
   }
-}
-
-fn edits_the_tree(op: &Op) -> bool {
-  matches!(
-    op,
-    Op::CreateGroup { .. }
-      | Op::CreateSection { .. }
-      | Op::UpdateEntry { .. }
-      | Op::DeleteEntry { .. }
-      | Op::CreatePage { .. }
-      | Op::UpdatePage { .. }
-      | Op::DeletePage { .. }
-  )
 }
 
 /// Copy a random part of what `from` has: some files not at all, some only up to a random byte (torn tail).
@@ -278,6 +257,44 @@ fn partial_copy(rng: &mut Rng, from: &MemoryStorage, to: &mut MemoryStorage) {
   }
 }
 
+/// The same history with a line for each operation of a step.
+fn one_by_one(storage: &MemoryStorage) -> Store<MemoryStorage> {
+  let mut logs = std::collections::BTreeMap::<&str, (u64, Vec<u8>)>::new();
+  let mut out = MemoryStorage::new();
+  let mut steps = 0;
+  for (path, data) in storage.files() {
+    let Some((dir, _)) = path.strip_prefix("log/").and_then(|p| p.split_once('/')) else {
+      out.put(path, data.clone());
+      continue;
+    };
+    let (seq, log) = logs.entry(dir).or_default();
+    for mut line in parse_segment(data, 1).ops {
+      let more = std::mem::take(&mut line.more);
+      steps += usize::from(!more.is_empty());
+      (line.seen, line.missing) = Default::default();
+      let mut put = |line: &Envelope| {
+        *seq += 1;
+        let line = Envelope {
+          seq: *seq,
+          ..line.clone()
+        };
+        log.extend(serde_json::to_vec(&line).unwrap());
+        log.push(b'\n');
+      };
+      put(&line);
+      for More { text, turn, op } in more {
+        (line.text, line.turn, line.op) = (text, turn, op);
+        put(&line);
+      }
+    }
+  }
+  assert!(steps > 0);
+  for (dir, (_, log)) in logs {
+    out.put(&format!("log/{dir}/00000000.jsonl"), log);
+  }
+  Store::open(out, device(99)).unwrap()
+}
+
 fn run(seed: u64, steps: usize) -> u64 {
   let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
   let mut replicas: Vec<_> = (1..=3).map(|d| replica(device(d))).collect();
@@ -288,10 +305,14 @@ fn run(seed: u64, steps: usize) -> u64 {
   for step in 0..steps {
     let i = rng.below(3);
     if rng.chance(70) {
-      let ops: Vec<Op> = (0..1 + rng.below(3))
+      let ops: Vec<Op> = (0..1 + rng.below(4))
         .map(|_| random_op(&mut rng, &replicas[i], &mut made))
         .collect();
-      replicas[i].apply(ops, step as i64).unwrap();
+      match rng.chance(50) {
+        true => common::step(&mut replicas[i], ops, step as i64),
+        false => replicas[i].apply(ops, step as i64),
+      }
+      .unwrap();
     } else {
       let j = (i + 1 + rng.below(2)) % 3;
       let from = replicas[j].storage().clone();
@@ -333,6 +354,10 @@ fn run(seed: u64, steps: usize) -> u64 {
     assert!(r.notebook() == expected, "seed {seed}: replica {i} diverged");
     assert_eq!(r.op_count(), replicas[0].op_count(), "seed {seed}");
   }
+  assert!(
+    one_by_one(replicas[0].storage()).notebook() == expected,
+    "seed {seed}: steps differ from their operations"
+  );
   let fresh = Store::open(replicas[1].storage().clone(), device(99)).unwrap();
   assert!(fresh.notebook() == expected, "seed {seed}: fresh reader diverged");
   replicas[2].write_snapshot().unwrap();

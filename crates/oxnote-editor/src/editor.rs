@@ -320,8 +320,8 @@ struct FailedText {
   change: Change,
   /// Its [`Op::TextUpdate`]s.
   updates: Vec<Vec<u8>>,
-  /// How many operations it is; `None` if it failed before anything was written.
-  append: Option<(FailedAppend, usize)>,
+  /// `None` if it failed before anything was written.
+  append: Option<FailedAppend>,
 }
 
 impl<S: Storage, C: Storage> Editor<S, C> {
@@ -536,7 +536,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
   }
 
-  /// Writes `ops`, worked out after [`Editor::look`].
+  /// Writes `ops`, worked out after [`Editor::look`], as one edit: all of them are there for every reader, or none.
   fn apply_ops(&mut self, ops: Vec<Op>) -> Result<(), EditorError> {
     self.apply_edits(ops, &[]).1
   }

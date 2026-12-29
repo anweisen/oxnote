@@ -176,6 +176,11 @@ fn changed_places(pieces: &[Piece], steps: &[Step], raw: &str) -> Option<Vec<Pla
   Some(out)
 }
 
+/// Whether `update` can be read. Yrs can panic on others.
+pub(crate) fn is_update(update: &[u8]) -> bool {
+  std::panic::catch_unwind(|| Incoming::read(update.into()).is_some()).unwrap_or(false)
+}
+
 impl TextDoc {
   /// Applies `updates` in order, each once all is there that it builds on; how many were applied.
   /// Yrs panics on some malformed updates (found by the garbage test) and can refuse others half way: a log line from

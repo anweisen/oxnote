@@ -217,10 +217,14 @@ fn clashing_ops_both_apply_in_one_order() {
       "{what}: {shown:?}"
     );
     let lines = problems(&expected.sync_status());
-    assert_eq!(lines.len(), 1, "{what}: {lines:?}");
+    let (n, summary) = match what {
+      "an op this version cannot read" => (2, "2 sync problems"),
+      _ => (1, "1 sync problem"),
+    };
+    assert_eq!(lines.len(), n, "{what}: {lines:?}");
     assert!(lines[0].starts_with("device 00000000: "), "{what}: {lines:?}");
     assert!(lines[0].contains("2 operations"), "{what}: {lines:?}");
-    assert_eq!(expected.sync_status().summary(), "1 sync problem", "{what}");
+    assert_eq!(expected.sync_status().summary(), summary, "{what}");
     assert!(
       expected
         .warnings()
@@ -273,7 +277,10 @@ fn an_op_written_differently_but_equal_counts_once() {
   ]);
   let store = open(&storage);
   assert_eq!(store.op_count(), 4);
-  assert_eq!(problems(&store.sync_status()), [""; 0]);
+  assert_eq!(
+    problems(&store.sync_status()),
+    ["device 00000000: 1 operation skipped that this version cannot read"]
+  );
 }
 
 #[test]

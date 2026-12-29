@@ -13,7 +13,8 @@ function logOf({ notebook }) {
   const dir = path.join(__dirname, "../..", notebook, "log");
   const lines = fs.readdirSync(dir, { recursive: true }).filter((f) => f.endsWith(".jsonl"))
     .flatMap((f) => fs.readFileSync(path.join(dir, f), "utf8").split("\n").filter(Boolean));
-  const ink = lines.map((l) => JSON.parse(l).op).find((op) => op.block?.content.kind === "ink").block.content;
+  const written = lines.map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op);
+  const ink = written.find((op) => op.block?.content.kind === "ink").block.content;
   const ops = [];
   const push = (op) => ops.push(JSON.stringify({ seq: ops.length + 1, clock: ops.length + 1, time: 0, op }));
   push({ type: "create_section", id: LARGE, pos: "a0", name: "Large" });
@@ -36,7 +37,7 @@ const prepare = (page, tools) =>
     const bytes = (s) => new TextEncoder().encode(s);
     v.set_installation(undefined);
     v.set_locks(JSON.stringify({ notebook, devices: [], spare: device }), true);
-    v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: 7, notebook })));
+    v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: 8, notebook })));
     v.add_file("n/log/00000000-0000-4000-8000-0000000000cc/00000000.jsonl", bytes(log));
     const rows = JSON.parse(v.open());
     const header = (format) => v.news_file("n/oxnote.json", bytes(JSON.stringify({ format, notebook })));
@@ -62,7 +63,7 @@ const prepare = (page, tools) =>
         return !t.follow();
       },
       resume() {
-        header(7);
+        header(8);
         return t.follow();
       },
       gone(id) {
@@ -90,7 +91,7 @@ const prepare = (page, tools) =>
       ops: () =>
         v.changed_files().filter((p) => p.endsWith(".jsonl"))
           .flatMap((p) => new TextDecoder().decode(v.file_bytes(p)).split("\n").filter(Boolean))
-          .map((line) => JSON.parse(line).op).filter(Boolean),
+          .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op).filter(Boolean),
       strokes: () => t.ops().flatMap((op) => op.strokes ?? op.block?.content?.strokes ?? []),
     };
     window.t = t;
@@ -286,7 +287,7 @@ const cases = {
       // Open a fresh notebook without collecting take_dropped() first
       const bytes = (s) => new TextEncoder().encode(s);
       v.set_locks(JSON.stringify({ notebook, devices: [], spare: device }), true);
-      v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: 7, notebook })));
+      v.add_file("n/oxnote.json", bytes(JSON.stringify({ format: 8, notebook })));
       v.add_file("n/log/00000000-0000-4000-8000-0000000000cc/00000000.jsonl", bytes(log));
       v.open();
       return v.take_dropped();

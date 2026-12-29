@@ -75,17 +75,34 @@ device deleted its page or box is told. A random test compares sessions with and
 
 ### M20-9 A crash in the middle of moving a selection can leave half of it moved
 
-Status: open (2026-12-28, found in review, older than M20; not seen by a user).
+Status: done (2026-12-29). Found in review, older than M20; not seen by a user. Folder format 8, snapshot format 20.
 
-Moving a selection over several ink layers writes one log line for each layer. If the machine stops between them, only
-the first layers are moved after the next open. Nothing is lost. Idea: one line for the whole move, as page and section
-commands have since folder format 7 (`Op::TreeEdits`).
+A step wrote a line of the log for each of its operations, so a file that ended between them held half of it, for every
+device. Cutting the file at every byte found 28 kinds of steps: moving, deleting or erasing over several layers, mixed
+selections, the first stroke of a page, inserting, replacing and deleting PDF pages, and undo and redo of these.
 
-Also undo (review 2026-12-29): an undo that moves several strokes writes one line per operation, so a disk that fails
-between them leaves some strokes back and others not, on every device. A step of several operations has to count for
-every reader only when all of it is there; the simplest form is one line per step. That changes the folder format, so it
-is cheapest before real notebooks exist. Verify: cut the file at every byte of a move, an undo and a redo of strokes,
-text and blocks; time of a pen lift and of an undo of 5,000 strokes before and after.
+Now a step is one line, whatever is in it; one with a single operation is written as before. `Op::TreeEdits` of format 7
+is gone, page and section commands use the same. Rules and what is still several lines (a running erase gesture):
+[M2, "Steps of several operations"](../specs/2026-12-04-m2-store-design.md). Tests: `whole_steps.rs` in `oxnote-editor`.
+
+Measured against 38a53cf, builds in turn (`--example step_bench`, best of 5 to 30 runs, ms):
+
+| | before | after |
+|---|---|---|
+| pen lift, 50 / 5,000 strokes on the page | 0.0118 / 0.0095 | 0.0098 / 0.0096 |
+| 5,000 strokes in three layers: move / undo / redo | 24.2 / 13.5 / 12.7 | 24.1 / 13.2 / 12.7 |
+| delete / undo | 1.95 / 11.8 | 1.83 / 11.3 |
+| 5,000 blocks of one stroke: move / undo / redo | 29.9 / 20.1 / 20.3 | 30.0 / 21.2 / 20.1 |
+| delete / undo | 8.6 / 19.3 | 8.5 / 18.8 |
+| log of that move / delete | 5.09 / 0.82 MB | 4.91 / 0.64 MB |
+| open, log of 374 MB | 2,520 | 1,517 |
+| open, 20,000 blocks moved and deleted, 88 / 85 MB | 633 | 418 |
+| open, 2,000 texts with 40,000 commits | 86 | 73 |
+
+The review added: a skipped operation is told at every start and is a sync problem (before, only until the first
+snapshot, also for a single unknown operation), and a text update that cannot be decoded is skipped with its step and
+told. Checking each update took 4 % more at open; reading base64 with a table and without a copy more than pays for it,
+for ink too.
 
 ### M20-10 Theme follows the system
 

@@ -427,7 +427,12 @@ fn typing_merges_whatever_the_import_and_the_logs_hold() {
       let Some(Op::TextUpdate { text, .. }) = a.text_update(id, &content(&["other"])).unwrap() else {
         panic!()
       };
-      a.apply(vec![Op::TextUpdate { text, update }], 3).unwrap();
+      let op = serde_json::to_string(&Op::TextUpdate { text, update }).unwrap();
+      let line = format!("{{\"seq\":1,\"clock\":1000,\"time\":3,\"op\":{op}}}\n");
+      let log = format!("log/{}/00000000.jsonl", Uuid::from_u128(0xd));
+      a.storage_mut().put(&log, line.into_bytes());
+      a.refresh().unwrap();
+      assert_eq!(a.warnings().len(), 1);
     }
     exchange(&mut a, &mut b);
     for (store, i, typed) in [(&mut a, 0, " by a"), (&mut b, 2, " by b")] {

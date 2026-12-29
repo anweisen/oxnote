@@ -16,6 +16,7 @@ oxnote-store = { path = "../crates/oxnote-store", features = ["fuzzing"] }
 oxnote-ink = { path = "../crates/oxnote-ink" }
 oxnote-core = { path = "../crates/oxnote-core" }
 oxnote-pdf = { path = "../crates/oxnote-pdf" }
+serde_json = "1"
 uuid = "1"
 
 # Separate workspace: cargo-fuzz needs nightly and sanitizer flags the main workspace must not inherit.

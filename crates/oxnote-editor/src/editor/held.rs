@@ -57,25 +57,20 @@ pub(super) struct Erased {
   pub(super) missed: HashSet<(BlockId, StrokeId)>,
 }
 
-/// A write that failed. Some of it may be in the log all the same, and is not to be written twice.
+/// A write that failed. It may be in the log all the same, and is not to be written twice.
 pub(super) struct Tried {
   changes: Vec<Change>,
   append: Option<FailedAppend>,
-  /// How many operations it is, and how many the log had when it was read again.
-  ops: usize,
-  landed: usize,
-  /// Some of `changes` were in the log before this try.
-  partly: bool,
+  /// Whether the log had it when it was read again.
+  landed: bool,
 }
 
 impl Tried {
-  pub(super) fn new(changes: Vec<Change>, append: FailedAppend, ops: usize) -> Self {
+  pub(super) fn new(changes: Vec<Change>, append: FailedAppend) -> Self {
     Self {
       changes,
       append: Some(append),
-      ops,
-      landed: 0,
-      partly: false,
+      landed: false,
     }
   }
 
@@ -84,7 +79,7 @@ impl Tried {
     if store.failed_append().is_none()
       && let Some(append) = &self.append
     {
-      self.landed = store.arrived(append, self.ops)?;
+      self.landed = store.arrived(append, 1)? > 0;
       self.append = None;
     }
     Ok(())
@@ -165,7 +160,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     let (Some(t), Some(failed), Some(store)) = (&self.text, &self.failed_text, self.store()) else {
       return false;
     };
-    let (Change::Block { id, to, .. }, Some((append, ops))) = (&failed.change, &failed.append) else {
+    let (Change::Block { id, to, .. }, Some(append)) = (&failed.change, &failed.append) else {
       return false;
     };
     let same = *id == t.block
@@ -173,7 +168,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         Some(to) => matches!(&to.block.content, BlockContent::Text(c) if *c == t.content),
         None => t.is_empty(),
       };
-    same && store.arrived(append, *ops).is_ok_and(|landed| landed == *ops)
+    same && store.arrived(append, 1).is_ok_and(|landed| landed > 0)
   }
 
   /// The text box is open for typing again, or gone.
@@ -331,14 +326,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       if let Some(new) = self.failed_edit.take()
         && !matches!(lifted.work, Work::Back(_))
       {
-        lifted.tried = Some(match lifted.tried.take() {
-          Some(first) => Tried {
-            changes: first.changes,
-            partly: true,
-            ..new
-          },
-          None => new,
-        });
+        lifted.tried = Some(new);
       }
       self.hold(lifted);
     } else if !open && result.is_err() {
@@ -366,7 +354,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     }
     if let Work::Back(changes) = work
       && let Some(mut write) = tried.take()
-      && (write.landed > 0 || write.partly)
+      && write.landed
     {
       self.without_new_layers(&mut write.changes);
       changes.splice(..0, inverse(&write.changes));
@@ -388,7 +376,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         _ => None,
       });
     }
-    let landed = self.complete(work, tried)?;
+    // else nothing of it is there, and the edit is worked out again
+    let landed = tried.take().filter(|t| t.landed).map(|t| t.changes);
     match work {
       Work::Nothing => {}
       Work::Text => self.commit_text(true)?,
@@ -435,27 +424,6 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       }
     }
     Ok(true)
-  }
-
-  /// The changes of the write that failed, if the log has some of it: the rest is written now. `None`: nothing of it is
-  /// there, and the edit is worked out again.
-  fn complete(&mut self, work: &Work, tried: &mut Option<Tried>) -> Result<Option<Vec<Change>>, EditorError> {
-    let Some(write) = tried else { return Ok(None) };
-    if write.landed < write.ops {
-      // of a stroke that can only be its new, empty layer
-      if matches!(work, Work::Ink(..)) || write.landed == 0 && !write.partly {
-        *tried = None;
-        return Ok(None);
-      }
-      (write.partly, write.landed) = (true, 0);
-      let rest = write.changes.iter().filter(|c| match c {
-        Change::Block { id, from: None, .. } => self.any_block(*id).is_none(),
-        _ => true,
-      });
-      let rest = rest.cloned().collect();
-      self.run(rest, true)?;
-    }
-    Ok(tried.take().map(|t| t.changes))
   }
 
   /// Whether nothing that `work` changes is missing without having been deleted.
@@ -544,14 +512,14 @@ impl<S: Storage, C: Storage> Editor<S, C> {
     self.bounds.remove(&t.block);
     let Some(FailedText {
       change,
-      append: Some((append, ops)),
+      append: Some(append),
       ..
     }) = self.failed_text.take()
     else {
       return Ok(());
     };
     self.finish(Lifted {
-      tried: Some(Tried::new(vec![change], append, ops)),
+      tried: Some(Tried::new(vec![change], append)),
       ..self.back(page, Vec::new())
     })
   }
@@ -644,7 +612,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
 
 /// The strokes that are in no log, also not by a write that seemed to fail.
 fn strokes_in<'a>(lifted: impl IntoIterator<Item = &'a Lifted>) -> usize {
-  let stored = |t: &Tried| t.landed >= t.ops;
+  let stored = |t: &Tried| t.landed;
   let strokes = lifted
     .into_iter()
     .filter(|l| matches!(l.work, Work::Ink(..)) && !l.tried.as_ref().is_some_and(stored));

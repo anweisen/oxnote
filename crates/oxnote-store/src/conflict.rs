@@ -1276,7 +1276,7 @@ impl ConflictTracker {
     of_device.entry(key.seq).or_insert_with(|| seen.clone());
   }
 
-  /// Called with each op in total order, before `state` applies it ([`Self::applied`] after that); the pages the op
+  /// Called with each op in total order (those of one step share their key), before `state` applies it ([`Self::applied`] after that); the pages the op
   /// touches are loaded.
   pub(crate) fn observe(
     &mut self,
@@ -1423,8 +1423,7 @@ impl ConflictTracker {
           }
         }
       }
-      // of `TreeEdits` each edit is observed
-      Op::AddAsset { .. } | Op::PutDocument { .. } | Op::TreeEdits { .. } => {}
+      Op::AddAsset { .. } | Op::PutDocument { .. } => {}
     }
   }
 
@@ -2495,9 +2494,9 @@ mod tests {
       });
       let kind = if step < 3 { [2, 5, 9][step] } else { r.below(40) };
       let mut ops = vec![random_op(&mut r, kind, of, &mut texts)];
-      // edits of an `Op::TreeEdits` share their key
-      while matches!(kind, 1..=8 | 14..=17) && r.one_in(3) {
-        let kind = [1, 2, 3, 4, 5, 7, 14][r.below(7)];
+      // the operations of one step share their key
+      while r.one_in(3) {
+        let kind = r.below(40);
         ops.push(random_op(&mut r, kind, of, &mut texts));
       }
       let what = format!("seed {seed}, step {step}: {key:?} {ops:?}");

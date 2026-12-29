@@ -1682,6 +1682,8 @@ pub(crate) mod tests {
           ..Browser::default()
         };
         let (mut opened, _) = me.open();
+        // the line that a shortened log keeps
+        stroke(&mut opened.editor, 5.0);
         let start = strokes(&opened);
         stroke(&mut opened.editor, 10.0);
         me.save(&mut opened, false);

@@ -100,7 +100,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
           name,
           color: None,
         });
-        self.apply_tree(ops)?;
+        self.apply_ops(ops)?;
         Ok(id.0)
       }
       TreeEdit::NewGroup { parent, name } => {
@@ -111,7 +111,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         let id = SectionGroupId::new();
         let (pos, mut ops) = self.entry_pos(parent, None)?;
         ops.push(Op::CreateGroup { id, parent, pos, name });
-        self.apply_tree(ops)?;
+        self.apply_ops(ops)?;
         Ok(id.0)
       }
     }
@@ -300,13 +300,8 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       author: None,
       background: None,
     });
-    self.apply_tree(ops)?;
+    self.apply_ops(ops)?;
     Ok(id.0)
-  }
-
-  /// Writes the operations of one command: all of them or none.
-  fn apply_tree(&mut self, ops: Vec<Op>) -> Result<(), EditorError> {
-    self.apply_ops(Op::together(ops).into_iter().collect())
   }
 
   /// The name for a new section or group, and how deep that is.
@@ -397,7 +392,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
       pos: None,
       modified_ms: None,
     });
-    self.apply_tree(ops.collect())?;
+    self.apply_ops(ops.collect())?;
     Ok(page.0)
   }
 
@@ -417,7 +412,7 @@ impl<S: Storage, C: Storage> Editor<S, C> {
         pages.map(|p| Op::DeletePage { id: p.id }).collect()
       }
     };
-    self.apply_tree(ops)?;
+    self.apply_ops(ops)?;
     self.forget_steps(&gone);
     if open.is_some() && next.is_none_or(|next| self.open_page(next).is_err()) {
       self.switch_to(None);

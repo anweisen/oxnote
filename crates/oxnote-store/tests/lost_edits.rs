@@ -1137,15 +1137,6 @@ fn random_op(rng: &mut Rng, store: &mut Replica, gone: &mut Vec<BlockId>) -> Opt
     8 => update_page(rng.pick(&pages)?, Some(&name), None, None),
     9 | 10 => update_page(rng.pick(&pages)?, None, Some(SectionId(rng.pick(&sections)?)), None),
     11 => Op::DeletePage { id: rng.pick(&pages)? },
-    28 => Op::TreeEdits {
-      edits: vec![
-        update_page(rng.pick(&pages)?, Some(&name), None, None),
-        Op::DeletePage { id: rng.pick(&pages)? },
-        delete_entry(rng.pick(&entries)?),
-        Op::DeletePage { id: rng.pick(&pages)? },
-        update_page(rng.pick(&pages)?, None, Some(SectionId(rng.pick(&sections)?)), None),
-      ],
-    },
     12..=14 => {
       let content = if rng.below(2) == 0 {
         text(&name)
@@ -1279,15 +1270,10 @@ fn lost_edits(folder: &MemoryStorage) -> BTreeSet<Lost> {
         *last = (seen, e.missing);
       }
       seen.insert((writer, e.seq), last.clone());
-      let edits = match e.op {
-        Op::TreeEdits { edits } => edits,
-        op => vec![op],
-      };
-      ops.extend(
-        edits
-          .into_iter()
-          .map(|op| ((e.clock, writer, e.seq), segment, e.text, e.turn, op)),
-      );
+      let key = (e.clock, writer, e.seq);
+      ops.push((key, segment, e.text, e.turn, e.op));
+      let more = e.more.into_iter();
+      ops.extend(more.map(|m| (key, segment, m.text, m.turn, m.op)));
     }
   }
   ops.sort_by_key(|o| o.0);
@@ -1490,9 +1476,11 @@ fn random_history(seed: u64) -> [usize; 3] {
         all[i].set_page_cache_budget(rng.below(2) * 1_000_000);
       }
       _ => {
-        if let Some(op) = random_op(&mut rng, &mut all[i], &mut gone) {
-          all[i].apply(vec![op], step).unwrap();
-        }
+        let n = [1, 1, 2, 5][rng.below(4)];
+        let ops = (0..n)
+          .filter_map(|_| random_op(&mut rng, &mut all[i], &mut gone))
+          .collect();
+        common::step(&mut all[i], ops, step).unwrap();
       }
     }
     // what is kept of the list meets later operations
@@ -1501,10 +1489,15 @@ fn random_history(seed: u64) -> [usize; 3] {
   let found = settle(&mut all);
   let key = |k: oxnote_store::OrderKey| (k.clock, k.device, k.seq);
   let logs = all[0].storage().files().iter().filter(|(p, _)| p.starts_with("log/"));
-  let ops: Vec<_> = logs.flat_map(|(_, data)| parse_segment(data, 1).ops).collect();
+  let lines: Vec<_> = logs.flat_map(|(_, data)| parse_segment(data, 1).ops).collect();
+  total[2] = lines.iter().filter(|e| !e.missing.is_empty()).count();
+  let ops: Vec<_> = lines
+    .into_iter()
+    .flat_map(|e| std::iter::once(e.op).chain(e.more.into_iter().map(|m| m.op)))
+    .collect();
   let blocks: BTreeSet<_> = ops
     .iter()
-    .filter_map(|e| match &e.op {
+    .filter_map(|op| match op {
       Op::CreateBlock { block, .. } => Some(block.id.0),
       _ => None,
     })
@@ -1530,7 +1523,6 @@ fn random_history(seed: u64) -> [usize; 3] {
     total[usize::from(text)] += 1;
     got.insert((text, c.item, key(c.winner), key(c.loser)));
   }
-  total[2] = ops.iter().filter(|e| !e.missing.is_empty()).count();
   let want = lost_edits(all[0].storage());
   assert_eq!(got, want, "seed {seed}");
   total

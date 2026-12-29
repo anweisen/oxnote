@@ -50,6 +50,7 @@ mod tests {
       placeholders: Vec::new(),
       torn: Vec::new(),
       broken: Vec::new(),
+      skipped: Vec::new(),
       clashes: Vec::new(),
     }
   }

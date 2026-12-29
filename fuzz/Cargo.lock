@@ -728,6 +728,7 @@ dependencies = [
  "oxnote-ink",
  "oxnote-pdf",
  "oxnote-store",
+ "serde_json",
  "uuid",
 ]
 

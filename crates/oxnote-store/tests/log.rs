@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use oxnote_core::{BlockContent, Color, InkContent, LineSet, MarginLine, PageBackground, PageId, RuleLines, SectionId};
+use oxnote_core::*;
 use oxnote_store::{MemoryStorage, Op, Storage, Store, StoreError, parse_segment};
 
 fn pages(n: usize, s: SectionId) -> Vec<Op> {
@@ -55,7 +55,7 @@ fn segments_rotate_at_the_limit() {
 }
 
 #[test]
-fn a_segment_ends_only_between_edits_written_together() {
+fn each_edit_is_one_line_in_one_segment() {
   let mut a = replica(device(1));
   let s = SectionId::new();
   a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
@@ -63,10 +63,10 @@ fn a_segment_ends_only_between_edits_written_together() {
   a.prepare_edit().unwrap();
   let (written, res) = a.apply_prepared_edits(pages(6, s), &[1, 4], 2);
   res.unwrap();
-  assert_eq!(written, 6);
+  assert_eq!(written, 3);
   let files = a.storage().files();
   let lines = |p: &String| files[p].iter().filter(|b| **b == b'\n').count();
-  assert_eq!(segments(&a).iter().map(lines).collect::<Vec<_>>(), [1, 1, 3, 2]);
+  assert_eq!(segments(&a).iter().map(lines).collect::<Vec<_>>(), [1, 1, 1, 1]);
   let reopened = Store::open(a.storage().clone(), device(1)).unwrap();
   assert_eq!(reopened.notebook(), a.notebook());
 }
@@ -215,6 +215,56 @@ fn nan_is_refused() {
     .unwrap_err();
   assert!(matches!(err, StoreError::InvalidOp(_)), "{err}");
   assert_eq!(a.op_count(), 0);
+}
+
+/// No reader takes a step with one, so it does not get into the log.
+#[test]
+fn a_text_update_that_cannot_be_read_is_refused() {
+  let mut a = replica(device(1));
+  let (s, p) = (SectionId::new(), PageId::new());
+  let block = Block::new(Point::ZERO, text("before"));
+  let id = block.id;
+  let create = Op::CreateBlock {
+    page: p,
+    pos: "a0".into(),
+    block,
+  };
+  a.apply(
+    vec![create_section(s, "a0", "s"), create_page(p, s, "a0", "p"), create],
+    1,
+  )
+  .unwrap();
+  let after = |a: &mut Store<MemoryStorage>, words: &str| {
+    let BlockContent::Text(new) = text(words) else { panic!() };
+    a.text_update(id, &new).unwrap().unwrap()
+  };
+  let to = |x: f32| Op::UpdateBlock {
+    id,
+    position: Some(Point::new(x, 0.0)),
+    size: None,
+    anchor: None,
+    pos: None,
+    content: None,
+  };
+  let (files, before) = (a.storage().files().clone(), a.notebook());
+  let mut broken = after(&mut a, "after");
+  let Op::TextUpdate { update, .. } = &mut broken else {
+    panic!()
+  };
+  *update = vec![255];
+  for ops in [vec![broken.clone()], vec![to(30.0), broken]] {
+    let err = step(&mut a, ops, 2).unwrap_err();
+    assert!(matches!(err, StoreError::InvalidOp(_)), "{err}");
+    assert_eq!((a.storage().files(), a.notebook()), (&files, before.clone()));
+  }
+  // one that this store did not make itself, and its own
+  let mut b = restart(&a);
+  let other = after(&mut b, "after");
+  step(&mut a, vec![to(30.0), other], 3).unwrap();
+  let own = after(&mut a, "after all");
+  step(&mut a, vec![to(40.0), own], 4).unwrap();
+  let b = restart(&a);
+  assert_eq!((b.notebook(), b.warnings()), (a.notebook(), vec![]));
 }
 
 #[test]
@@ -373,10 +423,10 @@ mod snapshots {
     assert!(w.len() == 1 && w[0].message.contains("another format"), "{w:?}");
   }
 
-  /// A build of folder format 6 that ran while the folder got format 7 skipped edits of the tree as unknown lines and
-  /// wrote a snapshot that says it has read them.
+  /// A build of folder format 7 that runs while the folder gets format 8 takes the first operation of a step for all of
+  /// it and writes a snapshot that says it has read the line.
   #[test]
-  fn a_snapshot_that_skipped_edits_of_the_tree_is_not_used() {
+  fn a_snapshot_that_skipped_the_rest_of_a_step_is_not_used() {
     let index = format!("v4/{}/index.bin", device(1));
     // the head: a length and JSON behind the magic and the format
     let head = |bytes: &[u8]| -> (usize, serde_json::Value) {
@@ -392,7 +442,7 @@ mod snapshots {
     let before = cache.files()[&index].clone();
     let gone: Vec<_> = a.notebook().pages().skip(1).map(|p| p.id).collect();
     let edits = gone.iter().map(|id| Op::DeletePage { id: *id }).collect();
-    a.apply(vec![Op::TreeEdits { edits }], 2).unwrap();
+    step(&mut a, edits, 2).unwrap();
     a.write_snapshot().unwrap();
     let (_, after) = head(&a.cache().unwrap().files()[&index]);
 
@@ -409,7 +459,7 @@ mod snapshots {
     bad.extend_from_slice(&(skipped.len() as u32).to_le_bytes());
     bad.extend_from_slice(&skipped);
     bad.extend_from_slice(&before[end..]);
-    cache.put(&index, with_format(&bad, 18));
+    cache.put(&index, with_format(&bad, 19));
 
     let reopened = Store::open_with_cache(a.storage().clone(), cache, device(1)).unwrap();
     assert_eq!(reopened.notebook().pages().count(), 1);
@@ -1157,44 +1207,216 @@ mod page_cache {
   }
 }
 
+/// Several operations of any kind, also some whose stamps differ and that build on each other.
 #[test]
-fn edits_that_belong_together_are_one_line_and_only_of_the_tree() {
+fn a_step_is_one_line_with_one_number() {
+  let mut a = replica(device(1));
+  let (s, p) = (SectionId::new(), PageId::new());
+  a.apply(vec![create_section(s, "a0", "s"), create_page(p, s, "a0", "p")], 1)
+    .unwrap();
+  let blocks = [Block::new(Point::ZERO, text("one")), ink_block(vec![stroke(0.0)])];
+  let ids = [blocks[0].id, blocks[1].id];
+  let create = blocks.map(|block| Op::CreateBlock {
+    page: p,
+    pos: "a0".into(),
+    block,
+  });
+  step(&mut a, create.into(), 2).unwrap();
+  assert_eq!((a.op_count(), a.blocks().unwrap().len()), (3, 2));
+  let [first, second] = ids;
+  let changes = vec![
+    Op::DeleteBlock { id: first },
+    Op::DeleteBlock { id: second },
+    Op::RestoreBlock { id: first },
+    Op::DeletePage { id: PageId::new() },
+    Op::DeleteBlock { id: first },
+    Op::RestoreBlock { id: first },
+  ];
+  step(&mut a, changes, 3).unwrap();
+  assert_eq!(a.op_count(), 4);
+  let log = String::from_utf8(a.storage().files()[&segments(&a)[0]].clone()).unwrap();
+  let last = log.lines().last().unwrap();
+  let turns: Vec<_> = last
+    .match_indices(r#""turn":"#)
+    .map(|(i, t)| &last[i + t.len()..][..1])
+    .collect();
+  assert_eq!(turns, ["1", "1", "2", "3", "4"]);
+  let mut left = a.blocks().unwrap();
+  assert_eq!((left.pop().unwrap().block.id, left.len()), (first, 0));
+  // the text of the restored one is the one it had
+  let typed = a.text_update(
+    first,
+    &match text("one two") {
+      BlockContent::Text(t) => t,
+      _ => unreachable!(),
+    },
+  );
+  a.apply(vec![typed.unwrap().unwrap()], 4).unwrap();
+  let reader = Store::open(a.storage().clone(), device(2)).unwrap();
+  assert_eq!(reader.notebook(), a.notebook());
+  assert_eq!((reader.op_count(), reader.warnings()), (5, vec![]));
+}
+
+/// An operation that this version does not know, or that JSON cannot hold, takes the whole step with it.
+#[test]
+fn a_step_with_a_bad_operation_counts_for_nothing() {
+  let mut a = replica(device(1));
+  let (s, p) = (SectionId::new(), PageId::new());
+  a.apply(vec![create_section(s, "a0", "s"), create_page(p, s, "a0", "p")], 1)
+    .unwrap();
+  let before = a.notebook();
+  let block = Block::new(Point::new(f32::NAN, 0.0), text("one"));
+  let bad = Op::CreateBlock {
+    page: p,
+    pos: "a0".into(),
+    block,
+  };
+  let log = a.storage().files().clone();
+  let delete = Op::DeletePage { id: p };
+  assert!(matches!(
+    step(&mut a, vec![delete.clone(), bad], 2),
+    Err(StoreError::InvalidOp(_))
+  ));
+  assert_eq!((a.notebook(), a.storage().files()), (before.clone(), &log));
+  let delete = serde_json::to_string(&delete).unwrap();
+  let mut storage = a.storage().clone();
+  let line = format!(r#"{{"seq":1,"clock":9,"time":0,"op":{delete},"more":[{{"op":{{"type":"teleport"}}}}]}}"#);
+  let path = format!("log/{}/00000000.jsonl", device(9));
+  storage.put(&path, format!("{line}\n").into_bytes());
+  let reader = Store::open(storage, device(2)).unwrap();
+  assert_eq!((reader.warnings().len(), reader.op_count()), (1, 3));
+  assert_eq!(reader.notebook(), before);
+}
+
+/// It is in two versions of a segment, once, whichever way the line was written.
+#[test]
+fn a_step_in_a_conflict_copy_is_there_once() {
   let mut a = replica(device(1));
   let s = SectionId::new();
   a.apply(vec![create_section(s, "a0", "s")], 1).unwrap();
-  let p = [PageId::new(), PageId::new()];
-  let new = |i: usize| create_page(p[i], s, &format!("a{i}"), "p");
-  a.apply(vec![Op::together(vec![new(0), new(1)]).unwrap()], 2).unwrap();
-  assert_eq!((a.op_count(), titles(&a).len()), (2, 2));
-  let deletes = Op::TreeEdits {
-    edits: p.map(|id| Op::DeletePage { id }).into(),
-  };
-  let mixed = [
-    vec![
-      new(0),
-      Op::SetNotebook {
-        name: None,
-        color: None,
-      },
-    ],
-    vec![new(0), deletes.clone()],
-  ];
-  let path = format!("log/{}/00000000.jsonl", device(9));
-  for edits in mixed {
-    let op = Op::TreeEdits { edits };
-    let line = format!(
-      r#"{{"seq":1,"clock":1,"time":0,"op":{}}}"#,
-      serde_json::to_string(&op).unwrap()
-    );
-    assert!(matches!(a.apply(vec![op], 3), Err(StoreError::InvalidOp(_))));
+  step(&mut a, pages(3, s), 2).unwrap();
+  let path = segments(&a)[0].clone();
+  let log = a.storage().files()[&path].clone();
+  let start = log.iter().position(|b| *b == b'\n').unwrap() + 1;
+  for end in start..=log.len() {
     let mut storage = a.storage().clone();
-    storage.put(&path, format!("{line}\n").into_bytes());
+    let other = String::from_utf8(log[..end].to_vec()).unwrap();
+    storage.put(
+      &path.replace(".jsonl", " (1).jsonl"),
+      other.replace(",\"more\"", ", \"more\"").into_bytes(),
+    );
     let reader = Store::open(storage, device(2)).unwrap();
-    assert_eq!((reader.warnings().len(), reader.op_count()), (1, 3));
-    assert_eq!(reader.notebook(), a.notebook());
+    assert_eq!((reader.op_count(), titles(&reader).len()), (2, 3), "cut at {end}");
+    let status = reader.sync_status();
+    assert!(status.devices.iter().all(|d| d.clashes.is_empty()));
   }
-  assert_eq!(Op::together(Vec::new()), None);
-  assert_eq!(Op::together(vec![new(0)]), Some(new(0)));
-  a.apply(vec![deletes], 4).unwrap();
-  assert!(titles(&a).is_empty());
+}
+
+/// Told until the log is repaired, whatever this device opens it from: an unknown operation, one within a step, and a
+/// text update that nobody can read.
+#[test]
+fn a_skipped_operation_is_told_at_every_start() {
+  let mut a = replica(device(1));
+  let (s, p) = (SectionId::new(), PageId::new());
+  let block = Block::new(Point::ZERO, text("before"));
+  let id = block.id;
+  let create = Op::CreateBlock {
+    page: p,
+    pos: "a0".into(),
+    block,
+  };
+  a.apply(
+    vec![create_section(s, "a0", "s"), create_page(p, s, "a0", "p"), create],
+    0,
+  )
+  .unwrap();
+  let BlockContent::Text(after) = text("before and after") else {
+    unreachable!()
+  };
+  let typed = a.text_update(id, &after).unwrap().unwrap();
+  let moved = Op::UpdateBlock {
+    id,
+    position: Some(Point::new(30.0, 40.0)),
+    size: None,
+    anchor: None,
+    pos: None,
+    content: None,
+  };
+  let path = segments(&a)[0].clone();
+  let before = a.notebook();
+  let alone = {
+    let mut a = restart(&a);
+    a.apply(vec![typed.clone()], 1).unwrap();
+    a.storage().clone()
+  };
+  step(&mut a, vec![moved, typed], 1).unwrap();
+  let update = r#""update":""#;
+  let bad = [
+    (&alone, "text_update", "unknown_update"),
+    (a.storage(), "text_update", "unknown_update"),
+    (&alone, update, r#""update":"_w","was":""#),
+    (a.storage(), update, r#""update":"_w","was":""#),
+    (a.storage(), update, r#""update":"AQ","was":""#),
+  ];
+  for (whole, good, bad) in bad {
+    let good_log = whole.files()[&path].clone();
+    let log = String::from_utf8(good_log.clone()).unwrap().replace(good, bad);
+    let mut storage = whole.clone();
+    storage.put(&path, log.into_bytes());
+    // another device, and the one whose log it is
+    for reader in [device(2), device(1)] {
+      let mut b = Store::open_with_cache(storage.clone(), MemoryStorage::new(), reader).unwrap();
+      for start in 0..3 {
+        let what = format!("{bad}, {reader}, start {start}");
+        assert!(b.notebook() == before, "{what}: some of it counts");
+        let warnings = b.warnings();
+        assert_eq!(warnings.len(), 1, "{what}: {warnings:?}");
+        assert!(
+          warnings[0].path == path && warnings[0].message.starts_with("line 4: operation skipped: "),
+          "{what}: {warnings:?}"
+        );
+        let status = b.sync_status();
+        assert_eq!(status.problems(), 1, "{what}: {:?}", status.lines());
+        let told = status
+          .lines()
+          .into_iter()
+          .filter(|l| l.level == oxnote_store::Level::Problem);
+        let told: Vec<_> = told.map(|l| l.text).collect();
+        assert_eq!(
+          told,
+          ["device 00000000: 1 operation skipped that this version cannot read"]
+        );
+        assert!(b.writable(), "{what}");
+        b.write_snapshot().unwrap();
+        b = restart(&b);
+        assert!(b.cache_warm(), "{what}");
+      }
+      // repaired
+      b.storage_mut().put(&path, good_log.clone());
+      b.refresh().unwrap();
+      assert!(b.notebook() != before);
+      assert_eq!((b.warnings(), b.sync_status().problems()), (vec![], 0));
+    }
+  }
+}
+
+/// A log of a build to come: the first lines are named, all are counted.
+#[test]
+fn many_skipped_operations_are_counted() {
+  let mut storage = replica(device(1)).into_storage();
+  let path = format!("log/{}/00000000.jsonl", device(9));
+  let line = |n: u64| format!("{{\"seq\":{n},\"clock\":{n},\"time\":0,\"op\":{{\"type\":\"teleport\"}}}}\n");
+  storage.put(&path, (1..=500).map(line).collect::<String>().into_bytes());
+  let mut b = Store::open_with_cache(storage, MemoryStorage::new(), device(2)).unwrap();
+  b.write_snapshot().unwrap();
+  let mut b = restart(&b);
+  b.storage_mut().append(&path, line(501).as_bytes()).unwrap();
+  b.refresh().unwrap();
+  let warnings = b.warnings();
+  assert_eq!(warnings.len(), 21, "{warnings:?}");
+  assert_eq!(warnings[20].message, "481 more operations skipped");
+  let status = b.sync_status();
+  assert_eq!(status.problems(), 1);
+  let text = "device 00000000: 501 operations skipped that this version cannot read";
+  assert!(status.lines().iter().any(|l| l.text == text), "{:?}", status.lines());
 }

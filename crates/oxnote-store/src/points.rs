@@ -89,16 +89,18 @@ fn base64_encode(data: &[u8]) -> String {
   String::from_utf8(out).unwrap_or_default()
 }
 
-fn sextet(c: u8) -> Option<u32> {
-  Some(match c {
-    b'A'..=b'Z' => c - b'A',
-    b'a'..=b'z' => c - b'a' + 26,
-    b'0'..=b'9' => c - b'0' + 52,
-    b'-' => 62,
-    b'_' => 63,
-    _ => return None,
-  } as u32)
-}
+/// What a character stands for; [`NO_SEXTET`] for one that is not in the alphabet.
+#[expect(clippy::indexing_slicing, reason = "worked out when it is compiled")]
+const SEXTETS: [u8; 256] = {
+  let mut out = [NO_SEXTET; 256];
+  let mut i = 0;
+  while i < 64 {
+    out[ALPHABET[i] as usize] = i as u8;
+    i += 1;
+  }
+  out
+};
+const NO_SEXTET: u8 = 0x80;
 
 /// Strict: no padding, no other characters, unused low bits of the last character must be zero.
 fn base64_decode(s: &str) -> Result<Vec<u8>, PointsError> {
@@ -107,13 +109,21 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, PointsError> {
     return Err(PointsError::Base64);
   }
   let mut out = Vec::with_capacity(s.len() / 4 * 3 + 2);
-  for chunk in s.chunks(4) {
-    let mut n = 0u32;
-    for (i, &c) in chunk.iter().enumerate() {
-      n |= sextet(c).ok_or(PointsError::Base64)? << (18 - 6 * i);
-    }
-    let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
-    let (used, unused) = bytes.split_at_checked(chunk.len() - 1).ok_or(PointsError::Base64)?;
+  #[expect(clippy::indexing_slicing, reason = "a byte is an index into 256 values")]
+  let decode = |chunk: &[u8; 4]| {
+    let [a, b, c, d] = chunk.map(|c| SEXTETS[c as usize]);
+    let n = u32::from(a) << 18 | u32::from(b) << 12 | u32::from(c) << 6 | u32::from(d);
+    ((a | b | c | d) < NO_SEXTET).then_some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+  };
+  let (chunks, rest) = s.as_chunks::<4>();
+  for chunk in chunks {
+    out.extend_from_slice(&decode(chunk).ok_or(PointsError::Base64)?);
+  }
+  if !rest.is_empty() {
+    let mut chunk = *b"AAAA";
+    chunk.iter_mut().zip(rest).for_each(|(to, c)| *to = *c);
+    let bytes = decode(&chunk).ok_or(PointsError::Base64)?;
+    let (used, unused) = bytes.split_at_checked(rest.len() - 1).ok_or(PointsError::Base64)?;
     if unused.iter().any(|&b| b != 0) {
       return Err(PointsError::Base64);
     }
@@ -405,7 +415,21 @@ pub(crate) mod bytes64 {
   }
 
   pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-    let s: String = serde::Deserialize::deserialize(d)?;
-    super::unbase64(&s).ok_or_else(|| serde::de::Error::custom("invalid base64"))
+    d.deserialize_str(Text)
+  }
+
+  /// Decodes the text where it is, without a copy.
+  struct Text;
+
+  impl serde::de::Visitor<'_> for Text {
+    type Value = Vec<u8>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+      f.write_str("a string")
+    }
+
+    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Vec<u8>, E> {
+      super::unbase64(s).ok_or_else(|| E::custom("invalid base64"))
+    }
   }
 }

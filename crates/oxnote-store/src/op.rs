@@ -171,7 +171,10 @@ pub enum Op {
   TextUpdate {
     /// The text it was made for; it applies to no other.
     text: TextRef,
-    #[serde(with = "crate::points::bytes64")]
+    #[serde(
+      serialize_with = "crate::points::bytes64::serialize",
+      deserialize_with = "text_update"
+    )]
     update: Vec<u8>,
   },
   AddAsset {
@@ -180,49 +183,18 @@ pub enum Op {
   PutDocument {
     document: PdfDocument,
   },
-  /// Edits of pages, sections and groups that belong together, applied in order: being one line of the log, a crash or a
-  /// sync client that is not done leaves all of them or none. No other operation can be in it.
-  TreeEdits {
-    #[serde(deserialize_with = "tree_edits")]
-    edits: Vec<Op>,
-  },
 }
 
-fn tree_edits<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Op>, D::Error> {
-  let edits = Vec::<Op>::deserialize(d)?;
-  match edits.iter().all(Op::edits_the_tree) {
-    true => Ok(edits),
-    false => Err(serde::de::Error::custom("not an edit of the tree")),
+/// A damaged one is refused here, and with it the line it is in: applied, it would leave its text as it is without a word.
+fn text_update<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+  let update = crate::points::bytes64::deserialize(d)?;
+  match crate::text::is_update(&update) {
+    true => Ok(update),
+    false => Err(serde::de::Error::custom("damaged text update")),
   }
 }
 
 impl Op {
-  /// `edits` as one operation; `None` if there are none.
-  pub fn together(mut edits: Vec<Op>) -> Option<Op> {
-    match edits.len() {
-      0 | 1 => edits.pop(),
-      _ => Some(Op::TreeEdits { edits }),
-    }
-  }
-
-  /// Whether it can be in an [`Op::TreeEdits`].
-  fn edits_the_tree(&self) -> bool {
-    matches!(
-      self,
-      Op::CreateGroup { .. }
-        | Op::CreateSection { .. }
-        | Op::UpdateEntry { .. }
-        | Op::DeleteEntry { .. }
-        | Op::CreatePage { .. }
-        | Op::UpdatePage { .. }
-        | Op::DeletePage { .. }
-    )
-  }
-
-  pub(crate) fn is_mixed(&self) -> bool {
-    matches!(self, Op::TreeEdits { edits } if !edits.iter().all(Op::edits_the_tree))
-  }
-
   /// Snaps the ink this operation carries onto the stored grid ([`oxnote_core::InkPoint::canonical`]), so that the
   /// applied operation equals the one read back from the log.
   pub fn canonicalize_ink(&mut self) {
@@ -267,8 +239,7 @@ impl Op {
       | Op::SetPageBackground { .. }
       | Op::DeletePage { .. }
       | Op::AddAsset { .. }
-      | Op::PutDocument { .. }
-      | Op::TreeEdits { .. } => false,
+      | Op::PutDocument { .. } => false,
     }
   }
 
@@ -353,7 +324,6 @@ impl Op {
       } => position.is_some_and(pt) || size.flatten().is_some_and(sz) || content.as_ref().is_some_and(content_bad),
       Op::AddStrokes { strokes, .. } => ink(strokes),
       Op::MoveStrokes { to, .. } => to.iter().any(|t| ink(&t.strokes)),
-      Op::TreeEdits { edits } => edits.iter().any(Op::has_non_finite),
       Op::PutDocument { document } => {
         document.pages.iter().any(|p| p.size.is_some_and(sz))
           || document.removed.iter().any(|r| r.page.size.is_some_and(sz))
@@ -422,9 +392,32 @@ pub struct Envelope {
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub turn: Option<u32>,
   pub op: Op,
+  /// The other operations of the same step, applied in order right after `op` and with its place among all operations.
+  /// Being one line, a crash or a sync client that is not done leaves all of a step or none of it.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub more: Vec<More>,
+}
+
+/// One of [`Envelope::more`], with what the envelope says of a single operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct More {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub text: Option<TextId>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub turn: Option<u32>,
+  pub op: Op,
 }
 
 impl Envelope {
+  pub(crate) fn stamp(&self) -> Stamp {
+    Stamp {
+      text: self.text,
+      turn: self.turn,
+    }
+  }
+}
+
+impl More {
   pub(crate) fn stamp(&self) -> Stamp {
     Stamp {
       text: self.text,
@@ -499,7 +492,7 @@ mod tests {
 
   /// The op list and stroke fields `SNAPSHOT_FORMAT` was last reviewed against.
   const REVIEWED: (u32, &str, &str) = (
-    19,
+    20,
     "SetNotebook: name color\n\
      CreateGroup: id parent pos name\n\
      CreateSection: id parent pos name color\n\
@@ -518,8 +511,7 @@ mod tests {
      MoveStrokes: from to\n\
      TextUpdate: text update\n\
      AddAsset: asset\n\
-     PutDocument: document\n\
-     TreeEdits: edits",
+     PutDocument: document",
     "MovedStrokes: block strokes after\n\
      Stroke: id tool color width fit_to_curve points\n\
      InkPoint: x y pressure width_factor tilt azimuth t_ms",
@@ -588,6 +580,7 @@ mod tests {
       time: 1_764_845_000_000,
       seen: None,
       op: Op::DeletePage { id: PageId(id) },
+      more: Vec::new(),
     };
     assert_eq!(
       serde_json::to_string(&env).unwrap(),
@@ -608,6 +601,18 @@ mod tests {
       ..env
     };
     let line = r#"{"seq":12,"clock":40,"time":1764845000000,"turn":2,"op":{"type":"restore_block","id":"00000000-0000-0000-0000-000000000001"}}"#;
+    assert_eq!(serde_json::to_string(&env).unwrap(), line);
+    assert_eq!(serde_json::from_str::<Envelope>(line).unwrap(), env);
+    let more = More {
+      text: None,
+      turn: Some(3),
+      op: Op::DeleteBlock { id: BlockId(id) },
+    };
+    let env = Envelope {
+      more: vec![more],
+      ..env
+    };
+    let line = r#"{"seq":12,"clock":40,"time":1764845000000,"turn":2,"op":{"type":"restore_block","id":"00000000-0000-0000-0000-000000000001"},"more":[{"turn":3,"op":{"type":"delete_block","id":"00000000-0000-0000-0000-000000000001"}}]}"#;
     assert_eq!(serde_json::to_string(&env).unwrap(), line);
     assert_eq!(serde_json::from_str::<Envelope>(line).unwrap(), env);
   }

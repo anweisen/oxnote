@@ -2373,7 +2373,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       const { device } = await writer(page);
       const id = await page.evaluate(async (device) => {
         const log = (await window.__logs())[`${device}/00000000.jsonl`];
-        return log.trim().split("\n").map((l) => JSON.parse(l).op).findLast((op) => op.type === "create_page").id;
+        return log.trim().split("\n")
+          .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op)
+          .findLast((op) => op.type === "create_page").id;
       }, device);
       const box = await page.locator("#canvas").boundingBox();
       await page.evaluate(() => window.oxnote.setTool("pen"));
@@ -2734,7 +2736,9 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
   const lastOp = async (page, type) => {
     const { device } = await writer(page);
     const log = (await logs(page))[`${device}/00000000.jsonl`];
-    return log.trim().split("\n").map((l) => JSON.parse(l).op).findLast((op) => op.type === type);
+    return log.trim().split("\n")
+      .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op)
+      .findLast((op) => op.type === type);
   };
 
   // text that waits is gone with its box, also if the page cannot take in the rest of the folder

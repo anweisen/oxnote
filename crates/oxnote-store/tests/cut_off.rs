@@ -266,6 +266,39 @@ fn a_write_cut_anywhere_is_done_anew_behind_it() {
   }
 }
 
+/// The same for a step of several operations, which nobody sees a part of.
+#[test]
+fn a_step_cut_anywhere_is_there_whole_or_not_at_all() {
+  let step = |n: usize| -> Vec<Op> { (0..n).map(|i| page(&format!("s{i}"))).collect() };
+  let mut whole = store(2, false);
+  let before = files(&whole).files().values().map(Vec::len).sum::<usize>();
+  common::step(&mut whole, step(4), 1).unwrap();
+  let len = files(&whole).files().values().map(Vec::len).sum::<usize>() - before;
+  for cut in 0..=len {
+    let mut a = store(2, false);
+    a.storage_mut().cut = Some(cut);
+    assert!(common::step(&mut a, step(4), 1).is_err());
+    a.storage_mut().cut = None;
+    assert_eq!(
+      titles(&elsewhere(&a)).len(),
+      if cut == len { 6 } else { 2 },
+      "cut at {cut}"
+    );
+    let append = a.failed_append().unwrap();
+    a.prepare_edit().unwrap();
+    if a.arrived(&append, 1).unwrap() == 0 {
+      common::step(&mut a, step(4), 1).unwrap();
+    }
+    a.refresh().unwrap();
+    let b = elsewhere(&a);
+    assert_eq!(
+      (titles(&a).len(), titles(&b).len(), b.op_count()),
+      (6, 6, a.op_count()),
+      "cut at {cut}"
+    );
+  }
+}
+
 /// A device that reads after every few bytes, with a snapshot in between, sees what one sees that reads it all at once.
 #[test]
 fn another_device_that_reads_bit_by_bit_sees_the_same() {

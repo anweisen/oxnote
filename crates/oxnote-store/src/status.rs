@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::op::OrderKey;
 use crate::segment::device_of;
 use crate::storage::Storage;
-use crate::store::{HEADER, Store, StoreError, Warning, asset_path};
+use crate::store::{HEADER, SeqSet, Store, StoreError, Warning, asset_path};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SyncStatus {
@@ -47,6 +47,8 @@ pub struct DeviceStatus {
   pub torn: Vec<String>,
   /// Segment paths with an unreadable line in the middle, and that line (1-based).
   pub broken: Vec<(String, u64)>,
+  /// Sequence ranges (inclusive) of operations that this version cannot read; the warnings say why.
+  pub skipped: Vec<(u64, u64)>,
   /// Sequence ranges (inclusive) with more than one operation: several installations write as this device.
   pub clashes: Vec<(u64, u64)>,
 }
@@ -112,15 +114,16 @@ fn short(device: Uuid) -> String {
 }
 
 impl SyncStatus {
-  /// Missing assets, unreadable files, placeholders, sequence gaps, torn and broken segments, devices whose id is
-  /// used twice, and paused edits.
+  /// Missing assets, unreadable files, placeholders, sequence gaps, torn and broken segments, devices with
+  /// skipped operations or whose id is used twice, and paused edits.
   pub fn problems(&self) -> usize {
     let per_device: usize = self
       .devices
       .iter()
       .map(|d| {
         let clash = usize::from(!d.clashes.is_empty());
-        d.missing.len() + d.placeholders.len() + d.torn.len() + d.broken.len() + clash
+        let skipped = usize::from(!d.skipped.is_empty());
+        d.missing.len() + d.placeholders.len() + d.torn.len() + d.broken.len() + skipped + clash
       })
       .sum();
     // the header is why edits pause: one problem
@@ -201,6 +204,15 @@ impl SyncStatus {
         push(Level::Problem, format!("{p}: unreadable from line {line}"));
       }
     }
+    for d in self.devices.iter().filter(|d| !d.skipped.is_empty()) {
+      let n: u64 = d.skipped.iter().map(|(a, b)| b - a + 1).sum();
+      let what = if n == 1 { "operation" } else { "operations" };
+      let text = format!(
+        "device {}: {n} {what} skipped that this version cannot read",
+        short(d.device)
+      );
+      push(Level::Problem, text);
+    }
     let header = self.header_problem();
     for u in self.unreadable.iter().filter(|u| header.is_none() || u.path != HEADER) {
       push(Level::Problem, format!("{}: cannot be read: {}", u.path, u.error));
@@ -262,6 +274,7 @@ fn device_entry(devices: &mut BTreeMap<Uuid, DeviceStatus>, device: Uuid, this: 
     placeholders: Vec::new(),
     torn: Vec::new(),
     broken: Vec::new(),
+    skipped: Vec::new(),
     clashes: Vec::new(),
   })
 }
@@ -271,6 +284,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   /// length only, never hashed, and with checks apart ([`Store::set_checks_apart`]) not in here.
   pub fn sync_status(&self) -> SyncStatus {
     let mut devices: BTreeMap<Uuid, DeviceStatus> = BTreeMap::new();
+    let mut skipped: BTreeMap<Uuid, SeqSet> = BTreeMap::new();
     let this = self.device;
     // a nil device id only reads (CLI, viewer): it is not a device of this notebook unless it wrote
     if !self.device.is_nil() {
@@ -296,6 +310,13 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
     for (path, seg) in &self.segments {
       let Some(device) = device_of(path) else { continue };
+      // one in two copies of a segment counts once
+      if !seg.skipped.seqs.ranges().is_empty() {
+        let all = skipped.entry(device).or_default();
+        for seq in seg.skipped.seqs.ranges().iter().flat_map(|(a, b)| *a..=*b) {
+          all.insert(seq);
+        }
+      }
       if let Some(line) = seg.broken_line() {
         device_entry(&mut devices, device, this)
           .broken
@@ -303,6 +324,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
       } else if seg.incomplete() {
         device_entry(&mut devices, device, this).torn.push(path.clone());
       }
+    }
+    for (device, seqs) in skipped {
+      device_entry(&mut devices, device, this).skipped = seqs.ranges().to_vec();
     }
     let mut devices: Vec<DeviceStatus> = devices.into_values().collect();
     devices.sort_by_key(|d| !d.this_device);

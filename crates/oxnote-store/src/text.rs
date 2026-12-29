@@ -37,6 +37,7 @@ pub use marked::fuzz_marked_text;
 
 use marked::Piece;
 use reading::Journal;
+pub(crate) use reading::is_update;
 use waiting::{Incoming, Waiting};
 use writer::TextWriter;
 pub(crate) use writer::WriterSlot;

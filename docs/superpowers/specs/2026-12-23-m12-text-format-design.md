@@ -243,7 +243,8 @@ of them for each update, and where one of them fails nothing says which.
   Snapshots keep what waits beside the state.
 - Most logs miss nothing: there the updates of a run go into one Yrs transaction, which takes less time than one each.
 
-**A damaged update goes, and nothing else** (M12-8). One that does not decode, that has something with one
+**A damaged update goes, and nothing else** (M12-8). Since M20-9 one that cannot be read takes its
+line of the log with it, and that is told. One that does not decode, that has something with one
 character on both sides, or that puts something inside of a character, which Yrs refuses only once that character is
 there, is left out before any of it is applied, so also before it waits. No update of this app has any of these. Yrs has
 no way back from one that fails for another reason after a part of it is in: the document is then loaded again from its

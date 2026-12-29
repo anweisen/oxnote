@@ -62,7 +62,8 @@ Expected: one undo costs a time that depends on its own size only, waiting steps
 frame, and the pointer keeps moving. The same for redo, and for every command that key repeat can trigger.
 
 Done: copy-on-write `Arc`-backed `StrokePoints` with canonical-skip in `oxnote-core`, incremental ink stats and O(1)
-stroke index plus writes that may start a log segment only between undo steps (`apply_prepared_edits`) in
+stroke index plus writes that may start a log segment only between undo steps (`apply_prepared_edits`; since M20-9 each
+step is one line of the log) in
 `oxnote-store`, in-place and free-slot arena reuse with fast hashing in `StrokeIndex`, global-order coalesced `Batch`
 (one update per text box and burst, so its text updates cannot clash) with commit-cost frame budgeting, where a failed
 write leaves whole steps done and whole steps not (a write that failed after it reached the log is sorted out once the

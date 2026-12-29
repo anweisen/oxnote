@@ -36,7 +36,7 @@ real OneNote first.
 
 ```
 <name>.oxnote/
-  oxnote.json                       {"format":7,"notebook":"<uuid>"}; written once at creation, never changed
+  oxnote.json                       {"format":8,"notebook":"<uuid>"}; written once at creation, never changed
   log/<device>/<segment>.jsonl      operations of one device; segment = 8-digit counter, 00000000.jsonl first
   assets/<h0h1>/<sha256 hex>        immutable asset bytes, named by content hash (first 2 hex digits as subfolder)
 ```
@@ -44,10 +44,9 @@ real OneNote first.
 - `<device>` is a uuid kept outside the notebook (per installation, e.g. the CLI's config directory), so a copied
   notebook folder never makes two devices share a log. A copied installation takes a new one (M12).
 - A device appends only to its newest segment. When a segment exceeds 4 MiB it starts the next one; older segments are
-  never touched again, so sync clients upload small files. Several edits written together (an undo burst, M19-2) may
-  start a segment only between two of them, so a failed write never leaves half an edit. If its newest segment ends in a
-  torn line of an earlier session (crash mid-write), the device starts a new segment instead of appending to it; the
-  next segment is never a file that holds something already.
+  never touched again, so sync clients upload small files. An edit is one line and so in one segment, however large
+  it is. If its newest segment ends in a torn line of an earlier session (crash mid-write), the device starts a new
+  segment instead of appending to it; the next segment is never a file that holds something already.
 - Conflict copies (M12): a sync client that keeps two versions of a file adds something to its name
   (`00000003 (1).jsonl`, `00000003-<host>.jsonl`, `00000003.sync-conflict-<date>.jsonl`, `... (conflicted copy ...)`).
   Every file in a log folder whose name starts with 8 digits and ends in `.jsonl` is a segment to read, and a folder in
@@ -81,6 +80,8 @@ One JSON object per line:
 - `clock`: Lamport clock: one more than the largest clock this device had seen (own or remote) when it wrote the op.
 - `text` (M12-9): the id of the text that the op writes as a whole, for `create_block` and `update_block` with text
   content that can merge. A `text_update` names it. It counts for the content hash below.
+- `more` (optional, M20-9, folder format 8): the other operations of the same step, `[{"text"?, "turn"?, "op"}, ...]`,
+  applied in order right after `op`. See "Steps of several operations".
 - `time`: wall clock in ms, informational only (never used for ordering).
 - `seen` (optional, M6): `{"<device>": seq, ...}`, the highest seq the writer had applied from each other device.
   Written on the first op of an `apply` batch when it differs from the last `seen` this device wrote (so once after a
@@ -103,7 +104,11 @@ One JSON object per line:
   notebook still loads). The last line counts as incomplete whether or not it ends in a newline, and is read again on
   the next refresh.
 - A line whose envelope (`seq`, `clock`, `time`) parses but whose `op` does not (an op type from a newer version) is
-  skipped with a warning; its `seq` still counts as seen.
+  skipped with a warning; its `seq` still counts as seen. The same if one in `more` does not: none of the step counts.
+  A text update that cannot be decoded is such an op too, so that the rest of its step does not count without it; a
+  store refuses to write one. What was skipped is remembered with the segment, also in the snapshot: it is a warning at
+  every start and one sync problem for its device, until the log is repaired. It does not pause edits, also not in this
+  device's own log.
 - A gap in a device's `seq` (missing segment) is a warning; ops after it are still applied.
 - A `(device, seq)` read twice with equal content counts once. Different content is a device id clash (two
   installations sharing a device id): all of these ops apply, in the total order, and the sync status and warnings name
@@ -208,7 +213,6 @@ later of two moves decides both, and nothing ends up at the place of one and in 
 | `create_block {page, pos, block}` | full `Block` (z-order = `pos`, later is on top) |
 | `update_block {id, position?, size?, anchor?, pos?, content?}` | move, resize, re-anchor, restack, or replace content |
 | `delete_block {id}` / `restore_block {id}` | hide a block, show it again with all that happened to it meanwhile (M12-14, folder format 6), see below |
-| `tree_edits {edits}` | edits of pages, sections and groups that belong together, applied in order (M20, folder format 7). Only `create_group`, `create_section`, `update_entry`, `delete_entry`, `create_page`, `update_page` and `delete_page`, never nested; a line with anything else is skipped |
 | `add_strokes {block, strokes, after?, revive?}` / `remove_strokes {block, ids}` | ink: concurrent strokes on one block all survive; see below for known ids and `after` |
 | `move_strokes {from, to}` | strokes go from the ink blocks `from` (a list) to others and keep their ids; `to` is a list of `{block, strokes, after?}` (M18-5, folder format 5), see below |
 | `text_update {text, update}` | Yrs update of a text block's text (M6), for one text only (M12-9): `text` is base64url of the block id (16 bytes) and the text id (8 bytes, little endian): concurrent typing merges per character |
@@ -293,8 +297,8 @@ Conflict rules, all following from replay order:
   writing rules: `2026-12-23-m12-text-format-design.md`). Replacing the content as a whole
   (`update_block` with content, re-creating the block) starts a text with a new id, so updates of the old text do
   not apply (whole replacements stay last writer wins).
-  Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are ignored (yrs can panic
-  on them: caught on native targets, the document is restored; wasm32 aborts) and can be slow to reject (about 20 ms
+  Tables, images, ink and files inside text keep whole-content replacement. Malformed updates are skipped with their line
+  and told (M20-9; yrs can panic on them: caught on native targets, wasm32 aborts) and can be slow to reject (about 20 ms
   each).
 - Before M6: text content was replaced as a whole per block. Character-level merging of concurrent text edits needs a
   sequence CRDT and is part of the M6 Automerge/Loro evaluation.
@@ -323,11 +327,11 @@ Conflict rules, all following from replay order:
   conflict list (M12-2), 12 for entries made in a deleted group (M12-10), 13 for the
   places of erased strokes, 14 for the stroke orders of deleted ink blocks (both M12-6), 15 for strokes that moved to
   another block (M18-5), 16 for what a writer had not read and the newest write in each segment (M12-11), 18 for
-  deleted blocks and their turns (M12-14; 17 was given to M18-6) and 19 for edits of the tree in one op (M20). Format 4
-  snapshots rebuild from logs. The cache directory layout stays `v4/`. A reader from
-  before M9 skipped `set_page_background` and dropped `create_page.background` while building its snapshot, one from
-  before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the state is rebuilt from
-  the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test
+  deleted blocks and their turns (M12-14; 17 was given to M18-6), 19 for edits of the tree in one op (M20) and 20 for
+  steps of several operations (M20-9). Format 4 snapshots rebuild from logs. The cache directory layout stays `v4/`.
+  A reader from before M9 skipped `set_page_background` and dropped `create_page.background` while building its
+  snapshot, one from before M15 dropped `fit_to_curve`, so a snapshot of another format is ignored (warning) and the
+  state is rebuilt from the logs. Bump it whenever an op or field is added that an older reader would leave out of its snapshot (test
   `snapshot_format_reviewed_for_every_op_and_field` lists `Op`, `Stroke` and `InkPoint`).
   Bump it with every folder format too: a reader that runs while the folder moves on can skip lines of the new format
   before it sees the new header.
@@ -337,7 +341,8 @@ Conflict rules, all following from replay order:
   history, which replay has to redo and a snapshot does not: 100k text edits on 1000 blocks are a 48 MB log replayed
   in 200 ms vs a 0.6 MB snapshot loaded in 5 ms. Out of the synced folder they cost no sync traffic, so they stay, as
   a cache only.
-- Local edits: `Store::apply(ops, now_ms)` assigns seq and clock, appends to the own log, applies. Applying stays
+- Local edits: `Store::apply(ops, now_ms)` assigns seq and clock, appends to the own log, applies, each op as an edit
+  of its own; `Store::apply_prepared_edits` takes edits of several ops, each of which becomes one line. Applying stays
   incremental while new ops sort after everything applied; a remote op that sorts earlier triggers a full replay
   (all logs are read again; M2 keeps no op history in memory).
 - Before each refresh, replay, append and new asset the store checks `oxnote.json` with one `stat`, and reads it if it
@@ -449,6 +454,11 @@ snapshots.
   replay) and `stroke_points` (arbitrary strings never panic, what decodes is canonical and re-encodes to itself).
 - CI: wasm32 job builds `oxnote-store`.
 
+- Steps (M20-9): `tests/whole_steps.rs` of the editor cuts the file at every byte of each kind of step, its undo and its
+  redo; `tests/cut_off.rs` does the same with a failing append; random histories of three devices with steps, cuts and
+  restarts converge and equal the same operations written one by one (`tests/convergence.rs`, and `replay_segment` for
+  arbitrary bytes); the oracle for lost edits gets steps too.
+
 ## Out of scope for M2
 
 Garbage collection of logs and unreferenced assets, encryption, per-character text merging, file watching (the shells
@@ -462,7 +472,30 @@ Two devices that insert at one place write the same `pos`, and the ids decide th
 with equal keys gives the entries after it new keys in the same order (`update_page`, `update_entry`). Page, section and
 group commands are not undoable.
 
-A tree command that needs several edits (a page with its subpages, new order keys) is one line with one seq, so a crash
-or a half-synced file leaves all of it or none. A command with one edit is written as that operation. Lost edits are
-found for each edit in it. An older build would skip the line and show deleted pages, so the folder format is 7 and
-older builds refuse the folder.
+A tree command that needs several edits (a page with its subpages, new order keys) is one step, see below.
+
+## Steps of several operations (M20-9, 2026-12-29)
+
+What one undo step writes (moving or deleting a selection over several layers, a PDF, the first stroke of a page with its
+layer, an undo or redo of any of these) is **one line of the log**: the first operation is in `op`, the others are in
+`more`, each with its own `text` and `turn`. A crash, a full disk or a sync client that is not done leaves all of it or
+none, for every reader. An undo burst (M19-2) writes a line for each of its steps.
+
+- A line with one operation is byte for byte what it was before.
+- The step has one `seq`, one `clock` and so one place in the total order: no operation of another device can come
+  between its parts.
+- Everything that works on lines holds for steps without a rule of its own: cut-off and void lines, conflict copies,
+  prefixes, gaps in the numbers, clashes, offsets of a reader that follows, the content hash.
+- Lost edits are found for each operation of a step. They share its key, and operations of one key are never in conflict.
+- The alternative was a line for each operation and a mark for those that belong together. Then a step can be cut
+  between its lines, and every reader has to hold back what is not complete: at the end of a file, in a copy, across
+  segments, in a snapshot.
+- Still a line for each operation: an import, the entry of an asset before the step that uses it (nobody sees an asset
+  without a block), and each part of an erasing gesture, which is shown and stored while the pen moves. A crash in the
+  middle of that leaves what was erased until then; its undo and redo are one line.
+- **Limit: while segments are missing, a step can show in part.** What builds on a missing segment waits or does nothing
+  (a text update waits for the typing before it), the rest of the step shows at once, and the gap is a sync problem. It
+  heals when the segments come, whatever was edited meanwhile
+  (`what_shows_in_part_for_want_of_a_segment_heals` in `whole_steps.rs`).
+- An older build would take the first operation for all of it, so the folder format is 8 and older builds refuse the
+  folder. The `tree_edits` operation of format 7 is gone.

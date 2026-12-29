@@ -810,7 +810,8 @@ server.listen(0, async () => {
     const paths = Object.keys(written);
     const firstSegment = /^log\/[0-9a-f-]{36}\/00000000\.jsonl$/;
     check(paths.length === 1 && firstSegment.test(paths[0]), `save writes this browser's log: ${paths}`);
-    const ops = written[paths[0]].trim().split("\n").map((l) => JSON.parse(l).op.type);
+    const ops = written[paths[0]].trim().split("\n")
+      .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op).map((op) => op.type);
     check(ops.includes("add_strokes") || ops.includes("create_block"), `the saved log holds the stroke: ${ops}`);
     // the log's time is wall-clock ms (spec m2-store), not ms since the page loaded
     const times = written[paths[0]].trim().split("\n").map((l) => JSON.parse(l).time);
@@ -888,7 +889,7 @@ server.listen(0, async () => {
       textOp === "create_block" || textOp === "text_update",
       `save right after typing writes the text (${textOp}): ${newLines.map((l) => JSON.parse(l).op.type)}`,
     );
-    const removed = newLines.filter((l) => /remove|delete/.test(JSON.parse(l).op.type));
+    const removed = newLines.filter((l) => /"type":"(remove|delete)/.test(l));
     check(removed.length === 0, `Backspace in the text box deleted no selected stroke (${removed.length} removals)`);
     check(!(await editingText()), "save closes the text box");
     await textAt(0.405, 0.455);
@@ -2585,7 +2586,8 @@ server.listen(0, async () => {
         .filter((p) => p.endsWith(".jsonl"))
         .flatMap((p) => fs.readFileSync(path.join(nbDir, p), "utf8").split("\n"))
         .filter((l) => l.includes('"create_block"'))
-        .map((l) => JSON.parse(l).op.block);
+        .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op)
+        .flatMap((op) => op.block ?? []);
       const sampleInk = srcBlocks.find((b) => b.content?.kind === "ink");
       const samplePdf = srcBlocks.find((b) => b.content?.kind === "pdf_page");
       for (let i = 0; i < 5; i++) {

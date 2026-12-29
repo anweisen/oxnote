@@ -57,7 +57,8 @@ const pointer = (page) => page.evaluate(() => {
     stage.dispatchEvent(e);
   };
   window.strokes = () => v.changed_files().filter((f) => f.endsWith("jsonl"))
-    .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n").map((l) => JSON.parse(l).op))
+    .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n"))
+    .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op)
     .filter((op) => op.type === "add_strokes").flatMap((op) => op.strokes).length;
   window.begun = [];
   for (const [name, x] of [["pointer_down", 1], ["pointer_on", 2]]) {
@@ -1228,7 +1229,8 @@ const cases = {
       const send = (...a) => at(stage, ...a);
       const away = () => document.dispatchEvent(new Event("visibilitychange"));
       const log = () => v.changed_files().filter((f) => f.endsWith("jsonl"))
-        .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n").map((l) => JSON.parse(l).op));
+        .flatMap((f) => new TextDecoder().decode(v.file_bytes(f)).trim().split("\n"))
+        .map((l) => JSON.parse(l)).flatMap((s) => [s, ...(s.more ?? [])]).map((s) => s.op);
       const moves = [];
       const move = v.pointer_move.bind(v);
       v.pointer_move = (...a) => (moves.push(Math.round(a[0] / devicePixelRatio)), move(...a));

@@ -798,6 +798,14 @@ impl State {
     })
   }
 
+  /// Whether `op` is no text update that readers skip as damaged. One that this store just made is known to be good.
+  pub(crate) fn text_reads_back(&self, op: &Op) -> bool {
+    match op {
+      Op::TextUpdate { update, .. } => self.writer.made(update) || crate::text::is_update(update),
+      _ => true,
+    }
+  }
+
   /// Gets the next [`State::text_update`] of a long text ready on another thread.
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn prepare_text(&mut self, block: BlockId) {
@@ -877,15 +885,6 @@ impl State {
     self.sync_stats(home);
   }
 
-  /// Apart from [`State::apply`]: the recursion in it made every operation slower.
-  #[cold]
-  #[inline(never)]
-  fn apply_each(&mut self, edits: Vec<Op>, stamp: Stamp) {
-    for op in edits {
-      self.apply(op, stamp);
-    }
-  }
-
   /// Applies `op`. The pages it touches must be loaded (a page that is not counts as having no blocks). A text update
   /// can be put off, as the next one of the same block costs little more than itself: [`State::read_texts`] before
   /// anything but another operation looks at the text or moves its page out of memory. Returns the block that got
@@ -908,7 +907,6 @@ impl State {
       self.read_text(block, &updates);
     }
     match op {
-      Op::TreeEdits { edits } => self.apply_each(edits, stamp),
       Op::SetNotebook { name, color } => {
         if let Some(name) = name {
           self.meta.name = name;

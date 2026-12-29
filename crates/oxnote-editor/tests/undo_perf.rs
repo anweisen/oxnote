@@ -1383,7 +1383,6 @@ fn apply_delta_to_canvas_map(
 #[derive(Default)]
 struct ChaosCounts {
   landed: usize,
-  split: usize,
   swaps: usize,
   text_moves: usize,
   partial: usize,
@@ -1689,8 +1688,7 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
     apply_delta_to_canvas_map(&mut ed, &mut canvas);
   }
 
-  // Phase 4: the failing append reaches the log. If only a part of it does, a step can become two, or change places
-  // with one it shares no item with, but the history still leads from its first page to its last.
+  // Phase 4: the failing append reaches the log, all of it or a part. Each step is there whole or not at all.
   for round in 0..12u64 {
     let limit = [1, 700, 1 << 22, 1 << 22][next() as usize % 4];
     ed.store_mut().unwrap().set_segment_limit(limit);
@@ -1709,9 +1707,7 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
     if next() % 2 == 0 {
       ed.refresh().unwrap();
       counts.landed += usize::from(res.is_err() && ed.undo_len() != before);
-      if percent == 100 {
-        in_history(&ed, &what);
-      }
+      in_history(&ed, &what);
     }
     apply_delta_to_canvas_map(&mut ed, &mut canvas);
     assert_eq!(
@@ -1733,7 +1729,7 @@ fn run_chaos_seed(seed: u64, counts: &mut ChaosCounts) {
         &format!("seed {seed} {what}: end of the history (undo {undo})"),
       );
     }
-    counts.split += usize::from(ed.undo_len() + ed.redo_len() > steps);
+    assert_eq!(ed.undo_len() + ed.redo_len(), steps, "seed {seed} {what}");
     let device = Uuid::from_u128(u128::from(900_000 + seed * 100 + round));
     let mut ed_re = Editor::new(Store::open(storage.clone(), device).unwrap());
     ed_re.open_page(page_id).unwrap();
@@ -1766,7 +1762,6 @@ fn run_chaos(seeds: std::ops::RangeInclusive<u64>) {
   let sum = |f: fn(&ChaosCounts) -> usize| all.iter().map(f).sum();
   let counts = ChaosCounts {
     landed: sum(|c| c.landed),
-    split: sum(|c| c.split),
     swaps: sum(|c| c.swaps),
     text_moves: sum(|c| c.text_moves),
     partial: sum(|c| c.partial),
@@ -1779,7 +1774,6 @@ fn run_chaos(seeds: std::ops::RangeInclusive<u64>) {
     "{} failed bursts that reached the log",
     counts.landed
   );
-  assert!(counts.split * 4 > n, "{} split steps", counts.split);
 }
 
 #[test]
@@ -2185,7 +2179,7 @@ fn a_burst_that_half_reached_the_log_leaves_nothing_behind() {
 }
 
 #[test]
-fn steps_that_reached_the_log_in_part_are_split() {
+fn a_burst_that_reached_the_log_in_part_ends_after_a_step() {
   for s in ["itmt", "sttitt", "shsh", "sbi", "ibcs", "bb", "tmst", "ttmimt"] {
     for percent in [1, 20, 35, 50, 65, 80, 99, 100] {
       for undo in [true, false] {
@@ -2197,8 +2191,11 @@ fn steps_that_reached_the_log_in_part_are_split() {
         }
         fail_after(&mut h.ed, &h.storage, undo, n, percent);
         h.ed.refresh().unwrap();
+        let done = h.ed.undo_len() - base;
+        assert_eq!(done + h.ed.redo_len(), n, "{what}");
+        h.check(done, &what);
         if percent == 100 {
-          h.check(if undo { 0 } else { n }, &what);
+          assert_eq!(done, if undo { 0 } else { n }, "{what}");
         }
         for _ in 0..2 {
           while h.ed.undo_len() > base {

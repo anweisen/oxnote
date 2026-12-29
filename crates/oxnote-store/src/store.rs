@@ -22,7 +22,7 @@ use crate::before::PageBefore;
 use crate::cache_codec::{self, BlockIndex, IndexParts, hash16};
 use crate::conflict::{ConflictTracker, IdMap};
 use crate::installation::{Installation, Lock, OwnLog};
-use crate::op::{Envelope, Frontier, MAX_MISSING, Missing, Op, OrderKey, Stamp};
+use crate::op::{Envelope, Frontier, MAX_MISSING, Missing, More, Op, OrderKey, Stamp};
 use crate::prefix::PrefixHash;
 use crate::segment::{
   VOID, device_of, folder_device, is_void, original_of, parse_segment, segment_number, segment_path,
@@ -34,8 +34,9 @@ use crate::text::{TextBase, TextId, TextRef, random_client};
 
 /// Version of the notebook folder in `oxnote.json` (2: deterministic text bases, M12-5; 3: in-band marked text
 /// format, M12-7; 4: updates name their text, M12-9; 5: strokes move between ink blocks, M18-5; 6: deleted blocks can be
-/// restored, M12-14; 7: edits of the tree that belong together are one operation, M20).
-pub const FOLDER_FORMAT: u32 = 7;
+/// restored, M12-14; 7: edits of the tree that belong together are one operation, M20; 8: any step of several operations
+/// is one line, M20-9).
+pub const FOLDER_FORMAT: u32 = 8;
 /// Version of the snapshot cache, apart from the folder format: bumped when ops or fields are added that an older
 /// reader skipped while building its snapshot, so such snapshots are rebuilt from the logs (2: page backgrounds, M9;
 /// 3: stroke fit-to-curve, M15; 4: binary per-page cache, M14; 5: point width factor, M15; 6: operations
@@ -43,10 +44,11 @@ pub const FOLDER_FORMAT: u32 = 7;
 /// text documents, M12-7; 10: ids of texts, M12-9, and updates that wait or fail, M12-8; 11: the
 /// newest write of each device and the conflicts found, M12-2; 12: entries made in a deleted group, M12-10; 14: where
 /// erased strokes and those of deleted blocks were, M12-6; 15: moved strokes, M18-5; 16: what the writer of an operation
-/// had not read, M12-11; 18: deleted blocks with their content, M12-14; 19: edits of the tree in one operation, M20).
+/// had not read, M12-11; 18: deleted blocks with their content, M12-14; 19: edits of the tree in one operation, M20;
+/// 20: steps of several operations, M20-9).
 /// Bumped also when the folder format is: a reader that runs while the folder moves on can skip lines of the new format
 /// before it sees the new header.
-pub const SNAPSHOT_FORMAT: u32 = 19;
+pub const SNAPSHOT_FORMAT: u32 = 20;
 /// A device starts a new log segment once its current one reaches this size.
 pub const DEFAULT_SEGMENT_LIMIT: u64 = 4 * 1024 * 1024;
 /// Memory for loaded pages before the least recently used ones move to the snapshot cache.
@@ -253,6 +255,9 @@ pub(crate) struct SegmentRead {
   /// `line <n>: <error>`.
   #[serde(skip)]
   pub(crate) broken: Option<String>,
+  /// Lines among those read whose operations count for nothing.
+  #[serde(default, skip_serializing_if = "Skipped::is_empty")]
+  pub(crate) skipped: Skipped,
   /// A [`CheckJob`] found other bytes in the file, or it could not be read when the store opened: all of it is read
   /// at the next look.
   #[serde(skip)]
@@ -260,6 +265,38 @@ pub(crate) struct SegmentRead {
   /// Refreshes in a row that left its first `offset` bytes to a [`CheckJob`], since one compared them.
   #[serde(skip)]
   restless: u32,
+}
+
+/// Operations in a segment that this version cannot read. They count for nothing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Skipped {
+  pub(crate) seqs: SeqSet,
+  lines: u64,
+  /// Of the first ones the line (1-based) and the error.
+  first: Vec<(usize, String)>,
+}
+
+impl Skipped {
+  const NAMED: usize = 20;
+
+  fn is_empty(&self) -> bool {
+    self.lines == 0
+  }
+
+  fn add(&mut self, seq: u64, line: usize, error: String) {
+    self.seqs.insert(seq);
+    self.lines += 1;
+    if self.first.len() < Self::NAMED {
+      self.first.push((line, error));
+    }
+  }
+
+  fn warnings(&self) -> impl Iterator<Item = String> {
+    let named = self.first.iter();
+    let named = named.map(|(line, e)| format!("line {line}: operation skipped: {e}"));
+    let more = self.lines - self.first.len() as u64;
+    named.chain((more > 0).then(|| format!("{more} more operations skipped")))
+  }
 }
 
 /// Refreshes after which a file that never rests is compared all the same: edits may be going behind bytes at which every
@@ -771,13 +808,15 @@ struct PageCache {
 /// A device and the paths of its segments in order, each segment with its copies.
 type DeviceSegments = (Uuid, Vec<Vec<String>>);
 
-/// An op read or written, with the rest of its envelope.
+/// A line of a log that was read or written: an op, or all of a step.
 struct NewOp {
   key: OrderKey,
   time: i64,
   seen: Option<Frontier>,
   stamp: Stamp,
   op: NewOpBody,
+  /// See [`Envelope::more`].
+  more: Vec<More>,
 }
 
 enum NewOpBody {
@@ -787,13 +826,18 @@ enum NewOpBody {
 }
 
 impl NewOp {
-  /// The block whose text it writes as a whole, and the id of that text.
-  fn whole_text(&self) -> Option<(BlockId, TextId)> {
-    match &self.op {
-      NewOpBody::Op(Op::CreateBlock { block, .. }) => Some((block.id, self.stamp.text?)),
-      NewOpBody::Op(Op::UpdateBlock { id, .. }) => Some((*id, self.stamp.text?)),
+  /// The blocks whose text it writes as a whole, with the id of that text.
+  fn whole_texts(&self) -> impl Iterator<Item = (BlockId, TextId)> {
+    let first = match &self.op {
+      NewOpBody::Op(op) => Some((op, self.stamp.text)),
+      NewOpBody::Skipped(_) => None,
+    };
+    let all = first.into_iter().chain(self.more.iter().map(|m| (&m.op, m.text)));
+    all.filter_map(|(op, text)| match op {
+      Op::CreateBlock { block, .. } => Some((block.id, text?)),
+      Op::UpdateBlock { id, .. } => Some((*id, text?)),
       _ => None,
-    }
+    })
   }
 
   /// Hash of the line as this version writes it, so equal operations have equal hashes however they were written.
@@ -812,6 +856,8 @@ impl NewOp {
       #[serde(skip_serializing_if = "Option::is_none")]
       turn: Option<u32>,
       op: &'a Op,
+      #[serde(skip_serializing_if = "<[More]>::is_empty")]
+      more: &'a [More],
     }
     match &self.op {
       NewOpBody::Skipped(hash) => *hash,
@@ -825,6 +871,7 @@ impl NewOp {
           text: self.stamp.text,
           turn: self.stamp.turn,
           op,
+          more: &self.more,
         };
         ContentHash::of(&serde_json::to_vec(&line).unwrap_or_default())
       }
@@ -1594,7 +1641,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     }
   }
 
-  /// Number of operations applied (including skipped unknown ones); several that share a sequence number count once.
+  /// Number of operations applied (including skipped unknown ones); a step of several, and several that share a sequence
+  /// number, count once.
   pub fn op_count(&self) -> u64 {
     self.applied.values().map(SeqSet::count).sum()
   }
@@ -1609,6 +1657,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
       }
     }
     for (path, seg) in &self.segments {
+      out.extend(seg.skipped.warnings().map(|message| Warning {
+        path: path.clone(),
+        message,
+      }));
       if let Some(b) = &seg.broken {
         out.push(Warning {
           path: path.clone(),
@@ -1677,9 +1729,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.failed.clone().map(FailedAppend)
   }
 
-  /// How many of the `count` operations of `append` reached the log. To be asked before the next edit is written,
-  /// which uses the sequence numbers of the others again. Fails if a file cannot be read again to tell: nothing is to
-  /// be written until it can.
+  /// How many of the `count` edits of `append` reached the log, each an operation or a step of several. To be asked
+  /// before the next edit is written, which uses the sequence numbers of the others again. Fails if a file cannot be
+  /// read again to tell: nothing is to be written until it can.
   pub fn arrived(&self, append: &FailedAppend, count: usize) -> Result<usize, StoreError> {
     let write = &append.0;
     let Some(seqs) = self.applied.get(&write.device) else {
@@ -1732,7 +1784,8 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.moved.is_some() || !self.unreadable.is_empty() || !self.placeholders.is_empty()
   }
 
-  /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them.
+  /// Record local edits: assigns sequence numbers and clocks, appends them to this device's log, applies them. Each
+  /// operation is an edit of its own: of a write that is cut off, a part of them can be there.
   /// Ink is canonicalized first ([`Op::canonicalize_ink`]): the store keeps points on a fixed grid.
   /// Paragraphs that repeat an id get another one (`text::with_unique_ids`).
   pub fn apply(&mut self, ops: Vec<Op>, now_ms: i64) -> Result<(), StoreError> {
@@ -1763,9 +1816,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     self.write_ops(ops, |_| true, now_ms).1
   }
 
-  /// [`Store::apply_prepared`] for several edits at once, none of which may be half written: a new log segment, and with
-  /// it a new append, starts only before an operation whose index is in `cuts` (ascending). Also returns how many of the
-  /// operations were written before a failure: none, or as many as one of `cuts` says.
+  /// [`Store::apply_prepared`] for edits of several operations: one ends and the next begins at each index in `cuts`
+  /// (ascending). Every reader has all operations of an edit or none of them, as each is one line of the log. Also
+  /// returns how many of the edits were written before a failure.
   pub fn apply_prepared_edits(&mut self, ops: Vec<Op>, cuts: &[usize], now_ms: i64) -> (usize, Result<(), StoreError>) {
     self.write_ops(ops, |i| cuts.binary_search(&i).is_ok(), now_ms)
   }
@@ -1773,7 +1826,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn write_ops(
     &mut self,
     ops: Vec<Op>,
-    may_cut: impl Fn(usize) -> bool,
+    begins: impl Fn(usize) -> bool,
     now_ms: i64,
   ) -> (usize, Result<(), StoreError>) {
     if self.failed.is_some()
@@ -1789,10 +1842,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     let mut applied_count = 0usize;
     let mut seen = self.new_frontier();
     let mut turns: IdMap<BlockId, u32> = IdMap::default();
-    for (i, mut op) in ops.into_iter().enumerate() {
-      op.canonicalize_ink();
-      op.make_ids_unique();
-      if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit && may_cut(i) {
+    let mut ops = ops.into_iter().enumerate().peekable();
+    while let Some((_, op)) = ops.next() {
+      if !buf.is_empty() && self.own_size + buf.len() as u64 >= self.segment_limit {
         let flushed = pending.len();
         if let Err(e) = self.flush(&mut buf, &mut pending, now_ms) {
           return (applied_count, Err(e));
@@ -1809,28 +1861,50 @@ impl<S: Storage, C: Storage> Store<S, C> {
         seq: self.next_seq + pending.len() as u64,
       };
       let frontier = seen.take();
-      let turn = op.turns().map(|block| {
-        let staged = turns.entry(block).or_default();
-        *staged = next_turn(&op, self.state.meta.turn_of(block).max(*staged));
-        *staged
-      });
-      let env = Envelope {
+      let mut stamped = |mut op: Op| {
+        op.canonicalize_ink();
+        op.make_ids_unique();
+        let turn = op.turns().map(|block| {
+          let staged = turns.entry(block).or_default();
+          *staged = next_turn(&op, self.state.meta.turn_of(block).max(*staged));
+          *staged
+        });
+        let text = op.writes_text().then(random_client);
+        More { text, turn, op }
+      };
+      let More { text, turn, op } = stamped(op);
+      let mut env = Envelope {
         seq: key.seq,
         clock: key.clock,
         time: now_ms,
         missing: frontier.as_ref().map(|s| s.missing.clone()).unwrap_or_default(),
         seen: frontier.map(|s| s.seen),
-        text: op.writes_text().then(random_client),
+        text,
         turn,
         op,
+        more: Vec::new(),
       };
-      let start = buf.len();
-      if let Err(e) = serde_json::to_writer(&mut buf, &env) {
-        return (applied_count, Err(e.into()));
-      }
-      if let Err(e) = check_round_trip(buf.get(start..).unwrap_or_default(), &env) {
+      if let Err(e) = self.write_checked(&mut buf, &env, &env.op) {
         return (applied_count, Err(e));
       }
+      // what serializing the whole envelope gives, with each operation written while it is still in the CPU cache
+      while let Some((_, op)) = ops.next_if(|(i, _)| !begins(*i)) {
+        let more = stamped(op);
+        buf.pop();
+        match env.more.is_empty() {
+          true => buf.extend_from_slice(b",\"more\":["),
+          false => {
+            buf.pop();
+            buf.push(b',');
+          }
+        }
+        if let Err(e) = self.write_checked(&mut buf, &more, &more.op) {
+          return (applied_count, Err(e));
+        }
+        buf.extend_from_slice(b"]}");
+        env.more.push(more);
+      }
+      debug_assert!(buf.ends_with(&serde_json::to_vec(&env).unwrap_or_default()));
       buf.push(b'\n');
       pending.push(NewOp {
         key,
@@ -1838,6 +1912,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         stamp: env.stamp(),
         seen: Frontier::new(env.seen, env.missing),
         op: NewOpBody::Op(env.op),
+        more: env.more,
       });
     }
     let flushed = pending.len();
@@ -1845,6 +1920,20 @@ impl<S: Storage, C: Storage> Store<S, C> {
       Ok(()) => (applied_count + flushed, Ok(())),
       Err(e) => (applied_count, Err(e)),
     }
+  }
+
+  /// Writes `line`, which has `op`. What would not read back is refused up front: non-finite floats, which serde_json
+  /// writes as `null`, and damaged text updates.
+  fn write_checked(&self, buf: &mut Vec<u8>, line: &impl Serialize, op: &Op) -> Result<(), StoreError> {
+    if op.has_non_finite() {
+      return Err(StoreError::InvalidOp(
+        "does not survive serialization (NaN or infinite number?)".into(),
+      ));
+    }
+    if !self.state.text_reads_back(op) {
+      return Err(StoreError::InvalidOp("damaged text update".into()));
+    }
+    Ok(serde_json::to_writer(buf, line)?)
   }
 
   /// Why this store writes nothing now, `None` if it can: it is read-only, the folder got another format or notebook or
@@ -1940,7 +2029,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
           offset: self.own_size,
           lines: std::mem::take(buf),
         }));
-        self.failed_texts = pending.iter().filter_map(NewOp::whole_text).collect();
+        self.failed_texts = pending.iter().flat_map(NewOp::whole_texts).collect();
         return Err(io_err(&self.own_path)(e));
       }
     };
@@ -2201,6 +2290,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         stamp: env.stamp(),
         seen: Frontier::new(env.seen, env.missing),
         op: NewOpBody::Op(env.op),
+        more: env.more,
       });
     }
     let count = pending.len();
@@ -2475,9 +2565,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
     true
   }
 
-  /// During a replay: moves pages out once they hold more than the spill limit.
-  fn maybe_spill(&mut self) {
-    self.pages.since_spill += 1;
+  /// During a replay, after `count` ops: moves pages out once they hold more than the spill limit.
+  fn maybe_spill(&mut self, count: usize) {
+    self.pages.since_spill += count;
     if self.pages.since_spill < SPILL_EVERY || self.cache.is_none() {
       return;
     }
@@ -2963,8 +3053,9 @@ impl<S: Storage, C: Storage> Store<S, C> {
         break;
       };
       s.last = Some(op.key);
+      let count = 1 + op.more.len();
       self.apply_one(op)?;
-      self.maybe_spill();
+      self.maybe_spill(count);
     }
     self.state.read_texts();
     self.note_cut_copies();
@@ -3189,7 +3280,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
     seg.cut = false;
     seg.broken = parsed.broken.map(|(line, e)| format!("line {line}: {e}"));
     for s in &parsed.skipped {
-      self.event(path, &format!("line {}: operation skipped: {}", s.line, s.error));
+      seg.skipped.add(s.seq, s.line, s.error.clone());
     }
     let all = parsed.ops.into_iter().map(|e| {
       (
@@ -3200,6 +3291,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         e.seen,
         e.missing,
         NewOpBody::Op(e.op),
+        e.more,
       )
     });
     let all = all.chain(parsed.skipped.into_iter().map(|s| {
@@ -3211,9 +3303,10 @@ impl<S: Storage, C: Storage> Store<S, C> {
         s.seen,
         s.missing,
         NewOpBody::Skipped(s.hash),
+        Vec::new(),
       )
     }));
-    for (seq, clock, time, stamp, seen, missing, op) in all {
+    for (seq, clock, time, stamp, seen, missing, op, more) in all {
       if seg.seq == 0 && self.conflicts.note_segment(device, seq) {
         // another writer with this id: writes that one entry stands for can be on both sides of it
         self.split |= self.applied.get(&device).and_then(SeqSet::max) >= Some(seq);
@@ -3228,6 +3321,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
         seen: Frontier::new(seen, missing),
         stamp,
         op,
+        more,
       });
     }
     self.segments.insert(path.to_string(), seg);
@@ -3259,13 +3353,14 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.note_before();
     }
     for op in ops {
+      let count = 1 + op.more.len();
       match self.apply_one(op) {
         Ok(()) => {}
         Err(StoreError::Cache(msg)) if !self.pages.rebuilding => return self.cache_failed(&msg),
         Err(e) => return Err(e),
       }
       if spill {
-        self.maybe_spill();
+        self.maybe_spill(count);
       }
     }
     Ok(())
@@ -3274,7 +3369,12 @@ impl<S: Storage, C: Storage> Store<S, C> {
   fn apply_one(
     &mut self,
     NewOp {
-      key, seen, stamp, op, ..
+      key,
+      seen,
+      stamp,
+      op,
+      more,
+      ..
     }: NewOp,
   ) -> Result<(), StoreError> {
     let applied = self.applied.get(&key.device).and_then(SeqSet::max);
@@ -3282,13 +3382,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
       self.conflicts.seen_again();
     }
     match op {
-      NewOpBody::Op(Op::TreeEdits { edits }) => {
-        for op in edits {
-          self.apply_op(key, seen.as_ref(), stamp, op)?;
-        }
-      }
       NewOpBody::Op(op) => self.apply_op(key, seen.as_ref(), stamp, op)?,
       NewOpBody::Skipped(_) => self.conflicts.note_seen(key, seen.as_ref()),
+    }
+    for m in more {
+      self.apply_op(key, None, m.stamp(), m.op)?;
     }
     // equal ops were dropped when sorting: another op with this seq is a different one
     if !self.applied.entry(key.device).or_default().insert(key.seq) {
@@ -4048,21 +4146,6 @@ fn drop_id(installation: &mut dyn Installation, device: Uuid) {
     }
     false => installation.forget(device),
   };
-}
-
-/// serde_json writes non-finite floats as `null`, which would not read back; such ops are refused up front.
-fn check_round_trip(_line: &[u8], env: &Envelope) -> Result<(), StoreError> {
-  if env.op.has_non_finite() {
-    return Err(StoreError::InvalidOp(
-      "does not survive serialization (NaN or infinite number?)".into(),
-    ));
-  }
-  if env.op.is_mixed() {
-    return Err(StoreError::InvalidOp(
-      "only edits of the tree can be one operation".into(),
-    ));
-  }
-  Ok(())
 }
 
 impl<S: Storage, C: Storage> AssetSource for Store<S, C> {

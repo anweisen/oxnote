@@ -132,6 +132,34 @@ fn garbage_is_what_it_is_said_to_be() {
   assert_eq!(apply(&half_an_update(50)).unwrap(), (Some(false), 1));
 }
 
+/// A reader warns of an update that is no update, and tells that before it is applied.
+#[test]
+fn what_can_be_read_can_be_decoded() {
+  let mut r = Rng(5);
+  let start = text(&mut r, 5);
+  let good = history(&mut r, &start, 60, true);
+  assert!(good.iter().all(|u| is_update(u)));
+  assert!(!GARBAGE[..2].iter().any(|g| is_update(g)));
+  let mut damaged = 0;
+  for _ in 0..20_000 {
+    let mut update = good[r.below(good.len())].clone();
+    match r.below(3) {
+      0 => update.truncate(r.below(update.len())),
+      1 => drop(update.remove(r.below(update.len()))),
+      _ => {}
+    }
+    if !update.is_empty() && r.one_in(2) {
+      let at = r.below(update.len());
+      update[at] = r.below(256) as u8;
+    }
+    let decodes = std::panic::catch_unwind(|| Update::decode_v1(&update).is_ok()).unwrap_or(false);
+    let readable = is_update(&update);
+    assert!(decodes || !readable, "{update:?}");
+    damaged += usize::from(!readable);
+  }
+  assert!(damaged > 1000, "{damaged}");
+}
+
 /// What three devices write that know some of each other's updates, in an order in which some are missing for a while,
 /// some come twice, and with garbage in between.
 fn history(r: &mut Rng, start: &TextContent, steps: usize, tidy: bool) -> Vec<Vec<u8>> {

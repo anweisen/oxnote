@@ -182,7 +182,7 @@ fn older_format_folders_are_refused_with_clear_message() {
     );
     let msg = err.to_string();
     assert!(
-      msg.contains(&format!("format {old}")) && msg.contains("format 7"),
+      msg.contains(&format!("format {old}")) && msg.contains("format 8"),
       "{msg}"
     );
   }
