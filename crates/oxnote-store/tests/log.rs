@@ -113,10 +113,7 @@ fn missing_segment_is_a_gap_and_later_ops_still_apply() {
   let mut b = Store::open(storage, device(2)).unwrap();
   assert_eq!(titles(&b), ["a1", "a3"]);
   let w = b.warnings();
-  assert!(
-    w.iter().any(|w| w.message.contains("operations 3 to 3 missing")),
-    "{w:?}"
-  );
+  assert!(w.iter().any(|w| w.message.contains("operation 3 missing")), "{w:?}");
   b.storage_mut().put(&segs[2], missing);
   b.refresh().unwrap();
   assert_eq!(titles(&b), ["a1", "a2", "a3"]);

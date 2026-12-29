@@ -2,6 +2,7 @@
 
 pub mod commit_msg;
 pub mod files;
+pub mod i18n;
 pub mod layers;
 pub mod pins;
 pub mod private_names;

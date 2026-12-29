@@ -324,7 +324,7 @@ fn status_of_a_clean_two_device_folder() {
   assert_eq!(status.summary(), "in sync (2 devices)");
   assert_eq!(
     texts(&status),
-    ["this device: 2 ops, last seq 2", "device b2b2b2b2: 1 ops, last seq 1"]
+    ["this device: 2 ops, last seq 2", "device b2b2b2b2: 1 op, last seq 1"]
   );
   assert!(status.lines().iter().all(|l| l.level == Level::Ok));
   assert_eq!(status.devices[0].device, A);
@@ -450,7 +450,7 @@ fn status_counts_gaps_torn_and_unreadable() {
   assert_eq!(
     problem_texts(&status),
     [
-      "device b2b2b2b2: operations 2 to 2 missing".to_string(),
+      "device b2b2b2b2: operation 2 missing".to_string(),
       format!("{}: last line incomplete, still syncing", seg(A, 0)),
       format!("{}: cannot be read: unavailable offline", seg(c_id, 0)),
     ]

@@ -35,6 +35,9 @@ pub fn check(path: &Path, bytes: &[u8]) -> Vec<Finding> {
   }
   for (i, line) in text.split('\n').enumerate() {
     for (c, what) in BANNED {
+      if ext == "ftl" && path.starts_with("crates/oxnote-i18n/locales/de") && *c == '\u{201c}' {
+        continue;
+      }
       if line.contains(*c) {
         add(i + 1, what);
       }
@@ -67,6 +70,14 @@ mod tests {
     let f = run("a.md", "ok\n\u{201C}q\u{201D} it\u{2019}s \u{2018}x\n");
     assert!(!f.is_empty());
     assert!(f.iter().all(|f| f.line == 2 && f.what.contains("curly quote")), "{f:?}");
+  }
+
+  #[test]
+  fn german_quotes_only_in_the_catalog() {
+    let path = "crates/oxnote-i18n/locales/de/main.ftl";
+    assert!(run(path, "\u{201e}Name\u{201c}").is_empty());
+    assert_eq!(run(path, "\u{2014}\r").len(), 2);
+    assert_eq!(run("a.ftl", "\u{201c}").len(), 1);
   }
 
   #[test]

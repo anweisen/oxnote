@@ -169,6 +169,7 @@ impl SyncStatus {
       };
       let text = match (d.ops, d.last_seq) {
         (0, _) | (_, None) => format!("{name}: no ops"),
+        (1, Some(s)) => format!("{name}: 1 op, last seq {s}"),
         (n, Some(s)) => format!("{name}: {n} ops, last seq {s}"),
       };
       push(Level::Ok, text);
@@ -181,7 +182,7 @@ impl SyncStatus {
       for (a, b) in &d.missing {
         push(
           Level::Problem,
-          format!("device {}: operations {a} to {b} missing", short(d.device)),
+          format!("device {}: {}", short(d.device), missing_operations(*a, *b)),
         );
       }
     }
@@ -250,6 +251,16 @@ impl SyncStatus {
     }
     out
   }
+}
+
+pub(crate) fn missing_operations(a: u64, b: u64) -> impl std::fmt::Display {
+  std::fmt::from_fn(move |f| {
+    if a == b {
+      write!(f, "operation {a} missing")
+    } else {
+      write!(f, "operations {a} to {b} missing")
+    }
+  })
 }
 
 /// What `lines` and the warnings say about a device whose id several installations use, for `n` sequence numbers.

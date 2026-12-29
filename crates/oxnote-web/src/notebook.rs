@@ -995,7 +995,7 @@ impl TreeCommand {
         after: None,
         section: Some(section),
       } => TreeEdit::NewPage(section),
-      Self::NewPage { .. } => return Err("new_page needs either after or section".into()),
+      Self::NewPage { .. } => return Err("new_page needs either after or section".into()), // i18n-ok: command contract
       Self::NewSubpage { of } => TreeEdit::NewSubpage(of),
       Self::Rename { id, name } => TreeEdit::Rename { id, name },
       Self::Indent { id } => TreeEdit::Indent(id),

@@ -82,6 +82,7 @@ jobs:
         env:
           # not set yet: the check prints `skipped (no patterns)` and passes
           OXNOTE_PRIVATE_NAMES: ${{ secrets.OXNOTE_PRIVATE_NAMES }}
+      - run: cargo xtask i18n
       - run: cargo xtask layers
       - run: cargo xtask spell
       # fuzz/ is its own workspace: a stale fuzz/Cargo.lock only showed up in the weekly fuzz run
@@ -218,7 +219,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: wasm
-      - run: cargo build --locked -p oxnote-buildinfo -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
+      - run: cargo build --locked -p oxnote-buildinfo -p oxnote-core -p oxnote-export -p oxnote-import-one -p oxnote-store -p oxnote-ink -p oxnote-editor -p oxnote-i18n -p oxnote-pdf -p oxnote-canvas -p oxnote-web --target wasm32-unknown-unknown
 
   web:
     name: web viewer (build)

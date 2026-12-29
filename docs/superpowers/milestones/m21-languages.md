@@ -5,8 +5,8 @@ Status: in progress (user request 2026-12-29).
 Spec: `docs/superpowers/specs/2026-12-29-m21-languages-design.md`.
 Plan: the seven tasks at the end of the spec.
 
-Goal: the whole interface in German and English, in the system's language at first, with more languages added by adding
-a file. Notebook content is never translated.
+Goal: the whole interface in German and English, in the system's language at first, with one catalog per language
+and a verified plural rule. Notebook content is never translated.
 
 Direction (2026-12-29, confirmed by the measurements of M21-1):
 
@@ -23,7 +23,7 @@ Direction (2026-12-29, confirmed by the measurements of M21-1):
 ### M21-1 Choose the format and the library
 
 Status: done 2026-12-29: Fluent files compiled into typed Rust functions when building, `fluent-syntax` for the build
-only. English and German add about 26 KB gzip to the web build (estimated from 60 messages).
+only. The prototype compares implementations on 60 messages. See M21-2 for measured delivery sizes.
 
 Task: compare Fluent at runtime, Fluent compiled at build time and MessageFormat 2 with our real messages:
 checks at build time, plurals, download size of the web build, time to start, memory, license, upkeep. Whether the web
@@ -33,7 +33,25 @@ spec.
 ### M21-2 Move every text into the shared files
 
 Status: in progress. Menus, tooltips, settings with their search words, dialogs, notices, sync states, accessible names, key
-names (Ctrl or Strg), default names of new sections and groups. A check finds texts left in the shells.
+names (Ctrl or Strg), default names of new sections and groups.
+
+2026-12-29: Tasks 1, 2 and 5 implemented. The shared crate compiles 84 English and German messages and a layout test
+language. English parity tests cover errors, sync, pen settings and dropped edits. The shell check starts at 378
+literal occurrences in 14 files. Tasks 3 and 4 migrate the shells and lower their allowances to zero.
+
+The 84 messages and language resolver add 12,096 bytes gzip in isolation (roughly 50 KB at 350 messages if the
+same rate holds). With all formatters and tables the isolated increase is 22,206 bytes, of which 3,107 bytes are
+the second language. Keep both embedded and measure the actual web download again after task 3.
+
+For task 3, translate the visible labels first, then mark the remaining technical tokens with a same-line
+`// i18n-ok:` reason. The check currently includes the following web cases.
+
+- `main.js` writing state (802), lock name (844), insert notice id (1307), width unit (1434) and build label (2318).
+- `shell.js` width unit (23) and section kind (181), `tree.js` CSS classes (65) and page kind (82).
+- `menu.js` tick icon (99), `notices.js` CSS classes (47) and warning icon (50).
+
+The shell migrations also need singular forms for page and warning counts in desktop opening feedback and web
+file, page and warning counts while opening and saving. The delete dialog plan is in the spec.
 
 ### M21-3 German and the language setting
 

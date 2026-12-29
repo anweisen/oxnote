@@ -28,7 +28,7 @@ use crate::segment::{
   VOID, device_of, folder_device, is_void, original_of, parse_segment, segment_number, segment_path,
 };
 use crate::state::{BlockState, MetaState, PageData, State, next_turn};
-use crate::status::{AssetLooks, MissingAsset, clash_text, missing_asset};
+use crate::status::{AssetLooks, MissingAsset, clash_text, missing_asset, missing_operations};
 use crate::storage::{FileStat, MemoryStorage, Storage};
 use crate::text::{TextBase, TextId, TextNames, TextRef, random_client};
 
@@ -1688,7 +1688,7 @@ impl<S: Storage, C: Storage> Store<S, C> {
       for (a, b) in seqs.gaps() {
         out.push(Warning {
           path: format!("log/{device}"),
-          message: format!("operations {a} to {b} missing (segment not synced yet?)"),
+          message: format!("{} (segment not synced yet?)", missing_operations(a, b)),
         });
       }
     }
@@ -1945,6 +1945,11 @@ impl<S: Storage, C: Storage> Store<S, C> {
       return Err(StoreError::InvalidOp("damaged text update".into()));
     }
     Ok(serde_json::to_writer(buf, line)?)
+  }
+
+  /// The header failure reported by sync status, even when another window already holds the writer lock.
+  pub fn header_error(&self) -> Option<StoreError> {
+    self.moved.as_ref().map(Moved::error)
   }
 
   /// Why this store writes nothing now, `None` if it can: it is read-only, the folder got another format or notebook or

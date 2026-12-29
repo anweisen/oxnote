@@ -5,7 +5,7 @@ Status: approved (user, 2026-12-29). Milestone: `docs/superpowers/milestones/m21
 ## Goal
 
 Show the whole oxnote interface in German and English, starting in the system language, with instant switching and no
-restart. Adding a later language takes one file. Notebook content (page titles, notes, section names from users) is
+restart. Regional variants take one file. New languages also need verified plural rules. Notebook content (page titles, notes, section names from users) is
 never translated. Logs and `oxnote-cli` stay English.
 
 Performance rule (`AGENTS.md`): start time, the page list and the canvas must not become slower. Web download growth
@@ -46,9 +46,8 @@ Why this wins over every other candidate:
 - **Zero runtime overhead vs hand-written Rust:** on our 60-message 4-language benchmark, compiled `.ftl` is within
   25 bytes raw (-48 B gzip, +14 B brotli) and 0.8 us/1,000 lookups of hand-written Rust.
 - **Smallest web download:** +8.7 KB gzip (+6.9 KB brotli) for 60 messages in 4 languages (EN, DE, PL, AR), and
-  ~4.5 KB gzip (~3.7 KB brotli) for EN + DE. Scaled to all ~350 oxnote messages, EN + DE adds **~26 KB gzip / ~21 KB
-  brotli** (0.5% of the 5.09 MB gzipped `oxnote_web_bg.wasm`), with **0 B** added to JS glue and **0** extra wasm
-  memory pages.
+  ~4.5 KB gzip (~3.7 KB brotli) for EN + DE. The first delivery below measures the actual compiler on longer messages.
+  Recheck the integrated web bundle after task 3.
 - **Fastest everywhere:** 0.6 us native start, 0.2 ms browser start, 21 us native / 18 us browser per 1,000 mixed
   lookups, 0.02-0.03 us language switch, 0 heap allocations for plain messages (`&'static str`).
 - **Strictest build-time checks (4/4):** missing translation, unknown message id, wrong argument name or wrong argument
@@ -116,19 +115,14 @@ Standalone 60-message per-language file sizes (raw / gzip -9 / brotli -11):
 - `ar.ftl`: 7,887 / 2,207 / 1,802 B (`ar.mf2b`: 5,831 / 2,280 / 1,908 B)
 
 In `fluent-own`, adding PL + AR on top of EN + DE added **4.2 KB gzip / 3.2 KB brotli** (~2.1 KB gzip per language for
-60 messages). Scaled to oxnote's full ~350 messages, each extra language costs **~12 KB gzip (~9 KB brotli)**. With
-English and German embedded in `oxnote_web_bg.wasm`, the total i18n payload is **~26 KB gzip (0.5% of 5.09 MB)**; even
-at 10 languages it is ~120 KB gzip (2.3%).
+60 messages). The delivery measurement below compares one and two complete catalogs.
 
-Lazy-fetching one language file per startup instead would add:
-1. A second network round-trip before the first translated paint (or a flash of untranslated text / extra boot state).
-2. Another static asset to keep version-matched with `web/pkg` (`web/index.html` already has to guard against cache
-   skew) and an async failure path when switching language offline.
-3. Extra runtime code (JSON or binary catalog reader) that by itself costs more than 2-4 embedded languages.
-
-Decision: **embed all shipped languages in `oxnote-i18n`** for M21. Revisit lazy per-language web chunks only if oxnote
-exceeds ~15 languages (>180 KB gzip of unused translations); because the `.ftl` files stay standard, adding a lazy JSON
-emitter for the web later changes neither the `.ftl` files nor desktop/iPad.
+Decision: **embed both languages**. In the 84-message delivery below, removing German saves 3,107 bytes gzip
+with all formatters linked. At the same rate, 350 messages might save about 13 KB (0.25% of a 5.09 MB download)
+for an English user. That small saving does not justify lazy loading now. The actual saving depends on code
+sharing and the format of a separate file. A separate language file needs a loader, another request before the first
+translated paint, a way to handle cache skew and offline switching, and a way to format dynamic messages. Revisit
+this tradeoff after measuring the integrated web build in task 3 and when more languages ship.
 
 ## Architecture and API
 
@@ -139,17 +133,17 @@ New workspace crate **`crates/oxnote-i18n`**, added to `CORE` in `xtask/src/laye
 
 ```
 crates/oxnote-i18n/
-  Cargo.toml               # normal deps: oxnote-core, oxnote-store, oxnote-editor, oxnote-pdf
+  Cargo.toml               # normal deps: oxnote-store, oxnote-editor, oxnote-pdf, uuid
                            # build-deps: fluent-syntax = "0.12.0"
-  build.rs                 # parses locales/<tag>/*.ftl, validates against en, emits OUT_DIR/messages.rs
+  build.rs                 # parses locales/<tag>/main.ftl, validates against en, emits OUT_DIR/messages.rs
+  generator.rs             # tested compiler and layout test language
   locales/
     en/main.ftl            # source of truth (English)
     de/main.ftl            # German
   src/
-    lib.rs                 # Lang, LanguageChoice, resolve(), plural rules, include!(OUT_DIR/messages.rs)
+    lib.rs                 # Lang, resolve(), plural rules, include!(OUT_DIR/messages.rs)
     format.rs              # shared formatters for SyncStatus, StoreError, EditorError, PdfError, colors, pressure
-    pseudo.rs              # M21-4 pseudo-locale (accented + ~35% expanded + [brackets])
-    web_bundle.rs          # serializes the active language's static UI dictionary once for web JS
+    web_bundle.rs          # task 3 will serialize the active language's static UI dictionary once for web JS
 ```
 
 **Data vs text boundary:** `oxnote-store`, `oxnote-editor`, `oxnote-pdf` and `oxnote-core` do not depend on
@@ -164,41 +158,74 @@ new error variant fails to compile until it has a message.
    picker). `en` is required and defines the message schema.
 2. Parses each file with `fluent-syntax 0.12.0`. Rejects unsupported FTL features (such as nested selects or custom
    runtime functions) with file and line numbers.
-3. Infers argument types from selectors and comments (`# $count (u64)`, `# $name (str)`; any variable used in a plural
-   selector is automatically `u64`).
-4. Validates every non-English locale against `en`:
-   - Fails the build on unknown message id, unknown variable, missing non-plural variable, misspelled plural category,
-     or a missing CLDR plural category required by that language (for example `de` needs `one` + `*other`; `pl` needs
-     `one` + `few` + `many` + `*other`).
-   - Missing message in a non-English locale: fails the build by default (`OXNOTE_I18N_ALLOW_PARTIAL=1` lets a
-     translator test a half-finished file with automatic fallback to `en` during development; CI always forbids missing
-     keys).
-5. Emits typed Rust functions:
-   - Plain messages return `&'static str` (zero allocation, converts straight to GPUI `SharedString::new_static`).
-   - Messages with arguments or plurals take typed parameters (`&str`, `u64`) and return `String`.
-   - Emits a compact `cldr_plural(lang: Lang, n: u64) -> Plural` match covering only the shipped languages' CLDR rules.
-   - Emits a `STATIC_STRINGS` table of all plain messages + settings search words for the web shell's one-shot
-     dictionary export and for M21-4 pseudo-locale wrapping.
+3. Plain variables are `&str`. A plural selector and `{ NUMBER($value) }` take `u64` and print plain digits.
+   This covers the full range of log sequence numbers and bitmap sizes on wasm32 as well as native. Comments are
+   translator notes. Naming a variable `count` has no special effect. Each message can have one outer cardinal select,
+   with exactly `[one]` and `*[other]` for these languages. Both branches must use every argument except the selector,
+   which may be implicit. The `other` branch must print the selector exactly when English does.
+   Terms, attributes, nested or embedded selects and other functions are rejected. The prototype
+   discarded text around a select and missed missing variables. Compiler fixtures test these errors directly.
+4. Message ids use lowercase letters, digits and hyphens. The compiler checks ids, argument names and types against
+   English. Missing messages fail unless `OXNOTE_I18N_ALLOW_PARTIAL=1` is set and `CI` is absent, in which case
+   English fills gaps. Every shipped file, including regional variants, must be complete. There is no parent
+   catalog fallback. A language can use a plural where another prints a number.
+5. The generated `msg` module replaces hyphens with underscores. A single argument follows `Lang` directly.
+   Two or more use named fields, so renaming a variable in both catalogs forces callers to change too.
+   For example, `msg::pdf_large(lang, msg::PdfLarge { width, height })`.
+   Plain messages return `&'static str`, the others `String`. The two languages share the integer rule `n == 1`.
+   `msg::STATIC_STRINGS` holds (snake_case key, label function) pairs. `LANGUAGES` holds (Lang, tag, native name)
+   triples for the picker. The pseudo-language is excluded from that list.
 
-### Five real API examples
+### First delivery (2026-12-29)
+
+The first 84 messages cover shared data. Pass `Store::header_error()` to `format::sync_lines`. The pause reason
+can be read-only even when the header has changed. Status alone stores header errors as English diagnostics. Paths, field identifiers and library details remain verbatim.
+The summary uses whole templates with a status argument for optional conflict and merge counts. Each language owns
+the punctuation and placement. Web color labels use spaces, desktop currently uses raw preset ids for accessibility.
+Keep the ids stable and use `format::color` for the label.
+
+A cause embedded in another message has no final full stop. The caller owns punctuation. The English singulars
+now say "1 page", "1 op", "operation 5 missing" and "Your last text and stroke were not saved". The store's
+sync lines and warnings and the PDF error display use the same singulars.
+
+An isolated wasm32 cdylib built with the web profile and Rust 1.100.1 measured as follows (bytes, gzip -9,
+Brotli -11). The baseline formats a string and a number. The catalog builds call every function with a runtime language
+and black-box each result. Full builds also retain the shared formatters and both static tables. The English-only
+comparison uses the same source with the German catalog omitted in an isolated copy.
+
+| Build | Raw | Gzip | Brotli |
+|---|---:|---:|---:|
+| Baseline | 16,524 | 6,757 | 5,855 |
+| Resolver and English catalog | 44,722 | 15,820 | 12,279 |
+| Resolver and both catalogs | 54,734 | 18,853 | 14,785 |
+| Full, English only | 70,262 | 25,856 | 20,632 |
+| Full, both languages | 80,457 | 28,963 | 23,391 |
+
+The resolver and 84 messages add 12,096 bytes gzip. Scaling that alone linearly to 350 messages gives about 50 KB.
+This is a rough extrapolation from unusually long messages. The full isolated delta is 22,206 bytes gzip including
+harness calls, error formatting and supporting code already linked in the app. No shell uses the crate in this step.
+Measure the actual web bundle before and after task 3. There is no fixed size budget.
+
+### API examples (web bundle follows in task 3)
 
 ```rust
 use oxnote_i18n::{Lang, format, msg};
 
 // 1. Plain label (zero allocation, returns &'static str; GPUI wraps via SharedString::new_static)
-let label: &'static str = msg::cmd_open_folder(lang);
-// en: "Open folder"
+let label: &'static str = msg::pressure_off(lang);
+// en: "Off"
 
-// 2. Named arguments (compile error on wrong name or wrong type)
-let title: String = msg::delete_confirm_title(lang, &item_name);
-// en: "Delete \"Lecture 1\"?"
+// 2. Typed arguments
+let title: String = msg::editor_page(lang, "abc");
+// en: "page abc does not exist"
 
 // 3. CLDR plural message (whole sentence, never glued from parts)
-let line: String = msg::sync_skipped_ops(lang, &short_id, skipped_count);
-// en (1): "Device a1b2c3d4: 1 operation skipped that this version cannot read"
+let line: String = msg::sync_skipped_ops(lang, msg::SyncSkippedOps { id: &short_id, n: skipped_count });
+// en (1): "device a1b2c3d4: 1 operation skipped that this version cannot read"
 
 // 4. Structured store/editor data formatted in one shared place for every shell
 let summary: String = format::sync_summary(lang, &sync_status);
+let lines = format::sync_lines(lang, &sync_status, store.header_error().as_ref());
 let err_text: String = format::editor_error(lang, &editor_err);
 // Adding a new EditorError or StoreError variant breaks the exhaustive match in format.rs at build time.
 
@@ -228,13 +255,18 @@ Hot-path measurement in Chromium: 1,000 plain lookups across the JS <-> wasm bou
   notices, errors, `No setting matches "{q}"`, `Subpages of {name}`) are formatted in Rust (`oxnote-web` calling
   `oxnote-i18n`) or via tiny helpers on `Viewer` (e.g. `viewer.delete_prompt(id)` returning `{title, body, action,
   cancel}`). JS never builds sentences from fragments or implements plural rules.
+- Task 3 delete dialog: format section, page (or subpage) and stroke counts as separate complete noun phrases with
+  their own plurals. Pass the phrases as named arguments to localized list and sentence templates. Test zero, one,
+  two and three phrases, including German singular and plural combinations.
 - The `web/index.html` inline script's dev-only `web/pkg is missing` message runs before wasm loads and stays a plain
   developer fallback (excluded from the shell lint check).
 
 ### Desktop shell (`crates/oxnote-desktop`, GPUI)
 
-- `LanguageChoice` (`System`, `En`, `De`, ...) lives in `oxnote_editor::Settings` (persisted in `settings.json` on
-  desktop and `localStorage` on web, defaulting to `System`).
+- Keep a nullable language tag in device settings (absent means system). Resolve it in the shell with
+  `tag.as_deref().and_then(Lang::from_tag).unwrap_or_else(|| resolve(preferred))`. Unknown tags follow the system.
+  The stored choice resolves to `Option<Lang>` before system fallback. Storing the i18n type in the editor would
+  introduce a dependency cycle. Preserve the stable pen preset names in storage and use translated labels for display.
 - `Viewer` holds `lang: Lang` (1-byte `Copy` enum, resolved from `settings.language` + system locales) and includes
   `lang` in `TitleState`, `TreeState` and `DockState`.
 - Switching language updates `self.lang`, saves `settings.json`, refreshes `self.sync_label` and `self.title`, and
@@ -286,21 +318,19 @@ tries exact match then progressively drops trailing subtags (`de-AT` -> `de`, `d
 
 ### Adding a new language
 
-One file: add `crates/oxnote-i18n/locales/<tag>/main.ftl` (starting with `# @name <Native Name>`). If `<tag>` uses a
-CLDR cardinal plural rule not yet in `crates/oxnote-i18n/src/plural.rs`, add its 3-6 line rule (verified by a unit
-test against CLDR `@integer` samples) and `build.rs` picks up the new language automatically.
+Add `crates/oxnote-i18n/locales/<tag>/main.ftl` (starting with `# @name <Native Name>`). Regional variants of
+English or German need only the file. For another language, register its primary tag in `generator.rs`, verify the
+integer rule against CLDR samples and extend the validator and code generation for any additional categories. Add
+the new non-English directory to the spelling exclusions. Unknown plural rules fail closed.
 
 ### How translators and agents check it
 
 - `cargo xtask ci` builds `oxnote-i18n` (running all `build.rs` validations), runs unit tests (plural samples, fallback
   chains, exhaustive error/sync coverage), and runs the new `cargo xtask i18n` shell check.
-- **CI hygiene updates needed in M21-2/M21-3:**
-  - `_typos.toml`: exclude non-English locale files (`crates/oxnote-i18n/locales/*/`, keeping `locales/en/` checked) so
-    `cargo xtask spell` does not flag German words like `ist` or `oder`.
-  - `xtask/src/text.rs`: keep the em-dash, BOM and CR rules on `.ftl` files; either stick to straight ASCII `"` quotes
-    in `.ftl` (matching oxnote's current UI) or explicitly allow `U+201E`/`U+201C` in `locales/*.ftl`.
-- **Pseudo-locale for M21-4:** `Lang::Pseudo` (behind `#[cfg(any(debug_assertions, test, feature = "pseudo"))]` or
-  `?lang=pseudo` / `OXNOTE_LANG=pseudo`) transforms every English message at build/run time into accented characters
+- German catalogs are excluded from spelling checks. The German closing quotation mark U+201C is allowed there.
+  BOM, em dash and CR checks apply in every language.
+- **Pseudo-locale for M21-4:** `Lang::Pseudo` (behind `#[cfg(any(debug_assertions, test, feature = "pseudo"))]`)
+  transforms every English message at build time into accented characters
   expanded by ~35% and wrapped in `[...]` (preserving `{ $var }` placeholders), so layout tests catch clipping and
   missing tooltips at all widths and also spot any untranslated string visually because it lacks `[...]`.
 
@@ -325,8 +355,20 @@ dependencies, reporting `file:line: untranslated UI text: ...` unless marked wit
    non-translatable, `"oxnote"`).
 4. **`crates/oxnote-web/src/**`** (outside tests): flags `js_err("...")`, `Err("...".into())` and `format!(...)`
    returned to JS instead of structured codes or `oxnote_i18n` calls.
-5. **Corpus hygiene:** verifies every message in `locales/en/main.ftl` is referenced at least once in Rust/JS (no dead
-   keys; Rust's own `dead_code` lint already catches unused generated functions for free!).
+5. **Corpus hygiene:** public generated functions do not trigger Rust dead-code warnings. Scan production sources for
+   `msg::key`, `t.key` or a double-quoted HTML localization attribute per English key. Keep references explicit.
+
+In the UI modules (`web/{main,shell,settings,tree,notices,menu,modal}.js` and desktop `app.rs`, `app/chrome.rs`,
+`app/messages.rs`, `sync_panel.rs`, `load.rs`), scan multiword literals even outside known calls. Exclude logging,
+selectors, assertions, attributes, SVG paths and font families. Known sinks also catch single words in append,
+innerText, innerHTML, title attributes and properties, Error, tooltip, SharedString, ok_or and JsValue::from_str.
+The tokenizer handles common regex literals, quoted Rust characters and nested template examples. It is heuristic
+and does not implement full Rust or JavaScript grammars.
+
+The heuristic checks tracked files. Use same-line allow comments for technical literals. During migration,
+`ALLOWED` in `xtask/src/i18n.rs` records exact counts per file (378 occurrences in 14 files initially). A new file
+starts at zero. Lower counts in the migration commit, remove zero entries and never increase the list. An equal
+number of removals and additions in one file can cancel out, so review new literals as well.
 
 ## Dependencies
 
@@ -355,7 +397,7 @@ The user approved `fluent-syntax` and with it the recommended way; `sys-locale` 
 ## Implementation plan (7 tasks)
 
 1. **Create `crates/oxnote-i18n` and `build.rs` compiler (M21-1/M21-2 foundation):** add `oxnote-i18n` to workspace and
-   `xtask/src/layers.rs` `CORE`, implement `Lang`, `LanguageChoice`, `resolve()`, CLDR plural rules (with CLDR sample
+   `xtask/src/layers.rs` `CORE`, implement `Lang`, `Lang::from_tag`, `resolve()`, CLDR plural rules (with CLDR sample
    tests), `build.rs` `.ftl` parser/validator/codegen, `locales/en/main.ftl` starter, and `pseudo` locale.
 2. **Add `oxnote-i18n/src/format.rs` for store, editor and PDF data:** move user-facing text formatting for
    `SyncStatus`, `StoreError`, `EditorError`, `PdfError`, ink color names, pressure options and `Dropped` into
@@ -375,4 +417,4 @@ The user approved `fluent-syntax` and with it the recommended way; `sys-locale` 
    + English).
 7. **Layout and performance verification with pseudo-locale (M21-4):** run desktop and web Playwright layout tests in
    `de` and `pseudo` at narrow, medium and wide widths (checking no clipped text without a tooltip), verify web bundle
-   gzip/brotli delta against the 26 KB budget, and verify page-list and canvas benchmarks show zero regression.
+   gzip/brotli delta against the measured baseline before migration, and verify page-list and canvas benchmarks show zero regression.

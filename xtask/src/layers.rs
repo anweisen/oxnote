@@ -7,6 +7,7 @@ use serde_json::Value;
 /// Platform-independent crates: their normal dependencies must not pull in a UI toolkit or OS bindings.
 pub const CORE: &[&str] = &[
   "oxnote-core",
+  "oxnote-i18n",
   "oxnote-store",
   "oxnote-ink",
   "oxnote-editor",
@@ -184,7 +185,8 @@ mod tests {
   #[test]
   fn layers_follow_a_dep_that_is_also_normal() {
     let mut g = graph(&[("oxnote-ink", "gpui", None)]);
-    g["resolve"]["nodes"][2]["deps"][0]["dep_kinds"] =
+    let ink = CORE.iter().position(|name| *name == "oxnote-ink").unwrap();
+    g["resolve"]["nodes"][ink]["deps"][0]["dep_kinds"] =
       json!([{ "kind": "dev", "target": null }, { "kind": null, "target": "cfg(windows)" }]);
     assert_eq!(check(&g), vec!["oxnote-ink -> gpui".to_string()]);
   }

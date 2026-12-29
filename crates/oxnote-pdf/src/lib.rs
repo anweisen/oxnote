@@ -33,7 +33,7 @@ pub enum PdfError {
   Invalid,
   #[error("the PDF is encrypted")]
   Encrypted,
-  #[error("page {index} does not exist (the PDF has {count} pages)")]
+  #[error("page {index} does not exist (the PDF has {count} page{})", if *.count == 1 { "" } else { "s" })]
   NoSuchPage { index: u32, count: u32 },
   #[error("page {index} has no usable size")]
   BadPageSize { index: u32 },
