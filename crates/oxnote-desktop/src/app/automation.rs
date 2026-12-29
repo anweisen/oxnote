@@ -17,11 +17,14 @@ use super::Messages;
 use super::{ForPause, Viewer};
 #[cfg(gui_test)]
 use crate::automation::protocol::WirePad;
-use crate::automation::protocol::{Phase, Request, Response, WheelUnit, WireButton, WireKind, WireSample, WireTool};
+use crate::automation::protocol::{
+  Phase, Request, Response, WheelUnit, WireButton, WireKind, WireReport, WireSample, WireTool,
+};
 use crate::automation::server::{Requests, Server};
 use crate::pen::PenEvent;
 use crate::stats::Samples;
 use crate::{trace, tree};
+use oxnote_editor::pen::{PenButtons, PenFlags, PenTip};
 
 const POLL: Duration = Duration::from_millis(10);
 /// What `wait_idle` waits for when only a page for the next pause is left ([`Viewer::for_pause`]).
@@ -40,6 +43,7 @@ pub struct Automation {
   open: Option<Sender<Response>>,
   /// An automation gesture goes to the editor.
   inking: bool,
+  buttons: PenButtons,
   frame_ms: Samples,
   /// Most bytes of PDF tiles and images one frame uploaded.
   upload_bytes_max: u64,
@@ -61,6 +65,7 @@ impl Automation {
       idle: Vec::new(),
       open: None,
       inking: false,
+      buttons: PenButtons::default(),
       frame_ms: Samples::default(),
       upload_bytes_max: 0,
       input_ms: Samples::default(),
@@ -125,7 +130,8 @@ fn pointer_id(kind: WireKind, button: WireButton, finger: u8) -> u32 {
 #[derive(Clone, Copy)]
 struct Gesture {
   kind: WireKind,
-  eraser: bool,
+  held: PenFlags,
+  report: WireReport,
   button: WireButton,
   ctrl: bool,
   finger: u8,
@@ -326,6 +332,8 @@ impl Viewer {
         phase,
         samples,
         eraser,
+        barrel,
+        report,
         button,
         ctrl,
         finger,
@@ -333,7 +341,8 @@ impl Viewer {
       } => {
         let gesture = Gesture {
           kind,
-          eraser,
+          held: PenFlags::new(barrel, eraser),
+          report,
           button,
           ctrl,
           finger,
@@ -677,11 +686,27 @@ impl Viewer {
       Phase::Up | Phase::Cancel => r.up(id),
     });
     let palm = self.with_router(|r| r.take_palm());
+    let draws = !self.space && self.tool != Some(Tool::Text);
     let Some(a) = &mut self.automation else {
       return Response::err("automation is off");
     };
     let takeover = route == Route::CancelThenPointer;
     let mut events = crate::pen::palm_events(palm, a.inking && kind != WireKind::Pen, takeover);
+    let mut pointer = kind.pointer_kind();
+    if kind == WireKind::Pen {
+      match g.report {
+        WireReport::Same => {}
+        WireReport::Draws => a.buttons.reports(Some(false)),
+        WireReport::Erases => a.buttons.reports(Some(true)),
+        WireReport::Away => a.buttons.reports(None),
+      }
+      pointer = a.buttons.kind(g.held);
+      events.extend(a.buttons.shows(pointer, draws).map(PenEvent::Erases));
+      if matches!(phase, Phase::Up | Phase::Cancel) {
+        a.buttons.step(pointer, PenTip::Air, t as u32);
+      }
+    }
+    let told = events.len();
     if events.contains(&PenEvent::PalmCancel) {
       a.inking = false;
     }
@@ -734,12 +759,28 @@ impl Viewer {
         match phase {
           Phase::Down if routed => {
             a.inking = true;
-            events.push(PenEvent::Down(kind.pointer_kind(g.eraser), samples[0]));
+            if kind == WireKind::Pen {
+              a.buttons.step(pointer, PenTip::Lands, t as u32);
+            }
+            events.push(PenEvent::Down(pointer, samples[0]));
             if samples.len() > 1 {
               events.push(PenEvent::Move(samples[1..].to_vec()));
             }
           }
-          Phase::Move if a.inking => events.push(PenEvent::Move(samples)),
+          Phase::Move if a.inking => {
+            let end = (kind == WireKind::Pen)
+              .then(|| a.buttons.step(pointer, PenTip::On, t as u32))
+              .and_then(|step| crate::pen::switched(step, t as u32));
+            match end {
+              // as in the window procedure: the other tool goes on from here
+              Some(end) => {
+                events.push(end);
+                events.push(PenEvent::Down(pointer, samples[0]));
+                events.push(PenEvent::Move(samples[1..].to_vec()));
+              }
+              None => events.push(PenEvent::Move(samples)),
+            }
+          }
           Phase::Up if a.inking => {
             if !samples.is_empty() {
               events.push(PenEvent::Move(samples));
@@ -756,7 +797,7 @@ impl Viewer {
           }
           _ => {}
         }
-        if events.is_empty() {
+        if events.len() == told {
           "not_routed"
         } else {
           a.input();

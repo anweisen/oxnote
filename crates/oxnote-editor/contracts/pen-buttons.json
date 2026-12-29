@@ -1,0 +1,115 @@
+{
+  "about": [
+    "Raw pen events and what every host makes of them. Fields that are left out are false or none.",
+    "t: ms. tip: air, lands or on. barrel, eraser: the flags of the pointer. report: what the pen itself reports, from",
+    "then on (true erases, null: away). lost: the contact is over without an event of its own.",
+    "kind: what the pen does. step: what becomes of its stroke. shows: the eraser is shown as the tool."
+  ],
+  "cases": [
+    {
+      "name": "the tip draws",
+      "events": [
+        { "t": 0, "tip": "air", "kind": "pen", "step": "air" },
+        { "t": 10, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 20, "tip": "on", "kind": "pen", "step": "goes_on" },
+        { "t": 30, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
+      "name": "the side button held before the touch erases, in the air already",
+      "events": [
+        { "t": 0, "tip": "air", "barrel": true, "kind": "eraser", "step": "air", "shows": true },
+        { "t": 10, "tip": "lands", "barrel": true, "kind": "eraser", "step": "begins", "shows": true },
+        { "t": 20, "tip": "on", "barrel": true, "kind": "eraser", "step": "goes_on", "shows": true },
+        { "t": 200, "tip": "air", "barrel": true, "kind": "eraser", "step": "lifts", "shows": true },
+        { "t": 210, "tip": "air", "kind": "pen", "step": "air" }
+      ]
+    },
+    {
+      "name": "the eraser end erases",
+      "events": [
+        { "t": 0, "tip": "air", "eraser": true, "kind": "eraser", "step": "air", "shows": true },
+        { "t": 10, "tip": "lands", "eraser": true, "kind": "eraser", "step": "begins", "shows": true },
+        { "t": 90, "tip": "air", "eraser": true, "kind": "eraser", "step": "lifts", "shows": true }
+      ]
+    },
+    {
+      "name": "a browser that tells of the button only at the touch",
+      "events": [
+        { "t": 0, "tip": "air", "kind": "pen", "step": "air" },
+        { "t": 10, "tip": "lands", "eraser": true, "kind": "eraser", "step": "begins", "shows": true },
+        { "t": 200, "tip": "on", "eraser": true, "kind": "eraser", "step": "goes_on", "shows": true },
+        { "t": 210, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
+      "name": "pressed and released while drawing: the other tool goes on from there",
+      "events": [
+        { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 100, "tip": "on", "barrel": true, "kind": "eraser", "step": "switches", "shows": true },
+        { "t": 110, "tip": "on", "barrel": true, "kind": "eraser", "step": "goes_on", "shows": true },
+        { "t": 300, "tip": "on", "kind": "pen", "step": "switches" },
+        { "t": 400, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
+      "name": "a button told right after the touch belongs to it: no dot of the wrong tool",
+      "events": [
+        { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 49, "tip": "on", "barrel": true, "kind": "eraser", "step": "restarts", "shows": true },
+        { "t": 98, "tip": "on", "kind": "pen", "step": "restarts" },
+        { "t": 148, "tip": "on", "barrel": true, "kind": "eraser", "step": "switches", "shows": true },
+        { "t": 160, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
+      "name": "the clock wraps right after the touch",
+      "events": [
+        { "t": 4294967295, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 4, "tip": "on", "barrel": true, "kind": "eraser", "step": "restarts", "shows": true },
+        { "t": 60, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
+      "name": "the report of the pen wins over the eraser flag that Windows keeps",
+      "events": [
+        { "t": 0, "tip": "air", "report": true, "kind": "eraser", "step": "air", "shows": true },
+        { "t": 10, "tip": "lands", "kind": "eraser", "step": "begins", "shows": true },
+        { "t": 100, "tip": "on", "report": false, "eraser": true, "kind": "pen", "step": "switches" },
+        { "t": 200, "tip": "on", "eraser": true, "barrel": true, "kind": "eraser", "step": "switches", "shows": true },
+        { "t": 300, "tip": "air", "eraser": true, "kind": "pen", "step": "lifts" },
+        { "t": 400, "tip": "air", "eraser": true, "report": null, "kind": "eraser", "step": "air", "shows": true }
+      ]
+    },
+    {
+      "name": "a lift that got lost: the next touch is a new stroke",
+      "events": [
+        { "t": 0, "tip": "lands", "barrel": true, "kind": "eraser", "step": "begins", "shows": true },
+        { "t": 500, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 520, "tip": "on", "kind": "pen", "step": "goes_on" },
+        { "t": 600, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    },
+    {
+      "name": "a contact taken for over that goes on is a new stroke, with the buttons as they are then",
+      "events": [
+        { "t": 0, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 10, "tip": "air", "kind": "pen", "step": "lifts" },
+        { "t": 20, "tip": "on", "barrel": true, "kind": "eraser", "step": "begins", "shows": true },
+        { "t": 500, "tip": "on", "kind": "pen", "step": "switches" },
+        { "t": 600, "lost": true, "tip": "air", "kind": "pen", "step": "air" }
+      ]
+    },
+    {
+      "name": "a button pressed and released in the air changes the tool shown, no stroke",
+      "events": [
+        { "t": 0, "tip": "air", "kind": "pen", "step": "air" },
+        { "t": 10, "tip": "air", "barrel": true, "kind": "eraser", "step": "air", "shows": true },
+        { "t": 20, "tip": "air", "barrel": true, "kind": "eraser", "step": "air", "shows": true },
+        { "t": 30, "tip": "air", "kind": "pen", "step": "air" },
+        { "t": 40, "tip": "lands", "kind": "pen", "step": "begins" },
+        { "t": 100, "tip": "air", "kind": "pen", "step": "lifts" }
+      ]
+    }
+  ]
+}

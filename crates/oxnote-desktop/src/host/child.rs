@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use gpui::{Bounds, Pixels, Window};
 use oxnote_core::Rect;
+use oxnote_editor::pen::{PenButtons, PenFlags};
 use oxnote_editor::route::{Button, Device, Press, Route};
 use oxnote_editor::{PointerKind, Sample};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -61,7 +62,7 @@ use super::watch::Watch;
 use super::{Host, new_canvas, pen_switch, physical};
 use crate::gpu::{self, Gpu};
 use crate::hover::{self, Hover, Next, from_pen_or_touch};
-use crate::pen::{PenEvent, PenInput, TouchAction, TouchPhase};
+use crate::pen::{PenEvent, PenInput, TouchAction, TouchPhase, pen_tip};
 use crate::tickets::Tickets;
 use crate::tip_cursor::{self, Cursors, Pointer, Way};
 use crate::trace;
@@ -104,8 +105,6 @@ struct Shared {
   parent: std::cell::Cell<Option<HWND>>,
   /// The pointer whose contact is going to the editor.
   inking: std::cell::Cell<Option<u32>>,
-  /// What the pen in contact does, and when it touched or last switched (`dwTime`).
-  pen_contact: std::cell::Cell<Option<(PointerKind, u32)>>,
   /// When a frame was last handed to the display.
   presented: std::cell::Cell<Option<Instant>>,
   /// When the window procedure last drew the stroke in progress.
@@ -150,7 +149,6 @@ impl Default for ChildWindowHost {
       pen: Rc::new(PenInput::default()),
       parent: Default::default(),
       inking: Default::default(),
-      pen_contact: Default::default(),
       presented: Default::default(),
       wet_drawn: Default::default(),
       hover: Default::default(),
@@ -203,7 +201,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
       WM_POINTERCAPTURECHANGED => {
         let id = (wparam.0 & 0xffff) as u32;
         if shared.pen_id.get() == Some(id) {
-          shared.pen_contact.set(None);
+          shared.pen.buttons(PenButtons::ends);
         }
         if shared.pen.capture_lost(id, &shared.inking) {
           show_hover(&shared, hwnd);
@@ -212,7 +210,7 @@ fn handle(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
       }
       WM_INPUT => {
         if let Some(erase) = pen_switch::erases(lparam) {
-          shared.pen.set_switches(Some(erase));
+          shared.pen.buttons(|b| b.reports(Some(erase)));
         }
       }
       DM_POINTERHITTEST => {
@@ -383,7 +381,7 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
     shared.hover.pen_left();
     pen.promoted(id, true);
     pen.router.borrow_mut().pen_leave();
-    pen.set_switches(None);
+    pen.buttons(|b| b.reports(None));
     pen.show_kind(PointerKind::Pen);
     return false;
   }
@@ -394,10 +392,11 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   }
   let info = latest.pointerInfo;
   let flags = info.pointerFlags;
-  let kind = pen.kind(
+  let held = PenFlags::new(
     latest.penFlags & PEN_FLAG_BARREL != 0,
     latest.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) != 0,
   );
+  let kind = pen.buttons(|b| b.kind(held));
   pen.show_kind(kind);
   let hovers = msg == WM_POINTERUPDATE && !flags.contains(POINTER_FLAG_INCONTACT) && shared.inking.get().is_none();
   let at = (hovers && !flags.contains(POINTER_FLAG_CANCELED)).then(|| (kind, client_px(&info, hwnd)));
@@ -481,17 +480,14 @@ fn pen(shared: &Shared, hwnd: HWND, msg: u32, id: u32) -> bool {
   let mut origin = POINT::default();
   let _ = unsafe { ClientToScreen(hwnd, &mut origin) };
   let samples: Vec<Sample> = history.iter().map(|i| pen_sample(i, origin, &view)).collect();
-  if msg == WM_POINTERDOWN {
-    shared.pen_contact.set(Some((kind, info.dwTime)));
-  } else if let Some((was, since)) = shared.pen_contact.get()
-    && was != kind
-    && msg == WM_POINTERUPDATE
-    && flags.contains(POINTER_FLAG_INCONTACT)
-    && !flags.contains(POINTER_FLAG_CANCELED)
-  {
-    // the side button pressed or released on the page: the other tool goes on from here
-    shared.pen_contact.set(Some((kind, info.dwTime)));
-    pen.push(crate::pen::switched(since, info.dwTime));
+  let tip = pen_tip(
+    msg == WM_POINTERDOWN,
+    msg == WM_POINTERUPDATE && flags.contains(POINTER_FLAG_INCONTACT),
+    flags.contains(POINTER_FLAG_CANCELED),
+  );
+  let step = pen.buttons(|b| b.step(kind, tip, info.dwTime));
+  if let Some(end) = crate::pen::switched(step, info.dwTime) {
+    pen.push(end);
     return ink(shared, hwnd, WM_POINTERDOWN, id, kind, flags, samples);
   }
   ink(shared, hwnd, msg, id, kind, flags, samples)

@@ -76,9 +76,15 @@ pub enum Request {
     kind: WireKind,
     phase: Phase,
     samples: Vec<WireSample>,
-    /// A pen's eraser end or barrel button.
+    /// The eraser flag of a pen's pointer; held as long as the events say so.
     #[serde(default)]
     eraser: bool,
+    /// The side button of a pen.
+    #[serde(default)]
+    barrel: bool,
+    /// What the pen's own report says from now on.
+    #[serde(default)]
+    report: WireReport,
     #[serde(default)]
     button: WireButton,
     #[serde(default)]
@@ -183,6 +189,18 @@ impl WireButton {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum WireReport {
+  /// None came with this event.
+  #[default]
+  Same,
+  Draws,
+  Erases,
+  /// The pen is away.
+  Away,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WheelUnit {
   #[default]
   Lines,
@@ -277,10 +295,9 @@ fn half() -> f32 {
 }
 
 impl WireKind {
-  /// The editor's pointer kind; `eraser` only counts for a pen.
-  pub fn pointer_kind(self, eraser: bool) -> PointerKind {
+  /// The editor's pointer kind, of a pen without its buttons.
+  pub fn pointer_kind(self) -> PointerKind {
     match self {
-      WireKind::Pen if eraser => PointerKind::Eraser,
       WireKind::Pen => PointerKind::Pen,
       WireKind::Touch => PointerKind::Touch,
       WireKind::Mouse => PointerKind::Mouse,
@@ -393,6 +410,8 @@ mod tests {
             t_ms: 5.0,
           }],
           eraser: false,
+          barrel: false,
+          report: WireReport::Same,
           button: WireButton::Left,
           ctrl: false,
           finger: 0,
@@ -406,6 +425,8 @@ mod tests {
           phase: Phase::Cancel,
           samples: vec![],
           eraser: false,
+          barrel: false,
+          report: WireReport::Same,
           button: WireButton::Left,
           ctrl: false,
           finger: 0,
@@ -419,6 +440,8 @@ mod tests {
           phase: Phase::Up,
           samples: vec![],
           eraser: true,
+          barrel: false,
+          report: WireReport::Same,
           button: WireButton::Middle,
           ctrl: true,
           finger: 0,
@@ -540,14 +563,8 @@ mod tests {
 
     let minimal: WireSample = serde_json::from_str(r#"{"x":1,"y":2}"#).unwrap();
     assert_eq!(minimal.pressure, 0.5);
-    assert_eq!(WireKind::Touch.pointer_kind(false), PointerKind::Touch);
-    assert_eq!(
-      WireKind::Touch.pointer_kind(true),
-      PointerKind::Touch,
-      "only a pen has an eraser end"
-    );
-    assert_eq!(WireKind::Pen.pointer_kind(true), PointerKind::Eraser);
-    assert_eq!(WireKind::Pen.pointer_kind(false), PointerKind::Pen);
+    assert_eq!(WireKind::Touch.pointer_kind(), PointerKind::Touch);
+    assert_eq!(WireKind::Pen.pointer_kind(), PointerKind::Pen);
   }
 
   #[test]

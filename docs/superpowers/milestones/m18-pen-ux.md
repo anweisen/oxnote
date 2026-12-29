@@ -500,7 +500,22 @@ Verify: two devices, one marks a cell while the other one types in the same and 
 
 ### M18-13 The side button of the pen erases in the web app as on the desktop
 
-Status: open (user, 2026-12-29). The desktop half was fixed on 2026-12-21 (M10-11).
+Status: the shared rule is built and the desktop uses it (2026-12-29); the web half is open. The desktop half was fixed
+on 2026-12-21 (M10-11).
+
+Built: `PenButtons` in `oxnote-editor/src/pen.rs`. It takes one report (`PenFlags`: side button and eraser, `PenTip`: in
+the air, lands, on), the kind it draws with and whether the pen's own report spoke, and says what the report means
+(`PenStep`: begins, goes on, switches, lifts, ...). Numbers only, no allocation. What the desktop does is unchanged; the
+rule takes 5.1 ns per event (4.7 ns before). The cases are `oxnote-editor/contracts/pen-buttons.json`; the same file
+runs against the shared code, through the translation of the Windows messages (`oxnote-desktop/src/pen.rs`) and through
+the automation channel of the app.
+
+Open, web half: `web/main.js` (`kindOf`) and `web/contacts.js` translate into `PenFlags` and `PenTip` and call the shared
+rule in the call that passes the pen event anyway; a lift that `contacts.js` only guesses is not told to the rule; the
+cases run in the browser; the side button does not open the menu of the right mouse button.
+
+Open, checks: Windows with the real pen (side button pressed in the air, before the touch and while drawing: as before);
+on macOS the desktop app does not read a pen yet, so there is nothing to check.
 
 Report: in the web app the eraser is only chosen if the side button is held before the pen comes near the screen. Pressed
 while the pen hovers or draws, it is ignored.
@@ -508,7 +523,7 @@ while the pen hovers or draws, it is ignored.
 What the code does:
 
 - The desktop erases with the side button (barrel) and with the eraser flags, and a press or release while drawing ends
-  the stroke and goes on with the other tool (`pen_kind`, `switched` in `oxnote-desktop/src/pen.rs`).
+  the stroke and goes on with the other tool (since 2026-12-29 the shared rule above).
 - The web has a rule of its own (`kindOf` in `web/main.js`): only the eraser flag erases (`buttons & 32`), the side button
   (`buttons & 2`) draws, and the tool is chosen once, when the pen touches.
 - Windows fixes the eraser flags of a pointer when the pen comes into range. The desktop reads the reports of the pen

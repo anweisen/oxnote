@@ -15,7 +15,7 @@ use windows::Win32::UI::Input::{
   RIDI_PREPARSEDDATA, RIM_TYPEHID, RegisterRawInputDevices,
 };
 
-use crate::pen::switches_erase;
+use oxnote_editor::pen::usages_erase;
 
 const DIGITIZER_PAGE: u16 = 0x0d;
 const PEN: u16 = 0x02;
@@ -97,7 +97,7 @@ pub fn erases(lparam: LPARAM) -> Option<bool> {
         report,
       )
     };
-    (status == HIDP_STATUS_SUCCESS).then(|| switches_erase(&usages[..n as usize]))
+    (status == HIDP_STATUS_SUCCESS).then(|| usages_erase(&usages[..n as usize]))
   })
 }
 

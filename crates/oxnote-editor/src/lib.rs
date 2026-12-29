@@ -10,6 +10,7 @@ mod editor;
 mod geom;
 mod hold;
 mod marks;
+pub mod pen;
 pub mod queue;
 pub mod route;
 pub mod settings;

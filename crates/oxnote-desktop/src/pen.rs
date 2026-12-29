@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use oxnote_canvas::{View, nav};
 use oxnote_core::{Color, InkPoint, InkTool, Point, Rect, Stroke, StrokeId};
+use oxnote_editor::pen::{PenButtons, PenStep, PenTip};
 use oxnote_editor::route::{
   Button, Device, InputRouter, Palm, Press, Route, TWO_FINGERS_MS, TWO_FINGERS_PX, TouchMode,
 };
@@ -271,10 +272,7 @@ pub struct PenInput {
   /// A tool other than the hand is selected (touch may draw or act as the mouse).
   tool: Cell<bool>,
   pub router: RefCell<InputRouter>,
-  /// Whether the pen erases by its own reports; `None` before the first one since it came into range.
-  switches: Cell<Option<bool>>,
-  /// The last [`PenEvent::Erases`].
-  erases: Cell<bool>,
+  buttons: Cell<PenButtons>,
   /// Pointers handed to Windows to act as the mouse: their messages bypass the router until they lift.
   promoted: RefCell<Vec<u32>>,
 }
@@ -490,19 +488,17 @@ impl PenInput {
     self.routed.get()
   }
 
-  pub fn set_switches(&self, erase: Option<bool>) {
-    self.switches.set(erase);
-  }
-
-  /// Whether the pen erases now; see [`pen_kind`].
-  pub fn kind(&self, barrel: bool, inverted: bool) -> PointerKind {
-    pen_kind(barrel, inverted, self.switches.get())
+  /// Hands the raw facts of the pen to the shared rule ([`PenButtons`]).
+  pub fn buttons<R>(&self, f: impl FnOnce(&mut PenButtons) -> R) -> R {
+    let mut buttons = self.buttons.get();
+    let result = f(&mut buttons);
+    self.buttons.set(buttons);
+    result
   }
 
   /// Tells the app when the tool the pen acts with changes, also while it hovers.
   pub fn show_kind(&self, kind: PointerKind) {
-    let erases = kind == PointerKind::Eraser && self.routed();
-    if self.erases.replace(erases) != erases {
+    if let Some(erases) = self.buttons(|b| b.shows(kind, self.routed())) {
       self.push(PenEvent::Erases(erases));
     }
   }
@@ -647,32 +643,22 @@ impl PenInput {
   }
 }
 
-/// HID digitizer usages a pen reports for its side button and eraser end.
-const SWITCHES: [u16; 4] = [0x3c, 0x44, 0x45, 0x5a];
-
-/// Whether the switches a pen reports as on (digitizer page usages) mean erasing.
-#[cfg_attr(not(windows), allow(dead_code, reason = "the Windows host reads pen reports"))]
-pub fn switches_erase(usages: &[u16]) -> bool {
-  usages.iter().any(|u| SWITCHES.contains(u))
-}
-
-/// What the pen does: `barrel` and `inverted` are the pointer's flags, `switches` the pen's own report. Windows keeps
-/// `inverted` as it was when the pen came into range, so the report wins.
-pub fn pen_kind(barrel: bool, inverted: bool, switches: Option<bool>) -> PointerKind {
-  match barrel || switches.unwrap_or(inverted) {
-    true => PointerKind::Eraser,
-    false => PointerKind::Pen,
+/// Where the tip of a pen is, from what the pointer message says: `lands` is the message of the touch itself.
+#[cfg_attr(not(windows), allow(dead_code, reason = "read by the Windows host"))]
+pub fn pen_tip(lands: bool, in_contact: bool, cancelled: bool) -> PenTip {
+  match (lands, in_contact && !cancelled) {
+    (true, _) => PenTip::Lands,
+    (_, true) => PenTip::On,
+    _ => PenTip::Air,
   }
 }
 
-/// A report that arrives this soon after the contact (ms) belongs to it: what the wrong tool did is taken back.
-const SWITCH_GRACE_MS: u32 = 50;
-
-/// What ends the gesture of a pen that touched at `since` and switches between drawing and erasing at `now` (`dwTime`).
-pub fn switched(since: u32, now: u32) -> PenEvent {
-  match now.wrapping_sub(since) < SWITCH_GRACE_MS {
-    true => PenEvent::Cancel,
-    false => PenEvent::UpAt(now),
+/// What ends the stroke before the one that begins now, if a button of the pen changed the tool while it draws.
+pub fn switched(step: PenStep, now: u32) -> Option<PenEvent> {
+  match step {
+    PenStep::Restarts => Some(PenEvent::Cancel),
+    PenStep::Switches => Some(PenEvent::UpAt(now)),
+    PenStep::Air | PenStep::Begins | PenStep::GoesOn | PenStep::Lifts => None,
   }
 }
 
@@ -822,6 +808,7 @@ impl Future for Wait {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use oxnote_editor::pen::PenFlags;
   use oxnote_editor::route::{Device, Press};
 
   const MOUSE: u32 = 0xb000_0001;
@@ -1531,36 +1518,54 @@ mod tests {
     );
   }
 
+  /// The shared cases as the window procedure hands them over: pointer flags in, events for the app out.
   #[test]
-  fn side_button_pressed_in_range_erases() {
-    use PointerKind::{Eraser, Pen};
-    // reports of an S Pen: in range, tip down, button while hovering, button with the tip down
-    assert!(!switches_erase(&[0x32]));
-    assert!(!switches_erase(&[0x32, 0x42]));
-    assert!(switches_erase(&[0x32, 0x3c]));
-    assert!(switches_erase(&[0x32, 0x3c, 0x45]));
-    assert_eq!(pen_kind(false, false, Some(true)), Eraser, "pressed while in range");
-    assert_eq!(pen_kind(false, true, Some(false)), Pen, "released while in range");
-    assert_eq!(pen_kind(false, true, None), Eraser, "no report: the pointer's flags");
-    assert_eq!(pen_kind(true, false, Some(false)), Eraser);
-    assert_eq!(pen_kind(false, false, None), Pen);
-    assert_eq!(switched(u32::MAX, 4), PenEvent::Cancel, "a late report leaves no dot");
-    assert_eq!(
-      switched(100, 500),
-      PenEvent::UpAt(500),
-      "the stroke before the button stays"
-    );
+  fn pen_buttons_arrive_as_the_shared_rule_says() {
+    let file: serde_json::Value =
+      serde_json::from_str(include_str!("../../oxnote-editor/contracts/pen-buttons.json")).unwrap();
+    for case in file["cases"].as_array().unwrap() {
+      let pen = PenInput::default();
+      pen.set_tool(true, true, Some(InkStyle::pen()));
+      let mut shows = false;
+      for e in case["events"].as_array().unwrap() {
+        let is = |name: &str| e[name].as_bool().unwrap_or(false);
+        if let Some(report) = e.get("report") {
+          pen.buttons(|b| b.reports(report.as_bool()));
+        }
+        if is("lost") {
+          pen.buttons(PenButtons::ends);
+        }
+        let kind = pen.buttons(|b| b.kind(PenFlags::new(is("barrel"), is("eraser"))));
+        pen.show_kind(kind);
+        let t = e["t"].as_u64().unwrap() as u32;
+        let tip = pen_tip(e["tip"] == "lands", e["tip"] != "air", false);
+        let end = switched(pen.buttons(|b| b.step(kind, tip, t)), t);
+        for told in pen.drain() {
+          let PenEvent::Erases(on) = told else { panic!("{told:?}") };
+          shows = on;
+        }
+        assert_eq!(shows, is("shows"), "{}: {e}", case["name"]);
+        let expected = match e["step"].as_str().unwrap() {
+          "restarts" => Some(PenEvent::Cancel),
+          "switches" => Some(PenEvent::UpAt(t)),
+          _ => None,
+        };
+        assert_eq!(end, expected, "{}: {e}", case["name"]);
+      }
+    }
+    assert_eq!(pen_tip(false, true, true), PenTip::Air, "cancelled");
   }
 
   #[test]
   fn the_tool_shown_follows_the_hovering_pen() {
     let pen = PenInput::default();
+    let kind = || pen.buttons(|b| b.kind(PenFlags::default()));
     pen.set_tool(true, true, Some(InkStyle::pen()));
-    pen.set_switches(Some(true));
-    pen.show_kind(pen.kind(false, false));
-    pen.show_kind(pen.kind(false, false));
-    pen.set_switches(Some(false));
-    pen.show_kind(pen.kind(false, false));
+    pen.buttons(|b| b.reports(Some(true)));
+    pen.show_kind(kind());
+    pen.show_kind(kind());
+    pen.buttons(|b| b.reports(Some(false)));
+    pen.show_kind(kind());
     assert_eq!(pen.drain(), [PenEvent::Erases(true), PenEvent::Erases(false)]);
     pen.set_tool(false, true, None);
     pen.show_kind(PointerKind::Eraser);

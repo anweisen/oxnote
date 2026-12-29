@@ -497,11 +497,55 @@ fn shown_tool_follows_the_eraser() {
     "{s}"
   );
   c.ok(pointer("pen", "move", &[(350.0, 315.0)], eraser.clone()));
-  c.ok(pointer("pen", "move", &[(350.0, 325.0)], eraser.clone()));
-  c.ok(pointer("pen", "up", &[], eraser));
+  c.ok(pointer("pen", "move", &[(350.0, 325.0)], eraser));
+  c.ok(pointer("pen", "up", &[], json!({})));
   let s = c.ok(json!({"cmd": "state"}));
   assert_eq!(s["shown_tool"], "pen", "{s}");
   assert_eq!(quit(app, c, &notebook), before, "the stroke was erased");
+}
+
+/// The same cases as in `oxnote-editor/tests/contracts.rs`, through the whole app.
+#[test]
+#[cfg_attr(not(gui_test), ignore = "needs a display: build with OXNOTE_GUI_TEST=1 and the GUI")]
+fn the_buttons_of_the_pen_do_what_the_shared_cases_say() {
+  let (_dir, notebook, _, app, mut c) = open_fixture("pen-buttons");
+  c.ok(json!({"cmd": "tool", "name": "pen"}));
+  let cases: Value = serde_json::from_str(include_str!("../../oxnote-editor/contracts/pen-buttons.json")).unwrap();
+  for case in cases["cases"].as_array().unwrap() {
+    let mut down = false;
+    for e in case["events"].as_array().unwrap() {
+      let phase = match e["tip"].as_str().unwrap() {
+        _ if e["lost"] == true => "cancel",
+        "lands" => "down",
+        // a contact that nobody saw begin begins with its first event
+        "on" if !down => "down",
+        "on" => "move",
+        _ if down => "up",
+        _ => "move",
+      };
+      let was_down = std::mem::replace(&mut down, e["tip"] != "air");
+      let report = match e.get("report") {
+        None => "same",
+        Some(Value::Null) => "away",
+        Some(on) if on == true => "erases",
+        Some(_) => "draws",
+      };
+      let is = |name: &str| e[name] == true;
+      let t = &e["t"];
+      let event = json!({"cmd": "pointer", "kind": "pen", "phase": phase, "eraser": is("eraser"),
+        "barrel": is("barrel"), "report": report, "samples": [{"x": 700.0, "y": 700.0, "t_ms": t}]});
+      if phase == "down" && was_down {
+        // a system that lost a lift takes the contact back before the next one
+        c.ok(json!({"cmd": "pointer", "kind": "pen", "phase": "cancel", "samples": []}));
+      }
+      let answer = c.ok(event);
+      assert_eq!(answer["inking"], down, "{}: {e}", case["name"]);
+      let shown = c.ok(json!({"cmd": "state"}))["shown_tool"].clone();
+      let tool = if is("shows") { "eraser" } else { "pen" };
+      assert_eq!(shown, tool, "{}: {e}", case["name"]);
+    }
+  }
+  quit(app, c, &notebook);
 }
 
 #[test]
@@ -5284,10 +5328,10 @@ fn controls_kept_between_frames_show_every_change() {
   c.ok(json!({"cmd": "wait_idle"}));
   assert_ne!(state(&mut c)["dock"], dock, "the colour chosen");
   let eraser = json!({"eraser": true});
-  c.ok(pointer("pen", "down", &[(350.0, 305.0)], eraser.clone()));
+  c.ok(pointer("pen", "down", &[(350.0, 305.0)], eraser));
   std::thread::sleep(Duration::from_millis(100));
   drawn(&mut c, "dock", "tool: Some(Pen), shown: Some(Eraser)");
-  c.ok(pointer("pen", "up", &[(350.0, 305.0)], eraser));
+  c.ok(pointer("pen", "up", &[(350.0, 305.0)], json!({})));
   c.ok(json!({"cmd": "wait_idle"}));
   drawn(&mut c, "dock", "tool: Some(Pen), shown: Some(Pen)");
 
