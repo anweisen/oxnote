@@ -238,5 +238,6 @@ export function scrollBars(app) {
       stay(bar);
       return true;
     },
+    dragging: () => !!drag,
   };
 }

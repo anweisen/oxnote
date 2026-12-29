@@ -53,6 +53,8 @@ const types = {
 let trapWorker = false;
 // while set, web/pkg is served without this method of Viewer, as if built before the page began to call it
 let oldPkg = null;
+// while set, sees requests for web/beat-worker.js and web/beat-switch.js, and answers those it returns true for
+let beatRoute = null;
 const trap = 'if (data.type === "render") throw new WebAssembly.RuntimeError("unreachable");';
 // paths answered with 404; an installed Edge or Chrome asks for /favicon.ico, the headless shell does not
 const missing = [];
@@ -72,6 +74,9 @@ const server = http.createServer((req, res) => {
     const patched = src.replace("function handle(renderer, data) {", `function handle(renderer, data) {\n  ${trap}`);
     check(patched !== src, "the PDF worker can be patched to trap");
     return res.end(patched);
+  }
+  if (beatRoute && /beat-(worker|switch)\.js$/.test(p)) {
+    if (beatRoute(req, res, p, fs)) return;
   }
   if (oldPkg && p.endsWith("oxnote_web.js")) {
     return res.end(fs.readFileSync(p, "utf8").replace(`    ${oldPkg}(`, `    ${oldPkg}_gone(`));
@@ -210,10 +215,10 @@ async function dropFile(page, name, buffer) {
   return page.textContent("#status");
 }
 
-// a pen stroke across the canvas from a share (fx, fy) of it
+// a pen stroke across the canvas from a share (fx, fy) of it; the stage stays when another canvas takes over
 async function penStroke(page, fx, fy) {
   await page.evaluate(() => window.oxnote.setTool("pen"));
-  const box = await page.locator("#canvas").boundingBox();
+  const box = await page.locator("#stage").boundingBox();
   const [x, y] = [box.x + box.width * fx, box.y + box.height * fy];
   await page.mouse.move(x, y);
   await page.mouse.down();
@@ -268,9 +273,10 @@ async function inked(page, clip) {
 }
 
 // a fresh page of the viewer with the stubbed picker; page and console errors land in errors
-async function start(browser, errors, query = "") {
+async function start(browser, errors, query = "", initScripts = []) {
   const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
   await page.addInitScript({ path: path.join(__dirname, "fs-stub.js") });
+  for (const fn of initScripts) await page.addInitScript(fn);
   page.on("pageerror", (e) => errors.push(e.message));
   page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
   // what the browser asks before edits are lost; a check may answer in another way
@@ -289,10 +295,15 @@ async function start(browser, errors, query = "") {
       if (this.id === "ask") window.__questions.push(this.innerText);
     };
   });
-  await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl${query}`);
+  const beat = process.env.BEAT && !query.includes("beat=") ? `&beat=${process.env.BEAT}` : "";
+  await page.goto(`http://127.0.0.1:${server.address().port}/web/index.html?webgl${beat}${query}`);
   await page.waitForFunction(() => /ready|no WebGPU/.test(document.getElementById("status").textContent), null, {
     timeout: 60000,
   });
+  // the canvas moves over once the viewer is there
+  if (beat === "&beat=worker") {
+    await page.waitForFunction(() => window.oxnote?.presenter.stats().mode === "worker", null, { timeout: 60000 });
+  }
   return page;
 }
 
@@ -524,7 +535,7 @@ async function hoverChecks(browser, errors) {
   check(lost === "grab", `hover: a lost WebGPU device gives the cursor back at once (${lost})`);
   await penAt("mouseMoved", x + 30, y, false);
   await is(true, "none", "the pen's tip");
-  await page.evaluate(() => document.getElementById("canvas").dispatchEvent(new Event("webglcontextlost")));
+  await page.evaluate(() => window.oxnote.presenter.surface().dispatchEvent(new Event("webglcontextlost")));
   await is(true, "grab", "a lost context gives the cursor back");
   await page.close();
 }
@@ -658,6 +669,25 @@ server.listen(0, async () => {
       await require(`./${part}.js`)({ start: () => start(browser, errors), check, open, pickFolder, notebook, penStroke });
     }
     if (around.includes(only)) {
+      check(errors.length === 0, errors.join(" | ") || "no page errors");
+      return;
+    }
+    for (const part of ["beat", "faults", "table"].filter((name) => !only || only === name)) {
+      await require(`./${part}.js`)({
+        browser,
+        start,
+        check,
+        open,
+        pickFolder,
+        notebook,
+        penStroke,
+        inked,
+        changedPixels,
+        repo,
+        setBeatRoute: (fn) => (beatRoute = fn),
+      });
+    }
+    if (["beat", "faults", "table"].includes(only)) {
       check(errors.length === 0, errors.join(" | ") || "no page errors");
       return;
     }

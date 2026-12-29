@@ -11,7 +11,7 @@ pub mod tiles;
 mod viewer;
 
 #[cfg(target_arch = "wasm32")]
-pub use viewer::{PdfRenderer, RenderedTile, Viewer};
+pub use viewer::{Gpu, PdfRenderer, RenderedTile, Viewer};
 
 use oxnote_canvas::{CanvasOptions, HeaderDateFormat};
 

@@ -185,6 +185,14 @@ pub struct TicketBook {
 }
 
 impl TicketBook {
+  /// One whose tickets are not those of this book.
+  pub fn other(&self) -> Self {
+    Self {
+      next: self.next.wrapping_add(u32::MAX / 2),
+      open: HashMap::new(),
+    }
+  }
+
   pub fn issue(&mut self, request: PdfTileRequest) -> u32 {
     let ticket = self.next;
     self.next = self.next.wrapping_add(1);

@@ -95,14 +95,20 @@ measures a large ink page); the pressure curve fit moved to M15-3.
 
 Coverage (done 2026-12-08): ink narrower than 2 px on screen or translucent is drawn with one coverage per stroke: a
 pixel takes only the stroke's nearest segment (the fragment shader checks up to 8 neighbouring segments, read from the
-instance buffer bound as storage in windows under the device limit). Wider opaque ink, highlighters (max blending in
-their layer) and devices without storage buffers in fragment shaders (WebGL) keep the old path. Goldens
+instance buffer bound as storage in windows under the device limit). Wider opaque ink and highlighters (max blending in
+their layer) keep the old path. Goldens
 `thin_stroke`, `translucent_stroke` (centre-line alpha spread 0.006 and 0.000, was 0.542 and 0.204). Intel iGPU,
 synthetic large page: 100 % zoom 8.97 ms (baseline 8.50, +5.5 %); full page 72.3 ms (baseline 34.3): level of detail
 there is M10-4. Rejected by measurement: a per-stroke depth test (first fragment wins, so strokes get holes; +51 %
 full page) and a coverage layer per batch of strokes (exact, but 8x full page, 2x at 100 %). Golden
 `ink_in_many_storage_windows_matches_one_window` draws the same ink with windows of 64 shapes, so the multi-window
 path of large pages is covered.
+
+WebGL2 (done 2026-12-29) has no storage buffers in fragment shaders: there the instances are in an `Rgba32Uint` texture
+instead of a vertex buffer, 48 bytes each as before, and both shaders read it (`shaders/owners_tex.wgsl`; the algorithm
+in `shaders/owners.wgsl` is the same). Ink is sent once, so uploads cost what they did. A copy of the geometry beside the
+vertex buffer was rejected: 80 bytes a segment, uploads 17 % (opaque) and 20 % (pencil) slower. Golden
+`webgl_data_texture_coverage_matches_storage_path`: every pixel as with storage buffers.
 
 Known limits (for the oracle check): a pixel is checked against at most 8 neighbouring segments each way; the gate
 is per segment, so a pressure stroke whose width crosses 2 px on screen still blends twice at the joint where it

@@ -15,7 +15,7 @@ use crate::gpu_timer::GpuTimer;
 use crate::images::{Decoded, ImageKey};
 use crate::ink_buffer::{CHUNK_BYTES, InkBuffer};
 use crate::ink_tiles::{DEFAULT_INK_GPU_BUDGET, DEFAULT_INK_UPLOAD_BUDGET, InkTileCache};
-use crate::owners::{self, Owners, SHAPE_BYTES, Windows};
+use crate::owners::{self, Instances, Owners, SHAPE_BYTES, Windows};
 use crate::parts::{FLAT_WASTE, Followup};
 use crate::pdf::{PdfTileKey, TileCache, Upload};
 use crate::places::{Insert, Places};
@@ -56,7 +56,7 @@ impl ShapeStats {
   fn draw(
     &mut self,
     pass: &mut wgpu::RenderPass<'_>,
-    buffer: &wgpu::Buffer,
+    buffer: &Instances,
     windows: Option<&owners::Windows>,
     range: std::ops::Range<u32>,
   ) {
@@ -177,7 +177,8 @@ pub struct Renderer {
   wet_bounds: Option<Rect>,
   /// Bounds of the lifted highlighter ink before the lift offset.
   lifted_bounds: Option<Rect>,
-  /// `None` where fragment shaders cannot read storage buffers: ink then blends every segment.
+  /// Per-stroke coverage: fragment storage buffers on WebGPU/native, `Rgba32Float` data textures on WebGL2; `None`
+  /// only if the device cannot hold even a 2048-texel-wide texture.
   owners: Option<Owners>,
   /// Test hook: draw this level of detail whatever the zoom.
   forced_level: Option<usize>,
@@ -501,11 +502,11 @@ impl PageGpu {
   }
 }
 
-fn flat_gpu(device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, extra: wgpu::BufferUsages) -> LevelGpu {
+fn flat_gpu(device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, scene: &Scene) -> LevelGpu {
   let n = scene.flat.len();
   // full once so much of it is unused that it is put together anew
   let room = n + (n / 2).max(FLAT_WASTE);
-  let shapes = (n > 0).then(|| InkBuffer::roomy((device, queue), &scene.flat, room, scene.prints.flat, extra));
+  let shapes = (n > 0).then(|| InkBuffer::roomy((device, queue), owners, &scene.flat, room, scene.prints.flat));
   LevelGpu { shapes, windows: None }
 }
 
@@ -627,23 +628,12 @@ struct Dynamic {
 }
 
 impl Dynamic {
+  /// Rewritten as a whole.
   fn write<T: Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, items: &[T]) {
-    self.write_as(device, queue, items, wgpu::BufferUsages::empty());
-  }
-
-  /// Returns whether the buffer was reallocated.
-  fn write_as<T: Pod>(
-    &mut self,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    items: &[T],
-    extra: wgpu::BufferUsages,
-  ) -> bool {
     self.len = items.len() as u32;
     if items.is_empty() {
-      return false;
+      return;
     }
-    let mut grown = false;
     let bytes: &[u8] = bytemuck::cast_slice(items);
     if self.buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
       // doubling keeps a growing wet stroke from reallocating on every input event
@@ -651,13 +641,11 @@ impl Dynamic {
       self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("oxnote dynamic shapes"),
         size,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST | extra,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
       }));
-      grown = true;
     }
     queue.write_buffer(self.buffer.as_ref().expect("buffer"), 0, bytes);
-    grown
   }
 
   fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -684,27 +672,32 @@ struct Overlay {
   wet_highlighter: Dynamic,
 }
 
-/// Ink instances with their storage windows, which cover the whole buffer and so change only when it is reallocated.
+/// Ink instances with their storage windows, which cover the whole room and so change only when that is reallocated.
 #[derive(Default)]
 struct Strokes {
-  shapes: Dynamic,
+  room: Option<Instances>,
+  len: u32,
   windows: Option<Windows>,
 }
 
 impl Strokes {
   fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, owners: Option<&Owners>, ink: &mut [Shape]) {
     owners::link_strokes(ink);
-    let storage = if owners.is_some() {
-      wgpu::BufferUsages::STORAGE
-    } else {
-      wgpu::BufferUsages::empty()
-    };
-    let grown = self.shapes.write_as(device, queue, ink, storage);
-    if grown || (owners.is_some() && self.windows.is_none()) {
-      self.windows = owners
-        .zip(self.shapes.buffer.as_ref())
-        .map(|(o, b)| o.windows(device, b, (b.size() / SHAPE_BYTES) as u32));
+    self.len = ink.len() as u32;
+    if ink.is_empty() {
+      return;
     }
+    if self.room.as_ref().is_none_or(|r| r.len() < self.len) {
+      let bytes = (size_of_val(ink) as u64).next_power_of_two().max(4096);
+      let room = Instances::new(device, owners, (bytes / SHAPE_BYTES) as u32);
+      self.windows = owners.and_then(|o| o.windows(device, &room));
+      self.room = Some(room);
+    }
+    self.room.as_ref().expect("room").write(queue, 0, ink);
+  }
+
+  fn bytes(&self) -> u64 {
+    self.room.as_ref().map_or(0, Instances::bytes)
   }
 
   fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
@@ -712,17 +705,17 @@ impl Strokes {
   }
 
   fn draw_from(&self, pass: &mut wgpu::RenderPass<'_>, first: u32) {
-    if let Some(buffer) = self.shapes.buffer.as_ref().filter(|_| self.shapes.len > first) {
-      owners::draw(pass, buffer, self.windows.as_ref(), first..self.shapes.len);
+    if let Some(room) = self.room.as_ref().filter(|_| self.len > first) {
+      owners::draw(pass, room, self.windows.as_ref(), first..self.len);
     }
   }
 
   /// Draws strokes that lie within the page.
   fn insert(&self, pass: &mut wgpu::RenderPass<'_>, stats: &mut ShapeStats, insert: &Insert, visible: Rect) {
-    if let Some(buffer) = &self.shapes.buffer
+    if let Some(room) = &self.room
       && insert.bounds.is_some_and(|b| intersects(b, visible))
     {
-      stats.draw(pass, buffer, self.windows.as_ref(), insert.shapes.clone());
+      stats.draw(pass, room, self.windows.as_ref(), insert.shapes.clone());
     }
   }
 }
@@ -807,6 +800,21 @@ fn pipeline_with(
   format: wgpu::TextureFormat,
   blend: Option<wgpu::BlendState>,
 ) -> wgpu::RenderPipeline {
+  pipeline_entries(device, label, layouts, module, ("vs", fragment), buffers, format, blend)
+}
+
+/// [`pipeline`] with other vertex and fragment entry points.
+#[allow(clippy::too_many_arguments)]
+fn pipeline_entries(
+  device: &wgpu::Device,
+  label: &str,
+  layouts: &[&wgpu::BindGroupLayout],
+  module: &wgpu::ShaderModule,
+  (vertex, fragment): (&str, &str),
+  buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
+  format: wgpu::TextureFormat,
+  blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
   let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|l| Some(*l)).collect();
   let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
     label: Some(label),
@@ -818,7 +826,7 @@ fn pipeline_with(
     layout: Some(&layout),
     vertex: wgpu::VertexState {
       module,
-      entry_point: Some("vs"),
+      entry_point: Some(vertex),
       compilation_options: Default::default(),
       buffers,
     },
@@ -853,8 +861,112 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
   }
 }
 
-impl Renderer {
-  pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+/// Progress of one step of [`RendererBuilder::step`] / [`crate::CanvasBuilder::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildPhase {
+  Pipelines,
+  Warmup,
+  Done,
+}
+
+const PIPELINE_STEPS: usize = 21;
+const WARMUP_STEPS: usize = 19;
+
+struct WarmupResources {
+  target_view: wgpu::TextureView,
+  hl_view: wgpu::TextureView,
+  image_group: wgpu::BindGroup,
+  through_group: wgpu::BindGroup,
+  /// For the pipelines without per-stroke coverage, then for the one with it.
+  shape_buf: wgpu::Buffer,
+  ink: Strokes,
+  quad_buf: wgpu::Buffer,
+  rect_buf: wgpu::Buffer,
+  glass_buf: wgpu::Buffer,
+  mark_buf: wgpu::Buffer,
+}
+
+/// Builds a [`Renderer`] one pipeline (and optionally one 1x1 hidden warm-up draw) per step so web GPU switches stay
+/// non-blocking on ANGLE/Metal while the old canvas keeps drawing.
+pub struct RendererBuilder {
+  format: wgpu::TextureFormat,
+  uniforms: wgpu::Buffer,
+  uniform_layout: wgpu::BindGroupLayout,
+  uniform_group: wgpu::BindGroup,
+  lift_uniforms: wgpu::Buffer,
+  lift_group: wgpu::BindGroup,
+  owners: Option<Owners>,
+  image_layout: wgpu::BindGroupLayout,
+  composite_layout: wgpu::BindGroupLayout,
+  through_inputs: wgpu::BindGroupLayout,
+  sampler: wgpu::Sampler,
+  no_layer: Layer,
+  shapes_module: Option<wgpu::ShaderModule>,
+  image_module: Option<wgpu::ShaderModule>,
+  composite_module: Option<wgpu::ShaderModule>,
+  through_module: Option<wgpu::ShaderModule>,
+  shapes: Option<wgpu::RenderPipeline>,
+  highlighter: Option<wgpu::RenderPipeline>,
+  images: Option<wgpu::RenderPipeline>,
+  images_tinted: Option<wgpu::RenderPipeline>,
+  images_hide: Option<wgpu::RenderPipeline>,
+  composite: Option<wgpu::RenderPipeline>,
+  multiply: Option<wgpu::RenderPipeline>,
+  clear: Option<wgpu::RenderPipeline>,
+  blit: Option<wgpu::RenderPipeline>,
+  lift: Option<wgpu::RenderPipeline>,
+  through_single: Option<wgpu::RenderPipeline>,
+  through_pic_less: Option<wgpu::RenderPipeline>,
+  through_pic_more: Option<wgpu::RenderPipeline>,
+  through_paper_less: Option<wgpu::RenderPipeline>,
+  through_paper_more: Option<wgpu::RenderPipeline>,
+  opaque: Option<wgpu::RenderPipeline>,
+  background: Option<wgpu::RenderPipeline>,
+  marks: Option<wgpu::RenderPipeline>,
+  atlas: Option<TextAtlas>,
+  viewport: Option<Viewport>,
+  text: Vec<TextRenderer>,
+  swash: SwashCache,
+  warmup: Option<WarmupResources>,
+  step: usize,
+}
+
+fn shape_vertex_attrs() -> [wgpu::VertexAttribute; 5] {
+  let a = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Float32x4];
+  [
+    a[0],
+    a[1],
+    a[2],
+    a[3],
+    wgpu::VertexAttribute {
+      format: wgpu::VertexFormat::Float32x4,
+      offset: 32,
+      shader_location: 4,
+    },
+  ]
+}
+
+fn add_blend(src_factor: wgpu::BlendFactor, dst_factor: wgpu::BlendFactor) -> wgpu::BlendComponent {
+  wgpu::BlendComponent {
+    src_factor,
+    dst_factor,
+    operation: wgpu::BlendOperation::Add,
+  }
+}
+
+fn through_blend(operation: wgpu::BlendOperation, alpha: wgpu::BlendComponent) -> Option<wgpu::BlendState> {
+  Some(wgpu::BlendState {
+    color: wgpu::BlendComponent {
+      src_factor: wgpu::BlendFactor::DstAlpha,
+      dst_factor: wgpu::BlendFactor::One,
+      operation,
+    },
+    alpha,
+  })
+}
+
+impl RendererBuilder {
+  pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
       label: Some("oxnote uniforms"),
       size: std::mem::size_of::<Uniforms>() as u64,
@@ -896,71 +1008,7 @@ impl Renderer {
         resource: lift_uniforms.as_entire_binding(),
       }],
     });
-
     let owners = Owners::new(device);
-    let shapes_src = |owned: bool| {
-      let owns = if owned {
-        include_str!("shaders/owners.wgsl")
-      } else {
-        "fn owns(i: Out) -> bool { return true; }"
-      };
-      format!("{COMMON}\n{}\n{owns}", include_str!("shaders/shapes.wgsl"))
-    };
-    let shape_attrs = wgpu::vertex_attr_array![
-      0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Uint32, 4 => Float32x4
-    ];
-    let shape_buffers = [Some(wgpu::VertexBufferLayout {
-      array_stride: std::mem::size_of::<Shape>() as u64,
-      step_mode: wgpu::VertexStepMode::Instance,
-      attributes: &[
-        shape_attrs[0],
-        shape_attrs[1],
-        shape_attrs[2],
-        shape_attrs[3],
-        wgpu::VertexAttribute {
-          format: wgpu::VertexFormat::Float32x4,
-          offset: 32,
-          shader_location: 4,
-        },
-      ],
-    })];
-    let plain_module = shader(device, "oxnote shapes", &shapes_src(false));
-    let shapes = match &owners {
-      Some(o) => pipeline(
-        device,
-        "oxnote shapes",
-        &[&uniform_layout, &o.layout],
-        &shader(device, "oxnote shapes", &shapes_src(true)),
-        &shape_buffers,
-        format,
-        Some(wgpu::BlendState::ALPHA_BLENDING),
-      ),
-      None => pipeline(
-        device,
-        "oxnote shapes",
-        &[&uniform_layout],
-        &plain_module,
-        &shape_buffers,
-        format,
-        Some(wgpu::BlendState::ALPHA_BLENDING),
-      ),
-    };
-    let max = wgpu::BlendComponent {
-      src_factor: wgpu::BlendFactor::One,
-      dst_factor: wgpu::BlendFactor::One,
-      operation: wgpu::BlendOperation::Max,
-    };
-    // max blending already covers overlapping highlighter segments once
-    let highlighter = pipeline(
-      device,
-      "oxnote highlighter",
-      &[&uniform_layout],
-      &plain_module,
-      &shape_buffers,
-      HIGHLIGHTER_FORMAT,
-      Some(wgpu::BlendState { color: max, alpha: max }),
-    );
-
     let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
       label: Some("oxnote image"),
       entries: &[
@@ -973,65 +1021,14 @@ impl Renderer {
         },
       ],
     });
-    let image_module = shader(
-      device,
-      "oxnote image",
-      &format!("{COMMON}\n{}", include_str!("shaders/image.wgsl")),
-    );
-    let image_buffers = [Some(wgpu::VertexBufferLayout {
-      array_stride: 16,
-      step_mode: wgpu::VertexStepMode::Instance,
-      attributes: &wgpu::vertex_attr_array![0 => Float32x4],
-    })];
-    let blend = |src_factor, dst_factor| wgpu::BlendComponent {
-      src_factor,
-      dst_factor,
-      operation: wgpu::BlendOperation::Add,
-    };
-    // The page's alpha counts what covers the highlighter layer's ink (lift.wgsl): ink and text add to it, a picture
-    // takes the ink again, all else leaves none.
-    let none = blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::Zero);
-    // textures hold premultiplied colour (images::premultiply)
-    let premultiplied = Some(wgpu::BlendState {
-      color: wgpu::BlendComponent::OVER,
-      alpha: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
-    });
-    let images = pipeline(
-      device,
-      "oxnote images",
-      &[&uniform_layout, &image_layout],
-      &image_module,
-      &image_buffers,
-      format,
-      premultiplied,
-    );
     let composite_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
       label: Some("oxnote highlighter layer"),
       entries: &[texture_entry(0)],
     });
-    let images_tinted = pipeline_with(
-      device,
-      "oxnote images under highlighter",
-      &[&uniform_layout, &image_layout, &composite_layout],
-      &image_module,
-      "fs_tinted",
-      &image_buffers,
-      format,
-      premultiplied,
-    );
-    let images_hide = pipeline_with(
-      device,
-      "oxnote highlighter below images",
-      &[&uniform_layout, &image_layout],
-      &image_module,
-      "fs_hide",
-      &image_buffers,
-      HIGHLIGHTER_FORMAT,
-      Some(wgpu::BlendState {
-        color: blend(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Zero),
-        alpha: blend(wgpu::BlendFactor::DstAlpha, wgpu::BlendFactor::Zero),
-      }),
-    );
+    let through_inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+      label: Some("oxnote lifted highlighter on a picture"),
+      entries: &[texture_entry(0), texture_entry(1), texture_entry(2)],
+    });
     let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
       label: Some("oxnote image"),
       mag_filter: wgpu::FilterMode::Linear,
@@ -1039,204 +1036,784 @@ impl Renderer {
       mipmap_filter: wgpu::MipmapFilterMode::Linear,
       ..Default::default()
     });
+    let no_layer = layer(device, &composite_layout, (1, 1));
+    Self {
+      format,
+      uniforms,
+      uniform_layout,
+      uniform_group,
+      lift_uniforms,
+      lift_group,
+      owners,
+      image_layout,
+      composite_layout,
+      through_inputs,
+      sampler,
+      no_layer,
+      shapes_module: None,
+      image_module: None,
+      composite_module: None,
+      through_module: None,
+      shapes: None,
+      highlighter: None,
+      images: None,
+      images_tinted: None,
+      images_hide: None,
+      composite: None,
+      multiply: None,
+      clear: None,
+      blit: None,
+      lift: None,
+      through_single: None,
+      through_pic_less: None,
+      through_pic_more: None,
+      through_paper_less: None,
+      through_paper_more: None,
+      opaque: None,
+      background: None,
+      marks: None,
+      atlas: None,
+      viewport: None,
+      text: Vec::new(),
+      swash: SwashCache::new(),
+      warmup: None,
+      step: 0,
+    }
+  }
 
-    let below_ink = wgpu::BlendState {
-      color: wgpu::BlendState::ALPHA_BLENDING.color,
-      alpha: none,
-    };
-    let composite_module = shader(device, "oxnote composite", include_str!("shaders/composite.wgsl"));
-    let composite = pipeline(
-      device,
-      "oxnote composite",
-      &[&composite_layout],
-      &composite_module,
-      &[],
-      format,
-      Some(below_ink),
-    );
-    let multiply = pipeline(
-      device,
-      "oxnote highlighter on placeholder",
-      &[&composite_layout],
-      &shader(device, "oxnote multiply", include_str!("shaders/multiply.wgsl")),
-      &[],
-      format,
-      Some(wgpu::BlendState {
-        color: blend(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Zero),
-        alpha: none,
-      }),
-    );
-    let clear = pipeline(
-      device,
-      "oxnote highlighter below box",
-      &[],
-      &shader(device, "oxnote clear", include_str!("shaders/clear.wgsl")),
-      &[],
-      HIGHLIGHTER_FORMAT,
-      None,
-    );
-    let blit = pipeline_with(
-      device,
-      "oxnote page cache",
-      &[&composite_layout],
-      &composite_module,
-      "fs_opaque",
-      &[],
-      format,
-      None,
-    );
+  fn ensure_image_module(&mut self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+    self.image_module.get_or_insert_with(|| {
+      shader(
+        device,
+        "oxnote image",
+        &format!("{COMMON}\n{}", include_str!("shaders/image.wgsl")),
+      )
+    })
+  }
 
+  fn ensure_composite_module(&mut self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+    self
+      .composite_module
+      .get_or_insert_with(|| shader(device, "oxnote composite", include_str!("shaders/composite.wgsl")))
+  }
+
+  fn ensure_through_module(&mut self, device: &wgpu::Device) -> &wgpu::ShaderModule {
+    self.through_module.get_or_insert_with(|| {
+      shader(
+        device,
+        "oxnote lift through pictures",
+        &format!("{COMMON}\n{}", include_str!("shaders/lift_through.wgsl")),
+      )
+    })
+  }
+
+  fn build_pipeline_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, step: usize, warm_up: bool) {
+    let format = self.format;
+    let shape_attrs = shape_vertex_attrs();
+    let shape_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: std::mem::size_of::<Shape>() as u64,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &shape_attrs,
+    })];
+    let image_buffers = [Some(wgpu::VertexBufferLayout {
+      array_stride: 16,
+      step_mode: wgpu::VertexStepMode::Instance,
+      attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+    })];
     let rect_buffers = [Some(wgpu::VertexBufferLayout {
       array_stride: std::mem::size_of::<LineRect>() as u64,
       step_mode: wgpu::VertexStepMode::Instance,
       attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
     })];
-    let lift = pipeline(
-      device,
-      "oxnote lifted highlighter",
-      &[&uniform_layout, &composite_layout, &composite_layout, &composite_layout],
-      &shader(
-        device,
-        "oxnote lift",
-        &format!("{COMMON}\n{}", include_str!("shaders/lift.wgsl")),
-      ),
-      &rect_buffers,
-      format,
-      None,
-    );
-    let through_inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-      label: Some("oxnote lifted highlighter on a picture"),
-      entries: &[texture_entry(0), texture_entry(1), texture_entry(2)],
-    });
-    let through_module = shader(
-      device,
-      "oxnote lift through pictures",
-      &format!("{COMMON}\n{}", include_str!("shaders/lift_through.wgsl")),
-    );
-    let share = |operation, alpha| {
-      let color = wgpu::BlendComponent {
-        src_factor: wgpu::BlendFactor::DstAlpha,
-        dst_factor: wgpu::BlendFactor::One,
-        operation,
-      };
-      Some(wgpu::BlendState { color, alpha })
-    };
-    let less = share(
-      wgpu::BlendOperation::ReverseSubtract,
-      blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
-    );
-    let more = share(
-      wgpu::BlendOperation::Add,
-      blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
-    );
     let glass_attrs = wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4];
     let glass_buffers = [Some(wgpu::VertexBufferLayout {
       array_stride: std::mem::size_of::<Glass>() as u64,
       step_mode: wgpu::VertexStepMode::Instance,
       attributes: &glass_attrs,
     })];
-    let through = |fragment, blend| {
-      pipeline_with(
-        device,
-        "oxnote lifted highlighter on a picture",
-        &[&uniform_layout, &through_inputs, &image_layout],
-        &through_module,
-        fragment,
-        &glass_buffers,
-        format,
-        blend,
-      )
+    // The page's alpha counts what covers the highlighter layer's ink (lift.wgsl): ink and text add to it, a picture
+    // takes the ink again, all else leaves none.
+    let none = add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::Zero);
+    let below_ink = wgpu::BlendState {
+      color: wgpu::BlendState::ALPHA_BLENDING.color,
+      alpha: none,
     };
+    // textures hold premultiplied colour (images::premultiply)
+    let premultiplied = Some(wgpu::BlendState {
+      color: wgpu::BlendComponent::OVER,
+      alpha: add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
+    });
+    let less = through_blend(
+      wgpu::BlendOperation::ReverseSubtract,
+      add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+    );
+    let more = through_blend(
+      wgpu::BlendOperation::Add,
+      add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::OneMinusSrcAlpha),
+    );
+    match step {
+      0 => {
+        let coverage = self.owners.as_ref().map_or(String::new(), Owners::shader);
+        let src = format!("{COMMON}\n{}\n{coverage}", include_str!("shaders/shapes.wgsl"));
+        self.shapes_module = Some(shader(device, "oxnote shapes", &src));
+      }
+      1 => {
+        let module = self.shapes_module.as_ref().expect("shapes module");
+        let blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        self.shapes = Some(match &self.owners {
+          Some(o) => pipeline_entries(
+            device,
+            "oxnote shapes",
+            &[&self.uniform_layout, &o.layout],
+            module,
+            (if o.uses_storage() { "vs" } else { "vs_tex" }, "fs"),
+            if o.uses_storage() { &shape_buffers } else { &[] },
+            format,
+            blend,
+          ),
+          None => pipeline_with(
+            device,
+            "oxnote shapes",
+            &[&self.uniform_layout],
+            module,
+            "fs_plain",
+            &shape_buffers,
+            format,
+            blend,
+          ),
+        });
+      }
+      2 => {
+        let max = wgpu::BlendComponent {
+          src_factor: wgpu::BlendFactor::One,
+          dst_factor: wgpu::BlendFactor::One,
+          operation: wgpu::BlendOperation::Max,
+        };
+        // max blending already covers overlapping highlighter segments once
+        self.highlighter = Some(pipeline_with(
+          device,
+          "oxnote highlighter",
+          &[&self.uniform_layout],
+          self.shapes_module.as_ref().expect("shapes module"),
+          "fs_plain",
+          &shape_buffers,
+          HIGHLIGHTER_FORMAT,
+          Some(wgpu::BlendState { color: max, alpha: max }),
+        ));
+      }
+      3 => {
+        let _ = self.ensure_image_module(device);
+        self.images = Some(pipeline(
+          device,
+          "oxnote images",
+          &[&self.uniform_layout, &self.image_layout],
+          self.image_module.as_ref().expect("image module"),
+          &image_buffers,
+          format,
+          premultiplied,
+        ));
+      }
+      4 => {
+        let _ = self.ensure_image_module(device);
+        self.images_tinted = Some(pipeline_with(
+          device,
+          "oxnote images under highlighter",
+          &[&self.uniform_layout, &self.image_layout, &self.composite_layout],
+          self.image_module.as_ref().expect("image module"),
+          "fs_tinted",
+          &image_buffers,
+          format,
+          premultiplied,
+        ));
+      }
+      5 => {
+        let _ = self.ensure_image_module(device);
+        self.images_hide = Some(pipeline_with(
+          device,
+          "oxnote highlighter below images",
+          &[&self.uniform_layout, &self.image_layout],
+          self.image_module.as_ref().expect("image module"),
+          "fs_hide",
+          &image_buffers,
+          HIGHLIGHTER_FORMAT,
+          Some(wgpu::BlendState {
+            color: add_blend(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Zero),
+            alpha: add_blend(wgpu::BlendFactor::DstAlpha, wgpu::BlendFactor::Zero),
+          }),
+        ));
+      }
+      6 => {
+        let _ = self.ensure_composite_module(device);
+        self.composite = Some(pipeline(
+          device,
+          "oxnote composite",
+          &[&self.composite_layout],
+          self.composite_module.as_ref().expect("composite module"),
+          &[],
+          format,
+          Some(below_ink),
+        ));
+      }
+      7 => {
+        self.multiply = Some(pipeline(
+          device,
+          "oxnote highlighter on placeholder",
+          &[&self.composite_layout],
+          &shader(device, "oxnote multiply", include_str!("shaders/multiply.wgsl")),
+          &[],
+          format,
+          Some(wgpu::BlendState {
+            color: add_blend(wgpu::BlendFactor::Dst, wgpu::BlendFactor::Zero),
+            alpha: none,
+          }),
+        ));
+      }
+      8 => {
+        self.clear = Some(pipeline(
+          device,
+          "oxnote highlighter below box",
+          &[],
+          &shader(device, "oxnote clear", include_str!("shaders/clear.wgsl")),
+          &[],
+          HIGHLIGHTER_FORMAT,
+          None,
+        ));
+      }
+      9 => {
+        let _ = self.ensure_composite_module(device);
+        self.blit = Some(pipeline_with(
+          device,
+          "oxnote page cache",
+          &[&self.composite_layout],
+          self.composite_module.as_ref().expect("composite module"),
+          "fs_opaque",
+          &[],
+          format,
+          None,
+        ));
+      }
+      10 => {
+        self.lift = Some(pipeline(
+          device,
+          "oxnote lifted highlighter",
+          &[
+            &self.uniform_layout,
+            &self.composite_layout,
+            &self.composite_layout,
+            &self.composite_layout,
+          ],
+          &shader(
+            device,
+            "oxnote lift",
+            &format!("{COMMON}\n{}", include_str!("shaders/lift.wgsl")),
+          ),
+          &rect_buffers,
+          format,
+          None,
+        ));
+      }
+      11 => {
+        let _ = self.ensure_through_module(device);
+        self.through_single = Some(pipeline_with(
+          device,
+          "oxnote lifted highlighter on a picture",
+          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
+          self.through_module.as_ref().expect("through module"),
+          "fs",
+          &glass_buffers,
+          format,
+          None,
+        ));
+      }
+      12 => {
+        let _ = self.ensure_through_module(device);
+        self.through_pic_less = Some(pipeline_with(
+          device,
+          "oxnote lifted highlighter on a picture",
+          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
+          self.through_module.as_ref().expect("through module"),
+          "fs_picture_less",
+          &glass_buffers,
+          format,
+          less,
+        ));
+      }
+      13 => {
+        let _ = self.ensure_through_module(device);
+        self.through_pic_more = Some(pipeline_with(
+          device,
+          "oxnote lifted highlighter on a picture",
+          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
+          self.through_module.as_ref().expect("through module"),
+          "fs_picture",
+          &glass_buffers,
+          format,
+          more,
+        ));
+      }
+      14 => {
+        let _ = self.ensure_through_module(device);
+        self.through_paper_less = Some(pipeline_with(
+          device,
+          "oxnote lifted highlighter on a picture",
+          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
+          self.through_module.as_ref().expect("through module"),
+          "fs_paper_less",
+          &glass_buffers,
+          format,
+          less,
+        ));
+      }
+      15 => {
+        let _ = self.ensure_through_module(device);
+        self.through_paper_more = Some(pipeline_with(
+          device,
+          "oxnote lifted highlighter on a picture",
+          &[&self.uniform_layout, &self.through_inputs, &self.image_layout],
+          self.through_module.as_ref().expect("through module"),
+          "fs_paper",
+          &glass_buffers,
+          format,
+          more,
+        ));
+      }
+      16 => {
+        let _ = self.ensure_composite_module(device);
+        self.opaque = Some(pipeline_with(
+          device,
+          "oxnote opaque",
+          &[&self.composite_layout],
+          self.composite_module.as_ref().expect("composite module"),
+          "fs_opaque",
+          &[],
+          format,
+          Some(wgpu::BlendState {
+            color: add_blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
+            alpha: add_blend(wgpu::BlendFactor::One, wgpu::BlendFactor::Zero),
+          }),
+        ));
+      }
+      17 => {
+        self.background = Some(pipeline(
+          device,
+          "oxnote background",
+          &[&self.uniform_layout],
+          &shader(
+            device,
+            "oxnote background",
+            &format!("{COMMON}\n{}", include_str!("shaders/background.wgsl")),
+          ),
+          &rect_buffers,
+          format,
+          Some(below_ink),
+        ));
+      }
+      18 => {
+        let mark_attrs = wgpu::vertex_attr_array![
+          0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Uint32, 4 => Float32x4
+        ];
+        self.marks = Some(pipeline(
+          device,
+          "oxnote preview",
+          &[&self.uniform_layout],
+          &shader(
+            device,
+            "oxnote preview",
+            &format!("{COMMON}\n{}", include_str!("shaders/preview.wgsl")),
+          ),
+          &[Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Mark>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &mark_attrs,
+          })],
+          format,
+          Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        ));
+      }
+      19 => {
+        let cache = Cache::new(device);
+        let mode = if format.has_srgb_suffix() {
+          ColorMode::Accurate
+        } else {
+          ColorMode::Web
+        };
+        let atlas = TextAtlas::with_color_mode(device, queue, &cache, format, mode);
+        let viewport = Viewport::new(device, &cache);
+        self.atlas = Some(atlas);
+        self.viewport = Some(viewport);
+      }
+      20 => {
+        if warm_up && let Some(atlas) = &mut self.atlas {
+          // Pre-create one TextRenderer in its own step so glyphon's pipeline compiles before the swap.
+          self.text.push(TextRenderer::new(
+            atlas,
+            device,
+            wgpu::MultisampleState::default(),
+            None,
+          ));
+        }
+      }
+      _ => {}
+    }
+  }
+
+  fn init_warmup(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    if self.warmup.is_some() {
+      return;
+    }
+    let u = Uniforms {
+      size: [1.0, 1.0],
+      origin: [0.0, 0.0],
+      k: 1.0,
+      linear: if self.format.has_srgb_suffix() { 1.0 } else { 0.0 },
+      _pad: [0.0; 2],
+    };
+    queue.write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&u));
+    queue.write_buffer(&self.lift_uniforms, 0, bytemuck::bytes_of(&u));
+    let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("oxnote warmup target"),
+      size: wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format: self.format,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+      texture_binding_view_dimension: None,
+      view_formats: &[],
+    });
+    let target_view = target_tex.create_view(&Default::default());
+    let hl_tex = device.create_texture(&wgpu::TextureDescriptor {
+      label: Some("oxnote warmup hl"),
+      size: wgpu::Extent3d {
+        width: 1,
+        height: 1,
+        depth_or_array_layers: 1,
+      },
+      mip_level_count: 1,
+      sample_count: 1,
+      dimension: wgpu::TextureDimension::D2,
+      format: HIGHLIGHTER_FORMAT,
+      usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+      texture_binding_view_dimension: None,
+      view_formats: &[],
+    });
+    let hl_view = hl_tex.create_view(&Default::default());
+    let image_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("oxnote warmup image"),
+      layout: &self.image_layout,
+      entries: &[
+        wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&self.no_layer.view),
+        },
+        wgpu::BindGroupEntry {
+          binding: 1,
+          resource: wgpu::BindingResource::Sampler(&self.sampler),
+        },
+      ],
+    });
+    let through_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+      label: Some("oxnote warmup through"),
+      layout: &self.through_inputs,
+      entries: &[
+        wgpu::BindGroupEntry {
+          binding: 0,
+          resource: wgpu::BindingResource::TextureView(&self.no_layer.view),
+        },
+        wgpu::BindGroupEntry {
+          binding: 1,
+          resource: wgpu::BindingResource::TextureView(&self.no_layer.view),
+        },
+        wgpu::BindGroupEntry {
+          binding: 2,
+          resource: wgpu::BindingResource::TextureView(&hl_view),
+        },
+      ],
+    });
+    let mut one_shape = [Shape::zeroed()];
+    let shape_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+      label: Some("oxnote warmup shape"),
+      contents: bytemuck::cast_slice(&one_shape),
+      usage: wgpu::BufferUsages::VERTEX,
+    });
+    let mut ink = Strokes::default();
+    ink.write(device, queue, self.owners.as_ref(), &mut one_shape);
+    let quad_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+      label: Some("oxnote warmup quad"),
+      contents: bytemuck::cast_slice(&[[0.0f32; 4]]),
+      usage: wgpu::BufferUsages::VERTEX,
+    });
+    let rect_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+      label: Some("oxnote warmup rect"),
+      contents: bytemuck::cast_slice(&[LineRect::zeroed()]),
+      usage: wgpu::BufferUsages::VERTEX,
+    });
+    let glass_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+      label: Some("oxnote warmup glass"),
+      contents: bytemuck::cast_slice(&[Glass::zeroed()]),
+      usage: wgpu::BufferUsages::VERTEX,
+    });
+    let mark_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+      label: Some("oxnote warmup mark"),
+      contents: bytemuck::cast_slice(&[Mark::zeroed()]),
+      usage: wgpu::BufferUsages::VERTEX,
+    });
+    self.warmup = Some(WarmupResources {
+      target_view,
+      hl_view,
+      image_group,
+      through_group,
+      shape_buf,
+      ink,
+      quad_buf,
+      rect_buf,
+      glass_buf,
+      mark_buf,
+    });
+  }
+
+  fn warm_up_step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, fonts: &mut Fonts, idx: usize) {
+    self.init_warmup(device, queue);
+    let w = self.warmup.as_ref().expect("warmup resources");
+    let use_hl = matches!(idx, 6 | 9 | 11);
+    let view = if use_hl { &w.hl_view } else { &w.target_view };
+    if idx == 5
+      && let (Some(atlas), Some(viewport), Some(tr)) = (&mut self.atlas, &mut self.viewport, self.text.first_mut())
+    {
+      viewport.update(queue, Resolution { width: 1, height: 1 });
+      let mut buf = glyphon::Buffer::new(&mut fonts.system, glyphon::Metrics::new(12.0, 14.0));
+      buf.set_text(".", &glyphon::Attrs::new(), glyphon::Shaping::Basic, None);
+      buf.shape_until_scroll(&mut fonts.system, false);
+      let area = TextArea {
+        buffer: &buf,
+        left: 0.0,
+        top: 0.0,
+        scale: 1.0,
+        bounds: TextBounds {
+          left: 0,
+          top: 0,
+          right: 1,
+          bottom: 1,
+        },
+        default_color: glyphon::Color::rgb(0, 0, 0),
+        custom_glyphs: &[],
+      };
+      let _ = tr.prepare(
+        device,
+        queue,
+        &mut fonts.system,
+        atlas,
+        viewport,
+        [area],
+        &mut self.swash,
+      );
+    }
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+      label: Some("oxnote warmup"),
+    });
+    {
+      let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("oxnote warmup"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+          view,
+          depth_slice: None,
+          resolve_target: None,
+          ops: wgpu::Operations {
+            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            store: wgpu::StoreOp::Store,
+          },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+      });
+      match idx {
+        0 => {
+          pass.set_pipeline(self.shapes.as_ref().expect("shapes"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          w.ink.draw(&mut pass);
+        }
+        1 => {
+          pass.set_pipeline(self.background.as_ref().expect("background"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_vertex_buffer(0, w.rect_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        2 => {
+          pass.set_pipeline(self.images.as_ref().expect("images"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_bind_group(1, &w.image_group, &[]);
+          pass.set_vertex_buffer(0, w.quad_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        3 => {
+          pass.set_pipeline(self.blit.as_ref().expect("blit"));
+          pass.set_bind_group(0, &self.no_layer.group, &[]);
+          pass.draw(0..3, 0..1);
+        }
+        4 => {
+          pass.set_pipeline(self.marks.as_ref().expect("marks"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_vertex_buffer(0, w.mark_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        5 => {
+          if let (Some(atlas), Some(viewport), Some(tr)) = (&self.atlas, &self.viewport, self.text.first()) {
+            let _ = tr.render(atlas, viewport, &mut pass);
+          }
+        }
+        6 => {
+          pass.set_pipeline(self.highlighter.as_ref().expect("highlighter"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_vertex_buffer(0, w.shape_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        7 => {
+          pass.set_pipeline(self.composite.as_ref().expect("composite"));
+          pass.set_bind_group(0, &self.no_layer.group, &[]);
+          pass.draw(0..3, 0..1);
+        }
+        8 => {
+          pass.set_pipeline(self.images_tinted.as_ref().expect("images_tinted"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_bind_group(1, &w.image_group, &[]);
+          pass.set_bind_group(2, &self.no_layer.group, &[]);
+          pass.set_vertex_buffer(0, w.quad_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        9 => {
+          pass.set_pipeline(self.images_hide.as_ref().expect("images_hide"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_bind_group(1, &w.image_group, &[]);
+          pass.set_vertex_buffer(0, w.quad_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        10 => {
+          pass.set_pipeline(self.multiply.as_ref().expect("multiply"));
+          pass.set_bind_group(0, &self.no_layer.group, &[]);
+          pass.draw(0..3, 0..1);
+        }
+        11 => {
+          pass.set_pipeline(self.clear.as_ref().expect("clear"));
+          pass.draw(0..3, 0..1);
+        }
+        12 => {
+          pass.set_pipeline(self.lift.as_ref().expect("lift"));
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_bind_group(1, &self.no_layer.group, &[]);
+          pass.set_bind_group(2, &self.no_layer.group, &[]);
+          pass.set_bind_group(3, &self.no_layer.group, &[]);
+          pass.set_vertex_buffer(0, w.rect_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        13..=17 => {
+          let p = match idx {
+            13 => self.through_single.as_ref().expect("through single"),
+            14 => self.through_pic_less.as_ref().expect("through pic less"),
+            15 => self.through_pic_more.as_ref().expect("through pic more"),
+            16 => self.through_paper_less.as_ref().expect("through paper less"),
+            _ => self.through_paper_more.as_ref().expect("through paper more"),
+          };
+          pass.set_pipeline(p);
+          pass.set_bind_group(0, &self.uniform_group, &[]);
+          pass.set_bind_group(1, &w.through_group, &[]);
+          pass.set_bind_group(2, &w.image_group, &[]);
+          pass.set_vertex_buffer(0, w.glass_buf.slice(..));
+          pass.draw(0..6, 0..1);
+        }
+        18 => {
+          pass.set_pipeline(self.opaque.as_ref().expect("opaque"));
+          pass.set_bind_group(0, &self.no_layer.group, &[]);
+          pass.draw(0..3, 0..1);
+        }
+        _ => {}
+      }
+    }
+    queue.submit([encoder.finish()]);
+    if idx == 5
+      && let Some(atlas) = &mut self.atlas
+    {
+      atlas.trim();
+    }
+  }
+
+  /// Runs one pipeline compilation step (or one 1x1 hidden warm-up draw when `warm_up` is true).
+  pub fn step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, fonts: &mut Fonts, warm_up: bool) -> BuildPhase {
+    if self.step < PIPELINE_STEPS {
+      self.build_pipeline_step(device, queue, self.step, warm_up);
+      self.step += 1;
+      if self.step < PIPELINE_STEPS {
+        return BuildPhase::Pipelines;
+      }
+      return if warm_up {
+        BuildPhase::Pipelines
+      } else {
+        BuildPhase::Done
+      };
+    }
+    if warm_up && self.step < PIPELINE_STEPS + WARMUP_STEPS {
+      let idx = self.step - PIPELINE_STEPS;
+      self.warm_up_step(device, queue, fonts, idx);
+      self.step += 1;
+      return if self.step < PIPELINE_STEPS + WARMUP_STEPS {
+        BuildPhase::Warmup
+      } else {
+        BuildPhase::Done
+      };
+    }
+    BuildPhase::Done
+  }
+
+  /// Finishes any remaining pipeline steps (without warm-up draws) and returns the built [`Renderer`].
+  pub fn finish(mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Renderer {
+    while self.step < PIPELINE_STEPS {
+      self.build_pipeline_step(device, queue, self.step, false);
+      self.step += 1;
+    }
     let through = Through {
-      single: through("fs", None),
-      pictures: [("fs_picture_less", less), ("fs_picture", more)].map(|(f, blend)| through(f, blend)),
-      paper: [("fs_paper_less", less), ("fs_paper", more)].map(|(f, blend)| through(f, blend)),
-      inputs: through_inputs,
+      single: self.through_single.expect("through single"),
+      pictures: [
+        self.through_pic_less.expect("through pic less"),
+        self.through_pic_more.expect("through pic more"),
+      ],
+      paper: [
+        self.through_paper_less.expect("through paper less"),
+        self.through_paper_more.expect("through paper more"),
+      ],
+      inputs: self.through_inputs,
     };
-    let opaque = pipeline_with(
-      device,
-      "oxnote opaque",
-      &[&composite_layout],
-      &composite_module,
-      "fs_opaque",
-      &[],
-      format,
-      Some(wgpu::BlendState {
-        color: blend(wgpu::BlendFactor::Zero, wgpu::BlendFactor::One),
-        alpha: blend(wgpu::BlendFactor::One, wgpu::BlendFactor::Zero),
-      }),
-    );
-    let no_layer = layer(device, &composite_layout, (1, 1));
-    let background = pipeline(
-      device,
-      "oxnote background",
-      &[&uniform_layout],
-      &shader(
-        device,
-        "oxnote background",
-        &format!("{COMMON}\n{}", include_str!("shaders/background.wgsl")),
-      ),
-      &rect_buffers,
-      format,
-      Some(below_ink),
-    );
-
-    let mark_attrs = wgpu::vertex_attr_array![
-      0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Uint32, 4 => Float32x4
-    ];
-    let marks = pipeline(
-      device,
-      "oxnote preview",
-      &[&uniform_layout],
-      &shader(
-        device,
-        "oxnote preview",
-        &format!("{COMMON}\n{}", include_str!("shaders/preview.wgsl")),
-      ),
-      &[Some(wgpu::VertexBufferLayout {
-        array_stride: std::mem::size_of::<Mark>() as u64,
-        step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &mark_attrs,
-      })],
-      format,
-      Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-    );
-
-    let cache = Cache::new(device);
-    let mode = if format.has_srgb_suffix() {
-      ColorMode::Accurate
-    } else {
-      ColorMode::Web
-    };
-    let atlas = TextAtlas::with_color_mode(device, queue, &cache, format, mode);
-    let viewport = Viewport::new(device, &cache);
-    Self {
-      format,
-      uniforms,
-      uniform_group,
-      lift_uniforms,
-      lift_group,
+    Renderer {
+      format: self.format,
+      uniforms: self.uniforms,
+      uniform_group: self.uniform_group,
+      lift_uniforms: self.lift_uniforms,
+      lift_group: self.lift_group,
       lift_offset: Point::ZERO,
       last_uniforms: None,
-      background,
-      shapes,
-      highlighter,
-      images,
-      images_tinted,
-      images_hide,
-      image_layout,
-      sampler,
-      composite,
-      multiply,
-      clear,
-      composite_layout,
-      blit,
-      lift,
+      background: self.background.expect("background"),
+      shapes: self.shapes.expect("shapes"),
+      highlighter: self.highlighter.expect("highlighter"),
+      images: self.images.expect("images"),
+      images_tinted: self.images_tinted.expect("images_tinted"),
+      images_hide: self.images_hide.expect("images_hide"),
+      image_layout: self.image_layout,
+      sampler: self.sampler,
+      composite: self.composite.expect("composite"),
+      multiply: self.multiply.expect("multiply"),
+      clear: self.clear.expect("clear"),
+      composite_layout: self.composite_layout,
+      blit: self.blit.expect("blit"),
+      lift: self.lift.expect("lift"),
       lift_areas: Dynamic::default(),
       through,
       lift_through: Dynamic::default(),
-      opaque,
-      no_layer,
+      opaque: self.opaque.expect("opaque"),
+      no_layer: self.no_layer,
       cache: None,
       generation: 0,
       changed: "page",
@@ -1250,7 +1827,7 @@ impl Renderer {
       delta_bounds: None,
       wet_bounds: None,
       lifted_bounds: None,
-      owners,
+      owners: self.owners,
       shape_stats: ShapeStats::default(),
       frame: FrameStats::default(),
       uploaded: Uploaded::default(),
@@ -1261,14 +1838,14 @@ impl Renderer {
       layer: None,
       layer_drawn: false,
       lift_layer: None,
-      atlas,
-      viewport,
-      text: Vec::new(),
-      swash: SwashCache::new(),
+      atlas: self.atlas.expect("atlas"),
+      viewport: self.viewport.expect("viewport"),
+      text: self.text,
+      swash: self.swash,
       page: None,
       overlay: Overlay::default(),
       places: Places::default(),
-      marks,
+      marks: self.marks.expect("marks"),
       mark: Dynamic::default(),
       pdf_tiles: TileCache::default(),
       spare: Spare::default(),
@@ -1283,7 +1860,9 @@ impl Renderer {
       ink_missing: 0,
     }
   }
+}
 
+impl Renderer {
   pub fn format(&self) -> wgpu::TextureFormat {
     self.format
   }
@@ -1326,9 +1905,9 @@ impl Renderer {
   /// taken from `scene` and sent with the frames that draw it, the rest bit by bit in [`Self::fill_levels`]; image
   /// textures follow in [`Self::upload_images`], a few per frame.
   pub fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &mut Scene, decoded: Vec<Decoded>) {
-    let extra = self.ink_usage();
+    let owners = self.owners.as_ref();
     let buffer =
-      |shapes: Vec<Shape>, print, usage| (!shapes.is_empty()).then(|| InkBuffer::later(device, shapes, print, usage));
+      |shapes: Vec<Shape>, print, owners| (!shapes.is_empty()).then(|| InkBuffer::later(device, owners, shapes, print));
     let motion = !scene.ink.tiles.is_empty()
       && !scene.shapes[detail::MOTION_LEVEL].is_empty()
       && size_of_val(scene.shapes[detail::MOTION_LEVEL].as_slice()) as u64 <= device.limits().max_buffer_size;
@@ -1360,17 +1939,17 @@ impl Renderer {
         None => shapes[level].is_empty(),
       };
       old.filter(same).unwrap_or_else(|| LevelGpu {
-        shapes: buffer(std::mem::take(&mut shapes[level]), prints.shapes[level], extra),
+        shapes: buffer(std::mem::take(&mut shapes[level]), prints.shapes[level], owners),
         windows: None,
       })
     });
     let holds = |l: &LevelGpu| l.shapes.as_ref().is_some_and(|b| b.holds(prints.flat));
     let highlighter = old_highlighter
       .filter(|b| b.holds(prints.highlighter))
-      .or_else(|| buffer(highlighter_shapes, prints.highlighter, wgpu::BufferUsages::empty()));
+      .or_else(|| buffer(highlighter_shapes, prints.highlighter, None));
     let (flat, marks) = old_flat.filter(|(flat, _)| holds(flat)).unwrap_or_else(|| {
       sent += size_of_val(scene.flat.as_slice()) as u64;
-      let flat = flat_gpu(device, queue, scene, extra);
+      let flat = flat_gpu(device, queue, owners, scene);
       (flat, vec![ImageMark::Failed; scene.images.len()])
     });
     let same = |t: u32, b: &InkBuffer| scene.ink.tiles.get(t as usize).is_some_and(|n| b.holds(n.print));
@@ -1396,23 +1975,16 @@ impl Renderer {
     });
     self.geometry_bytes += sent;
     self.ink_missing = 0;
-    self.overlay.delta.shapes.len = 0;
+    self.overlay.delta.len = 0;
     self.overlay.delta_highlighter.len = 0;
     self.places = Places::default();
     self.delta_bounds = None;
     self.invalidate("page");
   }
 
-  fn ink_usage(&self) -> wgpu::BufferUsages {
-    match self.owners {
-      Some(_) => wgpu::BufferUsages::STORAGE,
-      None => wgpu::BufferUsages::empty(),
-    }
-  }
-
   /// Blocks of `scene` were laid out alone; `todo` says what that changed.
   pub fn update_blocks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &Scene, todo: &Followup) {
-    let extra = self.ink_usage();
+    let owners = self.owners.as_ref();
     let Some(page) = &mut self.page else { return };
     for (gone, new) in &todo.images {
       let new = std::iter::repeat_n(ImageMark::Failed, *new);
@@ -1435,7 +2007,7 @@ impl Renderer {
       }
       None if scene.flat.is_empty() => 0,
       _ => {
-        page.flat = flat_gpu(device, queue, scene, extra);
+        page.flat = flat_gpu(device, queue, owners, scene);
         page.marks.fill(ImageMark::Failed);
         size_of_val(scene.flat.as_slice())
       }
@@ -1453,7 +2025,7 @@ impl Renderer {
       if gpu.windows.is_none()
         && let Some(buffer) = &gpu.shapes
       {
-        gpu.windows = Some(owners.windows(device, buffer.drawn(), buffer.len()));
+        gpu.windows = owners.windows(device, buffer.drawn());
       }
     }
   }
@@ -1581,18 +2153,14 @@ impl Renderer {
         + p.tiles.bytes()
         + p.filling.as_ref().map_or(0, |f| f.buffer.bytes())
     });
-    let overlay_bytes = [
-      &self.overlay.delta.shapes.buffer,
-      &self.overlay.delta_highlighter.buffer,
-      &self.overlay.lifted.shapes.buffer,
-      &self.overlay.lifted_highlighter.buffer,
-      &self.overlay.wet.shapes.buffer,
-      &self.overlay.wet_highlighter.buffer,
-    ]
-    .into_iter()
-    .filter_map(|b| b.as_ref())
-    .map(wgpu::Buffer::size)
-    .sum::<u64>();
+    let (o, bytes) = (&self.overlay, |d: &Dynamic| {
+      d.buffer.as_ref().map_or(0, wgpu::Buffer::size)
+    });
+    let overlay_bytes = [&o.delta, &o.lifted, &o.wet].map(Strokes::bytes).iter().sum::<u64>()
+      + [&o.delta_highlighter, &o.lifted_highlighter, &o.wet_highlighter]
+        .map(bytes)
+        .iter()
+        .sum::<u64>();
     page_bytes + overlay_bytes
   }
 
@@ -1844,7 +2412,7 @@ impl Renderer {
     prefetch: Rect,
   ) -> usize {
     let level = self.level(view);
-    let usage = self.ink_usage();
+    let owners = self.owners.as_ref();
     let Some(page) = &mut self.page else { return 0 };
     page.tiles.begin_frame();
     if scene.ink.tiles.is_empty() || level != 0 {
@@ -1854,6 +2422,7 @@ impl Renderer {
     }
     let cull = cull_rect(view, visible);
     let tiles = &scene.ink.tiles;
+    let room = |t: u32| owners::room_bytes(owners, tiles[t as usize].shapes);
     let center = Point::new(
       cull.origin.x + cull.size.width / 2.0,
       cull.origin.y + cull.size.height / 2.0,
@@ -1868,7 +2437,7 @@ impl Renderer {
     let (mut missing, mut near, mut used) = (Vec::new(), Vec::new(), 0u64);
     for (t, tile) in (0u32..).zip(tiles).filter(|(_, tile)| tile.shapes > 0) {
       if intersects(tile.bounds, cull) {
-        used += tile.gpu_bytes();
+        used += room(t);
         if !page.tiles.touch(t) {
           missing.push(t);
         }
@@ -1881,7 +2450,7 @@ impl Renderer {
     // a tile already begun goes on first; drop it if no longer wanted
     let prefetch_budget = self.ink_upload_budget.min(DEFAULT_INK_UPLOAD_BUDGET);
     if let Some(begun) = page.filling.as_ref().map(|f| f.tile) {
-      let bytes = tiles[begun as usize].gpu_bytes();
+      let bytes = room(begun);
       let wanted_near = near.contains(&begun) && used + bytes <= page.tiles.budget && self.scrolling;
       if missing.contains(&begun) || wanted_near {
         missing.sort_by_key(|t| *t != begun);
@@ -1905,33 +2474,29 @@ impl Renderer {
         .min(u64::from(tile.shapes)) as usize;
       let mut part = page.filling.take().filter(|f| f.tile == t).unwrap_or_else(|| Filling {
         tile: t,
-        buffer: InkBuffer::empty(device, tile.shapes, tile.print, usage),
+        buffer: InkBuffer::empty(device, owners, tile.shapes, tile.print),
         stroke: 0,
         at: 0,
       });
       let (next, whole) = tile.expand(&scene.hidden_strokes, part.stroke, room, &mut shapes);
       part.stroke = next;
       if !shapes.is_empty() {
-        match whole {
+        *sent += match whole {
           true => part.buffer.write_own(queue, part.at, &shapes),
           false => part.buffer.write(queue, part.at, &shapes),
-        }
+        };
         part.at += shapes.len() as u32;
-        *sent += shapes.len() as u64 * SHAPE_BYTES;
       }
       if part.stroke < tile.strokes.len() {
         page.filling = Some(part);
         return false;
       }
-      let windows = self
-        .owners
-        .as_ref()
-        .map(|o| o.windows(device, part.buffer.drawn(), tile.shapes));
+      let bytes = part.buffer.bytes();
       let gpu = TileGpu {
+        windows: owners.and_then(|o| o.windows(device, part.buffer.drawn())),
         shapes: part.buffer,
-        windows,
       };
-      page.tiles.insert(t, gpu, tile.gpu_bytes());
+      page.tiles.insert(t, gpu, bytes);
       true
     };
     let done = missing
@@ -1942,7 +2507,7 @@ impl Renderer {
       // headless renders upload everything in view at once; what is ahead still comes a frame's budget at a time
       let mut full = false;
       for t in near {
-        let bytes = tiles[t as usize].gpu_bytes();
+        let bytes = room(t);
         if used + bytes > page.tiles.budget {
           continue;
         }
@@ -2009,7 +2574,7 @@ impl Renderer {
 
   /// Drops any lifted strokes without touching GPU buffers.
   pub fn clear_lifted(&mut self) {
-    self.overlay.lifted.shapes.len = 0;
+    self.overlay.lifted.len = 0;
     self.overlay.lifted_highlighter.len = 0;
     self.lift_offset = Point::ZERO;
     self.lifted_bounds = None;
@@ -2034,7 +2599,7 @@ impl Renderer {
     self.page = None;
     self.pending_images.clear();
     self.ink_missing = 0;
-    self.overlay.delta.shapes.len = 0;
+    self.overlay.delta.len = 0;
     self.overlay.delta_highlighter.len = 0;
     self.places = Places::default();
     self.delta_bounds = None;
@@ -2574,7 +3139,7 @@ impl Renderer {
         pass.set_pipeline(&self.shapes);
         pass.set_bind_group(0, &self.uniform_group, &[]);
         self.overlay.delta.draw_from(&mut pass, self.places.ink_top);
-        if self.overlay.lifted.shapes.len > 0 {
+        if self.overlay.lifted.len > 0 {
           pass.set_bind_group(0, &self.lift_group, &[]);
           self.overlay.lifted.draw(&mut pass);
           pass.set_bind_group(0, &self.uniform_group, &[]);
@@ -2889,7 +3454,8 @@ impl Renderer {
         let mut sent = 0;
         let mut draw = |pass: &mut wgpu::RenderPass<'_>, part: std::ops::Range<u32>| {
           let Some(shapes) = &page.highlighter else { return };
-          pass.set_vertex_buffer(0, shapes.drawn().slice(..));
+          let Some(buffer) = shapes.drawn().buffer() else { return };
+          pass.set_vertex_buffer(0, buffer.slice(..));
           let parts = inked_runs
             .iter()
             .map(|(r, _)| r.start.max(part.start)..r.end.min(part.end));

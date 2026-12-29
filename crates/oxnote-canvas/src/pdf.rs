@@ -258,6 +258,48 @@ fn area(r: Rect) -> f32 {
   r.size.width * r.size.height
 }
 
+/// What of `cell` lies outside of `hole`.
+fn without(cell: Rect, hole: Rect) -> impl Iterator<Item = Rect> {
+  let h = overlap(cell, hole);
+  let parts = match area(h) > 0.0 {
+    false => [Some(cell), None, None, None],
+    true => {
+      let (x, y, w) = (cell.origin.x, cell.origin.y, cell.size.width);
+      let (hx, hy, hh) = (h.origin.x, h.origin.y, h.size.height);
+      [
+        Rect::new(x, y, w, hy - y),
+        Rect::new(x, h.bottom(), w, cell.bottom() - h.bottom()),
+        Rect::new(x, hy, hx - x, hh),
+        Rect::new(h.right(), hy, cell.right() - h.right(), hh),
+      ]
+      .map(Some)
+    }
+  };
+  parts.into_iter().flatten().filter(|r| area(*r) > 0.0)
+}
+
+/// What a frame draws of each slot.
+pub type Drawn<'a> = (&'a [PdfSlot], &'a [Vec<(Rect, PdfTileKey)>]);
+
+/// Whether `now` draws every place in `visible` at least as sharp as `before`, as far as `px_per_pt` can show it.
+pub fn as_sharp(now: Drawn<'_>, before: Drawn<'_>, visible: Rect, px_per_pt: f32) -> bool {
+  let most = 2f32.powi(bucket_for(px_per_pt));
+  before.0.iter().zip(before.1).all(|(slot, draws)| {
+    draws.iter().all(|(rect, key)| {
+      let cell = overlap(overlap(*rect, slot.rect), visible);
+      let need = key.px_per_pt(slot).min(most) * 0.999;
+      let mut left = vec![cell];
+      let same = |s: &PdfSlot| (s.asset, s.index) == (slot.asset, slot.index);
+      for (s, draws) in now.0.iter().zip(now.1).filter(|(s, _)| same(s)) {
+        for (rect, _) in draws.iter().filter(|(_, key)| key.px_per_pt(s) >= need) {
+          left = left.into_iter().flat_map(|r| without(r, *rect)).collect();
+        }
+      }
+      left.into_iter().map(area).sum::<f32>() <= area(cell) * 0.01
+    })
+  })
+}
+
 struct Cached<T> {
   value: T,
   bytes: u64,
@@ -936,6 +978,33 @@ mod tests {
 
   /// Where a tile is drawn does not depend on whether it stands in or is the one wanted, also on a page of 595.28 pt;
   /// a page made narrower since gives no negative sizes.
+  #[test]
+  fn as_sharp_compares_place_by_place() {
+    let slot = [a4(0.0, 0.0)];
+    let visible = slot[0].rect;
+    let draws = |bucket: i32| {
+      vec![
+        tiles(&slot[0], bucket, visible)
+          .iter()
+          .map(|(r, at)| (*at, r.key))
+          .collect::<Vec<_>>(),
+      ]
+    };
+    let (coarse, sharp) = (draws(0), draws(2));
+    let k = 4.0;
+    assert!(sharp[0].len() > 2);
+    let ok = |now: &[Vec<_>], was: &[Vec<_>], k| as_sharp((&slot, now), (&slot, was), visible, k);
+    assert!(ok(&sharp, &coarse, k) && ok(&sharp, &sharp, k) && ok(&coarse, &coarse, k));
+    assert!(!ok(&coarse, &sharp, k), "less sharp");
+    assert!(ok(&coarse, &sharp, 1.0), "as sharp as the view can show");
+    assert!(!ok(&[Vec::new()], &coarse, k), "nothing at all");
+    assert!(ok(&coarse, &[Vec::new()], k), "the other one had nothing");
+    let gap = vec![sharp[0][1..].to_vec()];
+    assert!(!ok(&gap, &coarse, k), "one place missing, whatever else is sharper");
+    let filled = vec![[coarse[0].clone(), gap[0].clone()].concat()];
+    assert!(ok(&filled, &coarse, k) && !ok(&filled, &sharp, k));
+  }
+
   #[test]
   fn a_tile_covers_the_same_place_in_every_role() {
     let slot = PdfSlot {

@@ -1847,6 +1847,126 @@ fn ink_in_many_storage_windows_matches_one_window() {
   }
 }
 
+/// WebGL2 path (no fragment storage buffers): thin and translucent ink use data-texture per-stroke coverage, matching
+/// the storage-buffer path pixel for pixel across dry, wet, multi-window, several texture rows and layers, and edits.
+#[test]
+fn webgl_data_texture_coverage_matches_storage_path() {
+  let Some(gpu) = gpu() else { return };
+  let mut limits = gpu.adapter.limits();
+  limits.max_storage_buffers_per_shader_stage = 0;
+  limits.max_storage_buffer_binding_size = 0;
+  let (d_gl, q_gl) = pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+    required_limits: limits,
+    ..Default::default()
+  }))
+  .expect("webgl-limits llvmpipe device");
+  let (d_gpu, q_gpu) = (&gpu.device, &gpu.queue);
+  let nb = Notebook::new("t");
+  let store = MemoryAssetStore::new();
+
+  let draw_on = |d: &wgpu::Device, q: &wgpu::Queue, p: &Page, v: &View, cap: Option<u64>, wet: bool| {
+    let mut canvas = Canvas::with_options(
+      d,
+      q,
+      FORMAT,
+      CanvasOptions {
+        system_fonts: false,
+        ..Default::default()
+      },
+    );
+    if let Some(bytes) = cap {
+      canvas.set_owner_window_bytes(bytes);
+    }
+    if wet {
+      canvas.set_page(d, q, &page(vec![]), &nb, &store);
+      canvas.set_wet(d, q, &ink_strokes(p));
+    } else {
+      canvas.set_page(d, q, p, &nb, &store);
+    }
+    let rgba = render_to_rgba(d, q, &mut canvas, v);
+    (rgba, canvas.owner_bind_groups_built())
+  };
+
+  // 1. Thin stroke & translucent stroke match WebGPU goldens pixel-for-pixel (dry, wet, and multi-window)
+  let (thin, thin_size, thin_view) = thin_stroke_page();
+  let (translucent, trans_size, trans_view) = translucent_stroke_page();
+  let cap = 64 * 48;
+  for (name, p, v, size) in [
+    ("thin_stroke", &thin, &thin_view, thin_size),
+    ("translucent_stroke", &translucent, &trans_view, trans_size),
+  ] {
+    let (gpu_dry, _) = draw_on(d_gpu, q_gpu, p, v, None, false);
+    let (gl_dry, gl_one) = draw_on(&d_gl, &q_gl, p, v, None, false);
+    let (gl_wet, gl_wet_one) = draw_on(&d_gl, &q_gl, p, v, None, true);
+    let (gl_many, gl_multi) = draw_on(&d_gl, &q_gl, p, v, Some(cap), false);
+    assert_eq!(gl_wet_one, 1, "{name}: one wet texture window without a cap");
+    assert!(
+      (1..=3).contains(&gl_one),
+      "{name}: {gl_one} texture windows without a cap"
+    );
+    assert!(gl_multi >= gl_one + 2, "{name}: {gl_multi} texture windows vs {gl_one}");
+    for (label, actual) in [("dry", &gl_dry), ("wet", &gl_wet), ("multi-window", &gl_many)] {
+      let differ = gpu_dry.chunks(4).zip(actual.chunks(4)).filter(|(a, b)| a != b).count();
+      assert_eq!(
+        differ,
+        0,
+        "{name} ({label}): {differ} of {} pixels differ from storage path",
+        size.0 * size.1
+      );
+    }
+    if name == "thin_stroke" {
+      check_with("thin_stroke", size, &gl_dry, DEFAULT);
+    } else {
+      check_controls("translucent_stroke", size, &gl_dry, DEFAULT, None);
+    }
+  }
+
+  // 2. Strokes of several texture rows (512 instances each) and of more than one layer (8 rows), erased and restored in
+  // place
+  for points in [1300, 18_000] {
+    let long = stroke(
+      InkTool::Pen,
+      Color::rgba(20, 40, 180, 128),
+      5.0,
+      (0..points)
+        .map(|i| InkPoint::new(20.0 + (i % 1300) as f32 * 0.4, 50.0 + 15.0 * (i as f32 / 18.0).sin()))
+        .collect(),
+    );
+    let block = Block::new(
+      Point::ZERO,
+      BlockContent::Ink(InkContent {
+        strokes: vec![long.clone()],
+      }),
+    );
+    let page = page(vec![block.clone()]);
+    let view = view((580, 110), 1.0, Point::ZERO);
+    let new = |d: &wgpu::Device, q: &wgpu::Queue| {
+      let options = CanvasOptions {
+        system_fonts: false,
+        ..Default::default()
+      };
+      let mut canvas = Canvas::with_options(d, q, FORMAT, options);
+      canvas.set_page(d, q, &page, &nb, &store);
+      let rgba = render_to_rgba(d, q, &mut canvas, &view);
+      (canvas, rgba)
+    };
+    let (gpu_canvas, expected) = new(d_gpu, q_gpu);
+    let (mut gl_canvas, rgba) = new(&d_gl, &q_gl);
+    let differ = |rgba: &[u8]| expected.chunks(4).zip(rgba.chunks(4)).filter(|(a, b)| a != b).count();
+    assert_eq!(differ(&rgba), 0, "{points} points: pixels differ");
+    // one copy of the instances, in whole rows: what the budgets count
+    let (gl, gpu) = (gl_canvas.ink_gpu_bytes(), gpu_canvas.ink_gpu_bytes());
+    assert!(gl <= gpu + gpu / 4, "{points} points: {gl} bytes, {gpu} in a buffer");
+
+    gl_canvas.remove_strokes(&d_gl, &q_gl, &[(block.id, long.id)]);
+    let erased = render_to_rgba(&d_gl, &q_gl, &mut gl_canvas, &view);
+    assert!(erased.chunks(4).all(|p| p == WHITE), "{points} points: erased");
+    gl_canvas.add_strokes(&d_gl, &q_gl, block.id, Point::ZERO, &[long]);
+    let restored = render_to_rgba(&d_gl, &q_gl, &mut gl_canvas, &view);
+    assert_eq!(differ(&restored), 0, "{points} points: pixels differ once it is back");
+  }
+}
+
 /// A growing wet stroke reuses its storage bind group until the instance buffer is reallocated.
 #[test]
 fn wet_ink_rebinds_storage_only_when_the_buffer_grows() {
@@ -3937,6 +4057,49 @@ fn velocity_prefetch_uploads_ink_tiles_ahead_within_the_budget() {
   let (full, full_px) = run(Point::new(0.0, 2000.0), Some(1));
   assert_eq!(full, still, "no room left by the tiles in view: nothing ahead");
   assert!(full_px == still_px);
+}
+
+/// Without storage buffers ink is in textures of whole rows and layers: what fills them up counts too.
+#[test]
+fn ink_tiles_ahead_fit_the_budget_with_the_padding_of_textures() {
+  let Some(gpu) = gpu() else { return };
+  let mut limits = gpu.adapter.limits();
+  limits.max_storage_buffers_per_shader_stage = 0;
+  limits.max_storage_buffer_binding_size = 0;
+  let (d, q) = pollster::block_on(gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+    required_limits: limits,
+    ..Default::default()
+  }))
+  .expect("webgl-limits llvmpipe device");
+  let nb = Notebook::new("t");
+  // two tiles, one above the other, each a few segments into its second layer
+  let tall = |y: f32| line(Point::new(100.0, y), Point::new(400.0, y + 300.0), 4200, 5.0);
+  let strokes = [100.0, 1200.0].map(|y| stroke(InkTool::Pen, Color::BLACK, 2.0, tall(y)));
+  let ink = InkContent {
+    strokes: strokes.into(),
+  };
+  let p = page(vec![Block::new(Point::ZERO, BlockContent::Ink(ink))]);
+  let v = view((400, 600), 1.0, Point::new(50.0, 300.0));
+  let run = |budget: Option<u64>| {
+    let options = CanvasOptions {
+      system_fonts: false,
+      ..Default::default()
+    };
+    let mut canvas = Canvas::with_options(&d, &q, FORMAT, options);
+    canvas.set_ink_tile_threshold(1);
+    canvas.set_detail_level(Some(0));
+    if let Some(b) = budget {
+      canvas.set_ink_budget(b);
+    }
+    canvas.set_page(&d, &q, &p, &nb, &MemoryAssetStore::new());
+    canvas.begin_frame(Point::new(0.0, 2000.0));
+    oxnote_canvas::render_step_to_rgba(&d, &q, &mut canvas, &v);
+    (canvas.ink_tiles_resident(), canvas.ink_tile_gpu_bytes())
+  };
+  let (all, bytes) = run(None);
+  assert_eq!((all, bytes), (2, 2 * 8192 * 48));
+  assert_eq!(run(Some(bytes)), (2, bytes));
+  assert_eq!(run(Some(bytes - 1)), (1, bytes / 2), "one more would be over it");
 }
 
 #[test]

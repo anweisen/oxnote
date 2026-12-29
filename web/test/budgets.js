@@ -975,7 +975,11 @@ async function placesInPauses(page, check) {
       canvas.dispatchEvent(e);
     };
     const key = (key) => canvas.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey: true, bubbles: true }));
-    const frame = () => new Promise(requestAnimationFrame);
+    // one of the canvas: with a worker's beats the page's own frames do not wait for it
+    const frame = async () => {
+      do await new Promise(requestAnimationFrame);
+      while (window.oxnote.framePending());
+    };
     const settled = async () => {
       while (!window.oxnote.quiet()) await frame();
     };

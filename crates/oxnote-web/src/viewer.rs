@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use oxnote_canvas::nav::{FRAME_MS, NOTCH_MIN_PX, Navigator, PINCH_PX, ZOOM_PX, line_notch, pixel_notch};
 use oxnote_canvas::schedule::WorkQueue;
 use oxnote_canvas::{
-  BlockChange, Canvas, HeaderDate, PageWork, PdfTileKey, PdfTileRequest, PlacedBlock, Preview, StrokeEvent, TipPace,
-  View,
+  BlockChange, BuildPhase, Canvas, CanvasBuilder, HeaderDate, PageWork, PdfTileKey, PdfTileRequest, PlacedBlock,
+  Preview, StrokeEvent, TipPace, View,
 };
 use oxnote_core::{
   AssetId, BlockId, Color, ContentHash, InkPoint, InkTool, PageId, PageResources, Point, Rect, Stroke, StrokeId,
@@ -20,8 +20,9 @@ use oxnote_editor::{
 };
 use oxnote_pdf::PageLines;
 use wasm_bindgen::prelude::*;
-use web_sys::HtmlCanvasElement;
-use web_sys::js_sys::{Uint8Array, Uint8ClampedArray};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::js_sys::{Function, Promise, Uint8Array, Uint8ClampedArray};
+use web_sys::{HtmlCanvasElement, OffscreenCanvas};
 
 use crate::how::{How, Kept as KeptHow, tool_named};
 use crate::keys::{TextKey, text_key};
@@ -205,6 +206,56 @@ pub struct Viewer {
   held: Vec<Held>,
   /// See [`Viewer::take_dropped`]; without what the editor has.
   dropped: Dropped,
+  /// The canvas does not have the overlay as it is now ([`Self::show_wet`]).
+  wet_due: bool,
+  /// Counts whatever [`Switch`] has to lay the page out again for.
+  changes: u64,
+  switch: Option<Switch>,
+  /// The GPU side given up, until [`Self::drop_retired`].
+  retired: Option<Switch>,
+}
+
+/// A canvas element and its device.
+#[wasm_bindgen]
+pub struct Gpu {
+  surface: wgpu::Surface<'static>,
+  device: wgpu::Device,
+  queue: wgpu::Queue,
+  config: wgpu::SurfaceConfiguration,
+  backend: String,
+  webgl: bool,
+  device_lost: Arc<AtomicBool>,
+}
+
+/// All a [`Viewer`] has for one canvas element: exchanged as a whole ([`Viewer::swap`]).
+struct Side {
+  gpu: Gpu,
+  canvas: Canvas,
+  tile_queue: WorkQueue<PdfTileKey, PdfTileRequest>,
+  uploading: Arc<AtomicU64>,
+  strips: Option<Strips>,
+  tickets: TicketBook,
+  lazy: LazyAssets,
+  previewing: bool,
+  wet_due: bool,
+}
+
+/// The canvas element that is to take over, made ready in short steps ([`Viewer::step_switch`]) while the one on the
+/// page goes on.
+enum Switch {
+  Build(Box<(Gpu, CanvasBuilder)>),
+  Fill(Box<Fill>),
+}
+
+struct Fill {
+  side: Side,
+  /// [`Viewer::changes`] the page was laid out with; `None` before.
+  changes: Option<u64>,
+  work: Option<PageWork>,
+  /// The view of the picture in it; `None` if that has to be drawn again.
+  drawn: Option<View>,
+  /// Nothing that is here waits for another frame.
+  complete: bool,
 }
 
 /// The open page while it is laid out in short steps ([`Viewer::prepare_some`]), and the edits it does not have.
@@ -260,14 +311,44 @@ struct PointerAt {
 }
 
 #[wasm_bindgen]
-impl Viewer {
-  /// Sets up WebGPU, or WebGL2 where the browser has no WebGPU or `webgl` is set, on `canvas`.
-  pub async fn create(canvas: HtmlCanvasElement, webgl: bool) -> Result<Viewer, JsValue> {
+impl Gpu {
+  /// Sets up WebGPU, or WebGL2 where the browser has no WebGPU or `webgl` is set, on `canvas`. `rest` returns a promise,
+  /// awaited between the parts of the work.
+  pub async fn of_canvas(canvas: HtmlCanvasElement, webgl: bool, rest: Option<Function>) -> Result<Gpu, JsValue> {
+    let size = (canvas.width(), canvas.height());
+    Self::of(|| wgpu::SurfaceTarget::Canvas(canvas.clone()), size, webgl, rest).await
+  }
+
+  /// Sets up WebGL2 on a canvas that is on no page.
+  pub async fn of_offscreen(canvas: OffscreenCanvas, rest: Option<Function>) -> Result<Gpu, JsValue> {
+    let size = (canvas.width(), canvas.height());
+    Self::of(
+      || wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()),
+      size,
+      true,
+      rest,
+    )
+    .await
+  }
+}
+
+impl Gpu {
+  async fn of(
+    target: impl Fn() -> wgpu::SurfaceTarget<'static>,
+    (w, h): (u32, u32),
+    webgl: bool,
+    rest: Option<Function>,
+  ) -> Result<Gpu, JsValue> {
+    let rest = async || match &rest {
+      Some(rest) => JsFuture::from(Promise::resolve(&rest.call0(&JsValue::NULL)?))
+        .await
+        .map(|_| ()),
+      None => Ok(()),
+    };
     // a panic otherwise shows as a bare `unreachable` trap
     std::panic::set_hook(Box::new(|info| {
       web_sys::console::error_1(&JsValue::from_str(&info.to_string()))
     }));
-    let (w, h) = (canvas.width().max(1), canvas.height().max(1));
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = if webgl {
       wgpu::Backends::GL
@@ -275,9 +356,8 @@ impl Viewer {
       wgpu::Backends::BROWSER_WEBGPU | wgpu::Backends::GL
     };
     let instance = wgpu::util::new_instance_with_webgpu_detection(desc).await;
-    let mut surface = instance
-      .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
-      .map_err(js_err)?;
+    let mut surface = instance.create_surface(target()).map_err(js_err)?;
+    rest().await?;
     let first = instance
       .request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: Some(&surface),
@@ -291,7 +371,7 @@ impl Viewer {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::GL;
         let gl = wgpu::Instance::new(desc);
-        surface = gl.create_surface(wgpu::SurfaceTarget::Canvas(canvas)).map_err(js_err)?;
+        surface = gl.create_surface(target()).map_err(js_err)?;
         gl.request_adapter(&wgpu::RequestAdapterOptions {
           compatible_surface: Some(&surface),
           ..Default::default()
@@ -301,6 +381,7 @@ impl Viewer {
       }
     };
     let info = adapter.get_info();
+    rest().await?;
     let (device, queue) = adapter
       .request_device(&wgpu::DeviceDescriptor {
         label: Some("oxnote web"),
@@ -309,6 +390,7 @@ impl Viewer {
       })
       .await
       .map_err(js_err)?;
+    rest().await?;
     let device_lost = Arc::new(AtomicBool::new(false));
     let lost = device_lost.clone();
     device.set_device_lost_callback(move |_, _| {
@@ -319,9 +401,34 @@ impl Viewer {
       }
     });
     let config = surface
-      .get_default_config(&adapter, w, h)
+      .get_default_config(&adapter, w.max(1), h.max(1))
       .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?;
     surface.configure(&device, &config);
+    Ok(Gpu {
+      surface,
+      device,
+      queue,
+      config,
+      backend: format!("{:?} ({})", info.backend, info.name),
+      webgl: info.backend == wgpu::Backend::Gl,
+      device_lost,
+    })
+  }
+}
+
+#[wasm_bindgen]
+impl Viewer {
+  /// See [`Gpu::of_canvas`].
+  pub async fn create(canvas: HtmlCanvasElement, webgl: bool) -> Result<Viewer, JsValue> {
+    let Gpu {
+      surface,
+      device,
+      queue,
+      config,
+      backend,
+      webgl,
+      device_lost,
+    } = Gpu::of_canvas(canvas, webgl, None).await?;
     let canvas = Canvas::with_options(
       &device,
       &queue,
@@ -329,14 +436,14 @@ impl Viewer {
       crate::canvas_options(format_header_date),
     );
     Ok(Viewer {
+      view: View::new((config.width, config.height), 1.0),
       surface,
       device,
       queue,
       config,
       canvas,
-      view: View::new((w, h), 1.0),
-      backend: format!("{:?} ({})", info.backend, info.name),
-      webgl: info.backend == wgpu::Backend::Gl,
+      backend,
+      webgl,
       files: Vec::new(),
       unreadable: Vec::new(),
       news: FolderNews::default(),
@@ -377,7 +484,128 @@ impl Viewer {
       preparing: None,
       held: Vec::new(),
       dropped: Dropped::default(),
+      wet_due: false,
+      changes: 0,
+      switch: None,
+      retired: None,
     })
+  }
+
+  /// Starts to make `gpu` ready to take over; go on with [`Self::step_switch`].
+  pub fn begin_switch(&mut self, gpu: Gpu) {
+    let options = crate::canvas_options(format_header_date);
+    let builder = CanvasBuilder::new(&gpu.device, gpu.config.format, options, Some(&self.canvas));
+    self.switch = Some(Switch::Build(Box::new((gpu, builder))));
+  }
+
+  /// One short step, layout for about `ms`. Says what it did: "pipelines", "warmup", "layout", "picture", "decode",
+  /// "wait" with nothing to do until something arrives, "ready" once [`Self::commit_switch`] shows the page as it is
+  /// now, "none" if it cannot go on.
+  pub fn step_switch(&mut self, ms: f64) -> String {
+    let end = now_ms() + ms;
+    let lost = |gpu: &Gpu| gpu.device_lost.load(Ordering::Relaxed);
+    let phase = match self.switch.take() {
+      Some(Switch::Build(build)) if !lost(&build.0) => {
+        let (gpu, mut builder) = *build;
+        let phase = builder.step(&gpu.device, &gpu.queue, true);
+        self.switch = Some(match phase {
+          BuildPhase::Done => Switch::Fill(Box::new(Fill {
+            side: Side {
+              canvas: builder.finish(&gpu.device, &gpu.queue),
+              gpu,
+              tile_queue: WorkQueue::default(),
+              uploading: Arc::default(),
+              strips: None,
+              tickets: self.tickets.other(),
+              lazy: LazyAssets::default(),
+              previewing: false,
+              wet_due: false,
+            },
+            changes: None,
+            work: None,
+            drawn: None,
+            complete: false,
+          })),
+          _ => Switch::Build(Box::new((gpu, builder))),
+        });
+        match phase {
+          BuildPhase::Pipelines => "pipelines",
+          _ => "warmup",
+        }
+      }
+      Some(Switch::Fill(mut fill)) if !lost(&fill.side.gpu) => {
+        let phase = self.fill(&mut fill, end);
+        self.switch = Some(Switch::Fill(fill));
+        phase
+      }
+      lost => {
+        self.retired = lost;
+        "none"
+      }
+    };
+    phase.into()
+  }
+
+  /// Whether the new canvas may take over: it has a picture of the page as it is now, and nothing that is on screen is
+  /// missing in it or less sharp. `anyhow`: the one on screen is lost, so the page laid out is enough and the rest comes
+  /// with the next frames.
+  pub fn switch_ready(&self, anyhow: bool) -> bool {
+    let fill = match &self.switch {
+      Some(Switch::Fill(fill)) => fill,
+      _ => return false,
+    };
+    let laid_out = fill.changes == Some(self.changes)
+      && fill.work.is_none()
+      && !self.opening()
+      && self.preparing.as_ref().is_none_or(|p| p.for_pause);
+    laid_out
+      && (anyhow
+        || fill.complete
+          && fill.drawn == Some(self.view)
+          && !self.dragging
+          && fill.side.canvas.shows_all_of(&self.canvas))
+  }
+
+  /// The picture was taken out of the new canvas: the next step draws it again.
+  pub fn switch_taken(&mut self) {
+    if let Some(Switch::Fill(fill)) = &mut self.switch {
+      fill.drawn = None;
+    }
+  }
+
+  /// Goes over to the new canvas; false, with nothing changed, if it is not ready.
+  pub fn commit_switch(&mut self, anyhow: bool) -> bool {
+    if !self.switch_ready(anyhow) {
+      return false;
+    }
+    let Some(Switch::Fill(mut fill)) = self.switch.take() else {
+      return false;
+    };
+    self.swap(&mut fill.side);
+    // of the canvas before, only to put strokes at the places they have here
+    self.preparing = None;
+    self.retire(Switch::Fill(fill));
+    if self.dragging
+      && let Some(editor) = self.opened.as_mut().map(|o| &mut o.editor)
+      && let Some(offset) = editor.drag_offset()
+    {
+      let strokes = editor.selected_strokes().unwrap_or_default();
+      self.canvas.lift(&self.device, &self.queue, &strokes);
+      self.canvas.set_lift_offset(&self.queue, offset);
+    }
+    self.show_wet();
+    true
+  }
+
+  pub fn cancel_switch(&mut self) {
+    if let Some(switch) = self.switch.take() {
+      self.retire(switch);
+    }
+  }
+
+  /// Frees what a switch left behind, which can take longer than a frame has.
+  pub fn drop_retired(&mut self) {
+    self.retired = None;
   }
 
   /// The graphics backend in use, for the status line.
@@ -399,16 +627,20 @@ impl Viewer {
   /// Assets to read for the open notebook, as JSON `["path", ...]` (paths as picked): hand each to `provide_asset`,
   /// or to `asset_unavailable` if it cannot be read. Each is asked for once until then.
   pub fn take_asset_requests(&mut self) -> String {
-    serde_json::to_string(&self.lazy.take_requests()).unwrap_or_else(|_| "[]".into())
+    let mut paths = self.lazy.take_requests();
+    self.on_other(|v| paths.extend(v.lazy.take_requests()));
+    serde_json::to_string(&paths).unwrap_or_else(|_| "[]".into())
   }
 
   /// The bytes of an asset from `take_asset_requests`: what waited for it is drawn in the next frames.
   pub fn provide_asset(&mut self, path: &str, bytes: Vec<u8>) {
     let Some(opened) = &mut self.opened else { return };
     opened.provide_asset(path, bytes);
-    for key in self.lazy.provided(path) {
-      self.tile_queue.done(&key);
-    }
+    self.on_both(|v| {
+      for key in v.lazy.provided(path) {
+        v.tile_queue.done(&key);
+      }
+    });
     if self.waits_for_size(path) {
       self.prepare();
     }
@@ -418,13 +650,16 @@ impl Viewer {
   pub fn asset_unavailable(&mut self, path: &str, error: &str) {
     let Some(opened) = &mut self.opened else { return };
     opened.asset_unavailable(path, error);
-    let (tiles, images) = self.lazy.unavailable(path, opened);
-    for key in tiles {
-      self.fail_tile(key);
-    }
-    for r in images {
-      self.canvas.image_failed(r.key);
-    }
+    self.on_both(|v| {
+      let Some(opened) = &mut v.opened else { return };
+      let (tiles, images) = v.lazy.unavailable(path, opened);
+      for key in tiles {
+        v.fail_tile(key);
+      }
+      for r in images {
+        v.canvas.image_failed(r.key);
+      }
+    });
     if self.waits_for_size(path) {
       self.prepare();
     }
@@ -690,6 +925,14 @@ impl Viewer {
     self.held.clear();
     self.dropped = Dropped::default();
     self.lazy = LazyAssets::default();
+    self.changes += 1;
+    self.on_other(|v| {
+      v.canvas.clear_notebook();
+      v.tickets.clear();
+      v.tile_queue.clear();
+      v.strips = None;
+      v.lazy = LazyAssets::default();
+    });
     if std::mem::take(&mut self.dragging) {
       self.canvas.unlift(&self.device, &self.queue, true);
     }
@@ -735,6 +978,7 @@ impl Viewer {
 
   /// The editor has another page open: lays it out and shows it.
   fn page_opened(&mut self) {
+    self.changes += 1;
     if let Some(opened) = &mut self.opened {
       // it asks for what is done below
       opened.editor.take_delta();
@@ -1886,22 +2130,9 @@ impl Viewer {
     }
     let start_ms = if start_ms.is_finite() { start_ms } else { now_ms() };
     let moving = self.nav.step(&mut self.view, start_ms + FRAME_MS);
-    self.canvas.begin_frame(self.nav.velocity_pt_per_s(&self.view));
-    let frame = match self.surface.get_current_texture() {
-      wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-      _ => {
-        self.surface.configure(&self.device, &self.config);
-        self.previewing = false;
-        return true;
-      }
-    };
-    let preview = self.preview().filter(|_| !self.opening());
-    self.canvas.set_preview(preview);
-    let target = frame.texture.create_view(&Default::default());
-    self.canvas.render(&self.device, &self.queue, &target, &self.view);
-    self.track_uploads(self.canvas.frame_stats().pdf_upload_bytes);
-    self.queue.present(frame);
-    self.previewing = preview.is_some();
+    if !self.draw() {
+      return true;
+    }
     // the browser delays animation frames while the GPU is behind; the display's rate is not known
     let end = now_ms();
     self
@@ -2140,8 +2371,151 @@ impl Viewer {
     self.nav.set_content(self.bounds);
   }
 
+  /// Draws the page into the canvas; false if that has no picture to draw into.
+  fn draw(&mut self) -> bool {
+    self.send_wet();
+    self.canvas.begin_frame(self.nav.velocity_pt_per_s(&self.view));
+    let frame = match self.surface.get_current_texture() {
+      wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+      _ => {
+        self.surface.configure(&self.device, &self.config);
+        self.previewing = false;
+        return false;
+      }
+    };
+    let preview = self.preview().filter(|_| !self.opening());
+    self.canvas.set_preview(preview);
+    let target = frame.texture.create_view(&Default::default());
+    self.canvas.render(&self.device, &self.queue, &target, &self.view);
+    self.track_uploads(self.canvas.frame_stats().pdf_upload_bytes);
+    self.queue.present(frame);
+    self.previewing = preview.is_some();
+    true
+  }
+
+  /// Exchanges the canvas and what belongs to it.
+  fn swap(&mut self, side: &mut Side) {
+    use std::mem::swap;
+    swap(&mut self.surface, &mut side.gpu.surface);
+    swap(&mut self.device, &mut side.gpu.device);
+    swap(&mut self.queue, &mut side.gpu.queue);
+    swap(&mut self.config, &mut side.gpu.config);
+    swap(&mut self.backend, &mut side.gpu.backend);
+    swap(&mut self.webgl, &mut side.gpu.webgl);
+    swap(&mut self.device_lost, &mut side.gpu.device_lost);
+    swap(&mut self.canvas, &mut side.canvas);
+    swap(&mut self.tile_queue, &mut side.tile_queue);
+    swap(&mut self.uploading, &mut side.uploading);
+    swap(&mut self.strips, &mut side.strips);
+    swap(&mut self.tickets, &mut side.tickets);
+    swap(&mut self.lazy, &mut side.lazy);
+    swap(&mut self.previewing, &mut side.previewing);
+    swap(&mut self.wet_due, &mut side.wet_due);
+  }
+
+  /// Has `f` see the canvas that is to take over, if there is one, in place of the one on the page.
+  fn on_other<R>(&mut self, f: impl FnOnce(&mut Viewer) -> R) -> Option<R> {
+    let Some(Switch::Fill(mut fill)) = self.switch.take_if(|s| matches!(s, Switch::Fill(_))) else {
+      return None;
+    };
+    self.swap(&mut fill.side);
+    let result = f(self);
+    self.swap(&mut fill.side);
+    self.switch = Some(Switch::Fill(fill));
+    Some(result)
+  }
+
+  /// Something arrived that either canvas may wait for.
+  fn on_both(&mut self, mut f: impl FnMut(&mut Viewer)) {
+    f(self);
+    self.on_other(f);
+    self.switch_taken();
+  }
+
+  /// The tile of `ticket` was answered, for the canvas that asked for it. Whether that is the one on screen.
+  fn answered(&mut self, ticket: u32, f: impl FnOnce(&mut Viewer, PdfTileKey)) -> bool {
+    if let Some(key) = self.tickets.take(ticket) {
+      f(self, key);
+      return true;
+    }
+    let known = self.on_other(|v| v.tickets.take(ticket).map(|key| f(v, key)));
+    if known.flatten().is_some() {
+      self.switch_taken();
+    }
+    false
+  }
+
+  /// Frees `switch` later, but lets go of the files it waits for now.
+  fn retire(&mut self, mut switch: Switch) {
+    if let (Switch::Fill(fill), Some(opened)) = (&mut switch, &mut self.opened) {
+      fill.side.lazy.replace_images(Vec::new(), opened);
+    }
+    self.retired = Some(switch);
+  }
+
+  /// See [`Self::step_switch`]: lays the page out, then draws it until nothing is missing. Pictures and tiles come the
+  /// way they do for the canvas on the page.
+  fn fill(&mut self, fill: &mut Fill, end: f64) -> &'static str {
+    let Fill {
+      side,
+      changes,
+      work,
+      drawn,
+      complete,
+    } = fill;
+    if *changes != Some(self.changes) {
+      (*changes, *drawn) = (Some(self.changes), None);
+      self.swap(side);
+      *work = self.start_page_work();
+      if work.is_none() {
+        self.canvas.clear_page();
+      }
+      self.swap(side);
+      return "layout";
+    }
+    if let Some(w) = work {
+      if let Some(page) = side.canvas.go_on(w, &mut || now_ms() >= end) {
+        side.canvas.set_prepared(&side.gpu.device, &side.gpu.queue, page);
+        *work = None;
+      }
+      return "layout";
+    }
+    if self.opening() {
+      return "wait";
+    }
+    self.swap(side);
+    self.uploads_done();
+    let phase = if *drawn != Some(self.view) || self.canvas.wants_frame() {
+      let size = self.view.size_px;
+      if (self.config.width, self.config.height) != size {
+        (self.config.width, self.config.height) = size;
+        self.surface.configure(&self.device, &self.config);
+      }
+      self.show_wet();
+      let shown = self.draw();
+      self.queue_missing();
+      *drawn = shown.then_some(self.view);
+      *complete = shown && !self.canvas.wants_frame();
+      "picture"
+    } else if *complete && self.canvas.shows_all_of(&side.canvas) {
+      "ready"
+    } else if self.lazy.has_images() {
+      self.decode_images();
+      *drawn = None;
+      "decode"
+    } else if !self.pdf_worker && self.render_pdf_tiles() {
+      *drawn = None;
+      "decode"
+    } else {
+      "wait"
+    };
+    self.swap(side);
+    phase
+  }
+
   /// Lays the open page out as the editor has it, or once more after the one on its way.
   fn prepare(&mut self) {
+    self.changes += 1;
     if self.opened.as_ref().is_some_and(|o| o.editor.page_id().is_none()) {
       // deleted, or by another device
       self.drop_preparing();
@@ -2161,19 +2535,22 @@ impl Viewer {
     self.prepare_some(PREPARE_FIRST_MS - (now_ms() - start));
   }
 
-  fn begin_page(&mut self, switch: bool, for_pause: bool) {
-    self.preparing = None;
-    let Some(opened) = &self.opened else { return };
-    let Some(page) = opened.editor.page_snapshot() else {
-      return;
-    };
+  fn start_page_work(&mut self) -> Option<PageWork> {
+    let opened = self.opened.as_ref()?;
+    let page = opened.editor.page_snapshot()?;
     let meta = opened.editor.meta();
     let resources = PageResources {
       assets: meta.assets.clone(),
       documents: meta.documents.clone(),
     };
+    Some(self.canvas.start_page(page.into_page(), resources, opened.assets()))
+  }
+
+  fn begin_page(&mut self, switch: bool, for_pause: bool) {
+    self.preparing = None;
+    let Some(work) = self.start_page_work() else { return };
     self.preparing = Some(Preparing {
-      work: self.canvas.start_page(page.into_page(), resources, opened.assets()),
+      work,
       switch,
       for_pause,
       again: false,
@@ -2396,6 +2773,19 @@ impl Viewer {
     }
   }
 
+  fn tile_arrived(&mut self, key: PdfTileKey, size: (u32, u32), rgba: &Uint8Array) {
+    if u64::from(rgba.length()) != u64::from(size.0) * u64::from(size.1) * 4 {
+      self.fail_tile(key);
+      return;
+    }
+    // WebGPU takes them from wasm memory without another copy
+    if !self.webgl {
+      return self.set_rendered(key, size, rgba.to_vec());
+    }
+    self.tile_queue.done(&key);
+    self.canvas.set_pdf_tile_rows(key, size, image_rows(size.0, rgba));
+  }
+
   fn fail_tile(&mut self, key: PdfTileKey) {
     self.tile_queue.done(&key);
     self.canvas.pdf_tile_failed(key);
@@ -2491,6 +2881,10 @@ impl Viewer {
   fn apply_delta(&mut self) {
     let Some(opened) = &mut self.opened else { return };
     let delta = opened.editor.take_delta();
+    // a stroke in progress or a drag is not on the page yet
+    if !delta.is_empty() {
+      self.changes += 1;
+    }
     let drag = opened.editor.drag_offset();
     let lift = match drag.is_some() && !self.dragging {
       true => Some(opened.editor.selected_strokes().unwrap_or_default()),
@@ -2534,11 +2928,19 @@ impl Viewer {
     self.show_wet();
   }
 
-  /// The overlay on top of the page: the stroke in progress, lasso, selection frame and the text caret.
+  /// Has the next frame show the overlay as it is by then.
   fn show_wet(&mut self) {
-    if self.opening() {
+    self.wet_due = true;
+    self.switch_taken();
+  }
+
+  /// The overlay on top of the page: the stroke in progress, lasso, selection frame and the text caret. Once per frame:
+  /// each time sends all of it, and a pen has several events per frame.
+  fn send_wet(&mut self) {
+    if !self.wet_due || self.opening() {
       return;
     }
+    self.wet_due = false;
     let Some(opened) = &mut self.opened else { return };
     let mut wet = overlay(&mut opened.editor);
     let caret = opened.editor.text_caret();
@@ -2701,21 +3103,10 @@ impl Viewer {
   /// The next tiles for the worker, as JSON `[{ticket, asset, index, scale, x, y, w, h}]`: the most urgent of those the
   /// last frame was missing, as far as [`may_start`] goes. Call it after each frame and each answer, until it is empty.
   pub fn take_tile_requests(&mut self) -> String {
-    let mut jobs = Vec::new();
-    self.uploads_done();
-    while may_start(self.tickets.rendering(), self.tile_bytes_held())
-      && let Some((_, r)) = self.tile_queue.pop()
-    {
-      jobs.push(TileJob {
-        ticket: self.tickets.issue(r),
-        asset: r.asset.to_string(),
-        index: r.index,
-        scale: r.scale,
-        x: r.region.origin.x,
-        y: r.region.origin.y,
-        w: r.region.size.width,
-        h: r.region.size.height,
-      });
+    let mut jobs = self.tile_jobs();
+    // the canvas on the page first
+    if jobs.is_empty() && self.tickets.rendering().tiles == 0 {
+      jobs = self.on_other(Self::tile_jobs).unwrap_or_default();
     }
     serde_json::to_string(&jobs).unwrap_or_else(|_| "[]".into())
   }
@@ -2731,41 +3122,24 @@ impl Viewer {
   /// `ticket`'s PDF has no bytes (`pdf_bytes` was `None`): the tile waits for them if they are still to be read
   /// (`take_asset_requests`), else it fails as one the worker could not render.
   pub fn tile_without_bytes(&mut self, ticket: u32, asset: &str) {
-    if let Some(key) = self.tickets.take(ticket) {
-      self.tile_without_bytes_of(key, asset);
-    }
+    self.answered(ticket, |v, key| v.tile_without_bytes_of(key, asset));
   }
 
-  /// The worker rendered `ticket`: RGBA8 rows of `width` x `height` pixels. Unknown tickets are ignored.
-  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: &Uint8Array) {
-    let Some(key) = self.tickets.take(ticket) else { return };
-    if u64::from(rgba.length()) != u64::from(width) * u64::from(height) * 4 {
-      self.fail_tile(key);
-      return;
-    }
-    // WebGPU takes them from wasm memory without another copy
-    if !self.webgl {
-      return self.set_rendered(key, (width, height), rgba.to_vec());
-    }
-    self.tile_queue.done(&key);
-    self
-      .canvas
-      .set_pdf_tile_rows(key, (width, height), image_rows(width, rgba));
+  /// The worker rendered `ticket`: RGBA8 rows of `width` x `height` pixels. Unknown tickets are ignored. Whether the
+  /// canvas on screen waited for it.
+  pub fn set_tile(&mut self, ticket: u32, width: u32, height: u32, rgba: &Uint8Array) -> bool {
+    self.answered(ticket, |v, key| v.tile_arrived(key, (width, height), rgba))
   }
 
   /// The worker could not render `ticket`; the tile is not asked for again.
   pub fn tile_failed(&mut self, ticket: u32) {
-    if let Some(key) = self.tickets.take(ticket) {
-      self.fail_tile(key);
-    }
+    self.answered(ticket, Self::fail_tile);
   }
 
   /// `ticket` could not be rendered yet (the worker does not have its PDF open, or it was reset or replaced); the tile
   /// is asked for again in a later frame.
   pub fn tile_unavailable(&mut self, ticket: u32) {
-    if let Some(key) = self.tickets.take(ticket) {
-      self.tile_queue.done(&key);
-    }
+    self.answered(ticket, |v, key| v.tile_queue.done(&key));
   }
 
   /// PDF pages in view whose text lines the highlighter needs, as JSON `[{asset, index}]`: the worker reads them, each
@@ -2817,6 +3191,26 @@ impl Viewer {
 }
 
 impl Viewer {
+  fn tile_jobs(&mut self) -> Vec<TileJob> {
+    let mut jobs = Vec::new();
+    self.uploads_done();
+    while may_start(self.tickets.rendering(), self.tile_bytes_held())
+      && let Some((_, r)) = self.tile_queue.pop()
+    {
+      jobs.push(TileJob {
+        ticket: self.tickets.issue(r),
+        asset: r.asset.to_string(),
+        index: r.index,
+        scale: r.scale,
+        x: r.region.origin.x,
+        y: r.region.origin.y,
+        w: r.region.size.width,
+        h: r.region.size.height,
+      });
+    }
+    jobs
+  }
+
   /// Renders the most urgent tiles the last frame was missing until the time budget is used; returns whether another
   /// frame is needed.
   fn render_pdf_tiles(&mut self) -> bool {

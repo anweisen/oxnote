@@ -20,8 +20,7 @@ struct Out {
 // Ink narrower than this on screen, in pixels, is drawn with one coverage per stroke (`owns`).
 const OWNED_BELOW_PX: f32 = 2.0;
 
-@vertex
-fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, s: Inst) -> Out {
+fn place(vi: u32, ii: u32, s: Inst) -> Out {
   let a = to_px(s.a);
   let b = to_px(s.b);
   let r = px_radius(s.r);
@@ -57,6 +56,11 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, s: Inst)
     o.tag = o.tag | (1u << 30u);
   }
   return o;
+}
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32, s: Inst) -> Out {
+  return place(vi, ii, s);
 }
 
 // Signed distance to a capsule whose radius goes from ra at a to rb at b.
@@ -95,17 +99,22 @@ fn sd_box(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
   return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
 }
 
-@fragment
-fn fs(i: Out) -> @location(0) vec4<f32> {
+fn coverage(i: Out) -> f32 {
   var dist: f32;
   if ((i.tag >> 31u) == 1u) {
     dist = sd_box(i.p, i.a, i.b, i.r.x);
   } else {
     dist = sd_capsule(i.p, i.a, i.b, i.r.x, i.r.y);
   }
-  let coverage = clamp(0.5 - dist, 0.0, 1.0);
-  if (coverage <= 0.0 || !owns(i)) {
+  return clamp(0.5 - dist, 0.0, 1.0);
+}
+
+// Every segment by itself; `fs` in owners.wgsl draws one coverage per stroke.
+@fragment
+fn fs_plain(i: Out) -> @location(0) vec4<f32> {
+  let c = coverage(i);
+  if (c <= 0.0) {
     discard;
   }
-  return vec4<f32>(i.color.rgb, i.color.a * coverage);
+  return vec4<f32>(i.color.rgb, i.color.a * c);
 }

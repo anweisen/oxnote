@@ -23,8 +23,6 @@ pub const DEFAULT_INK_GPU_BUDGET: u64 = 24 * 1024 * 1024;
 /// Tile bytes uploaded per frame, to within a stroke: about 1-2 ms of expanding and copying on an iGPU.
 pub const DEFAULT_INK_UPLOAD_BUDGET: u64 = 4 * 1024 * 1024;
 
-const SHAPE_BYTES: u64 = std::mem::size_of::<Shape>() as u64;
-
 /// A stroke of a tile, with its points packed where that is lossless (always for strokes read from a notebook folder).
 pub struct TileStroke {
   pub key: Option<(BlockId, StrokeId)>,
@@ -156,10 +154,6 @@ pub struct InkTile {
 }
 
 impl InkTile {
-  pub fn gpu_bytes(&self) -> u64 {
-    u64::from(self.shapes) * SHAPE_BYTES
-  }
-
   /// Full-detail instances of its stroke at `range`.
   pub fn stroke_shapes(&self, range: &Range<u32>) -> Option<Vec<Shape>> {
     let i = self

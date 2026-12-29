@@ -285,3 +285,47 @@ when the page is opened again, and
 `text_edits()` counts the user's changes to text and only grows. The page takes it, with its own count of inserted files
 and page list commands, before it asks whether edits may be lost, and asks again if either is another one by the answer:
 a paste that waited for the clipboard or a file can come while the question is there.
+
+## Battery saver: frames from a worker (2026-12-29)
+
+In battery saver iOS gives a page only every second animation frame (30 a second), but a worker still gets all of them.
+While that is so, the page draws into an `OffscreenCanvas` and a worker shows the pictures and gives the beat.
+
+- **Who gets it:** only pages whose frames are halved to 30 a second. 120 to 60 is not worth another canvas. All others
+  draw into the canvas on the page as before: no worker, no `OffscreenCanvas`, only `web/beat.js` is loaded, which
+  looks at the time between frames that are drawn anyway, and at eight empty ones at the start and when the page comes
+  back to the front. Frames that took long, a page being opened and a hidden tab say nothing. If it looks like a
+  halving, `web/beat-switch.js` is loaded and a worker's frames are compared (below 22 ms and the page's at least 1.6
+  times as long: else it is a slow display).
+- **Drawing:** always WebGL2: with WebGPU taking the picture took 44 ms on an iPhone 12 mini (19 frames a second), with
+  WebGL2 2 ms (60). A picture goes to `web/beat-worker.js`, which shows it in a `bitmaprenderer` canvas; at most one is
+  on its way. The page asks for each beat. After the last frame it asks for four more, because input comes in step with
+  the frames and would miss every second one otherwise; then the worker rests. A beat is left out while the GPU is not
+  done with the frame before the last one. Time comes from `performance.now()`: the document's timeline is halved too.
+- **Switching**, there and back, never replaces a canvas that is in use: the new one is made beside it by
+  `Viewer::step_switch` in steps of about 8 ms, between frames and never while a pointer is down (`contacts.js`; one
+  that is only taken for lifted does not count, and its stroke goes on in the new canvas). It has its own queues for
+  tiles and images, which are filled as in ordinary frames. If something changed while the worker took the picture, it
+  is drawn again. Before each step the page waits for a fence without blocking: the first use of a shader and taking a
+  picture block until the GPU has done all it was given, which was most of the longest block before (213 ms at a fourth
+  of the CPU speed, now below 50).
+- **Nothing goes missing in a switch:** `Viewer::switch_ready` lets the new canvas take over only if it has the size of
+  the stage and the view of the last frame, and draws every picture and every place of a PDF page at least as sharp as
+  the old one (`Canvas::shows_all_of`, place by place). If that takes longer than 20 s, the old canvas stays.
+- **One way back:** whatever goes wrong while a canvas is on the page (its context is lost, the worker fails or does not
+  answer for 1.4 s while the page is visible, no picture can be taken, a frame is not done after 4 s), `rescue` in
+  `web/beat-switch.js` makes a new canvas on the page's frames, also under a pen that is down, and tries again until
+  there is one: after 0.25 to 8 s, at once if the user does something, every other time with WebGL2. This one takes over
+  with the page laid out, at the latest after 1 s: what is missing comes with its frames. After that the page stays
+  with its own frames, except after the first lost context.
+- **For tests:** `?beat=worker` and `?beat=direct` force a side, `?beattimes` shows what a switch took. Checks:
+  `web/test/beat.js`, `web/test/faults.js` and `web/test/table.js`, which has every fault happen at every step of a
+  switch (`ONLY=beat`, `ONLY=faults`, `ONLY=table`, 3 to 4 minutes); `BEAT=worker` runs all other browser checks
+  on the worker's side.
+- **Cost without battery saver:** ink on WebGL2 now has the coverage shader of the other platforms, which takes about
+  2 ms more to compile at the start (5 to 10 at a fourth of the CPU speed). The wasm module is therefore fetched and
+  compiled along with the scripts instead of after them, which makes up for it, and saves about 100 ms at 30 ms latency
+  (`index.html`; browsers that cannot compile while loading get it as before). The overlay (stroke in progress,
+  selection, caret) is sent once per frame, no longer with each pen event.
+- **Limits:** timers and scroll bars of the page stay at 30 a second. A large photo is decoded in one go, as in ordinary
+  frames. The cost on an iPad Pro (5.7 megapixels a picture) is not measured.

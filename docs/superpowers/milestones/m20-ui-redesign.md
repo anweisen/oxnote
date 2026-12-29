@@ -117,7 +117,8 @@ when that changes while the app runs. Whoever chose a theme before keeps it. Web
 
 ### M20-11 Smooth canvas in the battery saver of iPhones
 
-Status: in progress (user 2026-12-29).
+Status: built 2026-12-29, last check on a phone open.
 
 Browsers of iOS halve the page's frame rate in battery saver. While they do, a worker gives the beat and shows the
 pictures the page draws. Everywhere else nothing changes. Measured on a phone at 60 frames per second.
+Design, switch rules and tests: `docs/superpowers/specs/2026-12-04-m8-web-design.md`.

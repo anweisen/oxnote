@@ -845,7 +845,10 @@ const cases = {
     await page.waitForTimeout(300);
     // the pen's tip makes a frame for each move
     const still = await cost(async () => {
-      for (let i = 0; i < 20; i++) await page.mouse.move(x + i * 5, y);
+      for (let i = 0; i < 20; i++) {
+        await page.mouse.move(x + i * 5, y);
+        if (i % 5 === 0) await painted(page);
+      }
     });
     assert.ok(still.frame >= 3, JSON.stringify(still));
     assert.deepEqual(Object.keys(still), ["frame"], JSON.stringify(still));
@@ -989,6 +992,8 @@ const cases = {
     const b = await box(page, "#canvas");
     // wider than the view once it is zoomed in
     await drag(page, [b.x + 60, b.y + 40], [b.x + b.width - 40, b.y + 60]);
+    // the first view of a page that is drawn is no movement
+    await painted(page);
     await page.keyboard.down("Control");
     await page.mouse.wheel(0, -500);
     await page.keyboard.up("Control");

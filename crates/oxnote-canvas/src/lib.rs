@@ -57,13 +57,13 @@ pub use tip_pace::TipPace;
 pub use view::{PX_PER_PT, View, start_origin};
 
 use crate::fonts::Fonts;
-pub use render::{DEFAULT_IMAGE_GPU_BUDGET, FrameStats, ShapeStats};
+pub use render::{BuildPhase, DEFAULT_IMAGE_GPU_BUDGET, FrameStats, ShapeStats};
 
 use crate::ink_tiles::INK_TILE_THRESHOLD_SHAPES;
 use crate::layout::{Layout, Sources};
 use crate::pdf::{Arrived, MAX_WAITING_BYTES, UploadLimits};
 use crate::places::InkAt;
-use crate::render::{ImageMark, Renderer, log_error};
+use crate::render::{ImageMark, Renderer, RendererBuilder, log_error};
 use crate::scene::{ImageInfo, Scene, StrokeLevels, StrokeShapes};
 use crate::schedule::{Motion, Speed};
 use crate::shape::Shape;
@@ -262,6 +262,52 @@ struct Readback {
   row: u32,
 }
 
+/// Builds a [`Canvas`] in short steps (one pipeline or 1x1 hidden warm-up draw per step) so a replacement GPU side can
+/// be prepared beside an active canvas without blocking the main thread.
+pub struct CanvasBuilder {
+  renderer: RendererBuilder,
+  fonts: Fonts,
+  prep: Prep,
+}
+
+impl CanvasBuilder {
+  /// Starts building a [`Canvas`]. Pass `fonts_from: Some(&existing)` to fork its already-parsed font database instead
+  /// of re-parsing the bundled TTFs.
+  pub fn new(
+    device: &wgpu::Device,
+    format: wgpu::TextureFormat,
+    options: CanvasOptions,
+    fonts_from: Option<&Canvas>,
+  ) -> Self {
+    let fonts = match fonts_from {
+      Some(c) => c.fonts.fork(),
+      None => Fonts::new(options.system_fonts),
+    };
+    Self {
+      renderer: RendererBuilder::new(device, format),
+      fonts,
+      prep: Prep {
+        max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
+        srgb: format.has_srgb_suffix(),
+        header_date: options.header_date,
+        ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
+        prefer_pdf_tiles: options.prefer_pdf_tiles,
+        async_images: options.async_images,
+      },
+    }
+  }
+
+  /// Advances the build by one pipeline compilation or one 1x1 hidden warm-up draw.
+  pub fn step(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, warm_up: bool) -> BuildPhase {
+    self.renderer.step(device, queue, &mut self.fonts, warm_up)
+  }
+
+  /// Completes any remaining pipeline steps (without warm-up draws) and returns the built [`Canvas`].
+  pub fn finish(self, device: &wgpu::Device, queue: &wgpu::Queue) -> Canvas {
+    Canvas::from_parts(self.renderer.finish(device, queue), self.fonts, self.prep)
+  }
+}
+
 impl Canvas {
   pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
     Self::with_options(device, queue, format, CanvasOptions::default())
@@ -273,17 +319,14 @@ impl Canvas {
     format: wgpu::TextureFormat,
     options: CanvasOptions,
   ) -> Self {
+    CanvasBuilder::new(device, format, options, None).finish(device, queue)
+  }
+
+  fn from_parts(renderer: Renderer, fonts: Fonts, prep: Prep) -> Self {
     Self {
-      renderer: Renderer::new(device, queue, format),
-      fonts: Fonts::new(options.system_fonts),
-      prep: Prep {
-        max_side: MAX_TEXTURE_SIDE.min(device.limits().max_texture_dimension_2d),
-        srgb: format.has_srgb_suffix(),
-        header_date: options.header_date,
-        ink_tile_threshold: INK_TILE_THRESHOLD_SHAPES,
-        prefer_pdf_tiles: options.prefer_pdf_tiles,
-        async_images: options.async_images,
-      },
+      renderer,
+      fonts,
+      prep,
       scene: None,
       added: Vec::new(),
       added_uploads: 0,
@@ -815,6 +858,36 @@ impl Canvas {
       || self.renderer.ink_missing()
       || self.renderer.partly_drawn()
       || self.zoom_held
+  }
+
+  /// Whether its last frame drew the view that the last one of `other` did, with every picture and PDF page of it, each
+  /// at least as sharp as there, or as sharp as the view can show.
+  pub fn shows_all_of(&self, other: &Canvas) -> bool {
+    let (Some(before), Some(was)) = (&other.plan, &other.scene) else {
+      return true;
+    };
+    let (Some(now), Some(is)) = (&self.plan, &self.scene) else {
+      return false;
+    };
+    if before.view != now.view {
+      return false;
+    }
+    let k = now.view.px_per_pt();
+    let seen = |q: &scene::ImageQuad| render::intersects(q.rect, now.visible);
+    let images = was.images.iter().zip(&before.images).filter(|(q, _)| seen(q));
+    let drawn = |hash, side| {
+      let mut same = is
+        .images
+        .iter()
+        .zip(&now.images)
+        .filter(|(q, _)| q.hash == hash && seen(q));
+      same.all(|(_, key)| key.is_some_and(|key| key.max_side >= side))
+    };
+    let side = |q: &scene::ImageQuad| tier_side_for(q.rect.size.width.max(q.rect.size.height) * k, q.max_side);
+    images
+      .filter_map(|(q, key)| key.map(|key| (key.hash, key.max_side.min(side(q)))))
+      .all(|(hash, side)| drawn(hash, side))
+      && pdf::as_sharp((&is.pdf, &now.pdf), (&was.pdf, &before.pdf), now.visible, k)
   }
 
   /// Whether the GPU still lacks ink of the page that no frame needed so far.

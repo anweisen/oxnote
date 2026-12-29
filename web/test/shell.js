@@ -24,7 +24,14 @@ const focused = (page) => page.evaluate(() => {
   return { id: el.id, text: el.closest("#tree") && el.textContent, top: el.getBoundingClientRect().top };
 });
 // a frame, so that what observers and scroll events do is done
-const painted = (page) => page.evaluate(() => new Promise((go) => requestAnimationFrame(() => setTimeout(go))));
+// a worker's beats do not wait for the page's frames, nor these for the canvas
+const painted = (page) => page.evaluate(async () => {
+  const { presenter, framePending } = window.oxnote;
+  const { frames } = presenter.stats();
+  do await new Promise(requestAnimationFrame);
+  while (presenter.far() && framePending() && presenter.stats().frames === frames);
+  await new Promise((go) => setTimeout(go));
+});
 const treeTexts = (page) => page.$$eval("#tree .entry", (els) => els.map((el) => el.textContent));
 const ops = (page) => page.evaluate(() => window.oxnote.viewer().op_count());
 

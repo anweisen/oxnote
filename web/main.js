@@ -1,7 +1,8 @@
 // The web viewer's page: file picking, the tree, input on the canvas. Rendering and notebooks live in the wasm
 // module (crates/oxnote-web), built into ./pkg by scripts/build-web.sh.
-import init, { Viewer, build_info } from "./pkg/oxnote_web.js";
+import init, { Gpu, Viewer, build_info } from "./pkg/oxnote_web.js";
 
+import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { ask, modalOpen } from "./modal.js";
 import { holdNotices, notice, noticed, solved } from "./notices.js";
@@ -11,7 +12,7 @@ import { newPage, newSubpage, panelOpened, preview, rowsChanged, shell, showEdit
 import { currentItem, itemOf, markPage, newName, outline, reveal, settleName } from "./tree.js";
 
 const $ = (id) => document.getElementById(id);
-const canvas = $("canvas");
+let canvas = $("canvas");
 
 // says what happened to screen readers. `kind`: "result" and "problem" are also shown as a notice (`shown`: in other
 // words; `about`, `again`, `action`: see `notice`), "busy" on the page until the next word, "quiet" not at all
@@ -62,13 +63,44 @@ let assetQueue = [];
 let assetReads = 0;
 let assetReadsPeak = 0;
 
-function size() {
-  const dpr = window.devicePixelRatio || 1;
-  const r = canvas.getBoundingClientRect();
-  canvas.width = Math.max(1, Math.round(r.width * dpr));
-  canvas.height = Math.max(1, Math.round(r.height * dpr));
-  return dpr;
+function onContextLost() {
+  contextLost = true;
+  showCursor();
 }
+
+// ?webgl forces WebGL2 (a broken WebGPU, tests)
+const webgl = new URLSearchParams(location.search).has("webgl");
+
+// what the canvas needs to move over to a worker's animation frames and back
+const presenter = createPresenter({
+  Gpu,
+  webgl,
+  stage: $("stage"),
+  canvas: () => canvas,
+  viewer: () => viewer,
+  frame: onFrame,
+  due: () => due,
+  // a contact taken for lifted (SILENT) is none: its stroke goes on in whichever canvas is there by then
+  busy: () => pointersDown.size > 0 || bars.dragging(),
+  // the new canvas may lack files and PDF pages
+  asks: () => {
+    if (worker) sendTiles();
+    fetchAssets();
+  },
+  contextLost: onContextLost,
+  redraw,
+  resized,
+  // `now`: before the browser paints; a worker shows its picture already
+  swapped: (next, now, fits) => {
+    canvas = next;
+    forgetRect();
+    contextLost = false;
+    pending = false;
+    if (!fits) resized();
+    else if (now) draw(0);
+    else redraw();
+  },
+});
 
 // lays the open page out in short tasks: input and frames come in between, and wait no longer than one of them
 const PREPARE_MS = 8;
@@ -128,6 +160,7 @@ let stepping = false;
 const arrivals = [];
 steps.port1.onmessage = () => {
   stepping = false;
+  const start = performance.now();
   const ms = strokesMs();
   if (ms) {
     afterFrame = false;
@@ -135,6 +168,7 @@ steps.port1.onmessage = () => {
   } else if (viewer.preparing()) {
     if (viewer.prepare_some(pending ? PREPARE_BESIDE_FRAMES_MS : PREPARE_MS)) redraw();
   } else if (placesNow() && viewer.places_some(PREPARE_MS)) redraw();
+  presenter.worked(performance.now() - start);
   if (!viewer.opening()) for (const go of arrivals.splice(0)) go();
   prepareMore();
 };
@@ -177,14 +211,24 @@ function redraw() {
   nextFrame();
 }
 
+// the stage has another size
+function resized() {
+  forgetRect();
+  viewer.resize(...presenter.size());
+  // a new size clears the canvas: drawn here, before the browser paints, or it shows blank until the next frame
+  draw(0);
+}
+
+function onFrame() {
+  pending = false;
+  if (due) draw(performance.now() - asked);
+  else sendInk();
+}
+
 function nextFrame() {
   if (pending) return;
   pending = true;
-  requestAnimationFrame(() => {
-    pending = false;
-    if (due) draw(performance.now() - asked);
-    else sendInk();
-  });
+  presenter.schedule(onFrame);
 }
 
 // ink outside of the view goes to the GPU bit by bit; nothing on screen changes, so nothing is drawn for it
@@ -238,14 +282,17 @@ function draw(waited = 0) {
   let more;
   due = false;
   clearTimeout(restTimer);
+  const start = performance.now();
   try {
-    more = viewer.frame(document.timeline.currentTime ?? performance.now(), waited);
+    more = viewer.frame((presenter.far() ? null : document.timeline.currentTime) ?? start, waited);
+    presenter.present();
   } catch (e) {
     // the page stops drawing: the cursor must not stay hidden
     contextLost = true;
     showCursor();
     throw e;
   }
+  presenter.drawn(start, waited);
   showCursor();
   if (viewer.take_commands_ran()) afterEdit(false);
   if (!inking && selected >= 0) bars.follow();
@@ -346,18 +393,21 @@ function sendTiles() {
 function tileDone({ data }) {
   if (data.fatal) return workerTrapped(data.asset);
   if (data.lines !== undefined) return linesDone(data);
+  const start = performance.now();
   const asset = workerTickets.get(data.ticket);
   workerTickets.delete(data.ticket);
+  let shown = true;
   if (data.rgba) {
     workerTiles++;
-    viewer.set_tile(data.ticket, data.width, data.height, data.rgba);
+    shown = viewer.set_tile(data.ticket, data.width, data.height, data.rgba);
   } else if (data.error === "not open") {
     workerAssets.delete(asset);
     viewer.tile_unavailable(data.ticket);
   } else viewer.tile_failed(data.ticket);
   // the next one at once, not after the next frame
   sendTiles();
-  redraw();
+  if (shown) redraw();
+  presenter.worked(performance.now() - start);
 }
 
 // the worker did not load or died: tiles render inline from now on, the ones it had are asked for again
@@ -2012,10 +2062,8 @@ function input() {
     if (viewer.hover(e.pointerType === "pen" && e.buttons & 32 ? "eraser" : e.pointerType, x, y)) redraw();
     showCursor();
   };
-  canvas.addEventListener("webglcontextlost", () => {
-    contextLost = true;
-    showCursor();
-  });
+  // no name for the first canvas here: this scope lives as long as the page and would keep its context
+  canvas.addEventListener("webglcontextlost", (e) => canvas === e.target && onContextLost());
   window.addEventListener("focus", () => (focused = true));
   window.addEventListener("blur", () => {
     focused = false;
@@ -2260,30 +2308,24 @@ function input() {
   // still be replaced
   window.addEventListener("beforeunload", (e) => (running || savingFor || (viewer && unsaved())) && e.preventDefault());
   window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
-  new ResizeObserver(() => {
-    forgetRect();
-    if (!viewer) return;
-    const dpr = size();
-    viewer.resize(canvas.width, canvas.height, dpr);
-    // a new size clears the canvas: drawn here, before the browser paints, or it shows blank until the next frame
-    draw(0);
-  }).observe(stage);
+  new ResizeObserver(() => viewer && resized()).observe(stage);
 }
 
 async function main() {
-  const wasm = await init({ module_or_path: fetch(new URL("./pkg/oxnote_web_bg.wasm", import.meta.url), { cache: "no-cache" }) });
+  const early = presenter.early();
+  const wasm = await init({ module_or_path: window.wasmModule });
   $("build").textContent = `oxnote ${build_info()}`;
-  size();
+  [canvas.width, canvas.height] = presenter.size();
   try {
-    // ?webgl forces WebGL2 (a broken WebGPU, tests)
-    viewer = await Viewer.create(canvas, new URLSearchParams(location.search).has("webgl"));
+    viewer = await Viewer.create(canvas, webgl);
   } catch (e) {
     status(`no WebGPU or WebGL2: ${e}`);
     $("hint").textContent = "This browser cannot draw notebooks: it has neither WebGPU nor WebGL2.";
     $("hint").hidden = false;
     return;
   }
-  viewer.resize(canvas.width, canvas.height, window.devicePixelRatio || 1);
+  viewer.resize(...presenter.size());
+  presenter.ready(early);
   // wheel glide, fling and animated zoom follow the system setting, also when it changes
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   viewer.set_reduced_motion(motion.matches);
@@ -2299,6 +2341,7 @@ async function main() {
     viewer: () => viewer,
     setTool,
     pdfMode: () => (worker ? "worker" : "inline"),
+    presenter,
     pdfLinesBytes: () => viewer.pdf_lines_bytes(),
     tilesInFlight: () => workerTickets.size,
     framePending: () => pending,
@@ -2308,7 +2351,8 @@ async function main() {
     // no frame asked for, no page being laid out or waiting for a pause, no strokes being made ready, no typed text to be
     // written, no tile or asset under way
     quiet: () =>
-      !(pending || stepping || tickTimer || viewer.preparing() || viewer.hits_waiting() || viewer.places_waiting()) &&
+      !(pending || stepping || tickTimer || presenter.busy() || viewer.preparing() || viewer.hits_waiting() ||
+        viewer.places_waiting()) &&
       workerTickets.size + assetReads + assetQueue.length === 0,
     tilesFromWorker: () => workerTiles,
     workerRestarts: () => workerRestarts,

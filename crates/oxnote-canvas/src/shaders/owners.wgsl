@@ -1,15 +1,6 @@
 // Per-stroke coverage for thin and translucent ink: a pixel is drawn only by the stroke's segment nearest to it, so
-// segments that overlap at a joint do not blend twice. Appended to shapes.wgsl where storage buffers are available.
-
-struct Stored {
-  a: vec2<f32>,
-  b: vec2<f32>,
-  r: vec2<f32>,
-  kind: u32,
-  group: u32,
-  color: vec4<f32>,
-};
-@group(1) @binding(0) var<storage, read> stored: array<Stored>;
+// segments that overlap at a joint do not blend twice. Appended to shapes.wgsl with owners_buffer.wgsl or
+// owners_tex.wgsl, which read instance `j` (`seg`, `links`).
 
 // Most neighbouring segments of the same stroke a pixel is checked against, each way.
 const NEIGHBOURS: u32 = 8u;
@@ -19,12 +10,6 @@ struct Seg {
   b: vec2<f32>,
   r: vec2<f32>,
 };
-
-// Segment `j` in pixels, with the hairline widening of `vs`.
-fn seg(j: u32) -> Seg {
-  let s = stored[j];
-  return Seg(to_px(s.a), to_px(s.b), px_radius(s.r));
-}
 
 // Distance to the segment minus its radius there: ranks segments like `sd_capsule` (exactly for an even radius) at a
 // fraction of the cost.
@@ -43,7 +28,7 @@ fn owns(i: Out) -> bool {
     return true;
   }
   let index = i.tag & 0x3fffffffu;
-  let links = stored[index].kind >> 8u;
+  let links = links_of(index);
   let back = min(links & 255u, NEIGHBOURS);
   let ahead = min((links >> 8u) & 255u, NEIGHBOURS);
   // the same arithmetic and the exact pixel centre (not the interpolated `p`) for every segment, so two segments
@@ -75,4 +60,13 @@ fn owns(i: Out) -> bool {
     gap += distance(s.a, s.b);
   }
   return true;
+}
+
+@fragment
+fn fs(i: Out) -> @location(0) vec4<f32> {
+  let c = coverage(i);
+  if (c <= 0.0 || !owns(i)) {
+    discard;
+  }
+  return vec4<f32>(i.color.rgb, i.color.a * c);
 }

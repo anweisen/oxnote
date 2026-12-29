@@ -209,8 +209,15 @@
 </dialog>
 <script type="module">
   // the scripts and the wasm module only work together: a browser cache must not mix versions after an update
-  const scripts = ["main.js", "shell.js", "icons.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
-    "settings.js", "tree.js", "pdf-worker.js", "pkg/oxnote_web.js"];
+  const scripts = ["main.js", "contacts.js", "shell.js", "icons.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
+    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "pkg/oxnote_web.js"];
+  // most of what the page waits for: under way while the scripts load. main.js says what went wrong with it
+  const load = () => fetch("pkg/oxnote_web_bg.wasm", { cache: "no-cache" });
+  const { compileStreaming } = WebAssembly;
+  // not from a server that does not know the type of the file
+  const whole = async () => (await load()).arrayBuffer();
+  window.wasmModule = compileStreaming ? compileStreaming(load()).catch(whole) : whole();
+  window.wasmModule.catch(() => {});
   const [css, page] = await Promise.allSettled(
     ["shell.css", ...scripts].map((s) =>
       fetch(s, { cache: "no-cache" }).then((r) => (r.ok ? r.text() : Promise.reject(r.status))),
