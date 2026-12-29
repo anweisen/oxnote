@@ -523,8 +523,42 @@ What the code does:
 Expected: one rule for all platforms in `oxnote-editor`: what the buttons mean, while hovering, at the touch and while
 drawing. The hosts only pass on what the system reports (tip, side button, eraser, and on Windows the pen's own report).
 The web then erases with pens whose side button the browser reports, also when it changes while drawing. Where the
-browser reports nothing, another way to the eraser is decided with the user.
+browser reports nothing, the ways to the eraser are the toolbar, the keys of M18-14 and holding the button before the pen
+comes near.
 A pen's side button must then not open the menu of the right mouse button as well (`web/menu.js`, `button === 2`).
 
 Verify: one table of button sequences, run against the shared rule and through the input of the desktop and of the web;
 the real pen in the browser, first with a page that lists the raw events.
+
+### M18-14 Keys for the tools, held for a moment or pressed to stay
+
+Status: open, letters decided (user, 2026-12-29).
+
+Request: shortcuts for the pens, the eraser and the other tools as in GIMP or Photoshop. A key that is held gives its tool
+only for that time, then the tool from before comes back.
+
+Expected:
+
+- One key per tool, without Ctrl: P pen, N pencil, H highlighter, E eraser, L lasso, T text. Space stays the hand while
+  held.
+- The tool changes at once when the key goes down, nothing waits to see whether it is a tap or a hold.
+- On release: a short tap keeps the new tool. If the tool was used while the key was down, or the key was held longer than
+  a tap, the tool from before comes back with its pen settings.
+- A stroke in progress is finished with the tool it began with, for the press and for the release.
+- If the window loses the focus while a key is held, the tool from before comes back. Key repeat does nothing.
+- While text is typed (text box, search, names, dialogs) letters are letters.
+- The rule is one state machine in `oxnote-editor` (M11-8), the hosts pass on key down, key up and lost focus.
+
+Where the keys are shown (proposed, look decided in the design revision of M20):
+
+- Tooltips of our own instead of the browser's `title`: name of the control and its key as a key cap, on every button of
+  the toolbar and title bar. Not for touch. The accessible name and `aria-keyshortcuts` stay on the control.
+- The Shortcuts page of the settings, found by its search, lists all of them. Menu rows show the key at the right.
+- One table in shared code (action, keys, text) feeds the key handling, tooltips, menus and settings of every host.
+
+Later, on hold (user, 2026-12-29): the digits change a setting of the selected tool, such as its colour. Keys the user can
+change.
+
+Verify: one table of key and pen sequences against the shared rule and through both hosts; tap, hold and use, hold without
+use, release during a stroke, two keys at once, lost focus, typing in every text field. Pen input and drawing are not
+slower.
