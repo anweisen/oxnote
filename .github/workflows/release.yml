@@ -3,6 +3,7 @@ name: Release
 # Manual only. Builds release binaries for Windows and Linux plus the web bundle at the dispatched commit, writes
 # SHA256SUMS over the zips and attests them. With `publish: true` it creates the GitHub release `tag` from exactly
 # those zips (never rebuilds), and only after every job of ci.yml has passed on the same commit in this run.
+# Built without a cache: nothing from another run gets into what ships, and the few runs do not push out the caches of CI.
 on:
   workflow_dispatch:
     inputs:
@@ -46,9 +47,6 @@ jobs:
       # build.rs reads the commit from .git, so the checkout keeps it
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-windows
       - run: cargo build --release --locked -p oxnote-cli -p oxnote-desktop
       - name: check the build commit
         run: |
@@ -82,9 +80,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-linux
       - name: install GPUI build dependencies
         run: >-
           sudo apt-get update && sudo apt-get install -y
@@ -125,9 +120,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: release-web
       - name: wasm-bindgen-cli matching Cargo.lock
         run: |
           v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
