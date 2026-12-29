@@ -10,6 +10,7 @@ use oxnote_core::{
   SectionId,
 };
 use oxnote_editor::{Editor, EditorError, PdfInsert, PdfInserted, TreeEdit, UndoBatch};
+use oxnote_i18n::{Lang, format, msg};
 use oxnote_import_one::MemoryFiles;
 use oxnote_store::{
   FileStat, Installation, MemoryInstallation, MemoryStorage, Storage, Store, SyncStatus, Unreadable, asset_path,
@@ -17,6 +18,8 @@ use oxnote_store::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::said::{Reason, Why, said};
 
 /// Bytes of assets read on demand that stay in memory; the least recently read beyond it are dropped (and read again
 /// when needed).
@@ -29,7 +32,7 @@ pub const DEFAULT_WEB_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct PageStorage {
   files: MemoryStorage,
-  unreadable: BTreeMap<String, String>,
+  unreadable: BTreeMap<String, Reason>,
   /// Assets listed with their size, read on demand.
   asset_sizes: HashMap<String, u64>,
   /// Assets read on demand that are in `files`, least recently read first.
@@ -58,7 +61,7 @@ impl Default for PageStorage {
 #[derive(Debug, Default)]
 struct FileSide {
   bytes: Option<Vec<u8>>,
-  error: Option<String>,
+  error: Option<Reason>,
 }
 
 impl PageStorage {
@@ -68,7 +71,7 @@ impl PageStorage {
   }
 
   /// Files the browser could not read and why, by path.
-  pub fn unreadable(&self) -> &BTreeMap<String, String> {
+  pub fn unreadable(&self) -> &BTreeMap<String, Reason> {
     &self.unreadable
   }
 
@@ -143,10 +146,10 @@ impl PageStorage {
   }
 
   /// The browser could not read `path`: it fails from now on.
-  pub fn mark_unreadable(&mut self, path: &str, error: &str) {
+  pub fn mark_unreadable(&mut self, path: &str, reason: impl Into<Reason>) {
     self.drop_clean(path);
     self.files.delete(path);
-    self.unreadable.insert(path.to_string(), error.to_string());
+    self.unreadable.insert(path.to_string(), reason.into());
   }
 
   /// Exchanges the log file `path` with `side`: a second time puts back what was there.
@@ -180,7 +183,7 @@ impl PageStorage {
 
   fn check(&self, path: &str) -> io::Result<()> {
     match self.unreadable.get(path) {
-      Some(error) => Err(io::Error::other(error.clone())),
+      Some(reason) => Err(io::Error::other(reason.to_string())),
       None => Ok(()),
     }
   }
@@ -391,9 +394,9 @@ impl Opened {
   }
 
   /// Asset `path` (as picked) could not be read: it is missing from now on and listed in the sync status.
-  pub fn asset_unavailable(&mut self, path: &str, error: &str) {
+  pub fn asset_unavailable(&mut self, path: &str, reason: impl Into<Reason>) {
     if let (Some(rel), Some(store)) = (path.strip_prefix(&self.root), self.editor.store_mut()) {
-      store.storage_mut().mark_unreadable(rel, error);
+      store.storage_mut().mark_unreadable(rel, reason);
     }
   }
 
@@ -501,7 +504,7 @@ impl Opened {
 
   /// The folder or this device's log in it cannot be read now, for `reason`: edits pause, and what is not saved stays
   /// as it is, until a [`Opened::follow`] can.
-  pub fn pause(&mut self, reason: &str) {
+  pub fn pause(&mut self, reason: impl Into<Reason>) {
     let Some(store) = self.editor.store_mut().filter(|s| !s.is_read_only()) else {
       return;
     };
@@ -509,7 +512,7 @@ impl Opened {
     let storage = store.storage_mut();
     let path = storage.files().keys().rfind(|p| p.starts_with(&own)).cloned();
     let path = path.unwrap_or_else(|| format!("{own}/00000000.jsonl"));
-    storage.unreadable.insert(path, reason.to_string());
+    storage.unreadable.insert(path, reason.into());
     // the store finds it unreadable; an open text box keeps what it has
     let _ = self.editor.refresh();
   }
@@ -520,7 +523,7 @@ impl Opened {
   /// changes and edits pause.
   ///
   /// `stored`: what the browser remembers now (`None`: it cannot). Returns what it has to remember, if that changed.
-  pub fn follow(&mut self, news: FolderNews, stored: Option<&str>) -> Result<Option<String>, String> {
+  pub fn follow(&mut self, news: FolderNews, stored: Option<&str>) -> Result<Option<String>, Why> {
     let root = self.root.clone();
     let Some(store) = self.editor.store_mut() else {
       return Ok(None);
@@ -589,7 +592,7 @@ impl Opened {
     }
     sides.extend(gone.into_iter().map(|p| (p, FileSide::default())));
     let away = unreadable.into_iter().map(|(p, e)| {
-      let error = Some(e);
+      let error = Some(Reason::Other(e));
       (p, FileSide { bytes: None, error })
     });
     sides.extend(away);
@@ -643,10 +646,11 @@ impl Opened {
           .iter()
           .filter(|(p, _)| p.starts_with(&own))
           .find_map(|(_, s)| s.error.clone());
-        let stub = stub.then(|| "not downloaded yet (cloud placeholder)".to_string());
-        self.pause(&why.or(stub).unwrap_or_else(|| e.to_string()));
+        let stub = stub.then_some(Reason::NotDownloaded);
+        let why = why.or(stub);
+        self.pause(why.unwrap_or_else(|| Reason::Said(said(|lang| format::editor_error(lang, &e)))));
       }
-      return Err(e.to_string());
+      return Err(e.into());
     }
     if read_only {
       self.before = log_sizes(&self.baseline);
@@ -664,6 +668,11 @@ impl Opened {
     Ok(new.then(|| self.installation.to_json()))
   }
 
+  /// Why files of the folder cannot be read, by path, as far as the page said.
+  pub fn unreadable(&self) -> Option<&BTreeMap<String, Reason>> {
+    Some(self.editor.store()?.storage().unreadable())
+  }
+
   /// What is missing, unreadable or merged in a notebook folder; `None` for OneNote files, which have no folder to
   /// sync. Files the browser could not read are listed even where the store never looks.
   pub fn sync_status(&self) -> Option<SyncStatus> {
@@ -675,7 +684,7 @@ impl Opened {
       if !listed {
         status.unreadable.push(Unreadable {
           path: path.clone(),
-          error: error.clone(),
+          error: error.to_string(),
         });
       }
     }
@@ -705,17 +714,17 @@ impl Opened {
   }
 
   /// One undo at `now`, or why not: while edits are paused only what waits can be taken back.
-  pub fn undo(&mut self, now: i64) -> Result<UndoBatch, String> {
+  pub fn undo(&mut self, now: i64) -> Result<UndoBatch, Why> {
     match self.edit_refusal() {
-      Some(why) if !self.editor.undoes_waiting() => Err(why),
-      _ => self.step(now, |e| e.undo_many(1)).map_err(|e| e.to_string()),
+      Some(why) if !self.editor.undoes_waiting() => Err(why.into()),
+      _ => self.step(now, |e| e.undo_many(1)).map_err(Why::from),
     }
   }
 
   /// Why an edit may not start: another tab writes the notebook, the folder got another format or notebook, or this
   /// device's own log cannot be read, so it could not be saved. `None` when edits may start (OneNote files are refused by the editor itself).
-  pub fn edit_refusal(&self) -> Option<String> {
-    Some(self.editor.store()?.pause_reason()?.to_string())
+  pub fn edit_refusal(&self) -> Option<oxnote_store::StoreError> {
+    self.editor.store()?.pause_reason()
   }
 
   /// Whether pages, sections and groups can be changed now: not in OneNote files, while another tab writes the notebook
@@ -741,31 +750,31 @@ impl Opened {
   /// Runs a [`TreeCommand`] given as JSON, `now` being the wall clock in ms. Returns the entry it created or changed.
   pub fn tree_edit(&mut self, command: &str, now: i64) -> Result<Uuid, TreeRefusal> {
     if let Some(why) = self.edit_refusal() {
-      return Err(why.into());
+      return Err(Why::from(why).into());
     }
-    let command: TreeCommand = serde_json::from_str(command).map_err(|e| e.to_string())?;
+    let command: TreeCommand = serde_json::from_str(command).map_err(diagnostic)?;
     let ed = &mut self.editor;
     if let TreeCommand::Delete {
       id,
       expect: Some(expect),
     } = &command
     {
-      let revision = u64::from_str_radix(expect, 16).map_err(|e| e.to_string())?;
+      let revision = u64::from_str_radix(expect, 16).map_err(diagnostic)?;
       return Ok(ed.tick(now).and_then(|()| ed.delete_unchanged(*id, revision))?);
     }
-    let edit = command.edit()?;
+    let edit = command.edit().map_err(diagnostic)?;
     Ok(ed.tick(now).and_then(|()| ed.tree_edit(edit))?)
   }
 
   /// What deleting the entry `id` takes away, as JSON `{pages, strokes, sections, revision}`, what was typed or drawn
   /// until now included. `revision` is for the delete ([`TreeCommand::Delete`]).
-  pub fn tree_facts(&mut self, id: &str, now: i64) -> Result<String, String> {
-    let id = Uuid::parse_str(id).map_err(|e| e.to_string())?;
+  pub fn tree_facts(&mut self, id: &str, now: i64) -> Result<String, Why> {
+    let id = Uuid::parse_str(id).map_err(diagnostic)?;
     let ed = &mut self.editor;
     if ed.store().is_some_and(|s| !s.is_read_only() && s.writable()) {
-      ed.tick(now).and_then(|()| ed.settle()).map_err(|e| e.to_string())?;
+      ed.tick(now).and_then(|()| ed.settle())?;
     }
-    let facts = ed.tree_facts(id).map_err(|e| e.to_string())?;
+    let facts = ed.tree_facts(id)?;
     let json = serde_json::json!({
       "pages": facts.pages,
       "strokes": facts.strokes,
@@ -783,10 +792,10 @@ impl Opened {
 
   /// Inserts a dropped or picked file on the open page: a PDF (by its `%PDF` header) as stacked pages, anything else
   /// as an image if it decodes as one, at most `max_width` points wide. `at` is the top left in page points.
-  pub fn insert_file(&mut self, name: &str, bytes: &[u8], at: Point, max_width: f32) -> Result<Inserted, String> {
+  pub fn insert_file(&mut self, name: &str, bytes: &[u8], at: Point, max_width: f32) -> Result<Inserted, Why> {
     // the asset would be written before the edit is refused
     if let Some(why) = self.edit_refusal() {
-      return Err(why);
+      return Err(why.into());
     }
     if bytes.starts_with(b"%PDF") {
       let options = PdfInsert {
@@ -797,23 +806,22 @@ impl Opened {
         .editor
         .insert_pdf(bytes, at, options)
         .map(Inserted::Pdf)
-        .map_err(|e| e.to_string());
+        .map_err(Why::from);
     }
-    let pixels = oxnote_canvas::image_size(bytes).ok_or_else(|| format!("{name}: not an image or PDF"))?;
+    let pixels = oxnote_canvas::image_size(bytes).ok_or_else(|| Why::NotImage(name.to_string()))?;
     // decoding more could fail to allocate, which aborts the module with every unsaved edit
     if u64::from(pixels.0) * u64::from(pixels.1) > oxnote_canvas::MAX_IMAGE_PIXELS {
-      return Err(format!(
-        "{name}: image too large ({} x {} pixels, at most {} megapixels)",
-        pixels.0,
-        pixels.1,
-        oxnote_canvas::MAX_IMAGE_PIXELS >> 20
-      ));
+      return Err(Why::TooLarge {
+        name: name.to_string(),
+        width: pixels.0,
+        height: pixels.1,
+      });
     }
     self
       .editor
       .insert_image(bytes, pixels, at, max_width, Some(name))
       .map(Inserted::Image)
-      .map_err(|e| e.to_string())
+      .map_err(Why::from)
   }
 }
 
@@ -854,9 +862,9 @@ pub fn open_files(
   unreadable: Vec<(String, String)>,
   installation: &MemoryInstallation,
   lazy: Vec<(String, u64)>,
-) -> Result<Opened, String> {
+) -> Result<Opened, Why> {
   if files.is_empty() && unreadable.is_empty() && lazy.is_empty() {
-    return Err("no files".into());
+    return Err(Why::Other("no files".into())); // i18n-ok: the page never asks this
   }
   let root = files
     .iter()
@@ -876,7 +884,7 @@ pub fn open_files(
     }
     for (path, error) in unreadable {
       if let Some(rel) = path.strip_prefix(&root) {
-        storage.unreadable.insert(rel.to_string(), error);
+        storage.unreadable.insert(rel.to_string(), error.into());
       }
     }
     let mut baseline: HashMap<String, usize> = storage.files().iter().map(|(p, b)| (p.clone(), b.len())).collect();
@@ -888,7 +896,7 @@ pub fn open_files(
       }
     }
     let stored = installation.to_json();
-    let mut store = Store::open_as(storage, None, installation.clone()).map_err(|e| e.to_string())?;
+    let mut store = Store::open_as(storage, None, installation.clone())?;
     // edits reach the folder only when saved: until then its log ends here
     store.end_session();
     return Ok(Opened {
@@ -904,12 +912,12 @@ pub fn open_files(
   }
   let mut set = MemoryFiles::new();
   for (path, bytes) in files {
-    set.insert(&path, bytes).map_err(|e| e.to_string())?;
+    set.insert(&path, bytes).map_err(Why::Import)?;
   }
-  let import = oxnote_import_one::import_files(&set).map_err(|e| e.to_string())?;
+  let import = oxnote_import_one::import_files(&set).map_err(Why::Import)?;
   let mut warnings: Vec<String> = unreadable
     .iter()
-    .map(|(p, e)| format!("{p}: cannot be read: {e}"))
+    .map(|(path, error)| msg::sync_unreadable(Lang::En, msg::SyncUnreadable { path, error }))
     .collect();
   warnings.extend(import.warnings.iter().map(ToString::to_string));
   Ok(Opened {
@@ -926,25 +934,29 @@ pub fn open_files(
 
 /// Why [`Opened::tree_edit`] did nothing. `code`: for the page to act on, `changed` if what a delete takes away is not
 /// what was asked about any more.
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub struct TreeRefusal {
-  pub message: String,
+  pub why: Why,
   pub code: Option<&'static str>,
 }
 
-impl From<String> for TreeRefusal {
-  fn from(message: String) -> Self {
-    Self { message, code: None }
+impl From<Why> for TreeRefusal {
+  fn from(why: Why) -> Self {
+    Self { why, code: None }
   }
 }
 
 impl From<EditorError> for TreeRefusal {
   fn from(e: EditorError) -> Self {
     Self {
-      message: e.to_string(),
       code: matches!(e, EditorError::Changed).then_some("changed"),
+      why: e.into(),
     }
   }
+}
+
+fn diagnostic(e: impl std::fmt::Display) -> Why {
+  Why::Other(e.to_string())
 }
 
 /// A [`TreeEdit`] as the page sends it.
@@ -1075,7 +1087,7 @@ fn walk(entries: &[IndexEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut V
             id: p.id.0,
             kind: RowKind::Page,
             depth: depth + 1 + p.level as usize,
-            label: p.display_title().to_string(),
+            label: label(&p.title),
             page: Some(pages.len()),
             color: None,
           });
@@ -1086,8 +1098,21 @@ fn walk(entries: &[IndexEntry], depth: usize, rows: &mut Vec<Row>, pages: &mut V
   }
 }
 
+/// The stored title, empty for a page without one: the page list names it in its language.
+fn label(title: &str) -> String {
+  if title.trim().is_empty() {
+    String::new()
+  } else {
+    title.to_string()
+  }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+  fn refusal_of(opened: &Opened) -> Option<String> {
+    opened.edit_refusal().map(|e| e.to_string())
+  }
+
   use super::*;
   use oxnote_core::{BlockContent, Notebook, SectionEntry, Size};
   use oxnote_store::StoreError;
@@ -1427,8 +1452,12 @@ pub(crate) mod tests {
       let why = StoreError::UnsupportedFormat(format + 1).to_string();
       for _ in 0..2 {
         let found = news(&opened, &me.folder, &seen);
-        assert_eq!(opened.follow(found, Some(&me.stored)).unwrap_err(), why, "{clone}");
-        assert_eq!(opened.edit_refusal(), Some(why.clone()));
+        assert_eq!(
+          opened.follow(found, Some(&me.stored)).unwrap_err().to_string(),
+          why,
+          "{clone}"
+        );
+        assert_eq!(refusal_of(&opened), Some(why.clone()));
         assert!(!opened.tree_writable() && opened.sync_status().unwrap().problems() > 0);
         assert!(!opened.changed_files().contains(&HEADER.to_string()));
       }
@@ -1438,7 +1467,7 @@ pub(crate) mod tests {
       if let Some(stored) = opened.follow(found, Some(&me.stored)).unwrap() {
         me.stored = stored;
       }
-      assert_eq!(opened.edit_refusal(), None);
+      assert_eq!(refusal_of(&opened), None);
       me.save(&mut opened, false);
       let (again, _) = me.open();
       let all = before + 2 + usize::from(clone);
@@ -1592,7 +1621,7 @@ pub(crate) mod tests {
     let mut second = open_files(seen.clone().into_iter().collect(), Vec::new(), &theirs, Vec::new()).unwrap();
     let writer = second.writer().unwrap();
     assert!(writer.read_only && writer.device == device);
-    assert_eq!(second.edit_refusal(), Some(StoreError::ReadOnly.to_string()));
+    assert_eq!(refusal_of(&second), Some(StoreError::ReadOnly.to_string()));
     assert!(!second.tree_writable());
     let page = second.editor.index().pages().next().unwrap().id;
     second.editor.open_page(page).unwrap();
@@ -1605,7 +1634,7 @@ pub(crate) mod tests {
     held(&[device, spare]).give(second.installation());
     let found = news(&second, &me.folder, &seen);
     me.stored = second.follow(found, Some(&me.stored)).unwrap().unwrap();
-    assert_eq!(second.edit_refusal(), None);
+    assert_eq!(refusal_of(&second), None);
     assert!(second.tree_writable());
     assert_eq!(second.editor.store().unwrap().device(), device);
     assert_eq!(strokes(&second) - before, 1);
@@ -1646,7 +1675,7 @@ pub(crate) mod tests {
       assert_eq!(done.steps, 1, "left: {left}");
       assert_eq!(text_of(&opened), before);
       // what is stored stays
-      assert_eq!(opened.undo(20_000).err(), opened.edit_refusal());
+      assert_eq!(opened.undo(20_000).err().map(|e| e.to_string()), refusal_of(&opened));
     }
   }
 
@@ -1749,7 +1778,7 @@ pub(crate) mod tests {
         if let Some(new) = opened.follow(found, Some(&me.stored)).unwrap() {
           me.stored = new;
         }
-        assert_eq!(opened.edit_refusal(), None, "{what}: edits go on");
+        assert_eq!(refusal_of(&opened), None, "{what}: edits go on");
         assert_eq!(strokes(&opened) - start, drawn, "{what}: all there again");
         stroke(&mut opened.editor, 100.0);
         me.save(&mut opened, false);
@@ -1922,11 +1951,11 @@ pub(crate) mod tests {
       ..FolderNews::default()
     };
     assert_eq!(
-      opened.follow(found, None),
+      opened.follow(found, None).map_err(|e| e.to_string()),
       Err(StoreError::OwnLogUnreadable.to_string())
     );
     assert_eq!(opened.changed_files(), changed);
-    assert_eq!(opened.edit_refusal(), Some(StoreError::OwnLogUnreadable.to_string()));
+    assert_eq!(refusal_of(&opened), Some(StoreError::OwnLogUnreadable.to_string()));
   }
 
   #[test]
@@ -2000,7 +2029,7 @@ pub(crate) mod tests {
 
   fn command(opened: &mut Opened, command: serde_json::Value) -> Result<String, String> {
     let done = opened.tree_edit(&command.to_string(), 5_000);
-    done.map(|id| id.to_string()).map_err(|e| e.message)
+    done.map(|id| id.to_string()).map_err(|e| e.why.to_string())
   }
 
   fn rows(opened: &Opened) -> Vec<serde_json::Value> {
@@ -2033,8 +2062,8 @@ pub(crate) mod tests {
         row(&group, "group", 0, "G", None),
         row(&section, "section", 1, "S", None),
         row(&page, "page", 2, "Title", Some(0)),
-        row(&sub, "page", 3, "Untitled", Some(1)),
-        row(&next, "page", 3, "Untitled", Some(2)),
+        row(&sub, "page", 3, "", Some(1)),
+        row(&next, "page", 3, "", Some(2)),
         row(&second, "section", 1, "T", None),
       ]
     );
@@ -2125,7 +2154,7 @@ pub(crate) mod tests {
     };
     let newer_format = Some(StoreError::UnsupportedFormat(99).to_string());
     opened.follow(found(newer, true), None).unwrap_err();
-    assert_eq!(opened.edit_refusal(), newer_format);
+    assert_eq!(refusal_of(&opened), newer_format);
     let changed = opened.changed_files();
     assert!(
       command(
@@ -2137,9 +2166,9 @@ pub(crate) mod tests {
     assert_eq!(opened.changed_files(), changed);
     // the log is back: the header that was refused still counts
     let _ = opened.follow(FolderNews::default(), None);
-    assert_eq!(opened.edit_refusal(), newer_format);
+    assert_eq!(refusal_of(&opened), newer_format);
     opened.follow(found(right, false), None).unwrap();
-    assert_eq!(opened.edit_refusal(), None);
+    assert_eq!(refusal_of(&opened), None);
   }
 
   #[test]
@@ -2351,7 +2380,7 @@ pub(crate) mod tests {
     let err = opened
       .insert_file("notes.txt", b"hello", Point::new(0.0, 0.0), 400.0)
       .unwrap_err();
-    assert_eq!(err, "notes.txt: not an image or PDF");
+    assert_eq!(err.to_string(), "notes.txt: not an image or PDF");
     assert!(opened.changed_files().is_empty());
   }
 
@@ -2377,7 +2406,7 @@ pub(crate) mod tests {
       .insert_file("huge.bmp", &bmp_header(9000, 8000), Point::new(0.0, 0.0), 400.0)
       .unwrap_err();
     assert_eq!(
-      err,
+      err.to_string(),
       "huge.bmp: image too large (9000 x 8000 pixels, at most 64 megapixels)"
     );
     assert!(opened.changed_files().is_empty());
@@ -2392,7 +2421,7 @@ pub(crate) mod tests {
     let err = opened
       .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 400.0)
       .unwrap_err();
-    assert_eq!(err, oxnote_editor::EditorError::ReadOnly.to_string());
+    assert_eq!(err.to_string(), oxnote_editor::EditorError::ReadOnly.to_string());
   }
 
   fn problem_lines(status: &SyncStatus) -> Vec<String> {
@@ -2513,7 +2542,7 @@ pub(crate) mod tests {
     let own = format!("Notes.oxnote/log/{DEVICE}/00000000.jsonl");
     let mut opened = open_files(files, vec![(own, "not downloaded".into())], &installation(), Vec::new()).unwrap();
     assert_eq!(
-      opened.edit_refusal().as_deref(),
+      refusal_of(&opened).as_deref(),
       Some("this device's log cannot be read right now, edits are paused until it can")
     );
     let status = opened.sync_status().unwrap();
@@ -2527,7 +2556,7 @@ pub(crate) mod tests {
     let err = opened
       .insert_file("dot.png", &png(4, 4), Point::new(0.0, 0.0), 400.0)
       .unwrap_err();
-    assert_eq!(err, StoreError::OwnLogUnreadable.to_string());
+    assert_eq!(err.to_string(), StoreError::OwnLogUnreadable.to_string());
     assert!(
       opened.changed_files().is_empty(),
       "nothing is written into the unreadable log"

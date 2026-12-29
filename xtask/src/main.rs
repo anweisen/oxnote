@@ -1,3 +1,7 @@
+#[path = "../../crates/oxnote-i18n/generator.rs"]
+#[allow(dead_code)]
+mod generator;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -5,7 +9,7 @@ use std::process::{Command, ExitCode};
 use xtask::{Finding, commit_msg, files, i18n, layers, pins, private_names, spell, text};
 
 const USAGE: &str = "usage: cargo xtask <ci|pre-commit|fmt|text|private-names|i18n|layers|spell|pins|coverage|hooks\
-  |commit-msg <file>|commit-msg --range <revs>...>";
+  |web-texts <file> [--pseudo] |commit-msg <file>|commit-msg --range <revs>...>";
 
 fn main() -> ExitCode {
   let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,6 +23,7 @@ fn main() -> ExitCode {
     Some("layers") => layers_check(&root),
     Some("pre-commit") => pre_commit(&root),
     Some("spell") => spell_check(&root),
+    Some("web-texts") => web_texts(&root, &args[1..]),
     Some("pins") => pins_check(&root),
     Some("coverage") => coverage(&root),
     Some("hooks") => hooks(&root),
@@ -139,6 +144,44 @@ fn text_files(name: &str, root: &Path) -> Option<files::TextFiles> {
       None
     }
   }
+}
+
+/// The web viewer's texts from the message catalogs, written by scripts/build-web.sh: `out`, and beside it
+/// `failed.js` for a page that cannot load it.
+fn web_texts(root: &Path, args: &[String]) -> bool {
+  let (out, pseudo) = match args {
+    [out] if !out.starts_with('-') => (Path::new(out), false),
+    [out, flag] if !out.starts_with('-') && flag == "--pseudo" => (Path::new(out), true),
+    _ => {
+      eprintln!("{USAGE}");
+      return false;
+    }
+  };
+  let read = || -> std::io::Result<_> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(root.join("crates/oxnote-i18n/locales"))? {
+      let entry = entry?;
+      if entry.file_type()?.is_dir() {
+        let text = std::fs::read_to_string(entry.path().join("main.ftl"))?;
+        files.push((entry.file_name().to_string_lossy().into_owned(), text));
+      }
+    }
+    // the page's own files, which say what messages it needs
+    let mut sources = Vec::new();
+    for entry in std::fs::read_dir(root.join("web"))? {
+      let path = entry?.path();
+      if path.extension().is_some_and(|e| e == "js" || e == "html") {
+        sources.push((path.display().to_string(), std::fs::read_to_string(&path)?));
+      }
+    }
+    Ok((files, sources))
+  };
+  let written = read().map_err(|e| e.to_string()).and_then(|(files, sources)| {
+    let (texts, failed) = generator::javascript(&files, &sources, pseudo)?;
+    std::fs::write(out, texts).map_err(|e| e.to_string())?;
+    std::fs::write(out.with_file_name("failed.js"), failed).map_err(|e| e.to_string())
+  });
+  written.inspect_err(|e| eprintln!("web-texts: {e}")).is_ok()
 }
 
 fn i18n_check(root: &Path) -> bool {

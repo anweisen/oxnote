@@ -6,17 +6,7 @@ use std::{
   path::PathBuf,
 };
 
-const ALLOWED: &[(&str, usize)] = &[
-  ("crates/oxnote-web/src/notebook.rs", 4),
-  ("crates/oxnote-web/src/viewer.rs", 5),
-  ("web/index.html", 94),
-  ("web/main.js", 81),
-  ("web/menu.js", 1),
-  ("web/notices.js", 4),
-  ("web/settings.js", 27),
-  ("web/shell.js", 61),
-  ("web/tree.js", 13),
-];
+const ALLOWED: &[(&str, usize)] = &[];
 
 fn quoted(s: &str) -> bool {
   s.starts_with(['"', '\'', '\x60'])
@@ -317,6 +307,7 @@ fn compare(files: &[(PathBuf, Vec<u8>)], limits: &[(&str, usize)]) -> Vec<Findin
         "data-i18n-title=\"",
         "data-i18n-aria=\"",
         "data-i18n-placeholder=\"",
+        "data-i18n-words=\"",
       ] {
         for (offset, _) in src.match_indices(prefix) {
           if src[..offset].ends_with(|c: char| c.is_alphanumeric() || c == '_') {

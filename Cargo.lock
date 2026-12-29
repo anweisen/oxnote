@@ -4016,6 +4016,7 @@ dependencies = [
  "fluent-syntax",
  "oxnote-core",
  "oxnote-editor",
+ "oxnote-import-one",
  "oxnote-pdf",
  "oxnote-store",
  "serde_json",
@@ -4089,6 +4090,7 @@ dependencies = [
  "oxnote-canvas",
  "oxnote-core",
  "oxnote-editor",
+ "oxnote-i18n",
  "oxnote-import-one",
  "oxnote-pdf",
  "oxnote-store",
@@ -7172,6 +7174,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "fluent-syntax",
  "serde_json",
 ]
 

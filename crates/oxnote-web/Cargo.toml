@@ -10,10 +10,15 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# the layout test language, for the browser tests
+pseudo = ["oxnote-i18n/pseudo"]
+
 [dependencies]
 oxnote-core.workspace = true
 oxnote-store.workspace = true
 oxnote-editor.workspace = true
+oxnote-i18n.workspace = true
 oxnote-import-one.workspace = true
 oxnote-canvas.workspace = true
 oxnote-pdf.workspace = true

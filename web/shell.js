@@ -3,12 +3,15 @@ import { icon } from "./icons.js";
 import { closeMenu, menuInput, openMenu, renewMenu, swallow } from "./menu.js";
 import { ask, askButtons, modalOpen } from "./modal.js";
 import { notice, solved } from "./notices.js";
-import { chooseDock, keyText, settingsInput } from "./settings.js";
+import { chooseDock, keyText, relabelSettings, settingsInput } from "./settings.js";
 import {
-  currentItem, focusTree, foldAll, itemOf, paneShown, rename, reveal, sections, stuckItem, treeInput, writeOpen,
+  currentItem, focusTree, foldAll, itemOf, nameOf, paneShown, relabelTree, rename, reveal, sections, stuckItem, treeInput,
+  writeOpen,
 } from "./tree.js";
 
 const $ = (id) => document.getElementById(id);
+const { t, lang } = window.oxLang;
+const say = (text) => (typeof text === "function" ? text() : text);
 const pane = $("pane");
 // what the page can do, see `shell`
 let app;
@@ -20,7 +23,7 @@ export function preview(row) {
   const width = row.widths.find((w) => w.on);
   const stroke = document.createElement("span");
   stroke.append(icon("sample", color.css, width.mm > 1 ? width.mm + 3 : width.mm * 4));
-  el.append(stroke, width.mm + " mm");
+  el.append(stroke, width.mm + " mm"); // i18n-ok: width unit
   return el;
 }
 
@@ -66,13 +69,13 @@ export function panelOpened() {
 // whether the open notebook takes edits, and why it does not now
 let shownEditable = null;
 export function showEditable(on, refusal = null) {
-  const now = `${on} ${refusal}`;
+  const now = `${on} ${say(refusal)} ${lang()}`;
   if (now === shownEditable) return;
   shownEditable = now;
   pane.classList.toggle("editable", on && !refusal);
   $("new-page").hidden = !on;
   $("new-page").setAttribute("aria-disabled", !!refusal);
-  $("new-page").title = refusal ?? "New page";
+  $("new-page").title = say(refusal) ?? t.new_page;
   renewMenu();
 }
 
@@ -108,7 +111,7 @@ export function newPage() {
   const at = currentItem();
   if (at) return addPage({ do: "new_page", after: at.id });
   const section = sections()[0]?.id
-    ?? app.treeEdit({ do: "new_section", parent: null, after: null, name: "New section" })?.id;
+    ?? app.treeEdit({ do: "new_section", parent: null, after: null, name: t.new_section })?.id;
   return section && addPage({ do: "new_page", section });
 }
 
@@ -120,11 +123,9 @@ export function newSubpage() {
 const add = (item) =>
   addPage(item.kind === "page" ? { do: "new_subpage", of: item.id } : { do: "new_page", section: item.id });
 const newSection = (parent, after = null) =>
-  edited(app.treeEdit({ do: "new_section", parent, after, name: "New section" }), { edit: true });
+  edited(app.treeEdit({ do: "new_section", parent, after, name: t.new_section }), { edit: true });
 const newGroup = (parent) =>
-  edited(app.treeEdit({ do: "new_group", parent, name: "New group" }), { edit: true });
-
-const count = (n, one) => `${n.toLocaleString()} ${one}${n === 1 ? "" : "s"}`;
+  edited(app.treeEdit({ do: "new_group", parent, name: t.new_group }), { edit: true });
 
 async function remove(item, changed = false) {
   if (!app.editable() || app.refused()) return;
@@ -132,17 +133,23 @@ async function remove(item, changed = false) {
   if (!facts) return;
   // the page itself is one of them
   const pages = item.kind === "page" ? facts.pages - 1 : facts.pages;
-  const what = [
-    facts.sections - (item.kind === "section") > 0 && count(facts.sections - (item.kind === "section"), "section"),
-    pages > 0 && count(pages, item.kind === "page" ? "subpage" : "page"),
-    facts.strokes > 0 && count(facts.strokes, "stroke"),
-  ].filter(Boolean);
-  const list = what.length > 1 ? `${what.slice(0, -1).join(", ")} and ${what.at(-1)}` : what[0];
-  const goes = list ? `${list[0].toUpperCase()}${list.slice(1)} will be deleted with it. ` : "";
+  const sections = facts.sections - (item.kind === "section");
+  const { strokes } = facts;
+  const goes = () => {
+    const [a, b, c] = [
+      sections > 0 && t.section_count(sections),
+      pages > 0 && (item.kind === "page" ? t.subpage_count : t.page_count)(pages),
+      strokes > 0 && t.stroke_count(strokes),
+    ].filter(Boolean);
+    if (!a) return "";
+    const all = c ? t.delete_with_three({ a, b, c }) : b ? t.delete_with_two({ a, b }) : t.delete_with_one(a);
+    return all.replace(/^./, (first) => first.toUpperCase());
+  };
   const mine = { id: item.id };
-  const news = changed ? "It was changed meanwhile. " : "";
-  const { name } = itemOf(item.id) ?? item;
-  const answer = ask(`Delete "${name}"?`, `${news}${goes}This cannot be undone.`, "Delete",
+  // asked each time: that of a page without a title is in the language
+  const name = () => nameOf(itemOf(item.id) ?? item);
+  const text = () => [changed && t.delete_changed, goes(), t.delete_forever].filter(Boolean).join(" ");
+  const answer = ask(() => t.delete_title(name()), text, () => t.delete,
     { withdrawn: (back) => (mine.back = back) });
   asked = mine;
   const yes = (await answer) === "yes";
@@ -155,12 +162,12 @@ async function remove(item, changed = false) {
 }
 
 const folds = () => [
-  { label: "Expand all", icon: "expand", run: () => foldAll(false) },
-  { label: "Collapse all", icon: "collapse", run: () => foldAll(true) },
+  { label: t.expand_all, icon: "expand", run: () => foldAll(false) },
+  { label: t.collapse_all, icon: "collapse", run: () => foldAll(true) },
 ];
 
 // a command that waits for the right to write
-const paused = (item) => ({ ...item, off: true, why: "Edits paused", reason: app.refusal() });
+const paused = (item) => ({ ...item, off: true, why: t.edits_paused, reason: say(app.refusal()) });
 const adding = (item) => (app.refusal() ? paused(item) : item);
 
 const edit = (item) => app.editable() && !app.refused() && rename(item.id);
@@ -172,91 +179,89 @@ function rowMenu(item) {
     const page = itemOf(item.id)?.page ?? null;
     if (page !== null) app.openPage(page);
   };
-  const open = { label: "Open", icon: "file", off: item.away, run: show };
+  const open = { label: t.open, icon: "file", off: item.away, run: show };
   if (!app.editable()) return [page && open, "-", ...folds()];
   if (app.refusal()) {
     return [
       page && open,
       "-",
-      paused({ label: page ? "New page below" : item.kind === "section" ? "New page" : "New section", icon: "plus" }),
-      paused({ label: "Rename", icon: "rename" }),
-      paused({ label: "Delete…", icon: "trash" }),
+      paused({ label: page ? t.new_page_below : item.kind === "section" ? t.new_page : t.new_section, icon: "plus" }), // i18n-ok: item kind
+      paused({ label: t.rename, icon: "rename" }),
+      paused({ label: t.delete_more, icon: "trash" }),
       "-",
       ...folds(),
     ];
   }
   const del = [
     "-",
-    { label: "Rename", icon: "rename", key: "F2", run: () => edit(item) },
+    { label: t.rename, icon: "rename", key: "F2", run: () => edit(item) },
     ...(page ? [
-      { label: "Indent", icon: "indent", off: item.place === 1, why: "First page here",
+      { label: t.indent, icon: "indent", off: item.place === 1, why: t.first_page_here,
         run: () => edited(app.treeEdit({ do: "indent", id: item.id })) },
-      { label: "Outdent", icon: "outdent", off: item.parent.kind !== "page", why: "Top level",
+      { label: t.outdent, icon: "outdent", off: item.parent.kind !== "page", why: t.top_level,
         run: () => edited(app.treeEdit({ do: "outdent", id: item.id })) },
     ] : []),
     "-",
-    { label: "Delete…", icon: "trash", key: "Del", danger: true, run: () => remove(item) },
+    { label: t.delete_more, icon: "trash", key: keyText("del"), danger: true, run: () => remove(item) },
   ];
   if (page) {
     return [
-      { label: "New page below", icon: "plus", run: () => addPage({ do: "new_page", after: item.id }) },
-      { label: "New subpage", icon: "subpage", run: () => add(item) },
+      { label: t.new_page_below, icon: "plus", run: () => addPage({ do: "new_page", after: item.id }) },
+      { label: t.new_subpage, icon: "subpage", run: () => add(item) },
       ...del,
     ];
   }
   if (item.kind === "section") {
     const parent = item.parent.id ?? null;
     return [
-      { label: "New page", icon: "plus", run: () => add(item) },
-      { label: "New section below", icon: "section", run: () => newSection(parent, item.id) },
+      { label: t.new_page, icon: "plus", run: () => add(item) },
+      { label: t.new_section_below, icon: "section", run: () => newSection(parent, item.id) },
       ...del,
     ];
   }
   return [
-    { label: "New section", icon: "section", run: () => newSection(item.id) },
-    { label: "New group", icon: "group", run: () => newGroup(item.id) },
+    { label: t.new_section, icon: "section", run: () => newSection(item.id) },
+    { label: t.new_group, icon: "group", run: () => newGroup(item.id) },
     ...del,
   ];
 }
 
-const newPageItem = () => ({ label: "New page", icon: "plus", key: keyText("ctrl", "alt", "N"), run: newPage });
+const newPageItem = () => ({ label: t.new_page, icon: "plus", key: keyText("ctrl", "alt", "N"), run: newPage });
 
 const treeMenu = () => [
   ...(app.editable() ? [
     adding(newPageItem()),
-    adding({ label: "New section", icon: "section", run: () => newSection(null) }),
-    adding({ label: "New group", icon: "group", run: () => newGroup(null) }),
+    adding({ label: t.new_section, icon: "section", run: () => newSection(null) }),
+    adding({ label: t.new_group, icon: "group", run: () => newGroup(null) }),
     "-",
   ] : []),
   ...folds(),
 ];
 
-const tools = [["hand", "Hand"], ["pen", "Pen"], ["pencil", "Pencil"], ["marker", "Marker"], ["eraser", "Eraser"],
-  ["lasso", "Lasso"], ["text", "Text"]];
+const tools = ["hand", "pen", "pencil", "marker", "eraser", "lasso", "text"];
 
 function pageMenu() {
   if (!app.open()) return [];
   if (!app.page()) return app.editable() ? [adding(newPageItem())] : [];
   const { editable, selection, undo, redo } = app.canvas();
   return [
-    { icons: tools.map(([name, label]) =>
-      ({ label, icon: name, on: app.tool() === name, run: () => app.setTool(name) })) },
+    { icons: tools.map((name) =>
+      ({ label: t[`tool_${name}`], icon: name, on: app.tool() === name, run: () => app.setTool(name) })) },
     "-",
     ...(editable ? [
-      { label: "Undo", icon: "undo", key: keyText("ctrl", "Z"), off: !undo, run: () => $("undo").click() },
-      { label: "Redo", icon: "redo", key: keyText("ctrl", "shift", "Z"), off: !redo, run: () => $("redo").click() },
+      { label: t.cmd_undo, icon: "undo", key: keyText("ctrl", "Z"), off: !undo, run: () => $("undo").click() },
+      { label: t.cmd_redo, icon: "redo", key: keyText("ctrl", "shift", "Z"), off: !redo, run: () => $("redo").click() },
       "-",
       adding(newPageItem()),
-      { label: "Insert image or PDF…", icon: "insert", run: () => $("insert-file").click() },
+      { label: t.insert_image, icon: "insert", run: () => $("insert-file").click() },
     ] : []),
-    { label: "Fit width", icon: "fit", key: keyText("ctrl", "0"), run: () => $("fit").click() },
+    { label: t.cmd_fit_width, icon: "fit", key: keyText("ctrl", "0"), run: () => $("fit").click() },
     "-",
-    selection && { label: "Delete selection", icon: "trash", key: "Del", danger: true, run: app.deleteSelection },
+    selection && { label: t.delete_selection, icon: "trash", key: keyText("del"), danger: true, run: app.deleteSelection },
   ];
 }
 
-const pasteRefused = () => notice(`The browser did not allow pasting from here. Press ${keyText("ctrl", "V")} instead.`,
-  { about: "clipboard" });
+const pasteRefused = () => notice(() => t.paste_refused(keyText("ctrl", "V")), { about: "clipboard" });
 
 // what is in the clipboard as text, null (and says so) if the browser does not give it
 async function clipboard() {
@@ -268,14 +273,14 @@ async function clipboard() {
   }
 }
 
-const dropped = (what) => notice(`${what}: the text was changed or closed meanwhile.`, { about: "clipboard" });
+const dropped = (what) => notice(what, { about: "clipboard" });
 
 const textItems = ({ selected, any = true, cut, copy, paste, all }) => [
-  { label: "Cut", icon: "cut", key: keyText("ctrl", "X"), off: !selected, run: cut },
-  { label: "Copy", icon: "copy", key: keyText("ctrl", "C"), off: !selected, run: copy },
-  { label: "Paste", icon: "paste", key: keyText("ctrl", "V"), run: paste },
+  { label: t.cut, icon: "cut", key: keyText("ctrl", "X"), off: !selected, run: cut },
+  { label: t.copy, icon: "copy", key: keyText("ctrl", "C"), off: !selected, run: copy },
+  { label: t.paste, icon: "paste", key: keyText("ctrl", "V"), run: paste },
   "-",
-  { label: "Select all", icon: "all", off: !any, run: all },
+  { label: t.select_all, icon: "all", off: !any, run: all },
 ];
 
 // how often something was typed into a field
@@ -295,11 +300,11 @@ function fieldMenu(field) {
   return textItems({
     selected: start !== end,
     any: field.value.length > 0,
-    cut: () => back("Not cut") && document.execCommand("cut"),
-    copy: () => back("Not copied") && document.execCommand("copy"),
+    cut: () => back(() => t.not_cut) && document.execCommand("cut"),
+    copy: () => back(() => t.not_copied) && document.execCommand("copy"),
     paste: async () => {
       const paste = await clipboard();
-      if (paste === null || !back("Not pasted")) return;
+      if (paste === null || !back(() => t.not_pasted)) return;
       document.execCommand("insertText", false, paste.replace(/[\r\n]+/g, " "));
     },
     all: () => (field.focus(), field.select()),
@@ -313,26 +318,26 @@ function boxMenu() {
     selected: !!app.boxText(),
     cut: async () => {
       const at = target ?? app.boxTarget();
-      if (at && (await app.copy(app.boxText())) && !app.boxCut(at)) dropped("Not cut");
+      if (at && (await app.copy(app.boxText())) && !app.boxCut(at)) dropped(() => t.not_cut);
     },
     copy: () => app.copy(app.boxText()),
     paste: async () => {
       const at = target ?? app.boxTarget();
       const text = at && (await clipboard());
-      if (text && !app.boxPaste(text, at)) dropped("Not pasted");
+      if (text && !app.boxPaste(text, at)) dropped(() => t.not_pasted);
     },
     all: app.boxSelectAll,
   });
 }
 
 const dockMenu = () => [
-  ...["top", "left", "right"].map((side) => ({
-    label: `Tools ${side === "top" ? "at the top" : `on the ${side}`}`,
+  ...[["top", t.tools_top], ["left", t.tools_left], ["right", t.tools_right]].map(([side, label]) => ({
+    label,
     on: document.documentElement.dataset.dock === side,
     run: () => chooseDock(side),
   })),
   "-",
-  { label: "Writing settings…", icon: "gear", run: () => app.openSettings("writing") },
+  { label: t.writing_settings, icon: "gear", run: () => app.openSettings("writing") },
 ];
 
 function barMenu() {
@@ -340,18 +345,18 @@ function barMenu() {
   return [
     ...(at && app.editable() ? [
       adding(newPageItem()),
-      adding({ label: "Rename page", icon: "rename", run: () => edit(at) }),
+      adding({ label: t.rename_page, icon: "rename", run: () => edit(at) }),
       "-",
     ] : []),
-    { label: pane.hidden ? "Show page list" : "Hide page list", icon: "rail", run: () => navigation(pane.hidden) },
-    { label: "Settings…", icon: "gear", key: keyText("ctrl", ","), run: () => app.openSettings() },
+    { label: pane.hidden ? t.show_page_list : t.hide_page_list, icon: "rail", run: () => navigation(pane.hidden) },
+    { label: t.settings_more, icon: "gear", key: keyText("ctrl", ","), run: () => app.openSettings() },
   ];
 }
 
 function menuFor(target, at) {
   const nb = app.notebook();
   const field = target.closest("input:is([type=text]), #text-input");
-  const show = (label, items, { onClose, renew } = {}) => openMenu(items, { ...at, label, onClose, renew });
+  const show = (label, items, { onClose, renew } = {}) => openMenu(items, { ...at, label: label(), onClose, renew });
   const keep = (label, itemsOf, onClose) => {
     const go = () => {
       const items = itemsOf();
@@ -361,20 +366,20 @@ function menuFor(target, at) {
   };
   if (field?.id === "text-input" || (target.closest("#stage") && app.typing())) {
     const bt = app.boxTarget();
-    return keep("Text", () => (app.notebook() === nb && app.typing() && app.boxTarget() === bt ? boxMenu() : null));
+    return keep(() => t.text_box, () => (app.notebook() === nb && app.typing() && app.boxTarget() === bt ? boxMenu() : null));
   }
-  if (field) return keep("Text", () => (field.isConnected ? fieldMenu(field) : null));
+  if (field) return keep(() => t.tool_text, () => (field.isConnected ? fieldMenu(field) : null));
   const text = String(getSelection());
   if (text && getSelection().containsNode(target, true)) {
-    const copyItem = [{ label: "Copy", icon: "copy", key: keyText("ctrl", "C"), run: () => app.copy(text) }];
-    return keep("Text", () => (app.notebook() === nb && String(getSelection()) === text ? copyItem : null));
+    const copyItems = () => [{ label: t.copy, icon: "copy", key: keyText("ctrl", "C"), run: () => app.copy(text) }];
+    return keep(() => t.tool_text, () => (app.notebook() === nb && String(getSelection()) === text ? copyItems() : null));
   }
   if (modalOpen()) return;
   const row = target.closest(".entry");
   if (row) {
-    const { id, name } = row.item;
+    const { id } = row.item;
     row.classList.add("target");
-    return keep(name, () => {
+    return keep(() => (itemOf(id) ?? row.item)?.name, () => {
       const item = app.notebook() === nb && row.isConnected && row.item?.id === id ? itemOf(id) : null;
       return item && rowMenu(item);
     }, () => row.classList.remove("target"));
@@ -382,27 +387,27 @@ function menuFor(target, at) {
   const nbRow = target.closest("#notebook");
   if (nbRow) {
     nbRow.classList.add("target");
-    return keep("Notebook", () => (app.notebook() === nb && !nbRow.hidden ? treeMenu() : null),
+    return keep(() => t.notebook, () => (app.notebook() === nb && !nbRow.hidden ? treeMenu() : null),
       () => nbRow.classList.remove("target"));
   }
   if (target.closest("#here")) {
     const item = stuckItem();
     if (!item) return;
     const { id } = item;
-    return keep("Section", () => {
+    return keep(() => t.section, () => {
       const now = app.notebook() === nb && stuckItem()?.id === id ? itemOf(id) : null;
       return now && rowMenu(now);
     });
   }
-  if (target.closest("#pane")) return keep("Page list", () => (app.notebook() === nb ? treeMenu() : null));
-  if (target.closest("#dock")) return keep("Tools", dockMenu);
+  if (target.closest("#pane")) return keep(() => t.page_list, () => (app.notebook() === nb ? treeMenu() : null));
+  if (target.closest("#dock")) return keep(() => t.tools, dockMenu);
   if (target.closest("header")) {
     const pid = currentItem()?.id ?? null;
-    return keep("Window", () => (app.notebook() === nb && (currentItem()?.id ?? null) === pid ? barMenu() : null));
+    return keep(() => t.window, () => (app.notebook() === nb && (currentItem()?.id ?? null) === pid ? barMenu() : null));
   }
   if (target.closest("#stage") || target === document.body) {
     const pid = app.pageId();
-    return keep("Page", () => (app.notebook() === nb && app.pageId() === pid ? pageMenu() : null));
+    return keep(() => t.page, () => (app.notebook() === nb && app.pageId() === pid ? pageMenu() : null));
   }
 }
 
@@ -484,10 +489,12 @@ export function shell(actions) {
       leavePane(to);
       app.named();
     },
-    lost: (name, typed) => notice(`"${name}" was deleted.${typed === null ? "" : ` The new name "${typed}" is lost.`}`,
-      { problem: true, about: "rename" }),
-    missing: (name) => void notice(`"${name}" is not in the notebook at the moment. It can be renamed when it is back.`,
-      { problem: true, about: "rename" }),
+    // `name` gives it: that of a page without a title is in the language
+    lost: (name, typed) => notice(
+      () => (typed === null ? t.name_deleted(name()) : t.name_deleted_lost({ name: name(), typed })),
+      { problem: true, about: "rename" },
+    ),
+    missing: (name) => void notice(() => t.name_away(name()), { problem: true, about: "rename" }),
     found: () => solved("rename"),
   });
   window.addEventListener("input", () => inputs++, true);
@@ -539,6 +546,13 @@ export function shell(actions) {
     }
   });
   window.addEventListener("pagehide", writeOpen);
+  // the tree first: an open menu is made again from its rows
+  window.addEventListener("oxnote-language", () => {
+    relabelTree();
+    showEditable(app.editable(), app.refusal());
+    relabelSettings();
+    renewMenu();
+  });
   const root = document.documentElement;
   const strip = $("strip");
   const horizontal = () => root.dataset.dock === "top";

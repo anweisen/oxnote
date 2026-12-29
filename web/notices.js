@@ -3,17 +3,30 @@
 import { icon } from "./icons.js";
 
 const STAY_MS = 4000;
+const { t } = window.oxLang;
+// texts are strings or what gives them in the language shown
+const say = (text) => (typeof text === "function" ? text() : text);
+// with a capital, but the app's name keeps its own
+export const sentence = (text) => text.replace(/^(?!oxnote)./, (c) => c.toUpperCase());
 const box = document.getElementById("notices");
 const waiting = [];
-// by what they are about: {el, text}
+// by what they are about: {el, text, problem, action, draw}
 const shown = new Map();
 const dismissed = new Map();
 let held = false;
 
+// the key of what says the same as `text` now, in whatever language it was told first
+const known = (text) => {
+  const found = [...shown].map(([about, entry]) => [about, entry.text])
+    .concat(waiting.map((w) => [w[2], w[0]]), [...dismissed])
+    .find(([, other]) => say(other) === say(text));
+  return found ? found[0] : text;
+};
+
 // `about`: a later notice about the same thing takes its place. `again`: nobody asked, it was only tried once more, so
 // it does not come back after it was dismissed. `action`: {label, run}, a button that also takes the notice away
-export function notice(text, { problem = false, about = text, again = false, action = null } = {}) {
-  if (again && dismissed.get(about) === text) return;
+export function notice(text, { problem = false, about = known(text), again = false, action = null } = {}) {
+  if (again && say(dismissed.get(about)) === say(text)) return;
   dismissed.delete(about);
   if (!held) return put(text, problem, about, action);
   const at = waiting.findIndex((w) => w[2] === about);
@@ -40,15 +53,16 @@ export function holdNotices(on) {
 
 function put(text, problem, about, action) {
   const old = shown.get(about);
-  const same = old?.text === text && old.problem === problem && old.action?.label === action?.label;
+  const same = say(old?.text) === say(text) && old?.problem === problem && say(old.action?.label) === say(action?.label);
   if (same) return problem || old.stay();
   clearTimeout(old?.timer);
   const el = document.createElement("div");
-  el.className = problem ? "notice" : "notice info";
+  el.className = problem ? "notice" : "notice info"; // i18n-ok: CSS classes
   const words = document.createElement("span");
-  words.textContent = text[0].toUpperCase() + text.slice(1);
-  el.append(icon(problem ? "warning" : "tick"), words);
-  const entry = { el, text, problem, action };
+  el.append(icon(problem ? "warning" : "tick"), words); // i18n-ok: icon name
+  // and again when the language changes
+  const draws = [() => (words.textContent = sentence(say(text)))];
+  const entry = { el, text, problem, action, draw: () => draws.forEach((draw) => draw()) };
   entry.stay = () => {
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => leave(about), STAY_MS);
@@ -56,7 +70,7 @@ function put(text, problem, about, action) {
   if (action) {
     const button = document.createElement("button");
     button.className = "action";
-    button.textContent = action.label;
+    draws.push(() => (button.textContent = say(action.label)));
     button.onclick = () => {
       leave(about);
       action.run();
@@ -65,8 +79,10 @@ function put(text, problem, about, action) {
   }
   if (problem) {
     const close = document.createElement("button");
-    close.title = "Dismiss";
-    close.setAttribute("aria-label", "Dismiss");
+    draws.push(() => {
+      close.title = t.dismiss;
+      close.setAttribute("aria-label", t.dismiss);
+    });
     close.append(icon("close"));
     close.onclick = () => {
       dismissed.set(about, text);
@@ -78,10 +94,15 @@ function put(text, problem, about, action) {
     el.onpointerenter = () => clearTimeout(entry.timer);
     el.onpointerleave = entry.stay;
   }
+  entry.draw();
   shown.set(about, entry);
   if (old) old.el.replaceWith(el);
   else box.append(el);
 }
+
+window.addEventListener("oxnote-language", () => {
+  for (const { draw } of shown.values()) draw();
+});
 
 function leave(about) {
   const { el, timer } = shown.get(about);

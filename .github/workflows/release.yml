@@ -124,7 +124,11 @@ jobs:
         run: |
           v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           cargo install wasm-bindgen-cli --version "$v" --locked
-      - run: PROFILE=release sh scripts/build-web.sh
+      - run: PSEUDO= PROFILE=release sh scripts/build-web.sh
+      - name: no pseudo-language in a release
+        run: |
+          test -s web/pkg/texts.js -a -s web/pkg/failed.js
+          ! grep -q pseudo web/pkg/texts.js web/pkg/failed.js
       - name: zip
         run: |
           zip="oxnote-${GITHUB_SHA::9}-web.zip"

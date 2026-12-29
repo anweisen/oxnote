@@ -1,3 +1,4 @@
+#[allow(dead_code)]
 mod generator;
 
 use std::{env, fs, path::PathBuf};

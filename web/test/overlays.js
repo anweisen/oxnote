@@ -331,7 +331,7 @@ const cases = {
     assert.ok(await page.locator("#t-text[aria-pressed=true], #t-text.on").count() === 0, "no tool");
     await page.waitForTimeout(100);
     await open();
-    await page.click("#menu [title=Marker]");
+    await page.click("#menu [title=Highlighter]");
     assert.equal(await page.getAttribute("#t-marker", "aria-pressed"), "true");
     await open();
     await page.mouse.click(x + 300, y, { button: "right" });
@@ -495,7 +495,7 @@ const cases = {
     const pause = (on) => page.evaluate((on) => {
       const viewer = window.oxnote.viewer();
       if (!on) return delete viewer.paused, delete viewer.tree_writable;
-      viewer.paused = () => "somebody else writes";
+      viewer.paused = () => JSON.stringify({ en: "somebody else writes" });
       viewer.tree_writable = () => false;
     }, on);
     at = await open();

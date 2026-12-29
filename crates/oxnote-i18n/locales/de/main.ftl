@@ -175,7 +175,7 @@ sync-read-only = Synchronisierung: schreibgeschützt
 sync-import = Dieses Notizbuch wurde aus OneNote importiert und wird nicht synchronisiert.
 no-notebook = Kein Notizbuch
 no-pages = Dieses Notizbuch enthält keine Seiten.
-loading = Wird geladen...
+loading = Wird geladen…
 loading-file = { $name } wird geladen...
 loading-path = { $path } wird geladen
 key-ctrl = Strg
@@ -261,6 +261,185 @@ scroll-sideways = Seitlich scrollen
 context-menu = Kontextmenü
 search-the-settings = In den Einstellungen suchen
 frame-trace = Bildprotokoll
+cmd-open-files = Dateien öffnen
+cmd-insert-web = Einfügen
+insert-title = Bilder oder PDF-Dateien einfügen
+save-count = Speichern ({ NUMBER($n) })
+close-sync = Synchronisierung schließen
+writing-tools = Schreibwerkzeuge
+pen-settings = Stifteinstellungen
+previous-tools = Vorherige Werkzeuge
+more-tools = Weitere Werkzeuge
+tools-top = Werkzeuge oben
+tools-left = Werkzeuge links
+tools-right = Werkzeuge rechts
+find-page = Seite suchen…
+find-page-label = Seite nach Titel suchen
+clear = Leeren
+new-page-below = Neue Seite darunter
+new-section = Neuer Abschnitt
+new-section-below = Neuer Abschnitt darunter
+new-group = Neue Abschnittsgruppe
+page = Seite
+pages = Seiten
+page-list = Seitenliste
+page-list-width = Breite der Seitenliste
+section = Abschnitt
+window = Fenster
+text-box = Textfeld
+page-title = Seitentitel
+name-field = Name
+subpages-of = Unterseiten von { $name }
+no-page-called = Keine Seite heißt „{ $query }“.
+in-place = in { $name }
+tree-section = { $name }, Abschnitt
+tree-group = { $name }, Abschnittsgruppe
+tree-section-in = { $name }, Abschnitt, in { $place }
+tree-group-in = { $name }, Abschnittsgruppe, in { $place }
+name-deleted = „{ $name }“ wurde gelöscht.
+name-deleted-lost = „{ $name }“ wurde gelöscht. Der neue Name „{ $typed }“ ging verloren.
+name-away = „{ $name }“ ist derzeit nicht im Notizbuch. Umbenennen ist möglich, sobald der Eintrag wieder vorhanden ist.
+expand-all = Alle ausklappen
+collapse-all = Alle einklappen
+open = Öffnen
+rename = Umbenennen
+rename-page = Seite umbenennen
+delete = Löschen
+delete-more = Löschen…
+indent = Einrücken
+outdent = Ausrücken
+first-page-here = Erste Seite hier
+top-level = Oberste Ebene
+insert-image = Bild oder PDF-Datei einfügen…
+select-all = Alles auswählen
+paste-refused = Der Browser hat das Einfügen hier nicht erlaubt. Drücken Sie stattdessen { $keys }.
+not-cut = Nicht ausgeschnitten: Der Text wurde inzwischen geändert oder geschlossen.
+not-copied = Nicht kopiert: Der Text wurde inzwischen geändert oder geschlossen.
+not-pasted = Nicht eingefügt: Der Text wurde inzwischen geändert oder geschlossen.
+writing-settings = Schreibeinstellungen…
+show-page-list = Seitenliste einblenden
+hide-page-list = Seitenliste ausblenden
+settings-more = Einstellungen…
+delete-title = „{ $name }“ löschen?
+delete-changed = Der Eintrag wurde inzwischen geändert.
+delete-with-one = Ebenfalls gelöscht: { $a }.
+delete-with-two = Ebenfalls gelöscht: { $a } und { $b }.
+delete-with-three = Ebenfalls gelöscht: { $a }, { $b } und { $c }.
+delete-forever = Dies kann nicht rückgängig gemacht werden.
+section-count = { $n ->
+    [one] 1 Abschnitt
+   *[other] { $n } Abschnitte
+  }
+subpage-count = { $n ->
+    [one] 1 Unterseite
+   *[other] { $n } Unterseiten
+  }
+stroke-count = { $n ->
+    [one] 1 Strich
+   *[other] { $n } Striche
+  }
+hint-title = Notizbuch öffnen
+hint-open = Öffnen Sie einen oxnote-Ordner, einen OneNote-Ordner oder .one-Dateien, oder ziehen Sie sie hierher.
+hint-private = Nichts verlässt diesen Browser.
+notices = Hinweise
+cancel = Abbrechen
+crashed = oxnote funktioniert nicht mehr. Nicht gespeicherte Änderungen gingen verloren. Die Seite muss neu geladen werden
+load-again = Neu laden
+load-failed = oxnote konnte nicht geladen werden.
+crash-saving = Es wird noch gespeichert. Danach wird die Seite neu geladen
+no-gpu = Weder WebGPU noch WebGL2 verfügbar: { $error }
+cannot-draw = Dieser Browser kann keine Notizbücher darstellen: Er unterstützt weder WebGPU noch WebGL2.
+ready = Bereit | { $backend }
+reading-files = { $n ->
+    [one] 1 Datei wird gelesen…
+   *[other] { $n } Dateien werden gelesen…
+  }
+saving-before = { $name } wird gespeichert, bevor das andere Notizbuch geöffnet wird…
+name-refused = Der Name „{ $name }“ wurde abgelehnt
+no-folder = Das Notizbuch wurde nicht aus einem Ordner geöffnet, in den diese Seite schreiben darf
+still-edited = Das Notizbuch wird noch bearbeitet
+lose-title = Anderes Notizbuch öffnen und Änderungen verwerfen?
+lose-since-opened = Alle Änderungen in „{ $name }“ seit dem Öffnen würden verloren gehen. Speichern ist nicht möglich: { $why }.
+lose-since-saved = Alle Änderungen in „{ $name }“ seit dem Speichern um { $time } würden verloren gehen. Speichern ist nicht möglich: { $why }.
+lose-edits = Verwerfen
+stay = Bleiben
+save-and-open = Speichern und öffnen
+not-opened-unsaved = Nicht geöffnet: Das geöffnete Notizbuch hat ungespeicherte Änderungen ({ $why })
+not-opened = Nicht geöffnet: { $error }
+log-gone = Das Protokoll des Notizbuchs ist nicht mehr in seinem Ordner
+opened-status = { $pages }, { $warnings }, in { NUMBER($ms) } ms geöffnet | { $backend }
+opened-facts = { $pages }, { $warnings }, in { NUMBER($ms) } ms geöffnet.
+opened-warnings = { $n ->
+    [one] Mit 1 Warnung geöffnet
+   *[other] Mit { $n } Warnungen geöffnet
+  }
+name-and-more = { $name } und { NUMBER($n) } weitere
+insert-other-page = { $name } nicht eingefügt: Eine andere Seite wurde geöffnet
+inserted = { $name } eingefügt
+image-too-large = { $name }: Bild zu groß ({ NUMBER($width) } × { NUMBER($height) } Pixel, höchstens { NUMBER($max) } Megapixel)
+copy-refused = Der Browser hat das Kopieren nicht erlaubt
+not-in-folder = nicht im Ordner
+not-downloaded-cloud = noch nicht heruntergeladen (Cloud-Platzhalter)
+temporary-edits = Nur in diesem Tab
+folder = Ordner
+edits-paused = Bearbeitung pausiert
+temporary-title = Änderungen bleiben in diesem Tab. Öffnen Sie einen beschreibbaren Ordner, um sie zu speichern.
+facts-temporary = Änderungen bleiben in diesem Tab. Öffnen Sie einen beschreibbaren Ordner, um sie zu speichern.
+facts-folder = Gespeichert im Ordner „{ $name }“.
+facts-onenote = OneNote-Dateien sind schreibgeschützt.
+taking-over = Dieser Tab übernimmt das Notizbuch und liest, was der andere geschrieben hat
+folder-unreadable = Schreibgeschützt: Kein anderer Tab schreibt in dieses Notizbuch, aber der Ordner ist derzeit nicht lesbar ({ $error })
+trying-again = { $why }. Neuer Versuch folgt
+paused-trying = Die Bearbeitung ist pausiert, neuer Versuch folgt: { $cause }
+paused = Die Bearbeitung ist pausiert
+waiting-changes = { $why }. Ihre Änderungen warten auf das Speichern
+tab-writes = Dieser Tab schreibt jetzt in das Notizbuch: Der andere hat es freigegeben
+edit-lost = Die letzte Änderung war nicht möglich und wurde verworfen: { $error }
+save-stopped = Speichern abgebrochen: Ein anderes Notizbuch wurde geöffnet
+waits-log = Einige Ihrer Änderungen warten auf das Speichern: Das Protokoll mit den zugehörigen Inhalten ist derzeit nicht im Ordner
+nothing-to-save = Nichts zu speichern
+saved-in = In „{ $name }“ gespeichert
+saved-files = { $n ->
+    [one] 1 Datei gespeichert
+   *[other] { $n } Dateien gespeichert
+  }
+saved-but-name = { $n ->
+    [one] 1 Datei gespeichert, aber nicht der Name „{ $name }“: Er wurde abgelehnt
+   *[other] { $n } Dateien gespeichert, aber nicht der Name „{ $name }“: Er wurde abgelehnt
+  }
+log-back = Das Protokoll dieses Geräts ist wieder lesbar. Die Bearbeitung geht weiter
+saving-failed = Speichern fehlgeschlagen: { $why }
+saving-failed-trying = Speichern fehlgeschlagen: { $why }. Neuer Versuch folgt
+log-changing = Das Protokoll dieses Geräts wird laufend von anderer Seite geändert; bitte versuchen Sie es erneut
+open-again = Erneut öffnen
+search = Suchen
+search-settings = Einstellungen durchsuchen
+settings-categories = Einstellungskategorien
+writing = Schreiben
+about = Info
+theme = Design
+theme-text = Farben des Fensters. Seiten behalten ihre eigenen.
+theme-auto = Automatisch
+toolbar-position = Position der Werkzeugleiste
+toolbar-position-text = Wo Stifte und Werkzeuge neben der Seite liegen.
+touch = Touch
+touch-text = Was ein Finger tut, während ein Werkzeug ausgewählt ist. „Automatisch“ zeichnet, bis ein Stift verwendet wird.
+automatic = Automatisch
+draw = Zeichnen
+pressure-text = Wie stark festeres Drücken Stift- und Bleistiftstriche verbreitert.
+version = Version
+copy-details = Details kopieren
+details-copied = Details kopiert
+renderer = Grafikausgabe
+not-started = Nicht gestartet
+no-notebook-open = Kein Notizbuch geöffnet.
+your-data = Ihre Daten
+your-data-text = Notizbücher bleiben in diesem Browser und in dem Ordner, den Sie geöffnet haben. Nichts wird hochgeladen.
+licenses = Lizenzen
+license-line = oxnote: MIT oder Apache 2.0. Noto Sans:
+close-settings = Einstellungen schließen
+search-results = Suchergebnisse
+no-setting = Keine Einstellung passt zu „{ $query }“.
 keys-or = oder
 key-alt = Alt
 key-mac-alt = ⌥
@@ -293,3 +472,14 @@ words-tool = Werkzeug
 words-highlighter = Marker markieren
 words-open = laden importieren
 words-trace = Leistung Aufzeichnung
+words-shortcut = Tastatur Tastenkombination Kürzel Taste
+words-theme = System automatisch dunkel hell Modus Farbe Nacht Tag Aussehen
+words-language = Sprache Deutsch Englisch
+words-toolbar = Symbolleiste Werkzeuge Stiftleiste Seite Leiste Anordnung Linkshänder Rechtshänder
+words-touch = Finger Hand Handballen verschieben scrollen zeichnen Tablet
+words-pressure = Eingabestift Dicke Breite Empfindlichkeit Kurve
+words-version = Stand Ausgabe Nummer Aktualisierung
+words-renderer = Grafik Treiber Grafikkarte
+words-notebook = Seiten Warnungen Ordner Speicher speichern Ort schreibgeschützt vorübergehend
+words-data = Datenschutz Daten hochladen Cloud Netzwerk
+words-licenses = Lizenz Schrift Urheberrecht rechtlich

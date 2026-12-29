@@ -162,7 +162,7 @@ async function pickFolder(page, dir, { leaveOut = [], extra = [], lose = false }
   );
   await page.click("label:has(#pick-folder)");
   if (lose) await page.click("#ask .danger");
-  await page.waitForFunction(() => /pages|trying again$/.test(document.getElementById("status").textContent), null, {
+  await page.waitForFunction(() => /\d pages?, |trying again$/.test(document.getElementById("status").textContent), null, {
     timeout: 30000,
   });
   await expandAll(page);
@@ -176,7 +176,7 @@ const deviceOf = (page) => page.evaluate(() => JSON.parse(localStorage.getItem("
 async function saveAndRead(page) {
   await page.evaluate(() => (document.getElementById("status").textContent = ""));
   await page.click("#save");
-  await page.waitForFunction(() => /^sav(ed \d+ files|ing failed)/.test(document.getElementById("status").textContent));
+  await page.waitForFunction(() => /^sav(ed \d+ files?|ing failed)/.test(document.getElementById("status").textContent));
   const status = await page.textContent("#status");
   check(status.startsWith("saved"), `save: ${status}`);
   return page.evaluate(() => {
@@ -667,11 +667,13 @@ async function markerOnFilesChecks(browser, errors) {
 
 server.listen(0, async () => {
   // PW_CHANNEL=msedge or chrome runs an installed browser instead of Playwright's own (local runs)
-  const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args:["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] });
+  // the texts the checks look for are the English ones, whatever the machine speaks
+  const args = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--lang=en-US"];
+  const browser = await chromium.launch({ channel: process.env.PW_CHANNEL, args });
   try {
     const errors = [];
     const only = process.env.ONLY;
-    const around = ["shell", "pages", "overlays"];
+    const around = ["shell", "pages", "overlays", "language"];
     for (const part of around.filter((name) => !only || only === name)) {
       await require(`./${part}.js`)({ start: () => start(browser, errors), check, open, pickFolder, notebook, penStroke });
     }
@@ -758,7 +760,7 @@ server.listen(0, async () => {
     });
     const crashStatus = await page.textContent("#status");
     check(
-      /crash\.one/.test(crashStatus) && !/pages/.test(crashStatus),
+      /crash\.one/.test(crashStatus) && !/\d pages?, /.test(crashStatus),
       `a fuzz crash input shows an error: ${crashStatus}`,
     );
 
@@ -793,7 +795,7 @@ server.listen(0, async () => {
     await page.evaluate(() => window.oxnote.setTool("hand"));
 
     await pickFolder(page, notebook);
-    check(/pages/.test(await page.textContent("#status")), "notebook folder opens");
+    check(/\d pages?, /.test(await page.textContent("#status")), "notebook folder opens");
     const startZoom = await page.evaluate(() => window.oxnote.viewer().zoom());
     check(startZoom === 1, `a page opens at 100 % like OneNote, not fitted to the width (zoom ${startZoom})`);
 
@@ -1113,7 +1115,7 @@ server.listen(0, async () => {
       return s && !/^reading/.test(s);
     });
     const notOpened = await page.textContent("#status");
-    check(!/pages/.test(notOpened), `a folder without a notebook does not open: ${notOpened}`);
+    check(!/\d pages?, /.test(notOpened), `a folder without a notebook does not open: ${notOpened}`);
     check(await page.isDisabled("#save"), "the notebook still open was saved");
     await penStroke(page, 0.5, 0.4);
     check(!(await page.isDisabled("#save")), "and can still be saved");
@@ -1176,7 +1178,7 @@ server.listen(0, async () => {
       return window.__oxnoteFs.files("Other.oxnote").map((f) => `${f.path}:${f.bytes.length}`);
     }, otherFiles);
     await page.click("label:has(#pick-folder)");
-    await page.waitForFunction(() => /pages/.test(document.getElementById("status").textContent), null, {
+    await page.waitForFunction(() => /\d pages?, /.test(document.getElementById("status").textContent), null, {
       timeout: 30000,
     });
     await page.evaluate(() => (window.__oxnoteFs.delayMs = 0));
@@ -1278,7 +1280,7 @@ server.listen(0, async () => {
       ],
     });
     const syncOpened = await syncPage.textContent("#status");
-    check(/^\d+ pages/.test(syncOpened), `a notebook with sync problems opens: ${syncOpened}`);
+    check(/^\d+ pages?, /.test(syncOpened), `a notebook with sync problems opens: ${syncOpened}`);
     const syncLabel = await syncPage.textContent("#sync-button");
     check(syncLabel === "Sync: 3 sync problems", `the Sync button shows the summary: ${syncLabel}`);
     check(await syncPage.isHidden("#sync"), "the sync panel starts closed");
@@ -2659,7 +2661,7 @@ server.listen(0, async () => {
     check(pdfAsset !== undefined, "the test notebook has a PDF asset");
     const noPdfPage = await start(browser, errors);
     await pickFolder(noPdfPage, notebook, { leaveOut: [pdfAsset] });
-    check(/^\d+ pages/.test(await noPdfPage.textContent("#status")), "a notebook without its PDF opens");
+    check(/^\d+ pages?, /.test(await noPdfPage.textContent("#status")), "a notebook without its PDF opens");
     await noPdfPage.evaluate(() => {
       const v = window.oxnote.viewer();
       const take = v.take_tile_requests.bind(v);
@@ -2801,7 +2803,7 @@ server.listen(0, async () => {
         );
       };
       await checkReads("open");
-      const openSync = JSON.parse(await memPage.evaluate(() => window.oxnote.viewer().sync_status()));
+      const openSync = JSON.parse(await memPage.evaluate(() => window.oxnote.viewer().sync_status("en")));
       check(openSync.problems === 0, `sync status clean: ${openSync.summary}`);
       await checkReads("sync status");
       const imagesRow = await memPage.evaluate(() =>

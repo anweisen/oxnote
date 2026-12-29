@@ -46,29 +46,37 @@ the second language. Keep both embedded and measure the actual web download agai
 2026-12-29: Task 4 done. The desktop has no text of its own left, its allowances are gone. The pseudo-language in a real
 window showed the last one, the zoom badge.
 
-For task 3, translate the visible labels first, then mark the remaining technical tokens with a same-line
-`// i18n-ok:` reason. The check currently includes the following web cases.
-
-- `main.js` writing state (802), lock name (844), insert notice id (1307), width unit (1434) and build label (2318).
-- `shell.js` width unit (23) and section kind (181), `tree.js` CSS classes (65) and page kind (82).
-- `menu.js` tick icon (99), `notices.js` CSS classes (47) and warning icon (50).
-
-The web migration also needs singular forms for file, page and warning counts while opening and saving. The delete dialog plan is in the spec.
+2026-12-29: Task 3 done. The web viewer takes every text from the catalog, `cargo xtask i18n` has no allowances left.
+How and why: spec, "Web shell".
 
 ### M21-3 German and the language setting
 
-Status: desktop built 2026-12-29, web open (task 3). System language on Windows, macOS, Linux and in browsers, with regional forms (de-AT, de-CH) falling back
+Status: built 2026-12-29 (desktop and web). System language on Windows, macOS, Linux and in browsers, with regional forms (de-AT, de-CH) falling back
 to German and unknown ones to English. The setting search finds words of the shown language and English ones.
 
 The desktop offers System, Deutsch and English. The active window changes immediately. Other windows pick up the
 saved settings when activated, without polling or restarting. Each save merges only the changed fields under a
 file lock (see the spec, "Desktop shell"). The desktop has no setting search.
-The bars of a frame in which nothing changed, against `f7c95a4` (interleaved on one core, median): 2.00 us after
+On the desktop, the bars of a frame in which nothing changed, against `f7c95a4` (interleaved on one core, median): 2.00 us after
 2.04 us before on a page with 1 stroke, 1.99 us after 1.98 us before with 5,000 strokes.
 Not tested: the system language and the look on real Windows and macOS.
 
-For the web: use `oxnote_i18n::choice` and `set_choice` with the same `Settings` JSON. The messages the desktop added
-(tools, commands, settings, notices, key names) are named by meaning and are there to be shared.
+The web viewer offers the same setting in its settings dialog, changes without reloading, and tabs keep each other's
+choices (see the spec, "Web shell").
+Web, against `4c66aac` (2026-12-29, headless Chromium, the two builds alternated):
+
+- Download (gzip -9 per file: the page's scripts, styles and HTML, `pkg`'s texts, glue and wasm): 5,826,683 bytes
+  after 5,798,107, +28,576 (0.5 %): the wasm module +15,270, `texts.js` 7,602, `failed.js` 193, the rest scripts.
+- Start to "ready" on localhost: 2.6 +- 2.6 ms earlier than before the languages (120 paired loads, about 172 ms). The
+  texts alone made it 3 to 4 ms later: the document is read 8 ms later, and the version check of the scripts waited for
+  that. The check now starts in the head, and the modules load all at once after it, instead of in a chain of imports.
+  First paint is not later.
+- Page list with 5,050 rows (first fill, refresh, 300 scroll steps, filter): unchanged within the noise.
+- Pen event to frame: no code on that path changed; the work budgets of the browser test (`web/test/budgets.js`) pass.
+
+For M21-4, seen in German: the sync button's label is cut at 1200 px (its tooltip has it), at 390 px the settings'
+categories need scrolling sideways and "Nur in diesem Tab" covers part of the Insert button.
+Not tested: Firefox, Safari, key names on macOS, real Windows.
 
 ### M21-4 Layout with longer texts
 

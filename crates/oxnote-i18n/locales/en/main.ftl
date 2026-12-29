@@ -168,7 +168,7 @@ sync-read-only = Sync: read-only
 sync-import = This notebook is imported from OneNote and is not synced.
 no-notebook = no notebook
 no-pages = This notebook has no pages.
-loading = Loading...
+loading = Loading…
 loading-file = Loading { $name }...
 loading-path = loading { $path }
 key-ctrl = Ctrl
@@ -254,6 +254,185 @@ scroll-sideways = Scroll sideways
 context-menu = Context menu
 search-the-settings = Search the settings
 frame-trace = Frame trace
+cmd-open-files = Open files
+cmd-insert-web = Insert
+insert-title = Insert images or PDFs
+save-count = Save ({ NUMBER($n) })
+close-sync = Close sync
+writing-tools = Writing tools
+pen-settings = Pen settings
+previous-tools = Previous tools
+more-tools = More tools
+tools-top = Tools at the top
+tools-left = Tools on the left
+tools-right = Tools on the right
+find-page = Find page…
+find-page-label = Find page by title
+clear = Clear
+new-page-below = New page below
+new-section = New section
+new-section-below = New section below
+new-group = New group
+page = Page
+pages = Pages
+page-list = Page list
+page-list-width = Width of the page list
+section = Section
+window = Window
+text-box = Text box
+page-title = Page title
+name-field = Name
+subpages-of = Subpages of { $name }
+no-page-called = No page is called "{ $query }".
+in-place = in { $name }
+tree-section = { $name }, section
+tree-group = { $name }, section group
+tree-section-in = { $name }, section, in { $place }
+tree-group-in = { $name }, section group, in { $place }
+name-deleted = "{ $name }" was deleted.
+name-deleted-lost = "{ $name }" was deleted. The new name "{ $typed }" is lost.
+name-away = "{ $name }" is not in the notebook at the moment. It can be renamed when it is back.
+expand-all = Expand all
+collapse-all = Collapse all
+open = Open
+rename = Rename
+rename-page = Rename page
+delete = Delete
+delete-more = Delete…
+indent = Indent
+outdent = Outdent
+first-page-here = First page here
+top-level = Top level
+insert-image = Insert image or PDF…
+select-all = Select all
+paste-refused = The browser did not allow pasting from here. Press { $keys } instead.
+not-cut = Not cut: the text was changed or closed meanwhile.
+not-copied = Not copied: the text was changed or closed meanwhile.
+not-pasted = Not pasted: the text was changed or closed meanwhile.
+writing-settings = Writing settings…
+show-page-list = Show page list
+hide-page-list = Hide page list
+settings-more = Settings…
+delete-title = Delete "{ $name }"?
+delete-changed = It was changed meanwhile.
+delete-with-one = { $a } will be deleted with it.
+delete-with-two = { $a } and { $b } will be deleted with it.
+delete-with-three = { $a }, { $b } and { $c } will be deleted with it.
+delete-forever = This cannot be undone.
+section-count = { $n ->
+    [one] 1 section
+   *[other] { $n } sections
+  }
+subpage-count = { $n ->
+    [one] 1 subpage
+   *[other] { $n } subpages
+  }
+stroke-count = { $n ->
+    [one] 1 stroke
+   *[other] { $n } strokes
+  }
+hint-title = Open a notebook
+hint-open = Open or drop an oxnote folder, a OneNote folder or .one files.
+hint-private = Nothing leaves this browser.
+notices = Notices
+cancel = Cancel
+crashed = oxnote stopped working. What was not saved is lost. The page has to be loaded again
+load-again = Load again
+load-failed = oxnote could not be loaded.
+crash-saving = saving still goes on. The page is loaded again as soon as it is done
+no-gpu = no WebGPU or WebGL2: { $error }
+cannot-draw = This browser cannot draw notebooks: it has neither WebGPU nor WebGL2.
+ready = ready | { $backend }
+reading-files = { $n ->
+    [one] reading 1 file…
+   *[other] reading { $n } files…
+  }
+saving-before = saving { $name } before the other notebook opens…
+name-refused = the name "{ $name }" was refused
+no-folder = it was not opened from a folder this page may write to
+still-edited = somebody still edits it
+lose-title = Open the other notebook and lose edits?
+lose-since-opened = Everything changed in "{ $name }" since it was opened would be lost. It cannot be saved: { $why }.
+lose-since-saved = Everything changed in "{ $name }" since it was saved at { $time } would be lost. It cannot be saved: { $why }.
+lose-edits = Lose edits
+stay = Stay
+save-and-open = Save and open
+not-opened-unsaved = not opened: the open notebook has edits that are not saved ({ $why })
+not-opened = not opened: { $error }
+log-gone = the notebook's log is not in its folder any more
+opened-status = { $pages }, { $warnings }, opened in { NUMBER($ms) } ms | { $backend }
+opened-facts = { $pages }, { $warnings }, opened in { NUMBER($ms) } ms.
+opened-warnings = { $n ->
+    [one] Opened with 1 warning
+   *[other] Opened with { $n } warnings
+  }
+name-and-more = { $name } and { NUMBER($n) } more
+insert-other-page = { $name } not inserted: another page was opened
+inserted = inserted { $name }
+image-too-large = { $name }: image too large ({ NUMBER($width) } x { NUMBER($height) } pixels, at most { NUMBER($max) } megapixels)
+copy-refused = the browser did not allow copying
+not-in-folder = not in the folder
+not-downloaded-cloud = not downloaded yet (cloud placeholder)
+temporary-edits = Temporary edits
+folder = Folder
+edits-paused = Edits paused
+temporary-title = Edits stay in this tab. Open a writable folder to save changes.
+facts-temporary = Edits stay in this tab. Open a writable folder to save them.
+facts-folder = Saved in the folder "{ $name }".
+facts-onenote = OneNote files are read-only.
+taking-over = this tab takes the notebook over, it reads what the other one wrote
+folder-unreadable = read-only: no other tab writes this notebook, but its folder cannot be read now ({ $error })
+trying-again = { $why }, trying again
+paused-trying = edits are paused, trying again: { $cause }
+paused = edits are paused
+waiting-changes = { $why }. Your changes are waiting to be saved
+tab-writes = this tab writes the notebook now: the other one let go of it
+edit-lost = the last edit could not be done and is not kept: { $error }
+save-stopped = save stopped: another notebook was opened
+waits-log = some of your changes are waiting to be saved: the log with what they change is not in the folder now
+nothing-to-save = Nothing to save
+saved-in = Saved in "{ $name }"
+saved-files = { $n ->
+    [one] saved 1 file
+   *[other] saved { $n } files
+  }
+saved-but-name = { $n ->
+    [one] saved 1 file, but not the name "{ $name }": it was refused
+   *[other] saved { $n } files, but not the name "{ $name }": it was refused
+  }
+log-back = this device's log can be read again, edits go on
+saving-failed = saving failed: { $why }
+saving-failed-trying = saving failed: { $why }, trying again
+log-changing = somebody else keeps changing this device's log, try again
+open-again = Open again
+search = Search
+search-settings = Search settings
+settings-categories = Settings categories
+writing = Writing
+about = About
+theme = Theme
+theme-text = Colours of the window. Pages keep their own.
+theme-auto = Auto
+toolbar-position = Tool bar position
+toolbar-position-text = Where pens and tools sit beside the page.
+touch = Touch
+touch-text = What one finger does while a tool is selected. Automatic draws until a pen is used.
+automatic = Automatic
+draw = Draw
+pressure-text = How much pressing harder widens pen and pencil strokes.
+version = Version
+copy-details = Copy details
+details-copied = Details copied
+renderer = Renderer
+not-started = Not started
+no-notebook-open = No notebook is open.
+your-data = Your data
+your-data-text = Notebooks stay in this browser and in the folder you opened. Nothing is uploaded.
+licenses = Licenses
+license-line = oxnote: MIT or Apache 2.0. Noto Sans:
+close-settings = Close settings
+search-results = Search results
+no-setting = No setting matches "{ $query }".
 keys-or = or
 key-alt = Alt
 key-mac-alt = ⌥
@@ -286,3 +465,14 @@ words-tool = tool
 words-highlighter = marker
 words-open = load import
 words-trace = trace performance frame
+words-shortcut = keyboard shortcut key
+words-theme = auto system automatic dark light mode colour color night day look
+words-language = language german english
+words-toolbar = toolbar tools dock side bar layout left-handed right-handed
+words-touch = finger hand palm rejection pan scroll draw tablet
+words-pressure = stylus thickness width sensitivity curve response
+words-version = build release number update
+words-renderer = graphics gpu webgpu webgl backend driver card
+words-notebook = pages warnings folder storage save location read-only temporary facts
+words-data = privacy data upload cloud network
+words-licenses = license open source mit apache mpl font noto copyright legal

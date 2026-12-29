@@ -18,7 +18,10 @@ use oxnote_editor::{
   CommandHost, CommandQueue, Dropped, Editor, EditorError, KeyGroup, Motion, PointerKind, Presets, Sample, Settings,
   TextCaret, TextLinesRequest, TextPos, Tool, ToolSettings, UndoBatch,
 };
+use oxnote_i18n::Lang;
 use oxnote_pdf::PageLines;
+use oxnote_store::Store;
+use serde_json::Value;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::js_sys::{Function, Promise, Uint8Array, Uint8ClampedArray};
@@ -31,7 +34,9 @@ use crate::notebook::{
   AssetFetch, FolderNews, HeldLocks, Inserted, Opened, PageStorage, TreeRefusal, lock_candidates, open_files,
   tree_from_index,
 };
+use crate::said::{self, Reason, Why, sync_json};
 use crate::scroll;
+use crate::settings::merge;
 use crate::tiles::{Rendering, Strips, TicketBook, TileRenderer, may_start};
 
 /// Time between two displayed frames.
@@ -111,6 +116,8 @@ extern "C" {
   fn new(message: &str) -> CodedError;
   #[wasm_bindgen(method, setter)]
   fn set_code(this: &CodedError, code: &str);
+  #[wasm_bindgen(method, setter)]
+  fn set_said(this: &CodedError, said: &str);
 }
 
 /// The page header's date in the browser's locale and time zone: the long date and the short time.
@@ -126,11 +133,17 @@ fn format_header_date(created_ms: i64) -> HeaderDate {
 
 /// An `Error` with a `code` if there is one ([`TreeRefusal::code`]).
 fn refusal(why: TreeRefusal) -> JsValue {
-  let error = CodedError::new(&why.message);
+  let error = CodedError::new(&why.why.to_string());
+  error.set_said(&why.why.said());
   if let Some(code) = why.code {
     error.set_code(code);
   }
   error.into()
+}
+
+/// An `Error` whose `said` has the text in every language.
+fn thrown(why: impl Into<Why>) -> JsValue {
+  refusal(TreeRefusal::from(why.into()))
 }
 
 fn js_err(e: impl std::fmt::Display) -> JsValue {
@@ -171,12 +184,14 @@ pub struct Viewer {
   tool: Option<Tool>,
   /// What the last `pointer_down` draws with.
   how: How,
-  error: Option<String>,
+  error: Option<Why>,
   /// The selection is being dragged: its strokes are lifted on the canvas.
   dragging: bool,
   /// Which pointer draws, pans or zooms (fingers pan once a pen was seen).
   router: InputRouter,
   settings: Settings,
+  /// What this tab last saw in the browser's storage.
+  stored_settings: Settings,
   /// Scroll bounds, the wheel zoom animation and the touch fling.
   nav: Navigator,
   version: scroll::ViewVersion,
@@ -437,7 +452,7 @@ impl Gpu {
     }
     let config = surface
       .get_default_config(&adapter, w.max(1), h.max(1))
-      .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?;
+      .ok_or_else(|| js_err("the canvas surface is not supported by this adapter"))?; // i18n-ok: diagnostic
     surface.configure(&device, &config);
     Ok(Gpu {
       surface,
@@ -500,6 +515,7 @@ impl Viewer {
       },
       router: InputRouter::default(),
       settings: Settings::default(),
+      stored_settings: Settings::default(),
       nav: Navigator::default(),
       version: scroll::ViewVersion::default(),
       mouse_pan: None,
@@ -699,9 +715,9 @@ impl Viewer {
   }
 
   /// An asset from `take_asset_requests` could not be read: it shows as missing and is listed in the sync status.
-  pub fn asset_unavailable(&mut self, path: &str, error: &str) {
+  pub fn asset_unavailable(&mut self, path: &str, error: Option<String>) {
     let Some(opened) = &mut self.opened else { return };
-    opened.asset_unavailable(path, error);
+    opened.asset_unavailable(path, error.map_or(Reason::NotInFolder, Reason::Other));
     self.on_both(|v| {
       let Some(opened) = &mut v.opened else { return };
       let (tiles, images) = v.lazy.unavailable(path, opened);
@@ -776,11 +792,12 @@ impl Viewer {
     self.opened.as_ref().is_some_and(|o| o.is_saved(path, bytes))
   }
 
-  /// The folder cannot be read now: edits pause until a [`Self::follow`] can.
-  pub fn pause(&mut self, reason: &str) {
+  /// The folder cannot be read now: edits pause until a [`Self::follow`] can. `said`: the error's text in every
+  /// language, if it is one of ours.
+  pub fn pause(&mut self, reason: &str, said: Option<String>) {
     self.flush_commands(None);
     if let Some(opened) = &mut self.opened {
-      opened.pause(reason);
+      opened.pause(said.map_or_else(|| Reason::from(reason), Reason::Said));
       self.apply_delta();
     }
   }
@@ -839,9 +856,9 @@ impl Viewer {
     let news = std::mem::take(&mut self.news);
     self.flush_commands(None);
     let Some(opened) = &mut self.opened else {
-      return Err(js_err("no notebook is open"));
+      return Err(js_err("no notebook is open")); // i18n-ok: the page does not call without one
     };
-    let installation = opened.follow(news, stored.as_deref()).map_err(js_err);
+    let installation = opened.follow(news, stored.as_deref()).map_err(thrown);
     let (rows, pages) = tree_from_index(&opened.editor.index());
     let page = opened.editor.page_id();
     self.pages = pages;
@@ -861,7 +878,7 @@ impl Viewer {
   pub fn tree_edit(&mut self, command: &str) -> Result<String, JsValue> {
     self.before_tree().map_err(|why| refusal(why.into()))?;
     let Some(opened) = &mut self.opened else {
-      return Err(js_err("no notebook is open"));
+      return Err(js_err("no notebook is open")); // i18n-ok: the page does not call without one
     };
     let before = opened.editor.page_id();
     let done = opened.tree_edit(command, wall_ms());
@@ -891,8 +908,8 @@ impl Viewer {
 
   /// Has what was typed and drawn done, which a command on the tree comes after. Fails, with what waits left waiting,
   /// while edits are paused.
-  fn before_tree(&mut self) -> Result<(), String> {
-    match self.paused() {
+  fn before_tree(&mut self) -> Result<(), Why> {
+    match self.refusal_why() {
       Some(why) => Err(why),
       None => self.settle_input(false),
     }
@@ -902,9 +919,9 @@ impl Viewer {
   /// `revision` being the `expect` of the delete. Text and a stroke in progress are stored first, as for
   /// [`Self::tree_edit`]. Reads no page.
   pub fn tree_facts(&mut self, id: &str) -> Result<String, JsValue> {
-    self.before_tree().map_err(js_err)?;
-    let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?;
-    let facts = opened.tree_facts(id, wall_ms()).map_err(js_err);
+    self.before_tree().map_err(thrown)?;
+    let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?; // i18n-ok: the page does not call without one
+    let facts = opened.tree_facts(id, wall_ms()).map_err(thrown);
     self.apply_delta();
     facts
   }
@@ -956,11 +973,11 @@ impl Viewer {
     let files = std::mem::take(&mut self.files);
     let lazy = std::mem::take(&mut self.asset_meta);
     let mut opened =
-      open_files(files, std::mem::take(&mut self.unreadable), &self.installation, lazy).map_err(js_err)?;
+      open_files(files, std::mem::take(&mut self.unreadable), &self.installation, lazy).map_err(thrown)?;
     self.settings.apply(&mut opened.editor);
     // the toolbar keeps its tool, the new editor starts with the pen
     if let Some(tool) = self.tool {
-      opened.editor.set_tool(tool).map_err(js_err)?;
+      opened.editor.set_tool(tool).map_err(thrown)?;
     }
     let (rows, pages) = tree_from_index(&opened.editor.index());
     self.opened = Some(opened);
@@ -1018,8 +1035,8 @@ impl Viewer {
     // what is held is for the page that is open
     let held = !self.held.is_empty() && opened.editor.page_id().is_some_and(|open| open != *id);
     let why = match held.then(|| opened.edit_refusal()).flatten() {
-      Some(why) => Err(why),
-      None => opened.editor.open_page(*id).map_err(|e| e.to_string()),
+      Some(why) => Err(Why::from(why)),
+      None => opened.editor.open_page(*id).map_err(Why::from),
     };
     match why {
       Ok(()) => self.page_opened(),
@@ -1125,15 +1142,14 @@ impl Viewer {
   }
 
   /// The sync status of a notebook folder as JSON `{summary, problems, lines: [{level, text}]}` (`level`: `ok`,
-  /// `info`, `problem`); `None` for OneNote files.
-  pub fn sync_status(&self) -> Option<String> {
-    let status = self.opened.as_ref()?.sync_status()?;
-    let json = serde_json::json!({
-      "summary": status.summary(),
-      "problems": status.problems(),
-      "lines": status.lines(),
-    });
-    Some(json.to_string())
+  /// `info`, `problem`) in the language of the tag `lang`; `None` for OneNote files.
+  pub fn sync_status(&self, lang: &str) -> Option<String> {
+    let opened = self.opened.as_ref()?;
+    let status = opened.sync_status()?;
+    let header = opened.editor.store().and_then(Store::header_error);
+    let none = Default::default();
+    let reasons = opened.unreadable().unwrap_or(&none);
+    Some(sync_json(said::language(lang), status, header.as_ref(), reasons))
   }
 
   /// How many operations the open notebook folder has: while that stays, no edit changed the sync status.
@@ -1142,9 +1158,10 @@ impl Viewer {
     store.map_or(0.0, |s| s.op_count() as f64)
   }
 
-  /// Why edits are refused before they start (this device's log cannot be read), `None` while they may start.
+  /// Why edits are refused before they start (this device's log cannot be read), in every language; `None` while they
+  /// may start.
   pub fn paused(&self) -> Option<String> {
-    self.opened.as_ref()?.edit_refusal()
+    Some(self.refusal_why()?.said())
   }
 
   /// Whether the open notebook can be edited (a notebook folder, not OneNote files).
@@ -1375,6 +1392,7 @@ impl Viewer {
   /// The settings of this browser as `settings` gave them; whatever is missing or invalid gets its default.
   pub fn set_settings(&mut self, json: &str) {
     self.settings = Settings::parse(json);
+    self.stored_settings = self.settings;
     self.router = InputRouter::new(self.settings.touch, self.settings.pen_seen);
     if let Some(o) = &mut self.opened {
       self.settings.apply(&mut o.editor);
@@ -1383,12 +1401,42 @@ impl Viewer {
 
   /// The settings to keep in this browser: the writing tools' presets, what touch does, whether a pen was seen.
   pub fn settings(&self) -> String {
-    let now = Settings {
+    self.current_settings().to_json()
+  }
+
+  fn current_settings(&self) -> Settings {
+    Settings {
       touch: self.router.mode(),
       pen_seen: self.router.pen_seen(),
       ..self.settings
-    };
-    now.to_json()
+    }
+  }
+
+  /// `tag`: a language of the page's texts, anything else follows the browser.
+  pub fn set_language(&mut self, tag: &str) {
+    oxnote_i18n::set_choice(&mut self.settings, Lang::from_tag(tag));
+  }
+
+  /// Takes over what another tab stored (`stored`, the document of the settings), keeping what was chosen here and is not
+  /// stored yet, field by field. Returns the document to store. A tool's presets apply from its next stroke on.
+  pub fn merge_settings(&mut self, stored: &str) -> String {
+    let current = self.current_settings();
+    let document = serde_json::from_str::<Value>(stored).ok().filter(Value::is_object);
+    let (merged, stored) = merge(&self.stored_settings, &current, document);
+    let settings = Settings::from_value(&merged);
+    let router = (current.touch, current.pen_seen) != (settings.touch, settings.pen_seen);
+    self.settings = settings;
+    self.stored_settings = stored;
+    if router {
+      self.router = InputRouter::new(settings.touch, settings.pen_seen);
+    }
+    self.apply_settings();
+    merged.to_string()
+  }
+
+  /// The document that [`Self::merge_settings`] gave is stored.
+  pub fn settings_stored(&mut self) {
+    self.stored_settings = self.current_settings();
   }
 
   /// What the selected writing tool offers and has chosen, as JSON `{colors: [{name, css, on}], widths: [{mm, dot,
@@ -1409,7 +1457,7 @@ impl Viewer {
     Some(row.to_string())
   }
 
-  /// Pen pressure choices for the Settings panel, as JSON `[{name, label, description, on}]`.
+  /// Pen pressure choices for the Settings panel, as JSON `[{name, on}]`: the page has their texts.
   pub fn pressure_options(&self) -> String {
     let current = self.settings.pressure_response();
     let options: Vec<_> = PRESSURE_OPTIONS
@@ -1417,8 +1465,6 @@ impl Viewer {
       .map(|o| {
         serde_json::json!({
           "name": o.name,
-          "label": o.label,
-          "description": o.description,
           "on": o.response == current,
         })
       })
@@ -1941,7 +1987,7 @@ impl Viewer {
   pub fn insert_file(&mut self, name: String, bytes: Vec<u8>) -> Result<String, JsValue> {
     self.flush_commands(None);
     self.finish_switch();
-    let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?;
+    let opened = self.opened.as_mut().ok_or_else(|| js_err("no notebook is open"))?; // i18n-ok: the page does not call without one
     let left = self.view.to_page(Point::ZERO);
     let right = self.view.to_page(Point::new(self.view.size_px.0 as f32, 0.0));
     let at = Point::new(left.x + 24.0, left.y + 24.0);
@@ -1949,7 +1995,7 @@ impl Viewer {
     let _ = opened.editor.take_delta();
     self.prepare();
     self.show_wet();
-    match inserted.map_err(js_err)? {
+    match inserted.map_err(thrown)? {
       Inserted::Pdf(_) => Ok("pdf".into()),
       Inserted::Image(_) => Ok("image".into()),
     }
@@ -2166,9 +2212,9 @@ impl Viewer {
     self.canvas.rest();
   }
 
-  /// The last editing error, if any (cleared when read).
+  /// The last editing error, if any (cleared when read), in every language.
   pub fn take_error(&mut self) -> Option<String> {
-    self.error.take()
+    self.error.take().map(|why| why.said())
   }
 
   /// Steps queued commands, the zoom animation, glide and fling, then draws a frame. `start_ms`: the browser's time
@@ -2296,9 +2342,13 @@ impl Viewer {
     Some(Preview { tip, at })
   }
 
+  fn refusal_why(&self) -> Option<Why> {
+    self.opened.as_ref()?.edit_refusal().map(Why::from)
+  }
+
   /// True (and the reason is the next `take_error`) while edits are paused: an edit started now could not be saved.
   fn refuse_paused(&mut self) -> bool {
-    let Some(why) = self.paused() else { return false };
+    let Some(why) = self.refusal_why() else { return false };
     self.note_error(why);
     true
   }
@@ -2723,7 +2773,7 @@ impl Viewer {
   /// Has everything done that was typed or drawn until now, also for a page that is still being opened, or says why
   /// something of it could not be. That page has to be laid out for it, at once, so without `caret` only for what edits
   /// it; with it also for what opens a text box or moves in it.
-  fn settle_input(&mut self, caret: bool) -> Result<(), String> {
+  fn settle_input(&mut self, caret: bool) -> Result<(), Why> {
     let before = self.error.take();
     let waits = |p: &Preparing| p.has_edits || caret && !p.kept.is_empty();
     if self.preparing.as_ref().is_some_and(waits) {
@@ -2742,7 +2792,7 @@ impl Viewer {
   }
 
   /// For [`Self::take_error`], which gets the first of several: the others can come from it.
-  fn note_error(&mut self, why: String) {
+  fn note_error(&mut self, why: Why) {
     self.error.get_or_insert(why);
   }
 
@@ -2787,7 +2837,7 @@ impl Viewer {
     self.commands_ran |= !p.kept.is_empty();
     if p.has_edits
       && self.opened.as_ref().is_some_and(|o| o.stores_edits())
-      && let Some(why) = self.paused()
+      && let Some(why) = self.refusal_why()
       && let Some(page) = self.opened.as_ref().and_then(|o| o.editor.page_id())
     {
       self.note_error(why);
@@ -2983,7 +3033,7 @@ impl Viewer {
     let now = wall_ms();
     opened.editor.set_zoom(self.view.zoom);
     if let Err(e) = opened.edit(now, f) {
-      self.note_error(e.to_string());
+      self.note_error(e.into());
     }
   }
 
@@ -3591,7 +3641,7 @@ impl CommandHost for WebCommandHost<'_> {
 
   fn record_result(&mut self, res: Result<(), EditorError>) {
     if let Err(e) = res {
-      self.viewer.note_error(e.to_string());
+      self.viewer.note_error(e.into());
     }
   }
 }

@@ -127,3 +127,47 @@ fn string_literal_error() {
       .contains("string literal")
   );
 }
+
+#[test]
+fn javascript_has_the_arguments_of_rust() {
+  let en = "a = He said \"<b>\"\nb = { $name }!\nc = { NUMBER($w) } x { NUMBER($h) }\nd = { $n ->\n [one] 1 page\n *[other] { $n } pages\n }";
+  let files = [
+    ("en".to_string(), format!("# @name English\n{en}")),
+    ("de".to_string(), format!("# @name Deutsch\n{en}")),
+  ];
+  let page = |src: &str| vec![("page.js".to_string(), format!("window.oxLang; {src}"))];
+  let all = page("t.a, t.b(1), t.c(1), t.d(1)");
+  let (js, _) = generator::javascript(&files, &all, false).unwrap();
+  for part in [
+    "languages: [[\"de\", \"Deutsch\"], [\"en\", \"English\"], ]",
+    "a: \"He said \\\"\\x3cb>\\\"\",",
+    "b: (arg_name) => String(arg_name) + \"!\",",
+    "c: ({ h: arg_h, w: arg_w }) => String(arg_w) + \" x \" + String(arg_h),",
+    "d: (arg_n) => arg_n === 1 ? \"1 page\" : count(arg_n) + \" pages\",",
+  ] {
+    assert!(js.contains(part), "{part}\n{js}");
+  }
+  assert!(!js.contains("pseudo"));
+  let (pseudo, _) = generator::javascript(&files, &all, true).unwrap();
+  assert!(
+    pseudo.contains("\"pseudo\": ") && pseudo.contains("\"[\" + String(arg_name) + \"!]\""),
+    "{pseudo}"
+  );
+  let missing = [files[0].clone(), ("de".to_string(), "# @name Deutsch".to_string())];
+  assert!(generator::javascript(&missing, &all, false).is_err());
+
+  // only what the page names, and all of it
+  for (src, has) in [("t.a", "a:"), ("<p data-i18n-title=\"a\">", "a:"), ("t[`${x}`]", "")] {
+    let out = generator::javascript(&files, &page(src), false);
+    match out {
+      Ok((js, _)) => assert!(
+        js.contains(has) && !js.contains("b: (") && !has.is_empty(),
+        "{src}\n{js}"
+      ),
+      Err(e) => assert!(has.is_empty(), "{e}"),
+    }
+  }
+  for src in ["t.gone", "<p data-i18n=\"gone\">", "t[`gone_${x}`]"] {
+    assert!(generator::javascript(&files, &page(src), false).is_err(), "{src}");
+  }
+}

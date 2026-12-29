@@ -6,7 +6,7 @@ import { createPresenter } from "./beat.js";
 import { contacts, DRAWS, RESTS, SILENT } from "./contacts.js";
 import { sturdyBuffers, sturdyContexts } from "./gpu.js";
 import { ask, modalOpen } from "./modal.js";
-import { holdNotices, notice, noticed, solved } from "./notices.js";
+import { holdNotices, notice, noticed, solved, sentence } from "./notices.js";
 import { scrollBars } from "./scrollbars.js";
 import { closeSettings, openSettings, renderPressure, renderTouch, settingsOpen } from "./settings.js";
 import { newPage, newSubpage, panelOpened, preview, rowsChanged, shell, showEditable } from "./shell.js";
@@ -15,12 +15,25 @@ import { currentItem, itemOf, markPage, newName, outline, reveal, settleName } f
 const $ = (id) => document.getElementById(id);
 let canvas = $("canvas");
 
-// says what happened to screen readers. `kind`: "result" and "problem" are also shown as a notice (`shown`: in other
+const { t, live, lang } = window.oxLang;
+// A text the page shows is a function that gives it in the language of the moment, with its values taken when it was
+// made: what is on screen changes with the language
+const say = (text) => (typeof text === "function" ? text() : text);
+// what Rust said, in every language at once
+const rust = (json) => {
+  const all = JSON.parse(json);
+  return () => all[lang()] ?? all.en;
+};
+// why something failed: our words in the language, those of the browser and of libraries as they are
+const whyOf = (e) => e?.say ?? (e?.said ? rust(e.said) : () => messageOf(e));
+const failure = (text) => Object.assign(new Error(), { say: text });
+
+// says what happened (`text`: see `say`) to screen readers. `kind`: "result" and "problem" are also shown as a notice (`shown`: in other
 // words; `about`, `again`, `action`: see `notice`), "busy" on the page until the next word, "quiet" not at all
 function status(text, kind = "problem", { shown = text, about, again, action } = {}) {
-  $("status").textContent = text;
+  live($("status"), () => say(text));
   $("busy").hidden = kind !== "busy";
-  if (kind === "busy") $("busy").firstElementChild.textContent = text[0].toUpperCase() + text.slice(1);
+  if (kind === "busy") live($("busy").firstElementChild, () => sentence(say(text)));
   if (kind === "result" || kind === "problem") notice(shown, { problem: kind === "problem", about, again, action });
 }
 
@@ -156,6 +169,8 @@ const pointersDown = contacts({
     inking = pointersDown.drawing !== null;
     holdNotices(pointersDown.size > 0);
     if (!pointersDown.size && viewer) prepareMore();
+    // in a task of its own: the lift is being handled
+    if (!pointersDown.size && (takeLater || writeLater || deferred.length)) setTimeout(lifted);
   },
 });
 const steps = new MessageChannel();
@@ -306,10 +321,7 @@ function crashed() {
   for (const go of arrivals.splice(0)) go();
   if (leaving) return;
   holdNotices(false);
-  status("oxnote stopped working. What was not saved is lost. The page has to be loaded again", "problem", {
-    about: "crash",
-    action: { label: "Load again", run: loadAgain },
-  });
+  status(() => t.crashed, "problem", { about: "crash", action: { label: () => t.load_again, run: loadAgain } });
 }
 
 // a save that still runs may have all it needs, however long it takes
@@ -317,7 +329,7 @@ let leaving = false;
 async function loadAgain() {
   leaving = true;
   if (running || savingFor)
-    status("saving still goes on. The page is loaded again as soon as it is done", "problem", { about: "crash" });
+    status(() => t.crash_saving, "problem", { about: "crash" });
   for (let last; last !== saving; ) await Promise.allSettled([(last = saving)]);
   location.reload();
 }
@@ -380,9 +392,9 @@ async function readAsset(path) {
   assetReads++;
   assetReadsPeak = Math.max(assetReadsPeak, assetReads);
   try {
-    if (!file) throw new Error("not in the folder");
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    if (notebook === opens) viewer.provide_asset(path, bytes);
+    const bytes = file && new Uint8Array(await file.arrayBuffer());
+    // none: it is not in the folder
+    if (notebook === opens) bytes ? viewer.provide_asset(path, bytes) : viewer.asset_unavailable(path);
   } catch (e) {
     if (notebook === opens) viewer.asset_unavailable(path, e?.message || String(e));
   }
@@ -414,7 +426,7 @@ function sendLineRequests() {
 }
 
 function linesDone({ lines, asset, index, error }) {
-  if (error === "not open") {
+  if (error === "not open") { // i18n-ok: worker protocol
     workerAssets.delete(asset);
     viewer.pdf_lines_later(asset, index);
     redraw();
@@ -426,19 +438,19 @@ function sendTiles() {
   for (;;) {
     const jobs = requests(viewer.take_tile_requests());
     if (jobs.length === 0) return;
-    for (const t of jobs) {
-      if (failedAssets.has(t.asset)) {
-        viewer.tile_failed(t.ticket);
+    for (const job of jobs) {
+      if (failedAssets.has(job.asset)) {
+        viewer.tile_failed(job.ticket);
         continue;
       }
       // not read yet: the tile waits for the bytes; not in the folder: its tiles fail as inline, instead of being
       // asked for again every frame
-      if (!openInWorker(t.asset)) {
-        viewer.tile_without_bytes(t.ticket, t.asset);
+      if (!openInWorker(job.asset)) {
+        viewer.tile_without_bytes(job.ticket, job.asset);
         continue;
       }
-      workerTickets.set(t.ticket, t.asset);
-      worker.postMessage({ type: "render", ...t });
+      workerTickets.set(job.ticket, job.asset);
+      worker.postMessage({ type: "render", ...job });
     }
   }
 }
@@ -453,7 +465,7 @@ function tileDone({ data }) {
   if (data.rgba) {
     workerTiles++;
     shown = viewer.set_tile(data.ticket, data.width, data.height, data.rgba);
-  } else if (data.error === "not open") {
+  } else if (data.error === "not open") { // i18n-ok: worker protocol
     workerAssets.delete(asset);
     viewer.tile_unavailable(data.ticket);
   } else viewer.tile_failed(data.ticket);
@@ -558,7 +570,7 @@ function syncAfterEdits() {
 // the sync status of the open notebook folder: the header button's label and, while open, the side panel's lines
 // (none for OneNote files)
 function updateSync() {
-  const json = viewer?.sync_status();
+  const json = viewer?.sync_status(lang());
   syncStale = false;
   syncOps = viewer?.op_count();
   const button = $("sync-button");
@@ -570,7 +582,7 @@ function updateSync() {
     return;
   }
   const s = JSON.parse(json);
-  button.title = $("sync-summary").textContent = button.querySelector("span").textContent = `Sync: ${s.summary}`;
+  button.title = $("sync-summary").textContent = button.querySelector("span").textContent = t.sync_label(s.summary);
   button.setAttribute("aria-label", button.title);
   button.classList.toggle("warn", s.problems > 0);
   if ($("sync").hidden) return;
@@ -602,16 +614,16 @@ async function showSettings(category) {
   if (!modalOpen()) openSettings(category);
 }
 
-// how many pages there are and what opening them told
-let opened = "";
+// how many pages there are and what opening them told, see `say`
+let opened = null;
 
 const facts = () => [
-  opened,
-  viewer?.editable() && !folder && "Edits stay in this tab. Open a writable folder to save them.",
-  folder && `Saved in the folder "${folder.name}".`,
-  opened && !viewer?.editable() && "OneNote files are read-only.",
-  right.reason,
-].filter(Boolean).join(" ") || "No notebook is open.";
+  say(opened),
+  viewer?.editable() && !folder && t.facts_temporary,
+  folder && t.facts_folder(folder.name),
+  opened && !viewer?.editable() && t.facts_onenote,
+  say(right.reason),
+].filter(Boolean).join(" ") || t.no_notebook_open;
 
 async function copy(text, done) {
   try {
@@ -619,7 +631,7 @@ async function copy(text, done) {
     if (done) status(done, "result", { about: "clipboard" });
     return true;
   } catch {
-    status("the browser did not allow copying", "problem", { about: "clipboard" });
+    status(() => t.copy_refused, "problem", { about: "clipboard" });
     return false;
   }
 }
@@ -634,7 +646,7 @@ function treeEdit(command) {
     done = JSON.parse(viewer.tree_edit(JSON.stringify(command)));
   } catch (e) {
     if (e?.code === "changed") return "changed";
-    status(messageOf(e), "problem", { about: "tree" });
+    status(whyOf(e), "problem", { about: "tree" });
     return null;
   }
   edits++;
@@ -649,7 +661,7 @@ function followed({ rows, page, page_away: away }) {
   outline(rows, select, { refresh: true, gone: (id) => viewer.entry_deleted(id) });
   const empty = !away && !rows.some((r) => r.page !== null);
   $("hint").hidden = !empty;
-  if (empty) $("hint").textContent = "This notebook has no pages.";
+  if (empty) live($("hint"), () => t.no_pages);
   const next = page === null ? null : rows.find((r) => r.page === page)?.id ?? null;
   // it is back, in rows that are new to the list
   if (selected === AWAY && next !== null) reveal(itemOf(next));
@@ -670,7 +682,7 @@ function treeFacts(id) {
   try {
     return JSON.parse(viewer.tree_facts(id));
   } catch (e) {
-    status(messageOf(e), "problem", { about: "tree" });
+    status(whyOf(e), "problem", { about: "tree" });
     return null;
   }
 }
@@ -744,7 +756,8 @@ shell({
     saveSettings();
     redrawInput();
   },
-  about: () => ({ renderer: viewer?.backend() ?? "Not started", facts: facts() }),
+  about: () => ({ renderer: viewer?.backend() ?? t.not_started, facts: facts() }),
+  setLanguage,
 });
 
 const bars = scrollBars({
@@ -756,16 +769,17 @@ const bars = scrollBars({
 });
 
 // why an edit may not start, null if it may
-const pauseReason = () => (viewer?.paused() ? (right.reason ?? viewer.paused()) : null);
+const pauseReason = () => (viewer?.paused() ? (right.reason ?? rust(viewer.paused())) : null);
 
 // a notice says that changes wait
 let waitSaid = false;
 
 // what a notice says of the pause. What was typed or drawn before it is kept, and stored when edits go on
 const pausedText = () => {
-  const why = right.cause ? `edits are paused, trying again: ${right.cause}` : pauseReason();
+  const cause = right.cause;
+  const why = cause ? () => t.paused_trying(say(cause)) : pauseReason();
   waitSaid = viewer.unsaved();
-  return waitSaid ? `${why}. Your changes are waiting to be saved` : why;
+  return waitSaid ? () => t.waiting_changes(say(why)) : why;
 };
 
 // `again`: nobody asked for it, it was only tried once more
@@ -787,10 +801,11 @@ function waitOver() {
 
 // says why the store refused something, if it did. It keeps that during a pause only, else it is lost
 function tellError(again = false) {
-  const err = viewer.take_error();
-  if (!err) return;
+  const said = viewer.take_error();
+  if (!said) return;
   if (!viewer.paused()) {
-    status(err, "problem", { shown: `the last edit could not be done and is not kept: ${err}`, about: "edit" });
+    const err = rust(said);
+    status(err, "problem", { shown: () => t.edit_lost(err()), about: "edit" });
     return;
   }
   tellPaused(again);
@@ -808,13 +823,13 @@ function tellDropped() {
   const n = viewer.take_dropped();
   if (!n) return;
   lostTold = n + (noticed("dropped") ? lostTold : 0);
-  const what = lostTold === 1 ? "your last change is" : `${lostTold} of your changes are`;
-  status(`another device deleted the text box or page, and ${what} lost with it`, "problem", { about: "dropped" });
+  const lost = lostTold;
+  status(() => t.dropped_changes(lost), "problem", { about: "dropped" });
 }
 
 // why pages, sections and groups cannot be changed now, null if they can or never could
 const treeRefusal = () =>
-  viewer?.editable() && !viewer.tree_writable() ? (pauseReason() ?? "edits are paused") : null;
+  viewer?.editable() && !viewer.tree_writable() ? (pauseReason() ?? (() => t.paused)) : null;
 
 // true (and says why, with the sync panel open) while another tab writes the notebook or this device's log cannot be
 // read: an edit started now could not be saved, so it is refused before it starts
@@ -850,19 +865,25 @@ let retryTimer = null;
 function setRight(state, reason = null, cause = null) {
   right = { state, reason, cause };
   if (["none", "writing"].includes(state)) solved("right");
-  $("access").textContent = !viewer?.editable() ? "Read-only" : !folder ? "Temporary edits" :
-    state === "writing" ? "Folder" : "Edits paused";
-  $("access").title = reason ?? (!folder && viewer?.editable()
-    ? "Edits stay in this tab. Open a writable folder to save changes." : $("access").textContent);
-  // only what is out of the ordinary is worth a word beside the title
-  $("access").hidden = !opens || $("access").textContent === "Folder";
-  $("access").classList.toggle("warn", $("access").textContent === "Edits paused");
+  showAccess();
   controls();
   clearTimeout(retryTimer);
   if (retries[state]) {
     retryTimer = setTimeout(tryAgain, pause);
     pause = Math.min(pause * 2, longestPause);
   } else if (state !== "taking") pause = firstPause;
+}
+
+// the word beside the title, only worth one when it is out of the ordinary
+function showAccess() {
+  const editable = !!viewer?.editable();
+  const writes = editable && !!folder && right.state === "writing";
+  const paused = editable && !!folder && !writes;
+  const word = !editable ? t.read_only : !folder ? t.temporary_edits : writes ? t.folder : t.edits_paused;
+  $("access").textContent = word;
+  $("access").title = say(right.reason) ?? (!folder && editable ? t.temporary_title : word);
+  $("access").hidden = !opens || writes;
+  $("access").classList.toggle("warn", paused);
 }
 
 // the state the store is in, after an open or after it followed the folder
@@ -893,7 +914,7 @@ const held = new Map();
 // names the last open asked for while it is in progress. Each open has a set of its own: one that finds another here is
 // given up, the user picked something else meanwhile
 let openLocks = new Set();
-const lockName = (notebook, device) => `oxnote ${notebook} ${device}`;
+const lockName = (notebook, device) => `oxnote ${notebook} ${device}`; // i18n-ok: lock name
 
 // false if another tab has the lock (`ifAvailable`) or the wait for it was given up (`signal`)
 function takeLock(name, options) {
@@ -1004,25 +1025,31 @@ async function takeTurn(name, signal, opened) {
   }
   // too late: the wait that came after it uses the lock, or nobody does
   if (signal.aborted || opened !== opens) return turn?.lock === name ? undefined : tendLocks();
-  setRight("taking", "this tab takes the notebook over, it reads what the other one wrote");
+  setRight("taking", () => t.taking_over);
   try {
     await tendLocks();
     await followFolder(opened);
   } catch (e) {
     if (opened !== opens) return;
     // it has taken over, and something failed after that
-    if (right.state !== "taking") return status(messageOf(e), "problem", { about: "right" });
-    const why = `read-only: no other tab writes this notebook, but its folder cannot be read now (${messageOf(e)})`;
+    const error = whyOf(e);
+    if (right.state !== "taking") return status(error, "problem", { about: "right" });
+    const why = () => t.folder_unreadable(error());
     setRight("failed", why);
-    status(`${why}, trying again`, "problem", { about: "right", again: true, action: openAgain() });
+    status(() => t.trying_again(why()), "problem", { about: "right", again: true, action: openAgain() });
     return tendLocks();
   }
   if (opened !== opens) return;
   // the one that wrote went on under another id
   if (right.state === "reading") return awaitTurn();
-  if (right.state === "paused") return tellPaused(false, `${pauseReason()}, trying again`);
-  status("this tab writes the notebook now: the other one let go of it", "result", { about: "right" });
+  if (right.state === "paused") return tellPausedRetrying();
+  status(() => t.tab_writes, "result", { about: "right" });
 }
+
+const tellPausedRetrying = () => {
+  const why = pauseReason();
+  tellPaused(false, () => t.trying_again(say(why)));
+};
 
 // what the user added besides text and strokes, which can come while a question is up as well: a file that was read, a
 // deletion that was asked about first
@@ -1040,7 +1067,7 @@ async function saveEdits(wanted) {
   const start = filesSaved;
   let wrote = false;
   for (let w = 0; w < 5 && wanted() && (running?.notebook === opens || savingFor?.notebook === opens); w++) {
-    status(`saving ${folder.name} before the other notebook opens…`, "busy");
+    savingBefore();
     const active = running;
     // that save may wait for the lift
     if (mayStillWrite()) pointersDown.cut();
@@ -1051,16 +1078,24 @@ async function saveEdits(wanted) {
   }
   // edits go on while it writes
   for (let i = 0; i < 5 && wanted() && unsaved(); i++) {
-    if (!settleName()) return { wrote: wrote || filesSaved !== start, why: `the name "${newName()}" was refused` };
+    if (!settleName()) {
+      const name = newName();
+      return { wrote: wrote || filesSaved !== start, why: () => t.name_refused(name) };
+    }
     // a stroke that cannot be saved goes on: the other notebook may not open
-    if (!folder) return { wrote, why: "it was not opened from a folder this page may write to" };
+    if (!folder) return { wrote, why: () => t.no_folder };
     if (mayStillWrite()) pointersDown.cut();
-    status(`saving ${folder.name} before the other notebook opens…`, "busy");
+    savingBefore();
     const why = await save(false);
     if (filesSaved !== start) wrote = true;
     if (why) return { wrote, why };
   }
-  return { wrote: wrote || filesSaved !== start, why: wanted() && unsaved() ? "somebody still edits it" : null };
+  return { wrote: wrote || filesSaved !== start, why: wanted() && unsaved() ? () => t.still_edited : null };
+}
+
+function savingBefore() {
+  const name = folder.name;
+  status(() => t.saving_before(name), "busy");
 }
 
 // the name of the open notebook and when it was saved last, for the question below
@@ -1071,14 +1106,16 @@ let takeQuestionBack = () => {};
 // "yes": the edits may be lost, "other": try to save them once more, "": the notebook stays
 async function askToLose(why) {
   $("busy").hidden = true;
-  const since = savedAt === null ? "it was opened" : `it was saved at ${new Date(savedAt).toLocaleTimeString()}`;
+  const [name, saved] = [openName, savedAt];
+  const lost = () => saved === null ? t.lose_since_opened({ name, why: say(why) })
+    : t.lose_since_saved({ name, time: new Date(saved).toLocaleTimeString(), why: say(why) });
   // the browser may only have to be asked for the folder again
   const target = mayStillWrite() ? folder : null;
   const answer = await ask(
-    "Open the other notebook and lose edits?",
-    `Everything changed in "${openName}" since ${since} would be lost. It cannot be saved: ${why}.`,
-    "Lose edits",
-    { cancel: "Stay", other: target ? "Save and open" : "", withdrawn: (back) => (takeQuestionBack = back) },
+    () => t.lose_title,
+    lost,
+    () => t.lose_edits,
+    { cancel: () => t.stay, other: target ? () => t.save_and_open : "", withdrawn: (back) => (takeQuestionBack = back) },
   );
   if (answer === "other") await target.requestPermission?.({ mode: "readwrite" }).catch(() => {});
   return answer;
@@ -1092,7 +1129,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   if (!viewer || files.length === 0) return;
   mine ??= beginOpen();
   const wanted = () => mine === openLocks;
-  status(`reading ${files.length} files…`, "busy");
+  status(() => t.reading_files(files.length), "busy");
   const t0 = performance.now();
   // a notebook folder (the shortest path ending in oxnote.json) reads its assets on demand
   const root = rootOf(files);
@@ -1156,7 +1193,7 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       stored = now;
       const again = await listLogs(dir, root);
       if (mine !== openLocks) return;
-      if (!again.length && logs.size) throw new Error("the notebook's log is not in its folder any more");
+      if (!again.length && logs.size) throw failure(() => t.log_gone);
       viewer.drop_files(`${root}log/`);
       logs.clear();
       steady = !again.length || (await readAll(again));
@@ -1193,7 +1230,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
       }
       if (!answer) {
         viewer.drop_files("");
-        status(`not opened: the open notebook has edits that are not saved (${why})`, "problem", { about: "open" });
+        const reason = why;
+        status(() => t.not_opened_unsaved(say(reason)), "problem", { about: "open" });
         if (!dir) settleLocks();
         return;
       }
@@ -1203,7 +1241,8 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
   } catch (e) {
     if (mine !== openLocks) return;
     viewer.drop_files("");
-    return status(`not opened: ${messageOf(e)}`, "problem", { about: "open" });
+    const error = whyOf(e);
+    return status(() => t.not_opened(error()), "problem", { about: "open" });
   }
   try {
     viewer.set_installation(stored ?? undefined);
@@ -1232,23 +1271,24 @@ async function open(files, dir = null, locks = null, stored = storedInstallation
     outline(rows, select, { open: 0, id, name: notebookName(files, root) });
     const pages = rows.filter((r) => r.page !== null).length;
     $("hint").hidden = pages > 0;
-    if (!pages) $("hint").textContent = "This notebook has no pages.";
+    if (!pages) live($("hint"), () => t.no_pages);
     const ms = Math.round(performance.now() - t0);
     const warnings = viewer.warnings();
     lostTold = 0;
     solved("open", "save", "tree", "waits", "dropped");
-    opened = `${pages} ${pages === 1 ? "page" : "pages"}, ${warnings} ${warnings === 1 ? "warning" : "warnings"}, ` +
-      `opened in ${ms} ms.`;
-    status(`${pages} pages, ${warnings} warnings, opened in ${ms} ms | ${viewer.backend()}`, "quiet");
-    if (warnings) notice(`Opened with ${warnings} ${warnings === 1 ? "warning" : "warnings"}`, { about: "opened" });
+    const counts = () => ({ pages: t.page_count(pages), warnings: t.warning_count(warnings), ms });
+    opened = () => t.opened_facts(counts());
+    const backend = viewer.backend();
+    status(() => t.opened_status({ ...counts(), backend }), "quiet");
+    if (warnings) notice(() => t.opened_warnings(warnings), { about: "opened" });
     // another tab writes this notebook, or its log cannot be read
     if (right.state === "reading") status(pauseReason(), "problem", { about: "right" });
-    if (right.state === "paused") tellPaused(false, `${pauseReason()}, trying again`);
+    if (right.state === "paused") tellPausedRetrying();
     markSelected(-1);
     // it opened the first page already
     if (pages > 0) pageShown(0);
   } catch (e) {
-    status(String(e), "problem", { about: "open" });
+    status(whyOf(e), "problem", { about: "open" });
   }
   controls();
   updateSync();
@@ -1292,11 +1332,14 @@ function notebookId(bytes) {
 function notebookName(files, root) {
   const [top, inside] = files[0].path.split("/");
   const plain = (name) => name.replace(/\.(oxnote|one|onetoc2)$/i, "") || name;
-  if (root !== undefined) return plain(root.split("/").at(-2) ?? "Notebook");
+  if (root !== undefined) {
+    const name = root.split("/").at(-2);
+    return name === undefined ? () => t.notebook : plain(name);
+  }
   if (inside !== undefined) return plain(top);
   const sections = files.filter(({ path }) => /\.one$/i.test(path));
   const name = plain((sections[0] ?? files[0]).path);
-  return sections.length > 1 ? `${name} and ${sections.length - 1} more` : name;
+  return sections.length > 1 ? () => t.name_and_more({ name, n: sections.length - 1 }) : name;
 }
 
 // the folder of the notebook among `files`: where the shortest path to an oxnote.json leads
@@ -1349,14 +1392,14 @@ async function insert(files) {
       const bytes = new Uint8Array(await file.arrayBuffer());
       await pageHere();
       if (notebook !== opens || page !== openPage) {
-        status(`${file.name} not inserted: another page was opened`, "problem");
+        status(() => t.insert_other_page(file.name), "problem");
         break;
       }
       viewer.insert_file(file.name, bytes);
       edits++;
-      status(`inserted ${file.name}`, "result", { about: "inserted" });
+      status(() => t.inserted(file.name), "result", { about: "inserted" });
     } catch (e) {
-      status(String(e), "problem", { about: `insert ${file.name}` });
+      status(whyOf(e), "problem", { about: `insert ${file.name}` }); // i18n-ok: notice id
     }
   }
   afterEdit();
@@ -1476,14 +1519,14 @@ function penRow() {
   const items = [];
   if (row) {
     for (const c of row.colors) {
-      const el = button("color", c.name.replace("_", " "), c.on, () => viewer.choose_color(c.name));
+      const el = button("color", t[`color_${c.name}`], c.on, () => viewer.choose_color(c.name));
       el.dataset.choice = c.name;
       el.append(dot(0, c.css));
       items.push(el);
     }
     items.push(group());
     for (const w of row.widths) {
-      const el = button("width", `${w.mm} mm`, w.on, () => viewer.choose_width(w.mm));
+      const el = button("width", `${w.mm} mm`, w.on, () => viewer.choose_width(w.mm)); // i18n-ok: width unit
       el.dataset.choice = w.mm;
       el.append(dot(16 * w.dot));
       items.push(el);
@@ -1499,7 +1542,7 @@ let holdTimer = null;
 function saveButton() {
   if (!viewer) return;
   const n = viewer.changed_files().length;
-  const label = n ? `Save (${n})` : "Save";
+  const label = n ? t.save_count(n) : t.save;
   // also a text that stays the same makes the browser paint, here with every move of a stroke
   if ($("save").textContent !== label) {
     $("save").lastElementChild.textContent = label;
@@ -1514,14 +1557,14 @@ function afterEdit(requestDraw = true) {
   const shown = viewer.shown_tool();
   if (shown !== displayed) {
     displayed = shown;
-    for (const t of tools) {
-      const button = $("t-" + t);
-      button.classList.toggle("on", t === shown);
-      button.setAttribute("aria-pressed", t === shown);
+    for (const tool of tools) {
+      const button = $("t-" + tool);
+      button.classList.toggle("on", tool === shown);
+      button.setAttribute("aria-pressed", tool === shown);
     }
     const temporary = shown === "eraser" && chosenTool !== shown;
     $("t-eraser").classList.toggle("temporary", temporary);
-    $("t-eraser").setAttribute("aria-label", temporary ? "Temporary eraser" : "Eraser");
+    $("t-eraser").setAttribute("aria-label", temporary ? t.temporary_eraser : t.tool_eraser);
   }
   tellError();
   waitOver();
@@ -1698,8 +1741,8 @@ async function followFolder(notebook) {
       // the page waits for no stroke, but the store must not change under one
       await idle();
       if (notebook === opens) {
-        if (!viewer.paused()) viewer.pause(messageOf(e));
-        setRight("paused", null, messageOf(e));
+        if (!viewer.paused()) viewer.pause(messageOf(e), e?.said);
+        setRight("paused", null, whyOf(e));
         updateSync();
       }
     }
@@ -1812,8 +1855,8 @@ async function headerFits() {
 const openAgain = () =>
   header?.moved && viewer.paused()
     ? {
-      label: "Open again",
-      run: () => openFolder(folder).catch((e) => status(messageOf(e), "problem", { about: "open" })),
+      label: () => t.open_again,
+      run: () => openFolder(folder).catch((e) => status(whyOf(e), "problem", { about: "open" })),
     }
     : null;
 
@@ -1858,10 +1901,11 @@ function save(pressed = true) {
       running = { notebook, lock: ownLock(), wrote: false };
       return await writeBack(notebook, pressed, refused, pending);
     } catch (e) {
-      status(`saving failed: ${messageOf(e)}`, "problem", { about: "save", again: !pressed });
+      const why = whyOf(e);
+      status(() => t.saving_failed(why()), "problem", { about: "save", again: !pressed });
       // it may have failed before it came to a new try
       if (right.state === "paused" && notebook === opens) setRight("paused", right.reason, right.cause);
-      return messageOf(e);
+      return why;
     } finally {
       running = null;
       if (atLift === pending) atLift = null;
@@ -1891,7 +1935,7 @@ async function writeBack(notebook, pressed, refused, pending) {
     const waited = right.state === "paused";
     if (waited || lost || waitsForLog() || (await headerChanged())) await followFolder(notebook);
     const mayWrite = () => {
-      if (right.state === "paused") throw new Error(viewer.paused());
+      if (right.state === "paused") throw failure(rust(viewer.paused()));
     };
     mayWrite();
     for (let round = 1; !moved(); round++) {
@@ -1915,34 +1959,37 @@ async function writeBack(notebook, pressed, refused, pending) {
         break;
       }
       // a new id has a file nobody else knows, so a second round is the rule
-      if (round === 5) throw new Error("somebody else keeps changing this device's log, try again");
+      if (round === 5) throw failure(() => t.log_changing);
       await Promise.all(looks);
       await followFolder(notebook);
       if (!moved()) mayWrite();
     }
-    if (moved()) status("save stopped: another notebook was opened", "problem", { about: "save" });
+    if (moved()) status(() => t.save_stopped, "problem", { about: "save" });
     else if (waitsForLog() && (await soon(), waitsForLog())) {
       // a key that was pressed just now is done after that time
       if (saved) savedAt = Date.now();
-      why = "some of your changes are waiting to be saved: the log with what they change is not in the folder now";
+      why = () => t.waits_log;
       solved("save");
       waitSaid = true;
       status(why, "problem", { about: "waits", again: !pressed });
     } else if (saved || pressed) {
       if (saved || refused === null) savedAt = Date.now();
       solved("save", "waits");
-      const shown = !saved ? "Nothing to save" : `Saved in "${target.name}"`;
-      if (refused === null) status(`saved ${saved} files`, pressed ? "result" : "quiet", { shown, about: "saved" });
-      else status(`saved ${saved} files, but not the name "${refused}": it was refused`, "problem", { about: "save" });
-    } else if (waited) status("this device's log can be read again, edits go on", "result", { about: "right" });
+      const [count, name] = [saved, target.name];
+      const shown = !count ? () => t.nothing_to_save : () => t.saved_in(name);
+      if (refused === null) {
+        status(() => t.saved_files(count), pressed ? "result" : "quiet", { shown, about: "saved" });
+      } else status(() => t.saved_but_name({ n: count, name: refused }), "problem", { about: "save" });
+    } else if (waited) status(() => t.log_back, "result", { about: "right" });
     updateSync();
   } catch (e) {
     // a new try with nothing to save fails without a word: it was said when writing paused
     const later = right.state === "paused" && !moved();
-    why = messageOf(e);
+    const cause = whyOf(e);
+    why = cause;
     if (pressed || viewer.changed_files().length || !later) {
-      if (later) tellPaused(!pressed, `saving failed: ${why}, trying again`);
-      else status(`saving failed: ${why}`, "problem", { about: "save", again: !pressed });
+      if (later) tellPaused(!pressed, () => t.saving_failed_trying(cause()));
+      else status(() => t.saving_failed(cause()), "problem", { about: "save", again: !pressed });
     }
   }
   afterEdit();
@@ -2021,16 +2068,72 @@ async function writeFile(target, path, moved, looks) {
   return true;
 }
 
+// the settings as this tab last saw them stored, and whether another tab's wait for the pen to lift
+let seenSettings = "";
+let takeLater = false;
+let writeLater = false;
+// what else of another tab waits for the pointer to lift
+const deferred = [];
+window.oxLater = (go) => (pointersDown.size > 0 ? deferred.push(go) : go());
+
+function lifted() {
+  if (pointersDown.size > 0) return;
+  for (const go of deferred.splice(0)) go();
+  if (writeLater) writeSettings();
+  else if (takeLater) takeSettings();
+}
+
+function storedSettings() {
+  try {
+    return localStorage.getItem("oxnote-settings") ?? "";
+  } catch {
+    return "";
+  }
+}
+
 // the pen presets, what touch does with a tool selected (`auto`: draws until a pen is seen, `draw`, `pan`) and whether
 // a pen was seen, remembered in this browser
 function loadSettings() {
-  let json = "";
-  try {
-    json = localStorage.getItem("oxnote-settings") ?? "";
-  } catch {}
-  viewer.set_settings(json);
+  seenSettings = storedSettings();
+  viewer.set_settings(seenSettings);
   touchButton();
   renderPressure();
+}
+
+// what changed in the settings shows, the language too
+function settingsChanged() {
+  oxLang.change(JSON.parse(viewer.settings()).language ?? "");
+  penRow();
+  touchButton();
+  renderPressure();
+  renderTouch();
+}
+
+// another tab stored something: taken over, but never under a stroke
+function takeSettings() {
+  const stored = storedSettings();
+  if (!viewer || stored === seenSettings) return;
+  takeLater = pointersDown.size > 0;
+  if (takeLater) return;
+  seenSettings = stored;
+  // nothing: the storage was cleared
+  if (stored) viewer.merge_settings(stored);
+  else viewer.set_settings(stored);
+  settingsChanged();
+}
+
+function setLanguage(tag) {
+  try {
+    viewer?.set_language(tag);
+  } catch {}
+  oxLang.change(tag);
+  if (!viewer) return;
+  if (!gone()) return saveSettings();
+  // a crashed viewer writes no settings: the language is kept all the same
+  try {
+    const stored = JSON.parse(storedSettings() || "{}");
+    localStorage.setItem("oxnote-settings", JSON.stringify({ ...stored, language: tag || undefined }));
+  } catch {}
 }
 
 let settingsTimer = null;
@@ -2041,19 +2144,30 @@ function saveSettings() {
   settingsTimer ??= setTimeout(writeSettings);
 }
 
-function writeSettings() {
+// only what was changed here goes over what is stored: another tab's choices stay. `leaving`: there is no later
+function writeSettings(leaving = false) {
   clearTimeout(settingsTimer);
   settingsTimer = null;
+  const stored = storedSettings();
+  const others = stored !== seenSettings;
+  // writing takes the others' choices over, which waits for the lift
+  writeLater = others && pointersDown.size > 0 && !leaving;
+  if (writeLater) return;
+  takeLater = false;
+  const merged = viewer.merge_settings(stored);
   try {
-    localStorage.setItem("oxnote-settings", viewer.settings());
+    localStorage.setItem("oxnote-settings", merged);
+    viewer.settings_stored();
+    seenSettings = merged;
   } catch (e) {
     console.warn("settings not saved", e);
   }
+  if (others) settingsChanged();
 }
 
 function touchButton() {
   const draws = viewer.touch_draws();
-  $("touch").title = $("touch").lastElementChild.textContent = draws ? "Touch: draw" : "Touch: pan";
+  $("touch").title = $("touch").lastElementChild.textContent = draws ? t.touch_draw : t.touch_pan;
   $("touch").setAttribute("aria-label", $("touch").title);
   $("touch").setAttribute("aria-pressed", draws);
   renderTouch();
@@ -2061,6 +2175,24 @@ function touchButton() {
 
 // a stroke is being drawn
 let inking = false;
+
+// what this file shows in words of its own; the rest of the page follows by itself
+window.addEventListener("oxnote-language", () => {
+  showAccess();
+  displayed = null;
+  // after a crash of the viewer, what needs it stays as it was
+  try {
+    updateSync();
+    saveButton();
+    if (viewer) {
+      touchButton();
+      penRow();
+      afterEdit();
+    }
+  } catch (e) {
+    console.warn("not said again in the new language", e);
+  }
+});
 
 const kindOf = (e) => (e.pointerType === "pen" && (e.buttons & 32 || e.button === 5) ? "eraser" : e.pointerType);
 
@@ -2259,7 +2391,7 @@ function input() {
       const dropped = await fromDrop([...e.dataTransfer.items]);
       if (pick === picks) open(dropped);
     } catch (err) {
-      if (pick === picks) status(messageOf(err), "problem", { about: "open" });
+      if (pick === picks) status(whyOf(err), "problem", { about: "open" });
     }
   });
   $("insert-file").onchange = (e) => {
@@ -2276,7 +2408,7 @@ function input() {
         const dir = await window.showDirectoryPicker({ mode: "readwrite" });
         await openFolder(dir);
       } catch (err) {
-        if (err.name !== "AbortError") status(String(err), "problem", { about: "open" });
+        if (err.name !== "AbortError") status(whyOf(err), "problem", { about: "open" });
       }
     };
   }
@@ -2371,7 +2503,10 @@ function input() {
   window.addEventListener("beforeunload", (e) => {
     if (running || savingFor || (viewer && !gone() && unsaved())) e.preventDefault();
   });
-  window.addEventListener("pagehide", () => settingsTimer !== null && writeSettings());
+  window.addEventListener("pagehide", () => (settingsTimer !== null || writeLater) && writeSettings(true));
+  window.addEventListener("storage", (e) => (e.key === "oxnote-settings" || e.key === null) && takeSettings());
+  window.addEventListener("focus", takeSettings);
+  document.addEventListener("visibilitychange", () => document.hidden || takeSettings());
   new ResizeObserver(() => viewer && resized()).observe(stage);
 }
 
@@ -2428,13 +2563,13 @@ async function main() {
   sturdyContexts();
   const early = presenter.early();
   const wasm = await init({ module_or_path: window.wasmModule });
-  $("build").textContent = `oxnote ${build_info()}`;
+  $("build").textContent = `oxnote ${build_info()}`; // i18n-ok: build label
   [canvas.width, canvas.height] = presenter.size();
   try {
     viewer = await newViewer();
   } catch (e) {
-    status(`no WebGPU or WebGL2: ${e}`);
-    $("hint").textContent = "This browser cannot draw notebooks: it has neither WebGPU nor WebGL2.";
+    status(() => t.no_gpu(`${e}`));
+    live($("hint"), () => t.cannot_draw);
     $("hint").hidden = false;
     return;
   }
@@ -2444,7 +2579,8 @@ async function main() {
   const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
   viewer.set_reduced_motion(motion.matches);
   motion.addEventListener("change", (e) => viewer.set_reduced_motion(e.matches));
-  status(`ready | ${viewer.backend()}`, "quiet");
+  const backend = viewer.backend();
+  status(() => t.ready(backend), "quiet");
   $("hint").hidden = false;
   startWorker();
   input();
@@ -2477,4 +2613,4 @@ async function main() {
   };
 }
 
-main();
+main().catch(window.oxFail);

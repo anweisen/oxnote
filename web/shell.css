@@ -506,6 +506,20 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 }
 @keyframes appear { from { opacity: 0; } }
 @keyframes turn { to { transform: rotate(1turn); } }
+#failed {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: fit-content;
+  height: fit-content;
+  max-width: calc(100% - 32px);
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+  pointer-events: auto;
+}
+#failed[hidden] { display: none; }
 #notices {
   position: absolute;
   inset: auto 0 14px;

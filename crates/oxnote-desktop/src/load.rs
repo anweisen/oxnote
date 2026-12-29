@@ -94,45 +94,10 @@ impl LoadError {
         lang,
         msg::ImportError {
           path: &path.to_string_lossy(),
-          error: &import_error(lang, e),
+          error: &format::import_error(lang, e),
         },
       ),
     }
-  }
-}
-
-fn import_error(lang: Lang, e: &ImportError) -> String {
-  match e {
-    ImportError::Parse { .. } | ImportError::Io(..) => e.to_string(),
-    ImportError::ParserPanic { path, message } => msg::import_parser(
-      lang,
-      msg::ImportParser {
-        path: &path.to_string_lossy(),
-        error: message,
-      },
-    ),
-    ImportError::NoReadableSections { path, failures } => msg::import_no_sections(
-      lang,
-      msg::ImportNoSections {
-        path: &path.to_string_lossy(),
-        errors: &failures
-          .iter()
-          .map(|e| import_error(lang, e))
-          .collect::<Vec<_>>()
-          .join("; "),
-      },
-    ),
-    ImportError::NoBackupForDate { path, date } => msg::import_backup(
-      lang,
-      msg::ImportBackup {
-        path: &path.to_string_lossy(),
-        date: &date.to_string(),
-      },
-    ),
-    ImportError::Unsupported(path) => msg::import_unsupported(lang, &path.to_string_lossy()),
-    ImportError::NonUtf8Path(path) => msg::import_path(lang, &path.to_string_lossy()),
-    ImportError::InvalidPath { path, reason } => msg::import_invalid(lang, msg::ImportInvalid { path, reason }),
-    ImportError::MissingAsset(hash) => msg::import_missing(lang, &hash.to_string()),
   }
 }
 
@@ -367,32 +332,9 @@ mod tests {
   }
 
   #[test]
-  fn english_import_errors_read_like_the_importer() {
-    use oxnote_import_one::{BackupDate, ImportError::*};
+  fn an_import_error_names_the_path_and_the_cause() {
+    use oxnote_import_one::ImportError::Unsupported;
     let path = || PathBuf::from("a/b.one");
-    let io = || Io(path(), std::io::ErrorKind::NotFound.into());
-    let date: BackupDate = "2026-01-02".parse().unwrap();
-    for e in [
-      io(),
-      ParserPanic {
-        path: path(),
-        message: "x".into(),
-      },
-      NoReadableSections {
-        path: path(),
-        failures: vec![io(), Unsupported(path())],
-      },
-      NoBackupForDate { path: path(), date },
-      Unsupported(path()),
-      NonUtf8Path(path()),
-      InvalidPath {
-        path: "../x".into(),
-        reason: "leaves it",
-      },
-      MissingAsset(ContentHash::of(b"x")),
-    ] {
-      assert_eq!(import_error(Lang::En, &e), e.to_string());
-    }
     let e = LoadError::Import(path(), Unsupported(path()));
     assert_eq!(
       e.message(Lang::En),

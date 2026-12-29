@@ -37,6 +37,7 @@ export function openMenu(items, { x, y, label, keyboard = false, onClose, renew:
       const all = kept.flatMap((it) => it.icons ?? (it === "-" ? [] : it));
       menu.querySelectorAll("button").forEach((el, i) => (el.it = all[i]));
       [shown, closed, renew] = [kept, onClose, nextRenew ?? renew];
+      menu.setAttribute("aria-label", label);
       return;
     }
     // what it marks stays marked
@@ -96,7 +97,7 @@ function entry(it, bare = false) {
     el.append(icon(it.icon));
   } else {
     if (it.on !== undefined && !it.on) el.append(Object.assign(document.createElement("span"), { className: "tick" }));
-    else el.append(icon(it.on ? "tick" : it.icon));
+    else el.append(icon(it.on ? "tick" : it.icon)); // i18n-ok: icon name
     el.append(Object.assign(document.createElement("span"), { className: "text", textContent: it.label }));
     const more = it.off && it.why ? it.why : it.key;
     if (more) el.append(Object.assign(document.createElement("span"), { className: "key", textContent: more }));

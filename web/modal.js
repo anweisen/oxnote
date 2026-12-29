@@ -3,6 +3,7 @@
 import { closeMenu } from "./menu.js";
 
 const $ = (id) => document.getElementById(id);
+const { t, live } = window.oxLang;
 
 const outside = (dialog, { target, clientX: x, clientY: y }) => {
   if (target !== dialog) return false;
@@ -64,8 +65,8 @@ let decide = () => {};
 
 // asks before something that cannot be taken back; resolves to "yes", "other" or "" (Cancel, Escape, the backdrop), for
 // a button before any other input comes.
-// `other`: a third answer. `withdrawn`: gets a function that takes the question back, which is Cancel too
-export async function ask(title, text, action, { cancel = "Cancel", other = "", withdrawn } = {}) {
+// `other`: a third answer. All texts are functions that give them in the language shown. `withdrawn`: gets a function that takes the question back, which is Cancel too
+export async function ask(title, text, action, { cancel = () => t.cancel, other = "", withdrawn } = {}) {
   let answer;
   const mine = { answered: new Promise((go) => (answer = go)), back: false, shown: false };
   const before = pending;
@@ -80,13 +81,13 @@ export async function ask(title, text, action, { cancel = "Cancel", other = "", 
     answer();
     return "";
   }
-  $("ask-title").textContent = title;
-  $("ask-text").textContent = text;
+  live($("ask-title"), title);
+  live($("ask-text"), text);
   const [no, third, yes] = dialog.querySelectorAll("button");
-  no.textContent = cancel;
-  third.textContent = other;
+  live(no, cancel);
+  live(third, other || (() => ""));
   third.hidden = !other;
-  yes.textContent = action;
+  live(yes, action);
   dialog.returnValue = "";
   showModal(dialog);
   mine.shown = true;

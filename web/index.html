@@ -29,7 +29,11 @@
   darkScheme.addEventListener("change", () => applyTheme(themeChoice));
   window.addEventListener("oxnote-theme", (e) => applyTheme(e.detail));
   window.addEventListener("storage", (e) => {
-    if (e.key === "oxnote-theme" || e.key === null) applyTheme(readSaved("oxnote-theme"));
+    // another tab's choice, never under a pointer (main.js)
+    if (e.key === "oxnote-theme" || e.key === null) {
+      const later = window.oxLater ?? ((go) => go());
+      later(() => applyTheme(readSaved("oxnote-theme")));
+    }
   });
   const savedDock = readSaved("oxnote-dock");
   document.documentElement.dataset.dock = ["top", "left", "right"].includes(savedDock) ? savedDock : "top";
@@ -37,163 +41,222 @@
   if (pane >= 180 && pane <= 560) document.documentElement.style.setProperty("--pane", pane + "px");
 </script>
 <link rel="stylesheet" href="shell.css">
+<script>
+  // most of what the page waits for: under way before the scripts load, and the compiler gets the request itself, so
+  // that it does not wait for this thread. main.js passes what went wrong to oxFail
+  {
+    const load = () => fetch("pkg/oxnote_web_bg.wasm", { cache: "no-cache" });
+    const first = load();
+    // from a server that does not know the type of the file, or where the browser does not compile while it loads.
+    // No second download after an HTTP error or a lost network
+    const whole = async () => {
+      let r = await first;
+      if (!r.ok) throw new Error(`pkg/oxnote_web_bg.wasm: ${r.status}`);
+      if (r.bodyUsed) r = await load();
+      return r.arrayBuffer();
+    };
+    const compile = window.WebAssembly?.compileStreaming;
+    window.wasmModule = compile ? WebAssembly.compileStreaming(first).catch(whole) : whole();
+    window.wasmModule.catch(() => {});
+  }
+  // the scripts and the wasm module only work together: a browser cache must not mix versions after an update. Asked for
+  // here, so that it does not wait for the document and the texts
+  const scripts = ["main.js", "contacts.js", "shell.js", "icons.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
+    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "beat-switch.js", "gpu.js", "lang.js", "pkg/oxnote_web.js",
+    "pkg/texts.js"];
+  const fetches = Promise.allSettled(
+    ["shell.css", ...scripts].map((s) =>
+      fetch(s, { cache: "no-cache" }).then((r) => (r.ok ? r.text() : Promise.reject(r.status))),
+    ),
+  );
+  // the page cannot start: said by this document, with the two texts of pkg/failed.js, which needs nothing else
+  window.oxFail = (why) => {
+    console.error(why);
+    const texts = window.oxFailed ?? {};
+    let saved;
+    try {
+      saved = JSON.parse(readSaved("oxnote-settings"))?.language;
+    } catch {}
+    const tags = [window.oxText && window.oxLang?.lang(), saved, ...(navigator.languages ?? []), navigator.language, "en"];
+    const tag = tags.map((tag) => String(tag).split(/[-_]/)[0]).find((tag) => texts[tag]);
+    const t = texts[tag] ?? {};
+    // none of web/pkg is there: it was never built
+    const text = t.load_failed ?? 'web/pkg is missing: run "sh scripts/build-web.sh"';
+    const box = document.getElementById("failed");
+    box.querySelector("span").textContent = document.getElementById("status").textContent = text;
+    const button = box.querySelector("button");
+    button.textContent = t.load_again ?? "\u21bb";
+    button.onclick = () => location.reload();
+    box.hidden = false;
+    for (const id of ["busy", "hint"]) document.getElementById(id).hidden = true;
+  };
+</script>
+<script src="pkg/texts.js"></script>
+<script src="lang.js"></script>
 </head>
 <body>
 <header>
-  <button id="navigation" data-icon="rail" title="Notebook navigation" aria-controls="pane"
+  <button id="navigation" data-icon="rail" data-i18n-title="notebook_navigation" aria-controls="pane"
     aria-expanded="true"></button>
   <div class="commands">
-    <label role="button" tabindex="0" data-icon="folder" title="Open folder">Open folder<input id="pick-folder"
+    <label role="button" tabindex="0" data-icon="folder" data-i18n-title="cmd_open_folder" data-i18n="cmd_open_folder"><input id="pick-folder"
       type="file" webkitdirectory multiple hidden></label>
-    <label role="button" tabindex="0" data-icon="file" title="Open files">Open files<input id="pick-files"
+    <label role="button" tabindex="0" data-icon="file" data-i18n-title="cmd_open_files" data-i18n="cmd_open_files"><input id="pick-files"
       type="file" multiple accept=".one,.onetoc2,.json,.jsonl" hidden></label>
-    <label id="insert" role="button" tabindex="-1" aria-disabled="true" data-icon="insert" title="Insert images or PDFs">
-      Insert<input id="insert-file" type="file" multiple accept="image/*,.pdf" disabled hidden></label>
-    <button id="save" title="Save" data-icon="save" disabled><span>Save</span></button>
-    <button id="undo" data-icon="undo" title="Undo"></button>
-    <button id="redo" data-icon="redo" title="Redo"></button>
-    <button id="fit" data-icon="fit" title="Fit width"></button>
+    <label id="insert" role="button" tabindex="-1" aria-disabled="true" data-icon="insert" data-i18n-title="insert_title"
+      data-i18n="cmd_insert_web"><input id="insert-file" type="file" multiple accept="image/*,.pdf" disabled hidden></label>
+    <button id="save" data-i18n-title="save" data-icon="save" disabled><span data-i18n="save"></span></button>
+    <button id="undo" data-icon="undo" data-i18n-title="cmd_undo"></button>
+    <button id="redo" data-icon="redo" data-i18n-title="cmd_redo"></button>
+    <button id="fit" data-icon="fit" data-i18n-title="cmd_fit_width"></button>
   </div>
   <div id="title"><strong id="identity">oxnote</strong><span id="access" hidden></span></div>
   <button id="sync-button" data-icon="sync" aria-controls="sync" aria-expanded="false" hidden><span></span></button>
-  <button id="settings-button" title="Settings" data-icon="gear" aria-haspopup="dialog"></button>
+  <button id="settings-button" data-i18n-title="settings" data-icon="gear" aria-haspopup="dialog"></button>
 </header>
 <main>
-  <div id="dock" role="group" aria-label="Writing tools">
+  <div id="dock" role="group" data-i18n-aria="writing_tools">
     <div id="strip">
-      <button id="t-hand" data-icon="hand" title="Hand" aria-pressed="true"></button>
-      <button id="t-pen" data-icon="pen" title="Pen" aria-pressed="false"></button>
-      <button id="t-pencil" data-icon="pencil" title="Pencil" aria-pressed="false"></button>
-      <button id="t-marker" data-icon="marker" title="Marker" aria-pressed="false"></button>
-      <button id="t-eraser" data-icon="eraser" title="Eraser" aria-pressed="false"></button>
-      <button id="t-lasso" data-icon="lasso" title="Lasso" aria-pressed="false"></button>
-      <button id="t-text" data-icon="text" title="Text" aria-pressed="false"></button>
+      <button id="t-hand" data-icon="hand" data-i18n-title="tool_hand" aria-pressed="true"></button>
+      <button id="t-pen" data-icon="pen" data-i18n-title="tool_pen" aria-pressed="false"></button>
+      <button id="t-pencil" data-icon="pencil" data-i18n-title="tool_pencil" aria-pressed="false"></button>
+      <button id="t-marker" data-icon="marker" data-i18n-title="tool_marker" aria-pressed="false"></button>
+      <button id="t-eraser" data-icon="eraser" data-i18n-title="tool_eraser" aria-pressed="false"></button>
+      <button id="t-lasso" data-icon="lasso" data-i18n-title="tool_lasso" aria-pressed="false"></button>
+      <button id="t-text" data-icon="text" data-i18n-title="tool_text" aria-pressed="false"></button>
       <button id="touch" data-icon="touch"><span></span></button>
-      <div id="pen-row" role="group" aria-label="Pen settings"></div>
+      <div id="pen-row" role="group" data-i18n-aria="pen_settings"></div>
     </div>
-    <button id="previous" data-icon="arrow" title="Previous tools" hidden></button>
-    <button id="next" data-icon="arrow" title="More tools" hidden></button>
+    <button id="previous" data-icon="arrow" data-i18n-title="previous_tools" hidden></button>
+    <button id="next" data-icon="arrow" data-i18n-title="more_tools" hidden></button>
   </div>
-  <nav id="pane" aria-label="Notebook">
+  <nav id="pane" data-i18n-aria="notebook">
     <div id="notebook" data-icon="book" hidden><span class="label"></span></div>
     <div id="finder">
       <div class="field" data-icon="search">
-        <input id="filter" type="text" placeholder="Find page…" aria-label="Find page by title" aria-controls="tree"
+        <input id="filter" type="text" data-i18n-placeholder="find_page" data-i18n-aria="find_page_label" aria-controls="tree"
           autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
         <span id="found" role="status"></span>
-        <button id="clear-filter" data-icon="close" title="Clear" hidden></button>
+        <button id="clear-filter" data-icon="close" data-i18n-title="clear" hidden></button>
       </div>
-      <button id="new-page" data-icon="plus" title="New page" hidden><span>Page</span></button>
+      <button id="new-page" data-icon="plus" data-i18n-title="new_page" hidden><span data-i18n="page"></span></button>
     </div>
     <div id="tree">
       <div id="here" aria-hidden="true" hidden><div>
         <span class="kind"></span><span class="groups"></span><span class="label"></span>
         <span class="add" data-icon="plus"
-          title="New page"></span>
+          data-i18n-title="new_page"></span>
       </div></div>
-      <div class="rows" role="tree" aria-label="Pages"></div>
+      <div class="rows" role="tree" data-i18n-aria="pages"></div>
       <p id="none" hidden></p>
       <i id="row-size"></i>
     </div>
-    <div id="resize" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Width of the page list"
+    <div id="resize" role="separator" tabindex="0" aria-orientation="vertical" data-i18n-aria="page_list_width"
       aria-controls="pane"></div>
   </nav>
   <div id="stage">
     <canvas id="canvas"></canvas>
-    <textarea id="text-input" tabindex="-1" aria-label="Text box" autocomplete="off" autocapitalize="off"
+    <textarea id="text-input" tabindex="-1" data-i18n-aria="text_box" autocomplete="off" autocapitalize="off"
       spellcheck="false"></textarea>
     <div id="hint" hidden>
-      <strong>Open a notebook</strong>
-      Open or drop an oxnote folder, a OneNote folder or .one files.
-      <small>Nothing leaves this browser.</small>
+      <strong data-i18n="hint_title"></strong>
+      <span data-i18n="hint_open"></span>
+      <small data-i18n="hint_private"></small>
     </div>
   </div>
   <div id="over">
     <div class="bar down"><b><i></i></b></div>
     <div class="bar across"><b><i></i></b></div>
-    <div id="busy"><span>Loading…</span></div>
-    <div id="notices" role="region" aria-label="Notices"></div>
+    <div id="busy"><span data-i18n="loading"></span></div>
+    <div id="failed" role="alert" hidden><span></span><button class="plain"></button></div>
+    <div id="notices" role="region" data-i18n-aria="notices"></div>
   </div>
-  <aside id="sync" hidden aria-label="Sync">
-    <h2>Sync<button id="close-sync" title="Close sync" data-icon="close"></button></h2>
+  <aside id="sync" hidden data-i18n-aria="sync">
+    <h2 data-i18n="sync"><button id="close-sync" data-i18n-title="close_sync" data-icon="close"></button></h2>
     <div id="sync-summary"></div>
     <div id="sync-lines"></div>
   </aside>
 </main>
-<div id="status" class="unseen" role="status">Loading…</div>
-<dialog id="settings" aria-label="Settings">
+<div id="status" class="unseen" role="status" data-i18n="loading"></div>
+<dialog id="settings" data-i18n-aria="settings">
   <div class="window">
     <div class="side">
       <div class="field" data-icon="search">
-        <input id="setting-search" type="text" placeholder="Search" aria-label="Search settings" aria-keyshortcuts="/"
+        <input id="setting-search" type="text" data-i18n-placeholder="search" data-i18n-aria="search_settings" aria-keyshortcuts="/"
           autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search">
         <kbd aria-hidden="true">/</kbd>
-        <button id="clear-search" data-icon="close" title="Clear" hidden></button>
+        <button id="clear-search" data-icon="close" data-i18n-title="clear" hidden></button>
       </div>
-      <nav id="categories" aria-label="Settings categories">
-        <button data-category="appearance" data-icon="theme">Appearance</button>
-        <button data-category="writing" data-icon="pen">Writing</button>
-        <button data-category="shortcuts" data-icon="keyboard">Shortcuts</button>
-        <button data-category="about" data-icon="info">About</button>
+      <nav id="categories" data-i18n-aria="settings_categories">
+        <button data-category="appearance" data-icon="theme" data-i18n="appearance"></button>
+        <button data-category="writing" data-icon="pen" data-i18n="writing"></button>
+        <button data-category="shortcuts" data-icon="keyboard" data-i18n="shortcuts"></button>
+        <button data-category="about" data-icon="info" data-i18n="about"></button>
       </nav>
     </div>
-    <h2 id="settings-path"><span>Settings</span><span>/</span><span id="settings-place"></span></h2>
+    <h2 id="settings-path"><span data-i18n="settings"></span><span>/</span><span id="settings-place"></span></h2>
     <div id="options" tabindex="-1">
-      <section data-category="appearance"><h2>Appearance</h2><div class="rows">
-        <fieldset class="setting" data-words="auto system automatic dark light mode colour color night day look">
-          <legend>Theme</legend><p>Colours of the window. Pages keep their own.</p>
+      <section data-category="appearance"><h2 data-i18n="appearance"></h2><div class="rows">
+        <fieldset class="setting" data-i18n-words="words_language">
+          <legend data-i18n="language"></legend>
+          <div class="choice" id="languages">
+            <label><input type="radio" name="language" value=""><span data-i18n="language_system"></span></label>
+          </div>
+        </fieldset>
+        <fieldset class="setting" data-i18n-words="words_theme">
+          <legend data-i18n="theme"></legend><p data-i18n="theme_text"></p>
           <div class="choice">
-            <label><input type="radio" name="theme" value="auto"><span data-icon="theme">Auto</span></label>
-            <label><input type="radio" name="theme" value="dark"><span data-icon="moon">Dark</span></label>
-            <label><input type="radio" name="theme" value="light"><span data-icon="sun">Light</span></label>
+            <label><input type="radio" name="theme" value="auto"><span data-icon="theme" data-i18n="theme_auto"></span></label>
+            <label><input type="radio" name="theme" value="dark"><span data-icon="moon" data-i18n="dark"></span></label>
+            <label><input type="radio" name="theme" value="light"><span data-icon="sun" data-i18n="light"></span></label>
           </div>
         </fieldset>
       </div></section>
-      <section data-category="writing"><h2>Writing</h2><div class="rows">
-        <fieldset class="setting" data-words="toolbar tools dock side bar layout left-handed right-handed">
-          <legend>Tool bar position</legend><p>Where pens and tools sit beside the page.</p>
+      <section data-category="writing"><h2 data-i18n="writing"></h2><div class="rows">
+        <fieldset class="setting" data-i18n-words="words_toolbar">
+          <legend data-i18n="toolbar_position"></legend><p data-i18n="toolbar_position_text"></p>
           <div class="choice">
-            <label><input type="radio" name="dock" value="top"><span>Top</span></label>
-            <label><input type="radio" name="dock" value="left"><span>Left</span></label>
-            <label><input type="radio" name="dock" value="right"><span>Right</span></label>
+            <label><input type="radio" name="dock" value="top"><span data-i18n="top"></span></label>
+            <label><input type="radio" name="dock" value="left"><span data-i18n="left"></span></label>
+            <label><input type="radio" name="dock" value="right"><span data-i18n="right"></span></label>
           </div>
         </fieldset>
-        <fieldset class="setting" data-words="finger hand palm rejection pan scroll draw tablet">
-          <legend>Touch</legend><p>What one finger does while a tool is selected. Automatic draws until a pen is used.</p>
+        <fieldset class="setting" data-i18n-words="words_touch">
+          <legend data-i18n="touch"></legend><p data-i18n="touch_text"></p>
           <div class="choice">
-            <label><input type="radio" name="touch" value="auto"><span>Automatic</span></label>
-            <label><input type="radio" name="touch" value="draw"><span>Draw</span></label>
-            <label><input type="radio" name="touch" value="pan"><span>Pan</span></label>
+            <label><input type="radio" name="touch" value="auto"><span data-i18n="automatic"></span></label>
+            <label><input type="radio" name="touch" value="draw"><span data-i18n="draw"></span></label>
+            <label><input type="radio" name="touch" value="pan"><span data-i18n="pan"></span></label>
           </div>
         </fieldset>
-        <div class="setting stacked" data-words="stylus thickness width sensitivity curve response">
-          <h3 id="pressure-label">Pen pressure</h3><p>How much pressing harder widens pen and pencil strokes.</p>
+        <div class="setting stacked" data-i18n-words="words_pressure">
+          <h3 id="pressure-label" data-i18n="pen_pressure"></h3><p data-i18n="pressure_text"></p>
           <div id="pressure-options" role="radiogroup" aria-labelledby="pressure-label"></div>
         </div>
       </div></section>
-      <section data-category="shortcuts"><h2>Shortcuts</h2><div class="rows" id="shortcuts"></div></section>
-      <section data-category="about"><h2>About</h2><div class="rows">
-        <div class="setting" data-words="build release number update">
-          <h3>Version</h3><p id="build"></p>
-          <button id="copy-details" class="plain">Copy details</button>
+      <section data-category="shortcuts"><h2 data-i18n="shortcuts"></h2><div class="rows" id="shortcuts"></div></section>
+      <section data-category="about"><h2 data-i18n="about"></h2><div class="rows">
+        <div class="setting" data-i18n-words="words_version">
+          <h3 data-i18n="version"></h3><p id="build"></p>
+          <button id="copy-details" class="plain" data-i18n="copy_details"></button>
         </div>
-        <div class="setting" data-words="graphics gpu webgpu webgl backend driver card">
-          <h3>Renderer</h3><p id="renderer">Not started</p>
+        <div class="setting" data-i18n-words="words_renderer">
+          <h3 data-i18n="renderer"></h3><p id="renderer" data-i18n="not_started"></p>
         </div>
-        <div class="setting" data-words="pages warnings folder storage save location read-only temporary facts">
-          <h3>Notebook</h3><p id="facts">No notebook is open.</p>
+        <div class="setting" data-i18n-words="words_notebook">
+          <h3 data-i18n="notebook"></h3><p id="facts" data-i18n="no_notebook_open"></p>
         </div>
-        <div class="setting" data-words="privacy data upload cloud network">
-          <h3>Your data</h3><p>Notebooks stay in this browser and in the folder you opened. Nothing is uploaded.</p>
+        <div class="setting" data-i18n-words="words_data">
+          <h3 data-i18n="your_data"></h3><p data-i18n="your_data_text"></p>
         </div>
-        <div class="setting" data-words="license open source mit apache mpl font noto copyright legal">
-          <h3>Licenses</h3><p>oxnote: MIT or Apache 2.0. Noto Sans:
+        <div class="setting" data-i18n-words="words_licenses">
+          <h3 data-i18n="licenses"></h3><p><span data-i18n="license_line"></span>
             <a href="pkg/OFL.txt" target="_blank" rel="noopener">SIL Open Font License 1.1</a>.</p>
         </div>
       </div></section>
       <p id="no-setting" role="status" hidden></p>
     </div>
-    <button id="close-settings" title="Close settings" data-icon="close"></button>
+    <button id="close-settings" data-i18n-title="close_settings" data-icon="close"></button>
   </div>
 </dialog>
 <dialog id="ask" role="alertdialog" aria-labelledby="ask-title" aria-describedby="ask-text">
@@ -207,22 +270,11 @@
     </div>
   </div>
 </dialog>
+<script src="pkg/failed.js"></script>
+<script>window.oxLang?.apply();</script>
 <script type="module">
-  // the scripts and the wasm module only work together: a browser cache must not mix versions after an update
-  const scripts = ["main.js", "contacts.js", "shell.js", "icons.js", "menu.js", "modal.js", "notices.js", "scrollbars.js",
-    "settings.js", "tree.js", "pdf-worker.js", "beat.js", "beat-switch.js", "gpu.js", "pkg/oxnote_web.js"];
-  // most of what the page waits for: under way while the scripts load. main.js says what went wrong with it
-  const load = () => fetch("pkg/oxnote_web_bg.wasm", { cache: "no-cache" });
-  const { compileStreaming } = WebAssembly;
-  // not from a server that does not know the type of the file
-  const whole = async () => (await load()).arrayBuffer();
-  window.wasmModule = compileStreaming ? compileStreaming(load()).catch(whole) : whole();
-  window.wasmModule.catch(() => {});
-  const [css, page] = await Promise.allSettled(
-    ["shell.css", ...scripts].map((s) =>
-      fetch(s, { cache: "no-cache" }).then((r) => (r.ok ? r.text() : Promise.reject(r.status))),
-    ),
-  );
+  const fetched = await fetches;
+  const [css, page] = fetched;
   // the link may have taken the stylesheet of before the update from the cache
   const link = document.querySelector('link[rel="stylesheet"]');
   const fresh = new CSSStyleSheet({ baseURL: link.href });
@@ -232,18 +284,41 @@
     document.adoptedStyleSheets = [fresh];
     link.disabled = true;
   }
-  // web/pkg is built apart from this page: a missing or older one is said here instead of failing in every handler
-  const pkg = await import("./pkg/oxnote_web.js").catch(() => null);
-  const calls = [...(page.value ?? "").matchAll(/\bviewer\??\.(\w+)\(/g)].map((m) => m[1]);
-  const stale = pkg && !calls.every((c) => c in pkg.Viewer.prototype);
-  if (!pkg || stale) {
-    const text = `${stale ? "web/pkg is older or newer than this page" : "web/pkg is missing"}: run "sh scripts/build-web.sh"`;
-    document.getElementById("hint").textContent = text;
-    document.getElementById("hint").hidden = false;
-    document.getElementById("busy").hidden = true;
-    document.getElementById("status").textContent = text;
-  } else {
-    await import("./main.js");
+  // the texts and lang.js ran before this could ask the server for them: after an update they run again
+  const rerun = (src) => new Promise((done) => {
+    const script = Object.assign(document.createElement("script"), { src, onload: done, onerror: done });
+    document.head.append(script);
+  });
+  const got = (file) => fetched[scripts.indexOf(file) + 1].value;
+  const version = /version: "(\w+)"/.exec(got("pkg/texts.js") ?? "")?.[1];
+  const oldTexts = version && version !== window.oxText?.version;
+  if (oldTexts) await rerun("pkg/texts.js");
+  const oldLang = window.oxLang && got("lang.js") && !got("lang.js").includes(window.oxLang.source);
+  if (oldLang) await rerun("lang.js");
+  if (oldTexts || oldLang) {
+    window.oxLang?.load();
+    window.oxLang?.apply();
+  }
+  try {
+    if (!window.oxText || !window.oxLang) throw new Error("pkg/texts.js or lang.js did not load");
+    // all at once instead of one import after the other finds the next; only now, or the cache could answer with old ones
+    for (const file of scripts.filter((s) => !/worker|lang|texts/.test(s))) {
+      document.head.append(Object.assign(document.createElement("link"), { rel: "modulepreload", href: file }));
+    }
+    // web/pkg is built apart from this page: an older one is said here instead of failing in every handler
+    const pkg = await import("./pkg/oxnote_web.js");
+    const calls = [...(page.value ?? "").matchAll(/\bviewer\??\.(\w+)\(/g)].map((m) => m[1]);
+    if (!calls.every((c) => c in pkg.Viewer.prototype)) {
+      const text = 'web/pkg is older or newer than this page: run "sh scripts/build-web.sh"';
+      document.getElementById("hint").textContent = text;
+      document.getElementById("hint").hidden = false;
+      document.getElementById("busy").hidden = true;
+      document.getElementById("status").textContent = text;
+    } else {
+      await import("./main.js");
+    }
+  } catch (e) {
+    window.oxFail(e);
   }
 </script>
 </body>

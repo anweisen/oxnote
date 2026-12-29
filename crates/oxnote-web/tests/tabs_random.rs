@@ -295,7 +295,7 @@ impl World {
       let mine: Vec<Uuid> = held.iter().copied().filter(|d| *d != spare).collect();
       me.set_locks(NotebookId(Uuid::from_u128(1)), mine, Some(spare));
     }
-    let mut open = open_files(files.clone().into_iter().collect(), bad, &me, Vec::new())?;
+    let mut open = open_files(files.clone().into_iter().collect(), bad, &me, Vec::new()).map_err(|e| e.to_string())?;
     self.stored = me.to_json();
     open.note_stored(&self.stored);
     let _ = open.editor.open_page(PAGE);
@@ -358,7 +358,7 @@ impl World {
           println!("   follow failed: {e}, now {}", t.open.editor.store().unwrap().device());
         }
         if has && !t.open.editor.store().unwrap().is_read_only() {
-          t.open.pause(&e);
+          t.open.pause(e.to_string().as_str());
         }
         false
       }

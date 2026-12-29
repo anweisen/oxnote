@@ -44,3 +44,5 @@ ot = "ot"
 tme = "tme"
 # Czech/Slovenian OneNote backup date prefix ("on")
 dne = "dne"
+# German in the language part of the web browser test
+titel = "titel"

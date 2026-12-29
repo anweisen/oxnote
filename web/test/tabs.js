@@ -58,7 +58,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     }, folder);
     await page.click("label:has(#pick-folder)");
     await page.waitForFunction(() =>
-      /pages|read-only|trying again$/.test(document.getElementById("status").textContent),
+      /\d pages?, |read-only|trying again$/.test(document.getElementById("status").textContent),
     );
     await page.waitForFunction(() => !window.oxnote.viewer().opening());
   }
@@ -79,11 +79,11 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
     page.waitForFunction((p) => new RegExp(p).test(document.getElementById("status").textContent), pattern);
   const ops = (page) => page.evaluate(() => window.oxnote.viewer().op_count());
   const writer = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().writer()));
-  const problems = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().sync_status()).problems);
+  const problems = (page) => page.evaluate(() => JSON.parse(window.oxnote.viewer().sync_status("en")).problems);
   // the next look at the folder takes one away that is over
   const noProblem = (page) =>
     page
-      .waitForFunction(() => !JSON.parse(window.oxnote.viewer().sync_status()).problems, null, { timeout: 10000 })
+      .waitForFunction(() => !JSON.parse(window.oxnote.viewer().sync_status("en")).problems, null, { timeout: 10000 })
       .then(() => true, () => false);
   const logs = (page, folder = "one") => page.evaluate((folder) => window.__logs(folder), folder);
   const stroke = async (page, fy) => {
@@ -95,7 +95,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
   async function save(page) {
     await page.evaluate(() => (document.getElementById("status").textContent = ""));
     await page.click("#save");
-    await status(page, "^sav(ed \\d+ files|ing failed)");
+    await status(page, "^sav(ed \\d+ files?|ing failed)");
     const said = await text(page);
     check(said.startsWith("saved"), `save: ${said}`);
   }
@@ -562,7 +562,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await page.textContent("#save")) === "Save (1)", "they are still to be saved");
       check((await stroke(page, 0.7)) === 0, "edits pause");
       await page.evaluate(() => window.__back());
-      await status(page, "^saved 1 files");
+      await status(page, "^saved 1 file");
       check((await opsInFolder(page)) === start + drawn, "all are written once the log is back");
       check((await writer(page)).device === device, "under the same id");
       check((await stroke(page, 0.8)) > 0, "and edits go on");
@@ -718,7 +718,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       }, again);
       if (!again) await save(first);
       await second.click("label:has(#pick-folder)");
-      await status(second, "pages|read-only|the drive is away");
+      await status(second, "\\d pages?, |read-only|the drive is away");
       check(/the drive is away/.test(await text(second)), `a log folder that cannot be ${what}: ${await text(second)}`);
       check((await second.evaluate(() => window.oxnote.viewer().writer())) === undefined, "no empty notebook opens");
       await second.evaluate(() => window.__mend());
@@ -783,7 +783,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await answer(page, said);
     }
     // the last one is there when a tab that only read for a moment writes again before anybody looks
-    await status(page, "pages, |read-only|^this tab writes");
+    await status(page, "\\d pages?, |read-only|^this tab writes");
     await page.waitForFunction(() => !window.oxnote.viewer().opening());
     await page.mouse.up();
     await saves(page);
@@ -1054,8 +1054,8 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.waitForFunction(() => window.__reading);
       await save(page);
       await page.evaluate(() => window.__go());
-      await status(page, "pages|unsupported|Error|cannot|no files");
-      check(/pages/.test(await text(page)), `the other folder opens: ${await text(page)}`);
+      await status(page, "\\d pages?, |unsupported|Error|cannot|no files");
+      check(/\d pages?, /.test(await text(page)), `the other folder opens: ${await text(page)}`);
       check((await ops(page)) === start, "with what is in it");
     });
 
@@ -1185,7 +1185,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await locksHeld(page)).held.includes(lock), "the lock stays with it");
       check((await writer(next)).read_only, "so nobody else writes meanwhile");
       await page.evaluate(() => window.__release());
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check((await writer(page)).notebook !== mine.notebook, "then it opens");
       await status(next, "^this tab writes");
       check((await ops(next)) === start + drawn, "the next one goes on with what was saved");
@@ -1237,7 +1237,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.mouse.up();
       const drawn = await ops(page);
       await page.evaluate(() => window.__go());
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check(drawn > start && (await ops(page)) === drawn, "and the next one opens with it");
     });
 
@@ -1288,7 +1288,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         window.__restoreLooks();
         window.__releaseLooks();
       });
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check((await writer(page)).notebook !== mine.notebook, "then the other notebook opens cleanly");
       const msg = await page.locator("#status").textContent();
       check(!msg.includes("save stopped"), `status is not clobbered by the old save: ${msg}`);
@@ -1419,7 +1419,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         document.getElementById("status").textContent = "";
       });
       await page.click("label:has(#pick-folder)");
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       const asked = await questions(page);
       check(asked.length === 0, `dropped: clicking Open folder while preparing asks nothing: ${asked}`);
 
@@ -1527,7 +1527,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         await page.waitForSelector("#ask[open]");
         await meanwhile();
         await answer(page, button);
-        await status(page, "^not opened|pages, ");
+        await status(page, "^not opened|\\d pages?, ");
       };
       await openTwo("Escape");
       const said = await questions(page);
@@ -1625,7 +1625,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.waitForFunction(() => window.__reading);
       await renaming(page, "Named while it reads");
       await page.evaluate(() => window.__go());
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check(await inFolder(page, "Named while it reads"), "a name typed while another folder is read is saved first");
       check((await writer(page)).notebook !== notebook, "then the other notebook opens");
       const fields = await page.locator(nameField).count();
@@ -1884,7 +1884,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.keyboard.press("Control+s");
       await page.click(".notice button:has-text('Open again')");
       await answer(page, "Lose edits");
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check((await writer(page)).notebook.startsWith("11111111"), "Open again opens what is in the folder");
       check((await page.locator(".notice:not(.info, .leaving)").count()) === 0, "and the notice is gone");
     });
@@ -2022,7 +2022,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.evaluate(() => window.__mend());
       check((await opsInFolder(page, "one")) === start, "the edits are lost, as was said");
       // a save of another tab came in between: what was read is old, and the question comes again
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       await pick(page);
       await stroke(page, 0.6);
       await pickTwo();
@@ -2035,7 +2035,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.waitForFunction(() => document.getElementById("ask").open);
       check(!(await writer(page)).notebook.startsWith("11111111"), "nothing opens on an answer that is out of date");
       await answer(page, "Lose edits");
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check((await writer(page)).notebook.startsWith("11111111"), "the next one counts");
       await page.evaluate(() => window.__mend());
     });
@@ -2117,7 +2117,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
           if (again !== 2) return;
           await answer(page, "Lose edits");
         }
-        await status(page, "pages, ");
+        await status(page, "\\d pages?, ");
         check(!(await inOne()) && (await asked()) === before + (what === "nothing" ? 1 : 2), `${what}: then it opens`);
         await page.evaluate(() => (window.__go = null));
       }
@@ -2146,13 +2146,13 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         await page.keyboard.press("Control+s");
         await saves(page);
         const [said, shown] = [await text(page), await notices()];
-        check(said === `saved ${count} files, but not the name "Refused": it was refused`, `Save says it: ${said}`);
+        check(said === `saved ${count} file${count === 1 ? "" : "s"}, but not the name "Refused": it was refused`, `Save says it: ${said}`);
         check(/No names today/.test(shown) && !/Nothing to save|Saved in/.test(shown), `and why: ${shown}`);
         check((await page.locator(nameField).inputValue()) === "Refused", "the field keeps the name");
       }
       await page.evaluate(() => window.__mend());
       await page.locator(nameField).press("Control+s");
-      await status(page, "^saved 1 files$");
+      await status(page, "^saved 1 file$");
       check(await inFolder(page, "Refused"), "until it is taken");
     });
 
@@ -2627,7 +2627,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check((await page.evaluate(() => window.__said.join())) === "", "nothing is said before the lift");
       await page.mouse.up();
       await saves(page);
-      check((await page.evaluate(() => window.__said.join())) === "saved 1 files",
+      check((await page.evaluate(() => window.__said.join())) === "saved 1 file",
         `one save with the stroke in it: ${await page.evaluate(() => window.__said.join())}`);
       check((await opsInFolder(page)) > start && !(await page.evaluate(() => window.oxnote.viewer().unsaved())),
         "all is in the folder");
@@ -2724,7 +2724,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       check(/your last change is lost/i.test(await notices(page)), "dropped notice shown");
       await page.evaluate(() => (window.__folder = "two"));
       await page.click("label:has(#pick-folder)");
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check(!/deleted/.test(await notices(page)), `cleared on open: ${await notices(page)}`);
     });
 
@@ -2886,7 +2886,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
         const take = v.take_error;
         v.take_error = function () {
           v.take_error = take;
-          return "block 7 was deleted on another device";
+          return JSON.stringify({ en: "block 7 was deleted on another device" });
         };
       });
       await stroke(page, 0.5);
@@ -3171,7 +3171,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
       await page.evaluate(() => window.__mend());
       await otherDevice(page, "two");
       await answer(page, "Save and open");
-      await status(page, "pages, ");
+      await status(page, "\\d pages?, ");
       check((await opsInFolder(page)) === start + drawn, "then they are in their folder");
       check((await ops(page)) === two + 1, "and the other notebook opens as it is now");
       check((await questions(page)).length === 2, "without another question");
@@ -3193,7 +3193,7 @@ function tabChecks({ browser, start, penStroke, check, errors, files }) {
           window.__opening = window.oxnote.open(await Promise.all(list));
         }, files);
       await openFiles();
-      await page.waitForFunction(() => /pages, /.test(document.getElementById("status").textContent));
+      await page.waitForFunction(() => /\d pages?, /.test(document.getElementById("status").textContent));
       const start = await ops(page);
       const drawn = await stroke(page, 0.4);
       await page.evaluate(() => (window.__folder = "two"));

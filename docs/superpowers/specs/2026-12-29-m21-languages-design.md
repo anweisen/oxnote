@@ -240,26 +240,37 @@ let ui_json: String = oxnote_i18n::web_bundle_json(lang, is_mac);
 
 ### Web shell (`web/` + `crates/oxnote-web`)
 
-Hot-path measurement in Chromium: 1,000 plain lookups across the JS <-> wasm boundary took **160-200 us**, whereas
-1,000 lookups in a JS dictionary took **1.5-2.0 us** (~100x faster). Therefore:
+Built 2026-12-29 (task 3). It differs from the first draft, which read one JSON dictionary from the wasm module.
 
-- **Zero wasm calls on hot paths (page list scrolling, filtering, hover, strokes).**
-- At startup (after `init()`) and whenever the user switches language, `main.js` calls `viewer.set_language(choice,
-  navigator.languages)` and reads ONE JSON payload `const t = JSON.parse(viewer.ui_strings(isMac))`.
-- `t` holds all static HTML/DOM labels, tooltips, ARIA labels, key names (`Ctrl`/`Strg`, `Shift`/`Umschalt`,
-  `Del`/`Entf`, or Mac glyphs), pen color names, pressure labels, shortcut names and bilingual search words, plus
-  `untitled`, `kind_section`, `kind_group` and `new_section` / `new_group` defaults. A small `applyTexts(t)` walks
-  `[data-i18n]` / `[data-i18n-title]` / `[data-i18n-aria]` / `[data-i18n-placeholder]` attributes in `web/index.html`
-  once on load and once on language change, and sets `<html lang="...">`.
-- **Dynamic and plural messages** (delete confirmation body from `tree_facts`, sync panel summary and lines, save/open
-  notices, errors, `No setting matches "{q}"`, `Subpages of {name}`) are formatted in Rust (`oxnote-web` calling
-  `oxnote-i18n`) or via tiny helpers on `Viewer` (e.g. `viewer.delete_prompt(id)` returning `{title, body, action,
-  cancel}`). JS never builds sentences from fragments or implements plural rules.
-- Task 3 delete dialog: format section, page (or subpage) and stroke counts as separate complete noun phrases with
-  their own plurals. Pass the phrases as named arguments to localized list and sentence templates. Test zero, one,
-  two and three phrases, including German singular and plural combinations.
-- The `web/index.html` inline script's dev-only `web/pkg is missing` message runs before wasm loads and stays a plain
-  developer fallback (excluded from the shell lint check).
+- **Texts:** `cargo xtask web-texts web/pkg/texts.js` (part of `scripts/build-web.sh`) writes every message of every
+  language that the files in `web/` name as a string or a small function into a classic script, from the same parser
+  and checks as the Rust code. A name that is no message fails the build, so `t` in those files is only for texts.
+  Reason: some texts must show before or without wasm (it does not load, the browser cannot draw, the crash notice,
+  every static label at the first paint). One generated file keeps one source for those and all others, so no text is
+  written twice and the page calls into wasm for none of them. It costs a second copy of the two catalogs in the
+  download (numbers in the milestone).
+- **Choosing:** `web/lang.js`, a classic script in the head. The setting from `localStorage`, else
+  `navigator.languages`, resolved as `oxnote_i18n::resolve` does. It fills `[data-i18n]`, `[data-i18n-title]`,
+  `[data-i18n-aria]`, `[data-i18n-placeholder]` and `[data-i18n-words]` before the first paint. `index.html` holds no
+  text, so there is no flash of another language. If an update left an old `texts.js` in the cache, its version differs
+  from the one on the server and it runs again, as does a `lang.js` of before an update.
+- **A file that does not load** (the wasm module, a script, no WebAssembly): `index.html` says so itself, with "Load
+  again", and never downloads again after an HTTP error. Its two texts are in `pkg/failed.js`, written by the same
+  command, so that they do not depend on `texts.js`.
+- **Changing at once:** every text on the page is a function of the shown language (`oxLang.live` for elements, notices
+  and questions take functions). The `oxnote-language` event makes the tree, the menus, the settings, the sync panel
+  and the tool bars write theirs again.
+- **From Rust:** errors and pause reasons cross as one object with every language, so what is on screen changes without
+  asking again. The sync status is formatted in the language it is asked in; why a file cannot be read is kept as a
+  type (`said::Reason`), not as a sentence. Libraries' and the browser's own messages stay as they are.
+- **Tabs:** each stores only what was changed in it (`SettingsChanges`, `oxnote-web/src/settings.rs`) and takes over
+  the others' choices on `storage`, focus and visibility. Nothing of another tab, the theme included, changes while a
+  pointer is down: a write of this tab that would take something over waits for the lift too. Settings stored
+  before there was a language load as they are and follow the browser.
+- **Pseudo-language:** `PSEUDO=1 sh scripts/build-web.sh` adds it; the setting `"language": "pseudo"` in
+  `oxnote-settings` shows it. The `language` part of the browser test walks the page in it. Only `PSEUDO=1` adds it;
+  the release fails if its bundle has it.
+- The `web/pkg is missing` and `older or newer` messages of `index.html` are for developers and stay English.
 
 ### Desktop shell (`crates/oxnote-desktop`, GPUI)
 

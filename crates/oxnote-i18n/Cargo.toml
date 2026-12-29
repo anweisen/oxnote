@@ -12,6 +12,7 @@ pseudo = []
 
 [dependencies]
 oxnote-editor.workspace = true
+oxnote-import-one.workspace = true
 oxnote-pdf.workspace = true
 oxnote-store.workspace = true
 uuid.workspace = true

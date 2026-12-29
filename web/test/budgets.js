@@ -332,7 +332,7 @@ async function openedOnce(page, check, open) {
       drawn: v.page_renders() > 0,
       marked: rows.map((r, i) => (r.classList.contains("selected") ? i : -1)).filter((i) => i >= 0),
       cursor: document.getElementById("stage").style.cursor,
-      status: / pages, .* opened in /.test(document.getElementById("status").textContent),
+      status: /\d pages?, .* opened in /.test(document.getElementById("status").textContent),
     };
   });
   check(
@@ -813,7 +813,7 @@ async function syncPanelWhileDrawing(page, check) {
     const v = window.oxnote.viewer();
     const read = v.sync_status.bind(v);
     window.__reads = 0;
-    v.sync_status = () => (window.__reads++, read());
+    v.sync_status = (lang) => (window.__reads++, read(lang));
     window.oxnote.setTool("pen");
   });
   if (await page.locator("#sync").isHidden()) await page.locator("#sync-button").click();

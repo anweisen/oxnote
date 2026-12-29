@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use oxnote_editor::shortcuts::{Action, Cap, Combo, Group, Key};
 use oxnote_editor::{Dropped, EditorError, Response, Tool, settings::InkColor};
+use oxnote_import_one::ImportError;
 use oxnote_pdf::PdfError;
 use oxnote_store::{AssetProblem, ConflictKind, FOLDER_FORMAT, KeyError, Level, StatusLine, StoreError, SyncStatus};
 use uuid::Uuid;
@@ -254,6 +255,41 @@ pub fn editor_error(lang: Lang, error: &EditorError) -> String {
   }
 }
 
+pub fn import_error(lang: Lang, e: &ImportError) -> String {
+  match e {
+    ImportError::Parse { .. } | ImportError::Io(..) => e.to_string(),
+    ImportError::ParserPanic { path, message } => msg::import_parser(
+      lang,
+      msg::ImportParser {
+        path: &path.to_string_lossy(),
+        error: message,
+      },
+    ),
+    ImportError::NoReadableSections { path, failures } => msg::import_no_sections(
+      lang,
+      msg::ImportNoSections {
+        path: &path.to_string_lossy(),
+        errors: &failures
+          .iter()
+          .map(|e| import_error(lang, e))
+          .collect::<Vec<_>>()
+          .join("; "),
+      },
+    ),
+    ImportError::NoBackupForDate { path, date } => msg::import_backup(
+      lang,
+      msg::ImportBackup {
+        path: &path.to_string_lossy(),
+        date: &date.to_string(),
+      },
+    ),
+    ImportError::Unsupported(path) => msg::import_unsupported(lang, &path.to_string_lossy()),
+    ImportError::NonUtf8Path(path) => msg::import_path(lang, &path.to_string_lossy()),
+    ImportError::InvalidPath { path, reason } => msg::import_invalid(lang, msg::ImportInvalid { path, reason }),
+    ImportError::MissingAsset(hash) => msg::import_missing(lang, &hash.to_string()),
+  }
+}
+
 pub fn sync_summary(lang: Lang, s: &SyncStatus) -> String {
   let mut status = match s.problems() {
     0 => msg::sync_ok(lang, s.devices.len() as u64),
@@ -422,4 +458,40 @@ pub fn sync_lines(lang: Lang, s: &SyncStatus, header_error: Option<&StoreError>)
     info(msg::sync_earlier(lang, earlier));
   }
   out
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use std::path::PathBuf;
+
+  #[test]
+  fn english_import_errors_read_like_the_importer() {
+    use oxnote_core::ContentHash;
+    use oxnote_import_one::{BackupDate, ImportError::*};
+    let path = || PathBuf::from("a/b.one");
+    let io = || Io(path(), std::io::ErrorKind::NotFound.into());
+    let date: BackupDate = "2026-01-02".parse().unwrap();
+    for e in [
+      io(),
+      ParserPanic {
+        path: path(),
+        message: "x".into(),
+      },
+      NoReadableSections {
+        path: path(),
+        failures: vec![io(), Unsupported(path())],
+      },
+      NoBackupForDate { path: path(), date },
+      Unsupported(path()),
+      NonUtf8Path(path()),
+      InvalidPath {
+        path: "../x".into(),
+        reason: "leaves it",
+      },
+      MissingAsset(ContentHash::of(b"x")),
+    ] {
+      assert_eq!(import_error(Lang::En, &e), e.to_string());
+    }
+  }
 }

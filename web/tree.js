@@ -3,6 +3,8 @@
 import { maskOf } from "./icons.js";
 
 const $ = (id) => document.getElementById(id);
+const { t } = window.oxLang;
+const say = (text) => (typeof text === "function" ? text() : text);
 const tree = $("tree");
 const list = tree.querySelector(".rows");
 const here = $("here");
@@ -52,9 +54,9 @@ const above = (item) => {
   for (let p = item.parent; p.parent; p = p.parent) out.unshift(p);
   return out;
 };
-// a page without a title comes with this name
-const UNTITLED = "Untitled";
-const titleOf = (item) => (item.kind === "page" && item.label === UNTITLED ? "" : item.label);
+// a page without a title comes with an empty label
+const titleOf = (item) => item.label;
+export const nameOf = (item) => item.label || t.untitled;
 export const pathOf = (item) => above(item).map((p) => p.name).join(" / ");
 export const itemOf = (id) => items.find((item) => item.id === id);
 export const currentItem = () => selected;
@@ -62,7 +64,7 @@ export const sections = () => items.filter((item) => item.kind === "section");
 
 const template = (kind) => {
   const el = document.createElement("div");
-  el.className = kind === "page" ? "entry page" : `entry heading ${kind}`;
+  el.className = kind === "page" ? "entry page" : `entry heading ${kind}`; // i18n-ok: CSS classes
   el.setAttribute("role", "treeitem");
   el.tabIndex = -1;
   const part = (name) => {
@@ -79,11 +81,17 @@ const template = (kind) => {
   if (kind !== "group") {
     const add = part("add");
     add.setAttribute("aria-hidden", "true");
-    add.title = kind === "page" ? "New subpage" : "New page";
   }
   return el;
 };
 const templates = { page: template("page"), section: template("section"), group: template("group") };
+
+// the words of a row's button, which its copies take along
+function words(el, kind) {
+  const add = el.querySelector(".add");
+  if (add) add.title = kind === "page" ? t.new_subpage : t.new_page; // i18n-ok: item kind
+}
+for (const kind in templates) words(templates[kind], kind);
 
 function mark(item) {
   const on = item === selected;
@@ -93,13 +101,22 @@ function mark(item) {
 }
 
 // `away`: the page that is open is not in the list for the moment, no row looks open and its title stays
+// the page whose title is beside the app's name
+let titled = null;
+
+function writeTitle() {
+  $("identity").textContent = $("identity").title = titled ? titled.name : "oxnote";
+}
+
 export function markPage(index, away = false) {
   const before = selected;
   selected = pages[index];
   if (before?.el) mark(before);
   if (selected?.el) mark(selected);
   if (selected?.shown && !tree.contains(document.activeElement)) enterAt(selected);
-  if (!away) $("identity").textContent = $("identity").title = selected ? selected.name : "oxnote";
+  if (away) return;
+  titled = selected;
+  writeTitle();
 }
 
 // what is expanded in the notebooks opened last on this device
@@ -133,7 +150,21 @@ export function writeOpen() {
   } catch {}
 }
 
-const kindOf = (item) => (item.kind === "group" ? "section group" : "section");
+// what a heading is called with its kind, and `place` if it is shown apart from its groups
+function described(item, name, place = "") {
+  const group = item.kind === "group";
+  if (place) return group ? t.tree_group_in({ name, place }) : t.tree_section_in({ name, place });
+  return group ? t.tree_group(name) : t.tree_section(name);
+}
+
+// the notebook's name, a text or what gives it, see main.js
+let notebookTitle = "";
+
+function writeNotebook() {
+  const name = say(notebookTitle);
+  $("notebook").title = $("notebook").querySelector(".label").textContent = name;
+  list.setAttribute("aria-label", name || t.pages);
+}
 
 // `rows`: [{id, kind, depth, label, page, color}] in order; `select(page)` opens one. `refresh`: the same notebook,
 // where rows keep what belongs to them by their id: focus, whether they are collapsed and their place on screen. Else
@@ -162,8 +193,8 @@ export function outline(rows, select,
     clear();
     notebook = id;
     $("notebook").hidden = !name;
-    $("notebook").title = $("notebook").querySelector(".label").textContent = name;
-    list.setAttribute("aria-label", name || "Pages");
+    notebookTitle = name;
+    writeNotebook();
     before = new Set(id && stored().find((n) => n.id === id)?.open);
   }
   const focused = tree.contains(document.activeElement);
@@ -179,7 +210,7 @@ export function outline(rows, select,
     item.size = 0;
     // how many pages it is below
     item.under = kind === "page" && parent.kind === "page" ? parent.under + 1 : 0;
-    item.name = label || UNTITLED;
+    item.name = nameOf(item);
     item.folded = old ? old.folded : !before?.has(id);
     item.pages = 0;
     item.el = old?.kind === kind ? old.el : undefined;
@@ -231,7 +262,7 @@ function withDraft(rows) {
   let at = before ? ids.get(before.id) + 1 : 0;
   const depth = Math.min(item.depth, before ? rows[at - 1].depth + 1 : 0);
   while (rows[at]?.depth > depth) at++;
-  if (!item.away) act.missing(item.name);
+  if (!item.away) act.missing(() => nameOf(item));
   const { id, kind, label, color } = item;
   return rows.toSpliced(at, 0, { id, kind, depth, label, page: null, color, away: true });
 }
@@ -243,7 +274,7 @@ function lose() {
   input.onblur = null;
   if (document.activeElement === input) item.el.focus({ preventScroll: true });
   end();
-  act.lost(item.name, name);
+  act.lost(() => nameOf(item), name);
   act.ended();
 }
 
@@ -268,7 +299,7 @@ function arrange() {
   if (!tab?.parent) tab = visible.find(isPage) ?? visible[0];
   list.style.height = `calc(var(--row) * ${visible.length})`;
   $("none").hidden = some;
-  if (query) $("none").textContent = some ? "" : `No page is called "${filter.value.trim()}".`;
+  if (query) $("none").textContent = some ? "" : t.no_page_called(filter.value.trim());
 }
 
 const folded = (text) => text.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
@@ -343,7 +374,7 @@ function fill(item) {
     if (label.firstChild.nodeValue !== name) label.firstChild.nodeValue = name;
   } else label.textContent = name;
   // where it is, as the tree around it is not there
-  const place = !query ? "" : isPage(item) ? (isPage(item.parent) ? `in ${item.parent.name}` : "") : pathOf(item);
+  const place = !query ? "" : isPage(item) ? (isPage(item.parent) ? t.in_place(item.parent.name) : "") : pathOf(item);
   if (place) {
     if (!el.classList.contains("placed")) {
       el.classList.add("placed");
@@ -354,14 +385,14 @@ function fill(item) {
     el.classList.remove("placed");
     label.nextSibling.remove();
   }
-  const kind = isPage(item) ? "" : `, ${kindOf(item)}`;
-  el.title = (query ? [...above(item), item].map((i) => i.name).join(" / ") : name) + kind;
+  const path = query ? [...above(item), item].map((i) => i.name).join(" / ") : name;
+  el.title = isPage(item) ? path : described(item, path);
   if (isPage(item)) {
     el.dataset.page = page;
-    if (size) el.firstElementChild.title = `Subpages of ${name}`;
+    if (size) el.firstElementChild.title = t.subpages_of(name);
     else if (el.firstElementChild.title) el.firstElementChild.removeAttribute("title");
   } else {
-    el.ariaLabel = `${name}${kind}${place ? `, in ${place}` : ""}`;
+    el.ariaLabel = described(item, name, place);
     el.children[3].dataset.pages = item.pages;
   }
   el.setAttribute("aria-level", at + 1);
@@ -520,6 +551,31 @@ export function reveal(item, expand = false) {
   if (item.shown) show(item);
 }
 
+function nameField(input, item) {
+  input.placeholder = isPage(item) ? t.untitled : t.name_field;
+  input.setAttribute("aria-label", isPage(item) ? t.page_title : t.name_field);
+}
+
+// the language changed: names of untitled rows, what was built into the rows and what is beside them
+export function relabelTree() {
+  for (const kind in templates) words(templates[kind], kind);
+  for (const item of items) {
+    item.name = nameOf(item);
+    item.search = undefined;
+  }
+  for (const item of mounted) words(item.el, item.kind);
+  if (draft) nameField(draft.input, draft.item);
+  writeNotebook();
+  if (titled) titled = itemOf(titled.id) ?? titled;
+  writeTitle();
+  if (items.length === 0) return;
+  // untitled rows may match or not match another word now
+  if (query) arrange();
+  stuck = null;
+  here.hidden = true;
+  render(true);
+}
+
 // edits a name in its row. `fresh`: it was just created, Escape leaves it as it is and an empty name says nothing
 export function rename(id, fresh = false) {
   if (finish(true) === false) return draft.input.focus();
@@ -533,8 +589,7 @@ export function rename(id, fresh = false) {
   const input = document.createElement("input");
   input.type = "text";
   input.value = titleOf(item);
-  input.placeholder = isPage(item) ? UNTITLED : "Name";
-  input.setAttribute("aria-label", isPage(item) ? "Page title" : "Name");
+  nameField(input, item);
   input.autocomplete = "off";
   input.spellcheck = false;
   draft = { id, item, input, typed: false, busy: false };
@@ -579,7 +634,8 @@ function finish(keep) {
   const name = keep ? newName() : null;
   if (name !== null) {
     draft.busy = true;
-    const done = draft.item.away ? act.missing(draft.item.name) : act.rename(id, name);
+    const { item } = draft;
+    const done = item.away ? act.missing(() => nameOf(item)) : act.rename(id, name);
     if (draft) draft.busy = false;
     if (!done && draft) return false;
   }

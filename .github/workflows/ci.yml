@@ -241,7 +241,13 @@ jobs:
         run: |
           v=$(grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | sed -n 's/^version = "\(.*\)"$/\1/p')
           cargo install wasm-bindgen-cli --version "$v" --locked
-      - run: PROFILE=release sh scripts/build-web.sh
+      # with the pseudo-language, which the language part of the browser test reads
+      - run: PSEUDO=1 PROFILE=release sh scripts/build-web.sh
+      # what a release ships: it compiles without the pseudo-language, and its texts have none
+      - run: |
+          cargo check --locked -p oxnote-web --target wasm32-unknown-unknown
+          cargo run --locked -q -p xtask -- web-texts "$RUNNER_TEMP/texts.js"
+          ! grep -q pseudo "$RUNNER_TEMP/texts.js"
       # the shared crates the viewer does not use (yet)
       - run: cargo build --release --locked -p oxnote-export -p oxnote-i18n --target wasm32-unknown-unknown
       - name: a notebook folder with a PDF for the test
@@ -269,7 +275,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [canvas, tabs, overlays, shell, pages, beat, faults, losses, table]
+        part: [canvas, tabs, overlays, shell, pages, language, beat, faults, losses, table]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

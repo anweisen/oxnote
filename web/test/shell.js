@@ -337,7 +337,7 @@ const cases = {
     const status = await page.evaluate(() => {
       const viewer = window.oxnote.viewer();
       viewer.text_cut = () => {
-        viewer.take_error = () => "could not store the text";
+        viewer.take_error = () => JSON.stringify({ en: "could not store the text" });
       };
       document.getElementById("text-input").dispatchEvent(new ClipboardEvent("cut"));
       return document.getElementById("status").textContent;
@@ -357,7 +357,7 @@ const cases = {
     assert.equal((await focused(page)).id, "text-input");
     await page.evaluate(() => {
       const viewer = window.oxnote.viewer();
-      viewer.paused = viewer.take_error = () => "stubbed";
+      viewer.paused = viewer.take_error = () => JSON.stringify({ en: "stubbed" });
     });
     await page.keyboard.type("c");
     await page.waitForSelector("#sync:not([hidden])");
